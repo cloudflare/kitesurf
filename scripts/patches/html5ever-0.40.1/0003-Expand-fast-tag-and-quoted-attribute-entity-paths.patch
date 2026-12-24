@@ -1,4 +1,4 @@
-From d0b4ebd777e9191575d7bccc1fd0723af3108b93 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: bpereira <bpereira@cloudflare.com>
 Date: Wed, 16 Dec 2026 18:25:04 +0000
 Subject: [PATCH] Expand fast-tag and quoted-attribute entity paths
@@ -12,10 +12,10 @@ Signed-off-by: bpereira <bpereira@cloudflare.com>
 ---
  src/tokenizer/interface.rs |  19 +
  src/tokenizer/mod.rs       | 909 +++++++++++++++++++++++--------------
- src/tree_builder/mod.rs    | 197 +++++---
- src/tree_builder/rules.rs  | 147 +++---
+ src/tree_builder/mod.rs    | 199 +++++---
+ src/tree_builder/rules.rs  | 487 ++++++++++----------
  src/tree_builder/types.rs  |  63 ++-
- 5 files changed, 858 insertions(+), 477 deletions(-)
+ 5 files changed, 1028 insertions(+), 649 deletions(-)
 
 diff --git a/src/tokenizer/interface.rs b/src/tokenizer/interface.rs
 index 7d6bf64..8c329c6 100644
@@ -44,7 +44,7 @@ index 7d6bf64..8c329c6 100644
 +        }
 +        return true;
 +    }
- 
+
      let mut a = a.to_vec();
      let mut b = b.to_vec();
 diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
@@ -100,7 +100,7 @@ index 236569e..a61c63d 100644
 +                return ProcessResult::Suspend;
 +            };
 +            let mut cursor: usize = 0;
- 
+
 -                    let fallback = 'chunk: loop {
 -                        if cursor >= front_buffer.len() {
 -                            break 'chunk None;
@@ -213,7 +213,7 @@ index 236569e..a61c63d 100644
 +                    self.state.set(states::TagOpen);
 +                    return ProcessResult::Continue;
 +                }
- 
+
 -                        if matches!(first_byte, b'\r' | b'\0') {
 -                            if cursor > 0 {
 -                                front_buffer.pop_front(cursor as u32);
@@ -229,7 +229,7 @@ index 236569e..a61c63d 100644
 +                    input.push_front(front_buffer);
 +                    return self.step_data_slow(input, set);
 +                }
- 
+
 -                        // SAFETY:
 -                        // This CPU is guaranteed to support SIMD due to the
 -                        // is_supported_simd_feature_detected check above.
@@ -347,7 +347,7 @@ index 236569e..a61c63d 100644
 +            }
 +        }
 +    }
- 
+
 -                        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 -                        {
 -                            if cursor > 0 {
@@ -410,7 +410,7 @@ index 236569e..a61c63d 100644
 +            },
 +        }
 +    }
- 
+
 -                    match fallback {
 -                        Some(res) => Some(res),
 -                        None => continue,
@@ -439,7 +439,7 @@ index 236569e..a61c63d 100644
 +            .process_text_slice(&out, self.current_line.get(), all_ascii);
 +        true
 +    }
- 
+
 -                #[cfg(not(any(
 -                    target_arch = "x86",
 -                    target_arch = "x86_64",
@@ -472,7 +472,7 @@ index 236569e..a61c63d 100644
 +        );
 +        true
 +    }
- 
+
 -                let Some(set_result) = set_result else {
 -                    return ProcessResult::Suspend;
 -                };
@@ -522,11 +522,11 @@ index 236569e..a61c63d 100644
 +        }
 +        Some(res)
      }
- 
+
      #[inline(never)]
 @@ -1838,73 +1871,17 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              },
- 
+
              // https://html.spec.whatwg.org/#attribute-value-(double-quoted)-state
 -            states::AttributeValue(DoubleQuoted) => loop {
 -                // Consume the next input character:
@@ -563,7 +563,7 @@ index 236569e..a61c63d 100644
 +            states::AttributeValue(DoubleQuoted) => {
 +                return self.step_quoted_attr(input, b'"', small_char_set!('\r' '"' '&' '\0' '\n'));
              },
- 
+
              // https://html.spec.whatwg.org/#attribute-value-(single-quoted)-state
 -            states::AttributeValue(SingleQuoted) => loop {
 -                // Consume the next input character:
@@ -604,10 +604,10 @@ index 236569e..a61c63d 100644
 +                    small_char_set!('\r' '\'' '&' '\0' '\n'),
 +                );
              },
- 
+
              // https://html.spec.whatwg.org/#attribute-value-(unquoted)-state
 @@ -2760,23 +2737,72 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
- 
+
              // https://html.spec.whatwg.org/#cdata-section-state
              states::CdataSection => loop {
 -                // Consume the next input character:
@@ -695,7 +695,7 @@ index 236569e..a61c63d 100644
 +                    self.current_char.set('\n');
                  }
              },
- 
+
 @@ -3126,25 +3152,22 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      continue;
                  }
@@ -740,7 +740,7 @@ index 236569e..a61c63d 100644
 @@ -3264,7 +3287,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          (i, n_newlines, simd_ascii && tail_or < 0x80, stop_byte)
      }
- 
+
 -    /// Scans a quoted attribute value for the first `quote`, `&`, or byte in `0x00..=0x0D`,
 +    /// Scans a quoted attribute value for the first `quote`, `&`, `\r`, or `\0`,
      /// returning `(len, n_newlines, all_ascii)`. `all_ascii` is only tracked when `TRACK_ASCII`.
@@ -819,7 +819,7 @@ index 236569e..a61c63d 100644
 @@ -3392,18 +3423,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          all_ascii
      }
- 
+
 -    #[cfg(any(
 -        target_arch = "x86",
 -        target_arch = "x86_64",
@@ -839,7 +839,7 @@ index 236569e..a61c63d 100644
 @@ -3696,6 +3721,173 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          }
      }
- 
+
 +    /// Returns the number of ASCII bytes starting at `bytes[0] == b'&'` that are guaranteed to be
 +    /// literal attribute characters with zero parse errors under HTML5 §13.2.5.72-73:
 +    /// - `&` followed by any non-alphanumeric, non-`#` byte (e.g. `& `, `&&`, `&"`), or
@@ -1087,13 +1087,13 @@ index 236569e..a61c63d 100644
 -        };
 +        }
 +        const TAG_CHAR: [u8; 256] = name_char_table(b"\0\t\n\x0C\r />");
- 
+
          let bytes = front_buffer.as_bytes();
          if bytes.len() - start < 3 {
 @@ -3890,14 +4093,8 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              return None;
          }
- 
+
 -        const MAX_FAST_ATTRS: usize = 16;
 -        // 0 = stop, 1 = lowercase/digit/`-`/`_`/`:`, 2 = uppercase ASCII letter.
 -        const ATTR_CHAR: [u8; 256] = {
@@ -1104,7 +1104,7 @@ index 236569e..a61c63d 100644
 -        };
 +        const MAX_FAST_ATTRS: usize = 96;
 +        const ATTR_CHAR: [u8; 256] = name_char_table(b"\0\t\n\x0C\r />=\"'<");
- 
+
          // Pre-scan attributes into a reusable scratch Vec so any bailout leaves `front_buffer`
          // untouched and avoids allocating `Vec<Attribute>`.
 @@ -4029,10 +4226,16 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
@@ -1129,13 +1129,13 @@ index 236569e..a61c63d 100644
                      let ve = i;
                      i += 1; // closing quote
 diff --git a/src/tree_builder/mod.rs b/src/tree_builder/mod.rs
-index 46fd3c7..7a40f06 100644
+index 46fd3c7..d278ac3 100644
 --- a/src/tree_builder/mod.rs
 +++ b/src/tree_builder/mod.rs
 @@ -196,9 +196,12 @@ pub struct TreeBuilder<Handle, Sink> {
      /// Track current line
      current_line: Cell<u64>,
- 
+
 -    /// Set whenever a `FormatEntry::DeferredElement` is pushed so `materialize_active_formatting`
 -    /// returns in O(1) when no deferred entries exist.
 +    /// Set whenever a deferred or lazy formatting entry is pushed so
@@ -1154,17 +1154,17 @@ index 46fd3c7..7a40f06 100644
 +            fmt_attr_arena: RefCell::new(FormatAttrArena::new()),
          }
      }
- 
+
 @@ -281,6 +285,7 @@ where
              context_elem: RefCell::new(Some(context_elem)),
              current_line: Cell::new(1),
              deferred_fmt: Cell::new(false),
 +            fmt_attr_arena: RefCell::new(FormatAttrArena::new()),
          };
- 
+
          // https://html.spec.whatwg.org/multipage/#parsing-html-fragments
 @@ -346,7 +351,9 @@ where
- 
+
          for e in &*self.active_formatting.borrow() {
              match e {
 -                FormatEntry::Element(handle, _) | FormatEntry::DeferredElement(handle, _) => {
@@ -1214,7 +1214,7 @@ index 46fd3c7..7a40f06 100644
 @@ -1045,7 +1060,7 @@ where
          Some(())
      }
- 
+
 -    #[inline]
 +    #[inline(never)]
      fn create_formatting_element_slices(
@@ -1358,7 +1358,15 @@ index 46fd3c7..7a40f06 100644
                  _ => false,
              };
              if fast_ok {
-@@ -1555,8 +1568,8 @@ where
+@@ -1433,6 +1446,7 @@ where
+     }
+
+     #[cold]
++    #[inline(never)]
+     fn adoption_agency_slow(&self, subject: LocalName) {
+         self.materialize_active_formatting();
+         // 1.
+@@ -1555,8 +1569,8 @@ where
                          assert!(self.sink.same_node(h, &node));
                          t.clone()
                      },
@@ -1369,7 +1377,7 @@ index 46fd3c7..7a40f06 100644
                      },
                      FormatEntry::Marker => panic!("Found marker during adoption agency"),
                  };
-@@ -1722,7 +1735,9 @@ where
+@@ -1722,7 +1736,9 @@ where
      fn is_marker_or_open(&self, entry: &FormatEntry<Handle>) -> bool {
          match *entry {
              FormatEntry::Marker => true,
@@ -1380,7 +1388,15 @@ index 46fd3c7..7a40f06 100644
                  .open_elems
                  .borrow()
                  .iter()
-@@ -1784,7 +1799,7 @@ where
+@@ -1754,6 +1770,7 @@ where
+     }
+
+     #[cold]
++    #[inline(never)]
+     fn reconstruct_active_formatting_elements_slow(&self) {
+         self.materialize_active_formatting();
+         // Step 3. Let entry be the last (most recently added) element in the list of active formatting elements.
+@@ -1784,7 +1801,7 @@ where
              // to obtain new element.
              let tag = match self.active_formatting.borrow()[entry_index] {
                  FormatEntry::Element(_, ref t) => t.clone(),
@@ -1389,15 +1405,15 @@ index 46fd3c7..7a40f06 100644
                      unreachable!("reconstruct_active_formatting_elements_slow materializes entries")
                  },
                  FormatEntry::Marker => {
-@@ -2030,6 +2045,7 @@ where
+@@ -2030,6 +2047,7 @@ where
          res
      }
- 
+
 +    #[inline(never)]
      fn process_chars_in_table(&self, token: Token) -> ProcessResult<Handle> {
          declare_tag_set!(table_outer = "table" "tbody" "tfoot" "thead" "tr");
          if self.current_node_in(table_outer) {
-@@ -2329,6 +2345,7 @@ where
+@@ -2329,6 +2347,7 @@ where
          let mut matches = 0usize;
          {
              let active_formatting = self.active_formatting.borrow();
@@ -1405,7 +1421,7 @@ index 46fd3c7..7a40f06 100644
              for (i, entry) in active_formatting.iter().enumerate().rev() {
                  let is_match = match entry {
                      FormatEntry::Marker => break,
-@@ -2341,6 +2358,14 @@ where
+@@ -2341,6 +2360,14 @@ where
                                  &self.sink.clone_element_attrs(handle),
                              )
                      },
@@ -1420,7 +1436,7 @@ index 46fd3c7..7a40f06 100644
                  };
                  if is_match {
                      first_match = Some(i);
-@@ -2349,13 +2374,69 @@ where
+@@ -2349,13 +2376,69 @@ where
              }
          }
          if matches >= 3 {
@@ -1432,7 +1448,7 @@ index 46fd3c7..7a40f06 100644
 +            }
          }
      }
- 
+
 +    /// Noah's Ark clause for a lazy slice-path formatting element whose attributes are in the arena.
      #[inline]
 +    fn noahs_ark_remove_lazy(&self, name: &LocalName, start: u32, end: u32) {
@@ -1494,13 +1510,291 @@ index 46fd3c7..7a40f06 100644
          // FIXME: This really wants unit tests.
          self.noahs_ark_remove(&tag);
 diff --git a/src/tree_builder/rules.rs b/src/tree_builder/rules.rs
-index 6e0c02f..86b3e9c 100644
+index 6e0c02f..f423075 100644
 --- a/src/tree_builder/rules.rs
 +++ b/src/tree_builder/rules.rs
-@@ -1216,50 +1216,6 @@ where
+@@ -96,82 +96,6 @@ where
+         self.debug_step(mode, &token);
+
+         match mode {
+-            // § The "initial" insertion mode
+-            // https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode
+-            InsertionMode::Initial => match token {
+-                Token::Characters(SplitStatus::NotSplit, text) => {
+-                    ProcessResult::SplitWhitespace(text)
+-                },
+-                Token::Characters(SplitStatus::Whitespace, _) => ProcessResult::Done,
+-                Token::Comment(text) => self.append_comment_to_doc(text),
+-                token => {
+-                    if !self.opts.iframe_srcdoc {
+-                        self.unexpected(&token);
+-                        self.set_quirks_mode(Quirks);
+-                    }
+-                    ProcessResult::Reprocess(InsertionMode::BeforeHtml, token)
+-                },
+-            },
+-
+-            // § The "before html" insertion mode
+-            // https://html.spec.whatwg.org/multipage/parsing.html#the-before-html-insertion-mode
+-            InsertionMode::BeforeHtml => {
+-                let anything_else = |token: Token| {
+-                    self.create_root(vec![]);
+-                    ProcessResult::Reprocess(InsertionMode::BeforeHead, token)
+-                };
+-
+-                match token {
+-                    Token::Comment(text) => self.append_comment_to_doc(text),
+-
+-                    Token::Characters(SplitStatus::NotSplit, text) => {
+-                        ProcessResult::SplitWhitespace(text)
+-                    },
+-
+-                    Token::Characters(SplitStatus::Whitespace, _) => ProcessResult::Done,
+-                    Token::Tag(tag @ tag!(<html>)) => {
+-                        self.create_root(tag.attrs);
+-                        self.mode.set(InsertionMode::BeforeHead);
+-                        ProcessResult::Done
+-                    },
+-
+-                    Token::Tag(tag!(</head> | </body> | </html> | </br>)) => anything_else(token),
+-                    Token::Tag(tag @ tag!(</>)) => self.unexpected(&tag),
+-
+-                    token => anything_else(token),
+-                }
+-            },
+-
+-            // § The "before head" insertion mode
+-            // https://html.spec.whatwg.org/multipage/parsing.html#the-before-head-insertion-mode
+-            InsertionMode::BeforeHead => {
+-                let anything_else = |token: Token| {
+-                    *self.head_elem.borrow_mut() = Some(self.insert_phantom(local_name!("head")));
+-                    ProcessResult::Reprocess(InsertionMode::InHead, token)
+-                };
+-                match token {
+-                    Token::Characters(SplitStatus::NotSplit, text) => {
+-                        ProcessResult::SplitWhitespace(text)
+-                    },
+-                    Token::Characters(SplitStatus::Whitespace, _) => ProcessResult::Done,
+-                    Token::Comment(text) => self.append_comment(text),
+-
+-                    Token::Tag(tag!(<html>)) => self.step(InsertionMode::InBody, token),
+-
+-                    Token::Tag(tag @ tag!(<head>)) => {
+-                        *self.head_elem.borrow_mut() = Some(self.insert_element_for(tag));
+-                        self.mode.set(InsertionMode::InHead);
+-                        ProcessResult::Done
+-                    },
+-
+-                    Token::Tag(tag!(</head> | </body> | </html> | </br>)) => anything_else(token),
+-
+-                    Token::Tag(tag @ tag!(</>)) => self.unexpected(&tag),
+-
+-                    token => anything_else(token),
+-                }
+-            },
+-
+             // § The "in head" insertion mode
+             // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inhead
+             InsertionMode::InHead => {
+@@ -313,102 +237,6 @@ where
+                 }
+             },
+
+-            // § The "in head noscript" insertion mode
+-            // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inheadnoscript
+-            InsertionMode::InHeadNoscript => {
+-                let anything_else = |token: Token| {
+-                    self.unexpected(&token);
+-                    self.pop();
+-                    ProcessResult::Reprocess(InsertionMode::InHead, token)
+-                };
+-                match token {
+-                    Token::Tag(tag!(<html>)) => self.step(InsertionMode::InBody, token),
+-
+-                    Token::Tag(tag!(</noscript>)) => {
+-                        self.pop();
+-                        self.mode.set(InsertionMode::InHead);
+-                        ProcessResult::Done
+-                    },
+-
+-                    Token::Characters(SplitStatus::NotSplit, text) => {
+-                        ProcessResult::SplitWhitespace(text)
+-                    },
+-                    Token::Characters(SplitStatus::Whitespace, _) => {
+-                        self.step(InsertionMode::InHead, token)
+-                    },
+-
+-                    Token::Comment(_) => self.step(InsertionMode::InHead, token),
+-
+-                    Token::Tag(
+-                        tag!(<basefont> | <bgsound> | <link> | <meta> | <noframes> | <style>),
+-                    ) => self.step(InsertionMode::InHead, token),
+-
+-                    Token::Tag(tag!(</br>)) => anything_else(token),
+-
+-                    Token::Tag(tag!(<head> | <noscript> | </>)) => self.unexpected(&token),
+-
+-                    token => anything_else(token),
+-                }
+-            },
+-
+-            // § The "after head" insertion mode
+-            // https://html.spec.whatwg.org/multipage/parsing.html#the-after-head-insertion-mode
+-            InsertionMode::AfterHead => {
+-                let anything_else = |token: Token| {
+-                    self.insert_phantom(local_name!("body"));
+-                    ProcessResult::Reprocess(InsertionMode::InBody, token)
+-                };
+-
+-                match token {
+-                    Token::Characters(SplitStatus::NotSplit, text) => {
+-                        ProcessResult::SplitWhitespace(text)
+-                    },
+-                    Token::Characters(SplitStatus::Whitespace, text) => self.append_text(text),
+-                    Token::Comment(text) => self.append_comment(text),
+-
+-                    Token::Tag(tag!(<html>)) => self.step(InsertionMode::InBody, token),
+-
+-                    Token::Tag(tag @ tag!(<body>)) => {
+-                        self.insert_element_for(tag);
+-                        self.frameset_ok.set(false);
+-                        self.mode.set(InsertionMode::InBody);
+-                        ProcessResult::Done
+-                    },
+-
+-                    Token::Tag(tag @ tag!(<frameset>)) => {
+-                        self.insert_element_for(tag);
+-                        self.mode.set(InsertionMode::InFrameset);
+-                        ProcessResult::Done
+-                    },
+-
+-                    Token::Tag(
+-                        tag!(<base> | <basefont> | <bgsound> | <link> | <meta> |
+-                                <noframes> | <script> | <style> | <template> | <title>
+-                        ),
+-                    ) => {
+-                        self.unexpected(&token);
+-                        let head = self
+-                            .head_elem
+-                            .borrow()
+-                            .as_ref()
+-                            .expect("no head element")
+-                            .clone();
+-                        self.push(&head);
+-                        let result = self.step(InsertionMode::InHead, token);
+-                        self.remove_from_stack(&head);
+-                        result
+-                    },
+-
+-                    Token::Tag(tag!(</template>)) => self.step(InsertionMode::InHead, token),
+-
+-                    Token::Tag(tag!(</body> | </html> | </br>)) => anything_else(token),
+-
+-                    Token::Tag(tag!(<head> | </>)) => self.unexpected(&token),
+-
+-                    token => anything_else(token),
+-                }
+-            },
+-
+             // § The "in body" insertion mode
+             // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inbody
+             InsertionMode::InBody => match token {
+@@ -1044,6 +872,91 @@ where
+                 _ => unreachable!("impossible case in Text mode"),
+             },
+
++            mode => self.step_cold(mode, token),
++        }
++    }
++
++    /// Cold insertion modes, outlined out of `step`.
++    #[cold]
++    #[inline(never)]
++    fn step_cold(&self, mode: InsertionMode, token: Token) -> ProcessResult<Handle> {
++        match mode {
++            // § The "initial" insertion mode
++            // https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode
++            InsertionMode::Initial => match token {
++                Token::Characters(SplitStatus::NotSplit, text) => {
++                    ProcessResult::SplitWhitespace(text)
++                },
++                Token::Characters(SplitStatus::Whitespace, _) => ProcessResult::Done,
++                Token::Comment(text) => self.append_comment_to_doc(text),
++                token => {
++                    if !self.opts.iframe_srcdoc {
++                        self.unexpected(&token);
++                        self.set_quirks_mode(Quirks);
++                    }
++                    ProcessResult::Reprocess(InsertionMode::BeforeHtml, token)
++                },
++            },
++
++            // § The "before html" insertion mode
++            // https://html.spec.whatwg.org/multipage/parsing.html#the-before-html-insertion-mode
++            InsertionMode::BeforeHtml => {
++                let anything_else = |token: Token| {
++                    self.create_root(vec![]);
++                    ProcessResult::Reprocess(InsertionMode::BeforeHead, token)
++                };
++
++                match token {
++                    Token::Comment(text) => self.append_comment_to_doc(text),
++
++                    Token::Characters(SplitStatus::NotSplit, text) => {
++                        ProcessResult::SplitWhitespace(text)
++                    },
++
++                    Token::Characters(SplitStatus::Whitespace, _) => ProcessResult::Done,
++                    Token::Tag(tag @ tag!(<html>)) => {
++                        self.create_root(tag.attrs);
++                        self.mode.set(InsertionMode::BeforeHead);
++                        ProcessResult::Done
++                    },
++
++                    Token::Tag(tag!(</head> | </body> | </html> | </br>)) => anything_else(token),
++                    Token::Tag(tag @ tag!(</>)) => self.unexpected(&tag),
++
++                    token => anything_else(token),
++                }
++            },
++
++            // § The "before head" insertion mode
++            // https://html.spec.whatwg.org/multipage/parsing.html#the-before-head-insertion-mode
++            InsertionMode::BeforeHead => {
++                let anything_else = |token: Token| {
++                    *self.head_elem.borrow_mut() = Some(self.insert_phantom(local_name!("head")));
++                    ProcessResult::Reprocess(InsertionMode::InHead, token)
++                };
++                match token {
++                    Token::Characters(SplitStatus::NotSplit, text) => {
++                        ProcessResult::SplitWhitespace(text)
++                    },
++                    Token::Characters(SplitStatus::Whitespace, _) => ProcessResult::Done,
++                    Token::Comment(text) => self.append_comment(text),
++
++                    Token::Tag(tag!(<html>)) => self.step(InsertionMode::InBody, token),
++
++                    Token::Tag(tag @ tag!(<head>)) => {
++                        *self.head_elem.borrow_mut() = Some(self.insert_element_for(tag));
++                        self.mode.set(InsertionMode::InHead);
++                        ProcessResult::Done
++                    },
++
++                    Token::Tag(tag!(</head> | </body> | </html> | </br>)) => anything_else(token),
++
++                    Token::Tag(tag @ tag!(</>)) => self.unexpected(&tag),
++
++                    token => anything_else(token),
++                }
++            },
++
+             // § The "in table" insertion mode
+             // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-intable
+             InsertionMode::InTable => match token {
+@@ -1216,50 +1129,6 @@ where
                  token => self.step(InsertionMode::InBody, token),
              },
- 
+
 -            // § The "in column group" insertion mode
 -            // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-incolgroup
 -            InsertionMode::InColumnGroup => match token {
@@ -1548,15 +1842,10 @@ index 6e0c02f..86b3e9c 100644
              // § The "in table body" insertion mode
              // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-intbody
              InsertionMode::InTableBody => match token {
-@@ -1503,6 +1459,84 @@ where
+@@ -1503,6 +1372,167 @@ where
                  },
              },
- 
-+            InsertionMode::InFrameset
-+            | InsertionMode::AfterFrameset
-+            | InsertionMode::AfterAfterFrameset
-+            | InsertionMode::InColumnGroup => self.step_cold(mode, token),
-+
+
 +            // § The "after after body" insertion mode
 +            // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-afterframeset
 +            InsertionMode::AfterAfterBody => match token {
@@ -1578,14 +1867,102 @@ index 6e0c02f..86b3e9c 100644
 +                },
 +            },
 +
-+        }
-+    }
++            // § The "in head noscript" insertion mode
++            // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inheadnoscript
++            InsertionMode::InHeadNoscript => {
++                let anything_else = |token: Token| {
++                    self.unexpected(&token);
++                    self.pop();
++                    ProcessResult::Reprocess(InsertionMode::InHead, token)
++                };
++                match token {
++                    Token::Tag(tag!(<html>)) => self.step(InsertionMode::InBody, token),
 +
-+    /// Cold frameset and column-group insertion modes, outlined out of `step`.
-+    #[cold]
-+    #[inline(never)]
-+    fn step_cold(&self, mode: InsertionMode, token: Token) -> ProcessResult<Handle> {
-+        match mode {
++                    Token::Tag(tag!(</noscript>)) => {
++                        self.pop();
++                        self.mode.set(InsertionMode::InHead);
++                        ProcessResult::Done
++                    },
++
++                    Token::Characters(SplitStatus::NotSplit, text) => {
++                        ProcessResult::SplitWhitespace(text)
++                    },
++                    Token::Characters(SplitStatus::Whitespace, _) => {
++                        self.step(InsertionMode::InHead, token)
++                    },
++
++                    Token::Comment(_) => self.step(InsertionMode::InHead, token),
++
++                    Token::Tag(
++                        tag!(<basefont> | <bgsound> | <link> | <meta> | <noframes> | <style>),
++                    ) => self.step(InsertionMode::InHead, token),
++
++                    Token::Tag(tag!(</br>)) => anything_else(token),
++
++                    Token::Tag(tag!(<head> | <noscript> | </>)) => self.unexpected(&token),
++
++                    token => anything_else(token),
++                }
++            },
++
++            // § The "after head" insertion mode
++            // https://html.spec.whatwg.org/multipage/parsing.html#the-after-head-insertion-mode
++            InsertionMode::AfterHead => {
++                let anything_else = |token: Token| {
++                    self.insert_phantom(local_name!("body"));
++                    ProcessResult::Reprocess(InsertionMode::InBody, token)
++                };
++
++                match token {
++                    Token::Characters(SplitStatus::NotSplit, text) => {
++                        ProcessResult::SplitWhitespace(text)
++                    },
++                    Token::Characters(SplitStatus::Whitespace, text) => self.append_text(text),
++                    Token::Comment(text) => self.append_comment(text),
++
++                    Token::Tag(tag!(<html>)) => self.step(InsertionMode::InBody, token),
++
++                    Token::Tag(tag @ tag!(<body>)) => {
++                        self.insert_element_for(tag);
++                        self.frameset_ok.set(false);
++                        self.mode.set(InsertionMode::InBody);
++                        ProcessResult::Done
++                    },
++
++                    Token::Tag(tag @ tag!(<frameset>)) => {
++                        self.insert_element_for(tag);
++                        self.mode.set(InsertionMode::InFrameset);
++                        ProcessResult::Done
++                    },
++
++                    Token::Tag(
++                        tag!(<base> | <basefont> | <bgsound> | <link> | <meta> |
++                                <noframes> | <script> | <style> | <template> | <title>
++                        ),
++                    ) => {
++                        self.unexpected(&token);
++                        let head = self
++                            .head_elem
++                            .borrow()
++                            .as_ref()
++                            .expect("no head element")
++                            .clone();
++                        self.push(&head);
++                        let result = self.step(InsertionMode::InHead, token);
++                        self.remove_from_stack(&head);
++                        result
++                    },
++
++                    Token::Tag(tag!(</template>)) => self.step(InsertionMode::InHead, token),
++
++                    Token::Tag(tag!(</body> | </html> | </br>)) => anything_else(token),
++
++                    Token::Tag(tag!(<head> | </>)) => self.unexpected(&token),
++
++                    token => anything_else(token),
++                }
++            },
++
 +            // § The "in column group" insertion mode
 +            // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-incolgroup
 +            InsertionMode::InColumnGroup => match token {
@@ -1633,10 +2010,10 @@ index 6e0c02f..86b3e9c 100644
              // § The "in frameset" insertion mode
              // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inframeset
              InsertionMode::InFrameset => match token {
-@@ -1572,27 +1606,6 @@ where
+@@ -1572,27 +1602,6 @@ where
                  token => self.unexpected(&token),
              },
- 
+
 -            // § The "after after body" insertion mode
 -            // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-afterframeset
 -            InsertionMode::AfterAfterBody => match token {
@@ -1661,15 +2038,15 @@ index 6e0c02f..86b3e9c 100644
              // § The "after after frameset" insertion mode
              // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-afterframeset
              InsertionMode::AfterAfterFrameset => match token {
-@@ -1612,11 +1625,15 @@ where
- 
+@@ -1612,11 +1621,15 @@ where
+
                  token => self.unexpected(&token),
              },
 +
 +            _ => unreachable!("step_cold called for non-cold mode"),
          }
      }
- 
+
      /// § The rules for parsing tokens in foreign content
      /// https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-afterframeset
 +    #[cold]
@@ -1682,15 +2059,15 @@ index 0bd2bee..3d53670 100644
 --- a/src/tree_builder/types.rs
 +++ b/src/tree_builder/types.rs
 @@ -11,9 +11,10 @@
- 
+
  use crate::tokenizer::states::RawKind;
  use crate::tokenizer::Tag;
 -use crate::LocalName;
 +use crate::{Attribute, LocalName, QualName};
- 
+
  use crate::tendril::StrTendril;
 +use markup5ever::ns;
- 
+
  #[derive(PartialEq, Eq, Copy, Clone, Debug)]
  pub(crate) enum InsertionMode {
 @@ -99,9 +100,69 @@ pub(crate) enum FormatEntry<Handle> {
@@ -1702,7 +2079,7 @@ index 0bd2bee..3d53670 100644
 +    LazyElement(Handle, LocalName, u32, u32),
      Marker,
  }
- 
+
 +/// One attribute of a lazy formatting element; `start..end` indexes the arena text.
 +struct FormatAttr {
 +    name: LocalName,
@@ -1763,6 +2140,3 @@ index 0bd2bee..3d53670 100644
  pub(crate) enum InsertionPoint<Handle> {
      /// Insert as last child in this parent.
      LastChild(Handle),
--- 
-2.54.0 (Apple Git-157)
-
