@@ -850,3 +850,32 @@ fn arenas_of_rare_kinds_ask_for_room_before_they_grow() {
         assert!(moved, "{arena}");
     }
 }
+
+/// When two arenas are close to growing, the room request sums both so the first growth cannot
+/// take the only hole below the cell table and force the second one above it.
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn ensure_arena_room_requests_room_for_all_imminent_arenas() {
+    let mut heap = Heap::new();
+    while heap.weak_maps.imminent_growth().is_none() {
+        heap.weak_maps.alloc_raw(WeakMapData::default());
+    }
+    let first = heap.weak_maps.imminent_growth().expect("weak_maps");
+    room::set_force_move_cells(true);
+    heap.ensure_arena_room();
+    assert_eq!(heap.last_room_request, (first.0, first.2));
+    while heap.weak_sets.imminent_growth().is_none() {
+        heap.weak_sets.alloc_raw(WeakSetData::default());
+    }
+    let second = heap.weak_sets.imminent_growth().expect("weak_sets");
+    let before = heap.cells.as_ptr();
+    heap.ensure_arena_room();
+    room::set_force_move_cells(false);
+    let expected_ptr = if first.1 >= second.1 {
+        first.0
+    } else {
+        second.0
+    };
+    assert_eq!(heap.last_room_request, (expected_ptr, first.2 + second.2));
+    assert_ne!(heap.cells.as_ptr(), before);
+}

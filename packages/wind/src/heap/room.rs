@@ -154,13 +154,22 @@ impl Heap {
     #[cold]
     #[inline(never)]
     pub(crate) fn ensure_arena_room(&mut self) {
-        let mut best: Option<(usize, usize, usize)> = None;
-        for_arenas!(self, |arena| if let Some(req) = arena.imminent_growth()
-            && best.is_none_or(|best| req.2 > best.2)
-        {
-            best = Some(req);
-        });
-        self.make_room_below_table(best);
+        // The next list to grow may take the only hole another list was promised. That list then
+        // lands above the cell table, forcing the whole table to copy past it.
+        let mut due: Option<(usize, usize, usize)> = None;
+        for_arenas!(
+            self,
+            |arena| if let Some((ptr, old, new)) = arena.imminent_growth() {
+                due = Some(match due {
+                    Some((first, first_old, sum)) if first_old >= old => {
+                        (first, first_old, sum.saturating_add(new))
+                    }
+                    Some((_, _, sum)) => (ptr, old, sum.saturating_add(new)),
+                    None => (ptr, old, new),
+                });
+            }
+        );
+        self.make_room_below_table(due);
     }
 
     #[cfg(all(test, not(target_arch = "wasm32"), not(feature = "gc_zeal")))]

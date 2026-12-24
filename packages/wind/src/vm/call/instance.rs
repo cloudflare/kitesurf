@@ -120,20 +120,38 @@ fn sample(vm: &mut Vm, proto: ObjectId, mut header: ObjHeader, instance: Value) 
     keep_need(vm, proto, header, count);
 }
 
-/// Called when an object needs more room outside its cell. Records post-constructor growth on
-/// the prototype and reports `(expected, exact)` so warmed prototypes get an exact buffer size.
+/// Called when an object needs more room outside its cell. Keeps post-overflow growth apart from
+/// the prototype's initial need so one large outlier does not bloat smaller siblings.
 pub(crate) fn outgrown(vm: &mut Vm, id: ObjectId, count: u16) -> (u16, bool) {
     let instance = vm.heap.header(id);
-    if instance.kind == ObjectKind::Ordinary
-        && let Some(proto) = instance.proto
-        && let Some((header, word)) = record(vm, proto)
-    {
-        let seen = ((word >> NEED_SHIFT) & 0xFF) as u16;
+    let Some(proto) = instance
+        .proto
+        .filter(|_| instance.kind == ObjectKind::Ordinary)
+    else {
+        return (count, false);
+    };
+    let Some((mut header, word)) = record(vm, proto) else {
+        return (count, false);
+    };
+    let settled = samples(word) >= SAMPLES;
+    let need = ((word >> NEED_SHIFT) & 0xFF) as u16;
+    let late = (word & 0xFF) as u16;
+    let first = vm.heap.outside_room(id) == 0;
+    let known = if first { count.max(need) } else { count };
+    if first {
         keep_need(vm, proto, header, u32::from(count));
-        let exact = samples(word) >= SAMPLES && count <= seen;
-        return (count.max(seen), exact);
+    } else {
+        header.aux_u32 = (word & !0xFF) | u32::from(late.max(count.min(0xFF))) | RECORD;
+        vm.heap.set_header(proto, &header);
     }
-    (count, false)
+    // Shared prototypes can mix small and large object kinds, so an outlier's late count only
+    // applies once a doubling buffer for this object would reach the same size class.
+    let inline = u16::from(vm.heap.inline_cap(id));
+    let limit = known.saturating_sub(inline).next_power_of_two().max(8);
+    if late > known && late.saturating_sub(inline) <= limit {
+        return (late, settled);
+    }
+    (known, first && settled && count <= need)
 }
 
 #[cfg(test)]
@@ -262,6 +280,26 @@ mod tests {
         assert_eq!(room(&mut wide, "make()"), 8);
         assert_eq!(total(Event::Buffer) - before, 1);
         assert_eq!(probe_outside_room(&mut wide), 12);
+    }
+
+    #[test]
+    fn outlier_post_ctor_growth_does_not_bloat_small_siblings() {
+        let mut engine = Engine::new().expect("engine");
+        let ctor: String = (0..8).map(|i| format!("this.p{i} = {i};")).collect();
+        let extra: String = (8..50).map(|i| format!("big.p{i} = {i};")).collect();
+        let setup = format!(
+            "function Node() {{ {ctor} }}
+             for (var i = 0; i < 10; i++) {{ var n = new Node(); n.p8 = 8; }}
+             var big = new Node();
+             {extra}
+             var small = new Node();
+             small.p8 = 8;
+             globalThis.probe = small;
+             big.p49 === 49 && small.p8 === 8"
+        );
+        assert_eq!(engine.eval_script(&setup).expect("setup"), "true");
+        assert_eq!(room(&mut engine, "small"), 8);
+        assert_eq!(probe_outside_room(&mut engine), 2);
     }
 
     #[test]
