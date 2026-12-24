@@ -202,3 +202,22 @@ test("navigator.sendBeacon resolves relative URLs against <base href>", async ({
   });
   expect(withoutBase).toEqual({ returned: false, error: "TypeError" });
 });
+
+test("relative URLs keep resolving against the current document while a navigation is pending", async ({
+  page,
+  cdpSession: cdp,
+}) => {
+  await page.goto(docUrl("<p>pending</p>"), { waitUntil: "load" });
+  const reply = await cdp.send("Runtime.evaluate", {
+    expression: `(() => {
+      location.href = ${JSON.stringify(`${CROSS_ORIGIN}/login`)};
+      return { baseURI: document.baseURI, requestUrl: new Request("/chunk.js").url };
+    })()`,
+    returnByValue: true,
+  });
+  expect(reply.exceptionDetails).toBeUndefined();
+  expect(reply.result.value).toEqual({
+    baseURI: docUrl("<p>pending</p>"),
+    requestUrl: `${ORIGIN}/chunk.js`,
+  });
+}, 60_000);
