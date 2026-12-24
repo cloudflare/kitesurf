@@ -1,4 +1,4 @@
-From 904c793f2dfc78d8dbf38a3085e5685389b185b3 Mon Sep 17 00:00:00 2001
+From b8fa5ac347a30f56b6deb2a954aa2a6b2b7eb2e8 Mon Sep 17 00:00:00 2001
 From: bpereira <bpereira@cloudflare.com>
 Date: Wed, 16 Dec 2026 18:25:04 +0000
 Subject: [PATCH] Expand fast-tag and quoted-attribute entity paths
@@ -19,13 +19,20 @@ completion paths, and share the SIMD name/value scanners across call
 sites to cut code size and register spills in the hot tag fast path.
 
 Signed-off-by: bpereira <bpereira@cloudflare.com>
+
+
+Extend the slice fast path to pre, listing, table, table sections, caption,
+input, hr, button, select, applet, marquee, object and head metadata without
+encoding attributes, add the matching table end-tag fast paths, keep the
+tokenizer attribute scratch buffer on discard, and truncate the formatting
+attribute arena when a lazy entry is popped from its tail.
 ---
  src/tokenizer/interface.rs |   19 +
- src/tokenizer/mod.rs       | 1773 ++++++++++++++++++++++++------------
- src/tree_builder/mod.rs    |  357 +++++---
+ src/tokenizer/mod.rs       | 1775 ++++++++++++++++++++++++------------
+ src/tree_builder/mod.rs    |  534 ++++++++---
  src/tree_builder/rules.rs  |  487 +++++-----
- src/tree_builder/types.rs  |   63 +-
- 5 files changed, 1710 insertions(+), 989 deletions(-)
+ src/tree_builder/types.rs  |   73 +-
+ 5 files changed, 1897 insertions(+), 991 deletions(-)
 
 diff --git a/src/tokenizer/interface.rs b/src/tokenizer/interface.rs
 index 7d6bf64..8c329c6 100644
@@ -58,7 +65,7 @@ index 7d6bf64..8c329c6 100644
      let mut a = a.to_vec();
      let mut b = b.to_vec();
 diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
-index 236569e..904b3fd 100644
+index 236569e..9c30b74 100644
 --- a/src/tokenizer/mod.rs
 +++ b/src/tokenizer/mod.rs
 @@ -56,6 +56,20 @@ enum FastTagOutcome {
@@ -100,6 +107,15 @@ index 236569e..904b3fd 100644
          }
      }
  
+@@ -540,7 +554,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         self.current_tag_name.borrow_mut().clear();
+         self.current_tag_self_closing.set(false);
+         self.current_tag_had_duplicate_attributes.set(false);
+-        *self.current_tag_attrs.borrow_mut() = vec![];
++        self.current_tag_attrs.borrow_mut().clear();
+     }
+ 
+     fn create_tag(&self, kind: TagKind, c: char) {
 @@ -740,6 +754,83 @@ macro_rules! eat_exact ( ($me:expr, $input:expr, $pat:expr) => (
      unwrap_or_return!($me.eat($input, $pat, u8::eq), ProcessResult::Suspend)
  ));
@@ -2166,7 +2182,7 @@ index 236569e..904b3fd 100644
  
      #[cfg(any(
 diff --git a/src/tree_builder/mod.rs b/src/tree_builder/mod.rs
-index 46fd3c7..1ba289a 100644
+index 46fd3c7..1996610 100644
 --- a/src/tree_builder/mod.rs
 +++ b/src/tree_builder/mod.rs
 @@ -196,9 +196,12 @@ pub struct TreeBuilder<Handle, Sink> {
@@ -2222,7 +2238,16 @@ index 46fd3c7..1ba289a 100644
                      let name = self.sink.elem_name(h);
                      match *name.ns() {
                          ns!(html) => print!(" {}", name.local_name()),
-@@ -710,15 +719,11 @@ where
+@@ -702,6 +711,8 @@ where
+                 | InsertionMode::InCell
+                 | InsertionMode::InCaption
+                 | InsertionMode::InRow
++                | InsertionMode::InTableBody
++                | InsertionMode::InTable
+         ) {
+             return false;
+         }
+@@ -710,15 +721,11 @@ where
              return false;
          };
          let elem_name = self.sink.elem_name(top);
@@ -2240,7 +2265,7 @@ index 46fd3c7..1ba289a 100644
                  drop(elem_name);
                  open.pop();
                  self.mode.set(InsertionMode::InTableBody);
-@@ -726,9 +731,7 @@ where
+@@ -726,9 +733,7 @@ where
              }
              return false;
          }
@@ -2251,16 +2276,43 @@ index 46fd3c7..1ba289a 100644
              drop(elem_name);
              open.pop();
              drop(open);
-@@ -736,7 +739,7 @@ where
+@@ -736,7 +741,34 @@ where
              self.mode.set(InsertionMode::InRow);
              return true;
          }
 -        let kind = classify_fast_end_tag(local);
++        if mode == InsertionMode::InTableBody
++            && matches!(name_bytes, b"tbody" | b"tfoot" | b"thead")
++        {
++            drop(elem_name);
++            open.pop();
++            self.mode.set(InsertionMode::InTable);
++            return true;
++        }
++        if mode == InsertionMode::InTable && matches!(name_bytes, b"table") {
++            drop(elem_name);
++            open.pop();
++            drop(open);
++            let new_mode = self.reset_insertion_mode();
++            self.mode.set(new_mode);
++            return true;
++        }
++        if mode == InsertionMode::InCaption && matches!(name_bytes, b"caption") {
++            drop(elem_name);
++            open.pop();
++            drop(open);
++            self.clear_active_formatting_to_marker();
++            self.mode.set(InsertionMode::InTable);
++            return true;
++        }
++        if matches!(mode, InsertionMode::InTableBody | InsertionMode::InTable) {
++            return false;
++        }
 +        let kind = classify_fast_end_tag_bytes(name_bytes);
          drop(elem_name);
          match kind {
              Some(FastEndTag::Simple) => {
-@@ -753,8 +756,11 @@ where
+@@ -753,11 +785,16 @@ where
                  let mut af = self.active_formatting.borrow_mut();
                  let fast_ok = matches!(
                      af.last(),
@@ -2273,8 +2325,14 @@ index 46fd3c7..1ba289a 100644
 +                    ) if self.sink.same_node(top, h)
                  );
                  if fast_ok {
-                     af.pop();
-@@ -768,7 +774,7 @@ where
+-                    af.pop();
++                    if let Some(FormatEntry::LazyElement(_, _, start, end)) = af.pop() {
++                        self.fmt_attr_arena.borrow_mut().truncate_entry(start, end);
++                    }
+                     open.pop();
+                     true
+                 } else {
+@@ -768,7 +805,7 @@ where
          }
      }
  
@@ -2283,7 +2341,169 @@ index 46fd3c7..1ba289a 100644
      fn try_process_fast_start_tag(
          &self,
          name: &LocalName,
-@@ -950,7 +956,7 @@ where
+@@ -815,6 +852,60 @@ where
+             }
+             return false;
+         }
++        if mode == InsertionMode::InHead {
++            match *name {
++                local_name!("base")
++                | local_name!("basefont")
++                | local_name!("bgsound")
++                | local_name!("link")
++                | local_name!("meta") => {
++                    let has_encoding_attr = attrs.iter().any(|(local, _, _)| {
++                        *local == local_name!("charset")
++                            || *local == local_name!("http-equiv")
++                    });
++                    if has_encoding_attr {
++                        return false;
++                    }
++                    return self.create_element_slices(name, buf, attrs).is_some();
++                },
++                _ => return false,
++            }
++        }
++        if mode == InsertionMode::InTable {
++            if self_closing {
++                return false;
++            }
++            match *name {
++                local_name!("caption") => {
++                    self.pop_until_current(table_scope);
++                    if self.insert_element_slices(name, buf, attrs).is_none() {
++                        return false;
++                    }
++                    self.active_formatting
++                        .borrow_mut()
++                        .push(FormatEntry::Marker);
++                    self.mode.set(InsertionMode::InCaption);
++                    return true;
++                },
++                local_name!("colgroup") => {
++                    self.pop_until_current(table_scope);
++                    if self.insert_element_slices(name, buf, attrs).is_none() {
++                        return false;
++                    }
++                    self.mode.set(InsertionMode::InColumnGroup);
++                    return true;
++                },
++                local_name!("tbody") | local_name!("tfoot") | local_name!("thead") => {
++                    self.pop_until_current(table_scope);
++                    if self.insert_element_slices(name, buf, attrs).is_none() {
++                        return false;
++                    }
++                    self.mode.set(InsertionMode::InTableBody);
++                    return true;
++                },
++                _ => return false,
++            }
++        }
+         if !matches!(
+             mode,
+             InsertionMode::InBody | InsertionMode::InCell | InsertionMode::InCaption
+@@ -841,6 +932,38 @@ where
+             local_name!("param") | local_name!("source") | local_name!("track") => {
+                 return self.create_element_slices(name, buf, attrs).is_some();
+             },
++            local_name!("hr") => {
++                if self.in_scope_named(default_scope, local_name!("select")) {
++                    return false;
++                }
++                self.close_p_element_in_button_scope();
++                if self.create_element_slices(name, buf, attrs).is_some() {
++                    self.frameset_ok.set(false);
++                    return true;
++                }
++                return false;
++            },
++            local_name!("input") => {
++                if self.is_fragment()
++                    || self.in_scope_named(default_scope, local_name!("select"))
++                {
++                    return false;
++                }
++                let is_hidden = attrs.iter().any(|(local, vs, ve)| {
++                    *local == local_name!("type")
++                        && buf
++                            .get(*vs as usize..*ve as usize)
++                            .is_some_and(|v| v.eq_ignore_ascii_case("hidden"))
++                });
++                self.reconstruct_active_formatting_elements();
++                if self.create_element_slices(name, buf, attrs).is_some() {
++                    if !is_hidden {
++                        self.frameset_ok.set(false);
++                    }
++                    return true;
++                }
++                return false;
++            },
+             _ => {},
+         }
+         if self_closing {
+@@ -917,6 +1040,61 @@ where
+                 self.close_p_element_in_button_scope();
+                 self.insert_element_slices(name, buf, attrs).is_some()
+             },
++            local_name!("pre") | local_name!("listing") => {
++                self.close_p_element_in_button_scope();
++                if self.insert_element_slices(name, buf, attrs).is_none() {
++                    return false;
++                }
++                self.ignore_lf.set(true);
++                self.frameset_ok.set(false);
++                true
++            },
++            local_name!("button") => {
++                if self.in_scope_named(default_scope, local_name!("button")) {
++                    return false;
++                }
++                self.reconstruct_active_formatting_elements();
++                if self.insert_element_slices(name, buf, attrs).is_none() {
++                    return false;
++                }
++                self.frameset_ok.set(false);
++                true
++            },
++            local_name!("select") => {
++                if self.is_fragment()
++                    || self.in_scope_named(default_scope, local_name!("select"))
++                {
++                    return false;
++                }
++                self.reconstruct_active_formatting_elements();
++                if self.insert_element_slices(name, buf, attrs).is_none() {
++                    return false;
++                }
++                self.frameset_ok.set(false);
++                true
++            },
++            local_name!("applet") | local_name!("marquee") | local_name!("object") => {
++                self.reconstruct_active_formatting_elements();
++                if self.insert_element_slices(name, buf, attrs).is_none() {
++                    return false;
++                }
++                self.active_formatting
++                    .borrow_mut()
++                    .push(FormatEntry::Marker);
++                self.frameset_ok.set(false);
++                true
++            },
++            local_name!("table") => {
++                if self.quirks_mode.get() != Quirks {
++                    self.close_p_element_in_button_scope();
++                }
++                if self.insert_element_slices(name, buf, attrs).is_none() {
++                    return false;
++                }
++                self.frameset_ok.set(false);
++                self.mode.set(InsertionMode::InTable);
++                true
++            },
+             local_name!("span")
+             | local_name!("label")
+             | local_name!("cite")
+@@ -950,7 +1128,7 @@ where
              | local_name!("tt")
              | local_name!("u") => {
                  self.reconstruct_active_formatting_elements();
@@ -2292,7 +2512,7 @@ index 46fd3c7..1ba289a 100644
              },
              local_name!("a") => {
                  let no_open_a = {
-@@ -963,7 +969,10 @@ where
+@@ -963,7 +1141,10 @@ where
                                  ok = false;
                                  break;
                              },
@@ -2304,7 +2524,7 @@ index 46fd3c7..1ba289a 100644
                                  ok = false;
                                  break;
                              },
-@@ -976,7 +985,7 @@ where
+@@ -976,7 +1157,7 @@ where
                      return false;
                  }
                  self.reconstruct_active_formatting_elements();
@@ -2313,7 +2533,7 @@ index 46fd3c7..1ba289a 100644
              },
              ref other if other.as_bytes().contains(&b'-') => {
                  self.reconstruct_active_formatting_elements();
-@@ -1005,7 +1014,7 @@ where
+@@ -1005,7 +1186,7 @@ where
      Handle: Clone,
      Sink: FastTreeSink<Handle = Handle>,
  {
@@ -2322,7 +2542,7 @@ index 46fd3c7..1ba289a 100644
      fn create_element_slices(
          &self,
          name: &LocalName,
-@@ -1045,15 +1054,16 @@ where
+@@ -1045,15 +1226,16 @@ where
          Some(())
      }
  
@@ -2341,7 +2561,7 @@ index 46fd3c7..1ba289a 100644
                  let af = self.active_formatting.borrow();
                  let mut found = false;
                  for entry in af.iter().rev() {
-@@ -1063,7 +1073,10 @@ where
+@@ -1063,7 +1245,10 @@ where
                              found = true;
                              break;
                          },
@@ -2353,7 +2573,7 @@ index 46fd3c7..1ba289a 100644
                              found = true;
                              break;
                          },
-@@ -1085,36 +1098,22 @@ where
+@@ -1085,36 +1270,22 @@ where
                  return true;
              }
          }
@@ -2400,7 +2620,7 @@ index 46fd3c7..1ba289a 100644
          true
      }
  }
-@@ -1127,80 +1126,66 @@ enum FastEndTag {
+@@ -1127,80 +1298,66 @@ enum FastEndTag {
  }
  
  #[inline]
@@ -2539,7 +2759,7 @@ index 46fd3c7..1ba289a 100644
      }
  }
  
-@@ -1230,8 +1215,8 @@ impl<'a, Handle> Iterator for ActiveFormattingIter<'a, Handle> {
+@@ -1230,8 +1387,8 @@ impl<'a, Handle> Iterator for ActiveFormattingIter<'a, Handle> {
          match self.iter.next() {
              None | Some((_, &FormatEntry::Marker)) => None,
              Some((i, FormatEntry::Element(h, t))) => Some((i, h, t)),
@@ -2550,7 +2770,7 @@ index 46fd3c7..1ba289a 100644
              },
          }
      }
-@@ -1296,24 +1281,31 @@ where
+@@ -1296,24 +1453,31 @@ where
      /// Materializes any deferred formatting elements into full `FormatEntry::Element` entries
      /// before slow-path algorithms inspect or clone their `Tag` attributes.
      #[cold]
@@ -2594,7 +2814,7 @@ index 46fd3c7..1ba289a 100644
          }
          self.deferred_fmt.set(false);
      }
-@@ -1334,7 +1326,8 @@ where
+@@ -1334,7 +1498,8 @@ where
              .position(|n| match n {
                  FormatEntry::Marker => false,
                  FormatEntry::Element(ref handle, _)
@@ -2604,7 +2824,7 @@ index 46fd3c7..1ba289a 100644
                      self.sink.same_node(handle, element)
                  },
              })
-@@ -1418,9 +1411,13 @@ where
+@@ -1418,9 +1583,13 @@ where
                  (Some(cur), Some(FormatEntry::Element(fmt_h, fmt_tag))) => {
                      fmt_tag.name == subject && self.sink.same_node(fmt_h, cur)
                  },
@@ -2621,7 +2841,7 @@ index 46fd3c7..1ba289a 100644
                  _ => false,
              };
              if fast_ok {
-@@ -1433,6 +1430,7 @@ where
+@@ -1433,6 +1602,7 @@ where
      }
  
      #[cold]
@@ -2629,7 +2849,7 @@ index 46fd3c7..1ba289a 100644
      fn adoption_agency_slow(&self, subject: LocalName) {
          self.materialize_active_formatting();
          // 1.
-@@ -1555,8 +1553,8 @@ where
+@@ -1555,8 +1725,8 @@ where
                          assert!(self.sink.same_node(h, &node));
                          t.clone()
                      },
@@ -2640,7 +2860,7 @@ index 46fd3c7..1ba289a 100644
                      },
                      FormatEntry::Marker => panic!("Found marker during adoption agency"),
                  };
-@@ -1722,7 +1720,9 @@ where
+@@ -1722,7 +1892,9 @@ where
      fn is_marker_or_open(&self, entry: &FormatEntry<Handle>) -> bool {
          match *entry {
              FormatEntry::Marker => true,
@@ -2651,7 +2871,7 @@ index 46fd3c7..1ba289a 100644
                  .open_elems
                  .borrow()
                  .iter()
-@@ -1754,6 +1754,7 @@ where
+@@ -1754,6 +1926,7 @@ where
      }
  
      #[cold]
@@ -2659,7 +2879,7 @@ index 46fd3c7..1ba289a 100644
      fn reconstruct_active_formatting_elements_slow(&self) {
          self.materialize_active_formatting();
          // Step 3. Let entry be the last (most recently added) element in the list of active formatting elements.
-@@ -1784,7 +1785,7 @@ where
+@@ -1784,7 +1957,7 @@ where
              // to obtain new element.
              let tag = match self.active_formatting.borrow()[entry_index] {
                  FormatEntry::Element(_, ref t) => t.clone(),
@@ -2668,7 +2888,7 @@ index 46fd3c7..1ba289a 100644
                      unreachable!("reconstruct_active_formatting_elements_slow materializes entries")
                  },
                  FormatEntry::Marker => {
-@@ -2030,6 +2031,7 @@ where
+@@ -2030,6 +2203,7 @@ where
          res
      }
  
@@ -2676,7 +2896,7 @@ index 46fd3c7..1ba289a 100644
      fn process_chars_in_table(&self, token: Token) -> ProcessResult<Handle> {
          declare_tag_set!(table_outer = "table" "tbody" "tfoot" "thead" "tr");
          if self.current_node_in(table_outer) {
-@@ -2329,6 +2331,7 @@ where
+@@ -2329,6 +2503,7 @@ where
          let mut matches = 0usize;
          {
              let active_formatting = self.active_formatting.borrow();
@@ -2684,7 +2904,7 @@ index 46fd3c7..1ba289a 100644
              for (i, entry) in active_formatting.iter().enumerate().rev() {
                  let is_match = match entry {
                      FormatEntry::Marker => break,
-@@ -2341,6 +2344,14 @@ where
+@@ -2341,6 +2516,14 @@ where
                                  &self.sink.clone_element_attrs(handle),
                              )
                      },
@@ -2699,7 +2919,7 @@ index 46fd3c7..1ba289a 100644
                  };
                  if is_match {
                      first_match = Some(i);
-@@ -2349,13 +2360,69 @@ where
+@@ -2349,13 +2532,69 @@ where
              }
          }
          if matches >= 3 {
@@ -2772,6 +2992,16 @@ index 46fd3c7..1ba289a 100644
      fn create_formatting_element_for(&self, tag: Tag) -> Handle {
          // FIXME: This really wants unit tests.
          self.noahs_ark_remove(&tag);
+@@ -2377,6 +2616,9 @@ where
+         loop {
+             match self.active_formatting.borrow_mut().pop() {
+                 None | Some(FormatEntry::Marker) => break,
++                Some(FormatEntry::LazyElement(_, _, start, end)) => {
++                    self.fmt_attr_arena.borrow_mut().truncate_entry(start, end);
++                },
+                 _ => (),
+             }
+         }
 diff --git a/src/tree_builder/rules.rs b/src/tree_builder/rules.rs
 index 6e0c02f..f423075 100644
 --- a/src/tree_builder/rules.rs
@@ -3318,7 +3548,7 @@ index 6e0c02f..f423075 100644
          match token {
              Token::NullCharacter => {
 diff --git a/src/tree_builder/types.rs b/src/tree_builder/types.rs
-index 0bd2bee..3d53670 100644
+index 0bd2bee..3eb0649 100644
 --- a/src/tree_builder/types.rs
 +++ b/src/tree_builder/types.rs
 @@ -11,9 +11,10 @@
@@ -3333,7 +3563,7 @@ index 0bd2bee..3d53670 100644
  
  #[derive(PartialEq, Eq, Copy, Clone, Debug)]
  pub(crate) enum InsertionMode {
-@@ -99,9 +100,69 @@ pub(crate) enum FormatEntry<Handle> {
+@@ -99,9 +100,79 @@ pub(crate) enum FormatEntry<Handle> {
      /// until materialized via `FastTreeSink::clone_element_attrs` on Noah's Ark, reconstruction,
      /// or the slow adoption-agency path.
      DeferredElement(Handle, LocalName),
@@ -3365,6 +3595,16 @@ index 0bd2bee..3d53670 100644
 +    pub(crate) fn clear(&mut self) {
 +        self.attrs.clear();
 +        self.text.clear();
++    }
++
++    /// Drop a formatting element's arena slice when it is still at the tail.
++    pub(crate) fn truncate_entry(&mut self, start: u32, end: u32) {
++        if end as usize != self.attrs.len() || start == end {
++            return;
++        }
++        let text_end = self.attrs[start as usize].start as usize;
++        self.attrs.truncate(start as usize);
++        self.text.truncate(text_end);
 +    }
 +
 +    pub(crate) fn push_slices(
