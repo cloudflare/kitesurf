@@ -185,7 +185,15 @@ impl Alignment {
     pub fn finish_line(&mut self) -> (f32, f32) {
         let mut at_edges = (0.0f32, 0.0f32);
         // A group is opened after the one around it, so its index is higher.
-        self.used.sort_unstable();
+        for at in 1..self.used.len() {
+            let value = self.used[at];
+            let mut hole = at;
+            while hole > 0 && self.used[hole - 1] > value {
+                self.used[hole] = self.used[hole - 1];
+                hole -= 1;
+            }
+            self.used[hole] = value;
+        }
         for position in (0..self.used.len()).rev() {
             let index = self.used[position] as usize;
             let group = self.groups[index];
@@ -291,6 +299,14 @@ impl BaselineShift {
     /// The bits of the shift and its group, for a cache key.
     pub(super) fn bits(self) -> (u32, u32) {
         (self.shift.to_bits(), self.group)
+    }
+
+    /// A shift from the bits that `bits` returned.
+    pub(super) fn from_bits(shift: u32, group: u32) -> Self {
+        Self {
+            shift: f32::from_bits(shift),
+            group,
+        }
     }
 
     fn index(self) -> Option<usize> {
