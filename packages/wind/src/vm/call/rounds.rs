@@ -223,7 +223,10 @@ fn dense_length(vm: &Vm, array: ObjectId) -> Option<u32> {
     if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
         return None;
     }
-    match vm.heap.elements.get(header.elements?)? {
+    let Some(elements) = header.elements else {
+        return Some(0);
+    };
+    match vm.heap.elements.get(elements)? {
         ElementsKind::Sparse(_) => None,
         kind => Some(kind.len()),
     }
@@ -237,8 +240,13 @@ fn new_list(vm: &mut Vm, source: Value, length: u32) -> Option<Value> {
     }
     let list = array_with_len(vm, length).ok()?;
     if length == 0 {
-        let elements = vm.heap.elements_of(list.as_object()?)?;
-        *vm.heap.elements.get_mut(elements)? = ElementsKind::PackedValues(Vec::new());
+        let id = list.as_object()?;
+        let elements = vm
+            .heap
+            .alloc_elements(ElementsKind::PackedValues(Vec::new()));
+        let mut header = vm.heap.header(id);
+        header.elements = Some(elements);
+        vm.heap.set_header(id, &header);
     }
     Some(list)
 }

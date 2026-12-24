@@ -217,7 +217,7 @@ fn elements_promotion_and_holes_and_sparse() {
         arena.get(holes),
         Some(ElementsKind::PackedValues(_))
     ));
-    let sparse_id = arena.alloc(ElementsKind::Sparse(SparseElements::default()));
+    let sparse_id = arena.alloc(ElementsKind::Sparse(Box::default()));
     assert!(arena.set_elem(sparse_id, 1000, Value::TRUE));
     assert_eq!(arena.get_elem(sparse_id, 1000), Some(Value::TRUE));
     assert_eq!(arena.get_elem(sparse_id, 1), None);
@@ -758,7 +758,7 @@ fn numbers_in_an_old_array_do_not_concern_the_collector() {
     let ints = arena.alloc(ElementsKind::PackedI32(vec![1, 2]));
     let floats = arena.alloc(ElementsKind::PackedF64(vec![0.5]));
     let mixed = arena.alloc(ElementsKind::PackedValues(vec![Value::NULL, Value::EMPTY]));
-    let sparse = arena.alloc(ElementsKind::Sparse(SparseElements::with_len(4)));
+    let sparse = arena.alloc(ElementsKind::Sparse(Box::new(SparseElements::with_len(4))));
     let all = [ints, floats, mixed, sparse];
     arena.slots.begin_collection(true, |_, _| {});
     for id in all {
@@ -894,4 +894,94 @@ fn settle_handles_duplicate_free_and_unresized_slots() {
     assert_eq!(arena.settle(kept), None);
     assert_eq!(arena.settle(freed), None);
     assert_eq!(arena.settle(999), None);
+}
+
+#[test]
+fn empty_arrays_omit_elements_slot_and_preserve_edge_cases() {
+    for expr in [
+        "[]",
+        "new Array()",
+        "Array(0)",
+        "Object.keys({})",
+        "''.split('', 0)",
+        "[1].slice(1)",
+    ] {
+        let mut engine = crate::Engine::new().expect("engine");
+        let value = engine.eval_value(expr).expect(expr);
+        let id = value.as_object().expect(expr);
+        assert_eq!(engine.realm().vm.heap.elements_of(id), None, "{expr}");
+    }
+    let mut engine = crate::Engine::new().expect("engine");
+    let script = r#"(() => {
+        const a = [];
+        const log = [
+            a.length, a.pop(), a.indexOf(1), a.includes(1), a.lastIndexOf(1),
+            a.join(","), a.join(), a.concat([1])[0], [...a].length,
+            a.map(x => x).length, a.filter(() => true).length,
+        ];
+        a.push(10);
+        log.push(a.length, a[0]);
+        const b = [];
+        b[0] = 42;
+        log.push(b.length, b[0]);
+        Object.defineProperty(Array.prototype, "0", {
+            set(v) { log.push("set:" + v); },
+            configurable: true,
+        });
+        try {
+            const c = [];
+            c.push(7);
+            const d = [];
+            d[0] = 8;
+            log.push("lens:" + c.length + "," + d.length);
+        } finally {
+            delete Array.prototype[0];
+        }
+        try {
+            [].join({ toString() { throw new Error("sep-err"); } });
+            log.push("no-throw");
+        } catch (e) {
+            log.push(e.message);
+        }
+        try {
+            [].join(Symbol("s"));
+            log.push("no-sym");
+        } catch (e) {
+            log.push(e.name);
+        }
+        const sp = new Array(200000);
+        sp[199999] = 9;
+        log.push(sp.length, sp[199999], 0 in sp);
+        return log.join("|");
+    })()"#;
+    let output = engine.eval_script(script).expect("script");
+    let expected = concat!(
+        "0||-1|false|-1|||1|0|0|0|1|10|1|42|set:7|set:8|lens:1,0|sep-err|",
+        "TypeError|200000|9|false"
+    );
+    assert_eq!(output, expected);
+    assert_eq!(engine.realm().vm.heap.miscounted(), []);
+}
+
+#[test]
+fn old_empty_array_first_write_retains_young_element_across_gc() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script("var oldPush = []; var oldIdx = [];")
+        .expect("init");
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    engine
+        .eval_script("oldPush.push({ k: 77 }); oldIdx[0] = { k: 88 };")
+        .expect("write");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("oldPush[0].k + ',' + oldIdx[0].k")
+            .expect("read"),
+        "77,88"
+    );
+    assert_eq!(engine.realm().vm.heap.miscounted(), []);
 }

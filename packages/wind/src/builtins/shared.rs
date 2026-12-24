@@ -55,15 +55,15 @@ pub(crate) fn finish_split_array(
     share: bool,
 ) -> (Value, Option<(ObjectId, ElementsId)>) {
     let len = parts.len();
-    let kind = if len == 0 {
-        ElementsKind::Empty
-    } else {
-        ElementsKind::PackedValues(parts)
-    };
-    let elements = vm.heap.alloc_elements(kind);
     let mut header = vm.heap.header(holder);
+    if len == 0 {
+        header.proto = vm.intrinsics.array_proto;
+        vm.heap.set_header(holder, &header);
+        return (Value::from_object(holder), None);
+    }
+    let elements = vm.heap.alloc_elements(ElementsKind::PackedValues(parts));
     header.elements = Some(elements);
-    if share && len > 0 && len <= MAX_SHARED_ELEMENTS_LEN {
+    if share && len <= MAX_SHARED_ELEMENTS_LEN {
         vm.heap.set_header(holder, &header);
         let array = alloc_shared_array(vm, holder, elements);
         return (array, Some((holder, elements)));

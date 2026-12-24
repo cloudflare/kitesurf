@@ -358,12 +358,10 @@ fn single_byte_sep(
 /// Builds a dense string array directly, skipping `elements_from_owned`'s numeric scan.
 /// Caller must allocate before creating unrooted strings so `gc_zeal` sees only live roots.
 fn make_string_array(vm: &mut Vm, id: crate::value::ObjectId, parts: Vec<Value>) -> Value {
-    let kind = if parts.is_empty() {
-        ElementsKind::Empty
-    } else {
-        ElementsKind::PackedValues(parts)
-    };
-    let elements = vm.heap.alloc_elements(kind);
+    if parts.is_empty() {
+        return Value::from_object(id);
+    }
+    let elements = vm.heap.alloc_elements(ElementsKind::PackedValues(parts));
     let mut header = vm.heap.header(id);
     header.elements = Some(elements);
     vm.heap.set_header(id, &header);

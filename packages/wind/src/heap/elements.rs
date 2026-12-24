@@ -85,8 +85,11 @@ pub enum ElementsKind {
     /// Dense boxed values; holes are `Value::EMPTY`.
     PackedValues(Vec<Value>),
     /// Sparse index-to-value map.
-    Sparse(SparseElements),
+    Sparse(Box<SparseElements>),
 }
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<Option<ElementsKind>>() == 16);
 
 fn insert_value_at(data: &mut Vec<Value>, index: u32, value: Value) {
     let position = index as usize;
@@ -129,7 +132,10 @@ impl super::arena::BufferBytes for ElementsKind {
             Self::PackedI32(data) => data.capacity() * core::mem::size_of::<i32>(),
             Self::PackedF64(data) => data.capacity() * core::mem::size_of::<f64>(),
             Self::PackedValues(data) => data.capacity() * core::mem::size_of::<Value>(),
-            Self::Sparse(map) => map.capacity() * (core::mem::size_of::<(u32, Value)>() + 1),
+            Self::Sparse(map) => {
+                core::mem::size_of::<SparseElements>()
+                    + map.capacity() * (core::mem::size_of::<(u32, Value)>() + 1)
+            }
         }
     }
 }
@@ -272,7 +278,7 @@ impl ElementsKind {
 
     /// Converts dense storage into a sparse map with a logical array length.
     pub fn into_sparse(self, length: u32) -> Self {
-        let mut map = SparseElements::with_len(length);
+        let mut map = Box::new(SparseElements::with_len(length));
         match self {
             Self::Empty => {}
             Self::PackedI32(data) => {
