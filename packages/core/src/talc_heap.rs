@@ -16,6 +16,9 @@ const WORD_SIZE: usize = core::mem::size_of::<usize>();
 const TAG_SIZE: usize = WORD_SIZE;
 const MIN_CHUNK_SIZE: usize = 3 * WORD_SIZE;
 const INIT_META: usize = 2 * TAG_SIZE + 2 * (usize::BITS as usize) * WORD_SIZE;
+// Guard covers talc 4.4.3 boundary tags and free-chunk list links; the zero proof depends on
+// this version, so re-check talc's claim/extend/malloc writes when raising the dependency.
+const ZERO_GUARD: usize = 64;
 const TOP_OLD_MIN: usize = 128 * 1024;
 const TOP_MIN: usize = 256 * 1024;
 const GAP_MIN: usize = 256 * 1024;
@@ -74,6 +77,9 @@ pub(crate) trait PageSource {
     // SAFETY: growing returns the previous memory end, or null on failure, without moving it.
     // `pages` must fit the source's remaining capacity.
     unsafe fn grow(&mut self, pages: usize) -> *mut u8;
+    fn grown_zeroed(&self) -> bool {
+        cfg!(target_arch = "wasm32")
+    }
 }
 fn align_up_by(addr: usize, align: usize) -> Option<usize> {
     let mask = align.checked_sub(1).filter(|&mask| align & mask == 0)?;
@@ -92,17 +98,13 @@ fn pages_for(bytes: usize) -> Option<(usize, usize)> {
     let pages = bytes.checked_add(WASM_PAGE - 1)? / WASM_PAGE;
     Some((pages, pages.checked_mul(WASM_PAGE)?))
 }
-struct HeapOom<P>(P, Span, *mut u8, bool, TopBlock, bool);
+// Field 6 (`fresh_from`) is the pre-grow memory end of the last growth inside `alloc`.
+// Nothing except talc's own tags may be written above `fresh_from` before `alloc` returns.
+struct HeapOom<P>(P, Span, *mut u8, bool, TopBlock, bool, usize);
 impl<P> HeapOom<P> {
+    #[rustfmt::skip]
     const fn new(pages: P) -> Self {
-        Self(
-            pages,
-            Span::empty(),
-            null_mut(),
-            false,
-            TopBlock::EMPTY,
-            false,
-        )
+        Self(pages, Span::empty(), null_mut(), false, TopBlock::EMPTY, false, 0)
     }
 }
 impl<P: PageSource> HeapOom<P> {
@@ -119,68 +121,37 @@ impl<P: PageSource> HeapOom<P> {
         if mem_end != self.0.end_addr() {
             return Err(());
         }
-        let need = target.checked_sub(mem_end).ok_or(())?;
-        let Some((pages, total)) = pages_for(need) else {
-            return Err(());
-        };
+        let (pages, mut total) = pages_for(target - mem_end).ok_or(())?;
         // SAFETY: the page source grows past its current end and returns that old end.
         // `pages_for` bounds the request and a failed grow leaves memory unchanged.
         let base = unsafe { self.0.grow(pages) };
         if base.is_null() || base as usize != mem_end {
             return Err(());
         }
-        let mut total = total;
         if (base as usize).wrapping_add(total) == 0 {
             total -= WORD_SIZE;
         }
+        self.6 = mem_end;
         self.2 = base.wrapping_add(total);
-        if target > self.2 as usize {
-            return Err(());
-        }
-        Ok(())
+        (target <= self.2 as usize).then_some(()).ok_or(())
     }
     // SAFETY: `target_acme` and `min_acme` are at or above the current heap acme.
     // The page source only grows past `mem_end` and returns the new end on success.
     unsafe fn grow_mem_to(&mut self, target_acme: usize, min_acme: usize) -> Result<*mut u8, ()> {
         let old_acme_ptr = self.1.get_base_acme().ok_or(())?.1;
         let old_acme = old_acme_ptr as usize;
-        let mem_end = self.2 as usize;
-        let mut chosen = target_acme;
-        while chosen > mem_end {
-            if mem_end != self.0.end_addr() {
-                return Err(());
-            }
-            let need = chosen.checked_sub(mem_end).ok_or(())?;
-            let Some((pages, total)) = pages_for(need) else {
-                if chosen > min_acme {
-                    chosen = min_acme;
-                    continue;
-                }
-                return Err(());
-            };
-            // SAFETY: the page source grows past its current end and returns that old end.
-            // `pages_for` bounds the request and a failed grow leaves memory unchanged.
-            let base = unsafe { self.0.grow(pages) };
-            if base.is_null() {
-                if chosen > min_acme {
-                    chosen = min_acme;
-                    continue;
-                }
-                return Err(());
-            }
-            if base as usize != mem_end {
-                return Err(());
-            }
-            let mut total = total;
-            if (base as usize).wrapping_add(total) == 0 {
-                total -= WORD_SIZE;
-            }
-            self.2 = base.wrapping_add(total);
-            if chosen > self.2 as usize {
-                return Err(());
-            }
-            return Ok(old_acme_ptr.wrapping_add(chosen - old_acme));
-        }
+        // SAFETY: `target_acme` and `min_acme` lie at or above the current heap acme.
+        // Falling back to `min_acme` retries a smaller grow without mutating live blocks.
+        let chosen = if unsafe { self.grow_raw_mem_to(target_acme) }.is_ok() {
+            target_acme
+        } else if min_acme < target_acme
+            && self.2 as usize == self.0.end_addr()
+            && unsafe { self.grow_raw_mem_to(min_acme) }.is_ok()
+        {
+            min_acme
+        } else {
+            return Err(());
+        };
         Ok(old_acme_ptr.wrapping_add(chosen - old_acme))
     }
     fn first_heap(talc: &mut Talc<Self>, layout: Layout) -> Result<(), ()> {
@@ -220,6 +191,8 @@ impl<P: PageSource> HeapOom<P> {
         let oom = &mut talc.oom_handler;
         oom.1 = claimed;
         oom.2 = mem_end;
+        #[cfg(target_arch = "wasm32")]
+        wind::heap::set_zeroed_bytes_alloc(crate::swap_alloc::try_alloc_zeroed_vec);
         if !oom.4.base.is_null() {
             oom.4.at_end = false;
         }
@@ -358,6 +331,7 @@ impl<P: PageSource> HeapOom<P> {
 }
 impl<P: PageSource> OomHandler for HeapOom<P> {
     fn handle_oom(talc: &mut Talc<Self>, layout: Layout) -> Result<(), ()> {
+        talc.oom_handler.6 = 0;
         if talc.oom_handler.5 {
             return Err(());
         }
@@ -370,17 +344,43 @@ impl<P: PageSource> OomHandler for HeapOom<P> {
         Self::extend_heap(talc, layout)
     }
 }
-pub(crate) struct TalcHeap<P: PageSource>(Talc<HeapOom<P>>);
+// SAFETY: `ptr` is live for `size` bytes; bytes at `>= fresh` outside `ZERO_GUARD`
+// came from the last zeroed grow untouched except by talc's boundary tags.
+#[rustfmt::skip]
+unsafe fn zero_allocated(ptr: *mut u8, size: usize, fresh: usize, zero_pages: bool) -> usize {
+    let (start, end) = (ptr as usize, ptr as usize + size);
+    let clean_start = fresh.max(start).saturating_add(ZERO_GUARD);
+    let clean_end = end.saturating_sub(ZERO_GUARD);
+    // SAFETY: every write stays in `start..end`, leaving only virgin zeroed pages;
+    // the debug/test slice reads the same `size` initialized bytes to verify zeros.
+    unsafe {
+        let skipped = if zero_pages && fresh != 0 && clean_start < clean_end {
+            ptr.write_bytes(0, clean_start - start);
+            ptr.add(clean_end - start).write_bytes(0, end - clean_end);
+            clean_end - clean_start
+        } else {
+            ptr.write_bytes(0, size);
+            0
+        };
+        #[cfg(any(test, debug_assertions))]
+        assert!(core::slice::from_raw_parts(ptr, size).iter().all(|&b| b == 0));
+        skipped
+    }
+}
+pub(crate) struct TalcHeap<P: PageSource>(Talc<HeapOom<P>>, #[cfg(test)] usize);
 impl<P: PageSource> TalcHeap<P> {
+    #[rustfmt::skip]
     pub(crate) const fn new(pages: P) -> Self {
-        Self(Talc::new(HeapOom::new(pages)))
+        Self(Talc::new(HeapOom::new(pages)), #[cfg(test)] 0)
     }
     // SAFETY: `layout` has a nonzero size and the caller upholds `GlobalAlloc::alloc`.
     // The returned pointer is live for `layout` and must be freed with the same layout.
+    #[rustfmt::skip]
     pub(crate) unsafe fn alloc(&mut self, layout: Layout, zeroed: bool) -> *mut u8 {
         if layout.size() > isize::MAX as usize {
             return null_mut();
         }
+        self.0.oom_handler.6 = 0;
         // SAFETY: `layout` is valid and talc owns all blocks it hands out.
         // Zeroing covers only the freshly allocated block returned by talc.
         unsafe {
@@ -388,7 +388,10 @@ impl<P: PageSource> TalcHeap<P> {
                 return null_mut();
             };
             if zeroed {
-                ptr.as_ptr().write_bytes(0, layout.size());
+                let (f, z) = (self.0.oom_handler.6, self.0.oom_handler.0.grown_zeroed());
+                let s = zero_allocated(ptr.as_ptr(), layout.size(), f, z);
+                #[cfg(test)] { self.1 += s; }
+                let _ = s;
             }
             ptr.as_ptr()
         }

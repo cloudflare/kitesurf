@@ -895,3 +895,22 @@ fn settle_handles_duplicate_free_and_unresized_slots() {
     assert_eq!(arena.settle(freed), None);
     assert_eq!(arena.settle(999), None);
 }
+#[test]
+fn try_alloc_zeroed_bytes_and_array_buffer_oom() {
+    assert_eq!(try_alloc_zeroed_bytes(0), Some(Vec::new()));
+    let buf = try_alloc_zeroed_bytes(4096).expect("4 KiB buffer");
+    assert_eq!(buf.len(), 4096);
+    assert!(buf.iter().all(|&byte| byte == 0));
+    assert_eq!(try_alloc_zeroed_bytes(usize::MAX), None);
+    let ok = crate::eval_fresh(
+        "new ArrayBuffer(0).byteLength === 0 && \
+         new Uint8Array(new ArrayBuffer(4096)).every(x => x === 0)",
+    )
+    .expect("zeroed ArrayBuffer");
+    assert_eq!(ok, "true");
+    let err = crate::eval_fresh(
+        "(() => { try { new ArrayBuffer(4294967296); return 'ok'; } catch (e) { return e.name; } })()",
+    )
+    .expect("oversized ArrayBuffer");
+    assert_eq!(err, "RangeError");
+}
