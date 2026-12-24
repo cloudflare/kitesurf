@@ -263,6 +263,102 @@ fn crosses_tier_up_boundary_with_gc_allocations() {
     assert_eq!(eval(source), "15000,XY XY ,XY ,true");
 }
 
+#[test]
+fn ascii_stage_flushes_across_boundaries_and_large_pieces() {
+    let source = r#"
+        (() => {
+            const parts = [];
+            for (let i = 0; i < 200; i++) {
+                parts.push("a" + String.fromCharCode(97 + (i % 26)));
+            }
+            const input = parts.join(" ");
+            const out = input.replace(/\w+/g, (m, off) => {
+                if (off === 0) return "";
+                if (m === "ab") return "Z";
+                if (m === "ac") return "0123456789abcdef";
+                return m.toUpperCase();
+            });
+            const big = "x" + ".".repeat(600) + "y";
+            const bigOut = big.replace(/[xy]/g, (m) => m.repeat(600));
+            return [
+                out.length,
+                out.slice(0, 26),
+                out.slice(-11),
+                bigOut.length,
+                bigOut[0],
+                bigOut[600],
+                bigOut[1200],
+                bigOut[1799],
+            ].join("|");
+        })()
+    "#;
+    assert_eq!(
+        eval(source),
+        "701| Z 0123456789abcdef AD AE |AO AP AQ AR|1800|x|.|y|y"
+    );
+}
+
+#[test]
+fn staged_ascii_interleaves_with_utf16_latin1_slices_and_objects() {
+    let source = r#"
+        (() => {
+            const values = [
+                "A",
+                "\u03b1\u03b2",
+                "plain",
+                "\u00e9",
+                "abcdefghijklmnopqr".slice(1, 17),
+                42,
+                { toString() { return "OBJ"; } },
+            ];
+            const map = {
+                aa: values[0],
+                bb: values[1],
+                cc: values[2],
+                dd: values[3],
+                ee: values[4],
+                ff: values[5],
+                gg: values[6],
+            };
+            const input = "aa bb cc dd ee ff gg ".repeat(30);
+            const out = input.replace(/\w\w/g, (m) => map[m]);
+            return [out.length, out.slice(0, 37), out.slice(-37)].join("|");
+        })()
+    "#;
+    assert_eq!(
+        eval(source),
+        concat!(
+            "1110|A \u{03b1}\u{03b2} plain \u{00e9} bcdefghijklmnopq 42 OBJ ",
+            "|A \u{03b1}\u{03b2} plain \u{00e9} bcdefghijklmnopq 42 OBJ "
+        )
+    );
+}
+
+#[test]
+fn reuses_idle_replace_state_across_calls_throws_and_nesting() {
+    let source = r#"
+        (() => {
+            const normal = "ab cd ab".replace(/\w\w/g, (m) => m.toUpperCase());
+            let thrown = "";
+            try {
+                "ab cd".replace(/\w\w/g, (m) => {
+                    if (m === "cd") throw new Error("boom");
+                    return m + "!";
+                });
+            } catch (e) {
+                thrown = e.message;
+            }
+            const nested = "aa bb".replace(/\w+/g, (outer) => {
+                const prefix = outer[0];
+                return outer + ":" + "x y".replace(/[xy]/g, (c) => prefix + c);
+            });
+            const after = "ab cd".replace(/\w\w/g, (m) => m + m);
+            return [normal, thrown, nested, after].join("|");
+        })()
+    "#;
+    assert_eq!(eval(source), "AB CD AB|boom|aa:ax ay bb:bx by|abab cdcd");
+}
+
 fn run_replace(
     engine: &mut Engine,
     source: &str,

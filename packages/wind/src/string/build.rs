@@ -294,6 +294,10 @@ impl TextBuilder {
             return;
         };
         let start = usize::from(self.buf_len);
+        if start == 0 && bytes.len() > 256 {
+            chunks::push_latin1_grow(&mut self.chunks, out, bytes);
+            return;
+        }
         let room = STAGING - start;
         chunks::copy_slice_no_bulk(&mut self.buf[start..STAGING], &bytes[..room]);
         chunks::flush_block_64(&mut self.chunks, out, &self.buf);
