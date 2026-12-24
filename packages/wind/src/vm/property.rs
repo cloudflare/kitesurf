@@ -507,7 +507,11 @@ pub(crate) fn typed_array_get_with_host(
         crate::builtins::typed_array_ops::get_elem(data, &view, index).ok()??
     };
     match element {
-        TypedElement::Number(number) => Some(Value::from_number(number)),
+        TypedElement::Number(number) => Some(if view.kind >= crate::realm::TYPED_FLOAT32 {
+            Value::from_f64(number)
+        } else {
+            Value::from_number(number)
+        }),
         TypedElement::BigInt(value) => {
             let id = vm.heap.alloc_bigint(crate::bigint::BigInt::from(value));
             Some(Value::from_bigint(id))

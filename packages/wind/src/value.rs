@@ -158,6 +158,17 @@ impl Value {
         }
     }
 
+    /// Boxes a `u32` via integer bit-packing for `>= 2^31` (binary64 exponent 31, bias `0x41E`).
+    /// Keeps `TYPED_UINT32` reads out of XMM registers by avoiding `f64.convert_i32_u` + `vmovq`.
+    #[inline(always)]
+    pub(crate) fn from_u32_fast(value: u32) -> Self {
+        if (value as i32) >= 0 {
+            Self::from_i32(value as i32)
+        } else {
+            Self(0x41D0_0000_0000_0000 + (u64::from(value) << 21))
+        }
+    }
+
     /// Extracts the stored `f64` bits when the value is a number. Checking `is_f64` first saves a
     /// branch in hot arithmetic and comparison paths that already tested `both_i32`.
     #[inline]

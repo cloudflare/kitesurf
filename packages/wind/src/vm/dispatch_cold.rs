@@ -307,9 +307,11 @@ fn typed_get_fast(vm: &Vm, payload_word: u64, index: u32) -> Option<Value> {
             Value::from_i32(i32::from(u16::from_le_bytes(chunk_or_undef!(bytes, index))))
         }
         realm::TYPED_INT32 => Value::from_i32(i32::from_le_bytes(chunk_or_undef!(bytes, index))),
-        realm::TYPED_UINT32 => Value::from_u32(u32::from_le_bytes(chunk_or_undef!(bytes, index))),
+        realm::TYPED_UINT32 => {
+            Value::from_u32_fast(u32::from_le_bytes(chunk_or_undef!(bytes, index)))
+        }
         realm::TYPED_FLOAT32 => {
-            Value::from_number(f64::from(f32::from_le_bytes(chunk_or_undef!(bytes, index))))
+            Value::from_f64(f64::from(f32::from_le_bytes(chunk_or_undef!(bytes, index))))
         }
         realm::TYPED_FLOAT64 => Value::from_f64(f64::from_le_bytes(chunk_or_undef!(bytes, index))),
         _ => return None,
@@ -399,7 +401,7 @@ fn typed_get_view_inner(vm: &Vm, payload: u32, index: u32) -> Option<Value> {
         }
         realm::TYPED_FLOAT32 => {
             let raw = f32::from_le_bytes(load_element(bytes, view, index)?);
-            Value::from_number(f64::from(raw))
+            Value::from_f64(f64::from(raw))
         }
         realm::TYPED_FLOAT64 => {
             Value::from_f64(f64::from_le_bytes(load_element(bytes, view, index)?))
