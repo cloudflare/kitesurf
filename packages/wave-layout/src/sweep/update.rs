@@ -405,6 +405,36 @@ pub(super) fn check_positioned(
     Ok(())
 }
 
+/// The child edit path, outlined so its sweep frame stays out of `apply`.
+#[inline(never)]
+fn child_edit_outcome<'a>(
+    records: &mut Records,
+    doc: &'a Document,
+    styles: &mut Styles<'a>,
+    finder: &mut LineFinder<'a>,
+    marks: &Marks,
+    layout: Option<super::island::OldLayout<'a>>,
+) -> Option<Outcome> {
+    if !super::child_edit::wanted(marks) {
+        return None;
+    }
+    let layout = layout?;
+    match super::child_edit::apply(records, doc, styles, finder, marks, layout) {
+        Outcome::Covered => Some(Outcome::Covered),
+        Outcome::NotCovered(reason) => {
+            let text_only = marks
+                .bytes
+                .get(marks.roots[0] as usize)
+                .is_some_and(|&byte| byte == TEXT);
+            if text_only {
+                None
+            } else {
+                Some(Outcome::NotCovered(reason))
+            }
+        }
+    }
+}
+
 /// Lay out the paragraphs of the dirty blocks again and write their records if nothing moved.
 pub(super) fn apply<'a>(
     records: &mut Records,
@@ -418,21 +448,8 @@ pub(super) fn apply<'a>(
     if marks.roots.is_empty() && !marks.counters {
         return Outcome::Covered;
     }
-    if super::child_edit::wanted(marks) {
-        if let Some(layout) = layout {
-            match super::child_edit::apply(records, doc, styles, finder, marks, layout) {
-                Outcome::Covered => return Outcome::Covered,
-                Outcome::NotCovered(reason) => {
-                    let text_only = marks
-                        .bytes
-                        .get(marks.roots[0] as usize)
-                        .is_some_and(|&byte| byte == TEXT);
-                    if !text_only {
-                        return Outcome::NotCovered(reason);
-                    }
-                }
-            }
-        }
+    if let Some(outcome) = child_edit_outcome(records, doc, styles, finder, marks, layout) {
+        return outcome;
     }
     let collected = match collect(records, doc, styles, finder, marks, live) {
         Ok(collected) => collected,
@@ -503,6 +520,7 @@ fn write(
     }
 }
 
+#[inline(never)]
 fn collect<'a>(
     records: &Records,
     doc: &'a Document,
@@ -676,6 +694,7 @@ fn check_marks(records: &Records, marks: &Marks) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[inline(never)]
 fn prepare_block(
     records: &Records,
     doc: &Document,
@@ -905,6 +924,7 @@ enum Relaid {
     },
 }
 
+#[inline(never)]
 fn relayout(
     records: &Records,
     doc: &Document,
@@ -1034,6 +1054,7 @@ fn relayout(
     })
 }
 
+#[inline(never)]
 fn collect_run(
     doc: &Document,
     styles: &mut Styles<'_>,
