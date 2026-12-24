@@ -26,6 +26,9 @@ use crate::vm::{Vm, get_property};
 
 /// `TypedArrayData::kind` sentinel stored by DataView instances.
 pub(super) const VIEW_KIND: u8 = u8::MAX;
+/// Packed high-payload kind nibble for plain zero-offset mutable local DataViews.
+/// Sits above `TYPED_FLOAT64` (`8`) so `typed_get_fast` and `typed_set_fast` ignore it.
+pub(crate) const FAST_DATA_VIEW: u32 = 0xF;
 /// NativeFn payload tag prefix for the twelve TypedArray constructors.
 pub(super) const TAG_TA: u64 = 0x100;
 /// NativeFn payload tag for the ArrayBuffer constructor.
@@ -191,7 +194,7 @@ pub(super) fn alloc_view(
     alloc_view_flags(vm, buf, byte_offset, length, kind, proto, 0)
 }
 
-/// Packs the arena slot in the low 32 bits and `(data << 4) | kind` in the high 32 bits for
+/// Packs the arena slot in the low 32 bits and `(data << 4) | tag` in the high 32 bits for
 /// fixed, mutable, zero-offset views over local buffers so hot accesses skip `typed_arrays`.
 pub(crate) fn pack_typed_payload(
     vm: &Vm,
@@ -201,13 +204,24 @@ pub(crate) fn pack_typed_payload(
     kind: u8,
 ) -> u64 {
     let low = u64::from(raw);
+    let tag = if kind <= crate::realm::TYPED_FLOAT64 {
+        u32::from(kind)
+    } else if kind == VIEW_KIND {
+        FAST_DATA_VIEW
+    } else {
+        return low;
+    };
     let buf_header = vm.heap.header(buf);
     let data = buf_header.payload as u32;
+    let blocked = if kind == VIEW_KIND {
+        AB_RESIZABLE | AB_GROWABLE | AB_IMMUTABLE | AB_SHARED
+    } else {
+        AB_RESIZABLE | AB_GROWABLE | AB_IMMUTABLE
+    };
     let plain = byte_offset == 0
-        && kind <= crate::realm::TYPED_FLOAT64
         && data != 0
         && data < (1 << 28)
-        && buf_header.flags & (AB_RESIZABLE | AB_GROWABLE | AB_IMMUTABLE) == 0
+        && buf_header.flags & blocked == 0
         && vm.heap.external.buffer(data).is_none()
         && vm
             .heap
@@ -217,7 +231,7 @@ pub(crate) fn pack_typed_payload(
     if !plain {
         return low;
     }
-    let fast = (data << 4) | u32::from(kind);
+    let fast = (data << 4) | tag;
     low | (u64::from(fast) << 32)
 }
 

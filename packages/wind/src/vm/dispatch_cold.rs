@@ -289,7 +289,7 @@ fn typed_get_fast(vm: &Vm, payload_word: u64, length: u32, index: u32) -> Option
         return (!value.is_empty()).then_some(value);
     }
     if index >= length {
-        return Some(Value::UNDEFINED);
+        return ((fast & 0xF) as u8 <= realm::TYPED_FLOAT64).then_some(Value::UNDEFINED);
     }
     let bytes = vm.heap.array_buffers.get_raw(fast >> 4)?.owned()?;
     Some(match (fast & 0xF) as u8 {
@@ -338,7 +338,7 @@ fn typed_set_fast(
         return None;
     }
     if index >= length {
-        return Some(true);
+        return (kind <= realm::TYPED_FLOAT64).then_some(true);
     }
     let mut data = vm.heap.array_buffers.get_raw_mut_same_bytes(fast >> 4)?;
     let bytes = data.owned_mut()?.as_mut_slice();

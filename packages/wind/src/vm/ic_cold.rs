@@ -262,11 +262,13 @@ fn describe_get(
     }
     let proto = header.proto?;
     let (kind, holder, offset) = describe(vm, proto, atom)?;
-    if kind == IcKind::Accessor && super::ic::fast_native_getter_ready(vm, proto, atom) {
+    if kind == IcKind::Accessor
+        && let Some(tag) = super::ic::fast_native_getter_tag(vm, proto, atom)
+    {
         return Some(make_entry(
             header.shape,
             0,
-            pack_kind(IcKind::TypedLength) | (1 << 8),
+            pack_kind(IcKind::TypedLength) | (tag << 8),
         ));
     }
     // A function shares its shape with other objects until something asks for one of these. The
