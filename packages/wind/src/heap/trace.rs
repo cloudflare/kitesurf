@@ -12,10 +12,10 @@ use crate::bigint::BigInt;
 use super::arena::{Arena, BufferBytes};
 use super::parts::clip;
 use super::{
-    ArgumentsData, ArrayBufferData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS,
-    FLAG_TRACE, FinalizationRegistryData, GeneratorData, Heap, MapData, NativeSlots, ObjHeader,
-    ObjectKind, PromiseData, ProxyData, RegExpData, SetData, StackTraceData, SymbolData,
-    TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
+    ArgumentsData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS, FLAG_TRACE,
+    FinalizationRegistryData, GeneratorData, Heap, MapData, NativeSlots, ObjHeader, ObjectKind,
+    PromiseData, ProxyData, RegExpData, SetData, StackTraceData, SymbolData, TypedArrayData,
+    UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
 };
 use crate::gc::{FilteredEdges, Work};
 use crate::heap::promise::PROMISE_INLINE_FULFILLED;
@@ -164,10 +164,6 @@ impl Trace for BigInt {
     fn trace(&self, _edges: &mut impl Edges) {}
 }
 
-impl Trace for ArrayBufferData {
-    fn trace(&self, _edges: &mut impl Edges) {}
-}
-
 impl Trace for TypedArrayData {
     fn trace(&self, edges: &mut impl Edges) {
         if let Some(buffer) = self.buffer {
@@ -294,7 +290,6 @@ macro_rules! with_payload_arena {
     ([$($borrow:tt)+] $heap:ident, $header:expr, |$arena:ident| $body:expr, else $other:expr) => {
         match $header.kind {
             ObjectKind::Closure => { let $arena = $($borrow)+ $heap.closures; $body }
-            ObjectKind::ArrayBuffer => { let $arena = $($borrow)+ $heap.array_buffers; $body }
             ObjectKind::TypedArray => { let $arena = $($borrow)+ $heap.typed_arrays; $body }
             ObjectKind::Map => { let $arena = $($borrow)+ $heap.maps; $body }
             ObjectKind::Set => { let $arena = $($borrow)+ $heap.sets; $body }
@@ -496,6 +491,10 @@ impl Heap {
             return;
         }
         let payload = payload_index(header);
+        if header.kind == ObjectKind::ArrayBuffer {
+            self.array_buffers.free_raw(payload);
+            return;
+        }
         with_payload_arena!([&mut] self, header, |arena| { arena.free_raw(payload); }, else {});
     }
 
@@ -582,7 +581,7 @@ impl Heap {
             revisit_large(dicts, full, &mut edges);
             revisit(closures, full, &mut edges);
             revisit(upvalues, full, &mut edges);
-            revisit(array_buffers, full, &mut edges);
+            array_buffers.begin_collection();
             revisit(typed_arrays, full, &mut edges);
             revisit_large(maps, full, &mut edges);
             revisit_large(sets, full, &mut edges);

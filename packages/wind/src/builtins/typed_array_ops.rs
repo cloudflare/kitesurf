@@ -704,7 +704,7 @@ mod tests {
     #[test]
     fn fill_copy_within_slice_and_reverse_preserve_guards() {
         let mut buf = mk_buf(vec![0xCC; 32]);
-        buf.owned_mut().expect("owned").as_mut_slice()[4..20].fill(0);
+        buf.owned_mut().expect("owned")[4..20].fill(0);
         let view = mk(K::Uint32, 4, 4);
         put_fill(&mut buf, &view, 1, 3, n(7.0)).unwrap();
         assert_eq!(get(&buf, &view, 1).unwrap(), Some(n(7.0)));

@@ -7,6 +7,7 @@
 pub(crate) mod accounting;
 pub(crate) mod arena;
 pub(crate) mod bits;
+mod buffer_arena;
 pub mod data;
 mod clone;
 mod elements;
@@ -183,7 +184,7 @@ pub struct Heap {
     pub(crate) closures: Arena<ClosureData>,
     pub(crate) upvalues: Arena<UpvalueCell>,
     pub(crate) spare_lists: data::SpareLists,
-    pub(crate) array_buffers: Arena<ArrayBufferData>,
+    pub(crate) array_buffers: buffer_arena::BufferArena,
     pub(crate) typed_arrays: Arena<TypedArrayData>,
     pub(crate) maps: Arena<MapData>,
     pub(crate) sets: Arena<SetData>,
@@ -247,7 +248,7 @@ impl Heap {
             closures: Arena::new(),
             upvalues: Arena::new(),
             spare_lists: data::SpareLists::default(),
-            array_buffers: Arena::new(),
+            array_buffers: buffer_arena::BufferArena::new(),
             typed_arrays: Arena::new(),
             maps: Arena::new(),
             sets: Arena::new(),
