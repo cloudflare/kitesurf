@@ -967,9 +967,7 @@ impl RecordingScene {
         self.w_f32(font_size);
         let coord_len = normalized_coords.len().min(u16::MAX as usize) as u16;
         self.w_u16(coord_len);
-        for c in &normalized_coords[..coord_len as usize] {
-            self.w_i16(*c);
-        }
+        self.w_coords(&normalized_coords[..coord_len as usize]);
         self.w_transform(transform);
         self.w_solid_paint(rgba);
         self.buf.extend_from_slice(&start_x_i16.to_le_bytes());
@@ -1483,6 +1481,120 @@ impl RecordingScene {
         let path_bytes = extract_glyph_outline(font, coords, glyph_id).unwrap_or_default();
         self.glyph_outlines.insert(key, path_bytes);
     }
+
+    fn w_coords(&mut self, coords: &[NormalizedCoord]) {
+        for c in coords {
+            self.buf.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+
+    fn w_text_ranges(&mut self, ranges: &[(u32, u32)]) {
+        for &(start, end) in ranges {
+            let mut bytes = [0u8; 8];
+            bytes[..4].copy_from_slice(&start.to_le_bytes());
+            bytes[4..].copy_from_slice(&end.to_le_bytes());
+            self.buf.extend_from_slice(&bytes);
+        }
+    }
+
+    fn w_compact_glyphs(&mut self, glyphs: &[AnyGlyph]) {
+        for g in glyphs {
+            let mut bytes = [0u8; 6];
+            bytes[..2].copy_from_slice(&(g.id as u16).to_le_bytes());
+            bytes[2..].copy_from_slice(&g.x.to_le_bytes());
+            self.buf.extend_from_slice(&bytes);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn w_full_glyphs(&mut self, glyphs: &[AnyGlyph]) {
+        for g in glyphs {
+            let mut bytes = [0u8; 12];
+            bytes[..4].copy_from_slice(&g.id.to_le_bytes());
+            bytes[4..8].copy_from_slice(&g.x.to_le_bytes());
+            bytes[8..].copy_from_slice(&g.y.to_le_bytes());
+            self.buf.extend_from_slice(&bytes);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_glyph_outlines(
+        &mut self,
+        font: &peniko::FontData,
+        normalized_coords: &[NormalizedCoord],
+        font_id: u32,
+        glyphs: &[AnyGlyph],
+    ) {
+        let stable = self.font_stable_hash(font_id);
+        let mut fresh: Vec<u32> = Vec::new();
+        {
+            let bits = self.glyph_seen.bits_for(stable);
+            for g in glyphs {
+                if !GlyphSeen::is_marked(bits, g.id) {
+                    fresh.push(g.id);
+                }
+            }
+        }
+        #[cfg(test)]
+        trip_test_paint_panic("before_record");
+        for &gid in &fresh {
+            self.record_glyph_outline(font, normalized_coords, font_id, gid);
+        }
+        if !fresh.is_empty() {
+            let bits = self.glyph_seen.bits_for(stable);
+            for gid in fresh {
+                GlyphSeen::mark(bits, gid);
+            }
+        }
+        #[cfg(test)]
+        trip_test_paint_panic("after_mark");
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_emit_glyph_text_run(
+        &mut self,
+        font: &peniko::FontData,
+        font_id: u32,
+        font_size: f32,
+        normalized_coords: &[NormalizedCoord],
+        transform: Affine,
+        glyph_transform: Option<Affine>,
+        paint_ref: &PaintRef<'_>,
+        brush_alpha: f32,
+        glyphs: &[AnyGlyph],
+    ) -> bool {
+        let synthetic_italic = glyph_transform.is_some_and(is_pure_skew);
+        if glyph_transform.is_some() && !synthetic_italic {
+            return false;
+        }
+        let Paint::Solid(c) = paint_ref else {
+            return false;
+        };
+        let mut rgba = c.to_rgba8();
+        if brush_alpha != 1.0 {
+            rgba.a = ((rgba.a as f32) * brush_alpha.clamp(0.0, 1.0)).round() as u8;
+        }
+        self.try_emit_text_run(
+            font,
+            font_id,
+            font_size,
+            normalized_coords,
+            transform,
+            rgba,
+            glyphs,
+            synthetic_italic,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn w_glyph_brush(&mut self, paint_ref: &PaintRef<'_>, transform: Affine) {
+        let scale = affine_scale(transform);
+        self.w_paint(paint_ref, scale, scale);
+    }
 }
 
 struct FontTables {
@@ -1558,6 +1670,21 @@ pub(crate) fn is_pure_skew(t: Affine) -> bool {
         && c[4].abs() < EPS
         && c[5].abs() < EPS
         && c[2].abs() > EPS
+}
+
+/// A synthetic oblique run with one baseline keeps the slant local to the run.
+#[cold]
+#[inline(never)]
+fn combined_glyph_transform(transform: Affine, gt: Affine, glyphs: &[AnyGlyph]) -> Affine {
+    let c = gt.as_coeffs();
+    let uniform_y = glyphs
+        .first()
+        .map(|g| g.y)
+        .filter(|y| glyphs.iter().all(|g| (g.y - *y).abs() < 1e-6));
+    match (is_pure_skew(gt), uniform_y) {
+        (true, Some(y)) => transform * Affine::translate((-(c[2] * y as f64), 0.0)) * gt,
+        _ => transform * gt,
+    }
 }
 
 impl RenderContext for RecordingScene {}
@@ -1876,53 +2003,21 @@ impl anyrender::PaintScene for RecordingScene {
             return;
         }
         if self.extract_glyph_outlines {
-            let stable = self.font_stable_hash(font_id);
-            let mut fresh: Vec<u32> = Vec::new();
-            {
-                let bits = self.glyph_seen.bits_for(stable);
-                for g in &collected {
-                    if !GlyphSeen::is_marked(bits, g.id) {
-                        fresh.push(g.id);
-                    }
-                }
-            }
-            #[cfg(test)]
-            trip_test_paint_panic("before_record");
-            for &gid in &fresh {
-                self.record_glyph_outline(font, normalized_coords, font_id, gid);
-            }
-            if !fresh.is_empty() {
-                let bits = self.glyph_seen.bits_for(stable);
-                for gid in fresh {
-                    GlyphSeen::mark(bits, gid);
-                }
-            }
-            #[cfg(test)]
-            trip_test_paint_panic("after_mark");
+            self.collect_glyph_outlines(font, normalized_coords, font_id, &collected);
         }
 
-        let synthetic_italic = glyph_transform.is_some_and(is_pure_skew);
-        let text_run_emitted =
-            if self.emit_text_runs && (glyph_transform.is_none() || synthetic_italic) {
-                if let Paint::Solid(c) = &paint_ref {
-                    let mut rgba = c.to_rgba8();
-                    rgba.a = ((rgba.a as f32) * brush_alpha.clamp(0.0, 1.0)).round() as u8;
-                    self.try_emit_text_run(
-                        font,
-                        font_id,
-                        font_size,
-                        normalized_coords,
-                        transform,
-                        rgba,
-                        &collected,
-                        synthetic_italic,
-                    )
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
+        let text_run_emitted = self.emit_text_runs
+            && self.try_emit_glyph_text_run(
+                font,
+                font_id,
+                font_size,
+                normalized_coords,
+                transform,
+                glyph_transform,
+                &paint_ref,
+                brush_alpha,
+                &collected,
+            );
 
         if text_run_emitted {
             self.glyph_run_count += 1;
@@ -1938,10 +2033,7 @@ impl anyrender::PaintScene for RecordingScene {
             self.buf.extend_from_slice(text.as_bytes());
             self.pending_text = text;
             self.w_u32(text_ranges.len() as u32);
-            for &(start, end) in &text_ranges {
-                self.w_u32(start);
-                self.w_u32(end);
-            }
+            self.w_text_ranges(&text_ranges);
         }
         text_ranges.clear();
         self.pending_text_ranges = text_ranges;
@@ -1963,51 +2055,35 @@ impl anyrender::PaintScene for RecordingScene {
 
         let coord_len = normalized_coords.len().min(u16::MAX as usize) as u16;
         self.w_u16(coord_len);
-        for c in &normalized_coords[..coord_len as usize] {
-            self.w_i16(*c);
-        }
+        self.w_coords(&normalized_coords[..coord_len as usize]);
 
-        let combined = if let Some(gt) = glyph_transform {
-            let c = gt.as_coeffs();
-            let uniform_y = collected
-                .first()
-                .map(|g| g.y)
-                .filter(|y| collected.iter().all(|g| (g.y - *y).abs() < 1e-6));
-            match (is_pure_skew(gt), uniform_y) {
-                (true, Some(y)) => transform * Affine::translate((-(c[2] * y as f64), 0.0)) * gt,
-                _ => transform * gt,
-            }
-        } else {
-            transform
+        let combined = match glyph_transform {
+            Some(gt) => combined_glyph_transform(transform, gt, &collected),
+            None => transform,
         };
         self.w_transform(combined);
 
         match &paint_ref {
             Paint::Solid(c) => {
                 let mut rgba = c.to_rgba8();
-                rgba.a = ((rgba.a as f32) * brush_alpha.clamp(0.0, 1.0)).round() as u8;
+                if brush_alpha != 1.0 {
+                    rgba.a = ((rgba.a as f32) * brush_alpha.clamp(0.0, 1.0)).round() as u8;
+                }
                 self.w_solid_paint(rgba);
             }
             // Non-solid glyph brushes ignore `brush_alpha`: no caller passes
             // `brush_alpha < 1.0` with a Pattern or Gradient paint.
-            _ => self.w_paint(&paint_ref, affine_scale(transform), affine_scale(transform)),
+            _ => self.w_glyph_brush(&paint_ref, transform),
         }
 
         let n = collected.len() as u32;
         if compact {
             self.w_f32(collected[0].y);
             self.w_u32(n);
-            for g in &collected {
-                self.w_u16(g.id as u16);
-                self.w_f32(g.x);
-            }
+            self.w_compact_glyphs(&collected);
         } else {
             self.w_u32(n);
-            for g in &collected {
-                self.w_u32(g.id);
-                self.w_f32(g.x);
-                self.w_f32(g.y);
-            }
+            self.w_full_glyphs(&collected);
         }
         self.glyph_run_count += 1;
         self.glyph_count += collected.len() as u64;
