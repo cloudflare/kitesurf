@@ -1,16 +1,132 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 436269df13ccfc6c04446f71b337adac66fe796e Mon Sep 17 00:00:00 2001
 From: Bernardo Pereira <bpereira@cloudflare.com>
 Date: Thu, 24 Dec 2026 01:01:04 +0000
 Subject: [PATCH] Read rule hash target state and names once per element
 
 Rule collection visits the same element's user-agent, user and author maps, and each get_all_matching_rules call re-read state, local_name and namespace. Read them once in RuleCollector::collect_all and pass the facts down.
 
+Also cut Stylo Wasm size and unwind bloat: outline the computed value serialization, typed value conversion and animated value cloning helpers, mark slow_clone out of line, and heap-allocate the style sharing cache slots so the thread-local array never lands on the Wasm shadow stack.
+
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
 ---
- rule_collector.rs | 53 +++++++++++++++++++++++++++++++------------
- selector_map.rs   | 68 +++++++++++++++++++++++++++++++++++--------------------
- 2 files changed, 81 insertions(+), 40 deletions(-)
+ .../helpers/animated_properties.mako.rs       | 15 ++--
+ properties/properties.mako.rs                 | 34 ++++++++--
+ rule_collector.rs                             | 53 +++++++++++----
+ selector_map.rs                               | 68 ++++++++++++-------
+ sharing/mod.rs                                | 21 ++++--
+ typed_om/mod.rs                               |  7 ++
+ 6 files changed, 142 insertions(+), 56 deletions(-)
 
+diff --git a/properties/helpers/animated_properties.mako.rs b/properties/helpers/animated_properties.mako.rs
+index 1f9c974..92e237f 100644
+--- a/properties/helpers/animated_properties.mako.rs
++++ b/properties/helpers/animated_properties.mako.rs
+@@ -42,6 +42,13 @@ use void::{self, Void};
+ use crate::properties_and_values::value::CustomAnimatedValue;
+ use debug_unreachable::debug_unreachable;
+ 
++/// Clones an animated value out of line so the property match does not inline
++/// the clone and drop glue in every arm.
++#[inline(never)]
++fn clone_for_animation<T: Clone>(value: &T) -> T {
++    value.clone()
++}
++
+ /// Convert NonCustomCSSPropertyId to TransitionProperty
+ #[cfg(feature = "gecko")]
+ #[allow(non_upper_case_globals)]
+@@ -487,13 +494,13 @@ impl AnimationValue {
+             % for prop in data.longhands:
+             % if prop.animatable and not prop.logical:
+             AnimationValue::${prop.camel_case}(value) => {
+-                let value: longhands::${prop.ident}::computed_value::T =
++                style.mutate_${prop.style_struct.name_lower}().set_${prop.ident}(
+                 % if prop.animation_type != "discrete":
+-                    ToAnimatedValue::from_animated_value(value.clone());
++                    ToAnimatedValue::from_animated_value(clone_for_animation(value))
+                 % else:
+-                    value.clone();
++                    clone_for_animation(value)
+                 % endif
+-                style.mutate_${prop.style_struct.name_lower}().set_${prop.ident}(value);
++                );
+             }
+             % else:
+             AnimationValue::${prop.camel_case}(..) => unreachable!(),
+diff --git a/properties/properties.mako.rs b/properties/properties.mako.rs
+index 710bcf6..c92767f 100644
+--- a/properties/properties.mako.rs
++++ b/properties/properties.mako.rs
+@@ -58,6 +58,30 @@ impl<T> MaybeBoxed<Box<T>> for T {
+     fn maybe_boxed(self) -> Box<T> { Box::new(self) }
+ }
+ 
++/// Serializes a cloned computed value out of line so the property match does
++/// not inline the clone and drop glue in every arm.
++#[inline(never)]
++fn computed_value_to_css<T: ToCss>(
++    value: T,
++    dest: &mut CssWriter<'_, CssStringWriter>,
++) -> fmt::Result {
++    value.to_css(dest)
++}
++
++/// Resolves and serializes a computed value out of line for the same reason.
++#[inline(never)]
++fn resolved_value_to_css<T>(
++    value: T,
++    context: &mut resolved::Context,
++    dest: &mut CssWriter<'_, CssStringWriter>,
++) -> fmt::Result
++where
++    T: ToResolvedValue,
++    T::ResolvedValue: ToCss,
++{
++    value.to_resolved_value(context).to_css(dest)
++}
++
+ /// A module with all the code for longhand properties.
+ #[allow(missing_docs)]
+ pub mod longhands {
+@@ -277,7 +301,7 @@ impl PropertyDeclaration {
+         match *self {
+             % for ty, vs in groupby(data.declaration_variants, key=lambda x: x["type"]):
+             ${" | ".join("{}(ref value)".format(v["name"]) for v in vs)} => {
+-                value.to_typed_value_list()
++                crate::typed_om::to_typed_value_list_of(value)
+             }
+             % endfor
+         }
+@@ -1708,7 +1732,7 @@ impl ComputedValues {
+ 
+     /// Clones the computed value of a given property. Prefer `get_${prop.ident}`
+     /// where a reference is enough.
+-    #[inline(always)]
++    #[inline(never)]
+     #[allow(non_snake_case)]
+     pub fn slow_clone_${prop.ident}(
+         &self,
+@@ -1759,9 +1783,9 @@ impl ComputedValues {
+                 % endif
+                 if let Some(c) = context {
+                     c.current_longhand = Some(property_id);
+-                    value.to_resolved_value(c).to_css(&mut dest)
++                    resolved_value_to_css(value, c, &mut dest)
+                 } else {
+-                    value.to_css(&mut dest)
++                    computed_value_to_css(value, &mut dest)
+                 }
+             }
+             % endfor
+@@ -1787,7 +1811,7 @@ impl ComputedValues {
+                     % endfor
+                     _ => unsafe { debug_unreachable!() },
+                 };
+-                value.to_typed_value_list()
++                crate::typed_om::to_typed_value_list_of(value)
+             }
+             % endfor
+         }
 diff --git a/rule_collector.rs b/rule_collector.rs
 index 59b0619..9083b1a 100644
 --- a/rule_collector.rs
@@ -309,3 +425,91 @@ index 3fab5c7..74e9dc9 100644
          }
      }
  
+diff --git a/sharing/mod.rs b/sharing/mod.rs
+index 9aae533..ade0c46 100644
+--- a/sharing/mod.rs
++++ b/sharing/mod.rs
+@@ -809,7 +809,9 @@ struct KeyedLruCache<Candidate, const N: usize> {
+     referenced: u64,
+     clock_hand: u8,
+     len: u8,
+-    slots: [Option<Candidate>; N],
++    /// Heap-allocated so one cache entry stays small and the per-level array never lands
++    /// on the Wasm shadow stack.
++    slots: Box<[Option<Candidate>]>,
+ }
+ 
+ impl<Candidate, const N: usize> Default for KeyedLruCache<Candidate, N> {
+@@ -823,7 +825,7 @@ impl<Candidate, const N: usize> Default for KeyedLruCache<Candidate, N> {
+             referenced: 0,
+             clock_hand: 0,
+             len: 0,
+-            slots: [const { None }; N],
++            slots: (0..N).map(|_| None).collect(),
+         }
+     }
+ }
+@@ -1084,8 +1086,13 @@ type TypelessSharingCache = SharingCacheBase<StyleSharingCandidate<usize>>;
+ 
+ thread_local! {
+     // See the comment on bloom.rs about why do we leak this.
+-    static SHARING_CACHE_KEY: &'static AtomicRefCell<[TypelessSharingCache; SHARING_MAX_LEVELS]> =
+-        Box::leak(Default::default());
++    static SHARING_CACHE_KEY: &'static AtomicRefCell<Box<[TypelessSharingCache]>> =
++        Box::leak(Box::new(AtomicRefCell::new(
++            (0..SHARING_MAX_LEVELS)
++                .map(|_| TypelessSharingCache::default())
++                .collect::<Vec<_>>()
++                .into_boxed_slice(),
++        )));
+ }
+ 
+ /// A set of LRU caches of the last few nodes seen, one per DOM depth, so that we can try to
+@@ -1100,7 +1107,7 @@ thread_local! {
+ pub struct StyleSharingCache<E: TElement> {
+     /// The per-depth LRU caches, with the type cast away to allow persisting the allocation across
+     /// traversals.
+-    cache_typeless: AtomicRefMut<'static, [TypelessSharingCache; SHARING_MAX_LEVELS]>,
++    cache_typeless: AtomicRefMut<'static, Box<[TypelessSharingCache]>>,
+     /// Last inheritance parent's `(opaque_node, primary_style_ptr, safe_for_cousin)` so
+     /// consecutive sibling lookups skip `parent.borrow_data()`.
+     last_parent: Option<(OpaqueNode, OpaqueComputedValues, bool)>,
+@@ -1133,7 +1140,7 @@ impl<E: TElement> StyleSharingCache<E> {
+     }
+ 
+     fn cache_slot_mut(
+-        cache_typeless: &mut [TypelessSharingCache; SHARING_MAX_LEVELS],
++        cache_typeless: &mut Box<[TypelessSharingCache]>,
+         index: usize,
+     ) -> &mut SharingCache<E> {
+         let base: &mut TypelessSharingCache = &mut cache_typeless[index % SHARING_MAX_LEVELS];
+@@ -1270,7 +1277,7 @@ impl<E: TElement> StyleSharingCache<E> {
+ 
+     /// Clear the style sharing candidate cache (all depths).
+     pub fn clear(&mut self) {
+-        for c in &mut *self.cache_typeless {
++        for c in self.cache_typeless.iter_mut() {
+             c.clear();
+         }
+         self.last_parent = None;
+diff --git a/typed_om/mod.rs b/typed_om/mod.rs
+index 3273b3e..262ded7 100644
+--- a/typed_om/mod.rs
++++ b/typed_om/mod.rs
+@@ -947,6 +947,13 @@ where
+     }
+ }
+ 
++/// Outlined so a property match shares one copy per value type instead of
++/// inlining the derived conversion in every arm.
++#[inline(never)]
++pub(crate) fn to_typed_value_list_of<T: ToTyped>(value: T) -> Option<TypedValueList> {
++    value.to_typed_value_list()
++}
++
+ impl ToTyped for Au {
+     fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
+         let numeric_type = NumericType::length();
+-- 
+2.54.0 (Apple Git-157)
+
