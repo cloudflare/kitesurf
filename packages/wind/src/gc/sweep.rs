@@ -7,9 +7,17 @@
 
 use super::GcStats;
 use super::mark::Work;
-use crate::heap::{Heap, ObjHeader, ObjectKind, payload_index};
+use crate::heap::{Arena, BufferBytes, FLAG_TRACE, Heap, ObjHeader, ObjectKind, payload_index};
 use crate::host::{HostHandle, HostHooks};
 use crate::value::ObjectId;
+
+#[inline]
+fn sweep_arena<T: BufferBytes>(arena: &mut Arena<T>, full: bool) -> usize {
+    if arena.slots_len() == 1 {
+        return 0;
+    }
+    arena.sweep(full, drop)
+}
 
 #[inline(never)]
 pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>) -> GcStats {
@@ -20,10 +28,22 @@ pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>
         ..GcStats::default()
     };
     let mut dispose = |heap: &mut Heap, id: ObjectId, header: &ObjHeader| {
-        if Heap::is_plain_inline(header) {
+        if cfg!(feature = "gc_zeal") && Heap::is_plain_inline(header) {
             return;
         }
-        dispose_complex(heap, id, header, host);
+        match header.kind {
+            ObjectKind::Promise
+                if header.elements.is_none()
+                    && header.aux == 0
+                    && header.flags & FLAG_TRACE == 0 =>
+            {
+                heap.promises.free_raw(payload_index(header));
+            }
+            ObjectKind::Array if header.flags & FLAG_TRACE == 0 => {
+                free_array_slots(heap, header);
+            }
+            _ => dispose_complex(heap, id, header, host),
+        }
     };
     for page in heap.pages_to_sweep(full).into_iter().rev() {
         let swept = heap.sweep_page(page, &mut dispose);
@@ -35,13 +55,16 @@ pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>
     }
     let external = &mut heap.external;
     stats.strings_freed = heap.strings.sweep(full, |text| external.keep_text(&text));
-    stats.symbols_freed = heap.symbols.sweep(full, drop);
-    stats.bigints_freed = heap.bigints.sweep(full, drop);
-    stats.upvalues_freed = heap.upvalues.sweep(full, drop);
-    let spare = &mut heap.spare_lists;
-    stats.closures_freed = heap
-        .closures
-        .sweep(full, |closure| spare.keep(closure.upvalues));
+    stats.symbols_freed = sweep_arena(&mut heap.symbols, full);
+    stats.bigints_freed = sweep_arena(&mut heap.bigints, full);
+    stats.upvalues_freed = sweep_arena(&mut heap.upvalues, full);
+    stats.closures_freed = if heap.closures.slots_len() == 1 {
+        0
+    } else {
+        let spare = &mut heap.spare_lists;
+        heap.closures
+            .sweep(full, |closure| spare.keep(closure.upvalues))
+    };
     stats.total_freed = stats.objects_freed
         + stats.strings_freed
         + stats.symbols_freed
@@ -53,6 +76,18 @@ pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>
     stats
 }
 
+#[inline]
+fn free_array_slots(heap: &mut Heap, header: &ObjHeader) {
+    if let Some(elements) = header.elements {
+        heap.elements.free(elements);
+    }
+    if let Some(dict) = heap.dict_of(header) {
+        heap.dicts.free_raw(dict.raw());
+    } else if let Some(buffer) = heap.overflow_of(header) {
+        heap.free_overflow(buffer);
+    }
+}
+
 #[inline(never)]
 fn dispose_complex<V>(
     heap: &mut Heap,
@@ -60,18 +95,25 @@ fn dispose_complex<V>(
     header: &ObjHeader,
     host: &mut dyn HostHooks<V>,
 ) {
-    if let Some(handle) = release_external(heap, id, header) {
-        host.on_external_object_swept(handle);
-    }
-    heap.free_slots(id, header);
-    if header.kind == ObjectKind::Host {
-        heap.external.remove_wrapper();
-        host.on_host_object_swept(header.host_handle());
+    match header.kind {
+        ObjectKind::ArrayBuffer | ObjectKind::TypedArray => {
+            if let Some(handle) = release_external(heap, id, header) {
+                host.on_external_object_swept(handle);
+            }
+            heap.free_slots(id, header);
+        }
+        ObjectKind::Host => {
+            heap.free_slots(id, header);
+            heap.external.remove_wrapper();
+            host.on_host_object_swept(header.host_handle());
+        }
+        _ => heap.free_slots(id, header),
     }
 }
 
 /// Forgets what the host shares with a dead buffer or view, and returns the handle that the host
 /// can let go of. This comes before `free_slots`, because the slot of a view names its buffer.
+#[inline(never)]
 fn release_external(heap: &mut Heap, id: ObjectId, header: &ObjHeader) -> Option<HostHandle> {
     let slot = payload_index(header);
     if header.kind == ObjectKind::ArrayBuffer {

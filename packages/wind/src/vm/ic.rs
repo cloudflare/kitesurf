@@ -191,7 +191,7 @@ pub(crate) fn fast_pic_set(
                     slot_or_pic: entry.slot_or_target,
                     aux: entry.aux,
                 };
-                if set_elsewhere(vm, &outside, id, value, defines) {
+                if set_elsewhere(vm, view, &outside, id, value, defines) {
                     return true;
                 }
             }
@@ -308,7 +308,7 @@ pub(super) fn fast_set_prop(
     } else if kind == IcKind::Polymorphic as u32 {
         fast_pic_set(vm, view, cache, id, value, defines)
     } else {
-        set_elsewhere(vm, cache, id, value, defines)
+        set_elsewhere(vm, view, cache, id, value, defines)
     }
 }
 
@@ -317,6 +317,7 @@ pub(super) fn fast_set_prop(
 #[inline(never)]
 fn set_elsewhere(
     vm: &mut Vm,
+    view: RawView,
     cache: &InlineCache,
     id: ObjectId,
     value: Value,
@@ -324,7 +325,7 @@ fn set_elsewhere(
 ) -> bool {
     let kind = cache.aux & 0xFF;
     if kind == IcKind::TransitionOverflow as u32 {
-        add_outside(vm, cache, id, value, defines)
+        add_outside(vm, view, cache, id, value, defines)
     } else if kind == IcKind::Dictionary as u32 {
         !defines && overwrite_dictionary(vm, id, cache.atom, value)
     } else {
@@ -337,32 +338,68 @@ fn set_elsewhere(
 
 /// The new shape is stored last, when the value is already in its place. Objects whose kind
 /// has rules of its own for new properties are left to the slow path.
+#[inline(always)]
 fn add_outside(
     vm: &mut Vm,
+    mut view: RawView,
     cache: &InlineCache,
     id: ObjectId,
     value: Value,
     defines: bool,
 ) -> bool {
-    let header = vm.heap.header(id);
-    let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO;
-    let plain =
-        header.kind == ObjectKind::Ordinary || (header.kind == ObjectKind::Array && !defines);
-    if header.shape != cache.shape || header.flags & checked != FLAG_EXTENSIBLE || !plain {
+    let base = view_cell_base(id);
+    // SAFETY: ObjectId granules come from alloc_object cells, which never shrink.
+    let (word0, word3) = unsafe {
+        (
+            *view.cells.add(base as usize),
+            *view.cells.add((base + 3) as usize),
+        )
+    };
+    let checked = u64::from(FLAG_EXTENSIBLE | FLAG_IS_PROTO);
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    let plain = kind == ObjectKind::Ordinary as u8 || (kind == ObjectKind::Array as u8 && !defines);
+    if (word0 as u32) != cache.shape.0 || word3 & checked != u64::from(FLAG_EXTENSIBLE) || !plain {
         return false;
     }
-    if !defines && !may_add(vm, header.proto, cache.atom) {
+    let proto = ObjectId::from_raw((word0 >> 32) as u32);
+    if !defines && !may_add(vm, proto, cache.atom) {
         return false;
     }
-    if write_own_slot(vm, id, cache.aux_meta() as u16, value).is_err() {
-        return false;
+    if word3 & u64::from(FLAG_CLEAN) != 0 {
+        vm.heap.record_write(id);
     }
-    vm.heap.set_shape(id, ShapeId(cache.slot_or_pic));
+    let offset = cache.aux_meta() as u16;
+    let inline_cap = ((word3 >> 24) & 0xFF) as u16;
+    if offset < inline_cap {
+        view.cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+        // SAFETY: the shape and inline capacity were checked above.
+        unsafe {
+            *view.cells.add((base + 4 + u32::from(offset)) as usize) = value.to_bits();
+        }
+    } else {
+        let index = u32::from(offset - inline_cap);
+        if index as usize >= vm.heap.outside_room(id) {
+            if write_own_slot(vm, id, offset, value).is_err() {
+                return false;
+            }
+        } else {
+            let _ = vm.heap.set_outside_admitted(id, index, value);
+        }
+    }
+    view.cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+    // SAFETY: the shape matched and only the low half of word0 changes.
+    unsafe {
+        *view.cells.add(base as usize) =
+            (word0 & 0xFFFF_FFFF_0000_0000) | u64::from(cache.slot_or_pic);
+    }
     true
 }
 
 /// Overwrites a writable data property of an ordinary dictionary. A prototype keeps its slow
 /// path on a changed value so the epoch bumps, and the global object must sync its binding.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
 fn overwrite_dictionary(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: Value) -> bool {
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Ordinary
@@ -407,6 +444,9 @@ fn overwrite_dictionary(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, valu
 
 /// Overwrites an ordinary property at a site that has met too many shapes to remember them.
 /// An assignment to the global object also has to reach the binding of that name.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
 fn overwrite_by_name(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: Value) -> bool {
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Ordinary

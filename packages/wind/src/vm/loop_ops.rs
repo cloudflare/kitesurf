@@ -7,7 +7,7 @@
 
 use core::num::NonZeroI32;
 
-use super::{Vm, iter, ops, upvalue};
+use super::{Vm, decode_extop, iter, ops, upvalue};
 use crate::compiler::bytecode::{ExtOp, REST_LENGTH_ONLY, REST_MATERIALIZE, decode_a, decode_bx};
 use crate::value::Value;
 
@@ -50,79 +50,110 @@ pub(super) fn runs_in_loop(op: u8) -> bool {
 /// Returns `None` when it has to go there, and has changed nothing then.
 #[inline(never)]
 pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
-    let op = decode_a(word);
+    let op = decode_extop(decode_a(word))?;
     let base = vm.top_reg_base();
-    if op == ExtOp::IterOpen as u8 {
-        return iter::builtin::open_array_fast(vm, base, word, payload);
-    }
-    if op == ExtOp::IterSkipClose as u8 {
-        return iter::builtin::skip_close_array_fast(vm, base, word, payload);
-    }
-    if op == ExtOp::ForInStart as u8 {
-        let dst = decode_bx(word) as u8;
-        return iter::for_in_start_fast(vm, base, dst, payload as u8).then_some(STEP_TWO);
-    }
-    if op == ExtOp::ForInNext as u8 {
-        let arg0 = decode_bx(word);
-        let val = arg0 as u8;
-        let iter_reg = (arg0 >> 8) as u8;
-        return iter::for_in_next_fast(vm, base, val, iter_reg, payload);
-    }
-    if op == ExtOp::NewClosure as u8 || op == ExtOp::CloseUpvals as u8 {
-        return upvalue::run_in_loop(vm, word, payload).then_some(STEP_TWO);
-    }
-    if op == ExtOp::RestParams as u8 {
-        return rest_in_loop(vm, word, payload).then_some(STEP_TWO);
-    }
-    if op == ExtOp::BitNot as u8 {
-        let value = vm
-            .regs
-            .get(base + usize::from(payload as u8))
-            .copied()
-            .unwrap_or(Value::UNDEFINED);
-        let int = if value.is_i32() {
-            value.as_i32_unchecked()
-        } else if value.is_f64() {
-            crate::builtins::number_ops::to_int32(value.as_f64_unchecked())
-        } else {
-            return None;
-        };
-        if let Some(slot) = vm.regs.get_mut(base + usize::from(decode_bx(word) as u8)) {
-            *slot = Value::from_i32(!int);
+    match op {
+        ExtOp::BitNot => bit_not(vm, base, word, payload),
+        ExtOp::ToAddPrim => to_add_prim(vm, base, payload),
+        ExtOp::TypeOf => typeof_reg(vm, base, word, payload),
+        ExtOp::NewArray => new_array(vm, base, word, payload),
+        ExtOp::TemplateConcat => template_concat(vm, base, word, payload),
+        ExtOp::AddJoin => add_join(vm, base, word, payload),
+        ExtOp::IterOpen => iter::builtin::open_array_fast(vm, base, word, payload),
+        ExtOp::IterSkipClose => iter::builtin::skip_close_array_fast(vm, base, word, payload),
+        ExtOp::ForInNext => {
+            let arg0 = decode_bx(word);
+            iter::for_in_next_fast(vm, base, arg0 as u8, (arg0 >> 8) as u8, payload)
         }
-        return Some(STEP_TWO);
-    }
-    if op == ExtOp::FindScope as u8 {
-        return super::cold_ops::skip_empty_scope_step(vm, base, word, payload);
-    }
-    if op == ExtOp::ToAddPrim as u8 {
-        let val = vm
-            .regs
-            .get(base + usize::from(payload as u8))
-            .copied()
-            .unwrap_or(Value::UNDEFINED);
-        if !val.is_object() && !val.is_symbol() {
-            return Some(STEP_TWO);
+        ExtOp::ForInStart => {
+            let dst = decode_bx(word) as u8;
+            iter::for_in_start_fast(vm, base, dst, payload as u8).then_some(STEP_TWO)
         }
-        return None;
+        ExtOp::NewClosure | ExtOp::CloseUpvals => upvalue_op(vm, word, payload),
+        ExtOp::FindScope => super::cold_ops::skip_empty_scope_step(vm, base, word, payload),
+        ExtOp::RestParams => rest_in_loop(vm, word, payload).then_some(STEP_TWO),
+        _ => None,
     }
-    let (first, count) = (payload as u8, (payload >> 8) as u8);
-    let result = if op == ExtOp::NewArray as u8 {
-        iter::array_from_window(vm, base, first, count)
-    } else if op == ExtOp::TemplateConcat as u8 {
-        iter::short_template(vm, base, first, count)?
-    } else if op == ExtOp::AddJoin as u8 {
-        iter::short_add_join(vm, base, first, count)?
-    } else {
-        let source = vm.regs.get(base + usize::from(first)).copied();
-        ops::typeof_value(vm, source.unwrap_or(Value::UNDEFINED))
-    };
+}
+
+/// Writes the result to the destination register, which is missing when the frame is short.
+#[inline]
+fn store(vm: &mut Vm, base: usize, word: u32, result: Value) -> Option<NonZeroI32> {
     if let Some(slot) = vm.regs.get_mut(base + usize::from(decode_bx(word) as u8)) {
         *slot = result;
     }
     Some(STEP_TWO)
 }
 
+/// `~value` for an integer or float register; other values need the host path.
+#[inline]
+fn bit_not(vm: &mut Vm, base: usize, word: u32, payload: u32) -> Option<NonZeroI32> {
+    let value = *vm.regs.get(base + usize::from(payload as u8))?;
+    let int = if value.is_i32() {
+        value.as_i32_unchecked()
+    } else if value.is_f64() {
+        crate::builtins::number_ops::to_int32(value.as_f64_unchecked())
+    } else {
+        return None;
+    };
+    store(vm, base, word, Value::from_i32(!int))
+}
+
+/// An operand that is already a primitive needs no conversion before the addition.
+#[inline]
+fn to_add_prim(vm: &Vm, base: usize, payload: u32) -> Option<NonZeroI32> {
+    let primitive = vm
+        .regs
+        .get(base + usize::from(payload as u8))
+        .is_none_or(|value| !value.is_object() && !value.is_symbol());
+    primitive.then_some(STEP_TWO)
+}
+
+/// `typeof` of one register, which is undefined when the register is missing.
+#[inline]
+fn typeof_reg(vm: &mut Vm, base: usize, word: u32, payload: u32) -> Option<NonZeroI32> {
+    let source = vm.regs.get(base + usize::from(payload as u8)).copied();
+    let result = ops::typeof_value(vm, source.unwrap_or(Value::UNDEFINED));
+    store(vm, base, word, result)
+}
+
+/// The register window that `NewArray`, `TemplateConcat` and `AddJoin` read.
+#[inline]
+fn window(payload: u32) -> (u8, u8) {
+    (payload as u8, (payload >> 8) as u8)
+}
+
+#[inline]
+fn new_array(vm: &mut Vm, base: usize, word: u32, payload: u32) -> Option<NonZeroI32> {
+    let (first, count) = window(payload);
+    let result = iter::array_from_window(vm, base, first, count);
+    store(vm, base, word, result)
+}
+
+#[inline]
+fn template_concat(vm: &mut Vm, base: usize, word: u32, payload: u32) -> Option<NonZeroI32> {
+    let (first, count) = window(payload);
+    let result = iter::short_template(vm, base, first, count)?;
+    store(vm, base, word, result)
+}
+
+#[inline]
+fn add_join(vm: &mut Vm, base: usize, word: u32, payload: u32) -> Option<NonZeroI32> {
+    let (first, count) = window(payload);
+    let result = iter::short_add_join(vm, base, first, count)?;
+    store(vm, base, word, result)
+}
+
+/// Closure creation and scope closing: a call each time, but not a per-iteration op.
+#[inline(never)]
+fn upvalue_op(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
+    upvalue::run_in_loop(vm, word, payload).then_some(STEP_TWO)
+}
+
+/// Rest arguments run once per call, so they stay out of the loop-op frame.
+#[inline(never)]
+#[cold]
+#[optimize(size)]
 fn rest_in_loop(vm: &mut Vm, word: u32, payload: u32) -> bool {
     let bx = decode_bx(word);
     let mode = (bx >> 8) as u8;

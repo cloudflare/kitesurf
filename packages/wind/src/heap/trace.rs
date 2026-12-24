@@ -11,10 +11,11 @@ use crate::bigint::BigInt;
 
 use super::arena::{Arena, BufferBytes};
 use super::parts::clip;
+use super::promise::Reactions;
 use super::{
     ArgumentsData, ArrayBufferData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_TRACE,
     FinalizationRegistryData, GeneratorData, Heap, MapData, NativeSlots, ObjHeader, ObjectKind,
-    PromiseData, ProxyData, RegExpData, SetData, StackTraceData, SymbolData, TypedArrayData,
+    Phase, PromiseData, ProxyData, RegExpData, SetData, StackTraceData, SymbolData, TypedArrayData,
     UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
 };
 use crate::gc::Work;
@@ -123,12 +124,19 @@ impl Trace for DictObject {
 }
 
 impl Trace for ClosureData {
+    #[inline]
     fn trace(&self, edges: &mut impl Edges) {
         if let Some(chunk) = self.chunk {
             edges.code(chunk);
         }
-        for object in self.env.into_iter().chain(self.home) {
-            edges.value(Value::from_object(object));
+        if let Some(env) = self.env {
+            edges.value(Value::from_object(env));
+        }
+        if let Some(home) = self.home {
+            edges.value(Value::from_object(home));
+        }
+        if self.upvalues.is_empty() {
+            return;
         }
         for &upvalue in &self.upvalues {
             edges.upvalue(upvalue);
@@ -229,8 +237,17 @@ impl Trace for RegExpData {
 }
 
 impl Trace for PromiseData {
+    #[inline]
     fn trace(&self, edges: &mut impl Edges) {
-        self.trace(edges);
+        match &self.phase {
+            Phase::Fulfilled(value) | Phase::Rejected(value) => edges.value(*value),
+            Phase::Pending(Reactions::None) => {}
+            Phase::Pending(reactions) => {
+                for reaction in reactions.as_slice() {
+                    reaction.trace(edges);
+                }
+            }
+        }
     }
 }
 
@@ -318,6 +335,7 @@ macro_rules! with_payload_arena {
     };
 }
 
+#[inline]
 fn visit<T: BufferBytes + Trace>(arena: &Arena<T>, raw: u32, edges: &mut impl Edges) {
     if let Some(content) = arena.get_raw(raw) {
         content.trace(edges);
@@ -326,6 +344,7 @@ fn visit<T: BufferBytes + Trace>(arena: &Arena<T>, raw: u32, edges: &mut impl Ed
 
 /// Returns whether this is the first visit of the collection.
 /// If it is not, the references in the slot are known already.
+#[inline]
 fn settle<T: BufferBytes + Trace>(arena: &mut Arena<T>, raw: u32, edges: &mut impl Edges) -> bool {
     let content = arena.settle(raw);
     if let Some(content) = content {
@@ -448,6 +467,23 @@ impl Heap {
             settle(&mut self.stack_traces, slot, edges);
         }
         let payload = payload_index(header);
+        match header.kind {
+            ObjectKind::Closure => settle(&mut self.closures, payload, edges),
+            ObjectKind::Promise => settle(&mut self.promises, payload, edges),
+            ObjectKind::Array => false,
+            ObjectKind::Ordinary if header.flags & FLAG_EXOTIC == 0 => false,
+            _ => self.settle_payload_rare(header, payload, edges),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn settle_payload_rare(
+        &mut self,
+        header: &ObjHeader,
+        payload: u32,
+        edges: &mut impl Edges,
+    ) -> bool {
         with_payload_arena!(
             [&mut] self, header, |arena| settle(arena, payload, edges), else false
         )

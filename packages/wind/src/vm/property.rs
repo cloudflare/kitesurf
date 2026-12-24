@@ -5,7 +5,7 @@
 use crate::atom::Atom;
 use crate::builtins::boxed_string;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_EXTENSIBLE, ObjectKind, ObjHeader};
+use crate::heap::{FLAG_CLEAN, FLAG_EXTENSIBLE, ObjectKind, ObjHeader, cell_word_index};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
@@ -22,6 +22,8 @@ use super::inherited_set::{Inherited, set_on_proto};
 use super::property_cold::{atom_index, get_on_object, get_primitive_property, try_set_own};
 pub(crate) use super::property_cold::{define_accessor_property, define_data_property, delete_index};
 pub use super::property_cold::{delete_property, get_own_property_desc, own_enumerable_keys};
+#[cold]
+#[inline(never)]
 pub(crate) fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
 }
@@ -186,31 +188,51 @@ fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
 }
 /// Writes an own data property at `offset` and makes room for it if there is none yet. That can
 /// move the cells, so whoever points at them has to look again.
+#[inline]
 pub(crate) fn write_own_slot(
     vm: &mut Vm,
     id: ObjectId,
     offset: u16,
     value: Value,
 ) -> Result<(), JsError> {
-    let inline_cap = u16::from(vm.heap.inline_cap(id));
-    let Some(index) = offset.checked_sub(inline_cap) else {
-        vm.heap.set_inline_value(id, offset as u8, value);
-        return Ok(());
-    };
-    let room = vm.heap.outside_room(id);
-    if usize::from(index) >= room {
-        let (expected, exact) = super::call::instance::outgrown(vm, id, offset + 1);
-        let count = usize::from(expected - inline_cap);
-        let reserved = if exact {
-            vm.heap.reserve_outside_exact(id, count)
-        } else {
-            vm.heap.reserve_outside(id, count)
-        };
-        if reserved.is_none() {
-            return Err(type_error("invalid property overflow buffer"));
+    let word3 = vm.heap.get_word(id.raw(), 3);
+    let inline_cap = ((word3 >> 24) & 0xFF) as u16;
+    if offset < inline_cap {
+        if word3 & u64::from(FLAG_CLEAN) != 0 && value.is_gc_managed() {
+            vm.heap.record_write(id);
         }
+        let (cell, half) = cell_word_index(id.raw(), 4 + u32::from(offset));
+        if let Some(slot) = vm.heap.cells.get_mut(cell) {
+            slot[half] = value.to_bits();
+        }
+        return Ok(());
     }
-    vm.heap.set_outside_value(id, u32::from(index), value);
+    let index = u32::from(offset - inline_cap);
+    if (index as usize) >= vm.heap.outside_room(id) {
+        grow_outside(vm, id, offset, inline_cap)?;
+    }
+    if word3 & u64::from(FLAG_CLEAN) != 0 && value.is_gc_managed() {
+        vm.heap.record_write(id);
+    }
+    let _ = vm.heap.set_outside_admitted(id, index, value);
+    Ok(())
+}
+/// Grows the outside buffer of `id` so that it holds `offset`. Cold: a shape reserves the room
+/// when it grows, so only an object whose shape changed under it gets here.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn grow_outside(vm: &mut Vm, id: ObjectId, offset: u16, inline_cap: u16) -> Result<(), JsError> {
+    let (expected, exact) = super::call::instance::outgrown(vm, id, offset + 1);
+    let count = usize::from(expected - inline_cap);
+    let reserved = if exact {
+        vm.heap.reserve_outside_exact(id, count)
+    } else {
+        vm.heap.reserve_outside(id, count)
+    };
+    if reserved.is_none() {
+        return Err(type_error("invalid property overflow buffer"));
+    }
     Ok(())
 }
 pub(crate) fn bump_proto_if_needed(vm: &mut Vm, id: ObjectId) {
