@@ -11,12 +11,13 @@ use crate::heap::{ObjHeader, ObjectKind};
 use crate::value::{ObjectId, ShapeId, Value};
 
 use super::Vm;
-use super::call::{closure_flags, fast_prototype};
+use super::call::{Target, closure_flags, fast_prototype};
 use super::call_cold::BOUND_CHUNK_FLAG;
 use super::property::read_own_slot;
 
 const HANDLER: Atom = Atom::from_symbol(SYMBOL_HAS_INSTANCE);
-const REMEMBERED: usize = 16;
+const REMEMBERED: usize = 64;
+const FIELD_INIT_TARGETS: usize = 64;
 
 /// A shape and the slot of a fixed property on it. Shapes never change and are never
 /// freed, so what is remembered here stays true for every object with that shape.
@@ -26,12 +27,41 @@ struct Known {
     slot: u16,
 }
 
+/// Pre-resolved field initializer target for one class constructor.
+/// Stamped with `gc_count` and `code_epoch` so freed IDs and evicted chunks never hit.
+#[derive(Clone, Copy)]
+struct FieldInitEntry {
+    constructor: u32,
+    code_epoch: u32,
+    gc_count: u64,
+    target: Option<Target>,
+}
+
+impl FieldInitEntry {
+    const EMPTY: Self = Self {
+        constructor: 0,
+        code_epoch: 0,
+        gc_count: 0,
+        target: None,
+    };
+}
+
 /// Functions and class prototypes share a few shapes, so small fixed tables cover most
 /// lookups without per-site memory or per-closure fields.
-#[derive(Clone)]
 pub(crate) struct ConstructorShapes {
     prototypes: [Known; REMEMBERED],
     field_inits: [Known; REMEMBERED],
+    field_init_targets: Option<Box<[FieldInitEntry; FIELD_INIT_TARGETS]>>,
+}
+
+impl Clone for ConstructorShapes {
+    fn clone(&self) -> Self {
+        Self {
+            prototypes: self.prototypes,
+            field_inits: self.field_inits,
+            field_init_targets: None,
+        }
+    }
 }
 
 impl Default for ConstructorShapes {
@@ -43,8 +73,48 @@ impl Default for ConstructorShapes {
         Self {
             prototypes: empty,
             field_inits: empty,
+            field_init_targets: None,
         }
     }
+}
+
+#[inline(always)]
+fn field_init_slot(id: ObjectId) -> usize {
+    (id.raw().wrapping_mul(0x9E37_79B1) >> 26) as usize
+}
+
+/// Returns the cached field initializer target when the constructor ID, GC count,
+/// and chunk eviction epoch still match.
+#[inline(always)]
+pub(super) fn cached_field_init_target(vm: &Vm, constructor: ObjectId) -> Option<Target> {
+    let table = vm.constructor_shapes.field_init_targets.as_deref()?;
+    let entry = table[field_init_slot(constructor)];
+    if entry.constructor == constructor.raw()
+        && entry.gc_count == vm.heap.gc_count()
+        && entry.code_epoch == vm.chunks.evictions()
+    {
+        return entry.target;
+    }
+    None
+}
+
+/// Records a resident plain field initializer target for `constructor` in the lazy
+/// direct-mapped table, avoiding heap allocation on VMs without class fields.
+#[cold]
+#[inline(never)]
+pub(super) fn cache_field_init_target(vm: &mut Vm, constructor: ObjectId, target: Target) {
+    let gc_count = vm.heap.gc_count();
+    let code_epoch = vm.chunks.evictions();
+    let table = vm
+        .constructor_shapes
+        .field_init_targets
+        .get_or_insert_with(|| Box::new([FieldInitEntry::EMPTY; FIELD_INIT_TARGETS]));
+    table[field_init_slot(constructor)] = FieldInitEntry {
+        constructor: constructor.raw(),
+        code_epoch,
+        gc_count,
+        target: Some(target),
+    };
 }
 
 /// Answers `value instanceof constructor`, or returns `None` when that could run code of the
@@ -100,7 +170,7 @@ fn own_prototype(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> 
         let ordinary = !entry.flags.is_accessor() && !dict.contains_key(HANDLER);
         return ordinary.then_some(entry.value);
     }
-    let known = vm.constructor_shapes.prototypes[header.shape.0 as usize % REMEMBERED];
+    let known = vm.constructor_shapes.prototypes[header.shape.0 as usize & (REMEMBERED - 1)];
     let slot = if known.shape == header.shape {
         known.slot
     } else {
@@ -111,15 +181,36 @@ fn own_prototype(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> 
 
 /// Reads the prototype that `new` gives an instance, which is `Some(None)` when `prototype` is
 /// not an object. `None` means that reading it could run code of the page.
-#[inline]
+#[inline(always)]
 pub(crate) fn constructor_prototype(vm: &mut Vm, id: ObjectId) -> Option<Option<ObjectId>> {
-    let header = vm.heap.header(id);
-    let known = vm.constructor_shapes.prototypes[header.shape.0 as usize % REMEMBERED];
-    if known.shape == header.shape {
-        return Some(read_own_slot(vm, id, header, known.slot).as_object());
+    let raw = id.raw() as usize;
+    let &[g0, g1] = vm.heap.cells.get(raw..raw + 2)? else {
+        return None;
+    };
+    let shape = ShapeId(g0[0] as u32);
+    let known = vm.constructor_shapes.prototypes[shape.0 as usize & (REMEMBERED - 1)];
+    if known.shape == shape {
+        let inline_cap = ((g1[1] >> 24) & 0xFF) as u16;
+        let value = if known.slot < inline_cap {
+            vm.heap.inline_value(id, known.slot as u8)
+        } else {
+            let index = u32::from(known.slot - inline_cap);
+            vm.heap.outside_value(id, index).unwrap_or(Value::UNDEFINED)
+        };
+        return Some(value.as_object());
     }
+    constructor_prototype_slow(vm, id, shape)
+}
+
+#[cold]
+#[inline(never)]
+fn constructor_prototype_slow(
+    vm: &mut Vm,
+    id: ObjectId,
+    shape: ShapeId,
+) -> Option<Option<ObjectId>> {
     let found = fast_prototype(vm, id, Atom::PROTOTYPE)?;
-    let _ = remember(vm, header.shape);
+    let _ = remember(vm, shape);
     Some(found)
 }
 
@@ -132,7 +223,7 @@ fn remember(vm: &mut Vm, shape: ShapeId) -> Option<u16> {
     if slot.flags.is_accessor() || vm.heap.shapes.lookup(shape, HANDLER).is_some() {
         return None;
     }
-    vm.constructor_shapes.prototypes[shape.0 as usize % REMEMBERED] = Known {
+    vm.constructor_shapes.prototypes[shape.0 as usize & (REMEMBERED - 1)] = Known {
         shape,
         slot: slot.offset,
     };
@@ -145,7 +236,7 @@ fn remember(vm: &mut Vm, shape: ShapeId) -> Option<u16> {
 pub(super) fn prototype_field_init(vm: &mut Vm, home: ObjectId) -> Option<Value> {
     let header = vm.heap.header(home);
     if header.shape.is_dynamic() {
-        let known = vm.constructor_shapes.field_inits[header.shape.0 as usize % REMEMBERED];
+        let known = vm.constructor_shapes.field_inits[header.shape.0 as usize & (REMEMBERED - 1)];
         if known.shape == header.shape {
             return Some(read_own_slot(vm, home, header, known.slot));
         }
@@ -158,7 +249,7 @@ fn find_field_init(vm: &mut Vm, home: ObjectId, header: ObjHeader) -> Option<Val
     let name = crate::compiler::private_atom(Atom::FIELD_INIT);
     if header.shape.is_dynamic() {
         let slot = vm.heap.shapes.lookup(header.shape, name)?;
-        vm.constructor_shapes.field_inits[header.shape.0 as usize % REMEMBERED] = Known {
+        vm.constructor_shapes.field_inits[header.shape.0 as usize & (REMEMBERED - 1)] = Known {
             shape: header.shape,
             slot: slot.offset,
         };

@@ -9,10 +9,9 @@ use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
 
-use super::call::{enter_field_init, enter_field_init_resume};
+use super::call::enter_field_init;
 use super::call_cold::{fail, rooted_construct};
 use super::cold_ops::error_outcome;
-use super::dispatch_cold::Resume;
 use super::frame::{FRAME_HAS_COLD, FRAME_IS_CONSTRUCT};
 use super::{ExtOutcome, Vm, property, upvalue};
 
@@ -133,21 +132,6 @@ pub(crate) fn super_construct(
     Ok(value)
 }
 
-#[inline(always)]
-pub(super) fn push_field_init_resume(vm: &mut Vm, instr_pc: u32) -> Option<Resume> {
-    let (closure, reg_base, base) = {
-        let frame = vm.frames.last()?;
-        (
-            frame.closure,
-            frame.reg_base as usize,
-            frame.reg_end as usize,
-        )
-    };
-    let init = field_init(vm, closure)?;
-    let object = *vm.regs.get(reg_base)?;
-    enter_field_init_resume(vm, init, object, base, instr_pc)
-}
-
 /// Sets the fields of the object that the running constructor works on.
 pub(super) fn init_fields(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, instr_pc: u32) -> ExtOutcome {
     let Some(frame) = vm.frames.last().copied() else {
@@ -168,7 +152,7 @@ pub(super) fn init_fields(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, instr_pc: u
 
 /// The function that sets the fields of instances of the class with this constructor. It belongs
 /// to that class alone: a subclass from another script has its own under the same name.
-fn field_init(vm: &mut Vm, constructor: ObjectId) -> Option<Value> {
+pub(super) fn field_init(vm: &mut Vm, constructor: ObjectId) -> Option<Value> {
     let home = upvalue::closure_home(vm, constructor)?;
     super::instance_of::prototype_field_init(vm, home)
 }
@@ -351,6 +335,147 @@ mod tests {
                const s = new Sub();
                return [s.sum, s.total(), attempt(() => new Boom())].join('|')"#,
             "25|78|RangeError",
+        )]);
+    }
+
+    #[test]
+    fn field_init_target_cache_survives_gc_reuse_eviction_clone_and_collisions() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var Base = class {
+                     #p = 10;
+                     pub = 20;
+                     get val() { return this.#p; }
+                     set val(x) { this.#p = x; }
+                 };
+                 var Sub = class extends Base {
+                     #q = 3;
+                     extra = 4;
+                     sum() { return this.val + this.pub + this.#q + this.extra; }
+                 }; 0",
+            )
+            .expect("setup");
+        for _ in 0..10 {
+            assert_eq!(engine.eval_script("new Sub().sum()").expect("sub"), "37");
+        }
+        let sub_id = {
+            let vm = &mut engine.realm_mut().vm;
+            let atom = vm.atoms.intern("Sub");
+            vm.global_binding(atom)
+                .expect("Sub")
+                .value
+                .as_object()
+                .expect("Sub object")
+        };
+        if !cfg!(feature = "gc_zeal") {
+            assert!(
+                super::super::instance_of::cached_field_init_target(&engine.realm().vm, sub_id)
+                    .is_some()
+            );
+        }
+        let mut cloned = engine.realm().vm.clone();
+        assert!(super::super::instance_of::cached_field_init_target(&cloned, sub_id).is_none());
+        let cloned_val = cloned
+            .eval_source("new Sub().sum()", &mut crate::DefaultHost)
+            .expect("cloned");
+        assert_eq!(cloned_val.as_i32(), Some(37));
+
+        engine.realm_mut().vm.chunks.note_eviction();
+        assert!(
+            super::super::instance_of::cached_field_init_target(&engine.realm().vm, sub_id)
+                .is_none()
+        );
+        assert_eq!(
+            engine
+                .eval_script("new Sub().sum()")
+                .expect("after eviction"),
+            "37"
+        );
+
+        assert_eq!(
+            engine
+                .eval_script(
+                    "globalThis.Temp = class { #v = 111; get v() { return this.#v; } };
+                      new Temp().v"
+                )
+                .expect("temp"),
+            "111"
+        );
+        let temp_id = {
+            let vm = &mut engine.realm_mut().vm;
+            let atom = vm.atoms.intern("Temp");
+            vm.global_binding(atom)
+                .expect("Temp")
+                .value
+                .as_object()
+                .expect("Temp object")
+        };
+        engine
+            .eval_script("globalThis.Temp = null; 0")
+            .expect("drop");
+        engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        assert!(
+            super::super::instance_of::cached_field_init_target(&engine.realm().vm, temp_id)
+                .is_none()
+        );
+        assert_eq!(
+            engine
+                .eval_script(
+                    "(() => {
+                          const make = (v) => class {
+                              #p = v;
+                              pub = v + 1;
+                              get val() { return this.#p; }
+                              set val(x) { this.#p = x; }
+                          };
+                          let sum = 0;
+                          for (let i = 0; i < 40; i++) {
+                              const C = make(i);
+                              const o = new C();
+                              sum += o.val + o.pub;
+                          }
+                          return sum;
+                      })()"
+                )
+                .expect("gc reuse"),
+            "1600"
+        );
+
+        check(&[(
+            r#"const classes = [];
+                for (let i = 0; i < 80; i++) {
+                  const C = i % 2 === 0
+                    ? class {
+                        #v = i;
+                        tag = i * 3;
+                        get val() { return this.#v; }
+                        set val(x) { this.#v = x; }
+                      }
+                    : class {
+                        #v = i + 100;
+                        tag = i * 2;
+                        read() { return this.#v; }
+                      };
+                  classes.push(C);
+                }
+                let ok = true;
+                for (let r = 0; r < 12; r++) {
+                  for (let i = 0; i < 80; i++) {
+                    const o = new classes[i]();
+                    if (i % 2 === 0) {
+                      ok = ok && o.val === i && o.tag === i * 3;
+                    } else {
+                      ok = ok && o.read() === i + 100 && o.tag === i * 2;
+                    }
+                  }
+                }
+                return ok"#,
+            "true",
         )]);
     }
 }

@@ -83,6 +83,29 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
         return Value::EMPTY;
     };
     let (flags, reg_base) = (frame.flags, frame.reg_base);
+    if flags & (FRAME_IS_TRAP | FRAME_HAS_COLD | FRAME_IS_SAMPLED) == 0
+        && flags & FRAME_IS_CONSTRUCT != 0
+    {
+        let Some(&instance) = vm.regs.get(reg_base as usize) else {
+            return Value::EMPTY;
+        };
+        let result = if value.is_object() {
+            value
+        } else if value.is_undefined() && !instance.is_empty() {
+            instance
+        } else if chunk_is_derived_ctor(vm, frame.chunk) {
+            return Value::EMPTY;
+        } else {
+            instance
+        };
+        if flags & FRAME_IS_SUPER != 0 {
+            let caller_base = caller.reg_base;
+            if let Some(this) = vm.regs.get_mut(caller_base as usize) {
+                *this = result;
+            }
+        }
+        return pop_unusual(vm, reg_base, result);
+    }
     if flags & FRAME_IS_TRAP != 0 {
         if flags & FRAME_HAS_COLD != 0 {
             return Value::EMPTY;

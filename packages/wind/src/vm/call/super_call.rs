@@ -15,10 +15,12 @@ use super::super::Vm;
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{
     CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_SAMPLED, FRAME_IS_SUPER,
-    MAX_CALL_DEPTH,
+    MAX_CALL_DEPTH, NO_RESULT,
 };
-use super::super::instance_of::constructor_prototype;
-use super::start::{Place, Target, closure_parts, find, push, target_cached};
+use super::super::instance_of::{
+    cache_field_init_target, cached_field_init_target, constructor_prototype,
+};
+use super::start::{Place, Target, closure_parts, find, find_plain, push, target_cached};
 use super::{CallSite, instance, is_default_derived_ctor};
 
 /// What a constructor starts with. Its arguments are still in the registers of the caller.
@@ -111,7 +113,11 @@ fn push_construct_checked(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Opti
         None => find(vm, callee, index, chunk, ways)?,
     };
     let (this, sampled) = if target.entry.has(Entry::CONSTRUCTS_DERIVED) {
-        (Value::EMPTY, FRAME_IS_SAMPLED)
+        let sampled = match constructor_prototype(vm, callee) {
+            Some(Some(proto)) => instance::sampled_flag(vm, proto),
+            _ => FRAME_IS_SAMPLED,
+        };
+        (Value::EMPTY, sampled)
     } else {
         let proto = constructor_prototype(vm, callee)?.or(vm.intrinsics.object_proto);
         instance::create_inline(vm, proto)
@@ -143,7 +149,7 @@ pub(crate) fn push_class_ext_resume(
     instr_pc: u32,
 ) -> Option<Resume> {
     if op_byte == ExtOp::InitFields as u8 {
-        return super::super::super_construct::push_field_init_resume(vm, instr_pc);
+        return push_field_init_resume(vm, instr_pc);
     }
     if (payload >> 16) as u8 == 1 {
         return None;
@@ -165,21 +171,40 @@ fn push_super_inner(
     argc: usize,
     resume_pc: u32,
 ) -> PushOutcome {
-    let Some(frame) = vm.frames.last().copied() else {
-        return PushOutcome::Fallback;
+    let (base, flags, closure, frame_argc, cold_idx) = {
+        let Some(frame) = vm.frames.last() else {
+            return PushOutcome::Fallback;
+        };
+        (
+            frame.reg_base as usize,
+            frame.flags,
+            frame.closure,
+            frame.argc,
+            frame.cold_idx,
+        )
     };
-    let base = frame.reg_base as usize;
     let started = vm.regs.get(base).is_none_or(|this| this.is_object());
-    if started || !frame.has_flag(FRAME_IS_CONSTRUCT) {
+    if started || flags & FRAME_IS_CONSTRUCT == 0 {
         return PushOutcome::Fallback;
     }
-    let new_target = vm.new_target_of(frame);
-    let header = vm.heap.header(frame.closure);
-    let Some(parent) = header.proto else {
+    let new_target = if flags & FRAME_HAS_COLD == 0 {
+        Value::from_object(closure)
+    } else {
+        vm.cold_frames
+            .get(cold_idx as usize)
+            .map(|cold| cold.new_target)
+            .filter(|value| !value.is_undefined())
+            .unwrap_or_else(|| Value::from_object(closure))
+    };
+    let raw = closure.raw() as usize;
+    let Some(&[g0, g1]) = vm.heap.cells.get(raw..raw + 2) else {
         return PushOutcome::Fallback;
     };
-    let (first, argc) = if header.aux_u32 == 1 && argc == 0 {
-        (base + 1, usize::from(frame.argc))
+    let Some(parent) = ObjectId::from_raw((g0[0] >> 32) as u32) else {
+        return PushOutcome::Fallback;
+    };
+    let (first, argc) = if (g1[1] >> 32) as u32 == 1 && argc == 0 {
+        (base + 1, usize::from(frame_argc))
     } else {
         (base + usize::from(arg_base), argc)
     };
@@ -193,6 +218,74 @@ fn push_super_inner(
         resume_pc,
     };
     push_constructor(vm, start)
+}
+
+/// Checks whether `new_target`'s prototype still needs constructor samples without bailing
+/// out of the fast path if reading `prototype` could be observable.
+#[inline(always)]
+fn derived_sampled_flag(vm: &mut Vm, new_target: Value) -> u16 {
+    let Some(owner) = new_target.as_object() else {
+        return FRAME_IS_SAMPLED;
+    };
+    if !matches!(
+        vm.heap.kind_of(owner),
+        ObjectKind::Closure | ObjectKind::NativeFn
+    ) {
+        return FRAME_IS_SAMPLED;
+    }
+    match constructor_prototype(vm, owner) {
+        Some(Some(proto)) => instance::sampled_flag(vm, proto),
+        _ => FRAME_IS_SAMPLED,
+    }
+}
+
+#[inline(always)]
+fn push_field_init_resume(vm: &mut Vm, instr_pc: u32) -> Option<Resume> {
+    if vm.frames.len() >= MAX_CALL_DEPTH {
+        return None;
+    }
+    let (closure, reg_base, base) = {
+        let frame = vm.frames.last()?;
+        (
+            frame.closure,
+            frame.reg_base as usize,
+            frame.reg_end as usize,
+        )
+    };
+    let target = match cached_field_init_target(vm, closure) {
+        Some(target) => target,
+        None => resolve_field_init_target(vm, closure)?,
+    };
+    let object = *vm.regs.get(reg_base)?;
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.pc = instr_pc + 2;
+    }
+    let place = Place {
+        ret_dst: NO_RESULT,
+        ..Place::new(base, 0)
+    };
+    let frame = push(vm, &target, place);
+    vm.regs[base] = object;
+    Some(Resume::at_code(vm, &frame, target.code))
+}
+
+/// Resolves a class constructor's hidden field initializer and caches its `Target` once the
+/// chunk is resident and non-lazy; `find_plain` rejects `Entry::ASYNC_SYNC` and bound/ctors.
+#[cold]
+#[inline(never)]
+fn resolve_field_init_target(vm: &mut Vm, constructor: ObjectId) -> Option<Target> {
+    let init = super::super::super_construct::field_init(vm, constructor)?;
+    let callee = init.as_object()?;
+    let target = find_plain(vm, callee)?;
+    if vm
+        .chunks
+        .get(target.chunk)
+        .and_then(|chunk| chunk.as_resident())
+        .is_some_and(|body| body.lazy_id().is_none())
+    {
+        cache_field_init_target(vm, constructor, target);
+    }
+    Some(target)
 }
 
 /// Starts `new` on a class without a constructor of its own.
@@ -272,7 +365,7 @@ fn push_constructor(vm: &mut Vm, start: Start) -> PushOutcome {
     }
     let callee = target.closure;
     let (this, sampled) = if target.entry.has(Entry::CONSTRUCTS_DERIVED) {
-        (Value::EMPTY, FRAME_IS_SAMPLED)
+        (Value::EMPTY, derived_sampled_flag(vm, start.new_target))
     } else {
         let Some(owner) = start.new_target.as_object() else {
             return PushOutcome::Fallback;
