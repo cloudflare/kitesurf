@@ -769,10 +769,17 @@ impl<'a> GeneratedText<'a> {
         if kind.is_none() && style.display != DisplayMode::Contents {
             return Some(None);
         }
-        if style.content_image() || !style.content_pieces().is_empty() {
+        if style.content_image()
+            || style
+                .content_pieces()
+                .iter()
+                .any(|piece| !matches!(piece, ContentPiece::String(_)))
+        {
             return None;
         }
-        let text = style.content_text()?;
+        let Some(text) = style.content_text() else {
+            return Some(None);
+        };
         let counters = computed.get_counters();
         if !counters.counter_reset.is_empty()
             || !counters.counter_increment.is_empty()
@@ -1089,16 +1096,15 @@ fn marker_text_style(base: &BoxStyle, inside: bool, symbol: Option<ListStyleType
         if symbol.is_some() {
             style.white_space = WhiteSpaceMode::Pre;
         }
-        style.rare_mut().list_style_type = symbol.unwrap_or(ListStyleType::None);
+        style.set_list_style_type(symbol.unwrap_or(ListStyleType::None));
         return style;
     }
     let mut style = BoxStyle::inherited_for_anonymous(base, DisplayMode::InlineBlock);
     style.position = PositionKind::Absolute;
     style.white_space = WhiteSpaceMode::Pre;
     style.text_align = TextAlign::Start;
-    let rare = style.rare_mut();
-    rare.text_indent = LengthPct::Px(0.0);
-    rare.list_style_type = symbol.unwrap_or(ListStyleType::None);
+    style.set_text_indent(LengthPct::Px(0.0));
+    style.set_list_style_type(symbol.unwrap_or(ListStyleType::None));
     style
 }
 
@@ -1118,7 +1124,7 @@ fn marker_image_style(base: &BoxStyle, inside: bool) -> BoxStyle {
     }
     .to_physical(style.writing_mode, style.direction);
     style.margin = [gap.top, gap.right, gap.bottom, gap.left].map(LengthPctAuto::Px);
-    style.rare_mut().list_style_type = ListStyleType::None;
+    style.set_list_style_type(ListStyleType::None);
     style
 }
 
