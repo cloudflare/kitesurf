@@ -7,13 +7,14 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::{IcKind, InlineCache, PicEntry, PicTable};
 use crate::heap::{FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
-use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
+use crate::value::{ChunkId, ElementsId, ObjectId, OverflowId, ShapeId, Value};
 
-use super::property::{typed_view, write_own_slot};
+use super::property::write_own_slot;
 use super::{OpResult, Vm};
 
 mod index_cache;
 mod proto_cache;
+mod typed_length;
 #[cfg(test)]
 mod addition_tests;
 #[cfg(test)]
@@ -28,6 +29,8 @@ pub(crate) use proto_cache::{
     accessor_target_ordinary, answered_by_kind, describe, find, inherited, lookup,
     note_getter_miss, place, probe_place, record_accessor, watch,
 };
+pub(super) use typed_length::{fast_native_getter_tag, typed_length_fill};
+use typed_length::{pic_typed_length, view_elsewhere};
 pub(super) use super::ic_cold::{get_elem_by_name, set_elem_by_name};
 pub(crate) use super::ic_cold::{get_elem_slow, get_prop_ic, read_prop_ic, set_elem_slow, set_prop_ic};
 
@@ -63,39 +66,41 @@ pub(super) fn answer(value: Value) -> Option<Value> {
 }
 
 #[inline(always)]
-fn header_word(view: RawView, id: ObjectId, word: u32) -> u64 {
+pub(super) fn header_word(cells: *mut u64, id: ObjectId, word: u32) -> u64 {
     debug_assert!(word < 4);
     // SAFETY: ObjectId granules come from alloc_object cells, which never
     // shrink; the four header words lie inside the object's cell.
-    unsafe { *view.cells.add((view_cell_base(id) + word) as usize) }
+    unsafe { *cells.add((view_cell_base(id) + word) as usize) }
 }
 
 /// Reads property number `slot` of an object with a shape that has it. `word3` is the last word
 /// of its header, which says how many properties are in the cell.
 #[inline(always)]
-fn own_value(vm: &Vm, view: RawView, id: ObjectId, word3: u64, slot: u32) -> Option<Value> {
+fn own_value(vm: &Vm, cells: *mut u64, id: ObjectId, word3: u64, slot: u32) -> Value {
     let inline_cap = ((word3 >> 24) & 0xFF) as u32;
     if slot >= inline_cap {
-        return vm.heap.outside_value(id, slot - inline_cap);
+        let Some(buffer) = OverflowId::from_raw((header_word(cells, id, 1) >> 32) as u32) else {
+            return Value::EMPTY;
+        };
+        return vm.heap.outside_value_at(buffer, slot - inline_cap);
     }
     let word_index = view_cell_base(id) + 4 + slot;
     // SAFETY: the shape matched and inline_cap bounds the slot.
-    Some(Value::from_bits(unsafe {
-        *view.cells.add(word_index as usize)
-    }))
+    // The object's cell never shrinks while its shape refers to it.
+    Value::from_bits(unsafe { *cells.add(word_index as usize) })
 }
 
 /// Whether the fast path may write to an object with this last header word. The caches depend on
 /// a prototype, and the collector has to hear of the first write to an old object.
 #[inline(always)]
-fn admits_write(vm: &mut Vm, view: &mut RawView, id: ObjectId, word3: u64) -> bool {
+fn admits_write(vm: &mut Vm, cells: &mut *mut u64, id: ObjectId, word3: u64) -> bool {
     if word3 & u64::from(FLAG_IS_PROTO | FLAG_CLEAN) == 0 {
         return true;
     }
     if !vm.heap.admit_write(id) {
         return false;
     }
-    view.cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+    *cells = vm.heap.cells.as_mut_ptr() as *mut u64;
     true
 }
 
@@ -104,7 +109,7 @@ fn admits_write(vm: &mut Vm, view: &mut RawView, id: ObjectId, word3: u64) -> bo
 #[inline(always)]
 fn store_own(
     vm: &mut Vm,
-    view: RawView,
+    cells: *mut u64,
     id: ObjectId,
     word3: u64,
     slot: u32,
@@ -112,11 +117,15 @@ fn store_own(
 ) -> bool {
     let inline_cap = ((word3 >> 24) & 0xFF) as u32;
     if slot >= inline_cap {
-        return vm.heap.set_outside_admitted(id, slot - inline_cap, value);
+        let Some(buffer) = OverflowId::from_raw((header_word(cells, id, 1) >> 32) as u32) else {
+            return false;
+        };
+        return vm.heap.set_outside_at(buffer, slot - inline_cap, value);
     }
     let word_index = view_cell_base(id) + 4 + slot;
     // SAFETY: the shape matched and inline_cap bounds the slot.
-    unsafe { *view.cells.add(word_index as usize) = value.to_bits() };
+    // The object's cell never shrinks while its shape refers to it.
+    unsafe { *cells.add(word_index as usize) = value.to_bits() };
     true
 }
 
@@ -124,73 +133,75 @@ fn store_own(
 #[inline(never)]
 pub(crate) fn fast_pic_set(
     vm: &mut Vm,
-    mut view: RawView,
-    cache: &InlineCache,
-    id: ObjectId,
+    cells: *mut u64,
+    table: &PicTable,
+    atom: Atom,
+    id_and_defines: u32,
     value: Value,
-    defines: bool,
 ) -> bool {
+    let defines = id_and_defines >> 31 != 0;
+    let Some(id) = ObjectId::from_raw(id_and_defines & 0x7FFF_FFFF) else {
+        return false;
+    };
     let base = view_cell_base(id);
-    let table_index = cache.slot_or_pic;
-    let (shape_word, word3) = (header_word(view, id, 0), header_word(view, id, 3));
-    if !admits_write(vm, &mut view, id, word3) {
+    let (shape_word, word3) = (header_word(cells, id, 0), header_word(cells, id, 3));
+    let mut cells = cells;
+    if !admits_write(vm, &mut cells, id, word3) {
         return false;
     }
-    // SAFETY: table_index < pics.len per verify_chunk and alloc_pic ordering.
-    let table = unsafe { &*view.pics.add(table_index as usize) };
     let shape = shape_word as u32;
     let proto = ObjectId::from_raw((shape_word >> 32) as u32);
     let inline_cap = ((word3 >> 24) & 0xFF) as u32;
-    for index in 0..usize::from(table.len) {
-        let Some(entry) = table.entries.get(index) else {
-            break;
-        };
-        if entry.shape.0 != shape {
+    for (index, &shape_aux) in table.shape_aux.iter().enumerate() {
+        if shape_aux as u32 != shape {
+            if shape_aux == PicEntry::EMPTY_SHAPE_AUX {
+                break;
+            }
             continue;
         }
-        match entry.aux & 0xFF {
+        let aux = (shape_aux >> 32) as u32;
+        match aux & 0xFF {
             kind if is_own(kind) => {
-                let slot = entry.slot_or_target & 0x7FFF;
-                if (entry.aux >> 8) & 1 != 0 && store_own(vm, view, id, word3, slot, value) {
+                let slot = table.slot_or_target[index] & 0x7FFF;
+                if (aux >> 8) & 1 != 0 && store_own(vm, cells, id, word3, slot, value) {
                     return true;
                 }
             }
             kind if kind == IcKind::TransitionInline as u32 => {
-                debug_assert!(super::property_cold::atom_index(vm, cache.atom).is_none());
+                debug_assert!(super::property_cold::atom_index(vm, atom).is_none());
                 if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Ordinary as u8
-                    && !can_transition_raw(vm, word3, cache.atom)
+                    && !can_transition_raw(vm, word3, atom)
                 {
                     return false;
                 }
-                let offset = entry.aux >> 8;
+                let offset = aux >> 8;
                 if offset > 0xFF || offset >= inline_cap {
                     continue;
                 }
                 if word3 & u64::from(FLAG_EXTENSIBLE) == 0 {
                     continue;
                 }
-                if !defines && !may_add(vm, proto, cache.atom) {
+                if !defines && !may_add(vm, proto, atom) {
                     return false;
                 }
                 let word_index = base + 4 + offset;
-                let next_shape = u64::from(entry.slot_or_target);
-                view.cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+                let next_shape = u64::from(table.slot_or_target[index]);
+                cells = vm.heap.cells.as_mut_ptr() as *mut u64;
                 // SAFETY: the shape matched and inline_cap bounds the slot. may_add can move
                 // the table, so its address was read again after it.
                 unsafe {
-                    *view.cells.add(base as usize) =
-                        (shape_word & 0xFFFF_FFFF_0000_0000) | next_shape;
-                    *view.cells.add(word_index as usize) = value.to_bits();
+                    *cells.add(base as usize) = (shape_word & 0xFFFF_FFFF_0000_0000) | next_shape;
+                    *cells.add(word_index as usize) = value.to_bits();
                 }
                 return true;
             }
             _ => {
-                let outside = InlineCache {
-                    atom: cache.atom,
-                    shape: entry.shape,
-                    slot_or_pic: entry.slot_or_target,
-                    aux: entry.aux,
-                };
+                let outside = InlineCache::with_fields(
+                    atom,
+                    ShapeId(shape_aux as u32),
+                    table.slot_or_target[index],
+                    aux,
+                );
                 if set_elsewhere(vm, &outside, id, value, defines) {
                     return true;
                 }
@@ -208,23 +219,26 @@ fn view_cell_base(id: ObjectId) -> u32 {
 #[inline(always)]
 fn fast_transition_set(
     vm: &mut Vm,
-    mut view: RawView,
+    cells: *mut u64,
     cache: &InlineCache,
+    slot_aux: u64,
     id: ObjectId,
     value: Value,
     defines: bool,
 ) -> bool {
-    let offset = cache.aux >> 8;
+    let aux = slot_aux as u32;
+    let slot_or_pic = (slot_aux >> 32) as u32;
+    let offset = aux >> 8;
     let base = view_cell_base(id);
     let word_index = base + 4 + offset;
     // SAFETY: ObjectId granules come from alloc_object cells, which never
     // shrink; the shape check and inline_cap bound the slot inside the cell.
     let (word0, word3) = unsafe {
-        let word0 = *view.cells.add(base as usize);
+        let word0 = *cells.add(base as usize);
         if (word0 as u32) != cache.shape.0 {
             return false;
         }
-        let word3 = *view.cells.add((base + 3) as usize);
+        let word3 = *cells.add((base + 3) as usize);
         (word0, word3)
     };
     let flags = word3 & u64::from(FLAG_EXTENSIBLE | FLAG_IS_PROTO);
@@ -244,13 +258,13 @@ fn fast_transition_set(
     if word3 & u64::from(FLAG_CLEAN) != 0 {
         vm.heap.record_write(id);
     }
-    view.cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+    let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
     // SAFETY: the shape and inline capacity were checked above. may_add and record_write
     // can move the table, so its address was read again after both.
     unsafe {
-        let next_shape = u64::from(cache.slot_or_pic);
-        *view.cells.add(base as usize) = (word0 & 0xFFFF_FFFF_0000_0000) | next_shape;
-        *view.cells.add(word_index as usize) = value.to_bits();
+        let next_shape = u64::from(slot_or_pic);
+        *cells.add(base as usize) = (word0 & 0xFFFF_FFFF_0000_0000) | next_shape;
+        *cells.add(word_index as usize) = value.to_bits();
     }
     true
 }
@@ -300,13 +314,21 @@ pub(super) fn fast_set_prop(
     let Some(id) = target.as_object() else {
         return false;
     };
-    let kind = cache.aux & 0xFF;
-    if is_own(cache.aux) {
-        fast_own_set(vm, view, cache, id, value)
+    let slot_aux = cache.slot_aux;
+    let aux = slot_aux as u32;
+    let kind = aux & 0xFF;
+    if is_own(aux) {
+        fast_own_set(vm, view.cells, cache, slot_aux, id, value)
     } else if kind == IcKind::TransitionInline as u32 {
-        fast_transition_set(vm, view, cache, id, value, defines)
+        fast_transition_set(vm, view.cells, cache, slot_aux, id, value, defines)
     } else if kind == IcKind::Polymorphic as u32 {
-        fast_pic_set(vm, view, cache, id, value, defines)
+        let slot_or_pic = (slot_aux >> 32) as u32;
+        // SAFETY: slot_or_pic < pics.len per verify_chunk and alloc_pic ordering.
+        // The active frame pins the chunk body while its PIC table stays resident.
+        let table = unsafe { &*view.pics.add(slot_or_pic as usize) };
+        debug_assert!(id.raw() < (1 << 31));
+        let id_and_defines = id.raw() | (u32::from(defines) << 31);
+        fast_pic_set(vm, view.cells, table, cache.atom, id_and_defines, value)
     } else {
         set_elsewhere(vm, cache, id, value, defines)
     }
@@ -322,7 +344,7 @@ fn set_elsewhere(
     value: Value,
     defines: bool,
 ) -> bool {
-    let kind = cache.aux & 0xFF;
+    let kind = cache.aux() & 0xFF;
     if kind == IcKind::TransitionOverflow as u32 {
         add_outside(vm, cache, id, value, defines)
     } else if kind == IcKind::Dictionary as u32 {
@@ -357,7 +379,7 @@ fn add_outside(
     if write_own_slot(vm, id, cache.aux_meta() as u16, value).is_err() {
         return false;
     }
-    vm.heap.set_shape(id, ShapeId(cache.slot_or_pic));
+    vm.heap.set_shape(id, ShapeId(cache.slot_or_pic()));
     true
 }
 
@@ -426,332 +448,231 @@ fn overwrite_by_name(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: 
 #[inline(always)]
 fn fast_own_set(
     vm: &mut Vm,
-    mut view: RawView,
+    cells: *mut u64,
     cache: &InlineCache,
+    slot_aux: u64,
     id: ObjectId,
     value: Value,
 ) -> bool {
-    if cache.aux & (1 << 8) == 0 || header_word(view, id, 0) as u32 != cache.shape.0 {
+    let aux = slot_aux as u32;
+    if aux & (1 << 8) == 0 || header_word(cells, id, 0) as u32 != cache.shape.0 {
         return false;
     }
-    let (word3, slot) = (header_word(view, id, 3), cache.slot_or_pic & 0x7FFF);
-    admits_write(vm, &mut view, id, word3) && store_own(vm, view, id, word3, slot, value)
+    let (word3, slot) = (
+        header_word(cells, id, 3),
+        ((slot_aux >> 32) as u32) & 0x7FFF,
+    );
+    let mut cells = cells;
+    admits_write(vm, &mut cells, id, word3) && store_own(vm, cells, id, word3, slot, value)
 }
 
 /// Reads a property that the site found in the object itself. Large objects keep most of their
 /// state outside their cell, which costs three more loads here and no call.
 #[inline(always)]
-pub(super) fn view_own(vm: &Vm, view: RawView, cache: &InlineCache, id: ObjectId) -> Option<Value> {
-    if header_word(view, id, 0) as u32 != cache.shape.0 {
-        return None;
+fn view_own_id(vm: &Vm, cells: *mut u64, shape: ShapeId, slot_aux: u64, id: ObjectId) -> Value {
+    if header_word(cells, id, 0) as u32 != shape.0 {
+        return Value::EMPTY;
     }
-    let slot = cache.slot_or_pic & 0x7FFF;
-    own_value(vm, view, id, header_word(view, id, 3), slot)
+    let slot = ((slot_aux >> 32) as u32) & 0x7FFF;
+    own_value(vm, cells, id, header_word(cells, id, 3), slot)
+}
+
+#[inline(always)]
+pub(super) fn view_own(
+    vm: &Vm,
+    cells: *mut u64,
+    shape: ShapeId,
+    slot_aux: u64,
+    obj: Value,
+) -> Value {
+    let Some(id) = obj.as_object() else {
+        return Value::EMPTY;
+    };
+    view_own_id(vm, cells, shape, slot_aux, id)
 }
 
 #[inline(never)]
-fn view_array_length(view: RawView, vm: &Vm, cache: &InlineCache, id: ObjectId) -> Option<Value> {
+fn view_array_length(cells: *mut u64, vm: &Vm, cache: &InlineCache, id: ObjectId) -> Value {
     let base = view_cell_base(id);
     // SAFETY: ObjectId granules come from alloc_object cells, which never
     // shrink; header words lie inside the object's cell.
     unsafe {
-        let shape_word = *view.cells.add(base as usize);
+        let shape_word = *cells.add(base as usize);
         if (shape_word as u32) != cache.shape.0 || cache.shape == ShapeId::DICT {
-            return None;
+            return Value::EMPTY;
         }
-        let word3 = *view.cells.add((base + 3) as usize);
+        let word3 = *cells.add((base + 3) as usize);
         if ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 {
-            return None;
+            return Value::EMPTY;
         }
-        let word1 = *view.cells.add((base + 1) as usize);
-        let length =
-            ElementsId::from_raw(word1 as u32).map_or(0, |elements| vm.heap.elements.len(elements));
-        Some(Value::from_u32(length))
+        let word1 = *cells.add((base + 1) as usize);
+        let length = match ElementsId::from_raw(word1 as u32) {
+            Some(elements) => vm.heap.elements.len(elements),
+            None => 0,
+        };
+        Value::from_u32(length)
     }
 }
 
 /// Reads a property of a dictionary object. `EMPTY` leaves the read to the general path.
 #[inline(never)]
-fn view_dictionary(vm: &mut Vm, view: RawView, cache: &InlineCache, id: ObjectId) -> Value {
+fn view_dictionary(vm: &mut Vm, cells: *mut u64, atom: Atom, id: ObjectId) -> Value {
     let base = view_cell_base(id);
     // SAFETY: same as header_word: the cell never shrinks.
-    let (word0, word1) = unsafe {
-        (
-            *view.cells.add(base as usize),
-            *view.cells.add(base as usize + 1),
-        )
-    };
+    let (word0, word1) = unsafe { (*cells.add(base as usize), *cells.add(base as usize + 1)) };
     if word0 as u32 != ShapeId::DICT.0 {
         return Value::EMPTY;
     }
     let Some(dict) = vm.heap.dicts.get_raw((word1 >> 32) as u32) else {
         return Value::EMPTY;
     };
-    if let Some(entry) = dict.get(cache.atom) {
+    if let Some(entry) = dict.get(atom) {
         if entry.flags.is_accessor() || entry.value.is_empty() {
             return Value::EMPTY;
         }
         return entry.value;
     }
     // A closure or boxed string creates some names on first use; the general path does that.
-    if super::upvalue::creates_on_first_use(vm, vm.heap.header(id), cache.atom) {
+    if super::upvalue::creates_on_first_use(vm, vm.heap.header(id), atom) {
         return Value::EMPTY;
     }
     // Not own: the shared table answers for the chain above, as `find_by_name` does.
     match ObjectId::from_raw((word0 >> 32) as u32) {
-        Some(start) => proto_cache::inherited(vm, start, cache.atom),
+        Some(start) => proto_cache::inherited(vm, start, atom),
         None => Value::UNDEFINED,
-    }
-}
-
-/// Every typed array has its length in its view when its lookup reaches the original getter.
-/// Callers have checked its shape, which would show a property of that name.
-#[inline(never)]
-fn typed_length(vm: &Vm, id: ObjectId) -> Option<Value> {
-    let view = typed_view(vm, id)?;
-    let header = vm.heap.header(id);
-    if view.kind == crate::realm::TYPED_DATA_VIEW
-        || !proto_cache::typed_length_valid(vm, header.proto)
-    {
-        return None;
-    }
-    let oob = header.flags & crate::builtins::typed_array::view::VIEW_OOB != 0;
-    let detached = view.buffer.is_some_and(|buffer| {
-        vm.heap.kind_of(buffer) == ObjectKind::ArrayBuffer
-            && vm
-                .heap
-                .array_buffers
-                .get_raw(vm.heap.header(buffer).payload as u32)
-                .is_some_and(|data| data.is_detached())
-    });
-    Some(if oob || detached {
-        Value::ZERO
-    } else {
-        Value::from_u32(view.length)
-    })
-}
-
-/// Whether `id` inherits `length` from the original getter on `%TypedArray%.prototype`.
-/// Any own property before that object, or a replacement getter, keeps the fast path away.
-pub(super) fn typed_length_fill(vm: &mut Vm, id: ObjectId) -> bool {
-    let Some(ta_proto) = vm.intrinsics.typed_array_proto else {
-        return false;
-    };
-    let Some(original) = vm.intrinsics.typed_array_length_getter else {
-        return false;
-    };
-    let Some(start) = vm.heap.header(id).proto else {
-        return false;
-    };
-    let mut current = start;
-    loop {
-        let header = vm.heap.header(current);
-        if matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy)
-            || header.shape == ShapeId::PROXY
-        {
-            return false;
-        }
-        let own = crate::vm::property::own_private(vm, current, Atom::LENGTH);
-        if current == ta_proto {
-            let valid = own.is_some_and(|(flags, getter, _)| {
-                flags.is_accessor() && getter.as_object() == Some(original)
-            });
-            if valid {
-                proto_cache::remember_typed_length(vm, start, ta_proto);
-            }
-            return valid;
-        }
-        if own.is_some() {
-            return false;
-        }
-        let Some(next) = header.proto else {
-            return false;
-        };
-        current = next;
-    }
-}
-
-const FAST_NATIVE_GETTER: u32 = 1;
-const FAST_DV_BYTE_LENGTH: u32 = 2;
-
-/// Classifies a cached stateless getter for `IcKind::TypedLength` metadata (`1` = generic,
-/// `2` = direct `DataView.prototype.byteLength` on `DataView.prototype`).
-pub(super) fn fast_native_getter_tag(vm: &mut Vm, proto: ObjectId, atom: Atom) -> Option<u32> {
-    let (callee, above) = proto_cache::probe_getter_entry(vm, proto, atom)?;
-    let kind = super::call::fast_getter_kind(vm, callee.as_object()?);
-    if kind == 0 {
-        return None;
-    }
-    if kind == 2
-        && !above
-        && Some(proto) == vm.intrinsics.data_view_proto
-        && vm.atoms.resolve(atom) == Some("byteLength")
-    {
-        proto_cache::remember_dv_byte_length(vm, proto);
-        return Some(FAST_DV_BYTE_LENGTH);
-    }
-    Some(FAST_NATIVE_GETTER)
-}
-
-#[inline(always)]
-fn fast_native_getter(vm: &Vm, id: ObjectId, proto: Option<ObjectId>, atom: Atom) -> Value {
-    let Some(proto) = proto else {
-        return Value::EMPTY;
-    };
-    let Some(callee) = proto_cache::probe_getter(vm, proto, atom).and_then(Value::as_object) else {
-        return Value::EMPTY;
-    };
-    super::call::run_fast_getter(vm, callee, id)
-}
-
-#[inline(always)]
-fn read_dv_byte_length_words(vm: &Vm, payload: u64, word3: u64, proto: Option<ObjectId>) -> Value {
-    if !proto_cache::dv_byte_length_valid(vm, proto) {
-        return Value::EMPTY;
-    }
-    let is_dv = ((word3 >> 16) & 0xFF) == ObjectKind::TypedArray as u64
-        && ((payload >> 32) as u32 & 0xF) == crate::builtins::typed_array::view::FAST_DATA_VIEW;
-    if is_dv {
-        Value::from_u32((word3 >> 32) as u32)
-    } else {
-        Value::EMPTY
-    }
-}
-
-/// Handles non-packed `DataView.byteLength`, other fast native getters, and typed-array `length`.
-/// Shared by `view_elsewhere` and `pic_typed_length` so wasm-opt keeps it out of `view_elsewhere`.
-#[cold]
-#[inline(never)]
-fn read_typed_length_slow(
-    vm: &Vm,
-    aux: u32,
-    atom: Atom,
-    id: ObjectId,
-    proto: Option<ObjectId>,
-) -> Value {
-    if aux >> 8 != 0 {
-        return fast_native_getter(vm, id, proto, atom);
-    }
-    let header = vm.heap.header(id);
-    if let Some(length) = super::upvalue::unasked_length(vm, header) {
-        return length;
-    }
-    typed_length(vm, id).unwrap_or(Value::EMPTY)
-}
-
-#[inline(never)]
-fn pic_typed_length(vm: &Vm, entry: &PicEntry, cache: &InlineCache, id: ObjectId) -> Option<Value> {
-    let Some(&[g0, g1]) = vm.heap.cells.get(id.raw() as usize..id.raw() as usize + 2) else {
-        return None;
-    };
-    let proto = (entry.aux >> 8 != 0)
-        .then(|| ObjectId::from_raw((g0[0] >> 32) as u32))
-        .flatten();
-    if entry.aux >> 8 == FAST_DV_BYTE_LENGTH {
-        let value = read_dv_byte_length_words(vm, g1[0], g1[1], proto);
-        if !value.is_empty() {
-            return Some(value);
-        }
-    }
-    answer(read_typed_length_slow(vm, entry.aux, cache.atom, id, proto))
-}
-
-/// Reads what the cell of the object says little about. One call for all of these keeps the
-/// main loop small. It gets the parts of the cache, which as a whole would go through memory.
-#[inline(never)]
-fn view_elsewhere(vm: &mut Vm, aux: u32, shape: ShapeId, atom: Atom, id: ObjectId) -> Value {
-    let kind = aux & 0xFF;
-    if kind == IcKind::TypedLength as u32 {
-        let Some(&[g0, g1]) = vm.heap.cells.get(id.raw() as usize..id.raw() as usize + 2) else {
-            return Value::EMPTY;
-        };
-        if ShapeId(g0[0] as u32) != shape {
-            return Value::EMPTY;
-        }
-        let proto = ObjectId::from_raw((g0[0] >> 32) as u32);
-        if aux >> 8 == FAST_DV_BYTE_LENGTH {
-            let value = read_dv_byte_length_words(vm, g1[0], g1[1], proto);
-            if !value.is_empty() {
-                return value;
-            }
-        }
-        return read_typed_length_slow(vm, aux, atom, id, proto);
-    }
-    if kind == IcKind::Megamorphic as u32 && aux >> 8 != 0 {
-        proto_cache::find_by_name(vm, id, atom)
-    } else {
-        Value::EMPTY
     }
 }
 
 /// While the first prototype keeps the shape the site saw, the slot holds the current value,
 /// so that needs neither an epoch nor a mark that would slow writes to the prototype.
 #[inline(always)]
-fn view_proto_get(view: RawView, vm: &mut Vm, cache: &InlineCache, id: ObjectId) -> Option<Value> {
-    let shape_word = header_word(view, id, 0);
+fn view_proto_get(
+    cells: *mut u64,
+    vm: &mut Vm,
+    cache: &InlineCache,
+    slot_aux: u64,
+    id: ObjectId,
+) -> Value {
+    let shape_word = header_word(cells, id, 0);
     if (shape_word as u32) != cache.shape.0 {
-        return None;
+        return Value::EMPTY;
     }
-    let start = ObjectId::from_raw((shape_word >> 32) as u32)?;
-    if header_word(view, start, 0) as u32 == cache.slot_or_pic {
-        let word3 = header_word(view, start, 3);
-        return own_value(vm, view, start, word3, cache.aux_meta());
+    let Some(start) = ObjectId::from_raw((shape_word >> 32) as u32) else {
+        return Value::EMPTY;
+    };
+    if header_word(cells, start, 0) as u32 == (slot_aux >> 32) as u32 {
+        let word3 = header_word(cells, start, 3);
+        return own_value(vm, cells, start, word3, (slot_aux as u32) >> 8);
     }
-    answer(proto_cache::inherited(vm, start, cache.atom))
+    proto_cache::inherited(vm, start, cache.atom)
 }
 
+/// Checks the first two PIC slots for an own property without a loop or stack check.
+/// Non-own entries and slots beyond the first two fall back to `view_pic_rest`.
 #[inline(always)]
-fn view_pic_get(view: RawView, vm: &mut Vm, cache: &InlineCache, id: ObjectId) -> Option<Value> {
-    let table_index = cache.slot_or_pic;
-    let (shape_word, word3) = (header_word(view, id, 0), header_word(view, id, 3));
+fn view_pic_get(
+    view: RawView,
+    vm: &mut Vm,
+    cache: &InlineCache,
+    table_index: u32,
+    id: ObjectId,
+) -> Value {
+    let shape = header_word(view.cells, id, 0) as u32;
     // SAFETY: table_index < pics.len per verify_chunk and alloc_pic ordering.
+    // The active frame pins the chunk body while its PIC table stays resident.
     let table = unsafe { &*view.pics.add(table_index as usize) };
+    let e0 = table.shape_aux[0];
+    let (slot_idx, shape_aux) = if e0 as u32 == shape {
+        (0usize, e0)
+    } else {
+        let e1 = table.shape_aux[1];
+        if e1 as u32 == shape {
+            (1usize, e1)
+        } else if e1 == PicEntry::EMPTY_SHAPE_AUX {
+            return Value::EMPTY;
+        } else {
+            return view_pic_rest(vm, view.cells, table, cache.atom, id);
+        }
+    };
+    if is_own((shape_aux >> 32) as u32) {
+        let word3 = header_word(view.cells, id, 3);
+        let value = own_value(
+            vm,
+            view.cells,
+            id,
+            word3,
+            table.slot_or_target[slot_idx] & 0x7FFF,
+        );
+        if !value.is_empty() {
+            return value;
+        }
+    }
+    view_pic_rest(vm, view.cells, table, cache.atom, id)
+}
+
+/// Scans all PIC slots for entries beyond the first two or non-own cache kinds.
+/// Keeping the loop out of line avoids V8 loop stack checks and spills in `run_u32`.
+#[inline(never)]
+fn view_pic_rest(
+    vm: &mut Vm,
+    cells: *mut u64,
+    table: &PicTable,
+    atom: Atom,
+    id: ObjectId,
+) -> Value {
+    let (shape_word, word3) = (header_word(cells, id, 0), header_word(cells, id, 3));
     let shape = shape_word as u32;
     let proto = ObjectId::from_raw((shape_word >> 32) as u32);
-    let len = usize::from(table.len);
-    for index in 0..len {
-        let Some(entry) = table.entries.get(index) else {
-            break;
-        };
-        if entry.shape.0 != shape {
+    for (index, &shape_aux) in table.shape_aux.iter().enumerate() {
+        if shape_aux as u32 != shape {
+            if shape_aux == PicEntry::EMPTY_SHAPE_AUX {
+                break;
+            }
             continue;
         }
-        match entry.aux & 0xFF {
+        let aux = (shape_aux >> 32) as u32;
+        match aux & 0xFF {
             kind if is_own(kind) => {
-                let slot = entry.slot_or_target & 0x7FFF;
-                let value = own_value(vm, view, id, word3, slot);
-                if value.is_some() {
+                let value = own_value(vm, cells, id, word3, table.slot_or_target[index] & 0x7FFF);
+                if !value.is_empty() {
                     return value;
                 }
             }
             kind if kind == IcKind::ProtoConst as u32 => {
-                let holder = ShapeId(entry.slot_or_target);
-                let offset = entry.aux >> 8;
-                let atom = cache.atom;
-                return answer(proto_cache::from_prototype(
-                    vm, proto?, atom, holder, offset,
-                ));
+                let Some(proto) = proto else {
+                    return Value::EMPTY;
+                };
+                return proto_cache::from_prototype(
+                    vm,
+                    proto,
+                    atom,
+                    ShapeId(table.slot_or_target[index]),
+                    aux >> 8,
+                );
             }
             kind if kind == IcKind::Dictionary as u32 => {
-                return answer(view_dictionary(vm, view, cache, id));
+                return view_dictionary(vm, cells, atom, id);
             }
             kind if kind == IcKind::ArrayLength as u32 => {
                 if shape == ShapeId::DICT.0 || ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 {
                     continue;
                 }
-                let length = ElementsId::from_raw(header_word(view, id, 1) as u32)
-                    .map_or(0, |elements| vm.heap.elements.len(elements));
-                return Some(Value::from_u32(length));
+                let length = match ElementsId::from_raw(header_word(cells, id, 1) as u32) {
+                    Some(elements) => vm.heap.elements.len(elements),
+                    None => 0,
+                };
+                return Value::from_u32(length);
             }
             kind if kind == IcKind::TypedLength as u32 => {
-                if let Some(value) = pic_typed_length(vm, entry, cache, id) {
-                    return Some(value);
+                let value = pic_typed_length(vm, cells, aux, atom, id);
+                if !value.is_empty() {
+                    return value;
                 }
             }
             _ => {}
         }
     }
-    None
+    Value::EMPTY
 }
 
 /// Resolves a cached property hit without touching the chunk IC slot.
@@ -760,57 +681,62 @@ pub(crate) fn fast_get_other(
     vm: &mut Vm,
     view: RawView,
     cache: &InlineCache,
+    slot_aux: u64,
     obj: Value,
-) -> Option<Value> {
-    let kind = cache.aux & 0xFF;
+) -> Value {
+    let kind = (slot_aux as u32) & 0xFF;
     if let Some(id) = obj.as_object() {
         if kind == IcKind::ProtoConst as u32 {
-            return view_proto_get(view, vm, cache, id);
+            return view_proto_get(view.cells, vm, cache, slot_aux, id);
         }
-        if is_own(cache.aux) {
-            return view_own(vm, view, cache, id);
+        if is_own(kind) {
+            return view_own_id(vm, view.cells, cache.shape, slot_aux, id);
         }
         if kind == IcKind::ArrayLength as u32 {
-            return view_array_length(view, vm, cache, id);
+            return view_array_length(view.cells, vm, cache, id);
         }
         if kind == IcKind::Polymorphic as u32 {
-            return view_pic_get(view, vm, cache, id);
+            return view_pic_get(view, vm, cache, (slot_aux >> 32) as u32, id);
         }
-        let (shape, atom) = (cache.shape, cache.atom);
         return match kind {
-            k if k == IcKind::Dictionary as u32 => answer(view_dictionary(vm, view, cache, id)),
+            k if k == IcKind::Dictionary as u32 => view_dictionary(vm, view.cells, cache.atom, id),
             k if k == IcKind::Megamorphic as u32 || k == IcKind::TypedLength as u32 => {
-                answer(view_elsewhere(vm, cache.aux, shape, atom, id))
+                view_elsewhere(vm, view.cells, cache, slot_aux as u32, id)
             }
-            _ => None,
+            _ => Value::EMPTY,
         };
     }
     let member_kind = if let Some(id) = obj.as_string() {
         if kind == IcKind::StringLength as u32 || kind == IcKind::ArrayLength as u32 {
-            return Some(Value::from_u32(vm.heap.strings.len(id)));
+            return Value::from_u32(vm.heap.strings.len(id));
         }
         IcKind::StringMember as u32
     } else if obj.is_number() {
         IcKind::NumberMember as u32
     } else {
-        return None;
+        return Value::EMPTY;
     };
-    if kind == member_kind && cache.aux > 0xFF {
-        return (vm.heap.shapes.global_proto_epoch() as u32 == cache.shape.0)
-            .then(|| ObjectId::from_raw(cache.slot_or_pic).map(Value::from_object))
-            .flatten();
+    if kind == member_kind && slot_aux as u32 > 0xFF {
+        if vm.heap.shapes.global_proto_epoch() as u32 != cache.shape.0 {
+            return Value::EMPTY;
+        }
+        return ObjectId::from_raw((slot_aux >> 32) as u32)
+            .map_or(Value::EMPTY, Value::from_object);
     }
     let start = if member_kind == IcKind::StringMember as u32 {
-        vm.intrinsics.string_proto?
+        vm.intrinsics.string_proto
     } else {
-        vm.intrinsics.number_proto?
+        vm.intrinsics.number_proto
+    };
+    let Some(start) = start else {
+        return Value::EMPTY;
     };
     let inherited = kind == member_kind
         || (kind != IcKind::Uninitialized as u32 && !answered_by_kind(vm, cache.atom));
     if inherited {
-        answer(proto_cache::inherited(vm, start, cache.atom))
+        proto_cache::inherited(vm, start, cache.atom)
     } else {
-        None
+        Value::EMPTY
     }
 }
 
@@ -832,11 +758,15 @@ pub(crate) fn pic_accessor_slot(
 ) -> Option<u32> {
     let body = vm.chunks.get(chunk)?.as_resident()?;
     let table = body.pics.get(pic_index as usize)?;
-    let len = usize::from(table.len);
-    table.entries.iter().take(len).find_map(|entry| {
-        (entry.shape == shape && entry.aux & 0xFF == IcKind::Accessor as u32)
-            .then_some(entry.slot_or_target)
-    })
+    let len = table.len();
+    table.shape_aux[..len]
+        .iter()
+        .enumerate()
+        .find_map(|(index, &shape_aux)| {
+            let aux = (shape_aux >> 32) as u32;
+            (ShapeId(shape_aux as u32) == shape && aux & 0xFF == IcKind::Accessor as u32)
+                .then_some(table.slot_or_target[index])
+        })
 }
 
 pub(crate) fn store_accessor_slot(
@@ -854,24 +784,25 @@ pub(crate) fn store_accessor_slot(
     else {
         return;
     };
-    if cache.aux == IcKind::Accessor as u32 {
+    if cache.aux() == IcKind::Accessor as u32 {
         if let Some(ic) = body.ics.get_mut(ic_index) {
-            ic.slot_or_pic = slot;
+            ic.set_slot_or_pic(slot);
         }
         return;
     }
-    if cache.aux != IcKind::Polymorphic as u32 {
+    if cache.aux() != IcKind::Polymorphic as u32 {
         return;
     }
-    let Some(table) = body.pics.get_mut(cache.slot_or_pic as usize) else {
+    let Some(table) = body.pics.get_mut(cache.slot_or_pic() as usize) else {
         return;
     };
-    let len = usize::from(table.len);
-    if let Some(entry) = table.entries[..len]
-        .iter_mut()
-        .find(|entry| entry.shape == shape && entry.aux & 0xFF == IcKind::Accessor as u32)
-    {
-        entry.slot_or_target = slot;
+    let len = table.len();
+    let found = table.shape_aux[..len].iter().position(|&shape_aux| {
+        let aux = (shape_aux >> 32) as u32;
+        ShapeId(shape_aux as u32) == shape && aux & 0xFF == IcKind::Accessor as u32
+    });
+    if let Some(index) = found {
+        table.slot_or_target[index] = slot;
     }
 }
 
@@ -884,22 +815,21 @@ fn pic_promises_accessor(vm: &Vm, cache: InlineCache, shape: ShapeId) -> bool {
     let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
         return false;
     };
-    let Some(table) = body.pics.get(cache.slot_or_pic as usize) else {
+    let Some(table) = body.pics.get(cache.slot_or_pic() as usize) else {
         return false;
     };
-    let len = usize::from(table.len);
-    table
-        .entries
-        .iter()
-        .take(len)
-        .any(|entry: &PicEntry| entry.shape == shape && entry.aux & 0xFF == IcKind::Accessor as u32)
+    let len = table.len();
+    table.shape_aux[..len].iter().any(|&shape_aux| {
+        let aux = (shape_aux >> 32) as u32;
+        ShapeId(shape_aux as u32) == shape && aux & 0xFF == IcKind::Accessor as u32
+    })
 }
 
 /// Returns the accessor that `cache` promises for objects like this one. The chunk of the
 /// running frame has to own the cache, because that is where its table is.
 fn cached_accessor(vm: &mut Vm, cache: InlineCache, object: Value) -> Option<Accessor> {
-    debug_assert!(may_have_accessor(cache.aux));
-    let kind = cache.aux & 0xFF;
+    debug_assert!(may_have_accessor(cache.aux()));
+    let kind = cache.aux() & 0xFF;
     let id = object.as_object()?;
     let shape = vm.heap.shape_of(id);
     let expected = if kind == IcKind::Accessor as u32 {

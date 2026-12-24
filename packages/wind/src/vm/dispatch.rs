@@ -469,18 +469,19 @@ impl Vm {
                     let c = decode_c(word);
                     let obj = pin.reg(usize::from(decode_b(word)));
                     let cache = pin.ic_at(c);
-                    if is_own(cache.aux) {
+                    let slot_aux = cache.slot_aux;
+                    if is_own(slot_aux as u32) {
                         let view = pin.raw(self);
-                        if let Some(id) = obj.as_object()
-                            && let Some(value) = view_own(self, view, cache, id)
-                        {
+                        let value = view_own(self, view.cells, cache.shape, slot_aux, obj);
+                        if !value.is_empty() {
                             pin.set_reg(usize::from(a), value);
                             pc = follow_get_prop(self, pin, view, pc);
                             continue;
                         }
                     } else {
                         let view = pin.raw(self);
-                        if let Some(value) = fast_get_other(self, view, cache, obj) {
+                        let value = fast_get_other(self, view, cache, slot_aux, obj);
+                        if !value.is_empty() {
                             pin.set_reg(usize::from(a), value);
                             continue;
                         }
@@ -702,8 +703,8 @@ impl Vm {
                     let cache = pin.ic_at(c);
                     let view = pin.raw(self);
                     let next = pin.index(pc);
-                    let callee = fast_get_other(self, view, cache, receiver);
-                    let Some(callee) = callee else {
+                    let callee = fast_get_other(self, view, cache, cache.slot_aux, receiver);
+                    if callee.is_empty() {
                         apply_ran!(
                             self,
                             pin,
@@ -718,7 +719,7 @@ impl Vm {
                             )
                         );
                         continue;
-                    };
+                    }
                     if let Some(callee_id) = callee.as_object()
                         && let Some(callee) =
                             super::call::push_closure_fast::<true>(self, callee_id, a, argc, next)

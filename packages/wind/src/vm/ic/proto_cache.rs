@@ -63,16 +63,6 @@ impl GetterEntry {
 }
 
 #[derive(Clone, Copy)]
-struct TypedLengthEntry {
-    proto: u32,
-    epoch: u32,
-}
-
-impl TypedLengthEntry {
-    const EMPTY: Self = Self { proto: 0, epoch: 0 };
-}
-
-#[derive(Clone, Copy)]
 pub(crate) enum Found {
     Data(Value),
     Accessor(Accessor),
@@ -178,7 +168,7 @@ pub(crate) struct ProtoCache {
     pub(super) indices: [Indices; INDEX_CHAINS],
     pub(super) dv_byte_length_epoch: u64,
     getters: Option<Box<[GetterEntry]>>,
-    typed_lengths: Option<Box<[TypedLengthEntry]>>,
+    typed_lengths: Option<Box<[u64; TYPED_LENGTHS]>>,
     getter_misses: u64,
 }
 
@@ -224,7 +214,9 @@ impl ProtoCache {
         self.indices.fill(Indices::EMPTY);
         self.dv_byte_length_epoch = u64::MAX;
         clear_table(&mut self.getters, GetterEntry::EMPTY);
-        clear_table(&mut self.typed_lengths, TypedLengthEntry::EMPTY);
+        if let Some(entries) = self.typed_lengths.as_deref_mut() {
+            entries.fill(0);
+        }
         self.getter_misses = 0;
     }
 
@@ -678,27 +670,29 @@ fn resolve(vm: &Vm, start: ObjectId, atom: Atom) -> Option<(Option<ObjectId>, Fo
     Some((None, Found::Data(Value::UNDEFINED)))
 }
 
+#[inline(always)]
+fn typed_length_key(proto: ObjectId, epoch: u32) -> u64 {
+    u64::from(proto.raw()) | (u64::from(epoch) << 32)
+}
+
 /// Records that `proto` inherits `length` from the original getter at the current epoch.
 /// The whole chain up to `owner` is watched so any mutation invalidates this entry.
 pub(crate) fn remember_typed_length(vm: &mut Vm, proto: ObjectId, owner: ObjectId) {
     watch(vm, proto, Some(owner));
-    let entry = TypedLengthEntry {
-        proto: proto.raw(),
-        epoch: vm.heap.shapes.global_proto_epoch() as u32,
-    };
     let index = (index_of(proto.raw(), Atom::LENGTH) & (TYPED_LENGTHS - 1)) & !1;
-    let entries = table::<TypedLengthEntry, TYPED_LENGTHS>(
-        &mut vm.proto_cache.typed_lengths,
-        TypedLengthEntry::EMPTY,
-    );
+    let key = typed_length_key(proto, vm.heap.shapes.global_proto_epoch() as u32);
+    let entries = vm
+        .proto_cache
+        .typed_lengths
+        .get_or_insert_with(|| Box::new([0u64; TYPED_LENGTHS]));
     for slot in [index, index ^ 1] {
-        if entries[slot].proto == proto.raw() || entries[slot].proto == 0 {
-            entries[slot] = entry;
+        if entries[slot] == 0 || entries[slot] as u32 == proto.raw() {
+            entries[slot] = key;
             return;
         }
     }
     entries[index ^ 1] = entries[index];
-    entries[index] = entry;
+    entries[index] = key;
 }
 
 /// Whether `proto` was remembered at the current prototype epoch.
@@ -712,11 +706,8 @@ pub(crate) fn typed_length_valid(vm: &Vm, proto: Option<ObjectId>) -> bool {
         return false;
     };
     let index = (index_of(proto.raw(), Atom::LENGTH) & (TYPED_LENGTHS - 1)) & !1;
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    [index, index ^ 1].into_iter().any(|slot| {
-        let entry = entries[slot];
-        entry.proto == proto.raw() && entry.epoch == epoch
-    })
+    let key = typed_length_key(proto, vm.heap.shapes.global_proto_epoch() as u32);
+    entries[index] == key || entries[index ^ 1] == key
 }
 
 /// Records that `DataView.prototype.byteLength` is the original getter at its current epoch.
