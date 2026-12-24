@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use rustc_hash::{FxHashMap, FxHasher};
@@ -738,6 +738,47 @@ impl PartialEq for FontFamilies {
 
 impl Eq for FontFamilies {}
 
+impl FontStyleData {
+    fn matches(
+        &self,
+        families: &[FontFamilyEntry],
+        variant_caps: FontVariantCapsMode,
+        feature_settings: &[([u8; 4], u32)],
+    ) -> bool {
+        self.variant_caps == variant_caps
+            && self.feature_settings.as_ref() == feature_settings
+            && self.families.as_ref() == families
+    }
+}
+
+fn font_data_hash(
+    families: &[FontFamilyEntry],
+    variant_caps: FontVariantCapsMode,
+    feature_settings: &[([u8; 4], u32)],
+) -> u64 {
+    let mut hasher = StyleHasher::new();
+    hasher.u8(variant_caps as u8);
+    hasher.u32(feature_settings.len() as u32);
+    for (tag, value) in feature_settings {
+        hasher.u32(u32::from_be_bytes(*tag));
+        hasher.u32(*value);
+    }
+    hasher.u32(families.len() as u32);
+    for entry in families {
+        match entry {
+            FontFamilyEntry::Named(name) => {
+                hasher.u8(0);
+                hasher.str(name);
+            }
+            FontFamilyEntry::Generic(generic) => {
+                hasher.u8(1);
+                hasher.u8(*generic as u8);
+            }
+        }
+    }
+    hasher.finish()
+}
+
 impl From<Vec<FontFamilyEntry>> for FontFamilies {
     fn from(families: Vec<FontFamilyEntry>) -> Self {
         Self::new(families, FontVariantCapsMode::Normal, Vec::new())
@@ -916,6 +957,51 @@ impl AnchorRare {
     }
 }
 
+/// Rare style fields that most boxes with a rare style never set.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ColdRare {
+    pub transform_perspective: Option<Box<[f32; 16]>>,
+    pub content_text: Option<String>,
+    pub content_pieces: Box<[ContentPiece]>,
+    pub content_none: bool,
+    pub content_image: bool,
+    pub align_self_unsafe: bool,
+    pub justify_self_unsafe: bool,
+    pub safe_align_items: bool,
+    pub safe_align_self: bool,
+    pub safe_align_content: bool,
+    pub safe_justify_content: bool,
+    pub safe_justify_items: bool,
+    pub safe_justify_self: bool,
+    pub will_change_cb: bool,
+    pub will_change_stacking: bool,
+    pub column_fill: ColumnFill,
+    pub column_wrap: ColumnWrap,
+    pub column_span: ColumnSpan,
+    pub text_overflow_ellipsis: bool,
+    pub clone_decoration: bool,
+    pub contain_intrinsic_width: Option<f32>,
+    pub contain_intrinsic_height: Option<f32>,
+    pub contain_intrinsic_width_auto: bool,
+    pub contain_intrinsic_height_auto: bool,
+    pub keeps_auto_min: [bool; 2],
+    pub hides_baselines: bool,
+}
+
+fn default_cold_rare() -> &'static ColdRare {
+    static DEFAULT: OnceLock<ColdRare> = OnceLock::new();
+    DEFAULT.get_or_init(ColdRare::default)
+}
+
+#[inline(never)]
+fn shared_cold(cold: ColdRare) -> Option<Box<ColdRare>> {
+    if &cold == default_cold_rare() {
+        None
+    } else {
+        Some(Box::new(cold))
+    }
+}
+
 macro_rules! rare_style_fields {
     ($( $(#[$meta:meta])* $name:ident: $ty:ty = $default:expr ),* $(,)?) => {
         /// Cold style fields stored out of line so [`BoxStyle`] stays compact and cheap to clone.
@@ -937,48 +1023,19 @@ macro_rules! rare_style_fields {
 
 rare_style_fields! {
     transform: Option<[f32; 6]> = None,
-    transform_perspective: Option<Box<[f32; 16]>> = None,
     transform_origin_pct: [f32; 2] = [0.5, 0.5],
-    content_text: Option<String> = None,
-    content_pieces: Box<[ContentPiece]> = Vec::new().into_boxed_slice(),
-    content_none: bool = false,
-    content_image: bool = false,
     align_content_unsafe: bool = false,
-    align_self_unsafe: bool = false,
-    justify_self_unsafe: bool = false,
-    safe_align_items: bool = false,
-    safe_align_self: bool = false,
-    safe_align_content: bool = false,
-    safe_justify_content: bool = false,
-    safe_justify_items: bool = false,
-    safe_justify_self: bool = false,
-    will_change_cb: bool = false,
-    will_change_stacking: bool = false,
     clips_paint_contain: bool = false,
     aspect_ratio_auto: bool = false,
     grid: Option<Box<GridRareStyle>> = None,
     column_count: u16 = 0,
     column_width: Option<f32> = None,
     column_height: Option<f32> = None,
-    column_fill: ColumnFill = ColumnFill::Balance,
-    column_wrap: ColumnWrap = ColumnWrap::Auto,
-    column_span: ColumnSpan = ColumnSpan::None,
-    text_overflow_ellipsis: bool = false,
-    /// `box-decoration-break: clone`: every line fragment gets both inline edges.
-    clone_decoration: bool = false,
     /// How `<center>` and the `align` attributes align the block-level children: `Left`, `Center`
     /// or `Right`.
     block_align: Option<AlignValue> = None,
-    contain_intrinsic_width: Option<f32> = None,
-    contain_intrinsic_height: Option<f32> = None,
-    /// Whether the width or height uses the `auto` keyword, which remembers the last size.
-    contain_intrinsic_width_auto: bool = false,
-    contain_intrinsic_height_auto: bool = false,
-    /// Whether the automatic minimum of a flex item holds next to `min-width` and `min-height`.
-    keeps_auto_min: [bool; 2] = [false; 2],
-    /// Whether layout containment hides the baselines inside the box.
-    hides_baselines: bool = false,
     anchor: Option<Box<AnchorRare>> = None,
+    cold: Option<Box<ColdRare>> = None,
     padding: [LengthPct; 4] = [LengthPct::Px(0.0); 4],
     inset: [LengthPctAuto; 4] = [LengthPctAuto::Auto; 4],
     min_width: LengthPctAuto = LengthPctAuto::Auto,
@@ -1025,6 +1082,72 @@ rare_style_fields! {
     break_inside: BreakValue = BreakValue::Auto,
 }
 
+/// Deduplicates the rare fields and font lists of one document's styles, so equal values share
+/// one allocation. It holds strong references and never outlives the table that owns it.
+#[derive(Debug, Default)]
+pub struct StyleInterner {
+    rare: FxHashMap<u64, Arc<RareBoxStyle>>,
+    fonts: FxHashMap<u64, Arc<FontStyleData>>,
+}
+
+impl StyleInterner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drop the table's own references and capacity. Shared values that styles still hold stay
+    /// alive.
+    pub fn clear(&mut self) {
+        self.rare = FxHashMap::default();
+        self.fonts = FxHashMap::default();
+    }
+
+    /// Share the rare fields and font list of `style` with the styles already taken in.
+    pub fn adopt(&mut self, style: &mut BoxStyle) {
+        style.rare = self.adopt_rare(style.rare.take());
+        style.font_families = self.adopt_fonts(std::mem::take(&mut style.font_families));
+    }
+
+    fn adopt_rare(&mut self, rare: Option<Arc<RareBoxStyle>>) -> Option<Arc<RareBoxStyle>> {
+        let rare = rare?;
+        // A transform that waits on layout is looked up by the address of its rare style.
+        if has_deferred_transform(&rare) {
+            return Some(rare);
+        }
+        let mut hasher = StyleHasher::new();
+        hasher.rare(&rare);
+        let hash = hasher.finish();
+        if let Some(shared) = self.rare.get(&hash) {
+            if **shared == *rare {
+                return Some(shared.clone());
+            }
+        }
+        self.rare.entry(hash).or_insert_with(|| rare.clone());
+        Some(rare)
+    }
+
+    fn adopt_fonts(&mut self, families: FontFamilies) -> FontFamilies {
+        let Some(data) = families.0 else {
+            return families;
+        };
+        let hash = font_data_hash(&data.families, data.variant_caps, &data.feature_settings);
+        if let Some(shared) = self.fonts.get(&hash) {
+            if shared.matches(&data.families, data.variant_caps, &data.feature_settings) {
+                return FontFamilies(Some(shared.clone()));
+            }
+        }
+        self.fonts.entry(hash).or_insert_with(|| data.clone());
+        FontFamilies(Some(data))
+    }
+}
+
+fn has_deferred_transform(rare: &Arc<RareBoxStyle>) -> bool {
+    let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
+    DEFERRED_TRANSFORMS
+        .try_with(|map| map.borrow().contains_key(&key))
+        .unwrap_or(false)
+}
+
 impl RareBoxStyle {
     #[inline(never)]
     fn into_shared(self) -> Option<Arc<Self>> {
@@ -1033,6 +1156,31 @@ impl RareBoxStyle {
         } else {
             Some(Arc::new(self))
         }
+    }
+
+    fn normalize_cold(&mut self) {
+        if self
+            .cold
+            .as_deref()
+            .is_some_and(|cold| cold == default_cold_rare())
+        {
+            self.cold = None;
+        }
+    }
+}
+
+impl Deref for RareBoxStyle {
+    type Target = ColdRare;
+
+    fn deref(&self) -> &ColdRare {
+        self.cold.as_deref().unwrap_or(default_cold_rare())
+    }
+}
+
+impl DerefMut for RareBoxStyle {
+    fn deref_mut(&mut self) -> &mut ColdRare {
+        self.cold
+            .get_or_insert_with(|| Box::new(ColdRare::default()))
     }
 }
 
@@ -1135,7 +1283,13 @@ impl PartialEq for BoxStyle {
             && self.line_break == other.line_break
             && self.vertical_align == other.vertical_align
             && self.font_families == other.font_families
-            && self.rare == other.rare
+            && match (&self.rare, &other.rare) {
+                (None, None) => true,
+                (Some(left), Some(right)) => {
+                    Arc::ptr_eq(left, right) || left.as_ref() == right.as_ref()
+                }
+                _ => false,
+            }
     }
 }
 
@@ -1372,6 +1526,7 @@ impl BoxStyle {
     pub fn set_rare(&mut self, fill: impl FnOnce(&mut RareBoxStyle)) {
         let mut rare = self.rare.as_deref().cloned().unwrap_or_default();
         fill(&mut rare);
+        rare.normalize_cold();
         if self.rare.as_deref() == Some(&rare) {
             return;
         }
@@ -1597,6 +1752,7 @@ impl BoxStyle {
         let mut rare = self.rare.as_deref().cloned().unwrap_or_default();
         rare.transform_origin_pct = self.transform_origin_pct();
         rare.keeps_auto_min = axes;
+        rare.normalize_cold();
         let rare = Arc::new(rare);
         // The part of a transform that waits for the size of the box is kept by address.
         if let Some(old) = self.rare.as_ref() {
@@ -3110,15 +3266,12 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let break_after_value = break_between(box_style.break_after);
     let break_inside_value = break_within(box_style.break_inside);
     let rare = {
-        let rare = RareBoxStyle {
-            transform,
+        let cold = shared_cold(ColdRare {
             transform_perspective,
-            transform_origin_pct,
             content_text,
             content_pieces,
             content_none,
             content_image,
-            align_content_unsafe,
             align_self_unsafe,
             justify_self_unsafe,
             safe_align_items,
@@ -3129,24 +3282,30 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             safe_justify_self,
             will_change_cb,
             will_change_stacking,
-            clips_paint_contain,
-            aspect_ratio_auto,
-            grid: grid_rare,
-            column_count,
-            column_width,
-            column_height,
             column_fill,
             column_wrap,
             column_span,
             text_overflow_ellipsis,
             clone_decoration,
-            block_align,
             contain_intrinsic_width,
             contain_intrinsic_height,
             contain_intrinsic_width_auto,
             contain_intrinsic_height_auto,
             keeps_auto_min: [false; 2],
             hides_baselines,
+        });
+        let rare = RareBoxStyle {
+            cold,
+            transform,
+            transform_origin_pct,
+            align_content_unsafe,
+            clips_paint_contain,
+            aspect_ratio_auto,
+            grid: grid_rare,
+            column_count,
+            column_width,
+            column_height,
+            block_align,
             anchor: anchor_rare_value,
             padding: padding_values,
             inset: inset_values,

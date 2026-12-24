@@ -19,7 +19,7 @@ use crate::box_tree::StyleId;
 use crate::fc::keyword_limits::is_content_size;
 use crate::style_extract::{
     extract_box_style, AlignValue, BoxStyle, ClearSide, ContentPiece, DisplayMode, FloatSide,
-    LengthPctAuto, ListStyleType, OverflowMode, PositionKind,
+    LengthPctAuto, ListStyleType, OverflowMode, PositionKind, StyleInterner,
 };
 
 /// What an element is to the block around it.
@@ -114,6 +114,8 @@ pub(super) struct StylesCache {
     pseudo_infos: FxHashMap<usize, PseudoEntry>,
     /// Styles of anonymous boxes, by the style they inherit from and their box tree style.
     anonymous: FxHashMap<(u32, StyleId), u32>,
+    /// Shares the rare fields and fonts of the styles this table takes in.
+    interner: StyleInterner,
     /// Counts the passes that looked entries up, so a full pass can drop the ones it missed.
     seen: u64,
 }
@@ -129,6 +131,7 @@ impl StylesCache {
             list: Vec::with_capacity(room),
             pseudo_infos: FxHashMap::with_capacity_and_hasher(room / 4, Default::default()),
             anonymous: FxHashMap::with_capacity_and_hasher(room / 8, Default::default()),
+            interner: StyleInterner::new(),
             seen: 0,
         }
     }
@@ -175,7 +178,8 @@ impl<'a> Styles<'a> {
     }
 
     /// The table, to keep for the next layout pass of the same document.
-    pub(super) fn into_cache(self) -> StylesCache {
+    pub(super) fn into_cache(mut self) -> StylesCache {
+        self.cache.interner.clear();
         self.cache
     }
 
@@ -343,7 +347,7 @@ impl<'a> Styles<'a> {
         address: usize,
         bits: u8,
     ) {
-        let mut style = Arc::new(extract_box_style(computed));
+        let mut style = extract_box_style(computed);
         let flows = !matches!(
             style.display,
             DisplayMode::Flex
@@ -352,12 +356,13 @@ impl<'a> Styles<'a> {
                 | DisplayMode::InlineGrid
         );
         if flows && el.ns.is_html() && &*el.local_name == "button" {
-            let style = Arc::make_mut(&mut style);
             style.rare_mut().align_content = AlignValue::Center;
             if let Some(rare) = style.rare.as_mut().filter(|rare| rare.align_content_unsafe) {
                 Arc::make_mut(rare).align_content_unsafe = false;
             }
         }
+        self.cache.interner.adopt(&mut style);
+        let style = Arc::new(style);
         let auto_visibility =
             *computed.get_content_visibility() == style::values::computed::ContentVisibility::Auto;
         let base_role = if auto_visibility {

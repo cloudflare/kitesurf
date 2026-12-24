@@ -8,7 +8,7 @@
 use rustc_hash::FxHashMap;
 
 use super::StyleId;
-use crate::style_extract::{AnchorRare, BoxStyle};
+use crate::style_extract::{AnchorRare, BoxStyle, StyleInterner};
 
 fn refers_to_anchor(style: &BoxStyle) -> bool {
     style
@@ -36,6 +36,8 @@ pub(super) struct StyleTable {
     unheld: Vec<StyleId>,
     by_hash: FxHashMap<u64, StyleId>,
     inline_text: FxHashMap<StyleId, StyleId>,
+    /// Shares the rare fields and fonts of the styles this table takes in.
+    interner: StyleInterner,
     with_anchors: usize,
     with_vertical_text: usize,
     counts_boxes: bool,
@@ -44,10 +46,11 @@ pub(super) struct StyleTable {
 impl StyleTable {
     /// Add a style, or return the equal one that is there. Most boxes that no element has, and
     /// elements whose computed styles differ in what layout does not read, come to a known style.
-    pub(super) fn push(&mut self, style: BoxStyle, hash: u64) -> StyleId {
+    pub(super) fn push(&mut self, mut style: BoxStyle, hash: u64) -> StyleId {
         if let Some(known) = self.find(&style, hash) {
             return known;
         }
+        self.interner.adopt(&mut style);
         self.with_anchors += usize::from(refers_to_anchor(&style));
         self.with_vertical_text += usize::from(style.writing_mode.is_vertical());
         let entry = Some(Box::new(StyleEntry {
@@ -157,6 +160,7 @@ impl StyleTable {
     /// Take in the boxes that were added to a tree, with these styles. Of the ones from `start` on,
     /// those that none of them has were only steps on the way to another style.
     pub(super) fn settle_new(&mut self, start: usize, used: &[StyleId]) {
+        self.interner.clear();
         if self.counts_boxes {
             for &id in used {
                 self.hold(id);
@@ -198,6 +202,7 @@ impl StyleTable {
     }
 
     pub(super) fn free_unheld(&mut self) {
+        self.interner.clear();
         while let Some(id) = self.unheld.pop() {
             let slot = &mut self.entries[id.0 as usize];
             let Some(entry) = slot.take_if(|entry| entry.holders == 0) else {
