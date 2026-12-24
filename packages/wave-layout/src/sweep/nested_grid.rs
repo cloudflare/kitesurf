@@ -434,7 +434,10 @@ impl ItemSizes for GridWidths<'_, '_, '_> {
 
 impl ItemSizes for Questions<'_, '_, '_, '_> {
     fn style(&self, n: usize) -> &BoxStyle {
-        self.items.children[n].style
+        self.items
+            .children
+            .get(n)
+            .map_or(self.items.style, |child| child.style)
     }
 
     fn is_replaced(&self, n: usize) -> bool {
@@ -529,9 +532,10 @@ impl Adapter for Scratch {
     fn layout(&mut self, items: &mut Items<'_, '_, '_>) -> Option<ItemSize> {
         let count = items.live.len();
         let style = items.style;
-        if !items.children[count..]
-            .iter()
-            .all(|c| at_origin(style, c.style))
+        if items
+            .children
+            .get(count..)
+            .is_none_or(|rest| !rest.iter().all(|c| at_origin(style, c.style)))
         {
             return None;
         }
@@ -568,7 +572,9 @@ impl Adapter for Scratch {
             )
             .ok()?;
         for (i, &rect) in self.kernel.rects.iter().enumerate() {
-            let (question, _) = q.last[i]?;
+            let Some(&Some((question, _))) = q.last.get(i) else {
+                return None;
+            };
             let space = question.space(&q.parent, q.style(i));
             let mut rect = rect;
             rect.x += used.edge_left;

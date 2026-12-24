@@ -48,6 +48,17 @@ use crate::sweep::record::{
 use crate::sweep::styles::{block_key, inline_key, is_special, nested_key, STYLE_CLEARS};
 use crate::BoxId;
 
+/// Read or write at an index without a panic path in hot loops.
+pub(in crate::sweep) fn copy_at<T: Copy>(slice: &[T], index: usize, default: T) -> T {
+    slice.get(index).copied().unwrap_or(default)
+}
+
+pub(in crate::sweep) fn set_at<T>(slice: &mut [T], index: usize, value: T) {
+    if let Some(slot) = slice.get_mut(index) {
+        *slot = value;
+    }
+}
+
 /// The size, baselines and style hash of a replaced element.
 struct Replaced {
     size: crate::geometry::PhysicalSize,
@@ -909,7 +920,12 @@ struct Items<'s, 'a, 'r> {
 
 impl Items<'_, '_, '_> {
     fn cached(&self, i: usize, key: Given, final_place: bool) -> Option<(Answer, bool, bool)> {
-        if let Some(r) = self.live[i].as_ref().filter(|r| r.complete || !final_place) {
+        if let Some(r) = self
+            .live
+            .get(i)
+            .and_then(|live| live.as_ref())
+            .filter(|r| r.complete || !final_place)
+        {
             if r.given == key || (!r.answer.reads_height && r.given.any_height() == key) {
                 return Some((r.answer, r.complete, true));
             }
@@ -917,7 +933,8 @@ impl Items<'_, '_, '_> {
         if final_place {
             return None;
         }
-        let answer = self.sweep.work.memo.get(&(self.children[i].id, key))?;
+        let child = self.children.get(i)?;
+        let answer = self.sweep.work.memo.get(&(child.id, key))?;
         Some((*answer, false, false))
     }
 
@@ -962,7 +979,7 @@ impl Items<'_, '_, '_> {
             return answer;
         }
         let sweep = &mut self.sweep;
-        if let Some(last) = self.live[i].take() {
+        if let Some(last) = self.live.get_mut(i).and_then(Option::take) {
             sweep.records.discard(last);
         }
         let start = sweep.records.mark();
@@ -981,14 +998,18 @@ impl Items<'_, '_, '_> {
         let complete = !std::mem::replace(&mut sweep.work.incomplete, pending);
         sweep.work.trial = trial;
         sweep.work.incomplete |= place && !complete;
-        self.live[i] = Some(Nested {
-            start,
-            end: sweep.records.mark(),
-            given,
-            answer,
-            complete,
-            order: child.order,
-        });
+        set_at(
+            self.live,
+            i,
+            Some(Nested {
+                start,
+                end: sweep.records.mark(),
+                given,
+                answer,
+                complete,
+                order: child.order,
+            }),
+        );
         let memo = &mut sweep.work.memo;
         if !answer.reads_height {
             memo.insert((child.id, given.any_height()), answer);
@@ -1009,11 +1030,11 @@ impl Items<'_, '_, '_> {
         basis: f32,
         final_place: bool,
     ) -> Option<(Answer, bool)> {
-        let child = self.children[i];
+        let child = *self.children.get(i)?;
         let Height::Assigned(block) = given.block else {
             return None;
         };
-        let live = self.live[i].as_mut()?;
+        let live = self.live.get_mut(i)?.as_mut()?;
         if !(live.complete || !final_place)
             || live.given.block != Height::Auto
             || live.given.any_height() != given.any_height()
@@ -1051,10 +1072,10 @@ impl Items<'_, '_, '_> {
         if self.sweep.work.incomplete {
             return Some(false);
         }
-        let child = self.children[i];
+        let child = *self.children.get(i)?;
         let baselines = (child.node.kind == BoxKind::Replaced)
             .then(|| self.sweep.replaced_baselines_at(child, rect, space));
-        let range = self.live[i].as_ref()?;
+        let range = self.live.get(i)?.as_ref()?;
         if let Some(margins) = margins {
             self.sweep
                 .records
@@ -1073,6 +1094,23 @@ impl Items<'_, '_, '_> {
         }
         Some(true)
     }
+}
+
+fn finish<A: Adapter>(
+    adapter: &mut A,
+    items: &mut Items<'_, '_, '_>,
+) -> (Option<ItemSize>, Option<f32>, Option<&'static str>) {
+    let result = adapter.layout(items).and_then(|size| {
+        if adapter.orders() {
+            let sweep = &mut items.sweep;
+            sweep
+                .records
+                .order(items.start, items.live, &mut sweep.work.sorted)?;
+        }
+        adapter.positioned(items);
+        Some(size)
+    });
+    (result, adapter.inline(), adapter.refused())
 }
 
 impl<'a> Sweep<'a, '_> {
@@ -1615,14 +1653,18 @@ impl<'a> Sweep<'a, '_> {
         let container_cb = boxes.style_by_id(own_style).is_abs_cb();
         let mut level = self.work.levels.pop().unwrap_or_default();
         let kind = crate::sweep::table::TableParts::kind_of(id, boxes);
-        let adapter: &mut dyn Adapter = match kind {
-            BoxKind::Grid => &mut level.grid,
-            BoxKind::Table => &mut level.table,
-            _ => &mut level.flex,
-        };
-        let count = adapter
-            .prepare(boxes, Some(self.doc), id, &mut level.children)
-            .ok_or("missing")?;
+        let count = match kind {
+            BoxKind::Grid => level
+                .grid
+                .prepare(boxes, Some(self.doc), id, &mut level.children),
+            BoxKind::Table => level
+                .table
+                .prepare(boxes, Some(self.doc), id, &mut level.children),
+            _ => level
+                .flex
+                .prepare(boxes, Some(self.doc), id, &mut level.children),
+        }
+        .ok_or("missing")?;
         level.live.clear();
         level.live.resize_with(count, || None);
         let mark = self.records.mark();
@@ -1639,18 +1681,11 @@ impl<'a> Sweep<'a, '_> {
             start,
             live: &mut level.live,
         };
-        let result = adapter.layout(&mut items).and_then(|size| {
-            if adapter.orders() {
-                let sweep = &mut items.sweep;
-                sweep
-                    .records
-                    .order(start, items.live, &mut sweep.work.sorted)?;
-            }
-            adapter.positioned(&mut items);
-            Some(size)
-        });
-        let chosen = adapter.inline();
-        let refused = adapter.refused();
+        let (result, chosen, refused) = match kind {
+            BoxKind::Grid => finish(&mut level.grid, &mut items),
+            BoxKind::Table => finish(&mut level.table, &mut items),
+            _ => finish(&mut level.flex, &mut items),
+        };
         self.work.depth -= 1;
         self.work.levels.push(level);
         let Some(size) = result else {
