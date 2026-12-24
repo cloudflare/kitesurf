@@ -8,9 +8,8 @@
 use super::Vm;
 use super::frame::MAX_CALL_DEPTH;
 use crate::gc::GcStats;
-use crate::gc::steps::{self, Progress};
+use crate::gc::steps;
 use crate::host::HostHooks;
-use crate::value::Value;
 
 #[cfg(test)]
 mod tests;
@@ -36,7 +35,7 @@ impl Vm {
 
     /// Makes room for new objects. Usually it is enough to look at the young ones.
     pub(crate) fn collect_due(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
-        if self.heap.is_sweeping() {
+        if self.heap.unswept.is_some() {
             self.heap.sweep_step();
             return GcStats::default();
         }
@@ -49,14 +48,19 @@ impl Vm {
         if !self.installing_builtins
             && let Some(limit) = self.heap.limit_of_steps()
         {
-            self.start_marking(host, limit);
+            host.before_gc(self);
+            self.drop_unused_registers();
+            let mut roots = Vec::new();
+            self.visit_roots(&mut |value| roots.push(value));
+            self.chunks.constants_are_marked();
+            steps::start(&mut self.heap, &roots, limit);
             return GcStats::default();
         }
         self.collect_all(host, false)
     }
 
     pub(crate) fn collect_young(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
-        if self.heap.is_marking() {
+        if self.heap.marking.is_some() {
             return self.collect_all(host, false);
         }
         host.before_gc(self);
@@ -84,26 +88,10 @@ impl Vm {
         crate::gc::collect_young(&mut self.heap, &roots, host)
     }
 
-    fn start_marking(&mut self, host: &mut dyn HostHooks<Vm>, limit: usize) {
-        host.before_gc(self);
-        self.drop_unused_registers();
-        let mut roots = Vec::new();
-        self.visit_roots(&mut |value| roots.push(value));
-        self.chunks.constants_are_marked();
-        steps::start(&mut self.heap, &roots, limit);
-    }
-
     fn mark_some(&mut self, host: &mut dyn HostHooks<Vm>, count: usize) -> GcStats {
-        match steps::advance(&mut self.heap, count) {
-            Progress::More => GcStats::default(),
-            Progress::CanFinish => {
-                let roots = self.unmarked_roots(host);
-                steps::finish(&mut self.heap, &roots, host)
-            }
+        if !steps::advance(&mut self.heap, count) {
+            return GcStats::default();
         }
-    }
-
-    fn unmarked_roots(&mut self, host: &mut dyn HostHooks<Vm>) -> Vec<Value> {
         host.before_gc(self);
         self.drop_unused_registers();
         let mut roots = Vec::new();
@@ -115,6 +103,6 @@ impl Vm {
         self.visit_data_roots(&mut add);
         self.chunks.visit_new_constants(&mut add);
         self.chunks.constants_are_marked();
-        roots
+        steps::finish(&mut self.heap, &roots, host)
     }
 }

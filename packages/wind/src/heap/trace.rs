@@ -348,17 +348,19 @@ fn revisit_large<T: BufferBytes + TraceEntries>(arena: &mut Arena<T>, work: &mut
     revisit(arena, work);
 }
 
-fn step_arena<T: BufferBytes>(arena: &mut Arena<T>, begin: Begin, written: impl FnMut(u32, &T)) {
-    arena.begin_collection(begin == Begin::Afresh, written);
-}
-
-fn step_large<T: BufferBytes + TraceEntries>(arena: &mut Arena<T>, begin: Begin, work: &mut Work) {
-    arena.revisit_parts(|content, range| {
-        if begin == Begin::WithWritten {
-            content.trace_entries(range, work);
-        }
-    });
-    arena.begin_collection(begin == Begin::Afresh, |_, content| content.trace(work));
+macro_rules! for_trace_arenas {
+    (@each $heap:ident, $arena:ident, $body:expr; $($field:ident $(.$inner:ident)?),*) => {
+        $( {
+            let $arena = &mut $heap.$field$(.$inner)?;
+            $body;
+        } )*
+    };
+    (all $heap:ident, $arena:ident, $body:expr) => {
+        for_trace_arenas!(@each $heap, $arena, $body; strings.dynamic, symbols, bigints,
+            closures, upvalues, array_buffers, typed_arrays, finalization_registries, proxies,
+            regexps, promises, native_slots, generators, arguments, stack_traces, elements.slots,
+            dicts, maps, sets, weak_maps, weak_sets, weak_refs)
+    };
 }
 
 struct Through<'a> {
@@ -464,27 +466,10 @@ impl Heap {
         let payload = payload_index(header);
         with_payload_arena!([&mut] self, header, |arena| { arena.free_raw(payload); }, else {});
     }
-
     #[cold]
     #[inline(never)]
     pub(crate) fn free_slots_lazy(&mut self, id: ObjectId, header: &ObjHeader) {
-        if let Some(slot) = self.stack_trace_of(id, header) {
-            self.stack_trace_objects.remove(&id);
-            self.stack_traces.free_raw(slot);
-        }
-        if let Some(elements) = header.elements {
-            self.elements.free(elements);
-        }
-        if let Some(dict) = self.dict_of(header) {
-            self.dicts.free_raw(dict.raw());
-        } else if let Some(buffer) = self.overflow_of(header) {
-            self.free_overflow(buffer);
-        }
-        if header.kind == ObjectKind::Closure {
-            return;
-        }
-        let payload = payload_index(header);
-        with_payload_arena!([&mut] self, header, |arena| { arena.free_raw(payload); }, else {});
+        self.free_slots(id, header);
     }
 
     fn stack_trace_of(&self, id: ObjectId, header: &ObjHeader) -> Option<u32> {
@@ -542,16 +527,7 @@ impl Heap {
             keep_during_job: _,
             pending_finalizations: _,
             live_bytes,
-            alloc_count: _,
-            freed_count: _,
-            gc_count: _,
-            gc_threshold: _,
-            pace: _,
-            watched: _,
-            unswept: _,
-            marking: _,
-            last_marked_nodes: _,
-            last_followed: _,
+            ..
         } = self;
         revisit(&mut strings.dynamic, work);
         revisit(symbols, work);
@@ -587,150 +563,47 @@ impl Heap {
         }
         objects
     }
-
     pub(crate) fn cover_new_slots_for_marking(&mut self) {
         self.marks.resize(self.cells.len());
-        self.strings.dynamic.cover_new_slots();
-        self.symbols.cover_new_slots();
-        self.bigints.cover_new_slots();
-        self.elements.slots.cover_new_slots();
-        self.dicts.cover_new_slots();
-        self.closures.cover_new_slots();
-        self.upvalues.cover_new_slots();
-        self.array_buffers.cover_new_slots();
-        self.typed_arrays.cover_new_slots();
-        self.maps.cover_new_slots();
-        self.sets.cover_new_slots();
-        self.weak_maps.cover_new_slots();
-        self.weak_sets.cover_new_slots();
-        self.weak_refs.cover_new_slots();
-        self.finalization_registries.cover_new_slots();
-        self.proxies.cover_new_slots();
-        self.regexps.cover_new_slots();
-        self.promises.cover_new_slots();
-        self.native_slots.cover_new_slots();
-        self.generators.cover_new_slots();
-        self.arguments.cover_new_slots();
-        self.stack_traces.cover_new_slots();
+        for_trace_arenas!(all self, arena, arena.cover_new_slots());
     }
-
-    pub(crate) fn has_written_for_marking(&self) -> bool {
-        !self.written.is_empty()
-            || self.strings.dynamic.has_written()
-            || self.symbols.has_written()
-            || self.bigints.has_written()
-            || self.elements.slots.has_written()
-            || self.dicts.has_written()
-            || self.closures.has_written()
-            || self.upvalues.has_written()
-            || self.array_buffers.has_written()
-            || self.typed_arrays.has_written()
-            || self.maps.has_written()
-            || self.sets.has_written()
-            || self.weak_maps.has_written()
-            || self.weak_sets.has_written()
-            || self.weak_refs.has_written()
-            || self.finalization_registries.has_written()
-            || self.proxies.has_written()
-            || self.regexps.has_written()
-            || self.promises.has_written()
-            || self.native_slots.has_written()
-            || self.generators.has_written()
-            || self.arguments.has_written()
-            || self.stack_traces.has_written()
+    pub(crate) fn has_written_for_marking(&mut self) -> bool {
+        if !self.written.is_empty() {
+            return true;
+        }
+        let mut any = false;
+        for_trace_arenas!(all self, arena, any |= arena.has_written());
+        any
     }
-
     pub(crate) fn begin_step_collection(&mut self, work: &mut Work, begin: Begin) -> Vec<ObjectId> {
-        let Self {
-            cells,
-            marks,
-            written,
-            became_old,
-            strings,
-            symbols,
-            bigints,
-            elements,
-            dicts,
-            closures,
-            upvalues,
-            array_buffers,
-            typed_arrays,
-            maps,
-            sets,
-            weak_maps,
-            weak_sets,
-            weak_refs,
-            finalization_registries,
-            proxies,
-            regexps,
-            promises,
-            native_slots,
-            generators,
-            arguments,
-            stack_traces,
-            buffers, // `trace_cell` reads these with their owners.
-            page_class: _,
-            free_heads: _,
-            bump_next: _,
-            bump_end: _,
-            pages,
-            allocs_since_gc: _,
-            key_strings: _,
-            shapes: _,
-            spare_lists: _,
-            regexp_lookups: _,
-            stack_trace_objects: _,
-            external: _,
-            roots: _,
-            keep_during_job: _,
-            pending_finalizations: _,
-            live_bytes,
-            alloc_count: _,
-            freed_count: _,
-            gc_count: _,
-            gc_threshold: _,
-            pace: _,
-            watched: _,
-            unswept: _,
-            marking: _,
-            last_marked_nodes: _,
-            last_followed: _,
-        } = self;
-        step_arena(&mut strings.dynamic, begin, |_, content| {
-            content.trace(work)
-        });
-        step_arena(symbols, begin, |_, content| content.trace(work));
-        step_arena(bigints, begin, |_, content| content.trace(work));
-        step_large(&mut elements.slots, begin, work);
-        step_large(dicts, begin, work);
-        step_arena(closures, begin, |_, content| content.trace(work));
-        step_arena(upvalues, begin, |_, content| content.trace(work));
-        step_arena(array_buffers, begin, |_, content| content.trace(work));
-        step_arena(typed_arrays, begin, |_, content| content.trace(work));
-        step_large(maps, begin, work);
-        step_large(sets, begin, work);
-        step_arena(finalization_registries, begin, |_, content| {
-            content.trace(work)
-        });
-        step_arena(proxies, begin, |_, content| content.trace(work));
-        step_arena(regexps, begin, |_, content| content.trace(work));
-        step_arena(promises, begin, |_, content| content.trace(work));
-        step_arena(native_slots, begin, |_, content| content.trace(work));
-        step_arena(generators, begin, |_, content| content.trace(work));
-        step_arena(arguments, begin, |_, content| content.trace(work));
-        step_arena(stack_traces, begin, |_, content| content.trace(work));
-        step_arena(weak_maps, begin, |raw, _| work.weak_maps.push(raw));
-        step_arena(weak_sets, begin, |raw, _| work.weak_sets.push(raw));
-        step_arena(weak_refs, begin, |raw, _| work.weak_refs.push(raw));
-        marks.resize(cells.len());
-        let objects = core::mem::take(written);
-        pages.needed = pages.needed.max(*live_bytes + buffers.bytes);
-        if begin == Begin::Afresh {
-            *became_old = -(objects.len() as i64);
-            marks.clear();
+        let afresh = begin == Begin::Afresh;
+        for_trace_arenas!(@each self, arena, arena.begin_collection(afresh, |_, c| c.trace(work));
+            strings.dynamic, symbols, bigints, closures, upvalues, array_buffers, typed_arrays,
+            finalization_registries, proxies, regexps, promises, native_slots, generators,
+            arguments, stack_traces);
+        for_trace_arenas!(@each self, arena, {
+            arena.revisit_parts(|content, range| {
+                if !afresh {
+                    content.trace_entries(range, work);
+                }
+            });
+            arena.begin_collection(afresh, |_, c| c.trace(work));
+        }; elements.slots, dicts, maps, sets);
+        self.weak_maps
+            .begin_collection(afresh, |raw, _| work.weak_maps.push(raw));
+        self.weak_sets
+            .begin_collection(afresh, |raw, _| work.weak_sets.push(raw));
+        self.weak_refs
+            .begin_collection(afresh, |raw, _| work.weak_refs.push(raw));
+        self.marks.resize(self.cells.len());
+        let objects = core::mem::take(&mut self.written);
+        self.pages.needed = self.pages.needed.max(self.live_bytes + self.buffers.bytes);
+        if afresh {
+            self.became_old = -(objects.len() as i64);
+            self.marks.clear();
             return Vec::new();
         }
-        *became_old -= objects.len() as i64;
+        self.became_old -= objects.len() as i64;
         objects
     }
 

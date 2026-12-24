@@ -371,7 +371,7 @@ pub struct Heap {
     freed_count: u64,
     gc_count: u64,
     gc_threshold: usize,
-    pace: pace::Pace,
+    pub(crate) pace: pace::Pace,
     pub(crate) watched: watched::Watched,
     pub(crate) unswept: Option<Box<unswept::Unswept>>,
     pub(crate) marking: Option<Box<crate::gc::Marking>>,
@@ -488,16 +488,12 @@ impl Heap {
         }
     }
 
-    pub(crate) fn next_collection_at(&self) -> usize {
-        self.pace.next_at()
-    }
-
+    /// Returns the number of objects that no collection has freed yet.
     pub(crate) fn collect_again_at(&mut self, threshold: usize) {
         self.gc_threshold = threshold;
         self.expect_growth();
     }
 
-    /// Returns the number of objects that no collection has freed yet.
     pub(crate) fn object_count(&self) -> usize {
         (self.alloc_count - self.freed_count) as usize
     }

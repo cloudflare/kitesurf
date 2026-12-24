@@ -56,7 +56,7 @@ impl Heap {
         self.trim_pages(at_once);
         self.spare_lists.trim();
         self.external.trim();
-        self.watched.trim();
+        trim_list(&mut self.watched.ids);
         self.roots.trim();
         trim_map(&mut self.key_strings);
         trim_map(&mut self.stack_trace_objects);
@@ -72,7 +72,7 @@ impl Heap {
             + self.written.capacity() * size_of::<super::ObjectId>()
             + self.spare_lists.capacity_bytes()
             + self.stack_trace_objects.capacity() * size_of::<(super::ObjectId, u32)>()
-            + self.watched.capacity_bytes();
+            + self.watched.ids.capacity() * size_of::<super::ObjectId>();
         bytes += self.strings.dynamic.capacity_bytes();
         for_arenas!(self, |arena| bytes += arena.capacity_bytes());
         bytes

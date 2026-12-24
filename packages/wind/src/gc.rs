@@ -269,12 +269,12 @@ fn run<V>(
     kind: Kind,
     code: Option<Code<'_>>,
 ) -> GcStats {
-    if heap.is_sweeping() {
+    if heap.unswept.is_some() {
         heap.complete_sweep();
     }
     let full = kind != Kind::Young;
     if full {
-        heap.cancel_marking();
+        heap.marking = None;
     }
     #[cfg(test)]
     if !full {
@@ -293,7 +293,6 @@ fn run<V>(
     weak::forget_dead(heap, &work);
     let young_died = full && heap.enough_young_died();
     if kind == Kind::Full
-        && heap.wants_lazy_sweep(bytes_before)
         && let Some(stats) =
             sweep::begin_lazy_sweep(heap, &work, host, bytes_before, young_died, chunks_freed)
     {
@@ -303,7 +302,7 @@ fn run<V>(
         chunks_freed,
         ..sweep::sweep(heap, &work, host)
     };
-    if !heap.watched.is_empty() {
+    if !heap.watched.ids.is_empty() {
         heap.prune_watched(full);
     }
     if full {

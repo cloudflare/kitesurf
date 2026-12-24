@@ -14,7 +14,7 @@ use crate::value::Value;
 
 mod pieces;
 
-pub(crate) use pieces::{ArenaSweep, PIECE, Side};
+pub(crate) use pieces::{ArenaSweep, PIECE};
 
 /// How much the buffers of an arena may gain before anything looks at the size of the heap. It is
 /// a fraction of what a small heap may gain between two collections.
@@ -121,12 +121,12 @@ pub struct Arena<T: BufferBytes> {
     // The free slots, up to `unused`. The ones after that have been handed out since the last
     // sweep, so a young sweep looks at those and at the slots from `swept_len` on.
     free: Vec<u32>,
-    unused: usize,
+    pub(crate) unused: usize,
     swept_len: usize,
     // Slots that the last collection reached and that nobody has written to since. They refer
     // to nothing young. While a collection runs, these are the slots that it has seen.
     // A large one stays among them when it is known which parts of it were written to.
-    clean: BitSet,
+    pub(crate) clean: BitSet,
     written: Vec<u32>,
     parts: Parts,
     // The buffers of all live values and the slots they are in. A promise owns no buffer and its
@@ -195,41 +195,6 @@ impl<T: BufferBytes> Arena<T> {
     #[inline(always)]
     pub fn alloc_raw_with_bytes(&mut self, value: T, bytes: usize) -> u32 {
         self.bytes += bytes + Self::SLOT_BYTES;
-        if let Some(last) = self.unused.checked_sub(1)
-            && let Some(&raw) = self.free.get(last)
-            && let Some(slot) = self.slots.get_mut(raw as usize)
-        {
-            self.unused = last;
-            *slot = Some(value);
-            return raw;
-        }
-        self.slots.push(Some(value));
-        (self.slots.len() - 1) as u32
-    }
-
-    #[inline(always)]
-    pub(crate) fn alloc_with_fallback(
-        &mut self,
-        value: T,
-        bytes: usize,
-        fallback: impl FnOnce(&mut Self),
-    ) -> u32 {
-        self.bytes += bytes + Self::SLOT_BYTES;
-        if let Some(last) = self.unused.checked_sub(1)
-            && let Some(&raw) = self.free.get(last)
-            && let Some(slot) = self.slots.get_mut(raw as usize)
-        {
-            self.unused = last;
-            *slot = Some(value);
-            return raw;
-        }
-        self.alloc_fallback_slow(value, fallback)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn alloc_fallback_slow(&mut self, value: T, fallback: impl FnOnce(&mut Self)) -> u32 {
-        fallback(self);
         if let Some(last) = self.unused.checked_sub(1)
             && let Some(&raw) = self.free.get(last)
             && let Some(slot) = self.slots.get_mut(raw as usize)

@@ -104,10 +104,6 @@ impl Work {
         }
     }
 
-    pub(super) fn remaining(&self) -> usize {
-        self.values.len() + self.upvalues.len() + self.again.len()
-    }
-
     #[inline(always)]
     fn wake(&mut self, key: Value) {
         if !self.waiting.is_empty() {
@@ -184,23 +180,15 @@ pub(super) fn drain(heap: &mut Heap, work: &mut Work) {
     }
 }
 
-pub(super) fn add_step_roots(
-    heap: &mut Heap,
-    work: &mut Work,
-    begin: Begin,
-    extra_roots: &[Value],
-) {
+pub(super) fn step_roots(heap: &mut Heap, work: &mut Work, begin: Begin, roots: &[Value]) {
     let written = heap.begin_step_collection(work, begin);
     work.again.extend(written);
-    for roots in [heap.roots.values(), extra_roots, &heap.keep_during_job] {
+    for roots in [heap.roots.values(), roots, &heap.keep_during_job] {
         for &value in roots {
             work.value(value);
         }
     }
 }
-
-// Marks open upvalues and pinned or shape-named symbols at the end of incremental marking.
-// Deferring this full-arena scan avoids repeating it across intermediate steps.
 pub(super) fn hold_shared(heap: &Heap, work: &mut Work) {
     hold_open_cells(heap, work);
     let symbols = &heap.symbols;
@@ -212,19 +200,22 @@ pub(super) fn hold_shared(heap: &Heap, work: &mut Work) {
         }
     }
 }
-
-// Follows references until `work.followed` reaches `end`, returning whether work is empty.
-// Kept separate from `drain` so young collections pay no per-pop step counter overhead.
 pub(super) fn drain_some(heap: &mut Heap, work: &mut Work, end: usize) -> bool {
     while work.followed < end {
         if let Some(value) = work.values.pop() {
             mark(heap, work, value);
         } else if let Some(id) = work.upvalues.pop() {
-            if let Some(cell) = heap.upvalues.settle(id.raw()) {
-                cell.trace(work);
-            }
+            heap.upvalues
+                .settle(id.raw())
+                .into_iter()
+                .for_each(|cell| cell.trace(work));
         } else if let Some(id) = work.again.pop() {
-            read_again(heap, work, id);
+            let raw = id.raw();
+            if heap.get_word(raw, 3) & u64::from(FLAG_CLEAN) == 0 && heap.marks.contains(raw) {
+                heap.mark_clean(id);
+                let header = heap.header(id);
+                scan(heap, work, id, &header);
+            }
         } else {
             return true;
         }
@@ -232,26 +223,6 @@ pub(super) fn drain_some(heap: &mut Heap, work: &mut Work, end: usize) -> bool {
     }
     false
 }
-
-fn read_again(heap: &mut Heap, work: &mut Work, id: ObjectId) {
-    let raw = id.raw();
-    let is_clean = heap.get_word(raw, 3) & u64::from(FLAG_CLEAN) != 0;
-    if is_clean || !heap.marks.contains(raw) {
-        return;
-    }
-    heap.mark_clean(id);
-    let index = raw as usize;
-    if let Some([first, second]) = heap.cells.get(index..index + 2) {
-        let (word0, word1, word3) = (first[0], first[1], second[1]);
-        if word1 == 0 && (word3 & PLAIN_MASK) == PLAIN_ORDINARY {
-            scan_plain(heap, work, index, word0, word3);
-            return;
-        }
-    }
-    let header = heap.header(id);
-    scan(heap, work, id, &header);
-}
-
 #[inline(always)]
 fn mark(heap: &mut Heap, work: &mut Work, value: Value) {
     if let Some(id) = value.as_object() {

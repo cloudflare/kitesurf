@@ -190,12 +190,8 @@ impl Heap {
     fn take_buffer(&mut self, size: usize) -> OverflowId {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::Buffer);
-        let mut found = (size..SIZES).find(|&s| self.buffers.free[s] != 0);
-        if found.is_none() && self.unswept.is_some() {
-            self.sweep_for_buffer(size);
-            found = (size..SIZES).find(|&s| self.buffers.free[s] != 0);
-        }
-        let mut found = found.unwrap_or_else(|| self.open_buffer_page());
+        let found = (size..SIZES).find(|&s| self.buffers.free[s] != 0);
+        let mut found = found.unwrap_or_else(|| self.open_buffer_page(size));
         let granule = self.buffers.free[found];
         self.buffers.free[found] = self.cells[granule as usize][0] as u32;
         while found > size {
@@ -208,7 +204,13 @@ impl Heap {
 
     #[cold]
     #[inline(never)]
-    fn open_buffer_page(&mut self) -> usize {
+    fn open_buffer_page(&mut self, size: usize) -> usize {
+        if self.unswept.is_some() {
+            self.sweep_for_buffer(size);
+            if let Some(found) = (size..SIZES).find(|&s| self.buffers.free[s] != 0) {
+                return found;
+            }
+        }
         // Free buffers are in memory already, so only a new page makes the heap larger.
         self.ask_for_look();
         let start = self.cells.len();
