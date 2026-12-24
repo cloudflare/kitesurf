@@ -234,7 +234,7 @@ mod tests {
         arena.remember_key(kept, Atom(601));
         arena.dynamic.begin_collection(false, |_, _| {});
         arena.settle(kept);
-        assert_eq!(arena.sweep(false), 1);
+        assert_eq!(arena.sweep(false, drop), 1);
 
         let reused = arena.intern_str("other");
         assert_eq!(reused, dead);
@@ -256,7 +256,7 @@ mod tests {
         let mut fresh_arena = StringArena::new();
         let fresh_k = Value::from_string(fresh_arena.intern_str("k"));
         let a = join(&mut fresh_arena, fresh_k, Value::from_i32(3));
-        assert_eq!(fresh_arena.sweep(true), 1);
+        assert_eq!(fresh_arena.sweep(true, drop), 1);
         let b = fresh_arena.intern_str("other");
         assert_eq!(b, a);
         let c = join(&mut fresh_arena, fresh_k, Value::from_i32(3));

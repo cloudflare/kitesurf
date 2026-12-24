@@ -195,7 +195,7 @@ fn string_eq_in(strings: &crate::string::StringArena, left: StringId, right: Str
         (StringKind::Utf16(a), StringKind::Ascii(b)) => latin1_eq_utf16(b.as_bytes(), a),
         (StringKind::Latin1(a), StringKind::Utf16(b)) => latin1_eq_utf16(a, b),
         (StringKind::Utf16(a), StringKind::Latin1(b)) => latin1_eq_utf16(b, a),
-        _ => strings.code_units(left) == strings.code_units(right),
+        _ => strings.same_text(left, right),
     }
 }
 

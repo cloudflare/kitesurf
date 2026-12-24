@@ -477,12 +477,15 @@ fn lex_key(value: Value, vm: &mut Vm) -> Result<Option<SortKey>, JsError> {
         return Ok(Some(SortKey::Undefined));
     }
     if let Some(id) = value.as_string() {
-        let pending = vm.heap.strings.get(id).is_some_and(|data| {
-            matches!(
-                &data.kind,
-                StringKind::Rope { .. } | StringKind::Slice { .. }
-            )
-        });
+        let pending = vm
+            .heap
+            .strings
+            .get(id)
+            .is_some_and(|data| match &data.kind {
+                StringKind::Rope { .. } => true,
+                StringKind::Slice { parent, .. } => *parent != StringId::EMPTY,
+                _ => false,
+            });
         if pending {
             let len = vm.heap.strings.len(id);
             vm.charge_work(u64::from(len).max(1))?;
@@ -544,6 +547,9 @@ fn string_view(strings: &StringArena, id: StringId) -> StrView<'_> {
     }
     match strings.get(id).map(|data| &data.kind) {
         Some(StringKind::Ascii(text)) => StrView::Latin1(text.as_bytes()),
+        Some(StringKind::Slice { parent, start, .. }) if *parent == StringId::EMPTY => {
+            StrView::Latin1(strings.shared_text(*start).map_or(&[], str::as_bytes))
+        }
         Some(StringKind::Latin1(bytes)) => StrView::Latin1(bytes),
         Some(StringKind::Utf16(units)) => StrView::Utf16(units),
         _ => StrView::Latin1(&[]),

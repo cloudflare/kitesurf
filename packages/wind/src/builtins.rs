@@ -322,6 +322,9 @@ fn string_code_unit_at(strings: &StringArena, mut id: StringId, mut idx: u32) ->
             StringKind::Ascii(text) => return text.as_bytes().get(idx as usize).map(|&b| b as u16),
             StringKind::Latin1(bytes) => return bytes.get(idx as usize).map(|&b| u16::from(b)),
             StringKind::Utf16(units) => return units.get(idx as usize).copied(),
+            StringKind::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
+                return strings.shared_unit(*start, idx);
+            }
             StringKind::Slice { parent, start, len } => {
                 if idx >= *len {
                     return None;

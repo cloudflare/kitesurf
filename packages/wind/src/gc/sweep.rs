@@ -36,7 +36,8 @@ pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>
     if stats.objects_freed > 0 {
         heap.shapes.bump_all_proto_epochs();
     }
-    stats.strings_freed = heap.strings.sweep(full);
+    let external = &mut heap.external;
+    stats.strings_freed = heap.strings.sweep(full, |text| external.keep_text(&text));
     stats.symbols_freed = heap.symbols.sweep(full, drop);
     stats.bigints_freed = heap.bigints.sweep(full, drop);
     stats.upvalues_freed = heap.upvalues.sweep(full, drop);

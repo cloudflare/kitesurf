@@ -63,6 +63,8 @@ impl Vm {
             add(value);
         });
         self.chunks.constants_are_marked();
-        crate::gc::collect_young(&mut self.heap, &roots, host)
+        let stats = crate::gc::collect_young(&mut self.heap, &roots, host);
+        self.adopt_texts();
+        stats
     }
 }
