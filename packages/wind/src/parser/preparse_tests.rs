@@ -178,3 +178,103 @@ fn preparsed_nested_function_records_free_ref_for_tdz_binding() {
     assert!(f.lazy.has(LazyBits::PREPARSED));
     assert_eq!(free_names(&prep, f, &pa), ["y"]);
 }
+
+#[test]
+fn preparsed_regexp_literal_allocates_zero_ast() {
+    let src = "function f(s) { const r = /foo[0-9]+/gi; return r.test(s) && /=/.test(ext); }";
+    let (full, fa) = parse_lazy(src, 0).expect("full");
+    let (prep, pa) = parse_lazy(src, 1).expect("preparse");
+    let pf = &prep.arena.functions[0];
+    let ff = &full.arena.functions[0];
+    assert!(pf.lazy.has(LazyBits::PREPARSED));
+    assert!(pf.body.is_empty());
+    assert!(prep.arena.exprs.is_empty());
+    assert_eq!(free_names(&prep, pf, &pa), free_names(&full, ff, &fa));
+    assert_eq!(free_names(&prep, pf, &pa), ["ext"]);
+    let bad = "function bad() { return /a/uv; }";
+    assert!(parse_lazy(bad, 0).is_err());
+    assert!(parse_lazy(bad, 1).is_err());
+}
+
+#[test]
+fn preparsed_nested_async_and_generator_methods_and_functions() {
+    let src = "function outer(x) { class C { async load(u) { return await fetch(u); } *gen(n) { yield n; yield* iter; } } const o = { async a() { return await x; }, *g() { yield ext; } }; const fn1 = async (v) => await v; async function af(y) { return await y; } function* gf(z) { yield z; } return [C, o, fn1, af, gf]; }";
+    let (full, fa) = parse_lazy(src, 0).expect("full");
+    let (prep, pa) = parse_lazy(src, 1).expect("preparse");
+    assert_eq!(prep.arena.classes.len(), 0);
+    assert_eq!(prep.arena.functions.len(), 1);
+    assert!(prep.arena.exprs.is_empty());
+    let pf = &prep.arena.functions[0];
+    let ff = full.arena.functions.last().expect("outer");
+    assert!(pf.lazy.has(LazyBits::PREPARSED));
+    assert!(pf.body.is_empty());
+    assert_eq!(free_names(&prep, pf, &pa), free_names(&full, ff, &fa));
+    assert_eq!(free_names(&prep, pf, &pa), ["ext", "fetch", "iter"]);
+    for bad in [
+        "function f() { async function g(await) {} }",
+        "function f() { function* g(yield) {} }",
+    ] {
+        assert!(parse_lazy(bad, 0).is_err(), "full should reject: {bad}");
+        assert!(parse_lazy(bad, 1).is_err(), "preparse should reject: {bad}");
+    }
+}
+
+#[test]
+fn preparsed_labeled_loop_and_invalid_label_errors() {
+    let src = "function f(n) { let s = 0; outer: for (let i = 0; i < n; i++) { inner: for (let j = 0; j < n; j++) { if (j === 1) continue outer; if (i === 2) break outer; s += ext; } } blk: { break blk; } return s; }";
+    let (full, fa) = parse_lazy(src, 0).expect("full");
+    let (prep, pa) = parse_lazy(src, 1).expect("preparse");
+    let pf = &prep.arena.functions[0];
+    let ff = &full.arena.functions[0];
+    assert!(pf.lazy.has(LazyBits::PREPARSED));
+    assert!(pf.body.is_empty());
+    assert!(prep.arena.exprs.is_empty());
+    assert_eq!(free_names(&prep, pf, &pa), free_names(&full, ff, &fa));
+    assert_eq!(free_names(&prep, pf, &pa), ["ext"]);
+    for bad in [
+        "function f() { break missing; }",
+        "function f() { continue missing; }",
+        "function f() { blk: { continue blk; } }",
+        "function f() { a: { a: while (1) {} } }",
+        "function f() { a: { function g() { break a; } } }",
+    ] {
+        assert!(parse_lazy(bad, 0).is_err(), "full should reject: {bad}");
+        assert!(parse_lazy(bad, 1).is_err(), "preparse should reject: {bad}");
+    }
+}
+
+#[test]
+fn preparsed_es6_class_method_keeps_constructor_eager() {
+    let method_only = "class D { m(x) { let y = x + ext; return y * 2; } }";
+    let (full_d, fa_d) = parse_lazy(method_only, 0).expect("full D");
+    let (prep_d, pa_d) = parse_lazy(method_only, 1).expect("preparse D");
+    assert_eq!(prep_d.arena.functions.len(), 1);
+    assert!(prep_d.arena.exprs.is_empty());
+    let pm = &prep_d.arena.functions[0];
+    let fm = &full_d.arena.functions[0];
+    assert!(pm.lazy.has(LazyBits::PREPARSED));
+    assert!(pm.body.is_empty());
+    assert_eq!(
+        free_names(&prep_d, pm, &pa_d),
+        free_names(&full_d, fm, &fa_d)
+    );
+    assert_eq!(free_names(&prep_d, pm, &pa_d), ["ext"]);
+
+    for src in [
+        "class C { constructor(v) { this.v = v; } m(x) { let y = x + ext; return y * 2; } }",
+        "class E extends Base { constructor(v) { super(v); this.v = v; } m(x) { return x + ext; } }",
+    ] {
+        let (prep, pa) = parse_lazy(src, 1).expect(src);
+        assert_eq!(prep.arena.functions.len(), 2, "{src}");
+        let ctor = &prep.arena.functions[0];
+        let method = &prep.arena.functions[1];
+        assert!(!ctor.lazy.has(LazyBits::PREPARSED), "ctor eager: {src}");
+        assert!(!ctor.body.is_empty(), "ctor body: {src}");
+        assert!(
+            method.lazy.has(LazyBits::PREPARSED),
+            "method preparsed: {src}"
+        );
+        assert!(method.body.is_empty(), "method body empty: {src}");
+        assert_eq!(free_names(&prep, method, &pa), ["ext"]);
+    }
+}

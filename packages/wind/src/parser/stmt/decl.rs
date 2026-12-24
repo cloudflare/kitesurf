@@ -19,6 +19,25 @@ use crate::parser::PError as JsError;
 use crate::parser::skip_scan::is_immediately_invoked;
 use crate::error::Span;
 
+/// Returns true if a class method header before `(` can name `constructor`.
+fn is_constructor_header(header: &str) -> bool {
+    let trimmed = header.trim();
+    if trimmed.contains('\\') {
+        return true;
+    }
+    let rest = match trimmed
+        .strip_prefix('\'')
+        .or_else(|| trimmed.strip_prefix('"'))
+    {
+        Some(s) => s,
+        None => trimmed,
+    };
+    let Some(tail) = rest.strip_prefix("constructor") else {
+        return false;
+    };
+    tail.is_empty() || tail.starts_with(['\'', '"', ' ', '\t', '\n', '\r', '/'])
+}
+
 /// Context for parsing a function header and body.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FunctionMode {
@@ -726,11 +745,40 @@ impl Parser<'_> {
         let params = self.parse_formal_parameters()?;
         self.check_param_arity(&params, opts.arity)?;
         self.push_lazy_body_scope();
-        let (body_range, had_use_strict, body_span) = self.parse_function_body_block()?;
+        let header = self
+            .source
+            .get(opts.start as usize..params.span.start as usize)
+            .unwrap_or("");
+        let prefix = self
+            .source
+            .get(opts.start as usize..params.span.end as usize)
+            .unwrap_or("");
+        // Constructors are never lazy-eligible, so keep both derived and base ones eager.
+        let is_ctor = opts.strict_override.is_some()
+            && opts.arity == ParamArity::Any
+            && is_constructor_header(header);
+        let can_preparse = !opts.is_async
+            && !opts.is_generator
+            && !opts.allow_super_call
+            && !is_ctor
+            && crate::compiler::lazy::method_params_offset(prefix).is_some_and(|offset| offset > 0);
+        let (body_range, had_use_strict, body_span, preparsed) = if can_preparse {
+            self.parse_or_preparse_body(
+                opts.start,
+                opts.is_async,
+                opts.is_generator,
+                &params,
+                None,
+                false,
+            )?
+        } else {
+            let (body, strict, span) = self.parse_function_body_block()?;
+            (body, strict, span, false)
+        };
         let final_strict = self.strict;
         self.validate_params(&params, final_strict, true, had_use_strict)?;
         let span = Span::new(opts.start, body_span.end);
-        self.finish_function_checked(
+        let func = self.finish_function_checked(
             FunctionSpec {
                 name: None,
                 params: params.range,
@@ -744,7 +792,13 @@ impl Parser<'_> {
                 lazy_allowed: true,
             },
             saved,
-        )
+        )?;
+        if preparsed {
+            self.arena.functions[func.0 as usize]
+                .lazy
+                .set(LazyBits::PREPARSED);
+        }
+        Ok(func)
     }
 
     #[optimize(size)]
