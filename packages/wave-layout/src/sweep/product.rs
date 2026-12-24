@@ -103,7 +103,7 @@ impl LayoutEngine {
             dirty::build(
                 doc,
                 &mut styles,
-                last,
+                &last,
                 |node| index.get(&node).copied(),
                 0,
                 emptied.as_deref(),
