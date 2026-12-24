@@ -4,14 +4,14 @@
 
 //! ES2025 Set algebra methods and their set-like record helpers.
 
-use super::keyed::{next_entry, remove, set_add_value, size};
+use super::keyed::{next_entry, remove, set_add_obj, size};
 use super::weak;
-use super::weak::{Host, bool_value, is_callable_value, this_payload};
+use super::weak::{Host, bool_value, is_callable_value, this_object_payload};
 use super::{alloc_set_instance, has_entry};
 use crate::builtins::{FALSE, R, TRUE, arg, err, to_bool, to_num, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, SetData};
-use crate::value::Value;
+use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, get_property};
 
 struct SetRecord {
@@ -52,34 +52,37 @@ fn record_has(vm: &mut Vm, host: Host<'_>, record: &SetRecord, value: Value) -> 
 /// The result is a rooted object from the start, so the collector traces the values it holds
 /// while the other collection's methods run.
 #[optimize(size)]
-fn result_set(vm: &mut Vm, _host: Host<'_>, data: SetData) -> R<(Value, u32)> {
+fn result_set(vm: &mut Vm, _host: Host<'_>, data: SetData) -> R<(Value, ObjectId)> {
     let proto = vm
         .intrinsics
         .set_proto
         .ok_or_else(|| err(ErrorKind::InternalError, "Set prototype missing"))?;
     let result = alloc_set_instance(vm, proto, data);
     vm.root_temp(result);
-    let payload = set_this_payload(vm, result, "Set.prototype.values")?;
-    Ok((result, payload))
+    let id = set_this_id(vm, result, "Set.prototype.values")?;
+    Ok((result, id))
 }
 
 #[optimize(size)]
-fn copy_set(vm: &mut Vm, host: Host<'_>, payload: u32) -> R<(Value, u32)> {
+fn copy_set(vm: &mut Vm, host: Host<'_>, this_id: ObjectId) -> R<(Value, ObjectId)> {
+    let payload = vm.heap.header(this_id).payload as u32;
     let data = vm.heap.sets.get_raw(payload).cloned();
     result_set(vm, host, data.unwrap_or_default())
 }
 
 #[rustfmt::skip]
 #[optimize(size)]
-fn set_this_payload(vm: &Vm, this: Value, method: &'static str) -> R<u32> {
-    this_payload(vm, this, ObjectKind::Set, method)
+fn set_this_id(vm: &Vm, this: Value, method: &'static str) -> R<ObjectId> {
+    this_object_payload(vm, this, ObjectKind::Set, method).map(|(id, _)| id)
 }
 
 #[rustfmt::skip]
 #[optimize(size)]
-fn for_each_live_set(vm: &mut Vm, payload: u32, mut f: impl FnMut(&mut Vm, Value) -> R<bool>) -> R<bool> {
+fn for_each_live_set(vm: &mut Vm, set_id: ObjectId, mut f: impl FnMut(&mut Vm, Value) -> R<bool>) -> R<bool> {
     let mut cursor = 0;
-    while let Some(value) = next_entry(vm, payload, &mut cursor) {
+    loop {
+        let payload = vm.heap.header(set_id).payload as u32;
+        let Some(value) = next_entry(vm, payload, &mut cursor) else { break; };
         let roots = vm.heap.roots.len();
         vm.root_temp(value);
         let keep = f(vm, value);
@@ -132,16 +135,17 @@ fn scan_record_keys(vm: &mut Vm, host: Host<'_>, record: &SetRecord, f: impl FnM
 #[rustfmt::skip]
 #[optimize(size)]
 pub(super) fn set_union(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = set_this_payload(vm, this, "Set.prototype.union")?;
+    let this_id = set_this_id(vm, this, "Set.prototype.union")?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let record = set_record(vm, host, arg(args, 0))?;
         let (iterator, next) = start_record_keys(vm, host, &record)?;
         vm.root_temp(iterator);
         vm.root_temp(next);
-        let (result, out) = copy_set(vm, host, payload)?;
+        let (result, out_id) = copy_set(vm, host, this_id)?;
         scan_keys_iterator(vm, host, iterator, next, |vm, _, value| {
-            set_add_value(vm, out, value);
+            let out_payload = vm.heap.header(out_id).payload as u32;
+            set_add_obj(vm, out_id, out_payload, value);
             Ok(true)
         })?;
         Ok(result)
@@ -151,14 +155,18 @@ pub(super) fn set_union(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]
 #[rustfmt::skip]
 #[optimize(size)]
 pub(super) fn set_intersection(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = set_this_payload(vm, this, "Set.prototype.intersection")?;
+    let this_id = set_this_id(vm, this, "Set.prototype.intersection")?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let record = set_record(vm, host, arg(args, 0))?;
-        let (result, out) = result_set(vm, host, SetData::default())?;
+        let (result, out_id) = result_set(vm, host, SetData::default())?;
+        let payload = vm.heap.header(this_id).payload as u32;
         if (size::<Value>(vm, payload) as f64) <= record.size {
-            for_each_live_set(vm, payload, |vm, value| {
-                if record_has(vm, host, &record, value)? { set_add_value(vm, out, value); }
+            for_each_live_set(vm, this_id, |vm, value| {
+                if record_has(vm, host, &record, value)? {
+                    let out_payload = vm.heap.header(out_id).payload as u32;
+                    set_add_obj(vm, out_id, out_payload, value);
+                }
                 Ok(true)
             })?;
         } else {
@@ -166,7 +174,11 @@ pub(super) fn set_intersection(vm: &mut Vm, host: Host<'_>, this: Value, args: &
             vm.root_temp(iterator);
             vm.root_temp(next);
             scan_keys_iterator(vm, host, iterator, next, |vm, _, value| {
-                if has_entry::<Value>(vm, payload, value) { set_add_value(vm, out, value); }
+                let payload = vm.heap.header(this_id).payload as u32;
+                if has_entry::<Value>(vm, payload, value) {
+                    let out_payload = vm.heap.header(out_id).payload as u32;
+                    set_add_obj(vm, out_id, out_payload, value);
+                }
                 Ok(true)
             })?;
         }
@@ -177,19 +189,24 @@ pub(super) fn set_intersection(vm: &mut Vm, host: Host<'_>, this: Value, args: &
 #[rustfmt::skip]
 #[optimize(size)]
 pub(super) fn set_difference(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = set_this_payload(vm, this, "Set.prototype.difference")?;
+    let this_id = set_this_id(vm, this, "Set.prototype.difference")?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let record = set_record(vm, host, arg(args, 0))?;
-        let (result, out) = copy_set(vm, host, payload)?;
+        let (result, out_id) = copy_set(vm, host, this_id)?;
+        let payload = vm.heap.header(this_id).payload as u32;
         if (size::<Value>(vm, payload) as f64) <= record.size {
-            for_each_live_set(vm, out, |vm, value| {
-                if record_has(vm, host, &record, value)? { remove::<Value>(vm, out, value); }
+            for_each_live_set(vm, out_id, |vm, value| {
+                if record_has(vm, host, &record, value)? {
+                    let out_payload = vm.heap.header(out_id).payload as u32;
+                    remove::<Value>(vm, out_payload, value);
+                }
                 Ok(true)
             })?;
         } else {
             scan_record_keys(vm, host, &record, |vm, _, value| {
-                remove::<Value>(vm, out, value);
+                let out_payload = vm.heap.header(out_id).payload as u32;
+                remove::<Value>(vm, out_payload, value);
                 Ok(true)
             })?;
         }
@@ -200,16 +217,18 @@ pub(super) fn set_difference(vm: &mut Vm, host: Host<'_>, this: Value, args: &[V
 #[rustfmt::skip]
 #[optimize(size)]
 pub(super) fn set_symmetric_difference(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = set_this_payload(vm, this, "Set.prototype.symmetricDifference")?;
+    let this_id = set_this_id(vm, this, "Set.prototype.symmetricDifference")?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let record = set_record(vm, host, arg(args, 0))?;
         let (iterator, next) = start_record_keys(vm, host, &record)?;
         vm.root_temp(iterator);
         vm.root_temp(next);
-        let (result, out) = copy_set(vm, host, payload)?;
+        let (result, out_id) = copy_set(vm, host, this_id)?;
         scan_keys_iterator(vm, host, iterator, next, |vm, _, value| {
-            if has_entry::<Value>(vm, payload, value) { remove::<Value>(vm, out, value); } else { set_add_value(vm, out, value); }
+            let payload = vm.heap.header(this_id).payload as u32;
+            let out_payload = vm.heap.header(out_id).payload as u32;
+            if has_entry::<Value>(vm, payload, value) { remove::<Value>(vm, out_payload, value); } else { set_add_obj(vm, out_id, out_payload, value); }
             Ok(true)
         })?;
         Ok(result)
@@ -219,12 +238,13 @@ pub(super) fn set_symmetric_difference(vm: &mut Vm, host: Host<'_>, this: Value,
 #[rustfmt::skip]
 #[optimize(size)]
 pub(super) fn set_is_subset_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = set_this_payload(vm, this, "Set.prototype.isSubsetOf")?;
+    let this_id = set_this_id(vm, this, "Set.prototype.isSubsetOf")?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let record = set_record(vm, host, arg(args, 0))?;
+        let payload = vm.heap.header(this_id).payload as u32;
         if (size::<Value>(vm, payload) as f64) > record.size { return Ok(FALSE); }
-        let subset = for_each_live_set(vm, payload, |vm, value| record_has(vm, host, &record, value))?;
+        let subset = for_each_live_set(vm, this_id, |vm, value| record_has(vm, host, &record, value))?;
         Ok(bool_value(subset))
     })
 }
@@ -232,13 +252,15 @@ pub(super) fn set_is_subset_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &
 #[rustfmt::skip]
 #[optimize(size)]
 pub(super) fn set_is_superset_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = set_this_payload(vm, this, "Set.prototype.isSupersetOf")?;
+    let this_id = set_this_id(vm, this, "Set.prototype.isSupersetOf")?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let record = set_record(vm, host, arg(args, 0))?;
+        let payload = vm.heap.header(this_id).payload as u32;
         if (size::<Value>(vm, payload) as f64) < record.size { return Ok(FALSE); }
         let mut result = TRUE;
         scan_record_keys(vm, host, &record, |vm, _, value| {
+            let payload = vm.heap.header(this_id).payload as u32;
             if !has_entry::<Value>(vm, payload, value) { result = FALSE; return Ok(false); }
             Ok(true)
         })?;
@@ -249,16 +271,18 @@ pub(super) fn set_is_superset_of(vm: &mut Vm, host: Host<'_>, this: Value, args:
 #[rustfmt::skip]
 #[optimize(size)]
 pub(super) fn set_is_disjoint_from(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let payload = set_this_payload(vm, this, "Set.prototype.isDisjointFrom")?;
+    let this_id = set_this_id(vm, this, "Set.prototype.isDisjointFrom")?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let record = set_record(vm, host, arg(args, 0))?;
+        let payload = vm.heap.header(this_id).payload as u32;
         if (size::<Value>(vm, payload) as f64) <= record.size {
-            let disjoint = for_each_live_set(vm, payload, |vm, value| Ok(!record_has(vm, host, &record, value)?))?;
+            let disjoint = for_each_live_set(vm, this_id, |vm, value| Ok(!record_has(vm, host, &record, value)?))?;
             return Ok(bool_value(disjoint));
         }
         let mut disjoint = TRUE;
         scan_record_keys(vm, host, &record, |vm, _, value| {
+            let payload = vm.heap.header(this_id).payload as u32;
             if has_entry::<Value>(vm, payload, value) { disjoint = FALSE; return Ok(false); }
             Ok(true)
         })?;

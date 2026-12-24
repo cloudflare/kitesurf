@@ -10,7 +10,7 @@ use crate::heap::arena::BufferBytes;
 use crate::heap::{Arena, Entry, ObjHeader, ObjectKind, OrderedTable, SlabClass};
 use crate::shape::DictObject;
 use crate::string::StringArena;
-use crate::value::{ShapeId, Value};
+use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 
 #[inline]
@@ -193,6 +193,39 @@ pub(super) fn canonical_key(key: Value) -> Value {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn init_and_store<E: Entry>(vm: &mut Vm, id: ObjectId, entry: E) {
+    let mut header = vm.heap.header(id);
+    let current = header.payload as u32;
+    if current != 0 {
+        store_insert_slow(vm, current, entry, None);
+        return;
+    }
+    let raw = E::arena_mut(&mut vm.heap).alloc_raw(OrderedTable::with_first(entry));
+    header.payload = u64::from(raw);
+    vm.heap.set_header(id, &header);
+    vm.heap.notice_buffers();
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+pub(super) fn ensure_slot<E: Entry>(vm: &mut Vm, id: ObjectId) -> u32 {
+    let mut header = vm.heap.header(id);
+    let current = header.payload as u32;
+    if current != 0 {
+        return current;
+    }
+    let raw = E::arena_mut(&mut vm.heap).alloc_raw(OrderedTable::default());
+    header.payload = u64::from(raw);
+    vm.heap.set_header(id, &header);
+    vm.heap.notice_buffers();
+    raw
+}
+
+#[cfg(test)]
 pub(crate) fn map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
     let key = canonical_key(key);
     let (arena, strings, bigints) = <(Value, Value) as Entry>::split_mut(&mut vm.heap);
@@ -222,6 +255,7 @@ pub(crate) fn map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn set_add_value(vm: &mut Vm, payload: u32, value: Value) {
     let value = canonical_key(value);
     let (arena, strings, bigints) = <Value as Entry>::split_mut(&mut vm.heap);
@@ -242,6 +276,60 @@ pub(crate) fn set_add_value(vm: &mut Vm, payload: u32, value: Value) {
     });
     if let Some(Err(hash)) = found {
         store_insert_slow(vm, payload, value, hash);
+    }
+}
+
+pub(crate) fn map_store_obj(vm: &mut Vm, id: ObjectId, payload: u32, key: Value, value: Value) {
+    let key = canonical_key(key);
+    let (arena, strings, bigints) = <(Value, Value) as Entry>::split_mut(&mut vm.heap);
+    let found = arena.mutate_bytes(payload, |table| {
+        if !table.is_indexed() {
+            return (Err(None), None);
+        }
+        let hash = hash_parts(key, strings, bigints);
+        match table.probe(hash, |stored| {
+            same_value_zero_parts(stored, key, strings, bigints)
+        }) {
+            Some(at) => {
+                table.update(at, (key, value));
+                (Ok(at), None)
+            }
+            None => (Err(Some(hash)), None),
+        }
+    });
+    match found {
+        Some(Ok(at)) => {
+            if value.is_gc_managed() {
+                arena.note_write_at(payload, at);
+            }
+        }
+        Some(Err(hash)) => store_insert_slow(vm, payload, (key, value), hash),
+        None => init_and_store(vm, id, (key, value)),
+    }
+}
+
+pub(crate) fn set_add_obj(vm: &mut Vm, id: ObjectId, payload: u32, value: Value) {
+    let value = canonical_key(value);
+    let (arena, strings, bigints) = <Value as Entry>::split_mut(&mut vm.heap);
+    let found = arena.mutate_bytes(payload, |table| {
+        if !table.is_indexed() {
+            return (Err(None), None);
+        }
+        let hash = hash_parts(value, strings, bigints);
+        if table
+            .probe(hash, |stored| {
+                same_value_zero_parts(stored, value, strings, bigints)
+            })
+            .is_some()
+        {
+            return (Ok(()), None);
+        }
+        (Err(Some(hash)), None)
+    });
+    match found {
+        Some(Err(hash)) => store_insert_slow(vm, payload, value, hash),
+        Some(Ok(())) => {}
+        None => init_and_store(vm, id, value),
     }
 }
 
