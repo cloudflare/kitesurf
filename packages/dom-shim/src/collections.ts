@@ -87,7 +87,7 @@ import { bumpMutationSeq } from "./mutations/seq.js";
 import { recordAttributeMutation } from "./mutations/observer.js";
 import { scrollOffset } from "./layout/scroll.js";
 import { cheapHit, layoutMode } from "./layout/cheap.js";
-import { Element, getHTMLOf, HTMLInputElement, setHTMLUnsafeOn } from "./element/index.js";
+import { Element, getHTMLOf, HTMLInputElement } from "./element/index.js";
 import type {
   HTMLOptGroupElement,
   HTMLOptionElement,
@@ -659,9 +659,7 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   override getHTML(options: unknown = undefined): string {
     return getHTMLOf(this, options);
   }
-  setHTMLUnsafe(html: unknown): void {
-    setHTMLUnsafeOn(this, html);
-  }
+  declare setHTMLUnsafe: Idl.ShadowRoot["setHTMLUnsafe"];
   // Focus inside shadow trees is not modelled.
   get activeElement() {
     return null;

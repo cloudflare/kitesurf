@@ -2002,6 +2002,7 @@ export function installGlobals(
       "ProgressEvent",
       "MediaQueryList",
       "MediaQueryListEvent",
+      "Sanitizer",
     ] as const satisfies readonly (keyof BuildDocumentResult)[]) {
       if (built[constructorName]) ksGlobalByKey[constructorName] = built[constructorName];
     }
@@ -5306,6 +5307,7 @@ export function installGlobals(
       "ResizeObserver",
       "ResizeObserverEntry",
       "ResizeObserverSize",
+      "Sanitizer",
       "MediaQueryList",
       "MediaQueryListEvent",
       "CSSStyleSheet",

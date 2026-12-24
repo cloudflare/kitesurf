@@ -126,6 +126,7 @@ import {
 import { installTextEncodingShims } from "./text-encoding.js";
 import { activateLabel, fireChangeOnFocusLoss } from "./element/element.js";
 import { installCoreDomIdlGaps } from "./xml-dom-nodes.js";
+import { installSanitizerApi, sanitizeTree } from "./sanitizer.js";
 import {
   CloseWatcher,
   notifyCloseWatcherUserActivation,
@@ -672,6 +673,34 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     ShadowRoot: ShadowRootImpl,
     createDocumentTimeline: () => new KsDocumentTimeline(),
   });
+  const sanitizerApi = installSanitizerApi({
+    Element,
+    Document: DetachedDocument,
+    DocumentImpl,
+    ShadowRoot: ShadowRootImpl,
+    CharacterData: CharacterDataNode,
+    hooks: {
+      parseFragment: (contextNode, html, scriptingOff) => {
+        const frag = document.createDocumentFragment();
+        const ctxEl =
+          contextNode instanceof Element
+            ? contextNode
+            : contextNode instanceof ShadowRootImpl && contextNode.host instanceof Element
+              ? contextNode.host
+              : null;
+        const ns = ctxEl ? (ctxEl.namespaceURI ?? HTML_NS) : HTML_NS;
+        const localName = ctxEl ? ctxEl.localName || "div" : "div";
+        parseFragmentInContext(frag, ns, localName, html, scriptingOff);
+        return frag;
+      },
+      parseDocument: (html) => new DOMParser().parseFromString(html, "text/html"),
+      applyDeclarativeShadowRoots: (root) => {
+        if (root instanceof DocumentFragmentImpl || root instanceof Element) {
+          applyDeclarativeShadowRoots(root);
+        }
+      },
+    },
+  });
   installShadowRootIdlGaps(ShadowRootImpl.prototype);
   installTemplateIdlGaps(HTMLTemplateElement.prototype);
   installTreeMutationHooks(dom, nodeFor);
@@ -966,6 +995,8 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     MutationRecord,
     DOMParser,
     XMLSerializer,
+    Sanitizer: sanitizerApi.Sanitizer,
+    sanitizeTree,
     installTextEncodingShims,
     CSSStyleSheet: CSSStyleSheetCtor,
     CSSRule: CSSRuleInterface,

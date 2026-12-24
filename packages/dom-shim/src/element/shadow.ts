@@ -866,19 +866,10 @@ export function getHTMLOf(node: Element, options: unknown): string {
   return dom.getHTML(target, Uint32Array.from(ids), flags, scriptless);
 }
 
-export function setHTMLUnsafeOn(node: Element, html: unknown): void {
-  node.innerHTML = String(html);
-  const target = isTemplateElement(node._id) ? ensureTemplateContent(node._id) : node;
-  applyDeclarativeShadowRoots(target, node._id);
-}
-
 // Defaults keep the WebIDL length: getHTML takes 0 required arguments.
 // setHTMLUnsafe is installed by sanitizer.ts so options.sanitizer is honoured.
 Element.prototype.getHTML = function getHTML(this: Element, options: unknown = undefined): string {
   return getHTMLOf(this, options);
-};
-Element.prototype.setHTMLUnsafe = function setHTMLUnsafe(this: Element, html: unknown): void {
-  setHTMLUnsafeOn(this, html);
 };
 Object.assign(Element.prototype, { moveBefore });
 
