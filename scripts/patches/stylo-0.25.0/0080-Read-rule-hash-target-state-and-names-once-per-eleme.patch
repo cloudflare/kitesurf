@@ -43,7 +43,7 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  rule_tree/mod.rs                              | 203 +++++---
  selector_map.rs                               | 441 +++++++++++++++---
  sharing/checks.rs                             |   2 +-
- sharing/mod.rs                                | 224 +++++----
+ sharing/mod.rs                                | 254 ++++++++------
  style_resolver.rs                             | 119 +++--
  stylist.rs                                    | 118 ++++-
  traversal.rs                                  |  22 +-
@@ -65,7 +65,7 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  values/specified/color.rs                     |  10 +
  values/specified/image.rs                     |  17 +
  values/specified/position.rs                  |  10 +
- 42 files changed, 1794 insertions(+), 532 deletions(-)
+ 42 files changed, 1816 insertions(+), 540 deletions(-)
 
 diff --git a/bloom.rs b/bloom.rs
 index 7652a0d..222868f 100644
@@ -4249,6 +4249,66 @@ index ff27adb..fd61c94 100644
          match (&self.horizontal, &self.vertical) {
              (x_pos @ &PositionComponent::Side(_, Some(_)), PositionComponent::Length(y_lp)) => {
                  x_pos.to_css(dest)?;
+diff --git a/sharing/mod.rs b/sharing/mod.rs
+index c6e7027..0532e50 100644
+--- a/sharing/mod.rs
++++ b/sharing/mod.rs
+@@ -926,33 +926,47 @@ impl<Candidate, const N: usize> KeyedLruCache<Candidate, N> {
+     where
+         F: FnMut(&mut Candidate) -> Option<R>,
+     {
++        let Self {
++            heads,
++            next,
++            fast_keys,
++            parent_ptrs,
++            referenced,
++            slots,
++            ..
++        } = self;
++        // Fixed-size view so slot indexing needs no bounds check.
++        let slots: &mut [Option<Candidate>; N] = match (&mut **slots).try_into() {
++            Ok(slots) => slots,
++            Err(_) => return None,
++        };
+         let bucket = Self::bucket(target_key);
+         let mut prev = SHARING_EMPTY_SLOT;
+-        let mut slot = self.heads[bucket];
++        let mut slot = heads[bucket];
+         while slot != SHARING_EMPTY_SLOT {
+             // `slot` is always `< N` when it is not `SHARING_EMPTY_SLOT`; masking makes that
+             // invariant visible to LLVM so the probe loop has no bounds checks.
+             let idx = slot as usize & (N - 1);
+-            if self.fast_keys[idx] == target_key && self.parent_ptrs[idx] == parent_ptr {
++            if fast_keys[idx] == target_key && parent_ptrs[idx] == parent_ptr {
+                 // Every slot reachable from `heads` holds a candidate; an empty slot keeps
+                 // probing instead of panicking.
+-                if let Some(candidate) = self.slots[idx].as_mut() {
++                if let Some(candidate) = slots[idx].as_mut() {
+                     if let Some(res) = f(candidate) {
+-                        self.mark_referenced(idx);
++                        *referenced |= 1u64 << (idx & 63);
+                         // Move the winner to the head of its hash bucket so later siblings
+                         // hit on probe #1 even when non-matching variants share the bucket.
+                         if prev != SHARING_EMPTY_SLOT {
+                             let prev_idx = prev as usize & (N - 1);
+-                            self.next[prev_idx] = self.next[idx];
+-                            self.next[idx] = self.heads[bucket];
+-                            self.heads[bucket] = slot;
++                            next[prev_idx] = next[idx];
++                            next[idx] = heads[bucket];
++                            heads[bucket] = slot;
+                         }
+                         return Some(res);
+                     }
+                 }
+             }
+             prev = slot;
+-            slot = self.next[idx];
++            slot = next[idx];
+         }
+         None
+     }
 -- 
 2.54.0 (Apple Git-157)
 
