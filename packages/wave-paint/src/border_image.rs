@@ -258,38 +258,72 @@ fn paint_sub<S: PaintSink>(sink: &mut S, source: &Source, src: PhysicalRect, dst
     }
 }
 
-fn tile_axis(mode: RepeatMode, start: f32, length: f32, natural: f32) -> Vec<(f32, f32)> {
-    if length <= 0.0 {
-        return Vec::new();
+/// One axis of border-image tiles: where they start, their step, their size and how many.
+#[derive(Clone, Copy)]
+struct Tiles {
+    start: f32,
+    step: f32,
+    size: f32,
+    count: usize,
+}
+
+impl Tiles {
+    fn single(start: f32, size: f32) -> Self {
+        Self {
+            start,
+            step: 0.0,
+            size,
+            count: 1,
+        }
     }
-    if natural <= 0.0 || mode == RepeatMode::Stretch {
-        return vec![(start, length)];
+}
+
+fn tile_axis(mode: RepeatMode, start: f32, length: f32, natural: f32) -> Tiles {
+    if length <= 0.0 {
+        return Tiles {
+            start,
+            step: 0.0,
+            size: 0.0,
+            count: 0,
+        };
+    }
+    if natural <= 0.0 {
+        return Tiles::single(start, length);
     }
     match mode {
-        RepeatMode::Stretch => vec![(start, length)],
+        RepeatMode::Stretch => Tiles::single(start, length),
         RepeatMode::Repeat => {
             let count = ((length / natural).ceil() as usize).clamp(1, MAX_BORDER_IMAGE_TILES);
-            (0..count)
-                .map(|index| (start + index as f32 * natural, natural))
-                .collect()
+            Tiles {
+                start,
+                step: natural,
+                size: natural,
+                count,
+            }
         }
         RepeatMode::Round => {
             let count = ((length / natural).round() as usize).clamp(1, MAX_BORDER_IMAGE_TILES);
             let size = length / count as f32;
-            (0..count)
-                .map(|index| (start + index as f32 * size, size))
-                .collect()
+            Tiles {
+                start,
+                step: size,
+                size,
+                count,
+            }
         }
         RepeatMode::Space => {
             let count = ((length / natural).floor() as usize).clamp(1, MAX_BORDER_IMAGE_TILES);
             if count == 1 {
                 let offset = ((length - natural) * 0.5).max(0.0);
-                vec![(start + offset, natural.min(length))]
+                Tiles::single(start + offset, natural.min(length))
             } else {
                 let gap = (length - count as f32 * natural) / (count as f32 - 1.0);
-                (0..count)
-                    .map(|index| (start + index as f32 * (natural + gap), natural))
-                    .collect()
+                Tiles {
+                    start,
+                    step: natural + gap,
+                    size: natural,
+                    count,
+                }
             }
         }
     }
@@ -309,17 +343,19 @@ fn paint_piece<S: PaintSink>(
     let natural = [src.width * scale[0], src.height * scale[1]];
     let cols = tile_axis(modes[0], dst.x, dst.width, natural[0]);
     let rows = tile_axis(modes[1], dst.y, dst.height, natural[1]);
-    let tile_count = cols.len().saturating_mul(rows.len());
-    if cols.is_empty() || rows.is_empty() || tile_count > MAX_BORDER_IMAGE_TILES {
+    let tile_count = cols.count.saturating_mul(rows.count);
+    if cols.count == 0 || rows.count == 0 || tile_count > MAX_BORDER_IMAGE_TILES {
         return;
     }
     let clipped = modes != [RepeatMode::Stretch, RepeatMode::Stretch];
     if clipped {
         sink.push_clip(ClipShape::Rect(dst));
     }
-    for &(y, height) in &rows {
-        for &(x, width) in &cols {
-            paint_sub(sink, source, src, rect(x, y, width, height));
+    for row in 0..rows.count {
+        let y = rows.start + row as f32 * rows.step;
+        for col in 0..cols.count {
+            let x = cols.start + col as f32 * cols.step;
+            paint_sub(sink, source, src, rect(x, y, cols.size, rows.size));
         }
     }
     if clipped {

@@ -110,10 +110,10 @@ impl ChildIndex {
         let has_transforms = tree.has_transforms();
         let node_count = tree.len();
         let mut slots = vec![0u32; tree.slot_count()];
-        let mut scratch: Vec<Span> = Vec::with_capacity(node_count);
-        let mut spans: Vec<Span> = Vec::with_capacity(node_count);
+        let mut scratch: Vec<Span> = Vec::with_capacity(node_count.min(64));
+        let mut spans: Vec<Span> = Vec::new();
         let mut unbounded: Vec<u32> = Vec::new();
-        let mut entries: Vec<Entry> = Vec::with_capacity(node_count / INDEX_CHILD_THRESHOLD + 1);
+        let mut entries: Vec<Entry> = Vec::new();
         let mut stack: Vec<Frame> = Vec::with_capacity(node_count.min(64));
         let root_y = root_fragment.border_rect.y;
         let (top, bottom, transformed) =
