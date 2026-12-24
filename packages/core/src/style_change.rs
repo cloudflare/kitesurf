@@ -53,6 +53,7 @@ macro_rules! classified_longhands {
         fn classify(
             old_style: &ComputedValues,
             new_style: &ComputedValues,
+            buffers: &mut Option<(String, String)>,
         ) -> (StyleChange, ChangedStructs) {
             let mut change = StyleChange::None;
             let mut structs = ChangedStructs::default();
@@ -64,13 +65,13 @@ macro_rules! classified_longhands {
                         change = StyleChange::Paint;
                     }
                     $(if old.$layout != new.$layout
-                        && serializes_differently(old_style, new_style, stringify!($layout))
+                        && serializes_differently(old_style, new_style, stringify!($layout), buffers)
                     {
                         return (StyleChange::Layout, structs);
                     })*
                     $(if change != StyleChange::Ink
                         && old.$overflow != new.$overflow
-                        && serializes_differently(old_style, new_style, stringify!($overflow))
+                        && serializes_differently(old_style, new_style, stringify!($overflow), buffers)
                     {
                         change = StyleChange::Ink;
                     })*
@@ -202,33 +203,31 @@ pub(crate) fn compare_styles(
     if std::ptr::eq(old, new) {
         return (StyleChange::None, ChangedStructs::default());
     }
-    classify(old, new)
+    let mut buffers = None;
+    classify(old, new, &mut buffers)
 }
 
 /// Whether a longhand whose stored values differ also differs as CSS text. `font-size: medium`
 /// and `16px` do not: the stored value also keeps the keyword.
 #[cold]
-fn serializes_differently(old: &ComputedValues, new: &ComputedValues, field: &'static str) -> bool {
+fn serializes_differently(
+    old: &ComputedValues,
+    new: &ComputedValues,
+    field: &'static str,
+    buffers: &mut Option<(String, String)>,
+) -> bool {
     let Some(id) = longhand_of_field(field) else {
         return true;
     };
-    CSS_BUFFERS.with(|cell| {
-        let mut buffers = cell.borrow_mut();
-        let (old_css, new_css) = &mut *buffers;
-        old_css.clear();
-        new_css.clear();
-        if write_computed_value(old, id, old_css).is_err()
-            || write_computed_value(new, id, new_css).is_err()
-        {
-            return true;
-        }
-        old_css.as_str() != new_css.as_str()
-    })
-}
-
-thread_local! {
-    /// Reused old and new serializations, so comparing styles does not allocate per longhand.
-    static CSS_BUFFERS: RefCell<(String, String)> = RefCell::new((String::new(), String::new()));
+    let (old_css, new_css) = buffers.get_or_insert_with(|| (String::new(), String::new()));
+    old_css.clear();
+    new_css.clear();
+    if write_computed_value(old, id, old_css).is_err()
+        || write_computed_value(new, id, new_css).is_err()
+    {
+        return true;
+    }
+    old_css.as_str() != new_css.as_str()
 }
 
 fn write_computed_value(
