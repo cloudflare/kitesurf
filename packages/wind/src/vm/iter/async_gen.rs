@@ -12,6 +12,7 @@ use crate::builtins::promise::{
     wait_for as promise_wait_for,
 };
 use crate::builtins::with_roots;
+use crate::compiler::bytecode::{ExtOp, suspend_in_use, suspend_into_temp};
 use crate::heap::data::{
     GEN_FLAG_ASYNC, GEN_FLAG_AWAITING, GEN_FLAG_INITIAL, GEN_FLAG_INLINE_THIS, GEN_FLAG_YIELDSTAR,
     GEN_PHASE_MASK, GEN_PHASE_SHIFT,
@@ -305,6 +306,7 @@ fn store_suspend(
     awaiting: bool,
     instr_pc: u32,
     saved_upvalues: Vec<(u16, crate::value::UpvalId)>,
+    into_temp: bool,
 ) {
     data.state = GeneratorState::SuspendedYield;
     data.flags = (data.flags & GEN_FLAG_ASYNC) | if awaiting { GEN_FLAG_AWAITING } else { 0 };
@@ -314,6 +316,9 @@ fn store_suspend(
     data.closure = Some(frame.closure());
     data.saved.clear();
     data.saved.extend_from_slice(registers);
+    if into_temp && let Some(slot) = data.saved.get_mut(usize::from(dest_reg as u8)) {
+        *slot = Value::UNDEFINED;
+    }
     for &(offset, _) in &saved_upvalues {
         if let Some(slot) = data.saved.get_mut(usize::from(offset)) {
             *slot = Value::UNDEFINED;
@@ -345,6 +350,17 @@ pub(super) fn suspend_invoke_fast(
     let payload = vm.heap.kind_payload_of(gen_id).1;
     let count = (frame.reg_end() - frame.reg_base()) as usize;
     let end = (base + count).min(vm.regs.len());
+    let suspend = super::suspend_before(
+        vm,
+        frame.chunk(),
+        instr_pc + 2,
+        &[ExtOp::Yield, ExtOp::YieldStar, ExtOp::Await],
+    );
+    let in_use = suspend
+        .and_then(|(_, payload, _)| suspend_in_use(payload))
+        .map_or(count, usize::from);
+    let into_temp = suspend.is_some_and(|(_, payload, _)| suspend_into_temp(payload));
+    let kept = (base + super::first_unkept_register(in_use, frame.argc())).min(end);
     let saved_upvalues = if vm.open_upvals_top > frame.reg_base() {
         crate::vm::upvalue::suspend_upvalues(vm, frame.reg_base())
     } else {
@@ -357,7 +373,7 @@ pub(super) fn suspend_invoke_fast(
             .get_raw(payload)
             .is_some_and(|data| data.extra.is_some() && data.saved.capacity() >= count);
     {
-        let registers = vm.regs.get(base..end).unwrap_or(&[]);
+        let registers = vm.regs.get(base..kept).unwrap_or(&[]);
         if fast {
             if let Some(mut data) = vm.heap.generators.get_raw_mut_same_bytes(payload) {
                 store_suspend(
@@ -369,6 +385,7 @@ pub(super) fn suspend_invoke_fast(
                     awaiting,
                     instr_pc,
                     saved_upvalues,
+                    into_temp,
                 );
             }
         } else if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
@@ -384,6 +401,7 @@ pub(super) fn suspend_invoke_fast(
                 awaiting,
                 instr_pc,
                 saved_upvalues,
+                into_temp,
             );
         }
     }

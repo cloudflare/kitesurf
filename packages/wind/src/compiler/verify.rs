@@ -271,7 +271,7 @@ fn verify_ext(
         | ExtOp::IterClose => check_reg2(arg0 as u8, b0, max)?,
         ExtOp::Await => check_reg3(arg0 as u8, b0, b1.saturating_sub(1), max)?,
         ExtOp::Yield | ExtOp::YieldStar => {
-            check_reg2(arg0 as u8, b0, max)?;
+            check_reg3(arg0 as u8, b0, b1.saturating_sub(1), max)?;
             if arg0 & YIELD_RETURN_PATH != 0
                 && (pc + 3 >= body.code.len() || decode_op(body.code[pc + 2]) != Opcode::Jmp)
             {

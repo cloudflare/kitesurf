@@ -966,6 +966,7 @@ impl<'a> Compiler<'a> {
         } else {
             ExtOp::Yield
         };
+        self.clear_dead_locals(span);
         self.emit_yield_with_cleanup(op, dst, src, span)?;
         self.free_temps(mark);
         Ok(())
@@ -976,6 +977,7 @@ impl<'a> Compiler<'a> {
         let src = self.alloc_temp(span)?;
         self.compile_expr_to(arg, src)?;
         self.free_temps(mark);
+        self.clear_dead_locals(span);
         self.emit_await_op(dst, src, span);
         Ok(())
     }

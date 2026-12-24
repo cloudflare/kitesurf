@@ -27,6 +27,13 @@ impl Span {
     pub const fn point(self) -> Self {
         Self::new(self.start, self.start)
     }
+
+    /// Whether `other` lies within this span.
+    /// Both endpoints count, so a point at either end is inside.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        self.start <= other.start && other.end <= self.end
+    }
 }
 
 /// Native ECMAScript error kinds.

@@ -261,6 +261,42 @@ impl WrapOperand {
     }
 }
 
+/// Payload bit of `Await`, `Yield` and `YieldStar`: the result register is a temporary, so a
+/// suspended function need not keep the value that it holds until then.
+pub(crate) const SUSPEND_INTO_TEMP: u32 = 1 << 16;
+
+/// Where the number of registers in use sits in a suspend payload.
+/// A zero count means that every register is kept.
+pub(crate) const SUSPEND_IN_USE_SHIFT: u32 = 8;
+
+/// The payload of `Await`, `Yield` and `YieldStar`. An `in_use` of zero keeps every register.
+/// The destination temporary flag marks a result register that holds no value across the wait.
+pub(crate) const fn encode_suspend(source: u8, in_use: u8, into_temp: bool) -> u32 {
+    let into_temp_bit = if into_temp { SUSPEND_INTO_TEMP } else { 0 };
+    source as u32 | (in_use as u32) << SUSPEND_IN_USE_SHIFT | into_temp_bit
+}
+
+/// The source register byte of a suspend payload.
+/// It is the low byte, so a plain register move reads it without a shift.
+pub(crate) const fn suspend_source(payload: u32) -> u8 {
+    payload as u8
+}
+
+/// How many registers a suspended function keeps, or `None` for all of them.
+/// A zero count is the encoding for keeping the whole register file.
+pub(crate) const fn suspend_in_use(payload: u32) -> Option<u8> {
+    match (payload >> SUSPEND_IN_USE_SHIFT) as u8 {
+        0 => None,
+        count => Some(count),
+    }
+}
+
+/// Whether the result register of a suspend is a temporary that must be cleared.
+/// It cannot hold a value that a handler reads if the wait throws.
+pub(crate) const fn suspend_into_temp(payload: u32) -> bool {
+    payload & SUSPEND_INTO_TEMP != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CompareTest, ElemIndex, JUMP_WHEN_TRUE, WrapOperand};

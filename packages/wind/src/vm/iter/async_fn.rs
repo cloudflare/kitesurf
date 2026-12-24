@@ -11,7 +11,10 @@ use crate::builtins::promise::{
     new_promise, new_resolved_promise, reject_promise, resolve_intrinsic, resolve_promise, wait_for,
 };
 use crate::builtins::with_roots;
-use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_bx, decode_op};
+use crate::compiler::bytecode::{
+    ExtOp, Opcode, PrimKind, decode_a, decode_b, decode_bx, decode_c, decode_op, suspend_in_use,
+    suspend_into_temp, suspend_source,
+};
 use crate::heap::Reaction;
 use crate::vm::call::{
     ERR_MAX_STACK, pop_frame_cleanup, pop_frame_for_unwind, push_generator, push_invoke_frame,
@@ -44,28 +47,50 @@ struct Waiting {
     source: usize,
     dest: u8,
     in_use: usize,
+    into_temp: bool,
 }
 
 fn stack_error() -> JsError {
     JsError::new(ErrorKind::RangeError, ERR_MAX_STACK)
 }
 
-fn waiting_at(vm: &mut Vm, frame: CallFrame) -> Option<Waiting> {
-    let end = frame.pc() as usize;
-    let body = vm.chunk_body(frame.chunk()).ok()?;
-    let &[word, payload] = body.code.get(end.checked_sub(2)?..end)? else {
+const EXT_INSTRUCTION_WORDS: usize = 2;
+
+/// The header and payload of the `ops` instruction that ends just before `pc`, and the number of
+/// registers of the chunk.
+pub(crate) fn suspend_before(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    pc: u32,
+    ops: &[ExtOp],
+) -> Option<(u32, u32, u16)> {
+    let end = pc as usize;
+    let body = vm.chunk_body(chunk).ok()?;
+    let &[header, payload] = body
+        .code
+        .get(end.checked_sub(EXT_INSTRUCTION_WORDS)?..end)?
+    else {
         return None;
     };
-    if decode_op(word) != Opcode::Ext || decode_a(word) != ExtOp::Await as u8 {
-        return None;
-    }
+    let suspends =
+        decode_op(header) == Opcode::Ext && ops.iter().any(|&op| op as u8 == decode_a(header));
+    suspends.then_some((header, payload, body.max_regs))
+}
+
+/// The first register that a suspended function need not keep. Arguments stay, whatever the
+/// instruction says, because a frame may read them through `arguments` or a rest parameter.
+pub(crate) fn first_unkept_register(in_use: usize, argc: u16) -> usize {
+    in_use.max(usize::from(argc) + 1)
+}
+
+fn waiting_at(vm: &mut Vm, frame: CallFrame) -> Option<Waiting> {
+    let (header, payload, max_regs) =
+        suspend_before(vm, frame.chunk(), frame.pc(), &[ExtOp::Await])?;
     Some(Waiting {
-        source: usize::from(payload as u8),
-        dest: decode_bx(word) as u8,
-        in_use: match (payload >> 8) as u8 {
-            0 => usize::from(body.max_regs),
-            count => usize::from(count),
-        },
+        source: usize::from(suspend_source(payload)),
+        dest: decode_bx(header) as u8,
+        in_use: usize::from(suspend_in_use(payload).map_or(max_regs, u16::from)),
+        into_temp: suspend_into_temp(payload),
     })
 }
 
@@ -76,6 +101,24 @@ pub(crate) fn is_async_fn_frame(vm: &Vm) -> bool {
     frame.is_some_and(|frame| frame.has_flag(FRAME_IS_ASYNC))
 }
 
+/// Where `vm.await_suspend` keeps `SUSPEND_INTO_TEMP`, above the bit that marks it as set.
+/// The low bits keep the register layout that `run` decodes.
+const AWAIT_INTO_TEMP_SHIFT: u32 = 25;
+
+/// Packs the suspension state that `run` reads back, including whether the result goes into a
+/// temporary register that must be cleared while the function waits.
+#[inline(always)]
+fn pack_await_suspend(dest_reg: u8, payload: u32) -> u32 {
+    let source_reg = suspend_source(payload);
+    let in_use = suspend_in_use(payload).unwrap_or(0);
+    let into_temp = u32::from(suspend_into_temp(payload)) << AWAIT_INTO_TEMP_SHIFT;
+    (1 << 24)
+        | into_temp
+        | (u32::from(in_use) << 16)
+        | (u32::from(dest_reg) << 8)
+        | u32::from(source_reg)
+}
+
 /// Runs an `await`. Looking at the operand can throw, which a `catch` around the `await` has
 /// to see, so that comes first. The frame then stays where it is, as only `run` can put it away.
 #[inline(never)]
@@ -83,11 +126,11 @@ pub(crate) fn await_in_async_fn(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     base: usize,
-    source_reg: u8,
     dest_reg: u8,
-    in_use: u8,
+    payload: u32,
     instr_pc: u32,
 ) -> ExtOutcome {
+    let source_reg = suspend_source(payload);
     let source = base + usize::from(source_reg);
     let value = vm.regs.get(source).copied().unwrap_or_default();
     let plain = value
@@ -108,8 +151,7 @@ pub(crate) fn await_in_async_fn(
     if let Some(frame) = vm.frames.last_mut() {
         frame.set_pc(instr_pc + 2);
     }
-    vm.await_suspend =
-        (1 << 24) | (u32::from(in_use) << 16) | (u32::from(dest_reg) << 8) | u32::from(source_reg);
+    vm.await_suspend = pack_await_suspend(dest_reg, payload);
     ExtOutcome::Unhandled
 }
 
@@ -135,34 +177,67 @@ fn try_handoff_to_await(vm: &mut Vm, ret_dst: u16, value: Value) -> bool {
     if !plain_value || !crate::builtins::promise::protocol_is_intact(vm) {
         return false;
     }
-    let pc = caller.pc() as usize;
-    let Some(&[word, payload]) = vm
+    let start_pc = caller.pc() as usize;
+    let Some(code) = vm
         .chunks
         .get(caller.chunk())
         .and_then(|chunk| chunk.as_resident())
-        .and_then(|body| body.code.get(pc..pc + 2))
+        .map(|body| body.code.as_ref())
     else {
         return false;
     };
-    let source_reg = payload as u8;
+    let mut pc = start_pc;
+    // `clear_dead_locals` may emit undefined clears between the call and `Await`.
+    // Scan first so no register changes if the instruction after them is not `Await`.
+    while let Some(&word) = code.get(pc) {
+        let op = decode_op(word);
+        let touches_dst = if op == Opcode::LoadPrim && decode_bx(word) == PrimKind::Undefined as u16
+        {
+            u16::from(decode_a(word)) == ret_dst
+        } else if op == Opcode::LoadPrims && decode_c(word) == PrimKind::Undefined as u8 {
+            let first = u16::from(decode_a(word));
+            ret_dst >= first && ret_dst < first + u16::from(decode_b(word))
+        } else {
+            break;
+        };
+        if touches_dst {
+            return false;
+        }
+        pc += 1;
+    }
+    let Some(&[word, payload]) = code.get(pc..pc + 2) else {
+        return false;
+    };
+    let source_reg = suspend_source(payload);
     if decode_op(word) != Opcode::Ext
         || decode_a(word) != ExtOp::Await as u8
         || u16::from(source_reg) != ret_dst
     {
         return false;
     }
-    let dst = caller.reg_base() as usize + usize::from(ret_dst);
-    let Some(slot) = vm.regs.get_mut(dst) else {
+    let caller_base = caller.reg_base() as usize;
+    let dst = caller_base + usize::from(ret_dst);
+    if dst >= vm.regs.len() {
         return false;
-    };
-    *slot = value;
+    }
+    for &clear_word in &code[start_pc..pc] {
+        let first = caller_base + usize::from(decode_a(clear_word));
+        if decode_op(clear_word) == Opcode::LoadPrim {
+            if let Some(slot) = vm.regs.get_mut(first) {
+                *slot = Value::UNDEFINED;
+            }
+        } else {
+            let count = usize::from(decode_b(clear_word));
+            if let Some(slice) = vm.regs.get_mut(first..first + count) {
+                slice.fill(Value::UNDEFINED);
+            }
+        }
+    }
+    vm.regs[dst] = value;
     if let Some(top) = vm.frames.last_mut() {
         top.set_pc(pc as u32 + 2);
     }
-    let dest_reg = decode_bx(word) as u8;
-    let in_use = (payload >> 8) as u8;
-    vm.await_suspend =
-        (1 << 24) | (u32::from(in_use) << 16) | (u32::from(dest_reg) << 8) | u32::from(source_reg);
+    vm.await_suspend = pack_await_suspend(decode_bx(word) as u8, payload);
     true
 }
 
@@ -239,6 +314,7 @@ fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callers: usize, task: Option<T
             source: usize::from(packed as u8),
             dest: (packed >> 8) as u8,
             in_use: usize::from((packed >> 16) as u8),
+            into_temp: (packed >> AWAIT_INTO_TEMP_SHIFT) & 1 != 0,
         })
     } else {
         waiting_at(vm, frame)
@@ -288,6 +364,13 @@ fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) ->
             data.saved.reserve_exact(needed);
         }
         data.saved.extend_from_slice(registers);
+        // The result goes there on return, so what an earlier expression left must not stay.
+        // The saved registers start at the frame base, so no header slot is in front of it.
+        if waiting.into_temp
+            && let Some(slot) = data.saved.get_mut(usize::from(waiting.dest))
+        {
+            *slot = Value::UNDEFINED;
+        }
         let after_cap = data.saved.capacity();
         let delta = (after_cap != before_cap).then_some((
             before_cap * size_of::<Value>(),
@@ -637,6 +720,21 @@ async function bad() { throw "sync-boom"; }
 await bad();
 "#,
                 "ERR:sync-boom",
+            ),
+            (
+                r#"
+async function leaf(v) { return v; }
+async function withDead(x) {
+  const dead = { n: x + 1 };
+  const kept = dead.n;
+  const r = await leaf(kept);
+  let p = leaf(42);
+  p = undefined;
+  return String(r) + "," + String(await p);
+}
+return await withDead(9);
+"#,
+                "10,undefined",
             ),
         ];
         for (body, expected) in cases {

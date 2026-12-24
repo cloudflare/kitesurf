@@ -29,6 +29,7 @@ pub(crate) mod scope;
 mod segment;
 pub(crate) mod spill;
 mod stmt;
+mod suspend_liveness;
 mod swap;
 mod tail_loop;
 mod verify;

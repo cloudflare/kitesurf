@@ -9,7 +9,8 @@ use crate::builtins::array_ops::kind_from_values;
 use crate::builtins::generator::GENERATOR_PROTO_GLOBAL;
 use crate::builtins::symbol::{SYMBOL_ASYNC_ITERATOR, SYMBOL_ITERATOR};
 use crate::compiler::bytecode::{
-    CHECK_ASYNC_ITERATOR, CHECK_ITERATOR, CHECK_STEP_RESULT, ChunkFlags, YIELD_RETURN_PATH,
+    CHECK_ASYNC_ITERATOR, CHECK_ITERATOR, CHECK_STEP_RESULT, ChunkFlags, ExtOp, YIELD_RETURN_PATH,
+    suspend_in_use,
 };
 use crate::error::{ErrorKind, JsError};
 use crate::heap::data::{
@@ -491,6 +492,11 @@ fn suspend_generator(vm: &mut Vm, frame: CallFrame, gen_id: ObjectId, meta: GenM
     let start = (frame.reg_base() as usize).min(vm.regs.len());
     let count = chunk_max_regs(vm, frame.chunk()).max(usize::from(frame.argc()) + 1);
     let end = (start + count).min(vm.regs.len());
+    // Registers above those in use hold leftovers, which must not stay alive while it waits.
+    let suspends = [ExtOp::Yield, ExtOp::YieldStar, ExtOp::Await];
+    let suspend = super::suspend_before(vm, frame.chunk(), meta.pc, &suspends);
+    let in_use = suspend.and_then(|(_, payload, _)| suspend_in_use(payload)).map_or(count, usize::from);
+    let kept = (start + super::first_unkept_register(in_use, frame.argc())).min(end);
     let saved_upvalues = if vm.open_upvals_top > frame.reg_base() {
         crate::vm::upvalue::suspend_upvalues(vm, frame.reg_base())
     } else { Vec::new() };
@@ -503,7 +509,7 @@ fn suspend_generator(vm: &mut Vm, frame: CallFrame, gen_id: ObjectId, meta: GenM
             data.flags = (data.flags & GEN_FLAG_ASYNC) | encode_flags(meta);
             data.argc = frame.argc(); data.pc = meta.pc; data.reg = meta.reg;
             data.closure = Some(frame.closure());
-            data.saved.clear(); data.saved.extend_from_slice(&vm.regs[start..end]);
+            data.saved.clear(); data.saved.extend_from_slice(&vm.regs[start..kept]);
             data.saved.resize(count, Value::UNDEFINED);
             if let Some(extra) = data.extra.as_deref_mut() {
                 extra.yielded = meta.yielded; extra.delegate = meta.delegate;
@@ -515,7 +521,7 @@ fn suspend_generator(vm: &mut Vm, frame: CallFrame, gen_id: ObjectId, meta: GenM
         data.flags = (data.flags & GEN_FLAG_ASYNC) | encode_flags(meta);
         data.argc = frame.argc(); data.pc = meta.pc; data.reg = meta.reg;
         data.closure = Some(frame.closure());
-        data.saved.clear(); data.saved.extend_from_slice(&vm.regs[start..end]);
+        data.saved.clear(); data.saved.extend_from_slice(&vm.regs[start..kept]);
         data.saved.resize(count, Value::UNDEFINED);
         for &(offset, _) in &saved_upvalues {
             if let Some(slot) = data.saved.get_mut(usize::from(offset)) {
@@ -976,7 +982,8 @@ pub(crate) fn generator_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: 
 }
 }
 pub(crate) use async_fn::{
-    await_in_async_fn, call_async_fn, finish_inline_async, is_async_fn_frame, resume_async_fn,
+    await_in_async_fn, call_async_fn, finish_inline_async, first_unkept_register,
+    is_async_fn_frame, resume_async_fn, suspend_before,
 };
 pub(crate) use async_gen::{
     async_generator_next, async_generator_return, async_generator_throw, resume_async_generator,

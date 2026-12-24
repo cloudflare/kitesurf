@@ -76,6 +76,7 @@ impl<'a> Compiler<'a> {
         ctx: &mut Ctx,
     ) -> R {
         let node = self.arena.stmt(stmt);
+        self.clear_locals_dead_in_loop(node.span);
         match &node.kind {
             StmtKind::While { test, body } => {
                 let (test, body) = (*test, *body);

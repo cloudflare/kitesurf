@@ -194,15 +194,16 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn emit_yield_with_cleanup(&mut self, op: ExtOp, dst: u8, src: u8, span: Span) -> R {
+        let payload = self.suspend_payload(dst, src);
         if self.ctx().yield_cleanups.is_empty() {
-            self.emit_ext(op, u16::from(dst), u32::from(src), span);
+            self.emit_ext(op, u16::from(dst), payload, span);
             return Ok(());
         }
 
         // Normal resumption jumps over the return path. An injected return uses
         // the source temporary so a suspended assignment never writes its target.
         let normal = self.new_label();
-        self.emit_ext(op, u16::from(src) | YIELD_RETURN_PATH, u32::from(src), span);
+        self.emit_ext(op, u16::from(src) | YIELD_RETURN_PATH, payload, span);
         self.emit_jmp_label(normal, span);
         self.emit_yield_return(src, span)?;
         self.bind_label(normal);

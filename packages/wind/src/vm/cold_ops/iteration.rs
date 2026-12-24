@@ -7,9 +7,35 @@
 
 use super::super::{ExtOutcome, iter, known_error, sign_extend_24};
 use super::{ExtArgs, await_value, error_outcome, read_reg, set_dest};
-use crate::compiler::bytecode::ExtOp;
+use crate::compiler::bytecode::{ExtOp, suspend_in_use, suspend_into_temp, suspend_source};
 use crate::host::HostHooks;
+use crate::value::Value;
 use crate::vm::Vm;
+
+/// Clears the registers above those that a `yield` keeps. Every way of stopping saves the
+/// registers of the frame, and the leftovers there would stay alive until the generator resumes.
+#[inline(never)]
+pub(super) fn clear_leftovers(vm: &mut Vm, base: usize, dest: u16, payload: u32) {
+    let source = base + usize::from(suspend_source(payload));
+    let dest = base + usize::from(dest as u8);
+    if suspend_into_temp(payload)
+        && dest != source
+        && let Some(slot) = vm.regs.get_mut(dest)
+    {
+        *slot = Value::UNDEFINED;
+    }
+    let Some(frame) = vm.frames.last() else {
+        return;
+    };
+    let Some(in_use) = suspend_in_use(payload) else {
+        return;
+    };
+    let first = base + iter::first_unkept_register(usize::from(in_use), frame.argc());
+    let end = (frame.reg_end() as usize).min(vm.regs.len());
+    if let Some(leftovers) = vm.regs.get_mut(first..end) {
+        leftovers.fill(Value::UNDEFINED);
+    }
+}
 
 #[inline(never)]
 pub(super) fn iterator_op(
@@ -54,17 +80,12 @@ pub(super) fn yield_op(
     base: usize,
 ) -> ExtOutcome {
     if op == ExtOp::Await && iter::is_async_fn_frame(vm) {
-        return iter::await_in_async_fn(
-            vm,
-            host,
-            base,
-            args.b0(),
-            args.reg0(),
-            (args.payload >> 8) as u8,
-            instr_pc,
-        );
+        return iter::await_in_async_fn(vm, host, base, args.reg0(), args.payload, instr_pc);
     }
     let value = read_reg(vm, base, args.b0());
+    if op == ExtOp::YieldStar {
+        clear_leftovers(vm, base, args.arg0, args.payload);
+    }
     let dest = base + usize::from(args.reg0());
     if op == ExtOp::Await && iter::is_async_gen_frame(vm) {
         return iter::handle_await(vm, host, value, dest, args.arg0, instr_pc);

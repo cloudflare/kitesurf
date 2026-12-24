@@ -405,3 +405,350 @@ fn the_shortcuts_take_as_many_turns_as_the_functions_they_replace() {
         assert_eq!(log, log_of(patch, source), "{source}");
     }
 }
+
+const WAITING_CALLS: usize = 64;
+const OBJECTS_PER_CALL: usize = 256;
+
+fn objects_live_while_waiting(define: &str, start: &str) -> usize {
+    let mut engine = Engine::new().expect("engine");
+    let setup = format!(
+        "var gate = new Promise(() => {{}}), seen = 0; \
+         function make(i) {{ return Array.from({{ length: {OBJECTS_PER_CALL} }}, (_, j) => ({{ i, j }})); }} \
+         function use(v) {{ seen += v.length; }} \
+         {define} \
+         for (let i = 0; i < {WAITING_CALLS}; i++) {{ {start} }} 0"
+    );
+    assert_eq!(eval(&mut engine, &setup), "0", "{define}");
+    let realm_vm = &mut engine.realm_mut().vm;
+    realm_vm.collect_garbage(&mut DefaultHost);
+    realm_vm.collect_garbage(&mut DefaultHost).objects_live
+}
+
+#[test]
+fn waiting_functions_let_go_of_values_that_they_no_longer_read() {
+    let cleared_by_hand = objects_live_while_waiting(
+        "async function f(p) { use(p); p = undefined; await gate; }",
+        "f(make(i));",
+    );
+    let released = [
+        (
+            "async function f(p) { use(p); for (let n = 0; n < 2; n++) { await gate; } }",
+            "f(make(i));",
+        ),
+        (
+            "function* g(p) { use(p); while (true) { yield 1; } } var its = [];",
+            "const it = g(make(i)); it.next(); it.next(); its.push(it);",
+        ),
+        ("async function f(p) { use(p); await gate; }", "f(make(i));"),
+        (
+            "async function f(i) { const d = make(i); use(d); await gate; }",
+            "f(i);",
+        ),
+        (
+            "async function f(i) { const d = make(i); const n = d.length; await gate; return n; }",
+            "f(i);",
+        ),
+        (
+            "async function f(p, k) { const n = () => k; use(p); await gate; return n(); }",
+            "f(make(i), i);",
+        ),
+        (
+            "async function run(fn) { return await fn(); }",
+            "const d = make(i); run(() => { use(d); return gate; });",
+        ),
+        (
+            "function* g(p) { use(p); yield 1; } var its = [];",
+            "const it = g(make(i)); it.next(); its.push(it);",
+        ),
+        (
+            "function* g(i) { use(make(i)); yield 1; } var its = [];",
+            "const it = g(i); it.next(); its.push(it);",
+        ),
+    ];
+    for (define, start) in released {
+        let live = objects_live_while_waiting(define, start);
+        assert!(
+            live < cleared_by_hand + OBJECTS_PER_CALL / 2,
+            "{define}: {live} vs {cleared_by_hand}"
+        );
+    }
+}
+
+#[test]
+fn a_for_await_loop_lets_go_of_values_from_before_the_loop() {
+    let cleared_by_hand = objects_live_while_waiting(
+        "async function f(p) { use(p); p = undefined; for await (const v of [gate]) { use([v]); } }",
+        "f(make(i));",
+    );
+    let live = objects_live_while_waiting(
+        "async function f(p) { use(p); for await (const v of [gate]) { use([v]); } }",
+        "f(make(i));",
+    );
+    assert_eq!(live, cleared_by_hand);
+}
+
+#[test]
+fn waiting_functions_keep_values_that_they_read_later() {
+    let cleared_by_hand = objects_live_while_waiting(
+        "async function f(p) { use(p); p = undefined; await gate; }",
+        "f(make(i));",
+    );
+    let retained = [
+        (
+            "async function f(p) { for (let n = 0; n < 2; n++) { await gate; } use(p); }",
+            "f(make(i));",
+        ),
+        (
+            "async function f(p) { use(p); await gate; use(p); }",
+            "f(make(i));",
+        ),
+        (
+            "async function f(p) { const n = () => p.length; use(p); await gate; }",
+            "f(make(i));",
+        ),
+        (
+            "async function run(fn) { await fn(); return fn(); }",
+            "const d = make(i); run(() => { use(d); return gate; });",
+        ),
+        (
+            "function* g(p) { use(p); yield 1; } var its = [];",
+            "const it = g(make(i)); its.push(it);",
+        ),
+        (
+            "let n = 0; async function f(p) { for (let i = 0; i < 2; i++) { n += p.length; await gate; } }",
+            "f(make(i));",
+        ),
+    ];
+    for (define, start) in retained {
+        let live = objects_live_while_waiting(define, start);
+        let kept = WAITING_CALLS * OBJECTS_PER_CALL;
+        assert!(live >= cleared_by_hand + kept, "{define}: {live}");
+    }
+}
+
+#[test]
+fn clearing_locals_before_await_keeps_every_value_that_is_read_later() {
+    check(&[
+        ("let x = a; x += await later(5); return x", "6"),
+        ("let x = a; x = (await later(5)) + x; return x", "6"),
+        ("let x = b; x ||= await later(9); return x", "2"),
+        (
+            "const o = { v: a }; const v = await later(o.v + 1); return v",
+            "2",
+        ),
+        (
+            "let s = 0; for (let i = 0; i < 3; i++) { const x = i; await later(0); s += x } return s",
+            "3",
+        ),
+        (
+            "let x = a; let n = 0; while (n < 3) { n += x; await later(0) } return n",
+            "3",
+        ),
+        (
+            "let x = a; do { await later(0) } while (x-- > 0); return x",
+            "-1",
+        ),
+        (
+            "let x = a; out: for (const y of [1, 2]) { for (const z of [3]) { if (y === 1) { x += z; continue out } await later(0) } } return x",
+            "4",
+        ),
+        (
+            "let x = a; try { await bad('e') } catch (e) { return e + x } ",
+            "e1",
+        ),
+        (
+            "let x = a; try { x = await bad('e') } catch (e) { return e + x } ",
+            "e1",
+        ),
+        (
+            "let x = { v: a }; try { x = await bad('e') } catch (e) { return e + x.v } ",
+            "e1",
+        ),
+        (
+            "const o = { v: a }; try { o.v = await bad('e') } catch (e) { return e + o.v } ",
+            "e1",
+        ),
+        (
+            "let x = a; try { await later(0) } finally { x += 1 } return x",
+            "2",
+        ),
+        (
+            "let x = a; try { await later(0); return 'r' } finally { b = x }",
+            "r",
+        ),
+        ("const [p, q = await later(a + 4)] = [a]; return p + q", "6"),
+        (
+            "let x = a; switch (await later(1)) { case 1: x += 2; break } return x",
+            "3",
+        ),
+        (
+            "let x = a; switch (x) { case 1: await later(0); default: x += 4 } return x",
+            "5",
+        ),
+        (
+            "const x = a; const y = await later(b); return [y, typeof x].join()",
+            "2,number",
+        ),
+        (
+            "for (const x of [a, b]) { await later(x) } return log.join()",
+            "1,2",
+        ),
+        (
+            "let x = a; if (b > 1) { await later(0) } else { x = 9 } return x",
+            "1",
+        ),
+        ("let x = a; x = await later(4); return x", "4"),
+        (
+            "let r = []; for (const x of [a, b]) { r.push(x); await later(0) } return r.join()",
+            "1,2",
+        ),
+        ("return await later(a) + a", "2"),
+        ("return [await later(a), await later(a + b)].join()", "1,3"),
+        ("return await later(a + await later(b))", "3"),
+        (
+            "const f = x => later(x); return await f(a) + await f(b)",
+            "3",
+        ),
+        ("let x = a; return (await later(x)) + (x = 5) + x", "11"),
+        ("const g = () => a; await later(0); return g()", "1"),
+        (
+            "let x = a; const set = v => { x = v }; set(4); await later(0); return x",
+            "4",
+        ),
+        (
+            "const o = { a }; return await later(o.a) + (await later(o)).a",
+            "2",
+        ),
+        (
+            "class C { x = a } const c = C; await later(0); return new c().x",
+            "1",
+        ),
+        (
+            "const p = a; class C { m() { return p } } await later(0); return new C().m()",
+            "1",
+        ),
+        (
+            "{ const d = a; await later(d) } { const d = b; await later(0); return d }",
+            "2",
+        ),
+        ("const d = a; { const d = 5; await later(d) } return d", "1"),
+        (
+            "let x = a; label: { if (x) break label; x = 9 } await later(0); return x",
+            "1",
+        ),
+        (
+            "switch (0) { default: return a; case await later(1): return 0 }",
+            "1",
+        ),
+        (
+            "switch (b) { case await later(2): return a; default: return 0 }",
+            "1",
+        ),
+        ("const [x = a] = await later([]); return x", "1"),
+        (
+            "const { [String(b)]: y = a } = await later({}); return y",
+            "1",
+        ),
+        (
+            "let s = 0; for (const [x = a] of [[], []]) { s += x; await later(0) } return s",
+            "2",
+        ),
+        (
+            "let s = 0; for (const { v = b } of [{}, {}]) { await later(0); s += v } return s",
+            "4",
+        ),
+        (
+            "let s = 0, x; for ([x = a] of [[], []]) { s += x; await later(0) } return s",
+            "2",
+        ),
+        (
+            "let s = ''; for (const k in { p: 1, q: 2 }) { await later(0); s += k + a } return s",
+            "p1q1",
+        ),
+        (
+            "const d = a; let s = 0; for (const v of [1, 2]) { s += v; await later(0) } return s + d",
+            "4",
+        ),
+        (
+            "let s = 0; for await (const v of [later(a), later(b)]) { s += v } return s + a",
+            "4",
+        ),
+        (
+            "const d = { v: a }; let n = 0; while (n < 2) { n += await later(1) } return n + d.v",
+            "3",
+        ),
+        ("await later(0); return arguments[0] + arguments[1]", "3"),
+        (
+            "const v = a + 10; await later(0); return eval('v + b')",
+            "13",
+        ),
+        (
+            "const v = a + 10; const f = () => eval('v'); await later(0); return f()",
+            "11",
+        ),
+    ]);
+}
+
+#[test]
+fn clearing_locals_before_yield_keeps_every_value_that_is_read_later() {
+    let generator = |source: &str| {
+        let mut engine = Engine::new().expect("engine");
+        eval(&mut engine, source)
+    };
+    assert_eq!(
+        generator("function* g(p) { const q = p + 1; yield q; yield p } [...g(1)].join()"),
+        "2,1"
+    );
+    assert_eq!(
+        generator(
+            "function* g(p) { try { yield 1 } finally { log = p } } var log; const it = g(7); it.next(); it.return(); log"
+        ),
+        "7"
+    );
+    assert_eq!(
+        generator(
+            "function* g(p) { let s = 0; for (let i = 0; i < p; i++) { s += i; yield s } } [...g(4)].join()"
+        ),
+        "0,1,3,6"
+    );
+    assert_eq!(
+        generator("function* g(p) { yield p.length; p = 0; yield p } [...g([1, 2])].join()"),
+        "2,0"
+    );
+    assert_eq!(
+        generator("function* g(p) { yield 1; yield arguments[0] } [...g(7)].join()"),
+        "1,7"
+    );
+    assert_eq!(
+        generator("function* g(p) { const v = p + 1; yield 1; yield eval('v') } [...g(7)].join()"),
+        "1,8"
+    );
+    assert_eq!(
+        generator(
+            "var closed = 0; const it = { [Symbol.iterator]() { let n = 10; return { next() { return { value: n++, done: false }; }, return() { closed++; return { done: true }; } }; } }; function* g() { for (const v of it) yield v; } const gen = g(); const a = gen.next().value; const b = gen.next().value; gen.return(); [a, b, closed].join()"
+        ),
+        "10,11,1"
+    );
+    assert_eq!(
+        generator(
+            "function* inner(x) { yield x; yield x + 1; } function* mid(p) { const tag = p * 10; yield* inner(p); yield tag; } function* outer(q) { const keep = q + 100; yield* mid(q); yield keep; } [...outer(2)].join()"
+        ),
+        "2,3,20,102"
+    );
+}
+
+#[test]
+fn a_skipped_nested_function_keeps_the_local_it_reads_after_await() {
+    let mut engine = Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation_forced();
+    let filler = "s += 1; ".repeat(64);
+    let source = format!(
+        "var out = 'waiting'; const gate = Promise.resolve(7); \
+         async function outer(p) {{ const keep = {{ v: p + 1 }}; \
+           function inner() {{ let s = 0; {filler} return keep.v + s; }} \
+           await gate; return inner(); }} \
+         outer(41).then(v => {{ out = String(v); }}); 0"
+    );
+    assert_eq!(eval(&mut engine, &source), "0");
+    assert_eq!(eval(&mut engine, "out"), "106");
+}

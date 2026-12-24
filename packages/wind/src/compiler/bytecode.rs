@@ -37,7 +37,12 @@ pub use cache::{IcKind, InlineCache, PicEntry, PicTable};
 pub(crate) use entry::{Entry, NO_RECEIVER, RETURN_ITER_RESULT, RETURN_UNDEFINED};
 mod operands;
 pub use operands::CompareTest;
-pub(crate) use operands::{ElemIndex, JUMP_WHEN_TRUE, WrapOperand};
+pub(crate) use operands::{
+    ElemIndex, JUMP_WHEN_TRUE, WrapOperand, encode_suspend, suspend_in_use, suspend_into_temp,
+    suspend_source,
+};
+#[allow(unused_imports)]
+pub(crate) use operands::SUSPEND_INTO_TEMP;
 
 /// The 39 hot opcodes plus `Ext` (40 arms total) for the `run_u32` `br_table`.
 #[repr(u8)]

@@ -73,19 +73,25 @@ impl Fact {
 pub(crate) struct LocalFacts {
     owner: Option<FnId>,
     pub(super) open_handlers: u32,
+    /// The function being compiled, for analyses that need its syntax tree again.
+    /// It is set even when integer facts are off, since liveness still needs it.
+    pub(super) function: Option<FnId>,
+    /// Computed at the first `await`; `Some(None)` when the analysis gave up.
+    /// Caching it keeps repeated waits in one function from rescanning its body.
+    pub(super) suspend: Option<Option<Rc<crate::compiler::suspend_liveness::SuspendLiveness>>>,
 }
 
 impl Compiler<'_> {
     /// Notes whether only the statements of function `id` can reach its locals. `shared` is true
     /// when an `arguments` object is connected to the parameters.
     pub(crate) fn note_private_locals(&mut self, id: FnId, shared: bool) {
+        self.ctx_mut().locals.function = Some(id);
         if !tuning::INTEGER_FACTS {
             return;
         }
         let arena = self.arena;
         let func = &arena.functions[id.0 as usize];
-        let inside =
-            |span: crate::error::Span| func.span.start <= span.start && span.end <= func.span.end;
+        let inside = |span: crate::error::Span| func.span.contains(span);
         // The parser finishes inner functions and classes first, so the arena has them in front,
         // ordered by where they end.
         let last =

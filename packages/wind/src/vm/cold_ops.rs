@@ -27,7 +27,7 @@ mod define;
 mod globals;
 mod iteration;
 pub(super) use globals::{read_global, write_global};
-use iteration::{iterator_op, yield_op};
+use iteration::{clear_leftovers, iterator_op, yield_op};
 mod helpers;
 pub(crate) use helpers::exec_ext;
 pub(super) use helpers::{await_value, holder_array_values, set_proto, template_object};
@@ -175,6 +175,7 @@ fn step_ext(
     // Loops and generators run these once per value, and often do less than what follows. All
     // they call keeps its own values alive.
     if op_byte == ExtOp::Yield as u8 {
+        clear_leftovers(vm, base, args.arg0, payload);
         let source = base + usize::from(args.b0());
         if let Some(outcome) = iter::yield_plain(vm, source, args.arg0, instr_pc) {
             return outcome;
@@ -184,15 +185,7 @@ fn step_ext(
     }
     if op_byte == ExtOp::Await as u8 && iter::is_async_fn_frame(vm) {
         super::call::store_pc(vm, *pc);
-        return iter::await_in_async_fn(
-            vm,
-            host,
-            base,
-            args.b0(),
-            args.reg0(),
-            args.b1(),
-            instr_pc,
-        );
+        return iter::await_in_async_fn(vm, host, base, args.reg0(), payload, instr_pc);
     }
     super::call::store_pc(vm, *pc);
     if op_byte == ExtOp::IterStep as u8 {

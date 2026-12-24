@@ -421,17 +421,24 @@ impl<'a> Compiler<'a> {
         self.emit(payload, span);
     }
 
-    /// Emits an `await` of the temporary `src`, which it may overwrite. The number of registers
-    /// in use tells a function what to keep while it waits, and zero stands for all of them.
+    /// Emits an `await` of the temporary `src`, which it may overwrite.
+    /// The payload tells a waiting function how many registers to keep and clears its result.
     pub(crate) fn emit_await_op(&mut self, dst: u8, src: u8, span: Span) {
+        let payload = self.suspend_payload(dst, src);
+        self.emit_ext(ExtOp::Await, u16::from(dst), payload, span);
+    }
+
+    /// The payload of an `await` or `yield` of `src` into `dst`. A temporary `dst` holds nothing
+    /// that a handler could read if the wait throws, so the function need not keep it.
+    pub(crate) fn suspend_payload(&self, dst: u8, src: u8) -> u32 {
         let ctx = self.ctx();
         // A hidden local that was taken while temporaries were live makes the sum reach too
         // far, but no register above the highest one so far can have a value.
         let count = (ctx.locals_next + ctx.temp_live).min(ctx.max_regs);
         let has_wide = ctx.wide_locals_next > WIDE_SLOT_BASE;
         let in_use = u8::try_from(count).ok().filter(|_| !has_wide);
-        let payload = u32::from(src) | (u32::from(in_use.unwrap_or(0)) << 8);
-        self.emit_ext(ExtOp::Await, u16::from(dst), payload, span);
+        let into_temp = u16::from(dst) >= ctx.locals_next && u16::from(dst) < WIDE_SLOT_BASE;
+        encode_suspend(src, in_use.unwrap_or(0), into_temp)
     }
 
     pub(crate) fn add_fixup(&mut self, pc: usize, label: usize, kind: FixupKind) {

@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
-    ChunkBody, ChunkStorage, Opcode, SpanTable, SwappedChunk, decode_op, encode_abx, encode_sjx,
+    ChunkBody, ChunkStorage, ExtOp, Opcode, SpanTable, SwappedChunk, decode_op, encode_abx,
+    encode_sjx, encode_suspend,
 };
 use crate::compiler::{crc32, deserialize_chunk, restore_chunk, serialize_chunk, verify_chunk};
 use crate::error::{ErrorKind, JsError};
@@ -519,4 +520,22 @@ fn evicting_every_chunk_after_each_statement_keeps_the_result() {
     assert!(evicted > 0, "no chunk was evicted");
     assert_eq!(evicting, plain);
     assert!(plain.ends_with("42|12|0,1,2,18|5"), "{plain}");
+}
+
+#[test]
+fn verify_rejects_a_suspend_that_keeps_more_registers_than_the_chunk_has() {
+    for op in [ExtOp::Await, ExtOp::Yield, ExtOp::YieldStar] {
+        let suspend = |in_use| ChunkBody {
+            max_regs: 2,
+            code: vec![
+                encode_abx(Opcode::Ext, op as u8, 0),
+                encode_suspend(1, in_use, true),
+                encode_abx(Opcode::Return, 0, 0),
+            ]
+            .into(),
+            ..ChunkBody::default()
+        };
+        verify_chunk(&suspend(2)).expect("in use within the chunk");
+        assert!(verify_chunk(&suspend(3)).is_err(), "{op:?}");
+    }
 }
