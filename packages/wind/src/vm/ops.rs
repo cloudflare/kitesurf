@@ -12,6 +12,7 @@ use crate::builtins::{bigint_ops, number_ops};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_CALLABLE, Heap, ObjectKind};
 use crate::host::HostHooks;
+use crate::string::Text;
 use crate::value::{ChunkId, ObjectId, StringId, Value};
 
 use super::{OpResult, Vm, exception, property};
@@ -446,30 +447,70 @@ pub(crate) fn less_than(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) 
 }
 
 fn compare_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, inclusive: bool) -> Cmp {
+    if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
+        return compare_strings(vm, a, b, inclusive);
+    }
+    if Value::both_i32(left, right) {
+        let a = left.as_i32_unchecked();
+        let b = right.as_i32_unchecked();
+        return Ok(Some(if inclusive { a <= b } else { a < b }));
+    }
+    if Value::both_number(left, right) {
+        let a = left.as_number_unchecked();
+        let b = right.as_number_unchecked();
+        if a.is_nan() || b.is_nan() {
+            return Ok(None);
+        }
+        return Ok(Some(if inclusive { a <= b } else { a < b }));
+    }
+    compare_order_slow(vm, host, left, right, inclusive)
+}
+
+/// Orders two primitive strings by UTF-16 code units, comparing flat Latin-1 text in place.
+#[inline]
+fn compare_strings(vm: &mut Vm, left: StringId, right: StringId, inclusive: bool) -> Cmp {
+    let order = if left == right {
+        Ordering::Equal
+    } else {
+        if vm.fuel != u64::MAX {
+            let work = string_compare_work(vm.heap.strings.len(left), vm.heap.strings.len(right));
+            if work > 0 {
+                vm.charge_work(work)?;
+            }
+        }
+        let strings = &vm.heap.strings;
+        match (strings.text(left), strings.text(right)) {
+            (Some(Text::Latin1(a)), Some(Text::Latin1(b))) => a.cmp(b),
+            _ => strings.compare(left, right),
+        }
+    };
+    Ok(Some(if inclusive {
+        order.is_le()
+    } else {
+        order.is_lt()
+    }))
+}
+
+/// Handles ToPrimitive, BigInt and mixed-type ordering after the hot string and number pairs.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn compare_order_slow(
+    vm: &mut Vm,
+    host: Host<'_>,
+    left: Value,
+    right: Value,
+    inclusive: bool,
+) -> Cmp {
     let (left, right) = to_primitives(vm, host, left, right, PrimitiveHint::Number, false)?;
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        let order = if a == b {
-            Ordering::Equal
-        } else {
-            let len = vm.heap.strings.len(a);
-            let rlen = vm.heap.strings.len(b);
-            vm.charge_work(string_compare_work(len, rlen))?;
-            vm.heap.strings.compare(a, b)
-        };
-        return Ok(Some(if inclusive {
-            order.is_le()
-        } else {
-            order.is_lt()
-        }));
+        return compare_strings(vm, a, b, inclusive);
     }
     if left.is_symbol() || right.is_symbol() {
         return Err(type_error("cannot compare a Symbol value"));
     }
     if left.is_bigint() || right.is_bigint() {
-        let Some(order) = bigint_order(vm, host, left, right)? else {
-            return Ok(None);
-        };
-        return Ok(Some(order.is_lt() || (inclusive && order.is_eq())));
+        return compare_bigints(vm, host, left, right, inclusive);
     }
     let a = to_number(vm, host, left)?;
     let b = to_number(vm, host, right)?;
@@ -477,6 +518,17 @@ fn compare_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, inclusi
         return Ok(None);
     }
     Ok(Some(if inclusive { a <= b } else { a < b }))
+}
+
+/// Compares a BigInt with any primitive by exact value, kept out of the ordering hot path.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn compare_bigints(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, inclusive: bool) -> Cmp {
+    let Some(order) = bigint_order(vm, host, left, right)? else {
+        return Ok(None);
+    };
+    Ok(Some(order.is_lt() || (inclusive && order.is_eq())))
 }
 
 /// Compares two values for `left <= right`; returns `None` for unordered NaN.

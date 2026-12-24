@@ -267,13 +267,26 @@ pub(crate) fn place(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot>
     let subject = subject(shape.0, atom);
     let index = index_of(shape.0, atom) & !1;
     if let Some(places) = vm.proto_cache.places.as_deref() {
-        for way in [index, index ^ 1] {
-            let known = places[way];
+        for known in &places[index..index + 2] {
             if known.subject == subject {
                 return known.slot;
             }
         }
     }
+    place_slow(vm, shape, atom, subject, index)
+}
+
+/// Out of line so `place` keeps a small frame on hits; misses search the shape and fill a way.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn place_slow(
+    vm: &mut Vm,
+    shape: ShapeId,
+    atom: Atom,
+    subject: u64,
+    index: usize,
+) -> Option<PropSlot> {
     let slot = vm.heap.shapes.lookup(shape, atom);
     let places = table::<Place, ENTRIES>(&mut vm.proto_cache.places, Place::EMPTY);
     places[index ^ 1] = places[index];
@@ -342,25 +355,18 @@ fn epoch(vm: &Vm, start: ObjectId, above: bool) -> u32 {
 }
 
 #[inline(always)]
-fn probe_entry<T: Copy, const N: usize>(
+fn probe_entry<'a, T: Copy, const N: usize>(
     vm: &Vm,
-    entries: &Option<Box<[Entry<T>]>>,
+    entries: &'a Option<Box<[Entry<T>]>>,
     start: ObjectId,
     atom: Atom,
-) -> Option<Entry<T>> {
+) -> Option<&'a Entry<T>> {
     let entries = entries.as_deref()?;
     let subject = subject(start.raw(), atom);
     let index = (index_of(start.raw(), atom) & (N - 1)) & !1;
-    for way in [index, index ^ 1] {
-        let Entry { key, value } = &entries[way];
-        if key.subject == subject && key.epoch == epoch(vm, start, key.above) {
-            return Some(Entry {
-                key: *key,
-                value: *value,
-            });
-        }
-    }
-    None
+    entries[index..index + 2].iter().find(|known| {
+        known.key.subject == subject && known.key.epoch == epoch(vm, start, known.key.above)
+    })
 }
 
 #[inline(always)]
@@ -519,9 +525,12 @@ fn probe_or_search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
     }
 }
 
+/// The value probe above already missed, so this starts at the accessor table.
+#[cold]
 #[inline(never)]
+#[optimize(size)]
 fn search_value(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
-    match search(vm, start, atom) {
+    match search_after_value_miss(vm, start, atom) {
         Some(Found::Data(value)) => value,
         _ => Value::EMPTY,
     }
@@ -532,6 +541,13 @@ fn search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Found> {
     if let Some(value) = probe::<Value, ENTRIES>(vm, &vm.proto_cache.entries, start, atom) {
         return Some(Found::Data(value));
     }
+    search_after_value_miss(vm, start, atom)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn search_after_value_miss(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Found> {
     if let Some(accessor) = probe::<Accessor, ACCESSORS>(vm, &vm.proto_cache.accessors, start, atom)
     {
         return Some(Found::Accessor(accessor));
@@ -561,6 +577,9 @@ fn search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Found> {
 
 /// Only an unchanging answer can be stored, so the walk gives up at anything that computes its
 /// properties. Global bindings also live outside the global object.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
 fn resolve(vm: &Vm, start: ObjectId, atom: Atom) -> Option<(Option<ObjectId>, Found)> {
     if answered_by_kind(vm, atom) {
         return None;

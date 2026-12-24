@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 use crate::builtins::bigint_ops;
 use crate::builtins::describe::value_text;
-use crate::compiler::bytecode::{DEFINE_FUNCTION_NAME, ExtOp, KnownError};
+use crate::compiler::bytecode::{DEFINE_FUNCTION_NAME, ExtOp, KnownError, SPREAD_REST_MODE};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_IS_PROTO, ObjectKind, PromiseState};
 use crate::host::HostHooks;
@@ -110,20 +110,20 @@ fn from_op_result(result: OpResult) -> ExtOutcome {
 pub(super) fn write_reg(vm: &mut Vm, base: usize, index: u8, value: Value) {
     set_dest(vm, base + usize::from(index), value);
 }
-#[optimize(size)]
+#[inline]
 pub(super) fn set_dest(vm: &mut Vm, dest: usize, value: Value) {
     if let Some(slot) = vm.regs.get_mut(dest) {
         *slot = value;
     }
 }
-#[optimize(size)]
+#[inline]
 pub(super) fn read_reg(vm: &Vm, base: usize, index: u8) -> Value {
     vm.regs
         .get(base + usize::from(index))
         .copied()
         .unwrap_or(Value::UNDEFINED)
 }
-#[optimize(size)]
+#[inline]
 fn put(vm: &mut Vm, base: usize, reg: u8, value: Value) -> ExtOutcome {
     set_dest(vm, base + usize::from(reg), value);
     ExtOutcome::Continue
@@ -747,12 +747,16 @@ fn run_iter(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctx: Ctx, pc: &mut u32) -
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn run_args(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctx: Ctx, _pc: &mut u32) -> Step {
     let (op, args, instr_pc, base, reg) = (ctx.op, ctx.args, ctx.instr_pc, ctx.base, ctx.reg);
     match op {
-        ExtOp::CallSpread => call_spread::call_spread(vm, host, base, args, false, instr_pc),
-        ExtOp::ConstructSpread => call_spread::call_spread(vm, host, base, args, true, instr_pc),
+        ExtOp::CallSpread | ExtOp::ConstructSpread => {
+            let construct = op == ExtOp::ConstructSpread;
+            if let Some(outcome) = spread_call_fast(vm, host, base, args, construct, instr_pc) {
+                return Ok(outcome);
+            }
+            call_spread::call_spread(vm, host, base, args, construct, instr_pc)
+        }
         ExtOp::NewArray | ExtOp::NewArrayWithSpread => {
             let count = (args.payload >> 8) as u8;
             let value = if op == ExtOp::NewArrayWithSpread {
@@ -776,14 +780,11 @@ fn run_args(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctx: Ctx, _pc: &mut u32) 
             Ok(ExtOutcome::Continue)
         }
         ExtOp::GetArgumentsLength => {
-            let result =
-                super::arguments::get_length(vm, host, base, args.arg0, args.payload, instr_pc);
+            let result = arguments_length(vm, host, base, args, instr_pc);
             Ok(apply_result(vm, result, base, reg))
         }
         ExtOp::GetArgument => {
-            let list_reg = (args.arg0 >> 8) as u8;
-            let result =
-                super::arguments::get_element(vm, host, base, list_reg, args.payload, instr_pc);
+            let result = argument_element(vm, host, base, args, instr_pc);
             Ok(apply_result(vm, result, base, reg))
         }
         ExtOp::DynamicImport => dynamic_import_op(vm, host, ctx),
@@ -820,6 +821,219 @@ fn run_args(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctx: Ctx, _pc: &mut u32) 
     }
 }
 
+/// Reads `arguments.length` or a kept rest parameter's length from the frame registers.
+#[inline]
+fn arguments_length(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+    instr_pc: u32,
+) -> OpResult {
+    let Some(frame) = vm.frames.last().copied() else {
+        return OpResult::Unhandled;
+    };
+    let list_reg = (args.arg0 >> 8) as u8;
+    if list_reg != 0 {
+        let list = vm
+            .regs
+            .get(base + usize::from(list_reg))
+            .copied()
+            .unwrap_or_default();
+        if !list.is_undefined() {
+            return arguments_length_slow(vm, host, base, args, instr_pc);
+        }
+    }
+    let len = usize::from(frame.argc).saturating_sub(args.payload as usize) as i32;
+    OpResult::Value(Value::from_i32(len))
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn arguments_length_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+    instr_pc: u32,
+) -> OpResult {
+    super::arguments::get_length(vm, host, base, args.arg0, args.payload, instr_pc)
+}
+
+/// Reads an in-bounds arguments or rest index from the frame registers.
+#[inline]
+fn argument_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+    instr_pc: u32,
+) -> OpResult {
+    let Some(frame) = vm.frames.last().copied() else {
+        return OpResult::Unhandled;
+    };
+    let list_reg = (args.arg0 >> 8) as u8;
+    let list = vm
+        .regs
+        .get(base + usize::from(list_reg))
+        .copied()
+        .unwrap_or_default();
+    if list.is_undefined() {
+        let key = if args.payload & super::arguments::ARG_INDEX_IMM != 0 {
+            Value::from_i32((args.payload & 0xFFFF) as i32)
+        } else {
+            vm.regs
+                .get(base + usize::from(args.payload as u8))
+                .copied()
+                .unwrap_or_default()
+        };
+        let leading = if args.payload & super::arguments::ARG_REST != 0 {
+            ((args.payload >> 23) & 0xFF) as usize
+        } else {
+            0
+        };
+        if let Some(index) = key.as_i32()
+            && index >= 0
+            && (index as usize) < usize::from(frame.argc).saturating_sub(leading)
+        {
+            let value = vm
+                .regs
+                .get(base + 1 + leading + index as usize)
+                .copied()
+                .unwrap_or(Value::UNDEFINED);
+            return OpResult::Value(value);
+        }
+    }
+    argument_element_slow(vm, host, base, list_reg, args.payload, instr_pc)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn argument_element_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    list_reg: u8,
+    payload: u32,
+    instr_pc: u32,
+) -> OpResult {
+    super::arguments::get_element(vm, host, base, list_reg, payload, instr_pc)
+}
+
+/// Spread calls that can place their arguments straight into the caller's register window.
+#[inline]
+fn spread_call_fast(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+    construct: bool,
+    instr_pc: u32,
+) -> Option<ExtOutcome> {
+    match args.b2() {
+        1 => holder_call(vm, host, base, args, construct, instr_pc),
+        SPREAD_REST_MODE => rest_call(vm, host, base, args, construct, instr_pc),
+        _ => None,
+    }
+}
+
+#[inline]
+fn holder_call(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+    construct: bool,
+    instr_pc: u32,
+) -> Option<ExtOutcome> {
+    let holder = read_reg(vm, base, args.b0());
+    let object = holder.as_object();
+    let len = object.map_or(0, |id| crate::builtins::array_len(vm, id) as usize);
+    let first = usize::from(args.reg0()) + if construct { 1 } else { 2 };
+    let end = first + len;
+    if end > usize::from(u8::MAX) {
+        return None;
+    }
+    vm.claim_registers(base + end);
+    if let Some(id) = object {
+        for index in 0..len {
+            vm.regs[base + first + index] = crate::builtins::array_get(vm, id, index as u32);
+        }
+    }
+    Some(spread_call_ic(
+        vm, host, args, len as u8, construct, instr_pc,
+    ))
+}
+
+#[inline]
+fn rest_call(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+    construct: bool,
+    instr_pc: u32,
+) -> Option<ExtOutcome> {
+    let frame = *vm.frames.last()?;
+    let rest_obj = read_reg(vm, base, (args.arg0 >> 8) as u8);
+    if !rest_obj.is_undefined() || !iter::arrays_are_intact(vm) {
+        return None;
+    }
+    let leading = usize::from(args.b3());
+    let rest_count = usize::from(frame.argc).saturating_sub(leading);
+    let prefix = usize::from(args.b1());
+    let first = usize::from(args.b0());
+    let total = prefix + rest_count;
+    let end = first + total;
+    if end > usize::from(u8::MAX) {
+        return None;
+    }
+    vm.claim_registers(base + end);
+    let src = base + 1 + leading;
+    let dst = base + first + prefix;
+    match rest_count {
+        0 => {}
+        1 => vm.regs[dst] = vm.regs[src],
+        2 => {
+            let a0 = vm.regs[src];
+            let a1 = vm.regs[src + 1];
+            vm.regs[dst] = a0;
+            vm.regs[dst + 1] = a1;
+        }
+        _ => vm.regs.copy_within(src..src + rest_count, dst),
+    }
+    Some(spread_call_ic(
+        vm,
+        host,
+        args,
+        total as u8,
+        construct,
+        instr_pc,
+    ))
+}
+
+#[inline]
+fn spread_call_ic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: ExtArgs,
+    argc: u8,
+    construct: bool,
+    instr_pc: u32,
+) -> ExtOutcome {
+    let callee = args.reg0();
+    let resume_pc = instr_pc + 2;
+    let ran = if construct {
+        super::call::construct_ic(vm, host, callee, argc, instr_pc, resume_pc)
+    } else {
+        super::call::call_ic(vm, host, callee, argc, instr_pc, resume_pc)
+    };
+    ran.into()
+}
+
+#[cold]
 #[inline(never)]
 #[optimize(size)]
 fn dynamic_import_op(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctx: Ctx) -> Step {
@@ -835,30 +1049,35 @@ fn dynamic_import_op(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctx: Ctx) -> Ste
     Ok(put(vm, base, reg, Value::from_object(object)))
 }
 
-#[inline(never)]
-#[optimize(size)]
+#[inline]
 fn rest_params_op(vm: &mut Vm, base: usize, args: ExtArgs, reg: u8) -> Step {
     let Some(frame) = vm.frames.last().copied() else {
         return unhandled();
     };
-    let argc = usize::from(frame.argc);
     let value = if args.payload & (1 << 31) != 0 {
-        let leading = (args.payload & 0xFF) as usize;
-        let arguments = read_reg(vm, base, (args.payload >> 8) as u8);
-        let mut values = Vec::new();
-        if let Some(arguments_id) = arguments.as_object() {
-            values.extend(
-                (leading..argc)
-                    .map(|index| crate::builtins::array_get(vm, arguments_id, index as u32)),
-            );
-        }
-        iter::array_from_values(vm, &values)
+        rest_from_arguments(vm, base, frame.argc, args)
     } else {
-        let end = base + 1 + argc;
+        let end = base + 1 + usize::from(frame.argc);
         let start = base + 1 + args.payload as usize;
         iter::array_from_registers(vm, start.min(end)..end)
     };
     Ok(put(vm, base, reg, value))
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn rest_from_arguments(vm: &mut Vm, base: usize, argc: u16, args: ExtArgs) -> Value {
+    let argc = usize::from(argc);
+    let leading = (args.payload & 0xFF) as usize;
+    let arguments = read_reg(vm, base, (args.payload >> 8) as u8);
+    let mut values = Vec::new();
+    if let Some(arguments_id) = arguments.as_object() {
+        values.extend(
+            (leading..argc).map(|index| crate::builtins::array_get(vm, arguments_id, index as u32)),
+        );
+    }
+    iter::array_from_values(vm, &values)
 }
 
 #[inline(never)]
@@ -902,7 +1121,7 @@ fn delete_result(
     put_bool(vm, base, reg, deleted)
 }
 
-#[optimize(size)]
+#[inline]
 fn apply_result(vm: &mut Vm, result: OpResult, base: usize, dest: u8) -> ExtOutcome {
     match result {
         OpResult::Value(value) => {

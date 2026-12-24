@@ -33,6 +33,9 @@ pub(crate) fn collect_window_values(vm: &Vm, base: usize, start: u8, count: u8) 
 
 const DENSE_SPREAD_CHUNK: u64 = 1024;
 
+#[cold]
+#[inline(never)]
+#[optimize(size)]
 fn range_error() -> JsError {
     JsError::new(ErrorKind::RangeError, "Invalid array length")
 }
@@ -65,6 +68,9 @@ fn push_rooted(vm: &mut Vm, out: &mut Vec<Value>, value: Value) {
     out.push(value);
 }
 
+#[cold]
+#[inline(never)]
+#[optimize(size)]
 fn flatten_array(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -95,6 +101,9 @@ fn flatten_string(vm: &mut Vm, id: StringId, out: &mut Vec<Value>) -> Result<(),
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
+#[optimize(size)]
 fn flatten_iterator(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -150,11 +159,44 @@ pub fn plain_array_items(vm: &mut Vm, value: Value) -> Option<Vec<Value>> {
     Some(items)
 }
 
+/// Appends the elements of a plain array that has them all, returning `false` for an array
+/// that needs the per-element paths.
+fn append_complete_elements(
+    vm: &mut Vm,
+    id: ObjectId,
+    out: &mut Vec<Value>,
+) -> Result<bool, JsError> {
+    let Some(kind) = complete_elements(vm, id) else {
+        return Ok(false);
+    };
+    let added = kind.len() as usize;
+    reserve_spread(out, added)?;
+    kind.append_to(out);
+    charge_dense_spread(vm, added)?;
+    Ok(true)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn not_iterable(vm: &mut Vm, value: Value) -> JsError {
+    known_error::value_not_iterable(vm, value)
+}
+
 fn flatten_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     values: &[Value],
 ) -> Result<Vec<Value>, JsError> {
+    // A lone plain array copies without a root frame: reading it runs no page code.
+    if let [value] = values {
+        let mut out = Vec::new();
+        if let Some(id) = value.as_object()
+            && append_complete_elements(vm, id, &mut out)?
+        {
+            return Ok(out);
+        }
+    }
     let base = vm.enter_roots();
     for &value in values {
         vm.root_temp(value);
@@ -170,25 +212,24 @@ fn flatten_values_inner(
     values: &[Value],
 ) -> Result<Vec<Value>, JsError> {
     let mut out = Vec::new();
+    let keep_alive = values.len() > 1;
     for &value in values {
         if let Some(id) = value.as_string() {
             flatten_string(vm, id, &mut out)?;
             continue;
         }
         let Some(id) = value.as_object() else {
-            return Err(known_error::value_not_iterable(vm, value));
+            return Err(not_iterable(vm, value));
         };
-        if let Some(kind) = complete_elements(vm, id) {
-            let added = kind.len() as usize;
-            let start = out.len();
-            reserve_spread(&mut out, added)?;
-            kind.append_to(&mut out);
-            charge_dense_spread(vm, added)?;
+        let start = out.len();
+        if append_complete_elements(vm, id, &mut out)? {
             // The iterator of a later value may remove these from the array.
             // Until then the array keeps them alive.
-            for &item in out[start..].iter().filter(|_| values.len() > 1) {
-                if item.is_gc_managed() {
-                    vm.root_temp(item);
+            if keep_alive {
+                for &item in &out[start..] {
+                    if item.is_gc_managed() {
+                        vm.root_temp(item);
+                    }
                 }
             }
         } else if builtin::is_plain_array(vm, id) {
@@ -209,6 +250,12 @@ pub(crate) fn spread_arguments(
     count: u8,
 ) -> Result<Vec<Value>, JsError> {
     let start = base + usize::from(start);
+    if count == 1 {
+        return match vm.regs.get(start) {
+            Some(&value) => flatten_values(vm, host, &[value]),
+            None => Ok(Vec::new()),
+        };
+    }
     let window = vm.regs.get(start..start + usize::from(count));
     let values: SmallVec<[Value; 8]> = window.unwrap_or(&[]).into();
     flatten_values(vm, host, &values)

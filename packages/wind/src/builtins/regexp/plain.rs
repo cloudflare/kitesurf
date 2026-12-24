@@ -9,6 +9,7 @@ use super::*;
 use crate::builtins::regexp_cache::regexp_shape;
 pub(super) use crate::builtins::regexp_cache::last_index_atom;
 use crate::builtins::regexp_cache::ScratchGuard;
+use crate::error::JsError;
 use crate::heap::{FLAG_IS_PROTO, RegExpProtocol};
 use crate::string::{MAX_STRING_UNITS, Text, TextBuilder};
 use crate::vm::property::{read_own_slot, write_own_slot};
@@ -116,6 +117,7 @@ pub(super) struct PlainRx {
     pub(super) id: Oid,
     pub(super) data: RegExpData,
     pub(super) flags: Flags,
+    tracked: bool,
     place: LastIndex,
     last_index_raw: V,
     last_index: f64,
@@ -210,10 +212,12 @@ pub(super) fn plain_rx(vm: &mut Vm, rx: V) -> Option<PlainRx> {
     } else {
         parse_regexp_flags_from_heap(&vm.heap, data.flags).ok()?
     };
+    let tracked = flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0;
     Some(PlainRx {
         id,
         data,
         flags,
+        tracked,
         place,
         last_index_raw: raw_li,
         last_index,
@@ -250,6 +254,17 @@ fn store_inline_li(vm: &mut Vm, id: Oid, current: V, next_index: u32) {
     let next = num(next_index);
     if current.0 != next.0 {
         vm.heap.set_inline_primitive(id, 0, next);
+    }
+}
+
+#[inline]
+fn store_plain_li(vm: &mut Vm, plain: &PlainRx, index: u32) -> R<()> {
+    match plain.place {
+        LastIndex::Inline0 => {
+            store_inline_li(vm, plain.id, plain.last_index_raw, index);
+            Ok(())
+        }
+        place => store_last_index_direct(vm, plain.id, place, plain.last_index_raw, index),
     }
 }
 
@@ -373,8 +388,7 @@ pub(crate) fn test_shortcut(vm: &mut Vm, rx: V, input_val: V) -> R<V> {
 }
 
 pub(super) fn test_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<bool> {
-    let tracked = plain.flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0;
-    let start = if tracked {
+    let start = if plain.tracked {
         length_of(plain.last_index)
     } else {
         0
@@ -388,40 +402,43 @@ pub(super) fn test_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<bool> {
                 .map(|r| r.end))
         })?
     };
-    if tracked {
-        store_last_index_direct(
-            vm,
-            plain.id,
-            plain.place,
-            plain.last_index_raw,
-            end.unwrap_or(0),
-        )?;
+    if plain.tracked {
+        store_plain_li(vm, &plain, end.unwrap_or(0))?;
     }
     Ok(end.is_some())
 }
 
 pub(super) fn exec_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<Option<RegExpMatch>> {
-    let tracked = plain.flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0;
-    let start = if tracked {
+    let start = if plain.tracked {
         length_of(plain.last_index)
     } else {
         0
     };
-    let matched = if start > u64::from(vm.heap.strings.len(input)) {
-        None
-    } else {
-        engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
-            compiled.exec_heap_fuel(vm, input, start as u32)
-        })?
+    if start > u64::from(vm.heap.strings.len(input)) {
+        if plain.tracked {
+            store_plain_li(vm, &plain, 0)?;
+        }
+        return Ok(None);
+    }
+    let matched = engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
+        compiled.exec_heap_fuel(vm, input, start as u32)
+    })?;
+    let Some(matched) = matched else {
+        if plain.tracked {
+            store_plain_li(vm, &plain, 0)?;
+        }
+        return Ok(None);
     };
-    if tracked {
-        let next = matched.as_ref().map_or(0, |matched| matched.range.end);
-        store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, next)?;
+    if plain.tracked {
+        store_plain_li(vm, &plain, matched.range.end)?;
     }
-    if let Some(matched) = &matched {
-        legacy::record_plain(vm, input, matched.range.clone(), &matched.captures);
-    }
-    Ok(matched)
+    legacy::record_plain(
+        vm,
+        input,
+        matched.range.start..matched.range.end,
+        &matched.captures,
+    );
+    Ok(Some(matched))
 }
 
 /// `RegExpBuiltinExec` up to the point where it would build the match array, which most callers
@@ -512,13 +529,20 @@ fn build_simple_match_array(
     Ok(V::from_object(id))
 }
 
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn exec_to_array_slow(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
+    match exec_raw(vm, host, rx, input)? {
+        Some(matched) => build_match_array(vm, host, input, &matched),
+        None => Ok(V::NULL),
+    }
+}
+
 pub(super) fn exec_to_array(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
     let id = regexp_id(vm, rx).ok_or_else(|| type_err(BAD))?;
     let Some((place, raw_li, number)) = last_index(vm, id) else {
-        return match exec_raw(vm, host, rx, input)? {
-            Some(matched) => build_match_array(vm, host, input, &matched),
-            None => Ok(V::NULL),
-        };
+        return exec_to_array_slow(vm, host, rx, input);
     };
     let (_, data, flags) = regexp_data(vm, rx)?;
     let tracked = flags.0 & (Flags::GLOBAL | Flags::STICKY) != 0;
@@ -567,7 +591,7 @@ pub(super) fn exec_to_array(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V>
 /// Runs a global loop. It stores `lastIndex` once, because the loop ends on a failed match that
 /// resets it, and records only the last match for `RegExp.$1` since no script runs in between.
 fn exec_all(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<Matches> {
-    store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, 0)?;
+    store_plain_li(vm, &plain, 0)?;
     let found = engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
         compiled.exec_all_fuel(vm, input)
     })?;
@@ -600,11 +624,7 @@ pub(crate) fn match_text(vm: &mut Vm, host: H<'_>, rx: V, input: V) -> Option<R<
     if plain.flags.0 & Flags::GLOBAL != 0 {
         return Some(match_strings(vm, plain, input));
     }
-    Some(match exec_plain(vm, plain, input) {
-        Ok(Some(matched)) => build_match_array(vm, host, input, &matched),
-        Ok(None) => Ok(V::NULL),
-        Err(error) => Err(error),
-    })
+    Some(exec_to_array(vm, host, rx, input))
 }
 
 /// `Symbol.search` puts `lastIndex` back when it is done. On a plain RegExp nothing can see it
@@ -644,6 +664,13 @@ pub(super) enum Part {
     After,
 }
 
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn named_part_range(matched: &RegExpMatch, name: &str) -> Option<Range<u32>> {
+    matched.named_group_range(name)
+}
+
 impl Part {
     fn text<'a>(&self, input: Text<'a>, template: Text<'a>, matched: &RegExpMatch) -> Text<'a> {
         let range = match self {
@@ -651,7 +678,7 @@ impl Part {
             Self::Before => Some(0..matched.range.start),
             Self::After => Some(matched.range.end..input.len() as u32),
             Self::Group(group) => matched.group_range(*group),
-            Self::Named(name) => matched.named_group_range(name),
+            Self::Named(name) => named_part_range(matched, name),
         };
         range.map_or(Text::EMPTY, |range| input.range(&range))
     }
@@ -678,13 +705,7 @@ fn reference<T: Copy + Into<u16>>(
         0x26 => Some((Part::Group(0), after)),
         0x60 => Some((Part::Before, after)),
         0x27 => Some((Part::After, after)),
-        0x3C if named => {
-            let rest = t[after..].iter().map(|&unit| -> u16 { unit.into() });
-            let len = rest.clone().position(|unit| unit == 0x3E)?;
-            let units = rest.take(len).collect::<Vec<_>>();
-            let name = crate::names::from_units(&units);
-            Some((Part::Named(name), after + len + 1))
-        }
+        0x3C if named => named_reference(t, after),
         _ => {
             let first = digit(dollar + 1)?;
             let both = digit(after).map_or(0, |second| first * 10 + second);
@@ -694,6 +715,17 @@ fn reference<T: Copy + Into<u16>>(
                 .map(|(group, next)| (Part::Group(group), next))
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn named_reference<T: Copy + Into<u16>>(t: &[T], after: usize) -> Option<(Part, usize)> {
+    let rest = t[after..].iter().map(|&unit| -> u16 { unit.into() });
+    let len = rest.clone().position(|unit| unit == 0x3E)?;
+    let units = rest.take(len).collect::<Vec<_>>();
+    let name = crate::names::from_units(&units);
+    Some((Part::Named(name), after + len + 1))
 }
 
 pub(super) fn parts_of<T: Copy + Into<u16>>(template: &[T], groups: usize, named: bool) -> Parts {
@@ -712,6 +744,13 @@ pub(super) fn parts_of<T: Copy + Into<u16>>(template: &[T], groups: usize, named
     }
     parts.push(Part::Text(copied as u32..template.len() as u32));
     parts
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn invalid_length() -> JsError {
+    err(ErrorKind::RangeError, "Invalid string length")
 }
 
 /// The result of a replacement. Every piece is copied once, from where it is to where it belongs,
@@ -734,13 +773,15 @@ impl Output {
 
     /// A short template can ask for more text than there is memory. The script gets an error then,
     /// where growing the buffer without asking first would end the whole program.
+    #[inline]
     fn make_room(&mut self, more: usize) -> R<()> {
         if self.text.len() + more > MAX_STRING_UNITS as usize || !self.text.try_reserve(more) {
-            return Err(err(ErrorKind::RangeError, "Invalid string length"));
+            return Err(invalid_length());
         }
         Ok(())
     }
 
+    #[inline]
     fn push(&mut self, text: Text<'_>) -> R<()> {
         // An empty piece of a UTF-16 string would still make the whole result UTF-16.
         // Most templates have some, as they start or end with a reference.
@@ -754,18 +795,31 @@ impl Output {
 
     /// Copies the text between the last match and this one, and skips the match.
     /// Without another match, `up_to` is empty and lies at the end of the input.
+    #[inline]
     fn keep(&mut self, input: Text<'_>, up_to: &Range<u32>) -> R<()> {
         self.push(input.range(&(self.copied..up_to.start)))?;
         self.copied = up_to.end;
         Ok(())
     }
 
+    #[inline]
     fn push_value(&mut self, vm: &mut Vm, host: H<'_>, value: V) -> R<()> {
-        let id = match value.as_string() {
-            Some(id) => id,
-            None if self.text.push_primitive(&vm.heap.strings, value) => return Ok(()),
-            None => to_str(vm, host, value)?,
+        let Some(id) = value.as_string() else {
+            return self.push_non_string(vm, host, value);
         };
+        self.make_room(vm.heap.strings.len(id) as usize)?;
+        self.text.push_string(&vm.heap.strings, id);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn push_non_string(&mut self, vm: &mut Vm, host: H<'_>, value: V) -> R<()> {
+        if self.text.push_primitive(&vm.heap.strings, value) {
+            return Ok(());
+        }
+        let id = to_str(vm, host, value)?;
         self.make_room(vm.heap.strings.len(id) as usize)?;
         self.text.push_string(&vm.heap.strings, id);
         Ok(())
@@ -783,8 +837,9 @@ fn replacer_args(
     host: H<'_>,
     input: Sid,
     matched: &RegExpMatch,
-) -> R<SmallVec<[V; 8]>> {
-    let mut args = SmallVec::new();
+    args: &mut SmallVec<[V; 8]>,
+) -> R<()> {
+    args.clear();
     args.push(slice_value(vm, input, &matched.range));
     for capture in &matched.captures {
         let range = capture.as_ref();
@@ -793,12 +848,26 @@ fn replacer_args(
     args.push(num(matched.range.start));
     args.push(sv(input));
     if !matched.named_groups.is_empty() {
-        for &value in &args {
-            vm.root_temp(value);
-        }
-        args.push(named_obj(vm, host, input, matched, false)?);
+        push_named_arg(vm, host, input, matched, args)?;
     }
-    Ok(args)
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn push_named_arg(
+    vm: &mut Vm,
+    host: H<'_>,
+    input: Sid,
+    matched: &RegExpMatch,
+    args: &mut SmallVec<[V; 8]>,
+) -> R<()> {
+    for &value in args.iter() {
+        vm.root_temp(value);
+    }
+    args.push(named_obj(vm, host, input, matched, false)?);
+    Ok(())
 }
 
 /// Calls the replacer for every match. All matches are known by then, so it does not matter what
@@ -808,10 +877,11 @@ fn call_replacer(vm: &mut Vm, host: H<'_>, function: V, input: Sid, found: &[Reg
         vm.root_temp(sv(input));
         vm.root_temp(function);
         let mut out = Output::for_input(vm.heap.strings.read(input));
+        let mut args: SmallVec<[V; 8]> = SmallVec::new();
         with_callback(vm, host, function, V::UNDEFINED, |vm, host, replacer| {
             for matched in found {
                 let roots = vm.heap.roots.len();
-                let args = replacer_args(vm, host, input, matched)?;
+                replacer_args(vm, host, input, matched, &mut args)?;
                 let value = replacer.call_all(vm, host, &args)?;
                 vm.root_temp(value);
                 out.keep(vm.heap.strings.read(input), &matched.range)?;
@@ -824,20 +894,59 @@ fn call_replacer(vm: &mut Vm, host: H<'_>, function: V, input: Sid, found: &[Reg
     })
 }
 
+fn expand_latin1(hay: &[u8], insert: &[u8], found: &[RegExpMatch]) -> R<TextBuilder> {
+    let mut total = hay.len() as u64 + found.len() as u64 * insert.len() as u64;
+    for matched in found {
+        total = total.saturating_sub(matched.range.end.saturating_sub(matched.range.start) as u64);
+    }
+    if total > u64::from(MAX_STRING_UNITS) {
+        return Err(invalid_length());
+    }
+    let mut out = TextBuilder::with_capacity(0);
+    if !out.try_reserve(total as usize) {
+        return Err(invalid_length());
+    }
+    let mut copied = 0usize;
+    for matched in found {
+        let start = (matched.range.start as usize).min(hay.len());
+        let end = (matched.range.end as usize).min(hay.len()).max(start);
+        out.push_latin1(&hay[copied..start]);
+        out.push_latin1(insert);
+        copied = end;
+    }
+    out.push_latin1(&hay[copied..]);
+    Ok(out)
+}
+
 fn expand(vm: &mut Vm, input: Sid, template: Sid, found: &[RegExpMatch]) -> R<V> {
     let first = found.first();
     let groups = first.map_or(0, |first| first.captures.len());
     let named = first.is_some_and(|first| !first.named_groups.is_empty());
-    let (text, template) = vm.heap.strings.read_pair(input, template);
-    let parts = match template {
+    let (text, template_text) = vm.heap.strings.read_pair(input, template);
+    let parts = match template_text {
         Text::Latin1(bytes) => parts_of(bytes, groups, named),
         Text::Utf16(units) => parts_of(units, groups, named),
     };
+    let template_len = template_text.len() as u32;
+    let no_refs = parts.len() == 1
+        && matches!(&parts[0], Part::Text(range) if range.start == 0 && range.end == template_len);
+    if no_refs {
+        if let (Text::Latin1(hay), Text::Latin1(insert)) = (text, template_text) {
+            let out = expand_latin1(hay, insert, found)?;
+            return Ok(sv(out.finish(&mut vm.heap.strings)));
+        }
+        let mut out = Output::for_input(text);
+        for matched in found {
+            out.keep(text, &matched.range)?;
+            out.push(template_text)?;
+        }
+        return out.finish(vm, input);
+    }
     let mut out = Output::for_input(text);
     for matched in found {
         out.keep(text, &matched.range)?;
         for part in &parts {
-            out.push(part.text(text, template, matched))?;
+            out.push(part.text(text, template_text, matched))?;
         }
     }
     out.finish(vm, input)
@@ -859,7 +968,7 @@ fn finish_literal_miss(
 ) -> R<V> {
     vm.charge_work(input_len as u64)?;
     if global {
-        store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, 0)?;
+        store_plain_li(vm, &plain, 0)?;
     }
     Ok(sv(input))
 }
@@ -875,7 +984,7 @@ fn finish_literal_hit(
 ) -> R<V> {
     vm.charge_work(work)?;
     if global {
-        store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, 0)?;
+        store_plain_li(vm, &plain, 0)?;
     }
     legacy::record_plain(vm, input, last, &[]);
     Ok(sv(result))
@@ -909,7 +1018,7 @@ fn replace_literal(vm: &mut Vm, plain: PlainRx, input: Sid, template: Sid) -> Op
     loop {
         let add = (pos - from) + with.len();
         if out.len() as u64 + add as u64 > u64::from(MAX_STRING_UNITS) || !out.try_reserve(add) {
-            return Some(Err(err(ErrorKind::RangeError, "Invalid string length")));
+            return Some(Err(invalid_length()));
         }
         out.push_text(Text::Latin1(&haystack[from..pos]));
         out.push_text(Text::Latin1(with));
@@ -927,7 +1036,7 @@ fn replace_literal(vm: &mut Vm, plain: PlainRx, input: Sid, template: Sid) -> Op
     if out.len() as u64 + tail.len() as u64 > u64::from(MAX_STRING_UNITS)
         || !out.try_reserve(tail.len())
     {
-        return Some(Err(err(ErrorKind::RangeError, "Invalid string length")));
+        return Some(Err(invalid_length()));
     }
     out.push_text(Text::Latin1(tail));
     let last_end = (last_start + pat.len()) as u32;

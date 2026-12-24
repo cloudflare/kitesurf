@@ -5,6 +5,8 @@
 //! Functions that a built-in calls once per element. A typical one is so short that checking
 //! it before every call costs more than running it, so the built-in checks it once.
 
+use core::cell::Cell;
+
 use smallvec::SmallVec;
 
 use crate::builtins::function::FLAG_BOUND;
@@ -21,7 +23,7 @@ use super::super::frame::{
     FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH,
 };
 use super::super::{NATIVE_WORK_PER_STEP, RunStep, Vm, VmRunGuard};
-use super::start::{Place, closure_parts, find_plain, pass, push, rewind_known, target_cached};
+use super::start::{Place, Target, closure_parts, find_plain, pass, push, rewind_known, target_cached};
 use super::{
     ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, pop_frame_for_unwind,
     push_invoke_frame,
@@ -39,8 +41,9 @@ pub(crate) struct Callback {
 /// A function whose calls need a frame and nothing else. Generators, async functions, classes,
 /// proxies and native functions do more, and leave each call to `call_value`.
 struct Direct {
-    closure: ObjectId,
-    chunk: ChunkId,
+    target: Cell<Target>,
+    epoch: Cell<u32>,
+    lazy: Cell<bool>,
     this: Value,
     params: u16,
     bound: SmallVec<[Value; 8]>,
@@ -68,6 +71,14 @@ pub(super) fn missing_code(vm: &mut Vm, callee: Value) -> JsError {
         .unwrap_or_else(|| JsError::new(ErrorKind::InternalError, ERR_NO_CHUNK))
 }
 
+/// Whether `chunk` still holds the stub of a function that has not compiled yet.
+fn is_lazy(vm: &Vm, chunk: ChunkId) -> bool {
+    vm.chunks
+        .get(chunk)
+        .and_then(|chunk| chunk.as_resident())
+        .is_some_and(|body| body.lazy_id().is_some())
+}
+
 impl Direct {
     fn new(vm: &mut Vm, callee: Value, this: Value) -> Option<Self> {
         let mut closure = callee.as_object()?;
@@ -79,17 +90,19 @@ impl Direct {
             bound = function.args;
         }
         let target = find_plain(vm, closure)?;
+        let lazy = is_lazy(vm, target.chunk);
         Some(Self {
-            closure,
-            chunk: target.chunk,
+            target: Cell::new(target),
+            epoch: Cell::new(vm.chunks.evictions()),
+            lazy: Cell::new(lazy),
             this: constant_receiver(vm, target.entry, this)?,
             params: target.entry.parameters() as u16,
             bound,
         })
     }
 
-    /// Pushes a frame, and looks the function up again for each. That also finds out about code
-    /// that is gone before there is a frame to clean up.
+    /// Pushes a frame. The function was looked up once, and only code that went away or a lazy
+    /// stub that compiled itself needs another look, before there is a frame to clean up.
     #[inline(always)]
     fn push<const N: usize>(
         &self,
@@ -100,8 +113,10 @@ impl Direct {
         if vm.frames.len() >= MAX_CALL_DEPTH {
             return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
         }
-        let Some(target) = find_plain(vm, self.closure) else {
-            return Err(missing_code(vm, Value::from_object(self.closure)));
+        let target = if !self.lazy.get() && vm.chunks.evictions() == self.epoch.get() {
+            self.target.get()
+        } else {
+            self.refresh(vm)?
         };
         let base = vm.register_top();
         let place = Place {
@@ -113,13 +128,28 @@ impl Direct {
         Ok(())
     }
 
+    /// Looks the function up again after eviction or a lazy stub compiled in place.
+    #[cold]
+    #[inline(never)]
+    fn refresh(&self, vm: &mut Vm) -> Result<Target, JsError> {
+        let closure = self.target.get().closure;
+        let Some(target) = find_plain(vm, closure) else {
+            return Err(missing_code(vm, Value::from_object(closure)));
+        };
+        self.lazy.set(is_lazy(vm, target.chunk));
+        self.target.set(target);
+        self.epoch.set(vm.chunks.evictions());
+        Ok(target)
+    }
+
     /// Pushes a frame for bound arguments or a list of any length. Few functions get either, and
     /// all others would have to make room for the copy.
     #[inline(never)]
     fn push_list(&self, vm: &mut Vm, args: &[Value]) -> Result<(), JsError> {
+        let target = self.target.get();
         let mut all = self.bound.clone();
         all.extend_from_slice(args);
-        push_invoke_frame(vm, self.closure, self.chunk, self.this, &all)
+        push_invoke_frame(vm, target.closure, target.chunk, self.this, &all)
     }
 }
 
@@ -147,7 +177,9 @@ impl Callback {
         let Some(direct) = &self.direct else {
             return vm.call_value(self.callee, self.this, &args, host);
         };
-        vm.clear_pending_thrown();
+        if vm.pending_thrown_error.is_some() {
+            vm.clear_pending_thrown();
+        }
         if direct.bound.is_empty() {
             direct.push(vm, args, 0)?;
         } else {
@@ -210,8 +242,9 @@ impl Callback {
         if !direct.bound.is_empty() || vm.frames.len() <= self.callers {
             return self.order_cold(vm, host, left, right, error);
         }
+        let base = vm.top_reg_base();
         rewind_known(vm, 2, usize::from(direct.params));
-        pass(vm, vm.top_reg_base(), direct.this, [left, right]);
+        pass(vm, base, direct.this, [left, right]);
         let rounds = vm.tier_up.rounds.wrapping_add(1);
         vm.tier_up.rounds = rounds;
         if rounds & 7 == 0 {

@@ -21,7 +21,7 @@ pub(super) use super::super::regexp_cache::read_group_name;
 use super::backtrack::OwnRegex;
 use crate::heap::{CompiledHandle, Heap, RegExpData};
 use crate::parser::RegExpFlags;
-use crate::string::TextView;
+use crate::string::{StringKind, TextView};
 use crate::value::{ObjectId, StringId};
 use crate::vm::Vm;
 
@@ -198,6 +198,7 @@ struct PatternCache {
     tick: u64,
     total_units: usize,
     last_slot: u32,
+    last_lookup: Option<(PatternKey, u32)>,
     scratch: regress::MatchScratch,
 }
 
@@ -249,20 +250,48 @@ impl PatternCache {
     }
 
     fn by_source(
-        &self,
+        &mut self,
         heap: &mut Heap,
         key: PatternKey,
         source: StringId,
     ) -> Option<CompiledHandle> {
+        if let Some((last_key, slot)) = self.last_lookup
+            && last_key == key
+            && let Some(found) = self.match_slot(heap, key, source, slot)
+        {
+            return Some(found);
+        }
         let slot = *self.slots.get(&key)?;
+        let found = self.match_slot(heap, key, source, slot)?;
+        self.last_lookup = Some((key, slot));
+        Some(found)
+    }
+
+    fn match_slot(
+        &self,
+        heap: &mut Heap,
+        key: PatternKey,
+        source: StringId,
+        slot: u32,
+    ) -> Option<CompiledHandle> {
         let entry = self.entries.get(slot as usize)?.as_ref()?;
-        same_units(heap, source, &entry.pattern).then_some(CompiledHandle {
+        if entry.key != key
+            || entry.pattern.len() != heap.strings.len(source) as usize
+            || !same_units(heap, source, &entry.pattern)
+        {
+            return None;
+        }
+        Some(CompiledHandle {
             slot,
             stamp: entry.stamp,
         })
     }
 
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
     fn evict_slot(&mut self, slot: usize) {
+        self.last_lookup = None;
         if let Some(evicted) = self.entries[slot].take() {
             self.total_units = self.total_units.saturating_sub(evicted.pattern.len());
             if self.slots.get(&evicted.key) == Some(&(slot as u32)) {
@@ -271,6 +300,9 @@ impl PatternCache {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
     fn oldest_slot(&self) -> Option<usize> {
         self.entries
             .iter()
@@ -280,6 +312,9 @@ impl PatternCache {
             .map(|(slot, _)| slot)
     }
 
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
     fn insert(
         &mut self,
         key: PatternKey,
@@ -306,9 +341,13 @@ impl PatternCache {
         };
         let slot = self.place(entry);
         self.slots.insert(key, slot);
+        self.last_lookup = None;
         CompiledHandle { slot, stamp }
     }
 
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
     fn place(&mut self, entry: PatternEntry) -> u32 {
         let units = entry.pattern.len();
         if let Some(slot) = self.entries.iter().position(Option::is_none) {
@@ -329,14 +368,32 @@ impl PatternCache {
     }
 }
 
+#[inline]
 fn same_units(heap: &mut Heap, id: StringId, units: &[u16]) -> bool {
-    match heap.strings.as_latin1(id) {
-        Some(bytes) => bytes
-            .iter()
-            .map(|&byte| u16::from(byte))
-            .eq(units.iter().copied()),
-        None => heap.strings.code_units(id) == units,
+    if let Some(data) = heap.strings.get(id) {
+        match &data.kind {
+            StringKind::Ascii(text) => return latin1_eq_units(text.as_bytes(), units),
+            StringKind::Latin1(bytes) => return latin1_eq_units(bytes, units),
+            StringKind::Utf16(wide) => return wide.as_ref() == units,
+            StringKind::Slice { .. } | StringKind::Rope { .. } => {}
+        }
     }
+    if let Some(bytes) = heap.strings.as_latin1(id) {
+        return latin1_eq_units(bytes, units);
+    }
+    match heap.strings.get(id).map(|data| &data.kind) {
+        Some(StringKind::Utf16(wide)) => wide.as_ref() == units,
+        _ => heap.strings.code_units(id) == units,
+    }
+}
+
+#[inline]
+fn latin1_eq_units(bytes: &[u8], units: &[u16]) -> bool {
+    bytes.len() == units.len()
+        && bytes
+            .iter()
+            .zip(units)
+            .all(|(&byte, &unit)| u16::from(byte) == unit)
 }
 
 fn find_or_compile(
@@ -488,6 +545,8 @@ fn has_possible_named_group(units: &[u16]) -> bool {
         .any(|w| w == [u16::from(b'('), u16::from(b'?'), u16::from(b'<')])
 }
 
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
     if !has_possible_named_group(units) {

@@ -232,6 +232,9 @@ impl CompiledRegExp {
         self.flags.0 & RegExpFlags::HAS_INDICES != 0
     }
 
+    /// One branch per text kind: ASCII never needs a surrogate start, so it skips the flag
+    /// read and the surrogate walk that the wide kinds need.
+    #[inline]
     pub(crate) fn exec_view_into(
         &self,
         text: TextView<'_>,
@@ -239,25 +242,35 @@ impl CompiledRegExp {
         steps: &mut Steps,
         scratch: &mut regress::MatchScratch,
     ) -> Option<Range<usize>> {
-        let mut start = start as usize;
-        if self.unicode_input() {
-            start = text.character_start(start);
-        }
-        let len = match text {
-            TextView::Ascii(text) => text.len(),
-            TextView::Wide(units) => units.len(),
-        };
-        if start > len {
-            return None;
-        }
         let re = &self.regex;
-        steps.run(|budget| match text {
-            TextView::Ascii(text) => re.find_from_ascii_with_scratch(text, start, budget, scratch),
-            TextView::Wide(units) if self.unicode_input() => {
-                re.find_from_utf16_with_scratch(units, start, budget, scratch)
+        let start = start as usize;
+        match text {
+            TextView::Ascii(text) => {
+                if start > text.len() {
+                    return None;
+                }
+                steps.run(|budget| re.find_from_ascii_with_scratch(text, start, budget, scratch))
             }
-            TextView::Wide(units) => re.find_from_ucs2_with_scratch(units, start, budget, scratch),
-        })
+            TextView::Wide(units) => {
+                let unicode = self.unicode_input();
+                let start = if unicode {
+                    text.character_start(start)
+                } else {
+                    start
+                };
+                if start > units.len() {
+                    return None;
+                }
+                if unicode {
+                    steps.run(|budget| {
+                        re.find_from_utf16_with_scratch(units, start, budget, scratch)
+                    })
+                } else {
+                    steps
+                        .run(|budget| re.find_from_ucs2_with_scratch(units, start, budget, scratch))
+                }
+            }
+        }
     }
     pub(crate) fn exec_view_with_scratch(
         &self,
@@ -288,6 +301,7 @@ impl CompiledRegExp {
             .with_view(input, false, |text| self.exec_view(text, start, &mut steps))
     }
 
+    #[inline]
     fn unicode_input(&self) -> bool {
         self.flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0
     }
