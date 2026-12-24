@@ -144,7 +144,7 @@ pub(super) fn align_of(s: &BoxStyle, container: &BoxStyle) -> (AlignValue, bool,
     (ja, ja_safe, aa, aa_safe)
 }
 
-fn check(s: &BoxStyle) -> Result<(), Refusal> {
+fn check(s: &BoxStyle, intrinsic: bool) -> Result<(), Refusal> {
     if s.writing_mode.is_vertical() {
         return Err(Refusal::Direction);
     }
@@ -162,7 +162,7 @@ fn check(s: &BoxStyle) -> Result<(), Refusal> {
     if s.aspect_ratio.is_some() {
         return Err(Refusal::ContainerRatio);
     }
-    if keyword(s.min_height) || keyword(s.max_height) {
+    if !intrinsic && (keyword(s.min_height) || keyword(s.max_height)) {
         return Err(Refusal::ContainerLimits);
     }
     Ok(())
@@ -179,8 +179,8 @@ fn keyword(value: LengthPctAuto) -> bool {
     )
 }
 
-fn check_item(s: &BoxStyle, replaced: bool) -> Result<(), Refusal> {
-    if replaced {
+fn check_item(s: &BoxStyle, replaced: bool, intrinsic: bool) -> Result<(), Refusal> {
+    if replaced && !intrinsic {
         return Err(Refusal::Replaced);
     }
     if matches!(s.position, PositionKind::Absolute | PositionKind::Fixed) {
@@ -192,13 +192,10 @@ fn check_item(s: &BoxStyle, replaced: bool) -> Result<(), Refusal> {
     if s.aspect_ratio.is_some() {
         return Err(Refusal::AspectRatio);
     }
-    if keyword(s.width)
-        || keyword(s.height)
-        || keyword(s.min_width)
-        || keyword(s.max_width)
-        || keyword(s.min_height)
-        || keyword(s.max_height)
-    {
+    if keyword(s.width) || keyword(s.min_width) || keyword(s.max_width) {
+        return Err(Refusal::ItemSize);
+    }
+    if !intrinsic && (keyword(s.height) || keyword(s.min_height) || keyword(s.max_height)) {
         return Err(Refusal::ItemSize);
     }
     Ok(())
@@ -814,7 +811,7 @@ impl Grid {
         count: usize,
         q: &mut impl ItemSizes,
     ) -> Result<State<'s>, Refusal> {
-        check(s)?;
+        check(s, false)?;
         let bases = Bases {
             inline: Some(width),
             col_max: Some(width),
@@ -823,7 +820,7 @@ impl Grid {
             row_max: height,
             row_min: None,
         };
-        let mut st = self.place(s, count, q, &bases)?;
+        let mut st = self.place(s, count, q, &bases, false)?;
         if let Some(n) = collapse_auto_fit(
             &mut self.items,
             &s.grid_template_columns,
@@ -853,6 +850,7 @@ impl Grid {
         count: usize,
         q: &mut impl ItemSizes,
         bases: &Bases,
+        intrinsic: bool,
     ) -> Result<State<'s>, Refusal> {
         self.items.clear();
         self.bases.clear();
@@ -916,7 +914,7 @@ impl Grid {
         let fixed_rows = item_row_tracks(&row_defs, nr, rg, bases.block);
         for n in 0..count {
             let c = q.style(n);
-            check_item(c, q.is_replaced(n))?;
+            check_item(c, q.is_replaced(n), intrinsic)?;
             let col = resolve_axis(c.grid_column, c.grid_rare(), Axis::Columns, &col_names, nc);
             let row = resolve_axis(c.grid_row, c.grid_rare(), Axis::Rows, &row_names, nr);
             let row_start = row.start.map_or(0, |v| v.max(0) as usize);
@@ -958,9 +956,9 @@ impl Grid {
         count: usize,
         q: &mut impl ItemSizes,
     ) -> Result<(f32, f32), Refusal> {
-        check(s)?;
+        check(s, true)?;
         let ib = intrinsic_bases(s);
-        let mut st = self.place(s, count, q, &ib.bases)?;
+        let mut st = self.place(s, count, q, &ib.bases, true)?;
         st.find_runs(s, &self.items);
         for n in 0..self.items.len() {
             let (ja, _, _, _) = align_of(q.style(n), s);

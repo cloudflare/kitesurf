@@ -138,6 +138,7 @@ pub(super) struct Walk<'a, 's, 'f, 'c, 'd> {
     containers: Option<&'d mut dyn Containers>,
     table_columns: Option<&'d mut FxHashMap<crate::BoxId, Columns>>,
     run: Vec<NodeId>,
+    pending: Vec<NodeId>,
     inline_stack: Vec<NodeId>,
     depth: u32,
     reads_room: bool,
@@ -206,6 +207,7 @@ fn widths_line<'a>(
         containers,
         table_columns,
         run: Vec::new(),
+        pending: Vec::new(),
         inline_stack: Vec::new(),
         depth: 0,
         reads_room: false,
@@ -563,10 +565,15 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             let entry = self.styles.get(style_id);
             (entry.style.display, entry.flat)
         };
-        if display != DisplayMode::Inline {
+        if !matches!(display, DisplayMode::Inline | DisplayMode::Contents) {
             return Ok(());
         }
-        self.add_pseudo_piece(node, style_id, PseudoElement::Before, pieces)?;
+        if display == DisplayMode::Contents && self.has_shown_pseudo(node, style_id) {
+            return Err(Reason::Generated);
+        }
+        if display == DisplayMode::Inline {
+            self.add_pseudo_piece(node, style_id, PseudoElement::Before, pieces)?;
+        }
         let mut next = flat::first_child(self.doc, node, flat);
         while let Some(child) = next {
             next = flat::after(self.doc, node, child, flat);
@@ -576,7 +583,10 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
             self.collect_inline_element(child, child_id, pieces)?;
         }
-        self.add_pseudo_piece(node, style_id, PseudoElement::After, pieces)
+        if display == DisplayMode::Inline {
+            self.add_pseudo_piece(node, style_id, PseudoElement::After, pieces)?;
+        }
+        Ok(())
     }
 
     fn replaced(
@@ -690,7 +700,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 out.push((node, min, max));
                 continue;
             }
-            if display == DisplayMode::Inline {
+            if matches!(display, DisplayMode::Inline | DisplayMode::Contents) {
                 let flat = self.styles.get(style_id).flat;
                 let mut child = flat::first_child(self.doc, node, flat);
                 while let Some(c) = child {
@@ -738,6 +748,15 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                     return Err(Reason::Replaced);
                 }
                 if matches!(display, DisplayMode::InlineBlock | DisplayMode::InlineFlex) {
+                    continue;
+                }
+                if display == DisplayMode::Contents {
+                    let flat = self.styles.get(style_id).flat;
+                    let mut next = flat::first_child(self.doc, current, flat);
+                    while let Some(child) = next {
+                        next = flat::after(self.doc, current, child, flat);
+                        stack.push(child);
+                    }
                     continue;
                 }
                 if display != DisplayMode::Inline {
@@ -1062,10 +1081,13 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             accum.max = intrinsic;
         } else {
             let flat = self.styles.get(style_id).flat;
-            let mut next = flat::first_child(self.doc, node, flat);
+            let base = self.pending.len();
+            push_flat_children(self.doc, node, flat, &mut self.pending);
             let mut first = true;
-            while let Some(child) = next {
-                next = flat::after(self.doc, node, child, flat);
+            while self.pending.len() > base {
+                let Some(child) = self.pending.pop() else {
+                    break;
+                };
                 if self.doc.text(child).is_some() {
                     self.run.push(child);
                     has_inline = true;
@@ -1089,6 +1111,14 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                     (style.display, style.float, is_oof(style))
                 };
                 if display == DisplayMode::None || oof {
+                    continue;
+                }
+                if display == DisplayMode::Contents {
+                    if self.styles.has_first_styles(child) || self.has_shown_pseudo(child, child_id)
+                    {
+                        return Err(Reason::Generated);
+                    }
+                    push_flat_children(self.doc, child, false, &mut self.pending);
                     continue;
                 }
                 if float != FloatSide::None {
@@ -1285,6 +1315,16 @@ fn special_reason(el: &wave_dom::element::ElementData) -> Reason {
     } else {
         Reason::Replaced
     }
+}
+
+fn push_flat_children(doc: &Document, node: NodeId, flat: bool, out: &mut Vec<NodeId>) {
+    let start = out.len();
+    let mut next = flat::first_child(doc, node, flat);
+    while let Some(child) = next {
+        next = flat::after(doc, node, child, flat);
+        out.push(child);
+    }
+    out[start..].reverse();
 }
 
 fn is_collapsible_ws(text: &str, style: &BoxStyle) -> bool {
