@@ -286,6 +286,7 @@ impl Document {
         true
     }
 
+    #[inline(never)]
     fn capture_attrs(&self, node: NodeId) -> Vec<(AttrIdentifier, AttrValue)> {
         let Some(element) = self.element(node) else {
             return Vec::new();
@@ -381,10 +382,8 @@ impl Document {
 
     /// Drop every pending style snapshot in the document.
     pub(crate) fn clear_style_snapshots(&mut self) {
-        if let Some(mut map) = self.style_snapshots.take() {
-            self.clear_snapshot_flags(&map);
-            map.clear();
-        }
+        let snapshots = self.style_snapshots.take();
+        self.finish_style_snapshots(snapshots);
     }
 
     pub(crate) fn drop_style_snapshot(&mut self, node: NodeId) {

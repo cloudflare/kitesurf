@@ -15,22 +15,17 @@ enum Slot<T> {
     Vacant { next_free: Option<u32> },
 }
 
-/// Chunked arena with an O(1) intrusive free list; the first chunk grows progressively.
+/// Power-of-two chunked slot storage shared by both arenas.
 #[derive(Debug)]
-pub struct ChunkedArena<T> {
-    chunks: Vec<Vec<Slot<T>>>,
-    free_head: Option<u32>,
+struct ChunkStore<T> {
+    chunks: Vec<Vec<T>>,
     slots_allocated: usize,
-    live_count: usize,
 }
 
-impl<T> ChunkedArena<T> {
-    /// Byte size of one arena slot, for size assertions at the call sites.
-    pub(crate) const SLOT_BYTES: usize = size_of::<Slot<T>>();
-
+impl<T> ChunkStore<T> {
     /// Largest power-of-two slot count per chunk that fits within [`CHUNK_TARGET_BYTES`].
-    pub const CHUNK_LEN: usize = {
-        let raw = match CHUNK_TARGET_BYTES.checked_div(size_of::<Slot<T>>()) {
+    const CHUNK_LEN: usize = {
+        let raw = match CHUNK_TARGET_BYTES.checked_div(size_of::<T>()) {
             Some(count) => count,
             None => CHUNK_TARGET_BYTES,
         };
@@ -44,12 +39,76 @@ impl<T> ChunkedArena<T> {
     const CHUNK_SHIFT: u32 = Self::CHUNK_LEN.trailing_zeros();
     const CHUNK_MASK: usize = Self::CHUNK_LEN - 1;
 
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            slots_allocated: 0,
+        }
+    }
+
+    #[inline]
+    fn locate(index: u32) -> (usize, usize) {
+        let index = index as usize;
+        (index >> Self::CHUNK_SHIFT, index & Self::CHUNK_MASK)
+    }
+
+    #[inline]
+    fn get(&self, index: u32) -> Option<&T> {
+        let (chunk_index, offset) = Self::locate(index);
+        self.chunks.get(chunk_index)?.get(offset)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, index: u32) -> Option<&mut T> {
+        let (chunk_index, offset) = Self::locate(index);
+        self.chunks.get_mut(chunk_index)?.get_mut(offset)
+    }
+
+    fn push(&mut self, value: T) -> u32 {
+        let index =
+            u32::try_from(self.slots_allocated).expect("ChunkStore slot index space is exhausted");
+        let chunk_index = self.slots_allocated >> Self::CHUNK_SHIFT;
+        let offset = self.slots_allocated & Self::CHUNK_MASK;
+        if offset == 0 {
+            let capacity = if self.chunks.is_empty() {
+                Self::CHUNK_LEN.min(32)
+            } else {
+                Self::CHUNK_LEN
+            };
+            self.chunks.push(Vec::with_capacity(capacity));
+        }
+        let chunk = &mut self.chunks[chunk_index];
+        debug_assert!(chunk.len() < Self::CHUNK_LEN);
+        if chunk_index == 0 && chunk.len() == chunk.capacity() && chunk.len() < Self::CHUNK_LEN {
+            let target = chunk.capacity().saturating_mul(2).min(Self::CHUNK_LEN);
+            chunk.reserve_exact(target - chunk.len());
+        }
+        chunk.push(value);
+        self.slots_allocated += 1;
+        index
+    }
+}
+
+/// Chunked arena with an O(1) intrusive free list; the first chunk grows progressively.
+#[derive(Debug)]
+pub struct ChunkedArena<T> {
+    store: ChunkStore<Slot<T>>,
+    free_head: Option<u32>,
+    live_count: usize,
+}
+
+impl<T> ChunkedArena<T> {
+    /// Byte size of one arena slot, for size assertions at the call sites.
+    pub(crate) const SLOT_BYTES: usize = size_of::<Slot<T>>();
+
+    /// Largest power-of-two slot count per chunk that fits within [`CHUNK_TARGET_BYTES`].
+    pub const CHUNK_LEN: usize = ChunkStore::<Slot<T>>::CHUNK_LEN;
+
     /// Create an empty arena with power-of-two chunks sized to the target budget.
     pub fn new() -> Self {
         Self {
-            chunks: Vec::new(),
+            store: ChunkStore::new(),
             free_head: None,
-            slots_allocated: 0,
             live_count: 0,
         }
     }
@@ -57,12 +116,12 @@ impl<T> ChunkedArena<T> {
     /// Allocate a slot for `value` and return its zero-based index.
     pub fn alloc(&mut self, value: T) -> u32 {
         if let Some(index) = self.free_head {
-            let vacant = match self.slot_mut(index) {
+            let next_free = match self.store.get_mut(index) {
                 Some(Slot::Vacant { next_free }) => Some(*next_free),
                 _ => None,
             };
-            if let Some(next_free) = vacant {
-                if let Some(slot) = self.slot_mut(index) {
+            if let Some(next_free) = next_free {
+                if let Some(slot) = self.store.get_mut(index) {
                     *slot = Slot::Occupied(value);
                 }
                 self.free_head = next_free;
@@ -76,7 +135,7 @@ impl<T> ChunkedArena<T> {
     /// Free the slot at `index`, returning its value when it was occupied.
     pub fn free(&mut self, index: u32) -> Option<T> {
         let free_head = self.free_head;
-        let slot = self.slot_mut(index)?;
+        let slot = self.store.get_mut(index)?;
         if matches!(slot, Slot::Vacant { .. }) {
             return None;
         }
@@ -97,8 +156,7 @@ impl<T> ChunkedArena<T> {
     /// Borrow the value at `index` when it is occupied.
     #[inline]
     pub fn get(&self, index: u32) -> Option<&T> {
-        let (chunk_index, offset) = self.locate(index);
-        match self.chunks.get(chunk_index)?.get(offset)? {
+        match self.store.get(index)? {
             Slot::Occupied(value) => Some(value),
             Slot::Vacant { .. } => None,
         }
@@ -107,8 +165,7 @@ impl<T> ChunkedArena<T> {
     /// Mutably borrow the value at `index` when it is occupied.
     #[inline]
     pub fn get_mut(&mut self, index: u32) -> Option<&mut T> {
-        let (chunk_index, offset) = self.locate(index);
-        match self.chunks.get_mut(chunk_index)?.get_mut(offset)? {
+        match self.store.get_mut(index)? {
             Slot::Occupied(value) => Some(value),
             Slot::Vacant { .. } => None,
         }
@@ -116,12 +173,12 @@ impl<T> ChunkedArena<T> {
 
     /// Total number of slots ever issued by this arena.
     pub fn len(&self) -> usize {
-        self.slots_allocated
+        self.store.slots_allocated
     }
 
     /// Whether no slots have been issued since construction or `clear`.
     pub fn is_empty(&self) -> bool {
-        self.slots_allocated == 0
+        self.store.slots_allocated == 0
     }
 
     /// Number of currently occupied slots.
@@ -131,49 +188,19 @@ impl<T> ChunkedArena<T> {
 
     /// Number of allocated chunks.
     pub fn chunk_count(&self) -> usize {
-        self.chunks.len()
+        self.store.chunks.len()
     }
 
     /// Drop all values and chunks and reset the arena.
     pub fn clear(&mut self) {
-        self.chunks.clear();
+        self.store.chunks.clear();
+        self.store.slots_allocated = 0;
         self.free_head = None;
-        self.slots_allocated = 0;
         self.live_count = 0;
     }
 
-    #[inline]
-    fn locate(&self, index: u32) -> (usize, usize) {
-        let index = index as usize;
-        (index >> Self::CHUNK_SHIFT, index & Self::CHUNK_MASK)
-    }
-
-    fn slot_mut(&mut self, index: u32) -> Option<&mut Slot<T>> {
-        let (chunk_index, offset) = self.locate(index);
-        self.chunks.get_mut(chunk_index)?.get_mut(offset)
-    }
-
     fn push_fresh(&mut self, value: T) -> u32 {
-        let index = u32::try_from(self.slots_allocated)
-            .expect("ChunkedArena slot index space is exhausted");
-        let chunk_index = self.slots_allocated >> Self::CHUNK_SHIFT;
-        let offset = self.slots_allocated & Self::CHUNK_MASK;
-        if offset == 0 {
-            let capacity = if self.chunks.is_empty() {
-                Self::CHUNK_LEN.min(32)
-            } else {
-                Self::CHUNK_LEN
-            };
-            self.chunks.push(Vec::with_capacity(capacity));
-        }
-        let chunk = &mut self.chunks[chunk_index];
-        debug_assert!(chunk.len() < Self::CHUNK_LEN);
-        if chunk_index == 0 && chunk.len() == chunk.capacity() && chunk.len() < Self::CHUNK_LEN {
-            let target = chunk.capacity().saturating_mul(2).min(Self::CHUNK_LEN);
-            chunk.reserve_exact(target - chunk.len());
-        }
-        chunk.push(Slot::Occupied(value));
-        self.slots_allocated += 1;
+        let index = self.store.push(Slot::Occupied(value));
         self.live_count += 1;
         index
     }
@@ -188,32 +215,20 @@ impl<T> Default for ChunkedArena<T> {
 /// Arena for node links. The generation lives in each `TreeLinks`, so a slot costs 24 bytes.
 #[derive(Debug)]
 pub struct NodeArena {
-    chunks: Vec<Vec<TreeLinks>>,
+    store: ChunkStore<TreeLinks>,
     free_head: Option<u32>,
-    slots_allocated: usize,
     live_count: usize,
 }
 
 impl NodeArena {
     /// Largest power-of-two slot count per chunk that fits within [`CHUNK_TARGET_BYTES`].
-    pub const CHUNK_LEN: usize = {
-        let raw = CHUNK_TARGET_BYTES / size_of::<TreeLinks>();
-        if raw <= 1 {
-            1
-        } else {
-            1usize << (usize::BITS - 1 - raw.leading_zeros())
-        }
-    };
-
-    const CHUNK_SHIFT: u32 = Self::CHUNK_LEN.trailing_zeros();
-    const CHUNK_MASK: usize = Self::CHUNK_LEN - 1;
+    pub const CHUNK_LEN: usize = ChunkStore::<TreeLinks>::CHUNK_LEN;
 
     /// Create an empty node arena.
     pub fn new() -> Self {
         Self {
-            chunks: Vec::new(),
+            store: ChunkStore::new(),
             free_head: None,
-            slots_allocated: 0,
             live_count: 0,
         }
     }
@@ -221,7 +236,7 @@ impl NodeArena {
     /// Allocate a node slot for `value`, preserving the generation of a reused slot.
     pub fn alloc(&mut self, mut value: TreeLinks) -> u32 {
         if let Some(index) = self.free_head {
-            let vacant = self.slot_mut(index).and_then(|slot| {
+            let vacant = self.store.get_mut(index).and_then(|slot| {
                 if !slot.vacant {
                     return None;
                 }
@@ -248,7 +263,7 @@ impl NodeArena {
     /// Free the slot at `index`, returning its links and bumping its generation.
     pub fn free(&mut self, index: u32) -> Option<TreeLinks> {
         let free_head = self.free_head;
-        let slot = self.slot_mut(index)?;
+        let slot = self.store.get_mut(index)?;
         if slot.vacant {
             return None;
         }
@@ -274,37 +289,29 @@ impl NodeArena {
     /// Return the current generation counter for `index`.
     #[inline]
     pub fn generation(&self, index: u32) -> Option<u8> {
-        let (chunk_index, offset) = self.locate(index);
-        self.chunks
-            .get(chunk_index)?
-            .get(offset)
-            .map(|l| l.generation)
+        self.store.get(index).map(|l| l.generation)
     }
 
     /// Borrow the links at `index` when the slot is occupied.
     #[inline]
     pub fn get(&self, index: u32) -> Option<&TreeLinks> {
-        let (chunk_index, offset) = self.locate(index);
-        let slot = self.chunks.get(chunk_index)?.get(offset)?;
-        (!slot.vacant).then_some(slot)
+        self.store.get(index).filter(|slot| !slot.vacant)
     }
 
     /// Mutably borrow the links at `index` when the slot is occupied.
     #[inline]
     pub fn get_mut(&mut self, index: u32) -> Option<&mut TreeLinks> {
-        let (chunk_index, offset) = self.locate(index);
-        let slot = self.chunks.get_mut(chunk_index)?.get_mut(offset)?;
-        (!slot.vacant).then_some(slot)
+        self.store.get_mut(index).filter(|slot| !slot.vacant)
     }
 
     /// Total number of slots ever issued by this arena.
     pub fn len(&self) -> usize {
-        self.slots_allocated
+        self.store.slots_allocated
     }
 
     /// Whether no slots have been issued since construction or `clear`.
     pub fn is_empty(&self) -> bool {
-        self.slots_allocated == 0
+        self.store.slots_allocated == 0
     }
 
     /// Number of currently occupied slots.
@@ -314,49 +321,19 @@ impl NodeArena {
 
     /// Number of allocated chunks.
     pub fn chunk_count(&self) -> usize {
-        self.chunks.len()
+        self.store.chunks.len()
     }
 
     /// Drop all slots and chunks and reset the arena.
     pub fn clear(&mut self) {
-        self.chunks.clear();
+        self.store.chunks.clear();
+        self.store.slots_allocated = 0;
         self.free_head = None;
-        self.slots_allocated = 0;
         self.live_count = 0;
     }
 
-    #[inline]
-    fn locate(&self, index: u32) -> (usize, usize) {
-        let index = index as usize;
-        (index >> Self::CHUNK_SHIFT, index & Self::CHUNK_MASK)
-    }
-
-    fn slot_mut(&mut self, index: u32) -> Option<&mut TreeLinks> {
-        let (chunk_index, offset) = self.locate(index);
-        self.chunks.get_mut(chunk_index)?.get_mut(offset)
-    }
-
     fn push_fresh(&mut self, value: TreeLinks) -> u32 {
-        let index =
-            u32::try_from(self.slots_allocated).expect("NodeArena slot index space is exhausted");
-        let chunk_index = self.slots_allocated >> Self::CHUNK_SHIFT;
-        let offset = self.slots_allocated & Self::CHUNK_MASK;
-        if offset == 0 {
-            let capacity = if self.chunks.is_empty() {
-                Self::CHUNK_LEN.min(32)
-            } else {
-                Self::CHUNK_LEN
-            };
-            self.chunks.push(Vec::with_capacity(capacity));
-        }
-        let chunk = &mut self.chunks[chunk_index];
-        debug_assert!(chunk.len() < Self::CHUNK_LEN);
-        if chunk_index == 0 && chunk.len() == chunk.capacity() && chunk.len() < Self::CHUNK_LEN {
-            let target = chunk.capacity().saturating_mul(2).min(Self::CHUNK_LEN);
-            chunk.reserve_exact(target - chunk.len());
-        }
-        chunk.push(value);
-        self.slots_allocated += 1;
+        let index = self.store.push(value);
         self.live_count += 1;
         index
     }
@@ -380,8 +357,8 @@ mod tests {
             assert_eq!(index, value);
         }
         assert_eq!(arena.chunk_count(), 1);
-        assert!(arena.chunks[0].capacity() <= 32);
-        assert!(arena.chunks[0].capacity() < ChunkedArena::<u32>::CHUNK_LEN);
+        assert!(arena.store.chunks[0].capacity() <= 32);
+        assert!(arena.store.chunks[0].capacity() < ChunkedArena::<u32>::CHUNK_LEN);
         assert_eq!(arena.get(9), Some(&9));
     }
 
@@ -395,11 +372,11 @@ mod tests {
             assert_eq!(index as usize, value);
         }
         assert_eq!(arena.chunk_count(), 3);
-        assert_eq!(arena.chunks[0].len(), chunk_len);
-        assert_eq!(arena.chunks[1].len(), chunk_len);
-        assert_eq!(arena.chunks[2].len(), 5);
-        assert_eq!(arena.chunks[1].capacity(), chunk_len);
-        assert_eq!(arena.chunks[2].capacity(), chunk_len);
+        assert_eq!(arena.store.chunks[0].len(), chunk_len);
+        assert_eq!(arena.store.chunks[1].len(), chunk_len);
+        assert_eq!(arena.store.chunks[2].len(), 5);
+        assert_eq!(arena.store.chunks[1].capacity(), chunk_len);
+        assert_eq!(arena.store.chunks[2].capacity(), chunk_len);
         for value in [0, chunk_len - 1, chunk_len, chunk_len * 2 - 1, total - 1] {
             assert_eq!(arena.get(value as u32), Some(&(value as u32)));
         }
