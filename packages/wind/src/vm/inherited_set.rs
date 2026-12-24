@@ -46,7 +46,13 @@ fn set_on_host_proto(
     if let Some(desc) = host.host_get_own_prop_desc(vm, handle, key)? {
         if desc.get.is_some() || desc.set.is_some() {
             if let Some(setter) = desc.set.filter(|&s| is_callable(vm, s)) {
-                vm.call_value(setter, recv, &[value], host)?;
+                vm.call_value_weighted(
+                    setter,
+                    recv,
+                    &[value],
+                    host,
+                    super::property_cold::ACCESSOR_STACK_WEIGHT,
+                )?;
                 return Ok(Some(Inherited::Handled));
             }
             if !is_window_of_global {
@@ -179,7 +185,13 @@ fn invoke_proto_setter(
             return Ok(Inherited::Handled);
         }
         if is_callable(vm, entry.setter) {
-            vm.call_value(entry.setter, recv, &[value], host)?;
+            vm.call_value_weighted(
+                entry.setter,
+                recv,
+                &[value],
+                host,
+                super::property_cold::ACCESSOR_STACK_WEIGHT,
+            )?;
             return Ok(Inherited::Handled);
         }
         return shadow(vm, recv, atom, false, strict);
