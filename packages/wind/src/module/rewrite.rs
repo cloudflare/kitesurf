@@ -98,6 +98,7 @@ pub(crate) fn compile_source(
     let immutable = collect_immutable(&program);
     let (link, body) =
         compile_linked_module(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks)?;
+    drop(program);
     vm.attach_source(first, source);
     // The graph refers to both for as long as it lives, and modules that are linked later need
     // the names that are in them.
