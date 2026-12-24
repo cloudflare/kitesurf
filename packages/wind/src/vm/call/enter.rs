@@ -5,7 +5,6 @@
 //! Calls that stay in the interpreter loop. Each looks the callee up once and hands the loop
 //! what it found, because a short function costs less than finding its parts again.
 
-use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
 use crate::compiler::bytecode::Entry;
 use crate::heap::{ElementsKind, FLAG_CTOR, ObjectKind};
@@ -13,10 +12,9 @@ use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
 
 use super::super::Vm;
 use super::super::dispatch_cold::Resume;
-use super::super::frame::{CallFrame, FRAME_IS_ASYNC, FRAME_IS_CONSTRUCT, FRAME_IS_SAMPLED};
-use super::super::instance_of::constructor_prototype;
+use super::super::frame::{CallFrame, FRAME_IS_ASYNC};
 use super::start::{Place, Target, closure_parts, find, push, target_cached};
-use super::{CallSite, instance};
+use super::CallSite;
 
 /// Pushes a plain JS closure frame when the callee needs no cold state, and tells the loop where
 /// to continue. `None` leaves everything as it was.
@@ -425,69 +423,6 @@ pub(super) fn push_known(
     let target = target_cached(vm, callee, index, chunk)
         .or_else(|| find(vm, callee, index, chunk, Entry::CALLS | Entry::ASYNC_SYNC))?;
     push_target(vm, &target, site)
-}
-
-/// Pushes a constructor frame with a fast prototype lookup and allocation. `false` leaves
-/// everything as it was, and otherwise the loop finds the frame on top.
-#[inline(never)]
-pub(crate) fn push_construct_fast(
-    vm: &mut Vm,
-    callee: ObjectId,
-    a: u8,
-    argc: u8,
-    resume_pc: u32,
-) -> bool {
-    let site = CallSite {
-        caller_base: vm.top_reg_base(),
-        a,
-        argc,
-        instr_pc: 0,
-        resume_pc,
-    };
-    let limit = vm.heap.call_limit();
-    push_construct(vm, limit, callee, site).is_some()
-}
-
-/// Does for `new` what `push_call` does for a call.
-#[inline(always)]
-pub(super) fn push_construct(
-    vm: &mut Vm,
-    limit: usize,
-    callee: ObjectId,
-    site: CallSite,
-) -> Option<CallFrame> {
-    if vm.frames.len() >= vm.top_frame()?.call_depth(limit) {
-        return None;
-    }
-    let (index, chunk, marks) = closure_parts(vm, callee)?;
-    if marks & FLAG_NON_CONSTRUCTIBLE != 0 {
-        return None;
-    }
-    let ways = if marks & FLAG_CTOR != 0 {
-        Entry::CONSTRUCTS | Entry::CONSTRUCTS_CLASS | Entry::CONSTRUCTS_DERIVED
-    } else {
-        Entry::CONSTRUCTS
-    };
-    let target = find(vm, callee, index, chunk, ways)?;
-    let (this, sampled) = if target.entry.has(Entry::CONSTRUCTS_DERIVED) {
-        (Value::EMPTY, FRAME_IS_SAMPLED)
-    } else {
-        let proto = constructor_prototype(vm, callee)?.or(vm.intrinsics.object_proto);
-        instance::create(vm, proto)
-    };
-    let base = site.window();
-    if let Some(register) = vm.regs.get_mut(base) {
-        *register = this;
-    }
-    if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = site.resume_pc;
-    }
-    let place = Place {
-        ret_dst: u16::from(site.a),
-        flags: FRAME_IS_CONSTRUCT | sampled,
-        ..Place::new(base, usize::from(site.argc))
-    };
-    Some(push(vm, &target, place))
 }
 
 #[cfg(test)]

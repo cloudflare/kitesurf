@@ -133,24 +133,19 @@ pub(crate) fn super_construct(
     Ok(value)
 }
 
-#[inline(never)]
-pub(super) fn push_field_init(vm: &mut Vm, instr_pc: u32) -> bool {
-    let Some(frame) = vm.frames.last().copied() else {
-        return false;
-    };
-    let Some(init) = field_init(vm, frame.closure) else {
-        return false;
-    };
-    let object = vm.regs[frame.reg_base as usize];
-    enter_field_init(vm, init, object, instr_pc)
-}
-
-#[inline(never)]
+#[inline(always)]
 pub(super) fn push_field_init_resume(vm: &mut Vm, instr_pc: u32) -> Option<Resume> {
-    let frame = vm.frames.last().copied()?;
-    let init = field_init(vm, frame.closure)?;
-    let object = *vm.regs.get(frame.reg_base as usize)?;
-    enter_field_init_resume(vm, init, object, instr_pc)
+    let (closure, reg_base, base) = {
+        let frame = vm.frames.last()?;
+        (
+            frame.closure,
+            frame.reg_base as usize,
+            frame.reg_end as usize,
+        )
+    };
+    let init = field_init(vm, closure)?;
+    let object = *vm.regs.get(reg_base)?;
+    enter_field_init_resume(vm, init, object, base, instr_pc)
 }
 
 /// Sets the fields of the object that the running constructor works on.

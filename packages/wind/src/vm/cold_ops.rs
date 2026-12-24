@@ -202,24 +202,6 @@ fn step_ext(
         }
         return ExtOutcome::Continue;
     }
-    if op_byte == ExtOp::SuperConstruct as u8 && args.b2() != 1 {
-        match super::call::push_super(
-            vm,
-            u16::from(args.reg0()),
-            base + usize::from(args.b0()),
-            usize::from(args.b1()),
-            instr_pc + 2,
-        ) {
-            super::call::SuperPush::Pushed => return ExtOutcome::Pushed,
-            super::call::SuperPush::Fallback => {}
-            super::call::SuperPush::OutOfFuel => {
-                return error_outcome(vm, instr_pc, exception::fuel_error());
-            }
-        }
-    }
-    if op_byte == ExtOp::InitFields as u8 && super::super_construct::push_field_init(vm, instr_pc) {
-        return ExtOutcome::Pushed;
-    }
     let Some(op) = decode_extop(op_byte) else {
         return error_outcome(
             vm,

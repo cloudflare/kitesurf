@@ -5,21 +5,21 @@
 //! Runs parent constructors in the current interpreter loop. A nested loop for each `super()`
 //! costs more than most constructors do, and it uses up the native stack.
 
-use crate::compiler::bytecode::Entry;
-use crate::heap::{FLAG_DYNAMIC_CTOR, ObjectKind};
-use crate::value::{ChunkId, ObjectId, Value};
+use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
+use crate::builtins::function::FLAG_BOUND;
+use crate::compiler::bytecode::{Entry, ExtOp};
+use crate::heap::{FLAG_CTOR, FLAG_DYNAMIC_CTOR, ObjectKind};
+use crate::value::{ObjectId, Value};
 
 use super::super::Vm;
-use super::super::call_cold::{BOUND_CHUNK_FLAG, closure_is_constructor};
+use super::super::dispatch_cold::Resume;
 use super::super::frame::{
     CallFrameCold, FRAME_HAS_COLD, FRAME_IS_CONSTRUCT, FRAME_IS_SAMPLED, FRAME_IS_SUPER,
     MAX_CALL_DEPTH,
 };
 use super::super::instance_of::constructor_prototype;
-use super::start::{Place, find, push};
-use super::{
-    CallSite, body_of, chunk_is_derived_ctor, closure_chunk, instance, is_default_derived_ctor,
-};
+use super::start::{Place, Target, closure_parts, find, push, target_cached};
+use super::{CallSite, instance, is_default_derived_ctor};
 
 /// What a constructor starts with. Its arguments are still in the registers of the caller.
 struct Start {
@@ -42,39 +42,146 @@ pub(crate) enum SuperPush {
     OutOfFuel = 2,
 }
 
+enum PushOutcome {
+    Pushed(Resume),
+    Fallback,
+    OutOfFuel,
+}
+
 enum Found {
-    Ctor(ObjectId, ChunkId),
+    Target(Target),
     None,
     OutOfFuel,
 }
 
-/// Starts the constructor that `super(...)` calls. `Fallback` leaves everything as it was, and
-/// the general path takes over. It also raises all the errors.
+/// Pushes a constructor frame with a cached target and inline allocation. `None` leaves
+/// everything as it was, and otherwise the loop resumes directly in the pushed frame.
 #[inline(never)]
-pub(crate) fn push_super(
+pub(crate) fn push_construct_fast(
+    vm: &mut Vm,
+    callee: ObjectId,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+) -> Option<Resume> {
+    let limit = vm.heap.call_limit();
+    let caller = vm.frames.last()?;
+    if vm.frames.len() >= caller.call_depth(limit) {
+        return None;
+    }
+    let site = CallSite {
+        caller_base: caller.reg_base as usize,
+        a,
+        argc,
+        instr_pc: 0,
+        resume_pc,
+    };
+    push_construct_checked(vm, callee, site)
+}
+
+/// Pushes a constructor frame after the slow path checked safe points with `limit`.
+/// `None` leaves everything as it was so the general constructor path can run.
+#[inline(always)]
+pub(super) fn push_construct(
+    vm: &mut Vm,
+    limit: usize,
+    callee: ObjectId,
+    site: CallSite,
+) -> Option<Resume> {
+    if vm.frames.len() >= vm.frames.last()?.call_depth(limit) {
+        return None;
+    }
+    push_construct_checked(vm, callee, site)
+}
+
+#[inline(always)]
+fn push_construct_checked(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Option<Resume> {
+    let (index, chunk, marks) = closure_parts(vm, callee)?;
+    if marks & FLAG_NON_CONSTRUCTIBLE != 0 {
+        return None;
+    }
+    let ways = if marks & FLAG_CTOR != 0 {
+        Entry::CONSTRUCTS | Entry::CONSTRUCTS_CLASS | Entry::CONSTRUCTS_DERIVED
+    } else {
+        Entry::CONSTRUCTS
+    };
+    let target = match target_cached(vm, callee, index, chunk) {
+        Some(target) if target.entry.has(ways) => target,
+        Some(_) => return None,
+        None => find(vm, callee, index, chunk, ways)?,
+    };
+    let (this, sampled) = if target.entry.has(Entry::CONSTRUCTS_DERIVED) {
+        (Value::EMPTY, FRAME_IS_SAMPLED)
+    } else {
+        let proto = constructor_prototype(vm, callee)?.or(vm.intrinsics.object_proto);
+        instance::create_inline(vm, proto)
+    };
+    let base = site.window();
+    if let Some(register) = vm.regs.get_mut(base) {
+        *register = this;
+    }
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.pc = site.resume_pc;
+    }
+    let place = Place {
+        ret_dst: u16::from(site.a),
+        flags: FRAME_IS_CONSTRUCT | sampled,
+        ..Place::new(base, usize::from(site.argc))
+    };
+    let frame = push(vm, &target, place);
+    Some(Resume::at_code(vm, &frame, target.code))
+}
+
+/// Enters `InitFields` or non-spread `SuperConstruct` in the running interpreter loop.
+/// Returning `None` leaves the state untouched so `cold_ops::exec_ext` takes over.
+#[inline(never)]
+pub(crate) fn push_class_ext_resume(
+    vm: &mut Vm,
+    op_byte: u8,
+    word: u32,
+    payload: u32,
+    instr_pc: u32,
+) -> Option<Resume> {
+    if op_byte == ExtOp::InitFields as u8 {
+        return super::super::super_construct::push_field_init_resume(vm, instr_pc);
+    }
+    if (payload >> 16) as u8 == 1 {
+        return None;
+    }
+    let dest = u16::from((word >> 16) as u8);
+    let arg_base = payload as u8;
+    let argc = usize::from((payload >> 8) as u8);
+    match push_super_inner(vm, dest, arg_base, argc, instr_pc + 2) {
+        PushOutcome::Pushed(resume) => Some(resume),
+        PushOutcome::Fallback | PushOutcome::OutOfFuel => None,
+    }
+}
+
+#[inline(always)]
+fn push_super_inner(
     vm: &mut Vm,
     dest: u16,
-    first: usize,
+    arg_base: u8,
     argc: usize,
     resume_pc: u32,
-) -> SuperPush {
+) -> PushOutcome {
     let Some(frame) = vm.frames.last().copied() else {
-        return SuperPush::Fallback;
+        return PushOutcome::Fallback;
     };
     let base = frame.reg_base as usize;
     let started = vm.regs.get(base).is_none_or(|this| this.is_object());
     if started || !frame.has_flag(FRAME_IS_CONSTRUCT) {
-        return SuperPush::Fallback;
+        return PushOutcome::Fallback;
     }
     let new_target = vm.new_target_of(frame);
     let header = vm.heap.header(frame.closure);
     let Some(parent) = header.proto else {
-        return SuperPush::Fallback;
+        return PushOutcome::Fallback;
     };
     let (first, argc) = if header.aux_u32 == 1 && argc == 0 {
         (base + 1, usize::from(frame.argc))
     } else {
-        (first, argc)
+        (base + usize::from(arg_base), argc)
     };
     let start = Start {
         parent,
@@ -102,37 +209,44 @@ pub(super) fn push_inherited(vm: &mut Vm, callee: ObjectId, site: CallSite) -> S
         flags: 0,
         resume_pc: site.resume_pc,
     };
-    push_constructor(vm, start)
+    match push_constructor(vm, start) {
+        PushOutcome::Pushed(_) => SuperPush::Pushed,
+        PushOutcome::Fallback => SuperPush::Fallback,
+        PushOutcome::OutOfFuel => SuperPush::OutOfFuel,
+    }
 }
 
-/// Finds the first constructor that does more than to pass its arguments on.
+/// Finds the first constructor that does more than pass its arguments on, probing the call
+/// cache first to skip repeated header, closure, and chunk-arena lookups.
 fn working_constructor(vm: &mut Vm, mut callee: ObjectId) -> Found {
     loop {
-        let header = vm.heap.header(callee);
-        if header.kind != ObjectKind::Closure
-            || header.flags & FLAG_DYNAMIC_CTOR != 0
-            || !closure_is_constructor(vm, callee)
-        {
-            return Found::None;
-        }
-        let Some(chunk) = closure_chunk(vm, callee) else {
+        let Some((index, chunk, marks)) = closure_parts(vm, callee) else {
             return Found::None;
         };
-        if !is_default_derived_ctor(vm, callee, chunk) {
-            let Ok(body) = body_of(vm, chunk) else {
-                return Found::None;
-            };
-            let bound = body.flags.0 & BOUND_CHUNK_FLAG != 0;
-            return if bound {
-                Found::None
-            } else {
-                Found::Ctor(callee, chunk)
-            };
+        if marks & (FLAG_DYNAMIC_CTOR | FLAG_NON_CONSTRUCTIBLE | FLAG_BOUND) != 0 {
+            return Found::None;
+        }
+        let ways = if marks & FLAG_CTOR != 0 {
+            Entry::CONSTRUCTS | Entry::CONSTRUCTS_CLASS | Entry::CONSTRUCTS_DERIVED
+        } else {
+            Entry::CONSTRUCTS
+        };
+        match target_cached(vm, callee, index, chunk) {
+            Some(target) if target.entry.has(ways) => return Found::Target(target),
+            Some(_) => {}
+            None => {
+                if let Some(target) = find(vm, callee, index, chunk, ways) {
+                    return Found::Target(target);
+                }
+            }
+        }
+        if marks & FLAG_CTOR == 0 || !is_default_derived_ctor(vm, callee, chunk) {
+            return Found::None;
         }
         if vm.fuel != u64::MAX && charge_ctor_hop(vm) {
             return Found::OutOfFuel;
         }
-        let Some(parent) = header.proto else {
+        let Some(parent) = vm.heap.proto_of(callee) else {
             return Found::None;
         };
         callee = parent;
@@ -147,37 +261,33 @@ fn charge_ctor_hop(vm: &mut Vm) -> bool {
     vm.charge_work(1).is_err()
 }
 
-fn push_constructor(vm: &mut Vm, start: Start) -> SuperPush {
-    let (callee, chunk) = match working_constructor(vm, start.parent) {
-        Found::Ctor(callee, chunk) => (callee, chunk),
-        Found::None => return SuperPush::Fallback,
-        Found::OutOfFuel => return SuperPush::OutOfFuel,
+fn push_constructor(vm: &mut Vm, start: Start) -> PushOutcome {
+    let target = match working_constructor(vm, start.parent) {
+        Found::Target(target) => target,
+        Found::None => return PushOutcome::Fallback,
+        Found::OutOfFuel => return PushOutcome::OutOfFuel,
     };
     if vm.frames.len() >= MAX_CALL_DEPTH {
-        return SuperPush::Fallback;
+        return PushOutcome::Fallback;
     }
-    let index = vm.heap.header(callee).payload as u32;
-    let Some(target) = find(vm, callee, index, chunk, Entry::RUNS) else {
-        return SuperPush::Fallback;
-    };
-    let (this, sampled) =
-        if target.entry.has(Entry::NEEDS_NEW_TARGET) && chunk_is_derived_ctor(vm, chunk) {
-            (Value::EMPTY, FRAME_IS_SAMPLED)
-        } else {
-            let Some(owner) = start.new_target.as_object() else {
-                return SuperPush::Fallback;
-            };
-            if !matches!(
-                vm.heap.kind_of(owner),
-                ObjectKind::Closure | ObjectKind::NativeFn
-            ) {
-                return SuperPush::Fallback;
-            }
-            let Some(proto) = constructor_prototype(vm, owner).flatten() else {
-                return SuperPush::Fallback;
-            };
-            instance::create_inline(vm, Some(proto))
+    let callee = target.closure;
+    let (this, sampled) = if target.entry.has(Entry::CONSTRUCTS_DERIVED) {
+        (Value::EMPTY, FRAME_IS_SAMPLED)
+    } else {
+        let Some(owner) = start.new_target.as_object() else {
+            return PushOutcome::Fallback;
         };
+        if !matches!(
+            vm.heap.kind_of(owner),
+            ObjectKind::Closure | ObjectKind::NativeFn
+        ) {
+            return PushOutcome::Fallback;
+        }
+        let Some(proto) = constructor_prototype(vm, owner).flatten() else {
+            return PushOutcome::Fallback;
+        };
+        instance::create_inline(vm, Some(proto))
+    };
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = start.resume_pc;
     }
@@ -199,7 +309,7 @@ fn push_constructor(vm: &mut Vm, start: Start) -> SuperPush {
         cold_idx,
         ..Place::new(base, start.argc)
     };
-    push(vm, &target, place);
+    let frame = push(vm, &target, place);
     vm.regs[base] = this;
     match start.argc {
         0 => {}
@@ -208,7 +318,7 @@ fn push_constructor(vm: &mut Vm, start: Start) -> SuperPush {
             .regs
             .copy_within(start.first..start.first + start.argc, base + 1),
     }
-    SuperPush::Pushed
+    PushOutcome::Pushed(Resume::at_code(vm, &frame, target.code))
 }
 
 #[cfg(test)]
@@ -533,5 +643,130 @@ mod tests {
         ] {
             check(source);
         }
+    }
+
+    #[test]
+    fn construct_and_super_cached_paths_survive_eviction_and_lazy() {
+        let setup = "
+            function P(a) { this.a = a }
+            class Base { x = 1; constructor(v) { this.v = v } }
+            class Sub extends Base { y = this.v + 1 }
+            class Mid extends Base { constructor(v) { super(v); this.m = v * 2 } }
+            class Hop extends Mid {}
+            class Leaf extends Hop { z = 9 }
+            class Spread extends Base { y = 4; constructor(a) { super(...a) } }
+            function runFast() {
+                let s = 0;
+                for (let i = 0; i < 10; i++) {
+                    const p = new P(i);
+                    const b = new Base(i);
+                    const u = new Sub(i);
+                    const m = new Mid(i);
+                    const l = new Leaf(i);
+                    s += p.a + b.x + b.v + u.x + u.y + m.m + l.x + l.m + l.z;
+                }
+                return s;
+            }
+            function runSpread() {
+                let s = 0;
+                for (let i = 0; i < 10; i++) {
+                    const sp = new Spread([i]);
+                    s += sp.x + sp.v + sp.y;
+                }
+                return s;
+            }
+        ";
+        let mut engine = Engine::new().expect("engine");
+        engine.eval_script(setup).expect("setup");
+        let before = total(Event::NestedRun);
+        assert_eq!(engine.eval_script("runFast()").expect("warm"), "445");
+        assert_eq!(total(Event::NestedRun) - before, 1);
+        assert_eq!(engine.eval_script("runSpread()").expect("spread"), "95");
+
+        engine.realm_mut().vm.chunks.note_eviction();
+        let before = total(Event::NestedRun);
+        assert_eq!(
+            engine.eval_script("runFast()").expect("after eviction"),
+            "445"
+        );
+        assert_eq!(total(Event::NestedRun) - before, 1);
+
+        let mut lazy = Engine::new().expect("lazy");
+        lazy.realm_mut().vm.enable_lazy_compilation_forced();
+        lazy.eval_script(setup).expect("lazy setup");
+        assert_eq!(lazy.eval_script("runFast()").expect("lazy fast"), "445");
+        assert_eq!(lazy.eval_script("runSpread()").expect("lazy spread"), "95");
+    }
+
+    #[test]
+    fn construct_and_super_bailouts_after_warmup() {
+        let actual = crate::eval_fresh(
+            "(() => {
+                class Base { x = 1; constructor(v) { this.v = v } }
+                const errs = [];
+                const attempt = (f) => { try { f(); return 'ok' } catch (e) { return e.name } };
+                const arrow = () => 1;
+                const method = { m() {} }.m;
+                async function af() {}
+                function* gf() {}
+                for (const fn of [arrow, method, af, gf]) errs.push(attempt(() => new fn()));
+                function Prim(v) { this.v = v }
+                for (let i = 0; i < 3; i++) new Prim(i);
+                Prim.prototype = 5;
+                const p1 = new Prim(4);
+                function Swapped(v) { this.v = v }
+                for (let i = 0; i < 3; i++) new Swapped(i);
+                Swapped.prototype = { tag: 7 };
+                const s1 = new Swapped(3);
+                class Bad extends Base { constructor() {} }
+                errs.push(attempt(() => new Bad()));
+                class Dyn extends Base { constructor(v) { super(v); this.d = 1 } }
+                for (let i = 0; i < 3; i++) new Dyn(i);
+                Object.setPrototypeOf(Dyn, arrow);
+                errs.push(attempt(() => new Dyn(1)));
+                Object.setPrototypeOf(Dyn, null);
+                errs.push(attempt(() => new Dyn(1)));
+                let parentCalls = 0;
+                class Count { constructor() { parentCalls++ } }
+                class Twice extends Count { constructor() { super(); super() } }
+                errs.push(attempt(() => new Twice()));
+                return [
+                    errs.join(','),
+                    s1.tag,
+                    s1.v,
+                    Object.getPrototypeOf(p1) === Object.prototype,
+                    p1.v,
+                    parentCalls,
+                ].join('|');
+            })()",
+        )
+        .expect("bailouts");
+        assert_eq!(
+            actual,
+            "TypeError,TypeError,TypeError,TypeError,ReferenceError,TypeError,TypeError,ReferenceError|7|3|true|4|2"
+        );
+    }
+
+    #[test]
+    fn super_hop_out_of_fuel_raises_fuel_error_via_fallback() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "class C0 {}
+                 let P = C0;
+                 for (let i = 0; i < 40; i++) P = class extends P {};
+                 class Leaf extends P { constructor() { super(); this.ok = 1 } }",
+            )
+            .expect("setup");
+        assert_eq!(engine.eval_script("new Leaf().ok").expect("unbounded"), "1");
+        engine.realm_mut().vm.reset_fuel(1);
+        let error = engine.eval_script("new Leaf()").expect_err("out of fuel");
+        assert_eq!(error.kind, crate::error::ErrorKind::InternalError);
+        assert_eq!(engine.realm().vm.fuel, 0);
+        engine.realm_mut().vm.reset_fuel(1);
+        let caught = engine
+            .eval_script("try { new Leaf(); 'none' } catch (e) { e.name }")
+            .expect("caught fuel error");
+        assert_eq!(caught, "InternalError");
     }
 }

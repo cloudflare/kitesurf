@@ -130,13 +130,15 @@ pub(crate) fn enter_private(
 /// Starts the function that sets the fields of `object`. It gets registers above all others, so
 /// the arguments of the constructor stay where they are, however many there are.
 pub(crate) fn enter_field_init(vm: &mut Vm, init: Value, object: Value, instr_pc: u32) -> bool {
-    enter_field_init_resume(vm, init, object, instr_pc).is_some()
+    enter_field_init_resume(vm, init, object, vm.register_top(), instr_pc).is_some()
 }
 
+#[inline(always)]
 pub(crate) fn enter_field_init_resume(
     vm: &mut Vm,
     init: Value,
     object: Value,
+    base: usize,
     instr_pc: u32,
 ) -> Option<Resume> {
     let callee = init.as_object()?;
@@ -144,7 +146,6 @@ pub(crate) fn enter_field_init_resume(
         return None;
     }
     let target = find_plain(vm, callee)?;
-    let base = vm.register_top();
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = instr_pc + 2;
     }
