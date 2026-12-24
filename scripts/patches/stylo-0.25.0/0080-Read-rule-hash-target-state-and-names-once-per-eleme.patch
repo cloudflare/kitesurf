@@ -30,6 +30,7 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  color/component.rs                            |  13 +
  color/mix.rs                                  |  10 +
  color/to_css.rs                               |  13 +
+ counter_style/mod.rs                          |   4 +-
  data.rs                                       |  32 +-
  dom.rs                                        |  10 +
  dom_apis.rs                                   | 129 ++--
@@ -39,11 +40,14 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  media_queries/media_list.rs                   |  17 +-
  parallel.rs                                   |  66 +-
  properties/cascade.rs                         | 129 +++-
- properties/declaration_block.rs               |  11 +-
+ properties/declaration_block.rs               |  14 +-
+ properties/helpers.mako.rs                    |   5 +-
  .../helpers/animated_properties.mako.rs       |  15 +-
  properties/mod.rs                             |   4 +-
- properties/properties.mako.rs                 |  60 +-
- properties_and_values/value.rs                |  51 +-
+ properties/properties.mako.rs                 |  72 ++-
+ properties_and_values/value.rs                |  53 +-
+ queries/condition.rs                          |   6 +
+ queries/feature.rs                            |   2 +-
  rule_cache.rs                                 |   3 +-
  rule_collector.rs                             |  72 ++-
  rule_tree/mod.rs                              | 203 ++++---
@@ -68,13 +72,15 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  values/generics/calc.rs                       | 138 +++--
  values/generics/color.rs                      |  15 +-
  values/generics/image.rs                      | 146 ++++-
- values/mod.rs                                 |  27 +
- values/specified/basic_shape.rs               |   3 +
+ values/mod.rs                                 |  28 +
+ values/specified/basic_shape.rs               |   7 +-
+ values/specified/box.rs                       |   3 +
  values/specified/calc.rs                      |  38 ++
  values/specified/color.rs                     |  10 +
+ values/specified/effects.rs                   |  35 +-
  values/specified/image.rs                     |  17 +
  values/specified/position.rs                  |  10 +
- 49 files changed, 2513 insertions(+), 692 deletions(-)
+ 55 files changed, 2578 insertions(+), 704 deletions(-)
 
 diff --git a/applicable_declarations.rs b/applicable_declarations.rs
 index b8de844..399b440 100644
@@ -183,6 +189,28 @@ index f23341c..a1dee61 100644
          match self.color_space {
              ColorSpace::Srgb if self.flags.contains(ColorFlags::IS_LEGACY_SRGB) => {
                  if self.has_none_components() {
+diff --git a/counter_style/mod.rs b/counter_style/mod.rs
+index 82b8647..db2ca88 100644
+--- a/counter_style/mod.rs
++++ b/counter_style/mod.rs
+@@ -284,7 +284,7 @@ pub fn parse_counter_style_body(
+         | ref system @ System::Numeric
+             if rule.descriptors.symbols.is_none() =>
+         {
+-            let system = system.to_css_string();
++            let system = crate::values::to_css_string(system);
+             Some(ContextualParseError::InvalidCounterStyleWithoutSymbols(
+                 system,
+             ))
+@@ -292,7 +292,7 @@ pub fn parse_counter_style_body(
+         ref system @ System::Alphabetic | ref system @ System::Numeric
+             if rule.descriptors.symbols.as_ref().unwrap().0.len() < 2 =>
+         {
+-            let system = system.to_css_string();
++            let system = crate::values::to_css_string(system);
+             Some(ContextualParseError::InvalidCounterStyleNotEnoughSymbols(
+                 system,
+             ))
 diff --git a/data.rs b/data.rs
 index a045440..2ba5ac1 100644
 --- a/data.rs
@@ -1218,7 +1246,7 @@ index 76e0d99..d0e1e71 100644
      unsafe fn do_apply_declaration(
          &self,
 diff --git a/properties/declaration_block.rs b/properties/declaration_block.rs
-index 3cac105..63935a5 100644
+index 3cac105..cd49fc2 100644
 --- a/properties/declaration_block.rs
 +++ b/properties/declaration_block.rs
 @@ -117,12 +117,21 @@ impl Importance {
@@ -1244,6 +1272,32 @@ index 3cac105..63935a5 100644
  impl PropertyDeclarationIdSet {
      /// Add the given property to the set.
      pub fn insert(&mut self, id: PropertyDeclarationId) -> bool {
+@@ -1559,7 +1568,8 @@ where
+ {
+     handle_first_serialization(dest, is_first_serialization)?;
+
+-    property_name.to_css(&mut CssWriter::new(dest))?;
++    let mut erased: &mut dyn Write = dest;
++    property_name.to_css(&mut CssWriter::new(&mut erased))?;
+     dest.write_str(": ")?;
+
+     append_declaration_value(dest, appendable_value)?;
+diff --git a/properties/helpers.mako.rs b/properties/helpers.mako.rs
+index ef821c4..118e7b7 100644
+--- a/properties/helpers.mako.rs
++++ b/properties/helpers.mako.rs
+@@ -631,7 +631,10 @@ pub mod ${property.ident} {
+         /// Try to serialize a given shorthand to a string.
+         pub fn to_css(declarations: &[&PropertyDeclaration], dest: &mut style_traits::CssStringWriter) -> fmt::Result {
+             match LonghandsToSerialize::from_iter(declarations.iter().cloned()) {
+-                Ok(longhands) => longhands.to_css(&mut CssWriter::new(dest)),
++                Ok(longhands) => {
++                    let mut erased: &mut dyn std::fmt::Write = dest;
++                    longhands.to_css(&mut CssWriter::new(&mut erased))
++                },
+                 Err(_) => Ok(())
+             }
+         }
 diff --git a/properties/helpers/animated_properties.mako.rs b/properties/helpers/animated_properties.mako.rs
 index 1f9c974..92e237f 100644
 --- a/properties/helpers/animated_properties.mako.rs
@@ -1303,7 +1357,7 @@ index c21bd1d..93224b8 100644
  }
 
 diff --git a/properties/properties.mako.rs b/properties/properties.mako.rs
-index 710bcf6..90065f5 100644
+index 710bcf6..d8be705 100644
 --- a/properties/properties.mako.rs
 +++ b/properties/properties.mako.rs
 @@ -58,6 +58,27 @@ impl<T> MaybeBoxed<Box<T>> for T {
@@ -1317,7 +1371,7 @@ index 710bcf6..90065f5 100644
 +    value: &T,
 +    property_id: LonghandId,
 +    context: Option<&mut resolved::Context>,
-+    dest: &mut CssWriter<'_, CssStringWriter>,
++    dest: &mut CssWriter<&mut dyn fmt::Write>,
 +) -> fmt::Result
 +where
 +    T: Clone + ToCss + ToResolvedValue,
@@ -1334,7 +1388,17 @@ index 710bcf6..90065f5 100644
  /// A module with all the code for longhand properties.
  #[allow(missing_docs)]
  pub mod longhands {
-@@ -277,7 +298,7 @@ impl PropertyDeclaration {
+@@ -260,7 +281,8 @@ impl PropertyDeclaration {
+     pub fn to_css(&self, dest: &mut CssStringWriter) -> fmt::Result {
+         use self::PropertyDeclaration::*;
+
+-        let mut dest = CssWriter::new(dest);
++        let mut erased: &mut dyn fmt::Write = dest;
++        let mut dest = CssWriter::new(&mut erased);
+         match *self {
+             % for ty, vs in groupby(data.declaration_variants, key=lambda x: x["type"]):
+             ${" | ".join("{}(ref value)".format(v["name"]) for v in vs)} => {
+@@ -277,7 +299,7 @@ impl PropertyDeclaration {
          match *self {
              % for ty, vs in groupby(data.declaration_variants, key=lambda x: x["type"]):
              ${" | ".join("{}(ref value)".format(v["name"]) for v in vs)} => {
@@ -1343,7 +1407,7 @@ index 710bcf6..90065f5 100644
              }
              % endfor
          }
-@@ -364,7 +385,7 @@ impl NonCustomPropertyId {
+@@ -364,7 +386,7 @@ impl NonCustomPropertyId {
      }
 
      /// Whether this property is enabled for all content right now.
@@ -1352,7 +1416,7 @@ index 710bcf6..90065f5 100644
      pub(super) fn enabled_for_all_content(self) -> bool {
          static EXPERIMENTAL: NonCustomPropertyIdSet = ${non_custom_property_id_set(lambda p: p.experimental(engine))};
          static ALWAYS_ENABLED: NonCustomPropertyIdSet = ${non_custom_property_id_set(
-@@ -1708,7 +1729,7 @@ impl ComputedValues {
+@@ -1708,7 +1730,7 @@ impl ComputedValues {
 
      /// Clones the computed value of a given property. Prefer `get_${prop.ident}`
      /// where a reference is enough.
@@ -1361,8 +1425,13 @@ index 710bcf6..90065f5 100644
      #[allow(non_snake_case)]
      pub fn slow_clone_${prop.ident}(
          &self,
-@@ -1738,18 +1759,16 @@ impl ComputedValues {
-         let mut dest = CssWriter::new(dest);
+@@ -1735,21 +1757,20 @@ impl ComputedValues {
+         context: Option<&mut resolved::Context>,
+         dest: &mut CssStringWriter,
+     ) -> fmt::Result {
+-        let mut dest = CssWriter::new(dest);
++        let mut erased: &mut dyn fmt::Write = dest;
++        let mut dest = CssWriter::new(&mut erased);
          let property_id = property_id.to_physical(self.writing_mode);
          match property_id {
 -            % for specified_type, props in groupby(data.longhands, key=lambda x: x.specified_type()):
@@ -1390,7 +1459,7 @@ index 710bcf6..90065f5 100644
                  // A computed `<auto-repeat>` only accepts fixed sizes, so an intrinsic
                  // auto-repeat has no computed track list to serialize.
                  if value.has_intrinsic_auto_repeat() {
-@@ -1757,14 +1776,11 @@ impl ComputedValues {
+@@ -1757,14 +1778,11 @@ impl ComputedValues {
                      return dest.write_str("none");
                  }
                  % endif
@@ -1408,7 +1477,7 @@ index 710bcf6..90065f5 100644
          }
      }
 
-@@ -1787,7 +1803,7 @@ impl ComputedValues {
+@@ -1787,7 +1805,7 @@ impl ComputedValues {
                      % endfor
                      _ => unsafe { debug_unreachable!() },
                  };
@@ -1417,8 +1486,28 @@ index 710bcf6..90065f5 100644
              }
              % endfor
          }
+@@ -2895,7 +2913,8 @@ pub struct Descriptors {
+ impl Descriptors {
+     /// Gets a descriptor in CSS syntax.
+     pub fn get(&self, id: DescriptorId, dest: &mut CssStringWriter) -> fmt::Result {
+-        let mut dest = CssWriter::new(dest);
++        let mut erased: &mut dyn fmt::Write = dest;
++        let mut dest = CssWriter::new(&mut erased);
+         match id {
+         % for descriptor in descriptors:
+             DescriptorId::${descriptor.camel_case} => self.${descriptor.ident}.to_css(&mut dest),
+@@ -2968,6 +2987,9 @@ impl ToCss for Descriptors {
+         W: fmt::Write,
+     {
+         use std::fmt::Write;
++        let mut erased: &mut dyn fmt::Write = dest;
++        let mut writer = CssWriter::new(&mut erased);
++        let dest = &mut writer;
+         % for descriptor in descriptors:
+         if let Some(ref value) = self.${descriptor.ident} {
+             dest.write_str("${descriptor.name}: ")?;
 diff --git a/properties_and_values/value.rs b/properties_and_values/value.rs
-index f9a3a94..212ae69 100644
+index f9a3a94..1dbfcf6 100644
 --- a/properties_and_values/value.rs
 +++ b/properties_and_values/value.rs
 @@ -65,6 +65,36 @@ pub type SpecifiedValueComponent = GenericValueComponent<
@@ -1467,6 +1556,15 @@ index f9a3a94..212ae69 100644
  )]
  #[animation(no_bound(Image, Url))]
  pub enum GenericValueComponent<
+@@ -281,7 +311,7 @@ where
+         }
+         let serialization_types = self.serialization_types();
+         ComputedPropertyValue::new(
+-            self.to_css_string(),
++            crate::values::to_css_string(self),
+             &self.url_data,
+             serialization_types.0,
+             serialization_types.1,
 @@ -289,6 +319,14 @@ where
      }
  }
@@ -1507,6 +1605,43 @@ index f9a3a94..212ae69 100644
  impl Animate for CustomAnimatedValue {
      fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
          if self.name != other.name {
+diff --git a/queries/condition.rs b/queries/condition.rs
+index 35fb902..2242f2d 100644
+--- a/queries/condition.rs
++++ b/queries/condition.rs
+@@ -166,6 +166,9 @@ impl ToCss for StyleQuery {
+     where
+         W: fmt::Write,
+     {
++        let mut erased: &mut dyn Write = dest;
++        let mut writer = CssWriter::new(&mut erased);
++        let dest = &mut writer;
+         match *self {
+             StyleQuery::Not(ref c) => {
+                 dest.write_str("not ")?;
+@@ -686,6 +689,9 @@ impl ToCss for QueryCondition {
+     where
+         W: fmt::Write,
+     {
++        let mut erased: &mut dyn Write = dest;
++        let mut writer = CssWriter::new(&mut erased);
++        let dest = &mut writer;
+         match *self {
+             // NOTE(emilio): QueryFeatureExpression already includes the
+             // parenthesis.
+diff --git a/queries/feature.rs b/queries/feature.rs
+index 089d561..70f56b4 100644
+--- a/queries/feature.rs
++++ b/queries/feature.rs
+@@ -80,7 +80,7 @@ macro_rules! keyword_evaluator {
+             // This unwrap is ok because the only discriminants that get
+             // back to us is the ones that `parse` produces.
+             let value: $keyword_type = ::num_traits::cast::FromPrimitive::from_u8(kw).unwrap();
+-            <$keyword_type as ::style_traits::ToCss>::to_css_string(&value)
++            $crate::values::to_css_string(&value)
+         }
+
+         fn __evaluate(
 diff --git a/rule_cache.rs b/rule_cache.rs
 index b36aada..85c75da 100644
 --- a/rule_cache.rs
@@ -5464,10 +5599,10 @@ index b249bc2..443954f 100644
  }
 
 diff --git a/values/mod.rs b/values/mod.rs
-index b8a076f..11e511b 100644
+index b8a076f..0f604e0 100644
 --- a/values/mod.rs
 +++ b/values/mod.rs
-@@ -37,6 +37,16 @@ pub mod tagged_numeric;
+@@ -37,6 +37,17 @@ pub mod tagged_numeric;
  /// A CSS float value.
  pub type CSSFloat = f32;
 
@@ -5475,7 +5610,8 @@ index b8a076f..11e511b 100644
 +/// monomorphization, so downstream crates share the single copy.
 +pub(crate) fn to_css_string<T: ToCss + ?Sized>(value: &T) -> String {
 +    let mut s = String::new();
-+    if value.to_css(&mut CssWriter::new(&mut s)).is_err() {
++    let mut erased: &mut dyn Write = &mut s;
++    if value.to_css(&mut CssWriter::new(&mut erased)).is_err() {
 +        unreachable!("writing CSS into a String cannot fail");
 +    }
 +    s
@@ -5484,7 +5620,7 @@ index b8a076f..11e511b 100644
  /// Normalizes a float value to zero after a set of operations that might turn
  /// it into NaN.
  #[inline]
-@@ -255,6 +265,7 @@ where
+@@ -255,6 +266,7 @@ where
  }
 
  /// Serialize a specified dimension with unit, calc, and NaN/infinity handling (if enabled)
@@ -5492,7 +5628,7 @@ index b8a076f..11e511b 100644
  pub fn serialize_specified_dimension<W>(
      v: f32,
      unit: &str,
-@@ -264,6 +275,18 @@ pub fn serialize_specified_dimension<W>(
+@@ -264,6 +276,18 @@ pub fn serialize_specified_dimension<W>(
  where
      W: Write,
  {
@@ -5511,7 +5647,7 @@ index b8a076f..11e511b 100644
      if was_calc {
          dest.write_str("calc(")?;
      }
-@@ -744,6 +767,10 @@ impl CustomIdent {
+@@ -744,6 +768,10 @@ impl CustomIdent {
  }
 
  impl ToCss for CustomIdent {
@@ -5523,7 +5659,7 @@ index b8a076f..11e511b 100644
      where
          W: Write,
 diff --git a/values/specified/basic_shape.rs b/values/specified/basic_shape.rs
-index a31ff4c..cfa3aaa 100644
+index a31ff4c..742803f 100644
 --- a/values/specified/basic_shape.rs
 +++ b/values/specified/basic_shape.rs
 @@ -44,6 +44,9 @@ pub type ShapeOutside = generic::GenericShapeOutside<BasicShape, Image>;
@@ -5536,6 +5672,38 @@ index a31ff4c..cfa3aaa 100644
  /// The specified value of `inset()`.
  pub type InsetRect = generic::GenericInsetRect<LengthPercentage>;
 
+@@ -905,7 +908,7 @@ impl generic::AxisEndPoint<AxisPosition, LengthPercentage> {
+             | AxisPositionKeyword::YEnd),
+         ) = &x
+         {
+-            let _ = Token::Ident(x.to_css_string().into());
++            let _ = Token::Ident(crate::values::to_css_string(&x).into());
+             return Err(ParseError::unexpected_token());
+         }
+         Ok(Self::ToPosition(x))
+@@ -930,7 +933,7 @@ impl generic::AxisEndPoint<AxisPosition, LengthPercentage> {
+         ) = &y
+         {
+             // Return an error if we parsed a different keyword.
+-            let _ = Token::Ident(y.to_css_string().into());
++            let _ = Token::Ident(crate::values::to_css_string(&y).into());
+             return Err(ParseError::unexpected_token());
+         }
+         Ok(Self::ToPosition(y))
+diff --git a/values/specified/box.rs b/values/specified/box.rs
+index 22c2801..c2bac06 100644
+--- a/values/specified/box.rs
++++ b/values/specified/box.rs
+@@ -543,6 +543,9 @@ impl ToCss for Display {
+     where
+         W: fmt::Write,
+     {
++        let mut erased: &mut dyn Write = dest;
++        let mut writer = CssWriter::new(&mut erased);
++        let dest = &mut writer;
+         let outside = self.outside();
+         let inside = self.inside();
+         match *self {
 diff --git a/values/specified/calc.rs b/values/specified/calc.rs
 index cf82d55..f7ff581 100644
 --- a/values/specified/calc.rs
@@ -5618,6 +5786,56 @@ index 484ce4f..7a5d002 100644
          match *self {
              Color::CurrentColor => dest.write_str("currentcolor"),
              Color::Absolute(ref absolute) => absolute.to_css(dest),
+diff --git a/values/specified/effects.rs b/values/specified/effects.rs
+index 55a79f2..505b0b3 100644
+--- a/values/specified/effects.rs
++++ b/values/specified/effects.rs
+@@ -503,7 +503,6 @@ impl ToComputedValue for SimpleShadow {
+     Serialize,
+     SpecifiedValueInfo,
+     ToComputedValue,
+-    ToCss,
+     ToResolvedValue,
+     ToShmem,
+     ToTyped,
+@@ -528,3 +527,37 @@ pub enum Blend {
+     Luminosity,
+     PlusLighter,
+ }
++
++impl style_traits::ToCss for Blend {
++    fn to_css_string(&self) -> String {
++        crate::values::to_css_string(self)
++    }
++
++    fn to_css<W>(&self, dest: &mut style_traits::CssWriter<W>) -> std::fmt::Result
++    where
++        W: std::fmt::Write,
++    {
++        const KEYWORDS: [&str; 17] = [
++            "normal",
++            "multiply",
++            "screen",
++            "overlay",
++            "darken",
++            "lighten",
++            "color-dodge",
++            "color-burn",
++            "hard-light",
++            "soft-light",
++            "difference",
++            "exclusion",
++            "hue",
++            "saturation",
++            "color",
++            "luminosity",
++            "plus-lighter",
++        ];
++        let mut erased: &mut dyn std::fmt::Write = dest;
++        let mut writer = style_traits::CssWriter::new(&mut erased);
++        std::fmt::Write::write_str(&mut writer, KEYWORDS[*self as usize])
++    }
++}
 diff --git a/values/specified/image.rs b/values/specified/image.rs
 index c3f6d63..74780e1 100644
 --- a/values/specified/image.rs
