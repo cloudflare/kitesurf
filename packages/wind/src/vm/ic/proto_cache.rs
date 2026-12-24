@@ -709,7 +709,9 @@ pub(super) fn find_by_name(vm: &mut Vm, id: ObjectId, atom: Atom) -> Value {
     }
     // Only functions have a say in what their own `prototype` is. For all other names the place
     // of the property is the whole answer, and that is what most sites get here for.
-    let missing = if header.shape.is_dynamic() && atom != vm.atom_prototype {
+    let missing = if header.shape == ShapeId::EMPTY {
+        !creates_on_first_use(vm, header, atom)
+    } else if header.shape.is_dynamic() && atom != vm.atom_prototype {
         match place(vm, header.shape, atom) {
             Some(slot) if slot.flags.is_accessor() => return Value::EMPTY,
             Some(slot) => return read_own_slot(vm, id, header, slot.offset),

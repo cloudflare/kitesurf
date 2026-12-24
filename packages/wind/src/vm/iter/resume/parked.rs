@@ -89,14 +89,14 @@ pub(super) fn park_on_stack(
     instr_pc: u32,
     value: Value,
 ) -> Option<ExtOutcome> {
+    let count = vm.frames.last().map_or(u16::MAX, |frame| frame.cold_idx);
+    if count == u16::MAX {
+        return None;
+    }
     let mut data = vm
         .heap
         .generators
         .get_raw_mut_storing(payload, Value::UNDEFINED)?;
-    let count = data.saved.len();
-    if count == 0 || count >= usize::from(u16::MAX) {
-        return None;
-    }
     if data.flags != 0 {
         data.flags &= GEN_FLAG_ASYNC;
         if let Some(extra) = data.extra.as_deref_mut() {
@@ -109,7 +109,6 @@ pub(super) fn park_on_stack(
     let mut frame = vm.frames.pop()?;
     let dest = frame.ret_dst;
     frame.pc = instr_pc + 2;
-    frame.cold_idx = count as u16;
     let owner_depth = vm.frames.len() as u32;
     if let Some(caller) = vm.frames.last_mut() {
         caller.flags |= FRAME_HAS_PARKED;
@@ -229,20 +228,35 @@ pub(crate) fn spill_parked(vm: &mut Vm) {
     let payload = vm.heap.kind_payload_of(parked.generator).1;
     let base = parked.frame.reg_base as usize;
     let count = usize::from(parked.frame.cold_idx);
-    let gc = if let Some(mut data) = vm
+    let Some(regs) = vm.regs.get(base..base + count) else {
+        return;
+    };
+    let sized = vm
         .heap
         .generators
-        .get_raw_mut_storing(payload, Value::UNDEFINED)
-        && let Some(regs) = vm.regs.get(base..base + count)
-    {
+        .get_raw(payload)
+        .is_some_and(|data| data.saved.len() == count);
+    if sized {
+        let gc = if let Some(mut data) = vm
+            .heap
+            .generators
+            .get_raw_mut_storing(payload, Value::UNDEFINED)
+        {
+            data.state = GeneratorState::SuspendedYield;
+            data.pc = parked.frame.pc;
+            data.reg = parked.reg;
+            save_values(regs, &mut data.saved)
+        } else {
+            false
+        };
+        if gc {
+            vm.heap.generators.note_write(payload);
+        }
+    } else if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
         data.state = GeneratorState::SuspendedYield;
         data.pc = parked.frame.pc;
         data.reg = parked.reg;
-        save_values(regs, &mut data.saved)
-    } else {
-        false
-    };
-    if gc {
-        vm.heap.generators.note_write(payload);
+        data.saved.clear();
+        data.saved.extend_from_slice(regs);
     }
 }

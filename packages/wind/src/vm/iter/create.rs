@@ -7,12 +7,27 @@
 
 use super::gen_impl::*;
 use super::*;
+use crate::builtins::function::FLAG_BOUND;
 use crate::builtins::object::own_entry;
+use crate::compiler::bytecode::ChunkFlags;
+use crate::heap::FLAG_CTOR;
+use crate::heap::data::GEN_FLAG_INLINE_THIS;
 
 pub(super) fn plain_proto(vm: &mut Vm, closure: ObjectId) -> Option<ObjectId> {
     let shared = vm.intrinsics.generator.proto?;
     let proto = crate::vm::instance_of::constructor_prototype(vm, closure)??;
     (vm.heap.proto_of(proto) == Some(shared)).then_some(proto)
+}
+
+fn start_storage(this: Value, args: &[Value]) -> (u8, u32, Vec<Value>) {
+    if args.is_empty() && (this.is_undefined() || this.is_object()) {
+        let raw = this.as_object().map_or(0, ObjectId::raw);
+        return (GEN_FLAG_INLINE_THIS, raw, Vec::new());
+    }
+    let mut saved = Vec::with_capacity(1 + args.len());
+    saved.push(this);
+    saved.extend_from_slice(args);
+    (0, 0, saved)
 }
 
 /// Creates the generator of a function whose parameters need no code of their own. `None` is
@@ -30,13 +45,22 @@ pub(super) fn create_plain(
         return None;
     }
     let proto = plain_proto(vm, closure)?;
-    let size = chunk_max_regs(vm, chunk).max(args.len() + 1);
-    let mut saved = Vec::with_capacity(size);
-    saved.push(this);
-    saved.extend_from_slice(args);
-    saved.resize(size, Value::UNDEFINED);
+    Some(alloc_start(vm, closure, Some(proto), this, args, argc))
+}
+
+/// Allocates an unstarted sync generator using `start_storage`, so first-call and
+/// custom-prototype fallbacks avoid a `saved` buffer just like `try_call_generator`.
+pub(super) fn alloc_start(
+    vm: &mut Vm,
+    closure: ObjectId,
+    proto: Option<ObjectId>,
+    this: Value,
+    args: &[Value],
+    argc: u16,
+) -> Value {
+    let (flags, pc, saved) = start_storage(this, args);
     let mut header = ObjHeader::new(ObjectKind::Generator);
-    header.proto = Some(proto);
+    header.proto = proto.or(vm.intrinsics.object_proto);
     let base = vm.enter_roots();
     vm.root_temp(Value::from_object(closure));
     vm.root_temp(this);
@@ -47,14 +71,117 @@ pub(super) fn create_plain(
     let value = Value::from_object(id);
     vm.root_temp(value);
     let payload = vm.heap.generators.alloc_raw(GeneratorData {
+        flags,
         argc,
+        pc,
         closure: Some(closure),
         saved,
         ..GeneratorData::default()
     });
     vm.heap.set_payload(id, u64::from(payload));
     vm.exit_roots(base);
-    Some(value)
+    value
+}
+
+/// Creates a plain sync generator directly from the caller's register window, skipping
+/// `call_other`, the second `CallCache` miss, `push_js_frame`, and `SmallVec` arg copies.
+#[inline(never)]
+pub(crate) fn try_call_generator(vm: &mut Vm, callee: ObjectId, slot: usize, argc: u8) -> bool {
+    let Some(&[payload, word]) = vm.heap.cells.get(callee.raw() as usize + 1) else {
+        return false;
+    };
+    if (word >> 16) & 0xFF != ObjectKind::Closure as u64
+        || (word as u16) & (FLAG_CTOR | FLAG_BOUND) != 0
+    {
+        return false;
+    }
+    let chunk = match core::num::NonZeroU32::new((payload >> 32) as u32) {
+        Some(raw) => ChunkId::new(raw),
+        None => match vm
+            .heap
+            .closures
+            .get_raw(payload as u32)
+            .and_then(|d| d.chunk)
+        {
+            Some(chunk) => chunk,
+            None => return false,
+        },
+    };
+    let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
+        return false;
+    };
+    let flags = body.flags;
+    if !flags.has(ChunkFlags::GENERATOR)
+        || flags.has(ChunkFlags::ASYNC)
+        || body.body_start != 0
+        || body.lazy_id().is_some()
+    {
+        return false;
+    }
+    let end = slot + 2 + usize::from(argc);
+    if end > vm.regs.len() {
+        return false;
+    }
+    let mut this = vm.regs[slot + 1];
+    if !flags.has(ChunkFlags::STRICT | ChunkFlags::ARROW) && !this.is_object() {
+        if !this.is_nullish() {
+            return false;
+        }
+        let Some(global) = vm.global_object else {
+            return false;
+        };
+        this = Value::from_object(global);
+    }
+    let Some(proto) = plain_proto(vm, callee) else {
+        return false;
+    };
+    let mut header = ObjHeader::new(ObjectKind::Generator);
+    header.proto = Some(proto);
+    let id = vm.rooted_alloc_object(SlabClass::Class0, header);
+    let (gen_flags, pc, saved) = start_storage(this, &vm.regs[slot + 2..end]);
+    let gen_raw = vm.heap.generators.alloc_raw(GeneratorData {
+        flags: gen_flags,
+        argc: u16::from(argc),
+        pc,
+        closure: Some(callee),
+        saved,
+        ..GeneratorData::default()
+    });
+    vm.heap.set_payload(id, u64::from(gen_raw));
+    vm.regs[slot] = Value::from_object(id);
+    true
+}
+
+/// Copies the registers of a generator to its frame. In a `yield*` it does not touch them, so the
+/// saved ones stay valid. One left out here would keep an old value alive until the next `store`.
+pub(super) fn restore(registers: &mut [Value], saved: &[Value]) {
+    let count = saved.len().min(registers.len());
+    registers[..count].copy_from_slice(&saved[..count]);
+    registers[count..].fill(Value::UNDEFINED);
+}
+
+/// Restores a generator's saved or inline-receiver registers into its frame, clearing
+/// `GEN_FLAG_INLINE_THIS` and any undersized startup `saved` buffer so yields size it once.
+#[inline(always)]
+pub(super) fn take_start_or_saved(
+    data: &mut GeneratorData,
+    registers: &mut [Value],
+    started: bool,
+) {
+    if let Some(this) = data.inline_this() {
+        if let Some((first, rest)) = registers.split_first_mut() {
+            *first = this;
+            rest.fill(Value::UNDEFINED);
+        }
+        data.flags &= !GEN_FLAG_INLINE_THIS;
+        data.pc = 0;
+    } else {
+        super::resume::move_back(&mut data.saved, registers);
+        if !started && data.saved.len() < registers.len() {
+            data.saved.clear();
+        }
+    }
+    data.state = GeneratorState::Executing;
 }
 
 /// Remembers the original methods that generators have or inherit, for the steps and loops

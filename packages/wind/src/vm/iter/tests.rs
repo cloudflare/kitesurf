@@ -269,3 +269,223 @@ fn async_generator_return_rows_match_v8() {
         assert_eq!(run_settled(setup, query), *expected, "{setup}");
     }
 }
+
+#[test]
+fn generator_start_semantics_match_v8() {
+    let source = r#"
+var out = [];
+function* defGen({ a = (out.push("default"), "default") } = {}, b = (out.push("b"), "b")) {
+  out.push("body");
+  yield 15;
+}
+var dg = defGen();
+out.push("after-call");
+out.push(dg.next().value);
+function* pGen() { yield 1; }
+var customProto = { tag: "custom" };
+Object.setPrototypeOf(customProto, Object.getPrototypeOf(pGen.prototype));
+pGen.prototype = customProto;
+var pg = pGen();
+out.push(Object.getPrototypeOf(pg) === customProto);
+out.push(pg.tag);
+out.push(pg.next().value);
+pGen.prototype = 123;
+var pg2 = pGen();
+out.push(Object.getPrototypeOf(pg2) === Object.getPrototypeOf(customProto));
+out.push(pg2.next().value);
+function* nGen() { yield 1; yield 2; }
+var g4 = nGen();
+g4.next = function() { return 99; };
+out.push(g4.next());
+var g5 = nGen();
+g5[Symbol.iterator] = function() { return [0][Symbol.iterator](); };
+out.push([...g5][0]);
+function* rGen() { yield 1; }
+var rg = rGen();
+var rr = rg.return(42);
+out.push(rr.value, rr.done, rg.next().done);
+var tg = rGen();
+try { tg.throw("boom"); } catch (e) { out.push("caught:" + e); }
+out.push(tg.next().done);
+function* sloppyGen() {
+  yield [this === globalThis, typeof this, arguments.length, arguments[0], arguments[1]].join(":");
+}
+function* strictGen() {
+  "use strict";
+  yield [this, arguments.length, arguments[0], arguments[1]].join(":");
+}
+out.push(sloppyGen().next().value);
+out.push(sloppyGen.call(42, 1, 2).next().value);
+out.push(strictGen().next().value);
+out.push(strictGen.call(null, 1, 2).next().value);
+out.push(strictGen.call(42).next().value);
+class C {
+  constructor() { this.v = 5; }
+  *m(x = 0) { yield this.v + x; }
+}
+var c = new C();
+out.push(c.m().next().value);
+out.push(c.m(3).next().value);
+var bound = C.prototype.m.bind({ v: 10 }, 4);
+out.push(bound().next().value);
+try { new rGen(); } catch (e) { out.push("new:" + e.name); }
+var sg;
+function* selfResume() {
+  try { sg.next(); } catch (e) { out.push("self:" + e.name); }
+  yield 1;
+}
+sg = selfResume();
+sg.next();
+out.join("|");
+"#;
+    let result = crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+    let expected = concat!(
+        "default|b|after-call|body|15|true|custom|1|true|1|99|0|42|true|true|",
+        "caught:boom|true|true:object:0::|false:object:2:1:2|:0::|:2:1:2|42:0::|",
+        "5|8|14|new:TypeError|self:TypeError"
+    );
+    assert_eq!(result, expected);
+}
+
+#[test]
+fn generator_prototype_method_replacements_and_nested_gc() {
+    let mut realm = Realm::new().expect("realm");
+    let mut host = DefaultHost;
+    let methods = r#"
+var out = [];
+var gp = Object.getPrototypeOf((function*(){}).prototype);
+var origNext = gp.next;
+var origReturn = gp.return;
+var origIter = gp[Symbol.iterator];
+var counts = [0, 0, 0];
+gp.next = function(v) {
+  counts[0]++;
+  var r = origNext.call(this, v);
+  if (!r.done) out.push("n:" + r.value);
+  return r;
+};
+function* g() { yield 1; yield 2; }
+var it = g();
+it.next(); it.next(); it.next();
+gp.next = origNext;
+gp.return = function(v) {
+  counts[1]++;
+  var r = origReturn.call(this, v);
+  out.push("r:" + r.value);
+  return r;
+};
+function* rg() { try { yield 1; } finally { return 1; } }
+for (var x of rg()) { break; }
+gp.return = origReturn;
+gp[Symbol.iterator] = function() {
+  counts[2]++;
+  var i = 0;
+  return {
+    next: function() {
+      i++;
+      if (i <= 2) { out.push("i:" + i); return { value: i, done: false }; }
+      return { value: undefined, done: true };
+    }
+  };
+};
+for (var y of g()) {}
+gp[Symbol.iterator] = origIter;
+out.join("|") + "|counts=" + counts.join(",");
+"#;
+    let value = realm
+        .vm
+        .eval_source(methods, &mut host)
+        .unwrap_or_else(|e| panic!("{methods}: {e}"));
+    let text = crate::vm::ops::to_string_value_with_host(&mut realm.vm, &mut host, value)
+        .expect("toString");
+    let id = text.as_string().expect("string");
+    let actual = String::from_utf16_lossy(&realm.vm.heap.string_code_units(id));
+    assert_eq!(actual, "n:1|n:2|r:1|i:1|i:2|counts=3,1,1");
+    let setup = r#"
+var unstarted = [];
+for (var i = 0; i < 64; i++) {
+  var rec = {
+    base: 10,
+    *leaf(x) { yield x; },
+    *make() {
+      for (var v of [1]) {
+        yield* this.leaf(v);
+      }
+      yield this.base;
+    }
+  };
+  unstarted.push(rec.make());
+}
+rec = null;
+"#;
+    realm
+        .vm
+        .eval_source(setup, &mut host)
+        .unwrap_or_else(|e| panic!("{setup}: {e}"));
+    realm.vm.collect_garbage(&mut host);
+    let query = r#"
+var sum = 0;
+for (var i = 0; i < 64; i++) sum += unstarted[i].next().value;
+var later = unstarted[63].next().value + unstarted[0].next().value;
+"sum=" + sum + ",later=" + later;
+"#;
+    let value = realm
+        .vm
+        .eval_source(query, &mut host)
+        .unwrap_or_else(|e| panic!("{query}: {e}"));
+    let text = crate::vm::ops::to_string_value_with_host(&mut realm.vm, &mut host, value)
+        .expect("toString");
+    let id = text.as_string().expect("string");
+    let actual = String::from_utf16_lossy(&realm.vm.heap.string_code_units(id));
+    assert_eq!(actual, "sum=64,later=20");
+    assert_eq!(realm.vm.heap.miscounted(), []);
+}
+
+#[test]
+fn unstarted_zero_arg_generator_has_empty_saved_buffer() {
+    let mut realm = Realm::new().expect("realm");
+    let mut host = DefaultHost;
+    let setup = r#"
+var o = {
+  v: 9,
+  *m() { let a = 1, b = 2, c = 3; yield this.v + a + b + c; }
+};
+var g = o.m();
+var g2 = o.m();
+"#;
+    realm
+        .vm
+        .eval_source(setup, &mut host)
+        .unwrap_or_else(|e| panic!("{setup}: {e}"));
+    realm.vm.collect_garbage(&mut host);
+    for name in ["g", "g2"] {
+        let value = realm
+            .vm
+            .eval_source(name, &mut host)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let id = value.as_object().expect("generator object");
+        assert_eq!(
+            realm.vm.heap.kind_of(id),
+            crate::heap::ObjectKind::Generator
+        );
+        let payload = realm.vm.heap.header(id).payload as u32;
+        let data = realm
+            .vm
+            .heap
+            .generators
+            .get_raw(payload)
+            .expect("generator data");
+        assert_eq!(data.saved.capacity(), 0, "{name}");
+        assert!(data.inline_this().is_some(), "{name}");
+    }
+    let value = realm
+        .vm
+        .eval_source("g.next().value + g2.next().value", &mut host)
+        .expect("next");
+    let text = crate::vm::ops::to_string_value_with_host(&mut realm.vm, &mut host, value)
+        .expect("toString");
+    let id = text.as_string().expect("string");
+    let actual = String::from_utf16_lossy(&realm.vm.heap.string_code_units(id));
+    assert_eq!(actual, "30");
+    assert!(realm.vm.heap.miscounted().is_empty());
+}
