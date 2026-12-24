@@ -289,8 +289,6 @@ const KEYWORD_DATA: [(&[u8], Kw); 36] = [
     (b"with", Kw::With),
 ];
 
-static KEYWORDS: [(&[u8], Kw); 36] = KEYWORD_DATA;
-
 const fn keyword_lengths() -> [u16; 256] {
     let mut table = [0u16; 256];
     let mut i = 0usize;
@@ -311,30 +309,68 @@ pub(super) fn maybe_keyword(first: u8, len: usize) -> bool {
 
 pub(super) fn keyword_or_ident(bytes: &[u8]) -> TokenKind {
     let ident = TokenKind::Ident { has_escape: false };
-    let Some(&first) = bytes.first() else {
-        return ident;
-    };
-    let len = bytes.len();
-    if !(2..=10).contains(&len) || (KEYWORD_LENGTHS[first as usize] & (1u16 << (len - 2))) == 0 {
-        return ident;
-    }
-    let group = match first {
-        b'b' => &KEYWORDS[0..1],
-        b'c' => &KEYWORDS[1..6],
-        b'd' => &KEYWORDS[6..10],
-        b'e' => &KEYWORDS[10..14],
-        b'f' => &KEYWORDS[14..18],
-        b'i' => &KEYWORDS[18..22],
-        b'n' => &KEYWORDS[22..24],
-        b'r' => &KEYWORDS[24..25],
-        b's' => &KEYWORDS[25..27],
-        b't' => &KEYWORDS[27..32],
-        b'v' => &KEYWORDS[32..34],
-        b'w' => &KEYWORDS[34..36],
+    let kw = match bytes.len() {
+        2 => match bytes {
+            b"do" => Kw::Do,
+            b"if" => Kw::If,
+            b"in" => Kw::In,
+            _ => return ident,
+        },
+        3 => match bytes {
+            b"for" => Kw::For,
+            b"new" => Kw::New,
+            b"try" => Kw::Try,
+            b"var" => Kw::Var,
+            _ => return ident,
+        },
+        4 => match bytes {
+            b"case" => Kw::Case,
+            b"else" => Kw::Else,
+            b"enum" => Kw::Enum,
+            b"null" => Kw::Null,
+            b"this" => Kw::This,
+            b"true" => Kw::True,
+            b"void" => Kw::Void,
+            b"with" => Kw::With,
+            _ => return ident,
+        },
+        5 => match bytes {
+            b"break" => Kw::Break,
+            b"catch" => Kw::Catch,
+            b"class" => Kw::Class,
+            b"const" => Kw::Const,
+            b"false" => Kw::False,
+            b"super" => Kw::Super,
+            b"throw" => Kw::Throw,
+            b"while" => Kw::While,
+            _ => return ident,
+        },
+        6 => match bytes {
+            b"delete" => Kw::Delete,
+            b"export" => Kw::Export,
+            b"import" => Kw::Import,
+            b"return" => Kw::Return,
+            b"switch" => Kw::Switch,
+            b"typeof" => Kw::Typeof,
+            _ => return ident,
+        },
+        7 => match bytes {
+            b"default" => Kw::Default,
+            b"extends" => Kw::Extends,
+            b"finally" => Kw::Finally,
+            _ => return ident,
+        },
+        8 => match bytes {
+            b"continue" => Kw::Continue,
+            b"debugger" => Kw::Debugger,
+            b"function" => Kw::Function,
+            _ => return ident,
+        },
+        10 => match bytes {
+            b"instanceof" => Kw::Instanceof,
+            _ => return ident,
+        },
         _ => return ident,
     };
-    group
-        .iter()
-        .find_map(|(word, kw)| (*word == bytes).then_some(*kw))
-        .map_or(ident, TokenKind::Keyword)
+    TokenKind::Keyword(kw)
 }
