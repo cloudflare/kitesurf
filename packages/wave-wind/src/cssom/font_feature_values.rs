@@ -36,8 +36,10 @@ fn ffv_family(text: &str) -> String {
     unquoted.to_owned()
 }
 
-fn parse_ffv_blocks(text: &str) -> Vec<(String, Vec<(String, Vec<u32>)>)> {
-    let mut blocks: Vec<(String, Vec<(String, Vec<u32>)>)> = Vec::new();
+type FfvBlock = (String, Vec<(String, Vec<u32>)>);
+
+fn parse_ffv_blocks(text: &str) -> Vec<FfvBlock> {
+    let mut blocks: Vec<FfvBlock> = Vec::new();
     for inner in split_top_level_rules(rule_body(text)) {
         let Some(kind) = at_keyword(&inner) else {
             continue;
@@ -85,7 +87,7 @@ fn serialize_ffv_family(name: &str) -> String {
     }
 }
 
-fn serialize_ffv_rule(family: &str, blocks: &[(String, Vec<(String, Vec<u32>)>)]) -> String {
+fn serialize_ffv_rule(family: &str, blocks: &[FfvBlock]) -> String {
     let mut out = String::from("@font-feature-values ");
     out.push_str(&serialize_ffv_family(family));
     out.push_str(" {");

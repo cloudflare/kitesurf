@@ -66,7 +66,7 @@ fn set_sheet_css(
         .into_iter()
         .filter(|rule| at_keyword(rule).as_deref() != Some("import"))
         .collect();
-    let owner = with_state(|s| sheet_owner(&s, h));
+    let owner = with_state(|s| sheet_owner(s, h));
     with_state_mut(|s| {
         write_sheet_rules(s, h, rules.clone());
         refresh_style_element_text(s, owner, &rules);
@@ -234,7 +234,7 @@ fn js_style_sheet_disabled_set(
 ) -> Result<Value, JsError> {
     let h = sheet_handle(vm, this)?;
     let disabled = is_truthy(args.first().copied().unwrap_or(Value::UNDEFINED));
-    let owner = with_state(|s| sheet_owner(&s, h));
+    let owner = with_state(|s| sheet_owner(s, h));
     with_state_mut(|s| {
         if let Some(HostObjData::StyleSheet { disabled: slot, .. }) = s.host_objs.get_mut(h) {
             *slot = disabled;
@@ -298,7 +298,7 @@ fn js_style_sheet_title_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let h = sheet_handle(vm, this)?;
-    let owner = with_state(|s| sheet_owner(&s, h));
+    let owner = with_state(|s| sheet_owner(s, h));
     let Some(node) = owner else {
         return Ok(Value::NULL);
     };
@@ -377,7 +377,7 @@ fn insert_sheet_rule_at(
     rule: String,
     index: i32,
 ) -> Result<i32, JsError> {
-    let mut rules = with_state(|s| normalized_sheet_rules(&s, h));
+    let mut rules = with_state(|s| normalized_sheet_rules(s, h));
     let len = rules.len() as i32;
     if index < 0 || index > len {
         return Err(throw_dom_exception(
@@ -407,7 +407,7 @@ fn insert_sheet_rule_at(
         ));
     }
     rules.insert(index as usize, rule);
-    let owner = with_state(|s| sheet_owner(&s, h));
+    let owner = with_state(|s| sheet_owner(s, h));
     with_state_mut(|s| {
         write_sheet_rules(s, h, rules.clone());
         refresh_style_element_text(s, owner, &rules);
@@ -424,7 +424,7 @@ fn delete_sheet_rule_at(
     this: Value,
     index: i32,
 ) -> Result<(), JsError> {
-    let mut rules = with_state(|s| normalized_sheet_rules(&s, h));
+    let mut rules = with_state(|s| normalized_sheet_rules(s, h));
     if index < 0 || index >= rules.len() as i32 {
         return Err(throw_dom_exception(
             vm,
@@ -434,7 +434,7 @@ fn delete_sheet_rule_at(
         ));
     }
     rules.remove(index as usize);
-    let owner = with_state(|s| sheet_owner(&s, h));
+    let owner = with_state(|s| sheet_owner(s, h));
     with_state_mut(|s| {
         write_sheet_rules(s, h, rules.clone());
         refresh_style_element_text(s, owner, &rules);
@@ -502,7 +502,7 @@ pub(super) fn js_style_sheet_add_rule(
     let index = if args.len() > 2 && !args[2].is_undefined() {
         arg_i32(vm, args, 2, 0)
     } else {
-        with_state(|s| normalized_sheet_rules(&s, h).len() as i32)
+        with_state(|s| normalized_sheet_rules(s, h).len() as i32)
     };
     let _ = insert_sheet_rule_at(vm, host, h, this, rule, index)?;
     Ok(Value::from_i32(-1))

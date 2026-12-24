@@ -1,0 +1,680 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Window global properties, scroll helpers, event handlers and installer.
+
+use wind::error::JsError;
+use wind::host::HostHooks;
+use wind::value::Value;
+use wind::vm::{NativeFnPtr, Vm, is_callable, set_property};
+
+use crate::events::TargetKey;
+use crate::state::{install_accessor, install_data, install_method, with_state, with_state_mut};
+use crate::traits::WaveDocument;
+
+use super::helpers::{
+    arg, arg_string, get_global_prop, get_prop_bool, get_prop_named, global_object_id,
+    global_object_value, registry_get, set_prop_named, str_value, to_bool, value_to_number,
+    value_to_string, viewport_size,
+};
+use super::event_init::create_event_obj;
+use super::event_dispatch::{dispatch_event_override, dispatch_window_event_value};
+use super::timers::{
+    cancel_animation_frame, cancel_idle_callback, clear_timer, queue_microtask_native,
+    request_animation_frame, request_idle_callback, set_immediate, set_interval, set_timeout,
+    timer_schedule,
+};
+use super::selection::get_selection;
+use super::dom_exception::throw_dom_exception;
+use super::encoding::{atob_native, btoa_native, structured_clone_native};
+
+// ---------------------------------------------------------------------------
+// Window global wiring
+// ---------------------------------------------------------------------------
+
+pub(super) fn window_document_getter(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let value = with_state_mut(|s| {
+        let root = s.page.document_root();
+        s.wrap_node(vm, root)
+    });
+    Ok(value)
+}
+
+pub(super) fn window_inner_width_getter(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let (w, _) = viewport_size();
+    Ok(Value::from_number(w))
+}
+
+pub(super) fn window_inner_height_getter(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let (_, h) = viewport_size();
+    Ok(Value::from_number(h))
+}
+
+pub(super) fn window_device_pixel_ratio_getter(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::from_i32(1))
+}
+
+pub(super) fn window_scroll_x_getter(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::from_number(with_state(|s| s.scroll_x)))
+}
+
+pub(super) fn window_scroll_y_getter(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::from_number(with_state(|s| s.scroll_y)))
+}
+
+pub(super) fn window_origin_getter(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let origin = with_state(|s| s.url.origin().ascii_serialization());
+    Ok(str_value(vm, &origin))
+}
+
+pub(super) fn window_name_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let value = get_global_prop(vm, host, "__ks_window_name")?;
+    if value.is_undefined() {
+        Ok(str_value(vm, ""))
+    } else {
+        Ok(value)
+    }
+}
+
+pub(super) fn window_name_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let text = arg_string(vm, host, args, 0)?;
+    let value = str_value(vm, &text);
+    let global = global_object_id(vm);
+    let atom = vm.intern("__ks_window_name");
+    let _ = set_property(vm, host, Value::from_object(global), atom, value, false);
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn window_closed_getter(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::FALSE)
+}
+
+pub(super) fn window_null_getter(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::NULL)
+}
+
+pub(super) fn window_zero_getter(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::from_i32(0))
+}
+
+pub(super) fn window_event_getter(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(with_state(|s| s.events.current_event))
+}
+
+pub(super) fn apply_window_scroll(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    relative: bool,
+) -> Result<Value, JsError> {
+    let (mut x, mut y) = with_state(|s| (s.scroll_x, s.scroll_y));
+    let first = arg(args, 0);
+    if first.is_object() {
+        if let Ok(left) = get_prop_named(vm, host, first, "left")
+            && !left.is_undefined()
+        {
+            let n = value_to_number(vm, host, left).unwrap_or(0.0);
+            x = if relative { x + n } else { n };
+        }
+        if let Ok(top) = get_prop_named(vm, host, first, "top")
+            && !top.is_undefined()
+        {
+            let n = value_to_number(vm, host, top).unwrap_or(0.0);
+            y = if relative { y + n } else { n };
+        }
+    } else {
+        let nx = value_to_number(vm, host, first).unwrap_or(f64::NAN);
+        let ny = value_to_number(vm, host, arg(args, 1)).unwrap_or(f64::NAN);
+        if nx.is_finite() {
+            x = if relative { x + nx } else { nx };
+        }
+        if ny.is_finite() {
+            y = if relative { y + ny } else { ny };
+        }
+    }
+    with_state_mut(|s| {
+        s.scroll_x = x.max(0.0);
+        s.scroll_y = y.max(0.0);
+    });
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn window_scroll_to(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    apply_window_scroll(vm, host, args, false)
+}
+
+pub(super) fn window_scroll_by(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    apply_window_scroll(vm, host, args, true)
+}
+
+pub(super) fn window_add_event_listener(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let event_type = arg_string(vm, host, args, 0)?;
+    let callback = arg(args, 1);
+    if callback.is_nullish() {
+        return Ok(Value::UNDEFINED);
+    }
+    let options = arg(args, 2);
+    let (capture, once, passive) = if options.is_object() {
+        (
+            get_prop_bool(vm, host, options, "capture"),
+            get_prop_bool(vm, host, options, "once"),
+            get_prop_bool(vm, host, options, "passive"),
+        )
+    } else {
+        (to_bool(vm, options), false, false)
+    };
+    let atom = vm.intern(&event_type);
+    with_state_mut(|s| {
+        s.events.add_listener(
+            TargetKey::Window,
+            atom,
+            &event_type,
+            callback,
+            capture,
+            once,
+            passive,
+        );
+    });
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn window_remove_event_listener(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let event_type = arg_string(vm, host, args, 0)?;
+    let callback = arg(args, 1);
+    let options = arg(args, 2);
+    let capture = if options.is_object() {
+        get_prop_bool(vm, host, options, "capture")
+    } else {
+        to_bool(vm, options)
+    };
+    let atom = vm.intern(&event_type);
+    with_state_mut(|s| {
+        s.events
+            .remove_listener(TargetKey::Window, atom, callback, capture);
+    });
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn window_dispatch_event(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let target = if this.is_object() {
+        this
+    } else {
+        global_object_value(vm)
+    };
+    dispatch_event_override(vm, host, target, args)
+}
+
+pub(super) fn window_report_error(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let error = arg(args, 0);
+    let message = value_to_string(vm, host, error).unwrap_or_default();
+    with_state_mut(|s| s.errors.push(message.clone()));
+    let event = create_event_obj(vm, host, "ErrorEvent", "error", false, true);
+    if event.is_object() {
+        let message_val = str_value(vm, &message);
+        let _ = set_prop_named(vm, host, event, "message", message_val);
+        let _ = set_prop_named(vm, host, event, "error", error);
+        let _ = dispatch_window_event_value(vm, host, event);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn window_post_message(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let data = arg(args, 0);
+    let origin = with_state(|s| s.url.origin().ascii_serialization());
+    let origin_val = str_value(vm, &origin);
+    let deliver = registry_get(vm, host, "windowDeliver")?;
+    let _ = timer_schedule(vm, 0.0, None, deliver, vec![data, origin_val], false);
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn window_noop(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn window_get_selection(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(get_selection(vm, host))
+}
+
+pub(super) fn window_confirm(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::FALSE)
+}
+
+pub(super) fn window_prompt(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::NULL)
+}
+
+pub(super) fn window_open(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let url = if arg(args, 0).is_undefined() {
+        String::new()
+    } else {
+        arg_string(vm, host, args, 0)?
+    };
+    if with_state(|s| s.resolve_url(&url)).is_none() {
+        return Err(throw_dom_exception(vm, host, "SyntaxError", "Invalid URL"));
+    }
+    Ok(Value::NULL)
+}
+
+macro_rules! window_on_handler_pair {
+    ($get:ident, $set:ident, $event:literal) => {
+        fn $get(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            _this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let atom = vm.intern($event);
+            Ok(with_state(|s| {
+                s.events.get_inline_handler(TargetKey::Window, atom)
+            }))
+        }
+        fn $set(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            _this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let atom = vm.intern($event);
+            let handler = arg(args, 0);
+            with_state_mut(|s| {
+                s.events
+                    .set_inline_handler(TargetKey::Window, atom, handler)
+            });
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+
+window_on_handler_pair!(win_onload_get, win_onload_set, "load");
+window_on_handler_pair!(win_onerror_get, win_onerror_set, "error");
+window_on_handler_pair!(win_onhashchange_get, win_onhashchange_set, "hashchange");
+window_on_handler_pair!(win_onpopstate_get, win_onpopstate_set, "popstate");
+window_on_handler_pair!(win_onmessage_get, win_onmessage_set, "message");
+window_on_handler_pair!(
+    win_onmessageerror_get,
+    win_onmessageerror_set,
+    "messageerror"
+);
+window_on_handler_pair!(win_onresize_get, win_onresize_set, "resize");
+window_on_handler_pair!(win_onscroll_get, win_onscroll_set, "scroll");
+window_on_handler_pair!(
+    win_onbeforeunload_get,
+    win_onbeforeunload_set,
+    "beforeunload"
+);
+window_on_handler_pair!(win_onunload_get, win_onunload_set, "unload");
+window_on_handler_pair!(win_onpageshow_get, win_onpageshow_set, "pageshow");
+window_on_handler_pair!(win_onpagehide_get, win_onpagehide_set, "pagehide");
+window_on_handler_pair!(win_onfocus_get, win_onfocus_set, "focus");
+window_on_handler_pair!(win_onblur_get, win_onblur_set, "blur");
+window_on_handler_pair!(win_onstorage_get, win_onstorage_set, "storage");
+window_on_handler_pair!(win_ononline_get, win_ononline_set, "online");
+window_on_handler_pair!(win_onoffline_get, win_onoffline_set, "offline");
+window_on_handler_pair!(
+    win_onrejectionhandled_get,
+    win_onrejectionhandled_set,
+    "rejectionhandled"
+);
+window_on_handler_pair!(
+    win_onunhandledrejection_get,
+    win_onunhandledrejection_set,
+    "unhandledrejection"
+);
+
+pub(super) fn install_window(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let global = global_object_id(vm);
+    with_state_mut(|s| s.window_obj = Some(global));
+    let global_val = Value::from_object(global);
+    for name in ["window", "self", "top", "parent", "frames"] {
+        install_data(vm, host, global, name, global_val, true, true, true);
+    }
+    for (name, get, set) in [
+        (
+            "onload",
+            win_onload_get as NativeFnPtr,
+            win_onload_set as NativeFnPtr,
+        ),
+        ("onerror", win_onerror_get, win_onerror_set),
+        ("onhashchange", win_onhashchange_get, win_onhashchange_set),
+        ("onpopstate", win_onpopstate_get, win_onpopstate_set),
+        ("onmessage", win_onmessage_get, win_onmessage_set),
+        (
+            "onmessageerror",
+            win_onmessageerror_get,
+            win_onmessageerror_set,
+        ),
+        ("onresize", win_onresize_get, win_onresize_set),
+        ("onscroll", win_onscroll_get, win_onscroll_set),
+        (
+            "onbeforeunload",
+            win_onbeforeunload_get,
+            win_onbeforeunload_set,
+        ),
+        ("onunload", win_onunload_get, win_onunload_set),
+        ("onpageshow", win_onpageshow_get, win_onpageshow_set),
+        ("onpagehide", win_onpagehide_get, win_onpagehide_set),
+        ("onfocus", win_onfocus_get, win_onfocus_set),
+        ("onblur", win_onblur_get, win_onblur_set),
+        ("onstorage", win_onstorage_get, win_onstorage_set),
+        ("ononline", win_ononline_get, win_ononline_set),
+        ("onoffline", win_onoffline_get, win_onoffline_set),
+        (
+            "onrejectionhandled",
+            win_onrejectionhandled_get,
+            win_onrejectionhandled_set,
+        ),
+        (
+            "onunhandledrejection",
+            win_onunhandledrejection_get,
+            win_onunhandledrejection_set,
+        ),
+    ] {
+        install_accessor(vm, host, global, name, Some(get), Some(set));
+    }
+    install_accessor(
+        vm,
+        host,
+        global,
+        "document",
+        Some(window_document_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        global,
+        "innerWidth",
+        Some(window_inner_width_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        global,
+        "outerWidth",
+        Some(window_inner_width_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        global,
+        "innerHeight",
+        Some(window_inner_height_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        global,
+        "outerHeight",
+        Some(window_inner_height_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        global,
+        "devicePixelRatio",
+        Some(window_device_pixel_ratio_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        global,
+        "scrollX",
+        Some(window_scroll_x_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        global,
+        "scrollY",
+        Some(window_scroll_y_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        global,
+        "pageXOffset",
+        Some(window_scroll_x_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        global,
+        "pageYOffset",
+        Some(window_scroll_y_getter),
+        None,
+    );
+    install_accessor(vm, host, global, "origin", Some(window_origin_getter), None);
+    install_accessor(
+        vm,
+        host,
+        global,
+        "name",
+        Some(window_name_getter),
+        Some(window_name_setter),
+    );
+    install_accessor(vm, host, global, "closed", Some(window_closed_getter), None);
+    install_accessor(vm, host, global, "opener", Some(window_null_getter), None);
+    install_accessor(
+        vm,
+        host,
+        global,
+        "frameElement",
+        Some(window_null_getter),
+        None,
+    );
+    install_accessor(vm, host, global, "length", Some(window_zero_getter), None);
+    install_accessor(vm, host, global, "event", Some(window_event_getter), None);
+    install_method(vm, host, global, "scroll", window_scroll_to);
+    install_method(vm, host, global, "scrollTo", window_scroll_to);
+    install_method(vm, host, global, "scrollBy", window_scroll_by);
+
+    let existing_add = get_global_prop(vm, host, "addEventListener").unwrap_or(Value::UNDEFINED);
+    if !is_callable(vm, existing_add) {
+        install_method(
+            vm,
+            host,
+            global,
+            "addEventListener",
+            window_add_event_listener,
+        );
+    }
+    let existing_remove =
+        get_global_prop(vm, host, "removeEventListener").unwrap_or(Value::UNDEFINED);
+    if !is_callable(vm, existing_remove) {
+        install_method(
+            vm,
+            host,
+            global,
+            "removeEventListener",
+            window_remove_event_listener,
+        );
+    }
+    let existing_dispatch = get_global_prop(vm, host, "dispatchEvent").unwrap_or(Value::UNDEFINED);
+    if !is_callable(vm, existing_dispatch) {
+        install_method(vm, host, global, "dispatchEvent", window_dispatch_event);
+    }
+
+    install_method(vm, host, global, "reportError", window_report_error);
+    install_method(vm, host, global, "postMessage", window_post_message);
+    install_method(vm, host, global, "alert", window_noop);
+    install_method(vm, host, global, "confirm", window_confirm);
+    install_method(vm, host, global, "prompt", window_prompt);
+    install_method(vm, host, global, "focus", window_noop);
+    install_method(vm, host, global, "blur", window_noop);
+    install_method(vm, host, global, "print", window_noop);
+    install_method(vm, host, global, "stop", window_noop);
+    install_method(vm, host, global, "close", window_noop);
+    install_method(vm, host, global, "open", window_open);
+    install_method(vm, host, global, "getSelection", window_get_selection);
+
+    install_method(vm, host, global, "setTimeout", set_timeout);
+    install_method(vm, host, global, "clearTimeout", clear_timer);
+    install_method(vm, host, global, "setInterval", set_interval);
+    install_method(vm, host, global, "clearInterval", clear_timer);
+    install_method(
+        vm,
+        host,
+        global,
+        "requestAnimationFrame",
+        request_animation_frame,
+    );
+    install_method(
+        vm,
+        host,
+        global,
+        "cancelAnimationFrame",
+        cancel_animation_frame,
+    );
+    install_method(
+        vm,
+        host,
+        global,
+        "requestIdleCallback",
+        request_idle_callback,
+    );
+    install_method(vm, host, global, "cancelIdleCallback", cancel_idle_callback);
+    install_method(vm, host, global, "setImmediate", set_immediate);
+    install_method(vm, host, global, "clearImmediate", clear_timer);
+    let existing_microtask =
+        get_global_prop(vm, host, "queueMicrotask").unwrap_or(Value::UNDEFINED);
+    if !is_callable(vm, existing_microtask) {
+        install_method(vm, host, global, "queueMicrotask", queue_microtask_native);
+    }
+    install_method(vm, host, global, "btoa", btoa_native);
+    install_method(vm, host, global, "atob", atob_native);
+    install_method(vm, host, global, "structuredClone", structured_clone_native);
+}

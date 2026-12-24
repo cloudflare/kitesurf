@@ -2,11 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! `wave-wind`: Drop-V8 page runtime — Wind JS engine + Rust DOM Traits directly over Wave
-//! (`wave-dom`, `wave-layout`, `wave-paint`, `wave-text`) inside one single Wasm module.
-//!
-//! Zero JS `dom-shim`. Zero `wasm-bindgen` per-DOM-call glue.
-//! Untouched Wave DOM nodes cost 0 bytes in Wind; touched nodes cost 32 B (`SlabClass::Class0`).
+//! `wave-wind`: Drop-V8 page runtime — Wind JS engine + Rust DOM Traits over Wave
+//! (`wave-dom`, `wave-layout`, `wave-paint`, `wave-text`) in one Wasm module.
+//! Zero JS `dom-shim`, zero `wasm-bindgen` glue. Untouched Wave DOM nodes cost 0 B in Wind;
+//! touched nodes cost 32 B (`SlabClass::Class0`).
 
 pub mod cdp;
 pub mod cssom;
@@ -76,7 +75,11 @@ impl WaveWindEngine {
     /// Creates a fresh Wind realm with all Rust DOM Traits + Web APIs installed directly on Wind.
     pub fn new(width: f32, height: f32) -> Result<Self, JsError> {
         let mut realm = Realm::new()?;
-        let state = Rc::new(RefCell::new(WaveWindState::new(&mut realm.vm, width, height)));
+        let state = Rc::new(RefCell::new(WaveWindState::new(
+            &mut realm.vm,
+            width,
+            height,
+        )));
         let mut host = WaveWindHost::new(Rc::clone(&state));
         {
             let _guard = StateGuard::enter(&state);
@@ -89,7 +92,13 @@ impl WaveWindEngine {
     }
 
     /// Registers an offline/preloaded subresource (`url -> response`) for hermetic page runs.
-    pub fn preload_resource(&mut self, url: impl Into<String>, status: u16, content_type: impl Into<String>, body: Vec<u8>) {
+    pub fn preload_resource(
+        &mut self,
+        url: impl Into<String>,
+        status: u16,
+        content_type: impl Into<String>,
+        body: Vec<u8>,
+    ) {
         self.state.borrow_mut().preloaded_resources.insert(
             url.into(),
             FetchResponse {
@@ -101,17 +110,11 @@ impl WaveWindEngine {
     }
 
     /// Returns true when the exact same response is already stored for `url`.
-    pub fn has_preloaded(
-        &self,
-        url: &str,
-        status: u16,
-        content_type: &str,
-        body: &[u8],
-    ) -> bool {
+    pub fn has_preloaded(&self, url: &str, status: u16, content_type: &str, body: &[u8]) -> bool {
         let s = self.state.borrow();
-        s.preloaded_resources.get(url).is_some_and(|r| {
-            r.status == status && r.content_type == content_type && r.body == body
-        })
+        s.preloaded_resources
+            .get(url)
+            .is_some_and(|r| r.status == status && r.content_type == content_type && r.body == body)
     }
 
     /// Navigates to `url_str` with `html`, loads external `<link rel="stylesheet">` and `<script>`
@@ -161,7 +164,7 @@ impl WaveWindEngine {
             }
         }
 
-        // Load linked `<link rel="stylesheet" href="...">` stylesheets from preloaded/host resources.
+        // Load linked `<link rel="stylesheet" href="...">` stylesheets from preloaded resources.
         let linked_styles = self.collect_linked_stylesheets();
         for (node, href) in linked_styles {
             let fetched = self
@@ -190,7 +193,7 @@ impl WaveWindEngine {
                 }
             }
 
-            // Execute any scripts dynamically appended during initial execution (e.g., webpack chunks).
+            // Execute scripts dynamically appended during initial execution (e.g. webpack chunks).
             for _ in 0..64 {
                 let _ = self.dispatch_pending_links(&mut host);
                 let next_batch: Vec<NodeId> = {
@@ -298,7 +301,14 @@ impl WaveWindEngine {
             }
         }
         let mut collected = false;
-        if self.realm.vm.heap.alloc_count().saturating_sub(allocs_before) >= GC_EVAL_ALLOCS {
+        if self
+            .realm
+            .vm
+            .heap
+            .alloc_count()
+            .saturating_sub(allocs_before)
+            >= GC_EVAL_ALLOCS
+        {
             let _ = self.realm.vm.collect_garbage(&mut host);
             collected = true;
         }
@@ -386,8 +396,12 @@ impl WaveWindEngine {
                 .get_attribute(node, &markup5ever::local_name!("rel"))
                 .map(|(_, v)| v.to_owned())
                 .unwrap_or_default();
-            if rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet"))
-                && let Some((_, href)) = s.page.get_attribute(node, &markup5ever::local_name!("href"))
+            if rel
+                .split_ascii_whitespace()
+                .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+                && let Some((_, href)) = s
+                    .page
+                    .get_attribute(node, &markup5ever::local_name!("href"))
             {
                 out.push((node, href.to_owned()));
             }
@@ -514,14 +528,8 @@ impl WaveWindEngine {
 
     fn dispatch_node_event(&mut self, node: NodeId, event_type: &str, host: &mut WaveWindHost) {
         let target_val = self.state.borrow_mut().wrap_node(&mut self.realm.vm, node);
-        let ev = web_apis::create_event_obj(
-            &mut self.realm.vm,
-            host,
-            "Event",
-            event_type,
-            false,
-            false,
-        );
+        let ev =
+            web_apis::create_event_obj(&mut self.realm.vm, host, "Event", event_type, false, false);
         let _ = dom_bindings::dispatch_event_on(
             &mut self.realm.vm,
             host,
@@ -545,8 +553,12 @@ impl WaveWindEngine {
 
     fn dispatch_doc_event(&mut self, event_type: &str, host: &mut WaveWindHost) {
         let doc_root = self.state.borrow().page.document_root();
-        let target_val = self.state.borrow_mut().wrap_node(&mut self.realm.vm, doc_root);
-        let ev = web_apis::create_event_obj(&mut self.realm.vm, host, "Event", event_type, true, false);
+        let target_val = self
+            .state
+            .borrow_mut()
+            .wrap_node(&mut self.realm.vm, doc_root);
+        let ev =
+            web_apis::create_event_obj(&mut self.realm.vm, host, "Event", event_type, true, false);
         let _ = dom_bindings::dispatch_event_on(
             &mut self.realm.vm,
             host,
@@ -558,7 +570,8 @@ impl WaveWindEngine {
 
     fn dispatch_window_event(&mut self, event_type: &str, host: &mut WaveWindHost) {
         let win_val = Value::from_object(self.realm.vm.global_object.expect("global object"));
-        let ev = web_apis::create_event_obj(&mut self.realm.vm, host, "Event", event_type, false, false);
+        let ev =
+            web_apis::create_event_obj(&mut self.realm.vm, host, "Event", event_type, false, false);
         let _ = dom_bindings::dispatch_event_on(
             &mut self.realm.vm,
             host,
@@ -607,6 +620,8 @@ pub extern "C" fn ww_alloc(len: usize) -> *mut u8 {
     ptr
 }
 
+/// # Safety
+/// `ptr` must point to `len` writable bytes allocated by `ww_alloc`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ww_dealloc(ptr: *mut u8, len: usize) {
     if !ptr.is_null() && len > 0 {
@@ -629,6 +644,8 @@ pub extern "C" fn ww_init(width: f32, height: f32) -> i32 {
     }
 }
 
+/// # Safety
+/// `url`, `ct` and `body` pointer/length pairs must be valid slices for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ww_preload(
     url_ptr: *const u8,
@@ -639,7 +656,8 @@ pub unsafe extern "C" fn ww_preload(
     body_len: usize,
     status: u16,
 ) -> i32 {
-    let url = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(url_ptr, url_len)) };
+    let url =
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(url_ptr, url_len)) };
     let ct = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ct_ptr, ct_len)) };
     // wave-text uses fallback font metrics and never reads preloaded font bytes, so skip
     // storing them to save ~1.46 MB on font-heavy pages.
@@ -708,6 +726,8 @@ fn json_string(s: &str) -> String {
     out
 }
 
+/// # Safety
+/// `url` and `html` pointer/length pairs must be valid UTF-8 slices for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ww_load_page(
     url_ptr: *const u8,
@@ -717,8 +737,10 @@ pub unsafe extern "C" fn ww_load_page(
     run_scripts: u32,
     paint: u32,
 ) -> usize {
-    let url = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(url_ptr, url_len)) };
-    let html = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(html_ptr, html_len)) };
+    let url =
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(url_ptr, url_len)) };
+    let html =
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(html_ptr, html_len)) };
     WASM_LAST_RESULT.with(|r| *r.borrow_mut() = Vec::new());
     WASM_ENGINE.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -763,9 +785,12 @@ pub unsafe extern "C" fn ww_load_page(
     })
 }
 
+/// # Safety
+/// `src_ptr` must point to `src_len` bytes of valid UTF-8 for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ww_eval(src_ptr: *const u8, src_len: usize) -> usize {
-    let src = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(src_ptr, src_len)) };
+    let src =
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(src_ptr, src_len)) };
     drop_large_last_result();
     WASM_ENGINE.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -800,6 +825,8 @@ pub extern "C" fn ww_render_ksc0() -> usize {
     })
 }
 
+/// # Safety
+/// `method` and `params` pointer/length pairs must be valid UTF-8 slices for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ww_cdp(
     method_ptr: *const u8,
@@ -807,10 +834,12 @@ pub unsafe extern "C" fn ww_cdp(
     params_ptr: *const u8,
     params_len: usize,
 ) -> usize {
-    let method =
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(method_ptr, method_len)) };
-    let params =
-        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(params_ptr, params_len)) };
+    let method = unsafe {
+        std::str::from_utf8_unchecked(std::slice::from_raw_parts(method_ptr, method_len))
+    };
+    let params = unsafe {
+        std::str::from_utf8_unchecked(std::slice::from_raw_parts(params_ptr, params_len))
+    };
     drop_large_last_result();
     WASM_ENGINE.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -924,7 +953,8 @@ mod tests {
     #[test]
     fn svg_attribute_case_is_preserved() {
         let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
-        let html = r#"<!doctype html><html><body><svg id="s" viewBox="0 0 24 24"></svg></body></html>"#;
+        let html =
+            r#"<!doctype html><html><body><svg id="s" viewBox="0 0 24 24"></svg></body></html>"#;
         let metrics = engine.load_page("https://example.test/", html, &[], false, false);
         assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
 

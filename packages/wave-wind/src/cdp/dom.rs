@@ -161,8 +161,8 @@ fn element_identity(page: &WavePage, node: NodeId) -> (String, String, String) {
     (local.clone(), local, String::new())
 }
 
-fn append_children<'a>(
-    fields: &mut Vec<(&'a str, Json)>,
+fn append_children(
+    fields: &mut Vec<(&str, Json)>,
     page: &WavePage,
     children: Vec<NodeId>,
     depth: i64,

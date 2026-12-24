@@ -3,11 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Shared runtime state for the Drop-V8 Wind + Wave engine:
-//! - Dense `Vec<Option<ObjectId>>` reflector table (0 B untouched, 32 B Class0 touched)
-//! - Prototype registry (`EventTarget` -> `Node` -> `Element` -> `HTMLElement` -> subclasses)
-//! - Dynamic host object table (`CSSStyleDeclaration`, `DOMTokenList`, `DOMStringMap`, `Storage`,
-//!   `URL`, `URLSearchParams`, `Range`, `TreeWalker`, `MutationObserver`, `ResizeObserver`,
-//!   `IntersectionObserver`, `MediaQueryList`, `CSSStyleSheet`)
+//! - Dense reflector table (0 B untouched, 32 B Class0 touched) and prototype registry
+//! - Dynamic host objects (`CSSStyleDeclaration`, `DOMTokenList`, `URL`, observers, etc.)
 //! - `WaveWindHost` implementing Wind's `HostHooks<Vm>` with GC wrapper preservation!
 
 use std::cell::RefCell;
@@ -630,7 +627,7 @@ pub struct FetchResponse {
     pub body: Vec<u8>,
 }
 
-/// Dynamic observer state (MutationObserver, ResizeObserver, IntersectionObserver) owned by `observers.rs`.
+/// Dynamic observer state owned by `observers.rs` (Mutation/Resize/IntersectionObserver).
 #[derive(Default)]
 pub struct ObserverRegistry {
     pub next_id: u32,
@@ -720,6 +717,8 @@ impl ObserverRegistry {
 }
 
 /// Complete per-page Drop-V8 runtime state.
+pub type FetchHook = Box<dyn FnMut(&str, &str) -> Option<FetchResponse>>;
+
 pub struct WaveWindState {
     pub page: WavePage,
     pub strings: StringBridge,
@@ -749,7 +748,7 @@ pub struct WaveWindState {
     /// Preloaded offline subresources (`url -> FetchResponse`) for hermetic recordings & tests.
     pub preloaded_resources: FxHashMap<String, FetchResponse>,
     /// Optional dynamic fetch callback (e.g. from workerd thin shell).
-    pub fetch_hook: Option<Box<dyn FnMut(&str, &str) -> Option<FetchResponse>>>,
+    pub fetch_hook: Option<FetchHook>,
     /// Window global object id.
     pub window_obj: Option<ObjectId>,
     /// Cached `location` / `history` / `navigator` / `performance` / `selection` objects.
@@ -1153,6 +1152,7 @@ pub fn install_accessor(
 }
 
 /// Defines a data property on `target`.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub fn install_data(
     vm: &mut Vm,

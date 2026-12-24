@@ -1,0 +1,595 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! `location` and `history` objects, navigation helpers and prototype installers.
+
+use url::Url;
+use wind::error::JsError;
+use wind::host::{HostHooks, PropDesc};
+use wind::value::Value;
+use wind::vm::{Vm, define_own_property};
+
+use crate::state::{
+    install_accessor, install_ctor, install_data, install_method, make_js_array, make_proto,
+    type_error, with_state, with_state_mut,
+};
+use crate::strings::intern_js_str;
+
+use super::helpers::{
+    arg, arg_string, get_hidden, global_object_id, illegal_constructor, new_object_with_proto,
+    set_hidden, set_prop_named, str_value, this_obj, value_to_number, value_to_string,
+};
+use super::event_init::create_event_obj;
+use super::event_dispatch::dispatch_window_event_value;
+use super::dom_exception::throw_dom_exception;
+
+// ---------------------------------------------------------------------------
+// location and history
+// ---------------------------------------------------------------------------
+
+pub(super) fn dispatch_hashchange(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    old_url: &str,
+    new_url: &str,
+) -> Result<(), JsError> {
+    let event = create_event_obj(vm, host, "HashChangeEvent", "hashchange", false, false);
+    if event.is_object() {
+        let old_val = str_value(vm, old_url);
+        let new_val = str_value(vm, new_url);
+        let _ = set_prop_named(vm, host, event, "oldURL", old_val);
+        let _ = set_prop_named(vm, host, event, "newURL", new_val);
+        let _ = dispatch_window_event_value(vm, host, event);
+    }
+    Ok(())
+}
+
+pub(super) fn location_href_getter(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let text = with_state(|s| s.url.to_string());
+    Ok(str_value(vm, &text))
+}
+
+pub(super) fn location_href_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let input = arg_string(vm, host, args, 0)?;
+    let resolved = with_state(|s| s.resolve_url(&input));
+    let Some(new_url) = resolved else {
+        return Err(throw_dom_exception(vm, host, "SyntaxError", "Invalid URL"));
+    };
+    let old_url = with_state(|s| s.url.clone());
+    let mut old_no_frag = old_url.clone();
+    old_no_frag.set_fragment(None);
+    let mut new_no_frag = new_url.clone();
+    new_no_frag.set_fragment(None);
+    with_state_mut(|s| s.url = new_url.clone());
+    if old_no_frag == new_no_frag && old_url != new_url {
+        dispatch_hashchange(vm, host, old_url.as_str(), new_url.as_str())?;
+    }
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn location_string_getter(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+    f: fn(&Url) -> String,
+) -> Result<Value, JsError> {
+    let text = with_state(|s| f(&s.url));
+    Ok(str_value(vm, &text))
+}
+
+pub(super) fn location_protocol_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    location_string_getter(vm, host, this, args, |u| format!("{}:", u.scheme()))
+}
+
+pub(super) fn location_host_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    location_string_getter(vm, host, this, args, |u| match u.host_str() {
+        Some(h) => match u.port() {
+            Some(p) => format!("{h}:{p}"),
+            None => h.to_owned(),
+        },
+        None => String::new(),
+    })
+}
+
+pub(super) fn location_hostname_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    location_string_getter(vm, host, this, args, |u| {
+        u.host_str().unwrap_or("").to_owned()
+    })
+}
+
+pub(super) fn location_port_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    location_string_getter(vm, host, this, args, |u| {
+        u.port().map(|p| p.to_string()).unwrap_or_default()
+    })
+}
+
+pub(super) fn location_pathname_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    location_string_getter(vm, host, this, args, |u| u.path().to_owned())
+}
+
+pub(super) fn location_search_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    location_string_getter(vm, host, this, args, |u| {
+        u.query().map(|q| format!("?{q}")).unwrap_or_default()
+    })
+}
+
+pub(super) fn location_hash_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    location_string_getter(vm, host, this, args, |u| {
+        u.fragment().map(|f| format!("#{f}")).unwrap_or_default()
+    })
+}
+
+pub(super) fn location_origin_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    location_string_getter(vm, host, this, args, |u| u.origin().ascii_serialization())
+}
+
+pub(super) fn location_hash_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let input = arg_string(vm, host, args, 0)?;
+    let old_url = with_state(|s| s.url.clone());
+    let mut new_url = old_url.clone();
+    let fragment = input.strip_prefix('#').unwrap_or(&input);
+    if fragment.is_empty() {
+        new_url.set_fragment(None);
+    } else {
+        new_url.set_fragment(Some(fragment));
+    }
+    with_state_mut(|s| s.url = new_url.clone());
+    if old_url != new_url {
+        dispatch_hashchange(vm, host, old_url.as_str(), new_url.as_str())?;
+    }
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn location_pathname_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let input = arg_string(vm, host, args, 0)?;
+    with_state_mut(|s| s.url.set_path(&input));
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn location_search_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let input = arg_string(vm, host, args, 0)?;
+    let query = input.strip_prefix('?').unwrap_or(&input);
+    with_state_mut(|s| {
+        if query.is_empty() {
+            s.url.set_query(None);
+        } else {
+            s.url.set_query(Some(query));
+        }
+    });
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn location_assign(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    location_href_setter(vm, host, this, args)
+}
+
+pub(super) fn location_reload(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn location_to_string(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    location_href_getter(vm, host, this, args)
+}
+
+pub(super) fn location_ancestor_origins(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(make_js_array(vm, host, &[], None))
+}
+
+pub(super) fn install_location(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let proto = make_proto(vm, None);
+    install_ctor(vm, host, "Location", proto, illegal_constructor);
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "href",
+        Some(location_href_getter),
+        Some(location_href_setter),
+    );
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "protocol",
+        Some(location_protocol_getter),
+        None,
+    );
+    install_accessor(vm, host, proto, "host", Some(location_host_getter), None);
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "hostname",
+        Some(location_hostname_getter),
+        None,
+    );
+    install_accessor(vm, host, proto, "port", Some(location_port_getter), None);
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "pathname",
+        Some(location_pathname_getter),
+        Some(location_pathname_setter),
+    );
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "search",
+        Some(location_search_getter),
+        Some(location_search_setter),
+    );
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "hash",
+        Some(location_hash_getter),
+        Some(location_hash_setter),
+    );
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "origin",
+        Some(location_origin_getter),
+        None,
+    );
+    install_method(vm, host, proto, "assign", location_assign);
+    install_method(vm, host, proto, "replace", location_assign);
+    install_method(vm, host, proto, "reload", location_reload);
+    install_method(vm, host, proto, "toString", location_to_string);
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "ancestorOrigins",
+        Some(location_ancestor_origins),
+        None,
+    );
+    let obj = new_object_with_proto(vm, Some(proto));
+    with_state_mut(|s| s.location_obj = Some(obj));
+    let global = global_object_id(vm);
+    let getter = {
+        let __a = vm.intern("get location");
+        vm.register_native(__a, location_global_getter)
+    };
+    let setter = {
+        let __a = vm.intern("set location");
+        vm.register_native(__a, location_global_setter)
+    };
+    let key = intern_js_str(vm, "location");
+    let desc = PropDesc {
+        value: None,
+        writable: None,
+        get: Some(getter),
+        set: Some(setter),
+        enumerable: Some(true),
+        configurable: Some(true),
+    };
+    let _ = define_own_property(vm, host, Value::from_object(global), key, &desc);
+}
+
+pub(super) fn location_global_getter(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(with_state(|s| s.location_obj)
+        .map(Value::from_object)
+        .unwrap_or(Value::NULL))
+}
+
+pub(super) fn location_global_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    location_href_setter(vm, host, Value::UNDEFINED, args)
+}
+
+// history
+
+pub(super) fn history_length_getter(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::from_u32(with_state(|s| {
+        s.history_stack.len() as u32
+    })))
+}
+
+pub(super) fn history_state_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let value = with_state(|s| {
+        s.history_stack
+            .get(s.history_index)
+            .map(|entry| entry.1)
+            .unwrap_or(Value::NULL)
+    });
+    let _ = host;
+    let _ = vm;
+    Ok(value)
+}
+
+pub(super) fn history_scroll_restoration_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let value = get_hidden(vm, host, obj, "__ks_scroll_restoration")?;
+    if value.is_undefined() {
+        Ok(str_value(vm, "auto"))
+    } else {
+        Ok(value)
+    }
+}
+
+pub(super) fn history_scroll_restoration_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let text = arg_string(vm, host, args, 0)?;
+    let value = str_value(vm, &text);
+    set_hidden(vm, host, obj, "__ks_scroll_restoration", value)?;
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn history_target_url(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+) -> Result<Option<(String, Url)>, JsError> {
+    let value = arg(args, 2);
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    let raw = value_to_string(vm, host, value)?;
+    let resolved = with_state(|s| s.resolve_url(&raw));
+    match resolved {
+        Some(url) => Ok(Some((url.to_string(), url))),
+        None => Err(type_error("Invalid URL")),
+    }
+}
+
+pub(super) fn history_push_state(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let state_value = arg(args, 0);
+    let target = history_target_url(vm, host, args)?;
+    with_state_mut(|s| {
+        s.history_stack.truncate(s.history_index + 1);
+        let url_string = match &target {
+            Some((text, _)) => text.clone(),
+            None => s.url.to_string(),
+        };
+        s.history_stack.push((url_string, state_value));
+        s.history_index = s.history_stack.len() - 1;
+        if let Some((_, url)) = &target {
+            s.url = url.clone();
+        }
+    });
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn history_replace_state(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let state_value = arg(args, 0);
+    let target = history_target_url(vm, host, args)?;
+    with_state_mut(|s| {
+        let url_string = match &target {
+            Some((text, _)) => text.clone(),
+            None => s.url.to_string(),
+        };
+        if let Some(entry) = s.history_stack.get_mut(s.history_index) {
+            entry.0 = url_string;
+            entry.1 = state_value;
+        }
+        if let Some((_, url)) = &target {
+            s.url = url.clone();
+        }
+    });
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn history_go_delta(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    delta: i64,
+) -> Result<Value, JsError> {
+    if delta == 0 {
+        return Ok(Value::UNDEFINED);
+    }
+    let moved = with_state_mut(|s| {
+        let len = s.history_stack.len() as i64;
+        let target = s.history_index as i64 + delta;
+        if target < 0 || target >= len {
+            return None;
+        }
+        s.history_index = target as usize;
+        let entry = s.history_stack.get(s.history_index).cloned();
+        if let Some((ref url_text, _)) = entry
+            && let Ok(url) = Url::parse(url_text)
+        {
+            s.url = url;
+        }
+        entry
+    });
+    if let Some((_, state_value)) = moved {
+        let event = create_event_obj(vm, host, "PopStateEvent", "popstate", false, false);
+        if event.is_object() {
+            let _ = set_prop_named(vm, host, event, "state", state_value);
+            let _ = dispatch_window_event_value(vm, host, event);
+        }
+    }
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn history_go(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let delta = value_to_number(vm, host, arg(args, 0)).unwrap_or(0.0);
+    history_go_delta(vm, host, delta as i64)
+}
+
+pub(super) fn history_back(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    history_go_delta(vm, host, -1)
+}
+
+pub(super) fn history_forward(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    history_go_delta(vm, host, 1)
+}
+
+pub(super) fn install_history(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let proto = make_proto(vm, None);
+    install_ctor(vm, host, "History", proto, illegal_constructor);
+    install_accessor(vm, host, proto, "length", Some(history_length_getter), None);
+    install_accessor(vm, host, proto, "state", Some(history_state_getter), None);
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "scrollRestoration",
+        Some(history_scroll_restoration_getter),
+        Some(history_scroll_restoration_setter),
+    );
+    install_method(vm, host, proto, "pushState", history_push_state);
+    install_method(vm, host, proto, "replaceState", history_replace_state);
+    install_method(vm, host, proto, "go", history_go);
+    install_method(vm, host, proto, "back", history_back);
+    install_method(vm, host, proto, "forward", history_forward);
+    let obj = new_object_with_proto(vm, Some(proto));
+    with_state_mut(|s| s.history_obj = Some(obj));
+    let global = global_object_id(vm);
+    install_data(
+        vm,
+        host,
+        global,
+        "history",
+        Value::from_object(obj),
+        true,
+        true,
+        true,
+    );
+}

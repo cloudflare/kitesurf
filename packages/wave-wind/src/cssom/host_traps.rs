@@ -429,7 +429,7 @@ pub fn host_own_keys(
             s.page
                 .attribute_names(node)
                 .into_iter()
-                .filter_map(|name| name.strip_prefix("data-").map(|rest| kebab_to_camel(rest)))
+                .filter_map(|name| name.strip_prefix("data-").map(kebab_to_camel))
                 .collect()
         }
         HostObjData::Storage { is_session } => {

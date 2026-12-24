@@ -1,0 +1,557 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! HTMLElement and SVGElement getters, focus helpers and inline event handlers.
+
+use wave_dom::NodeId;
+use wind::error::JsError;
+use wind::host::HostHooks;
+use wind::value::{ObjectId, Value};
+use wind::vm::Vm;
+use crate::events::TargetKey;
+use crate::state::{install_accessor, with_state, with_state_mut};
+use crate::traits::{WaveElement, WaveGeometry, WaveNode};
+
+use super::event_target::{dispatch_event_on, dispatch_simple_event, target_key_for};
+use super::helpers::{
+    arg, arg_bool, arg_i32, arg_str, attr_bool, attr_exists, attr_reflect_get, attr_string,
+    element_tag, ext_dataset, ext_rel_list, ext_style_decl, parent_of, remove_attr_raw,
+    set_attr_raw, set_bool_attr, set_prop, str_of, str_value, this_node, wrap_node, wrap_opt,
+};
+use super::macros::{attr_string_getter, attr_string_setter, bool_attr_getter, bool_attr_setter};
+use super::named_props::sync_named_after_attr;
+
+pub(super) fn html_style_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    Ok(ext_style_decl(vm, host, node))
+}
+
+pub(super) fn html_style_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = arg(args, 0);
+    if value.is_nullish() {
+        remove_attr_raw(vm, node, "style");
+    } else {
+        let css = str_of(vm, host, value);
+        set_attr_raw(vm, node, "style", &css);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn html_dataset_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    Ok(ext_dataset(vm, host, node))
+}
+
+pub(super) fn html_rel_list_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    Ok(ext_rel_list(vm, host, node))
+}
+
+attr_string_getter!(html_title_get, "title");
+attr_string_setter!(html_title_set, "title");
+attr_string_getter!(html_lang_get, "lang");
+attr_string_setter!(html_lang_set, "lang");
+pub(super) fn html_dir_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let canonical = attr_string(vm, node, "dir")
+        .map(|raw| raw.to_ascii_lowercase())
+        .filter(|lower| matches!(lower.as_str(), "ltr" | "rtl" | "auto"))
+        .unwrap_or_default();
+    Ok(str_value(vm, &canonical))
+}
+attr_string_setter!(html_dir_set, "dir");
+bool_attr_getter!(html_hidden_get, "hidden");
+bool_attr_setter!(html_hidden_set, "hidden");
+bool_attr_getter!(html_autofocus_get, "autofocus");
+bool_attr_setter!(html_autofocus_set, "autofocus");
+bool_attr_getter!(html_inert_get, "inert");
+bool_attr_setter!(html_inert_set, "inert");
+attr_string_getter!(html_nonce_get, "nonce");
+attr_string_setter!(html_nonce_set, "nonce");
+attr_string_getter!(html_access_key_get, "accesskey");
+attr_string_setter!(html_access_key_set, "accesskey");
+
+pub(super) fn html_access_key_label_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let raw = attr_string(vm, node, "accesskey").unwrap_or_default();
+    let mut tokens = raw.split_ascii_whitespace();
+    let label = match (tokens.next(), tokens.next()) {
+        (Some(tok), None) if tok.chars().count() == 1 => {
+            format!("Alt+{}", tok.to_ascii_uppercase())
+        }
+        _ => String::new(),
+    };
+    Ok(str_value(vm, &label))
+}
+
+/// HTML "rules for parsing integers": leading ASCII whitespace, optional sign, then digits.
+pub(super) fn parse_html_integer(raw: &str) -> Option<i64> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b'\t' | b'\n' | 0x0C | b'\r' | b' ') {
+        i += 1;
+    }
+    let mut negative = false;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        negative = bytes[i] == b'-';
+        i += 1;
+    }
+    let digits_start = i;
+    let mut value: i64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i64::from(bytes[i] - b'0'));
+        i += 1;
+    }
+    if i == digits_start {
+        return None;
+    }
+    Some(if negative { -value } else { value })
+}
+
+pub(super) fn html_tab_index_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    if let Some(raw) = attr_string(vm, node, "tabindex")
+        && let Some(n) = parse_html_integer(&raw)
+        && n >= i64::from(i32::MIN)
+        && n <= i64::from(i32::MAX)
+    {
+        return Ok(Value::from_i32(n as i32));
+    }
+    let tag = element_tag(vm, node);
+    let default = match tag.as_str() {
+        "a" | "area" => attr_exists(vm, node, "href"),
+        "button" | "input" | "select" | "textarea" | "iframe" | "object" | "summary" => true,
+        _ => false,
+    };
+    Ok(Value::from_i32(if default { 0 } else { -1 }))
+}
+
+pub(super) fn html_tab_index_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let n = arg_i32(vm, host, args, 0);
+    set_attr_raw(vm, node, "tabindex", &n.to_string());
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn html_content_editable_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = attr_string(vm, node, "contenteditable")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "inherit".to_owned());
+    Ok(str_value(vm, &value))
+}
+
+pub(super) fn html_content_editable_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = arg_str(vm, host, args, 0).to_ascii_lowercase();
+    let normalized = if value.is_empty() {
+        "true".to_owned()
+    } else {
+        value
+    };
+    set_attr_raw(vm, node, "contenteditable", &normalized);
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn content_editable_state(vm: &Vm, node: NodeId) -> Option<bool> {
+    let raw = attr_string(vm, node, "contenteditable")?;
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "true" | "plaintext-only" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+pub(super) fn html_is_content_editable(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let mut cur = Some(node);
+    while let Some(n) = cur {
+        if let Some(state) = content_editable_state(vm, n) {
+            return Ok(if state { Value::TRUE } else { Value::FALSE });
+        }
+        cur = parent_of(vm, n);
+    }
+    Ok(Value::FALSE)
+}
+
+pub(super) fn html_inner_text_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let text = with_state(|s| s.page.text_content(node));
+    Ok(str_value(vm, &text))
+}
+
+pub(super) fn html_inner_text_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let text = str_of(vm, host, arg(args, 0));
+    with_state_mut(|s| {
+        s.page.set_text_content(node, &text);
+    });
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn html_offset_metrics(
+    _vm: &mut Vm,
+    node: NodeId,
+) -> Option<(f32, f32, f32, f32, Option<NodeId>)> {
+    with_state_mut(|s| s.page.offset_metrics(node)).map(|m| {
+        (
+            m.offset_left,
+            m.offset_top,
+            m.offset_width,
+            m.offset_height,
+            m.offset_parent,
+        )
+    })
+}
+
+pub(super) fn html_offset_width(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let w = html_offset_metrics(vm, node).map(|m| m.2).unwrap_or(0.0);
+    Ok(Value::from_number(f64::from(w)))
+}
+pub(super) fn html_offset_height(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let h = html_offset_metrics(vm, node).map(|m| m.3).unwrap_or(0.0);
+    Ok(Value::from_number(f64::from(h)))
+}
+pub(super) fn html_offset_top(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let top = html_offset_metrics(vm, node).map(|m| m.1).unwrap_or(0.0);
+    Ok(Value::from_number(f64::from(top)))
+}
+pub(super) fn html_offset_left(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let left = html_offset_metrics(vm, node).map(|m| m.0).unwrap_or(0.0);
+    Ok(Value::from_number(f64::from(left)))
+}
+pub(super) fn html_offset_parent(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let parent = html_offset_metrics(vm, node).and_then(|m| m.4);
+    Ok(wrap_opt(vm, parent))
+}
+
+pub(super) fn html_focus(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let already = with_state(|s| s.page.doc.get_focussed_node_id() == Some(node));
+    if already {
+        return Ok(Value::UNDEFINED);
+    }
+    let changed = with_state_mut(|s| s.page.doc.set_focus_to(node));
+    if changed {
+        dispatch_simple_event(vm, host, node, "focus", false, false);
+        dispatch_simple_event(vm, host, node, "focusin", true, false);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn html_blur(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let focused = with_state(|s| s.page.doc.get_focussed_node_id());
+    if focused == Some(node) {
+        with_state_mut(|s| s.page.doc.clear_focus());
+        dispatch_simple_event(vm, host, node, "blur", false, false);
+        dispatch_simple_event(vm, host, node, "focusout", true, false);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn input_type_of(vm: &Vm, node: NodeId) -> String {
+    attr_string(vm, node, "type")
+        .map(|t| t.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "text".to_owned())
+}
+
+pub(super) fn uncheck_other_radios(vm: &mut Vm, node: NodeId) {
+    let name = attr_string(vm, node, "name").unwrap_or_default();
+    if name.is_empty() {
+        return;
+    }
+    let root = with_state(|s| s.page.get_root_node(node));
+    let candidates = with_state(|s| s.page.get_elements_by_tag_name(root, "input"));
+    let mut others = Vec::new();
+    for candidate in candidates {
+        if candidate != node
+            && input_type_of(vm, candidate) == "radio"
+            && attr_string(vm, candidate, "name").as_deref() == Some(name.as_str())
+            && with_state(|s| s.page.input_checked(candidate))
+        {
+            others.push(candidate);
+        }
+    }
+    if !others.is_empty() {
+        with_state_mut(|s| {
+            for other in others {
+                s.page.set_input_checked(other, false);
+            }
+        });
+    }
+}
+
+pub(super) fn html_click(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let tag = element_tag(vm, node);
+    let input_type = if tag == "input" {
+        input_type_of(vm, node)
+    } else {
+        String::new()
+    };
+    let is_checkbox = input_type == "checkbox";
+    let is_radio = input_type == "radio";
+    let was_checked = if is_checkbox || is_radio {
+        with_state(|s| s.page.input_checked(node))
+    } else {
+        false
+    };
+    if is_checkbox {
+        with_state_mut(|s| s.page.set_input_checked(node, !was_checked));
+    } else if is_radio {
+        with_state_mut(|s| s.page.set_input_checked(node, true));
+        uncheck_other_radios(vm, node);
+    }
+    let event = crate::web_apis::create_event_obj(vm, host, "MouseEvent", "click", true, true);
+    let _ = set_prop(vm, host, event, "detail", Value::from_i32(1));
+    let target_val = wrap_node(vm, node);
+    let not_canceled =
+        dispatch_event_on(vm, host, TargetKey::Node(node), target_val, event).unwrap_or(true);
+    if !not_canceled && (is_checkbox || is_radio) {
+        with_state_mut(|s| s.page.set_input_checked(node, was_checked));
+    }
+    if not_canceled && (is_checkbox || is_radio) {
+        dispatch_simple_event(vm, host, node, "input", true, false);
+        dispatch_simple_event(vm, host, node, "change", true, false);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+// Inline `on*` event handler properties. Each pair is a pair of bare fn pointers so Wind's
+// prototype NativeFn getter/setter IC hits directly.
+macro_rules! on_handler_pair {
+    ($get:ident, $set:ident, $event:literal) => {
+        fn $get(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let Some(key) = target_key_for(vm, this) else {
+                return Ok(Value::NULL);
+            };
+            let atom = vm.intern($event);
+            Ok(with_state(|s| s.events.get_inline_handler(key, atom)))
+        }
+        fn $set(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            if let Some(key) = target_key_for(vm, this) {
+                let atom = vm.intern($event);
+                let handler = args.first().copied().unwrap_or(Value::NULL);
+                with_state_mut(|s| s.events.set_inline_handler(key, atom, handler));
+            }
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+
+on_handler_pair!(onclick_get, onclick_set, "click");
+on_handler_pair!(ondblclick_get, ondblclick_set, "dblclick");
+on_handler_pair!(onmousedown_get, onmousedown_set, "mousedown");
+on_handler_pair!(onmouseup_get, onmouseup_set, "mouseup");
+on_handler_pair!(onmousemove_get, onmousemove_set, "mousemove");
+on_handler_pair!(onmouseover_get, onmouseover_set, "mouseover");
+on_handler_pair!(onmouseout_get, onmouseout_set, "mouseout");
+on_handler_pair!(onmouseenter_get, onmouseenter_set, "mouseenter");
+on_handler_pair!(onmouseleave_get, onmouseleave_set, "mouseleave");
+on_handler_pair!(onkeydown_get, onkeydown_set, "keydown");
+on_handler_pair!(onkeyup_get, onkeyup_set, "keyup");
+on_handler_pair!(onkeypress_get, onkeypress_set, "keypress");
+on_handler_pair!(oninput_get, oninput_set, "input");
+on_handler_pair!(onchange_get, onchange_set, "change");
+on_handler_pair!(onfocus_get, onfocus_set, "focus");
+on_handler_pair!(onblur_get, onblur_set, "blur");
+on_handler_pair!(onsubmit_get, onsubmit_set, "submit");
+on_handler_pair!(onreset_get, onreset_set, "reset");
+on_handler_pair!(onscroll_get, onscroll_set, "scroll");
+on_handler_pair!(onwheel_get, onwheel_set, "wheel");
+on_handler_pair!(ontouchstart_get, ontouchstart_set, "touchstart");
+on_handler_pair!(ontouchend_get, ontouchend_set, "touchend");
+on_handler_pair!(ontouchmove_get, ontouchmove_set, "touchmove");
+on_handler_pair!(onpointerdown_get, onpointerdown_set, "pointerdown");
+on_handler_pair!(onpointerup_get, onpointerup_set, "pointerup");
+on_handler_pair!(onpointermove_get, onpointermove_set, "pointermove");
+on_handler_pair!(onload_get, onload_set, "load");
+on_handler_pair!(onerror_get, onerror_set, "error");
+on_handler_pair!(oncontextmenu_get, oncontextmenu_set, "contextmenu");
+on_handler_pair!(onselect_get, onselect_set, "select");
+on_handler_pair!(oninvalid_get, oninvalid_set, "invalid");
+on_handler_pair!(oncancel_get, oncancel_set, "cancel");
+on_handler_pair!(onclose_get, onclose_set, "close");
+on_handler_pair!(onanimationend_get, onanimationend_set, "animationend");
+on_handler_pair!(ontransitionend_get, ontransitionend_set, "transitionend");
+on_handler_pair!(oncopy_get, oncopy_set, "copy");
+on_handler_pair!(oncut_get, oncut_set, "cut");
+on_handler_pair!(onpaste_get, onpaste_set, "paste");
+on_handler_pair!(onbeforematch_get, onbeforematch_set, "beforematch");
+
+pub(super) fn install_event_handler_props(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    proto: ObjectId,
+) {
+    macro_rules! install_on {
+        ($name:literal, $get:ident, $set:ident) => {
+            install_accessor(vm, host, proto, $name, Some($get), Some($set));
+        };
+    }
+    install_on!("onclick", onclick_get, onclick_set);
+    install_on!("ondblclick", ondblclick_get, ondblclick_set);
+    install_on!("onmousedown", onmousedown_get, onmousedown_set);
+    install_on!("onmouseup", onmouseup_get, onmouseup_set);
+    install_on!("onmousemove", onmousemove_get, onmousemove_set);
+    install_on!("onmouseover", onmouseover_get, onmouseover_set);
+    install_on!("onmouseout", onmouseout_get, onmouseout_set);
+    install_on!("onmouseenter", onmouseenter_get, onmouseenter_set);
+    install_on!("onmouseleave", onmouseleave_get, onmouseleave_set);
+    install_on!("onkeydown", onkeydown_get, onkeydown_set);
+    install_on!("onkeyup", onkeyup_get, onkeyup_set);
+    install_on!("onkeypress", onkeypress_get, onkeypress_set);
+    install_on!("oninput", oninput_get, oninput_set);
+    install_on!("onchange", onchange_get, onchange_set);
+    install_on!("onfocus", onfocus_get, onfocus_set);
+    install_on!("onblur", onblur_get, onblur_set);
+    install_on!("onsubmit", onsubmit_get, onsubmit_set);
+    install_on!("onreset", onreset_get, onreset_set);
+    install_on!("onscroll", onscroll_get, onscroll_set);
+    install_on!("onwheel", onwheel_get, onwheel_set);
+    install_on!("ontouchstart", ontouchstart_get, ontouchstart_set);
+    install_on!("ontouchend", ontouchend_get, ontouchend_set);
+    install_on!("ontouchmove", ontouchmove_get, ontouchmove_set);
+    install_on!("onpointerdown", onpointerdown_get, onpointerdown_set);
+    install_on!("onpointerup", onpointerup_get, onpointerup_set);
+    install_on!("onpointermove", onpointermove_get, onpointermove_set);
+    install_on!("onload", onload_get, onload_set);
+    install_on!("onerror", onerror_get, onerror_set);
+    install_on!("oncontextmenu", oncontextmenu_get, oncontextmenu_set);
+    install_on!("onselect", onselect_get, onselect_set);
+    install_on!("oninvalid", oninvalid_get, oninvalid_set);
+    install_on!("oncancel", oncancel_get, oncancel_set);
+    install_on!("onclose", onclose_get, onclose_set);
+    install_on!("onanimationend", onanimationend_get, onanimationend_set);
+    install_on!("ontransitionend", ontransitionend_get, ontransitionend_set);
+    install_on!("oncopy", oncopy_get, oncopy_set);
+    install_on!("oncut", oncut_get, oncut_set);
+    install_on!("onpaste", onpaste_get, onpaste_set);
+    install_on!("onbeforematch", onbeforematch_get, onbeforematch_set);
+}

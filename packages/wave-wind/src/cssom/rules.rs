@@ -651,7 +651,7 @@ pub(super) fn sync_sheet_rule_list(
 ) -> Result<Value, JsError> {
     let list = sheet_rule_list(vm, host, h);
     let list_obj = list.as_object().expect("rule list object");
-    let texts = with_state(|s| normalized_sheet_rules(&s, h));
+    let texts = with_state(|s| normalized_sheet_rules(s, h));
     let ctx = RuleContext {
         parent_sheet: sheet_value,
         parent_rule: Value::NULL,

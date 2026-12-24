@@ -1,0 +1,447 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Iframe, template, label and meta element bindings including iframe window objects.
+
+use wave_dom::NodeKind;
+use wind::error::JsError;
+use wind::host::{HostHooks, PropDesc};
+use wind::value::Value;
+use wind::vm::Vm;
+use crate::state::{HostObjData, alloc_host_with_proto, with_state, with_state_mut};
+use crate::strings::{intern_js_str, with_js_str};
+use crate::traits::{WaveDocument, WaveElement};
+
+use super::helpers::{
+    arg, arg_str, attr_reflect_get, attr_string, element_tag, get_internal, get_prop, global_value,
+    hidden_proto, is_connected, resolve_url_attr, set_attr_raw, set_internal, str_of, str_value,
+    this_node, throw_dom_exception, wrap_node,
+};
+use super::macros::{attr_string_getter, attr_string_setter};
+use super::named_props::sync_named_after_attr;
+
+pub(super) fn iframe_src_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let src = resolve_url_attr(vm, node, "src");
+    Ok(str_value(vm, &src))
+}
+pub(super) fn iframe_src_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = arg_str(vm, host, args, 0);
+    set_attr_raw(vm, node, "src", &value);
+    Ok(Value::UNDEFINED)
+}
+attr_string_getter!(iframe_name_get, "name");
+attr_string_setter!(iframe_name_set, "name");
+attr_string_getter!(iframe_allow_get, "allow");
+attr_string_setter!(iframe_allow_set, "allow");
+attr_string_getter!(iframe_width_get, "width");
+attr_string_setter!(iframe_width_set, "width");
+attr_string_getter!(iframe_height_get, "height");
+attr_string_setter!(iframe_height_set, "height");
+pub(super) fn attr_token_list_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    attr: &'static str,
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let key = format!("__ks_tl_{attr}");
+    if let Some(v) = get_internal(vm, host, this, &key)
+        && v.is_object()
+    {
+        return Ok(v);
+    }
+    let proto = with_state(|s| s.protos.dom_token_list);
+    let h = with_state_mut(|s| s.host_objs.alloc(HostObjData::TokenList { node, attr }));
+    let val = Value::from_object(alloc_host_with_proto(vm, h, proto));
+    set_internal(vm, host, this, &key, val);
+    Ok(val)
+}
+
+pub(super) fn attr_token_list_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    attr: &'static str,
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = arg_str(vm, host, args, 0);
+    set_attr_raw(vm, node, attr, &value);
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn iframe_sandbox_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    attr_token_list_get(vm, host, this, "sandbox")
+}
+pub(super) fn iframe_sandbox_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    attr_token_list_set(vm, host, this, args, "sandbox")
+}
+pub(super) fn iframe_content_document(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(doc) = get_internal(vm, host, this, "__ks_iframe_document") {
+        return Ok(doc);
+    }
+    let doc_node = with_state_mut(|s| s.page.doc.create_node(NodeKind::Document));
+    let doc_val = wrap_node(vm, doc_node);
+    set_internal(vm, host, doc_val, "__ks_detached_document", Value::TRUE);
+    let ct = str_value(vm, "text/html");
+    set_internal(vm, host, doc_val, "__ks_content_type", ct);
+    set_internal(vm, host, this, "__ks_iframe_document", doc_val);
+    Ok(doc_val)
+}
+
+pub(super) fn validate_iframe_url(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    input: &str,
+) -> Result<String, JsError> {
+    match with_state(|s| s.resolve_url(input)) {
+        Some(url) => Ok(url.to_string()),
+        None => Err(throw_dom_exception(vm, host, "SyntaxError", "Invalid URL")),
+    }
+}
+
+pub(super) fn iframe_content_window(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    if !is_connected(vm, node) {
+        return Ok(Value::NULL);
+    }
+    if let Some(win) = get_internal(vm, host, this, "__ks_iframe_window") {
+        return Ok(win);
+    }
+    let proto = hidden_proto(vm, "__ks_iframe_window_proto");
+    let mut header = wind::heap::ObjHeader::new(wind::heap::ObjectKind::Ordinary);
+    header.proto = proto.or(vm.intrinsics.object_proto);
+    let id = vm.heap.alloc_object(wind::heap::SlabClass::Class0, header);
+    let win = Value::from_object(id);
+    set_internal(vm, host, win, "__ks_iframe_host", this);
+    set_internal(vm, host, this, "__ks_iframe_window", win);
+    Ok(win)
+}
+
+pub(super) fn iframe_window_document_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(host_el) = get_internal(vm, host, this, "__ks_iframe_host") else {
+        return Ok(Value::NULL);
+    };
+    iframe_content_document(vm, host, host_el, &[])
+}
+
+pub(super) fn ensure_ctor_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor: Value, name: &str) {
+    if !ctor.is_object() {
+        return;
+    }
+    let current = get_prop(vm, host, ctor, "name").unwrap_or(Value::UNDEFINED);
+    if current.is_string() {
+        let text = with_js_str(vm, current, |s| s.to_owned());
+        if text == name {
+            return;
+        }
+    }
+    let name_val = str_value(vm, name);
+    let key = intern_js_str(vm, "name");
+    let desc = PropDesc::data(name_val, false, false, true);
+    let _ = wind::vm::define_own_property(vm, host, ctor, key, &desc);
+}
+
+pub(super) fn iframe_window_dom_exception_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let ctor = global_value(vm, host, "DOMException");
+    ensure_ctor_name(vm, host, ctor, "DOMException");
+    Ok(ctor)
+}
+
+macro_rules! iframe_global_getter {
+    ($fn_name:ident, $global:literal) => {
+        pub(super) fn $fn_name(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            _this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            Ok(global_value(vm, host, $global))
+        }
+    };
+}
+
+macro_rules! iframe_global_method {
+    ($fn_name:ident, $global:literal) => {
+        pub(super) fn $fn_name(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            _this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let func = global_value(vm, host, $global);
+            if !wind::vm::is_callable(vm, func) {
+                return Ok(Value::UNDEFINED);
+            }
+            let global_this = vm
+                .global_object
+                .map(Value::from_object)
+                .unwrap_or(Value::UNDEFINED);
+            vm.call_value(func, global_this, args, host)
+        }
+    };
+}
+
+iframe_global_getter!(iframe_win_object, "Object");
+iframe_global_getter!(iframe_win_type_error, "TypeError");
+iframe_global_getter!(iframe_win_proxy, "Proxy");
+iframe_global_getter!(iframe_win_event_target, "EventTarget");
+iframe_global_getter!(iframe_win_event, "Event");
+iframe_global_getter!(iframe_win_node, "Node");
+iframe_global_getter!(iframe_win_element, "Element");
+iframe_global_getter!(iframe_win_document_ctor, "Document");
+iframe_global_getter!(iframe_win_node_filter, "NodeFilter");
+iframe_global_getter!(iframe_win_window, "window");
+iframe_global_method!(iframe_win_add_event_listener, "addEventListener");
+iframe_global_method!(iframe_win_remove_event_listener, "removeEventListener");
+iframe_global_method!(iframe_win_dispatch_event, "dispatchEvent");
+iframe_global_method!(iframe_win_post_message, "postMessage");
+iframe_global_method!(iframe_win_report_error, "reportError");
+iframe_global_method!(iframe_win_set_timeout, "setTimeout");
+iframe_global_method!(iframe_win_clear_timeout, "clearTimeout");
+
+pub(super) fn new_iframe_location_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    window: Value,
+) -> Value {
+    let proto = hidden_proto(vm, "__ks_iframe_location_proto");
+    let mut header = wind::heap::ObjHeader::new(wind::heap::ObjectKind::Ordinary);
+    header.proto = proto.or(vm.intrinsics.object_proto);
+    let id = vm.heap.alloc_object(wind::heap::SlabClass::Class0, header);
+    let loc = Value::from_object(id);
+    if let Some(host_el) = get_internal(vm, host, window, "__ks_iframe_host") {
+        set_internal(vm, host, loc, "__ks_iframe_host", host_el);
+    }
+    set_internal(vm, host, window, "__ks_iframe_location", loc);
+    loc
+}
+
+pub(super) fn iframe_window_location_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(loc) = get_internal(vm, host, this, "__ks_iframe_location") {
+        return Ok(loc);
+    }
+    Ok(new_iframe_location_object(vm, host, this))
+}
+
+pub(super) fn iframe_location_href_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(href) = get_internal(vm, host, this, "__ks_iframe_href") {
+        return Ok(href);
+    }
+    Ok(str_value(vm, "about:blank"))
+}
+
+pub(super) fn iframe_location_href_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let input = str_of(vm, host, arg(args, 0));
+    let url = validate_iframe_url(vm, host, &input)?;
+    let href = str_value(vm, &url);
+    set_internal(vm, host, this, "__ks_iframe_href", href);
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn iframe_window_location_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let input = str_of(vm, host, arg(args, 0));
+    let url = validate_iframe_url(vm, host, &input)?;
+    let href = str_value(vm, &url);
+    let loc = match get_internal(vm, host, this, "__ks_iframe_location") {
+        Some(loc) => loc,
+        None => new_iframe_location_object(vm, host, this),
+    };
+    set_internal(vm, host, loc, "__ks_iframe_href", href);
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn iframe_location_assign(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    iframe_location_href_set(vm, host, this, args)
+}
+
+pub(super) fn iframe_location_reload(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn iframe_location_to_string(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    iframe_location_href_get(vm, host, this, args)
+}
+
+pub(super) fn template_content_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let content = with_state_mut(|s| {
+        if let Some(frag) = s.page.template_content(node) {
+            return frag;
+        }
+        let frag = s.page.create_document_fragment();
+        s.page.doc.set_template_contents(node, Some(frag));
+        frag
+    });
+    Ok(wrap_node(vm, content))
+}
+
+pub(super) fn output_html_for_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    attr_token_list_get(vm, host, this, "for")
+}
+pub(super) fn output_html_for_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    attr_token_list_set(vm, host, this, args, "for")
+}
+pub(super) fn link_sizes_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    attr_token_list_get(vm, host, this, "sizes")
+}
+pub(super) fn link_sizes_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    attr_token_list_set(vm, host, this, args, "sizes")
+}
+
+pub(super) fn label_html_for_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    Ok(attr_reflect_get(vm, node, "for"))
+}
+pub(super) fn label_html_for_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = arg_str(vm, host, args, 0);
+    set_attr_raw(vm, node, "for", &value);
+    Ok(Value::UNDEFINED)
+}
+pub(super) fn label_control_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    if let Some(id) = attr_string(vm, node, "for")
+        && let Some(target) = with_state(|s| s.page.doc.get_element_by_id(&id))
+    {
+        return Ok(wrap_node(vm, target));
+    }
+    let root = with_state(|s| s.page.document_root());
+    let all = with_state(|s| s.page.get_elements_by_tag_name(node, "*"));
+    for candidate in all {
+        let tag = element_tag(vm, candidate);
+        if matches!(
+            tag.as_str(),
+            "input" | "select" | "textarea" | "button" | "meter" | "output" | "progress"
+        ) {
+            let _ = root;
+            return Ok(wrap_node(vm, candidate));
+        }
+    }
+    Ok(Value::NULL)
+}
+
+attr_string_getter!(meta_name_get, "name");
+attr_string_setter!(meta_name_set, "name");
+attr_string_getter!(meta_content_get, "content");
+attr_string_setter!(meta_content_set, "content");
+attr_string_getter!(meta_http_equiv_get, "http-equiv");
+attr_string_setter!(meta_http_equiv_set, "http-equiv");

@@ -167,7 +167,7 @@ pub(super) fn js_rule_parent_style_sheet_get(
 
 fn parse_and_normalize_selector(selector: &str, h: Option<HostHandle>) -> Option<String> {
     let (default_ns, prefixes) = match h {
-        Some(handle) => with_state(|s| sheet_namespaces(&s, handle)),
+        Some(handle) => with_state(|s| sheet_namespaces(s, handle)),
         None => (None, Vec::new()),
     };
     with_state(|s| {

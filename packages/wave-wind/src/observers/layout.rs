@@ -467,7 +467,7 @@ fn flush_resize_observers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             }
             let mut changed = Vec::new();
             for (node, last) in entry.targets.iter_mut() {
-                let rect = (&mut *page).bounding_client_rect(*node);
+                let rect = page.bounding_client_rect(*node);
                 if last.0 != rect.width || last.1 != rect.height {
                     *last = (rect.width, rect.height);
                     changed.push((*node, rect));

@@ -1,0 +1,280 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Timer, animation frame, idle callback and microtask scheduling.
+
+use wind::error::JsError;
+use wind::host::HostHooks;
+use wind::value::Value;
+use wind::vm::{Vm, is_callable};
+
+use crate::state::{type_error, with_state, with_state_mut};
+
+use super::helpers::{
+    arg, define_prop, get_prop_named, global_object_value, new_object_with_proto, promise_resolve,
+    registry_get, value_to_number,
+};
+
+// ---------------------------------------------------------------------------
+// Timers and task scheduling
+// ---------------------------------------------------------------------------
+
+pub(super) fn timer_schedule(
+    _vm: &mut Vm,
+    delay: f64,
+    interval: Option<f64>,
+    callback: Value,
+    args: Vec<Value>,
+    is_raf: bool,
+) -> Value {
+    let id = with_state_mut(|s| s.timers.schedule(delay, interval, callback, args, is_raf));
+    Value::from_u32(id)
+}
+
+pub(super) fn timer_delay(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> f64 {
+    let value = arg(args, 1);
+    if value.is_undefined() {
+        return 0.0;
+    }
+    value_to_number(vm, host, value).unwrap_or(0.0).max(0.0)
+}
+
+pub(super) fn timer_args(args: &[Value]) -> Vec<Value> {
+    args.get(2..).unwrap_or(&[]).to_vec()
+}
+
+pub(super) fn set_timeout(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let callback = arg(args, 0);
+    let delay = timer_delay(vm, host, args);
+    Ok(timer_schedule(
+        vm,
+        delay,
+        None,
+        callback,
+        timer_args(args),
+        false,
+    ))
+}
+
+pub(super) fn set_interval(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let callback = arg(args, 0);
+    let delay = timer_delay(vm, host, args).max(4.0);
+    Ok(timer_schedule(
+        vm,
+        delay,
+        Some(delay),
+        callback,
+        timer_args(args),
+        false,
+    ))
+}
+
+pub(super) fn clear_timer(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(id) = arg(args, 0).as_i32() {
+        if id > 0 {
+            with_state_mut(|s| s.timers.cancel(id as u32));
+        }
+    } else if let Some(f) = arg(args, 0).as_f64()
+        && f > 0.0
+        && f.is_finite()
+    {
+        with_state_mut(|s| s.timers.cancel(f as u32));
+    }
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn request_animation_frame(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let callback = arg(args, 0);
+    Ok(timer_schedule(vm, 16.0, None, callback, Vec::new(), true))
+}
+
+pub(super) fn cancel_animation_frame(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    clear_timer(vm, host, this, args)
+}
+
+pub(super) fn idle_deadline_time_remaining(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::from_number(50.0))
+}
+
+pub(super) fn request_idle_callback(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let callback = arg(args, 0);
+    Ok(timer_schedule(
+        vm,
+        1.0,
+        Some(-1.0),
+        callback,
+        Vec::new(),
+        false,
+    ))
+}
+
+pub(super) fn cancel_idle_callback(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    clear_timer(vm, host, this, args)
+}
+
+pub(super) fn set_immediate(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let callback = arg(args, 0);
+    Ok(timer_schedule(
+        vm,
+        0.0,
+        None,
+        callback,
+        timer_args(args),
+        false,
+    ))
+}
+
+pub(super) fn queue_microtask_native(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let callback = arg(args, 0);
+    if !is_callable(vm, callback) {
+        return Err(type_error("queueMicrotask callback is not callable"));
+    }
+    let resolved = promise_resolve(vm, host, Value::UNDEFINED)?;
+    let then = get_prop_named(vm, host, resolved, "then")?;
+    vm.call_value(then, resolved, &[callback], host)?;
+    Ok(Value::UNDEFINED)
+}
+
+/// Maximum virtual clock advance during one timer drain, so long timeouts (e.g. webpack's
+/// 120 s chunk timeout) do not fire during page load.
+pub const MAX_TIMER_ADVANCE_MS: f64 = 2000.0;
+
+/// Drains microtasks, flushes mutation observers, runs due timers, and reschedules intervals.
+pub fn drain_timers_and_microtasks(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    max_steps: usize,
+    advance_clock: bool,
+    max_advance_ms: f64,
+) -> Result<usize, JsError> {
+    let base_now = with_state(|s| s.timers.now_ms);
+    let mut steps = 0usize;
+    while steps < max_steps {
+        match wind::builtins::promise::drain_microtasks(vm, host, max_steps - steps) {
+            Ok(count) => steps += count,
+            Err(err) => {
+                with_state_mut(|s| s.errors.push(format!("{err:?}")));
+                steps += 1;
+            }
+        }
+        crate::observers::flush_mutation_observers(vm, host);
+        if steps >= max_steps {
+            break;
+        }
+        let next = with_state_mut(|s| {
+            let remaining = if advance_clock {
+                (base_now + max_advance_ms.max(0.0) - s.timers.now_ms).max(0.0)
+            } else {
+                0.0
+            };
+            s.timers.pop_next(advance_clock, remaining)
+        });
+        let Some(entry) = next else {
+            break;
+        };
+        steps += 1;
+        let is_idle = entry.interval_ms == Some(-1.0);
+        if let Some(interval) = entry.interval_ms
+            && interval > 0.0
+        {
+            let due = with_state(|s| s.timers.now_ms) + interval;
+            with_state_mut(|s| {
+                s.timers.entries.push(crate::state::TimerEntry {
+                    id: entry.id,
+                    due_ms: due,
+                    interval_ms: Some(interval),
+                    callback: entry.callback,
+                    args: entry.args.clone(),
+                    is_raf: false,
+                    cancelled: false,
+                });
+            });
+        }
+        let mut call_args = entry.args.clone();
+        if entry.is_raf && call_args.is_empty() {
+            let now = with_state(|s| s.timers.now_ms);
+            call_args.push(Value::from_number(now));
+        } else if is_idle {
+            let deadline = make_idle_deadline(vm, host);
+            call_args = vec![deadline];
+        }
+        let result = if is_callable(vm, entry.callback) {
+            let this_val = global_object_value(vm);
+            vm.call_value(entry.callback, this_val, &call_args, host)
+        } else if let Some(sid) = entry.callback.as_string() {
+            let source = vm.heap.strings.to_rust_string_lossy(sid);
+            vm.eval_source(&source, host)
+        } else {
+            Ok(Value::UNDEFINED)
+        };
+        if let Err(err) = result {
+            with_state_mut(|s| s.errors.push(format!("{err:?}")));
+        }
+    }
+    if advance_clock {
+        crate::observers::flush_layout_observers(vm, host);
+        let _ = wind::builtins::promise::drain_microtasks(vm, host, 64);
+        crate::observers::flush_mutation_observers(vm, host);
+    }
+    Ok(steps)
+}
+
+pub(super) fn make_idle_deadline(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Value {
+    let proto = registry_get(vm, host, "deadlineProto")
+        .ok()
+        .and_then(|v| v.as_object());
+    let obj = new_object_with_proto(vm, proto);
+    define_prop(vm, host, obj, "didTimeout", Value::FALSE);
+    Value::from_object(obj)
+}

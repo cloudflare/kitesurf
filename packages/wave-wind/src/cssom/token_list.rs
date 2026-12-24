@@ -254,7 +254,7 @@ fn js_token_list_toggle(
     validate_token(vm, host, &token)?;
     let force = args.get(1).copied().filter(|value| !value.is_undefined());
     let mut tokens = token_list_read(node, attr);
-    let present = tokens.iter().any(|t| *t == token);
+    let present = tokens.contains(&token);
     let result = match force {
         Some(value) => {
             let force = is_truthy(value);
@@ -303,7 +303,7 @@ fn js_token_list_replace(
         return Ok(Value::FALSE);
     };
     if old_token != new_token {
-        if tokens.iter().any(|t| *t == new_token) {
+        if tokens.contains(&new_token) {
             tokens.remove(position);
         } else {
             tokens[position] = new_token;

@@ -1,0 +1,769 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Document node creation, queries, writing, range and event factory methods.
+
+use markup5ever::LocalName;
+use wave_dom::element::NamespaceId;
+use wave_dom::NodeKind;
+use wave_layout::geometry::PhysicalPoint;
+use wind::error::JsError;
+use wind::host::HostHooks;
+use wind::value::Value;
+use wind::vm::Vm;
+use crate::state::{WaveWindState, make_js_array, type_error, with_state, with_state_mut};
+use crate::strings::with_js_str;
+use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WaveNode};
+
+use super::collections::bump_dom_epoch;
+use super::document::{doc_live_collection, doc_root_for_this};
+use super::document_impl::set_owner_document_recursive;
+use super::element_ops::selector_error;
+use super::helpers::{
+    arg, arg_bool, arg_f64, arg_str, arg_u32, bool_of, get_internal, get_prop, global_proto,
+    hidden_proto, is_fragment, make_plain_object_with_proto, node_kind, node_list_value, opt_str,
+    parent_of, resolved_promise, set_internal, set_prop, set_reflector_proto, str_of, str_value,
+    this_node, throw_dom_exception, wrap_node, wrap_opt,
+};
+use super::mutation::{
+    dom_insert_before, dom_remove_child, parse_html_fragment_nodes, unwrap_body_document_nodes,
+};
+use super::named_props::sync_named_properties;
+
+pub(super) fn doc_create_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = arg_str(vm, host, args, 0);
+    let is_xml = get_internal(vm, host, this, "__ks_xml_document").is_some();
+    let detached = get_internal(vm, host, this, "__ks_detached_document").is_some();
+    let node = with_state_mut(|s| {
+        if is_xml {
+            s.page
+                .doc
+                .create_element(LocalName::from(raw.as_str()), NamespaceId::None, None)
+        } else {
+            let tag = raw.to_ascii_lowercase();
+            let local = LocalName::from(tag.as_str());
+            let node = s.page.create_element(local);
+            if tag == "template" {
+                let frag = s.page.create_document_fragment();
+                s.page.doc.set_template_contents(node, Some(frag));
+            }
+            node
+        }
+    });
+    let val = wrap_node(vm, node);
+    if is_xml {
+        let proto = with_state(|s| s.protos.element);
+        set_reflector_proto(vm, val, proto);
+    }
+    if detached {
+        set_internal(vm, host, val, "__ks_owner_document", this);
+    }
+    Ok(val)
+}
+
+pub(super) fn doc_create_element_ns(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let ns_uri = opt_str(vm, host, args, 0);
+    let qualified = arg_str(vm, host, args, 1);
+    let detached = get_internal(vm, host, this, "__ks_detached_document").is_some();
+    let custom_ns = match ns_uri.as_deref() {
+        Some(uri)
+            if !uri.is_empty()
+                && uri != "http://www.w3.org/1999/xhtml"
+                && uri != "http://www.w3.org/2000/svg"
+                && uri != "http://www.w3.org/1998/Math/MathML" =>
+        {
+            Some(uri.to_owned())
+        }
+        _ => None,
+    };
+    let node = with_state_mut(|s| {
+        let node = s.page.create_element_ns(ns_uri.as_deref(), &qualified);
+        if let Some(uri) = &custom_ns {
+            s.page
+                .doc
+                .set_element_custom_namespace(node, markup5ever::Namespace::from(uri.as_str()));
+        }
+        if qualified.eq_ignore_ascii_case("template") {
+            let frag = s.page.create_document_fragment();
+            s.page.doc.set_template_contents(node, Some(frag));
+        }
+        node
+    });
+    let val = wrap_node(vm, node);
+    let proto = match ns_uri.as_deref() {
+        Some("http://www.w3.org/1999/xhtml") => None,
+        Some("http://www.w3.org/2000/svg") => with_state(|s| s.protos.svg_element),
+        Some("http://www.w3.org/1998/Math/MathML") => {
+            let mathml = hidden_proto(vm, "__ks_mathml_element_proto");
+            mathml.or_else(|| with_state(|s| s.protos.element))
+        }
+        _ => with_state(|s| s.protos.element),
+    };
+    set_reflector_proto(vm, val, proto);
+    if detached {
+        set_internal(vm, host, val, "__ks_owner_document", this);
+    }
+    Ok(val)
+}
+
+pub(super) fn doc_create_text_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let text = arg_str(vm, host, args, 0);
+    let detached = get_internal(vm, host, this, "__ks_detached_document").is_some();
+    let node = with_state_mut(|s| s.page.create_text_node(&text));
+    let val = wrap_node(vm, node);
+    if detached {
+        set_internal(vm, host, val, "__ks_owner_document", this);
+    }
+    Ok(val)
+}
+pub(super) fn doc_create_comment(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let text = arg_str(vm, host, args, 0);
+    let detached = get_internal(vm, host, this, "__ks_detached_document").is_some();
+    let node = with_state_mut(|s| s.page.create_comment(&text));
+    let val = wrap_node(vm, node);
+    if detached {
+        set_internal(vm, host, val, "__ks_owner_document", this);
+    }
+    Ok(val)
+}
+
+pub(super) fn is_xml_name_start(c: char) -> bool {
+    let cp = c as u32;
+    c == ':'
+        || c == '_'
+        || c.is_ascii_alphabetic()
+        || matches!(cp,
+            0xC0..=0xD6 | 0xD8..=0xF6 | 0xF8..=0x2FF | 0x370..=0x37D | 0x37F..=0x1FFF
+            | 0x200C..=0x200D | 0x2070..=0x218F | 0x2C00..=0x2FEF | 0x3001..=0xD7FF
+            | 0xF900..=0xFDCF | 0xFDF0..=0xFFFD | 0x10000..=0xEFFFF)
+}
+
+pub(super) fn is_xml_name_char(c: char) -> bool {
+    let cp = c as u32;
+    is_xml_name_start(c)
+        || c == '-'
+        || c == '.'
+        || c.is_ascii_digit()
+        || matches!(cp, 0xB7 | 0x0300..=0x036F | 0x203F..=0x2040)
+}
+
+pub(super) fn is_valid_xml_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    is_xml_name_start(first) && chars.all(is_xml_name_char)
+}
+
+pub(super) fn doc_create_processing_instruction(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if args.len() < 2 {
+        return Err(type_error(
+            "createProcessingInstruction requires 2 arguments",
+        ));
+    }
+    let target = arg_str(vm, host, args, 0);
+    let data = arg_str(vm, host, args, 1);
+    if !is_valid_xml_name(&target) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidCharacterError",
+            "The target provided is not a valid XML name.",
+        ));
+    }
+    if data.contains("?>") {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidCharacterError",
+            "The data provided contains '?>'.",
+        ));
+    }
+    let node = with_state_mut(|s| s.page.doc.create_processing_instruction(&target, &data));
+    let val = wrap_node(vm, node);
+    set_internal(vm, host, val, "__ks_owner_document", this);
+    Ok(val)
+}
+
+pub(super) fn pi_target(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let target = with_state(|s| {
+        s.page
+            .doc
+            .pi_info(node)
+            .map(|info| info.target.clone())
+            .unwrap_or_default()
+    });
+    Ok(str_value(vm, &target))
+}
+pub(super) fn doc_create_document_fragment(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = with_state_mut(|s| s.page.create_document_fragment());
+    Ok(wrap_node(vm, node))
+}
+pub(super) fn doc_get_element_by_id(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let id = arg_str(vm, host, args, 0);
+    let root = doc_root_for_this(vm, this);
+    let main_root = with_state(|s| s.page.document_root());
+    let found = if root == main_root {
+        with_state(|s| s.page.doc.get_element_by_id(&id))
+    } else {
+        with_state_mut(|s| {
+            s.page
+                .query_selector(root, &format!("#{id}"))
+                .ok()
+                .flatten()
+        })
+    };
+    Ok(wrap_opt(vm, found))
+}
+pub(super) fn doc_query_selector(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let selector = arg_str(vm, host, args, 0);
+    let root = doc_root_for_this(vm, this);
+    let found =
+        with_state_mut(|s| s.page.query_selector(root, &selector)).map_err(selector_error)?;
+    Ok(wrap_opt(vm, found))
+}
+pub(super) fn doc_query_selector_all(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let selector = arg_str(vm, host, args, 0);
+    let root = doc_root_for_this(vm, this);
+    let found =
+        with_state_mut(|s| s.page.query_selector_all(root, &selector)).map_err(selector_error)?;
+    Ok(node_list_value(vm, host, found, false))
+}
+pub(super) fn doc_get_elements_by_tag_name(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let tag = arg_str(vm, host, args, 0);
+    let root = doc_root_for_this(vm, this);
+    let found = with_state(|s| s.page.get_elements_by_tag_name(root, &tag));
+    Ok(node_list_value(vm, host, found, true))
+}
+pub(super) fn doc_get_elements_by_class_name(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let names = arg_str(vm, host, args, 0);
+    let root = doc_root_for_this(vm, this);
+    let found = with_state(|s| s.page.get_elements_by_class_name(root, &names));
+    Ok(node_list_value(vm, host, found, true))
+}
+pub(super) fn doc_get_elements_by_name(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let name = arg_str(vm, host, args, 0);
+    let key = format!("__ks_byname_{name}");
+    let kind = format!("byname:{name}");
+    doc_live_collection(vm, host, this, &key, &kind, false, false)
+}
+pub(super) fn doc_has_focus(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::TRUE)
+}
+pub(super) fn doc_create_event(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let interface = arg_str(vm, host, args, 0);
+    let kind = if interface.is_empty() {
+        "Event".to_owned()
+    } else {
+        interface
+    };
+    Ok(crate::web_apis::create_event_obj(
+        vm, host, &kind, "", false, false,
+    ))
+}
+pub(super) fn doc_import_node(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(node) = WaveWindState::unwrap_node(vm, arg(args, 0)) else {
+        return Err(type_error("importNode requires a Node"));
+    };
+    let deep = arg_bool(vm, args, 1);
+    let cloned = with_state_mut(|s| s.page.clone_node(node, deep));
+    Ok(wrap_node(vm, cloned))
+}
+pub(super) fn doc_adopt_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let value = arg(args, 0);
+    let Some(node) = WaveWindState::unwrap_node(vm, value) else {
+        return Err(type_error("adoptNode requires a Node"));
+    };
+    if node_kind(vm, node) == Some(NodeKind::Document) && !is_fragment(vm, node) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotSupportedError",
+            "Documents cannot be adopted.",
+        ));
+    }
+    if let Some(parent) = parent_of(vm, node) {
+        dom_remove_child(vm, host, parent, node)?;
+    }
+    set_owner_document_recursive(vm, host, node, this);
+    Ok(value)
+}
+pub(super) fn doc_element_from_point(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let x = arg_f64(vm, host, args, 0) as f32;
+    let y = arg_f64(vm, host, args, 1) as f32;
+    let found = with_state_mut(|s| s.page.element_from_point(x, y));
+    Ok(wrap_opt(vm, found))
+}
+pub(super) fn doc_elements_from_point(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let x = arg_f64(vm, host, args, 0) as f32;
+    let y = arg_f64(vm, host, args, 1) as f32;
+    let nodes = with_state_mut(|s| {
+        s.page.ensure_layout();
+        let mut out = Vec::new();
+        for hit in s.page.layout.hit_test_stack(PhysicalPoint { x, y }) {
+            if let Some(node) = hit.node_id
+                && !out.contains(&node)
+            {
+                out.push(node);
+            }
+        }
+        out
+    });
+    let items: Vec<Value> = nodes.into_iter().map(|n| wrap_node(vm, n)).collect();
+    Ok(make_js_array(vm, host, &items, None))
+}
+pub(super) fn doc_exec_command(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::FALSE)
+}
+pub(super) fn current_doc_value(vm: &mut Vm) -> Value {
+    let root = with_state(|s| s.page.document_root());
+    wrap_node(vm, root)
+}
+
+pub(super) fn doc_is_main(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> bool {
+    if get_internal(vm, host, this, "__ks_detached_document").is_some() {
+        return false;
+    }
+    let main_root = with_state(|s| s.page.document_root());
+    match WaveWindState::unwrap_node(vm, this) {
+        Some(node) => node == main_root || node_kind(vm, node) == Some(NodeKind::Document),
+        None => true,
+    }
+}
+
+pub(super) fn doc_open(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if !doc_is_main(vm, host, this) {
+        return Ok(Value::UNDEFINED);
+    }
+    let url = with_state(|s| s.url.to_string());
+    with_state_mut(|s| {
+        s.page.load_html("", &url);
+        s.page.text = wave_text::TextContext::new();
+        s.page.paint = wave_paint::DisplayListBuilder::new();
+        s.ready_state = "loading";
+    });
+    bump_dom_epoch();
+    let doc_val = current_doc_value(vm);
+    let empty_buf = str_value(vm, "");
+    set_internal(vm, host, doc_val, "__ks_open_write", Value::TRUE);
+    set_internal(vm, host, doc_val, "__ks_open_write_buf", empty_buf);
+    set_internal(vm, host, doc_val, "__ks_open_write_flushed", Value::FALSE);
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn doc_write_impl(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    newline: bool,
+) -> Result<Value, JsError> {
+    let mut html = String::new();
+    for &value in args {
+        html.push_str(&str_of(vm, host, value));
+    }
+    if newline {
+        html.push('\n');
+    }
+    if html.is_empty() {
+        return Ok(Value::UNDEFINED);
+    }
+    let doc_val = current_doc_value(vm);
+    let open_write =
+        get_internal(vm, host, doc_val, "__ks_open_write").is_some_and(|v| bool_of(vm, v));
+    let lower = html.to_ascii_lowercase();
+    let full_doc = lower.contains("<html") || lower.contains("<!doctype");
+    if doc_is_main(vm, host, this) && (open_write || full_doc) {
+        let prev = if open_write {
+            get_internal(vm, host, doc_val, "__ks_open_write_buf")
+                .filter(|v| v.is_string())
+                .map(|v| with_js_str(vm, v, |s| s.to_owned()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut buf = prev;
+        buf.push_str(&html);
+        let url = with_state(|s| s.url.to_string());
+        with_state_mut(|s| {
+            s.page.load_html(&buf, &url);
+            s.page.text = wave_text::TextContext::new();
+            s.page.paint = wave_paint::DisplayListBuilder::new();
+            s.ready_state = "loading";
+        });
+        bump_dom_epoch();
+        let new_doc_val = current_doc_value(vm);
+        let buf_val = str_value(vm, &buf);
+        set_internal(vm, host, new_doc_val, "__ks_open_write", Value::TRUE);
+        set_internal(vm, host, new_doc_val, "__ks_open_write_buf", buf_val);
+        set_internal(
+            vm,
+            host,
+            new_doc_val,
+            "__ks_open_write_flushed",
+            Value::TRUE,
+        );
+        return Ok(Value::UNDEFINED);
+    }
+    let target = with_state(|s| {
+        s.page
+            .body_element()
+            .or_else(|| s.page.document_element())
+            .unwrap_or_else(|| s.page.document_root())
+    });
+    let nodes = parse_html_fragment_nodes(vm, target, &html);
+    let nodes = unwrap_body_document_nodes(vm, nodes);
+    for node in nodes {
+        dom_insert_before(vm, host, target, node, None)?;
+    }
+    Ok(Value::UNDEFINED)
+}
+pub(super) fn doc_write(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    doc_write_impl(vm, host, this, args, false)
+}
+pub(super) fn doc_writeln(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    doc_write_impl(vm, host, this, args, true)
+}
+pub(super) fn doc_close(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if !doc_is_main(vm, host, this) {
+        return Ok(Value::UNDEFINED);
+    }
+    let doc_val = current_doc_value(vm);
+    let open_write =
+        get_internal(vm, host, doc_val, "__ks_open_write").is_some_and(|v| bool_of(vm, v));
+    if open_write {
+        let buf = get_internal(vm, host, doc_val, "__ks_open_write_buf")
+            .filter(|v| v.is_string())
+            .map(|v| with_js_str(vm, v, |s| s.to_owned()))
+            .unwrap_or_default();
+        let flushed = get_internal(vm, host, doc_val, "__ks_open_write_flushed")
+            .is_some_and(|v| bool_of(vm, v));
+        if !buf.is_empty() && !flushed {
+            let url = with_state(|s| s.url.to_string());
+            with_state_mut(|s| {
+                s.page.load_html(&buf, &url);
+                s.page.text = wave_text::TextContext::new();
+                s.page.paint = wave_paint::DisplayListBuilder::new();
+            });
+            bump_dom_epoch();
+        }
+        let doc_val = current_doc_value(vm);
+        let empty_buf = str_value(vm, "");
+        set_internal(vm, host, doc_val, "__ks_open_write", Value::FALSE);
+        set_internal(vm, host, doc_val, "__ks_open_write_buf", empty_buf);
+        set_internal(vm, host, doc_val, "__ks_open_write_flushed", Value::FALSE);
+    }
+    with_state_mut(|s| s.ready_state = "complete");
+    sync_named_properties(vm, host);
+    Ok(Value::UNDEFINED)
+}
+pub(super) fn doc_create_range(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(crate::web_apis::create_range(vm, host))
+}
+pub(super) fn doc_get_selection(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(crate::web_apis::get_selection(vm, host))
+}
+pub(super) fn doc_create_tree_walker(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(root) = WaveWindState::unwrap_node(vm, arg(args, 0)) else {
+        return Err(type_error("createTreeWalker requires a root Node"));
+    };
+    let what_to_show = if args.get(1).is_some_and(|v| !v.is_undefined()) {
+        arg_u32(vm, host, args, 1)
+    } else {
+        0xFFFF_FFFF
+    };
+    let filter = arg(args, 2);
+    Ok(crate::web_apis::create_tree_walker(
+        vm,
+        host,
+        root,
+        what_to_show,
+        filter,
+    ))
+}
+pub(super) fn doc_create_node_iterator(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    doc_create_tree_walker(vm, host, Value::UNDEFINED, args)
+}
+pub(super) fn doc_create_attribute(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let name = arg_str(vm, host, args, 0);
+    if name.is_empty() {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidCharacterError",
+            "The name provided is empty.",
+        ));
+    }
+    let is_xml = get_internal(vm, host, this, "__ks_xml_document").is_some();
+    let local = if is_xml {
+        name.clone()
+    } else {
+        name.to_ascii_lowercase()
+    };
+    let name_v = str_value(vm, &local);
+    let local_v = str_value(vm, &local);
+    let empty = str_value(vm, "");
+    let attr_proto = global_proto(vm, host, "Attr");
+    Ok(make_plain_object_with_proto(
+        vm,
+        host,
+        attr_proto,
+        &[
+            ("name", name_v),
+            ("localName", local_v),
+            ("namespaceURI", Value::NULL),
+            ("prefix", Value::NULL),
+            ("value", empty),
+            ("specified", Value::TRUE),
+            ("ownerElement", Value::NULL),
+            ("ownerDocument", this),
+            ("nodeType", Value::from_i32(2)),
+            ("nodeName", name_v),
+        ],
+    ))
+}
+
+pub(super) fn attr_value_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    match get_prop(vm, host, this, "value") {
+        Ok(v) if !v.is_undefined() => Ok(v),
+        _ => Ok(str_value(vm, "")),
+    }
+}
+
+pub(super) fn attr_value_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let text = str_of(vm, host, arg(args, 0));
+    let value = str_value(vm, &text);
+    set_prop(vm, host, this, "value", value)?;
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn doc_create_cdata_section(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let is_html = get_internal(vm, host, this, "__ks_xml_document").is_none();
+    if is_html {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotSupportedError",
+            "CDATA sections are not supported in HTML documents.",
+        ));
+    }
+    let data = arg_str(vm, host, args, 0);
+    if data.contains("]]>") {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidCharacterError",
+            "The data provided contains ']]>'.",
+        ));
+    }
+    let detached = get_internal(vm, host, this, "__ks_detached_document").is_some();
+    let node = with_state_mut(|s| s.page.create_text_node(&data));
+    let val = wrap_node(vm, node);
+    stamp_cdata(vm, host, val);
+    if detached {
+        set_internal(vm, host, val, "__ks_owner_document", this);
+    }
+    Ok(val)
+}
+
+pub(super) fn stamp_cdata(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, val: Value) {
+    let proto = hidden_proto(vm, "__ks_cdata_proto");
+    set_reflector_proto(vm, val, proto);
+    set_internal(vm, host, val, "__ks_cdata", Value::TRUE);
+}
+pub(super) fn doc_exit_fullscreen(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    set_internal(vm, host, this, "__ks_fullscreen_element", Value::NULL);
+    Ok(resolved_promise(vm, host, Value::UNDEFINED))
+}
+pub(super) fn doc_get_animations(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(make_js_array(vm, host, &[], None))
+}
+
+pub(super) fn document_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let doc_node = with_state_mut(|s| s.page.doc.create_node(NodeKind::Document));
+    let doc_val = wrap_node(vm, doc_node);
+    let doc_proto = global_proto(vm, host, "Document");
+    set_reflector_proto(vm, doc_val, doc_proto);
+    set_internal(vm, host, doc_val, "__ks_detached_document", Value::TRUE);
+    set_internal(vm, host, doc_val, "__ks_xml_document", Value::TRUE);
+    let ct = str_value(vm, "application/xml");
+    set_internal(vm, host, doc_val, "__ks_content_type", ct);
+    Ok(doc_val)
+}

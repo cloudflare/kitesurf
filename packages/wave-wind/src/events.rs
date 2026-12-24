@@ -217,6 +217,7 @@ impl EventRegistry {
     }
 
     /// Adds an event listener; returns the 1-based slot id (for caching in `DomNode::aux_u32`).
+    #[allow(clippy::too_many_arguments)]
     pub fn add_listener(
         &mut self,
         key: TargetKey,
@@ -369,19 +370,7 @@ impl EventRegistry {
         if let Some(slot) = self.slot_of(key) {
             let bucket = &mut self.buckets[(slot - 1) as usize];
             if !bucket.entries.is_empty() && bucket.mask & cat_bit != 0 {
-                let mut i = 0;
-                while i < bucket.entries.len() {
-                    let l = bucket.entries[i];
-                    let phase_ok = at_target || l.capture == capture_phase;
-                    if l.event_type == event_type && phase_ok {
-                        out.push(l.callback);
-                        if l.once {
-                            bucket.entries.remove(i);
-                            continue;
-                        }
-                    }
-                    i += 1;
-                }
+                collect_matching(bucket, event_type, capture_phase, at_target, &mut out);
                 if bucket.entries.is_empty() {
                     bucket.mask = 0;
                     emptied = true;
@@ -431,6 +420,29 @@ impl EventRegistry {
             }
         }
         path
+    }
+}
+
+/// Appends callbacks of listeners matching `event_type` in the given phase, removing `once` ones.
+fn collect_matching(
+    bucket: &mut ListenerBucket,
+    event_type: Atom,
+    capture_phase: bool,
+    at_target: bool,
+    out: &mut Vec<Value>,
+) {
+    let mut i = 0;
+    while i < bucket.entries.len() {
+        let l = bucket.entries[i];
+        let phase_ok = at_target || l.capture == capture_phase;
+        if l.event_type == event_type && phase_ok {
+            out.push(l.callback);
+            if l.once {
+                bucket.entries.remove(i);
+                continue;
+            }
+        }
+        i += 1;
     }
 }
 

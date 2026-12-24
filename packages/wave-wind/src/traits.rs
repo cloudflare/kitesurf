@@ -511,8 +511,7 @@ impl WaveElement for WavePage {
             let pool = self.doc.attr_pool();
             let strings = self.doc.strings();
             let attrs = el.attrs(pool);
-            for rel in 0..attrs.len() {
-                let entry = &attrs[rel];
+            for (rel, entry) in attrs.iter().enumerate() {
                 let slot = el.attr_start + rel as u32;
                 let local_str: &str = entry.local.as_ref();
                 let prefix_str = pool
@@ -589,8 +588,7 @@ impl WaveElement for WavePage {
             let pool = self.doc.attr_pool();
             let attrs = el.attrs(pool);
             let find = |wanted: &str| -> Option<(LocalName, NamespaceId)> {
-                for rel in 0..attrs.len() {
-                    let entry = &attrs[rel];
+                for (rel, entry) in attrs.iter().enumerate() {
                     let slot = el.attr_start + rel as u32;
                     let local_str: &str = entry.local.as_ref();
                     let prefix_str = pool
@@ -647,8 +645,7 @@ impl WaveElement for WavePage {
         let pool = self.doc.attr_pool();
         let attrs = el.attrs(pool);
         let mut out = Vec::with_capacity(attrs.len());
-        for rel in 0..attrs.len() {
-            let entry = &attrs[rel];
+        for (rel, entry) in attrs.iter().enumerate() {
             let slot = el.attr_start + rel as u32;
             match pool.prefix(slot).filter(|p| !p.is_empty()) {
                 Some(prefix) => {
@@ -824,12 +821,11 @@ impl WaveElement for WavePage {
     }
 
     fn input_value(&self, node: NodeId) -> String {
-        if let Some(state) = self.doc.form_control_state(node) {
-            match state {
-                FormControlState::TextInput { value, .. }
-                | FormControlState::TextArea { value, .. } => return value.clone(),
-                _ => {}
-            }
+        if let Some(
+            FormControlState::TextInput { value, .. } | FormControlState::TextArea { value, .. },
+        ) = self.doc.form_control_state(node)
+        {
+            return value.clone();
         }
         if let Some(v) = self.doc.attr(node, &markup5ever::local_name!("value")) {
             return v.to_owned();

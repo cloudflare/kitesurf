@@ -243,7 +243,7 @@ pub(super) fn js_media_list_append_medium(
         return Ok(Value::UNDEFINED);
     }
     let mut entries = media_list_entries_of(vm, host, obj);
-    if !entries.iter().any(|entry| *entry == medium) {
+    if !entries.contains(&medium) {
         entries.push(medium);
         let text = media_text_join(&entries);
         set_media_list_text(vm, host, obj, &text)?;
