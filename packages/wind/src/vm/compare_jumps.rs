@@ -43,16 +43,15 @@ pub(super) fn follow_get_prop(vm: &Vm, pin: Pin, view: RawView, pc: *const u32) 
         return pc;
     }
     let cache = pin.ic_at(decode_c(next));
-    if !is_own(cache.aux) {
+    let slot_aux = cache.slot_aux;
+    if !is_own(slot_aux as u32) {
         return pc;
     }
     let obj = pin.reg(usize::from(decode_b(next)));
-    let Some(id) = obj.as_object() else {
+    let value = view_own(vm, view.cells, cache.shape, slot_aux, obj);
+    if value.is_empty() {
         return pc;
-    };
-    let Some(value) = view_own(vm, view, cache, id) else {
-        return pc;
-    };
+    }
     pin.set_reg(usize::from(decode_a(next)), value);
     pc.wrapping_add(1)
 }

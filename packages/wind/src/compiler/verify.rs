@@ -8,9 +8,9 @@ use smallvec::SmallVec;
 
 use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, HAS_THROUGH_CACHE, IcKind,
-    JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH, PRIM_TYPE, PRIM_TYPE_LAST, PrimKind,
-    SCOPE_FROM_CLOSURE, SPREAD_REST_MODE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b,
-    decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx, encode_abci,
+    JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH, PRIM_TYPE, PRIM_TYPE_LAST, PicEntry,
+    PrimKind, SCOPE_FROM_CLOSURE, SPREAD_REST_MODE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a,
+    decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx, encode_abci,
     entry::ends_safely_code,
 };
 use crate::compiler::case_table::strict_key;
@@ -939,7 +939,7 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     }
     for (index, ic) in body.ics.iter().enumerate() {
         if ic.kind() == IcKind::Polymorphic {
-            check_index(ic.slot_or_pic, body.pics.len(), "pic")?;
+            check_index(ic.slot_or_pic(), body.pics.len(), "pic")?;
         }
         if let Some(place) = ic.private_place() {
             check_index(place & 0xFFFF, body.upvalues.len(), "upvalue")?;
@@ -949,8 +949,13 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
         }
     }
     for pic in &body.pics {
-        if pic.len as usize > pic.entries.len() {
-            return Err(invalid("pic entry length out of bounds"));
+        let mut empty = false;
+        for &shape_aux in &pic.shape_aux {
+            if shape_aux == PicEntry::EMPTY_SHAPE_AUX {
+                empty = true;
+            } else if empty {
+                return Err(invalid("pic entry after empty sentinel"));
+            }
         }
     }
     Ok(())

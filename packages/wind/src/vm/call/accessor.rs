@@ -169,7 +169,7 @@ fn cache_entered_accessor(
     target: Target,
     is_setter: bool,
 ) {
-    if cache.aux != IcKind::Accessor as u32 && cache.aux != IcKind::Polymorphic as u32 {
+    if cache.aux() != IcKind::Accessor as u32 && cache.aux() != IcKind::Polymorphic as u32 {
         return;
     }
     let Some(id) = object.as_object() else {

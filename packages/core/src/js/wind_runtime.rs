@@ -15,9 +15,7 @@ use wind::atom::Atom;
 
 use crate::js::wind_cc::CycleHost;
 use crate::js::wind_eval::{FormattedError, RealmKind, WindEvalContext};
-use wind::compiler::bytecode::{
-    ChunkStorage, ExceptionHandler, InlineCache, PicEntry, PicTable, UpvalueDesc,
-};
+use wind::compiler::bytecode::{ChunkStorage, ExceptionHandler, InlineCache, PicTable, UpvalueDesc};
 use wind::compiler::{evict_chunk, restore_chunk};
 use wind::error::{ErrorKind, JsError};
 use wind::host::{CodeStore, HostHooks, RejectionOp};
@@ -514,7 +512,7 @@ fn collect_swept(context: &mut RealmContext) -> usize {
 }
 
 fn pic_size(pic: &PicTable) -> usize {
-    usize::from(pic.len) * std::mem::size_of::<PicEntry>()
+    pic.len() * (std::mem::size_of::<PicTable>() / 8)
 }
 
 #[cfg(test)]

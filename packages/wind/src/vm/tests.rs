@@ -527,7 +527,7 @@ fn get_prop_ic_own_inline_overflow_transition_and_proto() {
         .unwrap()
         .ics[0];
     assert_eq!(overflow_cache.kind(), IcKind::OwnOverflow);
-    assert_ne!(overflow_cache.slot_or_pic & (1 << 31), 0);
+    assert_ne!(overflow_cache.slot_or_pic() & (1 << 31), 0);
 
     let mut setter = body(
         3,

@@ -86,7 +86,7 @@ fn compare_body(
     }
     for (index, (a, b)) in left.ics.iter().zip(right.ics.iter()).enumerate() {
         if atom_name(left_side.atoms, a.atom) != atom_name(right_side.atoms, b.atom)
-            || (a.shape, a.slot_or_pic, a.aux) != (b.shape, b.slot_or_pic, b.aux)
+            || (a.shape, a.slot_aux) != (b.shape, b.slot_aux)
         {
             return Err(format!("{path}: ic {index}"));
         }
