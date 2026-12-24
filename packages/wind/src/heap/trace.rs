@@ -245,6 +245,9 @@ impl Trace for GeneratorData {
         if let Some(closure) = self.closure {
             edges.value(Value::from_object(closure));
         }
+        if let Some(this) = self.inline_this() {
+            edges.value(this);
+        }
         self.saved.trace(edges);
         if let Some(extra) = self.extra.as_deref() {
             edges.value(extra.yielded);

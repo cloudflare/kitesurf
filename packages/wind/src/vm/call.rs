@@ -551,17 +551,14 @@ pub(crate) fn call_known(
     let (native, argc) = match forward::direct_native(vm, callee_id, slot, argc) {
         Some(pair) => pair,
         None => {
-            let other = call_other(
-                vm,
-                host,
-                callee_id,
-                caller_base,
-                u32::from(a) | (u32::from(argc) << 8),
-                instr_pc,
-                resume_pc,
-            );
-            if other <= 2 {
-                return match other {
+            if super::iter::try_call_generator(vm, callee_id, slot, argc) {
+                return Ran::Done;
+            }
+            let a_argc = u32::from(a) | (u32::from(argc) << 8);
+            let (cid, cb) = (callee_id, caller_base);
+            let r = call_other(vm, host, cid, cb, a_argc, instr_pc, resume_pc);
+            if r <= 2 {
+                return match r {
                     0 => Ran::Done,
                     1 => Ran::Caught,
                     _ => Ran::Unhandled,
@@ -573,7 +570,7 @@ pub(crate) fn call_known(
             let Some(native) = Native::find(vm, id) else {
                 return Ran::Unhandled;
             };
-            (native, (other >> 8) as u8)
+            (native, (r >> 8) as u8)
         }
     };
     native::call(vm, host, native, caller_base, a, argc, instr_pc, resume_pc)

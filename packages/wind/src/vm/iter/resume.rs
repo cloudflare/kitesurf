@@ -11,7 +11,7 @@ use super::builtin::array_item;
 use super::gen_impl::*;
 use super::*;
 use crate::compiler::bytecode::decode_bx;
-use crate::heap::data::{GEN_FLAG_ASYNC, GEN_FLAG_INITIAL, GEN_FLAG_YIELDSTAR};
+use crate::heap::data::{GEN_FLAG_ASYNC, GEN_FLAG_INITIAL, GEN_FLAG_INLINE_THIS, GEN_FLAG_YIELDSTAR};
 use crate::vm::call::{pop_frame_cleanup, push_generator, push_suspended};
 use crate::vm::frame::{FRAME_COLLECTS, FRAME_FEEDS_LOOP, FRAME_IS_DELEGATE};
 use crate::vm::frame::MAX_CALL_DEPTH;
@@ -162,36 +162,34 @@ fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consume
         return None;
     }
     let data = vm.heap.generators.get_raw(payload)?;
-    let started = if data.state == GeneratorState::SuspendedYield {
-        true
-    } else if data.state == GeneratorState::SuspendedStart {
-        false
-    } else {
+    let started = data.state == GeneratorState::SuspendedYield;
+    if !started && data.state != GeneratorState::SuspendedStart {
         return None;
-    };
-    if data.flags != 0 {
+    }
+    if data.flags & !GEN_FLAG_INLINE_THIS != 0 {
         return None;
     }
     let captured = data.has_upvalues();
     let closure = data.closure?;
-    let (pc, argc, dest) = (data.pc, data.argc, data.reg as u8);
-    let saved_len = data.saved.len();
+    let inline = data.flags & GEN_FLAG_INLINE_THIS != 0;
+    let pc = if inline { 0 } else { data.pc };
+    let (argc, dest) = (data.argc, data.reg as u8);
     let feeds_loop = consumer.flags & FRAME_FEEDS_LOOP != 0;
     let headroom = usize::from(feeds_loop) * parked::LOOP_HEADROOM;
-    let cold_idx = if feeds_loop && saved_len > 0 && saved_len < usize::from(u16::MAX) {
-        saved_len as u16
-    } else {
-        u16::MAX
-    };
     let base = vm.register_top() + 1 + headroom;
     let place = Place {
         pc,
         ret_dst: consumer.dest,
         flags: FRAME_IS_GENERATOR | consumer.flags,
-        cold_idx,
+        cold_idx: u16::MAX,
         ..Place::new(base, usize::from(argc))
     };
     let frame = push_generator(vm, closure, place)?;
+    let count = (frame.reg_end - frame.reg_base) as usize;
+    let fits = feeds_loop && count > 0 && count < usize::from(u16::MAX);
+    if fits && let Some(top) = vm.frames.last_mut() {
+        top.cold_idx = count as u16;
+    }
     vm.regs[base - 1] = Value::from_object(generator);
     if let Some(mut data) = vm
         .heap
@@ -199,8 +197,7 @@ fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consume
         .get_raw_mut_storing(payload, Value::UNDEFINED)
     {
         let registers = &mut vm.regs[base..frame.reg_end as usize];
-        move_back(&mut data.saved, registers);
-        data.state = GeneratorState::Executing;
+        create::take_start_or_saved(&mut data, registers, started);
     }
     if captured {
         reopen_captured(vm, payload, base);
@@ -340,14 +337,6 @@ pub(crate) fn yield_plain(
     Some(settle(vm, dest, result))
 }
 
-/// Copies the registers of a generator to its frame. In a `yield*` it does not touch them, so the
-/// saved ones stay valid. One left out here would keep an old value alive until the next `store`.
-fn restore(registers: &mut [Value], saved: &[Value]) {
-    let count = saved.len().min(registers.len());
-    registers[..count].copy_from_slice(&saved[..count]);
-    registers[count..].fill(Value::UNDEFINED);
-}
-
 /// Makes room for a suspended generator above all registers that are in use, and moves it there.
 /// The generator itself gets the first register, which belongs to no function.
 fn enter(
@@ -368,9 +357,13 @@ fn enter(
     // So nothing gets its registers before that.
     vm.regs[base - 1] = Value::from_object(generator);
     let data = vm.heap.generators.get_raw(position.payload);
-    let saved = data.map_or(&[][..], |data| data.saved.as_slice());
     let registers = &mut vm.regs[base..frame.reg_end as usize];
-    restore(registers, saved);
+    if let Some(this) = data.and_then(GeneratorData::inline_this) {
+        registers[0] = this;
+        registers[1..].fill(Value::UNDEFINED);
+    } else {
+        create::restore(registers, data.map_or(&[][..], |d| d.saved.as_slice()));
+    }
     Some(base)
 }
 
@@ -392,11 +385,12 @@ fn resume(
     if flags & GEN_FLAG_INITIAL != 0 {
         return None;
     }
+    let inline = flags & GEN_FLAG_INLINE_THIS != 0;
     let position = Position {
         closure: data.closure?,
         payload,
         argc: data.argc,
-        pc: data.pc,
+        pc: if inline { 0 } else { data.pc },
     };
     let dest = data.reg as u8;
     let delegate = (flags & GEN_FLAG_YIELDSTAR != 0).then_some(Delegate {
@@ -410,6 +404,10 @@ fn resume(
         .generators
         .get_raw_mut_storing(payload, Value::UNDEFINED)
     {
+        if inline {
+            data.flags &= !GEN_FLAG_INLINE_THIS;
+            data.pc = 0;
+        }
         data.state = GeneratorState::Executing;
         // Until its `yield*` ends, a generator does not touch its registers. So the copy
         // stays valid, and the next value of the delegate needs no new one.
