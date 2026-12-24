@@ -101,13 +101,41 @@ struct FreeSlot {
 /// The start of every page. Pages with a free slot are on their class's list.
 #[repr(C, align(8))]
 struct Page {
+    /// `bump` in the low 32 bits and `used` in the high 32, updated in one store.
+    counters: u64,
     prev: Option<NonNull<Page>>,
     next: Option<NonNull<Page>>,
     free: Option<NonNull<FreeSlot>>,
-    /// Offset of the first slot never handed out; slots past it need no free-list entry.
-    bump: u32,
-    used: u32,
+    /// `PAGE - slot size`: a bump past it leaves no room for another slot.
+    limit: u16,
     listed: bool,
+}
+
+impl Page {
+    fn used(&self) -> u32 {
+        (self.counters >> 32) as u32
+    }
+
+    /// Takes a slot from the bump pointer, returning its offset.
+    fn alloc_bump(&mut self, size: u32) -> u32 {
+        let bump = self.counters as u32;
+        self.counters += (1u64 << 32) | size as u64;
+        bump
+    }
+
+    /// Takes a slot from the free list, returning the current bump offset.
+    fn alloc_free(&mut self) -> u32 {
+        self.counters += 1u64 << 32;
+        self.counters as u32
+    }
+
+    fn free_one(&mut self) {
+        self.counters -= 1u64 << 32;
+    }
+
+    fn is_full(&self, bump: u32) -> bool {
+        bump > self.limit as u32
+    }
 }
 
 const HEADER: usize = size_of::<Page>().next_multiple_of(MAX_ALIGN);
@@ -151,12 +179,14 @@ impl Slabs {
     /// `self` must not be used concurrently.
     ///
     /// A slot of `class`, or null when no page can be had.
-    #[inline]
+    #[inline(always)]
     pub(crate) unsafe fn alloc(&mut self, class: usize) -> *mut u8 {
-        let Some(mut page_ptr) =
-            self.partial[class].or_else(|| unsafe { self.alloc_new_page(class) })
-        else {
-            return null_mut();
+        let mut page_ptr = match self.partial[class] {
+            Some(page) => page,
+            None => match unsafe { self.alloc_new_page(class) } {
+                Some(page) => page,
+                None => return null_mut(),
+            },
         };
         // SAFETY: both sources yield a listed page with space for at least one slot.
         // Exclusive access to the slabs keeps the header unique while we take it.
@@ -164,21 +194,18 @@ impl Slabs {
         if let Some(entry) = page.free {
             // SAFETY: free-list entries are slots of this page holding a `FreeSlot`, 4-aligned
             // only, which is a pointer's alignment on wasm32 but not on native test hosts.
-            page.free = unsafe { entry.read_unaligned().next };
-            page.used += 1;
-            if page.free.is_none() {
-                let size = CLASSES[class] as usize;
-                if page.bump as usize + size > PAGE {
-                    unsafe { self.unlink_full_page(class, page_ptr) };
-                }
+            let next = unsafe { entry.read_unaligned().next };
+            page.free = next;
+            let bump = page.alloc_free();
+            if next.is_none() && page.is_full(bump) {
+                unsafe { self.unlink_full_page(class, page_ptr) };
             }
             return entry.cast::<u8>().as_ptr();
         }
         let size = CLASSES[class] as usize;
-        let slot = unsafe { page_ptr.cast::<u8>().add(page.bump as usize).as_ptr() };
-        page.bump += size as u32;
-        page.used += 1;
-        if page.bump as usize + size > PAGE {
+        let bump = page.alloc_bump(size as u32);
+        let slot = unsafe { page_ptr.cast::<u8>().add(bump as usize).as_ptr() };
+        if page.is_full(bump + size as u32) {
             unsafe { self.unlink_full_page(class, page_ptr) };
         }
         slot
@@ -187,7 +214,9 @@ impl Slabs {
     #[cold]
     #[inline(never)]
     unsafe fn alloc_new_page(&mut self, class: usize) -> Option<NonNull<Page>> {
-        let page_ptr = unsafe { self.new_page()? };
+        let mut page_ptr = unsafe { self.new_page()? };
+        // SAFETY: `new_page` returned a fresh page header owned by this allocator.
+        unsafe { page_ptr.as_mut().limit = (PAGE - CLASSES[class] as usize) as u16 };
         unsafe { self.push(class, page_ptr) };
         Some(page_ptr)
     }
@@ -214,8 +243,8 @@ impl Slabs {
         // Native hosts can require more than the four-byte slot alignment.
         unsafe { entry.write_unaligned(FreeSlot { next: page.free }) };
         page.free = Some(entry);
-        page.used -= 1;
-        if !page.listed || page.used == 0 {
+        page.free_one();
+        if !page.listed || page.used() == 0 {
             unsafe { self.dealloc_cold(layout, page_ptr) };
         }
     }
@@ -232,7 +261,7 @@ impl Slabs {
         let page = unsafe { page_ptr.as_ref() };
         // Keep a class's last page even when empty, so a class hovering at a page boundary
         // does not take and give back a page on every allocation.
-        if page.used == 0 && (page.prev.is_some() || page.next.is_some()) {
+        if page.used() == 0 && (page.prev.is_some() || page.next.is_some()) {
             unsafe {
                 self.unlink(class, page_ptr);
                 page_ptr.as_mut().next = self.free_pages;
@@ -266,11 +295,11 @@ impl Slabs {
         self.pages += 1;
         unsafe {
             page.write(Page {
+                counters: HEADER as u64,
                 prev: None,
                 next: None,
                 free: None,
-                bump: HEADER as u32,
-                used: 0,
+                limit: 0,
                 listed: false,
             })
         };
