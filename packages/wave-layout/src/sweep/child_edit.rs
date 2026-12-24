@@ -4,9 +4,12 @@
 
 //! Relayout of a block whose child list or style changed, then one splice into the records.
 
+use style::selector_parser::PseudoElement;
 use wave_dom::child_changes::ChildPlace;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
+
+use crate::dirty_nodes::DirtyNodes;
 
 use super::dirty::{Marks, BELOW, CHILDREN, DIRTY, TEXT};
 use super::flat;
@@ -93,6 +96,44 @@ fn float_reaches(records: &Records, root: u32, child_top: f32) -> bool {
     })
 }
 
+const MAX_LIFT_SPAN: u32 = 4096;
+
+fn common_root(records: &Records, roots: &[u32]) -> Result<u32, &'static str> {
+    let mut chain = Vec::new();
+    let mut current = *roots.first().ok_or("multi")?;
+    loop {
+        chain.push(current);
+        let parent = records.blocks.get(current).ok_or("records")?.parent;
+        if parent == NO_RECORD {
+            break;
+        }
+        current = parent;
+        if chain.len() > 4096 {
+            return Err("multi");
+        }
+    }
+    for &other in &roots[1..] {
+        let mut at = other;
+        let mut steps = 0u32;
+        while !chain.contains(&at) {
+            let parent = records.blocks.get(at).ok_or("records")?.parent;
+            if parent == NO_RECORD || steps > 4096 {
+                return Err("multi");
+            }
+            at = parent;
+            steps += 1;
+        }
+        let pos = chain.iter().position(|&id| id == at).ok_or("multi")?;
+        chain.truncate(pos + 1);
+    }
+    let root = *chain.last().ok_or("multi")?;
+    let block = records.blocks.get(root).ok_or("records")?;
+    if block.end.saturating_sub(root) > MAX_LIFT_SPAN {
+        return Err("multi");
+    }
+    Ok(root)
+}
+
 fn run<'a>(
     records: &mut Records,
     doc: &'a Document,
@@ -101,36 +142,48 @@ fn run<'a>(
     marks: &Marks,
     layout: OldLayout<'a>,
 ) -> Result<(), &'static str> {
-    let mut root = 0u32;
+    let mut layout_roots = Vec::new();
+    let mut detached = false;
     for &candidate in &marks.roots {
         let byte = marks.bytes.get(candidate as usize).copied().unwrap_or(0);
-        let block = records.blocks.get(candidate);
         let paint = byte == DIRTY
-            && block.is_some_and(|b| {
-                b.flags & RECORD_POSITIONED != 0
-                    && b.end == candidate + 1
+            && records.blocks.get(candidate).is_some_and(|block| {
+                block.flags & RECORD_POSITIONED != 0
+                    && block.end == candidate + 1
                     && doc
-                        .element(b.node)
+                        .element(block.node)
                         .and_then(|el| styles.of(el))
                         .is_some_and(|new_id| {
                             let new: &BoxStyle = &styles.get(new_id).style;
                             layout
-                                .box_id(b.node)
+                                .box_id(block.node)
                                 .and_then(|id| layout.boxes.style(id))
                                 .is_some_and(|old| old.with_opacity_of(new) == *new)
                         })
             });
-        if !paint {
-            if root != 0 || candidate == 0 {
-                return Err("multi");
-            }
-            root = candidate;
+        if paint {
+            continue;
         }
+        let block = records.blocks.get(candidate).ok_or("records")?;
+        let node = block.node;
+        if byte == DIRTY
+            && (doc.links(node).is_none()
+                || (node != doc.root() && flat_parent(doc, node).is_none()))
+        {
+            detached = true;
+            continue;
+        }
+        if candidate == 0 {
+            return Err("multi");
+        }
+        layout_roots.push(candidate);
     }
-    if root == 0 {
-        // Every candidate was a paint-only change, so the layout records stay as they are.
-        return Ok(());
-    }
+    let mut root = match layout_roots.as_slice() {
+        [] if detached => return Err("multi"),
+        [] => return Ok(()),
+        [only] => *only,
+        many => common_root(records, many)?,
+    };
     check(records, marks, root)?;
     for _ in 0..8 {
         match attempt(records, doc, styles, finder, marks, layout, root)? {
@@ -173,10 +226,191 @@ fn check(records: &Records, marks: &Marks, root: u32) -> Result<(), &'static str
             }
         }
     }
-    if seen != 1 {
+    if seen > 1 {
         return Err("marksRootCount");
     }
     Ok(())
+}
+
+fn text_is_blank(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0C))
+}
+
+fn affects_root_runs(
+    doc: &Document,
+    styles: &mut Styles<'_>,
+    root_node: NodeId,
+    start: NodeId,
+) -> bool {
+    let mut current = Some(start);
+    let mut steps = 0u32;
+    while let Some(id) = current {
+        if id == root_node {
+            return true;
+        }
+        steps += 1;
+        if steps > 4096 {
+            return false;
+        }
+        let Some(el) = doc.element(id) else {
+            current = flat_parent(doc, id);
+            continue;
+        };
+        let Some(style) = styles.of(el) else {
+            return false;
+        };
+        match styles.get(style).role {
+            Role::Contents | Role::Inline => current = flat_parent(doc, id),
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn safe_sibling(doc: &Document, styles: &mut Styles<'_>, node: NodeId) -> bool {
+    if let Some(text) = doc.text(node) {
+        return text.is_empty() || text_is_blank(text);
+    }
+    let Some(el) = doc.element(node) else {
+        return true;
+    };
+    let Some(style) = styles.of(el) else {
+        return false;
+    };
+    matches!(
+        styles.get(style).role,
+        Role::Block | Role::Island | Role::None
+    )
+}
+
+fn neighbors_safe(doc: &Document, styles: &mut Styles<'_>, node: NodeId) -> bool {
+    let prev = doc
+        .prev_sibling(node)
+        .and_then(|id| content_sibling(doc, id, false));
+    let next = doc
+        .links(node)
+        .and_then(|links| links.next_sibling)
+        .and_then(|id| content_sibling(doc, id, true));
+    prev.is_none_or(|id| safe_sibling(doc, styles, id))
+        && next.is_none_or(|id| safe_sibling(doc, styles, id))
+}
+
+fn root_runs_unchanged(
+    doc: &Document,
+    styles: &mut Styles<'_>,
+    root: u32,
+    block: &BlockRecord,
+    style: u32,
+    marks: &Marks,
+) -> bool {
+    let byte = marks.bytes.get(root as usize).copied().unwrap_or(0);
+    if byte & CHILDREN == 0 || byte & DIRTY != 0 {
+        return false;
+    }
+    if [PseudoElement::Before, PseudoElement::After]
+        .into_iter()
+        .any(|pseudo| styles.pseudo_of(style, block.node, pseudo).is_some())
+    {
+        return false;
+    }
+    let Some(changes) = doc.child_changes() else {
+        return false;
+    };
+    let mut new_changes = 0u32;
+    let mut gap_changes = 0u32;
+    for change in changes {
+        if !affects_root_runs(doc, styles, block.node, change.parent) {
+            continue;
+        }
+        match change.place {
+            ChildPlace::New(node) => {
+                new_changes += 1;
+                if flat_parent(doc, node) != Some(block.node) {
+                    return false;
+                }
+                let Some(el) = doc.element(node) else {
+                    return false;
+                };
+                let Some(child_style) = styles.of(el) else {
+                    return false;
+                };
+                if !matches!(
+                    styles.get(child_style).role,
+                    Role::Block | Role::Island | Role::None
+                ) || !neighbors_safe(doc, styles, node)
+                {
+                    return false;
+                }
+            }
+            ChildPlace::After(node) | ChildPlace::Before(node) => {
+                gap_changes += 1;
+                if flat_parent(doc, node) != Some(block.node)
+                    || !safe_sibling(doc, styles, node)
+                    || !neighbors_safe(doc, styles, node)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    if (new_changes == 0 && gap_changes == 0) || (new_changes > 0 && gap_changes > 0) {
+        return false;
+    }
+    let dirty = DirtyNodes::of(doc);
+    for &node in dirty.nodes() {
+        if node == block.node || doc.links(node).is_none() {
+            continue;
+        }
+        if affects_root_runs(doc, styles, block.node, node) {
+            return false;
+        }
+    }
+    true
+}
+
+fn content_sibling(doc: &Document, mut node: NodeId, forward: bool) -> Option<NodeId> {
+    for _ in 0..4096 {
+        node = if forward {
+            doc.links(node)?.next_sibling?
+        } else {
+            doc.prev_sibling(node)?
+        };
+        if doc.element(node).is_some()
+            || doc
+                .text(node)
+                .is_some_and(|text| !text.is_empty() && !text_is_blank(text))
+        {
+            return Some(node);
+        }
+    }
+    None
+}
+
+fn root_matches_dom(
+    doc: &Document,
+    styles: &mut Styles<'_>,
+    records: &Records,
+    root: u32,
+    block: &BlockRecord,
+) -> bool {
+    let mut old = records
+        .blocks
+        .iter()
+        .filter(|record| record.parent == root)
+        .map(|record| record.node);
+    let mut child = flat::first_child(doc, block.node, false);
+    while let Some(node) = child {
+        child = flat::after(doc, block.node, node, false);
+        let is_block = doc
+            .element(node)
+            .and_then(|el| styles.of(el))
+            .is_some_and(|style| matches!(styles.get(style).role, Role::Block | Role::Island));
+        if is_block && old.next() != Some(node) {
+            return false;
+        }
+    }
+    old.next().is_none()
 }
 
 fn attempt<'a>(
@@ -189,9 +423,6 @@ fn attempt<'a>(
     root: u32,
 ) -> Result<Attempt, &'static str> {
     let block = *records.blocks.get(root).ok_or("records")?;
-    if block.parent == NO_RECORD {
-        return Err("root");
-    }
     let el = doc.element(block.node).ok_or("block")?;
     if update::needs_flat(doc, block.node, el) {
         return Err("flat");
@@ -235,8 +466,14 @@ fn attempt<'a>(
         update::check_block(styles, &block, style, &used, false)?;
     }
     let old_end = block.end;
+    let runs_unchanged = root_runs_unchanged(doc, styles, root, &block, style, marks);
     let local_old = records.extract(root..old_end)?;
-    let local_marks = marks.local(root, old_end);
+    let mut local_marks = marks.local(root, old_end);
+    if runs_unchanged {
+        if let Some(byte) = local_marks.bytes.get_mut(0) {
+            *byte = 0;
+        }
+    }
     let mut kept = Kept::default();
     kept.start(local_old, finder.text.fonts.generation());
     let mut scratch = Records::default();
@@ -254,13 +491,27 @@ fn attempt<'a>(
     );
     sweep.kept = Some(&mut kept);
     sweep.marks = Some(&local_marks);
-    let failed = match parent {
-        Some(parent) => sweep
-            .island_subtree(block.node, style, used, parent)
-            .is_err(),
-        None => sweep.subtree(block.node, style, used).is_err(),
+    let result = match parent {
+        Some(parent) => sweep.island_subtree(block.node, style, used, parent),
+        None => sweep.subtree(block.node, style, used),
     };
-    if failed {
+    if result.is_err() {
+        if parent.is_none()
+            && runs_unchanged
+            && records
+                .paragraphs
+                .iter()
+                .any(|paragraph| paragraph.block == root && paragraph.lines > 0)
+        {
+            if root_matches_dom(doc, styles, records, root, &block) {
+                return Ok(Attempt::Done);
+            }
+            if let Ok(attempt) = list_attempt(
+                records, doc, styles, finder, marks, layout, root, &block, style, &used,
+            ) {
+                return Ok(attempt);
+            }
+        }
         return Err("subtree");
     }
     let outside = outside_positioned(
@@ -299,14 +550,14 @@ fn attempt<'a>(
         || !same(new_root.reach_bottom, block.reach_bottom);
     let patches = if moved {
         if block.parent == NO_RECORD {
-            return Err("root");
-        }
-        if island_parent(records, doc, styles, block.parent) {
+            None
+        } else if island_parent(records, doc, styles, block.parent) {
             return Ok(Attempt::Lift);
+        } else {
+            Some(shift::propagate_block(
+                records, doc, styles, root, &new_root,
+            )?)
         }
-        Some(shift::propagate_block(
-            records, doc, styles, root, &new_root,
-        )?)
     } else {
         None
     };
@@ -477,13 +728,21 @@ fn list_attempt<'a>(
         return Err("marks");
     }
     let changes = doc.child_changes().ok_or("children")?;
-    let [change] = changes else {
-        return Err("children");
-    };
+    let mut found = None;
+    for change in changes {
+        if !affects_root_runs(doc, styles, block.node, change.parent) {
+            continue;
+        }
+        if found.is_some() {
+            return Err("children");
+        }
+        found = Some(change);
+    }
+    let change = found.ok_or("children")?;
     let ChildPlace::New(node) = change.place else {
         return Err("children");
     };
-    if change.parent != block.node || flat::after(doc, block.node, node, false).is_some() {
+    if flat::after(doc, block.node, node, false).is_some() {
         return Err("children");
     }
     let el = doc.element(node).ok_or("child")?;
