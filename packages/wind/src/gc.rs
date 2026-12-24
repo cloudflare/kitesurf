@@ -387,6 +387,7 @@ mod regression_tests {
                 entries: [(Value::from_object(key), Value::from_object(value))]
                     .into_iter()
                     .collect(),
+                ..WeakMapData::default()
             });
             let mut header = ObjHeader::new(ObjectKind::WeakMap);
             header.payload = u64::from(raw);

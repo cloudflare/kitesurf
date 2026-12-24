@@ -210,12 +210,21 @@ pub struct TypedArrayData {
     pub data: u32,
 }
 
-/// `WeakMap` ephemeron entries.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct WeakMapData {
-    /// Keys compare by identity. The collector removes an entry before it frees its key, so an
-    /// id that is used again never matches an old entry and lookups need not check liveness.
     pub entries: FxHashMap<Value, Value>,
+    pub last_key: Value,
+    pub last_value: Value,
+}
+
+impl Default for WeakMapData {
+    fn default() -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            last_key: Value::EMPTY,
+            last_value: Value::EMPTY,
+        }
+    }
 }
 
 /// `WeakSet` entries.

@@ -24,6 +24,7 @@ fn alloc_plain(scope: &mut RootScope<'_>) -> ObjectId {
 fn alloc_map(scope: &mut RootScope<'_>, entries: &[(Value, Value)]) -> ObjectId {
     let raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData {
         entries: entries.iter().copied().collect(),
+        ..WeakMapData::default()
     });
     let mut header = ObjHeader::new(ObjectKind::WeakMap);
     header.payload = u64::from(raw);

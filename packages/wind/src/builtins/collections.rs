@@ -40,8 +40,8 @@ use set_ops::{
 };
 use weak::{
     ACCESSOR_FLAGS, HIDDEN_ITER_PROTO, Host, MAP_ENTRIES, MAP_KEYS, MAP_VALUES, METHOD_FLAGS,
-    SET_ENTRIES, SET_VALUES, bool_value, can_be_held_weakly, create_dict_proto, ctor_proto,
-    global_proto, hidden_slot_atom, is_callable_value, require_new, set_dict_entry,
+    SET_ENTRIES, SET_VALUES, bool_value, can_be_held_weakly, create_shaped_proto, ctor_proto,
+    global_proto, hidden_slot_atom, is_callable_value, require_new, set_proto_entry,
     this_object_payload, this_payload, weak_map_get_value, weak_map_key_error, weak_map_store,
 };
 
@@ -491,9 +491,9 @@ fn install_proto(
     let native = Value::from_object(native_id);
     for &name in names {
         let atom = vm.atoms.intern(name);
-        set_dict_entry(vm, proto, atom, METHOD_FLAGS, native);
+        set_proto_entry(vm, proto, atom, METHOD_FLAGS, native);
     }
-    set_dict_entry(vm, proto, symbol, METHOD_FLAGS, native);
+    set_proto_entry(vm, proto, symbol, METHOD_FLAGS, native);
     let get_name = "get size";
     let get_atom = vm.atoms.intern(get_name);
     let Some(getter_id) =
@@ -503,16 +503,16 @@ fn install_proto(
     };
     let getter = Value::from_object(getter_id);
     let atom = vm.atoms.intern("size");
-    set_dict_entry(vm, proto, atom, ACCESSOR_FLAGS, getter);
+    set_proto_entry(vm, proto, atom, ACCESSOR_FLAGS, getter);
     let hidden = hidden_slot_atom(vm, HIDDEN_ITER_PROTO);
-    set_dict_entry(
+    set_proto_entry(
         vm,
         proto,
         hidden,
         crate::shape::PropertyFlags::NONE,
         Value::from_object(hidden_proto),
     );
-    set_dict_entry(vm, proto, Atom::CONSTRUCTOR, METHOD_FLAGS, ctor_value);
+    set_proto_entry(vm, proto, Atom::CONSTRUCTOR, METHOD_FLAGS, ctor_value);
 }
 
 #[rustfmt::skip]
@@ -538,7 +538,7 @@ fn install_iter_proto(vm: &mut Vm, proto: ObjectId, next: NativeFnPtr, tag: &str
     else {
         return;
     };
-    set_dict_entry(vm, proto, crate::atom::Atom::NEXT, METHOD_FLAGS, Value::from_object(native_id));
+    set_proto_entry(vm, proto, crate::atom::Atom::NEXT, METHOD_FLAGS, Value::from_object(native_id));
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     let tag_value = crate::builtins::sval(vm, tag);
     let _ = crate::builtins::object::define_data(
@@ -564,11 +564,11 @@ fn install_all(vm: &mut Vm) {
         .and_then(Value::as_object);
     let symbol = Atom::from_symbol(sym);
     for (index, &(name, ctor_fn)) in COLLECTION_CTORS.iter().enumerate() {
-        let proto = create_dict_proto(vm, object_proto);
+        let proto = create_shaped_proto(vm, object_proto);
         vm.root_temp(Value::from_object(proto));
         let ctor_value = ctor(vm, &mut host, name, ctor_fn, Some(proto));
         vm.root_temp(ctor_value);
-        let iter_proto = create_dict_proto(vm, iterator_proto.or(object_proto));
+        let iter_proto = create_shaped_proto(vm, iterator_proto.or(object_proto));
         vm.root_temp(Value::from_object(iter_proto));
         install_proto(vm, &mut host, proto, ctor_value, index, symbol, iter_proto);
         install_species(vm, ctor_value, proto);

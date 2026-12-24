@@ -275,6 +275,12 @@ fn check_weak(heap: &Heap, kind: ObjectKind, payload: u32) {
                 kept(key);
                 kept(value);
             }
+            if let Some(map) = map
+                && !map.last_key.is_empty()
+            {
+                kept(map.last_key);
+                kept(map.last_value);
+            }
         }
         ObjectKind::WeakSet => {
             let set = heap.weak_sets.get_raw(payload);

@@ -15,7 +15,7 @@ use crate::vm::exception;
 use crate::vm::packed::Packed;
 use crate::vm::Vm;
 
-use super::{Native, Shortcut, bool_value, number, weak_map_value};
+use super::{Native, Shortcut, number};
 
 #[inline(never)]
 pub(super) fn string_case(vm: &mut Vm, this: Value, to_upper: bool) -> Value {
@@ -158,18 +158,6 @@ pub(super) fn date_part(vm: &Vm, host: &dyn HostHooks<Vm>, field: u8, this: Valu
         _ => i32::from(parts.millis),
     };
     Value::from_i32(value)
-}
-
-#[inline(never)]
-pub(super) fn weak_map_get(vm: &Vm, this: Value, key: Value, has_only: bool) -> Value {
-    let Some(value) = weak_map_value(vm, this, key) else {
-        return Value::EMPTY;
-    };
-    if has_only {
-        bool_value(value.is_some())
-    } else {
-        value.unwrap_or(Value::UNDEFINED)
-    }
 }
 
 #[inline(never)]

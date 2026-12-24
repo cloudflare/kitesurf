@@ -810,8 +810,8 @@ fn answer(
             keyed::set_add_obj(vm, id, set, first);
             this
         }
-        Shortcut::WEAK_MAP_GET => date_string::weak_map_get(vm, this, first, false),
-        Shortcut::WEAK_MAP_HAS => date_string::weak_map_get(vm, this, first, true),
+        Shortcut::WEAK_MAP_GET => weak::weak_map_shortcut(vm, this, first, false),
+        Shortcut::WEAK_MAP_HAS => weak::weak_map_shortcut(vm, this, first, true),
         Shortcut::WEAK_MAP_SET => {
             let map = miss!(payload_of(vm, this, ObjectKind::WeakMap));
             if first.as_object().is_none() {
@@ -1002,14 +1002,4 @@ fn reflect_set(
         || (super::trap::defines_on(vm, receiver, id)
             && super::super::property_cold::atom_index(vm, atom).is_none());
     (direct && plain_object::assign(vm, id, atom, value)).then_some(Value::TRUE)
-}
-
-/// The outer `None` is for keys and receivers that need the full check, and the inner one for
-/// an object that is not in the map.
-#[inline(always)]
-fn weak_map_value(vm: &Vm, this: Value, key: Value) -> Option<Option<Value>> {
-    let map = payload_of(vm, this, ObjectKind::WeakMap)?;
-    key.as_object()?;
-    let data = vm.heap.weak_maps.get_raw(map)?;
-    Some(data.entries.get(&key).copied())
 }

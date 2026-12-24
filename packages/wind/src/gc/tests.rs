@@ -36,6 +36,7 @@ fn alloc_plain(scope: &mut RootScope<'_>) -> ObjectId {
 fn alloc_map(scope: &mut RootScope<'_>, entries: &[(Value, Value)]) -> ObjectId {
     let raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData {
         entries: entries.iter().copied().collect(),
+        ..WeakMapData::default()
     });
     let mut header = ObjHeader::new(ObjectKind::WeakMap);
     header.payload = u64::from(raw);
@@ -176,14 +177,10 @@ fn weak_map_ephemeron_keeps_value_only_while_key_is_marked() {
         let mut scope = RootScope::new(&mut heap);
         let key = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
         let value = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
-        let map_raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData {
-            entries: [(Value::from_object(key), Value::from_object(value))]
-                .into_iter()
-                .collect(),
-        });
-        let mut header = ObjHeader::new(ObjectKind::WeakMap);
-        header.payload = u64::from(map_raw);
-        let map = alloc_rooted(&mut scope, SlabClass::Class0, header);
+        let map = alloc_map(
+            &mut scope,
+            &[(Value::from_object(key), Value::from_object(value))],
+        );
         (map, key, value)
     };
     let mut hooks = NoopHostHooks;
@@ -197,14 +194,10 @@ fn weak_map_ephemeron_keeps_value_only_while_key_is_marked() {
         let mut scope = RootScope::new(&mut heap);
         let key = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
         let value = alloc_rooted(&mut scope, SlabClass::Class0, plain(ObjectKind::Ordinary));
-        let map_raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData {
-            entries: [(Value::from_object(key), Value::from_object(value))]
-                .into_iter()
-                .collect(),
-        });
-        let mut header = ObjHeader::new(ObjectKind::WeakMap);
-        header.payload = u64::from(map_raw);
-        let map = alloc_rooted(&mut scope, SlabClass::Class0, header);
+        let map = alloc_map(
+            &mut scope,
+            &[(Value::from_object(key), Value::from_object(value))],
+        );
         (map, key, value)
     };
     let roots = [Value::from_object(map), Value::from_object(key)];

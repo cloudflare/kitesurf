@@ -660,6 +660,7 @@ mod tests {
                 entries: [(Value::from_object(key1), Value::from_object(key2))]
                     .into_iter()
                     .collect(),
+                ..WeakMapData::default()
             });
             scope.heap_mut().set_payload(map1, u64::from(map1_raw));
 
@@ -671,6 +672,7 @@ mod tests {
                 entries: [(Value::from_object(key2), Value::from_object(weak_val))]
                     .into_iter()
                     .collect(),
+                ..WeakMapData::default()
             });
             scope.heap_mut().set_payload(map2, u64::from(map2_raw));
 
@@ -877,9 +879,7 @@ mod tests {
                 .heap_mut()
                 .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::WeakMap));
             scope.root_obj(map);
-            let map_raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData {
-                entries: FxHashMap::default(),
-            });
+            let map_raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData::default());
             scope.heap_mut().set_payload(map, u64::from(map_raw));
             (holder, elems, map, map_raw)
         };

@@ -396,6 +396,9 @@ pub(crate) fn delete(vm: &mut Vm, id: ObjectId, atom: Atom, from_source: bool) -
         }
         if let Some(next) = vm.heap.shapes.without(header.shape, atom, from_source) {
             close_gap(vm, id, slot.offset, next).ok()?;
+            if slot.flags.is_accessor() {
+                vm.heap.shapes.bump_own_accessor_epoch();
+            }
             return Some(true);
         }
         convert_to_dict(vm, id).ok()?;
