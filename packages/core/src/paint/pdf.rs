@@ -57,6 +57,7 @@ pub(crate) fn record_doc_pdf_scenes(
         style_cache: wave_paint::stacking::PlanStyleCache::default(),
         // The page count is patched in once the stream knows how many pages there are.
         out: vec![0u8; 4],
+        page: Vec::new(),
         pages: 0,
         max_page: 0,
         presized: false,
@@ -65,19 +66,20 @@ pub(crate) fn record_doc_pdf_scenes(
     if doc.layout.inline_keep_extent().is_some() {
         let pages = plan_pages(doc, &sizes);
         let total = pages.len() as f64;
-        for page in &pages {
-            writer.record(doc, page);
-            writer.grow(writer.pages as f64, total);
+        for (index, page) in pages.iter().enumerate() {
+            writer.record(doc, page, (index + 1) as f64, total);
         }
     } else {
         let mut planner = BandPlanner::new(doc, sizes);
         let total_height = planner.total_height().min(max_printed_height(content_h));
         while let Some(page) = planner.next_page(doc) {
-            writer.record(doc, &page);
             let end = page.main.rows.1;
-            if planner.has_next() {
-                writer.grow(end, total_height);
-            }
+            let done = if planner.has_next() {
+                end
+            } else {
+                total_height
+            };
+            writer.record(doc, &page, done, total_height);
             planner.evict_if_due(doc, Some((end, end + f64::from(content_h))));
         }
     }
@@ -94,15 +96,17 @@ struct PageWriter<'a> {
     scene: RecordingScene,
     style_cache: wave_paint::stacking::PlanStyleCache,
     out: Vec<u8>,
+    /// One page's framed scene, so the envelope reserves its exact length before appending it.
+    page: Vec<u8>,
     pages: usize,
     max_page: usize,
     presized: bool,
 }
 
 impl PageWriter<'_> {
-    fn record(&mut self, doc: &mut WaveDoc, page: &PlannedPage) {
-        let start = self.out.len();
-        self.out.extend_from_slice(&0u32.to_le_bytes());
+    /// `done` and `total` are document rows, or pages.
+    fn record(&mut self, doc: &mut WaveDoc, page: &PlannedPage, done: f64, total: f64) {
+        self.page.clear();
         record_doc_pdf_page(
             doc,
             page,
@@ -111,22 +115,25 @@ impl PageWriter<'_> {
             self.seen_images,
             PdfPageBuffer {
                 scene: &mut self.scene,
-                out: &mut self.out,
+                out: &mut self.page,
                 cache: Some(&mut self.style_cache),
             },
         );
-        let len = self.out.len() - start - 4;
-        self.out[start..start + 4].copy_from_slice(&(len as u32).to_le_bytes());
+        let len = self.page.len();
         self.pages += 1;
         self.max_page = self.max_page.max(len);
+        self.grow(self.out.len() + 4 + len, done, total);
+        self.out.reserve_exact(4 + len);
+        self.out.extend_from_slice(&(len as u32).to_le_bytes());
+        self.out.extend_from_slice(&self.page);
     }
 
-    /// `done` and `total` are document rows, or pages.
-    fn grow(&mut self, done: f64, total: f64) {
+    /// `bytes` is the envelope length after the page just recorded.
+    fn grow(&mut self, bytes: usize, done: f64, total: f64) {
         if self.pages < 2 || total <= 0.0 || done >= total {
             return;
         }
-        let needed = self.out.len().saturating_add(self.max_page);
+        let needed = bytes.saturating_add(self.max_page);
         if self.presized {
             if self.out.capacity() >= needed {
                 return;
@@ -137,7 +144,7 @@ impl PageWriter<'_> {
         } else {
             self.presized = true;
         }
-        let estimate = (self.out.len() as f64 * (total / done)) as usize;
+        let estimate = (bytes as f64 * (total / done)) as usize;
         let wanted = estimate.saturating_add(estimate / 16).max(needed);
         if self.out.capacity() < wanted {
             self.out.reserve_exact(wanted - self.out.len());
@@ -223,6 +230,8 @@ pub(crate) fn record_doc_pdf_page(
     seen_images.extend(scene.image_hashes());
     crate::paint::render::cache_recorded_resources(scene, fonts_ref, images_ref);
     scene.write_framed(out);
+    // Drop this page's resource buffers before the next page shapes and the envelope grows.
+    scene.reset_page();
     doc.layout.set_inline_keep_extent(entry_keep);
     doc.layout.set_page_scroll(entry_scroll.x, entry_scroll.y);
     doc.dom.set_media_type(entry_print);
@@ -280,8 +289,13 @@ impl BandClips {
     pub(crate) fn collect(doc: &WaveDoc) -> Self {
         let view = doc.layout.view();
         let mut boxes: FxHashSet<BoxId> = FxHashSet::default();
+        let mut clipped = false;
         walk_fragments(view, &mut |piece, _| {
             if !view.clips_overflow(piece) {
+                return;
+            }
+            clipped = true;
+            if view.box_id(piece).is_some_and(|id| boxes.contains(&id)) {
                 return;
             }
             let mut child = piece;
@@ -298,6 +312,9 @@ impl BandClips {
                 child_box = view.box_id(child);
             }
         });
+        if !clipped || boxes.is_empty() {
+            return Self::default();
+        }
         let mut specials: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         walk_fragments(view, &mut |piece, _| {
             if !view.box_id(piece).is_some_and(|id| boxes.contains(&id)) {

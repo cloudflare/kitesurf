@@ -279,13 +279,13 @@ impl BandPlanner {
         }
     }
 
-    /// Drops shaped rows far from the next page every few pages, then refreshes the band bounds.
+    /// Drops shaped rows far from the next page every few pages. Print eviction changes
+    /// neither clip boxes nor fragment parents, so the band bounds stay right.
     pub(crate) fn evict_if_due(&mut self, doc: &mut WaveDoc, next_rows: Option<(f64, f64)>) {
         if self.planned % EVICT_PAGES != 0 {
             return;
         }
         evict_outside_page(doc, next_rows);
-        self.clips = BandClips::collect(doc);
     }
 
     /// Document rows the planned pages cover, for estimating the output envelope.
