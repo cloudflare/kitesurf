@@ -787,7 +787,7 @@ impl<'a> Compiler<'a> {
         if full_end as usize > script.len {
             return false;
         }
-        if func.kind == FunctionKind::Method {
+        if func.kind == FunctionKind::Method && !script.source.is_empty() {
             let Some(slice) = script.source.get(full_start as usize..full_end as usize) else {
                 return false;
             };
