@@ -433,9 +433,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
         if !self.state.frames[index].has(FRAME_TOP_OPEN) {
             self.settle(index, None);
         }
-        if self.state.frames[index].has(FRAME_BFC | FRAME_FIXED_COLUMN)
-            && self.depth == 0
+        let plain = self.marks.is_some();
+        if self.depth == 0
             && !is_root
+            && (self.state.frames[index].has(FRAME_BFC | FRAME_FIXED_COLUMN) || plain)
             && self.try_range(index, basis, height_basis).is_some()
         {
             return;

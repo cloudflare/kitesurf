@@ -169,7 +169,6 @@ impl SweepProbe {
         live: Option<OldPage<'_>>,
     ) -> Outcome {
         self.complete = None;
-        self.records.reuse = Default::default();
         self.records.live_memo.clear();
         let old = OldLayout {
             boxes: &engine.boxes,

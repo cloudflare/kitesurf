@@ -10,7 +10,7 @@ use crate::sweep::record::BlockRecord;
 use crate::BoxId;
 use wave_dom::NodeId;
 use crate::sweep::dirty::Marks;
-use crate::sweep::flow::{Ending, Strut, FRAME_BFC, FRAME_MARKER, FRAME_PLACED};
+use crate::sweep::flow::{Ending, Strut, FRAME_BFC, FRAME_MARKER};
 use crate::sweep::record::{RecordList, RECORD_FLOATS_IN};
 
 /// Changes since the records were produced, before layout cleared the damage lists.
@@ -58,7 +58,7 @@ impl Sweep<'_, '_> {
         let frame = &self.state.frames[index];
         if !frame.has(FRAME_BFC) {
             let parent = &self.state.frames[index - 1];
-            if !parent.has(FRAME_PLACED) || parent.has(FRAME_MARKER) || self.has_floats() {
+            if parent.has(FRAME_MARKER) || self.has_floats() {
                 return None;
             }
         }
