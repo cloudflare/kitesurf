@@ -7,7 +7,7 @@
 use super::date_math as dm;
 use super::meta::{self, MethodSpec};
 use super::{
-    Host, R, alloc_proto, arg, ctor, err, fresh_object, method, sval, set_prop, to_num, to_text,
+    Host, R, alloc_proto, arg, ctor, err, fresh_object, method, sval, set_prop, to_num, to_str,
     with_roots,
 };
 use crate::atom::Atom;
@@ -21,7 +21,7 @@ use crate::heap::{FLAG_CTOR, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{Vm, get_property};
 
 pub(crate) mod cache;
@@ -150,16 +150,20 @@ fn parse_with_host(host: &dyn HostHooks<Vm>, text: &str) -> f64 {
     if second.is_finite() { second } else { first }
 }
 
-fn parse_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, text: String) -> R<f64> {
+/// Parses a heap string directly when it is flat ASCII, avoiding a `String` copy.
+/// Non-ASCII and composite strings fall back to lossy UTF-8 conversion.
+fn parse_string_id(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: StringId) -> R<f64> {
     #[cfg(feature = "local-date-parse")]
     {
-        let _ = vm;
+        if let Some(text) = vm.heap.strings.fast_ascii_str(id) {
+            return Ok(parse_with_host(host, text));
+        }
+        let text = vm.heap.strings.to_rust_string_lossy(id);
         Ok(parse_with_host(host, &text))
     }
     #[cfg(not(feature = "local-date-parse"))]
     {
-        let text_id = vm.heap.strings.intern_str(&text);
-        let call_args = [Value::from_string(text_id)];
+        let call_args = [Value::from_string(id)];
         let result = host
             .host_call_builtin(vm, "Date", "parse", Value::UNDEFINED, &call_args)
             .unwrap_or_else(|| Err(err(ErrorKind::TypeError, "Date.parse requires a host")))?;
@@ -214,6 +218,9 @@ fn component_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], utc
 }
 
 fn single_arg_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
+    if let Some(id) = value.as_string() {
+        return parse_string_id(vm, host, id);
+    }
     if let Some(id) = value.as_object()
         && vm.heap.kind_of(id) == ObjectKind::Date
     {
@@ -223,9 +230,8 @@ fn single_arg_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R
         return Ok(time);
     }
     let primitive = to_primitive_impl(vm, host, value, Some("default"), false)?;
-    if primitive.is_string() {
-        let text = to_text(vm, host, primitive)?;
-        return parse_text(vm, host, text);
+    if let Some(id) = primitive.as_string() {
+        return parse_string_id(vm, host, id);
     }
     to_num(vm, host, primitive)
 }
@@ -240,7 +246,13 @@ fn date_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
         [value] => single_arg_time(vm, host, *value)?,
         _ => component_time(vm, host, args, false)?,
     };
-    let proto = get_property(vm, host, this, Atom::PROTOTYPE)?.as_object();
+    let proto = match this
+        .as_object()
+        .and_then(|id| crate::vm::fast_prototype(vm, id, Atom::PROTOTYPE))
+    {
+        Some(proto) => proto,
+        None => get_property(vm, host, this, Atom::PROTOTYPE)?.as_object(),
+    };
     with_roots(vm, |vm| {
         let id = fresh_object(
             vm,
@@ -261,8 +273,8 @@ fn date_now(_vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[V
 }
 
 fn date_parse(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    let text = to_text(vm, host, arg(args, 0))?;
-    Ok(Value::from_number(parse_text(vm, host, text)?))
+    let id = to_str(vm, host, arg(args, 0))?;
+    Ok(Value::from_number(parse_string_id(vm, host, id)?))
 }
 
 fn date_utc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
@@ -718,6 +730,47 @@ mod tests {
         assert_eq!(eval("new Date(0).toTemporalInstant().epochNanoseconds"), "0");
         assert_eq!(eval("typeof Date.prototype.toLocaleString + typeof Date.prototype.toLocaleDateString + typeof Date.prototype.toLocaleTimeString"), "functionfunctionfunction");
         assert_eq!(eval("var log = []; var o = {}; o[Symbol.toPrimitive] = function (h) { log.push(h); return 5; }; new Date(o).getTime() + ':' + log.join()"), "5:default");
+    }
+
+    #[test]
+    fn date_string_fast_paths_and_subclass_prototype() {
+        let inputs = [
+            r#"'January 1 2001 00:00:00 +0000'"#,
+            r#"'Jan'.repeat(1) + 'uary 1 ' + '2001 00:00:00 +0000'"#,
+            r#"'Jan 1 2001 (\u00e9) 00:00:00 +0000'"#,
+            r#"({ toString() { return 'January 1 2001 00:00:00 +0000'; } })"#,
+        ];
+        for input in inputs {
+            let source = format!(
+                "[new Date({input}).getTime(), Date.parse({input})].join(',')"
+            );
+            assert_eq!(eval(&source), "978307200000,978307200000", "{input}");
+        }
+
+        let subclass = r#"
+            (() => {
+                class SubDate extends Date {}
+                let reads = 0;
+                const proxy = new Proxy(SubDate, {
+                    get(target, key, receiver) {
+                        if (key === "prototype") reads++;
+                        return Reflect.get(target, key, receiver);
+                    },
+                });
+                const date = Reflect.construct(
+                    Date,
+                    ["January 1 2001 00:00:00 +0000"],
+                    proxy,
+                );
+                return [
+                    date instanceof SubDate,
+                    Object.getPrototypeOf(date) === SubDate.prototype,
+                    date.getTime(),
+                    reads,
+                ].join(",");
+            })()
+        "#;
+        assert_eq!(eval(subclass), "true,true,978307200000,1");
     }
 
     #[test]
