@@ -913,6 +913,7 @@ impl LayoutEngine {
                     self.cache_hits = 0;
                     self.cache_misses = 0;
                     self.record_fallback = None;
+                    crate::sweep::trim_record_widths(self.records.as_deref_mut(), 2 << 20);
                     self.shrink_layout_scratch();
                     return &self.fragments;
                 }

@@ -177,6 +177,12 @@ fn styles_for<'a>(cache: Option<StylesCache>, doc: &'a Document) -> Styles<'a> {
     }
 }
 
+pub(crate) fn trim_record_widths(layout: Option<&mut super::product::RecordLayout>, limit: usize) {
+    if let Some(layout) = layout {
+        layout.widths.trim_paragraphs(limit);
+    }
+}
+
 impl SweepProbe {
     /// Sweep over a page that `engine` has laid out, and compare every block.
     pub fn new(engine: &LayoutEngine, doc: &Document, text: &mut TextContext) -> Self {

@@ -45,4 +45,5 @@ mod width_store;
 
 pub use floats::{Band, Floats, MarginBox};
 pub use probe::SweepProbe;
+pub(crate) use probe::trim_record_widths;
 pub(crate) use product::RecordLayout;
