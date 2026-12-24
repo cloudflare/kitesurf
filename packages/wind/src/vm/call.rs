@@ -134,7 +134,7 @@ pub(crate) use accessor::{
 pub(crate) use callback::{
     Callback, call_reaction_handler, finish_invoked, with_callback, with_microtask_drain,
 };
-pub(crate) use enter::{push_closure_fast, push_construct_fast};
+pub(crate) use enter::{push_call, push_closure_fast, push_construct_fast};
 pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind_bound_chain};
 pub(crate) use leave::fast_return;
 pub(crate) use native::{is_fast_getter, mark_shortcuts, run_fast_getter};
@@ -208,12 +208,12 @@ pub(super) fn is_host_callable(header: &ObjHeader) -> bool {
     header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0
 }
 #[derive(Clone, Copy)]
-pub(super) struct CallSite {
-    pub(super) caller_base: usize,
-    pub(super) a: u8,
-    pub(super) argc: u8,
-    pub(super) instr_pc: u32,
-    pub(super) resume_pc: u32,
+pub(crate) struct CallSite {
+    pub(crate) caller_base: usize,
+    pub(crate) a: u8,
+    pub(crate) argc: u8,
+    pub(crate) instr_pc: u32,
+    pub(crate) resume_pc: u32,
 }
 impl CallSite {
     /// The register of the callee. The receiver and the arguments come after it.

@@ -192,6 +192,40 @@ impl CompiledPattern {
 
 type PatternKey = (u32, u16);
 
+const ID_CACHE_LEN: usize = 256;
+
+#[derive(Clone, Copy, Default)]
+struct IdHit {
+    heap_id: u64,
+    gc_count: u64,
+    source: u32,
+    flags: u16,
+    slot: u32,
+    stamp: u32,
+}
+
+enum PatternText {
+    Latin1(Box<[u8]>),
+    Utf16(Box<[u16]>),
+}
+
+impl PatternText {
+    fn len(&self) -> usize {
+        match self {
+            Self::Latin1(bytes) => bytes.len(),
+            Self::Utf16(units) => units.len(),
+        }
+    }
+
+    fn from_units(units: &[u16]) -> Self {
+        if units.iter().all(|&unit| unit <= 0xFF) {
+            Self::Latin1(units.iter().map(|&unit| unit as u8).collect())
+        } else {
+            Self::Utf16(units.into())
+        }
+    }
+}
+
 #[derive(Default)]
 struct PatternCache {
     entries: Vec<Option<PatternEntry>>,
@@ -200,10 +234,11 @@ struct PatternCache {
     total_units: usize,
     last_slot: u32,
     scratch: regress::MatchScratch,
+    id_hits: Option<Box<[IdHit; ID_CACHE_LEN]>>,
 }
 
 struct PatternEntry {
-    pattern: Box<[u16]>,
+    pattern: PatternText,
     key: PatternKey,
     stamp: u32,
     used: u64,
@@ -238,9 +273,24 @@ impl PatternCache {
         {
             return Some((handle.slot as usize, handle, true));
         }
-        let key = (vm.heap.strings.hash_of(data.source), flags.0);
-        let found = self.by_source(&mut vm.heap, key, data.source)?;
+        let found = self.lookup_uncached(&mut vm.heap, data.source, flags)?;
         Some((found.slot as usize, found, false))
+    }
+
+    #[inline(never)]
+    fn lookup_uncached(
+        &mut self,
+        heap: &mut Heap,
+        source: StringId,
+        flags: RegExpFlags,
+    ) -> Option<CompiledHandle> {
+        if let Some(found) = self.by_id(heap, source, flags) {
+            return Some(found);
+        }
+        let key = (heap.strings.hash_of(source), flags.0);
+        let found = self.by_source(heap, key, source)?;
+        self.record_id(heap, source, flags, found);
+        Some(found)
     }
 
     fn by_handle(&mut self, handle: CompiledHandle) -> Option<Rc<CompiledPattern>> {
@@ -261,6 +311,57 @@ impl PatternCache {
             slot,
             stamp: entry.stamp,
         })
+    }
+
+    fn by_id(&self, heap: &Heap, source: StringId, flags: RegExpFlags) -> Option<CompiledHandle> {
+        let hits = self.id_hits.as_ref()?;
+        let index = ((source.0.wrapping_mul(0x9E37_79B1)) ^ u32::from(flags.0)) as usize
+            & (ID_CACHE_LEN - 1);
+        let hit = &hits[index];
+        if hit.source == source.0
+            && hit.flags == flags.0
+            && hit.heap_id == heap.id()
+            && hit.gc_count == heap.gc_count()
+            && hit.stamp != 0
+            && self
+                .entries
+                .get(hit.slot as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|entry| entry.stamp == hit.stamp)
+        {
+            Some(CompiledHandle {
+                slot: hit.slot,
+                stamp: hit.stamp,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline(never)]
+    fn record_id(
+        &mut self,
+        heap: &Heap,
+        source: StringId,
+        flags: RegExpFlags,
+        handle: CompiledHandle,
+    ) {
+        if handle.stamp == 0 {
+            return;
+        }
+        let hits = self
+            .id_hits
+            .get_or_insert_with(|| Box::new([IdHit::default(); ID_CACHE_LEN]));
+        let index = ((source.0.wrapping_mul(0x9E37_79B1)) ^ u32::from(flags.0)) as usize
+            & (ID_CACHE_LEN - 1);
+        hits[index] = IdHit {
+            heap_id: heap.id(),
+            gc_count: heap.gc_count(),
+            source: source.0,
+            flags: flags.0,
+            slot: handle.slot,
+            stamp: handle.stamp,
+        };
     }
 
     fn evict_slot(&mut self, slot: usize) {
@@ -299,7 +400,7 @@ impl PatternCache {
         self.tick += 1;
         let stamp = NEXT_STAMP.fetch_add(1, Ordering::Relaxed);
         let entry = PatternEntry {
-            pattern: pattern.into(),
+            pattern: PatternText::from_units(pattern),
             key,
             stamp,
             used: self.tick,
@@ -330,13 +431,18 @@ impl PatternCache {
     }
 }
 
-fn same_units(heap: &mut Heap, id: StringId, units: &[u16]) -> bool {
-    match heap.strings.as_latin1(id) {
-        Some(bytes) => bytes
-            .iter()
-            .map(|&byte| u16::from(byte))
-            .eq(units.iter().copied()),
-        None => heap.strings.code_units(id) == units,
+fn same_units(heap: &mut Heap, id: StringId, pattern: &PatternText) -> bool {
+    match pattern {
+        PatternText::Latin1(stored) => match heap.strings.as_latin1(id) {
+            Some(bytes) => bytes == &**stored,
+            None => heap
+                .strings
+                .code_units(id)
+                .iter()
+                .copied()
+                .eq(stored.iter().map(|&byte| u16::from(byte))),
+        },
+        PatternText::Utf16(units) => heap.strings.code_units(id).as_slice() == &**units,
     }
 }
 
@@ -345,18 +451,19 @@ fn find_or_compile(
     source: StringId,
     flags: RegExpFlags,
 ) -> R<(CompiledHandle, Rc<CompiledPattern>)> {
-    let key = (vm.heap.strings.hash_of(source), flags.0);
     PATTERN_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if let Some(handle) = cache.by_source(&mut vm.heap, key, source)
+        if let Some(handle) = cache.lookup_uncached(&mut vm.heap, source, flags)
             && let Some(compiled) = cache.by_handle(handle)
         {
             return Ok((handle, compiled));
         }
+        let key = (vm.heap.strings.hash_of(source), flags.0);
         let units = vm.heap.strings.code_units(source);
         vm.charge_work(units.len() as u64)?;
         let compiled = Rc::new(compile_variants(&units, flags)?);
         let handle = cache.insert(key, &units, Rc::clone(&compiled));
+        cache.record_id(&vm.heap, source, flags, handle);
         Ok((handle, compiled))
     })
 }
@@ -395,15 +502,14 @@ pub(super) fn with_compiled<T>(
             return Ok(run(vm, &entry.compiled));
         }
         cached = false;
-        source_hash = vm.heap.strings.hash_of(data.source);
-        let key = (source_hash, flags.0);
-        if let Some(found) = cache.by_source(&mut vm.heap, key, data.source)
+        if let Some(found) = cache.lookup_uncached(&mut vm.heap, data.source, flags)
             && let Some(slot) = cache.hit(found)
             && let Some(entry) = &cache.entries[slot]
         {
             handle = found;
             return Ok(run(vm, &entry.compiled));
         }
+        source_hash = vm.heap.strings.hash_of(data.source);
         Err(run)
     });
     let run = match hit {
@@ -419,8 +525,10 @@ pub(super) fn with_compiled<T>(
     vm.charge_work(units.len() as u64)?;
     let compiled = Rc::new(compile_variants(&units, flags)?);
     let handle = PATTERN_CACHE.with(|cell| {
-        cell.borrow_mut()
-            .insert((source_hash, flags.0), &units, Rc::clone(&compiled))
+        let mut cache = cell.borrow_mut();
+        let handle = cache.insert((source_hash, flags.0), &units, Rc::clone(&compiled));
+        cache.record_id(&vm.heap, data.source, flags, handle);
+        handle
     });
     remember_handle(vm, regexp, handle);
     run(vm, &compiled)

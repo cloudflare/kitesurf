@@ -312,6 +312,7 @@ impl ObjHeader {
 
 /// Owning heap: object slab, element/property arenas, strings, shapes, and GC roots.
 pub struct Heap {
+    id: u64,
     pub(crate) cells: Vec<[u64; 2]>,
     /// The objects that the last collection reached. Those are old, and all others are young.
     /// One that was written to since then is still old, but also in `written`.
@@ -379,6 +380,7 @@ impl Heap {
     /// Creates an empty heap with a reserved page zero.
     pub fn new() -> Self {
         Self {
+            id: clone::next_heap_id(),
             cells: vec![[0u64; 2]; PAGE_GRANULES as usize],
             marks: bits::BitSet::default(),
             written: Vec::new(),
@@ -441,6 +443,11 @@ impl Heap {
     #[inline]
     pub fn gc_count(&self) -> u64 {
         self.gc_count
+    }
+
+    #[inline(always)]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     /// Returns the current GC trigger threshold in bytes.
