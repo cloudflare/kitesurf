@@ -21,12 +21,17 @@ pub(crate) const STACK_BUDGET: usize = if cfg!(target_arch = "wasm32") {
 /// Estimated native-stack bytes added for each recursive nesting level.
 const LEVEL_COST: usize = 256;
 
-/// Levels entered between two real stack probes. A level may use more than `LEVEL_COST`, so the
-/// effective budget reserves 1 KiB for each of the levels that can pass unprobed.
+/// Upper bound on shadow plus native bytes one unprobed nesting level can consume
+/// (`compile_block_body` uses 4.72 KiB and nested function compilation ~6.13 KiB on wasm32).
+const UNPROBED_LEVEL_BYTES: usize = 8 * 1024;
+
+/// Maximum levels skipped between real stack probes while well below the stack budget.
+/// Near the limit `safe_depth` tapers the interval down to 0 so every level probes.
 const PROBE_INTERVAL: u32 = 8;
 
-/// Budget actually compared against, after reserving room for one probe interval.
-const BUDGET: usize = STACK_BUDGET - (PROBE_INTERVAL as usize) * 1024;
+/// Budget compared against on a real probe, keeping one worst-case frame below `STACK_BUDGET`
+/// so the prologue that runs before the next probe cannot cross the stack budget.
+const BUDGET: usize = STACK_BUDGET - UNPROBED_LEVEL_BYTES;
 
 #[derive(Clone, Copy)]
 struct Stage {
@@ -66,7 +71,9 @@ fn safe_depth(estimate: usize, level: u32) -> u32 {
     if estimate > BUDGET {
         return level;
     }
-    let room = (BUDGET - estimate) / LEVEL_COST;
+    // Each skipped level plus the next probing frame may consume up to UNPROBED_LEVEL_BYTES,
+    // so dividing (BUDGET - estimate) guarantees estimate + (room + 1) * 8 KiB <= STACK_BUDGET.
+    let room = (BUDGET - estimate) / UNPROBED_LEVEL_BYTES;
     level.saturating_add(room.min(PROBE_INTERVAL as usize) as u32)
 }
 
@@ -245,6 +252,36 @@ mod tests {
         assert!(depth <= STACK_BUDGET / LEVEL_COST);
         drop(guards);
         drop(stage);
+    }
+
+    #[test]
+    fn safe_depth_caps_unprobed_steps_at_worst_case_frame_size() {
+        assert_eq!(safe_depth(0, 0), PROBE_INTERVAL);
+        let normal = BUDGET - (PROBE_INTERVAL as usize) * UNPROBED_LEVEL_BYTES;
+        assert_eq!(safe_depth(normal, 10), 10 + PROBE_INTERVAL);
+        assert_eq!(safe_depth(BUDGET - 4 * 1024, 100), 100);
+        assert_eq!(safe_depth(BUDGET + 1, 100), 100);
+        let estimates = (0..=BUDGET).step_by(1024).chain(std::iter::once(BUDGET));
+        for estimate in estimates {
+            let granted = (safe_depth(estimate, 100) - 100) as usize;
+            let total = estimate + (granted + 1) * UNPROBED_LEVEL_BYTES;
+            assert!(total <= STACK_BUDGET, "estimate {estimate}: {total}");
+        }
+    }
+
+    #[test]
+    fn high_incoming_stack_tapers_initial_safe_depth() {
+        let previous = ANCHOR.with(Cell::get);
+        let anchor = Anchor {
+            addr: probe_addr(),
+            weight: BUDGET - 12 * 1024,
+        };
+        ANCHOR.with(|cell| cell.set(anchor));
+        let stage = start();
+        let safe = SAFE.get();
+        drop(stage);
+        ANCHOR.with(|cell| cell.set(previous));
+        assert!(safe <= 1);
     }
 
     #[test]
