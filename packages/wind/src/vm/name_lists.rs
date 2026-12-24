@@ -101,6 +101,25 @@ impl AssignEntry {
 }
 
 #[derive(Clone, Copy)]
+struct SplitEntry {
+    input: StringId,
+    sep: StringId,
+    lim: u32,
+    gc_count: u64,
+    cached: Option<(ObjectId, ElementsId)>,
+}
+
+impl SplitEntry {
+    const EMPTY: Self = Self {
+        input: StringId::EMPTY,
+        sep: StringId::EMPTY,
+        lim: 0,
+        gc_count: 0,
+        cached: None,
+    };
+}
+
+#[derive(Clone, Copy)]
 struct ForInHint {
     shape: ShapeId,
     key: StringId,
@@ -123,6 +142,7 @@ struct Tables {
     own_keys: [OwnKeyEntry; LISTS],
     shape_keys: [ShapeKeyEntry; LISTS],
     assign_shapes: [AssignEntry; LISTS],
+    split_cache: [SplitEntry; LISTS],
     plain_desc_proto: Option<(ObjectId, u32)>,
     hint: ForInHint,
 }
@@ -139,6 +159,7 @@ impl NameLists {
             own_keys: [OwnKeyEntry::EMPTY; LISTS],
             shape_keys: core::array::from_fn(|_| ShapeKeyEntry::EMPTY),
             assign_shapes: [AssignEntry::EMPTY; LISTS],
+            split_cache: [SplitEntry::EMPTY; LISTS],
             plain_desc_proto: None,
             hint: ForInHint::EMPTY,
         }))
@@ -152,6 +173,11 @@ impl NameLists {
 
     fn shape_slot(shape: ShapeId) -> usize {
         let mixed = shape.0.wrapping_mul(0x9E37_79B1);
+        (mixed >> (u32::BITS - INDEX_BITS)) as usize
+    }
+
+    fn split_slot(input: StringId, sep: StringId, lim: u32) -> usize {
+        let mixed = (input.0 ^ sep.0.rotate_left(11) ^ lim).wrapping_mul(0x9E37_79B1);
         (mixed >> (u32::BITS - INDEX_BITS)) as usize
     }
 
@@ -222,6 +248,61 @@ pub(crate) fn insert_own_keys(vm: &mut Vm, shape: ShapeId, list: ObjectId, eleme
         shape,
         cached: Some((list, elements)),
         epoch,
+    };
+}
+
+/// Returns a cached split array when the input, separator, limit and GC count still match.
+/// A collection bumps `gc_count`, so stale `StringId` reuse cannot false-hit here.
+pub(crate) fn find_split(
+    vm: &Vm,
+    input: StringId,
+    sep: StringId,
+    lim: u32,
+) -> Option<(ObjectId, ElementsId)> {
+    let entry = vm.name_lists.0.split_cache[NameLists::split_slot(input, sep, lim)];
+    let same = entry.input == input
+        && entry.sep == sep
+        && entry.lim == lim
+        && entry.gc_count == vm.heap.gc_count();
+    entry.cached.filter(|_| same)
+}
+
+/// Records a split key on its first miss and reports whether it already missed since the
+/// last collection, so one-shot splits never allocate a hidden owner or copy on write.
+pub(crate) fn mark_split_seen(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> bool {
+    let slot = NameLists::split_slot(input, sep, lim);
+    let gc_count = vm.heap.gc_count();
+    let entry = &mut vm.name_lists.0.split_cache[slot];
+    if entry.input == input && entry.sep == sep && entry.lim == lim && entry.gc_count == gc_count {
+        return true;
+    }
+    *entry = SplitEntry {
+        input,
+        sep,
+        lim,
+        gc_count,
+        cached: None,
+    };
+    false
+}
+
+/// Remembers the hidden owner and shared elements of a split result until the next collection.
+/// The entry is stamped with the current `gc_count` so any collection invalidates it.
+pub(crate) fn insert_split(
+    vm: &mut Vm,
+    input: StringId,
+    sep: StringId,
+    lim: u32,
+    owner: ObjectId,
+    elements: ElementsId,
+) {
+    let slot = NameLists::split_slot(input, sep, lim);
+    vm.name_lists.0.split_cache[slot] = SplitEntry {
+        input,
+        sep,
+        lim,
+        gc_count: vm.heap.gc_count(),
+        cached: Some((owner, elements)),
     };
 }
 

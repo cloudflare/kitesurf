@@ -45,6 +45,7 @@ pub mod proxy;
 pub mod reflect;
 pub mod regexp;
 pub mod regexp_cache;
+pub(crate) mod shared;
 pub mod sort;
 pub mod string;
 pub mod string_ops;
@@ -206,7 +207,7 @@ pub(crate) fn array_get(vm: &Vm, id: ObjectId, index: u32) -> Value {
 }
 
 pub(crate) fn ensure_elements(vm: &mut Vm, id: ObjectId) -> Option<ElementsId> {
-    if let Some(elements) = vm.heap.elements_of(id) {
+    if let Some(elements) = vm.heap.own_elements(id) {
         return Some(elements);
     }
     let elements = vm.heap.alloc_elements(ElementsKind::Empty);

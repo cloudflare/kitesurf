@@ -165,6 +165,9 @@ pub const FLAG_ERROR: u16 = 1 << 10;
 /// Header flag on `ObjectKind::Ordinary`: internal direct-eval variable object.
 /// Pairs with `ObjectKind::Ordinary` because bit 11 is `VIEW_TRACKING` on typed arrays.
 pub(crate) const FLAG_VAR_OBJECT: u16 = 1 << 11;
+/// Header flag on `ObjectKind::Array`: `elements` is shared with `payload`'s owner array.
+/// Every write must copy the buffer, clear this bit and zero `payload` before mutating.
+pub(crate) const FLAG_SHARED_ELEMENTS: u16 = 1 << 12;
 /// Header flag: dynamic function constructor that reads `newTarget.prototype` itself.
 pub const FLAG_DYNAMIC_CTOR: u16 = 1 << 15;
 

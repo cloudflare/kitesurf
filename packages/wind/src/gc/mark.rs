@@ -11,8 +11,8 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::heap::{
-    Arena, Edges, ElementsArena, ElementsKind, FLAG_CLEAN, FLAG_EXOTIC, FLAG_TRACE, Heap,
-    ObjHeader, ObjectKind, PromiseData, Trace, payload_index,
+    Arena, Edges, ElementsArena, ElementsKind, FLAG_CLEAN, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS,
+    FLAG_TRACE, Heap, ObjHeader, ObjectKind, PromiseData, Trace, payload_index,
 };
 use crate::string::StringArena;
 use crate::value::{ChunkId, ObjectId, StringId, SymbolId, UpvalId, Value};
@@ -21,8 +21,11 @@ use super::code::ReachedCode;
 
 const PLAIN_MASK: u64 = (0xFF << 16) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
 const PLAIN_ORDINARY: u64 = (ObjectKind::Ordinary as u64) << 16;
-const PLAIN_ARRAY_MASK: u64 =
-    (0xFF << 16) | (0xFF << 24) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
+const PLAIN_ARRAY_MASK: u64 = (0xFF << 16)
+    | (0xFF << 24)
+    | (FLAG_EXOTIC as u64)
+    | (FLAG_SHARED_ELEMENTS as u64)
+    | (FLAG_TRACE as u64);
 const PLAIN_ARRAY: u64 = (ObjectKind::Array as u64) << 16;
 const PLAIN_PROMISE_MASK: u64 =
     (0xFF << 16) | (0xFF << 24) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
