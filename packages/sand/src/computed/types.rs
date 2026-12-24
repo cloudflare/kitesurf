@@ -367,7 +367,7 @@ identity_ops!(
 pub struct CustomPropsEntry {
     pub parent: CustomPropsId,
     pub name: AtomId,
-    pub value: String,
+    pub value: Option<String>,
 }
 
 /// Layout-unused CSSOM properties stored in a shared side table.

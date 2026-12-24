@@ -221,8 +221,18 @@ fn compare_text(c: &mut Collector, p: &str, w: &BoxStyle, s: &Sand) {
     num(c, "word-spacing", p, w.word_spacing(), r.word_spacing, 0.01);
     len(c, "text-indent", p, wl(w.text_indent()), sl(r.text_indent));
     num(c, "tab-size", p, w.tab_size(), r.tab_size, 0.01);
-    dbg(c, "word-break", p, &w.word_break, &s.0.word_break);
-    dbg(c, "overflow-wrap", p, &w.overflow_wrap, &s.0.overflow_wrap);
+    let sand_wb = if s.0.word_break == sand::computed::WordBreak::BreakWord {
+        sand::computed::WordBreak::Normal
+    } else {
+        s.0.word_break
+    };
+    let sand_ow = if s.0.word_break == sand::computed::WordBreak::BreakWord {
+        sand::computed::OverflowWrap::Anywhere
+    } else {
+        s.0.overflow_wrap
+    };
+    dbg(c, "word-break", p, &w.word_break, &sand_wb);
+    dbg(c, "overflow-wrap", p, &w.overflow_wrap, &sand_ow);
     dbg(
         c,
         "generic-family",

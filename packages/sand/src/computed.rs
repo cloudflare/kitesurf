@@ -235,7 +235,7 @@ impl StylePool {
             custom_props: Interner::with_initial(CustomPropsEntry {
                 parent: CustomPropsId(0),
                 name: AtomId::EMPTY,
-                value: String::new(),
+                value: None,
             }),
             cssom_extras: Interner::with_initial(CssomExtra::default()),
             font_families: Interner::with_initial(Vec::new()),
@@ -322,7 +322,19 @@ impl StylePool {
         self.custom_props.intern(CustomPropsEntry {
             parent,
             name,
-            value,
+            value: Some(value),
+        })
+    }
+
+    /// Shadow an inherited custom property with a tombstone that stops the walk.
+    pub fn unset_custom_prop(&mut self, parent: CustomPropsId, name: AtomId) -> CustomPropsId {
+        if self.get_custom_prop(parent, name).is_none() {
+            return parent;
+        }
+        self.custom_props.intern(CustomPropsEntry {
+            parent,
+            name,
+            value: None,
         })
     }
 
@@ -332,7 +344,7 @@ impl StylePool {
         while current.0 != 0 && steps < MAX_CUSTOM_PROP_WALK {
             let entry = self.custom_props.items.get(current.index())?;
             if entry.name == name {
-                return Some(entry.value.as_str());
+                return entry.value.as_deref();
             }
             current = entry.parent;
             steps += 1;
@@ -510,6 +522,19 @@ mod tests {
         assert_eq!(pool.get_custom_prop(p2, accent), Some("red"));
         assert_eq!(pool.set_custom_prop(p2, accent, "green".to_owned()), p3);
         assert_eq!(pool.set_custom_prop(p3, accent, "green".to_owned()), p3);
+    }
+
+    #[test]
+    fn custom_prop_tombstones_shadow_and_allow_empty() {
+        let mut pool = StylePool::new();
+        let a = pool.intern_atom("--a");
+        let b = pool.intern_atom("--b");
+        let parent = pool.set_custom_prop(CustomPropsId(0), a, "red".to_owned());
+        let parent = pool.set_custom_prop(parent, b, String::new());
+        let unset = pool.unset_custom_prop(parent, a);
+        assert_eq!(pool.get_custom_prop(unset, a), None);
+        assert_eq!(pool.get_custom_prop(unset, b), Some(""));
+        assert_eq!(pool.unset_custom_prop(unset, a), unset);
     }
 
     #[test]

@@ -200,6 +200,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
             None => self.resolve_uncached(node, parent_style, filter, &hints, &mut styles.pool),
         };
         styles.node_styles[node.as_usize()] = style;
+        let is_root = parent_style == StyleId::INITIAL
+            && !self
+                .dom
+                .parent(node)
+                .is_some_and(|p| self.dom.is_element(p));
+        if is_root {
+            self.env.root_font_size = styles.pool.get(style).font_size;
+        }
         if let Some(frame) = stack.last_mut() {
             frame.prev = shareable.then_some(PrevSibling {
                 node,
@@ -564,6 +572,17 @@ mod tests {
         let none_box = computed(&styles, none);
         assert_eq!(none_box.border_width, [0.0; 4]);
         assert_eq!(computed(&styles, mixed).border_width, [4.0, 0.0, 4.0, 0.0]);
+    }
+
+    #[test]
+    fn rem_uses_computed_root_font_size() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let html = element(&mut dom, root, "html", &[]);
+        let div = element(&mut dom, html, "div", &[]);
+        let css = "html { font-size: 62.5%; } div { width: 2rem; }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, div).width, LengthPctAuto::Px(20.0));
     }
 
     #[test]

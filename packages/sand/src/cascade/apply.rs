@@ -12,8 +12,8 @@ use rustc_hash::FxHashMap;
 
 use crate::cascade::rule_index::CascadeKey;
 use crate::computed::{
-    BorderStyle, ComputedBox, CustomPropsId, DisplayMode, FloatSide, OverflowMode, OverflowWrap,
-    PaintStyle, PositionKind, RareLayout, Rgba8, StyleId, StylePool,
+    BorderStyle, ComputedBox, CustomPropsId, DisplayMode, FloatSide, OverflowMode, PaintStyle,
+    PositionKind, RareLayout, Rgba8, StyleId, StylePool,
 };
 use crate::limits::StyleLimits;
 use crate::properties::{
@@ -57,7 +57,6 @@ struct ApplyState {
     specified_border_w: [f32; 4],
     specified_outline_w: f32,
     bg_is_current: bool,
-    word_break_break_word: bool,
 }
 
 impl ApplyState {
@@ -80,7 +79,6 @@ impl ApplyState {
             specified_border_w: [3.0; 4],
             specified_outline_w: 3.0,
             bg_is_current: false,
-            word_break_break_word: false,
         }
     }
 
@@ -117,9 +115,6 @@ impl ApplyState {
     }
 
     fn finish(mut self, pool: &mut StylePool) -> StyleId {
-        if self.word_break_break_word {
-            self.box_style.overflow_wrap = OverflowWrap::Anywhere;
-        }
         self.pair_overflow_axes();
         let flex_or_grid_parent = matches!(
             self.parent_box.display,
@@ -353,8 +348,17 @@ fn apply_custom_pass(
             continue;
         };
         let atom = pool.intern_atom(name);
-        state.box_style.custom_props =
-            pool.set_custom_prop(state.box_style.custom_props, atom, decl.value.to_owned());
+        let current = state.box_style.custom_props;
+        let parent = state.parent_box.custom_props;
+        let next = match parse_css_wide(decl.value) {
+            Some(CssWideKeyword::Initial) => pool.unset_custom_prop(current, atom),
+            Some(_) => match pool.get_custom_prop(parent, atom) {
+                Some(value) => pool.set_custom_prop(current, atom, value.to_owned()),
+                None => pool.unset_custom_prop(current, atom),
+            },
+            None => pool.set_custom_prop(current, atom, decl.value.to_owned()),
+        };
+        state.box_style.custom_props = next;
     }
 }
 
@@ -516,10 +520,7 @@ fn copy_property(
         TextAlign => s.box_style.text_align = b.text_align,
         WhiteSpace => s.box_style.white_space = b.white_space,
         TextWrapStyle => s.box_style.text_wrap = b.text_wrap,
-        WordBreak => {
-            s.box_style.word_break = b.word_break;
-            s.word_break_break_word = false;
-        }
+        WordBreak => s.box_style.word_break = b.word_break,
         OverflowWrap => s.box_style.overflow_wrap = b.overflow_wrap,
         LineBreak => s.box_style.line_break = b.line_break,
         _ => copy_rare_or_paint(s, prop, r, p),
@@ -930,11 +931,7 @@ fn apply_one(
             }
         }
         WordBreak => {
-            if v.trim().eq_ignore_ascii_case("break-word") {
-                s.word_break_break_word = true;
-                s.box_style.word_break = crate::computed::WordBreak::Normal;
-            } else if let Some(x) = parse::parse_word_break(v) {
-                s.word_break_break_word = false;
+            if let Some(x) = parse::parse_word_break(v) {
                 s.box_style.word_break = x;
             }
         }

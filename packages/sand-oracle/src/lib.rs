@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use flate2::read::GzDecoder;
 use sand::cascade::resolve_document;
-use sand::dom::DefaultFontMetrics;
+use sand::dom::FontMetrics;
 use sand::limits::SandConfig;
 use wave_dom::ua_css::HTML_UA_CSS;
 use wave_dom::Document;
@@ -25,6 +25,15 @@ use wave_dom::Document;
 use crate::diff::diff_document;
 pub use crate::diff::{format_report, MismatchSample, OracleReport, PropertyBucket};
 use crate::dom_adapter::{WaveDomAdapter, WaveMediaEnv};
+
+/// Font metrics matching wave-dom's stylo bridge (zero advance is 0.6em).
+struct OracleFontMetrics;
+
+impl FontMetrics for OracleFontMetrics {
+    fn ch_ratio(&self) -> f32 {
+        0.6
+    }
+}
 
 pub struct TimedComparison {
     pub report: OracleReport,
@@ -44,7 +53,7 @@ pub fn compare_html_timed(html: &str) -> TimedComparison {
     let sand_started = Instant::now();
     let adapter = WaveDomAdapter::new(&doc);
     let media = WaveMediaEnv::from_viewport(doc.viewport());
-    let fonts = DefaultFontMetrics;
+    let fonts = OracleFontMetrics;
     let config = SandConfig {
         ua_stylesheet: HTML_UA_CSS.to_owned(),
         quirks_mode: doc.is_quirks_mode(),
