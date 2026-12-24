@@ -21,8 +21,11 @@ Route computed_or_resolved_value through one property match and a shared seriali
 
 Add a merged eager-pseudo bucket and bloom filter on the stylist so match_pseudo rejects non-matching pseudo-elements without reading rule target facts or borrowing origin cascade data, and route property declaration and computed value serialization through one erased writer so writer-generic Stylo monomorphizations collapse. Give concrete PartialEq impls to basic shapes, computed colors and images, and pass relative selector invalidation callbacks as one trait object.
 
+Also skip empty rule buckets at get_matching_rules entry, inline the condition check and applicable-declaration construction into the rule loop, and fast-path the common non-pseudo cascade with no visited rules or visited parent while skipping rule-cache insertion for uncacheable conditions.
+
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
 ---
+ applicable_declarations.rs                    |   2 +-
  bloom.rs                                      |   2 +
  color/component.rs                            |  13 +
  color/mix.rs                                  |  10 +
@@ -34,22 +37,24 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  invalidation/viewport_units.rs                |  60 +-
  matching.rs                                   |  60 +-
  media_queries/media_list.rs                   |  17 +-
- parallel.rs                                   |  66 ++-
+ parallel.rs                                   |  66 +-
+ properties/cascade.rs                         | 129 +++-
  properties/declaration_block.rs               |  11 +-
  .../helpers/animated_properties.mako.rs       |  15 +-
  properties/mod.rs                             |   4 +-
  properties/properties.mako.rs                 |  60 +-
  properties_and_values/value.rs                |  51 +-
+ rule_cache.rs                                 |   3 +-
  rule_collector.rs                             |  72 ++-
  rule_tree/mod.rs                              | 203 ++++---
- selector_map.rs                               | 560 +++++++++++++++---
+ selector_map.rs                               | 563 +++++++++++++++---
  servo/selector_parser.rs                      |  19 +
  sharing/checks.rs                             |   2 +-
  sharing/mod.rs                                | 334 +++++++----
- style_resolver.rs                             | 119 +++-
+ style_resolver.rs                             | 198 ++++--
  stylesheets/container_rule.rs                 |   6 +
  stylesheets/scope_rule.rs                     |  94 ++-
- stylist.rs                                    | 391 +++++++++---
+ stylist.rs                                    | 395 +++++++++---
  traversal.rs                                  |  22 +-
  typed_om/mod.rs                               |  22 +
  url/servo.rs                                  |   8 +
@@ -69,8 +74,21 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  values/specified/color.rs                     |  10 +
  values/specified/image.rs                     |  17 +
  values/specified/position.rs                  |  10 +
- 46 files changed, 2338 insertions(+), 647 deletions(-)
+ 49 files changed, 2513 insertions(+), 692 deletions(-)
 
+diff --git a/applicable_declarations.rs b/applicable_declarations.rs
+index b8de844..399b440 100644
+--- a/applicable_declarations.rs
++++ b/applicable_declarations.rs
+@@ -267,7 +267,7 @@ impl<'a> ApplicableDeclarationBlock<'a> {
+     }
+
+     /// Constructs an applicable declaration block from the given components.
+-    #[inline]
++    #[inline(always)]
+     pub fn new(
+         source: StyleSourceBorrow<'a>,
+         source_order: u32,
 diff --git a/bloom.rs b/bloom.rs
 index 7652a0d..222868f 100644
 --- a/bloom.rs
@@ -986,6 +1004,219 @@ index 6cb08d6..f1a9ea4 100644
 +        traversal.handle_postorder_traversal(context, traversal_root, node, children_to_process);
 +    }
 +}
+diff --git a/properties/cascade.rs b/properties/cascade.rs
+index 76e0d99..d0e1e71 100644
+--- a/properties/cascade.rs
++++ b/properties/cascade.rs
+@@ -476,6 +476,21 @@ fn is_base_appearance(context: &computed::Context) -> bool {
+     }
+ }
+
++#[inline(never)]
++fn physical_longhand_in_writing_mode(
++    context: &computed::Context,
++    longhand_id: LonghandId,
++) -> LonghandId {
++    let wm = context.builder.writing_mode;
++    context
++        .rule_cache_conditions
++        .borrow_mut()
++        .set_writing_mode_dependency(wm);
++    longhand_id.to_physical(wm)
++}
++
++#[cold]
++#[inline(never)]
+ fn tweak_when_ignoring_colors(
+     context: &computed::Context,
+     longhand_id: LonghandId,
+@@ -1022,19 +1037,13 @@ impl<'a> Cascade<'a> {
+                 continue;
+             }
+             debug_assert!(PrioritaryPropertyId::from_longhand(longhand_id).is_none());
+-            let is_logical = longhand_id.is_logical();
+-            if is_logical {
+-                let wm = context.builder.writing_mode;
+-                context
+-                    .rule_cache_conditions
+-                    .borrow_mut()
+-                    .set_writing_mode_dependency(wm);
+-                longhand_id = longhand_id.to_physical(wm);
++            if longhand_id.is_logical() {
++                longhand_id = physical_longhand_in_writing_mode(context, longhand_id);
+             }
+             if self.seen.longhands.contains(longhand_id) {
+                 continue;
+             }
+-            self.apply_one_longhand(
++            self.apply_one_longhand_unseen(
+                 context,
+                 longhand_id,
+                 declaration.decl,
+@@ -1075,6 +1084,7 @@ impl<'a> Cascade<'a> {
+         }
+     }
+
++    #[inline]
+     fn apply_one_longhand(
+         &mut self,
+         context: &mut computed::Context,
+@@ -1088,44 +1098,98 @@ impl<'a> Cascade<'a> {
+         if self.seen.longhands.contains(longhand_id) {
+             return;
+         }
++        self.apply_one_longhand_unseen(
++            context,
++            longhand_id,
++            declaration,
++            priority,
++            cache,
++            attribute_tracker,
++        );
++    }
+
++    #[inline(always)]
++    fn apply_one_longhand_unseen(
++        &mut self,
++        context: &mut computed::Context,
++        longhand_id: LonghandId,
++        declaration: &PropertyDeclaration,
++        priority: CascadePriority,
++        cache: &mut ShorthandsWithPropertyReferencesCache,
++        attribute_tracker: &mut AttributeTracker,
++    ) {
++        debug_assert!(!longhand_id.is_logical());
+         if !(priority.flags() - context.included_cascade_flags).is_empty() {
+             return;
+         }
+
+         if self.reverted.longhands_set.contains(longhand_id)
+-            && let Some(&(reverted_priority, revert_kind)) =
+-                self.reverted.longhands.get(&longhand_id)
+-            && !reverted_priority.allows_when_reverted(&priority, revert_kind)
++            && self.is_reverted_longhand(longhand_id, priority)
+         {
+             return;
+         }
+
++        let cascade_level = priority.cascade_level();
++        if self.ignore_colors || declaration.is_unparsed() {
++            self.apply_one_longhand_with_substitution(
++                context,
++                longhand_id,
++                declaration,
++                priority,
++                cascade_level,
++                cache,
++                attribute_tracker,
++            );
++            return;
++        }
++        self.apply_one_longhand_value(context, longhand_id, declaration, priority, cascade_level);
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn apply_one_longhand_with_substitution(
++        &mut self,
++        context: &mut computed::Context,
++        longhand_id: LonghandId,
++        declaration: &PropertyDeclaration,
++        priority: CascadePriority,
++        cascade_level: CascadeLevel,
++        cache: &mut ShorthandsWithPropertyReferencesCache,
++        attribute_tracker: &mut AttributeTracker,
++    ) {
+         let mut declaration =
+             self.substitute_variables_if_needed(context, cache, declaration, attribute_tracker);
+
+         // When document colors are disabled, do special handling of
+         // properties that are marked as ignored in that mode.
+-        let origin = priority.cascade_level().origin();
+         if self.ignore_colors {
+             tweak_when_ignoring_colors(
+                 context,
+                 longhand_id,
+-                origin,
++                cascade_level.origin(),
+                 &mut declaration,
+                 &mut self.declarations_to_apply_unless_overridden,
+             );
+         }
++        self.apply_one_longhand_value(context, longhand_id, &declaration, priority, cascade_level);
++    }
++
++    #[inline(always)]
++    fn apply_one_longhand_value(
++        &mut self,
++        context: &mut computed::Context,
++        longhand_id: LonghandId,
++        declaration: &PropertyDeclaration,
++        priority: CascadePriority,
++        cascade_level: CascadeLevel,
++    ) {
+         let can_skip_apply = match declaration.get_css_wide_keyword() {
+             Some(keyword) => {
+                 if let Some(revert_kind) = keyword.revert_kind() {
+                     // We intentionally don't want to insert it into
+                     // `self.seen.longhands`, `reverted` takes care of rejecting
+                     // other declarations as needed.
+-                    self.reverted.longhands_set.insert(longhand_id);
+-                    self.reverted
+-                        .longhands
+-                        .insert(longhand_id, (priority, revert_kind));
++                    self.note_reverted_longhand(longhand_id, priority, revert_kind);
+                     return;
+                 }
+
+@@ -1145,7 +1209,7 @@ impl<'a> Cascade<'a> {
+         };
+
+         self.seen.longhands.insert(longhand_id);
+-        if origin != CascadeOrigin::UA {
++        if cascade_level.origin() != CascadeOrigin::UA {
+             self.author_or_user_specified.insert(longhand_id);
+         }
+
+@@ -1154,13 +1218,36 @@ impl<'a> Cascade<'a> {
+             // tree-scoped properties (anchor-name, position-anchor, anchor-scope)
+             // get the correct scope when converted to computed values.
+             let old_scope = context.scope;
+-            let cascade_level = priority.cascade_level();
+             context.scope = cascade_level;
+-            unsafe { self.do_apply_declaration(context, longhand_id, &declaration) }
++            unsafe { self.do_apply_declaration(context, longhand_id, declaration) }
+             context.scope = old_scope;
+         }
+     }
+
++    #[cold]
++    #[inline(never)]
++    fn is_reverted_longhand(&self, longhand_id: LonghandId, priority: CascadePriority) -> bool {
++        let Some(&(reverted_priority, revert_kind)) = self.reverted.longhands.get(&longhand_id)
++        else {
++            return false;
++        };
++        !reverted_priority.allows_when_reverted(&priority, revert_kind)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn note_reverted_longhand(
++        &mut self,
++        longhand_id: LonghandId,
++        priority: CascadePriority,
++        revert_kind: RevertKind,
++    ) {
++        self.reverted.longhands_set.insert(longhand_id);
++        self.reverted
++            .longhands
++            .insert(longhand_id, (priority, revert_kind));
++    }
++
+     #[inline]
+     unsafe fn do_apply_declaration(
+         &self,
 diff --git a/properties/declaration_block.rs b/properties/declaration_block.rs
 index 3cac105..63935a5 100644
 --- a/properties/declaration_block.rs
@@ -1276,6 +1507,20 @@ index f9a3a94..212ae69 100644
  impl Animate for CustomAnimatedValue {
      fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
          if self.name != other.name {
+diff --git a/rule_cache.rs b/rule_cache.rs
+index b36aada..85c75da 100644
+--- a/rule_cache.rs
++++ b/rule_cache.rs
+@@ -59,7 +59,8 @@ impl RuleCacheConditions {
+     }
+
+     /// Returns whether the current style's reset properties are cacheable.
+-    fn cacheable(&self) -> bool {
++    #[inline]
++    pub(crate) fn cacheable(&self) -> bool {
+         !self.uncacheable
+     }
+ }
 diff --git a/rule_collector.rs b/rule_collector.rs
 index 59b0619..4b7ae8e 100644
 --- a/rule_collector.rs
@@ -1705,7 +1950,7 @@ index c6bd802..8bda15f 100644
 
      /// Insert the given rules, that must be in proper order by specifity, and
 diff --git a/selector_map.rs b/selector_map.rs
-index 3fab5c7..06aaf21 100644
+index 3fab5c7..a67338e 100644
 --- a/selector_map.rs
 +++ b/selector_map.rs
 @@ -16,6 +16,7 @@ use crate::stylist::{
@@ -1963,7 +2208,7 @@ index 3fab5c7..06aaf21 100644
              }
          }
 
-@@ -399,39 +528,130 @@ impl SelectorMap<Rule> {
+@@ -399,37 +528,128 @@ impl SelectorMap<Rule> {
                      return;
                  }
                  if let Some(rules) = self.attribute_hash.get(name) {
@@ -2000,13 +2245,12 @@ index 3fab5c7..06aaf21 100644
          {
 -            add(rules);
 +            add!(rules);
-         }
-
-         if (mask & BUCKET_OTHER) != 0 {
--            add(&self.other);
++        }
++
++        if (mask & BUCKET_OTHER) != 0 {
 +            add!(&self.other);
          }
-     }
++    }
 
 +    /// Whether any rule in this map can match an element with `facts`, without
 +    /// running selector matching. Conservative: `true` may still fail to match.
@@ -2020,7 +2264,8 @@ index 3fab5c7..06aaf21 100644
 +        if mask == 0 {
 +            return false;
 +        }
-+        if (mask & BUCKET_OTHER) != 0 {
+         if (mask & BUCKET_OTHER) != 0 {
+-            add(&self.other);
 +            return true;
 +        }
 +        if (mask & BUCKET_ROOT) != 0 && facts.is_root {
@@ -2055,7 +2300,7 @@ index 3fab5c7..06aaf21 100644
 +            && self.local_name_hash.get(facts.local_name).is_some()
 +        {
 +            return true;
-+        }
+         }
 +        if (mask & BUCKET_RARE_PSEUDO) != 0
 +            && facts.state.intersects(RARE_PSEUDO_CLASS_STATES)
 +        {
@@ -2099,12 +2344,19 @@ index 3fab5c7..06aaf21 100644
 +                );
 +            }
 +        });
-+    }
-+
+     }
+
      /// Adds rules in `rules` that match `element` to the `matching_rules` list.
-     pub(crate) fn get_matching_rules<'a, E>(
-         element: E,
-@@ -450,24 +670,26 @@ impl SelectorMap<Rule> {
+@@ -444,30 +664,35 @@ impl SelectorMap<Rule> {
+     ) where
+         E: TElement,
+     {
++        if rules.is_empty() {
++            return;
++        }
+         // `@scope` and `@container` are rare. Without either, no rule in this
+         // cascade data carries a condition id, so skip the per-rule checks and
+         // the bloom filter reload that `matches_selector` would repeat.
          if !cascade_data.has_scope_or_container_conditions() {
              // The filter is loop-invariant, so test it once instead of per rule.
              let Some(bloom) = matching_context.bloom_filter else {
@@ -2146,7 +2398,7 @@ index 3fab5c7..06aaf21 100644
                  }
                  matching_rules.push(rule.to_applicable_declaration_block(
                      cascade_level,
-@@ -478,6 +700,56 @@ impl SelectorMap<Rule> {
+@@ -478,6 +703,56 @@ impl SelectorMap<Rule> {
              return;
          }
 
@@ -2203,7 +2455,7 @@ index 3fab5c7..06aaf21 100644
          for rule in rules {
              if rule.scope_condition_id == ScopeConditionId::none()
                  && rule.container_condition_id == ContainerConditionId::none()
-@@ -921,12 +1193,15 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -921,12 +1196,15 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
          // The filter is loop-invariant: hoist it so the common path pays no
          // `Option` test per entry.
          let Some(filter) = matching_context.bloom_filter else {
@@ -2223,7 +2475,7 @@ index 3fab5c7..06aaf21 100644
          for entry in bucket {
              // Only selectors with a pseudo-element part have a non-zero offset,
              // and those cannot be rejected by the ancestor bloom filter here.
-@@ -934,6 +1209,29 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -934,6 +1212,29 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
                  selectors_matched.push(false);
                  continue;
              }
@@ -2253,7 +2505,7 @@ index 3fab5c7..06aaf21 100644
              selectors_matched
                  .push(entry.matches_for_revalidation_after_bloom(element, matching_context));
          }
-@@ -944,12 +1242,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -944,12 +1245,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
      ///
      /// The per-entry loop lives in `match_revalidation_slice` so this dispatch
      /// stays small and does not get eight loop copies.
@@ -2269,7 +2521,7 @@ index 3fab5c7..06aaf21 100644
          matching_context: &mut MatchingContext<E::Impl>,
          selectors_matched: &mut SmallBitVec,
      ) {
-@@ -969,55 +1268,39 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -969,55 +1271,39 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
              };
          }
 
@@ -2343,7 +2595,7 @@ index 3fab5c7..06aaf21 100644
              if self.local_name_bloom_may_match(local_name)
                  && let Some(v) = self.local_name_hash.get(local_name)
              {
-@@ -1026,13 +1309,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -1026,13 +1312,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
          }
 
          if (mask & BUCKET_NAMESPACE) != 0
@@ -2359,7 +2611,7 @@ index 3fab5c7..06aaf21 100644
          {
              visit!(&self.rare_pseudo_classes);
          }
-@@ -1041,6 +1324,80 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -1041,6 +1327,80 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
              visit!(&self.other);
          }
      }
@@ -2440,7 +2692,7 @@ index 3fab5c7..06aaf21 100644
  }
 
  #[derive(PartialEq)]
-@@ -1446,7 +1803,16 @@ impl<V> MaybeCaseInsensitiveHashMap<Atom, V> {
+@@ -1446,7 +1806,16 @@ impl<V> MaybeCaseInsensitiveHashMap<Atom, V> {
          if self.0.is_empty() {
              return None;
          }
@@ -3154,7 +3406,7 @@ index 9aae533..0977148 100644
      /// parts, `attr()` references, or element-dependent functions. Outlined so the probe loop in
      /// `test_candidate` does not inline them.
 diff --git a/style_resolver.rs b/style_resolver.rs
-index 9878ff9..8396758 100644
+index 9878ff9..e1388c5 100644
 --- a/style_resolver.rs
 +++ b/style_resolver.rs
 @@ -15,9 +15,11 @@ use crate::properties::{
@@ -3234,7 +3486,95 @@ index 9878ff9..8396758 100644
          }
 
          ResolvedElementStyles {
-@@ -720,6 +720,61 @@ where
+@@ -483,28 +483,67 @@ where
+     ) -> ResolvedStyle {
+         debug_assert!(pseudo.is_none_or(|p| p.is_eager()));
+
++        let element = self.element;
++        let shared = self.context.shared;
++        let thread_local = &mut *self.context.thread_local;
++        let stylist = shared.stylist;
++        let guards = &shared.guards;
++        let mut implemented_pseudo = None;
++        let resolved_pseudo = pseudo.or_else(|| {
++            implemented_pseudo = element.implemented_pseudo_element();
++            implemented_pseudo.as_ref()
++        });
+         let mut conditions = Default::default();
+-        let values = self.context.shared.stylist.cascade_style_and_visited(
+-            Some(self.element),
+-            pseudo,
+-            &inputs,
+-            &self.context.shared.guards,
+-            parent_style,
+-            layout_parent_style,
+-            FirstLineReparenting::No,
+-            /* try_tactic = */ &Default::default(),
+-            Some(&self.context.thread_local.rule_cache),
+-            &mut conditions,
+-            &mut self.context.thread_local.tree_counting_caches,
+-        );
++        let values = if resolved_pseudo.is_none()
++            && inputs.visited_rules.is_none()
++            && parent_style.is_none_or(|s| s.visited_style().is_none())
++        {
++            // Common non-pseudo cascade with no visited rules or visited parent.
++            crate::properties::cascade(
++                stylist,
++                None,
++                inputs
++                    .rules
++                    .as_ref()
++                    .unwrap_or_else(|| stylist.rule_tree().root()),
++                guards,
++                parent_style,
++                layout_parent_style,
++                FirstLineReparenting::No,
++                &Default::default(),
++                None,
++                inputs.flags,
++                inputs.included_cascade_flags,
++                Some(&thread_local.rule_cache),
++                &mut conditions,
++                Some(element),
++                &mut thread_local.tree_counting_caches,
++            )
++        } else {
++            stylist.cascade_style_and_visited(
++                Some(element),
++                resolved_pseudo,
++                &inputs,
++                guards,
++                parent_style,
++                layout_parent_style,
++                FirstLineReparenting::No,
++                &Default::default(),
++                Some(&thread_local.rule_cache),
++                &mut conditions,
++                &mut thread_local.tree_counting_caches,
++            )
++        };
+
+-        self.context.thread_local.rule_cache.insert_if_possible(
+-            &self.context.shared.guards,
+-            &values,
+-            pseudo,
+-            &inputs,
+-            &conditions,
+-        );
++        if conditions.cacheable() {
++            thread_local.rule_cache.insert_if_possible(
++                guards,
++                &values,
++                pseudo,
++                &inputs,
++                &conditions,
++            );
++        }
+
+         ResolvedStyle(values)
+     }
+@@ -720,6 +759,61 @@ where
          }
      }
 
@@ -3296,7 +3636,7 @@ index 9878ff9..8396758 100644
      #[inline(never)]
      fn match_pseudo(
          &mut self,
-@@ -733,18 +788,18 @@ where
+@@ -733,18 +827,18 @@ where
          );
          debug_assert!(pseudo_element.is_eager());
 
@@ -3485,7 +3825,7 @@ index 836c657..db48daa 100644
              // ALL scope roots to figure out whch one didn't end.
          }
 diff --git a/stylist.rs b/stylist.rs
-index 65bc7e1..adfe5ca 100644
+index 65bc7e1..517b92b 100644
 --- a/stylist.rs
 +++ b/stylist.rs
 @@ -16,7 +16,7 @@ use crate::custom_properties::ComputedCustomProperties;
@@ -3635,9 +3975,6 @@ index 65bc7e1..adfe5ca 100644
 -
 -        for (data, origin) in self.cascade_data.iter_origins() {
 -            if origin == Origin::Author && !matches_document_rules {
--                continue;
--            }
--            if data.selectors_for_cache_revalidation.is_empty() {
 +        let may_match_id = (check_author
 +            && author_data.selectors_for_cache_revalidation.has_id_bucket())
 +            || (check_user && user_data.selectors_for_cache_revalidation.has_id_bucket())
@@ -3653,6 +3990,9 @@ index 65bc7e1..adfe5ca 100644
 +            if !check {
                  continue;
              }
+-            if data.selectors_for_cache_revalidation.is_empty() {
+-                continue;
+-            }
 -
              data.selectors_for_cache_revalidation
                  .match_revalidation_buckets(
@@ -3747,7 +4087,7 @@ index 65bc7e1..adfe5ca 100644
  }
 
  impl RevalidationSelectorAndHashes {
-@@ -2668,13 +2788,78 @@ impl RevalidationSelectorAndHashes {
+@@ -2668,11 +2788,76 @@ impl RevalidationSelectorAndHashes {
              }
          };
 
@@ -3800,9 +4140,9 @@ index 65bc7e1..adfe5ca 100644
              selector_offset,
              hashes,
 +            sibling_local_name_hash,
-         }
-     }
-
++        }
++    }
++
 +    /// Whether the previous sibling can match the `+` left compound, when
 +    /// this selector carries a single-local-name prefilter.
 +    #[inline]
@@ -3813,7 +4153,7 @@ index 65bc7e1..adfe5ca 100644
 +    ) -> bool {
 +        if self.sibling_local_name_hash == 0 {
 +            return true;
-+        }
+         }
 +        let hash = *prev_sibling_hash.get_or_insert_with(|| {
 +            use crate::bloom::AtomExt;
 +            element
@@ -3821,11 +4161,9 @@ index 65bc7e1..adfe5ca 100644
 +                .map_or(0, |sibling| sibling.local_name().get_hash32())
 +        });
 +        hash == self.sibling_local_name_hash
-+    }
-+
+     }
+
      #[inline(always)]
-     fn matches_for_revalidation<E: TElement>(
-         &self,
 @@ -2697,16 +2882,26 @@ impl RevalidationSelectorAndHashes {
          matching_context: &mut MatchingContext<E::Impl>,
      ) -> bool {
@@ -3970,7 +4308,13 @@ index 65bc7e1..adfe5ca 100644
          // If any scope-end selector matches, we're not in scope.
          for scope_root in potential_scope_roots {
              if end
-@@ -3981,11 +4196,10 @@ impl CascadeData {
+@@ -3976,16 +4191,15 @@ impl CascadeData {
+     ///
+     /// Both condition vectors always hold the `none()` sentinel at index 0, so a
+     /// length of one means no real condition was ever registered.
+-    #[inline]
++    #[inline(always)]
+     pub(crate) fn has_scope_or_container_conditions(&self) -> bool {
          self.scope_conditions.len() > 1 || self.container_conditions.len() > 1
      }
 
@@ -4148,6 +4492,15 @@ index 65bc7e1..adfe5ca 100644
              sheet_index,
              guard,
              rebuild_kind,
+@@ -5281,7 +5536,7 @@ impl Rule {
+
+     /// Turns this rule into an `ApplicableDeclarationBlock` for the given
+     /// cascade level.
+-    #[inline]
++    #[inline(always)]
+     pub fn to_applicable_declaration_block(
+         &self,
+         level: CascadeLevel,
 @@ -5372,7 +5627,7 @@ impl Rule {
      ///
      /// Callers that hoist the bloom filter out of their loop (see
