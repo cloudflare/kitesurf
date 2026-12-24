@@ -156,6 +156,10 @@ pub struct LayoutEngine {
     auto_sizes: FxHashMap<NodeId, (f32, f32)>,
     /// `auto` elements kept laid out because they hold the focused element.
     auto_forced: FxHashSet<NodeId>,
+    /// Whether `auto_skipped` differs from `auto_skipped_applied`.
+    auto_pending: bool,
+    /// Reusable buffer for `compute_auto_skipped`.
+    auto_scratch: FxHashSet<NodeId>,
     laid_out_with: Option<restyle::LayoutInputs>,
     text_left: usize,
     /// Dead line storage that print eviction has not compacted yet.
@@ -457,12 +461,10 @@ impl LayoutEngine {
         let mut converged = false;
         for _ in 0..MAX_AUTO_PASSES {
             self.layout_pass_once(doc, text, incremental);
-            let next = self.compute_auto_skipped();
-            if next == self.auto_skipped {
+            if !self.refresh_auto_skipped() {
                 converged = true;
                 break;
             }
-            self.auto_skipped = next;
         }
         if converged {
             self.record_auto_sizes();
@@ -470,13 +472,10 @@ impl LayoutEngine {
         &self.fragments
     }
 
-    /// The `content-visibility: auto` elements whose border boxes lie outside the band around
-    /// the scroll position: 1.5 viewport heights above it and 2.5 below it.
-    fn compute_auto_skipped(&self) -> FxHashSet<NodeId> {
-        let mut skipped = FxHashSet::default();
-        if self.boxes.auto_nodes().is_empty() || self.inline_eviction_disabled {
-            return skipped;
-        }
+    /// Fill `skipped` with the `content-visibility: auto` elements whose border boxes lie
+    /// outside the band around the scroll position: 1.5 viewport heights above it and 2.5 below.
+    fn compute_auto_skipped(&self, skipped: &mut FxHashSet<NodeId>) {
+        skipped.clear();
         let height = self.fragments.viewport().height.max(1.0);
         let band = (-1.5 * height, 2.5 * height);
         let keep = self.inline_keep_extent;
@@ -486,38 +485,60 @@ impl LayoutEngine {
             }
             let mut relevant = false;
             for &frag in self.fragments.fragments_for_node(node) {
-                if let Some(rect) =
-                    crate::query::absolute_border_rect(&self.fragments, frag, &self.scroll)
-                {
-                    if intersects_range(rect.y, rect.height, band) {
-                        relevant = true;
-                        break;
-                    }
+                let in_keep = keep.is_some_and(|rows| {
+                    crate::query::absolute_layout_rect(&self.fragments, frag)
+                        .is_some_and(|rect| intersects_range(rect.y, rect.height, rows))
+                });
+                if in_keep {
+                    relevant = true;
+                    break;
                 }
-                if let Some(rect) = crate::query::absolute_layout_rect(&self.fragments, frag) {
-                    if keep.is_some_and(|rows| intersects_range(rect.y, rect.height, rows)) {
-                        relevant = true;
-                        break;
-                    }
+                let in_band =
+                    crate::query::absolute_border_rect(&self.fragments, frag, &self.scroll)
+                        .is_some_and(|rect| intersects_range(rect.y, rect.height, band));
+                if in_band {
+                    relevant = true;
+                    break;
                 }
             }
             if !relevant {
                 skipped.insert(node);
             }
         }
-        skipped
+    }
+
+    /// Recompute the skipped `auto` set and return whether it changed.
+    fn refresh_auto_skipped(&mut self) -> bool {
+        if self.boxes.auto_nodes().is_empty() || self.inline_eviction_disabled {
+            if self.auto_skipped.is_empty() {
+                return false;
+            }
+            self.auto_skipped.clear();
+            self.auto_pending = !self.auto_skipped_applied.is_empty();
+            return true;
+        }
+        let mut next = std::mem::take(&mut self.auto_scratch);
+        self.compute_auto_skipped(&mut next);
+        if next == self.auto_skipped {
+            self.auto_scratch = next;
+            return false;
+        }
+        std::mem::swap(&mut self.auto_skipped, &mut next);
+        self.auto_scratch = next;
+        self.auto_pending = self.auto_skipped != self.auto_skipped_applied;
+        true
     }
 
     /// Recompute which `auto` elements skip their contents and return whether the current
     /// boxes still need to change.
     pub fn recheck_auto_visibility(&mut self) -> bool {
-        self.auto_skipped = self.compute_auto_skipped();
-        self.auto_skipped != self.auto_skipped_applied
+        self.refresh_auto_skipped();
+        self.auto_pending
     }
 
     /// Whether the current boxes skip a different set than the last layout asked for.
     pub fn auto_visibility_changed(&self) -> bool {
-        self.auto_skipped != self.auto_skipped_applied
+        self.auto_pending
     }
 
     /// Whether the `auto` element of `node` currently skips its contents.
@@ -641,7 +662,7 @@ impl LayoutEngine {
         let font_generation = text.fonts.generation();
         let font_generation_changed =
             self.has_laid_out && font_generation != self.last_font_generation;
-        let auto_changed = self.auto_skipped != self.auto_skipped_applied;
+        let auto_changed = self.auto_pending;
         // A scroll that only flips which `auto` boxes skip their contents needs no new boxes:
         // their styles change in place, and layout reuses every cached subtree around them.
         let auto_in_place = auto_changed
@@ -702,6 +723,7 @@ impl LayoutEngine {
         if !needs_boxes && reuse_allowed {
             needs_boxes = !self.restyle_boxes(doc, &dirty, &text.fonts, auto_changed);
         }
+        let use_records = !self.record_layout_off && !auto_in_place;
         if needs_boxes {
             reuse_allowed = self.rebuild_boxes(
                 doc,
@@ -709,6 +731,7 @@ impl LayoutEngine {
                 metadata_changed,
                 reuse_allowed,
                 &mut prev_fragments,
+                use_records,
             );
         }
         let uses_anchors = self.boxes.uses_anchors();
@@ -737,7 +760,6 @@ impl LayoutEngine {
         };
         // The sweep lays out the whole page from its records, so it cannot reuse the cached
         // subtrees that an in-place `auto` change just kept.
-        let use_records = !self.record_layout_off && !auto_in_place;
         if use_records {
             let viewport_size = PhysicalSize {
                 width: viewport.width,
@@ -884,6 +906,7 @@ impl LayoutEngine {
         metadata_changed: bool,
         mut reuse_allowed: bool,
         prev_fragments: &mut FragmentTree,
+        use_records: bool,
     ) -> bool {
         reuse_allowed &= !metadata_changed;
         if !reuse_allowed {
@@ -897,9 +920,15 @@ impl LayoutEngine {
         let new_boxes =
             build_box_tree_with_skips(doc, Some(&text.fonts), &self.auto_skipped, &self.auto_sizes);
         self.auto_skipped_applied = self.auto_skipped.clone();
-        if reuse_allowed {
+        self.auto_pending = false;
+        // The sweep lays out from its own records and never reads the old fragments or cache.
+        let skip_keep = use_records && self.records.is_some();
+        if reuse_allowed && !skip_keep {
             self.keep_layouts(&new_boxes, prev_fragments);
         } else {
+            if skip_keep {
+                prev_fragments.clear();
+            }
             self.cache.clear();
         }
         self.boxes = new_boxes;
@@ -940,7 +969,7 @@ impl LayoutEngine {
     /// Give the `auto` boxes whose visibility flipped their new styles in place. Their cached
     /// layouts and those of their ancestors are dropped; everything else keeps its layout.
     fn restyle_auto_boxes(&mut self, doc: &Document) {
-        if self.auto_skipped == self.auto_skipped_applied {
+        if !self.auto_pending {
             return;
         }
         let flipped: Vec<NodeId> = self
@@ -987,6 +1016,7 @@ impl LayoutEngine {
         }
         self.boxes.set_auto_skipped(self.auto_skipped.clone());
         self.auto_skipped_applied = self.auto_skipped.clone();
+        self.auto_pending = false;
         for id in self.boxes.restyle_boxes(updates) {
             self.cache.prepared.forget_around(&self.boxes, id);
             let mut current = Some(id);
