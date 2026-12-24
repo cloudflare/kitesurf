@@ -177,9 +177,7 @@ impl LayoutEngine {
             }
         }
         let widths = finder.into_widths();
-        let root = self
-            .write_fragments(doc, text, &records, viewport)
-            .map_err(str::to_string)?;
+        let root = self.write_fragments(doc, text, &records, viewport)?;
         self.fragments.set_root(root);
         self.fragments.set_viewport(viewport);
         self.first_line_sources =
@@ -227,7 +225,7 @@ impl LayoutEngine {
         text: &mut TextContext,
         records: &Records,
         viewport: PhysicalSize,
-    ) -> Result<FragmentId, &'static str> {
+    ) -> Result<FragmentId, String> {
         let boxes = &self.boxes;
         let box_ids = node_boxes(boxes);
         let mut rank = vec![0u32; boxes.len()];
@@ -239,6 +237,7 @@ impl LayoutEngine {
             }
         }
         let mut box_of: Vec<Option<BoxId>> = vec![None; records.blocks.len() as usize];
+        let mut skip_duplicate = vec![false; records.blocks.len() as usize];
         let mut used = vec![false; boxes.len()];
         let mut skip_boxes = 0u32;
         for (id, block) in records.blocks.live() {
@@ -251,7 +250,20 @@ impl LayoutEngine {
                 skip_boxes = block.end.max(id + 1);
                 continue;
             }
-            let found = find_box(boxes, &box_ids, &box_of, &used, &splits, block).ok_or("box")?;
+            let found = match find_box(boxes, &box_ids, &box_of, &used, &splits, block) {
+                Some(found) => found,
+                None => {
+                    let taken = box_ids
+                        .get(&block.node)
+                        .is_some_and(|id| used.get(id.index() as usize).copied().unwrap_or(false));
+                    if taken {
+                        skip_duplicate[id as usize] = true;
+                        skip_boxes = block.end.max(id + 1);
+                        continue;
+                    }
+                    return Err("box".to_string());
+                }
+            };
             mark_used(&mut used, found);
             box_of[id as usize] = Some(found);
         }
@@ -268,7 +280,7 @@ impl LayoutEngine {
             .map(|(id, _)| id)
             .collect();
         if atomic_records.len() != records.atomics.len() {
-            return Err("atomic");
+            return Err("atomic".to_string());
         }
         let mut frag_of: Vec<Option<FragmentId>> = vec![None; records.blocks.len() as usize];
         let mut content_widths = vec![0.0f32; records.blocks.len() as usize];
@@ -287,6 +299,10 @@ impl LayoutEngine {
                 if id < skip_until {
                     continue;
                 }
+                if skip_duplicate[id as usize] {
+                    skip_until = block.end.max(id + 1);
+                    continue;
+                }
                 let parent = (block.parent != NO_RECORD)
                     .then(|| frag_of.get(block.parent as usize).copied().flatten())
                     .flatten();
@@ -295,8 +311,10 @@ impl LayoutEngine {
                     let (leaf_box, space) = match stored {
                         Some(entry) => entry,
                         None => {
-                            let box_id = box_of[id as usize].ok_or("box")?;
-                            let style = boxes.style_by_id(boxes.get(box_id).ok_or("box")?.style_id);
+                            let box_id = box_of[id as usize].ok_or_else(|| "box".to_string())?;
+                            let style = boxes.style_by_id(
+                                boxes.get(box_id).ok_or_else(|| "box".to_string())?.style_id,
+                            );
                             let parent_width = (block.parent != NO_RECORD)
                                 .then(|| content_widths.get(block.parent as usize).copied())
                                 .flatten()
@@ -322,15 +340,15 @@ impl LayoutEngine {
                         if let Some(parent) = parent {
                             ctx.fragments.append_child(parent, frag);
                         } else if block.parent != NO_RECORD {
-                            return Err("parent");
+                            return Err("parent".to_string());
                         }
                     }
                     frag_of[id as usize] = Some(frag);
                     skip_until = block.end.max(id + 1);
                     continue;
                 }
-                let box_id = box_of[id as usize].ok_or("box")?;
-                let node = boxes.get(box_id).ok_or("box")?;
+                let box_id = box_of[id as usize].ok_or_else(|| "box".to_string())?;
+                let node = boxes.get(box_id).ok_or_else(|| "box".to_string())?;
                 let style = boxes.style_by_id(node.style_id);
                 let cb_width = (block.parent != NO_RECORD)
                     .then(|| content_widths.get(block.parent as usize).copied())
@@ -339,7 +357,15 @@ impl LayoutEngine {
                 let edges = resolve_edges(style, cb_width, style.writing_mode, style.direction);
                 content_widths[id as usize] = content_width(&edges, block.width);
                 let margin = record_margin(style, block, cb_width);
-                let rect = block.rect();
+                let mut rect = block.rect();
+                if boxes.split_block_node(box_id).is_some() {
+                    if let Some(width) = (block.parent != NO_RECORD)
+                        .then(|| content_widths.get(block.parent as usize).copied())
+                        .flatten()
+                    {
+                        rect.width = width;
+                    }
+                }
                 let is_inline = ctx.has_only_inline_children(box_id);
                 let list = &paragraphs[id as usize];
                 let para = list.first().and_then(|&p| records.paragraphs.get(p));
@@ -369,6 +395,9 @@ impl LayoutEngine {
                 .payload(payload);
                 let frag = ctx.fragments.alloc_fragment(init);
                 ctx.apply_style_flags(box_id, frag);
+                if let Some(inline_node) = boxes.split_block_node(box_id) {
+                    ctx.fragments.register_split_block(inline_node, frag);
+                }
                 frag_of[id as usize] = Some(frag);
                 parents.push(frag);
                 if style.position == PositionKind::Sticky {
@@ -385,13 +414,18 @@ impl LayoutEngine {
                 } else if block.parent == NO_RECORD {
                     root.get_or_insert(frag);
                 } else {
-                    return Err("parent");
+                    return Err("parent".to_string());
                 }
                 if is_inline {
                     if let (Some(&p_index), Some(para)) = (list.first(), para) {
-                        let space = paragraph_space(doc, style, block, &edges);
+                        let space = paragraph_space(doc, style, block, cb_width, &edges);
                         ctx.fragments
                             .keep_evicted_layout(frag, &space, para.y + para.height);
+                        let shift = para.y - (edges.border[0] + edges.padding[0]);
+                        if shift != 0.0 {
+                            ctx.fragments
+                                .shift_lines_and_items(frag, shift, style.writing_mode);
+                        }
                         paragraph_frags[p_index as usize] = Some(frag);
                         let (ink, scroll) = block_overflow(records, list, block, &edges, style);
                         ctx.fragments.set_ink_overflow(frag, ink);
@@ -414,7 +448,10 @@ impl LayoutEngine {
                 let x = edges.border[3] + edges.padding[3];
                 let width = content_width(&edges, block.width);
                 for &p_index in list {
-                    let para = records.paragraphs.get(p_index).ok_or("paragraph")?;
+                    let para = records
+                        .paragraphs
+                        .get(p_index)
+                        .ok_or_else(|| "paragraph".to_string())?;
                     let picked = anon_boxes
                         .iter()
                         .enumerate()
@@ -431,9 +468,10 @@ impl LayoutEngine {
                             used_anon[slot] = true;
                             child
                         });
+                    let picked_anon = picked.is_some();
                     let (anon_box, anon_node, anon_style, padding, border) = match picked {
                         Some(child) => {
-                            let node = boxes.get(child).ok_or("box")?;
+                            let node = boxes.get(child).ok_or_else(|| "box".to_string())?;
                             let style = boxes.style_by_id(node.style_id);
                             let anon_edges =
                                 resolve_edges(style, cb_width, style.writing_mode, style.direction);
@@ -470,13 +508,18 @@ impl LayoutEngine {
                     });
                     let afrag = ctx.fragments.alloc_fragment(init);
                     ctx.apply_style_flags(anon_box, afrag);
-                    let space = paragraph_space(doc, style, block, &edges);
+                    let space = paragraph_space(doc, style, block, cb_width, &edges);
                     ctx.fragments
                         .keep_evicted_layout(afrag, &space, para.height);
                     let (ink, scroll) = anon_overflow(records, p_index, width, para);
                     ctx.fragments.set_ink_overflow(afrag, ink);
                     ctx.fragments.set_scroll_overflow(afrag, scroll);
                     ctx.fragments.append_child(frag, afrag);
+                    if picked_anon {
+                        register_paragraph_nodes(boxes, anon_box, &mut ctx.fragments, afrag);
+                    } else {
+                        ctx.fragments.register_inline_node_extra(para.first, afrag);
+                    }
                     parents.push(afrag);
                     paragraph_frags[p_index as usize] = Some(afrag);
                     paragraph_origins[p_index as usize] = (x, para.y);
@@ -515,7 +558,7 @@ impl LayoutEngine {
                     ctx.fragments.append_child(paragraph_frag, frag);
                 }
             }
-            let root = root.ok_or("root")?;
+            let root = root.ok_or_else(|| "root".to_string())?;
             for parent in parents {
                 let mut children: Vec<FragmentId> = ctx.fragments.children(parent).collect();
                 children.sort_by_key(|&child| {
@@ -532,6 +575,29 @@ impl LayoutEngine {
             }
             return Ok(root);
         }
+    }
+}
+
+fn register_paragraph_nodes(
+    boxes: &BoxTree,
+    root: BoxId,
+    fragments: &mut FragmentTree,
+    fragment: FragmentId,
+) {
+    let mut stack = vec![root];
+    let mut steps = 0usize;
+    while let Some(id) = stack.pop() {
+        steps += 1;
+        if steps > 4096 {
+            return;
+        }
+        let Some(node) = boxes.get(id) else {
+            continue;
+        };
+        if let Some(node_id) = node.node_id {
+            fragments.register_inline_node_extra(node_id, fragment);
+        }
+        stack.extend(boxes.children(id));
     }
 }
 
@@ -565,6 +631,7 @@ fn paragraph_space(
     doc: &Document,
     style: &BoxStyle,
     block: &BlockRecord,
+    basis: f32,
     edges: &ResolvedEdges,
 ) -> ConstraintSpace {
     let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
@@ -576,8 +643,9 @@ fn paragraph_space(
         ConstraintSpace::for_viewport(width, height, style.writing_mode, style.direction, quirks);
     space.available.inline = width;
     space.available.block = height;
-    space.pct_inline = Some(width);
+    space.pct_inline = Some(basis);
     space.fixed_inline = Some(width);
+    space.used_inline = Some(width);
     space.pct_block = (!style.height.is_auto_sizing()).then_some(height);
     space.fixed_block = None;
     space.definite_block = false;
