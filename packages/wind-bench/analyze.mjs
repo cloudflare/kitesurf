@@ -27,7 +27,8 @@ const MIB = 1048576;
 const L1I_THRESHOLDS = [50, 80, 90, 95];
 const L1I_KB = 32;
 const L1I_SCALE = 3;
-const SLOW_PATH = /(_slow|_cold|_miss|::cold_ops|::property_cold|::ic_cold|::dispatch_cold|::call_cold|host_)/;
+const SLOW_PATH =
+  /(_slow|_cold|_miss|::cold_ops|::property_cold|::ic_cold|::dispatch_cold|::call_cold|host_)/;
 const UNROLLED_SKIP = /run_u32|drop_glue|install_all/;
 const TINY_SKIP = /panic|error|throw/i;
 const PAD_WASTE = 15;
@@ -38,7 +39,10 @@ const pad = (value, width) => String(value).padStart(width);
 function family(name) {
   let out = name;
   while (out.includes("<")) out = out.replace(/<[^<>]*>/g, "");
-  return out.replace(/\{\{closure\}\}/g, "").replace(/::+/g, "::").replace(/::+$/, "");
+  return out
+    .replace(/\{\{closure\}\}/g, "")
+    .replace(/::+/g, "::")
+    .replace(/::+$/, "");
 }
 
 // Mirrors profile.mjs AREAS so code size and CPU join by part, then splits its "other".
@@ -122,7 +126,10 @@ function isRecursiveFrame(fn) {
 
 function stackFrames(functions) {
   const wanted = (fn) => fn.stackBytes >= STACK_MIN || isRecursiveFrame(fn);
-  return functions.filter(wanted).sort((a, b) => b.stackBytes - a.stackBytes).slice(0, 15);
+  return functions
+    .filter(wanted)
+    .sort((a, b) => b.stackBytes - a.stackBytes)
+    .slice(0, 15);
 }
 
 function stackFlags(fn) {
@@ -198,30 +205,56 @@ function signalTags(fn) {
 
 function cpuMap(profileResults) {
   const cpu = profileResults?.filter((r) => r.cpu) ?? [];
-  return cpu.length ? new Map(average(cpu.map((r) => r.cpu), "self")) : null;
+  return cpu.length
+    ? new Map(
+        average(
+          cpu.map((r) => r.cpu),
+          "self",
+        ),
+      )
+    : null;
 }
 
 function l1iWorkingSet(functions, cpu) {
   const byName = new Map(functions.map((fn) => [fn.name, fn]));
   const out = [];
-  let pct = 0, bytes = 0, count = 0, next = 0;
+  let pct = 0,
+    bytes = 0,
+    count = 0,
+    next = 0;
   for (const [name, share] of [...cpu].sort((a, b) => b[1] - a[1])) {
     pct += share;
     bytes += byName.get(name)?.bodyBytes ?? 0;
     count++;
-    while (next < L1I_THRESHOLDS.length && pct >= L1I_THRESHOLDS[next]) out.push({ target: L1I_THRESHOLDS[next++], funcs: count, wasmKb: bytes / 1024, x86Kb: (bytes * L1I_SCALE) / 1024 });
+    while (next < L1I_THRESHOLDS.length && pct >= L1I_THRESHOLDS[next])
+      out.push({
+        target: L1I_THRESHOLDS[next++],
+        funcs: count,
+        wasmKb: bytes / 1024,
+        x86Kb: (bytes * L1I_SCALE) / 1024,
+      });
   }
   return out;
 }
 
 function tablePinned(functions) {
   const wanted = (fn) => fn.pinned && fn.inTable;
-  return functions.filter(wanted).sort((a, b) => b.bodyBytes - a.bodyBytes).slice(0, 10);
+  return functions
+    .filter(wanted)
+    .sort((a, b) => b.bodyBytes - a.bodyBytes)
+    .slice(0, 10);
 }
 
 function unrolledCold(functions, cpu) {
-  const wanted = (fn) => fn.bodyBytes >= 4096 && fn.insns >= 1500 && !UNROLLED_SKIP.test(fn.name) && (!cpu || (cpu.get(fn.name) ?? 0) < 0.05);
-  return functions.filter(wanted).sort((a, b) => b.bodyBytes - a.bodyBytes).slice(0, 10);
+  const wanted = (fn) =>
+    fn.bodyBytes >= 4096 &&
+    fn.insns >= 1500 &&
+    !UNROLLED_SKIP.test(fn.name) &&
+    (!cpu || (cpu.get(fn.name) ?? 0) < 0.05);
+  return functions
+    .filter(wanted)
+    .sort((a, b) => b.bodyBytes - a.bodyBytes)
+    .slice(0, 10);
 }
 
 function slowPathTax(cpu) {
@@ -237,8 +270,15 @@ function underInlinedHot(functions, cpu) {
   for (const [name, callerPct] of [...cpu].sort((a, b) => b[1] - a[1]).slice(0, 15)) {
     for (const index of byName.get(name)?.calls ?? []) {
       const callee = byIndex.get(index);
-      if (!callee || callee.insns <= 0 || callee.insns > 25 || TINY_SKIP.test(callee.name)) continue;
-      if ((found.get(callee.name)?.callerCpu ?? -1) < callerPct) found.set(callee.name, { callerCpu: callerPct, insns: callee.insns, fanIn: callee.fanIn, name: callee.name });
+      if (!callee || callee.insns <= 0 || callee.insns > 25 || TINY_SKIP.test(callee.name))
+        continue;
+      if ((found.get(callee.name)?.callerCpu ?? -1) < callerPct)
+        found.set(callee.name, {
+          callerCpu: callerPct,
+          insns: callee.insns,
+          fanIn: callee.fanIn,
+          name: callee.name,
+        });
     }
   }
   return [...found.values()].sort((a, b) => b.callerCpu - a.callerCpu).slice(0, 10);
@@ -267,24 +307,31 @@ function auditFlags(memory) {
   const classes = exact.sizeClasses ?? [];
   const smallCount = classes.slice(0, SMALL_CLASSES).reduce((sum, entry) => sum + entry.count, 0);
   const smallShare = exact.allocCount ? smallCount / exact.allocCount : 0;
-  if (smallCount >= SMALL_STORM_MIN && smallShare >= SMALL_STORM_SHARE) flags.push("SMALL_ALLOC_STORM");
+  if (smallCount >= SMALL_STORM_MIN && smallShare >= SMALL_STORM_SHARE)
+    flags.push("SMALL_ALLOC_STORM");
   const jumboBytes = classes[JUMBO_CLASS]?.bytes ?? 0;
-  if (exact.peakBytes > 0 && jumboBytes / exact.peakBytes >= JUMBO_CHURN_SHARE) flags.push("JUMBO_ALLOC_CHURN");
+  if (exact.peakBytes > 0 && jumboBytes / exact.peakBytes >= JUMBO_CHURN_SHARE)
+    flags.push("JUMBO_ALLOC_CHURN");
   const copiedShare = exact.allocBytes ? exact.reallocCopiedBytes / exact.allocBytes : 0;
-  if (copiedShare >= REALLOC_STORM_SHARE || exact.reallocMovedCount >= REALLOC_MOVED_MIN) flags.push("REALLOC_STORM");
-  if (exact.reallocShrinkMovedCount > 0 && exact.reallocShrinkCopiedBytes >= SHRINK_COPY_MIN) flags.push("SHRINK_DOUBLE_BUFFER");
+  if (copiedShare >= REALLOC_STORM_SHARE || exact.reallocMovedCount >= REALLOC_MOVED_MIN)
+    flags.push("REALLOC_STORM");
+  if (exact.reallocShrinkMovedCount > 0 && exact.reallocShrinkCopiedBytes >= SHRINK_COPY_MIN)
+    flags.push("SHRINK_DOUBLE_BUFFER");
   const zeroedShare = exact.allocBytes ? exact.zeroedAllocBytes / exact.allocBytes : 0;
   if (zeroedShare >= ZEROED_OVERHEAD_SHARE) flags.push("ZEROED_OVERHEAD");
   const headerTax = exact.peakLiveCount * 8;
-  if (exact.peakBytes > 0 && headerTax / exact.peakBytes >= HEADER_TAX_SHARE) flags.push("HEADER_TAX");
+  if (exact.peakBytes > 0 && headerTax / exact.peakBytes >= HEADER_TAX_SHARE)
+    flags.push("HEADER_TAX");
   const buckets = memory?.lifetimeBuckets ?? [];
   const freedCount = buckets.slice(0, 4).reduce((sum, entry) => sum + entry.count, 0);
   const ephemeralShare = freedCount ? (buckets[0]?.count ?? 0) / freedCount : 0;
   if (freedCount > 0 && ephemeralShare >= EPHEMERAL_CHURN_SHARE) flags.push("EPHEMERAL_CHURN");
   const reuseShare = exact.allocCount ? exact.immediateReuseCount / exact.allocCount : 0;
   if (reuseShare >= SCRATCH_THRASH_SHARE) flags.push("SCRATCH_THRASH");
-  if (exact.peakBytes > 0 && exact.endLiveBytes / exact.peakBytes >= MONOTONE_LEAK_SHARE) flags.push("MONOTONE_LEAK");
-  if (exact.peakBytes / Math.max(exact.endLiveBytes, 1) >= PEAK_SPIKE_RATIO) flags.push("UNRETURNED_PEAK_SPIKE");
+  if (exact.peakBytes > 0 && exact.endLiveBytes / exact.peakBytes >= MONOTONE_LEAK_SHARE)
+    flags.push("MONOTONE_LEAK");
+  if (exact.peakBytes / Math.max(exact.endLiveBytes, 1) >= PEAK_SPIKE_RATIO)
+    flags.push("UNRETURNED_PEAK_SPIKE");
   return flags;
 }
 
@@ -337,17 +384,12 @@ function memoryAudit(profileResults) {
       const copiedMiB = exact.reallocCopiedBytes / MIB;
       const flags = auditFlags(result.memory);
       out.push(
-        "  " + result.name.slice(0, 28).padEnd(28) +
-          " " + pad(exact.allocCount, 8) +
-          " " + pad(avgAlloc.toFixed(1), 6) +
-          " " + pad((exact.peakBytes / MIB).toFixed(2), 9) +
-          " " + pad(wasmMiB.toFixed(1), 7) +
-          " " + pad(headroomMiB.toFixed(2), 8) +
-          " " + pad((exact.endLiveBytes / MIB).toFixed(2), 7) +
-          " " + pad(exact.reallocCount, 8) +
-          " " + pad(movedPct.toFixed(1), 6) +
-          " " + pad(copiedMiB.toFixed(2), 9) +
-          " " + (flags.join(",") || "-"),
+        `  ${result.name.slice(0, 28).padEnd(28)} ${pad(exact.allocCount, 8)}` +
+          ` ${pad(avgAlloc.toFixed(1), 6)} ${pad((exact.peakBytes / MIB).toFixed(2), 9)}` +
+          ` ${pad(wasmMiB.toFixed(1), 7)} ${pad(headroomMiB.toFixed(2), 8)}` +
+          ` ${pad((exact.endLiveBytes / MIB).toFixed(2), 7)} ${pad(exact.reallocCount, 8)}` +
+          ` ${pad(movedPct.toFixed(1), 6)} ${pad(copiedMiB.toFixed(2), 9)}` +
+          ` ${flags.join(",") || "-"}`,
       );
     }
     out.push("", "  Allocator Detail");
@@ -357,29 +399,24 @@ function memoryAudit(profileResults) {
       const peakShare = exact.allocCount
         ? ((100 * exact.peakAtAllocSeq) / exact.allocCount).toFixed(1)
         : "0.0";
-      out.push("  " + result.name.slice(0, 40) + ":");
+      out.push(`  ${result.name.slice(0, 40)}:`);
       out.push(
-        "    frees=" + exact.freeCount +
-          " (" + (exact.freeBytes / MIB).toFixed(2) + " MiB)" +
-          " live objects peak=" + exact.peakLiveCount +
-          " end=" + exact.endLiveCount +
-          " header tax=" + headerMiB.toFixed(2) + " MiB",
+        `    frees=${exact.freeCount} (${(exact.freeBytes / MIB).toFixed(2)} MiB)` +
+          ` live objects peak=${exact.peakLiveCount} end=${exact.endLiveCount}` +
+          ` header tax=${headerMiB.toFixed(2)} MiB`,
       );
       out.push(
-        "    shrink=" + exact.reallocShrinkCount +
-          " shrinkMoved=" + exact.reallocShrinkMovedCount +
-          " shrinkCopied=" + (exact.reallocShrinkCopiedBytes / MIB).toFixed(2) + " MiB" +
-          " zeroed=" + exact.zeroedAllocCount +
-          " (" + (exact.zeroedAllocBytes / MIB).toFixed(2) + " MiB)" +
-          " overAligned=" + exact.overAlignedCount +
-          " (" + (exact.overAlignedBytes / MIB).toFixed(2) + " MiB)",
+        `    shrink=${exact.reallocShrinkCount} shrinkMoved=${exact.reallocShrinkMovedCount}` +
+          ` shrinkCopied=${(exact.reallocShrinkCopiedBytes / MIB).toFixed(2)} MiB` +
+          ` zeroed=${exact.zeroedAllocCount} (${(exact.zeroedAllocBytes / MIB).toFixed(2)} MiB)` +
+          ` overAligned=${exact.overAlignedCount}` +
+          ` (${(exact.overAlignedBytes / MIB).toFixed(2)} MiB)`,
       );
       out.push(
-        "    immediateReuse=" + exact.immediateReuseCount +
-          " (" + (exact.immediateReuseBytes / MIB).toFixed(2) + " MiB)" +
-          " peakAtSeq=" + exact.peakAtAllocSeq +
-          " (" + peakShare + "% of allocs, " + peakPhase(exact) + ")" +
-          " peakAtAllocBytes=" + exact.peakAtAllocBytes,
+        `    immediateReuse=${exact.immediateReuseCount}` +
+          ` (${(exact.immediateReuseBytes / MIB).toFixed(2)} MiB)` +
+          ` peakAtSeq=${exact.peakAtAllocSeq} (${peakShare}% of allocs, ${peakPhase(exact)})` +
+          ` peakAtAllocBytes=${exact.peakAtAllocBytes}`,
       );
     }
     const classLabels = exactResults[0].memory.exact.sizeClasses.map((entry) => entry.label);
@@ -393,14 +430,17 @@ function memoryAudit(profileResults) {
     }
     const totalCount = classCounts.reduce((sum, value) => sum + value, 0) || 1;
     const totalBytes = classBytes.reduce((sum, value) => sum + value, 0) || 1;
-    out.push("", "  Size-Class Histogram (exact)", "    Bucket        Count  %Count     MiB  %Bytes");
+    out.push(
+      "",
+      "  Size-Class Histogram (exact)",
+      "    Bucket        Count  %Count     MiB  %Bytes",
+    );
     classLabels.forEach((label, i) => {
       out.push(
-        "  " + label.padEnd(10) +
-          " " + pad(classCounts[i], 12) +
-          " " + pad(((100 * classCounts[i]) / totalCount).toFixed(2), 7) + "%" +
-          " " + pad((classBytes[i] / MIB).toFixed(2), 7) +
-          " " + pad(((100 * classBytes[i]) / totalBytes).toFixed(2), 7) + "%",
+        `  ${label.padEnd(10)} ${pad(classCounts[i], 12)}` +
+          ` ${pad(((100 * classCounts[i]) / totalCount).toFixed(2), 7)}%` +
+          ` ${pad((classBytes[i] / MIB).toFixed(2), 7)}` +
+          ` ${pad(((100 * classBytes[i]) / totalBytes).toFixed(2), 7)}%`,
       );
     });
     const bucketSource = results.find((r) => r.memory.lifetimeBuckets?.length);
@@ -417,14 +457,17 @@ function memoryAudit(profileResults) {
       }
       const lifetimeTotal = counts.reduce((sum, value) => sum + value, 0) || 1;
       const lifetimeBytes = bytes.reduce((sum, value) => sum + value, 0) || 1;
-      out.push("", "  Lifetime Buckets (sampled allocSeq age)", "    Bucket            Count  %Count     MiB  %Bytes");
+      out.push(
+        "",
+        "  Lifetime Buckets (sampled allocSeq age)",
+        "    Bucket            Count  %Count     MiB  %Bytes",
+      );
       labels.forEach((label, i) => {
         out.push(
-          "  " + label.padEnd(16) +
-            " " + pad(counts[i], 12) +
-            " " + pad(((100 * counts[i]) / lifetimeTotal).toFixed(2), 7) + "%" +
-            " " + pad((bytes[i] / MIB).toFixed(2), 7) +
-            " " + pad(((100 * bytes[i]) / lifetimeBytes).toFixed(2), 7) + "%",
+          `  ${label.padEnd(16)} ${pad(counts[i], 12)}` +
+            ` ${pad(((100 * counts[i]) / lifetimeTotal).toFixed(2), 7)}%` +
+            ` ${pad((bytes[i] / MIB).toFixed(2), 7)}` +
+            ` ${pad(((100 * bytes[i]) / lifetimeBytes).toFixed(2), 7)}%`,
         );
       });
     }
@@ -439,14 +482,16 @@ function memoryAudit(profileResults) {
       }
     }
     const smallRows = [...small].sort((a, b) => b[1].count - a[1].count).slice(0, 15);
-    out.push("", "  Small-Alloc Sites (avg <= 64 B, sorted by count)", "       Count   AvgB     MiB Function");
+    out.push(
+      "",
+      "  Small-Alloc Sites (avg <= 64 B, sorted by count)",
+      "       Count   AvgB     MiB Function",
+    );
     for (const [name, entry] of smallRows) {
       const avg = entry.count ? entry.bytes / entry.count : 0;
       out.push(
-        "  " + pad(entry.count, 11) +
-          " " + pad(avg.toFixed(1), 6) +
-          " " + pad((entry.bytes / MIB).toFixed(2), 7) +
-          " " + name.slice(0, 120),
+        `  ${pad(entry.count, 11)} ${pad(avg.toFixed(1), 6)}` +
+          ` ${pad((entry.bytes / MIB).toFixed(2), 7)} ${name.slice(0, 120)}`,
       );
     }
     if (!smallRows.length) out.push("  (none)");
@@ -458,9 +503,8 @@ function memoryAudit(profileResults) {
     out.push("", title, "     MiB      % Function");
     for (const row of rows) {
       out.push(
-        "  " + pad((row.bytes / MIB).toFixed(2), 6) +
-          " " + pad(row.pct.toFixed(2), 6) +
-          " " + row.name.slice(0, 120),
+        `  ${pad((row.bytes / MIB).toFixed(2), 6)} ${pad(row.pct.toFixed(2), 6)}` +
+          ` ${row.name.slice(0, 120)}`,
       );
     }
     if (!rows.length) out.push("  (none)");
@@ -481,10 +525,21 @@ function metricsFor(cur, profileResults) {
     .reduce((sum, [, entry]) => sum + entry.bytes, 0);
   const pick = (keys) => (fn) => Object.fromEntries(keys.map((key) => [key, fn[key]]));
   const branchiness = { maxBrTable: 0, maxBranchChain: 0, maxBranchDensity: 0 };
-  const loopSignals = { unalignedMemInLoop: 0, globalOpsInLoop: 0, largeValueCopies: 0, maxCopyBytes: 0 };
+  const loopSignals = {
+    unalignedMemInLoop: 0,
+    globalOpsInLoop: 0,
+    largeValueCopies: 0,
+    maxCopyBytes: 0,
+  };
   const extra = [
-    "maxBrTable", "maxBranchChain", "branchDensity", "unalignedMemInLoop",
-    "globalOpsInLoop", "largeValueCopies", "maxCopyBytes", "inTable",
+    "maxBrTable",
+    "maxBranchChain",
+    "branchDensity",
+    "unalignedMemInLoop",
+    "globalOpsInLoop",
+    "largeValueCopies",
+    "maxCopyBytes",
+    "inTable",
   ];
   const signals = [];
   for (const fn of cur.functions) {
@@ -516,27 +571,38 @@ function metricsFor(cur, profileResults) {
     l1i: cpu ? l1iWorkingSet(cur.functions, cpu) : null,
     slowPathTax: cpu ? slowPathTax(cpu) : null,
     underInlinedHot: cpu ? underInlinedHot(cur.functions, cpu) : null,
-    gcYield: profiles ? profiles.map((r) => {
-      const allocMiB = r.memory.total.total / MIB;
-      return { name: r.name, gcs: r.collections, allocMiB, mibPerGc: r.collections ? allocMiB / r.collections : 0 };
-    }) : null,
-    memory: profiles ? profiles.map((r) => ({
-      name: r.name,
-      peakBytes: r.memory.peakBytes,
-      memoryBytes: r.memory.memoryBytes,
-      exact: r.memory.exact ?? null,
-      endLive: r.memory.endLive ?? null,
-      reallocs: r.memory.reallocs ?? null,
-      shrinkMoves: r.memory.shrinkMoves ?? null,
-      smallSites: r.memory.smallSites ?? null,
-      lifetimeBuckets: r.memory.lifetimeBuckets ?? null,
-      flags: auditFlags(r.memory),
-    })) : null,
+    gcYield: profiles
+      ? profiles.map((r) => {
+          const allocMiB = r.memory.total.total / MIB;
+          return {
+            name: r.name,
+            gcs: r.collections,
+            allocMiB,
+            mibPerGc: r.collections ? allocMiB / r.collections : 0,
+          };
+        })
+      : null,
+    memory: profiles
+      ? profiles.map((r) => ({
+          name: r.name,
+          peakBytes: r.memory.peakBytes,
+          memoryBytes: r.memory.memoryBytes,
+          exact: r.memory.exact ?? null,
+          endLive: r.memory.endLive ?? null,
+          reallocs: r.memory.reallocs ?? null,
+          shrinkMoves: r.memory.shrinkMoves ?? null,
+          smallSites: r.memory.smallSites ?? null,
+          lifetimeBuckets: r.memory.lifetimeBuckets ?? null,
+          flags: auditFlags(r.memory),
+        }))
+      : null,
     signals,
     monomorph: { duplicateBytes, closureDupes: closureDupes(cur.functions) },
   };
 }
 
+/** Formats the static and dynamic Wasm bottleneck report as plain text.
+ * @param {object} options @returns {string} */
 export function formatAnalysis({ current, baseline, profileResults }) {
   const cur = current.functions ? current : analyzeWasm(current);
   const base = baseline ? (baseline.functions ? baseline : analyzeWasm(baseline)) : null;
@@ -556,7 +622,9 @@ export function formatAnalysis({ current, baseline, profileResults }) {
   }
   const rodata = cur.data;
   out.push("", "Data section .rodata audit");
-  out.push(`  Active bytes: ${rodata.total}, zero-run padding: ${rodata.zeroRun}, printable ASCII: ${rodata.printable}`);
+  out.push(
+    `  Active bytes: ${rodata.total}, zero-run padding: ${rodata.zeroRun}, printable ASCII: ${rodata.printable}`,
+  );
   out.push(`  Embedded source paths: ${rodata.paths} matches, ${rodata.pathBytes} bytes`);
   out.push("  Largest printable runs (>= 64 bytes)");
   out.push("       Bytes  Offset Preview");
@@ -585,9 +653,13 @@ export function formatAnalysis({ current, baseline, profileResults }) {
   };
   const cpuText = (fn) => (cpu.has(fn.name) ? cpu.get(fn.name).toFixed(2) + "%" : "-");
   out.push("", hot ? "Hot-function microarchitecture scorecard" : "Largest-function scorecard");
-  out.push("   CPU%    Bytes    Insns Locals  StackB SpillOps IndCall Panics Dealloc Issues                         Function");
+  out.push(
+    "   CPU%    Bytes    Insns Locals  StackB SpillOps IndCall Panics Dealloc Issues                         Function",
+  );
   for (const fn of top) {
-    out.push(`${pad(cpuText(fn), 7)} ${pad(fn.bodyBytes, 8)} ${pad(fn.insns, 8)} ${pad(fn.locals, 6)} ${pad(fn.stackBytes, 7)} ${pad(fn.spMemOps, 8)} ${pad(fn.callIndirect, 7)} ${pad(fn.panics, 6)} ${pad(fn.deallocs, 7)} ${issues(fn).padEnd(30)} ${fn.name.slice(0, 120)}`);
+    out.push(
+      `${pad(cpuText(fn), 7)} ${pad(fn.bodyBytes, 8)} ${pad(fn.insns, 8)} ${pad(fn.locals, 6)} ${pad(fn.stackBytes, 7)} ${pad(fn.spMemOps, 8)} ${pad(fn.callIndirect, 7)} ${pad(fn.panics, 6)} ${pad(fn.deallocs, 7)} ${issues(fn).padEnd(30)} ${fn.name.slice(0, 120)}`,
+    );
   }
   const pressure = (fn) => {
     if (hot) return (cpu.get(fn.name) ?? 0) * (fn.locals + fn.spMemOps);
@@ -599,21 +671,27 @@ export function formatAnalysis({ current, baseline, profileResults }) {
   out.push("", "Top register-pressure and spilling suspects");
   out.push("    Score    CPU% Locals SpillOps  StackB Function");
   for (const fn of suspects) {
-    out.push(`  ${pad(pressure(fn).toFixed(1), 7)} ${pad(cpuText(fn), 7)} ${pad(fn.locals, 6)} ${pad(fn.spMemOps, 8)} ${pad(fn.stackBytes, 7)} ${fn.name.slice(0, 120)}`);
+    out.push(
+      `  ${pad(pressure(fn).toFixed(1), 7)} ${pad(cpuText(fn), 7)} ${pad(fn.locals, 6)} ${pad(fn.spMemOps, 8)} ${pad(fn.stackBytes, 7)} ${fn.name.slice(0, 120)}`,
+    );
   }
   if (!suspects.length) out.push("  (none)");
   const cascades = unwindCascades(cur.functions);
   out.push("", "Quadratic unwind / try_table bloat");
   out.push("  TryTables    Bytes    Insns Function");
   for (const fn of cascades) {
-    out.push(`  ${pad(fn.tryTables, 8)} ${pad(fn.bodyBytes, 8)} ${pad(fn.insns, 8)} ${fn.name.slice(0, 120)}`);
+    out.push(
+      `  ${pad(fn.tryTables, 8)} ${pad(fn.bodyBytes, 8)} ${pad(fn.insns, 8)} ${fn.name.slice(0, 120)}`,
+    );
   }
   if (!cascades.length) out.push("  (none)");
   const frames = stackFrames(cur.functions);
   out.push("", "Largest shadow-stack frames (all functions, >= 512 B)");
   out.push("  StackB SpillOps    Bytes " + "Flags".padEnd(24) + " Function");
   for (const fn of frames) {
-    out.push(`  ${pad(fn.stackBytes, 6)} ${pad(fn.spMemOps, 8)} ${pad(fn.bodyBytes, 8)} ${stackFlags(fn).padEnd(24)} ${fn.name.slice(0, 120)}`);
+    out.push(
+      `  ${pad(fn.stackBytes, 6)} ${pad(fn.spMemOps, 8)} ${pad(fn.bodyBytes, 8)} ${stackFlags(fn).padEnd(24)} ${fn.name.slice(0, 120)}`,
+    );
   }
   if (!frames.length) out.push("  (none)");
   const byIndex = new Map(cur.functions.map((fn) => [fn.index, fn]));
@@ -630,17 +708,32 @@ export function formatAnalysis({ current, baseline, profileResults }) {
   out.push("", "One-caller inline-cliff suspects");
   out.push("   Insns    Bytes FanIn Flag         Function");
   for (const fn of cliffList) {
-    out.push(`  ${pad(fn.insns, 6)} ${pad(fn.bodyBytes, 8)} ${pad(fn.fanIn, 5)} INLINE_CLIFF ${fn.name.slice(0, 120)}`);
+    out.push(
+      `  ${pad(fn.insns, 6)} ${pad(fn.bodyBytes, 8)} ${pad(fn.fanIn, 5)} INLINE_CLIFF ${fn.name.slice(0, 120)}`,
+    );
   }
   if (!cliffList.length) out.push("  (none)");
-  out.push(`  Non-exported fanIn 0 (table/call_indirect-pinned): ${pinned.length} functions, ${pinnedBytes} bytes`);
+  out.push(
+    `  Non-exported fanIn 0 (table/call_indirect-pinned): ${pinned.length} functions, ${pinnedBytes} bytes`,
+  );
   const pinnedTable = tablePinned(cur.functions);
-  out.push("", "Largest table-pinned functions (hidden vtable/closure bloat)", "     Bytes Function");
+  out.push(
+    "",
+    "Largest table-pinned functions (hidden vtable/closure bloat)",
+    "     Bytes Function",
+  );
   for (const fn of pinnedTable) out.push(`  ${pad(fn.bodyBytes, 8)} ${fn.name.slice(0, 120)}`);
   if (!pinnedTable.length) out.push("  (none)");
   const unrolled = unrolledCold(cur.functions, hot ? cpu : null);
-  out.push("", "UNROLLED_COLD candidates (size-opt targets)", "     Bytes    Insns    CPU% Function");
-  for (const fn of unrolled) out.push(`  ${pad(fn.bodyBytes, 8)} ${pad(fn.insns, 8)} ${pad(hot ? cpuText(fn) : "-", 7)} ${fn.name.slice(0, 120)}`);
+  out.push(
+    "",
+    "UNROLLED_COLD candidates (size-opt targets)",
+    "     Bytes    Insns    CPU% Function",
+  );
+  for (const fn of unrolled)
+    out.push(
+      `  ${pad(fn.bodyBytes, 8)} ${pad(fn.insns, 8)} ${pad(hot ? cpuText(fn) : "-", 7)} ${fn.name.slice(0, 120)}`,
+    );
   if (!unrolled.length) out.push("  (none)");
   const families = familyTotals(cur.functions);
   const bloat = [...families].sort((a, b) => b[1].bytes - a[1].bytes).slice(0, 15);
@@ -664,21 +757,27 @@ export function formatAnalysis({ current, baseline, profileResults }) {
     const pct = entry.cpuPct === null ? "-" : entry.cpuPct.toFixed(2) + "%";
     const perPct = entry.cpuPct ? (entry.kb / entry.cpuPct).toFixed(1) : "-";
     const share = ((entry.bytes / codeTotal) * 100).toFixed(1) + "%";
-    out.push(`  ${entry.part.padEnd(20)} ${pad(entry.kb.toFixed(1), 7)} ${pad(share, 6)} ${pad(entry.funcs, 5)} ${pad(pct, 7)} ${pad(perPct, 9)} ${recommendation(entry.kb, entry.cpuPct)}`);
+    out.push(
+      `  ${entry.part.padEnd(20)} ${pad(entry.kb.toFixed(1), 7)} ${pad(share, 6)} ${pad(entry.funcs, 5)} ${pad(pct, 7)} ${pad(perPct, 9)} ${recommendation(entry.kb, entry.cpuPct)}`,
+    );
   }
   if (hot) {
     out.push("", "Hot L1i working-set footprint (32 KB EPYC L1i)");
     out.push("  CPU%  Funcs  Wasm KB Est x86_64 KB vs 32 KB");
     for (const row of l1iWorkingSet(cur.functions, cpu)) {
       const x86 = row.x86Kb;
-      out.push(`  ${pad(row.target + "%", 5)} ${pad(row.funcs, 5)} ${pad(row.wasmKb.toFixed(1), 8)} ${pad(x86.toFixed(1), 13)} ${pad((x86 / L1I_KB).toFixed(1) + "x", 8)}`);
+      out.push(
+        `  ${pad(row.target + "%", 5)} ${pad(row.funcs, 5)} ${pad(row.wasmKb.toFixed(1), 8)} ${pad(x86.toFixed(1), 13)} ${pad((x86 / L1I_KB).toFixed(1) + "x", 8)}`,
+      );
     }
     const allocTax = [...cpu]
       .filter(([name]) => ALLOC_CPU.test(name))
       .reduce((sum, [, pct]) => sum + pct, 0);
     out.push("", "Memory and allocation bottlenecks");
     out.push("  Allocator CPU tax: " + allocTax.toFixed(2) + "%");
-    out.push("                        Workload Peak MiB Alloc MiB Churn Wasm MiB Headroom GCs MiB/GC Flags");
+    out.push(
+      "                        Workload Peak MiB Alloc MiB Churn Wasm MiB Headroom GCs MiB/GC Flags",
+    );
     for (const result of profileResults) {
       const { peakBytes, memoryBytes, total } = result.memory;
       const allocMiB = total.total / MIB;
@@ -690,10 +789,20 @@ export function formatAnalysis({ current, baseline, profileResults }) {
       if (headroom >= 1.5) flags.push("HIGH_HEADROOM");
       if (result.collections >= 50) flags.push("HIGH_GC");
       if (result.collections >= 50 && gcYield < 2.5) flags.push("LOW_GC_YIELD");
-      out.push(`  ${result.name.slice(0, 30).padEnd(30)} ${pad((peakBytes / MIB).toFixed(1), 8)} ${pad(allocMiB.toFixed(1), 9)} ${pad(churn.toFixed(2), 5)} ${pad((memoryBytes / MIB).toFixed(1), 8)} ${pad(headroom.toFixed(2), 8)} ${pad(result.collections, 3)} ${pad(gcYield.toFixed(2), 6)} ${flags.join(",") || "-"}`);
+      out.push(
+        `  ${result.name.slice(0, 30).padEnd(30)} ${pad((peakBytes / MIB).toFixed(1), 8)} ${pad(allocMiB.toFixed(1), 9)} ${pad(churn.toFixed(2), 5)} ${pad((memoryBytes / MIB).toFixed(1), 8)} ${pad(headroom.toFixed(2), 8)} ${pad(result.collections, 3)} ${pad(gcYield.toFixed(2), 6)} ${flags.join(",") || "-"}`,
+      );
     }
-    const allocated = average(profileResults.map((r) => r.memory.total), "owner");
-    const live = new Map(average(profileResults.map((r) => r.memory.peak), "owner"));
+    const allocated = average(
+      profileResults.map((r) => r.memory.total),
+      "owner",
+    );
+    const live = new Map(
+      average(
+        profileResults.map((r) => r.memory.peak),
+        "owner",
+      ),
+    );
     const transient = [];
     for (const [name, allocPct] of allocated) {
       const livePct = live.get(name) ?? 0;
@@ -704,17 +813,28 @@ export function formatAnalysis({ current, baseline, profileResults }) {
     out.push("", "Top transient allocators");
     out.push(" Alloc%  Live% Transient% Function");
     for (const entry of transient) {
-      out.push(`${pad(entry.allocPct.toFixed(2), 7)} ${pad(entry.livePct.toFixed(2), 6)} ${pad(entry.diff.toFixed(2), 10)} ${entry.name.slice(0, 120)}`);
+      out.push(
+        `${pad(entry.allocPct.toFixed(2), 7)} ${pad(entry.livePct.toFixed(2), 6)} ${pad(entry.diff.toFixed(2), 10)} ${entry.name.slice(0, 120)}`,
+      );
     }
     if (!transient.length) out.push("  (none)");
     out.push(...memoryAudit(profileResults));
     const slow = slowPathTax(cpu);
-    out.push("", "Slow-path CPU tax", "  Total slow-path CPU: " + slow.total.toFixed(2) + "%", "    CPU% Function");
-    for (const [name, pct] of slow.leaks) out.push(`  ${pad(pct.toFixed(2) + "%", 6)} ${name.slice(0, 120)}`);
+    out.push(
+      "",
+      "Slow-path CPU tax",
+      "  Total slow-path CPU: " + slow.total.toFixed(2) + "%",
+      "    CPU% Function",
+    );
+    for (const [name, pct] of slow.leaks)
+      out.push(`  ${pad(pct.toFixed(2) + "%", 6)} ${name.slice(0, 120)}`);
     if (!slow.leaks.length) out.push("  (none)");
     const tiny = underInlinedHot(cur.functions, cpu);
     out.push("", "Under-inlined hot callees (<= 25 insns)", "  Caller%  Insns FanIn Function");
-    for (const entry of tiny) out.push(`  ${pad(entry.callerCpu.toFixed(2) + "%", 7)} ${pad(entry.insns, 6)} ${pad(entry.fanIn, 5)} ${entry.name.slice(0, 120)}`);
+    for (const entry of tiny)
+      out.push(
+        `  ${pad(entry.callerCpu.toFixed(2) + "%", 7)} ${pad(entry.insns, 6)} ${pad(entry.fanIn, 5)} ${entry.name.slice(0, 120)}`,
+      );
     if (!tiny.length) out.push("  (none)");
   }
   if (base) {
@@ -784,12 +904,25 @@ function extractX86Flag(argv) {
 
 function formatTypeSizes(text) {
   const types = parseTypeSizes(text);
-  const out = ["", "Largest Rust types (rustc -Zprint-type-sizes)", "     Bytes Align Padding Type"];
-  for (const t of [...types].sort((a, b) => b.bytes - a.bytes).slice(0, 20)) out.push(`  ${pad(t.bytes, 8)} ${pad(t.align, 5)} ${pad(t.padding, 7)} ${t.name.slice(0, 120)}`);
-  const padded = types.map((t) => ({ ...t, waste: t.bytes ? (t.padding * 100) / t.bytes : 0 }))
-    .filter((t) => t.waste > PAD_WASTE).sort((a, b) => b.padding - a.padding).slice(0, 20);
+  const out = [
+    "",
+    "Largest Rust types (rustc -Zprint-type-sizes)",
+    "     Bytes Align Padding Type",
+  ];
+  for (const t of [...types].sort((a, b) => b.bytes - a.bytes).slice(0, 20))
+    out.push(
+      `  ${pad(t.bytes, 8)} ${pad(t.align, 5)} ${pad(t.padding, 7)} ${t.name.slice(0, 120)}`,
+    );
+  const padded = types
+    .map((t) => ({ ...t, waste: t.bytes ? (t.padding * 100) / t.bytes : 0 }))
+    .filter((t) => t.waste > PAD_WASTE)
+    .sort((a, b) => b.padding - a.padding)
+    .slice(0, 20);
   out.push("", "Types with >15% padding waste", "  Waste% Padding     Bytes Type");
-  for (const t of padded) out.push(`  ${pad(t.waste.toFixed(1) + "%", 6)} ${pad(t.padding, 7)} ${pad(t.bytes, 8)} ${t.name.slice(0, 120)}`);
+  for (const t of padded)
+    out.push(
+      `  ${pad(t.waste.toFixed(1) + "%", 6)} ${pad(t.padding, 7)} ${pad(t.bytes, 8)} ${t.name.slice(0, 120)}`,
+    );
   if (!padded.length) out.push("  (none)");
   return out.join("\n");
 }
@@ -804,7 +937,10 @@ function formatX86Spills(wasmPath, profileResults, count) {
   out.push("    CPU% NativeB Spills Function");
   for (const [name, pct] of [...cpu].sort((a, b) => b[1] - a[1]).slice(0, count)) {
     const block = blocks.get(name);
-    if (block) out.push(`  ${pad(pct.toFixed(2) + "%", 6)} ${pad(block.size, 7)} ${pad(block.spills, 6)} ${name.slice(0, 120)}`);
+    if (block)
+      out.push(
+        `  ${pad(pct.toFixed(2) + "%", 6)} ${pad(block.size, 7)} ${pad(block.spills, 6)} ${name.slice(0, 120)}`,
+      );
   }
   return out.join("\n");
 }
@@ -829,7 +965,8 @@ function main() {
   const profileJson = values["profile-json"];
   const profileResults = profileJson ? JSON.parse(readFileSync(profileJson, "utf8")) : null;
   console.log(formatAnalysis({ current, baseline, profileResults }));
-  if (values["type-sizes"]) console.log(formatTypeSizes(readFileSync(values["type-sizes"], "utf8")));
+  if (values["type-sizes"])
+    console.log(formatTypeSizes(readFileSync(values["type-sizes"], "utf8")));
   if (x86.count > 0) console.log(formatX86Spills(path, profileResults, x86.count));
   if (values.json) {
     const analysis = analyzeWasm(current);

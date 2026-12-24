@@ -59,7 +59,8 @@ const clean = (name) =>
   name.replace(/^wind_bench\.wasm\./, "").replace(/\[[0-9a-f]+\]|::h[0-9a-f]{16}$/g, "");
 
 for (const op of [0x01, 0x05, 0x0a, 0x0f, 0x19, 0x1a, 0x1b, 0xd1, 0xd3, 0xd4]) OP_KIND[op] = 1;
-for (const op of [0x07, 0x08, 0x09, 0x14, 0x15, 0x25, 0x26, 0x3f, 0x40, 0xd2, 0xd5, 0xd6]) OP_KIND[op] = 2;
+for (const op of [0x07, 0x08, 0x09, 0x14, 0x15, 0x25, 0x26, 0x3f, 0x40, 0xd2, 0xd5, 0xd6])
+  OP_KIND[op] = 2;
 for (let op = 0x20; op <= 0x24; op++) OP_KIND[op] = 3;
 
 function u32(bytes, c) {
@@ -163,8 +164,7 @@ function skipExpr(bytes, c, refs) {
     else if (op === 0xd2) {
       value = u32(bytes, c);
       if (refs) refs.add(value);
-    }
-    else throw new Error("unsupported const expr opcode 0x" + op.toString(16));
+    } else throw new Error("unsupported const expr opcode 0x" + op.toString(16));
   }
 }
 
@@ -215,8 +215,13 @@ function parseElem(bytes, c, elem, end) {
 }
 
 const isPathChar = (code) =>
-  (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) ||
-  code === 95 || code === 47 || code === 46 || code === 45;
+  (code >= 48 && code <= 57) ||
+  (code >= 65 && code <= 90) ||
+  (code >= 97 && code <= 122) ||
+  code === 95 ||
+  code === 47 ||
+  code === 46 ||
+  code === 45;
 
 function countPaths(text, audit) {
   let at = 0;
@@ -229,7 +234,12 @@ function countPaths(text, audit) {
     let end = at + needle;
     let last = -1;
     while (end < text.length && isPathChar(text.charCodeAt(end))) {
-      if (text.charCodeAt(end) === 46 && text.charCodeAt(end + 1) === 114 && text.charCodeAt(end + 2) === 115) last = end + 3;
+      if (
+        text.charCodeAt(end) === 46 &&
+        text.charCodeAt(end + 1) === 114 &&
+        text.charCodeAt(end + 2) === 115
+      )
+        last = end + 3;
       end++;
     }
     if (last > at + needle + 3) {
@@ -282,10 +292,12 @@ function auditData(segments) {
       }
     }
     if (zeros >= ZERO_RUN) audit.zeroRun += zeros;
-    if (start >= 0 && bytes.length - start >= PATH_MIN) addRun(audit, bytes.subarray(start), offset + start, runs);
+    if (start >= 0 && bytes.length - start >= PATH_MIN)
+      addRun(audit, bytes.subarray(start), offset + start, runs);
   }
   const dupTop = [];
-  let count = 0, wastedBytes = 0;
+  let count = 0,
+    wastedBytes = 0;
   for (const [text, copies] of runs) {
     if (copies < 2) continue;
     const bytes = text.length;
@@ -309,6 +321,52 @@ function skipLocals(bytes, c) {
     c.at++;
   }
   return locals;
+}
+
+function skipTryTable(bytes, c, fn, blocks) {
+  fn.tryTables++;
+  skipLeb(bytes, c);
+  blocks.push(false);
+  for (let i = u32(bytes, c); i > 0; i--) {
+    const catchKind = bytes[c.at++];
+    if (catchKind <= 1) u32(bytes, c);
+    u32(bytes, c);
+  }
+}
+
+function decodePrefixed(op, bytes, c, fn, loopDepth, prevConst) {
+  if (op === 0xfc) {
+    const sub = u32(bytes, c);
+    if (sub === 10 || sub === 11) {
+      if (loopDepth > 0) fn.copyInLoop++;
+      if (sub === 10 && prevConst >= 32) {
+        fn.largeValueCopies++;
+        if (prevConst > fn.maxCopyBytes) fn.maxCopyBytes = prevConst;
+      }
+    }
+    if (sub === 8 || sub === 10 || sub === 12 || sub === 14) {
+      u32(bytes, c);
+      u32(bytes, c);
+    } else if (sub === 9 || sub === 11 || sub === 13 || (sub >= 15 && sub <= 17)) u32(bytes, c);
+    return;
+  }
+  if (op === 0xfd) {
+    const sub = u32(bytes, c);
+    fn.simdOps++;
+    if (sub <= 11 || (sub >= 84 && sub <= 93)) {
+      const align = memarg(bytes, c);
+      if (sub >= 84 && sub <= 91) c.at++;
+      fn.memOps++;
+      if (loopDepth > 0 && (sub === 0 || sub === 11) && align < 4) fn.unalignedMemInLoop++;
+    } else if (sub <= 13) c.at += 16;
+    else if (sub >= 21 && sub <= 34) c.at++;
+    return;
+  }
+  if (u32(bytes, c) === 3) c.at++;
+  else {
+    memarg(bytes, c);
+    fn.memOps++;
+  }
 }
 
 function decodeFunction(bytes, c, end, index) {
@@ -377,49 +435,15 @@ function decodeFunction(bytes, c, end, index) {
         const count = u32(bytes, c);
         c.at += count;
       } else if (op === 0x1f) {
-        fn.tryTables++;
-        skipLeb(bytes, c);
-        blocks.push(false);
-        for (let i = u32(bytes, c); i > 0; i--) {
-          const catchKind = bytes[c.at++];
-          if (catchKind <= 1) u32(bytes, c);
-          u32(bytes, c);
-        }
+        skipTryTable(bytes, c, fn, blocks);
       } else if (op === 0x41) {
         imm = s32(bytes, c);
       } else if (op === 0x42 || op === 0xd0) {
         skipLeb(bytes, c);
       } else if (op === 0x43 || op === 0x44) {
         c.at += op === 0x43 ? 4 : 8;
-      } else if (op === 0xfc) {
-        const sub = u32(bytes, c);
-        if (sub === 10 || sub === 11) {
-          if (loopDepth > 0) fn.copyInLoop++;
-          if (sub === 10 && prevConst >= 32) {
-            fn.largeValueCopies++;
-            if (prevConst > fn.maxCopyBytes) fn.maxCopyBytes = prevConst;
-          }
-        }
-        if (sub === 8 || sub === 10 || sub === 12 || sub === 14) {
-          u32(bytes, c);
-          u32(bytes, c);
-        } else if (sub === 9 || sub === 11 || sub === 13 || (sub >= 15 && sub <= 17)) u32(bytes, c);
-      } else if (op === 0xfd) {
-        const sub = u32(bytes, c);
-        fn.simdOps++;
-        if (sub <= 11 || (sub >= 84 && sub <= 93)) {
-          const align = memarg(bytes, c);
-          if (sub >= 84 && sub <= 91) c.at++;
-          fn.memOps++;
-          if (loopDepth > 0 && (sub === 0 || sub === 11) && align < 4) fn.unalignedMemInLoop++;
-        } else if (sub <= 13) c.at += 16;
-        else if (sub >= 21 && sub <= 34) c.at++;
-      } else if (op === 0xfe) {
-        if (u32(bytes, c) === 3) c.at++;
-        else {
-          memarg(bytes, c);
-          fn.memOps++;
-        }
+      } else if (op === 0xfc || op === 0xfd || op === 0xfe) {
+        decodePrefixed(op, bytes, c, fn, loopDepth, prevConst);
       } else {
         throw new Error("unknown opcode 0x" + op.toString(16) + " in function " + index);
       }
@@ -433,7 +457,14 @@ function decodeFunction(bytes, c, end, index) {
     if (op === 0x0d) {
       branchChain++;
       if (branchChain > fn.maxBranchChain) fn.maxBranchChain = branchChain;
-    } else if (op === 0x10 || op === 0x11 || op === 0x12 || op === 0x13 || op === 0x03 || op === 0x0e) {
+    } else if (
+      op === 0x10 ||
+      op === 0x11 ||
+      op === 0x12 ||
+      op === 0x13 ||
+      op === 0x03 ||
+      op === 0x0e
+    ) {
       branchChain = 0;
     }
     if (prologue.length < 5) {
@@ -455,6 +486,8 @@ function decodeFunction(bytes, c, end, index) {
   return fn;
 }
 
+/** Decodes a Wasm module and returns section, function, table, and data audits.
+ * @param {Uint8Array} wasm @returns {object} */
 export function analyzeWasm(wasm) {
   const magic = wasm.length >= 8 && wasm[0] === 0 && wasm[1] === 0x61 && wasm[2] === 0x73;
   if (!magic || wasm[3] !== 0x6d) throw new Error("not a Wasm module");
@@ -536,9 +569,17 @@ export function analyzeWasm(wasm) {
     tables: elem.tables,
     entries: elem.functions.size,
   };
-  return { totalBytes: wasm.length, sections, elem: elemSummary, functions, data: auditData(segments) };
+  return {
+    totalBytes: wasm.length,
+    sections,
+    elem: elemSummary,
+    functions,
+    data: auditData(segments),
+  };
 }
 
+/** Parses `rustc -Zprint-type-sizes` output into per-type byte and padding records.
+ * @param {string} text @returns {object[]} */
 export function parseTypeSizes(text) {
   const types = [];
   let cur = null;
@@ -576,6 +617,8 @@ function parseCodePrint(text) {
   return blocks;
 }
 
+/** Runs V8 TurboFan disassembly on `wasmPath` and counts native x86_64 stack spills.
+ * @param {string} wasmPath @returns {{command: string, blocks: object[], error: string | null}} */
 export function probeX86Spills(wasmPath) {
   const script = "const fs=require('fs');new WebAssembly.Module(fs.readFileSync(process.argv[1]));";
   const args = ["--no-liftoff", "--print-wasm-code", "-e", script, wasmPath];

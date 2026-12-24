@@ -7,10 +7,19 @@
 const DEFAULT_INTERVAL_BYTES = 256 * 1024;
 const FRAMES = 48;
 const PEAK_STEP = 1.01;
-const SIZE_CLASS_LABELS = ["<=16", "17-32", "33-64", "65-128", "129-256",
-  "257-512", "513-1024", "1K-4K", "4K-64K", ">64K"];
-const LIFETIME_LABELS = ["ephemeral<=16", "short17-256", "medium257-8192",
-  "long>8192", "immortal"];
+const SIZE_CLASS_LABELS = [
+  "<=16",
+  "17-32",
+  "33-64",
+  "65-128",
+  "129-256",
+  "257-512",
+  "513-1024",
+  "1K-4K",
+  "4K-64K",
+  ">64K",
+];
+const LIFETIME_LABELS = ["ephemeral<=16", "short17-256", "medium257-8192", "long>8192", "immortal"];
 
 function sampleInterval() {
   const parsed = Number(process.env.WIND_MEMPROF_INTERVAL ?? "");
@@ -38,18 +47,39 @@ export function allocationSampler() {
   const exactOnly = process.env.WIND_MEMPROF_EXACT_ONLY === "1";
   const live = new Map();
   const stacks = new Map();
-  const classCounts = new Float64Array(10), classBytes = new Float64Array(10);
+  const classCounts = new Float64Array(10),
+    classBytes = new Float64Array(10);
   const lifetimeCounts = new Float64Array(LIFETIME_LABELS.length);
   const lifetimeBytes = new Float64Array(LIFETIME_LABELS.length);
   let untilSample = interval;
-  let liveBytes = 0, peakBytes = 0, peak = [];
-  let allocSeq = 0, allocCount = 0, allocBytes = 0;
-  let freeCount = 0, freeBytes = 0, exactLiveBytes = 0, exactPeakBytes = 0;
-  let exactLiveCount = 0, exactPeakLiveCount = 0, exactPeakAtAllocSeq = 0, exactPeakAtAllocBytes = 0;
-  let reallocCount = 0, reallocMovedCount = 0, reallocCopiedBytes = 0, reallocGrownBytes = 0;
-  let reallocShrinkCount = 0, reallocShrinkMovedCount = 0, reallocShrinkCopiedBytes = 0;
-  let zeroedAllocCount = 0, zeroedAllocBytes = 0, overAlignedCount = 0, overAlignedBytes = 0;
-  let immediateReuseCount = 0, immediateReuseBytes = 0, lastFreedSize = -1;
+  let liveBytes = 0,
+    peakBytes = 0,
+    peak = [];
+  let allocSeq = 0,
+    allocCount = 0,
+    allocBytes = 0;
+  let freeCount = 0,
+    freeBytes = 0,
+    exactLiveBytes = 0,
+    exactPeakBytes = 0;
+  let exactLiveCount = 0,
+    exactPeakLiveCount = 0,
+    exactPeakAtAllocSeq = 0,
+    exactPeakAtAllocBytes = 0;
+  let reallocCount = 0,
+    reallocMovedCount = 0,
+    reallocCopiedBytes = 0,
+    reallocGrownBytes = 0;
+  let reallocShrinkCount = 0,
+    reallocShrinkMovedCount = 0,
+    reallocShrinkCopiedBytes = 0;
+  let zeroedAllocCount = 0,
+    zeroedAllocBytes = 0,
+    overAlignedCount = 0,
+    overAlignedBytes = 0;
+  let immediateReuseCount = 0,
+    immediateReuseBytes = 0,
+    lastFreedSize = -1;
 
   // Rust's allocator ABI passes the layout size to dealloc and realloc, so exact
   // byte accounting needs no pointer-size map.
@@ -104,8 +134,13 @@ export function allocationSampler() {
     let site = stacks.get(key);
     if (!site) {
       site = {
-        total: 0, rawBytes: 0, live: 0, count: 0,
-        reallocMovedBytes: 0, shrinkMovedBytes: 0, ephemeralCount: 0,
+        total: 0,
+        rawBytes: 0,
+        live: 0,
+        count: 0,
+        reallocMovedBytes: 0,
+        shrinkMovedBytes: 0,
+        ephemeralCount: 0,
       };
       stacks.set(key, site);
     }
@@ -208,24 +243,46 @@ export function allocationSampler() {
         .filter(([, site]) => site.count > 0 && site.rawBytes / site.count <= 64)
         .sort((a, b) => b[1].count - a[1].count)
         .map(([stack, site]) => ({
-          stack: frames(stack), count: site.count, bytes: site.total,
+          stack: frames(stack),
+          count: site.count,
+          bytes: site.total,
           avg: site.rawBytes / site.count,
         })),
       lifetimeBuckets: LIFETIME_LABELS.map((label, i) => ({
-        label, count: i === 4 ? live.size : lifetimeCounts[i],
+        label,
+        count: i === 4 ? live.size : lifetimeCounts[i],
         bytes: i === 4 ? liveBytes : lifetimeBytes[i],
       })),
       exact: {
-        allocCount, allocBytes, freeCount, freeBytes,
-        liveBytes: exactLiveBytes, peakBytes: exactPeakBytes, endLiveBytes: exactLiveBytes,
-        liveCount: exactLiveCount, peakLiveCount: exactPeakLiveCount, endLiveCount: exactLiveCount,
-        reallocCount, reallocMovedCount, reallocCopiedBytes, reallocGrownBytes,
-        reallocShrinkCount, reallocShrinkMovedCount, reallocShrinkCopiedBytes,
-        zeroedAllocCount, zeroedAllocBytes, overAlignedCount, overAlignedBytes,
-        immediateReuseCount, immediateReuseBytes,
-        peakAtAllocSeq: exactPeakAtAllocSeq, peakAtAllocBytes: exactPeakAtAllocBytes,
+        allocCount,
+        allocBytes,
+        freeCount,
+        freeBytes,
+        liveBytes: exactLiveBytes,
+        peakBytes: exactPeakBytes,
+        endLiveBytes: exactLiveBytes,
+        liveCount: exactLiveCount,
+        peakLiveCount: exactPeakLiveCount,
+        endLiveCount: exactLiveCount,
+        reallocCount,
+        reallocMovedCount,
+        reallocCopiedBytes,
+        reallocGrownBytes,
+        reallocShrinkCount,
+        reallocShrinkMovedCount,
+        reallocShrinkCopiedBytes,
+        zeroedAllocCount,
+        zeroedAllocBytes,
+        overAlignedCount,
+        overAlignedBytes,
+        immediateReuseCount,
+        immediateReuseBytes,
+        peakAtAllocSeq: exactPeakAtAllocSeq,
+        peakAtAllocBytes: exactPeakAtAllocBytes,
         sizeClasses: SIZE_CLASS_LABELS.map((label, i) => ({
-          label, count: classCounts[i], bytes: classBytes[i],
+          label,
+          count: classCounts[i],
+          bytes: classBytes[i],
         })),
       },
     }),
