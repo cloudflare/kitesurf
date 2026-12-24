@@ -322,6 +322,119 @@ crate.annotation(
     crate = "stylo",
     label_injections = {"@python_3_11": "@python_3_11"},
     repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+# Cold CSS, HTML, font, XML and Unicode crates only run on parse or layout, so build them for
+# size. Hot crates (wind, wave-layout, regress) keep -Copt-level=3.
+crate.annotation(
+    crate = "cssparser",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "harfrust",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "html5ever",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "icu_collections",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "icu_normalizer",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "icu_properties",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "icu_provider",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "icu_segmenter",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "icu_segmenter_data",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "idna",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "markup5ever",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "read-fonts",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "roxmltree",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "selectors",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "servo_arc",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "skrifa",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "smallbitvec",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "string_cache",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "tendril",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "unicode-bidi",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "unicode-segmentation",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
+)
+crate.annotation(
+    crate = "url",
+    repositories = ["crates"],
+    rustc_flags = ["-Copt-level=s"],
 )
 crate.annotation(
     additive_build_file_content = """

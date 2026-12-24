@@ -39,7 +39,7 @@ rust_shared_library(
     exec_properties = RUST_LTO,
     platform = "//bazel/rust:wasm32_unwind",
     rustc_flags = [
-        "-Copt-level=3",
+        "-Copt-level=s",
         "-Ctarget-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext",
     ],
     tags = ["manual"],
