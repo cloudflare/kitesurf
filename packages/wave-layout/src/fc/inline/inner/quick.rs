@@ -206,6 +206,7 @@ pub(crate) struct WordWidths {
     /// Segmented items of paragraphs already seen, keyed by everything that shapes them.
     para_items: ParaItems,
     para_variants: Vec<ParaVariant>,
+    para_variant_map: FxHashMap<ParaVariant, u16>,
     para_align: Vec<AlignGroup>,
     para_rare: Vec<RareItem>,
     para_atomics: Vec<AtomicItem>,
@@ -333,7 +334,11 @@ impl WordWidths {
 
     fn para_cut(&mut self, items: usize, variants: usize) {
         self.para_items.truncate(items);
-        self.para_variants.truncate(variants);
+        if variants < self.para_variants.len() {
+            for variant in self.para_variants.drain(variants..) {
+                self.para_variant_map.remove(&variant);
+            }
+        }
     }
 
     /// Keep the segmented items of a paragraph while the budget holds.
@@ -357,34 +362,62 @@ impl WordWidths {
             self.para_rare.len(),
             self.para_atomics.len(),
         );
-        for item in items {
-            let (shift, group) = item.base.bits();
-            let wanted = ParaVariant {
-                shift,
-                group,
-                over: item.over.to_bits(),
-                under: item.under.to_bits(),
-                line_height: item.line_height.to_bits(),
-            };
-            let variant = match self.para_variants.iter().position(|entry| *entry == wanted) {
-                Some(at) => at,
-                None => {
-                    self.para_variants.push(wanted);
-                    self.para_variants.len() - 1
-                }
-            };
-            if variant > usize::from(u16::MAX) {
-                self.para_cut(mark.0, mark.1);
-                return None;
+        let mut written = 0usize;
+        let mut last: Option<(ParaVariant, u16)> = None;
+        let mut full = false;
+        while written < items.len() && !full {
+            let index = mark.0 + written;
+            let at = index % PARA_CHUNK;
+            if at == 0 {
+                self.para_items.chunks.push(Box::new(EMPTY_CHUNK));
             }
-            let meta = kind_code(item.kind)
-                | (u8::from(item.visible) << 3)
-                | (u8::from(item.break_after) << 4)
-                | ((item.flags & Q_OPAQUE) << 5)
-                | (u8::from(item.kept_space != 0.0) << 6);
-            self.para_items
-                .push(item.width, item.trailing, variant as u16, meta);
+            let take = (PARA_CHUNK - at).min(items.len() - written);
+            let chunk = &mut self.para_items.chunks[index / PARA_CHUNK];
+            for (slot, item) in chunk.items[at..at + take].iter_mut().zip(&items[written..]) {
+                let (shift, group) = item.base.bits();
+                let wanted = ParaVariant {
+                    shift,
+                    group,
+                    over: item.over.to_bits(),
+                    under: item.under.to_bits(),
+                    line_height: item.line_height.to_bits(),
+                };
+                let variant = match last {
+                    Some((prev, at)) if prev == wanted => at,
+                    _ => match self.para_variant_map.get(&wanted) {
+                        Some(&at) => at,
+                        None => {
+                            let at = self.para_variants.len();
+                            if at > usize::from(u16::MAX) {
+                                full = true;
+                                break;
+                            }
+                            self.para_variants.push(wanted);
+                            self.para_variant_map.insert(wanted, at as u16);
+                            at as u16
+                        }
+                    },
+                };
+                last = Some((wanted, variant));
+                let meta = kind_code(item.kind)
+                    | (u8::from(item.visible) << 3)
+                    | (u8::from(item.break_after) << 4)
+                    | ((item.flags & Q_OPAQUE) << 5)
+                    | (u8::from(item.kept_space != 0.0) << 6);
+                *slot = ParaItem {
+                    width: item.width,
+                    trail: item.trailing,
+                    variant,
+                    meta,
+                };
+            }
+            written += take;
         }
+        if full {
+            self.para_cut(mark.0, mark.1);
+            return None;
+        }
+        self.para_items.len = mark.0 + items.len();
         if self.para_bytes() > MAX_PARA_BYTES {
             self.para_cut(mark.0, mark.1);
             return None;
@@ -458,6 +491,13 @@ pub(super) struct QuickStyle {
     wide_picks: Vec<(u32, FontPick)>,
     /// Part metrics by font key (0 for none, index + 1 otherwise).
     pub(super) metrics: Vec<(u32, f32, f32, f32)>,
+    /// FNV prefix of the last measured segment; stale when the font generation, face or
+    /// weight changes, which the three checks below catch.
+    key_cached: bool,
+    key_gen: u32,
+    key_font: u32,
+    key_weight: u32,
+    key_prefix: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -626,23 +666,8 @@ impl ParaItems {
         self.len
     }
 
-    fn push(&mut self, width: f32, trailing: f32, variant: u16, meta: u8) {
-        let at = self.len % PARA_CHUNK;
-        if at == 0 {
-            self.chunks.push(Box::new(EMPTY_CHUNK));
-        }
-        let chunk = &mut self.chunks[self.len / PARA_CHUNK];
-        chunk.items[at] = ParaItem {
-            width,
-            trail: trailing,
-            variant,
-            meta,
-        };
-        self.len += 1;
-    }
-
     fn truncate(&mut self, len: usize) {
-        if len < self.len {
+        if len <= self.len {
             self.chunks.truncate(len.div_ceil(PARA_CHUNK));
             self.len = len;
         }
@@ -662,7 +687,7 @@ impl ParaItems {
 }
 
 /// Baseline and extents shared by items of one paragraph, stored once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ParaVariant {
     shift: u32,
     group: u32,
@@ -1190,6 +1215,11 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
             picks: [UNRESOLVED; 128],
             wide_picks: Vec::new(),
             metrics: Vec::new(),
+            key_cached: false,
+            key_gen: 0,
+            key_font: 0,
+            key_weight: 0,
+            key_prefix: 0,
         };
     }
     let primary = resolve_style_font(fonts, style, None).map(|resolved| resolved.id);
@@ -1265,6 +1295,11 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
             extents.under,
             extents.line_height,
         )],
+        key_cached: false,
+        key_gen: 0,
+        key_font: 0,
+        key_weight: 0,
+        key_prefix: 0,
     }
 }
 
@@ -1762,7 +1797,19 @@ fn measure_segment<const RARE: bool>(
         Some(face) => face,
         None => {
             let first_char = segment.chars().next().unwrap_or(' ');
-            let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs_index, first_char);
+            let code = first_char as usize;
+            let picked = if code < 128 {
+                quick
+                    .style_list
+                    .get(qs_index as usize)
+                    .map(|qs| qs.picks[code])
+            } else {
+                None
+            };
+            let (font, weight) = match picked {
+                Some(pick) if pick.font != -2 => (pick.font, pick.weight),
+                _ => resolve_pick(quick, text, boxes, style_id, qs_index, first_char),
+            };
             if !segment.is_ascii() {
                 for ch in segment.chars().skip(1) {
                     let (other, other_weight) =
@@ -1790,10 +1837,26 @@ fn measure_segment<const RARE: bool>(
         None => segment_metrics(quick, text, boxes.style_by_id(style_id), qs_index, font_key),
     };
     let generation = text.fonts.generation();
-    let mut key = fnv_bytes(0xcbf2_9ce4_8422_2325, &generation.to_le_bytes());
-    key = fnv_bytes(key, &shape_key.to_le_bytes());
-    key = fnv_bytes(key, &font.to_le_bytes());
-    key = fnv_bytes(key, &weight.to_bits().to_le_bytes());
+    let weight_bits = weight.to_bits();
+    let qs = &mut quick.style_list[qs_index as usize];
+    let mut key = if qs.key_cached
+        && qs.key_gen == generation
+        && qs.key_font == font as u32
+        && qs.key_weight == weight_bits
+    {
+        qs.key_prefix
+    } else {
+        let mut prefix = fnv_bytes(0xcbf2_9ce4_8422_2325, &generation.to_le_bytes());
+        prefix = fnv_bytes(prefix, &shape_key.to_le_bytes());
+        prefix = fnv_bytes(prefix, &font.to_le_bytes());
+        prefix = fnv_bytes(prefix, &weight_bits.to_le_bytes());
+        qs.key_cached = true;
+        qs.key_gen = generation;
+        qs.key_font = font as u32;
+        qs.key_weight = weight_bits;
+        qs.key_prefix = prefix;
+        prefix
+    };
     key = fnv_bytes(key, segment.as_bytes());
     // The same bytes keep or drop their trailing spaces, depending on the white-space mode.
     key ^= (trim as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -2287,12 +2350,60 @@ pub(super) fn boundary_break(
         }
     }
     let probe = std::str::from_utf8(&buf[..len]).unwrap_or("");
+    if cfg.word_break != WordBreak::BreakAll
+        && cfg.line_break != LineBreakStrictnessMode::Anywhere
+        && cfg.white_space != WhiteSpaceMode::BreakSpaces
+        && probe.is_ascii()
+    {
+        return ascii_break_between(probe.as_bytes(), boundary);
+    }
     quick.probe_breaks.clear();
     line_break_opportunities_configured(probe, probe.is_ascii(), cfg, &mut quick.probe_breaks);
     quick
         .probe_breaks
         .iter()
         .any(|item| item.byte_offset as usize == boundary && !item.mandatory && !item.soft_hyphen)
+}
+
+/// Bytes that may break before an opening bracket, from `bidi_segment`'s ASCII table.
+const ASCII_BEFORE_OPEN: [u8; 19] = *b"!\"#%&)*+,.:;=>\\]|}~";
+
+/// Whether the ASCII line-break table allows a non-mandatory break between bytes[at - 1] and
+/// bytes[at]. Mirrors the ASCII rule of `bidi_segment` for the default line-breaking config.
+fn ascii_break_between(bytes: &[u8], at: usize) -> bool {
+    if at == 0 || at >= bytes.len() {
+        return false;
+    }
+    let (prev, next) = (bytes[at - 1], bytes[at]);
+    if matches!(next, b' ' | b'\t' | b'\n' | b'\r') {
+        return false;
+    }
+    if matches!(prev, b' ' | b'\t') {
+        return true;
+    }
+    if matches!(prev, b'-' | b'?') {
+        let before = if at >= 2 { bytes[at - 2] } else { 0 };
+        if prev == b'-' {
+            if next.is_ascii_digit() {
+                return before.is_ascii_alphanumeric();
+            }
+            if matches!(
+                next,
+                b'!' | b'$' | b')' | b',' | b'.' | b'/' | b':' | b';' | b'?' | b']' | b'}'
+            ) {
+                return false;
+            }
+            return true;
+        }
+        return !matches!(
+            next,
+            b'!' | b'"' | b'\'' | b')' | b',' | b'.' | b'/' | b':' | b';' | b'?' | b']' | b'}'
+        );
+    }
+    if ASCII_BEFORE_OPEN.contains(&prev) {
+        return matches!(next, b'(' | b'<' | b'[' | b'{');
+    }
+    false
 }
 
 /// Whether overflow-wrap needs a word cut, or anywhere changes min-content widths.
@@ -3182,39 +3293,25 @@ fn segment_text_breaker(
     scratch: &mut String,
     runs: &[BidiRun],
 ) -> Result<char, u8> {
-    let TextEvent {
-        flow,
-        events,
-        index,
-        source,
-        style,
-        style_id,
-        qs,
-        base,
-        before,
-        start,
-        cfg,
-        boundary,
-        transform,
-        keep,
-        wrap,
-        prewrap,
-        break_spaces,
-        rare,
-    } = *event;
+    let source = event.source;
+    let source_len = source.len();
+    let wrap = event.wrap;
+    let rare = event.rare;
     breaks.clear();
-    line_break_opportunities_configured(source, source.is_ascii(), cfg, breaks);
+    line_break_opportunities_configured(source, source.is_ascii(), event.cfg, breaks);
     breaks.push(BreakOpportunity::new(
-        u32::try_from(source.len()).unwrap_or(u32::MAX),
-        keep && source.ends_with('\n'),
+        u32::try_from(source_len).unwrap_or(u32::MAX),
+        event.keep && source.ends_with('\n'),
     ));
     let last_break = breaks.len() - 1;
+    let source_joins = source.chars().next_back().is_some_and(joins_across);
+    let plain_runs = runs.is_empty();
     let mut segment_start = 0usize;
-    let mut last_char = source.chars().next().unwrap_or(' ');
+    let mut last_start: Option<usize> = None;
     let mut first_segment = true;
     for (br_index, br) in breaks.iter().copied().enumerate() {
-        let end = usize::try_from(br.byte_offset).unwrap_or(source.len());
-        if end < segment_start || end > source.len() {
+        let end = usize::try_from(br.byte_offset).unwrap_or(source_len);
+        if end < segment_start || end > source_len {
             continue;
         }
         let visible_end = if br.mandatory {
@@ -3227,9 +3324,9 @@ fn segment_text_breaker(
         };
         if visible_end > segment_start {
             let segment = &source[segment_start..visible_end];
-            let shaped = if transform {
+            let shaped = if event.transform {
                 transform_segment(
-                    style,
+                    event.style,
                     true,
                     segment,
                     word_start_before(source, segment_start),
@@ -3241,38 +3338,45 @@ fn segment_text_breaker(
             let break_after = if br.mandatory {
                 false
             } else if br_index == last_break {
-                boundary
+                event.boundary
             } else {
                 wrap && !br.soft_hyphen
             };
-            let after = if visible_end == source.len()
-                && source.chars().next_back().is_some_and(joins_across)
-            {
+            let after = if visible_end == source_len && source_joins {
                 let first = segment.chars().next().unwrap_or(' ');
-                let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs, first);
-                join_after(quick, text, boxes, flow, events, index, (font, weight))
+                let (font, weight) =
+                    resolve_pick(quick, text, boxes, event.style_id, event.qs, first);
+                join_after(
+                    quick,
+                    text,
+                    boxes,
+                    event.flow,
+                    event.events,
+                    event.index,
+                    (font, weight),
+                )
             } else {
                 None
             };
-            if !runs.is_empty() && after.is_some() {
+            if !plain_runs && after.is_some() {
                 return Err(R_WORD_NONASCII);
             }
             let context = ShapeContext {
                 before: if first_segment {
-                    before.unwrap_or("")
+                    event.before.unwrap_or("")
                 } else {
                     ""
                 },
                 after: after.unwrap_or(""),
             };
-            let trim = trim_segment(segment, keep, wrap, break_spaces);
-            let measured = if runs.is_empty() {
+            let trim = trim_segment(segment, event.keep, wrap, event.break_spaces);
+            let measured = if plain_runs {
                 if rare {
                     measure_segment::<true>(
                         quick,
                         text,
                         boxes,
-                        (style_id, qs),
+                        (event.style_id, event.qs),
                         shaped,
                         trim,
                         context,
@@ -3282,7 +3386,7 @@ fn segment_text_breaker(
                         quick,
                         text,
                         boxes,
-                        (style_id, qs),
+                        (event.style_id, event.qs),
                         shaped,
                         trim,
                         context,
@@ -3293,13 +3397,13 @@ fn segment_text_breaker(
                     quick,
                     text,
                     boxes,
-                    style_id,
-                    qs,
+                    event.style_id,
+                    event.qs,
                     &quick_rtl::Bidi {
                         text: shaped,
                         trim,
                         context,
-                        base: start as u32 + segment_start as u32,
+                        base: event.start as u32 + segment_start as u32,
                         runs,
                     },
                 )
@@ -3311,14 +3415,14 @@ fn segment_text_breaker(
                 measured,
                 TextItem {
                     trailing: if br.mandatory { 0.0 } else { trailing },
-                    kept_space: if prewrap { trailing } else { 0.0 },
-                    visible: content(segment, style.white_space),
+                    kept_space: if event.prewrap { trailing } else { 0.0 },
+                    visible: content(segment, event.style.white_space),
                     break_after,
-                    base,
+                    base: event.base,
                 },
                 rare,
             );
-            last_char = segment.chars().next().unwrap_or(' ');
+            last_start = Some(segment_start);
             first_segment = false;
         }
         if br.mandatory {
@@ -3327,7 +3431,10 @@ fn segment_text_breaker(
         }
         segment_start = end;
     }
-    Ok(last_char)
+    Ok(match last_start {
+        Some(at) => source[at..].chars().next().unwrap_or(' '),
+        None => source.chars().next().unwrap_or(' '),
+    })
 }
 
 /// Shape one plain ASCII piece of a text event, join it to its neighbours, and push its item.
