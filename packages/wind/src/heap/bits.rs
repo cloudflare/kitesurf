@@ -64,6 +64,16 @@ impl BitSet {
     }
 
     #[inline(always)]
+    pub(crate) fn word_mut(&mut self, index: u32) -> Option<&mut u64> {
+        self.words.get_mut((index >> 6) as usize)
+    }
+
+    #[inline(always)]
+    pub(crate) fn words_mut(&mut self) -> &mut [u64] {
+        &mut self.words
+    }
+
+    #[inline(always)]
     pub(crate) fn contains(&self, index: u32) -> bool {
         (self.word((index >> 6) as usize) >> (index & 63)) & 1 != 0
     }
@@ -133,6 +143,17 @@ mod tests {
         assert_eq!(set.capacity_bytes(), 16);
         set.clear();
         assert!(!set.contains(69) && set.last().is_none());
+    }
+
+    #[test]
+    fn word_mut_and_words_mut_cover_in_bounds_and_ignore_past_end() {
+        let mut set = BitSet::with_len(70);
+        assert_eq!(set.words_mut().len(), 2);
+        assert!(set.word_mut(128).is_none());
+        let word = set.word_mut(69).expect("in range");
+        *word |= 1 << (69 & 63);
+        assert!(set.contains(69) && !set.contains(68));
+        assert!(!set.insert(69));
     }
 
     #[test]

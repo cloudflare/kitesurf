@@ -45,6 +45,7 @@ fn read_map(heap: &Heap, work: &mut Work, raw: u32) {
             work.value(value);
         } else {
             work.waiting
+                .get_or_insert_with(Default::default)
                 .entry(waiting_key(key))
                 .or_default()
                 .push(value);

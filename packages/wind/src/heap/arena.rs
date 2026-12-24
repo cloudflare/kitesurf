@@ -559,11 +559,14 @@ impl<T: BufferBytes> Arena<T> {
     /// counts old values as seen, unless they were written to.
     #[inline]
     pub(crate) fn settle(&mut self, raw: u32) -> Option<&T> {
-        if self.meta.clean.contains(raw) {
+        let word = self.meta.clean.word_mut(raw)?;
+        let prev = *word;
+        let bit = 1u64 << (raw & 63);
+        if prev & bit != 0 {
             return None;
         }
         let value = self.slots.get(raw as usize)?.as_ref()?;
-        self.meta.clean.insert(raw);
+        *word = prev | bit;
         Some(value)
     }
 
