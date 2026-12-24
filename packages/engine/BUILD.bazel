@@ -26,6 +26,7 @@ exports_files(
         "wrangler.jsonc",
         "vitest.config.mts",
         "vitest.e2e.config.mts",
+        "vitest.node.config.mts",
     ],
     visibility = ["//visibility:public"],
 )
@@ -313,8 +314,29 @@ js_library(
     visibility = ["//visibility:public"],
 )
 
+# Pure-Node tests that need no workerd, Miniflare, cloudflare:* import or Worker global.
 js_test(
-    name = "vitest",
+    name = "vitest_node",
+    size = "medium",
+    chdir = package_name(),
+    args = ["--config", "vitest.node.config.mts"],
+    data = [
+        "vitest.node.config.mts",
+        ":node_modules/vitest",
+        ":srcs",
+        "//packages/page-script:srcs",
+    ] + glob(["test/*.ts"]),
+    entry_point = "//scripts:vitest_bazel",
+    # rules_js keeps this process's realpath inside the runfiles tree, but the Workers pool resolves
+    # test files to the execroot, so under local execution vitest loaded once per tree. Unpatched,
+    # both resolve to the execroot.
+    patch_node_fs = False,
+    shard_count = 1,
+)
+
+# Remaining unit tests that load workerd, Miniflare, cloudflare:* modules or Worker globals.
+js_test(
+    name = "vitest_workerd",
     size = "medium",
     chdir = package_name(),
     data = [
@@ -333,12 +355,21 @@ js_test(
     # test files to the execroot, so under local execution vitest loaded once per tree. Unpatched,
     # both resolve to the execroot.
     patch_node_fs = False,
-    shard_count = 3,
+    shard_count = 2,
+)
+
+test_suite(
+    name = "vitest",
+    tests = [
+        ":vitest_node",
+        ":vitest_workerd",
+    ],
 )
 
 _TYPES_DATA = [
     "vitest.config.mts",
     "vitest.e2e.config.mts",
+    "vitest.node.config.mts",
     ":config",
     ":fixtures_worker_configuration",
     ":node_modules/@cloudflare/puppeteer",

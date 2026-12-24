@@ -17,7 +17,7 @@
     "build": "pnpm run prebuild",
     "cf-typegen": "wrangler types -c wrangler.jsonc --include-runtime --no-strict-vars && wrangler types -c test/fixtures-worker/wrangler.jsonc --include-runtime --no-strict-vars test/fixtures-worker/worker-configuration.d.ts",
     "types": "pnpm run cf-typegen && tsc --noEmit && tsc --noEmit -p test/e2e/tsconfig.json && tsc --noEmit -p test/e2e/demos/tsconfig.json && tsc --noEmit -p test/fixtures-worker/tsconfig.json",
-    "test": "vitest run",
+    "test": "vitest run --config vitest.node.config.mts && vitest run --config vitest.config.mts",
     "test:watch": "vitest",
     "test:e2e": "vitest run --config vitest.e2e.config.mts"
   },

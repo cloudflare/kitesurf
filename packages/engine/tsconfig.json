@@ -20,6 +20,7 @@
     "test/**/*.ts",
     "vitest.config.mts",
     "vitest.e2e.config.mts",
+    "vitest.node.config.mts",
     "worker-configuration.d.ts"
   ],
   "exclude": ["test/e2e/**/*.ts", "test/fixtures-worker/**/*.ts"]
