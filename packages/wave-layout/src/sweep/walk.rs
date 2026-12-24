@@ -291,84 +291,135 @@ impl<'a, 'r> Sweep<'a, 'r> {
             let entry = self.styles.get(style);
             (entry.role, entry.flat)
         });
-        if role != Role::Block {
-            self.open_wrap = None;
-        }
         if role == Role::Inline {
+            self.open_wrap = None;
             self.lines(top, Some(node), false);
             return;
         }
-        let is_details_island = flat && flat::is_details_island(self.doc, node);
-        if role == Role::Contents && flat && (is_details_island || flat::is_closed(self.doc, node))
-        {
-            self.cut(top, "flat");
+        if role != Role::Block {
+            self.open_wrap = None;
+            self.visit_other(top, container, node, role, style, flat);
             return;
         }
-        if role == Role::Contents && flat {
-            self.state.frames[top].flags |= FRAME_FLAT;
+        let container_flat = self.state.frames[top].flags & FRAME_FLAT != 0;
+        self.state.frames[top].next = self.after(container, node, container_flat);
+        if self.depth != 0 && self.state.frames[top].has(FRAME_MARKER) {
+            self.visit_marker(top);
+            return;
+        }
+        let Some(style) = style else {
+            return;
+        };
+        let places = self.styles.get(self.state.frames[top].style).flags & STYLE_PLACES_ITEMS != 0;
+        self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
+        if places || (flat && flat::is_details_island(self.doc, node)) {
+            self.visit_island(top, node, style);
+            return;
+        }
+        let frame_style = self.state.frames[top].style;
+        let in_inline = matches!(
+            self.split_chain(container, node, frame_style),
+            Ok(chain) if !chain.is_empty()
+        );
+        let host = self.state.frames[top].record;
+        let wrap = if in_inline {
+            Some(match self.open_wrap {
+                Some((h, w)) if h == host => w,
+                _ => self.new_split_wrapper(host, node),
+            })
+        } else {
+            self.open_wrap = None;
+            None
+        };
+        self.open(node, style, false);
+        let index = self.state.frames.len() - 1;
+        let record = self.state.frames[index].record;
+        let len = self.records.blocks.len();
+        self.split_wraps.retain(|&(r, _)| r < len && r != record);
+        if let Some(w) = wrap {
+            if let Some(root) = self.records.blocks.get_mut(record) {
+                root.parent = w;
+            }
+            self.split_wraps.push((record, w));
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn visit_other(
+        &mut self,
+        top: usize,
+        container: NodeId,
+        node: NodeId,
+        role: Role,
+        style: Option<u32>,
+        flat: bool,
+    ) {
+        if role == Role::Contents {
+            let is_details_island = flat && flat::is_details_island(self.doc, node);
+            if flat && (is_details_island || flat::is_closed(self.doc, node)) {
+                self.visit_cut(top, "flat");
+                return;
+            }
+            if flat {
+                self.state.frames[top].flags |= FRAME_FLAT;
+            }
         }
         let container_flat = self.state.frames[top].flags & FRAME_FLAT != 0;
         let has_pseudos =
             role == Role::Contents && style.is_some_and(|style| self.has_pseudos(style, node));
-        self.state.frames[top].next = match role {
-            Role::Contents => self
-                .first_child(node, flat)
-                .or_else(|| self.after(container, node, container_flat)),
-            _ => self.after(container, node, container_flat),
+        self.state.frames[top].next = if role == Role::Contents {
+            self.first_child(node, flat)
+                .or_else(|| self.after(container, node, container_flat))
+        } else {
+            self.after(container, node, container_flat)
         };
+        if has_pseudos {
+            self.visit_cut(top, "pseudos");
+            return;
+        }
+        if role == Role::Island && self.depth != 0 && self.state.frames[top].has(FRAME_MARKER) {
+            self.visit_marker(top);
+            return;
+        }
         match (role, style) {
-            _ if has_pseudos => self.cut(top, "pseudos"),
-            (Role::Block | Role::Island, _)
-                if self.depth != 0 && self.state.frames[top].has(FRAME_MARKER) =>
-            {
-                self.cut_for(top, Reason::Marker);
-            }
-            (Role::Block, Some(style)) => {
-                let places =
-                    self.styles.get(self.state.frames[top].style).flags & STYLE_PLACES_ITEMS != 0;
-                self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
-                if places || is_details_island {
-                    self.island(top, node, style);
-                } else {
-                    let frame_style = self.state.frames[top].style;
-                    let in_inline = matches!(
-                        self.split_chain(container, node, frame_style),
-                        Ok(chain) if !chain.is_empty()
-                    );
-                    let host = self.state.frames[top].record;
-                    let wrap = if in_inline {
-                        Some(match self.open_wrap {
-                            Some((h, w)) if h == host => w,
-                            _ => self.new_split_wrapper(host, node),
-                        })
-                    } else {
-                        self.open_wrap = None;
-                        None
-                    };
-                    self.open(node, style, false);
-                    let index = self.state.frames.len() - 1;
-                    let record = self.state.frames[index].record;
-                    let len = self.records.blocks.len();
-                    self.split_wraps.retain(|&(r, _)| r < len && r != record);
-                    if let Some(w) = wrap {
-                        if let Some(root) = self.records.blocks.get_mut(record) {
-                            root.parent = w;
-                        }
-                        self.split_wraps.push((record, w));
-                    }
-                }
-            }
-            (Role::Island, Some(style)) => {
-                self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
-                self.island(top, node, style);
-            }
-            (Role::OutOfFlow, Some(style)) => self.position_box(node, style, NO_RECORD, None),
-            (Role::Float, _) => {
-                self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
-                self.float(top, node);
-            }
+            (Role::Island, Some(style)) => self.visit_island(top, node, style),
+            (Role::OutOfFlow, Some(style)) => self.visit_oof(node, style),
+            (Role::Float, _) => self.visit_float(top, node),
             _ => {}
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn visit_cut(&mut self, top: usize, caller: &'static str) {
+        self.cut(top, caller);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn visit_marker(&mut self, top: usize) {
+        self.cut_for(top, Reason::Marker);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn visit_island(&mut self, top: usize, node: NodeId, style: u32) {
+        self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
+        self.island(top, node, style);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn visit_oof(&mut self, node: NodeId, style: u32) {
+        self.position_box(node, style, NO_RECORD, None);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn visit_float(&mut self, top: usize, node: NodeId) {
+        self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
+        self.float(top, node);
     }
 
     pub(super) fn has_pseudos(&mut self, style: u32, node: NodeId) -> bool {
@@ -1609,6 +1660,8 @@ impl<'a, 'r> Sweep<'a, 'r> {
         self.open_wrap = Some((host_record, w));
     }
 
+    #[cold]
+    #[inline(never)]
     fn new_split_wrapper(&mut self, host: u32, node: NodeId) -> u32 {
         let record = self.records.blocks.len() as u32;
         self.records.blocks.push(BlockRecord {

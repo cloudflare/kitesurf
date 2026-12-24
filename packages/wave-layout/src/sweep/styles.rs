@@ -288,7 +288,7 @@ impl<'a> Styles<'a> {
         let computed = data.styles.get_primary()?;
         let address = &**computed as *const ComputedValues as usize;
         let slot = (address.wrapping_mul(0x9E37_79B9) >> (usize::BITS - 6)) & (SLOTS - 1);
-        let known = self.cache.slots[slot];
+        let known = *self.cache.slots.get(slot)?;
         let bits = pseudo_bits(&data.styles.pseudos);
         let id = if known.address == address && known.bits == bits {
             known.id
@@ -296,14 +296,22 @@ impl<'a> Styles<'a> {
             self.lookup_new(el, computed, address, bits, slot)
         };
         let seen = self.cache.seen;
-        let entry = &mut self.cache.list[id as usize];
-        entry.seen = seen;
-        entry.role = if entry.can_be_special && is_special(el) {
+        let entry = self.cache.list.get_mut(id as usize)?;
+        if entry.seen != seen {
+            entry.seen = seen;
+        }
+        let role = if entry.can_be_special && is_special(el) {
             Role::Island
         } else {
             entry.base_role
         };
-        entry.flat = flat::needs_flat(el);
+        if entry.role != role {
+            entry.role = role;
+        }
+        let flat = flat::needs_flat(el);
+        if entry.flat != flat {
+            entry.flat = flat;
+        }
         Some(id)
     }
 
@@ -318,7 +326,9 @@ impl<'a> Styles<'a> {
     ) -> u32 {
         let next = self.cache.list.len() as u32;
         let id = *self.cache.ids.entry((address, bits)).or_insert(next);
-        self.cache.slots[slot] = Slot { address, bits, id };
+        if let Some(known) = self.cache.slots.get_mut(slot) {
+            *known = Slot { address, bits, id };
+        }
         if id == next {
             self.push_new(el, computed, address, bits);
         }
