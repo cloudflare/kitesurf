@@ -1177,6 +1177,7 @@ impl Quick {
         self.table.slots.len()
     }
 
+    #[inline(never)]
     pub(super) fn fail(&mut self, doc: &Document, nodes: &[NodeId], reason: u8) {
         self.fallback_paragraphs += 1;
         self.reasons[reason as usize] += 1;
@@ -1184,6 +1185,7 @@ impl Quick {
     }
 
     /// Refuse a paragraph before scanning it: count it without walking its text.
+    #[inline(never)]
     pub(super) fn refuse(&mut self, reason: u8) {
         self.fallback_paragraphs += 1;
         self.reasons[reason as usize] += 1;
@@ -1875,6 +1877,7 @@ fn para_key(
 }
 
 /// Identity of a paragraph's inputs that stay the same when only the width changes.
+#[inline(never)]
 fn para_ident(doc: &Document, style_hash: u64, nodes: &[NodeId], fonts: &FontRegistry) -> u64 {
     use std::hash::Hasher;
     let mut hash = rustc_hash::FxHasher::default();
@@ -2523,10 +2526,12 @@ fn ascii_break_between(bytes: &[u8], at: usize) -> bool {
 }
 
 /// Whether overflow-wrap needs a word cut, or anywhere changes min-content widths.
+#[inline(never)]
 pub(super) fn overflow_refused(quick: &Quick, style: &BoxStyle, inline: f32) -> bool {
     items_overflow(&quick.items, &quick.rare, style, inline)
 }
 
+#[inline(never)]
 fn items_overflow(items: &[QItem], rare: &[RareItem], style: &BoxStyle, inline: f32) -> bool {
     match style.overflow_wrap {
         OverflowWrap::Normal => false,
@@ -2643,6 +2648,27 @@ fn lang_is_ja_zh_at(doc: &Document, node: NodeId) -> bool {
     matches!((first, second), (b'j', b'a') | (b'z', b'h'))
 }
 
+/// Whether a preserved whitespace run holds a tab, which the quick path leaves to the full path.
+#[cold]
+#[inline(never)]
+fn tab_refused(raw: &str) -> bool {
+    raw.as_bytes().contains(&b'\t')
+}
+
+/// The language tag of a text event that needs CJK or non-ASCII language handling.
+#[cold]
+#[inline(never)]
+fn text_lang(quick: &mut Quick, doc: &Document, node: NodeId, cjk: bool, raw: &str) -> u8 {
+    quick.cjk_para |= cjk;
+    if cjk {
+        0x80 | quick_cjk::lang_kind(doc, node)
+    } else if !raw.is_ascii() && lang_is_ja_zh_at(doc, node) {
+        0x40
+    } else {
+        0
+    }
+}
+
 /// Append one text run to `flow` and push its event. `node` is None for generated content.
 #[inline(never)]
 fn push_text_run(
@@ -2670,7 +2696,7 @@ fn push_text_run(
     quick.punct_para |= pair;
     let trims = !quick.text_seen || quick.text_prior_space;
     let start = flow.len();
-    if !white_space.collapses_spaces() && raw.as_bytes().contains(&b'\t') {
+    if !white_space.collapses_spaces() && tab_refused(raw) {
         return Err(R_TAB);
     }
     collapse_whitespace_into_ascii_flag(raw, white_space, trims, flow);
@@ -2681,17 +2707,8 @@ fn push_text_run(
     quick.text_prior_space = flow[start..].ends_with(' ');
     quick.text_seen = true;
     let lang = match node {
-        Some(node) => {
-            quick.cjk_para |= cjk;
-            if cjk {
-                0x80 | quick_cjk::lang_kind(doc, node)
-            } else if !raw.is_ascii() && lang_is_ja_zh_at(doc, node) {
-                0x40
-            } else {
-                0
-            }
-        }
-        None => 0,
+        Some(node) if cjk || !raw.is_ascii() => text_lang(quick, doc, node, cjk, raw),
+        _ => 0,
     };
     events.push(Event::Text {
         start: u32::try_from(start).unwrap_or(u32::MAX),
@@ -3215,6 +3232,7 @@ fn load_para_items(quick: &mut Quick, range: ParaRange) -> bool {
 }
 
 /// Restore the quick flags of a cached paragraph's events.
+#[inline(never)]
 fn set_para_flags(quick: &mut Quick, flags: u8) {
     quick.rare_para = flags & PARA_RARE != 0;
     quick.punct_para = flags & PARA_PUNCT != 0;
@@ -3226,6 +3244,7 @@ fn set_para_flags(quick: &mut Quick, flags: u8) {
 }
 
 /// Load a cached paragraph by identity: its items, alignment groups and event flags.
+#[inline(never)]
 fn load_para_entry(quick: &mut Quick, range: ParaRange, flags: u8) -> bool {
     let (start, len) = (range.align.start(), range.align.len());
     let end = match start.checked_add(len) {
@@ -3243,6 +3262,7 @@ fn load_para_entry(quick: &mut Quick, range: ParaRange, flags: u8) -> bool {
 }
 
 /// Break a cached paragraph's stored items at a new width without loading them into `items`.
+#[inline(never)]
 fn cached_lines(
     quick: &mut Quick,
     ident: u64,
@@ -4260,6 +4280,7 @@ const FLAG_PREV_BREAK: u32 = 1 << 1;
 const FLAG_HAS_OPENED: u32 = 1 << 2;
 const FLAG_OPEN_EDGE: u32 = 1 << 3;
 
+#[inline(never)]
 fn line_cfg<'a>(style: &'a BoxStyle, qs: &QuickStyle, inline: f32) -> LineCfg<'a> {
     LineCfg {
         style,
@@ -4366,6 +4387,52 @@ struct LineState {
     wrap_shown: bool,
 }
 
+/// Add one item that is not plain text to the line's alignment groups.
+#[cold]
+#[inline(never)]
+fn add_line_extent(alignment: &mut Alignment, base: BaselineShift, over: f32, under: f32) {
+    alignment.add(base, over, under);
+}
+
+/// Place the atomic boxes of a finished line and advance their cursor.
+#[cold]
+#[inline(never)]
+fn place_atomics<I: QItemSource + ?Sized>(
+    out: &mut AtomicOut<'_, '_>,
+    floats: &mut Option<FloatBand<'_>>,
+    cfg: &LineCfg<'_>,
+    items: &I,
+    state: &mut LineState,
+) {
+    if state.atomic_seen >= out.items.len() {
+        return;
+    }
+    let run = state.run;
+    let (block, ascent) = state.last;
+    let band_start = floats.as_mut().map_or(0.0, |band| {
+        let at = band.block_origin + block;
+        let step = cfg.strut_height.max(FIT_SLACK);
+        band.band(at, step, cfg.inline).0
+    });
+    out.positions.reserve(out.items.len() - state.atomic_seen);
+    let mut cursor = out.origin.0 + band_start + run.first_indent;
+    let end = run.index.min(items.item_count());
+    for at in run.start..end {
+        let item = items.item_at(at);
+        if item.kind == Kind::Atomic {
+            if let Some(info) = out.items.get(state.atomic_seen) {
+                out.positions.push(crate::fc::inline::AtomicPos {
+                    node: info.node,
+                    x: cursor + info.margin_left,
+                    y: out.origin.1 + block + ascent - info.baseline,
+                });
+            }
+            state.atomic_seen += 1;
+        }
+        cursor += item.width;
+    }
+}
+
 /// Finish one line of the quick breaker: its extents, the first and last line records, and its
 /// overflow, ink and atomic positions. Returns the line height.
 #[inline(never)]
@@ -4395,7 +4462,7 @@ fn finish_line<I: QItemSource + ?Sized>(
                     | ((over <= cfg.base_ascent + FIT_SLACK)
                         & (under <= cfg.base_descent + FIT_SLACK)));
             if !plain && !matches!(kind, Kind::EdgeEnd | Kind::Break) {
-                alignment.add(base, over, under);
+                add_line_extent(alignment, base, over, under);
             }
             at += 1;
         }
@@ -4439,29 +4506,7 @@ fn finish_line<I: QItemSource + ?Sized>(
         state.ink = union_rect(state.ink, one.ink);
     }
     if let Some(out) = atoms.as_mut() {
-        let band_start = match floats.as_mut() {
-            Some(band) => {
-                let at = band.block_origin + block;
-                let step = cfg.strut_height.max(FIT_SLACK);
-                band.band(at, step, cfg.inline).0
-            }
-            None => 0.0,
-        };
-        let mut cursor = out.origin.0 + band_start + run.first_indent;
-        for at in start..end {
-            let item = items.item_at(at);
-            if item.kind == Kind::Atomic {
-                if let Some(info) = out.items.get(state.atomic_seen) {
-                    out.positions.push(crate::fc::inline::AtomicPos {
-                        node: info.node,
-                        x: cursor + info.margin_left,
-                        y: out.origin.1 + block + ascent - info.baseline,
-                    });
-                }
-                state.atomic_seen += 1;
-            }
-            cursor += item.width;
-        }
+        place_atomics(out, floats, cfg, items, state);
     }
     height
 }
@@ -4993,6 +5038,7 @@ fn break_para(
     break_lines(alignment, items.as_slice(), &cfg, floats, atoms, line_state)
 }
 
+#[inline(never)]
 fn nodes_key(nodes: &[NodeId]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = rustc_hash::FxHasher::default();
@@ -5052,6 +5098,41 @@ pub(super) fn saved_lines(
     Some(break_lines(alignment, items, &cfg, None, None, line_state))
 }
 
+/// Whether an atomic inline box needs the full path, from its style or its inline ancestors.
+#[cold]
+#[inline(never)]
+fn atomics_bad(doc: &Document, atomics: &[AtomicSpec], mut bad: bool) -> bool {
+    for spec in atomics {
+        let ok = doc
+            .with_computed_style(spec.node, crate::style_extract::atomic_quick_ok)
+            .unwrap_or(false);
+        if !ok {
+            bad = true;
+            break;
+        }
+        let mut parent = doc.links(spec.node).and_then(|links| links.parent);
+        while let Some(node) = parent {
+            let Some((inline, static_pos)) =
+                doc.with_computed_style(node, crate::style_extract::inline_position)
+            else {
+                break;
+            };
+            if !inline {
+                break;
+            }
+            if !static_pos {
+                bad = true;
+                break;
+            }
+            parent = doc.links(node).and_then(|links| links.parent);
+        }
+        if bad {
+            break;
+        }
+    }
+    bad
+}
+
 /// Try the quick path. `None` means that the full path must run.
 pub(super) fn find(
     quick: &mut Quick,
@@ -5089,36 +5170,7 @@ pub(super) fn find(
                     | crate::style_extract::TextAlign::End
             )
         );
-        let mut bad = align_bad;
-        for spec in atomics {
-            let ok = doc
-                .with_computed_style(spec.node, crate::style_extract::atomic_quick_ok)
-                .unwrap_or(false);
-            if !ok {
-                bad = true;
-                break;
-            }
-            let mut parent = doc.links(spec.node).and_then(|links| links.parent);
-            while let Some(node) = parent {
-                let Some((inline, static_pos)) =
-                    doc.with_computed_style(node, crate::style_extract::inline_position)
-                else {
-                    break;
-                };
-                if !inline {
-                    break;
-                }
-                if !static_pos {
-                    bad = true;
-                    break;
-                }
-                parent = doc.links(node).and_then(|links| links.parent);
-            }
-            if bad {
-                break;
-            }
-        }
-        if bad {
+        if atomics_bad(doc, atomics, align_bad) {
             quick.refuse(R_ATOMIC);
             return None;
         }
