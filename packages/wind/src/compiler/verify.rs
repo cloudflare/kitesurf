@@ -939,7 +939,7 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     }
     for (index, ic) in body.ics.iter().enumerate() {
         if ic.kind() == IcKind::Polymorphic {
-            check_index(ic.slot_or_pic, body.pics.len(), "pic")?;
+            check_index(ic.slot_or_pic(), body.pics.len(), "pic")?;
         }
         if let Some(place) = ic.private_place() {
             check_index(place & 0xFFFF, body.upvalues.len(), "upvalue")?;
@@ -949,8 +949,13 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
         }
     }
     for pic in &body.pics {
-        if pic.len as usize > pic.entries.len() {
-            return Err(invalid("pic entry length out of bounds"));
+        let mut empty = false;
+        for entry in &pic.entries {
+            if entry.is_empty() {
+                empty = true;
+            } else if empty {
+                return Err(invalid("pic entry after empty sentinel"));
+            }
         }
     }
     Ok(())

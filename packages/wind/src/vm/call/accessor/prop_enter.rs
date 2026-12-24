@@ -39,11 +39,12 @@ pub(crate) fn enter_prop_get_fast(
         return None;
     }
     let header = vm.heap.header(id);
-    if cache.aux == IcKind::Accessor as u32
-        && cache.slot_or_pic < GETTER_SLOTS
+    if cache.aux() == IcKind::Accessor as u32
+        && cache.slot_or_pic() < GETTER_SLOTS
         && header.shape == cache.shape
     {
-        let Some(target) = accessor_target_at(vm, header, id, cache.atom, cache.slot_or_pic, false)
+        let Some(target) =
+            accessor_target_at(vm, header, id, cache.atom, cache.slot_or_pic(), false)
         else {
             note_getter_miss(vm);
             return None;
@@ -84,11 +85,12 @@ pub(crate) fn enter_prop_set_fast(
         return None;
     }
     let header = vm.heap.header(id);
-    if cache.aux == IcKind::Accessor as u32
-        && cache.slot_or_pic < GETTER_SLOTS
+    if cache.aux() == IcKind::Accessor as u32
+        && cache.slot_or_pic() < GETTER_SLOTS
         && header.shape == cache.shape
     {
-        let Some(target) = accessor_target_at(vm, header, id, cache.atom, cache.slot_or_pic, true)
+        let Some(target) =
+            accessor_target_at(vm, header, id, cache.atom, cache.slot_or_pic(), true)
         else {
             note_getter_miss(vm);
             return None;
@@ -125,11 +127,11 @@ fn enter_multi_accessor(
     dest: u16,
     resume_pc: u32,
 ) -> Option<Resume> {
-    let kind = cache.aux & 0xFF;
+    let kind = cache.aux() & 0xFF;
     let is_setter = argument.is_some();
     if kind == IcKind::Polymorphic as u32 {
         let chunk = vm.frames.last()?.chunk;
-        let slot = pic_accessor_slot(vm, chunk, cache.slot_or_pic, header.shape)?;
+        let slot = pic_accessor_slot(vm, chunk, cache.slot_or_pic(), header.shape)?;
         let Some(target) = accessor_target_at(vm, header, id, cache.atom, slot, is_setter) else {
             if slot < GETTER_SLOTS {
                 note_getter_miss(vm);

@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::InlineCache;
 use crate::compiler::emit::FuncCtx;
-use crate::value::SymbolId;
+use crate::value::{ShapeId, SymbolId};
 
 /// Leaves slots for destructuring and class emitters, whose IC lookups have no uncached fallback.
 /// Everything else that finds no cache below this limit has another way.
@@ -48,10 +48,8 @@ impl FuncCtx {
     // borrow that cache, even after the byte-sized slot table fills up.
     pub(crate) fn literal_ic_slot(&mut self, atom: Atom) -> Option<u8> {
         let slot = u8::try_from(self.ics.len()).ok()?;
-        self.ics.push(InlineCache {
-            slot_or_pic: u32::MAX,
-            ..InlineCache::new(atom)
-        });
+        self.ics
+            .push(InlineCache::with_fields(atom, ShapeId::EMPTY, u32::MAX, 0));
         Some(slot)
     }
 
@@ -72,7 +70,7 @@ impl FuncCtx {
     pub(crate) fn shared_ic_slot(&self, atom: Atom) -> Option<u8> {
         self.ics
             .iter()
-            .position(|ic| ic.atom == atom && ic.slot_or_pic != u32::MAX)
+            .position(|ic| ic.atom == atom && ic.slot_or_pic() != u32::MAX)
             .map(|idx| idx as u8)
     }
 }

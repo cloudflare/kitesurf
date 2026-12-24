@@ -68,12 +68,7 @@ impl IcWrite {
 
     fn once(self, vm: &mut Vm, shape: ShapeId, slot_or_pic: u32, aux: u32) {
         if self.cache.kind() == IcKind::Uninitialized {
-            let next = InlineCache {
-                shape,
-                slot_or_pic,
-                aux,
-                ..self.cache
-            };
+            let next = InlineCache::with_fields(self.cache.atom, shape, slot_or_pic, aux);
             self.store(vm, next);
         }
     }
@@ -107,21 +102,17 @@ fn pack_kind(kind: IcKind) -> u32 {
 }
 
 fn entry_kind(entry: &PicEntry) -> IcKind {
-    IcKind::from_raw((entry.aux & 0xFF) as u8)
+    IcKind::from_raw((entry.aux() & 0xFF) as u8)
 }
 
 fn make_entry(shape: ShapeId, slot_or_target: u32, aux: u32) -> PicEntry {
-    PicEntry {
-        shape,
-        slot_or_target,
-        aux,
-    }
+    PicEntry::new(shape, slot_or_target, aux)
 }
 
 /// One shape can need two entries: its objects differ in inline capacity, and a site that
 /// reads an inherited value before shadowing it needs both the read and the addition.
 fn same_case(existing: &PicEntry, entry: &PicEntry) -> bool {
-    existing.shape == entry.shape && entry_kind(existing) == entry_kind(entry)
+    existing.shape() == entry.shape() && entry_kind(existing) == entry_kind(entry)
 }
 
 pub(super) fn add_pic_entry(
@@ -130,7 +121,7 @@ pub(super) fn add_pic_entry(
     cache: InlineCache,
     entry: PicEntry,
 ) -> InlineCache {
-    let current = make_entry(cache.shape, cache.slot_or_pic, cache.aux);
+    let current = make_entry(cache.shape, cache.slot_or_pic(), cache.aux());
     let single = match cache.kind() {
         // Starting over with a new table would leak one each time the site filled it again.
         // A full site stays full, and named reads go through the shared lookup instead.
@@ -144,22 +135,21 @@ pub(super) fn add_pic_entry(
         _ => same_case(&current, &entry),
     };
     if single {
-        return InlineCache {
-            atom: cache.atom,
-            shape: entry.shape,
-            slot_or_pic: entry.slot_or_target,
-            aux: entry.aux,
-        };
+        return InlineCache::with_fields(
+            cache.atom,
+            entry.shape(),
+            entry.slot_or_target,
+            entry.aux(),
+        );
     }
     let polymorphic = cache.kind() == IcKind::Polymorphic;
     let mut table = PicTable::default();
     if polymorphic {
-        table = load_pic(vm, chunk, cache.slot_or_pic).unwrap_or_default();
+        table = load_pic(vm, chunk, cache.slot_or_pic()).unwrap_or_default();
     } else {
         table.entries[0] = current;
-        table.len = 1;
     }
-    let len = usize::from(table.len);
+    let len = table.len();
     let known = table.entries[..len]
         .iter()
         .position(|existing| same_case(existing, &entry));
@@ -167,25 +157,23 @@ pub(super) fn add_pic_entry(
     let mut next = cache;
     next.shape = ShapeId::EMPTY;
     if position >= PIC_CAPACITY {
-        next.slot_or_pic = 0;
         let named = u32::from(!answered_by_kind(vm, cache.atom));
-        next.aux = pack_kind(IcKind::Megamorphic) | (named << 8);
+        next.set_slot_aux(0, pack_kind(IcKind::Megamorphic) | (named << 8));
         return next;
     }
     // A site often runs while objects are being filled, and sees their final shape last. That is
     // the one it goes on to meet, so the newest entry is the first one to be compared.
     table.entries[..=position].rotate_right(1);
     table.entries[0] = entry;
-    table.len = table.len.max(position as u8 + 1);
     if polymorphic {
-        store_pic(vm, chunk, cache.slot_or_pic, &table);
+        store_pic(vm, chunk, cache.slot_or_pic(), &table);
     } else {
         let Some(index) = alloc_pic(vm, chunk, &table) else {
             return cache;
         };
-        next.slot_or_pic = index;
+        next.set_slot_or_pic(index);
     }
-    next.aux = pack_kind(IcKind::Polymorphic);
+    next.set_aux(pack_kind(IcKind::Polymorphic));
     next
 }
 
@@ -387,12 +375,7 @@ fn populate_set_ic(
         let mono = cache.kind() == IcKind::Uninitialized
             || (cache.kind() == IcKind::TransitionInline && cache.shape == before_shape);
         if mono {
-            let next = InlineCache {
-                shape: header.shape,
-                slot_or_pic: slot,
-                aux,
-                ..cache
-            };
+            let next = InlineCache::with_fields(cache.atom, header.shape, slot, aux);
             return store_next(vm, chunk, ic_index, next);
         }
         let entry = make_entry(header.shape, slot, aux);
@@ -416,12 +399,8 @@ fn populate_set_ic(
         && !entry.0.is_accessor()
         && entry.0.is_writable()
     {
-        let next = InlineCache {
-            shape: ShapeId::DICT,
-            slot_or_pic: 0,
-            aux: pack_kind(IcKind::Dictionary),
-            ..cache
-        };
+        let next =
+            InlineCache::with_fields(cache.atom, ShapeId::DICT, 0, pack_kind(IcKind::Dictionary));
         return store_next(vm, chunk, ic_index, next);
     }
     cache
@@ -469,7 +448,7 @@ fn prop_ic_common(
     {
         return result;
     }
-    let entered = if may_have_accessor(cache.aux) {
+    let entered = if may_have_accessor(cache.aux()) {
         if live {
             match enter_getter(vm, host, cache, obj, dest, instr_pc, chunk, ic_index) {
                 Entered::Entered => return OpResult::Caught,
@@ -604,7 +583,7 @@ fn get_prop_ic_with(
                 && let Some(kind) = primitive_member_kind(vm, obj, cache.atom)
             {
                 let mut next = cache;
-                next.aux = pack_kind(kind);
+                next.set_aux(pack_kind(kind));
                 store_ic(vm, chunk, ic_index, next);
             }
             OpResult::Value(value)
@@ -646,7 +625,7 @@ pub(crate) fn set_prop_ic(
     }
     let strict = is_strict_frame(vm);
     // A definition replaces an accessor, but it can share its cache with an assignment.
-    let entered = if !defines && may_have_accessor(cache.aux) {
+    let entered = if !defines && may_have_accessor(cache.aux()) {
         match enter_setter(vm, cache, target, value, instr_pc, chunk, ic_index) {
             Entered::Entered => return OpResult::Caught,
             other => other,
@@ -692,8 +671,8 @@ pub(crate) fn set_prop_ic(
                 let result = try_set_entry(
                     vm,
                     cache.kind(),
-                    cache.aux,
-                    cache.slot_or_pic,
+                    cache.aux(),
+                    cache.slot_or_pic(),
                     id,
                     header,
                     value,
@@ -702,17 +681,19 @@ pub(crate) fn set_prop_ic(
                 );
                 result == SetTry::Hit
             }
-        } else if let Some(table) = load_pic(vm, chunk, cache.slot_or_pic) {
+        } else if let Some(table) = load_pic(vm, chunk, cache.slot_or_pic()) {
             let mut hit = false;
-            for index in 0..usize::from(table.len) {
-                let entry = &table.entries[index];
-                if entry.shape != header.shape {
+            for entry in &table.entries {
+                if entry.is_empty() {
+                    break;
+                }
+                if entry.shape() != header.shape {
                     continue;
                 }
                 let result = try_set_entry(
                     vm,
                     entry_kind(entry),
-                    entry.aux,
+                    entry.aux(),
                     entry.slot_or_target,
                     id,
                     header,

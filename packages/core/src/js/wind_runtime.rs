@@ -514,7 +514,7 @@ fn collect_swept(context: &mut RealmContext) -> usize {
 }
 
 fn pic_size(pic: &PicTable) -> usize {
-    usize::from(pic.len) * std::mem::size_of::<PicEntry>()
+    pic.len() * std::mem::size_of::<PicEntry>()
 }
 
 #[cfg(test)]
