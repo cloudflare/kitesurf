@@ -6,16 +6,17 @@
 //! Returning `Option<Resume>` avoids leaving the inner interpreter loop and reloading the frame.
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{IcKind, InlineCache};
-use crate::heap::{ObjHeader, ObjectKind};
-use crate::value::{ObjectId, Value};
+use crate::compiler::bytecode::{Entry, IcKind, InlineCache};
+use crate::heap::ObjectKind;
+use crate::value::{ObjectId, ShapeId, Value};
 
 use super::super::super::call_cold::is_private_atom;
 use super::super::super::dispatch_cold::Resume;
-use super::super::super::frame::{FRAME_IS_TRAP, NO_RESULT};
+use super::super::super::frame::{FRAME_IS_TRAP, MAX_CALL_DEPTH, NO_RESULT};
 use super::super::super::ic::{
-    GETTER_SLOTS, accessor_target_at, accessor_target_ordinary, note_getter_miss,
-    pic_accessor_slot, proto_accessor,
+    GETTER_SLOTS, accessor_target_at, accessor_target_ordinary, getter_pair_base,
+    is_absent_in_shape, note_getter_miss, pic_accessor_slot, place, proto_accessor,
+    record_accessor,
 };
 use super::super::super::property::atom_key_value;
 use super::super::super::{Vm, plain_object};
@@ -29,7 +30,7 @@ pub(crate) fn enter_prop_get_fast(
     vm: &mut Vm,
     cache: &InlineCache,
     obj: Value,
-    dest: u8,
+    dest: u16,
     resume_pc: u32,
 ) -> Option<Resume> {
     let id = obj.as_object()?;
@@ -40,7 +41,7 @@ pub(crate) fn enter_prop_get_fast(
         if ((g1[1] >> 16) & 0xFF) == ObjectKind::Proxy as u64 {
             return enter_proxy_get(vm, obj, g1[0] as u32, cache.atom, dest, resume_pc);
         }
-        return enter_prop_other(vm, cache, id, obj, None, u16::from(dest), resume_pc);
+        return enter_prop_other(vm, cache, id, obj, None, dest, resume_pc);
     }
     let Some(&[g0, g1]) = vm.heap.cells.get(id.raw() as usize..id.raw() as usize + 2) else {
         return None;
@@ -58,7 +59,7 @@ pub(crate) fn enter_prop_get_fast(
         return if kind == ObjectKind::Proxy as u64 {
             enter_proxy_get(vm, obj, g1[0] as u32, cache.atom, dest, resume_pc)
         } else {
-            enter_prop_other(vm, cache, id, obj, None, u16::from(dest), resume_pc)
+            enter_prop_other(vm, cache, id, obj, None, dest, resume_pc)
         };
     }
     let limit = vm.heap.call_limit();
@@ -73,13 +74,7 @@ pub(crate) fn enter_prop_get_fast(
         return None;
     };
     Some(push_accessor_known(
-        vm,
-        &target,
-        obj,
-        None,
-        u16::from(dest),
-        base,
-        resume_pc,
+        vm, &target, obj, None, dest, base, resume_pc,
     ))
 }
 
@@ -135,8 +130,6 @@ pub(crate) fn enter_prop_set_fast(
     ))
 }
 
-#[cold]
-#[inline(never)]
 fn enter_prop_other(
     vm: &mut Vm,
     cache: &InlineCache,
@@ -152,51 +145,113 @@ fn enter_prop_other(
     if depth >= caller.call_depth(limit) {
         return None;
     }
-    let header = vm.heap.header(id);
+    let base = caller.reg_end() as usize;
+    let Some(&[g0, g1]) = vm.heap.cells.get(id.raw() as usize..id.raw() as usize + 2) else {
+        return None;
+    };
+    let word0 = g0[0];
+    let shape = ShapeId(word0 as u32);
+    let kind_raw = (g1[1] >> 16) & 0xFF;
+    let is_setter = argument.is_some();
     if cache.aux() == IcKind::Accessor as u32
         && cache.slot_or_pic() < GETTER_SLOTS
-        && header.shape == cache.shape
+        && shape == cache.shape
     {
-        let is_setter = argument.is_some();
-        let Some(target) =
-            accessor_target_at(vm, header, id, cache.atom, cache.slot_or_pic(), is_setter)
-        else {
+        let Some(target) = accessor_target_at(
+            vm,
+            vm.heap.header(id),
+            id,
+            cache.atom,
+            cache.slot_or_pic(),
+            is_setter,
+        ) else {
             note_getter_miss(vm);
             return None;
         };
-        return Some(push_accessor(vm, &target, obj, argument, dest, resume_pc));
+        return Some(push_accessor_known(
+            vm, &target, obj, argument, dest, base, resume_pc,
+        ));
     }
-    enter_multi_accessor(vm, cache, header, id, obj, argument, dest, resume_pc)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn enter_multi_accessor(
-    vm: &mut Vm,
-    cache: &InlineCache,
-    header: ObjHeader,
-    id: ObjectId,
-    obj: Value,
-    argument: Option<Value>,
-    dest: u16,
-    resume_pc: u32,
-) -> Option<Resume> {
     let kind = cache.aux() & 0xFF;
-    let is_setter = argument.is_some();
     if kind == IcKind::Polymorphic as u32 {
-        let chunk = vm.frames.last()?.chunk();
-        let slot = pic_accessor_slot(vm, chunk, cache.slot_or_pic(), header.shape)?;
-        let Some(target) = accessor_target_at(vm, header, id, cache.atom, slot, is_setter) else {
+        let slot = pic_accessor_slot(cache.slot_or_pic(), shape)?;
+        let target = if kind_raw == ObjectKind::Ordinary as u64 {
+            accessor_target_ordinary(vm, word0, id, cache.atom, slot, is_setter)
+        } else {
+            accessor_target_at(vm, vm.heap.header(id), id, cache.atom, slot, is_setter)
+        };
+        let Some(target) = target else {
             if slot < GETTER_SLOTS {
                 note_getter_miss(vm);
             }
             return None;
         };
-        return Some(push_accessor(vm, &target, obj, argument, dest, resume_pc));
+        return Some(push_accessor_known(
+            vm, &target, obj, argument, dest, base, resume_pc,
+        ));
     }
     if kind != IcKind::Megamorphic as u32 || cache.aux_meta() == 0 {
         return None;
     }
-    let found = proto_accessor(vm, id, cache.atom, true)
+    let target = if kind_raw == ObjectKind::Ordinary as u64 {
+        probe_ordinary_accessor(vm, id, word0, shape, cache.atom, is_setter, true)
+    } else {
+        None
+    }
+    .or_else(|| resolve_accessor_miss(vm, id, cache.atom, is_setter))?;
+    Some(push_accessor_known(
+        vm, &target, obj, argument, dest, base, resume_pc,
+    ))
+}
+
+#[inline(always)]
+fn probe_ordinary_accessor(
+    vm: &mut Vm,
+    id: ObjectId,
+    word0: u64,
+    shape: ShapeId,
+    atom: Atom,
+    is_setter: bool,
+    use_last_absent: bool,
+) -> Option<Target> {
+    if atom == vm.atom_prototype {
+        return None;
+    }
+    let absent = shape == ShapeId::EMPTY
+        || (shape.is_dynamic()
+            && if use_last_absent {
+                is_absent_in_shape(vm, shape, atom)
+            } else {
+                place(vm, shape, atom).is_none()
+            });
+    if absent {
+        let proto = ObjectId::from_raw((word0 >> 32) as u32)?;
+        return accessor_target_ordinary(
+            vm,
+            word0,
+            id,
+            atom,
+            getter_pair_base(proto.raw(), atom),
+            is_setter,
+        );
+    }
+    if shape == ShapeId::DICT {
+        return accessor_target_ordinary(
+            vm,
+            word0,
+            id,
+            atom,
+            getter_pair_base(id.raw(), atom),
+            is_setter,
+        );
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_accessor_miss(vm: &mut Vm, id: ObjectId, atom: Atom, is_setter: bool) -> Option<Target> {
+    let found = proto_accessor(vm, id, atom, true)
         .filter(|acc| acc.getter.to_bits() != acc.setter.to_bits())?;
     let func = if is_setter {
         found.setter
@@ -204,20 +259,94 @@ fn enter_multi_accessor(
         found.getter
     };
     let target = find_plain(vm, func.as_object()?)?;
-    Some(push_accessor(vm, &target, obj, argument, dest, resume_pc))
+    record_accessor(vm, id, atom, target, is_setter);
+    Some(target)
 }
 
-#[inline(always)]
-fn push_accessor(
+#[inline(never)]
+pub(crate) fn reflect_get_packed(
     vm: &mut Vm,
-    target: &Target,
-    object: Value,
-    argument: Option<Value>,
-    dest: u16,
+    window: usize,
+    a: u8,
+    argc: u8,
     resume_pc: u32,
-) -> Resume {
-    let base = vm.register_top();
-    push_accessor_known(vm, target, object, argument, dest, base, resume_pc)
+    first: Value,
+    second: Value,
+) -> u64 {
+    let Some(id) = first.as_object() else {
+        return Value::EMPTY.to_bits();
+    };
+    let atom = match second.as_symbol() {
+        Some(symbol) => Atom::from_symbol(symbol),
+        None => match second.as_string() {
+            Some(text) => super::super::super::ops::string_to_atom(vm, text),
+            None => return Value::EMPTY.to_bits(),
+        },
+    };
+    if let Some(value) = plain_object::read_cached(vm, id, atom) {
+        return value.to_bits();
+    }
+    let receiver = if argc >= 3 {
+        vm.regs.get(window + 4).copied().unwrap_or(Value::UNDEFINED)
+    } else {
+        first
+    };
+    if enter_reflect_getter(vm, id, atom, receiver, a, resume_pc) {
+        super::super::super::packed::Packed::from_call(super::super::super::CallOutcome::Pushed)
+            .to_bits()
+    } else {
+        Value::EMPTY.to_bits()
+    }
+}
+
+fn enter_reflect_getter(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: Atom,
+    receiver: Value,
+    dest: u8,
+    resume_pc: u32,
+) -> bool {
+    if is_private_atom(atom) {
+        return false;
+    }
+    let Some(caller) = vm.frames.last() else {
+        return false;
+    };
+    if vm.frames.len() >= caller.call_depth(MAX_CALL_DEPTH) {
+        return false;
+    }
+    let base = caller.reg_end() as usize;
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary
+        || (header.elements.is_some()
+            && super::super::super::property_cold::atom_index(vm, atom).is_some())
+    {
+        return false;
+    }
+    let proto = header.proto.map_or(0, ObjectId::raw);
+    let word0 = u64::from(header.shape.0) | (u64::from(proto) << 32);
+    let target = probe_ordinary_accessor(vm, id, word0, header.shape, atom, false, false)
+        .or_else(|| resolve_accessor_miss(vm, id, atom, false));
+    let Some(target) = target else {
+        return false;
+    };
+    if !receiver.is_object() && target.entry.has(Entry::CONVERTS_THIS) {
+        return false;
+    }
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_pc(resume_pc);
+    }
+    start::push(
+        vm,
+        &target,
+        Place {
+            ret_dst: u16::from(dest),
+            ..Place::new(base, 0)
+        },
+    );
+    vm.regs[base] = receiver;
+    true
 }
 
 #[inline(always)]
@@ -251,7 +380,7 @@ fn enter_proxy_get(
     proxy: Value,
     payload: u32,
     atom: Atom,
-    dest: u8,
+    dest: u16,
     resume_pc: u32,
 ) -> Option<Resume> {
     if is_private_atom(atom) {
@@ -277,7 +406,7 @@ fn enter_proxy_get(
         caller.set_pc_with_upvals_len(resume_pc, super::super::super::slot::active_upvals_len());
     }
     let place = Place {
-        ret_dst: u16::from(dest),
+        ret_dst: dest,
         flags: FRAME_IS_TRAP,
         ..Place::new(base, 3)
     };

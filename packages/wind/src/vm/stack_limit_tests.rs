@@ -234,13 +234,15 @@ fn property_accessors_charge_three_stack_units() {
     let atom = realm.vm.intern("probe");
     let value = realm.vm.register_native(atom, probe as NativeFnPtr);
     realm.vm.declare_global(atom, value, true);
+    // Plain `Reflect.get(o, "x")` runs in-loop with zero native stack growth; pass a
+    // primitive receiver so the sloppy getter exercises `get_on_object_with`'s weight.
     let source = r#"
         const o = {
           get x() { return probe(); },
           set y(v) { globalThis.__w = probe(); },
         };
         const p = Object.create(o);
-        const w1 = Reflect.get(o, "x");
+        const w1 = Reflect.get(o, "x", 1);
         Object.assign(o, { y: 1 });
         const w2 = globalThis.__w;
         Object.assign(p, { y: 1 });

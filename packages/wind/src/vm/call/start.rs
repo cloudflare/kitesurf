@@ -7,13 +7,15 @@
 
 use core::num::NonZeroU32;
 
-use crate::builtins::function::FLAG_BOUND;
+use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
 use crate::compiler::bytecode::{ChunkBody, ChunkStorage, Entry};
 use crate::heap::{FLAG_CTOR, ObjectKind};
 use crate::value::{ChunkId, ObjectId, Value};
 
 use super::super::Vm;
+use super::super::dispatch_cold::Resume;
 use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_STRICT};
+use super::enter::resolve_bound_target;
 
 /// Registers added at once when the stack of registers is full. All but one of many calls then
 /// have to compare two numbers and nothing else.
@@ -80,8 +82,67 @@ pub(super) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, 
 
 /// Built-ins that create a closure themselves do not all name its code.
 #[cold]
-fn unnamed_chunk(vm: &Vm, index: u32) -> Option<ChunkId> {
+pub(super) fn unnamed_chunk(vm: &Vm, index: u32) -> Option<ChunkId> {
     vm.heap.closures.get_raw(index)?.chunk
+}
+
+/// Enters a bound plain closure with 1 or 2 bound arguments without leaving `run_u32`.
+/// Writes receiver and shifted arguments after `push` so `regs_limit` is respected.
+#[inline(never)]
+pub(super) fn push_bound_args(
+    vm: &mut Vm,
+    index: u32,
+    caller_base: usize,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+    own: usize,
+) -> Option<Resume> {
+    if own > 2 {
+        return None;
+    }
+    let (b0, b1) = {
+        let upvalues = &vm.heap.closures.get_raw(index)?.upvalues;
+        let b0 = vm.heap.upvalues.get_raw(upvalues[BOUND_CELLS].raw())?.value;
+        let b1 = if own == 2 {
+            vm.heap
+                .upvalues
+                .get_raw(upvalues[BOUND_CELLS + 1].raw())?
+                .value
+        } else {
+            Value::UNDEFINED
+        };
+        (b0, b1)
+    };
+    let (target, this) = resolve_bound_target(vm, index)?;
+    let base = caller_base + usize::from(a) + 1;
+    let argc = usize::from(argc);
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_pc(resume_pc);
+    }
+    let place = Place {
+        ret_dst: u16::from(a),
+        ..Place::new(base, own + argc)
+    };
+    let frame = push(vm, &target, place);
+    vm.regs[base] = this;
+    let given = base + 1;
+    match argc {
+        0 => {}
+        1 => vm.regs[given + own] = vm.regs[given],
+        2 => {
+            let a0 = vm.regs[given];
+            let a1 = vm.regs[given + 1];
+            vm.regs[given + own] = a0;
+            vm.regs[given + own + 1] = a1;
+        }
+        _ => vm.regs.copy_within(given..given + argc, given + own),
+    }
+    vm.regs[given] = b0;
+    if own == 2 {
+        vm.regs[given + 1] = b1;
+    }
+    Some(Resume::at_code(vm, &frame, target.code))
 }
 
 /// Looks up what a frame needs. `flags` are those of `Entry`, one of which the code must have,

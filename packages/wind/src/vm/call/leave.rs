@@ -5,14 +5,17 @@
 //! Returns that stay in the interpreter loop. The frame of the caller has everything the loop
 //! needs to go on, so a plain return reads two frames and little else.
 
+use crate::compiler::bytecode::decode_b;
+use crate::host::HostHooks;
 use crate::value::Value;
 
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{
     FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_ASYNC, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY,
     FRAME_IS_GENERATOR, FRAME_IS_INVOKE, FRAME_IS_ROUND, FRAME_IS_SAMPLED, FRAME_IS_STRICT,
-    FRAME_IS_SUPER, FRAME_IS_TRAP, NO_RESULT,
+    FRAME_IS_SUPER, FRAME_IS_TRAP, METHOD_GET_DST, NO_RESULT,
 };
+use super::super::indexed_ops::Ran;
 use super::super::{Vm, exception, upvalue};
 use super::{chunk_is_derived_ctor, instance};
 
@@ -25,6 +28,7 @@ const LEAVES_LOOP: u16 =
 /// straight to PC 0 without reading `vm.frames` again.
 pub(crate) enum FastReturn {
     Resumed(Resume),
+    CallMethod(u8),
     Rewound,
     Slow,
 }
@@ -71,10 +75,61 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> FastReturn {
         return FastReturn::Slow;
     };
     let resume = Resume::at_regs(regs, caller);
-    if ret_dst != NO_RESULT {
+    if ret_dst < METHOD_GET_DST {
         resume.pin.set_reg(usize::from(ret_dst), value);
+    } else if ret_dst != NO_RESULT {
+        return finish_method_get(vm, value, ret_dst as u8);
     }
     FastReturn::Resumed(resume)
+}
+
+#[inline(never)]
+fn finish_method_get(vm: &mut Vm, value: Value, a: u8) -> FastReturn {
+    let Some(caller) = vm.frames.last().copied() else {
+        return FastReturn::CallMethod(a);
+    };
+    let resume_pc = caller.pc();
+    let instr_pc = resume_pc.saturating_sub(1);
+    let word = super::super::dispatch_cold::active_chunk_body()
+        .code
+        .get(instr_pc as usize)
+        .copied();
+    if let Some(word) = word
+        && let Some(callee_id) = value.as_object()
+        && let Some(res) =
+            super::enter::push_closure_fast::<true>(vm, callee_id, a, decode_b(word), resume_pc)
+    {
+        return FastReturn::Resumed(res);
+    }
+    let slot = caller.reg_base() as usize + usize::from(a);
+    if slot < vm.regs.len() {
+        vm.regs[slot] = value;
+    }
+    FastReturn::CallMethod(a)
+}
+
+#[inline(never)]
+pub(crate) fn finish_method_call(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, a: u8) -> Ran {
+    let Some(caller) = vm.frames.last().copied() else {
+        return Ran::Unhandled;
+    };
+    let resume_pc = caller.pc();
+    let instr_pc = resume_pc.saturating_sub(1);
+    let Some(word) = vm
+        .chunks
+        .get(caller.chunk())
+        .and_then(|chunk| chunk.as_resident())
+        .and_then(|body| body.code.get(instr_pc as usize))
+        .copied()
+    else {
+        return Ran::Unhandled;
+    };
+    let slot = caller.reg_base() as usize + usize::from(a);
+    let callee = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
+    match super::call_known(vm, host, callee, a, decode_b(word), instr_pc, resume_pc) {
+        Ran::Done | Ran::Caught => Ran::Caught,
+        Ran::Unhandled => Ran::Unhandled,
+    }
 }
 
 /// Finishes traps, constructors, and cold frames in one call.

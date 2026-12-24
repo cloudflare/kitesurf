@@ -211,7 +211,8 @@ pub(super) fn view_elsewhere(
         return read_typed_length_slow(vm, aux, cache.atom, id, proto);
     }
     if kind == IcKind::Megamorphic as u32 && aux >> 8 != 0 {
-        proto_cache::find_by_name(vm, id, cache.atom)
+        let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+        proto_cache::find_by_name(vm, cells, id, cache.atom)
     } else {
         Value::EMPTY
     }

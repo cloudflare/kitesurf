@@ -565,12 +565,12 @@ fn take_shortcut(
             vm, host, shortcut, window, argc, this, first, second,
         );
     }
+    if shortcut == Shortcut::REFLECT_GET {
+        return super::accessor::reflect_get_packed(vm, window, a, argc, resume_pc, first, second);
+    }
     #[cfg(test)]
     let before = footprint(vm);
-    let reflect = matches!(
-        shortcut,
-        Shortcut::REFLECT_GET | Shortcut::REFLECT_HAS | Shortcut::REFLECT_SET
-    );
+    let reflect = matches!(shortcut, Shortcut::REFLECT_HAS | Shortcut::REFLECT_SET);
     let value = if reflect {
         reflect_shortcut(vm, shortcut, window, argc, first, second)
     } else {
@@ -871,10 +871,7 @@ fn reflect_shortcut(
     if shortcut == Shortcut::REFLECT_SET {
         return reflect_set(vm, window, argc, first, id, atom).unwrap_or(Value::EMPTY);
     }
-    if shortcut == Shortcut::REFLECT_HAS {
-        return plain_object::has_cached(vm, id, atom).map_or(Value::EMPTY, bool_value);
-    }
-    plain_object::read_cached(vm, id, atom).unwrap_or(Value::EMPTY)
+    plain_object::has_cached(vm, id, atom).map_or(Value::EMPTY, bool_value)
 }
 
 #[inline(always)]

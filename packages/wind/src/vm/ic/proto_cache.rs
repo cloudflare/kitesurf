@@ -88,28 +88,23 @@ pub(super) struct Entry<T> {
     pub(super) key: Key,
     value: T,
 }
-
 #[derive(Clone, Copy)]
 struct Addition {
     subject: u64,
     epoch: u32,
 }
-
 impl Addition {
     const EMPTY: Self = Self {
         subject: 0,
         epoch: 0,
     };
 }
-
 const NO_SLOT: u32 = u32::MAX;
-
 #[inline(always)]
 fn pack_slot(slot: Option<PropSlot>) -> u32 {
     let Some(slot) = slot else { return NO_SLOT };
     u32::from(slot.offset) | (u32::from(slot.flags.0) << 16)
 }
-
 #[inline(always)]
 fn unpack_slot(packed: u32) -> Option<PropSlot> {
     (packed != NO_SLOT).then_some(PropSlot {
@@ -117,7 +112,6 @@ fn unpack_slot(packed: u32) -> Option<PropSlot> {
         flags: crate::shape::PropertyFlags((packed >> 16) as u8),
     })
 }
-
 /// Where a shape has a property, if at all. A shape never changes and no other one gets its
 /// number, so unlike everything else here this never becomes wrong.
 #[derive(Clone, Copy)]
@@ -125,14 +119,12 @@ pub(super) struct Place {
     pub(super) subject: u64,
     slot: u32,
 }
-
 impl Place {
     const EMPTY: Self = Self {
         subject: 0,
         slot: NO_SLOT,
     };
 }
-
 impl Key {
     const EMPTY: Self = Self {
         subject: 0,
@@ -140,14 +132,12 @@ impl Key {
         above: false,
     };
 }
-
 impl Entry<Value> {
     const EMPTY: Self = Self {
         key: Key::EMPTY,
         value: Value::UNDEFINED,
     };
 }
-
 impl Entry<Accessor> {
     const EMPTY: Self = Self {
         key: Key::EMPTY,
@@ -157,7 +147,6 @@ impl Entry<Accessor> {
         },
     };
 }
-
 /// Boxed because embedders move the `Vm` in and out of its owner around host callbacks,
 /// and the table would otherwise be copied each time. Tables are allocated on first insert.
 pub(crate) struct ProtoCache {
@@ -165,24 +154,22 @@ pub(crate) struct ProtoCache {
     accessors: Option<Box<[Entry<Accessor>]>>,
     additions: Option<Box<[Addition]>>,
     pub(super) places: Option<Box<[Place]>>,
+    pub(super) last_absent: u64,
     pub(super) indices: [Indices; INDEX_CHAINS],
     pub(super) dv_byte_length_epoch: u64,
     getters: Option<Box<[GetterEntry]>>,
     typed_lengths: Option<Box<[u64; TYPED_LENGTHS]>>,
     getter_misses: u64,
 }
-
 fn table<T: Copy, const N: usize>(slot: &mut Option<Box<[T]>>, empty: T) -> &mut [T] {
     slot.get_or_insert_with(|| vec![empty; N].into_boxed_slice())
 }
-
 /// Clears a table that was allocated already and leaves a missing one missing.
 fn clear_table<T: Copy>(slot: &mut Option<Box<[T]>>, empty: T) {
     if let Some(entries) = slot.as_deref_mut() {
         entries.fill(empty);
     }
 }
-
 impl ProtoCache {
     pub(crate) fn empty() -> Self {
         Self {
@@ -190,6 +177,7 @@ impl ProtoCache {
             accessors: None,
             additions: None,
             places: None,
+            last_absent: u64::MAX,
             indices: [Indices::EMPTY; INDEX_CHAINS],
             dv_byte_length_epoch: u64::MAX,
             getters: None,
@@ -211,6 +199,7 @@ impl ProtoCache {
         clear_table(&mut self.accessors, Entry::<Accessor>::EMPTY);
         clear_table(&mut self.additions, Addition::EMPTY);
         clear_table(&mut self.places, Place::EMPTY);
+        self.last_absent = u64::MAX;
         self.indices.fill(Indices::EMPTY);
         self.dv_byte_length_epoch = u64::MAX;
         clear_table(&mut self.getters, GetterEntry::EMPTY);
@@ -235,14 +224,12 @@ impl ProtoCache {
         self.getter_misses
     }
 }
-
 impl Clone for ProtoCache {
     /// Every table is a pure cache invalidated by epochs, so a clone starts empty.
     fn clone(&self) -> Self {
         Self::empty()
     }
 }
-
 /// Whether assigning `atom` to an object that lacks it, and inherits from `start`, creates an
 /// own property. A setter, a read-only value or a proxy on the chain decides otherwise.
 #[inline]
@@ -267,24 +254,29 @@ pub(super) fn index_of(id: u32, atom: Atom) -> usize {
 
 /// Finds a property of a shape. A site that has met more shapes than it can hold asks this
 /// every time, and searching the shape itself takes several times as long.
-#[inline(never)]
-fn place_packed(vm: &mut Vm, shape: ShapeId, atom: Atom) -> u32 {
+#[inline(always)]
+fn place_inline(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot> {
     if !shape.is_dynamic() {
-        return NO_SLOT;
+        return None;
     }
-    let subject = subject(shape.0, atom);
+    let subj = subject(shape.0, atom);
     let index = index_of(shape.0, atom) & !1;
     if let Some(places) = vm.proto_cache.places.as_deref() {
         let first = places[index];
-        if first.subject == subject {
-            return first.slot;
+        if first.subject == subj {
+            return unpack_slot(first.slot);
         }
         let second = places[index ^ 1];
-        if second.subject == subject {
-            return second.slot;
+        if second.subject == subj {
+            return unpack_slot(second.slot);
         }
     }
-    place_miss(vm, shape, atom, subject, index)
+    unpack_slot(place_miss(vm, shape, atom, subj, index))
+}
+
+#[inline(never)]
+fn place_packed(vm: &mut Vm, shape: ShapeId, atom: Atom) -> u32 {
+    pack_slot(place_inline(vm, shape, atom))
 }
 
 #[cold]
@@ -303,6 +295,18 @@ fn place_miss(vm: &mut Vm, shape: ShapeId, atom: Atom, subject: u64, index: usiz
 #[inline(always)]
 pub(crate) fn place(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot> {
     unpack_slot(place_packed(vm, shape, atom))
+}
+
+#[inline(always)]
+pub(crate) fn is_absent_in_shape(vm: &mut Vm, shape: ShapeId, atom: Atom) -> bool {
+    let key = subject(shape.0, atom);
+    (vm.proto_cache.last_absent != u64::MAX && vm.proto_cache.last_absent == key)
+        || place(vm, shape, atom).is_none()
+}
+
+#[inline(always)]
+pub(crate) fn getter_pair_base(holder: u32, atom: Atom) -> u32 {
+    ((index_of(holder, atom) & (GETTERS - 1)) & !1) as u32
 }
 
 #[inline(always)]
@@ -560,17 +564,17 @@ pub(crate) fn record_accessor(
             | if found.key.above { ACCESSOR_ABOVE } else { 0 };
         (start, found.key.epoch, flags)
     };
-    let pair_base = (index_of(holder.raw(), atom) & (GETTERS - 1)) & !1;
+    let pair_base = getter_pair_base(holder.raw(), atom);
     let slot = if is_setter { pair_base ^ 1 } else { pair_base };
     let getters = table::<GetterEntry, GETTERS>(&mut vm.proto_cache.getters, GetterEntry::EMPTY);
-    getters[slot] = GetterEntry {
+    getters[slot as usize] = GetterEntry {
         subject: subject(holder.raw(), atom),
         epoch,
         code_epoch: vm.chunks.evictions(),
         target: Some(target),
         flags,
     };
-    Some(pair_base as u32)
+    Some(pair_base)
 }
 
 fn insert<T: Copy, const N: usize>(
@@ -612,7 +616,9 @@ fn search_value(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
 
 #[inline(never)]
 fn search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Found> {
-    if let Some(value) = probe::<Value, ENTRIES>(vm, &vm.proto_cache.entries, start, atom) {
+    if let Some(value) = probe::<Value, ENTRIES>(vm, &vm.proto_cache.entries, start, atom)
+        && !value.is_empty()
+    {
         return Some(Found::Data(value));
     }
     search_after_entries_miss(vm, start, atom)
@@ -620,9 +626,21 @@ fn search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Found> {
 
 #[inline(never)]
 fn search_after_entries_miss(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Found> {
-    if let Some(accessor) = probe::<Accessor, ACCESSORS>(vm, &vm.proto_cache.accessors, start, atom)
+    if let Some(hit) =
+        probe_entry::<Accessor, ACCESSORS>(vm, &vm.proto_cache.accessors, start, atom)
     {
-        return Some(Found::Accessor(accessor));
+        let entries =
+            table::<Entry<Value>, ENTRIES>(&mut vm.proto_cache.entries, Entry::<Value>::EMPTY);
+        insert::<Value, ENTRIES>(
+            entries,
+            start,
+            atom,
+            Entry {
+                key: hit.key,
+                value: Value::EMPTY,
+            },
+        );
+        return Some(Found::Accessor(hit.value));
     }
     let (owner, found) = resolve(vm, start, atom)?;
     watch(vm, start, owner);
@@ -642,6 +660,16 @@ fn search_after_entries_miss(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option
             let accessors =
                 table::<Entry<Accessor>, ACCESSORS>(&mut cache.accessors, Entry::<Accessor>::EMPTY);
             insert::<Accessor, ACCESSORS>(accessors, start, atom, Entry { key, value });
+            let entries = table::<Entry<Value>, ENTRIES>(&mut cache.entries, Entry::<Value>::EMPTY);
+            insert::<Value, ENTRIES>(
+                entries,
+                start,
+                atom,
+                Entry {
+                    key,
+                    value: Value::EMPTY,
+                },
+            );
         }
     }
     Some(found)
@@ -812,33 +840,68 @@ fn judge(vm: &Vm, header: ObjHeader, atom: Atom, own: Option<OwnEntry>) -> Own {
 
 #[inline(never)]
 pub(crate) fn lookup(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Value> {
-    answer(find_by_name(vm, id, atom))
+    let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+    answer(find_by_name(vm, cells, id, atom))
 }
 
 /// Dictionaries all have the same shape, and a full site has no room for another one. In both
 /// cases the shape decides nothing, so the receiver itself is searched before its prototypes.
 #[inline(never)]
-pub(super) fn find_by_name(vm: &mut Vm, id: ObjectId, atom: Atom) -> Value {
-    let header = vm.heap.header(id);
-    if computes_properties(header) {
+pub(super) fn find_by_name(vm: &mut Vm, cells: *mut u64, id: ObjectId, atom: Atom) -> Value {
+    let word0 = super::header_word(cells, id, 0);
+    let word3 = super::header_word(cells, id, 3);
+    let shape = ShapeId(word0 as u32);
+    let kind_raw = (word3 >> 16) & 0xFF;
+    if kind_raw == ObjectKind::Host as u64
+        || kind_raw == ObjectKind::Proxy as u64
+        || shape == ShapeId::PROXY
+    {
         return Value::EMPTY;
     }
-    // Only functions have a say in what their own `prototype` is. For all other names the place
-    // of the property is the whole answer, and that is what most sites get here for.
-    let missing = if header.shape == ShapeId::EMPTY {
-        !creates_on_first_use(vm, header, atom)
-    } else if header.shape.is_dynamic() && atom != vm.atom_prototype {
-        match place(vm, header.shape, atom) {
-            Some(slot) if slot.flags.is_accessor() => return Value::EMPTY,
-            Some(slot) => return read_own_slot(vm, id, header, slot.offset),
-            None => !creates_on_first_use(vm, header, atom),
+    if shape.is_dynamic() && atom != vm.atom_prototype {
+        if let Some(slot) = place_inline(vm, shape, atom) {
+            if slot.flags.is_accessor() {
+                return Value::EMPTY;
+            }
+            let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+            return super::own_value(vm, cells, id, word3, u32::from(slot.offset));
         }
-    } else {
-        match own_property(vm, id, header, atom) {
-            Own::Found(Found::Data(value)) => return value,
-            Own::Found(Found::Accessor(_)) | Own::Other => false,
-            Own::Missing => true,
+        if kind_raw != ObjectKind::Ordinary as u64
+            && creates_on_first_use(vm, vm.heap.header(id), atom)
+        {
+            return Value::EMPTY;
         }
+        let found = match ObjectId::from_raw((word0 >> 32) as u32) {
+            Some(start) => probe_or_search(vm, start, atom),
+            None => Value::EMPTY,
+        };
+        if found.is_empty() {
+            vm.proto_cache.last_absent = subject(shape.0, atom);
+        }
+        return found;
+    }
+    if shape == ShapeId::EMPTY {
+        if kind_raw != ObjectKind::Ordinary as u64
+            && creates_on_first_use(vm, vm.heap.header(id), atom)
+        {
+            return Value::EMPTY;
+        }
+        return match ObjectId::from_raw((word0 >> 32) as u32) {
+            Some(start) => probe_or_search(vm, start, atom),
+            None => Value::EMPTY,
+        };
+    }
+    find_by_name_slow(vm, id, atom)
+}
+
+#[cold]
+#[inline(never)]
+fn find_by_name_slow(vm: &mut Vm, id: ObjectId, atom: Atom) -> Value {
+    let header = vm.heap.header(id);
+    let missing = match own_property(vm, id, header, atom) {
+        Own::Found(Found::Data(value)) => return value,
+        Own::Found(Found::Accessor(_)) | Own::Other => false,
+        Own::Missing => true,
     };
     match header.proto {
         Some(start) if missing => probe_or_search(vm, start, atom),
