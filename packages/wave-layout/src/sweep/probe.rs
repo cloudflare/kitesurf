@@ -159,6 +159,7 @@ impl SweepProbe {
             &mut width_store,
         )
         .run(f32::INFINITY);
+        let styles_cache = (!styles.has_stale()).then(|| styles.into_cache());
         let mut report = String::with_capacity(4096);
         report.push('{');
         let _ = write!(report, "\"quirks\":{}", doc.is_quirks_mode());
@@ -178,6 +179,7 @@ impl SweepProbe {
             report,
             generation,
             styles: style_print(&engine.boxes),
+            styles_cache,
             width: doc.viewport().width.to_bits(),
             box_ids,
             ..Self::default()
@@ -195,14 +197,20 @@ impl SweepProbe {
     ) -> Outcome {
         self.complete = None;
         self.records.live_memo.clear();
-        self.styles_cache = None;
+        if marks.roots.is_empty() && !marks.counters {
+            return Outcome::Covered;
+        }
         let old = OldLayout {
             boxes: &engine.boxes,
             box_ids: &self.box_ids,
         };
-        let mut styles = Styles::new(doc);
+        let cached = match self.styles_cache.take() {
+            Some(cache) if cache.matches(doc) => Styles::with_cache(doc, cache),
+            _ => Styles::new(doc),
+        };
+        let mut styles = cached;
         let mut finder = LineFinder::new(text);
-        update::apply(
+        let outcome = update::apply(
             &mut self.records,
             doc,
             &mut styles,
@@ -210,7 +218,11 @@ impl SweepProbe {
             marks,
             live,
             Some(old),
-        )
+        );
+        if !styles.has_stale() {
+            self.styles_cache = Some(styles.into_cache());
+        }
+        outcome
     }
 
     /// The comparison as JSON.
@@ -294,11 +306,10 @@ impl SweepProbe {
             self.generation,
         );
         (self.stops, self.state_bytes) = (0, 0);
-        self.box_ids = NodeBoxes::default();
-        let box_ids = node_boxes(&engine.boxes);
+        self.box_ids.refill(&engine.boxes);
         let old = OldLayout {
             boxes: &engine.boxes,
-            box_ids: &box_ids,
+            box_ids: &self.box_ids,
         };
         let mut islands = Islands::new(old);
         let cached = if can_keep && print == self.styles {
@@ -359,7 +370,6 @@ impl SweepProbe {
         self.generation = text.fonts.generation();
         self.styles = print;
         self.width = width;
-        self.box_ids = box_ids;
     }
 
     /// Counts and sizes of the last run as JSON, with a hash of all bits that it found.
@@ -502,19 +512,70 @@ fn close_baseline(own: f32, old: Option<f32>) -> bool {
     old.is_none_or(|old| near(own, old))
 }
 
+const RAW_OWN: u16 = 1;
+const RAW_RECT_EXACT: u16 = 1 << 1;
+const RAW_BASE_EXACT: u16 = 1 << 2;
+const RAW_CLOSE_OWN: u16 = 1 << 3;
+const RAW_ELIGIBLE: u16 = 1 << 4;
+const RAW_ROUNDED_SAME: u16 = 1 << 5;
+const RAW_HAS_ID: u16 = 1 << 6;
+const RAW_TINY: u16 = 1 << 7;
+const RAW_CHILD_TINY: u16 = 1 << 8;
+const RAW_WRONG_BELOW: u16 = 1 << 9;
+const RAW_TINY_SEED: u16 = RAW_OWN | RAW_ELIGIBLE | RAW_CLOSE_OWN;
+const RAW_EXACT: u16 = RAW_RECT_EXACT | RAW_BASE_EXACT | RAW_ROUNDED_SAME;
+
 struct Raw<'a> {
     block: &'a BlockRecord,
-    id: Option<FragmentId>,
-    own: bool,
-    rect_exact: bool,
-    base_exact: bool,
-    close_own: bool,
-    eligible: bool,
-    rounded_same: bool,
     page_y: f32,
-    first: Option<f32>,
-    last: Option<f32>,
-    exact: PhysicalRect,
+    flags: u16,
+}
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<Raw<'static>>() <= 12);
+
+fn exact_of(
+    old: OldPage<'_>,
+    records: &Records,
+    block: &BlockRecord,
+    id: Option<FragmentId>,
+) -> PhysicalRect {
+    let mut exact = id.and_then(|id| old.exact_rect(id)).unwrap_or_default();
+    if block.flags & RECORD_ATOMIC == 0 {
+        return exact;
+    }
+    let parent = records
+        .blocks
+        .get(block.parent)
+        .and_then(|parent| old.fragment_of(parent.node));
+    let wrapper = id
+        .and_then(|id| old.fragments.get(id))
+        .and_then(|fragment| fragment.parent);
+    if let (Some(parent), Some(wrapper)) = (parent, wrapper) {
+        if wrapper != parent {
+            if let Some(offset) = old.exact_offset_within(wrapper, parent) {
+                exact.x = offset.0 + exact.x;
+                exact.y = offset.1 + exact.y;
+            }
+        }
+    }
+    exact
+}
+
+fn parent_pos(pos: &[usize], parent: u32) -> Option<usize> {
+    if parent == super::record::NO_RECORD {
+        return None;
+    }
+    let p = *pos.get(parent as usize)?;
+    (p != usize::MAX).then_some(p)
+}
+
+fn old_baselines(old: OldPage<'_>, id: Option<FragmentId>) -> (Option<f32>, Option<f32>) {
+    let fragment = id.and_then(|id| old.fragments.get(id));
+    (
+        fragment.and_then(|old| old.first_baseline()),
+        fragment.and_then(|old| old.last_baseline()),
+    )
 }
 
 fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut String) {
@@ -532,7 +593,7 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
             continue;
         }
         let id = old.fragment_of(block.node);
-        let mut exact = id.and_then(|id| old.exact_rect(id)).unwrap_or_default();
+        let exact = exact_of(old, records, block, id);
         let mut old_rounded = id
             .and_then(|id| old.fragments.get(id))
             .map(|fragment| fragment.border_rect)
@@ -547,17 +608,9 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
                 .and_then(|fragment| fragment.parent);
             if let (Some(parent), Some(wrapper)) = (parent, wrapper) {
                 if wrapper != parent {
-                    if let Some(offset) = old.exact_offset_within(wrapper, parent) {
-                        let x = offset.0 + exact.x;
-                        let y = offset.1 + exact.y;
-                        exact.x = x;
-                        exact.y = y;
-                    }
                     if let Some(offset) = old.fragments.offset_within(wrapper, parent) {
-                        let x = offset.x + old_rounded.x;
-                        let y = offset.y + old_rounded.y;
-                        old_rounded.x = x;
-                        old_rounded.y = y;
+                        old_rounded.x = offset.x + old_rounded.x;
+                        old_rounded.y = offset.y + old_rounded.y;
                     }
                 }
             }
@@ -569,9 +622,7 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
                 hidden.push(hidden_below(doc, old, id, block.node));
             }
         }
-        let old_frag = id.and_then(|id| old.fragments.get(id));
-        let first = old_frag.and_then(|old| old.first_baseline());
-        let last = old_frag.and_then(|old| old.last_baseline());
+        let (first, last) = old_baselines(old, id);
         let rect_exact = bits(block.rect()) == bits(exact);
         let base_exact = (block.first_baseline + 0.0).to_bits()
             == first
@@ -587,78 +638,93 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
             || (!base_exact
                 && close_baseline(block.first_baseline, first)
                 && close_baseline(block.last_baseline, last));
+        let mut flags = 0;
+        if !island {
+            flags |= RAW_OWN;
+        }
+        if rect_exact {
+            flags |= RAW_RECT_EXACT;
+        }
+        if base_exact {
+            flags |= RAW_BASE_EXACT;
+        }
+        if close_own {
+            flags |= RAW_CLOSE_OWN;
+        }
+        if eligible {
+            flags |= RAW_ELIGIBLE;
+        }
+        if rounded_same {
+            flags |= RAW_ROUNDED_SAME;
+        }
+        if id.is_some() {
+            flags |= RAW_HAS_ID;
+        }
         pos[index as usize] = raws.len();
         raws.push(Raw {
             block,
-            id,
-            own: !island,
-            rect_exact,
-            base_exact,
-            close_own,
-            eligible,
-            rounded_same,
             page_y,
-            first,
-            last,
-            exact,
+            flags,
         });
     }
-    let parent_pos = |raw: &Raw<'_>| {
-        if raw.block.parent == super::record::NO_RECORD {
-            return None;
+    for raw in &mut raws {
+        if raw.flags & RAW_TINY_SEED == RAW_TINY_SEED {
+            raw.flags |= RAW_TINY;
         }
-        let p = *pos.get(raw.block.parent as usize)?;
-        (p != usize::MAX).then_some(p)
-    };
-    let mut tiny = vec![false; raws.len()];
-    for (i, raw) in raws.iter().enumerate() {
-        tiny[i] = raw.own && raw.eligible && raw.close_own;
     }
-    let mut child_tiny = vec![false; raws.len()];
     for i in (0..raws.len()).rev() {
-        let raw = &raws[i];
-        if raw.own && raw.close_own && child_tiny[i] {
-            tiny[i] = true;
+        let flags = raws[i].flags;
+        if flags & RAW_OWN != 0 && flags & RAW_CLOSE_OWN != 0 && flags & RAW_CHILD_TINY != 0 {
+            raws[i].flags |= RAW_TINY;
         }
-        if tiny[i] {
-            if let Some(p) = parent_pos(raw) {
-                child_tiny[p] = true;
+        if raws[i].flags & RAW_TINY != 0 {
+            if let Some(p) = parent_pos(&pos, raws[i].block.parent) {
+                raws[p].flags |= RAW_CHILD_TINY;
             }
         }
     }
     for i in 0..raws.len() {
-        let raw = &raws[i];
-        if let Some(p) = parent_pos(raw) {
-            if tiny[p] && raw.own && raw.rect_exact && raw.base_exact {
-                tiny[i] = true;
+        let flags = raws[i].flags;
+        if let Some(p) = parent_pos(&pos, raws[i].block.parent) {
+            if raws[p].flags & RAW_TINY != 0
+                && flags & RAW_OWN != 0
+                && flags & RAW_RECT_EXACT != 0
+                && flags & RAW_BASE_EXACT != 0
+            {
+                raws[i].flags |= RAW_TINY;
             }
         }
     }
-    let mut wrong_below = vec![false; raws.len()];
     for i in (0..raws.len()).rev() {
-        let raw = &raws[i];
-        if raw.id.is_none() || raw.rect_exact || tiny[i] {
+        let flags = raws[i].flags;
+        if flags & RAW_HAS_ID == 0 || flags & RAW_RECT_EXACT != 0 || flags & RAW_TINY != 0 {
             continue;
         }
-        if let Some(p) = parent_pos(raw) {
-            wrong_below[p] = true;
+        if let Some(p) = parent_pos(&pos, raws[i].block.parent) {
+            raws[p].flags |= RAW_WRONG_BELOW;
         }
     }
     let mut roots = Vec::with_capacity(MAX_LISTED);
-    for (i, raw) in raws.iter().enumerate() {
-        if raw.id.is_none() || raw.rect_exact || tiny[i] || wrong_below[i] {
+    for raw in &raws {
+        let flags = raw.flags;
+        if flags & RAW_HAS_ID == 0
+            || flags & RAW_RECT_EXACT != 0
+            || flags & RAW_TINY != 0
+            || flags & RAW_WRONG_BELOW != 0
+        {
             continue;
         }
         if roots.len() >= MAX_LISTED {
             break;
         }
+        let id = old.fragment_of(raw.block.node);
         roots.push(format!(
             "{} parent {:?} own {}: {} instead of {}",
             raw.block.node.raw(),
-            parent_pos(raw).map(|p| raws[p].block.node.raw()),
-            raw.own,
+            parent_pos(&pos, raw.block.parent).map(|p| raws[p].block.node.raw()),
+            flags & RAW_OWN != 0,
             show(raw.block.rect()),
-            show(raw.exact),
+            show(exact_of(old, records, raw.block, id)),
         ));
     }
     let _ = write!(report, ",\"roots\":{roots:?}");
@@ -671,56 +737,60 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
             continue;
         }
         pos_placed += 1;
-        pos_equal += u32::from(raw.rect_exact && raw.base_exact);
+        pos_equal += u32::from(raw.flags & RAW_RECT_EXACT != 0 && raw.flags & RAW_BASE_EXACT != 0);
     }
     let mut tiny_listed = Vec::with_capacity(5);
     let mut listed = Vec::with_capacity(MAX_LISTED);
-    for (i, raw) in raws.iter().enumerate() {
-        if !raw.own {
+    for raw in &raws {
+        let flags = raw.flags;
+        if flags & RAW_OWN == 0 {
             others += 1;
-            others_rounded += u32::from(raw.rounded_same);
+            others_rounded += u32::from(flags & RAW_ROUNDED_SAME != 0);
             continue;
         }
         own += 1;
-        let block = &raw.block;
+        let block = raw.block;
         let name = doc.element(block.node).map_or("", |el| &*el.local_name);
-        if raw.id.is_none() {
+        if flags & RAW_HAS_ID == 0 {
             listed.push(format!("{:?} has no old fragment", block.node));
             continue;
         }
-        if tiny[i] {
+        let id = old.fragment_of(block.node);
+        if flags & RAW_TINY != 0 {
             tiny_count += 1;
             tiny_baselines += 1;
             if tiny_listed.len() < 5 {
+                let (first, last) = old_baselines(old, id);
                 tiny_listed.push(format!(
                     "{} {} page {} rect {} instead of {} baselines {} {} expected {:?} {:?}",
                     name,
                     block.node.raw(),
                     raw.page_y,
                     show(block.rect()),
-                    show(raw.exact),
+                    show(exact_of(old, records, block, id)),
                     block.first_baseline,
                     block.last_baseline,
-                    raw.first,
-                    raw.last,
+                    first,
+                    last,
                 ));
             }
             continue;
         }
-        own_exact += u32::from(raw.rect_exact);
-        own_rounded += u32::from(raw.rounded_same);
-        baselines += u32::from(raw.base_exact);
-        if !raw.base_exact && listed.len() < MAX_LISTED {
+        own_exact += u32::from(flags & RAW_RECT_EXACT != 0);
+        own_rounded += u32::from(flags & RAW_ROUNDED_SAME != 0);
+        baselines += u32::from(flags & RAW_BASE_EXACT != 0);
+        if flags & RAW_BASE_EXACT == 0 && listed.len() < MAX_LISTED {
+            let (first, last) = old_baselines(old, id);
             listed.push(format!(
                 "{} baselines {} {} expected {:?} {:?}",
                 block.node.raw(),
                 block.first_baseline,
                 block.last_baseline,
-                raw.first,
-                raw.last,
+                first,
+                last,
             ));
         }
-        if !(raw.rounded_same && raw.rect_exact && raw.base_exact) && listed.len() < MAX_LISTED {
+        if flags & RAW_EXACT != RAW_EXACT && listed.len() < MAX_LISTED {
             listed.push(format!(
                 "{} {} flags {} margins {} {}: {} instead of {}",
                 name,
@@ -729,7 +799,7 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
                 block.margin_top,
                 block.margin_bottom,
                 show(block.rect()),
-                show(raw.exact),
+                show(exact_of(old, records, block, id)),
             ));
         }
     }

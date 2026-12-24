@@ -118,7 +118,8 @@ pub(super) struct StylesCache {
 
 impl StylesCache {
     fn new(doc: &Document) -> Self {
-        let room = (doc.node_count() / 8).clamp(32, 4096);
+        // Most elements share a computed style, so start small and grow on demand.
+        let room = (doc.node_count() / 64).clamp(8, 256);
         Self {
             epoch: doc.style_epoch(),
             ids: FxHashMap::with_capacity_and_hasher(room, Default::default()),

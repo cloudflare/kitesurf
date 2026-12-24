@@ -138,6 +138,47 @@ pub(super) struct NodeBoxes {
 }
 
 impl NodeBoxes {
+    /// Fill the map with the first box of each node, keeping the slot buffer.
+    pub(super) fn refill(&mut self, boxes: &BoxTree) {
+        self.slots.clear();
+        self.slots.reserve_exact(boxes.len());
+        let Some(root) = boxes.root() else {
+            return;
+        };
+        let mut id = root;
+        loop {
+            let Some(node) = boxes.get(id) else {
+                return;
+            };
+            if let Some(node_id) = node.node_id {
+                self.insert_if_vacant(node_id, id);
+            }
+            if let Some(child) = node.first_child {
+                id = child;
+                continue;
+            }
+            let mut current = id;
+            let mut cursor = node;
+            loop {
+                if current == root {
+                    return;
+                }
+                if let Some(sibling) = cursor.next_sibling {
+                    id = sibling;
+                    break;
+                }
+                let Some(parent) = cursor.parent else {
+                    return;
+                };
+                current = parent;
+                let Some(parent_node) = boxes.get(parent) else {
+                    return;
+                };
+                cursor = parent_node;
+            }
+        }
+    }
+
     pub(super) fn get(&self, node: NodeId) -> Option<BoxId> {
         self.slots.get(node.index() as usize).copied().flatten()
     }
@@ -161,44 +202,9 @@ impl NodeBoxes {
 
 /// The first box of each node, in document order.
 pub(super) fn node_boxes(boxes: &BoxTree) -> NodeBoxes {
-    let mut map = NodeBoxes {
-        slots: Vec::with_capacity(boxes.len()),
-    };
-    let Some(root) = boxes.root() else {
-        return map;
-    };
-    let mut id = root;
-    loop {
-        let Some(node) = boxes.get(id) else {
-            return map;
-        };
-        if let Some(node_id) = node.node_id {
-            map.insert_if_vacant(node_id, id);
-        }
-        if let Some(child) = node.first_child {
-            id = child;
-            continue;
-        }
-        let mut current = id;
-        let mut cursor = node;
-        loop {
-            if current == root {
-                return map;
-            }
-            if let Some(sibling) = cursor.next_sibling {
-                id = sibling;
-                break;
-            }
-            let Some(parent) = cursor.parent else {
-                return map;
-            };
-            current = parent;
-            let Some(parent_node) = boxes.get(parent) else {
-                return map;
-            };
-            cursor = parent_node;
-        }
-    }
+    let mut map = NodeBoxes::default();
+    map.refill(boxes);
+    map
 }
 
 impl Island {

@@ -194,15 +194,12 @@ impl<T> Default for Chunks<T> {
 
 impl<T> Chunks<T> {
     const PER_CHUNK: usize = CHUNK_BYTES / size_of::<T>();
-    const FIRST_CHUNK: usize = 32;
+    /// Each chunk starts small and grows to `PER_CHUNK`, so the last chunk holds no extra room.
+    const INITIAL: usize = 32;
 
     fn push_chunk(&mut self) {
-        let capacity = if self.chunks.is_empty() {
-            Self::PER_CHUNK.min(Self::FIRST_CHUNK)
-        } else {
-            Self::PER_CHUNK
-        };
-        self.chunks.push(Vec::with_capacity(capacity));
+        self.chunks
+            .push(Vec::with_capacity(Self::PER_CHUNK.min(Self::INITIAL)));
     }
 
     pub(super) fn push(&mut self, value: T) -> u32 {
@@ -261,6 +258,7 @@ impl<T> Chunks<T> {
                 self.push_chunk();
             }
             let count = (Self::PER_CHUNK - start).min(end as usize - self.len);
+            self.chunks[index].reserve_exact(count);
             self.chunks[index].extend_from_slice(&old.chunks[index][start..start + count]);
             self.len += count;
         }
