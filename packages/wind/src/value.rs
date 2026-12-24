@@ -138,13 +138,15 @@ impl Value {
         Self(value.to_bits())
     }
 
-    /// Packs a number as an `i32` when exact, else as a canonical `f64`.
+    /// Packs a number as an `i32` when exact, else as a canonical `f64`. Comparing bits rejects
+    /// `-0.0`, NaN, infinities, fractions, and out-of-range doubles without calling `fract`.
     #[inline]
     pub fn from_number(value: f64) -> Self {
-        if !Self::fits_i32(value) {
-            return Self::from_f64(value);
+        let int = value as i32;
+        if f64::from(int).to_bits() == value.to_bits() {
+            return Self::from_i32(int);
         }
-        Self::from_i32(value as i32)
+        Self::from_f64(value)
     }
 
     /// Boxes an unsigned integer, as a double when it does not fit in an `i32`.
@@ -156,22 +158,28 @@ impl Value {
         }
     }
 
-    fn fits_i32(value: f64) -> bool {
-        const MIN: f64 = -2_147_483_648.0;
-        const MAX: f64 = 2_147_483_647.0;
-        value.fract() == 0.0 && (MIN..=MAX).contains(&value) && !is_negative_zero(value)
-    }
-
-    /// Extracts the stored `f64` bits when the value is a number.
+    /// Extracts the stored `f64` bits when the value is a number. Checking `is_f64` first saves a
+    /// branch in hot arithmetic and comparison paths that already tested `both_i32`.
     #[inline]
     pub fn as_f64(self) -> Option<f64> {
-        if self.is_i32() {
-            return Some(f64::from(self.as_i32_unchecked()));
-        }
         if self.is_f64() {
             return Some(f64::from_bits(self.0));
         }
+        if self.is_i32() {
+            return Some(f64::from(self.as_i32_unchecked()));
+        }
         None
+    }
+
+    /// Extracts an `f64` assuming `self.is_number()` already succeeded. Callers that checked
+    /// `is_number` avoid a second tag check and a synthetic `NaN` fallback.
+    #[inline(always)]
+    pub fn as_number_unchecked(self) -> f64 {
+        if self.is_f64() {
+            self.as_f64_unchecked()
+        } else {
+            f64::from(self.as_i32_unchecked())
+        }
     }
 
     /// Extracts an `f64` assuming the value is already an `f64`.
@@ -377,8 +385,8 @@ fn same_number(a: Value, b: Value, distinguish_zero: bool) -> bool {
     if a.0 == b.0 {
         return true;
     }
-    let left = a.as_f64().unwrap_or(f64::NAN);
-    let right = b.as_f64().unwrap_or(f64::NAN);
+    let left = a.as_number_unchecked();
+    let right = b.as_number_unchecked();
     if left.is_nan() && right.is_nan() {
         return true;
     }
@@ -813,5 +821,63 @@ mod tests {
         assert!(Value::same_value_zero(pos_zero, int_zero));
         assert!(Value::same_value_zero(neg_zero, int_zero));
         assert!(Value::same_value_zero(int_zero, neg_zero));
+    }
+
+    #[test]
+    fn number_packing_boundaries_and_unboxing() {
+        assert_eq!(Value::from_number(0.0), Value::from_i32(0));
+        let neg_zero = Value::from_number(-0.0);
+        assert!(neg_zero.is_f64());
+        assert_eq!(neg_zero.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(
+            Value::from_number(f64::from(i32::MIN)),
+            Value::from_i32(i32::MIN)
+        );
+        assert_eq!(
+            Value::from_number(f64::from(i32::MAX)),
+            Value::from_i32(i32::MAX)
+        );
+        let out_of_range = [
+            2_147_483_648.0,
+            -2_147_483_649.0,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for input in out_of_range {
+            let packed = Value::from_number(input);
+            assert!(packed.is_f64());
+            assert_eq!(packed.to_bits(), input.to_bits());
+        }
+        let nan_payloads = [
+            0x7FF8_0000_0000_0001u64,
+            0xFFF8_0000_0000_0042,
+            0xFFFF_FFFF_FFFF_FFFF,
+        ];
+        for bits in nan_payloads {
+            let packed = Value::from_number(f64::from_bits(bits));
+            assert_eq!(packed.to_bits(), CANON_NAN);
+        }
+        let numbers = [
+            Value::from_i32(i32::MIN),
+            Value::from_i32(0),
+            Value::from_i32(i32::MAX),
+            Value::from_f64(-0.0),
+            Value::from_f64(1.5),
+            Value::from_f64(f64::INFINITY),
+        ];
+        for value in numbers {
+            assert_eq!(value.as_f64(), Some(value.as_number_unchecked()));
+        }
+        for value in [
+            Value::UNDEFINED,
+            Value::NULL,
+            Value::FALSE,
+            Value::TRUE,
+            Value::EMPTY,
+        ] {
+            assert_eq!(value.as_f64(), None);
+        }
     }
 }

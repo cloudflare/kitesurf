@@ -14,9 +14,9 @@ use crate::host::HostHooks;
 use crate::value::Value;
 use super::dispatch_cold::{
     BackEdges, BackwardOutcome, CompareVerdict, Pin, Resume, backward_slow, compare_fast,
-    ext_ordered_opcode, ext_strict_not_eq, fast_add, fast_binary_const, fast_bit_imm, fast_bit_op,
-    fast_get_elem, fast_mul, fast_mul_imm, fast_read_upval, fast_set_elem, fast_sub,
-    fast_write_upval, mod_numbers, strict_eq_fast,
+    ext_ordered_opcode, ext_strict_not_eq, fast_add, fast_add_imm, fast_binary_const, fast_bit_imm,
+    fast_bit_op, fast_div, fast_get_elem, fast_mul, fast_mul_imm, fast_read_upval, fast_set_elem,
+    fast_sub, fast_write_upval, mod_numbers, strict_eq_fast,
 };
 pub(super) use super::dispatch_cold::bool_value;
 use super::call::fast_return;
@@ -321,10 +321,8 @@ impl Vm {
                     let a = decode_a(word);
                     let left = pin.reg(usize::from(decode_b(word)));
                     let right = pin.reg(usize::from(decode_c(word)));
-                    if left.is_number() && right.is_number() {
-                        let quotient =
-                            left.as_f64().unwrap_or(f64::NAN) / right.as_f64().unwrap_or(f64::NAN);
-                        pin.set_reg(usize::from(a), Value::from_number(quotient));
+                    if let Some(value) = fast_div(left, right) {
+                        pin.set_reg(usize::from(a), value);
                     } else {
                         apply_op_result!(
                             self,
@@ -354,12 +352,8 @@ impl Vm {
                     let a = decode_a(word);
                     let source = pin.reg(usize::from(decode_b(word)));
                     let imm = i32::from(decode_imm8(word));
-                    if source.is_i32() {
-                        let x = source.as_i32_unchecked();
-                        let value = match x.checked_add(imm) {
-                            Some(sum) => Value::from_i32(sum),
-                            None => Value::from_f64((i64::from(x) + i64::from(imm)) as f64),
-                        };
+                    let keep_neg_zero = word as u8 == number::UpdateNumeric;
+                    if let Some(value) = fast_add_imm(source, imm, keep_neg_zero) {
                         pin.set_reg(usize::from(a), value);
                     } else {
                         apply_op_result!(
@@ -837,12 +831,8 @@ impl Vm {
                     let payload = second_word(ipc);
                     let delta = super::sign_extend_24(payload) as i32;
                     pc = ipc.wrapping_add(2);
-                    if source.is_i32() {
-                        let x = source.as_i32_unchecked();
-                        let value = match x.checked_add(imm) {
-                            Some(sum) => Value::from_i32(sum),
-                            None => Value::from_f64((i64::from(x) + i64::from(imm)) as f64),
-                        };
+                    let keep_neg_zero = word as u8 == number::UpdateNumericJmp;
+                    if let Some(value) = fast_add_imm(source, imm, keep_neg_zero) {
                         pin.set_reg(usize::from(a), value);
                     } else {
                         apply_op_result!(

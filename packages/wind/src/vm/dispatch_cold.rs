@@ -357,11 +357,11 @@ fn typed_set_fast(
             store_chunk(bytes, index, int.to_le_bytes())?;
         }
         realm::TYPED_FLOAT32 => {
-            let number = value.as_f64().unwrap_or(f64::NAN);
+            let number = value.as_number_unchecked();
             store_chunk(bytes, index, (number as f32).to_le_bytes())?;
         }
         realm::TYPED_FLOAT64 => {
-            let number = value.as_f64().unwrap_or(f64::NAN);
+            let number = value.as_number_unchecked();
             store_chunk(bytes, index, number.to_le_bytes())?;
         }
         _ => return None,
@@ -445,11 +445,11 @@ fn typed_set_view_inner(vm: &mut Vm, payload: u32, index: u32, value: Value) -> 
             store_element(bytes, &view, index, int.to_le_bytes())?;
         }
         realm::TYPED_FLOAT32 => {
-            let number = value.as_f64().unwrap_or(f64::NAN);
+            let number = value.as_number_unchecked();
             store_element(bytes, &view, index, (number as f32).to_le_bytes())?;
         }
         realm::TYPED_FLOAT64 => {
-            let number = value.as_f64().unwrap_or(f64::NAN);
+            let number = value.as_number_unchecked();
             store_element(bytes, &view, index, number.to_le_bytes())?;
         }
         _ => return None,
@@ -486,9 +486,10 @@ pub(super) fn fast_add(left: Value, right: Value) -> Option<Value> {
             None => Value::from_f64((i64::from(x) + i64::from(y)) as f64),
         });
     }
-    if left.is_number() && right.is_number() {
-        let sum = left.as_f64().unwrap_or(f64::NAN) + right.as_f64().unwrap_or(f64::NAN);
-        return Some(Value::from_number(sum));
+    if let Some(x) = left.as_f64()
+        && let Some(y) = right.as_f64()
+    {
+        return Some(Value::from_f64(x + y));
     }
     None
 }
@@ -502,9 +503,10 @@ pub(super) fn fast_sub(left: Value, right: Value) -> Option<Value> {
             None => Value::from_f64((i64::from(x) - i64::from(y)) as f64),
         });
     }
-    if left.is_number() && right.is_number() {
-        let diff = left.as_f64().unwrap_or(f64::NAN) - right.as_f64().unwrap_or(f64::NAN);
-        return Some(Value::from_number(diff));
+    if let Some(x) = left.as_f64()
+        && let Some(y) = right.as_f64()
+    {
+        return Some(Value::from_f64(x - y));
     }
     None
 }
@@ -513,9 +515,36 @@ pub(super) fn fast_mul(left: Value, right: Value) -> Option<Value> {
     if Value::both_i32(left, right) {
         return Some(mul_i32(left.as_i32_unchecked(), right.as_i32_unchecked()));
     }
-    if left.is_number() && right.is_number() {
-        let product = left.as_f64().unwrap_or(f64::NAN) * right.as_f64().unwrap_or(f64::NAN);
-        return Some(Value::from_number(product));
+    if let Some(x) = left.as_f64()
+        && let Some(y) = right.as_f64()
+    {
+        return Some(Value::from_f64(x * y));
+    }
+    None
+}
+#[inline(always)]
+pub(super) fn fast_div(left: Value, right: Value) -> Option<Value> {
+    if let Some(x) = left.as_f64()
+        && let Some(y) = right.as_f64()
+    {
+        return Some(Value::from_number(x / y));
+    }
+    None
+}
+#[inline(always)]
+pub(super) fn fast_add_imm(source: Value, imm: i32, keep_neg_zero: bool) -> Option<Value> {
+    if source.is_i32() {
+        let x = source.as_i32_unchecked();
+        return Some(match x.checked_add(imm) {
+            Some(sum) => Value::from_i32(sum),
+            None => Value::from_f64((i64::from(x) + i64::from(imm)) as f64),
+        });
+    }
+    if source.is_f64() {
+        if imm == 0 && keep_neg_zero {
+            return Some(source);
+        }
+        return Some(Value::from_f64(source.as_f64_unchecked() + f64::from(imm)));
     }
     None
 }
@@ -568,8 +597,8 @@ pub(super) fn fast_bit_op(op: Opcode, left: Value, right: Value) -> Option<Value
 pub(super) fn fast_bit_imm(op: Opcode, left: Value, imm: i32) -> Option<Value> {
     let x = if left.is_i32() {
         left.as_i32_unchecked()
-    } else if left.is_number() {
-        number_to_i32(left)
+    } else if left.is_f64() {
+        to_int32(left.as_f64_unchecked())
     } else {
         return None;
     };
@@ -590,9 +619,8 @@ pub(super) fn fast_mul_imm(left: Value, imm: i32) -> Option<Value> {
     if left.is_i32() {
         return Some(mul_i32(left.as_i32_unchecked(), imm));
     }
-    if left.is_number() {
-        let product = left.as_f64().unwrap_or(f64::NAN) * f64::from(imm);
-        return Some(Value::from_number(product));
+    if left.is_f64() {
+        return Some(Value::from_f64(left.as_f64_unchecked() * f64::from(imm)));
     }
     None
 }
@@ -602,15 +630,7 @@ pub(super) fn fast_binary_const(op: BinaryConstOp, left: Value, right: Value) ->
         BinaryConstOp::Add => fast_add(left, right),
         BinaryConstOp::Sub | BinaryConstOp::NumericSub => fast_sub(left, right),
         BinaryConstOp::Mul => fast_mul(left, right),
-        BinaryConstOp::Div => {
-            if left.is_number() && right.is_number() {
-                let quotient =
-                    left.as_f64().unwrap_or(f64::NAN) / right.as_f64().unwrap_or(f64::NAN);
-                Some(Value::from_number(quotient))
-            } else {
-                None
-            }
-        }
+        BinaryConstOp::Div => fast_div(left, right),
         BinaryConstOp::Mod => fast_mod_value(left, right),
         BinaryConstOp::BitAnd => fast_bit_op(Opcode::BitAnd, left, right),
         BinaryConstOp::BitOr => fast_bit_op(Opcode::BitOr, left, right),
@@ -635,8 +655,10 @@ fn compare_constant(op: BinaryConstOp, left: Value, right: Value) -> Option<bool
         BinaryConstOp::Eq | BinaryConstOp::NotEq => {
             let equal = if left.is_loosely_nullish() || right.is_loosely_nullish() {
                 left.is_loosely_nullish() && right.is_loosely_nullish()
-            } else if left.is_number() && right.is_number() {
-                left.as_f64() == right.as_f64()
+            } else if let Some(a) = left.as_f64()
+                && let Some(b) = right.as_f64()
+            {
+                a == b
             } else {
                 return None;
             };
@@ -697,9 +719,9 @@ pub(super) fn strict_eq_fast(left: Value, right: Value) -> Option<bool> {
         }
         return Some(true);
     }
-    if left.is_number() && right.is_number() {
-        let a = left.as_f64().unwrap_or(f64::NAN);
-        let b = right.as_f64().unwrap_or(f64::NAN);
+    if let Some(a) = left.as_f64()
+        && let Some(b) = right.as_f64()
+    {
         return Some(a == b);
     }
     None
@@ -786,10 +808,14 @@ pub(super) fn compare_fast(op: Opcode, left: Value, right: Value) -> Option<bool
         let y = right.as_i32_unchecked();
         return Some(if op == Opcode::Lt { x < y } else { x <= y });
     }
-    if left.is_number() && right.is_number() {
-        let x = left.as_f64().unwrap_or(f64::NAN);
-        let y = right.as_f64().unwrap_or(f64::NAN);
-        return Some(if op == Opcode::Lt { x < y } else { x <= y });
+    if let Some(x) = left.as_f64() {
+        if let Some(y) = right.as_f64() {
+            return Some(if op == Opcode::Lt { x < y } else { x <= y });
+        }
+        return right.is_undefined().then_some(false);
+    }
+    if left.is_undefined() && (right.is_number() || right.is_undefined()) {
+        return Some(false);
     }
     None
 }
@@ -832,9 +858,10 @@ pub(super) fn fast_mod_value(left: Value, right: Value) -> Option<Value> {
         }
         return Some(Value::from_i32(rem));
     }
-    if left.is_number() && right.is_number() {
-        let rem = left.as_f64().unwrap_or(f64::NAN) % right.as_f64().unwrap_or(f64::NAN);
-        return Some(Value::from_number(rem));
+    if let Some(x) = left.as_f64()
+        && let Some(y) = right.as_f64()
+    {
+        return Some(Value::from_number(x % y));
     }
     None
 }
@@ -967,3 +994,7 @@ pub(super) fn backward_slow(
     }
     BackwardOutcome::Continue
 }
+
+#[cfg(test)]
+#[path = "float_path_tests.rs"]
+mod float_path_tests;
