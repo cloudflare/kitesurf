@@ -285,17 +285,19 @@ pub(super) fn restore_line_breaks(s: &mut InlineScratch) {
         if boundary == 0 || boundary >= items.len() || plans[plan_index + 1].start != boundary {
             continue;
         }
-        let left = last_visible_char(
+        let left = visible_char(
             collapsed_buf.as_str(),
             items.as_slice(),
             parts_pool.as_slice(),
             boundary,
+            true,
         );
-        let right = first_visible_char(
+        let right = visible_char(
             collapsed_buf.as_str(),
             items.as_slice(),
             parts_pool.as_slice(),
             boundary,
+            false,
         );
         let (Some(left), Some(right)) = (left, right) else {
             continue;
@@ -322,14 +324,27 @@ pub(super) fn restore_line_breaks(s: &mut InlineScratch) {
     }
 }
 
-fn last_visible_char(
+#[inline]
+fn visible_char(
     collapsed_buf: &str,
     items: &[Item],
     parts: &[Part],
     boundary: usize,
+    from_end: bool,
 ) -> Option<BoundaryChar> {
-    for index in (0..boundary.min(items.len())).rev() {
-        match items[index] {
+    let mut index = if from_end {
+        boundary.min(items.len())
+    } else {
+        boundary
+    };
+    loop {
+        let at = if from_end {
+            index.checked_sub(1)?
+        } else {
+            (index < items.len()).then_some(index)?
+        };
+        index = if from_end { at } else { at + 1 };
+        match items[at] {
             Item::Edge(edge) if edge.width == 0.0 && edge.margin == 0.0 => continue,
             Item::Edge(_) => return None,
             Item::Text(text) => {
@@ -339,93 +354,55 @@ fn last_visible_char(
                 if text.part_len == 0 {
                     continue;
                 }
-                let found =
-                    last_char_of_item(collapsed_buf, parts, text.part_start, text.part_len)?;
-                return Some(found);
+                return char_of_item(
+                    collapsed_buf,
+                    parts,
+                    text.part_start,
+                    text.part_len,
+                    from_end,
+                );
             }
             _ => return None,
         }
     }
-    None
 }
 
-fn first_visible_char(
-    collapsed_buf: &str,
-    items: &[Item],
-    parts: &[Part],
-    boundary: usize,
-) -> Option<BoundaryChar> {
-    for index in boundary..items.len() {
-        match items[index] {
-            Item::Edge(edge) if edge.width == 0.0 && edge.margin == 0.0 => continue,
-            Item::Edge(_) => return None,
-            Item::Text(text) => {
-                if text.mandatory {
-                    return None;
-                }
-                if text.part_len == 0 {
-                    continue;
-                }
-                let found =
-                    first_char_of_item(collapsed_buf, parts, text.part_start, text.part_len)?;
-                return Some(found);
-            }
-            _ => return None,
-        }
-    }
-    None
-}
-
-fn last_char_of_item(
+fn char_of_item(
     collapsed_buf: &str,
     parts: &[Part],
     part_start: u32,
     part_len: u16,
+    from_end: bool,
 ) -> Option<BoundaryChar> {
     let start = part_start as usize;
     let end = start.saturating_add(part_len as usize).min(parts.len());
-    for part_index in (start..end).rev() {
-        let part = parts[part_index];
+    let mut part_index = if from_end { end } else { start };
+    loop {
+        let at = if from_end {
+            part_index.checked_sub(1).filter(|&at| at >= start)?
+        } else {
+            (part_index < end).then_some(part_index)?
+        };
+        part_index = if from_end { at } else { at + 1 };
+        let part = parts[at];
         if part.bidi_only {
             continue;
         }
         let Some(slice) = part_source(collapsed_buf, &part) else {
             continue;
         };
-        let (offset, ch) = slice.char_indices().next_back()?;
+        let (offset, ch) = if from_end {
+            let (offset, ch) = slice.char_indices().next_back()?;
+            (offset, ch)
+        } else {
+            (0, slice.chars().next()?)
+        };
         return Some(BoundaryChar {
             class: punct_class(ch)?,
-            part: part_index as u32,
+            part: at as u32,
             offset,
         });
     }
-    None
-}
-
-fn first_char_of_item(
-    collapsed_buf: &str,
-    parts: &[Part],
-    part_start: u32,
-    part_len: u16,
-) -> Option<BoundaryChar> {
-    let start = part_start as usize;
-    let end = start.saturating_add(part_len as usize).min(parts.len());
-    for part_index in start..end {
-        let part = parts[part_index];
-        if part.bidi_only {
-            continue;
-        }
-        let Some(slice) = part_source(collapsed_buf, &part) else {
-            continue;
-        };
-        let ch = slice.chars().next()?;
-        return Some(BoundaryChar {
-            class: punct_class(ch)?,
-            part: part_index as u32,
-            offset: 0,
-        });
-    }
-    None
 }
 
 fn part_source<'a>(collapsed_buf: &'a str, part: &Part) -> Option<&'a str> {
@@ -463,38 +440,22 @@ fn undo_trim(
     let cluster = run
         .source_start
         .saturating_add(u32::try_from(ch.offset).unwrap_or(u32::MAX));
-    if let Some((start, count)) = find_cluster(glyphs, &run, cluster) {
-        if let Some(slice) = glyphs.get_mut(start..start + count) {
-            if let Some(last) = slice.last_mut() {
-                if run.is_vertical {
-                    last.y_advance += amount;
-                } else {
-                    last.x_advance += amount;
-                }
+    let (start, count) = glyph_range(glyphs, &run, cluster, &mut 0);
+    let start = start as usize;
+    let end = start.saturating_add(count as usize);
+    if let Some(slice) = glyphs.get_mut(start..end) {
+        if let Some(last) = slice.last_mut() {
+            if run.is_vertical {
+                last.y_advance += amount;
+            } else {
+                last.x_advance += amount;
             }
-            if leading {
-                slice.iter_mut().for_each(|glyph| glyph.x_offset += amount);
-            }
+        }
+        if leading {
+            slice.iter_mut().for_each(|glyph| glyph.x_offset += amount);
         }
     }
     if let Some(plan) = plans.get_mut(plan_index) {
         plan.used += amount;
     }
-}
-
-fn find_cluster(glyphs: &[ShapedGlyph], run: &ShapedRun, cluster: u32) -> Option<(usize, usize)> {
-    if run.glyph_len == 0 {
-        return None;
-    }
-    let start = run.glyph_start as usize;
-    let end = start
-        .saturating_add(run.glyph_len as usize)
-        .min(glyphs.len());
-    let slice = glyphs.get(start..end)?;
-    let first = slice.iter().position(|glyph| glyph.cluster == cluster)?;
-    let count = slice[first..]
-        .iter()
-        .take_while(|glyph| glyph.cluster == cluster)
-        .count();
-    Some((start + first, count))
 }

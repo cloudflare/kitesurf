@@ -17,19 +17,6 @@ use super::*;
 pub(super) use super::quick_cjk_cache::{trim_active, trim_reset, CjkCache};
 const NO_LANG: u8 = 0;
 const NO_SLOT: usize = usize::MAX;
-const CJK_RANGES: [(u32, u32); 11] = [
-    (0x3000, 0x303E),
-    (0x3041, 0x3096),
-    (0x309B, 0x309F),
-    (0x30A0, 0x30FF),
-    (0x31F0, 0x31FF),
-    (0x3400, 0x4DBF),
-    (0xAC00, 0xD7A3),
-    (0xF900, 0xFAFF),
-    (0xFF01, 0xFFDC),
-    (0x20000, 0x2FFFD),
-    (0x30000, 0x3FFFD),
-];
 const NS_KANA: [u32; 45] = [
     0x3041, 0x3043, 0x3045, 0x3047, 0x3049, 0x3063, 0x3083, 0x3085, 0x3087, 0x308E, 0x3095, 0x3096,
     0x309D, 0x309E, 0x30A1, 0x30A3, 0x30A5, 0x30A7, 0x30A9, 0x30C3, 0x30E3, 0x30E5, 0x30E7, 0x30EE,
@@ -39,36 +26,59 @@ const NS_KANA: [u32; 45] = [
 /// Whether `ch` is an ideograph, kana, Hangul syllable or CJK punctuation of known width.
 pub(super) fn is_cjk(ch: char) -> bool {
     let code = ch as u32;
-    (0x4E00..=0x9FFF).contains(&code) || CJK_RANGES.iter().any(|&(lo, hi)| code >= lo && code <= hi)
+    if code < 0x3000 {
+        return false;
+    }
+    matches!(
+        code,
+        0x3000..=0x303E
+            | 0x3041..=0x3096
+            | 0x309B..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFF01..=0xFFDC
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    )
+}
+fn starts_ci(text: &str, prefix: &str) -> bool {
+    text.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 /// Language class of a text node: 0 other, 1 ja, 2 zh-tw/hant, 3 zh-hk, 4 zh-mo, 5 other zh.
 pub(super) fn lang_kind(doc: &Document, node: NodeId) -> u8 {
     let Some(lang) = node_language(Some(doc), Some(node)) else {
         return NO_LANG;
     };
-    let lower = lang.trim().to_ascii_lowercase();
-    if lower.starts_with("ja") {
+    let lang = lang.trim();
+    if starts_ci(lang, "ja") {
         1
-    } else if !lower.starts_with("zh") {
-        NO_LANG
-    } else if lower.starts_with("zh-tw") || lower.starts_with("zh-hant") {
+    } else if starts_ci(lang, "zh-tw") || starts_ci(lang, "zh-hant") {
         2
-    } else if lower.starts_with("zh-hk") {
+    } else if starts_ci(lang, "zh-hk") {
         3
-    } else if lower.starts_with("zh-mo") {
+    } else if starts_ci(lang, "zh-mo") {
         4
-    } else {
+    } else if starts_ci(lang, "zh") {
         5
+    } else {
+        NO_LANG
     }
 }
+const LANG_NAMES: [Option<&str>; 5] = [
+    None,
+    Some("ja"),
+    Some("zh-tw"),
+    Some("zh-hk"),
+    Some("zh-mo"),
+];
 fn lang_name(kind: u8) -> Option<&'static str> {
-    match kind {
-        1 => Some("ja"),
-        2 => Some("zh-tw"),
-        3 => Some("zh-hk"),
-        4 => Some("zh-mo"),
-        _ => None,
-    }
+    LANG_NAMES.get(kind as usize).copied().flatten()
 }
 fn apply_trim(
     quick: &mut Quick,
@@ -159,7 +169,7 @@ fn measure_cjk_run(
     let (pick, first_adv) = char_adv(quick, text, ctx, first)?;
     if pick.font >= 0 {
         let (over, under, line_height) = font_metrics(quick, text, ctx, pick.font);
-        if run.chars().nth(1).is_none() {
+        if run.len() == first.len_utf8() {
             let trailing = if trim == 0 { first_adv } else { 0.0 };
             return Some((first_adv, trailing, over, under, line_height));
         }
@@ -259,6 +269,9 @@ fn break_class(ch: char) -> B {
     }
     if matches!(code, 0x2018 | 0x2019 | 0x201C | 0x201D) {
         return B::Qu;
+    }
+    if (0x4E00..=0x9FFF).contains(&code) || (0xAC00..=0xD7A3).contains(&code) {
+        return B::Id;
     }
     if let Some(class) = punct_class(ch) {
         return match class {

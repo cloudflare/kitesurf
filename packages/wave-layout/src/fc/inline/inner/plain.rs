@@ -381,6 +381,30 @@ impl<'t> LineFinder<'t> {
         if let Some(lines) = quick {
             return lines;
         }
+        self.find_full(
+            doc, style, text_style, nodes, inline, exclusions, atomics, edges, oofs, container,
+            pieces, buffer,
+        )
+    }
+
+    /// The full inline layout of a paragraph that the quick path refused.
+    #[inline(never)]
+    fn find_full(
+        &mut self,
+        doc: &Document,
+        style: &BoxStyle,
+        text_style: StyleId,
+        nodes: &[NodeId],
+        inline: f32,
+        exclusions: Option<(&mut crate::context::ExclusionSpace, f32, f32)>,
+        atomics: Option<AtomicLayout<'_>>,
+        edges: (f32, f32, f32),
+        oofs: &mut Vec<LineOof>,
+        container: Option<NodeId>,
+        pieces: &[Piece],
+        buffer: &str,
+    ) -> Lines {
+        let quirks = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
         let mut s = self.scratch.take().unwrap_or_else(new_inline_scratch);
         s.clear_for_pass();
         s.central_baseline = style.uses_central_baseline();

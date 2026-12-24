@@ -11,7 +11,7 @@ use super::quick::{self, Quick};
 use super::spacing_trim::Punct;
 use super::*;
 
-const PAGE_SLOTS: usize = 0x300;
+const BMP_PAGES: usize = 0x100;
 const NO_SLOT: usize = usize::MAX;
 
 #[derive(Clone, Copy)]
@@ -21,27 +21,35 @@ pub(super) struct Ctx<'a> {
     pub(super) qs: u32,
 }
 
-fn page_slot(code: u32) -> usize {
-    let page = code >> 8;
-    if page < 0x100 {
-        page as usize
-    } else {
-        0x100 + (page as usize & 0x1ff)
-    }
-}
-
 struct Pages<T> {
-    pages: Vec<Option<Box<[T; 256]>>>,
+    bmp: Vec<Option<Box<[T; 256]>>>,
+    wide: Vec<(u32, Box<[T; 256]>)>,
 }
 
 impl<T: Copy> Pages<T> {
     fn new() -> Self {
-        let mut pages = Vec::with_capacity(PAGE_SLOTS);
-        pages.resize_with(PAGE_SLOTS, || None);
-        Self { pages }
+        let mut bmp = Vec::with_capacity(BMP_PAGES);
+        bmp.resize_with(BMP_PAGES, || None);
+        Self {
+            bmp,
+            wide: Vec::new(),
+        }
     }
+    #[inline]
     fn slot(&mut self, code: u32, empty: T) -> &mut T {
-        let table = self.pages[page_slot(code)].get_or_insert_with(|| Box::new([empty; 256]));
+        let page = code >> 8;
+        let table = if page < BMP_PAGES as u32 {
+            self.bmp[page as usize].get_or_insert_with(|| Box::new([empty; 256]))
+        } else {
+            let at = match self.wide.iter().position(|entry| entry.0 == page) {
+                Some(at) => at,
+                None => {
+                    self.wide.push((page, Box::new([empty; 256])));
+                    self.wide.len() - 1
+                }
+            };
+            &mut self.wide[at].1
+        };
         &mut table[(code & 0xff) as usize]
     }
 }
@@ -128,21 +136,8 @@ fn slot_of<T>(list: &mut Vec<(u64, T)>, key: u64, make: impl FnOnce() -> T) -> u
     }
 }
 
-macro_rules! plain {
-    ($quick:expr, $text:expr, $ctx:expr, $seg:expr, $trim:expr, $ctx2:expr) => {
-        quick::measure_plain(
-            $quick,
-            $text,
-            $ctx.boxes,
-            quick::Segment {
-                style_id: $ctx.style_id,
-                qs: $ctx.qs,
-                text: $seg,
-                trim: $trim,
-                context: $ctx2,
-            },
-        )
-    };
+fn reuse_slot<T>(list: &[(u64, T)], slot: usize, key: u64) -> Option<usize> {
+    list.get(slot).filter(|entry| entry.0 == key).map(|_| slot)
 }
 
 pub(super) fn begin_event(
@@ -166,9 +161,11 @@ pub(super) fn begin_event(
     });
     let style = &quick.style_list[qs as usize];
     let font_key = style.font_key ^ lang_key.rotate_left(29);
-    quick.cjk.font_slot = slot_of(&mut quick.cjk.fonts, font_key, Pages::new);
+    quick.cjk.font_slot = reuse_slot(&quick.cjk.fonts, quick.cjk.font_slot, font_key)
+        .unwrap_or_else(|| slot_of(&mut quick.cjk.fonts, font_key, Pages::new));
     quick.cjk.adv_key = font_key ^ style.shape_key.rotate_left(13);
-    quick.cjk.adv_slot = NO_SLOT;
+    quick.cjk.adv_slot =
+        reuse_slot(&quick.cjk.advs, quick.cjk.adv_slot, quick.cjk.adv_key).unwrap_or(NO_SLOT);
 }
 
 fn font_for(quick: &mut Quick, text: &mut TextContext, ctx: Ctx<'_>, ch: char) -> FontPick {
@@ -229,8 +226,7 @@ pub(super) fn char_adv(
     }
     let mut buf = [0u8; 4];
     let base = ch.encode_utf8(&mut buf);
-    let (advance, _, _, _, _) =
-        plain!(quick, text, ctx, base, base.len(), ShapeContext::default())?;
+    let (advance, _, _, _, _) = plain(quick, text, ctx, base, base.len(), ShapeContext::default())?;
     *quick.cjk.advs[slot].1.slot(code, EMPTY_ADV) = AdvPick {
         advance,
         ready: true,

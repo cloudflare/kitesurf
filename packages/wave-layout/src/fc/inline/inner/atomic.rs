@@ -130,11 +130,6 @@ pub(super) fn make_atomics(
             .unwrap_or_else(|| style_metrics(&ctx.text.fonts, atom_style).2);
         let break_after = parent_ref.white_space.allows_wrap();
         let (rx, ry) = relative_inline_offset(atom_style, inline, block_basis);
-        let (rx, ry) = if mode.is_vertical() {
-            (ry, rx)
-        } else {
-            (rx, ry)
-        };
         let padding_edges = padding(atom_style, Some(inline));
         let border_edges = phys(atom_style.border);
         let valign = atom_style.vertical_align;

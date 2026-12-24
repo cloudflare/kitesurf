@@ -37,6 +37,7 @@ pub(crate) struct ShapedLines {
 
 /// Lay out `nodes` as the lines of a block whose border box is `border_inline` wide and whose
 /// content box is that minus its padding and border. `None` when the content has a box of its own.
+#[inline(never)]
 pub(crate) fn shape(
     pass: Pass<'_>,
     doc: &Document,
@@ -145,12 +146,7 @@ pub(crate) fn shape(
         atomic_ranges: Vec::with_capacity(if has_atomics { s.plans.len() } else { 0 }),
         height: 0.0,
         scroll,
-        ink: PhysicalRect {
-            x: 0.0,
-            y: 0.0,
-            width: 0.0,
-            height: 0.0,
-        },
+        ink: PhysicalRect::default(),
     };
     let mut plan_atomics: Vec<(bool, u32)> =
         Vec::with_capacity(if has_atomics { s.plans.len() } else { 0 });

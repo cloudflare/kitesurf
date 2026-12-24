@@ -250,6 +250,7 @@ fn intrinsic_widths<const RARE: bool>(
     (min, max.max(line).max(min))
 }
 
+#[inline(never)]
 fn full_widths(
     text: &mut TextContext,
     boxes: &mut BoxTree,
