@@ -12,6 +12,7 @@ mod native;
 mod rounds;
 mod start;
 pub(crate) mod instance;
+mod spread;
 mod super_call;
 mod trap;
 pub(crate) use cache::CallCache;
@@ -143,7 +144,7 @@ pub(crate) use rounds::finish_round;
 pub(crate) use start::{
     Place, Target, closure_payload, push_frame, push_generator, push_suspended, restart_frame,
 };
-pub(crate) use super_call::{SuperPush, push_class_ext_resume, push_construct_fast};
+pub(crate) use super_call::{SuperPush, push_class_ext_resume, push_construct_fast, pushes_ext_frame};
 pub(crate) use trap::{
     drop_note, enter_get, enter_get_direct, enter_get_element, enter_has, enter_set,
     enter_set_element, finish_trap,
