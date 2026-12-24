@@ -11,6 +11,7 @@ wave-text = { path = "../wave-text" }
 markup5ever = "0.40"
 rustc-hash = "2"
 smallvec = { workspace = true }
+thin-vec = { workspace = true }
 stylo = { version = "0.25", default-features = false, features = ["servo"] }
 
 [lints]

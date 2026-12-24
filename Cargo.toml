@@ -62,6 +62,7 @@ crc32fast = "1"
 wuff = "0.2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 smallvec = "1"
+thin-vec = "0.2"
 # `float_roundtrip` is what `boa_engine` enables, so the workspace unifies on the same
 # serde_json build and `JSON.parse` keeps its exact IEEE-754 rounding.
 serde_json = { version = "1", features = ["float_roundtrip"] }

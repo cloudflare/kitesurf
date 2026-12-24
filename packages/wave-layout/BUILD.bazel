@@ -15,6 +15,7 @@ _DEPS = [
     "@crates//:rustc-hash",
     "@crates//:smallvec",
     "@crates//:stylo",
+    "@crates//:thin-vec",
 ]
 
 rust_library(
