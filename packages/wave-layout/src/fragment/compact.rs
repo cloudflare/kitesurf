@@ -30,6 +30,22 @@ fn inline_piece(item: &LineItem) -> Option<(NodeId, PhysicalRect)> {
 }
 
 impl FragmentTree {
+    /// Whether line storage holds many more lines than fragments still point at. Column splits
+    /// copy the rest of a block into a new range and leave the old one behind.
+    pub(crate) fn has_dead_lines(&self) -> bool {
+        let live: usize = self
+            .alloc_order
+            .iter()
+            .filter(|id| !self.replaced.contains_key(id))
+            .filter_map(|&id| self.get(id))
+            .filter_map(|fragment| match fragment.payload() {
+                FragmentPayload::LineRange { len, .. } => Some(len as usize),
+                _ => None,
+            })
+            .sum();
+        self.lines.len() > live.saturating_mul(2).saturating_add(1024)
+    }
+
     /// The size of all lines, their items and glyphs. Those that no fragment has any more count, as
     /// they take the same space until `compact` runs.
     pub fn text_bytes(&self) -> usize {

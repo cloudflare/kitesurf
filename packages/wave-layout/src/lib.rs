@@ -544,7 +544,24 @@ impl LayoutEngine {
         if converged {
             self.record_auto_sizes();
         }
+        self.compact_dead_lines();
         &self.fragments
+    }
+
+    /// Give back the line storage that column splits and reshapes left behind.
+    fn compact_dead_lines(&mut self) {
+        if !self.fragments.has_dead_lines() {
+            return;
+        }
+        self.shaped_view = None;
+        let before = self.fragments.text_bytes();
+        self.places.take();
+        self.fragments.invalidate_child_index();
+        let freed = self.fragments.compact(&mut self.round_backup);
+        self.cache.forget_fragments(&freed);
+        self.scroll.forget(&freed);
+        let freed = before.saturating_sub(self.fragments.text_bytes());
+        self.text_left = self.text_left.saturating_sub(freed);
     }
 
     /// Fill `skipped` with the `content-visibility: auto` elements whose border boxes lie
@@ -861,6 +878,9 @@ impl LayoutEngine {
                     self.last_quirks = quirks;
                     self.restore_scroll_offsets(doc, page_scroll);
                     self.ensure_visible_inline_shaped(doc, text);
+                    // The reshape fills the prepared cache with the whole paragraph, and no sweep
+                    // pass reads it before the next clear.
+                    self.cache.clear();
                     text.shaper.release_spare();
                     self.text_left = self.fragments.text_bytes().saturating_sub(added_text);
                     self.cache_hits = 0;
