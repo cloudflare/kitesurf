@@ -4,6 +4,7 @@
 
 //! Parses and serializes CSS for the page's JavaScript-facing style APIs.
 
+use std::fmt::Write as _;
 use std::panic;
 
 use cssparser::{
@@ -24,7 +25,7 @@ use style::properties::declaration_block::{
     parse_one_declaration_into, parse_style_attribute, Importance, SourcePropertyDeclarationUpdate,
 };
 use style::properties::{
-    LonghandId, NonCustomPropertyId, PropertyDeclarationBlock, PropertyId,
+    LonghandId, NonCustomPropertyId, PropertyDeclaration, PropertyDeclarationBlock, PropertyId,
     SourcePropertyDeclaration,
 };
 use style::shared_lock::SharedRwLock;
@@ -46,6 +47,20 @@ struct CdpInlineProp {
     value: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     important: bool,
+}
+
+pub(super) fn guarded<R: Default>(f: impl FnOnce() -> R) -> R {
+    panic::catch_unwind(panic::AssertUnwindSafe(f)).unwrap_or_default()
+}
+
+fn serialize_guarded<T: serde::Serialize>(
+    panic_message: &str,
+    parse: impl FnOnce() -> Result<T, String>,
+) -> Result<JsValue, JsError> {
+    let parsed = panic::catch_unwind(panic::AssertUnwindSafe(parse))
+        .map_err(|_| JsError::new(panic_message))?
+        .map_err(|error| JsError::new(&error))?;
+    serde_wasm_bindgen::to_value(&parsed).map_err(|error| JsError::new(&error.to_string()))
 }
 
 pub(crate) fn init_style_prefs() {
@@ -87,7 +102,7 @@ struct CdpParsedRule {
     source_column: u32,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Default, serde::Serialize)]
 struct CdpParsedSheet {
     rules: Vec<CdpParsedRule>,
 }
@@ -195,6 +210,10 @@ enum TransformComponentDto {
     },
 }
 
+fn numeric_values(values: &[NumericValue]) -> Vec<TypedStyleValueDto> {
+    values.iter().map(numeric_value_to_dto).collect()
+}
+
 fn numeric_value_to_dto(value: &NumericValue) -> TypedStyleValueDto {
     match value {
         NumericValue::Unit(value) => TypedStyleValueDto::Unit {
@@ -203,10 +222,10 @@ fn numeric_value_to_dto(value: &NumericValue) -> TypedStyleValueDto {
         },
         NumericValue::Math(value) => match value {
             MathValue::Sum(value) => TypedStyleValueDto::Sum {
-                values: value.values.iter().map(numeric_value_to_dto).collect(),
+                values: numeric_values(&value.values),
             },
             MathValue::Product(value) => TypedStyleValueDto::Product {
-                values: value.values.iter().map(numeric_value_to_dto).collect(),
+                values: numeric_values(&value.values),
             },
             MathValue::Negate(value) => TypedStyleValueDto::Negate {
                 value: Box::new(numeric_value_to_dto(&value.value)),
@@ -215,10 +234,10 @@ fn numeric_value_to_dto(value: &NumericValue) -> TypedStyleValueDto {
                 value: Box::new(numeric_value_to_dto(&value.value)),
             },
             MathValue::Min(value) => TypedStyleValueDto::Min {
-                values: value.values.iter().map(numeric_value_to_dto).collect(),
+                values: numeric_values(&value.values),
             },
             MathValue::Max(value) => TypedStyleValueDto::Max {
-                values: value.values.iter().map(numeric_value_to_dto).collect(),
+                values: numeric_values(&value.values),
             },
             MathValue::Clamp(value) => TypedStyleValueDto::Clamp {
                 lower: Box::new(numeric_value_to_dto(&value.values[0])),
@@ -339,11 +358,9 @@ fn parse_typed_style_value(
         .map_err(|_| "unknown CSS property".to_string())?;
     let property_name = property.to_css_string();
     let url_data = about_url_data("about:kitesurf-inline-style")?;
-    let block = parse_style_attribute(
+    let block = parse_style_block(
         &format!("{}: {}", property_name, css_text),
         &url_data,
-        None,
-        QuirksMode::NoQuirks,
         CssRuleType::Style,
     );
     if block
@@ -370,17 +387,7 @@ fn parse_typed_style_value(
 
 fn parse_typed_numeric_value(css_text: &str) -> Result<TypedStyleValueDto, String> {
     let url_data = about_url_data("about:kitesurf-typed-numeric")?;
-    let context = ParserContext::new(
-        Origin::Author,
-        &url_data,
-        None,
-        ParsingMode::DEFAULT,
-        QuirksMode::NoQuirks,
-        Default::default(),
-        None,
-        None,
-        Default::default(),
-    );
+    let context = context_with_rule(&url_data, None);
     let typed = match Parser::new(css_text)
         .parse_entirely(|input| NumericDeclaration::parse(&context, input))
     {
@@ -438,11 +445,14 @@ fn about_url_data(name: &str) -> Result<UrlExtraData, String> {
         .map_err(|_| "could not create CSS parser URL".to_string())
 }
 
-fn counter_style_context(url_data: &UrlExtraData) -> ParserContext<'_> {
+pub(super) fn context_with_rule(
+    url_data: &UrlExtraData,
+    rule_type: Option<CssRuleType>,
+) -> ParserContext<'_> {
     ParserContext::new(
         Origin::Author,
         url_data,
-        None,
+        rule_type,
         ParsingMode::DEFAULT,
         QuirksMode::NoQuirks,
         Default::default(),
@@ -452,10 +462,34 @@ fn counter_style_context(url_data: &UrlExtraData) -> ParserContext<'_> {
     )
 }
 
-fn parse_counter_style<T>(
+enum ParsedCounterStyle {
+    Rule(CounterStyleRule),
+    Parts(CustomIdent, CounterStyleDescriptors),
+}
+
+fn parse_counter_style(
     css: &str,
-    parse_body: impl FnOnce(CustomIdent, &mut Parser) -> Result<T, ParseError>,
-) -> Result<T, String> {
+    complete: bool,
+    context: &ParserContext,
+) -> Result<ParsedCounterStyle, String> {
+    let mut body = |name: CustomIdent,
+                    input: &mut Parser|
+     -> Result<ParsedCounterStyle, ParseError> {
+        if complete {
+            let location = input.current_source_location();
+            parse_counter_style_body(name, context, input, location).map(ParsedCounterStyle::Rule)
+        } else {
+            let mut descriptors = CounterStyleDescriptors::default();
+            let mut parser = CounterStyleDescriptorParser {
+                context,
+                descriptors: &mut descriptors,
+            };
+            // As in every declaration block, a descriptor that does not parse only drops itself. The
+            // others are what cssText shows.
+            RuleBodyParser::new(input, &mut parser).for_each(drop);
+            Ok(ParsedCounterStyle::Parts(name, descriptors))
+        }
+    };
     let mut input = Parser::new(css);
     input
         .parse_entirely(|input| {
@@ -468,7 +502,7 @@ fn parse_counter_style<T>(
             }
             let name = parse_counter_style_name_definition(input)?;
             input.expect_curly_bracket_block()?;
-            input.parse_nested_block(|input| parse_body(name, input))
+            input.parse_nested_block(|input| body(name, input))
         })
         .map_err(|_| "invalid @counter-style rule".to_string())
 }
@@ -479,10 +513,10 @@ fn parse_counter_style_rule(
     css: &str,
     context: &ParserContext,
 ) -> Result<CounterStyleRule, String> {
-    parse_counter_style(css, |name, input| {
-        let location = input.current_source_location();
-        parse_counter_style_body(name, context, input, location)
-    })
+    match parse_counter_style(css, true, context)? {
+        ParsedCounterStyle::Rule(rule) => Ok(rule),
+        ParsedCounterStyle::Parts(..) => Err("invalid @counter-style rule".to_string()),
+    }
 }
 
 /// The parts of a rule that may define no counter style. Stylo makes no rule of that one, but the
@@ -491,17 +525,10 @@ fn parse_counter_style_parts(
     css: &str,
     context: &ParserContext,
 ) -> Result<(CustomIdent, CounterStyleDescriptors), String> {
-    parse_counter_style(css, |name, input| {
-        let mut descriptors = CounterStyleDescriptors::default();
-        let mut parser = CounterStyleDescriptorParser {
-            context,
-            descriptors: &mut descriptors,
-        };
-        // As in every declaration block, a descriptor that does not parse only drops itself. The
-        // others are what cssText shows.
-        RuleBodyParser::new(input, &mut parser).for_each(drop);
-        Ok((name, descriptors))
-    })
+    match parse_counter_style(css, false, context)? {
+        ParsedCounterStyle::Parts(name, descriptors) => Ok((name, descriptors)),
+        ParsedCounterStyle::Rule(_) => Err("invalid @counter-style rule".to_string()),
+    }
 }
 
 /// Set one descriptor of a rule that defines no counter style. A change of the symbols or of the
@@ -602,7 +629,7 @@ impl CounterStyleRuleDto {
 
 fn counter_style_rule(css: &str, field: &str, value: &str) -> Result<CounterStyleRuleDto, String> {
     let url_data = about_url_data("about:kitesurf-counter-style")?;
-    let context = counter_style_context(&url_data);
+    let context = context_with_rule(&url_data, None);
     if field.is_empty() {
         let (name, descriptors) = parse_counter_style_parts(css, &context)?;
         return counter_style_dto(&name, &descriptors);
@@ -612,107 +639,9 @@ fn counter_style_rule(css: &str, field: &str, value: &str) -> Result<CounterStyl
 
 #[wasm_bindgen]
 pub fn ks_counter_style_rule(css: &str, field: &str, value: &str) -> Result<JsValue, JsError> {
-    let parsed = panic::catch_unwind(|| counter_style_rule(css, field, value))
-        .map_err(|_| JsError::new("counter style parsing panicked"))?
-        .map_err(|error| JsError::new(&error))?;
-    serde_wasm_bindgen::to_value(&parsed).map_err(|error| JsError::new(&error.to_string()))
-}
-
-const MAX_STYLESHEET_SAMPLES: usize = 4;
-
-fn url_parse_error(error: url::ParseError) -> String {
-    format!(
-        "{{\"ok\":false,\"error\":\"url parse: {}\"}}",
-        error.to_string().replace('"', "'")
-    )
-}
-
-fn json_string_list(values: &[String]) -> String {
-    values
-        .iter()
-        .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn collect_samples(block: &PropertyDeclarationBlock, out: &mut Vec<String>) {
-    for decl in block.declarations().iter() {
-        if out.len() >= MAX_STYLESHEET_SAMPLES {
-            break;
-        }
-        let mut value = String::new();
-        let _ = decl.to_css(&mut value);
-        out.push(format!("{}:{}", decl.id().name(), value));
-    }
-}
-
-#[wasm_bindgen]
-pub fn ks_parse_stylesheet(css: &str) -> String {
-    let _ks_span = tracing::info_span!("wasm.parse_stylesheet", css_bytes = css.len()).entered();
-    let url_data = match url::Url::parse("about:kitesurf-stylesheet") {
-        Ok(u) => UrlExtraData::from(u),
-        Err(e) => return url_parse_error(e),
-    };
-
-    let lock = SharedRwLock::new();
-    let media = Arc::new(lock.wrap(MediaList::empty()));
-
-    let stylesheet = Stylesheet::from_str(
-        css,
-        url_data,
-        Origin::Author,
-        media,
-        lock.clone(),
-        None,
-        None,
-        style::context::QuirksMode::NoQuirks,
-        AllowImportRules::Yes,
-    );
-
-    let guard = lock.read();
-    let contents = stylesheet.contents.read_with(&guard);
-
-    let mut rule_count = 0usize;
-    let mut style_rule_count = 0usize;
-    let mut page_rule_count = 0usize;
-    let mut declaration_count = 0usize;
-    let mut samples: Vec<String> = Vec::new();
-    let mut page_samples: Vec<String> = Vec::new();
-
-    for rule in contents.rules.read_with(&guard).0.iter() {
-        rule_count += 1;
-        match rule {
-            CssRule::Style(style_rule) => {
-                style_rule_count += 1;
-                let style_rule = style_rule.read_with(&guard);
-                let block = style_rule.block.read_with(&guard);
-                declaration_count += block.declarations().len();
-                collect_samples(&block, &mut samples);
-            }
-            // Report parsed @page declarations to verify the Stylo 0.22 parser patch.
-            CssRule::Page(page_rule) => {
-                page_rule_count += 1;
-                let page_rule = page_rule.read_with(&guard);
-                let block = page_rule.block.read_with(&guard);
-                collect_samples(&block, &mut page_samples);
-            }
-            _ => {}
-        }
-    }
-
-    let samples_json = json_string_list(&samples);
-    let page_samples_json = json_string_list(&page_samples);
-
-    format!(
-        "{{\"ok\":true,\"rules\":{},\"style_rules\":{},\"page_rules\":{},\"declarations\":{},\"samples\":[{}],\"page_samples\":[{}]}}",
-        rule_count, style_rule_count, page_rule_count, declaration_count, samples_json, page_samples_json
-    )
-}
-
-#[wasm_bindgen]
-pub fn ks_stylo_smoke() -> String {
-    let _ = stylo_atoms::Atom::from("color");
-    String::from("ok")
+    serialize_guarded("counter style parsing panicked", || {
+        counter_style_rule(css, field, value)
+    })
 }
 
 #[wasm_bindgen]
@@ -721,33 +650,8 @@ pub fn ks_ua_stylesheet() -> String {
 }
 
 #[wasm_bindgen]
-pub fn ks_validate_selector(selector: &str) -> String {
-    let url_data = match url::Url::parse("about:kitesurf-selector") {
-        Ok(u) => UrlExtraData::from(u),
-        Err(e) => return url_parse_error(e),
-    };
-
-    match style::selector_parser::SelectorParser::parse_author_origin_no_namespace(
-        selector, &url_data,
-    ) {
-        Ok(list) => {
-            let count = list.slice().len();
-            let first_specificity = list.slice().first().map(|s| s.specificity()).unwrap_or(0);
-            format!(
-                "{{\"ok\":true,\"selectors\":{},\"first_specificity\":{}}}",
-                count, first_specificity
-            )
-        }
-        Err(e) => {
-            let msg = format!("{:?}", e).replace('\\', "\\\\").replace('"', "'");
-            format!("{{\"ok\":false,\"error\":\"{}\"}}", msg)
-        }
-    }
-}
-
-#[wasm_bindgen]
 pub fn ks_canonicalize_page_selectors(prelude: &str) -> Option<String> {
-    panic::catch_unwind(panic::AssertUnwindSafe(|| {
+    guarded(|| {
         let url_data = UrlExtraData::from(url::Url::parse("about:kitesurf-selector").ok()?);
         let context = parser_context(&url_data, CssRuleType::Page);
         let mut parser = Parser::new(prelude);
@@ -766,9 +670,7 @@ pub fn ks_canonicalize_page_selectors(prelude: &str) -> Option<String> {
             return None;
         }
         Some(selectors.to_css_string())
-    }))
-    .ok()
-    .flatten()
+    })
 }
 
 /// The CSSOM name for a longhand, keeping `-webkit-line-clamp` for Stylo's
@@ -784,41 +686,17 @@ pub(crate) fn cssom_property_name(id: LonghandId) -> &'static str {
 
 #[wasm_bindgen]
 pub fn ks_parse_inline_style(css: &str) -> Result<JsValue, JsError> {
-    let url_data = match url::Url::parse("about:kitesurf-inline-style") {
-        Ok(u) => UrlExtraData::from(u),
-        Err(_) => {
-            return serde_wasm_bindgen::to_value(&Vec::<CdpInlineProp>::new())
-                .map_err(|e| JsError::new(&e.to_string()));
-        }
+    let Ok(url_data) = about_url_data("about:kitesurf-inline-style") else {
+        return serde_wasm_bindgen::to_value(&Vec::<CdpInlineProp>::new())
+            .map_err(|e| JsError::new(&e.to_string()));
     };
-
-    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        let block = parse_style_attribute(
-            css,
-            &url_data,
-            None,
-            QuirksMode::NoQuirks,
-            CssRuleType::Style,
-        );
-        let mut out: Vec<CdpInlineProp> = Vec::with_capacity(block.declarations().len());
-        for (decl, importance) in block.declaration_importance_iter() {
-            let name = match decl.id().as_longhand() {
-                Some(id) => cssom_property_name(id).to_string(),
-                None => decl.id().name().into_owned(),
-            };
-            let mut value = String::new();
-            if decl.to_css(&mut value).is_err() {
-                continue;
-            }
-            out.push(CdpInlineProp {
-                name,
-                value,
-                important: importance.important(),
-            });
-        }
-        out
-    }));
-    let props = result.unwrap_or_default();
+    let props = guarded(|| {
+        let block = parse_style_block(css, &url_data, CssRuleType::Style);
+        block
+            .declaration_importance_iter()
+            .filter_map(|(decl, importance)| declaration_dto(decl, importance.important(), true))
+            .collect::<Vec<_>>()
+    });
     serde_wasm_bindgen::to_value(&props).map_err(|e| JsError::new(&e.to_string()))
 }
 
@@ -914,6 +792,25 @@ fn block_names(block: &PropertyDeclarationBlock) -> Vec<String> {
         .collect()
 }
 
+fn declaration_dto(
+    decl: &PropertyDeclaration,
+    important: bool,
+    cssom_name: bool,
+) -> Option<CdpInlineProp> {
+    let id = decl.id();
+    let name = match (cssom_name, id.as_longhand()) {
+        (true, Some(longhand)) => cssom_property_name(longhand).to_owned(),
+        _ => id.name().into_owned(),
+    };
+    let mut value = String::new();
+    decl.to_css(&mut value).ok()?;
+    Some(CdpInlineProp {
+        name,
+        value,
+        important,
+    })
+}
+
 fn rule_style_url_data(base_url: &str) -> Result<UrlExtraData, JsError> {
     url::Url::parse(base_url)
         .map(UrlExtraData::from)
@@ -948,18 +845,18 @@ fn strip_disallowed_page_declarations(
     }
 }
 
+fn parse_style_block(
+    css: &str,
+    url_data: &UrlExtraData,
+    rule_type: CssRuleType,
+) -> PropertyDeclarationBlock {
+    let mut block = parse_style_attribute(css, url_data, None, QuirksMode::NoQuirks, rule_type);
+    strip_disallowed_page_declarations(&mut block, rule_type);
+    block
+}
+
 pub(super) fn parser_context(url_data: &UrlExtraData, rule_type: CssRuleType) -> ParserContext<'_> {
-    ParserContext::new(
-        Origin::Author,
-        url_data,
-        Some(rule_type),
-        ParsingMode::DEFAULT,
-        QuirksMode::NoQuirks,
-        Default::default(),
-        None,
-        None,
-        Default::default(),
-    )
+    context_with_rule(url_data, Some(rule_type))
 }
 
 fn parse_font_face_descriptors(css: &str, url_data: &UrlExtraData) -> Descriptors {
@@ -971,14 +868,12 @@ fn parse_font_face_descriptors(css: &str, url_data: &UrlExtraData) -> Descriptor
 
 /// `block` with `value` for the property `id`, or nothing if that is invalid or changes nothing.
 /// CSSOM parses the one value, so an `!important` in it is an error.
-pub(super) fn with_property(
-    block: &PropertyDeclarationBlock,
+pub(super) fn parse_declaration(
     id: PropertyId,
     value: &str,
-    importance: Importance,
     url_data: &UrlExtraData,
     rule_type: CssRuleType,
-) -> Option<PropertyDeclarationBlock> {
+) -> Option<SourcePropertyDeclaration> {
     let mut declarations = SourcePropertyDeclaration::default();
     parse_one_declaration_into(
         &mut declarations,
@@ -992,6 +887,18 @@ pub(super) fn with_property(
         rule_type,
     )
     .ok()?;
+    Some(declarations)
+}
+
+pub(super) fn with_property(
+    block: &PropertyDeclarationBlock,
+    id: PropertyId,
+    value: &str,
+    importance: Importance,
+    url_data: &UrlExtraData,
+    rule_type: CssRuleType,
+) -> Option<PropertyDeclarationBlock> {
+    let mut declarations = parse_declaration(id, value, url_data, rule_type)?;
     let mut updates = SourcePropertyDeclarationUpdate::default();
     if !block.prepare_for_update(&declarations, importance, &mut updates) {
         return None;
@@ -1018,6 +925,17 @@ impl RuleStyleDeclarationStore {
         JsError::new("rule style declaration operation panicked")
     }
 
+    fn with_rollback<R: Default>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let snapshot = self.clone();
+        match panic::catch_unwind(panic::AssertUnwindSafe(|| f(self))) {
+            Ok(value) => value,
+            Err(_) => {
+                *self = snapshot;
+                R::default()
+            }
+        }
+    }
+
     fn canonical_text(&self) -> String {
         let mut output = String::new();
         match &self.backing {
@@ -1034,10 +952,7 @@ impl RuleStyleDeclarationStore {
                         if !output.is_empty() {
                             output.push(' ');
                         }
-                        output.push_str(id.name());
-                        output.push_str(": ");
-                        output.push_str(&value);
-                        output.push(';');
+                        let _ = write!(output, "{}: {};", id.name(), value);
                     }
                 }
             }
@@ -1080,22 +995,14 @@ impl RuleStyleDeclarationStore {
 #[wasm_bindgen]
 impl RuleStyleDeclarationStore {
     #[wasm_bindgen(constructor)]
-    pub fn new(
-        context: &str,
-        css_text: &str,
-        base_url: &str,
-    ) -> Result<RuleStyleDeclarationStore, JsError> {
+    pub fn new(context: &str, css_text: &str, base_url: &str) -> Result<Self, JsError> {
         panic::catch_unwind(panic::AssertUnwindSafe(|| {
             Self::new_inner(context, css_text, base_url)
         }))
         .map_err(|_| Self::panic_error())?
     }
 
-    fn new_inner(
-        context: &str,
-        css_text: &str,
-        base_url: &str,
-    ) -> Result<RuleStyleDeclarationStore, JsError> {
+    fn new_inner(context: &str, css_text: &str, base_url: &str) -> Result<Self, JsError> {
         let url_data = rule_style_url_data(base_url)?;
         let backing = match context {
             "style" | "keyframe" | "page" => {
@@ -1104,14 +1011,7 @@ impl RuleStyleDeclarationStore {
                     "keyframe" => CssRuleType::Keyframe,
                     _ => CssRuleType::Page,
                 };
-                let mut block = parse_style_attribute(
-                    css_text,
-                    &url_data,
-                    None,
-                    QuirksMode::NoQuirks,
-                    rule_type,
-                );
-                strip_disallowed_page_declarations(&mut block, rule_type);
+                let block = parse_style_block(css_text, &url_data, rule_type);
                 RuleStyleBacking::Properties { block, rule_type }
             }
             "font-face" => {
@@ -1131,37 +1031,31 @@ impl RuleStyleDeclarationStore {
 
     #[wasm_bindgen(js_name = cssText)]
     pub fn css_text(&self) -> String {
-        panic::catch_unwind(panic::AssertUnwindSafe(|| self.canonical_text())).unwrap_or_default()
+        guarded(|| self.canonical_text())
     }
 
     #[wasm_bindgen(js_name = cascadeText)]
     pub fn cascade_text(&self) -> String {
-        panic::catch_unwind(panic::AssertUnwindSafe(|| self.cascade_text.clone()))
-            .unwrap_or_default()
+        guarded(|| self.cascade_text.clone())
     }
 
     #[wasm_bindgen(js_name = getPropertyValue)]
     pub fn get_property_value(&self, name: &str) -> String {
-        panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            self.get_property_value_inner(name)
-        }))
-        .unwrap_or_default()
+        guarded(|| self.get_property_value_inner(name))
     }
 
     fn get_property_value_inner(&self, name: &str) -> String {
         let mut output = String::new();
         match &self.backing {
             RuleStyleBacking::Properties { block, rule_type } => {
-                let Some(id) = Self::property_id(&self.url_data, *rule_type, name) else {
-                    return output;
-                };
-                let _ = block.property_value_to_css(&id, &mut output);
+                if let Some(id) = Self::property_id(&self.url_data, *rule_type, name) {
+                    let _ = block.property_value_to_css(&id, &mut output);
+                }
             }
             RuleStyleBacking::FontFace(descriptors) => {
-                let Ok(id) = DescriptorId::from_ident(name) else {
-                    return output;
-                };
-                let _ = descriptors.get(id, &mut output);
+                if let Ok(id) = DescriptorId::from_ident(name) {
+                    let _ = descriptors.get(id, &mut output);
+                }
             }
         }
         output
@@ -1169,38 +1063,22 @@ impl RuleStyleDeclarationStore {
 
     #[wasm_bindgen(js_name = getPropertyPriority)]
     pub fn get_property_priority(&self, name: &str) -> String {
-        panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            self.get_property_priority_inner(name)
-        }))
-        .unwrap_or_default()
+        guarded(|| self.get_property_priority_inner(name))
     }
 
     fn get_property_priority_inner(&self, name: &str) -> String {
         let RuleStyleBacking::Properties { block, rule_type } = &self.backing else {
             return String::new();
         };
-        let Some(id) = Self::property_id(&self.url_data, *rule_type, name) else {
-            return String::new();
-        };
-        if block.property_priority(&id).important() {
-            "important".to_string()
-        } else {
-            String::new()
-        }
+        Self::property_id(&self.url_data, *rule_type, name)
+            .is_some_and(|id| block.property_priority(&id).important())
+            .then(|| "important".to_string())
+            .unwrap_or_default()
     }
 
     #[wasm_bindgen(js_name = setProperty)]
     pub fn set_property(&mut self, name: &str, value: &str, priority: &str) -> bool {
-        let snapshot = self.clone();
-        match panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            self.set_property_inner(name, value, priority)
-        })) {
-            Ok(changed) => changed,
-            Err(_) => {
-                *self = snapshot;
-                false
-            }
-        }
+        self.with_rollback(|store| store.set_property_inner(name, value, priority))
     }
 
     fn set_property_inner(&mut self, name: &str, value: &str, priority: &str) -> bool {
@@ -1209,12 +1087,10 @@ impl RuleStyleDeclarationStore {
             self.remove_property_inner(name);
             return had;
         }
-        let importance = if priority.is_empty() {
-            Importance::Normal
-        } else if priority.eq_ignore_ascii_case("important") {
-            Importance::Important
-        } else {
-            return false;
+        let importance = match priority {
+            "" => Importance::Normal,
+            _ if priority.eq_ignore_ascii_case("important") => Importance::Important,
+            _ => return false,
         };
 
         let changed = match &mut self.backing {
@@ -1242,19 +1118,18 @@ impl RuleStyleDeclarationStore {
                 };
                 let context = parser_context(&self.url_data, CssRuleType::FontFace);
                 let mut parser = Parser::new(value);
-                descriptors.set(id, &context, &mut parser).unwrap_or(false)
-            }
-        };
-
-        if changed {
-            if matches!(self.backing, RuleStyleBacking::FontFace(_)) {
-                if let Ok(id) = DescriptorId::from_ident(name) {
+                let changed = descriptors.set(id, &context, &mut parser).unwrap_or(false);
+                if changed {
                     let name = id.name().to_string();
                     if !self.names.contains(&name) {
                         self.names.push(name);
                     }
                 }
+                changed
             }
+        };
+
+        if changed {
             self.commit_mutation();
         }
         changed
@@ -1262,100 +1137,72 @@ impl RuleStyleDeclarationStore {
 
     #[wasm_bindgen(js_name = hasProperty)]
     pub fn has_property(&self, name: &str) -> bool {
-        panic::catch_unwind(panic::AssertUnwindSafe(|| self.has_property_inner(name)))
-            .unwrap_or(false)
+        guarded(|| self.has_property_inner(name))
     }
 
     fn has_property_inner(&self, name: &str) -> bool {
         match &self.backing {
             RuleStyleBacking::Properties { block, rule_type } => {
-                let Some(id) = Self::property_id(&self.url_data, *rule_type, name) else {
-                    return false;
-                };
-                block.first_declaration_to_remove(&id).is_some()
+                Self::property_id(&self.url_data, *rule_type, name)
+                    .is_some_and(|id| block.first_declaration_to_remove(&id).is_some())
             }
-            RuleStyleBacking::FontFace(descriptors) => DescriptorId::from_ident(name)
-                .map(|id| Self::has_descriptor(descriptors, id))
-                .unwrap_or(false),
+            RuleStyleBacking::FontFace(descriptors) => {
+                DescriptorId::from_ident(name).is_ok_and(|id| Self::has_descriptor(descriptors, id))
+            }
         }
     }
 
     #[wasm_bindgen(js_name = removeProperty)]
     pub fn remove_property(&mut self, name: &str) -> String {
-        let snapshot = self.clone();
-        match panic::catch_unwind(panic::AssertUnwindSafe(|| self.remove_property_inner(name))) {
-            Ok(value) => value,
-            Err(_) => {
-                *self = snapshot;
-                String::new()
-            }
-        }
+        self.with_rollback(|store| store.remove_property_inner(name))
     }
 
     fn remove_property_inner(&mut self, name: &str) -> String {
         let old_value = self.get_property_value_inner(name);
-        let mut removed = false;
-        match &mut self.backing {
+        let removed = match &mut self.backing {
             RuleStyleBacking::Properties { block, rule_type } => {
                 let Some(id) = Self::property_id(&self.url_data, *rule_type, name) else {
                     return String::new();
                 };
                 if let Some(changed) = without_property(block, &id) {
                     *block = changed;
-                    removed = true;
+                    true
+                } else {
+                    false
                 }
             }
             RuleStyleBacking::FontFace(descriptors) => {
-                if let Ok(id) = DescriptorId::from_ident(name) {
-                    removed = descriptors.remove(id);
+                let removed = DescriptorId::from_ident(name).is_ok_and(|id| descriptors.remove(id));
+                if removed {
+                    self.names
+                        .retain(|candidate| !candidate.eq_ignore_ascii_case(name));
                 }
+                removed
             }
-        }
+        };
         if removed {
-            if matches!(self.backing, RuleStyleBacking::FontFace(_)) {
-                self.names
-                    .retain(|candidate| !candidate.eq_ignore_ascii_case(name));
-            }
             self.commit_mutation();
         }
         old_value
     }
 
     pub fn length(&self) -> u32 {
-        panic::catch_unwind(panic::AssertUnwindSafe(|| self.names.len() as u32)).unwrap_or(0)
+        guarded(|| self.names.len() as u32)
     }
 
     pub fn item(&self, index: u32) -> &str {
-        panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            self.names.get(index as usize).map_or("", String::as_str)
-        }))
-        .unwrap_or_default()
+        guarded(|| self.names.get(index as usize).map_or("", String::as_str))
     }
 
     #[wasm_bindgen(js_name = setCssText)]
     pub fn set_css_text(&mut self, css_text: &str) {
-        let snapshot = self.clone();
-        if panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            self.set_css_text_inner(css_text)
-        }))
-        .is_err()
-        {
-            *self = snapshot;
-        }
+        self.with_rollback(|store| store.set_css_text_inner(css_text));
     }
 
     fn set_css_text_inner(&mut self, css_text: &str) {
         match &mut self.backing {
             RuleStyleBacking::Properties { block, rule_type } => {
-                let mut parsed = parse_style_attribute(
-                    css_text,
-                    &self.url_data,
-                    None,
-                    QuirksMode::NoQuirks,
-                    *rule_type,
-                );
-                strip_disallowed_page_declarations(&mut parsed, *rule_type);
-                *block = parsed;
+                *block = parse_style_block(css_text, &self.url_data, *rule_type);
             }
             RuleStyleBacking::FontFace(descriptors) => {
                 *descriptors = parse_font_face_descriptors(css_text, &self.url_data);
@@ -1368,68 +1215,48 @@ impl RuleStyleDeclarationStore {
 
 #[wasm_bindgen]
 pub fn ks_parse_typed_style_value(property: &str, css_text: &str) -> Result<JsValue, JsError> {
-    let parsed = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+    serialize_guarded("typed style value parsing panicked", || {
         parse_typed_style_value(property, css_text)
-    }))
-    .map_err(|_| JsError::new("typed style value parsing panicked"))?
-    .map_err(|error| JsError::new(&error))?;
-    serde_wasm_bindgen::to_value(&parsed).map_err(|error| JsError::new(&error.to_string()))
+    })
 }
 
 #[wasm_bindgen]
 pub fn ks_parse_typed_numeric_value(css_text: &str) -> Result<JsValue, JsError> {
-    let parsed = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+    serialize_guarded("typed numeric value parsing panicked", || {
         parse_typed_numeric_value(css_text)
-    }))
-    .map_err(|_| JsError::new("typed numeric value parsing panicked"))?
-    .map_err(|error| JsError::new(&error))?;
-    serde_wasm_bindgen::to_value(&parsed).map_err(|error| JsError::new(&error.to_string()))
+    })
 }
 
 #[wasm_bindgen]
 pub fn ks_get_property_value(css: &str, property: &str) -> String {
-    let url_data = match url::Url::parse("about:kitesurf-inline-style") {
-        Ok(u) => UrlExtraData::from(u),
-        Err(_) => return String::new(),
+    let Ok(url_data) = about_url_data("about:kitesurf-inline-style") else {
+        return String::new();
     };
-    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        let prop_id = match PropertyId::parse_enabled_for_all_content(property) {
-            Ok(id) => id,
-            Err(_) => return String::new(),
+    guarded(|| {
+        let Ok(prop_id) = PropertyId::parse_enabled_for_all_content(property) else {
+            return String::new();
         };
-        let block = parse_style_attribute(
-            css,
-            &url_data,
-            None,
-            QuirksMode::NoQuirks,
-            CssRuleType::Style,
-        );
+        let block = parse_style_block(css, &url_data, CssRuleType::Style);
         let mut out = String::new();
         if block.property_value_to_css(&prop_id, &mut out).is_err() {
             return String::new();
         }
         out
-    }));
-    result.unwrap_or_default()
+    })
 }
 
 #[wasm_bindgen]
 pub fn ks_parse_stylesheet_structured(css: &str) -> Result<JsValue, JsError> {
-    use cssparser::ToCss;
-    use style::stylesheets::CssRule;
-
-    let url_data = match url::Url::parse("about:kitesurf-stylesheet") {
-        Ok(u) => UrlExtraData::from(u),
-        Err(_) => {
-            return serde_wasm_bindgen::to_value(&CdpParsedSheet { rules: Vec::new() })
-                .map_err(|e| JsError::new(&e.to_string()));
-        }
+    use cssparser::ToCss as _;
+    let Ok(url_data) = about_url_data("about:kitesurf-stylesheet") else {
+        return serde_wasm_bindgen::to_value(&CdpParsedSheet::default())
+            .map_err(|e| JsError::new(&e.to_string()));
     };
 
     let lock = SharedRwLock::new();
     let media = Arc::new(lock.wrap(MediaList::empty()));
 
-    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+    let sheet = guarded(|| {
         let stylesheet = Stylesheet::from_str(
             css,
             url_data,
@@ -1463,20 +1290,12 @@ pub fn ks_parse_stylesheet_structured(css: &str) -> Result<JsValue, JsError> {
                 .collect();
 
             let block = style_rule.block.read_with(&guard);
-            let mut declarations: Vec<CdpInlineProp> =
-                Vec::with_capacity(block.declarations().len());
-            for (decl, importance) in block.declaration_importance_iter() {
-                let name = decl.id().name().into_owned();
-                let mut value = String::new();
-                if decl.to_css(&mut value).is_err() {
-                    continue;
-                }
-                declarations.push(CdpInlineProp {
-                    name,
-                    value,
-                    important: importance.important(),
-                });
-            }
+            let declarations: Vec<CdpInlineProp> = block
+                .declaration_importance_iter()
+                .filter_map(|(decl, importance)| {
+                    declaration_dto(decl, importance.important(), false)
+                })
+                .collect();
 
             rules.push(CdpParsedRule {
                 selector_text,
@@ -1487,8 +1306,7 @@ pub fn ks_parse_stylesheet_structured(css: &str) -> Result<JsValue, JsError> {
             });
         }
         CdpParsedSheet { rules }
-    }));
-    let sheet = result.unwrap_or(CdpParsedSheet { rules: Vec::new() });
+    });
     serde_wasm_bindgen::to_value(&sheet).map_err(|e| JsError::new(&e.to_string()))
 }
 

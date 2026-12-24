@@ -4,11 +4,16 @@
 
 //! Computed and resolved style values for `getComputedStyle` and CDP.
 
-use std::panic;
-
-use ::style::logical_geometry::{LogicalSide, PhysicalSide, WritingMode};
-use ::style::properties::{property_counts, LonghandId, NonCustomPropertyId, ShorthandId};
-use ::style::values::computed::{Length, LengthPercentage, Margin};
+use ::style::logical_geometry::{PhysicalSide, WritingMode};
+use ::style::properties::{
+    property_counts, ComputedValues, LonghandId, NonCustomPropertyId, PropertyId, ShorthandId,
+};
+use ::style::servo_arc::Arc;
+use ::style::values::computed::length_percentage::Unpacked;
+use ::style::values::computed::{
+    Content, ContentItem, Length, LengthPercentage, Margin, MaxSize, Size, Transform,
+};
+use ::style::values::specified::box_::{Display, DisplayInside, DisplayOutside};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wave_dom::flat_tree;
@@ -18,16 +23,14 @@ use wave_layout::style_extract::{
 };
 use wave_layout::view::Rounded;
 
-use crate::style::cssom::cssom_property_name;
+use crate::style::cssom::{cssom_property_name, guarded};
 use crate::wave_doc::WaveDoc;
+use style_traits::ToCss as _;
 use crate::{DomHandle, LayoutMode};
 
 /// The style traversal culls `display: none` subtrees, so their elements store no styles;
 /// `getComputedStyle` still reports them, resolved on demand and not stored.
-fn element_styles(
-    doc: &Document,
-    node: NodeId,
-) -> Option<::style::servo_arc::Arc<::style::properties::ComputedValues>> {
+fn element_styles(doc: &Document, node: NodeId) -> Option<Arc<ComputedValues>> {
     // A node outside the document tree has no computed style, even if it kept
     // styles from before it was removed.
     if !connected_to_document(doc, node) {
@@ -85,47 +88,42 @@ fn grid_template_resolved(doc: &WaveDoc, node_id: NodeId, columns: bool) -> Opti
     let box_id = view.box_id(piece)?;
     let style = boxes.style(box_id)?;
     let Rounded(border) = view.border_box(piece)?;
-    let list = if columns {
-        style.grid_template_columns()
+    let (list, sizes, extent, start, end, gap) = if columns {
+        (
+            style.grid_template_columns(),
+            &info.col_sizes,
+            border.width,
+            1,
+            3,
+            style.column_gap(),
+        )
     } else {
-        style.grid_template_rows()
+        (
+            style.grid_template_rows(),
+            &info.row_sizes,
+            border.height,
+            0,
+            2,
+            style.row_gap(),
+        )
     };
     if matches!(list, GridTrackList::Subgrid) {
         return None;
     }
-    let sizes = if columns {
-        &info.col_sizes
-    } else {
-        &info.row_sizes
-    };
-    let (extent, start, end) = if columns {
-        (border.width, 1, 3)
-    } else {
-        (border.height, 0, 2)
-    };
     let padding = style.padding()[start].resolve_or_zero(Some(extent))
         + style.padding()[end].resolve_or_zero(Some(extent));
     let content = (extent - padding - style.border[start] - style.border[end]).max(0.0);
-    let gap = if columns {
-        style.column_gap().resolve(content).max(0.0)
-    } else {
-        style.row_gap().resolve(content).max(0.0)
-    };
+    let gap = gap.resolve(content).max(0.0);
     let mut expanded = expand_axis(list, content, gap)?;
     expanded.len = expanded.len.max(area_extent(style, columns));
     let explicit_len = expanded.len;
-    let has_items = boxes.children(box_id).any(|child| {
-        boxes.style(child).is_some_and(|child_style| {
-            !matches!(
-                child_style.position,
-                PositionKind::Absolute | PositionKind::Fixed
-            )
-        })
-    });
-    if explicit_len == 0 && !has_items {
-        return None;
-    }
+    let mut has_items = false;
     let mut least_start = 0isize;
+    let index = |line: GridLine| match line {
+        GridLine::Line(n) if n > 0 => Some(isize::from(n) - 1),
+        GridLine::Line(n) if n < 0 => Some(explicit_len as isize + 1 + isize::from(n)),
+        _ => None,
+    };
     for child in boxes.children(box_id) {
         let Some(child_style) = boxes.style(child) else {
             continue;
@@ -136,20 +134,19 @@ fn grid_template_resolved(doc: &WaveDoc, node_id: NodeId, columns: bool) -> Opti
         ) {
             continue;
         }
+        has_items = true;
         let (start_line, end_line) = if columns {
             child_style.grid_column()
         } else {
             child_style.grid_row()
         };
-        let index = |line: GridLine| match line {
-            GridLine::Line(n) if n > 0 => Some(isize::from(n) - 1),
-            GridLine::Line(n) if n < 0 => Some(explicit_len as isize + 1 + isize::from(n)),
-            _ => None,
-        };
         let start = index(start_line)
             .or_else(|| index(end_line).map(|end| end - 1))
             .unwrap_or(0);
         least_start = least_start.min(start);
+    }
+    if explicit_len == 0 && !has_items {
+        return None;
     }
     let total = sizes.len();
     let leading = usize::try_from(least_start.saturating_neg())
@@ -159,18 +156,21 @@ fn grid_template_resolved(doc: &WaveDoc, node_id: NodeId, columns: bool) -> Opti
     let kept_explicit_len = kept_explicit.min(explicit_len);
     let explicit_sizes = build_explicit_sizes(&expanded, sizes, leading, kept_explicit_len);
     let names = axis_names(style, columns, explicit_len, expanded.auto_count);
-    let mut tokens: Vec<String> = Vec::new();
-    for &size in &sizes[..leading] {
-        tokens.push(format_px(size));
-    }
+    let mut tokens: Vec<String> = sizes[..leading]
+        .iter()
+        .map(|&size| format_px(size))
+        .collect();
     for (idx, &size) in explicit_sizes.iter().enumerate() {
         push_names(&mut tokens, names.get(idx));
         tokens.push(format_px(size));
     }
     push_names(&mut tokens, names.get(explicit_sizes.len()));
-    for &size in sizes.iter().skip(leading + explicit_len) {
-        tokens.push(format_px(size));
-    }
+    tokens.extend(
+        sizes
+            .iter()
+            .skip(leading + explicit_len)
+            .map(|&size| format_px(size)),
+    );
     Some(tokens.join(" "))
 }
 
@@ -220,12 +220,15 @@ fn auto_repeat_px(track: &TrackSize, basis: f32) -> Option<f32> {
 
 fn expand_axis(list: &GridTrackList, basis: f32, gap: f32) -> Option<ExpandedAxis> {
     match list {
-        GridTrackList::Tracks(tracks) => Some(ExpandedAxis {
-            len: tracks.len(),
-            before: tracks.len(),
-            repeated: 0,
-            auto_count: 0,
-        }),
+        GridTrackList::Tracks(tracks) => {
+            let len = tracks.len();
+            Some(ExpandedAxis {
+                len,
+                before: len,
+                repeated: 0,
+                auto_count: 0,
+            })
+        }
         GridTrackList::AutoRepeat {
             before,
             repeated,
@@ -281,23 +284,15 @@ fn build_explicit_sizes(
         .saturating_sub(expanded.before + expanded.repeated);
     let mut out = Vec::with_capacity(expanded.len);
     let mut cursor = 0usize;
-    for _ in 0..expanded.before {
-        out.push(kept.get(cursor).copied().unwrap_or(0.0));
+    let mut take = || {
+        let value = kept.get(cursor).copied().unwrap_or(0.0);
         cursor += 1;
-    }
+        value
+    };
+    out.extend((0..expanded.before).map(|_| take()));
     let kept_repeat = kept.len().saturating_sub(expanded.before + after_len);
-    for index in 0..expanded.repeated {
-        if index < kept_repeat {
-            out.push(kept.get(cursor).copied().unwrap_or(0.0));
-            cursor += 1;
-        } else {
-            out.push(0.0);
-        }
-    }
-    for _ in 0..after_len {
-        out.push(kept.get(cursor).copied().unwrap_or(0.0));
-        cursor += 1;
-    }
+    out.extend((0..expanded.repeated).map(|index| if index < kept_repeat { take() } else { 0.0 }));
+    out.extend((0..after_len).map(|_| take()));
     out
 }
 
@@ -311,19 +306,15 @@ fn expand_names(raw: &GridLineNameList, auto_count: usize) -> Vec<Vec<String>> {
     }
     let rlen = raw.repeated.len().saturating_sub(1);
     for _ in 0..auto_count {
-        if let Some(first) = raw.repeated.first() {
-            if let Some(last) = out.last_mut() {
-                last.extend(first.iter().cloned());
-            }
+        if let (Some(first), Some(last)) = (raw.repeated.first(), out.last_mut()) {
+            last.extend(first.iter().cloned());
         }
         for index in 0..rlen {
             out.push(raw.repeated.get(index + 1).cloned().unwrap_or_default());
         }
     }
-    if let Some(first) = raw.after.first() {
-        if let Some(last) = out.last_mut() {
-            last.extend(first.iter().cloned());
-        }
+    if let (Some(first), Some(last)) = (raw.after.first(), out.last_mut()) {
+        last.extend(first.iter().cloned());
     }
     for boundary in raw.after.iter().skip(1) {
         out.push(boundary.clone());
@@ -337,21 +328,22 @@ fn axis_names(
     explicit_len: usize,
     auto_count: usize,
 ) -> Vec<Vec<String>> {
-    let mut names = style.grid_rare().map_or_else(
-        || vec![Vec::new(); explicit_len + 1],
-        |grid| {
+    let grid = style.grid_rare();
+    let mut names = match grid {
+        Some(grid) => {
             let raw = if columns {
                 &grid.col_names
             } else {
                 &grid.row_names
             };
             expand_names(raw, auto_count)
-        },
-    );
+        }
+        None => vec![Vec::new(); explicit_len + 1],
+    };
     if names.len() < explicit_len + 1 {
         names.resize_with(explicit_len + 1, Vec::new);
     }
-    if let Some(grid) = style.grid_rare() {
+    if let Some(grid) = grid {
         for area in &grid.areas {
             let (start, end) = if columns {
                 (area.col_start, area.col_end)
@@ -384,7 +376,7 @@ struct LonghandContext {
 }
 
 impl LonghandContext {
-    fn new(doc: &WaveDoc, node: NodeId, styles: &::style::properties::ComputedValues) -> Self {
+    fn new(doc: &WaveDoc, node: NodeId, styles: &ComputedValues) -> Self {
         Self {
             has_box: has_own_box(styles),
             rendered_layout_box: rendered_layout_box(doc, node, styles),
@@ -399,20 +391,21 @@ impl LonghandContext {
     }
 }
 
+fn display_is_boxless(display: Display) -> bool {
+    (display.outside() == DisplayOutside::None && display.inside() == DisplayInside::None)
+        || display.inside() == DisplayInside::Contents
+}
+
 /// Whether the element generates a box at all: `display: none` and `contents` do not.
-fn has_own_box(styles: &::style::properties::ComputedValues) -> bool {
-    use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
-    let display = *styles.get_box().get_display();
-    !(display.outside() == DisplayOutside::None && display.inside() == DisplayInside::None)
-        && display.inside() != DisplayInside::Contents
+fn has_own_box(styles: &ComputedValues) -> bool {
+    !display_is_boxless(*styles.get_box().get_display())
 }
 
 /// Whether the element is replaced because of its `content` value: an image
 /// item in `content` replaces the element's contents, so its descendants are
 /// not laid out and have no used box metrics.
 /// <https://drafts.csswg.org/css-content-3/#content-property>
-fn content_replaces_element(styles: &::style::properties::ComputedValues) -> bool {
-    use ::style::values::computed::{Content, ContentItem};
+fn content_replaces_element(styles: &ComputedValues) -> bool {
     match styles.get_counters().content {
         Content::Items(ref items) => items
             .items
@@ -423,16 +416,9 @@ fn content_replaces_element(styles: &::style::properties::ComputedValues) -> boo
 }
 
 /// Whether the element has a layout box connected to the document, not only a computed display.
-fn rendered_layout_box(
-    doc: &Document,
-    node: NodeId,
-    styles: &::style::properties::ComputedValues,
-) -> bool {
-    use ::style::values::specified::box_::DisplayOutside;
-    let no_box = |d: ::style::values::specified::box_::Display| {
-        use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
-        d.outside() == DisplayOutside::None && d.inside() == DisplayInside::None
-    };
+fn rendered_layout_box(doc: &Document, node: NodeId, styles: &ComputedValues) -> bool {
+    let no_box =
+        |d: Display| d.outside() == DisplayOutside::None && d.inside() == DisplayInside::None;
     let root_id = doc.root();
     let mut connected = node == root_id;
     let mut has_box = styles.get_box().get_display().outside() != DisplayOutside::None;
@@ -474,12 +460,7 @@ fn is_replaced_element(doc: &Document, node: NodeId) -> bool {
 
 /// Whether a width resolves here. An element styled on demand has no box, and layout needs
 /// stored styles.
-fn width_applies(
-    doc: &Document,
-    node: NodeId,
-    styles: &::style::properties::ComputedValues,
-) -> bool {
-    use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
+fn width_applies(doc: &Document, node: NodeId, styles: &ComputedValues) -> bool {
     if doc.primary_styles(node).is_none() {
         return false;
     }
@@ -490,14 +471,15 @@ fn width_applies(
 }
 
 /// Whether layout resolves this element's margins: a floating or inline box has none of its own.
-fn layout_margin_available(styles: &::style::properties::ComputedValues) -> bool {
-    use ::style::values::specified::box_::DisplayOutside;
+fn layout_margin_available(styles: &ComputedValues) -> bool {
     !(*styles.get_box().get_float()).is_floating()
         && !matches!(
             styles.get_box().get_display().outside(),
             DisplayOutside::Inline | DisplayOutside::InternalTable
         )
 }
+
+type Props = Vec<CdpComputedProp>;
 
 #[derive(Serialize)]
 pub(crate) struct CdpComputedProp {
@@ -523,6 +505,15 @@ impl CdpComputedProp {
             value,
             unresolved,
         }
+    }
+}
+
+fn props_js(props: Option<Vec<CdpComputedProp>>) -> Result<JsValue, JsError> {
+    match props {
+        Some(props) => {
+            serde_wasm_bindgen::to_value(&props).map_err(|e| JsError::new(&e.to_string()))
+        }
+        None => Ok(JsValue::NULL),
     }
 }
 
@@ -569,64 +560,31 @@ fn needs_plain_computed_value(id: LonghandId) -> bool {
 
 #[inline(never)]
 fn computed_style_overrides(id: LonghandId) -> bool {
-    matches!(
-        id,
-        LonghandId::GridTemplateColumns
-            | LonghandId::GridTemplateRows
-            | LonghandId::Transform
-            | LonghandId::TransformOrigin
-            | LonghandId::PerspectiveOrigin
-            | LonghandId::Width
-            | LonghandId::Height
-            | LonghandId::InlineSize
-            | LonghandId::BlockSize
-            | LonghandId::MarginTop
-            | LonghandId::MarginRight
-            | LonghandId::MarginBottom
-            | LonghandId::MarginLeft
-            | LonghandId::MarginBlockStart
-            | LonghandId::MarginBlockEnd
-            | LonghandId::MarginInlineStart
-            | LonghandId::MarginInlineEnd
-            | LonghandId::PaddingTop
-            | LonghandId::PaddingRight
-            | LonghandId::PaddingBottom
-            | LonghandId::PaddingLeft
-            | LonghandId::PaddingBlockStart
-            | LonghandId::PaddingBlockEnd
-            | LonghandId::PaddingInlineStart
-            | LonghandId::PaddingInlineEnd
-            | LonghandId::MinWidth
-            | LonghandId::MinHeight
-            | LonghandId::MinInlineSize
-            | LonghandId::MinBlockSize
-            | LonghandId::Top
-            | LonghandId::Right
-            | LonghandId::Bottom
-            | LonghandId::Left
-            | LonghandId::InsetBlockStart
-            | LonghandId::InsetBlockEnd
-            | LonghandId::InsetInlineStart
-            | LonghandId::InsetInlineEnd
-    )
+    is_size_longhand(id)
+        || box_edge(id, WritingMode::empty()).is_some()
+        || is_inset_longhand(id)
+        || is_min_size_longhand(id)
+        || matches!(
+            id,
+            LonghandId::GridTemplateColumns
+                | LonghandId::GridTemplateRows
+                | LonghandId::Transform
+                | LonghandId::TransformOrigin
+                | LonghandId::PerspectiveOrigin
+        )
 }
 
 // ---- helpers ------------------------------------------------------
 
 /// Serialize CSSOM's resolved transform as Blink's `matrix()` or `matrix3d()` value.
 /// Percentages use the border box; numbers use six significant digits.
-fn resolved_transform(
-    transform: &::style::values::computed::Transform,
-    width: f32,
-    height: f32,
-) -> String {
-    type CLen = ::style::values::computed::Length;
+fn resolved_transform(transform: &Transform, width: f32, height: f32) -> String {
     if transform.0.is_empty() {
         return "none".to_string();
     }
     let reference = euclid::default::Rect::new(
-        euclid::point2(CLen::new(0.0), CLen::new(0.0)),
-        euclid::size2(CLen::new(width), CLen::new(height)),
+        euclid::point2(Length::new(0.0), Length::new(0.0)),
+        euclid::size2(Length::new(width), Length::new(height)),
     );
     let Ok((m, _)) = transform.to_transform_3d_matrix_f64(Some(&reference)) else {
         return "none".to_string();
@@ -692,21 +650,12 @@ fn for_each_longhand(mut visit: impl FnMut(LonghandId)) {
 impl DomHandle {
     #[wasm_bindgen(js_name = "computedStylePseudo")]
     pub fn computed_style_pseudo(&self, node_id: u32, pseudo: &str) -> Result<JsValue, JsError> {
-        match self.computed_pseudo_props(node_id, pseudo) {
-            Some(props) => {
-                serde_wasm_bindgen::to_value(&props).map_err(|e| JsError::new(&e.to_string()))
-            }
-            None => Ok(JsValue::NULL),
-        }
+        props_js(self.computed_pseudo_props(node_id, pseudo))
     }
 
     /// The pseudo-element's longhands, or an empty list when the pseudo does not
     /// exist. `None` while the document is borrowed.
-    pub(crate) fn computed_pseudo_props(
-        &self,
-        node_id: u32,
-        pseudo: &str,
-    ) -> Option<Vec<CdpComputedProp>> {
+    pub(crate) fn computed_pseudo_props(&self, node_id: u32, pseudo: &str) -> Option<Props> {
         use ::style::selector_parser::PseudoElement as P;
         use ::style::stylist::RuleInclusion;
         if self.layout_mode.get() == LayoutMode::Off {
@@ -716,7 +665,7 @@ impl DomHandle {
         let internal_id = self.resolve_node_id(node_id);
         let doc = self.doc.try_borrow().ok()?;
         let normalized = pseudo.trim().trim_start_matches(':').to_ascii_lowercase();
-        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        let result = guarded(|| {
             let Some(node) = internal_id else {
                 return Vec::new();
             };
@@ -767,59 +716,38 @@ impl DomHandle {
             };
             let mut out: Vec<CdpComputedProp> = Vec::with_capacity(property_counts::LONGHANDS);
             for_each_longhand(|id| {
-                let mut computed = needs_plain_computed_value(id).then(String::new);
-                if let Some(computed) = computed.as_mut() {
-                    if styles
-                        .computed_or_resolved_value(id, None, computed)
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                let mut value = String::new();
-                let mut resolved_ctx = ::style::values::resolved::Context {
-                    style: &styles,
-                    for_property: ::style::properties::PropertyId::NonCustom(id.into()),
-                    current_longhand: None,
-                };
-                if styles
-                    .computed_or_resolved_value(id, Some(&mut resolved_ctx), &mut value)
-                    .is_err()
-                {
+                let Some(computed) = plain_computed_value(&styles, id) else {
                     return;
-                }
-                let name = cssom_property_name(id);
-                out.push(CdpComputedProp {
-                    name: name.to_string(),
-                    computed: computed.filter(|computed| computed != &value),
+                };
+                let Some(value) = resolved_value(&styles, id) else {
+                    return;
+                };
+                out.push(CdpComputedProp::resolved(
+                    cssom_property_name(id),
                     value,
-                    unresolved: None,
-                });
+                    computed,
+                    None,
+                ));
             });
             out
-        }));
-        Some(result.unwrap_or_default())
+        });
+        Some(result)
     }
 
     #[wasm_bindgen(js_name = "computedStyle")]
     pub fn computed_style(&self, node_id: u32) -> Result<JsValue, JsError> {
-        match self.computed_props(node_id) {
-            Some(props) => {
-                serde_wasm_bindgen::to_value(&props).map_err(|e| JsError::new(&e.to_string()))
-            }
-            None => Ok(JsValue::NULL),
-        }
+        props_js(self.computed_props(node_id))
     }
 
     /// Every longhand's `getComputedStyle` entry; `None` while the document is borrowed.
-    pub(crate) fn computed_props(&self, node_id: u32) -> Option<Vec<CdpComputedProp>> {
+    pub(crate) fn computed_props(&self, node_id: u32) -> Option<Props> {
         if self.layout_mode.get() == LayoutMode::Off {
             return Some(Vec::new());
         }
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
         let doc = self.doc.try_borrow().ok()?;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = guarded(|| {
             let Some(node) = internal_id else {
                 return Vec::new();
             };
@@ -832,8 +760,8 @@ impl DomHandle {
                 out.extend(self.resolved_longhand(&doc, node, &styles, &cx, id));
             });
             out
-        }));
-        Some(result.unwrap_or_default())
+        });
+        Some(result)
     }
 
     /// One longhand's `getComputedStyle` entry, `None` when Stylo cannot serialize it. Needs
@@ -842,16 +770,11 @@ impl DomHandle {
         &self,
         doc: &WaveDoc,
         node: NodeId,
-        styles: &::style::properties::ComputedValues,
+        styles: &ComputedValues,
         cx: &LonghandContext,
         id: LonghandId,
     ) -> Option<CdpComputedProp> {
-        let mut computed = needs_plain_computed_value(id).then(String::new);
-        if let Some(plain) = computed.as_mut() {
-            if styles.computed_or_resolved_value(id, None, plain).is_err() {
-                return None;
-            }
-        }
+        let computed = plain_computed_value(styles, id)?;
         if let Some((name, value)) = own_value_longhand(doc, node, styles, id) {
             return Some(CdpComputedProp::resolved(name, value, computed, None));
         }
@@ -868,18 +791,12 @@ impl DomHandle {
                 ));
             }
         };
-        if let Some(used) = used_box_metric(doc, node, styles, id, &value, cx) {
-            value = used;
-        }
-        if let Some(used) = min_size_used_value(doc, node, id, &value, cx) {
-            value = used;
-        }
-        if let Some(used) = self.sticky_inset_used_value(doc, node, styles, id, cx) {
-            value = used;
-        }
-        if let Some(used) = anchor_zero_inset_used_value(doc, node, id, &value, cx) {
-            value = used;
-        }
+        value = used_box_metric(doc, node, styles, id, &value, cx).unwrap_or(value);
+        value = min_size_used_value(doc, node, id, &value, cx).unwrap_or(value);
+        value = self
+            .sticky_inset_used_value(doc, node, styles, id, cx)
+            .unwrap_or(value);
+        value = anchor_zero_inset_used_value(doc, node, id, &value, cx).unwrap_or(value);
 
         let unresolved = unresolved_alternative(styles, id, &value);
         Some(CdpComputedProp::resolved(
@@ -895,7 +812,7 @@ impl DomHandle {
         &self,
         doc: &WaveDoc,
         node: NodeId,
-        styles: &::style::properties::ComputedValues,
+        styles: &ComputedValues,
         id: LonghandId,
         cx: &LonghandContext,
     ) -> Option<String> {
@@ -907,23 +824,10 @@ impl DomHandle {
             return None;
         }
         let wm = WritingMode::new(styles.get_inherited_box());
-        let physical = match id {
-            LonghandId::Top => PhysicalSide::Top,
-            LonghandId::Right => PhysicalSide::Right,
-            LonghandId::Bottom => PhysicalSide::Bottom,
-            LonghandId::Left => PhysicalSide::Left,
-            LonghandId::InsetBlockStart => LogicalSide::BlockStart.to_physical(wm),
-            LonghandId::InsetBlockEnd => LogicalSide::BlockEnd.to_physical(wm),
-            LonghandId::InsetInlineStart => LogicalSide::InlineStart.to_physical(wm),
-            LonghandId::InsetInlineEnd => LogicalSide::InlineEnd.to_physical(wm),
-            _ => return None,
-        };
-        let index = physical_side_index(physical);
-        use style_traits::ToCss as _;
-        type CLen = ::style::values::computed::Length;
+        let index = physical_side_index(inset_side(id, wm)?);
         let insets =
             Self::raw_sticky_insets(doc, node).or_else(|| self.sticky_resolved_insets(node))?;
-        Some(CLen::new(insets[index]?).to_css_string())
+        Some(Length::new(insets[index]?).to_css_string())
     }
 
     /// Sticky insets resolved against the per-axis scrollport before adjustment.
@@ -945,8 +849,7 @@ impl DomHandle {
         self.ensure_style();
         let internal_id = self.resolve_node_id(node_id)?;
         let doc = self.doc.try_borrow().ok()?;
-        panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            use style_traits::ToCss as _;
+        guarded(|| {
             let styles = element_styles(&doc, internal_id)?;
             let atom = ::stylo_atoms::Atom::from(name);
             Some(match styles.custom_properties().get_for_cssom(&atom) {
@@ -966,9 +869,7 @@ impl DomHandle {
                     }
                 }
             })
-        }))
-        .ok()
-        .flatten()
+        })
     }
 
     #[wasm_bindgen(js_name = "computedStyleValue")]
@@ -980,7 +881,7 @@ impl DomHandle {
         if let Some(custom) = name.strip_prefix("--") {
             return self.computed_custom_property(node_id, custom);
         }
-        let id = ::style::properties::PropertyId::parse_enabled_for_all_content(name)
+        let id = PropertyId::parse_enabled_for_all_content(name)
             .ok()?
             .longhand_id()?;
         if NonCustomPropertyId::from(id).name() != name {
@@ -991,58 +892,35 @@ impl DomHandle {
             self.ensure_layout();
             let internal_id = self.resolve_node_id(node_id)?;
             let doc = self.doc.try_borrow().ok()?;
-            return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            return guarded(|| {
                 let styles = element_styles(&doc, internal_id)?;
                 let cx = LonghandContext::new(&doc, internal_id, &styles);
                 Some(
                     self.resolved_longhand(&doc, internal_id, &styles, &cx, id)?
                         .value,
                 )
-            }))
-            .ok()
-            .flatten();
+            });
         }
         self.ensure_style();
         let internal_id = self.resolve_node_id(node_id)?;
         let doc = self.doc.try_borrow().ok()?;
-        panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        guarded(|| {
             let styles = element_styles(&doc, internal_id)?;
-            let mut value = String::new();
-            let mut ctx = ::style::values::resolved::Context {
-                style: &styles,
-                for_property: ::style::properties::PropertyId::NonCustom(id.into()),
-                current_longhand: None,
-            };
-            styles
-                .computed_or_resolved_value(id, Some(&mut ctx), &mut value)
-                .ok()?;
-            Some(value)
-        }))
-        .ok()
-        .flatten()
+            resolved_value(&styles, id)
+        })
     }
 }
 
 /// Longhands for the physical and logical inset offsets.
 fn is_inset_longhand(id: LonghandId) -> bool {
-    matches!(
-        id,
-        LonghandId::Top
-            | LonghandId::Right
-            | LonghandId::Bottom
-            | LonghandId::Left
-            | LonghandId::InsetBlockStart
-            | LonghandId::InsetBlockEnd
-            | LonghandId::InsetInlineStart
-            | LonghandId::InsetInlineEnd
-    )
+    inset_side(id, WritingMode::empty()).is_some()
 }
 
 /// A longhand whose value comes from the box or transform rather than Stylo's resolved value.
 fn own_value_longhand(
     doc: &WaveDoc,
     node: NodeId,
-    styles: &::style::properties::ComputedValues,
+    styles: &ComputedValues,
     id: LonghandId,
 ) -> Option<(&'static str, String)> {
     match id {
@@ -1069,17 +947,8 @@ fn node_layout_size(doc: &WaveDoc, node: NodeId) -> (f32, f32) {
 }
 
 /// Blink's resolved `transform`: `none` without a box, else the matrix of the used size.
-fn transform_value(
-    doc: &WaveDoc,
-    node: NodeId,
-    styles: &::style::properties::ComputedValues,
-) -> String {
-    use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
-    let display = *styles.get_box().get_display();
-    let boxless = (display.outside() == DisplayOutside::None
-        && display.inside() == DisplayInside::None)
-        || display.inside() == DisplayInside::Contents;
-    if boxless {
+fn transform_value(doc: &WaveDoc, node: NodeId, styles: &ComputedValues) -> String {
+    if display_is_boxless(*styles.get_box().get_display()) {
         return "none".to_string();
     }
     let (width, height) = node_layout_size(doc, node);
@@ -1087,39 +956,50 @@ fn transform_value(
 }
 
 /// `transform-origin` or `perspective-origin` resolved against the used border box.
-fn origin_value(
-    doc: &WaveDoc,
-    node: NodeId,
-    styles: &::style::properties::ComputedValues,
-    id: LonghandId,
-) -> String {
-    use style_traits::ToCss as _;
-    type CLen = ::style::values::computed::Length;
+fn origin_value(doc: &WaveDoc, node: NodeId, styles: &ComputedValues, id: LonghandId) -> String {
     let (width, height) = node_layout_size(doc, node);
     let box_style = styles.get_box();
-    let px = |l: CLen| l.to_css_string();
-    if id == LonghandId::TransformOrigin {
+    let px = |l: Length| l.to_css_string();
+    let (x, y, depth) = if id == LonghandId::TransformOrigin {
         let origin = box_style.get_transform_origin().clone();
-        let x = origin.horizontal.resolve(CLen::new(width));
-        let y = origin.vertical.resolve(CLen::new(height));
-        return if origin.depth.px() == 0.0 {
-            format!("{} {}", px(x), px(y))
-        } else {
-            format!("{} {} {}", px(x), px(y), px(origin.depth))
-        };
+        (
+            origin.horizontal.resolve(Length::new(width)),
+            origin.vertical.resolve(Length::new(height)),
+            Some(origin.depth),
+        )
+    } else {
+        let origin = box_style.get_perspective_origin().clone();
+        (
+            origin.horizontal.resolve(Length::new(width)),
+            origin.vertical.resolve(Length::new(height)),
+            None,
+        )
+    };
+    match depth {
+        Some(depth) if depth.px() != 0.0 => format!("{} {} {}", px(x), px(y), px(depth)),
+        _ => format!("{} {}", px(x), px(y)),
     }
-    let origin = box_style.get_perspective_origin().clone();
-    let x = origin.horizontal.resolve(CLen::new(width));
-    let y = origin.vertical.resolve(CLen::new(height));
-    format!("{} {}", px(x), px(y))
 }
 
-/// Stylo's CSSOM resolved value for one longhand.
-fn resolved_value(styles: &::style::properties::ComputedValues, id: LonghandId) -> Option<String> {
+fn plain_computed_value(styles: &ComputedValues, id: LonghandId) -> Option<Option<String>> {
+    let mut computed = needs_plain_computed_value(id).then(String::new);
+    if let Some(plain) = computed.as_mut() {
+        if styles.computed_or_resolved_value(id, None, plain).is_err() {
+            return None;
+        }
+    }
+    Some(computed)
+}
+
+fn resolved_value_with(
+    styles: &ComputedValues,
+    id: LonghandId,
+    for_property: PropertyId,
+) -> Option<String> {
     let mut value = String::new();
     let mut ctx = ::style::values::resolved::Context {
         style: styles,
-        for_property: ::style::properties::PropertyId::NonCustom(id.into()),
+        for_property,
         current_longhand: None,
     };
     styles
@@ -1128,38 +1008,28 @@ fn resolved_value(styles: &::style::properties::ComputedValues, id: LonghandId) 
     Some(value)
 }
 
-/// Longhands whose used value is read from the laid-out box.
-fn is_used_box_metric(id: LonghandId) -> bool {
+/// Stylo's CSSOM resolved value for one longhand.
+fn resolved_value(styles: &ComputedValues, id: LonghandId) -> Option<String> {
+    resolved_value_with(styles, id, PropertyId::NonCustom(id.into()))
+}
+
+fn is_size_longhand(id: LonghandId) -> bool {
     matches!(
         id,
-        LonghandId::Width
-            | LonghandId::Height
-            | LonghandId::InlineSize
-            | LonghandId::BlockSize
-            | LonghandId::MarginTop
-            | LonghandId::MarginRight
-            | LonghandId::MarginBottom
-            | LonghandId::MarginLeft
-            | LonghandId::MarginBlockStart
-            | LonghandId::MarginBlockEnd
-            | LonghandId::MarginInlineStart
-            | LonghandId::MarginInlineEnd
-            | LonghandId::PaddingTop
-            | LonghandId::PaddingRight
-            | LonghandId::PaddingBottom
-            | LonghandId::PaddingLeft
-            | LonghandId::PaddingBlockStart
-            | LonghandId::PaddingBlockEnd
-            | LonghandId::PaddingInlineStart
-            | LonghandId::PaddingInlineEnd
+        LonghandId::Width | LonghandId::Height | LonghandId::InlineSize | LonghandId::BlockSize
     )
+}
+
+/// Longhands whose used value is read from the laid-out box.
+fn is_used_box_metric(id: LonghandId) -> bool {
+    is_size_longhand(id) || box_edge(id, WritingMode::empty()).is_some()
 }
 
 /// The used size, margin, or padding this longhand reports from layout, when it has one.
 fn used_box_metric(
     doc: &WaveDoc,
     node: NodeId,
-    styles: &::style::properties::ComputedValues,
+    styles: &ComputedValues,
     id: LonghandId,
     value: &str,
     cx: &LonghandContext,
@@ -1170,24 +1040,16 @@ fn used_box_metric(
     if let Some(used) = resolved_box_edge(doc, node, styles, id, cx) {
         return Some(used);
     }
-    let is_size = matches!(
-        id,
-        LonghandId::Width | LonghandId::Height | LonghandId::InlineSize | LonghandId::BlockSize
-    );
     let is_margin = is_margin_longhand(id);
     // CSSOM §4.2: margins resolve to their used value whenever the element has a
     // layout box, including `auto` margins (e.g. `margin: 0 auto` centering).
     // https://drafts.csswg.org/cssom/#resolved-value
-    let is_auto_margin = is_margin && value == "auto";
-    if !(is_size || is_auto_margin || value.contains('%'))
-        || (is_margin && !cx.layout_margin_available)
-    {
+    let wants_used = is_size_longhand(id) || (is_margin && value == "auto") || value.contains('%');
+    if !wants_used || (is_margin && !cx.layout_margin_available) {
         return None;
     }
 
-    use style_traits::ToCss as _;
-    type CLen = ::style::values::computed::Length;
-    let px = |v: f32| CLen::new(if v.is_nan() { 0.0 } else { v }).to_css_string();
+    let px = |v: f32| Length::new(if v.is_nan() { 0.0 } else { v }).to_css_string();
     let view = doc.layout.view();
     let piece = view.own_pieces(node).next()?;
     let Rounded(border_rect) = view.border_box(piece)?;
@@ -1216,19 +1078,16 @@ fn used_box_metric(
     }
     let margins = [margin.top, margin.right, margin.bottom, margin.left];
     let paddings = [padding.top, padding.right, padding.bottom, padding.left];
+    let (inline_size, block_size) = if logical_vertical {
+        (used_height, used_width)
+    } else {
+        (used_width, used_height)
+    };
     Some(match id {
         LonghandId::Width => px(used_width),
         LonghandId::Height => px(used_height),
-        LonghandId::InlineSize => px(if logical_vertical {
-            used_height
-        } else {
-            used_width
-        }),
-        LonghandId::BlockSize => px(if logical_vertical {
-            used_width
-        } else {
-            used_height
-        }),
+        LonghandId::InlineSize => px(inline_size),
+        LonghandId::BlockSize => px(block_size),
         _ => match box_edge_side(id, wm) {
             Some(side) if is_margin => px(margins[physical_side_index(side)]),
             Some(side) => px(paddings[physical_side_index(side)]),
@@ -1238,7 +1097,6 @@ fn used_box_metric(
 }
 
 fn containing_block_size(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32)> {
-    use wave_layout::style_extract::PositionKind;
     let view = doc.layout.view();
     let piece = view.own_pieces(node).next()?;
     let box_id = view.box_id(piece)?;
@@ -1279,40 +1137,37 @@ fn physical_side_index(side: PhysicalSide) -> usize {
     }
 }
 
+fn box_edge(id: LonghandId, wm: WritingMode) -> Option<(PhysicalSide, bool)> {
+    let (side, margin) = match id.to_physical(wm) {
+        LonghandId::MarginTop => (PhysicalSide::Top, true),
+        LonghandId::PaddingTop => (PhysicalSide::Top, false),
+        LonghandId::MarginRight => (PhysicalSide::Right, true),
+        LonghandId::PaddingRight => (PhysicalSide::Right, false),
+        LonghandId::MarginBottom => (PhysicalSide::Bottom, true),
+        LonghandId::PaddingBottom => (PhysicalSide::Bottom, false),
+        LonghandId::MarginLeft => (PhysicalSide::Left, true),
+        LonghandId::PaddingLeft => (PhysicalSide::Left, false),
+        _ => return None,
+    };
+    Some((side, margin))
+}
+
 fn box_edge_side(id: LonghandId, wm: WritingMode) -> Option<PhysicalSide> {
-    match id {
-        LonghandId::MarginTop | LonghandId::PaddingTop => Some(PhysicalSide::Top),
-        LonghandId::MarginRight | LonghandId::PaddingRight => Some(PhysicalSide::Right),
-        LonghandId::MarginBottom | LonghandId::PaddingBottom => Some(PhysicalSide::Bottom),
-        LonghandId::MarginLeft | LonghandId::PaddingLeft => Some(PhysicalSide::Left),
-        LonghandId::MarginBlockStart | LonghandId::PaddingBlockStart => {
-            Some(LogicalSide::BlockStart.to_physical(wm))
-        }
-        LonghandId::MarginBlockEnd | LonghandId::PaddingBlockEnd => {
-            Some(LogicalSide::BlockEnd.to_physical(wm))
-        }
-        LonghandId::MarginInlineStart | LonghandId::PaddingInlineStart => {
-            Some(LogicalSide::InlineStart.to_physical(wm))
-        }
-        LonghandId::MarginInlineEnd | LonghandId::PaddingInlineEnd => {
-            Some(LogicalSide::InlineEnd.to_physical(wm))
-        }
-        _ => None,
-    }
+    Some(box_edge(id, wm)?.0)
 }
 
 fn is_margin_longhand(id: LonghandId) -> bool {
-    matches!(
-        id,
-        LonghandId::MarginTop
-            | LonghandId::MarginRight
-            | LonghandId::MarginBottom
-            | LonghandId::MarginLeft
-            | LonghandId::MarginBlockStart
-            | LonghandId::MarginBlockEnd
-            | LonghandId::MarginInlineStart
-            | LonghandId::MarginInlineEnd
-    )
+    box_edge(id, WritingMode::empty()).is_some_and(|(_, margin)| margin)
+}
+
+fn inset_side(id: LonghandId, wm: WritingMode) -> Option<PhysicalSide> {
+    Some(match id.to_physical(wm) {
+        LonghandId::Top => PhysicalSide::Top,
+        LonghandId::Right => PhysicalSide::Right,
+        LonghandId::Bottom => PhysicalSide::Bottom,
+        LonghandId::Left => PhysicalSide::Left,
+        _ => return None,
+    })
 }
 
 /// An inset or margin that an anchor places reports `auto` as `0px`.
@@ -1345,12 +1200,10 @@ fn anchor_zero_inset_used_value(
 fn resolved_box_edge(
     doc: &WaveDoc,
     node: NodeId,
-    styles: &::style::properties::ComputedValues,
+    styles: &ComputedValues,
     id: LonghandId,
     cx: &LonghandContext,
 ) -> Option<String> {
-    use style_traits::ToCss as _;
-    type CLen = ::style::values::computed::Length;
     let wm = WritingMode::new(styles.get_inherited_box());
     let side = box_edge_side(id, wm)?;
     let (width, height) = containing_block_size(doc, node)?;
@@ -1377,7 +1230,7 @@ fn resolved_box_edge(
         ];
         resolve_lp_px(sides[physical_side_index(side)], basis)?.max(0.0)
     };
-    Some(CLen::new(px).to_css_string())
+    Some(Length::new(px).to_css_string())
 }
 
 /// Resolve a definite `width` or `height` against the containing block, keeping sub-pixel
@@ -1385,23 +1238,16 @@ fn resolved_box_edge(
 fn resolved_definite_axis(
     doc: &WaveDoc,
     node: NodeId,
-    styles: &::style::properties::ComputedValues,
+    styles: &ComputedValues,
     horizontal: bool,
 ) -> Option<f32> {
-    use ::style::values::computed::length_percentage::Unpacked;
-    use ::style::values::computed::{MaxSize, Size};
     let pos = styles.get_position();
     let size = if horizontal { &pos.width } else { &pos.height };
     let Size::LengthPercentage(lp) = size else {
         return None;
     };
-    if !horizontal {
-        match lp.0.unpack() {
-            Unpacked::Length(_) => {}
-            Unpacked::Calc(calc)
-                if calc.resolve(Length::new(0.0)).px() == calc.resolve(Length::new(1.0)).px() => {}
-            _ => return None,
-        }
+    if !horizontal && depends_on_basis(&lp.0, 1.0) {
+        return None;
     }
     if horizontal {
         let view = doc.layout.view();
@@ -1410,17 +1256,8 @@ fn resolved_definite_axis(
             .next()
             .and_then(|piece| view.parent(piece))
             .is_some_and(|parent| view.grid_info(parent).is_some());
-        if grid_item {
-            let depends_on_basis = match lp.0.unpack() {
-                Unpacked::Percentage(_) => true,
-                Unpacked::Calc(calc) => {
-                    calc.resolve(Length::new(0.0)).px() != calc.resolve(Length::new(100.0)).px()
-                }
-                _ => false,
-            };
-            if depends_on_basis {
-                return None;
-            }
+        if grid_item && depends_on_basis(&lp.0, 100.0) {
+            return None;
         }
     }
     let (width, height) = containing_block_size(doc, node)?;
@@ -1444,8 +1281,27 @@ fn resolved_definite_axis(
     Some(value.clamp(min, max.max(min)))
 }
 
-fn definite_min(size: &::style::values::computed::Size, basis: f32) -> Option<f32> {
-    use ::style::values::computed::Size;
+fn is_min_size_longhand(id: LonghandId) -> bool {
+    matches!(
+        id,
+        LonghandId::MinWidth
+            | LonghandId::MinHeight
+            | LonghandId::MinInlineSize
+            | LonghandId::MinBlockSize
+    )
+}
+
+fn depends_on_basis(lp: &LengthPercentage, high: f32) -> bool {
+    match lp.unpack() {
+        Unpacked::Percentage(_) => true,
+        Unpacked::Calc(calc) => {
+            calc.resolve(Length::new(0.0)).px() != calc.resolve(Length::new(high)).px()
+        }
+        Unpacked::Length(_) => false,
+    }
+}
+
+fn definite_min(size: &Size, basis: f32) -> Option<f32> {
     match size {
         Size::LengthPercentage(lp) => resolve_lp_px(&lp.0, basis).map(|value| value.max(0.0)),
         Size::Auto => Some(0.0),
@@ -1453,8 +1309,7 @@ fn definite_min(size: &::style::values::computed::Size, basis: f32) -> Option<f3
     }
 }
 
-fn definite_max(size: &::style::values::computed::MaxSize, basis: f32) -> Option<f32> {
-    use ::style::values::computed::MaxSize;
+fn definite_max(size: &MaxSize, basis: f32) -> Option<f32> {
     match size {
         MaxSize::LengthPercentage(lp) => resolve_lp_px(&lp.0, basis).map(|value| value.max(0.0)),
         MaxSize::None => Some(f32::INFINITY),
@@ -1473,16 +1328,7 @@ fn min_size_used_value(
     if !cx.has_box || value != "auto" {
         return None;
     }
-    if !matches!(
-        id,
-        LonghandId::MinWidth
-            | LonghandId::MinHeight
-            | LonghandId::MinInlineSize
-            | LonghandId::MinBlockSize
-    ) {
-        return None;
-    }
-    if layout_parent_is_flex_or_grid(doc, node) {
+    if !is_min_size_longhand(id) || layout_parent_is_flex_or_grid(doc, node) {
         return None;
     }
     Some("0px".to_string())
@@ -1490,46 +1336,35 @@ fn min_size_used_value(
 
 fn layout_parent_is_flex_or_grid(doc: &WaveDoc, node: NodeId) -> bool {
     let view = doc.layout.view();
-    let Some(piece) = view.own_pieces(node).next() else {
-        return false;
-    };
-    let Some(box_id) = view.box_id(piece) else {
-        return false;
-    };
     let boxes = doc.layout.boxes();
-    let Some(parent) = boxes.get(box_id).and_then(|b| b.parent) else {
-        return false;
-    };
-    boxes.style(parent).is_some_and(|style| {
-        matches!(
-            style.display,
-            DisplayMode::Flex
-                | DisplayMode::InlineFlex
-                | DisplayMode::Grid
-                | DisplayMode::InlineGrid
-        )
+    let parent = view
+        .own_pieces(node)
+        .next()
+        .and_then(|piece| view.box_id(piece))
+        .and_then(|box_id| boxes.get(box_id))
+        .and_then(|b| b.parent);
+    parent.is_some_and(|parent| {
+        boxes.style(parent).is_some_and(|style| {
+            matches!(
+                style.display,
+                DisplayMode::Flex
+                    | DisplayMode::InlineFlex
+                    | DisplayMode::Grid
+                    | DisplayMode::InlineGrid
+            )
+        })
     })
 }
 
 /// Typed OM's `computed` alternative for `text-decoration-color`, when the shorthand differs.
-fn unresolved_alternative(
-    styles: &::style::properties::ComputedValues,
-    id: LonghandId,
-    value: &str,
-) -> Option<String> {
+fn unresolved_alternative(styles: &ComputedValues, id: LonghandId, value: &str) -> Option<String> {
     if id != LonghandId::TextDecorationColor {
         return None;
     }
-    let mut alternative = String::new();
-    let mut ctx = ::style::values::resolved::Context {
-        style: styles,
-        for_property: ::style::properties::PropertyId::NonCustom(
-            ShorthandId::TextDecoration.into(),
-        ),
-        current_longhand: None,
-    };
-    match styles.computed_or_resolved_value(id, Some(&mut ctx), &mut alternative) {
-        Ok(()) if alternative != value => Some(alternative),
-        _ => None,
-    }
+    let alternative = resolved_value_with(
+        styles,
+        id,
+        PropertyId::NonCustom(ShorthandId::TextDecoration.into()),
+    )?;
+    (alternative != value).then_some(alternative)
 }

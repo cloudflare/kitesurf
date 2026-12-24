@@ -5,8 +5,6 @@
 //! `element.style` for the page's scripts. It works on the declarations that the cascade reads, so
 //! the page keeps no copy and a write parses one value.
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
-
 use style::context::QuirksMode;
 use style::font_face::DescriptorId;
 use style::properties::declaration_block::{parse_style_attribute, Importance};
@@ -15,7 +13,8 @@ use style::stylesheets::{CssRuleType, UrlExtraData};
 use wasm_bindgen::prelude::*;
 
 use super::cssom::{
-    cssom_property_name, parser_context, property_allowed_in_rule, with_property, without_property,
+    cssom_property_name, guarded, parser_context, property_allowed_in_rule, with_property,
+    without_property,
 };
 use crate::DomHandle;
 
@@ -46,12 +45,15 @@ fn grid_shorthand(block: &PropertyDeclarationBlock) -> String {
         let _ = block.property_value_to_css(&PropertyId::NonCustom(id.into()), &mut text);
         text
     };
-    let rows = longhand(LonghandId::GridTemplateRows);
-    let cols = longhand(LonghandId::GridTemplateColumns);
-    let areas = longhand(LonghandId::GridTemplateAreas);
-    let auto_rows = longhand(LonghandId::GridAutoRows);
-    let auto_cols = longhand(LonghandId::GridAutoColumns);
-    let flow = longhand(LonghandId::GridAutoFlow);
+    let [rows, cols, areas, auto_rows, auto_cols, flow] = [
+        LonghandId::GridTemplateRows,
+        LonghandId::GridTemplateColumns,
+        LonghandId::GridTemplateAreas,
+        LonghandId::GridAutoRows,
+        LonghandId::GridAutoColumns,
+        LonghandId::GridAutoFlow,
+    ]
+    .map(longhand);
     if rows.is_empty()
         || cols.is_empty()
         || areas.is_empty()
@@ -62,42 +64,38 @@ fn grid_shorthand(block: &PropertyDeclarationBlock) -> String {
     {
         return String::new();
     }
-    let dense = flow
+    let dense = if flow
         .split_whitespace()
-        .any(|w| w.eq_ignore_ascii_case("dense"));
-    let column = flow
+        .any(|w| w.eq_ignore_ascii_case("dense"))
+    {
+        " dense"
+    } else {
+        ""
+    };
+    if flow
         .split_whitespace()
-        .any(|w| w.eq_ignore_ascii_case("column"));
-    let mut out = String::new();
-    if column {
+        .any(|w| w.eq_ignore_ascii_case("column"))
+    {
         if auto_rows != "auto" || cols != "none" {
             return String::new();
         }
-        out.push_str(&rows);
-        out.push_str(" / auto-flow");
-        if dense {
-            out.push_str(" dense");
-        }
-        if auto_cols != "auto" {
-            out.push(' ');
-            out.push_str(&auto_cols);
-        }
+        let auto = if auto_cols == "auto" {
+            String::new()
+        } else {
+            format!(" {auto_cols}")
+        };
+        format!("{rows} / auto-flow{dense}{auto}")
     } else {
         if auto_cols != "auto" || rows != "none" {
             return String::new();
         }
-        out.push_str("auto-flow");
-        if dense {
-            out.push_str(" dense");
-        }
-        if auto_rows != "auto" {
-            out.push(' ');
-            out.push_str(&auto_rows);
-        }
-        out.push_str(" / ");
-        out.push_str(&cols);
+        let auto = if auto_rows == "auto" {
+            String::new()
+        } else {
+            format!(" {auto_rows}")
+        };
+        format!("auto-flow{dense}{auto} / {cols}")
     }
-    out
 }
 
 impl DomHandle {
@@ -112,10 +110,7 @@ impl DomHandle {
         let Ok(mut doc) = self.doc.try_borrow_mut() else {
             return R::default();
         };
-        let found = doc.read_inline_style(node, |block| {
-            catch_unwind(AssertUnwindSafe(|| read(block))).unwrap_or_default()
-        });
-        drop(doc);
+        let found = doc.read_inline_style(node, |block| guarded(|| read(block)));
         found.unwrap_or_default()
     }
 
@@ -135,22 +130,18 @@ impl DomHandle {
         let Ok(mut doc) = self.doc.try_borrow_mut() else {
             return false;
         };
-        let changed = doc.change_inline_style(node, |block, url_data| {
-            catch_unwind(AssertUnwindSafe(|| change(block, url_data))).unwrap_or_default()
-        });
+        let changed =
+            doc.change_inline_style(node, |block, url_data| guarded(|| change(block, url_data)));
         if changed {
             doc.note_svg_change(node);
             self.layout_dirty.set(true);
         }
-        drop(doc);
         changed
     }
 
     fn inline_property_id(&self, name: &str) -> Option<PropertyId> {
         let doc = self.doc.try_borrow().ok()?;
-        let id = property_id(name, doc.url_extra_data());
-        drop(doc);
-        id
+        property_id(name, doc.url_extra_data())
     }
 }
 
@@ -165,11 +156,13 @@ impl DomHandle {
             let is_in = |rule: CssRuleType| {
                 id.allowed_in_rule(rule.into()) && property_allowed_in_rule(rule, &id)
             };
-            if is_in(CssRuleType::Style) {
-                kinds |= IN_STYLE_RULE;
-            }
-            if is_in(CssRuleType::Page) {
-                kinds |= IN_PAGE_RULE;
+            for (rule, bit) in [
+                (CssRuleType::Style, IN_STYLE_RULE),
+                (CssRuleType::Page, IN_PAGE_RULE),
+            ] {
+                if is_in(rule) {
+                    kinds |= bit;
+                }
             }
         }
         if DescriptorId::from_ident(name).is_ok() {

@@ -7,21 +7,21 @@
 use cssparser::{Parser, SourceLocation};
 use servo_arc::Arc;
 use style::animation::{AnimationSetKey, ScriptAnimation};
-use style::context::QuirksMode;
 use style::dom::OpaqueNode;
 use style::invalidation::element::restyle_hints::RestyleHint;
-use style::parser::{Parse, ParserContext};
-use style::properties::declaration_block::{parse_one_declaration_into, Importance};
-use style::properties::{PropertyDeclarationBlock, PropertyId, SourcePropertyDeclaration};
+use style::parser::Parse;
+use style::properties::declaration_block::Importance;
+use style::properties::{PropertyDeclarationBlock, PropertyId};
 use style::stylesheets::keyframes_rule::{
     Keyframe, KeyframePercentage, KeyframeSelectors, KeyframesAnimation,
 };
-use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
+use style::stylesheets::{CssRuleType, UrlExtraData};
 use style::values::computed::TimingFunction as ComputedTimingFunction;
 use style::values::generics::easing::BeforeFlag;
 use style::values::specified::TimingFunction;
-use style_traits::ParsingMode;
 use wave_dom::{Document, NodeId};
+
+use crate::style::cssom::{context_with_rule, parse_declaration};
 
 /// Blink's kBezierEpsilon. Solving tighter or looser than Blink shifts the digits pages
 /// read back, and pages expect Blink's exact output.
@@ -74,17 +74,7 @@ pub(crate) struct ComputedTiming {
 
 pub(crate) fn parse_easing(text: &str) -> Result<ComputedTimingFunction, String> {
     let url = UrlExtraData::from(url::Url::parse("about:kitesurf-easing").expect("static url"));
-    let context = ParserContext::new(
-        Origin::Author,
-        &url,
-        None,
-        ParsingMode::DEFAULT,
-        QuirksMode::NoQuirks,
-        Default::default(),
-        None,
-        None,
-        Default::default(),
-    );
+    let context = context_with_rule(&url, None);
     let mut parser = Parser::new(text);
     parser
         .parse_entirely(|p| TimingFunction::parse(&context, p))
@@ -173,11 +163,11 @@ pub(crate) fn computed_timing(t: &Timing, local_time: Option<f64>, rate: f64) ->
     } else {
         active_time / t.duration
     } + t.iteration_start;
-    let mut simple = if overall.is_infinite() {
-        t.iteration_start % 1.0
+    let mut simple = (if overall.is_infinite() {
+        t.iteration_start
     } else {
-        overall % 1.0
-    };
+        overall
+    }) % 1.0;
     if simple == 0.0
         && matches!(phase, Phase::Active | Phase::After)
         && active_time == active_duration
@@ -195,7 +185,7 @@ pub(crate) fn computed_timing(t: &Timing, local_time: Option<f64>, rate: f64) ->
     let forwards = match t.direction {
         Direction::Normal => true,
         Direction::Reverse => false,
-        Direction::Alternate | Direction::AlternateReverse => {
+        _ => {
             let d = current_iteration + f64::from(t.direction == Direction::AlternateReverse);
             d.is_infinite() || d % 2.0 == 0.0
         }
@@ -235,22 +225,12 @@ fn parse_keyframes(doc: &Document, json: &str) -> Result<Arc<KeyframesAnimation>
             let Ok(id) = PropertyId::parse_enabled_for_all_content(name) else {
                 return false;
             };
-            let mut declarations = SourcePropertyDeclaration::default();
-            let parsed = parse_one_declaration_into(
-                &mut declarations,
-                id,
-                value,
-                Origin::Author,
-                &url,
-                None,
-                ParsingMode::DEFAULT,
-                QuirksMode::NoQuirks,
-                CssRuleType::Keyframe,
-            );
-            if parsed.is_ok() {
-                block.extend(declarations.drain(), Importance::Normal);
-            }
-            parsed.is_ok()
+            let Some(mut declarations) = parse_declaration(id, value, &url, CssRuleType::Keyframe)
+            else {
+                return false;
+            };
+            block.extend(declarations.drain(), Importance::Normal);
+            true
         };
         for (name, value) in &frame.props {
             add(name, value);
@@ -318,10 +298,12 @@ impl Waapi {
             .binary_search_by_key(&id, |&(effect_id, _)| effect_id)
     }
 
-    fn detach(&mut self, id: u32, effect: Effect) {
-        if let Some((node, _)) = effect.attached {
-            self.detached.push((id, node));
+    fn remove_at(&mut self, index: usize) -> Effect {
+        let (id, effect) = self.effects.remove(index);
+        if let Some((node, _)) = &effect.attached {
+            self.detached.push((id, *node));
         }
+        effect
     }
 
     pub(crate) fn set_effect(
@@ -332,19 +314,14 @@ impl Waapi {
         keyframes_json: &str,
         timing: Timing,
     ) -> Result<(), String> {
-        let keyframes = match target {
-            Some(_) => Some(parse_keyframes(doc, keyframes_json)?),
-            None => None,
-        };
+        let keyframes = target
+            .map(|_| parse_keyframes(doc, keyframes_json))
+            .transpose()?;
         let position = self.position(id);
         let playback = match position {
-            Ok(index) => self.effects[index].1.playback,
+            Ok(index) => self.remove_at(index).playback,
             Err(_) => Playback::default(),
         };
-        if let Ok(index) = position {
-            let (_, old) = self.effects.remove(index);
-            self.detach(id, old);
-        }
         let at = position.unwrap_or_else(|index| index);
         self.effects.insert(
             at,
@@ -370,8 +347,7 @@ impl Waapi {
 
     pub(crate) fn remove(&mut self, id: u32) {
         if let Ok(index) = self.position(id) {
-            let (_, old) = self.effects.remove(index);
-            self.detach(id, old);
+            self.remove_at(index);
         }
     }
 
@@ -394,7 +370,7 @@ impl Waapi {
                 }
             }
             for (id, effect) in self.effects.iter_mut() {
-                let id = *id;
+                let id = u64::from(*id);
                 let (Some(target), Some(keyframes)) = (effect.target, effect.keyframes.clone())
                 else {
                     continue;
@@ -411,24 +387,15 @@ impl Waapi {
                     .attached
                     .as_ref()
                     .is_some_and(|(n, k)| *n == target && Arc::ptr_eq(k, &keyframes))
-                    || !set
-                        .script_animations
-                        .iter()
-                        .any(|a| a.id() == u64::from(id));
+                    || !set.script_animations.iter().any(|a| a.id() == id);
                 if fresh {
-                    set.script_animations.retain(|a| a.id() != u64::from(id));
-                    let at = set
-                        .script_animations
-                        .partition_point(|a| a.id() < u64::from(id));
+                    set.script_animations.retain(|a| a.id() != id);
+                    let at = set.script_animations.partition_point(|a| a.id() < id);
                     set.script_animations
-                        .insert(at, ScriptAnimation::new(u64::from(id), keyframes.clone()));
+                        .insert(at, ScriptAnimation::new(id, keyframes.clone()));
                     effect.attached = Some((target, keyframes));
                 }
-                let Some(entry) = set
-                    .script_animations
-                    .iter_mut()
-                    .find(|a| a.id() == u64::from(id))
-                else {
+                let Some(entry) = set.script_animations.iter_mut().find(|a| a.id() == id) else {
                     continue;
                 };
                 if entry.set_progress(timing.progress) || fresh {
