@@ -254,7 +254,18 @@ pub(super) fn place_atomics(
             &mut s.levels,
         );
         visual_reorder_levels_into(&s.levels, &mut s.order);
-        reorder_inline_edges_for_bidi(&s.items, &s.parts_pool, &s.visuals, &mut s.order);
+        if s.edge_ranges.len() != s.items.len() {
+            let ranges = compute_edge_ranges(&s.items);
+            s.edge_ranges = ranges;
+        }
+        reorder_inline_edges_for_bidi(
+            &s.items,
+            &s.parts_pool,
+            &s.visuals,
+            &mut s.order,
+            (plan.start, plan.end),
+            &s.edge_ranges,
+        );
         if style.writing_mode == WritingMode::SidewaysLr {
             s.order.reverse();
         }
