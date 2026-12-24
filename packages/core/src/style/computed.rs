@@ -366,16 +366,13 @@ fn axis_names(
             };
             let start = start.saturating_sub(1) as usize;
             let end = end.saturating_sub(1) as usize;
-            if start < names.len() {
-                let name = format!("{}-start", area.name);
-                if !names[start].contains(&name) {
-                    names[start].push(name);
-                }
-            }
-            if end < names.len() {
-                let name = format!("{}-end", area.name);
-                if !names[end].contains(&name) {
-                    names[end].push(name);
+            for (index, suffix) in [(start, "start"), (end, "end")] {
+                let Some(slot) = names.get_mut(index) else {
+                    continue;
+                };
+                let name = format!("{}-{}", area.name, suffix);
+                if !slot.contains(&name) {
+                    slot.push(name);
                 }
             }
         }
@@ -924,12 +921,7 @@ impl DomHandle {
             LonghandId::InsetInlineEnd => LogicalSide::InlineEnd.to_physical(wm),
             _ => return None,
         };
-        let index = match physical {
-            PhysicalSide::Top => 0,
-            PhysicalSide::Right => 1,
-            PhysicalSide::Bottom => 2,
-            PhysicalSide::Left => 3,
-        };
+        let index = physical_side_index(physical);
         use style_traits::ToCss as _;
         type CLen = ::style::values::computed::Length;
         let insets =
@@ -1185,17 +1177,7 @@ fn used_box_metric(
         id,
         LonghandId::Width | LonghandId::Height | LonghandId::InlineSize | LonghandId::BlockSize
     );
-    let is_margin = matches!(
-        id,
-        LonghandId::MarginTop
-            | LonghandId::MarginRight
-            | LonghandId::MarginBottom
-            | LonghandId::MarginLeft
-            | LonghandId::MarginBlockStart
-            | LonghandId::MarginBlockEnd
-            | LonghandId::MarginInlineStart
-            | LonghandId::MarginInlineEnd
-    );
+    let is_margin = is_margin_longhand(id);
     // CSSOM §4.2: margins resolve to their used value whenever the element has a
     // layout box, including `auto` margins (e.g. `margin: 0 auto` centering).
     // https://drafts.csswg.org/cssom/#resolved-value
@@ -1235,22 +1217,8 @@ fn used_box_metric(
     if let Some(height) = resolved_definite_axis(doc, node, styles, false) {
         used_height = height;
     }
-    let margin_at = |side: LogicalSide| -> f32 {
-        match side.to_physical(wm) {
-            PhysicalSide::Top => margin.top,
-            PhysicalSide::Right => margin.right,
-            PhysicalSide::Bottom => margin.bottom,
-            PhysicalSide::Left => margin.left,
-        }
-    };
-    let padding_at = |side: LogicalSide| -> f32 {
-        match side.to_physical(wm) {
-            PhysicalSide::Top => padding.top,
-            PhysicalSide::Right => padding.right,
-            PhysicalSide::Bottom => padding.bottom,
-            PhysicalSide::Left => padding.left,
-        }
-    };
+    let margins = [margin.top, margin.right, margin.bottom, margin.left];
+    let paddings = [padding.top, padding.right, padding.bottom, padding.left];
     Some(match id {
         LonghandId::Width => px(used_width),
         LonghandId::Height => px(used_height),
@@ -1264,23 +1232,11 @@ fn used_box_metric(
         } else {
             used_height
         }),
-        LonghandId::MarginTop => px(margin.top),
-        LonghandId::MarginRight => px(margin.right),
-        LonghandId::MarginBottom => px(margin.bottom),
-        LonghandId::MarginLeft => px(margin.left),
-        LonghandId::MarginBlockStart => px(margin_at(LogicalSide::BlockStart)),
-        LonghandId::MarginBlockEnd => px(margin_at(LogicalSide::BlockEnd)),
-        LonghandId::MarginInlineStart => px(margin_at(LogicalSide::InlineStart)),
-        LonghandId::MarginInlineEnd => px(margin_at(LogicalSide::InlineEnd)),
-        LonghandId::PaddingTop => px(padding.top),
-        LonghandId::PaddingRight => px(padding.right),
-        LonghandId::PaddingBottom => px(padding.bottom),
-        LonghandId::PaddingLeft => px(padding.left),
-        LonghandId::PaddingBlockStart => px(padding_at(LogicalSide::BlockStart)),
-        LonghandId::PaddingBlockEnd => px(padding_at(LogicalSide::BlockEnd)),
-        LonghandId::PaddingInlineStart => px(padding_at(LogicalSide::InlineStart)),
-        LonghandId::PaddingInlineEnd => px(padding_at(LogicalSide::InlineEnd)),
-        _ => unreachable!(),
+        _ => match box_edge_side(id, wm) {
+            Some(side) if is_margin => px(margins[physical_side_index(side)]),
+            Some(side) => px(paddings[physical_side_index(side)]),
+            None => unreachable!(),
+        },
     })
 }
 
@@ -1313,6 +1269,16 @@ fn resolve_margin_px(margin: &Margin, basis: f32) -> Option<f32> {
         Margin::Auto | Margin::AnchorSizeFunction(_) | Margin::AnchorContainingCalcFunction(_) => {
             None
         }
+    }
+}
+
+/// A physical side's slot in a top, right, bottom, left array.
+fn physical_side_index(side: PhysicalSide) -> usize {
+    match side {
+        PhysicalSide::Top => 0,
+        PhysicalSide::Right => 1,
+        PhysicalSide::Bottom => 2,
+        PhysicalSide::Left => 3,
     }
 }
 
@@ -1397,22 +1363,22 @@ fn resolved_box_edge(
             return None;
         }
         let margin = styles.get_margin();
-        let value = match side {
-            PhysicalSide::Top => &margin.margin_top,
-            PhysicalSide::Right => &margin.margin_right,
-            PhysicalSide::Bottom => &margin.margin_bottom,
-            PhysicalSide::Left => &margin.margin_left,
-        };
-        resolve_margin_px(value, basis)?
+        let sides = [
+            &margin.margin_top,
+            &margin.margin_right,
+            &margin.margin_bottom,
+            &margin.margin_left,
+        ];
+        resolve_margin_px(sides[physical_side_index(side)], basis)?
     } else {
         let padding = styles.get_padding();
-        let value = match side {
-            PhysicalSide::Top => &padding.padding_top.0,
-            PhysicalSide::Right => &padding.padding_right.0,
-            PhysicalSide::Bottom => &padding.padding_bottom.0,
-            PhysicalSide::Left => &padding.padding_left.0,
-        };
-        resolve_lp_px(value, basis)?.max(0.0)
+        let sides = [
+            &padding.padding_top.0,
+            &padding.padding_right.0,
+            &padding.padding_bottom.0,
+            &padding.padding_left.0,
+        ];
+        resolve_lp_px(sides[physical_side_index(side)], basis)?.max(0.0)
     };
     Some(CLen::new(px).to_css_string())
 }

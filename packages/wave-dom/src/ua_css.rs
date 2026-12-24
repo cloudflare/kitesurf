@@ -5,7 +5,7 @@
 //! Minimal HTML User-Agent stylesheet loaded at `Origin::UserAgent`.
 
 /// Compact standards-mode HTML UA stylesheet for Stylo cascade resolution.
-pub const HTML_UA_CSS: &str = r#"
+pub static HTML_UA_CSS: &str = r#"
 @namespace url(http://www.w3.org/1999/xhtml);
 @namespace math url(http://www.w3.org/1998/Math/MathML);
 math|math { display: math; }
@@ -331,12 +331,12 @@ input[type="email" i][dir="auto" i] {
 "#;
 
 /// Extra UA rule applied when scripting is enabled in the document.
-pub const SCRIPTING_UA_CSS: &str = r#"
+pub static SCRIPTING_UA_CSS: &str = r#"
 noscript { display: none !important; }
 "#;
 
 /// Extra UA rules applied in quirks mode.
-pub const QUIRKS_UA_CSS: &str = r#"
+pub static QUIRKS_UA_CSS: &str = r#"
 @namespace url(http://www.w3.org/1999/xhtml);
 input:not([type="image" i]), textarea { box-sizing: border-box; }
 table {
