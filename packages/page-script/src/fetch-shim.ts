@@ -4,7 +4,37 @@
 
 // Wraps page fetch with gateway metadata, request validation, redirects, and response handling.
 
+import {
+  disturbedRequests,
+  disturbedResponses,
+  findPropertyDescriptor,
+  findPrototypeGetter,
+  installBodyJson,
+  installBodyText,
+  installBodyTextStream,
+  installBodyUsedAttribute,
+  isRequestDisturbed,
+  isRequestInstance,
+  isResponseInstance,
+  setRequestPrototype,
+  setResponsePrototype,
+} from "./body-methods.ts";
 import { isDisallowedError } from "./defer-shim.ts";
+import { verifyResponseIntegrity } from "./fetch-integrity.ts";
+import { emitFetchTiming, fetchInitiatorType, fetchNowMs } from "./fetch-timing.ts";
+import {
+  FORBIDDEN_METHODS,
+  HTTP_TOKEN_PATTERN,
+  INVALID_HEADER_VALUE_BYTES,
+  isBadPort,
+  isForbiddenRequestHeader,
+  isForbiddenRequestHeaderName,
+  isForbiddenResponseHeader,
+  NORMALIZED_HTTP_METHODS,
+  SHIM_MULTIPART_BOUNDARY_PREFIX,
+  trimHttpWhitespace,
+} from "./http-shared.ts";
+import { parseMultipartFormData } from "./multipart-form-data.ts";
 import {
   cancelResponseBody,
   copyOwnEnumerable,
@@ -18,6 +48,7 @@ import {
   newHeaders,
   newNativePromise,
   newResponse,
+  readerCancel,
   readerRead,
   requestHeaders,
   responseBody,
@@ -48,6 +79,8 @@ const NativeBufferUint8Array: Uint8ArrayConstructor = nativeTextEncoder.encode("
   .constructor as Uint8ArrayConstructor;
 const nativeJsonStringify = JSON.stringify;
 
+export { setFetchTimingHook, type FetchTimingSample } from "./fetch-timing.ts";
+
 export function pageOriginFromUrl(href: string): string {
   if (!href) return "";
   try {
@@ -58,64 +91,6 @@ export function pageOriginFromUrl(href: string): string {
   } catch {
     return "";
   }
-}
-
-const METHOD_OVERRIDE_HEADERS = new Set([
-  "x-http-method",
-  "x-http-method-override",
-  "x-method-override",
-]);
-
-// Fetch §forbidden-request-header: names a page may never set on an outgoing request.
-const FORBIDDEN_REQUEST_HEADER_NAMES = new Set([
-  "accept-charset",
-  "accept-encoding",
-  "access-control-request-headers",
-  "access-control-request-method",
-  "connection",
-  "content-length",
-  "cookie",
-  "cookie2",
-  "date",
-  "dnt",
-  "expect",
-  "host",
-  "keep-alive",
-  "origin",
-  "referer",
-  "set-cookie",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-  "via",
-]);
-
-const FETCH_FORBIDDEN_METHODS = new Set(["CONNECT", "TRACE", "TRACK"]);
-
-function valueHasForbiddenMethod(value: string): boolean {
-  if (typeof value !== "string") return false;
-  const parts = value.split(",");
-  for (const raw of parts) {
-    const tok = raw.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "").toUpperCase();
-    if (FETCH_FORBIDDEN_METHODS.has(tok)) return true;
-  }
-  return false;
-}
-
-function isForbiddenRequestHeaderName(lowerName: string): boolean {
-  return (
-    FORBIDDEN_REQUEST_HEADER_NAMES.has(lowerName) ||
-    lowerName.startsWith("proxy-") ||
-    lowerName.startsWith("sec-")
-  );
-}
-
-// A method-override header is only forbidden when it names a method Fetch refuses.
-function isForbiddenRequestHeader(name: string, value: string): boolean {
-  const lowerName = name.toLowerCase();
-  if (isForbiddenRequestHeaderName(lowerName)) return true;
-  return METHOD_OVERRIDE_HEADERS.has(lowerName) && valueHasForbiddenMethod(value);
 }
 
 const MAX_HEADER_BYTE_STRING_CODE_POINT = 0xff;
@@ -133,13 +108,6 @@ function toHeaderByteString(value: unknown): string {
   return string;
 }
 
-// RFC 9110 token: the only characters a header name or method may contain.
-const HTTP_TOKEN_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-// Fetch strips HTTP whitespace from both ends of a value before the embedded-byte check.
-const LEADING_HTTP_WHITESPACE = /^[\t\n\r ]+/;
-const TRAILING_HTTP_WHITESPACE = /[\t\n\r ]+$/;
-const INVALID_HEADER_VALUE_BYTES = /[\0\r\n]/;
-
 function toHeaderName(value: unknown): string {
   const name = toHeaderByteString(value);
   if (!HTTP_TOKEN_PATTERN.test(name)) {
@@ -149,9 +117,7 @@ function toHeaderName(value: unknown): string {
 }
 
 function toHeaderValue(value: unknown): string {
-  const normalized = toHeaderByteString(value)
-    .replace(LEADING_HTTP_WHITESPACE, "")
-    .replace(TRAILING_HTTP_WHITESPACE, "");
+  const normalized = trimHttpWhitespace(toHeaderByteString(value));
   if (INVALID_HEADER_VALUE_BYTES.test(normalized)) {
     throw new TypeError("Header values must not contain NUL, CR or LF");
   }
@@ -162,8 +128,9 @@ function isObjectLike(value: unknown): value is object {
   return (typeof value === "object" && value !== null) || typeof value === "function";
 }
 
-function isIteratorResult(value: unknown): value is object {
-  return isObjectLike(value);
+// A Headers method's receiver brand check: the interface prototype is in the receiver's chain.
+function isHeadersInstance(value: unknown, proto: object): value is Headers {
+  return isObjectLike(value) && proto.isPrototypeOf(value);
 }
 
 // Read page-supplied iterator methods once and validate steps before accessing their fields.
@@ -181,7 +148,7 @@ function iterableFromMethod(target: object, method: Function): Iterable<unknown>
       return {
         next(): IteratorResult<unknown> {
           const step: unknown = nativeReflectApply(nextMethod, iterator, []);
-          if (!isIteratorResult(step)) {
+          if (!isObjectLike(step)) {
             throw new TypeError("Iterator result is not an object");
           }
           const done: unknown = Reflect.get(step, "done", step);
@@ -200,7 +167,7 @@ function iterableFromMethod(target: object, method: Function): Iterable<unknown>
             throw new TypeError("Sequence iterator return is not callable");
           }
           const closed: unknown = nativeReflectApply(closeMethod, iterator, []);
-          if (!isIteratorResult(closed)) {
+          if (!isObjectLike(closed)) {
             throw new TypeError("Iterator result is not an object");
           }
           return { done: true, value: undefined };
@@ -224,8 +191,7 @@ function arrayFromUnknown(value: unknown): unknown[] {
   if (!Array.isArray(result)) {
     throw new TypeError("Sequence conversion did not return an array");
   }
-  const values: unknown[] = result;
-  return values;
+  return result;
 }
 
 // A record init is converted with own enumerable string keys only; a lone Symbol.toStringTag
@@ -318,8 +284,18 @@ function defineWrapper(Wrapper: Function, native: Function, name: string, length
     enumerable: false,
     configurable: false,
   });
-  Object.defineProperty(Wrapper, "length", { value: length });
-  Object.defineProperty(Wrapper, "name", { value: name });
+  Object.defineProperty(Wrapper, "length", {
+    value: length,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(Wrapper, "name", {
+    value: name,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
   markShimInstalled(Wrapper);
 }
 
@@ -356,14 +332,16 @@ function isTrustedUpgradeHeader(name: string, preserveUpgradeHeaders: boolean): 
   return preserveUpgradeHeaders && WEBSOCKET_UPGRADE_HEADER_NAMES.has(name.toLowerCase());
 }
 
-const FORBIDDEN_RESPONSE_HEADER_NAMES = new Set(["set-cookie", "set-cookie2"]);
-
-const CORS_SAFELISTED_REQUEST_HEADER_NAMES = new Set([
+// Fetch §no-CORS-safelisted request-header: no-cors requests may carry only these four names.
+const NO_CORS_SAFELISTED_HEADER_NAMES = new Set([
   "accept",
   "accept-language",
   "content-language",
   "content-type",
 ]);
+
+// A CORS-safelisted request-header adds `range`; it is never no-cors-safelisted.
+const CORS_SAFELISTED_REQUEST_HEADER_NAMES = new Set([...NO_CORS_SAFELISTED_HEADER_NAMES, "range"]);
 
 const CORS_SAFELISTED_CONTENT_TYPE_ESSENCES = new Set([
   "application/x-www-form-urlencoded",
@@ -374,22 +352,74 @@ const CORS_SAFELISTED_CONTENT_TYPE_ESSENCES = new Set([
 // Fetch's CORS-unsafe request-header bytes: controls, DEL, and the separators a header parser
 // could re-read.
 const CORS_UNSAFE_REQUEST_HEADER_BYTE = /[\x00-\x08\x0A-\x1F\x7F"()<>?:@\[\\\]{}]/;
+// accept-language and content-language accept only this smaller byte set.
+const CORS_LANGUAGE_HEADER_PATTERN = /^[0-9A-Za-z *,\-.;=]*$/;
 const MAX_CORS_SAFELISTED_HEADER_VALUE_LENGTH = 128;
+// Fetch §CORS-preflight: the combined value of every CORS-safelisted request header.
+const MAX_COMBINED_CORS_SAFELISTED_VALUE_LENGTH = 1024;
+
+// Fetch's "simple range header value": `bytes=` then a numeric range whose start is not past
+// its end. Only the CORS preflight check consults it; no-cors requests never carry range.
+function isSimpleRangeHeaderValue(value: string): boolean {
+  if (!/^bytes=[0-9]*-[0-9]*$/.test(value)) return false;
+  const range = value.slice("bytes=".length);
+  const dash = range.indexOf("-");
+  const startText = range.slice(0, dash);
+  const endText = range.slice(dash + 1);
+  if (startText === "") return endText !== "";
+  if (endText === "") return true;
+  return Number(startText) <= Number(endText);
+}
 
 function isCorsSafelistedRequestHeader(name: string, value: string): boolean {
   if (!CORS_SAFELISTED_REQUEST_HEADER_NAMES.has(name)) return false;
   if (value.length > MAX_CORS_SAFELISTED_HEADER_VALUE_LENGTH) return false;
-  if (name === "content-type") {
-    const essence = value.split(";")[0].trim().toLowerCase();
-    return CORS_SAFELISTED_CONTENT_TYPE_ESSENCES.has(essence);
+  switch (name) {
+    case "accept":
+      return !CORS_UNSAFE_REQUEST_HEADER_BYTE.test(value);
+    case "accept-language":
+    case "content-language":
+      return CORS_LANGUAGE_HEADER_PATTERN.test(value);
+    case "content-type": {
+      if (CORS_UNSAFE_REQUEST_HEADER_BYTE.test(value)) return false;
+      const essence = value.split(";")[0].trim().toLowerCase();
+      return CORS_SAFELISTED_CONTENT_TYPE_ESSENCES.has(essence);
+    }
+    case "range":
+      return isSimpleRangeHeaderValue(value);
+    default:
+      return false;
   }
-  return !CORS_UNSAFE_REQUEST_HEADER_BYTE.test(value);
 }
 
-// The combined value an append would produce; the no-cors guard judges that, not the fragment.
-function combinedHeaderValue(headers: Headers, name: string, value: string): string {
-  const existing = hdrGet(headers, name);
-  return existing === null ? value : `${existing}, ${value}`;
+function isNoCorsSafelistedRequestHeader(name: string, value: string): boolean {
+  return NO_CORS_SAFELISTED_HEADER_NAMES.has(name) && isCorsSafelistedRequestHeader(name, value);
+}
+
+// The value total the no-cors guard caps at 1024 bytes. A set replaces the pending name's value;
+// an append joins it with ", " exactly as Headers does.
+function combinedCorsSafelistedLength(
+  headers: Headers,
+  pendingName?: string,
+  pendingValue?: string,
+  mode: "set" | "append" = "set",
+): number {
+  const target = pendingName?.toLowerCase();
+  const fragment = pendingValue ?? "";
+  let total = 0;
+  let sawPending = false;
+  for (const [name, value] of hdrEntries(headers)) {
+    const lowerName = name.toLowerCase();
+    if (!NO_CORS_SAFELISTED_HEADER_NAMES.has(lowerName)) continue;
+    if (target !== undefined && lowerName === target) {
+      sawPending = true;
+      total += mode === "append" ? value.length + 2 + fragment.length : fragment.length;
+      continue;
+    }
+    total += value.length;
+  }
+  if (target !== undefined && !sawPending) total += fragment.length;
+  return total;
 }
 
 function sanitizeRequestHeaders(
@@ -397,13 +427,23 @@ function sanitizeRequestHeaders(
   guard: HeadersGuard,
   preserveUpgradeHeaders = false,
 ): void {
+  let noCorsCombinedLength = 0;
   for (const [name, value] of hdrEntries(headers)) {
     if (isForbiddenRequestHeader(name, value)) {
       if (!isTrustedUpgradeHeader(name, preserveUpgradeHeaders)) hdrDelete(headers, name);
       continue;
     }
-    if (guard === "request-no-cors" && !isCorsSafelistedRequestHeader(name.toLowerCase(), value)) {
+    if (guard !== "request-no-cors") continue;
+    if (!isNoCorsSafelistedRequestHeader(name.toLowerCase(), value)) {
       hdrDelete(headers, name);
+      continue;
+    }
+    // Fetch §2.2.2 also caps the combined value of every no-cors-safelisted header at 1024
+    // bytes; a header that would push the total past it never enters the request's list.
+    noCorsCombinedLength += value.length;
+    if (noCorsCombinedLength > MAX_COMBINED_CORS_SAFELISTED_VALUE_LENGTH) {
+      hdrDelete(headers, name);
+      noCorsCombinedLength -= value.length;
     }
   }
 }
@@ -465,10 +505,6 @@ function captureHeadersMethods(proto: object): HeadersMethods | null {
   };
 }
 
-function isForbiddenResponseHeader(name: string): boolean {
-  return FORBIDDEN_RESPONSE_HEADER_NAMES.has(name.toLowerCase());
-}
-
 function isRequestGuard(guard: HeadersGuard | undefined): boolean {
   return guard === "request" || guard === "request-no-cors";
 }
@@ -500,11 +536,20 @@ function installHeadersMethods(proto: Headers, native: HeadersMethods): void {
   };
 
   const nativeGetSetCookie = native.getSetCookie;
-  proto.getSetCookie = function getSetCookie(this: Headers): string[] {
+  const getSetCookie = function getSetCookie(this: Headers): string[] {
+    if (!isHeadersInstance(this, proto)) throw new TypeError("Illegal invocation");
     if (headerGuards.get(this) === "response") return [];
     if (nativeGetSetCookie) return nativeReflectApply(nativeGetSetCookie, this, []) as string[];
     return collectSetCookieValues(this);
   };
+  Object.defineProperty(getSetCookie, "name", { value: "getSetCookie", configurable: true });
+  Object.defineProperty(getSetCookie, "length", { value: 0, configurable: true });
+  Object.defineProperty(proto, "getSetCookie", {
+    configurable: true,
+    enumerable: true,
+    writable: true,
+    value: getSetCookie,
+  });
 
   proto.set = function set(this: Headers, name: string, value: string): void {
     if (arguments.length < 2) throw new TypeError("Headers.set requires a name and value");
@@ -512,11 +557,15 @@ function installHeadersMethods(proto: Headers, native: HeadersMethods): void {
     const headerValue = toHeaderValue(value);
     const guard = mutableHeadersGuard(this);
     if (isRequestGuard(guard) && isForbiddenRequestHeader(headerName, headerValue)) return;
-    if (
-      guard === "request-no-cors" &&
-      !isCorsSafelistedRequestHeader(headerName.toLowerCase(), headerValue)
-    ) {
-      return;
+    if (guard === "request-no-cors") {
+      const lowerName = headerName.toLowerCase();
+      if (!isNoCorsSafelistedRequestHeader(lowerName, headerValue)) return;
+      if (
+        combinedCorsSafelistedLength(this, lowerName, headerValue, "set") >
+        MAX_COMBINED_CORS_SAFELISTED_VALUE_LENGTH
+      ) {
+        return;
+      }
     }
     if (guard === "response" && isForbiddenResponseHeader(headerName)) {
       return;
@@ -531,14 +580,17 @@ function installHeadersMethods(proto: Headers, native: HeadersMethods): void {
     const headerValue = toHeaderValue(value);
     const guard = mutableHeadersGuard(this);
     if (isRequestGuard(guard) && isForbiddenRequestHeader(headerName, headerValue)) return;
-    if (
-      guard === "request-no-cors" &&
-      !isCorsSafelistedRequestHeader(
-        headerName.toLowerCase(),
-        combinedHeaderValue(this, headerName, headerValue),
-      )
-    ) {
-      return;
+    if (guard === "request-no-cors") {
+      const lowerName = headerName.toLowerCase();
+      const existing = hdrGet(this, headerName);
+      const combined = existing === null ? headerValue : `${existing}, ${headerValue}`;
+      if (!isNoCorsSafelistedRequestHeader(lowerName, combined)) return;
+      if (
+        combinedCorsSafelistedLength(this, lowerName, headerValue, "append") >
+        MAX_COMBINED_CORS_SAFELISTED_VALUE_LENGTH
+      ) {
+        return;
+      }
     }
     if (guard === "response" && isForbiddenResponseHeader(headerName)) {
       return;
@@ -555,7 +607,7 @@ function installHeadersMethods(proto: Headers, native: HeadersMethods): void {
     if (guard === "response" && isForbiddenResponseHeader(headerName)) return;
     if (
       guard === "request-no-cors" &&
-      !CORS_SAFELISTED_REQUEST_HEADER_NAMES.has(headerName.toLowerCase())
+      !NO_CORS_SAFELISTED_HEADER_NAMES.has(headerName.toLowerCase())
     ) {
       return;
     }
@@ -688,8 +740,7 @@ function removeHeadersMethod(proto: object, name: string): void {
 function headersInitPairs(init: unknown): string[][] | undefined {
   // Unlike a RequestInit member, the constructor argument may not be null.
   if (init === null) throw new TypeError("Headers init must not be null");
-  const pairs = normalizeHeaderInit(init);
-  return pairs === null ? undefined : pairs;
+  return normalizeHeaderInit(init) ?? undefined;
 }
 
 function installHeadersConstructor(NativeHeaders: typeof Headers): void {
@@ -729,13 +780,7 @@ function isWorkerdCacheMode(value: string): value is "no-store" | "no-cache" {
   return value === "no-store" || value === "no-cache";
 }
 
-// Set by installRequestShim: the prototype of every Request the shim constructs. A Request is a
-// valid RequestInit source, but its members are prototype getters, so spreading one copies nothing.
-let requestPrototype: object | null = null;
-
-function isRequestInstance(value: object): boolean {
-  return requestPrototype !== null && requestPrototype.isPrototypeOf(value);
-}
+const requestHasBody = new WeakMap<object, boolean>();
 
 // Workerd rejects the cache modes, the "error" redirect mode, and non-empty integrity values it
 // cannot honour; the shim validates and reports them on the Request instead.
@@ -756,7 +801,16 @@ function stripUnsupportedRequestInit(init: object): object {
   return strippedInit;
 }
 
-const FORBIDDEN_REQUEST_METHODS = new Set(["CONNECT", "TRACE", "TRACK"]);
+function normalizeHttpMethod(raw: string): string {
+  if (!HTTP_TOKEN_PATTERN.test(raw)) {
+    throw new TypeError(`Invalid HTTP method string: ${raw}`);
+  }
+  const upper = raw.toUpperCase();
+  if (FORBIDDEN_METHODS.has(upper)) {
+    throw new TypeError(`Failed to construct 'Request': '${raw}' HTTP method is unsupported.`);
+  }
+  return NORMALIZED_HTTP_METHODS.has(upper) ? upper : raw;
+}
 
 function resolveRequestInput(input: unknown): unknown {
   if (isObjectLike(input) && isRequestInstance(input)) return input;
@@ -789,7 +843,7 @@ function requestUrlHasCredentials(resolvedInput: unknown): boolean {
 function installRequestShim(): typeof Request {
   const RealRequest = ksGlobal.Request;
   if (typeof RealRequest !== "function" || isShimInstalled(RealRequest)) return RealRequest;
-  requestPrototype = RealRequest.prototype;
+  setRequestPrototype(RealRequest.prototype);
 
   function WrappedRequest(this: unknown, input: unknown, init?: unknown): Request {
     if (!new.target) {
@@ -801,9 +855,6 @@ function installRequestShim(): typeof Request {
     }
     const requestInit: object | undefined = isObjectLike(init) ? init : undefined;
     const method = resolvedRequestMethod(input, requestInit);
-    if (FORBIDDEN_REQUEST_METHODS.has(method.toUpperCase())) {
-      throw new TypeError(`Failed to construct 'Request': '${method}' HTTP method is unsupported.`);
-    }
     // workerd rejects any method outside its own set, so a custom one reaches it as POST and the
     // shim keeps the page's spelling for the `method` attribute.
     const nativeMethod = nativeRequestMethod(method);
@@ -831,26 +882,21 @@ function installRequestShim(): typeof Request {
       [resolvedInput, effectiveInit],
       new.target ?? RealRequest,
     );
-    // Supplying a new body still disturbs the source Request: the native constructor only does
-    // that when it takes the source body itself.
+    // A Request constructed from another Request's body marks the source disturbed immediately;
+    // the new Request reads through a proxy, so the source stream stays readable.
     if (
-      initBody != null &&
+      initBody == null &&
       isObjectLike(input) &&
       isRequestInstance(input) &&
-      inputRequestBody(input) != null &&
-      Reflect.get(input, "bodyUsed") !== true
+      (inputRequestBody(input) != null || requestHasBody.get(input) === true)
     ) {
-      try {
-        Reflect.construct(RealRequest, [input], RealRequest);
-      } catch {}
-    }
-    if (isObjectLike(effectiveInit) && isEmptyFormDataBlob(Reflect.get(effectiveInit, "body"))) {
-      emptyFormDataObjects.add(request);
+      disturbedRequests.add(input);
     }
     requestReferrers.set(request, referrerState);
     snapshotRequestBlob(request, input);
     requestFields.set(request, fields);
     requestMethods.set(request, method);
+    requestHasBody.set(request, inputRequestBody(request) != null);
     const headerList = request.headers;
     const guard: HeadersGuard = fields.mode === "no-cors" ? "request-no-cors" : "request";
     // A Request copied from another Request keeps that Request's guard; the shim only sanitizes
@@ -875,8 +921,10 @@ function installRequestShim(): typeof Request {
   patchFormDataRealmCrossing(RealRequest.prototype);
   patchBodyBlobMimeType(RealRequest.prototype);
   installBodyPromiseMethods(RealRequest.prototype);
-  installBodyBytes(RealRequest.prototype);
   installBodyMixinOwnProperties(RealRequest.prototype);
+  installBodyText(RealRequest.prototype);
+  installBodyJson(RealRequest.prototype);
+  installBodyTextStream(RealRequest.prototype, isRequestInstance);
   installRequestAttributes(RealRequest.prototype);
   return ksGlobal.Request;
 }
@@ -954,8 +1002,6 @@ const REQUEST_REDIRECT_MODES = new Set(["follow", "error", "manual"]);
 const REQUEST_PRIORITIES = new Set(["high", "low", "auto"]);
 const REQUEST_DUPLEX_MODES = new Set(["half", "full"]);
 const NO_CORS_REQUEST_METHODS = new Set(["GET", "HEAD", "POST"]);
-// Fetch normalizes exactly these to uppercase; any other token keeps the caller's casing.
-const NORMALIZED_REQUEST_METHODS = new Set(["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"]);
 // workerd's Request constructor accepts only these methods and reports a rejected one as POST.
 const WORKERD_REQUEST_METHODS = new Set([
   "CHECKOUT",
@@ -983,17 +1029,8 @@ const WORKERD_REQUEST_METHODS = new Set([
   "UNSUBSCRIBE",
 ]);
 
-function normalizeRequestMethod(method: string): string {
-  const upper = method.toUpperCase();
-  return NORMALIZED_REQUEST_METHODS.has(upper) ? upper : method;
-}
-
 function toRequestMethod(value: unknown): string {
-  const method = toHeaderByteString(value);
-  if (!HTTP_TOKEN_PATTERN.test(method)) {
-    throw new TypeError(`Invalid HTTP method string: ${method}`);
-  }
-  return normalizeRequestMethod(method);
+  return normalizeHttpMethod(toHeaderByteString(value));
 }
 
 function nativeRequestMethod(method: string): string {
@@ -1030,8 +1067,10 @@ function isLockedStream(body: unknown): boolean {
 function validateRequestBody(input: unknown, init: unknown): void {
   const method = resolvedRequestMethod(input, init);
   const initBody: unknown = isObjectLike(init) ? Reflect.get(init, "body") : undefined;
+  const inputIsRequest = isObjectLike(input) && isRequestInstance(input);
   const inputBody = inputRequestBody(input);
-  if ((method === "GET" || method === "HEAD") && (initBody != null || inputBody != null)) {
+  const inputHasBody = inputIsRequest && (inputBody != null || requestHasBody.get(input) === true);
+  if ((method === "GET" || method === "HEAD") && (initBody != null || inputHasBody)) {
     throw new TypeError(
       "Failed to construct 'Request': Request with GET/HEAD method cannot have body.",
     );
@@ -1039,9 +1078,11 @@ function validateRequestBody(input: unknown, init: unknown): void {
   if (isLockedStream(initBody)) {
     throw new TypeError("Failed to construct 'Request': Request body stream is locked.");
   }
-  if (initBody == null && inputBody != null) {
-    if (isObjectLike(input) && Reflect.get(input, "bodyUsed") === true) {
-      throw new TypeError("Failed to construct 'Request': Request body is unusable.");
+  if (inputIsRequest && initBody == null && inputHasBody) {
+    if (isRequestDisturbed(input)) {
+      throw new TypeError(
+        "Failed to construct 'Request': Cannot construct a Request with a Request object that has already been used.",
+      );
     }
     if (isLockedStream(inputBody)) {
       throw new TypeError("Failed to construct 'Request': Request body stream is locked.");
@@ -1049,43 +1090,19 @@ function validateRequestBody(input: unknown, init: unknown): void {
   }
 }
 
-function findPropertyDescriptor(proto: object, name: string): PropertyDescriptor | undefined {
-  const MAX_PROTOTYPE_DEPTH = 8;
-  let current: object | null = proto;
-  for (let depth = 0; current && depth < MAX_PROTOTYPE_DEPTH; depth++) {
-    const descriptor = Object.getOwnPropertyDescriptor(current, name);
-    if (descriptor) return descriptor;
-    current = Object.getPrototypeOf(current) as object | null;
-  }
-  return undefined;
-}
-
-function findPrototypeGetter(proto: object, name: string): NativeRequestFieldGetter | undefined {
-  const descriptor = findPropertyDescriptor(proto, name);
-  return typeof descriptor?.get === "function" ? descriptor.get : undefined;
-}
-
 // An installed getter is the shim's own; reading through it would recurse or re-read the value
 // the shim already resolved.
-function readNativeField(getter: NativeRequestFieldGetter | undefined, receiver: object): unknown {
+function readNativeField(
+  getter: NativeRequestFieldGetter | undefined,
+  receiver: object,
+  propagateTypeError = false,
+): unknown {
   if (!getter || installedRequestFieldGetters.has(getter)) return undefined;
   try {
     return nativeReflectApply(getter, receiver, []);
   } catch (error) {
     // A native getter's TypeError is the page's (an illegal receiver), not a missing value.
-    if (error instanceof TypeError) throw error;
-    return undefined;
-  }
-}
-
-function readNativeFieldSafe(
-  getter: NativeRequestFieldGetter | undefined,
-  receiver: object,
-): unknown {
-  if (!getter || installedRequestFieldGetters.has(getter)) return undefined;
-  try {
-    return nativeReflectApply(getter, receiver, []);
-  } catch {
+    if (propagateTypeError && error instanceof TypeError) throw error;
     return undefined;
   }
 }
@@ -1096,11 +1113,11 @@ function initialRequestFields(input: unknown): RequestFields {
   const fields: RequestFields = { ...REQUEST_FIELD_DEFAULTS };
   if (!isObjectLike(input)) return fields;
   for (const name of STRING_REQUEST_FIELDS) {
-    const value = readNativeFieldSafe(nativeRequestFieldGetters.get(name), input);
+    const value = readNativeField(nativeRequestFieldGetters.get(name), input);
     if (typeof value === "string") fields[name] = value;
   }
   for (const name of BOOLEAN_REQUEST_FIELDS) {
-    const value = readNativeFieldSafe(nativeRequestFieldGetters.get(name), input);
+    const value = readNativeField(nativeRequestFieldGetters.get(name), input);
     if (typeof value === "boolean") fields[name] = value;
   }
   return fields;
@@ -1136,6 +1153,14 @@ function readModeMember(init: object): string | null {
   return value;
 }
 
+// The enum-valued RequestInit members resolved from init in validation order.
+const REQUEST_ENUM_FIELDS: ReadonlyArray<[RequestStringField, ReadonlySet<string>, string]> = [
+  ["credentials", REQUEST_CREDENTIALS_MODES, "RequestCredentials"],
+  ["redirect", REQUEST_REDIRECT_MODES, "RequestRedirect"],
+  ["priority", REQUEST_PRIORITIES, "RequestPriority"],
+  ["cache", VALID_CACHE_MODES, "RequestCache"],
+];
+
 function resolveRequestFields(input: unknown, init: unknown): RequestFields {
   const fields = initialRequestFields(input);
   if (!isObjectLike(init)) return fields;
@@ -1146,19 +1171,10 @@ function resolveRequestFields(input: unknown, init: unknown): RequestFields {
 
   const mode = readModeMember(init);
   if (mode !== null) fields.mode = mode;
-  const credentials = readEnumMember(
-    init,
-    "credentials",
-    REQUEST_CREDENTIALS_MODES,
-    "RequestCredentials",
-  );
-  if (credentials !== null) fields.credentials = credentials;
-  const redirect = readEnumMember(init, "redirect", REQUEST_REDIRECT_MODES, "RequestRedirect");
-  if (redirect !== null) fields.redirect = redirect;
-  const priority = readEnumMember(init, "priority", REQUEST_PRIORITIES, "RequestPriority");
-  if (priority !== null) fields.priority = priority;
-  const cache = readEnumMember(init, "cache", VALID_CACHE_MODES, "RequestCache");
-  if (cache !== null) fields.cache = cache;
+  for (const [name, allowed, typeName] of REQUEST_ENUM_FIELDS) {
+    const value = readEnumMember(init, name, allowed, typeName);
+    if (value !== null) fields[name] = value;
+  }
   const duplex = readEnumMember(init, "duplex", REQUEST_DUPLEX_MODES, "RequestDuplex");
   if (duplex === "full") {
     throw new TypeError("Failed to construct 'Request': The 'full' duplex mode is not supported.");
@@ -1223,7 +1239,7 @@ function installRequestFieldAttributes(proto: object): void {
       if (!isRequestInstance(this)) throw new TypeError("Illegal invocation");
       const fields = requestFields.get(this);
       if (fields) return fields[name];
-      const value = readNativeField(nativeGetter, this);
+      const value = readNativeField(nativeGetter, this, true);
       return accepts(value) ? value : fallback;
     };
     installedRequestFieldGetters.add(getter);
@@ -1249,7 +1265,7 @@ function installRequestMethodAttribute(proto: object): void {
     if (!isRequestInstance(this)) throw new TypeError("Illegal invocation");
     const method = requestMethods.get(this);
     if (method !== undefined) return method;
-    const value = readNativeField(nativeGetter, this);
+    const value = readNativeField(nativeGetter, this, true);
     return typeof value === "string" ? value : "GET";
   };
   installedRequestFieldGetters.add(getter);
@@ -1264,12 +1280,18 @@ function installRequestAttributes(proto: object): void {
   installRequestReferrerAttributes(proto);
   installRequestFieldAttributes(proto);
   installRequestMethodAttribute(proto);
+  installBodyUsedAttribute(proto, isRequestInstance, disturbedRequests);
   const realClone: unknown = Reflect.get(proto, "clone");
   if (typeof realClone !== "function") return;
   Reflect.set(proto, "clone", function clone(this: Request): unknown {
+    if (isRequestDisturbed(this)) {
+      throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used.");
+    }
+    if (this.body?.locked) {
+      throw new TypeError("Failed to execute 'clone' on 'Request': Request body is locked.");
+    }
     const copy: unknown = nativeReflectApply(realClone, this, []);
     if (!isObjectLike(copy)) return copy;
-    if (emptyFormDataObjects.has(this)) emptyFormDataObjects.add(copy);
     const referrer = requestReferrers.get(this);
     if (referrer) requestReferrers.set(copy, { ...referrer });
     const blob = requestBlobs.get(this);
@@ -1278,6 +1300,7 @@ function installRequestAttributes(proto: object): void {
     if (fields) requestFields.set(copy, { ...fields });
     const method = requestMethods.get(this);
     if (method !== undefined) requestMethods.set(copy, method);
+    requestHasBody.set(copy, requestHasBody.get(this) === true);
     const guard = headerGuards.get(this.headers);
     const clonedHeaders: unknown = Reflect.get(copy, "headers");
     if (guard && isObjectLike(clonedHeaders)) headerGuards.set(clonedHeaders, guard);
@@ -1391,10 +1414,11 @@ function requestReferrerState(input: unknown, init: unknown): RequestReferrerSta
           `Failed to construct 'Request': Referrer '${value}' is not a valid URL.`,
         );
       }
-      let pageOrigin = state.documentOrigin;
       // about:client, or a cross-origin URL, falls back to the client.
       next.referrer =
-        parsed.href === "about:client" || parsed.origin !== pageOrigin ? "client" : parsed.href;
+        parsed.href === "about:client" || parsed.origin !== state.documentOrigin
+          ? "client"
+          : parsed.href;
     }
   }
   const policyInit = member("referrerPolicy");
@@ -1505,7 +1529,7 @@ function installResponseStatusText(proto: object): void {
   const getter = function (this: object): string {
     const stored = responseStatusTexts.get(this);
     if (stored !== undefined) return stored;
-    const value = readNativeFieldSafe(nativeGetter, this);
+    const value = readNativeField(nativeGetter, this);
     return typeof value === "string" ? value : "";
   };
   installedRequestFieldGetters.add(getter);
@@ -1520,36 +1544,51 @@ function installResponseStatusText(proto: object): void {
 function wrapResponseStatics(target: object, RealResponse: typeof Response): void {
   const realError: unknown = RealResponse.error;
   if (typeof realError === "function") {
+    const error = function error(): Response {
+      return markResponseHeadersImmutable(nativeReflectApply(realError, RealResponse, []));
+    };
+    Object.defineProperty(error, "name", { value: "error", configurable: true });
+    Object.defineProperty(error, "length", { value: 0, configurable: true });
     Object.defineProperty(target, "error", {
       configurable: true,
       enumerable: true,
       writable: true,
-      value: function error(): Response {
-        return markResponseHeadersImmutable(nativeReflectApply(realError, RealResponse, []));
-      },
+      value: error,
     });
   }
   const realRedirect: unknown = RealResponse.redirect;
   if (typeof realRedirect === "function") {
+    const redirect = function redirect(url: string | URL, status?: number): Response {
+      // Fetch resolves the URL against the document's base URL; the native static does not.
+      let resolvedUrl: string;
+      try {
+        resolvedUrl = new URL(String(url), state.document?.baseURI || state.pageUrl || undefined)
+          .href;
+      } catch {
+        throw new TypeError(
+          `Failed to execute 'redirect' on 'Response': Invalid URL: ${String(url)}`,
+        );
+      }
+      if (status !== undefined && !REDIRECT_STATUSES.has(Number(status))) {
+        throw new RangeError(
+          `Failed to execute 'redirect' on 'Response': Invalid status code: ${String(status)}`,
+        );
+      }
+      const response = nativeReflectApply(realRedirect, RealResponse, [
+        resolvedUrl,
+        status,
+      ]) as Response;
+      // Fetch specifies an empty statusText; workerd fills in the status reason phrase.
+      setResponseStatusText(response, "");
+      return markResponseHeadersImmutable(response);
+    };
+    Object.defineProperty(redirect, "name", { value: "redirect", configurable: true });
+    Object.defineProperty(redirect, "length", { value: 1, configurable: true });
     Object.defineProperty(target, "redirect", {
       configurable: true,
       enumerable: true,
       writable: true,
-      value: function redirect(url: string | URL, status?: number): Response {
-        // Fetch resolves the URL against the document's base URL; the native static does not.
-        let resolvedUrl: string | URL = url;
-        try {
-          resolvedUrl = new URL(String(url), state.document?.baseURI || state.pageUrl || undefined)
-            .href;
-        } catch {}
-        const response = nativeReflectApply(realRedirect, RealResponse, [
-          resolvedUrl,
-          status,
-        ]) as Response;
-        // Fetch specifies an empty statusText; workerd fills in the status reason phrase.
-        setResponseStatusText(response, "");
-        return markResponseHeadersImmutable(response);
-      },
+      value: redirect,
     });
   }
 }
@@ -1601,86 +1640,27 @@ function installBodyMixinOwnProperties(proto: object): void {
   }
 }
 
-// Body.bytes() builds its Uint8Array in the receiver's realm. A value from another realm reports
-// that realm's constructor, whose own Function constructor yields its global; a realm that forbids
-// code generation keeps the shim's captured constructor.
-const realmUint8Arrays = new WeakMap<Function, Uint8ArrayConstructor>();
-
-function realmUint8ArrayConstructor(receiver: object): Uint8ArrayConstructor {
-  const constructor: unknown = Reflect.get(receiver, "constructor");
-  if (typeof constructor !== "function") return NativeUint8ArrayConstructor;
-  const cached = realmUint8Arrays.get(constructor);
-  if (cached) return cached;
-  let resolved = NativeUint8ArrayConstructor;
-  const realmFunction: unknown = Reflect.get(constructor, "constructor");
-  if (typeof realmFunction === "function" && realmFunction !== Function) {
-    try {
-      const makeRealmGlobal: unknown = Reflect.apply(realmFunction, undefined, ["return this"]);
-      if (typeof makeRealmGlobal === "function") {
-        const realmGlobal: unknown = Reflect.apply(makeRealmGlobal, undefined, []);
-        const candidate: unknown = isObjectLike(realmGlobal)
-          ? Reflect.get(realmGlobal, "Uint8Array")
-          : undefined;
-        if (typeof candidate === "function") resolved = candidate as Uint8ArrayConstructor;
-      }
-    } catch {}
-  }
-  realmUint8Arrays.set(constructor, resolved);
-  return resolved;
-}
-
 // A promise-returning Body method rejects with a TypeError when its receiver is not a Request or
-// Response. workerd's native methods throw that synchronously, which idlharness reports as an
-// uncaught exception instead of a rejected promise, so the shim converts the throw to a rejection
-// and otherwise passes any receiver the interface brand check accepts straight through.
-const BODY_PROMISE_METHODS = ["arrayBuffer", "bytes", "json", "text"] as const;
-
+// Response. workerd's native arrayBuffer throws that synchronously, which idlharness reports as
+// an uncaught exception instead of a rejected promise, so the shim converts the throw to a
+// rejection and otherwise passes any receiver the interface brand check accepts straight through.
 function installBodyPromiseMethods(proto: object): void {
-  for (const name of BODY_PROMISE_METHODS) {
-    const native: unknown = Reflect.get(proto, name);
-    if (typeof native !== "function") continue;
-    const method = function (this: unknown): Promise<unknown> {
-      try {
-        return nativeReflectApply(native, this, []) as Promise<unknown>;
-      } catch (error) {
-        return newNativePromise<never>((_resolve, reject) => reject(error));
-      }
-    };
-    Object.defineProperty(method, "name", { value: name });
-    Object.defineProperty(method, "length", { value: 0 });
-    Object.defineProperty(proto, name, {
-      configurable: true,
-      enumerable: true,
-      writable: true,
-      value: method,
-    });
-  }
-}
-
-function installBodyBytes(proto: object): void {
-  if (typeof Reflect.get(proto, "bytes") === "function") return;
-  const arrayBuffer: unknown = Reflect.get(proto, "arrayBuffer");
-  if (typeof arrayBuffer !== "function") return;
-  const bytes = function bytes(this: object): Promise<Uint8Array> {
-    const pending = nativeReflectApply(arrayBuffer, this, []) as Promise<ArrayBuffer>;
-    return pending.then((buffer) => {
-      try {
-        const Uint8ArrayConstructor =
-          Object.getPrototypeOf(this) === proto
-            ? NativeUint8ArrayConstructor
-            : realmUint8ArrayConstructor(this);
-        return new Uint8ArrayConstructor(buffer);
-      } catch {
-        // A realm constructor the shim cannot invoke keeps its own realm's Uint8Array.
-        return new NativeUint8ArrayConstructor(buffer);
-      }
-    });
+  const native: unknown = Reflect.get(proto, "arrayBuffer");
+  if (typeof native !== "function") return;
+  const method = function (this: unknown): Promise<unknown> {
+    try {
+      return nativeReflectApply(native, this, []) as Promise<unknown>;
+    } catch (error) {
+      return newNativePromise<never>((_resolve, reject) => reject(error));
+    }
   };
-  Object.defineProperty(proto, "bytes", {
+  Object.defineProperty(method, "name", { value: "arrayBuffer" });
+  Object.defineProperty(method, "length", { value: 0 });
+  Object.defineProperty(proto, "arrayBuffer", {
     configurable: true,
     enumerable: true,
     writable: true,
-    value: bytes,
+    value: method,
   });
 }
 
@@ -1706,7 +1686,7 @@ function copyChunkStream(stream: ReadableStream<Uint8Array>): ReadableStream<Uin
         controller.enqueue(chunk);
       },
       cancel(reason) {
-        return reader === null ? streamCancel(stream, reason) : reader.cancel(reason);
+        return reader === null ? streamCancel(stream, reason) : readerCancel(reader, reason);
       },
     },
     { highWaterMark: 0 },
@@ -1742,7 +1722,6 @@ function installResponseClone(proto: object): void {
       throw new TypeError("Failed to execute 'clone' on 'Response': Response body is locked.");
     }
     const copy = nativeReflectApply(realClone, this, []) as Response;
-    if (emptyFormDataObjects.has(this)) emptyFormDataObjects.add(copy);
     // The shim's values are own data properties, which the native clone does not copy. `headers`
     // is included so a status-carrying response's filtered header list shadows the native one that
     // still holds x-kitesurf-status.
@@ -1789,8 +1768,8 @@ function installResponseJson(target: Function): void {
     };
     return Reflect.construct(target, [text, effectiveInit], target) as Response;
   };
-  Object.defineProperty(json, "name", { value: "json" });
-  Object.defineProperty(json, "length", { value: 1 });
+  Object.defineProperty(json, "name", { value: "json", configurable: true });
+  Object.defineProperty(json, "length", { value: 1, configurable: true });
   Object.defineProperty(target, "json", {
     configurable: true,
     enumerable: true,
@@ -1802,6 +1781,7 @@ function installResponseJson(target: Function): void {
 function installResponseShim(): void {
   const RealResponse = ksGlobal.Response;
   if (typeof RealResponse !== "function" || isShimInstalled(RealResponse)) return;
+  setResponsePrototype(RealResponse.prototype);
 
   function WrappedResponse(this: unknown, body?: unknown, init?: unknown): Response {
     if (!new.target) {
@@ -1817,7 +1797,6 @@ function installResponseShim(): void {
       [effectiveBody, effectiveInit],
       new.target ?? RealResponse,
     );
-    if (isEmptyFormDataBlob(effectiveBody)) emptyFormDataObjects.add(response);
     setResponseStatusText(response, statusText ?? "");
     headerGuards.set(response.headers, "response");
     return response;
@@ -1844,8 +1823,11 @@ function installResponseShim(): void {
   installResponseStatusText(RealResponse.prototype);
   installResponseClone(RealResponse.prototype);
   installBodyPromiseMethods(RealResponse.prototype);
-  installBodyBytes(RealResponse.prototype);
   installBodyMixinOwnProperties(RealResponse.prototype);
+  installBodyText(RealResponse.prototype);
+  installBodyJson(RealResponse.prototype);
+  installBodyTextStream(RealResponse.prototype, isResponseInstance);
+  installBodyUsedAttribute(RealResponse.prototype, isResponseInstance, disturbedResponses);
   // Through the untyped view: a function constructor over RealResponse.prototype with its
   // statics copied on, which TypeScript cannot see as `typeof Response`.
   ksGlobalByKey.Response = WrappedResponse;
@@ -1872,6 +1854,16 @@ function patchBodyBlobMimeType(prototype: object): void {
       throw new TypeError("Body.blob() did not return a Blob");
     }
     setBlobMimeType(result, mimeType);
+    // A Blob from another realm fails the page's `instanceof Blob`; copy it into the page realm.
+    const PageBlob = ksGlobal.Blob;
+    if (typeof PageBlob === "function" && !PageBlob.prototype.isPrototypeOf(result)) {
+      try {
+        const buffer = await result.arrayBuffer();
+        const rebuilt = new PageBlob([buffer], { type: result.type });
+        setBlobMimeType(rebuilt, mimeType);
+        return rebuilt;
+      } catch {}
+    }
     return result;
   };
   if (
@@ -1882,67 +1874,70 @@ function patchBodyBlobMimeType(prototype: object): void {
   }
 }
 
-// The boundary our own FormData serializer writes.
-const SHIM_MULTIPART_BOUNDARY_PREFIX = "----formdata-kitesurf-";
-
-// A body the shim produced by serializing an empty FormData: zero bytes, which the native
-// multipart parser cannot read back.
-const emptyFormDataBlobs = new WeakSet<object>();
-// The Request and Response instances built from such a body. Membership survives clone().
-const emptyFormDataObjects = new WeakSet<object>();
-
-function isEmptyFormDataBlob(body: unknown): boolean {
-  return typeof body === "object" && body !== null && emptyFormDataBlobs.has(body);
-}
-
-function patchFormDataRealmCrossing(prototype: any): void {
-  if (!prototype || prototype.__ksFdPatched) return;
-  const realFormData = prototype.formData;
-  if (typeof realFormData !== "function") return;
+function patchFormDataRealmCrossing(prototype: object): void {
+  if (Reflect.get(prototype, "__ksFdPatched") === true) return;
+  if (typeof Reflect.get(prototype, "formData") !== "function") return;
   const headersGetter = Object.getOwnPropertyDescriptor(prototype, "headers")?.get;
-  prototype.formData = async function formData(this: any) {
-    // An empty FormData serializes to a zero-byte multipart body, which native formData() cannot
-    // parse; a request or response with no body at all must still reject as before.
-    if (emptyFormDataObjects.has(this) && Reflect.get(this, "bodyUsed") !== true) {
-      const read = Reflect.get(this, "arrayBuffer");
-      if (typeof read === "function") await Reflect.apply(read, this, []);
-      return new FormData();
-    }
-    // workerd rejects urlencoded bodies whose charset is not UTF-8. The URL parser already
-    // percent-decodes as UTF-8 with replacement, which is what the URL Standard requires, so
-    // read the bytes and parse them here instead of handing them to the native parser.
+  const formData = async function formData(this: object): Promise<FormData> {
     const headers: unknown =
       typeof headersGetter === "function"
         ? nativeReflectApply(headersGetter, this, [])
         : Reflect.get(this, "headers");
-    if (headers instanceof Headers) {
-      const contentType = hdrGet(headers, "content-type") ?? "";
-      const essence = contentType.split(";", 1)[0].trim().toLowerCase();
-      if (essence === "application/x-www-form-urlencoded") {
-        const read: unknown = Reflect.get(this, "arrayBuffer");
-        if (typeof read !== "function") {
-          throw new TypeError("Body.formData() requires a readable body");
-        }
-        const bytes: unknown = await nativeReflectApply(read, this, []);
-        if (!(bytes instanceof ArrayBuffer) && !ArrayBuffer.isView(bytes)) {
-          throw new TypeError("Body.formData() could not read the body");
-        }
-        const pageFormData = new FormData();
-        for (const [name, value] of new NativeURLSearchParams(nativeTextDecoder.decode(bytes))) {
-          pageFormData.append(name, value);
-        }
-        return pageFormData;
+    if (!(headers instanceof Headers)) {
+      throw new TypeError("Body.formData() requires a Request or Response");
+    }
+    const read: unknown = Reflect.get(this, "arrayBuffer");
+    // Fetch §5.2 consumes the body before packaging it, so a failing stream propagates its own
+    // error and bodyUsed is true on every rejection path.
+    const consume = async (): Promise<Uint8Array | null> => {
+      if (typeof read !== "function") return null;
+      const bytes: unknown = await nativeReflectApply(read, this, []);
+      if (bytes instanceof ArrayBuffer) return new NativeUint8ArrayConstructor(bytes);
+      if (ArrayBuffer.isView(bytes)) {
+        return new NativeUint8ArrayConstructor(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       }
+      return null;
+    };
+    const contentType = hdrGet(headers, "content-type");
+    if (contentType === null) {
+      await consume();
+      throw new TypeError("Body.formData() requires a Content-Type header");
     }
-    const responseFormData = await realFormData.call(this);
-    if (responseFormData instanceof FormData) return responseFormData;
-    const pageFormData = new FormData();
-    if (responseFormData && typeof responseFormData.entries === "function") {
-      for (const [name, value] of responseFormData.entries()) pageFormData.append(name, value);
+    const essence = contentType.split(";", 1)[0].trim().toLowerCase();
+    if (essence === "application/x-www-form-urlencoded") {
+      // workerd rejects urlencoded bodies whose charset is not UTF-8. The URL parser already
+      // percent-decodes as UTF-8 with replacement, which is what the URL Standard requires, so
+      // read the bytes and parse them here instead of handing them to the native parser.
+      const bytes = await consume();
+      if (bytes === null) throw new TypeError("Body.formData() requires a readable body");
+      const pageFormData = new FormData();
+      for (const [name, value] of new NativeURLSearchParams(nativeTextDecoder.decode(bytes))) {
+        pageFormData.append(name, value);
+      }
+      return pageFormData;
     }
-    return pageFormData;
+    if (essence !== "multipart/form-data") {
+      await consume();
+      throw new TypeError("Body.formData() cannot parse this Content-Type");
+    }
+    const bytes = await consume();
+    if (bytes === null) throw new TypeError("Body.formData() requires a readable body");
+    return parseMultipartFormData(bytes, contentType);
   };
-  prototype.__ksFdPatched = true;
+  Object.defineProperty(formData, "name", { value: "formData", configurable: true });
+  Object.defineProperty(formData, "length", { value: 0, configurable: true });
+  Object.defineProperty(prototype, "formData", {
+    configurable: true,
+    enumerable: true,
+    writable: true,
+    value: formData,
+  });
+  Object.defineProperty(prototype, "__ksFdPatched", {
+    configurable: true,
+    enumerable: false,
+    writable: true,
+    value: true,
+  });
 }
 
 type BlobPart = string | Blob;
@@ -1952,11 +1947,14 @@ function formDataToMultipartBlob(formData: FormData): Blob {
   const parts: BlobPart[] = [];
   const dashes = "--";
   const crlf = "\r\n";
-  const entries = Array.from(formData as any) as Array<[string, any]>;
+  const entries = Array.from(formData.entries());
   if (entries.length === 0) {
-    const empty = new Blob([], { type: "multipart/form-data; boundary=" + boundary });
-    emptyFormDataBlobs.add(empty);
-    return empty;
+    // Keep empty FormData bodies 0 bytes so .text()/.arrayBuffer() resolve empty
+    // (matching WPT request/response-consume-empty), while the shim boundary prefix
+    // lets parseMultipartFormData round-trip an empty FormData.
+    return new Blob([], {
+      type: "multipart/form-data; boundary=" + boundary,
+    });
   }
   for (const [name, value] of entries) {
     let header = dashes + boundary + crlf;
@@ -1971,8 +1969,8 @@ function formDataToMultipartBlob(formData: FormData): Blob {
       parts.push(normalizeMultipartValue(String(value)));
       parts.push(crlf);
     } else {
-      const filename = (value && (value as File).name) || "blob";
-      const ctype = (value && (value as Blob).type) || "application/octet-stream";
+      const filename = value.name || "blob";
+      const ctype = value.type || "application/octet-stream";
       header +=
         'Content-Disposition: form-data; name="' +
         escapeMultipartName(normalizeMultipartValue(name)) +
@@ -1985,7 +1983,7 @@ function formDataToMultipartBlob(formData: FormData): Blob {
         crlf +
         crlf;
       parts.push(header);
-      parts.push(value as Blob);
+      parts.push(value);
       parts.push(crlf);
     }
   }
@@ -2005,18 +2003,19 @@ function escapeMultipartName(value: string): string {
   return String(value).replace(/"/g, "%22").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
 }
 
-function serializeFormDataBodyInInit(init: any): any {
-  if (!init || typeof init !== "object") return init;
-  const body = (init as any).body;
+function serializeFormDataBodyInInit(init: unknown): unknown {
+  if (!isObjectLike(init)) return init;
+  const body: unknown = Reflect.get(init, "body");
   if (!(body instanceof FormData)) return init;
   const blob = formDataToMultipartBlob(body);
-  const serializedInit = { ...init };
+  const serializedInit: Record<string, unknown> = { ...(init as Record<string, unknown>) };
   serializedInit.body = blob;
   return serializedInit;
 }
 
 function isRetriableInternalError(error: unknown): boolean {
-  return String((error as any)?.message ?? error).startsWith("internal error");
+  const message = (error as { message?: unknown } | null | undefined)?.message;
+  return String(message ?? error).startsWith("internal error");
 }
 
 function abortReason(signal: AbortSignal): unknown {
@@ -2097,9 +2096,7 @@ async function snapshotRequestBody(
     const chunk = readResult.value;
     if (chunk === undefined) continue;
     if (!(chunk instanceof Uint8Array)) {
-      try {
-        reader.cancel();
-      } catch {}
+      void readerCancel(reader, undefined);
       throw new TypeError("Failed to fetch");
     }
     chunks.push(chunk);
@@ -2120,7 +2117,7 @@ async function snapshotRequestBody(
           }
         },
         cancel(reason) {
-          return reader.cancel(reason);
+          return readerCancel(reader, reason);
         },
       });
       return { replayable: null, body: replayStream };
@@ -2142,6 +2139,33 @@ function isStreamBody(body: unknown): body is ReadableStream<Uint8Array> {
   return typeof ReadableStream === "function" && body instanceof ReadableStream;
 }
 
+// Fetch §4.5 keepalive: at most 64 KiB of request body may be in flight across the document.
+const MAX_KEEPALIVE_BYTES = 65536;
+let keepaliveInflightBytes = 0;
+
+/** Starts a new document's keepalive budget when the isolate is reused across navigations. */
+export function resetKeepaliveInflightBytes(): void {
+  keepaliveInflightBytes = 0;
+}
+
+function utf8ByteLength(value: string): number {
+  for (let index = 0; index < value.length; index++) {
+    if (value.charCodeAt(index) > 0x7f) return nativeTextEncoder.encode(value).byteLength;
+  }
+  return value.length;
+}
+
+function measureBodyByteLength(body: unknown): number {
+  if (body === null || body === undefined) return 0;
+  if (typeof body === "string") return utf8ByteLength(body);
+  if (body instanceof Blob) return body.size;
+  if (body instanceof ArrayBuffer) return body.byteLength;
+  if (ArrayBuffer.isView(body)) return body.byteLength;
+  if (body instanceof URLSearchParams) return utf8ByteLength(body.toString());
+  if (body instanceof FormData) return formDataToMultipartBlob(body).size;
+  return 0;
+}
+
 function concatChunks(chunks: Uint8Array[], total: number): Uint8Array {
   const combinedBytes = new Uint8Array(total);
   let outputOffset = 0;
@@ -2152,7 +2176,11 @@ function concatChunks(chunks: Uint8Array[], total: number): Uint8Array {
   return combinedBytes;
 }
 
-const REDIRECT_STATUSES = [301, 302, 303, 307, 308];
+// Fetch §5.4: only these statuses are redirect statuses.
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+export { BAD_PORTS as FETCH_BAD_PORTS, isBadPort as isFetchBadPort } from "./http-shared.ts";
+export { parseMultipartFormData } from "./multipart-form-data.ts";
 
 const DATA_URL_PATTERN = /^data:/i;
 const BLOB_URL_PATTERN = /^blob:/i;
@@ -2173,9 +2201,10 @@ interface RedirectContext {
   pageOrigin: string;
   headers: Headers;
   init: KsRequestInit;
+  /** The page's method, before workerd's method set forced a stand-in. */
+  requestMethod: string;
   redirectMode: string;
   mode: string;
-  inputRequest: PageRequest | null;
   checkRedirect: ((url: string) => string | null) | undefined;
   referrer: RequestReferrer;
 }
@@ -2191,6 +2220,17 @@ function defineOwnValues(target: object, values: Array<[string, unknown]>): void
   }
 }
 
+// Fetch strips the fragment from every response URL it exposes.
+function stripUrlFragment(href: string): string {
+  try {
+    const url = new URL(href);
+    url.hash = "";
+    return url.href;
+  } catch {
+    return href;
+  }
+}
+
 // Fetch §4.4: an opaque-redirect filtered response reports status 0, keeps the request URL, and
 // exposes no headers or body, so a 3xx's Location, Set-Cookie and body never reach the page.
 function opaqueRedirect(response: Response, url: string): Response {
@@ -2201,7 +2241,7 @@ function opaqueRedirect(response: Response, url: string): Response {
     ["type", "opaqueredirect"],
     ["status", 0],
     ["ok", false],
-    ["url", url],
+    ["url", stripUrlFragment(url)],
     ["redirected", false],
     ["headers", headers],
   ]);
@@ -2240,9 +2280,9 @@ async function followRedirects(
     pageOrigin,
     headers,
     init,
+    requestMethod,
     redirectMode,
     mode,
-    inputRequest,
     checkRedirect,
     referrer,
   }: RedirectContext,
@@ -2258,12 +2298,12 @@ async function followRedirects(
     }
   } catch {}
   let opaqueOrigin = !pageOrigin;
-  let method = String(init.method ?? inputRequest?.method ?? "GET").toUpperCase();
+  let method = requestMethod;
   const signal = init.signal ?? undefined;
   let keepBody = true;
 
   for (;;) {
-    const isRedirect = REDIRECT_STATUSES.indexOf(responseStatus(response)) !== -1;
+    const isRedirect = REDIRECT_STATUSES.has(responseStatus(response));
     // A redirect's body is never exposed on error/manual or followed hops; left unread, the
     // stream stays open across RPC and pins the isolate. Fetch §http-redirect-fetch checks
     // redirect mode before Location, so a 3xx without Location still errors or returns opaque.
@@ -2280,10 +2320,15 @@ async function followRedirects(
       }
       return { response: opaqueRedirect(response, currentUrl), url: currentUrl, hops, tainting };
     }
-    const rawLocation = isRedirect ? responseHeaderGet(response, "location") : null;
+    // Fetch §http-redirect-fetch: a 3xx without a Location header is returned to the page, but
+    // one carrying an empty or whitespace-only Location is a network error in follow mode.
+    if (!isRedirect) return { response, url: currentUrl, hops, tainting };
+    const rawLocation = responseHeaderGet(response, "location");
     if (rawLocation === null) return { response, url: currentUrl, hops, tainting };
     cancelResponseBody(response);
-    if (rawLocation === "") throw new TypeError("Failed to fetch");
+    if (rawLocation === null || rawLocation.trim() === "") {
+      throw new TypeError("Failed to fetch");
+    }
     const location = rawLocation;
     // Fetch §http-redirect-fetch: a redirect response's Referrer-Policy applies to the next hop,
     // combined with the init policy.
@@ -2319,6 +2364,7 @@ async function followRedirects(
     if (redirectTarget.protocol !== "http:" && redirectTarget.protocol !== "https:") {
       throw new TypeError("Failed to fetch");
     }
+    if (isBadPort(redirectTarget)) throw new TypeError("Failed to fetch");
     if (mode !== "no-cors" && (redirectTarget.username !== "" || redirectTarget.password !== "")) {
       throw new TypeError("Failed to fetch");
     }
@@ -2348,6 +2394,7 @@ async function followRedirects(
       ]) {
         hdrDelete(headers, name);
       }
+      hdrDelete(headers, "x-kitesurf-method");
     }
     if (keepBody && isStreamBody(init.body)) {
       throw new TypeError("Failed to fetch");
@@ -2355,7 +2402,13 @@ async function followRedirects(
     const hopOrigin = opaqueOrigin ? "" : pageOrigin;
     hdrSet(headers, "x-kitesurf-page-origin", opaqueOrigin ? "null" : hopOrigin);
     hdrDelete(headers, "Origin");
-    if (hopOrigin) {
+    if (opaqueOrigin) {
+      // A hop after a cross-origin leg reports an opaque origin, which serializes as "null" rather
+      // than being dropped, so the gateway sees the same Origin a browser would send.
+      if (mode === "cors" || (method !== "GET" && method !== "HEAD")) {
+        hdrSet(headers, "Origin", "null");
+      }
+    } else if (hopOrigin) {
       const isCrossOrigin = redirectTarget.origin !== hopOrigin;
       if (isCrossOrigin || (method !== "GET" && method !== "HEAD")) {
         hdrSet(headers, "Origin", hopOrigin);
@@ -2367,7 +2420,12 @@ async function followRedirects(
       tainting = "cors";
     }
     hops += 1;
-    init.method = method;
+    // workerd accepts only its own method set, so a custom method travels as a stand-in plus the
+    // page's spelling in x-kitesurf-method for the engine to honour.
+    const hopMethod = nativeRequestMethod(method);
+    if (hopMethod !== method) hdrSet(headers, "x-kitesurf-method", method);
+    else hdrDelete(headers, "x-kitesurf-method");
+    init.method = hopMethod;
     init.headers = headers;
     response = await realFetch(currentUrl, init);
     await throwIfBlocked(response);
@@ -2430,12 +2488,12 @@ function referrerCarrier(referrer: RequestReferrer, targetUrl: string): string {
     return "no-referrer";
   }
   const initValue = determineReferrer(referrer.source, target, referrer.policy);
-  const value = (() => {
-    if (referrer.redirectPolicy === "") return initValue;
+  let value = initValue;
+  if (referrer.redirectPolicy !== "") {
     const redirectValue = determineReferrer(referrer.source, target, referrer.redirectPolicy);
-    if (referrer.policy === "") return redirectValue;
-    return mostRestrictiveReferrer(initValue, redirectValue);
-  })();
+    value =
+      referrer.policy === "" ? redirectValue : mostRestrictiveReferrer(initValue, redirectValue);
+  }
   return value === "" ? "no-referrer" : value;
 }
 
@@ -2522,7 +2580,8 @@ function forgivingBase64Decode(input: Uint8Array): Uint8Array | null {
   const dataLength = significant - padding;
   const remainder = dataLength % 4;
   if (remainder === 1) return null;
-  const outputLength = (dataLength / 4) * 3 + (remainder === 2 ? 1 : remainder === 3 ? 2 : 0);
+  const outputLength =
+    Math.floor(dataLength / 4) * 3 + (remainder === 2 ? 1 : remainder === 3 ? 2 : 0);
   const output = new NativeBufferUint8Array(outputLength);
   let buffer = 0;
   let bits = 0;
@@ -2711,7 +2770,16 @@ export function installFetchShim(): void {
     if (init !== undefined && init !== null && !isObjectLike(init)) {
       throw new TypeError("Failed to fetch: init must be an object.");
     }
+    const initBody: unknown = isObjectLike(init) ? Reflect.get(init, "body") : undefined;
     validateRequestBody(inputRequest, init);
+    // A fetch takes the request's body; mark it disturbed before any microtask so bodyUsed is true
+    // as soon as fetch() is called. The snapshot below still reads the untouched native stream.
+    if (inputRequest && initBody == null) {
+      if (isRequestDisturbed(inputRequest)) {
+        throw new TypeError("Failed to fetch: Request body is already used.");
+      }
+      if (requestHasBody.get(inputRequest) === true) disturbedRequests.add(inputRequest);
+    }
     // A Request object's own attributes are authoritative: fetch must not silently fall back to
     // the defaults for a request the page configured.
     const fields = resolveRequestFields(inputRequest, init);
@@ -2720,11 +2788,6 @@ export function installFetchShim(): void {
     }
     const resolvedUrl = requestUrlString(resolved, inputRequest);
     const requestMethod = resolvedRequestMethod(input, init);
-    if (FORBIDDEN_REQUEST_METHODS.has(requestMethod.toUpperCase())) {
-      throw new TypeError(
-        `Failed to construct 'Request': '${requestMethod}' HTTP method is unsupported.`,
-      );
-    }
     // A data: or blob: request never reaches the network; an already-aborted signal rejects it
     // before any body is built.
     if (DATA_URL_PATTERN.test(resolvedUrl) || BLOB_URL_PATTERN.test(resolvedUrl)) {
@@ -2733,13 +2796,25 @@ export function installFetchShim(): void {
       if (earlySignal?.aborted) throw abortReason(earlySignal);
     }
     if (DATA_URL_PATTERN.test(resolvedUrl)) {
-      return dataUrlResponse(resolvedUrl, requestMethod);
+      const response = dataUrlResponse(resolvedUrl, requestMethod);
+      await verifyResponseIntegrity(fields.integrity, response, false);
+      return response;
     }
     if (BLOB_URL_PATTERN.test(resolvedUrl)) {
       const initHeaders = init && isObjectLike(init) ? Reflect.get(init, "headers") : undefined;
       const blobRequestHeaders = newHeaders(initHeaders ?? inputRequest?.headers);
       const requestBlob = inputRequest ? requestBlobs.get(inputRequest) : undefined;
-      return blobUrlResponse(resolvedUrl, requestMethod, blobRequestHeaders, requestBlob);
+      const response = blobUrlResponse(resolvedUrl, requestMethod, blobRequestHeaders, requestBlob);
+      await verifyResponseIntegrity(fields.integrity, response, false);
+      return response;
+    }
+    // Fetch §2.9: a bad port is a network error before any request reaches the network.
+    let parsedRequestUrl: URL | null = null;
+    try {
+      parsedRequestUrl = new URL(resolvedUrl, state.pageUrl || undefined);
+    } catch {}
+    if (parsedRequestUrl && isBadPort(parsedRequestUrl)) {
+      throw new TypeError("Failed to fetch");
     }
     const origin = state.documentOrigin;
     // Fetch §main fetch: mode "same-origin" is a network error before egress when the target is
@@ -2747,13 +2822,15 @@ export function installFetchShim(): void {
     if (fields.mode === "same-origin" && !isSameOriginWithPage(resolvedUrl, origin)) {
       throw new TypeError("Failed to fetch");
     }
-    const initMaybeCoerced: KsRequestInit | undefined = serializeFormDataBodyInInit(
+    const initMaybeCoerced = serializeFormDataBodyInInit(
       stripUnsupportedRequestInit(isObjectLike(init) ? init : {}),
-    );
+    ) as KsRequestInit | undefined;
     // Own-enumerable copy on a null prototype: the untrusted init's getters still run, but no
     // later write of the stamped headers can reach a page-defined inherited setter.
     const mergedInit: KsRequestInit = copyOwnEnumerable<KsRequestInit>(initMaybeCoerced);
-    mergedInit.method = requestMethod;
+    // workerd accepts only its own method set; a custom method travels as a stand-in plus the
+    // page's spelling in x-kitesurf-method for the engine to honour.
+    mergedInit.method = nativeRequestMethod(requestMethod);
     if (mergedInit.cache === undefined && isWorkerdCacheMode(fields.cache)) {
       mergedInit.cache = fields.cache;
     }
@@ -2774,21 +2851,19 @@ export function installFetchShim(): void {
     // stamps its own; an engine subresource fetch keeps the carriers it set deliberately.
     const trustedMeta = takeTrustedRequestMeta(init);
     if (!trustedMeta) stripInternalRequestHeaders(outboundHeaders);
+    if (nativeRequestMethod(requestMethod) !== requestMethod) {
+      hdrSet(outboundHeaders, "x-kitesurf-method", requestMethod);
+    } else {
+      hdrDelete(outboundHeaders, "x-kitesurf-method");
+    }
     hdrSet(outboundHeaders, "x-kitesurf-page-origin", origin);
-    if (state.connectionId) {
-      hdrSet(outboundHeaders, "x-kitesurf-connection-id", state.connectionId);
-    } else {
-      hdrDelete(outboundHeaders, "x-kitesurf-connection-id");
-    }
-    if (state.mainFrameId) {
-      hdrSet(outboundHeaders, "x-kitesurf-frame-id", state.mainFrameId);
-    } else {
-      hdrDelete(outboundHeaders, "x-kitesurf-frame-id");
-    }
-    if (state.cookieKey) {
-      hdrSet(outboundHeaders, "x-kitesurf-cookie-key", state.cookieKey);
-    } else {
-      hdrDelete(outboundHeaders, "x-kitesurf-cookie-key");
+    for (const [header, value] of [
+      ["x-kitesurf-connection-id", state.connectionId],
+      ["x-kitesurf-frame-id", state.mainFrameId],
+      ["x-kitesurf-cookie-key", state.cookieKey],
+    ] as const) {
+      if (value) hdrSet(outboundHeaders, header, value);
+      else hdrDelete(outboundHeaders, header);
     }
     hdrSet(outboundHeaders, "x-kitesurf-initiator", trustedMeta?.initiator || "script");
     hdrSet(outboundHeaders, "x-kitesurf-resource-type", trustedMeta?.resourceType || "Fetch");
@@ -2835,10 +2910,8 @@ export function installFetchShim(): void {
         MAX_REPLAYABLE_BODY_BYTES,
         mergedInit.signal ?? inputRequest.signal ?? undefined,
       );
-      const replayable = snap.replayable !== null;
       mergedInit.body = snap.body;
-      if (!replayable) mergedInit.duplex = "half";
-      mergedInit.method = mergedInit.method ?? inputRequest.method;
+      if (snap.replayable === null) mergedInit.duplex = "half";
       mergedInit.signal = mergedInit.signal ?? inputRequest.signal;
       resolved = inputRequest.url;
     } else if (isStreamBody(mergedInit.body)) {
@@ -2850,50 +2923,48 @@ export function installFetchShim(): void {
       mergedInit.body = snap.body;
       if (snap.replayable === null) mergedInit.duplex = "half";
     }
+    const keepalive = fields.keepalive;
+    let keepaliveBytes = 0;
+    if (keepalive) {
+      keepaliveBytes = measureBodyByteLength(mergedInit.body);
+      if (
+        keepaliveBytes > MAX_KEEPALIVE_BYTES ||
+        keepaliveInflightBytes + keepaliveBytes > MAX_KEEPALIVE_BYTES
+      ) {
+        throw new TypeError("Failed to fetch: keepalive body exceeds 64KiB quota.");
+      }
+      keepaliveInflightBytes += keepaliveBytes;
+    }
+    const fetchStartTime = fetchNowMs();
     let response: Response;
     try {
-      response = await realFetch(resolved, mergedInit);
-    } catch (error) {
-      const retryMethod = String(
-        mergedInit.method ??
-          (typeof EngineRequest === "function" && resolved instanceof EngineRequest
-            ? (resolved as any).method
-            : "GET"),
-      ).toUpperCase();
-      const methodOk =
-        retryMethod === "GET" ||
-        retryMethod === "HEAD" ||
-        retryMethod === "OPTIONS" ||
-        retryMethod === "POST";
-      const bodiless =
-        mergedInit.body == null &&
-        !(
-          typeof EngineRequest === "function" &&
-          resolved instanceof EngineRequest &&
-          (resolved as any).body != null
-        );
-      const aborted = mergedInit.signal?.aborted === true;
-      if (!isRetriableInternalError(error) || !methodOk || !bodiless || aborted) throw error;
-      response = await realFetch(resolved, mergedInit);
-    }
-    const blockedReason = responseHeaderGet(response, "x-kitesurf-blocked");
-    if (responseStatus(response) === 403 && blockedReason) {
-      // See followRedirects: CORS rejects before the body is read, and no page-visible
-      // console callback receives the diagnostic.
-      if (blockedReason === "cors") {
-        cancelResponseBody(response);
-        throw new TypeError("Failed to fetch");
+      try {
+        response = await realFetch(resolved, mergedInit);
+      } catch (error) {
+        const retryMethod = String(mergedInit.method).toUpperCase();
+        const methodOk =
+          retryMethod === "GET" ||
+          retryMethod === "HEAD" ||
+          retryMethod === "OPTIONS" ||
+          retryMethod === "POST";
+        const bodiless = mergedInit.body == null && inputRequest?.body == null;
+        const aborted = mergedInit.signal?.aborted === true;
+        if (!isRetriableInternalError(error) || !methodOk || !bodiless || aborted) throw error;
+        response = await realFetch(resolved, mergedInit);
       }
-      throw new TypeError(await responseText(response));
+    } finally {
+      // Fetch releases the pending bytes once the request is finished, on success or failure.
+      if (keepalive) keepaliveInflightBytes = Math.max(0, keepaliveInflightBytes - keepaliveBytes);
     }
+    await throwIfBlocked(response);
     const hopStart = requestUrlString(resolved, inputRequest);
     const followed = await followRedirects(realFetch, response, hopStart, {
       pageOrigin: origin,
       headers: outboundHeaders,
       init: mergedInit,
+      requestMethod,
       redirectMode: fields.redirect,
       mode: fields.mode,
-      inputRequest,
       checkRedirect: trustedMeta?.checkRedirect,
       referrer,
     });
@@ -2904,12 +2975,7 @@ export function installFetchShim(): void {
     if (followed.hops > 0) {
       try {
         // Fetch strips the fragment from a redirected response's URL.
-        let responseUrl = followed.url;
-        try {
-          const parsedUrl = new URL(responseUrl);
-          parsedUrl.hash = "";
-          responseUrl = parsedUrl.href;
-        } catch {}
+        const responseUrl = stripUrlFragment(followed.url);
         Object.defineProperty(response, "url", {
           value: responseUrl,
           configurable: true,
@@ -2922,9 +2988,23 @@ export function installFetchShim(): void {
         });
       } catch {}
     }
+    // Subresource integrity runs before the response reaches the page; an opaque or opaque-redirect
+    // response has no readable bytes, so non-empty metadata can never match it.
+    const opaqueResponse =
+      (response.type as string) === "opaqueredirect" ||
+      (followed.tainting === "cors" && fields.mode === "no-cors");
+    await verifyResponseIntegrity(fields.integrity, response, opaqueResponse);
+    const initiatorType = fetchInitiatorType(trustedMeta);
+    const shouldEmitTiming = !trustedMeta || trustedMeta.resourceType === "XHR";
+    const finalRequestUrl = followed.url || hopStart;
+    // Timing entries name the requested URL: the final one would reveal an opaque redirect target.
     try {
-      if ((response.type as string) === "opaqueredirect") return response;
-      const finalRequestUrl = followed.url || requestUrlString(resolved, inputRequest);
+      if ((response.type as string) === "opaqueredirect") {
+        if (shouldEmitTiming) {
+          emitFetchTiming(response, hopStart, fetchStartTime, initiatorType, true);
+        }
+        return response;
+      }
       let computedType: "basic" | "cors" | "opaque" = "basic";
       if (DATA_URL_PATTERN.test(finalRequestUrl)) {
         // Fetch taints a data: response "basic": there is no network origin to compare.
@@ -2939,6 +3019,9 @@ export function installFetchShim(): void {
       if (computedType === "opaque") {
         // The page can never read an opaque response's body; end it for the same reason.
         cancelResponseBody(response);
+        if (shouldEmitTiming) {
+          emitFetchTiming(response, hopStart, fetchStartTime, initiatorType, true);
+        }
         const OPAQUE_RESPONSE_CONSTRUCTION_STATUS = 400;
         const opaqueHeaders = newHeaders();
         headerGuards.set(opaqueHeaders, "immutable");
@@ -2966,6 +3049,9 @@ export function installFetchShim(): void {
         enumerable: true,
         writable: false,
       });
+      if (shouldEmitTiming) {
+        emitFetchTiming(response, hopStart, fetchStartTime, initiatorType, false);
+      }
     } catch {}
     return response;
   };
@@ -2983,7 +3069,8 @@ export function installFetchShim(): void {
         (typeof EngineRequest === "function" &&
           input instanceof EngineRequest &&
           input.signal?.aborted === true);
-      if (aborted || (error as any)?.name === "AbortError") throw error;
+      const errorName = (error as { name?: unknown } | null | undefined)?.name;
+      if (aborted || errorName === "AbortError") throw error;
       if (isDisallowedError(error)) throw error;
       try {
         console.error("[kitesurf] fetch network error:", error);

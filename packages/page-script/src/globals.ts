@@ -4,6 +4,7 @@
 
 // Installs browser-facing globals and adapters in the PageScript realm.
 
+import * as domShim from "./dom-shim.js";
 import { isDomNode, xmlDocumentFromHandle } from "./dom-shim.js";
 import { resolveImportMap, resolveModuleRegistryUrl } from "./__ks_import_map.js";
 import { bakedJsonModuleName } from "./baked-module.ts";
@@ -24,6 +25,8 @@ import { installWebSocketFacade } from "./websocket.ts";
 import { installEventSource } from "./event-source.ts";
 import { installWorker } from "./dedicated-worker.ts";
 import { installMessageChannel } from "./message-channel.ts";
+import { installXhr } from "./xhr-idl.ts";
+import { installLazyAbortController, patchAbortSignalInterface } from "./abort-idl.ts";
 import {
   DEFAULT_VIEWPORT_HEIGHT_PX,
   DEFAULT_VIEWPORT_WIDTH_PX,
@@ -44,7 +47,6 @@ import {
 } from "./inserted-scripts.ts";
 import { startupJsonModuleUrls } from "./startup-probe.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
-import { newHeaders } from "./native-http.ts";
 import { addFontInflight, removeFontInflight } from "./resource-fetch.ts";
 import { storageBuckets } from "./storage-buckets.ts";
 import { StorageInterface } from "./web-storage.ts";
@@ -54,7 +56,12 @@ import { createScheduler } from "./scheduler.ts";
 import { installIdleCallbackGlobals, installPageTaskGlobals, queuePortTask } from "./page-tasks.ts";
 import { getBlobMimeType, normalizeBlobType, setBlobMimeType } from "./mime-type.ts";
 import { ksInternals } from "./internals.ts";
-import { installPerformanceTimeline, type ResourceTimingSeed } from "./performance.ts";
+import {
+  installPerformanceTimeline,
+  recordResourceTiming,
+  type ResourceTimingSeed,
+} from "./performance.ts";
+import { resetKeepaliveInflightBytes, setFetchTimingHook } from "./fetch-shim.ts";
 
 const MAX_IMAGE_DATA_PIXELS = 4096 * 4096;
 
@@ -221,27 +228,12 @@ const nativeEventTargetRemove = nativeEventTargetPrototype?.removeEventListener;
 const objectIsPrototypeOf = Object.prototype.isPrototypeOf;
 const NativeTextDecoder = ksGlobal.TextDecoder;
 
-const charsetOf = (mime: string | null | undefined): string | null =>
-  /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(mime || "")?.[1] ?? null;
-
-function xhrTextResponse(
-  buf: ArrayBuffer,
-  responseType: string,
-  overrideMime: string | undefined,
-  responseMime: string | null,
-): string {
-  const bytes = new Uint8Array(buf);
-  let label = "utf-8";
-  if (responseType === "json") {
-  } else if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) label = "utf-8";
-  else if (bytes[0] === 0xfe && bytes[1] === 0xff) label = "utf-16be";
-  else if (bytes[0] === 0xff && bytes[1] === 0xfe) label = "utf-16le";
-  else label = charsetOf(overrideMime) ?? charsetOf(responseMime) ?? "utf-8";
-  try {
-    return new NativeTextDecoder(label).decode(bytes);
-  } catch {
-    return new NativeTextDecoder("utf-8").decode(bytes);
-  }
+// Pass the core XML parser into the DOM shim; its bundle must not import the wasm glue.
+const setXmlParser: unknown = Reflect.get(domShim, "setXmlParser");
+if (typeof setXmlParser === "function") {
+  setXmlParser((bytes: Uint8Array, charset: string, baseUrl: string) =>
+    XmlDocument.parse(bytes, charset, baseUrl),
+  );
 }
 
 const shimEventTargetMethods = new WeakMap<
@@ -1343,94 +1335,7 @@ export function installGlobals(
     } catch {}
 
     {
-      const RealAbortController: typeof AbortController | undefined = ksGlobal.AbortController;
-      if (typeof RealAbortController === "function" && !(RealAbortController as any).__ks_lazy) {
-        const NativeAbortController: typeof AbortController = RealAbortController;
-        class LazyAbortController {
-          private _real: AbortController | null = null;
-          private _aborted = false;
-          private _reason: unknown = undefined;
-          private _listeners: Array<[string, (event: any) => void, any]> = [];
-          private _fakeSignal: any = null;
-          static __ks_lazy = true;
-          private _ensure(): AbortController | null {
-            if (this._real) return this._real;
-            try {
-              const controller = new NativeAbortController();
-              for (const [type, listener, options] of this._listeners) {
-                try {
-                  controller.signal.addEventListener(type, listener, options);
-                } catch {}
-              }
-              if (this._aborted) controller.abort(this._reason as any);
-              this._real = controller;
-              return controller;
-            } catch {
-              return null;
-            }
-          }
-          get signal(): any {
-            const real = this._ensure();
-            if (real) return real.signal;
-            if (!this._fakeSignal) {
-              const owner = this;
-              this._fakeSignal = {
-                get aborted() {
-                  return owner._aborted;
-                },
-                get reason() {
-                  return owner._reason;
-                },
-                throwIfAborted() {
-                  if (owner._aborted) {
-                    throw owner._reason ?? new DOMException("aborted", "AbortError");
-                  }
-                },
-                addEventListener(type: string, listener: any, options?: any) {
-                  owner._listeners.push([type, listener, options]);
-                  if (owner._real) {
-                    try {
-                      owner._real.signal.addEventListener(type, listener, options);
-                    } catch {}
-                  }
-                },
-                removeEventListener(type: string, listener: any) {
-                  owner._listeners = owner._listeners.filter(
-                    ([eventType, registeredListener]) =>
-                      !(eventType === type && registeredListener === listener),
-                  );
-                },
-                dispatchEvent() {
-                  return false;
-                },
-                onabort: null as any,
-              };
-            }
-            return this._fakeSignal;
-          }
-          abort(reason?: unknown) {
-            if (this._real) return this._real.abort(reason as any);
-            if (this._aborted) return;
-            this._aborted = true;
-            this._reason = reason ?? new DOMException("The operation was aborted.", "AbortError");
-            const event = { type: "abort", target: this._fakeSignal };
-            for (const [type, listener] of this._listeners) {
-              if (type !== "abort") continue;
-              try {
-                listener.call(this._fakeSignal, event);
-              } catch {}
-            }
-            if (this._fakeSignal && typeof this._fakeSignal.onabort === "function") {
-              try {
-                this._fakeSignal.onabort(event);
-              } catch {}
-            }
-          }
-        }
-        try {
-          ksGlobal.AbortController = LazyAbortController;
-        } catch {}
-      }
+      installLazyAbortController(ksGlobal);
 
       const realCrypto: Crypto | undefined = ksGlobal.crypto;
       if (
@@ -1993,6 +1898,7 @@ export function installGlobals(
       }
       ksGlobal.EventTarget = built.EventTarget;
     }
+    patchAbortSignalInterface(ksGlobal, ksGlobal.EventTarget);
     for (const constructorName of [
       "ToggleEvent",
       "CommandEvent",
@@ -2141,6 +2047,8 @@ export function installGlobals(
         },
         options.resourceTimings ?? [],
       );
+      setFetchTimingHook((sample) => recordResourceTiming(sample));
+      resetKeepaliveInflightBytes();
     }
     globalThis.getComputedStyle = (el, pseudo) => (win as any).getComputedStyle(el, pseudo);
     if (typeof globalThis.MutationObserver !== "function") {
@@ -3697,686 +3605,21 @@ export function installGlobals(
     } catch {}
     installWorker();
     if (typeof globalThis.XMLHttpRequest !== "function") {
-      const EventTargetConstructor: typeof EventTarget =
-        (ksGlobal.EventTarget as typeof EventTarget | null | undefined) ??
-        class {
-          addEventListener() {}
-          removeEventListener() {}
-          dispatchEvent() {
-            return true;
-          }
-        };
-      const isForbiddenResponseHeader = (name: string): boolean => {
-        const normalizedName = name.toLowerCase();
-        return normalizedName === "set-cookie" || normalizedName === "set-cookie2";
-      };
-      const FORBIDDEN_REQ_HEADERS = new Set([
-        "accept-charset",
-        "accept-encoding",
-        "access-control-request-headers",
-        "access-control-request-method",
-        "connection",
-        "content-length",
-        "cookie",
-        "cookie2",
-        "date",
-        "dnt",
-        "expect",
-        "host",
-        "keep-alive",
-        "origin",
-        "referer",
-        "set-cookie",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-        "via",
-      ]);
-      const isForbiddenRequestHeader = (name: string): boolean => {
-        const normalizedName = name.toLowerCase();
-        if (FORBIDDEN_REQ_HEADERS.has(normalizedName)) return true;
-        return normalizedName.startsWith("proxy-") || normalizedName.startsWith("sec-");
-      };
-      class XMLHttpRequestCls extends EventTargetConstructor {
-        declare readyState: number;
-        declare status: number;
-        declare statusText: string;
-        declare responseURL: string;
-        declare timeout: number;
-        declare withCredentials: boolean;
-        declare upload: unknown;
-        declare _responseType: string;
-        declare _text: string;
-        declare _buf: ArrayBuffer | null;
-        declare _resHeaders: Headers | null;
-        declare _reqHeaders: Array<[string, string]>;
-        declare _sent: boolean;
-        declare _async: boolean;
-        declare _abortedFlag: boolean;
-        declare _timedOut: boolean;
-        declare _method: string;
-        declare _url: string;
-        declare _overrideMimeType: string | undefined;
-        declare _gen: number;
-        declare _ctrl: AbortController | null | undefined;
-        declare _jsonCache: unknown;
-        declare _blobCache: unknown;
-        declare _documentCache: unknown;
-        constructor() {
-          super();
-          this.readyState = 0;
-          this.status = 0;
-          this.statusText = "";
-          this.responseURL = "";
-          this.timeout = 0;
-          this.withCredentials = false;
-          this.upload = new EventTargetConstructor();
-          this._responseType = "";
-          this._text = "";
-          this._buf = null;
-          this._resHeaders = null;
-          this._sent = false;
-        }
-        _fire(name) {
-          let event: InstanceType<ShimEventCtors["Event"]> | null = null;
-          try {
-            event = new (shimEventCtor("Event"))(name);
-          } catch {}
-          if (event) {
-            try {
-              (this as any).dispatchEvent(event);
-            } catch {}
-          }
-        }
-        _rsc(state) {
-          this.readyState = state;
-          this._fire("readystatechange");
-        }
-        get responseType() {
-          return this._responseType;
-        }
-        set responseType(v) {
-          if (this.readyState === 3 || this.readyState === 4) {
-            throw new ksGlobal.DOMException(
-              "XMLHttpRequest.responseType: state is LOADING or DONE",
-              "InvalidStateError",
-            );
-          }
-          const allowed = ["", "arraybuffer", "blob", "document", "json", "text"];
-          if (allowed.indexOf(v) !== -1) this._responseType = v;
-        }
-        get response() {
-          const responseType = this._responseType;
-          if (responseType === "" || responseType === "text") return this._text;
-          if (this.readyState !== 4) return null;
-          if (responseType === "arraybuffer") return this._buf;
-          if (responseType === "blob") {
-            if (this._blobCache === undefined) {
-              const BlobCtor = ksGlobal.Blob;
-              this._blobCache =
-                this._buf && typeof BlobCtor === "function"
-                  ? new BlobCtor([this._buf], { type: this._mimeFor() })
-                  : null;
-            }
-            return this._blobCache;
-          }
-          if (responseType === "json") {
-            if (this._jsonCache === undefined) {
-              try {
-                this._jsonCache = JSON.parse(this._text);
-              } catch {
-                this._jsonCache = null;
-              }
-            }
-            return this._jsonCache;
-          }
-          if (responseType === "document") return this._documentResponse();
-          return null;
-        }
-        get responseText() {
-          const responseType = this._responseType;
-          if (responseType !== "" && responseType !== "text") {
-            throw new ksGlobal.DOMException(
-              "XMLHttpRequest.responseText: responseType is '" + responseType + "'",
-              "InvalidStateError",
-            );
-          }
-          return this._text;
-        }
-        get responseXML() {
-          const responseType = this._responseType;
-          if (responseType !== "" && responseType !== "document") {
-            throw new ksGlobal.DOMException(
-              "XMLHttpRequest.responseXML: responseType is '" + responseType + "'",
-              "InvalidStateError",
-            );
-          }
-          return this._documentResponse();
-        }
-        // https://xhr.spec.whatwg.org/#document-response
-        _documentResponse() {
-          if (this.readyState !== 4) return null;
-          if (this._documentCache === undefined) this._documentCache = this._parseDocument();
-          return this._documentCache;
-        }
-        _parseDocument() {
-          // A network error, a HEAD request and a null-body status have no body, so no document.
-          if (this._resHeaders === null || this._method === "HEAD") return null;
-          if (this.status === 204 || this.status === 205 || this.status === 304) return null;
-          const kind = this._documentKind();
-          const bytes = this._buf;
-          if (kind === null || bytes === null) return null;
-          const { essence, charset } = this._finalMime();
-          const url = this.responseURL || this._url;
-          if (kind === "xml") {
-            // Core decodes the bytes and returns nothing for a body that is not well-formed.
-            const parsed = XmlDocument.parse(new Uint8Array(bytes), charset, url);
-            if (!parsed) return null;
-            const name = parsed.doctypeName;
-            const doctype =
-              name === undefined
-                ? null
-                : { name, publicId: parsed.doctypePublicId, systemId: parsed.doctypeSystemId };
-            const { encoding, exactNames } = parsed;
-            const handle = parsed.intoHandle();
-            return xmlDocumentFromHandle(handle, url, essence, encoding, doctype, exactNames);
-          }
-          const DOMParserCtor = ksGlobal.DOMParser;
-          if (typeof DOMParserCtor !== "function") return null;
-          const text = xhrTextResponse(
-            bytes,
-            this._responseType,
-            this._overrideMimeType,
-            this._headerMime(),
-          );
-          try {
-            const doc: unknown = new DOMParserCtor().parseFromString(text, "text/html");
-            if (typeof doc !== "object" || doc === null) return null;
-            // The document's URL is the response's, not the page's.
-            Object.defineProperty(doc, "_baseUrl", {
-              value: url,
-              configurable: true,
-              writable: true,
-            });
-            return doc;
-          } catch {
-            return null;
-          }
-        }
-        // The parser a document response needs: XML for an XML MIME type, HTML for text/html with
-        // responseType "document", and none otherwise.
-        _documentKind() {
-          const responseType = this._responseType;
-          if (responseType !== "" && responseType !== "document") return null;
-          const { essence } = this._finalMime();
-          if (essence === "text/xml" || essence === "application/xml" || essence.endsWith("+xml")) {
-            return "xml";
-          }
-          return essence === "text/html" && responseType === "document" ? "html" : null;
-        }
-        // https://xhr.spec.whatwg.org/#final-mime-type: a Content-Type that is not a MIME type, or
-        // none, means text/xml; an override that is not one means application/octet-stream.
-        _finalMime() {
-          const override = this._overrideMimeType;
-          const raw = override !== undefined ? override : (this._headerMime() ?? "");
-          const essence = raw.split(";")[0].trim().toLowerCase();
-          if (/^[^\s/]+\/[^\s/]+$/.test(essence)) return { essence, charset: charsetOf(raw) };
-          const fallback = override !== undefined ? "application/octet-stream" : "text/xml";
-          return { essence: fallback, charset: null };
-        }
-        _headerMime() {
-          try {
-            return this._resHeaders?.get("content-type") ?? null;
-          } catch {
-            return null;
-          }
-        }
-        _mimeFor() {
-          if (this._overrideMimeType) return this._overrideMimeType;
-          const responseHeaders = this._resHeaders;
-          try {
-            return (responseHeaders && responseHeaders.get("content-type")) || "";
-          } catch {
-            return "";
-          }
-        }
-        open(method, url, async_) {
-          const requestMethod = String(method == null ? "" : method).toUpperCase();
-          if (
-            requestMethod === "CONNECT" ||
-            requestMethod === "TRACE" ||
-            requestMethod === "TRACK"
-          ) {
-            throw new ksGlobal.DOMException(
-              "XMLHttpRequest.open: forbidden method " + requestMethod,
-              "SecurityError",
-            );
-          }
-          const raw = url == null || url === "" ? "about:blank" : String(url);
-          let base: string | undefined;
-          try {
-            base = ksGlobal.document?.baseURI;
-          } catch {}
-          let resolved;
-          try {
-            resolved = new URL(raw, base);
-          } catch {
-            throw new ksGlobal.DOMException(
-              "XMLHttpRequest.open: '" + raw + "' is not a valid URL.",
-              "SyntaxError",
-            );
-          }
-          try {
-            this._ctrl?.abort();
-          } catch {}
-          this._gen = (this._gen | 0) + 1;
-          this._method = requestMethod;
-          this._url = resolved.toString();
-          this._async = async_ !== false;
-          this._reqHeaders = [];
-          this._sent = false;
-          this._abortedFlag = false;
-          this._timedOut = false;
-          this.status = 0;
-          this.statusText = "";
-          this._text = "";
-          this._buf = null;
-          this._resHeaders = null;
-          this._blobCache = undefined;
-          this._jsonCache = undefined;
-          this._documentCache = undefined;
-          this._rsc(1);
-        }
-        setRequestHeader(name, value) {
-          if (this.readyState !== 1 || this._sent) {
-            throw new ksGlobal.DOMException(
-              "XMLHttpRequest.setRequestHeader: state is not OPENED",
-              "InvalidStateError",
-            );
-          }
-          // SAFETY: SandboxOutbound also blocks forged UA-owned request headers.
-          if (this._reqHeaders && !isForbiddenRequestHeader(String(name))) {
-            this._reqHeaders.push([String(name), String(value)]);
-          }
-        }
-        send(body) {
-          if (this.readyState !== 1 || this._sent) {
-            throw new ksGlobal.DOMException(
-              "XMLHttpRequest.send: state is not OPENED",
-              "InvalidStateError",
-            );
-          }
-          // Sync XHR cannot be supported: workerd has no primitive that blocks the JS thread on
-          // network I/O (no Atomics.wait, threads or nested event loop). The sync WPTs are SKIP.
-          if (!this._async) {
-            this._sent = true;
-            try {
-              console.warn("[kitesurf] sync XHR is not supported; send() ignored");
-            } catch {}
-            return;
-          }
-          this._sent = true;
-          const gen = (this._gen = (this._gen | 0) + 1);
-          const live = () => this._gen === gen;
-          const url = this._url;
-          const method = this._method || "GET";
-          this._fire("loadstart");
-          const finishError = (kind) => {
-            if (!live()) return;
-            this.status = 0;
-            this._rsc(4);
-            this._fire(kind);
-            this._fire("loadend");
-          };
-          if (url && url.slice(0, 5) === "blob:") {
-            const blob = state.blobUrls.get(url);
-            (async () => {
-              try {
-                if (!blob || method !== "GET") {
-                  finishError("error");
-                  return;
-                }
-                const buf = await blob.arrayBuffer();
-                if (!live()) return;
-                this.status = 200;
-                this.statusText = "OK";
-                this.responseURL = url;
-                this._resHeaders = newHeaders({
-                  "content-type": blob.type || "",
-                  "content-length": String(blob.size ?? 0),
-                });
-                this._rsc(2);
-                this._rsc(3);
-                this._buf = buf;
-                if (this._wantsText()) {
-                  this._text = xhrTextResponse(
-                    buf,
-                    this._responseType,
-                    this._overrideMimeType,
-                    blob.type || null,
-                  );
-                }
-                this._rsc(4);
-                this._fire("load");
-                this._fire("loadend");
-              } catch {
-                finishError("error");
-              }
-            })();
-            return;
-          }
-          let created: AbortController | null = null;
-          try {
-            created = new ksGlobal.AbortController();
-          } catch {}
-          const ctrl = created;
-          this._ctrl = ctrl;
-          let timeoutTimer: number | null = null;
-          if (this.timeout > 0 && ctrl) {
-            try {
-              timeoutTimer = setTimeout(() => {
-                this._timedOut = true;
-                try {
-                  ctrl.abort();
-                } catch {}
-              }, this.timeout);
-            } catch {}
-          }
-          // A page may replace the Headers global, so the request uses the class captured before
-          // page script ran; its prototype's append still drops forbidden method overrides.
-          const headers = newHeaders();
-          for (const [n, v] of this._reqHeaders || []) {
-            try {
-              headers.append(n, v);
-            } catch {}
-          }
-          headers.set("x-kitesurf-credentials", this.withCredentials ? "include" : "same-origin");
-          const init = { method, headers };
-          if (method !== "GET" && method !== "HEAD" && body != null) {
-            (init as any).body = body;
-          }
-          if (ctrl) (init as any).signal = ctrl.signal;
-          (async () => {
-            try {
-              const response = await trustedFetch(url, init, {
-                resourceType: "XHR",
-                initiator: "script",
-              });
-              const responseBuffer = await response.arrayBuffer();
-              if (timeoutTimer) clearTimeout(timeoutTimer);
-              if (!live()) return;
-              this.status = response.status;
-              this.statusText = response.statusText || "";
-              this.responseURL = response.url || url;
-              this._resHeaders = response.headers;
-              this._rsc(2);
-              this._rsc(3);
-              // responseType is fixed from LOADING on. A document is parsed from the bytes.
-              const responseType = this._responseType;
-              if (
-                responseType === "arraybuffer" ||
-                responseType === "blob" ||
-                this._documentKind() !== null
-              ) {
-                this._buf = responseBuffer;
-              }
-              if (this._wantsText()) {
-                this._text = xhrTextResponse(
-                  responseBuffer,
-                  responseType,
-                  this._overrideMimeType,
-                  response.headers.get("content-type"),
-                );
-              }
-              this._rsc(4);
-              this._fire("load");
-              this._fire("loadend");
-            } catch {
-              if (timeoutTimer) clearTimeout(timeoutTimer);
-              if (!live()) return;
-              if (this._abortedFlag) return;
-              finishError(this._timedOut ? "timeout" : "error");
-            }
-          })();
-        }
-        // A document response decodes the bytes itself, so only these types read text.
-        _wantsText() {
-          const responseType = this._responseType;
-          return responseType === "" || responseType === "text" || responseType === "json";
-        }
-        abort() {
-          this._abortedFlag = true;
-          this._gen = (this._gen | 0) + 1;
-          try {
-            this._ctrl?.abort();
-          } catch {}
-          if (this._sent && this.readyState !== 4) {
-            this.readyState = 4;
-            this._fire("readystatechange");
-            this._fire("abort");
-            this._fire("loadend");
-          }
-          this.readyState = 0;
-          this._sent = false;
-          this.status = 0;
-        }
-        overrideMimeType(mime) {
-          if (this.readyState === 3 || this.readyState === 4) {
-            throw new ksGlobal.DOMException(
-              "XMLHttpRequest.overrideMimeType: state is LOADING or DONE",
-              "InvalidStateError",
-            );
-          }
-          (this as any)._overrideMimeType = String(mime == null ? "" : mime);
-        }
-        getResponseHeader(name) {
-          const responseHeaders = this._resHeaders;
-          if (!responseHeaders) return null;
-          if (isForbiddenResponseHeader(String(name))) return null;
-          try {
-            return responseHeaders.get(String(name));
-          } catch {
-            return null;
-          }
-        }
-        getAllResponseHeaders() {
-          const responseHeaders = this._resHeaders;
-          if (!responseHeaders) return "";
-          let out = "";
-          try {
-            for (const [headerName, headerValue] of responseHeaders.entries()) {
-              if (isForbiddenResponseHeader(headerName)) continue;
-              out += headerName + ": " + headerValue + "\r\n";
-            }
-          } catch {}
-          return out;
-        }
-      }
-      const XHR_CONSTS = { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 };
-      for (const [name, value] of Object.entries(XHR_CONSTS)) {
-        (XMLHttpRequestCls as any)[name] = value;
-        (XMLHttpRequestCls.prototype as any)[name] = value;
-      }
-      defineEventHandlerAttributes(XMLHttpRequestCls, [
-        "readystatechange",
-        "loadstart",
-        "progress",
-        "abort",
-        "error",
-        "load",
-        "timeout",
-        "loadend",
-      ]);
-      try {
-        Object.defineProperty(XMLHttpRequestCls, "name", { value: "XMLHttpRequest" });
-      } catch {}
-      globalThis.XMLHttpRequest = XMLHttpRequestCls;
-      if (typeof globalThis.XMLHttpRequestEventTarget !== "function") {
-        globalThis.XMLHttpRequestEventTarget = EventTargetConstructor;
-      }
-      if (typeof ksGlobal.XMLHttpRequestUpload !== "function") {
-        ksGlobal.XMLHttpRequestUpload = EventTargetConstructor;
-      }
-    }
-    if (typeof globalThis.FileReader !== "function") {
-      const EventTargetConstructor: typeof EventTarget =
-        (ksGlobal.EventTarget as typeof EventTarget | null | undefined) ??
-        class {
-          addEventListener() {}
-          removeEventListener() {}
-          dispatchEvent() {
-            return true;
-          }
-        };
-      class FileReaderStub extends EventTargetConstructor {
-        static EMPTY = 0;
-        static LOADING = 1;
-        static DONE = 2;
-        _gen: number = 0;
-        constructor() {
-          super();
-          (this as any).readyState = 0;
-          (this as any).result = null;
-          (this as any).error = null;
-        }
-        get EMPTY() {
-          return 0;
-        }
-        get LOADING() {
-          return 1;
-        }
-        get DONE() {
-          return 2;
-        }
-        _fire(type: string, detail?: any) {
-          let event: any;
-          try {
-            event = new (shimEventCtor("Event"))(type, { bubbles: false, cancelable: false });
-            if (detail) Object.assign(event, detail);
-          } catch {
-            event = { type, ...detail };
-          }
-          try {
-            (this as any).dispatchEvent(event);
-          } catch {}
-        }
-        _read(
-          blob: any,
-          readType: "text" | "arrayBuffer" | "dataURL" | "binaryString",
-          encoding?: string,
-        ) {
-          const readGeneration = ++this._gen;
-          const later = (callback: () => void) => {
-            setTimeout(() => {
-              if (this._gen !== readGeneration) return;
-              callback();
-            }, 0);
-          };
-          const fireLoadendLater = () => later(() => this._fire("loadend"));
-          if (blob == null || typeof blob.arrayBuffer !== "function") {
-            const error =
-              typeof ksGlobal.DOMException === "function"
-                ? new ksGlobal.DOMException("Argument is not a Blob", "TypeError")
-                : new TypeError("FileReader: argument is not a Blob");
-            (this as any).error = error;
-            (this as any).readyState = 2;
-            queueMicrotask(() => {
-              if (this._gen !== readGeneration) return;
-              this._fire("error");
-              fireLoadendLater();
-            });
-            return;
-          }
-          (this as any).readyState = 1;
-          (this as any).result = null;
-          (this as any).error = null;
-          queueMicrotask(() => {
-            if (this._gen !== readGeneration) return;
-            this._fire("loadstart");
-          });
-          Promise.resolve()
-            .then(() => blob.arrayBuffer())
-            .then((buffer: ArrayBuffer) => {
-              if (this._gen !== readGeneration) return;
-              const bytes = new Uint8Array(buffer);
-              let result: any;
-              if (readType === "arrayBuffer") {
-                result = buffer;
-              } else if (readType === "text") {
-                try {
-                  const decoder = new TextDecoder(encoding || "utf-8");
-                  result = decoder.decode(bytes);
-                } catch {
-                  result = "";
-                }
-              } else if (readType === "binaryString") {
-                let binaryString = "";
-                for (let i = 0; i < bytes.length; i++)
-                  binaryString += String.fromCharCode(bytes[i]);
-                result = binaryString;
-              } else {
-                let binaryString = "";
-                for (let i = 0; i < bytes.length; i++)
-                  binaryString += String.fromCharCode(bytes[i]);
-                const base64 = ksGlobal.btoa ? ksGlobal.btoa(binaryString) : "";
-                const mediaType = (blob.type && String(blob.type)) || "application/octet-stream";
-                result = "data:" + mediaType + ";base64," + base64;
-              }
-              this._fire("progress", {
-                lengthComputable: true,
-                loaded: bytes.length,
-                total: bytes.length,
-              });
-              later(() => {
-                (this as any).result = result;
-                (this as any).readyState = 2;
-                this._fire("load");
-                fireLoadendLater();
-              });
-            })
-            .catch((error: any) => {
-              if (this._gen !== readGeneration) return;
-              (this as any).error = error;
-              (this as any).readyState = 2;
-              this._fire("error");
-              fireLoadendLater();
-            });
-        }
-        readAsText(blob: any, encoding?: string) {
-          this._read(blob, "text", encoding);
-        }
-        readAsArrayBuffer(blob: any) {
-          this._read(blob, "arrayBuffer");
-        }
-        readAsDataURL(blob: any) {
-          this._read(blob, "dataURL");
-        }
-        readAsBinaryString(blob: any) {
-          this._read(blob, "binaryString");
-        }
-        abort() {
-          if ((this as any).readyState === 0) {
-            (this as any).result = null;
-            return;
-          }
-          if ((this as any).readyState === 2) return;
-          this._gen++;
-          (this as any).readyState = 2;
-          (this as any).result = null;
-          this._fire("abort");
-          this._fire("loadend");
-        }
-      }
-      defineEventHandlerAttributes(FileReaderStub, [
-        "loadstart",
-        "progress",
-        "load",
-        "abort",
-        "error",
-        "loadend",
-      ]);
-      globalThis.FileReader = FileReaderStub as any;
+      installXhr({
+        EventTarget: ksGlobal.EventTarget,
+        parseXml: (bytes, charset, url, essence) => {
+          const parsed = XmlDocument.parse(bytes, charset, url);
+          if (!parsed) return null;
+          const name = parsed.doctypeName;
+          const doctype =
+            name === undefined
+              ? null
+              : { name, publicId: parsed.doctypePublicId, systemId: parsed.doctypeSystemId };
+          const { encoding, exactNames } = parsed;
+          const handle = parsed.intoHandle();
+          return xmlDocumentFromHandle(handle, url, essence, encoding, doctype, exactNames);
+        },
+      });
     }
     try {
       const URLConstructor: any = ksGlobal.URL;
@@ -5310,6 +4553,12 @@ export function installGlobals(
       "Sanitizer",
       "MediaQueryList",
       "MediaQueryListEvent",
+      "WebSocket",
+      "XMLHttpRequest",
+      "XMLHttpRequestEventTarget",
+      "XMLHttpRequestUpload",
+      "AbortController",
+      "AbortSignal",
       "CSSStyleSheet",
       "CSSStyleDeclaration",
       "CSSRule",
@@ -5392,56 +4641,6 @@ export function installGlobals(
     delete ksGlobalByKey.Observable;
     delete ksGlobalByKey.Subscriber;
     delete globalThis.getComputedStyle;
-  }
-}
-
-type HandlerSlot = { fn: object; wrapper: (this: EventTarget, event: Event) => unknown };
-const eventHandlerSlots = new WeakMap<object, Map<string, HandlerSlot>>();
-
-// IDL event handler attributes: the handler is a listener added when first set, so dispatch runs
-// it in registration order with target and currentTarget set. [LegacyTreatNonObjectAsNull] keeps
-// a non-callable object in the slot, which then does nothing when the event fires.
-// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes
-function defineEventHandlerAttributes(
-  brand: abstract new (...args: never[]) => EventTarget,
-  types: readonly string[],
-): void {
-  for (const type of types) {
-    Object.defineProperty(brand.prototype, "on" + type, {
-      configurable: true,
-      enumerable: true,
-      get(this: unknown) {
-        if (!(this instanceof brand)) throw new TypeError("Illegal invocation");
-        return eventHandlerSlots.get(this)?.get(type)?.fn ?? null;
-      },
-      set(this: unknown, value: unknown) {
-        if (!(this instanceof brand)) throw new TypeError("Illegal invocation");
-        let slots = eventHandlerSlots.get(this);
-        const slot = slots?.get(type);
-        if (value === null || (typeof value !== "object" && typeof value !== "function")) {
-          if (slot) {
-            slots!.delete(type);
-            this.removeEventListener(type, slot.wrapper);
-          }
-          return;
-        }
-        if (slot) {
-          slot.fn = value;
-          return;
-        }
-        if (!slots) {
-          slots = new Map();
-          eventHandlerSlots.set(this, slots);
-        }
-        const wrapper = function (this: EventTarget, event: Event) {
-          const fn = eventHandlerSlots.get(this)?.get(type)?.fn;
-          if (typeof fn !== "function") return;
-          if (fn.call(this, event) === false) event.preventDefault();
-        };
-        slots.set(type, { fn: value, wrapper });
-        this.addEventListener(type, wrapper);
-      },
-    });
   }
 }
 

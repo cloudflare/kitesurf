@@ -23,6 +23,7 @@ import { NativePromise, nativeClearTimeout, nativeSetTimeout } from "./native-sc
 import { runPageTaskWhenUnpaused } from "./page-tasks.ts";
 import { getInternalState } from "./internal-state.js";
 import { cascadeSeq, invalidatePaintDom } from "./paint.ts";
+import { currentPerformanceNow, recordResourceTiming } from "./performance.ts";
 import { noteSyncOp } from "./lag-monitor.ts";
 import {
   responseHeaderGet,
@@ -609,8 +610,74 @@ const inflightFetches = new Map<string, SharedFetch>();
 const nativeDeliverResource = DomHandle.prototype.deliverResource;
 const nativeDeliverFontResource = DomHandle.prototype.deliverFontResource;
 
+const INITIATOR_TYPES = new Map<string, string>([
+  ["Script", "script"],
+  ["Stylesheet", "link"],
+  ["Image", "img"],
+  ["Font", "css"],
+  ["Document", "iframe"],
+  ["Iframe", "iframe"],
+  ["XHR", "xmlhttprequest"],
+  ["Fetch", "fetch"],
+]);
+
+type SubresourceTiming = {
+  url: string;
+  kind: string;
+  startTime: number;
+  responseStatus: number;
+  contentType: string | null;
+  contentLength?: string | null;
+  decodedBodySize?: number;
+  /** A cross-origin response the page may not read, so its status, type and sizes stay hidden. */
+  opaque: boolean;
+};
+
+// One PerformanceResourceTiming entry per engine subresource request: doRealFetch and
+// fetchInsertedScript are the only request paths, and fetchResource/fetchTextResource reuse
+// doRealFetch, so nothing is recorded twice. The fetch shim's timing hook must skip requests
+// carrying TrustedRequestMeta, or an engine subresource would produce two entries.
+
+// `url` is the requested URL: the URL after redirects would reveal where another origin redirects.
+function recordSubresourceTiming(timing: SubresourceTiming): void {
+  const initiatorType = INITIATOR_TYPES.get(timing.kind) ?? "other";
+  const duration = Math.max(0, currentPerformanceNow() - timing.startTime);
+  if (timing.opaque) {
+    recordResourceTiming({
+      name: timing.url,
+      initiatorType,
+      startTime: timing.startTime,
+      duration,
+    });
+    return;
+  }
+  const declared = Number(timing.contentLength ?? "");
+  const decodedBodySize = timing.decodedBodySize ?? 0;
+  recordResourceTiming({
+    name: timing.url,
+    initiatorType,
+    startTime: timing.startTime,
+    duration,
+    responseStatus: timing.responseStatus,
+    contentType: timing.contentType ?? undefined,
+    encodedBodySize: Number.isFinite(declared) && declared > 0 ? declared : decodedBodySize,
+    decodedBodySize,
+  });
+}
+
+// A request made by an opaque stylesheet must not appear on the timeline, but the engine request
+// does not say what started it. Once the document has an opaque stylesheet, hide every request of
+// a kind that CSS can start.
+const STYLESHEET_REQUEST_KINDS = new Set(["Stylesheet", "Image", "Font"]);
+let opaqueStylesheetSeen = false;
+
+function mayComeFromOpaqueStylesheet(kind: string): boolean {
+  return opaqueStylesheetSeen && STYLESHEET_REQUEST_KINDS.has(kind);
+}
+
 async function doRealFetch(url: string, kind: string, corsMode: string = ""): Promise<FetchResult> {
   const queuedAt = Date.now();
+  const timingStart = currentPerformanceNow();
   await acquireFetchSlot(url, kind);
   const slotStartedAt = Date.now();
   let released = false;
@@ -643,17 +710,44 @@ async function doRealFetch(url: string, kind: string, corsMode: string = ""): Pr
     // Release at response headers so body reads do not hold admission capacity.
     release();
     const headersMs = Date.now() - slotStartedAt;
-    if (!responseOk(response)) {
-      fetchPhaseStats.errors++;
-      return { ok: false };
-    }
+    const responseStatus = response.status || 0;
+    const contentType = responseHeaderGet(response, "content-type");
     // A data: URL is CORS-same-origin by definition, but the fetch shim builds that response
     // itself and cannot carry the engine's marker, so it must not be recorded as opaque.
     const cors =
       url.startsWith("data:") || responseHeaderGet(response, "x-kitesurf-cors") === "clean"
         ? ("clean" as const)
         : ("opaque" as const);
+    const opaque = cors === "opaque";
+    const recordTiming = !mayComeFromOpaqueStylesheet(kind);
+    if (kind === "Stylesheet" && opaque) opaqueStylesheetSeen = true;
+    if (!responseOk(response)) {
+      fetchPhaseStats.errors++;
+      if (recordTiming) {
+        recordSubresourceTiming({
+          url,
+          kind,
+          startTime: timingStart,
+          responseStatus,
+          contentType,
+          opaque,
+        });
+      }
+      return { ok: false };
+    }
     const bytes = new NativeUint8Array(await responseArrayBuffer(response));
+    if (recordTiming) {
+      recordSubresourceTiming({
+        url,
+        kind,
+        startTime: timingStart,
+        responseStatus,
+        contentType,
+        contentLength: responseHeaderGet(response, "content-length"),
+        decodedBodySize: bytes.length,
+        opaque,
+      });
+    }
     const slotMs = slotStartedAt - queuedAt;
     const fetchMs = Date.now() - slotStartedAt;
     fetchPhaseStats.count++;
@@ -704,6 +798,7 @@ export async function fetchInsertedScript(
   /** The URL after redirects, when the fetch succeeded. */
   finalUrl?: string;
 }> {
+  const timingStart = currentPerformanceNow();
   await acquireFetchSlot(url, "Script");
   let released = false;
   const release = (): void => {
@@ -744,9 +839,20 @@ export async function fetchInsertedScript(
       },
     );
     release();
+    const responseStatus = response.status || 0;
+    const contentType = response.headers.get("content-type");
+    const opaque = responseIsOpaque(response.headers.get(KITESURF_CORS_VERDICT_HEADER));
     if (!response.ok) {
+      recordSubresourceTiming({
+        url,
+        kind: "Script",
+        startTime: timingStart,
+        responseStatus,
+        contentType,
+        opaque,
+      });
       return {
-        status: response.status || 0,
+        status: responseStatus,
         source: "",
         bytes: EMPTY_BYTES,
         contentType: null,
@@ -755,11 +861,21 @@ export async function fetchInsertedScript(
       };
     }
     const bytes = new Uint8Array(await response.arrayBuffer());
+    recordSubresourceTiming({
+      url,
+      kind: "Script",
+      startTime: timingStart,
+      responseStatus,
+      contentType,
+      contentLength: response.headers.get("content-length"),
+      decodedBodySize: bytes.length,
+      opaque,
+    });
     return {
       status: response.status,
       source: new TextDecoder("utf-8").decode(bytes),
       bytes,
-      contentType: response.headers.get("content-type"),
+      contentType,
       nosniff: response.headers.get(KITESURF_NOSNIFF_HEADER),
       opaque: responseIsOpaque(response.headers.get(KITESURF_CORS_VERDICT_HEADER)),
       finalUrl: response.url || url,

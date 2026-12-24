@@ -76,6 +76,23 @@ export interface ResourceTimingSeed {
   initiatorType?: string;
 }
 
+/** One completed subresource request, as the fetch and resource layers report it. */
+export interface ResourceTimingRecordInput {
+  name: string;
+  startTime?: number;
+  duration?: number;
+  initiatorType: string;
+  nextHopProtocol?: string;
+  deliveryType?: string;
+  responseStatus?: number;
+  contentType?: string;
+  contentEncoding?: string;
+  transferSize?: number;
+  encodedBodySize?: number;
+  decodedBodySize?: number;
+  renderBlockingStatus?: "blocking" | "non-blocking";
+}
+
 /** The frame-scoped subset of Performance that index.ts installs on a child window. */
 export interface FramePerformance {
   readonly timeOrigin: number;
@@ -96,6 +113,23 @@ type DocumentTimingPhase =
   | "loadStart"
   | "loadEnd";
 let markDocumentTimingImpl: ((phase: DocumentTimingPhase) => void) | null = null;
+
+// Set by the performance timeline installer. Resource timing stays a no-op until it runs.
+let recordResourceTimingImpl: ((input: ResourceTimingRecordInput) => void) | null = null;
+let performanceNowImpl: (() => number) | null = null;
+
+/**
+ * Appends one PerformanceResourceTiming entry for a completed subresource request.
+ * A no-op until the performance timeline installer has run in this realm.
+ */
+export function recordResourceTiming(input: ResourceTimingRecordInput): void {
+  recordResourceTimingImpl?.(input);
+}
+
+/** The installed realm's performance.now(), or 0 before install so durations stay bounded. */
+export function currentPerformanceNow(): number {
+  return performanceNowImpl === null ? 0 : performanceNowImpl();
+}
 
 /** Creates a Performance whose time origin is this frame's creation time. */
 export function createFramePerformance(): FramePerformance | null {

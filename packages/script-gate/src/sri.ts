@@ -28,11 +28,16 @@ const SUBTLE_NAME: Record<SriAlgorithm, string> = {
   sha512: "SHA-512",
 };
 
+const SRI_WHITESPACE = /[\t\n\f\r ]+/;
+const BASE64_DIGEST_PATTERN = /^[A-Za-z0-9+/\-_]+={0,2}$/;
+
 export function parseIntegrity(attribute: string | null | undefined): SriMetadataEntry[] {
   if (!attribute) return [];
   const entries: SriMetadataEntry[] = [];
-  for (const token of attribute.split(/\s+/)) {
+  for (const token of attribute.split(SRI_WHITESPACE)) {
     if (!token) continue;
+    // Options never affect the digest. A malformed one must not discard the token, because
+    // losing the only digest would let the resource load unchecked.
     const noOptions = token.split("?")[0] ?? "";
     const dash = noOptions.indexOf("-");
     if (dash <= 0) continue;
@@ -40,6 +45,11 @@ export function parseIntegrity(attribute: string | null | undefined): SriMetadat
     const algorithm = ALGORITHM_STRENGTH.find((candidate) => candidate === normalizedAlgorithm);
     const digest = noOptions.slice(dash + 1);
     if (!algorithm || !digest) continue;
+    // Validate base64/base64url grammar BEFORE strongest-algorithm selection so a malformed
+    // stronger token (e.g. `sha512-bad! sha256-<valid>`) cannot erase a valid weaker digest.
+    // Grammar-valid tokens whose length cannot decode (e.g. `sha256-AAAAA`) stay in the set so
+    // `integrityMatches` fails closed rather than dropping metadata and allowing the load.
+    if (!BASE64_DIGEST_PATTERN.test(digest)) continue;
     entries.push({ algorithm, digest });
   }
   if (entries.length === 0) return [];

@@ -318,6 +318,12 @@ export function responseHeaderGet(response: Response | null, name: string): stri
   return hdrGet(responseHeaders(response), name);
 }
 
+/** Whether an engine response carries a header, so an empty value still counts as present. */
+export function responseHeaderHas(response: Response | null, name: string): boolean {
+  const headers = responseHeaders(response);
+  return headers !== null && hdrHas(headers, name);
+}
+
 // Status, url and body reads never fall back to the page-replaceable property: an engine
 // response may still carry a cross-origin Location the page must not observe, and a
 // page-installed getter would run with that response as its receiver. A missing capture
@@ -372,13 +378,18 @@ export function readerRead<T>(
   return nativeApply(method, reader, []) as Promise<ReadableStreamReadResult<T>>;
 }
 
-export function readerCancel<T>(reader: ReadableStreamDefaultReader<T>, reason: unknown): void {
+export function readerCancel<T>(
+  reader: ReadableStreamDefaultReader<T>,
+  reason: unknown,
+): Promise<void> {
   const method = requireIntrinsic(
     nativeReaderCancel,
     "ReadableStreamDefaultReader.prototype.cancel",
   );
   const cancelled = nativeApply(method, reader, [reason]) as Promise<void>;
+  // Fire-and-forget callers need no handler; awaiting callers still see the rejection.
   void cancelled.catch(() => {});
+  return cancelled;
 }
 
 export function byteControllerClose(controller: ReadableByteStreamController): void {
