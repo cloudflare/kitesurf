@@ -178,3 +178,83 @@ fn preparsed_nested_function_records_free_ref_for_tdz_binding() {
     assert!(f.lazy.has(LazyBits::PREPARSED));
     assert_eq!(free_names(&prep, f, &pa), ["y"]);
 }
+
+#[test]
+fn prescan_rejects_small_and_iife_bodies_and_handles_literals_and_comments() {
+    for (src, expected) in [
+        ("(function(){})", true),
+        ("( /*#__PURE__*/ function(){})", true),
+        ("(/**/function(){})", true),
+        ("/*/*/function(){}", false),
+        ("x = function(){}", false),
+    ] {
+        assert_eq!(
+            super::preceded_by_lparen(src, src.find("function").unwrap() as u32),
+            expected,
+            "{src}"
+        );
+    }
+    assert!(!super::prescan_should_preparse(
+        "{ return 1; }",
+        0,
+        64,
+        false
+    ));
+    let long_decl = format!("{{ {}; return 1; }}", "a = 1".repeat(20));
+    assert!(super::prescan_should_preparse(&long_decl, 0, 64, false));
+    let long_iife = format!("{{ {}; }}()", "a = 1".repeat(20));
+    assert!(!super::prescan_should_preparse(&long_iife, 0, 64, true));
+    let long_call = format!("{{ {}; }}.call(this)", "a = 1".repeat(20));
+    assert!(!super::prescan_should_preparse(&long_call, 0, 64, true));
+    let long_expr = format!("{{ {}; }};", "a = 1".repeat(20));
+    assert!(super::prescan_should_preparse(&long_expr, 0, 64, true));
+    let tricky =
+        "{ let a = '}'; let b = /}/; let c = `x${{k:1}}y}z`; // }\n /* } */ return a + b + c; };";
+    assert!(super::prescan_should_preparse(tricky, 0, 64, true));
+    let tricky_iife =
+        "{ let a = '}'; let b = /}/; let c = `x${{k:1}}y}z`; // }\n /* } */ return a + b + c; }()";
+    assert!(!super::prescan_should_preparse(tricky_iife, 0, 64, true));
+    let div_iife =
+        "{ let a = x / y; /* 01234567890123456789012345678901234567890123456789 */ return a; }()";
+    assert!(!super::prescan_should_preparse(div_iife, 0, 64, true));
+    assert!(!super::prescan_should_preparse("{ let x = 1; ", 0, 4, true));
+}
+
+#[test]
+fn small_scripts_skip_preparsing_unless_forced() {
+    let pad = "a = 1; ".repeat(100);
+    let small_src = format!("function f(x) {{ {pad} return x + ext; }}");
+    let (prog, _) = parse_lazy(&small_src, 512).expect("small");
+    let f = &prog.arena.functions[0];
+    assert!(!f.lazy.has(LazyBits::PREPARSED));
+    assert!(!f.body.is_empty());
+    let (prog, _) = parse_lazy(&small_src, 1).expect("forced");
+    let f = &prog.arena.functions[0];
+    assert!(f.lazy.has(LazyBits::PREPARSED));
+    assert!(f.body.is_empty());
+    let large_src = format!("{}{small_src}", " ".repeat(super::MIN_PREPARSE_SOURCE));
+    let (prog, _) = parse_lazy(&large_src, 512).expect("large");
+    let f = &prog.arena.functions[0];
+    assert!(f.lazy.has(LazyBits::PREPARSED));
+    assert!(f.body.is_empty());
+}
+
+#[test]
+fn non_paren_iife_and_small_functions_stay_eager_in_large_script() {
+    let pad = "var local = 1; ".repeat(50);
+    let src = format!(
+        "{}function tiny(x) {{ return x + 1; }}\nvar v = function() {{ {pad} return 42; }}();\nvar w = (/*#__PURE__*/ function() {{ {pad} return 7; }})();\nfunction big(x) {{ {pad} return x + ext; }}",
+        " ".repeat(super::MIN_PREPARSE_SOURCE)
+    );
+    let (prog, atoms) = parse_lazy(&src, 512).expect("parse");
+    assert_eq!(prog.arena.functions.len(), 4);
+    for i in 0..3 {
+        let f = &prog.arena.functions[i];
+        assert!(!f.lazy.has(LazyBits::PREPARSED), "function {i}");
+        assert!(!f.body.is_empty(), "function {i}");
+    }
+    let f = &prog.arena.functions[3];
+    assert!(f.lazy.has(LazyBits::PREPARSED));
+    assert!(f.body.is_empty());
+    assert_eq!(free_names(&prog, f, &atoms), ["ext"]);
+}
