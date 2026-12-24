@@ -99,7 +99,57 @@ impl StringArena {
             buffers: Vec::new(),
             buffer_free: Vec::new(),
             last_indexed_rope: (StringId::EMPTY, 0),
+            unswept: None,
         }
+    }
+
+    #[cold]
+    #[optimize(size)]
+    fn clear_dead_caches(&mut self) {
+        if !self.is_settled(self.view.id()) {
+            self.view = ViewCache::default();
+        }
+        if !self.is_settled(self.last_indexed_rope.0) {
+            self.last_indexed_rope = (StringId::EMPTY, 0);
+        }
+        self.forget_dead_literals();
+        self.prune_dead_short_cache();
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    pub(crate) fn begin_sweep(
+        &mut self,
+        min_work: usize,
+        mut outlived: impl FnMut(std::sync::Arc<str>),
+    ) {
+        self.clear_dead_caches();
+        if !self.shared.is_empty() || !self.buffers.is_empty() {
+            self.sweep_shared(true, &mut outlived);
+            return;
+        }
+        let work = self.dynamic.work_to_sweep();
+        self.unswept = Some(Box::new(self.dynamic.start_sweep()));
+        if work < min_work {
+            self.sweep_some(usize::MAX);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    pub(crate) fn sweep_some(&mut self, budget: usize) -> (usize, Option<usize>) {
+        let unswept = self.unswept.as_deref_mut();
+        let Some(sweep) = unswept else {
+            return (0, Some(0));
+        };
+        let spent = self.dynamic.sweep_some(sweep, budget, true, drop);
+        if !sweep.words.is_empty() {
+            return (spent, None);
+        }
+        let sweep = self.unswept.take().expect("active sweep");
+        (spent, Some(self.dynamic.finish_sweep(*sweep)))
     }
 
     fn stored(&mut self, id: StringId) -> Stored<'_> {

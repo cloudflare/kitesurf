@@ -197,6 +197,7 @@ pub struct StringArena {
     /// See `Heap::call_limit`. It is here because strings are created without the heap, and some
     /// programs create nothing else.
     pub(crate) call_limit: usize,
+    pub(crate) unswept: Option<Box<crate::heap::arena::ArenaSweep>>,
 }
 
 impl crate::heap::arena::BufferBytes for JsStringData {
@@ -214,7 +215,8 @@ impl StringArena {
     /// Returns total live payload bytes held by dynamic strings.
     #[inline(always)]
     pub fn live_bytes(&self) -> usize {
-        self.dynamic.buffer_bytes()
+        self.dynamic
+            .buffer_bytes_with_pending(self.unswept.as_ref().map_or(0, |s| s.free_pending))
     }
 
     #[inline]
@@ -254,13 +256,21 @@ impl StringArena {
 
     fn alloc_with_traits(&mut self, kind: StringKind, traits: key::Traits) -> StringId {
         let bytes = payload_bytes(&kind);
-        let raw = self.dynamic.alloc_raw_with_bytes(
+        let has_fallback = self.unswept.is_some();
+        let unswept = &mut self.unswept;
+        let raw = self.dynamic.alloc_with_fallback(
             JsStringData {
                 hash: 0,
                 kind,
                 traits,
             },
             bytes,
+            has_fallback,
+            |dynamic| {
+                if let Some(sweep) = unswept.as_deref_mut() {
+                    dynamic.make_room(sweep, drop);
+                }
+            },
         );
         if self.dynamic.has_grown() {
             self.call_limit = 0;

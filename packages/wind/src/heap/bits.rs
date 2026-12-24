@@ -78,6 +78,12 @@ impl BitSet {
         &mut self.words
     }
 
+    pub(crate) fn count(&self) -> usize {
+        self.words
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
     #[inline(always)]
     pub(crate) fn contains(&self, index: u32) -> bool {
         (self.word((index >> 6) as usize) >> (index & 63)) & 1 != 0

@@ -490,6 +490,12 @@ impl Heap {
         with_payload_arena!([&mut] self, header, |arena| { arena.free_raw(payload); }, else {});
     }
 
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    pub(crate) fn free_slots_lazy(&mut self, id: ObjectId, header: &ObjHeader) {
+        self.free_slots(id, header);
+    }
     fn stack_trace_of(&self, id: ObjectId, header: &ObjHeader) -> Option<u32> {
         if header.flags & FLAG_TRACE == 0 {
             return None;
@@ -554,6 +560,7 @@ impl Heap {
             id: _,
             gc_threshold: _,
             pace: _,
+            unswept: _,
             last_room_request: _,
         } = self;
         marks.resize(cells.len());

@@ -222,6 +222,42 @@ rust_test(
     deps = all_crate_deps(normal = True, normal_dev = True),
 )
 
+rust_test(
+    name = "wind_lazy_sweep_test",
+    size = "large",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    compile_data = ["//scripts/hotpath:boa-cases.mjs"],
+    crate_features = [
+        "annex-b",
+        "gc_zeal",
+        "lazy_sweep_zeal",
+        "intl",
+        "temporal",
+        "local-unicode-normalize",
+        "local-date-parse",
+        "local-number-formatters",
+        "local-uri",
+        "local-base64-hex",
+        "local-math-cold",
+        "local-disposable",
+    ],
+    crate_name = "wind",
+    crate_root = "src/lib.rs",
+    data = ["//scripts/hotpath:boa-cases.mjs"],
+    edition = "2024",
+    exec_properties = RUST,
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env_files = [":cargo_env"],
+    tags = ["manual"],
+    deps = all_crate_deps(normal = True, normal_dev = True),
+)
+
 rust_nesting_test(
     name = "nesting_test",
     srcs = glob(["src/**/*.rs"]),

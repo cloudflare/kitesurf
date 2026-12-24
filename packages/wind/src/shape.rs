@@ -357,6 +357,7 @@ impl ShapeTable {
 
     /// Returns the memory held by the shape table, leaving out fixed reserved capacity until a
     /// dynamic shape exists.
+    #[inline(always)]
     pub fn held_bytes(&self) -> usize {
         let reserved = ShapeId::FIRST_DYNAMIC as usize;
         if self.shapes.len() <= reserved {

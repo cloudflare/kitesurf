@@ -518,6 +518,9 @@ fn a_heap_only_shrinks_at_once_when_the_embedder_asks() {
             crate::gc::collect_due(&mut heap, &[], hooks);
             assert!(heap.capacity_bytes() >= peak, "{peak}");
             crate::gc::collect_due(&mut heap, &[], hooks);
+            if cfg!(feature = "lazy_sweep_zeal") {
+                heap.complete_sweep();
+            }
         }
         assert!(heap.capacity_bytes() * 3 < peak, "{asked} {peak}");
         assert_eq!(heap.object_count(), 10);

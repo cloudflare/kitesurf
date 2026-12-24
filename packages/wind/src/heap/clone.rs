@@ -5,6 +5,7 @@
 //! Cold `Heap` clone used when a realm snapshot is copied.
 
 use super::Heap;
+use super::unswept;
 
 static NEXT_HEAP_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
@@ -71,6 +72,7 @@ impl Heap {
             gc_threshold: super::MIN_GC_THRESHOLD,
             pace: super::pace::Pace::default(),
             literal_sites: None,
+            unswept: None,
         }
     }
 }
@@ -131,6 +133,7 @@ impl Clone for Heap {
             gc_threshold: self.gc_threshold,
             pace: self.pace.clone(),
             literal_sites: None,
+            unswept: self.unswept.as_deref().map(unswept::Unswept::clone_box),
         }
     }
 }
