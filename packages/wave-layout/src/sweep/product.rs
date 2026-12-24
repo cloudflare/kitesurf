@@ -246,6 +246,10 @@ impl LayoutEngine {
                 &mut layout.width_store,
             )?;
         }
+        // Marks and the old records are only read during the sweep; drop them before the
+        // fragment bridge so old and new records are not both live at peak.
+        drop(marks);
+        layout.lines = Kept::default();
         layout.widths = finder.into_widths();
         if SKIP_FRAGMENT_BRIDGE {
             let cache = (updated || !styles.has_stale()).then(|| styles.into_cache());
@@ -288,6 +292,7 @@ impl LayoutEngine {
             &mut scratch,
             &missing,
         )?;
+        drop(missing);
         layout.scratch = scratch;
         layout.print_media = doc.is_print_media();
         layout.records = records;
