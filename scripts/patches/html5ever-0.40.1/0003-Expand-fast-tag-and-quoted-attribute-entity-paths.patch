@@ -3,37 +3,527 @@ From: bpereira <bpereira@cloudflare.com>
 Date: Wed, 16 Dec 2026 18:25:04 +0000
 Subject: [PATCH] Expand fast-tag and quoted-attribute entity paths
 
+Outline cold data-state/entity arms out of step_data, avoid scratch Vec
+allocations in attribute equivalence, widen the tag and attribute byte
+tables, and fix SIMD quoted-attribute scanning to stop only on quote, &,
+CR and NUL.
+
 Signed-off-by: bpereira <bpereira@cloudflare.com>
 ---
- src/tokenizer/mod.rs | 403 +++++++++++++++++++++++++++++++------------
- 1 file changed, 290 insertions(+), 113 deletions(-)
+ src/tokenizer/interface.rs |  19 +
+ src/tokenizer/mod.rs       | 909 +++++++++++++++++++++++++++------------------
+ 2 files changed, 575 insertions(+), 353 deletions(-)
 
+diff --git a/src/tokenizer/interface.rs b/src/tokenizer/interface.rs
+index 7d6bf64..8c329c6 100644
+--- a/src/tokenizer/interface.rs
++++ b/src/tokenizer/interface.rs
+@@ -63,6 +63,25 @@ pub(crate) fn attrs_equiv_modulo_order(a: &[Attribute], b: &[Attribute]) -> bool
+     if a.len() <= 1 {
+         return a == b;
+     }
++    // Match tiny attribute lists in place instead of sorting two scratch Vec copies.
++    if a.len() <= 64 {
++        let mut used = 0u64;
++        for attr in a {
++            let mut found = false;
++            for (j, other) in b.iter().enumerate() {
++                let bit = 1u64 << j;
++                if used & bit == 0 && attr == other {
++                    used |= bit;
++                    found = true;
++                    break;
++                }
++            }
++            if !found {
++                return false;
++            }
++        }
++        return true;
++    }
+ 
+     let mut a = a.to_vec();
+     let mut b = b.to_vec();
 diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
-index 236569e..830a789 100644
+index 236569e..a61c63d 100644
 --- a/src/tokenizer/mod.rs
 +++ b/src/tokenizer/mod.rs
-@@ -861,6 +861,18 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
-                             break 'chunk self.pop_except_from(input, set);
-                         }
-
-+                        if first_byte == b'\r' && cursor + 1 < front_buffer.len() {
-+                            cursor += if front_buffer.as_bytes()[cursor + 1] == b'\n' {
-+                                2
-+                            } else {
-+                                1
-+                            };
-+                            self.current_line.set(self.current_line.get() + 1);
-+                            self.sink
-+                                .process_text_slice("\n", self.current_line.get(), true);
-+                            continue;
-+                        }
+@@ -761,234 +761,267 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+     #[allow(clippy::never_loop)]
+     fn step_data(&self, input: &BufferQueue) -> ProcessResult<Sink::Handle> {
+         // https://html.spec.whatwg.org/#data-state
++        let set = small_char_set!('\r' '\0' '&' '<' '\n');
 +
-                         if matches!(first_byte, b'\r' | b'\0') {
-                             if cursor > 0 {
-                                 front_buffer.pop_front(cursor as u32);
-@@ -1838,73 +1850,17 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
++        #[cfg(not(any(
++            target_arch = "x86",
++            target_arch = "x86_64",
++            target_arch = "aarch64",
++            all(target_arch = "wasm32", target_feature = "simd128")
++        )))]
++        return self.step_data_slow(input, set);
++        #[cfg(any(
++            target_arch = "x86",
++            target_arch = "x86_64",
++            target_arch = "aarch64",
++            all(target_arch = "wasm32", target_feature = "simd128")
++        ))]
+         loop {
+-                // Step 1. Consume the next input character:
+-                let set = small_char_set!('\r' '\0' '&' '<' '\n');
+-
+-                #[cfg(any(
+-                    target_arch = "x86",
+-                    target_arch = "x86_64",
+-                    target_arch = "aarch64",
+-                    all(target_arch = "wasm32", target_feature = "simd128")
+-                ))]
+-                let set_result = if !(self.opts.exact_errors
+-                    || self.reconsume.get()
+-                    || self.ignore_lf.get())
+-                    && Self::is_supported_simd_feature_detected()
+-                {
+-                    let Some(mut front_buffer) = input.pop_front() else {
+-                        return ProcessResult::Suspend;
+-                    };
+-                    let mut cursor: usize = 0;
++            if self.opts.exact_errors
++                || self.reconsume.get()
++                || self.ignore_lf.get()
++                || !Self::is_supported_simd_feature_detected()
++            {
++                return self.step_data_slow(input, set);
++            }
++            let Some(mut front_buffer) = input.pop_front() else {
++                return ProcessResult::Suspend;
++            };
++            let mut cursor: usize = 0;
+ 
+-                    let fallback = 'chunk: loop {
+-                        if cursor >= front_buffer.len() {
+-                            break 'chunk None;
+-                        }
+-                        let first_byte = front_buffer.as_bytes()[cursor];
+-                        if first_byte == b'<' {
+-                            if let Some(outcome) = self.try_fast_parse_tag_at(&front_buffer, cursor)
+-                            {
+-                                match outcome {
+-                                    FastTagOutcome::Consumed {
+-                                        next_cursor,
+-                                        extra_lines,
+-                                    } => {
+-                                        cursor = next_cursor;
+-                                        if Sink::TRACK_LINES && extra_lines > 0 {
+-                                            self.current_line
+-                                                .set(self.current_line.get() + extra_lines);
+-                                        }
+-                                        continue;
+-                                    },
+-                                    FastTagOutcome::Tag(tag, tag_end, extra_lines) => {
+-                                        cursor = tag_end;
+-                                        if Sink::TRACK_LINES && extra_lines > 0 {
+-                                            self.current_line
+-                                                .set(self.current_line.get() + extra_lines);
+-                                        }
+-                                        if tag.kind == StartTag {
+-                                            *self.last_start_tag_name.borrow_mut() =
+-                                                Some(tag.name.clone());
+-                                        }
+-                                        let res = self.emit_tag(tag);
+-                                        if matches!(res, ProcessResult::Continue)
+-                                            && self.state.get() == states::Data
+-                                            && !self.reconsume.get()
+-                                            && !self.ignore_lf.get()
+-                                        {
+-                                            continue;
+-                                        }
+-                                        if cursor < front_buffer.len() {
+-                                            if cursor > 0 {
+-                                                front_buffer.pop_front(cursor as u32);
+-                                            }
+-                                            input.push_front(front_buffer);
++            'chunk: loop {
++                if cursor >= front_buffer.len() {
++                    break 'chunk;
++                }
++                let first_byte = front_buffer.as_bytes()[cursor];
++                if first_byte == b'<' {
++                    if let Some(outcome) = self.try_fast_parse_tag_at(&front_buffer, cursor) {
++                        match outcome {
++                            FastTagOutcome::Consumed { next_cursor, extra_lines } => {
++                                cursor = next_cursor;
++                                if Sink::TRACK_LINES && extra_lines > 0 {
++                                    self.current_line.set(self.current_line.get() + extra_lines);
++                                }
++                                continue;
++                            },
++                            FastTagOutcome::Tag(tag, tag_end, extra_lines) => {
++                                cursor = tag_end;
++                                if let Some(res) = self.finish_data_tag(tag, extra_lines) {
++                                    if cursor < front_buffer.len() {
++                                        if cursor > 0 {
++                                            front_buffer.pop_front(cursor as u32);
+                                         }
+-                                        return res;
+-                                    },
++                                        input.push_front(front_buffer);
++                                    }
++                                    return res;
+                                 }
+-                            }
+-                            front_buffer.pop_front((cursor + 1) as u32);
+-                            if !front_buffer.is_empty() {
+-                                input.push_front(front_buffer);
+-                            }
+-                            go!(self: to State::TagOpen);
+-                        }
+-
+-                        if first_byte == b'&' {
+-                            if cursor > 0 {
+-                                front_buffer.pop_front(cursor as u32);
+-                                cursor = 0;
+-                            }
+-                            if let Some(first) =
+-                                Self::decode_fast_semi_entity(front_buffer.as_bytes())
+-                            {
+-                                let mut out = StrTendril::new();
+-                                let all_ascii = self.coalesce_data_entities(
+-                                    &mut front_buffer,
+-                                    &mut out,
+-                                    first,
+-                                );
+-                                self.sink.process_text_slice(
+-                                    &out,
+-                                    self.current_line.get(),
+-                                    all_ascii,
+-                                );
+                                 continue;
+-                            }
+-                            input.push_front(front_buffer);
+-                            break 'chunk self.pop_except_from(input, set);
++                            },
+                         }
++                    }
++                    front_buffer.pop_front((cursor + 1) as u32);
++                    if !front_buffer.is_empty() {
++                        input.push_front(front_buffer);
++                    }
++                    self.state.set(states::TagOpen);
++                    return ProcessResult::Continue;
++                }
+ 
+-                        if matches!(first_byte, b'\r' | b'\0') {
+-                            if cursor > 0 {
+-                                front_buffer.pop_front(cursor as u32);
+-                            }
+-                            input.push_front(front_buffer);
+-                            break 'chunk self.pop_except_from(input, set);
+-                        }
++                if first_byte == b'&' {
++                    if self.try_data_amp(&mut front_buffer, cursor) {
++                        cursor = 0;
++                        continue;
++                    }
++                    input.push_front(front_buffer);
++                    return self.step_data_slow(input, set);
++                }
+ 
+-                        // SAFETY:
+-                        // This CPU is guaranteed to support SIMD due to the
+-                        // is_supported_simd_feature_detected check above.
+-                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+-                        {
+-                            let rest = &front_buffer.as_bytes()[cursor..];
+-                            let (run, n_newlines, is_ascii, stop) =
+-                                Self::scan_text_slice_len::<true>(rest);
+-                            if Sink::TRACK_LINES && n_newlines > 0 {
+-                                self.current_line.set(self.current_line.get() + n_newlines);
+-                            }
+-                            let text_end = cursor + run;
+-                            if stop == b'&' {
+-                                if let Some(first) = Self::decode_fast_semi_entity(
+-                                    &front_buffer.as_bytes()[text_end..],
+-                                ) {
+-                                    let mut chars =
+-                                        StrTendril::from_slice(&front_buffer[cursor..text_end]);
+-                                    front_buffer.pop_front(text_end as u32);
+-                                    cursor = 0;
++                if first_byte == b'\r' && cursor + 1 < front_buffer.len() {
++                    cursor += if front_buffer.as_bytes()[cursor + 1] == b'\n' {
++                        2
++                    } else {
++                        1
++                    };
++                    self.current_line.set(self.current_line.get() + 1);
++                    self.sink.process_text_slice("\n", self.current_line.get(), true);
++                    continue;
++                }
++
++                if matches!(first_byte, b'\r' | b'\0') {
++                    if cursor > 0 {
++                        front_buffer.pop_front(cursor as u32);
++                    }
++                    input.push_front(front_buffer);
++                    return self.step_data_slow(input, set);
++                }
++
++                // SAFETY:
++                // This CPU is guaranteed to support SIMD due to the
++                // is_supported_simd_feature_detected check above.
++                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++                {
++                    let rest = &front_buffer.as_bytes()[cursor..];
++                    let (run, n_newlines, is_ascii, stop) =
++                        Self::scan_text_slice_len::<true>(rest);
++                    if Sink::TRACK_LINES && n_newlines > 0 {
++                        self.current_line.set(self.current_line.get() + n_newlines);
++                    }
++                    let text_end = cursor + run;
++                    if stop == b'&'
++                        && self.finish_data_scan_amp(
++                            &mut front_buffer,
++                            cursor,
++                            text_end,
++                            is_ascii,
++                        )
++                    {
++                        cursor = 0;
++                        continue;
++                    }
++                    self.sink.process_text_slice(
++                        &front_buffer[cursor..text_end],
++                        self.current_line.get(),
++                        is_ascii,
++                    );
++                    cursor = text_end;
++                }
++
++                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++                {
++                    if cursor > 0 {
++                        front_buffer.pop_front(cursor as u32);
++                        cursor = 0;
++                    }
++                    match unsafe { self.data_state_simd_fast_path(&mut front_buffer) } {
++                        Some(SetResult::NotFromSet(mut chars)) => {
++                            let mut all_ascii = false;
++                            if front_buffer.as_bytes().first() == Some(&b'&') {
++                                if let Some(first) =
++                                    Self::decode_fast_semi_entity(front_buffer.as_bytes())
++                                {
+                                     let coalesced_ascii = self.coalesce_data_entities(
+                                         &mut front_buffer,
+                                         &mut chars,
+                                         first,
+                                     );
+-                                    let all_ascii = is_ascii && coalesced_ascii;
+-                                    self.sink.process_text_slice(
+-                                        &chars,
+-                                        self.current_line.get(),
+-                                        all_ascii,
+-                                    );
+-                                    continue;
++                                    all_ascii = chars.is_ascii() && coalesced_ascii;
+                                 }
+                             }
+                             self.sink.process_text_slice(
+-                                &front_buffer[cursor..text_end],
++                                &chars,
+                                 self.current_line.get(),
+-                                is_ascii,
++                                all_ascii,
+                             );
+-                            cursor = text_end;
+-                        }
++                        },
++                        Some(SetResult::FromSet(_)) | None => {
++                            input.push_front(front_buffer);
++                            return self.step_data_slow(input, set);
++                        },
++                    }
++                }
++            }
++        }
++    }
+ 
+-                        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+-                        {
+-                            if cursor > 0 {
+-                                front_buffer.pop_front(cursor as u32);
+-                                cursor = 0;
+-                            }
+-                            match unsafe { self.data_state_simd_fast_path(&mut front_buffer) } {
+-                                Some(SetResult::NotFromSet(mut chars)) => {
+-                                    let mut all_ascii = false;
+-                                    if front_buffer.as_bytes().first() == Some(&b'&') {
+-                                        if let Some(first) =
+-                                            Self::decode_fast_semi_entity(front_buffer.as_bytes())
+-                                        {
+-                                            let coalesced_ascii = self.coalesce_data_entities(
+-                                                &mut front_buffer,
+-                                                &mut chars,
+-                                                first,
+-                                            );
+-                                            all_ascii = chars.is_ascii() && coalesced_ascii;
+-                                        }
+-                                    }
+-                                    self.sink.process_text_slice(
+-                                        &chars,
+-                                        self.current_line.get(),
+-                                        all_ascii,
+-                                    );
+-                                },
+-                                Some(SetResult::FromSet(_)) | None => {
+-                                    input.push_front(front_buffer);
+-                                    break 'chunk self.pop_except_from(input, set);
+-                                },
+-                            }
+-                        }
+-                    };
++    #[cold]
++    #[inline(never)]
++    fn step_data_slow(
++        &self,
++        input: &BufferQueue,
++        set: SmallCharSet,
++    ) -> ProcessResult<Sink::Handle> {
++        let Some(set_result) = self.pop_except_from(input, set) else {
++            return ProcessResult::Suspend;
++        };
++        match set_result {
++            FromSet('&') => go!(self: consume_char_ref),
++            FromSet('<') => go!(self: to State::TagOpen),
++            FromSet('\0') => {
++                self.bad_char_error();
++                self.emit_char('\0');
++                ProcessResult::Continue
++            },
++            FromSet(character) => {
++                self.emit_char(character);
++                ProcessResult::Continue
++            },
++            NotFromSet(characters) => {
++                self.emit_chars(characters);
++                ProcessResult::Continue
++            },
++        }
++    }
+ 
+-                    match fallback {
+-                        Some(res) => Some(res),
+-                        None => continue,
+-                    }
+-                } else {
+-                    self.pop_except_from(input, set)
+-                };
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64",
++        all(target_arch = "wasm32", target_feature = "simd128")
++    ))]
++    #[cold]
++    #[inline(never)]
++    fn try_data_amp(&self, front_buffer: &mut StrTendril, cursor: usize) -> bool {
++        if cursor > 0 {
++            front_buffer.pop_front(cursor as u32);
++        }
++        let Some(first) = Self::decode_fast_semi_entity(front_buffer.as_bytes()) else {
++            return false;
++        };
++        let mut out = StrTendril::new();
++        let all_ascii = self.coalesce_data_entities(front_buffer, &mut out, first);
++        self.sink
++            .process_text_slice(&out, self.current_line.get(), all_ascii);
++        true
++    }
+ 
+-                #[cfg(not(any(
+-                    target_arch = "x86",
+-                    target_arch = "x86_64",
+-                    target_arch = "aarch64",
+-                    all(target_arch = "wasm32", target_feature = "simd128")
+-                )))]
+-                let set_result = self.pop_except_from(input, set);
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64",
++        all(target_arch = "wasm32", target_feature = "simd128")
++    ))]
++    #[cold]
++    #[inline(never)]
++    fn finish_data_scan_amp(
++        &self, front_buffer: &mut StrTendril, cursor: usize, text_end: usize, is_ascii: bool,
++    ) -> bool {
++        let Some(first) = Self::decode_fast_semi_entity(&front_buffer.as_bytes()[text_end..])
++        else {
++            return false;
++        };
++        let mut chars = StrTendril::from_slice(&front_buffer[cursor..text_end]);
++        front_buffer.pop_front(text_end as u32);
++        let coalesced_ascii = self.coalesce_data_entities(front_buffer, &mut chars, first);
++        self.sink.process_text_slice(
++            &chars,
++            self.current_line.get(),
++            is_ascii && coalesced_ascii,
++        );
++        true
++    }
+ 
+-                let Some(set_result) = set_result else {
+-                    return ProcessResult::Suspend;
+-                };
+-                match set_result {
+-                    // ↪ U+0026 AMPERSAND (&)
+-                    FromSet('&') => {
+-                        // Set the return state to the data state. Switch to the character reference state.
+-                        go!(self: consume_char_ref)
+-                    },
+-                    // ↪ U+003C LESS-THAN SIGN (<)
+-                    FromSet('<') => {
+-                        // Switch to the tag open state.
+-                        go!(self: to State::TagOpen)
+-                    },
+-                    // ↪ U+0000 NULL
+-                    FromSet('\0') => {
+-                        // This is an unexpected-null-character parse error.
+-                        // Emit the current input character as a character token.
+-                        self.bad_char_error();
+-                        self.emit_char('\0');
+-                    },
+-                    // ↪ Anything else
+-                    //     Emit the current input character as a character token.
+-                    FromSet(character) => self.emit_char(character),
+-                    NotFromSet(characters) => self.emit_chars(characters),
+-                }
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64",
++        all(target_arch = "wasm32", target_feature = "simd128")
++    ))]
++    #[inline(never)]
++    fn finish_data_tag(&self, tag: Tag, extra_lines: u64) -> Option<ProcessResult<Sink::Handle>> {
++        if Sink::TRACK_LINES && extra_lines > 0 {
++            self.current_line.set(self.current_line.get() + extra_lines);
+         }
++        if tag.kind == StartTag {
++            *self.last_start_tag_name.borrow_mut() = Some(tag.name.clone());
++        }
++        let res = self.emit_tag(tag);
++        if matches!(res, ProcessResult::Continue)
++            && self.state.get() == states::Data
++            && !self.reconsume.get() && !self.ignore_lf.get()
++        {
++            return None;
++        }
++        Some(res)
+     }
+ 
+     #[inline(never)]
+@@ -1838,73 +1871,17 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              },
-
+ 
              // https://html.spec.whatwg.org/#attribute-value-(double-quoted)-state
 -            states::AttributeValue(DoubleQuoted) => loop {
 -                // Consume the next input character:
@@ -70,7 +560,7 @@ index 236569e..830a789 100644
 +            states::AttributeValue(DoubleQuoted) => {
 +                return self.step_quoted_attr(input, b'"', small_char_set!('\r' '"' '&' '\0' '\n'));
              },
-
+ 
              // https://html.spec.whatwg.org/#attribute-value-(single-quoted)-state
 -            states::AttributeValue(SingleQuoted) => loop {
 -                // Consume the next input character:
@@ -111,10 +601,10 @@ index 236569e..830a789 100644
 +                    small_char_set!('\r' '\'' '&' '\0' '\n'),
 +                );
              },
-
+ 
              // https://html.spec.whatwg.org/#attribute-value-(unquoted)-state
-@@ -2760,23 +2716,72 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
-
+@@ -2760,23 +2737,72 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+ 
              // https://html.spec.whatwg.org/#cdata-section-state
              states::CdataSection => loop {
 -                // Consume the next input character:
@@ -202,8 +692,8 @@ index 236569e..830a789 100644
 +                    self.current_char.set('\n');
                  }
              },
-
-@@ -3126,25 +3131,22 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+ 
+@@ -3126,25 +3152,22 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      continue;
                  }
                  if b == b'\r' {
@@ -244,10 +734,89 @@ index 236569e..830a789 100644
                      break;
                  }
                  let rest = &front_buffer.as_bytes()[cursor..];
-@@ -3392,12 +3394,6 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3264,7 +3287,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         (i, n_newlines, simd_ascii && tail_or < 0x80, stop_byte)
+     }
+ 
+-    /// Scans a quoted attribute value for the first `quote`, `&`, or byte in `0x00..=0x0D`,
++    /// Scans a quoted attribute value for the first `quote`, `&`, `\r`, or `\0`,
+     /// returning `(len, n_newlines, all_ascii)`. `all_ascii` is only tracked when `TRACK_ASCII`.
+     #[inline]
+     fn scan_quoted_slice_len<const TRACK_ASCII: bool>(
+@@ -3275,14 +3298,13 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         let (simd_ascii, mut i) = {
+             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+             {
+-                use core::arch::wasm32::{
+-                    i8x16_bitmask, i8x16_eq, i8x16_splat, u8x16_le, v128_or,
+-                };
++                use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, i8x16_splat, v128_or};
+                 let mut i = 0usize;
+-                let mut all_ascii = true;
+                 let q_mask = i8x16_splat(quote as i8);
+                 let amp_mask = i8x16_splat(b'&' as i8);
+                 let cr_mask = i8x16_splat(b'\r' as i8);
++                let zero_mask = i8x16_splat(0);
++                let nl_mask = i8x16_splat(b'\n' as i8);
+                 let mut any_high = i8x16_splat(0);
+                 for chunk in bytes.chunks_exact(16) {
+                     let Ok(arr) = <&[u8; 16]>::try_from(chunk) else {
+@@ -3291,26 +3313,34 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+                     let v = Self::load16(arr);
+                     let stop = v128_or(
+                         v128_or(i8x16_eq(v, q_mask), i8x16_eq(v, amp_mask)),
+-                        u8x16_le(v, cr_mask),
++                        v128_or(i8x16_eq(v, cr_mask), i8x16_eq(v, zero_mask)),
+                     );
+                     let stop_mask = i8x16_bitmask(stop);
++                    let nl_bits = if Sink::TRACK_LINES {
++                        i8x16_bitmask(i8x16_eq(v, nl_mask))
++                    } else {
++                        0
++                    };
+                     if stop_mask != 0 {
+                         let pos = stop_mask.trailing_zeros() as usize;
+-                        if TRACK_ASCII && (i8x16_bitmask(v) & ((1u16 << pos) - 1)) != 0 {
+-                            all_ascii = false;
++                        let prefix_mask = (1u16 << pos) - 1;
++                        if Sink::TRACK_LINES {
++                            n_newlines += (nl_bits & prefix_mask).count_ones() as u64;
+                         }
+-                        i += pos;
+-                        break;
++                        let is_ascii = !TRACK_ASCII
++                            || (i8x16_bitmask(any_high) == 0
++                                && (i8x16_bitmask(v) & prefix_mask) == 0);
++                        return (i + pos, n_newlines, is_ascii);
+                     }
+                     if TRACK_ASCII {
+                         any_high = v128_or(any_high, v);
+                     }
++                    if Sink::TRACK_LINES {
++                        n_newlines += nl_bits.count_ones() as u64;
++                    }
+                     i += 16;
+                 }
+-                if TRACK_ASCII && i8x16_bitmask(any_high) != 0 {
+-                    all_ascii = false;
+-                }
+-                (all_ascii, i)
++                (!TRACK_ASCII || i8x16_bitmask(any_high) == 0, i)
+             }
+             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+             {
+@@ -3342,6 +3372,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+     /// starting at a decoded first entity `(c1, c2, consumed)` and appending to `out`, then pops
+     /// the total consumed prefix from `front_buffer` in a single `pop_front` call. Returns whether
+     /// everything appended to `out` is ASCII.
++    #[inline(never)]
+     fn coalesce_data_entities(
+         &self,
+         front_buffer: &mut StrTendril,
+@@ -3392,18 +3423,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          all_ascii
      }
-
+ 
 -    #[cfg(any(
 -        target_arch = "x86",
 -        target_arch = "x86_64",
@@ -257,10 +826,17 @@ index 236569e..830a789 100644
      /// Decodes a complete `;`-terminated named or numeric character reference starting with `&`
      /// at `bytes[0]`. Returns `Some((c1, c2, consumed))`, or `None` on any ambiguity, error
      /// codepoint, or chunk boundary so callers fall back to `CharRefTokenizer` verbatim.
-@@ -3696,6 +3692,173 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+     ///
+     /// Valid `;`-terminated references decode identically in Data and AttributeValue states.
+-    #[inline]
++    #[inline(never)]
+     fn decode_fast_semi_entity(bytes: &[u8]) -> Option<(char, Option<char>, usize)> {
+         if bytes.len() < 4 || bytes[0] != b'&' {
+             return None;
+@@ -3696,6 +3721,173 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          }
      }
-
+ 
 +    /// Returns the number of ASCII bytes starting at `bytes[0] == b'&'` that are guaranteed to be
 +    /// literal attribute characters with zero parse errors under HTML5 §13.2.5.72-73:
 +    /// - `&` followed by any non-alphanumeric, non-`#` byte (e.g. `& `, `&&`, `&"`), or
@@ -431,7 +1007,7 @@ index 236569e..830a789 100644
      #[cfg(any(
          target_arch = "x86",
          target_arch = "x86_64",
-@@ -3709,19 +3872,27 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3709,19 +3901,27 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          let mut p = vs;
          let mut seg = vs;
          while p < ve {
@@ -462,16 +1038,73 @@ index 236569e..830a789 100644
              }
          }
          if ve > seg {
-@@ -3890,7 +4061,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3741,32 +3941,35 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+     /// Returns `Some((tag, next_cursor, extra_lines))`, or `None` on any parse error, non-fast
+     /// entity, `\r`, duplicate attribute, or chunk boundary so the caller falls back to the exact
+     /// state machine.
++    #[inline(never)]
+     fn try_fast_parse_tag_at(
+         &self,
+         front_buffer: &StrTendril,
+         start: usize,
+     ) -> Option<FastTagOutcome> {
+-        // 0 = stop, 1 = lowercase/digit/`-`, 2 = uppercase ASCII letter.
+-        const TAG_CHAR: [u8; 256] = {
+-            let mut t = [0u8; 256];
+-            let mut b = b'a';
+-            while b <= b'z' {
+-                t[b as usize] = 1;
+-                b += 1;
+-            }
+-            let mut b = b'0';
+-            while b <= b'9' {
+-                t[b as usize] = 1;
++        // 0 = stop, 1 = name byte as-is, 2 = uppercase ASCII letter.
++        const fn name_char_table(stops: &[u8]) -> [u8; 256] {
++            let mut t = [1u8; 256];
++            let mut b = 0usize;
++            while b < 256 {
++                let mut s = 0usize;
++                while s < stops.len() {
++                    if stops[s] == b as u8 {
++                        t[b] = 0;
++                        break;
++                    }
++                    s += 1;
++                }
+                 b += 1;
+             }
+-            t[b'-' as usize] = 1;
+             let mut b = b'A';
+             while b <= b'Z' {
+                 t[b as usize] = 2;
+                 b += 1;
+             }
+             t
+-        };
++        }
++        const TAG_CHAR: [u8; 256] = name_char_table(b"\0\t\n\x0C\r />");
+ 
+         let bytes = front_buffer.as_bytes();
+         if bytes.len() - start < 3 {
+@@ -3890,14 +4093,8 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              return None;
          }
-
+ 
 -        const MAX_FAST_ATTRS: usize = 16;
+-        // 0 = stop, 1 = lowercase/digit/`-`/`_`/`:`, 2 = uppercase ASCII letter.
+-        const ATTR_CHAR: [u8; 256] = {
+-            let mut t = TAG_CHAR;
+-            t[b'_' as usize] = 1;
+-            t[b':' as usize] = 1;
+-            t
+-        };
 +        const MAX_FAST_ATTRS: usize = 96;
-         // 0 = stop, 1 = lowercase/digit/`-`/`_`/`:`, 2 = uppercase ASCII letter.
-         const ATTR_CHAR: [u8; 256] = {
-             let mut t = TAG_CHAR;
-@@ -4029,10 +4200,16 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
++        const ATTR_CHAR: [u8; 256] = name_char_table(b"\0\t\n\x0C\r />=\"'<");
+ 
+         // Pre-scan attributes into a reusable scratch Vec so any bailout leaves `front_buffer`
+         // untouched and avoids allocating `Vec<Attribute>`.
+@@ -4029,10 +4226,16 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                          if matches!(bytes[i], b'\r' | b'\0') {
                              return None;
                          }
