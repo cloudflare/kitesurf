@@ -502,7 +502,7 @@ fn each_switch_alone_decides_whether_its_code_appears() {
 fn operands_outside_of_the_function_are_rejected() {
     let body = |code: &[u32]| ChunkBody {
         max_regs: 300,
-        code: [code, &[Opcode::Return as u32]].concat(),
+        code: [code, &[Opcode::Return as u32]].concat().into_boxed_slice(),
         ..ChunkBody::default()
     };
     let mov = |slot: u16| encode_abx(Opcode::Mov, 1, slot);
@@ -515,8 +515,11 @@ fn operands_outside_of_the_function_are_rejected() {
         let mut small = body(&[word, 0]);
         small.max_regs = 3;
         assert!(verify_chunk(&small).is_err(), "{op:?}");
-        let mut cut_off = body(&[]);
-        cut_off.code.push(word);
+        let cut_off = ChunkBody {
+            max_regs: 300,
+            code: Box::from([Opcode::Return as u32, word]),
+            ..ChunkBody::default()
+        };
         assert!(verify_chunk(&cut_off).is_err(), "{op:?}");
     }
 }

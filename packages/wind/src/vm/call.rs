@@ -86,11 +86,11 @@ pub(super) fn is_default_derived_ctor(vm: &mut Vm, callee: ObjectId, chunk: Chun
                 && decode_op(body.code[1]) == Opcode::Return
                 && body.param_count == 0
                 && body.consts.is_empty()
-                && body.atoms.is_empty()
-                && body.ics.is_empty()
+                && body.atoms().is_empty()
+                && body.ic_count() == 0
                 && body.upvalues.is_empty()
-                && body.handlers.is_empty()
-                && body.child_chunks.is_empty()
+                && body.handlers().is_empty()
+                && body.child_chunks().is_empty()
         })
 }
 fn closure_chunk(vm: &Vm, closure: ObjectId) -> Option<ChunkId> {

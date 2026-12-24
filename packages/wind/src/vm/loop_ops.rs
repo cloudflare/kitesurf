@@ -171,7 +171,7 @@ fn throw_in_loop(
     let body = pin.body();
     let instr_pc = pin.index(ipc);
     let mut selected: Option<ExceptionHandler> = None;
-    for handler in &body.handlers {
+    for handler in body.handlers() {
         if instr_pc < handler.try_start || instr_pc >= handler.try_end {
             continue;
         }
@@ -214,7 +214,7 @@ fn delete_prop_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Option
     {
         return None;
     }
-    let atom = *pin.body().atoms.get(usize::from((payload >> 8) as u16))?;
+    let atom = *pin.body().atoms().get(usize::from((payload >> 8) as u16))?;
     let entry = vm.name_lists.find_delete(shape, atom)?;
     let inline_cap = ((word3 >> 24) & 0xFF) as u16;
     if entry.last >= inline_cap {

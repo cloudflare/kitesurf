@@ -322,7 +322,7 @@ fn names_past_the_table_limit_are_taken_from_constants() {
     let (chunks, _, id) = compile_source(&source).expect("compile");
     let body = root_body(&chunks, id);
     verify_chunk(body).expect("verify");
-    assert!(body.atoms.len() < 65_535);
+    assert!(body.atoms().len() < 65_535);
     assert!(has_ext_op(body, ExtOp::DefineComputedProp));
     assert_eq!(
         eval(&source),
@@ -367,8 +367,8 @@ fn const_array_packs_i32_f64_and_primitive_values() {
     let (chunks, _, id) = compile_source(source).expect("compile");
     let body = root_body(&chunks, id);
     verify_chunk(body).expect("verify");
-    assert_eq!(body.const_arrays.len(), 1);
-    assert!(matches!(body.const_arrays[0], ConstArray::I32(ref v) if v.len() == 16));
+    assert_eq!(body.const_arrays().len(), 1);
+    assert!(matches!(body.const_arrays()[0], ConstArray::I32(ref v) if v.len() == 16));
     assert!(has_ext_op(body, ExtOp::NewConstArray));
     assert_eq!(eval(source), "16,-1,20000,255,42,7");
 
@@ -379,8 +379,8 @@ fn const_array_packs_i32_f64_and_primitive_values() {
     let (chunks, _, id) = compile_source(source).expect("compile");
     let body = root_body(&chunks, id);
     verify_chunk(body).expect("verify");
-    assert_eq!(body.const_arrays.len(), 1);
-    assert!(matches!(body.const_arrays[0], ConstArray::F64(ref v)
+    assert_eq!(body.const_arrays().len(), 1);
+    assert!(matches!(body.const_arrays()[0], ConstArray::F64(ref v)
             if v.len() == 16 && v[2].is_sign_negative()));
     assert_eq!(eval(source), "16,true,2.5,true,true,3000000000,-1.25");
 
@@ -391,15 +391,15 @@ fn const_array_packs_i32_f64_and_primitive_values() {
     let (chunks, _, id) = compile_source(source).expect("compile");
     let body = root_body(&chunks, id);
     verify_chunk(body).expect("verify");
-    assert_eq!(body.const_arrays.len(), 1);
-    assert!(matches!(body.const_arrays[0], ConstArray::Values(ref v) if v.len() == 16));
+    assert_eq!(body.const_arrays().len(), 1);
+    assert!(matches!(body.const_arrays()[0], ConstArray::Values(ref v) if v.len() == 16));
     assert_eq!(eval(source), "16,true,true,false,true,true,true,1.5");
 
     let source = "var s = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14]; s.length";
     let (chunks, _, id) = compile_source(source).expect("compile");
     let body = root_body(&chunks, id);
     verify_chunk(body).expect("verify");
-    assert!(body.const_arrays.is_empty());
+    assert!(body.const_arrays().is_empty());
     assert!(!has_ext_op(body, ExtOp::NewConstArray));
     assert_eq!(eval(source), "15");
 }
@@ -411,14 +411,14 @@ fn const_array_falls_back_on_holes_identifiers_and_isolates_mutations() {
     let (chunks, _, id) = compile_source(source).expect("compile");
     let body = root_body(&chunks, id);
     verify_chunk(body).expect("verify");
-    assert!(body.const_arrays.is_empty());
+    assert!(body.const_arrays().is_empty());
     assert_eq!(eval(source), "16,false,1,3");
 
     let source = "function f() { var undefined = 99; var NaN = 77; \
                   return [undefined, NaN, 1,2,3,4,5,6,7,8,9,10,11,12,13,14] \
                     .slice(0,2).join(\",\"); } f()";
     let (chunks, atoms, _) = compile_source(source).expect("compile");
-    assert!(named_body(&chunks, &atoms, "f").const_arrays.is_empty());
+    assert!(named_body(&chunks, &atoms, "f").const_arrays().is_empty());
     assert_eq!(eval(source), "99,77");
 
     let source = "function mkI(){ return [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]; } \
@@ -431,7 +431,7 @@ fn const_array_falls_back_on_holes_identifiers_and_isolates_mutations() {
                    mkV().length, mkV()[1] === true].join(\",\")";
     let (chunks, atoms, _) = compile_source(source).expect("compile");
     for name in ["mkI", "mkF", "mkV"] {
-        assert_eq!(named_body(&chunks, &atoms, name).const_arrays.len(), 1);
+        assert_eq!(named_body(&chunks, &atoms, name).const_arrays().len(), 1);
     }
     assert_eq!(eval(source), "16,0,16,1,true,16,true");
 }
@@ -444,31 +444,38 @@ fn const_array_swap_roundtrip_and_verifier_rejections() {
     let (chunks, atoms, _) = compile_source(source).expect("compile");
     let body = named_body(&chunks, &atoms, "f");
     verify_chunk(body).expect("verify");
-    assert_eq!(body.const_arrays.len(), 3);
+    assert_eq!(body.const_arrays().len(), 3);
     let decoded = deserialize_chunk(&serialize_chunk(body)).expect("decode");
     verify_chunk(&decoded).expect("verify decoded");
     assert!(
         decoded
-            .const_arrays
+            .const_arrays()
             .iter()
-            .zip(&body.const_arrays)
+            .zip(body.const_arrays())
             .all(|(a, b)| a.same(b))
     );
 
     let valid = ChunkBody {
         max_regs: 1,
-        code: vec![
+        code: Box::from([
             encode_abx(Opcode::Ext, ExtOp::NewConstArray as u8, 0),
             0,
             encode_abx(Opcode::Return, 0, 0),
-        ],
-        const_arrays: vec![ConstArray::I32(vec![1i32; 16].into_boxed_slice())],
+        ]),
+        cold: ChunkBody::pack_cold(
+            Vec::new(),
+            Box::default(),
+            Vec::new(),
+            vec![ConstArray::I32(vec![1i32; 16].into_boxed_slice())].into_boxed_slice(),
+            Box::default(),
+            0,
+        ),
         ..ChunkBody::default()
     };
     assert!(verify_chunk(&valid).is_ok());
 
     let mut empty = valid.clone();
-    empty.const_arrays.clear();
+    empty.set_const_arrays(Box::default());
     assert!(verify_chunk(&empty).is_err());
 
     let mut bad_reg = valid.clone();
@@ -481,14 +488,16 @@ fn const_array_swap_roundtrip_and_verifier_rejections() {
         Value::from_bits(0x7ff8_0000_0000_0001),
     ] {
         let mut bad = valid.clone();
-        bad.const_arrays = vec![ConstArray::Values(vec![value].into_boxed_slice())];
+        bad.set_const_arrays(Box::from([ConstArray::Values(
+            vec![value].into_boxed_slice(),
+        )]));
         assert!(verify_chunk(&bad).is_err());
     }
 
     let mut oversized = valid;
-    oversized.const_arrays = vec![ConstArray::I32(
+    oversized.set_const_arrays(Box::from([ConstArray::I32(
         vec![0i32; crate::builtins::MAX_DENSE_ARRAY_LEN as usize + 1].into_boxed_slice(),
-    )];
+    )]));
     assert!(verify_chunk(&oversized).is_err());
 }
 

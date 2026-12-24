@@ -11,11 +11,10 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 
 use wind::DefaultHost;
-use wind::atom::Atom;
 
 use crate::js::wind_cc::CycleHost;
 use crate::js::wind_eval::{FormattedError, RealmKind, WindEvalContext};
-use wind::compiler::bytecode::{ChunkStorage, ExceptionHandler, InlineCache, PicTable, UpvalueDesc};
+use wind::compiler::bytecode::{ChunkStorage, PicTable, UpvalueDesc};
 use wind::compiler::{evict_chunk, restore_chunk};
 use wind::error::{ErrorKind, JsError};
 use wind::host::{CodeStore, HostHooks, RejectionOp};
@@ -290,12 +289,14 @@ impl WindRuntime {
                         resident += 1;
                         expanded += body.code.len() as u64 * 4;
                         let pics: usize = body.pics.iter().map(pic_size).sum();
-                        let ics = body.ics.len() * std::mem::size_of::<InlineCache>() + pics;
+                        let ics = std::mem::size_of_val(&*body.ics)
+                            + std::mem::size_of_val(body.ic_atoms())
+                            + pics;
                         ic_bytes += ics as u64;
-                        map_bytes += body.spans.bytes() as u64;
+                        map_bytes += body.span_bytes() as u64;
                         let nested = body.upvalues.len() * std::mem::size_of::<UpvalueDesc>()
-                            + body.handlers.len() * std::mem::size_of::<ExceptionHandler>();
-                        let atoms = body.atoms.len() * std::mem::size_of::<Atom>();
+                            + std::mem::size_of_val(body.handlers());
+                        let atoms = std::mem::size_of_val(body.atoms());
                         other_bytes += (body.consts.len() * 8 + atoms + nested) as u64;
                     }
                     ChunkStorage::Swapped(swapped) => {

@@ -371,7 +371,7 @@ pub(crate) fn create_closure(
         .copied()
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "no active frame for closure"))?;
     let chunk = resident_body(vm, frame.chunk())?
-        .child_chunks
+        .child_chunks()
         .get(child_index)
         .copied()
         .ok_or_else(|| {

@@ -299,19 +299,20 @@ fn set_global_property_at_body(vm: &mut Vm, slot: u16, value: Value) -> bool {
 
 pub(super) fn name_globals(body: &mut ChunkBody, globals: &[GlobalBinding]) {
     let mut pc = 0;
-    while let Some(word) = body.code.get_mut(pc) {
-        let (op, reg) = (decode_op(*word), decode_a(*word));
-        pc += instruction_words(*word);
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        let (op, reg) = (decode_op(word), decode_a(word));
         if op == Opcode::SetGlobalSlot {
             // Resolving the name left the second word alone, so that this can be undone and the
             // general way can find the name.
-            *word = encode_abx(Opcode::Ext, ExtOp::SetGlobalIc as u8, u16::from(reg));
+            body.code[pc] = encode_abx(Opcode::Ext, ExtOp::SetGlobalIc as u8, u16::from(reg));
         } else if op == Opcode::GetGlobalSlot {
-            let name = globals.get(usize::from(decode_bx(*word))).map(|b| b.atom);
-            let index = body.atoms.iter().position(|&atom| Some(atom) == name);
+            let name = globals.get(usize::from(decode_bx(word))).map(|b| b.atom);
+            let index = body.atoms().iter().position(|&atom| Some(atom) == name);
             let index = index.and_then(|index| u16::try_from(index).ok());
-            *word = encode_abx(Opcode::GetGlobalIc, reg, index.unwrap_or_default());
+            body.code[pc] = encode_abx(Opcode::GetGlobalIc, reg, index.unwrap_or_default());
         }
+        pc += instruction_words(word);
     }
 }
 

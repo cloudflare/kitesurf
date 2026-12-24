@@ -303,7 +303,7 @@ pub(crate) fn create_class(
             .last()
             .copied()
             .and_then(|frame| vm.chunk_body(frame.chunk()).ok())
-            .is_some_and(|body| body.spans.get(instr_pc as usize) == Some(span))
+            .is_some_and(|body| body.span_at(instr_pc as usize) == Some(span))
     });
     let mut null_heritage = false;
     let parent = if heritage_reg == 0xFFFF {

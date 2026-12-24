@@ -67,7 +67,7 @@ fn a_packed_list_answers_like_the_plain_one() {
 fn only_long_lists_have_an_index() {
     let lengths = samples()
         .iter()
-        .map(|spans| SpanTable::pack(spans).index.len())
+        .map(|spans| SpanTable::pack_indexed(spans).1.len())
         .collect::<Vec<_>>();
     assert_eq!(lengths[..6], [0, 0, 0, 0, 0, 1]);
     assert!(lengths[6] >= 3);
@@ -136,7 +136,7 @@ fn a_bundle_needs_less_than_three_bytes_per_word() {
         (first..chunks.len()).filter_map(|at| chunks.get(ChunkId::from_index(at))?.as_resident());
     let (words, bytes) = bodies.fold((0, 0), |(words, bytes), body| {
         assert_eq!(body.spans.len(), body.code.len());
-        (words + body.code.len(), bytes + body.spans.bytes())
+        (words + body.code.len(), bytes + body.span_bytes())
     });
     assert!(
         words > 1000 && bytes < words * 3,

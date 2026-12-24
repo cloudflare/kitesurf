@@ -372,7 +372,7 @@ fn swapped_meta(bytes: &[u8], roots: Vec<Value>) -> SwappedChunk {
 
 fn forged_chunk(vm: &mut Vm, bytes: Vec<u8>, roots: Vec<Value>) -> ChunkId {
     let id = vm.chunks.push(ChunkBody {
-        code: vec![encode_abx(Opcode::Return, 0, 0)],
+        code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
         ..ChunkBody::default()
     });
     let meta = swapped_meta(&bytes, roots);
@@ -390,7 +390,7 @@ fn restore_forged(vm: &mut Vm, body: ChunkBody, roots: Vec<Value>) -> Result<(),
 #[test]
 fn restore_rejects_constants_that_are_not_roots_or_not_valid() {
     let mut vm = Vm::new();
-    let code = vec![encode_abx(Opcode::Return, 0, 0)];
+    let code: Box<[u32]> = Box::from([encode_abx(Opcode::Return, 0, 0)]);
     let text = Value::from_string(vm.heap.strings.intern_str("swapped"));
     let body = |pieces: Vec<Value>| ChunkBody {
         code: code.clone(),
@@ -419,17 +419,17 @@ fn restore_rejects_constants_that_are_not_roots_or_not_valid() {
 fn verify_rejects_code_that_does_not_end_and_a_bad_body_start() {
     let mut body = ChunkBody {
         max_regs: 1,
-        code: vec![encode_abx(Opcode::Mov, 0, 0)],
+        code: Box::from([encode_abx(Opcode::Mov, 0, 0)]),
         ..ChunkBody::default()
     };
     assert!(verify_chunk(&body).is_err());
-    body.code = vec![encode_abx(Opcode::Return, 0, 0)];
+    body.code = Box::from([encode_abx(Opcode::Return, 0, 0)]);
     verify_chunk(&body).expect("returning code verifies");
-    body.body_start = body.code.len() as u32;
+    body.set_body_start(body.code.len() as u32);
     assert!(verify_chunk(&body).is_err());
-    body.body_start = 1;
+    body.set_body_start(1);
     assert!(verify_chunk(&body).is_err());
-    body.body_start = 0;
+    body.set_body_start(0);
     verify_chunk(&body).expect("body start zero verifies");
 }
 
@@ -438,13 +438,13 @@ fn verify_rejects_a_switch_jump_before_the_code() {
     let mut body = ChunkBody {
         max_regs: 1,
         consts: vec![Value::from_i32(1)],
-        code: vec![
+        code: Box::from([
             encode_abx(Opcode::Switch, 0, 0),
             0,
             encode_sjx(Opcode::Jmp, 1),
             encode_sjx(Opcode::Jmp, 0),
             encode_abx(Opcode::Return, 0, 0),
-        ],
+        ]),
         ..ChunkBody::default()
     };
     verify_chunk(&body).expect("switch verifies");
@@ -458,12 +458,11 @@ fn verify_rejects_unbounded_span_runs() {
         words: 1,
         origin: 0,
         runs: vec![3, 5, 0].into(),
-        index: Vec::new().into_boxed_slice(),
     };
     assert!(run_table.unpack().is_empty());
     let body = ChunkBody {
         max_regs: 1,
-        code: vec![encode_abx(Opcode::Return, 0, 0)],
+        code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
         spans: run_table,
         ..ChunkBody::default()
     };

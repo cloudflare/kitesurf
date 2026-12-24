@@ -11,6 +11,8 @@ pub(crate) use arena::trim_list;
 mod constants;
 pub use constants::ConstArray;
 pub(crate) use constants::{CONST_ARRAY_MIN_LEN, pack_const_array};
+mod cold;
+pub(crate) use cold::ChunkCold;
 mod source_text;
 mod spans;
 pub use spans::SpanTable;
@@ -673,31 +675,28 @@ pub struct ChunkBody {
     pub param_count: u16,
     pub length: u16,
     pub max_regs: u16,
-    pub code: Vec<u32>,
+    pub code: Box<[u32]>,
     pub consts: Vec<Value>,
-    pub atoms: Vec<Atom>,
-    pub ics: Vec<InlineCache>,
-    pub pics: Vec<PicTable>,
+    pub ics: Box<[InlineCache]>,
+    pub(crate) ic_atoms: Box<[Atom]>,
+    pub pics: Box<[PicTable]>,
     pub upvalues: Vec<UpvalueDesc>,
-    pub handlers: Vec<ExceptionHandler>,
-    pub child_chunks: Vec<ChunkId>,
-    pub const_arrays: Vec<ConstArray>,
     pub spans: SpanTable,
     pub source_span: Span,
-    /// Where the text of the function is in its script. Empty for code that the engine adds.
-    pub text_span: Span,
-    /// Where the body of a generator starts, after the code for its parameters. A call runs that
-    /// code at once. 0 when there is none.
-    pub body_start: u32,
+    pub(crate) cold: Option<Box<ChunkCold>>,
     pub expected_slots: u8,
     pub ctor_samples: u8,
 }
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<ChunkBody>() == 104);
 
 impl ChunkBody {
     pub(crate) fn referenced_atoms(&self) -> impl Iterator<Item = Atom> + '_ {
         [self.name, self.inferred_name]
             .into_iter()
-            .chain(self.atoms.iter().copied())
+            .chain(self.atoms().iter().copied())
+            .chain(self.ic_atoms.iter().copied())
             .chain(self.ics.iter().map(|ic| ic.atom))
     }
 
@@ -717,21 +716,14 @@ impl ChunkBody {
             items.capacity() * core::mem::size_of::<T>()
         }
         core::mem::size_of::<Self>()
-            + list(&self.code)
+            + core::mem::size_of_val(&*self.code)
             + list(&self.consts)
-            + list(&self.atoms)
-            + list(&self.ics)
-            + list(&self.pics)
+            + core::mem::size_of_val(&*self.ics)
+            + core::mem::size_of_val(&*self.ic_atoms)
+            + core::mem::size_of_val(&*self.pics)
             + list(&self.upvalues)
-            + list(&self.handlers)
-            + list(&self.child_chunks)
-            + list(&self.const_arrays)
-            + self
-                .const_arrays
-                .iter()
-                .map(ConstArray::heap_bytes)
-                .sum::<usize>()
             + self.spans.bytes()
+            + self.cold.as_deref().map_or(0, ChunkCold::bytes)
     }
 
     /// What the property `name` of a function with this code starts with.
@@ -763,19 +755,15 @@ impl Default for ChunkBody {
             param_count: 0,
             length: 0,
             max_regs: 1,
-            code: Vec::new(),
+            code: Box::default(),
             consts: Vec::new(),
-            atoms: Vec::new(),
-            ics: Vec::new(),
-            pics: Vec::new(),
+            ics: Box::default(),
+            ic_atoms: Box::default(),
+            pics: Box::default(),
             upvalues: Vec::new(),
-            handlers: Vec::new(),
-            child_chunks: Vec::new(),
-            const_arrays: Vec::new(),
             spans: SpanTable::default(),
             source_span: Span::default(),
-            text_span: Span::default(),
-            body_start: 0,
+            cold: None,
             expected_slots: 0,
             ctor_samples: 0,
         }
@@ -830,7 +818,7 @@ pub struct Chunk {
     /// The script and where the text of the function is in it. It stays when the body is
     /// stored away.
     pub text: Option<(std::sync::Arc<str>, Span)>,
-    pub(crate) prologue: Option<Prologue>,
+    pub(crate) prologue: Option<Box<Prologue>>,
     /// Whether this is engine code that was compiled after code of the page.
     is_late_builtin: bool,
     /// Marks a `new Function` chunk so `toString` inserts `anonymous` into its slice.
@@ -840,6 +828,9 @@ pub struct Chunk {
     pub(crate) spare_rounds: u8,
     pub storage: ChunkStorage,
 }
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<Chunk>() == 48);
 
 /// Where the body of a generator starts after the code for its parameters, and the chunk with
 /// only that code, which the first call creates.
@@ -942,11 +933,11 @@ impl Chunk {
     /// so a function outlives the script that created it.
     pub(crate) fn parts(&self) -> impl Iterator<Item = ChunkId> + '_ {
         let children: &[ChunkId] = match &self.storage {
-            ChunkStorage::Resident(body) => &body.child_chunks,
+            ChunkStorage::Resident(body) => body.child_chunks(),
             ChunkStorage::Swapped(meta) => &meta.children,
             ChunkStorage::Freed(_) => &[],
         };
-        let prologue = self.prologue.and_then(|prologue| prologue.chunk);
+        let prologue = self.prologue.as_deref().and_then(|prologue| prologue.chunk);
         children.iter().copied().chain(prologue)
     }
 

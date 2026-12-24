@@ -138,11 +138,11 @@ fn is_default_derived_body(body: &ChunkBody) -> bool {
         && decode_op(body.code[1]) == Opcode::Return
         && body.param_count == 0
         && body.consts.is_empty()
-        && body.atoms.is_empty()
-        && body.ics.is_empty()
+        && body.atoms().is_empty()
+        && body.ic_count() == 0
         && body.upvalues.is_empty()
-        && body.handlers.is_empty()
-        && body.child_chunks.is_empty()
+        && body.handlers().is_empty()
+        && body.child_chunks().is_empty()
 }
 
 const SCAN_NEW_TARGET: u8 = 1 << 0;
@@ -226,6 +226,7 @@ impl Chunk {
         }
         let body = self.as_resident_mut()?;
         let entry = Entry::of(body)?;
+        body.warm_ics();
         body.flags.0 |= ChunkFlags::HAS_RUN;
         self.entry = entry;
         entry.has(flags).then_some(())
@@ -242,7 +243,7 @@ mod tests {
             flags: ChunkFlags(flags),
             max_regs: 300,
             param_count: 7,
-            code: vec![encode_abx(Opcode::Return, 0, 0)],
+            code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
             ..ChunkBody::default()
         });
         chunk.enter(Entry::RUNS).expect("code that returns").0
@@ -286,7 +287,7 @@ mod tests {
                 flags: ChunkFlags(flags),
                 max_regs: 300,
                 param_count,
-                code,
+                code: code.into_boxed_slice(),
                 ..ChunkBody::default()
             });
             chunk.enter(Entry::RUNS).expect("code that ends").0
@@ -328,7 +329,7 @@ mod tests {
         let mut chunk = Chunk::resident(ChunkBody::default());
         assert!(chunk.enter(Entry::RUNS).is_none());
         let body = chunk.as_resident_mut().expect("resident");
-        body.code.push(encode_abx(Opcode::Return, 0, 0));
+        body.code = Box::from([encode_abx(Opcode::Return, 0, 0)]);
         body.upvalues.push(UpvalueDesc {
             is_local: true,
             index: 0,
@@ -341,15 +342,15 @@ mod tests {
     #[test]
     fn a_two_word_ext_payload_is_not_a_final_instruction() {
         let body = ChunkBody {
-            code: vec![
+            code: Box::from([
                 encode_abc(Opcode::Ext, ExtOp::Nop as u8, 0, 0),
                 Opcode::Return as u32,
-            ],
+            ]),
             ..ChunkBody::default()
         };
         assert!(!ends_safely(&body));
         let throwing = ChunkBody {
-            code: vec![encode_abc(Opcode::Ext, ExtOp::Throw as u8, 0, 0), 0],
+            code: Box::from([encode_abc(Opcode::Ext, ExtOp::Throw as u8, 0, 0), 0]),
             ..ChunkBody::default()
         };
         assert!(ends_safely(&throwing));
@@ -363,7 +364,7 @@ mod tests {
                 flags: ChunkFlags(flags),
                 max_regs: 300,
                 param_count: 7,
-                code,
+                code: code.into_boxed_slice(),
                 ..ChunkBody::default()
             });
             chunk.enter(Entry::RUNS).expect("code that ends").0

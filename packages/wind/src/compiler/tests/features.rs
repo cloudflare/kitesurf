@@ -241,7 +241,7 @@ fn method_call_uses_call_method_ic_window() {
             found = true;
             assert_eq!(decode_b(word), 2, "argc");
             let slot = decode_c(word) as usize;
-            let atom = f.ics[slot].atom;
+            let atom = f.ic_atom(slot).expect("ic atom");
             assert_eq!(atoms.resolve(atom), Some("m"));
         }
     }
@@ -589,13 +589,13 @@ fn verifier_rejects_corrupted_register_const_ic_jump_and_handler() {
     assert!(verify_chunk(&bad_jump).is_err());
 
     let mut bad_handler = base.clone();
-    bad_handler.handlers[0].handler_pc = (bad_handler.code.len() + 1) as u32;
+    bad_handler.handlers_mut()[0].handler_pc = (bad_handler.code.len() + 1) as u32;
     assert!(verify_chunk(&bad_handler).is_err());
 
     let mut bad_span = base;
     let mut spans = bad_span.spans.unpack();
     spans.pop();
-    bad_span.spans = SpanTable::pack(&spans);
+    bad_span.set_spans(&spans);
     assert!(verify_chunk(&bad_span).is_err());
 }
 
@@ -709,11 +709,11 @@ fn swap_roundtrip_determinism_and_crc_corruption() {
             .collect::<Vec<_>>(),
         body.consts.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
     );
-    assert_eq!(decoded.atoms, body.atoms);
-    assert_eq!(decoded.ics.len(), body.ics.len());
+    assert_eq!(decoded.atoms(), body.atoms());
+    assert_eq!(decoded.ic_count(), body.ic_count());
     assert_eq!(decoded.upvalues, body.upvalues);
-    assert_eq!(decoded.handlers, body.handlers);
-    assert_eq!(decoded.child_chunks, body.child_chunks);
+    assert_eq!(decoded.handlers(), body.handlers());
+    assert_eq!(decoded.child_chunks(), body.child_chunks());
     assert_eq!(decoded.spans, body.spans);
     verify_chunk(&decoded).expect("decoded verifies");
     assert_eq!(crc32(&bytes), crc32(&bytes));
@@ -738,7 +738,7 @@ fn swap_preserves_heap_constants_across_collection() {
     let text = vm.heap.strings.intern_str("swapped literal");
     let integer = vm.heap.alloc_bigint(123.into());
     let id = vm.register_chunk(ChunkBody {
-        code: vec![encode_abx(Opcode::Return, 0, 0)],
+        code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
         consts: vec![Value::from_string(text), Value::from_bigint(integer)],
         ..ChunkBody::default()
     });
@@ -762,9 +762,16 @@ fn swap_preserves_atom_ids_until_restore() {
     let unused = vm.atoms.intern("unrelated");
     let id = vm.chunks.push(ChunkBody {
         name,
-        code: vec![encode_abx(Opcode::Return, 0, 0)],
-        atoms: vec![binding],
-        ics: vec![InlineCache::new(property)],
+        code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
+        ic_atoms: Box::from([property]),
+        cold: ChunkBody::pack_cold(
+            vec![binding],
+            Box::default(),
+            Vec::new(),
+            Box::default(),
+            Box::default(),
+            0,
+        ),
         ..ChunkBody::default()
     });
     assert!(evict_chunk(&mut vm.chunks, &[], id, &store).expect("evict"));

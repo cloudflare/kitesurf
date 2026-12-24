@@ -147,7 +147,7 @@ impl<'a> Compiler<'a> {
         if let Some(slot) = self.ctx().shared_ic_slot(atom) {
             return Some(slot);
         }
-        if self.ctx().ics.len() >= OWNED_IC_SLOT_LIMIT {
+        if self.ctx().ic_atoms.len() >= OWNED_IC_SLOT_LIMIT {
             return None;
         }
         self.ic_slot(atom)
