@@ -8,11 +8,14 @@
 //! 32-byte `DomNode` reflector header in two instructions and talks straight to `WavePage`
 //! through the typed `traits.rs` traits.
 
+use std::cell::Cell;
+
 use markup5ever::LocalName;
 use url::Url;
 use wave_dom::element::{FormControlState, NamespaceId, ReplacedData};
 use wave_dom::{NodeId, NodeKind};
 use wave_layout::geometry::PhysicalPoint;
+use wind::atom::Atom;
 use wind::error::{ErrorKind, JsError};
 use wind::host::{HostHooks, PropDesc};
 use wind::value::{ObjectId, Value};
@@ -332,24 +335,49 @@ fn this_node(vm: &Vm, this: Value) -> Result<NodeId, JsError> {
     WaveWindState::unwrap_node(vm, this).ok_or_else(|| type_error("Illegal invocation"))
 }
 
-thread_local! {
-    static PI_PROTO: std::cell::Cell<Option<ObjectId>> = const { std::cell::Cell::new(None) };
-    static CDATA_PROTO: std::cell::Cell<Option<ObjectId>> = const { std::cell::Cell::new(None) };
-    static IFRAME_WINDOW_PROTO: std::cell::Cell<Option<ObjectId>> = const { std::cell::Cell::new(None) };
-    static IFRAME_LOCATION_PROTO: std::cell::Cell<Option<ObjectId>> = const { std::cell::Cell::new(None) };
+/// Stores a prototype id in Wind's GC-rooted hidden globals (thread-local ids go stale on GC).
+fn declare_hidden_proto(vm: &mut Vm, name: &str, proto: ObjectId) {
+    let atom = vm.intern(name);
+    vm.declare_global(atom, Value::from_object(proto), true);
 }
 
-fn wrap_node(vm: &mut Vm, node: NodeId) -> Value {
-    let val = with_state_mut(|s| s.wrap_node(vm, node));
-    if node_kind(vm, node) == Some(NodeKind::ProcessingInstruction)
-        && let Some(proto) = PI_PROTO.with(|c| c.get())
-        && let Some(obj) = val.as_object()
-    {
+fn hidden_proto(vm: &mut Vm, name: &str) -> Option<ObjectId> {
+    let atom = vm.intern(name);
+    vm.global_binding(atom)
+        .map(|binding| binding.value)
+        .and_then(|value| value.as_object())
+}
+
+fn set_reflector_proto(vm: &mut Vm, val: Value, proto: Option<ObjectId>) {
+    if let (Some(obj), Some(proto)) = (val.as_object(), proto) {
         let mut header = vm.heap.header(obj);
         if header.proto != Some(proto) {
             header.proto = Some(proto);
             vm.heap.set_header(obj, &header);
         }
+    }
+}
+
+fn wrap_node(vm: &mut Vm, node: NodeId) -> Value {
+    let val = with_state_mut(|s| s.wrap_node(vm, node));
+    match node_kind(vm, node) {
+        Some(NodeKind::ProcessingInstruction) => {
+            let proto = hidden_proto(vm, "__ks_pi_proto");
+            set_reflector_proto(vm, val, proto);
+        }
+        Some(NodeKind::Element) => {
+            let ns = with_state(|s| s.page.namespace(node));
+            let proto = match ns {
+                Some(n) if n.is_html() || n.is_svg() => None,
+                Some(NamespaceId::MathMl) => {
+                    let mathml = hidden_proto(vm, "__ks_mathml_element_proto");
+                    mathml.or_else(|| with_state(|s| s.protos.element))
+                }
+                _ => with_state(|s| s.protos.element),
+            };
+            set_reflector_proto(vm, val, proto);
+        }
+        _ => {}
     }
     val
 }
@@ -417,6 +445,7 @@ fn set_attr_raw(vm: &mut Vm, node: NodeId, name: &str, value: &str) {
         s.page.set_attribute(node, local, value);
         old
     });
+    bump_dom_epoch();
     ext_notify_attribute(node, name, old);
 }
 
@@ -428,6 +457,7 @@ fn remove_attr_raw(vm: &mut Vm, node: NodeId, name: &str) {
         (removed, old)
     });
     if removed.0 {
+        bump_dom_epoch();
         ext_notify_attribute(node, name, removed.1);
     }
 }
@@ -490,14 +520,21 @@ fn global_proto(
     host: &mut dyn HostHooks<Vm>,
     name: &str,
 ) -> Option<ObjectId> {
-    let atom = vm.intern(name);
-    let ctor = vm.global_binding(atom)?.value;
+    let global = vm.global_object?;
+    let ctor = get_prop(vm, host, Value::from_object(global), name).ok()?;
     if !ctor.is_object() {
         return None;
     }
     get_prop(vm, host, ctor, "prototype")
         .ok()
         .and_then(|v| v.as_object())
+}
+
+fn global_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, name: &str) -> Value {
+    let Some(global) = vm.global_object else {
+        return Value::UNDEFINED;
+    };
+    get_prop(vm, host, Value::from_object(global), name).unwrap_or(Value::UNDEFINED)
 }
 
 fn set_object_proto(
@@ -742,17 +779,24 @@ fn on_subtree_connected(vm: &mut Vm, root: NodeId) {
 }
 
 /// Removes all children of `parent`, notifying observers and returning the removed nodes.
-fn remove_all_children(vm: &mut Vm, parent: NodeId) -> Vec<NodeId> {
+fn remove_all_children(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, parent: NodeId) -> Vec<NodeId> {
     let children = node_children(vm, parent);
     if children.is_empty() {
         return children;
     }
+    let in_main = is_in_main_document(vm, parent);
     with_state_mut(|s| {
         for &child in &children {
             s.page.remove_child(parent, child);
         }
     });
+    bump_dom_epoch();
     ext_notify_child_list(parent, &[], &children, None, None);
+    if in_main {
+        for &child in &children {
+            unregister_named_subtree(vm, host, child);
+        }
+    }
     children
 }
 
@@ -806,27 +850,41 @@ fn dom_insert_before(
     if !ok {
         return Err(JsError::new(ErrorKind::Error, "insertBefore failed"));
     }
+    bump_dom_epoch();
     ext_notify_child_list(parent, &added, &[], prev, next);
     for &node in &added {
         on_subtree_connected(vm, node);
+        if is_in_main_document(vm, parent) {
+            register_named_subtree(vm, host, node);
+        }
     }
     Ok(added)
 }
 
-fn dom_remove_child(vm: &mut Vm, parent: NodeId, child: NodeId) -> Result<(), JsError> {
+fn dom_remove_child(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    parent: NodeId,
+    child: NodeId,
+) -> Result<(), JsError> {
     if parent_of(vm, child) != Some(parent) {
         return Err(JsError::new(
             ErrorKind::Error,
             "The node to be removed is not a child of this node.",
         ));
     }
+    let in_main = is_in_main_document(vm, parent);
     let prev = prev_sibling_of(vm, child);
     let next = next_sibling_of(vm, child);
     let ok = with_state_mut(|s| s.page.remove_child(parent, child));
     if !ok {
         return Err(JsError::new(ErrorKind::Error, "removeChild failed"));
     }
+    bump_dom_epoch();
     ext_notify_child_list(parent, &[], &[child], prev, next);
+    if in_main {
+        unregister_named_subtree(vm, host, child);
+    }
     Ok(())
 }
 
@@ -896,7 +954,7 @@ fn insert_relative(
                 for &n in &nodes {
                     dom_insert_before(vm, host, parent, n, Some(node))?;
                 }
-                dom_remove_child(vm, parent, node)?;
+                dom_remove_child(vm, host, parent, node)?;
             }
         }
     }
@@ -1566,7 +1624,7 @@ fn node_insert_before(
 
 fn node_remove_child(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
@@ -1575,7 +1633,7 @@ fn node_remove_child(
     let Some(child) = WaveWindState::unwrap_node(vm, child_val) else {
         return Err(type_error("Failed to execute 'removeChild': parameter 1 is not of type 'Node'."));
     };
-    dom_remove_child(vm, parent, child)?;
+    dom_remove_child(vm, host, parent, child)?;
     Ok(child_val)
 }
 
@@ -1598,7 +1656,7 @@ fn node_replace_child(
         return Err(JsError::new(ErrorKind::Error, "The node to be replaced is not a child of this node."));
     }
     dom_insert_before(vm, host, parent, new_child, Some(old_child))?;
-    dom_remove_child(vm, parent, old_child)?;
+    dom_remove_child(vm, host, parent, old_child)?;
     Ok(old_val)
 }
 
@@ -2122,10 +2180,10 @@ fn char_data_split_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, 
     Ok(new_val)
 }
 
-fn char_data_remove(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+fn char_data_remove(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     if let Some(parent) = parent_of(vm, node) {
-        dom_remove_child(vm, parent, node)?;
+        dom_remove_child(vm, host, parent, node)?;
     }
     Ok(Value::UNDEFINED)
 }
@@ -2232,6 +2290,7 @@ fn comment_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &
 // ---------------------------------------------------------------------------
 
 fn list_item(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    collection_refresh_if_stale(vm, host, this)?;
     let index = arg_i32(vm, host, args, 0);
     if index < 0 {
         return Ok(Value::NULL);
@@ -2245,6 +2304,7 @@ fn list_item(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
 }
 
 fn list_named_item(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    collection_refresh_if_stale(vm, host, this)?;
     let name = arg_str(vm, host, args, 0);
     if name.is_empty() {
         return Ok(Value::NULL);
@@ -2267,6 +2327,882 @@ fn list_named_item(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args:
         }
     }
     Ok(Value::NULL)
+}
+
+const NAMED_SEP: char = '\u{1f}';
+const COLLECTION_PROTO_INDEX_COUNT: u16 = 64;
+
+thread_local! {
+    static DOM_MUTATION_EPOCH: Cell<u64> = const { Cell::new(1) };
+}
+
+#[inline]
+fn bump_dom_epoch() {
+    DOM_MUTATION_EPOCH.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+#[inline]
+fn current_dom_epoch() -> u64 {
+    DOM_MUTATION_EPOCH.with(|c| c.get())
+}
+
+fn split_names(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split(NAMED_SEP).map(|s| s.to_owned()).collect()
+    }
+}
+
+fn symbol_key_value(vm: &mut Vm, key: &str) -> Value {
+    let sym = wind::builtins::symbol::symbol_for_key(vm, key);
+    Value::from_symbol(sym)
+}
+
+fn get_symbol_prop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: Value, key: &str) -> Value {
+    let sym = wind::builtins::symbol::symbol_for_key(vm, key);
+    let atom = Atom::from_symbol(sym);
+    wind::vm::get_property(vm, host, obj, atom).unwrap_or(Value::UNDEFINED)
+}
+
+fn set_symbol_prop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: Value, key: &str, value: Value) {
+    let key_val = symbol_key_value(vm, key);
+    let desc = PropDesc::data(value, true, false, true);
+    let _ = wind::vm::define_own_property(vm, host, obj, key_val, &desc);
+}
+
+fn named_list_array(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, owner: Value, key: &str) -> Value {
+    if let Some(v) = get_internal(vm, host, owner, key)
+        && v.is_object()
+    {
+        return v;
+    }
+    let arr = make_js_array(vm, host, &[], None);
+    set_internal(vm, host, owner, key, arr);
+    arr
+}
+
+fn js_array_len(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, arr: Value) -> u32 {
+    get_prop(vm, host, arr, "length")
+        .ok()
+        .map(|v| f64_to_u32(f64_of(vm, host, v)))
+        .unwrap_or(0)
+}
+
+fn named_index_lookup(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    owner: Value,
+    prefix: &str,
+    name: &str,
+) -> Option<u16> {
+    let key = format!("{prefix}{name}");
+    let v = get_internal(vm, host, owner, &key)?;
+    let idx = v.as_i32()?;
+    if (0..=i32::from(u16::MAX)).contains(&idx) {
+        Some(idx as u16)
+    } else {
+        None
+    }
+}
+
+fn named_index_assign(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    owner: Value,
+    list_key: &str,
+    prefix: &str,
+    name: &str,
+) -> Option<u16> {
+    if let Some(idx) = named_index_lookup(vm, host, owner, prefix, name) {
+        return Some(idx);
+    }
+    let arr = named_list_array(vm, host, owner, list_key);
+    let len = js_array_len(vm, host, arr);
+    if len > u32::from(u16::MAX) {
+        return None;
+    }
+    let val = str_value(vm, name);
+    let _ = wind::vm::set_element(vm, host, arr, Value::from_i32(len as i32), val, false);
+    let idx = len as u16;
+    let key = format!("{prefix}{name}");
+    set_internal(vm, host, owner, &key, Value::from_i32(i32::from(idx)));
+    Some(idx)
+}
+
+fn named_list_names(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, owner: Value, list_key: &str) -> Vec<String> {
+    let arr = named_list_array(vm, host, owner, list_key);
+    let len = js_array_len(vm, host, arr);
+    let mut out = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        let Ok(v) = wind::vm::get_element(vm, host, arr, Value::from_i32(i as i32)) else {
+            continue;
+        };
+        if v.is_string() {
+            out.push(with_js_str(vm, v, |s| s.to_owned()));
+        }
+    }
+    out
+}
+
+fn named_list_name_at(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    owner: Value,
+    list_key: &str,
+    magic: u16,
+) -> Option<String> {
+    let arr = get_internal(vm, host, owner, list_key)?;
+    if !arr.is_object() {
+        return None;
+    }
+    let v = wind::vm::get_element(vm, host, arr, Value::from_i32(i32::from(magic))).ok()?;
+    if !v.is_string() {
+        return None;
+    }
+    Some(with_js_str(vm, v, |s| s.to_owned()))
+}
+
+fn collection_length_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    collection_refresh_if_stale(vm, host, this)?;
+    let v = get_symbol_prop(vm, host, this, "__ks_col_len");
+    if v.is_undefined() || v.is_null() {
+        Ok(Value::from_i32(0))
+    } else {
+        Ok(v)
+    }
+}
+
+fn make_collection_object(vm: &mut Vm, collection: bool) -> Value {
+    let proto = with_state(|s| {
+        if collection {
+            s.protos.html_collection
+        } else {
+            s.protos.node_list
+        }
+    });
+    let mut header = wind::heap::ObjHeader::new(wind::heap::ObjectKind::Ordinary);
+    header.proto = proto.or(vm.intrinsics.object_proto);
+    let id = vm.heap.alloc_object(wind::heap::SlabClass::Class0, header);
+    Value::from_object(id)
+}
+
+fn is_array_index_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_digit())
+        && name
+            .parse::<u32>()
+            .is_ok_and(|n| n.to_string().as_str() == name)
+}
+
+fn collection_getter_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    cache_key: &str,
+    idx: u16,
+    func: MagicNativeFnPtr,
+) -> Value {
+    let atom = vm.intern(cache_key);
+    let existing = vm
+        .global_binding(atom)
+        .map(|b| b.value)
+        .filter(|v| v.is_object());
+    let arr = match existing {
+        Some(v) => v,
+        None => {
+            let v = make_js_array(vm, host, &[], None);
+            vm.declare_global(atom, v, true);
+            v
+        }
+    };
+    if let Ok(v) = wind::vm::get_element(vm, host, arr, Value::from_i32(i32::from(idx)))
+        && !v.is_undefined()
+    {
+        return v;
+    }
+    let name_atom = vm.intern(&idx.to_string());
+    let getter = vm.register_magic_native(name_atom, func, idx);
+    let _ = wind::vm::set_element(vm, host, arr, Value::from_i32(i32::from(idx)), getter, false);
+    getter
+}
+
+fn define_collection_index_accessor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: Value,
+    idx: u16,
+    enumerable: bool,
+) {
+    let getter = collection_getter_value(vm, host, "__ks_col_idx_getters", idx, collection_index_get);
+    let key = Value::from_i32(i32::from(idx));
+    let desc = PropDesc {
+        value: None,
+        writable: None,
+        get: Some(getter),
+        set: None,
+        enumerable: Some(enumerable),
+        configurable: Some(true),
+    };
+    let _ = wind::vm::define_own_property(vm, host, obj, key, &desc);
+}
+
+fn collection_index_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    collection_refresh_if_stale(vm, host, this)?;
+    if let Some(items) = get_internal(vm, host, this, "__ks_col_items")
+        && items.is_object()
+    {
+        return wind::vm::get_element(vm, host, items, Value::from_i32(i32::from(magic)));
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn collection_named_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    collection_refresh_if_stale(vm, host, this)?;
+    let Some(name) = named_list_name_at(vm, host, this, "__ks_col_named_list", magic) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let Some(items) = get_internal(vm, host, this, "__ks_col_items") else {
+        return Ok(Value::UNDEFINED);
+    };
+    if !items.is_object() {
+        return Ok(Value::UNDEFINED);
+    }
+    let len = js_array_len(vm, host, items);
+    for i in 0..len {
+        let item = wind::vm::get_element(vm, host, items, Value::from_i32(i as i32))?;
+        let Some(node) = WaveWindState::unwrap_node(vm, item) else {
+            continue;
+        };
+        if attr_string(vm, node, "id").as_deref() == Some(name.as_str()) {
+            return Ok(item);
+        }
+        if attr_string(vm, node, "name").as_deref() == Some(name.as_str()) {
+            return Ok(item);
+        }
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn refresh_collection(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: Value,
+    nodes: &[NodeId],
+    named: bool,
+) -> Result<(), JsError> {
+    if obj.as_object().is_none() {
+        return Ok(());
+    }
+    let old_len = get_symbol_prop(vm, host, obj, "__ks_col_len")
+        .as_i32()
+        .unwrap_or(0)
+        .max(0) as usize;
+    let len = nodes.len();
+    let items: Vec<Value> = nodes.iter().map(|&n| wrap_node(vm, n)).collect();
+    let items_arr = make_js_array(vm, host, &items, None);
+    set_internal(vm, host, obj, "__ks_col_items", items_arr);
+    let accessor_len = len.min(usize::from(COLLECTION_PROTO_INDEX_COUNT));
+    for i in 0..accessor_len {
+        define_collection_index_accessor(vm, host, obj, i as u16, true);
+    }
+    for i in accessor_len..len {
+        let key = Value::from_i32(i as i32);
+        let desc = PropDesc::data(items[i], false, true, true);
+        let _ = wind::vm::define_own_property(vm, host, obj, key, &desc)?;
+    }
+    let max_old = old_len.max(len);
+    for i in len..max_old {
+        let key = Value::from_i32(i as i32);
+        let _ = wind::vm::delete_element(vm, host, obj, key);
+    }
+    let len_val = Value::from_i32(len as i32);
+    set_symbol_prop(vm, host, obj, "__ks_col_len", len_val);
+
+    let old_names_val = get_symbol_prop(vm, host, obj, "__ks_col_names");
+    let old_names_str = if old_names_val.is_string() {
+        with_js_str(vm, old_names_val, |s| s.to_owned())
+    } else {
+        String::new()
+    };
+    let old_names = split_names(&old_names_str);
+    let mut new_names: Vec<String> = Vec::new();
+    if named {
+        for &node in nodes {
+            let mut candidates: Vec<String> = Vec::new();
+            if let Some(id) = attr_string(vm, node, "id")
+                && !id.is_empty()
+            {
+                candidates.push(id);
+            }
+            if let Some(name) = attr_string(vm, node, "name")
+                && !name.is_empty()
+            {
+                candidates.push(name);
+            }
+            for name in candidates {
+                if is_array_index_name(&name) || new_names.contains(&name) {
+                    continue;
+                }
+                new_names.push(name);
+            }
+        }
+    }
+    for name in &old_names {
+        if !new_names.contains(name) {
+            let atom = vm.intern(name);
+            let _ = wind::vm::delete_property(vm, host, obj, atom);
+        }
+    }
+    for name in &new_names {
+        let atom = vm.intern(name);
+        if wind::vm::has_property(vm, host, obj, atom).unwrap_or(false) {
+            continue;
+        }
+        let Some(idx) = named_index_assign(vm, host, obj, "__ks_col_named_list", "__ks_col_nm_", name) else {
+            continue;
+        };
+        let getter = collection_getter_value(vm, host, "__ks_col_name_getters", idx, collection_named_get);
+        let key = intern_js_str(vm, name);
+        let desc = PropDesc {
+            value: None,
+            writable: None,
+            get: Some(getter),
+            set: None,
+            enumerable: Some(false),
+            configurable: Some(true),
+        };
+        let _ = wind::vm::define_own_property(vm, host, obj, key, &desc);
+    }
+    let names_str = new_names.join(&NAMED_SEP.to_string());
+    let names_val = str_value(vm, &names_str);
+    set_symbol_prop(vm, host, obj, "__ks_col_names", names_val);
+    Ok(())
+}
+
+fn collection_nodes(vm: &Vm, root: NodeId, kind: &str) -> Vec<NodeId> {
+    if let Some(name) = kind.strip_prefix("byname:") {
+        return html_elements_with_name(vm, root, name);
+    }
+    match kind {
+        "forms" => html_elements_by_tag(vm, root, &["form"]),
+        "embeds" => html_elements_by_tag(vm, root, &["embed"]),
+        "images" => html_elements_by_tag(vm, root, &["img"]),
+        "scripts" => html_elements_by_tag(vm, root, &["script"]),
+        "links" => html_elements_by_tag(vm, root, &["a", "area"])
+            .into_iter()
+            .filter(|&n| attr_exists(vm, n, "href"))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn collection_refresh_if_stale(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<(), JsError> {
+    let Some(kind_val) = get_internal(vm, host, this, "__ks_col_kind") else {
+        return Ok(());
+    };
+    if !kind_val.is_string() {
+        return Ok(());
+    }
+    let stored = get_internal(vm, host, this, "__ks_col_epoch")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(-1.0);
+    let current = current_dom_epoch() as f64;
+    if stored == current {
+        return Ok(());
+    }
+    let kind = with_js_str(vm, kind_val, |s| s.to_owned());
+    let root_raw = get_internal(vm, host, this, "__ks_col_root")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as u32;
+    let root = NodeId::from_raw(root_raw)
+        .unwrap_or_else(|| with_state(|s| s.page.document_root()));
+    let named = get_internal(vm, host, this, "__ks_col_named").is_some_and(|v| bool_of(vm, v));
+    let nodes = collection_nodes(vm, root, &kind);
+    refresh_collection(vm, host, this, &nodes, named)?;
+    set_internal(vm, host, this, "__ks_col_epoch", Value::from_number(current));
+    Ok(())
+}
+
+fn html_elements_by_tag(vm: &Vm, root: NodeId, tags: &[&str]) -> Vec<NodeId> {
+    let all = with_state(|s| s.page.get_elements_by_tag_name(root, "*"));
+    all.into_iter()
+        .filter(|&node| {
+            if !is_html_element(vm, node) {
+                return false;
+            }
+            let tag = local_name_string(vm, node).unwrap_or_default();
+            tags.contains(&tag.as_str())
+        })
+        .collect()
+}
+
+fn html_elements_with_name(vm: &Vm, root: NodeId, name: &str) -> Vec<NodeId> {
+    let all = with_state(|s| s.page.get_elements_by_tag_name(root, "*"));
+    all.into_iter()
+        .filter(|&node| {
+            is_html_element(vm, node)
+                && attr_string(vm, node, "name").as_deref() == Some(name)
+        })
+        .collect()
+}
+
+fn is_in_main_document(vm: &Vm, node: NodeId) -> bool {
+    with_state(|s| s.page.get_root_node(node) == s.page.document_root())
+}
+
+fn named_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    nodes: &[NodeId],
+    iframe_content_window_only: bool,
+    via_name: bool,
+) -> Value {
+    if nodes.len() == 1 {
+        let node = nodes[0];
+        let is_iframe = is_html_element(vm, node)
+            && local_name_string(vm, node).as_deref() == Some("iframe");
+        if is_iframe && (iframe_content_window_only || via_name) {
+            let val = wrap_node(vm, node);
+            if let Ok(win) = iframe_content_window(vm, host, val, &[]) {
+                return win;
+            }
+        }
+        return wrap_node(vm, node);
+    }
+    let wrapped: Vec<Value> = nodes.iter().map(|&n| wrap_node(vm, n)).collect();
+    let proto = with_state(|s| s.protos.html_collection);
+    let items = wrapped;
+    make_js_array(vm, host, &items, proto)
+}
+
+fn resolve_window_named_nodes(vm: &Vm, name: &str) -> (Vec<NodeId>, bool) {
+    let root = with_state(|s| s.page.document_root());
+    let all = with_state(|s| s.page.get_elements_by_tag_name(root, "*"));
+    let mut nodes = Vec::new();
+    let mut via_name = false;
+    for node in all {
+        let ns = with_state(|s| s.page.namespace(node));
+        let is_html = ns.is_some_and(|n| n.is_html());
+        let is_svg = ns.is_some_and(|n| n.is_svg());
+        if !is_html && !is_svg {
+            continue;
+        }
+        let mut matched = false;
+        if attr_string(vm, node, "id").as_deref() == Some(name) {
+            matched = true;
+        }
+        if is_html {
+            let tag = local_name_string(vm, node).unwrap_or_default();
+            if matches!(tag.as_str(), "embed" | "form" | "img" | "object" | "iframe")
+                && attr_string(vm, node, "name").as_deref() == Some(name)
+            {
+                matched = true;
+                via_name = true;
+            }
+        }
+        if matched {
+            nodes.push(node);
+        }
+    }
+    (nodes, via_name)
+}
+
+fn resolve_doc_named_nodes(vm: &Vm, name: &str) -> Vec<NodeId> {
+    let root = with_state(|s| s.page.document_root());
+    let all = with_state(|s| s.page.get_elements_by_tag_name(root, "*"));
+    let mut nodes = Vec::new();
+    for node in all {
+        if !is_html_element(vm, node) {
+            continue;
+        }
+        let tag = local_name_string(vm, node).unwrap_or_default();
+        let name_attr = attr_string(vm, node, "name").filter(|s| !s.is_empty());
+        let id_attr = attr_string(vm, node, "id").filter(|s| !s.is_empty());
+        let mut matched = false;
+        if let Some(n) = &name_attr
+            && n == name
+            && matches!(tag.as_str(), "embed" | "form" | "img" | "object" | "iframe")
+        {
+            matched = true;
+        }
+        if let Some(i) = &id_attr
+            && i == name
+            && (tag == "object" || (tag == "img" && name_attr.is_some()))
+        {
+            matched = true;
+        }
+        if matched {
+            nodes.push(node);
+        }
+    }
+    nodes
+}
+
+fn install_named_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    name: &str,
+    getter_fn: MagicNativeFnPtr,
+    setter_fn: MagicNativeFnPtr,
+    idx: u16,
+) {
+    let atom = vm.intern(name);
+    let getter = vm.register_magic_native(atom, getter_fn, idx);
+    let setter = vm.register_magic_native(atom, setter_fn, idx);
+    let key = intern_js_str(vm, name);
+    let desc = PropDesc {
+        value: None,
+        writable: None,
+        get: Some(getter),
+        set: Some(setter),
+        enumerable: Some(true),
+        configurable: Some(true),
+    };
+    let _ = wind::vm::define_own_property(vm, host, target, key, &desc);
+}
+
+fn ensure_named_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    doc_val: Value,
+    name: &str,
+    window: bool,
+) {
+    if name.is_empty() {
+        return;
+    }
+    let list_key: &str;
+    let prefix: &str;
+    let target: Value;
+    let getter_fn: MagicNativeFnPtr;
+    let setter_fn: MagicNativeFnPtr;
+    if window {
+        let Some(global) = vm.global_object else {
+            return;
+        };
+        list_key = "__ks_win_named_list";
+        prefix = "__ks_win_nm_";
+        target = Value::from_object(global);
+        getter_fn = named_window_prop_getter;
+        setter_fn = named_window_prop_setter;
+    } else {
+        list_key = "__ks_doc_named_list";
+        prefix = "__ks_doc_nm_";
+        target = doc_val;
+        getter_fn = named_doc_prop_getter;
+        setter_fn = named_doc_prop_setter;
+    }
+    let atom = vm.intern(name);
+    if let Some(idx) = named_index_lookup(vm, host, doc_val, prefix, name) {
+        if wind::vm::has_property(vm, host, target, atom).unwrap_or(false) {
+            return;
+        }
+        install_named_getter(vm, host, target, name, getter_fn, setter_fn, idx);
+        return;
+    }
+    if window && vm.global_binding(atom).is_some() {
+        return;
+    }
+    if wind::vm::has_property(vm, host, target, atom).unwrap_or(false) {
+        return;
+    }
+    let Some(idx) = named_index_assign(vm, host, doc_val, list_key, prefix, name) else {
+        return;
+    };
+    install_named_getter(vm, host, target, name, getter_fn, setter_fn, idx);
+}
+
+fn remove_named_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    doc_val: Value,
+    name: &str,
+    window: bool,
+) {
+    let prefix = if window {
+        "__ks_win_nm_"
+    } else {
+        "__ks_doc_nm_"
+    };
+    if named_index_lookup(vm, host, doc_val, prefix, name).is_none() {
+        return;
+    }
+    let target = if window {
+        let Some(global) = vm.global_object else {
+            return;
+        };
+        Value::from_object(global)
+    } else {
+        doc_val
+    };
+    let atom = vm.intern(name);
+    let _ = wind::vm::delete_property(vm, host, target, atom);
+    if window {
+        vm.remove_binding(atom);
+    }
+}
+
+fn named_window_prop_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let doc_val = wrap_node(vm, with_state(|s| s.page.document_root()));
+    let Some(name) = named_list_name_at(vm, host, doc_val, "__ks_win_named_list", magic) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let (nodes, via_name) = resolve_window_named_nodes(vm, &name);
+    if nodes.is_empty() {
+        return Ok(Value::UNDEFINED);
+    }
+    Ok(named_value(vm, host, &nodes, false, via_name))
+}
+
+fn named_window_prop_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let val = arg(args, 0);
+    let doc_val = wrap_node(vm, with_state(|s| s.page.document_root()));
+    if let Some(name) = named_list_name_at(vm, host, doc_val, "__ks_win_named_list", magic)
+        && let Some(global) = vm.global_object
+    {
+        let key = intern_js_str(vm, &name);
+        let desc = PropDesc::data(val, true, true, true);
+        let _ = wind::vm::define_own_property(vm, host, Value::from_object(global), key, &desc);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn named_doc_prop_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let doc_val = wrap_node(vm, with_state(|s| s.page.document_root()));
+    let Some(name) = named_list_name_at(vm, host, doc_val, "__ks_doc_named_list", magic) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let nodes = resolve_doc_named_nodes(vm, &name);
+    if nodes.is_empty() {
+        return Ok(Value::UNDEFINED);
+    }
+    Ok(named_value(vm, host, &nodes, true, true))
+}
+
+fn named_doc_prop_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let val = arg(args, 0);
+    let doc_val = wrap_node(vm, with_state(|s| s.page.document_root()));
+    if let Some(name) = named_list_name_at(vm, host, doc_val, "__ks_doc_named_list", magic) {
+        let key = intern_js_str(vm, &name);
+        let target = if this.is_object() { this } else { doc_val };
+        let desc = PropDesc::data(val, true, true, true);
+        let _ = wind::vm::define_own_property(vm, host, target, key, &desc);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn register_named_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    doc_val: Value,
+    node: NodeId,
+) {
+    let id = attr_string(vm, node, "id").filter(|s| !s.is_empty());
+    let name_attr = attr_string(vm, node, "name").filter(|s| !s.is_empty());
+    if id.is_none() && name_attr.is_none() {
+        return;
+    }
+    let ns = with_state(|s| s.page.namespace(node));
+    let is_html = ns.is_some_and(|n| n.is_html());
+    let is_svg = ns.is_some_and(|n| n.is_svg());
+    if !is_html && !is_svg {
+        return;
+    }
+    let tag = local_name_string(vm, node).unwrap_or_default();
+    if let Some(id) = id {
+        ensure_named_getter(vm, host, doc_val, &id, true);
+        if is_html && (tag == "object" || (tag == "img" && name_attr.is_some())) {
+            ensure_named_getter(vm, host, doc_val, &id, false);
+        }
+    }
+    if is_html
+        && let Some(name) = name_attr
+        && matches!(tag.as_str(), "embed" | "form" | "img" | "object" | "iframe")
+    {
+        ensure_named_getter(vm, host, doc_val, &name, true);
+        ensure_named_getter(vm, host, doc_val, &name, false);
+    }
+}
+
+fn register_named_subtree(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, root: NodeId) {
+    if !is_in_main_document(vm, root) {
+        return;
+    }
+    let main_root = with_state(|s| s.page.document_root());
+    let doc_val = wrap_node(vm, main_root);
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        register_named_node(vm, host, doc_val, node);
+        let mut child = first_child_of(vm, node);
+        while let Some(c) = child {
+            stack.push(c);
+            child = next_sibling_of(vm, c);
+        }
+    }
+}
+
+fn collect_subtree_names(vm: &Vm, root: NodeId) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let Some(id) = attr_string(vm, node, "id").filter(|s| !s.is_empty())
+            && !names.contains(&id)
+        {
+            names.push(id);
+        }
+        if let Some(name) = attr_string(vm, node, "name").filter(|s| !s.is_empty())
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+        let mut child = first_child_of(vm, node);
+        while let Some(c) = child {
+            stack.push(c);
+            child = next_sibling_of(vm, c);
+        }
+    }
+    names
+}
+
+fn unregister_named_subtree(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, root: NodeId) {
+    let names = collect_subtree_names(vm, root);
+    if names.is_empty() {
+        return;
+    }
+    let main_root = with_state(|s| s.page.document_root());
+    let doc_val = wrap_node(vm, main_root);
+    for name in names {
+        if resolve_window_named_nodes(vm, &name).0.is_empty() {
+            remove_named_getter(vm, host, doc_val, &name, true);
+        }
+        if resolve_doc_named_nodes(vm, &name).is_empty() {
+            remove_named_getter(vm, host, doc_val, &name, false);
+        }
+    }
+}
+
+fn sync_named_after_attr(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) {
+    if !is_in_main_document(vm, node) {
+        return;
+    }
+    let main_root = with_state(|s| s.page.document_root());
+    let doc_val = wrap_node(vm, main_root);
+    register_named_node(vm, host, doc_val, node);
+}
+
+/// Syncs Document/Window named properties and live collections from the current DOM.
+/// Call after parsing a page (before running its scripts) to expose ids/names from the first line.
+pub fn sync_named_properties(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let main_root = with_state(|s| s.page.document_root());
+    let doc_val = wrap_node(vm, main_root);
+    let dom_exc = global_value(vm, host, "DOMException");
+    ensure_ctor_name(vm, host, dom_exc, "DOMException");
+    let mut win_names: Vec<String> = Vec::new();
+    let mut win_seen: rustc_hash::FxHashSet<String> = Default::default();
+    let mut doc_names: Vec<String> = Vec::new();
+    let mut doc_seen: rustc_hash::FxHashSet<String> = Default::default();
+    let all = with_state(|s| s.page.get_elements_by_tag_name(main_root, "*"));
+    for node in all {
+        let ns = with_state(|s| s.page.namespace(node));
+        let is_html = ns.is_some_and(|n| n.is_html());
+        let is_svg = ns.is_some_and(|n| n.is_svg());
+        if !is_html && !is_svg {
+            continue;
+        }
+        let tag = local_name_string(vm, node).unwrap_or_default();
+        let id = attr_string(vm, node, "id").filter(|s| !s.is_empty());
+        let name_attr = attr_string(vm, node, "name").filter(|s| !s.is_empty());
+        if let Some(id) = id {
+            if win_seen.insert(id.clone()) {
+                win_names.push(id.clone());
+            }
+            if is_html
+                && (tag == "object" || (tag == "img" && name_attr.is_some()))
+                && doc_seen.insert(id.clone())
+            {
+                doc_names.push(id);
+            }
+        }
+        if is_html
+            && let Some(name) = name_attr
+            && matches!(tag.as_str(), "embed" | "form" | "img" | "object" | "iframe")
+        {
+            if win_seen.insert(name.clone()) {
+                win_names.push(name.clone());
+            }
+            if doc_seen.insert(name.clone()) {
+                doc_names.push(name);
+            }
+        }
+    }
+    let old_doc = named_list_names(vm, host, doc_val, "__ks_doc_named_list");
+    for name in old_doc {
+        if !doc_seen.contains(&name) {
+            remove_named_getter(vm, host, doc_val, &name, false);
+        }
+    }
+    for name in &doc_names {
+        ensure_named_getter(vm, host, doc_val, name, false);
+    }
+    let old_win = named_list_names(vm, host, doc_val, "__ks_win_named_list");
+    for name in old_win {
+        if !win_seen.contains(&name) {
+            remove_named_getter(vm, host, doc_val, &name, true);
+        }
+    }
+    for name in &win_names {
+        ensure_named_getter(vm, host, doc_val, name, true);
+    }
+    bump_dom_epoch();
+    set_internal(vm, host, doc_val, "__ks_named_synced", Value::TRUE);
+    let dirty_atom = vm.intern("__ks_named_dirty");
+    let _ = wind::vm::delete_property(vm, host, doc_val, dirty_atom);
 }
 
 fn dom_rect_get(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, name: &str) -> f64 {
@@ -2504,10 +3440,19 @@ fn element_inner_html_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value
     let old_children = node_children(vm, node);
     let ok = with_state_mut(|s| s.page.set_inner_html(node, &html));
     if ok {
+        bump_dom_epoch();
         let new_children = node_children(vm, node);
         ext_notify_child_list(node, &new_children, &old_children, None, None);
-        for child in new_children {
+        for &child in &new_children {
             on_subtree_connected(vm, child);
+            if is_in_main_document(vm, node) {
+                register_named_subtree(vm, host, child);
+            }
+        }
+        if is_in_main_document(vm, node) {
+            for &child in &old_children {
+                unregister_named_subtree(vm, host, child);
+            }
         }
     }
     Ok(Value::UNDEFINED)
@@ -2573,6 +3518,9 @@ macro_rules! attr_string_setter {
             let node = this_node(vm, this)?;
             let value = str_of(vm, host, arg(args, 0));
             set_attr_raw(vm, node, $attr, &value);
+            if $attr == "id" || $attr == "name" {
+                sync_named_after_attr(vm, host, node);
+            }
             Ok(Value::UNDEFINED)
         }
     };
@@ -2765,11 +3713,15 @@ fn element_set_attribute(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value,
         s.page.set_attribute(node, local, &text);
         old
     });
+    bump_dom_epoch();
     ext_notify_attribute(node, &attr_name, old);
+    if attr_name.eq_ignore_ascii_case("id") || attr_name.eq_ignore_ascii_case("name") {
+        sync_named_after_attr(vm, host, node);
+    }
     Ok(Value::UNDEFINED)
 }
 
-fn element_remove_attribute(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
+fn element_remove_attribute(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let local = resolve_local_name(vm, node, arg(args, 0));
     let attr_name = local.to_string();
@@ -2779,7 +3731,11 @@ fn element_remove_attribute(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Va
         (removed, old)
     });
     if removed {
+        bump_dom_epoch();
         ext_notify_attribute(node, &attr_name, old);
+        if attr_name.eq_ignore_ascii_case("id") || attr_name.eq_ignore_ascii_case("name") {
+            sync_named_after_attr(vm, host, node);
+        }
     }
     Ok(Value::UNDEFINED)
 }
@@ -2816,6 +3772,10 @@ fn element_toggle_attribute(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Val
                 old
             });
             ext_notify_attribute(node, &attr_name, old);
+        }
+        bump_dom_epoch();
+        if attr_name.eq_ignore_ascii_case("id") || attr_name.eq_ignore_ascii_case("name") {
+            sync_named_after_attr(vm, host, node);
         }
     }
     Ok(if target { Value::TRUE } else { Value::FALSE })
@@ -3008,7 +3968,11 @@ fn element_set_attribute_ns(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Val
         s.page.set_attribute_ns(node, ns_id, local, prefix, &value);
         old
     });
+    bump_dom_epoch();
     ext_notify_attribute(node, &attr_name, old);
+    if local_part.eq_ignore_ascii_case("id") || local_part.eq_ignore_ascii_case("name") {
+        sync_named_after_attr(vm, host, node);
+    }
     Ok(Value::UNDEFINED)
 }
 
@@ -3041,7 +4005,11 @@ fn element_remove_attribute_ns(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: 
         (removed, old)
     });
     if removed {
+        bump_dom_epoch();
         ext_notify_attribute(node, &attr_name, old);
+        if attr_name.eq_ignore_ascii_case("id") || attr_name.eq_ignore_ascii_case("name") {
+            sync_named_after_attr(vm, host, node);
+        }
     }
     Ok(Value::UNDEFINED)
 }
@@ -3141,7 +4109,7 @@ fn element_replace_with(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, 
 
 fn element_replace_children(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    remove_all_children(vm, node);
+    remove_all_children(vm, host, node);
     let nodes = args_to_nodes(vm, host, args)?;
     for child in nodes {
         dom_insert_before(vm, host, node, child, None)?;
@@ -3149,10 +4117,10 @@ fn element_replace_children(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Val
     Ok(Value::UNDEFINED)
 }
 
-fn element_remove(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+fn element_remove(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     if let Some(parent) = parent_of(vm, node) {
-        dom_remove_child(vm, parent, node)?;
+        dom_remove_child(vm, host, parent, node)?;
     }
     Ok(Value::UNDEFINED)
 }
@@ -6132,6 +7100,12 @@ attr_string_getter!(image_srcset_get, "srcset");
 attr_string_setter!(image_srcset_set, "srcset");
 attr_string_getter!(image_sizes_get, "sizes");
 attr_string_setter!(image_sizes_set, "sizes");
+attr_string_getter!(image_name_get, "name");
+attr_string_setter!(image_name_set, "name");
+attr_string_getter!(object_name_get, "name");
+attr_string_setter!(object_name_set, "name");
+attr_string_getter!(embed_name_get, "name");
+attr_string_setter!(embed_name_set, "name");
 attr_string_getter!(image_loading_get, "loading");
 attr_string_setter!(image_loading_set, "loading");
 attr_string_getter!(image_decoding_get, "decoding");
@@ -6265,8 +7239,45 @@ attr_string_getter!(iframe_width_get, "width");
 attr_string_setter!(iframe_width_set, "width");
 attr_string_getter!(iframe_height_get, "height");
 attr_string_setter!(iframe_height_set, "height");
-attr_string_getter!(iframe_sandbox_get, "sandbox");
-attr_string_setter!(iframe_sandbox_set, "sandbox");
+fn attr_token_list_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    attr: &'static str,
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let key = format!("__ks_tl_{attr}");
+    if let Some(v) = get_internal(vm, host, this, &key)
+        && v.is_object()
+    {
+        return Ok(v);
+    }
+    let proto = with_state(|s| s.protos.dom_token_list);
+    let h = with_state_mut(|s| s.host_objs.alloc(HostObjData::TokenList { node, attr }));
+    let val = Value::from_object(alloc_host_with_proto(vm, h, proto));
+    set_internal(vm, host, this, &key, val);
+    Ok(val)
+}
+
+fn attr_token_list_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    attr: &'static str,
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = arg_str(vm, host, args, 0);
+    set_attr_raw(vm, node, attr, &value);
+    Ok(Value::UNDEFINED)
+}
+
+fn iframe_sandbox_get(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    attr_token_list_get(vm, host, this, "sandbox")
+}
+fn iframe_sandbox_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    attr_token_list_set(vm, host, this, args, "sandbox")
+}
 fn iframe_content_document(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -6309,7 +7320,7 @@ fn iframe_content_window(
     if let Some(win) = get_internal(vm, host, this, "__ks_iframe_window") {
         return Ok(win);
     }
-    let proto = IFRAME_WINDOW_PROTO.with(|c| c.get());
+    let proto = hidden_proto(vm, "__ks_iframe_window_proto");
     let mut header = wind::heap::ObjHeader::new(wind::heap::ObjectKind::Ordinary);
     header.proto = proto.or(vm.intrinsics.object_proto);
     let id = vm.heap.alloc_object(wind::heap::SlabClass::Class0, header);
@@ -6331,25 +7342,79 @@ fn iframe_window_document_get(
     iframe_content_document(vm, host, host_el, &[])
 }
 
+fn ensure_ctor_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor: Value, name: &str) {
+    if !ctor.is_object() {
+        return;
+    }
+    let current = get_prop(vm, host, ctor, "name").unwrap_or(Value::UNDEFINED);
+    if current.is_string() {
+        let text = with_js_str(vm, current, |s| s.to_owned());
+        if text == name {
+            return;
+        }
+    }
+    let name_val = str_value(vm, name);
+    let key = intern_js_str(vm, "name");
+    let desc = PropDesc::data(name_val, false, false, true);
+    let _ = wind::vm::define_own_property(vm, host, ctor, key, &desc);
+}
+
 fn iframe_window_dom_exception_get(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let atom = vm.intern("DOMException");
-    Ok(vm
-        .global_binding(atom)
-        .map(|binding| binding.value)
-        .unwrap_or(Value::UNDEFINED))
+    let ctor = global_value(vm, host, "DOMException");
+    ensure_ctor_name(vm, host, ctor, "DOMException");
+    Ok(ctor)
 }
+
+macro_rules! iframe_global_getter {
+    ($fn_name:ident, $global:literal) => {
+        fn $fn_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
+            Ok(global_value(vm, host, $global))
+        }
+    };
+}
+
+macro_rules! iframe_global_method {
+    ($fn_name:ident, $global:literal) => {
+        fn $fn_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+            let func = global_value(vm, host, $global);
+            if !wind::vm::is_callable(vm, func) {
+                return Ok(Value::UNDEFINED);
+            }
+            let global_this = vm.global_object.map(Value::from_object).unwrap_or(Value::UNDEFINED);
+            vm.call_value(func, global_this, args, host)
+        }
+    };
+}
+
+iframe_global_getter!(iframe_win_object, "Object");
+iframe_global_getter!(iframe_win_type_error, "TypeError");
+iframe_global_getter!(iframe_win_proxy, "Proxy");
+iframe_global_getter!(iframe_win_event_target, "EventTarget");
+iframe_global_getter!(iframe_win_event, "Event");
+iframe_global_getter!(iframe_win_node, "Node");
+iframe_global_getter!(iframe_win_element, "Element");
+iframe_global_getter!(iframe_win_document_ctor, "Document");
+iframe_global_getter!(iframe_win_node_filter, "NodeFilter");
+iframe_global_getter!(iframe_win_window, "window");
+iframe_global_method!(iframe_win_add_event_listener, "addEventListener");
+iframe_global_method!(iframe_win_remove_event_listener, "removeEventListener");
+iframe_global_method!(iframe_win_dispatch_event, "dispatchEvent");
+iframe_global_method!(iframe_win_post_message, "postMessage");
+iframe_global_method!(iframe_win_report_error, "reportError");
+iframe_global_method!(iframe_win_set_timeout, "setTimeout");
+iframe_global_method!(iframe_win_clear_timeout, "clearTimeout");
 
 fn new_iframe_location_object(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     window: Value,
 ) -> Value {
-    let proto = IFRAME_LOCATION_PROTO.with(|c| c.get());
+    let proto = hidden_proto(vm, "__ks_iframe_location_proto");
     let mut header = wind::heap::ObjHeader::new(wind::heap::ObjectKind::Ordinary);
     header.proto = proto.or(vm.intrinsics.object_proto);
     let id = vm.heap.alloc_object(wind::heap::SlabClass::Class0, header);
@@ -6453,6 +7518,19 @@ fn template_content_get(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value,
         frag
     });
     Ok(wrap_node(vm, content))
+}
+
+fn output_html_for_get(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    attr_token_list_get(vm, host, this, "for")
+}
+fn output_html_for_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    attr_token_list_set(vm, host, this, args, "for")
+}
+fn link_sizes_get(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    attr_token_list_get(vm, host, this, "sizes")
+}
+fn link_sizes_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    attr_token_list_set(vm, host, this, args, "sizes")
 }
 
 fn label_html_for_get(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
@@ -7018,37 +8096,66 @@ fn doc_style_sheets(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, _ar
     Ok(make_js_array(vm, host, &items, None))
 }
 
-fn doc_collection_by_tag(
+fn doc_live_collection(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    tag: &str,
+    this: Value,
+    key: &str,
+    kind: &str,
+    named: bool,
+    collection: bool,
 ) -> Result<Value, JsError> {
-    let root = with_state(|s| s.page.document_root());
-    let found = with_state(|s| s.page.get_elements_by_tag_name(root, tag));
-    Ok(node_list_value(vm, host, found, true))
-}
-
-fn doc_scripts(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    doc_collection_by_tag(vm, host, "script")
-}
-fn doc_images(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    doc_collection_by_tag(vm, host, "img")
-}
-fn doc_links(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    let root = with_state(|s| s.page.document_root());
-    let mut out = Vec::new();
-    for tag in ["a", "area"] {
-        let found = with_state(|s| s.page.get_elements_by_tag_name(root, tag));
-        for node in found {
-            if attr_exists(vm, node, "href") {
-                out.push(node);
+    let root = doc_root_for_this(vm, this);
+    let (obj, created) = match get_internal(vm, host, this, key) {
+        Some(v) if v.is_object() => {
+            let stored_root = get_internal(vm, host, v, "__ks_col_root")
+                .and_then(|r| r.as_f64())
+                .unwrap_or(0.0) as u32;
+            if stored_root != root.raw() {
+                set_internal(vm, host, v, "__ks_col_root", Value::from_number(root.raw() as f64));
+                set_internal(vm, host, v, "__ks_col_epoch", Value::from_number(-1.0));
+                (v, true)
+            } else {
+                (v, false)
             }
         }
+        _ => {
+            let v = make_collection_object(vm, collection);
+            set_internal(vm, host, this, key, v);
+            let kind_val = str_value(vm, kind);
+            set_internal(vm, host, v, "__ks_col_kind", kind_val);
+            set_internal(vm, host, v, "__ks_col_root", Value::from_number(root.raw() as f64));
+            set_internal(
+                vm,
+                host,
+                v,
+                "__ks_col_named",
+                if named { Value::TRUE } else { Value::FALSE },
+            );
+            set_internal(vm, host, v, "__ks_col_epoch", Value::from_number(-1.0));
+            (v, true)
+        }
+    };
+    if created {
+        collection_refresh_if_stale(vm, host, obj)?;
     }
-    Ok(node_list_value(vm, host, out, true))
+    Ok(obj)
 }
-fn doc_forms(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    doc_collection_by_tag(vm, host, "form")
+
+fn doc_scripts(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    doc_live_collection(vm, host, this, "__ks_col_scripts", "scripts", true, true)
+}
+fn doc_images(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    doc_live_collection(vm, host, this, "__ks_col_images", "images", true, true)
+}
+fn doc_links(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    doc_live_collection(vm, host, this, "__ks_col_links", "links", true, true)
+}
+fn doc_forms(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    doc_live_collection(vm, host, this, "__ks_col_forms", "forms", true, true)
+}
+fn doc_embeds(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    doc_live_collection(vm, host, this, "__ks_col_embeds", "embeds", true, true)
 }
 fn doc_character_set(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
     Ok(str_value(vm, "UTF-8"))
@@ -7500,6 +8607,10 @@ fn doc_create_element(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, ar
         }
     });
     let val = wrap_node(vm, node);
+    if is_xml {
+        let proto = with_state(|s| s.protos.element);
+        set_reflector_proto(vm, val, proto);
+    }
     if detached {
         set_internal(vm, host, val, "__ks_owner_document", this);
     }
@@ -7510,8 +8621,24 @@ fn doc_create_element_ns(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value,
     let ns_uri = opt_str(vm, host, args, 0);
     let qualified = arg_str(vm, host, args, 1);
     let detached = get_internal(vm, host, this, "__ks_detached_document").is_some();
+    let custom_ns = match ns_uri.as_deref() {
+        Some(uri)
+            if !uri.is_empty()
+                && uri != "http://www.w3.org/1999/xhtml"
+                && uri != "http://www.w3.org/2000/svg"
+                && uri != "http://www.w3.org/1998/Math/MathML" =>
+        {
+            Some(uri.to_owned())
+        }
+        _ => None,
+    };
     let node = with_state_mut(|s| {
         let node = s.page.create_element_ns(ns_uri.as_deref(), &qualified);
+        if let Some(uri) = &custom_ns {
+            s.page
+                .doc
+                .set_element_custom_namespace(node, markup5ever::Namespace::from(uri.as_str()));
+        }
         if qualified.eq_ignore_ascii_case("template") {
             let frag = s.page.create_document_fragment();
             s.page.doc.set_template_contents(node, Some(frag));
@@ -7519,6 +8646,16 @@ fn doc_create_element_ns(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value,
         node
     });
     let val = wrap_node(vm, node);
+    let proto = match ns_uri.as_deref() {
+        Some("http://www.w3.org/1999/xhtml") => None,
+        Some("http://www.w3.org/2000/svg") => with_state(|s| s.protos.svg_element),
+        Some("http://www.w3.org/1998/Math/MathML") => {
+            let mathml = hidden_proto(vm, "__ks_mathml_element_proto");
+            mathml.or_else(|| with_state(|s| s.protos.element))
+        }
+        _ => with_state(|s| s.protos.element),
+    };
+    set_reflector_proto(vm, val, proto);
     if detached {
         set_internal(vm, host, val, "__ks_owner_document", this);
     }
@@ -7657,15 +8794,9 @@ fn doc_get_elements_by_class_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, thi
 }
 fn doc_get_elements_by_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let name = arg_str(vm, host, args, 0);
-    let root = doc_root_for_this(vm, this);
-    let all = with_state(|s| s.page.get_elements_by_tag_name(root, "*"));
-    let mut out = Vec::new();
-    for node in all {
-        if attr_string(vm, node, "name").as_deref() == Some(name.as_str()) {
-            out.push(node);
-        }
-    }
-    Ok(node_list_value(vm, host, out, false))
+    let key = format!("__ks_byname_{name}");
+    let kind = format!("byname:{name}");
+    doc_live_collection(vm, host, this, &key, &kind, false, false)
 }
 fn doc_has_focus(_vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
     Ok(Value::TRUE)
@@ -7701,7 +8832,7 @@ fn doc_adopt_node(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: 
         ));
     }
     if let Some(parent) = parent_of(vm, node) {
-        dom_remove_child(vm, parent, node)?;
+        dom_remove_child(vm, host, parent, node)?;
     }
     set_owner_document_recursive(vm, host, node, this);
     Ok(value)
@@ -7733,7 +8864,43 @@ fn doc_elements_from_point(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Val
 fn doc_exec_command(_vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
     Ok(Value::FALSE)
 }
-fn doc_write_impl(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], newline: bool) -> Result<Value, JsError> {
+fn current_doc_value(vm: &mut Vm) -> Value {
+    let root = with_state(|s| s.page.document_root());
+    wrap_node(vm, root)
+}
+
+fn doc_is_main(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> bool {
+    if get_internal(vm, host, this, "__ks_detached_document").is_some() {
+        return false;
+    }
+    let main_root = with_state(|s| s.page.document_root());
+    match WaveWindState::unwrap_node(vm, this) {
+        Some(node) => node == main_root || node_kind(vm, node) == Some(NodeKind::Document),
+        None => true,
+    }
+}
+
+fn doc_open(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    if !doc_is_main(vm, host, this) {
+        return Ok(Value::UNDEFINED);
+    }
+    let url = with_state(|s| s.url.to_string());
+    with_state_mut(|s| {
+        s.page.load_html("", &url);
+        s.page.text = wave_text::TextContext::new();
+        s.page.paint = wave_paint::DisplayListBuilder::new();
+        s.ready_state = "loading";
+    });
+    bump_dom_epoch();
+    let doc_val = current_doc_value(vm);
+    let empty_buf = str_value(vm, "");
+    set_internal(vm, host, doc_val, "__ks_open_write", Value::TRUE);
+    set_internal(vm, host, doc_val, "__ks_open_write_buf", empty_buf);
+    set_internal(vm, host, doc_val, "__ks_open_write_flushed", Value::FALSE);
+    Ok(Value::UNDEFINED)
+}
+
+fn doc_write_impl(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value], newline: bool) -> Result<Value, JsError> {
     let mut html = String::new();
     for &value in args {
         html.push_str(&str_of(vm, host, value));
@@ -7742,6 +8909,37 @@ fn doc_write_impl(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], new
         html.push('\n');
     }
     if html.is_empty() {
+        return Ok(Value::UNDEFINED);
+    }
+    let doc_val = current_doc_value(vm);
+    let open_write = get_internal(vm, host, doc_val, "__ks_open_write")
+        .is_some_and(|v| bool_of(vm, v));
+    let lower = html.to_ascii_lowercase();
+    let full_doc = lower.contains("<html") || lower.contains("<!doctype");
+    if doc_is_main(vm, host, this) && (open_write || full_doc) {
+        let prev = if open_write {
+            get_internal(vm, host, doc_val, "__ks_open_write_buf")
+                .filter(|v| v.is_string())
+                .map(|v| with_js_str(vm, v, |s| s.to_owned()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut buf = prev;
+        buf.push_str(&html);
+        let url = with_state(|s| s.url.to_string());
+        with_state_mut(|s| {
+            s.page.load_html(&buf, &url);
+            s.page.text = wave_text::TextContext::new();
+            s.page.paint = wave_paint::DisplayListBuilder::new();
+            s.ready_state = "loading";
+        });
+        bump_dom_epoch();
+        let new_doc_val = current_doc_value(vm);
+        let buf_val = str_value(vm, &buf);
+        set_internal(vm, host, new_doc_val, "__ks_open_write", Value::TRUE);
+        set_internal(vm, host, new_doc_val, "__ks_open_write_buf", buf_val);
+        set_internal(vm, host, new_doc_val, "__ks_open_write_flushed", Value::TRUE);
         return Ok(Value::UNDEFINED);
     }
     let target = with_state(|s| {
@@ -7757,13 +8955,43 @@ fn doc_write_impl(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], new
     }
     Ok(Value::UNDEFINED)
 }
-fn doc_write(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    doc_write_impl(vm, host, args, false)
+fn doc_write(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    doc_write_impl(vm, host, this, args, false)
 }
-fn doc_writeln(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    doc_write_impl(vm, host, args, true)
+fn doc_writeln(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    doc_write_impl(vm, host, this, args, true)
 }
-fn doc_open_close(_vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
+fn doc_close(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    if !doc_is_main(vm, host, this) {
+        return Ok(Value::UNDEFINED);
+    }
+    let doc_val = current_doc_value(vm);
+    let open_write = get_internal(vm, host, doc_val, "__ks_open_write")
+        .is_some_and(|v| bool_of(vm, v));
+    if open_write {
+        let buf = get_internal(vm, host, doc_val, "__ks_open_write_buf")
+            .filter(|v| v.is_string())
+            .map(|v| with_js_str(vm, v, |s| s.to_owned()))
+            .unwrap_or_default();
+        let flushed = get_internal(vm, host, doc_val, "__ks_open_write_flushed")
+            .is_some_and(|v| bool_of(vm, v));
+        if !buf.is_empty() && !flushed {
+            let url = with_state(|s| s.url.to_string());
+            with_state_mut(|s| {
+                s.page.load_html(&buf, &url);
+                s.page.text = wave_text::TextContext::new();
+                s.page.paint = wave_paint::DisplayListBuilder::new();
+            });
+            bump_dom_epoch();
+        }
+        let doc_val = current_doc_value(vm);
+        let empty_buf = str_value(vm, "");
+        set_internal(vm, host, doc_val, "__ks_open_write", Value::FALSE);
+        set_internal(vm, host, doc_val, "__ks_open_write_buf", empty_buf);
+        set_internal(vm, host, doc_val, "__ks_open_write_flushed", Value::FALSE);
+    }
+    with_state_mut(|s| s.ready_state = "complete");
+    sync_named_properties(vm, host);
     Ok(Value::UNDEFINED)
 }
 fn doc_create_range(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
@@ -7866,13 +9094,8 @@ fn doc_create_cdata_section(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Val
 }
 
 fn stamp_cdata(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, val: Value) {
-    if let Some(proto) = CDATA_PROTO.with(|c| c.get())
-        && let Some(obj) = val.as_object()
-    {
-        let mut header = vm.heap.header(obj);
-        header.proto = Some(proto);
-        vm.heap.set_header(obj, &header);
-    }
+    let proto = hidden_proto(vm, "__ks_cdata_proto");
+    set_reflector_proto(vm, val, proto);
     set_internal(vm, host, val, "__ks_cdata", Value::TRUE);
 }
 fn doc_exit_fullscreen(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
@@ -7883,9 +9106,16 @@ fn doc_get_animations(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, _
     Ok(make_js_array(vm, host, &[], None))
 }
 
-fn document_ctor(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
-    let root = with_state(|s| s.page.document_root());
-    Ok(wrap_node(vm, root))
+fn document_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    let doc_node = with_state_mut(|s| s.page.doc.create_node(NodeKind::Document));
+    let doc_val = wrap_node(vm, doc_node);
+    let doc_proto = global_proto(vm, host, "Document");
+    set_reflector_proto(vm, doc_val, doc_proto);
+    set_internal(vm, host, doc_val, "__ks_detached_document", Value::TRUE);
+    set_internal(vm, host, doc_val, "__ks_xml_document", Value::TRUE);
+    let ct = str_value(vm, "application/xml");
+    set_internal(vm, host, doc_val, "__ks_content_type", ct);
+    Ok(doc_val)
 }
 
 // ---------------------------------------------------------------------------
@@ -7966,7 +9196,7 @@ fn fragment_prepend(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args
 }
 fn fragment_replace_children(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    remove_all_children(vm, node);
+    remove_all_children(vm, host, node);
     let nodes = args_to_nodes(vm, host, args)?;
     for child in nodes {
         dom_insert_before(vm, host, node, child, None)?;
@@ -8021,10 +9251,10 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let character_data = child_proto(vm, node);
     let text = child_proto(vm, character_data);
     let cdata_section = child_proto(vm, text);
-    CDATA_PROTO.with(|c| c.set(Some(cdata_section)));
+    declare_hidden_proto(vm, "__ks_cdata_proto", cdata_section);
     let comment = child_proto(vm, character_data);
     let processing_instruction = child_proto(vm, character_data);
-    PI_PROTO.with(|c| c.set(Some(processing_instruction)));
+    declare_hidden_proto(vm, "__ks_pi_proto", processing_instruction);
     let document_type = child_proto(vm, node);
     let document = child_proto(vm, node);
     let html_document = child_proto(vm, document);
@@ -8037,6 +9267,8 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let element = child_proto(vm, node);
     let html_element = child_proto(vm, element);
     let svg_element = child_proto(vm, element);
+    let mathml_element = child_proto(vm, element);
+    declare_hidden_proto(vm, "__ks_mathml_element_proto", mathml_element);
 
     let html_input = child_proto(vm, html_element);
     let html_textarea = child_proto(vm, html_element);
@@ -8048,9 +9280,12 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let html_area = child_proto(vm, html_element);
     let html_base = child_proto(vm, html_element);
     let html_link = child_proto(vm, html_element);
+    let html_output = child_proto(vm, html_element);
     let html_script = child_proto(vm, html_element);
     let html_style = child_proto(vm, html_element);
     let html_image = child_proto(vm, html_element);
+    let html_object = child_proto(vm, html_element);
+    let html_embed = child_proto(vm, html_element);
     let html_iframe = child_proto(vm, html_element);
     let html_template = child_proto(vm, html_element);
     let html_label = child_proto(vm, html_element);
@@ -8136,9 +9371,12 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             ("area", html_area),
             ("base", html_base),
             ("link", html_link),
+            ("output", html_output),
             ("script", html_script),
             ("style", html_style),
             ("img", html_image),
+            ("object", html_object),
+            ("embed", html_embed),
             ("iframe", html_iframe),
             ("template", html_template),
             ("label", html_label),
@@ -8281,9 +9519,24 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     for proto in [node_list, html_collection] {
         install_method(vm, host, proto, "item", list_item);
         install_method(vm, host, proto, "namedItem", list_named_item);
+        install_accessor(vm, host, proto, "length", Some(collection_length_get), None);
+    }
+    for (name, func) in [
+        ("item", list_item as NativeFnPtr),
+        ("namedItem", list_named_item as NativeFnPtr),
+    ] {
+        let atom = vm.intern(name);
+        let f = vm.register_native(atom, func);
+        install_data(vm, host, html_collection, name, f, true, true, true);
     }
     install_ctor(vm, host, "NodeList", node_list, ctor_illegal);
     install_ctor(vm, host, "HTMLCollection", html_collection, ctor_illegal);
+    for proto in [node_list, html_collection] {
+        let proto_val = Value::from_object(proto);
+        for idx in 0..COLLECTION_PROTO_INDEX_COUNT {
+            define_collection_index_accessor(vm, host, proto_val, idx, false);
+        }
+    }
 
     install_accessor(vm, host, dom_rect, "x", Some(dom_rect_x), None);
     install_accessor(vm, host, dom_rect, "y", Some(dom_rect_y), None);
@@ -8396,6 +9649,8 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, html_element, "click", html_click);
     install_event_handler_props(vm, host, html_element);
 
+    install_ctor(vm, host, "MathMLElement", mathml_element, ctor_illegal);
+    install_accessor(vm, host, mathml_element, "relList", Some(html_rel_list_get), None);
     install_ctor(vm, host, "SVGElement", svg_element, ctor_illegal);
     install_accessor(vm, host, svg_element, "style", Some(html_style_get), Some(html_style_set));
     install_accessor(vm, host, svg_element, "dataset", Some(html_dataset_get), None);
@@ -8545,7 +9800,11 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_accessor(vm, host, html_link, "crossOrigin", Some(link_cross_origin_get), Some(link_cross_origin_set));
     install_accessor(vm, host, html_link, "integrity", Some(link_integrity_get), Some(link_integrity_set));
     install_accessor(vm, host, html_link, "disabled", Some(link_disabled_get), Some(link_disabled_set));
+    install_accessor(vm, host, html_link, "sizes", Some(link_sizes_get), Some(link_sizes_set));
     install_accessor(vm, host, html_link, "sheet", Some(link_sheet_get), None);
+
+    install_ctor(vm, host, "HTMLOutputElement", html_output, ctor_illegal);
+    install_accessor(vm, host, html_output, "htmlFor", Some(output_html_for_get), Some(output_html_for_set));
 
     let html_script_ctor = install_ctor(vm, host, "HTMLScriptElement", html_script, ctor_illegal);
     install_method(vm, host, html_script_ctor, "supports", script_supports);
@@ -8566,6 +9825,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_accessor(vm, host, html_style, "sheet", Some(style_sheet_get), None);
 
     install_ctor(vm, host, "HTMLImageElement", html_image, image_ctor);
+    install_accessor(vm, host, html_image, "name", Some(image_name_get), Some(image_name_set));
     install_accessor(vm, host, html_image, "src", Some(image_src_get), Some(image_src_set));
     install_accessor(vm, host, html_image, "alt", Some(image_alt_get), Some(image_alt_set));
     install_accessor(vm, host, html_image, "srcset", Some(image_srcset_get), Some(image_srcset_set));
@@ -8581,6 +9841,11 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, html_image, "decode", image_decode);
     install_ctor_shared(vm, host, "Image", html_image, image_ctor);
 
+    install_ctor(vm, host, "HTMLObjectElement", html_object, ctor_illegal);
+    install_accessor(vm, host, html_object, "name", Some(object_name_get), Some(object_name_set));
+    install_ctor(vm, host, "HTMLEmbedElement", html_embed, ctor_illegal);
+    install_accessor(vm, host, html_embed, "name", Some(embed_name_get), Some(embed_name_set));
+
     install_ctor(vm, host, "HTMLIFrameElement", html_iframe, ctor_illegal);
     install_accessor(vm, host, html_iframe, "src", Some(iframe_src_get), Some(iframe_src_set));
     install_accessor(vm, host, html_iframe, "name", Some(iframe_name_get), Some(iframe_name_set));
@@ -8594,8 +9859,8 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     // Lightweight per-iframe window and location objects (for contentWindow).
     let iframe_window_proto = make_proto(vm, None);
     let iframe_location_proto = make_proto(vm, None);
-    IFRAME_WINDOW_PROTO.with(|c| c.set(Some(iframe_window_proto)));
-    IFRAME_LOCATION_PROTO.with(|c| c.set(Some(iframe_location_proto)));
+    declare_hidden_proto(vm, "__ks_iframe_window_proto", iframe_window_proto);
+    declare_hidden_proto(vm, "__ks_iframe_location_proto", iframe_location_proto);
     install_accessor(vm, host, iframe_location_proto, "href", Some(iframe_location_href_get), Some(iframe_location_href_set));
     install_method(vm, host, iframe_location_proto, "assign", iframe_location_assign);
     install_method(vm, host, iframe_location_proto, "replace", iframe_location_assign);
@@ -8604,6 +9869,29 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_accessor(vm, host, iframe_window_proto, "document", Some(iframe_window_document_get), None);
     install_accessor(vm, host, iframe_window_proto, "DOMException", Some(iframe_window_dom_exception_get), None);
     install_accessor(vm, host, iframe_window_proto, "location", Some(iframe_window_location_get), Some(iframe_window_location_set));
+    for (name, get) in [
+        ("Object", iframe_win_object as NativeFnPtr),
+        ("TypeError", iframe_win_type_error),
+        ("Proxy", iframe_win_proxy),
+        ("EventTarget", iframe_win_event_target),
+        ("Event", iframe_win_event),
+        ("Node", iframe_win_node),
+        ("Element", iframe_win_element),
+        ("Document", iframe_win_document_ctor),
+        ("NodeFilter", iframe_win_node_filter),
+        ("window", iframe_win_window),
+        ("self", iframe_win_window),
+        ("globalThis", iframe_win_window),
+        ("addEventListener", iframe_win_add_event_listener),
+        ("removeEventListener", iframe_win_remove_event_listener),
+        ("dispatchEvent", iframe_win_dispatch_event),
+        ("postMessage", iframe_win_post_message),
+        ("reportError", iframe_win_report_error),
+        ("setTimeout", iframe_win_set_timeout),
+        ("clearTimeout", iframe_win_clear_timeout),
+    ] {
+        install_accessor(vm, host, iframe_window_proto, name, Some(get), None);
+    }
 
     install_ctor(vm, host, "HTMLTemplateElement", html_template, ctor_illegal);
     install_accessor(vm, host, html_template, "content", Some(template_content_get), None);
@@ -8692,6 +9980,8 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_accessor(vm, host, document, "images", Some(doc_images), None);
     install_accessor(vm, host, document, "links", Some(doc_links), None);
     install_accessor(vm, host, document, "forms", Some(doc_forms), None);
+    install_accessor(vm, host, document, "embeds", Some(doc_embeds), None);
+    install_accessor(vm, host, document, "plugins", Some(doc_embeds), None);
     install_accessor(vm, host, document, "characterSet", Some(doc_character_set), None);
     install_accessor(vm, host, document, "charset", Some(doc_character_set), None);
     install_accessor(vm, host, document, "inputEncoding", Some(doc_character_set), None);
@@ -8730,8 +10020,8 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, document, "queryCommandSupported", doc_exec_command);
     install_method(vm, host, document, "write", doc_write);
     install_method(vm, host, document, "writeln", doc_writeln);
-    install_method(vm, host, document, "open", doc_open_close);
-    install_method(vm, host, document, "close", doc_open_close);
+    install_method(vm, host, document, "open", doc_open);
+    install_method(vm, host, document, "close", doc_close);
     install_method(vm, host, document, "createRange", doc_create_range);
     install_method(vm, host, document, "getSelection", doc_get_selection);
     install_method(vm, host, document, "createTreeWalker", doc_create_tree_walker);
@@ -8786,6 +10076,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         (element, "Element"),
         (html_element, "HTMLElement"),
         (svg_element, "SVGElement"),
+        (mathml_element, "MathMLElement"),
         (html_input, "HTMLInputElement"),
         (html_textarea, "HTMLTextAreaElement"),
         (html_select, "HTMLSelectElement"),
@@ -8794,9 +10085,12 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         (html_form, "HTMLFormElement"),
         (html_anchor, "HTMLAnchorElement"),
         (html_link, "HTMLLinkElement"),
+        (html_output, "HTMLOutputElement"),
         (html_script, "HTMLScriptElement"),
         (html_style, "HTMLStyleElement"),
         (html_image, "HTMLImageElement"),
+        (html_object, "HTMLObjectElement"),
+        (html_embed, "HTMLEmbedElement"),
         (html_iframe, "HTMLIFrameElement"),
         (html_template, "HTMLTemplateElement"),
         (html_label, "HTMLLabelElement"),

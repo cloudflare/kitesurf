@@ -28,7 +28,7 @@ use crate::state::{
     with_state_mut,
 };
 use crate::strings::{intern_js_str, with_js_str};
-use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WaveNode};
+use crate::traits::{WaveCharacterData, WaveDocument, WaveElement, WaveGeometry, WaveNode};
 
 // ---------------------------------------------------------------------------
 // Small value / object helpers
@@ -1959,17 +1959,6 @@ fn document_create_event_override(
     Ok(event)
 }
 
-fn document_create_cdata_section_override(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let data = arg_string(vm, host, args, 0)?;
-    let node = with_state_mut(|s| s.page.create_text_node(&data));
-    Ok(wrap_node_value(vm, node))
-}
-
 fn perform_click_on_node(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) {
     if node_has_attr(node, "disabled") {
         return;
@@ -2140,20 +2129,110 @@ fn call_original_method(
     vm.call_value(original, this, args, host)
 }
 
+fn node_old_place(node: NodeId) -> Option<(NodeId, usize)> {
+    with_state(|s| {
+        let parent = s.page.parent_node(node)?;
+        let index = node_child_index(&s.page, parent, node);
+        Some((parent, index))
+    })
+}
+
+fn node_insert_validate(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    parent: NodeId,
+    child: NodeId,
+) -> Result<(), JsError> {
+    let (parent_ty, child_ty, cycle) = with_state(|s| {
+        (
+            s.page.node_type(parent),
+            s.page.node_type(child),
+            child == parent || s.page.contains(child, parent),
+        )
+    });
+    if !matches!(parent_ty, 1 | 9 | 11) || child_ty == 2 || child_ty == 9 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "The node cannot be inserted into this parent.",
+        ));
+    }
+    if child_ty == 10 && parent_ty != 9 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "A doctype can only be a child of a Document.",
+        ));
+    }
+    if cycle {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "Cannot insert an ancestor into a descendant.",
+        ));
+    }
+    Ok(())
+}
+
+fn node_apply_insert_updates(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    parent: Option<NodeId>,
+    child: Option<NodeId>,
+    fragment_children: Option<Vec<NodeId>>,
+) {
+    let Some(parent) = parent else {
+        return;
+    };
+    if let Some(kids) = fragment_children {
+        for kid in kids {
+            if with_state(|s| s.page.parent_node(kid) == Some(parent)) {
+                let index = with_state(|s| node_child_index(&s.page, parent, kid));
+                range_live_insert_node(vm, host, parent, index);
+            }
+        }
+        return;
+    }
+    let Some(child) = child else {
+        return;
+    };
+    if with_state(|s| s.page.parent_node(child) == Some(parent)) {
+        let index = with_state(|s| node_child_index(&s.page, parent, child));
+        range_live_insert_node(vm, host, parent, index);
+    }
+}
+
+fn node_fragment_children(child: Option<NodeId>) -> Option<Vec<NodeId>> {
+    let child = child?;
+    with_state(|s| s.page.is_fragment(child).then(|| s.page.child_nodes(child)))
+}
+
 fn node_remove_child_override(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    if let (Some(parent), Some(child)) = (
-        WaveWindState::unwrap_node(vm, this),
-        WaveWindState::unwrap_node(vm, arg(args, 0)),
-    ) && with_state(|s| s.page.parent_node(child) == Some(parent))
-    {
-        run_node_pre_remove(vm, host, child);
+    let parent = WaveWindState::unwrap_node(vm, this);
+    let child = WaveWindState::unwrap_node(vm, arg(args, 0));
+    let old = match (parent, child) {
+        (Some(p), Some(c)) if with_state(|s| s.page.parent_node(c) == Some(p)) => {
+            let index = with_state(|s| node_child_index(&s.page, p, c));
+            Some((p, index))
+        }
+        _ => None,
+    };
+    if let (Some(c), Some(_)) = (child, old) {
+        node_iterator_pre_remove(vm, host, c);
     }
-    call_original_method(vm, host, this, args, "origRemoveChild")
+    let result = call_original_method(vm, host, this, args, "origRemoveChild")?;
+    if let (Some(c), Some((p, index))) = (child, old) {
+        range_live_remove_node(vm, host, c, p, index);
+    }
+    Ok(result)
 }
 
 fn node_append_child_override(
@@ -2162,15 +2241,22 @@ fn node_append_child_override(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    if let Some(child) = WaveWindState::unwrap_node(vm, arg(args, 0))
-        && let Some(_parent) = with_state(|s| s.page.parent_node(child))
-        && let Some(target) = WaveWindState::unwrap_node(vm, this)
-        && child != target
-        && !with_state(|s| s.page.contains(child, target))
-    {
-        run_node_pre_remove(vm, host, child);
+    let target = WaveWindState::unwrap_node(vm, this);
+    let child = WaveWindState::unwrap_node(vm, arg(args, 0));
+    if let (Some(p), Some(c)) = (target, child) {
+        node_insert_validate(vm, host, p, c)?;
     }
-    call_original_method(vm, host, this, args, "origAppendChild")
+    let old = child.and_then(node_old_place);
+    let fragment_children = node_fragment_children(child);
+    if let (Some(c), Some(_)) = (child, old) {
+        node_iterator_pre_remove(vm, host, c);
+    }
+    let result = call_original_method(vm, host, this, args, "origAppendChild")?;
+    if let (Some(c), Some((p, index))) = (child, old) {
+        range_live_remove_node(vm, host, c, p, index);
+    }
+    node_apply_insert_updates(vm, host, target, child, fragment_children);
+    Ok(result)
 }
 
 fn node_insert_before_override(
@@ -2179,15 +2265,44 @@ fn node_insert_before_override(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    if let Some(child) = WaveWindState::unwrap_node(vm, arg(args, 0))
-        && let Some(_parent) = with_state(|s| s.page.parent_node(child))
-        && let Some(target) = WaveWindState::unwrap_node(vm, this)
-        && child != target
-        && !with_state(|s| s.page.contains(child, target))
-    {
-        run_node_pre_remove(vm, host, child);
+    let target = WaveWindState::unwrap_node(vm, this);
+    let child = WaveWindState::unwrap_node(vm, arg(args, 0));
+    let ref_val = arg(args, 1);
+    let reference = if ref_val.is_nullish() {
+        None
+    } else {
+        match WaveWindState::unwrap_node(vm, ref_val) {
+            Some(r) => Some(r),
+            None => return call_original_method(vm, host, this, args, "origInsertBefore"),
+        }
+    };
+    if let (Some(p), Some(c)) = (target, child) {
+        if reference == Some(c) {
+            return call_original_method(vm, host, this, args, "origInsertBefore");
+        }
+        node_insert_validate(vm, host, p, c)?;
+        if let Some(r) = reference
+            && with_state(|s| s.page.parent_node(r) != Some(p))
+        {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "NotFoundError",
+                "The reference node is not a child of this parent.",
+            ));
+        }
     }
-    call_original_method(vm, host, this, args, "origInsertBefore")
+    let old = child.and_then(node_old_place);
+    let fragment_children = node_fragment_children(child);
+    if let (Some(c), Some(_)) = (child, old) {
+        node_iterator_pre_remove(vm, host, c);
+    }
+    let result = call_original_method(vm, host, this, args, "origInsertBefore")?;
+    if let (Some(c), Some((p, index))) = (child, old) {
+        range_live_remove_node(vm, host, c, p, index);
+    }
+    node_apply_insert_updates(vm, host, target, child, fragment_children);
+    Ok(result)
 }
 
 fn node_replace_child_override(
@@ -2196,19 +2311,40 @@ fn node_replace_child_override(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    if let Some(target) = WaveWindState::unwrap_node(vm, this) {
-        if let Some(old_child) = WaveWindState::unwrap_node(vm, arg(args, 1))
-            && with_state(|s| s.page.parent_node(old_child) == Some(target))
-        {
-            run_node_pre_remove(vm, host, old_child);
+    let target = WaveWindState::unwrap_node(vm, this);
+    let new_child = WaveWindState::unwrap_node(vm, arg(args, 0));
+    let old_child = WaveWindState::unwrap_node(vm, arg(args, 1));
+    if let (Some(p), Some(n), Some(o)) = (target, new_child, old_child) {
+        if with_state(|s| s.page.parent_node(o) != Some(p)) {
+            return call_original_method(vm, host, this, args, "origReplaceChild");
         }
-        if let Some(new_child) = WaveWindState::unwrap_node(vm, arg(args, 0))
-            && with_state(|s| s.page.parent_node(new_child).is_some())
-            && new_child != target
-            && !with_state(|s| s.page.contains(new_child, target))
-        {
-            run_node_pre_remove(vm, host, new_child);
+        if n == o {
+            let old_index = with_state(|s| node_child_index(&s.page, p, o));
+            range_live_remove_node(vm, host, o, p, old_index);
+            range_live_insert_node(vm, host, p, old_index);
+            return Ok(arg(args, 1));
         }
+        node_insert_validate(vm, host, p, n)?;
+        let old_o = node_old_place(o);
+        let old_n = node_old_place(n);
+        if old_o.is_some() {
+            node_iterator_pre_remove(vm, host, o);
+        }
+        if old_n.is_some() {
+            node_iterator_pre_remove(vm, host, n);
+        }
+        let result = call_original_method(vm, host, this, args, "origReplaceChild")?;
+        if let Some((op, oi)) = old_o {
+            range_live_remove_node(vm, host, o, op, oi);
+        }
+        if let Some((np, ni)) = old_n {
+            range_live_remove_node(vm, host, n, np, ni);
+        }
+        if with_state(|s| s.page.parent_node(n)) == Some(p) {
+            let index = with_state(|s| node_child_index(&s.page, p, n));
+            range_live_insert_node(vm, host, p, index);
+        }
+        return Ok(result);
     }
     call_original_method(vm, host, this, args, "origReplaceChild")
 }
@@ -2225,6 +2361,268 @@ fn element_remove_override(
         run_node_pre_remove(vm, host, node);
     }
     call_original_method(vm, host, this, args, "origElementRemove")
+}
+
+fn range_live_normalize_merge(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    prev: NodeId,
+    prev_len: usize,
+    child: NodeId,
+    parent: NodeId,
+    child_index: usize,
+) {
+    let Ok(ranges_val) = registry_get(vm, host, "liveRanges") else {
+        return;
+    };
+    if !ranges_val.is_object() {
+        return;
+    }
+    let len = array_len(vm, host, ranges_val);
+    for i in 0..len {
+        let Ok(range_val) = get_element(vm, host, ranges_val, Value::from_i32(i as i32)) else {
+            continue;
+        };
+        let Some(range_obj) = range_val.as_object() else {
+            continue;
+        };
+        let Ok((sc, so, ec, eo)) = range_bounds(vm, host, range_obj) else {
+            continue;
+        };
+        let mut start = (sc, so);
+        let mut end = (ec, eo);
+        if matches!(sc, RangeNode::Node(n) if n == child) {
+            start = (RangeNode::Node(prev), prev_len + so);
+        } else if matches!(sc, RangeNode::Node(n) if n == parent) && so == child_index {
+            start = (RangeNode::Node(prev), prev_len);
+        }
+        if matches!(ec, RangeNode::Node(n) if n == child) {
+            end = (RangeNode::Node(prev), prev_len + eo);
+        } else if matches!(ec, RangeNode::Node(n) if n == parent) && eo == child_index {
+            end = (RangeNode::Node(prev), prev_len);
+        }
+        let _ = set_hidden_range_node(vm, host, range_obj, "__ks_start_container", start.0);
+        let _ = set_hidden(
+            vm,
+            host,
+            range_obj,
+            "__ks_start_offset",
+            Value::from_u32(start.1 as u32),
+        );
+        let _ = set_hidden_range_node(vm, host, range_obj, "__ks_end_container", end.0);
+        let _ = set_hidden(
+            vm,
+            host,
+            range_obj,
+            "__ks_end_offset",
+            Value::from_u32(end.1 as u32),
+        );
+    }
+}
+
+fn normalize_subtree_ranges(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) {
+    let children = with_state(|s| s.page.child_nodes(node));
+    let mut prev_text: Option<NodeId> = None;
+    for child in children {
+        let ty = with_state(|s| s.page.node_type(child));
+        if ty == 3 {
+            let data = with_state(|s| s.page.data(child).map(str::to_owned).unwrap_or_default());
+            if data.is_empty() {
+                run_node_pre_remove(vm, host, child);
+                let prev = with_state(|s| s.page.prev_sibling(child));
+                let next = with_state(|s| s.page.next_sibling(child));
+                with_state_mut(|s| {
+                    s.page.remove_child(node, child);
+                });
+                crate::observers::notify_child_list(node, &[], &[child], prev, next);
+                continue;
+            }
+            if let Some(prev) = prev_text {
+                let prev_len =
+                    with_state(|s| s.page.data(prev).map(|d| d.chars().count()).unwrap_or(0));
+                let prev_old = with_state(|s| s.page.data(prev).map(str::to_owned));
+                let combined = with_state(|s| {
+                    let mut out = s.page.data(prev).unwrap_or("").to_owned();
+                    out.push_str(&data);
+                    out
+                });
+                with_state_mut(|s| {
+                    s.page.set_data(prev, &combined);
+                });
+                crate::observers::notify_character_data(prev, prev_old);
+                let child_index = with_state(|s| node_child_index(&s.page, node, child));
+                range_live_normalize_merge(vm, host, prev, prev_len, child, node, child_index);
+                run_node_pre_remove(vm, host, child);
+                let prev_sib = with_state(|s| s.page.prev_sibling(child));
+                let next_sib = with_state(|s| s.page.next_sibling(child));
+                with_state_mut(|s| {
+                    s.page.remove_child(node, child);
+                });
+                crate::observers::notify_child_list(node, &[], &[child], prev_sib, next_sib);
+            } else {
+                prev_text = Some(child);
+            }
+        } else {
+            normalize_subtree_ranges(vm, host, child);
+            prev_text = None;
+        }
+    }
+}
+
+fn node_normalize_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = unwrap_node_arg(vm, this)?;
+    normalize_subtree_ranges(vm, host, node);
+    Ok(Value::UNDEFINED)
+}
+
+fn node_clone_node_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(node) = WaveWindState::unwrap_node(vm, this) else {
+        return call_original_method(vm, host, this, args, "origCloneNode");
+    };
+    if !with_state(|s| s.page.is_fragment(node)) {
+        return call_original_method(vm, host, this, args, "origCloneNode");
+    }
+    let deep = to_bool(vm, arg(args, 0));
+    let frag = with_state_mut(|s| s.page.create_document_fragment());
+    if deep {
+        let kids = with_state(|s| s.page.child_nodes(node));
+        for k in kids {
+            let child_val = wrap_node_value(vm, k);
+            let cloned =
+                call_original_method(vm, host, child_val, &[Value::TRUE], "origCloneNode")?;
+            if let Some(cloned_node) = WaveWindState::unwrap_node(vm, cloned) {
+                copy_range_clonable_shadow(vm, host, k, cloned_node);
+                with_state_mut(|s| {
+                    s.page.append_child(frag, cloned_node);
+                });
+            }
+        }
+    }
+    Ok(wrap_node_value(vm, frag))
+}
+
+fn element_shadow_root_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = unwrap_node_arg(vm, this)?;
+    let shadow = with_state(|s| {
+        let shadow = s.page.doc.element(node).and_then(|el| el.shadow_root())?;
+        let open = s
+            .page
+            .doc
+            .shadow_root_data(shadow)
+            .map(|d| d.mode == wave_dom::ShadowRootMode::Open)
+            .unwrap_or(false);
+        if open { Some(shadow) } else { None }
+    });
+    Ok(match shadow {
+        Some(shadow) => wrap_node_value(vm, shadow),
+        None => Value::NULL,
+    })
+}
+
+fn shadow_root_host_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = unwrap_node_arg(vm, this)?;
+    let host_node = with_state(|s| s.page.doc.shadow_root_data(node).map(|d| d.host));
+    Ok(match host_node {
+        Some(host_node) => wrap_node_value(vm, host_node),
+        None => Value::NULL,
+    })
+}
+
+fn element_attach_shadow_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let init = arg(args, 0);
+    let clonable = if init.is_object() {
+        get_prop_bool(vm, host, init, "clonable")
+    } else {
+        false
+    };
+    let result = call_original_method(vm, host, this, args, "origAttachShadow")?;
+    if clonable && let Some(node) = WaveWindState::unwrap_node(vm, this) {
+        mark_range_host_clonable(vm, host, node);
+    }
+    Ok(result)
+}
+
+fn iframe_content_window_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let win = call_original_method(vm, host, this, args, "origIframeContentWindowGetter")?;
+    if win.is_object() {
+        for name in [
+            "Object",
+            "Function",
+            "Array",
+            "TypeError",
+            "Error",
+            "RangeError",
+            "ReferenceError",
+            "SyntaxError",
+            "EvalError",
+            "URIError",
+            "Promise",
+            "Proxy",
+            "Symbol",
+            "Map",
+            "Set",
+            "WeakMap",
+            "WeakSet",
+            "Node",
+            "Element",
+            "HTMLElement",
+            "Document",
+            "DocumentFragment",
+            "ShadowRoot",
+            "Event",
+            "EventTarget",
+            "CustomEvent",
+            "MouseEvent",
+            "NodeFilter",
+            "TreeWalker",
+            "NodeIterator",
+            "Range",
+            "Selection",
+            "eval",
+        ] {
+            if get_prop_named(vm, host, win, name)
+                .map(|v| !v.is_undefined())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let value = get_global_prop(vm, host, name)?;
+            if !value.is_undefined() {
+                let _ = set_prop_named(vm, host, win, name, value);
+            }
+        }
+    }
+    Ok(win)
 }
 
 fn install_platform_event_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
@@ -2291,12 +2689,69 @@ fn install_platform_event_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
                 install_method(vm, host, node_proto, name, wrapper);
             }
         }
+        if let Ok(original) = get_prop_named(vm, host, Value::from_object(node_proto), "cloneNode")
+        {
+            let _ = registry_set(vm, host, "origCloneNode", original);
+            install_method(vm, host, node_proto, "cloneNode", node_clone_node_override);
+        }
+        install_method(vm, host, node_proto, "normalize", node_normalize_override);
     }
     if let Some(element) = proto_of_global(vm, host, "Element").ok().flatten()
         && let Ok(original) = get_prop_named(vm, host, Value::from_object(element), "remove")
     {
         let _ = registry_set(vm, host, "origElementRemove", original);
         install_method(vm, host, element, "remove", element_remove_override);
+    }
+    if let Some(element) = proto_of_global(vm, host, "Element").ok().flatten() {
+        install_accessor(
+            vm,
+            host,
+            element,
+            "shadowRoot",
+            Some(element_shadow_root_getter),
+            None,
+        );
+        if let Ok(original) = get_prop_named(vm, host, Value::from_object(element), "attachShadow")
+        {
+            let _ = registry_set(vm, host, "origAttachShadow", original);
+            install_method(
+                vm,
+                host,
+                element,
+                "attachShadow",
+                element_attach_shadow_override,
+            );
+        }
+    }
+    if let Some(shadow_root) = proto_of_global(vm, host, "ShadowRoot").ok().flatten() {
+        install_accessor(
+            vm,
+            host,
+            shadow_root,
+            "host",
+            Some(shadow_root_host_getter),
+            None,
+        );
+    }
+    if let Some(iframe_proto) = proto_of_global(vm, host, "HTMLIFrameElement")
+        .ok()
+        .flatten()
+    {
+        let key = str_value(vm, "contentWindow");
+        if let Ok(Some(desc)) =
+            get_own_property_desc(vm, host, Value::from_object(iframe_proto), key)
+            && let Some(getter) = desc.get
+        {
+            let _ = registry_set(vm, host, "origIframeContentWindowGetter", getter);
+            install_accessor(
+                vm,
+                host,
+                iframe_proto,
+                "contentWindow",
+                Some(iframe_content_window_override),
+                None,
+            );
+        }
     }
     if let Some(html_element) = proto_of_global(vm, host, "HTMLElement").ok().flatten() {
         install_method(vm, host, html_element, "click", element_click_native);
@@ -2947,6 +3402,11 @@ fn dispatch_event_core(
     if bubbles && !stop_immediate {
         for &key in path.iter().skip(1) {
             if event_stop_propagation_flag(vm, host, event_val) {
+                break;
+            }
+            if matches!(event_type.as_str(), "submit" | "reset")
+                && matches!(key, TargetKey::Node(node) if node_tag_lower(node) == "form")
+            {
                 break;
             }
             let current = target_key_value(vm, key);
@@ -5419,81 +5879,67 @@ fn range_node_type(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: RangeNode) -
     }
 }
 
-fn range_node_length(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    node: RangeNode,
-) -> Result<usize, JsError> {
-    let _ = (vm, host);
-    match node {
-        RangeNode::Attr(_) => Ok(0),
-        RangeNode::Node(n) => Ok(with_state(|s| {
-            let ty = s.page.node_type(n);
-            if matches!(ty, 3 | 4 | 7 | 8) {
-                s.page.text_content(n).chars().count()
-            } else {
-                s.page.child_nodes(n).len()
-            }
-        })),
-    }
+fn is_char_data_type(ty: u16) -> bool {
+    matches!(ty, 3 | 4 | 7 | 8)
 }
 
-fn range_node_parent(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    node: RangeNode,
-) -> Option<RangeNode> {
-    let _ = host;
-    match node {
-        RangeNode::Attr(_) => None,
-        RangeNode::Node(n) => with_state(|s| s.page.parent_node(n)).map(RangeNode::Node),
-    }
+fn is_shadow_root_node(page: &crate::traits::WavePage, node: NodeId) -> bool {
+    matches!(
+        page.doc.links(node).map(|l| l.kind),
+        Some(NodeKind::ShadowRoot)
+    )
 }
 
-fn range_node_index(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: RangeNode) -> usize {
-    let _ = host;
-    match node {
-        RangeNode::Attr(_) => 0,
-        RangeNode::Node(n) => with_state(|s| {
-            s.page
-                .parent_node(n)
-                .map(|p| node_child_index(&s.page, p, n))
-                .unwrap_or(0)
-        }),
+/// Light-tree parent: a ShadowRoot is a tree root, never a child of its host.
+fn light_parent_node(page: &crate::traits::WavePage, node: NodeId) -> Option<NodeId> {
+    if is_shadow_root_node(page, node) {
+        return None;
     }
+    page.parent_node(node)
 }
 
-fn range_nodes_same_root(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    a: RangeNode,
-    b: RangeNode,
+fn light_root_node(page: &crate::traits::WavePage, node: NodeId) -> NodeId {
+    let mut cur = node;
+    while let Some(parent) = light_parent_node(page, cur) {
+        cur = parent;
+    }
+    cur
+}
+
+fn light_is_inclusive_ancestor(
+    page: &crate::traits::WavePage,
+    ancestor: NodeId,
+    node: NodeId,
 ) -> bool {
-    match (a, b) {
-        (RangeNode::Attr(x), RangeNode::Attr(y)) => x == y,
-        (RangeNode::Node(x), RangeNode::Node(y)) => {
-            with_state(|s| s.page.get_root_node(x) == s.page.get_root_node(y))
+    let mut cur = Some(node);
+    while let Some(n) = cur {
+        if n == ancestor {
+            return true;
         }
-        _ => {
-            let _ = (vm, host);
-            false
-        }
+        cur = light_parent_node(page, n);
     }
+    false
 }
 
-fn range_child_under(
+fn light_child_under(
     page: &crate::traits::WavePage,
     ancestor: NodeId,
     descendant: NodeId,
 ) -> Option<NodeId> {
     let mut cur = descendant;
-    while let Some(p) = page.parent_node(cur) {
-        if p == ancestor {
+    while let Some(parent) = light_parent_node(page, cur) {
+        if parent == ancestor {
             return Some(cur);
         }
-        cur = p;
+        cur = parent;
     }
     None
+}
+
+fn light_node_index(page: &crate::traits::WavePage, node: NodeId) -> usize {
+    light_parent_node(page, node)
+        .map(|p| node_child_index(page, p, node))
+        .unwrap_or(0)
 }
 
 fn compare_node_points(
@@ -5510,26 +5956,142 @@ fn compare_node_points(
             std::cmp::Ordering::Greater => 1,
         };
     }
-    if page.contains(a_node, b_node) {
-        if let Some(child) = range_child_under(page, a_node, b_node) {
+    if light_is_inclusive_ancestor(page, a_node, b_node) {
+        if let Some(child) = light_child_under(page, a_node, b_node) {
             let idx = node_child_index(page, a_node, child);
             if a_off <= idx { -1 } else { 1 }
         } else {
             -1
         }
-    } else if page.contains(b_node, a_node) {
-        if let Some(child) = range_child_under(page, b_node, a_node) {
+    } else if light_is_inclusive_ancestor(page, b_node, a_node) {
+        if let Some(child) = light_child_under(page, b_node, a_node) {
             let idx = node_child_index(page, b_node, child);
             if b_off <= idx { 1 } else { -1 }
         } else {
             1
         }
     } else {
-        match node_rank(page, a_node).cmp(&node_rank(page, b_node)) {
+        let mut ancestors = Vec::new();
+        let mut cur = Some(a_node);
+        while let Some(n) = cur {
+            ancestors.push(n);
+            cur = light_parent_node(page, n);
+        }
+        let mut common = None;
+        let mut cur = Some(b_node);
+        while let Some(n) = cur {
+            if ancestors.contains(&n) {
+                common = Some(n);
+                break;
+            }
+            cur = light_parent_node(page, n);
+        }
+        if let Some(common) = common
+            && let Some(ca) = light_child_under(page, common, a_node)
+            && let Some(cb) = light_child_under(page, common, b_node)
+        {
+            let ia = node_child_index(page, common, ca);
+            let ib = node_child_index(page, common, cb);
+            return match ia.cmp(&ib) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            };
+        }
+        let ra = light_root_node(page, a_node);
+        let rb = light_root_node(page, b_node);
+        match ra.raw().cmp(&rb.raw()) {
             std::cmp::Ordering::Less => -1,
             std::cmp::Ordering::Equal => 0,
             std::cmp::Ordering::Greater => 1,
         }
+    }
+}
+
+fn range_node_length(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: RangeNode,
+) -> Result<usize, JsError> {
+    let _ = (vm, host);
+    match node {
+        RangeNode::Attr(_) => Ok(0),
+        RangeNode::Node(n) => Ok(with_state(|s| range_node_length_light(&s.page, n))),
+    }
+}
+
+fn range_node_length_light(page: &crate::traits::WavePage, node: NodeId) -> usize {
+    if is_char_data_type(page.node_type(node)) {
+        range_char_data_len(page, node)
+    } else {
+        page.child_nodes(node).len()
+    }
+}
+
+fn range_node_text(page: &crate::traits::WavePage, node: NodeId) -> String {
+    if page.node_type(node) == 7 {
+        page.doc
+            .pi_info(node)
+            .map(|info| info.data.clone())
+            .unwrap_or_default()
+    } else {
+        page.text_content(node)
+    }
+}
+
+fn range_char_data_len(page: &crate::traits::WavePage, node: NodeId) -> usize {
+    range_node_text(page, node).encode_utf16().count()
+}
+
+fn range_node_parent(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: RangeNode,
+) -> Option<RangeNode> {
+    let _ = host;
+    match node {
+        RangeNode::Attr(_) => None,
+        RangeNode::Node(n) => with_state(|s| light_parent_node(&s.page, n)).map(RangeNode::Node),
+    }
+}
+
+fn range_node_index(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: RangeNode) -> usize {
+    let _ = host;
+    match node {
+        RangeNode::Attr(_) => 0,
+        RangeNode::Node(n) => with_state(|s| light_node_index(&s.page, n)),
+    }
+}
+
+fn range_nodes_same_root(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    a: RangeNode,
+    b: RangeNode,
+) -> bool {
+    match (a, b) {
+        (RangeNode::Attr(x), RangeNode::Attr(y)) => x == y,
+        (RangeNode::Node(x), RangeNode::Node(y)) => {
+            with_state(|s| light_root_node(&s.page, x) == light_root_node(&s.page, y))
+        }
+        _ => {
+            let _ = (vm, host);
+            false
+        }
+    }
+}
+
+fn range_common_ancestor_light(
+    page: &crate::traits::WavePage,
+    start: NodeId,
+    end: NodeId,
+) -> Option<NodeId> {
+    let mut container = start;
+    loop {
+        if light_is_inclusive_ancestor(page, container, end) {
+            return Some(container);
+        }
+        container = light_parent_node(page, container)?;
     }
 }
 
@@ -5564,6 +6126,20 @@ fn range_compare_points(
     }
 }
 
+fn webidl_unsigned_long(n: f64) -> u32 {
+    if n.is_nan() || n.is_infinite() || n == 0.0 {
+        return 0;
+    }
+    n.trunc().rem_euclid(4294967296.0) as u32
+}
+
+fn webidl_unsigned_short(n: f64) -> u16 {
+    if n.is_nan() || n.is_infinite() || n == 0.0 {
+        return 0;
+    }
+    n.trunc().rem_euclid(65536.0) as u16
+}
+
 fn range_arg_offset(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -5571,11 +6147,7 @@ fn range_arg_offset(
     index: usize,
 ) -> usize {
     let n = value_to_number(vm, host, arg(args, index)).unwrap_or(0.0);
-    if !n.is_finite() || n <= 0.0 {
-        0
-    } else {
-        n.trunc() as usize
-    }
+    webidl_unsigned_long(n) as usize
 }
 
 fn range_set_boundary(
@@ -5670,17 +6242,38 @@ fn range_live_register(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, range: ObjectI
     let _ = registry_set(vm, host, "liveRanges", array);
 }
 
-fn range_live_pre_remove(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, removed: NodeId) {
-    let (parent, index) = with_state(|s| {
-        let parent = s.page.parent_node(removed);
-        let index = parent
-            .map(|p| node_child_index(&s.page, p, removed))
-            .unwrap_or(0);
-        (parent, index)
-    });
-    let Some(parent) = parent else {
-        return;
-    };
+fn set_range_live_bounds(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    range_obj: ObjectId,
+    start: (RangeNode, usize),
+    end: (RangeNode, usize),
+) {
+    let _ = set_hidden_range_node(vm, host, range_obj, "__ks_start_container", start.0);
+    let _ = set_hidden(
+        vm,
+        host,
+        range_obj,
+        "__ks_start_offset",
+        Value::from_u32(start.1 as u32),
+    );
+    let _ = set_hidden_range_node(vm, host, range_obj, "__ks_end_container", end.0);
+    let _ = set_hidden(
+        vm,
+        host,
+        range_obj,
+        "__ks_end_offset",
+        Value::from_u32(end.1 as u32),
+    );
+}
+
+fn range_live_remove_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    removed: NodeId,
+    parent: NodeId,
+    index: usize,
+) {
     let Ok(ranges_val) = registry_get(vm, host, "liveRanges") else {
         return;
     };
@@ -5700,10 +6293,10 @@ fn range_live_pre_remove(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, removed: Nod
         };
         let mut start = (sc, so);
         let mut end = (ec, eo);
-        let start_desc =
-            matches!(sc, RangeNode::Node(n) if with_state(|s| s.page.contains(removed, n)));
-        let end_desc =
-            matches!(ec, RangeNode::Node(n) if with_state(|s| s.page.contains(removed, n)));
+        let start_desc = matches!(sc, RangeNode::Node(n)
+            if with_state(|s| light_is_inclusive_ancestor(&s.page, removed, n)));
+        let end_desc = matches!(ec, RangeNode::Node(n)
+            if with_state(|s| light_is_inclusive_ancestor(&s.page, removed, n)));
         if start_desc {
             start = (RangeNode::Node(parent), index);
         } else if matches!(sc, RangeNode::Node(n) if n == parent) && so > index {
@@ -5714,22 +6307,108 @@ fn range_live_pre_remove(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, removed: Nod
         } else if matches!(ec, RangeNode::Node(n) if n == parent) && eo > index {
             end.1 = eo - 1;
         }
-        let _ = set_hidden_range_node(vm, host, range_obj, "__ks_start_container", start.0);
-        let _ = set_hidden(
-            vm,
-            host,
-            range_obj,
-            "__ks_start_offset",
-            Value::from_u32(start.1 as u32),
-        );
-        let _ = set_hidden_range_node(vm, host, range_obj, "__ks_end_container", end.0);
-        let _ = set_hidden(
-            vm,
-            host,
-            range_obj,
-            "__ks_end_offset",
-            Value::from_u32(end.1 as u32),
-        );
+        if start != (sc, so) || end != (ec, eo) {
+            set_range_live_bounds(vm, host, range_obj, start, end);
+        }
+    }
+}
+
+fn range_live_pre_remove(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, removed: NodeId) {
+    let (parent, index) = with_state(|s| {
+        let parent = light_parent_node(&s.page, removed);
+        let index = parent
+            .map(|p| node_child_index(&s.page, p, removed))
+            .unwrap_or(0);
+        (parent, index)
+    });
+    let Some(parent) = parent else {
+        return;
+    };
+    range_live_remove_node(vm, host, removed, parent, index);
+}
+
+fn range_live_insert_node(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, parent: NodeId, index: usize) {
+    let Ok(ranges_val) = registry_get(vm, host, "liveRanges") else {
+        return;
+    };
+    if !ranges_val.is_object() {
+        return;
+    }
+    let len = array_len(vm, host, ranges_val);
+    for i in 0..len {
+        let Ok(range_val) = get_element(vm, host, ranges_val, Value::from_i32(i as i32)) else {
+            continue;
+        };
+        let Some(range_obj) = range_val.as_object() else {
+            continue;
+        };
+        let Ok((sc, so, ec, eo)) = range_bounds(vm, host, range_obj) else {
+            continue;
+        };
+        let mut start = (sc, so);
+        let mut end = (ec, eo);
+        if matches!(sc, RangeNode::Node(n) if n == parent) && so > index {
+            start.1 = so + 1;
+        }
+        if matches!(ec, RangeNode::Node(n) if n == parent) && eo > index {
+            end.1 = eo + 1;
+        }
+        if start != (sc, so) || end != (ec, eo) {
+            set_range_live_bounds(vm, host, range_obj, start, end);
+        }
+    }
+}
+
+fn range_live_split_text(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    old_node: NodeId,
+    old_len: usize,
+    offset: usize,
+    parent_info: Option<(NodeId, usize)>,
+    new_node: NodeId,
+) {
+    let Ok(ranges_val) = registry_get(vm, host, "liveRanges") else {
+        return;
+    };
+    if !ranges_val.is_object() {
+        return;
+    }
+    let len = array_len(vm, host, ranges_val);
+    for i in 0..len {
+        let Ok(range_val) = get_element(vm, host, ranges_val, Value::from_i32(i as i32)) else {
+            continue;
+        };
+        let Some(range_obj) = range_val.as_object() else {
+            continue;
+        };
+        let Ok((sc, so, ec, eo)) = range_bounds(vm, host, range_obj) else {
+            continue;
+        };
+        let mut start = (sc, so);
+        let mut end = (ec, eo);
+        if let Some((parent, old_index)) = parent_info {
+            if matches!(sc, RangeNode::Node(n) if n == old_node) && so > offset {
+                start = (RangeNode::Node(new_node), so - offset);
+            } else if matches!(sc, RangeNode::Node(n) if n == parent) && so > old_index {
+                start.1 = so + 1;
+            }
+            if matches!(ec, RangeNode::Node(n) if n == old_node) && eo > offset {
+                end = (RangeNode::Node(new_node), eo - offset);
+            } else if matches!(ec, RangeNode::Node(n) if n == parent) && eo > old_index {
+                end.1 = eo + 1;
+            }
+        } else {
+            if matches!(sc, RangeNode::Node(n) if n == old_node) && so > offset && so <= old_len {
+                start.1 = offset;
+            }
+            if matches!(ec, RangeNode::Node(n) if n == old_node) && eo > offset && eo <= old_len {
+                end.1 = offset;
+            }
+        }
+        if start != (sc, so) || end != (ec, eo) {
+            set_range_live_bounds(vm, host, range_obj, start, end);
+        }
     }
 }
 
@@ -5957,22 +6636,12 @@ fn common_ancestor_node(
                 RangeNode::Attr(a)
             }
         }
-        (RangeNode::Node(sn), RangeNode::Node(en)) => with_state(|s| {
-            let mut ancestors = Vec::new();
-            let mut cur = Some(sn);
-            while let Some(n) = cur {
-                ancestors.push(n);
-                cur = s.page.parent_node(n);
-            }
-            let mut cur = Some(en);
-            while let Some(n) = cur {
-                if ancestors.contains(&n) {
-                    return RangeNode::Node(n);
-                }
-                cur = s.page.parent_node(n);
-            }
-            RangeNode::Node(s.page.get_root_node(sn))
-        }),
+        (RangeNode::Node(sn), RangeNode::Node(en)) => {
+            with_state(|s| match range_common_ancestor_light(&s.page, sn, en) {
+                Some(n) => RangeNode::Node(n),
+                None => RangeNode::Node(light_root_node(&s.page, sn)),
+            })
+        }
         (node, _) => node,
     };
     Ok(result)
@@ -6221,11 +6890,12 @@ fn range_clone_range(
 }
 
 fn slice_units(text: &str, start: usize, end: Option<usize>) -> String {
-    let iter = text.chars().skip(start);
-    match end {
-        Some(end) => iter.take(end.saturating_sub(start)).collect(),
-        None => iter.collect(),
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let end = end.unwrap_or(units.len()).min(units.len());
+    if start >= end {
+        return String::new();
     }
+    String::from_utf16_lossy(&units[start..end])
 }
 
 fn collect_contained_text(
@@ -6238,8 +6908,8 @@ fn collect_contained_text(
     out: &mut String,
 ) {
     if page.node_type(node) == 3 {
-        let data = page.text_content(node);
-        let len = data.chars().count();
+        let data = range_node_text(page, node);
+        let len = data.encode_utf16().count();
         if compare_node_points(page, node, 0, sc, so) > 0
             && compare_node_points(page, node, len, ec, eo) < 0
         {
@@ -6262,17 +6932,19 @@ fn range_text_value(
         (RangeNode::Node(sn), RangeNode::Node(en)) => with_state(|s| {
             let page = &s.page;
             if sn == en && page.node_type(sn) == 3 {
-                let data = page.text_content(sn);
+                let data = range_node_text(page, sn);
                 return slice_units(&data, so, Some(eo));
             }
             let mut out = String::new();
             if page.node_type(sn) == 3 {
-                out.push_str(&slice_units(&page.text_content(sn), so, None));
+                let data = range_node_text(page, sn);
+                out.push_str(&slice_units(&data, so, None));
             }
-            let root = page.get_root_node(sn);
+            let root = light_root_node(page, sn);
             collect_contained_text(page, root, sn, so, en, eo, &mut out);
             if page.node_type(en) == 3 {
-                out.push_str(&slice_units(&page.text_content(en), 0, Some(eo)));
+                let data = range_node_text(page, en);
+                out.push_str(&slice_units(&data, 0, Some(eo)));
             }
             out
         }),
@@ -6292,6 +6964,199 @@ fn range_to_string(
     Ok(str_value(vm, &text))
 }
 
+fn range_clone_part(
+    page: &mut crate::traits::WavePage,
+    node: NodeId,
+    offset: usize,
+    count: usize,
+) -> NodeId {
+    let data = range_node_text(page, node);
+    let sub = slice_units(&data, offset, Some(offset.saturating_add(count)));
+    match page.node_type(node) {
+        8 => page.create_comment(&sub),
+        _ => page.create_text_node(&sub),
+    }
+}
+
+fn range_node_contained(
+    page: &crate::traits::WavePage,
+    node: NodeId,
+    sc: NodeId,
+    so: usize,
+    ec: NodeId,
+    eo: usize,
+) -> bool {
+    if light_root_node(page, node) != light_root_node(page, sc) {
+        return false;
+    }
+    let len = range_node_length_light(page, node);
+    compare_node_points(page, node, 0, sc, so) > 0
+        && compare_node_points(page, node, len, ec, eo) < 0
+}
+
+fn range_host_clonable(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) -> bool {
+    let value = with_state_mut(|s| s.wrap_node(vm, node));
+    if let Some(obj) = value.as_object() {
+        get_hidden(vm, host, obj, "__ks_clonableShadow")
+            .map(|v| to_bool(vm, v))
+            .unwrap_or(false)
+    } else {
+        false
+    }
+}
+
+fn mark_range_host_clonable(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) {
+    let value = with_state_mut(|s| s.wrap_node(vm, node));
+    if let Some(obj) = value.as_object() {
+        let _ = set_hidden(vm, host, obj, "__ks_clonableShadow", Value::TRUE);
+    }
+}
+
+fn range_clone_node(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId, deep: bool) -> NodeId {
+    let clone = with_state_mut(|s| s.page.clone_node(node, false));
+    if deep {
+        let kids = with_state(|s| s.page.child_nodes(node));
+        for k in kids {
+            let cloned = range_clone_node(vm, host, k, true);
+            with_state_mut(|s| {
+                s.page.append_child(clone, cloned);
+            });
+        }
+    }
+    copy_range_clonable_shadow(vm, host, node, clone);
+    clone
+}
+
+fn copy_range_clonable_shadow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: NodeId,
+    dest: NodeId,
+) {
+    let source_shadow = with_state(|s| {
+        let shadow = s.page.doc.element(source).and_then(|el| el.shadow_root())?;
+        let mode = s.page.doc.shadow_root_data(shadow).map(|d| d.mode)?;
+        Some((shadow, mode))
+    });
+    let Some((source_shadow, mode)) = source_shadow else {
+        return;
+    };
+    if !range_host_clonable(vm, host, source) {
+        return;
+    }
+    if with_state(|s| {
+        s.page
+            .doc
+            .element(dest)
+            .and_then(|el| el.shadow_root())
+            .is_some()
+    }) {
+        return;
+    }
+    let Some(new_shadow) = with_state_mut(|s| s.page.doc.attach_shadow(dest, mode)) else {
+        return;
+    };
+    mark_range_host_clonable(vm, host, dest);
+    let kids = with_state(|s| s.page.child_nodes(source_shadow));
+    for k in kids {
+        let cloned = range_clone_node(vm, host, k, true);
+        with_state_mut(|s| {
+            s.page.append_child(new_shadow, cloned);
+        });
+    }
+}
+
+fn range_append_fragment_child(frag: NodeId, child: NodeId) {
+    with_state_mut(|s| {
+        s.page.append_child(frag, child);
+    });
+}
+
+fn range_clone_into(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    frag: NodeId,
+    sc: NodeId,
+    so: usize,
+    ec: NodeId,
+    eo: usize,
+) -> Result<(), JsError> {
+    if sc == ec && so == eo {
+        return Ok(());
+    }
+    let (sc_ty, ec_ty) = with_state(|s| (s.page.node_type(sc), s.page.node_type(ec)));
+    if sc == ec && is_char_data_type(sc_ty) {
+        let clone =
+            with_state_mut(|s| range_clone_part(&mut s.page, sc, so, eo.saturating_sub(so)));
+        range_append_fragment_child(frag, clone);
+        return Ok(());
+    }
+    let _ = ec_ty;
+    let Some(common) = with_state(|s| range_common_ancestor_light(&s.page, sc, ec)) else {
+        return Ok(());
+    };
+    let (first_partial, last_partial, contained) = with_state(|s| {
+        let page = &s.page;
+        let first = if !light_is_inclusive_ancestor(page, sc, ec) {
+            light_child_under(page, common, sc)
+        } else {
+            None
+        };
+        let last = if !light_is_inclusive_ancestor(page, ec, sc) {
+            light_child_under(page, common, ec)
+        } else {
+            None
+        };
+        let mut contained = Vec::new();
+        for child in page.child_nodes(common) {
+            if range_node_contained(page, child, sc, so, ec, eo) {
+                contained.push(child);
+            }
+        }
+        (first, last, contained)
+    });
+    for &c in &contained {
+        if with_state(|s| s.page.node_type(c)) == 10 {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "HierarchyRequestError",
+                "A doctype cannot be cloned.",
+            ));
+        }
+    }
+    if let Some(fp) = first_partial {
+        let fp_ty = with_state(|s| s.page.node_type(fp));
+        if is_char_data_type(fp_ty) {
+            let len = with_state(|s| range_char_data_len(&s.page, sc));
+            let clone =
+                with_state_mut(|s| range_clone_part(&mut s.page, sc, so, len.saturating_sub(so)));
+            range_append_fragment_child(frag, clone);
+        } else {
+            let clone = range_clone_node(vm, host, fp, false);
+            range_append_fragment_child(frag, clone);
+            let fp_len = with_state(|s| range_node_length_light(&s.page, fp));
+            range_clone_into(vm, host, clone, sc, so, fp, fp_len)?;
+        }
+    }
+    for c in contained {
+        let clone = range_clone_node(vm, host, c, true);
+        range_append_fragment_child(frag, clone);
+    }
+    if let Some(lp) = last_partial {
+        let lp_ty = with_state(|s| s.page.node_type(lp));
+        if is_char_data_type(lp_ty) {
+            let clone = with_state_mut(|s| range_clone_part(&mut s.page, ec, 0, eo));
+            range_append_fragment_child(frag, clone);
+        } else {
+            let clone = range_clone_node(vm, host, lp, false);
+            range_append_fragment_child(frag, clone);
+            range_clone_into(vm, host, clone, lp, 0, ec, eo)?;
+        }
+    }
+    Ok(())
+}
+
 fn range_clone_contents(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -6299,35 +7164,386 @@ fn range_clone_contents(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let text = range_text_value(vm, host, obj)?;
+    let (sc, so, ec, eo) = range_bounds(vm, host, obj)?;
     let frag = with_state_mut(|s| s.page.create_document_fragment());
-    if !text.is_empty() {
-        let text_node = with_state_mut(|s| s.page.create_text_node(&text));
-        with_state_mut(|s| s.page.append_child(frag, text_node));
+    if let (RangeNode::Node(sn), RangeNode::Node(en)) = (sc, ec) {
+        range_clone_into(vm, host, frag, sn, so, en, eo)?;
     }
     Ok(wrap_node_value(vm, frag))
+}
+
+fn range_extract_into(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    frag: NodeId,
+    sc: NodeId,
+    so: usize,
+    ec: NodeId,
+    eo: usize,
+    range_obj: Option<ObjectId>,
+) -> Result<(), JsError> {
+    if sc == ec && so == eo {
+        return Ok(());
+    }
+    let (sc_ty, ec_ty) = with_state(|s| (s.page.node_type(sc), s.page.node_type(ec)));
+    if sc == ec && is_char_data_type(sc_ty) {
+        let clone =
+            with_state_mut(|s| range_clone_part(&mut s.page, sc, so, eo.saturating_sub(so)));
+        range_append_fragment_child(frag, clone);
+        range_replace_data(vm, host, sc, so, eo.saturating_sub(so), "")?;
+        return Ok(());
+    }
+    let _ = ec_ty;
+    let Some(common) = with_state(|s| range_common_ancestor_light(&s.page, sc, ec)) else {
+        return Ok(());
+    };
+    let (first_partial, last_partial, contained) = with_state(|s| {
+        let page = &s.page;
+        let first = if !light_is_inclusive_ancestor(page, sc, ec) {
+            light_child_under(page, common, sc)
+        } else {
+            None
+        };
+        let last = if !light_is_inclusive_ancestor(page, ec, sc) {
+            light_child_under(page, common, ec)
+        } else {
+            None
+        };
+        let mut contained = Vec::new();
+        for child in page.child_nodes(common) {
+            if range_node_contained(page, child, sc, so, ec, eo) {
+                contained.push(child);
+            }
+        }
+        (first, last, contained)
+    });
+    for &c in &contained {
+        if with_state(|s| s.page.node_type(c)) == 10 {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "HierarchyRequestError",
+                "A doctype cannot be extracted.",
+            ));
+        }
+    }
+    let (new_node, new_offset) = with_state(|s| {
+        let page = &s.page;
+        if light_is_inclusive_ancestor(page, sc, ec) {
+            (sc, so)
+        } else {
+            let mut reference = sc;
+            loop {
+                match light_parent_node(page, reference) {
+                    Some(p) if !light_is_inclusive_ancestor(page, p, ec) => reference = p,
+                    Some(p) => {
+                        let index = node_child_index(page, p, reference);
+                        break (p, index + 1);
+                    }
+                    None => break (sc, so),
+                }
+            }
+        }
+    });
+    if let Some(range_obj) = range_obj {
+        set_hidden_range_node(
+            vm,
+            host,
+            range_obj,
+            "__ks_start_container",
+            RangeNode::Node(new_node),
+        )?;
+        set_hidden(
+            vm,
+            host,
+            range_obj,
+            "__ks_start_offset",
+            Value::from_u32(new_offset as u32),
+        )?;
+        set_hidden_range_node(
+            vm,
+            host,
+            range_obj,
+            "__ks_end_container",
+            RangeNode::Node(new_node),
+        )?;
+        set_hidden(
+            vm,
+            host,
+            range_obj,
+            "__ks_end_offset",
+            Value::from_u32(new_offset as u32),
+        )?;
+    }
+    if let Some(fp) = first_partial {
+        let fp_ty = with_state(|s| s.page.node_type(fp));
+        if is_char_data_type(fp_ty) {
+            let len = with_state(|s| range_char_data_len(&s.page, sc));
+            let clone =
+                with_state_mut(|s| range_clone_part(&mut s.page, sc, so, len.saturating_sub(so)));
+            range_append_fragment_child(frag, clone);
+            range_replace_data(vm, host, sc, so, len.saturating_sub(so), "")?;
+        } else {
+            let clone = range_clone_node(vm, host, fp, false);
+            range_append_fragment_child(frag, clone);
+            let fp_len = with_state(|s| range_node_length_light(&s.page, fp));
+            range_extract_into(vm, host, clone, sc, so, fp, fp_len, None)?;
+        }
+    }
+    for c in contained {
+        run_node_pre_remove(vm, host, c);
+        with_state_mut(|s| {
+            s.page.append_child(frag, c);
+        });
+    }
+    if let Some(lp) = last_partial {
+        let lp_ty = with_state(|s| s.page.node_type(lp));
+        if is_char_data_type(lp_ty) {
+            let clone = with_state_mut(|s| range_clone_part(&mut s.page, ec, 0, eo));
+            range_append_fragment_child(frag, clone);
+            range_replace_data(vm, host, ec, 0, eo, "")?;
+        } else {
+            let clone = range_clone_node(vm, host, lp, false);
+            range_append_fragment_child(frag, clone);
+            range_extract_into(vm, host, clone, lp, 0, ec, eo, None)?;
+        }
+    }
+    Ok(())
 }
 
 fn range_extract_contents(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    args: &[Value],
+    _args: &[Value],
 ) -> Result<Value, JsError> {
-    let result = range_clone_contents(vm, host, this, args)?;
-    range_collapse(vm, host, this, &[Value::TRUE])?;
-    Ok(result)
+    let obj = this_obj(this)?;
+    let (sc, so, ec, eo) = range_bounds(vm, host, obj)?;
+    let frag = with_state_mut(|s| s.page.create_document_fragment());
+    if let (RangeNode::Node(sn), RangeNode::Node(en)) = (sc, ec) {
+        range_extract_into(vm, host, frag, sn, so, en, eo, Some(obj))?;
+    }
+    Ok(wrap_node_value(vm, frag))
+}
+
+fn collect_nodes_to_remove(
+    page: &crate::traits::WavePage,
+    node: NodeId,
+    sc: NodeId,
+    so: usize,
+    ec: NodeId,
+    eo: usize,
+    out: &mut Vec<NodeId>,
+) {
+    for child in page.child_nodes(node) {
+        if range_node_contained(page, child, sc, so, ec, eo) {
+            out.push(child);
+        } else {
+            collect_nodes_to_remove(page, child, sc, so, ec, eo, out);
+        }
+    }
+}
+
+fn range_delete_bounds(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    sc: NodeId,
+    so: usize,
+    ec: NodeId,
+    eo: usize,
+    range_obj: Option<ObjectId>,
+) -> Result<(), JsError> {
+    if sc == ec && so == eo {
+        return Ok(());
+    }
+    let (sc_ty, ec_ty) = with_state(|s| (s.page.node_type(sc), s.page.node_type(ec)));
+    if sc == ec && is_char_data_type(sc_ty) {
+        range_replace_data(vm, host, sc, so, eo.saturating_sub(so), "")?;
+        return Ok(());
+    }
+    let Some(common) = with_state(|s| range_common_ancestor_light(&s.page, sc, ec)) else {
+        return Ok(());
+    };
+    let mut nodes_to_remove = Vec::new();
+    with_state(|s| {
+        collect_nodes_to_remove(&s.page, common, sc, so, ec, eo, &mut nodes_to_remove);
+    });
+    let (new_node, new_offset) = with_state(|s| {
+        let page = &s.page;
+        if light_is_inclusive_ancestor(page, sc, ec) {
+            (sc, so)
+        } else {
+            let mut reference = sc;
+            loop {
+                match light_parent_node(page, reference) {
+                    Some(p) if !light_is_inclusive_ancestor(page, p, ec) => reference = p,
+                    Some(p) => {
+                        let index = node_child_index(page, p, reference);
+                        break (p, index + 1);
+                    }
+                    None => break (sc, so),
+                }
+            }
+        }
+    });
+    if let Some(range_obj) = range_obj {
+        set_hidden_range_node(
+            vm,
+            host,
+            range_obj,
+            "__ks_start_container",
+            RangeNode::Node(new_node),
+        )?;
+        set_hidden(
+            vm,
+            host,
+            range_obj,
+            "__ks_start_offset",
+            Value::from_u32(new_offset as u32),
+        )?;
+        set_hidden_range_node(
+            vm,
+            host,
+            range_obj,
+            "__ks_end_container",
+            RangeNode::Node(new_node),
+        )?;
+        set_hidden(
+            vm,
+            host,
+            range_obj,
+            "__ks_end_offset",
+            Value::from_u32(new_offset as u32),
+        )?;
+    }
+    if is_char_data_type(sc_ty) {
+        let len = with_state(|s| range_char_data_len(&s.page, sc));
+        range_replace_data(vm, host, sc, so, len.saturating_sub(so), "")?;
+    }
+    for node in nodes_to_remove {
+        run_node_pre_remove(vm, host, node);
+        let parent = with_state(|s| light_parent_node(&s.page, node));
+        if let Some(parent) = parent {
+            with_state_mut(|s| {
+                s.page.remove_child(parent, node);
+            });
+        }
+    }
+    if is_char_data_type(ec_ty) {
+        range_replace_data(vm, host, ec, 0, eo, "")?;
+    }
+    Ok(())
 }
 
 fn range_delete_contents(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    args: &[Value],
+    _args: &[Value],
 ) -> Result<Value, JsError> {
-    range_collapse(vm, host, this, &[Value::TRUE])?;
-    let _ = args;
+    let obj = this_obj(this)?;
+    let (sc, so, ec, eo) = range_bounds(vm, host, obj)?;
+    if let (RangeNode::Node(sn), RangeNode::Node(en)) = (sc, ec) {
+        range_delete_bounds(vm, host, sn, so, en, eo, Some(obj))?;
+    }
     Ok(Value::UNDEFINED)
+}
+
+fn adjust_data_offset(offset: usize, replace_at: usize, count: usize, new_len: usize) -> usize {
+    if offset > replace_at && offset <= replace_at.saturating_add(count) {
+        replace_at
+    } else if offset > replace_at.saturating_add(count) {
+        offset + new_len - count
+    } else {
+        offset
+    }
+}
+
+fn range_live_replace_data(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    replace_at: usize,
+    count: usize,
+    new_len: usize,
+) {
+    let Ok(ranges_val) = registry_get(vm, host, "liveRanges") else {
+        return;
+    };
+    if !ranges_val.is_object() {
+        return;
+    }
+    let len = array_len(vm, host, ranges_val);
+    for i in 0..len {
+        let Ok(range_val) = get_element(vm, host, ranges_val, Value::from_i32(i as i32)) else {
+            continue;
+        };
+        let Some(range_obj) = range_val.as_object() else {
+            continue;
+        };
+        let Ok((sc, so, ec, eo)) = range_bounds(vm, host, range_obj) else {
+            continue;
+        };
+        let mut start = (sc, so);
+        let mut end = (ec, eo);
+        let mut changed = false;
+        if matches!(sc, RangeNode::Node(n) if n == node) {
+            let adjusted = adjust_data_offset(so, replace_at, count, new_len);
+            if adjusted != so {
+                start.1 = adjusted;
+                changed = true;
+            }
+        }
+        if matches!(ec, RangeNode::Node(n) if n == node) {
+            let adjusted = adjust_data_offset(eo, replace_at, count, new_len);
+            if adjusted != eo {
+                end.1 = adjusted;
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = set_hidden_range_node(vm, host, range_obj, "__ks_start_container", start.0);
+            let _ = set_hidden(
+                vm,
+                host,
+                range_obj,
+                "__ks_start_offset",
+                Value::from_u32(start.1 as u32),
+            );
+            let _ = set_hidden_range_node(vm, host, range_obj, "__ks_end_container", end.0);
+            let _ = set_hidden(
+                vm,
+                host,
+                range_obj,
+                "__ks_end_offset",
+                Value::from_u32(end.1 as u32),
+            );
+        }
+    }
+}
+
+fn range_replace_data(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    replace_at: usize,
+    count: usize,
+    replacement: &str,
+) -> Result<(), JsError> {
+    let new_len = replacement.encode_utf16().count();
+    range_live_replace_data(vm, host, node, replace_at, count, new_len);
+    let new_data = with_state(|s| {
+        let data = range_node_text(&s.page, node);
+        let mut out = String::new();
+        out.push_str(&slice_units(&data, 0, Some(replace_at)));
+        out.push_str(replacement);
+        out.push_str(&slice_units(&data, replace_at.saturating_add(count), None));
+        out
+    });
+    with_state_mut(|s| {
+        s.page.set_data(node, &new_data);
+    });
+    Ok(())
 }
 
 fn range_insert_node(
@@ -6449,6 +7665,34 @@ fn range_surround_contents(
             "Cannot insert into an Attr node.",
         ));
     }
+    if let (RangeNode::Node(sn), RangeNode::Node(en)) = (sc, ec)
+        && with_state(|s| {
+            let page = &s.page;
+            let Some(common) = range_common_ancestor_light(page, sn, en) else {
+                return false;
+            };
+            for start in [sn, en] {
+                let mut cur = Some(start);
+                while let Some(n) = cur {
+                    if n == common {
+                        break;
+                    }
+                    if page.node_type(n) != 3 {
+                        return true;
+                    }
+                    cur = light_parent_node(page, n);
+                }
+            }
+            false
+        })
+    {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "A non-Text node is partially contained in the range.",
+        ));
+    }
     let frag_val = range_extract_contents(vm, host, this, args)?;
     let kids = with_state(|s| s.page.child_nodes(new_id));
     for k in kids {
@@ -6483,23 +7727,6 @@ fn range_create_contextual_fragment(
     Ok(wrap_node_value(vm, frag))
 }
 
-fn node_rank(page: &crate::traits::WavePage, target: NodeId) -> u32 {
-    let root = page.get_root_node(target);
-    let mut stack = vec![root];
-    let mut rank = 0u32;
-    while let Some(node) = stack.pop() {
-        if node == target {
-            return rank;
-        }
-        rank += 1;
-        let kids = page.child_nodes(node);
-        for k in kids.into_iter().rev() {
-            stack.push(k);
-        }
-    }
-    rank
-}
-
 fn range_compare_boundary_points(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -6507,8 +7734,9 @@ fn range_compare_boundary_points(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let how = value_to_number(vm, host, arg(args, 0)).unwrap_or(0.0) as i32;
-    if !(0..=3).contains(&how) {
+    let how_num = value_to_number(vm, host, arg(args, 0)).unwrap_or(0.0);
+    let how = webidl_unsigned_short(how_num);
+    if how > 3 {
         return Err(throw_dom_exception(
             vm,
             host,
@@ -6684,6 +7912,284 @@ fn range_detach(
     Ok(Value::UNDEFINED)
 }
 
+fn range_char_data_this(vm: &Vm, this: Value) -> Option<NodeId> {
+    let node = WaveWindState::unwrap_node(vm, this)?;
+    let ty = with_state(|s| s.page.node_type(node));
+    is_char_data_type(ty).then_some(node)
+}
+
+fn range_node_len_now(node: NodeId) -> usize {
+    with_state(|s| range_node_length_light(&s.page, node))
+}
+
+fn char_data_get_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    call_original_method(vm, host, this, args, "origCharDataGet")
+}
+
+fn char_data_set_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = range_char_data_this(vm, this);
+    let old_len = node.map(range_node_len_now);
+    let result = call_original_method(vm, host, this, args, "origCharDataSet")?;
+    if let (Some(node), Some(old_len)) = (node, old_len) {
+        let new_len = range_node_len_now(node);
+        range_live_replace_data(vm, host, node, 0, old_len, new_len);
+    }
+    Ok(result)
+}
+
+fn node_text_content_get_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    call_original_method(vm, host, this, args, "origNodeTextContentGet")
+}
+
+fn node_text_content_set_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = range_char_data_this(vm, this);
+    let old_len = node.map(range_node_len_now);
+    let result = call_original_method(vm, host, this, args, "origNodeTextContentSet")?;
+    if let (Some(node), Some(old_len)) = (node, old_len) {
+        let new_len = range_node_len_now(node);
+        range_live_replace_data(vm, host, node, 0, old_len, new_len);
+    }
+    Ok(result)
+}
+
+fn node_node_value_get_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    call_original_method(vm, host, this, args, "origNodeValueGet")
+}
+
+fn node_node_value_set_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = range_char_data_this(vm, this);
+    let old_len = node.map(range_node_len_now);
+    let result = call_original_method(vm, host, this, args, "origNodeValueSet")?;
+    if let (Some(node), Some(old_len)) = (node, old_len) {
+        let new_len = range_node_len_now(node);
+        range_live_replace_data(vm, host, node, 0, old_len, new_len);
+    }
+    Ok(result)
+}
+
+fn char_data_append_data_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = range_char_data_this(vm, this);
+    let old_len = node.map(range_node_len_now);
+    let result = call_original_method(vm, host, this, args, "origCharAppendData")?;
+    if let (Some(node), Some(old_len)) = (node, old_len) {
+        let new_len = range_node_len_now(node);
+        let added = new_len.saturating_sub(old_len);
+        range_live_replace_data(vm, host, node, old_len, 0, added);
+    }
+    Ok(result)
+}
+
+fn char_data_insert_data_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = range_char_data_this(vm, this);
+    let old_len = node.map(range_node_len_now);
+    let offset_num = value_to_number(vm, host, arg(args, 0)).unwrap_or(0.0);
+    let offset = webidl_unsigned_long(offset_num) as usize;
+    let result = call_original_method(vm, host, this, args, "origCharInsertData")?;
+    if let (Some(node), Some(old_len)) = (node, old_len) {
+        let new_len = range_node_len_now(node);
+        let added = new_len.saturating_sub(old_len);
+        range_live_replace_data(vm, host, node, offset, 0, added);
+    }
+    Ok(result)
+}
+
+fn char_data_delete_data_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = range_char_data_this(vm, this);
+    let old_len = node.map(range_node_len_now);
+    let offset_num = value_to_number(vm, host, arg(args, 0)).unwrap_or(0.0);
+    let count_num = value_to_number(vm, host, arg(args, 1)).unwrap_or(0.0);
+    let offset = webidl_unsigned_long(offset_num) as usize;
+    let count = webidl_unsigned_long(count_num) as usize;
+    let result = call_original_method(vm, host, this, args, "origCharDeleteData")?;
+    if let (Some(node), Some(old_len)) = (node, old_len) {
+        let clamped = count.min(old_len.saturating_sub(offset));
+        range_live_replace_data(vm, host, node, offset, clamped, 0);
+    }
+    Ok(result)
+}
+
+fn char_data_replace_data_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = range_char_data_this(vm, this);
+    let old_len = node.map(range_node_len_now);
+    let offset_num = value_to_number(vm, host, arg(args, 0)).unwrap_or(0.0);
+    let count_num = value_to_number(vm, host, arg(args, 1)).unwrap_or(0.0);
+    let offset = webidl_unsigned_long(offset_num) as usize;
+    let count = webidl_unsigned_long(count_num) as usize;
+    let result = call_original_method(vm, host, this, args, "origCharReplaceData")?;
+    if let (Some(node), Some(old_len)) = (node, old_len) {
+        let new_len = range_node_len_now(node);
+        let clamped = count.min(old_len.saturating_sub(offset));
+        let replacement_len = new_len.saturating_add(clamped).saturating_sub(old_len);
+        range_live_replace_data(vm, host, node, offset, clamped, replacement_len);
+    }
+    Ok(result)
+}
+
+fn char_data_split_text_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node =
+        WaveWindState::unwrap_node(vm, this).filter(|&n| with_state(|s| s.page.node_type(n) == 3));
+    let old_len = node.map(range_node_len_now);
+    let parent_info = node.and_then(|n| {
+        with_state(|s| {
+            let parent = light_parent_node(&s.page, n)?;
+            let index = node_child_index(&s.page, parent, n);
+            Some((parent, index))
+        })
+    });
+    let result = call_original_method(vm, host, this, args, "origCharSplitText")?;
+    if let (Some(old_node), Some(old_len)) = (node, old_len)
+        && let Some(new_node) = WaveWindState::unwrap_node(vm, result)
+    {
+        let offset = range_node_len_now(old_node);
+        range_live_split_text(vm, host, old_node, old_len, offset, parent_info, new_node);
+    }
+    Ok(result)
+}
+
+fn install_character_data_range_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    if let Some(character_data) = proto_of_global(vm, host, "CharacterData").ok().flatten() {
+        let key = str_value(vm, "data");
+        if let Ok(Some(desc)) =
+            get_own_property_desc(vm, host, Value::from_object(character_data), key)
+            && let (Some(getter), Some(setter)) = (desc.get, desc.set)
+        {
+            let _ = registry_set(vm, host, "origCharDataGet", getter);
+            let _ = registry_set(vm, host, "origCharDataSet", setter);
+            install_accessor(
+                vm,
+                host,
+                character_data,
+                "data",
+                Some(char_data_get_override),
+                Some(char_data_set_override),
+            );
+        }
+        for (orig_key, name, wrapper) in [
+            (
+                "origCharAppendData",
+                "appendData",
+                char_data_append_data_override as NativeFnPtr,
+            ),
+            (
+                "origCharInsertData",
+                "insertData",
+                char_data_insert_data_override as NativeFnPtr,
+            ),
+            (
+                "origCharDeleteData",
+                "deleteData",
+                char_data_delete_data_override as NativeFnPtr,
+            ),
+            (
+                "origCharReplaceData",
+                "replaceData",
+                char_data_replace_data_override as NativeFnPtr,
+            ),
+            (
+                "origCharSplitText",
+                "splitText",
+                char_data_split_text_override as NativeFnPtr,
+            ),
+        ] {
+            if let Ok(original) = get_prop_named(vm, host, Value::from_object(character_data), name)
+            {
+                let _ = registry_set(vm, host, orig_key, original);
+                install_method(vm, host, character_data, name, wrapper);
+            }
+        }
+    }
+    if let Some(node_proto) = proto_of_global(vm, host, "Node").ok().flatten() {
+        for (name, get_key, set_key, get_wrapper, set_wrapper) in [
+            (
+                "textContent",
+                "origNodeTextContentGet",
+                "origNodeTextContentSet",
+                node_text_content_get_override as NativeFnPtr,
+                node_text_content_set_override as NativeFnPtr,
+            ),
+            (
+                "nodeValue",
+                "origNodeValueGet",
+                "origNodeValueSet",
+                node_node_value_get_override as NativeFnPtr,
+                node_node_value_set_override as NativeFnPtr,
+            ),
+        ] {
+            let key = str_value(vm, name);
+            if let Ok(Some(desc)) =
+                get_own_property_desc(vm, host, Value::from_object(node_proto), key)
+                && let (Some(getter), Some(setter)) = (desc.get, desc.set)
+            {
+                let _ = registry_set(vm, host, get_key, getter);
+                let _ = registry_set(vm, host, set_key, setter);
+                install_accessor(
+                    vm,
+                    host,
+                    node_proto,
+                    name,
+                    Some(get_wrapper),
+                    Some(set_wrapper),
+                );
+            }
+        }
+    }
+}
+
 fn install_range(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
     with_state_mut(|s| s.protos.range = Some(proto));
@@ -6813,6 +8319,7 @@ fn install_range(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             false,
         );
     }
+    install_character_data_range_overrides(vm, host);
 }
 
 // Selection
@@ -7253,6 +8760,11 @@ fn selection_set_base_and_extent(
     let anchor_offset = range_arg_offset(vm, host, args, 1) as u32;
     let focus = unwrap_range_node(vm, host, arg(args, 2))?;
     let focus_offset = range_arg_offset(vm, host, args, 3) as u32;
+    let (focus, focus_offset) = if range_nodes_same_root(vm, host, anchor, focus) {
+        (focus, focus_offset)
+    } else {
+        (anchor, anchor_offset)
+    };
     let range = create_range_impl(vm, host)?;
     set_hidden_range_node(vm, host, range, "__ks_start_container", anchor)?;
     set_hidden(
