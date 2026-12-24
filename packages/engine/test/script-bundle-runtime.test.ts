@@ -652,6 +652,42 @@ describe("interleaved defer and module runtime order", () => {
     });
   });
 
+  it("keeps earlier window writes visible to names a later defer batch declares", async () => {
+    const globals = await bootBundleAndCollectGlobals(
+      [
+        classic(`
+          globalThis.dataLayer = [];
+          dataLayer.push("classic");
+        `),
+        module_(`
+          globalThis.React = { v: 1 };
+          globalThis.__moduleSaw = globalThis.dataLayer.length;
+        `),
+        classic("", {
+          src: "/d.js",
+          defer: true,
+          prefetchedSource: `
+            const React = globalThis.React;
+            let dataLayer = globalThis.dataLayer;
+            dataLayer.push("defer");
+            globalThis.__deferSaw = React && React.v;
+          `,
+        }),
+        module_(`
+          globalThis.__afterDefer = { react: globalThis.React && globalThis.React.v, dl: globalThis.dataLayer };
+        `),
+      ],
+      ["__moduleSaw", "__deferSaw", "__afterDefer", "__pushedExceptions"],
+    );
+    expect(globals.__pushedExceptions).toEqual({ kind: "undefined" });
+    expect(globals.__moduleSaw).toEqual({ kind: "number", value: 1 });
+    expect(globals.__deferSaw).toEqual({ kind: "number", value: 1 });
+    expect(globals.__afterDefer).toEqual({
+      kind: "object",
+      value: { react: 1, dl: ["classic", "defer"] },
+    });
+  });
+
   it("settles run() and later steps when a classic body returns early", async () => {
     const globals = await bootBundleAndCollectGlobals(
       [

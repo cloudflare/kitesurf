@@ -769,17 +769,15 @@ ${debugExitSnippet()}
         emit(part);
       }
     };
-    const installedAccessors = new Set<string>();
-    const newAccessorsFor = (names: Iterable<string>): string => {
-      const fresh: string[] = [];
-      for (const name of names) {
-        if (installedAccessors.has(name)) continue;
-        installedAccessors.add(name);
-        fresh.push(name);
-      }
-      return lexicalGlobalAccessorSource(fresh);
-    };
-    const regularAccessorsNow = newAccessorsFor(regularAccessor);
+    // Every batch's names are driver locals from the start, so install all their accessors
+    // before any page script runs. An earlier `window.X = v` then lands in the local the bare
+    // name reads, and a later batch never replaces a live `window.X` with a getter over an
+    // undefined local. This matches the single-bundle path, which installs them all up front.
+    const allAccessorNames = new Set(regularAccessor);
+    for (const batch of builtDeferBatches) {
+      for (const name of batch.accessorNames) allAccessorNames.add(name);
+    }
+    const regularAccessorsNow = lexicalGlobalAccessorSource(allAccessorNames);
     const regularRunBodyLen =
       preNavPrelude.length +
       regularAccessorsNow.length +
@@ -822,7 +820,6 @@ ${debugExitSnippet()}
     for (const batch of builtDeferBatches) {
       emit("await __ks_checkpoint();\n");
       emit("try {\n");
-      emit(newAccessorsFor(batch.accessorNames));
       emitSegments(batch.acc, batch.segMeta);
       emit("} catch (__ks_phase_error) {\n");
       emit("  __ks_settle_phase(false, __ks_phase_error);\n");
