@@ -25,6 +25,7 @@ impl Clone for Vm {
             lazy_compiled_bytes: self.lazy_compiled_bytes,
             bigint_scratch: self.bigint_scratch.clone(),
             active_sort: None,
+            active_replace: None,
             intrinsics: self.intrinsics,
             atom_prototype: self.atom_prototype,
             atom_constructor: self.atom_constructor,

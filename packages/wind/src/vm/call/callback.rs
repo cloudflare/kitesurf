@@ -29,6 +29,10 @@ use super::{
     push_invoke_frame,
 };
 
+#[path = "replace.rs"]
+mod replace;
+pub(crate) use replace::{ActiveReplace, replace_in_loop};
+
 /// A function together with the receiver of all its calls. Built-ins get one from
 /// `with_callback`, whose guard covers every call that is made with it.
 pub(crate) struct Callback {
@@ -39,12 +43,12 @@ pub(crate) struct Callback {
 
 /// A function whose calls need a frame and nothing else. Generators, async functions, classes,
 /// proxies and native functions do more, and leave each call to `call_value`.
-struct Direct {
+pub(super) struct Direct {
     closure: ObjectId,
     chunk: ChunkId,
-    this: Value,
-    params: u16,
-    bound: SmallVec<[Value; 8]>,
+    pub(super) this: Value,
+    pub(super) params: u16,
+    pub(super) bound: SmallVec<[Value; 8]>,
 }
 
 /// What a function sees as `this`, if that is the same in every call. A sloppy function gets a
@@ -70,7 +74,7 @@ pub(super) fn missing_code(vm: &mut Vm, callee: Value) -> JsError {
 }
 
 impl Direct {
-    fn new(vm: &mut Vm, callee: Value, this: Value) -> Option<Self> {
+    pub(super) fn new(vm: &mut Vm, callee: Value, this: Value) -> Option<Self> {
         let mut closure = callee.as_object()?;
         let mut this = this;
         let mut bound = SmallVec::new();
@@ -92,7 +96,7 @@ impl Direct {
     /// Pushes a frame, and looks the function up again for each. That also finds out about code
     /// that is gone before there is a frame to clean up.
     #[inline(always)]
-    fn push<const N: usize>(
+    pub(super) fn push<const N: usize>(
         &self,
         vm: &mut Vm,
         args: [Value; N],
@@ -254,9 +258,9 @@ fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
 
 /// Protects all calls of a loop the way `call_value` protects a single one: a panic leaves no
 /// frame behind, and the calls count as one more level of native recursion.
-struct LoopGuard<'a> {
-    run: VmRunGuard<'a>,
-    entered: bool,
+pub(super) struct LoopGuard<'a> {
+    pub(super) run: VmRunGuard<'a>,
+    pub(super) entered: bool,
 }
 
 impl Drop for LoopGuard<'_> {
@@ -480,7 +484,7 @@ fn step_sort_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     } else if value.is_f64() {
         value.as_f64_unchecked() < 0.0
     } else {
-        return false;
+        return replace::step_replace_fast(vm, reg_base, value);
     };
     let rounds = vm.tier_up.rounds.wrapping_add(1);
     if (rounds & (TIER_UP_BACK_EDGES - 1)) == 0 || vm.heap.call_limit() == 0 {
