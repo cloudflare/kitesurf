@@ -47,3 +47,16 @@ folder layout, so take them as a pattern: paths, locks and the choice of a workt
 Rivals: QuickJS `d73189dd` as built for zoo.js.org; JavaScriptCore 331443@main from
 webkitgtk.org/jsc-built-products/x86_64/release (bundles stay there for about a month), started
 with `--useJIT=0`; workerd 1.20261217.1.
+
+## Sharing one machine between many worktrees
+
+`scripts/checks.sh` is what every task runs instead of Bazel itself. The folder `WIND_WORK` holds
+the worktrees of the tasks and these shared ones, which are made once and stay loaded:
+
+- `lanes/check-1` to `check-4`: lint takes 4, 1, 2, 3 in this order, tests take 2, 3, 4, so a check
+  of one minute never waits behind tests on all places. `lanes/*-line.lock` keeps the order of arrival.
+- `base`, `weak`, `place-3`, `place-4`: one measurement each, about 650 MB of memory per place.
+- `update`, `roots`, `build-3`, `build-4`: `scripts/build.sh` builds the engines there.
+
+The state of a task, uncommitted edits included, becomes a commit that no branch names
+(`snapshot`). The same content always has the same hash, so an engine is built once and reused.
