@@ -21,7 +21,9 @@ pub(crate) fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(Fragmen
     let Some(root) = tree.root() else {
         return;
     };
-    let mut stack = vec![root];
+    let mut stack: SmallVec<[FragmentId; 32]> = SmallVec::new();
+    let mut children: SmallVec<[FragmentId; 8]> = SmallVec::new();
+    stack.push(root);
     while let Some(id) = stack.pop() {
         #[cfg(test)]
         crate::lookup_steps::record();
@@ -29,15 +31,13 @@ pub(crate) fn walk_fragments(tree: &FragmentTree, visit: &mut impl FnMut(Fragmen
             continue;
         };
         visit(id, fragment);
-        let mut children = Vec::new();
+        children.clear();
         let mut child = fragment.first_child;
         while let Some(child_id) = child {
             children.push(child_id);
             child = tree.get(child_id).and_then(|node| node.next_sibling);
         }
-        for child_id in children.into_iter().rev() {
-            stack.push(child_id);
-        }
+        stack.extend(children.iter().rev().copied());
     }
 }
 
@@ -293,12 +293,12 @@ fn collect_hit_participants(
     let Some(owner) = tree.get(parent).filter(|owner| !owner.skips_contents()) else {
         return;
     };
-    let children: Vec<FragmentId> = match parent_offset.scrolled {
+    let children: SmallVec<[FragmentId; 8]> = match parent_offset.scrolled {
         Some((_, oy)) => {
             let local = walk.point.1 - oy;
             match tree.child_index().get(parent) {
                 Some(index) => {
-                    let mut children = Vec::new();
+                    let mut children = SmallVec::new();
                     index.visit_rev(local as f32 - 8.0, local as f32 + 8.0, |id| {
                         children.push(id);
                     });
@@ -381,7 +381,7 @@ pub(crate) fn hit_candidates<'a>(
     hit_point: PhysicalPoint,
     scroll: &'a ScrollState,
 ) -> impl Iterator<Item = HitTestResult> + 'a {
-    let mut order = Vec::new();
+    let mut order = Vec::with_capacity(32);
     let root = tree.root().and_then(|id| Some((id, tree.get(id)?)));
     if let Some((id, fragment)) = root {
         let walk = HitWalk {
@@ -566,6 +566,7 @@ fn text_run_rects_for_line(
     tree: &FragmentTree,
     node: NodeId,
     line: &LineBox,
+    matrix: [f32; 6],
     out: &mut Vec<PhysicalRect>,
 ) {
     for item in tree.line_items(line) {
@@ -578,7 +579,8 @@ fn text_run_rects_for_line(
         } = item
         {
             if *nid == node {
-                out.push(rect(*x, *y, *width, line.rect.height));
+                let local = rect(*x, *y, *width, line.rect.height);
+                out.push(transform_local_rect(matrix, local));
             }
         }
     }
@@ -599,9 +601,7 @@ pub fn text_node_rect(
             continue;
         };
         for line in tree.lines_for(fragment) {
-            let mut local = Vec::new();
-            text_run_rects_for_line(tree, node, line, &mut local);
-            rects.extend(local.into_iter().map(|r| transform_local_rect(matrix, r)));
+            text_run_rects_for_line(tree, node, line, matrix, &mut rects);
         }
     }
     union_rects(rects.into_iter())
@@ -614,7 +614,7 @@ fn union_optional(current: Option<PhysicalRect>, next: PhysicalRect) -> Option<P
 fn inline_line_rect(tree: &FragmentTree, node: NodeId, line: &LineBox) -> Option<PhysicalRect> {
     let items = tree.line_items(line);
     let mut bounds = None;
-    let mut decorations: Vec<(f32, f32)> = Vec::new();
+    let mut decorations: SmallVec<[(f32, f32); 4]> = SmallVec::new();
     for item in items {
         match item {
             LineItem::TextRun {
@@ -794,16 +794,23 @@ fn child_overflow_extent(tree: &FragmentTree, frag_id: FragmentId) -> (f32, f32)
 
 /// Every sticky fragment and its DOM node id.
 pub fn sticky_nodes(tree: &FragmentTree) -> Vec<(FragmentId, Option<NodeId>)> {
-    let mut out = Vec::new();
+    // A sticky payload always indexes a pushed constraint, so no constraint means no stickies.
+    if tree.sticky(0).is_none() {
+        return Vec::new();
+    }
+    let mut out: SmallVec<[(FragmentId, Option<NodeId>); 4]> = SmallVec::new();
     walk_fragments(tree, &mut |id, fragment| {
         if matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
             out.push((id, fragment.node_id));
         }
     });
-    out
+    out.into_vec()
 }
 
 fn sticky_fragment_for(tree: &FragmentTree, node: NodeId) -> Option<FragmentId> {
+    if tree.sticky(0).is_none() {
+        return None;
+    }
     tree.fragments_for_node(node)
         .iter()
         .copied()
