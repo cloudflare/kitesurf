@@ -7,7 +7,6 @@
 use std::fmt::Write as _;
 use std::mem::size_of;
 
-use rustc_hash::FxHashMap;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 use wave_text::font_choice::fnv1a;
@@ -15,7 +14,7 @@ use wave_text::TextContext;
 
 use super::dirty::Marks;
 use super::flow::Frame;
-use super::island::{node_boxes, Island, Islands, OldLayout};
+use super::island::{node_boxes, Island, Islands, NodeBoxes, OldLayout};
 use super::kept::Kept;
 use super::record::{
     BlockRecord, Origin, ParagraphRecord, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_ISLAND,
@@ -104,7 +103,7 @@ pub struct SweepProbe {
     /// What a counted run did, as JSON.
     work: Option<String>,
     /// Node to box of the layout that the last sweep read.
-    box_ids: FxHashMap<NodeId, BoxId>,
+    box_ids: NodeBoxes,
 }
 
 fn bits(rect: PhysicalRect) -> [u32; 4] {
@@ -269,7 +268,7 @@ impl SweepProbe {
             self.generation,
         );
         (self.stops, self.state_bytes) = (0, 0);
-        self.box_ids = FxHashMap::default();
+        self.box_ids = NodeBoxes::default();
         let box_ids = node_boxes(&engine.boxes);
         let old = OldLayout {
             boxes: &engine.boxes,

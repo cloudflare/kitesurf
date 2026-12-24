@@ -12,7 +12,7 @@ use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
 use super::dirty::{self, Marks};
-use super::island::{node_boxes, Islands, OldLayout};
+use super::island::{node_boxes, Islands, NodeBoxes, OldLayout};
 use super::kept::Kept;
 use super::probe::marked_below;
 use super::record::{
@@ -184,15 +184,15 @@ impl LayoutEngine {
         text: &mut TextContext,
         records: &Records,
         viewport: PhysicalSize,
-        box_ids: &FxHashMap<NodeId, BoxId>,
+        box_ids: &NodeBoxes,
     ) -> Result<FragmentId, String> {
         let boxes = &self.boxes;
         let mut rank = vec![0u32; boxes.len()];
-        let mut splits: FxHashMap<NodeId, BoxId> = FxHashMap::default();
+        let mut splits = NodeBoxes::default();
         for (index, id) in BoxWalk::new(boxes).enumerate() {
             rank[id.index() as usize] = index as u32;
             if let Some(node) = boxes.split_block_node(id) {
-                splits.entry(node).or_insert(id);
+                splits.insert_if_vacant(node, id);
             }
         }
         let mut box_of: Vec<Option<BoxId>> = vec![None; records.blocks.len() as usize];
@@ -213,7 +213,7 @@ impl LayoutEngine {
                 Some(found) => found,
                 None => {
                     let taken = box_ids
-                        .get(&block.node)
+                        .get(block.node)
                         .is_some_and(|id| used.get(id.index() as usize).copied().unwrap_or(false));
                     if taken {
                         skip_duplicate[id as usize] = true;
@@ -947,13 +947,13 @@ fn island_space(
     space
 }
 
-fn split_leaf_box(boxes: &BoxTree, splits: &FxHashMap<NodeId, BoxId>, id: BoxId) -> BoxId {
+fn split_leaf_box(boxes: &BoxTree, splits: &NodeBoxes, id: BoxId) -> BoxId {
     let node = boxes.get(id).and_then(|node| node.node_id);
     if boxes
         .get(id)
         .is_some_and(|node| node.kind == BoxKind::Inline)
     {
-        if let Some(found) = node.and_then(|node| splits.get(&node).copied()) {
+        if let Some(found) = node.and_then(|node| splits.get(node)) {
             return found;
         }
     }
@@ -968,10 +968,10 @@ fn mark_used(used: &mut [bool], id: BoxId) {
 
 fn find_box(
     boxes: &BoxTree,
-    box_ids: &FxHashMap<NodeId, BoxId>,
+    box_ids: &NodeBoxes,
     box_of: &[Option<BoxId>],
     used: &[bool],
-    splits: &FxHashMap<NodeId, BoxId>,
+    splits: &NodeBoxes,
     block: &BlockRecord,
 ) -> Option<BoxId> {
     let parent = (block.parent != NO_RECORD)
@@ -1006,10 +1006,10 @@ fn find_box(
             .and_then(|parent| boxes.children(parent).find(|&id| matches(id)))
             .or_else(|| BoxWalk::new(boxes).find(|&id| matches(id)));
     }
-    if let Some(id) = splits.get(&block.node).copied().filter(free) {
+    if let Some(id) = splits.get(block.node).filter(free) {
         return Some(id);
     }
-    if let Some(&id) = box_ids.get(&block.node) {
+    if let Some(id) = box_ids.get(block.node) {
         if free(&id) {
             return Some(id);
         }

@@ -5,7 +5,6 @@
 //! Sizes and effects of what the sweep does not lay out itself. A live leaf is laid out with its
 //! stored constraint space; the probe's old layout is only compared with, after the sweep.
 
-use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use wave_dom::NodeId;
 
@@ -91,12 +90,12 @@ pub(super) struct Island {
 #[derive(Clone, Copy)]
 pub(super) struct OldLayout<'a> {
     pub(super) boxes: &'a BoxTree,
-    pub(super) box_ids: &'a FxHashMap<NodeId, BoxId>,
+    pub(super) box_ids: &'a NodeBoxes,
 }
 
 impl OldLayout<'_> {
     pub(super) fn box_id(&self, node: NodeId) -> Option<BoxId> {
-        self.box_ids.get(&node).copied()
+        self.box_ids.get(node)
     }
 }
 
@@ -138,9 +137,31 @@ impl Iterator for Preorder<'_> {
     }
 }
 
+/// The first box of each node, indexed by the node's arena index.
+#[derive(Debug, Default)]
+pub(super) struct NodeBoxes {
+    slots: Vec<Option<BoxId>>,
+}
+
+impl NodeBoxes {
+    pub(super) fn get(&self, node: NodeId) -> Option<BoxId> {
+        self.slots.get(node.index() as usize).copied().flatten()
+    }
+
+    pub(super) fn insert_if_vacant(&mut self, node: NodeId, id: BoxId) {
+        let slot = node.index() as usize;
+        if slot >= self.slots.len() {
+            self.slots.resize(slot + 1, None);
+        }
+        if self.slots[slot].is_none() {
+            self.slots[slot] = Some(id);
+        }
+    }
+}
+
 /// The first box of each node, in document order.
-pub(super) fn node_boxes(boxes: &BoxTree) -> FxHashMap<NodeId, BoxId> {
-    let mut map = FxHashMap::default();
+pub(super) fn node_boxes(boxes: &BoxTree) -> NodeBoxes {
+    let mut map = NodeBoxes::default();
     let Some(root) = boxes.root() else {
         return map;
     };
@@ -149,7 +170,7 @@ pub(super) fn node_boxes(boxes: &BoxTree) -> FxHashMap<NodeId, BoxId> {
             continue;
         };
         if let Some(node_id) = node.node_id {
-            map.entry(node_id).or_insert(id);
+            map.insert_if_vacant(node_id, id);
         }
     }
     map
