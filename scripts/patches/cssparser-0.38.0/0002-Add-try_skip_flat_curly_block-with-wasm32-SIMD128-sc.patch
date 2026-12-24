@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 83fa289dfae84ec3a7bd2224c7608e32a219d284 Mon Sep 17 00:00:00 2001
 From: bpereira <bpereira@cloudflare.com>
 Date: Thu, 24 Dec 2026 07:26:36 +0000
 Subject: [PATCH] Add try_skip_flat_curly_block with wasm32 SIMD128 scanning
@@ -7,8 +7,8 @@ Subject: [PATCH] Add try_skip_flat_curly_block with wasm32 SIMD128 scanning
 Signed-off-by: bpereira <bpereira@cloudflare.com>
 ---
  src/parser.rs    |  11 ++
- src/tokenizer.rs | 505 ++++++++++++++++++++++++++++++++++++++++++++++-
- 2 files changed, 515 insertions(+), 1 deletion(-)
+ src/tokenizer.rs | 477 ++++++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 487 insertions(+), 1 deletion(-)
 
 diff --git a/src/parser.rs b/src/parser.rs
 index ce45379..167cd7f 100644
@@ -33,7 +33,7 @@ index ce45379..167cd7f 100644
      /// Returns the next byte before any `stop_before` delimiter if no block skip is pending.
      #[inline]
 diff --git a/src/tokenizer.rs b/src/tokenizer.rs
-index 1bcf034..a0ae973 100644
+index 1bcf034..488f0c4 100644
 --- a/src/tokenizer.rs
 +++ b/src/tokenizer.rs
 @@ -589,7 +589,6 @@ impl<'a> Tokenizer<'a> {
@@ -66,7 +66,7 @@ index 1bcf034..a0ae973 100644
              match_byte! { self.next_byte_unchecked(),
                  b' ' | b'\t' => {
                      self.advance(1)
-@@ -670,6 +684,376 @@ impl<'a> Tokenizer<'a> {
+@@ -670,6 +684,348 @@ impl<'a> Tokenizer<'a> {
          }
      }
  
@@ -105,24 +105,14 @@ index 1bcf034..a0ae973 100644
 +                b'{' | b'@' | b'\\' => return None,
 +                b'(' => {
 +                    // Only a `url(`-prefixed paren reaches here; the fast scan handles the rest.
-+                    let prev = if pos - 3 > start {
-+                        Some(bytes[pos - 4])
-+                    } else {
-+                        None
-+                    };
-+                    if let Some(prev) = prev {
++                    let prev = (pos > start + 3).then(|| bytes[pos - 4]);
++                    let plain_boundary = match prev {
++                        None => true,
 +                        // A leading `-`, NUL, or non-ASCII byte makes the `url` token
 +                        // boundary ambiguous; fall back to full tokenization.
-+                        if prev == b'-' || prev >= 0x80 || prev == 0 {
-+                            return None;
-+                        }
-+                    }
-+                    let plain_boundary = prev.is_none()
-+                        || prev.is_some_and(|c| {
-+                            !IS_SIMPLE_NAME_BYTE[c as usize]
-+                                && c < 0x80
-+                                && !matches!(c, b'#' | 0)
-+                        });
++                        Some(c) if c == b'-' || c == 0 || c >= 0x80 => return None,
++                        Some(c) => !IS_SIMPLE_NAME_BYTE[c as usize] && c != b'#',
++                    };
 +                    if plain_boundary {
 +                        let mut p = pos + 1;
 +                        while matches!(bytes.get(p), Some(b' ' | b'\t')) {
@@ -241,32 +231,14 @@ index 1bcf034..a0ae973 100644
 +    let mut p = *pos;
 +    loop {
 +        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-+        {
-+            while len - p >= 16 {
-+                let chunk = p;
-+                let mut mask = plain_flat_special_mask(bytes, chunk);
-+                if mask == 0 {
-+                    p += 16;
-+                    continue;
-+                }
-+                while mask != 0 {
-+                    let at = chunk + mask.trailing_zeros() as usize;
-+                    mask &= mask - 1;
-+                    let b = bytes[at];
-+                    if !matches!(b, b'(' | b')' | b'[' | b']') {
-+                        *pos = at;
-+                        return true;
-+                    }
-+                    if b == b'(' && is_url_paren(bytes, start, at) {
-+                        *pos = at;
-+                        return true;
-+                    }
-+                    if !step_flat_bracket(b, stack, depth) {
-+                        return false;
-+                    }
-+                }
-+                p = chunk + 16;
++        while len - p >= 16 {
++            let mask = plain_flat_special_mask(bytes, p);
++            if mask == 0 {
++                p += 16;
++                continue;
 +            }
++            p += mask.trailing_zeros() as usize;
++            break;
 +        }
 +        while let Some(&b) = bytes.get(p) {
 +            if !IS_PLAIN_FLAT_BLOCK_BYTE[b as usize] {
@@ -443,7 +415,7 @@ index 1bcf034..a0ae973 100644
  }
  
  /// A position from the start of the input, counted in UTF-8 bytes.
-@@ -931,6 +1315,25 @@ fn consume_quoted_string<'a>(
+@@ -931,6 +1287,25 @@ fn consume_quoted_string<'a>(
          if tokenizer.is_eof() {
              return Ok(tokenizer.slice_from(start_pos).into());
          }
@@ -469,7 +441,7 @@ index 1bcf034..a0ae973 100644
          match_byte! { tokenizer.next_byte_unchecked(),
              b'"' => {
                  if !single_quote {
-@@ -1103,6 +1506,53 @@ static IS_ASCII_IDENT_BYTE: [bool; 256] = {
+@@ -1103,6 +1478,53 @@ static IS_ASCII_IDENT_BYTE: [bool; 256] = {
      table
  };
  
@@ -523,7 +495,7 @@ index 1bcf034..a0ae973 100644
  // Mask of the 16 bytes at `pos` that are ASCII identifier bytes: `a-z A-Z 0-9 _ -`.
  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
  #[inline]
-@@ -1252,6 +1702,10 @@ fn consume_numeric<'a>(tokenizer: &mut Tokenizer<'a>) -> Token<'a> {
+@@ -1252,6 +1674,10 @@ fn consume_numeric<'a>(tokenizer: &mut Tokenizer<'a>) -> Token<'a> {
          tokenizer.advance(1);
      }
  
@@ -534,7 +506,7 @@ index 1bcf034..a0ae973 100644
      let mut integral_part: f64 = 0.;
      while let Some(digit) = byte_to_decimal_digit(tokenizer.next_byte_unchecked()) {
          integral_part = integral_part * 10. + digit as f64;
-@@ -1323,6 +1777,55 @@ fn consume_numeric<'a>(tokenizer: &mut Tokenizer<'a>) -> Token<'a> {
+@@ -1323,6 +1749,55 @@ fn consume_numeric<'a>(tokenizer: &mut Tokenizer<'a>) -> Token<'a> {
          None
      };
  
@@ -590,3 +562,6 @@ index 1bcf034..a0ae973 100644
      if !tokenizer.is_eof() && tokenizer.next_byte_unchecked() == b'%' {
          tokenizer.advance(1);
          return Percentage {
+-- 
+2.54.0 (Apple Git-157)
+

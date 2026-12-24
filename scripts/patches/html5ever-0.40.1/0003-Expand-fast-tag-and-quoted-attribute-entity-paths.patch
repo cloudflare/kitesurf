@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 904c793f2dfc78d8dbf38a3085e5685389b185b3 Mon Sep 17 00:00:00 2001
 From: bpereira <bpereira@cloudflare.com>
 Date: Wed, 16 Dec 2026 18:25:04 +0000
 Subject: [PATCH] Expand fast-tag and quoted-attribute entity paths
@@ -21,11 +21,11 @@ sites to cut code size and register spills in the hot tag fast path.
 Signed-off-by: bpereira <bpereira@cloudflare.com>
 ---
  src/tokenizer/interface.rs |   19 +
- src/tokenizer/mod.rs       | 1693 ++++++++++++++++++++++++++++----------------
- src/tree_builder/mod.rs    |  357 ++++++----
- src/tree_builder/rules.rs  |  487 ++++++-------
+ src/tokenizer/mod.rs       | 1773 ++++++++++++++++++++++++------------
+ src/tree_builder/mod.rs    |  357 +++++---
+ src/tree_builder/rules.rs  |  487 +++++-----
  src/tree_builder/types.rs  |   63 +-
- 5 files changed, 1635 insertions(+), 984 deletions(-)
+ 5 files changed, 1710 insertions(+), 989 deletions(-)
 
 diff --git a/src/tokenizer/interface.rs b/src/tokenizer/interface.rs
 index 7d6bf64..8c329c6 100644
@@ -58,7 +58,7 @@ index 7d6bf64..8c329c6 100644
      let mut a = a.to_vec();
      let mut b = b.to_vec();
 diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
-index 236569e..4351532 100644
+index 236569e..904b3fd 100644
 --- a/src/tokenizer/mod.rs
 +++ b/src/tokenizer/mod.rs
 @@ -56,6 +56,20 @@ enum FastTagOutcome {
@@ -82,6 +82,24 @@ index 236569e..4351532 100644
  /// The result of invoking the tokenizer once.
  pub enum ProcessResult<Handle> {
      /// The tokenizer should be re-invoked immediately.
+@@ -201,7 +215,7 @@ pub struct Tokenizer<Sink> {
+     fast_attr_spans: RefCell<Vec<(u32, u32, u32, u32, bool, bool)>>,
+ 
+     /// Reusable `(LocalName, val_start, val_end)` scratch buffer for zero-copy fast start tags.
+-    fast_attrs_buf: Cell<Vec<(LocalName, u32, u32)>>,
++    fast_attrs_buf: RefCell<Vec<(LocalName, u32, u32)>>,
+ }
+ 
+ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -238,7 +252,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+             time_in_sink: Cell::new(0),
+             current_line: Cell::new(1),
+             fast_attr_spans: RefCell::new(Vec::new()),
+-            fast_attrs_buf: Cell::new(Vec::new()),
++            fast_attrs_buf: RefCell::new(Vec::new()),
+         }
+     }
+ 
 @@ -740,6 +754,83 @@ macro_rules! eat_exact ( ($me:expr, $input:expr, $pat:expr) => (
      unwrap_or_return!($me.eat($input, $pat, u8::eq), ProcessResult::Suspend)
  ));
@@ -1369,7 +1387,7 @@ index 236569e..4351532 100644
          }
          Some(out)
      }
-@@ -3736,107 +4147,302 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3736,107 +4147,365 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          target_arch = "aarch64",
          all(target_arch = "wasm32", target_feature = "simd128")
      ))]
@@ -1532,10 +1550,7 @@ index 236569e..4351532 100644
 +        }
 +        false
 +    }
- 
--        let bytes = front_buffer.as_bytes();
--        if bytes.len() - start < 3 {
--            return None;
++
 +    #[cfg(any(
 +        target_arch = "x86",
 +        target_arch = "x86_64",
@@ -1548,16 +1563,22 @@ index 236569e..4351532 100644
 +        let rest = bytes.get(i..)?;
 +        if let Some((_, _, consumed)) = Self::decode_fast_semi_entity(rest) {
 +            return Some((i + consumed, true));
-         }
++        }
 +        let skip = Self::literal_attr_amp_skip(rest)?;
 +        Some((i + skip, false))
 +    }
- 
--        // End tag fast path: `</[A-Za-z][A-Za-z0-9-]*>`
--        if bytes[start + 1] == b'/' {
--            let b2 = bytes[start + 2];
--            if !b2.is_ascii_alphabetic() {
--                return None;
++
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64",
++        all(target_arch = "wasm32", target_feature = "simd128")
++    ))]
++    #[inline(never)]
++    fn clear_fast_attrs(buf: &mut Vec<(LocalName, u32, u32)>) {
++        buf.clear();
++    }
++
 +    #[cfg(any(
 +        target_arch = "x86",
 +        target_arch = "x86_64",
@@ -1572,126 +1593,152 @@ index 236569e..4351532 100644
 +        start: usize,
 +        name_end: usize,
 +        tag_has_upper: bool,
++        attr_spans: &[(u32, u32, u32, u32, bool, bool)],
 +        scan: FastAttrScan,
 +    ) -> Option<FastTagOutcome> {
-+        let name_bytes = bytes.get(start + 1..name_end)?;
-+        let attr_spans = self.fast_attr_spans.borrow_mut();
-+        if !scan.any_has_entity {
-+            if Sink::USE_RAW_START_TAG {
-+                if self.sink.try_process_fast_start_tag_raw(
-+                    name_bytes,
-+                    tag_has_upper,
-+                    bytes,
-+                    &attr_spans,
-+                    scan.all_vals_ascii,
-+                    scan.self_closing,
-+                ) {
-+                    return Some(FastTagOutcome::Consumed {
-+                        next_cursor: scan.tag_end,
-+                        extra_lines: scan.extra_lines,
-+                    });
-+                }
-+                let tag = Self::build_tag_from_spans(
-+                    buf,
-+                    start + 1,
-+                    name_end,
-+                    tag_has_upper,
-+                    &attr_spans,
-+                    scan.self_closing,
-+                )?;
-+                return Some(FastTagOutcome::Tag(tag, scan.tag_end, scan.extra_lines));
-             }
--            let mut has_upper = b2.is_ascii_uppercase();
--            let mut end = start + 3;
--            while end < bytes.len() {
--                match TAG_CHAR[bytes[end] as usize] {
--                    1 => end += 1,
--                    2 => {
--                        has_upper = true;
--                        end += 1;
--                    },
--                    _ => break,
-+            let name = Self::intern_ascii_lower(buf, start + 1, name_end, tag_has_upper)?;
-+            if let &[(ns, ne, vs, ve, has_upper, _)] = attr_spans.as_slice() {
-+                drop(attr_spans);
-+                let attr_name =
-+                    Self::intern_ascii_lower(buf, ns as usize, ne as usize, has_upper)?;
-+                let mut one = [(attr_name, vs, ve)];
-+                if self
-+                    .sink
-+                    .try_process_fast_start_tag(&name, buf, &mut one, scan.self_closing)
-+                {
-+                    return Some(FastTagOutcome::Consumed {
-+                        next_cursor: scan.tag_end,
-+                        extra_lines: scan.extra_lines,
-+                    });
-                 }
-+                let tag = Self::build_tag_from_interned(buf, name, &mut one, scan.self_closing);
-+                return Some(FastTagOutcome::Tag(tag, scan.tag_end, scan.extra_lines));
-             }
--            if end >= bytes.len() || bytes[end] != b'>' {
--                return None;
-+            let mut fast_attrs = self.fast_attrs_buf.take();
-+            fast_attrs.clear();
-+            if fast_attrs.capacity() < attr_spans.len() {
-+                fast_attrs.reserve(attr_spans.len());
-+            }
-+            for &(ns, ne, vs, ve, has_upper, _) in attr_spans.iter() {
-+                let Some(attr_name) =
-+                    Self::intern_ascii_lower(buf, ns as usize, ne as usize, has_upper)
-+                else {
-+                    fast_attrs.clear();
-+                    self.fast_attrs_buf.set(fast_attrs);
-+                    return None;
-+                };
-+                fast_attrs.push((attr_name, vs, ve));
-             }
--            if !has_upper && self.sink.try_pop_end_tag(&bytes[start + 2..end]) {
-+            drop(attr_spans);
-+            if self.sink.try_process_fast_start_tag(
-+                &name,
++        if !scan.any_has_entity && !Sink::USE_RAW_START_TAG {
++            return self.finish_interned_start_tag(
 +                buf,
-+                &mut fast_attrs,
++                start,
++                name_end,
++                tag_has_upper,
++                attr_spans,
++                scan,
++            );
++        }
++        let name_bytes = bytes.get(start + 1..name_end)?;
++        if Sink::USE_RAW_START_TAG
++            && !scan.any_has_entity
++            && self.sink.try_process_fast_start_tag_raw(
++                name_bytes,
++                tag_has_upper,
++                bytes,
++                attr_spans,
++                scan.all_vals_ascii,
 +                scan.self_closing,
-+            ) {
-+                fast_attrs.clear();
-+                self.fast_attrs_buf.set(fast_attrs);
-                 return Some(FastTagOutcome::Consumed {
--                    next_cursor: end + 1,
--                    extra_lines: 0,
-+                    next_cursor: scan.tag_end,
-+                    extra_lines: scan.extra_lines,
-                 });
-             }
--            let name = Self::intern_ascii_lower(front_buffer, start + 2, end, has_upper)?;
--            return Some(FastTagOutcome::Tag(
--                Tag {
--                    kind: EndTag,
--                    name,
--                    self_closing: false,
--                    attrs: Vec::new(),
--                    had_duplicate_attributes: false,
--                },
--                end + 1,
--                0,
--            ));
-+            let tag =
-+                Self::build_tag_from_interned(buf, name, &mut fast_attrs, scan.self_closing);
-+            fast_attrs.clear();
-+            self.fast_attrs_buf.set(fast_attrs);
-+            return Some(FastTagOutcome::Tag(tag, scan.tag_end, scan.extra_lines));
++            )
++        {
++            return Some(FastTagOutcome::Consumed {
++                next_cursor: scan.tag_end,
++                extra_lines: scan.extra_lines,
++            });
 +        }
 +        let tag = Self::build_tag_from_spans(
 +            buf,
 +            start + 1,
 +            name_end,
 +            tag_has_upper,
-+            &attr_spans,
++            attr_spans,
 +            scan.self_closing,
 +        )?;
 +        Some(FastTagOutcome::Tag(tag, scan.tag_end, scan.extra_lines))
 +    }
 +
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64",
++        all(target_arch = "wasm32", target_feature = "simd128")
++    ))]
++    #[inline(never)]
++    fn finish_interned_start_tag(
++        &self,
++        buf: &str,
++        start: usize,
++        name_end: usize,
++        tag_has_upper: bool,
++        attr_spans: &[(u32, u32, u32, u32, bool, bool)],
++        scan: FastAttrScan,
++    ) -> Option<FastTagOutcome> {
++        let name = Self::intern_ascii_lower(buf, start + 1, name_end, tag_has_upper)?;
++        if let &[(ns, ne, vs, ve, has_upper, _)] = attr_spans {
++            return self.finish_one_attr_start_tag(
++                buf,
++                name,
++                (ns, ne, vs, ve, has_upper),
++                scan,
++            );
++        }
++        self.finish_many_attrs_start_tag(buf, name, attr_spans, scan)
++    }
++
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64",
++        all(target_arch = "wasm32", target_feature = "simd128")
++    ))]
++    #[inline(never)]
++    fn finish_one_attr_start_tag(
++        &self,
++        buf: &str,
++        name: LocalName,
++        span: (u32, u32, u32, u32, bool),
++        scan: FastAttrScan,
++    ) -> Option<FastTagOutcome> {
++        let (ns, ne, vs, ve, has_upper) = span;
++        let attr_name = Self::intern_ascii_lower(buf, ns as usize, ne as usize, has_upper)?;
++        let mut one = [(attr_name, vs, ve)];
++        if self
++            .sink
++            .try_process_fast_start_tag(&name, buf, &mut one, scan.self_closing)
++        {
++            return Some(FastTagOutcome::Consumed {
++                next_cursor: scan.tag_end,
++                extra_lines: scan.extra_lines,
++            });
++        }
++        let tag = Self::build_tag_from_interned(buf, name, &mut one, scan.self_closing);
++        Some(FastTagOutcome::Tag(tag, scan.tag_end, scan.extra_lines))
++    }
++
++    #[cfg(any(
++        target_arch = "x86",
++        target_arch = "x86_64",
++        target_arch = "aarch64",
++        all(target_arch = "wasm32", target_feature = "simd128")
++    ))]
++    #[inline(never)]
++    fn finish_many_attrs_start_tag(
++        &self,
++        buf: &str,
++        name: LocalName,
++        attr_spans: &[(u32, u32, u32, u32, bool, bool)],
++        scan: FastAttrScan,
++    ) -> Option<FastTagOutcome> {
++        let mut fast_attrs = self.fast_attrs_buf.borrow_mut();
++        Self::clear_fast_attrs(&mut *fast_attrs);
++        if fast_attrs.capacity() < attr_spans.len() {
++            fast_attrs.reserve(attr_spans.len());
++        }
++        for &(ns, ne, vs, ve, has_upper, _) in attr_spans.iter() {
++            let Some(attr_name) =
++                Self::intern_ascii_lower(buf, ns as usize, ne as usize, has_upper)
++            else {
++                Self::clear_fast_attrs(&mut *fast_attrs);
++                return None;
++            };
++            fast_attrs.push((attr_name, vs, ve));
++        }
++        if self.sink.try_process_fast_start_tag(
++            &name,
++            buf,
++            &mut fast_attrs[..],
++            scan.self_closing,
++        ) {
++            Self::clear_fast_attrs(&mut *fast_attrs);
++            return Some(FastTagOutcome::Consumed {
++                next_cursor: scan.tag_end,
++                extra_lines: scan.extra_lines,
++            });
++        }
++        let tag =
++            Self::build_tag_from_interned(buf, name, &mut fast_attrs[..], scan.self_closing);
++        Self::clear_fast_attrs(&mut *fast_attrs);
++        Some(FastTagOutcome::Tag(tag, scan.tag_end, scan.extra_lines))
++    }
+ 
+-        let bytes = front_buffer.as_bytes();
 +    #[cfg(any(
 +        target_arch = "x86",
 +        target_arch = "x86_64",
@@ -1706,11 +1753,49 @@ index 236569e..4351532 100644
 +    #[inline(never)]
 +    fn try_fast_parse_tag_at(&self, buf: &str, start: usize) -> Option<FastTagOutcome> {
 +        let bytes = buf.as_bytes();
-+        if bytes.len() - start < 3 {
-+            return None;
-+        }
-+
-+        // End tag fast path: `</[A-Za-z][A-Za-z0-9-]*>`
+         if bytes.len() - start < 3 {
+             return None;
+         }
+ 
+         // End tag fast path: `</[A-Za-z][A-Za-z0-9-]*>`
+-        if bytes[start + 1] == b'/' {
+-            let b2 = bytes[start + 2];
+-            if !b2.is_ascii_alphabetic() {
+-                return None;
+-            }
+-            let mut has_upper = b2.is_ascii_uppercase();
+-            let mut end = start + 3;
+-            while end < bytes.len() {
+-                match TAG_CHAR[bytes[end] as usize] {
+-                    1 => end += 1,
+-                    2 => {
+-                        has_upper = true;
+-                        end += 1;
+-                    },
+-                    _ => break,
+-                }
+-            }
+-            if end >= bytes.len() || bytes[end] != b'>' {
+-                return None;
+-            }
+-            if !has_upper && self.sink.try_pop_end_tag(&bytes[start + 2..end]) {
+-                return Some(FastTagOutcome::Consumed {
+-                    next_cursor: end + 1,
+-                    extra_lines: 0,
+-                });
+-            }
+-            let name = Self::intern_ascii_lower(front_buffer, start + 2, end, has_upper)?;
+-            return Some(FastTagOutcome::Tag(
+-                Tag {
+-                    kind: EndTag,
+-                    name,
+-                    self_closing: false,
+-                    attrs: Vec::new(),
+-                    had_duplicate_attributes: false,
+-                },
+-                end + 1,
+-                0,
+-            ));
 +        if bytes.get(start + 1) == Some(&b'/') {
 +            return self.try_fast_end_tag(buf, bytes, start);
          }
@@ -1747,7 +1832,7 @@ index 236569e..4351532 100644
          if after_name == b'>' || after_name == b'/' {
              let self_closing = after_name == b'/';
              let tag_end = if self_closing {
-@@ -3847,59 +4453,23 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3847,59 +4516,23 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              } else {
                  name_end + 1
              };
@@ -1817,7 +1902,7 @@ index 236569e..4351532 100644
          // untouched and avoids allocating `Vec<Attribute>`.
          // Tuple: `(name_start, name_end, val_start, val_end, name_has_upper, val_has_entity)`.
          let mut attr_spans = self.fast_attr_spans.borrow_mut();
-@@ -3908,6 +4478,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3908,6 +4541,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          let mut extra_lines = 0u64;
          let mut any_has_entity = false;
          let mut all_vals_ascii = true;
@@ -1825,7 +1910,7 @@ index 236569e..4351532 100644
          let self_closing;
          let tag_end;
  
-@@ -3948,17 +4519,9 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3948,17 +4582,9 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              }
  
              let attr_start = i;
@@ -1846,7 +1931,7 @@ index 236569e..4351532 100644
              let attr_end = i;
              if attr_end == attr_start || i >= bytes.len() {
                  return None;
-@@ -4011,8 +4574,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4011,8 +4637,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      i += 1;
                      let vs = i;
                      loop {
@@ -1861,7 +1946,7 @@ index 236569e..4351532 100644
                          i += run;
                          if Sink::TRACK_LINES {
                              extra_lines += n_lines;
-@@ -4020,25 +4587,27 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4020,25 +4650,27 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                          if !is_ascii {
                              all_vals_ascii = false;
                          }
@@ -1900,7 +1985,7 @@ index 236569e..4351532 100644
                          return None;
                      }
                      (vs, ve)
-@@ -4046,20 +4615,23 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4046,20 +4678,23 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      // Unquoted attribute value (`href=#foo`, `colspan=2`): bail on any HTML5
                      // parse-error char, entity `&`, `\r`, `\0`, or empty value (`>`).
                      let vs = i;
@@ -1935,7 +2020,7 @@ index 236569e..4351532 100644
                          return None;
                      }
                      (vs, i)
-@@ -4074,20 +4646,20 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4074,20 +4709,20 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
  
              // Reject duplicate attributes (fall back to state machine for error/flag parity).
              let new_len = attr_end - attr_start;
@@ -1969,7 +2054,7 @@ index 236569e..4351532 100644
              any_has_entity |= val_has_entity;
              attr_spans.push((
                  attr_start as u32,
-@@ -4099,96 +4671,15 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4099,96 +4734,22 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              ));
          }
  
@@ -2057,20 +2142,26 @@ index 236569e..4351532 100644
 -        let tag = Self::build_tag_from_spans(
 -            front_buffer,
 -            start + 1,
--            name_end,
--            tag_has_upper,
--            &attr_spans,
-+        drop(attr_spans);
 +        let scan = FastAttrScan {
 +            tag_end,
 +            extra_lines,
-             self_closing,
--        )?;
--        Some(FastTagOutcome::Tag(tag, tag_end, extra_lines))
++            self_closing,
 +            any_has_entity,
 +            all_vals_ascii,
 +        };
-+        self.finish_fast_start_tag(buf, bytes, start, name_end, tag_has_upper, scan)
++        self.finish_fast_start_tag(
++            buf,
++            bytes,
++            start,
+             name_end,
+             tag_has_upper,
+-            &attr_spans,
+-            self_closing,
+-        )?;
+-        Some(FastTagOutcome::Tag(tag, tag_end, extra_lines))
++            attr_spans.as_slice(),
++            scan,
++        )
      }
  
      #[cfg(any(
@@ -3312,3 +3403,6 @@ index 0bd2bee..3d53670 100644
  pub(crate) enum InsertionPoint<Handle> {
      /// Insert as last child in this parent.
      LastChild(Handle),
+-- 
+2.54.0 (Apple Git-157)
+

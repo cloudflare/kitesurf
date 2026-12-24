@@ -51,17 +51,14 @@ pub(crate) fn image_transform(viewport: &SvgViewport, width: f64, height: f64) -
         if w > 0.0 && h > 0.0 {
             let sx = width / f64::from(w);
             let sy = height / f64::from(h);
-            return match viewport.preserve_aspect {
+            let (ax, ay, slice) = match viewport.preserve_aspect {
                 PreserveAspect::None => {
-                    Affine::new([sx, 0.0, 0.0, sy, -f64::from(x) * sx, -f64::from(y) * sy])
+                    return Affine::new([sx, 0.0, 0.0, sy, -f64::from(x) * sx, -f64::from(y) * sy]);
                 }
-                PreserveAspect::Meet(ax, ay) => {
-                    aspect_transform(sx, sy, ax, ay, false, [x, y, w, h], width, height)
-                }
-                PreserveAspect::Slice(ax, ay) => {
-                    aspect_transform(sx, sy, ax, ay, true, [x, y, w, h], width, height)
-                }
+                PreserveAspect::Meet(ax, ay) => (ax, ay, false),
+                PreserveAspect::Slice(ax, ay) => (ax, ay, true),
             };
+            return aspect_transform(sx, sy, ax, ay, slice, [x, y, w, h], width, height);
         }
     }
     let scale_x = match viewport.declared_width {
