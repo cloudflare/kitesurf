@@ -432,7 +432,13 @@ impl ChunkArena {
                 + body.atoms.len() * size_of::<Atom>()
                 + body.upvalues.len() * size_of::<UpvalueDesc>()
                 + body.handlers.len() * size_of::<ExceptionHandler>()
-                + body.child_chunks.len() * size_of::<ChunkId>();
+                + body.child_chunks.len() * size_of::<ChunkId>()
+                + body.const_arrays.len() * size_of::<super::ConstArray>()
+                + body
+                    .const_arrays
+                    .iter()
+                    .map(super::ConstArray::heap_bytes)
+                    .sum::<usize>();
         }
         (
             self.used_len(),

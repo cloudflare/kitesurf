@@ -6,7 +6,147 @@
 //! are of no interest to the young ones after it, and a large script has very many of them.
 
 use super::ChunkArena;
+use crate::compiler::expr::unwrap_paren;
+use crate::heap::ElementsKind;
+use crate::parser::ast::{ArrayElem, AstArena, ExprId, ExprKind, UnaryOp};
 use crate::value::{ChunkId, Value};
+
+/// Packed primitive array literal stored on a chunk and copied on each evaluation.
+/// Only non-GC primitives appear in `Values`, so the collector never scans this table.
+#[derive(Clone, Debug)]
+pub enum ConstArray {
+    I32(Box<[i32]>),
+    F64(Box<[f64]>),
+    Values(Box<[Value]>),
+}
+
+impl ConstArray {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::I32(items) => items.len(),
+            Self::F64(items) => items.len(),
+            Self::Values(items) => items.len(),
+        }
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::I32(items) => items.len() * core::mem::size_of::<i32>(),
+            Self::F64(items) => items.len() * core::mem::size_of::<f64>(),
+            Self::Values(items) => items.len() * core::mem::size_of::<Value>(),
+        }
+    }
+
+    pub(crate) fn to_elements_kind(&self) -> ElementsKind {
+        match self {
+            Self::I32(items) => ElementsKind::PackedI32(items.to_vec()),
+            Self::F64(items) => ElementsKind::PackedF64(items.to_vec()),
+            Self::Values(items) => ElementsKind::PackedValues(items.to_vec()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_primitive_value(value: Value) -> bool {
+        if value.is_f64() {
+            return !value.as_f64_unchecked().is_nan()
+                || value.to_bits() == crate::value::CANON_NAN;
+        }
+        value.is_i32() || value.is_null() || value.is_undefined() || value.is_bool()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::I32(a), Self::I32(b)) => a == b,
+            (Self::F64(a), Self::F64(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+            }
+            (Self::Values(a), Self::Values(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(crate) const CONST_ARRAY_MIN_LEN: usize = 16;
+
+/// Packs a side-effect-free primitive literal slice into a chunk constant array.
+/// Two passes reject mixed expressions without allocating and size the output once.
+#[optimize(size)]
+pub(crate) fn pack_const_array(arena: &AstArena, items: &[ArrayElem]) -> Option<ConstArray> {
+    let mut all_i32 = true;
+    let mut all_num = true;
+    for item in items {
+        let ArrayElem::Expr(id) = *item else {
+            return None;
+        };
+        let value = const_array_value(arena, id)?;
+        if !value.is_i32() {
+            all_i32 = false;
+            if !value.is_f64() {
+                all_num = false;
+            }
+        }
+    }
+    if all_i32 {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let ArrayElem::Expr(id) = *item else {
+                return None;
+            };
+            out.push(const_array_value(arena, id)?.as_i32_unchecked());
+        }
+        return Some(ConstArray::I32(out.into_boxed_slice()));
+    }
+    if all_num {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let ArrayElem::Expr(id) = *item else {
+                return None;
+            };
+            out.push(const_array_value(arena, id)?.as_number_unchecked());
+        }
+        return Some(ConstArray::F64(out.into_boxed_slice()));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let ArrayElem::Expr(id) = *item else {
+            return None;
+        };
+        out.push(const_array_value(arena, id)?);
+    }
+    Some(ConstArray::Values(out.into_boxed_slice()))
+}
+
+fn const_array_value(arena: &AstArena, expr: ExprId) -> Option<Value> {
+    let id = unwrap_paren(arena, expr);
+    match arena.expr(id).kind {
+        ExprKind::Number(number) => Some(Value::from_number(number)),
+        ExprKind::Null => Some(Value::NULL),
+        ExprKind::Boolean(value) => Some(if value { Value::TRUE } else { Value::FALSE }),
+        ExprKind::Unary { op, arg } => const_array_unary(arena, op, arg),
+        _ => None,
+    }
+}
+
+fn const_array_unary(arena: &AstArena, op: UnaryOp, arg: ExprId) -> Option<Value> {
+    let inner = &arena.expr(unwrap_paren(arena, arg)).kind;
+    match (op, inner) {
+        (UnaryOp::Minus, ExprKind::Number(number)) => Some(Value::from_number(-*number)),
+        (UnaryOp::Plus, ExprKind::Number(number)) => Some(Value::from_number(*number)),
+        (UnaryOp::Void, ExprKind::Number(_) | ExprKind::Null | ExprKind::Boolean(_)) => {
+            Some(Value::UNDEFINED)
+        }
+        _ => None,
+    }
+}
 
 impl ChunkArena {
     /// Leaves out what the last collection has marked. New chunks are in a list, because the

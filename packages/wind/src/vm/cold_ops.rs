@@ -303,6 +303,7 @@ fn run_ext_step(
         | ExtOp::ConstructSpread
         | ExtOp::NewArray
         | ExtOp::NewArrayWithSpread
+        | ExtOp::NewConstArray
         | ExtOp::NewRegExp
         | ExtOp::LoadConstWide
         | ExtOp::NewRegExpRegs
@@ -781,6 +782,11 @@ fn run_args(
             } else {
                 iter::array_from_window(vm, base, args.b0(), count)
             };
+            Ok(put(vm, base, reg, value))
+        }
+        ExtOp::NewConstArray => {
+            let chunk = chunk_or_unhandled(vm)?;
+            let value = iter::array_from_const(vm, chunk, args.payload as usize)?;
             Ok(put(vm, base, reg, value))
         }
         ExtOp::NewRegExp => {

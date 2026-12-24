@@ -302,6 +302,33 @@ pub(crate) fn array_from_window(vm: &mut Vm, base: usize, start: u8, count: u8) 
     array_from_registers(vm, start..start + usize::from(count))
 }
 
+/// Builds a dense array by copying one packed primitive literal from `chunk`.
+/// Fuel is charged before cloning so tight loops cannot bypass the work budget.
+pub(crate) fn array_from_const(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    index: usize,
+) -> Result<Value, JsError> {
+    let len = {
+        let body = vm.chunk_body(chunk)?;
+        let Some(entry) = body.const_arrays.get(index) else {
+            return Err(JsError::new(
+                ErrorKind::InternalError,
+                "const array out of range",
+            ));
+        };
+        entry.len()
+    };
+    vm.charge_work(len as u64)?;
+    let kind = vm
+        .chunk_body(chunk)?
+        .const_arrays
+        .get(index)
+        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "const array out of range"))?
+        .to_elements_kind();
+    Ok(new_array(vm, kind))
+}
+
 pub(crate) fn array_from_registers(vm: &mut Vm, range: Range<usize>) -> Value {
     let kind = kind_from_values(vm.regs.get(range).unwrap_or(&[]));
     new_array(vm, kind)
@@ -445,6 +472,7 @@ fn build_prologue_chunk(
         upvalues: body.upvalues.clone(),
         handlers: body.handlers.clone(),
         child_chunks: body.child_chunks.clone(),
+        const_arrays: body.const_arrays.clone(),
         spans: SpanTable::pack(&spans),
         source_span: body.source_span,
         text_span: Span::default(),

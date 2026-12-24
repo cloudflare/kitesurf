@@ -13,7 +13,7 @@ use crate::value::{ChunkId, Value};
 use crate::vm::CallFrame;
 
 const MAGIC: &[u8; 4] = b"KSJB";
-pub(crate) const SWAP_VERSION: u16 = 8;
+pub(crate) const SWAP_VERSION: u16 = 9;
 
 fn corrupt(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
@@ -122,6 +122,10 @@ impl<'a> Reader<'a> {
     fn len(&mut self) -> Result<usize, JsError> {
         Ok(self.u32()? as usize)
     }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.pos
+    }
 }
 
 #[optimize(size)]
@@ -182,12 +186,83 @@ fn write_body(body: &ChunkBody, w: &mut Writer) {
         w.u8(u8::from(h.is_finally));
     });
     w.list(&body.child_chunks, |w, chunk| w.u32(chunk.0.get()));
+    write_const_arrays(&body.const_arrays, w);
     write_spans(&body.spans, w);
     w.u32(body.source_span.start);
     w.u32(body.source_span.end);
     w.u32(body.body_start);
     w.u8(body.expected_slots);
     w.u8(body.ctor_samples);
+}
+
+#[optimize(size)]
+fn write_const_arrays(arrays: &[ConstArray], w: &mut Writer) {
+    w.list(arrays, |w, array| match array {
+        ConstArray::I32(items) => {
+            w.u8(0);
+            w.list(items, |w, &value| w.u32(value as u32));
+        }
+        ConstArray::F64(items) => {
+            w.u8(1);
+            w.list(items, |w, &value| w.u64(value.to_bits()));
+        }
+        ConstArray::Values(items) => {
+            w.u8(2);
+            w.list(items, |w, &value| w.u64(value.to_bits()));
+        }
+    });
+}
+
+#[optimize(size)]
+fn read_const_arrays(r: &mut Reader<'_>) -> Result<Vec<ConstArray>, JsError> {
+    let max = crate::builtins::MAX_DENSE_ARRAY_LEN as usize;
+    read_vec(r, 4096, |r| read_const_array(r, max))
+}
+
+#[optimize(size)]
+fn read_const_array(r: &mut Reader<'_>, max: usize) -> Result<ConstArray, JsError> {
+    let tag = r.u8()?;
+    let elem_bytes = match tag {
+        0 => 4,
+        1 | 2 => 8,
+        _ => return Err(corrupt("invalid const array tag")),
+    };
+    let len = r.len()?;
+    if len > max || len > r.remaining() / elem_bytes {
+        return Err(corrupt("const array length out of bounds"));
+    }
+    match tag {
+        0 => {
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                out.push(r.u32()? as i32);
+            }
+            Ok(ConstArray::I32(out.into_boxed_slice()))
+        }
+        1 => {
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                let bits = r.u64()?;
+                let number = f64::from_bits(bits);
+                if number.is_nan() && bits != crate::value::CANON_NAN {
+                    return Err(corrupt("const array non-canonical f64"));
+                }
+                out.push(number);
+            }
+            Ok(ConstArray::F64(out.into_boxed_slice()))
+        }
+        _ => {
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                let value = Value::from_bits(r.u64()?);
+                if !ConstArray::is_primitive_value(value) {
+                    return Err(corrupt("const array non-primitive value"));
+                }
+                out.push(value);
+            }
+            Ok(ConstArray::Values(out.into_boxed_slice()))
+        }
+    }
 }
 
 #[optimize(size)]
@@ -278,6 +353,7 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
             .ok_or_else(|| corrupt("child chunk id must be nonzero"))?;
         Ok(ChunkId::new(nz))
     })?;
+    let const_arrays = read_const_arrays(&mut r)?;
     let spans = read_spans(&mut r)?;
     let source_span = crate::error::Span::new(r.u32()?, r.u32()?);
     let body_start = r.u32()?;
@@ -301,6 +377,7 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
         upvalues,
         handlers,
         child_chunks,
+        const_arrays,
         spans,
         source_span,
         text_span: crate::error::Span::default(),
@@ -522,4 +599,30 @@ pub fn evict_chunk_round(
         return Ok(false);
     }
     evict_chunk(chunks, frames, id, store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_const_array_rejects_oversized_and_non_canonical_payloads() {
+        let max = crate::builtins::MAX_DENSE_ARRAY_LEN as usize;
+        let mut oversized = vec![0u8];
+        oversized.extend_from_slice(&1_000_000u32.to_le_bytes());
+        oversized.extend_from_slice(&[0u8; 4]);
+        assert!(read_const_array(&mut Reader::new(&oversized), max).is_err());
+
+        let mut nan = vec![1u8];
+        nan.extend_from_slice(&1u32.to_le_bytes());
+        nan.extend_from_slice(&0x7ff8_0000_0000_0001u64.to_le_bytes());
+        assert!(read_const_array(&mut Reader::new(&nan), max).is_err());
+
+        let mut empty = vec![2u8];
+        empty.extend_from_slice(&1u32.to_le_bytes());
+        empty.extend_from_slice(&Value::EMPTY.to_bits().to_le_bytes());
+        assert!(read_const_array(&mut Reader::new(&empty), max).is_err());
+
+        assert!(read_const_array(&mut Reader::new(&[9u8]), max).is_err());
+    }
 }

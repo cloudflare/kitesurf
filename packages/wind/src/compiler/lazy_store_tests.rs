@@ -112,6 +112,15 @@ fn compare_body(
     if left.child_chunks.len() != right.child_chunks.len() {
         return Err(format!("{path}: child count"));
     }
+    if left.const_arrays.len() != right.const_arrays.len()
+        || !left
+            .const_arrays
+            .iter()
+            .zip(&right.const_arrays)
+            .all(|(a, b)| a.same(b))
+    {
+        return Err(format!("{path}: const_arrays"));
+    }
     Ok(())
 }
 

@@ -405,6 +405,10 @@ fn verify_ext(
             }
             check_window(start, count as u16, max)?;
         }
+        ExtOp::NewConstArray => {
+            check_reg(arg0 as u8, max)?;
+            check_index(payload, body.const_arrays.len(), "const array")?;
+        }
         ExtOp::NewRegExp => {
             check_reg(arg0 as u8, max)?;
             check_index(payload & 0xFFFF, body.consts.len(), "const")?;
@@ -864,6 +868,18 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
         return Err(invalid("span table length does not match code length"));
     }
     body.spans.verify().map_err(invalid)?;
+    for array in &body.const_arrays {
+        if array.len() > crate::builtins::MAX_DENSE_ARRAY_LEN as usize {
+            return Err(invalid("const array length out of range"));
+        }
+        if let crate::compiler::bytecode::ConstArray::Values(values) = array
+            && values
+                .iter()
+                .any(|&value| !crate::compiler::bytecode::ConstArray::is_primitive_value(value))
+        {
+            return Err(invalid("const array contains non-primitive value"));
+        }
+    }
     let mut boundaries: SmallVec<[u64; 4]> = SmallVec::new();
     let words = body.code.len().div_ceil(64) + 1;
     boundaries.resize(words, 0);
