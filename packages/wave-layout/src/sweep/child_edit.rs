@@ -4,7 +4,6 @@
 
 //! Relayout of a block whose child list or style changed, then one splice into the records.
 
-use style::selector_parser::PseudoElement;
 use wave_dom::Document;
 
 use super::dirty::{Marks, BELOW, CHILDREN, DIRTY, TEXT};
@@ -60,11 +59,11 @@ fn run<'a>(
     marks: &Marks,
     layout: OldLayout<'a>,
 ) -> Result<(), &'static str> {
-    check(records, marks)?;
     if marks.roots.len() != 1 {
         return Err("multi");
     }
     let mut root = marks.roots[0];
+    check(records, marks, root)?;
     for _ in 0..8 {
         match attempt(records, doc, styles, finder, marks, layout, root)? {
             Attempt::Done => return Ok(()),
@@ -80,27 +79,28 @@ fn run<'a>(
     Err("levels")
 }
 
-fn check(records: &Records, marks: &Marks) -> Result<(), &'static str> {
+fn check(records: &Records, marks: &Marks, root: u32) -> Result<(), &'static str> {
     if marks.counters {
         return Err("counters");
     }
+    let end = records.blocks.get(root).ok_or("records")?.end;
     let mut seen = 0u32;
     for (index, &byte) in marks.bytes.iter().enumerate() {
         if byte & !(DIRTY | TEXT | CHILDREN | BELOW) != 0 {
             return Err("marksBits");
         }
-        if byte & (DIRTY | TEXT | CHILDREN) != 0 {
-            if !marks.roots.contains(&(index as u32)) {
-                return Err("marksNonRoot");
-            }
+        if byte & (DIRTY | TEXT | CHILDREN) == 0 {
+            continue;
+        }
+        let at = index as u32;
+        if at == root {
             seen += 1;
+        } else if at < root || at >= end {
+            return Err("marksNonRoot");
         }
     }
-    if seen as usize != marks.roots.len() {
+    if seen != 1 {
         return Err("marksRootCount");
-    }
-    if records.blocks.get(marks.roots[0]).is_none() {
-        return Err("records");
     }
     Ok(())
 }
@@ -150,11 +150,6 @@ fn attempt<'a>(
         update::check_block(styles, &block, style, &used)?;
     }
     update::check_style(doc, styles, block.node, style)?;
-    if styles.pseudo(block.node, PseudoElement::Before).is_some()
-        || styles.pseudo(block.node, PseudoElement::After).is_some()
-    {
-        return Err("generated");
-    }
     update::check_ancestors(doc, styles, block.node)?;
     let old_end = block.end;
     let local_old = records.extract(root..old_end)?;

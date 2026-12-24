@@ -196,10 +196,16 @@ pub(super) fn flow_parent(
         }
         let el = doc.element(record.node).ok_or("block")?;
         let style_id = styles.of(el).ok_or("style")?;
-        if styles.get(style_id).role != Role::Block {
+        let role = styles.get(style_id).role;
+        let display = styles.get(style_id).style.display;
+        let container = matches!(
+            display,
+            DisplayMode::Flex | DisplayMode::Grid | DisplayMode::Table | DisplayMode::InlineTable
+        );
+        if role != Role::Block && !(role == Role::Island && container) {
             return Err("block");
         }
-        let used = {
+        let mut used = {
             let entry = styles.get(style_id);
             let style = &entry.style;
             if position == 0 {
@@ -208,6 +214,12 @@ pub(super) fn flow_parent(
                 resolve_in(style, basis.max(0.0), height, dir, align)
             }
         };
+        if (used.width + used.edges_x).to_bits() != record.width.to_bits() {
+            if !styles.get(style_id).style.width.is_auto() {
+                return Err("width");
+            }
+            used.width = (record.width - used.edges_x).max(0.0);
+        }
         let entry = styles.get(style_id);
         basis = used.width;
         height = used.height;
