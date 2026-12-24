@@ -73,6 +73,11 @@ import {
   notSupported,
 } from "./constants.js";
 import { createEditingEngine, type EditingEngine } from "./editing/implementation.js";
+import {
+  createCompatEditingEngine,
+  getDocumentDesignMode,
+  setDocumentDesignMode,
+} from "./editing/compat.js";
 import type { ParsedDocument } from "./parser.js";
 import { Element } from "./element/element.js";
 import type * as Idl from "./idl/types.generated.js";
@@ -126,7 +131,13 @@ import {
   retargetToRoot,
   elementsFromPointForRoot,
 } from "./collections.js";
-import { RangeImpl, getSelection, rangeAfterInsert, rangeBeforeRemove } from "./range.js";
+import {
+  RangeImpl,
+  getSelection,
+  handleDocumentOpenForSelection,
+  rangeAfterInsert,
+  rangeBeforeRemove,
+} from "./range.js";
 import { NodeIterator, TreeWalker } from "./traversal.js";
 import { createExpression, evaluateXPath } from "./xpath.js";
 import { documentCharacterSet } from "./text-encoding.js";
@@ -207,14 +218,17 @@ const NODE_CONSTANTS = {
 };
 
 function editingEngine(doc: DocumentImpl): EditingEngine {
-  doc.__editing ??= createEditingEngine(
-    doc,
-    getSelection,
-    // The untyped WPT engine also passes a parentNode that may not be an
-    // element; the shim's getComputedStyle answers an empty style for it.
-    (element) => liveWindow().getComputedStyle(element as Idl.Element),
-    NODE_CONSTANTS,
-  );
+  if (!doc.__editing) {
+    const base = createEditingEngine(
+      doc,
+      getSelection,
+      // The untyped WPT engine also passes a parentNode that may not be an
+      // element; the shim's getComputedStyle answers an empty style for it.
+      (element) => liveWindow().getComputedStyle(element as Idl.Element),
+      NODE_CONSTANTS,
+    );
+    doc.__editing = createCompatEditingEngine(doc, getSelection, base);
+  }
   return doc.__editing;
 }
 
@@ -1389,6 +1403,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     }
     this._doctypeMarker = null;
     this._writeAnchors.clear();
+    try {
+      handleDocumentOpenForSelection(getSelection(), this);
+    } catch {}
     return this;
   }
   close() {
@@ -3043,11 +3060,12 @@ const sharedDocumentMembers: Pick<Idl.Document, SharedDocumentMember> &
   set bgColor(v: string) {
     setBodyColor(this.body, "bgcolor", v);
   },
-  // Editing a whole document is not supported, so designMode stays "off".
   get designMode() {
-    return "off";
+    return getDocumentDesignMode(this);
   },
-  set designMode(_v: string) {},
+  set designMode(v: string) {
+    setDocumentDesignMode(this, v);
+  },
   // The URL's host. github's Turbo cookie helpers throw when this is null.
   // The setter is a deprecated no-op.
   get domain() {

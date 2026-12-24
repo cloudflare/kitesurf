@@ -41,6 +41,7 @@ import {
   rangeAfterInsert,
   rangeBeforeRemove,
   rangeBeforeReplaceData,
+  rangeBeforeNormalizeAbsorb,
   rangeAfterSplitText,
 } from "./range.js";
 import { runIteratorPreRemove } from "./traversal.js";
@@ -668,6 +669,21 @@ function isNodeLike(v: unknown): v is NodeBase {
 // DOM §4.2.5 "convert nodes into a node": one node goes straight through, and
 // several become one fragment so a batch insertion sees the whole set at once.
 // https://dom.spec.whatwg.org/#converting-nodes-into-a-node
+function removeAbsorbedTextNodes(
+  parent: NodeBase,
+  children: readonly (NodeBase | undefined)[],
+  from: number,
+  to: number,
+): void {
+  for (let k = from; k < to; k++) {
+    const absorbed = children[k];
+    if (absorbed === undefined) continue;
+    try {
+      parent.removeChild(absorbed);
+    } catch {}
+  }
+}
+
 function convertNodesIntoNode(nodes: Array<NodeBase | string>): NodeBase {
   const converted = nodes.map((node) =>
     isNodeLike(node) ? node : createTextNodeInternal(String(node)),
@@ -1348,41 +1364,40 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     return false;
   }
   normalize() {
-    const visit = (parent: NodeBase | null) => {
-      if (!parent) return;
-      const children: (NodeBase | null)[] = Array.from(parent.childNodes);
-      for (let i = 0; i < children.length; i++) {
-        const c = children[i];
-        if (!c) continue;
-        const t = c.nodeType;
-        if (t === TEXT_NODE) {
-          if (c.data.length === 0) {
-            try {
-              parent.removeChild(c);
-            } catch {}
-            children[i] = null;
-            continue;
-          }
-          let merged = c.data;
-          let j = i + 1;
-          while (j < children.length) {
-            const nx = children[j];
-            if (!nx) break;
-            const nt = nx.nodeType;
-            if (nt !== TEXT_NODE) break;
-            merged += nx.data;
-            try {
-              parent.removeChild(nx);
-            } catch {}
-            children[j] = null;
-            j++;
-          }
-          if (merged !== c.data) c.data = merged;
-          i = j - 1;
-        } else if (t === ELEMENT_NODE) {
-          visit(c);
+    // DOM §4.4: empty Text children are removed, then each contiguous Text run is
+    // merged into its first node; CDATA/comments/PIs split runs and are never removed.
+    const visit = (parent: NodeBase): void => {
+      for (const child of Array.from(parent.childNodes)) {
+        if (child.nodeType === TEXT_NODE && (child as TextNode).data.length === 0) {
+          try {
+            parent.removeChild(child);
+          } catch {}
         }
       }
+      const children = Array.from(parent.childNodes);
+      suppressRangeUpdate = true;
+      try {
+        let removed = 0;
+        for (let i = 0; i < children.length; i++) {
+          const child = children[i];
+          if (child === undefined || child.nodeType !== TEXT_NODE) continue;
+          const primary = child as TextNode;
+          let merged = primary.data;
+          let j = i + 1;
+          for (; j < children.length && children[j]?.nodeType === TEXT_NODE; j++) {
+            const abs = children[j] as TextNode;
+            rangeBeforeNormalizeAbsorb(parent, primary, abs, j - removed, merged.length);
+            merged += abs.data;
+          }
+          if (merged !== primary.data) writeCharacterData(primary, merged);
+          removeAbsorbedTextNodes(parent, children, i + 1, j);
+          removed += j - i - 1;
+          i = j - 1;
+        }
+      } finally {
+        suppressRangeUpdate = false;
+      }
+      for (const child of children) if (child.nodeType === ELEMENT_NODE) visit(child);
     };
     visit(this);
   }

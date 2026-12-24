@@ -19,6 +19,7 @@ import {
   isElementNode,
   nodeFor,
   activeElement,
+  registerDocumentResetHook,
 } from "./state.js";
 import { KsEvent } from "./events/event.js";
 import { dispatchTrustedEvent } from "./events/dispatch.js";
@@ -44,13 +45,15 @@ import {
   DOCTYPE_NODE,
   ELEMENT_NODE,
   HTML_NS,
+  PROCESSING_INSTRUCTION_NODE,
   TEXT_NODE,
 } from "./constants.js";
 import type { DetachedDocument } from "./document.js";
 import type { ParsedDocument } from "./parser.js";
-import type { DocumentFragmentImpl, ShadowRootImpl } from "./collections.js";
+import type { DocumentFragmentImpl, NodeListCls, ShadowRootImpl } from "./collections.js";
 import type { Element } from "./element/element.js";
 import { parseDeclarationText, splitDeclarations } from "./util/strings.js";
+import { paragraphRtl, stepText, type ModifyDirection } from "./selection-modify.js";
 type LiveRangeEntry = RangeBounds<BoundaryNode | null> & {
   composedSel?: boolean;
   // A selection range whose endpoint was removed from a shadow tree no longer
@@ -101,6 +104,9 @@ function nodeLength(node: BoundaryNode | null | undefined): number {
     const d = node.data;
     return typeof d === "string" ? d.length : 0;
   }
+  // An Attr is not a CharacterData node and has no children, so its length is
+  // 0, never the length of its value. https://dom.spec.whatwg.org/#concept-node-length
+  if (t === ATTRIBUTE_NODE) return 0;
   if (t === DOCTYPE_NODE) return 0;
   const kids = node.childNodes;
   return kids ? kids.length : 0;
@@ -112,14 +118,19 @@ function nodeIndexOf(node: BoundaryNode | null | undefined): number {
 }
 
 function childArray(node: NodeBase | DetachedDocument): ArrayLike<NodeBase> {
-  const kids = node.childNodes;
+  const kids = node.childNodes as NodeListCls<NodeBase>;
   const get = nodeListGetters.get(kids);
   return get ? get() : kids;
 }
 
 function rootOf(node: BoundaryNode | null | undefined): BoundaryNode | null | undefined {
-  let cur: BoundaryNode | null | undefined = node;
-  while (cur && cur.parentNode) cur = cur.parentNode;
+  let cur = node;
+  while (cur) {
+    // An Attr answers undefined rather than null for parentNode, so normalize it.
+    const parent = cur.parentNode ?? null;
+    if (!parent) return cur;
+    cur = parent;
+  }
   return cur;
 }
 
@@ -163,7 +174,7 @@ function isInclusiveDescendant(
   let cur = node;
   while (cur) {
     if (cur === ancestor) return true;
-    cur = cur.parentNode;
+    cur = cur.parentNode ?? null;
   }
   return false;
 }
@@ -281,10 +292,11 @@ function rangePartiallyContainedNonTextNodes(range: object) {
     ) {
       return true;
     }
-    const kids = node.childNodes;
+    const kids = childArray(node);
     if (kids) {
       for (let i = 0; i < kids.length; i++) {
-        if (walk(kids[i])) return true;
+        const kid = kids[i];
+        if (kid !== undefined && walk(kid)) return true;
       }
     }
     return false;
@@ -314,6 +326,40 @@ function makeTransientRange(
   return new AbstractRangeImpl(ABSTRACT_RANGE_TOKEN, sN, sO, eN, eO);
 }
 
+// The pre-insertion checks insertNode can make before it touches the tree.
+// insertBefore owns the rest of the hierarchy rules; these are the ones that
+// must throw without first detaching the node from its current parent.
+function rangeAssertInsertable(parent: BoundaryNode, node: BoundaryNode): void {
+  const nodeType = node.nodeType;
+  if (nodeType === ATTRIBUTE_NODE || nodeType === DOCUMENT_NODE) {
+    throw makeDOMException(
+      "HierarchyRequestError",
+      nodeType === ATTRIBUTE_NODE
+        ? "insertNode: cannot insert an Attr node"
+        : "insertNode: cannot insert a Document node",
+    );
+  }
+  if (isInclusiveDescendant(node, parent)) {
+    throw makeDOMException(
+      "HierarchyRequestError",
+      "insertNode: cannot insert a node into itself or its own descendant",
+    );
+  }
+  const parentType = parent.nodeType;
+  if (parentType === DOCUMENT_NODE && (nodeType === TEXT_NODE || nodeType === CDATA_SECTION_NODE)) {
+    throw makeDOMException(
+      "HierarchyRequestError",
+      "insertNode: a Document cannot have a Text node child",
+    );
+  }
+  if (nodeType === DOCTYPE_NODE && parentType !== DOCUMENT_NODE) {
+    throw makeDOMException(
+      "HierarchyRequestError",
+      "insertNode: a DocumentType can only be inserted into a Document",
+    );
+  }
+}
+
 function rangeCloneOrExtract(
   range: AbstractRangeImpl,
   mode: "clone" | "extract",
@@ -326,6 +372,11 @@ function rangeCloneOrExtract(
   const origEndN = rangeBounds(range).endContainer;
   const origEndO = rangeBounds(range).endOffset;
   const isCharData = isCharacterDataNode;
+
+  // Only a Selection can pair boundary points from two trees. Such a range has
+  // no content in either tree, so clone/extract report an empty fragment rather
+  // than failing on a missing common ancestor.
+  if (rootOf(origStartN) !== rootOf(origEndN)) return frag;
 
   if (origStartN === origEndN && isCharacterDataNode(origStartN)) {
     const clone = cloneWrapper(origStartN, false);
@@ -355,20 +406,22 @@ function rangeCloneOrExtract(
 
   let firstPartiallyContainedChild: NodeBase | null = null;
   if (!isInclusiveAncestorOf(origStartN, origEndN)) {
-    const kids = commonAncestor.childNodes;
+    const kids = childArray(commonAncestor);
     for (let i = 0; i < kids.length; i++) {
-      if (nodeIsPartiallyContained(kids[i], range)) {
-        firstPartiallyContainedChild = kids[i];
+      const kid = kids[i];
+      if (kid !== undefined && nodeIsPartiallyContained(kid, range)) {
+        firstPartiallyContainedChild = kid;
         break;
       }
     }
   }
   let lastPartiallyContainedChild: NodeBase | null = null;
   if (!isInclusiveAncestorOf(origEndN, origStartN)) {
-    const kids = commonAncestor.childNodes;
+    const kids = childArray(commonAncestor);
     for (let i = kids.length - 1; i >= 0; i--) {
-      if (nodeIsPartiallyContained(kids[i], range)) {
-        lastPartiallyContainedChild = kids[i];
+      const kid = kids[i];
+      if (kid !== undefined && nodeIsPartiallyContained(kid, range)) {
+        lastPartiallyContainedChild = kid;
         break;
       }
     }
@@ -376,9 +429,10 @@ function rangeCloneOrExtract(
 
   const containedChildren: NodeBase[] = [];
   {
-    const kids = commonAncestor.childNodes;
+    const kids = childArray(commonAncestor);
     for (let i = 0; i < kids.length; i++) {
-      if (nodeIsContainedBy(kids[i], range)) containedChildren.push(kids[i]);
+      const kid = kids[i];
+      if (kid !== undefined && nodeIsContainedBy(kid, range)) containedChildren.push(kid);
     }
   }
   for (const c of containedChildren) {
@@ -482,6 +536,11 @@ function rangeCloneOrExtract(
 
 function rangeExtractOrDelete(range: AbstractRangeImpl): void {
   if (range.collapsed) return;
+  // A cross-tree range (see rangeCloneOrExtract) has nothing to delete, and no
+  // common ancestor to delete it from.
+  if (rootOf(rangeBounds(range).startContainer) !== rootOf(rangeBounds(range).endContainer)) {
+    return;
+  }
   rangeCloneOrExtract(range, "extract");
 }
 
@@ -854,11 +913,13 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
     return aStart < 0 && bEnd > 0;
   }
 
-  toString() {
+  override toString() {
     const sN = rangeBounds(this).startContainer;
     const sO = rangeBounds(this).startOffset;
     const eN = rangeBounds(this).endContainer;
     const eO = rangeBounds(this).endOffset;
+    // A cross-tree range serializes no content; its common ancestor is unset.
+    if (rootOf(sN) !== rootOf(eN)) return "";
     if (sN === eN && isTextNode(sN)) {
       const d = sN.data || "";
       return d.slice(sO, eO);
@@ -869,23 +930,27 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
     const ca = this.commonAncestorContainer;
     function* dfs(root: BoundaryNode): Generator<BoundaryNode> {
       yield root;
-      const kids = root.childNodes;
-      if (kids) for (let i = 0; i < kids.length; i++) yield* dfs(kids[i]);
+      const kids = childArray(root);
+      if (kids) {
+        for (let i = 0; i < kids.length; i++) {
+          const kid = kids[i];
+          if (kid !== undefined) yield* dfs(kid);
+        }
+      }
     }
-    let startAnchor: BoundaryNode | null;
-    if (isText(sN)) {
-      startAnchor = sN;
-    } else {
-      const kids = sN.childNodes;
-      startAnchor = sO < kids.length ? kids[sO] : null;
-    }
-    let endAnchor: BoundaryNode | null;
-    if (isText(eN)) {
-      endAnchor = eN;
-    } else {
-      const kids = eN.childNodes;
-      endAnchor = eO < kids.length ? kids[eO] : null;
-    }
+    // An Attr has no children, so both anchors stay null and nothing is collected.
+    const startKids = childArray(sN);
+    const startAnchor: BoundaryNode | null = isText(sN)
+      ? sN
+      : startKids && sO < startKids.length
+        ? (startKids[sO] ?? null)
+        : null;
+    const endKids = childArray(eN);
+    const endAnchor: BoundaryNode | null = isText(eN)
+      ? eN
+      : endKids && eO < endKids.length
+        ? (endKids[eO] ?? null)
+        : null;
     let collecting = false;
     for (const n of dfs(ca)) {
       if (n === startAnchor) collecting = true;
@@ -921,14 +986,26 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
     const sN = rangeBounds(this).startContainer;
     const sO = rangeBounds(this).startOffset;
     const startType = sN.nodeType;
-    if (startType === 7 || startType === 8) {
+    // DOM §5.5 insertNode step 1: the start container must be able to take children.
+    if (
+      startType === ATTRIBUTE_NODE ||
+      startType === PROCESSING_INSTRUCTION_NODE ||
+      startType === COMMENT_NODE ||
+      startType === DOCTYPE_NODE
+    ) {
       throw makeDOMException(
         "HierarchyRequestError",
-        "insertNode: start container is a ProcessingInstruction/Comment",
+        "insertNode: start container cannot have children",
       );
     }
-    let referenceChild: NodeBase | null = null;
-    let parent: NodeBase | DetachedDocument;
+    if (node === sN) {
+      throw makeDOMException(
+        "HierarchyRequestError",
+        "insertNode: cannot insert the start container",
+      );
+    }
+    let parent: BoundaryNode;
+    let referenceChild: NodeBase | null;
     if (isTextNode(sN)) {
       const textParent = sN.parentNode;
       if (!textParent) {
@@ -938,13 +1015,19 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
         );
       }
       parent = textParent;
-      // A DOMParser text node (nodeType 3, no splitText) can be the
-      // boundary too; it inserts before the next sibling instead.
-      referenceChild = typeof sN.splitText === "function" ? sN.splitText(sO) : sN.nextSibling;
+      referenceChild = sN;
     } else {
       parent = sN;
-      const kids = sN.childNodes;
-      referenceChild = sO < kids.length ? kids[sO] : null;
+      const kids = childArray(sN);
+      referenceChild = kids && sO < kids.length ? (kids[sO] ?? null) : null;
+    }
+    // Validate before splitting the Text or detaching the node, so a rejected
+    // insert leaves both trees as they were.
+    rangeAssertInsertable(parent, node);
+    if (isTextNode(sN)) {
+      // A DOMParser text node (nodeType 3, no splitText) can be the boundary
+      // too; it inserts before the next sibling instead.
+      referenceChild = typeof sN.splitText === "function" ? sN.splitText(sO) : sN.nextSibling;
     }
     if (referenceChild === node) {
       referenceChild = node.nextSibling;
@@ -962,7 +1045,13 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
     }
   }
   surroundContents(newParent: NodeBase) {
-    if (!newParent) throw new TypeError("surroundContents: argument is not a Node");
+    if (
+      !newParent ||
+      typeof newParent !== "object" ||
+      typeof Reflect.get(newParent, "nodeType") !== "number"
+    ) {
+      throw new TypeError("surroundContents: argument is not a Node");
+    }
     const range = this;
     const partial = rangePartiallyContainedNonTextNodes(range);
     if (partial) {
@@ -972,10 +1061,18 @@ class RangeImpl extends AbstractRangeImpl implements Idl.Range {
       );
     }
     const nt = newParent.nodeType;
-    if (nt === DOCUMENT_NODE || nt === DOCTYPE_NODE || nt === DOCUMENT_FRAGMENT_NODE) {
+    // DOM §5.5 surroundContents step 2 names Document, DocumentType and
+    // DocumentFragment; an Attr is not a valid parent either, and the shim has
+    // always reported these as a hierarchy failure.
+    if (
+      nt === ATTRIBUTE_NODE ||
+      nt === DOCUMENT_NODE ||
+      nt === DOCTYPE_NODE ||
+      nt === DOCUMENT_FRAGMENT_NODE
+    ) {
       throw makeDOMException(
         "HierarchyRequestError",
-        "surroundContents: newParent must not be Document/DocumentType/DocumentFragment",
+        "surroundContents: newParent must not be an Attr/Document/DocumentType/DocumentFragment",
       );
     }
     const contents = this.extractContents();
@@ -1043,11 +1140,17 @@ function compareComposed(
   if (A.root !== B.root) return NaN;
   const n = Math.min(A.steps.length, B.steps.length);
   for (let i = 0; i < n; i++) {
-    if (A.steps[i] !== B.steps[i]) return A.steps[i] < B.steps[i] ? -1 : 1;
+    const aStep = A.steps[i] ?? 0;
+    const bStep = B.steps[i] ?? 0;
+    if (aStep !== bStep) return aStep < bStep ? -1 : 1;
   }
   if (A.steps.length === B.steps.length) return 0;
-  if (A.steps.length < B.steps.length) return aO <= B.steps[n] ? -1 : 1;
-  return bO <= A.steps[n] ? 1 : -1;
+  if (A.steps.length < B.steps.length) {
+    const bStep = B.steps[n];
+    return bStep !== undefined && aO <= bStep ? -1 : 1;
+  }
+  const aStep = A.steps[n];
+  return aStep !== undefined && bO <= aStep ? 1 : -1;
 }
 
 // A shadow root whose host is still there.
@@ -1092,6 +1195,71 @@ function selComposedRootIsDocument(node: BoundaryNode | null): boolean {
       continue;
     }
     cur = p;
+  }
+  return false;
+}
+
+// An element with a shadow root, open or closed: read from wasm so a closed
+// root reports the same as an open one.
+function hasAttachedShadowRoot(el: BoundaryNode): boolean {
+  const id = "_id" in el ? el._id : undefined;
+  if (typeof id !== "number" || id < 0) return false;
+  try {
+    return dom.shadowRootId(id) >= 0;
+  } catch {
+    return false;
+  }
+}
+
+// The slot a light-DOM node renders in, if any. The wasm lookup also covers
+// closed shadow roots, which the node cannot reach through its own properties.
+function assignedSlotOfNode(node: BoundaryNode): BoundaryNode | null {
+  const id = "_id" in node ? node._id : undefined;
+  if (typeof id !== "number" || id < 0) return null;
+  try {
+    const slotId = dom.assignedSlotOf(id);
+    return slotId >= 0 ? nodeFor(slotId) : null;
+  } catch {
+    return null;
+  }
+}
+
+// A <slot> whose assigned nodes replace its fallback children.
+function isSlotWithAssignedNodes(node: BoundaryNode): boolean {
+  if (!isElementNode(node)) return false;
+  if (node.localName !== "slot" && node.tagName !== "SLOT") return false;
+  const id = node._id;
+  if (typeof id !== "number" || id < 0) return false;
+  try {
+    return dom.assignedNodesOf(id).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+// Selection API works on DOM nodes, but a node only renders when its flattened
+// tree path reaches the document: a light child of a shadow host needs an
+// assigned slot, and a slot's fallback children are hidden by assigned nodes.
+function isInFlattenedTree(node: BoundaryNode): boolean {
+  let cur: BoundaryNode | null = node;
+  let hops = 0;
+  while (cur && hops++ < MAX_COMPOSED_ANCESTOR_HOPS) {
+    const parent: BoundaryNode | null = cur.parentNode ?? null;
+    if (!parent) {
+      if (isHostedShadowRoot(cur)) {
+        cur = cur.host;
+        continue;
+      }
+      return cur === document;
+    }
+    if (parent.nodeType === ELEMENT_NODE && hasAttachedShadowRoot(parent)) {
+      const assignedSlot = assignedSlotOfNode(cur);
+      if (!assignedSlot) return false;
+      cur = assignedSlot;
+      continue;
+    }
+    if (isSlotWithAssignedNodes(parent)) return false;
+    cur = parent;
   }
   return false;
 }
@@ -1462,7 +1630,10 @@ function selRenderedRangeText(range: AbstractRangeImpl): string {
     }
     if (!isElementNode(node)) {
       const kids = node.childNodes;
-      for (let i = 0; kids && i < kids.length && !done; i++) walk(kids[i], selectable, mode);
+      for (let i = 0; kids && i < kids.length && !done; i++) {
+        const kid = kids[i];
+        if (kid !== undefined) walk(kid, selectable, mode);
+      }
       return;
     }
     const el = node;
@@ -1481,16 +1652,18 @@ function selRenderedRangeText(range: AbstractRangeImpl): string {
     if (collecting && block) blockBreak(blockCount);
     const kids = el.childNodes;
     for (let i = 0; kids && i < kids.length && !done; i++) {
-      walk(kids[i], childSelectable, childMode);
+      const kid = kids[i];
+      if (kid !== undefined) walk(kid, childSelectable, childMode);
     }
     if (collecting && block) blockBreak(blockCount);
     if (node === sN) collecting = true;
     if (node === eN) done = true;
   };
 
-  const kids = ca.childNodes;
+  const kids = childArray(ca);
   for (let i = 0; kids && i < kids.length && !done; i++) {
-    walk(kids[i], rootState.selectable, rootState.mode);
+    const kid = kids[i];
+    if (kid !== undefined) walk(kid, rootState.selectable, rootState.mode);
   }
   return out;
 }
@@ -1628,13 +1801,13 @@ function selRunSentenceBoundary(run: TextRun, p: number, forward: boolean) {
   return 0;
 }
 
-function selDirectionAt(node: BoundaryNode | null) {
+function selDirectionAt(node: BoundaryNode | null): "ltr" | "rtl" | "auto" {
   let cur = node;
   let hops = 0;
   while (cur && hops++ < MAX_SELECTION_ANCESTOR_HOPS) {
     if (isElementNode(cur) && typeof cur.getAttribute === "function") {
       const d = cur.getAttribute("dir");
-      if (d === "rtl" || d === "ltr") return d;
+      if (d === "rtl" || d === "ltr" || d === "auto") return d;
     }
     cur = cur.parentNode;
   }
@@ -1647,9 +1820,10 @@ function selRunPositionOf(run: TextRun, node: BoundaryNode | null, offset: numbe
     const s = run.starts.get(node);
     return s === undefined ? -1 : s + Math.min(offset, nodeLength(node));
   }
-  const kids = node.childNodes;
+  const kids = childArray(node);
   if (kids && offset < kids.length) {
-    const s = run.starts.get(kids[offset]);
+    const kid = kids[offset];
+    const s = kid === undefined ? undefined : run.starts.get(kid);
     if (s !== undefined) return s;
   }
   const self = run.starts.get(node);
@@ -1675,7 +1849,7 @@ function selRunResolve(run: TextRun, p: number, forward: boolean): [NodeBase, nu
   if (after) return [after.node, 0];
   for (let i = run.entries.length - 1; i >= 0; i--) {
     const e = run.entries[i];
-    if (e.text) return [e.node, e.len];
+    if (e !== undefined && e.text) return [e.node, e.len];
   }
   return null;
 }
@@ -1780,11 +1954,102 @@ function selTextControlSelectionText(): string {
   return value.slice(state.start, state.end);
 }
 
-let selectionchangeScheduled = false;
+type ModifyAlter = "move" | "extend";
+
+type ModifyGranularity =
+  | "character"
+  | "word"
+  | "line"
+  | "lineboundary"
+  | "sentence"
+  | "sentenceboundary"
+  | "paragraph"
+  | "paragraphboundary"
+  | "documentboundary";
+
+const DIRECTIONS = new Set("forward backward left right".split(" "));
+
+const GRANULARITIES = new Set(
+  "character word line lineboundary sentence sentenceboundary paragraph paragraphboundary documentboundary".split(
+    " ",
+  ),
+);
+
+function isModifyAlter(value: string): value is ModifyAlter {
+  return value === "move" || value === "extend";
+}
+
+function isModifyDirection(value: string): value is ModifyDirection {
+  return DIRECTIONS.has(value);
+}
+
+function isModifyGranularity(value: string): value is ModifyGranularity {
+  return GRANULARITIES.has(value);
+}
+
+let selectionImpl: SelectionImpl | null = null;
+
+const pendingSelectionChange = new Map<object, ReturnType<typeof setTimeout>>();
+
+function scheduleSelectionChange(doc: object): void {
+  if (pendingSelectionChange.has(doc)) return;
+
+  const handle = setTimeout(() => {
+    pendingSelectionChange.delete(doc);
+    try {
+      dispatchTrustedEvent(doc, new KsEvent("selectionchange"));
+    } catch {}
+  }, 0);
+
+  pendingSelectionChange.set(doc, handle);
+}
+
+export function resetSelectionCompatState(): void {
+  for (const handle of pendingSelectionChange.values()) clearTimeout(handle);
+  pendingSelectionChange.clear();
+
+  if (selectionImpl !== null) selectionCompatResetters.get(selectionImpl)?.();
+}
+
+registerDocumentResetHook(resetSelectionCompatState);
+
+export function handleDocumentOpenForSelection(
+  selection: SelectionImpl,
+  doc: Idl.Node,
+  clearRanges = false,
+): void {
+  const hadLiveRange = selection.rangeCount > 0;
+  if (clearRanges) {
+    selection.removeAllRanges();
+    // An empty selection has nothing to clear, so nothing else reports the reset.
+    if (!hadLiveRange) {
+      scheduleSelectionChange(doc);
+    }
+  } else if (hadLiveRange) {
+    const range = selection.getRangeAt(0);
+    const rooted =
+      range.startContainer.getRootNode() === doc && range.endContainer.getRootNode() === doc;
+    if (rooted) {
+      selection.collapse(doc, 0);
+    } else {
+      selection.removeAllRanges();
+    }
+  }
+
+  selectionCompatResetters.get(selection)?.();
+}
+
+// A selection's compat state is reset from module code, so the resetter is registered per
+// instance instead of exposing a method on Selection.prototype.
+const selectionCompatResetters = new WeakMap<object, () => void>();
 
 class SelectionImpl implements Idl.Selection {
   #range: RangeImpl | null = null;
   #backward = false;
+  #direction: "none" | "forward" | "backward" = "none";
+
+  // The caret's visual slot is only meaningful for the text it was measured in.
+  #visualHint: { node: NodeBase; text: string; offset: number; index: number } | null = null;
   #composed: LiveRangeEntry;
 
   static {
@@ -1806,6 +2071,7 @@ class SelectionImpl implements Idl.Selection {
       composedSel: true,
     };
     liveRanges.add(this.#composed);
+    selectionCompatResetters.set(this, () => this.#resetCompatState());
   }
 
   #live() {
@@ -1867,6 +2133,15 @@ class SelectionImpl implements Idl.Selection {
     } catch {}
   }
 
+  #clearVisualHint(): void {
+    this.#visualHint = null;
+  }
+
+  #resetCompatState(): void {
+    this.#direction = "none";
+    this.#clearVisualHint();
+  }
+
   get rangeCount() {
     return this.#live() ? 1 : 0;
   }
@@ -1880,8 +2155,15 @@ class SelectionImpl implements Idl.Selection {
     return range.collapsed ? "Caret" : "Range";
   }
   get direction() {
-    if (!this.#live()) return "none";
-    return this.#backward ? "backward" : "forward";
+    if (!this.#live() || this.isCollapsed) {
+      this.#direction = "none";
+      return "none";
+    }
+
+    if (this.#direction === "none") {
+      this.#direction = this.#backward ? "backward" : "forward";
+    }
+    return this.#direction;
   }
   get anchorNode() {
     const range = this.#live();
@@ -1907,14 +2189,7 @@ class SelectionImpl implements Idl.Selection {
   }
 
   #changed() {
-    if (selectionchangeScheduled) return;
-    selectionchangeScheduled = true;
-    setTimeout(() => {
-      selectionchangeScheduled = false;
-      try {
-        dispatchTrustedEvent(document, new KsEvent("selectionchange"));
-      } catch {}
-    }, 0);
+    if (document !== null) scheduleSelectionChange(document);
   }
 
   #apply(
@@ -2017,7 +2292,11 @@ class SelectionImpl implements Idl.Selection {
       }
       const sr = options.shadowRoots;
       if (sr !== undefined && sr !== null) {
-        // for-of throws the page's TypeError for a non-iterable, as before.
+        if (typeof sr !== "object" || typeof Reflect.get(sr, Symbol.iterator) !== "function") {
+          throw new TypeError(
+            "Failed to execute 'getComposedRanges' on 'Selection': shadowRoots is not iterable.",
+          );
+        }
         for (const root of sr as Iterable<BoundaryNode | null>) {
           if (!isHostedShadowRoot(root)) {
             throw new TypeError(
@@ -2097,19 +2376,33 @@ class SelectionImpl implements Idl.Selection {
   }
 
   addRange(range: Idl.Range) {
+    const beforeCount = this.rangeCount;
     selAssertArgs(1, arguments.length, "addRange");
     if (!(range instanceof RangeImpl)) {
       throw new TypeError(
         "Failed to execute 'addRange' on 'Selection': parameter is not of type 'Range'.",
       );
     }
-    if (!selComposedRootIsDocument(rangeBounds(range).startContainer)) return;
-    if (this.#live()) return;
-    this.#apply(range, false);
+
+    if (selComposedRootIsDocument(rangeBounds(range).startContainer) && !this.#live()) {
+      this.#apply(range, false);
+    }
+    if (beforeCount === 0 && this.rangeCount === 1) {
+      this.#direction = this.isCollapsed ? "none" : "forward";
+    }
+
+    this.#clearVisualHint();
   }
+
   removeAllRanges() {
+    this.#direction = "none";
+    this.#clearVisualHint();
+    // An already empty selection must not schedule a spurious selectionchange.
+    if (this.rangeCount === 0) return;
+
     this.#apply(null, false);
   }
+
   empty() {
     this.removeAllRanges();
   }
@@ -2174,45 +2467,76 @@ class SelectionImpl implements Idl.Selection {
     if (o > nodeLength(node)) {
       throw new DOMException("collapse: offset out of bounds", "IndexSizeError");
     }
-    if (!selComposedRootIsDocument(node)) return;
-    const range = new RangeImpl(document);
-    range._setStartInternal(node, o);
-    range._setEndInternal(node, o);
-    this.#apply(range, false, [node, o, node, o]);
-    this.#focusEditingHost(node);
+    if (selComposedRootIsDocument(node)) {
+      const range = new RangeImpl(document);
+      range._setStartInternal(node, o);
+      range._setEndInternal(node, o);
+      this.#apply(range, false, [node, o, node, o]);
+      this.#focusEditingHost(node);
+    }
+
+    if (this.isCollapsed) {
+      this.#direction = "none";
+    } else {
+      this.#direction = this.#backward ? "backward" : "forward";
+    }
+    this.#clearVisualHint();
   }
+
   setPosition(node: Idl.Node | null, offset?: number) {
-    selAssertArgs(1, arguments.length, "setPosition");
-    return this.collapse(node, offset);
+    this.collapse(node, offset);
   }
+
   collapseToStart() {
     const live = this.#live();
     if (!live) {
       throw new DOMException("collapseToStart: there is no selection", "InvalidStateError");
     }
+
     const { startContainer: node, startOffset: offset } = rangeBounds(live);
     const range = new RangeImpl(document);
     range._setStartInternal(node, offset);
     range._setEndInternal(node, offset);
     this.#apply(range, false);
+
+    this.#direction = "none";
+    this.#clearVisualHint();
   }
+
   collapseToEnd() {
     const live = this.#live();
     if (!live) {
       throw new DOMException("collapseToEnd: there is no selection", "InvalidStateError");
     }
+
     const { endContainer: node, endOffset: offset } = rangeBounds(live);
     const range = new RangeImpl(document);
     range._setStartInternal(node, offset);
     range._setEndInternal(node, offset);
     this.#apply(range, false);
+
+    this.#direction = "none";
+    this.#clearVisualHint();
   }
 
   extend(node: Idl.Node, offset?: number) {
     selAssertArgs(1, arguments.length, "extend");
     selAssertNode(node, "extend");
     const o = (offset ?? 0) >>> 0;
-    if (!selComposedRootIsDocument(node)) return;
+
+    if (selComposedRootIsDocument(node)) {
+      this.#extendRaw(node, o);
+    }
+
+    if (this.isCollapsed) {
+      this.#direction = "none";
+    } else {
+      this.#direction = this.#backward ? "backward" : "forward";
+    }
+    this.#clearVisualHint();
+  }
+
+  #extendRaw(node: BoundaryNode, o: number): void {
     if (!this.#live()) {
       throw new DOMException("extend: there is no selection", "InvalidStateError");
     }
@@ -2225,6 +2549,7 @@ class SelectionImpl implements Idl.Selection {
     if (o > nodeLength(node)) {
       throw new DOMException("extend: offset out of bounds", "IndexSizeError");
     }
+
     const composedRange = this.#composed;
     const isBackward = this.#backward;
     const anchorNode = this.#hasComposed()
@@ -2241,6 +2566,7 @@ class SelectionImpl implements Idl.Selection {
       this.#applyAnchorFocus(node, o, node, o);
       return;
     }
+
     // #live() above found a range, so there is an anchor.
     if (!anchorNode) return;
     this.#applyAnchorFocus(anchorNode, anchorOffset, node, o);
@@ -2263,11 +2589,17 @@ class SelectionImpl implements Idl.Selection {
     ) {
       throw new DOMException("setBaseAndExtent: offset out of bounds", "IndexSizeError");
     }
-    if (!selComposedRootIsDocument(anchorNode) || !selComposedRootIsDocument(focusNode)) {
-      return;
+    if (selComposedRootIsDocument(anchorNode) && selComposedRootIsDocument(focusNode)) {
+      this.#applyAnchorFocus(anchorNode, normalizedAnchorOffset, focusNode, normalizedFocusOffset);
+      this.#focusEditingHost(focusNode);
     }
-    this.#applyAnchorFocus(anchorNode, normalizedAnchorOffset, focusNode, normalizedFocusOffset);
-    this.#focusEditingHost(focusNode);
+
+    this.#clearVisualHint();
+    if (this.isCollapsed) {
+      this.#direction = "none";
+    } else {
+      this.#direction = this.#backward ? "backward" : "forward";
+    }
   }
 
   selectAllChildren(node: Idl.Node) {
@@ -2279,13 +2611,17 @@ class SelectionImpl implements Idl.Selection {
         "InvalidNodeTypeError",
       );
     }
-    if (!selComposedRootIsDocument(node)) return;
-    const kids = node.childNodes;
-    const childCount = kids ? kids.length : 0;
-    const range = new RangeImpl(document);
-    range._setStartInternal(node, 0);
-    range._setEndInternal(node, childCount);
-    this.#apply(range, false, [node, 0, node, childCount]);
+    if (selComposedRootIsDocument(node)) {
+      const kids = node.childNodes;
+      const childCount = kids ? kids.length : 0;
+      const range = new RangeImpl(document);
+      range._setStartInternal(node, 0);
+      range._setEndInternal(node, childCount);
+      this.#apply(range, false, [node, 0, node, childCount]);
+    }
+
+    this.#direction = this.isCollapsed ? "none" : "forward";
+    this.#clearVisualHint();
   }
 
   containsNode(node: Idl.Node, allowPartialContainment?: boolean) {
@@ -2294,6 +2630,9 @@ class SelectionImpl implements Idl.Selection {
     const range = this.#live();
     if (!range) return false;
     if (!selComposedRootIsDocument(node)) return false;
+    // A node outside the flattened tree is not selected, even when the range
+    // covers it in DOM-tree order.
+    if (!isInFlattenedTree(node)) return false;
     const len = nodeLength(node);
     if (allowPartialContainment) {
       const beforeRangeEnd = compareBoundary(
@@ -2325,36 +2664,61 @@ class SelectionImpl implements Idl.Selection {
     return startsBeforeNode <= 0 && endsAfterNode <= 0;
   }
 
-  modify(alter?: string, direction?: string, granularity?: string) {
-    const alt = String(alter == null ? "" : alter).toLowerCase();
-    const dir = String(direction == null ? "" : direction).toLowerCase();
-    const gran = String(granularity == null ? "" : granularity).toLowerCase();
-    if (alt !== "extend" && alt !== "move") return;
-    if (dir !== "forward" && dir !== "backward" && dir !== "left" && dir !== "right") {
-      return;
+  #applyTextStep(
+    alter: ModifyAlter,
+    direction: ModifyDirection,
+    granularity: ModifyGranularity,
+  ): boolean {
+    const focus = this.focusNode;
+    if (!isTextNode(focus) || focus.nodeType !== TEXT_NODE) return false;
+    if (granularity !== "character" && granularity !== "word") return false;
+
+    const text = typeof focus.data === "string" ? focus.data : "";
+    const offset = this.focusOffset;
+    const hint = this.#visualHint;
+    const visualHint =
+      hint !== null && hint.node === focus && hint.text === text && hint.offset === offset
+        ? hint.index
+        : -1;
+
+    const step = stepText(text, offset, direction, granularity, selDirectionAt(focus), visualHint);
+    if (step.offset === offset || step.offset < 0 || step.offset > nodeLength(focus)) return false;
+
+    if (alter === "move") {
+      this.collapse(focus, step.offset);
+    } else {
+      const anchor = this.anchorNode;
+      if (anchor !== null) {
+        this.setBaseAndExtent(anchor, this.anchorOffset, focus, step.offset);
+      }
     }
-    if (
-      gran !== "character" &&
-      gran !== "word" &&
-      gran !== "lineboundary" &&
-      gran !== "documentboundary" &&
-      gran !== "line" &&
-      gran !== "sentence" &&
-      gran !== "paragraph" &&
-      gran !== "sentenceboundary" &&
-      gran !== "paragraphboundary"
-    ) {
-      return;
+
+    if (alter === "move" || this.isCollapsed) {
+      this.#direction = "none";
+    } else {
+      this.#direction = this.#backward ? "backward" : "forward";
     }
+    if (step.visualIndex < 0) {
+      this.#clearVisualHint();
+    } else {
+      this.#visualHint = { node: focus, text, offset: step.offset, index: step.visualIndex };
+    }
+    return true;
+  }
+
+  #modifyRaw(alt: ModifyAlter, dir: ModifyDirection, gran: ModifyGranularity): void {
     if (!this.#live()) return;
+
     const rtl = (dir === "left" || dir === "right") && selDirectionAt(this.focusNode) === "rtl";
     const forward = dir === "forward" || (dir === "right" && !rtl) || (dir === "left" && rtl);
     const run = selWithStyleCache(selBuildTextRun);
     if (!run) return;
+
     const fN = this.focusNode,
       fO = this.focusOffset;
     let p = selRunPositionOf(run, fN, fO);
     if (p < 0) return;
+
     if (gran === "documentboundary") {
       p = forward ? run.text.length : 0;
     } else if (gran === "lineboundary") {
@@ -2372,13 +2736,20 @@ class SelectionImpl implements Idl.Selection {
     } else {
       p = selRunWordBoundary(run, p, forward);
     }
+
     const host = selEditingHostOf(fN);
     const extent = host && run.extents.get(host);
-    if (extent) p = Math.min(Math.max(p, extent[0]), extent[1]);
+    if (extent) {
+      const lo = extent[0] ?? p;
+      const hi = extent[1] ?? p;
+      p = Math.min(Math.max(p, lo), hi);
+    }
+
     // Paragraph movement lands at the previous block's end, so resolve at the
     // boundary toward the preceding text.
     const point = selRunResolve(run, p, forward || gran === "paragraph");
     if (!point) return;
+
     if (alt === "move") {
       this.#applyAnchorFocus(point[0], point[1], point[0], point[1]);
     } else {
@@ -2388,13 +2759,61 @@ class SelectionImpl implements Idl.Selection {
     }
   }
 
+  modify(alter?: string, direction?: string, granularity?: string) {
+    if (
+      typeof alter === "symbol" ||
+      typeof direction === "symbol" ||
+      typeof granularity === "symbol"
+    ) {
+      throw new TypeError("Cannot convert a Symbol value to a string");
+    }
+    const alt = String(alter == null ? "" : alter).toLowerCase();
+    const dir = String(direction == null ? "" : direction).toLowerCase();
+    const gran = String(granularity == null ? "" : granularity).toLowerCase();
+    if (!isModifyAlter(alt) || !isModifyDirection(dir) || !isModifyGranularity(gran)) return;
+    if (this.rangeCount === 0) return;
+
+    if (alt === "move" && gran === "character" && !this.isCollapsed) {
+      const focus = this.focusNode;
+      const data: unknown = focus === null ? null : Reflect.get(focus, "data");
+      const rtl = paragraphRtl(typeof data === "string" ? data : "", selDirectionAt(focus));
+      const toEnd = dir === "forward" || (dir === "right" && !rtl) || (dir === "left" && rtl);
+      if (toEnd) {
+        this.collapseToEnd();
+      } else {
+        this.collapseToStart();
+      }
+      this.#direction = "none";
+      this.#clearVisualHint();
+      return;
+    }
+
+    if (this.#applyTextStep(alt, dir, gran)) return;
+    this.#modifyRaw(alt, dir, gran);
+
+    if (alt === "move" || this.isCollapsed) {
+      this.#direction = "none";
+    } else {
+      this.#direction = this.#backward ? "backward" : "forward";
+    }
+    this.#clearVisualHint();
+  }
+
   deleteFromDocument() {
+    // Deleting an empty or collapsed selection moves no boundary and removes no
+    // content, so it must not report a change.
+    if (this.rangeCount === 0 || this.isCollapsed) return;
+
     const range = this.#live();
-    if (!range) return;
-    range.deleteContents();
-    this.#syncComposedFromRange();
-    this.#changed();
-    this.#pushToWasm();
+    if (range) {
+      range.deleteContents();
+      this.#syncComposedFromRange();
+      this.#changed();
+      this.#pushToWasm();
+    }
+
+    this.#direction = "none";
+    this.#clearVisualHint();
   }
 
   toString() {
@@ -2407,7 +2826,6 @@ class SelectionImpl implements Idl.Selection {
     }
   }
 }
-let selectionImpl: SelectionImpl | null = null;
 let selConstructing = false;
 function getSelection(): SelectionImpl {
   if (!selectionImpl) {
@@ -2474,6 +2892,36 @@ function rangeAfterInsert(parent: BoundaryNode, refIndex: number, count: number)
     }
     if (range.endContainer === parent && range.endOffset > refIndex) {
       range.endOffset += count;
+    }
+  }
+}
+
+/**
+ * Remaps live Range endpoints before `Node.normalize()` removes `absorbed`,
+ * whose text moved onto `primary` at `offsetDelta` (DOM §4.4 steps 2.4–2.5).
+ */
+function rangeBeforeNormalizeAbsorb(
+  parent: BoundaryNode,
+  primary: BoundaryNode,
+  absorbed: BoundaryNode,
+  absorbedIndex: number,
+  offsetDelta: number,
+): void {
+  if (liveRanges.size === 0) return;
+  for (const range of liveRanges) {
+    if (range.startContainer === absorbed) {
+      range.startContainer = primary;
+      range.startOffset += offsetDelta;
+    } else if (range.startContainer === parent && range.startOffset === absorbedIndex) {
+      range.startContainer = primary;
+      range.startOffset = offsetDelta;
+    }
+    if (range.endContainer === absorbed) {
+      range.endContainer = primary;
+      range.endOffset += offsetDelta;
+    } else if (range.endContainer === parent && range.endOffset === absorbedIndex) {
+      range.endContainer = primary;
+      range.endOffset = offsetDelta;
     }
   }
 }
@@ -2603,6 +3051,7 @@ export {
   childArray,
   hasLiveRanges,
   rangeAfterInsert,
+  rangeBeforeNormalizeAbsorb,
   rangeBeforeRemove,
   rangeBeforeReplaceData,
   rangeAfterSplitText,
