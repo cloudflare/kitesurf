@@ -365,3 +365,60 @@ fn inline_elements_preserve_all_array_ops_and_gc_barriers() {
     );
     assert_eq!(engine.realm().vm.heap.miscounted(), []);
 }
+
+#[test]
+fn drop_raw_and_dense_array_alloc_keep_accounting_and_reuse_exact() {
+    let mut arena = crate::heap::Arena::<ElementsKind>::new();
+    let inline_i = arena.alloc_raw(ElementsKind::InlineI32 {
+        len: 3,
+        data: [1, 2, 3],
+    });
+    let inline_v = arena.alloc_raw(ElementsKind::InlineValue(crate::value::Value::from_i32(7)));
+    let packed_i = arena.alloc_raw(ElementsKind::PackedI32(vec![1, 2, 3, 4]));
+    let packed_v = arena.alloc_raw(ElementsKind::PackedValues(vec![
+        crate::value::Value::from_i32(1),
+        crate::value::Value::from_i32(2),
+    ]));
+    let empty = arena.alloc_raw(ElementsKind::Empty);
+    assert_eq!(arena.live_len(), 5);
+    assert!(arena.buffer_bytes() > 0);
+    arena.drop_raw(packed_i);
+    arena.drop_raw(packed_i); // double-drop is a no-op
+    arena.drop_raw(9999); // out-of-bounds drop is a no-op
+    arena.drop_raw(inline_i);
+    arena.drop_raw(inline_v);
+    arena.drop_raw(packed_v);
+    arena.drop_raw(empty);
+    assert_eq!(arena.live_len(), 0);
+    assert_eq!(arena.buffer_bytes(), 0);
+    let reused = arena.alloc_raw(ElementsKind::InlineI32 {
+        len: 2,
+        data: [9, 8, 0],
+    });
+    assert_eq!(reused, empty);
+    assert_eq!(arena.live_len(), 1);
+    assert_eq!(arena.buffer_bytes(), 0);
+
+    let mut engine = Engine::new().expect("engine");
+    let out = engine
+        .eval_script(
+            "(function() { \
+                 const src = [1, 2, 3, 4]; \
+                 const strs = ['a', 'b', 'c', 'd']; \
+                 const obj = { a: 1, b: 2, c: 3 }; \
+                 let total = 0; \
+                 for (let i = 0; i < 20; i++) { \
+                     total += src.slice(1).length + src.concat(src).length \
+                         + strs.join(',').length + Object.entries(obj).length \
+                         + [i, i + 1, i + 2].length + [].slice(0).length; \
+                 } \
+                 return total; \
+             })()",
+        )
+        .expect("loop");
+    assert_eq!(out, "480");
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    assert_eq!(engine.realm().vm.heap.miscounted(), []);
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    assert_eq!(engine.realm().vm.heap.miscounted(), []);
+}

@@ -860,10 +860,10 @@ impl ElementsArena {
     /// Frees a buffer that its object owns, clearing any shared marker left by the owner.
     /// Ordinary objects and hidden owner arrays both use this path.
     #[inline(always)]
-    pub fn free_owner(&mut self, id: ElementsId) -> Option<ElementsKind> {
+    pub fn free_owner(&mut self, id: ElementsId) {
         #[cfg(any(test, debug_assertions))]
         self.shared.remove(&id.raw());
-        self.slots.free_raw(id.raw())
+        self.slots.drop_raw(id.raw());
     }
 
     #[inline(always)]

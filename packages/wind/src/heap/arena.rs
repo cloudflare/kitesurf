@@ -602,6 +602,25 @@ impl<T: BufferBytes> Arena<T> {
         Some(value)
     }
 
+    /// Drops a slot that an object owns in place without moving `T` out to the caller.
+    /// Avoids unaligned stack copies when sweeping dead 16-byte `ElementsKind` slots.
+    #[inline(always)]
+    pub fn drop_raw(&mut self, raw: u32) {
+        let Some(slot) = self.slots.get_mut(raw as usize) else {
+            return;
+        };
+        let Some(value) = slot.as_ref() else {
+            return;
+        };
+        let bytes = value.buffer_bytes() + Self::SLOT_BYTES;
+        *slot = None;
+        self.meta.bytes = self.meta.bytes.saturating_sub(bytes);
+        self.meta.clean.remove(raw);
+        self.meta.free.truncate(self.meta.unused);
+        self.meta.free.push(raw);
+        self.meta.unused = self.meta.free.len();
+    }
+
     /// Prepares for a collection and passes on what was written since the last one. A slot can
     /// have a new owner by now, but then it only refers to what was alive after that write.
     pub(crate) fn begin_collection(&mut self, full: bool, mut revisit: impl FnMut(u32, &T)) {

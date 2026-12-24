@@ -118,6 +118,8 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 19] = [
             ("includes", Shortcut::INCLUDES),
             ("lastIndexOf", Shortcut::LAST_INDEX_OF),
             ("join", Shortcut::JOIN),
+            ("slice", Shortcut::ARRAY_SLICE),
+            ("concat", Shortcut::ARRAY_CONCAT),
             ("forEach", Shortcut::round(Method::FOR_EACH)),
             ("map", Shortcut::round(Method::MAP)),
             ("filter", Shortcut::round(Method::FILTER)),
@@ -560,6 +562,16 @@ fn take_shortcut(
         }
         if shortcut.0 >= Shortcut::REGEXP_EXEC.0 && shortcut.0 <= Shortcut::REGEXP_TEST.0 {
             return date_string::regexp_packed(vm, shortcut, this, first, instr_pc, resume_pc);
+        }
+        if shortcut.0 >= Shortcut::ARRAY_SLICE.0 {
+            return crate::builtins::array::concat::array_copy_shortcut(
+                vm,
+                shortcut == Shortcut::ARRAY_SLICE,
+                argc,
+                this,
+                first,
+                second,
+            );
         }
         return date_string::extended_shortcut(
             vm, host, shortcut, window, argc, this, first, second,

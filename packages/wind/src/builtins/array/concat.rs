@@ -12,8 +12,8 @@ use smallvec::SmallVec;
 use crate::atom::Atom;
 use crate::builtins::R;
 use crate::builtins::{MAX_DENSE_ARRAY_LEN, elements_from_owned};
-use crate::heap::{ElementsKind, ObjHeader, ObjectKind};
-use crate::value::{ShapeId, Value};
+use crate::heap::{ElementsKind, ObjectKind};
+use crate::value::{ElementsId, ShapeId, Value};
 use crate::vm::{Vm, new_array, plain_object};
 
 use super::SYMBOL_CONCAT_SPREADABLE;
@@ -150,88 +150,207 @@ fn plain_slice_bound(value: Value, len: u32, default: u32) -> Option<u32> {
     })
 }
 
-/// Only accepts `i32`/`undefined` bounds and hole-free dense arrays, so user conversions or
-/// prototype index lookups cannot run on this path.
-pub(super) fn slice_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R<Value>> {
-    let id = this.as_object()?;
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Array
-        || header.shape != ShapeId::DENSE_ARRAY
-        || header.proto != vm.intrinsics.array_proto
-        || !array_species_is_default(vm)
+#[inline(always)]
+fn pack_i32_slice(slice: &[i32]) -> ElementsKind {
+    match slice {
+        [] => ElementsKind::Empty,
+        [a] => ElementsKind::InlineI32 {
+            len: 1,
+            data: [*a, 0, 0],
+        },
+        [a, b] => ElementsKind::InlineI32 {
+            len: 2,
+            data: [*a, *b, 0],
+        },
+        [a, b, c] => ElementsKind::InlineI32 {
+            len: 3,
+            data: [*a, *b, *c],
+        },
+        _ => ElementsKind::PackedI32(slice.to_vec()),
+    }
+}
+
+#[inline(always)]
+fn pack_value_slice(slice: &[Value]) -> ElementsKind {
+    match slice {
+        [] => ElementsKind::Empty,
+        [value] => ElementsKind::InlineValue(*value),
+        _ => ElementsKind::PackedValues(slice.to_vec()),
+    }
+}
+
+#[inline(always)]
+fn plain_array_elements(vm: &Vm, value: Value) -> Option<Option<ElementsId>> {
+    let id = value.as_object()?;
+    let proto = vm.intrinsics.array_proto?;
+    let (word0, word1, word3) = vm.heap.array_header_words(id)?;
+    let plain = ((word3 >> 16) & 0xFF) == ObjectKind::Array as u64
+        && word0 as u32 == ShapeId::DENSE_ARRAY.0
+        && (word0 >> 32) as u32 == proto.raw();
+    plain.then(|| ElementsId::from_raw(word1 as u32))
+}
+
+#[inline(always)]
+fn slice_kind(
+    kind: &ElementsKind,
+    start_arg: Value,
+    end_arg: Value,
+) -> Option<(ElementsKind, u64)> {
+    if matches!(kind, ElementsKind::Sparse(_)) {
+        return None;
+    }
+    let len = kind.len();
+    let start = plain_slice_bound(start_arg, len, 0)?;
+    let end = plain_slice_bound(end_arg, len, len)?;
+    let lo = start as usize;
+    let hi = (end as usize).max(lo);
+    match kind {
+        ElementsKind::Empty => Some((ElementsKind::Empty, 0)),
+        ElementsKind::PackedI32(data) => Some((pack_i32_slice(&data[lo..hi]), (hi - lo) as u64)),
+        ElementsKind::InlineI32 { len, data } => {
+            let sub = &ElementsKind::inline_i32_slice(*len, data)[lo..hi];
+            Some((pack_i32_slice(sub), sub.len() as u64))
+        }
+        ElementsKind::PackedF64(data) => {
+            let sliced = if lo == hi {
+                ElementsKind::Empty
+            } else {
+                ElementsKind::PackedF64(data[lo..hi].to_vec())
+            };
+            Some((sliced, (hi - lo) as u64))
+        }
+        ElementsKind::PackedValues(data) => {
+            let sub = &data[lo..hi];
+            if sub.iter().any(|value| value.is_empty()) {
+                return None;
+            }
+            Some((pack_value_slice(sub), sub.len() as u64))
+        }
+        ElementsKind::InlineValue(v) => {
+            if lo == hi {
+                Some((ElementsKind::Empty, 0))
+            } else {
+                Some((ElementsKind::InlineValue(*v), 1))
+            }
+        }
+        ElementsKind::Sparse(_) => unreachable!(),
+    }
+}
+
+#[inline(always)]
+fn join_i32(left: &[i32], right: &[i32], len: usize) -> ElementsKind {
+    if len == 0 {
+        return ElementsKind::Empty;
+    }
+    if len <= 3 {
+        let mut data = [0i32; 3];
+        for (at, &v) in left.iter().chain(right.iter()).enumerate() {
+            if let Some(slot) = data.get_mut(at) {
+                *slot = v;
+            }
+        }
+        return ElementsKind::InlineI32 {
+            len: len as u8,
+            data,
+        };
+    }
+    let mut out = Vec::with_capacity(len);
+    out.extend_from_slice(left);
+    out.extend_from_slice(right);
+    ElementsKind::PackedI32(out)
+}
+
+#[inline(always)]
+fn join_f64(left: &[f64], right: &[f64], len: usize) -> ElementsKind {
+    if len == 0 {
+        return ElementsKind::Empty;
+    }
+    let mut out = Vec::with_capacity(len);
+    out.extend_from_slice(left);
+    out.extend_from_slice(right);
+    ElementsKind::PackedF64(out)
+}
+
+#[inline(always)]
+fn join_values(left: &[Value], right: &[Value], len: usize) -> Option<ElementsKind> {
+    if len == 0 {
+        return Some(ElementsKind::Empty);
+    }
+    if left
+        .iter()
+        .chain(right.iter())
+        .any(|value| value.is_empty())
     {
         return None;
     }
-    let start_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let end_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    let (sliced, work) = {
-        let kind = match header.elements {
-            Some(elements) => vm.heap.elements.get(elements)?,
-            None => &EMPTY_ELEMENTS,
-        };
-        if matches!(kind, ElementsKind::Sparse(_)) {
-            return None;
-        }
-        let len = kind.len();
-        let start = plain_slice_bound(start_arg, len, 0)?;
-        let end = plain_slice_bound(end_arg, len, len)?;
-        let lo = start as usize;
-        let hi = (end as usize).max(lo);
-        match kind {
-            ElementsKind::Empty => (ElementsKind::Empty, 0),
-            ElementsKind::PackedI32(data) => {
-                let sliced = if lo == hi {
-                    ElementsKind::Empty
-                } else {
-                    ElementsKind::PackedI32(data[lo..hi].to_vec())
-                };
-                (sliced, (hi - lo) as u64)
-            }
-            ElementsKind::PackedF64(data) => {
-                let sliced = if lo == hi {
-                    ElementsKind::Empty
-                } else {
-                    ElementsKind::PackedF64(data[lo..hi].to_vec())
-                };
-                (sliced, (hi - lo) as u64)
-            }
-            ElementsKind::PackedValues(data) => {
-                if data[lo..hi].iter().any(|value| value.is_empty()) {
-                    return None;
-                }
-                let sliced = if lo == hi {
-                    ElementsKind::Empty
-                } else {
-                    ElementsKind::PackedValues(data[lo..hi].to_vec())
-                };
-                (sliced, (hi - lo) as u64)
-            }
-            ElementsKind::InlineI32 { len, data } => {
-                let slice = &ElementsKind::inline_i32_slice(*len, data)[lo..hi];
-                if slice.is_empty() {
-                    (ElementsKind::Empty, 0)
-                } else {
-                    let mut out = [0; 3];
-                    out[..slice.len()].copy_from_slice(slice);
-                    let sliced = ElementsKind::InlineI32 {
-                        len: slice.len() as u8,
-                        data: out,
-                    };
-                    (sliced, slice.len() as u64)
-                }
-            }
-            ElementsKind::InlineValue(v) => {
-                if lo == hi {
-                    (ElementsKind::Empty, 0)
-                } else {
-                    (ElementsKind::InlineValue(*v), 1)
-                }
-            }
-            ElementsKind::Sparse(_) => unreachable!(),
-        }
+    if let ([v], []) | ([], [v]) = (left, right) {
+        return Some(ElementsKind::InlineValue(*v));
+    }
+    let mut out = Vec::with_capacity(len);
+    out.extend_from_slice(left);
+    out.extend_from_slice(right);
+    Some(ElementsKind::PackedValues(out))
+}
+
+#[inline(always)]
+fn as_i32_slice(kind: &ElementsKind) -> Option<&[i32]> {
+    match kind {
+        ElementsKind::Empty => Some(&[]),
+        ElementsKind::PackedI32(data) => Some(data),
+        ElementsKind::InlineI32 { len, data } => Some(ElementsKind::inline_i32_slice(*len, data)),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn as_value_slice(kind: &ElementsKind) -> Option<&[Value]> {
+    match kind {
+        ElementsKind::Empty => Some(&[]),
+        ElementsKind::PackedValues(data) => Some(data),
+        ElementsKind::InlineValue(v) => Some(core::slice::from_ref(v)),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn join_two_kinds(lk: &ElementsKind, rk: &ElementsKind, len: usize) -> Option<ElementsKind> {
+    if matches!((lk, rk), (ElementsKind::Empty, ElementsKind::Empty)) {
+        return Some(ElementsKind::Empty);
+    }
+    if let (Some(a), Some(b)) = (as_i32_slice(lk), as_i32_slice(rk)) {
+        return Some(join_i32(a, b, len));
+    }
+    if let (Some(a), Some(b)) = (as_value_slice(lk), as_value_slice(rk)) {
+        return join_values(a, b, len);
+    }
+    match (lk, rk) {
+        (ElementsKind::PackedF64(a), ElementsKind::PackedF64(b)) => Some(join_f64(a, b, len)),
+        (ElementsKind::PackedF64(a), ElementsKind::Empty) => Some(join_f64(a, &[], len)),
+        (ElementsKind::Empty, ElementsKind::PackedF64(b)) => Some(join_f64(&[], b, len)),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn slice_fast(vm: &mut Vm, this: Value, start_arg: Value, end_arg: Value) -> Value {
+    let Some(elements) = plain_array_elements(vm, this) else {
+        return Value::EMPTY;
     };
-    if let Err(err) = vm.charge_work(work) {
-        return Some(Err(err));
+    if !array_species_is_default(vm) {
+        return Value::EMPTY;
+    }
+    let kind = match elements {
+        Some(id) => match vm.heap.elements.get(id) {
+            Some(kind) => kind,
+            None => return Value::EMPTY,
+        },
+        None => &EMPTY_ELEMENTS,
+    };
+    let Some((sliced, work)) = slice_kind(kind, start_arg, end_arg) else {
+        return Value::EMPTY;
+    };
+    if vm.fuel != u64::MAX && vm.charge_work(work).is_err() {
+        return Value::EMPTY;
     }
     if matches!(
         sliced,
@@ -241,86 +360,46 @@ pub(super) fn slice_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R<
         vm.root_temp(this);
         let out = new_array(vm, sliced);
         vm.exit_roots(base);
-        Some(Ok(out))
+        out
     } else {
-        Some(Ok(new_array(vm, sliced)))
+        new_array(vm, sliced)
     }
 }
 
-fn plain_array_header(vm: &Vm, value: Value) -> Option<ObjHeader> {
-    let id = value.as_object()?;
-    let header = vm.heap.header(id);
-    (header.kind == ObjectKind::Array
-        && header.shape == ShapeId::DENSE_ARRAY
-        && header.proto == vm.intrinsics.array_proto)
-        .then_some(header)
-}
-
-fn join_i32(left: &[i32], right: &[i32], len: usize) -> ElementsKind {
-    let mut out = Vec::with_capacity(len);
-    out.extend_from_slice(left);
-    out.extend_from_slice(right);
-    ElementsKind::PackedI32(out)
-}
-
-fn join_f64(left: &[f64], right: &[f64], len: usize) -> ElementsKind {
-    let mut out = Vec::with_capacity(len);
-    out.extend_from_slice(left);
-    out.extend_from_slice(right);
-    ElementsKind::PackedF64(out)
-}
-
-fn join_values(left: &[Value], right: &[Value], len: usize) -> Option<ElementsKind> {
-    if left
-        .iter()
-        .chain(right.iter())
-        .any(|value| value.is_empty())
-    {
-        return None;
+#[inline(always)]
+fn concat_fast(vm: &mut Vm, this: Value, other: Value, argc: u8) -> Value {
+    if argc != 1 || !this.is_object() || !array_concat_is_default(vm) {
+        return Value::EMPTY;
     }
-    let mut out = Vec::with_capacity(len);
-    out.extend_from_slice(left);
-    out.extend_from_slice(right);
-    Some(ElementsKind::PackedValues(out))
-}
-
-fn join_two_kinds(lk: &ElementsKind, rk: &ElementsKind, len: usize) -> Option<ElementsKind> {
-    Some(match (lk, rk) {
-        (ElementsKind::Empty, ElementsKind::Empty) => ElementsKind::Empty,
-        (ElementsKind::PackedI32(a), ElementsKind::PackedI32(b)) => join_i32(a, b, len),
-        (ElementsKind::PackedI32(a), ElementsKind::Empty) => join_i32(a, &[], len),
-        (ElementsKind::Empty, ElementsKind::PackedI32(b)) => join_i32(&[], b, len),
-        (ElementsKind::PackedF64(a), ElementsKind::PackedF64(b)) => join_f64(a, b, len),
-        (ElementsKind::PackedF64(a), ElementsKind::Empty) => join_f64(a, &[], len),
-        (ElementsKind::Empty, ElementsKind::PackedF64(b)) => join_f64(&[], b, len),
-        (ElementsKind::PackedValues(a), ElementsKind::PackedValues(b)) => join_values(a, b, len)?,
-        (ElementsKind::PackedValues(a), ElementsKind::Empty) => join_values(a, &[], len)?,
-        (ElementsKind::Empty, ElementsKind::PackedValues(b)) => join_values(&[], b, len)?,
-        _ => return None,
-    })
-}
-
-fn concat_two_arrays(vm: &mut Vm, this: Value, other: Value) -> Option<R<Value>> {
-    let lh = plain_array_header(vm, this)?;
-    let rh = plain_array_header(vm, other)?;
-    let (kind, len) = {
-        let lk = match lh.elements {
-            Some(elements) => vm.heap.elements.get(elements)?,
-            None => &EMPTY_ELEMENTS,
-        };
-        let rk = match rh.elements {
-            Some(elements) => vm.heap.elements.get(elements)?,
-            None => &EMPTY_ELEMENTS,
-        };
-        let len = u64::from(lk.len()) + u64::from(rk.len());
-        if len > u64::from(MAX_DENSE_ARRAY_LEN) {
-            return None;
-        }
-        let len = len as usize;
-        (join_two_kinds(lk, rk, len)?, len)
+    let (Some(le), Some(re)) = (
+        plain_array_elements(vm, this),
+        plain_array_elements(vm, other),
+    ) else {
+        return Value::EMPTY;
     };
-    if let Err(err) = vm.charge_work(len as u64) {
-        return Some(Err(err));
+    let lk = match le {
+        Some(id) => match vm.heap.elements.get(id) {
+            Some(kind) => kind,
+            None => return Value::EMPTY,
+        },
+        None => &EMPTY_ELEMENTS,
+    };
+    let rk = match re {
+        Some(id) => match vm.heap.elements.get(id) {
+            Some(kind) => kind,
+            None => return Value::EMPTY,
+        },
+        None => &EMPTY_ELEMENTS,
+    };
+    let len = u64::from(lk.len()) + u64::from(rk.len());
+    if len > u64::from(MAX_DENSE_ARRAY_LEN) {
+        return Value::EMPTY;
+    }
+    let Some(kind) = join_two_kinds(lk, rk, len as usize) else {
+        return Value::EMPTY;
+    };
+    if vm.fuel != u64::MAX && vm.charge_work(len).is_err() {
+        return Value::EMPTY;
     }
     if matches!(
         kind,
@@ -331,15 +410,70 @@ fn concat_two_arrays(vm: &mut Vm, this: Value, other: Value) -> Option<R<Value>>
         vm.root_temp(other);
         let out = new_array(vm, kind);
         vm.exit_roots(base);
-        Some(Ok(out))
+        out
     } else {
-        Some(Ok(new_array(vm, kind)))
+        new_array(vm, kind)
     }
+}
+
+/// Direct shortcut entry for plain `Array.prototype.slice` and single-arg `concat`.
+/// Returns `Value::EMPTY` on any exotic array, hole, or fuel exhaustion for full fallback.
+#[inline(never)]
+pub(crate) fn array_copy_shortcut(
+    vm: &mut Vm,
+    is_slice: bool,
+    argc: u8,
+    this: Value,
+    first: Value,
+    second: Value,
+) -> u64 {
+    let value = if is_slice {
+        slice_fast(vm, this, first, second)
+    } else {
+        concat_fast(vm, this, first, argc)
+    };
+    value.to_bits()
+}
+
+/// Only accepts `i32`/`undefined` bounds and hole-free dense arrays, so user conversions or
+/// prototype index lookups cannot run on this path.
+pub(super) fn slice_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R<Value>> {
+    let start_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let end_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let had_fuel = vm.fuel > 0;
+    let out = Value(array_copy_shortcut(vm, true, 2, this, start_arg, end_arg));
+    if !out.is_empty() {
+        return Some(Ok(out));
+    }
+    if had_fuel && vm.fuel == 0 {
+        return Some(Err(vm.exhaust_fuel()));
+    }
+    None
+}
+
+fn concat_two_arrays(vm: &mut Vm, this: Value, other: Value) -> Option<R<Value>> {
+    let had_fuel = vm.fuel > 0;
+    let out = Value(array_copy_shortcut(
+        vm,
+        false,
+        1,
+        this,
+        other,
+        Value::UNDEFINED,
+    ));
+    if !out.is_empty() {
+        return Some(Ok(out));
+    }
+    if had_fuel && vm.fuel == 0 {
+        return Some(Err(vm.exhaust_fuel()));
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use crate::counters::{Event, total};
+    use crate::heap::ElementsKind;
 
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
@@ -550,5 +684,163 @@ mod tests {
             eval(case_e),
             "2:1,2,3,4|1.5,2.5,3.5|x,y,z|6|false|false|8,9,3|true|2"
         );
+    }
+
+    #[test]
+    fn slice_and_concat_shortcuts_skip_builtin_calls_and_pack_inline() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var a = [1, 2, 3, 4], b = [5, 6], s = ['a', 'b', 'c'], \
+                 e = [1, 2, 3, 4]; e.length = 0;",
+            )
+            .expect("setup");
+        let s3 = engine
+            .eval_value("a.slice(1)")
+            .expect("s3")
+            .as_object()
+            .expect("obj");
+        let s3_id = engine.realm().vm.heap.elements_of(s3).expect("elems");
+        assert!(matches!(
+            engine.realm().vm.heap.elements.get(s3_id),
+            Some(ElementsKind::InlineI32 {
+                len: 3,
+                data: [2, 3, 4]
+            })
+        ));
+        let s1 = engine
+            .eval_value("a.slice(2, 3)")
+            .expect("s1")
+            .as_object()
+            .expect("obj");
+        let s1_id = engine.realm().vm.heap.elements_of(s1).expect("elems");
+        assert!(matches!(
+            engine.realm().vm.heap.elements.get(s1_id),
+            Some(ElementsKind::InlineI32 {
+                len: 1,
+                data: [3, 0, 0]
+            })
+        ));
+        let sv = engine
+            .eval_value("s.slice(1, 2)")
+            .expect("sv")
+            .as_object()
+            .expect("obj");
+        let sv_id = engine.realm().vm.heap.elements_of(sv).expect("elems");
+        assert!(matches!(
+            engine.realm().vm.heap.elements.get(sv_id),
+            Some(ElementsKind::InlineValue(_))
+        ));
+        let c3 = engine
+            .eval_value("[1, 2].concat([3])")
+            .expect("c3")
+            .as_object()
+            .expect("obj");
+        let c3_id = engine.realm().vm.heap.elements_of(c3).expect("elems");
+        assert!(matches!(
+            engine.realm().vm.heap.elements.get(c3_id),
+            Some(ElementsKind::InlineI32 {
+                len: 3,
+                data: [1, 2, 3]
+            })
+        ));
+        let cv = engine
+            .eval_value("['a'].concat([])")
+            .expect("cv")
+            .as_object()
+            .expect("obj");
+        let cv_id = engine.realm().vm.heap.elements_of(cv).expect("elems");
+        assert!(matches!(
+            engine.realm().vm.heap.elements.get(cv_id),
+            Some(ElementsKind::InlineValue(_))
+        ));
+        let ce = engine
+            .eval_value("e.concat([])")
+            .expect("ce")
+            .as_object()
+            .expect("obj");
+        assert_eq!(engine.realm().vm.heap.elements_of(ce), None);
+        if !cfg!(feature = "gc_zeal") {
+            let before = total(Event::BuiltinCall);
+            let sum = engine
+                .eval_script(
+                    "(function() { let n = 0; for (let i = 0; i < 20; i++) { \
+                     n += a.slice(1).length + a.concat(b).length + s.slice(1, 2).length \
+                          + [1, 2].concat([3]).length + ['a'].concat([]).length; \
+                     } return n; })()",
+                )
+                .expect("loop");
+            assert_eq!(sum, "280");
+            assert_eq!(total(Event::BuiltinCall) - before, 0);
+        }
+    }
+
+    #[test]
+    fn slice_and_concat_shortcut_fallbacks_and_fuel() {
+        let source = r#"(function() {
+            const r1 = [1, 2, 3, 4].slice(1, 3, 99).join();
+            const r2 = [1, 2, 3, 4].slice(-3, -1).join();
+            const r3 = [1, 2, 3, 4].slice(3, 1).length;
+            const sh1 = "a,b,c".split(",");
+            const sh2 = "a,b,c".split(",");
+            const shS = sh1.slice(1);
+            shS[0] = "Z";
+            const shC = sh1.concat(["d"]);
+            shC[0] = "W";
+            const kObj = { a: 1, b: 2 };
+            const k1 = Object.keys(kObj);
+            const k2 = Object.keys(kObj);
+            const kS = k1.slice(0, 1);
+            kS[0] = "Q";
+            const emptyFromPacked = [1, 2, 3, 4];
+            emptyFromPacked.length = 0;
+            const emptyConcat = emptyFromPacked.concat([]);
+            const outHole = [, "a", "b"].slice(1);
+            Array.prototype[0] = "P0";
+            const inHole = [, "a", "b"].slice(0, 2);
+            delete Array.prototype[0];
+            const inl = [
+                [1, 2].concat([3]).join(),
+                [1, 2].concat([3, 4]).join(),
+                [1].concat([2, 3]).join(),
+                ["a"].concat(["b"]).join(),
+                ["a"].concat([]).join(),
+                [].concat(["a"]).join(),
+                ["a"].slice(0).join(),
+                ["a"].slice(1).length,
+                [1, 2, 3].slice(1, 2).join(),
+            ].join(";");
+            const origSlice = Array.prototype.slice;
+            const origConcat = Array.prototype.concat;
+            Array.prototype.slice = function() { return "custom-s"; };
+            Array.prototype.concat = function() { return "custom-c"; };
+            const custom = [1, 2].slice(0) + ":" + [1, 2].concat([3]);
+            Array.prototype.slice = origSlice;
+            Array.prototype.concat = origConcat;
+            return [
+                r1, r2, r3,
+                sh1.join(), sh2.join(), shS.join(), shC.join(),
+                k1.join(), k2.join(), kS.join(),
+                emptyConcat.length, outHole.join(), inHole.join(),
+                inl, custom,
+            ].join("|");
+        })()"#;
+        assert_eq!(
+            eval(source),
+            "2,3|2,3|0|a,b,c|a,b,c|Z,c|W,b,c,d|a,b|a,b|Q|0|a,b|P0,a|\
+             1,2,3;1,2,3,4;1,2,3;a,b;a;a;a;0;2|custom-s:custom-c"
+        );
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script("var big = []; for (var i = 0; i < 600; i++) big.push(i);")
+            .expect("setup");
+        engine.realm_mut().vm.reset_fuel(1);
+        let slice_err = engine.eval_script("big.slice(0)").unwrap_err();
+        assert_eq!(slice_err.kind, crate::error::ErrorKind::InternalError);
+        assert_eq!(engine.realm().vm.fuel, 0);
+        engine.realm_mut().vm.reset_fuel(1);
+        let concat_err = engine.eval_script("big.concat(big)").unwrap_err();
+        assert_eq!(concat_err.kind, crate::error::ErrorKind::InternalError);
+        assert_eq!(engine.realm().vm.fuel, 0);
     }
 }
