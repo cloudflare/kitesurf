@@ -3530,6 +3530,7 @@ dependencies = [
  "rustc-hash",
  "smallvec",
  "stylo",
+ "thin-vec",
  "wave-dom",
  "wave-text",
 ]
