@@ -6,27 +6,60 @@
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use std::ops::Range;
-#[cfg(feature = "blitz")]
 use anyrender::PaintScene as _;
-#[cfg(feature = "blitz")]
 use kurbo::Shape as _;
 #[cfg(feature = "blitz")]
 use wasm_bindgen::prelude::*;
 
-#[cfg(feature = "blitz")]
 use crate::paint::scene_decode::{
     affine, build_filter, compose_from_u8, decoded_stroke, fill_bez_path, image_sampler,
     mix_from_u8,
 };
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 const JPEG_444_QUALITY_THRESHOLD: u8 = 90;
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 const JPEG_420_MCU_EDGE_PIXELS: u32 = 16;
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 const JPEG_444_MCU_EDGE_PIXELS: u32 = 8;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const JPEG_MARKER_BYTES: usize = 2;
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 const RGBA_BYTES_PER_PIXEL: usize = 4;
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 const RGBA_SCAN_BLOCK_BYTES: usize = 64;
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 #[derive(Copy, Clone)]
 pub(crate) enum ImageFormat {
     Png,
@@ -35,6 +68,12 @@ pub(crate) enum ImageFormat {
     Rgba,
 }
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 impl ImageFormat {
     pub(crate) fn from_str(s: &str) -> ImageFormat {
         if s.eq_ignore_ascii_case("jpeg") || s.eq_ignore_ascii_case("jpg") {
@@ -137,7 +176,6 @@ pub(crate) fn paint_document_to_image_scrolled(
 }
 
 /// The premultiplied RGBA pixels of a scene that holds its own images.
-#[cfg(feature = "blitz")]
 pub(crate) fn rasterize_recording(
     mut recording: crate::paint::scene_record::RecordingScene,
     width: u32,
@@ -159,7 +197,6 @@ pub(crate) fn rasterize_recording(
     Ok(buffer)
 }
 
-#[cfg(feature = "blitz")]
 fn build_screenshot_scene(
     framed: &[u8],
     fonts: &[(u64, peniko::Blob<u8>, u32)],
@@ -192,7 +229,6 @@ fn build_screenshot_scene(
     Ok(scene)
 }
 
-#[cfg(feature = "blitz")]
 struct ScreenshotReplay<'a> {
     scene: &'a mut anyrender::Scene,
     images: &'a std::collections::HashMap<u64, peniko::ImageData>,
@@ -204,14 +240,12 @@ struct ScreenshotReplay<'a> {
     aliased: bool,
 }
 
-#[cfg(feature = "blitz")]
 enum ResolvedPaint {
     Solid(peniko::Color),
     Gradient(peniko::Gradient),
     Image(peniko::ImageBrush),
 }
 
-#[cfg(feature = "blitz")]
 impl ResolvedPaint {
     fn resolve(
         paint: &crate::paint::scene_decode::DecodedPaint,
@@ -249,7 +283,6 @@ impl ResolvedPaint {
     }
 }
 
-#[cfg(feature = "blitz")]
 impl ScreenshotReplay<'_> {
     fn take_aa(&mut self) -> anyrender::AntiAliasing {
         if std::mem::take(&mut self.aliased) {
@@ -276,7 +309,6 @@ impl ScreenshotReplay<'_> {
     }
 }
 
-#[cfg(feature = "blitz")]
 impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
     fn on_layer_filter(&mut self, effects: &[crate::paint::scene_decode::DecodedFilterEffect]) {
         self.pending_filter = Some(effects.to_vec());
@@ -544,6 +576,12 @@ pub(crate) fn layout_and_paint(
     paint_document_to_image(document, width, height, format, quality)
 }
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 pub(crate) fn encode_webp(buffer: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     use image::codecs::webp::WebPEncoder;
     use image::ExtendedColorType;
@@ -559,6 +597,12 @@ pub(crate) fn encode_png(buffer: &[u8], width: u32, height: u32) -> Result<Vec<u
     crate::paint::png_fast::encode_png_rgba(buffer, width, height)
 }
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 pub(crate) fn encode_jpeg(
     buffer: &mut [u8],
     width: u32,
@@ -589,6 +633,12 @@ pub(crate) fn encode_jpeg_retained(
     encoded
 }
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 fn jpeg_sampling(quality: u8) -> (jpeg_encoder::SamplingFactor, u32, usize) {
     if quality < JPEG_444_QUALITY_THRESHOLD {
         (
@@ -605,6 +655,12 @@ fn jpeg_sampling(quality: u8) -> (jpeg_encoder::SamplingFactor, u32, usize) {
     }
 }
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 pub(crate) fn encode_jpeg_rgba(
     buffer: &[u8],
     width: u32,
@@ -995,6 +1051,12 @@ fn composite_rgba_over_white_sparse(buffer: &mut [u8], backup: &mut Vec<u8>) -> 
     sparse
 }
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 #[inline(always)]
 fn rgba_block_all_opaque(block: &[u8; RGBA_SCAN_BLOCK_BYTES]) -> bool {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -1047,6 +1109,12 @@ fn restore_alpha_backup(buffer: &mut [u8], backup: &[u8]) {
     }
 }
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 fn composite_rgba_over_white_in_place(buffer: &mut [u8]) {
     let (blocks, remainder) = buffer.as_chunks_mut::<RGBA_SCAN_BLOCK_BYTES>();
     for block in blocks {
@@ -1066,6 +1134,12 @@ fn composite_rgba_over_white_in_place(buffer: &mut [u8]) {
     }
 }
 
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 #[inline(always)]
 fn composite_rgba_pixel_over_white(px: &mut [u8]) {
     let a = px[3] as u32;

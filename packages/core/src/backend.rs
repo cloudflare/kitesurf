@@ -2,9 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Compile-time engine backend seam (`blitz` default vs. `engine-wave`).
+//! Compile-time engine backend seam (`engine-wave`).
 
-// Seam types stay unused on the default `blitz` path when `engine-wave` is disabled.
+// Seam types stay unused when `engine-wave` is disabled.
 #![allow(dead_code)]
 
 #[cfg(all(test, feature = "engine-wave"))]
@@ -13,17 +13,11 @@ mod parity_tests;
 /// Identifies which DOM/layout/paint backend was compiled into this binary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EngineBackend {
-    #[cfg(feature = "blitz")]
-    Blitz,
     #[cfg(feature = "engine-wave")]
     Wave,
 }
 
 impl EngineBackend {
-    /// Returns the active backend for this build.
-    #[cfg(all(feature = "blitz", not(feature = "engine-wave")))]
-    pub(crate) const ACTIVE: Self = Self::Blitz;
-
     /// Returns the active backend when `engine-wave` is selected.
     #[cfg(feature = "engine-wave")]
     pub(crate) const ACTIVE: Self = Self::Wave;
@@ -31,8 +25,6 @@ impl EngineBackend {
     /// Short diagnostic name exposed for parity and benchmark reporting.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
-            #[cfg(feature = "blitz")]
-            Self::Blitz => "blitz",
             #[cfg(feature = "engine-wave")]
             Self::Wave => "wave",
         }
@@ -157,14 +149,13 @@ impl WaveEngineState {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "engine-wave")]
     use super::EngineBackend;
 
+    #[cfg(feature = "engine-wave")]
     #[test]
     fn active_backend_name_matches_feature() {
-        #[cfg(feature = "engine-wave")]
         assert_eq!(EngineBackend::ACTIVE.as_str(), "wave");
-        #[cfg(all(feature = "blitz", not(feature = "engine-wave")))]
-        assert_eq!(EngineBackend::ACTIVE.as_str(), "blitz");
     }
 
     #[cfg(feature = "engine-wave")]

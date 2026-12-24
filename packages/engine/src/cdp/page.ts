@@ -5,7 +5,10 @@
 // Implements CDP Page commands and coordinates navigation, frames, and screencasts.
 
 import type Protocol from "devtools-protocol";
+import { RpcStub, RpcTarget } from "cloudflare:workers";
 import { decodeHtmlBytes } from "@kitesurf/dom-shim/html-encoding";
+import type { RenderPort, RenderPortStub } from "@kitesurf/jsrpc-types/page-renderer";
+import type { QueryDomArgs } from "@kitesurf/jsrpc-types/query-dom";
 import {
   SANDBOX_ALLOW_ALL,
   committedOriginOfUrl,
@@ -57,6 +60,7 @@ import {
 } from "./wheel-queue.ts";
 import {
   createDom,
+  createSizedDom,
   extractScriptDescriptorsFromDom,
   scanDocument,
   type DomHandle,
@@ -452,6 +456,59 @@ async function renderViaPageRenderer(
     scrollX: res.scrollX,
     scrollY: res.scrollY,
   };
+}
+
+// Serves one recorded DomHandle scene to the renderer when no PageScript owns the document.
+class DomSceneRenderPort extends RpcTarget implements RenderPort {
+  private readonly dom: DomHandle;
+
+  constructor(dom: DomHandle) {
+    super();
+    this.dom = dom;
+  }
+
+  async recordScene(args: QueryDomArgs<"recordScene">) {
+    const scene = this.dom.renderSceneRaw(0, 0, 0, 0, args.omitBackground === true, false);
+    return { scene, seq: 0, scrollX: 0, scrollY: 0 };
+  }
+
+  async getPaintResources(args: QueryDomArgs<"getPaintResources">) {
+    const empty = new Uint8Array(0);
+    const batch = this.dom.renderRbiResources(empty, empty, args.imageHashes, args.fontDataHashes);
+    return { batch };
+  }
+
+  async getFontUrlData() {
+    return { bytes: null };
+  }
+
+  async refetchImage() {
+    return { key: null };
+  }
+
+  async recordPdfScenes() {
+    return { error: "no page script" };
+  }
+}
+
+async function renderDomScene(
+  ctx: DispatchCtx,
+  target: TargetState,
+  dom: DomHandle,
+  opts: { format: string; quality: number; omitBackground: boolean },
+): Promise<{ bytes?: Uint8Array; failed?: string }> {
+  const targetPort: RenderPort & Rpc.RpcTargetBranded = new DomSceneRenderPort(dom);
+  const port: RenderPortStub = new RpcStub(targetPort);
+  const source = { getRenderPort: async () => port };
+  try {
+    const res = await getRendererManager(ctx, target).renderFrame(source, opts);
+    if (res.ok && res.bytes && res.bytes.length > 0) return { bytes: res.bytes };
+    return { failed: res.error ?? "renderer returned no bytes" };
+  } finally {
+    try {
+      port[Symbol.dispose]();
+    } catch {}
+  }
 }
 
 type ScreenshotFormat = "png" | "jpeg" | "webp";
@@ -1246,44 +1303,43 @@ export const pageDomain = defineDomain("Page", {
           throw new Error("Page.captureScreenshot failed: renderer returned no bytes");
         }
 
-        let html: string | null = null;
         const leased = ensureTargetDom(target);
-        if (leased) {
-          const epochAtLease = target.domEpoch;
-          target.dom = null;
-          try {
-            await inlineStylesheets(
-              leased,
-              pageUrl,
-              ctx.browser.sandboxOutbound,
-              ctx.connectionId,
-              {
-                cache: ctx.browser.styleCache,
-                tracker: ctx.browser.networkEvents,
-                loaderId: target.loaderId,
-                frameId: target.frameId,
-              },
-            );
-            html = leased.snapshotHTML(0);
-          } finally {
-            returnScreenshotDomLease(target, leased, epochAtLease);
-          }
-        }
-        if (!html) {
+        if (!leased) {
           if (target.fallbackHtmlReleased) throw releasedFallbackError("Page.captureScreenshot");
           return { data: TINY_TRANSPARENT_PNG_B64 };
         }
-        const width = target.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH;
-        const height = target.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT;
-        const { renderHtmlToImage } = await import("../wasm.ts");
-        const bytes = renderHtmlToImage(html, pageUrl, width, height, format, quality);
-        if (bytes.length === 0) {
+        const epochAtLease = target.domEpoch;
+        target.dom = null;
+        let rendered: Uint8Array | null = null;
+        let renderError = "";
+        try {
+          await inlineStylesheets(leased, pageUrl, ctx.browser.sandboxOutbound, ctx.connectionId, {
+            cache: ctx.browser.styleCache,
+            tracker: ctx.browser.networkEvents,
+            loaderId: target.loaderId,
+            frameId: target.frameId,
+          });
+          leased.prepareForPaint(
+            target.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH,
+            target.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT,
+          );
+          const result = await renderDomScene(ctx, target, leased, {
+            format,
+            quality,
+            omitBackground,
+          });
+          if (result.bytes) rendered = result.bytes;
+          else renderError = result.failed ?? "";
+        } finally {
+          returnScreenshotDomLease(target, leased, epochAtLease);
+        }
+        if (!rendered || rendered.length === 0) {
           return {
             data: TINY_TRANSPARENT_PNG_B64,
-            error: "renderHtmlToImage returned empty",
+            error: renderError || "renderer returned no bytes",
           };
         }
-        return { data: bytesToBase64(bytes) };
+        return { data: bytesToBase64(rendered) };
       } catch (err) {
         if (err instanceof Error && err.message.startsWith("Page.captureScreenshot failed:")) {
           throw err;
@@ -6862,16 +6918,28 @@ async function screencastLoop(
   try {
     const sendPlaceholder = async (): Promise<boolean> => {
       try {
-        const { renderHtmlToImage } = await import("../wasm.ts");
-        const bytes = renderHtmlToImage(
+        const dom = createSizedDom(
           PLACEHOLDER_HTML,
           "https://kitesurf.local/",
           state.maxWidth,
           state.maxHeight,
-          state.format,
-          state.quality,
         );
+        let bytes: Uint8Array | undefined;
+        try {
+          const result = await renderDomScene(ctx, target, dom, {
+            format: state.format,
+            quality: state.quality,
+            omitBackground: false,
+          });
+          bytes = result.bytes;
+        } finally {
+          freeDetachedDom(dom, "[kitesurf-screencast]", {
+            event: "placeholder_dom_free_failed",
+            targetId: target.targetId,
+          });
+        }
         if (
+          !bytes ||
           bytes.length === 0 ||
           state.stopped ||
           ctx.browser.wsClosing ||

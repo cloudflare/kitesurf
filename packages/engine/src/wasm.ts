@@ -18,7 +18,6 @@ import {
   DomParse,
   DocScanner,
   ks_parse_stylesheet_structured,
-  ks_render_html_to_image,
   stripFontForShaping as ks_strip_font_for_shaping,
   uaFontProfile as ks_ua_font_profile,
   __setBridgeFetchResource,
@@ -83,20 +82,18 @@ function ensureInit(): void {
 // Bytes fed to the wasm parser per call, so a document never sits in wasm memory whole.
 const DOM_PARSE_FEED_BYTES = 64 * 1024;
 
-// `scripting` is on for a document whose scripts run, so its <noscript> stays inert; it is off
-// for frames whose scripts were stripped, which keep their fallback content.
-export function createDom(
+function parseDom(
   html: string,
   baseUrl: string,
   scripting: boolean,
+  width?: number,
+  height?: number,
   defaultStyle?: string,
 ): DomHandle {
   ensureInit();
-  const parse = new DomParse(baseUrl, scripting, undefined, undefined);
+  const parse = new DomParse(baseUrl, scripting, width, height);
   try {
-    if (defaultStyle) {
-      parse.setDefaultStyle(defaultStyle);
-    }
+    if (defaultStyle) parse.setDefaultStyle(defaultStyle);
     const bytes = new TextEncoder().encode(html);
     for (let offset = 0; offset < bytes.byteLength; offset += DOM_PARSE_FEED_BYTES) {
       parse.feed(bytes.subarray(offset, offset + DOM_PARSE_FEED_BYTES));
@@ -105,6 +102,27 @@ export function createDom(
   } finally {
     parse.free();
   }
+}
+
+// `scripting` is on for a document whose scripts run, so its <noscript> stays inert; it is off
+// for frames whose scripts were stripped, which keep their fallback content.
+export function createDom(
+  html: string,
+  baseUrl: string,
+  scripting: boolean,
+  defaultStyle?: string,
+): DomHandle {
+  return parseDom(html, baseUrl, scripting, undefined, undefined, defaultStyle);
+}
+
+// A scripted document at an explicit viewport, for frames recorded without a page document.
+export function createSizedDom(
+  html: string,
+  baseUrl: string,
+  width: number,
+  height: number,
+): DomHandle {
+  return parseDom(html, baseUrl, true, width, height);
 }
 
 setDomFactory((html, baseUrl) => createDom(html, baseUrl, true));
@@ -323,18 +341,6 @@ export type ParsedStyleSheetRules = ParsedStyleSheet["rules"];
 export function parseStyleSheetRules(css: string): ParsedStyleSheetRules {
   ensureInit();
   return ks_parse_stylesheet_structured(css).rules;
-}
-
-export function renderHtmlToImage(
-  html: string,
-  baseUrl: string,
-  width: number,
-  height: number,
-  format: "png" | "jpeg" | "webp",
-  quality: number,
-): Uint8Array {
-  ensureInit();
-  return ks_render_html_to_image(html, baseUrl, width, height, format, quality);
 }
 
 export function stripFontForShaping(bytes: Uint8Array): Uint8Array | undefined {

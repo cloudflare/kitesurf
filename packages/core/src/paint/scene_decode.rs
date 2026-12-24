@@ -9,12 +9,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-#[cfg(any(
-    feature = "scene-rasterizer-wasm",
-    feature = "native-host",
-    feature = "blitz",
-    test
-))]
 use kurbo::Point;
 
 use crate::paint::scene_record::{
@@ -221,12 +215,6 @@ pub enum DecodedPaint {
     },
 }
 
-#[cfg(any(
-    feature = "scene-rasterizer-wasm",
-    feature = "native-host",
-    feature = "blitz",
-    test
-))]
 impl DecodedGradient {
     pub fn to_peniko_gradient(&self) -> peniko::Gradient {
         use peniko::color::HueDirection;
@@ -308,12 +296,6 @@ impl DecodedGradient {
     }
 }
 
-#[cfg(any(
-    feature = "scene-rasterizer-wasm",
-    feature = "native-host",
-    feature = "blitz",
-    test
-))]
 fn color_space_tag_from_u8(v: u8) -> peniko::color::ColorSpaceTag {
     use peniko::color::ColorSpaceTag;
     match v {
@@ -338,12 +320,6 @@ fn color_space_tag_from_u8(v: u8) -> peniko::color::ColorSpaceTag {
 }
 
 /// Converts a wire transform to a kurbo affine.
-#[cfg(any(
-    feature = "scene-rasterizer-wasm",
-    feature = "native-host",
-    feature = "blitz",
-    test
-))]
 pub(crate) fn affine(t: DecodedTransform) -> kurbo::Affine {
     let c = t.0;
     kurbo::Affine::new([
@@ -357,12 +333,6 @@ pub(crate) fn affine(t: DecodedTransform) -> kurbo::Affine {
 }
 
 /// Converts decoded stroke properties to a kurbo stroke.
-#[cfg(any(
-    feature = "scene-rasterizer-wasm",
-    feature = "native-host",
-    feature = "blitz",
-    test
-))]
 pub(crate) fn decoded_stroke(
     width: f32,
     miter_limit: f32,
@@ -392,12 +362,6 @@ pub(crate) fn decoded_stroke(
 }
 
 /// Replaces the path with the decoded elements.
-#[cfg(any(
-    feature = "scene-rasterizer-wasm",
-    feature = "native-host",
-    feature = "blitz",
-    test
-))]
 pub(crate) fn fill_bez_path(path: &mut kurbo::BezPath, els: &[DecodedPathEl]) {
     use kurbo::Point;
     path.truncate(0);
@@ -426,12 +390,6 @@ pub(crate) fn fill_bez_path(path: &mut kurbo::BezPath, els: &[DecodedPathEl]) {
     }
 }
 
-#[cfg(any(
-    feature = "scene-rasterizer-wasm",
-    feature = "native-host",
-    feature = "blitz",
-    test
-))]
 pub(crate) fn mix_from_u8(v: u8) -> peniko::Mix {
     use peniko::Mix::*;
     match v {
@@ -454,12 +412,6 @@ pub(crate) fn mix_from_u8(v: u8) -> peniko::Mix {
     }
 }
 
-#[cfg(any(
-    feature = "scene-rasterizer-wasm",
-    feature = "native-host",
-    feature = "blitz",
-    test
-))]
 pub(crate) fn compose_from_u8(v: u8) -> peniko::Compose {
     use peniko::Compose::*;
     match v {
@@ -480,12 +432,6 @@ pub(crate) fn compose_from_u8(v: u8) -> peniko::Compose {
     }
 }
 
-#[cfg(any(
-    feature = "scene-rasterizer-wasm",
-    feature = "native-host",
-    feature = "blitz",
-    test
-))]
 pub(crate) fn image_sampler() -> peniko::ImageSampler {
     peniko::ImageSampler {
         x_extend: peniko::Extend::Repeat,
@@ -615,12 +561,6 @@ pub struct DecodedBoxShadow {
 }
 
 /// The rounded shape and kind anyrender draws for a decoded box shadow.
-#[cfg(any(
-    feature = "blitz",
-    feature = "scene-rasterizer-wasm",
-    feature = "native-host",
-    test
-))]
 pub(crate) fn box_shadow_geometry(
     shadow: &DecodedBoxShadow,
 ) -> (anyrender::NonUniformRoundedRect, anyrender::BoxShadowKind) {
@@ -663,12 +603,6 @@ pub enum DecodedFilterEffect {
 }
 
 /// Converts decoded filter effects into an anyrender filter chain.
-#[cfg(any(
-    feature = "blitz",
-    feature = "scene-rasterizer-wasm",
-    feature = "native-host",
-    test
-))]
 pub(crate) fn build_filter(
     effects: &[DecodedFilterEffect],
     bounds: kurbo::Rect,

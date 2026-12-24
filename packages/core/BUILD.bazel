@@ -50,8 +50,8 @@ platform(
         srcs = glob(["src/**/*.rs"]),
         aliases = aliases(),
         # Omit `pdf` here: PDF rasterization lives in `renderer-core` (and `core_test` enables `pdf`).
-        # `blitz` still gates the HTML-to-image exports in `paint/screenshot.rs`.
-        crate_features = ["blitz", "console_error_panic_hook"],
+        # Omit `blitz` too: the HTML-to-image exports are test-only (`core_test` enables `blitz`).
+        crate_features = ["console_error_panic_hook"],
         crate_name = "kitesurf_core" if not cfg else name,
         crate_root = "src/lib.rs",
         edition = "2021",
