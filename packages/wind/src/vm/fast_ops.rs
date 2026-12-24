@@ -132,8 +132,10 @@ pub(super) fn loose_eq_fast(vm: &Vm, left: Value, right: Value) -> Option<bool> 
     if left.is_object() && right.is_object() {
         return Some(ops::strict_eq_value(vm, left, right));
     }
-    if left.is_number() && right.is_number() {
-        return Some(left.as_f64() == right.as_f64());
+    if let Some(a) = left.as_f64()
+        && let Some(b) = right.as_f64()
+    {
+        return Some(a == b);
     }
     None
 }
