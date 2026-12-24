@@ -221,3 +221,30 @@ test("relative URLs keep resolving against the current document while a navigati
     requestUrl: `${ORIGIN}/chunk.js`,
   });
 }, 60_000);
+
+test("import() syntax in evaluated and inserted inline scripts resolves against <base href>", async ({
+  page,
+}) => {
+  const requests = recordRequests(page);
+  await page.goto(docUrl(DEEPER_BASE), { waitUntil: "load" });
+
+  const evaluated = await page.evaluate(
+    `import("../../inserted-module/dep.js?via=evaluate").then((m) => m.label)`,
+  );
+  const inline = await page.evaluate(
+    () =>
+      new Promise<string>((resolve) => {
+        Reflect.set(globalThis, "__ksInlineImport", resolve);
+        const script = document.createElement("script");
+        script.textContent = `import("../../inserted-module/dep.js?via=inline").then(
+          (m) => globalThis.__ksInlineImport(m.label),
+          (e) => globalThis.__ksInlineImport("error: " + e),
+        );`;
+        document.head.appendChild(script);
+      }),
+  );
+
+  expect({ evaluated, inline }).toEqual({ evaluated: "from-dep", inline: "from-dep" });
+  expect(requests).toContain(`${ORIGIN}/__fixtures/inserted-module/dep.js?via=evaluate`);
+  expect(requests).toContain(`${ORIGIN}/__fixtures/inserted-module/dep.js?via=inline`);
+}, 60_000);
