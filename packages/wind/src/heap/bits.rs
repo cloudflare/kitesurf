@@ -79,6 +79,26 @@ impl BitSet {
     }
 
     #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn set_bit(&mut self, index: u32) {
+        let word = (index >> 6) as usize;
+        if word >= self.words.len() {
+            self.grow_for_word(word);
+        }
+        self.words[word] |= 1u64 << (index & 63);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_for_word(&mut self, word: usize) {
+        self.words.resize(word + 1, 0);
+    }
+
+    #[inline(always)]
     pub(crate) fn contains(&self, index: u32) -> bool {
         (self.word((index >> 6) as usize) >> (index & 63)) & 1 != 0
     }
@@ -148,6 +168,23 @@ mod tests {
         assert_eq!(set.capacity_bytes(), 16);
         set.clear();
         assert!(!set.contains(69) && set.last().is_none());
+    }
+
+    #[test]
+    fn set_bit_grows_on_demand_and_exposes_words() {
+        let mut set = BitSet::default();
+        assert!(set.is_empty());
+        assert!(set.words().is_empty());
+        set.set_bit(0);
+        set.set_bit(130);
+        assert!(!set.is_empty());
+        assert_eq!(set.words().len(), 3);
+        assert!(set.contains(0) && set.contains(130) && !set.contains(64));
+        set.remove(130);
+        assert!(!set.contains(130) && set.contains(0));
+        set.truncate(1);
+        assert_eq!(set.words().len(), 1);
+        assert!(set.contains(0));
     }
 
     #[test]

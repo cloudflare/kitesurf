@@ -59,6 +59,8 @@ impl Heap {
     #[optimize(size)]
     pub(crate) fn trim(&mut self, at_once: bool) {
         for_arenas!(self, |arena| arena.trim(at_once));
+        self.strings.trim_compound();
+        self.elements.trim_has_values();
         self.trim_pages(at_once);
         self.spare_lists.trim();
         self.external.trim();

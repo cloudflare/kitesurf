@@ -4,8 +4,49 @@
 
 //! Element lists of arrays: the first write to a shared or missing list gives the array its own.
 
-use super::elements::ElementsKind;
+use super::elements::{ElementsArena, ElementsKind};
 use crate::value::{ElementsId, Value};
+
+impl ElementsArena {
+    #[inline(always)]
+    pub(crate) fn with_mut<R>(
+        &mut self,
+        id: ElementsId,
+        mutate: impl FnOnce(&mut ElementsKind) -> R,
+    ) -> Option<R> {
+        self.assert_mutable(id);
+        let raw = id.raw();
+        let (out, holds) = {
+            let mut kind = self.slots.get_raw_mut(raw)?;
+            let out = mutate(&mut kind);
+            (out, kind.may_hold_values())
+        };
+        if self.has_values.contains(raw) != holds {
+            self.note_has_values(raw, holds);
+        }
+        Some(out)
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_mut_at<R>(
+        &mut self,
+        id: ElementsId,
+        index: u32,
+        mutate: impl FnOnce(&mut ElementsKind) -> R,
+    ) -> Option<R> {
+        self.assert_mutable(id);
+        let raw = id.raw();
+        let (out, holds) = {
+            let mut kind = self.slots.get_raw_mut_at(raw, index as usize)?;
+            let out = mutate(&mut kind);
+            (out, kind.may_hold_values())
+        };
+        if self.has_values.contains(raw) != holds {
+            self.note_has_values(raw, holds);
+        }
+        Some(out)
+    }
+}
 
 impl super::Heap {
     /// Returns an exclusively owned `ElementsId` for `id`, copying shared storage on first write.
