@@ -76,8 +76,14 @@ impl Heap {
         buffers: usize,
         young_died: bool,
     ) {
-        self.pace
-            .after_full(live, unmarked, buffers_before, buffers, young_died);
+        self.pace.after_full(
+            bytes_before,
+            live,
+            unmarked,
+            buffers_before,
+            buffers,
+            young_died,
+        );
         if bytes_before.saturating_sub(live).saturating_mul(8) >= bytes_before {
             self.pace.clear_compile_backoff();
         }

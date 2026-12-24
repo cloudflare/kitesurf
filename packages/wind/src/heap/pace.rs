@@ -18,10 +18,16 @@ const MAX_YOUNG_BYTES: usize = 4 * MIN_YOUNG_BYTES;
 const MAX_DOUBLING_BYTES: usize = 2 * 1024 * 1024;
 /// After this many disappointing attempts in a row, one young collection is tried for every
 /// fifteen full ones.
-const MAX_MISSES: u32 = 4;
+const MAX_MISSES: u8 = 4;
 /// Initial and reset limit for new buffer backing bytes since the last full collection.
 /// Scales to `owned / 8` on huge object heaps and learns up to 3/7 of live bytes if kept.
 const MIN_BUFFER_LIMIT: usize = 4 * 1024 * 1024;
+/// Heaps at or above this live size keep the normal 3/7 headroom so large peaks never grow.
+/// Below it, growth-phase collections freeing under 1/45 back off to skip re-scanning live data.
+const MAX_ADAPTIVE_LIVE: usize = 64 * 1024 * 1024;
+/// Upper bound on the extra growth room granted after consecutive poor full collections.
+/// Keeps initial ramp-ups like Splay below their steady-state peak.
+const MAX_POOR_ROOM: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Pace {
@@ -32,10 +38,12 @@ pub(crate) struct Pace {
     full_buffers: usize,
     buffer_limit: usize,
     buffer_at: usize,
-    misses: u32,
-    skips: u32,
+    misses: u8,
+    skips: u8,
+    poor_fulls: u8,
     compile_after: usize,
     young_room: usize,
+    peak_non_buffer: usize,
 }
 
 impl Default for Pace {
@@ -50,8 +58,10 @@ impl Default for Pace {
             buffer_at: MIN_BUFFER_LIMIT,
             misses: 0,
             skips: 0,
+            poor_fulls: 0,
             compile_after: 0,
             young_room: MIN_YOUNG_BYTES,
+            peak_non_buffer: 0,
         }
     }
 }
@@ -112,6 +122,7 @@ impl Pace {
     /// backing bytes with their own limit. `young_died` ends a series of full collections.
     pub(crate) fn after_full(
         &mut self,
+        bytes_before: usize,
         live: usize,
         unmarked: usize,
         buffers_before: usize,
@@ -121,17 +132,37 @@ impl Pace {
         let owned = live.saturating_sub(unmarked);
         let non_buffer = live.saturating_sub(buffers);
         let code_only = unmarked.saturating_sub(buffers);
+        let non_buffer_before = bytes_before.saturating_sub(buffers_before);
+        let prev_full_at = self.full_at;
+        let freed = bytes_before.saturating_sub(live);
+        let grew_to_limit = prev_full_at > 0 && non_buffer_before >= prev_full_at;
+        let new_high = non_buffer_before >= self.peak_non_buffer;
+        let poor = grew_to_limit
+            && self.misses >= 2
+            && !young_died
+            && live < MAX_ADAPTIVE_LIVE
+            && owned > code_only.saturating_mul(4)
+            && bytes_before > 0
+            && freed.saturating_mul(45) < bytes_before;
+        self.poor_fulls = if poor && new_high {
+            self.poor_fulls.saturating_add(1)
+        } else {
+            0
+        };
+        if prev_full_at > 0 && non_buffer_before < MAX_ADAPTIVE_LIVE {
+            self.peak_non_buffer = self.peak_non_buffer.max(non_buffer_before);
+        }
         if buffers_before >= self.buffer_at {
             let added = buffers_before.saturating_sub(self.full_buffers);
-            let freed = buffers_before.saturating_sub(buffers);
+            let buf_freed = buffers_before.saturating_sub(buffers);
             let max_limit = (live / 7 * 3).max(MIN_BUFFER_LIMIT);
-            if freed.saturating_mul(8) < added {
+            if buf_freed.saturating_mul(8) < added {
                 self.buffer_limit = self
                     .buffer_limit
                     .max(added)
                     .saturating_mul(4)
                     .min(max_limit);
-            } else if freed.saturating_mul(2) < added {
+            } else if buf_freed.saturating_mul(2) < added {
                 self.buffer_limit = self
                     .buffer_limit
                     .max(added)
@@ -146,8 +177,18 @@ impl Pace {
         self.kept_buffers = buffers;
         self.full_buffers = buffers;
         self.young_room = MIN_YOUNG_BYTES;
-        let room = (owned / 7 * 3).max(owned.min(MAX_DOUBLING_BYTES));
-        self.full_at = (owned + room).max(MIN_GC_THRESHOLD) + code_only;
+        let mut room = (owned / 7 * 3).max(owned.min(MAX_DOUBLING_BYTES));
+        if self.poor_fulls >= 2 {
+            room = room.max(owned.min(MAX_POOR_ROOM));
+        }
+        let mut full_at = (owned + room).max(MIN_GC_THRESHOLD) + code_only;
+        if poor && !new_high {
+            let peak_goal = self.peak_non_buffer / 8 * 7;
+            if peak_goal > full_at {
+                full_at = peak_goal;
+            }
+        }
+        self.full_at = full_at;
         self.buffer_at = buffers.saturating_add(self.buffer_limit.max(owned / 8));
         self.skips = self.skips.saturating_sub(1);
         if young_died {
@@ -169,12 +210,13 @@ impl Pace {
         self.kept_buffers = buffers;
         if is_worth_it(freed, young) {
             self.misses = 0;
+            self.poor_fulls = 0;
             self.young_room = (self.young_room * 2).min(MAX_YOUNG_BYTES);
             return;
         }
         self.young_room = (self.young_room / 2).max(MIN_YOUNG_BYTES);
         self.misses = (self.misses + 1).min(MAX_MISSES);
-        self.skips = (1 << self.misses) - 1;
+        self.skips = (1u8 << self.misses) - 1;
     }
 }
 
@@ -194,7 +236,7 @@ mod tests {
     fn the_first_collection_is_full_and_the_next_ones_are_young() {
         let mut pace = Pace::default();
         assert!(pace.wants_full());
-        pace.after_full(70 * MB, 0, 0, 0, false);
+        pace.after_full(70 * MB, 70 * MB, 0, 0, 0, false);
         assert!(!pace.wants_full());
         assert_eq!((pace.next_at(), pace.full_at), (74 * MB, 100 * MB));
     }
@@ -202,11 +244,11 @@ mod tests {
     #[test]
     fn memory_of_the_host_adds_no_room_for_the_heap_itself() {
         let mut pace = Pace::default();
-        pace.after_full(170 * MB, 100 * MB, 0, 0, false);
+        pace.after_full(170 * MB, 170 * MB, 100 * MB, 0, 0, false);
         assert_eq!((pace.next_at(), pace.full_at), (174 * MB, 200 * MB));
         pace.after_young(200 * MB, 180 * MB, 0);
         assert!(!pace.wants_full());
-        pace.after_full(100 * MB, 100 * MB, 0, 0, false);
+        pace.after_full(100 * MB, 100 * MB, 100 * MB, 0, 0, false);
         assert_eq!(pace.next_at(), 100 * MB + MIN_YOUNG_BYTES);
         pace.after_young(101 * MB, 101 * MB, 0);
         assert!(pace.wants_full());
@@ -215,7 +257,7 @@ mod tests {
     #[test]
     fn young_collections_go_on_until_the_old_part_has_grown() {
         let mut pace = Pace::default();
-        pace.after_full(70 * MB, 0, 0, 0, false);
+        pace.after_full(70 * MB, 70 * MB, 0, 0, 0, false);
         for (before, kept, next) in [(74, 72, 76), (90, 80, 84), (100, 90, 94), (110, 97, 100)] {
             pace.after_young(before * MB, kept * MB, 0);
             assert!(!pace.wants_full(), "{kept}");
@@ -231,7 +273,7 @@ mod tests {
     fn a_young_collection_is_worth_it_when_a_third_is_garbage() {
         for (kept, misses) in [(75, 0), (90, 0), (91, 1), (100, 1)] {
             let mut pace = Pace::default();
-            pace.after_full(70 * MB, 0, 0, 0, false);
+            pace.after_full(70 * MB, 70 * MB, 0, 0, 0, false);
             pace.after_young(100 * MB, kept * MB, 0);
             assert_eq!(pace.misses, misses, "{kept}");
         }
@@ -241,7 +283,7 @@ mod tests {
     fn small_heaps_double_and_large_ones_grow_by_three_sevenths() {
         for (live, full_at) in [(1, 2), (2, 4), (7, 10), (21, 30), (70, 100)] {
             let mut pace = Pace::default();
-            pace.after_full(live * MB, 0, 0, 0, false);
+            pace.after_full(live * MB, live * MB, 0, 0, 0, false);
             assert_eq!(pace.full_at.div_ceil(MB), full_at, "{live}");
         }
     }
@@ -249,7 +291,7 @@ mod tests {
     #[test]
     fn a_small_heap_leaves_room_for_young_objects() {
         let mut pace = Pace::default();
-        pace.after_full(0, 0, 0, 0, false);
+        pace.after_full(0, 0, 0, 0, 0, false);
         assert_eq!(pace.next_at(), MIN_YOUNG_BYTES);
         pace.after_young(MB, MB / 8, 0);
         assert!(!pace.wants_full());
@@ -262,26 +304,26 @@ mod tests {
     #[test]
     fn a_young_collection_that_frees_too_little_is_not_followed_by_a_full_one_at_once() {
         let mut pace = Pace::default();
-        pace.after_full(4 * MB, 0, 0, 0, false);
+        pace.after_full(4 * MB, 4 * MB, 0, 0, 0, false);
         pace.after_young(7 * MB, 7 * MB, 0);
         assert!(pace.wants_full());
         assert_eq!(pace.next_at(), 7 * MB + MIN_YOUNG_BYTES);
-        pace.after_full(5 * MB, 0, 0, 0, false);
+        pace.after_full(7 * MB, 5 * MB, 0, 0, 0, false);
         assert!(!pace.wants_full());
     }
 
     #[test]
     fn young_objects_that_die_end_a_series_of_full_collections() {
         let mut pace = Pace::default();
-        pace.after_full(70 * MB, 0, 0, 0, false);
+        pace.after_full(70 * MB, 70 * MB, 0, 0, 0, false);
         for skips in [1, 3, 7] {
             while pace.wants_full() {
-                pace.after_full(70 * MB, 0, 0, 0, false);
+                pace.after_full(70 * MB, 70 * MB, 0, 0, 0, false);
             }
             pace.after_young(100 * MB, 100 * MB, 0);
             assert_eq!(pace.skips, skips);
         }
-        pace.after_full(70 * MB, 0, 0, 0, true);
+        pace.after_full(70 * MB, 70 * MB, 0, 0, 0, true);
         assert!(!pace.wants_full());
         pace.after_young(100 * MB, 100 * MB, 0);
         assert_eq!(pace.skips, 1);
@@ -290,13 +332,13 @@ mod tests {
     #[test]
     fn a_program_that_keeps_everything_mostly_gets_full_collections() {
         let mut pace = Pace::default();
-        pace.after_full(70 * MB, 0, 0, 0, false);
+        pace.after_full(70 * MB, 70 * MB, 0, 0, 0, false);
         let mut fulls = Vec::new();
         for _ in 0..6 {
             pace.after_young(100 * MB, 100 * MB, 0);
             let mut count = 0;
             while pace.wants_full() {
-                pace.after_full(70 * MB, 0, 0, 0, false);
+                pace.after_full(70 * MB, 70 * MB, 0, 0, 0, false);
                 count += 1;
             }
             fulls.push(count);
@@ -310,20 +352,105 @@ mod tests {
     #[test]
     fn buffers_add_no_object_headroom_and_learn_their_limit() {
         let mut pace = Pace::default();
-        pace.after_full(240 * MB, 200 * MB, 0, 200 * MB, false);
+        pace.after_full(240 * MB, 240 * MB, 200 * MB, 0, 200 * MB, false);
         assert_eq!(pace.full_at.div_ceil(MB), 58);
         assert_eq!(pace.buffer_at, 205 * MB);
         pace.after_young(248 * MB, 244 * MB, 204 * MB);
         assert_eq!(pace.misses, 0);
         assert!(!pace.wants_full());
-        pace.after_full(314 * MB, 274 * MB, 274 * MB, 274 * MB, false);
+        pace.after_full(314 * MB, 314 * MB, 274 * MB, 274 * MB, 274 * MB, false);
         assert_eq!(pace.buffer_limit, 314 * MB / 7 * 3);
         let target = pace.buffer_at;
-        pace.after_full(314 * MB, 274 * MB, target, 274 * MB, false);
+        pace.after_full(
+            (314 * MB).max(target),
+            314 * MB,
+            274 * MB,
+            target,
+            274 * MB,
+            false,
+        );
         assert_eq!(pace.buffer_limit, MIN_BUFFER_LIMIT);
-        pace.after_full(100 * MB, 20 * MB, 0, 20 * MB, false);
+        pace.after_full(100 * MB, 100 * MB, 20 * MB, 0, 20 * MB, false);
         assert_eq!(pace.buffer_at, 30 * MB);
-        pace.after_full(110 * MB, 30 * MB, 36 * MB, 32 * MB, false);
+        pace.after_full(110 * MB, 110 * MB, 30 * MB, 36 * MB, 32 * MB, false);
         assert_eq!(pace.buffer_limit, 32 * MB);
+    }
+
+    #[test]
+    fn consecutive_poor_growth_fulls_back_off_below_adaptive_limit() {
+        let mut pace = Pace::default();
+        pace.after_full(MB, MB, 0, 0, 0, false);
+        assert_eq!(pace.full_at, 2 * MB);
+        pace.after_young(2 * MB, 2 * MB, 0);
+        assert_eq!(pace.misses, 1);
+        pace.after_full(3 * MB, 3 * MB, 0, 0, 0, false);
+        assert_eq!(pace.poor_fulls, 0);
+        assert_eq!(pace.full_at, 5 * MB);
+        pace.after_young(4 * MB, 4 * MB, 0);
+        assert_eq!(pace.misses, 2);
+        pace.after_full(5 * MB, 5 * MB, 0, 0, 0, false);
+        assert_eq!(pace.poor_fulls, 1);
+        assert_eq!(pace.full_at, 5 * MB + 5 * MB / 7 * 3);
+        let live = pace.full_at;
+        pace.after_full(live, live, 0, 0, 0, false);
+        assert_eq!(pace.poor_fulls, 2);
+        assert_eq!(pace.full_at, live * 2);
+        pace.after_full(40 * MB, 40 * MB, 0, 0, 0, false);
+        assert_eq!(pace.full_at, 72 * MB);
+        pace.after_full(72 * MB, 72 * MB, 0, 0, 0, false);
+        assert_eq!(pace.poor_fulls, 0);
+        assert_eq!(pace.full_at, 72 * MB + 72 * MB / 7 * 3);
+    }
+
+    #[test]
+    fn regrowing_below_peak_jumps_to_seven_eighths_without_doubling() {
+        let mut pace = Pace::default();
+        pace.after_full(8 * MB, 8 * MB, 0, 0, 0, false);
+        pace.after_full(16 * MB, 4 * MB, 0, 0, 0, false);
+        assert_eq!(pace.peak_non_buffer, 16 * MB);
+        assert_eq!(pace.full_at, 6 * MB);
+        pace.after_young(5 * MB, 5 * MB, 0);
+        pace.after_young(6 * MB, 6 * MB, 0);
+        assert_eq!(pace.misses, 2);
+        pace.after_full(6 * MB, 6 * MB, 0, 0, 0, false);
+        assert_eq!(pace.poor_fulls, 0);
+        assert_eq!(pace.full_at, 14 * MB);
+        pace.after_full(14 * MB, 14 * MB, 0, 0, 0, false);
+        assert_eq!(pace.poor_fulls, 0);
+        assert_eq!(pace.full_at, 14 * MB + 14 * MB / 7 * 3);
+    }
+
+    #[test]
+    fn code_heavy_or_freeing_full_does_not_trigger_poor_backoff() {
+        let mut pace = Pace::default();
+        pace.after_full(8 * MB, 8 * MB, 4 * MB, 0, 0, false);
+        pace.after_young(9 * MB, 9 * MB, 0);
+        pace.after_young(10 * MB, 10 * MB, 0);
+        pace.after_full(16 * MB, 16 * MB, 4 * MB, 0, 0, false);
+        assert_eq!(pace.poor_fulls, 0);
+
+        let mut pace = Pace::default();
+        pace.after_full(5 * MB, 5 * MB, 0, 0, 0, false);
+        pace.after_young(6 * MB, 6 * MB, 0);
+        pace.after_young(7 * MB, 7 * MB, 0);
+        pace.after_full(10 * MB, 10 * MB - 400 * 1024, 0, 0, 0, false);
+        assert_eq!(pace.poor_fulls, 0);
+
+        let mut pace = Pace::default();
+        pace.after_full(4 * MB, 4 * MB, 0, 0, 0, false);
+        pace.after_young(5 * MB, 5 * MB, 0);
+        pace.after_young(6 * MB, 6 * MB, 0);
+        pace.after_full(6 * MB, 6 * MB, 0, 0, 0, false);
+        assert_eq!(pace.poor_fulls, 1);
+        pace.after_young(10 * MB, 7 * MB, 0);
+        assert_eq!(pace.poor_fulls, 0);
+    }
+
+    #[test]
+    fn pace_size_stays_compact() {
+        assert_eq!(
+            core::mem::size_of::<Pace>(),
+            11 * core::mem::size_of::<usize>()
+        );
     }
 }
