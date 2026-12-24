@@ -103,14 +103,12 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let id = super::unwrap_paren(self.arena, expr);
-        match &self.arena.expr(id).kind {
-            ExprKind::Class(class) => {
-                let named = self.arena.classes[class.0 as usize].name;
-                if named.is_some() || !self.is_anonymous_function_definition(expr) {
-                    return Ok(());
-                }
-            }
-            _ => return Ok(()),
+        let ExprKind::Class(class) = &self.arena.expr(id).kind else {
+            return Ok(());
+        };
+        let named = self.arena.classes[class.0 as usize].name;
+        if named.is_some() || !self.is_anonymous_function_definition(expr) {
+            return Ok(());
         }
         let atom = self.atoms.intern("");
         self.emit_define_function_name(dst, atom, span)
@@ -121,22 +119,18 @@ impl<'a> Compiler<'a> {
         self.emit_ext(ExtOp::CheckObject, u16::from(reg), what, span);
     }
 
-    fn super_this_uninitialized(&self, at: u32) -> bool {
-        if (self.ctx().flags & ChunkFlags::DERIVED_CTOR) == 0 {
-            return false;
-        }
-        let span = self.ctx().source_span;
-        self.arena.exprs.iter().all(|expr| {
-            expr.span.start < span.start
-                || expr.span.start >= at
-                || !matches!(&expr.kind, ExprKind::Call { callee, .. }
-                    if matches!(self.arena.expr(*callee).kind, ExprKind::Super))
-        })
-    }
-
     fn emit_super_receiver(&mut self, recv: u8, span: Span) -> Result<(), JsError> {
-        if self.super_this_uninitialized(span.start) {
-            self.emit_throw_known(KnownError::MissingSuper, 0, span);
+        if (self.ctx().flags & ChunkFlags::DERIVED_CTOR) != 0 {
+            let source = self.ctx().source_span;
+            let uninitialized = self.arena.exprs.iter().all(|expr| {
+                expr.span.start < source.start
+                    || expr.span.start >= span.start
+                    || !matches!(&expr.kind, ExprKind::Call { callee, .. }
+                        if matches!(self.arena.expr(*callee).kind, ExprKind::Super))
+            });
+            if uninitialized {
+                self.emit_throw_known(KnownError::MissingSuper, 0, span);
+            }
         }
         self.emit_this(recv, span)
     }
@@ -151,6 +145,7 @@ impl<'a> Compiler<'a> {
         self.emit_ext(ExtOp::SetSuperElem, u16::from(value), payload, span);
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn emit_super_lvalue(
         &mut self,
@@ -176,6 +171,7 @@ impl<'a> Compiler<'a> {
         Ok((recv, base, key))
     }
 
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn emit_super_member_get(
         &mut self,
@@ -199,6 +195,8 @@ impl<'a> Compiler<'a> {
     }
 
     /// Puts `super[property]` into `base` and `this` into `base + 1`.
+    #[inline(never)]
+    #[optimize(size)]
     pub(crate) fn emit_super_callee(
         &mut self,
         base: u8,
@@ -217,6 +215,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn emit_super_call_method(
         &mut self,
@@ -243,14 +242,14 @@ impl<'a> Compiler<'a> {
             self.free_temps(mark);
             return Ok(());
         }
-        self.emit_call_args(base + 2, arg_ids, has_spread, span)?;
         if has_spread {
+            self.emit_call_args(base + 2, arg_ids, true, span)?;
             let payload = (base + 2) as u32 | ((argc as u32) << 8);
             self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+            self.emit_mov(dst, base, span);
         } else {
-            self.emit_abc(Opcode::Call, base, argc as u8, 0, span);
+            self.emit_call_tail(dst, base, argc, arg_ids, None, span)?;
         }
-        self.emit_mov(dst, base, span);
         self.free_temps(mark);
         Ok(())
     }
@@ -276,24 +275,6 @@ impl<'a> Compiler<'a> {
             && at < binding.init_pos
     }
 
-    /// Checks a global lexical binding when the assignment runs from a nested function.
-    pub(crate) fn emit_global_lexical_tdz_check(
-        &mut self,
-        atom: Atom,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let Some(binding) = self.lookup_binding_info(atom) else {
-            return Ok(());
-        };
-        // Modules leave out the positions of their bindings. An import among them cannot be
-        // assigned even before it has a value, so the error has to stay a `TypeError`.
-        let of_module = binding.kind == BindingKind::Const && binding.init_pos == 0;
-        if !binding.global || !binding.kind.is_lexical() || of_module || binding.owner == self.cur {
-            return Ok(());
-        }
-        self.emit_global_check(atom, span)
-    }
-
     /// Reads a global, which throws if it has no value yet. The position alone cannot tell: the
     /// default in `let {a, b = (a = 1)} = x` stands before the end of the declaration of `a`.
     pub(crate) fn emit_global_check(&mut self, atom: Atom, span: Span) -> Result<(), JsError> {
@@ -305,6 +286,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn emit_object_rest(
         &mut self,
@@ -363,6 +345,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Compiles an assignment whose target is a `super` property reference.
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn emit_super_assign(
         &mut self,
@@ -416,21 +399,7 @@ impl<'a> Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    pub(crate) fn pat_key_atom(&mut self, key: PropKey) -> Result<Option<Atom>, JsError> {
-        Ok(match key {
-            PropKey::Ident(atom) | PropKey::Private(atom) => Some(atom),
-            PropKey::String(id) => {
-                let text = self.strings.name(id);
-                Some(self.atoms.intern(&text))
-            }
-            PropKey::Number(n) => {
-                let text = crate::builtins::number_ops::number_to_string(n, 10);
-                Some(self.atoms.intern(&text))
-            }
-            PropKey::Computed(_) => None,
-        })
-    }
-
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn resolve_prop_key(
         &mut self,
@@ -445,9 +414,20 @@ impl<'a> Compiler<'a> {
                 Ok(ExcludedKey::Reg(reg))
             }
             other => {
-                let atom = self
-                    .pat_key_atom(other)?
-                    .ok_or_else(|| JsError::new(ErrorKind::InternalError, "key"))?;
+                let atom = match other {
+                    PropKey::Ident(atom) | PropKey::Private(atom) => atom,
+                    PropKey::String(id) => {
+                        let text = self.strings.name(id);
+                        self.atoms.intern(&text)
+                    }
+                    PropKey::Number(n) => {
+                        let text = crate::builtins::number_ops::number_to_string(n, 10);
+                        self.atoms.intern(&text)
+                    }
+                    PropKey::Computed(_) => {
+                        return Err(JsError::new(ErrorKind::InternalError, "key"));
+                    }
+                };
                 Ok(ExcludedKey::Atom(atom))
             }
         }
@@ -484,6 +464,7 @@ impl<'a> Compiler<'a> {
 
     /// Evaluates the parts of an assignment target. `usage` tells which code runs before the
     /// store, so that a part whose local cannot change until then needs no copy.
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn prepare_lvalue(
         &mut self,
@@ -548,6 +529,7 @@ impl<'a> Compiler<'a> {
 
     /// Finds the variable that an assignment in front of position `at` names.
     /// One that has no value yet cannot be assigned either.
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn prepare_name(
         &mut self,
@@ -579,6 +561,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn prepare_static_name(
         &mut self,
@@ -643,6 +626,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn load_lvalue(
         &mut self,
@@ -702,6 +686,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn store_lvalue(
         &mut self,
@@ -716,8 +701,16 @@ impl<'a> Compiler<'a> {
             | super::LValue::Global { immutable, .. } => *immutable,
             _ => super::ImmutableAssign::Mutable,
         };
-        if let super::LValue::Global { atom, .. } = lv {
-            self.emit_global_lexical_tdz_check(*atom, span)?;
+        // Modules leave out the positions of their bindings. An import among them cannot be
+        // assigned even before it has a value, so the error has to stay a `TypeError`.
+        if let super::LValue::Global { atom, .. } = lv
+            && let Some(binding) = self.lookup_binding_info(*atom)
+            && binding.global
+            && binding.kind.is_lexical()
+            && !(binding.kind == BindingKind::Const && binding.init_pos == 0)
+            && binding.owner != self.cur
+        {
+            self.emit_global_check(*atom, span)?;
         }
         if immutable == super::ImmutableAssign::Const
             || (immutable == super::ImmutableAssign::FunctionName && self.ctx().strict)

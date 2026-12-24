@@ -8,335 +8,287 @@
 compile_error!("URI functions need local-uri or host-delegation");
 
 #[cfg(feature = "local-uri")]
-use crate::builtins::string_ops::{is_lead, is_trail};
-#[cfg(feature = "local-uri")]
-use crate::error::{ErrorKind, JsError};
-#[cfg(feature = "local-uri")]
-use crate::heap::Heap;
-#[cfg(feature = "local-uri")]
-use crate::string::{MAX_STRING_UNITS, check_string_limit, reserve_string_units};
-#[cfg(feature = "local-uri")]
-use crate::value::StringId;
+mod local {
+    use crate::builtins::string_ops::{is_lead, is_trail};
+    use crate::error::{ErrorKind, JsError};
+    use crate::heap::Heap;
+    use crate::string::{MAX_STRING_UNITS, check_string_limit, reserve_string_units};
+    use crate::value::StringId;
 
-#[cfg(feature = "local-uri")]
-const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
-#[cfg(feature = "local-uri")]
-#[cold]
-#[inline(never)]
-fn uri_malformed() -> JsError {
-    JsError::new(ErrorKind::UriError, "URI malformed")
-}
-
-#[cfg(feature = "local-uri")]
-fn is_uri_reserved(byte: u8) -> bool {
-    matches!(
-        byte,
-        b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b','
-    )
-}
-
-#[cfg(feature = "local-uri")]
-fn is_uri_mark(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
-    )
-}
-
-#[cfg(feature = "local-uri")]
-fn is_encode_unescaped(byte: u8, include_reserved: bool) -> bool {
-    byte.is_ascii_alphanumeric()
-        || is_uri_mark(byte)
-        || (include_reserved && (is_uri_reserved(byte) || byte == b'#'))
-}
-
-#[cfg(feature = "local-uri")]
-fn is_decode_reserved(byte: u8) -> bool {
-    is_uri_reserved(byte) || byte == b'#'
-}
-
-#[cfg(feature = "local-uri")]
-fn is_escape_unescaped(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'@' | b'*' | b'_' | b'+' | b'-' | b'.' | b'/')
-}
-
-#[cfg(feature = "local-uri")]
-fn push_escape(out: &mut Vec<u16>, byte: u8) {
-    out.push(u16::from(b'%'));
-    out.push(u16::from(HEX[usize::from(byte >> 4)]));
-    out.push(u16::from(HEX[usize::from(byte & 0x0F)]));
-}
-
-#[cfg(feature = "local-uri")]
-fn push_escape_byte(out: &mut Vec<u8>, byte: u8) {
-    out.push(b'%');
-    out.push(HEX[usize::from(byte >> 4)]);
-    out.push(HEX[usize::from(byte & 0x0F)]);
-}
-
-#[cfg(feature = "local-uri")]
-fn hex_value(unit: u16) -> Option<u8> {
-    match unit {
-        0x30..=0x39 => Some((unit - 0x30) as u8),
-        0x41..=0x46 => Some((unit - 0x37) as u8),
-        0x61..=0x66 => Some((unit - 0x57) as u8),
-        _ => None,
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn uri_malformed() -> JsError {
+        JsError::new(ErrorKind::UriError, "URI malformed")
     }
-}
 
-#[cfg(feature = "local-uri")]
-fn read_hex_pair(input: &[u16], at: usize) -> Option<u8> {
-    let high = hex_value(*input.get(at)?)?;
-    let low = hex_value(*input.get(at + 1)?)?;
-    Some((high << 4) | low)
-}
+    fn is_uri_reserved(byte: u8) -> bool {
+        b";/?:@&=+$,".contains(&byte)
+    }
 
-#[cfg(feature = "local-uri")]
-fn utf8_encode(code: u32, out: &mut [u8; 4]) -> usize {
-    let Some(ch) = char::from_u32(code) else {
-        return 0;
-    };
-    ch.encode_utf8(out).len()
-}
+    fn is_uri_mark(byte: u8) -> bool {
+        b"-.!~*'()_".contains(&byte)
+    }
 
-#[cfg(feature = "local-uri")]
-fn encode_impl(input: &[u16], include_reserved: bool, limit: usize) -> Result<Vec<u8>, JsError> {
-    let mut out = Vec::new();
-    reserve_string_units(&mut out, input.len().min(limit), limit)?;
-    let mut index = 0usize;
-    while index < input.len() {
-        let unit = input[index];
-        if unit < 0x80 && is_encode_unescaped(unit as u8, include_reserved) {
-            reserve_string_units(&mut out, 1, limit)?;
-            out.push(unit as u8);
-            index += 1;
-            continue;
-        }
-        let code = if is_lead(unit) {
-            let Some(&next) = input.get(index + 1).filter(|&&next| is_trail(next)) else {
-                return Err(uri_malformed());
-            };
-            index += 2;
-            0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(next) - 0xDC00)
-        } else if is_trail(unit) {
-            return Err(uri_malformed());
-        } else {
-            index += 1;
-            u32::from(unit)
-        };
-        let mut bytes = [0u8; 4];
-        let byte_len = utf8_encode(code, &mut bytes);
-        reserve_string_units(&mut out, byte_len * 3, limit)?;
-        for &byte in &bytes[..byte_len] {
-            push_escape_byte(&mut out, byte);
+    fn is_encode_unescaped(byte: u8, include_reserved: bool) -> bool {
+        byte.is_ascii_alphanumeric()
+            || is_uri_mark(byte)
+            || (include_reserved && (is_uri_reserved(byte) || byte == b'#'))
+    }
+
+    fn is_decode_reserved(byte: u8) -> bool {
+        is_uri_reserved(byte) || byte == b'#'
+    }
+
+    fn is_escape_unescaped(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'@' | b'*' | b'_' | b'+' | b'-' | b'.' | b'/')
+    }
+
+    fn push_escape<T: From<u8>>(out: &mut Vec<T>, byte: u8) {
+        out.push(T::from(b'%'));
+        out.push(T::from(HEX[usize::from(byte >> 4)]));
+        out.push(T::from(HEX[usize::from(byte & 0x0F)]));
+    }
+
+    fn hex_value(unit: u16) -> Option<u8> {
+        match unit {
+            0x30..=0x39 => Some((unit - 0x30) as u8),
+            0x41..=0x46 => Some((unit - 0x37) as u8),
+            0x61..=0x66 => Some((unit - 0x57) as u8),
+            _ => None,
         }
     }
-    Ok(out)
-}
 
-#[cfg(feature = "local-uri")]
-fn decode_impl(input: &[u16], preserve_reserved: bool) -> Result<Vec<u16>, JsError> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut index = 0usize;
-    while index < input.len() {
-        let unit = input[index];
-        if unit != u16::from(b'%') {
-            out.push(unit);
-            index += 1;
-            continue;
-        }
-        let start = index;
-        let Some(first) = read_hex_pair(input, index + 1) else {
-            return Err(uri_malformed());
-        };
-        index += 3;
-        let code = if first < 0x80 {
-            u32::from(first)
-        } else {
-            let leading = first.leading_ones();
-            if !(2..=4).contains(&leading) {
-                return Err(uri_malformed());
+    fn read_hex_pair(input: &[u16], at: usize) -> Option<u8> {
+        let high = hex_value(*input.get(at)?)?;
+        let low = hex_value(*input.get(at + 1)?)?;
+        Some((high << 4) | low)
+    }
+
+    #[optimize(size)]
+    pub(super) fn encode_impl(
+        input: &[u16],
+        keep_reserved: bool,
+        limit: usize,
+    ) -> Result<Vec<u8>, JsError> {
+        let mut out = Vec::new();
+        reserve_string_units(&mut out, input.len().min(limit), limit)?;
+        let mut index = 0usize;
+        while index < input.len() {
+            let unit = input[index];
+            if unit < 0x80 && is_encode_unescaped(unit as u8, keep_reserved) {
+                reserve_string_units(&mut out, 1, limit)?;
+                out.push(unit as u8);
+                index += 1;
+                continue;
             }
-            let mut value = u32::from(first & (0x7F >> leading));
-            for _ in 1..leading {
-                if input.get(index) != Some(&u16::from(b'%')) {
-                    return Err(uri_malformed());
-                }
-                let Some(byte) = read_hex_pair(input, index + 1) else {
+            let code = if is_lead(unit) {
+                let Some(&next) = input.get(index + 1).filter(|&&next| is_trail(next)) else {
                     return Err(uri_malformed());
                 };
-                if byte & 0xC0 != 0x80 {
+                index += 2;
+                0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(next) - 0xDC00)
+            } else if is_trail(unit) {
+                return Err(uri_malformed());
+            } else {
+                index += 1;
+                u32::from(unit)
+            };
+            let Some(ch) = char::from_u32(code) else {
+                continue;
+            };
+            let mut bytes = [0u8; 4];
+            let byte_len = ch.encode_utf8(&mut bytes).len();
+            reserve_string_units(&mut out, byte_len * 3, limit)?;
+            for &byte in &bytes[..byte_len] {
+                push_escape(&mut out, byte);
+            }
+        }
+        Ok(out)
+    }
+
+    #[optimize(size)]
+    pub(super) fn decode_impl(input: &[u16], preserve_reserved: bool) -> Result<Vec<u16>, JsError> {
+        let mut out = Vec::with_capacity(input.len());
+        let mut index = 0usize;
+        while index < input.len() {
+            let unit = input[index];
+            if unit != u16::from(b'%') {
+                out.push(unit);
+                index += 1;
+                continue;
+            }
+            let start = index;
+            let Some(first) = read_hex_pair(input, index + 1) else {
+                return Err(uri_malformed());
+            };
+            index += 3;
+            let code = if first < 0x80 {
+                u32::from(first)
+            } else {
+                let leading = first.leading_ones();
+                if !(2..=4).contains(&leading) {
                     return Err(uri_malformed());
                 }
-                value = (value << 6) | u32::from(byte & 0x3F);
+                let mut value = u32::from(first & (0x7F >> leading));
+                for _ in 1..leading {
+                    if input.get(index) != Some(&u16::from(b'%')) {
+                        return Err(uri_malformed());
+                    }
+                    let Some(byte) = read_hex_pair(input, index + 1) else {
+                        return Err(uri_malformed());
+                    };
+                    if byte & 0xC0 != 0x80 {
+                        return Err(uri_malformed());
+                    }
+                    value = (value << 6) | u32::from(byte & 0x3F);
+                    index += 3;
+                }
+                let minimum = [0x80u32, 0x800, 0x10000][leading as usize - 2];
+                if value < minimum || value > 0x10FFFF || (0xD800..=0xDFFF).contains(&value) {
+                    return Err(uri_malformed());
+                }
+                value
+            };
+            if preserve_reserved && code < 0x80 && is_decode_reserved(code as u8) {
+                out.extend_from_slice(&input[start..index]);
+            } else if code <= 0xFFFF {
+                out.push(code as u16);
+            } else {
+                let lowered = code - 0x10000;
+                out.push(0xD800 + (lowered >> 10) as u16);
+                out.push(0xDC00 + (lowered & 0x3FF) as u16);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Implements Annex B `escape` over UTF-16 code units.
+    #[optimize(size)]
+    pub fn escape(input: &[u16]) -> Vec<u16> {
+        let mut out = Vec::with_capacity(input.len());
+        for &unit in input {
+            if unit < 0x80 && is_escape_unescaped(unit as u8) {
+                out.push(unit);
+            } else if unit < 0x100 {
+                push_escape(&mut out, unit as u8);
+            } else {
+                out.push(u16::from(b'%'));
+                out.push(u16::from(b'u'));
+                for shift in [12, 8, 4, 0] {
+                    out.push(u16::from(HEX[usize::from((unit >> shift) & 0x0F)]));
+                }
+            }
+        }
+        out
+    }
+
+    /// Implements Annex B `unescape` over UTF-16 code units.
+    #[optimize(size)]
+    pub fn unescape(input: &[u16]) -> Vec<u16> {
+        let mut out = Vec::with_capacity(input.len());
+        let mut index = 0usize;
+        while index < input.len() {
+            if input[index] != u16::from(b'%') {
+                out.push(input[index]);
+                index += 1;
+                continue;
+            }
+            if input.get(index + 1) == Some(&u16::from(b'u'))
+                && let Some(code) = read_hex_quad(input, index + 2)
+            {
+                out.push(code);
+                index += 6;
+                continue;
+            }
+            if let Some(byte) = read_hex_pair(input, index + 1) {
+                out.push(u16::from(byte));
                 index += 3;
+                continue;
             }
-            let minimum = [0x80u32, 0x800, 0x10000][leading as usize - 2];
-            if value < minimum || value > 0x10FFFF || (0xD800..=0xDFFF).contains(&value) {
-                return Err(uri_malformed());
-            }
-            value
-        };
-        if preserve_reserved && code < 0x80 && is_decode_reserved(code as u8) {
-            out.extend_from_slice(&input[start..index]);
-        } else if code <= 0xFFFF {
-            out.push(code as u16);
-        } else {
-            let lowered = code - 0x10000;
-            out.push(0xD800 + (lowered >> 10) as u16);
-            out.push(0xDC00 + (lowered & 0x3FF) as u16);
-        }
-    }
-    Ok(out)
-}
-
-/// Implements `encodeURI`.
-#[cfg(feature = "local-uri")]
-pub fn encode_uri(input: &[u16]) -> Result<Vec<u8>, JsError> {
-    encode_impl(input, true, MAX_STRING_UNITS as usize)
-}
-
-/// Implements `encodeURIComponent`.
-#[cfg(feature = "local-uri")]
-pub fn encode_uri_component(input: &[u16]) -> Result<Vec<u8>, JsError> {
-    encode_impl(input, false, MAX_STRING_UNITS as usize)
-}
-
-/// Implements `decodeURI`; reserved characters stay percent-encoded.
-#[cfg(feature = "local-uri")]
-pub fn decode_uri(input: &[u16]) -> Result<Vec<u16>, JsError> {
-    decode_impl(input, true)
-}
-
-/// Implements `decodeURIComponent`.
-#[cfg(feature = "local-uri")]
-pub fn decode_uri_component(input: &[u16]) -> Result<Vec<u16>, JsError> {
-    decode_impl(input, false)
-}
-
-/// Implements Annex B `escape` over UTF-16 code units.
-#[cfg(feature = "local-uri")]
-pub fn escape(input: &[u16]) -> Vec<u16> {
-    let mut out = Vec::with_capacity(input.len());
-    for &unit in input {
-        if unit < 0x80 && is_escape_unescaped(unit as u8) {
-            out.push(unit);
-        } else if unit < 0x100 {
-            push_escape(&mut out, unit as u8);
-        } else {
-            out.push(u16::from(b'%'));
-            out.push(u16::from(b'u'));
-            out.push(u16::from(HEX[usize::from((unit >> 12) & 0x0F)]));
-            out.push(u16::from(HEX[usize::from((unit >> 8) & 0x0F)]));
-            out.push(u16::from(HEX[usize::from((unit >> 4) & 0x0F)]));
-            out.push(u16::from(HEX[usize::from(unit & 0x0F)]));
-        }
-    }
-    out
-}
-
-/// Implements Annex B `unescape` over UTF-16 code units.
-#[cfg(feature = "local-uri")]
-pub fn unescape(input: &[u16]) -> Vec<u16> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut index = 0usize;
-    while index < input.len() {
-        if input[index] != u16::from(b'%') {
             out.push(input[index]);
             index += 1;
-            continue;
         }
-        if input.get(index + 1) == Some(&u16::from(b'u'))
-            && let Some(code) = read_hex_quad(input, index + 2)
-        {
-            out.push(code);
-            index += 6;
-            continue;
-        }
-        if let Some(byte) = read_hex_pair(input, index + 1) {
-            out.push(u16::from(byte));
-            index += 3;
-            continue;
-        }
-        out.push(input[index]);
-        index += 1;
+        out
     }
-    out
+
+    fn read_hex_quad(input: &[u16], at: usize) -> Option<u16> {
+        let high = read_hex_pair(input, at)?;
+        let low = read_hex_pair(input, at + 2)?;
+        Some((u16::from(high) << 8) | u16::from(low))
+    }
+
+    #[optimize(size)]
+    fn intern_units(heap: &mut Heap, units: &[u16]) -> Result<StringId, JsError> {
+        check_string_limit(units.len(), MAX_STRING_UNITS as usize)?;
+        Ok(heap.strings.intern_utf16(units))
+    }
+
+    #[optimize(size)]
+    fn apply_id(heap: &mut Heap, id: StringId, keep_reserved: bool) -> Result<StringId, JsError> {
+        let units = heap.strings.code_units(id);
+        let out = encode_impl(&units, keep_reserved, MAX_STRING_UNITS as usize)?;
+        Ok(heap.strings.adopt_latin1(out))
+    }
+
+    #[optimize(size)]
+    fn decode_id(
+        heap: &mut Heap,
+        id: StringId,
+        preserve_reserved: bool,
+    ) -> Result<StringId, JsError> {
+        let units = heap.strings.code_units(id);
+        let out = decode_impl(&units, preserve_reserved)?;
+        intern_units(heap, &out)
+    }
+
+    /// `encodeURI` over heap string handles.
+    #[optimize(size)]
+    pub fn encode_uri_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
+        apply_id(heap, id, true)
+    }
+
+    /// `encodeURIComponent` over heap string handles.
+    #[optimize(size)]
+    pub fn encode_uri_component_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
+        apply_id(heap, id, false)
+    }
+
+    /// `decodeURI` over heap string handles.
+    #[optimize(size)]
+    pub fn decode_uri_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
+        decode_id(heap, id, true)
+    }
+
+    /// `decodeURIComponent` over heap string handles.
+    #[optimize(size)]
+    pub fn decode_uri_component_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
+        decode_id(heap, id, false)
+    }
+
+    /// Annex B `escape` over heap string handles.
+    #[optimize(size)]
+    pub fn escape_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
+        let units = heap.strings.code_units(id);
+        intern_units(heap, &escape(&units))
+    }
+
+    /// Annex B `unescape` over heap string handles.
+    #[optimize(size)]
+    pub fn unescape_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
+        let units = heap.strings.code_units(id);
+        intern_units(heap, &unescape(&units))
+    }
 }
 
 #[cfg(feature = "local-uri")]
-fn read_hex_quad(input: &[u16], at: usize) -> Option<u16> {
-    let high = read_hex_pair(input, at)?;
-    let low = read_hex_pair(input, at + 2)?;
-    Some((u16::from(high) << 8) | u16::from(low))
-}
-
-#[cfg(feature = "local-uri")]
-fn intern_units(heap: &mut Heap, units: &[u16]) -> Result<StringId, JsError> {
-    check_string_limit(units.len(), MAX_STRING_UNITS as usize)?;
-    Ok(heap.strings.intern_utf16(units))
-}
-
-#[cfg(feature = "local-uri")]
-fn apply_id(
-    heap: &mut Heap,
-    id: StringId,
-    encode: fn(&[u16]) -> Result<Vec<u8>, JsError>,
-) -> Result<StringId, JsError> {
-    let units = heap.strings.code_units(id);
-    let out = encode(&units)?;
-    Ok(heap.strings.adopt_latin1(out))
-}
-
-#[cfg(feature = "local-uri")]
-fn decode_id(
-    heap: &mut Heap,
-    id: StringId,
-    decode: fn(&[u16]) -> Result<Vec<u16>, JsError>,
-) -> Result<StringId, JsError> {
-    let units = heap.strings.code_units(id);
-    let out = decode(&units)?;
-    intern_units(heap, &out)
-}
-
-/// `encodeURI` over heap string handles.
-#[cfg(feature = "local-uri")]
-pub fn encode_uri_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
-    apply_id(heap, id, encode_uri)
-}
-
-/// `encodeURIComponent` over heap string handles.
-#[cfg(feature = "local-uri")]
-pub fn encode_uri_component_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
-    apply_id(heap, id, encode_uri_component)
-}
-
-/// `decodeURI` over heap string handles.
-#[cfg(feature = "local-uri")]
-pub fn decode_uri_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
-    decode_id(heap, id, decode_uri)
-}
-
-/// `decodeURIComponent` over heap string handles.
-#[cfg(feature = "local-uri")]
-pub fn decode_uri_component_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
-    decode_id(heap, id, decode_uri_component)
-}
-
-/// Annex B `escape` over heap string handles.
-#[cfg(feature = "local-uri")]
-pub fn escape_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
-    let units = heap.strings.code_units(id);
-    intern_units(heap, &escape(&units))
-}
-
-/// Annex B `unescape` over heap string handles.
-#[cfg(feature = "local-uri")]
-pub fn unescape_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
-    let units = heap.strings.code_units(id);
-    intern_units(heap, &unescape(&units))
-}
+pub use local::{
+    decode_uri_component_id, decode_uri_id, encode_uri_component_id, encode_uri_id, escape,
+    escape_id, unescape, unescape_id,
+};
 
 #[cfg(not(feature = "local-uri"))]
 mod delegated {
@@ -364,8 +316,15 @@ pub use delegated::*;
 
 #[cfg(all(test, feature = "local-uri"))]
 mod tests {
+    use super::local::{decode_impl, encode_impl};
     use super::*;
+    use crate::error::{ErrorKind, JsError};
+    use crate::heap::Heap;
+    use crate::string::MAX_STRING_UNITS;
 
+    fn enc(units: &[u16], keep_reserved: bool) -> Result<Vec<u8>, JsError> {
+        encode_impl(units, keep_reserved, MAX_STRING_UNITS as usize)
+    }
     fn u(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
     }
@@ -376,16 +335,16 @@ mod tests {
         bytes.into_iter().map(char::from).collect()
     }
     fn e(text: &str) -> String {
-        encoded(encode_uri(&u(text)).expect("encodeURI"))
+        encoded(enc(&u(text), true).expect("encodeURI"))
     }
     fn ec(text: &str) -> String {
-        encoded(encode_uri_component(&u(text)).expect("encodeURIComponent"))
+        encoded(enc(&u(text), false).expect("encodeURIComponent"))
     }
     fn d(text: &str) -> String {
-        ok(&decode_uri(&u(text)).expect("decodeURI"))
+        ok(&decode_impl(&u(text), true).expect("decodeURI"))
     }
     fn dc(text: &str) -> String {
-        ok(&decode_uri_component(&u(text)).expect("decodeURIComponent"))
+        ok(&decode_impl(&u(text), false).expect("decodeURIComponent"))
     }
     #[test]
     fn encode_uri_sets_and_surrogates_are_exact() {
@@ -394,10 +353,8 @@ mod tests {
         assert_eq!(e("😀"), "%F0%9F%98%80");
         assert_eq!(ec("AZaz09-_.!~*'()"), "AZaz09-_.!~*'()");
         for units in [vec![0xD800], vec![0xDC00], vec![0xD800, 0x41]] {
-            assert!(matches!(encode_uri(&units), Err(err) if err.kind == ErrorKind::UriError));
-            assert!(
-                matches!(encode_uri_component(&units), Err(err) if err.kind == ErrorKind::UriError)
-            );
+            assert!(matches!(enc(&units, true), Err(err) if err.kind == ErrorKind::UriError));
+            assert!(matches!(enc(&units, false), Err(err) if err.kind == ErrorKind::UriError));
         }
     }
     #[test]
@@ -421,7 +378,7 @@ mod tests {
         assert_eq!(d("%E2%82%AC"), "€");
         assert_eq!(dc("%F0%9F%98%80"), "😀");
         assert_eq!(d("%25"), "%");
-        assert_eq!(decode_uri(&[0xD800]), Ok(vec![0xD800]));
+        assert_eq!(decode_impl(&[0xD800], true), Ok(vec![0xD800]));
     }
     #[test]
     fn decode_rejects_malformed_and_invalid_utf8() {
@@ -443,9 +400,11 @@ mod tests {
         ];
         for input in bad {
             let units = u(input);
-            assert!(matches!(decode_uri(&units), Err(err) if err.kind == ErrorKind::UriError));
             assert!(
-                matches!(decode_uri_component(&units), Err(err) if err.kind == ErrorKind::UriError)
+                matches!(decode_impl(&units, true), Err(err) if err.kind == ErrorKind::UriError)
+            );
+            assert!(
+                matches!(decode_impl(&units, false), Err(err) if err.kind == ErrorKind::UriError)
             );
         }
     }

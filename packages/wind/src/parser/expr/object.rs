@@ -77,10 +77,7 @@ impl Parser<'_> {
             {
                 self.bump()?;
                 modifiers.is_async = true;
-                if self.at_punct(Punct::Star) {
-                    self.bump()?;
-                    modifiers.is_generator = true;
-                }
+                modifiers.is_generator = self.eat_punct(Punct::Star)?;
             }
         }
         if !modifiers.has() && (self.at_contextual("get") || self.at_contextual("set")) {
@@ -95,9 +92,8 @@ impl Parser<'_> {
                 modifiers.accessor = Some(kind);
             }
         }
-        if !modifiers.has() && self.at_punct(Punct::Star) {
-            self.bump()?;
-            modifiers.is_generator = true;
+        if !modifiers.has() {
+            modifiers.is_generator = self.eat_punct(Punct::Star)?;
         }
         Ok(modifiers)
     }
@@ -106,27 +102,9 @@ impl Parser<'_> {
         let token = self.cur;
         let mut shorthand = None;
         let key = match token.kind {
-            TokenKind::Punct(Punct::LBracket) => {
-                self.bump()?;
-                let inner = self.with_in_allowed(|p| p.parse_assignment_expression())?;
-                let _ = self.expect_punct(Punct::RBracket)?;
-                PropKey::Computed(inner)
-            }
+            TokenKind::Punct(Punct::LBracket) => self.parse_computed_prop_key()?,
             TokenKind::String => PropKey::String(self.parse_string_token()?.0),
-            TokenKind::BigInt => {
-                let span = self.bump()?;
-                let digits = self.slice(span).trim_end_matches('n').replace('_', "");
-                // Decimal tokens are already canonical. Convert only prefixed literals,
-                // without rounding their values through the Number representation.
-                let name = if digits.starts_with('0') && digits.len() > 1 {
-                    crate::builtins::bigint_ops::from_str_ecma(&digits)
-                        .ok_or_else(|| JsError::syntax("Invalid BigInt literal", span))?
-                        .to_string()
-                } else {
-                    digits
-                };
-                PropKey::String(self.arena.intern_str(&name))
-            }
+            TokenKind::BigInt => self.parse_bigint_prop_key()?,
             TokenKind::Number {
                 value,
                 legacy_octal,
@@ -154,6 +132,30 @@ impl Parser<'_> {
         Ok(ParsedKey { key, shorthand })
     }
 
+    #[optimize(size)]
+    fn parse_bigint_prop_key(&mut self) -> Result<PropKey, JsError> {
+        let span = self.bump()?;
+        let digits = self.slice(span).trim_end_matches('n').replace('_', "");
+        // Decimal tokens are already canonical. Convert only prefixed literals,
+        // without rounding their values through the Number representation.
+        let name = if digits.starts_with('0') && digits.len() > 1 {
+            crate::builtins::bigint_ops::from_str_ecma(&digits)
+                .ok_or_else(|| JsError::syntax("Invalid BigInt literal", span))?
+                .to_string()
+        } else {
+            digits
+        };
+        Ok(PropKey::String(self.arena.intern_str(&name)))
+    }
+
+    #[optimize(size)]
+    fn parse_computed_prop_key(&mut self) -> Result<PropKey, JsError> {
+        self.bump()?;
+        let inner = self.with_in_allowed(|p| p.parse_assignment_expression())?;
+        let _ = self.expect_punct(Punct::RBracket)?;
+        Ok(PropKey::Computed(inner))
+    }
+
     pub(crate) fn parse_object_literal(&mut self) -> Result<ExprId, JsError> {
         let start = self.expect_punct(Punct::LBrace)?.start;
         self.with_in_allowed(|p| p.parse_object_properties(start))
@@ -162,28 +164,25 @@ impl Parser<'_> {
     fn parse_object_properties(&mut self, start: u32) -> Result<ExprId, JsError> {
         let mut props: SmallVec<[PropId; 8]> = SmallVec::new();
         let mut has_proto = false;
-        let mut early: Option<ObjEarlyError> = None;
+        let mut early: Option<fn(Span) -> ObjEarlyError> = None;
         while !self.at_punct(Punct::RBrace) {
             let prop = self.parse_object_property()?;
             props.push(prop);
-            let error = match &self.arena.props[prop.0 as usize] {
-                PropAst::CoverInitialized { .. } => {
-                    Some(ObjEarlyError::CoverInit(Span::new(start, start)))
-                }
+            early = early.or(match &self.arena.props[prop.0 as usize] {
+                PropAst::CoverInitialized { .. } => Some(ObjEarlyError::CoverInit),
                 PropAst::Init {
                     key: PropKey::String(id),
                     ..
                 } if self.arena.strings.eq_ascii(*id, "__proto__") => {
                     if has_proto {
-                        Some(ObjEarlyError::DupProto(Span::new(start, start)))
+                        Some(ObjEarlyError::DupProto)
                     } else {
                         has_proto = true;
                         None
                     }
                 }
                 _ => None,
-            };
-            early = early.or(error);
+            });
             if !self.eat_punct(Punct::Comma)? {
                 break;
             }
@@ -194,20 +193,15 @@ impl Parser<'_> {
         let id = self
             .arena
             .push_expr(ExprKind::Object { props: range }, span);
-        if let Some(error) = early {
-            let error = match error {
-                ObjEarlyError::CoverInit(_) => ObjEarlyError::CoverInit(span),
-                ObjEarlyError::DupProto(_) => ObjEarlyError::DupProto(span),
-            };
-            self.pending_obj_errors.push((id, error));
+        if let Some(make_error) = early {
+            self.pending_obj_errors.push((id, make_error(span)));
         }
         Ok(id)
     }
 
     fn parse_object_property(&mut self) -> Result<PropId, JsError> {
         let prop_start = self.cur.span.start;
-        if self.at_punct(Punct::Ellipsis) {
-            self.bump()?;
+        if self.eat_punct(Punct::Ellipsis)? {
             let arg = self.parse_assignment_expression()?;
             return Ok(self.arena.push_prop(PropAst::Spread { arg }));
         }
@@ -233,8 +227,7 @@ impl Parser<'_> {
                 func,
             }));
         }
-        if self.at_punct(Punct::Colon) {
-            self.bump()?;
+        if self.eat_punct(Punct::Colon)? {
             let value = self.parse_assignment_expression()?;
             let key = self.normalize_proto_key(parsed.key);
             return Ok(self.arena.push_prop(PropAst::Init {
@@ -248,8 +241,7 @@ impl Parser<'_> {
         };
         self.check_identifier_reference(info.atom, info.span, info.has_escape)?;
         self.note_lazy_ref(info.atom);
-        if self.at_punct(Punct::Assign) {
-            self.bump()?;
+        if self.eat_punct(Punct::Assign)? {
             let init = self.parse_assignment_expression()?;
             return Ok(self.arena.push_prop(PropAst::CoverInitialized {
                 name: info.atom,

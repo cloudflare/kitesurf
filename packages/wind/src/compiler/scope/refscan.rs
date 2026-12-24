@@ -57,20 +57,13 @@ impl RefTracker {
     fn note(&mut self, atom: Atom, start: u32) {
         match self {
             Self::Small(entries) => {
-                for entry in entries.iter_mut() {
-                    if entry.0 == atom {
-                        if start < entry.1 {
-                            entry.1 = start;
-                        }
-                        return;
-                    }
+                if let Some(entry) = entries.iter_mut().find(|entry| entry.0 == atom) {
+                    entry.1 = entry.1.min(start);
                 }
             }
             Self::Large(map) => {
-                if let Some(slot) = map.get_mut(&atom)
-                    && start < *slot
-                {
-                    *slot = start;
+                if let Some(slot) = map.get_mut(&atom) {
+                    *slot = (*slot).min(start);
                 }
             }
             Self::Found(names) => {
@@ -101,16 +94,12 @@ impl RefTracker {
         match self {
             Self::Small(entries) => {
                 for entry in entries.iter_mut() {
-                    if start < entry.1 {
-                        entry.1 = start;
-                    }
+                    entry.1 = entry.1.min(start);
                 }
             }
             Self::Large(map) => {
                 for min in map.values_mut() {
-                    if start < *min {
-                        *min = start;
-                    }
+                    *min = (*min).min(start);
                 }
             }
             Self::Found(names) => {
@@ -175,6 +164,10 @@ pub(crate) fn expr_references_any(
         .any(|&atom| tracker.min_start(atom) != u32::MAX)
 }
 
+fn tdz_eligible(decl: &LexDecl) -> bool {
+    decl.kind.is_lexical() && decl.kind != BindingKind::Function
+}
+
 /// Sets TDZ flags for lexical declarations from one statement list.
 #[optimize(size)]
 pub(crate) fn analyze_lexicals(
@@ -183,8 +176,7 @@ pub(crate) fn analyze_lexicals(
     decls: &mut [LexDecl],
     eval_atom: Atom,
 ) {
-    let is_eligible = |decl: &LexDecl| decl.kind.is_lexical() && decl.kind != BindingKind::Function;
-    let eligible = || decls.iter().filter(|decl| is_eligible(decl));
+    let eligible = || decls.iter().filter(|decl| tdz_eligible(decl));
     let Some(max_init) = eligible().map(|decl| decl.init_pos).max() else {
         return;
     };
@@ -220,7 +212,7 @@ pub(crate) fn analyze_lexicals(
     } = tracker;
     for decl in decls.iter_mut() {
         let read_early = lexical.min_start(decl.atom) < decl.init_pos;
-        decl.needs_tdz |= is_eligible(decl) && read_early;
+        decl.needs_tdz |= tdz_eligible(decl) && read_early;
     }
     early_functions::keep_checks(arena, stmts, decls, &functions, start_of, eval_atom);
     if !decls.iter().any(|decl| decl.needs_tdz) {
@@ -252,26 +244,22 @@ pub(crate) fn analyze_switch_lexicals(
     let unread = RefTracker::new(decls.iter().map(|decl| decl.atom));
     let mut tests_tracker = unread.clone();
     let mut bodies = Vec::with_capacity(cases.len());
-    {
-        let mut tests = BodyScanner::new(&mut tests_tracker, end, eval_atom);
-        for &(test, body) in cases {
-            tests.visit_expr(arena, test);
-            let stmts = arena.stmt_items(body);
-            let Some(&last) = stmts.last() else {
-                continue;
-            };
-            let mut scan_tracker = unread.clone();
-            {
-                let mut scan = BodyScanner::new(&mut scan_tracker, end, eval_atom);
-                for &stmt in stmts {
-                    scan.visit_stmt(arena, stmt);
-                }
-            }
-            bodies.push((arena.stmt(last).span.end, scan_tracker));
+    let mut tests = BodyScanner::new(&mut tests_tracker, end, eval_atom);
+    for &(test, body) in cases {
+        tests.visit_expr(arena, test);
+        let stmts = arena.stmt_items(body);
+        let Some(&last) = stmts.last() else {
+            continue;
+        };
+        let mut scan_tracker = unread.clone();
+        let mut scan = BodyScanner::new(&mut scan_tracker, end, eval_atom);
+        for &stmt in stmts {
+            scan.visit_stmt(arena, stmt);
         }
+        bodies.push((arena.stmt(last).span.end, scan_tracker));
     }
     for decl in decls.iter_mut() {
-        if !decl.kind.is_lexical() || decl.kind == BindingKind::Function {
+        if !tdz_eligible(decl) {
             continue;
         }
         // Cases before the declaration are ordinary early references.
@@ -297,6 +285,28 @@ fn mark_tdz(decls: &mut [LexDecl], tracker: &RefTracker) {
     }
 }
 
+#[optimize(size)]
+fn analyze_patterns(
+    arena: &AstArena,
+    decls: &mut [LexDecl],
+    eval_atom: Atom,
+    patterns: impl Iterator<Item = (PatId, ExprId)> + Clone,
+) {
+    let Some(max_pos) = decls.iter().map(|decl| decl.init_pos).max() else {
+        return;
+    };
+    let mut tracker = RefTracker::new(decls.iter().map(|decl| decl.atom));
+    let mut scanner = BodyScanner::new(&mut tracker, max_pos, eval_atom);
+    for (pat, init) in patterns.clone() {
+        scanner.visit_pat(arena, pat);
+        scanner.visit_expr(arena, init);
+    }
+    mark_tdz(decls, &tracker);
+    for (pat, init) in patterns {
+        drop_needless_checks(arena, (pat, init), &tracker, decls, eval_atom);
+    }
+}
+
 /// Sets TDZ flags for the names of parameters, or of the one of `catch`, that are read too early.
 /// Each `init_pos` has to be the end of the parameter that binds the name.
 #[optimize(size)]
@@ -306,21 +316,8 @@ pub(crate) fn analyze_params(
     decls: &mut [LexDecl],
     eval_atom: Atom,
 ) {
-    let Some(max_pos) = decls.iter().map(|decl| decl.init_pos).max() else {
-        return;
-    };
-    let mut tracker = RefTracker::new(decls.iter().map(|decl| decl.atom));
-    {
-        let mut scanner = BodyScanner::new(&mut tracker, max_pos, eval_atom);
-        for param in params.clone() {
-            scanner.visit_pat(arena, param);
-        }
-    }
-    mark_tdz(decls, &tracker);
-    for param in params {
-        let pattern = (param, ExprId::NONE);
-        drop_needless_checks(arena, pattern, &tracker, decls, eval_atom);
-    }
+    let patterns = params.map(|param| (param, ExprId::NONE));
+    analyze_patterns(arena, decls, eval_atom, patterns);
 }
 
 /// Sets TDZ flags for a declaration list from its initializer and pattern-default
@@ -333,20 +330,9 @@ pub(crate) fn analyze_for_decl_lexicals(
     out: &mut [LexDecl],
     eval_atom: Atom,
 ) {
-    let Some(max_pos) = out.iter().map(|decl| decl.init_pos).max() else {
-        return;
-    };
-    let mut tracker = RefTracker::new(out.iter().map(|decl| decl.atom));
-    {
-        let mut scanner = BodyScanner::new(&mut tracker, max_pos, eval_atom);
-        for decl in arena.declarators(decls) {
-            scanner.visit_pat(arena, decl.pat);
-            scanner.visit_expr(arena, decl.init);
-        }
-    }
-    mark_tdz(out, &tracker);
-    for decl in arena.declarators(decls) {
-        let pattern = (decl.pat, decl.init);
-        drop_needless_checks(arena, pattern, &tracker, out, eval_atom);
-    }
+    let patterns = arena
+        .declarators(decls)
+        .iter()
+        .map(|decl| (decl.pat, decl.init));
+    analyze_patterns(arena, out, eval_atom, patterns);
 }

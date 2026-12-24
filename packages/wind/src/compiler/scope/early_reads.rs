@@ -8,7 +8,7 @@
 use super::{NameList, pattern_names};
 use crate::atom::Atom;
 use crate::compiler::expr::unwrap_paren;
-use crate::parser::ast::visit::{AstVisitor, walk_expr, walk_pat, walk_stmt};
+use crate::parser::ast::visit::{AstVisitor, walk_expr, walk_pat, walk_prop_key, walk_stmt, walk_stmts};
 use crate::parser::ast::*;
 
 /// How many variables fit into the sets of this analysis. That is as many as get a register,
@@ -21,6 +21,7 @@ const UNREACHED: u64 = u64::MAX;
 
 /// Returns the first `TRACKED` of `vars` that need an initial value, as one bit for each. The
 /// function must not contain `eval` or `with`, whose accesses to variables are not visible.
+#[optimize(size)]
 pub(crate) fn early_reads(arena: &AstArena, body: &[StmtId], vars: &[Atom]) -> u64 {
     let tracked = &vars[..vars.len().min(TRACKED)];
     let marks = tracked.iter().fold(0, |marks, &atom| marks | mark(atom));
@@ -99,26 +100,28 @@ impl AstVisitor for Flow<'_> {
         self.closure(func);
     }
 
+    #[optimize(size)]
     fn visit_class(&mut self, arena: &AstArena, class: ClassId) {
         let node = &arena.classes[class.0 as usize];
         self.expr(node.heritage);
         for elem in arena.class_elems(node.elems) {
             match elem {
                 ClassElementAst::Method { key, func, .. } => {
-                    self.key(key);
+                    walk_prop_key(self, arena, key);
                     self.closure(*func);
                 }
                 ClassElementAst::Field { key, value, .. } => {
-                    self.key(key);
+                    walk_prop_key(self, arena, key);
                     self.maybe(|flow| flow.expr(*value));
                 }
                 ClassElementAst::StaticBlock { body, .. } => {
-                    self.maybe(|flow| flow.stmts(*body));
+                    self.maybe(|flow| walk_stmts(flow, arena, *body));
                 }
             }
         }
     }
 
+    #[optimize(size)]
     fn visit_pat(&mut self, arena: &AstArena, id: PatId) {
         if id.is_none() {
             return;
@@ -128,7 +131,7 @@ impl AstVisitor for Flow<'_> {
                 for prop in arena.pat_props(*props) {
                     match prop {
                         PatProp::KeyValue { key, value } => {
-                            self.key(key);
+                            walk_prop_key(self, arena, key);
                             self.visit_pat(arena, *value);
                         }
                         PatProp::Shorthand { init, .. } => self.maybe(|flow| flow.expr(*init)),
@@ -160,8 +163,7 @@ impl Flow<'_> {
         if self.marks & mark(atom) == 0 {
             return 0;
         }
-        let vars = self.vars.iter().enumerate();
-        vars.fold(0, |bits, (index, &var)| {
+        self.vars.iter().enumerate().fold(0, |bits, (index, &var)| {
             bits | u64::from(var == atom) << index
         })
     }
@@ -196,6 +198,7 @@ impl Flow<'_> {
 
     /// Follows a condition and returns what has been written when it is true and when it is not.
     /// In `a && (b = c)`, only a true result shows that `b` has a value.
+    #[optimize(size)]
     fn condition(&mut self, id: ExprId) -> (u64, u64) {
         if self.is_settled() {
             return (self.written, self.written);
@@ -230,17 +233,16 @@ impl Flow<'_> {
                 }
             }
         })
-        .unwrap_or((0, 0))
     }
 
     /// Goes one level down, unless the code is nested too deeply for the stack. Every variable
     /// then gets its initial value, as if there were no analysis.
-    fn deeper<T>(&mut self, follow: impl FnOnce(&mut Self) -> T) -> Option<T> {
+    fn deeper<T: Default>(&mut self, follow: impl FnOnce(&mut Self) -> T) -> T {
         let Ok(_guard) = crate::nesting::guard() else {
             self.early = UNREACHED;
-            return None;
+            return T::default();
         };
-        Some(follow(self))
+        follow(self)
     }
 
     #[optimize(size)]
@@ -292,6 +294,7 @@ impl Flow<'_> {
 
     /// Forgets what the key or the arguments of a link have written if a `?.` in the same chain
     /// can skip them.
+    #[optimize(size)]
     fn after_link(&mut self, mut link: ExprId, before: u64) {
         loop {
             let (inner, optional) = match self.arena.expr(link).kind {
@@ -311,6 +314,7 @@ impl Flow<'_> {
         }
     }
 
+    #[optimize(size)]
     fn assign(&mut self, op: AssignOp, target: ExprId, value: ExprId) {
         let target = unwrap_paren(self.arena, target);
         let name = match self.arena.expr(target).kind {
@@ -331,14 +335,9 @@ impl Flow<'_> {
         }
     }
 
-    fn key(&mut self, key: &PropKey) {
-        if let PropKey::Computed(key) = key {
-            self.expr(*key);
-        }
-    }
-
     /// A function can run at any time after it exists, so it counts as if it read all its names
     /// right here. The parser has collected those, including the names of inner functions.
+    #[optimize(size)]
     fn closure(&mut self, func: FnId) {
         let arena = self.arena;
         let node = &arena.functions[func.0 as usize];
@@ -352,6 +351,7 @@ impl Flow<'_> {
         });
     }
 
+    #[optimize(size)]
     fn bind(&mut self, kind: VarKind, pat: PatId) {
         // A `catch` can do without one.
         if pat.is_none() {
@@ -372,6 +372,7 @@ impl Flow<'_> {
         }
     }
 
+    #[optimize(size)]
     fn declare(&mut self, kind: VarKind, decls: Range) {
         for decl in self.arena.declarators(decls) {
             self.expr(decl.init);
@@ -380,12 +381,6 @@ impl Flow<'_> {
             if kind != VarKind::Var || !decl.init.is_none() {
                 self.bind(kind, decl.pat);
             }
-        }
-    }
-
-    fn stmts(&mut self, body: Range) {
-        for &stmt in self.arena.stmt_items(body) {
-            self.stmt(stmt);
         }
     }
 
@@ -472,6 +467,7 @@ impl Flow<'_> {
         }
     }
 
+    #[optimize(size)]
     fn if_chain(&mut self, mut id: StmtId) {
         let mut end = UNREACHED;
         while let StmtKind::If {
@@ -495,6 +491,7 @@ impl Flow<'_> {
         self.written &= end;
     }
 
+    #[optimize(size)]
     fn repeat(&mut self, test: ExprId, update: ExprId, body: StmtId) {
         let (yes, no) = match test.is_none() {
             true => (self.written, UNREACHED),
@@ -506,6 +503,7 @@ impl Flow<'_> {
         self.written = no & breaks;
     }
 
+    #[optimize(size)]
     fn loop_head(&mut self, head: &ForHead) {
         match head {
             ForHead::Var(kind, decls) => {
@@ -525,6 +523,7 @@ impl Flow<'_> {
 
     /// Follows the body of a loop up to where the next round starts, and returns what has been
     /// written when a `break` ends the loop.
+    #[optimize(size)]
     fn loop_body(&mut self, body: StmtId) -> u64 {
         let start = self.written;
         let breaks = std::mem::replace(&mut self.breaks, UNREACHED);
@@ -538,10 +537,12 @@ impl Flow<'_> {
         std::mem::replace(&mut self.breaks, breaks)
     }
 
+    #[optimize(size)]
     fn switch(&mut self, discriminant: ExprId, cases: Range) {
         self.expr(discriminant);
         let start = self.written;
-        let cases = self.arena.cases(cases);
+        let arena = self.arena;
+        let cases = arena.cases(cases);
         for case in cases {
             self.expr(case.test);
         }
@@ -550,7 +551,7 @@ impl Flow<'_> {
             // The clause above can run into this one, but then it has written even more than the
             // code in front of the `switch`.
             self.written = start;
-            self.stmts(case.consequent);
+            walk_stmts(self, arena, case.consequent);
         }
         if !cases.iter().any(|case| case.test.is_none()) {
             self.written &= start;
@@ -558,6 +559,7 @@ impl Flow<'_> {
         self.written &= std::mem::replace(&mut self.breaks, outer);
     }
 
+    #[optimize(size)]
     fn try_stmt(&mut self, block: StmtId, handler: Option<&CatchClause>, finalizer: StmtId) {
         let start = self.written;
         self.stmt(block);

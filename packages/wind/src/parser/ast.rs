@@ -11,59 +11,13 @@ mod arena;
 pub mod visit;
 pub use arena::{ArenaMark, AstArena, StringPool};
 
-/// Index of an expression node in `AstArena::exprs`.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub struct ExprId(pub u32);
-
-/// Index of a statement node in `AstArena::stmts`.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub struct StmtId(pub u32);
-
-/// Index of a binding pattern node in `AstArena::pats`.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub struct PatId(pub u32);
-
-/// Index of a function node in `AstArena::functions`.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub struct FnId(pub u32);
-
-/// Index of a class node in `AstArena::classes`.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub struct ClassId(pub u32);
-
-/// Index of an object property node in `AstArena::props`.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub struct PropId(pub u32);
-
-/// Index of a module item node in `AstArena::module_items`.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub struct ModuleItemId(pub u32);
-
-/// Index of an interned UTF-16 literal string in `AstArena::strings`.
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct StrId(pub u32);
-
-impl StrId {
-    /// Sentinel for an absent string id.
-    pub const NONE: Self = Self(u32::MAX);
-
-    /// Returns `true` when this id is the absent sentinel.
-    #[inline]
-    pub const fn is_none(self) -> bool {
-        self.0 == u32::MAX
-    }
-}
-
 macro_rules! node_id {
-    ($name:ident) => {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[repr(transparent)]
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+        pub struct $name(pub u32);
+
         impl $name {
             /// Sentinel for an absent node.
             pub const NONE: Self = Self(u32::MAX);
@@ -77,13 +31,14 @@ macro_rules! node_id {
     };
 }
 
-node_id!(ExprId);
-node_id!(StmtId);
-node_id!(PatId);
-node_id!(FnId);
-node_id!(ClassId);
-node_id!(PropId);
-node_id!(ModuleItemId);
+node_id!(ExprId, "Index of an expression node in `AstArena::exprs`.");
+node_id!(StmtId, "Index of a statement node in `AstArena::stmts`.");
+node_id!(PatId, "Index of a binding pattern in `AstArena::pats`.");
+node_id!(FnId, "Index of a function node in `AstArena::functions`.");
+node_id!(ClassId, "Index of a class node in `AstArena::classes`.");
+node_id!(PropId, "Index of an object property in `AstArena::props`.");
+node_id!(ModuleItemId, "Index into `AstArena::module_items`.");
+node_id!(StrId, "Interned UTF-16 string id in `AstArena::strings`.");
 
 /// Contiguous slice within a pooled arena index vector.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -749,18 +704,12 @@ impl Program {
     /// Returns the script statement ids.
     #[inline]
     pub fn statements(&self) -> &[StmtId] {
-        let range = self.body;
-        let start = range.start as usize;
-        let end = start + range.len as usize;
-        &self.arena.stmt_list[start..end]
+        self.arena.stmt_items(self.body)
     }
 
     /// Returns the module item ids.
     #[inline]
     pub fn module_items(&self) -> &[ModuleItemId] {
-        let range = self.module_body;
-        let start = range.start as usize;
-        let end = start + range.len as usize;
-        &self.arena.module_item_list[start..end]
+        self.arena.module_item_ids(self.module_body)
     }
 }

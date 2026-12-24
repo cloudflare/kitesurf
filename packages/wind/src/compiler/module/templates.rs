@@ -13,6 +13,7 @@ use crate::parser::ast::*;
 use crate::value::Value;
 
 impl<'a> Compiler<'a> {
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn emit_template_ast(
         &mut self,
@@ -34,7 +35,17 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let start = self.alloc_temps(count as u16, span)?;
         let items = arena.template_parts(parts);
-        let last_effect = self.last_template_effect(items)?;
+        // The last part that can run page code, so every object before it is converted early.
+        // Joining all parts at once is faster, and right as long as the later ones only read.
+        let mut last_effect = None;
+        for (index, part) in items.iter().enumerate().rev() {
+            if let TemplatePart::Expr(expr) = part
+                && !self.only_reads(*expr)?
+            {
+                last_effect = Some(index);
+                break;
+            }
+        }
         for (index, part) in items.iter().enumerate() {
             let target = start + index as u8;
             match part {
@@ -56,6 +67,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn emit_template(
         &mut self,
@@ -116,23 +128,6 @@ impl<'a> Compiler<'a> {
         );
     }
 
-    /// The last part that can run page code, so every object before it is converted early.
-    /// Joining all parts at once is faster, and right as long as the later ones only read.
-    #[optimize(size)]
-    pub(crate) fn last_template_effect(
-        &mut self,
-        parts: &[TemplatePart],
-    ) -> Result<Option<usize>, JsError> {
-        for (index, part) in parts.iter().enumerate().rev() {
-            if let TemplatePart::Expr(expr) = part
-                && !self.only_reads(*expr)?
-            {
-                return Ok(Some(index));
-            }
-        }
-        Ok(None)
-    }
-
     #[optimize(size)]
     pub(crate) fn is_primitive(&self, expr: ExprId) -> bool {
         matches!(
@@ -150,14 +145,11 @@ impl<'a> Compiler<'a> {
     }
 
     /// Whether `expr` runs no page code and cannot throw before its value is converted.
+    #[inline(never)]
     #[optimize(size)]
     fn only_reads(&mut self, expr: ExprId) -> Result<bool, JsError> {
         let inner = unwrap_paren(self.arena, expr);
-        let unary = match &self.arena.expr(inner).kind {
-            ExprKind::Unary { op, arg } => Some((*op, *arg)),
-            _ => None,
-        };
-        if let Some((op, arg)) = unary {
+        if let ExprKind::Unary { op, arg } = self.arena.expr(inner).kind {
             return match op {
                 UnaryOp::Typeof => self.template_unaffected(arg),
                 UnaryOp::Not => self.only_reads(arg),
@@ -196,6 +188,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn emit_tagged_template(
         &mut self,
@@ -204,35 +197,36 @@ impl<'a> Compiler<'a> {
         parts: Range,
         span: Span,
     ) -> Result<(), JsError> {
-        let quasi_ids: Vec<(Option<StrId>, StrId)> = self
-            .arena
-            .template_parts(parts)
-            .iter()
-            .filter_map(|p| match p {
-                TemplatePart::Quasi(q) => Some((q.cooked, q.raw)),
-                _ => None,
-            })
-            .collect();
-        let exprs: Vec<ExprId> = self
-            .arena
-            .template_parts(parts)
-            .iter()
-            .filter_map(|p| match p {
-                TemplatePart::Expr(e) => Some(*e),
-                _ => None,
-            })
-            .collect();
+        let mut quasi_ids: Vec<(Option<StrId>, StrId)> = Vec::new();
+        let mut exprs: Vec<ExprId> = Vec::new();
+        for part in self.arena.template_parts(parts) {
+            match part {
+                TemplatePart::Quasi(q) => quasi_ids.push((q.cooked, q.raw)),
+                TemplatePart::Expr(e) => exprs.push(*e),
+            }
+        }
         let argc = 1 + exprs.len();
         if !self.temps_fit(2 + argc as u16) {
             return self.emit_large_tagged_template(dst, tag, &quasi_ids, &exprs, span);
         }
         let mark = self.temp_mark();
         let base = self.alloc_temps(2 + argc as u16, span)?;
-        let result = self.emit_tagged_inner(base, dst, tag, &quasi_ids, &exprs, span);
+        let result = (|| {
+            self.emit_tag_callee(tag, base, span)?;
+            self.emit_template_from_cache(base + 2, &quasi_ids, span)?;
+            for (i, expr) in exprs.iter().enumerate() {
+                self.compile_expr_to(*expr, base + 3 + i as u8)?;
+            }
+            let tag_span = self.arena.expr(tag).span;
+            self.emit_abc(Opcode::Call, base, argc as u8, 0, tag_span);
+            self.emit_mov(dst, base, span);
+            Ok(())
+        })();
         self.free_temps(mark);
         result
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn emit_large_tagged_template(
         &mut self,
@@ -274,6 +268,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn emit_template_from_cache(
         &mut self,
@@ -294,10 +289,9 @@ impl<'a> Compiler<'a> {
         }
         self.ctx_mut().consts.push(Value::UNDEFINED);
         for &(cooked, raw) in quasi_ids {
-            let cooked_value = match cooked {
-                Some(id) => self.string_const_value(self.strings.units(id)),
-                None => Value::UNDEFINED,
-            };
+            let cooked_value = cooked.map_or(Value::UNDEFINED, |id| {
+                self.string_const_value(self.strings.units(id))
+            });
             let raw_value = self.string_const_value(self.strings.units(raw));
             self.ctx_mut().consts.push(cooked_value);
             self.ctx_mut().consts.push(raw_value);
@@ -308,6 +302,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn emit_tag_callee(&mut self, tag: ExprId, base: u8, span: Span) -> Result<(), JsError> {
         let node = self.arena.expr(tag);
@@ -324,54 +319,10 @@ impl<'a> Compiler<'a> {
                 return self.emit_super_callee(base, property, span);
             }
             self.compile_expr_to(object, base + 1)?;
-            match property {
-                MemberProp::Ident(atom) => {
-                    if let Some(slot) = self.reusable_ic_slot(atom) {
-                        self.emit_abc(Opcode::GetPropIc, base, base + 1, slot, node.span);
-                    } else {
-                        let inner = self.temp_mark();
-                        let key = self.alloc_temp(node.span)?;
-                        self.emit_atom_key_const(atom, key, node.span)?;
-                        self.emit_abc(Opcode::GetElem, base, base + 1, key, node.span);
-                        self.free_temps(inner);
-                    }
-                }
-                MemberProp::Expr(key_expr) => {
-                    let inner = self.temp_mark();
-                    let key = self.alloc_temp(node.span)?;
-                    self.compile_expr_to(key_expr, key)?;
-                    self.emit_abc(Opcode::GetElem, base, base + 1, key, node.span);
-                    self.free_temps(inner);
-                }
-                MemberProp::Private(atom) => {
-                    self.emit_private_get(base, base + 1, atom, node.span)?
-                }
-            }
+            self.emit_member_get(base, base + 1, property, true, node.span)?;
         } else {
             self.emit_callee(tag, base, span)?;
         }
-        Ok(())
-    }
-
-    #[optimize(size)]
-    fn emit_tagged_inner(
-        &mut self,
-        base: u8,
-        dst: u8,
-        tag: ExprId,
-        quasi_ids: &[(Option<StrId>, StrId)],
-        exprs: &[ExprId],
-        span: Span,
-    ) -> Result<(), JsError> {
-        let argc = 1 + exprs.len();
-        self.emit_tag_callee(tag, base, span)?;
-        self.emit_template_from_cache(base + 2, quasi_ids, span)?;
-        for (i, expr) in exprs.iter().enumerate() {
-            self.compile_expr_to(*expr, base + 3 + i as u8)?;
-        }
-        let tag_span = self.arena.expr(tag).span;
-        self.emit_abc(Opcode::Call, base, argc as u8, 0, tag_span);
-        self.emit_mov(dst, base, span);
         Ok(())
     }
 }

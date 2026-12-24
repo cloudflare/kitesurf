@@ -22,7 +22,6 @@ use super::{
 use crate::atom::Atom;
 use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, SlabClass};
-use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, get_property};
@@ -167,6 +166,7 @@ fn access_index(vm: &mut Vm, host: Host<'_>, target: &Target, value: Value) -> R
 }
 
 /// Revalidates the view after argument conversions, which may have resized or detached it.
+#[optimize(size)]
 fn revalidate_access(
     vm: &mut Vm,
     host: Host<'_>,
@@ -180,16 +180,6 @@ fn revalidate_access(
         return Err(range_error("Atomics index is out of range"));
     }
     Ok(target)
-}
-
-#[optimize(size)]
-fn mask_for(kind: TypedArrayKind) -> u64 {
-    let size = kind.elem_size();
-    if size == 8 {
-        u64::MAX
-    } else {
-        (1u64 << (size * 8)) - 1
-    }
 }
 
 #[optimize(size)]
@@ -233,6 +223,7 @@ fn write_raw(vm: &mut Vm, host: Host<'_>, target: &Target, index: usize, raw: u6
     Ok(())
 }
 
+#[optimize(size)]
 fn element_value(vm: &mut Vm, kind: TypedArrayKind, raw: u64) -> R<Value> {
     view::element_to_value(vm, kind, element_from_bits(kind, raw))
 }
@@ -271,125 +262,89 @@ fn bigint_bits(vm: &Vm, value: Value) -> R<u64> {
 }
 
 #[optimize(size)]
+fn to_integer(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
+    let number = to_num(vm, host, value)?;
+    Ok(number_ops::to_integer_or_infinity(number))
+}
+
+#[optimize(size)]
 fn value_bits(vm: &mut Vm, host: Host<'_>, kind: TypedArrayKind, value: Value) -> R<u64> {
     if kind.is_bigint() {
         let converted = to_bigint_primitive(vm, host, value)?;
         return bigint_bits(vm, converted);
     }
-    let number = to_num(vm, host, value)?;
-    let integer = number_ops::to_integer_or_infinity(number);
-    number_bits(kind, integer)
+    number_bits(kind, to_integer(vm, host, value)?)
 }
 
-#[derive(Clone, Copy)]
-enum ModifyOp {
-    Add,
-    Sub,
-    And,
-    Or,
-    Xor,
-    Exchange,
-}
-
+/// Data method named by `magic`: 0..=5 modify ops, 6 load, 7 store, 8 compareExchange.
 #[optimize(size)]
-fn apply_op(op: ModifyOp, old: u64, operand: u64, mask: u64) -> u64 {
-    let result = match op {
-        ModifyOp::Add => old.wrapping_add(operand),
-        ModifyOp::Sub => old.wrapping_sub(operand),
-        ModifyOp::And => old & operand,
-        ModifyOp::Or => old | operand,
-        ModifyOp::Xor => old ^ operand,
-        ModifyOp::Exchange => operand,
-    };
-    result & mask
-}
-
-#[optimize(size)]
-fn atomics_load(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
+fn atomics_access(
+    vm: &mut Vm,
+    host: Host<'_>,
+    _this: Value,
+    args: &[Value],
+    magic: u16,
+) -> R<Value> {
     let typed = arg(args, 0);
-    let target = validate_target(vm, host, typed, false, false)?;
+    let target = validate_target(vm, host, typed, false, magic != 6)?;
     let index = access_index(vm, host, &target, arg(args, 1))?;
-    let target = revalidate_access(vm, host, typed, false, false, index)?;
-    let raw = read_raw(vm, host, &target, index)?;
-    element_value(vm, target.kind, raw)
-}
-
-#[optimize(size)]
-fn atomics_store(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
-    let typed = arg(args, 0);
-    let target = validate_target(vm, host, typed, false, true)?;
-    let index = access_index(vm, host, &target, arg(args, 1))?;
-    let value = arg(args, 2);
-    if target.kind.is_bigint() {
-        let converted = to_bigint_primitive(vm, host, value)?;
-        let raw = bigint_bits(vm, converted)?;
-        let target = revalidate_access(vm, host, typed, false, true, index)?;
-        write_raw(vm, host, &target, index, raw)?;
-        return Ok(converted);
-    }
-    let number = to_num(vm, host, value)?;
-    let integer = number_ops::to_integer_or_infinity(number);
-    let target = revalidate_access(vm, host, typed, false, true, index)?;
-    write_raw(vm, host, &target, index, number_bits(target.kind, integer)?)?;
-    Ok(Value::from_number(integer))
-}
-
-#[optimize(size)]
-fn atomic_modify(vm: &mut Vm, host: Host<'_>, args: &[Value], op: ModifyOp) -> R<Value> {
-    let typed = arg(args, 0);
-    let target = validate_target(vm, host, typed, false, true)?;
-    let index = access_index(vm, host, &target, arg(args, 1))?;
-    let mask = mask_for(target.kind);
-    let operand = value_bits(vm, host, target.kind, arg(args, 2))?;
-    let target = revalidate_access(vm, host, typed, false, true, index)?;
-    let old = read_raw(vm, host, &target, index)?;
-    write_raw(vm, host, &target, index, apply_op(op, old, operand, mask))?;
-    element_value(vm, target.kind, old)
-}
-
-macro_rules! atomics_modify {
-    ($($native:ident => $op:ident),* $(,)?) => {
-        $(
-            fn $native(
-                vm: &mut Vm,
-                host: &mut dyn HostHooks<Vm>,
-                _this: Value,
-                args: &[Value],
-            ) -> R<Value> {
-                atomic_modify(vm, host, args, ModifyOp::$op)
+    match magic {
+        6 => {
+            let target = revalidate_access(vm, host, typed, false, false, index)?;
+            let raw = read_raw(vm, host, &target, index)?;
+            element_value(vm, target.kind, raw)
+        }
+        7 => {
+            let value = arg(args, 2);
+            if target.kind.is_bigint() {
+                let converted = to_bigint_primitive(vm, host, value)?;
+                let raw = bigint_bits(vm, converted)?;
+                let target = revalidate_access(vm, host, typed, false, true, index)?;
+                write_raw(vm, host, &target, index, raw)?;
+                return Ok(converted);
             }
-        )*
-    };
-}
-
-atomics_modify! {
-    atomics_add => Add,
-    atomics_sub => Sub,
-    atomics_and => And,
-    atomics_or => Or,
-    atomics_xor => Xor,
-    atomics_exchange => Exchange,
-}
-
-#[optimize(size)]
-fn atomics_compare_exchange(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
-    let typed = arg(args, 0);
-    let target = validate_target(vm, host, typed, false, true)?;
-    let index = access_index(vm, host, &target, arg(args, 1))?;
-    let expected = value_bits(vm, host, target.kind, arg(args, 2))?;
-    let replacement = value_bits(vm, host, target.kind, arg(args, 3))?;
-    let target = revalidate_access(vm, host, typed, false, true, index)?;
-    let old = read_raw(vm, host, &target, index)?;
-    if old == expected {
-        write_raw(vm, host, &target, index, replacement)?;
+            let integer = to_integer(vm, host, value)?;
+            let target = revalidate_access(vm, host, typed, false, true, index)?;
+            write_raw(vm, host, &target, index, number_bits(target.kind, integer)?)?;
+            Ok(Value::from_number(integer))
+        }
+        8 => {
+            let expected = value_bits(vm, host, target.kind, arg(args, 2))?;
+            let replacement = value_bits(vm, host, target.kind, arg(args, 3))?;
+            let target = revalidate_access(vm, host, typed, false, true, index)?;
+            let old = read_raw(vm, host, &target, index)?;
+            if old == expected {
+                write_raw(vm, host, &target, index, replacement)?;
+            }
+            element_value(vm, target.kind, old)
+        }
+        _ => {
+            let size = target.kind.elem_size();
+            let mask = if size == 8 {
+                u64::MAX
+            } else {
+                (1u64 << (size * 8)) - 1
+            };
+            let operand = value_bits(vm, host, target.kind, arg(args, 2))?;
+            let target = revalidate_access(vm, host, typed, false, true, index)?;
+            let old = read_raw(vm, host, &target, index)?;
+            let result = match magic {
+                1 => old.wrapping_sub(operand),
+                2 => old & operand,
+                3 => old | operand,
+                4 => old ^ operand,
+                5 => operand,
+                _ => old.wrapping_add(operand),
+            };
+            write_raw(vm, host, &target, index, result & mask)?;
+            element_value(vm, target.kind, old)
+        }
     }
-    element_value(vm, target.kind, old)
 }
 
 #[optimize(size)]
 fn atomics_is_lock_free(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
-    let number = to_num(vm, host, arg(args, 0))?;
-    let size = number_ops::to_integer_or_infinity(number);
+    let size = to_integer(vm, host, arg(args, 0))?;
     let locked = matches!(size, 1.0 | 2.0 | 4.0 | 8.0);
     Ok(if locked { TRUE } else { FALSE })
 }
@@ -447,13 +402,45 @@ fn call_wait_helper(vm: &mut Vm, host: Host<'_>, method: &str, args: &[Value]) -
     })
 }
 
+/// Wait family selected by `magic`: 0 wait, 1 waitAsync, 2 notify.
 #[optimize(size)]
-fn atomics_wait(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
+fn atomics_wait(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value], magic: u16) -> R<Value> {
+    if magic == 2 {
+        let typed = arg(args, 0);
+        let target = validate_target(vm, host, typed, true, false)?;
+        let index = access_index(vm, host, &target, arg(args, 1))?;
+        let count_arg = arg(args, 2);
+        let count = if count_arg.is_undefined() {
+            f64::INFINITY
+        } else {
+            to_integer(vm, host, count_arg)?.max(0.0)
+        };
+        if !target.shared {
+            return Ok(Value::from_i32(0));
+        }
+        let target = revalidate_access(vm, host, typed, true, false, index)?;
+        let buffer = Value::from_object(target.buffer);
+        let index = Value::from_number(index as f64);
+        let count = Value::from_number(count);
+        return call_wait_helper(vm, host, "notify", &[buffer, index, count]);
+    }
     let wait = prepare_wait(vm, host, args)?;
     let outcome = if wait.equal { "timed-out" } else { "not-equal" };
-    vm.can_block
-        .then(|| sval(vm, outcome))
-        .ok_or_else(|| type_error("Atomics.wait cannot be called in this context"))
+    if magic == 0 {
+        if !vm.can_block {
+            return Err(type_error("Atomics.wait cannot be called in this context"));
+        }
+        return Ok(sval(vm, outcome));
+    }
+    if !wait.equal || wait.timeout == 0.0 {
+        let value = sval(vm, outcome);
+        return wait_async_result(vm, host, false, value);
+    }
+    let buffer = Value::from_object(wait.target.buffer);
+    let index = Value::from_number(wait.index as f64);
+    let timeout = Value::from_number(wait.timeout);
+    let promise = call_wait_helper(vm, host, "create", &[buffer, index, timeout])?;
+    wait_async_result(vm, host, true, promise)
 }
 
 #[optimize(size)]
@@ -482,50 +469,12 @@ fn wait_async_result(vm: &mut Vm, host: Host<'_>, is_async: bool, value: Value) 
 }
 
 #[optimize(size)]
-fn atomics_wait_async(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
-    let wait = prepare_wait(vm, host, args)?;
-    if !wait.equal || wait.timeout == 0.0 {
-        let outcome = if wait.equal { "timed-out" } else { "not-equal" };
-        let value = sval(vm, outcome);
-        return wait_async_result(vm, host, false, value);
-    }
-    let buffer = Value::from_object(wait.target.buffer);
-    let index = Value::from_number(wait.index as f64);
-    let timeout = Value::from_number(wait.timeout);
-    let promise = call_wait_helper(vm, host, "create", &[buffer, index, timeout])?;
-    wait_async_result(vm, host, true, promise)
-}
-
-#[optimize(size)]
-fn atomics_notify(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
-    let typed = arg(args, 0);
-    let target = validate_target(vm, host, typed, true, false)?;
-    let index = access_index(vm, host, &target, arg(args, 1))?;
-    let count_arg = arg(args, 2);
-    let count = if count_arg.is_undefined() {
-        f64::INFINITY
-    } else {
-        let number = to_num(vm, host, count_arg)?;
-        number_ops::to_integer_or_infinity(number).max(0.0)
-    };
-    if !target.shared {
-        return Ok(Value::from_i32(0));
-    }
-    let target = revalidate_access(vm, host, typed, true, false, index)?;
-    let buffer = Value::from_object(target.buffer);
-    let index = Value::from_number(index as f64);
-    let count = Value::from_number(count);
-    call_wait_helper(vm, host, "notify", &[buffer, index, count])
-}
-
-#[optimize(size)]
 fn atomics_pause(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let count = arg(args, 0);
     if count.is_undefined() {
         return Ok(Value::UNDEFINED);
     }
-    let number = to_num(vm, host, count)?;
-    let value = number_ops::to_integer_or_infinity(number);
+    let value = to_integer(vm, host, count)?;
     if !(0.0..=MAX_SAFE_INTEGER).contains(&value) {
         return Err(range_error("Atomics.pause count is out of range"));
     }
@@ -534,20 +483,20 @@ fn atomics_pause(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R
 
 #[rustfmt::skip]
 const ATOMICS_METHODS: [MethodSpec; 14] = [
-    MethodSpec::named("add", atomics_add, 3),
-    MethodSpec::named("and", atomics_and, 3),
-    MethodSpec::named("compareExchange", atomics_compare_exchange, 4),
-    MethodSpec::named("exchange", atomics_exchange, 3),
+    MethodSpec::magic_named("add", atomics_access, 0, 3),
+    MethodSpec::magic_named("and", atomics_access, 2, 3),
+    MethodSpec::magic_named("compareExchange", atomics_access, 8, 4),
+    MethodSpec::magic_named("exchange", atomics_access, 5, 3),
     MethodSpec::named("isLockFree", atomics_is_lock_free, 1),
-    MethodSpec::named("load", atomics_load, 2),
-    MethodSpec::named("notify", atomics_notify, 3),
-    MethodSpec::named("or", atomics_or, 3),
+    MethodSpec::magic_named("load", atomics_access, 6, 2),
+    MethodSpec::magic_named("notify", atomics_wait, 2, 3),
+    MethodSpec::magic_named("or", atomics_access, 3, 3),
     MethodSpec::named("pause", atomics_pause, 0),
-    MethodSpec::named("store", atomics_store, 3),
-    MethodSpec::named("sub", atomics_sub, 3),
-    MethodSpec::named("wait", atomics_wait, 4),
-    MethodSpec::named("waitAsync", atomics_wait_async, 4),
-    MethodSpec::named("xor", atomics_xor, 3),
+    MethodSpec::magic_named("store", atomics_access, 7, 3),
+    MethodSpec::magic_named("sub", atomics_access, 1, 3),
+    MethodSpec::magic_named("wait", atomics_wait, 0, 4),
+    MethodSpec::magic_named("waitAsync", atomics_wait, 1, 4),
+    MethodSpec::magic_named("xor", atomics_access, 4, 3),
 ];
 
 /// Installs the global `Atomics` object and its static methods.

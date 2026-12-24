@@ -44,6 +44,8 @@ impl Compiler<'_> {
         inner != callee && matches!(self.arena.expr(inner).kind, ExprKind::Member { .. })
     }
 
+    #[inline(never)]
+    #[optimize(size)]
     pub(crate) fn emit_optional_chain(&mut self, expr: ExprId, dst: u8) -> Result<(), JsError> {
         let span = self.arena.expr(expr).span;
         let fail = self.new_label();
@@ -64,6 +66,7 @@ impl Compiler<'_> {
     /// Emits one link of a chain. A nullish `?.` base jumps to `fail`. `pair` is the start of the
     /// caller's function and receiver registers. A call here reuses them if no register follows,
     /// because the caller fills them only afterwards.
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn emit_chain_node(
         &mut self,
@@ -107,8 +110,31 @@ impl Compiler<'_> {
                     Some(base) if u16::from(base) + 2 == next => base,
                     _ => self.alloc_temps(2, span)?,
                 };
-                self.emit_chain_call(callee, arg_ids, optional, base, fail, span)?;
-                self.emit_mov(dst, base, span);
+                self.emit_chain_callee(callee, base, fail, span)?;
+                if optional {
+                    self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, base, fail, span);
+                }
+                let has_spread = arg_ids
+                    .iter()
+                    .any(|&id| matches!(self.arena.expr(id).kind, ExprKind::Spread { .. }));
+                let argc = u8::try_from(arg_ids.len())
+                    .ok()
+                    .filter(|&argc| !has_spread && self.temps_fit(u16::from(argc)));
+                let arg_mark = self.temp_mark();
+                let first = self.alloc_temps(argc.map_or(1, u16::from), span)?;
+                debug_assert_eq!(first, base + 2);
+                match argc {
+                    Some(argc) => {
+                        self.emit_call_tail(dst, base, u16::from(argc), arg_ids, None, span)?
+                    }
+                    None => {
+                        self.emit_argument_array(base + 2, arg_ids, span)?;
+                        let payload = u32::from(base + 2) | (1u32 << 8) | (1u32 << 16);
+                        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+                        self.emit_mov(dst, base, span);
+                    }
+                }
+                self.free_temps(arg_mark);
                 self.free_temps(mark);
                 Ok(())
             }
@@ -116,44 +142,8 @@ impl Compiler<'_> {
         }
     }
 
-    /// Calls with the function and receiver in `base` and `base + 1`, the last live temporaries.
-    /// The result replaces the function.
-    #[optimize(size)]
-    fn emit_chain_call(
-        &mut self,
-        callee: ExprId,
-        arg_ids: &[ExprId],
-        optional: bool,
-        base: u8,
-        fail: usize,
-        span: Span,
-    ) -> Result<(), JsError> {
-        self.emit_chain_callee(callee, base, fail, span)?;
-        if optional {
-            self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, base, fail, span);
-        }
-        let has_spread = arg_ids
-            .iter()
-            .any(|&id| matches!(self.arena.expr(id).kind, ExprKind::Spread { .. }));
-        let argc = u8::try_from(arg_ids.len())
-            .ok()
-            .filter(|&argc| !has_spread && self.temps_fit(u16::from(argc)));
-        let mark = self.temp_mark();
-        let first = self.alloc_temps(argc.map_or(1, u16::from), span)?;
-        debug_assert_eq!(first, base + 2);
-        if let Some(argc) = argc {
-            self.emit_call_args(first, arg_ids, false, span)?;
-            self.emit_abc(Opcode::Call, base, argc, 0, span);
-        } else {
-            self.emit_argument_array(first, arg_ids, span)?;
-            let payload = u32::from(first) | (1u32 << 8) | (1u32 << 16);
-            self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
-        }
-        self.free_temps(mark);
-        Ok(())
-    }
-
     /// Puts the function into `base` and its receiver into `base + 1`.
+    #[inline(never)]
     #[optimize(size)]
     fn emit_chain_callee(
         &mut self,
@@ -191,6 +181,8 @@ impl Compiler<'_> {
 
     /// `(a?.b)(x)`: the parentheses end the chain, so a nullish `a` makes the function undefined
     /// instead of skipping the call, while `b` still receives `a` as `this`.
+    #[inline(never)]
+    #[optimize(size)]
     pub(crate) fn emit_parenthesized_callee(
         &mut self,
         callee: ExprId,
@@ -212,11 +204,7 @@ impl Compiler<'_> {
         property: MemberProp,
         span: Span,
     ) -> Result<(), JsError> {
-        match property {
-            MemberProp::Ident(atom) => self.emit_atom_get(dst, obj, atom, false, span),
-            MemberProp::Private(atom) => self.emit_private_get(dst, obj, atom, span),
-            MemberProp::Expr(key_expr) => self.emit_computed_get(dst, obj, key_expr, span),
-        }
+        self.emit_member_get(dst, obj, property, false, span)
     }
 }
 

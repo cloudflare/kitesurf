@@ -238,122 +238,40 @@ const METHODS_PATHS: [&[&str]; 9] = [
     &[SHARED_VALUES, "8"],
 ];
 
+const fn property_output(
+    key: &'static str,
+    name: &'static str,
+    proposals_only: bool,
+) -> PreludeOutput {
+    PreludeOutput::Property {
+        key,
+        name,
+        hidden: false,
+        proposals_only,
+    }
+}
+
 #[rustfmt::skip]
 const METHODS_OUTPUTS: [PreludeOutput; 19] = [
-    PreludeOutput::Property {
-        key: "map",
-        name: "__ks_iter_impl_map",
-        hidden: false,
-        proposals_only: false,
-    },
-    PreludeOutput::Property {
-        key: "filter",
-        name: "__ks_iter_impl_filter",
-        hidden: false,
-        proposals_only: false,
-    },
-    PreludeOutput::Property {
-        key: "take",
-        name: "__ks_iter_impl_take",
-        hidden: false,
-        proposals_only: false,
-    },
-    PreludeOutput::Property {
-        key: "drop",
-        name: "__ks_iter_impl_drop",
-        hidden: false,
-        proposals_only: false,
-    },
-    PreludeOutput::Property {
-        key: "flatMap",
-        name: "__ks_iter_impl_flatMap",
-        hidden: false,
-        proposals_only: false,
-    },
-    PreludeOutput::Property {
-        key: "reduce",
-        name: "__ks_iter_impl_reduce",
-        hidden: false,
-        proposals_only: false,
-    },
-    PreludeOutput::Property {
-        key: "toArray",
-        name: "__ks_iter_impl_toArray",
-        hidden: false,
-        proposals_only: false,
-    },
-    PreludeOutput::Property {
-        key: "forEach",
-        name: "__ks_iter_impl_forEach",
-        hidden: false,
-        proposals_only: false,
-    },
-    PreludeOutput::Property {
-        key: "some",
-        name: "__ks_iter_impl_some",
-        hidden: false,
-        proposals_only: false,
-    },
-    PreludeOutput::Property {
-        key: "every",
-        name: "__ks_iter_impl_every",
-        hidden: false,
-        proposals_only: false,
-    },
-    PreludeOutput::Property {
-        key: "find",
-        name: "__ks_iter_impl_find",
-        hidden: false,
-        proposals_only: false,
-    },
-    PreludeOutput::Property {
-        key: "includes",
-        name: "__ks_iter_impl_includes",
-        hidden: false,
-        proposals_only: false,
-    },
-    PreludeOutput::Property {
-        key: "join",
-        name: "__ks_iter_impl_join",
-        hidden: false,
-        proposals_only: false,
-    },
-    PreludeOutput::Property {
-        key: "chunks",
-        name: "__ks_iter_impl_chunks",
-        hidden: false,
-        proposals_only: true,
-    },
-    PreludeOutput::Property {
-        key: "windows",
-        name: "__ks_iter_impl_windows",
-        hidden: false,
-        proposals_only: true,
-    },
-    PreludeOutput::Property {
-        key: "from",
-        name: "__ks_iter_impl_from",
-        hidden: false,
-        proposals_only: false,
-    },
-    PreludeOutput::Property {
-        key: "concat",
-        name: "__ks_iter_impl_concat",
-        hidden: false,
-        proposals_only: false,
-    },
-    PreludeOutput::Property {
-        key: "zip",
-        name: "__ks_iter_impl_zip",
-        hidden: false,
-        proposals_only: false,
-    },
-    PreludeOutput::Property {
-        key: "zipKeyed",
-        name: "__ks_iter_impl_zipKeyed",
-        hidden: false,
-        proposals_only: false,
-    },
+    property_output("map", "__ks_iter_impl_map", false),
+    property_output("filter", "__ks_iter_impl_filter", false),
+    property_output("take", "__ks_iter_impl_take", false),
+    property_output("drop", "__ks_iter_impl_drop", false),
+    property_output("flatMap", "__ks_iter_impl_flatMap", false),
+    property_output("reduce", "__ks_iter_impl_reduce", false),
+    property_output("toArray", "__ks_iter_impl_toArray", false),
+    property_output("forEach", "__ks_iter_impl_forEach", false),
+    property_output("some", "__ks_iter_impl_some", false),
+    property_output("every", "__ks_iter_impl_every", false),
+    property_output("find", "__ks_iter_impl_find", false),
+    property_output("includes", "__ks_iter_impl_includes", false),
+    property_output("join", "__ks_iter_impl_join", false),
+    property_output("chunks", "__ks_iter_impl_chunks", true),
+    property_output("windows", "__ks_iter_impl_windows", true),
+    property_output("from", "__ks_iter_impl_from", false),
+    property_output("concat", "__ks_iter_impl_concat", false),
+    property_output("zip", "__ks_iter_impl_zip", false),
+    property_output("zipKeyed", "__ks_iter_impl_zipKeyed", false),
 ];
 
 #[rustfmt::skip]
@@ -372,6 +290,7 @@ const ITERATOR_METHODS_SPEC: PreludeSpec = PreludeSpec {
 
 /// Compiles the bodies of all `Iterator` methods and stores them where `call_impl` looks.
 #[rustfmt::skip]
+#[optimize(size)]
 pub(super) fn compile_methods(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
     ITERATOR_METHODS_SPEC.ensure(vm, host)?;
     Ok(())
@@ -459,9 +378,9 @@ fn create_iterator_ctor(
 
 #[rustfmt::skip]
 const GENERATOR_METHODS: [MethodSpec; 3] = [
-    MethodSpec::named("next", gen_next, 1),
-    MethodSpec::named("return", gen_return, 1),
-    MethodSpec::named("throw", gen_throw, 1),
+    MethodSpec::magic_named("next", generator_op_magic, 0, 1),
+    MethodSpec::magic_named("return", generator_op_magic, 1, 1),
+    MethodSpec::magic_named("throw", generator_op_magic, 2, 1),
 ];
 
 #[rustfmt::skip]
@@ -473,9 +392,9 @@ const ASYNC_GENERATOR_METHODS: [MethodSpec; 3] = [
 
 #[rustfmt::skip]
 const ASYNC_FROM_SYNC_METHODS: [MethodSpec; 3] = [
-    MethodSpec::named("next", async_from_sync_next, 1),
-    MethodSpec::named("return", async_from_sync_return, 1),
-    MethodSpec::named("throw", async_from_sync_throw, 1),
+    MethodSpec::magic_named("next", call_impl, TAG_ASYNC_FROM_SYNC_NEXT, 1),
+    MethodSpec::magic_named("return", call_impl, TAG_ASYNC_FROM_SYNC_RETURN, 1),
+    MethodSpec::magic_named("throw", call_impl, TAG_ASYNC_FROM_SYNC_THROW, 1),
 ];
 
 #[rustfmt::skip]

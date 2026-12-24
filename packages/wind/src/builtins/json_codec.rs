@@ -5,7 +5,7 @@
 use smallvec::SmallVec;
 
 use crate::atom::{Atom, AtomTable};
-use crate::error::{ErrorKind, JsError, push_i64};
+use crate::error::{ErrorKind, JsError};
 
 use super::json_errors::{fault, unexpected_token};
 use crate::heap::{ElementsKind, FLAG_CALLABLE, Heap, ObjHeader, ObjectKind, SlabClass};
@@ -911,35 +911,12 @@ pub(crate) fn member_separator(out: &mut String, gap: &str, first: bool, depth: 
     }
     newline_indent(out, gap, depth + 1);
 }
-#[optimize(size)]
-pub(crate) fn write_number_json(out: &mut String, value: Value) -> bool {
-    if value.is_i32() {
-        push_i64(out, i64::from(value.as_i32_unchecked()));
-        return true;
-    }
-    if value.is_f64() {
-        push_f64(out, value.as_f64_unchecked());
-        return true;
-    }
-    false
-}
 pub(crate) fn is_callable(header: &ObjHeader) -> bool {
     header.flags & FLAG_CALLABLE != 0
         || matches!(
             header.kind,
             ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn
         )
-}
-#[optimize(size)]
-fn push_f64(out: &mut String, value: f64) {
-    if !value.is_finite() {
-        out.push_str("null");
-    } else if value == 0.0 {
-        out.push('0');
-    } else {
-        let mut buffer = ryu_js::Buffer::new();
-        out.push_str(buffer.format_finite(value));
-    }
 }
 
 #[cfg(test)]

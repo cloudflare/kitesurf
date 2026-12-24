@@ -34,6 +34,7 @@ pub(crate) use refscan::{
 /// Bound name with its source span.
 pub(crate) type NameList = SmallVec<[(Atom, Span); 8]>;
 
+#[optimize(size)]
 fn internal_error(message: &'static str) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
 }
@@ -94,8 +95,7 @@ pub(crate) struct Binding {
 pub(crate) struct ScopeFrame {
     pub bindings: SmallVec<[Binding; 8]>,
     atoms: SmallVec<[Atom; 8]>,
-    index: Option<FxHashMap<Atom, u32>>,
-    ids: Option<FxHashMap<u32, u32>>,
+    index: Option<(FxHashMap<Atom, u32>, FxHashMap<u32, u32>)>,
     pub start_reg: u8,
     pub wide_start: u16,
     /// True when this frame is a catch clause with a simple identifier parameter.
@@ -117,6 +117,7 @@ pub(crate) struct ScopeSnapshot {
 }
 
 impl ScopeFrame {
+    #[optimize(size)]
     pub(crate) fn snapshot(&self, names: &[Atom]) -> ScopeSnapshot {
         ScopeSnapshot {
             bindings: names.iter().filter_map(|&name| self.find(name)).collect(),
@@ -127,6 +128,7 @@ impl ScopeFrame {
         }
     }
 
+    #[optimize(size)]
     pub(crate) fn from_snapshot(snapshot: ScopeSnapshot) -> Self {
         let mut frame = ScopeFrame::new(snapshot.start_reg, snapshot.wide_start);
         frame.simple_catch = snapshot.simple_catch;
@@ -142,7 +144,6 @@ impl ScopeFrame {
             bindings: SmallVec::new(),
             atoms: SmallVec::new(),
             index: None,
-            ids: None,
             start_reg,
             wide_start,
             simple_catch: false,
@@ -155,11 +156,9 @@ impl ScopeFrame {
         let slot = self.bindings.len() as u32;
         self.atoms.push(binding.atom);
         self.bindings.push(binding);
-        if let Some(index) = &mut self.index {
+        if let Some((index, ids)) = &mut self.index {
             index.entry(binding.atom).or_insert(slot);
-            if let Some(ids) = &mut self.ids {
-                ids.entry(binding.id).or_insert(slot);
-            }
+            ids.entry(binding.id).or_insert(slot);
         } else if self.bindings.len() > SCOPE_INDEX_THRESHOLD {
             self.build_index();
         }
@@ -167,6 +166,7 @@ impl ScopeFrame {
 
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     fn build_index(&mut self) {
         let mut index = FxHashMap::default();
         let mut ids = FxHashMap::default();
@@ -176,40 +176,38 @@ impl ScopeFrame {
             index.entry(entry.atom).or_insert(i as u32);
             ids.entry(entry.id).or_insert(i as u32);
         }
-        self.index = Some(index);
-        self.ids = Some(ids);
+        self.index = Some((index, ids));
     }
 
+    #[optimize(size)]
     pub(crate) fn mark_captured(&mut self, id: u32) -> bool {
-        let slot = if let Some(ids) = &self.ids {
+        let slot = if let Some((_, ids)) = &self.index {
             ids.get(&id).copied()
         } else {
             self.find_id_slow(id)
         };
-        let Some(slot) = slot else { return false };
-        let Some(binding) = self.bindings.get_mut(slot as usize) else {
+        let Some(binding) = slot.and_then(|slot| self.bindings.get_mut(slot as usize)) else {
             return false;
         };
         binding.captured = true;
         true
     }
 
+    #[optimize(size)]
     fn find_id_slow(&self, id: u32) -> Option<u32> {
-        let mut slot = None;
-        for (pos, binding) in self.bindings.iter().enumerate() {
-            #[cfg(test)]
-            small_collections::bump_capture_binding_probes();
-            if binding.id == id {
-                slot = Some(pos as u32);
-                break;
-            }
-        }
-        slot
+        self.bindings
+            .iter()
+            .position(|binding| {
+                #[cfg(test)]
+                small_collections::bump_capture_binding_probes();
+                binding.id == id
+            })
+            .map(|pos| pos as u32)
     }
 
     #[inline(always)]
     pub(crate) fn find(&self, atom: Atom) -> Option<Binding> {
-        if let Some(index) = &self.index {
+        if let Some((index, _)) = &self.index {
             return index
                 .get(&atom)
                 .and_then(|&slot| self.bindings.get(slot as usize))
@@ -273,6 +271,7 @@ pub(crate) fn pattern_names(arena: &AstArena, pat: PatId, out: &mut NameList) {
     crate::parser::decl_scope::collect_pat_names(arena, pat, None, out);
 }
 
+#[optimize(size)]
 fn push_lex(out: &mut LexDecls, atom: Atom, kind: BindingKind, init_pos: u32) {
     out.push(LexDecl {
         atom,
@@ -283,6 +282,7 @@ fn push_lex(out: &mut LexDecls, atom: Atom, kind: BindingKind, init_pos: u32) {
 }
 
 /// Lists the names of a parameter for `analyze_params`.
+#[optimize(size)]
 pub(crate) fn declare_param_names(
     arena: &AstArena,
     pat: PatId,
@@ -319,6 +319,14 @@ fn scan_direct_decls(
             continue;
         }
         let stmt = arena.stmt(stmt_id);
+        let mut emit = |atom, kind, init_pos| {
+            visit(DirectDecl {
+                atom,
+                kind,
+                init_pos,
+                stmt: stmt_id,
+            });
+        };
         match &stmt.kind {
             StmtKind::VarDecl { kind, decls } if *kind != VarKind::Var => {
                 let binding_kind = match kind {
@@ -334,36 +342,19 @@ fn scan_direct_decls(
                     names.clear();
                     pattern_names(arena, decl.pat, &mut names);
                     for &(atom, _) in &names {
-                        visit(DirectDecl {
-                            atom,
-                            kind: binding_kind,
-                            init_pos,
-                            stmt: stmt_id,
-                        });
+                        emit(atom, binding_kind, init_pos);
                     }
                 }
             }
             StmtKind::ClassDecl { class } => {
                 let node = &arena.classes[class.0 as usize];
                 if let Some(atom) = node.name {
-                    let init_pos = node.span.end;
-                    visit(DirectDecl {
-                        atom,
-                        kind: BindingKind::Class,
-                        init_pos,
-                        stmt: stmt_id,
-                    });
+                    emit(atom, BindingKind::Class, node.span.end);
                 }
             }
             StmtKind::FunctionDecl { func } if include_functions => {
-                let node = &arena.functions[func.0 as usize];
-                if let Some(atom) = node.name {
-                    visit(DirectDecl {
-                        atom,
-                        kind: BindingKind::Function,
-                        init_pos: 0,
-                        stmt: stmt_id,
-                    });
+                if let Some(atom) = arena.functions[func.0 as usize].name {
+                    emit(atom, BindingKind::Function, 0);
                 }
             }
             _ => {}
@@ -372,32 +363,13 @@ fn scan_direct_decls(
 }
 
 /// Collects direct block-level lexical declarations.
+#[optimize(size)]
 pub(crate) fn collect_block_lexicals(arena: &AstArena, stmts: &[StmtId]) -> LexDecls {
     let mut out = LexDecls::new();
     scan_direct_decls(arena, stmts, true, |decl| {
         push_lex(&mut out, decl.atom, decl.kind, decl.init_pos);
     });
     out
-}
-
-/// Collects the names of a declaration list into `names`.
-fn decl_names(arena: &AstArena, decls: Range, names: &mut NameList) {
-    names.clear();
-    for decl in arena.declarators(decls) {
-        pattern_names(arena, decl.pat, names);
-    }
-}
-
-/// Collects direct lexical declarations in a statement list for Annex B checks.
-fn collect_lexical_blockers(
-    arena: &AstArena,
-    stmts: &[StmtId],
-    include_functions: bool,
-    out: &mut SmallVec<[(Atom, StmtId); 8]>,
-) {
-    scan_direct_decls(arena, stmts, include_functions, |decl| {
-        out.push((decl.atom, decl.stmt));
-    });
 }
 
 struct AnnexBWalker<'a> {
@@ -425,28 +397,20 @@ impl AstVisitor for AnnexBWalker<'_> {
             StmtKind::VarDecl {
                 kind: VarKind::Var,
                 decls,
-            } => self.push_var_names(*decls),
+            } => self.head_names(VarKind::Var, *decls),
             StmtKind::If { .. } => self.walk_if(stmt_id),
             StmtKind::For { init, body, .. } => {
                 let base = self.ancestors.len();
-                match init {
-                    ForInit::Var(VarKind::Var, decls) => self.push_var_names(*decls),
-                    ForInit::Var(_, decls) => {
-                        push_head_blockers(arena, *decls, &mut self.ancestors)
-                    }
-                    ForInit::Expr(_) | ForInit::None => {}
+                if let ForInit::Var(kind, decls) = init {
+                    self.head_names(*kind, *decls);
                 }
                 self.visit_stmt(arena, *body);
                 self.ancestors.truncate(base);
             }
             StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
                 let base = self.ancestors.len();
-                match left {
-                    ForHead::Var(VarKind::Var, decls) => self.push_var_names(*decls),
-                    ForHead::Var(_, decls) => {
-                        push_head_blockers(arena, *decls, &mut self.ancestors)
-                    }
-                    ForHead::Expr(_) => {}
+                if let ForHead::Var(kind, decls) = left {
+                    self.head_names(*kind, *decls);
                 }
                 self.visit_stmt(arena, *body);
                 self.ancestors.truncate(base);
@@ -481,9 +445,7 @@ impl AstVisitor for AnnexBWalker<'_> {
                     {
                         let mut names = NameList::new();
                         pattern_names(arena, clause.param, &mut names);
-                        for &(atom, _) in &names {
-                            self.ancestors.push(atom);
-                        }
+                        self.ancestors.extend(names.iter().map(|&(atom, _)| atom));
                     }
                     self.visit_stmt(arena, clause.body);
                     self.ancestors.truncate(base);
@@ -496,9 +458,12 @@ impl AstVisitor for AnnexBWalker<'_> {
 }
 
 impl AnnexBWalker<'_> {
+    #[optimize(size)]
     fn walk_list(&mut self, stmts: &[StmtId], root: bool) {
         let mut blockers: SmallVec<[(Atom, StmtId); 8]> = SmallVec::new();
-        collect_lexical_blockers(self.arena, stmts, !root, &mut blockers);
+        scan_direct_decls(self.arena, stmts, !root, |decl| {
+            blockers.push((decl.atom, decl.stmt));
+        });
         let arena = self.arena;
         for &stmt_id in stmts {
             if stmt_id.is_none() {
@@ -516,6 +481,7 @@ impl AnnexBWalker<'_> {
         }
     }
 
+    #[optimize(size)]
     fn function_decl(&mut self, func: FnId, root: bool, blockers: &[(Atom, StmtId)]) {
         let node = &self.arena.functions[func.0 as usize];
         let Some(atom) = node.name else { return };
@@ -527,17 +493,15 @@ impl AnnexBWalker<'_> {
             return;
         }
         // Two functions of one name are allowed, and the last one counts.
-        let is_function =
-            |id: StmtId| matches!(self.arena.stmt(id).kind, StmtKind::FunctionDecl { .. });
-        if blockers
-            .iter()
-            .any(|&(name, id)| name == atom && !is_function(id))
-        {
+        if blockers.iter().any(|&(name, id)| {
+            name == atom && !matches!(self.arena.stmt(id).kind, StmtKind::FunctionDecl { .. })
+        }) {
             return;
         }
         self.out.push((atom, BindingKind::Var));
     }
 
+    #[optimize(size)]
     fn walk_if(&mut self, mut id: StmtId) {
         let arena = self.arena;
         loop {
@@ -553,15 +517,15 @@ impl AnnexBWalker<'_> {
             if alternate.is_none() {
                 return;
             }
-            if matches!(arena.stmt(alternate).kind, StmtKind::If { .. }) {
-                id = alternate;
-            } else {
+            if !matches!(arena.stmt(alternate).kind, StmtKind::If { .. }) {
                 self.walk_if_branch(alternate);
                 return;
             }
+            id = alternate;
         }
     }
 
+    #[optimize(size)]
     fn walk_if_branch(&mut self, stmt_id: StmtId) {
         if stmt_id.is_none() {
             return;
@@ -574,25 +538,24 @@ impl AnnexBWalker<'_> {
         }
     }
 
-    fn push_var_names(&mut self, decls: Range) {
+    #[optimize(size)]
+    fn head_names(&mut self, kind: VarKind, decls: Range) {
         let arena = self.arena;
         let mut names = NameList::new();
-        decl_names(arena, decls, &mut names);
-        for &(atom, _) in &names {
-            self.out.push((atom, BindingKind::Var));
+        for decl in arena.declarators(decls) {
+            pattern_names(arena, decl.pat, &mut names);
+        }
+        if kind == VarKind::Var {
+            self.out
+                .extend(names.iter().map(|&(atom, _)| (atom, BindingKind::Var)));
+        } else {
+            self.ancestors.extend(names.iter().map(|&(atom, _)| atom));
         }
     }
 }
 
-fn push_head_blockers(arena: &AstArena, decls: Range, out: &mut SmallVec<[Atom; 8]>) {
-    let mut names = NameList::new();
-    decl_names(arena, decls, &mut names);
-    for &(atom, _) in &names {
-        out.push(atom);
-    }
-}
-
 /// Collects `var` and function declarations hoisted to a function root.
+#[optimize(size)]
 pub(crate) fn collect_function_vars(
     arena: &AstArena,
     stmts: &[StmtId],
@@ -626,6 +589,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
             .map(|(binding, _)| binding)
     }
 
+    #[optimize(size)]
     pub(crate) fn mark_captured(&mut self, owner: usize, id: u32) {
         let Some(ctx) = self.funcs.get_mut(owner) else {
             return;
@@ -691,20 +655,15 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
 
     /// Resolves an identifier, searching dynamic scopes before lexical bindings.
     pub(crate) fn resolve_name(&mut self, atom: Atom) -> Result<Resolved, JsError> {
-        if !self.has_dynamic_scopes() {
-            return self.resolve_static(atom);
-        }
-        if atom == self.atom_this || atom == self.atom_new_target {
+        if !self.has_dynamic_scopes() || atom == self.atom_this || atom == self.atom_new_target {
             return self.resolve_static(atom);
         }
         let depth = self.dynamic_depth(atom);
         if depth == 0 {
             return self.resolve_static(atom);
         }
-        if self
-            .atoms
-            .resolve(atom)
-            .is_some_and(|text| text.starts_with('\0'))
+        if let Some(text) = self.atoms.resolve(atom)
+            && text.starts_with('\0')
         {
             return self.resolve_static(atom);
         }
@@ -714,49 +673,48 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
     /// Resolves an identifier against current and enclosing lexical scopes only.
     pub(crate) fn resolve_static(&mut self, atom: Atom) -> Result<Resolved, JsError> {
         let cur = self.cur;
-        if let Some((binding, _)) = self.lookup_binding(cur, atom) {
+        let mut owner = Some(cur);
+        while let Some(func_idx) = owner {
+            owner = self.funcs.get(func_idx).and_then(|ctx| ctx.parent);
+            let Some((binding, _)) = self.lookup_binding(func_idx, atom) else {
+                continue;
+            };
             if binding.global {
                 return Ok(Resolved::Global);
             }
-            if binding.owner != cur {
-                return Err(internal_error("local binding from foreign frame"));
-            }
-            if let Some(slot) = binding.wide_slot {
-                return Ok(Resolved::WideLocal {
-                    slot,
-                    kind: binding.kind,
-                    init_pos: binding.init_pos,
-                    needs_tdz: binding.needs_tdz,
+            if func_idx == cur {
+                if binding.owner != cur {
+                    return Err(internal_error("local binding from foreign frame"));
+                }
+                return Ok(match binding.wide_slot {
+                    Some(slot) => Resolved::WideLocal {
+                        slot,
+                        kind: binding.kind,
+                        init_pos: binding.init_pos,
+                        needs_tdz: binding.needs_tdz,
+                    },
+                    None => Resolved::Local {
+                        reg: binding.reg,
+                        kind: binding.kind,
+                        init_pos: binding.init_pos,
+                        needs_tdz: binding.needs_tdz,
+                    },
                 });
             }
-            return Ok(Resolved::Local {
-                reg: binding.reg,
+            let slot = binding.wide_slot.unwrap_or(u16::from(binding.reg));
+            let index = self.ensure_upvalue(cur, binding.owner, binding.id, slot)?;
+            return Ok(Resolved::Upval {
+                index,
                 kind: binding.kind,
                 init_pos: binding.init_pos,
                 needs_tdz: binding.needs_tdz,
             });
         }
-        let mut parent = self.funcs.get(cur).and_then(|ctx| ctx.parent);
-        while let Some(owner) = parent {
-            if let Some((binding, _)) = self.lookup_binding(owner, atom) {
-                if binding.global {
-                    return Ok(Resolved::Global);
-                }
-                let slot = binding.wide_slot.unwrap_or(u16::from(binding.reg));
-                let index = self.ensure_upvalue(cur, binding.owner, binding.id, slot)?;
-                return Ok(Resolved::Upval {
-                    index,
-                    kind: binding.kind,
-                    init_pos: binding.init_pos,
-                    needs_tdz: binding.needs_tdz,
-                });
-            }
-            parent = self.funcs.get(owner).and_then(|ctx| ctx.parent);
-        }
         Ok(Resolved::Global)
     }
 
     /// Marks the current scope frame as a catch clause with a simple parameter.
+    #[optimize(size)]
     pub(crate) fn set_current_catch_simple(&mut self, simple: bool) {
         if let Some(ctx) = self.funcs.get_mut(self.cur)
             && let Some(frame) = ctx.scopes.last_mut()
@@ -765,6 +723,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn block_function(&self, atom: Atom) -> Option<(&FuncCtx, usize, Binding)> {
         let ctx = self.funcs.get(self.cur)?;
         let scope_idx = ctx.scopes.len().checked_sub(1)?;
@@ -772,13 +731,11 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
             return None;
         }
         let candidate = ctx.scopes[scope_idx].find(atom)?;
-        if candidate.kind != BindingKind::Function {
-            return None;
-        }
-        Some((ctx, scope_idx, candidate))
+        (candidate.kind == BindingKind::Function).then_some((ctx, scope_idx, candidate))
     }
 
     /// Resolves an Annex B function declaration's outer var write, if eligible.
+    #[optimize(size)]
     pub(crate) fn annex_b_outer_write(&self, atom: Atom) -> Option<AnnexBWrite> {
         let (ctx, scope_idx, candidate) = self.block_function(atom)?;
         let target = ctx.scopes.get(ctx.func_scope)?.find(atom)?;
@@ -809,12 +766,10 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
     }
 
     /// Returns the block function binding an eval's var declaration can update directly.
+    #[optimize(size)]
     pub(crate) fn eval_annex_b_write(&self, atom: Atom) -> Option<Binding> {
         let (ctx, scope_idx, candidate) = self.block_function(atom)?;
-        for (index, frame) in ctx.scopes.iter().enumerate() {
-            if index == scope_idx {
-                continue;
-            }
+        for frame in &ctx.scopes[..scope_idx] {
             for binding in &frame.bindings {
                 if binding.atom == atom
                     && !(binding.kind == BindingKind::Catch && frame.simple_catch)
@@ -832,6 +787,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
     }
 
     /// Emits a TDZ check for a wide local when the reference precedes init.
+    #[optimize(size)]
     pub(crate) fn check_wide_local_tdz(
         &mut self,
         slot: u16,

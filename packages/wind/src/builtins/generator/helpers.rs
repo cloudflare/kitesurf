@@ -51,58 +51,26 @@ const HELPER_EXTRAS: [PreludeExtra; 4] = [
     PreludeExtra::Global("__ks_set_function_source"),
 ];
 
+const fn index_output(index: u32, name: &'static str, hidden: bool) -> PreludeOutput {
+    PreludeOutput::Index {
+        index,
+        name,
+        hidden,
+    }
+}
+
 #[rustfmt::skip]
 const HELPERS_OUTPUTS: [PreludeOutput; 10] = [
-    PreludeOutput::Index {
-        index: 0,
-        name: "__ks_iter_impl_async_from_sync_next",
-        hidden: false,
-    },
-    PreludeOutput::Index {
-        index: 1,
-        name: "__ks_iter_impl_async_from_sync_return",
-        hidden: false,
-    },
-    PreludeOutput::Index {
-        index: 2,
-        name: "__ks_iter_impl_async_from_sync_throw",
-        hidden: false,
-    },
-    PreludeOutput::Index {
-        index: 3,
-        name: "__ks_iter_impl_symbol_iterator",
-        hidden: false,
-    },
-    PreludeOutput::Index {
-        index: 4,
-        name: "__ks_iter_impl_symbol_dispose",
-        hidden: false,
-    },
-    PreludeOutput::Index {
-        index: 5,
-        name: "__ks_iter_impl_async_iter_iterator",
-        hidden: false,
-    },
-    PreludeOutput::Index {
-        index: 6,
-        name: "__ks_iter_impl_async_iter_dispose",
-        hidden: false,
-    },
-    PreludeOutput::Index {
-        index: 7,
-        name: "__ks_generator_function_impl",
-        hidden: false,
-    },
-    PreludeOutput::Index {
-        index: 8,
-        name: "__ks_async_generator_function_impl",
-        hidden: false,
-    },
-    PreludeOutput::Index {
-        index: 9,
-        name: BUILD_DYNAMIC,
-        hidden: true,
-    },
+    index_output(0, "__ks_iter_impl_async_from_sync_next", false),
+    index_output(1, "__ks_iter_impl_async_from_sync_return", false),
+    index_output(2, "__ks_iter_impl_async_from_sync_throw", false),
+    index_output(3, "__ks_iter_impl_symbol_iterator", false),
+    index_output(4, "__ks_iter_impl_symbol_dispose", false),
+    index_output(5, "__ks_iter_impl_async_iter_iterator", false),
+    index_output(6, "__ks_iter_impl_async_iter_dispose", false),
+    index_output(7, "__ks_generator_function_impl", false),
+    index_output(8, "__ks_async_generator_function_impl", false),
+    index_output(9, BUILD_DYNAMIC, true),
 ];
 
 #[rustfmt::skip]
@@ -119,14 +87,61 @@ const HELPERS_SPEC: PreludeSpec = PreludeSpec {
     result_hidden: false,
 };
 
+// Order matches the method tables and the helper output indexes.
+const METHOD_IMPL_COUNT: u16 = 19;
+const TAG_ASYNC_FROM_SYNC_NEXT: u16 = 19;
+const TAG_ASYNC_FROM_SYNC_RETURN: u16 = 20;
+const TAG_ASYNC_FROM_SYNC_THROW: u16 = 21;
+const TAG_SYMBOL_ITERATOR: u16 = 22;
+const TAG_SYMBOL_DISPOSE: u16 = 23;
+const TAG_ASYNC_ITER_ITERATOR: u16 = 24;
+const TAG_ASYNC_ITER_DISPOSE: u16 = 25;
+const TAG_GENERATOR_FUNCTION_CTOR: u16 = 26;
+const TAG_ASYNC_GENERATOR_FUNCTION_CTOR: u16 = 27;
+
+#[rustfmt::skip]
+const IMPL_NAMES: [&str; 28] = [
+    "__ks_iter_impl_map",
+    "__ks_iter_impl_filter",
+    "__ks_iter_impl_take",
+    "__ks_iter_impl_drop",
+    "__ks_iter_impl_flatMap",
+    "__ks_iter_impl_reduce",
+    "__ks_iter_impl_toArray",
+    "__ks_iter_impl_forEach",
+    "__ks_iter_impl_some",
+    "__ks_iter_impl_every",
+    "__ks_iter_impl_find",
+    "__ks_iter_impl_includes",
+    "__ks_iter_impl_join",
+    "__ks_iter_impl_chunks",
+    "__ks_iter_impl_windows",
+    "__ks_iter_impl_from",
+    "__ks_iter_impl_concat",
+    "__ks_iter_impl_zip",
+    "__ks_iter_impl_zipKeyed",
+    "__ks_iter_impl_async_from_sync_next",
+    "__ks_iter_impl_async_from_sync_return",
+    "__ks_iter_impl_async_from_sync_throw",
+    "__ks_iter_impl_symbol_iterator",
+    "__ks_iter_impl_symbol_dispose",
+    "__ks_iter_impl_async_iter_iterator",
+    "__ks_iter_impl_async_iter_dispose",
+    "__ks_generator_function_impl",
+    "__ks_async_generator_function_impl",
+];
+
 #[optimize(size)]
 fn call_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    hidden_name: &str,
     this: Value,
     args: &[Value],
+    tag: u16,
 ) -> Result<Value, JsError> {
+    let Some(&hidden_name) = IMPL_NAMES.get(usize::from(tag)) else {
+        return Err(missing("iterator implementation"));
+    };
     with_roots(vm, |vm| {
         vm.root_temp(this);
         for &arg in args {
@@ -134,7 +149,7 @@ fn call_impl(
         }
         let atom = vm.atoms.intern(hidden_name);
         if vm.global_binding(atom).is_none() {
-            if is_helper_impl(hidden_name) {
+            if tag >= METHOD_IMPL_COUNT {
                 compile_helpers(vm, host)?;
             } else {
                 compile_methods(vm, host)?;
@@ -146,30 +161,26 @@ fn call_impl(
     })
 }
 
+#[optimize(size)]
 fn missing(what: &str) -> JsError {
     JsError::new(ErrorKind::InternalError, format!("{what} missing"))
 }
 
+#[optimize(size)]
 fn binding_value(vm: &Vm, atom: Atom) -> Option<Value> {
     vm.global_binding(atom).map(|binding| binding.value)
 }
 
-fn is_helper_impl(name: &str) -> bool {
-    name.starts_with("__ks_iter_impl_async_from_sync_")
-        || name.starts_with("__ks_iter_impl_async_iter_")
-        || name.starts_with("__ks_iter_impl_symbol_")
-        || name == "__ks_generator_function_impl"
-        || name == "__ks_async_generator_function_impl"
-}
-
 /// Collects the intrinsics the helper prelude reads while the realm is built.
 #[rustfmt::skip]
+#[optimize(size)]
 pub(super) fn capture_helpers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
     HELPERS_SPEC.capture(vm, host)
 }
 
 /// Compiles the helper bodies of the iterator prelude on first use.
 #[rustfmt::skip]
+#[optimize(size)]
 fn compile_helpers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
     HELPERS_SPEC.ensure(vm, host).map(|_| ())
 }
@@ -395,99 +406,75 @@ pub(super) mod wiring;
 use wiring::compile_methods;
 pub(super) use wiring::{build_iterator_objects, install_iterator_natives};
 
-macro_rules! impl_wrapper {
-    ($fn_name:ident, $impl_name:literal) => {
-        fn $fn_name(
+macro_rules! magic_direct {
+    ($name:ident, $tag:expr) => {
+        #[optimize(size)]
+        fn $name(
             vm: &mut Vm,
             host: &mut dyn HostHooks<Vm>,
             this: Value,
             args: &[Value],
         ) -> Result<Value, JsError> {
-            call_impl(vm, host, $impl_name, this, args)
-        }
-    };
-    ($fn_name:ident, op $op:expr) => {
-        fn $fn_name(
-            vm: &mut Vm,
-            host: &mut dyn HostHooks<Vm>,
-            this: Value,
-            args: &[Value],
-        ) -> Result<Value, JsError> {
-            generator_method(vm, host, this, args, $op)
+            call_impl(vm, host, this, args, $tag)
         }
     };
 }
 
-impl_wrapper!(map, "__ks_iter_impl_map");
-impl_wrapper!(filter, "__ks_iter_impl_filter");
-impl_wrapper!(take, "__ks_iter_impl_take");
-impl_wrapper!(drop, "__ks_iter_impl_drop");
-impl_wrapper!(flat_map, "__ks_iter_impl_flatMap");
-impl_wrapper!(reduce, "__ks_iter_impl_reduce");
-impl_wrapper!(to_array, "__ks_iter_impl_toArray");
-impl_wrapper!(for_each, "__ks_iter_impl_forEach");
-impl_wrapper!(some, "__ks_iter_impl_some");
-impl_wrapper!(every, "__ks_iter_impl_every");
-impl_wrapper!(find, "__ks_iter_impl_find");
-impl_wrapper!(includes, "__ks_iter_impl_includes");
-impl_wrapper!(join, "__ks_iter_impl_join");
-impl_wrapper!(chunks, "__ks_iter_impl_chunks");
-impl_wrapper!(windows, "__ks_iter_impl_windows");
-impl_wrapper!(from, "__ks_iter_impl_from");
-impl_wrapper!(concat, "__ks_iter_impl_concat");
-impl_wrapper!(zip, "__ks_iter_impl_zip");
-impl_wrapper!(zip_keyed, "__ks_iter_impl_zipKeyed");
-impl_wrapper!(symbol_iterator, "__ks_iter_impl_symbol_iterator");
-impl_wrapper!(symbol_dispose, "__ks_iter_impl_symbol_dispose");
-impl_wrapper!(gen_next, op GenOp::Next);
-impl_wrapper!(gen_return, op GenOp::Return);
-impl_wrapper!(gen_throw, op GenOp::Throw);
-impl_wrapper!(async_from_sync_next, "__ks_iter_impl_async_from_sync_next");
-impl_wrapper!(
-    async_from_sync_return,
-    "__ks_iter_impl_async_from_sync_return"
-);
-impl_wrapper!(
-    async_from_sync_throw,
-    "__ks_iter_impl_async_from_sync_throw"
-);
-impl_wrapper!(async_iter_iterator, "__ks_iter_impl_async_iter_iterator");
-impl_wrapper!(async_iter_dispose, "__ks_iter_impl_async_iter_dispose");
-impl_wrapper!(generator_function_ctor, "__ks_generator_function_impl");
-impl_wrapper!(
+magic_direct!(symbol_iterator, TAG_SYMBOL_ITERATOR);
+magic_direct!(symbol_dispose, TAG_SYMBOL_DISPOSE);
+magic_direct!(async_iter_iterator, TAG_ASYNC_ITER_ITERATOR);
+magic_direct!(async_iter_dispose, TAG_ASYNC_ITER_DISPOSE);
+magic_direct!(generator_function_ctor, TAG_GENERATOR_FUNCTION_CTOR);
+magic_direct!(
     async_generator_function_ctor,
-    "__ks_async_generator_function_impl"
+    TAG_ASYNC_GENERATOR_FUNCTION_CTOR
 );
+
+#[optimize(size)]
+fn generator_op_magic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    tag: u16,
+) -> Result<Value, JsError> {
+    let op = match tag {
+        0 => GenOp::Next,
+        1 => GenOp::Return,
+        _ => GenOp::Throw,
+    };
+    generator_method(vm, host, this, args, op)
+}
 
 #[rustfmt::skip]
 const PROTO_METHODS: [MethodSpec; 13] = [
-    MethodSpec::named("map", map, 1),
-    MethodSpec::named("filter", filter, 1),
-    MethodSpec::named("take", take, 1),
-    MethodSpec::named("drop", drop, 1),
-    MethodSpec::named("flatMap", flat_map, 1),
-    MethodSpec::named("reduce", reduce, 1),
-    MethodSpec::named("toArray", to_array, 0),
-    MethodSpec::named("forEach", for_each, 1),
-    MethodSpec::named("some", some, 1),
-    MethodSpec::named("every", every, 1),
-    MethodSpec::named("find", find, 1),
-    MethodSpec::named("includes", includes, 1),
-    MethodSpec::named("join", join, 1),
+    MethodSpec::magic_named("map", call_impl, 0, 1),
+    MethodSpec::magic_named("filter", call_impl, 1, 1),
+    MethodSpec::magic_named("take", call_impl, 2, 1),
+    MethodSpec::magic_named("drop", call_impl, 3, 1),
+    MethodSpec::magic_named("flatMap", call_impl, 4, 1),
+    MethodSpec::magic_named("reduce", call_impl, 5, 1),
+    MethodSpec::magic_named("toArray", call_impl, 6, 0),
+    MethodSpec::magic_named("forEach", call_impl, 7, 1),
+    MethodSpec::magic_named("some", call_impl, 8, 1),
+    MethodSpec::magic_named("every", call_impl, 9, 1),
+    MethodSpec::magic_named("find", call_impl, 10, 1),
+    MethodSpec::magic_named("includes", call_impl, 11, 1),
+    MethodSpec::magic_named("join", call_impl, 12, 1),
 ];
 
 #[rustfmt::skip]
 const PROPOSAL_METHODS: [MethodSpec; 2] = [
-    MethodSpec::named("chunks", chunks, 1),
-    MethodSpec::named("windows", windows, 1),
+    MethodSpec::magic_named("chunks", call_impl, 13, 1),
+    MethodSpec::magic_named("windows", call_impl, 14, 1),
 ];
 
 #[rustfmt::skip]
 const STATIC_METHODS: [MethodSpec; 4] = [
-    MethodSpec::named("from", from, 1),
-    MethodSpec::named("concat", concat, 0),
-    MethodSpec::named("zip", zip, 1),
-    MethodSpec::named("zipKeyed", zip_keyed, 1),
+    MethodSpec::magic_named("from", call_impl, 15, 1),
+    MethodSpec::magic_named("concat", call_impl, 16, 0),
+    MethodSpec::magic_named("zip", call_impl, 17, 1),
+    MethodSpec::magic_named("zipKeyed", call_impl, 18, 1),
 ];
 
 #[cfg(test)]

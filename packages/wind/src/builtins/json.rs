@@ -7,9 +7,9 @@
 use super::array::is_array_value;
 use super::json_codec::{
     JsonSources, json_parse_string, json_parse_string_with_sources, json_stringify_value,
-    member_separator, newline_indent, type_error, validate_json_primitive, write_number_json,
+    member_separator, newline_indent, type_error, validate_json_primitive,
 };
-use super::object::{define_data, is_callable, is_proxy_header};
+use super::object::{define_data, is_callable, is_proxy_header, parse_index_string};
 use super::{R, arg, err, fresh_object, method, sval, to_num, to_str, to_text, with_roots};
 use crate::atom::{Atom, format_u64};
 use crate::cold_sort::cold_sort_indices;
@@ -24,7 +24,6 @@ use crate::vm::{
 };
 
 pub(super) const RAW_JSON_TAG: u32 = 0x4b53_6a01;
-const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
 
 fn is_raw_json(header: &ObjHeader) -> bool {
     header.kind == ObjectKind::Ordinary && header.aux_u32 == RAW_JSON_TAG
@@ -32,17 +31,6 @@ fn is_raw_json(header: &ObjHeader) -> bool {
 
 fn plain_object(vm: &mut Vm, class: SlabClass, proto: Option<ObjectId>) -> ObjectId {
     fresh_object(vm, ObjectKind::Ordinary, class, ShapeId::EMPTY, proto)
-}
-#[optimize(size)]
-fn boxed_bigint(vm: &Vm, id: ObjectId) -> Option<Value> {
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary
-        || header.shape != ShapeId::DICT
-        || header.aux_u32 != BOX_TAG_BIGINT
-    {
-        return None;
-    }
-    vm.heap.get_inline(id, 0).filter(|value| value.is_bigint())
 }
 
 #[optimize(size)]
@@ -56,21 +44,9 @@ fn key_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<Value>
 #[optimize(size)]
 fn array_index(vm: &Vm, key: Value) -> Option<u32> {
     let id = key.as_string()?;
-    let units = vm.heap.strings.code_units(id);
-    if units.is_empty() || units.len() > 10 {
-        return None;
-    }
-    let mut value = 0u32;
-    for (index, &unit) in units.iter().enumerate() {
-        if !(0x30..=0x39).contains(&unit) {
-            return None;
-        }
-        if index == 0 && units.len() > 1 && unit == 0x30 {
-            return None;
-        }
-        value = value.checked_mul(10)?.checked_add(u32::from(unit - 0x30))?;
-    }
-    Some(value)
+    let text = vm.heap.strings.to_rust_string_lossy(id);
+    // The old scan accepted u32::MAX, which parse_index_string rejects.
+    parse_index_string(&text).or_else(|| (text == "4294967295").then_some(u32::MAX))
 }
 
 #[optimize(size)]
@@ -82,25 +58,13 @@ fn holder_get(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, holder: Value, key: Val
 }
 
 #[optimize(size)]
-fn to_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> {
-    const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
-    let number = to_num(vm, host, value)?;
-    if number.is_nan() || number <= 0.0 {
-        return Ok(0);
-    }
-    if number.is_infinite() {
-        return Ok(MAX_SAFE as u64);
-    }
-    Ok(number.trunc().min(MAX_SAFE) as u64)
-}
-
-#[optimize(size)]
 fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> {
     let length = get_property(vm, host, value, Atom::LENGTH)?;
     vm.root_temp(length);
-    to_length(vm, host, length)
+    Ok(super::string::to_length(vm, host, length)? as u64)
 }
 
+#[inline(never)]
 #[optimize(size)]
 fn create_json_property(
     vm: &mut Vm,
@@ -115,6 +79,7 @@ fn create_json_property(
     Ok(())
 }
 
+#[inline(never)]
 #[optimize(size)]
 fn delete_json_property(
     vm: &mut Vm,
@@ -141,11 +106,7 @@ fn delete_json_property(
     Ok(())
 }
 
-#[optimize(size)]
-fn validate_raw_json(text: &str) -> R<()> {
-    validate_json_primitive(text)
-}
-
+#[inline(never)]
 #[optimize(size)]
 fn raw_json_native(
     vm: &mut Vm,
@@ -154,17 +115,11 @@ fn raw_json_native(
     args: &[Value],
 ) -> R<Value> {
     let text_id = to_str(vm, host, arg(args, 0))?;
-    validate_raw_json(&vm.heap.strings.to_rust_string_lossy(text_id))?;
+    validate_json_primitive(&vm.heap.strings.to_rust_string_lossy(text_id))?;
     let text_value = Value::from_string(text_id);
     with_roots(vm, |vm| {
         vm.root_temp(text_value);
-        let id = fresh_object(
-            vm,
-            ObjectKind::Ordinary,
-            SlabClass::Class1,
-            ShapeId::EMPTY,
-            None,
-        );
+        let id = plain_object(vm, SlabClass::Class1, None);
         let object = Value::from_object(id);
         vm.root_temp(object);
         let atom = vm.atoms.intern("rawJSON");
@@ -190,6 +145,7 @@ fn is_raw_json_native(
     Ok(if raw { Value::TRUE } else { Value::FALSE })
 }
 
+#[inline(never)]
 #[optimize(size)]
 fn source_for<'a>(
     vm: &Vm,
@@ -204,7 +160,56 @@ fn source_for<'a>(
     crate::builtins::proxy::same_value(vm, entry.value, value).then_some(entry.source.as_str())
 }
 
+/// Roots `raw` before `key_string`, which can collect, and returns rooted string keys.
+#[inline(never)]
+#[optimize(size)]
+fn rooted_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, raw: Vec<Value>) -> R<Vec<Value>> {
+    for &key in &raw {
+        vm.root_temp(key);
+    }
+    let mut keys = Vec::with_capacity(raw.len());
+    for key in raw {
+        let key = key_string(vm, host, key)?;
+        vm.root_temp(key);
+        keys.push(key);
+    }
+    Ok(keys)
+}
+
+/// Keys of a non-array object in reviver order: array indices first, then names.
+#[inline(never)]
+#[optimize(size)]
+fn internalize_object_keys(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> R<Vec<Value>> {
+    let raw = own_enumerable_keys(vm, host, value)?;
+    let keys = rooted_keys(vm, host, raw)?;
+    let proxy = value
+        .as_object()
+        .is_some_and(|id| is_proxy_header(vm.heap.header(id)));
+    let mut indexed: Vec<(u32, Value)> = Vec::new();
+    let mut named: Vec<Value> = Vec::new();
+    for key in keys {
+        match array_index(vm, key) {
+            Some(index) if !proxy => indexed.push((index, key)),
+            _ => named.push(key),
+        }
+    }
+    let mut order: Vec<usize> = (0..indexed.len()).collect();
+    cold_sort_indices(&mut order, &mut |left, right| {
+        indexed[left].0.cmp(&indexed[right].0)
+    });
+    Ok(order
+        .iter()
+        .map(|&index| indexed[index].1)
+        .chain(named)
+        .collect())
+}
+
 /// Runs one level of a reviver. A reviver can make a cycle, so the depth has no other limit.
+#[inline(never)]
 #[optimize(size)]
 fn internalize(
     vm: &mut Vm,
@@ -215,81 +220,36 @@ fn internalize(
     sources: &JsonSources,
 ) -> R<Value> {
     let Some(guard) = crate::vm::NativeCallGuard::enter_weighted(vm, 0) else {
-        return Err(err(
-            ErrorKind::RangeError,
-            "Maximum call stack size exceeded",
-        ));
+        return Err(err(ErrorKind::RangeError, super::JSON_DEPTH_ERROR));
     };
     let vm = &mut *guard.vm;
-    internalize_value(vm, host, holder, name, reviver, sources)
-}
-
-#[optimize(size)]
-fn internalize_value(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    holder: Value,
-    name: Value,
-    reviver: Value,
-    sources: &JsonSources,
-) -> R<Value> {
     let value = holder_get(vm, host, holder, name)?;
     vm.root_temp(value);
     if value.is_object() {
-        if is_array_value(vm, host, value)? {
-            let length = length_of(vm, host, value)?;
-            let mut index = 0u64;
-            while index < length {
-                let roots = vm.heap.roots.len();
-                let mut buf = [0u8; 20];
-                let key = sval(vm, format_u64(index, &mut buf));
-                vm.root_temp(key);
-                let updated = internalize(vm, host, value, key, reviver, sources)?;
-                vm.root_temp(updated);
-                if updated.is_undefined() {
-                    delete_json_property(vm, host, value, key)?;
-                } else {
-                    create_json_property(vm, host, value, key, updated)?;
-                }
-                vm.heap.roots.truncate(roots);
-                index += 1;
-            }
+        let array = is_array_value(vm, host, value)?;
+        let (count, ordered) = if array {
+            (length_of(vm, host, value)?, Vec::new())
         } else {
-            let raw_keys = own_enumerable_keys(vm, host, value)?;
-            // key_string and the reviver can collect, so root the keys first.
-            for &key in &raw_keys {
-                vm.root_temp(key);
+            let keys = internalize_object_keys(vm, host, value)?;
+            (keys.len() as u64, keys)
+        };
+        for position in 0..count {
+            let roots = vm.heap.roots.len();
+            let mut buf = [0u8; 20];
+            let key = if array {
+                sval(vm, format_u64(position, &mut buf))
+            } else {
+                ordered[position as usize]
+            };
+            vm.root_temp(key);
+            let updated = internalize(vm, host, value, key, reviver, sources)?;
+            vm.root_temp(updated);
+            if updated.is_undefined() {
+                delete_json_property(vm, host, value, key)?;
+            } else {
+                create_json_property(vm, host, value, key, updated)?;
             }
-            let proxy = value
-                .as_object()
-                .is_some_and(|id| is_proxy_header(vm.heap.header(id)));
-            let mut indexed: Vec<(u32, Value)> = Vec::new();
-            let mut named: Vec<Value> = Vec::new();
-            for raw in raw_keys {
-                let key = key_string(vm, host, raw)?;
-                vm.root_temp(key);
-                match array_index(vm, key) {
-                    Some(index) if !proxy => indexed.push((index, key)),
-                    _ => named.push(key),
-                }
-            }
-            let mut order: Vec<usize> = (0..indexed.len()).collect();
-            cold_sort_indices(&mut order, &mut |left, right| {
-                indexed[left].0.cmp(&indexed[right].0)
-            });
-            let indexed: Vec<(u32, Value)> = order.iter().map(|&index| indexed[index]).collect();
-            let ordered = indexed.into_iter().map(|(_, key)| key).chain(named);
-            for key in ordered {
-                let roots = vm.heap.roots.len();
-                let updated = internalize(vm, host, value, key, reviver, sources)?;
-                vm.root_temp(updated);
-                if updated.is_undefined() {
-                    delete_json_property(vm, host, value, key)?;
-                } else {
-                    create_json_property(vm, host, value, key, updated)?;
-                }
-                vm.heap.roots.truncate(roots);
-            }
+            vm.heap.roots.truncate(roots);
         }
     }
     let context_id = plain_object(vm, SlabClass::Class1, vm.intrinsics.object_proto);
@@ -305,6 +265,7 @@ fn internalize_value(
     vm.call_value(reviver, holder, &call_args, host)
 }
 
+#[inline(never)]
 #[optimize(size)]
 fn root_holder(vm: &mut Vm, value: Value) -> R<(ObjectId, Value, Value)> {
     let root = plain_object(vm, SlabClass::Class1, vm.intrinsics.object_proto);
@@ -350,6 +311,7 @@ fn parse_native(
     })
 }
 
+#[inline(never)]
 #[optimize(size)]
 fn build_property_list(
     vm: &mut Vm,
@@ -386,6 +348,7 @@ fn build_property_list(
     Ok(Some(list))
 }
 
+#[inline(never)]
 #[optimize(size)]
 fn compute_gap(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, space: Value) -> R<String> {
     let space = if super::number::boxed_number_value(vm, space).is_some() {
@@ -396,7 +359,7 @@ fn compute_gap(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, space: Value) -> R<Str
         space
     };
     if space.is_number() {
-        let count = to_length(vm, host, space)?.min(10) as usize;
+        let count = super::string::to_length(vm, host, space)?.min(10.0) as usize;
         return Ok(" ".repeat(count));
     }
     if let Some(id) = space.as_string() {
@@ -422,6 +385,7 @@ struct StringifyState {
 }
 
 impl StringifyState {
+    #[inline(never)]
     #[optimize(size)]
     fn write_value(
         &mut self,
@@ -430,36 +394,19 @@ impl StringifyState {
         host: &mut dyn HostHooks<Vm>,
         depth: usize,
     ) -> R<()> {
-        if value.is_null() {
-            self.out.push_str("null");
-            return Ok(());
-        }
-        if value.is_bool() {
-            let text = ["false", "true"][usize::from(value == Value::TRUE)];
-            self.out.push_str(text);
-            return Ok(());
-        }
-        if value.is_string() {
+        let Some(id) = value.as_object() else {
             if let Some(text) = json_stringify_value(value, &vm.heap, &vm.atoms, None)? {
                 self.out.push_str(&text);
             }
             return Ok(());
-        }
-        if write_number_json(&mut self.out, value) {
-            return Ok(());
-        }
-        let Some(id) = value.as_object() else {
-            return Ok(());
         };
         self.stack.push(id);
-        let result = if is_array_value(vm, host, value)? {
-            self.write_array(vm, host, value, depth)
-        } else {
-            self.write_object(vm, host, value, depth)
-        };
+        let array = is_array_value(vm, host, value)?;
+        let result = self.write_container(vm, host, value, depth, array);
         self.stack.pop();
         result
     }
+    #[inline(never)]
     #[optimize(size)]
     fn write_resolved(
         &mut self,
@@ -474,78 +421,67 @@ impl StringifyState {
         }
         Ok(())
     }
+    /// Writes an array when `array` holds, otherwise an object; both share one member loop.
+    #[inline(never)]
     #[optimize(size)]
-    fn write_array(
+    fn write_container(
         &mut self,
         vm: &mut Vm,
         host: &mut dyn HostHooks<Vm>,
         value: Value,
         depth: usize,
+        array: bool,
     ) -> R<()> {
-        let length = length_of(vm, host, value)?;
-        self.out.push('[');
-        for index in 0..length {
-            member_separator(&mut self.out, &self.gap, index == 0, depth);
-            let mut buf = [0u8; 20];
-            let key = sval(vm, format_u64(index, &mut buf));
-            vm.root_temp(key);
-            match resolve_property(vm, host, self, key, value, depth + 1)? {
-                Some(property) => self.write_resolved(property, vm, host, depth + 1)?,
-                None => self.out.push_str("null"),
-            }
-        }
-        if length > 0 {
-            newline_indent(&mut self.out, &self.gap, depth);
-        }
-        self.out.push(']');
-        Ok(())
-    }
-    #[optimize(size)]
-    fn write_object(
-        &mut self,
-        vm: &mut Vm,
-        host: &mut dyn HostHooks<Vm>,
-        value: Value,
-        depth: usize,
-    ) -> R<()> {
-        let keys = match self.property_list.clone() {
-            Some(list) => list,
-            None => {
-                let raw = own_enumerable_keys(vm, host, value)?;
-                // Getters, toJSON and the replacer can collect, so root every key first.
-                for &key in &raw {
-                    vm.root_temp(key);
+        let (length, keys) = if array {
+            (length_of(vm, host, value)?, Vec::new())
+        } else {
+            let keys = match self.property_list.clone() {
+                Some(list) => list,
+                None => {
+                    let raw = own_enumerable_keys(vm, host, value)?;
+                    rooted_keys(vm, host, raw)?
                 }
-                let mut keys = Vec::with_capacity(raw.len());
-                for key in raw {
-                    let key = key_string(vm, host, key)?;
-                    vm.root_temp(key);
-                    keys.push(key);
-                }
-                keys
-            }
+            };
+            (0, keys)
         };
-        self.out.push('{');
-        let mut first = true;
-        for key in keys {
+        self.out.push(if array { '[' } else { '{' });
+        let count = if array { length } else { keys.len() as u64 };
+        let mut written = 0usize;
+        for position in 0..count {
+            let key = if array {
+                let mut buf = [0u8; 20];
+                let key = sval(vm, format_u64(position, &mut buf));
+                vm.root_temp(key);
+                key
+            } else {
+                keys[position as usize]
+            };
             let Some(property) = resolve_property(vm, host, self, key, value, depth + 1)? else {
+                if array {
+                    member_separator(&mut self.out, &self.gap, written == 0, depth);
+                    written += 1;
+                    self.out.push_str("null");
+                }
                 continue;
             };
-            member_separator(&mut self.out, &self.gap, first, depth);
-            first = false;
-            write_key(&mut self.out, vm, host, key)?;
-            self.out
-                .push_str(if self.gap.is_empty() { ":" } else { ": " });
+            member_separator(&mut self.out, &self.gap, written == 0, depth);
+            written += 1;
+            if !array {
+                write_key(&mut self.out, vm, host, key)?;
+                let colon = if self.gap.is_empty() { ":" } else { ": " };
+                self.out.push_str(colon);
+            }
             self.write_resolved(property, vm, host, depth + 1)?;
         }
-        if !first {
+        if written > 0 {
             newline_indent(&mut self.out, &self.gap, depth);
         }
-        self.out.push('}');
+        self.out.push(if array { ']' } else { '}' });
         Ok(())
     }
 }
 
+#[inline(never)]
 #[optimize(size)]
 fn resolve_property(
     vm: &mut Vm,
@@ -577,7 +513,9 @@ fn resolve_property(
             let raw = get_property(vm, host, value, atom)?;
             return Ok(Some(Property::Raw(to_text(vm, host, raw)?)));
         }
-        if let Some(big) = boxed_bigint(vm, id) {
+        if let Some(big) = super::number::boxed_payload(vm, value, super::number::BOX_TAG_BIGINT)
+            .filter(|payload| payload.is_bigint())
+        {
             value = big;
         } else if super::number::boxed_number_value(vm, value).is_some() {
             value = Value::from_f64(to_num(vm, host, value)?);

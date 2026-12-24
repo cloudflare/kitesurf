@@ -18,6 +18,11 @@ impl Parser<'_> {
         self.parse_member_chain(base, false)
     }
 
+    #[optimize(size)]
+    fn syntax(&self, message: &'static str) -> JsError {
+        JsError::syntax(message, self.cur.span)
+    }
+
     /// Parses member accesses, calls and tagged templates after a primary expression. A `new`
     /// callee stops at `(` and rejects optional chains.
     fn parse_member_chain(&mut self, base: ExprId, for_new: bool) -> Result<ExprId, JsError> {
@@ -36,19 +41,13 @@ impl Parser<'_> {
                     super_access = true;
                 }
                 TokenKind::Punct(Punct::LBracket) => {
-                    self.bump()?;
-                    let index = self.with_in_allowed(|p| p.parse_expression())?;
-                    let end = self.expect_punct(Punct::RBracket)?.end;
-                    expr = self.make_member(expr, MemberProp::Expr(index), false, end);
+                    expr = self.parse_computed_member(expr, false)?;
                     super_access = true;
                 }
                 TokenKind::Punct(Punct::LParen) if !for_new => {
                     let is_super_call = matches!(self.arena.expr(expr).kind, ExprKind::Super);
                     if is_super_call && !self.ctx.allow_super_call {
-                        return Err(JsError::syntax(
-                            "'super' keyword unexpected here",
-                            self.cur.span,
-                        ));
+                        return Err(self.syntax("'super' keyword unexpected here"));
                     }
                     if is_super_call && self.ctx.in_arrow {
                         self.note_new_target();
@@ -59,16 +58,10 @@ impl Parser<'_> {
                 }
                 TokenKind::Punct(Punct::QuestionDot) => {
                     if for_new {
-                        return Err(JsError::syntax(
-                            "Invalid optional chain from new expression",
-                            self.cur.span,
-                        ));
+                        return Err(self.syntax("Invalid optional chain from new expression"));
                     }
                     if matches!(self.arena.expr(expr).kind, ExprKind::Super) {
-                        return Err(JsError::syntax(
-                            "Invalid optional chain from super expression",
-                            self.cur.span,
-                        ));
+                        return Err(self.syntax("Invalid optional chain from super expression"));
                     }
                     self.bump()?;
                     had_optional = true;
@@ -77,10 +70,7 @@ impl Parser<'_> {
                 }
                 TokenKind::TemplateNoSub | TokenKind::TemplateHead => {
                     if had_optional {
-                        return Err(JsError::syntax(
-                            "Invalid tagged template on optional chain",
-                            self.cur.span,
-                        ));
+                        return Err(self.syntax("Invalid tagged template on optional chain"));
                     }
                     let (parts, span) = self.parse_template_literal(true)?;
                     let start = self.arena.expr(expr).span.start;
@@ -110,21 +100,20 @@ impl Parser<'_> {
                 let (args, end) = self.parse_call_arguments()?;
                 Ok(self.make_call(base, args, true, end))
             }
-            TokenKind::Punct(Punct::LBracket) => {
-                self.bump()?;
-                let index = self.with_in_allowed(|p| p.parse_expression())?;
-                let end = self.expect_punct(Punct::RBracket)?.end;
-                Ok(self.make_member(base, MemberProp::Expr(index), true, end))
-            }
+            TokenKind::Punct(Punct::LBracket) => self.parse_computed_member(base, true),
             TokenKind::Ident { .. } | TokenKind::Keyword(_) | TokenKind::PrivateIdent { .. } => {
                 let (property, end) = self.parse_member_property()?;
                 Ok(self.make_member(base, property, true, end))
             }
-            _ => Err(JsError::syntax(
-                "Unexpected token after optional chain",
-                self.cur.span,
-            )),
+            _ => Err(self.syntax("Unexpected token after optional chain")),
         }
+    }
+
+    fn parse_computed_member(&mut self, base: ExprId, optional: bool) -> Result<ExprId, JsError> {
+        self.bump()?;
+        let index = self.with_in_allowed(|p| p.parse_expression())?;
+        let end = self.expect_punct(Punct::RBracket)?.end;
+        Ok(self.make_member(base, MemberProp::Expr(index), optional, end))
     }
 
     pub(crate) fn parse_member_property(&mut self) -> Result<(MemberProp, u32), JsError> {
@@ -236,10 +225,7 @@ impl Parser<'_> {
             }
         }
         if !self.at_punct(Punct::RParen) {
-            return Err(JsError::syntax(
-                "missing ) after argument list",
-                self.cur.span,
-            ));
+            return Err(self.syntax("missing ) after argument list"));
         }
         let end = self.bump()?.end;
         Ok((self.arena.append_exprs(&args), end))
@@ -255,8 +241,7 @@ impl Parser<'_> {
     #[optimize(size)]
     fn parse_new_expression_inner(&mut self) -> Result<ExprId, JsError> {
         let new_tok = self.bump()?;
-        if self.at_punct(Punct::Dot) {
-            self.bump()?;
+        if self.eat_punct(Punct::Dot)? {
             return self.finish_new_target(new_tok.start);
         }
         let base = self.parse_primary_expression()?;

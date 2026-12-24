@@ -81,6 +81,23 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// Loads a member of `obj` into `dst`, sharing an inline cache slot when allowed.
+    #[inline]
+    pub(crate) fn emit_member_get(
+        &mut self,
+        dst: u8,
+        obj: u8,
+        property: MemberProp,
+        reusable: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        match property {
+            MemberProp::Ident(atom) => self.emit_atom_get(dst, obj, atom, reusable, span),
+            MemberProp::Private(atom) => self.emit_private_get(dst, obj, atom, span),
+            MemberProp::Expr(key_expr) => self.emit_computed_get(dst, obj, key_expr, span),
+        }
+    }
+
     /// Compiles call arguments into the window starting at `first`, wrapping non-spread ones
     /// when the call flattens spread arguments.
     #[optimize(size)]
@@ -95,36 +112,19 @@ impl<'a> Compiler<'a> {
             let reg = first + index as u8;
             if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {
                 self.compile_expr_to(inner, reg)?;
-            } else {
-                self.compile_expr_to(arg, reg)?;
-                if wrap {
-                    self.wrap_spread_argument(reg, span);
-                }
+                continue;
+            }
+            self.compile_expr_to(arg, reg)?;
+            if wrap {
+                let payload = u32::from(reg) | (1u32 << 8);
+                self.emit_ext(ExtOp::NewArray, u16::from(reg), payload, span);
             }
         }
         Ok(())
     }
 
-    /// Finishes a call whose function is in `base` with a spread argument array at `base + 2`.
-    fn emit_spread_tail(
-        &mut self,
-        dst: u8,
-        base: u8,
-        arg_ids: &[ExprId],
-        want_result: bool,
-        span: Span,
-    ) -> Result<(), JsError> {
-        self.emit_argument_array(base + 2, arg_ids, span)?;
-        let payload = u32::from(base + 2) | (1u32 << 8) | (1u32 << 16);
-        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
-        if want_result {
-            self.emit_mov(dst, base, span);
-        }
-        Ok(())
-    }
-
     /// Finishes a non-spread call whose function is in `base` and receiver in `base + 1`.
-    fn emit_call_tail(
+    pub(super) fn emit_call_tail(
         &mut self,
         dst: u8,
         base: u8,
@@ -168,12 +168,6 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Wraps a non-spread call argument so spread flattening keeps it as one value.
-    pub(crate) fn wrap_spread_argument(&mut self, reg: u8, span: Span) {
-        let payload = u32::from(reg) | (1u32 << 8);
-        self.emit_ext(ExtOp::NewArray, u16::from(reg), payload, span);
-    }
-
     /// Compiles an array literal, chunking large literals below the register cap.
     #[optimize(size)]
     pub(super) fn emit_array_expr(
@@ -182,8 +176,7 @@ impl<'a> Compiler<'a> {
         elems: Range,
         span: Span,
     ) -> Result<(), JsError> {
-        let arena = self.arena;
-        let items = arena.array_elems(elems);
+        let items = self.arena.array_elems(elems);
         let has_spread = items.iter().any(|elem| {
             matches!(
                 elem,
@@ -215,6 +208,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn emit_array_chunked(
         &mut self,
@@ -276,6 +270,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn emit_spread_array_chunked(
         &mut self,
@@ -334,6 +329,7 @@ impl<'a> Compiler<'a> {
         self.emit_atom_get(dst, array, length_atom, true, span)
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn emit_spread_append(
         &mut self,
@@ -406,6 +402,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Evaluates `args` left-to-right into a fresh dense Array in `dst` (constant registers).
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn emit_argument_array(
         &mut self,
@@ -413,7 +410,6 @@ impl<'a> Compiler<'a> {
         arg_ids: &[ExprId],
         span: Span,
     ) -> Result<(), JsError> {
-        let arena = self.arena;
         let mark = self.temp_mark();
         let target = self.array_target_reg(dst, span)?;
         self.emit_empty_array(target, span)?;
@@ -421,7 +417,7 @@ impl<'a> Compiler<'a> {
         self.emit_number(index, 0.0, span)?;
         for &arg in arg_ids {
             let elem_mark = self.temp_mark();
-            if let ExprKind::Spread { arg: inner } = arena.expr(arg).kind {
+            if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {
                 self.emit_spread_append(target, index, inner, span)?;
             } else {
                 let reg = if let Some(reg) = self.try_direct_local(arg)? {
@@ -442,6 +438,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Large call via `CallSpread` with one array argument holder.
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn emit_large_call(
         &mut self,
@@ -453,25 +450,29 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let base = self.alloc_temps(3, span)?;
-        match callee {
-            super::LargeCall::Plain(callee) => self.emit_callee(callee, base, span)?,
-            super::LargeCall::Method { object, atom } => {
-                self.compile_expr_to(object, base + 1)?;
-                self.emit_atom_get(base, base + 1, atom, true, span)?;
-            }
-            super::LargeCall::Computed { object, key } => {
-                self.compile_expr_to(object, base + 1)?;
-                self.emit_computed_get(base, base + 1, key, span)?;
-            }
-            super::LargeCall::Private { object, raw } => {
-                self.compile_expr_to(object, base + 1)?;
-                self.emit_private_get(base, base + 1, raw, span)?;
+        let member = match callee {
+            super::LargeCall::Plain(callee) => {
+                self.emit_callee(callee, base, span)?;
+                None
             }
             super::LargeCall::Super(property) => {
                 self.emit_super_callee(base, property, span)?;
+                None
             }
+            super::LargeCall::Method { object, atom } => Some((object, MemberProp::Ident(atom))),
+            super::LargeCall::Computed { object, key } => Some((object, MemberProp::Expr(key))),
+            super::LargeCall::Private { object, raw } => Some((object, MemberProp::Private(raw))),
+        };
+        if let Some((object, property)) = member {
+            self.compile_expr_to(object, base + 1)?;
+            self.emit_member_get(base, base + 1, property, true, span)?;
         }
-        self.emit_spread_tail(dst, base, arg_ids, want_result, span)?;
+        self.emit_argument_array(base + 2, arg_ids, span)?;
+        let payload = u32::from(base + 2) | (1u32 << 8) | (1u32 << 16);
+        self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
+        if want_result {
+            self.emit_mov(dst, base, span);
+        }
         self.free_temps(mark);
         Ok(())
     }
@@ -507,6 +508,7 @@ impl<'a> Compiler<'a> {
 
     /// Reads `apply` before `this` is evaluated, like any call whose arguments can run code. The
     /// last register of the window is for the object, if the call turns out to need one.
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn emit_apply_arguments(
         &mut self,
@@ -570,8 +572,7 @@ impl<'a> Compiler<'a> {
         args: Range,
         span: Span,
     ) -> Result<(), JsError> {
-        let arena = self.arena;
-        let arg_ids = arena.expr_items(args);
+        let arg_ids = self.arena.expr_items(args);
         let argc = arg_ids.len() as u16;
         if !self.temps_fit(2 + argc) {
             let call = super::LargeCall::Computed {
@@ -598,8 +599,7 @@ impl<'a> Compiler<'a> {
         args: Range,
         span: Span,
     ) -> Result<(), JsError> {
-        let arena = self.arena;
-        let arg_ids = arena.expr_items(args);
+        let arg_ids = self.arena.expr_items(args);
         let argc = arg_ids.len() as u16;
         if !self.temps_fit(2 + argc) {
             let call = super::LargeCall::Private { object, raw };
@@ -624,14 +624,11 @@ impl<'a> Compiler<'a> {
         args: Range,
         span: Span,
     ) -> Result<(), JsError> {
-        let arena = self.arena;
-        let arg_ids = arena.expr_items(args);
+        let arg_ids = self.arena.expr_items(args);
         let argc = arg_ids.len() as u16;
         let mark = self.temp_mark();
         let base = self.alloc_temps(argc.max(1), span)?;
-        for (i, &arg) in arg_ids.iter().enumerate() {
-            self.compile_expr_to(arg, base + i as u8)?;
-        }
+        self.emit_call_args(base, arg_ids, false, span)?;
         let payload = base as u32 | ((argc as u32) << 8);
         self.emit_ext(ExtOp::DynamicImport, dst as u16, payload, span);
         self.free_temps(mark);

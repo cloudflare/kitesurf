@@ -4,7 +4,7 @@
 
 //! Arrow function cover grammar and speculative parameter parsing.
 
-use super::super::ast::{ExprId, ExprKind, FunctionKind, Range};
+use super::super::ast::{ExprId, ExprKind, FunctionKind, LazyBits, Range};
 use super::super::lexer::{Punct, TokenKind};
 use super::super::pattern::FormalParams;
 use super::super::stmt::FunctionSpec;
@@ -28,18 +28,24 @@ fn skip_simple_string(bytes: &[u8], mut pos: usize, quote: u8) -> Option<usize> 
 }
 
 #[optimize(size)]
-fn after_paren_arrow_possible(bytes: &[u8], mut pos: usize) -> bool {
-    while let Some(&w) = bytes.get(pos) {
-        match w {
+fn arrow_tail(bytes: &[u8], mut pos: usize) -> Option<(u8, usize)> {
+    loop {
+        let &b = bytes.get(pos)?;
+        match b {
             b' ' | b'\t' | 0x0B | 0x0C => pos += 1,
-            b'\n' | b'\r' => return false,
-            b'=' => return bytes.get(pos + 1) == Some(&b'>'),
-            b'/' | b'"' | b'\'' | b'`' | b'\\' | b'#' => return true,
-            w if w >= 0x80 => return true,
-            _ => return false,
+            b'\n' | b'\r' => return Some((b'\n', pos)),
+            _ => return Some((b, pos)),
         }
     }
-    false
+}
+
+#[optimize(size)]
+fn after_paren_arrow_possible(bytes: &[u8], pos: usize) -> bool {
+    match arrow_tail(bytes, pos) {
+        Some((b'=', pos)) => bytes.get(pos + 1) == Some(&b'>'),
+        Some((b'/' | b'"' | b'\'' | b'`' | b'\\' | b'#' | 0x80..=0xFF, _)) => true,
+        _ => false,
+    }
 }
 
 const fn paren_scan_lut() -> [u8; 256] {
@@ -109,19 +115,11 @@ fn paren_arrow_possible(bytes: &[u8], open: u32, no_arrow: &mut (u32, u32)) -> b
 }
 
 #[optimize(size)]
-pub(crate) fn after_ident_arrow_possible(bytes: &[u8], mut pos: usize) -> Option<bool> {
-    loop {
-        let Some(&b) = bytes.get(pos) else {
-            return Some(false);
-        };
-        match b {
-            b' ' | b'\t' | 0x0B | 0x0C => pos += 1,
-            b'\n' | b'\r' => return Some(false),
-            b'=' => return Some(bytes.get(pos + 1) == Some(&b'>')),
-            b'/' => return None,
-            b if b >= 0x80 => return None,
-            _ => return Some(false),
-        }
+pub(crate) fn after_ident_arrow_possible(bytes: &[u8], pos: usize) -> Option<bool> {
+    match arrow_tail(bytes, pos) {
+        Some((b'=', pos)) => Some(bytes.get(pos + 1) == Some(&b'>')),
+        Some((b'/' | 0x80..=0xFF, _)) => None,
+        _ => Some(false),
     }
 }
 
@@ -188,6 +186,7 @@ impl Parser<'_> {
 
     /// Identifies one attempt to read `(` as arrow parameters. The context is part of the key,
     /// because `yield`, `await` and strict mode change which parameters are valid.
+    #[optimize(size)]
     fn arrow_attempt_key(&self, is_async: bool) -> u64 {
         let mut high = 0u64;
         for flag in [
@@ -217,14 +216,13 @@ impl Parser<'_> {
         let start = self.cur.span.start;
         self.bump()?;
         let saved = self.enter_arrow_scope(true);
-        let Ok((atom, span)) = self.parse_binding_identifier(false) else {
-            self.restore_checkpoint(cp);
-            return Ok(None);
+        let (atom, span) = match self.parse_binding_identifier(false) {
+            Ok(name) if self.at_arrow_token() => name,
+            _ => {
+                self.restore_checkpoint(cp);
+                return Ok(None);
+            }
         };
-        if !self.at_arrow_token() {
-            self.restore_checkpoint(cp);
-            return Ok(None);
-        }
         let params = self.single_param(atom, span);
         Ok(Some(self.finish_arrow(start, true, params, saved)?))
     }
@@ -248,16 +246,14 @@ impl Parser<'_> {
             self.bump()?;
         }
         let saved = self.enter_arrow_scope(is_async);
-        let Ok(params) = self.parse_formal_parameters() else {
-            self.restore_checkpoint(cp);
-            self.failed_arrows.insert(key);
-            return Ok(None);
+        let params = match self.parse_formal_parameters() {
+            Ok(params) if self.at_arrow_token() => params,
+            _ => {
+                self.restore_checkpoint(cp);
+                self.failed_arrows.insert(key);
+                return Ok(None);
+            }
         };
-        if !self.at_arrow_token() {
-            self.restore_checkpoint(cp);
-            self.failed_arrows.insert(key);
-            return Ok(None);
-        }
         Ok(Some(self.finish_arrow(start, is_async, params, saved)?))
     }
 
@@ -311,7 +307,7 @@ impl Parser<'_> {
         if preparsed {
             self.arena.functions[func.0 as usize]
                 .lazy
-                .set(crate::parser::ast::LazyBits::PREPARSED);
+                .set(LazyBits::PREPARSED);
         }
         Ok(self.arena.push_expr(ExprKind::Arrow(func), span))
     }
