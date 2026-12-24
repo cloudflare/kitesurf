@@ -61,6 +61,14 @@ fn alloc_cache() -> Option<Box<ShortCache>> {
 }
 
 impl StringArena {
+    #[inline]
+    pub(crate) fn intern_short_ascii(&mut self, bytes: &[u8]) -> StringId {
+        debug_assert!((2..=MAX_LEN).contains(&bytes.len()) && bytes.is_ascii());
+        let mut buf = [0u8; SHORT_JOIN_MAX];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        self.intern_short_cached(&buf, bytes.len())
+    }
+
     /// Returns a cached live string for `buf[..len]` (`2..=7` zero-padded ASCII bytes),
     /// keeping the cache-hit probe inline while leaving allocation on the cold miss path.
     #[inline(always)]

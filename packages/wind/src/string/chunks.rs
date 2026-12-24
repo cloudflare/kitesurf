@@ -139,6 +139,18 @@ pub(super) fn truncate_chunks(
     *slot = None;
 }
 
+fn adopt_chunk(strings: &mut StringArena, chunk: Vec<u8>, ascii: bool) -> StringId {
+    if ascii {
+        if chunk.len() > super::SHORT {
+            strings.adopt_ascii(chunk)
+        } else {
+            strings.intern_ascii(&chunk)
+        }
+    } else {
+        strings.adopt_latin1(chunk)
+    }
+}
+
 #[allow(clippy::boxed_local)]
 #[cold]
 #[inline(never)]
@@ -146,16 +158,19 @@ pub(super) fn finish_latin1_chunks(
     strings: &mut StringArena,
     state: Box<Latin1Chunks>,
     cur: SmallVec<[u8; 64]>,
+    ascii: bool,
 ) -> StringId {
     let mut ids: SmallVec<[StringId; 32]> = SmallVec::with_capacity(state.chunks.len() + 1);
     for chunk in state.chunks {
         if !chunk.is_empty() {
-            ids.push(strings.adopt_latin1(chunk));
+            ids.push(adopt_chunk(strings, chunk, ascii));
         }
     }
     if !cur.is_empty() {
         let tail = if cur.spilled() {
-            strings.adopt_latin1(cur.into_vec())
+            adopt_chunk(strings, cur.into_vec(), ascii)
+        } else if ascii {
+            strings.intern_ascii(&cur)
         } else {
             strings.intern_latin1(&cur)
         };

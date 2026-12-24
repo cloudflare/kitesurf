@@ -11,12 +11,10 @@ use super::{
     ElementsArena, FLAG_CLEAN, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS, FLAG_TRACE, GRANULE_BYTES, Heap,
     ObjHeader, ObjectKind, PAGE_GRANULES, PAGE_SHIFT, SlabClass,
 };
-use crate::value::{DEAD_POISON_BITS, ElementsId, ObjectId, ShapeId};
+use crate::value::{DEAD_POISON_BITS, ElementsId, ObjectId, ShapeId, Value};
 
 #[cfg(not(feature = "gc_zeal"))]
 use super::{ElementsKind, FLAG_EXTENSIBLE};
-#[cfg(not(feature = "gc_zeal"))]
-use crate::value::Value;
 
 const PAGE_WORDS: usize = PAGE_GRANULES as usize / 64;
 const PLAIN_SWEEP_MASK: u64 = (0xFF << 16) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
@@ -240,6 +238,54 @@ impl Heap {
         }
         self.bump_next[index] = next;
         granule
+    }
+
+    #[inline]
+    pub(crate) fn alloc_object_inline(
+        &mut self,
+        class: SlabClass,
+        mut header: ObjHeader,
+        values: &[Value],
+    ) -> ObjectId {
+        #[cfg(feature = "gc_zeal")]
+        crate::gc::collect_before_allocation(self);
+        debug_assert_eq!(header.flags & FLAG_CLEAN, 0);
+        debug_assert!(values.len() <= usize::from(class.inline_slots()));
+        header.inline_cap = class.inline_slots();
+        let granule = self.take_granule(class);
+        let proto = header.proto.map_or(0, ObjectId::raw);
+        let elements = header.elements.map_or(0, ElementsId::raw);
+        let word0 = u64::from(header.shape.0) | (u64::from(proto) << 32);
+        let word1 = u64::from(elements) | (u64::from(header.aux) << 32);
+        let word3 = u64::from(header.flags)
+            | (u64::from(header.kind.as_u8()) << 16)
+            | (u64::from(header.inline_cap) << 24)
+            | (u64::from(header.aux_u32) << 32);
+        let start = granule as usize;
+        let cells = &mut self.cells[start..start + class.granules_per_cell() as usize];
+        cells[0] = [word0, word1];
+        cells[1] = [header.payload, word3];
+        let undef = Value::UNDEFINED.to_bits();
+        let slot_at = |i: usize| values.get(i).map_or(undef, |v| v.to_bits());
+        match class {
+            SlabClass::Class0 => {}
+            SlabClass::Class1 => cells[2] = [slot_at(0), slot_at(1)],
+            SlabClass::Class2 => {
+                cells[2] = [slot_at(0), slot_at(1)];
+                cells[3] = [slot_at(2), slot_at(3)];
+            }
+            SlabClass::Class3 => {
+                cells[2] = [slot_at(0), slot_at(1)];
+                cells[3] = [slot_at(2), slot_at(3)];
+                cells[4] = [slot_at(4), slot_at(5)];
+                cells[5] = [slot_at(6), slot_at(7)];
+            }
+        }
+        self.live_bytes += class.cell_bytes() as usize;
+        self.alloc_count += 1;
+        let index = class.index();
+        self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
+        ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
     }
 
     #[cold]

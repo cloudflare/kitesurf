@@ -374,7 +374,10 @@ impl StringArena {
         if let Some(text) = AsciiText::short_ascii(bytes) {
             return self.alloc_with_ascii(StringKind::Ascii(text), true);
         }
-        self.alloc_latin1(bytes.to_vec())
+        match core::str::from_utf8(bytes) {
+            Ok(text) => self.alloc_with_ascii(StringKind::Ascii(AsciiText::from_ascii(text)), true),
+            Err(_) => self.alloc_latin1(bytes.to_vec()),
+        }
     }
 
     /// Interns UTF-16 code units, narrowing to Latin-1 when every unit fits.
