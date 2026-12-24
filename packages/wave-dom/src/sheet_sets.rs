@@ -139,9 +139,37 @@ impl Document {
         content.filter(|content| !content.is_empty())
     }
 
+    /// Whether any element is an HTML `<meta>`, checked by a sequential element-arena scan.
+    fn has_meta_element(&self) -> bool {
+        let meta = local_name!("meta");
+        let count = u32::try_from(self.elements.len()).unwrap_or(u32::MAX);
+        (0..count).any(|index| {
+            self.elements
+                .get(index)
+                .is_some_and(|el| el.local_name == meta && el.ns.is_html())
+        })
+    }
+
+    /// Whether any element could name a sheet set, checked before the selector query.
+    fn has_titled_sheet_element(&self) -> bool {
+        let style = local_name!("style");
+        let link = local_name!("link");
+        let title = local_name!("title");
+        let count = u32::try_from(self.elements.len()).unwrap_or(u32::MAX);
+        (0..count).any(|index| {
+            self.elements.get(index).is_some_and(|el| {
+                (el.local_name == style || el.local_name == link)
+                    && el.has_attr(self.attr_pool(), &title)
+            })
+        })
+    }
+
     /// Walk light-DOM elements in tree order (skipping `<template>` contents) to find the last
     /// non-empty `<meta http-equiv="default-style" content="...">` pragma.
     fn meta_default_style(&self) -> Option<String> {
+        if !self.has_meta_element() {
+            return None;
+        }
         let mut stack = vec![self.root()];
         let mut chosen: Option<&str> = None;
         while let Some(node) = stack.pop() {
@@ -161,6 +189,9 @@ impl Document {
     }
 
     fn first_sheet_title(&self) -> Option<String> {
+        if !self.has_titled_sheet_element() {
+            return None;
+        }
         let nodes = self.query_selector_all(self.root(), NAMES_A_SET).ok()?;
         let title = nodes.into_iter().find_map(|node| self.sheet_title(node))?;
         Some(title.to_owned())
