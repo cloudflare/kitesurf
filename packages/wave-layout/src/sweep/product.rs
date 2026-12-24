@@ -52,7 +52,8 @@ struct FragScratch {
     splits: FxHashMap<NodeId, BoxId>,
     box_of: Vec<Option<BoxId>>,
     skip_duplicate: Vec<bool>,
-    used: Vec<bool>,
+    /// Owner record id plus one for each used box, or zero for a free box.
+    used: Vec<u32>,
     para_start: Vec<u32>,
     para_list: Vec<u32>,
     cursor: Vec<u32>,
@@ -367,7 +368,8 @@ impl LayoutEngine {
                             .flatten()
                     })
                     .flatten();
-                let stored = leaf_space_at(records, id).map(|(leaf, space)| (leaf, space.clone()));
+                let stored = leaf_space_for(records, boxes, id, block)
+                    .map(|(leaf, space)| (leaf, space.clone()));
                 if stored.is_some() || block.flags & RECORD_ISLAND != 0 {
                     let (leaf_box, space) = match stored {
                         Some(entry) => entry,
@@ -567,15 +569,15 @@ fn map_blocks(
     let block_count = records.blocks.len() as usize;
     reset(&mut scratch.box_of, block_count, None);
     reset(&mut scratch.skip_duplicate, block_count, false);
-    reset(&mut scratch.used, boxes.len(), false);
+    reset(&mut scratch.used, boxes.len(), 0u32);
     let mut skip_boxes = 0u32;
     for (id, block) in records.blocks.live() {
         if id < skip_boxes {
             continue;
         }
-        if let Some((leaf_box, _)) = leaf_space_at(records, id) {
+        if let Some((leaf_box, _)) = leaf_space_for(records, boxes, id, block) {
             scratch.box_of[id as usize] = Some(leaf_box);
-            mark_used(&mut scratch.used, leaf_box);
+            mark_used(&mut scratch.used, leaf_box, id);
             skip_boxes = block.end.max(id + 1);
             continue;
         }
@@ -590,11 +592,12 @@ fn map_blocks(
             Some(found) => found,
             None => {
                 let taken = box_ids.get(block.node).is_some_and(|id| {
-                    scratch
-                        .used
-                        .get(id.index() as usize)
-                        .copied()
-                        .unwrap_or(false)
+                    let owner = scratch.used.get(id.index() as usize).copied().unwrap_or(0);
+                    owner != 0
+                        && records
+                            .blocks
+                            .get(owner - 1)
+                            .is_some_and(|previous| previous.node == block.node)
                 });
                 if taken {
                     scratch.skip_duplicate[id as usize] = true;
@@ -607,7 +610,7 @@ fn map_blocks(
                 continue;
             }
         };
-        mark_used(&mut scratch.used, found);
+        mark_used(&mut scratch.used, found, id);
         scratch.box_of[id as usize] = Some(found);
     }
     Ok(())
@@ -1217,10 +1220,35 @@ fn split_leaf_box(boxes: &BoxTree, splits: &FxHashMap<NodeId, BoxId>, id: BoxId)
     id
 }
 
-fn mark_used(used: &mut [bool], id: BoxId) {
+fn mark_used(used: &mut [u32], id: BoxId, record: u32) {
     if let Some(slot) = used.get_mut(id.index() as usize) {
-        *slot = true;
+        *slot = record.saturating_add(1);
     }
+}
+
+/// The leaf space of a record, only when the record and box still match.
+fn leaf_space_for<'a>(
+    records: &'a Records,
+    boxes: &BoxTree,
+    record: u32,
+    block: &BlockRecord,
+) -> Option<(BoxId, &'a ConstraintSpace)> {
+    if block.flags & (RECORD_ISLAND | RECORD_ATOMIC | RECORD_POSITIONED) == 0 {
+        return None;
+    }
+    let (leaf, space) = leaf_space_at(records, record)?;
+    let owner = boxes.get(leaf).and_then(|node| node.node_id);
+    let matches = match owner {
+        Some(node) => node == block.node,
+        None => block.flags & RECORD_ANONYMOUS != 0,
+    };
+    matches.then_some((leaf, space))
+}
+
+/// Scan every box only for a full tree; a leaf-only tree has detached roots.
+fn find_in_all_boxes(boxes: &BoxTree, matches: impl Fn(BoxId) -> bool) -> Option<BoxId> {
+    boxes.root()?;
+    all_boxes(boxes).find(|&id| matches(id))
 }
 
 #[inline(never)]
@@ -1228,7 +1256,7 @@ fn find_box(
     boxes: &BoxTree,
     box_ids: &NodeBoxes,
     box_of: &[Option<BoxId>],
-    used: &[bool],
+    used: &[u32],
     splits: &FxHashMap<NodeId, BoxId>,
     block: &BlockRecord,
 ) -> Option<BoxId> {
@@ -1236,7 +1264,7 @@ fn find_box(
         .then(|| box_of.get(block.parent as usize).copied().flatten())
         .flatten()
         .or_else(|| boxes.root());
-    let free = |id: &BoxId| !used.get(id.index() as usize).copied().unwrap_or(false);
+    let free = |id: &BoxId| used.get(id.index() as usize).copied().unwrap_or(0) == 0;
     if block.flags & (RECORD_BEFORE | RECORD_AFTER) != 0 {
         let pseudo = if block.flags & RECORD_BEFORE != 0 {
             PseudoElement::Before
@@ -1251,7 +1279,7 @@ fn find_box(
         };
         return parent
             .and_then(|parent| boxes.children(parent).find(|&id| matches(id)))
-            .or_else(|| all_boxes(boxes).find(|&id| matches(id)));
+            .or_else(|| find_in_all_boxes(boxes, matches));
     }
     if block.flags & RECORD_ANONYMOUS != 0 {
         let matches = |id: BoxId| {
@@ -1262,7 +1290,7 @@ fn find_box(
         };
         return parent
             .and_then(|parent| boxes.children(parent).find(|&id| matches(id)))
-            .or_else(|| all_boxes(boxes).find(|&id| matches(id)));
+            .or_else(|| find_in_all_boxes(boxes, matches));
     }
     if let Some(id) = splits.get(&block.node).copied().filter(free) {
         return Some(id);
