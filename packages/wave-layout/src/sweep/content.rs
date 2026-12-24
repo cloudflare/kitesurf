@@ -73,15 +73,27 @@ enum InlineRole {
     Return,
 }
 
+/// Bit 0 marks blanks in every collapsing mode; bit 1 marks the line breaks.
+const BLANK: [u8; 256] = {
+    let mut table = [0u8; 256];
+    table[b' ' as usize] = 1;
+    table[b'\t' as usize] = 1;
+    table[0x0C] = 1;
+    table[b'\n' as usize] = 2;
+    table[b'\r' as usize] = 2;
+    table
+};
+
 fn is_blank(text: &str, white_space: WhiteSpaceMode) -> bool {
     if !white_space.collapses_spaces() {
         return false;
     }
-    let mut bytes = text.bytes();
-    if white_space.preserves_newlines() {
-        return bytes.all(|byte| matches!(byte, b' ' | b'\t' | 0x0C));
-    }
-    bytes.all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0C))
+    let allowed = if white_space.preserves_newlines() {
+        1
+    } else {
+        3
+    };
+    text.bytes().all(|byte| BLANK[byte as usize] & allowed != 0)
 }
 
 impl Sweep<'_, '_> {
@@ -1237,9 +1249,9 @@ impl Sweep<'_, '_> {
             run.joins = true;
             return;
         };
-        let (display, flat) = {
+        let (display, flat, white_space) = {
             let entry = self.styles.get(style_id);
-            (entry.style.display, entry.flat)
+            (entry.style.display, entry.flat, entry.style.white_space)
         };
         // A missing or special element is never a plain inline box.
         let special = self.doc.element(root).is_none_or(is_special);
@@ -1255,7 +1267,6 @@ impl Sweep<'_, '_> {
         }
         let obstacle = self.note_inline(root, style_id, display, flat, special, run);
         run.obstacle = run.obstacle.or(obstacle);
-        let white_space = self.styles.get(style_id).style.white_space;
         run.flat |= flat;
         let mut next = self.first_child(root, flat);
         while let Some(node) = next {

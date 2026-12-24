@@ -27,11 +27,11 @@ tokenizer attribute scratch buffer on discard, and truncate the formatting
 attribute arena when a lazy entry is popped from its tail.
 ---
  src/tokenizer/interface.rs |   19 +
- src/tokenizer/mod.rs       | 1778 +++++++++++++++++++++++-------------
+ src/tokenizer/mod.rs       | 1785 +++++++++++++++++++++++-------------
  src/tree_builder/mod.rs    |  534 ++++++++---
  src/tree_builder/rules.rs  |  487 +++++-----
  src/tree_builder/types.rs  |   73 +-
- 5 files changed, 1894 insertions(+), 997 deletions(-)
+ 5 files changed, 1901 insertions(+), 997 deletions(-)
 
 diff --git a/src/tokenizer/interface.rs b/src/tokenizer/interface.rs
 index 7d6bf64..8c329c6 100644
@@ -64,7 +64,7 @@ index 7d6bf64..8c329c6 100644
      let mut a = a.to_vec();
      let mut b = b.to_vec();
 diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
-index 236569e..712764a 100644
+index 236569e..212ab3c 100644
 --- a/src/tokenizer/mod.rs
 +++ b/src/tokenizer/mod.rs
 @@ -56,6 +56,20 @@ enum FastTagOutcome {
@@ -1028,7 +1028,7 @@ index 236569e..712764a 100644
      fn scan_quoted_slice_len<const TRACK_ASCII: bool>(
          bytes: &[u8],
          quote: u8,
-@@ -3275,14 +3502,13 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3275,15 +3502,15 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          let (simd_ascii, mut i) = {
              #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
              {
@@ -1044,53 +1044,61 @@ index 236569e..712764a 100644
 +                let zero_mask = i8x16_splat(0);
 +                let nl_mask = i8x16_splat(b'\n' as i8);
                  let mut any_high = i8x16_splat(0);
++                let mut prefix_ascii = true;
                  for chunk in bytes.chunks_exact(16) {
                      let Ok(arr) = <&[u8; 16]>::try_from(chunk) else {
-@@ -3291,26 +3517,34 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+                         break;
+@@ -3291,26 +3518,40 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      let v = Self::load16(arr);
                      let stop = v128_or(
                          v128_or(i8x16_eq(v, q_mask), i8x16_eq(v, amp_mask)),
 -                        u8x16_le(v, cr_mask),
 +                        v128_or(i8x16_eq(v, cr_mask), i8x16_eq(v, zero_mask)),
                      );
-                     let stop_mask = i8x16_bitmask(stop);
-+                    let nl_bits = if Sink::TRACK_LINES {
-+                        i8x16_bitmask(i8x16_eq(v, nl_mask))
++                    let stop = if Sink::TRACK_LINES {
++                        v128_or(stop, i8x16_eq(v, nl_mask))
 +                    } else {
-+                        0
++                        stop
 +                    };
+                     let stop_mask = i8x16_bitmask(stop);
                      if stop_mask != 0 {
                          let pos = stop_mask.trailing_zeros() as usize;
 -                        if TRACK_ASCII && (i8x16_bitmask(v) & ((1u16 << pos) - 1)) != 0 {
 -                            all_ascii = false;
-+                        let prefix_mask = (1u16 << pos) - 1;
-+                        if Sink::TRACK_LINES {
-+                            n_newlines += (nl_bits & prefix_mask).count_ones() as u64;
++                        if Sink::TRACK_LINES && bytes.get(i + pos) == Some(&b'\n') {
++                            if TRACK_ASCII && (i8x16_bitmask(v) & ((1u16 << pos) - 1)) != 0 {
++                                prefix_ascii = false;
++                            }
++                            n_newlines += 1;
++                            i += pos + 1;
++                            break;
                          }
 -                        i += pos;
 -                        break;
++                        let prefix_mask = (1u16 << pos) - 1;
 +                        let is_ascii = !TRACK_ASCII
-+                            || (i8x16_bitmask(any_high) == 0
++                            || (prefix_ascii
++                                && i8x16_bitmask(any_high) == 0
 +                                && (i8x16_bitmask(v) & prefix_mask) == 0);
 +                        return (i + pos, n_newlines, is_ascii);
                      }
                      if TRACK_ASCII {
                          any_high = v128_or(any_high, v);
                      }
-+                    if Sink::TRACK_LINES {
-+                        n_newlines += nl_bits.count_ones() as u64;
-+                    }
                      i += 16;
                  }
 -                if TRACK_ASCII && i8x16_bitmask(any_high) != 0 {
 -                    all_ascii = false;
 -                }
 -                (all_ascii, i)
-+                (!TRACK_ASCII || i8x16_bitmask(any_high) == 0, i)
++                (
++                    !TRACK_ASCII || (prefix_ascii && i8x16_bitmask(any_high) == 0),
++                    i,
++                )
              }
              #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
              {
-@@ -3342,6 +3576,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3342,6 +3583,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
      /// starting at a decoded first entity `(c1, c2, consumed)` and appending to `out`, then pops
      /// the total consumed prefix from `front_buffer` in a single `pop_front` call. Returns whether
      /// everything appended to `out` is ASCII.
@@ -1098,7 +1106,7 @@ index 236569e..712764a 100644
      fn coalesce_data_entities(
          &self,
          front_buffer: &mut StrTendril,
-@@ -3392,18 +3627,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3392,18 +3634,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          all_ascii
      }
 
@@ -1118,7 +1126,7 @@ index 236569e..712764a 100644
      fn decode_fast_semi_entity(bytes: &[u8]) -> Option<(char, Option<char>, usize)> {
          if bytes.len() < 4 || bytes[0] != b'&' {
              return None;
-@@ -3511,7 +3740,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3511,7 +3747,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          target_arch = "aarch64",
          all(target_arch = "wasm32", target_feature = "simd128")
      ))]
@@ -1127,7 +1135,7 @@ index 236569e..712764a 100644
      fn intern_ascii_lower(
          front_buffer: &str,
          start: usize,
-@@ -3598,6 +3827,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3598,6 +3834,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      b"section" => Some(local_name!("section")),
                      b"article" => Some(local_name!("article")),
                      b"colspan" => Some(local_name!("colspan")),
@@ -1135,7 +1143,7 @@ index 236569e..712764a 100644
                      _ => None,
                  },
                  _ => None,
-@@ -3627,24 +3857,24 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3627,24 +3864,24 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
      #[cold]
      #[inline(never)]
      fn build_tag_from_spans(
@@ -1165,7 +1173,7 @@ index 236569e..712764a 100644
              };
              attrs.push(Attribute {
                  name: QualName::new(None, ns!(), attr_name),
-@@ -3669,7 +3899,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3669,7 +3906,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
      #[cold]
      #[inline(never)]
      fn build_tag_from_interned(
@@ -1174,7 +1182,7 @@ index 236569e..712764a 100644
          name: LocalName,
          fast_attrs: &mut [(LocalName, u32, u32)],
          self_closing: bool,
-@@ -3680,7 +3910,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3680,7 +3917,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              let value = if ve <= vs {
                  StrTendril::new()
              } else {
@@ -1183,7 +1191,7 @@ index 236569e..712764a 100644
              };
              attrs.push(Attribute {
                  name: QualName::new(None, ns!(), mem::take(attr_name)),
-@@ -3696,6 +3926,173 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3696,6 +3933,173 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          }
      }
 
@@ -1357,7 +1365,7 @@ index 236569e..712764a 100644
      #[cfg(any(
          target_arch = "x86",
          target_arch = "x86_64",
-@@ -3703,29 +4100,37 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3703,29 +4107,37 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          all(target_arch = "wasm32", target_feature = "simd128")
      ))]
      #[inline]
@@ -1402,7 +1410,7 @@ index 236569e..712764a 100644
          }
          Some(out)
      }
-@@ -3736,107 +4141,365 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3736,107 +4148,365 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          target_arch = "aarch64",
          all(target_arch = "wasm32", target_feature = "simd128")
      ))]
@@ -1847,7 +1855,7 @@ index 236569e..712764a 100644
          if after_name == b'>' || after_name == b'/' {
              let self_closing = after_name == b'/';
              let tag_end = if self_closing {
-@@ -3847,59 +4510,23 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3847,59 +4517,23 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              } else {
                  name_end + 1
              };
@@ -1917,7 +1925,7 @@ index 236569e..712764a 100644
          // untouched and avoids allocating `Vec<Attribute>`.
          // Tuple: `(name_start, name_end, val_start, val_end, name_has_upper, val_has_entity)`.
          let mut attr_spans = self.fast_attr_spans.borrow_mut();
-@@ -3908,13 +4535,11 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3908,13 +4542,11 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          let mut extra_lines = 0u64;
          let mut any_has_entity = false;
          let mut all_vals_ascii = true;
@@ -1932,7 +1940,7 @@ index 236569e..712764a 100644
              while i < bytes.len() {
                  match bytes[i] {
                      b' ' | b'\t' | b'\x0C' => i += 1,
-@@ -3948,17 +4573,9 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3948,17 +4580,9 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              }
 
              let attr_start = i;
@@ -1953,7 +1961,7 @@ index 236569e..712764a 100644
              let attr_end = i;
              if attr_end == attr_start || i >= bytes.len() {
                  return None;
-@@ -4011,8 +4628,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4011,8 +4635,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      i += 1;
                      let vs = i;
                      loop {
@@ -1968,7 +1976,7 @@ index 236569e..712764a 100644
                          i += run;
                          if Sink::TRACK_LINES {
                              extra_lines += n_lines;
-@@ -4020,25 +4641,27 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4020,25 +4648,27 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                          if !is_ascii {
                              all_vals_ascii = false;
                          }
@@ -2007,7 +2015,7 @@ index 236569e..712764a 100644
                          return None;
                      }
                      (vs, ve)
-@@ -4046,20 +4669,23 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4046,20 +4676,23 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      // Unquoted attribute value (`href=#foo`, `colspan=2`): bail on any HTML5
                      // parse-error char, entity `&`, `\r`, `\0`, or empty value (`>`).
                      let vs = i;
@@ -2042,7 +2050,7 @@ index 236569e..712764a 100644
                          return None;
                      }
                      (vs, i)
-@@ -4074,20 +4700,20 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4074,20 +4707,20 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
 
              // Reject duplicate attributes (fall back to state machine for error/flag parity).
              let new_len = attr_end - attr_start;
@@ -2076,7 +2084,7 @@ index 236569e..712764a 100644
              any_has_entity |= val_has_entity;
              attr_spans.push((
                  attr_start as u32,
-@@ -4099,96 +4725,22 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4099,96 +4732,22 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              ));
          }
 
