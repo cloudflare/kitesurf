@@ -112,18 +112,53 @@ impl Addition {
     };
 }
 
+const NO_SLOT: u32 = u32::MAX;
+
+#[inline(always)]
+fn pack_slot(slot: Option<PropSlot>) -> u32 {
+    let Some(slot) = slot else { return NO_SLOT };
+    u32::from(slot.offset) | (u32::from(slot.flags.0) << 16)
+}
+
+#[inline(always)]
+fn unpack_slot(packed: u32) -> Option<PropSlot> {
+    (packed != NO_SLOT).then_some(PropSlot {
+        offset: packed as u16,
+        flags: crate::shape::PropertyFlags((packed >> 16) as u8),
+    })
+}
+
+#[derive(Clone, Copy)]
+struct MegaMiss {
+    obj: u32,
+    shape: ShapeId,
+    atom: Atom,
+    proto: u32,
+    epoch: u32,
+}
+
+impl MegaMiss {
+    const EMPTY: Self = Self {
+        obj: 0,
+        shape: ShapeId::EMPTY,
+        atom: Atom(0),
+        proto: 0,
+        epoch: 0,
+    };
+}
+
 /// Where a shape has a property, if at all. A shape never changes and no other one gets its
 /// number, so unlike everything else here this never becomes wrong.
 #[derive(Clone, Copy)]
 pub(super) struct Place {
     pub(super) subject: u64,
-    slot: Option<PropSlot>,
+    slot: u32,
 }
 
 impl Place {
     const EMPTY: Self = Self {
         subject: 0,
-        slot: None,
+        slot: NO_SLOT,
     };
 }
 
@@ -164,6 +199,7 @@ pub(crate) struct ProtoCache {
     getters: Option<Box<[GetterEntry]>>,
     typed_lengths: Option<Box<[TypedLengthEntry]>>,
     getter_misses: u64,
+    mega_miss: MegaMiss,
 }
 
 fn table<T: Copy, const N: usize>(slot: &mut Option<Box<[T]>>, empty: T) -> &mut [T] {
@@ -189,6 +225,7 @@ impl ProtoCache {
             getters: None,
             typed_lengths: None,
             getter_misses: 0,
+            mega_miss: MegaMiss::EMPTY,
         }
     }
 
@@ -210,6 +247,7 @@ impl ProtoCache {
         clear_table(&mut self.getters, GetterEntry::EMPTY);
         clear_table(&mut self.typed_lengths, TypedLengthEntry::EMPTY);
         self.getter_misses = 0;
+        self.mega_miss = MegaMiss::EMPTY;
     }
 
     #[cfg(test)]
@@ -249,26 +287,59 @@ pub(super) fn index_of(id: u32, atom: Atom) -> usize {
 
 /// Finds a property of a shape. A site that has met more shapes than it can hold asks this
 /// every time, and searching the shape itself takes several times as long.
-#[inline]
-pub(crate) fn place(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot> {
+#[inline(never)]
+fn place_packed(vm: &mut Vm, shape: ShapeId, atom: Atom) -> u32 {
     if !shape.is_dynamic() {
-        return None;
+        return NO_SLOT;
     }
     let subject = subject(shape.0, atom);
     let index = index_of(shape.0, atom) & !1;
     if let Some(places) = vm.proto_cache.places.as_deref() {
-        for way in [index, index ^ 1] {
-            let known = places[way];
-            if known.subject == subject {
-                return known.slot;
-            }
+        let first = places[index];
+        if first.subject == subject {
+            return first.slot;
+        }
+        let second = places[index ^ 1];
+        if second.subject == subject {
+            return second.slot;
         }
     }
-    let slot = vm.heap.shapes.lookup(shape, atom);
+    place_miss(vm, shape, atom, subject, index)
+}
+
+#[cold]
+#[inline(never)]
+fn place_miss(vm: &mut Vm, shape: ShapeId, atom: Atom, subject: u64, index: usize) -> u32 {
+    let slot = pack_slot(vm.heap.shapes.lookup(shape, atom));
     let places = table::<Place, ENTRIES>(&mut vm.proto_cache.places, Place::EMPTY);
-    places[index ^ 1] = places[index];
+    let prev = places[index].subject;
+    if prev != 0 && prev != subject {
+        places[index ^ 1] = places[index];
+    }
     places[index] = Place { subject, slot };
     slot
+}
+
+#[inline(always)]
+pub(crate) fn place(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot> {
+    unpack_slot(place_packed(vm, shape, atom))
+}
+
+#[inline(always)]
+pub(crate) fn probe_place(vm: &Vm, shape: ShapeId, atom: Atom) -> Option<Option<PropSlot>> {
+    if !shape.is_dynamic() {
+        return Some(None);
+    }
+    let places = vm.proto_cache.places.as_deref()?;
+    let subject = subject(shape.0, atom);
+    let index = index_of(shape.0, atom) & !1;
+    for way in [index, index ^ 1] {
+        let known = places[way];
+        if known.subject == subject {
+            return Some(unpack_slot(known.slot));
+        }
+    }
+    None
 }
 
 #[inline(never)]
@@ -511,7 +582,7 @@ fn probe_or_search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
 
 #[inline(never)]
 fn search_value(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
-    match search(vm, start, atom) {
+    match search_after_entries_miss(vm, start, atom) {
         Some(Found::Data(value)) => value,
         _ => Value::EMPTY,
     }
@@ -522,6 +593,11 @@ fn search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Found> {
     if let Some(value) = probe::<Value, ENTRIES>(vm, &vm.proto_cache.entries, start, atom) {
         return Some(Found::Data(value));
     }
+    search_after_entries_miss(vm, start, atom)
+}
+
+#[inline(never)]
+fn search_after_entries_miss(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Found> {
     if let Some(accessor) = probe::<Accessor, ACCESSORS>(vm, &vm.proto_cache.accessors, start, atom)
     {
         return Some(Found::Accessor(accessor));
@@ -702,19 +778,20 @@ pub(crate) fn lookup(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Value> {
 /// Dictionaries all have the same shape, and a full site has no room for another one. In both
 /// cases the shape decides nothing, so the receiver itself is searched before its prototypes.
 #[inline(always)]
-pub(super) fn find_by_name(vm: &mut Vm, id: ObjectId, atom: Atom) -> Value {
+fn find_by_name_inner<const MEGA: bool>(vm: &mut Vm, id: ObjectId, atom: Atom) -> Value {
     let header = vm.heap.header(id);
     if computes_properties(header) {
         return Value::EMPTY;
     }
-    // Only functions have a say in what their own `prototype` is. For all other names the place
-    // of the property is the whole answer, and that is what most sites get here for.
+    let empty = header.shape == ShapeId::EMPTY && header.kind == ObjectKind::Ordinary;
     let missing = if header.shape.is_dynamic() && atom != vm.atom_prototype {
         match place(vm, header.shape, atom) {
             Some(slot) if slot.flags.is_accessor() => return Value::EMPTY,
             Some(slot) => return read_own_slot(vm, id, header, slot.offset),
             None => !creates_on_first_use(vm, header, atom),
         }
+    } else if empty && atom != vm.atom_prototype {
+        true
     } else {
         match own_property(vm, id, header, atom) {
             Own::Found(Found::Data(value)) => return value,
@@ -722,10 +799,96 @@ pub(super) fn find_by_name(vm: &mut Vm, id: ObjectId, atom: Atom) -> Value {
             Own::Missing => true,
         }
     };
-    match header.proto {
-        Some(start) if missing => probe_or_search(vm, start, atom),
-        _ => Value::EMPTY,
+    let Some(start) = header.proto.filter(|_| missing) else {
+        return Value::EMPTY;
+    };
+    if MEGA && (header.shape.is_dynamic() || empty) {
+        if let Some(value) = probe::<Value, ENTRIES>(vm, &vm.proto_cache.entries, start, atom) {
+            return value;
+        }
+        return search_mega_miss(vm, id, header.shape, start, atom);
     }
+    probe_or_search(vm, start, atom)
+}
+
+#[inline(always)]
+pub(super) fn find_by_name(vm: &mut Vm, id: ObjectId, atom: Atom) -> Value {
+    find_by_name_inner::<false>(vm, id, atom)
+}
+
+#[inline(always)]
+pub(super) fn find_by_name_mega(vm: &mut Vm, id: ObjectId, atom: Atom) -> Value {
+    find_by_name_inner::<true>(vm, id, atom)
+}
+
+#[inline(never)]
+fn search_mega_miss(
+    vm: &mut Vm,
+    id: ObjectId,
+    shape: ShapeId,
+    start: ObjectId,
+    atom: Atom,
+) -> Value {
+    let miss = MegaMiss {
+        obj: id.raw(),
+        shape,
+        atom,
+        proto: start.raw(),
+        epoch: vm.heap.shapes.global_proto_epoch() as u32,
+    };
+    if probe::<Accessor, ACCESSORS>(vm, &vm.proto_cache.accessors, start, atom).is_some() {
+        vm.proto_cache.mega_miss = miss;
+        return Value::EMPTY;
+    }
+    let Some((owner, found)) = resolve(vm, start, atom) else {
+        return Value::EMPTY;
+    };
+    watch(vm, start, owner);
+    let above = owner != Some(start);
+    let key = Key {
+        subject: subject(start.raw(), atom),
+        epoch: epoch(vm, start, above),
+        above,
+    };
+    let cache = &mut vm.proto_cache;
+    match found {
+        Found::Data(value) => {
+            let entries = table::<Entry<Value>, ENTRIES>(&mut cache.entries, Entry::<Value>::EMPTY);
+            insert::<Value, ENTRIES>(entries, start, atom, Entry { key, value });
+            value
+        }
+        Found::Accessor(value) => {
+            let accessors =
+                table::<Entry<Accessor>, ACCESSORS>(&mut cache.accessors, Entry::<Accessor>::EMPTY);
+            insert::<Accessor, ACCESSORS>(accessors, start, atom, Entry { key, value });
+            cache.mega_miss = miss;
+            Value::EMPTY
+        }
+    }
+}
+
+/// Returns the cached JS getter target handed off by a megamorphic read miss on `(id, atom)`.
+/// Clears the handoff slot and checks shape, prototype, and epoch so stale misses never match.
+pub(crate) fn mega_accessor_target(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: Atom,
+) -> Option<crate::vm::call::Target> {
+    let miss = vm.proto_cache.mega_miss;
+    if miss.obj != id.raw() || miss.atom != atom {
+        return None;
+    }
+    vm.proto_cache.mega_miss = MegaMiss::EMPTY;
+    let header = vm.heap.header(id);
+    let proto = header.proto?;
+    if header.shape != miss.shape
+        || proto.raw() != miss.proto
+        || vm.heap.shapes.global_proto_epoch() as u32 != miss.epoch
+    {
+        return None;
+    }
+    let pair_base = (index_of(proto.raw(), atom) & (GETTERS - 1)) & !1;
+    accessor_target_at(vm, header, id, atom, pair_base as u32, false)
 }
 
 /// Unlike `lookup`, this tells an accessor apart from an answer that has to be computed. Only

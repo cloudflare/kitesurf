@@ -7,7 +7,7 @@ use crate::value::ChunkId;
 
 use super::super::Vm;
 
-const LEN: usize = 256;
+const LEN: usize = 1024;
 const MASK: usize = LEN - 1;
 
 #[repr(C)]
@@ -160,6 +160,34 @@ mod tests {
             lazy.eval_script("function f(x) { return x * 2 } f(3) + f.call(null, 4)")
                 .expect("lazy"),
             "14"
+        );
+    }
+
+    #[test]
+    fn call_cache_handles_more_than_256_distinct_functions_and_eviction() {
+        let mut engine = Engine::new().expect("engine");
+        let total = engine
+            .eval_script(
+                "(() => {
+                    const fns = [];
+                    for (let i = 0; i < 300; i++) {
+                        fns.push(new Function('x', 'return x + ' + i));
+                    }
+                    let sum = 0;
+                    for (let r = 0; r < 3; r++) {
+                        for (let i = 0; i < fns.length; i++) sum += fns[i](1);
+                    }
+                    return sum;
+                })()",
+            )
+            .expect("300 functions");
+        assert_eq!(total, "135450");
+        engine.realm_mut().vm.chunks.note_eviction();
+        assert_eq!(
+            engine
+                .eval_script("(() => { function add(x) { return x + 9 } return add(3) })()")
+                .expect("after eviction"),
+            "12"
         );
     }
 }

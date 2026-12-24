@@ -25,7 +25,8 @@ pub(crate) use index_cache::{inherits_no_index, inherits_no_index_at, inherits_n
 use proto_cache::Accessor;
 pub(crate) use proto_cache::{
     Found, GETTER_SLOTS, ProtoCache, accessor_target_at, answered_by_kind, describe, find,
-    inherited, lookup, note_getter_miss, place, record_accessor, watch,
+    inherited, lookup, mega_accessor_target, note_getter_miss, place, probe_place, record_accessor,
+    watch,
 };
 pub(super) use super::ic_cold::{get_elem_by_name, set_elem_by_name};
 pub(crate) use super::ic_cold::{get_elem_slow, get_prop_ic, read_prop_ic, set_elem_slow, set_prop_ic};
@@ -632,7 +633,7 @@ fn view_elsewhere(vm: &mut Vm, aux: u32, shape: ShapeId, atom: Atom, id: ObjectI
         return read_typed_length_inline(vm, aux, atom, id, proto);
     }
     if kind == IcKind::Megamorphic as u32 && aux >> 8 != 0 {
-        proto_cache::find_by_name(vm, id, atom)
+        proto_cache::find_by_name_mega(vm, id, atom)
     } else {
         Value::EMPTY
     }

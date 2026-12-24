@@ -13,8 +13,8 @@ use super::super::{OpResult, Vm, exception, property};
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{MAX_CALL_DEPTH, NO_RESULT};
 use super::super::ic::{
-    Entered, GETTER_SLOTS, accessor_target_at, cached_getter, cached_setter, note_getter_miss,
-    pic_accessor_slot, record_accessor, store_accessor_slot,
+    Entered, GETTER_SLOTS, accessor_target_at, cached_getter, cached_setter, mega_accessor_target,
+    note_getter_miss, pic_accessor_slot, record_accessor, store_accessor_slot,
 };
 use super::start::{Place, Target, find_plain, push};
 
@@ -206,7 +206,8 @@ fn enter_poly_accessor(
     argument: Option<Value>,
     dest: u16,
 ) -> bool {
-    if cache.aux != IcKind::Polymorphic as u32 {
+    let mega = cache.aux & 0xFF == IcKind::Megamorphic as u32 && argument.is_none();
+    if !mega && cache.aux != IcKind::Polymorphic as u32 {
         return false;
     }
     let Some(id) = object.as_object() else {
@@ -216,14 +217,17 @@ fn enter_poly_accessor(
     if is_setter && vm.global_object == Some(id) {
         return false;
     }
-    let Some(slot) = pic_accessor_slot(vm, chunk, cache.slot_or_pic, vm.heap.shape_of(id)) else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    let Some(target) = accessor_target_at(vm, header, id, cache.atom, slot, is_setter) else {
-        if slot < GETTER_SLOTS {
+    let Some(target) = (if mega {
+        mega_accessor_target(vm, id, cache.atom)
+    } else {
+        let slot = pic_accessor_slot(vm, chunk, cache.slot_or_pic, vm.heap.shape_of(id));
+        let h = vm.heap.header(id);
+        let target = slot.and_then(|s| accessor_target_at(vm, h, id, cache.atom, s, is_setter));
+        if target.is_none() && slot.is_some_and(|s| s < GETTER_SLOTS) {
             note_getter_miss(vm);
         }
+        target
+    }) else {
         return false;
     };
     let base = vm.register_top();
@@ -241,7 +245,8 @@ fn cache_entered_accessor(
     target: Target,
     is_setter: bool,
 ) {
-    if cache.aux != IcKind::Accessor as u32 && cache.aux != IcKind::Polymorphic as u32 {
+    let mega = !is_setter && cache.aux & 0xFF == IcKind::Megamorphic as u32;
+    if !mega && cache.aux != IcKind::Accessor as u32 && cache.aux != IcKind::Polymorphic as u32 {
         return;
     }
     let Some(id) = object.as_object() else {
