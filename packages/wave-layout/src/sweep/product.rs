@@ -4,8 +4,6 @@
 
 //! The product bridge: lay a page out with the sweep and write its fragments in record order.
 
-use std::fmt::Write as _;
-
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use style::selector_parser::PseudoElement;
@@ -163,8 +161,8 @@ impl LayoutEngine {
     /// The last layout's engine, reason, block count and leaf counts as JSON.
     pub fn layout_report(&self) -> String {
         let (used, reason) = match &self.records {
-            Some(_) => ("records", String::new()),
-            None => ("old", self.record_fallback.clone().unwrap_or_default()),
+            Some(_) => ("records", ""),
+            None => ("old", self.record_fallback.as_deref().unwrap_or_default()),
         };
         let (blocks, leaves) = match &self.records {
             Some(layout) => (
@@ -173,10 +171,16 @@ impl LayoutEngine {
             ),
             None => (0, String::from("{}")),
         };
-        format!(
-            "{{\"used\":\"{used}\",\"reason\":\"{}\",\"blocks\":{blocks},\"leaves\":{leaves}}}",
-            escape(&reason)
-        )
+        let mut out = String::from("{\"used\":\"");
+        out.push_str(used);
+        out.push_str("\",\"reason\":\"");
+        escape(reason, &mut out);
+        out.push_str("\",\"blocks\":");
+        push_number(&mut out, blocks);
+        out.push_str(",\"leaves\":");
+        out.push_str(&leaves);
+        out.push('}');
+        out
     }
 
     fn write_fragments(
@@ -248,27 +252,15 @@ impl LayoutEngine {
                 }
             }
         }
-        let atomic_records = if records.atomics.is_empty() {
-            if records
-                .blocks
-                .live()
-                .any(|(_, block)| block.flags & RECORD_ATOMIC != 0)
-            {
-                return Err("atomic".to_string());
-            }
-            Vec::new()
-        } else {
-            let collected: Vec<u32> = records
-                .blocks
-                .live()
-                .filter(|(_, block)| block.flags & RECORD_ATOMIC != 0)
-                .map(|(id, _)| id)
-                .collect();
-            if collected.len() != records.atomics.len() {
-                return Err("atomic".to_string());
-            }
-            collected
-        };
+        let atomic_records: Vec<u32> = records
+            .blocks
+            .live()
+            .filter(|(_, block)| block.flags & RECORD_ATOMIC != 0)
+            .map(|(id, _)| id)
+            .collect();
+        if atomic_records.len() != records.atomics.len() {
+            return Err("atomic".to_string());
+        }
         let mut frag_of: Vec<Option<FragmentId>> = vec![None; block_count];
         let mut content_widths = vec![0.0f32; block_count];
         let mut skip_until = 0u32;
@@ -303,10 +295,8 @@ impl LayoutEngine {
                             let style = boxes.style_by_id(
                                 boxes.get(box_id).ok_or_else(|| "box".to_string())?.style_id,
                             );
-                            let parent_width = (block.parent != NO_RECORD)
-                                .then(|| content_widths.get(block.parent as usize).copied())
-                                .flatten()
-                                .unwrap_or(viewport.width);
+                            let parent_width =
+                                parent_width(block, &content_widths).unwrap_or(viewport.width);
                             (
                                 box_id,
                                 island_space(doc, style, block, parent_width, viewport),
@@ -338,19 +328,13 @@ impl LayoutEngine {
                 let box_id = box_of[id as usize].ok_or_else(|| "box".to_string())?;
                 let node = boxes.get(box_id).ok_or_else(|| "box".to_string())?;
                 let style = boxes.style_by_id(node.style_id);
-                let cb_width = (block.parent != NO_RECORD)
-                    .then(|| content_widths.get(block.parent as usize).copied())
-                    .flatten()
-                    .unwrap_or(viewport.width);
+                let cb_width = parent_width(block, &content_widths).unwrap_or(viewport.width);
                 let edges = resolve_edges(style, cb_width, style.writing_mode, style.direction);
                 content_widths[id as usize] = content_width(&edges, block.width);
                 let margin = record_margin(style, block, cb_width);
                 let mut rect = block.rect();
                 if boxes.split_block_node(box_id).is_some() {
-                    if let Some(width) = (block.parent != NO_RECORD)
-                        .then(|| content_widths.get(block.parent as usize).copied())
-                        .flatten()
-                    {
+                    if let Some(width) = parent_width(block, &content_widths) {
                         rect.width = width;
                     }
                 }
@@ -652,17 +636,27 @@ fn run_sweep<'a>(
     Ok(())
 }
 
+fn parent_width(block: &BlockRecord, widths: &[f32]) -> Option<f32> {
+    if block.parent == NO_RECORD {
+        return None;
+    }
+    widths.get(block.parent as usize).copied()
+}
+
 fn paragraph_slice<'a>(para_start: &[u32], para_list: &'a [u32], block: u32) -> &'a [u32] {
     let start = para_start.get(block as usize).copied().unwrap_or(0) as usize;
     let end = para_start.get(block as usize + 1).copied().unwrap_or(0) as usize;
     para_list.get(start..end).unwrap_or(&[])
 }
 
+fn find_by_key<T>(list: &[T], key: u32, key_of: impl Fn(&T) -> u32) -> Option<(usize, &T)> {
+    let at = list.partition_point(|item| key_of(item) < key);
+    let item = list.get(at)?;
+    (key_of(item) == key).then_some((at, item))
+}
+
 fn atomic_slot(records: &Records, paragraph: u32) -> Option<usize> {
-    let ranges = &records.atomic_ranges;
-    let at = ranges.partition_point(|range| range.paragraph < paragraph);
-    let range = ranges.get(at)?;
-    (range.paragraph == paragraph).then_some(at)
+    find_by_key(&records.atomic_ranges, paragraph, |range| range.paragraph).map(|(at, _)| at)
 }
 
 fn register_paragraph_nodes(
@@ -741,36 +735,22 @@ fn paragraph_space(
 }
 
 fn leaf_space_at(records: &Records, record: u32) -> Option<(BoxId, &ConstraintSpace)> {
-    let at = records
-        .leaf_spaces
-        .partition_point(|&(id, _, _)| id < record);
-    records
-        .leaf_spaces
-        .get(at)
-        .filter(|&&(id, _, _)| id == record)
-        .map(|&(_, box_id, ref space)| (box_id, space))
+    find_by_key(&records.leaf_spaces, record, |&(id, _, _)| id)
+        .map(|(_, entry)| (entry.1, &entry.2))
 }
 
 fn paragraph_overflow(records: &Records, paragraph: u32) -> Option<&ParagraphOverflow> {
-    let at = records
-        .paragraph_overflows
-        .partition_point(|overflow| overflow.paragraph < paragraph);
-    records
-        .paragraph_overflows
-        .get(at)
-        .filter(|overflow| overflow.paragraph == paragraph)
+    find_by_key(&records.paragraph_overflows, paragraph, |o| o.paragraph)
+        .map(|(_, overflow)| overflow)
 }
 
 fn union(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
-    let x = a.x.min(b.x);
-    let y = a.y.min(b.y);
-    let right = (a.x + a.width).max(b.x + b.width);
-    let bottom = (a.y + a.height).max(b.y + b.height);
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
     PhysicalRect {
         x,
         y,
-        width: right - x,
-        height: bottom - y,
+        width: (a.x + a.width).max(b.x + b.width) - x,
+        height: (a.y + a.height).max(b.y + b.height) - y,
     }
 }
 
@@ -875,8 +855,27 @@ fn is_clean(doc: &Document) -> bool {
         && !doc.has_dirty_layout_descendants(doc.root())
 }
 
-fn escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+/// Push a quoted JSON string with its control characters escaped.
+pub(super) fn escape(text: &str, out: &mut String) {
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let hex = b"0123456789abcdef";
+                let value = c as u32;
+                out.push_str("\\u00");
+                out.push(hex[(value >> 4) as usize & 15] as char);
+                out.push(hex[value as usize & 15] as char);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 fn json_map(map: &std::collections::BTreeMap<String, usize>) -> String {
@@ -885,10 +884,31 @@ fn json_map(map: &std::collections::BTreeMap<String, usize>) -> String {
         if index > 0 {
             out.push(',');
         }
-        let _ = write!(out, "\"{}\":{value}", escape(key));
+        out.push('"');
+        escape(key, &mut out);
+        out.push_str("\":");
+        push_number(&mut out, *value);
     }
     out.push('}');
     out
+}
+
+/// Push a number in decimal without the formatting machinery.
+pub(super) fn push_number(out: &mut String, value: usize) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut left = value;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (left % 10) as u8;
+        left /= 10;
+        if left == 0 {
+            break;
+        }
+    }
+    for &digit in &digits[at..] {
+        out.push(digit as char);
+    }
 }
 
 struct BoxWalk<'a> {

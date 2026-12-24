@@ -292,15 +292,15 @@ impl<T> Chunks<T> {
     }
 
     pub(super) fn dense(&self) -> bool {
-        let mut count = 0usize;
-        for (at, chunk) in self.chunks.iter().enumerate() {
-            let want = Self::PER_CHUNK.min(self.len.saturating_sub(at * Self::PER_CHUNK));
+        let mut left = self.len;
+        for chunk in &self.chunks {
+            let want = Self::PER_CHUNK.min(left);
             if chunk.len() != want {
                 return false;
             }
-            count += chunk.len();
+            left -= want;
         }
-        count == self.len
+        left == 0
     }
 
     /// Replace a block range by another chunk list. The tail is re-chunked because

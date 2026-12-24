@@ -187,19 +187,6 @@ pub struct BoxMetadata {
     pub has_natural_size: bool,
 }
 
-impl BoxMetadata {
-    /// Whether this metadata matches the default (no replaced dims, span 1x1).
-    pub fn is_default_spans(&self) -> bool {
-        self.natural_width.is_none()
-            && self.natural_height.is_none()
-            && self.aspect_ratio.is_none()
-            && self.col_span == 1
-            && self.row_span == 1
-            && !self.is_form_control
-            && !self.has_natural_size
-    }
-}
-
 /// Flag on [`BoxNode::flags`] indicating its inline/text subtree is read directly from `Document`.
 pub const BOX_FLAG_INLINE_DOM_DIRECT: u8 = 1;
 
@@ -536,7 +523,14 @@ impl BoxTree {
     /// Store non-default metadata and return its side-table index.
     #[inline]
     pub fn push_meta(&mut self, meta: BoxMetadata) -> u32 {
-        if meta.is_default_spans() {
+        let is_default = meta.natural_width.is_none()
+            && meta.natural_height.is_none()
+            && meta.aspect_ratio.is_none()
+            && meta.col_span == 1
+            && meta.row_span == 1
+            && !meta.is_form_control
+            && !meta.has_natural_size;
+        if is_default {
             return NO_EXTRA;
         }
         let idx = u32::try_from(self.meta_table.len()).expect("box meta table exceeded u32");
@@ -738,13 +732,11 @@ impl BoxTree {
         if node.kind != BoxKind::Text || node.is_outside_marker() {
             return false;
         }
-        let marker = self.pseudo_sources.get(&id).is_some_and(|source| {
-            matches!(
-                source.pseudo,
-                PseudoElement::Marker | PseudoElement::PickerIcon
-            )
-        });
-        marker
+        let is_marker = matches!(
+            self.pseudo_sources.get(&id).map(|source| source.pseudo),
+            Some(PseudoElement::Marker | PseudoElement::PickerIcon)
+        );
+        is_marker
             && matches!(
                 self.style_by_id(node.style_id).list_style_type(),
                 ListStyleType::Disc
@@ -796,13 +788,13 @@ impl BoxTree {
     #[inline]
     pub fn synthetic_text_of(&self, node: &BoxNode) -> Option<&str> {
         let is_synthetic = node.kind == BoxKind::Text && node.flags & BOX_FLAG_TEXT_SLICE == 0;
-        if is_synthetic && node.extra_idx != NO_EXTRA {
-            self.synthetic_texts
-                .get(node.extra_idx as usize)
-                .map(String::as_str)
-        } else {
-            None
-        }
+        (is_synthetic && node.extra_idx != NO_EXTRA)
+            .then(|| {
+                self.synthetic_texts
+                    .get(node.extra_idx as usize)
+                    .map(String::as_str)
+            })
+            .flatten()
     }
 
     /// Borrow text for `node`, reading directly from `doc` for DOM text nodes.

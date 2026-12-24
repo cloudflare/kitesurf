@@ -5,8 +5,6 @@
 //! Checks that the dirty marks of an edit explain every difference between the old sweep and a
 //! fresh one.
 
-use std::fmt::Write as _;
-
 use rustc_hash::{FxHashMap, FxHashSet};
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Damage, Document, NodeId};
@@ -17,7 +15,8 @@ use super::island::{node_boxes, Islands, OldLayout};
 use super::probe::{node_map, SweepProbe};
 use super::record::{RECORD_DEAD, NO_RECORD};
 use super::styles::Styles;
-use super::update::{self, Outcome};
+use super::product::{escape, push_number};
+use super::update::Outcome;
 use super::verify::{self, Difference};
 use super::walk::{Records, State, Sweep};
 use crate::fc::inline::LineFinder;
@@ -93,10 +92,10 @@ pub fn debug_update(
 ) -> String {
     let outcome = probe.apply_update(engine, doc, text, marks.marks(), None);
     let (covered, reason) = match outcome {
-        Outcome::Covered => (true, ""),
-        Outcome::NotCovered(reason) => (false, reason),
+        Outcome::Covered => ("true", ""),
+        Outcome::NotCovered(reason) => ("false", reason),
     };
-    format!("{{\"covered\":{covered},\"reason\":\"{reason}\"}}")
+    ["{\"covered\":", covered, ",\"reason\":\"", reason, "\"}"].concat()
 }
 
 fn sweep_records(engine: &LayoutEngine, doc: &Document, text: &mut TextContext) -> Records {
@@ -129,8 +128,7 @@ fn covered(
     old: &Records,
     index: u32,
 ) -> bool {
-    let index_usize = index as usize;
-    if marked[index_usize] || ancestor[index_usize] || descendant[index_usize] {
+    if marked[index as usize] || ancestor[index as usize] || descendant[index as usize] {
         return true;
     }
     old.blocks
@@ -147,10 +145,7 @@ fn old_block_of(
     index_of: &FxHashMap<NodeId, u32>,
     doc: &Document,
 ) -> Option<u32> {
-    if let Some(&index) = index_of.get(&diff.node) {
-        return Some(index);
-    }
-    let mut current = flat_parent(doc, diff.node);
+    let mut current = Some(diff.node);
     while let Some(id) = current {
         if let Some(&index) = index_of.get(&id) {
             return Some(index);
@@ -158,24 +153,6 @@ fn old_block_of(
         current = flat_parent(doc, id);
     }
     None
-}
-
-fn escape(text: &str, out: &mut String) {
-    out.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 fn tag_of(doc: &Document, node: NodeId) -> &str {
@@ -192,11 +169,10 @@ fn check_records(
 ) -> String {
     let differences = verify::compare(old, new);
     let n = old.blocks.len() as usize;
-    let mut marked = vec![false; n];
     // A BELOW mark names a changed record below, so a sibling branch's shifts are explained.
-    for (index, byte) in marks.marks.bytes.iter().enumerate() {
-        marked[index] = *byte != 0;
-    }
+    let marked: Vec<bool> = (0..n)
+        .map(|index| marks.marks.bytes.get(index).is_some_and(|byte| *byte != 0))
+        .collect();
     let mut ancestor = vec![false; n];
     for index in 0..old.blocks.len() {
         let Some(block) = old.blocks.get(index) else {
@@ -227,26 +203,14 @@ fn check_records(
     let mut missing = Vec::new();
     let mut changed_blocks: FxHashSet<u32> = FxHashSet::default();
     let mut changed_other: FxHashSet<u32> = FxHashSet::default();
-    for difference in &differences {
+    for (position, difference) in differences.iter().enumerate() {
         let index = old_block_of(difference, &marks.index_of, doc);
         match index {
-            Some(index) => {
-                changed_blocks.insert(index);
-            }
-            None => {
-                changed_other.insert(difference.node.raw());
-            }
-        }
-        let explained =
-            index.is_some_and(|index| covered(&marked, &ancestor, &descendant, old, index));
-        if !explained {
-            missing.push((
-                difference.node,
-                tag_of(doc, difference.node),
-                difference.field,
-                difference.old.clone(),
-                difference.new.clone(),
-            ));
+            Some(index) => changed_blocks.insert(index),
+            None => changed_other.insert(difference.node.raw()),
+        };
+        if !index.is_some_and(|index| covered(&marked, &ancestor, &descendant, old, index)) {
+            missing.push(position);
         }
     }
     let changed = changed_blocks.len() + changed_other.len();
@@ -259,34 +223,51 @@ fn check_records(
         children_marks += u32::from(byte & dirty::CHILDREN != 0);
         below_marks += u32::from(byte & dirty::BELOW != 0);
     }
-    let mut out = String::from("{");
-    let _ = write!(out, "\"edit\":");
+    let mut out = String::from("{\"edit\":");
     escape(edit, &mut out);
-    let _ = write!(
-        out,
-        ",\"marks\":{any_marks},\"dirty\":{dirty_marks},\"text\":{text_marks},\
-         \"children\":{children_marks},\"below\":{below_marks},\
-         \"roots\":{},\"counters\":{},\"changed\":{changed},\"differences\":{},\
-         \"capped\":{},\"missing\":[",
-        marks.marks.roots.len(),
-        marks.marks.counters,
-        differences.len(),
-        differences.len() >= 50,
-    );
-    for (position, (node, tag, field, old_value, new_value)) in missing.iter().enumerate() {
-        if position > 0 {
+    for (key, value) in [
+        ("marks", any_marks),
+        ("dirty", dirty_marks),
+        ("text", text_marks),
+        ("children", children_marks),
+        ("below", below_marks),
+        ("roots", marks.marks.roots.len() as u32),
+    ] {
+        out.push_str(",\"");
+        out.push_str(key);
+        out.push_str("\":");
+        push_number(&mut out, value as usize);
+    }
+    out.push_str(",\"counters\":");
+    out.push_str(flag(marks.marks.counters));
+    out.push_str(",\"changed\":");
+    push_number(&mut out, changed);
+    out.push_str(",\"differences\":");
+    push_number(&mut out, differences.len());
+    out.push_str(",\"capped\":");
+    out.push_str(flag(differences.len() >= 50));
+    out.push_str(",\"missing\":[");
+    for (at, &position) in missing.iter().enumerate() {
+        if at > 0 {
             out.push(',');
         }
-        let _ = write!(out, "{{\"node\":{},\"tag\":", node.raw());
-        escape(tag, &mut out);
-        let _ = write!(out, ",\"field\":");
-        escape(field, &mut out);
-        let _ = write!(out, ",\"old\":");
-        escape(old_value, &mut out);
-        let _ = write!(out, ",\"new\":");
-        escape(new_value, &mut out);
+        let difference = &differences[position];
+        out.push_str("{\"node\":");
+        push_number(&mut out, difference.node.raw() as usize);
+        out.push_str(",\"tag\":");
+        escape(tag_of(doc, difference.node), &mut out);
+        out.push_str(",\"field\":");
+        escape(difference.field, &mut out);
+        out.push_str(",\"old\":");
+        escape(&difference.old, &mut out);
+        out.push_str(",\"new\":");
+        escape(&difference.new, &mut out);
         out.push('}');
     }
     out.push_str("]}");
     out
+}
+
+fn flag(value: bool) -> &'static str {
+    ["false", "true"][usize::from(value)]
 }
