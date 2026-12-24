@@ -43,7 +43,6 @@ use std::mem::size_of;
 use std::num::NonZeroU32;
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use smallvec::SmallVec;
 use style::selector_parser::PseudoElement;
 use wave_dom::{Damage, Document, NodeId};
 use wave_text::fonts::FontRegistry;
@@ -162,9 +161,9 @@ pub struct LayoutEngine {
     /// Where no text near the screen lacked its lines when a frame last looked for some. All that
     /// moves boxes or drops lines has to forget it.
     shaped_view: Option<TextView>,
-    /// Fragments whose subtree holds an evicted inline fragment, for the reshape walk. Only
-    /// trusted while `shaped_view` is set, which the page clears when the tree changes.
-    evicted_subtrees: Option<FxHashSet<FragmentId>>,
+    /// Evicted inline fragments of the current tree and the frames they move in. Only trusted
+    /// while `shaped_view` is set, which the page clears when the tree changes.
+    evicted_inlines: Option<EvictedInlines>,
     places: OnceCell<Places>,
     /// The sweep's records when it laid out the current page, or `None` for the old layout.
     records: Option<Box<sweep::RecordLayout>>,
@@ -181,6 +180,53 @@ struct TextView {
     scroll: ScrollState,
     keep_extent: Option<(f32, f32)>,
     is_eviction_disabled: bool,
+}
+
+/// An evicted inline fragment that only the root scroll moves, with its layout y and height.
+#[derive(Clone, Copy, Debug)]
+struct SimpleEvicted {
+    id: FragmentId,
+    y: f32,
+    height: f32,
+}
+
+/// Evicted inline fragments of the current tree, checked without a walk when only the root scroll
+/// changes. Fragments under a sticky, transform, clip or fixed box are found by a pruned walk.
+#[derive(Debug, Default)]
+struct EvictedInlines {
+    simple: Vec<SimpleEvicted>,
+    complex_ids: FragmentBits,
+    complex_subtrees: FragmentBits,
+}
+
+/// A dense bitset by fragment id. `slot_count` bounds every id that the tree gave out.
+#[derive(Debug, Default)]
+struct FragmentBits {
+    words: Vec<u64>,
+}
+
+impl FragmentBits {
+    fn insert(&mut self, id: FragmentId) -> bool {
+        let bit = id.index() as usize;
+        let Some(word) = self.words.get_mut(bit / 64) else {
+            return false;
+        };
+        let mask = 1u64 << (bit % 64);
+        let is_new = *word & mask == 0;
+        *word |= mask;
+        is_new
+    }
+
+    fn contains(&self, id: FragmentId) -> bool {
+        let bit = id.index() as usize;
+        self.words
+            .get(bit / 64)
+            .is_some_and(|word| word & (1u64 << (bit % 64)) != 0)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
 }
 
 /// State the old layout engine needs for the tail of a pass that the sweep did not finish.
@@ -1027,19 +1073,46 @@ impl LayoutEngine {
         if self.shaped_view.as_ref() == Some(&view) {
             return 0;
         }
-        let pruned = self.shaped_view.is_some() && self.evicted_subtrees.is_some();
-        let mut evicted = Vec::new();
-        let candidates = self.collect_reshape_candidates(pruned, &mut evicted);
-        if candidates.is_empty() {
-            if !pruned {
-                let subtrees = self.ancestors_of(&evicted);
-                self.evicted_subtrees = Some(subtrees);
+        let cached = if self.shaped_view.is_some() {
+            self.evicted_inlines.take()
+        } else {
+            self.evicted_inlines = None;
+            None
+        };
+        if let Some(cache) = cached {
+            let mut candidates = Vec::new();
+            let mut cut_columns = FxHashSet::default();
+            self.collect_cached_candidates(&cache, &mut cut_columns, &mut candidates);
+            if candidates.is_empty() {
+                self.evicted_inlines = Some(cache);
+                self.shaped_view = Some(view);
+                return 0;
             }
+            self.shaped_view = None;
+            if self.reshape_candidates(doc, text, candidates) == 0 {
+                return 0;
+            }
+        }
+        let mut cut_columns = FxHashSet::default();
+        let mut candidates = Vec::new();
+        let cache = self.collect_tree_evicted(&mut cut_columns, &mut candidates);
+        if candidates.is_empty() {
+            self.evicted_inlines = Some(cache);
             self.shaped_view = Some(view);
             return 0;
         }
         self.shaped_view = None;
-        self.evicted_subtrees = None;
+        self.reshape_candidates(doc, text, candidates)
+    }
+
+    /// Reshape the candidates of one view. The tree changes, so the caller rebuilds the evicted
+    /// list afterwards.
+    fn reshape_candidates(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        candidates: Vec<(FragmentId, f32, (f32, f32))>,
+    ) -> usize {
         let mut reshaped = 0usize;
         for (old_id, abs_y, reshape_band) in candidates {
             // Reshaping a paragraph lays out the inline blocks in it again. Reshaping their old
@@ -1063,7 +1136,7 @@ impl LayoutEngine {
         id: FragmentId,
     ) -> bool {
         self.shaped_view = None;
-        self.evicted_subtrees = None;
+        self.evicted_inlines = None;
         if self.ensure_columns_shaped(doc, text, id) {
             return true;
         }
@@ -1256,36 +1329,95 @@ impl LayoutEngine {
         }
     }
 
-    /// Call `visit` for every fragment, parents first, with the frame that it is in. It returns
+    /// The visit frame of a fragment, whether it is complex, and the frame its children see.
+    fn frame_for(
+        &self,
+        id: FragmentId,
+        fragment: &Fragment,
+        outer: BandFrame,
+        parent_complex: bool,
+        is_root: bool,
+        has_transforms: bool,
+    ) -> (BandFrame, bool, BandFrame) {
+        let complex = parent_complex
+            || fragment.is_fixed_position()
+            || matches!(fragment.payload(), FragmentPayload::Sticky(_))
+            || (has_transforms && self.fragments.transform(id).is_some())
+            || (!is_root && fragment.clips_overflow());
+        let frame = if complex {
+            self.band_frame_at(id, fragment, outer)
+        } else {
+            BandFrame {
+                y: outer.y + fragment.border_rect.y,
+                ..outer
+            }
+        };
+        let inside = if complex || is_root {
+            self.band_frame_inside(id, fragment, frame)
+        } else {
+            frame
+        };
+        (frame, complex, inside)
+    }
+
+    /// Call visit for every fragment, parents first, with the frame that it is in. It returns
     /// whether to go on inside the fragment.
-    fn visit_frames(&self, visit: impl FnMut(FragmentId, &Fragment, BandFrame) -> bool) {
-        self.visit_frames_where(visit, |_| true);
+    fn visit_frames(&self, mut visit: impl FnMut(FragmentId, &Fragment, BandFrame) -> bool) {
+        self.visit_frames_where(
+            |id, fragment, frame, _| visit(id, fragment, frame),
+            |_| true,
+        );
     }
 
     #[inline(never)]
     fn visit_frames_where(
         &self,
-        mut visit: impl FnMut(FragmentId, &Fragment, BandFrame) -> bool,
+        visit: impl FnMut(FragmentId, &Fragment, BandFrame, bool) -> bool,
+        descend: impl FnMut(FragmentId) -> bool,
+    ) {
+        let Some(root) = self.fragments.root() else {
+            return;
+        };
+        self.visit_frames_from(root, self.root_frame(), false, visit, descend);
+    }
+
+    #[inline(never)]
+    fn visit_frames_from(
+        &self,
+        start: FragmentId,
+        outer: BandFrame,
+        parent_complex: bool,
+        mut visit: impl FnMut(FragmentId, &Fragment, BandFrame, bool) -> bool,
         mut descend: impl FnMut(FragmentId) -> bool,
     ) {
         let root = self.fragments.root();
-        let mut stack: SmallVec<[(FragmentId, BandFrame); 16]> = SmallVec::new();
-        if let Some(root) = root {
-            stack.push((root, self.root_frame()));
-        }
-        while let Some((id, outer)) = stack.pop() {
+        let has_transforms = self.fragments.has_transforms();
+        let mut stack: Vec<(FragmentId, BandFrame, bool)> = Vec::with_capacity(64);
+        stack.push((start, outer, parent_complex));
+        while let Some((id, outer, parent_complex)) = stack.pop() {
             #[cfg(test)]
             crate::lookup_steps::record();
             let Some(fragment) = self.fragments.get(id) else {
                 continue;
             };
-            let frame = self.band_frame_at(id, fragment, outer);
-            if !visit(id, fragment, frame) || !descend(id) {
+            let (frame, complex, inside) = self.frame_for(
+                id,
+                fragment,
+                outer,
+                parent_complex,
+                Some(id) == root,
+                has_transforms,
+            );
+            if !visit(id, fragment, frame, complex) {
                 continue;
             }
-            let inside = self.band_frame_inside(id, fragment, frame);
             let first = stack.len();
-            stack.extend(self.fragments.children(id).map(|child| (child, inside)));
+            stack.extend(
+                self.fragments
+                    .children(id)
+                    .filter(|&child| descend(child))
+                    .map(|child| (child, inside, complex)),
+            );
             stack[first..].reverse();
         }
     }
@@ -1294,67 +1426,135 @@ impl LayoutEngine {
     /// of a whole page do if it is only as tall as the screen.
     fn is_near(&self, text: &Fragment, frame: BandFrame) -> bool {
         let height = self.height_with_overflow(text);
-        let is_kept = |rows| intersects_range(frame.y, height, rows);
-        self.inline_eviction_disabled
-            || self.inline_keep_extent.is_some_and(is_kept)
-            || intersects_range(frame.y - frame.scroll, height, frame.band)
+        self.is_near_at(frame.y, height, frame.scroll, frame.band)
     }
 
-    #[inline(never)]
-    fn collect_reshape_candidates(
+    fn is_near_at(&self, y: f32, height: f32, scroll: f32, band: (f32, f32)) -> bool {
+        let is_kept = |rows| intersects_range(y, height, rows);
+        self.inline_eviction_disabled
+            || self.inline_keep_extent.is_some_and(is_kept)
+            || intersects_range(y - scroll, height, band)
+    }
+
+    fn push_reshape_candidate(
         &self,
-        pruned: bool,
-        evicted: &mut Vec<FragmentId>,
-    ) -> Vec<(FragmentId, f32, (f32, f32))> {
-        let mut candidates = Vec::new();
-        if !self.fragments.has_evicted() {
-            return candidates;
+        id: FragmentId,
+        fragment: &Fragment,
+        frame: BandFrame,
+        cut_columns: &mut FxHashSet<FragmentId>,
+        candidates: &mut Vec<(FragmentId, f32, (f32, f32))>,
+    ) {
+        let visual_y = frame.y - frame.scroll;
+        let is_cut = self.is_cut(fragment);
+        match is_cut.then(|| self.outermost_columns(id)).flatten() {
+            Some(columns) if cut_columns.insert(columns) => {
+                candidates.push((columns, visual_y, ALL_ROWS));
+            }
+            Some(_) => {}
+            None => candidates.push((id, visual_y, self.reshape_band(frame))),
         }
-        let subtrees = self.evicted_subtrees.as_ref().filter(|_| pruned);
-        let mut cut_columns = FxHashSet::default();
+    }
+
+    /// Walk the whole tree once for a new fragment tree, recording the evicted fragments and the
+    /// candidates of the current view.
+    #[inline(never)]
+    fn collect_tree_evicted(
+        &self,
+        cut_columns: &mut FxHashSet<FragmentId>,
+        candidates: &mut Vec<(FragmentId, f32, (f32, f32))>,
+    ) -> EvictedInlines {
+        let mut cache = EvictedInlines::default();
+        if !self.fragments.has_evicted() {
+            return cache;
+        }
+        let slots = self.fragments.slot_count();
+        let mut ids: Option<FragmentBits> = None;
+        let mut subtrees: Option<FragmentBits> = None;
+        let simple = &mut cache.simple;
         self.visit_frames_where(
-            |id, fragment, frame| {
-                let is_evicted =
-                    matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
-                if is_evicted {
-                    if !pruned {
-                        evicted.push(id);
-                    }
-                    if self.is_near(fragment, frame) {
-                        let visual_y = frame.y - frame.scroll;
-                        let is_cut = self.is_cut(fragment);
-                        match is_cut.then(|| self.outermost_columns(id)).flatten() {
-                            Some(columns) if cut_columns.insert(columns) => {
-                                candidates.push((columns, visual_y, ALL_ROWS));
+            |id, fragment, frame, is_complex| {
+                if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
+                    let height = self.height_with_overflow(fragment);
+                    if is_complex {
+                        let ids = ids.get_or_insert_with(|| FragmentBits {
+                            words: vec![0; slots.div_ceil(64)],
+                        });
+                        ids.insert(id);
+                        let subtrees = subtrees.get_or_insert_with(|| FragmentBits {
+                            words: vec![0; slots.div_ceil(64)],
+                        });
+                        let mut current = Some(id);
+                        while let Some(step) = current {
+                            if !subtrees.insert(step) {
+                                break;
                             }
-                            Some(_) => {}
-                            None => candidates.push((id, visual_y, self.reshape_band(frame))),
+                            current = self.fragments.get(step).and_then(|f| f.parent);
                         }
+                    } else {
+                        simple.push(SimpleEvicted {
+                            id,
+                            y: frame.y,
+                            height,
+                        });
+                    }
+                    if self.is_near_at(frame.y, height, frame.scroll, frame.band) {
+                        self.push_reshape_candidate(id, fragment, frame, cut_columns, candidates);
                     }
                 }
                 true
             },
-            |id| subtrees.map_or(true, |set| set.contains(&id)),
+            |_| true,
         );
-        candidates
+        cache.complex_ids = ids.unwrap_or_default();
+        cache.complex_subtrees = subtrees.unwrap_or_default();
+        cache
     }
 
-    /// Every ancestor of the evicted fragments, for pruning the reshape walk to them.
-    fn ancestors_of(&self, evicted: &[FragmentId]) -> FxHashSet<FragmentId> {
-        let mut set = FxHashSet::default();
-        for &id in evicted {
-            let mut current = Some(id);
-            while let Some(step) = current {
-                if !set.insert(step) {
-                    break;
-                }
-                current = self
-                    .fragments
-                    .get(step)
-                    .and_then(|fragment| fragment.parent);
+    /// Check the cached evicted fragments of a new view. Simple ones need no walk; the rest are
+    /// found by a walk pruned to their ancestors.
+    #[inline(never)]
+    fn collect_cached_candidates(
+        &self,
+        cache: &EvictedInlines,
+        cut_columns: &mut FxHashSet<FragmentId>,
+        candidates: &mut Vec<(FragmentId, f32, (f32, f32))>,
+    ) {
+        let Some(root) = self.fragments.root() else {
+            return;
+        };
+        let root_scroll = self.scroll.get(root).y;
+        let root_band = self.root_frame().band;
+        for entry in &cache.simple {
+            if !self.is_near_at(entry.y, entry.height, root_scroll, root_band) {
+                continue;
             }
+            let Some(fragment) = self.fragments.get(entry.id) else {
+                continue;
+            };
+            let frame = BandFrame {
+                y: entry.y,
+                scroll: root_scroll,
+                band: root_band,
+            };
+            self.push_reshape_candidate(entry.id, fragment, frame, cut_columns, candidates);
         }
-        set
+        if cache.complex_ids.is_empty() {
+            return;
+        }
+        let complex_ids = &cache.complex_ids;
+        let subtrees = &cache.complex_subtrees;
+        self.visit_frames_where(
+            |id, fragment, frame, _| {
+                if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
+                    && complex_ids.contains(id)
+                    && self.is_near(fragment, frame)
+                {
+                    self.push_reshape_candidate(id, fragment, frame, cut_columns, candidates);
+                }
+                true
+            },
+            |id| subtrees.contains(id),
+        );
     }
 
     fn reshape_band(&self, frame: BandFrame) -> (f32, f32) {
@@ -1422,7 +1622,6 @@ impl LayoutEngine {
             return false;
         };
         self.shaped_view = None;
-        self.evicted_subtrees = None;
         let backup = &self.round_backup;
         let mut rect = backup
             .unrounded_rect(&self.fragments, old_id)
