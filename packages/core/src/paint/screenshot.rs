@@ -11,9 +11,10 @@ use kurbo::Shape as _;
 #[cfg(feature = "blitz")]
 use wasm_bindgen::prelude::*;
 
+#[cfg(feature = "blitz")]
+use crate::paint::scene_decode::build_filter;
 use crate::paint::scene_decode::{
-    affine, build_filter, compose_from_u8, decoded_stroke, fill_bez_path, image_sampler,
-    mix_from_u8,
+    affine, compose_from_u8, decoded_stroke, fill_bez_path, image_sampler, mix_from_u8,
 };
 
 #[cfg(any(
@@ -185,9 +186,13 @@ pub(crate) fn rasterize_recording(
     use anyrender_vello_cpu::VelloCpuImageRenderer;
     use kurbo::Affine;
 
+    #[cfg(feature = "blitz")]
     let fonts = recording.drain_font_bytes();
     let framed = recording.finish_framed();
+    #[cfg(feature = "blitz")]
     let scene = build_screenshot_scene(&framed, &fonts)?;
+    #[cfg(not(feature = "blitz"))]
+    let scene = build_screenshot_scene(&framed)?;
     let mut buffer = vec![0u8; (width as usize) * (height as usize) * 4];
     let mut renderer = VelloCpuImageRenderer::new(width, height);
     renderer.render(
@@ -199,8 +204,9 @@ pub(crate) fn rasterize_recording(
 
 fn build_screenshot_scene(
     framed: &[u8],
-    fonts: &[(u64, peniko::Blob<u8>, u32)],
+    #[cfg(feature = "blitz")] fonts: &[(u64, peniko::Blob<u8>, u32)],
 ) -> Result<anyrender::Scene, String> {
+    #[cfg(feature = "blitz")]
     use peniko::FontData;
 
     use crate::paint::scene_decode;
@@ -210,6 +216,7 @@ fn build_screenshot_scene(
     let mut resources =
         scene_decode::parse_resources(framed, &header).map_err(|e| e.to_string())?;
     let images = decode_inline_images(&mut resources);
+    #[cfg(feature = "blitz")]
     let font_map: std::collections::HashMap<u64, FontData> = fonts
         .iter()
         .map(|(key, blob, index)| (*key, FontData::new(blob.clone(), *index)))
@@ -218,10 +225,14 @@ fn build_screenshot_scene(
     let mut visitor = ScreenshotReplay {
         scene: &mut scene,
         images: &images,
+        #[cfg(feature = "blitz")]
         fonts: &font_map,
+        #[cfg(feature = "blitz")]
         font_meta: &resources.font_meta,
         path: kurbo::BezPath::new(),
+        #[cfg(feature = "blitz")]
         pending_filter: None,
+        #[cfg(feature = "blitz")]
         pending_backdrop: None,
         aliased: false,
     };
@@ -232,10 +243,14 @@ fn build_screenshot_scene(
 struct ScreenshotReplay<'a> {
     scene: &'a mut anyrender::Scene,
     images: &'a std::collections::HashMap<u64, peniko::ImageData>,
+    #[cfg(feature = "blitz")]
     fonts: &'a std::collections::HashMap<u64, peniko::FontData>,
+    #[cfg(feature = "blitz")]
     font_meta: &'a std::collections::HashMap<u32, crate::paint::scene_decode::DecodedFontMeta>,
     path: kurbo::BezPath,
+    #[cfg(feature = "blitz")]
     pending_filter: Option<Vec<crate::paint::scene_decode::DecodedFilterEffect>>,
+    #[cfg(feature = "blitz")]
     pending_backdrop: Option<Vec<crate::paint::scene_decode::DecodedFilterEffect>>,
     aliased: bool,
 }
@@ -310,10 +325,12 @@ impl ScreenshotReplay<'_> {
 }
 
 impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
+    #[cfg(feature = "blitz")]
     fn on_layer_filter(&mut self, effects: &[crate::paint::scene_decode::DecodedFilterEffect]) {
         self.pending_filter = Some(effects.to_vec());
     }
 
+    #[cfg(feature = "blitz")]
     fn on_backdrop_filter(&mut self, effects: &[crate::paint::scene_decode::DecodedFilterEffect]) {
         self.pending_backdrop = Some(effects.to_vec());
     }
@@ -329,17 +346,25 @@ impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
         use peniko::{BlendMode, Fill};
         let blend = BlendMode::new(mix_from_u8(blend_mix), compose_from_u8(blend_compose));
         fill_bez_path(&mut self.path, clip_path);
+        #[cfg(feature = "blitz")]
         let bounds = self.path.bounding_box();
+        #[cfg(feature = "blitz")]
         let filter = self
             .pending_filter
             .take()
             .and_then(|effects| build_filter(&effects, bounds))
             .map(std::sync::Arc::new);
+        #[cfg(feature = "blitz")]
         let backdrop = self
             .pending_backdrop
             .take()
             .and_then(|effects| build_filter(&effects, bounds))
             .map(std::sync::Arc::new);
+        #[cfg(not(feature = "blitz"))]
+        let (filter, backdrop): (
+            Option<std::sync::Arc<anyrender::Filter>>,
+            Option<std::sync::Arc<anyrender::Filter>>,
+        ) = (None, None);
         self.scene.push_layer(
             Fill::NonZero,
             blend,
@@ -428,44 +453,57 @@ impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
         paint: crate::paint::scene_decode::DecodedPaint,
         glyphs: &[(u32, f32, f32)],
     ) {
-        use crate::paint::scene_decode::DecodedPaint;
-        use crate::paint::scene_record::font_data_key;
-        use anyrender::GlyphPixelSnap;
-        use peniko::Fill;
-        let Some(meta) = self.font_meta.get(&font_id) else {
-            return;
-        };
-        let Some(font) = self
-            .fonts
-            .get(&font_data_key(meta.blob_hash, meta.face_index))
-        else {
-            return;
-        };
-        let glyph_iter = glyphs.iter().map(|(id, x, y)| anyrender::Glyph {
-            id: *id,
-            x: *x,
-            y: *y,
-        });
-        let t = affine(transform);
-        let DecodedPaint::Solid { r, g, b, a } = paint else {
-            return;
-        };
-        self.scene.draw_glyphs(
-            font,
+        #[cfg(not(feature = "blitz"))]
+        let _ = (
+            font_id,
             font_size,
-            GlyphPixelSnap::Hinted,
             normalized_coords,
-            kurbo::Vec2::ZERO,
-            Fill::NonZero,
-            peniko::Color::from_rgba8(r, g, b, a),
-            1.0,
-            t,
-            None,
-            glyph_iter,
-            anyrender::AntiAliasing::Enabled,
+            transform,
+            paint,
+            glyphs,
         );
+        #[cfg(feature = "blitz")]
+        {
+            use crate::paint::scene_decode::DecodedPaint;
+            use crate::paint::scene_record::font_data_key;
+            use anyrender::GlyphPixelSnap;
+            use peniko::Fill;
+            let Some(meta) = self.font_meta.get(&font_id) else {
+                return;
+            };
+            let Some(font) = self
+                .fonts
+                .get(&font_data_key(meta.blob_hash, meta.face_index))
+            else {
+                return;
+            };
+            let glyph_iter = glyphs.iter().map(|(id, x, y)| anyrender::Glyph {
+                id: *id,
+                x: *x,
+                y: *y,
+            });
+            let t = affine(transform);
+            let DecodedPaint::Solid { r, g, b, a } = paint else {
+                return;
+            };
+            self.scene.draw_glyphs(
+                font,
+                font_size,
+                GlyphPixelSnap::Hinted,
+                normalized_coords,
+                kurbo::Vec2::ZERO,
+                Fill::NonZero,
+                peniko::Color::from_rgba8(r, g, b, a),
+                1.0,
+                t,
+                None,
+                glyph_iter,
+                anyrender::AntiAliasing::Enabled,
+            );
+        }
     }
 
+    #[cfg(feature = "blitz")]
     fn on_box_shadow(
         &mut self,
         transform: crate::paint::scene_decode::DecodedTransform,

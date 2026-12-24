@@ -561,6 +561,12 @@ pub struct DecodedBoxShadow {
 }
 
 /// The rounded shape and kind anyrender draws for a decoded box shadow.
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
 pub(crate) fn box_shadow_geometry(
     shadow: &DecodedBoxShadow,
 ) -> (anyrender::NonUniformRoundedRect, anyrender::BoxShadowKind) {

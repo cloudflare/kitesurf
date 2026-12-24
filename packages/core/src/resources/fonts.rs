@@ -227,8 +227,9 @@ fn wave_mirror_face(
     desc: Option<WaveFontFaceDescriptors>,
     path: &'static str,
     trust_box: bool,
+    need_family: bool,
 ) -> (Vec<WaveFontId>, Option<String>) {
-    let family = if desc.is_none() {
+    let family = if need_family && desc.is_none() {
         wave_font_family_name(&bytes, 0)
     } else {
         None
@@ -256,7 +257,7 @@ fn wave_mirror_face(
 }
 
 fn wave_mirror_auto(bytes: Vec<u8>, path: &'static str) -> (Vec<WaveFontId>, Option<String>) {
-    wave_mirror_face(bytes, None, path, true)
+    wave_mirror_face(bytes, None, path, true, true)
 }
 
 fn wave_add_alias(alias: &str, target: &str) {
@@ -276,6 +277,7 @@ fn wave_set_generic(generic: WaveGenericFamily, family: &str) {
     with_wave_font_registry_mut(|reg| reg.set_generic_family(generic, family));
 }
 
+#[inline(never)]
 fn wave_register_ua_family(
     bytes: &mut [Vec<u8>],
     paths: &[&'static str],
@@ -290,7 +292,8 @@ fn wave_register_ua_family(
         if slot.is_empty() || path.is_empty() {
             continue;
         }
-        let (ids, name) = wave_mirror_auto(std::mem::take(slot), path);
+        let need_family = family_name.is_none();
+        let (ids, name) = wave_mirror_face(std::mem::take(slot), None, path, true, need_family);
         if !ids.is_empty() && family_name.is_none() {
             family_name = name;
         }
@@ -352,6 +355,7 @@ fn wave_rebuild_fallback_families() {
     with_wave_font_registry_mut(|reg| reg.set_fallback_families(&refs));
 }
 
+#[inline(never)]
 fn wave_populate_ua_fonts(mut faces: UaFontBytes, profile: &UaFontProfile) {
     let sans = wave_register_ua_family(&mut faces.sans, &profile.sans, profile.sans_aliases);
     let system =
@@ -449,7 +453,7 @@ fn wave_mirror_cjk_region(bytes: Vec<u8>, region: CjkRegion) -> bool {
         family: Some(chain_name.to_string()),
         ..WaveFontFaceDescriptors::default()
     };
-    let (ids, _) = wave_mirror_face(bytes, Some(desc), region.path(), true);
+    let (ids, _) = wave_mirror_face(bytes, Some(desc), region.path(), true, false);
     if ids.is_empty() {
         return false;
     }
@@ -472,7 +476,13 @@ fn wave_mirror_emoji(bytes: Vec<u8>, aliases: &[&str]) -> bool {
         family: Some(chain_name.to_string()),
         ..WaveFontFaceDescriptors::default()
     };
-    let (ids, _) = wave_mirror_face(bytes, Some(desc), "/fonts/noto-color-emoji.woff2", false);
+    let (ids, _) = wave_mirror_face(
+        bytes,
+        Some(desc),
+        "/fonts/noto-color-emoji.woff2",
+        false,
+        false,
+    );
     if ids.is_empty() {
         return false;
     }
@@ -1275,6 +1285,7 @@ fn note_font_asset(bytes: &[u8], path: &'static str) {
 
 /// Seed the scene's blob-hash cache with the registered UA faces so painting never rehashes
 /// their bytes. A face the registry copied or decompressed is hashed once here instead.
+#[inline(never)]
 fn seed_ua_blob_hashes(raw: Vec<(usize, usize, u64, &'static str)>) {
     for (ptr, len, hash, path) in raw {
         let entries = FONT_STATE.with(|s| s.wave_path_ids.borrow().get(path).cloned());
@@ -1868,6 +1879,25 @@ impl UaFontBytes {
             &self.mono,
         ]
     }
+
+    fn slots_mut(&mut self) -> [&mut Vec<u8>; 10] {
+        let [sans, sans_italic] = &mut self.sans;
+        let [system, system_italic] = &mut self.system;
+        let [serif, serif_bold, serif_italic] = &mut self.serif;
+        let [georgia, georgia_italic] = &mut self.georgia;
+        [
+            sans,
+            sans_italic,
+            system,
+            system_italic,
+            serif,
+            serif_bold,
+            serif_italic,
+            georgia,
+            georgia_italic,
+            &mut self.mono,
+        ]
+    }
 }
 
 /// Register one symbol-tier face in the Common chain, after the faces already in it.
@@ -1962,6 +1992,20 @@ pub fn register_ua_fonts(
     mono_bytes: Vec<u8>,
     profile: &str,
 ) -> bool {
+    wave_register_ua_font_set(
+        UaFontBytes {
+            sans: [sans_bytes, sans_italic_bytes],
+            system: [system_bytes, system_italic_bytes],
+            serif: [serif_bytes, serif_bold_bytes, serif_italic_bytes],
+            georgia: [georgia_bytes, georgia_italic_bytes],
+            mono: mono_bytes,
+        },
+        profile,
+    )
+}
+
+#[inline(never)]
+fn wave_register_ua_font_set(mut faces: UaFontBytes, profile: &str) -> bool {
     let _ks_span = tracing::info_span!("wasm.font_register", kind = "ua", profile).entered();
     if UA_FONTS_REGISTERED.with(|c| c.get()) {
         return false;
@@ -1969,23 +2013,27 @@ pub fn register_ua_fonts(
     let Some(profile) = ua_font_profile(profile) else {
         return false;
     };
-    if sans_bytes.is_empty() || sans_italic_bytes.is_empty() {
+    if faces.sans[0].is_empty() || faces.sans[1].is_empty() {
         return false;
     }
+    for slot in faces.slots_mut() {
+        if !slot.is_empty() {
+            *slot = maybe_strip_for_session(std::mem::take(slot));
+        }
+    }
+    let raw_hashes = note_ua_face_hashes(&faces, profile);
+    wave_populate_ua_fonts(faces, profile);
+    seed_ua_blob_hashes(raw_hashes);
+    UA_FONT_PROFILE.with(|c| c.set(Some(profile)));
+    UA_FONTS_REGISTERED.with(|c| c.set(true));
+    true
+}
 
-    let strip = maybe_strip_for_session;
-    let faces = UaFontBytes {
-        sans: [strip(sans_bytes), strip(sans_italic_bytes)],
-        system: [strip(system_bytes), strip(system_italic_bytes)],
-        serif: [
-            strip(serif_bytes),
-            strip(serif_bold_bytes),
-            strip(serif_italic_bytes),
-        ],
-        georgia: [strip(georgia_bytes), strip(georgia_italic_bytes)],
-        mono: strip(mono_bytes),
-    };
-
+#[inline(never)]
+fn note_ua_face_hashes(
+    faces: &UaFontBytes,
+    profile: &UaFontProfile,
+) -> Vec<(usize, usize, u64, &'static str)> {
     let mut raw_hashes: Vec<(usize, usize, u64, &'static str)> = Vec::new();
     for (bytes, path) in faces.slots().into_iter().zip(profile.paths_with_mono()) {
         if bytes.is_empty() || path.is_empty() {
@@ -1995,12 +2043,7 @@ pub fn register_ua_fonts(
         note_font_asset_hash(hash, 0, path);
         raw_hashes.push((bytes.as_ptr() as usize, bytes.len(), hash, path));
     }
-    wave_populate_ua_fonts(faces, profile);
-    seed_ua_blob_hashes(raw_hashes);
-
-    UA_FONT_PROFILE.with(|c| c.set(Some(profile)));
-    UA_FONTS_REGISTERED.with(|c| c.set(true));
-    true
+    raw_hashes
 }
 
 #[cfg(test)]
