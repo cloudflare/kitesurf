@@ -15,6 +15,7 @@ use super::island::{Islands, OldLayout};
 use super::kept::Kept;
 use super::record::{
     BlockRecord, PositionedRecord, NO_RECORD, RECORD_FLOATED, RECORD_FLOATS_IN, RECORD_POSITIONED,
+    RECORD_THROUGH,
 };
 use super::shift;
 use super::styles::{Role, Styles, STYLE_BFC, STYLE_SCROLLS};
@@ -537,6 +538,13 @@ fn list_attempt<'a>(
         .any(|r| r.flags & RECORD_FLOATED != 0)
     {
         return Err("floats");
+    }
+    if local
+        .blocks
+        .get(added)
+        .is_some_and(|r| r.flags & RECORD_THROUGH != 0)
+    {
+        return Err("through");
     }
     let is_body = el.ns.is_html() && &*el.local_name == "body";
     let entry = styles.get(style);

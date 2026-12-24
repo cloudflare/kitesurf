@@ -139,7 +139,9 @@ pub(super) fn check_block(
     if entry.flags & STYLE_PLACES_ITEMS != 0 {
         return Err("items");
     }
-    if !entry.style.height.is_auto() || used.height.is_some() || used.pct_height.is_some() {
+    // A definite height keeps the box's height fixed while its children still move, so replay
+    // handles it. A percentage with no basis, or quirks fill, stays refused.
+    if used.height.is_none() && (!entry.style.height.is_auto() || used.pct_height.is_some()) {
         return Err("height");
     }
     Ok(())
@@ -265,6 +267,14 @@ pub(super) fn positioned_checks(
         auto_top: Vec::new(),
         height_dependent: Vec::new(),
     };
+    // Without an establishing box the containing block is the viewport, whose height does not
+    // change with this record's height.
+    let establishes = records
+        .blocks
+        .get(id)
+        .and_then(|block| doc.element(block.node))
+        .and_then(|el| styles.of(el))
+        .is_some_and(|style_id| styles.get(style_id).style.is_abs_cb());
     for (index, record) in records.positioned.iter().enumerate() {
         if record.origin == id {
             if record.paragraph != NO_RECORD {
@@ -282,7 +292,7 @@ pub(super) fn positioned_checks(
         if matches!(style.inset()[0], LengthPctAuto::Auto) {
             info.auto_top.push((index, record.origin));
         }
-        if style.position == PositionKind::Fixed {
+        if style.position == PositionKind::Fixed || !establishes {
             continue;
         }
         if !matches!(style.inset()[2], LengthPctAuto::Auto)
@@ -313,7 +323,10 @@ pub(super) fn collect_children(
             } else if flags & RECORD_FLOATED != 0 {
                 return Err("floats");
             } else if flags & RECORD_THROUGH != 0 {
-                return Err("through");
+                if flags != RECORD_THROUGH {
+                    return Err("through");
+                }
+                blocks.push(next);
             } else if flags & (RECORD_ANONYMOUS | RECORD_BEFORE | RECORD_AFTER) != 0 {
                 return Err("generated");
             } else {
@@ -815,6 +828,7 @@ pub(super) fn content_width(
         current = record.parent;
     }
     let mut basis = doc.viewport().width;
+    let mut height_basis = Some(doc.viewport().height);
     let mut flex = false;
     let mut flex_parent: Option<u32> = None;
     for &id in chain.iter().rev() {
@@ -824,7 +838,7 @@ pub(super) fn content_width(
         let mut used = resolve_in(
             &styles.get(style).style,
             basis.max(0.0),
-            None,
+            height_basis,
             Direction::Ltr,
             None,
         );
@@ -877,6 +891,7 @@ pub(super) fn content_width(
         } else {
             record.width - used.edges_x
         };
+        height_basis = used.pct_height;
     }
     Err("records")
 }

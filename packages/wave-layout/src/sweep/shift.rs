@@ -5,11 +5,12 @@
 //! Rule 2 when an edited paragraph changes height: shift its later siblings in place.
 
 use smallvec::SmallVec;
+use style::selector_parser::PseudoElement;
 use wave_dom::{Document, NodeId};
 
 use super::flat;
 use super::flow::{resolve_in, Strut, Used};
-use super::record::{BlockRecord, ParagraphRecord, NO_BASELINE, NO_RECORD};
+use super::record::{BlockRecord, ParagraphRecord, NO_BASELINE, NO_RECORD, RECORD_THROUGH};
 use super::styles::{Role, Styles, STYLE_BFC, STYLE_PLACES_ITEMS, STYLE_SCROLLS};
 use super::update::{
     chain_ids, check_block, check_island, check_positioned, collect_children, ending,
@@ -17,7 +18,7 @@ use super::update::{
 };
 use super::walk::Records;
 use crate::geometry::Direction;
-use crate::style_extract::{AlignValue, LengthPctAuto};
+use crate::style_extract::{AlignValue, DisplayMode, LengthPctAuto};
 
 struct ChainInfo {
     id: u32,
@@ -460,6 +461,9 @@ impl Replay<'_, '_> {
         let old_rec = *self.records.blocks.get(index).ok_or("records")?;
         if let Change::List(start, end) = self.change {
             if index >= start && index < end {
+                if old_rec.flags & RECORD_THROUGH != 0 {
+                    return Err("through");
+                }
                 let el = self.doc.element(old_rec.node).ok_or("block")?;
                 let style_id = self.styles.of(el).ok_or("style")?;
                 let style = &self.styles.get(style_id).style;
@@ -507,6 +511,9 @@ impl Replay<'_, '_> {
             Change::Block(c) if index == child => *c,
             _ => old_rec,
         };
+        if old_rec.flags & RECORD_THROUGH != 0 || new.flags & RECORD_THROUGH != 0 {
+            return self.through_item(index, old_rec, new, changed);
+        }
         let (new_margin_top, new_margin_bottom) = if changed {
             (new.margin_top, new.margin_bottom)
         } else {
@@ -540,6 +547,95 @@ impl Replay<'_, '_> {
         self.new.cursor = new_placed + new.height.max(0.0);
         self.new.pending = Strut::of(new_margin_bottom);
         self.new.top_open = false;
+        self.note_reach(
+            old_y + old_rec.reach_top,
+            old_y + old_rec.reach_bottom,
+            new_y + new.reach_top,
+            new_y + new.reach_bottom,
+        );
+        self.note_block_baseline(index, new_y, new.first_baseline, new.last_baseline)
+    }
+
+    /// Place a child whose margins collapse through it, with its collapsed struts.
+    fn through_item(
+        &mut self,
+        index: u32,
+        old_rec: BlockRecord,
+        new: BlockRecord,
+        changed: bool,
+    ) -> Result<(), &'static str> {
+        if changed && old_rec.flags & RECORD_THROUGH != 0 {
+            return Err("through");
+        }
+        let node = old_rec.node;
+        let (basis, height_basis, dir, align) = (
+            self.info.used.width,
+            self.info.used.pct_height,
+            self.info.dir,
+            self.info.align,
+        );
+        let edge = self.info.used.edge_top;
+        let old_placed = if old_rec.flags & RECORD_THROUGH != 0 {
+            let struts =
+                through_strut(self.doc, self.styles, node, basis, height_basis, dir, align)
+                    .ok_or("through")?;
+            if !struts_match(&struts, &old_rec) {
+                return Err("through");
+            }
+            let placed = if self.old.top_open {
+                0.0
+            } else {
+                self.old.cursor + self.old.pending.with(struts.1).sum()
+            };
+            self.old.pending = self.old.pending.with(struts.0);
+            placed
+        } else {
+            let placed = self.place(self.old, old_rec.margin_top);
+            self.old.cursor = placed + old_rec.height.max(0.0);
+            self.old.pending = Strut::of(old_rec.margin_bottom);
+            self.old.top_open = false;
+            placed
+        };
+        let new_placed = if new.flags & RECORD_THROUGH != 0 {
+            let struts =
+                through_strut(self.doc, self.styles, node, basis, height_basis, dir, align)
+                    .ok_or("through")?;
+            if !struts_match(&struts, &new) {
+                return Err("through");
+            }
+            let placed = if self.new.top_open {
+                0.0
+            } else {
+                self.new.cursor + self.new.pending.with(struts.1).sum()
+            };
+            self.new.pending = self.new.pending.with(struts.0);
+            placed
+        } else {
+            let placed = self.place(self.new, new.margin_top);
+            self.new.cursor = placed + new.height.max(0.0);
+            self.new.pending = Strut::of(new.margin_bottom);
+            self.new.top_open = false;
+            placed
+        };
+        let shift = self.block_shift(index, &old_rec, edge, old_placed)?;
+        let (old_y, new_y) = ((edge + old_placed) + shift, (edge + new_placed) + shift);
+        if old_y.to_bits() != old_rec.y.to_bits() {
+            return Err("layout");
+        }
+        if changed {
+            self.changed_hit = true;
+            if new_y.to_bits() != old_y.to_bits() {
+                return Err("layout");
+            }
+        } else if new_y.to_bits() != old_y.to_bits() {
+            self.patches.blocks.push((
+                index,
+                BlockRecord {
+                    y: new_y,
+                    ..old_rec
+                },
+            ));
+        }
         self.note_reach(
             old_y + old_rec.reach_top,
             old_y + old_rec.reach_bottom,
@@ -731,10 +827,11 @@ impl Replay<'_, '_> {
             }
         };
         let (used, bfc) = (&self.info.used, self.info.bfc);
+        let auto_height = used.height.is_none();
         let old = ending(used, bfc, self.old.cursor, self.old.pending);
         if old.height.to_bits() != self.block.height.to_bits()
             || old.margin_bottom.to_bits() != self.block.margin_bottom.to_bits()
-            || old.content.to_bits() != old.auto_content.to_bits()
+            || (auto_height && old.content.to_bits() != old.auto_content.to_bits())
         {
             return Err("layout");
         }
@@ -745,7 +842,7 @@ impl Replay<'_, '_> {
             return Err("layout");
         }
         let new = ending(used, bfc, self.new.cursor, self.new.pending);
-        if new.content.to_bits() != new.auto_content.to_bits() {
+        if auto_height && new.content.to_bits() != new.auto_content.to_bits() {
             return Err("heightLimit");
         }
         let new_rb = self.new_reach.1.max(new.height);
@@ -769,4 +866,94 @@ impl Replay<'_, '_> {
         self.patches.blocks.push((self.info.id, result));
         Ok(result)
     }
+}
+
+/// Whether the collapsed struts of a through block match the scalar margins it recorded.
+fn struts_match(struts: &(Strut, Strut), block: &BlockRecord) -> bool {
+    let sum = struts.0.sum();
+    sum.to_bits() == block.margin_top.to_bits() && sum.to_bits() == block.margin_bottom.to_bits()
+}
+
+/// The collapsed margin struts `(all, before_end)` of a block whose margins collapse through it,
+/// rebuilt from its styles in a standards-mode page. None when its subtree is anything else.
+fn through_strut(
+    doc: &Document,
+    styles: &mut Styles<'_>,
+    node: NodeId,
+    basis: f32,
+    height_basis: Option<f32>,
+    dir: Direction,
+    align: Option<AlignValue>,
+) -> Option<(Strut, Strut)> {
+    if doc.is_quirks_mode() || doc.is_terminal_mode() {
+        return None;
+    }
+    if styles.pseudo(node, PseudoElement::Before).is_some()
+        || styles.pseudo(node, PseudoElement::After).is_some()
+    {
+        return None;
+    }
+    let el = doc.element(node)?;
+    let style_id = styles.of(el)?;
+    let (child_dir, child_align, used) = {
+        let entry = styles.get(style_id);
+        let style = &entry.style;
+        if entry.role != Role::Block
+            || style.display != DisplayMode::Block
+            || entry.flags & (STYLE_BFC | STYLE_SCROLLS | STYLE_PLACES_ITEMS) != 0
+            || style.is_multicol()
+            || style.writing_mode.is_vertical()
+            || style.has_size_containment()
+        {
+            return None;
+        }
+        let used = resolve_in(style, basis.max(0.0), height_basis, dir, align);
+        if used.has_top_edge
+            || used.has_bottom_edge
+            || used
+                .height
+                .unwrap_or(0.0)
+                .max(used.min_height)
+                .min(used.max_height)
+                > 0.0
+        {
+            return None;
+        }
+        (
+            style.direction,
+            style.rare.as_ref().and_then(|rare| rare.block_align),
+            used,
+        )
+    };
+    let mut pending = Strut::default();
+    let mut child = flat::first_child(doc, node, false);
+    while let Some(id) = child {
+        if doc.text(id).is_some() {
+            return None;
+        }
+        let child_el = doc.element(id)?;
+        let child_style = styles.of(child_el)?;
+        let child_role = styles.get(child_style).role;
+        match child_role {
+            Role::None | Role::OutOfFlow => {}
+            Role::Block => {
+                let (all, _) = through_strut(
+                    doc,
+                    styles,
+                    id,
+                    used.width,
+                    used.pct_height,
+                    child_dir,
+                    child_align,
+                )?;
+                pending = pending.with(all);
+            }
+            _ => return None,
+        }
+        child = flat::after(doc, node, id, false);
+    }
+    let before_end = Strut::of(used.margin_top).with(pending);
+    let mut all = before_end;
+    all.append(used.margin_bottom);
+    Some((all, before_end))
 }
