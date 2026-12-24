@@ -5,8 +5,6 @@
 //! Where the instructions of a function are in the source. Only errors ask for it, but as a plain
 //! list it takes twice as much memory as the code. The compiler packs it when a function is done.
 
-use smallvec::SmallVec;
-
 use crate::error::Span;
 
 /// A search decodes at most this many runs. Most functions have fewer, and need no index.
@@ -15,6 +13,7 @@ const INDEXED_RUNS: usize = 256;
 /// Fits in the two low bits of the first number of a run.
 /// The real count follows then.
 const MANY_WORDS: u64 = 3;
+const INLINE_RUN_BYTES: usize = 256;
 
 /// The spans of all code words. Neighbours with the same span are one run, which is stored as
 /// the number of its words, the distance from the start of the run before, and its length.
@@ -39,32 +38,51 @@ pub(crate) struct Checkpoint {
 
 impl SpanTable {
     pub(crate) fn pack(spans: &[Span]) -> Self {
-        let origin = spans.first().map_or(0, |span| span.start);
-        let mut runs: SmallVec<[u8; 256]> = SmallVec::new();
+        if spans.is_empty() {
+            return Self::default();
+        }
+        let origin = spans[0].start;
+        let mut runs = RunBytes {
+            inline: [0; INLINE_RUN_BYTES],
+            len: 0,
+            heap: Vec::new(),
+        };
         let mut index = Vec::new();
         let mut state = Checkpoint::default();
-        for (number, run) in spans.chunk_by(|left, right| left == right).enumerate() {
+        let (mut at, mut number) = (0usize, 0usize);
+        while at < spans.len() {
+            let span = spans[at];
+            let mut next = at + 1;
+            while next < spans.len() && spans[next] == span {
+                next += 1;
+            }
             if number > 0 && number.is_multiple_of(INDEXED_RUNS) {
-                state.byte = runs.len() as u32;
+                state.byte = runs.len as u32;
                 index.push(state);
             }
-            let Span { start, end } = run[0];
-            let start_here = start.wrapping_sub(origin);
-            let count = run.len() as u64;
+            let start_here = span.start.wrapping_sub(origin);
+            let count = (next - at) as u64;
             let moved = zigzag(start_here.wrapping_sub(state.start) as i32);
             let short_count = (count - 1).min(MANY_WORDS);
             write_number(&mut runs, u64::from(moved) << 2 | short_count);
             if short_count == MANY_WORDS {
                 write_number(&mut runs, count);
             }
-            write_number(&mut runs, u64::from(end.wrapping_sub(start)));
+            write_number(&mut runs, u64::from(span.end.wrapping_sub(span.start)));
             state.start = start_here;
             state.word += count as u32;
+            at = next;
+            number += 1;
         }
+        let bytes: Box<[u8]> = if runs.heap.is_empty() {
+            runs.inline[..runs.len].into()
+        } else {
+            runs.heap.into_boxed_slice()
+        };
         Self {
             words: spans.len() as u32,
             origin,
-            runs: runs.as_slice().into(),
+            runs: bytes,
             index: index.into(),
         }
     }
@@ -87,15 +105,22 @@ impl SpanTable {
 
     /// Checks the runs and checkpoints before anything unpacks or searches them.
     pub(crate) fn verify(&self) -> Result<(), &'static str> {
-        let mut reader = self.reader();
+        let runs = &self.runs;
+        let mut pos = 0usize;
         let mut remaining = self.len();
         while remaining > 0 {
-            let Some(count) = reader.step_limited(remaining) else {
-                return Err("invalid span runs");
+            let head = read_varint(runs, &mut pos).ok_or("invalid span runs")?;
+            let count = match head & MANY_WORDS {
+                MANY_WORDS => read_varint(runs, &mut pos).ok_or("invalid span runs")?,
+                fewer => fewer + 1,
             };
-            remaining -= count;
+            if count == 0 || count > remaining as u64 {
+                return Err("invalid span runs");
+            }
+            read_varint(runs, &mut pos).ok_or("invalid span runs")?;
+            remaining -= count as usize;
         }
-        if reader.next != self.runs.len() {
+        if pos != runs.len() {
             return Err("trailing span run bytes");
         }
         if self.index.len() > self.len() / INDEXED_RUNS {
@@ -239,23 +264,77 @@ impl SpanReader<'_> {
         Some(count)
     }
 
+    #[inline(always)]
     fn read_number(&mut self) -> Option<u64> {
-        let mut value = 0;
-        for shift in (0..64).step_by(7) {
-            let byte = *self.table.runs.get(self.next)?;
-            self.next += 1;
-            value |= u64::from(byte & 0x7F) << shift;
-            if byte < 0x80 {
-                return Some(value);
-            }
+        read_varint(&self.table.runs, &mut self.next)
+    }
+}
+
+/// A run's head, count and length are varints. Nearly all are one byte.
+#[inline(always)]
+fn read_varint(runs: &[u8], pos: &mut usize) -> Option<u64> {
+    let byte = *runs.get(*pos)?;
+    *pos += 1;
+    if byte < 0x80 {
+        return Some(u64::from(byte));
+    }
+    read_varint_slow(runs, pos, byte)
+}
+
+#[cold]
+#[inline(never)]
+fn read_varint_slow(runs: &[u8], pos: &mut usize, first: u8) -> Option<u64> {
+    let (mut value, mut shift) = (u64::from(first & 0x7F), 7u32);
+    while shift < 64 {
+        let byte = *runs.get(*pos)?;
+        *pos += 1;
+        value |= u64::from(byte & 0x7F) << shift;
+        if byte < 0x80 {
+            return Some(value);
         }
-        None
+        shift += 7;
+    }
+    None
+}
+
+/// Run bytes that stay on the stack while they fit, then move to the heap.
+struct RunBytes {
+    inline: [u8; INLINE_RUN_BYTES],
+    len: usize,
+    heap: Vec<u8>,
+}
+
+impl RunBytes {
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        if self.len < INLINE_RUN_BYTES {
+            self.inline[self.len] = byte;
+        } else {
+            if self.heap.is_empty() {
+                self.heap.extend_from_slice(&self.inline);
+            }
+            self.heap.push(byte);
+        }
+        self.len += 1;
     }
 }
 
 /// Seven bits per byte, the lowest first. Nearly all distances and lengths in a function are
 /// small, so a run takes two or three bytes.
-fn write_number(out: &mut SmallVec<[u8; 256]>, mut value: u64) {
+#[inline]
+fn write_number(out: &mut RunBytes, value: u64) {
+    if value < 0x80 {
+        out.push(value as u8);
+    } else if value < 0x4000 {
+        out.push(value as u8 | 0x80);
+        out.push((value >> 7) as u8);
+    } else {
+        write_number_slow(out, value);
+    }
+}
+
+#[cold]
+fn write_number_slow(out: &mut RunBytes, mut value: u64) {
     while value >= 0x80 {
         out.push(value as u8 | 0x80);
         value >>= 7;
