@@ -258,6 +258,9 @@ impl Sweep<'_, '_> {
         placed: Vec<(u32, AtomicSpec)>,
         mark: Option<Mark>,
     ) {
+        if run.has_float && self.cut_float_run(index) {
+            return;
+        }
         if !placed.is_empty() {
             if let Some(mark) = mark {
                 self.records.rollback(mark);

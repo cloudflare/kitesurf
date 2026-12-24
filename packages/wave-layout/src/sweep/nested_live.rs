@@ -14,7 +14,10 @@ use crate::fc::flex::helpers::is_oof;
 use crate::fc::LayoutCtx;
 use crate::geometry::{Direction, WritingMode};
 use crate::style_extract::{BoxStyle, ClearSide, DisplayMode};
-use crate::sweep::flow::{resolve_in, Strut, Used, FRAME_HAS_BLOCKS, FRAME_TOP_OPEN};
+use crate::sweep::flow::{
+    resolve_in, Strut, Used, FRAME_BFC, FRAME_HAS_BLOCKS, FRAME_MARKER, FRAME_PLACED, FRAME_SOLID,
+    FRAME_TOP_OPEN,
+};
 use crate::sweep::intrinsic;
 use crate::sweep::island::{apply_order, stable_order, Island, Reason};
 use crate::sweep::record::{
@@ -671,6 +674,95 @@ impl Sweep<'_, '_> {
         frame.last_baseline = old.last_baseline;
         frame.reach = (0.0, old.rect.height);
         Some(old)
+    }
+
+    /// Leave a block whose lines hold floats to the old engine as an island, and keep the
+    /// exclusions those floats add to the context. False when the block cannot be cut that way.
+    pub(in crate::sweep) fn cut_float_run(&mut self, index: usize) -> bool {
+        if index == 0 {
+            return false;
+        }
+        let (node, record, is_bfc, float_start, bfc_top) = {
+            let frame = &self.state.frames[index];
+            (
+                frame.node,
+                frame.record,
+                frame.has(FRAME_BFC),
+                frame.float_start,
+                frame.bfc_top,
+            )
+        };
+        if !is_bfc {
+            let Some(floats) = self.floats_of(index) else {
+                return false;
+            };
+            let prefix = float_start.min(floats.len());
+            if !floats.ends_above_before(prefix, bfc_top) {
+                return false;
+            }
+        }
+        let Some(id) = self.islands.layout.box_id(node) else {
+            return false;
+        };
+        let Some(space) = self.flow_space(index - 1, id, None) else {
+            return false;
+        };
+        let mut exclusions = ExclusionSpace::new();
+        if !is_bfc {
+            if let Some(floats) = self.floats_of(index) {
+                let prefix = float_start.min(floats.len());
+                for exclusion in &floats.exclusions()[..prefix] {
+                    exclusions.add_float(*exclusion);
+                }
+            }
+        }
+        self.tally_old("box", id, || Reason::FloatInText.key());
+        let old = {
+            let mut ctx = self.context();
+            let mark = ctx.mark();
+            ctx.suppress_cache = true;
+            let fragment = ctx.layout_child(id, &space, &mut exclusions);
+            let result = Island::from_fragment(ctx.fragments, fragment);
+            ctx.take_back(mark);
+            result
+        };
+        let Some(old) = old else {
+            return false;
+        };
+        if !is_bfc && !exclusions.is_settled() {
+            return false;
+        }
+        let Some(start) = self.work.open.last().map(|open| open.start) else {
+            return false;
+        };
+        self.records.rollback(start);
+        self.records.note_leaf_space(record, id, &space);
+        if let Some(block) = self.records.blocks.get_mut(record) {
+            block.flags |= RECORD_ISLAND;
+        }
+        let frame = &mut self.state.frames[index];
+        frame.next = None;
+        frame.old_height = Some(old.rect.height);
+        frame.flags |= FRAME_SOLID;
+        frame.flags &= !(FRAME_TOP_OPEN | FRAME_MARKER);
+        frame.pending = Strut::of(old.margin_bottom);
+        frame.used.margin_bottom = old.margin_bottom;
+        frame.first_baseline = old.first_baseline;
+        frame.last_baseline = old.last_baseline;
+        frame.reach = (0.0, old.rect.height);
+        if !frame.has(FRAME_PLACED) {
+            frame.collapsed_top = Strut::of(old.margin_top);
+        }
+        let exclusions = if is_bfc {
+            ExclusionSpace::new()
+        } else {
+            exclusions
+        };
+        if let Some(floats) = self.floats_of_mut(index) {
+            floats.adopt(exclusions);
+        }
+        self.settle(index, None);
+        true
     }
 }
 

@@ -80,6 +80,19 @@ impl Floats {
         self.space = space;
     }
 
+    /// Whether the first `count` floats end at or above `y`, so a box there meets none.
+    pub fn ends_above_before(&self, count: usize, y: f32) -> bool {
+        self.exclusions()
+            .iter()
+            .take(count)
+            .all(|exclusion| exclusion.rect.origin.block + exclusion.rect.size.block <= y)
+    }
+
+    /// Take the exclusions the old engine placed for a block the sweep left to it.
+    pub fn adopt(&mut self, exclusions: ExclusionSpace) {
+        self.space = exclusions;
+    }
+
     /// The band of the block whose children are about to be laid out.
     pub fn set_band(&mut self, band: Band) {
         self.band = band;
