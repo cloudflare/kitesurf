@@ -514,16 +514,7 @@ fn find_zero_rev(slice: &[Value]) -> Option<usize> {
 }
 
 fn same_flat_text(left: Text<'_>, right: Text<'_>) -> bool {
-    match (left, right) {
-        (Text::Latin1(a), Text::Latin1(b)) => a == b,
-        (Text::Utf16(a), Text::Utf16(b)) => a == b,
-        (Text::Latin1(a), Text::Utf16(b)) => {
-            a.iter().map(|&unit| u16::from(unit)).eq(b.iter().copied())
-        }
-        (Text::Utf16(a), Text::Latin1(b)) => {
-            a.iter().copied().eq(b.iter().map(|&unit| u16::from(unit)))
-        }
-    }
+    left.eq_text(right)
 }
 
 fn string_matches(

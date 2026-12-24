@@ -419,6 +419,7 @@ pub fn parse_regexp_flags_from_heap(heap: &Heap, flags: StringId) -> Result<RegE
     let parsed = match heap.strings.text(flags) {
         Some(Text::Latin1(bytes)) => parse_flag_units(bytes.iter().map(|&b| u16::from(b))),
         Some(Text::Utf16(units)) => parse_flag_units(units.iter().copied()),
+        Some(Text::Wide(wide)) => parse_flag_units(wide.iter()),
         None => parse_flag_units(
             (0..heap.strings.len(flags)).map(|i| heap.strings.code_unit_at(flags, i).unwrap_or(0)),
         ),

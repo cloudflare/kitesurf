@@ -25,6 +25,8 @@ mod literal;
 mod short_cache;
 mod text;
 mod view;
+mod wide;
+pub(crate) use wide::{WIDE_PARENT, WideSlice};
 pub(crate) use view::TextView;
 
 /// Maximum combined UTF-16 length of one rope allocation.
@@ -189,6 +191,7 @@ pub struct StringArena {
     /// sweeps keep inlining; roots address slots here via `Slice { BUFFER_PARENT }`.
     pub(super) buffers: Vec<Option<Vec<u8>>>,
     pub(super) buffer_free: Vec<u32>,
+    pub(super) wide: Option<Box<wide::WideStore>>,
     view: view::ViewCache,
     /// The string of each literal by the hash of its text. It keeps no string alive, so an id
     /// can be that of another string by now, and its text has to be compared.
@@ -289,7 +292,9 @@ impl StringArena {
             StringKind::Ascii(_) => true,
             StringKind::Latin1(bytes) => bytes.is_ascii(),
             StringKind::Utf16(_) => false,
-            StringKind::Slice { parent, .. } => self.is_ascii_root(*parent),
+            StringKind::Slice { parent, .. } => {
+                *parent != WIDE_PARENT && self.is_ascii_root(*parent)
+            }
             StringKind::Rope { left, right, .. } => {
                 self.is_ascii_root(*left) && self.is_ascii_root(*right)
             }
@@ -342,7 +347,9 @@ impl StringArena {
         };
         match &data.kind {
             StringKind::Utf16(_) => true,
-            StringKind::Slice { parent, .. } => parent.is_gc_managed() && self.is_utf16(*parent),
+            StringKind::Slice { parent, .. } => {
+                *parent == WIDE_PARENT || (parent.is_gc_managed() && self.is_utf16(*parent))
+            }
             StringKind::Rope { .. } => data.traits.is_wide(),
             StringKind::Ascii(_) | StringKind::Latin1(_) => false,
         }
@@ -379,35 +386,6 @@ impl StringArena {
             Ok(text) => self.alloc_with_ascii(StringKind::Ascii(AsciiText::from_ascii(text)), true),
             Err(_) => self.alloc_latin1(bytes.to_vec()),
         }
-    }
-
-    /// Interns UTF-16 code units, narrowing to Latin-1 when every unit fits.
-    pub fn intern_utf16(&mut self, units: &[u16]) -> StringId {
-        if units.is_empty() {
-            return StringId::EMPTY;
-        }
-        if units.len() == 1 && units[0] < 128 {
-            return StringId(u32::from(units[0]) + 1);
-        }
-        if units.iter().all(|&unit| unit <= 0xFF) {
-            return self.alloc_latin1(units.iter().map(|&unit| unit as u8).collect());
-        }
-        self.alloc(StringKind::Utf16(units.to_vec().into_boxed_slice()))
-    }
-
-    /// Interns a Rust UTF-8 string, preserving Latin-1 when every scalar fits.
-    pub fn intern_str(&mut self, text: &str) -> StringId {
-        if text.is_empty() {
-            return StringId::EMPTY;
-        }
-        if text.is_ascii() {
-            return self.intern_ascii_str(text);
-        }
-        if let Some(bytes) = latin1_from_str(text) {
-            return self.intern_latin1(&bytes);
-        }
-        let units: Vec<u16> = text.encode_utf16().collect();
-        self.alloc(StringKind::Utf16(units.into_boxed_slice()))
     }
 
     /// Interns pure ASCII text directly without re-scanning or allocating a temporary Vec.
@@ -575,6 +553,9 @@ impl StringArena {
                 StringKind::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
                     self.buffer_slice(*start, begin, end)
                 }
+                StringKind::Slice { parent, start, .. } if *parent == WIDE_PARENT => {
+                    self.wide_slice(*start, begin, end)
+                }
                 _ => None,
             }
         } else {
@@ -676,7 +657,13 @@ impl StringArena {
         if matches!(self.pending_of(id), Pending::None) {
             return;
         }
-        let kind = self.flat_kind(id);
+        let kind = match self.latin1_bytes(id) {
+            Some(bytes) => build::latin1_kind(bytes),
+            None => {
+                let units = self.code_units(id);
+                self.flat_wide_or_utf16(&units)
+            }
+        };
         self.replace_kind(id, kind);
     }
 
@@ -732,6 +719,9 @@ impl StringArena {
                 StringKind::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
                     self.append_buffer(&mut out, *start, 0, u32::MAX);
                 }
+                StringKind::Slice { parent, start, .. } if *parent == WIDE_PARENT => {
+                    self.append_wide(&mut out, *start, 0, u32::MAX);
+                }
                 StringKind::Slice { parent, start, len } => {
                     self.append_slice(&mut out, *parent, *start, *len);
                 }
@@ -781,6 +771,13 @@ impl StringArena {
                 self.append_buffer(out, *slot, start, len);
             }
             Some(StringKind::Utf16(units)) => out.extend_from_slice(clip(units, start, len)),
+            Some(StringKind::Slice {
+                parent,
+                start: slot,
+                ..
+            }) if *parent == WIDE_PARENT => {
+                self.append_wide(out, *slot, start, len);
+            }
             _ => {
                 let units = self.code_units(parent);
                 out.extend_from_slice(clip(&units, start, len));
@@ -847,6 +844,9 @@ impl StringArena {
                 hash_latin1(self.buffer_bytes(*start).unwrap_or(&[]))
             }
             StringKind::Utf16(units) => hash_units(units),
+            StringKind::Slice { parent, start, .. } if *parent == WIDE_PARENT => {
+                self.wide_hash(*start)
+            }
             StringKind::Slice { .. } | StringKind::Rope { .. } => {
                 self.flatten(id);
                 return self.hash_of(id);
@@ -876,6 +876,8 @@ impl StringArena {
                     text::free_shared(&mut self.shared, start, &mut drop);
                 } else if parent == BUFFER_PARENT {
                     text::free_buffer(&mut self.buffers, &mut self.buffer_free, start);
+                } else if parent == WIDE_PARENT {
+                    wide::free_wide_blocks(&mut self.wide, start);
                 }
             }
             self.prune_short_cache();
@@ -908,7 +910,7 @@ impl StringArena {
     }
 
     pub(crate) fn sweep(&mut self, full: bool, mut outlived: impl FnMut(SourceText)) -> usize {
-        let freed = if self.shared.is_empty() && self.buffers.is_empty() {
+        let freed = if self.shared.is_empty() && self.buffers.is_empty() && self.wide.is_none() {
             self.dynamic.sweep(full, drop)
         } else {
             self.sweep_shared(full, &mut outlived)
@@ -919,7 +921,7 @@ impl StringArena {
         if full {
             self.forget_freed_literals();
         }
-        if self.get(self.view.id()).is_none() {
+        if full || self.get(self.view.id()).is_none() {
             self.view = view::ViewCache::default();
         }
         if self.get(self.last_indexed_rope.0).is_none() {
@@ -947,32 +949,11 @@ fn clip<T>(units: &[T], start: u32, len: u32) -> &[T] {
     &units[begin..end]
 }
 
-#[optimize(size)]
-fn kind_from_units(units: &[u16]) -> StringKind {
-    if units.iter().all(|&unit| unit <= 0xFF) {
-        return build::latin1_kind(units.iter().map(|&unit| unit as u8).collect());
-    }
-    StringKind::Utf16(units.to_vec().into_boxed_slice())
-}
-
 fn static_units(id: StringId) -> Vec<u16> {
     if id.0 == 0 || id.0 > STATIC_LAST_ID {
         return Vec::new();
     }
     vec![(id.0 - 1) as u16]
-}
-
-#[optimize(size)]
-fn latin1_from_str(text: &str) -> Option<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(text.len());
-    for ch in text.chars() {
-        let code = ch as u32;
-        if code > 0xFF {
-            return None;
-        }
-        bytes.push(code as u8);
-    }
-    Some(bytes)
 }
 
 /// A Latin-1 unit has a zero high byte, so both multiplications of `hash_units` fold into one.

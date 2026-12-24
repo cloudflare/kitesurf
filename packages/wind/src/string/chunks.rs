@@ -319,7 +319,10 @@ pub(super) fn string_meta(strings: &StringArena, id: StringId) -> StringMeta<'_>
     let wide = match &data.kind {
         StringKind::Utf16(_) => true,
         StringKind::Rope { .. } => data.traits.is_wide(),
-        StringKind::Slice { parent, .. } => parent.is_gc_managed() && strings.is_utf16(*parent),
+        StringKind::Slice { parent, .. } => {
+            *parent == super::super::WIDE_PARENT
+                || (parent.is_gc_managed() && strings.is_utf16(*parent))
+        }
         StringKind::Ascii(_) | StringKind::Latin1(_) => false,
     };
     let flat_ascii = match &data.kind {

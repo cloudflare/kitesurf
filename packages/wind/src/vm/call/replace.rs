@@ -379,7 +379,7 @@ fn run_replace_driver(
     let ranges = core::mem::take(ranges);
     let out = match vm.heap.strings.read(input) {
         Text::Latin1(bytes) => TextBuilder::with_capacity(bytes.len()),
-        Text::Utf16(_) => TextBuilder::default(),
+        Text::Utf16(_) | Text::Wide(_) => TextBuilder::default(),
     };
     let active = (
         crate::vm::slot::active_body(),

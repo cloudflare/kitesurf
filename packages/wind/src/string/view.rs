@@ -2,8 +2,11 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use std::sync::Arc;
+
 use super::{STATIC_LATIN1, StringArena, StringKind, ascii};
 use crate::builtins::regexp_cache::{advance_string_index, is_high_surrogate, is_low_surrogate};
+use crate::compiler::bytecode::SourceText;
 use crate::value::StringId;
 
 /// A string as the regular expression engines read it. Text outside ASCII is always UTF-16, so
@@ -48,6 +51,7 @@ enum Stored<'a> {
     Ascii(&'a str),
     Latin1(&'a [u8]),
     Utf16(&'a [u16]),
+    Wide(super::WideSlice<'a>),
 }
 
 pub(super) const STATIC_TEXT: &str = match core::str::from_utf8(&STATIC_LATIN1) {
@@ -84,6 +88,67 @@ impl ViewCache {
 /// also stops short tokens from evicting the long subject they were cut from.
 const CACHED_LENGTH: usize = 128;
 
+pub(super) fn alloc_shared_slot(shared: &mut Vec<Option<SourceText>>, text: SourceText) -> u32 {
+    if let Some(slot) = shared.iter().position(Option::is_none) {
+        shared[slot] = Some(text);
+        return slot as u32;
+    }
+    let slot = shared.len() as u32;
+    shared.push(Some(text));
+    slot
+}
+
+pub(super) fn alloc_buffer_slot(
+    buffers: &mut Vec<Option<Vec<u8>>>,
+    free: &mut Vec<u32>,
+    buf: Vec<u8>,
+) -> u32 {
+    if let Some(slot) = free.pop() {
+        buffers[slot as usize] = Some(buf);
+        return slot;
+    }
+    let slot = buffers.len() as u32;
+    buffers.push(Some(buf));
+    slot
+}
+
+/// Releases a promoted shared slot and reports it if compiled code still holds a reference.
+/// Trailing empty slots are popped so `shared.is_empty()` restores the inlined fast sweep.
+#[cold]
+#[inline(never)]
+pub(super) fn free_shared(
+    shared: &mut Vec<Option<SourceText>>,
+    slot: u32,
+    outlived: &mut dyn FnMut(SourceText),
+) {
+    if let Some(entry) = shared.get_mut(slot as usize)
+        && let Some(text) = entry.take()
+        && Arc::strong_count(&text) > 1
+    {
+        outlived(text);
+    }
+    while shared.last().is_some_and(Option::is_none) {
+        shared.pop();
+    }
+}
+
+/// Releases an owned tail-append buffer slot onto the free list in constant time.
+/// Clearing both lists when no live buffers remain restores the fast sweep path.
+#[cold]
+#[inline(never)]
+pub(super) fn free_buffer(buffers: &mut Vec<Option<Vec<u8>>>, free: &mut Vec<u32>, slot: u32) {
+    if let Some(entry) = buffers.get_mut(slot as usize)
+        && entry.is_some()
+    {
+        *entry = None;
+        free.push(slot);
+        if free.len() == buffers.len() {
+            buffers.clear();
+            free.clear();
+        }
+    }
+}
+
 impl super::StringKind {
     #[inline(always)]
     pub(crate) fn has_children(&self) -> bool {
@@ -107,18 +172,22 @@ impl StringArena {
             call_limit: 0,
             buffers: Vec::new(),
             buffer_free: Vec::new(),
+            wide: None,
             last_indexed_rope: (StringId::EMPTY, 0),
             scratch: Vec::new(),
             unswept: None,
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn view_is_empty(&self) -> bool {
+        self.view.units.is_empty()
+    }
+
     #[cold]
     #[optimize(size)]
     fn clear_dead_caches(&mut self) {
-        if !self.is_settled(self.view.id()) {
-            self.view = ViewCache::default();
-        }
+        self.view = ViewCache::default();
         if !self.is_settled(self.last_indexed_rope.0) {
             self.last_indexed_rope = (StringId::EMPTY, 0);
         }
@@ -129,13 +198,9 @@ impl StringArena {
     #[cold]
     #[inline(never)]
     #[optimize(size)]
-    pub(crate) fn begin_sweep(
-        &mut self,
-        min_work: usize,
-        mut outlived: impl FnMut(crate::compiler::bytecode::SourceText),
-    ) {
+    pub(crate) fn begin_sweep(&mut self, min_work: usize, mut outlived: impl FnMut(SourceText)) {
         self.clear_dead_caches();
-        if !self.shared.is_empty() || !self.buffers.is_empty() {
+        if !self.shared.is_empty() || !self.buffers.is_empty() || self.wide.is_some() {
             self.sweep_shared(true, &mut outlived);
             return;
         }
@@ -246,6 +311,9 @@ impl StringArena {
                     }
                 }),
             StringKind::Utf16(units) => units.get(range).map(Stored::Utf16),
+            StringKind::Slice { parent, start, .. } if *parent == super::WIDE_PARENT => {
+                self.wide_slice_view(*start, offset, len).map(Stored::Wide)
+            }
             StringKind::Slice { .. } | StringKind::Rope { .. } => None,
         };
         stored.unwrap_or(Stored::Ascii(""))
@@ -425,6 +493,21 @@ impl StringArena {
         let bytes = match self.stored(id) {
             Stored::Ascii(text) if !wide => return read(TextView::Ascii(text)),
             Stored::Utf16(units) => return read(TextView::Wide(units)),
+            Stored::Wide(slice) => {
+                let len = slice.len();
+                if len < CACHED_LENGTH {
+                    let mut units = [0u16; CACHED_LENGTH];
+                    for (slot, unit) in units.iter_mut().zip(slice.iter()) {
+                        *slot = unit;
+                    }
+                    return read(TextView::Wide(&units[..len]));
+                }
+                if !widened {
+                    let units = slice.to_vec().into_boxed_slice();
+                    self.view = ViewCache { id, units };
+                }
+                return read(TextView::Wide(&self.view.units));
+            }
             Stored::Ascii(text) => text.as_bytes(),
             Stored::Latin1(bytes) => bytes,
         };
@@ -451,7 +534,7 @@ mod tests {
     fn latin1(arena: &mut StringArena, id: StringId) -> Option<&[u8]> {
         match arena.read(id) {
             Text::Latin1(bytes) => Some(bytes),
-            Text::Utf16(_) => None,
+            Text::Utf16(_) | Text::Wide(_) => None,
         }
     }
 
