@@ -772,7 +772,9 @@ fn set_ordinary_index(
             }
             return Ok(false);
         }
-        vm.heap.elements.set_elem(elements_id, index, value);
+        if let Some(owned) = vm.heap.own_elements(id) {
+            vm.heap.elements.set_elem(owned, index, value);
+        }
         bump_proto_if_needed(vm, id);
         return Ok(true);
     }
@@ -806,8 +808,9 @@ fn set_ordinary_index(
 /// Stores an element that the object may have, and that no named property stands for.
 pub(super) fn store_element(vm: &mut Vm, id: ObjectId, index: u32, value: Value) {
     let header = vm.heap.header(id);
-    let stored = header
-        .elements
+    let stored = vm
+        .heap
+        .own_elements(id)
         .is_some_and(|elements| vm.heap.elements.set_elem(elements, index, value));
     if !stored {
         let mut kind = crate::heap::ElementsKind::Empty;

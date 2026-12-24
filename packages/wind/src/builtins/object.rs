@@ -81,7 +81,7 @@ pub(crate) fn key_atom(vm: &mut Vm, key: KeyKind) -> Atom {
     match key { KeyKind::Index(index) => index_atom(vm, index), KeyKind::Atom(atom) => atom }
 }
 fn remove_element(vm: &mut Vm, id: ObjectId, index: u32) -> R<()> {
-    if let Some(mut kind) = vm.heap.elements_of(id).and_then(|e| vm.heap.elements.get_mut(e)) {
+    if let Some(mut kind) = vm.heap.own_elements(id).and_then(|e| vm.heap.elements.get_mut(e)) {
         if matches!(&*kind, ElementsKind::PackedI32(_) | ElementsKind::PackedF64(_)) { kind.promote_to_values(); }
         match &mut *kind { ElementsKind::PackedValues(values) => { if let Some(slot) = values.get_mut(index as usize) { *slot = Value::EMPTY; } } ElementsKind::Sparse(map) => { map.remove(&index); } _ => {} }
     }
@@ -297,7 +297,7 @@ pub(crate) fn define_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &Desc) -
     let atom = index_atom(vm, index);
     if let Some(value) = element_value(vm, id, index) {
         let Some(merged) = merge_desc(vm, OwnEntry { flags: crate::vm::property_cold::element_flags(vm.heap.header(id)), value, setter: Value::UNDEFINED }, desc) else { return Ok(false) };
-        if merged.flags == DATA_DEFAULT && let Some(elements) = vm.heap.elements_of(id) {
+        if merged.flags == DATA_DEFAULT && let Some(elements) = vm.heap.own_elements(id) {
             vm.heap.elements.set_elem(elements, index, merged.value);
             bump_proto(vm, id);
             return Ok(true);
@@ -313,8 +313,16 @@ pub(crate) fn define_index(vm: &mut Vm, id: ObjectId, index: u32, desc: &Desc) -
         return Ok(ok);
     }
     if vm.heap.header(id).flags & FLAG_EXTENSIBLE == 0 { return Ok(false); }
-    let mut next = vm.heap.header(id);
-    let elements = match next.elements { Some(e) => e, None => { let e = vm.heap.alloc_elements(ElementsKind::Empty); next.elements = Some(e); vm.heap.set_header(id, &next); e } };
+    let elements = match vm.heap.own_elements(id) {
+        Some(e) => e,
+        None => {
+            let e = vm.heap.alloc_elements(ElementsKind::Empty);
+            let mut next = vm.heap.header(id);
+            next.elements = Some(e);
+            vm.heap.set_header(id, &next);
+            e
+        }
+    };
     vm.heap.elements.set_elem(elements, index, desc.value.unwrap_or(Value::UNDEFINED));
     if is_array { sync_array_length(vm, id, super::array_len(vm, id)); }
     bump_proto(vm, id); Ok(true)
@@ -902,7 +910,7 @@ pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         Ok(())
     });
 }}
-mod copy;
+pub(crate) mod copy;
 pub(crate) mod descriptor;
 mod integrity;
 mod keys;

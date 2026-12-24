@@ -4,7 +4,9 @@
 
 //! Checks that let the interpreter loop finish common operations without a slow call.
 
-use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjHeader, ObjectKind};
+use crate::heap::{
+    ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, FLAG_SHARED_ELEMENTS, ObjHeader, ObjectKind,
+};
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
 use super::{Vm, ops};
@@ -20,7 +22,7 @@ pub(super) fn overwrite_array_element(
     index: u32,
     value: Value,
 ) -> Option<bool> {
-    let checked = u64::from(FLAG_EXTENSIBLE | FLAG_IS_PROTO);
+    let checked = u64::from(FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS);
     let (shape, _, _) = vm.heap.shape_aux_cap_of(id);
     if shape != ShapeId::DENSE_ARRAY || header_word & checked != u64::from(FLAG_EXTENSIBLE) {
         return None;
@@ -104,7 +106,7 @@ pub(super) fn pop_array_element(vm: &mut Vm, id: ObjectId) -> Option<Value> {
 /// an array inextensible, and a protected `length` gives it another shape.
 #[inline(always)]
 fn is_plain_array(header: ObjHeader) -> bool {
-    let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO;
+    let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS;
     header.kind == ObjectKind::Array
         && header.shape == ShapeId::DENSE_ARRAY
         && header.flags & checked == FLAG_EXTENSIBLE

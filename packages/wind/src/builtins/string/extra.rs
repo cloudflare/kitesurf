@@ -27,10 +27,12 @@ use crate::vm::{NativeFnPtr, Vm};
 use super::replace::{Replacement, replace, replace_first};
 use super::string_ops;
 use super::{SYMBOL_ITERATOR, require_coercible};
+use crate::builtins::shared::{alloc_shared_array, alloc_shared_owner_empty, finish_split_array};
 use crate::builtins::{
     Host, R, arg, err, fresh_object, global_fn, make_array_owned, method, sval, to_bool, to_num,
     to_str, with_roots,
 };
+use crate::vm::name_lists::{find_split, insert_split, mark_split_seen};
 
 const METHOD_FLAGS: PropertyFlags =
     PropertyFlags(PropertyFlags::WRITABLE.0 | PropertyFlags::CONFIGURABLE.0);
@@ -379,19 +381,29 @@ fn split_strings_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> 
         );
         return Ok(Some(make_string_array(vm, id, Vec::new())));
     }
+    if let Some(array) = split_cached(vm, input, sep, lim) {
+        return Ok(Some(array));
+    }
     let Some((needle, input_len)) = single_byte_sep(&vm.heap.strings, input, sep) else {
         return Ok(None);
     };
     vm.charge_work(u64::from(input_len) + 1)?;
-    let id = fresh_object(
-        vm,
-        ObjectKind::Array,
-        SlabClass::Class0,
-        ShapeId::DENSE_ARRAY,
-        vm.intrinsics.array_proto,
-    );
+    let share = mark_split_seen(vm, input, sep, lim);
+    let holder = alloc_shared_owner_empty(vm);
     let parts = string_ops::split_flat_byte(&mut vm.heap, input, needle, lim as usize);
-    Ok(Some(make_string_array(vm, id, parts)))
+    let (array, shared) = finish_split_array(vm, holder, parts, share);
+    if let Some((owner, elements)) = shared {
+        insert_split(vm, input, sep, lim, owner, elements);
+    }
+    Ok(Some(array))
+}
+
+/// Returns a copy-on-write array for a cached string split, or `None` on miss.
+/// Shared by `split_strings_fast` and `call_known` so `wasm-opt` keeps it out of `call_known`.
+#[inline(never)]
+pub(crate) fn split_cached(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Option<Value> {
+    let (owner, elements) = find_split(vm, input, sep, lim)?;
+    Some(alloc_shared_array(vm, owner, elements))
 }
 
 fn s_split(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -436,10 +448,20 @@ fn s_split(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value>
         if separator.is_undefined() {
             return make_array_owned(vm, vec![input_value]);
         }
+        let cacheable = limit.is_undefined() || limit.as_i32().is_some();
+        if cacheable && let Some(array) = split_cached(vm, input, separator_id, lim) {
+            return Ok(array);
+        }
         vm.charge_work(u64::from(vm.heap.strings.len(input)))?;
+        let share = cacheable && mark_split_seen(vm, input, separator_id, lim);
+        let holder = alloc_shared_owner_empty(vm);
         let parts = string_ops::split_str(&mut vm.heap, input, Some(separator_id), lim as usize);
         vm.charge_work(parts.len() as u64)?;
-        make_array_owned(vm, parts)
+        let (array, shared) = finish_split_array(vm, holder, parts, share);
+        if let Some((owner, elements)) = shared {
+            insert_split(vm, input, separator_id, lim, owner, elements);
+        }
+        Ok(array)
     })
 }
 
