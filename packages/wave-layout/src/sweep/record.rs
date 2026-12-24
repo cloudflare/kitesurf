@@ -200,22 +200,51 @@ impl<T> Default for Chunks<T> {
 }
 
 impl<T> Chunks<T> {
-    /// A power of two, so every index maps to its chunk with a shift and a mask.
+    /// A power of two, so every chunk after the first maps with a shift and a mask.
     const PER_CHUNK: usize = 1 << (CHUNK_BYTES / size_of::<T>()).ilog2();
     const SHIFT: u32 = Self::PER_CHUNK.trailing_zeros();
     const MASK: usize = Self::PER_CHUNK - 1;
-    /// Each chunk starts small and doubles to `PER_CHUNK`, so small pages allocate little.
-    const INITIAL: usize = 32;
+    /// The first chunk stays small, so small pages allocate little and no chunk ever grows.
+    const FIRST: usize = 32;
 
-    fn push_chunk(&mut self, capacity: usize) {
-        self.chunks
-            .push(Vec::with_capacity(Self::PER_CHUNK.min(capacity)));
+    /// The chunk and the offset in it of an index. The first chunk is smaller than the rest.
+    fn locate(index: usize) -> (usize, usize) {
+        if index < Self::FIRST {
+            return (0, index);
+        }
+        let after = index - Self::FIRST;
+        (1 + (after >> Self::SHIFT), after & Self::MASK)
+    }
+
+    pub(super) fn chunk_capacity(chunk: usize) -> usize {
+        if chunk == 0 {
+            Self::FIRST
+        } else {
+            Self::PER_CHUNK
+        }
+    }
+
+    pub(super) fn chunk_start(chunk: usize) -> usize {
+        if chunk == 0 {
+            0
+        } else {
+            Self::FIRST + (chunk - 1) * Self::PER_CHUNK
+        }
+    }
+
+    pub(super) fn chunk_index(index: u32) -> usize {
+        Self::locate(index as usize).0
+    }
+
+    fn push_chunk(&mut self) {
+        let capacity = Self::chunk_capacity(self.chunks.len());
+        self.chunks.push(Vec::with_capacity(capacity));
     }
 
     pub(super) fn push(&mut self, value: T) -> u32 {
         let index = self.len;
-        if index & Self::MASK == 0 {
-            self.push_chunk(Self::INITIAL);
+        if index == 0 || (index >= Self::FIRST && (index - Self::FIRST) & Self::MASK == 0) {
+            self.push_chunk();
         }
         if let Some(chunk) = self.chunks.last_mut() {
             chunk.push(value);
@@ -225,17 +254,13 @@ impl<T> Chunks<T> {
     }
 
     pub(super) fn get(&self, index: u32) -> Option<&T> {
-        let index = index as usize;
-        self.chunks
-            .get(index >> Self::SHIFT)?
-            .get(index & Self::MASK)
+        let (chunk, offset) = Self::locate(index as usize);
+        self.chunks.get(chunk)?.get(offset)
     }
 
     pub(super) fn get_mut(&mut self, index: u32) -> Option<&mut T> {
-        let index = index as usize;
-        self.chunks
-            .get_mut(index >> Self::SHIFT)?
-            .get_mut(index & Self::MASK)
+        let (chunk, offset) = Self::locate(index as usize);
+        self.chunks.get_mut(chunk)?.get_mut(offset)
     }
 
     pub(super) fn chunks_len(&self) -> usize {
@@ -254,22 +279,28 @@ impl<T> Chunks<T> {
         T: Copy,
     {
         while self.len < end as usize {
-            let index = self.len >> Self::SHIFT;
-            let start = self.len & Self::MASK;
-            let count = (Self::PER_CHUNK - start).min(end as usize - self.len);
-            if start == 0 {
-                self.push_chunk(count);
+            let (chunk, offset) = Self::locate(self.len);
+            let capacity = Self::chunk_capacity(chunk);
+            let count = (capacity - offset).min(end as usize - self.len);
+            if offset == 0 {
+                self.push_chunk();
             }
-            self.chunks[index].extend_from_slice(&old.chunks[index][start..start + count]);
+            self.chunks[chunk].extend_from_slice(&old.chunks[chunk][offset..offset + count]);
             self.len += count;
         }
     }
 
     pub(super) fn truncate(&mut self, len: u32) {
         let len = len as usize;
-        self.chunks.truncate(len.div_ceil(Self::PER_CHUNK));
+        if len == 0 {
+            self.chunks.clear();
+            self.len = 0;
+            return;
+        }
+        let (chunk, offset) = Self::locate(len - 1);
+        self.chunks.truncate(chunk + 1);
         if let Some(last) = self.chunks.last_mut() {
-            last.truncate(((len - 1) & Self::MASK) + 1);
+            last.truncate(offset + 1);
         }
         self.len = len;
     }
@@ -296,8 +327,8 @@ impl<T> Chunks<T> {
 
     pub(super) fn dense(&self) -> bool {
         let mut left = self.len;
-        for chunk in &self.chunks {
-            let want = Self::PER_CHUNK.min(left);
+        for (index, chunk) in self.chunks.iter().enumerate() {
+            let want = Self::chunk_capacity(index).min(left);
             if chunk.len() != want {
                 return false;
             }
@@ -307,7 +338,7 @@ impl<T> Chunks<T> {
     }
 
     /// Replace a block range by another chunk list. The tail is re-chunked because
-    /// the fixed chunk size is what every reader's index arithmetic depends on.
+    /// the chunk layout is what every reader's index arithmetic depends on.
     pub(super) fn replace_range(
         &mut self,
         start: u32,
@@ -340,9 +371,8 @@ impl Chunks<BlockRecord> {
     pub(super) fn live(&self) -> LiveBlocks<'_> {
         LiveBlocks {
             chunks: &self.chunks,
-            current: self.chunks.first().map_or(&[], Vec::as_slice),
-            chunk: 0,
-            base: 0,
+            current: &[],
+            chunk: usize::MAX,
             next: 0,
         }
     }
@@ -353,7 +383,6 @@ pub(super) struct LiveBlocks<'a> {
     chunks: &'a [Vec<BlockRecord>],
     current: &'a [BlockRecord],
     chunk: usize,
-    base: u32,
     next: u32,
 }
 
@@ -362,13 +391,12 @@ impl<'a> Iterator for LiveBlocks<'a> {
 
     fn next(&mut self) -> Option<(u32, &'a BlockRecord)> {
         loop {
-            let chunk = (self.next >> Chunks::<BlockRecord>::SHIFT) as usize;
+            let (chunk, offset) = Chunks::<BlockRecord>::locate(self.next as usize);
             if chunk != self.chunk {
                 self.chunk = chunk;
-                self.base = (chunk << Chunks::<BlockRecord>::SHIFT) as u32;
                 self.current = self.chunks.get(chunk).map_or(&[], Vec::as_slice);
             }
-            let Some(record) = self.current.get((self.next - self.base) as usize) else {
+            let Some(record) = self.current.get(offset) else {
                 return None;
             };
             if record.flags & RECORD_DEAD == 0 {

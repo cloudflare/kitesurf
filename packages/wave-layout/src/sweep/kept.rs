@@ -7,15 +7,13 @@
 use wave_dom::NodeId;
 
 use super::dirty::Marks;
-use super::record::{ParagraphRecord, NO_RECORD, RECORD_DEAD};
+use super::record::{Chunks, ParagraphRecord, NO_RECORD, RECORD_DEAD};
 use super::walk::Records;
 
 /// Multiplicative hash for the paragraph's first node.
 const NODE_HASH: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Old paragraphs to try from the cursor before the table.
 const AHEAD: u32 = 8;
-/// Paragraphs in a chunk, as `Chunks` builds them.
-const PER_CHUNK: usize = 64 * 1024 / std::mem::size_of::<ParagraphRecord>();
 /// Pages with at most this many paragraph chunks keep every record for repeat hits.
 const FREE_CHUNKS: usize = 4;
 
@@ -77,12 +75,11 @@ impl Kept {
         if start == end || self.consumed.is_empty() {
             return true;
         }
-        let chunks = start as usize / PER_CHUNK..(end as usize).div_ceil(PER_CHUNK);
-        chunks.into_iter().all(|i| {
-            self.records
-                .paragraphs
-                .get((i * PER_CHUNK) as u32)
-                .is_some()
+        let first = Chunks::<ParagraphRecord>::chunk_index(start);
+        let last = Chunks::<ParagraphRecord>::chunk_index(end - 1) + 1;
+        (first..last).all(|i| {
+            let at = Chunks::<ParagraphRecord>::chunk_start(i) as u32;
+            self.records.paragraphs.get(at).is_some()
         })
     }
 
@@ -170,7 +167,7 @@ impl Kept {
         if self.records.paragraphs.chunks_len() <= FREE_CHUNKS {
             return;
         }
-        let chunk = at as usize / PER_CHUNK;
+        let chunk = Chunks::<ParagraphRecord>::chunk_index(at);
         let word = &mut self.consumed[at as usize / 64];
         let bit = 1 << (at % 64);
         if *word & bit != 0 {
@@ -182,7 +179,9 @@ impl Kept {
         };
         *count += 1;
         self.taken_total += 1;
-        let len = PER_CHUNK.min((total as usize).saturating_sub(chunk * PER_CHUNK));
+        let start = Chunks::<ParagraphRecord>::chunk_start(chunk);
+        let capacity = Chunks::<ParagraphRecord>::chunk_capacity(chunk);
+        let len = capacity.min((total as usize).saturating_sub(start));
         if *count as usize >= len {
             self.records.paragraphs.free_chunk(chunk);
         }
