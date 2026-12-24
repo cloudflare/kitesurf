@@ -290,8 +290,23 @@ fn this_node(vm: &Vm, this: Value) -> Result<NodeId, JsError> {
     WaveWindState::unwrap_node(vm, this).ok_or_else(|| type_error("Illegal invocation"))
 }
 
+thread_local! {
+    static PI_PROTO: std::cell::Cell<Option<ObjectId>> = const { std::cell::Cell::new(None) };
+}
+
 fn wrap_node(vm: &mut Vm, node: NodeId) -> Value {
-    with_state_mut(|s| s.wrap_node(vm, node))
+    let val = with_state_mut(|s| s.wrap_node(vm, node));
+    if node_kind(vm, node) == Some(NodeKind::ProcessingInstruction)
+        && let Some(proto) = PI_PROTO.with(|c| c.get())
+        && let Some(obj) = val.as_object()
+    {
+        let mut header = vm.heap.header(obj);
+        if header.proto != Some(proto) {
+            header.proto = Some(proto);
+            vm.heap.set_header(obj, &header);
+        }
+    }
+    val
 }
 
 fn wrap_opt(vm: &mut Vm, node: Option<NodeId>) -> Value {
@@ -676,10 +691,22 @@ fn remove_all_children(vm: &mut Vm, parent: NodeId) -> Vec<NodeId> {
 /// notifying observers. Returns the list of nodes actually inserted.
 fn dom_insert_before(
     vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     parent: NodeId,
     child: NodeId,
     reference: Option<NodeId>,
 ) -> Result<Vec<NodeId>, JsError> {
+    if !matches!(
+        node_kind(vm, parent),
+        Some(NodeKind::Element | NodeKind::Document | NodeKind::ShadowRoot)
+    ) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "Node can only have children if it is a Document, DocumentFragment, or Element.",
+        ));
+    }
     if reference == Some(child) {
         return Ok(Vec::new());
     }
@@ -753,6 +780,18 @@ fn args_to_nodes(
     Ok(out)
 }
 
+/// First following sibling of `node` that is not in `exclude` (spec's viable next sibling).
+fn viable_next_sibling(vm: &Vm, node: NodeId, exclude: &[NodeId]) -> Option<NodeId> {
+    let mut cur = next_sibling_of(vm, node);
+    while let Some(sibling) = cur {
+        if !exclude.contains(&sibling) {
+            return Some(sibling);
+        }
+        cur = next_sibling_of(vm, sibling);
+    }
+    None
+}
+
 /// Inserts nodes relative to `node` for `before`/`after`/`replaceWith`.
 fn insert_relative(
     vm: &mut Vm,
@@ -769,20 +808,27 @@ fn insert_relative(
     match mode {
         RelativeInsert::Before => {
             for &n in &nodes {
-                dom_insert_before(vm, parent, n, Some(node))?;
+                dom_insert_before(vm, host, parent, n, Some(node))?;
             }
         }
         RelativeInsert::After => {
-            let reference = next_sibling_of(vm, node);
+            let reference = viable_next_sibling(vm, node, &nodes);
             for &n in &nodes {
-                dom_insert_before(vm, parent, n, reference)?;
+                dom_insert_before(vm, host, parent, n, reference)?;
             }
         }
         RelativeInsert::ReplaceWith => {
-            for &n in &nodes {
-                dom_insert_before(vm, parent, n, Some(node))?;
+            if nodes.contains(&node) {
+                let reference = viable_next_sibling(vm, node, &nodes);
+                for &n in &nodes {
+                    dom_insert_before(vm, host, parent, n, reference)?;
+                }
+            } else {
+                for &n in &nodes {
+                    dom_insert_before(vm, host, parent, n, Some(node))?;
+                }
+                dom_remove_child(vm, parent, node)?;
             }
-            dom_remove_child(vm, parent, node)?;
         }
     }
     Ok(())
@@ -1307,11 +1353,18 @@ fn node_text_content(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _ar
     {
         return Ok(Value::NULL);
     }
-    if matches!(node_kind(vm, node), Some(NodeKind::Text | NodeKind::Comment))
-        && let Some(v) = get_internal(vm, host, this, "__ks_char_utf16")
-        && v.is_string()
-    {
-        return Ok(v);
+    if matches!(
+        node_kind(vm, node),
+        Some(NodeKind::Text | NodeKind::Comment | NodeKind::ProcessingInstruction)
+    ) {
+        if let Some(v) = get_internal(vm, host, this, "__ks_char_utf16")
+            && v.is_string()
+        {
+            return Ok(v);
+        }
+        if node_kind(vm, node) == Some(NodeKind::ProcessingInstruction) {
+            return Ok(pi_data_value(vm, host, this, node));
+        }
     }
     let text = with_state(|s| s.page.text_content(node));
     Ok(str_value(vm, &text))
@@ -1324,7 +1377,7 @@ fn node_text_content_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value,
     {
         return Ok(Value::UNDEFINED);
     }
-    if matches!(node_kind(vm, node), Some(NodeKind::Text | NodeKind::Comment)) {
+    if is_char_data_node(vm, node) {
         let value = arg(args, 0);
         let units = if value.is_null() {
             Vec::new()
@@ -1361,11 +1414,18 @@ fn node_text_content_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value,
 
 fn node_node_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    if matches!(node_kind(vm, node), Some(NodeKind::Text | NodeKind::Comment))
-        && let Some(v) = get_internal(vm, host, this, "__ks_char_utf16")
-        && v.is_string()
-    {
-        return Ok(v);
+    if matches!(
+        node_kind(vm, node),
+        Some(NodeKind::Text | NodeKind::Comment | NodeKind::ProcessingInstruction)
+    ) {
+        if let Some(v) = get_internal(vm, host, this, "__ks_char_utf16")
+            && v.is_string()
+        {
+            return Ok(v);
+        }
+        if node_kind(vm, node) == Some(NodeKind::ProcessingInstruction) {
+            return Ok(pi_data_value(vm, host, this, node));
+        }
     }
     let data = with_state(|s| s.page.data(node).map(str::to_owned));
     match data {
@@ -1376,7 +1436,7 @@ fn node_node_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args
 
 fn node_node_value_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let is_char = matches!(node_kind(vm, node), Some(NodeKind::Text | NodeKind::Comment));
+    let is_char = is_char_data_node(vm, node);
     if !is_char {
         return Ok(Value::UNDEFINED);
     }
@@ -1392,7 +1452,7 @@ fn node_node_value_set(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, a
 
 fn node_append_child(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
@@ -1401,13 +1461,13 @@ fn node_append_child(
     let Some(child) = WaveWindState::unwrap_node(vm, child_val) else {
         return Err(type_error("Failed to execute 'appendChild': parameter 1 is not of type 'Node'."));
     };
-    dom_insert_before(vm, parent, child, None)?;
+    dom_insert_before(vm, host, parent, child, None)?;
     Ok(child_val)
 }
 
 fn node_insert_before(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
@@ -1425,7 +1485,7 @@ fn node_insert_before(
             None => return Err(type_error("insertBefore reference is not a Node")),
         }
     };
-    dom_insert_before(vm, parent, child, reference)?;
+    dom_insert_before(vm, host, parent, child, reference)?;
     Ok(child_val)
 }
 
@@ -1446,7 +1506,7 @@ fn node_remove_child(
 
 fn node_replace_child(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
@@ -1462,7 +1522,7 @@ fn node_replace_child(
     if parent_of(vm, old_child) != Some(parent) {
         return Err(JsError::new(ErrorKind::Error, "The node to be replaced is not a child of this node."));
     }
-    dom_insert_before(vm, parent, new_child, Some(old_child))?;
+    dom_insert_before(vm, host, parent, new_child, Some(old_child))?;
     dom_remove_child(vm, parent, old_child)?;
     Ok(old_val)
 }
@@ -1507,6 +1567,21 @@ fn nodes_equal(vm: &Vm, a: NodeId, b: NodeId) -> bool {
             let da = with_state(|s| s.page.data(a).map(str::to_owned));
             let db = with_state(|s| s.page.data(b).map(str::to_owned));
             da == db
+        }
+        Some(NodeKind::ProcessingInstruction) => {
+            let pa = with_state(|s| {
+                s.page
+                    .doc
+                    .pi_info(a)
+                    .map(|i| (i.target.clone(), i.data.clone()))
+            });
+            let pb = with_state(|s| {
+                s.page
+                    .doc
+                    .pi_info(b)
+                    .map(|i| (i.target.clone(), i.data.clone()))
+            });
+            pa == pb
         }
         Some(NodeKind::DocumentType) => {
             let da = with_state(|s| s.page.doc.doctype_info(a).map(|d| d.name.clone()));
@@ -1700,6 +1775,28 @@ fn node_clone_node(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, args
 // CharacterData / Text / Comment / DocumentType
 // ---------------------------------------------------------------------------
 
+fn is_char_data_node(vm: &Vm, node: NodeId) -> bool {
+    matches!(
+        node_kind(vm, node),
+        Some(NodeKind::Text | NodeKind::Comment | NodeKind::ProcessingInstruction)
+    )
+}
+
+/// Current data of a ProcessingInstruction, preferring the mutable JS-side override.
+fn pi_data_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, node: NodeId) -> Value {
+    if let Some(v) = get_internal(vm, host, this, "__ks_pi_data") {
+        return v;
+    }
+    let text = with_state(|s| {
+        s.page
+            .doc
+            .pi_info(node)
+            .map(|info| info.data.clone())
+            .unwrap_or_default()
+    });
+    str_value(vm, &text)
+}
+
 fn value_to_utf16(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Vec<u16> {
     if let Some(sid) = value.as_string() {
         return vm.heap.strings.code_units(sid);
@@ -1719,6 +1816,10 @@ fn char_data_units(
     {
         return vm.heap.strings.code_units(sid);
     }
+    if node_kind(vm, node) == Some(NodeKind::ProcessingInstruction) {
+        let value = pi_data_value(vm, host, this, node);
+        return value_to_utf16(vm, host, value);
+    }
     let text = with_state(|s| s.page.data(node).map(str::to_owned).unwrap_or_default());
     text.encode_utf16().collect()
 }
@@ -1730,6 +1831,13 @@ fn write_char_data_units(
     node: NodeId,
     units: &[u16],
 ) {
+    if node_kind(vm, node) == Some(NodeKind::ProcessingInstruction) {
+        let old = with_state(|s| s.page.doc.pi_info(node).map(|info| info.data.clone()));
+        let value = Value::from_string(vm.heap.strings.intern_utf16(units));
+        set_internal(vm, host, this, "__ks_pi_data", value);
+        ext_notify_character_data(node, old);
+        return;
+    }
     let lossy = String::from_utf16_lossy(units);
     let old = with_state_mut(|s| {
         let old = s.page.data(node).map(str::to_owned);
@@ -1751,6 +1859,9 @@ fn char_data_get(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: 
         && v.is_string()
     {
         return Ok(v);
+    }
+    if node_kind(vm, node) == Some(NodeKind::ProcessingInstruction) {
+        return Ok(pi_data_value(vm, host, this, node));
     }
     let text = with_state(|s| s.page.data(node).map(str::to_owned).unwrap_or_default());
     Ok(str_value(vm, &text))
@@ -1927,7 +2038,7 @@ fn char_data_split_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, 
     }
     if let Some(parent) = parent_of(vm, node) {
         let reference = next_sibling_of(vm, node);
-        dom_insert_before(vm, parent, new_node, reference)?;
+        dom_insert_before(vm, host, parent, new_node, reference)?;
     }
     Ok(new_val)
 }
@@ -2020,20 +2131,18 @@ fn doctype_system_id(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _a
 }
 
 fn text_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let data = if args.is_empty() {
-        String::new()
-    } else {
-        str_of(vm, host, arg(args, 0))
+    let data = match args.first() {
+        Some(v) if !v.is_undefined() => str_of(vm, host, *v),
+        _ => String::new(),
     };
     let node = with_state_mut(|s| s.page.create_text_node(&data));
     Ok(wrap_node(vm, node))
 }
 
 fn comment_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let data = if args.is_empty() {
-        String::new()
-    } else {
-        str_of(vm, host, arg(args, 0))
+    let data = match args.first() {
+        Some(v) if !v.is_undefined() => str_of(vm, host, *v),
+        _ => String::new(),
     };
     let node = with_state_mut(|s| s.page.create_comment(&data));
     Ok(wrap_node(vm, node))
@@ -2660,6 +2769,106 @@ fn element_get_attribute_node(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: V
     }
 }
 
+fn namespace_uri_for(ns: NamespaceId) -> Option<String> {
+    match ns {
+        NamespaceId::Html => Some("http://www.w3.org/1999/xhtml".to_owned()),
+        NamespaceId::Svg => Some("http://www.w3.org/2000/svg".to_owned()),
+        NamespaceId::MathMl => Some("http://www.w3.org/1998/Math/MathML".to_owned()),
+        NamespaceId::XLink => Some("http://www.w3.org/1999/xlink".to_owned()),
+        NamespaceId::Xml => Some("http://www.w3.org/XML/1998/namespace".to_owned()),
+        NamespaceId::Xmlns => Some("http://www.w3.org/2000/xmlns/".to_owned()),
+        NamespaceId::None | NamespaceId::Custom => None,
+    }
+}
+
+fn element_get_attribute_node_ns(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let ns_uri = opt_str(vm, host, args, 0);
+    let local_raw = arg_str(vm, host, args, 1);
+    let local = attr_local_name_for(vm, node, &local_raw);
+    let ns_id = ns_id_from_uri(ns_uri.as_deref());
+    let is_html = with_state(|s| s.page.namespace(node).is_some_and(|ns| ns.is_html()));
+    let found = with_state(|s| {
+        let el = s.page.doc.element(node)?;
+        let pool = s.page.doc.attr_pool();
+        let strings = s.page.doc.strings();
+        let attrs = el.attrs(pool);
+        for rel in 0..attrs.len() {
+            let entry = &attrs[rel];
+            if entry.ns != ns_id {
+                continue;
+            }
+            let local_matches = if is_html {
+                let entry_local: &str = entry.local.as_ref();
+                let wanted: &str = local.as_ref();
+                entry_local.eq_ignore_ascii_case(wanted)
+            } else {
+                entry.local == local
+            };
+            if !local_matches {
+                continue;
+            }
+            let slot = el.attr_start + rel as u32;
+            let prefix = pool.prefix(slot).map(|p| p.to_string());
+            let local_name = entry.local.to_string();
+            let name = match &prefix {
+                Some(p) => format!("{p}:{local_name}"),
+                None => local_name.clone(),
+            };
+            let ns_uri = match entry.ns {
+                NamespaceId::Custom => pool.custom_attr_ns(slot).map(|n| n.to_string()),
+                other => namespace_uri_for(other),
+            };
+            return Some((
+                name,
+                local_name,
+                ns_uri,
+                prefix,
+                strings.get(entry.value).to_owned(),
+            ));
+        }
+        None
+    });
+    let Some((name, local_name, ns_uri, prefix, value)) = found else {
+        return Ok(Value::NULL);
+    };
+    let name_v = str_value(vm, &name);
+    let local_v = str_value(vm, &local_name);
+    let value_v = str_value(vm, &value);
+    let ns_v = match ns_uri {
+        Some(s) => str_value(vm, &s),
+        None => Value::NULL,
+    };
+    let prefix_v = match prefix {
+        Some(p) => str_value(vm, &p),
+        None => Value::NULL,
+    };
+    let attr_proto = global_proto(vm, host, "Attr");
+    Ok(make_plain_object_with_proto(
+        vm,
+        host,
+        attr_proto,
+        &[
+            ("name", name_v),
+            ("nodeName", name_v),
+            ("localName", local_v),
+            ("value", value_v),
+            ("nodeValue", value_v),
+            ("textContent", value_v),
+            ("namespaceURI", ns_v),
+            ("prefix", prefix_v),
+            ("specified", Value::TRUE),
+            ("ownerElement", this),
+            ("nodeType", Value::from_i32(2)),
+        ],
+    ))
+}
+
 fn ns_id_from_uri(uri: Option<&str>) -> NamespaceId {
     match uri {
         Some("http://www.w3.org/1999/xhtml") => NamespaceId::Html,
@@ -2791,7 +3000,7 @@ fn element_append(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: 
     let node = this_node(vm, this)?;
     let nodes = args_to_nodes(vm, host, args)?;
     for child in nodes {
-        dom_insert_before(vm, node, child, None)?;
+        dom_insert_before(vm, host, node, child, None)?;
     }
     Ok(Value::UNDEFINED)
 }
@@ -2801,7 +3010,7 @@ fn element_prepend(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args:
     let nodes = args_to_nodes(vm, host, args)?;
     let reference = first_child_of(vm, node);
     for child in nodes {
-        dom_insert_before(vm, node, child, reference)?;
+        dom_insert_before(vm, host, node, child, reference)?;
     }
     Ok(Value::UNDEFINED)
 }
@@ -2829,7 +3038,7 @@ fn element_replace_children(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Val
     remove_all_children(vm, node);
     let nodes = args_to_nodes(vm, host, args)?;
     for child in nodes {
-        dom_insert_before(vm, node, child, None)?;
+        dom_insert_before(vm, host, node, child, None)?;
     }
     Ok(Value::UNDEFINED)
 }
@@ -2842,31 +3051,37 @@ fn element_remove(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args
     Ok(Value::UNDEFINED)
 }
 
-fn insert_adjacent_nodes(vm: &mut Vm, node: NodeId, position: &str, nodes: Vec<NodeId>) -> Result<(), JsError> {
+fn insert_adjacent_nodes(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    position: &str,
+    nodes: Vec<NodeId>,
+) -> Result<(), JsError> {
     match position {
         "beforebegin" => {
             if let Some(parent) = parent_of(vm, node) {
                 for n in nodes {
-                    dom_insert_before(vm, parent, n, Some(node))?;
+                    dom_insert_before(vm, host, parent, n, Some(node))?;
                 }
             }
         }
         "afterbegin" => {
             let reference = first_child_of(vm, node);
             for n in nodes {
-                dom_insert_before(vm, node, n, reference)?;
+                dom_insert_before(vm, host, node, n, reference)?;
             }
         }
         "beforeend" => {
             for n in nodes {
-                dom_insert_before(vm, node, n, None)?;
+                dom_insert_before(vm, host, node, n, None)?;
             }
         }
         "afterend" => {
             if let Some(parent) = parent_of(vm, node) {
-                let reference = next_sibling_of(vm, node);
+                let reference = viable_next_sibling(vm, node, &nodes);
                 for n in nodes {
-                    dom_insert_before(vm, parent, n, reference)?;
+                    dom_insert_before(vm, host, parent, n, reference)?;
                 }
             }
         }
@@ -2890,7 +3105,7 @@ fn element_insert_adjacent_html(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this:
         node
     };
     let nodes = parse_html_fragment_nodes(vm, context, &html);
-    insert_adjacent_nodes(vm, node, &position, nodes)?;
+    insert_adjacent_nodes(vm, host, node, &position, nodes)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -2901,7 +3116,7 @@ fn element_insert_adjacent_element(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, th
     let Some(element) = WaveWindState::unwrap_node(vm, element_val) else {
         return Ok(Value::NULL);
     };
-    insert_adjacent_nodes(vm, node, &position, vec![element])?;
+    insert_adjacent_nodes(vm, host, node, &position, vec![element])?;
     Ok(element_val)
 }
 
@@ -2910,7 +3125,7 @@ fn element_insert_adjacent_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this:
     let position = arg_str(vm, host, args, 0).to_ascii_lowercase();
     let text = arg_str(vm, host, args, 1);
     let text_node = with_state_mut(|s| s.page.create_text_node(&text));
-    insert_adjacent_nodes(vm, node, &position, vec![text_node])?;
+    insert_adjacent_nodes(vm, host, node, &position, vec![text_node])?;
     Ok(Value::UNDEFINED)
 }
 
@@ -5065,6 +5280,24 @@ attr_string_getter!(iframe_height_get, "height");
 attr_string_setter!(iframe_height_set, "height");
 attr_string_getter!(iframe_sandbox_get, "sandbox");
 attr_string_setter!(iframe_sandbox_set, "sandbox");
+fn iframe_content_document(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(doc) = get_internal(vm, host, this, "__ks_iframe_document") {
+        return Ok(doc);
+    }
+    let doc_node = with_state_mut(|s| s.page.doc.create_node(NodeKind::Document));
+    let doc_val = wrap_node(vm, doc_node);
+    set_internal(vm, host, doc_val, "__ks_detached_document", Value::TRUE);
+    let ct = str_value(vm, "text/html");
+    set_internal(vm, host, doc_val, "__ks_content_type", ct);
+    set_internal(vm, host, this, "__ks_iframe_document", doc_val);
+    Ok(doc_val)
+}
+
 fn iframe_null_get(_vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
     Ok(Value::NULL)
 }
@@ -6058,6 +6291,77 @@ fn doc_create_comment(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, ar
     }
     Ok(val)
 }
+
+fn is_xml_name_start(c: char) -> bool {
+    let cp = c as u32;
+    c == ':' || c == '_' || c.is_ascii_alphabetic()
+        || matches!(cp,
+            0xC0..=0xD6 | 0xD8..=0xF6 | 0xF8..=0x2FF | 0x370..=0x37D | 0x37F..=0x1FFF
+            | 0x200C..=0x200D | 0x2070..=0x218F | 0x2C00..=0x2FEF | 0x3001..=0xD7FF
+            | 0xF900..=0xFDCF | 0xFDF0..=0xFFFD | 0x10000..=0xEFFFF)
+}
+
+fn is_xml_name_char(c: char) -> bool {
+    let cp = c as u32;
+    is_xml_name_start(c)
+        || c == '-' || c == '.' || c.is_ascii_digit()
+        || matches!(cp, 0xB7 | 0x0300..=0x036F | 0x203F..=0x2040)
+}
+
+fn is_valid_xml_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    is_xml_name_start(first) && chars.all(is_xml_name_char)
+}
+
+fn doc_create_processing_instruction(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if args.len() < 2 {
+        return Err(type_error("createProcessingInstruction requires 2 arguments"));
+    }
+    let target = arg_str(vm, host, args, 0);
+    let data = arg_str(vm, host, args, 1);
+    if !is_valid_xml_name(&target) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidCharacterError",
+            "The target provided is not a valid XML name.",
+        ));
+    }
+    if data.contains("?>") {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidCharacterError",
+            "The data provided contains '?>'.",
+        ));
+    }
+    let node = with_state_mut(|s| {
+        s.page.doc.create_processing_instruction(&target, &data)
+    });
+    let val = wrap_node(vm, node);
+    set_internal(vm, host, val, "__ks_owner_document", this);
+    Ok(val)
+}
+
+fn pi_target(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let target = with_state(|s| {
+        s.page
+            .doc
+            .pi_info(node)
+            .map(|info| info.target.clone())
+            .unwrap_or_default()
+    });
+    Ok(str_value(vm, &target))
+}
 fn doc_create_document_fragment(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[Value]) -> Result<Value, JsError> {
     let node = with_state_mut(|s| s.page.create_document_fragment());
     Ok(wrap_node(vm, node))
@@ -6129,14 +6433,23 @@ fn doc_import_node(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, arg
     let cloned = with_state_mut(|s| s.page.clone_node(node, deep));
     Ok(wrap_node(vm, cloned))
 }
-fn doc_adopt_node(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
+fn doc_adopt_node(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let value = arg(args, 0);
     let Some(node) = WaveWindState::unwrap_node(vm, value) else {
         return Err(type_error("adoptNode requires a Node"));
     };
+    if node_kind(vm, node) == Some(NodeKind::Document) && !is_fragment(vm, node) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotSupportedError",
+            "Documents cannot be adopted.",
+        ));
+    }
     if let Some(parent) = parent_of(vm, node) {
         dom_remove_child(vm, parent, node)?;
     }
+    set_owner_document_recursive(vm, host, node, this);
     Ok(value)
 }
 fn doc_element_from_point(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -6186,7 +6499,7 @@ fn doc_write_impl(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], new
     let nodes = parse_html_fragment_nodes(vm, target, &html);
     let nodes = unwrap_body_document_nodes(vm, nodes);
     for node in nodes {
-        dom_insert_before(vm, target, node, None)?;
+        dom_insert_before(vm, host, target, node, None)?;
     }
     Ok(Value::UNDEFINED)
 }
@@ -6319,7 +6632,7 @@ fn fragment_append(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args:
     let node = this_node(vm, this)?;
     let nodes = args_to_nodes(vm, host, args)?;
     for child in nodes {
-        dom_insert_before(vm, node, child, None)?;
+        dom_insert_before(vm, host, node, child, None)?;
     }
     Ok(Value::UNDEFINED)
 }
@@ -6328,7 +6641,7 @@ fn fragment_prepend(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args
     let nodes = args_to_nodes(vm, host, args)?;
     let reference = first_child_of(vm, node);
     for child in nodes {
-        dom_insert_before(vm, node, child, reference)?;
+        dom_insert_before(vm, host, node, child, reference)?;
     }
     Ok(Value::UNDEFINED)
 }
@@ -6337,7 +6650,7 @@ fn fragment_replace_children(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Va
     remove_all_children(vm, node);
     let nodes = args_to_nodes(vm, host, args)?;
     for child in nodes {
-        dom_insert_before(vm, node, child, None)?;
+        dom_insert_before(vm, host, node, child, None)?;
     }
     Ok(Value::UNDEFINED)
 }
@@ -6389,6 +6702,8 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let character_data = child_proto(vm, node);
     let text = child_proto(vm, character_data);
     let comment = child_proto(vm, character_data);
+    let processing_instruction = child_proto(vm, character_data);
+    PI_PROTO.with(|c| c.set(Some(processing_instruction)));
     let document_type = child_proto(vm, node);
     let document = child_proto(vm, node);
     let html_document = child_proto(vm, document);
@@ -6550,6 +6865,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         ("ATTRIBUTE_NODE", 2),
         ("TEXT_NODE", 3),
         ("CDATA_SECTION_NODE", 4),
+        ("PROCESSING_INSTRUCTION_NODE", 7),
         ("COMMENT_NODE", 8),
         ("DOCUMENT_NODE", 9),
         ("DOCUMENT_TYPE_NODE", 10),
@@ -6613,6 +6929,8 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
 
     install_ctor(vm, host, "Text", text, text_ctor);
     install_ctor(vm, host, "Comment", comment, comment_ctor);
+    install_ctor(vm, host, "ProcessingInstruction", processing_instruction, ctor_illegal);
+    install_accessor(vm, host, processing_instruction, "target", Some(pi_target), None);
     install_ctor(vm, host, "DocumentType", document_type, ctor_illegal);
     install_accessor(vm, host, document_type, "name", Some(doctype_name), None);
     install_accessor(vm, host, document_type, "publicId", Some(doctype_public_id), None);
@@ -6686,6 +7004,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, element, "getAttributeNames", element_get_attribute_names);
     install_method(vm, host, element, "hasAttributes", element_has_attributes);
     install_method(vm, host, element, "getAttributeNode", element_get_attribute_node);
+    install_method(vm, host, element, "getAttributeNodeNS", element_get_attribute_node_ns);
     install_method(vm, host, element, "setAttributeNS", element_set_attribute_ns);
     install_method(vm, host, element, "getAttributeNS", element_get_attribute_ns);
     install_method(vm, host, element, "removeAttributeNS", element_remove_attribute_ns);
@@ -6924,7 +7243,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_accessor(vm, host, html_iframe, "height", Some(iframe_height_get), Some(iframe_height_set));
     install_accessor(vm, host, html_iframe, "sandbox", Some(iframe_sandbox_get), Some(iframe_sandbox_set));
     install_accessor(vm, host, html_iframe, "contentWindow", Some(iframe_null_get), None);
-    install_accessor(vm, host, html_iframe, "contentDocument", Some(iframe_null_get), None);
+    install_accessor(vm, host, html_iframe, "contentDocument", Some(iframe_content_document), None);
 
     install_ctor(vm, host, "HTMLTemplateElement", html_template, ctor_illegal);
     install_accessor(vm, host, html_template, "content", Some(template_content_get), None);
@@ -7033,6 +7352,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, document, "createElementNS", doc_create_element_ns);
     install_method(vm, host, document, "createTextNode", doc_create_text_node);
     install_method(vm, host, document, "createComment", doc_create_comment);
+    install_method(vm, host, document, "createProcessingInstruction", doc_create_processing_instruction);
     install_method(vm, host, document, "createDocumentFragment", doc_create_document_fragment);
     install_method(vm, host, document, "getElementById", doc_get_element_by_id);
     install_method(vm, host, document, "querySelector", doc_query_selector);
@@ -7094,6 +7414,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         (character_data, "CharacterData"),
         (text, "Text"),
         (comment, "Comment"),
+        (processing_instruction, "ProcessingInstruction"),
         (document_type, "DocumentType"),
         (document, "Document"),
         (html_document, "HTMLDocument"),

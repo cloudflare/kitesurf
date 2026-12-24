@@ -20,7 +20,7 @@ use wind::vm::{
     is_callable, own_property_keys, set_element, set_property,
 };
 
-use crate::events::{TargetKey, event_category_bit, invoke_listener};
+use crate::events::{EventRegistry, TargetKey, event_category_bit, invoke_listener};
 use crate::state::{
     HostObjData, WaveWindState, alloc_host_with_proto, install_accessor, install_ctor,
     install_data, install_method, make_dom_rect, make_js_array, make_proto, type_error, with_state,
@@ -847,7 +847,10 @@ fn new_event_base(
     define_prop(vm, host, obj, "timeStamp", Value::from_number(now));
     define_hidden(vm, host, obj, "__ks_stopPropagation", Value::FALSE);
     define_hidden(vm, host, obj, "__ks_stopImmediatePropagation", Value::FALSE);
-    define_hidden(vm, host, obj, "__ks_returnValue", Value::UNDEFINED);
+    define_hidden(vm, host, obj, "__ks_dispatching", Value::FALSE);
+    define_hidden(vm, host, obj, "__ks_initialized", Value::TRUE);
+    let kind_val = str_value(vm, kind);
+    define_hidden(vm, host, obj, "__ks_kind", kind_val);
     let path = make_js_array(vm, host, &[], None);
     define_hidden(vm, host, obj, "__ks_path", path);
     init_event_defaults(vm, host, obj, kind);
@@ -875,7 +878,10 @@ pub fn create_event_obj(
         other => other,
     };
     match new_event_base(vm, host, kind, event_type, bubbles, cancelable) {
-        Ok(id) => Value::from_object(id),
+        Ok(id) => {
+            let _ = set_prop_named(vm, host, Value::from_object(id), "isTrusted", Value::TRUE);
+            Value::from_object(id)
+        }
         Err(_) => Value::NULL,
     }
 }
@@ -925,14 +931,37 @@ fn event_composed_path(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let path = get_hidden(vm, host, obj, "__ks_path")?;
-    if path.is_object() && array_len(vm, host, path) > 0 {
+    if path.is_object() {
         return Ok(path);
     }
-    let target = get_prop_named(vm, host, this, "target")?;
-    if target.is_nullish() {
-        return Ok(make_js_array(vm, host, &[], None));
-    }
-    Ok(make_js_array(vm, host, &[target], None))
+    Ok(make_js_array(vm, host, &[], None))
+}
+
+fn apply_init_event(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    obj: ObjectId,
+    event_type: &str,
+    bubbles: bool,
+    cancelable: bool,
+) -> Result<(), JsError> {
+    let type_val = str_value(vm, event_type);
+    let _ = set_prop_named(vm, host, this, "type", type_val);
+    let _ = set_prop_named(vm, host, this, "bubbles", bool_val(bubbles));
+    let _ = set_prop_named(vm, host, this, "cancelable", bool_val(cancelable));
+    let _ = set_prop_named(vm, host, this, "defaultPrevented", Value::FALSE);
+    let _ = set_prop_named(vm, host, this, "target", Value::NULL);
+    let _ = set_prop_named(vm, host, this, "srcElement", Value::NULL);
+    let _ = set_prop_named(vm, host, this, "currentTarget", Value::NULL);
+    let _ = set_prop_named(vm, host, this, "eventPhase", Value::from_i32(0));
+    set_hidden(vm, host, obj, "__ks_stopPropagation", Value::FALSE)?;
+    set_hidden(vm, host, obj, "__ks_stopImmediatePropagation", Value::FALSE)?;
+    set_hidden(vm, host, obj, "__ks_dispatching", Value::FALSE)?;
+    set_hidden(vm, host, obj, "__ks_initialized", Value::TRUE)?;
+    let empty = make_js_array(vm, host, &[], None);
+    set_hidden(vm, host, obj, "__ks_path", empty)?;
+    Ok(())
 }
 
 fn event_init_event(
@@ -945,18 +974,32 @@ fn event_init_event(
     let event_type = arg_string(vm, host, args, 0)?;
     let bubbles = to_bool(vm, arg(args, 1));
     let cancelable = to_bool(vm, arg(args, 2));
-    let type_val = str_value(vm, &event_type);
-    let _ = set_prop_named(vm, host, this, "type", type_val);
-    let _ = set_prop_named(vm, host, this, "bubbles", bool_val(bubbles));
-    let _ = set_prop_named(vm, host, this, "cancelable", bool_val(cancelable));
-    let _ = set_prop_named(vm, host, this, "defaultPrevented", Value::FALSE);
-    let _ = set_prop_named(vm, host, this, "target", Value::NULL);
-    let _ = set_prop_named(vm, host, this, "srcElement", Value::NULL);
-    let _ = set_prop_named(vm, host, this, "currentTarget", Value::NULL);
-    let _ = set_prop_named(vm, host, this, "eventPhase", Value::from_i32(0));
-    set_hidden(vm, host, obj, "__ks_stopPropagation", Value::FALSE)?;
-    set_hidden(vm, host, obj, "__ks_stopImmediatePropagation", Value::FALSE)?;
-    set_hidden(vm, host, obj, "__ks_returnValue", Value::UNDEFINED)?;
+    apply_init_event(vm, host, this, obj, &event_type, bubbles, cancelable)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn custom_event_init_custom_event(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to execute 'initCustomEvent' on 'CustomEvent': 1 argument required, but only 0 present.",
+        ));
+    }
+    let obj = this_obj(this)?;
+    let event_type = arg_string(vm, host, args, 0)?;
+    let bubbles = to_bool(vm, arg(args, 1));
+    let cancelable = to_bool(vm, arg(args, 2));
+    let detail = if args.len() > 3 && !arg(args, 3).is_undefined() {
+        arg(args, 3)
+    } else {
+        Value::NULL
+    };
+    apply_init_event(vm, host, this, obj, &event_type, bubbles, cancelable)?;
+    let _ = set_prop_named(vm, host, this, "detail", detail);
     Ok(Value::UNDEFINED)
 }
 
@@ -977,8 +1020,9 @@ fn event_cancel_bubble_setter(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let stop = to_bool(vm, arg(args, 0));
-    set_hidden(vm, host, obj, "__ks_stopPropagation", bool_val(stop))?;
+    if to_bool(vm, arg(args, 0)) {
+        set_hidden(vm, host, obj, "__ks_stopPropagation", Value::TRUE)?;
+    }
     Ok(Value::UNDEFINED)
 }
 
@@ -988,11 +1032,7 @@ fn event_return_value_getter(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let stored = get_hidden(vm, host, obj, "__ks_returnValue")?;
-    if !stored.is_undefined() {
-        return Ok(stored);
-    }
+    let _obj = this_obj(this)?;
     let prevented = get_prop_named(vm, host, this, "defaultPrevented")?;
     Ok(bool_val(!to_bool(vm, prevented)))
 }
@@ -1003,11 +1043,13 @@ fn event_return_value_setter(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
+    let _obj = this_obj(this)?;
     let value = arg(args, 0);
-    set_hidden(vm, host, obj, "__ks_returnValue", value)?;
     if !to_bool(vm, value) {
-        let _ = set_prop_named(vm, host, this, "defaultPrevented", Value::TRUE);
+        let cancelable = get_prop_named(vm, host, this, "cancelable")?;
+        if to_bool(vm, cancelable) {
+            let _ = set_prop_named(vm, host, this, "defaultPrevented", Value::TRUE);
+        }
     }
     Ok(Value::UNDEFINED)
 }
@@ -1395,6 +1437,13 @@ fn install_events(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         Some(event_proto),
         custom_event_ctor,
     );
+    install_method(
+        vm,
+        host,
+        custom_proto,
+        "initCustomEvent",
+        custom_event_init_custom_event,
+    );
     with_state_mut(|s| s.protos.custom_event = Some(custom_proto));
 
     let ui_proto = install_event_class(vm, host, "UIEvent", Some(event_proto), ui_event_ctor);
@@ -1551,69 +1600,915 @@ fn install_events(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         Some(event_proto),
         submit_event_ctor,
     );
+    for (proto, tag) in [
+        (event_proto, "Event"),
+        (custom_proto, "CustomEvent"),
+        (ui_proto, "UIEvent"),
+        (mouse_proto, "MouseEvent"),
+        (keyboard_proto, "KeyboardEvent"),
+        (focus_proto, "FocusEvent"),
+        (input_proto, "InputEvent"),
+        (pointer_proto, "PointerEvent"),
+    ] {
+        let tag_val = str_value(vm, tag);
+        install_symbol_data(vm, host, proto, "toStringTag", tag_val);
+    }
+    for (ctor_name, tag) in [
+        ("ErrorEvent", "ErrorEvent"),
+        ("MessageEvent", "MessageEvent"),
+    ] {
+        if let Some(proto) = proto_of_global(vm, host, ctor_name).ok().flatten() {
+            let tag_val = str_value(vm, tag);
+            install_symbol_data(vm, host, proto, "toStringTag", tag_val);
+        }
+    }
+    install_platform_event_overrides(vm, host);
+}
+
+fn compile_event_handler(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, body: &str) -> Option<Value> {
+    let source = format!("(function(event){{{body}}})");
+    vm.eval_source(&source, host).ok()
+}
+
+macro_rules! body_window_handler_pair {
+    ($get:ident, $set:ident, $event:literal, $attr:literal) => {
+        fn $get(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let atom = vm.intern($event);
+            if let Some(node) = WaveWindState::unwrap_node(vm, this) {
+                let existing = with_state(|s| s.events.get_inline_handler(TargetKey::Window, atom));
+                if existing.is_nullish()
+                    && let Some(body) = node_attr(node, $attr)
+                    && let Some(func) = compile_event_handler(vm, host, &body)
+                {
+                    with_state_mut(|s| s.events.set_inline_handler(TargetKey::Window, atom, func));
+                }
+            }
+            Ok(with_state(|s| {
+                s.events.get_inline_handler(TargetKey::Window, atom)
+            }))
+        }
+        fn $set(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            _this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let atom = vm.intern($event);
+            let value = arg(args, 0);
+            let handler = if is_callable(vm, value) {
+                value
+            } else {
+                Value::NULL
+            };
+            with_state_mut(|s| {
+                s.events
+                    .set_inline_handler(TargetKey::Window, atom, handler)
+            });
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+
+body_window_handler_pair!(body_onblur_get, body_onblur_set, "blur", "onblur");
+body_window_handler_pair!(body_onerror_get, body_onerror_set, "error", "onerror");
+body_window_handler_pair!(body_onfocus_get, body_onfocus_set, "focus", "onfocus");
+body_window_handler_pair!(body_onload_get, body_onload_set, "load", "onload");
+body_window_handler_pair!(body_onscroll_get, body_onscroll_set, "scroll", "onscroll");
+body_window_handler_pair!(body_onresize_get, body_onresize_set, "resize", "onresize");
+
+fn document_create_event_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let interface = arg_string(vm, host, args, 0)?;
+    let kind = if interface.is_empty() {
+        "Event".to_owned()
+    } else {
+        interface
+    };
+    let event = create_event_obj(vm, host, &kind, "", false, false);
+    if let Some(obj) = event.as_object() {
+        let _ = set_prop_named(vm, host, event, "isTrusted", Value::FALSE);
+        let _ = set_hidden(vm, host, obj, "__ks_initialized", Value::FALSE);
+    }
+    Ok(event)
+}
+
+fn perform_click_on_node(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) {
+    if node_has_attr(node, "disabled") {
+        return;
+    }
+    let event = create_event_obj(vm, host, "MouseEvent", "click", true, true);
+    if event.is_object() {
+        let _ = set_prop_named(vm, host, event, "detail", Value::from_i32(1));
+        let _ = set_prop_named(vm, host, event, "isTrusted", Value::FALSE);
+    }
+    let target_val = wrap_node_value(vm, node);
+    let _ = dispatch_event_core(vm, host, TargetKey::Node(node), target_val, event);
+}
+
+fn element_click_native(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = unwrap_node_arg(vm, this)?;
+    perform_click_on_node(vm, host, node);
+    Ok(Value::UNDEFINED)
+}
+
+fn template_content_get_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = unwrap_node_arg(vm, this)?;
+    let content = with_state_mut(|s| {
+        let frag = match s.page.template_content(node) {
+            Some(frag) => frag,
+            None => {
+                let frag = s.page.create_document_fragment();
+                s.page.doc.set_template_contents(node, Some(frag));
+                frag
+            }
+        };
+        s.page.fragments.insert(frag);
+        frag
+    });
+    Ok(wrap_node_value(vm, content))
+}
+
+fn handler_event_name_for_attr(attr: &str) -> Option<&'static str> {
+    match attr {
+        "onblur" => Some("blur"),
+        "onerror" => Some("error"),
+        "onfocus" => Some("focus"),
+        "onload" => Some("load"),
+        "onscroll" => Some("scroll"),
+        "onresize" => Some("resize"),
+        _ => None,
+    }
+}
+
+fn element_set_attribute_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let original = registry_get(vm, host, "origSetAttribute")?;
+    let result = vm.call_value(original, this, args, host)?;
+    if let Some(node) = WaveWindState::unwrap_node(vm, this) {
+        let attr = arg_string(vm, host, args, 0)?.to_ascii_lowercase();
+        let tag = node_tag_lower(node);
+        if tag == "body" || tag == "frameset" {
+            if let Some(event_name) = handler_event_name_for_attr(&attr)
+                && let Some(body) = node_attr(node, &attr)
+                && let Some(func) = compile_event_handler(vm, host, &body)
+            {
+                let atom = vm.intern(event_name);
+                with_state_mut(|s| s.events.set_inline_handler(TargetKey::Window, atom, func));
+            }
+        } else if let Some(event_name) = attr.strip_prefix("on").filter(|name| !name.is_empty())
+            && let Some(body) = node_attr(node, &attr)
+            && let Some(func) = compile_event_handler(vm, host, &body)
+        {
+            let atom = vm.intern(event_name);
+            with_state_mut(|s| {
+                s.events
+                    .set_inline_handler(TargetKey::Node(node), atom, func)
+            });
+        }
+    }
+    Ok(result)
+}
+
+fn install_platform_event_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    if let Some(event_target) = proto_of_global(vm, host, "EventTarget").ok().flatten() {
+        install_method(
+            vm,
+            host,
+            event_target,
+            "dispatchEvent",
+            dispatch_event_override,
+        );
+    }
+    if let Some(element) = proto_of_global(vm, host, "Element").ok().flatten()
+        && let Ok(original) = get_prop_named(vm, host, Value::from_object(element), "setAttribute")
+    {
+        let _ = registry_set(vm, host, "origSetAttribute", original);
+        install_method(
+            vm,
+            host,
+            element,
+            "setAttribute",
+            element_set_attribute_override,
+        );
+    }
+    if let Some(html_element) = proto_of_global(vm, host, "HTMLElement").ok().flatten() {
+        install_method(vm, host, html_element, "click", element_click_native);
+    }
+    if let Some(document) = proto_of_global(vm, host, "Document").ok().flatten() {
+        install_method(
+            vm,
+            host,
+            document,
+            "createEvent",
+            document_create_event_override,
+        );
+    }
+    if let Some(template) = proto_of_global(vm, host, "HTMLTemplateElement")
+        .ok()
+        .flatten()
+    {
+        install_accessor(
+            vm,
+            host,
+            template,
+            "content",
+            Some(template_content_get_override),
+            None,
+        );
+    }
+    let html_element = proto_of_global(vm, host, "HTMLElement").ok().flatten();
+    let frameset_proto = make_proto(vm, html_element);
+    install_ctor(
+        vm,
+        host,
+        "HTMLFrameSetElement",
+        frameset_proto,
+        illegal_constructor,
+    );
+    with_state_mut(|s| {
+        s.protos
+            .tag_protos
+            .insert("frameset".to_owned(), frameset_proto);
+    });
+    let mut body_protos = vec![frameset_proto];
+    if let Some(body_proto) = proto_of_global(vm, host, "HTMLBodyElement").ok().flatten() {
+        body_protos.push(body_proto);
+    }
+    for proto in body_protos {
+        for (name, get, set) in [
+            (
+                "onblur",
+                body_onblur_get as NativeFnPtr,
+                body_onblur_set as NativeFnPtr,
+            ),
+            (
+                "onerror",
+                body_onerror_get as NativeFnPtr,
+                body_onerror_set as NativeFnPtr,
+            ),
+            (
+                "onfocus",
+                body_onfocus_get as NativeFnPtr,
+                body_onfocus_set as NativeFnPtr,
+            ),
+            (
+                "onload",
+                body_onload_get as NativeFnPtr,
+                body_onload_set as NativeFnPtr,
+            ),
+            (
+                "onscroll",
+                body_onscroll_get as NativeFnPtr,
+                body_onscroll_set as NativeFnPtr,
+            ),
+            (
+                "onresize",
+                body_onresize_get as NativeFnPtr,
+                body_onresize_set as NativeFnPtr,
+            ),
+        ] {
+            install_accessor(vm, host, proto, name, Some(get), Some(set));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Local event dispatch for window / standalone objects
+// Event dispatch (capture / at-target / bubble + activation behavior)
 // ---------------------------------------------------------------------------
 
-fn dispatch_event_local(
+fn target_key_for_value(vm: &Vm, this: Value) -> Option<TargetKey> {
+    if let Some(node) = WaveWindState::unwrap_node(vm, this) {
+        return Some(TargetKey::Node(node));
+    }
+    let id = this.as_object()?;
+    if vm.global_object == Some(id) {
+        return Some(TargetKey::Window);
+    }
+    Some(TargetKey::Object(id))
+}
+
+fn target_key_value(vm: &mut Vm, key: TargetKey) -> Value {
+    match key {
+        TargetKey::Window => global_object_value(vm),
+        TargetKey::Node(node) => wrap_node_value(vm, node),
+        TargetKey::Object(id) => Value::from_object(id),
+    }
+}
+
+fn event_hidden_flag(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, event: Value, name: &str) -> bool {
+    let Some(obj) = event.as_object() else {
+        return false;
+    };
+    get_hidden(vm, host, obj, name)
+        .map(|v| to_bool(vm, v))
+        .unwrap_or(false)
+}
+
+fn event_stop_propagation_flag(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, event: Value) -> bool {
+    event_hidden_flag(vm, host, event, "__ks_stopPropagation")
+}
+
+fn event_stop_immediate_flag(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, event: Value) -> bool {
+    event_hidden_flag(vm, host, event, "__ks_stopImmediatePropagation")
+}
+
+fn event_kind_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, event: Value) -> String {
+    let Some(obj) = event.as_object() else {
+        return String::new();
+    };
+    match get_hidden(vm, host, obj, "__ks_kind") {
+        Ok(v) if v.is_string() => with_js_str(vm, v, |s| s.to_owned()),
+        _ => String::new(),
+    }
+}
+
+fn dispatch_invoke_pass(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     key: TargetKey,
-    target_obj: Option<ObjectId>,
-    target_val: Value,
-    event: Value,
-) -> Result<bool, JsError> {
-    let type_value = get_prop_named(vm, host, event, "type")?;
-    let event_type = value_to_string(vm, host, type_value)?;
-    let atom = vm.intern(&event_type);
-    let cat = event_category_bit(&event_type);
-    let _ = set_prop_named(vm, host, event, "target", target_val);
-    let _ = set_prop_named(vm, host, event, "srcElement", target_val);
-    let _ = set_prop_named(vm, host, event, "currentTarget", target_val);
-    let _ = set_prop_named(vm, host, event, "eventPhase", Value::from_i32(2));
-    let previous = with_state_mut(|s| {
-        let prev = s.events.current_event;
-        s.events.current_event = event;
-        prev
+    event_type: &str,
+    cat_bit: u32,
+    capture_phase: bool,
+    at_target: bool,
+    current: Value,
+    event_val: Value,
+) -> (bool, Vec<Value>) {
+    let atom = vm.intern(event_type);
+    let listeners = with_state_mut(|s| {
+        s.events
+            .take_matching(key, atom, cat_bit, capture_phase, at_target)
     });
-    let listeners = with_state_mut(|s| s.events.take_matching(key, atom, cat, false, true));
-    let mut invoked_inline = false;
-    for listener in &listeners {
-        if let Err(err) = invoke_listener(vm, host, *listener, target_val, event) {
+    let mut stop = false;
+    for &listener in &listeners {
+        if event_stop_immediate_flag(vm, host, event_val) {
+            stop = true;
+            break;
+        }
+        if let Err(err) = invoke_listener(vm, host, listener, current, event_val) {
             with_state_mut(|s| s.errors.push(format!("{err:?}")));
         }
-        let stop = get_hidden(vm, host, this_obj(event)?, "__ks_stopImmediatePropagation")
-            .map(|v| to_bool(vm, v))
-            .unwrap_or(false);
-        if stop {
+        if event_stop_immediate_flag(vm, host, event_val) {
+            stop = true;
             break;
         }
     }
-    if let Some(obj) = target_obj {
-        let on_name = format!("on{event_type}");
-        let on_value = intern_js_str(vm, &on_name);
-        if let Ok(Some(desc)) = get_own_property_desc(vm, host, target_val, on_value) {
-            if let Some(handler) = desc.value {
-                if is_callable(vm, handler) && !listeners.contains(&handler) {
-                    invoked_inline = true;
-                    if let Err(err) = invoke_listener(vm, host, handler, target_val, event) {
+    (stop, listeners)
+}
+
+fn ensure_inline_handler_from_attr(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    key: TargetKey,
+    event_type: &str,
+) {
+    let TargetKey::Node(node) = key else {
+        return;
+    };
+    let atom = vm.intern(event_type);
+    let existing = with_state(|s| s.events.get_inline_handler(key, atom));
+    if !existing.is_nullish() {
+        return;
+    }
+    let attr_name = format!("on{event_type}");
+    let Some(body) = node_attr(node, &attr_name) else {
+        return;
+    };
+    let Some(func) = compile_event_handler(vm, host, &body) else {
+        return;
+    };
+    with_state_mut(|s| s.events.set_inline_handler(key, atom, func));
+}
+
+fn node_tag_lower(node: NodeId) -> String {
+    with_state(|s| {
+        s.page
+            .local_name(node)
+            .map(|n| n.to_string())
+            .unwrap_or_default()
+    })
+}
+
+fn node_has_attr(node: NodeId, name: &str) -> bool {
+    let local = LocalName::from(name);
+    with_state(|s| s.page.has_attribute(node, &local))
+}
+
+fn node_attr(node: NodeId, name: &str) -> Option<String> {
+    let local = LocalName::from(name);
+    with_state(|s| {
+        s.page
+            .get_attribute(node, &local)
+            .map(|(_, v)| v.to_owned())
+    })
+}
+
+fn input_type_of_node(node: NodeId) -> String {
+    node_attr(node, "type")
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "text".to_owned())
+}
+
+fn is_checkable_node(node: NodeId) -> bool {
+    node_tag_lower(node) == "input"
+        && matches!(input_type_of_node(node).as_str(), "checkbox" | "radio")
+}
+
+fn node_has_activation_behavior(node: NodeId) -> bool {
+    let tag = node_tag_lower(node);
+    match tag.as_str() {
+        "a" | "area" => node_has_attr(node, "href"),
+        "button" | "label" | "summary" => true,
+        "input" => matches!(
+            input_type_of_node(node).as_str(),
+            "checkbox" | "radio" | "submit" | "image" | "reset" | "button"
+        ),
+        _ => false,
+    }
+}
+
+fn find_checked_radio_peer(node: NodeId, name: &str) -> Option<NodeId> {
+    if name.is_empty() {
+        return None;
+    }
+    let root = with_state(|s| s.page.get_root_node(node));
+    let candidates = with_state(|s| s.page.get_elements_by_tag_name(root, "input"));
+    for candidate in candidates {
+        if candidate == node {
+            continue;
+        }
+        if node_tag_lower(candidate) == "input"
+            && input_type_of_node(candidate) == "radio"
+            && node_attr(candidate, "name").as_deref() == Some(name)
+            && with_state(|s| s.page.input_checked(candidate))
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_ancestor_form(node: NodeId) -> Option<NodeId> {
+    let mut cur = with_state(|s| s.page.parent_node(node));
+    while let Some(n) = cur {
+        if node_tag_lower(n) == "form" {
+            return Some(n);
+        }
+        cur = with_state(|s| s.page.parent_node(n));
+    }
+    None
+}
+
+fn find_labelable_descendant(node: NodeId) -> Option<NodeId> {
+    let tag = node_tag_lower(node);
+    if matches!(
+        tag.as_str(),
+        "input" | "button" | "select" | "textarea" | "meter" | "output" | "progress"
+    ) {
+        if tag == "input" && input_type_of_node(node) == "hidden" {
+            return None;
+        }
+        return Some(node);
+    }
+    let children = with_state(|s| s.page.child_nodes(node));
+    for child in children {
+        if let Some(found) = find_labelable_descendant(child) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_label_control(label: NodeId) -> Option<NodeId> {
+    if let Some(for_id) = node_attr(label, "for") {
+        let id = for_id.trim().to_owned();
+        if !id.is_empty() {
+            let root = with_state(|s| s.page.get_root_node(label));
+            let all = with_state(|s| s.page.get_elements_by_tag_name(root, "*"));
+            for candidate in all {
+                if node_attr(candidate, "id").as_deref() == Some(id.as_str()) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let children = with_state(|s| s.page.child_nodes(label));
+    for child in children {
+        if let Some(found) = find_labelable_descendant(child) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn run_activation_behavior(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    target_node: Option<NodeId>,
+) {
+    let tag = node_tag_lower(node);
+    match tag.as_str() {
+        "a" | "area" => {
+            if let Some(href) = node_attr(node, "href") {
+                if let Some(code) = href.strip_prefix("javascript:") {
+                    let code = code.to_owned();
+                    let _ = vm.eval_source(&code, host);
+                } else if let Some(resolved) = with_state(|s| s.resolve_url(&href)) {
+                    let old_url = with_state(|s| s.url.clone());
+                    let same_document =
+                        resolved.as_str().split('#').next() == old_url.as_str().split('#').next();
+                    if same_document && resolved != old_url {
+                        with_state_mut(|s| s.url = resolved.clone());
+                        let _ = dispatch_hashchange(vm, host, old_url.as_str(), resolved.as_str());
+                    }
+                }
+            }
+        }
+        "button" | "input" => {
+            let ty = if tag == "button" {
+                node_attr(node, "type")
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "submit".to_owned())
+            } else {
+                input_type_of_node(node)
+            };
+            if matches!(ty.as_str(), "submit" | "image" | "reset")
+                && !node_has_attr(node, "disabled")
+                && let Some(form) = find_ancestor_form(node)
+                && with_state(|s| s.page.is_connected(form))
+            {
+                let event_type = if ty == "reset" { "reset" } else { "submit" };
+                let event = create_event_obj(vm, host, "Event", event_type, true, true);
+                let form_val = wrap_node_value(vm, form);
+                let _ = dispatch_event_core(vm, host, TargetKey::Node(form), form_val, event);
+            }
+        }
+        "label" => {
+            let target_is_interactive = target_node.is_some_and(|target| {
+                target != node
+                    && matches!(
+                        node_tag_lower(target).as_str(),
+                        "input"
+                            | "button"
+                            | "select"
+                            | "textarea"
+                            | "a"
+                            | "area"
+                            | "audio"
+                            | "video"
+                            | "details"
+                            | "iframe"
+                            | "label"
+                            | "summary"
+                    )
+            });
+            if !target_is_interactive
+                && let Some(control) = find_label_control(node)
+                && !node_has_attr(control, "disabled")
+            {
+                perform_click_on_node(vm, host, control);
+            }
+        }
+        "summary" => {
+            if let Some(details) = with_state(|s| s.page.parent_node(node))
+                && node_tag_lower(details) == "details"
+            {
+                if node_has_attr(details, "open") {
+                    let local = LocalName::from("open");
+                    with_state_mut(|s| {
+                        s.page.remove_attribute(details, &local);
+                    });
+                } else {
+                    let local = LocalName::from("open");
+                    with_state_mut(|s| {
+                        s.page.set_attribute(details, local, "");
+                    });
+                }
+                let event = create_event_obj(vm, host, "Event", "toggle", false, false);
+                let details_val = wrap_node_value(vm, details);
+                let _ = dispatch_event_core(vm, host, TargetKey::Node(details), details_val, event);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn dispatch_event_core(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target_key: TargetKey,
+    target_val: Value,
+    event_val: Value,
+) -> Result<bool, JsError> {
+    let event_obj = event_val
+        .as_object()
+        .ok_or_else(|| type_error("dispatchEvent requires an Event object"))?;
+    if event_hidden_flag(vm, host, event_val, "__ks_dispatching") {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "The event is already being dispatched.",
+        ));
+    }
+    let type_value = get_prop_named(vm, host, event_val, "type")?;
+    let event_type = value_to_string(vm, host, type_value)?;
+    let bubbles = get_prop_bool(vm, host, event_val, "bubbles");
+    let kind = event_kind_string(vm, host, event_val);
+    let cat_bit = event_category_bit(&event_type);
+    let path = with_state(|s| EventRegistry::build_path(&s.page.doc, target_key));
+
+    set_hidden(vm, host, event_obj, "__ks_dispatching", Value::TRUE)?;
+    let _ = set_prop_named(vm, host, event_val, "target", target_val);
+    let _ = set_prop_named(vm, host, event_val, "srcElement", target_val);
+    let mut path_values = Vec::with_capacity(path.len());
+    for &key in &path {
+        path_values.push(target_key_value(vm, key));
+    }
+    let path_array = make_js_array(vm, host, &path_values, None);
+    let _ = set_hidden(vm, host, event_obj, "__ks_path", path_array);
+
+    let is_click_mouse =
+        event_type == "click" && matches!(kind.as_str(), "MouseEvent" | "PointerEvent");
+    let activation_node: Option<NodeId> = if is_click_mouse {
+        let mut found = None;
+        for (index, &key) in path.iter().enumerate() {
+            if index > 0 && !bubbles {
+                break;
+            }
+            if let TargetKey::Node(node) = key
+                && node_has_activation_behavior(node)
+            {
+                found = Some(node);
+                break;
+            }
+        }
+        found
+    } else {
+        None
+    };
+
+    let mut checkable_state: Option<(NodeId, bool, bool, Option<NodeId>)> = None;
+    if let Some(node) = activation_node
+        && is_checkable_node(node)
+    {
+        let was_checked = with_state(|s| s.page.input_checked(node));
+        let is_radio = input_type_of_node(node) == "radio";
+        let peer = if is_radio && !was_checked {
+            find_checked_radio_peer(node, &node_attr(node, "name").unwrap_or_default())
+        } else {
+            None
+        };
+        with_state_mut(|s| {
+            s.page
+                .set_input_checked(node, if is_radio { true } else { !was_checked });
+        });
+        if let Some(peer_node) = peer {
+            with_state_mut(|s| s.page.set_input_checked(peer_node, false));
+        }
+        checkable_state = Some((node, was_checked, is_radio, peer));
+    }
+
+    let previous_event = with_state_mut(|s| {
+        let prev = s.events.current_event;
+        s.events.current_event = event_val;
+        prev
+    });
+
+    let mut stop_immediate = false;
+    if path.len() > 1 {
+        for &key in path.iter().skip(1).rev() {
+            if event_stop_propagation_flag(vm, host, event_val) {
+                break;
+            }
+            let current = target_key_value(vm, key);
+            let _ = set_prop_named(vm, host, event_val, "currentTarget", current);
+            let _ = set_prop_named(vm, host, event_val, "eventPhase", Value::from_i32(1));
+            let (stop, _) = dispatch_invoke_pass(
+                vm,
+                host,
+                key,
+                &event_type,
+                cat_bit,
+                true,
+                false,
+                current,
+                event_val,
+            );
+            if stop {
+                stop_immediate = true;
+                break;
+            }
+        }
+    }
+
+    if !stop_immediate && !event_stop_propagation_flag(vm, host, event_val) {
+        let current = target_val;
+        let _ = set_prop_named(vm, host, event_val, "currentTarget", current);
+        let _ = set_prop_named(vm, host, event_val, "eventPhase", Value::from_i32(2));
+        let (stop_capture, _) = dispatch_invoke_pass(
+            vm,
+            host,
+            target_key,
+            &event_type,
+            cat_bit,
+            true,
+            false,
+            current,
+            event_val,
+        );
+        if stop_capture {
+            stop_immediate = true;
+        }
+        if !stop_immediate && !event_stop_propagation_flag(vm, host, event_val) {
+            ensure_inline_handler_from_attr(vm, host, target_key, &event_type);
+            let (stop_bubble, listeners) = dispatch_invoke_pass(
+                vm,
+                host,
+                target_key,
+                &event_type,
+                cat_bit,
+                false,
+                false,
+                current,
+                event_val,
+            );
+            if stop_bubble {
+                stop_immediate = true;
+            }
+            if !stop_immediate {
+                let on_name = format!("on{event_type}");
+                let on_value = str_value(vm, &on_name);
+                if let Ok(Some(desc)) = get_own_property_desc(vm, host, target_val, on_value)
+                    && let Some(handler) = desc.value
+                    && is_callable(vm, handler)
+                    && !listeners.contains(&handler)
+                {
+                    if let Err(err) = invoke_listener(vm, host, handler, current, event_val) {
                         with_state_mut(|s| s.errors.push(format!("{err:?}")));
                     }
                 }
             }
         }
-        let _ = obj;
     }
-    let _ = invoked_inline;
-    let _ = set_prop_named(vm, host, event, "currentTarget", Value::NULL);
-    let _ = set_prop_named(vm, host, event, "eventPhase", Value::from_i32(0));
-    with_state_mut(|s| s.events.current_event = previous);
-    let prevented = get_prop_named(vm, host, event, "defaultPrevented")
+
+    if bubbles && !stop_immediate {
+        for &key in path.iter().skip(1) {
+            if event_stop_propagation_flag(vm, host, event_val) {
+                break;
+            }
+            let current = target_key_value(vm, key);
+            let _ = set_prop_named(vm, host, event_val, "currentTarget", current);
+            let _ = set_prop_named(vm, host, event_val, "eventPhase", Value::from_i32(3));
+            ensure_inline_handler_from_attr(vm, host, key, &event_type);
+            let (stop, _) = dispatch_invoke_pass(
+                vm,
+                host,
+                key,
+                &event_type,
+                cat_bit,
+                false,
+                false,
+                current,
+                event_val,
+            );
+            if stop {
+                stop_immediate = true;
+                break;
+            }
+        }
+    }
+
+    let _ = set_prop_named(vm, host, event_val, "currentTarget", Value::NULL);
+    let _ = set_prop_named(vm, host, event_val, "eventPhase", Value::from_i32(0));
+    let empty_path = make_js_array(vm, host, &[], None);
+    let _ = set_hidden(vm, host, event_obj, "__ks_path", empty_path);
+    let _ = set_hidden(vm, host, event_obj, "__ks_dispatching", Value::FALSE);
+    let _ = set_hidden(vm, host, event_obj, "__ks_stopPropagation", Value::FALSE);
+    let _ = set_hidden(
+        vm,
+        host,
+        event_obj,
+        "__ks_stopImmediatePropagation",
+        Value::FALSE,
+    );
+    with_state_mut(|s| s.events.current_event = previous_event);
+
+    let prevented = get_prop_named(vm, host, event_val, "defaultPrevented")
         .map(|v| to_bool(vm, v))
         .unwrap_or(false);
+
+    if let Some(node) = activation_node {
+        if let Some((node, was_checked, is_radio, peer)) = checkable_state {
+            if prevented {
+                with_state_mut(|s| s.page.set_input_checked(node, was_checked));
+                if is_radio && let Some(peer_node) = peer {
+                    with_state_mut(|s| s.page.set_input_checked(peer_node, true));
+                }
+            } else if with_state(|s| s.page.is_connected(node)) {
+                let input_event = create_event_obj(vm, host, "InputEvent", "input", true, false);
+                let input_target = wrap_node_value(vm, node);
+                let _ =
+                    dispatch_event_core(vm, host, TargetKey::Node(node), input_target, input_event);
+                let change_event = create_event_obj(vm, host, "Event", "change", true, false);
+                let change_target = wrap_node_value(vm, node);
+                let _ = dispatch_event_core(
+                    vm,
+                    host,
+                    TargetKey::Node(node),
+                    change_target,
+                    change_event,
+                );
+            }
+        } else if !prevented {
+            let target_node = match target_key {
+                TargetKey::Node(node) => Some(node),
+                _ => None,
+            };
+            run_activation_behavior(vm, host, node, target_node);
+        }
+    }
+
     Ok(!prevented)
+}
+
+fn dispatch_event_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let event = arg(args, 0);
+    let Some(event_obj) = event.as_object() else {
+        return Err(type_error(
+            "Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.",
+        ));
+    };
+    let kind_value = get_hidden(vm, host, event_obj, "__ks_kind").unwrap_or(Value::UNDEFINED);
+    if kind_value.is_undefined() {
+        return Err(type_error(
+            "Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.",
+        ));
+    }
+    if event_hidden_flag(vm, host, event, "__ks_dispatching") {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "The event is already being dispatched.",
+        ));
+    }
+    let current = get_prop_named(vm, host, event, "currentTarget")?;
+    if !current.is_nullish() && !current.is_undefined() {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "The event is already being dispatched.",
+        ));
+    }
+    let Some(key) = target_key_for_value(vm, this) else {
+        return Ok(Value::TRUE);
+    };
+    let _ = set_prop_named(vm, host, event, "isTrusted", Value::FALSE);
+    let ok = dispatch_event_core(vm, host, key, this, event)?;
+    Ok(bool_val(ok))
+}
+
+fn dispatch_event_local(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    key: TargetKey,
+    _target_obj: Option<ObjectId>,
+    target_val: Value,
+    event: Value,
+) -> Result<bool, JsError> {
+    dispatch_event_core(vm, host, key, target_val, event)
 }
 
 fn dispatch_window_event_value(
@@ -6054,6 +6949,18 @@ fn make_dom_exception(
     Ok(Value::from_object(obj))
 }
 
+fn throw_dom_exception(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    name: &str,
+    message: &str,
+) -> JsError {
+    let value = make_dom_exception(vm, host, name, message).unwrap_or(Value::NULL);
+    let error = JsError::new(ErrorKind::Error, format!("{name}: {message}"));
+    vm.record_thrown_value(error.clone(), value);
+    error
+}
+
 fn dom_exception_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -6268,6 +7175,8 @@ fn install_abort(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         abort_signal_static_timeout,
     );
     install_method(vm, host, signal_ctor, "any", abort_signal_static_any);
+    let signal_tag = str_value(vm, "AbortSignal");
+    install_symbol_data(vm, host, signal_proto, "toStringTag", signal_tag);
 
     let controller_proto = make_proto(vm, None);
     with_state_mut(|s| s.protos.abort_controller = Some(controller_proto));
@@ -6279,6 +7188,8 @@ fn install_abort(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         abort_controller_ctor,
     );
     install_method(vm, host, controller_proto, "abort", abort_controller_abort);
+    let controller_tag = str_value(vm, "AbortController");
+    install_symbol_data(vm, host, controller_proto, "toStringTag", controller_tag);
 }
 
 // ---------------------------------------------------------------------------
@@ -10137,15 +11048,15 @@ fn window_remove_event_listener(
 fn window_dispatch_event(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    _this: Value,
+    this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let event = arg(args, 0);
-    if !event.is_object() {
-        return Err(type_error("dispatchEvent requires an Event object"));
-    }
-    let ok = dispatch_window_event_value(vm, host, event)?;
-    Ok(bool_val(ok))
+    let target = if this.is_object() {
+        this
+    } else {
+        global_object_value(vm)
+    };
+    dispatch_event_override(vm, host, target, args)
 }
 
 fn window_report_error(

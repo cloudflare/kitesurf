@@ -139,6 +139,14 @@ fn temp_host(state: &Rc<RefCell<WaveWindState>>) -> WaveWindHost {
     WaveWindHost::new(Rc::clone(state))
 }
 
+fn atom_key_value(vm: &mut Vm, key: Atom) -> Value {
+    if let Some(symbol) = key.symbol_id() {
+        return Value::from_symbol(symbol);
+    }
+    let key_text = vm.atoms.resolve(key).unwrap_or("").to_owned();
+    intern_js_str(vm, &key_text)
+}
+
 /// Walks a prototype chain looking for `key`, invoking accessors with `recv` as `this`.
 /// Returns `Ok(None)` when no prototype in the chain owns the property.
 fn get_proto_property(
@@ -148,8 +156,7 @@ fn get_proto_property(
     recv: Value,
     key: Atom,
 ) -> Result<Option<Value>, JsError> {
-    let key_text = vm.atoms.resolve(key).unwrap_or("").to_owned();
-    let key_value = intern_js_str(vm, &key_text);
+    let key_value = atom_key_value(vm, key);
     let mut current = proto;
     while let Some(id) = current {
         if let Some(desc) =
@@ -181,8 +188,7 @@ fn set_proto_property(
     key: Atom,
     value: Value,
 ) -> Result<bool, JsError> {
-    let key_text = vm.atoms.resolve(key).unwrap_or("").to_owned();
-    let key_value = intern_js_str(vm, &key_text);
+    let key_value = atom_key_value(vm, key);
     let mut current = proto;
     while let Some(id) = current {
         if let Some(desc) =
@@ -1017,6 +1023,99 @@ fn refresh_style_element_text(state: &mut WaveWindState, owner: Option<NodeId>, 
     state.page.set_text_content(node, &css);
     state.page.doc.update_style_element(node);
     state.page.mark_mutated();
+}
+
+fn js_array_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> usize {
+    match get_prop_named(vm, host, value, "length") {
+        Ok(len_val) => len_val
+            .as_i32()
+            .or_else(|| len_val.as_f64().map(|f| f as i32))
+            .unwrap_or(0)
+            .max(0) as usize,
+        Err(_) => 0,
+    }
+}
+
+fn adopted_sheet_entries(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Vec<(String, bool)> {
+    let Some(global) = vm.global_object else {
+        return Vec::new();
+    };
+    let Ok(doc) = get_prop_named(vm, host, Value::from_object(global), "document") else {
+        return Vec::new();
+    };
+    if !doc.is_object() {
+        return Vec::new();
+    }
+    let sheets = match get_prop_named(vm, host, doc, "__ks_adopted_sheets") {
+        Ok(value) if value.is_object() => value,
+        _ => return Vec::new(),
+    };
+    let len = js_array_length(vm, host, sheets);
+    let mut entries = Vec::new();
+    for index in 0..len {
+        let Ok(item) = get_prop_named(vm, host, sheets, &index.to_string()) else {
+            continue;
+        };
+        let Some(h) = host_handle_of(vm, item) else {
+            continue;
+        };
+        let (rules, disabled) = with_state(|s| match s.host_objs.get(h) {
+            Some(HostObjData::StyleSheet { disabled, .. }) => {
+                (normalized_sheet_rules(s, h), *disabled)
+            }
+            _ => (Vec::new(), false),
+        });
+        entries.push((rules.join("\n"), disabled));
+    }
+    entries
+}
+
+fn sync_adopted_style_sheets(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let entries = adopted_sheet_entries(vm, host);
+    let mut sig = String::new();
+    for (css, disabled) in &entries {
+        sig.push(if *disabled { 'D' } else { 'E' });
+        sig.push_str(&css.len().to_string());
+        sig.push(':');
+        sig.push_str(css);
+        sig.push('\n');
+    }
+    let current = registry_get(vm, host, "__ks_adopted_sig")
+        .map(|value| with_js_str(vm, value, |text| text.to_owned()))
+        .unwrap_or_default();
+    if current == sig {
+        return;
+    }
+    if let Some(old) = registry_get(vm, host, "__ks_adopted_nodes") {
+        let old_len = js_array_length(vm, host, old);
+        for index in 0..old_len {
+            if let Ok(node_value) = get_prop_named(vm, host, old, &index.to_string())
+                && let Some(node) = WaveWindState::unwrap_node(vm, node_value)
+            {
+                with_state_mut(|s| {
+                    s.page.doc.remove_stylesheet_for_node(node);
+                });
+            }
+        }
+    }
+    let mut nodes = Vec::with_capacity(entries.len());
+    for (css, disabled) in &entries {
+        let node = with_state_mut(|s| s.page.create_element(LocalName::from("div")));
+        with_state_mut(|s| {
+            s.page.doc.insert_stylesheet_at(node, css, None, usize::MAX);
+            if *disabled {
+                s.page.doc.set_stylesheet_disabled(node, true);
+            }
+        });
+        nodes.push(with_state_mut(|s| s.wrap_node(vm, node)));
+    }
+    if !entries.is_empty() {
+        with_state_mut(|s| s.page.doc.request_full_restyle());
+    }
+    let nodes_value = make_js_array(vm, host, &nodes, None);
+    registry_set(vm, host, "__ks_adopted_nodes", nodes_value);
+    let sig_value = intern_js_str(vm, &sig);
+    registry_set(vm, host, "__ks_adopted_sig", sig_value);
 }
 
 fn sheet_namespaces(
@@ -2202,6 +2301,14 @@ fn install_cssom_extensions(
         js_illegal_constructor,
     );
     let keyframe_proto = alloc_ordinary(vm, Some(css_rule_proto));
+    install_accessor(
+        vm,
+        host,
+        keyframe_proto,
+        "style",
+        Some(js_style_rule_style_get),
+        Some(js_style_rule_style_set),
+    );
     let keyframe_tag = intern_js_str(vm, "CSSKeyframeRule");
     install_symbol_data(vm, host, keyframe_proto, "toStringTag", keyframe_tag, false);
     install_ctor(
@@ -2247,13 +2354,62 @@ fn install_cssom_extensions(
         js_illegal_constructor,
     );
 
-    // Remaining CSSRule subclasses.
-    for ctor_name in [
-        "CSSFontFaceRule",
-        "CSSCounterStyleRule",
+    // CSSFontFeatureValuesRule and its per-feature maps.
+    let ffv_proto = alloc_ordinary(vm, Some(css_rule_proto));
+    install_accessor(
+        vm,
+        host,
+        ffv_proto,
+        "fontFamily",
+        Some(js_ffv_family_get),
+        Some(js_ffv_family_set),
+    );
+    let ffv_getters: [(&str, NativeFnPtr); 6] = [
+        ("annotation", js_ffv_annotation_get),
+        ("ornaments", js_ffv_ornaments_get),
+        ("stylistic", js_ffv_stylistic_get),
+        ("styleset", js_ffv_styleset_get),
+        ("characterVariant", js_ffv_character_variant_get),
+        ("swash", js_ffv_swash_get),
+    ];
+    for (prop_name, getter) in ffv_getters {
+        install_accessor(vm, host, ffv_proto, prop_name, Some(getter), None);
+    }
+    let ffv_tag = intern_js_str(vm, "CSSFontFeatureValuesRule");
+    install_symbol_data(vm, host, ffv_proto, "toStringTag", ffv_tag, false);
+    install_ctor(
+        vm,
+        host,
         "CSSFontFeatureValuesRule",
-        "CSSImportRule",
-    ] {
+        ffv_proto,
+        js_illegal_constructor,
+    );
+    let ffv_map_proto = alloc_ordinary(vm, object_proto);
+    install_method(vm, host, ffv_map_proto, "get", js_ffv_map_get);
+    install_method(vm, host, ffv_map_proto, "set", js_ffv_map_set);
+    install_method(vm, host, ffv_map_proto, "has", js_ffv_map_has);
+    install_method(vm, host, ffv_map_proto, "delete", js_ffv_map_delete);
+    install_method(vm, host, ffv_map_proto, "clear", js_ffv_map_clear);
+    install_accessor(
+        vm,
+        host,
+        ffv_map_proto,
+        "size",
+        Some(js_ffv_map_size_get),
+        None,
+    );
+    let ffv_map_tag = intern_js_str(vm, "CSSFontFeatureValuesMap");
+    install_symbol_data(vm, host, ffv_map_proto, "toStringTag", ffv_map_tag, false);
+    install_ctor(
+        vm,
+        host,
+        "CSSFontFeatureValuesMap",
+        ffv_map_proto,
+        js_illegal_constructor,
+    );
+
+    // Remaining CSSRule subclasses.
+    for ctor_name in ["CSSFontFaceRule", "CSSCounterStyleRule", "CSSImportRule"] {
         let proto = alloc_ordinary(vm, Some(css_rule_proto));
         let ctor_tag = intern_js_str(vm, ctor_name);
         install_symbol_data(vm, host, proto, "toStringTag", ctor_tag, false);
@@ -2828,6 +2984,378 @@ fn js_keyframes_delete_rule(
     Ok(Value::UNDEFINED)
 }
 
+fn ffv_family(text: &str) -> String {
+    let prelude = at_rule_prelude(text);
+    let trimmed = prelude.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed);
+    unquoted.to_owned()
+}
+
+fn parse_ffv_blocks(text: &str) -> Vec<(String, Vec<(String, Vec<u32>)>)> {
+    let mut blocks: Vec<(String, Vec<(String, Vec<u32>)>)> = Vec::new();
+    for inner in split_top_level_rules(rule_body(text)) {
+        let Some(kind) = at_keyword(&inner) else {
+            continue;
+        };
+        let mut entries = Vec::new();
+        for decl in rule_body(&inner).split(';') {
+            let decl = decl.trim();
+            if decl.is_empty() {
+                continue;
+            }
+            let Some((name, values)) = decl.split_once(':') else {
+                continue;
+            };
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let nums: Vec<u32> = values
+                .split_ascii_whitespace()
+                .filter_map(|value| value.parse::<u32>().ok())
+                .collect();
+            if nums.is_empty() {
+                continue;
+            }
+            entries.push((name.to_owned(), nums));
+        }
+        if let Some(slot) = blocks.iter_mut().find(|(key, _)| *key == kind) {
+            slot.1 = entries;
+        } else {
+            blocks.push((kind, entries));
+        }
+    }
+    blocks
+}
+
+fn serialize_ffv_family(name: &str) -> String {
+    let needs_quote = name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if needs_quote {
+        format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        name.to_owned()
+    }
+}
+
+fn serialize_ffv_rule(family: &str, blocks: &[(String, Vec<(String, Vec<u32>)>)]) -> String {
+    let mut out = String::from("@font-feature-values ");
+    out.push_str(&serialize_ffv_family(family));
+    out.push_str(" {");
+    for (kind, entries) in blocks {
+        if entries.is_empty() {
+            continue;
+        }
+        out.push_str(" @");
+        out.push_str(kind);
+        out.push_str(" {");
+        for (name, nums) in entries {
+            out.push(' ');
+            out.push_str(name);
+            out.push(':');
+            for n in nums {
+                out.push(' ');
+                out.push_str(&n.to_string());
+            }
+            out.push(';');
+        }
+        out.push_str(" }");
+    }
+    out.push_str(" }");
+    out
+}
+
+fn ffv_number(value: Value) -> Option<u32> {
+    if let Some(n) = value.as_i32() {
+        return u32::try_from(n).ok();
+    }
+    value
+        .as_f64()
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| n as u32)
+}
+
+fn ffv_value_numbers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Vec<u32> {
+    if let Some(n) = ffv_number(value) {
+        return vec![n];
+    }
+    if value.is_object()
+        && let Ok(len_val) = get_prop_named(vm, host, value, "length")
+    {
+        let len = len_val
+            .as_i32()
+            .or_else(|| len_val.as_f64().map(|f| f as i32))
+            .unwrap_or(0)
+            .max(0);
+        let mut out = Vec::with_capacity(len as usize);
+        for index in 0..len {
+            if let Ok(item) = get_prop_named(vm, host, value, &index.to_string())
+                && let Some(n) = ffv_number(item)
+            {
+                out.push(n);
+            }
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+fn ffv_map_target(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<(ObjectId, String), JsError> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let rule = get_hidden_value(vm, host, obj, "__ks_ffv_rule");
+    let rule_obj = rule
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let kind = hidden_text(vm, host, obj, "__ks_ffv_kind");
+    Ok((rule_obj, kind))
+}
+
+fn ffv_rule_map(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    kind: &str,
+) -> Result<Value, JsError> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let proto =
+        global_ctor_proto(vm, host, "CSSFontFeatureValuesMap").or(vm.intrinsics.object_proto);
+    let map = alloc_ordinary(vm, proto);
+    install_hidden(vm, host, map, "__ks_ffv_rule", Value::from_object(obj));
+    let kind_val = intern_js_str(vm, kind);
+    install_hidden(vm, host, map, "__ks_ffv_kind", kind_val);
+    Ok(Value::from_object(map))
+}
+
+fn ffv_mutate(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    mutate: impl FnOnce(&mut Vec<(String, Vec<u32>)>),
+) -> Result<(), JsError> {
+    let (rule_obj, kind) = ffv_map_target(vm, host, this)?;
+    let text = hidden_text(vm, host, rule_obj, "__ks_text");
+    let family = ffv_family(&text);
+    let mut blocks = parse_ffv_blocks(&text);
+    if !blocks.iter().any(|(key, _)| *key == kind) {
+        blocks.push((kind.clone(), Vec::new()));
+    }
+    let entries = &mut blocks
+        .iter_mut()
+        .find(|(key, _)| *key == kind)
+        .expect("block present")
+        .1;
+    mutate(entries);
+    let new_text = serialize_ffv_rule(&family, &blocks);
+    update_sheet_rule_text(vm, host, rule_obj, &new_text)
+}
+
+fn js_ffv_family_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let text = hidden_text(vm, host, obj, "__ks_text");
+    let family = ffv_family(&text);
+    Ok(intern_js_str(vm, &family))
+}
+
+fn js_ffv_family_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let family = arg_str(vm, args, 0);
+    let text = hidden_text(vm, host, obj, "__ks_text");
+    let blocks = parse_ffv_blocks(&text);
+    let new_text = serialize_ffv_rule(&family, &blocks);
+    update_sheet_rule_text(vm, host, obj, &new_text)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn js_ffv_annotation_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    ffv_rule_map(vm, host, this, "annotation")
+}
+
+fn js_ffv_ornaments_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    ffv_rule_map(vm, host, this, "ornaments")
+}
+
+fn js_ffv_stylistic_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    ffv_rule_map(vm, host, this, "stylistic")
+}
+
+fn js_ffv_styleset_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    ffv_rule_map(vm, host, this, "styleset")
+}
+
+fn js_ffv_character_variant_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    ffv_rule_map(vm, host, this, "character-variant")
+}
+
+fn js_ffv_swash_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    ffv_rule_map(vm, host, this, "swash")
+}
+
+fn js_ffv_map_size_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let (rule_obj, kind) = ffv_map_target(vm, host, this)?;
+    let text = hidden_text(vm, host, rule_obj, "__ks_text");
+    let blocks = parse_ffv_blocks(&text);
+    let size = blocks
+        .iter()
+        .find(|(key, _)| *key == kind)
+        .map(|(_, entries)| entries.len())
+        .unwrap_or(0);
+    Ok(Value::from_i32(size as i32))
+}
+
+fn js_ffv_map_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let (rule_obj, kind) = ffv_map_target(vm, host, this)?;
+    let name = arg_str(vm, args, 0);
+    let text = hidden_text(vm, host, rule_obj, "__ks_text");
+    let blocks = parse_ffv_blocks(&text);
+    let numbers = blocks
+        .iter()
+        .find(|(key, _)| *key == kind)
+        .and_then(|(_, entries)| entries.iter().find(|(entry, _)| *entry == name))
+        .map(|(_, nums)| nums.clone());
+    let Some(numbers) = numbers else {
+        return Ok(Value::UNDEFINED);
+    };
+    let items: Vec<Value> = numbers
+        .iter()
+        .map(|n| Value::from_number(f64::from(*n)))
+        .collect();
+    Ok(make_js_array(vm, host, &items, None))
+}
+
+fn js_ffv_map_has(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let (rule_obj, kind) = ffv_map_target(vm, host, this)?;
+    let name = arg_str(vm, args, 0);
+    let text = hidden_text(vm, host, rule_obj, "__ks_text");
+    let blocks = parse_ffv_blocks(&text);
+    let has = blocks
+        .iter()
+        .find(|(key, _)| *key == kind)
+        .is_some_and(|(_, entries)| entries.iter().any(|(entry, _)| *entry == name));
+    Ok(if has { Value::TRUE } else { Value::FALSE })
+}
+
+fn js_ffv_map_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let name = arg_str(vm, args, 0);
+    let value = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let numbers = ffv_value_numbers(vm, host, value);
+    if name.is_empty() || numbers.is_empty() {
+        return Ok(Value::UNDEFINED);
+    }
+    ffv_mutate(vm, host, this, |entries| {
+        if let Some(slot) = entries.iter_mut().find(|(entry, _)| *entry == name) {
+            slot.1 = numbers;
+        } else {
+            entries.push((name, numbers));
+        }
+    })?;
+    Ok(Value::UNDEFINED)
+}
+
+fn js_ffv_map_delete(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let name = arg_str(vm, args, 0);
+    ffv_mutate(vm, host, this, |entries| {
+        entries.retain(|(entry, _)| *entry != name);
+    })?;
+    Ok(Value::UNDEFINED)
+}
+
+fn js_ffv_map_clear(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    ffv_mutate(vm, host, this, |entries| entries.clear())?;
+    Ok(Value::UNDEFINED)
+}
+
 fn js_namespace_prefix_get(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -3103,6 +3631,9 @@ pub fn host_get_prop(
     let key_text = vm.atoms.resolve(key).unwrap_or("").to_owned();
     match data {
         HostObjData::CssStyleDecl { node, computed } => {
+            if computed {
+                sync_adopted_style_sheets(vm, &mut host);
+            }
             if let Ok(index) = key_text.parse::<u32>() {
                 return Ok(match style_prop_at(state, node, computed, index) {
                     Some(name) => intern_js_str(vm, &name),
@@ -3357,6 +3888,9 @@ pub fn host_get_prop_dynamic(
     recv: Value,
     key: Value,
 ) -> Result<Value, JsError> {
+    if let Some(symbol) = key.as_symbol() {
+        return host_get_prop(state, vm, h, recv, Atom::from_symbol(symbol));
+    }
     let key_text = with_js_str(vm, key, |s| s.to_owned());
     if let Ok(index) = key_text.parse::<u32>() {
         return host_get_elem(state, vm, h, index);
@@ -3403,6 +3937,26 @@ fn proto_has_key(
         return Ok(false);
     };
     let atom = vm.intern(key_text);
+    let mut host = temp_host(state);
+    wind::vm::has_property(vm, &mut host, Value::from_object(proto), atom)
+}
+
+fn proto_has_value_key(
+    state: &Rc<RefCell<WaveWindState>>,
+    vm: &mut Vm,
+    proto: Option<ObjectId>,
+    key: Value,
+) -> Result<bool, JsError> {
+    let Some(proto) = proto else {
+        return Ok(false);
+    };
+    let atom = match key.as_symbol() {
+        Some(symbol) => Atom::from_symbol(symbol),
+        None => {
+            let key_text = with_js_str(vm, key, |s| s.to_owned());
+            vm.intern(&key_text)
+        }
+    };
     let mut host = temp_host(state);
     wind::vm::has_property(vm, &mut host, Value::from_object(proto), atom)
 }
@@ -3473,11 +4027,15 @@ pub fn host_has_prop(
     let Some(data) = data else {
         return Ok(false);
     };
+    let proto = host_data_proto(state, vm, &data);
     if key.is_symbol() {
-        return Ok(false);
+        return proto_has_value_key(state, vm, proto, key);
     }
     let key_text = with_js_str(vm, key, |s| s.to_owned());
-    let proto = host_data_proto(state, vm, &data);
+    if let HostObjData::CssStyleDecl { computed: true, .. } = &data {
+        let mut host = temp_host(state);
+        sync_adopted_style_sheets(vm, &mut host);
+    }
     match data {
         HostObjData::CssStyleDecl { node, computed } => {
             if css_style_has_own(state, node, computed, &key_text) {
@@ -3579,6 +4137,10 @@ pub fn host_get_own_prop_desc(
         return Ok(None);
     }
     let key_text = with_js_str(vm, key, |s| s.to_owned());
+    if let HostObjData::CssStyleDecl { computed: true, .. } = &data {
+        let mut host = temp_host(state);
+        sync_adopted_style_sheets(vm, &mut host);
+    }
     match data {
         HostObjData::CssStyleDecl { node, computed } => {
             if let Ok(index) = key_text.parse::<u32>() {
@@ -3703,11 +4265,14 @@ fn js_css_style_declaration_ctor(
 
 fn js_style_css_text_get(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let (node, computed) = style_target(vm, this)?;
+    if computed {
+        sync_adopted_style_sheets(vm, host);
+    }
     let text = with_state_mut(|s| {
         if computed {
             computed_get_css_text(&mut s.page, node)
@@ -3793,12 +4358,15 @@ fn js_style_item(
 
 fn js_style_get_property_value(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
     let (node, computed) = style_target(vm, this)?;
     let prop = normalize_css_prop_name(&arg_str(vm, args, 0));
+    if computed {
+        sync_adopted_style_sheets(vm, host);
+    }
     let value = with_state_mut(|s| {
         if computed {
             computed_get_value(&mut s.page, node, &prop)
