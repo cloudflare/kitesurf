@@ -4,17 +4,23 @@
 
 //! DOM, runtime, page and CSS CDP handlers.
 
+use std::rc::Rc;
+
 use markup5ever::LocalName;
 use style::properties::{PropertyDeclarationId, PropertyId};
 use wave_dom::{NodeId, Viewport};
 use wave_layout::geometry::PhysicalRect;
+use wind::vm::Vm;
 
+use crate::events::TargetKey;
+use crate::state::{StateGuard, WaveWindHost, WaveWindState};
 use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WaveNode, WavePage};
 
 use super::dispatch::{
-    opt_bool, opt_f64, opt_i64, opt_str, optional_scope_node, require_node, require_str,
+    opt_f64, opt_i64, opt_str, optional_scope_node, raw_node_id_param, require_node, require_str,
 };
-use super::json::{CdpError, CdpResult, Json, json_obj, json_quote, parse_json};
+use super::json::{CdpError, CdpResult, Json, json_obj};
+use super::runtime::{format_remote_object, lookup_remote_object};
 
 const COMPUTED_STYLE_PROPS: &[&str] = &[
     "display",
@@ -178,111 +184,6 @@ fn append_children(
     fields.push(("children", Json::Array(child_json)));
 }
 
-pub(super) fn cdp_runtime_evaluate(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
-    let expression = require_str(params, "expression")?;
-    let _return_by_value = opt_bool(params, "returnByValue").unwrap_or(false);
-    let template = concat!(
-        "(function(){var __ks_v;try{__ks_v=(0,eval)(__KS_EXPR__);}",
-        "catch(__ks_e){return JSON.stringify({__ks_error:String((__ks_e&&__ks_e.stack)||__ks_e)});}",
-        "var __ks_t=typeof __ks_v;",
-        "if(__ks_t===\"undefined\")return JSON.stringify({t:\"undefined\"});",
-        "if(__ks_v===null)return JSON.stringify({t:\"object\",j:\"null\",subtype:\"null\"});",
-        "if(__ks_t===\"number\"){",
-        "if(__ks_v!==__ks_v)return JSON.stringify({t:\"number\",s:\"NaN\"});",
-        "if(__ks_v===Infinity)return JSON.stringify({t:\"number\",s:\"Infinity\"});",
-        "if(__ks_v===-Infinity)return JSON.stringify({t:\"number\",s:\"-Infinity\"});",
-        "}",
-        "try{var __ks_j=JSON.stringify(__ks_v);",
-        "if(__ks_j!==undefined)return JSON.stringify({t:__ks_t,j:__ks_j});",
-        "}catch(__ks_e2){}",
-        "return JSON.stringify({t:__ks_t,s:String(__ks_v)});})()"
-    );
-    let script = template.replace("__KS_EXPR__", &json_quote(expression));
-    match engine.eval_js(&script) {
-        Err(err) => Ok(exception_details_response(&err, None)),
-        Ok(out) => evaluate_output_response(&out),
-    }
-}
-
-fn exception_details_response(text: &str, exception: Option<Json>) -> Json {
-    let mut details = vec![("text", Json::String(text.to_owned()))];
-    if let Some(exception) = exception {
-        details.push(("exception", exception));
-    }
-    json_obj(vec![("exceptionDetails", json_obj(details))])
-}
-
-fn evaluate_output_response(out: &str) -> CdpResult {
-    let Ok(envelope) = parse_json(out) else {
-        let text = format!("Invalid evaluation result: {out}");
-        return Ok(exception_details_response(&text, None));
-    };
-    if let Some(err) = envelope.get("__ks_error").and_then(Json::as_str) {
-        let exception = json_obj(vec![
-            ("type", Json::String("object".to_owned())),
-            ("subtype", Json::String("error".to_owned())),
-            ("description", Json::String(err.to_owned())),
-        ]);
-        return Ok(exception_details_response(err, Some(exception)));
-    }
-    let value_type = envelope
-        .get("t")
-        .and_then(Json::as_str)
-        .unwrap_or("undefined");
-    let remote = build_remote_object(&envelope, value_type);
-    Ok(json_obj(vec![("result", remote)]))
-}
-
-fn build_remote_object(envelope: &Json, value_type: &str) -> Json {
-    if value_type == "undefined" {
-        return json_obj(vec![("type", Json::String("undefined".to_owned()))]);
-    }
-    if envelope.get("subtype").and_then(Json::as_str) == Some("null") {
-        return json_obj(vec![
-            ("type", Json::String("object".to_owned())),
-            ("subtype", Json::String("null".to_owned())),
-            ("value", Json::Null),
-        ]);
-    }
-    if let Some(json_text) = envelope.get("j").and_then(Json::as_str) {
-        return remote_json_value(value_type, json_text);
-    }
-    if let Some(text) = envelope.get("s").and_then(Json::as_str) {
-        return remote_serialized_value(value_type, text);
-    }
-    json_obj(vec![("type", Json::String(value_type.to_owned()))])
-}
-
-fn remote_json_value(value_type: &str, json_text: &str) -> Json {
-    let parsed = parse_json(json_text).unwrap_or_else(|_| Json::String(json_text.to_owned()));
-    let mut fields = vec![("type", Json::String(value_type.to_owned()))];
-    if value_type == "object" && matches!(&parsed, Json::Null) {
-        fields.push(("subtype", Json::String("null".to_owned())));
-    }
-    fields.push(("value", parsed));
-    json_obj(fields)
-}
-
-fn remote_serialized_value(value_type: &str, text: &str) -> Json {
-    if value_type == "number" {
-        return json_obj(vec![
-            ("type", Json::String("number".to_owned())),
-            ("unserializableValue", Json::String(text.to_owned())),
-            ("description", Json::String(text.to_owned())),
-        ]);
-    }
-    if value_type == "function" || value_type == "object" {
-        return json_obj(vec![
-            ("type", Json::String(value_type.to_owned())),
-            ("description", Json::String(text.to_owned())),
-        ]);
-    }
-    json_obj(vec![
-        ("type", Json::String(value_type.to_owned())),
-        ("value", Json::String(text.to_owned())),
-    ])
-}
-
 pub(super) fn cdp_page_set_document_content(
     engine: &mut crate::WaveWindEngine,
     params: &Json,
@@ -375,9 +276,9 @@ pub(super) fn cdp_dom_get_outer_html(
     engine: &mut crate::WaveWindEngine,
     params: &Json,
 ) -> CdpResult {
+    let node = resolve_target_node(engine, params)?;
     let state = engine.state.borrow();
     let page = &state.page;
-    let node = require_node(page, params)?;
     let html = page.outer_html(node);
     Ok(json_obj(vec![("outerHTML", Json::String(html))]))
 }
@@ -386,9 +287,9 @@ pub(super) fn cdp_dom_get_attributes(
     engine: &mut crate::WaveWindEngine,
     params: &Json,
 ) -> CdpResult {
+    let node = resolve_target_node(engine, params)?;
     let state = engine.state.borrow();
     let page = &state.page;
-    let node = require_node(page, params)?;
     Ok(json_obj(vec![(
         "attributes",
         node_attributes_json(page, node),
@@ -462,9 +363,9 @@ pub(super) fn cdp_dom_get_box_model(
     engine: &mut crate::WaveWindEngine,
     params: &Json,
 ) -> CdpResult {
+    let node = resolve_target_node(engine, params)?;
     let mut state = engine.state.borrow_mut();
     let page = &mut state.page;
-    let node = require_node(page, params)?;
     let rect = page.bounding_client_rect(node);
     let quad = rect_quad(rect);
     let model = json_obj(vec![
@@ -476,6 +377,147 @@ pub(super) fn cdp_dom_get_box_model(
         ("height", Json::Number(f64::from(rect.height))),
     ]);
     Ok(json_obj(vec![("model", model)]))
+}
+
+pub(super) fn resolve_target_node(
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
+) -> Result<NodeId, CdpError> {
+    if let Some(raw) = raw_node_id_param(params).filter(|raw| *raw != 0) {
+        let state = engine.state.borrow();
+        let node = NodeId::from_raw(raw).ok_or_else(|| CdpError::new(-32000, "Invalid nodeId"))?;
+        if state.page.doc.links(node).is_none() {
+            return Err(CdpError::new(-32000, "No node with given id found"));
+        }
+        return Ok(node);
+    }
+    let object_id = opt_str(params, "objectId")
+        .ok_or_else(|| CdpError::new(-32602, "Missing nodeId, backendNodeId or objectId"))?;
+    let node = {
+        let mut host = WaveWindHost::new(Rc::clone(&engine.state));
+        let _guard = StateGuard::enter(&engine.state);
+        let vm = &mut engine.realm.vm;
+        let value = lookup_remote_object(vm, &mut host, object_id)
+            .ok_or_else(|| CdpError::new(-32000, format!("No node with objectId {object_id}")))?;
+        WaveWindState::unwrap_node(&*vm, value)
+            .ok_or_else(|| CdpError::new(-32000, "Object is not a DOM node"))?
+    };
+    if engine.state.borrow().page.doc.links(node).is_none() {
+        return Err(CdpError::new(-32000, "No node with given id found"));
+    }
+    Ok(node)
+}
+
+fn add_frame_id(node: Json) -> Json {
+    match node {
+        Json::Object(mut entries) => {
+            entries.push(("frameId".to_owned(), Json::String("main".to_owned())));
+            Json::Object(entries)
+        }
+        other => other,
+    }
+}
+
+pub(super) fn cdp_dom_describe_node(
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
+) -> CdpResult {
+    let depth = opt_i64(params, "depth").unwrap_or(0);
+    let node = resolve_target_node(engine, params)?;
+    let state = engine.state.borrow();
+    let serialized = serialize_node(&state.page, node, depth, None);
+    Ok(json_obj(vec![("node", add_frame_id(serialized))]))
+}
+
+pub(super) fn cdp_dom_resolve_node(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
+    let node = resolve_target_node(engine, params)?;
+    let mut host = WaveWindHost::new(Rc::clone(&engine.state));
+    let _guard = StateGuard::enter(&engine.state);
+    let value = engine
+        .state
+        .borrow_mut()
+        .wrap_node(&mut engine.realm.vm, node);
+    let object = format_remote_object(&mut engine.realm.vm, &mut host, value, false);
+    Ok(json_obj(vec![("object", object)]))
+}
+
+pub(super) fn cdp_dom_get_content_quads(
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
+) -> CdpResult {
+    let node = resolve_target_node(engine, params)?;
+    let mut state = engine.state.borrow_mut();
+    let page = &mut state.page;
+    let mut rects = page.client_rects(node);
+    if rects.is_empty() {
+        let rect = page.bounding_client_rect(node);
+        if rect.width > 0.0 || rect.height > 0.0 {
+            rects.push(rect);
+        }
+    }
+    let quads = rects.into_iter().map(rect_quad).collect::<Vec<_>>();
+    Ok(json_obj(vec![("quads", Json::Array(quads))]))
+}
+
+fn dispatch_focus_event(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    node: NodeId,
+    event_type: &str,
+    bubbles: bool,
+) {
+    let target_val = host.state.borrow_mut().wrap_node(vm, node);
+    let event =
+        crate::web_apis::create_event_obj(vm, host, "FocusEvent", event_type, bubbles, false);
+    let _ =
+        crate::dom_bindings::dispatch_event_on(vm, host, TargetKey::Node(node), target_val, event);
+}
+
+pub(super) fn cdp_dom_focus(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
+    let node = resolve_target_node(engine, params)?;
+    let mut host = WaveWindHost::new(Rc::clone(&engine.state));
+    let _guard = StateGuard::enter(&engine.state);
+    let already = engine.state.borrow().page.doc.get_focussed_node_id() == Some(node);
+    if !already {
+        let changed = engine.state.borrow_mut().page.doc.set_focus_to(node);
+        if changed {
+            let vm = &mut engine.realm.vm;
+            super::input::ensure_inline_handlers_for_event(vm, &mut host, node, "focus");
+            super::input::ensure_inline_handlers_for_event(vm, &mut host, node, "focusin");
+            dispatch_focus_event(vm, &mut host, node, "focus", false);
+            dispatch_focus_event(vm, &mut host, node, "focusin", true);
+        }
+    }
+    Ok(json_obj(Vec::new()))
+}
+
+pub(super) fn cdp_dom_scroll_into_view_if_needed(
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
+) -> CdpResult {
+    let node = resolve_target_node(engine, params)?;
+    let mut state = engine.state.borrow_mut();
+    let rect = state.page.bounding_client_rect(node);
+    let scroll_y = state.scroll_y;
+    let viewport_h = f64::from(state.page.doc.viewport().height);
+    let top = f64::from(rect.y);
+    let bottom = f64::from(rect.y + rect.height);
+    let mut target = scroll_y;
+    if top < scroll_y {
+        target = top.max(0.0);
+    } else if bottom > scroll_y + viewport_h {
+        target = (bottom - viewport_h).max(0.0);
+    }
+    if (target - scroll_y).abs() > 0.01 {
+        let scroll_x = state.scroll_x;
+        state.scroll_y = target;
+        state
+            .page
+            .layout
+            .set_page_scroll(scroll_x as f32, target as f32);
+        state.page.mark_mutated();
+    }
+    Ok(json_obj(Vec::new()))
 }
 
 fn computed_value_for_cv(cv: &style::properties::ComputedValues, prop: &str) -> String {

@@ -4,18 +4,22 @@
 
 //! Element selectors, DOM mutation, adjacent insertion, geometry and scrolling.
 
+use style::properties::{PropertyDeclarationId, PropertyId};
 use wave_dom::{NodeId, NodeKind};
+use wave_layout::geometry::PhysicalRect;
 use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
 use crate::state::{WaveWindState, make_dom_rect, make_js_array, with_state, with_state_mut};
-use crate::traits::{WaveDocument, WaveElement, WaveGeometry};
+use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WavePage};
 
 use super::collections::{collection_by_class_name, collection_by_tag_name, collection_by_tag_name_ns};
+use super::dom_rect::{dict_f64, make_dom_point, make_dom_quad, point_init};
 use super::helpers::{
     arg, arg_f64, arg_i32, arg_str, f64_of, first_child_of, get_internal, get_prop, is_fragment,
-    node_kind, node_list_value, opt_str, parent_of, set_internal, this_node, wrap_opt,
+    node_kind, node_list_value, opt_str, parent_of, set_internal, str_of, this_node,
+    throw_dom_exception, wrap_opt,
 };
 use super::mutation::{
     RelativeInsert, args_to_nodes, dom_insert_before, dom_remove_child, insert_relative,
@@ -509,6 +513,531 @@ pub(super) fn element_get_client_rects(
         ));
     }
     Ok(make_js_array(vm, host, &items, None))
+}
+
+#[derive(Clone, Copy)]
+enum BoxKind {
+    Margin,
+    Border,
+    Padding,
+    Content,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BoxEdges {
+    margin: [f64; 4],
+    border: [f64; 4],
+    padding: [f64; 4],
+}
+
+#[derive(Clone, Copy)]
+struct BoxFrame {
+    x: f64,
+    y: f64,
+    sx: f64,
+    sy: f64,
+}
+
+#[derive(Clone, Copy)]
+struct BoxSpace {
+    frame: BoxFrame,
+    origin: [f64; 2],
+}
+
+type QuadPoints = [[f64; 4]; 4];
+
+fn parse_px(text: &str) -> f64 {
+    let trimmed = text.trim_start();
+    let end = trimmed
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
+        .unwrap_or(trimmed.len());
+    trimmed[..end].parse::<f64>().unwrap_or(0.0)
+}
+
+fn computed_px(page: &mut WavePage, node: NodeId, prop: &str) -> f64 {
+    let Ok(id) = PropertyId::parse_enabled_for_all_content(prop) else {
+        return 0.0;
+    };
+    let Some(longhand) = id.longhand_id() else {
+        return 0.0;
+    };
+    let text = page.doc.with_computed_style(node, |cv| {
+        cv.computed_value_to_string(PropertyDeclarationId::Longhand(longhand))
+    });
+    parse_px(&text.unwrap_or_default())
+}
+
+fn read_box_edges(page: &mut WavePage, node: NodeId) -> BoxEdges {
+    let margin = [
+        computed_px(page, node, "margin-top"),
+        computed_px(page, node, "margin-right"),
+        computed_px(page, node, "margin-bottom"),
+        computed_px(page, node, "margin-left"),
+    ];
+    let border = [
+        computed_px(page, node, "border-top-width"),
+        computed_px(page, node, "border-right-width"),
+        computed_px(page, node, "border-bottom-width"),
+        computed_px(page, node, "border-left-width"),
+    ];
+    let padding = [
+        computed_px(page, node, "padding-top"),
+        computed_px(page, node, "padding-right"),
+        computed_px(page, node, "padding-bottom"),
+        computed_px(page, node, "padding-left"),
+    ];
+    BoxEdges {
+        margin,
+        border,
+        padding,
+    }
+}
+
+fn box_local_origin(edges: &BoxEdges, kind: BoxKind) -> (f64, f64) {
+    let border_left = edges.border[3];
+    let border_top = edges.border[0];
+    match kind {
+        BoxKind::Margin => (-edges.margin[3], -edges.margin[0]),
+        BoxKind::Border => (0.0, 0.0),
+        BoxKind::Padding => (border_left, border_top),
+        BoxKind::Content => (
+            border_left + edges.padding[3],
+            border_top + edges.padding[0],
+        ),
+    }
+}
+
+fn box_edge_adjust(
+    edges: &BoxEdges,
+    kind: BoxKind,
+    index: usize,
+    count: usize,
+) -> (f64, f64, f64, f64) {
+    let first = index == 0;
+    let last = index + 1 == count;
+    let (bt, br, bb, bl) = (
+        edges.border[0],
+        edges.border[1],
+        edges.border[2],
+        edges.border[3],
+    );
+    let (pt, pr, pb, pl) = (
+        edges.padding[0],
+        edges.padding[1],
+        edges.padding[2],
+        edges.padding[3],
+    );
+    let (mt, mr, mb, ml) = (
+        edges.margin[0],
+        edges.margin[1],
+        edges.margin[2],
+        edges.margin[3],
+    );
+    match kind {
+        BoxKind::Margin => (
+            if first { -ml } else { 0.0 },
+            -mt,
+            if last { mr } else { 0.0 },
+            mb,
+        ),
+        BoxKind::Border => (0.0, 0.0, 0.0, 0.0),
+        BoxKind::Padding => (
+            if first { bl } else { 0.0 },
+            bt,
+            if last { -br } else { 0.0 },
+            -bb,
+        ),
+        BoxKind::Content => (
+            if first { bl + pl } else { 0.0 },
+            bt + pt,
+            if last { -(br + pr) } else { 0.0 },
+            -(bb + pb),
+        ),
+    }
+}
+
+fn is_document_root(s: &WaveWindState, node: NodeId) -> bool {
+    matches!(
+        s.page.doc.links(node).map(|l| l.kind),
+        Some(NodeKind::Document)
+    ) && !s.page.is_fragment(node)
+}
+
+fn layout_rects(s: &mut WaveWindState, node: NodeId) -> Vec<PhysicalRect> {
+    let rects = s.page.client_rects(node);
+    if !rects.is_empty() {
+        return rects;
+    }
+    let bounds = s.page.bounding_client_rect(node);
+    if bounds.width > 0.0 || bounds.height > 0.0 {
+        vec![bounds]
+    } else {
+        Vec::new()
+    }
+}
+
+fn document_rect(s: &mut WaveWindState) -> PhysicalRect {
+    let doc_el = s.page.document_element();
+    let metrics = doc_el.and_then(|el| s.page.scroll_metrics(el));
+    let (width, height) = match metrics {
+        Some(m) => (m.client_width, m.client_height),
+        None => {
+            let viewport = s.page.doc.viewport();
+            (viewport.width, viewport.height)
+        }
+    };
+    PhysicalRect {
+        x: 0.0,
+        y: 0.0,
+        width,
+        height,
+    }
+}
+
+fn valid_scale(value: f64) -> f64 {
+    if value.is_finite() && value.abs() > 1e-9 {
+        value
+    } else {
+        1.0
+    }
+}
+
+fn node_scale(s: &WaveWindState, node: NodeId, rect: PhysicalRect) -> (f64, f64) {
+    let tree = s.page.layout.fragments();
+    let frags = tree.fragments_for_node(node);
+    if frags.len() != 1 {
+        return (1.0, 1.0);
+    }
+    let Some(frag) = tree.get(frags[0]) else {
+        return (1.0, 1.0);
+    };
+    let lw = f64::from(frag.border_rect.width);
+    let lh = f64::from(frag.border_rect.height);
+    let sx = if lw > 0.0 {
+        f64::from(rect.width) / lw
+    } else {
+        1.0
+    };
+    let sy = if lh > 0.0 {
+        f64::from(rect.height) / lh
+    } else {
+        1.0
+    };
+    (valid_scale(sx), valid_scale(sy))
+}
+
+fn node_box_frame_and_edges(node: NodeId) -> Option<(BoxFrame, BoxEdges)> {
+    with_state_mut(|s| {
+        if is_document_root(s, node) {
+            let frame = BoxFrame {
+                x: 0.0,
+                y: 0.0,
+                sx: 1.0,
+                sy: 1.0,
+            };
+            return Some((frame, BoxEdges::default()));
+        }
+        let rects = layout_rects(s, node);
+        let first = *rects.first()?;
+        let (sx, sy) = node_scale(s, node, first);
+        let edges = read_box_edges(&mut s.page, node);
+        Some((
+            BoxFrame {
+                x: f64::from(first.x),
+                y: f64::from(first.y),
+                sx,
+                sy,
+            },
+            edges,
+        ))
+    })
+}
+
+fn box_space(node: NodeId, kind: BoxKind) -> Option<BoxSpace> {
+    let (frame, edges) = node_box_frame_and_edges(node)?;
+    let (ox, oy) = box_local_origin(&edges, kind);
+    Some(BoxSpace {
+        frame,
+        origin: [ox, oy],
+    })
+}
+
+fn viewport_space() -> BoxSpace {
+    BoxSpace {
+        frame: BoxFrame {
+            x: 0.0,
+            y: 0.0,
+            sx: 1.0,
+            sy: 1.0,
+        },
+        origin: [0.0, 0.0],
+    }
+}
+
+fn quad_from_rect(x: f64, y: f64, width: f64, height: f64) -> QuadPoints {
+    [
+        [x, y, 0.0, 1.0],
+        [x + width, y, 0.0, 1.0],
+        [x + width, y + height, 0.0, 1.0],
+        [x, y + height, 0.0, 1.0],
+    ]
+}
+
+fn map_space_point(from: BoxSpace, to: BoxSpace, p: [f64; 4]) -> [f64; 4] {
+    let vx = from.frame.x + (p[0] + from.origin[0]) * from.frame.sx;
+    let vy = from.frame.y + (p[1] + from.origin[1]) * from.frame.sy;
+    let tx = (vx - to.frame.x) / to.frame.sx - to.origin[0];
+    let ty = (vy - to.frame.y) / to.frame.sy - to.origin[1];
+    [tx, ty, p[2], p[3]]
+}
+
+fn map_space_quad(from: BoxSpace, to: BoxSpace, quad: QuadPoints) -> QuadPoints {
+    let mut out = [[0.0; 4]; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = map_space_point(from, to, quad[i]);
+    }
+    out
+}
+
+fn quads_for_node(node: NodeId, kind: BoxKind) -> Vec<QuadPoints> {
+    with_state_mut(|s| {
+        if is_document_root(s, node) {
+            let r = document_rect(s);
+            let quad = quad_from_rect(
+                f64::from(r.x),
+                f64::from(r.y),
+                f64::from(r.width),
+                f64::from(r.height),
+            );
+            return vec![quad];
+        }
+        let rects = layout_rects(s, node);
+        if rects.is_empty() {
+            return Vec::new();
+        }
+        let (sx, sy) = node_scale(s, node, rects[0]);
+        let edges = read_box_edges(&mut s.page, node);
+        let count = rects.len();
+        let mut out = Vec::with_capacity(count);
+        for (i, rect) in rects.iter().enumerate() {
+            let (left, top, right, bottom) = box_edge_adjust(&edges, kind, i, count);
+            let x0 = f64::from(rect.x) + left * sx;
+            let y0 = f64::from(rect.y) + top * sy;
+            let x1 = f64::from(rect.x) + f64::from(rect.width) + right * sx;
+            let y1 = f64::from(rect.y) + f64::from(rect.height) + bottom * sy;
+            out.push(quad_from_rect(x0, y0, x1 - x0, y1 - y0));
+        }
+        out
+    })
+}
+
+fn options_string(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    options: Value,
+    key: &str,
+) -> Option<String> {
+    if !options.is_object() {
+        return None;
+    }
+    let value = get_prop(vm, host, options, key).ok()?;
+    if value.is_undefined() || value.is_null() {
+        return None;
+    }
+    Some(str_of(vm, host, value))
+}
+
+fn options_box(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    options: Value,
+    key: &str,
+) -> Result<BoxKind, JsError> {
+    let Some(raw) = options_string(vm, host, options, key) else {
+        return Ok(BoxKind::Border);
+    };
+    match raw.as_str() {
+        "margin" => Ok(BoxKind::Margin),
+        "border" => Ok(BoxKind::Border),
+        "padding" => Ok(BoxKind::Padding),
+        "content" => Ok(BoxKind::Content),
+        _ => Err(JsError::new(ErrorKind::TypeError, "Invalid box value")),
+    }
+}
+
+fn options_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    options: Value,
+    key: &str,
+) -> Result<Option<NodeId>, JsError> {
+    if !options.is_object() {
+        return Ok(None);
+    }
+    let value = get_prop(vm, host, options, key).unwrap_or(Value::UNDEFINED);
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    WaveWindState::unwrap_node(vm, value)
+        .map(Some)
+        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "relativeTo is not a Node"))
+}
+
+fn relative_space_arg(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    options: Value,
+) -> Result<Option<BoxSpace>, JsError> {
+    let Some(node) = options_node(vm, host, options, "relativeTo")? else {
+        return Ok(None);
+    };
+    let Some(space) = box_space(node, BoxKind::Border) else {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotFoundError",
+            "The relative node has no layout box",
+        ));
+    };
+    Ok(Some(space))
+}
+
+fn map_to_relative(quad: QuadPoints, relative: Option<BoxSpace>) -> QuadPoints {
+    match relative {
+        Some(space) => map_space_quad(viewport_space(), space, quad),
+        None => quad,
+    }
+}
+
+fn from_node_arg(vm: &mut Vm, args: &[Value], index: usize) -> Result<NodeId, JsError> {
+    WaveWindState::unwrap_node(vm, arg(args, index))
+        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "from is not a Node"))
+}
+
+fn quad_from_arg(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> QuadPoints {
+    let names = ["p1", "p2", "p3", "p4"];
+    let mut pts = [[0.0, 0.0, 0.0, 1.0]; 4];
+    for (i, &name) in names.iter().enumerate() {
+        let point = if value.is_nullish() {
+            Value::UNDEFINED
+        } else {
+            get_prop(vm, host, value, name).unwrap_or(Value::UNDEFINED)
+        };
+        pts[i] = point_init(vm, host, point);
+    }
+    pts
+}
+
+fn rect_from_arg(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> QuadPoints {
+    let x = dict_f64(vm, host, value, "x", 0.0);
+    let y = dict_f64(vm, host, value, "y", 0.0);
+    let width = dict_f64(vm, host, value, "width", 0.0);
+    let height = dict_f64(vm, host, value, "height", 0.0);
+    quad_from_rect(x, y, width, height)
+}
+
+fn convert_quad_between(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: NodeId,
+    quad: QuadPoints,
+    from: NodeId,
+    options: Value,
+) -> Result<Value, JsError> {
+    let from_box = options_box(vm, host, options, "fromBox")?;
+    let to_box = options_box(vm, host, options, "toBox")?;
+    let from_space = box_space(from, from_box);
+    let to_space = box_space(target, to_box);
+    let (Some(fs), Some(ts)) = (from_space, to_space) else {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotFoundError",
+            "The node has no layout box",
+        ));
+    };
+    Ok(make_dom_quad(vm, host, map_space_quad(fs, ts, quad)))
+}
+
+fn convert_point_between(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    from: NodeId,
+    target: NodeId,
+    from_box: BoxKind,
+    to_box: BoxKind,
+    point: [f64; 4],
+) -> Result<[f64; 4], JsError> {
+    let from_space = box_space(from, from_box);
+    let to_space = box_space(target, to_box);
+    let (Some(fs), Some(ts)) = (from_space, to_space) else {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotFoundError",
+            "The node has no layout box",
+        ));
+    };
+    Ok(map_space_point(fs, ts, point))
+}
+
+pub(super) fn element_get_box_quads(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let options = arg(args, 0);
+    let kind = options_box(vm, host, options, "box")?;
+    let relative = relative_space_arg(vm, host, options)?;
+    let raw = quads_for_node(node, kind);
+    let mut items = Vec::with_capacity(raw.len());
+    for quad in raw {
+        let mapped = map_to_relative(quad, relative);
+        items.push(make_dom_quad(vm, host, mapped));
+    }
+    Ok(make_js_array(vm, host, &items, None))
+}
+
+pub(super) fn element_convert_quad_from_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let target = this_node(vm, this)?;
+    let quad = quad_from_arg(vm, host, arg(args, 0));
+    let from = from_node_arg(vm, args, 1)?;
+    convert_quad_between(vm, host, target, quad, from, arg(args, 2))
+}
+
+pub(super) fn element_convert_rect_from_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let target = this_node(vm, this)?;
+    let quad = rect_from_arg(vm, host, arg(args, 0));
+    let from = from_node_arg(vm, args, 1)?;
+    convert_quad_between(vm, host, target, quad, from, arg(args, 2))
+}
+
+pub(super) fn element_convert_point_from_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let target = this_node(vm, this)?;
+    let point = point_init(vm, host, arg(args, 0));
+    let from = from_node_arg(vm, args, 1)?;
+    let options = arg(args, 2);
+    let from_box = options_box(vm, host, options, "fromBox")?;
+    let to_box = options_box(vm, host, options, "toBox")?;
+    let mapped = convert_point_between(vm, host, from, target, from_box, to_box, point)?;
+    Ok(make_dom_point(vm, host, mapped))
 }
 
 pub(super) fn apply_element_scroll(

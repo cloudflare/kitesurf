@@ -10,15 +10,16 @@ use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_element, set_element};
 
 use crate::state::{
-    install_ctor, install_data, install_method, make_js_array, make_proto, with_state,
-    with_state_mut,
+    WaveWindState, install_accessor, install_ctor, install_data, install_method, make_js_array,
+    make_proto, with_state, with_state_mut,
 };
+use crate::traits::WaveNode;
 
 use super::event_dispatch::dispatch_object_event;
 use super::event_init::create_event_obj;
 use super::helpers::{
     arg, arg_string, array_len, define_prop, define_str_prop, get_prop_bool, get_prop_named,
-    illegal_constructor, install_symbol_data, new_object_with_proto, proto_of_global,
+    global_value, illegal_constructor, install_symbol_data, new_object_with_proto, proto_of_global,
     set_prop_named, str_value, this_obj, to_bool, value_to_number, value_to_string,
 };
 use super::timers::timer_schedule;
@@ -250,6 +251,22 @@ fn abort_signal_with_reason(
     propagate_dependents(vm, host, signal, reason)
 }
 
+fn iframe_window_connected(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iframe_window: Value,
+) -> bool {
+    if !iframe_window.is_object() {
+        return true;
+    }
+    let host_el =
+        get_prop_named(vm, host, iframe_window, "__ks_iframe_host").unwrap_or(Value::UNDEFINED);
+    let Some(node) = WaveWindState::unwrap_node(vm, host_el) else {
+        return true;
+    };
+    with_state(|s| s.page.is_connected(node))
+}
+
 fn abort_signal_timeout_fire(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -257,6 +274,9 @@ fn abort_signal_timeout_fire(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let signal = arg(args, 0);
+    if !iframe_window_connected(vm, host, arg(args, 1)) {
+        return Ok(Value::UNDEFINED);
+    }
     let reason = make_dom_exception(vm, host, "TimeoutError", "The operation timed out.")?;
     abort_signal_with_reason(vm, host, signal, reason)?;
     Ok(Value::UNDEFINED)
@@ -265,7 +285,7 @@ fn abort_signal_timeout_fire(
 pub(super) fn abort_signal_static_timeout(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    _this: Value,
+    this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
     let signal = new_abort_signal(vm, host)?;
@@ -275,16 +295,20 @@ pub(super) fn abort_signal_static_timeout(
     } else {
         0.0
     };
+    let iframe_window = if this.is_object() {
+        get_prop_named(vm, host, this, "__ks_iframe_window")
+            .ok()
+            .filter(|value| value.is_object())
+    } else {
+        None
+    };
     let atom = vm.intern("abortSignalTimeout");
     let callback = vm.register_native(atom, abort_signal_timeout_fire);
-    let _ = timer_schedule(
-        vm,
-        delay,
-        None,
-        callback,
-        vec![Value::from_object(signal)],
-        false,
-    );
+    let mut timer_args = vec![Value::from_object(signal)];
+    if let Some(iframe_win) = iframe_window {
+        timer_args.push(iframe_win);
+    }
+    let _ = timer_schedule(vm, delay, None, callback, timer_args, false);
     Ok(Value::from_object(signal))
 }
 
@@ -402,4 +426,82 @@ pub(super) fn install_abort(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, controller_proto, "abort", abort_controller_abort);
     let controller_tag = str_value(vm, "AbortController");
     install_symbol_data(vm, host, controller_proto, "toStringTag", controller_tag);
+}
+
+fn iframe_window_proto(vm: &mut Vm) -> Option<ObjectId> {
+    let atom = vm.intern("__ks_iframe_window_proto");
+    vm.global_binding(atom)
+        .map(|binding| binding.value)
+        .and_then(|value| value.as_object())
+}
+
+fn iframe_abort_signal_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if this.is_object()
+        && let Ok(existing) = get_prop_named(vm, host, this, "__ks_iframe_abort_signal")
+        && existing.is_object()
+    {
+        return Ok(existing);
+    }
+    let Some(signal_proto) = with_state(|s| s.protos.abort_signal) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let atom = vm.intern("AbortSignal");
+    let ctor = vm.register_native(atom, illegal_constructor);
+    let Some(ctor_id) = ctor.as_object() else {
+        return Ok(Value::UNDEFINED);
+    };
+    install_data(
+        vm,
+        host,
+        ctor_id,
+        "prototype",
+        Value::from_object(signal_proto),
+        false,
+        false,
+        false,
+    );
+    install_method(vm, host, ctor_id, "abort", abort_signal_static_abort);
+    install_method(vm, host, ctor_id, "timeout", abort_signal_static_timeout);
+    install_method(vm, host, ctor_id, "any", abort_signal_static_any);
+    define_prop(vm, host, ctor_id, "__ks_iframe_window", this);
+    if let Some(this_obj) = this.as_object() {
+        define_prop(vm, host, this_obj, "__ks_iframe_abort_signal", ctor);
+    }
+    Ok(ctor)
+}
+
+fn iframe_abort_controller_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(global_value(vm, "AbortController"))
+}
+
+pub(super) fn install_iframe_abort(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let Some(proto) = iframe_window_proto(vm) else {
+        return;
+    };
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "AbortSignal",
+        Some(iframe_abort_signal_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "AbortController",
+        Some(iframe_abort_controller_get),
+        None,
+    );
 }

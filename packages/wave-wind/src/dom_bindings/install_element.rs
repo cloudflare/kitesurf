@@ -9,6 +9,7 @@ use wind::vm::Vm;
 use crate::state::{install_accessor, install_ctor, install_method};
 
 use super::collections::{element_attributes_collection, element_dataset_proxy};
+use super::dom_rect::install_geometry_proto;
 use super::install::DomProtos;
 use super::aria::*;
 use super::element::*;
@@ -19,6 +20,7 @@ use super::html_element::*;
 use super::select::*;
 
 pub(super) fn install_element_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, protos: &DomProtos) {
+    install_geometry_proto(vm, host, protos);
     // ---- Element ----
     install_ctor(vm, host, "Element", protos.element, ctor_illegal);
     install_accessor(
@@ -464,6 +466,30 @@ pub(super) fn install_element_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, p
         "attachShadow",
         element_attach_shadow,
     );
+    for proto in [protos.element, protos.text, protos.document] {
+        install_method(vm, host, proto, "getBoxQuads", element_get_box_quads);
+        install_method(
+            vm,
+            host,
+            proto,
+            "convertQuadFromNode",
+            element_convert_quad_from_node,
+        );
+        install_method(
+            vm,
+            host,
+            proto,
+            "convertRectFromNode",
+            element_convert_rect_from_node,
+        );
+        install_method(
+            vm,
+            host,
+            proto,
+            "convertPointFromNode",
+            element_convert_point_from_node,
+        );
+    }
 
     // ---- HTMLElement / SVGElement ----
     install_ctor(vm, host, "HTMLElement", protos.html_element, ctor_illegal);

@@ -9,6 +9,7 @@ mod dispatch;
 mod dom;
 mod input;
 mod json;
+mod runtime;
 #[cfg(test)]
 mod tests;
 

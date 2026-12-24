@@ -207,3 +207,122 @@ fn emulation_set_device_metrics_updates_viewport() {
     let remote = result_of(&response).get("result").expect("remote object");
     assert_eq!(node_str(remote, "value"), "1024x768");
 }
+
+#[test]
+fn runtime_handles_call_function_and_dom_interop() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let html = "<!doctype html><html><body><div id=\"app\"><p id=\"p\" style=\"display:block;width:120px;height:20px\">hello</p></div></body></html>";
+    let params = json_obj(vec![("html", Json::String(html.to_owned()))]).to_json_string();
+    let response = call(&mut engine, "Page.setDocumentContent", &params);
+    assert!(response.get("error").is_none(), "setDocumentContent failed");
+
+    let response = call(
+        &mut engine,
+        "Runtime.evaluate",
+        r#"{"expression":"document.getElementById('p')","returnByValue":false}"#,
+    );
+    let remote = result_of(&response).get("result").expect("remote object");
+    assert_eq!(node_str(remote, "type"), "object");
+    assert_eq!(node_str(remote, "subtype"), "node");
+    let node_object_id = node_str(remote, "objectId").to_owned();
+    assert!(
+        node_object_id.starts_with("obj:"),
+        "objectId: {node_object_id}"
+    );
+
+    let call_params = json_obj(vec![
+        ("objectId", Json::String(node_object_id.clone())),
+        (
+            "functionDeclaration",
+            Json::String("function(){ return this.id; }".to_owned()),
+        ),
+        ("returnByValue", Json::Bool(true)),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "Runtime.callFunctionOn", &call_params);
+    let remote = result_of(&response).get("result").expect("call result");
+    assert_eq!(node_str(remote, "type"), "string");
+    assert_eq!(node_str(remote, "value"), "p");
+
+    let call_params = json_obj(vec![
+        ("objectId", Json::String(node_object_id.clone())),
+        (
+            "functionDeclaration",
+            Json::String("function(){ return {tag: this.tagName, count: 2}; }".to_owned()),
+        ),
+        ("returnByValue", Json::Bool(false)),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "Runtime.callFunctionOn", &call_params);
+    let remote = result_of(&response).get("result").expect("call result");
+    let result_object_id = node_str(remote, "objectId").to_owned();
+    assert!(result_object_id.starts_with("obj:"));
+    let props_params = json_obj(vec![
+        ("objectId", Json::String(result_object_id)),
+        ("ownProperties", Json::Bool(true)),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "Runtime.getProperties", &props_params);
+    let props = result_of(&response).get("result").expect("properties");
+    let prop_count = match props {
+        Json::Array(items) => items.len(),
+        _ => 0,
+    };
+    assert_eq!(prop_count, 2, "properties: {props:?}");
+
+    let describe_params = json_obj(vec![
+        ("objectId", Json::String(node_object_id.clone())),
+        ("depth", Json::Number(0.0)),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "DOM.describeNode", &describe_params);
+    let node = result_of(&response).get("node").expect("node");
+    assert_eq!(node_str(node, "localName"), "p");
+    assert_eq!(node_str(node, "frameId"), "main");
+    let backend_id = node_num(node, "backendNodeId");
+
+    let resolve_params =
+        json_obj(vec![("backendNodeId", Json::Number(backend_id))]).to_json_string();
+    let response = call(&mut engine, "DOM.resolveNode", &resolve_params);
+    let resolved = result_of(&response).get("object").expect("resolved object");
+    let resolved_id = node_str(resolved, "objectId").to_owned();
+    assert!(resolved_id.starts_with("obj:"));
+
+    let quads_params =
+        json_obj(vec![("objectId", Json::String(node_object_id.clone()))]).to_json_string();
+    let response = call(&mut engine, "DOM.getContentQuads", &quads_params);
+    let quads = match result_of(&response).get("quads") {
+        Some(Json::Array(items)) => items.clone(),
+        other => panic!("unexpected quads: {other:?}"),
+    };
+    assert!(!quads.is_empty(), "quads should not be empty");
+    match &quads[0] {
+        Json::Array(points) => assert_eq!(points.len(), 8),
+        other => panic!("unexpected quad: {other:?}"),
+    }
+
+    let box_params =
+        json_obj(vec![("objectId", Json::String(node_object_id.clone()))]).to_json_string();
+    let response = call(&mut engine, "DOM.getBoxModel", &box_params);
+    assert!(result_of(&response).get("model").is_some());
+
+    let focus_params =
+        json_obj(vec![("objectId", Json::String(node_object_id.clone()))]).to_json_string();
+    let response = call(&mut engine, "DOM.focus", &focus_params);
+    assert!(response.get("error").is_none());
+
+    let scroll_params =
+        json_obj(vec![("objectId", Json::String(node_object_id.clone()))]).to_json_string();
+    let response = call(&mut engine, "DOM.scrollIntoViewIfNeeded", &scroll_params);
+    assert!(response.get("error").is_none());
+
+    let release_params =
+        json_obj(vec![("objectId", Json::String(node_object_id))]).to_json_string();
+    let response = call(&mut engine, "Runtime.releaseObject", &release_params);
+    assert!(response.get("error").is_none());
+    let response = call(&mut engine, "DOM.describeNode", &describe_params);
+    assert!(
+        response.get("error").is_some(),
+        "released handle should fail"
+    );
+}

@@ -101,7 +101,7 @@ fn ensure_inline_handler_from_attr(
     }
 }
 
-fn ensure_inline_handlers_for_event(
+pub(super) fn ensure_inline_handlers_for_event(
     vm: &mut Vm,
     host: &mut WaveWindHost,
     target: NodeId,

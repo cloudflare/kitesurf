@@ -9,14 +9,20 @@ use wave_dom::NodeId;
 use crate::traits::{WaveDocument, WavePage};
 
 use super::dom::{
-    cdp_css_get_computed_style_for_node, cdp_dom_get_attributes, cdp_dom_get_box_model,
-    cdp_dom_get_document, cdp_dom_get_outer_html, cdp_dom_query_selector,
-    cdp_dom_query_selector_all, cdp_dom_remove_attribute, cdp_dom_remove_node,
-    cdp_dom_set_attribute_value, cdp_emulation_set_device_metrics_override,
-    cdp_page_get_frame_tree, cdp_page_set_document_content, cdp_runtime_evaluate,
+    cdp_css_get_computed_style_for_node, cdp_dom_describe_node, cdp_dom_focus,
+    cdp_dom_get_attributes, cdp_dom_get_box_model, cdp_dom_get_content_quads, cdp_dom_get_document,
+    cdp_dom_get_outer_html, cdp_dom_query_selector, cdp_dom_query_selector_all,
+    cdp_dom_remove_attribute, cdp_dom_remove_node, cdp_dom_resolve_node,
+    cdp_dom_scroll_into_view_if_needed, cdp_dom_set_attribute_value,
+    cdp_emulation_set_device_metrics_override, cdp_page_get_frame_tree,
+    cdp_page_set_document_content,
 };
 use super::input::{cdp_input_dispatch_key_event, cdp_input_dispatch_mouse_event, input_insert_text};
 use super::json::{CdpError, Json, error_response, ok_response, parse_json};
+use super::runtime::{
+    cdp_runtime_call_function_on, cdp_runtime_evaluate, cdp_runtime_get_properties,
+    cdp_runtime_release_object,
+};
 
 /// Dispatches one CDP method call and returns a JSON envelope (`result` or `error`).
 pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_json: &str) -> String {
@@ -34,12 +40,20 @@ pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_jso
     }
     let result = match method {
         "Runtime.evaluate" => cdp_runtime_evaluate(engine, &params),
+        "Runtime.callFunctionOn" => cdp_runtime_call_function_on(engine, &params),
+        "Runtime.releaseObject" => cdp_runtime_release_object(engine, &params),
+        "Runtime.getProperties" => cdp_runtime_get_properties(engine, &params),
         "Page.setDocumentContent" => cdp_page_set_document_content(engine, &params),
         "Page.getFrameTree" => cdp_page_get_frame_tree(engine),
         "Emulation.setDeviceMetricsOverride" => {
             cdp_emulation_set_device_metrics_override(engine, &params)
         }
         "DOM.getDocument" => cdp_dom_get_document(engine, &params),
+        "DOM.describeNode" => cdp_dom_describe_node(engine, &params),
+        "DOM.resolveNode" => cdp_dom_resolve_node(engine, &params),
+        "DOM.getContentQuads" => cdp_dom_get_content_quads(engine, &params),
+        "DOM.focus" => cdp_dom_focus(engine, &params),
+        "DOM.scrollIntoViewIfNeeded" => cdp_dom_scroll_into_view_if_needed(engine, &params),
         "DOM.querySelector" => cdp_dom_query_selector(engine, &params),
         "DOM.querySelectorAll" => cdp_dom_query_selector_all(engine, &params),
         "DOM.getOuterHTML" => cdp_dom_get_outer_html(engine, &params),
