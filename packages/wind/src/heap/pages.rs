@@ -156,6 +156,14 @@ impl Heap {
             self.free_heads[index] = self.cells[head as usize][0] as u32;
             return head;
         }
+        if self.unswept.is_some()
+            && self.sweep_for_page(class)
+            && let Some(head) = self.pages.free[index].pop()
+        {
+            self.pages.used.push(head >> PAGE_SHIFT);
+            self.free_heads[index] = self.cells[head as usize][0] as u32;
+            return head;
+        }
         let start = self.cells.len() as u32;
         self.reserve_granules(PAGE_GRANULES as usize);
         self.cells
@@ -234,7 +242,20 @@ impl Heap {
         self.freed_count += swept.freed as u64;
         swept
     }
-
+    #[cold]
+    #[inline(never)]
+    pub(super) fn reset_active_pages_for_full_sweep(&mut self) {
+        self.free_heads = [0; 4];
+        self.bump_next = [0; 4];
+        self.bump_end = [0; 4];
+        self.pages.used.clear();
+        self.pages.free = Default::default();
+    }
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sweep_lazy_page(&mut self, page: u32) -> Swept {
+        self.sweep_page(page, &mut |h, i, d| h.free_slots_lazy(i, d))
+    }
     /// Drops the pages behind the last live object, which only the marks of a full collection can
     /// tell. The lowest pages are filled first, so a burst of garbage is mostly behind it.
     pub(super) fn trim_pages(&mut self, at_once: bool) {
@@ -243,7 +264,8 @@ impl Heap {
         if bytes < MIN_TRIM_BYTES || (!at_once && needed * 2 > bytes) {
             return;
         }
-        let last = self.marks.last().unwrap_or(0) >> PAGE_SHIFT;
+        let last = (self.marks.last().unwrap_or(0) >> PAGE_SHIFT)
+            .max(self.pages.used.iter().copied().max().unwrap_or(0));
         let len_for = |last: u32| (last as usize + 1) * PAGE_GRANULES as usize;
         if len_for(last) * 2 > self.cells.capacity() {
             return;
@@ -264,6 +286,7 @@ impl Heap {
         }
     }
 
+    #[inline(always)]
     fn clear_swept_cell(&mut self, granule: u32, class: SlabClass, free_word3: u64, head: u32) {
         let start = granule as usize;
         if cfg!(feature = "gc_zeal") {

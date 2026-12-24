@@ -22,6 +22,7 @@ pub mod promise;
 pub(crate) mod room;
 mod trace;
 mod trim;
+mod unswept;
 #[cfg(test)]
 mod tests;
 
@@ -377,6 +378,7 @@ pub struct Heap {
     gc_threshold: usize,
     pace: pace::Pace,
     pub(crate) literal_sites: Option<Box<literal_sites::LiteralSites>>,
+    pub(crate) unswept: Option<Box<unswept::Unswept>>,
 }
 
 impl Default for Heap {
@@ -440,6 +442,7 @@ impl Heap {
             gc_threshold: MIN_GC_THRESHOLD,
             pace: pace::Pace::default(),
             literal_sites: None,
+            unswept: None,
         }
     }
 
@@ -497,6 +500,9 @@ impl Heap {
 
     #[inline(always)]
     pub(crate) fn effective_gc_threshold(&self, live: usize) -> usize {
+        if self.unswept.is_some() {
+            return self.gc_threshold;
+        }
         let buffers = self.buffer_bytes();
         let buf_room = self.pace.buffer_at().saturating_sub(buffers);
         if self.pace.full_at() == 0 {
@@ -844,7 +850,7 @@ impl Heap {
         if self.class_of_granule(id.raw()).is_none() {
             return false;
         }
-        self.kind_of(id) != ObjectKind::Free
+        self.kind_of(id) != ObjectKind::Free && !self.is_condemned(id)
     }
 
     /// Allocates an object cell of `class` with `header`.

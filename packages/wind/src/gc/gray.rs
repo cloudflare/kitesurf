@@ -46,7 +46,8 @@ impl Heap {
         roots.extend(
             self.weak_refs
                 .iter_live()
-                .filter_map(|(_, data)| data.target),
+                .filter_map(|(_, data)| data.target)
+                .filter(|target| target.as_object().is_none_or(|id| self.is_live(id))),
         );
         let ephemerons = !self.weak_maps.is_empty();
         let mut strong_maps = Vec::new();

@@ -495,7 +495,9 @@ fn visit_heap_cells(vm: &Vm, mut visit: impl FnMut(ObjectId)) {
             if granule >= cells_len {
                 break;
             }
-            if let Some(id) = ObjectId::from_raw(granule) {
+            if let Some(id) = ObjectId::from_raw(granule)
+                && vm.heap.is_live(id)
+            {
                 visit(id);
             }
         }
