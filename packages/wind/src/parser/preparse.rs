@@ -1591,6 +1591,7 @@ impl Parser<'_> {
                     return Ok(None);
                 }
                 self.bump()?;
+                self.mentions_super = true;
                 let a = self.atoms.intern("this");
                 self.note_lazy_ref(a);
                 let ok = if self.at_punct(Punct::LParen) {

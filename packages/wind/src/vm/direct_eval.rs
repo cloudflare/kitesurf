@@ -559,7 +559,7 @@ fn prepare_direct_eval(
     let lazy = vm.lazy_enabled
         && !vm.installing_builtins
         && !decode_surrogates
-        && source.len() >= MIN_LAZY_EVAL_SOURCE;
+        && source.as_str().len() >= MIN_LAZY_EVAL_SOURCE;
     let preparse_min_bytes = if !lazy {
         0
     } else if vm.lazy_policy.force {
@@ -587,26 +587,30 @@ fn prepare_direct_eval(
         declare_eval_functions(vm, host, &program)?;
     }
     let first = vm.chunks.mark();
-    let (script, source) = if lazy {
-        let text: std::sync::Arc<str> = match source {
-            EvalSource::Shared(arc) => arc,
-            EvalSource::Owned(text) => std::sync::Arc::from(text),
-        };
-        let script = vm.lazy_store.add_script(std::sync::Arc::clone(&text));
-        (Some(script), EvalSource::Shared(text))
-    } else {
-        (None, source)
+    let (script, arc) = match source {
+        EvalSource::Shared(arc) => {
+            let script = lazy.then(|| vm.lazy_store.add_script(Arc::clone(arc)));
+            (script, Some(Arc::clone(arc)))
+        }
+        EvalSource::Owned(text) => {
+            let arc = lazy.then(|| Arc::<str>::from(text.as_str()));
+            let script = arc
+                .as_ref()
+                .map(|arc| vm.lazy_store.add_script(Arc::clone(arc)));
+            (script, arc)
+        }
     };
     let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init, script)?;
     drop(program);
     if !decode_surrogates {
-        match source {
-            EvalSource::Shared(arc) => {
-                vm.chunks.set_source_text(first, arc);
+        match (source, arc) {
+            (EvalSource::Shared(arc), _) => vm.chunks.set_source_text(first, arc),
+            (EvalSource::Owned(_), Some(arc)) => {
+                vm.chunks.add_source(first, &arc);
                 let bytes = vm.chunks.page_bytes();
                 vm.heap.external.set_code_bytes(bytes);
             }
-            EvalSource::Owned(text) => vm.attach_source(first, text),
+            (EvalSource::Owned(text), None) => vm.attach_source(first, text),
         }
     }
     let closure = make_eval_closure(vm, chunk, frame_index, source_reg)?;
