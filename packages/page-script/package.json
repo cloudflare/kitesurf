@@ -13,6 +13,7 @@
     },
     "./event-source": "./src/event-source.ts",
     "./fetch-shim": "./src/fetch-shim.ts",
+    "./http-shared": "./src/http-shared.ts",
     "./file-api-compat": "./src/file-api-compat.ts",
     "./message-channel": "./src/message-channel.ts",
     "./performance-timeline": "./src/performance-timeline.ts",
