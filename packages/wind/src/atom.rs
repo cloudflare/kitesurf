@@ -112,7 +112,7 @@ impl Atom {
     pub(crate) const OWN_KEYS: Self = Self(38);
     pub(crate) const MESSAGE: Self = Self(39);
     pub(crate) const STACK: Self = Self(40);
-    /// Slot 41 is "stackTraceLimit", which the stack code interns by text.
+    pub(crate) const STACK_TRACE_LIMIT: Self = Self(41);
     pub(crate) const CAUSE: Self = Self(42);
     pub(crate) const ADD: Self = Self(43);
 
@@ -638,7 +638,7 @@ mod tests {
             (Atom::OWN_KEYS, "ownKeys"),
             (Atom::MESSAGE, "message"),
             (Atom::STACK, "stack"),
-            (Atom(41), "stackTraceLimit"),
+            (Atom::STACK_TRACE_LIMIT, "stackTraceLimit"),
             (Atom::CAUSE, "cause"),
             (Atom::ADD, "add"),
         ];
