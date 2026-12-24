@@ -4,7 +4,12 @@
 
 //! What a restyle can change on screen, from comparing the old and new computed values.
 
-use style::properties::{ComputedValues, NonCustomPropertyId, PropertyDeclarationId};
+use std::cell::RefCell;
+use std::fmt;
+
+use style::properties::{ComputedValues, LonghandId, NonCustomPropertyId, PropertyId};
+use style::values::resolved;
+use style_traits::CssStringWriter;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum StyleChange {
@@ -203,15 +208,60 @@ pub(crate) fn compare_styles(
 /// Whether a longhand whose stored values differ also differs as CSS text. `font-size: medium`
 /// and `16px` do not: the stored value also keeps the keyword.
 #[cold]
-fn serializes_differently(old: &ComputedValues, new: &ComputedValues, field: &str) -> bool {
+fn serializes_differently(old: &ComputedValues, new: &ComputedValues, field: &'static str) -> bool {
     let Some(id) = longhand_of_field(field) else {
         return true;
     };
-    let id = PropertyDeclarationId::Longhand(id);
-    old.computed_value_to_string(id) != new.computed_value_to_string(id)
+    CSS_BUFFERS.with(|cell| {
+        let mut buffers = cell.borrow_mut();
+        let (old_css, new_css) = &mut *buffers;
+        old_css.clear();
+        new_css.clear();
+        if write_computed_value(old, id, old_css).is_err()
+            || write_computed_value(new, id, new_css).is_err()
+        {
+            return true;
+        }
+        old_css.as_str() != new_css.as_str()
+    })
 }
 
-fn longhand_of_field(field: &str) -> Option<style::properties::LonghandId> {
+thread_local! {
+    /// Reused old and new serializations, so comparing styles does not allocate per longhand.
+    static CSS_BUFFERS: RefCell<(String, String)> = RefCell::new((String::new(), String::new()));
+}
+
+fn write_computed_value(
+    style: &ComputedValues,
+    id: LonghandId,
+    dest: &mut CssStringWriter,
+) -> fmt::Result {
+    let mut context = resolved::Context {
+        style,
+        for_property: PropertyId::NonCustom(id.into()),
+        current_longhand: Some(id),
+    };
+    style.computed_or_resolved_value(id, Some(&mut context), dest)
+}
+
+thread_local! {
+    /// Maps the static field literals to their longhand ids; bounded by the classified fields.
+    static LONGHAND_IDS: RefCell<Vec<(&'static str, Option<LonghandId>)>> = RefCell::new(Vec::new());
+}
+
+fn longhand_of_field(field: &'static str) -> Option<LonghandId> {
+    LONGHAND_IDS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, id)) = cache.iter().find(|(name, _)| std::ptr::eq(*name, field)) {
+            return *id;
+        }
+        let id = find_longhand_of_field(field);
+        cache.push((field, id));
+        id
+    })
+}
+
+fn find_longhand_of_field(field: &str) -> Option<LonghandId> {
     NonCustomPropertyId::iter()
         .filter_map(|id| id.as_longhand())
         .find(|id| {
@@ -246,7 +296,7 @@ mod tests {
 
     #[test]
     fn every_field_names_a_longhand() {
-        for field in FIELDS {
+        for &field in FIELDS {
             assert!(longhand_of_field(field).is_some(), "{field}");
         }
     }
