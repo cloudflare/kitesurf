@@ -180,29 +180,29 @@ impl Indices {
 /// Boxed because embedders move the `Vm` in and out of its owner around host callbacks,
 /// and the table would otherwise be copied each time. Tables are allocated on first insert.
 pub(crate) struct ProtoCache {
-    entries: Option<Box<[Entry<Value>; ENTRIES]>>,
-    accessors: Option<Box<[Entry<Accessor>; ACCESSORS]>>,
-    additions: Option<Box<[Addition; ENTRIES]>>,
-    places: Option<Box<[Place; ENTRIES]>>,
+    entries: Option<Box<[Entry<Value>]>>,
+    accessors: Option<Box<[Entry<Accessor>]>>,
+    additions: Option<Box<[Addition]>>,
+    places: Option<Box<[Place]>>,
     indices: [Indices; INDEX_CHAINS],
-    getters: Option<Box<[GetterEntry; GETTERS]>>,
-    typed_lengths: Option<Box<[TypedLengthEntry; TYPED_LENGTHS]>>,
+    getters: Option<Box<[GetterEntry]>>,
+    typed_lengths: Option<Box<[TypedLengthEntry]>>,
     getter_misses: u64,
 }
 
-fn table<T: Copy, const N: usize>(slot: &mut Option<Box<[T; N]>>, empty: T) -> &mut [T; N] {
-    slot.get_or_insert_with(|| Box::new([empty; N]))
+fn table<T: Copy, const N: usize>(slot: &mut Option<Box<[T]>>, empty: T) -> &mut [T] {
+    slot.get_or_insert_with(|| vec![empty; N].into_boxed_slice())
 }
 
 /// Clears a table that was allocated already and leaves a missing one missing.
-fn clear_table<T: Copy, const N: usize>(slot: &mut Option<Box<[T; N]>>, empty: T) {
+fn clear_table<T: Copy>(slot: &mut Option<Box<[T]>>, empty: T) {
     if let Some(entries) = slot.as_deref_mut() {
         entries.fill(empty);
     }
 }
 
 impl ProtoCache {
-    pub(crate) fn new() -> Self {
+    fn empty() -> Self {
         Self {
             entries: None,
             accessors: None,
@@ -212,6 +212,14 @@ impl ProtoCache {
             getters: None,
             typed_lengths: None,
             getter_misses: 0,
+        }
+    }
+
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Some(vec![Entry::<Value>::EMPTY; ENTRIES].into_boxed_slice()),
+            places: Some(vec![Place::EMPTY; ENTRIES].into_boxed_slice()),
+            ..Self::empty()
         }
     }
 
@@ -235,7 +243,7 @@ impl ProtoCache {
 impl Clone for ProtoCache {
     /// Every table is a pure cache invalidated by epochs, so a clone starts empty.
     fn clone(&self) -> Self {
-        Self::new()
+        Self::empty()
     }
 }
 
@@ -468,7 +476,7 @@ pub(crate) fn place(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot>
         }
     }
     let slot = vm.heap.shapes.lookup(shape, atom);
-    let places = table(&mut vm.proto_cache.places, Place::EMPTY);
+    let places = table::<Place, ENTRIES>(&mut vm.proto_cache.places, Place::EMPTY);
     places[index ^ 1] = places[index];
     places[index] = Place { subject, slot };
     slot
@@ -517,7 +525,7 @@ fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> boo
     }
     watch(vm, start, owner);
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    let additions = table(&mut vm.proto_cache.additions, Addition::EMPTY);
+    let additions = table::<Addition, ENTRIES>(&mut vm.proto_cache.additions, Addition::EMPTY);
     additions[index] = Addition {
         subject: subject(start.raw(), atom),
         epoch,
@@ -537,13 +545,13 @@ fn epoch(vm: &Vm, start: ObjectId, above: bool) -> u32 {
 #[inline(always)]
 fn probe_entry<T: Copy, const N: usize>(
     vm: &Vm,
-    entries: &Option<Box<[Entry<T>; N]>>,
+    entries: &Option<Box<[Entry<T>]>>,
     start: ObjectId,
     atom: Atom,
 ) -> Option<Entry<T>> {
     let entries = entries.as_deref()?;
     let subject = subject(start.raw(), atom);
-    let index = index_of(start.raw(), atom) % N;
+    let index = index_of(start.raw(), atom) & (N - 1);
     for way in [index, index ^ 1] {
         let Entry { key, value } = &entries[way];
         if key.subject == subject && key.epoch == epoch(vm, start, key.above) {
@@ -559,11 +567,11 @@ fn probe_entry<T: Copy, const N: usize>(
 #[inline(always)]
 fn probe<T: Copy, const N: usize>(
     vm: &Vm,
-    entries: &Option<Box<[Entry<T>; N]>>,
+    entries: &Option<Box<[Entry<T>]>>,
     start: ObjectId,
     atom: Atom,
 ) -> Option<T> {
-    probe_entry(vm, entries, start, atom).map(|entry| entry.value)
+    probe_entry::<T, N>(vm, entries, start, atom).map(|entry| entry.value)
 }
 
 pub(crate) fn note_getter_miss(vm: &mut Vm) {
@@ -647,7 +655,7 @@ pub(crate) fn record_accessor(
         (id, vm.heap.shapes.proto_epoch_for(id), ACCESSOR_OWN)
     } else {
         let start = header.proto?;
-        let found = probe_entry(vm, &vm.proto_cache.accessors, start, atom)?;
+        let found = probe_entry::<Accessor, ACCESSORS>(vm, &vm.proto_cache.accessors, start, atom)?;
         let half = if is_setter {
             found.value.setter
         } else {
@@ -664,7 +672,7 @@ pub(crate) fn record_accessor(
     };
     let pair_base = index_of(holder.raw(), atom) % GETTERS;
     let slot = if is_setter { pair_base ^ 1 } else { pair_base };
-    let getters = table(&mut vm.proto_cache.getters, GetterEntry::EMPTY);
+    let getters = table::<GetterEntry, GETTERS>(&mut vm.proto_cache.getters, GetterEntry::EMPTY);
     getters[slot] = GetterEntry {
         subject: subject(holder.raw(), atom),
         epoch,
@@ -676,12 +684,12 @@ pub(crate) fn record_accessor(
 }
 
 fn insert<T: Copy, const N: usize>(
-    entries: &mut [Entry<T>; N],
+    entries: &mut [Entry<T>],
     start: ObjectId,
     atom: Atom,
     entry: Entry<T>,
 ) {
-    let index = index_of(start.raw(), atom) % N;
+    let index = index_of(start.raw(), atom) & (N - 1);
     if entries[index].key.subject != subject(start.raw(), atom) {
         entries[index ^ 1] = entries[index];
     }
@@ -697,7 +705,7 @@ pub(crate) fn inherited(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
 
 #[inline(always)]
 fn probe_or_search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
-    match probe(vm, &vm.proto_cache.entries, start, atom) {
+    match probe::<Value, ENTRIES>(vm, &vm.proto_cache.entries, start, atom) {
         Some(value) => value,
         None => search_value(vm, start, atom),
     }
@@ -713,10 +721,10 @@ fn search_value(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
 
 #[inline(never)]
 fn search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Found> {
-    if let Some(value) = probe(vm, &vm.proto_cache.entries, start, atom) {
+    if let Some(value) = probe::<Value, ENTRIES>(vm, &vm.proto_cache.entries, start, atom) {
         return Some(Found::Data(value));
     }
-    if let Some(accessor) = probe(vm, &vm.proto_cache.accessors, start, atom) {
+    if let Some(accessor) = probe::<Accessor, ACCESSORS>(vm, &vm.proto_cache.accessors, start, atom) {
         return Some(Found::Accessor(accessor));
     }
     let (owner, found) = resolve(vm, start, atom)?;
@@ -730,12 +738,13 @@ fn search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Found> {
     let cache = &mut vm.proto_cache;
     match found {
         Found::Data(value) => {
-            let entries = table(&mut cache.entries, Entry::<Value>::EMPTY);
-            insert(entries, start, atom, Entry { key, value });
+            let entries = table::<Entry<Value>, ENTRIES>(&mut cache.entries, Entry::<Value>::EMPTY);
+            insert::<Value, ENTRIES>(entries, start, atom, Entry { key, value });
         }
         Found::Accessor(value) => {
-            let accessors = table(&mut cache.accessors, Entry::<Accessor>::EMPTY);
-            insert(accessors, start, atom, Entry { key, value });
+            let accessors =
+                table::<Entry<Accessor>, ACCESSORS>(&mut cache.accessors, Entry::<Accessor>::EMPTY);
+            insert::<Accessor, ACCESSORS>(accessors, start, atom, Entry { key, value });
         }
     }
     Some(found)
@@ -773,7 +782,10 @@ pub(crate) fn remember_typed_length(vm: &mut Vm, proto: ObjectId, owner: ObjectI
         epoch: vm.heap.shapes.global_proto_epoch() as u32,
     };
     let index = index_of(proto.raw(), Atom::LENGTH) % TYPED_LENGTHS;
-    let entries = table(&mut vm.proto_cache.typed_lengths, TypedLengthEntry::EMPTY);
+    let entries = table::<TypedLengthEntry, TYPED_LENGTHS>(
+        &mut vm.proto_cache.typed_lengths,
+        TypedLengthEntry::EMPTY,
+    );
     for slot in [index, index ^ 1] {
         if entries[slot].proto == proto.raw() || entries[slot].proto == 0 {
             entries[slot] = entry;
@@ -956,7 +968,7 @@ pub(crate) fn accessor(vm: &mut Vm, id: ObjectId, atom: Atom, any_shape: bool) -
         }
     }
     let start = header.proto?;
-    let known = probe(vm, &vm.proto_cache.accessors, start, atom);
+    let known = probe::<Accessor, ACCESSORS>(vm, &vm.proto_cache.accessors, start, atom);
     // A site that takes any shape also reads names that no object has. Its failed lookup has
     // just stored any accessor there is, so another search would only repeat that.
     if known.is_some() || any_shape {

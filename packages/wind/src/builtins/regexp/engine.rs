@@ -409,6 +409,7 @@ fn has_possible_named_group(units: &[u16]) -> bool {
         .any(|w| w == [u16::from(b'('), u16::from(b'?'), u16::from(b'<')])
 }
 
+#[optimize(size)]
 fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
     if !has_possible_named_group(units) {
         return Ok(CompiledPattern {
@@ -452,6 +453,7 @@ fn push_name_escape(out: &mut Vec<u16>, unit: u16) {
     }
 }
 
+#[optimize(size)]
 fn rewrite_name(units: &[u16], start: usize, out: &mut Vec<u16>) -> (usize, bool) {
     let mut index = start;
     let mut changed = false;
@@ -485,6 +487,7 @@ fn rewrite_name(units: &[u16], start: usize, out: &mut Vec<u16>) -> (usize, bool
     (index, changed)
 }
 
+#[optimize(size)]
 fn rewrite_named_group_astral(
     units: &[u16],
     flags: RegExpFlags,
@@ -549,6 +552,7 @@ fn rewrite_named_group_astral(
     changed.then_some(out)
 }
 
+#[optimize(size)]
 fn has_duplicate_backref(scan: &PatternScan) -> bool {
     let mut names: HashMap<&str, usize> = HashMap::new();
     for (name, _) in &scan.named {

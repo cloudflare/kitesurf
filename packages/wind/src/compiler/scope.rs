@@ -306,6 +306,7 @@ struct DirectDecl {
 }
 
 /// Walks the direct lexical declarations of a statement list.
+#[optimize(size)]
 fn scan_direct_decls(
     arena: &AstArena,
     stmts: &[StmtId],
@@ -411,6 +412,7 @@ impl AstVisitor for AnnexBWalker<'_> {
     fn visit_function(&mut self, _: &AstArena, _: FnId) {}
     fn visit_class(&mut self, _: &AstArena, _: ClassId) {}
 
+    #[optimize(size)]
     fn visit_stmt(&mut self, arena: &AstArena, stmt_id: StmtId) {
         if stmt_id.is_none() {
             return;
@@ -638,6 +640,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         ctx.capture_events = events;
     }
 
+    #[optimize(size)]
     pub(crate) fn ensure_upvalue(
         &mut self,
         func_idx: usize,
@@ -709,6 +712,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
     }
 
     /// Resolves an identifier against current and enclosing lexical scopes only.
+    #[optimize(size)]
     pub(crate) fn resolve_static(&mut self, atom: Atom) -> Result<Resolved, JsError> {
         let cur = self.cur;
         if let Some((binding, _)) = self.lookup_binding(cur, atom) {

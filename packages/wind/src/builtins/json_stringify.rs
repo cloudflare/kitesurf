@@ -128,6 +128,7 @@ pub fn json_stringify_value(
 }
 
 impl Serializer<'_> {
+    #[optimize(size)]
     pub(super) fn newline_indent(&mut self, depth: usize) {
         if self.gap.is_empty() {
             return;
@@ -138,6 +139,7 @@ impl Serializer<'_> {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn write_member_separator(&mut self, first: bool, depth: usize) {
         if !first {
             self.out.push_byte(b',');
@@ -145,6 +147,7 @@ impl Serializer<'_> {
         self.newline_indent(depth + 1);
     }
 
+    #[optimize(size)]
     pub(super) fn write_colon(&mut self) {
         self.out.push_byte(b':');
         if !self.gap.is_empty() {
@@ -213,6 +216,7 @@ impl Serializer<'_> {
         }
     }
 
+    #[optimize(size)]
     fn bigint_error<T>(&self) -> Result<T, FastError> {
         if self.mode.is_direct() {
             return Err(FastError::Fallback);
@@ -394,6 +398,7 @@ impl Serializer<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn write_sparse_array(
         &mut self,
         kind: &ElementsKind,
@@ -432,6 +437,7 @@ fn write_string(out: &mut TextBuilder, id: StringId, heap: &Heap) {
     }
 }
 
+#[optimize(size)]
 fn push_utf8(out: &mut TextBuilder, text: &str) {
     if text.is_ascii() {
         out.push_latin1(text.as_bytes());
@@ -467,6 +473,7 @@ fn write_latin1_json(out: &mut TextBuilder, bytes: &[u8]) {
     out.push_byte(b'"');
 }
 
+#[optimize(size)]
 pub(super) fn write_utf16_json(out: &mut TextBuilder, units: &[u16]) {
     out.push_byte(b'"');
     let mut index = 0;
@@ -511,6 +518,7 @@ pub(super) fn control_escape(byte: u8) -> Option<&'static [u8]> {
     }
 }
 
+#[optimize(size)]
 fn push_control_escape(out: &mut TextBuilder, byte: u8) {
     if let Some(escape) = control_escape(byte) {
         out.push_latin1(escape);
@@ -536,6 +544,7 @@ fn push_ascii_escape(out: &mut TextBuilder, byte: u8) {
     }
 }
 
+#[optimize(size)]
 fn push_unicode_escape(out: &mut TextBuilder, unit: u16) {
     let escape = [
         b'\\',
@@ -562,6 +571,7 @@ pub(super) fn write_json_key(out: &mut TextBuilder, key: &str) {
     }
 }
 
+#[optimize(size)]
 pub(super) fn is_latin1_key(key: &str) -> bool {
     key.chars().all(|character| (character as u32) <= 0xFF)
 }

@@ -12,7 +12,7 @@ use hashbrown::hash_table::Entry;
 use rustc_hash::FxBuildHasher;
 
 use super::PropertyFlags;
-use crate::atom::Atom;
+use crate::atom::{Atom, table_hasher};
 use crate::value::Value;
 
 /// One insertion-ordered dictionary property entry.
@@ -211,8 +211,11 @@ impl DictObject {
         let is_indexed = self.is_indexed();
         if is_indexed {
             let entries = &self.entries;
-            self.index
-                .insert_unique(hash_atom(atom), end, |&position| hash_at(entries, position));
+            self.index.insert_unique(
+                hash_atom(atom),
+                end,
+                table_hasher(&|&position| hash_at(entries, position)),
+            );
         }
         self.entries.push(DictEntry {
             atom,
@@ -237,7 +240,7 @@ impl DictObject {
         let slot = self.index.entry(
             hash_atom(atom),
             |&position| is_at(entries, position, atom),
-            |&position| hash_at(entries, position),
+            table_hasher(&|&position| hash_at(entries, position)),
         );
         match slot {
             Entry::Occupied(found) => *found.get() as usize,
@@ -303,7 +306,8 @@ impl DictObject {
 
     fn rebuild_index(&mut self) {
         let entries = &self.entries;
-        let hash = |&position: &u32| hash_at(entries, position);
+        let entry_hash = |&position: &u32| hash_at(entries, position);
+        let hash = table_hasher(&entry_hash);
         self.index.clear();
         self.index.reserve(entries.len(), hash);
         for (position, entry) in (0u32..).zip(entries) {

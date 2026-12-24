@@ -46,6 +46,7 @@ impl FuncCtx {
 
     /// Emits a test of two words that jumps to `label` when its result is `when`. Instructions
     /// that only know one test have `StrictEq` in the second word.
+    #[optimize(size)]
     pub(crate) fn emit_test(
         &mut self,
         header: u32,
@@ -64,6 +65,7 @@ impl FuncCtx {
 
     /// Jumps to `label` when `reg === constant` is `when`, for a constant from `strict_key`.
     /// Returns false without emitting anything if no single instruction can do that.
+    #[optimize(size)]
     pub(crate) fn emit_constant_jump(
         &mut self,
         reg: u8,
@@ -95,6 +97,7 @@ impl FuncCtx {
 
     /// Loads `prim` into a register. Declarations do that for one register after the other, and
     /// a single instruction then does it for all of them.
+    #[optimize(size)]
     pub(crate) fn emit_prim_run(&mut self, prim: PrimKind, reg: u8, span: Span) {
         let end = self.code.len();
         let last = self
@@ -120,6 +123,7 @@ impl FuncCtx {
     }
 }
 
+#[optimize(size)]
 fn prim_kind(value: Value) -> Option<PrimKind> {
     if value.is_undefined() {
         return Some(PrimKind::Undefined);

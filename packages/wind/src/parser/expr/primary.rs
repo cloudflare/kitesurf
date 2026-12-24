@@ -126,6 +126,7 @@ impl Parser<'_> {
         Ok(self.arena.push_expr(ExprKind::PrivateName(atom), span))
     }
 
+    #[optimize(size)]
     pub(crate) fn reject_legacy_octal(
         &self,
         legacy_octal: bool,
@@ -155,6 +156,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     fn parse_bigint_literal(&mut self) -> Result<ExprId, JsError> {
         let span = self.bump()?;
         let text = self.slice(span);
@@ -186,6 +188,7 @@ impl Parser<'_> {
         Ok((id, token.span))
     }
 
+    #[optimize(size)]
     fn parse_regexp_literal(&mut self) -> Result<ExprId, JsError> {
         let start = self.cur.span.start;
         self.lexer.restore(LexerState { pos: start });
@@ -211,6 +214,7 @@ impl Parser<'_> {
             .push_expr(ExprKind::RegExp { pattern, flags }, consumed.span))
     }
 
+    #[optimize(size)]
     fn parse_parenthesized(&mut self) -> Result<ExprId, JsError> {
         let start = self.expect_punct(Punct::LParen)?.start;
         if self.at_punct(Punct::RParen) {
@@ -228,6 +232,7 @@ impl Parser<'_> {
         self.with_in_allowed(|p| p.parse_array_elements(start))
     }
 
+    #[optimize(size)]
     fn parse_array_elements(&mut self, start: u32) -> Result<ExprId, JsError> {
         let mut elems: SmallVec<[ArrayElem; 8]> = SmallVec::new();
         while !self.at_punct(Punct::RBracket) {
@@ -249,6 +254,7 @@ impl Parser<'_> {
             .push_expr(ExprKind::Array { elems: range }, Span::new(start, end)))
     }
 
+    #[optimize(size)]
     fn parse_array_element(&mut self) -> Result<ExprId, JsError> {
         if !self.at_punct(Punct::Ellipsis) {
             return self.parse_assignment_expression();
@@ -261,6 +267,7 @@ impl Parser<'_> {
             .push_expr(ExprKind::Spread { arg }, Span::new(ellipsis.start, end)))
     }
 
+    #[optimize(size)]
     fn decode_quasi(&mut self, span: Span, tagged: bool) -> Result<TemplateQuasi, JsError> {
         decode_template_quasi(
             &mut self.arena,
@@ -271,6 +278,7 @@ impl Parser<'_> {
         )
     }
 
+    #[optimize(size)]
     pub(crate) fn parse_template_literal(
         &mut self,
         tagged: bool,
@@ -319,6 +327,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     fn callee_roots_in_import_call(&self, mut id: ExprId) -> bool {
         loop {
             match &self.arena.expr(id).kind {
@@ -329,6 +338,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     fn parse_import_expression(&mut self) -> Result<ExprId, JsError> {
         let import_span = self.bump()?;
         if self.at_punct(Punct::Dot) {
@@ -352,6 +362,7 @@ impl Parser<'_> {
         self.parse_import_call(import_span)
     }
 
+    #[optimize(size)]
     fn parse_import_meta(&mut self, import_span: Span) -> Result<ExprId, JsError> {
         let meta_span = self.bump()?;
         let span = Span::new(import_span.start, meta_span.end);
@@ -364,6 +375,7 @@ impl Parser<'_> {
         Ok(self.push_meta("import", "meta", span))
     }
 
+    #[optimize(size)]
     fn parse_import_call(&mut self, import_span: Span) -> Result<ExprId, JsError> {
         if !self.at_punct(Punct::LParen) {
             return Err(JsError::syntax(
@@ -395,6 +407,7 @@ impl Parser<'_> {
         ))
     }
 
+    #[optimize(size)]
     fn parse_import_arg(&mut self, args: &mut SmallVec<[ExprId; 2]>) -> Result<(), JsError> {
         if self.at_punct(Punct::Ellipsis) {
             return Err(JsError::syntax(

@@ -15,6 +15,7 @@ use super::for_await::IterKind;
 use super::{Ctx, R, is_iteration_stmt};
 
 impl<'a> Compiler<'a> {
+    #[optimize(size)]
     pub(super) fn compile_labeled(
         &mut self,
         label: Atom,
@@ -65,6 +66,7 @@ impl<'a> Compiler<'a> {
             .map_err(|err| err.with_span(span))
     }
 
+    #[optimize(size)]
     pub(super) fn compile_loop_stmt(
         &mut self,
         stmt: StmtId,

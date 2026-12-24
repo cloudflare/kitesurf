@@ -13,6 +13,7 @@ use crate::atom::Atom;
 use crate::parser::PError as JsError;
 use crate::error::Span;
 
+#[optimize(size)]
 fn skip_simple_string(bytes: &[u8], mut pos: usize, quote: u8) -> Option<usize> {
     while let Some(&b) = bytes.get(pos) {
         if b == quote {
@@ -26,6 +27,7 @@ fn skip_simple_string(bytes: &[u8], mut pos: usize, quote: u8) -> Option<usize> 
     None
 }
 
+#[optimize(size)]
 fn after_paren_arrow_possible(bytes: &[u8], mut pos: usize) -> bool {
     while let Some(&w) = bytes.get(pos) {
         match w {
@@ -63,6 +65,7 @@ static PAREN_SCAN: [u8; 256] = paren_scan_lut();
 
 // A clean scan to the matching `)` with no `=>` inside proves nested opens are not arrows,
 // so record the range and answer later opens inside it in O(1).
+#[optimize(size)]
 fn paren_arrow_possible(bytes: &[u8], open: u32, no_arrow: &mut (u32, u32)) -> bool {
     if no_arrow.0 <= open && open < no_arrow.1 {
         return false;
@@ -105,6 +108,7 @@ fn paren_arrow_possible(bytes: &[u8], open: u32, no_arrow: &mut (u32, u32)) -> b
     false
 }
 
+#[optimize(size)]
 pub(crate) fn after_ident_arrow_possible(bytes: &[u8], mut pos: usize) -> Option<bool> {
     loop {
         let Some(&b) = bytes.get(pos) else {
@@ -169,6 +173,7 @@ impl Parser<'_> {
         Ok(Some(self.finish_arrow(start, false, params, saved)?))
     }
 
+    #[optimize(size)]
     fn try_async_arrow(&mut self) -> Result<Option<ExprId>, JsError> {
         let next = self.peek()?;
         if next.line_terminator_before {
@@ -206,6 +211,7 @@ impl Parser<'_> {
         (high << 32) | u64::from(self.cur.span.start)
     }
 
+    #[optimize(size)]
     fn try_async_ident_arrow(&mut self) -> Result<Option<ExprId>, JsError> {
         let cp = self.checkpoint();
         let start = self.cur.span.start;
@@ -225,6 +231,7 @@ impl Parser<'_> {
 
     /// Speculatively reads `(` as the parameter list of an arrow, skipping `async` first
     /// when the arrow is async.
+    #[optimize(size)]
     fn try_paren_arrow(&mut self, is_async: bool) -> Result<Option<ExprId>, JsError> {
         let bytes = self.lexer.bytes;
         if !is_async && !paren_arrow_possible(bytes, self.cur.span.start, &mut self.no_arrow_range)
@@ -266,6 +273,7 @@ impl Parser<'_> {
         self.at_punct(Punct::Arrow) && !self.cur.line_terminator_before
     }
 
+    #[optimize(size)]
     fn finish_arrow(
         &mut self,
         start: u32,
@@ -302,6 +310,7 @@ impl Parser<'_> {
         Ok(self.arena.push_expr(ExprKind::Arrow(func), span))
     }
 
+    #[optimize(size)]
     fn parse_arrow_body(&mut self) -> Result<(Range, ExprId, u32, bool), JsError> {
         if self.at_punct(Punct::LBrace) {
             let saved_allow_in = self.allow_in;

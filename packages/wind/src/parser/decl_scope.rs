@@ -234,6 +234,7 @@ impl VarScopeTracker {
 
 /// Collects the bound names of a pattern. With `span`, every name reports that span instead
 /// of its own.
+#[optimize(size)]
 pub(crate) fn collect_pat_names(
     arena: &AstArena,
     pat: PatId,
@@ -267,6 +268,7 @@ pub(crate) fn collect_pat_names(
     }
 }
 
+#[optimize(size)]
 fn collect_declarator_names(arena: &AstArena, decls: Range, out: &mut SmallVec<[Atom; 8]>) {
     let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
     for decl in arena.declarators(decls) {
@@ -280,6 +282,7 @@ fn collect_declarator_names(arena: &AstArena, decls: Range, out: &mut SmallVec<[
     }
 }
 
+#[optimize(size)]
 fn collect_direct_lexical(arena: &AstArena, stmts: &[StmtId], out: &mut SmallVec<[LexName; 8]>) {
     let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
     for &stmt in stmts {
@@ -313,6 +316,7 @@ fn collect_direct_lexical(arena: &AstArena, stmts: &[StmtId], out: &mut SmallVec
 
 /// Checks one declaration list for repeated or conflicting names.
 #[allow(clippy::too_many_arguments)]
+#[optimize(size)]
 pub(crate) fn check_scope_list(
     arena: &AstArena,
     atoms: &AtomTable,
@@ -371,6 +375,7 @@ pub(crate) fn check_scope_list(
 }
 
 /// Rejects a lexical `for` head whose names a `var` in the loop body repeats.
+#[optimize(size)]
 pub(crate) fn check_head_conflicts(
     arena: &AstArena,
     atoms: &AtomTable,
@@ -392,6 +397,7 @@ pub(crate) fn check_head_conflicts(
     Ok(())
 }
 
+#[optimize(size)]
 pub(crate) fn catch_names(
     arena: &AstArena,
     atoms: &AtomTable,
@@ -407,6 +413,7 @@ pub(crate) fn catch_names(
     Ok(names)
 }
 
+#[optimize(size)]
 pub(crate) fn check_catch_body(
     arena: &AstArena,
     atoms: &AtomTable,
@@ -439,6 +446,7 @@ pub(crate) fn check_catch_body(
     Ok(())
 }
 
+#[optimize(size)]
 pub(crate) fn collect_import_names(
     arena: &AstArena,
     specifiers: Range,
@@ -468,6 +476,7 @@ fn combine_program_errors(scope: Result<(), PError>, expr: Option<PError>) -> Re
 
 impl Parser<'_> {
     /// Records the earliest scope error of a construct that cannot return one, as an arrow body.
+    #[optimize(size)]
     pub(crate) fn record_scope_error(&mut self, error: PError) {
         let start = |error: &PError| error.0.span.map_or(u32::MAX, |span| span.start);
         let earlier = self
@@ -479,11 +488,13 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     pub(crate) fn take_pending_scope_error(&mut self) -> Option<PError> {
         self.pending_scope_error.take()
     }
 
     /// The earliest expression early error the parser recorded, ignoring resolved private uses.
+    #[optimize(size)]
     pub(crate) fn take_pending_expr_error(&self, eval_privates: &[Atom]) -> Option<PError> {
         let mut best: Option<(u32, PError)> = None;
         for &(atom, span) in &self.private_uses {
@@ -510,6 +521,7 @@ impl Parser<'_> {
     }
 
     /// Checks and closes a finished script or function body scope, keeping the earliest error.
+    #[optimize(size)]
     pub(crate) fn check_top_level_scope(
         &mut self,
         stmts: &[StmtId],
@@ -532,6 +544,7 @@ impl Parser<'_> {
     }
 
     /// Checks and closes a finished module body scope, keeping the earliest error.
+    #[optimize(size)]
     pub(crate) fn check_module_scope(
         &mut self,
         items: &[ModuleItemId],

@@ -163,6 +163,8 @@ pub(crate) fn set_prop(
     meta::set_builtin_prop(vm, host, target, name, value);
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(crate) fn method(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

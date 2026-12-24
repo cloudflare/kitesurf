@@ -12,6 +12,7 @@ use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
 impl<'a> Compiler<'a> {
+    #[optimize(size)]
     pub(crate) fn emit_assign(
         &mut self,
         dst: u8,
@@ -99,6 +100,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_discard_assign(
         &mut self,
         target: ExprId,

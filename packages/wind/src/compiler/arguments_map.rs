@@ -282,6 +282,7 @@ impl Scan<'_, '_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn safe_call(&mut self, call: ExprId, callee: ExprId, args: Range) -> Result<bool, JsError> {
         let arena = self.arena;
         let callee = self.strip(callee);
@@ -368,6 +369,7 @@ impl Scan<'_, '_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn pattern_defaults(&mut self, pat: PatId, visible: bool) -> Result<(), JsError> {
         if pat.is_none() {
             return Ok(());
@@ -417,6 +419,7 @@ impl Scan<'_, '_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn pattern_writes(&mut self, pat: PatId, visible: bool) -> Result<(), JsError> {
         if pat.is_none() {
             return Ok(());
@@ -502,6 +505,7 @@ impl Scan<'_, '_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn expr(&mut self, mut id: ExprId, visible: bool, mut write: bool) -> Result<(), JsError> {
         if id.is_none() {
             return Ok(());
@@ -729,6 +733,7 @@ impl Scan<'_, '_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn stmt(&mut self, id: StmtId, visible: bool) -> Result<(), JsError> {
         if id.is_none() {
             return Ok(());

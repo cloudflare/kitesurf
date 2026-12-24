@@ -350,15 +350,21 @@ fn push_js_frame(
     vm.regs[base] = this;
     CallOutcome::Pushed
 }
+#[cold]
+#[inline(never)]
 pub(super) fn fail_call(vm: &mut Vm, instr_pc: u32, error: JsError) -> CallOutcome {
     match exception::raise_error(vm, instr_pc, error) {
         OpResult::Caught => CallOutcome::Caught,
         _ => CallOutcome::Unhandled,
     }
 }
+#[cold]
+#[inline(never)]
 fn fail_kind(vm: &mut Vm, instr_pc: u32, kind: ErrorKind, message: &str) -> CallOutcome {
     fail_call(vm, instr_pc, JsError::new(kind, message))
 }
+#[cold]
+#[inline(never)]
 pub(super) fn fail_callee(vm: &mut Vm, instr_pc: u32, callee: Value) -> CallOutcome {
     let error = match iterated_value(vm, instr_pc) {
         Some(value) => known_error::not_iterable(vm, instr_pc, value),
@@ -367,6 +373,8 @@ pub(super) fn fail_callee(vm: &mut Vm, instr_pc: u32, callee: Value) -> CallOutc
     fail_call(vm, instr_pc, error)
 }
 /// The receiver of the call at `instr_pc` when that is the call that creates an iterator.
+#[cold]
+#[inline(never)]
 fn iterated_value(vm: &mut Vm, instr_pc: u32) -> Option<Value> {
     let frame = vm.frames.last().copied()?;
     let word = *body_of(vm, frame.chunk).ok()?.code.get(instr_pc as usize)?;

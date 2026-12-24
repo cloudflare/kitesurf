@@ -441,7 +441,8 @@ fn install_bound_template(vm: &mut Vm) -> R<Value> {
         let object = vm.rooted_alloc_object(SlabClass::Class1, header);
         let upvalues = [helper, Value::UNDEFINED, Value::NULL]
             .map(|value| closed_cell(vm, value))
-            .to_vec();
+            .into_iter()
+            .collect();
         set_bound_data(vm, object, chunk, (None, None), upvalues);
         Ok(Value::from_object(object))
     })?;

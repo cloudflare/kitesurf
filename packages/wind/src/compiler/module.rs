@@ -334,6 +334,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn push_var_names(&self, range: Range, decls: &mut Vec<(Atom, BindingKind)>) {
         for decl in self.arena.declarators(range) {
             let mut names = NameList::new();
@@ -344,6 +345,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn collect_nested_var_names(
         &self,
         stmt_id: StmtId,
@@ -434,6 +436,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_module_class(
         &mut self,
         class: ClassId,
@@ -475,6 +478,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     pub(crate) fn fold_expr(&self, expr: ExprId) -> Option<Folded> {
         self.fold_expr_depth(expr, 0)
     }
@@ -637,6 +641,7 @@ impl<'a> Compiler<'a> {
 
     /// Returns the first register: an element may allocate hidden locals, which moves the
     /// start of the scratch area.
+    #[optimize(size)]
     fn prepare_array_window(&mut self, items: &[ArrayElem], span: Span) -> Result<u8, JsError> {
         let base = self.alloc_temps(items.len() as u16, span)?;
         for (index, elem) in items.iter().enumerate() {
@@ -727,6 +732,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn method_name_atom(
         &mut self,
         key: PropKey,
@@ -781,6 +787,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn prop_key_atom(&mut self, key: PropKey) -> Result<Option<Atom>, JsError> {
         Ok(match key {
             PropKey::Ident(atom) | PropKey::Private(atom) => Some(atom),
@@ -941,6 +948,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_set_prop_dynamic(
         &mut self,
         obj: u8,
@@ -962,6 +970,7 @@ impl<'a> Compiler<'a> {
 }
 
 /// Accessor kind encoded in the high payload byte of `ExtOp::DefineComputedProp`.
+#[optimize(size)]
 pub(crate) fn computed_property_kind(kind: MethodKind) -> u32 {
     match kind {
         MethodKind::Get => 1,

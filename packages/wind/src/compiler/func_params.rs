@@ -505,6 +505,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     fn emit_params_prologue_inner(
         &mut self,
         plans: &[ParamPlan],

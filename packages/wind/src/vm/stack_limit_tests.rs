@@ -140,7 +140,7 @@ fn run_case(realm: &mut Realm, host: &mut DefaultHost, name: &str, body: &str) {
 }
 
 fn run_cases() {
-    let mut realm = Realm::new_unshared().expect("realm");
+    let mut realm = Realm::new().expect("realm");
     let mut host = DefaultHost;
     for &(name, body) in CASES {
         // These two nest as deep as calls do. The gc_zeal build collects for each of the

@@ -56,6 +56,7 @@ fn chunk_flag(flag: u16, on: bool) -> u16 {
     if on { flag } else { 0 }
 }
 
+#[optimize(size)]
 fn stmt_terminates(arena: &AstArena, stmt: StmtId) -> bool {
     if stmt.is_none() {
         return false;
@@ -95,6 +96,7 @@ fn stmt_terminates(arena: &AstArena, stmt: StmtId) -> bool {
 
 impl<'a> Compiler<'a> {
     /// Compiles a function expression into `dst` via `NewClosure`.
+    #[optimize(size)]
     pub(crate) fn emit_function_expr(
         &mut self,
         expr: ExprId,
@@ -543,6 +545,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     fn compile_block_body(
         &mut self,
         body_stmts: &[StmtId],
@@ -592,6 +595,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Builds a minimal constructor chunk for classes without an explicit ctor.
+    #[optimize(size)]
     pub(crate) fn compile_empty_constructor(
         &mut self,
         parent: usize,

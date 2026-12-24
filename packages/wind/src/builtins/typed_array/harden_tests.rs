@@ -144,7 +144,7 @@ fn eval_text(realm: &mut Realm, host: &mut TestHost, src: &str) -> String {
 }
 
 fn realm_with_proposals() -> Realm {
-    Realm::new_unshared_with_options(crate::RealmOptions::with_proposals()).expect("realm")
+    Realm::with_proposals().expect("realm")
 }
 
 fn external_ab(realm: &mut Realm, handle: u32, len: u32, shared: bool) -> ObjectId {

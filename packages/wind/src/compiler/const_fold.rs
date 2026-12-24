@@ -148,6 +148,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Evaluates a leading pure-declaration prefix for `owner`'s const bindings.
+    #[optimize(size)]
     pub(crate) fn scan_owner_consts(&mut self, owner: usize) {
         if self.funcs.get(owner).is_none_or(|ctx| ctx.const_scan_done) {
             return;

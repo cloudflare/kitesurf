@@ -6,6 +6,7 @@
 
 use core::fmt;
 use core::ops::{Deref, DerefMut};
+use std::borrow::Cow;
 
 /// Byte-offset span within a UTF-8 JavaScript source buffer.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -42,11 +43,68 @@ pub enum ErrorKind {
     InternalError,
 }
 
+/// Error message text that borrows static literals and owns runtime text.
+#[derive(Clone, PartialEq, Eq)]
+pub struct JsMessage(Cow<'static, str>);
+
+impl JsMessage {
+    /// Returns the message text.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Copies the text into a `String`, which existing callers of the field expect.
+    #[allow(clippy::should_implement_trait)]
+    #[inline]
+    pub fn clone(&self) -> String {
+        self.as_str().to_owned()
+    }
+}
+
+impl Default for JsMessage {
+    fn default() -> Self {
+        Self(Cow::Borrowed(""))
+    }
+}
+
+impl Deref for JsMessage {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<str> for JsMessage {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for JsMessage {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl fmt::Debug for JsMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for JsMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Engine-level error fields, boxed so `Result` values stay a pointer wide.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsErrorInner {
     pub kind: ErrorKind,
-    pub message: String,
+    pub message: JsMessage,
     pub span: Option<Span>,
     /// Stack text read from an uncaught Error object, when the host provided one.
     pub stack: Option<String>,
@@ -56,7 +114,7 @@ impl Drop for JsErrorInner {
     #[cold]
     #[inline(never)]
     fn drop(&mut self) {
-        self.message = String::new();
+        self.message = JsMessage::default();
         self.stack = None;
     }
 }
@@ -99,6 +157,13 @@ impl JsError {
         Self::with_details(kind, message, None, None)
     }
 
+    /// Creates an error whose message is a static literal, without copying it.
+    #[cold]
+    #[inline(never)]
+    pub fn from_static(kind: ErrorKind, message: &'static str) -> Self {
+        Self::with_message(kind, JsMessage(Cow::Borrowed(message)), None, None)
+    }
+
     /// Creates a `SyntaxError` anchored at `span`.
     #[cold]
     pub fn syntax(message: impl Into<String>, span: Span) -> Self {
@@ -113,9 +178,19 @@ impl JsError {
         span: Option<Span>,
         stack: Option<String>,
     ) -> Self {
+        Self::with_message(kind, JsMessage(Cow::Owned(message.into())), span, stack)
+    }
+
+    #[optimize(size)]
+    fn with_message(
+        kind: ErrorKind,
+        message: JsMessage,
+        span: Option<Span>,
+        stack: Option<String>,
+    ) -> Self {
         Self(Box::new(JsErrorInner {
             kind,
-            message: message.into(),
+            message,
             span,
             stack,
         }))
@@ -123,14 +198,14 @@ impl JsError {
 
     /// Consumes the error and returns its message.
     pub fn into_message(mut self) -> String {
-        core::mem::take(&mut self.0.message)
+        core::mem::take(&mut self.0.message).0.into_owned()
     }
 
     /// Consumes the error and returns all of its fields.
     #[optimize(size)]
     pub fn into_parts(mut self) -> (ErrorKind, String, Option<Span>, Option<String>) {
         let kind = self.0.kind;
-        let message = core::mem::take(&mut self.0.message);
+        let message = core::mem::take(&mut self.0.message).0.into_owned();
         let span = self.0.span;
         let stack = self.0.stack.take();
         (kind, message, span, stack)
@@ -141,7 +216,7 @@ impl JsError {
 #[cold]
 #[inline(never)]
 pub(crate) fn error(kind: ErrorKind, text: &'static str) -> JsError {
-    JsError::new(kind, text)
+    JsError::from_static(kind, text)
 }
 
 /// Builds an error by joining static/runtime string parts without `core::fmt`.

@@ -29,6 +29,9 @@ enum PrefixOp {
     Await(u32),
 }
 
+/// The prefix operators before one operand. A vector would allocate for the usual one.
+type PrefixOps = smallvec::SmallVec<[PrefixOp; 4]>;
+
 impl Parser<'_> {
     /// Brackets lift the `for` head's ban on `in`.
     pub(crate) fn with_in_allowed<T>(
@@ -179,6 +182,7 @@ impl Parser<'_> {
         acc
     }
 
+    #[optimize(size)]
     fn parse_yield_expression(&mut self) -> Result<ExprId, JsError> {
         let start_tok = self.bump()?;
         let start = start_tok.start;
@@ -340,21 +344,24 @@ impl Parser<'_> {
     }
 
     fn parse_unary_expression_inner(&mut self) -> Result<ExprId, JsError> {
-        let mut ops: smallvec::SmallVec<[PrefixOp; 8]> = smallvec::SmallVec::new();
+        let mut ops: PrefixOps = smallvec::SmallVec::new();
+        self.parse_prefix_ops(&mut ops)?;
+        let mut expr = self.parse_lhs_expression()?;
+        if !self.cur.line_terminator_before
+            && let Some(op) = self.update_op()
+        {
+            expr = self.finish_postfix_update(expr, op)?;
+        }
+        self.apply_prefix_ops(&ops, expr)
+    }
+
+    /// Collects the prefix operators before an operand, outermost first.
+    #[inline(never)]
+    fn parse_prefix_ops(&mut self, ops: &mut PrefixOps) -> Result<(), JsError> {
         loop {
             let start = self.cur.span.start;
-            let op = match self.cur.kind {
-                TokenKind::Punct(Punct::Plus) => PrefixOp::Unary(UnaryOp::Plus, start),
-                TokenKind::Punct(Punct::Minus) => PrefixOp::Unary(UnaryOp::Minus, start),
-                TokenKind::Punct(Punct::Not) => PrefixOp::Unary(UnaryOp::Not, start),
-                TokenKind::Punct(Punct::Tilde) => PrefixOp::Unary(UnaryOp::BitNot, start),
-                TokenKind::Keyword(Kw::Delete) => PrefixOp::Delete(start),
-                TokenKind::Keyword(Kw::Void) => PrefixOp::Unary(UnaryOp::Void, start),
-                TokenKind::Keyword(Kw::Typeof) => PrefixOp::Unary(UnaryOp::Typeof, start),
-                TokenKind::Punct(Punct::PlusPlus) => PrefixOp::Update(UpdateOp::Increment, start),
-                TokenKind::Punct(Punct::MinusMinus) => PrefixOp::Update(UpdateOp::Decrement, start),
-                _ if self.at_contextual("await") && self.ctx.allow_await => PrefixOp::Await(start),
-                _ => break,
+            let Some(op) = self.prefix_op() else {
+                return Ok(());
             };
             self.bump()?;
             ops.push(op);
@@ -362,25 +369,32 @@ impl Parser<'_> {
                 return Err(self.depth_limit_error(Span::new(start, start)));
             }
         }
-        let mut expr = self.parse_lhs_expression()?;
-        if !self.cur.line_terminator_before
-            && let Some(op) = self.update_op()
-        {
-            self.check_simple_assign_target(expr, true)?;
-            let end_tok = self.bump()?;
-            let span = Span::new(self.arena.expr(expr).span.start, end_tok.end);
-            expr = self.arena.push_expr(
-                ExprKind::Update {
-                    op,
-                    prefix: false,
-                    arg: expr,
-                },
-                span,
-            );
-        }
-        for op in ops.into_iter().rev() {
+    }
+
+    fn prefix_op(&self) -> Option<PrefixOp> {
+        let start = self.cur.span.start;
+        let op = match self.cur.kind {
+            TokenKind::Punct(Punct::Plus) => PrefixOp::Unary(UnaryOp::Plus, start),
+            TokenKind::Punct(Punct::Minus) => PrefixOp::Unary(UnaryOp::Minus, start),
+            TokenKind::Punct(Punct::Not) => PrefixOp::Unary(UnaryOp::Not, start),
+            TokenKind::Punct(Punct::Tilde) => PrefixOp::Unary(UnaryOp::BitNot, start),
+            TokenKind::Keyword(Kw::Delete) => PrefixOp::Delete(start),
+            TokenKind::Keyword(Kw::Void) => PrefixOp::Unary(UnaryOp::Void, start),
+            TokenKind::Keyword(Kw::Typeof) => PrefixOp::Unary(UnaryOp::Typeof, start),
+            TokenKind::Punct(Punct::PlusPlus) => PrefixOp::Update(UpdateOp::Increment, start),
+            TokenKind::Punct(Punct::MinusMinus) => PrefixOp::Update(UpdateOp::Decrement, start),
+            _ if self.at_contextual("await") && self.ctx.allow_await => PrefixOp::Await(start),
+            _ => return None,
+        };
+        Some(op)
+    }
+
+    /// Wraps `expr` in its prefix operators, innermost first.
+    #[inline(never)]
+    fn apply_prefix_ops(&mut self, ops: &PrefixOps, mut expr: ExprId) -> Result<ExprId, JsError> {
+        for op in ops.iter().rev() {
             let end = self.arena.expr(expr).span.end;
-            expr = match op {
+            expr = match *op {
                 PrefixOp::Unary(op, start) => self
                     .arena
                     .push_expr(ExprKind::Unary { op, arg: expr }, Span::new(start, end)),
@@ -411,6 +425,21 @@ impl Parser<'_> {
             };
         }
         Ok(expr)
+    }
+
+    #[inline(never)]
+    fn finish_postfix_update(&mut self, expr: ExprId, op: UpdateOp) -> Result<ExprId, JsError> {
+        self.check_simple_assign_target(expr, true)?;
+        let end_tok = self.bump()?;
+        let span = Span::new(self.arena.expr(expr).span.start, end_tok.end);
+        Ok(self.arena.push_expr(
+            ExprKind::Update {
+                op,
+                prefix: false,
+                arg: expr,
+            },
+            span,
+        ))
     }
 
     fn assignment_op(&self) -> Option<AssignOp> {

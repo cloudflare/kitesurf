@@ -167,6 +167,7 @@ impl StringArena {
     }
 
     /// The text of the string as the name of a property, which keeps lone surrogates.
+    #[optimize(size)]
     pub(crate) fn name_text(&self, id: StringId) -> String {
         if self.is_ascii(id) {
             return self.to_rust_string_lossy(id);
@@ -293,6 +294,7 @@ impl StringArena {
         }
     }
 
+    #[optimize(size)]
     fn with_joined_text<T>(&self, id: StringId, read: impl FnOnce(&[u8]) -> T) -> T {
         let mut buffer = [0; 40];
         if let Some(copy) = buffer.get_mut(..self.len(id) as usize)
@@ -317,6 +319,7 @@ impl StringArena {
 
     /// Fills `out`, which has the length of the string. A rope has no empty parts, so this
     /// cannot call itself more often than there are characters.
+    #[optimize(size)]
     fn copy_ascii(&self, id: StringId, out: &mut [u8]) -> Option<()> {
         if let Some(text) = self.flat_ascii(id) {
             if text.len() != out.len() {

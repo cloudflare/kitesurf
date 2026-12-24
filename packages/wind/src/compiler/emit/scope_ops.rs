@@ -10,6 +10,7 @@ use crate::compiler::emit::Compiler;
 use crate::error::Span;
 
 impl<'a> Compiler<'a> {
+    #[optimize(size)]
     pub(crate) fn emit_scope_close_if_captured(
         &mut self,
         scope_idx: usize,
@@ -26,6 +27,7 @@ impl<'a> Compiler<'a> {
 
     /// Inserts a `CloseUpvals` at `at`.
     /// Everything that jumps there runs it first.
+    #[optimize(size)]
     pub(crate) fn insert_close_upvals_at(
         &mut self,
         at: usize,
@@ -64,6 +66,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Records every label directly in front of a loop as one break/continue target.
+    #[optimize(size)]
     pub(crate) fn push_loop_targets(&mut self, labels: &[Atom], brk: usize, cont: usize) {
         if labels.is_empty() {
             self.push_break_target(None, brk, cont);
@@ -84,6 +87,7 @@ impl<'a> Compiler<'a> {
     /// Closes every scope that a jump to `break_stack[target]` leaves. A closure written after
     /// the jump can exist already when an inner loop repeats, so a scope around such a loop is
     /// closed even if nothing has captured it so far.
+    #[optimize(size)]
     pub(crate) fn close_exited_scopes(&mut self, target: usize, span: Span) {
         let ctx = self.ctx();
         let Some(&depth) = ctx.break_depths.get(target) else {
@@ -125,6 +129,7 @@ impl<'a> Compiler<'a> {
         f.labels.len() - 1
     }
 
+    #[optimize(size)]
     pub(crate) fn bind_label(&mut self, label: usize) -> usize {
         let pos = self.ctx().code.len();
         if let Some(slot) = self.ctx_mut().labels.get_mut(label) {

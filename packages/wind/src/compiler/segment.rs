@@ -265,6 +265,7 @@ fn prologue_owner(prologue: &FuncBuf) -> Option<usize> {
 /// Concatenates a prologue buffer and a body buffer with exact relocations.
 /// PCs, label indices, scope depths and registers move; jump deltas stay for
 /// `resolve_jumps` to recompute from the relocated labels.
+#[optimize(size)]
 pub(crate) fn merge_prologue_and_body(mut prologue: FuncBuf, mut body: FuncBuf) -> FuncBuf {
     debug_assert!(check_mergeable(&prologue, &body).is_ok());
     let fused = fuse_load_prim_seam(&mut prologue, &mut body);

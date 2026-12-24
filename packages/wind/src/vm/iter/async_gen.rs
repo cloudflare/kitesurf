@@ -56,6 +56,7 @@ fn first_completion(vm: &Vm, generator: ObjectId) -> Option<Completion> {
 
 /// Turns a fresh generator into an async one. The queue is what tells them apart, so the
 /// methods of plain generators refuse the object from here on.
+#[optimize(size)]
 pub(super) fn make_async(vm: &mut Vm, generator: Value) -> Value {
     if let Some(id) = generator.as_object() {
         let payload = vm.heap.header(id).payload as u32;
@@ -67,6 +68,7 @@ pub(super) fn make_async(vm: &mut Vm, generator: Value) -> Value {
     generator
 }
 
+#[optimize(size)]
 fn advance(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -95,6 +97,7 @@ fn advance(
 
 /// Settles the oldest request. The caller has opened a root frame that holds `generator`
 /// and the value in `outcome`.
+#[optimize(size)]
 fn settle_request(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -120,6 +123,7 @@ fn settle_request(
 
 /// Subscribes the generator to `value`. The error of a `constructor` getter comes back as
 /// the reason that the waiting code has to see instead of an outcome.
+#[optimize(size)]
 fn wait_for(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -152,6 +156,7 @@ enum Waiting {
 
 /// Takes the next waiting request after a settled yield. The promise for it stays queued
 /// until the body yields again or ends, so a nested call still sees it at the front.
+#[optimize(size)]
 fn next_waiting(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) -> Waiting {
     let Some(completion) = first_completion(vm, generator) else {
         return Waiting::Done;
@@ -176,6 +181,7 @@ fn next_waiting(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) 
 
 /// Runs the body and the requests it answers in one loop, so a delegation that yields
 /// through many queued requests uses no stack for them. Each round has its own roots.
+#[optimize(size)]
 fn drive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, mut round: Round) {
     loop {
         let base = vm.enter_roots();
@@ -249,6 +255,7 @@ fn drive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, mut rou
     }
 }
 
+#[optimize(size)]
 fn run_body(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -259,6 +266,7 @@ fn run_body(
     drive(vm, host, generator, Round::Body(op, sent));
 }
 
+#[optimize(size)]
 fn resume(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, completion: Completion) {
     set_state(vm, generator, AsyncState::Executing);
     match completion {
@@ -274,10 +282,12 @@ fn resume(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, comple
 
 /// Answers the request that led to a `yield`. If another one is waiting, the body goes on
 /// with it at once, before any other job runs.
+#[optimize(size)]
 fn finish_yield(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, value: Value) {
     drive(vm, host, generator, Round::Yield(value));
 }
 
+#[optimize(size)]
 fn finish_body(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -293,6 +303,7 @@ fn finish_body(
 
 /// Answers what is left once the body has ended. Only `return` can wait here, because its
 /// operand is awaited even though no code is left to see it.
+#[optimize(size)]
 fn drain(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) {
     loop {
         let base = vm.enter_roots();
@@ -337,6 +348,7 @@ fn drain(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) {
 
 /// Continues after an awaited promise settled. The job that calls this has opened a root
 /// frame that holds the generator and the value in `outcome`.
+#[optimize(size)]
 pub(crate) fn resume_async_generator(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -356,6 +368,7 @@ pub(crate) fn resume_async_generator(
     }
 }
 
+#[optimize(size)]
 fn add_request(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -392,6 +405,7 @@ fn add_request(
     }
 }
 
+#[optimize(size)]
 fn is_async_generator(vm: &Vm, value: Value) -> Option<ObjectId> {
     let id = value.as_object()?;
     let (kind, payload) = vm.heap.kind_payload_of(id);
@@ -399,6 +413,7 @@ fn is_async_generator(vm: &Vm, value: Value) -> Option<ObjectId> {
     data.flatten()?.is_async_queue().then_some(id)
 }
 
+#[optimize(size)]
 fn call(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -434,6 +449,7 @@ fn call(
 
 macro_rules! method {
     ($name:ident, $completion:path) => {
+        #[optimize(size)]
         pub(crate) fn $name(
             vm: &mut Vm,
             host: &mut dyn HostHooks<Vm>,

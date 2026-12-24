@@ -13,6 +13,7 @@ use crate::parser::ast::*;
 use crate::value::Value;
 
 impl<'a> Compiler<'a> {
+    #[optimize(size)]
     pub(crate) fn emit_template_ast(
         &mut self,
         dst: u8,
@@ -55,6 +56,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_template(
         &mut self,
         dst: u8,
@@ -104,12 +106,14 @@ impl<'a> Compiler<'a> {
 
     /// Converts an object as a string conversion would, before any other code can change it.
     /// An addition would prefer `valueOf`, which gives a date library's objects their number.
+    #[optimize(size)]
     pub(crate) fn emit_template_primitive(&mut self, reg: u8, span: Span) {
         self.emit_ext(ExtOp::ToPropertyKey, u16::from(reg), u32::from(reg), span);
     }
 
     /// The last part that can run page code, so every object before it is converted early.
     /// Joining all parts at once is faster, and right as long as the later ones only read.
+    #[optimize(size)]
     pub(crate) fn last_template_effect(
         &mut self,
         parts: &[TemplatePart],
@@ -124,6 +128,7 @@ impl<'a> Compiler<'a> {
         Ok(None)
     }
 
+    #[optimize(size)]
     pub(crate) fn is_primitive(&self, expr: ExprId) -> bool {
         matches!(
             self.arena.expr(unwrap_paren(self.arena, expr)).kind,
@@ -140,6 +145,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Whether `expr` runs no page code and cannot throw before its value is converted.
+    #[optimize(size)]
     fn only_reads(&mut self, expr: ExprId) -> Result<bool, JsError> {
         let inner = unwrap_paren(self.arena, expr);
         let unary = match &self.arena.expr(inner).kind {
@@ -156,6 +162,7 @@ impl<'a> Compiler<'a> {
         self.is_inert(inner)
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_tagged_template(
         &mut self,
         dst: u8,
@@ -192,6 +199,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     fn emit_large_tagged_template(
         &mut self,
         dst: u8,
@@ -232,6 +240,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_template_from_cache(
         &mut self,
         dst: u8,
@@ -265,6 +274,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_tag_callee(&mut self, tag: ExprId, base: u8, span: Span) -> Result<(), JsError> {
         let node = self.arena.expr(tag);
         if self.is_parenthesized_member(tag) {
@@ -309,6 +319,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_tagged_inner(
         &mut self,
         base: u8,

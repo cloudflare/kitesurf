@@ -34,6 +34,7 @@ fn push_char(out: &mut SmallVec<[u16; 32]>, ch: char, decode_surrogates: bool) {
     }
 }
 
+#[optimize(size)]
 fn skip_escape(bytes: &[u8], source: &str, backslash: usize) -> Option<usize> {
     let next = backslash + 1;
     let b = *bytes.get(next)?;
@@ -103,6 +104,7 @@ enum EscapeMode {
     Template,
 }
 
+#[optimize(size)]
 fn hex_escape_error(slash: usize, end: usize) -> JsError {
     syntax_at("Invalid hexadecimal escape sequence", slash, end)
 }
@@ -145,6 +147,7 @@ fn push_line_break(out: &mut SmallVec<[u16; 32]>, bytes: &[u8], i: usize, end: u
     }
 }
 
+#[optimize(size)]
 fn push_source_char(
     out: &mut SmallVec<[u16; 32]>,
     source: &str,
@@ -156,6 +159,7 @@ fn push_source_char(
     i + ch.len_utf8()
 }
 
+#[optimize(size)]
 fn decode_units<const MODE: u8>(
     bytes: &[u8],
     source: &str,
@@ -191,6 +195,7 @@ fn decode_units<const MODE: u8>(
     Ok(out)
 }
 
+#[optimize(size)]
 fn decode_escape(
     bytes: &[u8],
     source: &str,
@@ -267,6 +272,7 @@ fn decode_escape(
     }
 }
 
+#[optimize(size)]
 fn decode_digit_escape(
     bytes: &[u8],
     i: usize,
@@ -329,6 +335,7 @@ fn decode_digit_escape(
 }
 
 /// Scans the leading template chunk starting after a backtick.
+#[optimize(size)]
 pub(super) fn lex_template_start(lexer: &mut Lexer, start: usize) -> Result<TokenKind, JsError> {
     let content_start = start + 1;
     let (content_end, has_sub) = scan_template_content(lexer, content_start)?;
@@ -341,6 +348,7 @@ pub(super) fn lex_template_start(lexer: &mut Lexer, start: usize) -> Result<Toke
 }
 
 /// Scans a template continuation chunk starting just after `}`.
+#[optimize(size)]
 pub(super) fn lex_template_continue(
     lexer: &mut Lexer,
     after_brace: usize,
@@ -359,6 +367,7 @@ pub(super) fn lex_template_continue(
     })
 }
 
+#[optimize(size)]
 fn scan_template_content(
     lexer: &mut Lexer,
     content_start: usize,
@@ -412,6 +421,7 @@ fn find_template_stop_long(rest: &[u8]) -> usize {
 }
 
 /// Decodes one template quasi into raw and cooked strings.
+#[optimize(size)]
 pub(crate) fn decode_template_quasi(
     arena: &mut AstArena,
     source: &str,

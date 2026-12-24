@@ -82,6 +82,7 @@ fn named_result(arena: &AstArena, expr: ExprId) -> Option<Atom> {
 
 /// Whether `expr` may assign the local `name`, directly or through a call. A closure over the
 /// local can be created after this code is compiled, so a call counts for every `shared` local.
+#[optimize(size)]
 fn may_assign(arena: &AstArena, expr: ExprId, name: Atom, shared: bool) -> Result<bool, JsError> {
     if expr.is_none() {
         return Ok(false);

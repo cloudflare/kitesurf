@@ -18,6 +18,7 @@ use crate::parser::ast::*;
 
 /// Keeps the checks of a declaration until its block ends when a function that refers to it
 /// may be called earlier, by a statement or by another such function.
+#[optimize(size)]
 pub(super) fn keep_checks(
     arena: &AstArena,
     stmts: &[StmtId],

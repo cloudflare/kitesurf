@@ -748,18 +748,7 @@ fn answer(
             Some(time) => number(time),
             None => Value::EMPTY,
         },
-        Shortcut::DATE_SET_TIME if count == 1 => {
-            let id = miss!(this.as_object());
-            if vm.heap.kind_of(id) != ObjectKind::Date {
-                return Value::EMPTY;
-            }
-            let first = miss!(first.as_f64());
-            let clipped = date_math::time_clip(first);
-            let mut header = vm.heap.header(id);
-            header.payload = clipped.to_bits();
-            vm.heap.set_header(id, &header);
-            number(clipped)
-        }
+        Shortcut::DATE_SET_TIME if count == 1 => date_string::date_set_time(vm, this, first),
         Shortcut::DATE_GET_FULL_YEAR
         | Shortcut::DATE_GET_MONTH
         | Shortcut::DATE_GET_DATE

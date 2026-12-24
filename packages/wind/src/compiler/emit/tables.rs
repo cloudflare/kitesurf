@@ -30,6 +30,7 @@ impl Tables {
         self.const_map.capacity().max(self.atom_map.capacity()) <= MAX_KEPT
     }
 
+    #[optimize(size)]
     pub(super) fn lend(mut self, f: &mut FuncCtx) {
         self.const_map.clear();
         self.atom_map.clear();

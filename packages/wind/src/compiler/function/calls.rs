@@ -35,6 +35,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn prepare_window_base(
         &mut self,
         dst: u8,
@@ -76,6 +77,7 @@ impl<'a> Compiler<'a> {
         matches!(arena.expr(callee).kind, ExprKind::Super)
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_call_into(
         &mut self,
         dst: u8,
@@ -181,6 +183,7 @@ impl<'a> Compiler<'a> {
         self.finish_window(dst, base, mark, result, span)
     }
 
+    #[optimize(size)]
     fn emit_spread_call_into(
         &mut self,
         dst: u8,
@@ -283,6 +286,7 @@ impl<'a> Compiler<'a> {
         )
     }
 
+    #[optimize(size)]
     fn emit_super_call(&mut self, dst: u8, args: Range, span: Span) -> Result<(), JsError> {
         let arena = self.arena;
         let arg_ids = arena.expr_items(args);
@@ -347,6 +351,7 @@ impl<'a> Compiler<'a> {
         !matches!(self.arena.expr(object).kind, ExprKind::Super)
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_method_window(
         &mut self,
         callee: ExprId,
@@ -396,6 +401,7 @@ impl<'a> Compiler<'a> {
         self.alloc_temp(span)
     }
 
+    #[optimize(size)]
     fn fill_method_two_phase(
         &mut self,
         base: u8,
@@ -419,6 +425,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Calls the method named `atom` whose receiver is already in `base + 1`.
+    #[optimize(size)]
     fn emit_method_call_from_receiver(
         &mut self,
         base: u8,
@@ -465,6 +472,7 @@ impl<'a> Compiler<'a> {
         Ok(Some(slot))
     }
 
+    #[optimize(size)]
     fn fill_spread_method_window(
         &mut self,
         base: u8,
@@ -494,6 +502,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Evaluates a chain of `a.m(...).n(...)` calls iteratively in a fixed window.
+    #[optimize(size)]
     fn try_emit_method_chain(
         &mut self,
         dst: u8,
@@ -575,6 +584,7 @@ impl<'a> Compiler<'a> {
         result.map(|_| true)
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_new(
         &mut self,
         dst: u8,

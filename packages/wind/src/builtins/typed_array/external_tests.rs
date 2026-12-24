@@ -331,7 +331,7 @@ fn sync_external_views_sets_oob_and_skips_buffer_view_sync() {
 
 #[test]
 fn replaced_global_constructor_keeps_intrinsic_prototype() {
-    let mut realm = Realm::new_unshared().expect("realm");
+    let mut realm = Realm::new().expect("realm");
     let mut host = FakeHost::new();
     realm
         .eval_value("globalThis.Uint8Array = function Fake() {}", &mut host)
@@ -441,7 +441,7 @@ fn bind_global(realm: &mut Realm, name: &str, value: Value) {
 
 #[test]
 fn external_typed_array_and_data_view_read_write() {
-    let mut realm = Realm::new_unshared().expect("realm");
+    let mut realm = Realm::new().expect("realm");
     let mut host = FakeHost::new();
     host.set_bytes(1, vec![1, 0, 0, 0, 2, 0, 0, 0]);
     let ab_proto = realm.vm.intrinsics.array_buffer_proto.expect("ab proto");
@@ -517,7 +517,7 @@ fn external_typed_array_and_data_view_read_write() {
 
 #[test]
 fn external_array_queries_use_current_host_length() {
-    let mut realm = Realm::new_unshared().expect("realm");
+    let mut realm = Realm::new().expect("realm");
     let mut host = FakeHost::new();
     host.set_bytes(4, vec![1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0]);
     let ab_proto = realm.vm.intrinsics.array_buffer_proto.expect("ab proto");
@@ -555,7 +555,7 @@ fn external_array_queries_use_current_host_length() {
 
 #[test]
 fn external_receiver_method_goes_to_host_with_spec_and_args() {
-    let mut realm = Realm::new_unshared().expect("realm");
+    let mut realm = Realm::new().expect("realm");
     let mut host = FakeHost::new();
     host.set_bytes(8, vec![0; 4]);
     let ab_proto = realm.vm.intrinsics.array_buffer_proto.expect("ab proto");
@@ -603,7 +603,7 @@ fn external_receiver_method_goes_to_host_with_spec_and_args() {
 
 #[test]
 fn internal_receiver_methods_make_no_host_call() {
-    let mut realm = Realm::new_unshared().expect("realm");
+    let mut realm = Realm::new().expect("realm");
     let mut host = FakeHost::new();
     let names = [
         "at",
@@ -649,7 +649,7 @@ fn internal_receiver_methods_make_no_host_call() {
 
 #[test]
 fn external_buffer_constructor_uses_current_host_length() {
-    let mut realm = Realm::new_unshared().expect("realm");
+    let mut realm = Realm::new().expect("realm");
     let mut host = FakeHost::new();
     host.set_bytes(5, vec![0; 16]);
     let ab_proto = realm.vm.intrinsics.array_buffer_proto.expect("ab proto");
@@ -690,7 +690,7 @@ fn external_buffer_constructor_uses_current_host_length() {
 
 #[test]
 fn external_resize_and_transfer_update_view_length() {
-    let mut realm = Realm::new_unshared().expect("realm");
+    let mut realm = Realm::new().expect("realm");
     let mut host = FakeHost::new();
     host.set_bytes(6, vec![0; 8]);
     let ab_proto = realm.vm.intrinsics.array_buffer_proto.expect("ab proto");
@@ -756,7 +756,7 @@ fn external_resize_and_transfer_update_view_length() {
 
 #[test]
 fn atomics_on_external_shared_buffer() {
-    let mut realm = Realm::new_unshared().expect("realm");
+    let mut realm = Realm::new().expect("realm");
     let mut host = FakeHost::new();
     let mut bytes = vec![0; 16];
     bytes[..4].copy_from_slice(&5u32.to_le_bytes());
@@ -799,7 +799,7 @@ fn atomics_on_external_shared_buffer() {
 
 #[test]
 fn atomics_on_internal_buffer_makes_no_host_call() {
-    let mut realm = Realm::new_unshared().expect("realm");
+    let mut realm = Realm::new().expect("realm");
     let mut host = FakeHost::new();
     let src = "var w = new Int32Array(new ArrayBuffer(16)); \
                [Atomics.store(w,0,7), Atomics.load(w,0), Atomics.add(w,0,3), \
@@ -812,7 +812,7 @@ fn atomics_on_internal_buffer_makes_no_host_call() {
 
 #[test]
 fn atomics_index_past_host_length_throws_range_error() {
-    let mut realm = Realm::new_unshared().expect("realm");
+    let mut realm = Realm::new().expect("realm");
     let mut host = FakeHost::new();
     host.set_bytes(10, vec![0; 16]);
     let sab_proto =
@@ -968,7 +968,7 @@ fn bytes_of_the_host_are_a_source_like_any_other() {
         ),
     ];
     for (kind, source, expected) in rows {
-        let mut realm = Realm::new_unshared().expect("realm");
+        let mut realm = Realm::new().expect("realm");
         let mut host = FakeHost::new();
         bind_external(&mut realm, &mut host, kind);
         assert_eq!(
@@ -988,7 +988,7 @@ fn a_subclass_over_bytes_of_the_host_creates_its_own_results() {
         ("b.filter(x=>x>7)", "true:8,9"),
     ];
     for (call, expected) in rows {
-        let mut realm = Realm::new_unshared().expect("realm");
+        let mut realm = Realm::new().expect("realm");
         let mut host = FakeHost::new();
         bind_external(&mut realm, &mut host, Kind::Uint8);
         let source = format!(

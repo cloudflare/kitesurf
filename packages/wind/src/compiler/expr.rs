@@ -51,6 +51,7 @@ fn binary_opcode(op: BinaryOp) -> Option<Opcode> {
     })
 }
 
+#[optimize(size)]
 fn binary_const_op(op: BinaryOp) -> Option<BinaryConstOp> {
     Some(match op {
         BinaryOp::Add => BinaryConstOp::Add,
@@ -175,6 +176,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_static_identifier(
         &mut self,
         atom: Atom,
@@ -409,6 +411,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Compiles an expression whose value is discarded.
+    #[optimize(size)]
     pub(crate) fn emit_discard_expr(&mut self, expr: ExprId) -> Result<(), JsError> {
         if expr.is_none() {
             return Ok(());
@@ -498,6 +501,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_unary(&mut self, dst: u8, op: UnaryOp, arg: ExprId, span: Span) -> Result<(), JsError> {
         match op {
             UnaryOp::Delete => self.emit_delete(dst, arg, span),
@@ -528,6 +532,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn emit_delete(&mut self, dst: u8, arg: ExprId, span: Span) -> Result<(), JsError> {
         let node = self.arena.expr(arg);
         match &node.kind {
@@ -593,6 +598,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn emit_typeof(&mut self, dst: u8, arg: ExprId, span: Span) -> Result<(), JsError> {
         let inner = unwrap_paren(self.arena, arg);
         if let ExprKind::Identifier(atom) = &self.arena.expr(inner).kind {
@@ -628,6 +634,7 @@ impl<'a> Compiler<'a> {
         Ok((dst, mark))
     }
 
+    #[optimize(size)]
     pub(crate) fn try_direct_local(&mut self, expr: ExprId) -> Result<Option<u8>, JsError> {
         let id = unwrap_paren(self.arena, expr);
         let node = self.arena.expr(id);
@@ -704,6 +711,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn emit_binary(
         &mut self,
         dst: u8,
@@ -761,6 +769,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_binary_const(
         &mut self,
         dst: u8,
@@ -858,6 +867,7 @@ impl<'a> Compiler<'a> {
         Ok(dst)
     }
 
+    #[optimize(size)]
     fn emit_member_into(
         &mut self,
         dst: u8,
@@ -923,6 +933,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn emit_yield(
         &mut self,
         dst: u8,

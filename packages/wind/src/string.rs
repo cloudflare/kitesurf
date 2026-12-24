@@ -28,6 +28,7 @@ pub(crate) use view::TextView;
 /// Maximum combined UTF-16 length of one rope allocation.
 pub(crate) const MAX_STRING_UNITS: u32 = 1 << 28;
 
+#[optimize(size)]
 pub(crate) fn invalid_string_length() -> JsError {
     JsError::new(ErrorKind::RangeError, "Invalid string length")
 }
@@ -365,11 +366,7 @@ impl StringArena {
             return StringId::EMPTY;
         }
         if text.is_ascii() {
-            let bytes = text.as_bytes();
-            if bytes.len() == 1 {
-                return StringId(u32::from(bytes[0]) + 1);
-            }
-            return self.alloc(StringKind::Ascii(text.into()));
+            return self.intern_ascii_str(text);
         }
         if let Some(bytes) = latin1_from_str(text) {
             return self.intern_latin1(&bytes);
@@ -820,6 +817,7 @@ impl StringArena {
     }
 
     /// Returns a lossy Rust string; lone surrogates become U+FFFD.
+    #[optimize(size)]
     pub fn to_rust_string_lossy(&self, id: StringId) -> String {
         if self.is_ascii(id)
             && let Some(Ok(text)) = self.latin1_bytes(id).map(String::from_utf8)
@@ -948,6 +946,7 @@ fn single_ascii_id(kind: &StringKind, index: usize) -> Option<StringId> {
     (byte < 128).then_some(StringId(u32::from(byte) + 1))
 }
 
+#[optimize(size)]
 fn kind_from_units(units: &[u16]) -> StringKind {
     if units.iter().all(|&unit| unit <= 0xFF) {
         return build::latin1_kind(units.iter().map(|&unit| unit as u8).collect());
@@ -962,6 +961,7 @@ fn static_units(id: StringId) -> Vec<u16> {
     vec![(id.0 - 1) as u16]
 }
 
+#[optimize(size)]
 fn latin1_from_str(text: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(text.len());
     for ch in text.chars() {

@@ -169,6 +169,7 @@ const SMALL_MAP_LIMIT: usize = 8;
 const PROPERTY_ATOM_LIMIT: usize = 0xC000;
 
 impl FuncCtx {
+    #[optimize(size)]
     pub(crate) fn new(parent: Option<usize>, strict: bool, is_arrow: bool, name: Atom) -> Self {
         let _ = is_arrow;
         Self {
@@ -280,6 +281,7 @@ pub(crate) struct Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
+    #[optimize(size)]
     pub(crate) fn new(
         arena: &'a AstArena,
         strings: &'a StringPool,
@@ -338,6 +340,7 @@ impl<'a> Compiler<'a> {
 
     /// Stays out of line, because the new state would take stack in every nested class.
     #[inline(never)]
+    #[optimize(size)]
     pub(crate) fn push_func(
         &mut self,
         parent: Option<usize>,
@@ -536,6 +539,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Allocates a local register or a wide local slot past 255.
+    #[optimize(size)]
     pub(crate) fn alloc_local_slot(&mut self, span: Span) -> Result<(u8, Option<u16>), JsError> {
         let limit = match self.spill {
             true => SMALL_FAST_LOCAL,
@@ -703,6 +707,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Returns the index of an atom in the chunk's atom table.
+    #[optimize(size)]
     pub(crate) fn chunk_atom_idx(&mut self, atom: Atom) -> Result<u16, JsError> {
         let f = self.ctx_mut();
         if f.chunk_atoms.len() < SMALL_MAP_LIMIT {
@@ -840,6 +845,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Compiles a script body starting from a global/root chunk.
+    #[optimize(size)]
     pub(crate) fn finalize_current(&mut self) -> Result<ChunkId, JsError> {
         let mut f = self.funcs.pop().ok_or_else(|| {
             JsError::new(ErrorKind::InternalError, "missing active compiler frame")

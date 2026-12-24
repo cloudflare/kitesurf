@@ -175,6 +175,7 @@ enum Shown {
 }
 
 /// The text of a time in the time zone of the user.
+#[optimize(size)]
 fn format_local(host: &dyn HostHooks<Vm>, t: f64, shown: Shown) -> String {
     if !t.is_finite() {
         return "Invalid Date".to_owned();
@@ -462,6 +463,7 @@ fn date_setter(
     set_field(vm, host, this, args, local, field)
 }
 
+#[optimize(size)]
 fn to_utc_string(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -472,6 +474,7 @@ fn to_utc_string(
     Ok(sval(vm, &dm::to_utc_string(t)))
 }
 
+#[optimize(size)]
 fn to_iso_string(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -482,31 +485,38 @@ fn to_iso_string(
     Ok(sval(vm, &dm::to_iso_string(t)?))
 }
 
+#[optimize(size)]
 fn local_string(vm: &mut Vm, host: Host<'_>, this: Value, shown: Shown) -> R<Value> {
     let t = get_time_value(vm, this)?;
     Ok(sval(vm, &format_local(host, t, shown)))
 }
 
+#[optimize(size)]
 fn to_date_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     local_string(vm, host, this, Shown::Date)
 }
 
+#[optimize(size)]
 fn to_time_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     local_string(vm, host, this, Shown::Time)
 }
 
+#[optimize(size)]
 fn to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     local_string(vm, host, this, Shown::Both)
 }
 
+#[optimize(size)]
 fn to_locale_date_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     local_string(vm, host, this, Shown::Date)
 }
 
+#[optimize(size)]
 fn to_locale_time_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     local_string(vm, host, this, Shown::Time)
 }
 
+#[optimize(size)]
 fn to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     local_string(vm, host, this, Shown::Both)
 }
@@ -526,6 +536,7 @@ fn to_temporal_instant(
     create_instant_value(vm, ns)
 }
 
+#[optimize(size)]
 fn to_json(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> R<Value> {
     let primitive = to_primitive_impl(vm, host, this, Some("number"), false)?;
     if primitive.is_number() {

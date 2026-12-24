@@ -37,6 +37,7 @@ struct FoundNames {
 }
 
 impl RefTracker {
+    #[optimize(size)]
     fn new(atoms: impl Iterator<Item = Atom>) -> Self {
         let mut few: SmallVec<[(Atom, u32); SMALL_TRACKER]> = SmallVec::new();
         let mut atoms = atoms.map(|atom| (atom, u32::MAX));
@@ -53,6 +54,7 @@ impl RefTracker {
     }
 
     #[inline]
+    #[optimize(size)]
     fn note(&mut self, atom: Atom, start: u32) {
         match self {
             Self::Small(entries) => {
@@ -83,6 +85,7 @@ impl RefTracker {
         }
     }
 
+    #[optimize(size)]
     fn min_start(&self, atom: Atom) -> u32 {
         match self {
             Self::Small(entries) => entries
@@ -94,6 +97,7 @@ impl RefTracker {
         }
     }
 
+    #[optimize(size)]
     fn note_all(&mut self, start: u32) {
         match self {
             Self::Small(entries) => {
@@ -119,10 +123,12 @@ impl RefTracker {
 }
 
 impl Visit for RefTracker {
+    #[optimize(size)]
     fn identifier(&mut self, atom: Atom, start: u32) {
         self.note(atom, start);
     }
 
+    #[optimize(size)]
     fn eval_call(&mut self, start: u32) {
         self.note_all(start);
     }
@@ -137,6 +143,7 @@ struct MergedTracker {
 }
 
 impl Visit for MergedTracker {
+    #[optimize(size)]
     fn identifier(&mut self, atom: Atom, start: u32) {
         self.lexical.note(atom, start);
         if !self.skip_functions {
@@ -144,6 +151,7 @@ impl Visit for MergedTracker {
         }
     }
 
+    #[optimize(size)]
     fn eval_call(&mut self, start: u32) {
         self.lexical.note_all(start);
         if !self.skip_functions {
@@ -153,6 +161,7 @@ impl Visit for MergedTracker {
 }
 
 /// Returns true when `expr` reads any of `atoms` or performs a direct eval.
+#[optimize(size)]
 pub(crate) fn expr_references_any(
     arena: &AstArena,
     expr: ExprId,
@@ -170,6 +179,7 @@ pub(crate) fn expr_references_any(
 }
 
 /// Sets TDZ flags for lexical declarations from one statement list.
+#[optimize(size)]
 pub(crate) fn analyze_lexicals(
     arena: &AstArena,
     stmts: &[StmtId],
@@ -231,6 +241,7 @@ pub(crate) fn analyze_lexicals(
 
 /// Keeps TDZ checks until the switch ends at `end` for a declaration that a case test or
 /// another case refers to, since either can run when the declaration did not.
+#[optimize(size)]
 pub(crate) fn analyze_switch_lexicals(
     arena: &AstArena,
     cases: &[(ExprId, Range)],
@@ -282,6 +293,7 @@ pub(crate) fn analyze_switch_lexicals(
     }
 }
 
+#[optimize(size)]
 fn mark_tdz(decls: &mut [LexDecl], tracker: &RefTracker) {
     for decl in decls.iter_mut() {
         decl.needs_tdz = tracker.min_start(decl.atom) < decl.init_pos;
@@ -290,6 +302,7 @@ fn mark_tdz(decls: &mut [LexDecl], tracker: &RefTracker) {
 
 /// Sets TDZ flags for the names of parameters, or of the one of `catch`, that are read too early.
 /// Each `init_pos` has to be the end of the parameter that binds the name.
+#[optimize(size)]
 pub(crate) fn analyze_params(
     arena: &AstArena,
     params: impl Iterator<Item = PatId> + Clone,
@@ -316,6 +329,7 @@ pub(crate) fn analyze_params(
 /// Sets TDZ flags for a declaration list from its initializer and pattern-default
 /// expressions. `decls` entries must already have `init_pos` set to the end of their
 /// declarator's initializer, or `pat.span.end` when there is no initializer.
+#[optimize(size)]
 pub(crate) fn analyze_for_decl_lexicals(
     arena: &AstArena,
     decls: Range,

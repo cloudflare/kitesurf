@@ -92,6 +92,7 @@ fn inherits_error_proto(vm: &Vm, id: ObjectId) -> bool {
     false
 }
 
+#[optimize(size)]
 fn prototype_of(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Option<ObjectId>> {
     Ok(get_property(vm, host, value, Atom::PROTOTYPE)?.as_object())
 }
@@ -280,6 +281,7 @@ fn aggregate_error_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]
     })
 }
 
+#[optimize(size)]
 fn error_is_error(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let marked = arg(args, 0).as_object().is_some_and(|id| is_error_object(vm, id));
     Ok(if marked { TRUE } else { FALSE })

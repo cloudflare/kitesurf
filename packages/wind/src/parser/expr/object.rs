@@ -63,6 +63,7 @@ pub(crate) fn is_property_key_start(kind: TokenKind, allow_private: bool) -> boo
 
 impl Parser<'_> {
     /// Parses the `async`, `get`, `set` and `*` modifiers before a method or field key.
+    #[optimize(size)]
     pub(crate) fn parse_method_modifiers(
         &mut self,
         allow_private: bool,
@@ -263,6 +264,7 @@ impl Parser<'_> {
         }))
     }
 
+    #[optimize(size)]
     fn normalize_proto_key(&mut self, key: PropKey) -> PropKey {
         if let PropKey::Ident(atom) = key
             && self.atom_is(atom, "__proto__")

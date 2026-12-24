@@ -612,6 +612,7 @@ pub(super) fn includes(
     })
 }
 
+#[optimize(size)]
 pub(super) fn reversed(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -635,6 +636,7 @@ pub(super) fn reversed(
     })
 }
 
+#[optimize(size)]
 pub(super) fn sorted(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -658,6 +660,7 @@ pub(super) fn sorted(
     })
 }
 
+#[optimize(size)]
 pub(super) fn spliced(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -695,6 +698,7 @@ pub(super) fn spliced(
     })
 }
 
+#[optimize(size)]
 pub(super) fn with_index(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

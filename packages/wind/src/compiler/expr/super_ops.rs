@@ -71,6 +71,7 @@ impl<'a> Compiler<'a> {
 
     // SetFunctionName is an internal definition, not a call through the page's
     // replaceable Object.defineProperty. Only the name itself needs a temporary.
+    #[optimize(size)]
     pub(crate) fn emit_define_function_name(
         &mut self,
         value_reg: u8,
@@ -150,6 +151,7 @@ impl<'a> Compiler<'a> {
         self.emit_ext(ExtOp::SetSuperElem, u16::from(value), payload, span);
     }
 
+    #[optimize(size)]
     fn emit_super_lvalue(
         &mut self,
         property: MemberProp,
@@ -174,6 +176,7 @@ impl<'a> Compiler<'a> {
         Ok((recv, base, key))
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_super_member_get(
         &mut self,
         dst: u8,
@@ -214,6 +217,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_super_call_method(
         &mut self,
         dst: u8,
@@ -301,6 +305,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_object_rest(
         &mut self,
         source: u8,
@@ -358,6 +363,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Compiles an assignment whose target is a `super` property reference.
+    #[optimize(size)]
     pub(crate) fn emit_super_assign(
         &mut self,
         dst: u8,
@@ -425,6 +431,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    #[optimize(size)]
     pub(crate) fn resolve_prop_key(
         &mut self,
         key: PropKey,
@@ -477,6 +484,7 @@ impl<'a> Compiler<'a> {
 
     /// Evaluates the parts of an assignment target. `usage` tells which code runs before the
     /// store, so that a part whose local cannot change until then needs no copy.
+    #[optimize(size)]
     pub(crate) fn prepare_lvalue(
         &mut self,
         target: ExprId,
@@ -540,6 +548,7 @@ impl<'a> Compiler<'a> {
 
     /// Finds the variable that an assignment in front of position `at` names.
     /// One that has no value yet cannot be assigned either.
+    #[optimize(size)]
     pub(crate) fn prepare_name(
         &mut self,
         atom: Atom,
@@ -570,6 +579,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    #[optimize(size)]
     fn prepare_static_name(
         &mut self,
         atom: Atom,
@@ -633,6 +643,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     pub(crate) fn load_lvalue(
         &mut self,
         lv: &super::LValue,
@@ -691,6 +702,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn store_lvalue(
         &mut self,
         lv: &super::LValue,

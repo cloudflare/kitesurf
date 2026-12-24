@@ -75,6 +75,7 @@ fn make_time_value(
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn parse_iso_time_fields(bytes: &[u8], mut pos: usize) -> Option<((u32, u32, u32, u32), usize)> {
     let (hour, next) = parse_digits(bytes, pos, 2)?;
     if hour > 24 || bytes.get(next) != Some(&b':') {
@@ -124,6 +125,7 @@ fn fractional_millis(digits: &[u8]) -> u32 {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn parse_iso(input: &str, local_offset_ms: i32) -> Option<f64> {
     let bytes = input.as_bytes();
     let (year, mut pos) = parse_iso_year(bytes)?;
@@ -179,6 +181,7 @@ fn all_digits(text: &str) -> bool {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn strip_comments(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut depth = 0usize;
@@ -244,6 +247,7 @@ fn parse_two_digit_or_one(text: &str) -> Option<u32> {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn parse_offset_token(token: &str) -> Option<i32> {
     let sign = match *token.as_bytes().first()? {
         b'+' => 1,
@@ -296,6 +300,7 @@ impl LegacyFields {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn process_time_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
     let (time_part, zone_part) = token
         .char_indices()
@@ -359,6 +364,7 @@ fn classify_date_part(part: &str, index: usize) -> Option<(i64, usize)> {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn parse_legacy_date_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
     if let Some(rest) = token.strip_prefix("-000000-") {
         let mut pieces = rest.split('-');
@@ -413,6 +419,7 @@ fn parse_legacy_date_token(token: &str, fields: &mut LegacyFields) -> Option<()>
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn process_zone_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
     for prefix in ["gmt", "utc", "ut"] {
         if let Some(rest) = token
@@ -433,6 +440,7 @@ fn process_zone_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn process_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
     if token.contains(':') {
         return process_time_token(token, fields);
@@ -469,6 +477,7 @@ fn process_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn apply_standalone_numbers(fields: &mut LegacyFields) {
     if fields.numbers.is_empty() {
         return;
@@ -497,6 +506,7 @@ fn apply_standalone_numbers(fields: &mut LegacyFields) {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn legacy_result(fields: LegacyFields, local_offset_ms: i32) -> Option<f64> {
     let raw_hour = fields.hour.unwrap_or(0);
     let hour = match fields.ampm {
@@ -539,6 +549,7 @@ fn legacy_result(fields: LegacyFields, local_offset_ms: i32) -> Option<f64> {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn parse_legacy(input: &str, local_offset_ms: i32) -> Option<f64> {
     let stripped = strip_comments(input);
     let mut fields = LegacyFields::default();
@@ -573,6 +584,7 @@ pub fn parse_date(input: &str) -> f64 {
 
 /// Parses an ECMAScript date string, treating zone-less times as local time with `offset_ms`.
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 pub fn parse_date_with_offset(input: &str, local_tz_offset_ms: i32) -> f64 {
     let trimmed = input.trim_matches(|c: char| c.is_ascii_whitespace());
     if trimmed.is_empty() {

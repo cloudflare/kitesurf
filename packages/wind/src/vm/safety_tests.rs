@@ -53,20 +53,24 @@ fn a_caught_panic_leaves_all_callers_their_registers() {
 
 #[test]
 fn fused_compare_reloads_after_value_of_allocates() {
-    let source = r#"
+    // The gc_zeal build collects before each object, so a shorter loop covers the same path.
+    let count = if cfg!(feature = "gc_zeal") { 200 } else { 5000 };
+    let source = format!(
+        r#"
         var count = 0, o;
-        var x = { valueOf: function () {
-            for (var i = 0; i < 5000; i++) { o = { v: i }; }
+        var x = {{ valueOf: function () {{
+            for (var i = 0; i < {count}; i++) {{ o = {{ v: i }}; }}
             count++;
             return 10;
-        } };
+        }} }};
         var loops = 0;
-        while (x < 5) { loops++; }
+        while (x < 5) {{ loops++; }}
         [loops, count, o.v].join();
-    "#;
+    "#
+    );
     assert_eq!(
-        crate::eval_fresh(source).expect("fused compare"),
-        "0,1,4999"
+        crate::eval_fresh(&source).expect("fused compare"),
+        format!("0,1,{}", count - 1)
     );
 }
 

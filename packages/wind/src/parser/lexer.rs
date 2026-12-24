@@ -14,6 +14,7 @@ use crate::parser::PError as JsError;
 use crate::error::Span;
 use crate::parser::ast::RegExpFlags;
 
+#[optimize(size)]
 fn syntax_at(message: &'static str, start: usize, end: usize) -> JsError {
     JsError::syntax(message, Span::new(start as u32, end as u32))
 }
@@ -454,6 +455,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// True when `source[..end]` holds only whitespace and line-free block comments.
+    #[optimize(size)]
     fn first_line_trivia_only(&self, end: usize) -> bool {
         let bytes = &self.bytes[..end];
         let mut pos = 0usize;
@@ -526,6 +528,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Re-lexes a RegExp literal starting at the current position (a `/`).
+    #[optimize(size)]
     pub fn lex_regexp(&mut self) -> Result<Token, JsError> {
         let start = self.pos as usize;
         let token = literals::lex_regexp(self)?;
@@ -541,6 +544,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Scans a template continuation after a `}` at `after_brace`.
+    #[optimize(size)]
     pub fn lex_template_continuation(&mut self, after_brace: usize) -> Result<Token, JsError> {
         self.pos = after_brace as u32;
         strings::lex_template_continue(self, after_brace)

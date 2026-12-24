@@ -194,7 +194,7 @@ impl HostHooks<Vm> for TzHost {
 
 #[test]
 fn date_shortcuts_respect_host_timezone_offset() {
-    let mut realm = Realm::new_unshared().expect("realm");
+    let mut realm = Realm::new().expect("realm");
     let mut host = TzHost {
         offset_ms: Cell::new(3_600_000),
     };
@@ -713,7 +713,7 @@ impl HostHooks<Vm> for HostBytes {
 
 #[test]
 fn dataview_float64_shortcuts_use_host_buffers() {
-    let mut realm = Realm::new_unshared().expect("realm");
+    let mut realm = Realm::new().expect("realm");
     let mut host = HostBytes {
         bytes: RefCell::new(vec![0; 16]),
         reads: Cell::new(0),

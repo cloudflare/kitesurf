@@ -5,7 +5,7 @@
 use crate::builtins::date::cache as date_cache;
 use crate::builtins::typed_array::view::{buffer_info, buffer_is_immutable, view_parts};
 use crate::builtins::typed_array_ops::TypedArrayKind;
-use crate::builtins::{math_ops, number_ops, string_ops};
+use crate::builtins::{date_math, math_ops, number_ops, string_ops};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::string::Text;
@@ -65,6 +65,25 @@ pub(super) fn date_time(vm: &Vm, this: Value) -> Option<f64> {
     let id = this.as_object()?;
     let header = vm.heap.header(id);
     (header.kind == ObjectKind::Date).then(|| f64::from_bits(header.payload))
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn date_set_time(vm: &mut Vm, this: Value, time: Value) -> Value {
+    let Some(id) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    if vm.heap.kind_of(id) != ObjectKind::Date {
+        return Value::EMPTY;
+    }
+    let Some(time) = time.as_f64() else {
+        return Value::EMPTY;
+    };
+    let clipped = date_math::time_clip(time);
+    let mut header = vm.heap.header(id);
+    header.payload = clipped.to_bits();
+    vm.heap.set_header(id, &header);
+    number(clipped)
 }
 
 #[inline(never)]

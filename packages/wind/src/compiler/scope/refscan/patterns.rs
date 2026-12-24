@@ -24,6 +24,7 @@ struct Walk<'a> {
 
 /// Lets go of the checks of names in `pat` that nothing reads before they have a value. Without
 /// this they last until the end of the declaration. `value` is what the pattern takes apart.
+#[optimize(size)]
 pub(super) fn drop_needless_checks(
     arena: &AstArena,
     (pat, value): (PatId, ExprId),
@@ -59,6 +60,7 @@ pub(super) fn drop_needless_checks(
 
 /// Whether the heritage or a computed key of a class refers to its name. Nothing else in a class
 /// can run before the name has its value.
+#[optimize(size)]
 pub(crate) fn reads_class_name_early(
     arena: &AstArena,
     class: ClassId,
@@ -82,6 +84,7 @@ pub(crate) fn reads_class_name_early(
 
 impl Walk<'_> {
     /// Visits a pattern that takes `value` apart, which is its default if it has one.
+    #[optimize(size)]
     fn pattern(&mut self, pat: PatId, value: ExprId) {
         if pat.is_none() {
             return;
@@ -106,6 +109,7 @@ impl Walk<'_> {
         self.run_before(first, value);
     }
 
+    #[optimize(size)]
     fn property(&mut self, prop: &PatProp) {
         match prop {
             PatProp::KeyValue { key, value } => {
@@ -125,6 +129,7 @@ impl Walk<'_> {
 
     /// Accounts for `value`, which stands behind the names from `first` on but runs before they
     /// get their values. One that it refers to is only ready behind it.
+    #[optimize(size)]
     fn run_before(&mut self, first: usize, value: ExprId) {
         if value.is_none() {
             return;

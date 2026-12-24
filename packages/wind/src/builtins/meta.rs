@@ -143,6 +143,7 @@ fn new_native(
 }
 
 /// Registers a non-constructor builtin method and installs its attributes.
+#[inline(never)]
 #[optimize(size)]
 pub(crate) fn install_method(
     vm: &mut Vm,
