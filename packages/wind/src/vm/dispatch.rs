@@ -1053,23 +1053,22 @@ impl Vm {
                         pc = ipc.wrapping_add(2);
                         continue;
                     } else if op_byte == ExtOp::Yield as u8
-                        && let Some(caller) = super::iter::yield_parked_fast(
+                        && let Some(next_pc) = super::iter::yield_parked_fast(
                             self,
                             word,
                             pin.reg(usize::from(payload as u8)),
-                            pin.index(ipc),
+                            ipc,
                         )
                     {
-                        pin = caller.pin;
-                        pc = caller.pc;
+                        pin = self.parked_gen.caller_pin();
+                        pc = next_pc.as_ptr().cast_const();
                         continue;
                     } else if op_byte == ExtOp::IterStep as u8
-                        && self.parked_gen.is_some()
-                        && let Some(gen_frame) =
-                            super::iter::resume_parked_fast(self, word, payload, pin.index(ipc))
+                        && self.parked_gen.is_parked()
+                        && let Some(next_pc) = super::iter::resume_parked_fast(self, ipc)
                     {
-                        pin = gen_frame.pin;
-                        pc = gen_frame.pc;
+                        pin = self.parked_gen.gen_pin();
+                        pc = next_pc.as_ptr().cast_const();
                         continue;
                     } else if op_byte == ExtOp::IterStep as u8
                         && pin.reg(usize::from(decode_bx(word) >> 8)).is_object()

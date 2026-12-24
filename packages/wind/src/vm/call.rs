@@ -158,7 +158,11 @@ pub(crate) fn pop_frame_cleanup(vm: &mut Vm, frame: CallFrame) {
         frame.has_cold(),
         frame.cold_idx,
     );
-    if frame.has_flag(super::frame::FRAME_HAS_PARKED) {
+    if frame.has_flag(super::frame::FRAME_HAS_PARKED)
+        || vm
+            .parked_gen
+            .is_running_at(vm.frames.len().saturating_sub(1))
+    {
         super::iter::spill_parked(vm);
     }
     vm.frames.pop();
