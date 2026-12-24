@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::paint::font_container::{inflate_font_container, FontContainer, MAX_DECOMPRESSED_FONT_BYTES};
-use crate::paint::scene_record::{blob_content_hash, font_data_key, fx_hash_u64, remember_blob_hash};
+use crate::paint::scene_record::{blob_content_hash, font_data_key, fx_hash_u64};
 use peniko::Blob;
 use wave_text::fonts::{
     decode_font_blob, FontFaceDescriptors as WaveFontFaceDescriptors, FontId as WaveFontId,
@@ -62,6 +62,8 @@ struct StyloFontMetricsCache {
 struct FontState {
     script_fonts_registered: RefCell<HashSet<&'static str>>,
     font_asset_hashes: RefCell<HashMap<u64, &'static str>>,
+    /// UA faces whose hashes are not in `font_asset_hashes` yet, in reverse profile order.
+    pending_ua_faces: RefCell<Vec<(WaveFontId, u32, &'static str)>>,
     // Dedupe author FontFace registrations across repeated load() calls so
     // identical faces do not accumulate duplicate faces in the shared registry.
     author_face_keys: RefCell<HashSet<(String, u32, u8, u64)>>,
@@ -143,6 +145,7 @@ fn reset_shared_wave_fonts() {
         s.wave_script_families.borrow_mut().clear();
         s.author_lazy.borrow_mut().clear();
         s.author_face_keys.borrow_mut().clear();
+        s.pending_ua_faces.borrow_mut().clear();
         s.script_fonts_registered.borrow_mut().clear();
         *s.stylo_metrics.borrow_mut() = StyloFontMetricsCache::default();
     });
@@ -1283,32 +1286,28 @@ fn note_font_asset(bytes: &[u8], path: &'static str) {
     note_font_asset_hash(fx_hash_u64(bytes), 0, path);
 }
 
-/// Seed the scene's blob-hash cache with the registered UA faces so painting never rehashes
-/// their bytes. A face the registry copied or decompressed is hashed once here instead.
-#[inline(never)]
-fn seed_ua_blob_hashes(raw: Vec<(usize, usize, u64, &'static str)>) {
-    for (ptr, len, hash, path) in raw {
-        let entries = FONT_STATE.with(|s| s.wave_path_ids.borrow().get(path).cloned());
-        let Some(entries) = entries else {
-            continue;
-        };
-        for (id, face_index) in entries {
-            with_wave_font_registry(|reg| {
-                let Some((blob, _)) = reg.font_blob(id) else {
-                    return;
-                };
-                if blob.data().as_ptr() as usize == ptr && blob.len() == len {
-                    remember_blob_hash(blob, hash);
-                } else {
-                    note_font_asset_hash(blob_content_hash(blob), face_index, path);
-                }
-            });
+/// Hash one pending UA face at a time until `hash` matches, so a page pays only for faces it
+/// asks about. `blob_content_hash` also seeds the scene's hash cache for the painted face.
+fn materialize_ua_face_hash(hash: u64) -> Option<&'static str> {
+    loop {
+        if let Some(name) = FONT_STATE.with(|s| s.font_asset_hashes.borrow().get(&hash).copied()) {
+            return Some(name);
+        }
+        let next = FONT_STATE.with(|s| s.pending_ua_faces.borrow_mut().pop());
+        let (id, face_index, path) = next?;
+        let blob_hash = with_wave_font_registry(|reg| {
+            reg.font_blob(id).map(|(blob, _)| blob_content_hash(blob))
+        });
+        if let Some(blob_hash) = blob_hash {
+            note_font_asset_hash(blob_hash, face_index, path);
         }
     }
 }
 
 pub(crate) fn font_asset_name_for_hash(hash: u64) -> Option<&'static str> {
-    FONT_STATE.with(|s| s.font_asset_hashes.borrow().get(&hash).copied())
+    FONT_STATE
+        .with(|s| s.font_asset_hashes.borrow().get(&hash).copied())
+        .or_else(|| materialize_ua_face_hash(hash))
 }
 
 /// Register fetched WOFF2 or raw OpenType emoji bytes in the shared registry.
@@ -1865,21 +1864,6 @@ pub(crate) struct UaFontBytes {
 }
 
 impl UaFontBytes {
-    fn slots(&self) -> [&[u8]; 10] {
-        [
-            &self.sans[0],
-            &self.sans[1],
-            &self.system[0],
-            &self.system[1],
-            &self.serif[0],
-            &self.serif[1],
-            &self.serif[2],
-            &self.georgia[0],
-            &self.georgia[1],
-            &self.mono,
-        ]
-    }
-
     fn slots_mut(&mut self) -> [&mut Vec<u8>; 10] {
         let [sans, sans_italic] = &mut self.sans;
         let [system, system_italic] = &mut self.system;
@@ -2021,29 +2005,27 @@ fn wave_register_ua_font_set(mut faces: UaFontBytes, profile: &str) -> bool {
             *slot = maybe_strip_for_session(std::mem::take(slot));
         }
     }
-    let raw_hashes = note_ua_face_hashes(&faces, profile);
     wave_populate_ua_fonts(faces, profile);
-    seed_ua_blob_hashes(raw_hashes);
+    defer_ua_face_hashes(profile);
     UA_FONT_PROFILE.with(|c| c.set(Some(profile)));
     UA_FONTS_REGISTERED.with(|c| c.set(true));
     true
 }
 
-#[inline(never)]
-fn note_ua_face_hashes(
-    faces: &UaFontBytes,
-    profile: &UaFontProfile,
-) -> Vec<(usize, usize, u64, &'static str)> {
-    let mut raw_hashes: Vec<(usize, usize, u64, &'static str)> = Vec::new();
-    for (bytes, path) in faces.slots().into_iter().zip(profile.paths_with_mono()) {
-        if bytes.is_empty() || path.is_empty() {
-            continue;
+/// Queue registered UA faces last-first so `pop` yields the first profile face on a lookup.
+fn defer_ua_face_hashes(profile: &UaFontProfile) {
+    FONT_STATE.with(|s| {
+        let paths = s.wave_path_ids.borrow();
+        let mut pending = s.pending_ua_faces.borrow_mut();
+        for path in profile.paths_with_mono().into_iter().rev() {
+            let Some(entries) = paths.get(path) else {
+                continue;
+            };
+            for &(id, face_index) in entries {
+                pending.push((id, face_index, path));
+            }
         }
-        let hash = fx_hash_u64(bytes);
-        note_font_asset_hash(hash, 0, path);
-        raw_hashes.push((bytes.as_ptr() as usize, bytes.len(), hash, path));
-    }
-    raw_hashes
+    });
 }
 
 #[cfg(test)]
@@ -2082,6 +2064,34 @@ mod tests {
                 Some('H')
             )
             .is_some());
+    }
+
+    #[test]
+    fn ua_face_hashes_wait_for_first_lookup() {
+        reset_shared_wave_fonts();
+        FONT_STATE.with(|s| s.font_asset_hashes.borrow_mut().clear());
+        let sans = NOTO_SANS_TEST_BYTES.to_vec();
+        let sans_key = font_data_key(fx_hash_u64(&sans), 0);
+        assert!(register_ua_fonts(
+            sans,
+            NOTO_SANS_ITALIC_TEST_BYTES.to_vec(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            "noto",
+        ));
+        assert!(!FONT_STATE.with(|s| s.font_asset_hashes.borrow().contains_key(&sans_key)));
+        assert_eq!(
+            font_asset_name_for_hash(sans_key),
+            Some("/fonts/NotoSans.ttf")
+        );
+        reset_shared_wave_fonts();
+        FONT_STATE.with(|s| s.font_asset_hashes.borrow_mut().clear());
     }
 
     #[test]
