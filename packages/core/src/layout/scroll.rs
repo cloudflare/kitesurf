@@ -271,6 +271,25 @@ pub(crate) struct ScrollInfo {
     stop_scroll_chain_y: bool,
 }
 
+impl ScrollInfo {
+    fn all_finite(&self) -> bool {
+        [
+            self.scroll_top,
+            self.scroll_left,
+            self.scroll_width,
+            self.scroll_height,
+            self.client_width,
+            self.client_height,
+            self.client_top,
+            self.client_left,
+            self.content_width,
+            self.content_height,
+        ]
+        .iter()
+        .all(|value| value.is_finite())
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct ScrollOffset {
     x: f64,
@@ -608,6 +627,7 @@ impl DomHandle {
     )]
     pub fn node_scroll_info(&self, node_id: u32) -> Result<JsValue, JsError> {
         match self.read_scroll_info(node_id) {
+            Some(i) if i.all_finite() => crate::json_js::to_js(&i),
             Some(i) => serde_wasm_bindgen::to_value(&i).map_err(|e| JsError::new(&e.to_string())),
             None => Ok(JsValue::NULL),
         }
@@ -629,6 +649,7 @@ impl DomHandle {
     )]
     pub fn set_node_scroll_offset(&self, node_id: u32, x: f64, y: f64) -> Result<JsValue, JsError> {
         match self.write_scroll_offset(node_id, x, y) {
+            Some(o) if o.x.is_finite() && o.y.is_finite() => crate::json_js::to_js(&o),
             Some(o) => serde_wasm_bindgen::to_value(&o).map_err(|e| JsError::new(&e.to_string())),
             None => Ok(JsValue::NULL),
         }

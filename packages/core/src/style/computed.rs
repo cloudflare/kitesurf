@@ -510,9 +510,7 @@ impl CdpComputedProp {
 
 fn props_js(props: Option<Vec<CdpComputedProp>>) -> Result<JsValue, JsError> {
     match props {
-        Some(props) => {
-            serde_wasm_bindgen::to_value(&props).map_err(|e| JsError::new(&e.to_string()))
-        }
+        Some(props) => crate::json_js::to_js(&props),
         None => Ok(JsValue::NULL),
     }
 }

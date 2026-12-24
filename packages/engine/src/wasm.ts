@@ -80,6 +80,9 @@ function ensureInit(): void {
   initialized = true;
 }
 
+// Bytes fed to the wasm parser per call, so a document never sits in wasm memory whole.
+const DOM_PARSE_FEED_BYTES = 64 * 1024;
+
 // `scripting` is on for a document whose scripts run, so its <noscript> stays inert; it is off
 // for frames whose scripts were stripped, which keep their fallback content.
 export function createDom(
@@ -89,17 +92,19 @@ export function createDom(
   defaultStyle?: string,
 ): DomHandle {
   ensureInit();
-  if (defaultStyle) {
-    const parse = new DomParse(baseUrl, scripting, undefined, undefined);
-    try {
+  const parse = new DomParse(baseUrl, scripting, undefined, undefined);
+  try {
+    if (defaultStyle) {
       parse.setDefaultStyle(defaultStyle);
-      parse.feed(new TextEncoder().encode(html));
-      return parse.finish();
-    } finally {
-      parse.free();
     }
+    const bytes = new TextEncoder().encode(html);
+    for (let offset = 0; offset < bytes.byteLength; offset += DOM_PARSE_FEED_BYTES) {
+      parse.feed(bytes.subarray(offset, offset + DOM_PARSE_FEED_BYTES));
+    }
+    return parse.finish();
+  } finally {
+    parse.free();
   }
-  return scripting ? DomHandle.scripted(html, baseUrl) : new DomHandle(html, baseUrl);
 }
 
 setDomFactory((html, baseUrl) => createDom(html, baseUrl, true));

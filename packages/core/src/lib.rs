@@ -24,6 +24,7 @@ use wave_doc::SvgUpdate;
 mod backend;
 mod dom;
 mod js;
+mod json_js;
 #[cfg(target_arch = "wasm32")]
 mod boa_code_store;
 #[cfg(any(target_arch = "wasm32", test))]

@@ -78,6 +78,47 @@ pub(crate) struct Rect {
     pub(crate) has_box: Option<bool>,
 }
 
+/// A rect widened to f64 so JSON round-trips to the same JS number as `JsValue::from(f32)`.
+#[derive(Serialize)]
+struct JsonRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    #[serde(rename = "hasBox", skip_serializing_if = "Option::is_none")]
+    has_box: Option<bool>,
+}
+
+impl JsonRect {
+    fn from_rect(rect: &Rect) -> Option<Self> {
+        let finite = [rect.x, rect.y, rect.width, rect.height]
+            .iter()
+            .all(|value| value.is_finite());
+        finite.then(|| Self {
+            x: f64::from(rect.x),
+            y: f64::from(rect.y),
+            width: f64::from(rect.width),
+            height: f64::from(rect.height),
+            has_box: rect.has_box,
+        })
+    }
+}
+
+fn rect_to_js(rect: &Rect) -> Result<JsValue, JsError> {
+    match JsonRect::from_rect(rect) {
+        Some(json) => crate::json_js::to_js(&json),
+        None => serde_wasm_bindgen::to_value(rect).map_err(|e| JsError::new(&e.to_string())),
+    }
+}
+
+fn rects_to_js(rects: &[Rect]) -> Result<JsValue, JsError> {
+    let json: Option<Vec<JsonRect>> = rects.iter().map(JsonRect::from_rect).collect();
+    match json {
+        Some(json) => crate::json_js::to_js(&json),
+        None => serde_wasm_bindgen::to_value(rects).map_err(|e| JsError::new(&e.to_string())),
+    }
+}
+
 /// Left, top, width and height from the corner of the screen. They are doubles, so that the edges
 /// that PageScript adds up are the ones that layout has.
 type ViewportRect = [f64; 4];
@@ -1216,6 +1257,14 @@ pub(crate) struct OffsetMetrics {
     pub(crate) height: f64,
 }
 
+impl OffsetMetrics {
+    fn all_finite(&self) -> bool {
+        [self.parent, self.top, self.left, self.width, self.height]
+            .iter()
+            .all(|value| value.is_finite())
+    }
+}
+
 #[wasm_bindgen]
 impl DomHandle {
     #[wasm_bindgen(js_name = "setLayoutMode")]
@@ -1261,8 +1310,7 @@ impl DomHandle {
     )]
     pub fn get_bounding_client_rect(&self, node_id: u32) -> Result<JsValue, JsError> {
         if self.layout_mode.get() == LayoutMode::Off {
-            return serde_wasm_bindgen::to_value(&Rect::ZERO)
-                .map_err(|e| JsError::new(&e.to_string()));
+            return rect_to_js(&Rect::ZERO);
         }
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
@@ -1279,7 +1327,7 @@ impl DomHandle {
         }));
         drop(doc);
         let rect = rect_result.unwrap_or(Rect::ZERO);
-        serde_wasm_bindgen::to_value(&rect).map_err(|e| JsError::new(&e.to_string()))
+        rect_to_js(&rect)
     }
 
     /// Per-line content rects for `DOM.getContentQuads`: one rect per line box
@@ -1287,8 +1335,7 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "getContentRects", unchecked_return_type = "KsLayoutRect[]")]
     pub fn get_content_rects(&self, node_id: u32) -> Result<JsValue, JsError> {
         if self.layout_mode.get() == LayoutMode::Off {
-            return serde_wasm_bindgen::to_value(&Vec::<Rect>::new())
-                .map_err(|e| JsError::new(&e.to_string()));
+            return rects_to_js(&[]);
         }
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
@@ -1301,7 +1348,7 @@ impl DomHandle {
         }))
         .unwrap_or_default();
         drop(doc);
-        serde_wasm_bindgen::to_value(&rects).map_err(|e| JsError::new(&e.to_string()))
+        rects_to_js(&rects)
     }
 
     /// ResizeObserver's two boxes in one call: `[contentWidth, contentHeight, borderWidth,
@@ -1394,6 +1441,7 @@ impl DomHandle {
     )]
     pub fn offset_metrics(&self, node_id: u32) -> Result<JsValue, JsError> {
         match self.offset_metrics_for(node_id) {
+            Some(metrics) if metrics.all_finite() => crate::json_js::to_js(&metrics),
             Some(metrics) => {
                 serde_wasm_bindgen::to_value(&metrics).map_err(|e| JsError::new(&e.to_string()))
             }

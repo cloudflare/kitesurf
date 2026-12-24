@@ -153,7 +153,7 @@ fn budget_error_json(error: Option<SubtreeBudgetError>) -> Result<JsValue, JsErr
     let Some(error) = error else {
         return Ok(JsValue::NULL);
     };
-    serde_wasm_bindgen::to_value(&error).map_err(|e| JsError::new(&e.to_string()))
+    crate::json_js::to_js(&error)
 }
 
 /// The reply-budget error for `root`'s subtree, when the document and handle map can be borrowed.
@@ -1521,7 +1521,7 @@ impl DomHandle {
         drop(node_handles);
         drop(doc);
         let node = cdp.ok_or_else(|| JsError::new("document node missing"))?;
-        serde_wasm_bindgen::to_value(&node).map_err(|e| JsError::new(&e.to_string()))
+        crate::json_js::to_js(&node)
     }
 
     /// `node_id` with its children to `depth` (negative for all), as CDP describes a node.
@@ -1546,9 +1546,7 @@ impl DomHandle {
         drop(node_handles);
         drop(doc);
         match cdp {
-            Some(node) => {
-                serde_wasm_bindgen::to_value(&node).map_err(|e| JsError::new(&e.to_string()))
-            }
+            Some(node) => crate::json_js::to_js(&node),
             None => Ok(JsValue::NULL),
         }
     }
@@ -1987,7 +1985,7 @@ impl DomHandle {
             &mut self.node_handles.borrow_mut(),
         )
         .ok_or_else(|| JsError::new("node not found"))?;
-        serde_wasm_bindgen::to_value(&info).map_err(|e| JsError::new(&e.to_string()))
+        crate::json_js::to_js(&info)
     }
 
     /// `nodeInfo`'s `attributes` and `attributeNamespaces` alone. The shim's attribute cache
@@ -2000,9 +1998,7 @@ impl DomHandle {
         match self.read_attribute_list(node_id) {
             NodeRead::Missing => Err(JsError::new("node not found")),
             NodeRead::Busy => Ok(JsValue::NULL),
-            NodeRead::Read(list) => {
-                serde_wasm_bindgen::to_value(&list).map_err(|e| JsError::new(&e.to_string()))
-            }
+            NodeRead::Read(list) => crate::json_js::to_js(&list),
         }
     }
 
@@ -2041,7 +2037,7 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "startupScan", unchecked_return_type = "KsStartupScan")]
     pub fn startup_scan(&self) -> Result<JsValue, JsError> {
         let scan = self.collect_startup_scan();
-        serde_wasm_bindgen::to_value(&scan).map_err(|e| JsError::new(&e.to_string()))
+        crate::json_js::to_js(&scan)
     }
 
     pub(crate) fn collect_startup_scan(&self) -> StartupScanResult {
@@ -2168,7 +2164,7 @@ impl DomHandle {
         let info = describe_node_identity(&doc, internal_id);
         drop(doc);
         let info = info.ok_or_else(|| JsError::new("node not found"))?;
-        serde_wasm_bindgen::to_value(&info).map_err(|e| JsError::new(&e.to_string()))
+        crate::json_js::to_js(&info)
     }
 
     // Integer code for common nodes so wrapper creation skips serde object decoding.

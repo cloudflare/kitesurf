@@ -498,6 +498,7 @@ pub(crate) struct CdpAttributeNamespace {
     qualified_name: String,
     #[serde(rename = "namespaceURI")]
     namespace_uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     prefix: Option<String>,
     #[serde(rename = "localName")]
     local_name: String,
@@ -1171,8 +1172,7 @@ fn describe_shadow_root(
 impl DomHandle {
     #[wasm_bindgen(js_name = "notRenderedNodeIds")]
     pub fn not_rendered_node_ids(&self) -> Result<JsValue, JsError> {
-        serde_wasm_bindgen::to_value(&self.not_rendered_ids())
-            .map_err(|e| JsError::new(&e.to_string()))
+        crate::json_js::to_js(&self.not_rendered_ids())
     }
 }
 

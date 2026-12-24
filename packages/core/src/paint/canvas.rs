@@ -120,8 +120,7 @@ impl DomHandle {
             src: &'a str,
         }
         let src = doc.attr(internal_id, &local_name!("src")).unwrap_or("");
-        let result = serde_wasm_bindgen::to_value(&SourceInfo { kind, src })
-            .map_err(|error| JsError::new(&error.to_string()));
+        let result = crate::json_js::to_js(&SourceInfo { kind, src });
         drop(doc);
         result
     }
