@@ -27,6 +27,7 @@ exports_files(
         "vitest.config.mts",
         "vitest.e2e.config.mts",
         "vitest.node.config.mts",
+        "vitest.node-tests.mts",
     ],
     visibility = ["//visibility:public"],
 )
@@ -322,6 +323,7 @@ js_test(
     args = ["--config", "vitest.node.config.mts"],
     data = [
         "vitest.node.config.mts",
+        "vitest.node-tests.mts",
         ":node_modules/vitest",
         ":srcs",
         "//packages/page-script:srcs",
@@ -341,6 +343,7 @@ js_test(
     chdir = package_name(),
     data = [
         "vitest.config.mts",
+        "vitest.node-tests.mts",
         ":node_modules/@cloudflare/vitest-plugin",
         ":node_modules/vitest",
         ":srcs",

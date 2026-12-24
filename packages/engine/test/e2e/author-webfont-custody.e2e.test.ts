@@ -20,6 +20,14 @@ const INK_POLL_INTERVAL_MS = 25;
 
 type InkBox = { w: number; h: number };
 
+async function redInkOnce(page: Page, y0: number, y1: number): Promise<InkBox | null> {
+  const shot = new Uint8Array(await page.screenshot({ type: "png" }));
+  const png = await decodePng(shot);
+  const found = bbox(png, y0, y1, (r, g, b) => r > 150 && g < 100 && b < 100);
+  if (found) return { w: found.w, h: found.h };
+  return null;
+}
+
 // Poll the screenshot for red ink until it matches, instead of sleeping a fixed 400 ms.
 async function redInkIn(
   page: Page,
@@ -28,16 +36,8 @@ async function redInkIn(
   isReady: (box: InkBox | null) => boolean,
 ): Promise<InkBox | null> {
   const deadline = Date.now() + INK_POLL_TIMEOUT_MS;
-  let box: InkBox | null = null;
   for (;;) {
-    const shot = new Uint8Array(await page.screenshot({ type: "png" }));
-    const png = await decodePng(shot);
-    const found = bbox(png, y0, y1, (r, g, b) => r > 150 && g < 100 && b < 100);
-    if (found) {
-      box = { w: found.w, h: found.h };
-    } else {
-      box = null;
-    }
+    const box = await redInkOnce(page, y0, y1);
     if (isReady(box) || Date.now() >= deadline) return box;
     await new Promise((r) => setTimeout(r, INK_POLL_INTERVAL_MS));
   }
@@ -66,18 +66,12 @@ test("author-font custody survives ack, relaunch and late canvas", async ({ page
   expect(first, "first paint has no webfont ink").not.toBeNull();
   if (!first) throw new Error("unreachable");
   expect(first.w).toBeGreaterThan(80);
-  const expected = first;
-  const matchesFirst = (box: InkBox | null): boolean => {
-    if (box === null) return false;
-    return box.w === expected.w && box.h === expected.h;
-  };
-
-  const second = await redInkIn(page, wf.top, wf.bottom, matchesFirst);
+  const second = await redInkOnce(page, wf.top, wf.bottom);
   expect(second, "post-ack paint lost the webfont").toEqual(first);
 
   const session = await page.createCDPSession();
   await session.send("Kitesurf.disposeRenderer");
-  const third = await redInkIn(page, wf.top, wf.bottom, matchesFirst);
+  const third = await redInkOnce(page, wf.top, wf.bottom);
   expect(third, "post-relaunch paint lost the webfont").toEqual(first);
 
   await page.evaluate(() => {

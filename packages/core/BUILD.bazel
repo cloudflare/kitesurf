@@ -74,6 +74,7 @@ filegroup(
 
 opt_deps_test(
     name = "core_test",
+    exec_properties = RUST,
     test = ":core_test_bin",
 )
 

@@ -29,12 +29,15 @@ def _opt_deps_test_impl(ctx):
     out = ctx.actions.declare_file(ctx.label.name)
     ctx.actions.symlink(output = out, target_file = src, is_executable = True)
     runfiles = ctx.runfiles(files = [src]).merge(dep[DefaultInfo].default_runfiles)
-    return [
+    providers = [
         DefaultInfo(
             executable = out,
             runfiles = runfiles,
         ),
     ]
+    if RunEnvironmentInfo in dep:
+        providers.append(dep[RunEnvironmentInfo])
+    return providers
 
 opt_deps_test = rule(
     implementation = _opt_deps_test_impl,
