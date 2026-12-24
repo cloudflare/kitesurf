@@ -140,26 +140,21 @@ pub(super) fn collect_sortable(
 }
 
 /// Sorts rooted values, none of them undefined, in the order in which V8 compares them.
+/// Plain JS comparators stay inside `run_u32` via `sort_in_loop` for both `sort` and `toSorted`.
 pub(super) fn sort_defined_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    values: &mut [Value],
+    values: &mut Vec<Value>,
     comparator: Value,
 ) -> R<()> {
+    if values.len() < 2 {
+        return Ok(());
+    }
     if !comparator.is_undefined() {
-        let this = Value::UNDEFINED;
-        return with_callback(vm, host, comparator, this, |vm, host, comparator| {
-            let mut error = None;
-            let sorted = power_sort_steps(values, |left, right| {
-                comparator.order_step(vm, host, left, right, &mut error)
-            });
-            if sorted {
-                Ok(())
-            } else {
-                Err(error
-                    .unwrap_or_else(|| err(ErrorKind::InternalError, "sort comparator failed")))
-            }
-        });
+        if crate::vm::sort_in_loop(vm, host, values, comparator)? {
+            return Ok(());
+        }
+        return sort_with_callback_slow(vm, host, values, comparator);
     }
     if values
         .iter()
@@ -170,6 +165,28 @@ pub(super) fn sort_defined_values(
         });
     }
     sort_primitives_by_text(vm, host, values)
+}
+
+#[cold]
+#[inline(never)]
+fn sort_with_callback_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    values: &mut [Value],
+    comparator: Value,
+) -> R<()> {
+    let this = Value::UNDEFINED;
+    with_callback(vm, host, comparator, this, |vm, host, comparator| {
+        let mut error = None;
+        let sorted = power_sort_steps(values, |left, right| {
+            comparator.order_step(vm, host, left, right, &mut error)
+        });
+        if sorted {
+            Ok(())
+        } else {
+            Err(error.unwrap_or_else(|| err(ErrorKind::InternalError, "sort comparator failed")))
+        }
+    })
 }
 
 /// Converting a primitive runs no page code, so each value is converted once.
@@ -457,5 +474,140 @@ mod tests {
             .expect_err("fuel 4");
         assert_eq!(error.message, FUEL_EXHAUSTED_MESSAGE);
         assert_eq!(engine.realm().vm.fuel, 0);
+    }
+
+    #[test]
+    fn in_loop_sort_and_to_sorted_cover_fast_and_slow_exits() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "(() => {
+                    const src = [];
+                    for (let i = 0; i < 200; i++) src.push((i * 73) % 200);
+                    const ts = src.toSorted((a, b) => a - b);
+                    const s1 = src.slice().sort((a, b) => a - b);
+                    return [
+                        src[0], src[1],
+                        ts.every((v, i) => v === i),
+                        s1.every((v, i) => v === i),
+                    ].join(',');
+                })()",
+                "0,73,true,true",
+            ),
+            (
+                "(() => [
+                    [3, 1, 2].sort((a, b) => (a - b) * 0.5).join(''),
+                    [3, 1, 2].sort(() => -0.0).join(''),
+                    [3, 1, 2].sort(() => NaN).join(''),
+                    [3, 1, 2].sort((a, b) => (a < b ? -Infinity : Infinity)).join(''),
+                ].join('|'))()",
+                "123|312|312|123",
+            ),
+            (
+                "(() => [
+                    [3, 1, 2].sort((a, b) => String(a - b)).join(''),
+                    [3, 1, 2].sort((a, b) => ({ valueOf() { return a - b } })).join(''),
+                    (() => { try { [2, 1].sort(() => Symbol()); return 'ok' } catch (e) { return e.name } })(),
+                    (() => { try { [2, 1].sort(() => 1n); return 'ok' } catch (e) { return e.name } })(),
+                ].join('|'))()",
+                "123|123|TypeError|TypeError",
+            ),
+            (
+                "(() => {
+                    let badDef = 0;
+                    const a4 = [5, 2, 4, 1, 3];
+                    a4.sort((x, y, d = 7) => { if (d !== 7) badDef++; d = 99; return x - y });
+                    let sloppyOk = 0, strictOk = 0;
+                    [3, 1, 2].sort(function (a, b) { if (this === globalThis) sloppyOk++; return a - b });
+                    [3, 1, 2].sort(function (a, b) { 'use strict'; if (this === undefined) strictOk++; return a - b });
+                    return [badDef, a4.join(''), sloppyOk > 0, strictOk > 0].join(',');
+                })()",
+                "0,12345,true,true",
+            ),
+            (
+                "(() => {
+                    const a5 = [4, 1, 3, 2];
+                    a5.sort(function () { return arguments[0] - arguments[1] });
+                    const b5 = [4, 1, 3, 2];
+                    b5.sort(function (a, b) { try { return 0 } finally { return a - b } });
+                    const caps = [];
+                    const c5 = [4, 1, 3, 2];
+                    c5.sort((a, b) => { caps.push(() => a); return a - b });
+                    return [a5.join(''), b5.join(''), c5.join(''), caps.map((f) => f()).join(',')].join('|');
+                })()",
+                "1234|1234|1234|1,3,3,2,2",
+            ),
+            (
+                "(() => {
+                    const outer = [5, 2, 4, 1, 3];
+                    let innerSum = 0;
+                    outer.sort((a, b) => {
+                        const t = [3, 1, 2].sort((x, y) => x - y);
+                        const u = [3, 1, 2].toSorted((x, y) => y - x);
+                        innerSum += t[0] + u[0];
+                        return a - b;
+                    });
+                    const outer2 = [4, 2, 3, 1];
+                    let vofSum = 0;
+                    outer2.sort((a, b) => ({
+                        valueOf() {
+                            const t = [2, 1].sort((x, y) => x - y);
+                            vofSum += t[0];
+                            return a - b;
+                        },
+                    }));
+                    return [outer.join(''), innerSum > 0, outer2.join(''), vofSum > 0].join('|');
+                })()",
+                "12345|true|1234|true",
+            ),
+            (
+                "(() => {
+                    const bound = [3, 1, 4, 2].sort(((sign, a, b) => (a - b) * sign).bind(null, -1)).join('');
+                    let proxyHits = 0;
+                    const prox = [3, 1, 4, 2].sort(new Proxy((a, b) => a - b, {
+                        apply(t, th, args) { proxyHits++; return Reflect.apply(t, th, args) },
+                    })).join('');
+                    const caught = [5, 2, 4, 1, 3].sort((a, b) => {
+                        try { throw 1 } catch {}
+                        return a - b;
+                    }).join('');
+                    const big = [];
+                    for (let i = 0; i < 600; i++) big.push((i * 397) % 600);
+                    let calls = 0;
+                    big.sort((a, b) => {
+                        calls++;
+                        if ((calls & 63) === 0) ({ k: calls });
+                        return a - b;
+                    });
+                    return [bound, prox, proxyHits > 0, caught, calls > 4096, big.every((v, i) => v === i)].join('|');
+                })()",
+                "4321|1234|true|12345|true|true",
+            ),
+            (
+                "(() => {
+                    const orig = [5, 3, 1, 4, 2];
+                    let threw = '';
+                    try {
+                        let n = 0;
+                        orig.toSorted((a, b) => { if (++n === 3) throw new RangeError('stop'); return a - b });
+                    } catch (e) { threw = e.name + ':' + e.message }
+                    return [threw, orig.join(',')].join(' / ');
+                })()",
+                "RangeError:stop / 5,3,1,4,2",
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(eval_fresh(source).expect(source), *expected, "{source}");
+        }
+        let mut engine = Engine::new().expect("engine");
+        assert_eq!(
+            engine
+                .eval_script(
+                    "const a = []; for (let i = 0; i < 200; i++) a.push({ v: (i * 73) % 200 }); \
+                     a.sort((x, y) => x.v - y.v); a.every((o, i) => o.v === i)"
+                )
+                .expect("object sort"),
+            "true"
+        );
+        assert_eq!(engine.realm().vm.heap.miscounted(), []);
     }
 }
