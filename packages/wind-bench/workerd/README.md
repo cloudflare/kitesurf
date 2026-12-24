@@ -27,3 +27,23 @@ Measured with workerd 1.20261217.1 (V8 16.0.141.12):
 - `handlers.mjs` runs in Node only: it samples the interpreter loop with `--prof`, reads V8's machine
   code of that function with its jump table, and prints time and instructions per opcode. It needs
   a build with names, `OPCODES` set to the opcode names in order, and a runner next to it.
+
+## The comparison with QuickJS and JavaScriptCore
+
+`scripts/` and the files next to this one are the whole of it, as they run today. They expect our
+folder layout, so take them as a pattern: paths, locks and the choice of a worktree need a change.
+
+- `scripts/build.sh NAME COMMIT` builds one commit with `lib.rs` and `BUILD.bazel.example` as the
+  package around the engine, with the allocator of that commit.
+- `scripts/ab.sh LOG REPETITIONS KERNELS ENGINES` writes the Bazel package with one test per
+  program and starts it with `--runs_per_test`. Each run gets one machine, the engines take turns
+  on it, and pairs are only made within one run. `octane`, `js` and `builtins` name the suites.
+- `NAME@warm` as an engine is a second instance of the same module after one pass.
+- `scripts/pairs.py LOG BASE OTHER...` prints the median of the changes within the pairs and how
+  many pairs were won. `mem.py` compares peaks, `behind.py LOG ENGINE RIVAL` lists what is slower.
+- The rivals run natively with the same number of iterations (`rival-wrap.mjs`, `qjsrun.js`,
+  `jscrun.js`), and only in new processes.
+
+Rivals: QuickJS `d73189dd` as built for zoo.js.org; JavaScriptCore 331443@main from
+webkitgtk.org/jsc-built-products/x86_64/release (bundles stay there for about a month), started
+with `--useJIT=0`; workerd 1.20261217.1.
