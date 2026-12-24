@@ -26,6 +26,7 @@ const NON_COLD_CALL = new RegExp(
     "vm::call::accessor::enter_field_init_resume$",
     "vm::ic_cold::elements::(?:get|set)_elem_by_name$",
     "vm::ic_cold::elements::(?:set_elem_slow|read_element)$",
+    "vm::packed::(?:get|set)_elem_slow$",
     "vm::indexed_ops::(?:get|set)_at_rest$",
     "vm::dispatch_cold::typed_(?:get|set)_view$",
     "vm::fast_ops::(?:append_array_element|set_lone_element)$",

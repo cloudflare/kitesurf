@@ -38,14 +38,24 @@ impl CallEntry {
 /// Holds raw chunk pointers; `chunks.evictions()` invalidates it and clones start empty.
 pub(crate) struct CallCache {
     code_epoch: u32,
-    entries: Box<[CallEntry; LEN]>,
+    entries: Option<Box<[CallEntry; LEN]>>,
 }
 
 impl CallCache {
     pub(crate) fn new() -> Self {
         Self {
             code_epoch: 0,
-            entries: Box::new([CallEntry::EMPTY; LEN]),
+            entries: Some(Box::new([CallEntry::EMPTY; LEN])),
+        }
+    }
+
+    /// Builds a zero-allocation placeholder cache for the static VM swap slot.
+    /// Leaves the entries box unallocated until a real VM fills it on demand.
+    #[cold]
+    pub(crate) fn empty_placeholder() -> Self {
+        Self {
+            code_epoch: 0,
+            entries: None,
         }
     }
 }
@@ -61,31 +71,27 @@ pub(super) fn lookup(vm: &mut Vm, chunk: ChunkId) -> Option<CallEntry> {
     let raw = chunk.0.get();
     let slot = (raw as usize) & MASK;
     let key = (u64::from(vm.chunks.evictions()) << 32) | u64::from(raw);
-    let cached = vm.call_cache.entries[slot];
-    if cached.key == key {
-        return Some(cached);
+    if let Some(entries) = vm.call_cache.entries.as_deref() {
+        let cached = entries[slot];
+        if cached.key == key {
+            return Some(cached);
+        }
     }
-    fill(vm, chunk, slot, key).then(|| vm.call_cache.entries[slot])
+    fill(vm, chunk, slot, key)
 }
 
+#[cold]
 #[inline(never)]
-fn fill(vm: &mut Vm, chunk: ChunkId, slot: usize, key: u64) -> bool {
+fn fill(vm: &mut Vm, chunk: ChunkId, slot: usize, key: u64) -> Option<CallEntry> {
     let evictions = vm.chunks.evictions();
-    if vm.call_cache.code_epoch != evictions {
-        vm.call_cache.entries.fill(CallEntry::EMPTY);
-        vm.call_cache.code_epoch = evictions;
-    }
-    let Some((entry, body)) = vm
+    let (entry, body) = vm
         .chunks
         .get_mut(chunk)
-        .and_then(|c| c.enter(Entry::CALLS | Entry::ASYNC_SYNC))
-    else {
-        return false;
-    };
+        .and_then(|c| c.enter(Entry::CALLS | Entry::ASYNC_SYNC))?;
     if body.lazy_id().is_some() {
-        return false;
+        return None;
     }
-    vm.call_cache.entries[slot] = CallEntry {
+    let filled = CallEntry {
         key,
         entry,
         body: core::ptr::from_ref(body).expose_provenance(),
@@ -93,7 +99,16 @@ fn fill(vm: &mut Vm, chunk: ChunkId, slot: usize, key: u64) -> bool {
         #[cfg(target_pointer_width = "32")]
         _pad: [0; 2],
     };
-    true
+    let entries = vm
+        .call_cache
+        .entries
+        .get_or_insert_with(|| Box::new([CallEntry::EMPTY; LEN]));
+    if vm.call_cache.code_epoch != evictions {
+        entries.fill(CallEntry::EMPTY);
+        vm.call_cache.code_epoch = evictions;
+    }
+    entries[slot] = filled;
+    Some(filled)
 }
 
 #[cfg(test)]

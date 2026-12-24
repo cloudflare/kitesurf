@@ -6,6 +6,67 @@
 
 use super::Heap;
 
+impl Heap {
+    /// Builds a zero-allocation placeholder heap for the static VM swap slot.
+    /// Every table stays empty so swapping never pins memory behind `Heap::cells`.
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    pub(crate) fn empty_placeholder() -> Self {
+        Self {
+            cells: Vec::new(),
+            marks: super::bits::BitSet::default(),
+            written: Vec::new(),
+            became_old: 0,
+            page_class: Vec::new(),
+            free_heads: [0; 4],
+            bump_next: [0; 4],
+            bump_end: [0; 4],
+            pages: super::pages::Pages::default(),
+            allocs_since_gc: [0; 4],
+            strings: crate::string::StringArena::empty_placeholder(),
+            key_strings: rustc_hash::FxHashMap::default(),
+            shapes: crate::shape::ShapeTable::empty_placeholder(),
+            symbols: super::Arena::empty_placeholder(),
+            bigints: super::Arena::empty_placeholder(),
+            elements: super::elements::ElementsArena::empty_placeholder(),
+            buffers: super::outside::Buffers::default(),
+            dicts: super::Arena::empty_placeholder(),
+            closures: super::Arena::empty_placeholder(),
+            upvalues: super::Arena::empty_placeholder(),
+            spare_lists: super::data::SpareLists::default(),
+            array_buffers: super::Arena::empty_placeholder(),
+            typed_arrays: super::Arena::empty_placeholder(),
+            maps: super::Arena::empty_placeholder(),
+            sets: super::Arena::empty_placeholder(),
+            weak_maps: super::Arena::empty_placeholder(),
+            weak_sets: super::Arena::empty_placeholder(),
+            weak_refs: super::Arena::empty_placeholder(),
+            finalization_registries: super::Arena::empty_placeholder(),
+            proxies: super::Arena::empty_placeholder(),
+            regexps: super::Arena::empty_placeholder(),
+            regexp_lookups: super::RegExpLookups::default(),
+            promises: super::Arena::empty_placeholder(),
+            native_slots: super::Arena::empty_placeholder(),
+            generators: super::Arena::empty_placeholder(),
+            arguments: super::Arena::empty_placeholder(),
+            stack_traces: super::Arena::empty_placeholder(),
+            stack_trace_objects: rustc_hash::FxHashMap::default(),
+            external: super::external::ExternalBinary::default(),
+            roots: crate::gc::RootStack::new(),
+            keep_during_job: Vec::new(),
+            pending_finalizations: Vec::new(),
+            live_bytes: 0,
+            last_room_request: (0, 0),
+            alloc_count: 0,
+            freed_count: 0,
+            gc_count: 0,
+            gc_threshold: super::MIN_GC_THRESHOLD,
+            pace: super::pace::Pace::default(),
+        }
+    }
+}
+
 impl Clone for Heap {
     #[inline(never)]
     #[optimize(size)]

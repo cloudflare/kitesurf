@@ -904,9 +904,9 @@ pub(crate) fn typeof_value(vm: &mut Vm, value: Value) -> Value {
     type_name(vm, index)
 }
 
-/// Whether `typeof value` is `TYPE_NAMES[index]`. The interpreter loop calls this, as the answer
-/// for an object would be too much code there.
-#[inline(never)]
+/// Kept inlined into `run_u32` as `wasm-opt` did before `run_u32_slow` added a second caller.
+/// Inlining lets the `cells` load fold to a constant `.bss` address without a call clobber.
+#[inline(always)]
 pub(super) fn has_type(vm: &Vm, value: Value, index: u16) -> bool {
     type_of_value(vm, value) == usize::from(index)
 }

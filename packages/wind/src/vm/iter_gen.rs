@@ -515,7 +515,7 @@ fn run_prologue_frame_inner(
         frame.flags |= FRAME_HAS_COLD;
         frame.cold_idx = cold_idx;
     }
-    while let RunStep::TierUpYield = vm.run_u32(host) {}
+    while let RunStep::TierUpYield = vm.run_bytecode(host) {}
     let outcome = if let Some(error) = vm.pending_error.take() {
         vm.pending_throw = None;
         Err(error)

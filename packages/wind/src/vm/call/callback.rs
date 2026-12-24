@@ -218,7 +218,7 @@ impl Callback {
             vm.safe_point(host);
         }
         let roots = vm.heap.roots.len();
-        let step = vm.run_u32(host);
+        let step = vm.run_bytecode(host);
         vm.heap.roots.truncate(roots);
         let RunStep::Return(value) = step else {
             return self.finish_order_slow(vm, host, roots, error);
@@ -286,7 +286,7 @@ impl Callback {
         error: &mut Option<JsError>,
     ) -> OrderStep {
         loop {
-            let step = vm.run_u32(host);
+            let step = vm.run_bytecode(host);
             vm.heap.roots.truncate(roots);
             let RunStep::Return(value) = step else {
                 continue;
@@ -410,51 +410,55 @@ pub(crate) fn with_callback<T>(
     this: Value,
     body: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, &Callback) -> Result<T, JsError>,
 ) -> Result<T, JsError> {
-    vm.clear_pending_thrown();
-    let base = vm.enter_roots();
-    vm.root_temp(callee);
-    vm.root_temp(this);
-    let direct = Direct::new(vm, callee, this).filter(|_| vm.enter_stack_guard(1));
-    let entered = direct.is_some();
-    let callers = vm.frames.len();
-    let callback = Callback {
-        callee,
-        this,
-        direct,
-        callers,
-    };
-    let mut guard = LoopGuard {
-        run: VmRunGuard::new(vm, callers),
-        entered,
-    };
-    let result = body(guard.run.vm, host, &callback);
-    callback.release(guard.run.vm);
-    guard.run.armed = false;
-    drop(guard);
-    vm.exit_roots(base);
-    result
+    super::super::slot::with_slot(vm, |vm| {
+        vm.clear_pending_thrown();
+        let base = vm.enter_roots();
+        vm.root_temp(callee);
+        vm.root_temp(this);
+        let direct = Direct::new(vm, callee, this).filter(|_| vm.enter_stack_guard(1));
+        let entered = direct.is_some();
+        let callers = vm.frames.len();
+        let callback = Callback {
+            callee,
+            this,
+            direct,
+            callers,
+        };
+        let mut guard = LoopGuard {
+            run: VmRunGuard::new(vm, callers),
+            entered,
+        };
+        let result = body(guard.run.vm, host, &callback);
+        callback.release(guard.run.vm);
+        guard.run.armed = false;
+        drop(guard);
+        vm.exit_roots(base);
+        result
+    })
 }
 
 /// Holds one root frame, panic guard and stack-guard entry across a microtask drain.
-/// Plain reaction handlers then push frames directly without re-entering `call_value`.
+/// Parking `vm` in the static slot once avoids swapping on every promise reaction.
 pub(crate) fn with_microtask_drain<T>(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     body: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, bool) -> Result<T, JsError>,
 ) -> Result<T, JsError> {
-    vm.clear_pending_thrown();
-    let base = vm.enter_roots();
-    let guarded = vm.enter_stack_guard(1);
-    let callers = vm.frames.len();
-    let mut guard = LoopGuard {
-        run: VmRunGuard::new(vm, callers),
-        entered: guarded,
-    };
-    let result = body(guard.run.vm, host, guarded);
-    guard.run.armed = false;
-    drop(guard);
-    vm.exit_roots(base);
-    result
+    super::super::slot::with_slot(vm, |vm| {
+        vm.clear_pending_thrown();
+        let base = vm.enter_roots();
+        let guarded = vm.enter_stack_guard(1);
+        let callers = vm.frames.len();
+        let mut guard = LoopGuard {
+            run: VmRunGuard::new(vm, callers),
+            entered: guarded,
+        };
+        let result = body(guard.run.vm, host, guarded);
+        guard.run.armed = false;
+        drop(guard);
+        vm.exit_roots(base);
+        result
+    })
 }
 
 /// Calls a plain reaction handler in the loop when the stack guard and cache allow it.
@@ -504,7 +508,7 @@ fn run_reaction_frame(
 ) -> Result<Value, Value> {
     let roots = vm.heap.roots.len();
     loop {
-        let step = vm.run_u32(host);
+        let step = vm.run_bytecode(host);
         vm.heap.roots.truncate(roots);
         let RunStep::Return(value) = step else {
             continue;

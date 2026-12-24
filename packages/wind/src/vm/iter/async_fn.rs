@@ -123,7 +123,7 @@ fn failure(vm: &mut Vm, callers: usize) -> Turn {
 /// below it, so one more than that afterwards means that it waits.
 fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callers: usize, task: Option<Task>) -> Turn {
     let value = loop {
-        if let RunStep::Return(value) = vm.run_u32(host) {
+        if let RunStep::Return(value) = vm.run_bytecode(host) {
             break value;
         }
     };

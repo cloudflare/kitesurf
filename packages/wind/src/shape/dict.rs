@@ -52,6 +52,24 @@ const REMOVED: DictEntry = DictEntry {
     setter: Value::UNDEFINED,
 };
 
+impl super::ShapeTable {
+    /// Builds a zero-allocation placeholder shape table for the static VM swap slot.
+    /// Avoids preallocating the 64-shape buffer behind `Heap::cells`.
+    #[cold]
+    pub(crate) fn empty_placeholder() -> Self {
+        Self {
+            shapes: Vec::new(),
+            names: Vec::new(),
+            symbols: hashbrown::HashSet::with_hasher(rustc_hash::FxBuildHasher),
+            proto_epochs: [0; super::PROTO_EPOCH_BUCKETS],
+            global_proto_epoch: 0,
+            own_accessor_epoch: 0,
+            shapes_for_deletes: super::MAX_SHAPES_FOR_DELETES,
+            extra_bytes: 0,
+        }
+    }
+}
+
 fn hash_atom(atom: Atom) -> u64 {
     FxBuildHasher.hash_one(atom)
 }

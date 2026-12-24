@@ -274,9 +274,9 @@ pub(super) fn find_clause(vm: &mut Vm, first: u32, mask: u32, value: Value) -> u
     }
 }
 
-/// Runs `LoadPrims`. The compiled loop over the registers would be larger inside the
-/// interpreter than all that it saves there.
-#[inline(never)]
+/// Must stay inlined into `run_u32` even with `run_u32_slow` present as a second caller.
+/// An uninlined call on this unconditional switch arm makes TurboFan spill `pc` and memory.
+#[inline(always)]
 pub(super) fn load_prims(vm: &mut Vm, word: u32) {
     let first = vm.top_reg_base() + usize::from(decode_a(word));
     let value = match decode_c(word) {
