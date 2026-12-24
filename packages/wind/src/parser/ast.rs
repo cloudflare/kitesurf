@@ -597,6 +597,7 @@ pub struct FunctionAst {
     pub mentions_arguments: bool,
     /// Reads `new.target` here or in an inner arrow.
     pub mentions_new_target: bool,
+    pub mentions_super: bool,
     pub has_direct_eval: bool,
     pub has_var: bool,
     pub lazy: LazyBits,

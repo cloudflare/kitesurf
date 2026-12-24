@@ -10,7 +10,8 @@ use super::ic::{RawView, is_own, view_own};
 use super::{OpResult, Vm, exception, ops};
 use crate::builtins::number_ops::to_int32;
 use crate::compiler::bytecode::{
-    CompareTest, Opcode, PRIM_NULLISH, PRIM_TYPE, PrimKind, decode_a, decode_b, decode_c, number,
+    CompareTest, Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH, PRIM_TYPE, PrimKind, decode_a,
+    decode_b, decode_c, number,
 };
 use crate::compiler::case_table::find_case;
 use crate::error::JsError;
@@ -62,6 +63,7 @@ pub(super) fn follow_get_prop(vm: &Vm, pin: Pin, view: RawView, pc: *const u32) 
 pub(super) fn is_prim(vm: &Vm, value: Value, prim: u16) -> bool {
     match prim {
         PRIM_NULLISH => value.is_loosely_nullish(),
+        PRIM_STRICT_NULLISH => value.is_nullish(),
         0 => value.is_undefined(),
         1 => value.is_null(),
         2 => value.to_bits() == Value::FALSE.to_bits(),

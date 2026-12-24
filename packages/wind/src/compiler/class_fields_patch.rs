@@ -99,6 +99,13 @@ pub(super) fn insert_fields_after_super(
                     }
                 }
             }
+            Opcode::Ext if decode_a(header) == ExtOp::FindScope as u8 => {
+                if new_pc + 1 < new_code.len() {
+                    debug_assert!((1..=i64::from(u8::MAX)).contains(&delta));
+                    new_code[new_pc + 1] =
+                        (new_code[new_pc + 1] & 0x00FF_FFFF) | ((delta as u32) << 24);
+                }
+            }
             _ => {
                 if new_pc + 1 < new_code.len() {
                     new_code[new_pc + 1] =

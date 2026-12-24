@@ -77,6 +77,7 @@ impl Clone for Vm {
             private_names: self.private_names.clone(),
             proposals: self.proposals,
             can_block: self.can_block,
+            has_dynamic_binding: self.has_dynamic_binding,
         }
     }
 }

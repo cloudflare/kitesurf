@@ -40,6 +40,8 @@ mod global_declarations;
 #[path = "with_env.rs"]
 mod with_env;
 
+pub(super) use with_env::skip_empty_scope_step;
+
 use define::{define_accessor_prop, define_computed_prop, define_data_prop};
 
 pub(super) use direct_eval::{
@@ -178,9 +180,6 @@ fn step_ext(
         }
         super::call::store_pc(vm, *pc);
         return yield_op(vm, host, ExtOp::Yield, args, instr_pc, base);
-    }
-    if op_byte == ExtOp::FindScope as u8 && with_env::skip_empty_scope(vm, base, args) {
-        return ExtOutcome::Continue;
     }
     super::call::store_pc(vm, *pc);
     if op_byte == ExtOp::IterStep as u8 {
@@ -588,7 +587,7 @@ fn run_scope(
     op: ExtOp,
     args: ExtArgs,
     instr_pc: u32,
-    _pc: &mut u32,
+    pc: &mut u32,
     base: usize,
 ) -> Step {
     let reg = args.reg0();
@@ -632,7 +631,7 @@ fn run_scope(
         | ExtOp::ScopeThis
         | ExtOp::ScopeDelete
         | ExtOp::GlobalDelete
-        | ExtOp::VariableScope => with_env::scope_op(vm, host, base, op, args),
+        | ExtOp::VariableScope => with_env::scope_op(vm, host, base, op, args, instr_pc, pc),
         ExtOp::GetImportMeta => {
             let error =
                 crate::error::error(ErrorKind::InternalError, "import.meta is not supported yet");

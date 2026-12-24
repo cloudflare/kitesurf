@@ -762,8 +762,12 @@ impl<'a> Compiler<'a> {
                 let mark = self.temp_mark();
                 let value_reg = self.alloc_temp(span)?;
                 let name = self.method_name_atom(*key, *kind)?;
+                let func_ast = &self.arena.functions[func.0 as usize];
+                let needs_home = func_ast.mentions_super || func_ast.has_direct_eval;
                 self.compile_named_closure(*func, value_reg, ChunkFlags::METHOD, name, span)?;
-                self.emit_ext(ExtOp::SetHomeObject, value_reg as u16, obj as u32, span);
+                if needs_home {
+                    self.emit_ext(ExtOp::SetHomeObject, value_reg as u16, obj as u32, span);
+                }
                 let result = self.emit_method_define(obj, *key, *kind, value_reg, span);
                 self.free_temps(mark);
                 result

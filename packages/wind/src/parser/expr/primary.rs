@@ -50,6 +50,7 @@ impl Parser<'_> {
                 let atom = self.atoms.intern("this");
                 self.note_lazy_ref(atom);
                 let kind = if is_super {
+                    self.mentions_super = true;
                     ExprKind::Super
                 } else {
                     ExprKind::This

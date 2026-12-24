@@ -176,3 +176,69 @@ fn super_home_object_survives_collection() {
         f()";
     assert_eq!(eval(source), "kept");
 }
+
+#[test]
+fn object_method_home_object_elision_and_retention() {
+    use super::compile_source;
+    use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_op};
+    use crate::value::ChunkId;
+
+    let count_set_home = |source: &str| -> usize {
+        let (chunks, _, _) = compile_source(source).expect("compile");
+        let mut count = 0;
+        for index in 1..=chunks.len() {
+            let raw = core::num::NonZeroU32::new(index as u32).expect("nonzero");
+            let code = &chunks
+                .get(ChunkId::new(raw))
+                .expect("chunk")
+                .as_resident()
+                .expect("resident")
+                .code;
+            let mut pc = 0;
+            while let Some(&word) = code.get(pc) {
+                pc += crate::compiler::instruction_words(word);
+                if decode_op(word) == Opcode::Ext && decode_a(word) == ExtOp::SetHomeObject as u8 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+
+    for (source, expected) in [
+        ("({ a() { return 1; }, b() { return 2; } })", 0),
+        (
+            "({ a() { function inner() { return eval('1'); } return inner(); } })",
+            0,
+        ),
+        ("({ a() { return super.x; } })", 1),
+        ("({ a(v = super.x) { return v; } })", 1),
+        ("({ a() { return () => () => super.x; } })", 1),
+        ("({ a() { return eval('super.x'); } })", 1),
+        ("({ a() { return () => eval('super.x'); } })", 1),
+    ] {
+        assert_eq!(count_set_home(source), expected, "{source}");
+    }
+
+    let runtime = r#"
+        var p = { x: "from_proto" };
+        var obj = {
+            __proto__: p,
+            a() { return 1; },
+            b() { return super.x; },
+            c(v = super.x) { return v; },
+            d() { return (() => () => super.x)()(); },
+            e() { return eval("super.x"); },
+            f() { return (() => eval("super.x"))(); },
+            g() {
+                function inner() { return eval("super.x"); }
+                try { return inner(); } catch (err) { return err.name; }
+            }
+        };
+        [obj.a(), obj.b(), obj.c(), obj.d(), obj.e(), obj.f(), obj.g()].join("|")
+    "#;
+    assert_eq!(
+        eval(runtime),
+        "1|from_proto|from_proto|from_proto|from_proto|from_proto|SyntaxError"
+    );
+}

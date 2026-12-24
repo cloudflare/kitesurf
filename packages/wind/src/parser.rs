@@ -237,6 +237,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) label_names: FxHashSet<Atom>,
     pub(crate) mentions_arguments: bool,
     pub(crate) mentions_new_target: bool,
+    pub(crate) mentions_super: bool,
     pub(crate) has_direct_eval: bool,
     pub(crate) has_var: bool,
     pub(crate) eval_privates: Vec<Atom>,
@@ -417,6 +418,7 @@ impl<'a> Parser<'a> {
             label_names: FxHashSet::default(),
             mentions_arguments: false,
             mentions_new_target: false,
+            mentions_super: false,
             has_direct_eval: false,
             has_var: false,
             eval_privates: Vec::new(),
@@ -546,6 +548,7 @@ impl<'a> Parser<'a> {
         let saved = self.snapshot(labels, label_names, enter.is_arrow);
         self.mentions_arguments = false;
         self.mentions_new_target = false;
+        self.mentions_super = false;
         self.has_direct_eval = false;
         self.has_var = false;
         self.enter_lazy_scope();
@@ -673,16 +676,11 @@ impl<'a> Parser<'a> {
         // the arrow; the enclosing function must store both so the arrow can capture them.
         let inner_mentions_arguments = self.mentions_arguments || self.has_direct_eval;
         let inner_mentions_new_target = self.mentions_new_target || self.has_direct_eval;
-        let inner_dynamic =
-            self.has_dynamic || self.has_direct_eval || self.has_with || self.has_private;
-        let (inner_with, inner_private) = (self.has_with, self.has_private);
         let is_arrow = saved.inner_is_arrow;
-        let (depth, _lazy_lens, flags) = self.restore_common(saved);
+        self.restore_scope_flags(saved.lazy_flags, is_arrow);
+        let (depth, _lazy_lens, _flags) = self.restore_common(saved);
         self.mentions_arguments |= is_arrow && inner_mentions_arguments;
         self.mentions_new_target |= is_arrow && inner_mentions_new_target;
-        self.has_dynamic = flags & 1 != 0 || inner_dynamic;
-        self.has_with = flags & 2 != 0 || inner_with;
-        self.has_private = flags & 4 != 0 || inner_private;
         self.finish_lazy_function_scope(depth, body, sloppy, own_name, is_arrow)
     }
 
@@ -715,9 +713,7 @@ impl<'a> Parser<'a> {
         let (depth, (refs_len, declared_len, vars_len, order_len), flags) =
             self.restore_common(cp.saved);
         self.restore_lazy_checkpoint(depth, refs_len, declared_len, vars_len, order_len);
-        self.has_dynamic = flags & 1 != 0;
-        self.has_with = flags & 2 != 0;
-        self.has_private = flags & 4 != 0;
+        self.restore_checkpoint_flags(flags);
     }
 
     #[inline]

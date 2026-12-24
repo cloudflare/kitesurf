@@ -138,6 +138,49 @@ pub(super) fn loose_eq_fast(vm: &Vm, left: Value, right: Value) -> Option<bool> 
     None
 }
 
+/// Finishes `==` for non-object, non-BigInt primitives that `loose_eq_fast` left out,
+/// returning `None` when fuel accounting or coercion needs the full path.
+#[inline(never)]
+pub(super) fn loose_eq_prim(vm: &Vm, left: Value, right: Value) -> Option<bool> {
+    if left.to_bits() == right.to_bits() && !left.is_f64() {
+        return Some(true);
+    }
+    if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
+        if !a.is_gc_managed() && !b.is_gc_managed() {
+            return Some(false);
+        }
+        if vm.fuel != u64::MAX
+            && a.is_gc_managed()
+            && b.is_gc_managed()
+            && ops::string_compare_work(vm.heap.strings.len(a), vm.heap.strings.len(b)) > 0
+        {
+            return None;
+        }
+        return Some(vm.heap.strings.same_text(a, b));
+    }
+    if left.is_object() || right.is_object() || left.is_bigint() || right.is_bigint() {
+        return None;
+    }
+    if left.is_symbol() || right.is_symbol() {
+        return Some(left.to_bits() == right.to_bits());
+    }
+    let to_num = |value: Value| -> Option<f64> {
+        if let Some(n) = value.as_f64() {
+            Some(n)
+        } else if let Some(b) = value.as_bool() {
+            Some(if b { 1.0 } else { 0.0 })
+        } else {
+            let id = value.as_string()?;
+            Some(
+                vm.heap
+                    .strings
+                    .with_text(id, crate::builtins::number_ops::string_to_number),
+            )
+        }
+    };
+    Some(to_num(left)? == to_num(right)?)
+}
+
 #[cfg(test)]
 mod tests {
     fn eval(source: &str) -> String {
@@ -375,5 +418,59 @@ mod tests {
             "0,2,3,10,11,12,20"
         );
         assert_eq!(engine.realm().vm.heap.miscounted(), []);
+    }
+
+    #[test]
+    fn loose_eq_prim_and_typeof_value_match_v8() {
+        let source = r#"
+            function eq(a, b) { return a == b; }
+            function neq(a, b) { return a != b; }
+            var s1 = "hel" + "lo", s2 = "hello", s3 = "world";
+            var sym1 = Symbol("a"), sym2 = Symbol("a");
+            var eqs = [
+                eq(s1, s2), eq(s1, s3), neq(s1, s3),
+                eq(true, true), eq(true, false), eq(true, 1), eq(false, 0), eq(false, -0),
+                eq(true, "1"), eq(false, ""), eq(false, " "), eq(true, "true"),
+                eq(0, ""), eq(1, "1"), eq(NaN, NaN), eq(NaN, "NaN"),
+                eq(sym1, sym1), eq(sym1, sym2), eq(sym1, "a"), eq(sym1, 0), eq(sym1, false),
+                eq(1n, 1), eq(1n, "1"), eq(1n, 1n), eq(1n, 2n)
+            ].map(Number).join("");
+            var symObjErr = "";
+            try { eq(sym1, { valueOf() { throw new TypeError("vof"); } }); }
+            catch (e) { symObjErr = e.name + ":" + e.message; }
+            var tVals = [undefined, null, true, 1, 1n, "a", sym1, {}, () => {}];
+            var isStr = tVals.map(e => "string" == typeof e).map(Number).join("");
+            var isFn = tVals.map(e => typeof e == "function").map(Number).join("");
+            var notNum = tVals.map(e => typeof e != "number").map(Number).join("");
+            var strictObj = tVals.map(e => "object" === typeof e).map(Number).join("");
+            var strictNotSym = tVals.map(e => typeof e !== "symbol").map(Number).join("");
+            var alias = (() => {
+                let x = "hi";
+                x = typeof x == "string";
+                let y = "boolean" == typeof x;
+                return [x, y].join(",");
+            })();
+            var undefG = [
+                typeof never_declared_abc == "undefined",
+                typeof never_declared_abc != "undefined"
+            ].join(",");
+            var side = (() => { let n = 0; let r = ("number" == typeof ++n); return [r, n].join(","); })();
+            [eqs, symObjErr, isStr, isFn, notNum, strictObj, strictNotSym, alias, undefG, side].join("|")
+        "#;
+        assert_eq!(
+            eval(source),
+            "1011011111101100100001110|TypeError:vof|000001000|000000001\
+             |111011111|010000010|111111011|true,true|true,false|true,1"
+        );
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script("var a = 'x'.repeat(10000), b = 'x'.repeat(10000); 0")
+            .expect("setup");
+        engine.realm_mut().vm.reset_fuel(10);
+        let error = engine
+            .eval_script("var eq = (a == b); eq")
+            .expect_err("fuel");
+        assert_eq!(error.kind, crate::error::ErrorKind::InternalError);
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
     }
 }
