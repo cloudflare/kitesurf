@@ -6,9 +6,6 @@
 //! lines of the paragraphs near the screen, which are shaped and placed now into one buffer for a
 //! band and dropped as a whole. Nothing is kept between bands, so nothing can go stale.
 
-use std::fmt::Write as _;
-use std::mem::size_of;
-
 use smallvec::SmallVec;
 use wave_dom::{Document, NodeId, NodeKind};
 
@@ -214,16 +211,17 @@ pub(crate) struct Band {
     counts: [u32; REFUSAL_NAMES.len() + 1],
 }
 
+/// The slot of a refusal in the counts. The enum order matches the slots.
 pub(super) fn refusal_slot(refusal: Refusal) -> usize {
-    match refusal {
-        Refusal::None => 0,
-        Refusal::Missing => 1,
-        Refusal::Content => 2,
-        Refusal::Shape => 3,
-        Refusal::Effect => 4,
-        Refusal::ListItem => 5,
-        Refusal::TableCaption => 6,
-    }
+    refusal as usize
+}
+
+/// A slice of `items` from `start` for `len` entries, or empty when it is out of range.
+fn span<T>(items: &[T], start: u32, len: u32) -> &[T] {
+    let start = start as usize;
+    items
+        .get(start..start.saturating_add(len as usize))
+        .unwrap_or_default()
 }
 
 /// The raw shaped lines of one paragraph, before the band compacts them.
@@ -413,48 +411,33 @@ impl Band {
         self.counts = [0; REFUSAL_NAMES.len() + 1];
     }
 
+    fn entry(&self, paragraph: u32) -> Option<&Entry> {
+        let index = paragraph.checked_sub(self.first)?;
+        self.entries.get(index as usize)
+    }
+
     /// Why a paragraph has no lines, or `None` when it has them.
     pub(super) fn refusal(&self, paragraph: u32) -> Option<Refusal> {
-        let entry = paragraph
-            .checked_sub(self.first)
-            .and_then(|index| self.entries.get(index as usize))?;
-        Some(entry.refusal)
+        Some(self.entry(paragraph)?.refusal)
     }
 
     /// Where the lines of one paragraph start in the buffer.
     pub(super) fn first_line(&self, paragraph: u32) -> u32 {
-        paragraph
-            .checked_sub(self.first)
-            .and_then(|index| self.entries.get(index as usize))
-            .map_or(0, |entry| entry.line_start)
-    }
-
-    /// Where the runs of one line start in the buffer.
-    pub(super) fn first_run(&self, line: u32) -> u32 {
-        self.lines
-            .get(line as usize)
-            .map_or(0, |line| line.run_start)
+        self.entry(paragraph).map_or(0, |entry| entry.line_start)
     }
 
     /// What the lines of one paragraph add to its block's scroll and ink overflow.
     pub(super) fn extent(&self, paragraph: u32) -> Option<(PhysicalSize, PhysicalRect)> {
-        let entry = paragraph
-            .checked_sub(self.first)
-            .and_then(|index| self.entries.get(index as usize))?;
+        let entry = self.entry(paragraph)?;
         (entry.refusal == Refusal::None).then_some((entry.scroll, entry.ink))
     }
 
     /// The lines of one paragraph, empty when it is not in this band or was refused.
     pub(super) fn lines(&self, paragraph: u32) -> &[LineOut] {
-        let Some(entry) = paragraph
-            .checked_sub(self.first)
-            .and_then(|index| self.entries.get(index as usize))
-        else {
+        let Some(entry) = self.entry(paragraph) else {
             return &[];
         };
-        let start = entry.line_start as usize;
-        let end = start.saturating_add(entry.line_len as usize);
-        self.lines.get(start..end).unwrap_or_default()
+        span(&self.lines, entry.line_start, entry.line_len)
     }
 
     pub(super) fn run(&self, run: u32) -> Option<&RunOut> {
@@ -466,9 +449,7 @@ impl Band {
         let Some(line) = self.lines.get(line as usize) else {
             return &[];
         };
-        let start = line.run_start as usize;
-        let end = start.saturating_add(line.run_len as usize);
-        self.runs.get(start..end).unwrap_or_default()
+        span(&self.runs, line.run_start, line.run_len)
     }
 
     /// The inline boxes of one line of the buffer.
@@ -476,9 +457,7 @@ impl Band {
         let Some(line) = self.lines.get(line as usize) else {
             return &[];
         };
-        let start = line.box_start as usize;
-        let end = start.saturating_add(line.box_len as usize);
-        self.boxes.get(start..end).unwrap_or_default()
+        span(&self.boxes, line.box_start, line.box_len)
     }
 
     /// The atomic boxes of one line of the buffer.
@@ -486,9 +465,7 @@ impl Band {
         let Some(line) = self.lines.get(line as usize) else {
             return &[];
         };
-        let start = line.atomic_start as usize;
-        let end = start.saturating_add(line.atomic_len as usize);
-        self.atomics.get(start..end).unwrap_or_default()
+        span(&self.atomics, line.atomic_start, line.atomic_len)
     }
 
     /// The glyphs of one run of the buffer.
@@ -496,53 +473,7 @@ impl Band {
         let Some(run) = self.runs.get(run as usize) else {
             return &[];
         };
-        let start = run.glyph_start as usize;
-        let end = start.saturating_add(run.glyph_len as usize);
-        self.glyphs.get(start..end).unwrap_or_default()
-    }
-
-    /// Bytes that the buffer holds, at its capacity.
-    pub(super) fn bytes(&self) -> usize {
-        self.lines.capacity() * size_of::<LineOut>()
-            + self.runs.capacity() * size_of::<RunOut>()
-            + self.glyphs.capacity() * size_of::<GlyphOut>()
-            + self.boxes.capacity() * size_of::<BoxOut>()
-            + self.atomics.capacity() * size_of::<AtomicOut>()
-            + self.entries.capacity() * size_of::<Entry>()
-    }
-
-    /// Paragraphs, lines, runs, glyphs and boxes in the buffer, and refusals by reason.
-    pub(super) fn counts_json(&self) -> String {
-        let (mut lines, mut runs, mut glyphs, mut boxes, mut atomics) = (0, 0, 0, 0, 0);
-        for entry in &self.entries {
-            let start = entry.line_start as usize;
-            let end = start.saturating_add(entry.line_len as usize);
-            for line in self.lines.get(start..end).unwrap_or_default() {
-                lines += 1;
-                runs += line.run_len;
-                boxes += line.box_len;
-                atomics += line.atomic_len;
-                let start = line.run_start as usize;
-                let end = start.saturating_add(line.run_len as usize);
-                for run in self.runs.get(start..end).unwrap_or_default() {
-                    glyphs += run.glyph_len;
-                }
-            }
-        }
-        let mut out = format!(
-            "{{\"paragraphs\":{},\"lines\":{lines},\"runs\":{runs},\"glyphs\":{glyphs},\
-             \"boxes\":{boxes},\"atomics\":{atomics},\"bytes\":{},\"refusals\":{{",
-            self.entries.len(),
-            self.bytes(),
-        );
-        for (index, (_, name)) in REFUSAL_NAMES.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            let _ = write!(out, "\"{name}\":{}", self.counts[index + 1]);
-        }
-        out.push_str("}}");
-        out
+        span(&self.glyphs, run.glyph_start, run.glyph_len)
     }
 }
 

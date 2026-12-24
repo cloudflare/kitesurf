@@ -14,89 +14,7 @@ use crate::style_extract::{AlignValue, BoxSizing, BoxStyle, LengthPctAuto, Posit
 
 /// Adjoining margins. A default margin of a quirks container goes into `quirky` and counts
 /// only while the strut does not ignore it.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Strut {
-    positive: f32,
-    negative: f32,
-    quirky: f32,
-    pub(super) ignores_quirky: bool,
-}
-
-impl Strut {
-    pub(super) fn bits(self) -> ([u32; 3], bool) {
-        let values = [self.positive, self.negative, self.quirky];
-        (values.map(f32::to_bits), self.ignores_quirky)
-    }
-
-    pub(super) fn of(margin: f32) -> Self {
-        let mut strut = Self::default();
-        strut.append(margin);
-        strut
-    }
-
-    pub(super) fn append(&mut self, margin: f32) {
-        if margin >= 0.0 {
-            self.positive = self.positive.max(margin);
-        } else {
-            self.negative = self.negative.min(margin);
-        }
-    }
-
-    pub(super) fn append_start(&mut self, doc: &Document, node: Option<NodeId>, margin: f32) {
-        self.append_edge(doc, node, false, margin);
-    }
-
-    pub(super) fn append_end(&mut self, doc: &Document, node: Option<NodeId>, margin: f32) {
-        self.append_edge(doc, node, true, margin);
-    }
-
-    fn append_edge(&mut self, doc: &Document, node: Option<NodeId>, end: bool, margin: f32) {
-        if self.ignores_quirky && node.is_some_and(|node| doc.has_default_margin(node, end)) {
-            self.quirky = self.quirky.max(margin);
-        } else {
-            self.append(margin);
-        }
-    }
-
-    pub(super) fn with(self, other: Self) -> Self {
-        Self {
-            positive: self.positive.max(other.positive),
-            negative: self.negative.min(other.negative),
-            quirky: self.quirky.max(other.quirky),
-            ignores_quirky: self.ignores_quirky || other.ignores_quirky,
-        }
-    }
-
-    pub(super) fn sum(self) -> f32 {
-        self.positive.max(if self.ignores_quirky {
-            0.0
-        } else {
-            self.quirky
-        }) + self.negative
-    }
-}
-
-impl From<Strut> for MarginStrut {
-    fn from(strut: Strut) -> Self {
-        Self {
-            positive: strut.positive,
-            negative: strut.negative,
-            quirky: strut.quirky,
-            ignores_quirky: strut.ignores_quirky,
-        }
-    }
-}
-
-impl From<MarginStrut> for Strut {
-    fn from(strut: MarginStrut) -> Self {
-        Self {
-            positive: strut.positive,
-            negative: strut.negative,
-            quirky: strut.quirky,
-            ignores_quirky: strut.ignores_quirky,
-        }
-    }
-}
+pub(super) type Strut = MarginStrut;
 
 /// Used values of a block that do not depend on its content. Sizes are those of the content box.
 #[derive(Clone, Copy, Debug)]
@@ -126,11 +44,9 @@ pub(super) struct Used {
     pub(super) shift: (f32, f32),
 }
 
-fn bound(value: LengthPctAuto, basis: Option<f32>, edges: f32, sizing: BoxSizing) -> Option<f32> {
-    value.resolve(basis).map(|value| match sizing {
-        BoxSizing::BorderBox => (value.max(0.0) - edges).max(0.0),
-        BoxSizing::ContentBox => value.max(0.0),
-    })
+/// Resolve a length bound to the content box. `edges` is zero for content-box sizing.
+fn bound(value: LengthPctAuto, basis: Option<f32>, edges: f32) -> Option<f32> {
+    value.resolve(basis).map(|value| (value - edges).max(0.0))
 }
 
 /// Start margin of a block that is as wide as its containing block once `free` is given out.
@@ -148,6 +64,7 @@ pub(super) fn resolve(style: &BoxStyle, basis: f32, height_basis: Option<f32>) -
 }
 
 /// How `block_align` moves a child, as `justify_offset` in `fc/block.rs` does.
+#[inline(never)]
 fn justify_offset(align: AlignValue, free: f32, dir: Direction) -> f32 {
     if free < 0.0 {
         return 0.0;
@@ -173,24 +90,24 @@ pub(super) fn resolve_in(
     dir: Direction,
     align: Option<AlignValue>,
 ) -> Used {
-    let padding = style
-        .padding
-        .map(|value| value.resolve_or_zero(Some(basis)).max(0.0));
-    let border = style.border.map(|value| value.max(0.0));
-    let margin = style.margin.map(|value| value.resolve(Some(basis)));
-    let (start_side, end_side) = match dir {
-        Direction::Ltr => (3, 1),
-        Direction::Rtl => (1, 3),
+    let [pt, pr, pb, pl] = style.padding.map(|value| value.resolve(basis).max(0.0));
+    let [bt, br, bb, bl] = style.border.map(|value| value.max(0.0));
+    let [mt, mr, mb, ml] = style.margin.map(|value| value.resolve(Some(basis)));
+    let (ps, pe, bs, be, start, end) = match dir {
+        Direction::Ltr => (pl, pr, bl, br, ml, mr),
+        Direction::Rtl => (pr, pl, br, bl, mr, ml),
     };
-    let edges_x = padding[start_side] + padding[end_side] + border[start_side] + border[end_side];
-    let edges_y = padding[0] + padding[2] + border[0] + border[2];
-    let sizing = style.box_sizing;
-    let min = bound(style.min_width, Some(basis), edges_x, sizing).unwrap_or(0.0);
-    let max = bound(style.max_width, Some(basis), edges_x, sizing).unwrap_or(f32::INFINITY);
+    let edges_x = ps + pe + bs + be;
+    let edges_y = pt + pb + bt + bb;
+    let (bound_x, bound_y) = match style.box_sizing {
+        BoxSizing::BorderBox => (edges_x, edges_y),
+        BoxSizing::ContentBox => (0.0, 0.0),
+    };
+    let min = bound(style.min_width, Some(basis), bound_x).unwrap_or(0.0);
+    let max = bound(style.max_width, Some(basis), bound_x).unwrap_or(f32::INFINITY);
     let max = max.max(min);
-    let (start, end) = (margin[start_side], margin[end_side]);
     let (start_or_zero, end_or_zero) = (start.unwrap_or(0.0), end.unwrap_or(0.0));
-    let bound_width = bound(style.width, Some(basis), edges_x, sizing);
+    let bound_width = bound(style.width, Some(basis), bound_x);
     let width =
         bound_width.unwrap_or_else(|| (basis - start_or_zero - end_or_zero - edges_x).max(0.0));
     let width = width.max(min).min(max).max(0.0);
@@ -210,38 +127,40 @@ pub(super) fn resolve_in(
         Direction::Ltr => start_margin,
         Direction::Rtl => basis - start_margin - (width + edges_x),
     };
-    let min_height = bound(style.min_height, height_basis, edges_y, sizing).unwrap_or(0.0);
-    let max_height =
-        bound(style.max_height, height_basis, edges_y, sizing).unwrap_or(f32::INFINITY);
+    let min_height = bound(style.min_height, height_basis, bound_y).unwrap_or(0.0);
+    let max_height = bound(style.max_height, height_basis, bound_y).unwrap_or(f32::INFINITY);
     let max_height = max_height.max(min_height);
-    let height = bound(style.height, height_basis, edges_y, sizing)
+    let height = bound(style.height, height_basis, bound_y)
         .map(|height| height.max(min_height).min(max_height));
+    let shift = if style.position == PositionKind::Relative {
+        relative_shift(style, basis, height_basis)
+    } else {
+        (0.0, 0.0)
+    };
     Used {
         width,
-        edge_top: border[0] + padding[0],
-        edge_left: border[3] + padding[3],
-        top_parts: (border[0], padding[0]),
+        edge_top: bt + pt,
+        edge_left: bl + pl,
+        top_parts: (bt, pt),
         edges_x,
         edges_y,
-        has_top_edge: border[0] != 0.0 || padding[0] != 0.0,
-        has_bottom_edge: border[2] != 0.0 || padding[2] != 0.0,
+        has_top_edge: bt != 0.0 || pt != 0.0,
+        has_bottom_edge: bb != 0.0 || pb != 0.0,
         margin_left,
-        margin_top: margin[0].unwrap_or(0.0),
-        margin_bottom: margin[2].unwrap_or(0.0),
+        margin_top: mt.unwrap_or(0.0),
+        margin_bottom: mb.unwrap_or(0.0),
         min_height,
         max_height,
         height,
         pct_height: height,
         fill: None,
-        shift: relative_shift(style, basis, height_basis),
+        shift,
     }
 }
 
 /// `height` is the definite height of the containing block.
+#[inline(never)]
 fn relative_shift(style: &BoxStyle, width: f32, height: Option<f32>) -> (f32, f32) {
-    if style.position != PositionKind::Relative {
-        return (0.0, 0.0);
-    }
     let [top, right, bottom, left] = style.inset;
     let (left, right) = (left.resolve(Some(width)), right.resolve(Some(width)));
     let x = match style.direction {

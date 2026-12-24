@@ -20,16 +20,10 @@ pub struct RecordSource<'a> {
     view: RecordView<'a>,
     transform: RecordTransform<'a>,
     scroll: ScrollView<'a, 'static>,
-    state: &'a ScrollState,
 }
 
 impl<'a> RecordSource<'a> {
-    pub fn new(
-        records: &'a Records,
-        styles: &'a ReadStyles<'a>,
-        index: &'a NodeIndex,
-        scroll: &'a ScrollState,
-    ) -> Self {
+    pub fn new(records: &'a Records, styles: &'a ReadStyles<'a>, index: &'a NodeIndex) -> Self {
         let doc = styles.doc();
         let view = RecordView::new(doc, styles, records, index, None);
         let transform = RecordTransform::new(doc, view, records, index);
@@ -38,12 +32,7 @@ impl<'a> RecordSource<'a> {
             view,
             transform,
             scroll: scroll_view,
-            state: scroll,
         }
-    }
-
-    pub(crate) fn scroll_state(&self) -> &'a ScrollState {
-        self.state
     }
 
     pub(crate) fn len(&self) -> u32 {

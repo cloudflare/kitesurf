@@ -5,8 +5,6 @@
 //! Compares two complete record sets by structure: block trees first, then the paragraphs and
 //! positioned boxes that belong to each block. Record ids may differ.
 
-use std::collections::VecDeque;
-
 use rustc_hash::FxHashMap;
 use wave_dom::NodeId;
 
@@ -28,6 +26,7 @@ fn same_f32(a: f32, b: f32) -> bool {
     (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
 }
 
+#[inline(never)]
 fn show_f32(value: f32) -> String {
     if value.is_nan() {
         String::from("NaN")
@@ -36,6 +35,7 @@ fn show_f32(value: f32) -> String {
     }
 }
 
+#[inline(never)]
 fn show_option(value: Option<f32>) -> String {
     value.map_or_else(|| String::from("none"), show_f32)
 }
@@ -88,21 +88,10 @@ fn roots(records: &Records) -> Vec<u32> {
         .collect()
 }
 
-fn group_paragraphs(records: &Records) -> FxHashMap<u32, Vec<u32>> {
+fn group_by_block(blocks: impl Iterator<Item = u32>) -> FxHashMap<u32, Vec<u32>> {
     let mut groups: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-    for (index, paragraph) in records.paragraphs.iter().enumerate() {
-        groups
-            .entry(paragraph.block)
-            .or_default()
-            .push(index as u32);
-    }
-    groups
-}
-
-fn group_positioned(records: &Records) -> FxHashMap<u32, Vec<u32>> {
-    let mut groups: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-    for (index, record) in records.positioned.iter().enumerate() {
-        groups.entry(record.block).or_default().push(index as u32);
+    for (index, block) in blocks.enumerate() {
+        groups.entry(block).or_default().push(index as u32);
     }
     groups
 }
@@ -113,10 +102,10 @@ pub(super) fn compare(old: &Records, new: &Records) -> Vec<Difference> {
         old,
         new,
         out: Vec::new(),
-        old_paragraphs: group_paragraphs(old),
-        new_paragraphs: group_paragraphs(new),
-        old_positioned: group_positioned(old),
-        new_positioned: group_positioned(new),
+        old_paragraphs: group_by_block(old.paragraphs.iter().map(|paragraph| paragraph.block)),
+        new_paragraphs: group_by_block(new.paragraphs.iter().map(|paragraph| paragraph.block)),
+        old_positioned: group_by_block(old.positioned.iter().map(|record| record.block)),
+        new_positioned: group_by_block(new.positioned.iter().map(|record| record.block)),
         paragraphs: FxHashMap::default(),
         positioned_pairs: Vec::new(),
     };
@@ -160,6 +149,7 @@ impl Differ<'_> {
         self.out.len() >= MAX_DIFFERENCES
     }
 
+    #[inline(never)]
     fn push(&mut self, node: NodeId, field: &'static str, old: String, new: String) {
         if self.full() {
             return;
@@ -178,12 +168,14 @@ impl Differ<'_> {
         }
     }
 
+    #[inline(never)]
     fn f32_field(&mut self, node: NodeId, field: &'static str, old: f32, new: f32) {
         if !same_f32(old, new) {
             self.push(node, field, show_f32(old), show_f32(new));
         }
     }
 
+    #[inline(never)]
     fn option_field(
         &mut self,
         node: NodeId,
@@ -202,17 +194,8 @@ impl Differ<'_> {
     }
 
     /// Match two sibling lists by node and report blocks that only one side has.
+    #[inline(never)]
     fn compare_children(&mut self, old_children: &[u32], new_children: &[u32]) {
-        let mut positions: FxHashMap<u32, VecDeque<usize>> = FxHashMap::default();
-        for (position, &index) in new_children.iter().enumerate() {
-            let Some(block) = self.new.blocks.get(index) else {
-                continue;
-            };
-            positions
-                .entry(block.node.raw())
-                .or_default()
-                .push_back(position);
-        }
         let mut used = vec![false; new_children.len()];
         for &old_index in old_children {
             if self.full() {
@@ -221,13 +204,20 @@ impl Differ<'_> {
             let Some(old_block) = self.old.blocks.get(old_index) else {
                 continue;
             };
-            let matched = positions
-                .get_mut(&old_block.node.raw())
-                .and_then(VecDeque::pop_front);
+            let matched = new_children
+                .iter()
+                .enumerate()
+                .find(|&(position, &new_index)| {
+                    !used[position]
+                        && self
+                            .new
+                            .blocks
+                            .get(new_index)
+                            .is_some_and(|block| block.node.raw() == old_block.node.raw())
+                });
             match matched {
-                Some(position) => {
+                Some((position, &new_index)) => {
                     used[position] = true;
-                    let new_index = new_children[position];
                     self.compare_block(old_index, new_index);
                 }
                 None => {
@@ -250,6 +240,7 @@ impl Differ<'_> {
         }
     }
 
+    #[inline(never)]
     fn compare_block(&mut self, old_index: u32, new_index: u32) {
         if self.full() {
             return;
@@ -286,6 +277,7 @@ impl Differ<'_> {
         self.compare_children(&old_children, &new_children);
     }
 
+    #[inline(never)]
     fn compare_paragraphs(
         &mut self,
         old_block: u32,
@@ -336,6 +328,7 @@ impl Differ<'_> {
         }
     }
 
+    #[inline(never)]
     fn compare_paragraph(&mut self, node: NodeId, old: &ParagraphRecord, new: &ParagraphRecord) {
         self.u32_field(node, "paragraph.first", old.first.raw(), new.first.raw());
         self.u32_field(node, "paragraph.lines", old.lines, new.lines);
@@ -356,6 +349,7 @@ impl Differ<'_> {
         }
     }
 
+    #[inline(never)]
     fn compare_positioned(&mut self, old_block: u32, new_block: u32) {
         let old_list = self
             .old_positioned
@@ -367,30 +361,26 @@ impl Differ<'_> {
             .get(&new_block)
             .cloned()
             .unwrap_or_default();
-        let mut positions: FxHashMap<u32, VecDeque<usize>> = FxHashMap::default();
-        for (position, &index) in new_list.iter().enumerate() {
-            if let Some(record) = self.new.positioned.get(index as usize) {
-                positions
-                    .entry(record.node.raw())
-                    .or_default()
-                    .push_back(position);
-            }
-        }
         let mut used = vec![false; new_list.len()];
-        for &old_index in &old_list {
+        for old_index in old_list {
             if self.full() {
                 return;
             }
             let Some(old) = self.old.positioned.get(old_index as usize).copied() else {
                 continue;
             };
-            let matched = positions
-                .get_mut(&old.node.raw())
-                .and_then(VecDeque::pop_front);
+            let matched = new_list.iter().enumerate().find(|&(position, &new_index)| {
+                !used[position]
+                    && self
+                        .new
+                        .positioned
+                        .get(new_index as usize)
+                        .is_some_and(|record| record.node.raw() == old.node.raw())
+            });
             match matched {
-                Some(position) => {
+                Some((position, &new_index)) => {
                     used[position] = true;
-                    self.positioned_pairs.push((old_index, new_list[position]));
+                    self.positioned_pairs.push((old_index, new_index));
                 }
                 None => {
                     let summary = positioned_summary(&old);
@@ -412,6 +402,7 @@ impl Differ<'_> {
         }
     }
 
+    #[inline(never)]
     fn compare_positioned_record(&mut self, old: &PositionedRecord, new: &PositionedRecord) {
         if self.full() {
             return;
@@ -470,6 +461,7 @@ impl Differ<'_> {
     }
 }
 
+#[inline(never)]
 fn block_summary(block: &BlockRecord) -> String {
     format!(
         "flags {} at ({},{}) {}x{}",
@@ -477,6 +469,7 @@ fn block_summary(block: &BlockRecord) -> String {
     )
 }
 
+#[inline(never)]
 fn paragraph_summary(paragraph: &ParagraphRecord) -> String {
     format!(
         "first {} lines {} y {} height {}",
@@ -487,6 +480,7 @@ fn paragraph_summary(paragraph: &ParagraphRecord) -> String {
     )
 }
 
+#[inline(never)]
 fn positioned_summary(record: &PositionedRecord) -> String {
     format!(
         "node {} line {} offset {}",

@@ -271,15 +271,6 @@ impl<'a> LayoutView<'a> {
         Piece::of_fragment(id.index(), self.record_offset())
     }
 
-    #[inline]
-    fn piece_from_dense(self, index: u32) -> Piece {
-        match self.records {
-            Some(records) if index < records.len() => Piece::of_record(index),
-            Some(_) => Piece(index - self.record_offset()),
-            None => Piece(index),
-        }
-    }
-
     /// The fragment behind a piece: its own, or the bridge fragment of a record's node.
     #[inline]
     fn fragment_id(self, piece: Piece) -> Option<FragmentId> {
@@ -300,9 +291,15 @@ impl<'a> LayoutView<'a> {
         self.fragments.get(self.fragment_id(piece)?)
     }
 
+    /// Ask the records of `piece` a question, when it has them.
     #[inline]
-    fn record_id(self, piece: Piece) -> Option<u32> {
-        piece.record().filter(|_| self.records.is_some())
+    fn record_answer<T>(
+        self,
+        piece: Piece,
+        ask: impl FnOnce(&'a RecordSource<'a>, u32) -> Option<T>,
+    ) -> Option<T> {
+        let (id, records) = self.record_piece(piece)?;
+        ask(records, id)
     }
 
     /// The element node or pseudo box that owns `piece`'s style.
@@ -385,10 +382,8 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn is_sticky(self, piece: Piece) -> bool {
-        if let Some(id) = self.record_id(piece) {
-            if let Some(sticky) = self.records.and_then(|records| records.is_sticky(id)) {
-                return sticky;
-            }
+        if let Some(sticky) = self.record_answer(piece, |records, id| records.is_sticky(id)) {
+            return sticky;
         }
         self.fragment(piece)
             .is_some_and(|fragment| matches!(fragment.payload(), FragmentPayload::Sticky(_)))
@@ -402,8 +397,8 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn contains(self, piece: Piece) -> bool {
-        if let Some(id) = self.record_id(piece) {
-            return self.records.is_some_and(|records| records.is_live(id));
+        if let Some(live) = self.record_answer(piece, |records, id| Some(records.is_live(id))) {
+            return live;
         }
         self.fragment(piece).is_some()
     }
@@ -446,9 +441,8 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn parent(self, piece: Piece) -> Option<Piece> {
-        if let Some(id) = self.record_id(piece) {
-            let parent = self.records?.parent(id)?;
-            return Some(Piece::of_record(parent));
+        if let Some((id, records)) = self.record_piece(piece) {
+            return records.parent(id).map(Piece::of_record);
         }
         let parent = self.fragment(piece)?.parent?;
         Some(self.fragment_piece(parent))
@@ -456,10 +450,8 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn children(self, piece: Piece) -> impl Iterator<Item = Piece> + 'a {
-        if let Some(id) = self.record_id(piece) {
-            if let Some(records) = self.records {
-                return Children::Records(records.children(id));
-            }
+        if let Some((id, records)) = self.record_piece(piece) {
+            return Children::Records(records.children(id));
         }
         let offset = self.record_offset();
         match self.fragment_id(piece) {
@@ -490,9 +482,8 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn next_sibling(self, piece: Piece) -> Option<Piece> {
-        if let Some(id) = self.record_id(piece) {
-            let next = self.records?.next_sibling(id)?;
-            return Some(Piece::of_record(next));
+        if let Some((id, records)) = self.record_piece(piece) {
+            return records.next_sibling(id).map(Piece::of_record);
         }
         let next = self.fragment(piece)?.next_sibling?;
         Some(self.fragment_piece(next))
@@ -500,8 +491,8 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn node(self, piece: Piece) -> Option<NodeId> {
-        if let Some(id) = self.record_id(piece) {
-            return self.records?.node(id);
+        if let Some((id, records)) = self.record_piece(piece) {
+            return records.node(id);
         }
         self.fragment(piece)?.node_id
     }
@@ -547,25 +538,16 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn border_box(self, piece: Piece) -> Option<Rounded> {
-        if let Some(id) = self.record_id(piece) {
-            if let Some(rect) = self.records?.border_box(id) {
-                return Some(rect);
-            }
+        if let Some(rect) = self.record_answer(piece, |records, id| records.border_box(id)) {
+            return Some(rect);
         }
         Some(Rounded(self.fragment(piece)?.border_rect))
     }
 
     #[inline]
-    pub(crate) fn piece_id(self, piece: Piece) -> Option<FragmentId> {
-        self.fragment_id(piece)
-    }
-
-    #[inline]
     pub fn ink_overflow(self, piece: Piece) -> Option<PhysicalRect> {
-        if let Some(id) = self.record_id(piece) {
-            if let Some(rect) = self.records?.ink_overflow(id) {
-                return Some(rect);
-            }
+        if let Some(rect) = self.record_answer(piece, |records, id| records.ink_overflow(id)) {
+            return Some(rect);
         }
         let id = self.fragment_id(piece)?;
         Some(self.fragments.get(id)?.ink_overflow(self.fragments))
@@ -573,10 +555,8 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn scroll_overflow(self, piece: Piece) -> Option<PhysicalSize> {
-        if let Some(id) = self.record_id(piece) {
-            if let Some(size) = self.records?.scroll_overflow(id) {
-                return Some(size);
-            }
+        if let Some(size) = self.record_answer(piece, |records, id| records.scroll_overflow(id)) {
+            return Some(size);
         }
         let id = self.fragment_id(piece)?;
         Some(self.fragments.get(id)?.scroll_overflow(self.fragments))
@@ -617,10 +597,8 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn content_box(self, piece: Piece) -> Option<Rounded> {
-        if let Some((id, records)) = self.record_piece(piece) {
-            if let Some(rect) = records.content_box(id) {
-                return Some(rect);
-            }
+        if let Some(rect) = self.record_answer(piece, |records, id| records.content_box(id)) {
+            return Some(rect);
         }
         let fragment = self.fragment(piece)?;
         Some(Rounded(fragment.content_rect(self.fragments)))
@@ -628,10 +606,8 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn padding_box(self, piece: Piece) -> Option<Rounded> {
-        if let Some((id, records)) = self.record_piece(piece) {
-            if let Some(rect) = records.padding_box(id) {
-                return Some(rect);
-            }
+        if let Some(rect) = self.record_answer(piece, |records, id| records.padding_box(id)) {
+            return Some(rect);
         }
         let fragment = self.fragment(piece)?;
         Some(Rounded(fragment.padding_rect(self.fragments)))
@@ -639,10 +615,8 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn edges(self, piece: Piece) -> Option<Edges> {
-        if let Some((id, records)) = self.record_piece(piece) {
-            if let Some(edges) = records.edges(id) {
-                return Some(edges);
-            }
+        if let Some(edges) = self.record_answer(piece, |records, id| records.edges(id)) {
+            return Some(edges);
         }
         let fragment = self.fragment(piece)?;
         Some(Edges {
@@ -653,10 +627,8 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn margin(self, piece: Piece) -> Option<PhysicalEdges> {
-        if let Some((id, records)) = self.record_piece(piece) {
-            if let Some(margin) = records.margin(id) {
-                return Some(margin);
-            }
+        if let Some(margin) = self.record_answer(piece, |records, id| records.margin(id)) {
+            return Some(margin);
         }
         let fragment = self.fragment(piece)?;
         Some(fragment.margin(self.fragments))
@@ -836,10 +808,9 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn is_fixed_position(self, piece: Piece) -> bool {
-        if let Some((id, records)) = self.record_piece(piece) {
-            if let Some(fixed) = records.is_fixed_position(id) {
-                return fixed;
-            }
+        if let Some(fixed) = self.record_answer(piece, |records, id| records.is_fixed_position(id))
+        {
+            return fixed;
         }
         self.fragment(piece)
             .is_some_and(|fragment| fragment.is_fixed_position())
@@ -847,10 +818,8 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn clips_overflow(self, piece: Piece) -> bool {
-        if let Some((id, records)) = self.record_piece(piece) {
-            if let Some(clips) = records.clips_overflow(id) {
-                return clips;
-            }
+        if let Some(clips) = self.record_answer(piece, |records, id| records.clips_overflow(id)) {
+            return clips;
         }
         self.fragment(piece)
             .is_some_and(|fragment| fragment.clips_overflow())
@@ -858,20 +827,18 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn transform(self, piece: Piece) -> Option<[f32; 6]> {
-        if let Some((id, records)) = self.record_piece(piece) {
-            if let Some(matrix) = records.transform(id) {
-                return Some(matrix);
-            }
+        if let Some(matrix) = self.record_answer(piece, |records, id| records.transform(id)) {
+            return Some(matrix);
         }
         self.fragments.transform(self.fragment_id(piece)?)
     }
 
     #[inline]
     pub fn transform_origin_pct(self, piece: Piece) -> [f32; 2] {
-        if let Some((id, records)) = self.record_piece(piece) {
-            if let Some(origin) = records.transform_origin_pct(id) {
-                return origin;
-            }
+        if let Some(origin) =
+            self.record_answer(piece, |records, id| records.transform_origin_pct(id))
+        {
+            return origin;
         }
         self.fragment_id(piece)
             .map_or([0.5, 0.5], |id| self.fragments.transform_origin_pct(id))
@@ -887,20 +854,20 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn absolute_border_rect(self, piece: Piece, scroll: &ScrollState) -> Option<PhysicalRect> {
-        if let Some((id, records)) = self.record_piece(piece) {
-            if let Some(rect) = records.absolute_border_rect(id, scroll) {
-                return Some(rect);
-            }
+        if let Some(rect) = self.record_answer(piece, |records, id| {
+            records.absolute_border_rect(id, scroll)
+        }) {
+            return Some(rect);
         }
         query::absolute_border_rect(self.fragments, self.fragment_id(piece)?, scroll)
     }
 
     #[inline]
     pub fn absolute_layout_rect(self, piece: Piece) -> Option<PhysicalRect> {
-        if let Some((id, records)) = self.record_piece(piece) {
-            if let Some(rect) = records.absolute_layout_rect(id) {
-                return Some(rect);
-            }
+        if let Some(rect) =
+            self.record_answer(piece, |records, id| records.absolute_layout_rect(id))
+        {
+            return Some(rect);
         }
         query::absolute_layout_rect(self.fragments, self.fragment_id(piece)?)
     }
@@ -941,10 +908,10 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn viewport_transform(self, piece: Piece, scroll: &ScrollState) -> [f32; 6] {
-        if let Some((id, records)) = self.record_piece(piece) {
-            if let Some(matrix) = records.viewport_transform(id, scroll) {
-                return matrix;
-            }
+        if let Some(matrix) =
+            self.record_answer(piece, |records, id| records.viewport_transform(id, scroll))
+        {
+            return matrix;
         }
         self.fragment_id(piece).map_or_else(
             || query::IDENTITY,
@@ -954,20 +921,18 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn doc_position(self, piece: Piece) -> Option<PhysicalPoint> {
-        if let Some((id, records)) = self.record_piece(piece) {
-            if let Some(point) = records.doc_position(id) {
-                return Some(point);
-            }
+        if let Some(point) = self.record_answer(piece, |records, id| records.doc_position(id)) {
+            return Some(point);
         }
         query::doc_position(self.fragments, self.fragment_id(piece)?)
     }
 
     #[inline]
     pub fn sticky_offset(self, piece: Piece, scroll: &ScrollState) -> PhysicalPoint {
-        if let Some((id, records)) = self.record_piece(piece) {
-            if let Some(offset) = records.sticky_offset(id, scroll) {
-                return offset;
-            }
+        if let Some(offset) =
+            self.record_answer(piece, |records, id| records.sticky_offset(id, scroll))
+        {
+            return offset;
         }
         self.fragment_id(piece)
             .map_or_else(PhysicalPoint::default, |id| {
@@ -977,10 +942,10 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn sticky_shift(self, piece: Piece, scroll: &ScrollState) -> PhysicalPoint {
-        if let Some((id, records)) = self.record_piece(piece) {
-            if let Some(shift) = records.sticky_shift(id, scroll) {
-                return shift;
-            }
+        if let Some(shift) =
+            self.record_answer(piece, |records, id| records.sticky_shift(id, scroll))
+        {
+            return shift;
         }
         let mut shift = PhysicalPoint::default();
         let Some(id) = self.fragment_id(piece) else {
@@ -1000,11 +965,7 @@ impl<'a> LayoutView<'a> {
         piece: Piece,
         scroll: &ScrollState,
     ) -> impl Iterator<Item = PhysicalPoint> {
-        let shifts = if let Some((id, records)) = self.record_piece(piece) {
-            records.sticky_shifts(id, scroll)
-        } else {
-            None
-        };
+        let shifts = self.record_answer(piece, |records, id| records.sticky_shifts(id, scroll));
         shifts
             .unwrap_or_else(|| {
                 self.fragment_id(piece).map_or_else(Vec::new, |id| {
@@ -1095,10 +1056,10 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn composed_transform(self, piece: Piece) -> [f32; 6] {
-        if let Some((id, records)) = self.record_piece(piece) {
-            if let Some(matrix) = records.composed_transform(id) {
-                return matrix;
-            }
+        if let Some(matrix) =
+            self.record_answer(piece, |records, id| records.composed_transform(id))
+        {
+            return matrix;
         }
         self.fragment_id(piece).map_or_else(
             || query::IDENTITY,

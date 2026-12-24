@@ -6,6 +6,8 @@ mod float_index;
 
 use std::rc::Rc;
 
+use wave_dom::{Document, NodeId};
+
 use self::float_index::{FloatIndex, block_end};
 use crate::{BoxId, FragmentId};
 use crate::geometry::{
@@ -54,6 +56,41 @@ impl MarginStrut {
     /// Return whether the strut has no margin.
     pub fn is_empty(self) -> bool {
         self.positive == 0.0 && self.negative == 0.0 && self.quirky == 0.0
+    }
+    /// A strut that holds one margin.
+    pub fn of(margin: f32) -> Self {
+        let mut strut = Self::default();
+        strut.append(margin);
+        strut
+    }
+    /// The strut's values as bits, for comparing margins bit by bit.
+    pub fn bits(self) -> ([u32; 3], bool) {
+        let values = [self.positive, self.negative, self.quirky];
+        (values.map(f32::to_bits), self.ignores_quirky)
+    }
+    /// Fold another strut into this one, returning the result.
+    pub fn with(self, other: Self) -> Self {
+        Self {
+            positive: self.positive.max(other.positive),
+            negative: self.negative.min(other.negative),
+            quirky: self.quirky.max(other.quirky),
+            ignores_quirky: self.ignores_quirky || other.ignores_quirky,
+        }
+    }
+    /// Fold the start margin of a child into the strut.
+    pub fn append_start(&mut self, doc: &Document, node: Option<NodeId>, margin: f32) {
+        self.append_edge(doc, node, false, margin);
+    }
+    /// Fold the end margin of a child into the strut.
+    pub fn append_end(&mut self, doc: &Document, node: Option<NodeId>, margin: f32) {
+        self.append_edge(doc, node, true, margin);
+    }
+    fn append_edge(&mut self, doc: &Document, node: Option<NodeId>, end: bool, margin: f32) {
+        if self.ignores_quirky && node.is_some_and(|node| doc.has_default_margin(node, end)) {
+            self.quirky = self.quirky.max(margin);
+        } else {
+            self.append(margin);
+        }
     }
 }
 
@@ -567,7 +604,26 @@ impl ConstraintSpace {
     /// text is laid out, and text in many places can share the rest.
     pub(crate) fn without_position(&self) -> Self {
         let paginates = self.fragmentainer_block_size.is_some();
+        // An auto block size does not change how text is laid out; clearing it lets paragraphs
+        // of the same width share one space.
+        let uses_block = self.definite_block
+            || self.quirks_mode
+            || self.writing_mode.is_vertical()
+            || self.orthogonal
+            || self.pct_block.is_some()
+            || self.fixed_block.is_some()
+            || self.replaced_block.is_some()
+            || self.content_sized.is_some();
+        let available = LogicalSize {
+            block: if uses_block {
+                self.available.block
+            } else {
+                0.0
+            },
+            ..self.available
+        };
         Self {
+            available,
             fragmentainer_offset: if paginates {
                 self.fragmentainer_offset
             } else {
@@ -830,8 +886,7 @@ pub(crate) struct SharedSpaces {
 
 impl SharedSpaces {
     pub(crate) fn share(&mut self, space: ConstraintSpace) -> Rc<ConstraintSpace> {
-        let mut recent = self.recent.iter().rev();
-        if let Some(known) = recent.find(|known| ***known == space) {
+        if let Some(known) = self.recent.iter().rev().find(|known| ***known == space) {
             return Rc::clone(known);
         }
         if self.recent.len() == RECENT_SPACES {
