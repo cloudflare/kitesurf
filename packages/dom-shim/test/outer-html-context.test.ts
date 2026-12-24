@@ -178,7 +178,17 @@ class FakeDom {
     return this.push(this.node(ELEMENT_NODE, lower.toUpperCase(), lower, "", HTML_NS));
   }
 
-  createElementNS(ns: string, localName: string): number {
+  // Mirrors wasm qual_name_for: a qualified name's prefix is dropped from the local name.
+  createElementNS(ns: string, qualifiedName: string): number {
+    const colon = qualifiedName.indexOf(":");
+    const localName =
+      colon > 0 && colon < qualifiedName.length - 1
+        ? qualifiedName.slice(colon + 1)
+        : qualifiedName;
+    return this.createElementVerbatim(localName, ns);
+  }
+
+  createElementVerbatim(localName: string, ns: string): number {
     const isHtml = ns === HTML_NS;
     return this.push(
       this.node(
@@ -573,4 +583,18 @@ it("throws NoModificationAllowedError when parent is null or Document", () => {
   expect(() => {
     html.outerHTML = "<html></html>";
   }).toThrow();
+});
+
+it("keeps a colon in the parent's local name whole for the scratch context", () => {
+  const parent = page.createElement("dc:title");
+  const span = page.createElement("span");
+  parent.appendChild(span);
+
+  span.outerHTML = "<b>x</b>";
+
+  expect(dom.setInnerHtmlCalls[0]).toMatchObject({
+    contextNs: HTML_NS,
+    contextLocalName: "dc:title",
+  });
+  expect(parent.firstElementChild?.localName).toBe("b");
 });
