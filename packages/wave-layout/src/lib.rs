@@ -979,19 +979,22 @@ impl LayoutEngine {
         }
         #[cfg(test)]
         KEPT_FOR_BUILD.set(self.boxes.len() + prev_fragments.len());
+        // The sweep lays out from its own records and never reads the old fragments or cache.
+        let skip_keep = use_records && self.records.is_some();
+        let keep = reuse_allowed && !skip_keep;
+        if !keep {
+            // Nothing will read the old boxes, fragments or layouts, so drop them before the
+            // build instead of keeping them beside the new tree.
+            prev_fragments.clear();
+            self.boxes = BoxTree::new();
+            self.cache.clear();
+        }
         let new_boxes =
             build_box_tree_with_skips(doc, Some(&text.fonts), &self.auto_skipped, &self.auto_sizes);
         self.auto_skipped_applied = self.auto_skipped.clone();
         self.auto_pending = false;
-        // The sweep lays out from its own records and never reads the old fragments or cache.
-        let skip_keep = use_records && self.records.is_some();
-        if reuse_allowed && !skip_keep {
+        if keep {
             self.keep_layouts(&new_boxes, prev_fragments);
-        } else {
-            if skip_keep {
-                prev_fragments.clear();
-            }
-            self.cache.clear();
         }
         self.boxes = new_boxes;
         reuse_allowed

@@ -18,6 +18,7 @@ use wave_dom::flat_tree::{flat_parent, for_each_flat_child, light_children};
 use wave_dom::{Document, NaturalSize, NodeId, NodeKind};
 use wave_text::bidi_segment::WhiteSpaceMode;
 use wave_text::fonts::FontRegistry;
+use wave_text::TextContext;
 use markup5ever::{local_name, LocalName};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -121,6 +122,50 @@ pub fn build_box_tree_with_skips(
     builder.child_stack.truncate(mark);
     builder.tree.set_root(root);
     builder.tree
+}
+
+impl BoxTree {
+    /// Build the boxes of the subtree rooted at `root` into this tree, without walking the
+    /// rest of the document. The returned box is detached: it has no parent or siblings.
+    pub(crate) fn build_subtree(
+        &mut self,
+        doc: &Document,
+        root: NodeId,
+        text: &mut TextContext,
+    ) -> Option<BoxId> {
+        let (first_box, first_style) = (self.box_slots(), self.style_count());
+        // A computed style can have the address of one that is gone after a restyle.
+        self.clear_computed_style_cache();
+        let base_style = self.push_style(BoxStyle {
+            display: DisplayMode::Block,
+            ..BoxStyle::default()
+        });
+        let mut builder = Builder::new(doc, Some(&text.fonts), std::mem::take(self));
+        let ancestors =
+            std::iter::successors(flat_parent(doc, root), |&node| flat_parent(doc, node));
+        builder.depth = ancestors
+            .filter(|&node| doc.element(node).is_some())
+            .count();
+        let mark = builder.child_stack.len();
+        builder.build_node(root, base_style, BoxKind::Block);
+        let built = builder.child_stack.get(mark..).unwrap_or_default();
+        let root_box = match built {
+            [] => None,
+            [only] => Some(*only),
+            children => {
+                let node = BoxNode::new(BoxKind::AnonymousBlock, None, base_style);
+                let wrapper = builder.tree.alloc_box(node);
+                for &child in children {
+                    builder.tree.append_child(wrapper, child);
+                }
+                Some(wrapper)
+            }
+        };
+        builder.child_stack.truncate(mark);
+        *self = builder.tree;
+        self.share_styles(first_box, first_style);
+        root_box
+    }
 }
 
 #[cfg(test)]
