@@ -6,7 +6,7 @@
 //! $1 \le c < 2^{64}$) over plain 64-bit limb slices without heap scratch or bulk-memory clears.
 
 use arrayvec::ArrayVec;
-use crate::bigint::{BigInt, BigUint, Sign};
+use crate::bigint::{BigInt, mul_wide};
 
 const MAX_MODULUS_LIMBS: usize = 10;
 
@@ -50,47 +50,6 @@ impl PseudoMersenne {
             bits,
         })
     }
-}
-
-/// Exact 64x64->128 product `(hi, lo)` split into 32-bit halves so WebAssembly lowers it to four
-/// `i64.mul` instructions without calling `__multi3`.
-#[inline(always)]
-fn mul_wide(a: u64, b: u64) -> (u64, u64) {
-    let (a_lo, a_hi) = (a & 0xffff_ffff, a >> 32);
-    let (b_lo, b_hi) = (b & 0xffff_ffff, b >> 32);
-    let p00 = a_lo * b_lo;
-    let p01 = a_lo * b_hi;
-    let p10 = a_hi * b_lo;
-    let p11 = a_hi * b_hi;
-    let mid = (p00 >> 32) + (p01 & 0xffff_ffff) + (p10 & 0xffff_ffff);
-    let lo = (p00 & 0xffff_ffff) | (mid << 32);
-    let hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
-    (hi, lo)
-}
-
-fn from_u64_limbs(sign: Sign, limbs: &[u64]) -> BigInt {
-    let len = limbs
-        .iter()
-        .rposition(|&limb| limb != 0)
-        .map_or(0, |last| last + 1);
-    if len == 0 {
-        return BigInt::ZERO;
-    }
-    if len == 1 {
-        return BigInt::from_biguint(sign, BigUint::from(limbs[0]));
-    }
-    let top = limbs[len - 1];
-    let u32_len = len * 2 - usize::from(top <= u64::from(u32::MAX));
-    let mut digits = Vec::with_capacity(u32_len);
-    for &limb in &limbs[..len - 1] {
-        digits.push(limb as u32);
-        digits.push((limb >> 32) as u32);
-    }
-    digits.push(top as u32);
-    if top > u64::from(u32::MAX) {
-        digits.push((top >> 32) as u32);
-    }
-    BigInt::new(sign, digits)
 }
 
 fn fold_high_limbs(x: &[u64], pm: PseudoMersenne, r: &mut ArrayVec<u64, MAX_MODULUS_LIMBS>) -> u64 {
@@ -206,22 +165,11 @@ pub(crate) fn reduce_slices(
     true
 }
 
-fn pack_u64_limbs<const N: usize>(
-    mut digits: impl Iterator<Item = u32>,
-) -> Option<ArrayVec<u64, N>> {
-    let mut limbs = ArrayVec::new();
-    while let Some(lo) = digits.next() {
-        let hi = digits.next().unwrap_or(0);
-        limbs.try_push(u64::from(lo) | (u64::from(hi) << 32)).ok()?;
-    }
-    Some(limbs)
-}
-
 /// Computes `x % y` via pseudo-Mersenne folding when `|y| = 2^b - c` ($b \ge 128$,
 /// $1 \le c < 2^{64}$) and `|x| < 2^(2b)`; exits on a single top-limb bit check otherwise.
 #[inline(never)]
 pub(crate) fn rem(x: &BigInt, y: &BigInt) -> Option<BigInt> {
-    let y_buf = pack_u64_limbs::<MAX_MODULUS_LIMBS>(y.magnitude().iter_u32_digits())?;
+    let y_buf = y.magnitude().heap_limbs()?;
     let n = y_buf.len();
     if !(2..=MAX_MODULUS_LIMBS).contains(&n) {
         return None;
@@ -230,20 +178,22 @@ pub(crate) fn rem(x: &BigInt, y: &BigInt) -> Option<BigInt> {
     if top & top.wrapping_add(1) != 0 {
         return None;
     }
-    let x_buf = pack_u64_limbs::<{ MAX_MODULUS_LIMBS * 2 }>(x.magnitude().iter_u32_digits())?;
-    if x_buf.len() > 2 * n {
-        return None;
-    }
-    let mut out = ArrayVec::<u64, MAX_MODULUS_LIMBS>::new();
-    if !reduce_slices(&x_buf, &y_buf, &mut out) {
-        return None;
-    }
-    Some(from_u64_limbs(x.sign(), &out))
+    x.magnitude().with_u64_limbs(|x_buf| {
+        if x_buf.len() > 2 * n {
+            return None;
+        }
+        let mut out = ArrayVec::<u64, MAX_MODULUS_LIMBS>::new();
+        if !reduce_slices(x_buf, y_buf, &mut out) {
+            return None;
+        }
+        Some(BigInt::from_u64_slice(x.sign(), &out))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bigint::{BigUint, Sign};
     use crate::builtins::bigint_div::{self, DivisionScratch};
 
     struct XorShift(u64);
