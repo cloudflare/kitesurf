@@ -616,6 +616,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
         Ok(CacheOutcome::Continue { is_first: start_idx == 0 })
     }
+    #[inline]
     #[rustfmt::skip]
     fn finish_cached_object(
         &mut self, values: &[Value], class: SlabClass, shape: ShapeId) -> ObjectId {
@@ -639,7 +640,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         for index in base..self.entries.len() {
             let (atom, value) = self.entries[index];
             let Some(offset) = self.transition_or_lookup(&mut shape, &mut prop_count, atom) else {
-                self.heap.set_shape(id, shape);
+                self.heap.set_shape_admitted(id, shape);
                 let dict_raw = self.heap.convert_shaped_to_dict(id);
                 self.insert_dict_entries(dict_raw, index);
                 if src_base < self.entry_sources.len() {
@@ -647,16 +648,16 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.entries.truncate(base);
                 return (Value::from_object(id), ShapeHint::NONE); };
             if usize::from(offset) < cap {
-                self.heap.set_inline_value(id, offset as u8, value);
+                self.heap.set_inline_fresh(id, offset as u8, value);
             } else {
                 let slot = usize::from(offset) - cap;
                 if !outside_reserved {
                     let count = members.saturating_sub(cap).max(slot + 1);
                     outside_reserved = self.heap.reserve_outside_exact(id, count).is_some(); }
-                if outside_reserved { self.heap.set_outside_value(id, slot as u32, value); }
+                if outside_reserved { self.heap.set_outside_admitted(id, slot as u32, value); }
             }
         }
-        self.heap.set_shape(id, shape);
+        self.heap.set_shape_admitted(id, shape);
         if src_base < self.entry_sources.len() { self.flush_object_sources(base, src_base, id); }
         let persistent = self.shape_cache.is_persistent();
         let hint = if self.sources.is_none() && (self.objects_seen >= 2 || persistent)
