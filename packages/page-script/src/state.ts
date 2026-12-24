@@ -91,6 +91,7 @@ export interface PageScriptState {
   // unhandled Esc keydown asks the document's manager to run a close request.
   notifyCloseWatcherUserActivation: () => void;
   processCloseWatcherCloseRequest: () => void;
+  resetCompatState: () => void;
   notifyImageResults: (nodeIds: Iterable<number>, ok: boolean) => void;
 
   notifyStylesheetResults: (url: string, ok: boolean) => void;
@@ -184,6 +185,7 @@ export const state: PageScriptState = {
   dispatchTrustedEvent: (target, event) => target.dispatchEvent(event),
   notifyCloseWatcherUserActivation: () => {},
   processCloseWatcherCloseRequest: () => {},
+  resetCompatState: () => {},
   notifyImageResults: () => {},
   notifyStylesheetResults: () => {},
 

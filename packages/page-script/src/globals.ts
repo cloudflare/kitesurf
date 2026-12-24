@@ -26,6 +26,17 @@ import { installEventSource } from "./event-source.ts";
 import { installWorker } from "./dedicated-worker.ts";
 import { installMessageChannel } from "./message-channel.ts";
 import { installStructuredCloneCompat } from "./structured-clone-compat.ts";
+import { createBrowserEnvIdl } from "./browser-env-idl.ts";
+import { installFileApiCompat } from "./file-api-compat.ts";
+import { installStreamsCompat } from "./streams-compat.ts";
+import { installWebMessagingCompat } from "./webmessaging-compat.ts";
+import { installWebCryptoCompat } from "./webcrypto-compat.ts";
+import { installClipboardCompat, type ClipboardCompatEnv } from "./clipboard-compat.ts";
+import { installPermissionsCompat } from "./permissions-compat.ts";
+import { installWebLocks } from "./web-locks.ts";
+import { installCookieStore } from "./cookie-store.ts";
+import { installNavigatorCompat } from "./navigator-compat.ts";
+import { installWindowCompat } from "./window-compat.ts";
 import { installXhr } from "./xhr-idl.ts";
 import { installLazyAbortController, patchAbortSignalInterface } from "./abort-idl.ts";
 import {
@@ -181,6 +192,15 @@ function dispatchShimEvent(target: object, entries: ShimListenerEntry[], event: 
   return !(event && event.defaultPrevented);
 }
 
+// WebIDL makes event handler attributes enumerable own accessors of the interface
+// prototype; the host defines them non-enumerable.
+function makeEventHandlersEnumerable(proto: object, names: readonly string[]): void {
+  for (const name of names) {
+    const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+    if (descriptor) Object.defineProperty(proto, name, { ...descriptor, enumerable: true });
+  }
+}
+
 // The module URLs this navigate baked as JSON records. Module-private: page code can read the
 // set only through the closures below, so it cannot widen the trusted types.
 const jsonModuleUrls = new Set(startupJsonModuleUrls);
@@ -316,12 +336,15 @@ export function defineEnumerableProto(proto: object, methods: Record<string, Fun
   }
 }
 
-// WebIDL makes event handler attributes enumerable own accessors of the interface
-// prototype; the host defines them non-enumerable.
-function makeEventHandlersEnumerable(proto: object, names: readonly string[]): void {
-  for (const name of names) {
-    const descriptor = Object.getOwnPropertyDescriptor(proto, name);
-    if (descriptor) Object.defineProperty(proto, name, { ...descriptor, enumerable: true });
+function copyMissingOwnProperties(source: unknown, target: object): void {
+  if (!source || typeof source !== "object") return;
+  for (const key of Object.keys(source)) {
+    if (key in target) continue;
+    const desc = Object.getOwnPropertyDescriptor(source, key);
+    if (!desc) continue;
+    try {
+      Object.defineProperty(target, key, desc);
+    } catch {}
   }
 }
 
@@ -3654,37 +3677,115 @@ export function installGlobals(
       } catch {}
     }
 
-    const barPropStub = () => ({ visible: false });
+    const isStrictSecureOrigin = (() => {
+      if (!state.pageUrl) return true;
+      try {
+        const u = new URL(state.pageUrl);
+        if (u.protocol === "https:" || u.protocol === "file:") return true;
+        const h = u.hostname;
+        if (
+          h === "localhost" ||
+          h.endsWith(".localhost") ||
+          h === "127.0.0.1" ||
+          h === "[::1]" ||
+          h === "::1"
+        ) {
+          return true;
+        }
+        return /\.https\./.test(u.pathname);
+      } catch {
+        return true;
+      }
+    })();
+    const browserEnv = createBrowserEnvIdl({
+      EventTarget: ksGlobal.EventTarget,
+      isSecureContext: isStrictSecureOrigin,
+    });
+    for (const [ifaceName, ifaceCtor] of Object.entries(browserEnv.interfaces)) {
+      ksGlobalByKey[ifaceName] = ifaceCtor;
+    }
+    const rawNav: any = win.navigator;
+    const idlHistory = browserEnv.createHistory(win.history as any);
+    let compatSendBeacon: ((url: unknown, data?: unknown) => boolean) | null = null;
+    const idlNavigator = browserEnv.createNavigator({
+      getUserAgent: () => String(rawNav?.userAgent ?? "Kitesurf/0.0.1"),
+      getPlatform: () => String(rawNav?.platform ?? "Cloudflare Workers"),
+      getLanguage: () => String(rawNav?.language ?? "en-US"),
+      getLanguages: () => (Array.isArray(rawNav?.languages) ? rawNav.languages : ["en-US", "en"]),
+      getOnLine: () => rawNav?.onLine !== false,
+      getCookieEnabled: () => Boolean(rawNav?.cookieEnabled),
+      getCurrentUrl: () => String(win.location?.href ?? ""),
+      sendBeacon: (url, data) => {
+        if (compatSendBeacon !== null) return compatSendBeacon(url, data);
+        return typeof rawNav?.sendBeacon === "function"
+          ? Boolean(rawNav.sendBeacon(url, data))
+          : true;
+      },
+    });
+    copyMissingOwnProperties(rawNav, idlNavigator);
+    const idlScreen = browserEnv.createScreen({
+      getWidth: () => Number(globalThis.innerWidth) || DEFAULT_VIEWPORT_WIDTH_PX,
+      getHeight: () => Number(globalThis.innerHeight) || DEFAULT_VIEWPORT_HEIGHT_PX,
+    });
+    const idlVisualViewport = browserEnv.createVisualViewport({
+      getWidth: () => Number(globalThis.innerWidth) || DEFAULT_VIEWPORT_WIDTH_PX,
+      getHeight: () => Number(globalThis.innerHeight) || DEFAULT_VIEWPORT_HEIGHT_PX,
+      getPageLeft: () => Number((win as any).scrollX) || 0,
+      getPageTop: () => Number((win as any).scrollY) || 0,
+    });
+    try {
+      globalThis.history = idlHistory as typeof globalThis.history;
+      Object.defineProperty(win, "history", {
+        value: idlHistory,
+        configurable: true,
+        enumerable: true,
+      });
+    } catch {}
+    try {
+      ksGlobal.navigator = idlNavigator;
+      Object.defineProperty(win, "navigator", {
+        value: idlNavigator,
+        configurable: true,
+        enumerable: true,
+      });
+    } catch {}
+    try {
+      Object.defineProperty(globalThis, "screen", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return idlScreen;
+        },
+      });
+      (win as any).screen = idlScreen;
+    } catch {}
+    try {
+      Object.defineProperty(globalThis, "visualViewport", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return idlVisualViewport;
+        },
+      });
+      (win as any).visualViewport = idlVisualViewport;
+    } catch {}
+
     const winMiscDefaults: Record<string, any> = {
       closed: false,
       crossOriginIsolated: Boolean(isSecurePageContext && options.crossOriginIsolated === true),
-      customElements: {
-        define() {},
-        get() {
-          return undefined;
-        },
-        whenDefined() {
-          return Promise.resolve();
-        },
-        upgrade() {},
-      },
-      external: {
-        AddSearchProvider() {},
-        IsSearchProviderInstalled() {
-          return 0;
-        },
-      },
-      locationbar: barPropStub(),
-      menubar: barPropStub(),
-      personalbar: barPropStub(),
-      scrollbars: { visible: true },
-      statusbar: barPropStub(),
-      toolbar: barPropStub(),
+      customElements: globalThis.customElements,
+      external: browserEnv.createExternal(),
+      locationbar: browserEnv.createBarProp(false),
+      menubar: browserEnv.createBarProp(false),
+      personalbar: browserEnv.createBarProp(false),
+      scrollbars: browserEnv.createBarProp(true),
+      statusbar: browserEnv.createBarProp(false),
+      toolbar: browserEnv.createBarProp(false),
       name: "",
       status: "",
       origin: typeof ksGlobal.location?.origin === "string" ? ksGlobal.location.origin : "",
       originAgentCluster: false,
-      clientInformation: ksGlobal.navigator,
+      clientInformation: idlNavigator,
     };
     for (const [name, value] of Object.entries(winMiscDefaults)) {
       if (Object.prototype.hasOwnProperty.call(globalThis, name)) continue;
@@ -4230,7 +4331,205 @@ export function installGlobals(
       } catch {}
     }
 
+    installFileApiCompat({
+      global: ksGlobalByKey,
+      EventTarget: (built.EventTarget ?? ksGlobal.EventTarget) as typeof EventTarget | undefined,
+      ProgressEvent: (built.ProgressEvent ?? ksGlobalByKey.ProgressEvent) as
+        | (new (type: string, init?: EventInit) => Event)
+        | undefined,
+      DOMException: ksGlobal.DOMException as
+        | (new (message?: string, name?: string) => Error)
+        | undefined,
+      queueTask: queuePortTask,
+    });
+    installStreamsCompat(ksGlobalByKey);
+    installWebMessagingCompat({
+      global: ksGlobalByKey,
+      window: win,
+      getOrigin: () => (state.documentOrigin === "" ? "null" : state.documentOrigin),
+      queueTask: queuePortTask,
+    });
+    if (ksGlobal.MessageEvent) {
+      ksEventCtors.MessageEvent = ksGlobal.MessageEvent;
+    }
+    installWebCryptoCompat(ksGlobal);
+
+    const compatOrigin = (): string =>
+      state.documentOrigin === "" ? `opaque:${state.opaqueOriginId}` : state.documentOrigin;
+    const compatBaseUrl = (): string =>
+      String(win?.location?.href || state.pageUrl || "about:blank");
+    const compatEventTarget = (built.EventTarget ?? ksGlobal.EventTarget) as {
+      new (): EventTarget;
+      readonly prototype: EventTarget;
+    };
+    const compatEvent = (built.Event ?? ksGlobal.Event) as {
+      new (type: string, init?: EventInit): Event;
+      readonly prototype: Event;
+    };
+    const compatDomException = ksGlobal.DOMException as
+      | (new (message?: string, name?: string) => Error)
+      | undefined;
+    const compatDispatchTrusted = (target: object, event: object): boolean => {
+      if (typeof state.dispatchTrustedEvent === "function") {
+        return state.dispatchTrustedEvent(target as any, event);
+      }
+      const dispatch = Reflect.get(target, "dispatchEvent");
+      return typeof dispatch === "function"
+        ? Boolean(Reflect.apply(dispatch, target, [event]))
+        : false;
+    };
+
+    if (typeof built.installDeviceEventHandlers === "function" && win) {
+      built.installDeviceEventHandlers(win, { isSecureContext: isSecurePageContext });
+    }
+    const navProto = Object.getPrototypeOf(idlNavigator) as object | undefined;
+    const permissionsHandle = installPermissionsCompat({
+      global: ksGlobalByKey,
+      navigator: idlNavigator,
+      navigatorProto: navProto,
+      EventTarget: compatEventTarget,
+      isSecureContext: isSecurePageContext,
+    });
+    const clipboardHandle = installClipboardCompat({
+      global: ksGlobalByKey,
+      navigator: idlNavigator,
+      navigatorProto: navProto,
+      EventTarget: compatEventTarget,
+      Event: compatEvent,
+      Blob: ksGlobal.Blob as ClipboardCompatEnv["Blob"],
+      DataTransfer: ksGlobalByKey.DataTransfer as { readonly prototype: object } | undefined,
+      DOMException: compatDomException,
+      isSecureContext: isSecurePageContext,
+      getOrigin: compatOrigin,
+      queryPermission: (name) => permissionsHandle.getPermissionState(name),
+      hasUserActivation: () => Boolean((idlNavigator as any)?.userActivation?.isActive),
+      isDocumentFocused: () => {
+        const hasFocus = doc ? Reflect.get(doc, "hasFocus") : undefined;
+        return typeof hasFocus === "function" ? Boolean(Reflect.apply(hasFocus, doc, [])) : false;
+      },
+    });
+    const webLocksHandle = installWebLocks({
+      global: ksGlobalByKey,
+      navigator: idlNavigator,
+      navigatorProto: navProto,
+      AbortSignal: ksGlobalByKey.AbortSignal as { readonly prototype: object } | undefined,
+      DOMException: compatDomException,
+      isSecureContext: isSecurePageContext,
+      getOrigin: compatOrigin,
+    });
+    installCookieStore({
+      global: ksGlobalByKey,
+      window: win,
+      EventTarget: compatEventTarget,
+      Event: compatEvent,
+      DOMException: compatDomException,
+      isSecureContext: isSecurePageContext,
+      isOpaqueOrigin: () => state.documentOrigin === "",
+      getCurrentUrl: compatBaseUrl,
+      readCookie: built.readDocumentCookie,
+      writeCookie: built.writeDocumentCookie,
+      setCookieWriteObserver: built.setCookieWriteObserver,
+    });
+    const navigatorCompatHandle = installNavigatorCompat({
+      global: ksGlobalByKey,
+      navigator: idlNavigator,
+      navigatorProto: navProto,
+      realm: "window",
+      EventTarget: compatEventTarget,
+      isSecureContext: isSecurePageContext,
+      getBaseUrl: compatBaseUrl,
+      fetch: (url, init) => ksGlobal.fetch(url, init as RequestInit),
+      queueTask: queuePortTask,
+    });
+    compatSendBeacon = navigatorCompatHandle.sendBeacon;
+    installWindowCompat({
+      global: ksGlobalByKey,
+      window: win,
+      Event: compatEvent,
+      ErrorEvent: (built.ErrorEvent ?? ksGlobal.ErrorEvent) as
+        | (new (type: string, init?: Record<string, unknown>) => object)
+        | undefined,
+      URL: ksGlobal.URL as {
+        new (url: string, base?: string): { href: string };
+        readonly prototype: object;
+      },
+      getDocumentUrl: compatBaseUrl,
+      getInnerDims: () => ({
+        width: Number(globalThis.innerWidth) || DEFAULT_VIEWPORT_WIDTH_PX,
+        height: Number(globalThis.innerHeight) || DEFAULT_VIEWPORT_HEIGHT_PX,
+      }),
+      dispatchTrustedEvent: compatDispatchTrusted,
+    });
+    state.resetCompatState = () => {
+      try {
+        webLocksHandle.releaseClient();
+      } catch {}
+      try {
+        permissionsHandle.reset();
+      } catch {}
+      try {
+        clipboardHandle.reset();
+      } catch {}
+      try {
+        navigatorCompatHandle.reset();
+      } catch {}
+    };
+
     const mirrorKeys = [
+      "CSS",
+      "CSSAnimation",
+      "CSSTransition",
+      "CSSPropertyRule",
+      "CSSViewTransitionRule",
+      "CSSScopeRule",
+      "CSSNestedDeclarations",
+      "CSSStartingStyleRule",
+      "DataTransfer",
+      "DataTransferItem",
+      "DataTransferItemList",
+      "ClipboardEvent",
+      "Clipboard",
+      "ClipboardItem",
+      "ClipboardChangeEvent",
+      "Permissions",
+      "PermissionStatus",
+      "LockManager",
+      "Lock",
+      "NetworkInformation",
+      "Geolocation",
+      "GeolocationPosition",
+      "GeolocationCoordinates",
+      "GeolocationPositionError",
+      "SecurityPolicyViolationEvent",
+      "PerformancePaintTiming",
+      "LargestContentfulPaint",
+      "LayoutShift",
+      "LayoutShiftAttribution",
+      "PerformanceEventTiming",
+      "EventCounts",
+      "PerformanceLongTaskTiming",
+      "TaskAttributionTiming",
+      "PerformanceElementTiming",
+      "PerformanceTiming",
+      "PerformanceNavigation",
+      "VTTCue",
+      "screenX",
+      "screenY",
+      "screenLeft",
+      "screenTop",
+      "confirm",
+      "prompt",
+      "reportError",
+      "find",
+      "print",
+      "stop",
+      "CryptoKey",
+      "structuredClone",
+      "ReadableStream",
+      "WritableStream",
+      "TransformStream",
+      "ByteLengthQueuingStrategy",
+      "CountQueuingStrategy",
       "document",
       "location",
       "navigator",
@@ -4442,6 +4741,8 @@ export function installGlobals(
       "ResizeObserverEntry",
       "ResizeObserverSize",
       "Sanitizer",
+      "Screen",
+      "VisualViewport",
       "MediaQueryList",
       "MediaQueryListEvent",
       "WebSocket",

@@ -2,12 +2,21 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Implements the Performance Timeline and User Timing L3 surface for the page.
-// workerd exposes only performance.now()/timeOrigin, so the entries, timeline,
-// User Timing methods and PerformanceObserver are built here. Classes are made
-// inside the installer so page instanceof checks stay in one realm.
+// The page's Resource Timing, Navigation Timing and legacy PerformanceTiming surface over the
+// shared Performance Timeline: the resource buffer, the navigation entry and document milestones.
 
 import { ksInternals } from "./internals.ts";
+import {
+  brand,
+  defineAttributes,
+  installPerformanceTimeline as installSharedPerformanceTimeline,
+  nonNegative,
+  pick,
+  publishGlobal,
+  shapeInterface,
+  TIMING_ATTRIBUTES,
+  type PerformanceEventTarget,
+} from "./performance-timeline.ts";
 
 /** Entry types this implementation can produce or observe. */
 const SUPPORTED_ENTRY_TYPES: readonly string[] = Object.freeze([
@@ -17,12 +26,11 @@ const SUPPORTED_ENTRY_TYPES: readonly string[] = Object.freeze([
   "resource",
 ]);
 
-// Names reserved by the legacy PerformanceTiming interface: a mark may not use
-// them, and measure() reads them as timestamps instead of mark names.
-const NAVIGATION_TIMING_MARKS: ReadonlySet<string> = new Set([
-  "navigationStart",
-  "unloadEventStart",
-  "unloadEventEnd",
+const RESOURCE_ATTRIBUTES: readonly string[] = [
+  "initiatorType",
+  "deliveryType",
+  "nextHopProtocol",
+  "workerStart",
   "redirectStart",
   "redirectEnd",
   "fetchStart",
@@ -32,23 +40,48 @@ const NAVIGATION_TIMING_MARKS: ReadonlySet<string> = new Set([
   "connectEnd",
   "secureConnectionStart",
   "requestStart",
+  "finalResponseHeadersStart",
+  "firstInterimResponseStart",
   "responseStart",
   "responseEnd",
-  "domLoading",
+  "workerRouterEvaluationStart",
+  "workerCacheLookupStart",
+  "workerMatchedRouterSource",
+  "workerFinalRouterSource",
+  "transferSize",
+  "encodedBodySize",
+  "decodedBodySize",
+  "responseStatus",
+  "renderBlockingStatus",
+  "contentType",
+  "contentEncoding",
+];
+const NAVIGATION_ATTRIBUTES = [
+  "unloadEventStart",
+  "unloadEventEnd",
   "domInteractive",
   "domContentLoadedEventStart",
   "domContentLoadedEventEnd",
   "domComplete",
   "loadEventStart",
   "loadEventEnd",
-]);
+  "type",
+  "redirectCount",
+] as const;
 
-/** The EventTarget surface `performance` inherits from the page realm. */
-export interface PerformanceEventTarget {
-  addEventListener(type: string, listener: unknown, options?: unknown): void;
-  removeEventListener(type: string, listener: unknown, options?: unknown): void;
-  dispatchEvent(event: unknown): boolean;
-}
+/** The secondary buffer is bounded so a page that never clears cannot grow memory forever. */
+const MAX_SECONDARY_RESOURCE_ENTRIES = 10_000;
+/** A buffer-full handler that keeps appending entries must not spin the drain loop. */
+const MAX_BUFFER_FULL_PASSES = 100;
+/** Rough protocol overhead added to encodedBodySize when transferSize is not supplied. */
+const TRANSFER_OVERHEAD_BYTES = 300;
+/** Legacy PerformanceNavigation constants, pinned on the constructor and its prototype. */
+const NAVIGATION_TYPE_CONSTANTS: ReadonlyArray<readonly [string, number]> = [
+  ["TYPE_NAVIGATE", 0],
+  ["TYPE_RELOAD", 1],
+  ["TYPE_BACK_FORWARD", 2],
+  ["TYPE_RESERVED", 255],
+];
 
 /** Options the page global needs from the rest of the shim. */
 export interface PerformanceTimelineHost {
@@ -66,6 +99,8 @@ export interface PerformanceTimelineHost {
   navigationUrl: string;
   /** Page EventTarget constructor, so `performance` is a real EventTarget in the page realm. */
   EventTarget: new () => PerformanceEventTarget;
+  /** Event constructor for `resourcetimingbufferfull`; falls back to globalThis.Event. */
+  Event?: new (type: string) => unknown;
 }
 
 /** A resource entry seeded from an engine prefetch or a startup script descriptor. */
@@ -93,18 +128,34 @@ export interface ResourceTimingRecordInput {
   renderBlockingStatus?: "blocking" | "non-blocking";
 }
 
+/** A brand-checked legacy PerformanceTiming view over a live timing record. */
+export interface PerformanceTimingView {
+  toJSON(): Record<string, number>;
+}
+
 /** The frame-scoped subset of Performance that index.ts installs on a child window. */
 export interface FramePerformance {
   readonly timeOrigin: number;
   now(): number;
-  readonly timing: Readonly<Record<string, number>>;
+  readonly timing: Readonly<Record<string, number>> | PerformanceTimingView;
   /** Records the child document's load event on its own legacy timing object. */
   __ksMarkLoadEvent(): void;
 }
 
-// Set by installPerformanceTimeline; a frame performance shares the page realm's class but
-// keeps its own time origin, clock and legacy timing object.
+type ResourceTimingRecord = ReturnType<typeof createResourceRecord>;
+
+type NavigationTimingRecord = Record<(typeof NAVIGATION_ATTRIBUTES)[number], string | number>;
+
+type ResourceTimingInit = ResourceTimingRecordInput & {
+  /** "resource" unless a PerformanceNavigationTiming is being built. */
+  entryType?: string;
+};
+
+// Set by installPerformanceTimeline. A page realm has one active timeline, so the recording
+// hooks stay module-level: resource-fetch.ts and the fetch shim call them without a realm handle.
 let createFramePerformanceImpl: (() => FramePerformance) | null = null;
+let recordResourceTimingImpl: ((input: ResourceTimingRecordInput) => void) | null = null;
+let performanceNowImpl: (() => number) | null = null;
 
 type DocumentTimingPhase =
   | "domContentLoadedStart"
@@ -113,23 +164,6 @@ type DocumentTimingPhase =
   | "loadStart"
   | "loadEnd";
 let markDocumentTimingImpl: ((phase: DocumentTimingPhase) => void) | null = null;
-
-// Set by the performance timeline installer. Resource timing stays a no-op until it runs.
-let recordResourceTimingImpl: ((input: ResourceTimingRecordInput) => void) | null = null;
-let performanceNowImpl: (() => number) | null = null;
-
-/**
- * Appends one PerformanceResourceTiming entry for a completed subresource request.
- * A no-op until the performance timeline installer has run in this realm.
- */
-export function recordResourceTiming(input: ResourceTimingRecordInput): void {
-  recordResourceTimingImpl?.(input);
-}
-
-/** The installed realm's performance.now(), or 0 before install so durations stay bounded. */
-export function currentPerformanceNow(): number {
-  return performanceNowImpl === null ? 0 : performanceNowImpl();
-}
 
 /** Creates a Performance whose time origin is this frame's creation time. */
 export function createFramePerformance(): FramePerformance | null {
@@ -141,26 +175,88 @@ export function markDocumentPerformanceTiming(phase: DocumentTimingPhase): void 
   markDocumentTimingImpl?.(phase);
 }
 
-type ObserverDeliveryOptions = { droppedEntriesCount?: number };
-
-type EntryJSON = {
-  name: string;
-  entryType: string;
-  startTime: number;
-  duration: number;
-  [field: string]: unknown;
-};
-
 /**
- * Installs PerformanceEntry/Mark/Measure/NavigationTiming, Performance,
- * PerformanceObserver and PerformanceObserverEntryList on `pageGlobal`.
+ * Appends one PerformanceResourceTiming entry for a completed subresource request.
+ * A no-op until installPerformanceTimeline has run in this realm.
  */
+export function recordResourceTiming(input: ResourceTimingRecordInput): void {
+  recordResourceTimingImpl?.(input);
+}
+
+/** The installed realm's performance.now(), or 0 before install so durations stay bounded. */
+export function currentPerformanceNow(): number {
+  return performanceNowImpl === null ? 0 : performanceNowImpl();
+}
+
+// Every milestone is derived from fetchStart so the Resource Timing §4.4 ordering
+// (startTime <= fetchStart <= ... <= responseEnd) holds for every entry.
+function createResourceRecord(init: ResourceTimingInit) {
+  const fetchStart = nonNegative(init.startTime);
+  const encodedBodySize = nonNegative(init.encodedBodySize);
+  const suppliedTransferSize = nonNegative(init.transferSize);
+  const transferSize =
+    suppliedTransferSize > 0
+      ? Math.max(suppliedTransferSize, encodedBodySize)
+      : encodedBodySize > 0
+        ? encodedBodySize + TRANSFER_OVERHEAD_BYTES
+        : 0;
+  return {
+    initiatorType: init.initiatorType,
+    deliveryType: init.deliveryType ?? "",
+    nextHopProtocol: init.nextHopProtocol ?? "",
+    workerStart: 0,
+    redirectStart: 0,
+    redirectEnd: 0,
+    fetchStart,
+    domainLookupStart: fetchStart,
+    domainLookupEnd: fetchStart,
+    connectStart: fetchStart,
+    connectEnd: fetchStart,
+    secureConnectionStart: 0,
+    requestStart: fetchStart,
+    finalResponseHeadersStart: fetchStart,
+    firstInterimResponseStart: 0,
+    responseStart: fetchStart,
+    responseEnd: fetchStart + nonNegative(init.duration),
+    workerRouterEvaluationStart: 0,
+    workerCacheLookupStart: 0,
+    workerMatchedRouterSource: "",
+    workerFinalRouterSource: "",
+    transferSize,
+    encodedBodySize,
+    decodedBodySize: Math.max(nonNegative(init.decodedBodySize), encodedBodySize),
+    responseStatus: nonNegative(init.responseStatus),
+    renderBlockingStatus: init.renderBlockingStatus ?? "non-blocking",
+    contentType: init.contentType ?? "",
+    contentEncoding: init.contentEncoding ?? "",
+  };
+}
+
+const NETWORK_PROTOCOLS: ReadonlySet<string> = new Set(["http:", "https:"]);
+
+/** Parses a resource URL once, for both the entry name and its nextHopProtocol. */
+function resolveResourceUrl(name: string, baseUrl: string): URL | null {
+  try {
+    return new URL(name, baseUrl || undefined);
+  } catch {
+    return null;
+  }
+}
+
+// resource-timing/test_resource_timing.js requires a non-empty nextHopProtocol for http(s).
+function nextHopProtocolFor(url: URL | null, supplied: string | undefined): string {
+  if (supplied !== undefined && supplied !== "") return supplied;
+  return url !== null && NETWORK_PROTOCOLS.has(url.protocol) ? "http/1.1" : "";
+}
+
+// Installs the page Performance Timeline: the shared classes plus the resource, navigation and
+// legacy timing views.
 export function installPerformanceTimeline(
   pageGlobal: object,
   host: PerformanceTimelineHost,
   resourceTimings: readonly ResourceTimingSeed[] = [],
 ): void {
-  const { now: hostNow, timeOrigin: hostTimeOrigin, schedule, domException } = host;
+  const { now: hostNow, timeOrigin: hostTimeOrigin, schedule } = host;
   // workerd reports timeOrigin 0 and an epoch-based now(); anchor one page clock at install so
   // now() is elapsed time and timeOrigin is a non-zero epoch timestamp.
   const pageTimeOrigin = hostTimeOrigin > 0 ? hostTimeOrigin : Date.now();
@@ -168,272 +264,6 @@ export function installPerformanceTimeline(
   ksInternals.pageTimeOriginMs = pageTimeOrigin;
   const clock = (): number =>
     hostTimeOrigin > 0 ? hostNow() : Math.max(0, hostNow() - pageTimeOrigin);
-  const cloneDetail = (value: unknown): unknown =>
-    value === undefined ? null : host.cloneDetail(value);
-
-  class PerformanceEntry {
-    readonly name: string;
-    readonly entryType: string;
-    readonly startTime: number;
-    readonly duration: number;
-    constructor(name: unknown, entryType: string, startTime: number, duration: number) {
-      this.name = String(name);
-      this.entryType = entryType;
-      this.startTime = Number(startTime);
-      this.duration = Number(duration);
-    }
-    toJSON(): EntryJSON {
-      return {
-        name: this.name,
-        entryType: this.entryType,
-        startTime: this.startTime,
-        duration: this.duration,
-      };
-    }
-    get [Symbol.toStringTag](): string {
-      return "PerformanceEntry";
-    }
-  }
-
-  const markDetails = new WeakMap<object, unknown>();
-  // performance.mark() must stamp the receiver's clock, but the page-facing constructor takes
-  // only two arguments; the token keeps a page-supplied third argument from overriding it.
-  const MARK_START_TIME_TOKEN = Symbol("kitesurf-performance-mark-start-time");
-  type InternalMarkStartTime = { token: typeof MARK_START_TIME_TOKEN; startTime: number };
-  class PerformanceMark extends PerformanceEntry {
-    constructor(
-      markName: unknown,
-      markOptions?: unknown,
-      internalStartTime?: InternalMarkStartTime,
-    ) {
-      if (arguments.length < 1) {
-        throw new TypeError(
-          "Failed to construct 'PerformanceMark': 1 argument required, but only 0 present.",
-        );
-      }
-      const defaultStartTime =
-        internalStartTime?.token === MARK_START_TIME_TOKEN ? internalStartTime.startTime : clock();
-      const options = readMarkOptions(markOptions, defaultStartTime);
-      super(markName, "mark", options.startTime, 0);
-      markDetails.set(this, options.detail);
-    }
-    get [Symbol.toStringTag](): string {
-      return "PerformanceMark";
-    }
-  }
-
-  const measureDetails = new WeakMap<object, unknown>();
-  // Only measure() may mint a PerformanceMeasure: the interface has no constructor on the page.
-  const MEASURE_TOKEN = Symbol("kitesurf-performance-measure-token");
-  class PerformanceMeasure extends PerformanceEntry {
-    constructor(
-      token: unknown,
-      name: unknown,
-      startTime: number,
-      duration: number,
-      detail: unknown,
-    ) {
-      if (token !== MEASURE_TOKEN) throw new TypeError("Illegal constructor");
-      const clonedDetail = cloneDetail(detail);
-      super(name, "measure", startTime, duration);
-      measureDetails.set(this, clonedDetail);
-    }
-    get [Symbol.toStringTag](): string {
-      return "PerformanceMeasure";
-    }
-  }
-
-  class PerformanceNavigationTiming extends PerformanceEntry {
-    readonly type: string = "navigate";
-    readonly redirectCount: number = 0;
-    readonly initiatorType: string = "navigation";
-    readonly nextHopProtocol: string = "";
-    readonly workerStart: number = 0;
-    readonly redirectStart: number = 0;
-    readonly redirectEnd: number = 0;
-    readonly fetchStart: number = 0;
-    readonly domainLookupStart: number = 0;
-    readonly domainLookupEnd: number = 0;
-    readonly connectStart: number = 0;
-    readonly connectEnd: number = 0;
-    readonly secureConnectionStart: number = 0;
-    readonly requestStart: number = 0;
-    readonly responseStart: number = 0;
-    readonly responseEnd: number = 0;
-    readonly transferSize: number = 0;
-    readonly encodedBodySize: number = 0;
-    readonly decodedBodySize: number = 0;
-    readonly unloadEventStart: number = 0;
-    readonly unloadEventEnd: number = 0;
-    readonly domInteractive: number = 0;
-    readonly domContentLoadedEventStart: number = 0;
-    readonly domContentLoadedEventEnd: number = 0;
-    readonly domComplete: number = 0;
-    readonly loadEventStart: number = 0;
-    readonly loadEventEnd: number = 0;
-    constructor(name: string) {
-      super(name, "navigation", 0, 0);
-    }
-    toJSON(): EntryJSON {
-      return {
-        name: this.name,
-        entryType: this.entryType,
-        startTime: this.startTime,
-        duration: this.duration,
-        type: this.type,
-        redirectCount: this.redirectCount,
-        initiatorType: this.initiatorType,
-        nextHopProtocol: this.nextHopProtocol,
-        workerStart: this.workerStart,
-        redirectStart: this.redirectStart,
-        redirectEnd: this.redirectEnd,
-        fetchStart: this.fetchStart,
-        domainLookupStart: this.domainLookupStart,
-        domainLookupEnd: this.domainLookupEnd,
-        connectStart: this.connectStart,
-        connectEnd: this.connectEnd,
-        secureConnectionStart: this.secureConnectionStart,
-        requestStart: this.requestStart,
-        responseStart: this.responseStart,
-        responseEnd: this.responseEnd,
-        transferSize: this.transferSize,
-        encodedBodySize: this.encodedBodySize,
-        decodedBodySize: this.decodedBodySize,
-        unloadEventStart: this.unloadEventStart,
-        unloadEventEnd: this.unloadEventEnd,
-        domInteractive: this.domInteractive,
-        domContentLoadedEventStart: this.domContentLoadedEventStart,
-        domContentLoadedEventEnd: this.domContentLoadedEventEnd,
-        domComplete: this.domComplete,
-        loadEventStart: this.loadEventStart,
-        loadEventEnd: this.loadEventEnd,
-      };
-    }
-    get [Symbol.toStringTag](): string {
-      return "PerformanceNavigationTiming";
-    }
-  }
-
-  const RESOURCE_TIMING_TOKEN = Symbol("kitesurf-performance-resource-timing-token");
-  class PerformanceResourceTiming extends PerformanceEntry {
-    readonly initiatorType: string;
-    readonly nextHopProtocol: string = "";
-    readonly workerStart: number = 0;
-    readonly redirectStart: number = 0;
-    readonly redirectEnd: number = 0;
-    readonly fetchStart: number;
-    readonly domainLookupStart: number;
-    readonly domainLookupEnd: number;
-    readonly connectStart: number;
-    readonly connectEnd: number;
-    readonly secureConnectionStart: number;
-    readonly requestStart: number;
-    readonly responseStart: number;
-    readonly responseEnd: number;
-    readonly transferSize: number = 0;
-    readonly encodedBodySize: number = 0;
-    readonly decodedBodySize: number = 0;
-    readonly responseStatus: number = 0;
-    readonly renderBlockingStatus: string = "non-blocking";
-    constructor(
-      token: unknown,
-      name: string,
-      startTime: number,
-      duration: number,
-      initiatorType: string,
-    ) {
-      if (token !== RESOURCE_TIMING_TOKEN) throw new TypeError("Illegal constructor");
-      super(name, "resource", startTime, duration);
-      this.initiatorType = initiatorType;
-      this.fetchStart = startTime;
-      this.domainLookupStart = startTime;
-      this.domainLookupEnd = startTime;
-      this.connectStart = startTime;
-      this.connectEnd = startTime;
-      this.secureConnectionStart = startTime;
-      this.requestStart = startTime;
-      this.responseStart = startTime;
-      this.responseEnd = startTime + duration;
-    }
-    toJSON(): EntryJSON {
-      return {
-        name: this.name,
-        entryType: this.entryType,
-        startTime: this.startTime,
-        duration: this.duration,
-        initiatorType: this.initiatorType,
-        nextHopProtocol: this.nextHopProtocol,
-        workerStart: this.workerStart,
-        redirectStart: this.redirectStart,
-        redirectEnd: this.redirectEnd,
-        fetchStart: this.fetchStart,
-        domainLookupStart: this.domainLookupStart,
-        domainLookupEnd: this.domainLookupEnd,
-        connectStart: this.connectStart,
-        connectEnd: this.connectEnd,
-        secureConnectionStart: this.secureConnectionStart,
-        requestStart: this.requestStart,
-        responseStart: this.responseStart,
-        responseEnd: this.responseEnd,
-        transferSize: this.transferSize,
-        encodedBodySize: this.encodedBodySize,
-        decodedBodySize: this.decodedBodySize,
-        responseStatus: this.responseStatus,
-        renderBlockingStatus: this.renderBlockingStatus,
-      };
-    }
-    get [Symbol.toStringTag](): string {
-      return "PerformanceResourceTiming";
-    }
-  }
-
-  // Each Performance instance owns a timeline: the main document and every child frame keep
-  // separate entries. Marks and measures append here; observers read the main document's
-  // timeline for buffered delivery.
-  type PerformanceTimeline = {
-    entries: PerformanceEntry[];
-    /** Sorted view kept in sync while appends stay in time order; null when it must rebuild. */
-    sorted: PerformanceEntry[] | null;
-    /** startTime of the last entry in `sorted`, or -Infinity while `sorted` is null. */
-    sortedMaxStartTime: number;
-  };
-
-  const createTimeline = (): PerformanceTimeline => ({
-    entries: [],
-    sorted: [],
-    sortedMaxStartTime: -Infinity,
-  });
-
-  const byStartTime = (a: PerformanceEntry, b: PerformanceEntry): number =>
-    a.startTime - b.startTime;
-
-  const appendEntry = (timeline: PerformanceTimeline, entry: PerformanceEntry): void => {
-    timeline.entries.push(entry);
-    const sorted = timeline.sorted;
-    // Appending at or after the newest start time keeps the cached view sorted. Anything else
-    // (an explicit past startTime, a measure that ends before it starts) forces a rebuild.
-    if (sorted !== null && entry.startTime >= timeline.sortedMaxStartTime) {
-      sorted.push(entry);
-      timeline.sortedMaxStartTime = entry.startTime;
-      return;
-    }
-    timeline.sorted = null;
-    timeline.sortedMaxStartTime = -Infinity;
-  };
-
-  /** The cached sorted view. Callers must not mutate it; getEntries() copies before returning. */
-  const sortedEntries = (timeline: PerformanceTimeline): PerformanceEntry[] => {
-    let sorted = timeline.sorted;
-    if (sorted === null) {
-      sorted = timeline.entries.slice().sort(byStartTime);
-      timeline.sorted = sorted;
-      timeline.sortedMaxStartTime =
-        sorted.length > 0 ? sorted[sorted.length - 1].startTime : -Infinity;
-    }
-    return sorted;
-  };
-
-  const pageTimeline = createTimeline();
 
   // navigationStart and the pre-parse network milestones are non-zero once the
   // document begins executing; redirect/unload stay 0 when unused, and DOM/load
@@ -480,527 +310,295 @@ export function installPerformanceTimeline(
     configurable: true,
   });
 
-  const findMark = (timeline: PerformanceTimeline, markName: string): PerformanceEntry | null => {
-    const timelineEntries = timeline.entries;
-    for (let index = timelineEntries.length - 1; index >= 0; index--) {
-      const entry = timelineEntries[index];
-      if (entry.entryType === "mark" && entry.name === markName) return entry;
-    }
-    return null;
-  };
+  const core = installSharedPerformanceTimeline(pageGlobal, {
+    ...host,
+    now: clock,
+    timeOrigin: pageTimeOrigin,
+    reportException: (error) => ksInternals.reportException?.(error),
+    entryTypes: SUPPORTED_ENTRY_TYPES,
+    timing,
+  });
+  const pageTimeline = core.timeline;
 
-  // Resolves a positional mark argument (or a PerformanceMeasureOptions
-  // `start`/`end` string) to a timeline timestamp.
-  const resolveMarkName = (
-    markName: string,
-    timeline: PerformanceTimeline,
-    receiverTiming: Readonly<Record<string, number>>,
-  ): number => {
-    const mark = findMark(timeline, markName);
-    if (mark) return mark.startTime;
-    if (NAVIGATION_TIMING_MARKS.has(markName)) {
-      const value = receiverTiming[markName];
-      if (value === 0) {
-        throw new domException(
-          "Failed to execute 'measure' on 'Performance': The mark '" +
-            markName +
-            "' has a zero timestamp.",
-          "InvalidAccessError",
-        );
-      }
-      return value - receiverTiming.navigationStart;
-    }
-    throw new domException(
-      "Failed to execute 'measure' on 'Performance': The mark '" + markName + "' does not exist.",
-      "SyntaxError",
-    );
-  };
+  const resourceRecords = new WeakMap<object, ResourceTimingRecord>();
+  const RESOURCE_TIMING_TOKEN = Symbol("kitesurf-performance-resource-timing-token");
 
-  const resolveOptionTimestamp = (
-    value: unknown,
-    member: "start" | "end",
-    timeline: PerformanceTimeline,
-    receiverTiming: Readonly<Record<string, number>>,
-  ): number => {
-    if (typeof value === "string") return resolveMarkName(value, timeline, receiverTiming);
-    const timestamp = Number(value);
-    if (!Number.isFinite(timestamp) || timestamp < 0) {
-      throw new TypeError(
-        "Failed to execute 'measure' on 'Performance': The '" +
-          member +
-          "' option must be a finite, non-negative number or an existing mark name.",
+  class PerformanceResourceTiming extends core.PerformanceEntry {
+    constructor(token: unknown, init: ResourceTimingInit) {
+      if (token !== RESOURCE_TIMING_TOKEN) throw new TypeError("Illegal constructor");
+      super(
+        core.entryToken,
+        init.name,
+        init.entryType ?? "resource",
+        nonNegative(init.startTime),
+        nonNegative(init.duration),
       );
+      resourceRecords.set(this, createResourceRecord(init));
     }
-    return timestamp;
-  };
-
-  function readMarkOptions(
-    markOptions: unknown,
-    defaultStartTime: number,
-  ): { startTime: number; detail: unknown } {
-    if (markOptions === undefined || markOptions === null) {
-      return { startTime: defaultStartTime, detail: null };
-    }
-    if (typeof markOptions !== "object" && typeof markOptions !== "function") {
-      throw new TypeError(
-        "Failed to construct 'PerformanceMark': The provided value is not of type 'PerformanceMarkOptions'.",
-      );
-    }
-    const options = markOptions as Record<string, unknown>;
-    const rawStartTime = options.startTime;
-    let startTime = defaultStartTime;
-    if (rawStartTime !== undefined) {
-      startTime = Number(rawStartTime);
-      if (!Number.isFinite(startTime) || startTime < 0) {
-        throw new TypeError(
-          "Failed to construct 'PerformanceMark': 'startTime' must be a finite, non-negative number.",
-        );
-      }
-    }
-    return { startTime, detail: cloneDetail(options.detail) };
-  }
-
-  const clearEntries = (timeline: PerformanceTimeline, entryType: string, name: unknown): void => {
-    const wanted = name === undefined ? undefined : String(name);
-    let removed = false;
-    for (let index = timeline.entries.length - 1; index >= 0; index--) {
-      const entry = timeline.entries[index];
-      if (entry.entryType !== entryType) continue;
-      if (wanted !== undefined && entry.name !== wanted) continue;
-      timeline.entries.splice(index, 1);
-      removed = true;
-    }
-    if (!removed) return;
-    // The cached sorted view still holds the removed entries.
-    timeline.sorted = null;
-    timeline.sortedMaxStartTime = -Infinity;
-  };
-
-  // --- PerformanceObserver --------------------------------------------------
-
-  const activeObservers = new Set<PerformanceObserver>();
-
-  class PerformanceObserverEntryList {
-    readonly _entries: PerformanceEntry[];
-    constructor(entriesForList: PerformanceEntry[]) {
-      this._entries = entriesForList;
-    }
-    getEntries(): PerformanceEntry[] {
-      return this._entries.slice();
-    }
-    getEntriesByType(entryType: unknown): PerformanceEntry[] {
-      const wanted = String(entryType);
-      return this._entries.filter((entry) => entry.entryType === wanted);
-    }
-    getEntriesByName(name: unknown, entryType?: unknown): PerformanceEntry[] {
-      const wantedName = String(name);
-      const wantedType = entryType === undefined ? undefined : String(entryType);
-      return this._entries.filter(
-        (entry) =>
-          entry.name === wantedName && (wantedType === undefined || entry.entryType === wantedType),
-      );
+    toJSON(): Record<string, unknown> {
+      return { ...super.toJSON(), ...pick(brand(resourceRecords, this), RESOURCE_ATTRIBUTES) };
     }
     get [Symbol.toStringTag](): string {
-      return "PerformanceObserverEntryList";
+      return "PerformanceResourceTiming";
     }
   }
+  defineAttributes(PerformanceResourceTiming.prototype, RESOURCE_ATTRIBUTES, resourceRecords);
 
-  type ObserverCallback = (
-    list: PerformanceObserverEntryList,
-    observer: PerformanceObserver,
-    options: ObserverDeliveryOptions,
-  ) => void;
+  const navigationRecords = new WeakMap<object, NavigationTimingRecord>();
+  const NAVIGATION_TIMING_TOKEN = Symbol("kitesurf-performance-navigation-timing-token");
 
-  class PerformanceObserver {
-    _callback: ObserverCallback;
-    _entryTypes: Set<string> = new Set();
-    _mode: "entryTypes" | "type" | null = null;
-    _pending: PerformanceEntry[] = [];
-    _scheduled = false;
-    _generation = 0;
-    _delivered = false;
-
-    constructor(callback: unknown) {
-      if (typeof callback !== "function") {
-        throw new TypeError(
-          "Failed to construct 'PerformanceObserver': The callback provided as parameter 1 is not a function.",
-        );
-      }
-      this._callback = callback as ObserverCallback;
-    }
-
-    observe(init?: unknown): void {
-      if (typeof init !== "object" || init === null) {
-        throw new TypeError(
-          "Failed to execute 'observe' on 'PerformanceObserver': The provided value is not of type 'PerformanceObserverInit'.",
-        );
-      }
-      const options = init as Record<string, unknown>;
-      const type = options.type;
-      const entryTypes = options.entryTypes;
-      const wantsType = type !== undefined;
-      const wantsEntryTypes = entryTypes !== undefined;
-      if (wantsType === wantsEntryTypes) {
-        throw new TypeError(
-          "Failed to execute 'observe' on 'PerformanceObserver': Exactly one of 'type' and 'entryTypes' must be provided.",
-        );
-      }
-      // The buffered flag only applies to the type form. With entryTypes the member is
-      // ignored rather than rejected: observe() succeeds and no past entries are delivered
-      // (performance-timeline/buffered-flag-with-entryTypes-observer.tentative.any.js).
-      if (wantsType) {
-        if (this._mode === "entryTypes") {
-          throw new domException(
-            "Failed to execute 'observe' on 'PerformanceObserver': Cannot switch from 'entryTypes' to 'type'.",
-            "InvalidModificationError",
-          );
-        }
-        this._mode = "type";
-        const entryType = String(type);
-        if (!SUPPORTED_ENTRY_TYPES.includes(entryType)) return;
-        this._entryTypes.add(entryType);
-        activeObservers.add(this);
-        if (options.buffered === true) this._enqueueBuffered(entryType);
-        return;
-      }
-      if (this._mode === "type") {
-        throw new domException(
-          "Failed to execute 'observe' on 'PerformanceObserver': Cannot switch from 'type' to 'entryTypes'.",
-          "InvalidModificationError",
-        );
-      }
-      if (
-        typeof entryTypes !== "object" ||
-        entryTypes === null ||
-        typeof Reflect.get(entryTypes, Symbol.iterator) !== "function"
-      ) {
-        throw new TypeError(
-          "Failed to execute 'observe' on 'PerformanceObserver': The provided value cannot be converted to a sequence.",
-        );
-      }
-      this._mode = "entryTypes";
-      const nextTypes = new Set<string>();
-      for (const value of entryTypes as Iterable<unknown>) {
-        const entryType = String(value);
-        if (SUPPORTED_ENTRY_TYPES.includes(entryType)) nextTypes.add(entryType);
-      }
-      this._entryTypes = nextTypes;
-      if (nextTypes.size > 0) activeObservers.add(this);
-    }
-
-    takeRecords(): PerformanceEntry[] {
-      const snapshot = this._pending.slice().sort(byStartTime);
-      this._pending.length = 0;
-      return snapshot;
-    }
-
-    disconnect(): void {
-      this._pending.length = 0;
-      this._entryTypes = new Set();
-      this._mode = null;
-      this._scheduled = false;
-      this._generation++;
-      activeObservers.delete(this);
-    }
-
-    _enqueueBuffered(entryType: string): void {
-      for (const entry of pageTimeline.entries) {
-        if (entry.entryType === entryType) this._pending.push(entry);
-      }
-      this._schedule();
-    }
-
-    _schedule(): void {
-      if (this._scheduled) return;
-      this._scheduled = true;
-      const generation = this._generation;
-      schedule(() => {
-        if (generation !== this._generation) return;
-        this._scheduled = false;
-        this._flush();
+  // Navigation Timing L2: PerformanceNavigationTiming : PerformanceResourceTiming.
+  class PerformanceNavigationTiming extends PerformanceResourceTiming {
+    constructor(token: unknown, name: string) {
+      if (token !== NAVIGATION_TIMING_TOKEN) throw new TypeError("Illegal constructor");
+      super(RESOURCE_TIMING_TOKEN, {
+        name,
+        entryType: "navigation",
+        startTime: 0,
+        duration: 0,
+        initiatorType: "navigation",
+      });
+      navigationRecords.set(this, {
+        unloadEventStart: 0,
+        unloadEventEnd: 0,
+        domInteractive: 0,
+        domContentLoadedEventStart: 0,
+        domContentLoadedEventEnd: 0,
+        domComplete: 0,
+        loadEventStart: 0,
+        loadEventEnd: 0,
+        type: "navigate",
+        redirectCount: 0,
       });
     }
+    toJSON(): Record<string, unknown> {
+      return { ...super.toJSON(), ...pick(brand(navigationRecords, this), NAVIGATION_ATTRIBUTES) };
+    }
+    get [Symbol.toStringTag](): string {
+      return "PerformanceNavigationTiming";
+    }
+  }
+  defineAttributes(PerformanceNavigationTiming.prototype, NAVIGATION_ATTRIBUTES, navigationRecords);
 
-    _flush(): void {
-      if (this._pending.length === 0) return;
-      const snapshot = this._pending.slice().sort(byStartTime);
-      this._pending.length = 0;
-      const deliveryOptions: ObserverDeliveryOptions = this._delivered
-        ? {}
-        : { droppedEntriesCount: 0 };
-      this._delivered = true;
-      try {
-        this._callback(new PerformanceObserverEntryList(snapshot), this, deliveryOptions);
-      } catch (error) {
-        // A throwing observer must not become an uncaught timer error: report it to the page
-        // the way a browser does, so window.onerror and error listeners still see it.
-        ksInternals.reportException?.(error);
-      }
+  // The brand-checked views performance.timing and performance.navigation expose; both read
+  // the live legacy records above so document milestones stay visible through them.
+  const timingRecords = new WeakMap<object, Readonly<Record<string, number>>>();
+  const TIMING_TOKEN = Symbol("kitesurf-performance-timing-token");
+  class PerformanceTiming {
+    constructor(token: unknown, backing: Readonly<Record<string, number>>) {
+      if (token !== TIMING_TOKEN) throw new TypeError("Illegal constructor");
+      timingRecords.set(this, backing);
+    }
+    toJSON(): Record<string, number> {
+      const backing = brand(timingRecords, this);
+      const json: Record<string, number> = {};
+      for (const attribute of TIMING_ATTRIBUTES) json[attribute] = backing[attribute] ?? 0;
+      return json;
+    }
+    get [Symbol.toStringTag](): string {
+      return "PerformanceTiming";
+    }
+  }
+  defineAttributes(
+    PerformanceTiming.prototype,
+    TIMING_ATTRIBUTES,
+    timingRecords,
+    (backing, attribute) => backing[attribute] ?? 0,
+  );
+
+  const legacyNavigationRecords = new WeakMap<object, { type: number; redirectCount: number }>();
+  const NAVIGATION_TOKEN = Symbol("kitesurf-performance-navigation-token");
+  class PerformanceNavigation {
+    constructor(token: unknown, backing: { type: number; redirectCount: number }) {
+      if (token !== NAVIGATION_TOKEN) throw new TypeError("Illegal constructor");
+      legacyNavigationRecords.set(this, backing);
+    }
+    get type(): number {
+      return brand(legacyNavigationRecords, this).type;
+    }
+    get redirectCount(): number {
+      return nonNegative(brand(legacyNavigationRecords, this).redirectCount);
+    }
+    toJSON(): { type: number; redirectCount: number } {
+      const backing = brand(legacyNavigationRecords, this);
+      return { type: backing.type, redirectCount: nonNegative(backing.redirectCount) };
+    }
+    get [Symbol.toStringTag](): string {
+      return "PerformanceNavigation";
+    }
+  }
+  for (const [constant, value] of NAVIGATION_TYPE_CONSTANTS) {
+    for (const target of [PerformanceNavigation, PerformanceNavigation.prototype]) {
+      Object.defineProperty(target, constant, {
+        value,
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      });
     }
   }
 
-  Object.defineProperty(PerformanceObserver, "supportedEntryTypes", {
-    get(): readonly string[] {
-      return SUPPORTED_ENTRY_TYPES;
-    },
-    enumerable: false,
-    configurable: true,
-  });
-  Object.defineProperty(PerformanceObserver, "length", { value: 1, configurable: true });
-  Object.defineProperty(PerformanceObserver.prototype, Symbol.toStringTag, {
-    value: "PerformanceObserver",
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
+  const exposedTiming = new PerformanceTiming(TIMING_TOKEN, timing);
+  const exposedNavigation = new PerformanceNavigation(NAVIGATION_TOKEN, navigation);
 
-  const notifyObservers = (entry: PerformanceEntry): void => {
-    for (const observer of activeObservers) {
-      if (!observer._entryTypes.has(entry.entryType)) continue;
-      observer._pending.push(entry);
-      observer._schedule();
+  // --- Resource Timing buffer ----------------------------------------------
+
+  const bufferFullEventConstructor: (new (type: string) => unknown) | null =
+    host.Event ?? (typeof Event === "function" ? Event : null);
+
+  // The stored handler wraps the page one, plus whether this dispatch already ran it.
+  const bufferFullHandlers = new WeakMap<
+    object,
+    { handler: ((event: unknown) => void) | null; invoked: boolean }
+  >();
+
+  const dispatchBufferFull = (): void => {
+    if (bufferFullEventConstructor === null) return;
+    const event = new bufferFullEventConstructor("resourcetimingbufferfull");
+    const state = bufferFullHandlers.get(performance);
+    if (state !== undefined) state.invoked = false;
+    try {
+      performance.dispatchEvent(event);
+    } catch (error) {
+      // A throwing listener must not abort the buffer drain; report it like a browser does.
+      ksInternals.reportException?.(error);
     }
+    // A realm whose EventTarget ignores `on<type>` properties (the page shim) still runs the
+    // handler here; one whose dispatch already ran it (workerd) must not run it twice.
+    if (state !== undefined && state.handler !== null && !state.invoked) {
+      state.handler.call(performance, event);
+    }
+  };
+
+  // Resource Timing §4.5 "fire a buffer full event": the handler may clear or resize the
+  // buffer, so capacity is re-read after each dispatch. Entries the handler leaves no room for
+  // are dropped and counted; entries appended during the callback get their own pass.
+  const fireBufferFull = (): void => {
+    const buffer = pageTimeline.resourceBuffer;
+    try {
+      for (let pass = 0; pass < MAX_BUFFER_FULL_PASSES && buffer.secondary.length > 0; pass++) {
+        const batch = buffer.secondary.length;
+        dispatchBufferFull();
+        const capacity = Math.max(0, buffer.maxSize - buffer.currentCount);
+        const moved = Math.min(capacity, buffer.secondary.length);
+        for (const entry of buffer.secondary.splice(0, moved)) {
+          core.appendEntry(pageTimeline, entry);
+          buffer.currentCount++;
+        }
+        const dropped = Math.max(0, batch - moved);
+        buffer.secondary.splice(0, dropped);
+        buffer.droppedCount += dropped;
+      }
+      if (buffer.secondary.length > 0) {
+        buffer.droppedCount += buffer.secondary.length;
+        buffer.secondary.length = 0;
+      }
+    } finally {
+      buffer.bufferFullPending = false;
+    }
+  };
+
+  const addResourceEntry = (entry: PerformanceResourceTiming): void => {
+    const buffer = pageTimeline.resourceBuffer;
+    if (buffer.currentCount < buffer.maxSize && !buffer.bufferFullPending) {
+      core.appendEntry(pageTimeline, entry);
+      buffer.currentCount++;
+      core.notifyObservers(entry);
+      return;
+    }
+    const firstOverflow = !buffer.bufferFullPending;
+    buffer.bufferFullPending = true;
+    if (buffer.secondary.length >= MAX_SECONDARY_RESOURCE_ENTRIES) {
+      buffer.droppedCount++;
+    } else {
+      buffer.secondary.push(entry);
+    }
+    // The buffer-full task is queued before the observer flush, so droppedEntriesCount already
+    // includes this entry when an observer sees its first delivery.
+    if (firstOverflow) schedule(() => fireBufferFull());
+    core.notifyObservers(entry);
   };
 
   // --- Performance ----------------------------------------------------------
 
-  // Performance is an EventTarget in the page realm, so instanceof and listener registration
-  // behave like a browser's; the token keeps page code from constructing one.
-  const PERFORMANCE_TOKEN = Symbol("kitesurf-performance-token");
-  type PerformanceClock = {
-    timeOrigin: number;
-    now: () => number;
-    timing: Record<string, number>;
-    timeline: PerformanceTimeline;
-  };
-  const performanceClocks = new WeakMap<object, PerformanceClock>();
-  // WebIDL brand check: every operation and attribute throws on a foreign receiver.
-  const performanceState = (receiver: unknown): PerformanceClock => {
-    const state = performanceClocks.get(receiver as object);
-    if (state === undefined) throw new TypeError("Illegal invocation");
-    return state;
-  };
-
-  class Performance extends host.EventTarget {
-    constructor(token?: unknown, frameClock?: PerformanceClock) {
-      super();
-      if (token !== PERFORMANCE_TOKEN) throw new TypeError("Illegal constructor");
-      performanceClocks.set(
-        this,
-        frameClock ?? { timeOrigin: pageTimeOrigin, now: clock, timing, timeline: pageTimeline },
-      );
-    }
-    get timeOrigin(): number {
-      return performanceState(this).timeOrigin;
-    }
-    now(): number {
-      return performanceState(this).now();
-    }
-    // Default parameters (not `?`) keep `.length` at the WebIDL arity: `mark.length` is 1.
-    mark(name: unknown, options: unknown = undefined): PerformanceMark {
-      const state = performanceState(this);
-      if (arguments.length < 1) {
-        throw new TypeError(
-          "Failed to execute 'mark' on 'Performance': 1 argument required, but only 0 present.",
-        );
-      }
-      const markName = String(name);
-      if (NAVIGATION_TIMING_MARKS.has(markName)) {
-        throw new domException(
-          "Failed to execute 'mark' on 'Performance': '" +
-            markName +
-            "' is part of the PerformanceTiming interface, and cannot be used as a mark name.",
-          "SyntaxError",
-        );
-      }
-      const entry = new PerformanceMark(markName, options, {
-        token: MARK_START_TIME_TOKEN,
-        startTime: state.now(),
-      });
-      appendEntry(state.timeline, entry);
-      notifyObservers(entry);
-      return entry;
-    }
-    measure(
-      name: unknown,
-      startOrOptions: unknown = undefined,
-      endMark: unknown = undefined,
-    ): PerformanceMeasure {
-      const state = performanceState(this);
-      if (arguments.length < 1) {
-        throw new TypeError(
-          "Failed to execute 'measure' on 'Performance': 1 argument required, but only 0 present.",
-        );
-      }
-      const measureName = String(name);
-      let startTime = 0;
-      let endTime = state.now();
-      let detail: unknown;
-      if (typeof startOrOptions === "object" && startOrOptions !== null) {
-        const options = startOrOptions as Record<string, unknown>;
-        const hasStart = options.start !== undefined;
-        const hasEnd = options.end !== undefined;
-        const hasDuration = options.duration !== undefined;
-        const hasDetail = options.detail !== undefined;
-        // Any provided member makes the dictionary the timestamp source, so a positional end
-        // mark can no longer be combined with it.
-        if (endMark !== undefined && (hasStart || hasEnd || hasDuration || hasDetail)) {
-          throw new TypeError(
-            "Failed to execute 'measure' on 'Performance': The endMark argument must be omitted when a PerformanceMeasureOptions dictionary is provided.",
-          );
-        }
-        if (!hasStart && !hasEnd && (hasDuration || hasDetail)) {
-          throw new TypeError(
-            "Failed to execute 'measure' on 'Performance': 'duration' and 'detail' require 'start' or 'end'.",
-          );
-        }
-        if (hasStart && hasEnd && hasDuration) {
-          throw new TypeError(
-            "Failed to execute 'measure' on 'Performance': 'start', 'end' and 'duration' cannot all be specified.",
-          );
-        }
-        if (hasStart) {
-          startTime = resolveOptionTimestamp(options.start, "start", state.timeline, state.timing);
-        }
-        if (hasEnd) {
-          endTime = resolveOptionTimestamp(options.end, "end", state.timeline, state.timing);
-        }
-        if (hasDuration) {
-          const duration = Number(options.duration);
-          if (!Number.isFinite(duration)) {
-            throw new TypeError(
-              "Failed to execute 'measure' on 'Performance': The 'duration' option must be a finite number.",
-            );
-          }
-          if (hasEnd && !hasStart) startTime = endTime - duration;
-          else endTime = startTime + duration;
-        }
-        // An options object with no recognized member still honors a positional end mark.
-        if (!hasStart && !hasEnd && endMark !== undefined && endMark !== null) {
-          endTime = resolveMarkName(String(endMark), state.timeline, state.timing);
-        }
-        detail = options.detail;
-      } else {
-        if (startOrOptions !== undefined && startOrOptions !== null) {
-          startTime = resolveMarkName(String(startOrOptions), state.timeline, state.timing);
-        }
-        if (endMark !== undefined && endMark !== null) {
-          endTime = resolveMarkName(String(endMark), state.timeline, state.timing);
-        }
-      }
-      // Negative durations are legal: a start mark may follow its end mark.
-      const entry = new PerformanceMeasure(
-        MEASURE_TOKEN,
-        measureName,
-        startTime,
-        endTime - startTime,
-        detail,
-      );
-      appendEntry(state.timeline, entry);
-      notifyObservers(entry);
-      return entry;
-    }
-    getEntries(): PerformanceEntry[] {
-      return sortedEntries(performanceState(this).timeline).slice();
-    }
-    getEntriesByType(entryType?: unknown): PerformanceEntry[] {
-      const wanted = String(entryType);
-      return sortedEntries(performanceState(this).timeline).filter(
-        (entry) => entry.entryType === wanted,
-      );
-    }
-    getEntriesByName(name: unknown, entryType?: unknown): PerformanceEntry[] {
-      const wantedName = String(name);
-      const wantedType = entryType === undefined ? undefined : String(entryType);
-      return sortedEntries(performanceState(this).timeline).filter(
-        (entry) =>
-          entry.name === wantedName && (wantedType === undefined || entry.entryType === wantedType),
-      );
-    }
-    clearMarks(name: unknown = undefined): void {
-      clearEntries(performanceState(this).timeline, "mark", name);
-    }
-    clearMeasures(name: unknown = undefined): void {
-      clearEntries(performanceState(this).timeline, "measure", name);
-    }
+  // The page's Performance members are copied onto the shared prototype, so Performance keeps
+  // one prototype with every member own and its chain still ending at EventTarget.prototype.
+  class PagePerformanceMembers {
     clearResourceTimings(): void {
-      clearEntries(performanceState(this).timeline, "resource", undefined);
+      const state = core.performanceState(this);
+      core.clearEntries(state.timeline, "resource", undefined);
+      state.timeline.resourceBuffer.currentCount = 0;
     }
-    setResourceTimingBufferSize(_size: unknown): void {
+    setResourceTimingBufferSize(maxSize: unknown): void {
+      const state = core.performanceState(this);
       if (arguments.length < 1) {
         throw new TypeError(
           "Failed to execute 'setResourceTimingBufferSize' on 'Performance': 1 argument required, but only 0 present.",
         );
       }
+      // WebIDL unsigned long: NaN, Infinity and -0 become 0, negatives wrap modulo 2^32.
+      state.timeline.resourceBuffer.maxSize = Number(maxSize) >>> 0;
     }
-    get timing(): Readonly<Record<string, number>> {
-      return performanceState(this).timing;
+    get onresourcetimingbufferfull(): ((event: unknown) => void) | null {
+      core.performanceState(this);
+      return bufferFullHandlers.get(this)?.handler ?? null;
+    }
+    set onresourcetimingbufferfull(handler: unknown) {
+      core.performanceState(this);
+      // The stored value wraps the page handler so dispatchBufferFull can tell whether the
+      // realm's own dispatch already invoked it; reading the attribute still yields a function.
+      const wrapped =
+        typeof handler === "function"
+          ? (event: unknown): void => {
+              const state = bufferFullHandlers.get(this);
+              if (state !== undefined) state.invoked = true;
+              handler.call(this, event);
+            }
+          : null;
+      bufferFullHandlers.set(this, { handler: wrapped, invoked: false });
+    }
+    get timing(): Readonly<Record<string, number>> | PerformanceTimingView {
+      const state = core.performanceState(this);
+      if (state.timing === null || state.timing === timing) return exposedTiming;
+      return new PerformanceTiming(TIMING_TOKEN, state.timing);
     }
     get navigation(): { type: number; redirectCount: number } {
-      return navigation;
+      return exposedNavigation;
     }
     toJSON(): {
       timeOrigin: number;
       timing: Readonly<Record<string, number>>;
       navigation: { type: number; redirectCount: number };
     } {
-      const state = performanceState(this);
-      return { timeOrigin: state.timeOrigin, timing: state.timing, navigation };
+      const state = core.performanceState(this);
+      return { timeOrigin: state.timeOrigin, timing: state.timing ?? timing, navigation };
     }
-    get [Symbol.toStringTag](): string {
-      return "Performance";
-    }
+  }
+  const Performance = core.Performance;
+  for (const [name, descriptor] of Object.entries(
+    Object.getOwnPropertyDescriptors(PagePerformanceMembers.prototype),
+  )) {
+    if (name !== "constructor") Object.defineProperty(Performance.prototype, name, descriptor);
   }
 
-  const defineDetailAccessor = (prototype: object, details: WeakMap<object, unknown>): void => {
-    Object.defineProperty(prototype, "detail", {
-      get(this: object): unknown {
-        if (!details.has(this)) throw new TypeError("Illegal invocation");
-        return details.get(this) ?? null;
-      },
-      enumerable: true,
-      configurable: true,
-    });
-  };
-  defineDetailAccessor(PerformanceMark.prototype, markDetails);
-  defineDetailAccessor(PerformanceMeasure.prototype, measureDetails);
-  Object.defineProperty(PerformanceMark, "length", { value: 1, configurable: true });
-  // PerformanceMeasure has no page-visible constructor, so its length is 0 as in a browser.
-  Object.defineProperty(PerformanceMeasure, "length", { value: 0, configurable: true });
+  // --- WebIDL descriptor shaping -------------------------------------------
+  // The entry constructors take internal arguments, so their length is pinned to 0.
 
-  // WebIDL exposes interface operations and attributes as enumerable properties.
-  for (const name of [
-    "now",
-    "toJSON",
-    "mark",
-    "clearMarks",
-    "measure",
-    "clearMeasures",
-    "clearResourceTimings",
-  ]) {
-    const descriptor = Object.getOwnPropertyDescriptor(Performance.prototype, name);
-    if (descriptor?.configurable) {
-      Object.defineProperty(Performance.prototype, name, { ...descriptor, enumerable: true });
-    }
-  }
-  const timeOriginDescriptor = Object.getOwnPropertyDescriptor(Performance.prototype, "timeOrigin");
-  if (timeOriginDescriptor?.configurable) {
-    Object.defineProperty(Performance.prototype, "timeOrigin", {
-      ...timeOriginDescriptor,
-      enumerable: true,
-    });
-  }
-  // Performance has no constructor on the page, so the interface object's length is 0.
-  Object.defineProperty(Performance, "length", { value: 0, configurable: true });
-  Object.defineProperty(PerformanceResourceTiming, "length", { value: 0, configurable: true });
+  shapeInterface(PerformanceResourceTiming, 0);
+  shapeInterface(PerformanceNavigationTiming, 0);
+  shapeInterface(Performance, 0);
+  shapeInterface(PerformanceTiming, 0);
+  shapeInterface(PerformanceNavigation, 0);
 
   // A frame's performance keeps its own time origin, legacy timing and timeline, but shares the
   // page realm's Performance class so instanceof and listener registration keep working.
   class FrameScopedPerformance extends Performance {
+    // The page's timing getter is installed on Performance.prototype at runtime.
+    declare readonly timing: Readonly<Record<string, number>> | PerformanceTimingView;
     #frameTiming: Record<string, number>;
-    constructor(frameClock: PerformanceClock) {
-      super(PERFORMANCE_TOKEN, frameClock);
-      this.#frameTiming = frameClock.timing;
+    constructor(frameClock: ReturnType<typeof core.performanceState>) {
+      super(core.performanceToken, frameClock);
+      this.#frameTiming = frameClock.timing ?? timing;
     }
     __ksMarkLoadEvent(): void {
       const markedAt = Date.now();
@@ -1038,10 +636,11 @@ export function installPerformanceTimeline(
       loadEventEnd: 0,
     };
     // The frame gets its own entries so its marks and measures never reach the parent timeline.
-    const frameTimeline = createTimeline();
-    try {
-      appendEntry(frameTimeline, new PerformanceNavigationTiming(host.navigationUrl));
-    } catch {}
+    const frameTimeline = core.createTimeline();
+    core.appendEntry(
+      frameTimeline,
+      new PerformanceNavigationTiming(NAVIGATION_TIMING_TOKEN, host.navigationUrl),
+    );
     return new FrameScopedPerformance({
       timeOrigin: frameTimeOrigin,
       now: () => Math.max(0, hostNow() - frameClockStart),
@@ -1050,53 +649,63 @@ export function installPerformanceTimeline(
     });
   };
 
+  const performance = new Performance(core.performanceToken);
+
+  // Seeded entries are appended straight to the timeline: they are not observed requests, so
+  // they neither count against the resource buffer nor fire resourcetimingbufferfull. A bad seed
+  // or entry must not abort the install and leave the page without a performance object.
   try {
-    appendEntry(pageTimeline, new PerformanceNavigationTiming(host.navigationUrl));
+    core.appendEntry(
+      pageTimeline,
+      new PerformanceNavigationTiming(NAVIGATION_TIMING_TOKEN, host.navigationUrl),
+    );
   } catch {}
   for (const resourceTiming of resourceTimings) {
-    const startTime =
-      typeof resourceTiming.startTime === "number" && Number.isFinite(resourceTiming.startTime)
-        ? resourceTiming.startTime
-        : 0;
-    const duration =
-      typeof resourceTiming.duration === "number" && Number.isFinite(resourceTiming.duration)
-        ? resourceTiming.duration
-        : 0;
     try {
-      appendEntry(
+      core.appendEntry(
         pageTimeline,
-        new PerformanceResourceTiming(
-          RESOURCE_TIMING_TOKEN,
-          resourceTiming.name,
-          startTime,
-          duration,
-          resourceTiming.initiatorType || "script",
-        ),
+        new PerformanceResourceTiming(RESOURCE_TIMING_TOKEN, {
+          name: resourceTiming.name,
+          startTime: nonNegative(resourceTiming.startTime),
+          duration: nonNegative(resourceTiming.duration),
+          initiatorType: resourceTiming.initiatorType || "script",
+          nextHopProtocol: nextHopProtocolFor(
+            resolveResourceUrl(resourceTiming.name, ""),
+            undefined,
+          ),
+        }),
       );
     } catch {}
   }
 
-  const performance = new Performance(PERFORMANCE_TOKEN);
+  publishGlobal(pageGlobal, "PerformanceNavigationTiming", PerformanceNavigationTiming);
+  publishGlobal(pageGlobal, "PerformanceResourceTiming", PerformanceResourceTiming);
+  publishGlobal(pageGlobal, "Performance", Performance);
+  publishGlobal(pageGlobal, "performance", performance);
+  publishGlobal(pageGlobal, "PerformanceTiming", PerformanceTiming);
+  publishGlobal(pageGlobal, "PerformanceNavigation", PerformanceNavigation);
 
-  const publish = (name: string, value: unknown): void => {
-    if (Reflect.set(pageGlobal, name, value)) return;
-    try {
-      Object.defineProperty(pageGlobal, name, {
-        value,
-        writable: true,
-        configurable: true,
-        enumerable: false,
-      });
-    } catch {}
+  performanceNowImpl = clock;
+  recordResourceTimingImpl = (input: ResourceTimingRecordInput): void => {
+    const url = resolveResourceUrl(input.name, host.navigationUrl);
+    const startTime = Number.isFinite(input.startTime) ? nonNegative(input.startTime) : clock();
+    const duration = nonNegative(input.duration);
+    addResourceEntry(
+      new PerformanceResourceTiming(RESOURCE_TIMING_TOKEN, {
+        name: url === null ? input.name : url.href,
+        startTime,
+        duration,
+        initiatorType: input.initiatorType,
+        deliveryType: input.deliveryType,
+        nextHopProtocol: nextHopProtocolFor(url, input.nextHopProtocol),
+        responseStatus: input.responseStatus,
+        contentType: input.contentType,
+        contentEncoding: input.contentEncoding,
+        transferSize: input.transferSize,
+        encodedBodySize: input.encodedBodySize,
+        decodedBodySize: input.decodedBodySize,
+        renderBlockingStatus: input.renderBlockingStatus,
+      }),
+    );
   };
-
-  publish("PerformanceEntry", PerformanceEntry);
-  publish("PerformanceMark", PerformanceMark);
-  publish("PerformanceMeasure", PerformanceMeasure);
-  publish("PerformanceNavigationTiming", PerformanceNavigationTiming);
-  publish("PerformanceResourceTiming", PerformanceResourceTiming);
-  publish("PerformanceObserver", PerformanceObserver);
-  publish("PerformanceObserverEntryList", PerformanceObserverEntryList);
-  publish("Performance", Performance);
-  publish("performance", performance);
 }
