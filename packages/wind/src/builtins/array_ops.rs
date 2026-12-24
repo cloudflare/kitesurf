@@ -14,6 +14,8 @@ use crate::vm::Vm;
 use crate::vm::ops::string_compare_work;
 
 mod search;
+#[cfg(test)]
+mod search_tests;
 pub(crate) use search::{
     DenseHit, search_dense_fwd, search_dense_rev, search_shortcut_fwd, search_shortcut_rev,
 };

@@ -469,6 +469,11 @@ impl<T: BufferBytes> Arena<T> {
         self.slots.get(raw as usize)?.as_ref()
     }
 
+    #[inline(always)]
+    pub(crate) fn slots_slice(&self) -> &[Option<T>] {
+        &self.slots
+    }
+
     /// The caller has to call `note_write` itself when it stores something that the collector
     /// has to know about.
     #[inline(always)]
