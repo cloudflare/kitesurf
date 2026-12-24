@@ -7,9 +7,9 @@ Rule collection visits the same element's user-agent, user and author maps, and 
 
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
 ---
- rule_collector.rs | 53 +++++++++++++++++++++++++++++++++--------------
- selector_map.rs   | 26 ++++++++++++++++++-----
- 2 files changed, 59 insertions(+), 20 deletions(-)
+ rule_collector.rs | 53 +++++++++++++++++++++++++++++++------------
+ selector_map.rs   | 68 +++++++++++++++++++++++++++++++++++--------------------
+ 2 files changed, 81 insertions(+), 40 deletions(-)
 
 diff --git a/rule_collector.rs b/rule_collector.rs
 index 59b0619..9083b1a 100644
@@ -169,7 +169,7 @@ index 59b0619..9083b1a 100644
          if may_have_shadow_context && self.rule_hash_target.has_part_attr() {
              self.collect_part_rules_from_outer_trees();
 diff --git a/selector_map.rs b/selector_map.rs
-index 3fab5c7..5dd7a95 100644
+index 3fab5c7..74e9dc9 100644
 --- a/selector_map.rs
 +++ b/selector_map.rs
 @@ -323,6 +323,23 @@ impl<T> SelectorMap<T> {
@@ -204,7 +204,74 @@ index 3fab5c7..5dd7a95 100644
          matching_rules_list: &mut ApplicableDeclarationList<'a>,
          matching_context: &mut MatchingContext<E::Impl>,
          cascade_level: CascadeLevel,
-@@ -405,7 +423,7 @@ impl SelectorMap<Rule> {
+@@ -346,26 +364,28 @@ impl SelectorMap<Rule> {
+         }
+ 
+         let quirks_mode = matching_context.quirks_mode();
+-        let mut add = |rules: &'a [Rule]| {
+-            SelectorMap::get_matching_rules(
+-                element,
+-                rules,
+-                matching_rules_list,
+-                matching_context,
+-                cascade_level,
+-                cascade_data,
+-                stylist,
+-            );
+-        };
++        macro_rules! add {
++            ($rules:expr) => {
++                SelectorMap::get_matching_rules(
++                    element,
++                    $rules,
++                    matching_rules_list,
++                    matching_context,
++                    cascade_level,
++                    cascade_data,
++                    stylist,
++                )
++            };
++        }
+ 
+         if (mask & BUCKET_ROOT) != 0 && rule_hash_target.is_root() {
+-            add(&self.root);
++            add!(&self.root);
+         }
+ 
+         if (mask & BUCKET_ID) != 0
+             && let Some(rules) = self.lookup_id_rules(rule_hash_target, quirks_mode)
+         {
+-            add(rules);
++            add!(rules);
+         }
+ 
+         if (mask & BUCKET_CLASS) != 0 {
+@@ -378,7 +398,7 @@ impl SelectorMap<Rule> {
+                         continue;
+                     }
+                     if let Some(rules) = self.class_hash.get(class, quirks_mode) {
+-                        add(rules);
++                        add!(rules);
+                     }
+                 }
+             } else {
+@@ -387,7 +407,7 @@ impl SelectorMap<Rule> {
+                         return;
+                     }
+                     if let Some(rules) = self.class_hash.get(class, quirks_mode) {
+-                        add(rules);
++                        add!(rules);
+                     }
+                 });
+             }
+@@ -399,36 +419,34 @@ impl SelectorMap<Rule> {
+                     return;
+                 }
+                 if let Some(rules) = self.attribute_hash.get(name) {
+-                    add(rules);
++                    add!(rules);
+                 }
+             });
          }
  
          if (mask & BUCKET_LOCAL_NAME) != 0 {
@@ -213,7 +280,9 @@ index 3fab5c7..5dd7a95 100644
              if self.local_name_bloom_may_match(local_name)
                  && let Some(rules) = self.local_name_hash.get(local_name)
              {
-@@ -414,15 +432,13 @@ impl SelectorMap<Rule> {
+-                add(rules);
++                add!(rules);
+             }
          }
  
          if (mask & BUCKET_RARE_PSEUDO) != 0
@@ -222,12 +291,21 @@ index 3fab5c7..5dd7a95 100644
 -                .intersects(RARE_PSEUDO_CLASS_STATES)
 +            && facts.state.intersects(RARE_PSEUDO_CLASS_STATES)
          {
-             add(&self.rare_pseudo_classes);
+-            add(&self.rare_pseudo_classes);
++            add!(&self.rare_pseudo_classes);
          }
  
          if (mask & BUCKET_NAMESPACE) != 0
 -            && let Some(rules) = self.namespace_hash.get(rule_hash_target.namespace())
 +            && let Some(rules) = self.namespace_hash.get(facts.namespace)
          {
-             add(rules);
+-            add(rules);
++            add!(rules);
          }
+ 
+         if (mask & BUCKET_OTHER) != 0 {
+-            add(&self.other);
++            add!(&self.other);
+         }
+     }
+ 

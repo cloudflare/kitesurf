@@ -7,36 +7,232 @@ Move the Nth, NthOf, Has, Is, Where, Negation, Host, Part, Slotted and Attribute
 
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
 ---
- matching.rs | 104 +++++++++++++++++++++++++++++++---------------------
- 1 file changed, 62 insertions(+), 42 deletions(-)
+ matching.rs | 246 +++++++++++++++++++++++++++++++++++-------------------------
+ 1 file changed, 142 insertions(+), 104 deletions(-)
 
 diff --git a/matching.rs b/matching.rs
-index ae15125..2639e9e 100644
+index ae15125..058376d 100644
 --- a/matching.rs
 +++ b/matching.rs
-@@ -1585,7 +1585,6 @@ where
+@@ -1022,12 +1022,6 @@ where
+             [Component::ID(id)] => {
+                 Some(match_single_leftmost(element, combinator, |el| el.has_id(id, cs)))
+             },
+-            [Component::AttributeInNoNamespaceExists {
+-                local_name,
+-                local_name_lower,
+-            }] => Some(match_single_leftmost(element, combinator, |el| {
+-                el.has_attr_in_no_namespace(select_name(*el, local_name, local_name_lower))
+-            })),
+             slice if is_simple_leftmost_compound(slice) => {
+                 Some(match_single_leftmost(element, combinator, |el| {
+                     matches_simple_leftmost_compound(el, slice, cs)
+@@ -1049,13 +1043,7 @@ where
+     let prefilter_first = if matches!(combinator, Combinator::Descendant | Combinator::LaterSibling)
+         && matches!(
+             remaining.first(),
+-            Some(
+-                Component::Class(_)
+-                    | Component::LocalName(_)
+-                    | Component::ID(_)
+-                    | Component::AttributeInNoNamespaceExists { .. }
+-                    | Component::AttributeInNoNamespace { .. }
+-            )
++            Some(Component::Class(_) | Component::LocalName(_) | Component::ID(_))
+         )
+         && (!context.needs_selector_flags() || !next_combinator_is_sibling(remaining))
+     {
+@@ -1415,24 +1403,33 @@ fn match_simple_ident<E: Element>(
+         Component::Class(ref class) => Some(el.has_class(class, cs)),
+         Component::LocalName(ref local_name) => Some(matches_local_name(*el, local_name)),
+         Component::ID(ref id) => Some(el.has_id(id, cs)),
++        Component::ExplicitUniversalType | Component::ExplicitAnyNamespace => Some(true),
++        _ => None,
++    }
++}
++
++/// Attribute checks scan the attribute list; keep them out of the class/id/tag fast path frame.
++#[inline(never)]
++fn match_attribute_ident<E: Element>(el: &E, component: &Component<E::Impl>) -> bool {
++    match *component {
+         Component::AttributeInNoNamespaceExists {
+             ref local_name,
+             ref local_name_lower,
+-        } => Some(el.has_attr_in_no_namespace(select_name(*el, local_name, local_name_lower))),
++        } => el.has_attr_in_no_namespace(select_name(*el, local_name, local_name_lower)),
+         Component::AttributeInNoNamespace {
+             ref local_name,
+             ref value,
+             operator,
+             case_sensitivity,
+-        } => Some(el.attr_matches_in_no_namespace(
++        } => el.attr_matches_in_no_namespace(
+             local_name,
+             &AttrSelectorOperation::WithValue {
+                 operator,
+                 case_sensitivity: to_unconditional_case_sensitivity(case_sensitivity, *el),
+                 value,
+             },
+-        )),
+-        _ => None,
++        ),
++        _ => unreachable!("match_attribute_ident called for a non-attribute component"),
+     }
+ }
+ 
+@@ -1443,15 +1440,41 @@ fn matches_simple_leftmost_compound<E: Element>(
+     cs: CaseSensitivity,
+ ) -> bool {
+     for c in slice {
+-        if let Some(matched) = match_simple_ident(el, c, cs) {
+-            if !matched {
+-                return false;
+-            }
++        let matched = match match_simple_ident(el, c, cs) {
++            Some(matched) => matched,
++            None => match_attribute_ident(el, c),
++        };
++        if !matched {
++            return false;
+         }
+     }
+     true
+ }
+ 
++#[cold]
++#[inline(never)]
++fn match_child_without_parent<E: Element>(element: E) -> SelectorMatchingResult {
++    if element.parent_node_is_shadow_root() && element.containing_shadow_host().is_some() {
++        SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant
++    } else {
++        SelectorMatchingResult::NotMatchedGlobally
++    }
++}
++
++#[cold]
++#[inline(never)]
++fn match_pseudo_element_leftmost<E, F>(element: E, mut pred: F) -> SelectorMatchingResult
++where
++    E: Element,
++    F: FnMut(&E) -> bool,
++{
++    match element.pseudo_element_originating_element() {
++        Some(el) if pred(&el) => SelectorMatchingResult::Matched,
++        Some(_) => SelectorMatchingResult::NotMatchedAndRestartFromClosestLaterSibling,
++        None => SelectorMatchingResult::NotMatchedGlobally,
++    }
++}
++
+ #[inline]
+ fn match_single_leftmost<E, F>(
+     element: E,
+@@ -1481,13 +1504,7 @@ where
+                     SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant
+                 }
+             },
+-            None => {
+-                if element.parent_node_is_shadow_root() && element.containing_shadow_host().is_some() {
+-                    SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant
+-                } else {
+-                    SelectorMatchingResult::NotMatchedGlobally
+-                }
+-            },
++            None => match_child_without_parent(element),
+         },
+         Combinator::LaterSibling => {
+             let mut cur = element.prev_sibling_element();
+@@ -1509,15 +1526,22 @@ where
+             },
+             None => SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant,
+         },
+-        Combinator::PseudoElement => match element.pseudo_element_originating_element() {
+-            Some(el) if pred(&el) => SelectorMatchingResult::Matched,
+-            Some(_) => SelectorMatchingResult::NotMatchedAndRestartFromClosestLaterSibling,
+-            None => SelectorMatchingResult::NotMatchedGlobally,
+-        },
++        Combinator::PseudoElement => match_pseudo_element_leftmost(element, pred),
+         Combinator::Part | Combinator::SlotAssignment => unreachable!(),
+     }
+ }
+ 
++#[cold]
++#[inline(never)]
++fn matches_featureless_host_never<Impl: SelectorImpl>(
++    selector_iter: &mut SelectorIter<Impl>,
++) -> bool {
++    compound_matches_featureless_host(
++        &mut selector_iter.clone(),
++        /* scope_matches_featureless_host = */ true,
++    ) == MatchesFeaturelessHost::Never
++}
++
+ /// Determines whether the given element matches the given compound selector.
+ #[inline]
+ pub fn matches_compound_selector<E>(
+@@ -1529,12 +1553,7 @@ pub fn matches_compound_selector<E>(
+ where
+     E: Element,
+ {
+-    if context.featureless()
+-        && compound_matches_featureless_host(
+-            &mut selector_iter.clone(),
+-            /* scope_matches_featureless_host = */ true,
+-        ) == MatchesFeaturelessHost::Never
+-    {
++    if context.featureless() && matches_featureless_host_never(selector_iter) {
+         return KleeneValue::False;
+     }
+     // Only quirks mode consults the iterator for the :hover/:active quirk, so the
+@@ -1585,38 +1604,17 @@ where
      E: Element,
  {
      debug_assert!(context.shared.is_nested() || !context.shared.in_negation());
 -    let rightmost = context.rightmost;
      KleeneValue::from(match *selector {
-         Component::ID(ref id) => {
-             element.has_id(id, context.shared.classes_and_ids_case_sensitivity())
-@@ -1611,13 +1610,6 @@ where
-                 value,
-             },
-         ),
+-        Component::ID(ref id) => {
+-            element.has_id(id, context.shared.classes_and_ids_case_sensitivity())
+-        },
+-        Component::Class(ref class) => {
+-            element.has_class(class, context.shared.classes_and_ids_case_sensitivity())
+-        },
+-        Component::LocalName(ref local_name) => matches_local_name(element, local_name),
+-        Component::AttributeInNoNamespaceExists {
+-            ref local_name,
+-            ref local_name_lower,
+-        } => element.has_attr_in_no_namespace(select_name(element, local_name, local_name_lower)),
+-        Component::AttributeInNoNamespace {
+-            ref local_name,
+-            ref value,
+-            operator,
+-            case_sensitivity,
+-        } => element.attr_matches_in_no_namespace(
+-            local_name,
+-            &AttrSelectorOperation::WithValue {
+-                operator,
+-                case_sensitivity: to_unconditional_case_sensitivity(case_sensitivity, element),
+-                value,
+-            },
+-        ),
 -        Component::AttributeOther(ref attr_sel) => {
 -            matches_rare_attribute_selector(element, attr_sel)
 -        },
 -        Component::Part(ref parts) => matches_part(element, parts, context.shared),
 -        Component::Slotted(ref selector) => {
 -            return matches_slotted(element, selector, context.shared, rightmost);
--        },
++        Component::ID(..)
++        | Component::Class(..)
++        | Component::LocalName(..)
++        | Component::AttributeInNoNamespaceExists { .. }
++        | Component::AttributeInNoNamespace { .. } => {
++            return KleeneValue::from(matches_ident_simple_selector(
++                selector,
++                element,
++                context.shared.classes_and_ids_case_sensitivity(),
++            ));
+         },
          Component::PseudoElement(ref pseudo) => {
              element.match_pseudo_element(pseudo, context.shared)
-         },
-@@ -1646,9 +1638,6 @@ where
+@@ -1646,9 +1644,6 @@ where
              }
              element.is_empty()
          },
@@ -46,7 +242,7 @@ index ae15125..2639e9e 100644
          Component::ParentSelector => match context.shared.scope_element {
              Some(ref scope_element) => element.opaque() == *scope_element,
              None => element.is_root(),
-@@ -1668,37 +1657,17 @@ where
+@@ -1668,37 +1663,17 @@ where
                  None => element.is_root(),
              }
          },
@@ -95,10 +291,22 @@ index ae15125..2639e9e 100644
          },
          Component::Combinator(_) => unsafe {
              debug_unreachable!("Shouldn't try to selector-match combinators")
-@@ -1712,6 +1681,57 @@ where
+@@ -1712,6 +1687,69 @@ where
      })
  }
  
++#[inline(never)]
++fn matches_ident_simple_selector<E: Element>(
++    selector: &Component<E::Impl>,
++    element: E,
++    cs: CaseSensitivity,
++) -> bool {
++    if let Some(matched) = match_simple_ident(&element, selector, cs) {
++        return matched;
++    }
++    match_attribute_ident(&element, selector)
++}
++
 +/// Matches the component kinds that recurse into nested selectors or inspect siblings.
 +/// Outlined so the hot `matches_simple_selector` frame stays free of their large helper calls.
 +#[cold]
