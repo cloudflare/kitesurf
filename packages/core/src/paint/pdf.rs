@@ -4,6 +4,7 @@
 
 //! Splits document content into printable vertical bands and records paint scenes for each page.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -290,12 +291,84 @@ fn walk_fragments(view: LayoutView<'_>, visit: &mut impl FnMut(Piece, PhysicalRe
 pub(crate) struct BandClips {
     boxes: FxHashSet<BoxId>,
     specials: FxHashMap<u32, Vec<u32>>,
+    line_cache: RefCell<FxHashMap<u32, CachedLines>>,
+}
+
+#[derive(Default)]
+struct LineFacts {
+    lines: Vec<(f32, f32)>,
+    sorted_tops: Vec<f32>,
+    max_height: f32,
+}
+
+struct CachedLines {
+    box_id: Option<BoxId>,
+    node: Option<NodeId>,
+    rect: Option<PhysicalRect>,
+    facts: LineFacts,
+}
+
+fn build_line_facts(view: LayoutView<'_>, piece: Piece) -> LineFacts {
+    let mut facts = LineFacts::default();
+    for line in view.lines(piece) {
+        let line_rect = line.rect();
+        let top = line_rect.y;
+        if !top.is_finite() {
+            continue;
+        }
+        let height = line_rect.height;
+        if height.is_finite() && height > 0.0 {
+            facts.max_height = facts.max_height.max(height);
+        }
+        facts.lines.push((top, height));
+        facts.sorted_tops.push(top);
+    }
+    facts.lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    facts.sorted_tops.sort_by(f32::total_cmp);
+    facts
 }
 
 impl BandClips {
     fn contains(&self, view: LayoutView<'_>, piece: Piece) -> bool {
         view.box_id(piece)
             .is_some_and(|box_id| self.boxes.contains(&box_id))
+    }
+
+    /// Reuse one piece's line geometry across every band query, rebuilding it when the piece
+    /// changes or while its text is evicted.
+    fn with_line_facts<R>(
+        &self,
+        view: LayoutView<'_>,
+        piece: Piece,
+        visit: impl FnOnce(Option<&LineFacts>) -> R,
+    ) -> R {
+        if !view.has_lines(piece) {
+            return visit(None);
+        }
+        let box_id = view.box_id(piece);
+        let node = view.node(piece);
+        let rect = view.border_box(piece).map(|Rounded(rect)| rect);
+        {
+            let cache = self.line_cache.borrow();
+            if let Some(cached) = cache.get(&piece.index()) {
+                if cached.box_id == box_id && cached.node == node && cached.rect == rect {
+                    return visit(Some(&cached.facts));
+                }
+            }
+        }
+        let facts = build_line_facts(view, piece);
+        let mut cache = self.line_cache.borrow_mut();
+        cache.insert(
+            piece.index(),
+            CachedLines {
+                box_id,
+                node,
+                rect,
+                facts,
+            },
+        );
+        let cached = cache.get(&piece.index());
+        visit(cached.map(|cached| &cached.facts))
     }
 
     pub(crate) fn collect(doc: &WaveDoc) -> Self {
@@ -308,6 +381,13 @@ impl BandClips {
             }
             clipped = true;
             if clips.contains(view, piece) {
+                return;
+            }
+            // A leaf clipping box with no lines bounds only itself, so the band walk can prune it.
+            let has_subtree = view.children(piece).next().is_some()
+                || view.has_lines(piece)
+                || view.is_evicted_inline(piece);
+            if !has_subtree {
                 return;
             }
             let mut child = piece;
@@ -338,6 +418,9 @@ impl BandClips {
                 }
             }
         });
+        for list in clips.specials.values_mut() {
+            list.sort_unstable();
+        }
         clips
     }
 
@@ -432,7 +515,7 @@ fn walk_band(
                     let rel_bottom = band.1 - abs_y;
                     index.visit_rev(rel_top, rel_bottom, |child_id| {
                         let child = view.piece(child_id);
-                        if specials.is_some_and(|list| list.contains(&child.index())) {
+                        if specials.is_some_and(|list| list.binary_search(&child.index()).is_ok()) {
                             return;
                         }
                         if let Some(Rounded(child_border)) = view.border_box(child) {
@@ -476,7 +559,6 @@ pub(crate) fn collect_band_breaks_at(
     let tight = band.1 - band.0 <= 16.0;
     let mut ranges = Vec::with_capacity(if tight { 8 } else { 1024 });
     let mut guards = Vec::new();
-    let mut tops: Vec<f32> = Vec::new();
     let view = doc.layout.view();
     walk_band(view, band, clips, &mut |piece, rect| {
         let abs_y = rect.y;
@@ -496,26 +578,31 @@ pub(crate) fn collect_band_breaks_at(
             ranges.push((abs_y, abs_y + height));
         }
         let orphans = style.map_or(0, |style| usize::from(style.orphans().max(1)));
-        tops.clear();
-        for line in view.lines(piece) {
-            let line_rect = line.rect();
-            let l_top = abs_y + line_rect.y;
-            let l_bot = l_top + line_rect.height;
-            let valid = l_top.is_finite() && l_bot.is_finite() && l_bot > l_top;
-            if valid && l_top < band.1 && l_bot > band.0 {
-                ranges.push((l_top, l_bot));
+        clips.with_line_facts(view, piece, |facts| {
+            let Some(facts) = facts else {
+                return;
+            };
+            let band_top = band.0 - abs_y;
+            let band_bottom = band.1 - abs_y;
+            let lo = facts
+                .lines
+                .partition_point(|&(top, _)| top < band_top - facts.max_height);
+            let hi = facts.lines.partition_point(|&(top, _)| top < band_bottom);
+            for &(top, height) in &facts.lines[lo..hi] {
+                let l_top = abs_y + top;
+                let l_bot = l_top + height;
+                let valid = l_top.is_finite() && l_bot.is_finite() && l_bot > l_top;
+                if valid && l_top < band.1 && l_bot > band.0 {
+                    ranges.push((l_top, l_bot));
+                }
             }
-            if orphans >= 2 && l_top.is_finite() {
-                tops.push(l_top);
+            if orphans >= 2 && facts.sorted_tops.len() >= orphans {
+                let guard_end = abs_y + facts.sorted_tops[orphans - 1];
+                if guard_end > abs_y + 0.5 && abs_y < band.1 && guard_end > band.0 {
+                    guards.push((abs_y, guard_end));
+                }
             }
-        }
-        if orphans >= 2 && tops.len() >= orphans {
-            tops.sort_by(f32::total_cmp);
-            let guard_end = tops[orphans - 1];
-            if guard_end > abs_y + 0.5 && abs_y < band.1 && guard_end > band.0 {
-                guards.push((abs_y, guard_end));
-            }
-        }
+        });
     });
     (ranges, guards)
 }
