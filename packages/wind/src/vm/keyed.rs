@@ -9,12 +9,12 @@ use super::Vm;
 use super::call_cold::is_private_atom;
 use super::ic::{element_value_to_index, place};
 use super::plain_object;
-use super::property::{add_computed, own_private, read_own_slot, store_element};
+use super::property::{add_computed, own_private, read_own_slot, store_element, write_own_slot};
 use super::property_cold::remove_dense_element;
 use super::string_key::{enter_string, find_string_atom};
 use crate::atom::Atom;
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};
-use crate::heap::{ObjHeader, ObjectKind};
+use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 
 #[cfg(test)]
@@ -257,11 +257,54 @@ pub(super) fn has(vm: &mut Vm, object: ObjectId, key: Value) -> Option<bool> {
     Some(!matches!(find(vm, object, key)?, Found::Missing))
 }
 
+/// Writes an own data slot using the already-loaded inline capacity, skipping the write barrier
+/// for non-GC primitives that cannot create an old-to-young reference.
+#[inline(always)]
+fn write_slot_fast(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    offset: u16,
+    value: Value,
+) -> bool {
+    if offset < u16::from(header.inline_cap) {
+        if value.is_gc_managed() {
+            vm.heap.set_inline_value(id, offset as u8, value);
+        } else {
+            vm.heap.set_inline_primitive(id, offset as u8, value);
+        }
+        return true;
+    }
+    write_own_slot(vm, id, offset, value).is_ok()
+}
+
 /// Assigns `object[key] = value` if that calls nothing and is allowed. Otherwise this returns
 /// false and has changed nothing. The caller has made sure that it is not the global object.
 #[inline(always)]
 pub(super) fn write(vm: &mut Vm, object: ObjectId, key: Value, value: Value) -> bool {
     let header = vm.heap.header(object);
+    if header.kind == ObjectKind::Ordinary
+        && header.elements.is_none()
+        && header.shape.is_dynamic()
+        && let Some(text) = key.as_string()
+        && let Some(atom) = vm.heap.strings.key_atom(text)
+        && let Some(slot) = place(vm, header.shape, atom)
+    {
+        if !slot.flags.is_writable() || slot.flags.is_accessor() {
+            return false;
+        }
+        if header.flags & FLAG_IS_PROTO != 0 {
+            if read_own_slot(vm, object, header, slot.offset).to_bits() == value.to_bits() {
+                return true;
+            }
+            let written = write_slot_fast(vm, object, header, slot.offset, value);
+            if written {
+                vm.heap.shapes.bump_proto_for_object(object);
+            }
+            return written;
+        }
+        return write_slot_fast(vm, object, header, slot.offset, value);
+    }
     if !is_plain(&header) {
         return false;
     }
