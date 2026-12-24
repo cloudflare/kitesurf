@@ -172,7 +172,9 @@ pub(crate) fn fast_pic_set(
                 }
                 let word_index = base + 4 + offset;
                 let next_shape = u64::from(entry.slot_or_target);
-                // SAFETY: the shape matched and inline_cap bounds the slot.
+                view.cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+                // SAFETY: the shape matched and inline_cap bounds the slot. may_add can move
+                // the table, so its address was read again after it.
                 unsafe {
                     *view.cells.add(base as usize) =
                         (shape_word & 0xFFFF_FFFF_0000_0000) | next_shape;
@@ -239,10 +241,10 @@ fn fast_transition_set(
     }
     if word3 & u64::from(FLAG_CLEAN) != 0 {
         vm.heap.record_write(id);
-        view.cells = vm.heap.cells.as_mut_ptr() as *mut u64;
     }
-    // SAFETY: the shape and inline capacity were checked above and may_add
-    // never reallocates or moves the cell.
+    view.cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+    // SAFETY: the shape and inline capacity were checked above. may_add and record_write
+    // can move the table, so its address was read again after both.
     unsafe {
         let next_shape = u64::from(cache.slot_or_pic);
         *view.cells.add(base as usize) = (word0 & 0xFFFF_FFFF_0000_0000) | next_shape;

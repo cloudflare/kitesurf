@@ -34,8 +34,8 @@ pub(crate) fn trim_map<K: Eq + Hash, V, S: BuildHasher>(map: &mut HashMap<K, V, 
     }
 }
 
-/// Runs `$body` for every arena of the heap.
-/// One that is missing here would keep the size it had in the largest burst.
+/// Runs `$body` for every arena of the heap. One that is missing here would keep the size it had
+/// in the largest burst, and would grow without asking for room below the cell table.
 macro_rules! for_arenas {
     ($heap:ident, |$arena:ident| $body:expr) => {
         for_arenas!(@each $heap, $arena, $body; strings.dynamic, symbols, bigints, elements.slots,
@@ -50,6 +50,8 @@ macro_rules! for_arenas {
         })*
     };
 }
+
+pub(super) use for_arenas;
 
 impl Heap {
     /// Only for the end of a full collection, when nobody holds an address. Without `at_once`, room

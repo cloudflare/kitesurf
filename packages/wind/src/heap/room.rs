@@ -5,6 +5,7 @@
 //! Room requests and cell-table growth helpers for the Wasm allocator.
 //! Kept apart from `heap.rs` so the heap module stays within its line budget.
 
+use super::trim::for_arenas;
 use super::{GRANULE_BYTES, Heap, PAGE_GRANULES};
 use crate::value::ObjectId;
 
@@ -153,24 +154,12 @@ impl Heap {
     #[cold]
     #[inline(never)]
     pub(crate) fn ensure_arena_room(&mut self) {
-        let candidates = [
-            self.strings.dynamic.imminent_growth(),
-            self.elements.slots.imminent_growth(),
-            self.dicts.imminent_growth(),
-            self.maps.imminent_growth(),
-            self.sets.imminent_growth(),
-            self.closures.imminent_growth(),
-            self.upvalues.imminent_growth(),
-            self.symbols.imminent_growth(),
-            self.bigints.imminent_growth(),
-            self.arguments.imminent_growth(),
-            self.promises.imminent_growth(),
-            self.regexps.imminent_growth(),
-            self.generators.imminent_growth(),
-            self.array_buffers.imminent_growth(),
-            self.typed_arrays.imminent_growth(),
-        ];
-        let best = candidates.into_iter().flatten().max_by_key(|req| req.2);
+        let mut best: Option<(usize, usize, usize)> = None;
+        for_arenas!(self, |arena| if let Some(req) = arena.imminent_growth()
+            && best.is_none_or(|best| req.2 > best.2)
+        {
+            best = Some(req);
+        });
         self.make_room_below_table(best);
     }
 

@@ -816,3 +816,37 @@ fn closures_reuse_the_lists_of_dead_ones() {
     assert_eq!(reused.as_ptr(), list);
     assert_eq!(heap.miscounted(), []);
 }
+
+/// A list that grows without asking lands above the table, which then has to be copied past it.
+/// Each heap here has only one large arena, so no other one can ask in its place.
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn arenas_of_rare_kinds_ask_for_room_before_they_grow() {
+    macro_rules! moves_table {
+        ($($arena:ident: $value:expr),* $(,)?) => {
+            [$({
+                let mut heap = Heap::new();
+                while heap.$arena.imminent_growth().is_none() {
+                    heap.$arena.alloc_raw($value);
+                }
+                let before = heap.cells.as_ptr();
+                heap.ensure_arena_room();
+                (stringify!($arena), heap.cells.as_ptr() != before)
+            }),*]
+        };
+    }
+    room::set_force_move_cells(true);
+    let moved = moves_table! {
+        weak_maps: WeakMapData::default(),
+        weak_sets: WeakSetData::default(),
+        weak_refs: WeakRefData::default(),
+        finalization_registries: FinalizationRegistryData::default(),
+        proxies: ProxyData::new(Value::NULL, Value::NULL),
+        native_slots: NativeSlots::Outcome { value: Value::NULL, throws: false },
+        stack_traces: StackTraceData::Override(Value::NULL),
+    };
+    room::set_force_move_cells(false);
+    for (arena, moved) in moved {
+        assert!(moved, "{arena}");
+    }
+}
