@@ -193,7 +193,10 @@ impl<T> Default for Chunks<T> {
 }
 
 impl<T> Chunks<T> {
-    const PER_CHUNK: usize = CHUNK_BYTES / size_of::<T>();
+    /// A power of two, so every index maps to its chunk with a shift and a mask.
+    const PER_CHUNK: usize = 1 << (CHUNK_BYTES / size_of::<T>()).ilog2();
+    const SHIFT: u32 = Self::PER_CHUNK.trailing_zeros();
+    const MASK: usize = Self::PER_CHUNK - 1;
     /// Each chunk starts small and grows to `PER_CHUNK`, so the last chunk holds no extra room.
     const INITIAL: usize = 32;
 
@@ -204,7 +207,7 @@ impl<T> Chunks<T> {
 
     pub(super) fn push(&mut self, value: T) -> u32 {
         let index = self.len;
-        if index.is_multiple_of(Self::PER_CHUNK) {
+        if index & Self::MASK == 0 {
             self.push_chunk();
         }
         if let Some(chunk) = self.chunks.last_mut() {
@@ -225,15 +228,15 @@ impl<T> Chunks<T> {
     pub(super) fn get(&self, index: u32) -> Option<&T> {
         let index = index as usize;
         self.chunks
-            .get(index / Self::PER_CHUNK)?
-            .get(index % Self::PER_CHUNK)
+            .get(index >> Self::SHIFT)?
+            .get(index & Self::MASK)
     }
 
     pub(super) fn get_mut(&mut self, index: u32) -> Option<&mut T> {
         let index = index as usize;
         self.chunks
-            .get_mut(index / Self::PER_CHUNK)?
-            .get_mut(index % Self::PER_CHUNK)
+            .get_mut(index >> Self::SHIFT)?
+            .get_mut(index & Self::MASK)
     }
 
     pub(super) fn chunks_len(&self) -> usize {
@@ -252,8 +255,8 @@ impl<T> Chunks<T> {
         T: Copy,
     {
         while self.len < end as usize {
-            let index = self.len / Self::PER_CHUNK;
-            let start = self.len % Self::PER_CHUNK;
+            let index = self.len >> Self::SHIFT;
+            let start = self.len & Self::MASK;
             if start == 0 {
                 self.push_chunk();
             }
@@ -268,7 +271,7 @@ impl<T> Chunks<T> {
         let len = len as usize;
         self.chunks.truncate(len.div_ceil(Self::PER_CHUNK));
         if let Some(last) = self.chunks.last_mut() {
-            last.truncate((len - 1) % Self::PER_CHUNK + 1);
+            last.truncate(((len - 1) & Self::MASK) + 1);
         }
         self.len = len;
     }
@@ -334,17 +337,47 @@ impl<T> Chunks<T> {
 }
 
 impl Chunks<BlockRecord> {
-    pub(super) fn live(&self) -> impl Iterator<Item = (u32, &BlockRecord)> {
-        let mut next = 0;
-        std::iter::from_fn(move || loop {
-            let index = next;
-            let record = self.get(index)?;
+    pub(super) fn live(&self) -> LiveBlocks<'_> {
+        LiveBlocks {
+            chunks: &self.chunks,
+            current: self.chunks.first().map_or(&[], Vec::as_slice),
+            chunk: 0,
+            base: 0,
+            next: 0,
+        }
+    }
+}
+
+/// Live block records in order, holding one chunk at a time so no step divides or checks twice.
+pub(super) struct LiveBlocks<'a> {
+    chunks: &'a [Vec<BlockRecord>],
+    current: &'a [BlockRecord],
+    chunk: usize,
+    base: u32,
+    next: u32,
+}
+
+impl<'a> Iterator for LiveBlocks<'a> {
+    type Item = (u32, &'a BlockRecord);
+
+    fn next(&mut self) -> Option<(u32, &'a BlockRecord)> {
+        loop {
+            let chunk = (self.next >> Chunks::<BlockRecord>::SHIFT) as usize;
+            if chunk != self.chunk {
+                self.chunk = chunk;
+                self.base = (chunk << Chunks::<BlockRecord>::SHIFT) as u32;
+                self.current = self.chunks.get(chunk).map_or(&[], Vec::as_slice);
+            }
+            let Some(record) = self.current.get((self.next - self.base) as usize) else {
+                return None;
+            };
             if record.flags & RECORD_DEAD == 0 {
-                next += 1;
+                let index = self.next;
+                self.next += 1;
                 return Some((index, record));
             }
-            next = record.end;
-        })
+            self.next = record.end;
+        }
     }
 }
 
@@ -375,10 +408,16 @@ impl<T> RecordList<T> {
     }
 
     pub(super) fn get(&self, record: u32) -> Option<&T> {
-        self.entries
+        let entries: &[(u32, T)] = &self.entries;
+        if let Some((last, value)) = entries.last() {
+            if *last == record {
+                return Some(value);
+            }
+        }
+        entries
             .binary_search_by_key(&record, |(id, _)| *id)
             .ok()
-            .map(|at| &self.entries[at].1)
+            .map(|at| &entries[at].1)
     }
 
     pub(super) fn range(&self, start: u32, end: u32) -> impl Iterator<Item = (u32, &T)> {

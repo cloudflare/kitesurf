@@ -462,7 +462,8 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn facts(self, piece: Piece) -> Option<PieceFacts> {
-        let fragment = self.fragment(piece)?;
+        let id = self.fragment_id(piece)?;
+        let fragment = self.fragments.get(id)?;
         Some(PieceFacts {
             border: fragment.border_rect,
             node: fragment.node_id,
@@ -476,7 +477,7 @@ impl<'a> LayoutView<'a> {
             clips_overflow: fragment.clips_overflow(),
             skips_contents: fragment.skips_contents(),
             is_sticky: matches!(fragment.payload(), FragmentPayload::Sticky(_)),
-            transform: self.fragments.transform(self.fragment_id(piece)?),
+            transform: self.fragments.transform(id),
         })
     }
 
