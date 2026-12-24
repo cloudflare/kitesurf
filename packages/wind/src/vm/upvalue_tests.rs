@@ -273,7 +273,7 @@ fn create_closure_restores_evicted_parent_and_child_chunks() {
     assert_eq!(engine.eval_script("make(10, 20)()").expect("restore"), "60");
 
     let mut bare = Engine::new().expect("engine");
-    bare.eval_script("function make(a) { return () => a; }")
+    bare.eval_script("function make(a) { return () => a; } make(1)()")
         .expect("setup");
     {
         let vm = &mut bare.realm_mut().vm;

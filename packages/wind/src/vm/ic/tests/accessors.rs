@@ -168,6 +168,9 @@ fn own_accessors_are_found_in_every_kind_of_object() {
     assert_eq!(crate::eval_fresh(source).expect("own accessors"), "");
 }
 
+/// A collection empties the getter cache, and the gc_zeal build collects between warm-up and
+/// count, so the number of misses means nothing there.
+#[cfg(not(feature = "gc_zeal"))]
 #[test]
 fn native_getters_stay_on_the_fast_path() {
     assert_fast(
