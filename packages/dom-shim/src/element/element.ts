@@ -1972,7 +1972,8 @@ class Element extends NodeBase implements Idl.Element {
     const scriptingOff = inScriptlessDocument(this);
     demandSvgTextOutlines(htmlText, contextNs);
     // Verbatim keeps a colon in the local name: createElementNS would split a
-    // parsed <dc:title> into prefix "dc" and a raw-text "title" context.
+    // parsed <dc:title> into local name "title", a different context element
+    // (RCDATA in the HTML namespace).
     const contextId = dom.createElementVerbatim(contextLocalName, contextNs ?? "");
     const moved: NodeBase[] = [];
     try {

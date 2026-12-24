@@ -370,7 +370,8 @@ class FakeDom {
         continue;
       }
 
-      const elId = this.createElementNS(ns, tag);
+      // The HTML parser keeps a colon in a tag name, so parsed elements skip the prefix split.
+      const elId = this.createElementVerbatim(tag, ns);
       for (const attr of rawAttrs.matchAll(/([a-zA-Z0-9-]+)="([^"]*)"/g)) {
         this.setAttribute(elId, attr[1], attr[2]);
       }
@@ -597,4 +598,23 @@ it("keeps a colon in the parent's local name whole for the scratch context", () 
     contextLocalName: "dc:title",
   });
   expect(parent.firstElementChild?.localName).toBe("b");
+});
+
+it("keeps a colon in a parsed SVG parent's local name for the scratch context", () => {
+  const svg = page.createElementNS(SVG_NS, "svg");
+  const seed = page.createElementNS(SVG_NS, "rect");
+  svg.appendChild(seed);
+  seed.outerHTML = "<x:title><rect></rect></x:title>";
+  const parent = svg.firstElementChild;
+  expect(parent?.localName).toBe("x:title");
+  const child = parent?.firstElementChild;
+  if (!child) throw new Error("expected a parsed child");
+
+  child.outerHTML = "<circle></circle>";
+
+  expect(dom.setInnerHtmlCalls[1]).toMatchObject({
+    contextNs: SVG_NS,
+    contextLocalName: "x:title",
+  });
+  expect(parent?.firstElementChild?.namespaceURI).toBe(SVG_NS);
 });
