@@ -394,13 +394,12 @@ fn fill_group(table: &mut Vec<[f32; 4]>, line: usize, side: usize, a: f32, b: f3
     let Some(slot) = table.get_mut(line) else {
         return;
     };
-    let off = side * 2;
-    if let Some(pair) = slot
-        .get_mut(off..)
-        .and_then(|rest| rest.first_chunk_mut::<2>())
-    {
-        pair[0] = pair[0].max(a);
-        pair[1] = pair[1].max(b);
+    if side == 0 {
+        slot[0] = slot[0].max(a);
+        slot[1] = slot[1].max(b);
+    } else {
+        slot[2] = slot[2].max(a);
+        slot[3] = slot[3].max(b);
     }
 }
 
@@ -408,13 +407,23 @@ fn merge_base(table: &mut [[f32; 2]], line: usize, side: usize, value: f32) {
     let Some(slot) = table.get_mut(line) else {
         return;
     };
-    slot[side] = slot[side].max(value);
+    let slot = if side == 0 {
+        &mut slot[0]
+    } else {
+        &mut slot[1]
+    };
+    *slot = slot.max(value);
 }
 
 fn base_at(table: &[[f32; 2]], line: usize, side: usize) -> f32 {
-    match table.get(line) {
-        Some(slot) if slot[side] != NO_BASE => slot[side],
-        _ => 0.0,
+    let Some(slot) = table.get(line) else {
+        return 0.0;
+    };
+    let value = if side == 0 { slot[0] } else { slot[1] };
+    if value != NO_BASE {
+        value
+    } else {
+        0.0
     }
 }
 
@@ -1149,10 +1158,12 @@ impl Grid {
             let Some(slot) = self.col_groups.get(line) else {
                 continue;
             };
-            let off = usize::from(end) * 2;
-            if let Some(pair) = slot.get(off..).and_then(|rest| rest.first_chunk::<2>()) {
-                item.contribution.baseline_i = pair[0] + pair[1];
-            }
+            let (a, b) = if end {
+                (slot[2], slot[3])
+            } else {
+                (slot[0], slot[1])
+            };
+            item.contribution.baseline_i = a + b;
         }
     }
 
@@ -1381,11 +1392,12 @@ impl Grid {
             let Some(slot) = self.row_groups.get(row) else {
                 continue;
             };
-            let off = usize::from(last) * 2;
-            let Some(pair) = slot.get(off..).and_then(|rest| rest.first_chunk::<2>()) else {
-                continue;
+            let (a, b) = if last {
+                (slot[2], slot[3])
+            } else {
+                (slot[0], slot[1])
             };
-            let required = pair[0] + pair[1];
+            let required = a + b;
             let contrib = &mut item.contribution;
             contrib.min_b = contrib.min_b.max(required);
             contrib.max_b = contrib.max_b.max(required);
@@ -1422,19 +1434,36 @@ impl Grid {
             st.mode,
             st.dir,
         );
-        let laid: Vec<Laid> = self
-            .items
-            .iter()
-            .zip(self.trials.iter())
-            .enumerate()
-            .map(|(n, (item, trial))| self.align_item(st, s, &mut *q, n, item, *trial))
-            .collect::<Result<Vec<_>, Refusal>>()?;
-        self.laid.extend(laid);
-        Ok(())
+        let Grid {
+            items,
+            trials,
+            laid,
+            ..
+        } = self;
+        laid.clear();
+        let mut failure = None;
+        laid.extend(items.iter().zip(trials.iter()).enumerate().filter_map(
+            |(n, (item, trial))| {
+                if failure.is_some() {
+                    return None;
+                }
+                match Self::align_item(st, s, &mut *q, n, item, *trial) {
+                    Ok(laid) => Some(laid),
+                    Err(reason) => {
+                        failure = Some(reason);
+                        None
+                    }
+                }
+            },
+        ));
+        match failure {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
     }
 
+    #[inline(never)]
     fn align_item(
-        &self,
         st: &State,
         s: &BoxStyle,
         q: &mut impl ItemSizes,

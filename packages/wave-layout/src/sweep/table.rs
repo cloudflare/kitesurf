@@ -7,6 +7,7 @@
 //! nothing and knows no DOM. The arithmetic is the one of `fc::table` and `fc::table::columns`.
 
 use super::island::preorder;
+use super::walk::nested::copy_at;
 use crate::fc::table::{
     apply_fixed_single_cell, axis_positions, baseline_aligned, box_border_size, caption_extra,
     cell_block_edges, cell_border, collect_structure, column_width, distribute_fixed_span,
@@ -1148,25 +1149,24 @@ impl TableParts {
         let col_auto: Vec<LengthPctAuto> = (0..structure.cols)
             .map(|i| column_width(boxes, &structure, i, false))
             .collect();
-        let col_fixed: Vec<LengthPctAuto> = (0..structure.cols)
-            .map(|i| {
-                structure
-                    .col_specs
-                    .iter()
-                    .filter(|(col, _)| *col == i)
-                    .filter_map(|(_, id)| boxes.style(*id))
-                    .map(|s| s.width)
-                    .find(|w| {
-                        matches!(
-                            w,
-                            LengthPctAuto::Px(_)
-                                | LengthPctAuto::Percent(_)
-                                | LengthPctAuto::Calc { .. }
-                        )
-                    })
-                    .unwrap_or(LengthPctAuto::Auto)
-            })
-            .collect();
+        let mut col_fixed = vec![LengthPctAuto::Auto; structure.cols];
+        for &(col, id) in &structure.col_specs {
+            let Some(slot) = col_fixed.get_mut(col) else {
+                continue;
+            };
+            if matches!(*slot, LengthPctAuto::Auto) {
+                if let Some(width) = boxes.style(id).map(|s| s.width) {
+                    if matches!(
+                        width,
+                        LengthPctAuto::Px(_)
+                            | LengthPctAuto::Percent(_)
+                            | LengthPctAuto::Calc { .. }
+                    ) {
+                        *slot = width;
+                    }
+                }
+            }
+        }
         let cells: Vec<CellPart> = structure
             .cells
             .iter()
@@ -1192,7 +1192,7 @@ impl TableParts {
             return None;
         }
         let row_ids: Vec<BoxId> = structure.rows.iter().filter_map(|&(rid, _)| rid).collect();
-        let mut groups: rustc_hash::FxHashMap<BoxId, usize> = rustc_hash::FxHashMap::default();
+        let mut last_group: Option<(BoxId, usize)> = None;
         let mut next = items.len();
         let row_meta: Vec<(usize, Option<usize>, Option<BoxId>)> = structure
             .rows
@@ -1202,12 +1202,12 @@ impl TableParts {
                 next += 1;
                 let fresh = next;
                 let group = gid.filter(|id| boxes.style(*id).is_some()).and_then(|gid| {
-                    let item = *groups.entry(gid).or_insert(fresh);
-                    if item == fresh {
-                        next += 1;
-                        return Some((item, Some(gid)));
+                    if let Some((_, item)) = last_group.filter(|(known, _)| *known == gid) {
+                        return Some((item, None));
                     }
-                    Some((item, None))
+                    next += 1;
+                    last_group = Some((gid, fresh));
+                    Some((fresh, Some(gid)))
                 });
                 match group {
                     Some((item, new)) => (row_item, Some(item), new),
@@ -1249,9 +1249,28 @@ impl TableParts {
             .collect();
         items.extend(caps.iter().map(|&(id, _)| id));
         kinds.extend(std::iter::repeat(Kind::Caption).take(caps.len()));
-        let mut seen = rustc_hash::FxHashMap::default();
+        let mut by_id: Vec<usize> = (0..items.len()).collect();
+        stable_by(&mut by_id, &mut |a: &usize, b: &usize| {
+            copy_at(&items, *a, table).cmp(&copy_at(&items, *b, table))
+        });
+        let mut order: Vec<usize> = (0..items.len()).collect();
         for (counter, id) in preorder(boxes, table).enumerate() {
-            seen.insert(id, counter);
+            let (mut lo, mut hi) = (0usize, by_id.len());
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let index = copy_at(&by_id, mid, usize::MAX);
+                let known = copy_at(&items, index, table);
+                if known < id {
+                    lo = mid + 1;
+                } else if known > id {
+                    hi = mid;
+                } else {
+                    if let Some(slot) = order.get_mut(index) {
+                        *slot = counter;
+                    }
+                    break;
+                }
+            }
         }
         let mut cell_of = vec![usize::MAX; items.len()];
         let mut row_of = vec![usize::MAX; items.len()];
@@ -1265,11 +1284,6 @@ impl TableParts {
                 *slot = index;
             }
         }
-        let order = items
-            .iter()
-            .enumerate()
-            .map(|(i, id)| seen.get(id).copied().unwrap_or(i))
-            .collect();
         Some(Self {
             table,
             structure,

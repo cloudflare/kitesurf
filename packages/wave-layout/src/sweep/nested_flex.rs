@@ -391,6 +391,64 @@ impl ItemSizes for Flex<'_, '_, '_, '_, '_> {
     }
 }
 
+impl Scratch {
+    #[inline(never)]
+    fn place_flex(
+        &mut self,
+        items: &mut Items<'_, '_, '_>,
+        container: &Container<'_>,
+        cfg: &Cfg<'_>,
+        spaces: &mut Vec<Space>,
+        generation: u32,
+        count: usize,
+    ) -> Option<ItemSize> {
+        let mut flex = Flex {
+            items,
+            cfg,
+            spaces,
+            generation,
+            measure: None,
+        };
+        let size = container.layout(count, &mut flex, self).ok()?;
+        let rects = &self.rects;
+        if flex.spaces.len() < rects.len() {
+            flex.spaces.resize_with(rects.len(), || Space {
+                generation,
+                inline: f32::NAN,
+                block: None,
+                space: cfg.space.clone(),
+            });
+        }
+        let Flex {
+            items,
+            cfg,
+            spaces,
+            generation,
+            ..
+        } = flex;
+        let items_of = &self.items;
+        let stretches = &self.stretches;
+        let measured = &self.measured;
+        let placed = rects
+            .iter()
+            .zip(spaces.iter_mut())
+            .zip(items_of.iter())
+            .zip(stretches.iter())
+            .zip(measured.iter())
+            .enumerate();
+        for (i, ((((&rect, slot), item), &stretches), &measured)) in placed {
+            let (inline, block) = self.constraint(container, item, stretches, measured);
+            let margins = self.margins.get(i).copied();
+            if !place_item(
+                items, cfg, slot, generation, i, inline, block, rect, margins,
+            )? {
+                break;
+            }
+        }
+        Some(size)
+    }
+}
+
 impl Adapter for Scratch {
     fn layout(&mut self, items: &mut Items<'_, '_, '_>) -> Option<ItemSize> {
         let style = items.style;
@@ -430,52 +488,7 @@ impl Adapter for Scratch {
             self.generation = 1;
         }
         let generation = self.generation;
-        let result = (|| {
-            let mut flex = Flex {
-                items,
-                cfg: &cfg,
-                spaces: &mut spaces,
-                generation,
-                measure: None,
-            };
-            let size = container.layout(count, &mut flex, self).ok()?;
-            let rects = &self.rects;
-            if flex.spaces.len() < rects.len() {
-                flex.spaces.resize_with(rects.len(), || Space {
-                    generation,
-                    inline: f32::NAN,
-                    block: None,
-                    space: cfg.space.clone(),
-                });
-            }
-            let Flex {
-                items,
-                cfg,
-                spaces,
-                generation,
-                ..
-            } = flex;
-            let items_of = &self.items;
-            let stretches = &self.stretches;
-            let measured = &self.measured;
-            let placed = rects
-                .iter()
-                .zip(spaces.iter_mut())
-                .zip(items_of.iter())
-                .zip(stretches.iter())
-                .zip(measured.iter())
-                .enumerate();
-            for (i, ((((&rect, slot), item), &stretches), &measured)) in placed {
-                let (inline, block) = self.constraint(&container, item, stretches, measured);
-                let margins = self.margins.get(i).copied();
-                if !place_item(
-                    items, cfg, slot, generation, i, inline, block, rect, margins,
-                )? {
-                    break;
-                }
-            }
-            Some(size)
-        })();
+        let result = self.place_flex(items, &container, &cfg, &mut spaces, generation, count);
         self.spaces = spaces;
         result
     }
