@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use std::cell::OnceCell;
 use std::ops::Range;
 
 use smallvec::SmallVec;
@@ -18,7 +19,7 @@ use crate::fragment::{
 };
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::query::{self, RunText, ScrollState};
-use crate::sweep::read::{NodeIndex, ReadStyles, RecordChildren, RecordPiece};
+use crate::sweep::read::{NodeIndex, ReadStyles, RecordChildren, RecordPiece, RecordView};
 use crate::sweep::read_lines::LinesRef;
 use crate::sweep::walk::Records;
 use crate::{BoxId, FragmentId, LayoutEngine};
@@ -35,6 +36,8 @@ pub struct RecordRead<'a> {
     pub(crate) records: &'a Records,
     pub(crate) styles: &'a ReadStyles,
     pub(crate) index: &'a NodeIndex,
+    pub(crate) line_cache: Option<LineCache<'a>>,
+    pub(crate) borrowed_lines: OnceCell<Vec<OnceCell<Option<LinesRef>>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +108,83 @@ macro_rules! record_flag {
     };
 }
 
+/// Lines of a piece from records, fragments, or nothing.
+enum LinesIter<'a> {
+    Records(std::vec::IntoIter<Line<'a>>),
+    Fragments {
+        tree: &'a FragmentTree,
+        lines: &'a [LineBox],
+        offset: u32,
+        index: usize,
+    },
+}
+
+impl<'a> Iterator for LinesIter<'a> {
+    type Item = Line<'a>;
+
+    fn next(&mut self) -> Option<Line<'a>> {
+        match self {
+            Self::Records(inner) => inner.next(),
+            Self::Fragments {
+                tree,
+                lines,
+                offset,
+                index,
+            } => {
+                let line = lines.get(*index)?;
+                *index += 1;
+                Some(Line {
+                    rect: line.rect,
+                    baseline: line.baseline,
+                    items: LineItems::Borrowed {
+                        items: tree.line_items(line),
+                        offset: *offset,
+                    },
+                })
+            }
+        }
+    }
+}
+
+/// Lines with their items of a piece from records, fragments, or nothing.
+enum LinesWithItems<'a> {
+    Records {
+        lines: &'a [LineBox],
+        items: &'a [LineItem],
+        index: usize,
+    },
+    Fragments {
+        tree: &'a FragmentTree,
+        lines: &'a [LineBox],
+        index: usize,
+    },
+}
+
+impl<'a> Iterator for LinesWithItems<'a> {
+    type Item = (&'a LineBox, &'a [LineItem]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Records {
+                lines,
+                items,
+                index,
+            } => {
+                let line = lines.get(*index)?;
+                *index += 1;
+                let start = line.item_start as usize;
+                let end = start.saturating_add(line.item_len as usize);
+                Some((line, items.get(start..end).unwrap_or_default()))
+            }
+            Self::Fragments { tree, lines, index } => {
+                let line = lines.get(*index)?;
+                *index += 1;
+                Some((line, tree.line_items(line)))
+            }
+        }
+    }
+}
+
 /// Children of a piece from records, fragments, or nothing.
 enum Children<'a> {
     Records(RecordChildren<'a>),
@@ -172,12 +252,98 @@ pub struct Edges {
     pub padding: PhysicalEdges,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Line<'a> {
     rect: PhysicalRect,
     baseline: f32,
-    items: &'a [LineItem],
-    offset: u32,
+    items: LineItems<'a>,
+}
+
+#[derive(Clone)]
+enum LineItems<'a> {
+    Borrowed { items: &'a [LineItem], offset: u32 },
+    Owned(Vec<ViewItem>),
+}
+
+enum LineItemsIter<'a> {
+    Borrowed {
+        items: std::slice::Iter<'a, LineItem>,
+        offset: u32,
+    },
+    Owned(std::slice::Iter<'a, ViewItem>),
+}
+
+impl Iterator for LineItemsIter<'_> {
+    type Item = ViewItem;
+
+    fn next(&mut self) -> Option<ViewItem> {
+        match self {
+            Self::Borrowed { items, offset } => {
+                let item = items.next()?;
+                Some(view_item(item, *offset))
+            }
+            Self::Owned(items) => items.next().copied(),
+        }
+    }
+}
+
+fn view_item(item: &LineItem, offset: u32) -> ViewItem {
+    match item {
+        LineItem::TextRun {
+            node_id,
+            generated_by,
+            font_id,
+            font_size_px,
+            glyph_start,
+            glyph_len,
+            source_start,
+            source_end,
+            x,
+            y,
+            width,
+            is_rtl,
+            is_vertical,
+            ..
+        } => ViewItem::TextRun {
+            node: *node_id,
+            generated_by: *generated_by,
+            font_id: *font_id,
+            font_size_px: *font_size_px,
+            glyph_start: *glyph_start,
+            glyph_len: *glyph_len,
+            source_start: *source_start,
+            source_end: *source_end,
+            x: *x,
+            y: *y,
+            width: *width,
+            is_rtl: *is_rtl,
+            vertical: *is_vertical,
+        },
+        LineItem::InlineBoxDecoration {
+            node_id,
+            generated_by,
+            rect,
+            margin_offset_x,
+            opacity,
+            cut_start,
+            cut_end,
+            before,
+        } => ViewItem::Decoration {
+            node: *node_id,
+            generated_by: *generated_by,
+            rect: *rect,
+            margin_offset_x: *margin_offset_x,
+            opacity: *opacity,
+            cut_start: *cut_start,
+            cut_end: *cut_end,
+            before: *before,
+        },
+        LineItem::AtomicBox { fragment_id, x, y } => ViewItem::Atomic {
+            piece: Piece::of_fragment(fragment_id.index(), offset),
+            x: *x,
+            y: *y,
+        },
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -214,76 +380,26 @@ pub enum ViewItem {
     },
 }
 
-impl<'a> Line<'a> {
+impl Line<'_> {
     #[inline]
-    pub fn rect(self) -> PhysicalRect {
+    pub fn rect(&self) -> PhysicalRect {
         self.rect
     }
 
     #[inline]
-    pub fn baseline(self) -> f32 {
+    pub fn baseline(&self) -> f32 {
         self.baseline
     }
 
     #[inline]
-    pub fn items(self) -> impl Iterator<Item = ViewItem> + 'a {
-        let offset = self.offset;
-        self.items.iter().map(move |item| match item {
-            LineItem::TextRun {
-                node_id,
-                generated_by,
-                font_id,
-                font_size_px,
-                glyph_start,
-                glyph_len,
-                source_start,
-                source_end,
-                x,
-                y,
-                width,
-                is_rtl,
-                is_vertical,
-                ..
-            } => ViewItem::TextRun {
-                node: *node_id,
-                generated_by: *generated_by,
-                font_id: *font_id,
-                font_size_px: *font_size_px,
-                glyph_start: *glyph_start,
-                glyph_len: *glyph_len,
-                source_start: *source_start,
-                source_end: *source_end,
-                x: *x,
-                y: *y,
-                width: *width,
-                is_rtl: *is_rtl,
-                vertical: *is_vertical,
+    pub fn items(&self) -> impl Iterator<Item = ViewItem> + '_ {
+        match &self.items {
+            LineItems::Borrowed { items, offset } => LineItemsIter::Borrowed {
+                items: items.iter(),
+                offset: *offset,
             },
-            LineItem::InlineBoxDecoration {
-                node_id,
-                generated_by,
-                rect,
-                margin_offset_x,
-                opacity,
-                cut_start,
-                cut_end,
-                before,
-            } => ViewItem::Decoration {
-                node: *node_id,
-                generated_by: *generated_by,
-                rect: *rect,
-                margin_offset_x: *margin_offset_x,
-                opacity: *opacity,
-                cut_start: *cut_start,
-                cut_end: *cut_end,
-                before: *before,
-            },
-            LineItem::AtomicBox { fragment_id, x, y } => ViewItem::Atomic {
-                piece: Piece::of_fragment(fragment_id.index(), offset),
-                x: *x,
-                y: *y,
-            },
-        })
+            LineItems::Owned(items) => LineItemsIter::Owned(items.iter()),
+        }
     }
 }
 
@@ -294,11 +410,16 @@ impl LayoutEngine {
         let records = self.records.as_deref()?.read_records();
         let index = self.record_index.get_or_init(|| NodeIndex::build(records));
         let styles = self.record_styles.get_or_init(|| ReadStyles::new(records));
+        let line_cache = self.record_fonts.as_ref().map(|fonts| {
+            LineCache::with_fonts(RecordView::new(doc, styles, records, index, None), fonts)
+        });
         Some(RecordRead {
             doc,
             records,
             styles,
             index,
+            line_cache,
+            borrowed_lines: OnceCell::new(),
         })
     }
 
@@ -739,7 +860,7 @@ impl<'a> LayoutView<'a> {
         cache.with_lines(RecordPiece(id), |lines| self.view_lines_of(lines))
     }
 
-    fn view_lines_of(self, lines: LinesRef<'_>) -> ViewLines {
+    fn view_lines_of(self, lines: &LinesRef) -> ViewLines {
         let mut out = ViewLines {
             lines: Vec::with_capacity(lines.lines.len()),
             glyphs: lines.glyphs.clone(),
@@ -748,26 +869,7 @@ impl<'a> LayoutView<'a> {
             let start = line.item_start as usize;
             let end = start.saturating_add(line.item_len as usize);
             let items = lines.items.get(start..end).unwrap_or_default();
-            let mut items: Vec<ViewItem> = Line {
-                rect: line.rect,
-                baseline: line.baseline,
-                items,
-                offset: 0,
-            }
-            .items()
-            .collect();
-            let (from, len) = lines.line_atomics.get(index).copied().unwrap_or((0, 0));
-            let (from, to) = (from as usize, from as usize + len as usize);
-            for atomic in lines.atomics.get(from..to).unwrap_or_default() {
-                let Some(piece) = atomic.node.and_then(|node| self.first_piece(node)) else {
-                    continue;
-                };
-                items.push(ViewItem::Atomic {
-                    piece,
-                    x: atomic.x,
-                    y: atomic.y,
-                });
-            }
+            let items = self.view_line_items(lines, index, items);
             out.lines.push(ViewLine {
                 rect: line.rect,
                 baseline: line.baseline,
@@ -778,6 +880,45 @@ impl<'a> LayoutView<'a> {
             });
         }
         out
+    }
+
+    fn view_line_items(self, lines: &LinesRef, index: usize, items: &[LineItem]) -> Vec<ViewItem> {
+        let mut out: Vec<ViewItem> = items.iter().map(|item| view_item(item, 0)).collect();
+        let (from, len) = lines.line_atomics.get(index).copied().unwrap_or((0, 0));
+        let (from, to) = (from as usize, from as usize + len as usize);
+        for atomic in lines.atomics.get(from..to).unwrap_or_default() {
+            let Some(piece) = atomic.node.and_then(|node| self.first_piece(node)) else {
+                continue;
+            };
+            out.push(ViewItem::Atomic {
+                piece,
+                x: atomic.x,
+                y: atomic.y,
+            });
+        }
+        out
+    }
+
+    fn record_lines_owned(self, piece: Piece) -> Option<Vec<Line<'a>>> {
+        let id = piece.record()?;
+        let cache = self.read?.record_line_cache()?;
+        cache.with_lines(RecordPiece(id), |lines| {
+            lines
+                .lines
+                .iter()
+                .enumerate()
+                .map(|(index, line)| {
+                    let start = line.item_start as usize;
+                    let end = start.saturating_add(line.item_len as usize);
+                    let items = lines.items.get(start..end).unwrap_or_default();
+                    Line {
+                        rect: line.rect,
+                        baseline: line.baseline,
+                        items: LineItems::Owned(self.view_line_items(lines, index, items)),
+                    }
+                })
+                .collect()
+        })
     }
 
     /// The pseudo-element that generated `piece`'s box or wraps it, from records or boxes.
@@ -993,28 +1134,42 @@ impl<'a> LayoutView<'a> {
         self,
         piece: Piece,
     ) -> impl Iterator<Item = (&'a LineBox, &'a [LineItem])> + 'a {
+        if let Some(id) = piece.record() {
+            if let Some(lines) = self.read.and_then(|read| read.borrowed_lines(id)) {
+                return LinesWithItems::Records {
+                    lines: &lines.lines,
+                    items: &lines.items,
+                    index: 0,
+                };
+            }
+        }
         let lines = match self.fragment(piece) {
             Some(fragment) => self.fragments.lines_for(fragment),
             None => &[],
         };
-        lines
-            .iter()
-            .map(move |line| (line, self.fragments.line_items(line)))
+        LinesWithItems::Fragments {
+            tree: self.fragments,
+            lines,
+            index: 0,
+        }
     }
 
     #[inline]
     pub fn lines(self, piece: Piece) -> impl Iterator<Item = Line<'a>> + 'a {
+        if let Some(lines) = self.record_lines_owned(piece) {
+            return LinesIter::Records(lines.into_iter());
+        }
         let offset = self.record_offset();
         let lines = match self.fragment(piece) {
             Some(fragment) => self.fragments.lines_for(fragment),
             None => &[],
         };
-        lines.iter().map(move |line| Line {
-            rect: line.rect,
-            baseline: line.baseline,
-            items: self.fragments.line_items(line),
+        LinesIter::Fragments {
+            tree: self.fragments,
+            lines,
             offset,
-        })
+            index: 0,
+        }
     }
 
     #[inline]
@@ -1123,6 +1278,15 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn line_pieces(self, node: NodeId) -> SmallVec<[Piece; 2]> {
+        if let Some(read) = self.read {
+            if let Some(cache) = read.record_line_cache() {
+                let mut out = SmallVec::new();
+                if let Some(piece) = cache.line_piece(node) {
+                    out.push(Piece::of_record(piece.0));
+                }
+                return out;
+            }
+        }
         query::fragments_with_lines_for(self.fragments, node)
             .into_iter()
             .map(|id| self.fragment_piece(id))
@@ -1372,11 +1536,27 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn inline_line_rects(self, node: NodeId, scroll: &ScrollState) -> Vec<PhysicalRect> {
+        if let Some(read) = self.read {
+            if let Some(cache) = read.record_line_cache() {
+                if let Some(rects) = cache.inline_line_rects(node, scroll) {
+                    if !rects.is_empty() {
+                        return rects;
+                    }
+                }
+            }
+        }
         query::inline_line_rects(self.fragments, node, scroll)
     }
 
     #[inline]
     pub fn text_node_rect(self, node: NodeId, scroll: &ScrollState) -> Option<PhysicalRect> {
+        if let Some(read) = self.read {
+            if let Some(cache) = read.record_line_cache() {
+                if let Some(rect) = cache.text_node_rect(node, scroll) {
+                    return Some(rect);
+                }
+            }
+        }
         query::text_node_rect(self.fragments, node, scroll)
     }
 
@@ -1387,6 +1567,11 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn node_y_ranges(self) -> Vec<(NodeId, f32, f32)> {
+        if let Some(read) = self.read {
+            if let Some(cache) = read.record_line_cache() {
+                return cache.node_y_ranges();
+            }
+        }
         query::node_y_ranges(self.fragments)
     }
 

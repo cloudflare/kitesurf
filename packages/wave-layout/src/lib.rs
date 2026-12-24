@@ -188,6 +188,8 @@ pub struct LayoutEngine {
     record_styles: OnceCell<ReadStyles>,
     /// The sweep's records when it laid out the current page, or `None` for the old layout.
     records: Option<Box<sweep::RecordLayout>>,
+    /// The fonts of the last layout, for shaping record lines on demand.
+    record_fonts: Option<FontRegistry>,
     /// Whether pages lay out with the old engine only. The sweep is on by default.
     record_layout_off: bool,
     /// Why the sweep refused the last page, when it did.
@@ -788,6 +790,9 @@ impl LayoutEngine {
         let style_epoch = doc.style_epoch();
         let style_epoch_changed = self.has_laid_out && style_epoch != self.last_style_epoch;
         let font_generation = text.fonts.generation();
+        if self.record_fonts.as_ref().map(|fonts| fonts.generation()) != Some(font_generation) {
+            self.record_fonts = Some(text.fonts.clone());
+        }
         let font_generation_changed =
             self.has_laid_out && font_generation != self.last_font_generation;
         let auto_changed = self.auto_pending;

@@ -104,22 +104,25 @@ pub(crate) fn damage_area(
     nodes: &[NodeId],
     replaced: &[(NodeId, ElementStyles)],
 ) -> DamageArea {
-    let mut walk = InkWalk::new(doc, replaced);
-    if walk.add_nodes(nodes).is_none() || walk.meets_filter() {
-        return DamageArea::WholePage;
-    }
-    let scroll = root_scroll(doc);
-    let found = walk.found.map(|rect| DamageArea::Rect { rect, scroll });
-    found.unwrap_or_default()
+    doc.layout.with_view(&doc.dom, |view| {
+        let mut walk = InkWalk::new(doc, view, replaced);
+        if walk.add_nodes(nodes).is_none() || walk.meets_filter() {
+            return DamageArea::WholePage;
+        }
+        let scroll = root_scroll(doc);
+        let found = walk.found.map(|rect| DamageArea::Rect { rect, scroll });
+        found.unwrap_or_default()
+    })
 }
 
 /// Whether the box of `node` alone is too much of the screen for a partial frame. Nothing else that
 /// changes with it matters then, so there is no need to look for it.
 pub(crate) fn fills_screen(doc: &WaveDoc, node: NodeId) -> bool {
-    let mut walk = InkWalk::new(doc, &[]);
-    let view = walk.view;
-    view.own_pieces(node)
-        .any(|piece| walk.add_own_box(piece).is_none())
+    doc.layout.with_view(&doc.dom, |view| {
+        let mut walk = InkWalk::new(doc, view, &[]);
+        view.own_pieces(node)
+            .any(|piece| walk.add_own_box(piece).is_none())
+    })
 }
 
 /// How far the filters of an element or its pseudo-elements carry a change around them. Those
@@ -227,8 +230,11 @@ struct InkWalk<'a> {
 /// Finds the union of what is drawn on the screen. All that return an option return `None` where
 /// the extent is not certain, or once a full frame is better.
 impl<'a> InkWalk<'a> {
-    fn new(doc: &'a WaveDoc, replaced: &'a [(NodeId, ElementStyles)]) -> Self {
-        let view = doc.layout.view();
+    fn new(
+        doc: &'a WaveDoc,
+        view: LayoutView<'a>,
+        replaced: &'a [(NodeId, ElementStyles)],
+    ) -> Self {
         let scroll = clamped_root_scroll(doc, view);
         let root = view.root_piece();
         let origin = root.map_or(PhysicalPoint::default(), |root| {
@@ -449,7 +455,7 @@ impl<'a> InkWalk<'a> {
         }
         for line in view.lines(piece) {
             for item in line.items() {
-                self.add_item(line, item, place, only_listed)?;
+                self.add_item(&line, item, place, only_listed)?;
             }
         }
         Some(())
@@ -457,7 +463,7 @@ impl<'a> InkWalk<'a> {
 
     fn add_item(
         &mut self,
-        line: Line<'_>,
+        line: &Line<'_>,
         item: ViewItem,
         place: &Place,
         only_listed: bool,
@@ -502,7 +508,7 @@ impl<'a> InkWalk<'a> {
     /// fills the line behind them.
     fn text_ink(
         &mut self,
-        line: Line<'_>,
+        line: &Line<'_>,
         item: ViewItem,
         owner: Option<NodeId>,
         generated_by: Option<BoxId>,

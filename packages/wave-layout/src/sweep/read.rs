@@ -838,7 +838,7 @@ fn axis_overflow_excess(extent: f32, border_box: f32, border_end: f32, raw: f32)
 
 /// Record answers for the queries that the old fragment tree still serves.
 impl<'a> RecordRead<'a> {
-    fn view(&self) -> RecordView<'a> {
+    pub(crate) fn view(&self) -> RecordView<'a> {
         RecordView::new(self.doc, self.styles, self.records, self.index, None)
     }
 
