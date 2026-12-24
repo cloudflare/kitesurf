@@ -366,7 +366,7 @@ fn copy_apply_more(vm: &mut Vm, elements: ElementsId, first: usize, count: usize
 /// The same for callers outside the loop. `limit` is `Heap::call_limit` in the loop, and the real
 /// maximum after a safe point, which the loop may have left the call to.
 #[inline(always)]
-pub(super) fn push_call(
+pub(crate) fn push_call(
     vm: &mut Vm,
     limit: usize,
     callee: ObjectId,

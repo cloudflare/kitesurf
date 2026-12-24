@@ -50,7 +50,7 @@ fn reserve_spread(out: &mut Vec<Value>, added: usize) -> Result<(), JsError> {
 
 /// Dense elements are copied in bulk, so charge one step per 1024 of them and keep small
 /// spreads free.
-fn charge_dense_spread(vm: &mut Vm, len: usize) -> Result<(), JsError> {
+pub(crate) fn charge_dense_spread(vm: &mut Vm, len: usize) -> Result<(), JsError> {
     let chunks = len as u64 / DENSE_SPREAD_CHUNK;
     if chunks > 0 {
         vm.charge_work(chunks * crate::vm::NATIVE_WORK_PER_STEP)?;
