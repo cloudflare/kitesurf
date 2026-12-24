@@ -4,8 +4,6 @@
 
 //! Per-parent child subtree bounds for skipping off-viewport work in paint and hit tests.
 
-use rustc_hash::FxHashMap;
-
 use crate::fragment::{Fragment, FragmentTree};
 use crate::geometry::PhysicalRect;
 use crate::FragmentId;
@@ -85,52 +83,83 @@ impl ParentIndex {
 
 #[derive(Default, Debug)]
 pub struct ChildIndex {
-    parents: FxHashMap<FragmentId, ParentIndex>,
+    /// Slot per fragment index: 0 when it has no entry, else its entry index plus one.
+    slots: Vec<u32>,
+    entries: Vec<ParentIndex>,
 }
 
 impl ChildIndex {
     pub fn get(&self, parent: FragmentId) -> Option<&ParentIndex> {
-        self.parents.get(&parent)
+        let slot = *self.slots.get(parent.index() as usize)?;
+        if slot == 0 {
+            return None;
+        }
+        self.entries.get((slot - 1) as usize)
     }
 
     pub fn of_tree(tree: &FragmentTree) -> Self {
-        let mut index = Self::default();
         let Some(root) = tree.root() else {
-            return index;
+            return Self::default();
         };
-        let root_y = tree.get(root).map_or(0.0, |f| f.border_rect.y);
-        let Some(first) = Frame::new(tree, root, root_y, false) else {
-            return index;
+        let Some(root_fragment) = tree.get(root) else {
+            return Self::default();
         };
-        let mut stack = vec![first];
+        let has_transforms = tree.has_transforms();
+        let mut slots = vec![0u32; tree.slot_count()];
+        let mut entries: Vec<ParentIndex> = Vec::new();
+        let mut spans: Vec<(FragmentId, f32, f32)> = Vec::new();
+        let mut stack: Vec<Frame> = Vec::new();
+        let root_y = root_fragment.border_rect.y;
+        stack.push(Frame::new(
+            tree,
+            root,
+            root_fragment,
+            root_y,
+            false,
+            has_transforms,
+            0,
+        ));
         loop {
-            let next = stack.last_mut().and_then(|top| {
+            let descend = stack.last_mut().and_then(|top| {
                 let child = top.next?;
-                top.next = tree.get(child).and_then(|f| f.next_sibling);
-                let y = top.y + tree.get(child).map_or(0.0, |f| f.border_rect.y);
-                Some((child, y, top.transformed))
+                let fragment = tree.get(child);
+                top.next = fragment.and_then(|f| f.next_sibling);
+                let y = top.y + fragment.map_or(0.0, |f| f.border_rect.y);
+                Some((child, fragment, y, top.transformed))
             });
-            if let Some((child, y, transformed)) = next {
-                if let Some(frame) = Frame::new(tree, child, y, transformed) {
-                    stack.push(frame);
+            if let Some((child, fragment, y, transformed)) = descend {
+                if let Some(fragment) = fragment {
+                    let start = spans.len();
+                    stack.push(Frame::new(
+                        tree,
+                        child,
+                        fragment,
+                        y,
+                        transformed,
+                        has_transforms,
+                        start,
+                    ));
                 }
                 continue;
             }
             let Some(frame) = stack.pop() else { break };
+            if spans.len() - frame.spans_start >= INDEX_CHILD_THRESHOLD {
+                let owned = spans.split_off(frame.spans_start);
+                let slot = entries.len() as u32 + 1;
+                entries.push(ParentIndex::new(owned));
+                if let Some(entry) = slots.get_mut(frame.id.index() as usize) {
+                    *entry = slot;
+                }
+            } else {
+                spans.truncate(frame.spans_start);
+            }
             if let Some(parent) = stack.last_mut() {
-                parent
-                    .spans
-                    .push((frame.id, frame.top - parent.y, frame.bottom - parent.y));
+                spans.push((frame.id, frame.top - parent.y, frame.bottom - parent.y));
                 parent.top = parent.top.min(frame.top);
                 parent.bottom = parent.bottom.max(frame.bottom);
             }
-            if frame.spans.len() >= INDEX_CHILD_THRESHOLD {
-                index
-                    .parents
-                    .insert(frame.id, ParentIndex::new(frame.spans));
-            }
         }
-        index
+        Self { slots, entries }
     }
 }
 
@@ -140,7 +169,7 @@ struct Frame {
     transformed: bool,
     top: f32,
     bottom: f32,
-    spans: Vec<(FragmentId, f32, f32)>,
+    spans_start: usize,
     next: Option<FragmentId>,
 }
 
@@ -148,11 +177,13 @@ impl Frame {
     fn new(
         tree: &FragmentTree,
         id: FragmentId,
+        fragment: &Fragment,
         y: f32,
         ancestor_transformed: bool,
-    ) -> Option<Self> {
-        let fragment: &Fragment = tree.get(id)?;
-        let transformed = ancestor_transformed || tree.transform(id).is_some();
+        has_transforms: bool,
+        spans_start: usize,
+    ) -> Self {
+        let transformed = ancestor_transformed || (has_transforms && tree.transform(id).is_some());
         // Positioned and clipped boxes stay at their layout offset on scroll; their children
         // follow the query shift. Only fixed, sticky and transformed subtrees move on their own.
         let moving = transformed
@@ -176,14 +207,14 @@ impl Frame {
         } else {
             (y + dy, y + dy + height)
         };
-        Some(Self {
+        Self {
             id,
             y,
             transformed,
             top,
             bottom,
-            spans: Vec::new(),
+            spans_start,
             next: fragment.first_child,
-        })
+        }
     }
 }
