@@ -15,6 +15,8 @@ use super::{FuncContext, PError, PResult, Parser};
 use crate::atom::Atom;
 use crate::error::Span;
 
+const MIN_PREPARSE_SOURCE: usize = 32_768;
+
 pub(crate) enum PreparseOutcome {
     Skipped {
         had_use_strict: bool,
@@ -68,6 +70,18 @@ mod expr;
 mod function;
 mod stmt;
 
+#[optimize(size)]
+fn find_block_comment_start(bytes: &[u8], star_pos: usize) -> Option<usize> {
+    let mut j = star_pos;
+    while j >= 2 {
+        if bytes[j - 2] == b'/' && bytes[j - 1] == b'*' {
+            return Some(j - 2);
+        }
+        j -= 1;
+    }
+    None
+}
+
 /// Returns true when the token at `start` is immediately preceded by `(` (skipping whitespace).
 pub(crate) fn preceded_by_lparen(source: &str, start: u32) -> bool {
     let bytes = source.as_bytes();
@@ -76,11 +90,232 @@ pub(crate) fn preceded_by_lparen(source: &str, start: u32) -> bool {
         i -= 1;
         match bytes[i] {
             b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => continue,
+            b'/' if i > 0 && bytes[i - 1] == b'*' => {
+                let Some(open) = find_block_comment_start(bytes, i - 1) else {
+                    return false;
+                };
+                i = open;
+            }
             b'(' => return true,
             _ => return false,
         }
     }
     false
+}
+
+#[inline]
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+#[inline]
+fn is_regex_keyword(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"return"
+            | b"case"
+            | b"throw"
+            | b"typeof"
+            | b"void"
+            | b"delete"
+            | b"in"
+            | b"instanceof"
+            | b"new"
+            | b"else"
+            | b"do"
+            | b"of"
+            | b"yield"
+            | b"await"
+    )
+}
+
+fn skip_string_bytes(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let mut pos = start + 1;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' => pos = (pos + 2).min(bytes.len()),
+            b if b == quote || b == b'\n' || b == b'\r' => return pos + 1,
+            _ => pos += 1,
+        }
+    }
+    bytes.len()
+}
+
+#[optimize(size)]
+fn prev_byte_allows_regex(bytes: &[u8], start: usize, i: usize) -> bool {
+    match bytes[i] {
+        b')' | b']' | b'\'' | b'"' | b'`' | b'0'..=b'9' => false,
+        b'+' | b'-' if i > start && bytes[i - 1] == bytes[i] => false,
+        b if is_ident_byte(b) => {
+            let mut lo = i;
+            while lo > start && is_ident_byte(bytes[lo - 1]) {
+                lo -= 1;
+            }
+            if lo > start && bytes[lo - 1] == b'.' {
+                return false;
+            }
+            is_regex_keyword(&bytes[lo..=i])
+        }
+        _ => true,
+    }
+}
+
+#[optimize(size)]
+#[cold]
+#[inline(never)]
+fn slash_starts_regex(bytes: &[u8], start: usize, pos: usize) -> bool {
+    let mut i = pos;
+    while i > start {
+        i -= 1;
+        match bytes[i] {
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => continue,
+            b'/' if i > start && bytes[i - 1] == b'*' => {
+                let Some(open) = find_block_comment_start(bytes, i - 1).filter(|&o| o >= start)
+                else {
+                    return true;
+                };
+                i = open;
+            }
+            _ => return prev_byte_allows_regex(bytes, start, i),
+        }
+    }
+    true
+}
+
+#[optimize(size)]
+#[cold]
+#[inline(never)]
+fn skip_regex_bytes(bytes: &[u8], pos: usize) -> usize {
+    let mut i = pos + 1;
+    let mut in_cc = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'[' => {
+                in_cc = true;
+                i += 1;
+            }
+            b']' => {
+                in_cc = false;
+                i += 1;
+            }
+            b'/' if !in_cc => return i + 1,
+            b'\n' | b'\r' => return pos + 1,
+            _ => i += 1,
+        }
+    }
+    pos + 1
+}
+
+#[optimize(size)]
+#[inline(never)]
+fn skip_slash_bytes(bytes: &[u8], open_brace: usize, pos: usize) -> usize {
+    match bytes.get(pos + 1) {
+        Some(&b'/') => {
+            let mut i = pos + 2;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            i
+        }
+        Some(&b'*') => {
+            let mut i = pos + 2;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    return i + 2;
+                }
+                i += 1;
+            }
+            bytes.len()
+        }
+        _ if slash_starts_regex(bytes, open_brace, pos) => skip_regex_bytes(bytes, pos),
+        _ => pos + 1,
+    }
+}
+
+#[optimize(size)]
+#[cold]
+#[inline(never)]
+fn prescan_template(
+    bytes: &[u8],
+    mut pos: usize,
+    depth: &mut u32,
+    tpl_mask: &mut u64,
+    in_tpl: &mut bool,
+) -> Option<usize> {
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' => pos = (pos + 2).min(bytes.len()),
+            b'`' => {
+                *in_tpl = false;
+                return Some(pos + 1);
+            }
+            b'$' if bytes.get(pos + 1) == Some(&b'{') => {
+                if *depth >= 64 {
+                    return None;
+                }
+                *tpl_mask |= 1u64 << *depth;
+                *depth += 1;
+                *in_tpl = false;
+                return Some(pos + 2);
+            }
+            _ => pos += 1,
+        }
+    }
+    Some(bytes.len())
+}
+
+fn prescan_should_preparse(source: &str, open_brace: usize, min: usize, can_be_iife: bool) -> bool {
+    let bytes = source.as_bytes();
+    if bytes.get(open_brace) != Some(&b'{') {
+        return false;
+    }
+    let limit = if can_be_iife {
+        bytes.len()
+    } else {
+        bytes.len().min(open_brace.saturating_add(min))
+    };
+    let (mut pos, mut depth, mut tpl_mask, mut in_tpl) = (open_brace + 1, 1u32, 0u64, false);
+    while pos < limit {
+        if in_tpl {
+            let Some(next) = prescan_template(bytes, pos, &mut depth, &mut tpl_mask, &mut in_tpl)
+            else {
+                return true;
+            };
+            pos = next;
+            continue;
+        }
+        match bytes[pos] {
+            b'{' => {
+                depth += 1;
+                if depth <= 64 {
+                    tpl_mask &= !(1u64 << (depth - 1));
+                }
+                pos += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                pos += 1;
+                if depth == 0 {
+                    return pos - open_brace >= min
+                        && !(can_be_iife && is_immediately_invoked(source, pos));
+                }
+                if depth < 64 && (tpl_mask & (1u64 << depth)) != 0 {
+                    tpl_mask &= !(1u64 << depth);
+                    in_tpl = true;
+                }
+            }
+            b'\'' | b'"' => pos = skip_string_bytes(bytes, pos),
+            b'`' => {
+                in_tpl = true;
+                pos += 1;
+            }
+            b'/' => pos = skip_slash_bytes(bytes, open_brace, pos),
+            _ => pos += 1,
+        }
+    }
+    !can_be_iife
 }
 
 /// True when `bytes[start..start + count]` are all ASCII hex digits.
@@ -299,7 +534,7 @@ impl Parser<'_> {
         is_generator: bool,
         params: &FormalParams,
         name: Option<(Atom, Span)>,
-        is_arrow: bool,
+        can_be_iife: bool,
     ) -> PResult<(Range, bool, Span, bool)> {
         let min = self.preparse_min_bytes;
         let rem = self
@@ -307,17 +542,29 @@ impl Parser<'_> {
             .len()
             .saturating_sub(self.cur.span.start as usize);
         if min == 0
+            || (min > 1 && self.source.len() < MIN_PREPARSE_SOURCE)
             || self.decode_surrogates
             || is_async
             || is_generator
             || rem < min as usize
             || preceded_by_lparen(self.source, start)
+            || !self.at_punct(Punct::LBrace)
+            || self.has_dynamic
+            || self.has_with
+            || self.has_direct_eval
+            || self.has_private
+            || !prescan_should_preparse(
+                self.source,
+                self.cur.span.start as usize,
+                min as usize,
+                can_be_iife,
+            )
         {
             let (body, strict, span) = self.parse_function_body_block()?;
             return Ok((body, strict, span, false));
         }
         let cp = self.checkpoint();
-        match self.preparse_function_body(params, name, is_arrow)? {
+        match self.preparse_function_body(params, name, can_be_iife)? {
             PreparseOutcome::Skipped {
                 had_use_strict,
                 body_span,
