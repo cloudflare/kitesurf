@@ -431,8 +431,8 @@ fn plain_array_epoch_survives_alternating_chains() {
     assert_eq!(engine.eval_script(script).expect("chains"), "4:4");
     if !cfg!(feature = "gc_zeal") {
         let vm = &engine.realm().vm;
-        let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-        assert_eq!(vm.proto_cache.plain_array_epoch, Some(epoch));
+        let array_proto = vm.intrinsics.array_proto.expect("array proto");
+        assert!(vm.heap.shapes.is_plain_array_proto(array_proto));
     }
 }
 

@@ -130,6 +130,14 @@ pub(super) fn sync_buffer_views(vm: &mut Vm, buf: ObjectId) {
     let buffer_len = buffer_len as u32;
     let targets = buffer_view_targets(vm, buf);
     for (id, payload, declared, tracking, view) in targets {
+        if view.kind == VIEW_KIND {
+            let mut header = vm.heap.header(id);
+            if header.payload >> 32 != 0 {
+                header.payload &= 0xFFFF_FFFF;
+                vm.heap.set_header(id, &header);
+            }
+            continue;
+        }
         let Some(kind) = Kind::from_code(view.kind) else {
             continue;
         };
@@ -532,7 +540,7 @@ fn collect_view_target(
     let Some((payload, view)) = view_slot(vm, id) else {
         return;
     };
-    if view.buffer != Some(buf) || view.kind == VIEW_KIND {
+    if view.buffer != Some(buf) {
         return;
     }
     if vm.heap.external.view(payload).is_some() {

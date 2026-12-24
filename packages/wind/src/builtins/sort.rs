@@ -9,6 +9,8 @@ use core::cmp::Ordering;
 use crate::error::{ErrorKind, JsError};
 use crate::value::Value;
 
+pub(crate) mod machine;
+
 const K_MIN_GALLOP_WINS: usize = 7;
 const K_MAX_BINARY_INSERTION_SORT_LENGTH: usize = 16;
 const MAX_RUN_STACK: usize = 64;

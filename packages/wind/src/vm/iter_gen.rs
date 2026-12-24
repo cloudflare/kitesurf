@@ -50,7 +50,7 @@ fn reserve_spread(out: &mut Vec<Value>, added: usize) -> Result<(), JsError> {
 
 /// Dense elements are copied in bulk, so charge one step per 1024 of them and keep small
 /// spreads free.
-fn charge_dense_spread(vm: &mut Vm, len: usize) -> Result<(), JsError> {
+pub(crate) fn charge_dense_spread(vm: &mut Vm, len: usize) -> Result<(), JsError> {
     let chunks = len as u64 / DENSE_SPREAD_CHUNK;
     if chunks > 0 {
         vm.charge_work(chunks * crate::vm::NATIVE_WORK_PER_STEP)?;
@@ -127,6 +127,8 @@ fn flatten_iterator(
     }
 }
 
+static EMPTY_ELEMENTS: ElementsKind = ElementsKind::Empty;
+
 /// The elements of a plain array that has them all. A missing one may be inherited, and an
 /// array without a shape can have some of them as properties.
 fn complete_elements(vm: &mut Vm, id: ObjectId) -> Option<&ElementsKind> {
@@ -134,7 +136,10 @@ fn complete_elements(vm: &mut Vm, id: ObjectId) -> Option<&ElementsKind> {
     if header.shape == ShapeId::DICT || !builtin::is_plain_array(vm, id) {
         return None;
     }
-    let kind = vm.heap.elements.get(header.elements?)?;
+    let Some(elements) = header.elements else {
+        return Some(&EMPTY_ELEMENTS);
+    };
+    let kind = vm.heap.elements.get(elements)?;
     match kind {
         ElementsKind::Sparse(_) => None,
         ElementsKind::PackedValues(data) if data.iter().any(|item| item.is_empty()) => None,
@@ -308,7 +313,9 @@ pub(crate) fn new_array(vm: &mut Vm, kind: ElementsKind) -> Value {
     let mut header = ObjHeader::new(ObjectKind::Array);
     header.shape = ShapeId::DENSE_ARRAY;
     header.proto = vm.intrinsics.array_proto;
-    header.elements = Some(vm.heap.alloc_elements(kind));
+    if !matches!(kind, ElementsKind::Empty) {
+        header.elements = Some(vm.heap.alloc_elements(kind));
+    }
     let object = vm.rooted_alloc_object(SlabClass::Class0, header);
     Value::from_object(object)
 }
@@ -515,7 +522,7 @@ fn run_prologue_frame_inner(
         frame.flags |= FRAME_HAS_COLD;
         frame.cold_idx = cold_idx;
     }
-    while let RunStep::TierUpYield = vm.run_u32(host) {}
+    while let RunStep::TierUpYield = vm.run_bytecode(host) {}
     let outcome = if let Some(error) = vm.pending_error.take() {
         vm.pending_throw = None;
         Err(error)

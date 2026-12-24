@@ -9,12 +9,14 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use smallvec::{SmallVec, smallvec};
+
 use crate::names;
 use crate::value::StringId;
 
 use super::ascii::SHORT;
 use super::view::STATIC_TEXT;
-use super::{Pending, STATIC_LAST_ID, StringArena, StringKind};
+use super::{BUFFER_PARENT, Pending, Piece, STATIC_LAST_ID, StringArena, StringKind};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Text<'a> {
@@ -132,6 +134,20 @@ fn alloc_shared_slot(shared: &mut Vec<Option<Arc<str>>>, text: Arc<str>) -> u32 
     slot
 }
 
+pub(super) fn alloc_buffer_slot(
+    buffers: &mut Vec<Option<Vec<u8>>>,
+    free: &mut Vec<u32>,
+    buf: Vec<u8>,
+) -> u32 {
+    if let Some(slot) = free.pop() {
+        buffers[slot as usize] = Some(buf);
+        return slot;
+    }
+    let slot = buffers.len() as u32;
+    buffers.push(Some(buf));
+    slot
+}
+
 /// Releases a promoted shared slot and reports it if compiled code still holds a reference.
 /// Trailing empty slots are popped so `shared.is_empty()` restores the inlined fast sweep.
 #[cold]
@@ -149,6 +165,23 @@ pub(super) fn free_shared(
     }
     while shared.last().is_some_and(Option::is_none) {
         shared.pop();
+    }
+}
+
+/// Releases an owned tail-append buffer slot onto the free list in constant time.
+/// Clearing both lists when no live buffers remain restores the fast sweep path.
+#[cold]
+#[inline(never)]
+pub(super) fn free_buffer(buffers: &mut Vec<Option<Vec<u8>>>, free: &mut Vec<u32>, slot: u32) {
+    if let Some(entry) = buffers.get_mut(slot as usize)
+        && entry.is_some()
+    {
+        *entry = None;
+        free.push(slot);
+        if free.len() == buffers.len() {
+            buffers.clear();
+            free.clear();
+        }
     }
 }
 
@@ -184,6 +217,32 @@ impl StringArena {
         );
     }
 
+    #[inline]
+    pub(crate) fn buffer_bytes(&self, slot: u32) -> Option<&[u8]> {
+        self.buffers.get(slot as usize)?.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn buffer_byte(&self, slot: u32, index: usize) -> Option<u8> {
+        self.buffer_bytes(slot)?.get(index).copied()
+    }
+
+    fn buffer_unit(&self, slot: u32, index: u32) -> Option<u16> {
+        self.buffer_byte(slot, index as usize).map(u16::from)
+    }
+
+    pub(super) fn buffer_slice(&self, slot: u32, begin: usize, end: usize) -> Option<StringKind> {
+        self.buffer_bytes(slot)?
+            .get(begin..end)
+            .map(|s| super::build::latin1_kind(s.to_vec()))
+    }
+
+    pub(super) fn append_buffer(&self, out: &mut Vec<u16>, slot: u32, start: u32, len: u32) {
+        if let Some(bytes) = self.buffer_bytes(slot) {
+            out.extend(super::clip(bytes, start, len).iter().map(|&b| u16::from(b)));
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn is_shared(&self, id: StringId) -> bool {
         matches!(
@@ -202,6 +261,9 @@ impl StringArena {
                 *self.shared_text(*start)?.as_bytes().get(index)?
             }
             StringKind::Latin1(bytes) => *bytes.get(index)?,
+            StringKind::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
+                *self.buffer_bytes(*start)?.get(index)?
+            }
             _ => return None,
         };
         (byte < 128).then_some(StringId(u32::from(byte) + 1))
@@ -211,16 +273,19 @@ impl StringArena {
     #[inline(never)]
     pub(super) fn sweep_shared(&mut self, full: bool, outlived: &mut dyn FnMut(Arc<str>)) -> usize {
         let Self {
-            dynamic, shared, ..
+            dynamic,
+            shared,
+            buffers,
+            buffer_free,
+            ..
         } = self;
         dynamic.sweep(full, |data| {
-            if let StringKind::Slice {
-                parent: StringId::EMPTY,
-                start,
-                ..
-            } = data.kind
-            {
-                free_shared(shared, start, outlived);
+            if let StringKind::Slice { parent, start, .. } = data.kind {
+                match parent {
+                    StringId::EMPTY => free_shared(shared, start, outlived),
+                    BUFFER_PARENT => free_buffer(buffers, buffer_free, start),
+                    _ => {}
+                }
             }
         })
     }
@@ -237,6 +302,9 @@ impl StringArena {
                 Some(Text::Latin1(self.shared_text(*start)?.as_bytes()))
             }
             StringKind::Latin1(bytes) => Some(Text::Latin1(bytes)),
+            StringKind::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
+                Some(Text::Latin1(self.buffer_bytes(*start)?))
+            }
             StringKind::Utf16(units) => Some(Text::Utf16(units)),
             StringKind::Slice { parent, start, len } => {
                 Some(self.text(*parent)?.part(*start, *len))
@@ -279,14 +347,25 @@ impl StringArena {
         self.find_unit(id, index, u32::MAX).unwrap_or(None)
     }
 
-    /// Reads one unit of a string that a script indexes. Text built by appending is a chain with
-    /// a link for each piece, and a loop over it would otherwise follow that chain every time.
+    /// Flattens ropes of depth 2+ immediately and depth-1 ropes when a second index is read.
+    /// Keeps one-off or repeated end reads cheap while avoiding repeated walks in loops.
     pub(crate) fn code_unit_for_index(&mut self, id: StringId, index: u32) -> Option<u16> {
-        const DEEP: u32 = 24;
-        self.find_unit(id, index, DEEP).unwrap_or_else(|| {
+        const DEEP: u32 = 2;
+        if self.last_indexed_rope.0 == id && self.last_indexed_rope.1 != index {
+            self.last_indexed_rope = (StringId::EMPTY, 0);
             self.flatten(id);
-            self.code_unit_at(id, index)
-        })
+            return self.code_unit_at(id, index);
+        }
+        match self.find_unit(id, index, DEEP) {
+            Some(unit) => {
+                self.last_indexed_rope = (id, index);
+                unit
+            }
+            None => {
+                self.flatten(id);
+                self.code_unit_at(id, index)
+            }
+        }
     }
 
     /// Returns `None` when the unit is more than `steps` links away. It follows only the selected
@@ -314,6 +393,9 @@ impl StringArena {
                 StringKind::Utf16(units) => return Some(units.get(index as usize).copied()),
                 StringKind::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
                     return Some(self.shared_unit(*start, index));
+                }
+                StringKind::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
+                    return Some(self.buffer_unit(*start, index));
                 }
                 StringKind::Slice { parent, start, .. } => {
                     index += *start;
@@ -493,7 +575,7 @@ impl StringArena {
     /// stays out: its bytes can happen to be valid UTF-8 for different characters.
     pub(crate) fn ascii_text(&self, id: StringId) -> Option<&str> {
         let (root, part) = match self.get(id).map(|data| &data.kind) {
-            Some(&StringKind::Slice { parent, start, len }) if parent != StringId::EMPTY => {
+            Some(&StringKind::Slice { parent, start, len }) if parent.is_gc_managed() => {
                 (parent, start as usize..start as usize + len as usize)
             }
             _ => (id, 0..self.len(id) as usize),
@@ -654,6 +736,9 @@ impl StringArena {
                     Some(Text::Latin1(arena.shared_text(*start)?.as_bytes()))
                 }
                 StringKind::Latin1(bytes) => Some(Text::Latin1(bytes)),
+                StringKind::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
+                    Some(Text::Latin1(arena.buffer_bytes(*start)?))
+                }
                 StringKind::Utf16(units) => Some(Text::Utf16(units)),
                 StringKind::Slice { parent, start, len } => {
                     Some(arena.text(*parent)?.part(*start, *len))
@@ -718,6 +803,72 @@ impl StringArena {
             (Some(a), Some(b)) => a.compare(b),
             _ => self.code_units(left).cmp(&self.code_units(right)),
         }
+    }
+}
+
+impl StringArena {
+    /// The text of a slice or rope as a string of its own. The common case holds one byte for
+    /// each character and is written once, without a detour through UTF-16.
+    pub(super) fn flat_kind(&self, id: StringId) -> StringKind {
+        match self.latin1_bytes(id) {
+            Some(bytes) => super::build::latin1_kind(bytes),
+            None => super::kind_from_units(&self.code_units(id)),
+        }
+    }
+
+    /// Code for `eval` is long and nearly all of it is ASCII, which is UTF-8 already.
+    /// Returns `None` for text that is stored as UTF-16.
+    #[optimize(size)]
+    pub(crate) fn latin1_to_utf8(&self, id: StringId) -> Option<String> {
+        let bytes = self.latin1_bytes(id)?;
+        let others = bytes.iter().filter(|byte| !byte.is_ascii()).count();
+        if others == 0 {
+            return String::from_utf8(bytes).ok();
+        }
+        let mut out = String::with_capacity(bytes.len() + others);
+        for part in bytes.chunks(64) {
+            match core::str::from_utf8(part) {
+                Ok(text) if part.is_ascii() => out.push_str(text),
+                _ => out.extend(part.iter().copied().map(char::from)),
+            }
+        }
+        Some(out)
+    }
+
+    /// Returns `None` for text that is stored as UTF-16.
+    /// Equal halves are copied once: doubling a string can stack thousands of them.
+    pub(super) fn push_latin1_into(&self, id: StringId, out: &mut Vec<u8>) -> bool {
+        let mut stack: SmallVec<[Piece; 16]> = smallvec![Piece::Text(id)];
+        while let Some(piece) = stack.pop() {
+            let current = match piece {
+                Piece::Text(current) => current,
+                Piece::Repeat(start) => {
+                    out.extend_from_within(start..);
+                    continue;
+                }
+            };
+            match (self.text(current), self.pending_of(current)) {
+                (Some(Text::Latin1(bytes)), _) => out.extend_from_slice(bytes),
+                (None, Pending::Rope(left, right)) => {
+                    stack.push(if left == right {
+                        Piece::Repeat(out.len())
+                    } else {
+                        Piece::Text(right)
+                    });
+                    stack.push(Piece::Text(left));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    pub(super) fn latin1_bytes(&self, id: StringId) -> Option<Vec<u8>> {
+        if self.is_utf16(id) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.len(id) as usize);
+        self.push_latin1_into(id, &mut out).then_some(out)
     }
 }
 
@@ -828,13 +979,13 @@ mod tests {
     #[test]
     fn shallow_rope_unit_at_does_not_flatten_and_deep_rope_flattens() {
         let mut arena = StringArena::new();
-        let shallow = rope_of_pieces(&mut arena, 13);
+        let shallow = rope_of_pieces(&mut arena, 2);
         assert_eq!(arena.unit_at(shallow, 0), Some(u16::from(b'a')));
-        assert_eq!(arena.unit_at(shallow, 10), Some(u16::from(b'f')));
-        assert_eq!(arena.unit_at(shallow, 25), Some(u16::from(b'm')));
-        assert_eq!(arena.unit_at(shallow, 26), None);
         assert!(matches!(arena.pending_of(shallow), Pending::Rope(..)));
-        let deep = rope_of_pieces(&mut arena, 30);
+        assert_eq!(arena.unit_at(shallow, 3), Some(u16::from(b'b')));
+        assert!(!matches!(arena.pending_of(shallow), Pending::Rope(..)));
+        assert_eq!(arena.unit_at(shallow, 4), None);
+        let deep = rope_of_pieces(&mut arena, 3);
         assert_eq!(arena.unit_at(deep, 0), Some(u16::from(b'a')));
         assert!(!matches!(arena.pending_of(deep), Pending::Rope(..)));
     }

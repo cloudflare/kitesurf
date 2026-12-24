@@ -85,6 +85,23 @@ impl ViewCache {
 const CACHED_LENGTH: usize = 128;
 
 impl StringArena {
+    /// Builds a zero-allocation placeholder string arena for the static VM swap slot.
+    /// Avoids allocating sentinel slots inside `dynamic` while the slot sits idle.
+    #[cold]
+    pub(crate) fn empty_placeholder() -> Self {
+        Self {
+            dynamic: crate::heap::Arena::empty_placeholder(),
+            shared: Vec::new(),
+            view: ViewCache::default(),
+            literals: rustc_hash::FxHashMap::default(),
+            short_cache: super::short_cache::ShortCacheSlot::default(),
+            call_limit: 0,
+            buffers: Vec::new(),
+            buffer_free: Vec::new(),
+            last_indexed_rope: (StringId::EMPTY, 0),
+        }
+    }
+
     fn stored(&mut self, id: StringId) -> Stored<'_> {
         let (root, offset, len) = self.resolve_flat(id);
         let range = offset as usize..offset as usize + len as usize;
@@ -102,6 +119,10 @@ impl StringArena {
                 .and_then(|text| text.get(range))
                 .map(Stored::Ascii),
             StringKind::Latin1(bytes) => bytes.get(range).map(Stored::Latin1),
+            StringKind::Slice { parent, start, .. } if *parent == super::BUFFER_PARENT => self
+                .buffer_bytes(*start)
+                .and_then(|bytes| bytes.get(range))
+                .map(Stored::Latin1),
             StringKind::Utf16(units) => units.get(range).map(Stored::Utf16),
             StringKind::Slice { .. } | StringKind::Rope { .. } => None,
         };
@@ -157,19 +178,44 @@ impl StringArena {
 
     /// Lends `id` to a matcher, as UTF-16 if `wide` is set. Only Latin-1 text outside ASCII has
     /// to be converted without that, because UTF-8 and UTF-16 both store it differently.
+    #[inline(always)]
     pub(crate) fn with_view<T>(
         &mut self,
         id: StringId,
         wide: bool,
         read: impl FnOnce(TextView<'_>) -> T,
     ) -> T {
-        if let Some(data) = self.get(id) {
+        let fast = if !id.is_gc_managed() && !wide {
+            let end = id.0 as usize;
+            Some(TextView::Ascii(
+                STATIC_TEXT.get(end.saturating_sub(1)..end).unwrap_or(""),
+            ))
+        } else if let Some(data) = self.get(id) {
             match &data.kind {
-                StringKind::Ascii(text) if !wide => return read(TextView::Ascii(text.as_str())),
-                StringKind::Utf16(units) => return read(TextView::Wide(units)),
-                _ => {}
+                StringKind::Ascii(text) if !wide => Some(TextView::Ascii(text.as_str())),
+                StringKind::Utf16(units) => Some(TextView::Wide(units)),
+                _ => None,
             }
+        } else {
+            None
+        };
+        if let Some(view) = fast {
+            return read(view);
         }
+        let mut read = Some(read);
+        self.with_view_slow(id, wide, &mut |view| {
+            read.take().expect("with_view_slow calls once")(view)
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn with_view_slow<T>(
+        &mut self,
+        id: StringId,
+        wide: bool,
+        read: &mut dyn FnMut(TextView<'_>) -> T,
+    ) -> T {
         let widened = self.view.id == id;
         let bytes = match self.stored(id) {
             Stored::Ascii(text) if !wide => return read(TextView::Ascii(text)),

@@ -24,13 +24,10 @@ pub(super) fn cell_base(id: ObjectId) -> u32 {
 /// What the loop keeps of the running function. V8 has few registers, so anything that one read
 /// can find through `vm` or `body` is not here, and rare instructions ask the frame.
 #[derive(Clone, Copy)]
-pub(super) struct Pin {
-    body: *const ChunkBody,
+pub(crate) struct Pin {
     /// The first register of the function. All of them move when a call makes room for more, so
     /// this is taken again after anything that may have called a function.
-    pub(super) regs: *mut Value,
-    upvals: *const crate::value::UpvalId,
-    upvals_len: u32,
+    pub(crate) regs: *mut Value,
 }
 /// A function and the instruction to continue with. What moves the loop returns one: a variable
 /// whose address leaves the loop is in memory, and then each instruction waits for the last one.
@@ -50,11 +47,9 @@ impl Resume {
     /// inside `vm.frames` do not have to copy the 40-byte `CallFrame` first.
     #[inline(always)]
     pub(super) fn at_regs(regs: *mut Value, frame: &CallFrame) -> Self {
+        super::slot::set_active_frame(frame.body, frame.upvals, frame.upvals_len);
         let pin = Pin {
-            body: core::ptr::with_exposed_provenance(frame.body),
             regs: regs.wrapping_add(frame.reg_base as usize),
-            upvals: core::ptr::with_exposed_provenance(frame.upvals),
-            upvals_len: frame.upvals_len,
         };
         let pc = pin.address(frame.pc);
         Self { pin, pc }
@@ -63,11 +58,9 @@ impl Resume {
     /// Only for newly pushed frames whose `pc` is zero.
     #[inline(always)]
     pub(super) fn at_code(vm: &mut Vm, frame: &CallFrame, code: usize) -> Self {
+        super::slot::set_active_frame(frame.body, frame.upvals, frame.upvals_len);
         let pin = Pin {
-            body: core::ptr::with_exposed_provenance(frame.body),
             regs: vm.regs.as_mut_ptr().wrapping_add(frame.reg_base as usize),
-            upvals: core::ptr::with_exposed_provenance(frame.upvals),
-            upvals_len: frame.upvals_len,
         };
         let pc = core::ptr::with_exposed_provenance(code);
         Self { pin, pc }
@@ -120,9 +113,10 @@ impl Pin {
     }
     #[inline(always)]
     fn body<'a>(self) -> &'a ChunkBody {
+        let ptr: *const ChunkBody = core::ptr::with_exposed_provenance(super::slot::active_body());
         // SAFETY: the address comes from an active frame. evict_chunk spares those, and
         // lazy_op renews the frame of the stub it replaces, which is the only one of it.
-        unsafe { &*self.body }
+        unsafe { &*ptr }
     }
     #[inline(always)]
     pub(super) fn const_at(self, index: usize) -> Value {
@@ -289,7 +283,7 @@ fn typed_get_fast(vm: &Vm, payload_word: u64, length: u32, index: u32) -> Option
         return (!value.is_empty()).then_some(value);
     }
     if index >= length {
-        return Some(Value::UNDEFINED);
+        return ((fast & 0xF) as u8 <= realm::TYPED_FLOAT64).then_some(Value::UNDEFINED);
     }
     let bytes = vm.heap.array_buffers.get_raw(fast >> 4)?.owned()?;
     Some(match (fast & 0xF) as u8 {
@@ -338,7 +332,7 @@ fn typed_set_fast(
         return None;
     }
     if index >= length {
-        return Some(true);
+        return (kind <= realm::TYPED_FLOAT64).then_some(true);
     }
     let mut data = vm.heap.array_buffers.get_raw_mut_same_bytes(fast >> 4)?;
     let bytes = data.owned_mut()?.as_mut_slice();
@@ -745,13 +739,15 @@ pub(super) fn ext_strict_not_eq(vm: &Vm, left: Value, right: Value) -> Option<bo
     Some(!equal)
 }
 #[inline(always)]
-pub(super) fn fast_read_upval(pin: Pin, vm: &Vm, index: usize) -> Option<Value> {
-    if index >= pin.upvals_len as usize {
+pub(super) fn fast_read_upval(_pin: Pin, vm: &Vm, index: usize) -> Option<Value> {
+    if index >= super::slot::active_upvals_len() as usize {
         return None;
     }
-    // SAFETY: `pin.upvals` points into the active frame's closure upvalue
+    let upvals: *const crate::value::UpvalId =
+        core::ptr::with_exposed_provenance(super::slot::active_upvals());
+    // SAFETY: `active_upvals` points into the active frame's closure upvalue
     // vector, refreshed on every frame switch, and the index check bounds it.
-    let raw = unsafe { (*pin.upvals.add(index)).raw() };
+    let raw = unsafe { (*upvals.add(index)).raw() };
     let cell = vm.heap.upvalues.get_raw(raw)?;
     if !cell.open {
         return Some(cell.value);
@@ -771,13 +767,15 @@ pub(super) fn read_upval_slow(vm: &mut Vm, index: usize, pc: u32) -> Op {
     }
 }
 #[inline(always)]
-pub(super) fn fast_write_upval(pin: Pin, vm: &mut Vm, index: usize, value: Value) -> bool {
-    if index >= pin.upvals_len as usize {
+pub(super) fn fast_write_upval(_pin: Pin, vm: &mut Vm, index: usize, value: Value) -> bool {
+    if index >= super::slot::active_upvals_len() as usize {
         return false;
     }
-    // SAFETY: `pin.upvals` points into the active frame's closure upvalue
+    let upvals: *const crate::value::UpvalId =
+        core::ptr::with_exposed_provenance(super::slot::active_upvals());
+    // SAFETY: `active_upvals` points into the active frame's closure upvalue
     // vector, refreshed on every frame switch, and the index check bounds it.
-    let raw = unsafe { (*pin.upvals.add(index)).raw() };
+    let raw = unsafe { (*upvals.add(index)).raw() };
     let Some(mut cell) = vm.heap.upvalues.get_raw_mut_storing(raw, value) else {
         return false;
     };
@@ -960,7 +958,7 @@ pub(super) fn backward_slow(
     back_edges: &mut BackEdges,
 ) -> BackwardOutcome {
     let live = vm.heap.live_bytes();
-    let gc_threshold = vm.heap.gc_threshold();
+    let gc_threshold = vm.heap.effective_gc_threshold(live);
     let count = back_edges.advance(left, live, gc_threshold);
     if vm.fuel != u64::MAX {
         vm.fuel = vm.fuel.saturating_sub(1);

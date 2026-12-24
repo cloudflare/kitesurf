@@ -6,9 +6,12 @@
 //! does not ask, because it alternates between the two.
 
 use super::GcStats;
+use crate::builtins::typed_array::view::alloc_external_buffer;
 use crate::heap::{Heap, ObjHeader, ObjectKind, SlabClass};
-use crate::host::NoopHostHooks;
+use crate::host::{HostHandle, NoopHostHooks};
 use crate::value::{ObjectId, Value};
+use crate::vm::Vm;
+use crate::{DefaultHost, Engine};
 
 fn collect(heap: &mut Heap) -> GcStats {
     super::collect(heap, &[], &mut NoopHostHooks)
@@ -16,6 +19,11 @@ fn collect(heap: &mut Heap) -> GcStats {
 
 fn collect_young(heap: &mut Heap) -> GcStats {
     super::collect_young(heap, &[], &mut NoopHostHooks)
+}
+
+fn run(vm: &mut Vm, source: &str) -> Value {
+    vm.eval_source(source, &mut DefaultHost)
+        .unwrap_or_else(|error| panic!("{source}: {error}"))
 }
 
 fn object(heap: &mut Heap) -> ObjectId {
@@ -139,4 +147,92 @@ fn a_page_that_has_loaded_goes_back_to_young_collections() {
     // was taken for old.
     collect_young(&mut heap);
     assert_eq!(heap.object_count(), 120_000);
+}
+
+#[test]
+fn short_lived_array_and_shared_buffers_collect_in_time() {
+    for ctor in ["ArrayBuffer", "SharedArrayBuffer"] {
+        let mut engine = Engine::new().expect("engine");
+        let vm = &mut engine.realm_mut().vm;
+        let source = format!(
+            "let sum = 0; for (let i = 0; i < 32; i++) sum += \
+             new {ctor}(1024 * 1024).byteLength; sum"
+        );
+        assert_eq!(run(vm, &source), Value::from_i32(32 * 1024 * 1024));
+        assert!(vm.heap.gc_count() > 0);
+        assert!(vm.heap.buffer_bytes() <= 8 * 1024 * 1024);
+        assert!(vm.heap.miscounted().is_empty());
+    }
+}
+
+#[test]
+fn buffers_do_not_inflate_object_room_for_owned_or_external() {
+    let mut engine = Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    run(
+        vm,
+        "var keep = []; for (let i = 0; i < 40000; i++) keep.push({ a: i, b: i + 1 }); 0",
+    );
+    vm.collect_garbage(&mut DefaultHost);
+    let base_room = vm.heap.full_gc_threshold() - vm.heap.live_bytes();
+    run(vm, "var ab = new ArrayBuffer(32 * 1024 * 1024); 0");
+    vm.collect_garbage(&mut DefaultHost);
+    assert_eq!(vm.heap.buffer_bytes(), 32 * 1024 * 1024);
+    assert!(vm.heap.full_gc_threshold() - vm.heap.live_bytes() < base_room + 64 * 1024);
+    run(vm, "ab = null; 0");
+    let ext = alloc_external_buffer(
+        vm,
+        HostHandle::new(1),
+        32 << 20,
+        0,
+        false,
+        false,
+        false,
+        None,
+    );
+    let atom = vm.atoms.intern("ab");
+    vm.declare_global(atom, Value::from_object(ext), true);
+    vm.collect_garbage(&mut DefaultHost);
+    assert_eq!(vm.heap.buffer_bytes(), 32 << 20);
+    assert!(vm.heap.full_gc_threshold() - vm.heap.live_bytes() < base_room + 64 * 1024);
+    for i in 2..=17 {
+        alloc_external_buffer(
+            vm,
+            HostHandle::new(i),
+            1 << 20,
+            0,
+            false,
+            false,
+            false,
+            None,
+        );
+        if vm.heap.gc_due() {
+            vm.collect_due(&mut DefaultHost);
+        }
+    }
+    assert!(vm.heap.buffer_bytes() <= (32 + 8) << 20);
+    assert!(vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn promoted_dead_buffers_trigger_full_collection_below_object_full_at() {
+    let mut engine = Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    run(
+        vm,
+        "var keep = []; for (let i = 0; i < 100000; i++) keep.push({ a: i, b: i + 1 });
+         var prev = null; 0",
+    );
+    vm.collect_garbage(&mut DefaultHost);
+    let value = run(
+        vm,
+        "for (let i = 0; i < 12; i++) {
+             let b = new ArrayBuffer(2 * 1024 * 1024);
+             for (let j = 0; j < 25000; j++) ({ x: j });
+             prev = b;
+         } prev.byteLength",
+    );
+    assert_eq!(value, Value::from_i32(2 * 1024 * 1024));
+    assert!(vm.heap.buffer_bytes() <= 12 * 1024 * 1024);
+    assert!(vm.heap.miscounted().is_empty());
 }

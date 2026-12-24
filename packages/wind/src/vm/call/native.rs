@@ -12,9 +12,11 @@ use crate::builtins::collections::{keyed, weak};
 use crate::builtins::object::{get_global, own_entry};
 use crate::builtins::{date_math, math_ops};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_EXOTIC, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind};
+use crate::heap::{
+    FLAG_EXOTIC, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS,
+    ObjectKind,
+};
 use crate::host::HostHooks;
-use crate::string::StringKind;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 
 use super::super::fast_ops::{pop_array_element, push_array_element};
@@ -114,6 +116,8 @@ impl Shortcut {
     const OBJ_TO_STRING: Self = Self(64);
     const REGEXP_EXEC: Self = Self(65);
     const REGEXP_TEST: Self = Self(66);
+    const OBJECT_KEYS: Self = Self(77);
+    const STRING_SPLIT: Self = Self(78);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -131,6 +135,7 @@ enum Owner {
     Prototype(&'static str),
 }
 
+#[rustfmt::skip]
 const MARKS: [(Owner, &[(&str, Shortcut)]); 19] = [
     (
         Owner::Global,
@@ -173,6 +178,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 19] = [
             ("replace", Shortcut::REPLACE),
             ("codePointAt", Shortcut::CODE_POINT_AT),
             ("slice", Shortcut::STRING_SLICE),
+            ("split", Shortcut::STRING_SPLIT),
         ],
     ),
     (
@@ -186,7 +192,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 19] = [
             ("toString", Shortcut::OBJ_TO_STRING),
         ],
     ),
-    (Owner::Object("Object"), &[("hasOwn", Shortcut::HAS_OWN)]),
+    (Owner::Object("Object"), &[("hasOwn", Shortcut::HAS_OWN), ("keys", Shortcut::OBJECT_KEYS)]),
     (Owner::Object("Array"), &[("isArray", Shortcut::IS_ARRAY)]),
     (
         Owner::Prototype("Array"),
@@ -375,64 +381,38 @@ impl Native {
     }
 }
 
-/// The receiver and the first two arguments. Those that the call does not pass are `undefined`,
-/// as in `arg`, and `count` tells the difference where there is one.
-#[derive(Clone, Copy)]
-struct Operands {
-    this: Value,
-    first: Value,
-    second: Value,
-    count: usize,
-}
-
-impl Operands {
-    #[inline(always)]
-    fn read(vm: &Vm, site: CallSite) -> Self {
-        let count = usize::from(site.argc);
-        let base = site.window() + 1;
-        let rest = vm.regs.get(base..).unwrap_or_default();
-        let this = rest.first().copied().unwrap_or_default();
-        let first = if count >= 1 {
-            rest.get(1).copied().unwrap_or_default()
-        } else {
-            Value::UNDEFINED
-        };
-        let second = if count >= 2 {
-            rest.get(2).copied().unwrap_or_default()
-        } else {
-            Value::UNDEFINED
-        };
-        Self {
-            this,
-            first,
-            second,
-            count,
-        }
-    }
+#[inline(always)]
+fn read_operands(vm: &Vm, window: usize, argc: u8) -> (Value, Value, Value) {
+    let rest = vm.regs.get(window + 1..).unwrap_or_default();
+    let get = |at: usize| rest.get(at).copied().unwrap_or_default();
+    let this = get(0);
+    let first = if argc >= 1 { get(1) } else { Value::UNDEFINED };
+    let second = if argc >= 2 { get(2) } else { Value::UNDEFINED };
+    (this, first, second)
 }
 
 const FAST_ARGS: usize = 4;
 
 /// Calls a stateless built-in with three or four arguments on the stack instead of through
 /// `call_general`, without enlarging the frame of shorter calls.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn call_four(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     native: Native,
     site: CallSite,
-    operands: Operands,
+    this: Value,
+    first: Value,
+    second: Value,
     entry: NativeFn,
 ) -> CallOutcome {
     let extra = site.window() + 4;
-    let third = vm.regs.get(extra).copied().unwrap_or_default();
-    let fourth = if operands.count == 4 {
-        vm.regs.get(extra + 1).copied().unwrap_or_default()
-    } else {
-        Value::UNDEFINED
-    };
-    let few = [operands.first, operands.second, third, fourth];
-    match entry.invoke(vm, host, operands.this, &few[..operands.count]) {
+    let get = |at: usize| vm.regs.get(at).copied().unwrap_or_default();
+    let third = get(extra);
+    let fourth = get(extra + 1);
+    let few = [first, second, third, fourth];
+    match entry.invoke(vm, host, this, &few[..usize::from(site.argc)]) {
         Ok(value) => CallOutcome::Value(value),
         Err(error) => failed(vm, host, native, site, error),
     }
@@ -452,18 +432,11 @@ pub(super) fn call(
     instr_pc: u32,
     resume_pc: u32,
 ) -> Ran {
-    let site = CallSite {
-        caller_base,
-        a,
-        argc,
-        instr_pc,
-        resume_pc,
-    };
-    let window = site.window();
-    let operands = Operands::read(vm, site);
-    // Most built-ins have no shortcut, and many of those are short as well. One comparison is all
-    // that they may pay for the others, which is why the number is looked at before its cases.
+    let window = caller_base + usize::from(a);
+    // Most built-ins have no shortcut, and many of those are short as well. One comparison is
+    // all that they may pay for the others, and skipping CallSite avoids shadow-stack spills.
     if native.shortcut != Shortcut::NONE {
+        let (this, first, second) = read_operands(vm, window, argc);
         let packed = take_shortcut(
             vm,
             host,
@@ -473,9 +446,9 @@ pub(super) fn call(
             argc,
             instr_pc,
             resume_pc,
-            operands.this,
-            operands.first,
-            operands.second,
+            this,
+            first,
+            second,
         );
         if packed != Value::EMPTY.to_bits() {
             let packed = Packed::from_bits(packed);
@@ -490,15 +463,57 @@ pub(super) fn call(
             };
         }
     }
+    let index_state = u64::from(native.index) | (u64::from(native.has_state) << 32);
+    let a_argc = u32::from(a) | (u32::from(argc) << 8);
+    call_native_slow(
+        vm,
+        host,
+        native.callee,
+        index_state,
+        caller_base,
+        a_argc,
+        instr_pc,
+        resume_pc,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn call_native_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: ObjectId,
+    index_state: u64,
+    caller_base: usize,
+    a_argc: u32,
+    instr_pc: u32,
+    resume_pc: u32,
+) -> Ran {
+    let (a, argc) = (a_argc as u8, (a_argc >> 8) as u8);
+    let site = CallSite {
+        caller_base,
+        a,
+        argc,
+        instr_pc,
+        resume_pc,
+    };
+    let native = Native {
+        callee,
+        index: index_state as u32,
+        shortcut: Shortcut::NONE,
+        has_state: (index_state >> 32) != 0,
+    };
+    let window = site.window();
+    let (this, first, second) = read_operands(vm, window, argc);
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::BuiltinCall);
     store_pc(vm, resume_pc);
-    let few = [operands.first, operands.second];
+    let few = [first, second];
     if !native.has_state
         && let Some(entry) = vm.natives.get(native.index as usize).copied()
     {
-        if let Some(args) = few.get(..operands.count) {
-            return match entry.invoke(vm, host, operands.this, args) {
+        if let Some(args) = few.get(..usize::from(argc)) {
+            return match entry.invoke(vm, host, this, args) {
                 Ok(value) => {
                     vm.regs[window] = value;
                     Ran::Done
@@ -509,8 +524,8 @@ pub(super) fn call(
                 }
             };
         }
-        if operands.count <= FAST_ARGS {
-            let outcome = call_four(vm, host, native, site, operands, entry);
+        if usize::from(argc) <= FAST_ARGS {
+            let outcome = call_four(vm, host, native, site, this, first, second, entry);
             return settle(vm, window, outcome);
         }
     }
@@ -531,7 +546,7 @@ fn call_general(
         let kind = ErrorKind::InternalError;
         return fail_kind(vm, site.instr_pc, kind, ERR_NATIVE_MISSING);
     };
-    let this = Operands::read(vm, site).this;
+    let this = vm.regs.get(site.window() + 1).copied().unwrap_or_default();
     let args = read_call_args(vm, site.window() + 2, site.argc);
     match entry.call(vm, host, native.callee, this, &args) {
         Ok(value) => CallOutcome::Value(value),
@@ -550,7 +565,7 @@ fn failed(
     site: CallSite,
     error: JsError,
 ) -> CallOutcome {
-    let this = Operands::read(vm, site).this;
+    let this = vm.regs.get(site.window() + 1).copied().unwrap_or_default();
     let args = read_call_args(vm, site.window() + 2, site.argc);
     let result = match vm.natives.get(native.index as usize).copied() {
         Some(entry) => entry.call_host(vm, host, this, &args, error),
@@ -628,7 +643,7 @@ fn take_shortcut(
         if let Some(method) = Method::of(shortcut.0) {
             return rounds::start(vm, host, method, window, a, argc, instr_pc, resume_pc);
         }
-        if shortcut.0 >= Shortcut::REGEXP_EXEC.0 {
+        if shortcut.0 >= Shortcut::REGEXP_EXEC.0 && shortcut.0 <= Shortcut::REGEXP_TEST.0 {
             return date_string::regexp_packed(vm, shortcut, this, first, instr_pc, resume_pc);
         }
         return date_string::extended_shortcut(
@@ -723,15 +738,32 @@ fn answer(
         Shortcut::CHAR_CODE_AT => {
             let (id, index) = (miss!(this.as_string()), miss!(first.as_i32()));
             let missing = Value::from_f64(f64::NAN);
-            unit_at(vm, id, index).map_or(missing, |unit| Value::from_i32(i32::from(unit)))
+            date_string::unit_at(vm, id, index)
+                .map_or(missing, |unit| Value::from_i32(i32::from(unit)))
         }
         Shortcut::CHAR_AT => {
             let (id, index) = (miss!(this.as_string()), miss!(first.as_i32()));
-            Value::from_string(vm.heap.strings.slice(id, index as u32, 1))
+            let out = match date_string::unit_at(vm, id, index) {
+                Some(unit) if unit < 128 => StringId(u32::from(unit) + 1),
+                Some(unit) => vm.heap.strings.unit_text(unit),
+                None => StringId::EMPTY,
+            };
+            Value::from_string(out)
         }
         Shortcut::FROM_CHAR_CODE if count == 1 => {
-            let unit = miss!(first.as_i32());
-            Value::from_string(vm.heap.strings.unit_text(unit as u16))
+            let unit = match first.as_i32() {
+                Some(int) => int as u16,
+                None if first.is_f64() => {
+                    crate::builtins::number_ops::to_int32(first.as_f64_unchecked()) as u16
+                }
+                None => return Value::EMPTY,
+            };
+            let id = if unit < 128 {
+                StringId(u32::from(unit) + 1)
+            } else {
+                vm.heap.strings.unit_text(unit)
+            };
+            Value::from_string(id)
         }
         Shortcut::HAS_OWN_PROPERTY => {
             plain_object::has_own(vm, this, first).map_or(Value::EMPTY, bool_value)
@@ -742,7 +774,7 @@ fn answer(
         Shortcut::IS_ARRAY => is_array(vm, first),
         Shortcut::PUSH if count == 1 => {
             let array = miss!(this.as_object());
-            push_array_element(vm, array, first).map_or(Value::EMPTY, Value::from_u32)
+            push_array_element(vm, array, first)
         }
         Shortcut::POP => this
             .as_object()
@@ -765,8 +797,8 @@ fn answer(
             bool_value(keyed::map_has(vm, map, first))
         }
         Shortcut::MAP_SET => {
-            let map = miss!(payload_of(vm, this, ObjectKind::Map));
-            keyed::map_store(vm, map, first, second);
+            let (id, map) = miss!(object_payload_of(vm, this, ObjectKind::Map));
+            keyed::map_store_obj(vm, id, map, first, second);
             this
         }
         Shortcut::SET_HAS => {
@@ -774,12 +806,12 @@ fn answer(
             bool_value(keyed::set_has(vm, set, first))
         }
         Shortcut::SET_ADD => {
-            let set = miss!(payload_of(vm, this, ObjectKind::Set));
-            keyed::set_add_value(vm, set, first);
+            let (id, set) = miss!(object_payload_of(vm, this, ObjectKind::Set));
+            keyed::set_add_obj(vm, id, set, first);
             this
         }
-        Shortcut::WEAK_MAP_GET => date_string::weak_map_get(vm, this, first, false),
-        Shortcut::WEAK_MAP_HAS => date_string::weak_map_get(vm, this, first, true),
+        Shortcut::WEAK_MAP_GET => weak::weak_map_shortcut(vm, this, first, false),
+        Shortcut::WEAK_MAP_HAS => weak::weak_map_shortcut(vm, this, first, true),
         Shortcut::WEAK_MAP_SET => {
             let map = miss!(payload_of(vm, this, ObjectKind::WeakMap));
             if first.as_object().is_none() {
@@ -827,8 +859,8 @@ fn answer(
             }
         }
         Shortcut::TO_FIXED => date_string::to_fixed_short(vm, this, first),
-        Shortcut::DV_GET_F64 => date_string::dv_get_f64(vm, this, first, second, count),
-        Shortcut::DV_SET_F64 => date_string::dv_set_f64(vm, window, this, first, second, count),
+        Shortcut::DV_GET_F64 => data_view::dv_get_f64(vm, this, first, second, count),
+        Shortcut::DV_SET_F64 => data_view::dv_set_f64(vm, window, this, first, second, count),
         Shortcut::TO_LOWER_CASE => date_string::string_case(vm, this, false),
         Shortcut::TO_UPPER_CASE => date_string::string_case(vm, this, true),
         Shortcut::REPLACE => date_string::string_replace(vm, this, first, second),
@@ -871,23 +903,9 @@ fn extreme(first: Value, second: Value, smaller: bool) -> Value {
     date_string::extreme_f64(a, b, smaller)
 }
 
-/// Flat text is read in place. Everything else, such as a rope that has to be joined first,
-/// takes the way that knows all kinds of strings.
-#[inline(always)]
-fn unit_at(vm: &mut Vm, id: StringId, index: i32) -> Option<u16> {
-    let index = index as u32;
-    match vm.heap.strings.get(id).map(|data| &data.kind) {
-        Some(StringKind::Ascii(text)) => {
-            let byte = text.as_bytes().get(index as usize)?;
-            Some(u16::from(*byte))
-        }
-        Some(StringKind::Utf16(units)) => units.get(index as usize).copied(),
-        _ => vm.heap.strings.unit_at(id, index),
-    }
-}
-
+mod data_view;
 mod date_string;
-pub(crate) use date_string::{is_fast_getter, run_fast_getter};
+pub(crate) use date_string::{fast_getter_kind, run_fast_getter};
 
 /// A proxy is an array if its target is one, and only the host knows about its own objects.
 /// Both can also throw, which `Value::EMPTY` leaves to the function itself.
@@ -905,9 +923,15 @@ fn is_array(vm: &Vm, value: Value) -> Value {
 }
 
 #[inline(always)]
+fn object_payload_of(vm: &Vm, this: Value, kind: ObjectKind) -> Option<(ObjectId, u32)> {
+    let id = this.as_object()?;
+    let (found, payload) = vm.heap.kind_payload_of(id);
+    (found == kind).then_some((id, payload))
+}
+
+#[inline(always)]
 fn payload_of(vm: &Vm, this: Value, kind: ObjectKind) -> Option<u32> {
-    let (found, payload) = vm.heap.kind_payload_of(this.as_object()?);
-    (found == kind).then_some(payload)
+    object_payload_of(vm, this, kind).map(|(_, p)| p)
 }
 
 /// Handles `Reflect.get`, `Reflect.has`, and `Reflect.set` out-of-line so `answer` stays
@@ -962,7 +986,8 @@ fn reflect_set(
     let same_target = receiver.as_object() == Some(id);
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
-        let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_FROZEN | FLAG_SEALED;
+        let checked =
+            FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_FROZEN | FLAG_SEALED | FLAG_SHARED_ELEMENTS;
         if header.flags & checked != FLAG_EXTENSIBLE {
             return None;
         }
@@ -977,14 +1002,4 @@ fn reflect_set(
         || (super::trap::defines_on(vm, receiver, id)
             && super::super::property_cold::atom_index(vm, atom).is_none());
     (direct && plain_object::assign(vm, id, atom, value)).then_some(Value::TRUE)
-}
-
-/// The outer `None` is for keys and receivers that need the full check, and the inner one for
-/// an object that is not in the map.
-#[inline(always)]
-fn weak_map_value(vm: &Vm, this: Value, key: Value) -> Option<Option<Value>> {
-    let map = payload_of(vm, this, ObjectKind::WeakMap)?;
-    key.as_object()?;
-    let data = vm.heap.weak_maps.get_raw(map)?;
-    Some(data.entries.get(&key).copied())
 }

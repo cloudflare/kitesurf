@@ -19,7 +19,7 @@ use super::dispatch_cold::{
     fast_sub, fast_write_upval, mod_numbers, strict_eq_fast,
 };
 pub(super) use super::dispatch_cold::bool_value;
-use super::call::fast_return;
+use super::call::{FastReturn, fast_return};
 use super::compare_jumps::{
     PureEq, compare_slow, compare_values, equals_constant, find_clause, follow_get_prop, is_prim,
     load_prims, raise_fuel_error, second_word, strict_eq_slow, word_after,
@@ -194,8 +194,8 @@ macro_rules! ordered_arm {
 
 impl Vm {
     /// Runs bytecode from the top frame until return, exception, or tier-up.
-    #[inline(never)]
-    pub(crate) fn run_u32(&mut self, host: &mut dyn HostHooks<Vm>) -> RunStep {
+    #[inline(always)]
+    fn run_u32_body(&mut self, host: &mut dyn HostHooks<Vm>) -> RunStep {
         let mut back_edges = BackEdges::new(self.tier_up.threshold);
         let mut rounds = back_edges.left;
         loop {
@@ -206,6 +206,22 @@ impl Vm {
                 crate::builtins::promise::report_deferred_rejection(self, host, promise);
             }
         }
+    }
+
+    /// Constant-address loop instance; only `slot::run_bytecode` and `slot::run_outer` call it.
+    /// Keeping every caller on `SLOT` lets LLVM fold `self` to `i32.const` and drop checks.
+    #[inline(never)]
+    pub(super) fn run_u32(&mut self, host: &mut dyn HostHooks<Vm>) -> RunStep {
+        self.run_u32_body(host)
+    }
+
+    /// Fallback loop used only when another realm holds the static slot during a host hook.
+    /// Marked cold and size-optimized so single-realm pages never compile it in V8.
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    pub(super) fn run_u32_slow(&mut self, host: &mut dyn HostHooks<Vm>) -> RunStep {
+        self.run_u32_body(host)
     }
 
     /// Runs the loop, following plain calls and returns. `None` means restart in the top frame.
@@ -453,18 +469,19 @@ impl Vm {
                     let c = decode_c(word);
                     let obj = pin.reg(usize::from(decode_b(word)));
                     let cache = pin.ic_at(c);
-                    if is_own(cache.aux) {
+                    let slot_aux = cache.slot_aux;
+                    if is_own(slot_aux as u32) {
                         let view = pin.raw(self);
-                        if let Some(id) = obj.as_object()
-                            && let Some(value) = view_own(self, view, cache, id)
-                        {
+                        let value = view_own(self, view.cells, cache.shape, slot_aux, obj);
+                        if !value.is_empty() {
                             pin.set_reg(usize::from(a), value);
                             pc = follow_get_prop(self, pin, view, pc);
                             continue;
                         }
                     } else {
                         let view = pin.raw(self);
-                        if let Some(value) = fast_get_other(self, view, cache, obj) {
+                        let value = fast_get_other(self, view, cache, slot_aux, obj);
+                        if !value.is_empty() {
                             pin.set_reg(usize::from(a), value);
                             continue;
                         }
@@ -703,8 +720,8 @@ impl Vm {
                     let cache = pin.ic_at(c);
                     let view = pin.raw(self);
                     let next = pin.index(pc);
-                    let callee = fast_get_other(self, view, cache, receiver);
-                    let Some(callee) = callee else {
+                    let callee = fast_get_other(self, view, cache, cache.slot_aux, receiver);
+                    if callee.is_empty() {
                         apply_ran!(
                             self,
                             pin,
@@ -719,7 +736,7 @@ impl Vm {
                             )
                         );
                         continue;
-                    };
+                    }
                     if let Some(callee_id) = callee.as_object()
                         && let Some(callee) =
                             super::call::push_closure_fast::<true>(self, callee_id, a, argc, next)
@@ -759,9 +776,12 @@ impl Vm {
                     let callee = pin.reg(usize::from(a));
                     let next = pin.index(pc);
                     if let Some(callee_id) = callee.as_object()
-                        && super::call::push_construct_fast(self, callee_id, a, argc, next)
+                        && let Some(callee) =
+                            super::call::push_construct_fast(self, callee_id, a, argc, next)
                     {
-                        return None;
+                        pin = callee.pin;
+                        pc = callee.pc;
+                        continue;
                     }
                     apply_ran!(
                         self,
@@ -776,13 +796,25 @@ impl Vm {
                     } else {
                         pin.reg(usize::from(a))
                     };
-                    if let Some(caller) = fast_return(self, value) {
-                        pin = caller.pin;
-                        pc = caller.pc;
-                        continue;
+                    match fast_return(self, value) {
+                        FastReturn::Resumed(caller) => {
+                            pin = caller.pin;
+                            pc = caller.pc;
+                            continue;
+                        }
+                        FastReturn::Rewound => {
+                            pc = pin.address(0);
+                            continue;
+                        }
+                        FastReturn::Slow => {}
                     }
-                    if super::call::finish_invoked(self) {
-                        return Some(RunStep::Return(value));
+                    match super::call::finish_invoked(self, value) {
+                        super::call::InvokeReturn::Return => return Some(RunStep::Return(value)),
+                        super::call::InvokeReturn::Rewound => {
+                            pc = pin.address(0);
+                            continue;
+                        }
+                        super::call::InvokeReturn::Slow => {}
                     }
                     match super::call::return_value(self, host, value) {
                         ReturnOutcome::Finished(value) => return Some(RunStep::Return(value)),
@@ -798,7 +830,12 @@ impl Vm {
                 number::NewObject => {
                     // An allocation can collect garbage, but only calls make room for registers. So
                     // these are still where they were, and there is no need to look.
-                    let object = super::new_object(self, decode_bx(word));
+                    let bx = decode_bx(word);
+                    let object = if bx & crate::heap::NEW_OBJECT_LEARN == 0 {
+                        super::new_object(self, bx)
+                    } else {
+                        super::call::instance::new_object_learn(self, word, pin.index(ipc))
+                    };
                     pin.set_reg(usize::from(decode_a(word)), object);
                 }
                 number::BitAndImm => bit_imm!(BitAnd, self, host, pin, word, ipc, pc),
@@ -1050,23 +1087,22 @@ impl Vm {
                         pc = ipc.wrapping_add(2);
                         continue;
                     } else if op_byte == ExtOp::Yield as u8
-                        && let Some(caller) = super::iter::yield_parked_fast(
+                        && let Some(next_pc) = super::iter::yield_parked_fast(
                             self,
                             word,
                             pin.reg(usize::from(payload as u8)),
-                            pin.index(ipc),
+                            ipc,
                         )
                     {
-                        pin = caller.pin;
-                        pc = caller.pc;
+                        pin = self.parked_gen.caller_pin();
+                        pc = next_pc.as_ptr().cast_const();
                         continue;
                     } else if op_byte == ExtOp::IterStep as u8
-                        && self.parked_gen.is_some()
-                        && let Some(gen_frame) =
-                            super::iter::resume_parked_fast(self, word, payload, pin.index(ipc))
+                        && self.parked_gen.is_parked()
+                        && let Some(next_pc) = super::iter::resume_parked_fast(self, ipc)
                     {
-                        pin = gen_frame.pin;
-                        pc = gen_frame.pc;
+                        pin = self.parked_gen.gen_pin();
+                        pc = next_pc.as_ptr().cast_const();
                         continue;
                     } else if op_byte == ExtOp::IterStep as u8
                         && pin.reg(usize::from(decode_bx(word) >> 8)).is_object()
@@ -1085,9 +1121,15 @@ impl Vm {
                     {
                         pc = ipc.wrapping_offset(step.get() as isize);
                         continue;
-                    } else if op_byte == ExtOp::InitFields as u8
-                        && let Some(next) =
-                            super::super_construct::push_field_init_resume(self, pin.index(ipc))
+                    } else if (op_byte == ExtOp::InitFields as u8
+                        || op_byte == ExtOp::SuperConstruct as u8)
+                        && let Some(next) = super::call::push_class_ext_resume(
+                            self,
+                            op_byte,
+                            word,
+                            payload,
+                            pin.index(ipc),
+                        )
                     {
                         pin = next.pin;
                         pc = next.pc;

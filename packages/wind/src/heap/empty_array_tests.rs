@@ -1,0 +1,228 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+#[cfg(not(feature = "gc_zeal"))]
+use crate::heap::{Heap, WeakMapData, WeakSetData, room};
+use crate::{DefaultHost, Engine};
+
+#[test]
+fn empty_arrays_push_bit_and_gc_write_barrier() {
+    for expr in [
+        "[]",
+        "new Array()",
+        "Array(0)",
+        "Object.keys({})",
+        "''.split('', 0)",
+        "[1].slice(1)",
+    ] {
+        let mut engine = Engine::new().expect("engine");
+        let value = engine.eval_value(expr).expect(expr);
+        let id = value.as_object().expect(expr);
+        assert_eq!(engine.realm().vm.heap.elements_of(id), None, "{expr}");
+    }
+    let mut engine = Engine::new().expect("engine");
+    let script = r#"(() => {
+        [1].push(2);
+        const log = [];
+        const a = [];
+        log.push(a.length, a.pop());
+        a.push(10);
+        log.push(a.length, a[0]);
+        const b = [];
+        b[0] = 42;
+        log.push(b.length, b[0]);
+        const f = Object.freeze([]);
+        try { f.push(1); } catch (e) { log.push(e.name); }
+        log.push(f.length);
+        Object.defineProperty(Array.prototype, "0", {
+            set(v) { log.push("set:" + v); },
+            configurable: true,
+        });
+        try {
+            const c = [];
+            c.push(7);
+            const d = [];
+            d[0] = 8;
+            log.push("lens:" + c.length + "," + d.length);
+        } finally {
+            delete Array.prototype[0];
+        }
+        return log.join("|");
+    })()"#;
+    let output = engine.eval_script(script).expect("script");
+    assert_eq!(output, "0||1|10|1|42|TypeError|0|set:7|set:8|lens:1,0");
+    engine
+        .eval_script("var oldPush = []; var oldIdx = []; 0")
+        .expect("init");
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    engine
+        .eval_script("oldPush.push({ k: 77 }); oldIdx[0] = { k: 88 }; 0")
+        .expect("write");
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("oldPush[0].k + ',' + oldIdx[0].k")
+            .expect("read"),
+        "77,88"
+    );
+    assert_eq!(engine.realm().vm.heap.miscounted(), []);
+}
+
+#[test]
+fn empty_arrays_in_and_out_of_rounds() {
+    let mut engine = Engine::new().expect("engine");
+    let script = r#"(() => {
+        let n = 0;
+        const e = [];
+        e.forEach(() => { n++; });
+        const mapped = e.map(() => { n++; return 1; });
+        const filtered = e.filter(() => { n++; return true; });
+        const found = e.find(() => { n++; return true; });
+        const every = e.every(() => { n++; return true; });
+        const some = e.some(() => { n++; return true; });
+        const reduced = e.reduce((a, b) => { n++; return a + b; }, 9);
+        return [
+            n,
+            mapped.length,
+            filtered.length,
+            found,
+            every,
+            some,
+            reduced,
+            [1, 2, 3].filter(() => false).length,
+            [1, 2, 3, 4].filter(x => x % 2 === 0).join(","),
+            [1.5, 0.5, 2.5].filter(x => x > 1).join(","),
+            ["a", "b", "c"].filter(x => x !== "b").join(","),
+        ].join("|");
+    })()"#;
+    let output = engine.eval_script(script).expect("script");
+    assert_eq!(output, "0|0|0||true|false|9|0|2,4|1.5,2.5|a,c");
+    for expr in [
+        "[].map(x => x)",
+        "[].filter(() => true)",
+        "[1, 2, 3].filter(() => false)",
+    ] {
+        let value = engine.eval_value(expr).expect(expr);
+        let id = value.as_object().expect(expr);
+        assert_eq!(engine.realm().vm.heap.elements_of(id), None, "{expr}");
+    }
+    engine
+        .eval_script("var kept = [{ v: 21 }, { v: 42 }].filter((o) => o.v > 0); 0")
+        .expect("filter objects");
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("kept[0].v + ',' + kept[1].v")
+            .expect("read"),
+        "21,42"
+    );
+    assert_eq!(engine.realm().vm.heap.miscounted(), []);
+}
+
+#[test]
+fn empty_arrays_in_spread_calls() {
+    let mut engine = Engine::new().expect("engine");
+    let script = r#"(() => {
+        function cnt(...args) { return args.length; }
+        function join(...args) { return args.join(","); }
+        class Box { constructor(...args) { this.n = args.length; } }
+        return [
+            cnt(...[]),
+            join(...[], 1, ...[], 2, ...[]),
+            new Box(...[]).n,
+            Math.max(...[], 3, ...[], 7),
+            [...[], 1, ...[]].join(","),
+        ].join("|");
+    })()"#;
+    let output = engine.eval_script(script).expect("script");
+    assert_eq!(output, "0|1,2|0|7|1");
+}
+
+#[test]
+fn empty_arrays_in_sort_collections_shared_and_sparse() {
+    let mut engine = Engine::new().expect("engine");
+    let script = r#"(() => {
+        let cmpCalls = 0;
+        const cmp = (a, b) => { cmpCalls++; return a - b; };
+        const log = [
+            [].sort().length,
+            [].sort(cmp).length,
+            [].toSorted().length,
+            [].toSorted(cmp).length,
+            cmpCalls,
+            new Set([]).size,
+            new Map([]).size,
+            new Map([[]]).size,
+            new Set([1, ...[]]).has(1),
+            new Set([1, ...[]]).size,
+            [].join(","),
+            [].join(),
+        ];
+        try {
+            [].join({ toString() { throw new Error("sep-err"); } });
+            log.push("no-throw");
+        } catch (e) {
+            log.push(e.message);
+        }
+        try {
+            [].join(Symbol("s"));
+            log.push("no-sym");
+        } catch (e) {
+            log.push(e.name);
+        }
+        log.push(
+            [].indexOf(1),
+            [].includes(1),
+            [].lastIndexOf(1),
+            Object.keys({}).length,
+            "".split("", 0).length,
+            "".split("").length,
+        );
+        const sp = new Array(200000);
+        sp[199999] = 9;
+        log.push(sp.length, sp[199999], 0 in sp);
+        return log.join("|");
+    })()"#;
+    let output = engine.eval_script(script).expect("script");
+    assert_eq!(
+        output,
+        "0|0|0|0|0|0|0|1|true|1|||sep-err|TypeError|-1|false|-1|0|0|0|200000|9|false"
+    );
+    for expr in ["[].sort()", "[].toSorted((a, b) => a - b)"] {
+        let value = engine.eval_value(expr).expect(expr);
+        let id = value.as_object().expect(expr);
+        assert_eq!(engine.realm().vm.heap.elements_of(id), None, "{expr}");
+    }
+    let set = engine.eval_value("new Set([])").expect("set");
+    let set_id = set.as_object().expect("set");
+    assert_eq!(engine.realm().vm.heap.header(set_id).payload, 0);
+    assert_eq!(engine.realm().vm.heap.miscounted(), []);
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn ensure_arena_room_clears_old_bytes_for_multiple_imminent_arenas() {
+    let mut heap = Heap::new();
+    while heap.weak_maps.imminent_growth().is_none() {
+        heap.weak_maps.alloc_raw(WeakMapData::default());
+    }
+    let first = heap.weak_maps.imminent_growth().expect("weak_maps");
+    room::set_force_move_cells(true);
+    heap.ensure_arena_room();
+    assert_eq!(heap.last_room_request, (first.0, first.2));
+    while heap.weak_sets.imminent_growth().is_none() {
+        heap.weak_sets.alloc_raw(WeakSetData::default());
+    }
+    let second = heap.weak_sets.imminent_growth().expect("weak_sets");
+    let before = heap.cells.as_ptr();
+    heap.ensure_arena_room();
+    room::set_force_move_cells(false);
+    let expected_ptr = if first.1 >= second.1 {
+        first.0
+    } else {
+        second.0
+    };
+    assert_eq!(heap.last_room_request, (expected_ptr, first.2 + second.2));
+    assert_ne!(heap.cells.as_ptr(), before);
+}

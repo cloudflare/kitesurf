@@ -40,7 +40,7 @@ impl Vm {
     fn look_at_heap(&mut self, host: &mut dyn HostHooks<Vm>) {
         self.heap.strings.call_limit = MAX_CALL_DEPTH;
         self.heap.ensure_arena_room();
-        if self.heap.live_bytes() >= self.heap.gc_threshold() {
+        if self.heap.gc_due() {
             self.collect_due(host);
         }
     }
@@ -100,13 +100,13 @@ impl Vm {
             }
             visit(Value::from_object(frame.closure));
         }
-        if let Some(parked) = self.parked_gen {
-            let start = (parked.frame.reg_base as usize).saturating_sub(1);
-            let end = (parked.frame.reg_end as usize).min(self.regs.len());
+        if let Some(frame) = self.parked_gen.parked_frame() {
+            let start = (frame.reg_base as usize).saturating_sub(1);
+            let end = (frame.reg_end as usize).min(self.regs.len());
             for &value in self.regs.get(start..end).unwrap_or(&[]) {
                 visit(value);
             }
-            visit(Value::from_object(parked.frame.closure));
+            visit(Value::from_object(frame.closure));
         }
         for &value in self.handle_stack.iter().chain(&self.kept_targets) {
             visit(value);

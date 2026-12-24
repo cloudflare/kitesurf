@@ -12,12 +12,12 @@ use crate::bigint::BigInt;
 use super::arena::{Arena, BufferBytes};
 use super::parts::clip;
 use super::{
-    ArgumentsData, ArrayBufferData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_TRACE,
-    FinalizationRegistryData, GeneratorData, Heap, MapData, NativeSlots, ObjHeader, ObjectKind,
-    PromiseData, ProxyData, RegExpData, SetData, StackTraceData, SymbolData, TypedArrayData,
-    UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
+    ArgumentsData, ArrayBufferData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS,
+    FLAG_TRACE, FinalizationRegistryData, GeneratorData, Heap, MapData, NativeSlots, ObjHeader,
+    ObjectKind, PromiseData, ProxyData, RegExpData, SetData, StackTraceData, SymbolData,
+    TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
 };
-use crate::gc::Work;
+use crate::gc::{FilteredEdges, Work};
 use crate::shape::DictObject;
 use crate::string::JsStringData;
 use crate::value::{ChunkId, ObjectId, UpvalId, Value};
@@ -245,6 +245,9 @@ impl Trace for GeneratorData {
         if let Some(closure) = self.closure {
             edges.value(Value::from_object(closure));
         }
+        if let Some(this) = self.inline_this() {
+            edges.value(this);
+        }
         self.saved.trace(edges);
         if let Some(extra) = self.extra.as_deref() {
             edges.value(extra.yielded);
@@ -334,18 +337,22 @@ fn settle<T: BufferBytes + Trace>(arena: &mut Arena<T>, raw: u32, edges: &mut im
     content.is_some()
 }
 
-fn revisit<T: BufferBytes + Trace>(arena: &mut Arena<T>, work: &mut Work) {
-    arena.begin_collection(work.full, |_, content| content.trace(work));
+fn revisit<T: BufferBytes + Trace>(arena: &mut Arena<T>, full: bool, edges: &mut impl Edges) {
+    arena.begin_collection(full, |_, content| content.trace(edges));
 }
 
 /// As `revisit`, for the arenas whose values are written to by the entry.
-fn revisit_large<T: BufferBytes + TraceEntries>(arena: &mut Arena<T>, work: &mut Work) {
+fn revisit_large<T: BufferBytes + TraceEntries>(
+    arena: &mut Arena<T>,
+    full: bool,
+    edges: &mut impl Edges,
+) {
     arena.revisit_parts(|content, range| {
-        if !work.full {
-            content.trace_entries(range, work);
+        if !full {
+            content.trace_entries(range, edges);
         }
     });
-    revisit(arena, work);
+    revisit(arena, full, edges);
 }
 
 struct Through<'a> {
@@ -404,6 +411,12 @@ impl Heap {
         for value in self.outside_values(header) {
             edges.value(value);
         }
+        if header.kind == ObjectKind::Array
+            && header.flags & FLAG_SHARED_ELEMENTS != 0
+            && let Some(owner) = ObjectId::from_raw(header.payload as u32)
+        {
+            edges.value(Value::from_object(owner));
+        }
     }
 
     /// True when `header` is an ordinary object with no elements, overflow/dict, or stack trace.
@@ -423,41 +436,42 @@ impl Heap {
         &mut self,
         id: ObjectId,
         header: &ObjHeader,
-        edges: &mut impl Edges,
+        work: &mut Work,
     ) -> bool {
         if Self::is_plain_inline(header) {
             return false;
         }
-        self.settle_slots_complex(id, header, edges)
+        self.settle_slots_complex(id, header, work)
     }
 
     #[inline(never)]
-    fn settle_slots_complex(
-        &mut self,
-        id: ObjectId,
-        header: &ObjHeader,
-        edges: &mut impl Edges,
-    ) -> bool {
-        if let Some(elements) = header.elements {
-            settle(&mut self.elements.slots, elements.raw(), edges);
-        }
-        if let Some(dict) = self.dict_of(header) {
-            settle(&mut self.dicts, dict.raw(), edges);
-        }
-        if let Some(slot) = self.stack_trace_of(id, header) {
-            settle(&mut self.stack_traces, slot, edges);
-        }
+    fn settle_slots_complex(&mut self, id: ObjectId, header: &ObjHeader, work: &mut Work) -> bool {
+        let dict = self.dict_of(header);
+        let stack_trace = self.stack_trace_of(id, header);
         let payload = payload_index(header);
+        let mut edges = FilteredEdges::new(self.marks.words(), &self.strings, work);
+        if let Some(elements) = header.elements {
+            settle(&mut self.elements.slots, elements.raw(), &mut edges);
+        }
+        if let Some(dict) = dict {
+            settle(&mut self.dicts, dict.raw(), &mut edges);
+        }
+        if let Some(slot) = stack_trace {
+            settle(&mut self.stack_traces, slot, &mut edges);
+        }
         with_payload_arena!(
-            [&mut] self, header, |arena| settle(arena, payload, edges), else false
+            [&mut] self, header, |arena| settle(arena, payload, &mut edges), else false
         )
     }
 
     /// Frees the slots that only the dead object `id` refers to. Closures are swept instead,
     /// which lets a dead one leave its list of captured variables to the next.
+    #[inline(always)]
     pub(crate) fn free_slots(&mut self, id: ObjectId, header: &ObjHeader) {
-        if let Some(elements) = header.elements {
-            self.elements.free(elements);
+        if let Some(elements) = header.elements
+            && header.flags & FLAG_SHARED_ELEMENTS == 0
+        {
+            self.elements.free_owner(elements);
         }
         if let Some(dict) = self.dict_of(header) {
             self.dicts.free_raw(dict.raw());
@@ -531,37 +545,42 @@ impl Heap {
             roots: _,
             keep_during_job: _,
             pending_finalizations: _,
+            literal_sites: _,
             live_bytes,
             alloc_count: _,
             freed_count: _,
             gc_count: _,
+            id: _,
             gc_threshold: _,
             pace: _,
             last_room_request: _,
         } = self;
-        revisit(&mut strings.dynamic, work);
-        revisit(symbols, work);
-        revisit(bigints, work);
-        revisit_large(&mut elements.slots, work);
-        revisit_large(dicts, work);
-        revisit(closures, work);
-        revisit(upvalues, work);
-        revisit(array_buffers, work);
-        revisit(typed_arrays, work);
-        revisit_large(maps, work);
-        revisit_large(sets, work);
-        revisit(finalization_registries, work);
-        revisit(proxies, work);
-        revisit(regexps, work);
-        revisit(promises, work);
-        revisit(native_slots, work);
-        revisit(generators, work);
-        revisit(arguments, work);
-        revisit(stack_traces, work);
+        marks.resize(cells.len());
+        revisit(&mut strings.dynamic, full, work);
+        {
+            let mut edges = FilteredEdges::new(marks.words(), strings, work);
+            revisit(symbols, full, &mut edges);
+            revisit(bigints, full, &mut edges);
+            revisit_large(&mut elements.slots, full, &mut edges);
+            revisit_large(dicts, full, &mut edges);
+            revisit(closures, full, &mut edges);
+            revisit(upvalues, full, &mut edges);
+            revisit(array_buffers, full, &mut edges);
+            revisit(typed_arrays, full, &mut edges);
+            revisit_large(maps, full, &mut edges);
+            revisit_large(sets, full, &mut edges);
+            revisit(finalization_registries, full, &mut edges);
+            revisit(proxies, full, &mut edges);
+            revisit(regexps, full, &mut edges);
+            revisit(promises, full, &mut edges);
+            revisit(native_slots, full, &mut edges);
+            revisit(generators, full, &mut edges);
+            revisit(arguments, full, &mut edges);
+            revisit(stack_traces, full, &mut edges);
+        }
         weak_maps.begin_collection(full, |raw, _| work.weak_maps.push(raw));
         weak_sets.begin_collection(full, |raw, _| work.weak_sets.push(raw));
         weak_refs.begin_collection(full, |raw, _| work.weak_refs.push(raw));
-        marks.resize(cells.len());
         let objects = core::mem::take(written);
         // These lost their flag to a write and get it back if they are alive.
         // None of them is new.

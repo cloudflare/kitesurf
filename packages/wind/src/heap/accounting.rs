@@ -53,6 +53,16 @@ impl super::Heap {
         self.bigints.expect_growth();
     }
 
+    #[inline(always)]
+    pub(crate) fn buffer_bytes(&self) -> usize {
+        self.array_buffers.buffer_bytes() + self.external.buffer_bytes()
+    }
+
+    #[inline(always)]
+    pub(crate) fn unmarked_bytes(&self) -> usize {
+        self.external.bytes() + self.array_buffers.buffer_bytes()
+    }
+
     /// Returns live object cell bytes, arena slots, owned buffers, shapes and the host memory
     /// that wrappers keep alive.
     #[inline(always)]

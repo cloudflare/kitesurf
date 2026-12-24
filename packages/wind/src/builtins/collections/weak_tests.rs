@@ -143,3 +143,101 @@ fn infinite_iterator_hits_the_runtime_limit() {
     assert_eq!(error.kind, crate::error::ErrorKind::InternalError);
     assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
 }
+
+#[test]
+fn shaped_collection_prototypes_and_size_accessor() {
+    let mut engine = Engine::new().expect("engine");
+    {
+        let vm = &mut engine.realm_mut().vm;
+        for name in ["Map", "Set", "WeakMap", "WeakSet"] {
+            let ctor = crate::builtins::object::get_global(vm, name)
+                .and_then(crate::value::Value::as_object)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let proto_atom = vm.atom_prototype;
+            let proto = crate::builtins::object::own_entry(vm, ctor, proto_atom)
+                .and_then(|entry| entry.value.as_object())
+                .unwrap_or_else(|| panic!("missing {name}.prototype"));
+            assert!(vm.heap.shape_of(proto).is_dynamic(), "{name}.prototype");
+        }
+    }
+    let script = "const out = [];
+        const d = Object.getOwnPropertyDescriptor(Map.prototype, 'size');
+        out.push([typeof d.get, d.set === undefined, d.enumerable, d.configurable].join(','));
+        try { Map.prototype.size; out.push('no'); } catch (e) { out.push(e.name); }
+        const m = new Map([[1, 10]]);
+        const s = new Set([1, 2]);
+        out.push(m.size + ':' + s.size);
+        try { (function(){ 'use strict'; Map.prototype.size = 9; })(); out.push('no'); } catch (e) { out.push(e.name); }
+        try { (function(){ 'use strict'; m.size = 9; })(); out.push('no'); } catch (e) { out.push(e.name); }
+        m.size = 9;
+        out.push(m.size + ':' + Object.prototype.hasOwnProperty.call(m, 'size'));
+        function readM(x) { return x.get(1); }
+        for (let i = 0; i < 4; i++) readM(m);
+        Map.prototype.get = function(k) { return k + 99; };
+        out.push(readM(m));
+        Object.defineProperty(Map.prototype, 'get', { configurable: true, get() { return function(k) { return k + 200; }; } });
+        out.push(readM(m));
+        let setSeen = 0;
+        Object.defineProperty(Map.prototype, 'size', { configurable: true, set(v) { setSeen = v; } });
+        m.size = 7;
+        out.push(m.size + ':' + setSeen);
+        function readS(x) { return x.size; }
+        for (let i = 0; i < 4; i++) readS(s);
+        Object.defineProperty(Set.prototype, 'size', { configurable: true, value: 42 });
+        out.push(readS(s));
+        delete Set.prototype.size;
+        out.push(String(readS(s)));
+        out.join('|')";
+    assert_eq!(
+        run(script),
+        "function,true,false,true|TypeError|1:2|TypeError|TypeError|1:false|100|201|1:7|42|undefined"
+    );
+    let delete_script = "const s = new Set([1, 2]);
+        function readS(x) { return x.size; }
+        for (let i = 0; i < 4; i++) readS(s);
+        const before = readS(s);
+        const ok = delete Set.prototype.size;
+        [before, ok, String(readS(s)), String(Object.getOwnPropertyDescriptor(Set.prototype, 'size'))].join('|')";
+    assert_eq!(run(delete_script), "2|true|undefined|undefined");
+}
+
+#[test]
+fn weak_map_last_key_cache_updates_deletes_and_gc_reuses_ids() {
+    let script = "const wm = new WeakMap(), a = {}, b = {}, c = {}, sym = Symbol('w');
+        wm.set(a, 10);
+        const out = [wm.get(a), wm.has(a), wm.has(b), wm.get(b)];
+        wm.set(a, 20);
+        out.push(wm.get(a));
+        wm.set(b, 30);
+        out.push(wm.get(a), wm.get(a), wm.get(b), wm.has(c), wm.get(1), wm.has(1));
+        wm.set(sym, 40);
+        out.push(wm.get(sym), wm.has(sym));
+        out.push(wm.delete(b), wm.has(b), wm.get(b), wm.get(a));
+        out.push(wm.delete(a), wm.has(a), wm.get(a));
+        out.map(String).join('|')";
+    assert_eq!(
+        run(script),
+        "10|true|false|undefined|20|20|20|30|false|undefined|false|40|true|true|false|undefined|20|true|false|undefined"
+    );
+    let mut engine = Engine::new().expect("engine");
+    let setup = "var wm = new WeakMap();
+        (function () {
+            var k = {};
+            wm.set(k, 99);
+            if (wm.get(k) !== 99 || !wm.has(k)) throw new Error('miss');
+        })();";
+    engine.eval_value(setup).expect("setup");
+    collect(&mut engine);
+    assert_eq!(entry_counts(&engine).0, 0);
+    for (_, data) in engine.realm().vm.heap.weak_maps.iter_live() {
+        assert!(data.last_key.is_empty() && data.last_value.is_empty());
+    }
+    let probe = "var hits = 0, keep = [];
+        for (let i = 0; i < 80; i++) {
+            const o = { i };
+            keep.push(o);
+            hits += wm.has(o) + (wm.get(o) !== undefined);
+        }
+        hits";
+    assert_eq!(engine.eval_script(probe).expect("probe"), "0");
+}

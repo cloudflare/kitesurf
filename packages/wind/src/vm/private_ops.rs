@@ -141,11 +141,11 @@ impl PrivateSite {
         }
         let header = vm.heap.header(id);
         if let Some((kind, slot, writable)) = describe_own_get(vm, id, header, key) {
-            let entry = PicEntry {
-                shape: header.shape,
-                slot_or_target: slot,
-                aux: InlineCache::pack_aux(kind, u32::from(writable)),
-            };
+            let entry = PicEntry::new(
+                header.shape,
+                slot,
+                InlineCache::pack_aux(kind, u32::from(writable)),
+            );
             self.keep(vm, entry);
         }
     }
@@ -175,11 +175,11 @@ impl PrivateSite {
         } else {
             return;
         };
-        let entry = PicEntry {
-            shape: before.shape,
-            slot_or_target: after.shape.0,
-            aux: InlineCache::pack_aux(kind, u32::from(slot.offset)),
-        };
+        let entry = PicEntry::new(
+            before.shape,
+            after.shape.0,
+            InlineCache::pack_aux(kind, u32::from(slot.offset)),
+        );
         self.keep(vm, entry);
     }
 }

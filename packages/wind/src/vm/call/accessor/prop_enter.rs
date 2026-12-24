@@ -15,8 +15,8 @@ use super::super::super::call_cold::is_private_atom;
 use super::super::super::dispatch_cold::Resume;
 use super::super::super::frame::{FRAME_IS_TRAP, NO_RESULT};
 use super::super::super::ic::{
-    FastTarget, GETTER_SLOTS, accessor_target_at, note_getter_miss, pic_accessor_slot,
-    proto_accessor,
+    FastTarget, GETTER_SLOTS, accessor_target_at, accessor_target_ordinary, note_getter_miss,
+    pic_accessor_slot, proto_accessor,
 };
 use super::super::super::property::atom_key_value;
 use super::super::super::{OpResult, Vm, plain_object};
@@ -42,53 +42,45 @@ pub(crate) fn enter_prop_get_fast(
     instr_pc: u32,
 ) -> Option<FastAccessor> {
     let id = obj.as_object()?;
+    let slot_aux = cache.slot_aux;
+    let slot = (slot_aux >> 32) as u32;
+    if slot_aux as u32 != IcKind::Accessor as u32 || slot >= GETTER_SLOTS {
+        return enter_prop_other(vm, host, cache, id, obj, None, u16::from(dest), instr_pc);
+    }
+    let Some(&[g0, g1]) = vm.heap.cells.get(id.raw() as usize..id.raw() as usize + 2) else {
+        return None;
+    };
+    let word0 = g0[0];
+    let kind = (g1[1] >> 16) & 0xFF;
+    if word0 as u32 != cache.shape.0 {
+        return if kind == ObjectKind::Proxy as u64 {
+            enter_prop_other(vm, host, cache, id, obj, None, u16::from(dest), instr_pc)
+        } else {
+            None
+        };
+    }
+    if kind != ObjectKind::Ordinary as u64 && kind != ObjectKind::DomNode as u64 {
+        return enter_prop_other(vm, host, cache, id, obj, None, u16::from(dest), instr_pc);
+    }
     let limit = vm.heap.call_limit();
     let depth = vm.frames.len();
     let caller = vm.frames.last()?;
     if depth >= caller.call_depth(limit) {
         return None;
     }
-    let header = vm.heap.header(id);
-    if cache.aux == IcKind::Accessor as u32
-        && cache.slot_or_pic < GETTER_SLOTS
-        && header.shape == cache.shape
-    {
-        let Some(target) = accessor_target_at(vm, header, id, cache.atom, cache.slot_or_pic, false)
-        else {
-            note_getter_miss(vm);
-            return None;
-        };
-        return enter_target(
-            vm,
-            host,
-            target,
-            obj,
-            None,
-            u16::from(dest),
-            instr_pc,
-            false,
-        );
-    }
-    if header.kind == ObjectKind::Proxy {
-        return enter_proxy_get(
-            vm,
-            obj,
-            header.payload as u32,
-            cache.atom,
-            dest,
-            instr_pc + 1,
-        )
-        .map(FastAccessor::Resume);
-    }
-    enter_multi_accessor(
+    let base = caller.reg_end as usize;
+    let Some(target) = accessor_target_ordinary(vm, word0, id, cache.atom, slot, false) else {
+        note_getter_miss(vm);
+        return None;
+    };
+    enter_target_known(
         vm,
         host,
-        cache,
-        header,
-        id,
+        target,
         obj,
         None,
         u16::from(dest),
+        base,
         instr_pc,
         false,
     )
@@ -109,6 +101,77 @@ pub(crate) fn enter_prop_set_fast(
     if vm.global_object == Some(id) {
         return None;
     }
+    let slot_aux = cache.slot_aux;
+    let slot = (slot_aux >> 32) as u32;
+    if slot_aux as u32 != IcKind::Accessor as u32 || slot >= GETTER_SLOTS {
+        return enter_prop_other(
+            vm,
+            host,
+            cache,
+            id,
+            target_val,
+            Some(value),
+            NO_RESULT,
+            instr_pc,
+        );
+    }
+    let Some(&[g0, g1]) = vm.heap.cells.get(id.raw() as usize..id.raw() as usize + 2) else {
+        return None;
+    };
+    let word0 = g0[0];
+    let kind = (g1[1] >> 16) & 0xFF;
+    if word0 as u32 != cache.shape.0 {
+        return None;
+    }
+    if kind != ObjectKind::Ordinary as u64 && kind != ObjectKind::DomNode as u64 {
+        return enter_prop_other(
+            vm,
+            host,
+            cache,
+            id,
+            target_val,
+            Some(value),
+            NO_RESULT,
+            instr_pc,
+        );
+    }
+    let limit = vm.heap.call_limit();
+    let depth = vm.frames.len();
+    let caller = vm.frames.last()?;
+    if depth >= caller.call_depth(limit) {
+        return None;
+    }
+    let base = caller.reg_end as usize;
+    let Some(target) = accessor_target_ordinary(vm, word0, id, cache.atom, slot, true) else {
+        note_getter_miss(vm);
+        return None;
+    };
+    enter_target_known(
+        vm,
+        host,
+        target,
+        target_val,
+        Some(value),
+        NO_RESULT,
+        base,
+        instr_pc,
+        true,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn enter_prop_other(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    cache: &InlineCache,
+    id: ObjectId,
+    obj: Value,
+    argument: Option<Value>,
+    dest: u16,
+    instr_pc: u32,
+) -> Option<FastAccessor> {
     let limit = vm.heap.call_limit();
     let depth = vm.frames.len();
     let caller = vm.frames.last()?;
@@ -116,38 +179,31 @@ pub(crate) fn enter_prop_set_fast(
         return None;
     }
     let header = vm.heap.header(id);
-    if cache.aux == IcKind::Accessor as u32
-        && cache.slot_or_pic < GETTER_SLOTS
+    if cache.aux() == IcKind::Accessor as u32
+        && cache.slot_or_pic() < GETTER_SLOTS
         && header.shape == cache.shape
     {
-        let Some(target) = accessor_target_at(vm, header, id, cache.atom, cache.slot_or_pic, true)
+        let is_setter = argument.is_some();
+        let Some(target) =
+            accessor_target_at(vm, header, id, cache.atom, cache.slot_or_pic(), is_setter)
         else {
             note_getter_miss(vm);
             return None;
         };
-        return enter_target(
-            vm,
-            host,
-            target,
-            target_val,
-            Some(value),
-            NO_RESULT,
-            instr_pc,
-            true,
-        );
+        return enter_target(vm, host, target, obj, argument, dest, instr_pc, is_setter);
     }
-    enter_multi_accessor(
-        vm,
-        host,
-        cache,
-        header,
-        id,
-        target_val,
-        Some(value),
-        NO_RESULT,
-        instr_pc,
-        true,
-    )
+    if argument.is_none() && header.kind == ObjectKind::Proxy {
+        return enter_proxy_get(
+            vm,
+            obj,
+            header.payload as u32,
+            cache.atom,
+            dest as u8,
+            instr_pc + 1,
+        )
+        .map(FastAccessor::Resume);
+    }
+    enter_multi_accessor(vm, host, cache, header, id, obj, argument, dest, instr_pc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -161,12 +217,12 @@ fn enter_multi_accessor(
     argument: Option<Value>,
     dest: u16,
     instr_pc: u32,
-    is_setter: bool,
 ) -> Option<FastAccessor> {
-    let kind = cache.aux & 0xFF;
+    let kind = cache.aux() & 0xFF;
+    let is_setter = argument.is_some();
     if kind == IcKind::Polymorphic as u32 {
         let chunk = vm.frames.last()?.chunk;
-        let slot = pic_accessor_slot(vm, chunk, cache.slot_or_pic, header.shape)?;
+        let slot = pic_accessor_slot(vm, chunk, cache.slot_or_pic(), header.shape)?;
         let Some(target) = accessor_target_at(vm, header, id, cache.atom, slot, is_setter) else {
             if slot < GETTER_SLOTS {
                 note_getter_miss(vm);
@@ -220,19 +276,60 @@ fn enter_target(
             dest,
             instr_pc + 1,
         ))),
-        FastTarget::Native(index) => {
-            let mut single = [Value::UNDEFINED; 1];
-            let args: &[Value] = match argument {
-                Some(value) => {
-                    single[0] = value;
-                    &single
-                }
-                None => &[],
-            };
-            let result = call_native_accessor(vm, host, index, object, args, instr_pc, is_setter);
-            Some(FastAccessor::Done(result))
-        }
+        FastTarget::Native(index) => Some(FastAccessor::Done(call_native_target(
+            vm, host, index, object, argument, instr_pc, is_setter,
+        ))),
     }
+}
+
+/// Same as `enter_target`, for the monomorphic fast path that already holds its register base.
+#[allow(clippy::too_many_arguments)]
+fn enter_target_known(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: FastTarget,
+    object: Value,
+    argument: Option<Value>,
+    dest: u16,
+    base: usize,
+    instr_pc: u32,
+    is_setter: bool,
+) -> Option<FastAccessor> {
+    match target {
+        FastTarget::None => None,
+        FastTarget::Js(target) => Some(FastAccessor::Resume(push_accessor_known(
+            vm,
+            &target,
+            object,
+            argument,
+            dest,
+            base,
+            instr_pc + 1,
+        ))),
+        FastTarget::Native(index) => Some(FastAccessor::Done(call_native_target(
+            vm, host, index, object, argument, instr_pc, is_setter,
+        ))),
+    }
+}
+
+fn call_native_target(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    index: u32,
+    object: Value,
+    argument: Option<Value>,
+    instr_pc: u32,
+    is_setter: bool,
+) -> OpResult {
+    let mut single = [Value::UNDEFINED; 1];
+    let args: &[Value] = match argument {
+        Some(value) => {
+            single[0] = value;
+            &single
+        }
+        None => &[],
+    };
+    call_native_accessor(vm, host, index, object, args, instr_pc, is_setter)
 }
 
 #[inline(always)]
@@ -245,6 +342,19 @@ fn push_accessor(
     resume_pc: u32,
 ) -> Resume {
     let base = vm.register_top();
+    push_accessor_known(vm, target, object, argument, dest, base, resume_pc)
+}
+
+#[inline(always)]
+fn push_accessor_known(
+    vm: &mut Vm,
+    target: &Target,
+    object: Value,
+    argument: Option<Value>,
+    dest: u16,
+    base: usize,
+    resume_pc: u32,
+) -> Resume {
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = resume_pc;
     }

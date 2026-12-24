@@ -11,6 +11,7 @@ pub mod data;
 mod clone;
 mod elements;
 pub(crate) mod external;
+pub(crate) mod literal_sites;
 mod ordered;
 mod outside;
 mod pace;
@@ -38,10 +39,13 @@ pub(crate) use promise::{
 };
 pub use promise::{PromiseData, PromiseState};
 pub use room::{
-    CELL_TABLE, cell_table_hint, clear_cell_table_hint, set_room_request, take_room_request,
+    CELL_TABLE, cell_table_hint, clear_cell_table_hint, set_room_request, set_zeroed_bytes_alloc,
+    take_room_request,
 };
+pub(crate) use room::try_alloc_zeroed_bytes;
 pub(crate) use trace::{Edges, Trace};
 pub(crate) use trim::{trim_list, trim_map};
+pub(crate) use literal_sites::NEW_OBJECT_LEARN;
 
 use crate::bigint::BigInt;
 use rustc_hash::FxHashMap;
@@ -165,6 +169,9 @@ pub const FLAG_ERROR: u16 = 1 << 10;
 /// Header flag on `ObjectKind::Ordinary`: internal direct-eval variable object.
 /// Pairs with `ObjectKind::Ordinary` because bit 11 is `VIEW_TRACKING` on typed arrays.
 pub(crate) const FLAG_VAR_OBJECT: u16 = 1 << 11;
+/// Header flag on `ObjectKind::Array`: `elements` is shared with `payload`'s owner array.
+/// Every write must copy the buffer, clear this bit and zero `payload` before mutating.
+pub(crate) const FLAG_SHARED_ELEMENTS: u16 = 1 << 12;
 /// Header flag: dynamic function constructor that reads `newTarget.prototype` itself.
 pub const FLAG_DYNAMIC_CTOR: u16 = 1 << 15;
 
@@ -321,6 +328,7 @@ impl ObjHeader {
 
 /// Owning heap: object slab, element/property arenas, strings, shapes, and GC roots.
 pub struct Heap {
+    id: u64,
     pub(crate) cells: Vec<[u64; 2]>,
     /// The objects that the last collection reached. Those are old, and all others are young.
     /// One that was written to since then is still old, but also in `written`.
@@ -376,6 +384,7 @@ pub struct Heap {
     gc_count: u64,
     gc_threshold: usize,
     pace: pace::Pace,
+    pub(crate) literal_sites: Option<Box<literal_sites::LiteralSites>>,
 }
 
 impl Default for Heap {
@@ -388,6 +397,7 @@ impl Heap {
     /// Creates an empty heap with a reserved page zero.
     pub fn new() -> Self {
         Self {
+            id: clone::next_heap_id(),
             cells: vec![[0u64; 2]; PAGE_GRANULES as usize],
             marks: bits::BitSet::default(),
             written: Vec::new(),
@@ -437,6 +447,7 @@ impl Heap {
             gc_count: 0,
             gc_threshold: MIN_GC_THRESHOLD,
             pace: pace::Pace::default(),
+            literal_sites: None,
         }
     }
 
@@ -452,6 +463,11 @@ impl Heap {
         self.gc_count
     }
 
+    #[inline(always)]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Returns the current GC trigger threshold in bytes.
     #[inline(always)]
     pub fn gc_threshold(&self) -> usize {
@@ -462,7 +478,10 @@ impl Heap {
     /// Falls back to `gc_threshold` before the first full collection sets `pace.full_at`.
     #[inline(always)]
     pub(crate) fn full_gc_threshold(&self) -> usize {
-        self.pace.full_at().max(self.gc_threshold)
+        self.pace
+            .full_at()
+            .saturating_add(self.buffer_bytes())
+            .max(self.gc_threshold)
     }
 
     /// Returns whether pre-compile full collections are not backed off at `owned` bytes.
@@ -477,10 +496,29 @@ impl Heap {
     pub(crate) fn note_pre_compile_collection(&mut self, before: usize) {
         let after = self.live_bytes();
         if before.saturating_sub(after).saturating_mul(8) < before {
-            self.pace.back_off_compile(self.external.bytes());
+            self.pace
+                .back_off_compile(self.unmarked_bytes().saturating_sub(self.buffer_bytes()));
         } else {
             self.pace.clear_compile_backoff();
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn effective_gc_threshold(&self, live: usize) -> usize {
+        let buffers = self.buffer_bytes();
+        let buf_room = self.pace.buffer_at().saturating_sub(buffers);
+        if self.pace.full_at() == 0 {
+            return self.gc_threshold.min(live.saturating_add(buf_room));
+        }
+        let non_buffer = live.saturating_sub(buffers);
+        let obj_room = self.pace.non_buffer_next_at().saturating_sub(non_buffer);
+        live.saturating_add(obj_room.min(buf_room))
+    }
+
+    #[inline(always)]
+    pub(crate) fn gc_due(&self) -> bool {
+        let live = self.live_bytes();
+        live >= self.effective_gc_threshold(live)
     }
 
     /// Returns the number of objects that no collection has freed yet.
@@ -505,18 +543,30 @@ impl Heap {
         made > 0 && pace::is_worth_it(made.saturating_sub(kept), made)
     }
 
-    pub(crate) fn finish_collection(&mut self, full: bool, bytes_before: usize, young_died: bool) {
+    pub(crate) fn finish_collection(
+        &mut self,
+        full: bool,
+        bytes_before: usize,
+        buffers_before: usize,
+        young_died: bool,
+    ) {
         self.gc_count += 1;
         self.allocs_since_gc = [0; 4];
         let live = self.live_bytes();
         if full {
-            self.pace
-                .after_full(live, self.external.bytes(), young_died);
+            self.pace.after_full(
+                live,
+                self.unmarked_bytes(),
+                buffers_before,
+                self.buffer_bytes(),
+                young_died,
+            );
             if bytes_before.saturating_sub(live).saturating_mul(8) >= bytes_before {
                 self.pace.clear_compile_backoff();
             }
         } else {
-            self.pace.after_young(bytes_before, live);
+            self.pace
+                .after_young(bytes_before, live, self.buffer_bytes());
         }
         self.gc_threshold = self.pace.next_at();
         self.expect_growth();
@@ -650,6 +700,14 @@ impl Heap {
             cell[0] as u32,
             word3 as u16,
         )
+    }
+
+    /// Reads `word0`, `word1`, and `word3` of `id`'s header under one slice check.
+    /// Skips `word2` (`payload`) and `ObjHeader` decoding on hot dense-array writes.
+    #[inline(always)]
+    pub(crate) fn array_header_words(&self, id: ObjectId) -> Option<(u64, u64, u64)> {
+        let pair = self.cells.get(id.raw() as usize..)?.first_chunk::<2>()?;
+        Some((pair[0][0], pair[0][1], pair[1][1]))
     }
 
     /// Reads inline slot `slot` without rechecking the header capacity.
@@ -904,7 +962,9 @@ impl Heap {
     /// Allocates a BigInt value.
     pub fn alloc_bigint(&mut self, value: BigInt) -> BigIntId {
         let raw = self.bigints.alloc_id(value);
-        self.notice_buffers();
+        if self.bigints.has_grown() {
+            self.ask_for_look();
+        }
         BigIntId::new(raw)
     }
 

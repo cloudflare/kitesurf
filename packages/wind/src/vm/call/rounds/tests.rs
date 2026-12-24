@@ -581,17 +581,18 @@ fn results_are_stored_like_those_of_the_built_in() {
     let mut kind_of = |source: &str| {
         let list = engine.eval_value(source).expect(source).as_object();
         let heap = &engine.realm().vm.heap;
-        let elements = list.and_then(|id| heap.elements_of(id)).expect("elements");
-        heap.elements.get(elements).expect("kind").clone()
+        list.and_then(|id| heap.elements_of(id))
+            .and_then(|elements| heap.elements.get(elements))
+            .cloned()
     };
     let integers = kind_of("[1, 2, 3].map((v) => v * 2)");
-    assert!(matches!(integers, ElementsKind::PackedI32(data) if data == [2, 4, 6]));
+    assert!(matches!(integers, Some(ElementsKind::PackedI32(data)) if data == [2, 4, 6]));
     let doubles = kind_of("[1, 2, 3].filter((v) => v > 1).map((v) => v / 2)");
-    assert!(matches!(doubles, ElementsKind::PackedF64(data) if data == [1.0, 1.5]));
+    assert!(matches!(doubles, Some(ElementsKind::PackedF64(data)) if data == [1.0, 1.5]));
     let empty = kind_of("[1, 2, 3].filter(() => false)");
-    assert!(matches!(empty, ElementsKind::Empty));
+    assert!(empty.is_none());
     let holes = kind_of("[1, , 3].map((v) => v)");
-    assert!(matches!(holes, ElementsKind::PackedValues(data) if data.len() == 3));
+    assert!(matches!(holes, Some(ElementsKind::PackedValues(data)) if data.len() == 3));
 }
 
 /// The caller keeps running after a loop, so whatever the registers of the loop still held would
@@ -900,4 +901,96 @@ fn in_loop_round_step_handles_throws_and_array_mutations() {
         })()",
         "RangeError:boom|2:1,2,99|false:10,20,,400:1,2,40|str|1,3",
     )]);
+}
+
+#[test]
+fn undeclared_args_and_filter_promotion_match_v8() {
+    use crate::compiler::lazy_store::LazyPolicy;
+    use crate::realm::RealmOptions;
+
+    let source = r#"(() => {
+        const nums = [10, 20, 30, 40]; let c0 = 0;
+        nums.forEach(() => { c0++; });
+        const f0 = nums.find(() => true);
+        const r0 = nums.reduce(() => 7, 1);
+        const r1 = nums.reduce((a) => a + 1, 1);
+        const r2 = nums.reduce((a, v) => a + v, 0);
+        const r3 = nums.reduce((a, v, i) => a + v + i, 0);
+        const r4 = nums.reduce((a, v, i, arr) => a + arr[i] + v, 0);
+        const reassign = nums.map((v, i, arr) => {
+            const s = v + i + arr.length; v = -1; i = -1; arr = null; return s;
+        }).join(',');
+        const sloppyArgs = nums.map(function () {
+            return arguments.length + ':' + arguments[1] + ':' + (arguments[2] === nums);
+        }).join(';');
+        const strictArgs = nums.map(function () {
+            'use strict'; return arguments.length + ':' + arguments[1];
+        }).join(';');
+        const applyFn = (a, b, c) => a + b + c.length;
+        const applied = nums.map(function () {
+            return applyFn.apply(null, arguments);
+        }).join(',');
+        const restLen = nums.map((v, ...r) => v + ':' + r.length + ':' + r[0]).join(';');
+        const spreadOut = [];
+        const pushAll = (a, b, c) => spreadOut.push(a + b + c.length);
+        nums.forEach((...r) => pushAll(...r));
+        const evalSeen = nums.map(function (v) {
+            return v + eval('arguments[1]');
+        }).join(',');
+        const mixed = [1, 2, 3.5, 'x', 4];
+        const fEmpty = [1, 2, 3].filter(() => false).length;
+        const fI32 = [1, 2, 3, 4].filter((v) => v % 2 === 0).join(',');
+        const fProm = mixed.filter((v) => v !== 2).join(',');
+        const recv = { k: 5 };
+        const thisKeep = nums.map(function (v) { return v + this.k; }, recv).join(',');
+        const strictPrim = nums.map(function (v) {
+            'use strict'; return v + this;
+        }, 3).join(',');
+        return [c0, f0, r0, r1, r2, r3, r4, reassign, sloppyArgs, strictArgs, applied,
+            restLen, spreadOut.join(','), evalSeen, fEmpty, fI32, fProm, thisKeep,
+            strictPrim].join('|');
+    })()"#;
+    let expected = concat!(
+        "4|10|7|5|100|106|200|14,25,36,47|3:0:true;3:1:true;3:2:true;3:3:true|",
+        "3:0;3:1;3:2;3:3|14,25,36,47|10:2:0;20:2:1;30:2:2;40:2:3|14,25,36,47|",
+        "10,21,32,43|0|2,4|1,3.5,x,4|15,25,35,45|13,23,33,43",
+    );
+    let lazy = LazyPolicy {
+        min_bytes: 0,
+        force: true,
+    };
+    for lazy in [LazyPolicy::default(), lazy] {
+        let options = RealmOptions {
+            lazy,
+            ..RealmOptions::default()
+        };
+        let actual = crate::eval_fresh_with_options(source, options)
+            .unwrap_or_else(|error| error.to_string());
+        assert_eq!(actual, expected, "{lazy:?}");
+    }
+}
+
+#[test]
+fn unused_arg_slots_do_not_pin_dead_objects_during_loop() {
+    fn live(
+        vm: &mut Vm,
+        _host: &mut dyn HostHooks<Vm>,
+        _this: Value,
+        _args: &[Value],
+    ) -> Result<Value, JsError> {
+        Ok(Value::from_f64(vm.heap.live_bytes() as f64))
+    }
+    let mut engine = engine_with(&[("full", full), ("live", live)]);
+    let source = r#"(() => {
+        full(); const before = live();
+        let seen = 0, mid = 0;
+        const list = [{ text: 'x'.repeat(1 << 20) }, 1, 2];
+        list.forEach(() => {
+            if (seen === 0) list[0] = null;
+            if (seen === 1) { full(); mid = live() - before; }
+            seen++;
+        });
+        return seen === 3 && mid < (1 << 18);
+    })()"#;
+    assert_eq!(run(&mut engine, source), "true");
 }

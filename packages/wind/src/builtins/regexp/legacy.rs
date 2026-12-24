@@ -218,6 +218,7 @@ fn slice_span(vm: &mut Vm, input: Sid, start: u32, end: u32) -> Sid {
     vm.heap.strings.slice_view(input, start, end - start)
 }
 
+#[inline(always)]
 fn state_elements(vm: &mut Vm) -> Option<ElementsId> {
     let proto = vm.intrinsics.regexp_proto?;
     if let Some((owner, elements)) = vm.heap.regexp_lookups.legacy
@@ -225,6 +226,12 @@ fn state_elements(vm: &mut Vm) -> Option<ElementsId> {
     {
         return Some(elements);
     }
+    state_elements_slow(vm, proto)
+}
+
+#[cold]
+#[inline(never)]
+fn state_elements_slow(vm: &mut Vm, proto: Oid) -> Option<ElementsId> {
     let state = hidden_get(vm, proto, STATE_KEY)?.as_object()?;
     let elements = vm.heap.elements_of(state)?;
     vm.heap.regexp_lookups.legacy = Some((proto, elements));
@@ -254,17 +261,41 @@ fn write_slots(
     slots[SLOT_INPUT] = sv(input);
     slots[SLOT_SUBJECT] = sv(input);
     let groups = count.min(CAPTURE_LIMIT);
-    slots[SLOT_GROUPS] = num(groups as u32);
-    let mut put = |slot: usize, span: Option<(u32, u32)>| {
-        let (start, end) = span.unwrap_or((0, 0));
-        slots[slot] = num(start);
-        slots[slot + 1] = num(end);
-    };
-    put(SPAN_MATCH, Some(whole));
-    put(SPAN_PAREN, last_paren);
+    slots[SLOT_GROUPS] = V::from_i32(groups as i32);
+    let (start, end) = whole;
+    slots[SPAN_MATCH] = V::from_i32(start as i32);
+    slots[SPAN_MATCH + 1] = V::from_i32(end as i32);
+    let (start, end) = last_paren.unwrap_or((0, 0));
+    slots[SPAN_PAREN] = V::from_i32(start as i32);
+    slots[SPAN_PAREN + 1] = V::from_i32(end as i32);
     for index in 0..groups {
-        put(SPAN_CAPTURES + 2 * index, capture(index));
+        let (start, end) = capture(index).unwrap_or((0, 0));
+        let slot = SPAN_CAPTURES + 2 * index;
+        slots[slot] = V::from_i32(start as i32);
+        slots[slot + 1] = V::from_i32(end as i32);
     }
+}
+
+pub(super) fn record_match_only(vm: &mut Vm, input: Sid, start: u32, end: u32) {
+    let Some(elements) = state_elements(vm) else {
+        return;
+    };
+    let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements) else {
+        return;
+    };
+    let ElementsKind::PackedValues(slots) = &mut *kind else {
+        return;
+    };
+    let Some(slots) = slots.get_mut(..SLOT_COUNT) else {
+        return;
+    };
+    slots[SLOT_INPUT] = sv(input);
+    slots[SLOT_SUBJECT] = sv(input);
+    slots[SLOT_GROUPS] = V0;
+    slots[SPAN_MATCH] = V::from_i32(start as i32);
+    slots[SPAN_MATCH + 1] = V::from_i32(end as i32);
+    slots[SPAN_PAREN] = V0;
+    slots[SPAN_PAREN + 1] = V0;
 }
 
 pub(super) fn record_plain(
@@ -286,6 +317,10 @@ pub(super) fn record_scratch(
     range: &Range<usize>,
     captures: &[Option<Range<usize>>],
 ) {
+    if captures.is_empty() {
+        record_match_only(vm, input, range.start as u32, range.end as u32);
+        return;
+    }
     let pair = |r: &Range<usize>| (r.start as u32, r.end as u32);
     let last = captures.last().and_then(|c| c.as_ref().map(pair));
     write_slots(vm, input, pair(range), last, captures.len(), |i| {

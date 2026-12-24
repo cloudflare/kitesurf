@@ -43,16 +43,15 @@ pub(super) fn follow_get_prop(vm: &Vm, pin: Pin, view: RawView, pc: *const u32) 
         return pc;
     }
     let cache = pin.ic_at(decode_c(next));
-    if !is_own(cache.aux) {
+    let slot_aux = cache.slot_aux;
+    if !is_own(slot_aux as u32) {
         return pc;
     }
     let obj = pin.reg(usize::from(decode_b(next)));
-    let Some(id) = obj.as_object() else {
+    let value = view_own(vm, view.cells, cache.shape, slot_aux, obj);
+    if value.is_empty() {
         return pc;
-    };
-    let Some(value) = view_own(vm, view, cache, id) else {
-        return pc;
-    };
+    }
     pin.set_reg(usize::from(decode_a(next)), value);
     pc.wrapping_add(1)
 }
@@ -97,6 +96,13 @@ pub(super) fn raise_fuel_error(vm: &mut Vm, pc: u32) -> bool {
 /// length lookups and unlimited fuel skips work accounting.
 #[inline(never)]
 pub(super) fn strict_eq_slow(vm: &mut Vm, left: Value, right: Value) -> PureEq {
+    if Value::both_bigint(left, right) {
+        return if super::bigint_fast::eq_bigints(&vm.heap, left, right) {
+            PureEq::True
+        } else {
+            PureEq::False
+        };
+    }
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
         if a == b {
             return PureEq::True;
@@ -274,9 +280,9 @@ pub(super) fn find_clause(vm: &mut Vm, first: u32, mask: u32, value: Value) -> u
     }
 }
 
-/// Runs `LoadPrims`. The compiled loop over the registers would be larger inside the
-/// interpreter than all that it saves there.
-#[inline(never)]
+/// Must stay inlined into `run_u32` even with `run_u32_slow` present as a second caller.
+/// An uninlined call on this unconditional switch arm makes TurboFan spill `pc` and memory.
+#[inline(always)]
 pub(super) fn load_prims(vm: &mut Vm, word: u32) {
     let first = vm.top_reg_base() + usize::from(decode_a(word));
     let value = match decode_c(word) {
@@ -299,6 +305,9 @@ pub(super) fn compare_slow(
     right: Value,
     pc: u32,
 ) -> CompareVerdict {
+    if let Some(equal) = super::bigint_fast::compare_jump(&vm.heap, test, left, right) {
+        return CompareVerdict::Bool(equal);
+    }
     let result = match test {
         CompareTest::StrictEq => match ops::strict_eq_checked(vm, left, right) {
             Ok(equal) => OpResult::Value(super::dispatch::bool_value(equal)),

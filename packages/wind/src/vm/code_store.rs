@@ -42,6 +42,9 @@ impl Vm {
     }
 
     /// Makes sure that `id` is resident, restoring it from the store if needed.
+    /// Kept cold so resident callers avoid the out-of-line reload path.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn ensure_resident(&mut self, id: ChunkId) -> Result<(), JsError> {
         self.load_chunk(id)?;
         if self.chunks.get(id).and_then(Chunk::as_resident).is_none() {
@@ -54,8 +57,12 @@ impl Vm {
     }
 
     /// Returns the resident body of `id`, restoring it from the store if needed.
+    /// Resident chunks skip `ensure_resident` and `load_chunk` altogether.
+    #[inline]
     pub(crate) fn chunk_body(&mut self, id: ChunkId) -> Result<&ChunkBody, JsError> {
-        self.ensure_resident(id)?;
+        if self.chunks.get(id).and_then(Chunk::as_resident).is_none() {
+            self.ensure_resident(id)?;
+        }
         self.chunks
             .get(id)
             .and_then(Chunk::as_resident)

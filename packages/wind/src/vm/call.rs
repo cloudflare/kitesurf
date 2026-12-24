@@ -132,17 +132,18 @@ pub(crate) use accessor::{
     enter_private, enter_prop_get_fast, enter_prop_set_fast, enter_setter,
 };
 pub(crate) use callback::{
-    Callback, call_reaction_handler, finish_invoked, with_callback, with_microtask_drain,
+    Callback, InvokeReturn, call_reaction_handler, finish_invoked, sort_in_loop, with_callback,
+    with_microtask_drain,
 };
-pub(crate) use enter::{push_closure_fast, push_construct_fast};
+pub(crate) use enter::{push_call, push_closure_fast};
 pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind_bound_chain};
-pub(crate) use leave::fast_return;
-pub(crate) use native::{is_fast_getter, mark_shortcuts, run_fast_getter};
+pub(crate) use leave::{FastReturn, fast_return};
+pub(crate) use native::{fast_getter_kind, mark_shortcuts, run_fast_getter};
 pub(crate) use rounds::finish_round;
 pub(crate) use start::{
     Place, Target, closure_payload, push_frame, push_generator, push_suspended, restart_frame,
 };
-pub(crate) use super_call::{SuperPush, push_super};
+pub(crate) use super_call::{SuperPush, push_class_ext_resume, push_construct_fast};
 pub(crate) use trap::{
     drop_note, enter_get, enter_get_direct, enter_get_element, enter_has, enter_set,
     enter_set_element, finish_trap,
@@ -157,7 +158,11 @@ pub(crate) fn pop_frame_cleanup(vm: &mut Vm, frame: CallFrame) {
         frame.has_cold(),
         frame.cold_idx,
     );
-    if frame.has_flag(super::frame::FRAME_HAS_PARKED) {
+    if frame.has_flag(super::frame::FRAME_HAS_PARKED)
+        || vm
+            .parked_gen
+            .is_running_at(vm.frames.len().saturating_sub(1))
+    {
         super::iter::spill_parked(vm);
     }
     vm.frames.pop();
@@ -208,12 +213,12 @@ pub(super) fn is_host_callable(header: &ObjHeader) -> bool {
     header.kind == ObjectKind::Host && header.flags & FLAG_CALLABLE != 0
 }
 #[derive(Clone, Copy)]
-pub(super) struct CallSite {
-    pub(super) caller_base: usize,
-    pub(super) a: u8,
-    pub(super) argc: u8,
-    pub(super) instr_pc: u32,
-    pub(super) resume_pc: u32,
+pub(crate) struct CallSite {
+    pub(crate) caller_base: usize,
+    pub(crate) a: u8,
+    pub(crate) argc: u8,
+    pub(crate) instr_pc: u32,
+    pub(crate) resume_pc: u32,
 }
 impl CallSite {
     /// The register of the callee. The receiver and the arguments come after it.
@@ -551,17 +556,14 @@ pub(crate) fn call_known(
     let (native, argc) = match forward::direct_native(vm, callee_id, slot, argc) {
         Some(pair) => pair,
         None => {
-            let other = call_other(
-                vm,
-                host,
-                callee_id,
-                caller_base,
-                u32::from(a) | (u32::from(argc) << 8),
-                instr_pc,
-                resume_pc,
-            );
-            if other <= 2 {
-                return match other {
+            if super::iter::try_call_generator(vm, callee_id, slot, argc) {
+                return Ran::Done;
+            }
+            let a_argc = u32::from(a) | (u32::from(argc) << 8);
+            let (cid, cb) = (callee_id, caller_base);
+            let r = call_other(vm, host, cid, cb, a_argc, instr_pc, resume_pc);
+            if r <= 2 {
+                return match r {
                     0 => Ran::Done,
                     1 => Ran::Caught,
                     _ => Ran::Unhandled,
@@ -573,7 +575,7 @@ pub(crate) fn call_known(
             let Some(native) = Native::find(vm, id) else {
                 return Ran::Unhandled;
             };
-            (native, (other >> 8) as u8)
+            (native, (r >> 8) as u8)
         }
     };
     native::call(vm, host, native, caller_base, a, argc, instr_pc, resume_pc)
@@ -645,7 +647,7 @@ fn construct_any(
             return CallOutcome::Value(value);
         }
     }
-    if enter::push_construct(vm, MAX_CALL_DEPTH, callee_id, site).is_some() {
+    if super_call::push_construct(vm, MAX_CALL_DEPTH, callee_id, site).is_some() {
         return CallOutcome::Pushed;
     }
     let header = vm.heap.header(callee_id);

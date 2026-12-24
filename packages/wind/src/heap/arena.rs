@@ -317,6 +317,16 @@ impl<T: BufferBytes> Arena<T> {
         }
     }
 
+    /// Builds a zero-allocation placeholder arena for the static VM swap slot.
+    /// Avoids the sentinel-slot `Vec` allocation that would sit behind `Heap::cells`.
+    #[cold]
+    pub(crate) fn empty_placeholder() -> Self {
+        Self {
+            slots: Vec::new(),
+            meta: ArenaMeta::new(),
+        }
+    }
+
     /// Allocates a slot and returns its one-based raw index.
     #[inline(always)]
     pub fn alloc_raw(&mut self, value: T) -> u32 {

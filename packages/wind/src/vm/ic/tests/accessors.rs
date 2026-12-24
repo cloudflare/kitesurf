@@ -168,6 +168,9 @@ fn own_accessors_are_found_in_every_kind_of_object() {
     assert_eq!(crate::eval_fresh(source).expect("own accessors"), "");
 }
 
+/// A collection empties the getter cache, and the gc_zeal build collects between warm-up and
+/// count, so the number of misses means nothing there.
+#[cfg(not(feature = "gc_zeal"))]
 #[test]
 fn native_getters_stay_on_the_fast_path() {
     assert_fast(
@@ -414,4 +417,107 @@ fn getter_cache_never_reuses_collected_object_ids() {
         }
         check_getter_cache_after_gc(own_dict, true);
     }
+}
+
+#[test]
+fn megamorphic_inherited_getters_cache_shadow_mutate_and_collect() {
+    let source = r#"(() => {
+      const proto = { tag: 10, get val() { return this.x + this.tag; } };
+      function make(k) {
+        const o = Object.create(proto);
+        if (k === 0) { o.a = 1; }
+        else if (k === 1) { o.b = 1; }
+        else if (k === 2) { o.c = 1; }
+        else if (k === 3) { o.d = 1; }
+        else if (k === 4) { o.e = 1; }
+        else if (k === 5) { o.f = 1; }
+        o.x = k + 1;
+        return o;
+      }
+      const objs = [0, 1, 2, 3, 4, 5].map(make);
+      const emptyObj = Object.create(proto);
+      function read(o) { return o.val; }
+      let sum = 0;
+      for (let r = 0; r < 5; r++) {
+        for (const o of objs) sum += read(o);
+      }
+      const emptyVal = String(read(emptyObj));
+      objs[2].val = 99;
+      const afterAssign = read(objs[2]);
+      Object.defineProperty(objs[2], 'val', { value: 777, configurable: true });
+      const shadowed = read(objs[2]);
+      delete objs[2].val;
+      const restored = read(objs[2]);
+      Object.defineProperty(proto, 'val', {
+        get() { return this.x * 100; }, configurable: true });
+      const mutated = read(objs[3]);
+      function readLen(o) { return o.byteLength; }
+      const taLens = [
+        new Uint8Array(2), new Uint16Array(3), new Int32Array(2),
+        new Float32Array(2), new Float64Array(1), new Uint8Array(6),
+      ].map(readLen);
+      return [sum, emptyVal, afterAssign, shadowed, restored, mutated,
+        taLens.join(',')].join('|');
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("megamorphic getters"),
+        "405|NaN|13|777|13|400|2,6,8,8,8,6"
+    );
+
+    let mut engine = Engine::new().expect("engine");
+    let setup = "var gcProto = { get v() { return this.n + 1 } };
+        var gcObjs = [1, 2, 3, 4, 5, 6].map(function (n, i) {
+            var o = Object.create(gcProto);
+            o['k' + i] = i;
+            o.n = n;
+            return o;
+        });
+        function readV(o) { return o.v }
+        function readAll() {
+            var s = 0;
+            for (var i = 0; i < gcObjs.length; i++) s += readV(gcObjs[i]);
+            return s;
+        }
+        readAll()";
+    assert_eq!(engine.eval_script(setup).expect("setup"), "27");
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(engine.eval_script("readAll()").expect("after gc"), "27");
+}
+
+#[test]
+fn megamorphic_thrower_and_plain_object_proxy_follow_mutations() {
+    let source = r#"(() => {
+      const fns = [
+        function f0() { 'use strict'; },
+        function f1() { 'use strict'; },
+        function f2() { 'use strict'; },
+        function f3() { 'use strict'; },
+        function f4() { 'use strict'; },
+        function f5() { 'use strict'; },
+      ];
+      fns.forEach((f, i) => { f['k' + i] = i; });
+      function readCaller(x) {
+        try { return String(x.caller); } catch (e) { return e.name; }
+      }
+      const callers = fns.map(readCaller);
+      const target = { a: 1, b: 2 };
+      const p = new Proxy(target, {});
+      const seen = [p.a, p.b, 'a' in p, 'c' in p];
+      delete target.b;
+      seen.push(p.b, 'b' in p);
+      Object.defineProperty(target, 'a', {
+        get() { return 42; }, configurable: true });
+      seen.push(p.a, 'a' in p);
+      return callers.join(',') + '||' + seen.map(String).join(',');
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("megamorphic thrower"),
+        concat!(
+            "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError||",
+            "1,2,true,false,undefined,false,42,true"
+        )
+    );
 }

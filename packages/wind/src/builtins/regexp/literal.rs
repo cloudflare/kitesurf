@@ -1,0 +1,471 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use std::ops::Range;
+
+use super::plain::{PlainRx, store_last_index_direct};
+use super::*;
+use crate::heap::{FLAG_IS_PROTO, RegExpProtocol};
+use crate::string::{MAX_STRING_UNITS, SHORT_ASCII, StringArena, Text};
+
+const META_LO: u64 =
+    (1 << b'$') | (1 << b'(') | (1 << b')') | (1 << b'*') | (1 << b'+') | (1 << b'.') | (1 << b'?');
+const META_HI: u64 = (1 << (b'[' - 64))
+    | (1 << (b'\\' - 64))
+    | (1 << (b']' - 64))
+    | (1 << (b'^' - 64))
+    | (1 << (b'{' - 64))
+    | (1 << (b'|' - 64))
+    | (1 << (b'}' - 64));
+
+#[inline(always)]
+fn is_plain_ascii_byte(b: u8) -> bool {
+    if b >= 0x80 {
+        return false;
+    }
+    let mask = if b < 64 { META_LO } else { META_HI };
+    mask & (1u64 << (b & 63)) == 0
+}
+
+enum LiteralOutcome {
+    Miss,
+    Hit { result: Sid, last: Range<u32> },
+}
+
+struct LiteralBuf {
+    stack: [u8; 64],
+    len: usize,
+    heap: Vec<u8>,
+    spilled: bool,
+}
+
+impl LiteralBuf {
+    fn new(hint: usize) -> R<Self> {
+        let mut heap = Vec::new();
+        let spilled = hint > 64;
+        if spilled && (hint > MAX_STRING_UNITS as usize || heap.try_reserve(hint).is_err()) {
+            return Err(err(ErrorKind::RangeError, "Invalid string length"));
+        }
+        Ok(Self {
+            stack: [0u8; 64],
+            len: 0,
+            heap,
+            spilled,
+        })
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> R<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let total = self.len.saturating_add(bytes.len());
+        if total > MAX_STRING_UNITS as usize {
+            return Err(err(ErrorKind::RangeError, "Invalid string length"));
+        }
+        if !self.spilled && total <= 64 {
+            self.stack[self.len..total].copy_from_slice(bytes);
+            self.len = total;
+            return Ok(());
+        }
+        if !self.spilled {
+            let initial = total.max(256).min(MAX_STRING_UNITS as usize);
+            if self.heap.try_reserve(initial).is_err() {
+                return Err(err(ErrorKind::RangeError, "Invalid string length"));
+            }
+            self.heap.extend_from_slice(&self.stack[..self.len]);
+            self.spilled = true;
+        }
+        let capacity = self.heap.capacity();
+        if total > capacity {
+            let target = total
+                .max(capacity.saturating_mul(2))
+                .min(MAX_STRING_UNITS as usize);
+            let additional = target.saturating_sub(self.heap.len());
+            if self.heap.try_reserve(additional).is_err() {
+                return Err(err(ErrorKind::RangeError, "Invalid string length"));
+            }
+        }
+        self.heap.extend_from_slice(bytes);
+        self.len = total;
+        Ok(())
+    }
+
+    fn finish(self, strings: &mut StringArena, both_ascii: bool) -> Sid {
+        let out: &[u8] = if self.spilled {
+            &self.heap
+        } else {
+            &self.stack[..self.len]
+        };
+        if both_ascii && out.len() <= SHORT_ASCII {
+            let mut short = [0u8; SHORT_ASCII];
+            short[..out.len()].copy_from_slice(out);
+            return strings.alloc_short_ascii(short, out.len() as u8);
+        }
+        if self.spilled {
+            if both_ascii {
+                strings.adopt_ascii(self.heap)
+            } else {
+                strings.adopt_latin1(self.heap)
+            }
+        } else if both_ascii {
+            strings.adopt_ascii(self.stack[..self.len].to_vec())
+        } else {
+            strings.intern_latin1(&self.stack[..self.len])
+        }
+    }
+}
+
+fn find_lit(hay: &[u8], pat: &[u8]) -> Option<usize> {
+    if pat.len() == 1 && hay.len() < 32 {
+        return hay.iter().position(|&b| b == pat[0]);
+    }
+    crate::builtins::string_ops::find_bytes(hay, pat)
+}
+
+fn replace_literal_core(
+    vm: &mut Vm,
+    pat_id: Sid,
+    input: Sid,
+    template: Sid,
+    global: bool,
+) -> Option<R<LiteralOutcome>> {
+    if !pat_id.is_gc_managed()
+        && !template.is_gc_managed()
+        && pat_id != Sid::EMPTY
+        && template != Sid::EMPTY
+        && is_plain_ascii_byte((pat_id.0 - 1) as u8)
+        && (template.0 - 1) as u8 != b'$'
+        && vm.heap.strings.is_ascii(input)
+        && let Some(Text::Latin1(haystack)) = vm.heap.strings.text(input)
+        && haystack.len() <= SHORT_ASCII
+    {
+        let needle = (pat_id.0 - 1) as u8;
+        let rep = (template.0 - 1) as u8;
+        let input_len = haystack.len();
+        let mut buf = [0u8; SHORT_ASCII];
+        let mut last_start = usize::MAX;
+        let mut at = 0usize;
+        for (index, &byte) in haystack.iter().enumerate() {
+            if byte == needle {
+                last_start = index;
+                buf[at] = rep;
+                at += 1;
+                if !global {
+                    let tail = &haystack[index + 1..];
+                    buf[at..at + tail.len()].copy_from_slice(tail);
+                    at += tail.len();
+                    break;
+                }
+            } else {
+                buf[at] = byte;
+                at += 1;
+            }
+        }
+        if last_start == usize::MAX {
+            if let Err(error) = vm.charge_work(input_len as u64) {
+                return Some(Err(error));
+            }
+            return Some(Ok(LiteralOutcome::Miss));
+        }
+        if let Err(error) = vm.charge_work((input_len * 2) as u64) {
+            return Some(Err(error));
+        }
+        let result = vm.heap.strings.alloc_short_ascii(buf, at as u8);
+        return Some(Ok(LiteralOutcome::Hit {
+            result,
+            last: last_start as u32..(last_start + 1) as u32,
+        }));
+    }
+    let (Some(Text::Latin1(pat)), Some(Text::Latin1(with)), Some(Text::Latin1(haystack))) = (
+        vm.heap.strings.text(pat_id),
+        vm.heap.strings.text(template),
+        vm.heap.strings.text(input),
+    ) else {
+        return None;
+    };
+    if pat.is_empty() || !pat.iter().all(|&b| is_plain_ascii_byte(b)) || with.contains(&b'$') {
+        return None;
+    }
+    let input_len = haystack.len();
+    let pat_len = pat.len();
+    let Some(first) = find_lit(haystack, pat) else {
+        if let Err(error) = vm.charge_work(input_len as u64) {
+            return Some(Err(error));
+        }
+        return Some(Ok(LiteralOutcome::Miss));
+    };
+    let mut buf = match LiteralBuf::new(input_len) {
+        Ok(buf) => buf,
+        Err(error) => return Some(Err(error)),
+    };
+    let mut from = 0usize;
+    let mut pos = first;
+    let mut last_start;
+    loop {
+        if let Err(error) = buf.push(&haystack[from..pos]) {
+            return Some(Err(error));
+        }
+        if let Err(error) = buf.push(with) {
+            return Some(Err(error));
+        }
+        last_start = pos;
+        from = pos + pat_len;
+        if !global {
+            break;
+        }
+        let Some(rel) = find_lit(&haystack[from..], pat) else {
+            break;
+        };
+        pos = from + rel;
+    }
+    if let Err(error) = buf.push(&haystack[from..]) {
+        return Some(Err(error));
+    }
+    let out_len = buf.len;
+    let last = last_start as u32..(last_start + pat_len) as u32;
+    if let Err(error) = vm.charge_work((input_len + out_len) as u64) {
+        return Some(Err(error));
+    }
+    let both_ascii = vm.heap.strings.is_ascii(input) && vm.heap.strings.is_ascii(template);
+    let result = buf.finish(&mut vm.heap.strings, both_ascii);
+    Some(Ok(LiteralOutcome::Hit { result, last }))
+}
+
+/// Replaces a plain ASCII literal whose template has no `$`, skipping compilation and match
+/// lists while preserving `lastIndex`, fuel accounting, and legacy `RegExp` statics.
+pub(super) fn replace_literal(
+    vm: &mut Vm,
+    plain: PlainRx,
+    input: Sid,
+    template: Sid,
+) -> Option<R<V>> {
+    if plain.flags.0 & (Flags::IGNORE_CASE | Flags::STICKY) != 0 {
+        return None;
+    }
+    let global = plain.flags.0 & Flags::GLOBAL != 0;
+    let outcome = replace_literal_core(vm, plain.data.source, input, template, global)?;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => return Some(Err(error)),
+    };
+    if global
+        && let Err(error) =
+            store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, 0)
+    {
+        return Some(Err(error));
+    }
+    match outcome {
+        LiteralOutcome::Miss => Some(Ok(sv(input))),
+        LiteralOutcome::Hit { result, last } => {
+            legacy::record_match_only(vm, input, last.start, last.end);
+            Some(Ok(sv(result)))
+        }
+    }
+}
+
+/// Shortcuts `String.prototype.replace` for plain ASCII literals without allocating objects.
+/// Errors and unsupported cases return `Value::EMPTY` before mutating `lastIndex` or statics.
+#[inline(never)]
+pub(crate) fn replace_literal_shortcut(vm: &mut Vm, rx: V, input: Sid, template: Sid) -> V {
+    let Some(id) = rx.as_object() else {
+        return V::EMPTY;
+    };
+    let header = vm.heap.header(id);
+    let Some(proto) = vm.intrinsics.regexp_proto else {
+        return V::EMPTY;
+    };
+    if header.kind != ObjectKind::RegExp
+        || header.proto != Some(proto)
+        || header.flags & FLAG_IS_PROTO != 0
+        || header.inline_cap == 0
+        || Some(header.shape) != vm.heap.regexp_lookups.object_shape
+    {
+        return V::EMPTY;
+    }
+    let raw_li = vm.heap.inline_value(id, 0);
+    if !raw_li.is_number() {
+        return V::EMPTY;
+    }
+    let verdict = plain::protocol(vm);
+    if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::REPLACE) {
+        return V::EMPTY;
+    }
+    let Some(&data) = vm.heap.regexps.get_raw(header.payload as u32) else {
+        return V::EMPTY;
+    };
+    if data.flags_bits & RegExpData::PARSED == 0 {
+        return V::EMPTY;
+    }
+    let flags = Flags(data.flags_bits as u16);
+    if flags.0 & (Flags::IGNORE_CASE | Flags::STICKY) != 0 {
+        return V::EMPTY;
+    }
+    let global = flags.0 & Flags::GLOBAL != 0;
+    let Some(Ok(outcome)) = replace_literal_core(vm, data.source, input, template, global) else {
+        return V::EMPTY;
+    };
+    if global {
+        plain::store_inline_li(vm, id, raw_li, 0);
+    }
+    match outcome {
+        LiteralOutcome::Miss => sv(input),
+        LiteralOutcome::Hit { result, last } => {
+            legacy::record_match_only(vm, input, last.start, last.end);
+            sv(result)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::counters::{Event, total};
+    use crate::error::ErrorKind;
+
+    #[test]
+    fn meta_mask_matches_syntax_characters() {
+        for b in 0u8..=255 {
+            assert_eq!(
+                is_plain_ascii_byte(b),
+                b < 0x80 && !b"^$\\.*+?()[]{}|".contains(&b),
+                "byte {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_buf_enforces_max_string_units() {
+        let error = LiteralBuf::new(MAX_STRING_UNITS as usize + 1)
+            .err()
+            .expect("range error");
+        assert_eq!(error.kind, ErrorKind::RangeError);
+        let mut buf = LiteralBuf::new(10).expect("buf");
+        buf.len = MAX_STRING_UNITS as usize;
+        buf.spilled = true;
+        let error = buf.push(b"x").expect_err("overflow");
+        assert_eq!(error.kind, ErrorKind::RangeError);
+    }
+
+    #[test]
+    fn regexp_replace_literal_shortcut_and_guards() {
+        let source = r#"(() => {
+            const out = [];
+            out.push("a-b-c".replace(/-/g, "+"));
+            out.push("a-b-c".replace(/-/, "+"));
+            out.push("abc".replace(/-/g, "+"));
+            out.push("".replace(/-/g, "+"));
+            out.push("-".replace(/-/g, "+"));
+            out.push("0-2-4-6-8-a-c-".replace(/-/g, "+"));
+            out.push("a-b-c".replace(/-/g, ""));
+            out.push("-".replace(/-/g, ""));
+            out.push("a-".replace(/-/g, ""));
+            out.push(("a".repeat(80)).replace(/a/g, ""));
+            out.push(("a".repeat(80) + "z").replace(/a/g, ""));
+            out.push(("a".repeat(80) + "z!".repeat(4)).replace(/a/g, ""));
+            out.push("a-b-c-d-e-f-g".replace(/-/g, "0123456789ab").length);
+            out.push(("x".repeat(70) + "-y").replace(/-/g, "+").slice(68));
+            out.push("ab--cd--ef".replace(/--/g, "=="));
+            out.push("a.b".replace(/./g, "x"));
+            out.push("a-b".replace(/-/g, "$$$&"));
+            out.push("ab".replace(/(?:)/g, "-"));
+            out.push("A-a".replace(/a/gi, "x"));
+            const sy = /-/y; sy.lastIndex = 1;
+            out.push("a-b".replace(sy, "+") + ":" + sy.lastIndex);
+            out.push("caf\u00e9-a".replace(/-/g, "+"));
+            out.push("a-b".replace(/-/g, "\u00e9"));
+            out.push("a-\u03b1-b".replace(/-/g, "+"));
+            out.push("a-b".replace(/-/g, "\u03b1"));
+            /(x)(y)/.exec("xy");
+            const rg = /-/g; rg.lastIndex = 99;
+            const r1 = "a-b-c".replace(rg, "+");
+            out.push([r1, rg.lastIndex, RegExp.lastMatch, RegExp.$1, RegExp.lastParen,
+                RegExp.leftContext, RegExp.rightContext, RegExp.input].join(","));
+            const rn = /-/; rn.lastIndex = 99;
+            const r2 = "a-b-c".replace(rn, "+");
+            out.push([r2, rn.lastIndex, RegExp.lastMatch, RegExp.leftContext,
+                RegExp.rightContext].join(","));
+            const rm = /z/g; rm.lastIndex = 5;
+            const r3 = "a-b-c".replace(rm, "+");
+            out.push([r3, rm.lastIndex, RegExp.lastMatch].join(","));
+            const log = [];
+            const rObj = /-/;
+            rObj.lastIndex = { valueOf() { log.push("li"); return 0; } };
+            out.push("a-b".replace(rObj, "+") + ":" + log.join("|"));
+            let frozenErr = "";
+            try { "a-b".replace(Object.freeze(/-/g), "+"); } catch (e) { frozenErr = e.name; }
+            out.push(frozenErr);
+            const rOwn = /-/g;
+            rOwn[Symbol.replace] = () => "own";
+            out.push("a-b".replace(rOwn, "+"));
+            class SubRx extends RegExp {
+                [Symbol.replace](s, r) { log.push("sub"); return super[Symbol.replace](s, r); }
+            }
+            out.push("a-b".replace(new SubRx("-", "g"), "+") + ":" + log.join("|"));
+            let proxySeen = 0;
+            const prx = new Proxy(/-/g, {
+                get(t, k) {
+                    if (k === Symbol.replace) {
+                        proxySeen++;
+                        return (s, r) => t[Symbol.replace](s, r);
+                    }
+                    return Reflect.get(t, k, t);
+                }
+            });
+            out.push("a-b".replace(prx, "+") + ":" + proxySeen);
+            const origExec = RegExp.prototype.exec;
+            let execCalls = 0;
+            RegExp.prototype.exec = function(s) { execCalls++; return origExec.call(this, s); };
+            const rPatched = "a-b".replace(/-/g, "+");
+            RegExp.prototype.exec = origExec;
+            out.push(rPatched + ":" + execCalls);
+            const rComp = /a/g;
+            rComp.compile("-", "g");
+            out.push("a-b".replace(rComp, "+"));
+            out.push("a-b".replace(/-/g));
+            return out.join(" | ");
+        })()"#;
+        let expected = concat!(
+            "a+b+c | a+b-c | abc |  | + | 0+2+4+6+8+a+c+ | abc |  | a |  | z | z!z!z!z! | 79 | ",
+            "xx+y | ab==cd==ef | xxx | a$-b | -a-b- | x-x | a+b:2 | café+a | aéb | a+α+b | aαb | ",
+            "a+b+c,0,-,,,a-b,c,a-b-c | a+b-c,99,-,a,b-c | a-b-c,0,- | a+b:li | TypeError | own | ",
+            "a+b:li|sub | a+b:1 | a+b:2 | a+b | aundefinedb"
+        );
+        assert_eq!(
+            crate::eval_fresh(source).expect("replace_literal_shortcut"),
+            expected
+        );
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                r#"function spin(n) {
+                    let s = 0;
+                    for (let i = 0; i < n; i++) s += "a-b-c".replace(/-/g, "+").length;
+                    return s;
+                } spin(3);"#,
+            )
+            .expect("warm");
+        if !cfg!(feature = "gc_zeal") {
+            let before = total(Event::BuiltinCall);
+            assert_eq!(engine.eval_script("spin(10)").expect("spin"), "50");
+            assert_eq!(total(Event::BuiltinCall) - before, 0);
+        }
+        engine
+            .eval_script(
+                r#"var big = "a-".repeat(2000); var rx = /-/g; rx.lastIndex = 7; /(q)/.exec("q");"#,
+            )
+            .expect("fuel setup");
+        engine.realm_mut().vm.reset_fuel(100);
+        let error = engine
+            .eval_script(r#"big.replace(rx, "+")"#)
+            .expect_err("fuel");
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+        engine.realm_mut().vm.reset_fuel(u64::MAX);
+        assert_eq!(
+            engine
+                .eval_script("rx.lastIndex + ':' + RegExp.$1")
+                .expect("statics"),
+            "7:q"
+        );
+    }
+}

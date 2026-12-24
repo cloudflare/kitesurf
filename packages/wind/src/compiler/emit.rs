@@ -269,7 +269,7 @@ pub(crate) struct Compiler<'a> {
     pub(crate) private_scopes: Vec<Vec<(Atom, Atom)>>,
     /// Set when this source needs more registers than exist. See `spill.rs`.
     pub(crate) spill: bool,
-    pub(crate) lazy_store: Option<Box<crate::compiler::lazy_store::LazyStore>>,
+    pub(crate) lazy_store: Option<crate::compiler::lazy_store::LazyStore>,
     pub(crate) lazy_script: u32,
     pub(crate) lazy_origin: i64,
     pub(crate) lazy_policy: crate::compiler::lazy_store::LazyPolicy,

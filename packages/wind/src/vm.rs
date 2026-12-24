@@ -11,7 +11,8 @@ pub(crate) mod call_text;
 mod collect;
 pub(crate) use call::{
     Callback, bound_function, call_reaction_handler, closure_payload, fast_prototype,
-    is_bound_value, mark_shortcuts, unwind_bound_chain, with_callback, with_microtask_drain,
+    is_bound_value, mark_shortcuts, sort_in_loop, unwind_bound_chain, with_callback,
+    with_microtask_drain,
 };
 pub(crate) use call::instance::class_for_create;
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
@@ -59,6 +60,7 @@ pub(crate) use iter::{
 };
 pub(crate) mod lazy;
 mod loop_ops;
+mod bigint_fast;
 pub(crate) mod ops;
 pub(crate) mod plain_object;
 pub(crate) mod arguments;
@@ -69,6 +71,7 @@ pub(crate) mod property;
 pub(crate) mod property_cold;
 mod reclaim;
 mod reflect_api;
+pub(crate) mod slot;
 mod stack_guard;
 mod string_key;
 mod super_construct;
@@ -284,13 +287,14 @@ pub struct Vm {
     pub chunks: ChunkArena,
     /// The embedder's store for evicted chunks. Without one, swapped code stays unavailable.
     code_store: Option<Arc<SharedCodeStore>>,
-    pub(crate) lazy_store: Box<crate::compiler::lazy_store::LazyStore>,
+    pub(crate) lazy_store: crate::compiler::lazy_store::LazyStore,
     pub(crate) lazy_policy: crate::compiler::lazy_store::LazyPolicy,
     pub(crate) lazy_enabled: bool,
     pub(crate) lazy_compiled: u64,
     pub(crate) lazy_compiled_bytes: u64,
     // Raw BigInt limbs for long division, not GC roots.
     pub(crate) bigint_scratch: crate::builtins::bigint_div::DivisionScratch,
+    pub(crate) active_sort: Option<Box<crate::builtins::sort::machine::ActiveSort>>,
     pub intrinsics: Intrinsics,
     pub(crate) atom_prototype: Atom,
     pub(crate) atom_constructor: Atom,
@@ -299,7 +303,7 @@ pub struct Vm {
     pub(crate) array_iteration: iter::KnownIteration,
     pub regs: Vec<Value>,
     pub regs_limit: usize,
-    pub(crate) parked_gen: Option<iter::ParkedGen>,
+    pub(crate) parked_gen: iter::ParkedSlot,
     pub frames: Vec<CallFrame>,
     pub cold_frames: Vec<CallFrameCold>,
     pub handle_stack: Vec<Value>,
@@ -374,12 +378,13 @@ impl Vm {
             atoms_watermark: 0,
             chunks: ChunkArena::new(),
             code_store: None,
-            lazy_store: Box::default(),
+            lazy_store: crate::compiler::lazy_store::LazyStore::default(),
             lazy_policy: crate::compiler::lazy_store::LazyPolicy::default(),
             lazy_enabled: false,
             lazy_compiled: 0,
             lazy_compiled_bytes: 0,
             bigint_scratch: crate::builtins::bigint_div::DivisionScratch::default(),
+            active_sort: None,
             intrinsics: Intrinsics::default(),
             atom_prototype: Atom::PROTOTYPE,
             atom_constructor: Atom::CONSTRUCTOR,
@@ -388,7 +393,7 @@ impl Vm {
             array_iteration: None,
             regs: Vec::new(),
             regs_limit: 0,
-            parked_gen: None,
+            parked_gen: iter::ParkedSlot::empty(),
             frames: Vec::new(),
             cold_frames: Vec::new(),
             handle_stack: Vec::new(),
@@ -856,7 +861,7 @@ impl Vm {
     fn run_top_frame(&mut self, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
         self.safe_point(host);
         loop {
-            let RunStep::Return(value) = self.run_u32(host) else {
+            let RunStep::Return(value) = self.run_bytecode(host) else {
                 continue;
             };
             if self.pending_error.is_some() || self.pending_throw.is_some() {

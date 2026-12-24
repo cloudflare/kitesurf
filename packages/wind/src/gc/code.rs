@@ -62,6 +62,11 @@ impl Code<'_> {
             }
         });
         let freed = chunks.sweep(&reached, lazy);
+        if freed > 0 {
+            crate::heap::literal_sites::drop_dead_literal_chunks(heap, |chunk| {
+                reached.is_live(chunk)
+            });
+        }
         heap.external.set_code_bytes(chunks.page_bytes());
         freed
     }

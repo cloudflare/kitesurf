@@ -85,8 +85,11 @@ pub enum ElementsKind {
     /// Dense boxed values; holes are `Value::EMPTY`.
     PackedValues(Vec<Value>),
     /// Sparse index-to-value map.
-    Sparse(SparseElements),
+    Sparse(Box<SparseElements>),
 }
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<Option<ElementsKind>>() == 16);
 
 fn insert_value_at(data: &mut Vec<Value>, index: u32, value: Value) {
     let position = index as usize;
@@ -129,7 +132,10 @@ impl super::arena::BufferBytes for ElementsKind {
             Self::PackedI32(data) => data.capacity() * core::mem::size_of::<i32>(),
             Self::PackedF64(data) => data.capacity() * core::mem::size_of::<f64>(),
             Self::PackedValues(data) => data.capacity() * core::mem::size_of::<Value>(),
-            Self::Sparse(map) => map.capacity() * (core::mem::size_of::<(u32, Value)>() + 1),
+            Self::Sparse(map) => {
+                core::mem::size_of::<SparseElements>()
+                    + map.capacity() * (core::mem::size_of::<(u32, Value)>() + 1)
+            }
         }
     }
 }
@@ -272,7 +278,7 @@ impl ElementsKind {
 
     /// Converts dense storage into a sparse map with a logical array length.
     pub fn into_sparse(self, length: u32) -> Self {
-        let mut map = SparseElements::with_len(length);
+        let mut map = Box::new(SparseElements::with_len(length));
         match self {
             Self::Empty => {}
             Self::PackedI32(data) => {
@@ -381,6 +387,8 @@ impl ElementsKind {
 #[derive(Clone, Debug, Default)]
 pub struct ElementsArena {
     pub(super) slots: Arena<ElementsKind>,
+    #[cfg(any(test, debug_assertions))]
+    shared: rustc_hash::FxHashSet<u32>,
 }
 
 impl ElementsArena {
@@ -388,6 +396,43 @@ impl ElementsArena {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Builds a zero-allocation placeholder arena for the static VM swap slot.
+    /// Avoids allocating sentinel slot zero before swapping the active VM in.
+    #[cold]
+    pub(crate) fn empty_placeholder() -> Self {
+        Self {
+            slots: Arena::empty_placeholder(),
+            #[cfg(any(test, debug_assertions))]
+            shared: rustc_hash::FxHashSet::default(),
+        }
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    #[inline(always)]
+    fn assert_mutable(&self, id: ElementsId) {
+        assert!(
+            !self.shared.contains(&id.raw()),
+            "mutating shared elements {id:?}"
+        );
+    }
+
+    #[cfg(not(any(test, debug_assertions)))]
+    #[inline(always)]
+    fn assert_mutable(&self, _id: ElementsId) {}
+
+    /// Marks an elements buffer as shared with the hidden owner array of a cached result.
+    /// Cleared by the owner's free path; every other mutable access panics in checked builds.
+    #[cfg(any(test, debug_assertions))]
+    #[inline(always)]
+    pub(crate) fn mark_shared(&mut self, id: ElementsId) {
+        self.shared.insert(id.raw());
+    }
+
+    /// Release builds keep no shared-element guard state.
+    #[cfg(not(any(test, debug_assertions)))]
+    #[inline(always)]
+    pub(crate) fn mark_shared(&mut self, _id: ElementsId) {}
 
     /// Allocates an elements buffer.
     #[inline]
@@ -404,6 +449,7 @@ impl ElementsArena {
     /// Mutably borrows the elements buffer at `id`.
     #[inline(always)]
     pub fn get_mut(&mut self, id: ElementsId) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
+        self.assert_mutable(id);
         self.slots.get_raw_mut(id.raw())
     }
 
@@ -415,6 +461,7 @@ impl ElementsArena {
         id: ElementsId,
         index: u32,
     ) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
+        self.assert_mutable(id);
         self.slots.get_raw_mut_at(id.raw(), index as usize)
     }
 
@@ -427,6 +474,7 @@ impl ElementsArena {
         index: u32,
         value: Value,
     ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
+        self.assert_mutable(id);
         self.slots
             .get_raw_mut_storing_at(id.raw(), index as usize, value)
     }
@@ -437,6 +485,7 @@ impl ElementsArena {
         &mut self,
         id: ElementsId,
     ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
+        self.assert_mutable(id);
         self.slots.get_raw_mut_storing(id.raw(), Value::UNDEFINED)
     }
 
@@ -446,6 +495,7 @@ impl ElementsArena {
         &mut self,
         id: ElementsId,
     ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
+        self.assert_mutable(id);
         self.slots.get_raw_mut_same_bytes(id.raw())
     }
 
@@ -453,6 +503,7 @@ impl ElementsArena {
     /// nothing for the collector, so loops over them must not pay for telling it.
     #[inline(always)]
     pub(crate) fn overwrite(&mut self, id: ElementsId, index: u32, value: Value) -> Option<()> {
+        self.assert_mutable(id);
         let position = index as usize;
         match self.slots.slot_mut(id.raw())? {
             ElementsKind::PackedF64(data) => *data.get_mut(position)? = value.as_f64()?,
@@ -475,48 +526,54 @@ impl ElementsArena {
     /// Appends one dense value in place when the current buffer has spare capacity and matches its
     /// representation. Growth, promotion and `Empty` fall back to `get_mut_at` for byte accounting.
     #[inline(always)]
-    pub(crate) fn push_one(&mut self, id: ElementsId, value: Value) -> Option<u32> {
+    pub(crate) fn push_one(&mut self, id: ElementsId, value: Value) -> Value {
+        self.assert_mutable(id);
         let raw = id.raw();
         let max = MAX_DENSE_ARRAY_LEN as usize;
-        match self.slots.slot_mut(raw)? {
+        let Some(slot) = self.slots.slot_mut(raw) else {
+            return Value::EMPTY;
+        };
+        match slot {
             ElementsKind::PackedI32(data)
                 if value.is_i32() && data.len() < data.capacity() && data.len() < max =>
             {
                 data.push(value.as_i32_unchecked());
-                return Some(data.len() as u32);
+                return Value::from_i32(data.len() as i32);
             }
             ElementsKind::PackedF64(data)
                 if value.is_number() && data.len() < data.capacity() && data.len() < max =>
             {
                 data.push(value.as_f64().unwrap_or(f64::NAN));
-                return Some(data.len() as u32);
+                return Value::from_i32(data.len() as i32);
             }
             ElementsKind::PackedValues(data)
                 if data.len() < data.capacity() && data.len() < max =>
             {
                 let at = data.len();
                 data.push(value);
-                let len = data.len() as u32;
+                let len = data.len() as i32;
                 if value.is_gc_managed() {
                     self.slots.note_write_at(raw, at);
                 }
-                return Some(len);
+                return Value::from_i32(len);
             }
-            ElementsKind::Sparse(_) => return None,
+            ElementsKind::Sparse(_) => return Value::EMPTY,
             _ => {}
         }
         self.push_one_grow(id, value)
     }
 
     #[inline(never)]
-    fn push_one_grow(&mut self, id: ElementsId, value: Value) -> Option<u32> {
+    fn push_one_grow(&mut self, id: ElementsId, value: Value) -> Value {
         let len = self.len(id);
         if len >= MAX_DENSE_ARRAY_LEN {
-            return None;
+            return Value::EMPTY;
         }
-        let mut kind = self.get_mut_at(id, len)?;
+        let Some(mut kind) = self.get_mut_at(id, len) else {
+            return Value::EMPTY;
+        };
         match &mut *kind {
-            ElementsKind::Sparse(_) => return None,
+            ElementsKind::Sparse(_) => return Value::EMPTY,
             ElementsKind::Empty if value.is_i32() => {
                 let mut data = Vec::with_capacity(4);
                 data.push(value.as_i32_unchecked());
@@ -534,7 +591,7 @@ impl ElementsArena {
             }
             other => other.set(len, value),
         }
-        Some(len + 1)
+        Value::from_i32((len + 1) as i32)
     }
 
     /// Fills a slot below `len` or appends at `len` without `ArenaMut` when capacity and kind
@@ -546,6 +603,7 @@ impl ElementsArena {
         index: u32,
         value: Value,
     ) -> Option<bool> {
+        self.assert_mutable(id);
         let raw = id.raw();
         let pos = index as usize;
         let max = MAX_DENSE_ARRAY_LEN as usize;
@@ -596,7 +654,8 @@ impl ElementsArena {
             return None;
         }
         if index == len {
-            return self.push_one_grow(id, value).map(|_| true);
+            let pushed = self.push_one_grow(id, value);
+            return (!pushed.is_empty()).then_some(true);
         }
         Some(self.set_elem(id, index, value))
     }
@@ -604,6 +663,20 @@ impl ElementsArena {
     /// Frees the elements buffer at `id`.
     #[inline]
     pub fn free(&mut self, id: ElementsId) -> Option<ElementsKind> {
+        #[cfg(any(test, debug_assertions))]
+        assert!(
+            !self.shared.contains(&id.raw()),
+            "freeing shared elements {id:?}"
+        );
+        self.slots.free_raw(id.raw())
+    }
+
+    /// Frees a buffer that its object owns, clearing any shared marker left by the owner.
+    /// Ordinary objects and hidden owner arrays both use this path.
+    #[inline(always)]
+    pub fn free_owner(&mut self, id: ElementsId) -> Option<ElementsKind> {
+        #[cfg(any(test, debug_assertions))]
+        self.shared.remove(&id.raw());
         self.slots.free_raw(id.raw())
     }
 
@@ -677,5 +750,64 @@ impl ElementsArena {
         self.get_mut(id)
             .map(|mut kind| kind.promote_to_values())
             .unwrap_or(false)
+    }
+}
+
+impl super::Heap {
+    /// Returns an exclusively owned `ElementsId` for `id`, copying shared storage on first write.
+    /// Never allocates an object, so callers need no extra roots even under `gc_zeal`.
+    #[inline]
+    pub(crate) fn own_elements(&mut self, id: crate::value::ObjectId) -> Option<ElementsId> {
+        let header = self.header(id);
+        let elements = header.elements?;
+        if header.flags & super::FLAG_SHARED_ELEMENTS != 0 {
+            return Some(self.unshare_elements(id, header, elements));
+        }
+        Some(elements)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unshare_elements(
+        &mut self,
+        id: crate::value::ObjectId,
+        mut header: super::ObjHeader,
+        shared: ElementsId,
+    ) -> ElementsId {
+        let copy = self
+            .elements
+            .get(shared)
+            .cloned()
+            .unwrap_or(ElementsKind::Empty);
+        let owned = self.alloc_elements(copy);
+        header.elements = Some(owned);
+        header.flags &= !super::FLAG_SHARED_ELEMENTS;
+        header.payload = 0;
+        self.set_header(id, &header);
+        owned
+    }
+
+    /// Allocates a 4-slot dense buffer holding `value` and attaches it to an empty array.
+    /// Allocates no object cell and records the write barrier via `set_header`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn attach_first_element(&mut self, id: crate::value::ObjectId, value: Value) {
+        let kind = if value.is_i32() {
+            let mut data = Vec::with_capacity(4);
+            data.push(value.as_i32_unchecked());
+            ElementsKind::PackedI32(data)
+        } else if value.is_f64() {
+            let mut data = Vec::with_capacity(4);
+            data.push(value.as_f64_unchecked());
+            ElementsKind::PackedF64(data)
+        } else {
+            let mut data = Vec::with_capacity(4);
+            data.push(value);
+            ElementsKind::PackedValues(data)
+        };
+        let elements = self.alloc_elements(kind);
+        let mut header = self.header(id);
+        header.elements = Some(elements);
+        self.set_header(id, &header);
     }
 }

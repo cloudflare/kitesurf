@@ -29,20 +29,20 @@ use crate::builtins::meta::{
 use crate::builtins::symbol::{SYMBOL_ITERATOR, SYMBOL_SPECIES};
 use crate::builtins::{R, arg, ctor, err, make_array_owned, method, with_roots};
 use crate::error::ErrorKind;
-use crate::heap::{Entry, MapData, ObjHeader, ObjectKind, SetData, SlabClass};
+use crate::heap::{Entry, ObjHeader, ObjectKind, SetData, SlabClass};
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{NativeFnPtr, Vm, array_from_values, get_property, set_element, with_callback};
-use keyed::{canonical_key, clear, lookup, map_store, next_entry, remove, set_add_value, size};
+use keyed::{canonical_key, clear, lookup, map_store_obj, next_entry, remove, set_add_obj, size};
 use set_ops::{
     set_difference, set_intersection, set_is_disjoint_from, set_is_subset_of, set_is_superset_of,
     set_symmetric_difference, set_union,
 };
 use weak::{
     ACCESSOR_FLAGS, HIDDEN_ITER_PROTO, Host, MAP_ENTRIES, MAP_KEYS, MAP_VALUES, METHOD_FLAGS,
-    SET_ENTRIES, SET_VALUES, bool_value, can_be_held_weakly, create_dict_proto, ctor_proto,
-    global_proto, hidden_slot_atom, is_callable_value, require_new, set_dict_entry, this_payload,
-    weak_map_get_value, weak_map_key_error, weak_map_store,
+    SET_ENTRIES, SET_VALUES, bool_value, can_be_held_weakly, create_shaped_proto, ctor_proto,
+    global_proto, hidden_slot_atom, is_callable_value, require_new, set_proto_entry,
+    this_object_payload, this_payload, weak_map_get_value, weak_map_key_error, weak_map_store,
 };
 
 type MapEntry = (Value, Value);
@@ -52,12 +52,13 @@ fn has_entry<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
 }
 
 fn alloc_map_instance(vm: &mut Vm, proto: ObjectId) -> Value {
-    let raw = vm.heap.maps.alloc_raw(MapData::default());
-    vm.heap.notice_buffers();
-    weak::alloc_payload_object(vm, ObjectKind::Map, proto, raw)
+    weak::alloc_payload_object(vm, ObjectKind::Map, proto, 0)
 }
 
 fn alloc_set_instance(vm: &mut Vm, proto: ObjectId, data: SetData) -> Value {
+    if data.len() == 0 && data.entries().is_empty() {
+        return weak::alloc_payload_object(vm, ObjectKind::Set, proto, 0);
+    }
     let raw = vm.heap.sets.alloc_raw(data);
     vm.heap.notice_buffers();
     weak::alloc_payload_object(vm, ObjectKind::Set, proto, raw)
@@ -116,8 +117,8 @@ fn map_get(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
 }
 
 fn map_set(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Map, "Map.prototype.set")?;
-    map_store(vm, p, arg(args, 0), arg(args, 1));
+    let (id, p) = this_object_payload(vm, this, ObjectKind::Map, "Map.prototype.set")?;
+    map_store_obj(vm, id, p, arg(args, 0), arg(args, 1));
     Ok(this)
 }
 
@@ -139,20 +140,20 @@ fn map_clear(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<Value
 
 #[rustfmt::skip]
 fn map_get_or_insert(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Map, "Map.prototype.getOrInsert")?;
+    let (id, p) = this_object_payload(vm, this, ObjectKind::Map, "Map.prototype.getOrInsert")?;
     let key = canonical_key(arg(args, 0)); let value = arg(args, 1);
     if let Some(found) = map_value(vm, p, key) { return Ok(found); }
-    map_store(vm, p, key, value); Ok(value)
+    map_store_obj(vm, id, p, key, value); Ok(value)
 }
 
 #[rustfmt::skip]
 fn map_get_or_insert_computed(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Map, "Map.prototype.getOrInsertComputed")?;
+    let (id, p) = this_object_payload(vm, this, ObjectKind::Map, "Map.prototype.getOrInsertComputed")?;
     let callback = arg(args, 1);
     if !is_callable_value(vm, callback) { return Err(err(ErrorKind::TypeError, "getOrInsertComputed callback is not callable")); }
     let key = canonical_key(arg(args, 0));
     if let Some(found) = map_value(vm, p, key) { return Ok(found); }
-    with_roots(vm, |vm| { vm.root_temp(key); let value = vm.call_value(callback, Value::UNDEFINED, &[key], host)?; vm.root_temp(value); map_store(vm, p, key, value); Ok(value) })
+    with_roots(vm, |vm| { vm.root_temp(key); let value = vm.call_value(callback, Value::UNDEFINED, &[key], host)?; vm.root_temp(value); let fresh = vm.heap.header(id).payload as u32; map_store_obj(vm, id, fresh, key, value); Ok(value) })
 }
 
 #[rustfmt::skip]
@@ -175,8 +176,8 @@ fn weak_map_get_or_insert_computed(vm: &mut Vm, host: Host<'_>, this: Value, arg
 }
 
 fn set_add(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let p = this_payload(vm, this, ObjectKind::Set, "Set.prototype.add")?;
-    set_add_value(vm, p, arg(args, 0));
+    let (id, p) = this_object_payload(vm, this, ObjectKind::Set, "Set.prototype.add")?;
+    set_add_obj(vm, id, p, arg(args, 0));
     Ok(this)
 }
 
@@ -391,7 +392,6 @@ fn map_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
         let Some(map_id) = map_value.as_object() else {
             return Err(err(ErrorKind::InternalError, "Map allocation failed"));
         };
-        let payload = vm.heap.header(map_id).payload as u32;
         let mut index = 0i32;
         for_each_iterable(vm, host, items, |vm, host, item| {
             let mapped = vm.call_value(
@@ -406,7 +406,7 @@ fn map_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
             vm.root_temp(item);
             vm.root_temp(mapped);
             vm.root_temp(key);
-            let result = group_into_map(vm, host, payload, key, item);
+            let result = group_into_map(vm, host, map_id, key, item);
             vm.exit_roots(inner);
             result
         })
@@ -415,7 +415,8 @@ fn map_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
     outcome.map(|()| map_value)
 }
 
-fn group_into_map(vm: &mut Vm, host: Host<'_>, payload: u32, key: Value, item: Value) -> R<()> {
+fn group_into_map(vm: &mut Vm, host: Host<'_>, map_id: ObjectId, key: Value, item: Value) -> R<()> {
+    let payload = vm.heap.header(map_id).payload as u32;
     if let Some(group) = map_value(vm, payload, key)
         && let Some(group_id) = group
             .as_object()
@@ -426,7 +427,7 @@ fn group_into_map(vm: &mut Vm, host: Host<'_>, payload: u32, key: Value, item: V
         return Ok(());
     }
     let group = make_array_owned(vm, vec![item])?;
-    map_store(vm, payload, key, group);
+    map_store_obj(vm, map_id, payload, key, group);
     Ok(())
 }
 
@@ -490,9 +491,9 @@ fn install_proto(
     let native = Value::from_object(native_id);
     for &name in names {
         let atom = vm.atoms.intern(name);
-        set_dict_entry(vm, proto, atom, METHOD_FLAGS, native);
+        set_proto_entry(vm, proto, atom, METHOD_FLAGS, native);
     }
-    set_dict_entry(vm, proto, symbol, METHOD_FLAGS, native);
+    set_proto_entry(vm, proto, symbol, METHOD_FLAGS, native);
     let get_name = "get size";
     let get_atom = vm.atoms.intern(get_name);
     let Some(getter_id) =
@@ -502,16 +503,16 @@ fn install_proto(
     };
     let getter = Value::from_object(getter_id);
     let atom = vm.atoms.intern("size");
-    set_dict_entry(vm, proto, atom, ACCESSOR_FLAGS, getter);
+    set_proto_entry(vm, proto, atom, ACCESSOR_FLAGS, getter);
     let hidden = hidden_slot_atom(vm, HIDDEN_ITER_PROTO);
-    set_dict_entry(
+    set_proto_entry(
         vm,
         proto,
         hidden,
         crate::shape::PropertyFlags::NONE,
         Value::from_object(hidden_proto),
     );
-    set_dict_entry(vm, proto, Atom::CONSTRUCTOR, METHOD_FLAGS, ctor_value);
+    set_proto_entry(vm, proto, Atom::CONSTRUCTOR, METHOD_FLAGS, ctor_value);
 }
 
 #[rustfmt::skip]
@@ -537,7 +538,7 @@ fn install_iter_proto(vm: &mut Vm, proto: ObjectId, next: NativeFnPtr, tag: &str
     else {
         return;
     };
-    set_dict_entry(vm, proto, crate::atom::Atom::NEXT, METHOD_FLAGS, Value::from_object(native_id));
+    set_proto_entry(vm, proto, crate::atom::Atom::NEXT, METHOD_FLAGS, Value::from_object(native_id));
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     let tag_value = crate::builtins::sval(vm, tag);
     let _ = crate::builtins::object::define_data(
@@ -563,11 +564,11 @@ fn install_all(vm: &mut Vm) {
         .and_then(Value::as_object);
     let symbol = Atom::from_symbol(sym);
     for (index, &(name, ctor_fn)) in COLLECTION_CTORS.iter().enumerate() {
-        let proto = create_dict_proto(vm, object_proto);
+        let proto = create_shaped_proto(vm, object_proto);
         vm.root_temp(Value::from_object(proto));
         let ctor_value = ctor(vm, &mut host, name, ctor_fn, Some(proto));
         vm.root_temp(ctor_value);
-        let iter_proto = create_dict_proto(vm, iterator_proto.or(object_proto));
+        let iter_proto = create_shaped_proto(vm, iterator_proto.or(object_proto));
         vm.root_temp(Value::from_object(iter_proto));
         install_proto(vm, &mut host, proto, ctor_value, index, symbol, iter_proto);
         install_species(vm, ctor_value, proto);

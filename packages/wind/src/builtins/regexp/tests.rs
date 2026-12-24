@@ -629,3 +629,120 @@ fn regexp_to_string_keeps_lone_surrogates() {
     );
     check("new RegExp('a').toString()", "/a/");
 }
+
+#[test]
+fn pattern_id_cache_isolates_heaps_and_invalidates_after_gc() {
+    let mut first = crate::Engine::new().expect("engine");
+    let mut second = crate::Engine::new().expect("engine");
+    assert_eq!(
+        first.eval_script("/^abc$/.test('abc')").expect("first"),
+        "true"
+    );
+    assert_eq!(
+        second.eval_script("/^xyz$/.test('abc')").expect("second"),
+        "false"
+    );
+
+    let snapshot = crate::realm::RealmSnapshot::build().expect("snapshot");
+    let mut snap_a = crate::Engine::from_snapshot(&snapshot);
+    let mut snap_b = crate::Engine::from_snapshot(&snapshot);
+    assert_eq!(
+        snap_a.realm().vm.heap.gc_count(),
+        snap_b.realm().vm.heap.gc_count()
+    );
+    assert_ne!(snap_a.realm().vm.heap.id(), snap_b.realm().vm.heap.id());
+    let source_a = snap_a.realm_mut().vm.heap.alloc_latin1(b"abc");
+    let source_b = snap_b.realm_mut().vm.heap.alloc_latin1(b"xyz");
+    assert_eq!(source_a, source_b);
+    let flags = crate::parser::RegExpFlags(0);
+    let compiled_a =
+        super::engine::compile(&mut snap_a.realm_mut().vm, source_a, flags).expect("compile abc");
+    let compiled_b =
+        super::engine::compile(&mut snap_b.realm_mut().vm, source_b, flags).expect("compile xyz");
+    let vm_a = &mut snap_a.realm_mut().vm;
+    let abc_a = vm_a.heap.alloc_latin1(b"abc");
+    let xyz_a = vm_a.heap.alloc_latin1(b"xyz");
+    assert!(
+        compiled_a
+            .exec_heap_fuel(vm_a, abc_a, 0)
+            .expect("match")
+            .is_some()
+    );
+    assert!(
+        compiled_a
+            .exec_heap_fuel(vm_a, xyz_a, 0)
+            .expect("miss")
+            .is_none()
+    );
+    let vm_b = &mut snap_b.realm_mut().vm;
+    let abc_b = vm_b.heap.alloc_latin1(b"abc");
+    let xyz_b = vm_b.heap.alloc_latin1(b"xyz");
+    assert!(
+        compiled_b
+            .exec_heap_fuel(vm_b, xyz_b, 0)
+            .expect("match")
+            .is_some()
+    );
+    assert!(
+        compiled_b
+            .exec_heap_fuel(vm_b, abc_b, 0)
+            .expect("miss")
+            .is_none()
+    );
+
+    let mut vm = crate::vm::Vm::new();
+    let source = vm.heap.alloc_latin1(b"ab");
+    let compiled = super::engine::compile(&mut vm, source, flags).expect("compile ab");
+    drop(compiled);
+    let before = vm.heap.gc_count();
+    vm.collect_young(&mut crate::DefaultHost);
+    assert!(vm.heap.gc_count() > before);
+    assert!(vm.heap.strings.get(source).is_none());
+    let reused = vm.heap.alloc_latin1(b"cd");
+    assert_eq!(reused, source);
+    let compiled = super::engine::compile(&mut vm, reused, flags).expect("compile cd");
+    let ab = vm.heap.alloc_latin1(b"ab");
+    let cd = vm.heap.alloc_latin1(b"cd");
+    assert!(
+        compiled
+            .exec_heap_fuel(&mut vm, ab, 0)
+            .expect("miss")
+            .is_none()
+    );
+    assert!(
+        compiled
+            .exec_heap_fuel(&mut vm, cd, 0)
+            .expect("match")
+            .is_some()
+    );
+
+    let mut engine = crate::Engine::new().expect("engine");
+    assert_eq!(
+        engine
+            .eval_script("new RegExp('a' + 'b').test('ab')")
+            .expect("latin1"),
+        "true"
+    );
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("new RegExp('c' + 'd').test('ab')")
+            .expect("miss"),
+        "false"
+    );
+    assert_eq!(
+        engine
+            .eval_script("new RegExp('c' + 'd').test('cd')")
+            .expect("hit"),
+        "true"
+    );
+    assert_eq!(
+        engine
+            .eval_script(r"new RegExp('\u2603').test('\u2603')")
+            .expect("utf16"),
+        "true"
+    );
+}

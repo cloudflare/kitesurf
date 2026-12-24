@@ -71,16 +71,6 @@ impl GetterEntry {
 }
 
 #[derive(Clone, Copy)]
-struct TypedLengthEntry {
-    proto: u32,
-    epoch: u32,
-}
-
-impl TypedLengthEntry {
-    const EMPTY: Self = Self { proto: 0, epoch: 0 };
-}
-
-#[derive(Clone, Copy)]
 pub(crate) enum Found {
     Data(Value),
     Accessor(Accessor),
@@ -120,18 +110,34 @@ impl Addition {
     };
 }
 
+const NO_SLOT: u32 = u32::MAX;
+
+#[inline(always)]
+fn pack_slot(slot: Option<PropSlot>) -> u32 {
+    let Some(slot) = slot else { return NO_SLOT };
+    u32::from(slot.offset) | (u32::from(slot.flags.0) << 16)
+}
+
+#[inline(always)]
+fn unpack_slot(packed: u32) -> Option<PropSlot> {
+    (packed != NO_SLOT).then_some(PropSlot {
+        offset: packed as u16,
+        flags: crate::shape::PropertyFlags((packed >> 16) as u8),
+    })
+}
+
 /// Where a shape has a property, if at all. A shape never changes and no other one gets its
 /// number, so unlike everything else here this never becomes wrong.
 #[derive(Clone, Copy)]
 pub(super) struct Place {
     pub(super) subject: u64,
-    slot: Option<PropSlot>,
+    slot: u32,
 }
 
 impl Place {
     const EMPTY: Self = Self {
         subject: 0,
-        slot: None,
+        slot: NO_SLOT,
     };
 }
 
@@ -168,9 +174,9 @@ pub(crate) struct ProtoCache {
     additions: Option<Box<[Addition]>>,
     pub(super) places: Option<Box<[Place]>>,
     pub(super) indices: [Indices; INDEX_CHAINS],
-    pub(super) plain_array_epoch: Option<u32>,
+    pub(super) dv_byte_length_epoch: u64,
     getters: Option<Box<[GetterEntry]>>,
-    typed_lengths: Option<Box<[TypedLengthEntry]>>,
+    typed_lengths: Option<Box<[u64; TYPED_LENGTHS]>>,
     getter_misses: u64,
 }
 
@@ -193,7 +199,7 @@ impl ProtoCache {
             additions: None,
             places: None,
             indices: [Indices::EMPTY; INDEX_CHAINS],
-            plain_array_epoch: None,
+            dv_byte_length_epoch: u64::MAX,
             getters: None,
             typed_lengths: None,
             getter_misses: 0,
@@ -214,9 +220,11 @@ impl ProtoCache {
         clear_table(&mut self.additions, Addition::EMPTY);
         clear_table(&mut self.places, Place::EMPTY);
         self.indices.fill(Indices::EMPTY);
-        self.plain_array_epoch = None;
+        self.dv_byte_length_epoch = u64::MAX;
         clear_table(&mut self.getters, GetterEntry::EMPTY);
-        clear_table(&mut self.typed_lengths, TypedLengthEntry::EMPTY);
+        if let Some(entries) = self.typed_lengths.as_deref_mut() {
+            entries.fill(0);
+        }
         self.getter_misses = 0;
     }
 
@@ -267,26 +275,59 @@ pub(super) fn index_of(id: u32, atom: Atom) -> usize {
 
 /// Finds a property of a shape. A site that has met more shapes than it can hold asks this
 /// every time, and searching the shape itself takes several times as long.
-#[inline]
-pub(crate) fn place(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot> {
+#[inline(never)]
+fn place_packed(vm: &mut Vm, shape: ShapeId, atom: Atom) -> u32 {
     if !shape.is_dynamic() {
-        return None;
+        return NO_SLOT;
     }
     let subject = subject(shape.0, atom);
     let index = index_of(shape.0, atom) & !1;
     if let Some(places) = vm.proto_cache.places.as_deref() {
-        for way in [index, index ^ 1] {
-            let known = places[way];
-            if known.subject == subject {
-                return known.slot;
-            }
+        let first = places[index];
+        if first.subject == subject {
+            return first.slot;
+        }
+        let second = places[index ^ 1];
+        if second.subject == subject {
+            return second.slot;
         }
     }
-    let slot = vm.heap.shapes.lookup(shape, atom);
+    place_miss(vm, shape, atom, subject, index)
+}
+
+#[cold]
+#[inline(never)]
+fn place_miss(vm: &mut Vm, shape: ShapeId, atom: Atom, subject: u64, index: usize) -> u32 {
+    let slot = pack_slot(vm.heap.shapes.lookup(shape, atom));
     let places = table::<Place, ENTRIES>(&mut vm.proto_cache.places, Place::EMPTY);
-    places[index ^ 1] = places[index];
+    let prev = places[index].subject;
+    if prev != 0 && prev != subject {
+        places[index ^ 1] = places[index];
+    }
     places[index] = Place { subject, slot };
     slot
+}
+
+#[inline(always)]
+pub(crate) fn place(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot> {
+    unpack_slot(place_packed(vm, shape, atom))
+}
+
+#[inline(always)]
+pub(crate) fn probe_place(vm: &Vm, shape: ShapeId, atom: Atom) -> Option<Option<PropSlot>> {
+    if !shape.is_dynamic() {
+        return Some(None);
+    }
+    let places = vm.proto_cache.places.as_deref()?;
+    let subject = subject(shape.0, atom);
+    let index = index_of(shape.0, atom) & !1;
+    for way in [index, index ^ 1] {
+        let known = places[way];
+        if known.subject == subject {
+            return Some(unpack_slot(known.slot));
+        }
+    }
+    None
 }
 
 #[inline(never)]
@@ -389,6 +430,15 @@ pub(crate) fn probe_getter(vm: &Vm, start: ObjectId, atom: Atom) -> Option<Value
     (found.getter.to_bits() != found.setter.to_bits()).then_some(found.getter)
 }
 
+/// Returns the cached getter and whether it lives above `start` when the epoch matches.
+/// Keeps direct `DataView.prototype.byteLength` caching scoped to `DataView.prototype` itself.
+#[inline(always)]
+pub(crate) fn probe_getter_entry(vm: &Vm, start: ObjectId, atom: Atom) -> Option<(Value, bool)> {
+    let entry = probe_entry::<Accessor, ACCESSORS>(vm, &vm.proto_cache.accessors, start, atom)?;
+    let valid = entry.value.getter.to_bits() != entry.value.setter.to_bits();
+    valid.then_some((entry.value.getter, entry.key.above))
+}
+
 pub(crate) fn note_getter_miss(vm: &mut Vm) {
     vm.proto_cache.getter_misses = vm.proto_cache.getter_misses.wrapping_add(1);
 }
@@ -418,6 +468,43 @@ pub(crate) fn accessor_target_at(
         (id, vm.heap.shapes.own_accessor_epoch())
     } else {
         let proto = header.proto?;
+        let above = entry.flags & ACCESSOR_ABOVE != 0;
+        (proto, epoch(vm, proto, above))
+    };
+    if entry.subject != subject(holder.raw(), atom) || entry.epoch != current_epoch {
+        return None;
+    }
+    match entry.target {
+        FastTarget::None => None,
+        FastTarget::Js(target) => {
+            (entry.code_epoch == vm.chunks.evictions()).then_some(FastTarget::Js(target))
+        }
+        FastTarget::Native(index) => Some(FastTarget::Native(index)),
+    }
+}
+
+/// Validates a cached accessor for an ordinary receiver from its first header word alone.
+/// Avoids copying a 32-byte `ObjHeader` on monomorphic getter and setter hits.
+#[inline(always)]
+pub(crate) fn accessor_target_ordinary(
+    vm: &Vm,
+    word0: u64,
+    id: ObjectId,
+    atom: Atom,
+    pair_base: u32,
+    is_setter: bool,
+) -> Option<FastTarget> {
+    let slot = if is_setter { pair_base ^ 1 } else { pair_base };
+    let entry = vm.proto_cache.getters.as_deref()?.get(slot as usize)?;
+    let shape = ShapeId(word0 as u32);
+    let expected = u8::from(shape == ShapeId::DICT) | if is_setter { ACCESSOR_SETTER } else { 0 };
+    if entry.flags & (ACCESSOR_OWN | ACCESSOR_SETTER) != expected {
+        return None;
+    }
+    let (holder, current_epoch) = if entry.flags & ACCESSOR_OWN != 0 {
+        (id, vm.heap.shapes.own_accessor_epoch())
+    } else {
+        let proto = ObjectId::from_raw((word0 >> 32) as u32)?;
         let above = entry.flags & ACCESSOR_ABOVE != 0;
         (proto, epoch(vm, proto, above))
     };
@@ -610,7 +697,7 @@ fn probe_or_search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
 
 #[inline(never)]
 fn search_value(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
-    match search(vm, start, atom) {
+    match search_after_entries_miss(vm, start, atom) {
         Some(Found::Data(value)) => value,
         _ => Value::EMPTY,
     }
@@ -621,6 +708,11 @@ fn search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Found> {
     if let Some(value) = probe::<Value, ENTRIES>(vm, &vm.proto_cache.entries, start, atom) {
         return Some(Found::Data(value));
     }
+    search_after_entries_miss(vm, start, atom)
+}
+
+#[inline(never)]
+fn search_after_entries_miss(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Found> {
     if let Some(accessor) = probe::<Accessor, ACCESSORS>(vm, &vm.proto_cache.accessors, start, atom)
     {
         return Some(Found::Accessor(accessor));
@@ -671,27 +763,29 @@ fn resolve(vm: &Vm, start: ObjectId, atom: Atom) -> Option<(Option<ObjectId>, Fo
     Some((None, Found::Data(Value::UNDEFINED)))
 }
 
+#[inline(always)]
+fn typed_length_key(proto: ObjectId, epoch: u32) -> u64 {
+    u64::from(proto.raw()) | (u64::from(epoch) << 32)
+}
+
 /// Records that `proto` inherits `length` from the original getter at the current epoch.
 /// The whole chain up to `owner` is watched so any mutation invalidates this entry.
 pub(crate) fn remember_typed_length(vm: &mut Vm, proto: ObjectId, owner: ObjectId) {
     watch(vm, proto, Some(owner));
-    let entry = TypedLengthEntry {
-        proto: proto.raw(),
-        epoch: vm.heap.shapes.global_proto_epoch() as u32,
-    };
     let index = (index_of(proto.raw(), Atom::LENGTH) & (TYPED_LENGTHS - 1)) & !1;
-    let entries = table::<TypedLengthEntry, TYPED_LENGTHS>(
-        &mut vm.proto_cache.typed_lengths,
-        TypedLengthEntry::EMPTY,
-    );
+    let key = typed_length_key(proto, vm.heap.shapes.global_proto_epoch() as u32);
+    let entries = vm
+        .proto_cache
+        .typed_lengths
+        .get_or_insert_with(|| Box::new([0u64; TYPED_LENGTHS]));
     for slot in [index, index ^ 1] {
-        if entries[slot].proto == proto.raw() || entries[slot].proto == 0 {
-            entries[slot] = entry;
+        if entries[slot] == 0 || entries[slot] as u32 == proto.raw() {
+            entries[slot] = key;
             return;
         }
     }
     entries[index ^ 1] = entries[index];
-    entries[index] = entry;
+    entries[index] = key;
 }
 
 /// Whether `proto` was remembered at the current prototype epoch.
@@ -705,11 +799,27 @@ pub(crate) fn typed_length_valid(vm: &Vm, proto: Option<ObjectId>) -> bool {
         return false;
     };
     let index = (index_of(proto.raw(), Atom::LENGTH) & (TYPED_LENGTHS - 1)) & !1;
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    [index, index ^ 1].into_iter().any(|slot| {
-        let entry = entries[slot];
-        entry.proto == proto.raw() && entry.epoch == epoch
-    })
+    let key = typed_length_key(proto, vm.heap.shapes.global_proto_epoch() as u32);
+    entries[index] == key || entries[index ^ 1] == key
+}
+
+/// Records that `DataView.prototype.byteLength` is the original getter at its current epoch.
+/// Watching `proto` ensures any mutation or freeing GC sweep bumps the epoch and misses.
+pub(crate) fn remember_dv_byte_length(vm: &mut Vm, proto: ObjectId) {
+    watch(vm, proto, Some(proto));
+    vm.proto_cache.dv_byte_length_epoch = u64::from(vm.heap.shapes.proto_epoch_for(proto));
+}
+
+/// Whether `proto` is `DataView.prototype` and still at the epoch where `byteLength` was valid.
+/// Any write to `DataView.prototype` or freeing GC sweep bumps the epoch and misses here.
+#[inline(always)]
+pub(crate) fn dv_byte_length_valid(vm: &Vm, proto: Option<ObjectId>) -> bool {
+    let Some(dv_proto) = vm.intrinsics.data_view_proto else {
+        return false;
+    };
+    proto == Some(dv_proto)
+        && vm.proto_cache.dv_byte_length_epoch
+            == u64::from(vm.heap.shapes.proto_epoch_for(dv_proto))
 }
 
 /// Writes to a marked object leave the fast path and bump its epoch, which is what makes the
@@ -800,7 +910,7 @@ pub(crate) fn lookup(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Value> {
 
 /// Dictionaries all have the same shape, and a full site has no room for another one. In both
 /// cases the shape decides nothing, so the receiver itself is searched before its prototypes.
-#[inline(always)]
+#[inline(never)]
 pub(super) fn find_by_name(vm: &mut Vm, id: ObjectId, atom: Atom) -> Value {
     let header = vm.heap.header(id);
     if computes_properties(header) {
@@ -808,7 +918,9 @@ pub(super) fn find_by_name(vm: &mut Vm, id: ObjectId, atom: Atom) -> Value {
     }
     // Only functions have a say in what their own `prototype` is. For all other names the place
     // of the property is the whole answer, and that is what most sites get here for.
-    let missing = if header.shape.is_dynamic() && atom != vm.atom_prototype {
+    let missing = if header.shape == ShapeId::EMPTY {
+        !creates_on_first_use(vm, header, atom)
+    } else if header.shape.is_dynamic() && atom != vm.atom_prototype {
         match place(vm, header.shape, atom) {
             Some(slot) if slot.flags.is_accessor() => return Value::EMPTY,
             Some(slot) => return read_own_slot(vm, id, header, slot.offset),

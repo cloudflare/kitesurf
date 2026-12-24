@@ -82,6 +82,10 @@ pub const FLAT_LOOKUP_MIN_PROPS: u16 = 4;
 /// Number of prototype-epoch buckets.
 pub const PROTO_EPOCH_BUCKETS: usize = 16;
 
+/// Sentinel for an unverified or invalidated `Array.prototype -> Object.prototype` chain.
+/// No live object can carry `ShapeId(u32::MAX)`, so one `u64` compare never false-matches.
+const INVALID_PLAIN_ARRAY_WORD0: u64 = u64::MAX;
+
 /// Property attribute bits stored in shapes and dictionary entries.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -288,6 +292,7 @@ pub struct ShapeTable {
     symbols: HashSet<SymbolId, FxBuildHasher>,
     proto_epochs: [u32; PROTO_EPOCH_BUCKETS],
     global_proto_epoch: u64,
+    plain_array_word0: u64,
     own_accessor_epoch: u32,
     shapes_for_deletes: u16,
     extra_bytes: usize,
@@ -318,6 +323,7 @@ impl ShapeTable {
             symbols: HashSet::default(),
             proto_epochs: [0; PROTO_EPOCH_BUCKETS],
             global_proto_epoch: 0,
+            plain_array_word0: INVALID_PLAIN_ARRAY_WORD0,
             own_accessor_epoch: 0,
             shapes_for_deletes: MAX_SHAPES_FOR_DELETES,
             extra_bytes: 0,
@@ -764,6 +770,32 @@ impl ShapeTable {
         self.global_proto_epoch
     }
 
+    #[inline(always)]
+    fn plain_array_word0_for(proto: ObjectId) -> u64 {
+        (u64::from(proto.raw()) << 32) | u64::from(ShapeId::DENSE_ARRAY.0)
+    }
+
+    /// Returns the expected header `word0` of a plain dense array when its prototype chain is
+    /// clear of elements and index names, or `u64::MAX` when unverified or invalidated.
+    #[inline(always)]
+    pub(crate) fn plain_array_word0(&self) -> u64 {
+        self.plain_array_word0
+    }
+
+    /// Marks `array_proto -> Object.prototype -> null` clear of elements and index names.
+    /// Any subsequent prototype-epoch bump or GC sweep resets this back to `u64::MAX`.
+    #[inline]
+    pub(crate) fn set_plain_array_word0(&mut self, array_proto: ObjectId) {
+        self.plain_array_word0 = Self::plain_array_word0_for(array_proto);
+    }
+
+    /// Reports whether `proto` is the verified standard `Array.prototype` for this epoch.
+    /// Avoids reloading `global_proto_epoch` or inspecting prototype element slots.
+    #[inline(always)]
+    pub(crate) fn is_plain_array_proto(&self, proto: ObjectId) -> bool {
+        self.plain_array_word0 == Self::plain_array_word0_for(proto)
+    }
+
     /// Epoch bumped when any own dictionary accessor is replaced or removed, or objects are swept.
     /// Lets `ProtoCache::getters` validate dictionary receivers without setting `FLAG_IS_PROTO`.
     #[inline(always)]
@@ -795,6 +827,7 @@ impl ShapeTable {
         let slot = &mut self.proto_epochs[bucket & (PROTO_EPOCH_BUCKETS - 1)];
         *slot = slot.wrapping_add(1);
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
+        self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
         *slot
     }
 
@@ -809,6 +842,7 @@ impl ShapeTable {
             *epoch = epoch.wrapping_add(1);
         }
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
+        self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
         self.own_accessor_epoch = self.own_accessor_epoch.wrapping_add(1);
     }
 }

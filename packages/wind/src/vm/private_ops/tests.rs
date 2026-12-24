@@ -630,14 +630,14 @@ fn caches_of_private_members_keep_their_place() {
         let mut cache = InlineCache::private(place);
         assert_eq!(cache.kind(), IcKind::Uninitialized);
         assert_eq!(cache.private_place(), Some(place));
-        cache.aux = InlineCache::pack_aux(IcKind::OwnInline, 1);
+        cache.set_aux(InlineCache::pack_aux(IcKind::OwnInline, 1));
         assert_eq!(cache.private_place(), Some(place));
         cache.forget_private();
         assert_eq!(cache.kind(), IcKind::Uninitialized);
         assert_eq!(cache.private_place(), Some(place));
     }
     let mut public = InlineCache::new(Atom(9));
-    public.aux = InlineCache::pack_aux(IcKind::OwnInline, 1);
+    public.set_aux(InlineCache::pack_aux(IcKind::OwnInline, 1));
     public.forget_private();
     assert_eq!(public.kind(), IcKind::OwnInline);
     assert_eq!(public.private_place(), None);

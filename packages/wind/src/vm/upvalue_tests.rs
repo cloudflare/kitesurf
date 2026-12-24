@@ -5,6 +5,13 @@
 //! Closures and the variables they share, while the function that declared these still runs,
 //! after it returned, and while it is suspended.
 
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
+
+use crate::Engine;
+use crate::host::CodeStore;
+use crate::value::ChunkId;
+
 fn check(source: &str, expected: &str) {
     // The single-pass compiler rejects array spread, which selects the AST compiler.
     for prefix in ["", "[...[]]; "] {
@@ -170,4 +177,111 @@ fn a_derived_constructor_that_called_a_closure_factory_still_checks_its_result()
     ] {
         check(&format!("{RUN}{source}"), expected);
     }
+}
+
+#[test]
+fn tail_scan_reuses_and_inserts_open_upvalues_in_order() {
+    check(
+        "(() => {
+            function make(a, b, c, d, e) {
+                const f1 = () => a + b + c + d + e;
+                const f2 = () => a + c + e;
+                const f3 = () => b + d;
+                const f4 = () => {
+                    let x = 10, y = 20;
+                    const g1 = () => a + x + y;
+                    const g2 = () => b + x;
+                    const g3 = () => d + y;
+                    x += 1; y += 2;
+                    return g1() + ':' + g2() + ':' + g3();
+                };
+                a += 100; e += 1000;
+                return [f1(), f2(), f3(), f4()].join('|');
+            }
+            function deep(n) {
+                let v = n;
+                const get = () => v;
+                if (n === 0) return [get];
+                const rest = deep(n - 1);
+                const rev = () => v * 10;
+                v += 1;
+                return [get, rev, ...rest];
+            }
+            const d = deep(5);
+            return make(1, 2, 3, 4, 5) + '||' + d.map((f) => f()).join(',');
+        })()",
+        "1115|1109|6|134:13:26||6,60,5,50,4,40,3,30,2,20,0",
+    );
+}
+
+#[derive(Default)]
+struct SyncCodeStore(Mutex<Vec<Vec<u8>>>);
+
+impl CodeStore for SyncCodeStore {
+    fn min_bytes(&self) -> usize {
+        1
+    }
+
+    fn put(&self, bytes: &[u8]) -> Option<u32> {
+        let mut entries = self.0.lock().expect("entries");
+        entries.push(bytes.to_vec());
+        Some(entries.len() as u32 - 1)
+    }
+
+    fn read(&self, key: u32, offset: usize, len: usize, out: &mut Vec<u8>) -> bool {
+        let entries = self.0.lock().expect("entries");
+        let Some(bytes) = entries.get(key as usize) else {
+            return false;
+        };
+        let Some(slice) = bytes.get(offset..offset.saturating_add(len)) else {
+            return false;
+        };
+        out.clear();
+        out.extend_from_slice(slice);
+        true
+    }
+
+    fn release(&self, key: u32, _len: usize) {
+        let mut entries = self.0.lock().expect("entries");
+        if let Some(entry) = entries.get_mut(key as usize) {
+            entry.clear();
+        }
+    }
+}
+
+#[test]
+fn create_closure_restores_evicted_parent_and_child_chunks() {
+    let store = Arc::new(SyncCodeStore::default());
+    let mut engine = Engine::new().expect("engine");
+    let shared: Arc<dyn CodeStore + Send + Sync> = store.clone();
+    engine.realm_mut().vm.set_code_store(shared);
+    engine
+        .eval_script("function make(a, b) { let c = a + b; return () => a + b + c; }")
+        .expect("setup");
+    let mut evicted = 0;
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let len = vm.chunks.len() as u32;
+        for raw in 1..=len {
+            let id = ChunkId::new(NonZeroU32::new(raw).expect("nonzero"));
+            if vm.evict_chunk(id, store.as_ref()).expect("evict") {
+                evicted += 1;
+            }
+        }
+    }
+    assert!(evicted >= 2, "evicted {evicted}");
+    assert_eq!(engine.eval_script("make(10, 20)()").expect("restore"), "60");
+
+    let mut bare = Engine::new().expect("engine");
+    bare.eval_script("function make(a) { return () => a; } make(1)()")
+        .expect("setup");
+    {
+        let vm = &mut bare.realm_mut().vm;
+        let len = vm.chunks.len() as u32;
+        for raw in 1..=len {
+            let id = ChunkId::new(NonZeroU32::new(raw).expect("nonzero"));
+            vm.evict_chunk(id, store.as_ref()).expect("evict");
+        }
+    }
+    assert!(bare.eval_script("make(7)()").is_err());
 }

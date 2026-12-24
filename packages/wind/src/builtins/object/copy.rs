@@ -6,6 +6,8 @@
 //! general path looks every key up again, because a getter or a proxy can change what follows.
 
 use crate::builtins::number::box_primitive;
+use crate::builtins::shared::MAX_SHARED_ELEMENTS_LEN;
+use crate::builtins::shared::{alloc_shared_array, alloc_shared_owner_empty};
 use crate::builtins::{Host, R, arg, make_array, make_array_owned, with_roots};
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE};
 use crate::shape::PropertyFlags;
@@ -30,8 +32,8 @@ pub(super) fn keys_fast(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value>
     collect_kinds(vm, host, args, 0)
 }
 
-#[inline]
-fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Option<Value> {
+#[inline(never)]
+pub(crate) fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Option<Value> {
     if vm.global_object == Some(id) {
         return None;
     }
@@ -43,15 +45,7 @@ fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Option<Value> {
         return Some(new_array(vm, ElementsKind::Empty));
     }
     let (cached, elems) = find_own_keys(vm, header.shape)?;
-    let ElementsKind::PackedValues(names) = vm.heap.elements.get(elems)? else {
-        return None;
-    };
-    let copy = names.to_vec();
-    let base = vm.enter_roots();
-    vm.root_temp(Value::from_object(cached));
-    let out = new_array(vm, ElementsKind::PackedValues(copy));
-    vm.exit_roots(base);
-    Some(out)
+    Some(alloc_shared_array(vm, cached, elems))
 }
 
 /// Lists the enumerable string keys (`mode` 0), their values (1) or pairs of both (2), as
@@ -176,15 +170,16 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
     if mode == 2 {
         return Ok(Some(new_array(vm, ElementsKind::PackedValues(out))));
     }
-    let copy = out.clone();
-    let result = new_array(vm, ElementsKind::PackedValues(out));
-    vm.root_temp(result);
-    let cached = new_array(vm, ElementsKind::PackedValues(copy));
-    if let Some(list_id) = cached.as_object()
-        && let Some(elements) = vm.heap.elements_of(list_id)
-    {
-        insert_own_keys(vm, header.shape, list_id, elements);
+    if out.len() > MAX_SHARED_ELEMENTS_LEN {
+        return Ok(Some(new_array(vm, ElementsKind::PackedValues(out))));
     }
+    let owner = alloc_shared_owner_empty(vm);
+    let elements = vm.heap.alloc_elements(ElementsKind::PackedValues(out));
+    let mut owner_header = vm.heap.header(owner);
+    owner_header.elements = Some(elements);
+    vm.heap.set_header(owner, &owner_header);
+    let result = alloc_shared_array(vm, owner, elements);
+    insert_own_keys(vm, header.shape, owner, elements);
     Ok(Some(result))
 }
 

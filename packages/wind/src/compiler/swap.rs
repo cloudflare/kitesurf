@@ -152,15 +152,22 @@ fn write_body(body: &ChunkBody, w: &mut Writer) {
     w.list(&body.ics, |w, ic| {
         w.u32(ic.atom.0);
         w.u32(ic.shape.0);
-        w.u32(ic.slot_or_pic);
-        w.u32(ic.aux);
+        w.u32(ic.slot_or_pic());
+        w.u32(ic.aux());
     });
     w.list(&body.pics, |w, pic| {
-        w.u8(pic.len);
-        for entry in &pic.entries {
-            w.u32(entry.shape.0);
-            w.u32(entry.slot_or_target);
-            w.u32(entry.aux);
+        w.u8(pic.len() as u8);
+        for index in 0..8 {
+            let entry = pic.entry(index);
+            if entry.is_empty() {
+                w.u32(0);
+                w.u32(0);
+                w.u32(0);
+            } else {
+                w.u32(entry.shape().0);
+                w.u32(entry.slot_or_target);
+                w.u32(entry.aux());
+            }
         }
     });
     w.list(&body.upvalues, |w, up| {
@@ -225,22 +232,26 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
     let consts = read_vec(&mut r, 65_536, |r| Ok(Value::from_bits(r.u64()?)))?;
     let atoms = read_vec(&mut r, 65_536, |r| Ok(Atom(r.u32()?)))?;
     let ics = read_vec(&mut r, 65_536, |r| {
-        Ok(InlineCache {
-            atom: Atom(r.u32()?),
-            shape: crate::value::ShapeId(r.u32()?),
-            slot_or_pic: r.u32()?,
-            aux: r.u32()?,
-        })
+        Ok(InlineCache::with_fields(
+            Atom(r.u32()?),
+            crate::value::ShapeId(r.u32()?),
+            r.u32()?,
+            r.u32()?,
+        ))
     })?;
     let pics = read_vec(&mut r, 4096, |r| {
-        let mut pic = PicTable {
-            len: r.u8()?,
-            ..Default::default()
-        };
-        for entry in &mut pic.entries {
-            entry.shape = crate::value::ShapeId(r.u32()?);
-            entry.slot_or_target = r.u32()?;
-            entry.aux = r.u32()?;
+        let len = usize::from(r.u8()?);
+        if len > 8 {
+            return Err(corrupt("pic entry length out of bounds"));
+        }
+        let mut pic = PicTable::default();
+        for index in 0..8 {
+            let shape = crate::value::ShapeId(r.u32()?);
+            let slot_or_target = r.u32()?;
+            let aux = r.u32()?;
+            if index < len {
+                pic.set_entry(index, PicEntry::new(shape, slot_or_target, aux));
+            }
         }
         Ok(pic)
     })?;

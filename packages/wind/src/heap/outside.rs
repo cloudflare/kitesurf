@@ -113,6 +113,29 @@ impl Heap {
             .map(|&bits| Value(bits))
     }
 
+    #[inline(always)]
+    pub(crate) fn outside_value_at(&self, buffer: OverflowId, index: u32) -> Value {
+        debug_assert!((index as usize) < buffer.room());
+        self.cells
+            .as_flattened()
+            .get(buffer.first() + index as usize)
+            .map_or(Value::EMPTY, |&bits| Value(bits))
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_outside_at(&mut self, buffer: OverflowId, index: u32, value: Value) -> bool {
+        debug_assert!((index as usize) < buffer.room());
+        let Some(slot) = self
+            .cells
+            .as_flattened_mut()
+            .get_mut(buffer.first() + index as usize)
+        else {
+            return false;
+        };
+        *slot = value.0;
+        true
+    }
+
     /// Every value that is stored outside a cell goes through here. The collector reads a buffer
     /// together with the object that has it, so that is the one it has to hear about.
     #[inline(always)]

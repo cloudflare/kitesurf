@@ -11,8 +11,8 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::heap::{
-    Arena, Edges, ElementsArena, ElementsKind, FLAG_CLEAN, FLAG_EXOTIC, FLAG_TRACE, Heap,
-    ObjHeader, ObjectKind, PromiseData, Trace, payload_index,
+    Arena, Edges, ElementsArena, ElementsKind, FLAG_CLEAN, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS,
+    FLAG_TRACE, Heap, ObjHeader, ObjectKind, PromiseData, Trace, payload_index,
 };
 use crate::string::StringArena;
 use crate::value::{ChunkId, ObjectId, StringId, SymbolId, UpvalId, Value};
@@ -22,8 +22,11 @@ use super::code::ReachedCode;
 const PLAIN_MASK: u64 = (0xFF << 16) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
 const PLAIN_ORDINARY: u64 = (ObjectKind::Ordinary as u64) << 16;
 const PLAIN_DOM: u64 = (ObjectKind::DomNode as u64) << 16;
-const PLAIN_ARRAY_MASK: u64 =
-    (0xFF << 16) | (0xFF << 24) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
+const PLAIN_ARRAY_MASK: u64 = (0xFF << 16)
+    | (0xFF << 24)
+    | (FLAG_EXOTIC as u64)
+    | (FLAG_SHARED_ELEMENTS as u64)
+    | (FLAG_TRACE as u64);
 const PLAIN_ARRAY: u64 = (ObjectKind::Array as u64) << 16;
 const PLAIN_PROMISE_MASK: u64 =
     (0xFF << 16) | (0xFF << 24) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
@@ -206,11 +209,61 @@ impl Work {
     }
 }
 
+// Skips already-marked objects and settled strings so scanning dirty old slots
+// does not bloat `Work::values` with old references during young collections.
+pub(crate) struct FilteredEdges<'a> {
+    marks: &'a [u64],
+    strings: &'a StringArena,
+    work: &'a mut Work,
+}
+
+impl<'a> FilteredEdges<'a> {
+    #[inline(always)]
+    pub(crate) fn new(marks: &'a [u64], strings: &'a StringArena, work: &'a mut Work) -> Self {
+        Self {
+            marks,
+            strings,
+            work,
+        }
+    }
+}
+
+impl Edges for FilteredEdges<'_> {
+    #[inline(always)]
+    fn value(&mut self, value: Value) {
+        push_slot_words(self.marks, self.strings, self.work, value);
+    }
+
+    #[inline(always)]
+    fn upvalue(&mut self, id: UpvalId) {
+        self.work.upvalue(id);
+    }
+
+    #[inline]
+    fn weak(&mut self, target: Value) {
+        if !self.work.full {
+            self.value(target);
+        }
+    }
+
+    #[inline(always)]
+    fn code(&mut self, id: ChunkId) {
+        self.work.code(id);
+    }
+
+    fn code_name(&mut self, id: ChunkId) {
+        self.work.code_name(id);
+    }
+}
+
 pub(super) fn add_roots(heap: &mut Heap, work: &mut Work, extra_roots: &[Value]) {
     for id in heap.begin_collection(work) {
         heap.mark_clean(id);
         let mut header = heap.header(id);
         scan(heap, work, id, &mut header);
+        if work.values.len() >= 4096 {
+            drain(heap, work);
+        }
     }
     for roots in [heap.roots.values(), extra_roots, &heap.keep_during_job] {
         for &value in roots {
@@ -565,7 +618,10 @@ fn scan(heap: &mut Heap, work: &mut Work, id: ObjectId, header: &mut ObjHeader) 
     {
         header.proto = None;
     }
-    heap.trace_cell(id, header, work);
+    {
+        let mut edges = FilteredEdges::new(heap.marks.words(), &heap.strings, work);
+        heap.trace_cell(id, header, &mut edges);
+    }
     if heap.settle_slots(id, header, work) {
         work.note_weak(id, header);
     }
@@ -574,7 +630,7 @@ fn scan(heap: &mut Heap, work: &mut Work, id: ObjectId, header: &mut ObjHeader) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gc::{RootScope, collect};
+    use crate::gc::{RootScope, collect, collect_young};
     use crate::heap::{Phase, PromiseData, SlabClass, WeakMapData};
     use crate::host::NoopHostHooks;
 
@@ -605,6 +661,7 @@ mod tests {
                 entries: [(Value::from_object(key1), Value::from_object(key2))]
                     .into_iter()
                     .collect(),
+                ..WeakMapData::default()
             });
             scope.heap_mut().set_payload(map1, u64::from(map1_raw));
 
@@ -616,6 +673,7 @@ mod tests {
                 entries: [(Value::from_object(key2), Value::from_object(weak_val))]
                     .into_iter()
                     .collect(),
+                ..WeakMapData::default()
             });
             scope.heap_mut().set_payload(map2, u64::from(map2_raw));
 
@@ -680,5 +738,187 @@ mod tests {
             assert!(work.values.is_empty() && work.values.capacity() == 0);
             assert!(work.waiting.is_none());
         });
+    }
+
+    #[test]
+    fn filtered_edges_skip_settled_old_refs_and_keep_young_refs() {
+        let mut heap = Heap::new();
+        let mut hooks = NoopHostHooks;
+        let (old_target, old_text, holder, elems, other) = {
+            let mut scope = RootScope::new(&mut heap);
+            let old_target = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+            scope.root_obj(old_target);
+            let old_text = scope.heap_mut().alloc_latin1(b"old-text");
+            scope.root_val(Value::from_string(old_text));
+            let holder = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Array));
+            scope.root_obj(holder);
+            let elems = scope
+                .heap_mut()
+                .alloc_elements(ElementsKind::PackedValues(Vec::new()));
+            let mut arr_header = scope.heap().header(holder);
+            arr_header.elements = Some(elems);
+            scope.heap_mut().set_header(holder, &arr_header);
+            let other = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary));
+            scope.root_obj(other);
+            (old_target, old_text, holder, elems, other)
+        };
+        collect(
+            &mut heap,
+            &[
+                Value::from_object(old_target),
+                Value::from_string(old_text),
+                Value::from_object(holder),
+                Value::from_object(other),
+            ],
+            &mut hooks,
+        );
+        let (young_obj, young_text, young_sym) = {
+            let mut scope = RootScope::new(&mut heap);
+            scope.root_obj(old_target);
+            scope.root_val(Value::from_string(old_text));
+            scope.root_obj(holder);
+            scope.root_obj(other);
+            let young_obj = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+            let young_text = scope.heap_mut().alloc_latin1(b"young-text");
+            let young_sym = scope.heap_mut().alloc_symbol(Some(young_text), false);
+            (young_obj, young_text, young_sym)
+        };
+        assert!(heap.set_inline(holder, 0, Value::from_object(old_target)));
+        assert!(heap.set_inline(holder, 1, Value::from_string(old_text)));
+        assert!(heap.set_inline(other, 0, Value::from_object(young_obj)));
+        assert!(heap.set_inline(other, 1, Value::from_symbol(young_sym)));
+        if let Some(mut slot) = heap.elements.get_mut(elems)
+            && let ElementsKind::PackedValues(values) = &mut *slot
+        {
+            values.resize(500, Value::from_object(old_target));
+            values.resize(1000, Value::from_string(old_text));
+            values.push(Value::from_string(young_text));
+        }
+        let mut work = Work::new();
+        add_roots(&mut heap, &mut work, &[]);
+        assert_eq!(work.values.len(), 3);
+        assert!(work.values.capacity() < 64);
+        drain(&mut heap, &mut work);
+        assert!(heap.is_settled(Value::from_object(young_obj)));
+        assert!(heap.is_settled(Value::from_string(young_text)));
+        assert!(heap.is_settled(Value::from_symbol(young_sym)));
+    }
+
+    #[test]
+    fn add_roots_drains_at_threshold_to_bound_mark_stack() {
+        let mut heap = Heap::new();
+        let mut hooks = NoopHostHooks;
+        let (arr1, elems1, arr2) = {
+            let mut scope = RootScope::new(&mut heap);
+            let arr1 = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Array));
+            scope.root_obj(arr1);
+            let elems1 = scope
+                .heap_mut()
+                .alloc_elements(ElementsKind::PackedValues(Vec::new()));
+            let mut arr_header = scope.heap().header(arr1);
+            arr_header.elements = Some(elems1);
+            scope.heap_mut().set_header(arr1, &arr_header);
+            let arr2 = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary));
+            scope.root_obj(arr2);
+            (arr1, elems1, arr2)
+        };
+        collect(
+            &mut heap,
+            &[Value::from_object(arr1), Value::from_object(arr2)],
+            &mut hooks,
+        );
+        let young_obj = {
+            let mut scope = RootScope::new(&mut heap);
+            scope.root_obj(arr1);
+            scope.root_obj(arr2);
+            scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary))
+        };
+        if let Some(mut slot) = heap.elements.get_mut(elems1)
+            && let ElementsKind::PackedValues(values) = &mut *slot
+        {
+            values.resize(4500, Value::from_object(young_obj));
+        }
+        assert!(heap.set_inline(arr1, 0, Value::from_object(young_obj)));
+        assert!(heap.set_inline(arr2, 0, Value::from_object(young_obj)));
+        let mut work = Work::new();
+        add_roots(&mut heap, &mut work, &[]);
+        assert!(work.values.is_empty());
+        assert!(heap.is_settled(Value::from_object(young_obj)));
+    }
+
+    #[test]
+    fn young_collection_keeps_filtered_refs_and_wakes_weak_map() {
+        let mut heap = Heap::new();
+        let mut hooks = NoopHostHooks;
+        let (holder, elems, map, map_raw) = {
+            let mut scope = RootScope::new(&mut heap);
+            let holder = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Array));
+            scope.root_obj(holder);
+            let elems = scope
+                .heap_mut()
+                .alloc_elements(ElementsKind::PackedValues(Vec::new()));
+            let mut arr_header = scope.heap().header(holder);
+            arr_header.elements = Some(elems);
+            scope.heap_mut().set_header(holder, &arr_header);
+            let map = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::WeakMap));
+            scope.root_obj(map);
+            let map_raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData::default());
+            scope.heap_mut().set_payload(map, u64::from(map_raw));
+            (holder, elems, map, map_raw)
+        };
+        collect(
+            &mut heap,
+            &[Value::from_object(holder), Value::from_object(map)],
+            &mut hooks,
+        );
+        let (young_key, young_val) = {
+            let mut scope = RootScope::new(&mut heap);
+            scope.root_obj(holder);
+            scope.root_obj(map);
+            let young_val = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+            scope.root_obj(young_val);
+            let young_key = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+            (young_key, young_val)
+        };
+        if let Some(mut slot) = heap.elements.get_mut(elems)
+            && let ElementsKind::PackedValues(values) = &mut *slot
+        {
+            values.push(Value::from_object(young_key));
+        }
+        if let Some(mut map_data) = heap.weak_maps.get_raw_mut(map_raw) {
+            map_data
+                .entries
+                .insert(Value::from_object(young_key), Value::from_object(young_val));
+        }
+        collect_young(
+            &mut heap,
+            &[Value::from_object(holder), Value::from_object(map)],
+            &mut hooks,
+        );
+        assert!(heap.is_live(young_key));
+        assert!(heap.is_live(young_val));
+        assert_eq!(heap.miscounted(), []);
     }
 }

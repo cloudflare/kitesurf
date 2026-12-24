@@ -163,8 +163,7 @@ pub(super) fn set_elsewhere(
         if cache.kind() == IcKind::Uninitialized {
             let mut next = cache;
             next.shape = header.shape;
-            next.slot_or_pic = 0;
-            next.aux = pack_kind(IcKind::HostDirect);
+            next.set_slot_aux(0, pack_kind(IcKind::HostDirect));
             store_ic(vm, chunk, ic_index, next);
         }
         let written = host.host_set_prop(vm, header.host_handle(), target, cache.atom, value);

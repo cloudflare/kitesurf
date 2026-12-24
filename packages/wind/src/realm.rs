@@ -4,8 +4,8 @@
 
 //! Realm intrinsics, the prebuilt `RealmSnapshot`, and script evaluation.
 
-use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::builtins::install_bootstrap_realm;
 use crate::error::JsError;
@@ -279,6 +279,31 @@ struct BootstrapHost;
 
 impl HostHooks<Vm> for BootstrapHost {}
 
+const PRIME_INTERPRETER_CALLS: u32 = 128;
+
+static INTERPRETER_PRIMED: AtomicBool = AtomicBool::new(false);
+
+impl Vm {
+    /// Runs empty `run_u32` entries once per Wasm instance so V8 starts optimizing
+    /// the interpreter loop while bootstrap, host wiring, and parsing run.
+    pub fn prime_interpreter(&mut self) {
+        self.prime_interpreter_with(&INTERPRETER_PRIMED);
+    }
+
+    fn prime_interpreter_with(&mut self, primed: &AtomicBool) -> bool {
+        if !self.frames.is_empty() || primed.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        crate::vm::slot::with_slot(self, |vm| {
+            let mut host = BootstrapHost;
+            for _ in 0..PRIME_INTERPRETER_CALLS {
+                core::hint::black_box(vm.run_bytecode(&mut host));
+            }
+        });
+        true
+    }
+}
+
 /// Options that control a realm's installed surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RealmOptions {
@@ -320,7 +345,9 @@ impl Realm {
             &DEFAULT_REALM_SEEN
         };
         if !seen.swap(true, Ordering::AcqRel) && snapshot_cell(options.proposals).get().is_none() {
-            return Self::new_unshared_with_options(options);
+            let mut vm = Vm::new();
+            vm.prime_interpreter();
+            return Self::bootstrap(vm, options);
         }
         Ok(RealmSnapshot::shared_with(options)?.instantiate_with(options))
     }
@@ -337,7 +364,10 @@ impl Realm {
 
     /// Builds a fresh realm directly with the given options.
     pub fn new_unshared_with_options(options: RealmOptions) -> Result<Self, JsError> {
-        let mut vm = Vm::new();
+        Self::bootstrap(Vm::new(), options)
+    }
+
+    fn bootstrap(mut vm: Vm, options: RealmOptions) -> Result<Self, JsError> {
         vm.proposals = options.proposals;
         let mut host = BootstrapHost;
         let intrinsics = install_bootstrap_realm(&mut vm, &mut host)?;
@@ -386,6 +416,7 @@ impl RealmSnapshot {
     /// Builds a realm snapshot with the given options.
     pub fn build_with(options: RealmOptions) -> Result<Self, JsError> {
         let mut vm = Vm::new();
+        vm.prime_interpreter();
         vm.proposals = options.proposals;
         let mut host = BootstrapHost;
         let intrinsics = install_bootstrap_realm(&mut vm, &mut host)?;
@@ -419,6 +450,7 @@ impl RealmSnapshot {
     /// Clones the initialized VM state and applies `options`.
     pub fn instantiate_with(&self, options: RealmOptions) -> Realm {
         let mut vm = self.vm.clone();
+        vm.prime_interpreter();
         vm.proposals = options.proposals;
         apply_lazy_options(&mut vm, options.lazy);
         Realm {
@@ -450,6 +482,7 @@ fn shrink_snapshot(vm: &mut Vm) {
     vm.natives.shrink_to_fit();
     vm.native_objects.shrink_to_fit();
     vm.proto_cache.reset();
+    crate::vm::name_lists::clear_cached(vm);
 }
 
 #[cfg(test)]
@@ -727,5 +760,66 @@ mod tests {
             assert_eq!(got, expected, "boa.{name}");
         }
         assert_eq!(crate::eval_fresh("1 + 1").expect("negative control"), "2");
+    }
+
+    #[test]
+    fn prime_interpreter_leaves_vm_state_unchanged() {
+        let mut realm = Realm::new_unshared().expect("unshared realm");
+        let vm = &mut realm.vm;
+        vm.reset_fuel(10_000);
+        let before = (
+            vm.fuel,
+            vm.heap.gc_count(),
+            vm.tier_up.threshold,
+            vm.tier_up_yields,
+            vm.stack_weight,
+            vm.native_depth,
+            vm.heap.live_bytes(),
+        );
+        let primed = AtomicBool::new(false);
+        assert!(vm.prime_interpreter_with(&primed));
+        assert!(primed.load(Ordering::Relaxed));
+        assert_eq!(
+            (
+                vm.fuel,
+                vm.heap.gc_count(),
+                vm.tier_up.threshold,
+                vm.tier_up_yields,
+                vm.stack_weight,
+                vm.native_depth,
+                vm.heap.live_bytes(),
+            ),
+            before
+        );
+        assert!(!vm.prime_interpreter_with(&primed));
+    }
+
+    #[test]
+    fn prime_interpreter_skips_active_call_stack() {
+        static TEST_FLAG: AtomicBool = AtomicBool::new(false);
+        fn probe(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            _this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            assert!(!vm.frames.is_empty());
+            assert!(!vm.prime_interpreter_with(&TEST_FLAG));
+            assert!(!TEST_FLAG.load(Ordering::Relaxed));
+            Ok(Value::from_i32(42))
+        }
+
+        TEST_FLAG.store(false, Ordering::Relaxed);
+        let mut realm = Realm::new_unshared().expect("unshared realm");
+        let atom = realm.vm.atoms.intern("__probePrime");
+        let func = realm.vm.register_native(atom, probe);
+        realm.vm.declare_global(atom, func, true);
+        let value = realm
+            .eval_value("__probePrime()", &mut crate::DefaultHost)
+            .expect("eval");
+        assert_eq!(value.as_i32(), Some(42));
+        assert!(!TEST_FLAG.load(Ordering::Relaxed));
+        assert!(realm.vm.prime_interpreter_with(&TEST_FLAG));
+        assert!(TEST_FLAG.load(Ordering::Relaxed));
     }
 }

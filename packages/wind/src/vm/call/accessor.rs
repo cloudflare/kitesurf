@@ -60,7 +60,7 @@ pub(crate) fn enter_getter(
     }
     if let Some(result) = super::native::call_getter(vm, host, function, object, instr_pc) {
         if let Some(id) = object.as_object()
-            && (cache.aux == IcKind::Accessor as u32 || cache.aux == IcKind::Polymorphic as u32)
+            && (cache.aux() == IcKind::Accessor as u32 || cache.aux() == IcKind::Polymorphic as u32)
             && let Some(callee) = function.as_object()
             && let Some(index) = fast_native_index(vm, function)
             && let Some(slot) = record_native_getter(vm, id, cache.atom, callee, index)
@@ -108,17 +108,18 @@ pub(crate) fn enter_setter(
     if object.as_object() == vm.global_object {
         return Entered::Absent;
     }
-    if cache.aux == IcKind::Accessor as u32
-        && cache.slot_or_pic < GETTER_SLOTS
+    if cache.aux() == IcKind::Accessor as u32
+        && cache.slot_or_pic() < GETTER_SLOTS
         && let Some(id) = object.as_object()
         && vm.heap.shape_of(id) == cache.shape
-        && let Some(entered) = fast_setter(vm, host, cache, id, value, instr_pc, cache.slot_or_pic)
+        && let Some(entered) =
+            fast_setter(vm, host, cache, id, value, instr_pc, cache.slot_or_pic())
     {
         return entered;
     }
-    if cache.aux == IcKind::Polymorphic as u32
+    if cache.aux() == IcKind::Polymorphic as u32
         && let Some(id) = object.as_object()
-        && let Some(slot) = pic_accessor_slot(vm, chunk, cache.slot_or_pic, vm.heap.shape_of(id))
+        && let Some(slot) = pic_accessor_slot(vm, chunk, cache.slot_or_pic(), vm.heap.shape_of(id))
         && let Some(entered) = fast_setter(vm, host, cache, id, value, instr_pc, slot)
     {
         return entered;
@@ -139,7 +140,7 @@ pub(crate) fn enter_setter(
     }
     if let Some(index) = fast_native_index(vm, function) {
         if let Some(id) = object.as_object()
-            && (cache.aux == IcKind::Accessor as u32 || cache.aux == IcKind::Polymorphic as u32)
+            && (cache.aux() == IcKind::Accessor as u32 || cache.aux() == IcKind::Polymorphic as u32)
             && let Some(callee) = function.as_object()
             && let Some(slot) = record_native_setter(vm, id, cache.atom, callee, index)
         {
@@ -249,13 +250,15 @@ pub(crate) fn enter_private(
 /// Starts the function that sets the fields of `object`. It gets registers above all others, so
 /// the arguments of the constructor stay where they are, however many there are.
 pub(crate) fn enter_field_init(vm: &mut Vm, init: Value, object: Value, instr_pc: u32) -> bool {
-    enter_field_init_resume(vm, init, object, instr_pc).is_some()
+    enter_field_init_resume(vm, init, object, vm.register_top(), instr_pc).is_some()
 }
 
+#[inline(always)]
 pub(crate) fn enter_field_init_resume(
     vm: &mut Vm,
     init: Value,
     object: Value,
+    base: usize,
     instr_pc: u32,
 ) -> Option<Resume> {
     let callee = init.as_object()?;
@@ -263,7 +266,6 @@ pub(crate) fn enter_field_init_resume(
         return None;
     }
     let target = find_plain(vm, callee)?;
-    let base = vm.register_top();
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = instr_pc + 2;
     }
@@ -287,7 +289,7 @@ fn cache_entered_accessor(
     target: Target,
     is_setter: bool,
 ) {
-    if cache.aux != IcKind::Accessor as u32 && cache.aux != IcKind::Polymorphic as u32 {
+    if cache.aux() != IcKind::Accessor as u32 && cache.aux() != IcKind::Polymorphic as u32 {
         return;
     }
     let Some(id) = object.as_object() else {

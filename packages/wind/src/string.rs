@@ -81,6 +81,9 @@ pub(crate) fn push_units<T: Copy>(out: &mut Vec<T>, units: &[T]) -> Result<(), J
 }
 /// Total pre-allocated static string ids (`0` is empty, `1..=128` are ASCII bytes).
 pub const STATIC_STRING_COUNT: u32 = 129;
+/// Non-GC parent id marking a `Slice` slot that owns an entry in `StringArena::buffers`.
+/// Static strings never own slices, so `StringId(1)` cannot collide with any real parent.
+pub(crate) const BUFFER_PARENT: StringId = StringId(1);
 const STATIC_LAST_ID: u32 = 128;
 const DYNAMIC_ID_OFFSET: u32 = 128;
 const FNV_OFFSET: u32 = 0x811C_9DC5;
@@ -151,7 +154,7 @@ impl JsStringData {
     /// Flattening it lets go of them.
     pub(crate) fn children(&self) -> [Option<StringId>; 2] {
         match self.kind {
-            StringKind::Slice { parent, .. } if parent != StringId::EMPTY => [Some(parent), None],
+            StringKind::Slice { parent, .. } if parent.is_gc_managed() => [Some(parent), None],
             StringKind::Rope { left, right, .. } => [Some(left), Some(right)],
             StringKind::Slice { .. }
             | StringKind::Ascii(_)
@@ -181,11 +184,16 @@ pub struct StringArena {
     /// Shared `Arc<str>` buffers stay off `StringKind` so its drop glue stays trivial and hot
     /// sweep closures keep inlining; promoted strings address slots here via `Slice { EMPTY }`.
     pub(super) shared: Vec<Option<Arc<str>>>,
+    /// Growable tail-append buffers stay off `StringKind` so its drop glue stays trivial and
+    /// sweeps keep inlining; roots address slots here via `Slice { BUFFER_PARENT }`.
+    pub(super) buffers: Vec<Option<Vec<u8>>>,
+    pub(super) buffer_free: Vec<u32>,
     view: view::ViewCache,
     /// The string of each literal by the hash of its text. It keeps no string alive, so an id
     /// can be that of another string by now, and its text has to be compared.
     literals: FxHashMap<u32, StringId>,
     short_cache: short_cache::ShortCacheSlot,
+    last_indexed_rope: (StringId, u32),
     /// See `Heap::call_limit`. It is here because strings are created without the heap, and some
     /// programs create nothing else.
     pub(crate) call_limit: usize,
@@ -318,7 +326,7 @@ impl StringArena {
         };
         match &data.kind {
             StringKind::Utf16(_) => true,
-            StringKind::Slice { parent, .. } => self.is_utf16(*parent),
+            StringKind::Slice { parent, .. } => parent.is_gc_managed() && self.is_utf16(*parent),
             StringKind::Rope { .. } => data.traits.is_wide(),
             StringKind::Ascii(_) | StringKind::Latin1(_) => false,
         }
@@ -498,7 +506,7 @@ impl StringArena {
                     parent: root_parent,
                     start: root_start,
                     ..
-                }) if *root_parent != StringId::EMPTY => Some((*root_parent, *root_start)),
+                }) if root_parent.is_gc_managed() => Some((*root_parent, *root_start)),
                 Some(StringKind::Rope { .. }) => {
                     flatten = true;
                     None
@@ -545,6 +553,9 @@ impl StringArena {
                 StringKind::Latin1(bytes) => bytes
                     .get(begin..end)
                     .map(|sliced| StringKind::Latin1(sliced.to_vec().into_boxed_slice())),
+                StringKind::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
+                    self.buffer_slice(*start, begin, end)
+                }
                 _ => None,
             }
         } else {
@@ -572,7 +583,7 @@ impl StringArena {
         let mut offset = 0u32;
         loop {
             let step = match self.get(root).map(|data| &data.kind) {
-                Some(StringKind::Slice { parent, start, .. }) if *parent != StringId::EMPTY => {
+                Some(StringKind::Slice { parent, start, .. }) if parent.is_gc_managed() => {
                     Some((*parent, *start))
                 }
                 Some(StringKind::Rope { .. }) => {
@@ -634,7 +645,7 @@ impl StringArena {
 
     fn pending_of(&self, id: StringId) -> Pending {
         match self.get(id).map(|data| &data.kind) {
-            Some(StringKind::Slice { parent, .. }) if *parent != StringId::EMPTY => Pending::Slice,
+            Some(StringKind::Slice { parent, .. }) if parent.is_gc_managed() => Pending::Slice,
             Some(StringKind::Rope { left, right, .. }) => Pending::Rope(*left, *right),
             _ => Pending::None,
         }
@@ -692,6 +703,9 @@ impl StringArena {
                 StringKind::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
                     self.append_shared(&mut out, *start, 0, u32::MAX);
                 }
+                StringKind::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
+                    self.append_buffer(&mut out, *start, 0, u32::MAX);
+                }
                 StringKind::Slice { parent, start, len } => {
                     self.append_slice(&mut out, *parent, *start, *len);
                 }
@@ -732,6 +746,13 @@ impl StringArena {
             }
             Some(StringKind::Latin1(bytes)) => {
                 out.extend(clip(bytes, start, len).iter().map(|&byte| u16::from(byte)));
+            }
+            Some(StringKind::Slice {
+                parent,
+                start: slot,
+                ..
+            }) if *parent == BUFFER_PARENT => {
+                self.append_buffer(out, *slot, start, len);
             }
             Some(StringKind::Utf16(units)) => out.extend_from_slice(clip(units, start, len)),
             _ => {
@@ -776,6 +797,9 @@ impl StringArena {
                 self.shared_text(*start).map(str::as_bytes)
             }
             Some(StringKind::Latin1(bytes)) => Some(bytes),
+            Some(StringKind::Slice { parent, start, .. }) if *parent == BUFFER_PARENT => {
+                self.buffer_bytes(*start)
+            }
             _ => None,
         }
     }
@@ -798,6 +822,9 @@ impl StringArena {
                 hash_latin1(self.shared_text(*start).map_or(&[][..], str::as_bytes))
             }
             StringKind::Latin1(bytes) => hash_latin1(bytes),
+            StringKind::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
+                hash_latin1(self.buffer_bytes(*start).unwrap_or(&[]))
+            }
             StringKind::Utf16(units) => hash_units(units),
             StringKind::Slice { .. } | StringKind::Rope { .. } => {
                 self.flatten(id);
@@ -818,13 +845,14 @@ impl StringArena {
     #[cfg(test)]
     pub(crate) fn free_dynamic(&mut self, id: StringId) {
         if let Some(raw) = Self::raw(id) {
-            if let Some(StringKind::Slice {
-                parent: StringId::EMPTY,
-                start,
-                ..
-            }) = self.dynamic.free_raw(raw).map(|data| data.kind)
+            if let Some(StringKind::Slice { parent, start, .. }) =
+                self.dynamic.free_raw(raw).map(|data| data.kind)
             {
-                text::free_shared(&mut self.shared, start, &mut drop);
+                if parent == StringId::EMPTY {
+                    text::free_shared(&mut self.shared, start, &mut drop);
+                } else if parent == BUFFER_PARENT {
+                    text::free_buffer(&mut self.buffers, &mut self.buffer_free, start);
+                }
             }
             self.prune_short_cache();
             self.view = view::ViewCache::default();
@@ -856,7 +884,7 @@ impl StringArena {
     }
 
     pub(crate) fn sweep(&mut self, full: bool, mut outlived: impl FnMut(Arc<str>)) -> usize {
-        let freed = if self.shared.is_empty() {
+        let freed = if self.shared.is_empty() && self.buffers.is_empty() {
             self.dynamic.sweep(full, drop)
         } else {
             self.sweep_shared(full, &mut outlived)
@@ -870,6 +898,9 @@ impl StringArena {
         if self.get(self.view.id()).is_none() {
             self.view = view::ViewCache::default();
         }
+        if self.get(self.last_indexed_rope.0).is_none() {
+            self.last_indexed_rope = (StringId::EMPTY, 0);
+        }
         freed
     }
 }
@@ -881,7 +912,7 @@ fn payload_bytes(kind: &StringKind) -> usize {
         StringKind::Utf16(units) => units.len() * 2,
         // Appending in a loop allocates only these. Left uncounted, they fill the memory
         // before anything asks for a collection.
-        StringKind::Slice { parent, len, .. } if *parent == StringId::EMPTY => *len as usize,
+        StringKind::Slice { parent, len, .. } if !parent.is_gc_managed() => *len as usize,
         StringKind::Slice { .. } | StringKind::Rope { .. } => size_of::<JsStringData>(),
     }
 }

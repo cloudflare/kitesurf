@@ -14,7 +14,7 @@ use crate::value::{ObjectId, ShapeId, Value};
 
 use super::Vm;
 use super::call_cold::{is_private_atom, private_raw_atom};
-use super::ic::{inherited, may_add, place};
+use super::ic::{inherited, may_add, place, probe_place};
 use super::property::{add_property, close_gap, own_private, read_own_slot, write_own_slot};
 use super::property_cold::{atom_index, convert_to_dict};
 
@@ -63,7 +63,25 @@ fn own_with_header(
         let entry = vm.heap.dicts.get_raw(header.aux)?.get(atom)?;
         return Some((entry.flags, entry.value));
     }
-    let slot = vm.heap.shapes.lookup(header.shape, atom)?;
+    let slot = match probe_place(vm, header.shape, atom) {
+        Some(cached) => cached?,
+        None => vm.heap.shapes.lookup(header.shape, atom)?,
+    };
+    Some((slot.flags, read_own_slot(vm, id, header, slot.offset)))
+}
+
+#[inline(always)]
+fn own_with_header_cached(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    atom: Atom,
+) -> Option<(PropertyFlags, Value)> {
+    if header.shape == ShapeId::DICT {
+        let entry = vm.heap.dicts.get_raw(header.aux)?.get(atom)?;
+        return Some((entry.flags, entry.value));
+    }
+    let slot = place(vm, header.shape, atom)?;
     Some((slot.flags, read_own_slot(vm, id, header, slot.offset)))
 }
 
@@ -121,7 +139,7 @@ pub(crate) fn read_cached(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Value
     if !holds_by_name(vm, header, atom) {
         return None;
     }
-    if let Some((flags, value)) = own_with_header(vm, id, header, atom) {
+    if let Some((flags, value)) = own_with_header_cached(vm, id, header, atom) {
         let plain = !flags.is_accessor() && !value.is_empty();
         return plain.then_some(value);
     }
@@ -378,6 +396,9 @@ pub(crate) fn delete(vm: &mut Vm, id: ObjectId, atom: Atom, from_source: bool) -
         }
         if let Some(next) = vm.heap.shapes.without(header.shape, atom, from_source) {
             close_gap(vm, id, slot.offset, next).ok()?;
+            if slot.flags.is_accessor() {
+                vm.heap.shapes.bump_own_accessor_epoch();
+            }
             return Some(true);
         }
         convert_to_dict(vm, id).ok()?;

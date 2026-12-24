@@ -6,20 +6,16 @@ use crate::atom::Atom;
 use crate::builtins::date::cache as date_cache;
 use crate::builtins::regexp;
 use crate::builtins::symbol::SYMBOL_TO_STRING_TAG;
-use crate::builtins::typed_array::view::{buffer_info, buffer_is_immutable, view_parts};
-use crate::builtins::typed_array_ops::TypedArrayKind;
 use crate::builtins::{date_math, math_ops, number_ops, string_ops};
 use crate::heap::{FLAG_ERROR, FLAG_TRACE, ObjHeader, ObjectKind};
 use crate::host::HostHooks;
-use crate::string::{StringArena, StringKind, Text};
+use crate::string::{BUFFER_PARENT, StringArena, StringKind, Text};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::exception;
 use crate::vm::packed::Packed;
 use crate::vm::Vm;
 
-use crate::vm::ops;
-
-use super::{Native, Shortcut, bool_value, number, weak_map_value};
+use super::{Native, Shortcut, number};
 
 #[inline(never)]
 pub(super) fn string_case(vm: &mut Vm, this: Value, to_upper: bool) -> Value {
@@ -41,28 +37,75 @@ pub(super) fn string_case(vm: &mut Vm, this: Value, to_upper: bool) -> Value {
     };
     Value::from_string(result)
 }
+/// Flat text is read in place. Everything else, such as a rope that has to be joined first,
+/// takes the way that knows all kinds of strings.
+#[inline(always)]
+pub(super) fn unit_at(vm: &mut Vm, id: StringId, index: i32) -> Option<u16> {
+    let index = index as u32;
+    if !id.is_gc_managed() {
+        return (index == 0 && id.0 != 0).then(|| (id.0 - 1) as u16);
+    }
+    match vm.heap.strings.get(id).map(|data| &data.kind) {
+        Some(StringKind::Ascii(text)) => {
+            text.as_bytes().get(index as usize).copied().map(u16::from)
+        }
+        Some(StringKind::Latin1(bytes)) => bytes.get(index as usize).copied().map(u16::from),
+        Some(StringKind::Utf16(units)) => units.get(index as usize).copied(),
+        Some(&StringKind::Slice { parent, start, len }) if parent.is_gc_managed() => {
+            unit_at_slice(vm, id, (parent, start, len), index)
+        }
+        _ => vm.heap.strings.unit_at(id, index),
+    }
+}
+
+#[inline(always)]
+pub(super) fn unit_at_slice(
+    vm: &mut Vm,
+    id: StringId,
+    (parent, start, len): (StringId, u32, u32),
+    index: u32,
+) -> Option<u16> {
+    if index >= len {
+        return None;
+    }
+    let at = (start + index) as usize;
+    match vm.heap.strings.get(parent).map(|data| &data.kind) {
+        Some(StringKind::Ascii(text)) => text.as_bytes().get(at).copied().map(u16::from),
+        Some(StringKind::Latin1(bytes)) => bytes.get(at).copied().map(u16::from),
+        Some(StringKind::Utf16(units)) => units.get(at).copied(),
+        Some(&StringKind::Slice {
+            parent: tag,
+            start: slot,
+            ..
+        }) if tag == BUFFER_PARENT => vm.heap.strings.buffer_byte(slot, at).map(u16::from),
+        _ => vm.heap.strings.unit_at(id, index),
+    }
+}
 
 #[inline(never)]
 pub(super) fn string_replace(vm: &mut Vm, this: Value, search: Value, with: Value) -> Value {
     let Some(this) = this.as_string() else {
         return Value::EMPTY;
     };
-    let Some(search) = search.as_string() else {
-        return Value::EMPTY;
-    };
     let Some(with) = with.as_string() else {
         return Value::EMPTY;
     };
-    let ids = [this, search, with];
-    let Some((result, work)) =
-        crate::builtins::string::replace::replace_first(&mut vm.heap.strings, ids)
-    else {
-        return Value::EMPTY;
-    };
-    if vm.charge_work(work).is_err() {
-        return Value::EMPTY;
+    if let Some(search) = search.as_string() {
+        let ids = [this, search, with];
+        let Some((result, work)) =
+            crate::builtins::string::replace::replace_first(&mut vm.heap.strings, ids)
+        else {
+            return Value::EMPTY;
+        };
+        if vm.charge_work(work).is_err() {
+            return Value::EMPTY;
+        }
+        return Value::from_string(result);
     }
-    Value::from_string(result)
+    if search.is_object() {
+        return regexp::replace_literal_shortcut(vm, search, this, with);
+    }
+    Value::EMPTY
 }
 
 #[inline]
@@ -118,18 +161,6 @@ pub(super) fn date_part(vm: &Vm, host: &dyn HostHooks<Vm>, field: u8, this: Valu
 }
 
 #[inline(never)]
-pub(super) fn weak_map_get(vm: &Vm, this: Value, key: Value, has_only: bool) -> Value {
-    let Some(value) = weak_map_value(vm, this, key) else {
-        return Value::EMPTY;
-    };
-    if has_only {
-        bool_value(value.is_some())
-    } else {
-        value.unwrap_or(Value::UNDEFINED)
-    }
-}
-
-#[inline(never)]
 pub(super) fn extreme_f64(a: f64, b: f64, smaller: bool) -> Value {
     let pair = [a, b];
     number(if smaller {
@@ -137,141 +168,6 @@ pub(super) fn extreme_f64(a: f64, b: f64, smaller: bool) -> Value {
     } else {
         math_ops::max(&pair)
     })
-}
-
-/// Returns the buffer, byte offset, and length of an ordinary in-bounds DataView. `None` leaves
-/// detached, external, resizable, shared, tracking, or out-of-bounds views to the generic path.
-#[inline]
-pub(super) fn fast_data_view(vm: &Vm, this: Value) -> Option<(ObjectId, usize, usize)> {
-    let id = this.as_object()?;
-    let parts = view_parts(vm, id)?;
-    if TypedArrayKind::from_code(parts.kind).is_some() || parts.tracking {
-        return None;
-    }
-    let info = buffer_info(vm, parts.buffer)?;
-    if info.detached || info.external.is_some() || info.resizable || info.growable || info.shared {
-        return None;
-    }
-    let start = parts.byte_offset as usize;
-    let length = parts.length as usize;
-    if start.checked_add(length)? > info.len as usize {
-        return None;
-    }
-    Some((parts.buffer, start, length))
-}
-
-/// Converts an offset that is already a number without calling any conversion code. Non-numbers
-/// and offsets outside the range of `u32` return `None` so the function handles them itself.
-#[inline]
-pub(super) fn fast_dv_offset(value: Value) -> Option<u32> {
-    if let Some(int) = value.as_i32() {
-        return u32::try_from(int).ok();
-    }
-    let number = value.as_f64()?;
-    if number.is_nan() {
-        return Some(0);
-    }
-    let trunc = number.trunc();
-    if !(0.0..=f64::from(u32::MAX)).contains(&trunc) {
-        return None;
-    }
-    Some(trunc as u32)
-}
-
-/// Reads a float64 from an ordinary in-bounds DataView without the generic wrappers.
-/// `Value::EMPTY` leaves every other case to the built-in function.
-#[inline(never)]
-pub(super) fn dv_get_f64(vm: &Vm, this: Value, first: Value, second: Value, count: usize) -> Value {
-    let Some((buffer, start, length)) = fast_data_view(vm, this) else {
-        return Value::EMPTY;
-    };
-    let Some(offset) = fast_dv_offset(first) else {
-        return Value::EMPTY;
-    };
-    let offset = offset as usize;
-    if offset.checked_add(8).is_none_or(|end| end > length) {
-        return Value::EMPTY;
-    }
-    let Some(at) = start.checked_add(offset) else {
-        return Value::EMPTY;
-    };
-    let Some(end) = at.checked_add(8) else {
-        return Value::EMPTY;
-    };
-    let little = count > 1 && ops::to_boolean(vm, second);
-    let payload = vm.heap.header(buffer).payload as u32;
-    let Some(data) = vm.heap.array_buffers.get_raw(payload) else {
-        return Value::EMPTY;
-    };
-    let Some(bytes) = data
-        .owned()
-        .and_then(|bytes| bytes.get(at..end))
-        .and_then(|bytes| bytes.try_into().ok())
-    else {
-        return Value::EMPTY;
-    };
-    let raw = if little {
-        u64::from_le_bytes(bytes)
-    } else {
-        u64::from_be_bytes(bytes)
-    };
-    Value::from_number(f64::from_bits(raw))
-}
-
-/// Writes a float64 to an ordinary in-bounds DataView without the generic wrappers.
-/// `Value::EMPTY` leaves every other case to the built-in function.
-#[inline(never)]
-pub(super) fn dv_set_f64(
-    vm: &mut Vm,
-    window: usize,
-    this: Value,
-    first: Value,
-    second: Value,
-    count: usize,
-) -> Value {
-    let Some((buffer, start, length)) = fast_data_view(vm, this) else {
-        return Value::EMPTY;
-    };
-    if buffer_is_immutable(vm, buffer) {
-        return Value::EMPTY;
-    }
-    let Some(offset) = fast_dv_offset(first) else {
-        return Value::EMPTY;
-    };
-    let offset = offset as usize;
-    if offset.checked_add(8).is_none_or(|end| end > length) || !second.is_number() {
-        return Value::EMPTY;
-    }
-    let Some(value) = second.as_f64() else {
-        return Value::EMPTY;
-    };
-    let little = if count > 2 {
-        let third = vm.regs.get(window + 4).copied().unwrap_or_default();
-        ops::to_boolean(vm, third)
-    } else {
-        false
-    };
-    let Some(at) = start.checked_add(offset) else {
-        return Value::EMPTY;
-    };
-    let Some(end) = at.checked_add(8) else {
-        return Value::EMPTY;
-    };
-    let raw = value.to_bits();
-    let bytes = if little {
-        raw.to_le_bytes()
-    } else {
-        raw.to_be_bytes()
-    };
-    let payload = vm.heap.header(buffer).payload as u32;
-    let Some(mut data) = vm.heap.array_buffers.get_raw_mut_same_bytes(payload) else {
-        return Value::EMPTY;
-    };
-    let Some(slot) = data.owned_mut().and_then(|bytes| bytes.get_mut(at..end)) else {
-        return Value::EMPTY;
-    };
-    slot.copy_from_slice(&bytes);
-    Value::UNDEFINED
 }
 
 /// Formats primitive numbers with small integer digit counts without a full
@@ -299,6 +195,28 @@ pub(super) fn to_fixed_short(vm: &mut Vm, this: Value, digits: Value) -> Value {
     Value::from_string(vm.heap.strings.intern_ascii(text))
 }
 
+#[inline(always)]
+fn split_shortcut(vm: &mut Vm, this: Value, first: Value, second: Value) -> Value {
+    let Some(input) = this.as_string() else {
+        return Value::EMPTY;
+    };
+    let Some(sep) = first.as_string() else {
+        return Value::EMPTY;
+    };
+    let lim = if second.is_undefined() {
+        u32::MAX
+    } else {
+        let Some(int) = second.as_i32() else {
+            return Value::EMPTY;
+        };
+        int as u32
+    };
+    if lim == 0 {
+        return Value::EMPTY;
+    }
+    crate::builtins::string::extra::split_cached(vm, input, sep, lim).unwrap_or(Value::EMPTY)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(super) fn extended_shortcut(
@@ -316,6 +234,16 @@ pub(super) fn extended_shortcut(
             vm, window, argc, this, first, second,
         )
         .to_bits();
+    }
+    if shortcut == Shortcut::OBJECT_KEYS {
+        return first
+            .as_object()
+            .and_then(|id| crate::builtins::object::copy::copy_cached_keys(vm, id))
+            .unwrap_or(Value::EMPTY)
+            .to_bits();
+    }
+    if shortcut == Shortcut::STRING_SPLIT {
+        return split_shortcut(vm, this, first, second).to_bits();
     }
     #[cfg(test)]
     let before = super::footprint(vm);
@@ -337,11 +265,7 @@ pub(super) fn regexp_packed(
     instr_pc: u32,
     resume_pc: u32,
 ) -> u64 {
-    let result = if shortcut == Shortcut::REGEXP_EXEC {
-        regexp::exec_shortcut(vm, this, first)
-    } else {
-        regexp::test_shortcut(vm, this, first)
-    };
+    let result = regexp::exec_or_test_shortcut(vm, this, first, shortcut != Shortcut::REGEXP_EXEC);
     match result {
         Ok(value) => value.to_bits(),
         Err(error) => {
@@ -352,16 +276,12 @@ pub(super) fn regexp_packed(
 }
 
 #[inline]
-pub(crate) fn is_fast_getter(vm: &Vm, callee: ObjectId) -> bool {
-    Native::find(vm, callee).is_some_and(|native| {
-        matches!(
-            native.shortcut,
-            Shortcut::DV_BYTE_LENGTH
-                | Shortcut::AB_BYTE_LENGTH
-                | Shortcut::MAP_SIZE
-                | Shortcut::SET_SIZE
-        )
-    })
+pub(crate) fn fast_getter_kind(vm: &Vm, callee: ObjectId) -> u8 {
+    match Native::find(vm, callee).map(|native| native.shortcut) {
+        Some(Shortcut::DV_BYTE_LENGTH) => 2,
+        Some(Shortcut::AB_BYTE_LENGTH | Shortcut::MAP_SIZE | Shortcut::SET_SIZE) => 1,
+        _ => 0,
+    }
 }
 
 #[inline(never)]
@@ -370,34 +290,11 @@ pub(crate) fn run_fast_getter(vm: &Vm, callee: ObjectId, id: ObjectId) -> Value 
         return Value::EMPTY;
     };
     match native.shortcut {
-        Shortcut::DV_BYTE_LENGTH => dv_byte_length_id(vm, id),
-        Shortcut::AB_BYTE_LENGTH => ab_byte_length_id(vm, id),
+        Shortcut::DV_BYTE_LENGTH => super::data_view::dv_byte_length_id(vm, id),
+        Shortcut::AB_BYTE_LENGTH => super::data_view::ab_byte_length_id(vm, id),
         Shortcut::MAP_SIZE => map_size_id(vm, id),
         Shortcut::SET_SIZE => set_size_id(vm, id),
         _ => Value::EMPTY,
-    }
-}
-
-#[inline]
-fn dv_byte_length_id(vm: &Vm, id: ObjectId) -> Value {
-    let Some((_, _, length)) = fast_data_view(vm, Value::from_object(id)) else {
-        return Value::EMPTY;
-    };
-    Value::from_u32(length as u32)
-}
-
-#[inline]
-fn ab_byte_length_id(vm: &Vm, id: ObjectId) -> Value {
-    let Some(info) = buffer_info(vm, id) else {
-        return Value::EMPTY;
-    };
-    if info.shared || info.external.is_some() {
-        return Value::EMPTY;
-    }
-    if info.detached {
-        Value::ZERO
-    } else {
-        Value::from_u32(info.len)
     }
 }
 
@@ -406,6 +303,9 @@ fn map_size_id(vm: &Vm, id: ObjectId) -> Value {
     let (kind, payload) = vm.heap.kind_payload_of(id);
     if kind != ObjectKind::Map {
         return Value::EMPTY;
+    }
+    if payload == 0 {
+        return Value::ZERO;
     }
     let Some(table) = vm.heap.maps.get_raw(payload) else {
         return Value::EMPTY;
@@ -419,6 +319,9 @@ fn set_size_id(vm: &Vm, id: ObjectId) -> Value {
     if kind != ObjectKind::Set {
         return Value::EMPTY;
     }
+    if payload == 0 {
+        return Value::ZERO;
+    }
     let Some(table) = vm.heap.sets.get_raw(payload) else {
         return Value::EMPTY;
     };
@@ -431,8 +334,8 @@ fn getter_shortcut(vm: &Vm, shortcut: Shortcut, this: Value) -> Value {
         return Value::EMPTY;
     };
     match shortcut {
-        Shortcut::DV_BYTE_LENGTH => dv_byte_length_id(vm, id),
-        Shortcut::AB_BYTE_LENGTH => ab_byte_length_id(vm, id),
+        Shortcut::DV_BYTE_LENGTH => super::data_view::dv_byte_length_id(vm, id),
+        Shortcut::AB_BYTE_LENGTH => super::data_view::ab_byte_length_id(vm, id),
         Shortcut::MAP_SIZE => map_size_id(vm, id),
         Shortcut::SET_SIZE => set_size_id(vm, id),
         _ => Value::EMPTY,

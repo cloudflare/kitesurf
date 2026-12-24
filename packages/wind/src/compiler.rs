@@ -353,7 +353,7 @@ pub fn compile_script_in_vm(
     atoms: &mut AtomTable,
     chunks: &mut ChunkArena,
     strict: bool,
-    store: &mut Box<lazy_store::LazyStore>,
+    store: &mut lazy_store::LazyStore,
     script: u32,
 ) -> Result<ChunkId, JsError> {
     let _nesting = crate::nesting::start();
@@ -403,7 +403,7 @@ pub(crate) fn compile_function_in_vm(
     heap: &mut Heap,
     atoms: &mut AtomTable,
     chunks: &mut ChunkArena,
-    store: &mut Box<lazy_store::LazyStore>,
+    store: &mut lazy_store::LazyStore,
     script: u32,
 ) -> Result<ChunkId, JsError> {
     let _nesting = crate::nesting::start();

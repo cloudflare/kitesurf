@@ -4,7 +4,9 @@
 
 //! Checks that let the interpreter loop finish common operations without a slow call.
 
-use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjHeader, ObjectKind};
+use crate::heap::{
+    ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, FLAG_SHARED_ELEMENTS, ObjHeader, ObjectKind,
+};
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
 use super::{Vm, ops};
@@ -20,7 +22,7 @@ pub(super) fn overwrite_array_element(
     index: u32,
     value: Value,
 ) -> Option<bool> {
-    let checked = u64::from(FLAG_EXTENSIBLE | FLAG_IS_PROTO);
+    let checked = u64::from(FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS);
     let (shape, _, _) = vm.heap.shape_aux_cap_of(id);
     if shape != ShapeId::DENSE_ARRAY || header_word & checked != u64::from(FLAG_EXTENSIBLE) {
         return None;
@@ -39,27 +41,88 @@ pub(super) fn append_array_element(
     index: u32,
     value: Value,
 ) -> Option<bool> {
-    let header = vm.heap.header(id);
-    if !is_plain_array(header) {
+    let expected = vm.heap.shapes.plain_array_word0();
+    let (word0, word1, word3) = vm.heap.array_header_words(id)?;
+    if !is_plain_array_word3(word3) {
         return None;
     }
-    let elements = header.elements?;
-    if !super::ic::inherits_no_index_at(vm, header.proto, index) {
+    let Some(elements) = ElementsId::from_raw(word1 as u32) else {
+        return append_first_element(vm, id, word0, expected, index, value);
+    };
+    if word0 != expected && !append_proto_clear(vm, word0, index) {
         return None;
     }
     vm.heap.elements.fill_or_append(elements, index, value)
 }
 
-/// Does what `push` does with one value, and returns the new length. Everything that is not a
-/// plain array, or that a prototype could interfere with, is left to the function itself.
-#[inline]
-pub(super) fn push_array_element(vm: &mut Vm, id: ObjectId, value: Value) -> Option<u32> {
-    let header = vm.heap.header(id);
-    let elements = header.elements?;
-    if !is_plain_array(header) || !super::ic::inherits_no_index_push(vm, header.proto, elements) {
-        return None;
+#[cold]
+#[inline(never)]
+fn append_proto_clear(vm: &mut Vm, word0: u64, index: u32) -> bool {
+    if ShapeId(word0 as u32) != ShapeId::DENSE_ARRAY {
+        return false;
+    }
+    let proto = ObjectId::from_raw((word0 >> 32) as u32);
+    super::ic::inherits_no_index_at(vm, proto, index)
+}
+
+/// Does what `push` does with one value, and returns the new length or `Value::EMPTY`.
+/// Non-plain arrays or unverified prototype chains fall back without mutating anything.
+#[inline(always)]
+pub(super) fn push_array_element(vm: &mut Vm, id: ObjectId, value: Value) -> Value {
+    let expected = vm.heap.shapes.plain_array_word0();
+    let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else {
+        return Value::EMPTY;
+    };
+    if !is_plain_array_word3(word3) {
+        return Value::EMPTY;
+    }
+    let Some(elements) = ElementsId::from_raw(word1 as u32) else {
+        return push_first_element(vm, id, word0, expected, value);
+    };
+    if word0 != expected {
+        return push_array_element_slow(vm, word0, elements, value);
     }
     vm.heap.elements.push_one(elements, value)
+}
+
+#[cold]
+#[inline(never)]
+fn push_array_element_slow(vm: &mut Vm, word0: u64, elements: ElementsId, value: Value) -> Value {
+    if ShapeId(word0 as u32) != ShapeId::DENSE_ARRAY {
+        return Value::EMPTY;
+    }
+    let proto = ObjectId::from_raw((word0 >> 32) as u32);
+    if !super::ic::inherits_no_index_push(vm, proto, elements) {
+        return Value::EMPTY;
+    }
+    vm.heap.elements.push_one(elements, value)
+}
+
+#[cold]
+#[inline(never)]
+fn append_first_element(
+    vm: &mut Vm,
+    id: ObjectId,
+    word0: u64,
+    expected: u64,
+    index: u32,
+    value: Value,
+) -> Option<bool> {
+    if index != 0 || (word0 != expected && !append_proto_clear(vm, word0, 0)) {
+        return None;
+    }
+    vm.heap.attach_first_element(id, value);
+    Some(true)
+}
+
+#[cold]
+#[inline(never)]
+fn push_first_element(vm: &mut Vm, id: ObjectId, word0: u64, expected: u64, value: Value) -> Value {
+    if word0 != expected && !append_proto_clear(vm, word0, 0) {
+        return Value::EMPTY;
+    }
+    vm.heap.attach_first_element(id, value);
+    Value::from_i32(1)
 }
 
 /// Writes an element of an object that has no other properties, as maps with numbers for keys do.
@@ -73,7 +136,7 @@ pub(super) fn set_lone_element(
     value: Value,
 ) -> Option<bool> {
     let header = vm.heap.header(id);
-    if !header.kind.is_ordinary_like() {
+    if !header.kind.is_ordinary_like() || header.flags & FLAG_IS_PROTO != 0 {
         return None;
     }
     let current = vm.heap.elements.get_elem(elements, index);
@@ -91,7 +154,10 @@ pub(super) fn pop_array_element(vm: &mut Vm, id: ObjectId) -> Option<Value> {
     if !is_plain_array(header) {
         return None;
     }
-    let mut kind = vm.heap.elements.get_mut_to_pop(header.elements?)?;
+    let Some(elements) = header.elements else {
+        return Some(Value::UNDEFINED);
+    };
+    let mut kind = vm.heap.elements.get_mut_to_pop(elements)?;
     match &mut *kind {
         ElementsKind::PackedI32(data) => data.pop().map(Value::from_i32),
         ElementsKind::PackedF64(data) => data.pop().map(Value::from_f64),
@@ -100,11 +166,21 @@ pub(super) fn pop_array_element(vm: &mut Vm, id: ObjectId) -> Option<Value> {
     }
 }
 
+/// Whether header `word3` marks an extensible non-prototype dense array.
+/// A list shared with other arrays has to be copied first, so such an array is not plain.
+#[inline(always)]
+fn is_plain_array_word3(word3: u64) -> bool {
+    let flags = FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS;
+    let checked = u64::from(flags) | (0xFF << 16);
+    let want = u64::from(FLAG_EXTENSIBLE) | (u64::from(ObjectKind::Array as u8) << 16);
+    word3 & checked == want
+}
+
 /// Whether elements can come and go without any other effect. Freezing and sealing also make
 /// an array inextensible, and a protected `length` gives it another shape.
 #[inline(always)]
 fn is_plain_array(header: ObjHeader) -> bool {
-    let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO;
+    let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS;
     header.kind == ObjectKind::Array
         && header.shape == ShapeId::DENSE_ARRAY
         && header.flags & checked == FLAG_EXTENSIBLE
@@ -474,5 +550,280 @@ mod tests {
             .expect_err("fuel");
         assert_eq!(error.kind, crate::error::ErrorKind::InternalError);
         assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    }
+
+    #[test]
+    fn plain_array_word0_clears_on_prototype_mutations_and_recovers() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let array_proto = engine
+            .realm()
+            .vm
+            .intrinsics
+            .array_proto
+            .expect("array proto");
+        let warm = |engine: &mut crate::Engine| {
+            engine
+                .eval_script("(() => { const w = []; for (let i = 0; i < 4; i++) w.push(i); })()")
+                .expect("warm");
+            if !cfg!(feature = "gc_zeal") {
+                assert!(
+                    engine
+                        .realm()
+                        .vm
+                        .heap
+                        .shapes
+                        .is_plain_array_proto(array_proto)
+                );
+            }
+        };
+        let assert_cleared = |engine: &crate::Engine, label: &str| {
+            assert!(
+                !engine
+                    .realm()
+                    .vm
+                    .heap
+                    .shapes
+                    .is_plain_array_proto(array_proto),
+                "{label} must clear plain_array_word0"
+            );
+        };
+
+        for (label, mutate, cleanup) in [
+            (
+                "Array.prototype[0]",
+                "Array.prototype[0] = 'a0'",
+                "Array.prototype.length = 0",
+            ),
+            (
+                "Array.prototype.push",
+                "Array.prototype.push('p')",
+                "Array.prototype.length = 0",
+            ),
+            (
+                "Array.prototype.unshift",
+                "Array.prototype.unshift('u')",
+                "Array.prototype.length = 0",
+            ),
+            (
+                "Array.prototype.splice",
+                "Array.prototype.splice(0, 0, 's')",
+                "Array.prototype.length = 0",
+            ),
+            (
+                "Array.prototype.length",
+                "Array.prototype.length = 2",
+                "Array.prototype.length = 0",
+            ),
+            (
+                "defineProperty Array.prototype length",
+                "Object.defineProperty(Array.prototype, 'length', { value: 2 })",
+                "Array.prototype.length = 0",
+            ),
+            (
+                "Array.prototype.fill",
+                "Array.prototype.length = 2; Array.prototype.fill('f')",
+                "Array.prototype.length = 0",
+            ),
+            (
+                "Array.prototype setter",
+                "Object.defineProperty(Array.prototype, 0, { set() {}, configurable: true })",
+                "delete Array.prototype[0]; Array.prototype.length = 0",
+            ),
+            (
+                "Object.prototype setter",
+                "Object.defineProperty(Object.prototype, 1, { set() {}, configurable: true })",
+                "delete Object.prototype[1]",
+            ),
+            (
+                "Symbol.species Array.prototype",
+                "(() => { class Sp extends Array { static get [Symbol.species]() { \
+                 return function () { return Array.prototype; }; } } \
+                 const s = new Sp(); s[0] = 10; s.slice(0); })()",
+                "Array.prototype.length = 0",
+            ),
+            (
+                "Object.setPrototypeOf",
+                "Object.setPrototypeOf(Array.prototype, { 0: 'c' })",
+                "Object.setPrototypeOf(Array.prototype, Object.prototype)",
+            ),
+        ] {
+            warm(&mut engine);
+            engine.eval_script(mutate).expect(label);
+            assert_cleared(&engine, label);
+            engine
+                .eval_script("(() => { const probe = []; probe.push(1); probe.push(2); })()")
+                .expect(label);
+            assert_cleared(&engine, label);
+            engine.eval_script(cleanup).expect(label);
+            warm(&mut engine);
+        }
+
+        warm(&mut engine);
+        engine
+            .eval_script("(() => { for (let i = 0; i < 16; i++) ({ a: i }); })()")
+            .expect("gc setup");
+        let stats = engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        if stats.objects_freed > 0 {
+            assert_cleared(&engine, "gc sweep");
+        }
+        warm(&mut engine);
+
+        let mut obj_engine = crate::Engine::new().expect("engine");
+        let obj_array_proto = obj_engine
+            .realm()
+            .vm
+            .intrinsics
+            .array_proto
+            .expect("array proto");
+        obj_engine
+            .eval_script("(() => { const w = []; for (let i = 0; i < 4; i++) w.push(i); })()")
+            .expect("warm obj");
+        if !cfg!(feature = "gc_zeal") {
+            assert!(
+                obj_engine
+                    .realm()
+                    .vm
+                    .heap
+                    .shapes
+                    .is_plain_array_proto(obj_array_proto)
+            );
+        }
+        obj_engine
+            .eval_script("Object.prototype[0] = 'o0'")
+            .expect("obj proto elem");
+        assert!(
+            !obj_engine
+                .realm()
+                .vm
+                .heap
+                .shapes
+                .is_plain_array_proto(obj_array_proto)
+        );
+        obj_engine
+            .eval_script("(() => { const p = []; p.push(1); p.push(2); })()")
+            .expect("obj probe");
+        assert!(
+            !obj_engine
+                .realm()
+                .vm
+                .heap
+                .shapes
+                .is_plain_array_proto(obj_array_proto)
+        );
+    }
+
+    #[test]
+    fn push_and_append_match_v8_under_prototype_mutations() {
+        let source = r#"
+            (() => {
+                const warm = () => { const w = []; for (let i = 0; i < 4; i++) w.push(i); };
+                const results = [];
+
+                warm();
+                Array.prototype.length = 2;
+                Array.prototype.fill("f");
+                const d = [];
+                d.push(1);
+                const dOut = "D:" + d.length + "," + d[0] + "," + d[1];
+                Array.prototype.length = 0;
+                results.push(dOut);
+
+                warm();
+                let eLog = "";
+                Object.prototype[0] = "o0";
+                Object.defineProperty(Object.prototype, 1, {
+                    set(v) { eLog += v + "/"; },
+                    configurable: true,
+                });
+                const e1 = ["x"];
+                const e1Len = e1.push("y");
+                const e2 = ["x"];
+                e2[1] = "z";
+                const eOut = "E:" + e1Len + "," + Object.hasOwn(e1, 1) + ","
+                    + Object.hasOwn(e2, 1) + "," + e2.length + "," + eLog;
+                delete Object.prototype[0];
+                delete Object.prototype[1];
+                results.push(eOut);
+
+                warm();
+                let fLog = "";
+                Object.defineProperty(Array.prototype, 0, {
+                    set(v) { fLog += v + "/"; },
+                    configurable: true,
+                });
+                const f1 = [];
+                const f1Len = f1.push("hit");
+                const f2 = [];
+                f2[0] = "app";
+                const fOut = "F:" + f1Len + "," + Object.hasOwn(f1, 0) + ","
+                    + f2.length + "," + Object.hasOwn(f2, 0) + "," + fLog;
+                delete Array.prototype[0];
+                Array.prototype.length = 0;
+                results.push(fOut);
+
+                warm();
+                Object.defineProperty(Array.prototype, 0, {
+                    value: "ro",
+                    writable: false,
+                    configurable: true,
+                });
+                let gErr = "none";
+                try {
+                    const g1 = [];
+                    g1.push(1);
+                } catch (e) {
+                    gErr = e.name;
+                }
+                delete Array.prototype[0];
+                Array.prototype.length = 0;
+                results.push("G:" + gErr);
+
+                warm();
+                class Sp extends Array {
+                    static get [Symbol.species]() {
+                        return function () { return Array.prototype; };
+                    }
+                }
+                const sp = new Sp();
+                sp[0] = 10;
+                sp.slice(0);
+                const hOut = "H:" + Array.prototype.length + "," + Array.prototype[0];
+                Array.prototype.length = 0;
+                results.push(hOut);
+
+                warm();
+                Object.setPrototypeOf(Array.prototype, { 0: "custom" });
+                const iArr = [];
+                const iRead = iArr[0];
+                const iLen = iArr.push("own");
+                Object.setPrototypeOf(Array.prototype, Object.prototype);
+                results.push("I:" + iRead + "," + iLen + "," + iArr[0]);
+
+                warm();
+                const np = Object.setPrototypeOf([], null);
+                const npLen = Array.prototype.push.call(np, 7);
+                np[1] = 8;
+                let subLog = "";
+                class Sub extends Array {}
+                Object.defineProperty(Sub.prototype, 0, {
+                    set(v) { subLog += v + "/"; },
+                    configurable: true,
+                });
+                const sub = new Sub();
+                sub.push("s0");
+                results.push("J:" + npLen + "," + np[0] + "," + np[1] + ","
+                    + sub.length + "," + Object.hasOwn(sub, 0) + "," + subLog);
+
+                return results.join("|");
+            })()
+        "#;
+        assert_eq!(
+            eval(source),
+            "D:1,1,f|E:2,false,false,1,y/z/|F:1,false,0,false,hit/app/\
+             |G:TypeError|H:1,10|I:custom,1,own|J:1,7,8,1,false,s0/"
+        );
     }
 }

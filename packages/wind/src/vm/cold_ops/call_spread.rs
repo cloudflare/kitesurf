@@ -8,8 +8,9 @@ use super::super::call::{call_ic, construct_ic};
 use super::super::{ExtOutcome, iter};
 use super::{ExtArgs, Step, holder_array_values, read_reg, set_dest};
 use crate::compiler::bytecode::SPREAD_REST_MODE;
+use crate::heap::{ElementsKind, ObjectKind};
 use crate::host::HostHooks;
-use crate::value::Value;
+use crate::value::{ElementsId, ShapeId, Value};
 use crate::vm::Vm;
 
 pub(super) fn call_spread(
@@ -22,6 +23,11 @@ pub(super) fn call_spread(
 ) -> Step {
     if args.b2() == SPREAD_REST_MODE {
         return call_spread_rest(vm, host, base, args, construct, instr_pc);
+    }
+    if args.b2() == 0
+        && let Some(outcome) = try_spread_plain(vm, host, base, args, construct, instr_pc)?
+    {
+        return Ok(outcome);
     }
     let callee = read_reg(vm, base, args.reg0());
     let receiver = if construct {
@@ -69,13 +75,15 @@ fn call_spread_rest(
         if end <= usize::from(u8::MAX) {
             vm.claim_registers(base + end);
             copy_rest_regs(vm, base + 1 + leading, base + first + prefix, rest_count);
-            let resume_pc = instr_pc + 2;
-            let ran = if construct {
-                construct_ic(vm, host, args.reg0(), total as u8, instr_pc, resume_pc)
-            } else {
-                call_ic(vm, host, args.reg0(), total as u8, instr_pc, resume_pc)
-            };
-            return Ok(ran.into());
+            return Ok(dispatch_window(
+                vm,
+                host,
+                base,
+                args.reg0(),
+                total as u8,
+                construct,
+                instr_pc,
+            ));
         }
     }
     call_spread_rest_slow(vm, host, base, frame, args, construct, instr_pc)
@@ -160,13 +168,146 @@ fn call_in_window(
     vm.claim_registers(base + end);
     vm.regs[base + first..base + end].copy_from_slice(values);
     let argc = values.len() as u8;
+    Some(dispatch_window(
+        vm, host, base, callee, argc, construct, instr_pc,
+    ))
+}
+
+fn dispatch_window(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    callee_reg: u8,
+    argc: u8,
+    construct: bool,
+    instr_pc: u32,
+) -> ExtOutcome {
     let resume_pc = instr_pc + 2;
+    if !construct && let Some(callee_id) = read_reg(vm, base, callee_reg).as_object() {
+        let site = super::super::call::CallSite {
+            caller_base: base,
+            a: callee_reg,
+            argc,
+            instr_pc,
+            resume_pc,
+        };
+        let limit = vm.heap.call_limit();
+        if super::super::call::push_call(vm, limit, callee_id, site).is_some() {
+            return ExtOutcome::Pushed;
+        }
+    }
     let ran = if construct {
-        construct_ic(vm, host, callee, argc, instr_pc, resume_pc)
+        construct_ic(vm, host, callee_reg, argc, instr_pc, resume_pc)
     } else {
-        call_ic(vm, host, callee, argc, instr_pc, resume_pc)
+        call_ic(vm, host, callee_reg, argc, instr_pc, resume_pc)
     };
-    Some(ran.into())
+    ran.into()
+}
+
+fn try_spread_plain(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+    construct: bool,
+    instr_pc: u32,
+) -> Result<Option<ExtOutcome>, crate::error::JsError> {
+    let Some(frame) = vm.frames.last().copied() else {
+        return Ok(None);
+    };
+    if vm.frames.len() >= frame.call_depth(vm.heap.call_limit()) || !iter::arrays_are_intact(vm) {
+        return Ok(None);
+    }
+    let array_proto = vm.intrinsics.array_proto;
+    let count = usize::from(args.b1());
+    let first = usize::from(args.reg0()) + if construct { 1 } else { 2 };
+    if count > 8 {
+        return Ok(None);
+    }
+    let mut parts: [(Option<ElementsId>, u32); 8] = [(None, 0); 8];
+    let mut total = 0usize;
+    for (i, part) in parts.iter_mut().enumerate().take(count) {
+        let value = read_reg(vm, base, args.b0() + i as u8);
+        let Some(id) = value.as_object() else {
+            return Ok(None);
+        };
+        let header = vm.heap.header(id);
+        if header.kind != ObjectKind::Array
+            || header.shape != ShapeId::DENSE_ARRAY
+            || header.proto != array_proto
+        {
+            return Ok(None);
+        }
+        let Some(elements) = header.elements else {
+            *part = (None, 0);
+            continue;
+        };
+        let Some(kind) = vm.heap.elements.get(elements) else {
+            return Ok(None);
+        };
+        let dense = match kind {
+            ElementsKind::Sparse(_) => false,
+            ElementsKind::PackedValues(data) => !data.iter().any(|item| item.is_empty()),
+            _ => true,
+        };
+        if !dense {
+            return Ok(None);
+        }
+        let len = kind.len();
+        total += len as usize;
+        if first + total > usize::from(u8::MAX) {
+            return Ok(None);
+        }
+        *part = (header.elements, len);
+    }
+    iter::charge_dense_spread(vm, total)?;
+    vm.claim_registers(base + first + total);
+    let mut cursor = first;
+    for (elements, len) in parts.into_iter().take(count) {
+        if len > 0 {
+            copy_elements_to_regs(vm, elements, base + cursor, len as usize);
+            cursor += len as usize;
+        }
+    }
+    Ok(Some(dispatch_window(
+        vm,
+        host,
+        base,
+        args.reg0(),
+        total as u8,
+        construct,
+        instr_pc,
+    )))
+}
+
+fn copy_elements_to_regs(vm: &mut Vm, elements: Option<ElementsId>, dst: usize, len: usize) {
+    let Some(elements) = elements else {
+        return;
+    };
+    let Some(kind) = vm.heap.elements.get(elements) else {
+        return;
+    };
+    let Some(slots) = vm.regs.get_mut(dst..dst + len) else {
+        return;
+    };
+    match kind {
+        ElementsKind::PackedI32(items) => {
+            for (slot, &item) in slots.iter_mut().zip(items.iter()) {
+                *slot = Value::from_i32(item);
+            }
+        }
+        ElementsKind::PackedF64(items) => {
+            for (slot, &item) in slots.iter_mut().zip(items.iter()) {
+                *slot = Value::from_f64(item);
+            }
+        }
+        ElementsKind::PackedValues(items) => {
+            for (slot, &item) in slots.iter_mut().zip(items.iter()) {
+                *slot = item;
+            }
+        }
+        ElementsKind::Empty | ElementsKind::Sparse(_) => {}
+    }
 }
 
 #[cfg(test)]
@@ -328,6 +469,36 @@ mod tests {
         let source = "function* fresh() { for (let i = 0; i < 40; i++) yield { v: i } }
              const f = () => pick(...fresh()).v; [f(), f(), f()].join()";
         assert_eq!(engine.eval_script(source).expect("calls"), "20,20,20");
+    }
+
+    #[test]
+    fn plain_spread_handles_empty_packed_holes_mutated_iterator_and_non_js_callees() {
+        let source = "(() => {
+            const add = (a, b, c) => a + b + c;
+            const f = (a, ...r) => [a, r.length, r.join(':')].join('/');
+            class P { constructor(a, b) { this.s = a + b } }
+            Object.defineProperty(Array.prototype, 0, { get() { return 40 }, configurable: true });
+            const holeSum = ((a, b) => a + b)(...[, 2]);
+            delete Array.prototype[0];
+            const orig = Array.prototype[Symbol.iterator];
+            Array.prototype[Symbol.iterator] = function* () { yield 7; yield 8 };
+            const iterSum = ((a, b) => a + b)(...[1, 2]);
+            Array.prototype[Symbol.iterator] = orig;
+            const shaped = [2, 3];
+            shaped.extra = 1;
+            const shapedSum = ((a, b) => a + b)(...shaped);
+            return [
+                add(...[1, 2, 3]),
+                f('x', ...[]),
+                f('x', ...[1.5, 2.5]),
+                Math.max(...[3, 9, 4]),
+                new P(...[4, 5]).s,
+                holeSum,
+                iterSum,
+                shapedSum,
+            ].join('|');
+        })()";
+        assert_eq!(eval(source), "6|x/0/|x/2/1.5:2.5|9|9|42|15|5");
     }
 
     #[test]

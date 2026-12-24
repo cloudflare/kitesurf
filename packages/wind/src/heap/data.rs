@@ -210,12 +210,21 @@ pub struct TypedArrayData {
     pub data: u32,
 }
 
-/// `WeakMap` ephemeron entries.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct WeakMapData {
-    /// Keys compare by identity. The collector removes an entry before it frees its key, so an
-    /// id that is used again never matches an old entry and lookups need not check liveness.
     pub entries: FxHashMap<Value, Value>,
+    pub last_key: Value,
+    pub last_value: Value,
+}
+
+impl Default for WeakMapData {
+    fn default() -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            last_key: Value::EMPTY,
+            last_value: Value::EMPTY,
+        }
+    }
 }
 
 /// `WeakSet` entries.
@@ -373,6 +382,7 @@ pub const GEN_FLAG_AWAITING: u8 = 1 << 2;
 pub const GEN_PHASE_SHIFT: u8 = 3;
 pub const GEN_PHASE_MASK: u8 = 0x7;
 pub const GEN_FLAG_ASYNC: u8 = 1 << 6;
+pub const GEN_FLAG_INLINE_THIS: u8 = 1 << 7;
 
 /// Cold generator fields allocated only for `yield*`, captures, cold yields, or async queues.
 /// Boxing them keeps `GeneratorData` at 32 bytes on wasm32 so async tasks do not grow.
@@ -433,6 +443,19 @@ impl Default for GeneratorData {
 }
 
 impl GeneratorData {
+    /// Decodes the receiver stored in `pc` for zero-argument unstarted generators so they
+    /// avoid allocating a `saved` buffer; zero stands for `undefined` and nonzero is an object.
+    #[inline(always)]
+    pub fn inline_this(&self) -> Option<Value> {
+        if self.flags & GEN_FLAG_INLINE_THIS == 0 {
+            return None;
+        }
+        Some(match ObjectId::from_raw(self.pc) {
+            Some(id) => Value::from_object(id),
+            None => Value::UNDEFINED,
+        })
+    }
+
     #[inline]
     pub fn extra_mut(&mut self) -> &mut GenExtra {
         self.extra.get_or_insert_with(Box::default)
