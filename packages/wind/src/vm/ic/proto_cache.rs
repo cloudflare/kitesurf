@@ -212,6 +212,13 @@ impl ProtoCache {
         self.getter_misses = 0;
     }
 
+    /// Reports whether `Array.prototype -> Object.prototype -> null` has no own index names for
+    /// `epoch`. Writable prototype elements allow own writes; freeze and defineProperty bump it.
+    #[inline(always)]
+    pub(crate) fn is_plain_array_epoch(&self, epoch: u32) -> bool {
+        self.plain_array_epoch == Some(epoch)
+    }
+
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_none()

@@ -11,8 +11,30 @@ use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
 use super::{Vm, ops};
 
-/// Overwrites an existing array element. Holes, appends and prototypes return `None`: they
-/// can reach a setter, change the length or invalidate a cache, which needs the full path.
+impl Vm {
+    /// Checks the cached plain-array epoch and prototype pointer for a hole write.
+    /// Kept `#[inline(always)]` with direct arguments so `run_u32` never materializes a closure.
+    #[inline(always)]
+    pub(crate) fn plain_array_hole_clear(
+        cells: &[[u64; 2]],
+        shapes: &crate::shape::ShapeTable,
+        proto_cache: &super::ic::ProtoCache,
+        intrinsics: &crate::realm::Intrinsics,
+        id: ObjectId,
+    ) -> bool {
+        let Some(array_proto) = intrinsics.array_proto else {
+            return false;
+        };
+        let proto = cells
+            .get(id.raw() as usize)
+            .map_or(0, |cell| (cell[0] >> 32) as u32);
+        proto == array_proto.raw()
+            && proto_cache.is_plain_array_epoch(shapes.global_proto_epoch() as u32)
+    }
+}
+
+/// Overwrites an existing array element, or fills a hole when the standard array prototype
+/// chain is verified index-free. Appends, prototypes and shared lists take the full path.
 #[inline(always)]
 pub(super) fn overwrite_array_element(
     vm: &mut Vm,
@@ -28,7 +50,7 @@ pub(super) fn overwrite_array_element(
         return None;
     }
     let elements = ElementsId::from_raw(elements)?;
-    vm.heap.elements.overwrite(elements, index, value)?;
+    vm.overwrite_or_fill_array_slot(id, elements, index, value)?;
     Some(true)
 }
 
@@ -476,5 +498,275 @@ mod tests {
             .expect_err("fuel");
         assert_eq!(error.kind, crate::error::ErrorKind::InternalError);
         assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    }
+
+    #[test]
+    fn hole_writes_match_v8_under_prototype_and_receiver_guards() {
+        let source = r#"(() => {
+            const warm = () => {
+                const w = new Array(4);
+                for (let i = 0; i < 4; i++) w[i] = i;
+                return w;
+            };
+            const out = [];
+            warm();
+            const a = new Array(6);
+            a[0] = 7;
+            a[1] = 3.5;
+            a[2] = "hi";
+            a[3] = { n: 9 };
+            a[4] = undefined;
+            a[5] = null;
+            delete a[1];
+            a[1] = 3.5;
+            out.push("A:" + [
+                a[0], a[1], a[2], a[3].n, String(a[4]), String(a[5]), a[1] === 3.5,
+            ].join(","));
+            let bLog = "";
+            Object.defineProperty(Array.prototype, 0, {
+                set(v) { bLog += v + "/"; },
+                configurable: true,
+            });
+            const b1 = new Array(2);
+            b1[0] = "s1";
+            const b2 = new Array(2);
+            (() => { "use strict"; b2[0] = "s2"; })();
+            const bOwn1 = Object.hasOwn(b1, 0);
+            const bOwn2 = Object.hasOwn(b2, 0);
+            delete Array.prototype[0];
+            Array.prototype.length = 0;
+            const b3 = new Array(2);
+            b3[0] = "ok";
+            out.push("B:" + [bOwn1, bOwn2, Object.hasOwn(b3, 0), b3[0], bLog].join(","));
+            let cLog = "";
+            Object.defineProperty(Object.prototype, 1, {
+                set(v) { cLog += v + "/"; },
+                configurable: true,
+            });
+            const c1 = new Array(2);
+            c1[0] = "x";
+            c1[1] = "y";
+            const cOut = [Object.hasOwn(c1, 0), Object.hasOwn(c1, 1), c1[0], cLog];
+            delete Object.prototype[1];
+            out.push("C:" + cOut.join(","));
+            Object.defineProperty(Array.prototype, 0, {
+                value: "aro",
+                writable: false,
+                configurable: true,
+            });
+            const d1 = new Array(2);
+            d1[0] = "x";
+            const d1Own = Object.hasOwn(d1, 0);
+            const d1Val = d1[0];
+            let d1Err = "none";
+            try {
+                (() => { "use strict"; const d = new Array(2); d[0] = "x"; })();
+            } catch (e) {
+                d1Err = e.name;
+            }
+            delete Array.prototype[0];
+            Array.prototype.length = 0;
+            Object.defineProperty(Object.prototype, 1, {
+                value: "oro",
+                writable: false,
+                configurable: true,
+            });
+            const d2 = new Array(2);
+            d2[1] = "x";
+            const d2Own = Object.hasOwn(d2, 1);
+            const d2Val = d2[1];
+            let d2Err = "none";
+            try {
+                (() => { "use strict"; const d = new Array(2); d[1] = "x"; })();
+            } catch (e) {
+                d2Err = e.name;
+            }
+            delete Object.prototype[1];
+            out.push("D:" + [d1Own, d1Val, d1Err, d2Own, d2Val, d2Err].join(","));
+            Array.prototype.push("p0", "p1");
+            const e1 = new Array(2);
+            e1[0] = "own0";
+            out.push("E:" + [
+                Object.hasOwn(e1, 0), e1[0], Object.hasOwn(e1, 1), e1[1], Array.prototype[0],
+            ].join(","));
+            Array.prototype.length = 0;
+            let spLog = "";
+            Object.setPrototypeOf(Array.prototype, Object.defineProperty({}, 0, {
+                set(v) { spLog += v + "/"; },
+                configurable: true,
+            }));
+            const f1 = new Array(2);
+            f1[0] = "set";
+            const fOwn = Object.hasOwn(f1, 0);
+            Object.setPrototypeOf(Array.prototype, Object.prototype);
+            out.push("F:" + [fOwn, spLog].join(","));
+            let gLog = "";
+            class Sub extends Array {}
+            Object.defineProperty(Sub.prototype, 0, {
+                set(v) { gLog += v + "/"; },
+                configurable: true,
+            });
+            const g1 = new Sub(2);
+            g1[0] = "sub";
+            const g2 = new Array(2);
+            Object.setPrototypeOf(g2, null);
+            g2[0] = "np";
+            out.push("G:" + [
+                Object.hasOwn(g1, 0), gLog, Object.hasOwn(g2, 0), g2[0],
+            ].join(","));
+            const h = [];
+            for (const make of [Object.preventExtensions, Object.seal, Object.freeze]) {
+                const ha = make(new Array(2));
+                ha[0] = "sloppy";
+                h.push(Object.hasOwn(ha, 0));
+                let err = "none";
+                try {
+                    (() => {
+                        "use strict";
+                        const hb = make(new Array(2));
+                        hb[0] = "strict";
+                    })();
+                } catch (e) {
+                    err = e.name;
+                }
+                h.push(err);
+            }
+            out.push("H:" + h.join(","));
+            const k1 = Object.keys({ a: 1, b: 2, c: 3 });
+            const k2 = Object.keys({ a: 1, b: 2, c: 3 });
+            delete k1[1];
+            k1[1] = "z";
+            const s1 = "x,y,z".split(",");
+            const s2 = "x,y,z".split(",");
+            delete s1[0];
+            s1[0] = "w";
+            out.push("I:" + [k1.join(), k2.join(), s1.join(), s2.join()].join(";"));
+            const base = new Array(2);
+            const child = Object.create(base);
+            const read = () => child[0];
+            const jSeen = [String(read()), String(read())];
+            base[0] = 77;
+            jSeen.push(read());
+            out.push("J:" + jSeen.join(","));
+            return out.join("|");
+        })()"#;
+        assert_eq!(
+            eval(source),
+            "A:7,3.5,hi,9,undefined,null,true|B:false,false,true,ok,s1/s2/\
+             |C:true,false,x,y/|D:false,aro,TypeError,false,oro,TypeError\
+             |E:true,own0,false,p1,p0|F:false,set/|G:false,sub/,true,np\
+             |H:false,TypeError,false,TypeError,false,TypeError\
+             |I:a,z,c;a,b,c;w,y,z;x,y,z|J:undefined,undefined,77"
+        );
+    }
+
+    #[test]
+    fn hole_writes_match_v8_with_frozen_prototypes() {
+        let f1 = eval(
+            r#"(() => {
+                const warm = () => {
+                    const w = new Array(4);
+                    for (let i = 0; i < 4; i++) w[i] = i;
+                    return w;
+                };
+                warm();
+                Object.freeze(Array.prototype);
+                const a = new Array(2);
+                (() => { "use strict"; a[0] = 42; })();
+                return "F1:" + [Object.hasOwn(a, 0), a[0], a.length].join(",");
+            })()"#,
+        );
+        assert_eq!(f1, "F1:true,42,2");
+        let f2 = eval(
+            r#"(() => {
+                const warm = () => {
+                    const w = new Array(4);
+                    for (let i = 0; i < 4; i++) w[i] = i;
+                    return w;
+                };
+                warm();
+                Array.prototype.push("p0");
+                Object.freeze(Array.prototype);
+                const a = new Array(2);
+                a[0] = 42;
+                let strictErr = "none";
+                try {
+                    (() => { "use strict"; const b = new Array(2); b[0] = 42; })();
+                } catch (e) {
+                    strictErr = e.name;
+                }
+                return "F2:" + [Object.hasOwn(a, 0), a[0], strictErr].join(",");
+            })()"#,
+        );
+        assert_eq!(f2, "F2:false,p0,TypeError");
+        let f3 = eval(
+            r#"(() => {
+                const warm = () => {
+                    const w = new Array(4);
+                    for (let i = 0; i < 4; i++) w[i] = i;
+                    return w;
+                };
+                warm();
+                Object.prototype[0] = "o0";
+                Object.freeze(Object.prototype);
+                const a = new Array(2);
+                a[0] = 42;
+                let strictErr = "none";
+                try {
+                    (() => { "use strict"; const b = new Array(2); b[0] = 42; })();
+                } catch (e) {
+                    strictErr = e.name;
+                }
+                return "F3:" + [Object.hasOwn(a, 0), a[0], strictErr].join(",");
+            })()"#,
+        );
+        assert_eq!(f3, "F3:false,o0,TypeError");
+    }
+
+    #[test]
+    fn hole_writes_rewarm_after_gc_and_keep_young_values_alive() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "(() => { const w = new Array(4); for (let i = 0; i < 4; i++) w[i] = i; })(); \
+                 var aged = new Array(4); aged[0] = { n: 10 }; 0",
+            )
+            .expect("setup");
+        if !cfg!(feature = "gc_zeal") {
+            let vm = &engine.realm().vm;
+            assert!(
+                vm.proto_cache
+                    .is_plain_array_epoch(vm.heap.shapes.global_proto_epoch() as u32)
+            );
+        }
+        let stats = engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        if stats.objects_freed > 0 {
+            let vm = &engine.realm().vm;
+            assert!(
+                !vm.proto_cache
+                    .is_plain_array_epoch(vm.heap.shapes.global_proto_epoch() as u32)
+            );
+        }
+        engine
+            .eval_script("aged[1] = { n: 20 }; aged[2] = { n: 30 }; aged[3] = { n: 40 }; 0")
+            .expect("fill");
+        if !cfg!(feature = "gc_zeal") {
+            let vm = &engine.realm().vm;
+            assert!(
+                vm.proto_cache
+                    .is_plain_array_epoch(vm.heap.shapes.global_proto_epoch() as u32)
+            );
+        }
+        engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+        assert_eq!(
+            engine
+                .eval_script("[aged[0].n, aged[1].n, aged[2].n, aged[3].n].join()")
+                .expect("read"),
+            "10,20,30,40"
+        );
+        assert_eq!(engine.realm().vm.heap.miscounted(), []);
     }
 }
