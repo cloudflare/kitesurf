@@ -27,6 +27,7 @@ pub struct PdfSceneStream {
     banded: bool,
     scene: std::panic::AssertUnwindSafe<RecordingScene>,
     cache: wave_paint::stacking::PlanStyleCache,
+    seen_images: Vec<u64>,
 }
 
 #[wasm_bindgen]
@@ -43,7 +44,13 @@ impl PdfSceneStream {
             dom.restore_print_media(self.entry_print);
             return Ok(Vec::new());
         };
-        let page = record_stream_page(dom, planned, &mut self.scene.0, &mut self.cache)?;
+        let page = record_stream_page(
+            dom,
+            planned,
+            &mut self.scene.0,
+            &mut self.cache,
+            &mut self.seen_images,
+        )?;
         self.next += 1;
         if self.banded && self.next % EVICT_PAGES == 0 {
             if let Ok(mut doc) = dom.doc.try_borrow_mut() {
@@ -66,6 +73,7 @@ fn record_stream_page(
     page: &PlannedPage,
     scene: &mut RecordingScene,
     cache: &mut wave_paint::stacking::PlanStyleCache,
+    seen_images: &mut Vec<u64>,
 ) -> Result<Vec<u8>, JsError> {
     let mut doc = dom
         .doc
@@ -79,7 +87,7 @@ fn record_stream_page(
         .rbi_image_cache
         .try_borrow_mut()
         .map_err(|_| JsError::new("PDF image cache busy"))?;
-    let mut seen_images = Vec::new();
+    seen_images.clear();
     let mut out = Vec::new();
     let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         record_doc_pdf_page(
@@ -87,7 +95,7 @@ fn record_stream_page(
             page,
             &mut fonts,
             &mut images,
-            &mut seen_images,
+            seen_images,
             PdfPageBuffer {
                 scene,
                 out: &mut out,
@@ -99,7 +107,7 @@ fn record_stream_page(
     drop(fonts);
     drop(doc);
     if let Ok(mut recency) = dom.rbi_image_recency.try_borrow_mut() {
-        recency.note(seen_images);
+        recency.note(seen_images.iter().copied());
     }
     recorded.map_err(|_| JsError::new("PDF page recording panicked"))?;
     Ok(out)
@@ -217,6 +225,7 @@ impl DomHandle {
             banded,
             scene: std::panic::AssertUnwindSafe(RecordingScene::for_pdf()),
             cache: wave_paint::stacking::PlanStyleCache::default(),
+            seen_images: Vec::new(),
         })
     }
 

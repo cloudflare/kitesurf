@@ -350,7 +350,7 @@ pub(crate) struct WaveRecordingSink<'a> {
     scene: &'a mut RecordingScene,
     doc: &'a WaveDoc,
     in_srcdoc: bool,
-    transforms: Vec<Affine>,
+    transforms: smallvec::SmallVec<[Affine; 8]>,
     pending_layer_filter: Option<Arc<anyrender::Filter>>,
     part_stack: Vec<ActivePart>,
     mask_ancestors: FxHashMap<NodeId, Option<NodeId>>,
@@ -395,7 +395,7 @@ impl<'a> WaveRecordingSink<'a> {
             scene,
             doc,
             in_srcdoc: false,
-            transforms: vec![Affine::IDENTITY],
+            transforms: smallvec::SmallVec::from_slice(&[Affine::IDENTITY]),
             pending_layer_filter: None,
             part_stack: Vec::new(),
             mask_ancestors: FxHashMap::default(),
@@ -433,7 +433,7 @@ impl<'a> WaveRecordingSink<'a> {
         let mut sink = Self::new(scene, doc);
         if clip.x != 0.0 || clip.y != 0.0 {
             let origin = (-f64::from(clip.x), -f64::from(clip.y));
-            sink.transforms = vec![Affine::translate(origin)];
+            sink.transforms = smallvec::SmallVec::from_slice(&[Affine::translate(origin)]);
         }
         let frame = Rect::new(0.0, 0.0, f64::from(clip.width), f64::from(clip.height));
         sink.frame = Some(frame.inflate(FRAME_MARGIN, FRAME_MARGIN));
@@ -1385,6 +1385,7 @@ impl<'a> WaveRecordingSink<'a> {
             return;
         }
         self.text_ranges.clear();
+        self.text_ranges.reserve(run.glyphs.len());
         self.text_ranges.extend(
             run.glyphs
                 .iter()
@@ -1413,25 +1414,49 @@ impl<'a> WaveRecordingSink<'a> {
             return;
         };
         let transform = self.current_transform();
-        if let Some(bounds) = self.glyph_run_ink_bounds(&run, font_id, style) {
-            if self.is_outside(bounds, transform) {
-                return;
+        if self.frame.is_some() && self.filter_depths.is_empty() {
+            if let Some(bounds) = self.glyph_run_ink_bounds(&run, font_id, style) {
+                if self.is_outside(bounds, transform) {
+                    return;
+                }
             }
         }
         let font = FontData::new(blob.clone(), face_index);
-        let glyph_transform = style
-            .synthetic_oblique
-            .then(|| Affine::skew(SYNTHETIC_OBLIQUE_SKEW, 0.0));
         if self.text_hint_active {
             self.record_glyph_text(&run);
         }
+        if style.synthetic_oblique {
+            self.draw_glyph_run_oblique(&font, &run, slot, transform, color);
+            return;
+        }
+        let coords = &self.coords_cache[slot].coords;
+        self.scene.draw_paint_glyph_run(
+            &font,
+            run.font_size_px,
+            coords,
+            transform,
+            to_peniko_color(color),
+            run.glyphs,
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn draw_glyph_run_oblique(
+        &mut self,
+        font: &FontData,
+        run: &PaintGlyphRun<'_>,
+        slot: usize,
+        transform: Affine,
+        color: Rgba8,
+    ) {
         let glyphs = run.glyphs.iter().map(|g| AnyGlyph {
             id: g.glyph_id,
             x: g.x,
             y: g.y,
         });
         self.scene.draw_glyphs(
-            &font,
+            font,
             run.font_size_px,
             GlyphPixelSnap::Hinted,
             &self.coords_cache[slot].coords,
@@ -1440,7 +1465,7 @@ impl<'a> WaveRecordingSink<'a> {
             to_peniko_color(color),
             1.0,
             transform,
-            glyph_transform,
+            Some(Affine::skew(SYNTHETIC_OBLIQUE_SKEW, 0.0)),
             glyphs,
             AntiAliasing::Enabled,
         );

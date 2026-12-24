@@ -253,8 +253,12 @@ fn walk_fragments(view: LayoutView<'_>, visit: &mut impl FnMut(Piece, PhysicalRe
     let Some(Rounded(root_border)) = view.border_box(root) else {
         return;
     };
-    let mut stack = vec![(root, root_border.x, root_border.y)];
-    let mut children = Vec::new();
+    let mut stack = smallvec::SmallVec::<[(Piece, f32, f32); 16]>::from_slice(&[(
+        root,
+        root_border.x,
+        root_border.y,
+    )]);
+    let mut children = smallvec::SmallVec::<[Piece; 16]>::new();
     while let Some((piece, abs_x, abs_y)) = stack.pop() {
         let Some(Rounded(border)) = view.border_box(piece) else {
             continue;
@@ -392,8 +396,12 @@ fn walk_band(
     let Some(Rounded(root_border)) = view.border_box(root) else {
         return;
     };
-    let mut stack = vec![(root, root_border.x, root_border.y)];
-    let mut children = Vec::new();
+    let mut stack = smallvec::SmallVec::<[(Piece, f32, f32); 16]>::from_slice(&[(
+        root,
+        root_border.x,
+        root_border.y,
+    )]);
+    let mut children = smallvec::SmallVec::<[Piece; 16]>::new();
     while let Some((piece, abs_x, abs_y)) = stack.pop() {
         let Some(Rounded(border)) = view.border_box(piece) else {
             continue;

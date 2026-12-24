@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use anyrender::{
     AntiAliasing, BoxShadowKind, Glyph as AnyGlyph, MaskMode, NonUniformRoundedRect,
-    NormalizedCoord, Paint, PaintRef, RenderContext,
+    NormalizedCoord, Paint, PaintRef, PaintScene as _, RenderContext,
 };
 use kurbo::{Affine, PathEl, Shape, Stroke, Vec2};
 use peniko::{color::Rgba8, BlendMode, Blob, Color, Fill as PenikoFill, StyleRef, WeakBlob};
+use wave_paint::PaintGlyph;
 
 const OP_PUSH_LAYER: usize = 0;
 const OP_PUSH_CLIP_LAYER: usize = 1;
@@ -354,6 +355,7 @@ impl RecordingScene {
     }
 
     pub(crate) fn write_framed(&self, out: &mut Vec<u8>) {
+        out.reserve(self.framed_capacity());
         let has_resources = !self.images.is_empty() || !self.fonts.is_empty();
         let emit_meta = self.op_count > 0;
         let meta_len = if emit_meta { 5 } else { 0 };
@@ -461,9 +463,9 @@ impl RecordingScene {
         self.images.clear();
         self.image_rgba_bytes_total = 0;
         self.glyph_outlines.clear();
-        self.glyph_seen = GlyphSeen::default();
+        self.glyph_seen.fonts.clear();
         self.font_bytes.clear();
-        self.font_tables = FontTableCache::default();
+        self.font_tables.fonts.clear();
         self.viewport_w = 0;
         self.viewport_h = 0;
         self.scroll_x = 0;
@@ -1483,38 +1485,51 @@ impl RecordingScene {
     }
 
     fn w_coords(&mut self, coords: &[NormalizedCoord]) {
+        self.buf.reserve(coords.len() * 2);
         for c in coords {
             self.buf.extend_from_slice(&c.to_le_bytes());
         }
     }
 
     fn w_text_ranges(&mut self, ranges: &[(u32, u32)]) {
-        for &(start, end) in ranges {
-            let mut bytes = [0u8; 8];
-            bytes[..4].copy_from_slice(&start.to_le_bytes());
-            bytes[4..].copy_from_slice(&end.to_le_bytes());
-            self.buf.extend_from_slice(&bytes);
+        self.buf.reserve(ranges.len() * 8);
+        let mut chunk = [0u8; WRITE_CHUNK * 8];
+        for batch in ranges.chunks(WRITE_CHUNK) {
+            let out = &mut chunk[..batch.len() * 8];
+            for (dst, &(start, end)) in out.chunks_exact_mut(8).zip(batch) {
+                dst[..4].copy_from_slice(&start.to_le_bytes());
+                dst[4..].copy_from_slice(&end.to_le_bytes());
+            }
+            self.buf.extend_from_slice(out);
         }
     }
 
-    fn w_compact_glyphs(&mut self, glyphs: &[AnyGlyph]) {
-        for g in glyphs {
-            let mut bytes = [0u8; 6];
-            bytes[..2].copy_from_slice(&(g.id as u16).to_le_bytes());
-            bytes[2..].copy_from_slice(&g.x.to_le_bytes());
-            self.buf.extend_from_slice(&bytes);
+    fn w_compact_glyphs<G: GlyphFields>(&mut self, glyphs: &[G]) {
+        self.buf.reserve(glyphs.len() * 6);
+        let mut chunk = [0u8; WRITE_CHUNK * 6];
+        for batch in glyphs.chunks(WRITE_CHUNK) {
+            let out = &mut chunk[..batch.len() * 6];
+            for (dst, g) in out.chunks_exact_mut(6).zip(batch) {
+                dst[..2].copy_from_slice(&(g.id() as u16).to_le_bytes());
+                dst[2..].copy_from_slice(&g.x().to_le_bytes());
+            }
+            self.buf.extend_from_slice(out);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn w_full_glyphs(&mut self, glyphs: &[AnyGlyph]) {
-        for g in glyphs {
-            let mut bytes = [0u8; 12];
-            bytes[..4].copy_from_slice(&g.id.to_le_bytes());
-            bytes[4..8].copy_from_slice(&g.x.to_le_bytes());
-            bytes[8..].copy_from_slice(&g.y.to_le_bytes());
-            self.buf.extend_from_slice(&bytes);
+    fn w_full_glyphs<G: GlyphFields>(&mut self, glyphs: &[G]) {
+        self.buf.reserve(glyphs.len() * 12);
+        let mut chunk = [0u8; WRITE_CHUNK * 12];
+        for batch in glyphs.chunks(WRITE_CHUNK) {
+            let out = &mut chunk[..batch.len() * 12];
+            for (dst, g) in out.chunks_exact_mut(12).zip(batch) {
+                dst[..4].copy_from_slice(&g.id().to_le_bytes());
+                dst[4..8].copy_from_slice(&g.x().to_le_bytes());
+                dst[8..].copy_from_slice(&g.y().to_le_bytes());
+            }
+            self.buf.extend_from_slice(out);
         }
     }
 
@@ -1595,6 +1610,132 @@ impl RecordingScene {
         let scale = affine_scale(transform);
         self.w_paint(paint_ref, scale, scale);
     }
+
+    /// Emit the pending text for a run of `glyph_count` glyphs, then clear its ranges.
+    fn emit_pending_glyph_text(&mut self, glyph_count: usize) {
+        let mut ranges = std::mem::take(&mut self.pending_text_ranges);
+        if !ranges.is_empty() && ranges.len() == glyph_count {
+            self.tag_untracked(TAG_GLYPH_TEXT);
+            let text = std::mem::take(&mut self.pending_text);
+            self.w_u32(text.len() as u32);
+            self.buf.extend_from_slice(text.as_bytes());
+            self.pending_text = text;
+            self.w_u32(ranges.len() as u32);
+            self.w_text_ranges(&ranges);
+        }
+        ranges.clear();
+        self.pending_text_ranges = ranges;
+    }
+
+    /// Write one glyph run: header, the brush from `write_paint`, then the glyph payload.
+    fn emit_glyph_run<G: GlyphFields>(
+        &mut self,
+        font_id: u32,
+        font_size: f32,
+        normalized_coords: &[NormalizedCoord],
+        transform: Affine,
+        compact: bool,
+        write_paint: impl FnOnce(&mut Self),
+        glyphs: &[G],
+    ) {
+        self.tag(
+            if compact {
+                TAG_GLYPH_RUN_COMPACT
+            } else {
+                TAG_GLYPH_RUN
+            },
+            OP_GLYPH_RUN,
+        );
+        self.w_u32(font_id);
+        self.w_f32(font_size);
+        let coord_len = normalized_coords.len().min(u16::MAX as usize) as u16;
+        self.w_u16(coord_len);
+        self.w_coords(&normalized_coords[..coord_len as usize]);
+        self.w_transform(transform);
+        write_paint(self);
+        let n = glyphs.len() as u32;
+        if compact {
+            self.w_f32(glyphs[0].y());
+            self.w_u32(n);
+            self.w_compact_glyphs(glyphs);
+        } else {
+            self.w_u32(n);
+            self.w_full_glyphs(glyphs);
+        }
+        self.glyph_run_count += 1;
+        self.glyph_count += glyphs.len() as u64;
+    }
+
+    /// Record a solid glyph run straight from `PaintGlyph`s in replay mode.
+    pub(crate) fn draw_paint_glyph_run(
+        &mut self,
+        font: &peniko::FontData,
+        font_size: f32,
+        normalized_coords: &[NormalizedCoord],
+        transform: Affine,
+        color: peniko::Color,
+        glyphs: &[PaintGlyph],
+    ) {
+        if self.emit_text_runs || self.extract_glyph_outlines {
+            self.draw_paint_glyph_run_generic(
+                font,
+                font_size,
+                normalized_coords,
+                transform,
+                color,
+                glyphs,
+            );
+            return;
+        }
+        let font_id = self.record_font(font, normalized_coords);
+        if glyphs.is_empty() {
+            self.pending_text_ranges.clear();
+            return;
+        }
+        self.emit_pending_glyph_text(glyphs.len());
+        let compact = glyphs_compact(glyphs);
+        self.emit_glyph_run(
+            font_id,
+            font_size,
+            normalized_coords,
+            transform,
+            compact,
+            |scene| scene.w_solid_paint(color.to_rgba8()),
+            glyphs,
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn draw_paint_glyph_run_generic(
+        &mut self,
+        font: &peniko::FontData,
+        font_size: f32,
+        normalized_coords: &[NormalizedCoord],
+        transform: Affine,
+        color: peniko::Color,
+        glyphs: &[PaintGlyph],
+    ) {
+        let glyphs = glyphs.iter().map(|g| AnyGlyph {
+            id: g.glyph_id,
+            x: g.x,
+            y: g.y,
+        });
+        self.draw_glyphs(
+            font,
+            font_size,
+            anyrender::GlyphPixelSnap::Hinted,
+            normalized_coords,
+            Vec2::ZERO,
+            PenikoFill::NonZero,
+            color,
+            1.0,
+            transform,
+            None,
+            glyphs,
+            AntiAliasing::Enabled,
+        );
+    }
 }
 
 struct FontTables {
@@ -1672,6 +1813,50 @@ pub(crate) fn is_pure_skew(t: Affine) -> bool {
         && c[2].abs() > EPS
 }
 
+/// Glyph or range items encoded per stack batch before one buffer append.
+const WRITE_CHUNK: usize = 32;
+
+/// The position fields of a glyph that a scene glyph run writes.
+trait GlyphFields: Copy {
+    fn id(self) -> u32;
+    fn x(self) -> f32;
+    fn y(self) -> f32;
+}
+
+impl GlyphFields for AnyGlyph {
+    fn id(self) -> u32 {
+        self.id
+    }
+    fn x(self) -> f32 {
+        self.x
+    }
+    fn y(self) -> f32 {
+        self.y
+    }
+}
+
+impl GlyphFields for PaintGlyph {
+    fn id(self) -> u32 {
+        self.glyph_id
+    }
+    fn x(self) -> f32 {
+        self.x
+    }
+    fn y(self) -> f32 {
+        self.y
+    }
+}
+
+fn glyphs_compact<G: GlyphFields>(glyphs: &[G]) -> bool {
+    let Some(first) = glyphs.first() else {
+        return true;
+    };
+    let y = first.y().to_bits();
+    glyphs
+        .iter()
+        .all(|g| g.id() <= u16::MAX as u32 && g.y().to_bits() == y)
+}
+
 /// A synthetic oblique run with one baseline keeps the slant local to the run.
 #[cold]
 #[inline(never)]
@@ -1735,8 +1920,14 @@ impl anyrender::PaintScene for RecordingScene {
         if !self.emit_glyph_text {
             return;
         }
-        let lo = glyph_ranges.iter().map(|r| r.start).min().unwrap_or(0);
-        let hi = glyph_ranges.iter().map(|r| r.end).max().unwrap_or(0);
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
+        for range in glyph_ranges {
+            lo = lo.min(range.start);
+            hi = hi.max(range.end);
+        }
+        if lo == usize::MAX {
+            lo = 0;
+        }
         let Some(slice) = text.get(lo..hi) else {
             return;
         };
@@ -1744,6 +1935,7 @@ impl anyrender::PaintScene for RecordingScene {
             return;
         }
         self.pending_text.push_str(slice);
+        self.pending_text_ranges.reserve(glyph_ranges.len());
         self.pending_text_ranges.extend(
             glyph_ranges
                 .iter()
@@ -1992,14 +2184,11 @@ impl anyrender::PaintScene for RecordingScene {
         let font_id = self.record_font(font, normalized_coords);
         let mut collected = std::mem::take(&mut self.glyph_scratch);
         collected.clear();
+        collected.reserve(glyphs.size_hint().0);
         collected.extend(glyphs);
-        // Text given for this run applies to it alone.
-        let mut text_ranges = std::mem::take(&mut self.pending_text_ranges);
-        let has_text = !text_ranges.is_empty() && text_ranges.len() == collected.len();
         if collected.is_empty() {
             self.glyph_scratch = collected;
-            text_ranges.clear();
-            self.pending_text_ranges = text_ranges;
+            self.pending_text_ranges.clear();
             return;
         }
         if self.extract_glyph_outlines {
@@ -2023,70 +2212,37 @@ impl anyrender::PaintScene for RecordingScene {
             self.glyph_run_count += 1;
             self.glyph_count += collected.len() as u64;
             self.glyph_scratch = collected;
+            // Text given for this run applies to it alone.
+            self.pending_text_ranges.clear();
             return;
         }
 
-        if has_text {
-            self.tag_untracked(TAG_GLYPH_TEXT);
-            let text = std::mem::take(&mut self.pending_text);
-            self.w_u32(text.len() as u32);
-            self.buf.extend_from_slice(text.as_bytes());
-            self.pending_text = text;
-            self.w_u32(text_ranges.len() as u32);
-            self.w_text_ranges(&text_ranges);
-        }
-        text_ranges.clear();
-        self.pending_text_ranges = text_ranges;
-
-        let first_y_bits = collected[0].y.to_bits();
-        let compact = collected
-            .iter()
-            .all(|g| g.id <= u16::MAX as u32 && g.y.to_bits() == first_y_bits);
-        self.tag(
-            if compact {
-                TAG_GLYPH_RUN_COMPACT
-            } else {
-                TAG_GLYPH_RUN
-            },
-            OP_GLYPH_RUN,
-        );
-        self.w_u32(font_id);
-        self.w_f32(font_size);
-
-        let coord_len = normalized_coords.len().min(u16::MAX as usize) as u16;
-        self.w_u16(coord_len);
-        self.w_coords(&normalized_coords[..coord_len as usize]);
-
+        self.emit_pending_glyph_text(collected.len());
+        let compact = glyphs_compact(&collected);
         let combined = match glyph_transform {
             Some(gt) => combined_glyph_transform(transform, gt, &collected),
             None => transform,
         };
-        self.w_transform(combined);
-
-        match &paint_ref {
-            Paint::Solid(c) => {
-                let mut rgba = c.to_rgba8();
-                if brush_alpha != 1.0 {
-                    rgba.a = ((rgba.a as f32) * brush_alpha.clamp(0.0, 1.0)).round() as u8;
+        self.emit_glyph_run(
+            font_id,
+            font_size,
+            normalized_coords,
+            combined,
+            compact,
+            |scene| match &paint_ref {
+                Paint::Solid(c) => {
+                    let mut rgba = c.to_rgba8();
+                    if brush_alpha != 1.0 {
+                        rgba.a = ((rgba.a as f32) * brush_alpha.clamp(0.0, 1.0)).round() as u8;
+                    }
+                    scene.w_solid_paint(rgba);
                 }
-                self.w_solid_paint(rgba);
-            }
-            // Non-solid glyph brushes ignore `brush_alpha`: no caller passes
-            // `brush_alpha < 1.0` with a Pattern or Gradient paint.
-            _ => self.w_glyph_brush(&paint_ref, transform),
-        }
-
-        let n = collected.len() as u32;
-        if compact {
-            self.w_f32(collected[0].y);
-            self.w_u32(n);
-            self.w_compact_glyphs(&collected);
-        } else {
-            self.w_u32(n);
-            self.w_full_glyphs(&collected);
-        }
-        self.glyph_run_count += 1;
-        self.glyph_count += collected.len() as u64;
+                // Non-solid glyph brushes ignore `brush_alpha`: no caller passes
+                // `brush_alpha < 1.0` with a Pattern or Gradient paint.
+                _ => scene.w_glyph_brush(&paint_ref, transform),
+            },
+            &collected,
+        );
         self.glyph_scratch = collected;
     }
 
