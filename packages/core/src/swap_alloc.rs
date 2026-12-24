@@ -76,10 +76,10 @@ static HEAP: HeapCell = HeapCell(UnsafeCell::new(TalcHeap::new(WasmPages)));
 #[inline(never)]
 // SAFETY: called on the single wasm32 thread between allocator operations.
 // The heap is not reentered by slab page allocation.
-unsafe fn alloc_slab_chunk() -> *mut u8 {
+unsafe fn alloc_slab_chunk(bytes: usize) -> *mut u8 {
     // SAFETY: `HEAP` is the single allocator instance and is not borrowed elsewhere.
     // The returned chunk stays live until this allocator is torn down.
-    unsafe { (*HEAP.0.get()).alloc(chunk_layout(), false) }
+    unsafe { (*HEAP.0.get()).alloc(chunk_layout(bytes), false) }
 }
 
 // The heap fallback is cold next to the slab pop/push, keeping alloc and dealloc small.
