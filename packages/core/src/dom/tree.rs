@@ -1226,6 +1226,16 @@ impl DomHandle {
         Some((id, doc))
     }
 
+    /// [`Self::read_node`] for a caller that needs the node to still be in the tree.
+    fn read_live_node(
+        &self,
+        node_id: u32,
+    ) -> Option<(NodeId, std::cell::Ref<'_, crate::wave_doc::WaveDoc>)> {
+        let (id, doc) = self.read_node(node_id)?;
+        doc.links(id)?;
+        Some((id, doc))
+    }
+
     fn edit_linked_rules(
         &self,
         node_id: u32,
@@ -1843,12 +1853,9 @@ impl DomHandle {
     }
 
     fn outer_html_as(&self, node_id: u32, form: HtmlForm, scripting: bool) -> String {
-        let Some((internal_id, doc)) = self.read_node(node_id) else {
+        let Some((internal_id, doc)) = self.read_live_node(node_id) else {
             return String::new();
         };
-        if doc.links(internal_id).is_none() {
-            return String::new();
-        }
         let templates = self.template_contents.borrow();
         let cx = HtmlContext {
             doc: &doc,
@@ -1870,12 +1877,9 @@ impl DomHandle {
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn outer_html_utf8(&self, node_id: u32, marker: &str, doctype: &str) -> Vec<u8> {
-        let Some((internal_id, doc)) = self.read_node(node_id) else {
+        let Some((internal_id, doc)) = self.read_live_node(node_id) else {
             return Vec::new();
         };
-        if doc.links(internal_id).is_none() {
-            return Vec::new();
-        }
         let templates = self.template_contents.borrow();
         let cx = HtmlContext {
             doc: &doc,
@@ -1914,12 +1918,9 @@ impl DomHandle {
     }
 
     fn inner_html_as(&self, node_id: u32, scripting: bool) -> String {
-        let Some((internal_id, doc)) = self.read_node(node_id) else {
+        let Some((internal_id, doc)) = self.read_live_node(node_id) else {
             return String::new();
         };
-        if doc.links(internal_id).is_none() {
-            return String::new();
-        }
         let templates = self.template_contents.borrow();
         let cx = HtmlContext {
             doc: &doc,
@@ -1937,12 +1938,9 @@ impl DomHandle {
     /// `scriptless` serializes as `innerHTMLWithoutScripting` does.
     #[wasm_bindgen(js_name = "getHTML")]
     pub fn get_html(&self, node_id: u32, roots: &[u32], flags: &[u8], scriptless: bool) -> String {
-        let Some((internal_id, doc)) = self.read_node(node_id) else {
+        let Some((internal_id, doc)) = self.read_live_node(node_id) else {
             return String::new();
         };
-        if doc.links(internal_id).is_none() {
-            return String::new();
-        }
         let shadow_roots: ShadowRootsMarkup = roots
             .iter()
             .zip(flags)
@@ -1967,12 +1965,9 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "textContent")]
     pub fn text_content(&self, node_id: u32) -> String {
-        let Some((internal_id, doc)) = self.read_node(node_id) else {
+        let Some((internal_id, doc)) = self.read_live_node(node_id) else {
             return String::new();
         };
-        if doc.links(internal_id).is_none() {
-            return String::new();
-        }
         doc.text_content(internal_id)
     }
 
@@ -2215,12 +2210,9 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "childIds")]
     pub fn child_ids(&self, node_id: u32) -> Vec<u32> {
-        let Some((internal_id, doc)) = self.read_node(node_id) else {
+        let Some((internal_id, doc)) = self.read_live_node(node_id) else {
             return Vec::new();
         };
-        if doc.links(internal_id).is_none() {
-            return Vec::new();
-        }
         let mut handles = self.node_handles.borrow_mut();
         let ids = light_children(&doc, children_parent(&doc, internal_id))
             .map(|id| handles.external_for(id))

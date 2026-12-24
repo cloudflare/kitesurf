@@ -7,11 +7,8 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::hash::Hasher;
 
-use serde::de::{self, MapAccess, Visitor};
-use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 use wave_dom::{Document, NodeKind};
 
@@ -288,29 +285,18 @@ pub(crate) fn write_number(out: &mut dyn JsonSink, value: f64) {
 }
 
 pub(crate) fn write_string(out: &mut dyn JsonSink, value: &str) {
-    out.push_str("\"");
-    // Rust strings cannot contain lone surrogates.
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{0}'..='\u{1f}' => write_utf16_escape(out, ch as u16),
-            _ => out.push_str(ch.encode_utf8(&mut [0; 4])),
-        }
-    }
-    out.push_str("\"");
+    write_escaped_units(out, value.encode_utf16());
 }
 
 fn write_utf16_string(out: &mut dyn JsonSink, value: &[u16]) {
+    write_escaped_units(out, value.iter().copied());
+}
+
+/// Writes a quoted JSON string from UTF-16 code units, escaping a lone surrogate as JS does.
+fn write_escaped_units(out: &mut dyn JsonSink, units: impl Iterator<Item = u16>) {
+    let mut units = units.peekable();
     out.push_str("\"");
-    let mut index = 0;
-    while let Some(&unit) = value.get(index) {
-        index += 1;
+    while let Some(unit) = units.next() {
         match unit {
             0x0022 => out.push_str("\\\""),
             0x005c => out.push_str("\\\\"),
@@ -321,9 +307,11 @@ fn write_utf16_string(out: &mut dyn JsonSink, value: &[u16]) {
             0x0009 => out.push_str("\\t"),
             0x0000..=0x001f => write_utf16_escape(out, unit),
             0xd800..=0xdbff => {
-                if let Some(&low @ 0xdc00..=0xdfff) = value.get(index) {
-                    index += 1;
-                    write_surrogate_pair(out, unit, low);
+                let paired = units
+                    .peek()
+                    .is_some_and(|low| (0xdc00..=0xdfff).contains(low));
+                if paired {
+                    write_surrogate_pair(out, unit, units.next().unwrap_or(unit));
                 } else {
                     write_utf16_escape(out, unit);
                 }
@@ -407,55 +395,6 @@ struct Request {
     /// Elements with their own listener or handler attribute for an event a click fires, which
     /// the tree marks clickable.
     clickable: Vec<u32>,
-}
-
-#[derive(Clone, Copy)]
-enum Field {
-    Method,
-    NodeId,
-    AxId,
-    FetchRelatives,
-    Role,
-    AccessibleName,
-    FrameId,
-    Title,
-    Url,
-    Depth,
-    Buffered,
-    Visibility,
-    Values,
-    Checked,
-    Selected,
-    FocusPath,
-    Clickable,
-}
-
-const REQUEST_FIELDS: [(&str, Field); 17] = [
-    ("method", Field::Method),
-    ("nodeId", Field::NodeId),
-    ("axId", Field::AxId),
-    ("fetchRelatives", Field::FetchRelatives),
-    ("role", Field::Role),
-    ("accessibleName", Field::AccessibleName),
-    ("frameId", Field::FrameId),
-    ("title", Field::Title),
-    ("url", Field::Url),
-    ("depth", Field::Depth),
-    ("buffered", Field::Buffered),
-    ("visibility", Field::Visibility),
-    ("values", Field::Values),
-    ("checked", Field::Checked),
-    ("selected", Field::Selected),
-    ("focusPath", Field::FocusPath),
-    ("clickable", Field::Clickable),
-];
-
-#[inline(never)]
-fn take_value<'de, A>(map: &mut A) -> Result<serde_json::Value, A::Error>
-where
-    A: MapAccess<'de>,
-{
-    map.next_value()
 }
 
 fn invalid(key: &'static str) -> String {
@@ -572,100 +511,47 @@ fn json_method(value: serde_json::Value) -> Result<Method, String> {
     }
 }
 
-impl<'de> Deserialize<'de> for Request {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RequestVisitor;
-        impl<'de> Visitor<'de> for RequestVisitor {
-            type Value = Request;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an accessibility request object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Request, A::Error> {
-                let mut request = Request {
-                    fetch_relatives: true,
-                    ..Request::default()
-                };
-                let mut seen = 0u32;
-                while let Some(key) = map.next_key::<String>()? {
-                    let found = REQUEST_FIELDS
-                        .iter()
-                        .find(|(name, _)| *name == key.as_str())
-                        .copied();
-                    drop(key);
-                    let Some((name, field)) = found else {
-                        let _: de::IgnoredAny = map.next_value()?;
-                        continue;
-                    };
-                    let bit = 1u32 << field as u32;
-                    if seen & bit != 0 {
-                        return Err(de::Error::duplicate_field(name));
-                    }
-                    seen |= bit;
-                    let value = take_value(&mut map)?;
-                    let bad = |message: String| -> A::Error { de::Error::custom(message) };
-                    match field {
-                        Field::Method => request.method = json_method(value).map_err(bad)?,
-                        Field::NodeId => {
-                            request.node_id = Some(json_u32(value, "nodeId").map_err(bad)?)
-                        }
-                        Field::AxId => {
-                            request.ax_id = Some(json_string(value, "axId").map_err(bad)?)
-                        }
-                        Field::FetchRelatives => {
-                            request.fetch_relatives =
-                                json_bool(value, "fetchRelatives").map_err(bad)?
-                        }
-                        Field::Role => {
-                            request.role = Some(json_string(value, "role").map_err(bad)?)
-                        }
-                        Field::AccessibleName => {
-                            request.accessible_name =
-                                Some(json_string(value, "accessibleName").map_err(bad)?)
-                        }
-                        Field::FrameId => {
-                            request.frame_id = json_string(value, "frameId").map_err(bad)?
-                        }
-                        Field::Title => request.title = json_string(value, "title").map_err(bad)?,
-                        Field::Url => request.url = json_string(value, "url").map_err(bad)?,
-                        Field::Depth => {
-                            request.depth = Some(json_i32(value, "depth").map_err(bad)?)
-                        }
-                        Field::Buffered => {
-                            request.buffered = json_bool(value, "buffered").map_err(bad)?
-                        }
-                        Field::Visibility => {
-                            request.visibility = json_bool(value, "visibility").map_err(bad)?
-                        }
-                        Field::Values => {
-                            request.values = json_form_values(value, "values").map_err(bad)?
-                        }
-                        Field::Checked => {
-                            request.checked = json_bool_pairs(value, "checked").map_err(bad)?
-                        }
-                        Field::Selected => {
-                            request.selected = json_bool_pairs(value, "selected").map_err(bad)?
-                        }
-                        Field::FocusPath => {
-                            request.focus_path = json_u32_list(value, "focusPath").map_err(bad)?
-                        }
-                        Field::Clickable => {
-                            request.clickable = json_u32_list(value, "clickable").map_err(bad)?
-                        }
-                    }
+impl Request {
+    /// Reads the request object. Unknown keys are ignored and a repeated key keeps its last
+    /// value, as a JSON object map does.
+    fn from_json(request_json: &str) -> Result<Self, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(request_json).map_err(|error| error.to_string())?;
+        let serde_json::Value::Object(map) = value else {
+            return Err(invalid("request"));
+        };
+        let mut request = Request {
+            fetch_relatives: true,
+            ..Request::default()
+        };
+        let mut method = None;
+        for (key, value) in map {
+            match key.as_str() {
+                "method" => method = Some(json_method(value)?),
+                "nodeId" => request.node_id = Some(json_u32(value, "nodeId")?),
+                "axId" => request.ax_id = Some(json_string(value, "axId")?),
+                "fetchRelatives" => request.fetch_relatives = json_bool(value, "fetchRelatives")?,
+                "role" => request.role = Some(json_string(value, "role")?),
+                "accessibleName" => {
+                    request.accessible_name = Some(json_string(value, "accessibleName")?)
                 }
-                if seen & (1u32 << Field::Method as u32) == 0 {
-                    return Err(de::Error::missing_field("method"));
-                }
-                Ok(request)
+                "frameId" => request.frame_id = json_string(value, "frameId")?,
+                "title" => request.title = json_string(value, "title")?,
+                "url" => request.url = json_string(value, "url")?,
+                "depth" => request.depth = Some(json_i32(value, "depth")?),
+                "buffered" => request.buffered = json_bool(value, "buffered")?,
+                "visibility" => request.visibility = json_bool(value, "visibility")?,
+                "values" => request.values = json_form_values(value, "values")?,
+                "checked" => request.checked = json_bool_pairs(value, "checked")?,
+                "selected" => request.selected = json_bool_pairs(value, "selected")?,
+                "focusPath" => request.focus_path = json_u32_list(value, "focusPath")?,
+                "clickable" => request.clickable = json_u32_list(value, "clickable")?,
+                _ => {}
             }
         }
-        deserializer.deserialize_map(RequestVisitor)
+        request.method = method.ok_or_else(|| invalid("method"))?;
+        Ok(request)
     }
-}
-
-impl Request {
     /// A negative or oversized depth means no limit.
     fn depth_limit(&self) -> Option<u32> {
         self.depth
@@ -1084,7 +970,7 @@ impl<'a> Context<'a> {
 
 #[cfg(test)]
 pub(crate) fn build_json(dom: &DomHandle, request_json: &str) -> Result<String, String> {
-    let request: Request = serde_json::from_str(request_json).map_err(|err| err.to_string())?;
+    let request = Request::from_json(request_json)?;
     let visibility = if request.visibility {
         dom.not_rendered_ids()
     } else {
@@ -1561,8 +1447,7 @@ pub(crate) fn start_accessibility_with_budget(
     request_json: &str,
     budget: usize,
 ) -> Result<AxStart, AxStartError> {
-    let request: Request = serde_json::from_str(request_json)
-        .map_err(|error| AxStartError::Request(error.to_string()))?;
+    let request = Request::from_json(request_json).map_err(AxStartError::Request)?;
     let streaming = request.is_streaming();
     let key = if streaming {
         Some(output_hash_key().map_err(|error| AxStartError::Random(error.to_string()))?)

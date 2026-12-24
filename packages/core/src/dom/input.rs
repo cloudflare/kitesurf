@@ -65,19 +65,16 @@ fn repaint_selection(doc: &mut WaveDoc) {
 
 #[wasm_bindgen]
 impl DomHandle {
-    /// Update live checkedness and restyle the input and parent for `:checked` siblings.
-    /// The `checked` attribute is `defaultChecked` and stays untouched; rebuilt paint documents
-    /// serialize live checkedness instead. Returns false for stale or non-checkable IDs.
-    #[wasm_bindgen(js_name = "setCheckboxChecked")]
-    pub fn set_checkbox_checked(&self, node_id: u32, checked: bool) -> bool {
+    /// Borrows the document, runs `edit` on a live node and marks layout dirty when it changes
+    /// something.
+    fn edit_node(&self, node_id: u32, edit: impl FnOnce(&mut WaveDoc, NodeId) -> bool) -> bool {
         let Some(nid) = self.resolve_node_id(node_id) else {
             return false;
         };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return false;
         };
-        let changed = doc.set_checkbox_checked(nid, checked);
+        let changed = edit(&mut doc, nid);
         drop(doc);
         if changed {
             self.layout_dirty.set(true);
@@ -85,61 +82,40 @@ impl DomHandle {
         changed
     }
 
+    /// Update live checkedness and restyle the input and parent for `:checked` siblings.
+    /// The `checked` attribute is `defaultChecked` and stays untouched; rebuilt paint documents
+    /// serialize live checkedness instead. Returns false for stale or non-checkable IDs.
+    #[wasm_bindgen(js_name = "setCheckboxChecked")]
+    pub fn set_checkbox_checked(&self, node_id: u32, checked: bool) -> bool {
+        self.edit_node(node_id, |doc, nid| doc.set_checkbox_checked(nid, checked))
+    }
+
     #[wasm_bindgen(js_name = "setInputText")]
     pub fn set_input_text(&self, node_id: u32, value: &str) -> bool {
-        let Some(nid) = self.resolve_node_id(node_id) else {
-            return false;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
-        let is_range = doc.element(nid).is_some_and(|el| {
-            el.local_name == local_name!("input")
-                && doc
-                    .attr(nid, &local_name!("type"))
-                    .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("range"))
-        });
-        if is_range {
-            let Ok(parsed) = value.parse::<f64>() else {
-                return false;
-            };
-            if !parsed.is_finite() {
-                return false;
+        self.edit_node(node_id, |doc, nid| {
+            let is_range = doc.element(nid).is_some_and(|el| {
+                el.local_name == local_name!("input")
+                    && doc
+                        .attr(nid, &local_name!("type"))
+                        .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("range"))
+            });
+            if !is_range {
+                return doc.set_text_input_value(nid, value);
             }
-            let changed = doc.set_range_input_value(nid, parsed);
-            drop(doc);
-            if changed {
-                self.layout_dirty.set(true);
-            }
-            return changed;
-        }
-        let changed = doc.set_text_input_value(nid, value);
-        drop(doc);
-        if changed {
-            self.layout_dirty.set(true);
-        }
-        changed
+            value
+                .parse::<f64>()
+                .is_ok_and(|parsed| parsed.is_finite() && doc.set_range_input_value(nid, parsed))
+        })
     }
 
     /// Select the text of a field between two UTF-16 offsets. The caret is at the second one, which
     /// is the smaller one if the user selected backwards.
     #[wasm_bindgen(js_name = "setInputSelection")]
     pub fn set_input_selection(&self, node_id: u32, anchor: u32, caret: u32) -> bool {
-        let Some(nid) = self.resolve_node_id(node_id) else {
-            return false;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
-        let [anchor, caret] = [anchor, caret].map(|end| value_byte(&mut doc, nid, end as usize));
-        let changed = doc.set_text_input_selection(nid, anchor, caret);
-        drop(doc);
-        if changed {
-            self.layout_dirty.set(true);
-        }
-        changed
+        self.edit_node(node_id, |doc, nid| {
+            let [anchor, caret] = [anchor, caret].map(|end| value_byte(doc, nid, end as usize));
+            doc.set_text_input_selection(nid, anchor, caret)
+        })
     }
 
     /// Scroll the focused text field to its caret, after the user moved it or came back to it. This
