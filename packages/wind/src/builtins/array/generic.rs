@@ -15,7 +15,8 @@ use crate::builtins::{
 };
 use crate::error::ErrorKind;
 use crate::heap::{
-    ElementsKind, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS, ObjectKind, ObjHeader,
+    ElementsKind, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS, ObjectKind,
+    ObjHeader,
 };
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;

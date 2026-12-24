@@ -173,6 +173,7 @@ test_suite(
         ":lockfile_test",
         ":no_dts_test",
         ":ts_coverage_test",
+        "//bazel/rust:sharded_test_test",
         "//packages/core/pkg:memprof_build",
         "//packages/dom-shim:build",
         "//packages/dom-shim:no_explicit_any",

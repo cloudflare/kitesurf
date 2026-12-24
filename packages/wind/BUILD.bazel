@@ -3,6 +3,7 @@ load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//bazel:executors.bzl", "RUST")
 load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
+load("//bazel/rust:sharded_test.bzl", "sharded_rust_test")
 
 exports_files(
     ["Cargo.toml"],
@@ -90,8 +91,9 @@ rust_binary(
     deps = all_crate_deps(normal = True) + [":wind_full"],
 )
 
-rust_test(
+sharded_rust_test(
     name = "wind_test",
+    shard_count = 4,
     size = "medium",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(
@@ -188,8 +190,9 @@ rust_test(
     deps = all_crate_deps(normal = True, normal_dev = True),
 )
 
-rust_test(
+sharded_rust_test(
     name = "wind_gc_zeal_test",
+    shard_count = 4,
     size = "large",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(

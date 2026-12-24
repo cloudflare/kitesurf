@@ -1,11 +1,15 @@
 load("@rules_rust//rust/private:lto.bzl", "rust_lto_flag")
 load("@rules_rust//rust:defs.bzl", "rust_shared_library")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("@wasm32_unwind_std//:flags.bzl", "RUSTFLAGS")
 load("//bazel:executors.bzl", "RUST")
 load(":wasm32.bzl", "HOSTS", "wasm32_rust")
 load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
 
-exports_files(["build_std.py"])
+exports_files([
+    "build_std.py",
+    "sharded_test.sh",
+])
 
 constraint_setting(name = "panic")
 constraint_value(name = "unwind", constraint_setting = ":panic")
@@ -107,4 +111,12 @@ rust_comments_test(
 
 rust_lint_tests(
     targets = ["unwind_smoke"],
+)
+
+sh_test(
+    name = "sharded_test_test",
+    size = "small",
+    srcs = ["sharded_test_test.sh"],
+    args = ["$(rootpath :sharded_test.sh)"],
+    data = [":sharded_test.sh"],
 )
