@@ -494,7 +494,11 @@ fn run_ops(
         }
         ExtOp::ToPropertyKey => {
             let value = read_reg(vm, base, args.b0());
-            let key = ops::to_property_key(vm, host, value)?;
+            let key = if args.b1() != 0 {
+                ops::to_string_value_with_host(vm, host, value)?
+            } else {
+                ops::to_property_key(vm, host, value)?
+            };
             Ok(put(vm, base, reg, key))
         }
         ExtOp::ToAddPrim => {
