@@ -149,7 +149,7 @@ impl PageWriter<'_> {
 pub(crate) fn evict_outside_page(doc: &mut WaveDoc, rows: Option<(f64, f64)>) {
     let extent = rows.map(|(top, bottom)| (top as f32, bottom as f32));
     doc.layout.set_inline_keep_extent(extent);
-    doc.layout.evict_far_text();
+    doc.layout.evict_far_text_for_print();
 }
 
 pub(crate) struct PdfPageBuffer<'a> {

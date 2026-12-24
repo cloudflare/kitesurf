@@ -39,7 +39,7 @@ mod view_records;
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 use std::num::NonZeroU32;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -58,7 +58,7 @@ use crate::dirty_nodes::DirtyNodes;
 use crate::fc::anchor::AnchorMap;
 use crate::fc::inline::first_line::FirstLineSource;
 use crate::fc::LayoutCtx;
-use crate::fragment::{Fragment, FragmentInit, FragmentPayload, FragmentTree, LayoutCache};
+use crate::fragment::{Fragment, FragmentInit, FragmentPayload, FragmentTree, LayoutCache, LineItem};
 use crate::geometry::{Direction, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
 use crate::query::{Places, ScrollState};
 
@@ -158,6 +158,8 @@ pub struct LayoutEngine {
     auto_forced: FxHashSet<NodeId>,
     laid_out_with: Option<restyle::LayoutInputs>,
     text_left: usize,
+    /// Dead line storage that print eviction has not compacted yet.
+    print_dead_text: usize,
     /// Where no text near the screen lacked its lines when a frame last looked for some. All that
     /// moves boxes or drops lines has to forget it.
     shaped_view: Option<TextView>,
@@ -195,6 +197,8 @@ struct SimpleEvicted {
 #[derive(Debug, Default)]
 struct EvictedInlines {
     simple: Vec<SimpleEvicted>,
+    simple_max_height: f32,
+    simple_sorted: bool,
     complex_ids: FragmentBits,
     complex_subtrees: FragmentBits,
 }
@@ -221,7 +225,9 @@ impl EvictedInlines {
         fragments: &FragmentTree,
     ) {
         if !is_complex {
+            self.simple_max_height = self.simple_max_height.max(height);
             self.simple.push(SimpleEvicted { id, y, height });
+            self.simple_sorted = false;
             return;
         }
         self.complex_ids.insert(id);
@@ -240,10 +246,37 @@ impl EvictedInlines {
         if removed.is_empty() {
             return;
         }
-        self.simple.retain(|entry| !removed.contains(&entry.id));
+        let max_height = self.simple_max_height;
+        let mut lost_max = false;
+        self.simple.retain(|entry| {
+            let keep = !removed.contains(&entry.id);
+            if !keep && entry.height >= max_height {
+                lost_max = true;
+            }
+            keep
+        });
+        if lost_max {
+            self.simple_max_height = self
+                .simple
+                .iter()
+                .fold(0.0, |max, entry| max.max(entry.height.max(0.0)));
+        }
         for &id in removed {
             self.complex_ids.remove(id);
         }
+    }
+
+    /// Sort the simple entries by y so a band query scans only entries that can overlap it.
+    fn ensure_sorted(&mut self) {
+        if self.simple_sorted {
+            return;
+        }
+        self.simple.sort_unstable_by(|a, b| a.y.total_cmp(&b.y));
+        self.simple_max_height = self
+            .simple
+            .iter()
+            .fold(0.0, |max, entry| max.max(entry.height.max(0.0)));
+        self.simple_sorted = true;
     }
 }
 
@@ -335,6 +368,9 @@ thread_local! {
 /// Columns lay their text out as one strip before they cut it, so its place there does not say
 /// whether it ends up near the screen. Laying them out again keeps all of it shaped.
 const ALL_ROWS: (f32, f32) = (f32::NEG_INFINITY, f32::INFINITY);
+
+/// Dead line bytes that print eviction lets pile up before compacting line storage.
+const PRINT_COMPACT_BYTES: usize = 4 * 1024 * 1024;
 
 fn intersects_range(y: f32, height: f32, range: (f32, f32)) -> bool {
     y + height >= range.0 && y <= range.1
@@ -584,6 +620,7 @@ impl LayoutEngine {
         incremental: bool,
     ) -> &FragmentTree {
         self.shaped_view = None;
+        self.print_dead_text = 0;
         self.places.take();
         self.fragments.invalidate_child_index();
         let inputs = self.inputs(doc, text);
@@ -1158,15 +1195,18 @@ impl LayoutEngine {
         if let Some(mut cache) = cached {
             let mut candidates = Vec::new();
             let mut cut_columns = FxHashSet::default();
-            self.collect_cached_candidates(&cache, &mut cut_columns, &mut candidates);
+            self.collect_cached_candidates(&mut cache, &mut cut_columns, &mut candidates);
             if candidates.is_empty() {
                 self.evicted_inlines = Some(cache);
                 self.shaped_view = Some(view);
                 return 0;
             }
             self.shaped_view = None;
-            let (reshaped, is_valid) = self.reshape_candidates(doc, text, candidates, &mut cache);
-            if is_valid && self.store_settled_cache(cache, &view) {
+            let (reshaped, is_valid, pending) =
+                self.reshape_candidates(doc, text, candidates, &mut cache);
+            if is_valid && !pending {
+                self.evicted_inlines = Some(cache);
+                self.shaped_view = Some(view);
                 return reshaped;
             }
             if reshaped == 0 {
@@ -1182,42 +1222,35 @@ impl LayoutEngine {
             return 0;
         }
         self.shaped_view = None;
-        let (reshaped, is_valid) = self.reshape_candidates(doc, text, candidates, &mut cache);
-        if is_valid {
-            self.store_settled_cache(cache, &view);
+        let (reshaped, is_valid, pending) =
+            self.reshape_candidates(doc, text, candidates, &mut cache);
+        if is_valid && !pending {
+            self.evicted_inlines = Some(cache);
+            self.shaped_view = Some(view);
         }
         reshaped
     }
 
-    /// Keep an updated cache for the view when nothing in it still needs a reshape.
-    fn store_settled_cache(&mut self, cache: EvictedInlines, view: &TextView) -> bool {
-        let mut cut_columns = FxHashSet::default();
-        let mut candidates = Vec::new();
-        self.collect_cached_candidates(&cache, &mut cut_columns, &mut candidates);
-        if !candidates.is_empty() {
-            return false;
-        }
-        self.evicted_inlines = Some(cache);
-        self.shaped_view = Some(view.clone());
-        true
-    }
-
     /// Reshape the candidates of one view, updating `cache` when the reshapes only changed their
-    /// own subtrees. The bool is false when a box rect changed, so the caller rebuilds the cache.
+    /// own subtrees. The bools say whether the cache holds and whether anything near it is left.
     fn reshape_candidates(
         &mut self,
         doc: &Document,
         text: &mut TextContext,
         candidates: Vec<ReshapeCandidate>,
         cache: &mut EvictedInlines,
-    ) -> (usize, bool) {
+    ) -> (usize, bool, bool) {
         let mut reshaped = 0usize;
         let mut removed: FxHashSet<FragmentId> = FxHashSet::default();
         let mut is_valid = true;
+        let mut pending = false;
+        let mut old_ids: Vec<FragmentId> = Vec::new();
+        let mut stack: Vec<(FragmentId, BandFrame, bool)> = Vec::with_capacity(64);
         for candidate in candidates {
             // Reshaping a paragraph lays out the inline blocks in it again. Reshaping their old
             // fragments too would point their text at fragments that are no longer in the tree.
             if self.fragments.is_detached(candidate.id) {
+                removed.insert(candidate.id);
                 continue;
             }
             let old_id = self.fragments.text_owner(candidate.id);
@@ -1226,13 +1259,12 @@ impl LayoutEngine {
                 .fragments
                 .get(old_id)
                 .map(|fragment| fragment.border_rect);
-            let old_ids = if is_incremental {
-                self.subtree_ids(old_id)
-            } else {
-                Vec::new()
-            };
+            if is_incremental {
+                self.collect_subtree_ids(old_id, &mut old_ids);
+            }
             let abs_y = candidate.frame.y - candidate.frame.scroll;
             if !self.reshape_evicted_inline(doc, text, candidate.id, abs_y, candidate.band) {
+                pending = true;
                 continue;
             }
             reshaped += 1;
@@ -1248,24 +1280,34 @@ impl LayoutEngine {
                 is_valid = false;
                 continue;
             }
-            removed.extend(old_ids);
-            self.add_subtree_evicted(cache, old_id, candidate.frame, candidate.is_complex);
+            removed.extend(old_ids.iter().copied());
+            self.add_subtree_evicted(
+                cache,
+                old_id,
+                candidate.frame,
+                candidate.is_complex,
+                &mut stack,
+                &mut pending,
+            );
         }
         if is_valid {
             cache.remove_ids(&removed);
         }
-        (reshaped, is_valid)
+        (reshaped, is_valid, pending)
     }
 
-    /// The fragments of the subtree of `root`, including `root`.
-    fn subtree_ids(&self, root: FragmentId) -> Vec<FragmentId> {
-        let mut ids = Vec::new();
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            ids.push(id);
-            stack.extend(self.fragments.children(id));
+    /// Fill `ids` with the subtree of `root`, including `root`.
+    fn collect_subtree_ids(&self, root: FragmentId, ids: &mut Vec<FragmentId>) {
+        ids.clear();
+        ids.push(root);
+        let mut index = 0;
+        while index < ids.len() {
+            let id = ids[index];
+            index += 1;
+            for child in self.fragments.children(id) {
+                ids.push(child);
+            }
         }
-        ids
     }
 
     /// Record the evicted inlines that a reshape left in `old_id`, in the candidate's frame.
@@ -1275,36 +1317,133 @@ impl LayoutEngine {
         old_id: FragmentId,
         frame: BandFrame,
         is_complex: bool,
+        stack: &mut Vec<(FragmentId, BandFrame, bool)>,
+        pending: &mut bool,
     ) {
         let Some(fragment) = self.fragments.get(old_id) else {
             return;
         };
-        if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
-            let height = self.height_with_overflow(fragment);
-            cache.insert_entry(old_id, frame.y, height, is_complex, &self.fragments);
-        }
+        let is_evicted = matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
         let is_root = Some(old_id) == self.fragments.root();
         let inside = if is_complex || is_root {
             self.band_frame_inside(old_id, fragment, frame)
         } else {
             frame
         };
-        let children: Vec<FragmentId> = self.fragments.children(old_id).collect();
-        for child in children {
-            self.visit_frames_from(
-                child,
-                inside,
-                is_complex,
-                |id, fragment, frame, complex| {
-                    if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
-                        let height = self.height_with_overflow(fragment);
-                        cache.insert_entry(id, frame.y, height, complex, &self.fragments);
-                    }
-                    true
-                },
-                |_| true,
-            );
+        if is_evicted {
+            let height = self.height_with_overflow(fragment);
+            cache.insert_entry(old_id, frame.y, height, is_complex, &self.fragments);
+            if self.is_near_at(frame.y, height, frame.scroll, frame.band) {
+                *pending = true;
+            }
         }
+        stack.clear();
+        for child in self.fragments.children(old_id) {
+            stack.push((child, inside, is_complex));
+        }
+        stack.reverse();
+        if stack.is_empty() {
+            return;
+        }
+        self.visit_frames_with_stack(
+            stack,
+            |id, fragment, frame, complex| {
+                if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
+                    let height = self.height_with_overflow(fragment);
+                    cache.insert_entry(id, frame.y, height, complex, &self.fragments);
+                    if self.is_near(fragment, frame) {
+                        *pending = true;
+                    }
+                }
+                true
+            },
+            |_| true,
+        );
+    }
+
+    /// Drop the lines of text far from the kept print rows, keeping lookups that eviction cannot
+    /// change and compacting line storage only after enough dead lines have piled up.
+    pub fn evict_far_text_for_print(&mut self) {
+        let limit = crate::far_text::TEXT_BUDGET.max(2 * self.text_left);
+        if !self.inline_eviction_disabled && self.fragments.text_bytes() > limit {
+            self.drop_far_lines_for_print();
+        }
+    }
+
+    fn drop_far_lines_for_print(&mut self) {
+        self.shaped_view = None;
+        let around_scrolled = self.around_scrolled();
+        let mut far = Vec::new();
+        self.visit_frames(|id, fragment, frame| {
+            if self.print_rows_unknown(id, fragment) {
+                return false;
+            }
+            let has_lines = matches!(fragment.payload(), FragmentPayload::LineRange { .. });
+            if has_lines
+                && !self.is_near(fragment, frame)
+                && self.fragments.evicted_layout(id).is_some()
+                && !around_scrolled.contains(&id)
+            {
+                far.push(id);
+            }
+            true
+        });
+        let mut freed = 0usize;
+        for id in far {
+            freed += self.line_storage_bytes(id);
+            let payload = self.fragments.evict_text(id);
+            self.round_backup.set_payload(id, payload);
+        }
+        self.print_dead_text += freed;
+        self.places.take();
+        // Eviction and compaction change neither child links nor ink boxes, so the child index
+        // and its spans stay right.
+        if self.print_dead_text >= PRINT_COMPACT_BYTES {
+            let replaced = self.fragments.compact(&mut self.round_backup);
+            self.cache.forget_fragments(&replaced);
+            self.scroll.forget(&replaced);
+            self.print_dead_text = 0;
+            self.text_left = self.fragments.text_bytes();
+        }
+    }
+
+    /// Whether the rows of the text in `id` depend on more than its box, as far text does.
+    fn print_rows_unknown(&self, id: FragmentId, fragment: &Fragment) -> bool {
+        let is_moved = |matrix: [f32; 6]| matrix[..4] == [1.0, 0.0, 0.0, 1.0];
+        matches!(fragment.payload(), FragmentPayload::Columns(_))
+            || self
+                .fragments
+                .transform(id)
+                .is_some_and(|matrix| !is_moved(matrix))
+            || self.fragments.perspective_transform(id).is_some()
+    }
+
+    /// Bytes of the lines, items and glyphs that the text of `id` holds.
+    fn line_storage_bytes(&self, id: FragmentId) -> usize {
+        let Some(fragment) = self.fragments.get(id) else {
+            return 0;
+        };
+        let lines = self.fragments.lines_for(fragment);
+        let mut bytes = size_of_val(lines);
+        for line in lines {
+            let items = self.fragments.line_items(line);
+            bytes += size_of_val(items);
+            for item in items {
+                let LineItem::TextRun {
+                    glyph_start,
+                    glyph_len,
+                    ..
+                } = item
+                else {
+                    continue;
+                };
+                let start = *glyph_start as usize;
+                let end = start.saturating_add(*glyph_len as usize);
+                let glyphs = self.fragments.glyphs().get(start..end).unwrap_or(&[]);
+                bytes += size_of_val(glyphs);
+            }
+        }
+        bytes
     }
 
     /// Re-shape the evicted text around `id` and nothing else on the page. The outermost evicted
@@ -1567,13 +1706,23 @@ impl LayoutEngine {
         start: FragmentId,
         outer: BandFrame,
         parent_complex: bool,
+        visit: impl FnMut(FragmentId, &Fragment, BandFrame, bool) -> bool,
+        descend: impl FnMut(FragmentId) -> bool,
+    ) {
+        let mut stack: Vec<(FragmentId, BandFrame, bool)> = Vec::with_capacity(64);
+        stack.push((start, outer, parent_complex));
+        self.visit_frames_with_stack(&mut stack, visit, descend);
+    }
+
+    #[inline(never)]
+    fn visit_frames_with_stack(
+        &self,
+        stack: &mut Vec<(FragmentId, BandFrame, bool)>,
         mut visit: impl FnMut(FragmentId, &Fragment, BandFrame, bool) -> bool,
         mut descend: impl FnMut(FragmentId) -> bool,
     ) {
         let root = self.fragments.root();
         let has_transforms = self.fragments.has_transforms();
-        let mut stack: Vec<(FragmentId, BandFrame, bool)> = Vec::with_capacity(64);
-        stack.push((start, outer, parent_complex));
         while let Some((id, outer, parent_complex)) = stack.pop() {
             #[cfg(test)]
             crate::lookup_steps::record();
@@ -1592,12 +1741,11 @@ impl LayoutEngine {
                 continue;
             }
             let first = stack.len();
-            stack.extend(
-                self.fragments
-                    .children(id)
-                    .filter(|&child| descend(child))
-                    .map(|child| (child, inside, complex)),
-            );
+            for child in self.fragments.children(id) {
+                if descend(child) {
+                    stack.push((child, inside, complex));
+                }
+            }
             stack[first..].reverse();
         }
     }
@@ -1682,12 +1830,38 @@ impl LayoutEngine {
         cache
     }
 
+    /// The document row bands where text is near, in ascending order and without overlap.
+    fn near_rows(&self, scroll: f32, band: (f32, f32), rows: &mut [(f32, f32); 2]) -> usize {
+        if self.inline_eviction_disabled {
+            rows[0] = (f32::NEG_INFINITY, f32::INFINITY);
+            return 1;
+        }
+        let scroll_rows = (band.0 + scroll, band.1 + scroll);
+        let Some(keep) = self.inline_keep_extent else {
+            rows[0] = scroll_rows;
+            return 1;
+        };
+        let (first, second) = if keep.0 <= scroll_rows.0 {
+            (keep, scroll_rows)
+        } else {
+            (scroll_rows, keep)
+        };
+        if second.0 <= first.1 {
+            rows[0] = (first.0, first.1.max(second.1));
+            1
+        } else {
+            rows[0] = first;
+            rows[1] = second;
+            2
+        }
+    }
+
     /// Check the cached evicted fragments of a new view. Simple ones need no walk; the rest are
     /// found by a walk pruned to their ancestors.
     #[inline(never)]
     fn collect_cached_candidates(
         &self,
-        cache: &EvictedInlines,
+        cache: &mut EvictedInlines,
         cut_columns: &mut FxHashSet<FragmentId>,
         candidates: &mut Vec<ReshapeCandidate>,
     ) {
@@ -1696,19 +1870,49 @@ impl LayoutEngine {
         };
         let root_scroll = self.scroll.get(root).y;
         let root_band = self.root_frame().band;
-        for entry in &cache.simple {
-            if !self.is_near_at(entry.y, entry.height, root_scroll, root_band) {
+        cache.ensure_sorted();
+        let mut rows = [(0.0f32, 0.0f32); 2];
+        let row_count = self.near_rows(root_scroll, root_band, &mut rows);
+        let max_height = cache.simple_max_height;
+        let mut ranges = [(0usize, 0usize); 2];
+        let mut range_count = 0usize;
+        for &(top, bottom) in &rows[..row_count] {
+            let lo = cache
+                .simple
+                .partition_point(|entry| entry.y < top - max_height);
+            let hi = cache.simple.partition_point(|entry| entry.y <= bottom);
+            if lo >= hi {
                 continue;
             }
-            let Some(fragment) = self.fragments.get(entry.id) else {
+            if range_count > 0 && lo <= ranges[range_count - 1].1 {
+                ranges[range_count - 1].1 = ranges[range_count - 1].1.max(hi);
                 continue;
-            };
-            let frame = BandFrame {
-                y: entry.y,
-                scroll: root_scroll,
-                band: root_band,
-            };
-            self.push_reshape_candidate(entry.id, fragment, frame, false, cut_columns, candidates);
+            }
+            ranges[range_count] = (lo, hi);
+            range_count += 1;
+        }
+        for &(lo, hi) in &ranges[..range_count] {
+            for entry in &cache.simple[lo..hi] {
+                if !self.is_near_at(entry.y, entry.height, root_scroll, root_band) {
+                    continue;
+                }
+                let Some(fragment) = self.fragments.get(entry.id) else {
+                    continue;
+                };
+                let frame = BandFrame {
+                    y: entry.y,
+                    scroll: root_scroll,
+                    band: root_band,
+                };
+                self.push_reshape_candidate(
+                    entry.id,
+                    fragment,
+                    frame,
+                    false,
+                    cut_columns,
+                    candidates,
+                );
+            }
         }
         if cache.complex_ids.is_empty() {
             return;
@@ -4167,9 +4371,11 @@ mod tests {
         assert!(a.height > 0.0);
         assert!(b.y - a.y > c.y - b.y);
         assert!(rect_of(&doc, &engine, "s").height >= 4.0 * a.height);
-        assert!(engine
-            .bounding_client_rect(node_id(&doc, "hidden"))
-            .is_none());
+        assert!(
+            engine
+                .bounding_client_rect(node_id(&doc, "hidden"))
+                .is_none()
+        );
     }
 
     #[test]
