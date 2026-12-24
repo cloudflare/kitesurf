@@ -475,48 +475,53 @@ impl ElementsArena {
     /// Appends one dense value in place when the current buffer has spare capacity and matches its
     /// representation. Growth, promotion and `Empty` fall back to `get_mut_at` for byte accounting.
     #[inline(always)]
-    pub(crate) fn push_one(&mut self, id: ElementsId, value: Value) -> Option<u32> {
+    pub(crate) fn push_one(&mut self, id: ElementsId, value: Value) -> Value {
         let raw = id.raw();
         let max = MAX_DENSE_ARRAY_LEN as usize;
-        match self.slots.slot_mut(raw)? {
+        let Some(slot) = self.slots.slot_mut(raw) else {
+            return Value::EMPTY;
+        };
+        match slot {
             ElementsKind::PackedI32(data)
                 if value.is_i32() && data.len() < data.capacity() && data.len() < max =>
             {
                 data.push(value.as_i32_unchecked());
-                return Some(data.len() as u32);
+                return Value::from_i32(data.len() as i32);
             }
             ElementsKind::PackedF64(data)
                 if value.is_number() && data.len() < data.capacity() && data.len() < max =>
             {
                 data.push(value.as_f64().unwrap_or(f64::NAN));
-                return Some(data.len() as u32);
+                return Value::from_i32(data.len() as i32);
             }
             ElementsKind::PackedValues(data)
                 if data.len() < data.capacity() && data.len() < max =>
             {
                 let at = data.len();
                 data.push(value);
-                let len = data.len() as u32;
+                let len = data.len() as i32;
                 if value.is_gc_managed() {
                     self.slots.note_write_at(raw, at);
                 }
-                return Some(len);
+                return Value::from_i32(len);
             }
-            ElementsKind::Sparse(_) => return None,
+            ElementsKind::Sparse(_) => return Value::EMPTY,
             _ => {}
         }
         self.push_one_grow(id, value)
     }
 
     #[inline(never)]
-    fn push_one_grow(&mut self, id: ElementsId, value: Value) -> Option<u32> {
+    fn push_one_grow(&mut self, id: ElementsId, value: Value) -> Value {
         let len = self.len(id);
         if len >= MAX_DENSE_ARRAY_LEN {
-            return None;
+            return Value::EMPTY;
         }
-        let mut kind = self.get_mut_at(id, len)?;
+        let Some(mut kind) = self.get_mut_at(id, len) else {
+            return Value::EMPTY;
+        };
         match &mut *kind {
-            ElementsKind::Sparse(_) => return None,
+            ElementsKind::Sparse(_) => return Value::EMPTY,
             ElementsKind::Empty if value.is_i32() => {
                 let mut data = Vec::with_capacity(4);
                 data.push(value.as_i32_unchecked());
@@ -534,7 +539,7 @@ impl ElementsArena {
             }
             other => other.set(len, value),
         }
-        Some(len + 1)
+        Value::from_i32((len + 1) as i32)
     }
 
     /// Fills a slot below `len` or appends at `len` without `ArenaMut` when capacity and kind
@@ -596,7 +601,8 @@ impl ElementsArena {
             return None;
         }
         if index == len {
-            return self.push_one_grow(id, value).map(|_| true);
+            let pushed = self.push_one_grow(id, value);
+            return (!pushed.is_empty()).then_some(true);
         }
         Some(self.set_elem(id, index, value))
     }

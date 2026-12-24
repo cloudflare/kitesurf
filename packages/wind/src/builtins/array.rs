@@ -430,6 +430,7 @@ pub(super) fn write_length(
         {
             entry.value = Value::from_number(f64::from(length));
         }
+        crate::vm::property::bump_proto_if_needed(vm, id);
         return Ok(());
     }
     let value = Value::from_number(length as f64);

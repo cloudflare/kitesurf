@@ -176,7 +176,6 @@ pub(crate) struct ProtoCache {
     additions: Option<Box<[Addition]>>,
     pub(super) places: Option<Box<[Place]>>,
     pub(super) indices: [Indices; INDEX_CHAINS],
-    pub(super) plain_array_epoch: Option<u32>,
     getters: Option<Box<[GetterEntry]>>,
     typed_lengths: Option<Box<[TypedLengthEntry]>>,
     getter_misses: u64,
@@ -201,7 +200,6 @@ impl ProtoCache {
             additions: None,
             places: None,
             indices: [Indices::EMPTY; INDEX_CHAINS],
-            plain_array_epoch: None,
             getters: None,
             typed_lengths: None,
             getter_misses: 0,
@@ -222,7 +220,6 @@ impl ProtoCache {
         clear_table(&mut self.additions, Addition::EMPTY);
         clear_table(&mut self.places, Place::EMPTY);
         self.indices.fill(Indices::EMPTY);
-        self.plain_array_epoch = None;
         clear_table(&mut self.getters, GetterEntry::EMPTY);
         clear_table(&mut self.typed_lengths, TypedLengthEntry::EMPTY);
         self.getter_misses = 0;

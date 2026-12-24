@@ -679,6 +679,14 @@ impl Heap {
         )
     }
 
+    /// Reads `word0`, `word1`, and `word3` of `id`'s header under one slice check.
+    /// Skips `word2` (`payload`) and `ObjHeader` decoding on hot dense-array writes.
+    #[inline(always)]
+    pub(crate) fn array_header_words(&self, id: ObjectId) -> Option<(u64, u64, u64)> {
+        let pair = self.cells.get(id.raw() as usize..)?.first_chunk::<2>()?;
+        Some((pair[0][0], pair[0][1], pair[1][1]))
+    }
+
     /// Reads inline slot `slot` without rechecking the header capacity.
     #[inline]
     pub(crate) fn inline_value(&self, id: ObjectId, slot: u8) -> Value {

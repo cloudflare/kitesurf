@@ -742,7 +742,7 @@ fn answer(
         Shortcut::IS_ARRAY => is_array(vm, first),
         Shortcut::PUSH if count == 1 => {
             let array = miss!(this.as_object());
-            push_array_element(vm, array, first).map_or(Value::EMPTY, Value::from_u32)
+            push_array_element(vm, array, first)
         }
         Shortcut::POP => this
             .as_object()

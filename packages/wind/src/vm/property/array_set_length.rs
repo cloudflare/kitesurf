@@ -107,12 +107,15 @@ pub(super) fn set_array_length(
     let header = vm.heap.header(id);
     let Some(elements_id) = header.elements else {
         attach_hole_elements(vm, id, final_len);
+        bump_proto_if_needed(vm, id);
         return Ok(!blocked);
     };
     let Some(mut kind) = vm.heap.elements.get_mut(elements_id) else {
         return Ok(!blocked);
     };
     resize_elements(&mut kind, final_len);
+    drop(kind);
+    bump_proto_if_needed(vm, id);
     Ok(!blocked)
 }
 
