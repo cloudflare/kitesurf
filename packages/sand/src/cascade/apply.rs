@@ -12,9 +12,14 @@ use rustc_hash::FxHashMap;
 
 use crate::atom::AtomId;
 use crate::cascade::rule_index::CascadeKey;
+use crate::computed::bg_filters::{
+    parse_background_images, parse_clip_path, parse_filter_list, ClipPathSpec,
+};
+use crate::computed::grid::{self, GridLine, GridStyle, GridTrackList, TrackListItem, TrackSize};
+use crate::computed::shadows_transforms::{parse_box_shadows, parse_text_shadows, parse_transform_list};
 use crate::computed::{
-    BorderStyle, ComputedBox, CustomPropsId, DisplayMode, FloatSide, OverflowMode, PaintStyle,
-    PositionKind, RareLayout, Rgba8, StyleId, StylePool,
+    BorderStyle, ComputedBox, CssomExtra, CustomPropsId, DisplayMode, EffectsStyle, FloatSide,
+    OverflowMode, PaintStyle, PositionKind, RareLayout, Rgba8, StyleId, StylePool,
 };
 use crate::cssom::PropertyRegistry;
 use crate::limits::StyleLimits;
@@ -59,6 +64,9 @@ struct ApplyState {
     specified_border_w: [f32; 4],
     specified_outline_w: f32,
     bg_is_current: bool,
+    grid: Option<GridStyle>,
+    effects: Option<EffectsStyle>,
+    cssom_extra: Option<CssomExtra>,
 }
 
 impl ApplyState {
@@ -69,6 +77,11 @@ impl ApplyState {
         let box_style = pool.inherit_from(parent);
         let rare = *pool.rare_layout(box_style.rare_layout);
         let paint = *pool.paint(box_style.paint);
+        let parent_shadows = &pool.effects(parent_paint.effects).text_shadows;
+        let effects = (!parent_shadows.is_empty()).then(|| EffectsStyle {
+            text_shadows: parent_shadows.clone(),
+            ..EffectsStyle::default()
+        });
         Self {
             parent_box,
             parent_rare,
@@ -78,10 +91,31 @@ impl ApplyState {
             paint,
             rare_dirty: false,
             paint_dirty: false,
+            grid: None,
+            effects,
+            cssom_extra: None,
             specified_border_w: [3.0; 4],
             specified_outline_w: 3.0,
             bg_is_current: false,
         }
+    }
+
+    fn grid_mut(&mut self, pool: &StylePool) -> &mut GridStyle {
+        let id = self.rare.grid;
+        self.rare_dirty = true;
+        self.grid.get_or_insert_with(|| pool.grid(id).clone())
+    }
+
+    fn effects_mut(&mut self, pool: &StylePool) -> &mut EffectsStyle {
+        let id = self.paint.effects;
+        self.paint_dirty = true;
+        self.effects.get_or_insert_with(|| pool.effects(id).clone())
+    }
+
+    fn cssom_extra_mut(&mut self, pool: &StylePool) -> &mut CssomExtra {
+        let id = self.box_style.cssom_extra;
+        self.cssom_extra
+            .get_or_insert_with(|| pool.cssom_extra(id).clone())
     }
 
     fn eval_ctx(&self, font_size: f32, env: ResolveEnv) -> EvalContext {
@@ -118,6 +152,17 @@ impl ApplyState {
 
     fn finish(mut self, pool: &mut StylePool) -> StyleId {
         self.pair_overflow_axes();
+        if let Some(grid) = self.grid.take() {
+            self.rare.grid = pool.intern_grid(grid);
+            self.rare_dirty = true;
+        }
+        if let Some(effects) = self.effects.take() {
+            self.paint.effects = pool.intern_effects(effects);
+            self.paint_dirty = true;
+        }
+        if let Some(extra) = self.cssom_extra.take() {
+            self.box_style.cssom_extra = pool.intern_cssom_extra(extra);
+        }
         let flex_or_grid_parent = matches!(
             self.parent_box.display,
             DisplayMode::Flex
@@ -215,7 +260,7 @@ pub fn apply_declarations_with_registry<'a>(
         let Some(resolved) =
             resolve_var_or_unset(decl.value, state.box_style.custom_props, limits, pool)
         else {
-            apply_wide(&mut state, physical, CssWideKeyword::Unset);
+            apply_wide(&mut state, physical, CssWideKeyword::Unset, pool);
             continue;
         };
         apply_resolved(&mut state, physical, &resolved, &ctx, env, limits, pool);
@@ -233,7 +278,7 @@ fn apply_resolved(
     pool: &mut StylePool,
 ) {
     if let Some(wide) = parse_css_wide(resolved) {
-        apply_wide(state, physical, wide);
+        apply_wide(state, physical, wide, pool);
         return;
     }
     apply_one(state, physical, resolved, ctx, env, limits, pool);
@@ -285,7 +330,7 @@ fn apply_pending<'a>(
     );
     let custom_id = state.box_style.custom_props;
     let Some(entry) = pending_expansion(decl, custom_id, limits, pool, cache) else {
-        apply_wide(state, physical, CssWideKeyword::Unset);
+        apply_wide(state, physical, CssWideKeyword::Unset, pool);
         return;
     };
     let target = resolve_logical_property(
@@ -438,19 +483,26 @@ fn apply_early_pass<'a>(
         if decl.pending_shorthand.is_some() {
             let custom_id = state.box_style.custom_props;
             let Some(entry) = pending_expansion(decl, custom_id, limits, pool, cache) else {
-                apply_wide(state, decl.property, CssWideKeyword::Unset);
+                apply_wide(state, decl.property, CssWideKeyword::Unset, pool);
                 continue;
             };
-            apply_early_resolved(state, decl.property, &entry.value, &parent_ctx, limits);
+            apply_early_resolved(
+                state,
+                decl.property,
+                &entry.value,
+                &parent_ctx,
+                limits,
+                pool,
+            );
             continue;
         }
         let Some(val) =
             resolve_var_or_unset(decl.value, state.box_style.custom_props, limits, pool)
         else {
-            apply_wide(state, decl.property, CssWideKeyword::Unset);
+            apply_wide(state, decl.property, CssWideKeyword::Unset, pool);
             continue;
         };
-        apply_early_resolved(state, decl.property, &val, &parent_ctx, limits);
+        apply_early_resolved(state, decl.property, &val, &parent_ctx, limits, pool);
     }
 }
 
@@ -460,9 +512,10 @@ fn apply_early_resolved(
     resolved: &str,
     ctx: &EvalContext,
     limits: &StyleLimits,
+    pool: &StylePool,
 ) {
     if let Some(wide) = parse_css_wide(resolved) {
-        apply_wide(state, prop, wide);
+        apply_wide(state, prop, wide, pool);
         return;
     }
     match prop {
@@ -487,7 +540,7 @@ fn apply_early_resolved(
     }
 }
 
-fn apply_wide(state: &mut ApplyState, prop: PropertyId, wide: CssWideKeyword) {
+fn apply_wide(state: &mut ApplyState, prop: PropertyId, wide: CssWideKeyword, pool: &StylePool) {
     let use_parent = match wide {
         CssWideKeyword::Initial => false,
         CssWideKeyword::Inherit => true,
@@ -510,7 +563,7 @@ fn apply_wide(state: &mut ApplyState, prop: PropertyId, wide: CssWideKeyword) {
     } else {
         PaintStyle::default()
     };
-    copy_property(state, prop, &src_box, &src_rare, &src_paint);
+    copy_property(state, prop, &src_box, &src_rare, &src_paint, pool);
 }
 
 fn copy_property(
@@ -519,6 +572,7 @@ fn copy_property(
     b: &ComputedBox,
     r: &RareLayout,
     p: &PaintStyle,
+    pool: &StylePool,
 ) {
     use PropertyId::*;
     match prop {
@@ -580,11 +634,18 @@ fn copy_property(
         WordBreak => s.box_style.word_break = b.word_break,
         OverflowWrap => s.box_style.overflow_wrap = b.overflow_wrap,
         LineBreak => s.box_style.line_break = b.line_break,
-        _ => copy_rare_or_paint(s, prop, r, p),
+        _ => copy_rare_or_paint(s, prop, b, r, p, pool),
     }
 }
 
-fn copy_rare_or_paint(s: &mut ApplyState, prop: PropertyId, r: &RareLayout, p: &PaintStyle) {
+fn copy_rare_or_paint(
+    s: &mut ApplyState,
+    prop: PropertyId,
+    b: &ComputedBox,
+    r: &RareLayout,
+    p: &PaintStyle,
+    pool: &StylePool,
+) {
     use PropertyId::*;
     match prop {
         PaddingTop => {
@@ -847,6 +908,40 @@ fn copy_rare_or_paint(s: &mut ApplyState, prop: PropertyId, r: &RareLayout, p: &
             s.paint.text_decoration_color = p.text_decoration_color;
             s.paint_dirty = true;
         }
+        _ => copy_extras(s, prop, b, r, p, pool),
+    }
+}
+
+fn copy_extras(
+    s: &mut ApplyState,
+    prop: PropertyId,
+    b: &ComputedBox,
+    r: &RareLayout,
+    p: &PaintStyle,
+    pool: &StylePool,
+) {
+    use PropertyId::*;
+    let grid = pool.grid(r.grid);
+    let fx = pool.effects(p.effects);
+    let extra = pool.cssom_extra(b.cssom_extra);
+    match prop {
+        GridTemplateColumns => s.grid_mut(pool).template_columns = grid.template_columns.clone(),
+        GridTemplateRows => s.grid_mut(pool).template_rows = grid.template_rows.clone(),
+        GridAutoColumns => s.grid_mut(pool).auto_columns = grid.auto_columns.clone(),
+        GridAutoRows => s.grid_mut(pool).auto_rows = grid.auto_rows.clone(),
+        GridAutoFlow => s.grid_mut(pool).auto_flow = grid.auto_flow,
+        GridTemplateAreas => s.grid_mut(pool).areas = grid.areas.clone(),
+        GridRowStart => s.grid_mut(pool).row_start = grid.row_start.clone(),
+        GridRowEnd => s.grid_mut(pool).row_end = grid.row_end.clone(),
+        GridColumnStart => s.grid_mut(pool).col_start = grid.col_start.clone(),
+        GridColumnEnd => s.grid_mut(pool).col_end = grid.col_end.clone(),
+        BoxShadow => s.effects_mut(pool).box_shadows = fx.box_shadows.clone(),
+        TextShadow => s.effects_mut(pool).text_shadows = fx.text_shadows.clone(),
+        Transform => s.effects_mut(pool).transforms = fx.transforms.clone(),
+        Filter => s.effects_mut(pool).filters = fx.filters.clone(),
+        BackgroundImage => s.effects_mut(pool).background_images = fx.background_images.clone(),
+        ClipPath => s.effects_mut(pool).clip_path = fx.clip_path.clone(),
+        Content => s.cssom_extra_mut(pool).content = extra.content.clone(),
         _ => {}
     }
 }
@@ -1002,7 +1097,7 @@ fn apply_one(
                 s.box_style.line_break = x;
             }
         }
-        _ => apply_rare_or_paint(s, prop, v, ctx, env, limits),
+        _ => apply_rare_or_paint(s, prop, v, ctx, env, limits, pool),
     }
 }
 
@@ -1013,6 +1108,7 @@ fn apply_rare_or_paint(
     ctx: &EvalContext,
     env: ResolveEnv,
     limits: &StyleLimits,
+    pool: &StylePool,
 ) {
     use PropertyId::*;
     match prop {
@@ -1260,7 +1356,7 @@ fn apply_rare_or_paint(
                 }
             }
         }
-        _ => apply_paint(s, prop, v, ctx, env, limits),
+        _ => apply_paint(s, prop, v, ctx, env, limits, pool),
     }
 }
 
@@ -1271,6 +1367,7 @@ fn apply_paint(
     ctx: &EvalContext,
     env: ResolveEnv,
     limits: &StyleLimits,
+    pool: &StylePool,
 ) {
     use PropertyId::*;
     match prop {
@@ -1419,7 +1516,111 @@ fn apply_paint(
             v,
             env.dark_mode,
         ),
+        _ => apply_extras(s, prop, v, ctx, env, limits, pool),
+    }
+}
+
+fn apply_extras(
+    s: &mut ApplyState,
+    prop: PropertyId,
+    v: &str,
+    ctx: &EvalContext,
+    env: ResolveEnv,
+    limits: &StyleLimits,
+    pool: &StylePool,
+) {
+    use PropertyId::*;
+    match prop {
+        Content => s.cssom_extra_mut(pool).content = Some(v.trim().to_owned()),
+        GridTemplateColumns => {
+            if let Some(x) = grid::parse_track_list(v, ctx, limits) {
+                s.grid_mut(pool).template_columns = x;
+            }
+        }
+        GridTemplateRows => {
+            if let Some(x) = grid::parse_track_list(v, ctx, limits) {
+                s.grid_mut(pool).template_rows = x;
+            }
+        }
+        GridAutoColumns => {
+            if let Some(x) = parse_auto_tracks(v, ctx, limits) {
+                s.grid_mut(pool).auto_columns = x;
+            }
+        }
+        GridAutoRows => {
+            if let Some(x) = parse_auto_tracks(v, ctx, limits) {
+                s.grid_mut(pool).auto_rows = x;
+            }
+        }
+        GridAutoFlow => {
+            if let Some(x) = grid::parse_grid_auto_flow(v) {
+                s.grid_mut(pool).auto_flow = x;
+            }
+        }
+        GridTemplateAreas => {
+            if let Some(x) = grid::parse_grid_template_areas(v) {
+                s.grid_mut(pool).areas = x;
+            }
+        }
+        GridRowStart => set_grid_line(s, pool, v, |g| &mut g.row_start),
+        GridRowEnd => set_grid_line(s, pool, v, |g| &mut g.row_end),
+        GridColumnStart => set_grid_line(s, pool, v, |g| &mut g.col_start),
+        GridColumnEnd => set_grid_line(s, pool, v, |g| &mut g.col_end),
+        BoxShadow => {
+            if let Some(x) = parse_box_shadows(v, ctx, env.dark_mode, limits) {
+                s.effects_mut(pool).box_shadows = x;
+            }
+        }
+        TextShadow => {
+            if let Some(x) = parse_text_shadows(v, ctx, env.dark_mode, limits) {
+                s.effects_mut(pool).text_shadows = x;
+            }
+        }
+        Transform => {
+            if let Some(x) = parse_transform_list(v, ctx, limits) {
+                s.effects_mut(pool).transforms = x;
+            }
+        }
+        Filter => {
+            if let Some(x) = parse_filter_list(v, ctx, env.dark_mode, limits) {
+                s.effects_mut(pool).filters = x;
+            }
+        }
+        BackgroundImage => {
+            if let Some(x) = parse_background_images(v, ctx, env.dark_mode, limits) {
+                s.effects_mut(pool).background_images = x;
+            }
+        }
+        ClipPath => {
+            if let Some(x) = parse_clip_path(v, ctx, limits).filter(|x| *x != ClipPathSpec::None) {
+                s.effects_mut(pool).clip_path = Some(x);
+            }
+        }
         _ => {}
+    }
+}
+
+fn parse_auto_tracks(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<Vec<TrackSize>> {
+    match grid::parse_track_list(v, ctx, limits)? {
+        GridTrackList::Tracks(items) => items
+            .into_iter()
+            .map(|item| match item {
+                TrackListItem::Track(size) => Some(size),
+                TrackListItem::Repeat(..) => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+fn set_grid_line(
+    s: &mut ApplyState,
+    pool: &StylePool,
+    v: &str,
+    slot: fn(&mut GridStyle) -> &mut GridLine,
+) {
+    if let Some(line) = grid::parse_grid_line(v) {
+        *slot(s.grid_mut(pool)) = line;
     }
 }
 

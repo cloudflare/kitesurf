@@ -305,7 +305,16 @@ impl<M: MediaEnv> Builder<'_, M> {
             return;
         };
         let mut selectors = list.selectors;
-        selectors.retain(|selector| selector.pseudo_element.is_none());
+        selectors.retain(|selector| {
+            matches!(
+                selector.pseudo_element,
+                None | Some(
+                    crate::selectors::PseudoElement::Before
+                        | crate::selectors::PseudoElement::After
+                        | crate::selectors::PseudoElement::Marker
+                )
+            )
+        });
         if !selectors.is_empty() && rule.decl_len > 0 {
             let start = self.index.decls.len() as u32;
             let lo = rule.decl_start as usize;

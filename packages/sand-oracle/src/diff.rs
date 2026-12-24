@@ -6,11 +6,21 @@ use std::fmt::Debug;
 
 use rustc_hash::FxHashMap;
 use sand::cascade::DocumentStyles;
-use sand::computed::{ComputedBox, LengthPct, LengthPctAuto, PaintStyle, RareLayout};
+use sand::computed::bg_filters::{ClipPathSpec, FilterOp};
+use sand::computed::grid::{
+    GridLine as SLine, GridStyle, GridTrackBreadth, GridTrackList as STrackList,
+    TrackListItem as STrackItem, TrackRepeatCount as STrackCount, TrackSize as STrack,
+};
+use sand::computed::shadows_transforms::TransformOp;
+use sand::computed::{ComputedBox, EffectsStyle, LengthPct, LengthPctAuto, PaintStyle, RareLayout};
 use style::properties::ComputedValues;
+use style::values::computed::basic_shape::{BasicShape, ClipPath};
+use style::values::computed::length_percentage::Unpacked;
+use style::values::computed::{Filter, LengthPercentage, TransformOperation};
 use wave_dom::Document;
 use wave_layout::style_extract::{
-    extract_box_style, BoxStyle, LengthPct as WLen, LengthPctAuto as WAuto, RareBoxStyle,
+    extract_box_style, BoxStyle, GridLine as WLine, GridRareStyle, GridTrackList as WTrackList,
+    LengthPct as WLen, LengthPctAuto as WAuto, RareBoxStyle, TrackSize as WTrack,
 };
 use wave_paint::style_extract::{
     absolute_to_rgba8, blend_mode, computed_border_widths, current_color, extract_outline,
@@ -91,7 +101,13 @@ impl OracleReport {
     }
 }
 
-struct Sand<'a>(&'a ComputedBox, &'a RareLayout, &'a PaintStyle);
+struct Sand<'a>(
+    &'a ComputedBox,
+    &'a RareLayout,
+    &'a PaintStyle,
+    &'a GridStyle,
+    &'a EffectsStyle,
+);
 
 pub fn diff_document(doc: &Document, ad: &WaveDomAdapter, st: &DocumentStyles) -> OracleReport {
     let mut c = Collector::new();
@@ -106,9 +122,11 @@ pub fn diff_document(doc: &Document, ad: &WaveDomAdapter, st: &DocumentStyles) -
         let b = st.pool.get(sid);
         let r = st.pool.rare_layout(b.rare_layout);
         let p = st.pool.paint(b.paint);
+        let g = st.pool.grid(r.grid);
+        let e = st.pool.effects(p.effects);
         let path = element_path(doc, node);
         c.elements += 1;
-        compare_element(&mut c, &path, &cv, &Sand(b, r, p));
+        compare_element(&mut c, &path, &cv, &Sand(b, r, p, g, e));
     }
     c.finish()
 }
@@ -176,6 +194,8 @@ fn compare_element(c: &mut Collector, p: &str, cv: &ComputedValues, s: &Sand) {
     compare_text(c, p, &w, s);
     compare_table(c, p, &w, r);
     compare_paint(c, p, cv, pt);
+    compare_grid(c, p, &w, s);
+    compare_effects(c, p, cv, s);
 }
 
 fn compare_sizing(c: &mut Collector, p: &str, w: &BoxStyle, s: &Sand) {
@@ -272,6 +292,443 @@ fn compare_paint(c: &mut Collector, p: &str, cv: &ComputedValues, pt: &PaintStyl
     ];
     for i in 0..4 {
         dbg(c, BORDER_STYLE[i], p, &styles[i], &pt.border_style[i]);
+    }
+}
+
+fn compare_grid(c: &mut Collector, p: &str, w: &BoxStyle, s: &Sand) {
+    let g = s.3;
+    let flow = match (w.grid_auto_flow_column(), w.grid_auto_flow_dense()) {
+        (false, false) => "Row",
+        (true, false) => "Column",
+        (false, true) => "RowDense",
+        (true, true) => "ColumnDense",
+    };
+    let sf = format!("{:?}", g.auto_flow);
+    txt(c, "grid-auto-flow", p, flow, &sf);
+    let cols = wave_tracks(w.grid_template_columns());
+    let rows = wave_tracks(w.grid_template_rows());
+    txt(
+        c,
+        "grid-template-columns",
+        p,
+        &cols,
+        &sand_tracks(&g.template_columns),
+    );
+    txt(
+        c,
+        "grid-template-rows",
+        p,
+        &rows,
+        &sand_tracks(&g.template_rows),
+    );
+    let (cs, ce) = w.grid_column();
+    let (rs, re) = w.grid_row();
+    let rare = w.grid_rare();
+    let cl = wave_line(cs, rare, false, false);
+    let cr = wave_line(ce, rare, false, true);
+    let rl = wave_line(rs, rare, true, false);
+    let rr = wave_line(re, rare, true, true);
+    txt(c, "grid-column-start", p, &cl, &sand_line(&g.col_start));
+    txt(c, "grid-column-end", p, &cr, &sand_line(&g.col_end));
+    txt(c, "grid-row-start", p, &rl, &sand_line(&g.row_start));
+    txt(c, "grid-row-end", p, &rr, &sand_line(&g.row_end));
+    let mut wa: Vec<String> =
+        rare.map_or_else(Vec::new, |r| r.areas.iter().map(wave_area).collect());
+    wa.sort();
+    let mut sa: Vec<String> = g.areas.iter().map(sand_area).collect();
+    sa.sort();
+    txt(c, "grid-template-areas", p, &wa.join("; "), &sa.join("; "));
+}
+
+fn wave_area(a: &wave_layout::style_extract::GridArea) -> String {
+    format!(
+        "{}:{}-{}, {}-{}",
+        a.name, a.row_start, a.row_end, a.col_start, a.col_end
+    )
+}
+
+fn sand_area(a: &sand::computed::grid::GridTemplateArea) -> String {
+    format!(
+        "{}:{}-{}, {}-{}",
+        a.name, a.row_start, a.row_end, a.col_start, a.col_end
+    )
+}
+
+fn wave_line(line: WLine, rare: Option<&GridRareStyle>, row: bool, end: bool) -> String {
+    let named = rare.and_then(|r| match (row, end) {
+        (false, false) => r.col_start.as_ref(),
+        (false, true) => r.col_end.as_ref(),
+        (true, false) => r.row_start.as_ref(),
+        _ => r.row_end.as_ref(),
+    });
+    if let Some(n) = named {
+        if n.is_span {
+            return format!("span {} {}", n.line_num.max(1), n.name);
+        }
+        if n.line_num != 0 {
+            return format!("{} {}", n.line_num, n.name);
+        }
+        return n.name.clone();
+    }
+    match line {
+        WLine::Auto => "auto".to_owned(),
+        WLine::Line(n) => n.to_string(),
+        WLine::Span(n) => format!("span {}", n),
+    }
+}
+
+fn sand_line(line: &SLine) -> String {
+    match line {
+        SLine::Auto => "auto".to_owned(),
+        SLine::Number(n) => n.to_string(),
+        SLine::Span(n) => format!("span {}", n),
+        SLine::Named(name, None) => name.clone(),
+        SLine::Named(name, Some(n)) => format!("{} {}", n, name),
+        SLine::SpanNamed(n, name) => format!("span {} {}", n, name),
+    }
+}
+
+fn wave_tracks(list: &WTrackList) -> String {
+    let tracks: Vec<String> = match list {
+        WTrackList::Tracks(tracks) => tracks.iter().map(wave_track).collect(),
+        WTrackList::Subgrid => vec!["subgrid".to_owned()],
+        WTrackList::AutoRepeat {
+            auto_fit,
+            before,
+            repeated,
+            after,
+        } => {
+            let mut out: Vec<String> = before.iter().map(wave_track).collect();
+            let kind = if *auto_fit { "auto-fit" } else { "auto-fill" };
+            let inner: Vec<String> = repeated.iter().map(wave_track).collect();
+            out.push(format!("repeat({}, {})", kind, inner.join(" ")));
+            out.extend(after.iter().map(wave_track));
+            out
+        }
+    };
+    tracks.join(" ")
+}
+
+fn wave_track(track: &WTrack) -> String {
+    match track {
+        WTrack::Px(v) => format!("{}px", fmt_num(*v)),
+        WTrack::Percent(v) => format!("{}%", fmt_num(*v * 100.0)),
+        WTrack::Fr(v) => format!("{}fr", fmt_num(*v)),
+        WTrack::Auto => "auto".to_owned(),
+        WTrack::MinContent => "min-content".to_owned(),
+        WTrack::MaxContent => "max-content".to_owned(),
+        WTrack::MinMax(a, b) => format!("minmax({}, {})", wave_track(a), wave_track(b)),
+        WTrack::FitContent(lp) => format!("fit-content({})", wl(*lp).format()),
+        WTrack::Math(lp) => wl(*lp).format(),
+        WTrack::Calc { px, pct } => {
+            format!("calc({}px + {}%)", fmt_num(*px), fmt_num(*pct * 100.0))
+        }
+    }
+}
+
+fn sand_tracks(list: &STrackList) -> String {
+    match list {
+        STrackList::None => String::new(),
+        STrackList::Subgrid => "subgrid".to_owned(),
+        STrackList::Tracks(items) => items.iter().map(sand_item).collect::<Vec<_>>().join(" "),
+    }
+}
+
+fn sand_item(item: &STrackItem) -> String {
+    match item {
+        STrackItem::Track(size) => sand_track(size),
+        STrackItem::Repeat(STrackCount::Count(n), sizes) => (0..*n)
+            .map(|_| sand_list(sizes))
+            .collect::<Vec<_>>()
+            .join(" "),
+        STrackItem::Repeat(STrackCount::AutoFill, sizes) => {
+            format!("repeat(auto-fill, {})", sand_list(sizes))
+        }
+        STrackItem::Repeat(STrackCount::AutoFit, sizes) => {
+            format!("repeat(auto-fit, {})", sand_list(sizes))
+        }
+    }
+}
+
+fn sand_list(sizes: &[STrack]) -> String {
+    sizes.iter().map(sand_track).collect::<Vec<_>>().join(" ")
+}
+
+fn sand_track(track: &STrack) -> String {
+    match track {
+        STrack::Single(b) => sand_breadth(b),
+        STrack::MinMax(a, b) => format!("minmax({}, {})", sand_breadth(a), sand_breadth(b)),
+        STrack::FitContent(lp) => format!("fit-content({})", sl(*lp).format()),
+    }
+}
+
+fn sand_breadth(b: &GridTrackBreadth) -> String {
+    match b {
+        GridTrackBreadth::Auto => "auto".to_owned(),
+        GridTrackBreadth::MinContent => "min-content".to_owned(),
+        GridTrackBreadth::MaxContent => "max-content".to_owned(),
+        GridTrackBreadth::Px(v) => format!("{}px", fmt_num(*v)),
+        GridTrackBreadth::Pct(v) => format!("{}%", fmt_num(*v)),
+        GridTrackBreadth::Fr(v) => format!("{}fr", fmt_num(*v)),
+    }
+}
+
+fn compare_effects(c: &mut Collector, p: &str, cv: &ComputedValues, s: &Sand) {
+    let fx = s.4;
+    let current = current_color(cv);
+    let shadows = &cv.get_effects().box_shadow.0;
+    txt(
+        c,
+        "box-shadow-count",
+        p,
+        &shadows.len().to_string(),
+        &fx.box_shadows.len().to_string(),
+    );
+    for (e, a) in shadows.iter().zip(&fx.box_shadows) {
+        num(
+            c,
+            "box-shadow-x",
+            p,
+            e.base.horizontal.px(),
+            a.offset_x,
+            0.02,
+        );
+        num(c, "box-shadow-y", p, e.base.vertical.px(), a.offset_y, 0.02);
+        num(c, "box-shadow-blur", p, e.base.blur.0.px(), a.blur, 0.02);
+        num(c, "box-shadow-spread", p, e.spread.px(), a.spread, 0.02);
+        let wc = resolve_color(&e.base.color, &current).0;
+        col(
+            c,
+            "box-shadow-color",
+            p,
+            wc,
+            sand_color(a.color, s.2.color.0),
+        );
+        let wi = e.inset.to_string();
+        let ai = a.inset.to_string();
+        txt(c, "box-shadow-inset", p, &wi, &ai);
+    }
+    compare_text_shadows(c, p, cv, fx, s.2);
+    compare_transforms(c, p, cv, fx);
+    compare_filters(c, p, cv, fx, s.2);
+    let wk = stylo_clip_kind(cv);
+    let sk = sand_clip_kind(fx.clip_path.as_ref());
+    txt(c, "clip-path", p, wk, sk);
+}
+
+fn sand_color(color: Option<sand::computed::Rgba8>, current: [u8; 4]) -> [u8; 4] {
+    color.map_or(current, |c| c.0)
+}
+
+fn compare_text_shadows(
+    c: &mut Collector,
+    p: &str,
+    cv: &ComputedValues,
+    fx: &EffectsStyle,
+    pt: &PaintStyle,
+) {
+    let shadows = &cv.get_inherited_text().text_shadow.0;
+    txt(
+        c,
+        "text-shadow-count",
+        p,
+        &shadows.len().to_string(),
+        &fx.text_shadows.len().to_string(),
+    );
+    let current = current_color(cv);
+    for (e, a) in shadows.iter().zip(&fx.text_shadows) {
+        num(c, "text-shadow-x", p, e.horizontal.px(), a.offset_x, 0.02);
+        num(c, "text-shadow-y", p, e.vertical.px(), a.offset_y, 0.02);
+        num(c, "text-shadow-blur", p, e.blur.0.px(), a.blur, 0.02);
+        let wc = resolve_color(&e.color, &current).0;
+        col(
+            c,
+            "text-shadow-color",
+            p,
+            wc,
+            sand_color(a.color, pt.color.0),
+        );
+    }
+}
+
+fn compare_transforms(c: &mut Collector, p: &str, cv: &ComputedValues, fx: &EffectsStyle) {
+    let ops = &cv.get_box().transform.0;
+    txt(
+        c,
+        "transform-count",
+        p,
+        &ops.len().to_string(),
+        &fx.transforms.len().to_string(),
+    );
+    for (e, a) in ops.iter().zip(&fx.transforms) {
+        compare_transform(c, p, e, a);
+    }
+}
+
+fn compare_transform(c: &mut Collector, p: &str, e: &TransformOperation, a: &TransformOp) {
+    match (e, a) {
+        (TransformOperation::Translate(x, y), TransformOp::Translate(ax, ay)) => {
+            compare_lp(c, "transform-x", p, x, *ax);
+            compare_lp(c, "transform-y", p, y, *ay);
+        }
+        (TransformOperation::TranslateX(x), TransformOp::TranslateX(ax)) => {
+            compare_lp(c, "transform-x", p, x, *ax);
+        }
+        (TransformOperation::TranslateY(y), TransformOp::TranslateY(ay)) => {
+            compare_lp(c, "transform-y", p, y, *ay);
+        }
+        (TransformOperation::Scale(x, y), TransformOp::Scale(ax, ay)) => {
+            num(c, "transform-x", p, *x, *ax, 0.02);
+            num(c, "transform-y", p, *y, *ay, 0.02);
+        }
+        (TransformOperation::ScaleX(x), TransformOp::ScaleX(ax)) => {
+            num(c, "transform-x", p, *x, *ax, 0.02);
+        }
+        (TransformOperation::ScaleY(y), TransformOp::ScaleY(ay)) => {
+            num(c, "transform-y", p, *y, *ay, 0.02);
+        }
+        (TransformOperation::Rotate(angle), TransformOp::Rotate(deg)) => {
+            num(c, "transform-angle", p, angle.degrees(), *deg, 0.02);
+        }
+        (TransformOperation::Skew(x, y), TransformOp::Skew(ax, ay)) => {
+            num(c, "transform-x", p, x.degrees(), *ax, 0.02);
+            num(c, "transform-y", p, y.degrees(), *ay, 0.02);
+        }
+        (TransformOperation::SkewX(x), TransformOp::SkewX(ax)) => {
+            num(c, "transform-x", p, x.degrees(), *ax, 0.02);
+        }
+        (TransformOperation::SkewY(y), TransformOp::SkewY(ay)) => {
+            num(c, "transform-y", p, y.degrees(), *ay, 0.02);
+        }
+        (TransformOperation::Matrix(m), TransformOp::Matrix(am)) => {
+            let wm = [m.a, m.b, m.c, m.d, m.e, m.f];
+            for i in 0..6 {
+                num(c, "transform-matrix", p, wm[i], am[i], 0.02);
+            }
+        }
+        (TransformOperation::Perspective(pf), TransformOp::Perspective(dist)) => {
+            let d = pf.infinity_or(|l| l.px());
+            num(c, "transform-perspective", p, d, *dist, 0.02);
+        }
+        _ => {
+            let we = format!("{:?}", e);
+            let ae = format!("{:?}", a);
+            txt(c, "transform-op", p, &we, &ae);
+        }
+    }
+}
+
+fn compare_lp(c: &mut Collector, prop: &'static str, p: &str, e: &LengthPercentage, a: LengthPct) {
+    len(c, prop, p, stylo_lp(e), sl(a));
+}
+
+fn stylo_lp(value: &LengthPercentage) -> Len {
+    match value.unpack() {
+        Unpacked::Length(length) => Len(1, length.px(), 0.0),
+        Unpacked::Percentage(pct) => Len(2, pct.0 * 100.0, 0.0),
+        Unpacked::Calc(_) => Len::BAD,
+    }
+}
+
+fn compare_filters(
+    c: &mut Collector,
+    p: &str,
+    cv: &ComputedValues,
+    fx: &EffectsStyle,
+    pt: &PaintStyle,
+) {
+    let filters = &cv.get_effects().filter.0;
+    txt(
+        c,
+        "filter-count",
+        p,
+        &filters.len().to_string(),
+        &fx.filters.len().to_string(),
+    );
+    let current = current_color(cv);
+    for (e, a) in filters.iter().zip(&fx.filters) {
+        compare_filter(c, p, e, a, &current, pt.color.0);
+    }
+}
+
+fn compare_filter(
+    c: &mut Collector,
+    p: &str,
+    e: &Filter,
+    a: &FilterOp,
+    current: &style::color::AbsoluteColor,
+    sand_current: [u8; 4],
+) {
+    match (e, a) {
+        (Filter::Blur(l), FilterOp::Blur(v)) => num(c, "filter-blur", p, l.0.px(), *v, 0.02),
+        (Filter::Brightness(f), FilterOp::Brightness(v)) => {
+            num(c, "filter-brightness", p, f.0, *v, 0.02);
+        }
+        (Filter::Contrast(f), FilterOp::Contrast(v)) => {
+            num(c, "filter-contrast", p, f.0, *v, 0.02);
+        }
+        (Filter::Grayscale(f), FilterOp::Grayscale(v)) => {
+            num(c, "filter-grayscale", p, f.0, *v, 0.02);
+        }
+        (Filter::HueRotate(angle), FilterOp::HueRotate(v)) => {
+            num(c, "filter-hue", p, angle.degrees(), *v, 0.02);
+        }
+        (Filter::Invert(f), FilterOp::Invert(v)) => num(c, "filter-invert", p, f.0, *v, 0.02),
+        (Filter::Opacity(f), FilterOp::Opacity(v)) => num(c, "filter-opacity", p, f.0, *v, 0.02),
+        (Filter::Saturate(f), FilterOp::Saturate(v)) => {
+            num(c, "filter-saturate", p, f.0, *v, 0.02);
+        }
+        (Filter::Sepia(f), FilterOp::Sepia(v)) => num(c, "filter-sepia", p, f.0, *v, 0.02),
+        (
+            Filter::DropShadow(s),
+            FilterOp::DropShadow {
+                offset_x,
+                offset_y,
+                blur,
+                color,
+            },
+        ) => {
+            num(c, "filter-shadow-x", p, s.horizontal.px(), *offset_x, 0.02);
+            num(c, "filter-shadow-y", p, s.vertical.px(), *offset_y, 0.02);
+            num(c, "filter-shadow-blur", p, s.blur.0.px(), *blur, 0.02);
+            let wc = resolve_color(&s.color, current).0;
+            col(
+                c,
+                "filter-shadow-color",
+                p,
+                wc,
+                sand_color(*color, sand_current),
+            );
+        }
+        _ => {
+            let we = format!("{:?}", e);
+            let ae = format!("{:?}", a);
+            txt(c, "filter-op", p, &we, &ae);
+        }
+    }
+}
+
+fn stylo_clip_kind(cv: &ComputedValues) -> &'static str {
+    match &cv.get_svg().clip_path {
+        ClipPath::None | ClipPath::Url(_) => "none",
+        ClipPath::Box(_) => "box",
+        ClipPath::Shape(shape, _) => match shape.as_ref() {
+            BasicShape::Rect(_) => "inset",
+            BasicShape::Circle(_) => "circle",
+            BasicShape::Ellipse(_) => "ellipse",
+            BasicShape::Polygon(_) => "polygon",
+            _ => "other",
+        },
+    }
+}
+
+fn sand_clip_kind(spec: Option<&ClipPathSpec>) -> &'static str {
+    match spec {
+        None | Some(ClipPathSpec::None) => "none",
+        Some(ClipPathSpec::Inset { .. }) => "inset",
+        Some(ClipPathSpec::Circle { .. }) => "circle",
+        Some(ClipPathSpec::Ellipse { .. }) => "ellipse",
+        Some(ClipPathSpec::Polygon { .. }) => "polygon",
     }
 }
 

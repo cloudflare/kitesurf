@@ -7,6 +7,7 @@
 pub mod apply;
 pub mod rule_index;
 
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::cascade::apply::{apply_declarations_with_registry, ResolveEnv, WinnerDecl};
@@ -20,7 +21,7 @@ use crate::limits::{SandConfig, StyleLimits};
 use crate::properties::PropertyId;
 use crate::selectors::{
     matches_selector, matches_selector_list, AncestorFilter, InvalidationScope, MatchContext,
-    Specificity,
+    PseudoElement, Specificity,
 };
 use crate::syntax::parse_declaration_list;
 
@@ -29,6 +30,7 @@ use crate::syntax::parse_declaration_list;
 pub struct DocumentStyles {
     pub pool: StylePool,
     pub node_styles: Vec<StyleId>,
+    pub pseudo_styles: FxHashMap<(u32, PseudoElement), StyleId>,
 }
 
 impl DocumentStyles {
@@ -37,6 +39,10 @@ impl DocumentStyles {
             .get(node_idx)
             .copied()
             .unwrap_or(StyleId::INITIAL)
+    }
+
+    pub fn pseudo_style_for(&self, node_idx: usize, pseudo: PseudoElement) -> Option<StyleId> {
+        self.pseudo_styles.get(&(node_idx as u32, pseudo)).copied()
     }
 
     /// Drop interning lookup tables once the document enters read-only layout/paint.
@@ -297,6 +303,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if is_root {
             self.env.root_font_size = styles.pool.get(style).font_size;
         }
+        self.resolve_pseudo_styles(node, filter, style, styles);
         if let Some(frame) = stack.last_mut() {
             frame.prev = shareable.then_some(PrevSibling {
                 node,
@@ -383,6 +390,28 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if rule.selector.pseudo_element.is_some() {
             return None;
         }
+        self.match_rule_selector(node, rule, filter)
+    }
+
+    fn match_rule_for_pseudo(
+        &self,
+        node: NodeId,
+        rule: &IndexedRule,
+        filter: AncestorFilter,
+        pseudo: PseudoElement,
+    ) -> Option<u16> {
+        if rule.selector.pseudo_element != Some(pseudo) {
+            return None;
+        }
+        self.match_rule_selector(node, rule, filter)
+    }
+
+    fn match_rule_selector(
+        &self,
+        node: NodeId,
+        rule: &IndexedRule,
+        filter: AncestorFilter,
+    ) -> Option<u16> {
         let scope_ctx = MatchContext::default();
         let mut scope_root = None;
         let mut hops = 0u16;
@@ -414,6 +443,95 @@ impl<'a, D: DomView> Resolver<'a, D> {
             ..MatchContext::default()
         };
         matches_selector(self.dom, node, &rule.selector, &ctx).then_some(hops)
+    }
+
+    fn pseudo_of(&self, idx: u32) -> Option<PseudoElement> {
+        let pseudo = self
+            .index
+            .rules
+            .get(idx as usize)?
+            .selector
+            .pseudo_element?;
+        matches!(
+            pseudo,
+            PseudoElement::Before | PseudoElement::After | PseudoElement::Marker
+        )
+        .then_some(pseudo)
+    }
+
+    fn resolve_pseudo_styles(
+        &mut self,
+        node: NodeId,
+        filter: AncestorFilter,
+        parent_style: StyleId,
+        styles: &mut DocumentStyles,
+    ) {
+        let any_pseudo = self
+            .candidates
+            .iter()
+            .any(|&idx| self.pseudo_of(idx).is_some());
+        if !any_pseudo {
+            return;
+        }
+        for pseudo in [
+            PseudoElement::Before,
+            PseudoElement::After,
+            PseudoElement::Marker,
+        ] {
+            let present = self
+                .candidates
+                .iter()
+                .any(|&idx| self.pseudo_of(idx) == Some(pseudo));
+            if present {
+                self.resolve_pseudo_style(node, pseudo, filter, parent_style, styles);
+            } else {
+                styles
+                    .pseudo_styles
+                    .remove(&(node.as_usize() as u32, pseudo));
+            }
+        }
+    }
+
+    fn resolve_pseudo_style(
+        &mut self,
+        node: NodeId,
+        pseudo: PseudoElement,
+        filter: AncestorFilter,
+        parent_style: StyleId,
+        styles: &mut DocumentStyles,
+    ) {
+        let mut winners: Winners<'_> = SmallVec::new();
+        for &idx in &self.candidates {
+            let Some(rule) = self.index.rules.get(idx as usize) else {
+                continue;
+            };
+            let Some(hops) = self.match_rule_for_pseudo(node, rule, filter, pseudo) else {
+                continue;
+            };
+            let start = rule.decl_start as usize;
+            let end = start.saturating_add(rule.decl_len as usize);
+            for decl in self.index.decls.get(start..end).unwrap_or(&[]) {
+                push_winner(&mut winners, rule_key(rule, decl, hops), decl);
+            }
+        }
+        if winners.is_empty() {
+            styles
+                .pseudo_styles
+                .remove(&(node.as_usize() as u32, pseudo));
+            return;
+        }
+        let (env, limits, properties) = (self.env, self.limits, &self.index.properties);
+        let pseudo_id = apply_declarations_with_registry(
+            parent_style,
+            &mut winners,
+            env,
+            limits,
+            properties,
+            &mut styles.pool,
+        );
+        styles
+            .pseudo_styles
+            .insert((node.as_usize() as u32, pseudo), pseudo_id);
     }
 }
 
@@ -808,6 +926,29 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(computed(&styles, panel).display, DisplayMode::Block);
         assert_eq!(styles.style_for(leaf.as_usize()), leaf_style);
+    }
+
+    #[test]
+    fn pseudo_element_before_style() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let btn = element(&mut dom, root, "div", &[("class", "btn")]);
+        let css = ".btn::before { content: \"hi\"; color: #ff0000; display: inline-block; }";
+        let styles = resolve(&dom, "", &[css]);
+        let before = styles
+            .pseudo_style_for(btn.as_usize(), PseudoElement::Before)
+            .unwrap();
+        let boxed = *styles.pool.get(before);
+        assert_eq!(boxed.display, DisplayMode::InlineBlock);
+        assert_eq!(color_of(&styles, btn), Rgba8::BLACK);
+        let color = styles.pool.paint(boxed.paint).color;
+        assert_eq!(color, Rgba8::rgba(255, 0, 0, 255));
+        let extra = styles.pool.cssom_extra(boxed.cssom_extra);
+        assert_eq!(extra.content.as_deref(), Some("\"hi\""));
+        assert_ne!(styles.style_for(btn.as_usize()), before);
+        assert!(styles
+            .pseudo_style_for(btn.as_usize(), PseudoElement::After)
+            .is_none());
     }
 
     #[test]

@@ -246,3 +246,34 @@ ul li { margin-bottom: 4px; }
 "#;
     check(css, body);
 }
+
+#[test]
+fn grid_tracks_lines_areas_and_auto_flow() {
+    let css = r#"
+.grid {
+  display: grid;
+  grid-template-columns: 100px 1fr repeat(2, 50px);
+  grid-template-rows: auto minmax(40px, 1fr);
+  grid-auto-flow: column dense;
+  grid-column: 1 / 3;
+  grid-row: 2 / span 2;
+  grid-template-areas: "hd hd" "nav main";
+}
+"#;
+    let body = r#"<div class="grid">grid</div>"#;
+    check(css, body);
+}
+
+#[test]
+fn shadows_transforms_filters_and_clip_path() {
+    let css = r#"
+.fx {
+  box-shadow: 2px 4px 6px 1px rgb(10, 20, 30), inset 0 1px 2px rgb(0, 0, 0);
+  text-shadow: 1px 2px 3px rgb(255, 0, 0);
+  transform: translate(10px, 20px) scale(2) rotate(45deg);
+  filter: blur(4px) opacity(0.5);
+}
+"#;
+    let body = r#"<div class="fx">effects</div>"#;
+    check(css, body);
+}

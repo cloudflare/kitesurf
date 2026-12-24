@@ -84,7 +84,7 @@ longhands! {
     BorderBottom "border-bottom" => [BorderBottomWidth, BorderBottomStyle, BorderBottomColor];
     BorderLeft "border-left" => [BorderLeftWidth, BorderLeftStyle, BorderLeftColor];
     BorderRadius "border-radius" => [BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius];
-    Background "background" => [BackgroundColor];
+    Background "background" => [BackgroundColor, BackgroundImage];
     Font "font" => [FontStyle, FontWeight, FontSize, LineHeight, FontFamily];
     Flex "flex" => [FlexGrow, FlexShrink, FlexBasis];
     FlexFlow "flex-flow" => [FlexDirection, FlexWrap];
@@ -117,6 +117,9 @@ longhands! {
     BorderBlockEnd "border-block-end" => [BorderBlockEndWidth, BorderBlockEndStyle, BorderBlockEndColor];
     BorderInlineStart "border-inline-start" => [BorderInlineStartWidth, BorderInlineStartStyle, BorderInlineStartColor];
     BorderInlineEnd "border-inline-end" => [BorderInlineEndWidth, BorderInlineEndStyle, BorderInlineEndColor];
+    GridColumn "grid-column" => [GridColumnStart, GridColumnEnd];
+    GridRow "grid-row" => [GridRowStart, GridRowEnd];
+    GridArea "grid-area" => [GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd];
 }
 
 /// Canonical lowercase name and longhands for a shorthand property name.
@@ -235,6 +238,9 @@ fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<Expanded
                 BorderInlineEndColor,
             ],
         ),
+        GridColumn => expand_grid_line(tokens, [GridColumnStart, GridColumnEnd]),
+        GridRow => expand_grid_line(tokens, [GridRowStart, GridRowEnd]),
+        GridArea => expand_grid_area(tokens),
     }
 }
 
@@ -466,9 +472,82 @@ fn expand_border_side(tokens: &[&str], props: [PropertyId; 3]) -> Option<Vec<Exp
     Some(out)
 }
 
+fn is_image_token(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    lower.starts_with("url(") || lower.starts_with("image") || lower.contains("gradient(")
+}
+
 fn expand_background(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
     let color = tokens.iter().find(|t| is_color_token(t)).copied();
-    Some(vec![decl(BackgroundColor, color.unwrap_or("initial"))])
+    let image = tokens.iter().find(|t| is_image_token(t)).copied();
+    Some(vec![
+        decl(BackgroundColor, color.unwrap_or("initial")),
+        decl(BackgroundImage, image.unwrap_or("none")),
+    ])
+}
+
+fn split_slash_parts(tokens: &[&str]) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    for group in tokens.split(|tok| *tok == "/") {
+        if group.is_empty() {
+            return None;
+        }
+        parts.push(group.join(" "));
+    }
+    Some(parts)
+}
+
+fn is_custom_ident(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    let reserved = matches!(lower.as_str(), "auto" | "span") || lower.parse::<i32>().is_ok();
+    let mut chars = lower.chars();
+    let head = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '-');
+    let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    let body = lower.chars().any(|c| c.is_ascii_alphanumeric() || c == '_');
+    !reserved && head && rest_ok && body
+}
+
+fn fill_or_auto(part: Option<&String>, fallback: &str) -> String {
+    if let Some(value) = part {
+        return value.clone();
+    }
+    let value = if is_custom_ident(fallback) {
+        fallback
+    } else {
+        "auto"
+    };
+    value.to_owned()
+}
+
+fn expand_grid_line(tokens: &[&str], props: [PropertyId; 2]) -> Option<Vec<ExpandedDecl>> {
+    let parts = split_slash_parts(tokens)?;
+    if parts.len() > 2 {
+        return None;
+    }
+    let [start, end] = props;
+    let first = parts.first()?;
+    let second = fill_or_auto(parts.get(1), first);
+    Some(vec![decl(start, first), decl(end, &second)])
+}
+
+fn expand_grid_area(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+    let parts = split_slash_parts(tokens)?;
+    if parts.len() > 4 {
+        return None;
+    }
+    let row_start = parts.first()?.clone();
+    let col_start = fill_or_auto(parts.get(1), &row_start);
+    let row_end = fill_or_auto(parts.get(2), &row_start);
+    let col_end = fill_or_auto(parts.get(3), &col_start);
+    let values = [row_start, col_start, row_end, col_end];
+    let props = [GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd];
+    let mut out = Vec::with_capacity(4);
+    for (prop, value) in props.into_iter().zip(values) {
+        out.push(decl(prop, &value));
+    }
+    Some(out)
 }
 
 fn is_font_style(tok: &str) -> bool {
@@ -768,7 +847,8 @@ mod tests {
 
     #[test]
     fn background_decoration_list_and_wide() {
-        assert_eq!(values(Background, "url(x.png) no-repeat #fff"), ["#fff"]);
+        let bg = values(Background, "url(x.png) no-repeat #fff");
+        assert_eq!(bg, ["#fff", "url(x.png)"]);
         let decoration = ["underline", "solid", "red", "2px"];
         assert_eq!(
             values(TextDecoration, "underline solid red 2px"),
@@ -781,6 +861,20 @@ mod tests {
         assert_eq!(values(Margin, "inherit"), ["inherit"; 4]);
         assert_eq!(expanded(Border, "unset").len(), 12);
         assert!(expanded(Margin, "").is_empty());
+    }
+
+    #[test]
+    fn grid_line_and_area_shorthands() {
+        assert_eq!(values(GridColumn, "1 / 3"), ["1", "3"]);
+        assert_eq!(values(GridColumn, "3"), ["3", "auto"]);
+        assert_eq!(values(GridColumn, "header"), ["header", "header"]);
+        assert_eq!(values(GridRow, "span 2 / -1"), ["span 2", "-1"]);
+        assert_eq!(props(GridColumn, "1 / 2"), [GridColumnStart, GridColumnEnd]);
+        assert!(expanded(GridColumn, "1 / 2 / 3").is_empty());
+        let ids = [GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd];
+        assert_eq!(props(GridArea, "a / b / c / d"), ids);
+        assert_eq!(values(GridArea, "a / b"), ["a", "b", "a", "b"]);
+        assert!(expanded(GridArea, "a / b / c / d / e").is_empty());
     }
 
     #[test]

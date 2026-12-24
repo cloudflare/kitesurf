@@ -459,6 +459,7 @@ pub struct CssomExtra {
     pub text_transform: Option<String>,
     pub object_fit: Option<String>,
     pub resize: Option<String>,
+    pub content: Option<String>,
 }
 
 /// Visual effects stored in the pool's effects table.

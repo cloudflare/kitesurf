@@ -38,6 +38,7 @@ properties! {
     AlignSelf "align-self" false Keyword;
     AspectRatio "aspect-ratio" false AspectRatio;
     BackgroundColor "background-color" false Color;
+    BackgroundImage "background-image" false Raw;
     BlockSize "block-size" false LengthPctAuto;
     BorderBlockEndColor "border-block-end-color" false Color;
     BorderBlockEndStyle "border-block-end-style" false Keyword;
@@ -70,15 +71,19 @@ properties! {
     BorderTopStyle "border-top-style" false Keyword;
     BorderTopWidth "border-top-width" false BorderWidth;
     Bottom "bottom" false LengthPctAuto;
+    BoxShadow "box-shadow" false Shadow;
     BoxSizing "box-sizing" false Keyword;
     CaptionSide "caption-side" true Keyword;
     Clear "clear" false Keyword;
+    ClipPath "clip-path" false Raw;
     Color "color" true Color;
     ColumnCount "column-count" false Integer;
     ColumnGap "column-gap" false LengthPct;
     ColumnWidth "column-width" false LengthPct;
+    Content "content" false Raw;
     Direction "direction" true Keyword;
     Display "display" false Keyword;
+    Filter "filter" false Raw;
     FlexBasis "flex-basis" false LengthPctAuto;
     FlexDirection "flex-direction" false Keyword;
     FlexGrow "flex-grow" false Number;
@@ -89,8 +94,14 @@ properties! {
     FontSize "font-size" true FontSize;
     FontStyle "font-style" true Keyword;
     FontWeight "font-weight" true FontWeight;
+    GridAutoColumns "grid-auto-columns" false Raw;
     GridAutoFlow "grid-auto-flow" false Keyword;
     GridAutoRows "grid-auto-rows" false Raw;
+    GridColumnEnd "grid-column-end" false Raw;
+    GridColumnStart "grid-column-start" false Raw;
+    GridRowEnd "grid-row-end" false Raw;
+    GridRowStart "grid-row-start" false Raw;
+    GridTemplateAreas "grid-template-areas" false Raw;
     GridTemplateColumns "grid-template-columns" false Raw;
     GridTemplateRows "grid-template-rows" false Raw;
     Height "height" false LengthPctAuto;
@@ -235,6 +246,9 @@ pub enum ShorthandId {
     BorderBlockEnd,
     BorderInlineStart,
     BorderInlineEnd,
+    GridColumn,
+    GridRow,
+    GridArea,
 }
 
 /// CSS-wide keywords accepted by every property.
@@ -318,6 +332,9 @@ static SHORTHANDS: &[(&str, ShorthandId)] = &[
     ("border-block-end", ShorthandId::BorderBlockEnd),
     ("border-inline-start", ShorthandId::BorderInlineStart),
     ("border-inline-end", ShorthandId::BorderInlineEnd),
+    ("grid-column", ShorthandId::GridColumn),
+    ("grid-row", ShorthandId::GridRow),
+    ("grid-area", ShorthandId::GridArea),
 ];
 
 /// Look up a longhand or custom property name.
@@ -399,6 +416,29 @@ mod tests {
         assert_eq!(parse_css_wide("10px"), None);
         assert_eq!(lookup_shorthand("GRID-GAP"), Some(ShorthandId::GridGap));
         assert_eq!(lookup_shorthand("margin-top"), None);
+    }
+
+    #[test]
+    fn grid_effects_and_content_properties() {
+        for (name, id) in [
+            ("background-image", BackgroundImage),
+            ("box-shadow", BoxShadow),
+            ("clip-path", ClipPath),
+            ("content", Content),
+            ("filter", Filter),
+            ("grid-auto-columns", GridAutoColumns),
+            ("grid-column-end", GridColumnEnd),
+            ("grid-column-start", GridColumnStart),
+            ("grid-row-end", GridRowEnd),
+            ("grid-row-start", GridRowStart),
+            ("grid-template-areas", GridTemplateAreas),
+        ] {
+            assert_eq!(lookup_property(name), Some(id));
+        }
+        let column = Some(ShorthandId::GridColumn);
+        assert_eq!(lookup_shorthand("grid-column"), column);
+        assert_eq!(lookup_shorthand("grid-row"), Some(ShorthandId::GridRow));
+        assert_eq!(lookup_shorthand("grid-area"), Some(ShorthandId::GridArea));
     }
 
     #[test]
