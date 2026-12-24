@@ -446,13 +446,12 @@ pub(crate) fn compile_function_program(
     vm: &mut crate::vm::Vm,
     program: &crate::parser::ast::Program,
     fn_id: crate::parser::ast::FnId,
-    source: &str,
+    source: &Arc<str>,
 ) -> Result<ChunkId, JsError> {
     let first = vm.chunks.mark();
     let mut store = std::mem::take(&mut vm.lazy_store);
     store.proposals = vm.proposals;
-    let text: Arc<str> = Arc::from(source);
-    let script = store.add_script(Arc::clone(&text));
+    let script = store.add_script(Arc::clone(source));
     let result = crate::compiler::compile_function_in_vm(
         program,
         fn_id,
@@ -463,7 +462,7 @@ pub(crate) fn compile_function_program(
         script,
     );
     if result.is_ok() {
-        vm.chunks.add_source(first, &text);
+        vm.chunks.add_source(first, source);
     }
     if result.is_err() {
         // Stubs that stay behind would later free entries that belong to other functions.

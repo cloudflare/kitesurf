@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use crate::names;
 use crate::value::StringId;
@@ -64,6 +65,23 @@ impl<'a> Text<'a> {
     }
 }
 
+/// Source text prepared for `eval`: either an `Arc<str>` shared with a flat long ASCII JS
+/// string, or an owned copy for ropes, short strings, partial slices, and non-ASCII inputs.
+pub(crate) enum EvalSource {
+    Shared(Arc<str>),
+    Owned(String),
+}
+
+impl EvalSource {
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Shared(text) => text,
+            Self::Owned(text) => text,
+        }
+    }
+}
+
 /// Holds a string's UTF-8 text across a parse that allocates new strings in the arena.
 /// Long ASCII strings lend their owned buffer in place instead of copying the input.
 pub(crate) enum TakenText {
@@ -75,6 +93,11 @@ pub(crate) enum TakenText {
     Taken {
         owner: StringId,
         text: Box<str>,
+        start: usize,
+        end: usize,
+    },
+    Shared {
+        text: Arc<str>,
         start: usize,
         end: usize,
     },
@@ -93,12 +116,115 @@ impl TakenText {
             Self::Taken {
                 text, start, end, ..
             } => text.get(*start..*end).unwrap_or_default(),
+            Self::Shared { text, start, end } => text.get(*start..*end).unwrap_or(""),
             Self::Owned(text) => text,
         }
     }
 }
 
+fn alloc_shared_slot(shared: &mut Vec<Option<Arc<str>>>, text: Arc<str>) -> u32 {
+    if let Some(slot) = shared.iter().position(Option::is_none) {
+        shared[slot] = Some(text);
+        return slot as u32;
+    }
+    let slot = shared.len() as u32;
+    shared.push(Some(text));
+    slot
+}
+
+/// Releases a promoted shared slot and reports it if compiled code still holds a reference.
+/// Trailing empty slots are popped so `shared.is_empty()` restores the inlined fast sweep.
+#[cold]
+#[inline(never)]
+pub(super) fn free_shared(
+    shared: &mut Vec<Option<Arc<str>>>,
+    slot: u32,
+    outlived: &mut dyn FnMut(Arc<str>),
+) {
+    if let Some(entry) = shared.get_mut(slot as usize)
+        && let Some(text) = entry.take()
+        && Arc::strong_count(&text) > 1
+    {
+        outlived(text);
+    }
+    while shared.last().is_some_and(Option::is_none) {
+        shared.pop();
+    }
+}
+
 impl StringArena {
+    #[inline]
+    pub(crate) fn shared_text(&self, slot: u32) -> Option<&str> {
+        self.shared.get(slot as usize)?.as_deref()
+    }
+
+    fn shared_unit(&self, slot: u32, index: u32) -> Option<u16> {
+        self.shared_text(slot)?
+            .as_bytes()
+            .get(index as usize)
+            .copied()
+            .map(u16::from)
+    }
+
+    pub(super) fn shared_slice(&self, slot: u32, begin: usize, end: usize) -> Option<StringKind> {
+        self.shared_text(slot)?
+            .get(begin..end)
+            .map(|s| StringKind::Ascii(s.into()))
+    }
+
+    pub(super) fn append_shared(&self, out: &mut Vec<u16>, slot: u32, start: u32, len: u32) {
+        let Some(text) = self.shared_text(slot) else {
+            return;
+        };
+        let bytes = text.as_bytes();
+        out.extend(
+            super::clip(bytes, start, len)
+                .iter()
+                .map(|&byte| u16::from(byte)),
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_shared(&self, id: StringId) -> bool {
+        matches!(
+            self.get(id).map(|data| &data.kind),
+            Some(StringKind::Slice {
+                parent: StringId::EMPTY,
+                ..
+            })
+        )
+    }
+
+    pub(super) fn single_ascii_id(&self, kind: &StringKind, index: usize) -> Option<StringId> {
+        let byte = match kind {
+            StringKind::Ascii(text) => *text.as_bytes().get(index)?,
+            StringKind::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
+                *self.shared_text(*start)?.as_bytes().get(index)?
+            }
+            StringKind::Latin1(bytes) => *bytes.get(index)?,
+            _ => return None,
+        };
+        (byte < 128).then_some(StringId(u32::from(byte) + 1))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sweep_shared(&mut self, full: bool, outlived: &mut dyn FnMut(Arc<str>)) -> usize {
+        let Self {
+            dynamic, shared, ..
+        } = self;
+        dynamic.sweep(full, |data| {
+            if let StringKind::Slice {
+                parent: StringId::EMPTY,
+                start,
+                ..
+            } = data.kind
+            {
+                free_shared(shared, start, outlived);
+            }
+        })
+    }
+
     /// The characters of a string whose text is in one piece, or `None` for a rope.
     #[inline]
     pub(crate) fn text(&self, id: StringId) -> Option<Text<'_>> {
@@ -107,6 +233,9 @@ impl StringArena {
         }
         match &self.get(id)?.kind {
             StringKind::Ascii(text) => Some(Text::Latin1(text.as_bytes())),
+            StringKind::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
+                Some(Text::Latin1(self.shared_text(*start)?.as_bytes()))
+            }
             StringKind::Latin1(bytes) => Some(Text::Latin1(bytes)),
             StringKind::Utf16(units) => Some(Text::Utf16(units)),
             StringKind::Slice { parent, start, len } => {
@@ -144,6 +273,80 @@ impl StringArena {
             Some(Text::Utf16(units)) => units.get(index as usize).copied(),
             None => self.code_unit_for_index(id, index),
         }
+    }
+
+    pub(crate) fn code_unit_at(&self, id: StringId, index: u32) -> Option<u16> {
+        self.find_unit(id, index, u32::MAX).unwrap_or(None)
+    }
+
+    /// Reads one unit of a string that a script indexes. Text built by appending is a chain with
+    /// a link for each piece, and a loop over it would otherwise follow that chain every time.
+    pub(crate) fn code_unit_for_index(&mut self, id: StringId, index: u32) -> Option<u16> {
+        const DEEP: u32 = 24;
+        self.find_unit(id, index, DEEP).unwrap_or_else(|| {
+            self.flatten(id);
+            self.code_unit_at(id, index)
+        })
+    }
+
+    /// Returns `None` when the unit is more than `steps` links away. It follows only the selected
+    /// branch, so that a deep rope does not consume the native call stack.
+    fn find_unit(&self, mut id: StringId, mut index: u32, steps: u32) -> Option<Option<u16>> {
+        if index >= self.len(id) {
+            return Some(None);
+        }
+        for _ in 0..steps {
+            if !id.is_gc_managed() {
+                let bytes = Self::static_latin1(id).unwrap_or(&[]);
+                return Some(bytes.get(index as usize).copied().map(u16::from));
+            }
+            let Some(data) = self.get(id) else {
+                return Some(None);
+            };
+            match &data.kind {
+                StringKind::Ascii(text) => {
+                    let unit = text.as_bytes().get(index as usize);
+                    return Some(unit.copied().map(u16::from));
+                }
+                StringKind::Latin1(bytes) => {
+                    return Some(bytes.get(index as usize).copied().map(u16::from));
+                }
+                StringKind::Utf16(units) => return Some(units.get(index as usize).copied()),
+                StringKind::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
+                    return Some(self.shared_unit(*start, index));
+                }
+                StringKind::Slice { parent, start, .. } => {
+                    index += *start;
+                    id = *parent;
+                }
+                StringKind::Rope { left, right, .. } => {
+                    let split = self.len(*left);
+                    if index < split {
+                        id = *left;
+                    } else {
+                        index -= split;
+                        id = *right;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn next_code_point(&mut self, id: StringId, index: u32) -> Option<(StringId, u32)> {
+        let first = self.code_unit_for_index(id, index)?;
+        if (0xD800..=0xDBFF).contains(&first)
+            && let Some(second) = self.code_unit_at(id, index + 1)
+            && (0xDC00..=0xDFFF).contains(&second)
+        {
+            return Some((self.intern_utf16(&[first, second]), index + 2));
+        }
+        let piece = if let Ok(byte) = u8::try_from(first) {
+            self.intern_latin1(&[byte])
+        } else {
+            self.intern_utf16(&[first])
+        };
+        Some((piece, index + 1))
     }
 
     /// The string of the ASCII character at `index`, which exists already. Everything that is
@@ -193,30 +396,45 @@ impl StringArena {
 
     fn take_ascii_slice(&mut self, owner: StringId, start: usize, len: usize) -> Option<TakenText> {
         let raw = Self::raw(owner)?;
-        self.dynamic.revise(raw, |data| {
-            let StringKind::Ascii(ascii) = &mut data.kind else {
-                return None;
-            };
-            if let Some(text) = ascii.take_long() {
-                let begin = start.min(text.len());
-                let end = begin.saturating_add(len).min(text.len());
-                return Some(TakenText::Taken {
-                    owner,
-                    text,
-                    start: begin,
-                    end,
-                });
+        if let Some(StringKind::Slice {
+            parent: StringId::EMPTY,
+            start: slot,
+            ..
+        }) = self.get(owner).map(|data| &data.kind)
+        {
+            let text = self.shared.get(*slot as usize)?.as_ref()?;
+            let begin = start.min(text.len());
+            let end = begin.saturating_add(len).min(text.len());
+            return Some(TakenText::Shared {
+                text: Arc::clone(text),
+                start: begin,
+                end,
+            });
+        }
+        self.dynamic.revise(raw, |data| match &mut data.kind {
+            StringKind::Ascii(ascii) => {
+                if let Some(text) = ascii.take_long() {
+                    let begin = start.min(text.len());
+                    let end = begin.saturating_add(len).min(text.len());
+                    return Some(TakenText::Taken {
+                        owner,
+                        text,
+                        start: begin,
+                        end,
+                    });
+                }
+                let raw_bytes = ascii.as_bytes();
+                let begin = start.min(raw_bytes.len());
+                let end = begin.saturating_add(len).min(raw_bytes.len());
+                let slice = &raw_bytes[begin..end];
+                let mut bytes = [0u8; SHORT];
+                bytes[..slice.len()].copy_from_slice(slice);
+                Some(TakenText::Short {
+                    len: slice.len() as u8,
+                    bytes,
+                })
             }
-            let raw_bytes = ascii.as_bytes();
-            let begin = start.min(raw_bytes.len());
-            let end = begin.saturating_add(len).min(raw_bytes.len());
-            let slice = &raw_bytes[begin..end];
-            let mut bytes = [0u8; SHORT];
-            bytes[..slice.len()].copy_from_slice(slice);
-            Some(TakenText::Short {
-                len: slice.len() as u8,
-                bytes,
-            })
+            _ => None,
         })?
     }
 
@@ -228,6 +446,11 @@ impl StringArena {
         }
         if let Some(len) = self.get(id).and_then(|data| match &data.kind {
             StringKind::Ascii(text) => Some(text.len()),
+            StringKind::Slice {
+                parent: StringId::EMPTY,
+                len,
+                ..
+            } => Some(*len as usize),
             _ => None,
         }) && let Some(taken) = self.take_ascii_slice(id, 0, len)
         {
@@ -270,18 +493,99 @@ impl StringArena {
     /// stays out: its bytes can happen to be valid UTF-8 for different characters.
     pub(crate) fn ascii_text(&self, id: StringId) -> Option<&str> {
         let (root, part) = match self.get(id).map(|data| &data.kind) {
-            Some(&StringKind::Slice { parent, start, len }) => {
+            Some(&StringKind::Slice { parent, start, len }) if parent != StringId::EMPTY => {
                 (parent, start as usize..start as usize + len as usize)
             }
             _ => (id, 0..self.len(id) as usize),
         };
-        if let Some(StringKind::Ascii(text)) = self.get(root).map(|data| &data.kind) {
-            return text.get(part);
+        match self.get(root).map(|data| &data.kind) {
+            Some(StringKind::Ascii(text)) => return text.get(part),
+            Some(StringKind::Slice { parent, start, .. }) if *parent == StringId::EMPTY => {
+                return self.shared_text(*start)?.get(part);
+            }
+            _ => {}
         }
         match self.text(id)? {
             Text::Latin1(bytes) if bytes.is_ascii() => std::str::from_utf8(bytes).ok(),
             _ => None,
         }
+    }
+
+    fn share_eval_target(&self, id: StringId) -> Option<StringId> {
+        match self.get(id).map(|data| &data.kind) {
+            Some(StringKind::Ascii(_)) => Some(id),
+            Some(StringKind::Slice {
+                parent: StringId::EMPTY,
+                ..
+            }) => Some(id),
+            Some(&StringKind::Slice { parent, start, len })
+                if start == 0 && len == self.len(parent) =>
+            {
+                matches!(
+                    self.get(parent).map(|data| &data.kind),
+                    Some(StringKind::Ascii(_))
+                        | Some(StringKind::Slice {
+                            parent: StringId::EMPTY,
+                            ..
+                        })
+                )
+                .then_some(parent)
+            }
+            _ => None,
+        }
+    }
+
+    /// Reports whether `id` is an already-flat long ASCII string (or full slice of one) that
+    /// `share_eval_source` will promote in place rather than copying into `EvalSource::Owned`.
+    pub(crate) fn can_share_eval_source(&self, id: StringId) -> bool {
+        let Some(owner) = self.share_eval_target(id) else {
+            return false;
+        };
+        match self.get(owner).map(|data| &data.kind) {
+            Some(StringKind::Ascii(text)) => text.len() > SHORT,
+            Some(StringKind::Slice { parent, .. }) => *parent == StringId::EMPTY,
+            _ => false,
+        }
+    }
+
+    /// Returns `(source, decode_surrogates)` for `eval`. Long flat ASCII strings promote in place
+    /// into `self.shared`; ropes and other strings copy into `Owned` without mutating the arena.
+    pub(crate) fn share_eval_source(&mut self, id: StringId) -> (EvalSource, bool) {
+        if let Some(owner) = self.share_eval_target(id)
+            && let Some(raw) = Self::raw(owner)
+        {
+            let Self {
+                dynamic, shared, ..
+            } = self;
+            if let Some(Some(text)) = dynamic.revise(raw, |data| match &mut data.kind {
+                StringKind::Slice {
+                    parent: StringId::EMPTY,
+                    start,
+                    ..
+                } => shared
+                    .get(*start as usize)
+                    .and_then(Option::as_ref)
+                    .map(Arc::clone),
+                StringKind::Ascii(ascii) => {
+                    let owned = ascii.take_long()?;
+                    let len = owned.len() as u32;
+                    let arc: Arc<str> = Arc::from(&*owned);
+                    drop(owned);
+                    let slot = alloc_shared_slot(shared, Arc::clone(&arc));
+                    data.kind = StringKind::Slice {
+                        parent: StringId::EMPTY,
+                        start: slot,
+                        len,
+                    };
+                    Some(arc)
+                }
+                _ => None,
+            }) {
+                return (EvalSource::Shared(text), false);
+            }
+        }
+        let (text, decode_surrogates) = crate::parser::string_source(self, id);
+        (EvalSource::Owned(text), decode_surrogates)
     }
 
     /// Runs `read` on the string as UTF-8, to find the name that it stands for. A script often
@@ -346,6 +650,9 @@ impl StringArena {
         fn text_of<'a>(arena: &'a StringArena, data: &'a super::JsStringData) -> Option<Text<'a>> {
             match &data.kind {
                 StringKind::Ascii(text) => Some(Text::Latin1(text.as_bytes())),
+                StringKind::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
+                    Some(Text::Latin1(arena.shared_text(*start)?.as_bytes()))
+                }
                 StringKind::Latin1(bytes) => Some(Text::Latin1(bytes)),
                 StringKind::Utf16(units) => Some(Text::Utf16(units)),
                 StringKind::Slice { parent, start, len } => {

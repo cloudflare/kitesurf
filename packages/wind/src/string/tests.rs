@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::error::ErrorKind;
+use std::sync::Arc;
 
 #[test]
 fn static_strings_cover_empty_and_single_ascii_bytes() {
@@ -285,6 +286,87 @@ fn latin1_text_that_looks_like_utf8_keeps_its_units() {
         crate::eval_fresh(source).unwrap(),
         "2,false,true,xx,true,true,true,2,4,false"
     );
+}
+
+#[test]
+fn shared_eval_source_promotes_once_and_preserves_reads() {
+    let mut arena = StringArena::new();
+    let body = "function f() { return 1234567890; }";
+    let id = arena.intern_str(body);
+    assert!(matches!(
+        arena.get(id).map(|data| &data.kind),
+        Some(StringKind::Ascii(_))
+    ));
+    let bytes_before = arena.live_bytes();
+    assert_eq!(bytes_before, body.len());
+    let (first, decode) = arena.share_eval_source(id);
+    assert!(!decode);
+    assert!(matches!(first, EvalSource::Shared(_)));
+    assert_eq!(first.as_str(), body);
+    assert!(arena.is_shared(id));
+    assert_eq!(arena.live_bytes(), bytes_before);
+    let EvalSource::Shared(first_arc) = &first else {
+        unreachable!("promoted");
+    };
+    assert_eq!(Arc::strong_count(first_arc), 2);
+    let (second, decode) = arena.share_eval_source(id);
+    assert!(!decode);
+    assert!(matches!(second, EvalSource::Shared(_)));
+    assert_eq!(second.as_str(), body);
+    let EvalSource::Shared(second_arc) = &second else {
+        unreachable!("promoted");
+    };
+    assert!(Arc::ptr_eq(first_arc, second_arc));
+    assert_eq!(Arc::strong_count(first_arc), 3);
+    let short_id = arena.intern_str("1 + 2");
+    let (short, decode) = arena.share_eval_source(short_id);
+    assert!(!decode);
+    assert!(matches!(short, EvalSource::Owned(_)));
+    assert_eq!(short.as_str(), "1 + 2");
+    assert!(matches!(
+        arena.get(short_id).map(|data| &data.kind),
+        Some(StringKind::Ascii(_))
+    ));
+    assert!(!arena.is_shared(short_id));
+    let sub = arena.slice_view(id, 0, 20);
+    let (sub_text, decode) = arena.share_eval_source(sub);
+    assert!(!decode);
+    assert!(matches!(sub_text, EvalSource::Owned(_)));
+    assert_eq!(sub_text.as_str(), &body[..20]);
+    assert_eq!(arena.len(id), 35);
+    assert_eq!(arena.ascii_text(id), Some(body));
+    assert_eq!(arena.code_unit_at(id, 0), Some(u16::from(b'f')));
+    assert_eq!(arena.to_rust_string_lossy(id), body);
+    assert_eq!(arena.as_latin1(id), Some(body.as_bytes()));
+    let taken = arena.take_parse_text(id);
+    assert_eq!(taken.as_str(), body);
+    arena.restore_parse_text(taken);
+    assert_eq!(arena.to_rust_string_lossy(id), body);
+    let script = r#"
+        var code = "var shared = 'function f() { return 1234567890; }'";
+        eval(code);
+        var equal = ["var shared = ", "'", "function f() { return 1234567890; }", "'"].join("");
+        var map1 = new Map([[code, 42]]);
+        var map2 = new Map([[equal, 43]]);
+        var obj1 = {};
+        obj1[code] = 7;
+        var obj2 = {};
+        obj2[equal] = 8;
+        var joined = code + "x";
+        [
+            code === equal,
+            equal === code,
+            map1.get(equal) === 42,
+            map2.get(code) === 43,
+            obj1[equal] === 7,
+            obj2[code] === 8,
+            joined.length === code.length + 1,
+            code.slice(-2) === "}'",
+            joined.slice(-2) === "'x",
+            joined.charCodeAt(joined.length - 2) === 39,
+        ].every(Boolean)
+    "#;
+    assert_eq!(crate::eval_fresh(script).unwrap(), "true");
 }
 
 #[test]

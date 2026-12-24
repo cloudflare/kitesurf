@@ -6,7 +6,7 @@
 //! number of a chunk must be known to `gc::code`, or it would run other code later.
 
 use core::mem::{replace, size_of, size_of_val};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use super::{
     Chunk, ChunkBody, ChunkFlags, ChunkStorage, Entry, ExceptionHandler, InlineCache, SwappedChunk,
@@ -55,6 +55,9 @@ pub struct ChunkArena {
     evictions: u32,
     #[cfg(test)]
     compiled: u64,
+    /// Texts counted in `text_bytes`, kept weak so sweep subtracts each once. A living JS string
+    /// counts the text it shares itself, so that one gets in here only when code outlives it.
+    counted_texts: Vec<(Weak<str>, usize)>,
 }
 
 impl ChunkArena {
@@ -182,6 +185,13 @@ impl ChunkArena {
         if freed > 0 {
             self.note_eviction();
         }
+        self.counted_texts.retain(|(weak, len)| {
+            if weak.strong_count() > 0 {
+                return true;
+            }
+            self.text_bytes = self.text_bytes.saturating_sub(*len);
+            false
+        });
         self.trim();
         lazy.trim();
         freed
@@ -194,6 +204,7 @@ impl ChunkArena {
         trim_list(&mut self.free);
         trim_list(&mut self.held);
         trim_list(&mut self.unwanted);
+        trim_list(&mut self.counted_texts);
     }
 
     /// The memory of the table and its lists, in use or not.
@@ -204,6 +215,7 @@ impl ChunkArena {
         self.chunks.capacity() * size_of::<Chunk>()
             + ids * size_of::<ChunkId>()
             + self.unwanted.capacity() * size_of::<(u64, u32)>()
+            + self.counted_texts.capacity() * size_of::<(Weak<str>, usize)>()
     }
 
     /// Drops everything but what a stack trace needs, and returns whether there was more.
@@ -213,9 +225,9 @@ impl ChunkArena {
             return false;
         };
         let name = chunk.name();
-        let text = chunk.text.take_if(|_| !is_named);
+        let _text = chunk.text.take_if(|_| !is_named);
         chunk.prologue = None;
-        let had_code = match replace(&mut chunk.storage, ChunkStorage::Freed(name)) {
+        match replace(&mut chunk.storage, ChunkStorage::Freed(name)) {
             ChunkStorage::Freed(_) => false,
             ChunkStorage::Swapped(meta) => {
                 self.unwanted.push((meta.key, meta.byte_len));
@@ -227,15 +239,7 @@ impl ChunkArena {
                 }
                 true
             }
-        };
-        // All functions of a script share its text, and it is counted once. The entries of the
-        // lazy store have it too, which is why they go first.
-        if let Some((text, _)) = text
-            && Arc::strong_count(&text) == 1
-        {
-            self.text_bytes = self.text_bytes.saturating_sub(text.len());
         }
-        had_code
     }
 
     pub(crate) fn drop_unwanted(&mut self, store: &dyn CodeStore) {
@@ -262,7 +266,16 @@ impl ChunkArena {
         self.set_source_text(mark, source);
         if Arc::strong_count(source) > holders {
             self.text_bytes += source.len();
+            self.counted_texts
+                .push((Arc::downgrade(source), source.len()));
         }
+    }
+
+    /// Counts texts whose strings are gone while code still refers to them.
+    /// `ExternalBinary::keep_text` has found them.
+    pub(crate) fn adopt_texts(&mut self, texts: Vec<(Weak<str>, usize)>) {
+        self.text_bytes += texts.iter().map(|(_, len)| len).sum::<usize>();
+        self.counted_texts.extend(texts);
     }
 
     /// Marks every chunk compiled so far as engine code. Builtins written in JS
@@ -274,6 +287,7 @@ impl ChunkArena {
         self.free.clear();
         self.body_bytes = 0;
         self.text_bytes = 0;
+        self.counted_texts.clear();
     }
 
     /// Marks the chunks added after `mark` as engine code that a page needed only now.
