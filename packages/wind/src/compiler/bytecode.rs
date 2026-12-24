@@ -9,6 +9,8 @@ mod arena;
 pub use arena::{ChunkArena, ChunkMark};
 pub(crate) use arena::trim_list;
 mod constants;
+pub use constants::ConstArray;
+pub(crate) use constants::{CONST_ARRAY_MIN_LEN, pack_const_array};
 mod source_text;
 mod spans;
 pub use spans::SpanTable;
@@ -322,6 +324,7 @@ impl ExtOp {
             85 => Self::IterStepPair,
             86 => Self::GetArgumentsLength,
             87 => Self::GetArgument,
+            88 => Self::NewConstArray,
             _ => return None,
         })
     }
@@ -507,6 +510,7 @@ pub enum ExtOp {
     IterStepPair = 85,
     GetArgumentsLength = 86,
     GetArgument = 87,
+    NewConstArray = 88,
 }
 
 /// High byte of `ExtOp::RestParams` when the function only reads `rest.length`.
@@ -674,6 +678,7 @@ pub struct ChunkBody {
     pub upvalues: Vec<UpvalueDesc>,
     pub handlers: Vec<ExceptionHandler>,
     pub child_chunks: Vec<ChunkId>,
+    pub const_arrays: Vec<ConstArray>,
     pub spans: SpanTable,
     pub source_span: Span,
     /// Where the text of the function is in its script. Empty for code that the engine adds.
@@ -717,6 +722,12 @@ impl ChunkBody {
             + list(&self.upvalues)
             + list(&self.handlers)
             + list(&self.child_chunks)
+            + list(&self.const_arrays)
+            + self
+                .const_arrays
+                .iter()
+                .map(ConstArray::heap_bytes)
+                .sum::<usize>()
             + self.spans.bytes()
     }
 
@@ -757,6 +768,7 @@ impl Default for ChunkBody {
             upvalues: Vec::new(),
             handlers: Vec::new(),
             child_chunks: Vec::new(),
+            const_arrays: Vec::new(),
             spans: SpanTable::default(),
             source_span: Span::default(),
             text_span: Span::default(),
