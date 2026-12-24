@@ -70,6 +70,17 @@ export class WaveWindShell {
     return this._readResult(len);
   }
 
+  cdp(method, params = {}) {
+    const m = enc.encode(method);
+    const p = enc.encode(typeof params === "string" ? params : JSON.stringify(params));
+    const mp = this._writeBytes(m);
+    const pp = this._writeBytes(p);
+    const len = this.exports.ww_cdp(mp, m.length, pp, p.length);
+    this.exports.ww_dealloc(mp, m.length);
+    this.exports.ww_dealloc(pp, p.length);
+    return JSON.parse(dec.decode(this._readResult(len)));
+  }
+
   wasmMemoryBytes() {
     return this.memory.buffer.byteLength;
   }

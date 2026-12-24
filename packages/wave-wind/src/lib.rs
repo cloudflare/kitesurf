@@ -8,6 +8,7 @@
 //! Zero JS `dom-shim`. Zero `wasm-bindgen` per-DOM-call glue.
 //! Untouched Wave DOM nodes cost 0 bytes in Wind; touched nodes cost 32 B (`SlabClass::Class0`).
 
+pub mod cdp;
 pub mod cssom;
 pub mod dom_bindings;
 pub mod events;
@@ -684,6 +685,29 @@ pub extern "C" fn ww_render_ksc0() -> usize {
             return 0;
         };
         let bytes = engine.render_ksc0();
+        let len = bytes.len();
+        WASM_LAST_RESULT.with(|r| *r.borrow_mut() = bytes);
+        len
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ww_cdp(
+    method_ptr: *const u8,
+    method_len: usize,
+    params_ptr: *const u8,
+    params_len: usize,
+) -> usize {
+    let method =
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(method_ptr, method_len)) };
+    let params =
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(params_ptr, params_len)) };
+    WASM_ENGINE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(engine) = borrow.as_mut() else {
+            return 0;
+        };
+        let bytes = cdp::dispatch_cdp(engine, method, params).into_bytes();
         let len = bytes.len();
         WASM_LAST_RESULT.with(|r| *r.borrow_mut() = bytes);
         len
