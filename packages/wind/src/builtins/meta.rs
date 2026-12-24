@@ -292,8 +292,11 @@ pub(crate) fn install_method_one(
         let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) else {
             return Err(err(ErrorKind::InternalError, "invalid dictionary object"));
         };
-        dict.insert(key, METHOD_FLAGS, native, Value::UNDEFINED);
+        let replaced = dict.insert(key, METHOD_FLAGS, native, Value::UNDEFINED);
         drop(dict);
+        if replaced.is_some_and(|old| old.flags.is_accessor()) {
+            vm.heap.shapes.bump_own_accessor_epoch();
+        }
         if vm.heap.header(target_id).flags & crate::heap::FLAG_IS_PROTO != 0 {
             vm.heap.shapes.bump_proto_for_object(target_id);
         }
@@ -333,9 +336,14 @@ pub(crate) fn install_getter_atom(
     };
     set_function_meta(vm, native, display, 0);
     let header = vm.heap.header(obj);
-    if let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) {
+    let replaced = if let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) {
         let flags = PropertyFlags::CONFIGURABLE.union(PropertyFlags::ACCESSOR);
-        dict.insert(atom, flags, native, Value::UNDEFINED);
+        dict.insert(atom, flags, native, Value::UNDEFINED)
+    } else {
+        None
+    };
+    if replaced.is_some_and(|old| old.flags.is_accessor()) {
+        vm.heap.shapes.bump_own_accessor_epoch();
     }
     native
 }

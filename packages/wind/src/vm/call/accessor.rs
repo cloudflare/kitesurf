@@ -12,10 +12,10 @@ use crate::value::{ChunkId, Value};
 use super::super::{OpResult, Vm, exception, property};
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{MAX_CALL_DEPTH, NO_RESULT};
-use super::super::ic::{
-    Entered, GETTER_SLOTS, accessor_target_at, cached_getter, cached_setter, note_getter_miss,
-    pic_accessor_slot, record_accessor, store_accessor_slot,
-};
+mod prop_enter;
+
+use super::super::ic::{Entered, cached_getter, cached_setter, record_accessor, store_accessor_slot};
+pub(crate) use prop_enter::{enter_prop_get_fast, enter_prop_set_fast};
 use super::start::{Place, Target, find_plain, push};
 
 struct Call {
@@ -39,9 +39,6 @@ pub(crate) fn enter_getter(
     chunk: ChunkId,
     ic_index: usize,
 ) -> Entered {
-    if enter_poly_accessor(vm, chunk, cache, object, None, u16::from(dest)) {
-        return Entered::Entered;
-    }
     let Some(function) = cached_getter(vm, cache, object) else {
         return Entered::Absent;
     };
@@ -92,9 +89,6 @@ pub(crate) fn enter_setter(
     chunk: ChunkId,
     ic_index: usize,
 ) -> Entered {
-    if enter_poly_accessor(vm, chunk, cache, object, Some(value), NO_RESULT) {
-        return Entered::Entered;
-    }
     let Some(function) = cached_setter(vm, cache, object) else {
         return Entered::Absent;
     };
@@ -163,73 +157,6 @@ pub(crate) fn enter_field_init_resume(
     Some(Resume::at_code(vm, &frame, target.code))
 }
 
-/// Checks frame depth and pushes a pre-resolved getter or setter frame in one place so
-/// both monomorphic and polymorphic accessor paths share the same limit and register layout.
-#[inline(always)]
-fn push_cached_accessor(
-    vm: &mut Vm,
-    target: &Target,
-    object: Value,
-    argument: Option<Value>,
-    dest: u16,
-    base: usize,
-) -> bool {
-    let limit = vm.heap.call_limit();
-    let depth = vm.frames.len();
-    if !vm
-        .frames
-        .last()
-        .is_some_and(|caller| depth < caller.call_depth(limit))
-    {
-        return false;
-    }
-    let place = Place {
-        ret_dst: dest,
-        ..Place::new(base, usize::from(argument.is_some()))
-    };
-    push(vm, target, place);
-    vm.regs[base] = object;
-    if let Some(arg) = argument {
-        vm.regs[base + 1] = arg;
-    }
-    true
-}
-
-/// Runs a cached polymorphic getter or setter from the shared accessor table, returning false
-/// so the caller falls back to the general lookup when the entry or frame check misses.
-#[inline(always)]
-fn enter_poly_accessor(
-    vm: &mut Vm,
-    chunk: ChunkId,
-    cache: InlineCache,
-    object: Value,
-    argument: Option<Value>,
-    dest: u16,
-) -> bool {
-    if cache.aux != IcKind::Polymorphic as u32 {
-        return false;
-    }
-    let Some(id) = object.as_object() else {
-        return false;
-    };
-    let is_setter = argument.is_some();
-    if is_setter && vm.global_object == Some(id) {
-        return false;
-    }
-    let Some(slot) = pic_accessor_slot(vm, chunk, cache.slot_or_pic, vm.heap.shape_of(id)) else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    let Some(target) = accessor_target_at(vm, header, id, cache.atom, slot, is_setter) else {
-        if slot < GETTER_SLOTS {
-            note_getter_miss(vm);
-        }
-        return false;
-    };
-    let base = vm.register_top();
-    push_cached_accessor(vm, &target, object, argument, dest, base)
-}
-
 /// Records the accessor that just ran into the shared side table and stores its pair slot in
 /// the monomorphic cache or polymorphic table entry for the receiver's shape.
 fn cache_entered_accessor(
@@ -252,36 +179,6 @@ fn cache_entered_accessor(
     };
     let shape = vm.heap.shape_of(id);
     store_accessor_slot(vm, chunk, ic_index, cache, shape, slot);
-}
-
-/// Enters a pre-resolved JS getter or setter from `ProtoCache::getters` in one step with a
-/// single receiver header read. Caller already stored `caller.pc = pc + 1`.
-#[inline(always)]
-pub(crate) fn enter_fast_accessor(
-    vm: &mut Vm,
-    cache: InlineCache,
-    object: Value,
-    argument: Option<Value>,
-    dest: u16,
-    base: usize,
-) -> bool {
-    let Some(id) = object.as_object() else {
-        return false;
-    };
-    let is_setter = argument.is_some();
-    if is_setter && vm.global_object == Some(id) {
-        return false;
-    }
-    let header = vm.heap.header(id);
-    if header.shape != cache.shape {
-        return false;
-    }
-    let Some(target) = accessor_target_at(vm, header, id, cache.atom, cache.slot_or_pic, is_setter)
-    else {
-        note_getter_miss(vm);
-        return false;
-    };
-    push_cached_accessor(vm, &target, object, argument, dest, base)
 }
 
 /// `this` is always an object here, so sloppy functions need no conversion. Classes, bound

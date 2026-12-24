@@ -128,8 +128,8 @@ fn coerce_sloppy_this(
     Ok(if boxed.is_undefined() { this } else { boxed })
 }
 pub(crate) use accessor::{
-    call_getter, enter_fast_accessor, enter_field_init, enter_field_init_resume, enter_getter,
-    enter_private, enter_setter,
+    call_getter, enter_field_init, enter_field_init_resume, enter_getter, enter_private,
+    enter_prop_get_fast, enter_prop_set_fast, enter_setter,
 };
 pub(crate) use callback::{
     Callback, call_reaction_handler, finish_invoked, with_callback, with_microtask_drain,
