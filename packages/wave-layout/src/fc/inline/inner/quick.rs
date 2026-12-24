@@ -388,15 +388,23 @@ impl WordWidths {
             self.para_variants.truncate(mark.1);
             return None;
         }
+        let spans = (
+            ParaSpan::new(variant_start, self.para_variants.len() - variant_start),
+            ParaSpan::new(mark.2, groups.len()),
+            ParaSpan::new(mark.3, rare.len()),
+            ParaSpan::new(mark.4, atomics.len()),
+        );
+        let (Some(variants), Some(align), Some(rare_span), Some(atomics_span)) = spans else {
+            self.para_items.truncate(mark.0);
+            self.para_variants.truncate(mark.1);
+            return None;
+        };
         let range = ParaRange {
             items: (mark.0 as u32, items.len() as u32),
-            variants: (
-                variant_start as u32,
-                (self.para_variants.len() - variant_start) as u32,
-            ),
-            align: (mark.2 as u32, groups.len() as u32),
-            rare: (mark.3 as u32, rare.len() as u32),
-            atomics: (mark.4 as u32, atomics.len() as u32),
+            variants,
+            align,
+            rare: rare_span,
+            atomics: atomics_span,
         };
         self.para_align.extend_from_slice(groups);
         self.para_rare.extend_from_slice(rare);
@@ -650,14 +658,37 @@ struct ParaVariant {
     line_height: u32,
 }
 
+/// A start and length in a paragraph table: 20 bits of start and 12 of length.
+#[derive(Clone, Copy, Debug)]
+struct ParaSpan(u32);
+
+const PARA_SPAN_LEN_BITS: u32 = 12;
+
+impl ParaSpan {
+    fn new(start: usize, len: usize) -> Option<Self> {
+        if start >= 1 << 20 || len >= 1 << PARA_SPAN_LEN_BITS {
+            return None;
+        }
+        Some(Self(((start as u32) << PARA_SPAN_LEN_BITS) | len as u32))
+    }
+
+    fn start(self) -> usize {
+        (self.0 >> PARA_SPAN_LEN_BITS) as usize
+    }
+
+    fn len(self) -> usize {
+        (self.0 & ((1 << PARA_SPAN_LEN_BITS) - 1)) as usize
+    }
+}
+
 /// Where the segmented output of one paragraph sits in the word table's item buffers.
 #[derive(Clone, Copy, Debug)]
 struct ParaRange {
     items: (u32, u32),
-    variants: (u32, u32),
-    align: (u32, u32),
-    rare: (u32, u32),
-    atomics: (u32, u32),
+    variants: ParaSpan,
+    align: ParaSpan,
+    rare: ParaSpan,
+    atomics: ParaSpan,
 }
 
 /// Bits of the paragraph flags kept beside the items of a cached paragraph.
@@ -690,6 +721,82 @@ fn kind_from_code(code: u8) -> Kind {
         2 => Kind::EdgeEnd,
         3 => Kind::Break,
         _ => Kind::Atomic,
+    }
+}
+
+/// Items that the line breaker reads: working items or a cached paragraph's chunk store.
+trait QItemSource {
+    fn item_count(&self) -> usize;
+    fn item_at(&self, at: usize) -> QItem;
+}
+
+impl QItemSource for [QItem] {
+    fn item_count(&self) -> usize {
+        self.len()
+    }
+
+    #[inline(always)]
+    fn item_at(&self, at: usize) -> QItem {
+        self[at]
+    }
+}
+
+/// A paragraph's stored items, decoded one at a time while line breaking.
+#[derive(Clone, Copy)]
+struct ParaView<'a> {
+    items: &'a ParaItems,
+    variants: &'a [ParaVariant],
+    start: usize,
+    len: usize,
+}
+
+impl ParaView<'_> {
+    fn new<'a>(
+        items: &'a ParaItems,
+        variants: &'a [ParaVariant],
+        range: ParaRange,
+    ) -> Option<ParaView<'a>> {
+        let (start, len) = (range.items.0 as usize, range.items.1 as usize);
+        if !items.fits(start, len) {
+            return None;
+        }
+        let (vstart, vlen) = (range.variants.start(), range.variants.len());
+        let variants = variants.get(vstart..vstart.checked_add(vlen)?)?;
+        Some(ParaView {
+            items,
+            variants,
+            start,
+            len,
+        })
+    }
+}
+
+impl QItemSource for ParaView<'_> {
+    fn item_count(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn item_at(&self, at: usize) -> QItem {
+        let index = self.start + at;
+        let chunk = &self.items.chunks[index / PARA_CHUNK];
+        let offset = index % PARA_CHUNK;
+        let meta = chunk.meta[offset];
+        let variant = &self.variants[chunk.variant[offset] as usize];
+        let trailing = chunk.trail[offset];
+        QItem {
+            kind: kind_from_code(meta & 7),
+            width: chunk.width[offset],
+            trailing,
+            kept_space: if meta & 64 != 0 { trailing } else { 0.0 },
+            visible: meta & 8 != 0,
+            break_after: meta & 16 != 0,
+            flags: (meta >> 5) & 1,
+            base: BaselineShift::from_bits(variant.shift, variant.group),
+            over: f32::from_bits(variant.over),
+            under: f32::from_bits(variant.under),
+            line_height: f32::from_bits(variant.line_height),
+        }
     }
 }
 
@@ -744,6 +851,7 @@ pub(super) struct Quick {
     pub(super) table_misses: u64,
     pub(super) atomics: Vec<AtomicItem>,
     pub(super) atomic_events: Vec<AtomicEvent>,
+    line_state: LineState,
 }
 
 impl Quick {
@@ -777,6 +885,7 @@ impl Quick {
             has_punct: false,
             atomics: Vec::new(),
             atomic_events: Vec::new(),
+            line_state: LineState::default(),
             saved: Vec::new(),
             saved_map: FxHashMap::default(),
             last_para: None,
@@ -2607,9 +2716,9 @@ pub(super) fn transform_segment<'a>(
 /// Copy the items of a cached paragraph range into the working buffers.
 fn load_para_items(quick: &mut Quick, range: ParaRange) -> bool {
     let (items_start, items_len) = (range.items.0 as usize, range.items.1 as usize);
-    let (variants_start, variants_len) = (range.variants.0 as usize, range.variants.1 as usize);
-    let (rare_start, rare_len) = (range.rare.0 as usize, range.rare.1 as usize);
-    let (atomics_start, atomics_len) = (range.atomics.0 as usize, range.atomics.1 as usize);
+    let (variants_start, variants_len) = (range.variants.start(), range.variants.len());
+    let (rare_start, rare_len) = (range.rare.start(), range.rare.len());
+    let (atomics_start, atomics_len) = (range.atomics.start(), range.atomics.len());
     let kinds = quick
         .table
         .para_variants
@@ -2661,9 +2770,20 @@ fn load_para_items(quick: &mut Quick, range: ParaRange) -> bool {
     true
 }
 
+/// Restore the quick flags of a cached paragraph's events.
+fn set_para_flags(quick: &mut Quick, flags: u8) {
+    quick.rare_para = flags & PARA_RARE != 0;
+    quick.punct_para = flags & PARA_PUNCT != 0;
+    quick.cjk_para = flags & PARA_CJK != 0;
+    quick.text_rtl = flags & PARA_RTL != 0;
+    if quick.cjk_para {
+        quick_cjk::trim_reset(quick);
+    }
+}
+
 /// Load a cached paragraph by identity: its items, alignment groups and event flags.
 fn load_para_entry(quick: &mut Quick, entry: ParaEntry) -> bool {
-    let (start, len) = (entry.range.align.0 as usize, entry.range.align.1 as usize);
+    let (start, len) = (entry.range.align.start(), entry.range.align.len());
     let end = match start.checked_add(len) {
         Some(end) if end <= quick.table.para_align.len() => end,
         _ => return false,
@@ -2674,14 +2794,42 @@ fn load_para_entry(quick: &mut Quick, entry: ParaEntry) -> bool {
     let groups = &quick.table.para_align[start..end];
     quick.alignment.clear();
     quick.alignment.restore(groups);
-    quick.rare_para = entry.flags & PARA_RARE != 0;
-    quick.punct_para = entry.flags & PARA_PUNCT != 0;
-    quick.cjk_para = entry.flags & PARA_CJK != 0;
-    quick.text_rtl = entry.flags & PARA_RTL != 0;
-    if quick.cjk_para {
-        quick_cjk::trim_reset(quick);
-    }
+    set_para_flags(quick, entry.flags);
     true
+}
+
+/// Break a cached paragraph's stored items at a new width without loading them into `items`.
+fn cached_lines(
+    quick: &mut Quick,
+    entry: ParaEntry,
+    style: &BoxStyle,
+    block_qs: u32,
+    inline: f32,
+    floats: &mut Option<FloatBand<'_>>,
+) -> Option<Lines> {
+    let range = entry.range;
+    let Quick {
+        table,
+        alignment,
+        style_list,
+        line_state,
+        ..
+    } = quick;
+    let view = ParaView::new(&table.para_items, &table.para_variants, range)?;
+    let (start, len) = (range.align.start(), range.align.len());
+    let end = start.checked_add(len)?;
+    let groups = table.para_align.get(start..end)?;
+    alignment.clear();
+    alignment.restore(groups);
+    let cfg = line_cfg(style, &style_list[block_qs as usize], inline);
+    Some(break_lines(
+        alignment,
+        &view,
+        &cfg,
+        floats.take(),
+        None,
+        line_state,
+    ))
 }
 
 pub(super) fn segment_events(
@@ -3459,22 +3607,29 @@ fn segment_events_inner(
 }
 
 /// The item behind the last end edge and where the edge gap ends.
-fn edge_gap(items: &[QItem], from: usize) -> (usize, usize) {
+#[inline(never)]
+fn edge_gap<I: QItemSource + ?Sized>(items: &I, from: usize) -> (usize, usize) {
+    let len = items.item_count();
     let mut last = from;
-    for (at, item) in items.iter().enumerate().skip(from) {
-        match item.kind {
+    for at in from..len {
+        match items.item_at(at).kind {
             Kind::EdgeStart => {}
             Kind::EdgeEnd => last = at + 1,
             _ => return (last, at),
         }
     }
-    (last, items.len())
+    (last, len)
 }
 
 /// Where the next line starts when an item overflows the band, or usize::MAX when it stays.
 #[cold]
 #[inline(never)]
-fn wrap_target(items: &[QItem], breaks_at_prev: bool, prev_at: usize, open_at: usize) -> usize {
+fn wrap_target<I: QItemSource + ?Sized>(
+    items: &I,
+    breaks_at_prev: bool,
+    prev_at: usize,
+    open_at: usize,
+) -> usize {
     if breaks_at_prev {
         return edge_gap(items, open_at).0;
     }
@@ -3485,9 +3640,10 @@ fn wrap_target(items: &[QItem], breaks_at_prev: bool, prev_at: usize, open_at: u
 }
 
 /// Whether a line that starts at `from` takes up width.
-fn needs_width(items: &[QItem], from: usize) -> bool {
+fn needs_width<I: QItemSource + ?Sized>(items: &I, from: usize) -> bool {
     let (mut used, mut tail) = (0.0f32, 0.0f32);
-    for item in &items[from..] {
+    for at in from..items.item_count() {
+        let item = items.item_at(at);
         let width = item.width;
         used += width;
         let empty = matches!(item.kind, Kind::EdgeStart | Kind::EdgeEnd)
@@ -3508,9 +3664,9 @@ fn needs_width(items: &[QItem], from: usize) -> bool {
 /// The band of the next line beside floats: its width, or minus the block delta to move past a
 /// float that leaves too little room for the line.
 #[inline(never)]
-fn float_line_band(
+fn float_line_band<I: QItemSource + ?Sized>(
     floats: &mut Option<FloatBand<'_>>,
-    items: &[QItem],
+    items: &I,
     index: usize,
     block: f32,
     count: u32,
@@ -3530,10 +3686,10 @@ fn float_line_band(
             return -(next - at);
         }
     }
-    if let Some(item) = items.get(index) {
+    if index < items.item_count() {
         let first_indent = if count == 0 { indent } else { 0.0 };
-        if let Some(delta) = band.retry(at, item.width, free.1 - free.0, first_indent, step, inline)
-        {
+        let width = items.item_at(index).width;
+        if let Some(delta) = band.retry(at, width, free.1 - free.0, first_indent, step, inline) {
             return -delta.max(FIT_SLACK);
         }
     }
@@ -3555,7 +3711,7 @@ struct LineCfg<'a> {
 }
 
 /// One line's running state when it is finished.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct LineRun {
     start: usize,
     index: usize,
@@ -3586,6 +3742,7 @@ fn line_cfg<'a>(style: &'a BoxStyle, qs: &QuickStyle, inline: f32) -> LineCfg<'a
 }
 
 /// The line that starts when an item overflows the band.
+#[derive(Clone, Copy, Default)]
 struct WrapOut {
     index: usize,
     plan_height: f32,
@@ -3595,8 +3752,8 @@ struct WrapOut {
 
 #[cold]
 #[inline(never)]
-fn wrap_here(
-    items: &[QItem],
+fn wrap_here<I: QItemSource + ?Sized>(
+    items: &I,
     index: usize,
     start: usize,
     open_edge: (usize, f32),
@@ -3606,7 +3763,8 @@ fn wrap_here(
     shown: bool,
     threshold: f32,
     hi: f32,
-) -> Option<WrapOut> {
+    out: &mut WrapOut,
+) -> bool {
     let open_at = if open_edge.0 != 0 {
         open_edge.0 - 1
     } else {
@@ -3619,7 +3777,7 @@ fn wrap_here(
     };
     let next = wrap_target(items, breaks_at_prev, prev_at, open_at);
     if next == usize::MAX {
-        return None;
+        return false;
     }
     let (plan_height, shown) = if breaks_at_prev {
         (
@@ -3633,39 +3791,46 @@ fn wrap_here(
     } else {
         (previous.1, previous.2)
     };
-    Some(WrapOut {
+    *out = WrapOut {
         index: next,
         plan_height,
         shown,
         hi: if threshold < hi { threshold } else { hi },
-    })
+    };
+    true
 }
 
 /// What the quick breaker has recorded of the lines it finished so far.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct LineState {
     first: (f32, f32),
     last: (f32, f32),
     scroll: PhysicalRect,
     ink: PhysicalRect,
+    run: LineRun,
+    wrap: WrapOut,
+    block: f32,
+    count: u32,
+    atomic_seen: usize,
 }
 
 /// Finish one line of the quick breaker: its extents, the first and last line records, and its
 /// overflow, ink and atomic positions. Returns the line height.
 #[inline(never)]
-fn finish_line(
+fn finish_line<I: QItemSource + ?Sized>(
     alignment: &mut Alignment,
     cfg: &LineCfg<'_>,
-    items: &[QItem],
-    run: LineRun,
+    items: &I,
     state: &mut LineState,
     floats: &mut Option<FloatBand<'_>>,
-    atomic_seen: &mut usize,
     atoms: &mut Option<AtomicOut<'_, '_>>,
 ) -> f32 {
+    let run = state.run;
     let (start, index, block) = (run.start, run.index, run.block);
+    let end = index.min(items.item_count());
     alignment.start_line(Some((cfg.base_ascent, cfg.base_descent)));
-    for item in items.get(start..index).unwrap_or(&[]) {
+    for at in start..end {
+        let item = items.item_at(at);
         match item.kind {
             Kind::Text => {
                 let fits = item.line_height <= cfg.base_line_height + FIT_SLACK
@@ -3729,16 +3894,17 @@ fn finish_line(
             None => 0.0,
         };
         let mut cursor = out.origin.0 + band_start + run.first_indent;
-        for item in items.get(start..index).unwrap_or(&[]) {
+        for at in start..end {
+            let item = items.item_at(at);
             if item.kind == Kind::Atomic {
-                if let Some(info) = out.items.get(*atomic_seen) {
+                if let Some(info) = out.items.get(state.atomic_seen) {
                     out.positions.push(crate::fc::inline::AtomicPos {
                         node: info.node,
                         x: cursor + info.margin_left,
                         y: out.origin.1 + block + ascent - info.baseline,
                     });
                 }
-                *atomic_seen += 1;
+                state.atomic_seen += 1;
             }
             cursor += item.width;
         }
@@ -3748,9 +3914,9 @@ fn finish_line(
 
 /// Build the lines result from what the quick breaker recorded of its lines.
 #[inline(never)]
-fn finish_lines(
+fn finish_lines<I: QItemSource + ?Sized>(
     state: &LineState,
-    items: &[QItem],
+    items: &I,
     height: f32,
     count: u32,
     lo: f32,
@@ -3764,7 +3930,8 @@ fn finish_lines(
         width_hi = hi;
         if cfg.break_word {
             let mut widest = 0.0f32;
-            for item in items {
+            for at in 0..items.item_count() {
+                let item = items.item_at(at);
                 if item.kind == Kind::Text && item.width > widest {
                     widest = item.width;
                 }
@@ -3785,46 +3952,43 @@ fn finish_lines(
 
 /// Where the trailing end edges of the paragraph start.
 #[inline(never)]
-fn closing_start(items: &[QItem]) -> usize {
-    items
-        .iter()
-        .rposition(|item| item.kind != Kind::EdgeEnd)
+fn closing_start<I: QItemSource + ?Sized>(items: &I) -> usize {
+    (0..items.item_count())
+        .rfind(|&at| items.item_at(at).kind != Kind::EdgeEnd)
         .map_or(0, |at| at + 1)
 }
 
 /// Break the items into lines with the same additions, comparisons and tolerance as `make_plans`.
-fn break_lines(
+#[inline(never)]
+fn break_lines<I: QItemSource + ?Sized>(
     alignment: &mut Alignment,
-    items: &[QItem],
+    items: &I,
     cfg: &LineCfg<'_>,
     mut floats: Option<FloatBand<'_>>,
     mut atoms: Option<AtomicOut<'_, '_>>,
+    state: &mut LineState,
 ) -> Lines {
-    let mut state = LineState {
-        first: (f32::NAN, f32::NAN),
-        last: (f32::NAN, f32::NAN),
-        scroll: PhysicalRect::default(),
-        ink: PhysicalRect::default(),
-    };
-    let (mut block, mut count) = (0.0f32, 0u32);
+    *state = LineState::default();
+    state.first = (f32::NAN, f32::NAN);
+    state.last = (f32::NAN, f32::NAN);
     let (mut lo, mut hi) = (0.0f32, f32::INFINITY);
+    let len = items.item_count();
     let closing_start = closing_start(items);
     let mut index = 0usize;
-    let mut atomic_seen = 0usize;
-    while index < items.len() {
+    while index < len {
         let start = index;
         let band_width = float_line_band(
             &mut floats,
             items,
             index,
-            block,
-            count,
+            state.block,
+            state.count,
             cfg.inline,
             cfg.indent,
             cfg.strut_height,
         );
         if band_width < 0.0 {
-            block -= band_width;
+            state.block -= band_width;
             continue;
         }
         let (mut used, mut tail) = (0.0f32, 0.0f32);
@@ -3838,26 +4002,24 @@ fn break_lines(
         let mut gap = (0usize, 0usize);
         let mut has_opened = false;
         let mut plan_height = cfg.strut_height.max(0.0);
-        let first_indent = if count == 0 { cfg.indent } else { 0.0 };
-        while index < items.len() {
-            let item = &items[index];
+        let first_indent = if state.count == 0 { cfg.indent } else { 0.0 };
+        while index < len {
+            let item = items.item_at(index);
+            let kind = item.kind;
             let width = item.width;
-            let is_break = item.kind == Kind::Break;
-            if matches!(item.kind, Kind::EdgeStart | Kind::EdgeEnd) && index >= gap.1 {
+            let is_break = kind == Kind::Break;
+            let is_edge = matches!(kind, Kind::EdgeStart | Kind::EdgeEnd);
+            if is_edge && index >= gap.1 {
                 gap = edge_gap(items, index);
             }
-            let hangs =
-                tail > 0.0 && matches!(item.kind, Kind::EdgeStart | Kind::EdgeEnd) && index < gap.0;
-            let trailing_break = if hangs || is_break {
-                tail
-            } else {
-                item.trail_after(width, tail)
-            };
+            let hangs = tail > 0.0 && is_edge && index < gap.0;
+            let trail = item.trail_after(width, tail);
+            let trailing_break = if hangs || is_break { tail } else { trail };
             let threshold =
                 used + width - trailing_break.max(item.kept_space) + first_indent - FIT_SLACK;
-            let eligible = cfg.wrap && !(hangs && gap.0 < items.len());
+            let eligible = cfg.wrap && !(hangs && gap.0 < len);
             let over = eligible && threshold > band_width;
-            let closes_content = item.kind == Kind::EdgeEnd && !has_opened;
+            let closes_content = kind == Kind::EdgeEnd && !has_opened;
             let breaks_at_prev = prev_break_after && !closes_content;
             // An item below the known lower end that fits changes nothing here.
             let matters = eligible && shown && index > start && (over || threshold > lo);
@@ -3867,7 +4029,7 @@ fn break_lines(
                 } else {
                     last_break
                 };
-                if let Some(out) = wrap_here(
+                if wrap_here(
                     items,
                     index,
                     start,
@@ -3878,7 +4040,9 @@ fn break_lines(
                     shown,
                     threshold,
                     hi,
+                    &mut state.wrap,
                 ) {
+                    let out = state.wrap;
                     index = out.index;
                     plan_height = out.plan_height;
                     shown = out.shown;
@@ -3896,8 +4060,10 @@ fn break_lines(
                     lo = threshold;
                 }
             }
-            has_opened |= item.kind == Kind::EdgeStart;
-            match item.kind {
+            if kind == Kind::EdgeStart {
+                has_opened = true;
+            }
+            match kind {
                 Kind::EdgeStart if prev_break_after => {
                     if open_edge.0 == 0 {
                         open_edge = (index + 1, plan_height);
@@ -3907,21 +4073,21 @@ fn break_lines(
                 _ => open_edge = (0, 0.0),
             }
             used += width;
-            if matches!(item.kind, Kind::Text | Kind::Break | Kind::Atomic) {
+            if matches!(kind, Kind::Text | Kind::Break | Kind::Atomic) {
                 plan_height = plan_height.max(item.line_height);
             }
             shown |= item.visible;
-            if matches!(item.kind, Kind::Text | Kind::Atomic) {
+            if matches!(kind, Kind::Text | Kind::Atomic) {
                 let keeps_space =
-                    item.kind == Kind::Text && item.trailing > 0.0 && item.trailing >= width;
+                    kind == Kind::Text && item.trailing > 0.0 && item.trailing >= width;
                 if !keeps_space {
                     content_break = last_break;
                     has_opened = false;
                 }
-                tail = item.trail_after(width, tail);
-                let closes = tail > 0.0 && index + 1 < items.len() && index + 1 >= closing_start;
+                tail = trail;
+                let closes = tail > 0.0 && index + 1 < len && index + 1 >= closing_start;
                 prev_break_after =
-                    (cfg.wrap || item.kind == Kind::Atomic) && item.break_after && !closes;
+                    (cfg.wrap || kind == Kind::Atomic) && item.break_after && !closes;
                 if prev_break_after {
                     last_break = (index + 1, plan_height, shown);
                 }
@@ -3932,34 +4098,26 @@ fn break_lines(
             }
         }
         if shown {
-            let height = finish_line(
-                alignment,
-                cfg,
-                items,
-                LineRun {
-                    start,
-                    index,
-                    block,
-                    plan_height,
-                    first_indent,
-                    used,
-                    tail,
-                    count,
-                },
-                &mut state,
-                &mut floats,
-                &mut atomic_seen,
-                &mut atoms,
-            );
-            count += 1;
-            block += height.max(FIT_SLACK);
+            state.run = LineRun {
+                start,
+                index,
+                block: state.block,
+                plan_height,
+                first_indent,
+                used,
+                tail,
+                count: state.count,
+            };
+            let height = finish_line(alignment, cfg, items, state, &mut floats, &mut atoms);
+            state.count += 1;
+            state.block += height.max(FIT_SLACK);
         }
     }
     finish_lines(
-        &state,
+        state,
         items,
-        block.max(0.0),
-        count,
+        state.block.max(0.0),
+        state.count,
         lo,
         hi,
         cfg,
@@ -3991,6 +4149,7 @@ fn break_para(
         atomics,
         alignment,
         style_list,
+        line_state,
         ..
     } = quick;
     let cfg = line_cfg(style, &style_list[block_qs as usize], inline);
@@ -3999,7 +4158,7 @@ fn break_para(
         positions: out.positions,
         origin: out.origin,
     });
-    break_lines(alignment, items.as_slice(), &cfg, floats, atoms)
+    break_lines(alignment, items.as_slice(), &cfg, floats, atoms, line_state)
 }
 
 fn nodes_key(nodes: &[NodeId]) -> u64 {
@@ -4049,6 +4208,7 @@ pub(super) fn saved_lines(
         style_list,
         saved,
         alignment,
+        line_state,
         ..
     } = quick;
     let block_qs = *styles.get(&style_addr)?;
@@ -4057,7 +4217,7 @@ pub(super) fn saved_lines(
     }
     let items = saved.get(start as usize..(start + len) as usize)?;
     let cfg = line_cfg(style, &style_list[block_qs as usize], inline);
-    Some(break_lines(alignment, items, &cfg, None, None))
+    Some(break_lines(alignment, items, &cfg, None, None, line_state))
 }
 
 /// Try the quick path. `None` means that the full path must run.
@@ -4066,7 +4226,7 @@ pub(super) fn find(
     text: &mut TextContext,
     boxes: &mut BoxTree,
     para: Para<'_>,
-    floats: Option<FloatBand<'_>>,
+    mut floats: Option<FloatBand<'_>>,
     out: Option<Boxes<'_>>,
 ) -> Option<Lines> {
     let Para {
@@ -4161,7 +4321,14 @@ pub(super) fn find(
         }
         let cfg = line_cfg(style, &quick.style_list[block_qs as usize], inline);
         quick.quick_paragraphs += 1;
-        return Some(break_lines(&mut quick.alignment, items, &cfg, None, None));
+        return Some(break_lines(
+            &mut quick.alignment,
+            items,
+            &cfg,
+            None,
+            None,
+            &mut quick.line_state,
+        ));
     }
     let cacheable = pieces.is_empty() && atomics.is_empty();
     let dirty = cacheable
@@ -4177,15 +4344,23 @@ pub(super) fn find(
     if !cacheable || dirty {
         quick.table.para_id.remove(&ident);
     } else if let Some(entry) = quick.table.para_id.get(&ident).copied() {
-        if load_para_entry(quick, entry) {
+        if matches!(style.overflow_wrap, OverflowWrap::Normal) {
+            if let Some(lines) = cached_lines(quick, entry, style, block_qs, inline, &mut floats) {
+                set_para_flags(quick, entry.flags);
+                quick.quick_paragraphs += 1;
+                return Some(lines);
+            }
+            quick.table.para_id.remove(&ident);
+        } else if load_para_entry(quick, entry) {
             if overflow_refused(quick, style, inline) {
                 quick.fail(doc, nodes, R_OVERFLOW);
                 return None;
             }
             quick.quick_paragraphs += 1;
             return Some(break_para(quick, style, block_qs, inline, floats, None));
+        } else {
+            quick.table.para_id.remove(&ident);
         }
-        quick.table.para_id.remove(&ident);
     }
     let text_qs = match ensure_style(
         quick,
