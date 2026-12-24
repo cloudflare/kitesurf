@@ -8,14 +8,14 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::{IcKind, InlineCache};
 use crate::heap::{ObjHeader, ObjectKind};
-use crate::value::{ObjectId, Value};
+use crate::value::{ObjectId, ShapeId, Value};
 
 use super::super::super::call_cold::is_private_atom;
 use super::super::super::dispatch_cold::Resume;
 use super::super::super::frame::{FRAME_IS_TRAP, NO_RESULT};
 use super::super::super::ic::{
-    GETTER_SLOTS, accessor_target_at, accessor_target_ordinary, note_getter_miss,
-    pic_accessor_slot, proto_accessor,
+    GETTER_SLOTS, accessor_target_at, accessor_target_ordinary, may_have_accessor,
+    note_getter_miss, pic_accessor_slot, proto_accessor,
 };
 use super::super::super::property::atom_key_value;
 use super::super::super::{Vm, plain_object};
@@ -33,32 +33,31 @@ pub(crate) fn enter_prop_get_fast(
     resume_pc: u32,
 ) -> Option<Resume> {
     let id = obj.as_object()?;
-    let slot_aux = cache.slot_aux;
-    let slot = (slot_aux >> 32) as u32;
-    if slot_aux as u32 != IcKind::Accessor as u32 || slot >= GETTER_SLOTS {
-        let &[_, g1] = vm.heap.cells.get(id.raw() as usize..)?.first_chunk::<2>()?;
-        if ((g1[1] >> 16) & 0xFF) == ObjectKind::Proxy as u64 {
-            return enter_proxy_get(vm, obj, g1[0] as u32, cache.atom, dest, resume_pc);
-        }
-        return enter_prop_other(vm, cache, id, obj, None, u16::from(dest), resume_pc);
-    }
-    let Some(&[g0, g1]) = vm.heap.cells.get(id.raw() as usize..id.raw() as usize + 2) else {
-        return None;
-    };
+    let &[g0, g1] = vm.heap.cells.get(id.raw() as usize..)?.first_chunk::<2>()?;
     let word0 = g0[0];
     let kind = (g1[1] >> 16) & 0xFF;
-    if word0 as u32 != cache.shape.0 {
-        return if kind == ObjectKind::Proxy as u64 {
-            enter_proxy_get(vm, obj, g1[0] as u32, cache.atom, dest, resume_pc)
+    let slot_aux = cache.slot_aux;
+    let aux = slot_aux as u32;
+    if kind != ObjectKind::Ordinary as u64 {
+        if kind == ObjectKind::Proxy as u64 {
+            return enter_proxy_get(vm, obj, g1[0] as u32, cache.atom, dest, resume_pc);
+        }
+        return if may_have_accessor(aux) {
+            enter_prop_other(vm, cache, id, obj, None, u16::from(dest), resume_pc)
         } else {
             None
         };
     }
-    if kind != ObjectKind::Ordinary as u64 {
-        return if kind == ObjectKind::Proxy as u64 {
-            enter_proxy_get(vm, obj, g1[0] as u32, cache.atom, dest, resume_pc)
-        } else {
+    let shape = word0 as u32;
+    if aux == IcKind::Accessor as u32 {
+        if shape != cache.shape.0 {
+            return None;
+        }
+    } else if aux != IcKind::Polymorphic as u32 {
+        return if aux & 0xFF == IcKind::Megamorphic as u32 && aux > 0xFF {
             enter_prop_other(vm, cache, id, obj, None, u16::from(dest), resume_pc)
+        } else {
+            None
         };
     }
     let limit = vm.heap.call_limit();
@@ -68,8 +67,20 @@ pub(crate) fn enter_prop_get_fast(
         return None;
     }
     let base = caller.reg_end as usize;
+    let chunk = caller.chunk;
+    let slot_or_pic = (slot_aux >> 32) as u32;
+    let slot = if aux == IcKind::Accessor as u32 {
+        slot_or_pic
+    } else {
+        pic_accessor_slot(vm, chunk, slot_or_pic, ShapeId(shape))?
+    };
+    if slot >= GETTER_SLOTS && shape != ShapeId::DICT.0 {
+        return None;
+    }
     let Some(target) = accessor_target_ordinary(vm, word0, id, cache.atom, slot, false) else {
-        note_getter_miss(vm);
+        if slot < GETTER_SLOTS {
+            note_getter_miss(vm);
+        }
         return None;
     };
     Some(push_accessor_known(
@@ -98,20 +109,27 @@ pub(crate) fn enter_prop_set_fast(
         return None;
     }
     let slot_aux = cache.slot_aux;
-    let slot = (slot_aux >> 32) as u32;
-    if slot_aux as u32 != IcKind::Accessor as u32 || slot >= GETTER_SLOTS {
-        return enter_prop_other(vm, cache, id, target_val, Some(value), NO_RESULT, resume_pc);
-    }
-    let Some(&[g0, g1]) = vm.heap.cells.get(id.raw() as usize..id.raw() as usize + 2) else {
+    let aux = slot_aux as u32;
+    if !may_have_accessor(aux) {
         return None;
-    };
+    }
+    let &[g0, g1] = vm.heap.cells.get(id.raw() as usize..)?.first_chunk::<2>()?;
     let word0 = g0[0];
     let kind = (g1[1] >> 16) & 0xFF;
-    if word0 as u32 != cache.shape.0 {
-        return None;
-    }
     if kind != ObjectKind::Ordinary as u64 {
         return enter_prop_other(vm, cache, id, target_val, Some(value), NO_RESULT, resume_pc);
+    }
+    let shape = word0 as u32;
+    if aux == IcKind::Accessor as u32 {
+        if shape != cache.shape.0 {
+            return None;
+        }
+    } else if aux != IcKind::Polymorphic as u32 {
+        return if aux > 0xFF {
+            enter_prop_other(vm, cache, id, target_val, Some(value), NO_RESULT, resume_pc)
+        } else {
+            None
+        };
     }
     let limit = vm.heap.call_limit();
     let depth = vm.frames.len();
@@ -120,8 +138,20 @@ pub(crate) fn enter_prop_set_fast(
         return None;
     }
     let base = caller.reg_end as usize;
+    let chunk = caller.chunk;
+    let slot_or_pic = (slot_aux >> 32) as u32;
+    let slot = if aux == IcKind::Accessor as u32 {
+        slot_or_pic
+    } else {
+        pic_accessor_slot(vm, chunk, slot_or_pic, ShapeId(shape))?
+    };
+    if slot >= GETTER_SLOTS && shape != ShapeId::DICT.0 {
+        return None;
+    }
     let Some(target) = accessor_target_ordinary(vm, word0, id, cache.atom, slot, true) else {
-        note_getter_miss(vm);
+        if slot < GETTER_SLOTS {
+            note_getter_miss(vm);
+        }
         return None;
     };
     Some(push_accessor_known(
