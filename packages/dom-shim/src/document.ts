@@ -76,7 +76,7 @@ import { createEditingEngine, type EditingEngine } from "./editing/implementatio
 import type { ParsedDocument } from "./parser.js";
 import type { Element } from "./element/element.js";
 import type * as Idl from "./idl/types.generated.js";
-import { cssEscape, cssString } from "./util/strings.js";
+import { cssEscape, cssString, stripAndCollapseAsciiWhitespace } from "./util/strings.js";
 import { isHtmlTag } from "./element/html-tag.js";
 import {
   validateAttrName,
@@ -527,8 +527,8 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     if (htmlWrap) doc._topChildren.push(htmlWrap);
     return doc;
   }
-  get title() {
-    return dom.title();
+  get title(): string {
+    return stripAndCollapseAsciiWhitespace(dom.title());
   }
   set title(value) {
     const s = value == null ? "" : String(value);
@@ -2722,13 +2722,13 @@ class DetachedDocument implements Idl.Document {
     } catch {}
     return null;
   }
-  // The first <title>'s text with whitespace collapsed, or "".
-  get title() {
+  // The first <title>'s text with ASCII whitespace stripped and collapsed, or "".
+  get title(): string {
     const root = this.documentElement;
     if (!root) return "";
     try {
       const t = root.querySelector ? root.querySelector("title") : null;
-      if (t) return (t.textContent || "").replace(/[\s]+/g, " ").trim();
+      if (t) return stripAndCollapseAsciiWhitespace(t.textContent || "");
     } catch {}
     return "";
   }

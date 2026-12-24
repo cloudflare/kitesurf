@@ -13,6 +13,11 @@ export function asciiLowercase(s: string): string {
   return out;
 }
 
+// HTML/Infra "strip and collapse ASCII whitespace" (U+0009, U+000A, U+000C, U+000D, U+0020).
+export function stripAndCollapseAsciiWhitespace(s: string): string {
+  return s.replace(/[\t\n\f\r ]+/g, " ").replace(/^ | $/g, "");
+}
+
 export function camelToDash(s: unknown): string {
   return String(s).replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
 }
