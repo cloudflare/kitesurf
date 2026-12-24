@@ -575,6 +575,16 @@ impl<T: BufferBytes> Arena<T> {
         self.meta.clean.contains(raw)
     }
 
+    #[inline(always)]
+    pub(crate) fn clean_words_mut(&mut self) -> &mut [u64] {
+        self.meta.clean.words_mut()
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_parts(&mut self) -> (&mut [u64], &[Option<T>]) {
+        (self.meta.clean.words_mut(), self.slots.as_slice())
+    }
+
     /// Changes a value for the collector, which does not add references that it has not seen.
     /// Otherwise each collection would make the next one read all weak collections again.
     pub(crate) fn revise<R>(&mut self, raw: u32, change: impl FnOnce(&mut T) -> R) -> Option<R> {

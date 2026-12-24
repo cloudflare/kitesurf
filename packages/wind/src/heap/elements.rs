@@ -375,12 +375,18 @@ impl ElementsKind {
             Self::Sparse(_) => false,
         }
     }
+
+    #[inline(always)]
+    pub(crate) fn may_hold_values(&self) -> bool {
+        matches!(self, Self::PackedValues(_) | Self::Sparse(_))
+    }
 }
 
 /// Arena of elements buffers indexed by one-based `ElementsId`.
 #[derive(Clone, Debug, Default)]
 pub struct ElementsArena {
     pub(super) slots: Arena<ElementsKind>,
+    has_values: super::bits::BitSet,
 }
 
 impl ElementsArena {
@@ -389,10 +395,33 @@ impl ElementsArena {
         Self::default()
     }
 
+    #[cold]
+    #[inline(never)]
+    fn note_has_values(&mut self, raw: u32, has_values: bool) {
+        if has_values {
+            self.has_values.set_bit(raw);
+        } else {
+            self.has_values.remove(raw);
+        }
+    }
+
+    #[inline(always)]
+    fn mark_has_values(&mut self, raw: u32) {
+        if !self.has_values.contains(raw) {
+            self.note_has_values(raw, true);
+        }
+    }
+
     /// Allocates an elements buffer.
     #[inline]
     pub fn alloc(&mut self, kind: ElementsKind) -> ElementsId {
-        ElementsId::new(self.slots.alloc_id(kind))
+        let has_values = kind.may_hold_values();
+        let id = self.slots.alloc_id(kind);
+        let raw = id.get();
+        if self.has_values.contains(raw) != has_values {
+            self.note_has_values(raw, has_values);
+        }
+        ElementsId::new(id)
     }
 
     /// Borrows the elements buffer at `id`.
@@ -404,7 +433,9 @@ impl ElementsArena {
     /// Mutably borrows the elements buffer at `id`.
     #[inline(always)]
     pub fn get_mut(&mut self, id: ElementsId) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
-        self.slots.get_raw_mut(id.raw())
+        let raw = id.raw();
+        self.mark_has_values(raw);
+        self.slots.get_raw_mut(raw)
     }
 
     /// As `get_mut`, for a change that stores nothing but the element at `index`, which may be
@@ -415,7 +446,46 @@ impl ElementsArena {
         id: ElementsId,
         index: u32,
     ) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
-        self.slots.get_raw_mut_at(id.raw(), index as usize)
+        let raw = id.raw();
+        self.mark_has_values(raw);
+        self.slots.get_raw_mut_at(raw, index as usize)
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_mut<R>(
+        &mut self,
+        id: ElementsId,
+        mutate: impl FnOnce(&mut ElementsKind) -> R,
+    ) -> Option<R> {
+        let raw = id.raw();
+        let (out, holds) = {
+            let mut kind = self.slots.get_raw_mut(raw)?;
+            let out = mutate(&mut kind);
+            (out, kind.may_hold_values())
+        };
+        if holds {
+            self.mark_has_values(raw);
+        }
+        Some(out)
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_mut_at<R>(
+        &mut self,
+        id: ElementsId,
+        index: u32,
+        mutate: impl FnOnce(&mut ElementsKind) -> R,
+    ) -> Option<R> {
+        let raw = id.raw();
+        let (out, holds) = {
+            let mut kind = self.slots.get_raw_mut_at(raw, index as usize)?;
+            let out = mutate(&mut kind);
+            (out, kind.may_hold_values())
+        };
+        if holds {
+            self.mark_has_values(raw);
+        }
+        Some(out)
     }
 
     /// As `get_mut_same_bytes`, for a change that stores nothing but `value` at `index`. It can
@@ -514,27 +584,29 @@ impl ElementsArena {
         if len >= MAX_DENSE_ARRAY_LEN {
             return None;
         }
-        let mut kind = self.get_mut_at(id, len)?;
-        match &mut *kind {
-            ElementsKind::Sparse(_) => return None,
-            ElementsKind::Empty if value.is_i32() => {
-                let mut data = Vec::with_capacity(4);
-                data.push(value.as_i32_unchecked());
-                *kind = ElementsKind::PackedI32(data);
+        self.with_mut_at(id, len, |kind| {
+            match kind {
+                ElementsKind::Sparse(_) => return None,
+                ElementsKind::Empty if value.is_i32() => {
+                    let mut data = Vec::with_capacity(4);
+                    data.push(value.as_i32_unchecked());
+                    *kind = ElementsKind::PackedI32(data);
+                }
+                ElementsKind::Empty if value.is_f64() => {
+                    let mut data = Vec::with_capacity(4);
+                    data.push(value.as_f64_unchecked());
+                    *kind = ElementsKind::PackedF64(data);
+                }
+                ElementsKind::Empty => {
+                    let mut data = Vec::with_capacity(4);
+                    data.push(value);
+                    *kind = ElementsKind::PackedValues(data);
+                }
+                other => other.set(len, value),
             }
-            ElementsKind::Empty if value.is_f64() => {
-                let mut data = Vec::with_capacity(4);
-                data.push(value.as_f64_unchecked());
-                *kind = ElementsKind::PackedF64(data);
-            }
-            ElementsKind::Empty => {
-                let mut data = Vec::with_capacity(4);
-                data.push(value);
-                *kind = ElementsKind::PackedValues(data);
-            }
-            other => other.set(len, value),
-        }
-        Some(len + 1)
+            Some(len + 1)
+        })
+        .flatten()
     }
 
     /// Fills a slot below `len` or appends at `len` without `ArenaMut` when capacity and kind
@@ -608,8 +680,15 @@ impl ElementsArena {
     }
 
     #[inline(always)]
-    pub(crate) fn settle_raw(&mut self, raw: u32) -> Option<&ElementsKind> {
-        self.slots.settle(raw)
+    pub(crate) fn mark_parts(&mut self) -> (&mut [u64], &[u64], &[Option<ElementsKind>]) {
+        let (clean, slots) = self.slots.mark_parts();
+        (clean, self.has_values.words(), slots)
+    }
+
+    pub(crate) fn trim_has_values(&mut self) {
+        if !self.has_values.is_empty() {
+            self.has_values.truncate(self.slots.slots_len() as usize);
+        }
     }
 
     /// Returns the number of live buffers.
@@ -644,11 +723,8 @@ impl ElementsArena {
     /// Writes an element into the buffer at `id`.
     #[inline(always)]
     pub fn set_elem(&mut self, id: ElementsId, index: u32, value: Value) -> bool {
-        let Some(mut kind) = self.get_mut_at(id, index) else {
-            return false;
-        };
-        kind.set(index, value);
-        true
+        self.with_mut_at(id, index, |kind| kind.set(index, value))
+            .is_some()
     }
 
     /// Pushes an element at the current dense length.
@@ -667,15 +743,13 @@ impl ElementsArena {
 
     /// Promotes the buffer at `id` to `PackedF64` when possible.
     pub fn promote_to_f64(&mut self, id: ElementsId) -> bool {
-        self.get_mut(id)
-            .map(|mut kind| kind.promote_to_f64())
+        self.with_mut(id, ElementsKind::promote_to_f64)
             .unwrap_or(false)
     }
 
     /// Promotes the buffer at `id` to `PackedValues` when possible.
     pub fn promote_to_values(&mut self, id: ElementsId) -> bool {
-        self.get_mut(id)
-            .map(|mut kind| kind.promote_to_values())
+        self.with_mut(id, ElementsKind::promote_to_values)
             .unwrap_or(false)
     }
 }

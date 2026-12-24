@@ -136,6 +136,15 @@ impl StringKind {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    #[inline(always)]
+    pub(crate) fn has_children(&self) -> bool {
+        match self {
+            Self::Rope { .. } => true,
+            Self::Slice { parent, .. } => *parent != StringId::EMPTY,
+            Self::Ascii(_) | Self::Latin1(_) | Self::Utf16(_) => false,
+        }
+    }
 }
 
 /// Dynamic string payload with a lazily computed hash (`0` means uncomputed).
@@ -178,6 +187,7 @@ enum Piece {
 #[derive(Clone, Debug, Default)]
 pub struct StringArena {
     pub(crate) dynamic: Arena<JsStringData>,
+    compound: crate::heap::bits::BitSet,
     /// Shared `Arc<str>` buffers stay off `StringKind` so its drop glue stays trivial and hot
     /// sweep closures keep inlining; promoted strings address slots here via `Slice { EMPTY }`.
     pub(super) shared: Vec<Option<Arc<str>>>,
@@ -245,6 +255,7 @@ impl StringArena {
     }
 
     fn alloc_with_traits(&mut self, kind: StringKind, traits: key::Traits) -> StringId {
+        let has_children = kind.has_children();
         let bytes = payload_bytes(&kind);
         let raw = self.dynamic.alloc_raw_with_bytes(
             JsStringData {
@@ -254,10 +265,23 @@ impl StringArena {
             },
             bytes,
         );
+        if self.compound.contains(raw) != has_children {
+            self.note_compound(raw, has_children);
+        }
         if self.dynamic.has_grown() {
             self.call_limit = 0;
         }
         Self::id_from_raw(raw)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_compound(&mut self, raw: u32, has_children: bool) {
+        if has_children {
+            self.compound.set_bit(raw);
+        } else {
+            self.compound.remove(raw);
+        }
     }
 
     fn kind_ascii(&self, kind: &StringKind) -> bool {
@@ -652,10 +676,17 @@ impl StringArena {
 
     fn replace_kind(&mut self, id: StringId, kind: StringKind) {
         let ascii = self.kind_ascii(&kind);
+        let flat_has_children = kind.has_children();
         if let Some(mut data) = self.get_mut(id) {
             data.kind = kind;
             data.hash = 0;
             data.traits = data.traits.with_ascii(ascii);
+        }
+        if !self.compound.is_empty()
+            && !flat_has_children
+            && let Some(raw) = Self::raw(id)
+        {
+            self.compound.remove(raw);
         }
     }
 
@@ -813,6 +844,9 @@ impl StringArena {
     #[cfg(test)]
     pub(crate) fn free_dynamic(&mut self, id: StringId) {
         if let Some(raw) = Self::raw(id) {
+            if !self.compound.is_empty() {
+                self.compound.remove(raw);
+            }
             if let Some(StringKind::Slice {
                 parent: StringId::EMPTY,
                 start,
@@ -838,6 +872,42 @@ impl StringArena {
     #[inline]
     pub(crate) fn settle(&mut self, id: StringId) -> Option<&JsStringData> {
         self.dynamic.settle(Self::raw(id)?)
+    }
+
+    #[inline(always)]
+    pub(crate) fn raw_id(id: StringId) -> Option<u32> {
+        Self::raw(id)
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_parts(&mut self) -> (&mut [u64], &[u64]) {
+        (self.dynamic.clean_words_mut(), self.compound.words())
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_flat_if_simple(&mut self, id: StringId) -> bool {
+        let Some(slot) = Self::raw(id) else {
+            return true;
+        };
+        let Some(word) = self.dynamic.clean_words_mut().get_mut((slot >> 6) as usize) else {
+            return true;
+        };
+        let prev = *word;
+        let bit = 1u64 << (slot & 63);
+        if prev & bit != 0 {
+            return true;
+        }
+        if !self.compound.is_empty() && self.compound.contains(slot) {
+            return false;
+        }
+        *word = prev | bit;
+        true
+    }
+
+    pub(crate) fn trim_compound(&mut self) {
+        if !self.compound.is_empty() {
+            self.compound.truncate(self.dynamic.slots_len() as usize);
+        }
     }
 
     #[inline(always)]

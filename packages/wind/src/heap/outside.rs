@@ -46,6 +46,21 @@ const fn pow2_size(granules: usize) -> usize {
     POW2_SIZES[granules.trailing_zeros() as usize] as usize
 }
 
+#[inline(always)]
+pub(crate) fn overflow_granule_range(
+    page_class: &[u8],
+    aux: u32,
+) -> Option<core::ops::Range<usize>> {
+    if aux == 0 {
+        return None;
+    }
+    let start = (aux >> 4) as usize;
+    if page_class.get(start >> PAGE_SHIFT) != Some(&PAGE_OF_BUFFERS) {
+        return None;
+    }
+    Some(start..start + granules_of((aux & 15) as usize))
+}
+
 /// Power-of-two sizes starting at 4 slots for objects whose final property count is unknown.
 /// Keeps the copy count of property-by-property growth identical to doubling.
 fn size_doubling(count: usize) -> Option<usize> {
