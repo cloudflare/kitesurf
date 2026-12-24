@@ -26,6 +26,7 @@ import {
 } from "./scripts.ts";
 import {
   importHitFailedFetch,
+  inlineInsertDecisionSync,
   insertedRedirectGate,
   insertedResponseAllowed,
   insertedScriptAllowed,
@@ -733,18 +734,46 @@ export function processInsertedImportMap(info: InsertedImportMapInfo): void {
     fail("an import map cannot have a src attribute");
     return;
   }
-  let warnings: string[];
-  try {
-    warnings = registerRuntimeImportMap(
-      info.source ?? "",
-      state.documentUrl || state.pageUrl || "about:blank",
-    ).warnings;
-  } catch (err) {
-    fail(err instanceof Error ? err.message : String(err));
-    return;
-  }
-  for (const warning of warnings) {
-    warn("[ks-inserted-script] import map: " + warning);
-  }
-  fireLifecycleLater(info.id, true);
+  const source = info.source ?? "";
+  // An import map is an inline script: the CSP and nonce gate and the inserted-script budget
+  // apply to it as they do to any other inline insert.
+  const meta = { url: null, nonce: info.nonce ?? null, body: source };
+  const register = (): void => {
+    const overBytes =
+      source.length > MAX_INSERTED_SCRIPT_BYTES ||
+      insertedBytes + source.length > MAX_INSERTED_TOTAL_BYTES;
+    if (insertedCount >= MAX_INSERTED_SCRIPTS || overBytes) {
+      fail(
+        overBytes
+          ? "byte budget exceeded (" + source.length + " bytes)"
+          : "budget exceeded (cap " + MAX_INSERTED_SCRIPTS + " per navigate)",
+      );
+      return;
+    }
+    insertedCount++;
+    insertedBytes += source.length;
+    try {
+      const { warnings } = registerRuntimeImportMap(
+        source,
+        state.documentUrl || state.pageUrl || "about:blank",
+      );
+      for (const warning of warnings) warn("[ks-inserted-script] import map: " + warning);
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    fireLifecycleLater(info.id, true);
+  };
+  const decide = (verdict: Parameters<typeof reportOnly>[0]): void => {
+    reportOnly(verdict);
+    if (verdict.allowed) {
+      register();
+      return;
+    }
+    reportBlocked(verdict);
+    fail(verdict.reason ?? "blocked by policy");
+  };
+  const sync = inlineInsertDecisionSync(meta);
+  if (sync) decide(sync);
+  else void insertedScriptAllowed(meta).then(decide);
 }

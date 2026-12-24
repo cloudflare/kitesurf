@@ -65,6 +65,16 @@ function sortKeysDescending<V>(map: Map<string, V>): Map<string, V> {
   return map;
 }
 
+// Charges one entry against the document-wide import map budget; false stops the parse.
+function chargeEntry(budget: { entries: number }, warnings: string[]): boolean {
+  if (budget.entries >= MAX_IMPORT_MAP_ENTRIES) {
+    warnings.push("Import map entry limit reached; the remaining entries are ignored.");
+    return false;
+  }
+  budget.entries++;
+  return true;
+}
+
 function parseSpecifierMap(
   raw: unknown,
   baseUrl: string,
@@ -79,11 +89,7 @@ function parseSpecifierMap(
       warnings.push("An import map specifier key must not be empty.");
       continue;
     }
-    if (budget.entries >= MAX_IMPORT_MAP_ENTRIES) {
-      warnings.push("Import map entry limit reached; the remaining entries are ignored.");
-      break;
-    }
-    budget.entries++;
+    if (!chargeEntry(budget, warnings)) break;
     const key = parseUrlLike(rawKey, baseUrl)?.href ?? rawKey;
     const address =
       typeof rawValue === "string" ? (parseUrlLike(rawValue, baseUrl)?.href ?? null) : null;
@@ -116,6 +122,7 @@ function parseScopes(
     if (!isPlainObject(rawMappings)) {
       throw new TypeError(`The import map scope "${rawScope}" must be an object.`);
     }
+    if (!chargeEntry(budget, warnings)) break;
     const scope = tryParseUrl(rawScope, baseUrl)?.href;
     if (scope === undefined) {
       warnings.push(`The import map scope "${rawScope}" is not a URL.`);
@@ -126,11 +133,17 @@ function parseScopes(
   return sortKeysDescending(out);
 }
 
-function parseIntegrityMap(raw: unknown, baseUrl: string, warnings: string[]): Map<string, string> {
+function parseIntegrityMap(
+  raw: unknown,
+  baseUrl: string,
+  budget: { entries: number },
+  warnings: string[],
+): Map<string, string> {
   const out = new Map<string, string>();
   if (raw === undefined) return out;
   if (!isPlainObject(raw)) throw new TypeError("Import map integrity must be an object.");
   for (const [rawUrl, rawIntegrity] of Object.entries(raw)) {
+    if (!chargeEntry(budget, warnings)) break;
     const url = parseUrlLike(rawUrl, baseUrl)?.href ?? null;
     if (url === null) {
       warnings.push(`The import map integrity key "${rawUrl}" is not a URL.`);
@@ -164,7 +177,7 @@ export function parseImportMapJson(source: string, baseUrl: string): ParsedImpor
     map: {
       imports: parseSpecifierMap(parsed.imports, baseUrl, budget, warnings),
       scopes: parseScopes(parsed.scopes, baseUrl, budget, warnings),
-      integrity: parseIntegrityMap(parsed.integrity, baseUrl, warnings),
+      integrity: parseIntegrityMap(parsed.integrity, baseUrl, budget, warnings),
     },
     warnings,
   };
@@ -203,12 +216,17 @@ function mergeIntoActive(incoming: RuntimeImportMap): void {
     }
   }
   sortKeysDescending(activeImportMap.imports);
+  const resolvedRecords = [...resolvedImportRecords.values()];
   for (const [scope, mappings] of incoming.scopes) {
+    const scopesAtCap = activeImportMap.scopes.size >= MAX_IMPORT_MAP_ENTRIES;
+    if (scopesAtCap && !activeImportMap.scopes.has(scope)) continue;
     const existing = activeImportMap.scopes.get(scope) ?? new Map<string, string | null>();
     activeImportMap.scopes.set(scope, existing);
-    const resolvedInScope = [...resolvedImportRecords.values()].filter(([referrer]) =>
-      scopeMatchesReferrer(scope, referrer),
-    );
+    // An empty scope has no rule to filter, so skip the scan over resolved records.
+    const resolvedInScope =
+      mappings.size === 0
+        ? []
+        : resolvedRecords.filter(([referrer]) => scopeMatchesReferrer(scope, referrer));
     for (const [key, address] of mappings) {
       if (existing.has(key)) continue;
       if (resolvedInScope.some(([, specifier]) => scopeMatchesReferrer(key, specifier))) continue;
@@ -218,7 +236,9 @@ function mergeIntoActive(incoming: RuntimeImportMap): void {
   }
   sortKeysDescending(activeImportMap.scopes);
   for (const [url, integrity] of incoming.integrity) {
-    if (!activeImportMap.integrity.has(url)) activeImportMap.integrity.set(url, integrity);
+    if (activeImportMap.integrity.has(url)) continue;
+    if (activeImportMap.integrity.size >= MAX_IMPORT_MAP_ENTRIES) break;
+    activeImportMap.integrity.set(url, integrity);
   }
 }
 
