@@ -16,7 +16,7 @@ use crate::geometry::{Direction, WritingMode};
 use crate::style_extract::{BoxStyle, ClearSide, DisplayMode};
 use crate::sweep::flow::{resolve_in, Strut, Used, FRAME_HAS_BLOCKS, FRAME_TOP_OPEN};
 use crate::sweep::intrinsic;
-use crate::sweep::island::{Island, Reason};
+use crate::sweep::island::{apply_order, stable_order, Island, Reason};
 use crate::sweep::record::{
     BlockRecord, ParagraphRecord, NO_BASELINE, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_BEFORE,
     RECORD_ISLAND,
@@ -419,42 +419,27 @@ impl Sweep<'_, '_> {
             }
         };
         let parent = &self.state.frames[index];
-        let x = match &fit {
+        let inline = match &fit {
             Some(fit) => {
                 let at = parent.bfc_top + fit.search;
                 let floats = self.floats_of(index)?;
                 let (_, ls, le) =
                     floats.band_for_block(at, old.rect.width, old.rect.height, fit.margins);
-                let inline = match fit.start {
+                match fit.start {
                     Some(_) => ls,
                     None => {
                         let free = (le - ls - old.rect.width).max(0.0);
                         ls + if fit.end.is_none() { free * 0.5 } else { free }
                     }
-                };
-                let phys = crate::sweep::flow::physical_x(
-                    parent_dir,
-                    parent_width,
-                    inline,
-                    old.rect.width,
-                );
-                parent.used.edge_left + phys + used.shift.0
+                }
             }
-            None => {
-                let inline = match parent_dir {
-                    Direction::Ltr => used.margin_left,
-                    Direction::Rtl => parent_width - used.margin_left - (used.width + used.edges_x),
-                };
-                let phys = crate::sweep::flow::physical_x(
-                    parent_dir,
-                    parent_width,
-                    inline,
-                    old.rect.width,
-                );
-                parent.used.edge_left + phys + used.shift.0
-            }
+            None => match parent_dir {
+                Direction::Ltr => used.margin_left,
+                Direction::Rtl => parent_width - used.margin_left - (used.width + used.edges_x),
+            },
         };
-        old.rect.x = x;
+        let phys = crate::sweep::flow::physical_x(parent_dir, parent_width, inline, old.rect.width);
+        old.rect.x = parent.used.edge_left + phys + used.shift.0;
         Some(old)
     }
 
@@ -619,13 +604,15 @@ pub(in crate::sweep) fn children<'a>(
             order,
         });
     }
-    out.sort_by_key(|c| {
+    let key = |c: &Child<'_>| {
         if is_oof(c.style) {
             (true, 0)
         } else {
             (false, c.style.order())
         }
-    });
+    };
+    let order = stable_order(out, &mut |a, b| key(a).cmp(&key(b)));
+    apply_order(out, order);
     Some(out.partition_point(|c| !is_oof(c.style)))
 }
 
@@ -656,32 +643,8 @@ impl Items<'_, '_, '_> {
         let child = self.children[i];
         let sweep = &mut self.sweep;
         sweep.records.stats.intrinsic += 1;
-        if let (BoxKind::Replaced, Some(node)) = (child.node.kind, child.node.node_id) {
-            let own = child.style;
-            if let Ok(meta) = super::replaced::meta(sweep.doc, node, own, sweep.finder.text) {
-                return Some(super::replaced::intrinsic(own, &meta, space));
-            }
-        }
-        if let (BoxKind::Block, Some(node)) = (child.node.kind, child.node.node_id) {
-            let layout = sweep.islands.layout;
-            let store = &mut *sweep.store;
-            let containers = &mut sweep.work.containers;
-            let table_columns = &mut sweep.work.table_columns;
-            if let Ok(size) = intrinsic::widths_with(
-                sweep.doc,
-                sweep.styles,
-                sweep.finder,
-                store,
-                Some(intrinsic::Host {
-                    layout,
-                    containers,
-                    table_columns: Some(table_columns),
-                }),
-                node,
-                space,
-            ) {
-                return Some((size.min_content, size.max_content));
-            }
+        if let Some(size) = child_widths(sweep, child, space) {
+            return Some(size);
         }
         sweep.records.stats.live_intrinsic += 1;
         sweep.tally_old("widths", child.id, || format!("{:?}", child.node.kind));
@@ -804,6 +767,41 @@ impl Sweep<'_, '_> {
         );
         (ctx, store)
     }
+}
+
+/// The widths of a child that the sweep can measure itself: a replaced box or a plain block.
+pub(super) fn child_widths<'a, 'r>(
+    sweep: &mut Sweep<'a, 'r>,
+    child: Child<'a>,
+    space: &ConstraintSpace,
+) -> Option<(f32, f32)> {
+    if let (BoxKind::Replaced, Some(node)) = (child.node.kind, child.node.node_id) {
+        if let Ok(meta) = super::replaced::meta(sweep.doc, node, child.style, sweep.finder.text) {
+            return Some(super::replaced::intrinsic(child.style, &meta, space));
+        }
+    }
+    if let (BoxKind::Block, Some(node)) = (child.node.kind, child.node.node_id) {
+        let layout = sweep.islands.layout;
+        let store = &mut *sweep.store;
+        let containers = &mut sweep.work.containers;
+        let table_columns = &mut sweep.work.table_columns;
+        if let Ok(size) = intrinsic::widths_with(
+            sweep.doc,
+            sweep.styles,
+            sweep.finder,
+            store,
+            Some(intrinsic::Host {
+                layout,
+                containers,
+                table_columns: Some(table_columns),
+            }),
+            node,
+            space,
+        ) {
+            return Some((size.min_content, size.max_content));
+        }
+    }
+    None
 }
 
 pub(super) fn probe(ctx: &mut LayoutCtx<'_>, child: Child<'_>, space: &ConstraintSpace) -> Answer {

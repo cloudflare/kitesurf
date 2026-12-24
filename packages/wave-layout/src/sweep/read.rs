@@ -21,7 +21,6 @@ use crate::fc::block::resolve_edges;
 use crate::fragment::{inset_rect, FragmentTree};
 use crate::FragmentId;
 use crate::geometry::{Direction, PhysicalEdges, PhysicalPoint, PhysicalRect, WritingMode};
-use crate::round_grid::LAYOUT_UNIT;
 use crate::style_extract::{extract_box_style, BoxStyle, DisplayMode, FloatSide, PositionKind};
 use crate::view::{Edges, Rounded};
 
@@ -468,10 +467,6 @@ impl<'a> RecordView<'a> {
         Some(Placement::of(origin))
     }
 
-    pub(crate) fn border_box_exact(&self, piece: RecordPiece) -> Option<PhysicalRect> {
-        Some(self.block(piece)?.rect())
-    }
-
     pub(crate) fn border_box(&self, piece: RecordPiece) -> Option<Rounded> {
         Some(Rounded(self.rounded_with_origin(piece)?.0))
     }
@@ -680,79 +675,5 @@ impl<'a> RecordView<'a> {
             width: rect.width,
             height: rect.height,
         })
-    }
-
-    pub(crate) fn baselines(&self, piece: RecordPiece) -> Option<(Option<f32>, Option<f32>)> {
-        let block = self.block(piece)?;
-        let first = (!block.first_baseline.is_nan()).then_some(block.first_baseline);
-        let last = (!block.last_baseline.is_nan()).then_some(block.last_baseline);
-        Some((first, last))
-    }
-
-    pub(crate) fn node_y_ranges(&self) -> Vec<(NodeId, f32, f32)> {
-        let mut out = Vec::new();
-        for root in self.roots() {
-            self.walk(root, Placement::default(), |piece, rect, placement| {
-                let Some(block) = self.block(piece) else {
-                    return true;
-                };
-                if self.index.get(self.records, block.node) != Some(piece.0) {
-                    return true;
-                }
-                let y = placement.rounded.1;
-                if y.is_finite() && rect.height.is_finite() && rect.height > 0.0 {
-                    out.push((block.node, y, y + rect.height));
-                }
-                true
-            });
-        }
-        out
-    }
-
-    fn meets(rect: PhysicalRect, y0: f32, y1: f32) -> bool {
-        let slack = LAYOUT_UNIT.1;
-        y0 <= rect.y + rect.height + slack && y1 >= rect.y - slack
-    }
-
-    fn intersects(a: PhysicalRect, b: PhysicalRect) -> bool {
-        a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
-    }
-
-    fn collect_in(&self, rect: PhysicalRect) -> (Vec<RecordPiece>, u32) {
-        let mut out = Vec::new();
-        let mut visited = 0u32;
-        let Some(root) = self.roots().next() else {
-            return (out, visited);
-        };
-        self.walk(root, Placement::default(), |piece, rel, placement| {
-            visited += 1;
-            let Some(block) = self.block(piece) else {
-                return false;
-            };
-            let top = placement.exact.1 + block.reach_top;
-            let bottom = placement.exact.1 + block.reach_bottom;
-            if !Self::meets(rect, top, bottom) {
-                return false;
-            }
-            let absolute = PhysicalRect {
-                x: placement.rounded.0,
-                y: placement.rounded.1,
-                width: rel.width,
-                height: rel.height,
-            };
-            if Self::intersects(absolute, rect) {
-                out.push(piece);
-            }
-            true
-        });
-        (out, visited)
-    }
-
-    pub(crate) fn pieces_in(&self, rect: PhysicalRect) -> Vec<RecordPiece> {
-        self.collect_in(rect).0
-    }
-
-    pub(crate) fn pieces_in_visited(&self, rect: PhysicalRect) -> (Vec<RecordPiece>, u32) {
-        self.collect_in(rect)
     }
 }

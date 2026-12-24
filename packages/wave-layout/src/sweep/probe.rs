@@ -17,7 +17,7 @@ use wave_text::TextContext;
 
 use super::dirty::Marks;
 use super::flow::Frame;
-use super::island::{node_boxes, preorder, BoxIdentity, Islands, NodeBoxes, OldLayout};
+use super::island::{node_boxes, preorder, stable_order, BoxIdentity, Islands, NodeBoxes, OldLayout};
 use super::kept::Kept;
 use super::record::{
     BlockRecord, Origin, ParagraphRecord, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_ISLAND,
@@ -107,6 +107,12 @@ fn bits(rect: PhysicalRect) -> [u32; 4] {
     [rect.x, rect.y, rect.width, rect.height].map(|value| (value + 0.0).to_bits())
 }
 
+/// Fold the bytes of `values` into an FNV-1a hash, shared by every field the result hashes.
+#[inline(never)]
+fn hash_words(hash: u64, values: &[u32]) -> u64 {
+    fnv1a(hash, values.iter().flat_map(|value| value.to_le_bytes()))
+}
+
 /// Node to record index for the few nodes an edit names. A lookup scans the live records once
 /// and keeps the answer, so an edit that names one node builds no full map. After 16 distinct
 /// lookups it builds one map instead, so a bulk restyle stays linear.
@@ -160,6 +166,14 @@ impl<'a> NodeLookup<'a> {
             map.entry(block.node).or_insert(index);
         }
         map
+    }
+}
+
+/// Take the cached style table when it still matches the page, or build a fresh one.
+fn styles_for<'a>(cache: Option<StylesCache>, doc: &'a Document) -> Styles<'a> {
+    match cache {
+        Some(cache) if cache.matches(doc) => Styles::with_cache(doc, cache),
+        _ => Styles::new(doc),
     }
 }
 
@@ -233,11 +247,7 @@ impl SweepProbe {
             boxes: &engine.boxes,
             box_ids: &self.box_ids,
         };
-        let cached = match self.styles_cache.take() {
-            Some(cache) if cache.matches(doc) => Styles::with_cache(doc, cache),
-            _ => Styles::new(doc),
-        };
-        let mut styles = cached;
+        let mut styles = styles_for(self.styles_cache.take(), doc);
         let mut finder = LineFinder::new(text);
         let outcome = update::apply(
             &mut self.records,
@@ -361,10 +371,7 @@ impl SweepProbe {
             self.styles_cache = None;
             None
         };
-        let mut styles = match cached {
-            Some(cache) if cache.matches(doc) => Styles::with_cache(doc, cache),
-            _ => Styles::new(doc),
-        };
+        let mut styles = styles_for(cached, doc);
         let mut state = State::default();
         let mut finder = LineFinder::with_widths(text, std::mem::take(&mut self.widths));
         if counted {
@@ -418,9 +425,7 @@ impl SweepProbe {
     /// Counts and sizes of the last run as JSON, with a hash of all bits that it found.
     pub fn result(&self) -> String {
         let mut hash = 0xcbf2_9ce4_8422_2325;
-        let mut add = |values: &[u32]| {
-            hash = fnv1a(hash, values.iter().flat_map(|value| value.to_le_bytes()));
-        };
+        let mut add = |values: &[u32]| hash = hash_words(hash, values);
         for (_, block) in self.records.blocks.live() {
             add(&[block.node.raw(), block.parent, block.end, block.flags]);
             add(&bits(block.rect()));
@@ -577,6 +582,24 @@ struct Raw<'a> {
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(size_of::<Raw<'static>>() <= 12);
 
+/// The wrapper fragment and parent fragment of an atomic box whose wrapper differs from the
+/// parent's own fragment.
+fn wrapper_pair(
+    old: OldPage<'_>,
+    records: &Records,
+    block: &BlockRecord,
+    id: Option<FragmentId>,
+) -> Option<(FragmentId, FragmentId)> {
+    let parent = records
+        .blocks
+        .get(block.parent)
+        .and_then(|parent| old.fragment_of(parent.node))?;
+    let wrapper = id
+        .and_then(|id| old.fragments.get(id))
+        .and_then(|fragment| fragment.parent)?;
+    (wrapper != parent).then_some((wrapper, parent))
+}
+
 fn exact_of(
     old: OldPage<'_>,
     records: &Records,
@@ -587,19 +610,10 @@ fn exact_of(
     if block.flags & RECORD_ATOMIC == 0 {
         return exact;
     }
-    let parent = records
-        .blocks
-        .get(block.parent)
-        .and_then(|parent| old.fragment_of(parent.node));
-    let wrapper = id
-        .and_then(|id| old.fragments.get(id))
-        .and_then(|fragment| fragment.parent);
-    if let (Some(parent), Some(wrapper)) = (parent, wrapper) {
-        if wrapper != parent {
-            if let Some(offset) = old.exact_offset_within(wrapper, parent) {
-                exact.x = offset.0 + exact.x;
-                exact.y = offset.1 + exact.y;
-            }
+    if let Some((wrapper, parent)) = wrapper_pair(old, records, block, id) {
+        if let Some(offset) = old.exact_offset_within(wrapper, parent) {
+            exact.x = offset.0 + exact.x;
+            exact.y = offset.1 + exact.y;
         }
     }
     exact
@@ -642,19 +656,10 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
             .map(|fragment| fragment.border_rect)
             .unwrap_or_default();
         if block.flags & RECORD_ATOMIC != 0 {
-            let parent = records
-                .blocks
-                .get(block.parent)
-                .and_then(|parent| old.fragment_of(parent.node));
-            let wrapper = id
-                .and_then(|id| old.fragments.get(id))
-                .and_then(|fragment| fragment.parent);
-            if let (Some(parent), Some(wrapper)) = (parent, wrapper) {
-                if wrapper != parent {
-                    if let Some(offset) = old.fragments.offset_within(wrapper, parent) {
-                        old_rounded.x = offset.x + old_rounded.x;
-                        old_rounded.y = offset.y + old_rounded.y;
-                    }
+            if let Some((wrapper, parent)) = wrapper_pair(old, records, block, id) {
+                if let Some(offset) = old.fragments.offset_within(wrapper, parent) {
+                    old_rounded.x = offset.x + old_rounded.x;
+                    old_rounded.y = offset.y + old_rounded.y;
                 }
             }
         }
@@ -703,17 +708,15 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
         if id.is_some() {
             flags |= RAW_HAS_ID;
         }
+        if flags & RAW_TINY_SEED == RAW_TINY_SEED {
+            flags |= RAW_TINY;
+        }
         pos[index as usize] = raws.len();
         raws.push(Raw {
             block,
             page_y,
             flags,
         });
-    }
-    for raw in &mut raws {
-        if raw.flags & RAW_TINY_SEED == RAW_TINY_SEED {
-            raw.flags |= RAW_TINY;
-        }
     }
     for i in (0..raws.len()).rev() {
         let flags = raws[i].flags;
@@ -846,10 +849,11 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
             ));
         }
     }
-    hidden.sort_unstable_by(|a, b| b.cmp(a));
-    hidden.truncate(MAX_LISTED);
-    let hidden: Vec<_> = hidden
+    let order = stable_order(&hidden, &mut |a, b| b.cmp(a));
+    let hidden: Vec<_> = order
         .iter()
+        .take(MAX_LISTED)
+        .filter_map(|&index| hidden.get(index))
         .map(|(blocks, name)| format!("{blocks} {name}"))
         .collect();
     let _ = write!(report, ",\"hidden\":{hidden:?}");

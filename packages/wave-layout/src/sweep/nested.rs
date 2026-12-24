@@ -41,7 +41,7 @@ use crate::geometry::{Direction, LogicalSize, PhysicalEdges, PhysicalRect, Writi
 use crate::style_extract::{BoxStyle, DisplayMode, GridTrackList, LengthPct, TrackSize};
 use crate::sweep::flex::{ItemSize, Scratch};
 use crate::sweep::flow::{resolve, resolve_in, Ending, Used, FRAME_PLACED};
-use crate::sweep::island::{Island, Reason};
+use crate::sweep::island::{apply_order, stable_order, Island, Reason};
 use crate::sweep::record::{
     BlockRecord, ParagraphOverflow, ParagraphRecord, RecordList, RECORD_ANONYMOUS, RECORD_DEAD,
 };
@@ -107,16 +107,19 @@ pub(in crate::sweep) struct Mark {
     pub(in crate::sweep) positioned: usize,
 }
 
+/// Link a positioned record to the next one waiting for the same block.
+fn link_positioned(waiting: &mut FxHashMap<u32, u32>, position: &mut PositionedRecord, index: u32) {
+    position.next = if position.done {
+        NO_RECORD
+    } else {
+        waiting.insert(position.block, index).unwrap_or(NO_RECORD)
+    };
+}
+
 impl Records {
     pub(in crate::sweep) fn push_positioned(&mut self, mut position: PositionedRecord) {
         let index = self.positioned.len() as u32;
-        position.next = if position.done {
-            NO_RECORD
-        } else {
-            self.positioned_waiting
-                .insert(position.block, index)
-                .unwrap_or(NO_RECORD)
-        };
+        link_positioned(&mut self.positioned_waiting, &mut position, index);
         self.positioned.push(position);
     }
 
@@ -136,13 +139,7 @@ impl Records {
             ..
         } = self;
         for (index, position) in positioned.iter_mut().enumerate() {
-            position.next = if position.done {
-                NO_RECORD
-            } else {
-                positioned_waiting
-                    .insert(position.block, index as u32)
-                    .unwrap_or(NO_RECORD)
-            };
+            link_positioned(positioned_waiting, position, index as u32);
         }
     }
 
@@ -772,7 +769,9 @@ impl Records {
         live: &mut [Option<Nested>],
         sorted: &mut Sorted,
     ) -> Option<()> {
-        live.sort_unstable_by_key(|item| item.as_ref().map(|item| item.order));
+        let key = |item: &Option<Nested>| item.as_ref().map(|item| item.order);
+        let order = stable_order(live, &mut |a, b| key(a).cmp(&key(b)));
+        apply_order(live, order);
         let mut next = start.block;
         let ordered = live.iter().flatten().all(|item| {
             let ok = item.start.block == next;

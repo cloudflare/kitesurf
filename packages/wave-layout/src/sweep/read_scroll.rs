@@ -4,7 +4,7 @@
 
 //! Overflow and scroll answers read from the sweep's records, beside the old FragmentTree answers.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use smallvec::SmallVec;
 use wave_dom::Document;
@@ -58,7 +58,6 @@ pub(crate) struct ScrollView<'a, 't> {
     view: RecordView<'a>,
     finder: RefCell<Option<LineFinder<'t>>>,
     band: RefCell<Band>,
-    marker_refused: Cell<u32>,
     ink: InkAnswers<'a>,
 }
 
@@ -112,7 +111,6 @@ impl<'a, 't> ScrollView<'a, 't> {
             view,
             finder: RefCell::new(finder),
             band: RefCell::new(Band::default()),
-            marker_refused: Cell::new(0),
             ink,
         }
     }
@@ -133,10 +131,6 @@ impl<'a, 't> ScrollView<'a, 't> {
         view: RecordView<'a>,
     ) -> Self {
         Self::build(doc, records, view, None)
-    }
-
-    pub(crate) fn marker_refused(&self) -> u32 {
-        self.marker_refused.get()
     }
 
     fn facts(&self, id: u32) -> Option<Facts> {
@@ -431,7 +425,10 @@ impl<'a, 't> ScrollView<'a, 't> {
         let size = scroll_end.extent(
             clips,
             child_scroll,
-            PhysicalSize { width: child_block.width, height: child_block.height },
+            PhysicalSize {
+                width: child_block.width,
+                height: child_block.height,
+            },
             (margin_x, margin_y),
             shift,
         );
@@ -445,17 +442,36 @@ impl<'a, 't> ScrollView<'a, 't> {
         Some((size, rel, ink_parent))
     }
 
-    fn scroll_grid(&self, id: u32, block: &BlockRecord, facts: &Facts, style: &BoxStyle) -> Option<PhysicalSize> {
+    fn scroll_grid(
+        &self,
+        id: u32,
+        block: &BlockRecord,
+        facts: &Facts,
+        style: &BoxStyle,
+    ) -> Option<PhysicalSize> {
         let (flow, positioned) = self.direct_children(id)?;
         let vertical = style.writing_mode.is_vertical();
         let reverse_x = if vertical {
-            matches!(style.writing_mode, WritingMode::VerticalRl | WritingMode::SidewaysRl)
+            matches!(
+                style.writing_mode,
+                WritingMode::VerticalRl | WritingMode::SidewaysRl
+            )
         } else {
             style.direction == Direction::Rtl
         };
-        let reverse_y = vertical && ((style.direction == Direction::Rtl) != (style.writing_mode == WritingMode::SidewaysLr));
-        let end_x_padding = if reverse_x { facts.padding.left } else { facts.padding.right };
-        let end_y_padding = if reverse_y { facts.padding.top } else { facts.padding.bottom };
+        let reverse_y = vertical
+            && ((style.direction == Direction::Rtl)
+                != (style.writing_mode == WritingMode::SidewaysLr));
+        let end_x_padding = if reverse_x {
+            facts.padding.left
+        } else {
+            facts.padding.right
+        };
+        let end_y_padding = if reverse_y {
+            facts.padding.top
+        } else {
+            facts.padding.bottom
+        };
         let scroll_end = ScrollEnd::new(style, end_x_padding, end_y_padding);
         let (end_x, end_y) = if scroll_end.include_margins {
             (end_x_padding, end_y_padding)
@@ -476,15 +492,27 @@ impl<'a, 't> ScrollView<'a, 't> {
             max_x = max_x.max(right.max(right - rel.0 + margin.right + end_x));
             max_y = max_y.max(bottom.max(bottom - rel.1 + margin.bottom + end_y));
         }
-        let mut scroll = PhysicalSize { width: max_x, height: max_y };
+        let mut scroll = PhysicalSize {
+            width: max_x,
+            height: max_y,
+        };
         self.expand_positioned(id, &mut scroll, &positioned)?;
         Some(scroll)
     }
 
-    fn scroll_flex(&self, id: u32, block: &BlockRecord, facts: &Facts, style: &BoxStyle) -> Option<PhysicalSize> {
+    fn scroll_flex(
+        &self,
+        id: u32,
+        block: &BlockRecord,
+        facts: &Facts,
+        style: &BoxStyle,
+    ) -> Option<PhysicalSize> {
         let (flow, positioned) = self.direct_children(id)?;
         let content_w = self.content_width(block, facts);
-        let is_row = matches!(style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
+        let is_row = matches!(
+            style.flex_direction(),
+            FlexDirection::Row | FlexDirection::RowReverse
+        );
         let cross_reverse = style.flex_wrap() == FlexWrap::WrapReverse;
         let scroll_end = ScrollEnd::new(style, facts.padding.right, facts.padding.bottom);
         let height_basis = self.parent_height_basis(id, facts);
@@ -510,7 +538,12 @@ impl<'a, 't> ScrollView<'a, 't> {
             min_x = min_x.min(cb.x);
             min_y = min_y.min(cb.y);
         }
-        let border = PhysicalRect { x: 0.0, y: 0.0, width: block.width, height: block.height };
+        let border = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: block.width,
+            height: block.height,
+        };
         let padding = [
             facts.padding.top,
             facts.padding.right,
@@ -527,7 +560,13 @@ impl<'a, 't> ScrollView<'a, 't> {
         ))
     }
 
-    fn scroll_flow(&self, id: u32, block: &BlockRecord, facts: &Facts, style: &BoxStyle) -> Option<PhysicalSize> {
+    fn scroll_flow(
+        &self,
+        id: u32,
+        block: &BlockRecord,
+        facts: &Facts,
+        style: &BoxStyle,
+    ) -> Option<PhysicalSize> {
         let inline = self.inline_mode(id)?;
         let (flow, positioned) = self.direct_children(id)?;
         let paragraphs = self.paragraphs(id);
@@ -544,7 +583,6 @@ impl<'a, 't> ScrollView<'a, 't> {
                     && style.position == PositionKind::Relative)
                 || self.local_is(block.node, "dt"))
         {
-            self.marker_refused.set(self.marker_refused.get() + 1);
             return None;
         }
         if paragraphs.is_empty() && flow.len() == 1 && block.height > 0.0 {
@@ -553,7 +591,10 @@ impl<'a, 't> ScrollView<'a, 't> {
                 return None;
             }
         }
-        let mut scroll = PhysicalSize { width: block.width, height: block.height };
+        let mut scroll = PhysicalSize {
+            width: block.width,
+            height: block.height,
+        };
         if inline {
             for (index, paragraph) in paragraphs {
                 let (extent, _) = self.paragraph_extent(index, &paragraph, block, facts)?;
@@ -571,8 +612,16 @@ impl<'a, 't> ScrollView<'a, 't> {
         let body = self.body_propagates(id);
         let reverse_x = facts.direction == Direction::Rtl;
         let reverse_y = false;
-        let padding_x = if reverse_x { facts.padding.left } else { facts.padding.right };
-        let padding_y = if reverse_y { facts.padding.top } else { facts.padding.bottom };
+        let padding_x = if reverse_x {
+            facts.padding.left
+        } else {
+            facts.padding.right
+        };
+        let padding_y = if reverse_y {
+            facts.padding.top
+        } else {
+            facts.padding.bottom
+        };
         let scroll_end = if body {
             ScrollEnd::default()
         } else {
@@ -618,7 +667,10 @@ impl<'a, 't> ScrollView<'a, 't> {
             if live.node_id == Some(block.node) && live.has_custom_scroll() {
                 return Some(live.scroll_overflow(tree));
             }
-            return Some(PhysicalSize { width: block.width, height: block.height });
+            return Some(PhysicalSize {
+                width: block.width,
+                height: block.height,
+            });
         }
         if refused(&block) {
             return None;
@@ -663,10 +715,7 @@ impl<'a, 't> ScrollView<'a, 't> {
         }
         if matches!(
             style.display,
-            DisplayMode::Inline
-                | DisplayMode::Ruby
-                | DisplayMode::Contents
-                | DisplayMode::None
+            DisplayMode::Inline | DisplayMode::Ruby | DisplayMode::Contents | DisplayMode::None
         ) {
             return None;
         }
@@ -716,14 +765,6 @@ impl<'a, 't> ScrollView<'a, 't> {
         Some(ink)
     }
 
-    pub(crate) fn ink_bytes(&self) -> usize {
-        self.ink.bytes()
-    }
-
-    pub(crate) fn ink_refused(&self) -> u32 {
-        self.ink.refused()
-    }
-
     pub(crate) fn scroll_overflow(&self, piece: RecordPiece) -> Option<PhysicalSize> {
         if let Some((id, tree)) = self.live_fragment(piece) {
             return tree.get(id).map(|fragment| fragment.scroll_overflow(tree));
@@ -734,19 +775,5 @@ impl<'a, 't> ScrollView<'a, 't> {
             return self.rounded_size(piece);
         }
         Some(scroll)
-    }
-
-    pub(crate) fn page_scroll_size(&self) -> Option<PhysicalSize> {
-        let (root, _) = self
-            .records
-            .blocks
-            .live()
-            .find(|(_, block)| block.parent == NO_RECORD)?;
-        if let Some(size) = self.scroll_overflow(RecordPiece(root)) {
-            return Some(size);
-        }
-        let tree = self.view.old_fragments()?;
-        let id = self.view.old_fragment(RecordPiece(root))?;
-        tree.get(id).map(|fragment| fragment.scroll_overflow(tree))
     }
 }

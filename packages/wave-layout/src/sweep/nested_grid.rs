@@ -13,7 +13,7 @@ use crate::geometry::{Direction, IntrinsicSizes, LogicalSize, WritingMode};
 use crate::style_extract::{AlignValue, BoxStyle, PositionKind};
 use crate::sweep::grid::{align_of, Grid, ItemSize as GridSize, ItemSizes};
 use crate::sweep::table::TableScratch;
-use crate::sweep::{intrinsic, replaced, width_store};
+use crate::sweep::{intrinsic, width_store};
 use crate::BoxId;
 
 #[derive(Default)]
@@ -227,31 +227,8 @@ fn widths_for<'a, 'r>(
     child: Child<'a>,
     space: &ConstraintSpace,
 ) -> Option<(f32, f32)> {
-    if let (BoxKind::Replaced, Some(node)) = (child.node.kind, child.node.node_id) {
-        if let Ok(meta) = replaced::meta(sweep.doc, node, child.style, sweep.finder.text) {
-            return Some(replaced::intrinsic(child.style, &meta, space));
-        }
-    }
-    if let (BoxKind::Block, Some(node)) = (child.node.kind, child.node.node_id) {
-        let layout = sweep.islands.layout;
-        let store = &mut *sweep.store;
-        let containers = &mut sweep.work.containers;
-        let table_columns = &mut sweep.work.table_columns;
-        if let Ok(size) = intrinsic::widths_with(
-            sweep.doc,
-            sweep.styles,
-            sweep.finder,
-            store,
-            Some(intrinsic::Host {
-                layout,
-                containers,
-                table_columns: Some(table_columns),
-            }),
-            node,
-            space,
-        ) {
-            return Some((size.min_content, size.max_content));
-        }
+    if let Some(size) = super::live::child_widths(sweep, child, space) {
+        return Some(size);
     }
     if matches!(
         child.node.kind,
@@ -338,14 +315,8 @@ fn old_widths<'a, 'r>(
     sweep.records.stats.live_intrinsic += 1;
     sweep.tally_old("widths", child.id, || format!("{:?}", child.node.kind));
     let (mut ctx, store) = sweep.context_and_store();
-    let sizes = width_store::old_measure(
-        store,
-        &mut ctx,
-        child.id,
-        child.node.node_id,
-        space,
-        false,
-    );
+    let sizes =
+        width_store::old_measure(store, &mut ctx, child.id, child.node.node_id, space, false);
     (sizes.min_content, sizes.max_content)
 }
 

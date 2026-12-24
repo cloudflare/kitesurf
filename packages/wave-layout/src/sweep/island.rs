@@ -155,12 +155,36 @@ impl BoxIdentity {
     }
 }
 
+/// The order of `slice`'s indices after a stable sort, so a sort moves `usize`s and shares one
+/// instantiation of the algorithm for every element type.
+pub(super) fn stable_order<T>(
+    slice: &[T],
+    compare: &mut dyn FnMut(&T, &T) -> std::cmp::Ordering,
+) -> SmallVec<[usize; 16]> {
+    let mut order: SmallVec<[usize; 16]> = (0..slice.len()).collect();
+    crate::sort::stable_by(&mut order, &mut |&a, &b| compare(&slice[a], &slice[b]));
+    order
+}
+
+/// Reorder `slice` so that position `i` holds the element that was at `order[i]`.
+pub(super) fn apply_order<T>(slice: &mut [T], order: SmallVec<[usize; 16]>) {
+    let mut dest: SmallVec<[usize; 16]> = SmallVec::from_elem(0, order.len());
+    for (new_index, &old_index) in order.iter().enumerate() {
+        dest[old_index] = new_index;
+    }
+    for i in 0..dest.len() {
+        while dest[i] != i {
+            let j = dest[i];
+            slice.swap(i, j);
+            dest.swap(i, j);
+        }
+    }
+}
+
 /// The first box of each node, indexed by the node's arena index.
 #[derive(Debug, Default)]
 pub(super) struct NodeBoxes {
     slots: Vec<Option<BoxId>>,
-    /// Box ids waiting for the preorder walk, kept to avoid reallocating it.
-    stack: Vec<BoxId>,
 }
 
 impl NodeBoxes {
@@ -171,22 +195,9 @@ impl NodeBoxes {
         let Some(root) = boxes.root() else {
             return;
         };
-        self.stack.clear();
-        self.stack.push(root);
-        while let Some(id) = self.stack.pop() {
-            let Some(node) = boxes.get(id) else {
-                continue;
-            };
-            if let Some(node_id) = node.node_id {
+        for id in preorder(boxes, root) {
+            if let Some(node_id) = boxes.get(id).and_then(|node| node.node_id) {
                 self.insert_if_vacant(node_id, id);
-            }
-            if id != root && node.parent.is_some() {
-                if let Some(sibling) = node.next_sibling {
-                    self.stack.push(sibling);
-                }
-            }
-            if let Some(child) = node.first_child {
-                self.stack.push(child);
             }
         }
     }

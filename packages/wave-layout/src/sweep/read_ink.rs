@@ -241,7 +241,6 @@ fn moved(view: RecordView<'_>, id: u32, child: &BlockRecord, rect: PhysicalRect)
 pub(crate) struct InkAnswers<'a> {
     records: &'a Records,
     rects: Vec<PhysicalRect>,
-    refused: u32,
 }
 
 struct Build<'a> {
@@ -408,7 +407,6 @@ impl<'a> InkAnswers<'a> {
             }
         }
         let mut refuse = vec![false; len as usize];
-        let mut refused = 0u32;
         let mut counts = vec![0u32; len as usize + 1];
         for paragraph in records.paragraphs.iter() {
             let block = paragraph.block as usize;
@@ -512,7 +510,6 @@ impl<'a> InkAnswers<'a> {
                         ink = union_rect(ink, rect);
                         if block_refused {
                             refuse[id as usize] = true;
-                            refused += 1;
                         }
                     }
                 } else {
@@ -559,11 +556,7 @@ impl<'a> InkAnswers<'a> {
                 }
             }
         }
-        Self {
-            records,
-            rects,
-            refused,
-        }
+        Self { records, rects }
     }
 
     pub(crate) fn ink(&self, piece: RecordPiece) -> Option<PhysicalRect> {
@@ -575,13 +568,5 @@ impl<'a> InkAnswers<'a> {
             .get(piece.0 as usize)
             .copied()
             .or_else(|| Some(border_rect(block)))
-    }
-
-    pub(crate) fn refused(&self) -> u32 {
-        self.refused
-    }
-
-    pub(crate) fn bytes(&self) -> usize {
-        self.rects.capacity() * std::mem::size_of::<PhysicalRect>()
     }
 }

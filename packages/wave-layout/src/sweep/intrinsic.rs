@@ -224,9 +224,7 @@ pub(super) fn cell_widths<'a>(
         return Err(Reason::Unsupported);
     }
     let el = doc.element(node).ok_or(Reason::Unsupported)?;
-    if is_special(el) && !is_replaced_tag(el) {
-        return Err(special_reason(el));
-    }
+    special_child(el)?;
     if is_replaced_tag(el) {
         return Err(Reason::Replaced);
     }
@@ -280,9 +278,7 @@ pub(super) fn cell_widths<'a>(
         let Some(child_el) = doc.element(child) else {
             continue;
         };
-        if is_special(child_el) && !is_replaced_tag(child_el) {
-            return Err(special_reason(child_el));
-        }
+        special_child(child_el)?;
         if is_replaced_tag(child_el) {
             return Err(Reason::Replaced);
         }
@@ -362,6 +358,11 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
 
     pub(super) fn doc(&self) -> &'a Document {
         self.doc
+    }
+
+    /// Whether a replaced element shows its alt text, which the old engine lays out.
+    fn alt_refused(&self, node: NodeId, el: &wave_dom::element::ElementData) -> bool {
+        is_replaced_tag(el) && shows_alt_text(self.doc, node, el)
     }
 
     pub(super) fn save_columns(&mut self, id: crate::BoxId, columns: Columns) {
@@ -640,11 +641,8 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 replaced::meta(doc, node, style, finder.text).map_err(|_| Reason::Missing)?;
             let size = crate::fc::replaced_oof::natural_size_in(style, &meta, space);
             let logical = size.to_logical(mode);
-            let edges = resolve_edges(style, 0.0, mode, dir);
-            let outer_pb = logical_inline_extent(&edges);
-            let margin = edges.logical.margin;
-            let outer_m = margin.inline_start.unwrap_or(0.0) + margin.inline_end.unwrap_or(0.0);
-            let max = logical.inline + outer_m;
+            let (outer_pb, margins) = outer_inline(style, mode, dir);
+            let max = logical.inline + margins[0] + margins[1];
             let saved = if crate::fc::replaced_oof::has_percent_inline_size(style, mode) {
                 (logical.inline - outer_pb).max(0.0)
             } else {
@@ -657,10 +655,8 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         }
         let intrinsic = self.atomic_content(node, style_id, space)?;
         let style = &self.styles.get(style_id).style;
-        let edges = resolve_edges(style, 0.0, mode, dir);
-        let outer_pb = logical_inline_extent(&edges);
-        let margin = edges.logical.margin;
-        let outer_m = margin.inline_start.unwrap_or(0.0) + margin.inline_end.unwrap_or(0.0);
+        let (outer_pb, margins) = outer_inline(style, mode, dir);
+        let outer_m = margins[0] + margins[1];
         let min = intrinsic.min_content.max(0.0) + outer_pb + outer_m;
         let max = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb + outer_m;
         Ok((min, max))
@@ -685,7 +681,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             if display == DisplayMode::None {
                 continue;
             }
-            if is_replaced_tag(el) && shows_alt_text(self.doc, node, el) {
+            if self.alt_refused(node, el) {
                 return Err(Reason::Replaced);
             }
             if is_replaced_tag(el)
@@ -726,13 +722,11 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 if oof {
                     return Err(Reason::Unsupported);
                 }
-                if is_special(el) && !is_replaced_tag(el) {
-                    return Err(special_reason(el));
-                }
+                special_child(el)?;
                 if self.styles.get(style_id).flat {
                     return Err(Reason::Unsupported);
                 }
-                if is_replaced_tag(el) && shows_alt_text(self.doc, current, el) {
+                if self.alt_refused(current, el) {
                     return Err(Reason::Replaced);
                 }
                 if self.styles.has_first_styles(current) {
@@ -879,10 +873,8 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             let Some(el) = self.doc.element(child) else {
                 continue;
             };
-            if is_special(el) && !is_replaced_tag(el) {
-                return Err(special_reason(el));
-            }
-            if is_replaced_tag(el) && shows_alt_text(self.doc, child, el) {
+            special_child(el)?;
+            if self.alt_refused(child, el) {
                 return Err(Reason::Replaced);
             }
             let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
@@ -941,7 +933,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             return Err(Reason::Generated);
         }
         if is_replaced_tag(el) {
-            if shows_alt_text(self.doc, node, el) {
+            if self.alt_refused(node, el) {
                 return Err(Reason::Replaced);
             }
             if self.has_shown_pseudo(node, style_id) {
@@ -1080,14 +1072,12 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 let Some(el) = self.doc.element(child) else {
                     continue;
                 };
-                if is_special(el) && !is_replaced_tag(el) {
-                    return Err(special_reason(el));
-                }
+                special_child(el)?;
                 let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
                 if self.styles.get(child_id).flat {
                     return Err(Reason::Unsupported);
                 }
-                if is_replaced_tag(el) && shows_alt_text(self.doc, child, el) {
+                if self.alt_refused(child, el) {
                     return Err(Reason::Replaced);
                 }
                 let (display, float, oof) = {
@@ -1135,13 +1125,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                         let intrinsic = self.nested(child, &child_space)?;
                         let style = &self.styles.get(child_id).style;
                         // Percentages count from the width being measured, so they add nothing.
-                        let child_edges = resolve_edges(style, 0.0, mode, dir);
-                        let outer_pb = logical_inline_extent(&child_edges);
-                        let margin = child_edges.logical.margin;
-                        let margins = [
-                            margin.inline_start.unwrap_or(0.0),
-                            margin.inline_end.unwrap_or(0.0),
-                        ];
+                        let (outer_pb, margins) = outer_inline(style, mode, dir);
                         let min = intrinsic.min_content.max(0.0) + outer_pb;
                         let max =
                             intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb;
@@ -1279,6 +1263,28 @@ fn kind_of(style: &BoxStyle) -> Result<BoxKind, Reason> {
         DisplayMode::None => Err(Reason::Unsupported),
         _ => Err(Reason::Unsupported),
     }
+}
+
+/// Whether an element is a special tag that the sweep does not lay out.
+fn special_child(el: &wave_dom::element::ElementData) -> Result<(), Reason> {
+    if is_special(el) && !is_replaced_tag(el) {
+        Err(special_reason(el))
+    } else {
+        Ok(())
+    }
+}
+
+/// The inline padding and border of a style at a zero basis, and its two inline margins.
+fn outer_inline(style: &BoxStyle, mode: WritingMode, dir: Direction) -> (f32, [f32; 2]) {
+    let edges = resolve_edges(style, 0.0, mode, dir);
+    let margin = edges.logical.margin;
+    (
+        logical_inline_extent(&edges),
+        [
+            margin.inline_start.unwrap_or(0.0),
+            margin.inline_end.unwrap_or(0.0),
+        ],
+    )
 }
 
 fn special_reason(el: &wave_dom::element::ElementData) -> Reason {
