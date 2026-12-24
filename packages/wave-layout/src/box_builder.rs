@@ -630,6 +630,40 @@ impl Builder<'_> {
         let Some(el) = doc.element(node) else {
             return ElementCounterState::default();
         };
+        let implicit_list = matches!(&*el.local_name, "ol" | "ul" | "menu" | "dir");
+        let hot = doc.with_computed_style(node, |computed| {
+            let display = *computed.get_box().get_display();
+            if matches!(display, StyloDisplay::None) {
+                return true;
+            }
+            if display.is_list_item()
+                || matches!(
+                    display,
+                    StyloDisplay::Contents
+                        | StyloDisplay::RubyBase
+                        | StyloDisplay::RubyBaseContainer
+                        | StyloDisplay::RubyTextContainer
+                )
+                || implicit_list
+            {
+                return false;
+            }
+            let counters = computed.get_counters();
+            counters.counter_reset.is_empty()
+                && counters.counter_increment.is_empty()
+                && counters.counter_set.is_empty()
+        });
+        if hot == Some(true) {
+            return ElementCounterState::default();
+        }
+        self.element_counter_ops_slow(node, el)
+    }
+
+    /// The counter state of an element with counters, a list item, contents or an implicit list.
+    #[cold]
+    #[inline(never)]
+    fn element_counter_ops_slow(&mut self, node: NodeId, el: &ElementData) -> ElementCounterState {
+        let doc = self.doc;
         let sid = self.element_style(node, el);
         let (display, is_list_item, is_contents) = {
             let style = self.tree.style_by_id(sid);
@@ -1632,6 +1666,9 @@ impl Builder<'_> {
         };
         let data = el.stylo_data.borrow();
         let pseudos = &data.styles.pseudos;
+        if pseudos.is_empty() {
+            return false;
+        }
         pseudos.get(&PseudoElement::Before).is_some()
             || pseudos.get(&PseudoElement::After).is_some()
     }
@@ -1642,6 +1679,9 @@ impl Builder<'_> {
         }
         let el = self.doc.element(node)?;
         let data = el.stylo_data.borrow();
+        if data.styles.pseudos.is_empty() {
+            return None;
+        }
         let style = data.styles.pseudos.get(&pseudo)?;
         Some(extract_box_style(style))
     }
@@ -3200,11 +3240,15 @@ fn element_quotes(doc: &Document, node: NodeId) -> Quotes {
         .unwrap_or(Quotes::Auto)
 }
 
+#[cold]
+#[inline(never)]
 fn style_counter_ops(doc: &Document, node: NodeId) -> Vec<CounterOp> {
     doc.with_computed_style(node, counter_ops_from_computed)
         .unwrap_or_default()
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn inline_counter_ops(doc: &Document, node: NodeId) -> Vec<CounterOp> {
     let Some(style) = doc.attr(node, &LocalName::from("style")) else {
         return Vec::new();
@@ -3212,6 +3256,8 @@ pub(crate) fn inline_counter_ops(doc: &Document, node: NodeId) -> Vec<CounterOp>
     counter_declaration_ops(style)
 }
 
+#[cold]
+#[inline(never)]
 fn counter_declaration_ops(body: &str) -> Vec<CounterOp> {
     let mut ops = Vec::new();
     for declaration in body.split(';') {
@@ -3236,6 +3282,8 @@ enum CounterPairKind {
     Set,
 }
 
+#[cold]
+#[inline(never)]
 fn parse_counter_pairs(value: &str, kind: CounterPairKind, ops: &mut Vec<CounterOp>) {
     // No counter property takes a function, so one makes the whole declaration invalid.
     if value.contains('(') {
