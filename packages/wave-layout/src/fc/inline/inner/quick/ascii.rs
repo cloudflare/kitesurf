@@ -209,9 +209,47 @@ fn probes_ok(
     scratch: &mut ShapedBuffer,
 ) -> bool {
     PROBES.iter().all(|&(probe, strict)| {
+        if strict {
+            return probe_runs_match(shaper, params, features, lut, probe, scratch);
+        }
         probe_matches(shaper, params, features, lut, probe, scratch)
-            || (!strict && has_pair_interaction(shaper, params, probe))
+            || has_pair_interaction(shaper, params, probe)
     })
+}
+
+/// Split a probe at interacting pairs; each piece must sum exactly, and interacting pairs are
+/// left to `measure`, which checks every adjacent pair of the word it sums.
+fn probe_runs_match(
+    shaper: &mut Shaper,
+    params: &ShapeRunParams<'_>,
+    features: &ShapeFeatures,
+    lut: &AsciiAdvanceLut,
+    probe: &str,
+    scratch: &mut ShapedBuffer,
+) -> bool {
+    let mut start = 0;
+    for offset in 0..probe.len().saturating_sub(1) {
+        let interacts = shaper.graphemes_interact(
+            *params,
+            &probe[offset..offset + 1],
+            &probe[offset + 1..offset + 2],
+        );
+        if !interacts {
+            continue;
+        }
+        if !probe_matches(
+            shaper,
+            params,
+            features,
+            lut,
+            &probe[start..=offset],
+            scratch,
+        ) {
+            return false;
+        }
+        start = offset + 1;
+    }
+    probe_matches(shaper, params, features, lut, &probe[start..], scratch)
 }
 
 fn probe_matches(

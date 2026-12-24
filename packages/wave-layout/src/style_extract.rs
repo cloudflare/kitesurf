@@ -1204,12 +1204,20 @@ fn auto_track_size() -> &'static TrackSize {
     AUTO.get_or_init(|| TrackSize::Auto)
 }
 
-macro_rules! rare_getters {
-    ($($name:ident: $ty:ty = $default:expr),* $(,)?) => {
+macro_rules! rare_fields {
+    ($($name:ident, $set:ident: $ty:ty = $default:expr),* $(,)?) => {
         $(
             #[inline]
             pub fn $name(&self) -> $ty {
                 self.rare.as_ref().map_or($default, |rare| rare.$name)
+            }
+            /// Store the field only when it changes, so its default leaves `rare` unallocated.
+            #[inline]
+            pub fn $set(&mut self, value: $ty) {
+                if self.$name() == value {
+                    return;
+                }
+                self.rare_mut().$name = value;
             }
         )*
     };
@@ -1231,51 +1239,51 @@ macro_rules! flag_accessors {
 }
 
 impl BoxStyle {
-    rare_getters! {
-        padding: [LengthPct; 4] = [LengthPct::Px(0.0); 4],
-        inset: [LengthPctAuto; 4] = [LengthPctAuto::Auto; 4],
-        min_width: LengthPctAuto = LengthPctAuto::Auto,
-        min_height: LengthPctAuto = LengthPctAuto::Auto,
-        max_width: LengthPctAuto = LengthPctAuto::Auto,
-        max_height: LengthPctAuto = LengthPctAuto::Auto,
-        aspect_ratio: Option<f32> = None,
-        z_index: Option<i32> = None,
-        opacity: f32 = 1.0,
-        order: i32 = 0,
-        flex_direction: FlexDirection = FlexDirection::Row,
-        flex_wrap: FlexWrap = FlexWrap::NoWrap,
-        flex_grow: f32 = 0.0,
-        flex_shrink: f32 = 1.0,
-        flex_basis: LengthPctAuto = LengthPctAuto::Auto,
-        align_items: AlignValue = AlignValue::Normal,
-        align_self: AlignValue = AlignValue::Auto,
-        align_content: AlignValue = AlignValue::Normal,
-        justify_content: AlignValue = AlignValue::Normal,
-        justify_items: AlignValue = AlignValue::Normal,
-        justify_self: AlignValue = AlignValue::Auto,
-        row_gap: LengthPct = LengthPct::Px(0.0),
-        column_gap: LengthPct = LengthPct::Px(0.0),
-        table_layout: TableLayoutMode = TableLayoutMode::Auto,
-        border_collapse: BorderCollapse = BorderCollapse::Separate,
-        border_spacing: (f32, f32) = (0.0, 0.0),
-        caption_side: CaptionSide = CaptionSide::Top,
-        font_stretch: f32 = 100.0,
-        text_align_last: Option<TextAlign> = None,
-        text_indent: LengthPct = LengthPct::Px(0.0),
-        indented_lines: IndentedLines = IndentedLines::First,
-        orphans: u8 = 2,
-        widows: u8 = 2,
-        tab_size: f32 = 8.0,
-        letter_spacing: f32 = 0.0,
-        word_spacing: f32 = 0.0,
-        list_style_type: ListStyleType = ListStyleType::Disc,
-        ruby_align: RubyAlign = RubyAlign::SpaceAround,
-        ruby_overhang: RubyOverhang = RubyOverhang::Auto,
-        line_clamp: Option<NonZeroU32> = None,
-        text_box: TextBox = TextBox::default(),
-        break_before: BreakValue = BreakValue::Auto,
-        break_after: BreakValue = BreakValue::Auto,
-        break_inside: BreakValue = BreakValue::Auto,
+    rare_fields! {
+        padding, set_padding: [LengthPct; 4] = [LengthPct::Px(0.0); 4],
+        inset, set_inset: [LengthPctAuto; 4] = [LengthPctAuto::Auto; 4],
+        min_width, set_min_width: LengthPctAuto = LengthPctAuto::Auto,
+        min_height, set_min_height: LengthPctAuto = LengthPctAuto::Auto,
+        max_width, set_max_width: LengthPctAuto = LengthPctAuto::Auto,
+        max_height, set_max_height: LengthPctAuto = LengthPctAuto::Auto,
+        aspect_ratio, set_aspect_ratio: Option<f32> = None,
+        z_index, set_z_index: Option<i32> = None,
+        opacity, set_opacity: f32 = 1.0,
+        order, set_order: i32 = 0,
+        flex_direction, set_flex_direction: FlexDirection = FlexDirection::Row,
+        flex_wrap, set_flex_wrap: FlexWrap = FlexWrap::NoWrap,
+        flex_grow, set_flex_grow: f32 = 0.0,
+        flex_shrink, set_flex_shrink: f32 = 1.0,
+        flex_basis, set_flex_basis: LengthPctAuto = LengthPctAuto::Auto,
+        align_items, set_align_items: AlignValue = AlignValue::Normal,
+        align_self, set_align_self: AlignValue = AlignValue::Auto,
+        align_content, set_align_content: AlignValue = AlignValue::Normal,
+        justify_content, set_justify_content: AlignValue = AlignValue::Normal,
+        justify_items, set_justify_items: AlignValue = AlignValue::Normal,
+        justify_self, set_justify_self: AlignValue = AlignValue::Auto,
+        row_gap, set_row_gap: LengthPct = LengthPct::Px(0.0),
+        column_gap, set_column_gap: LengthPct = LengthPct::Px(0.0),
+        table_layout, set_table_layout: TableLayoutMode = TableLayoutMode::Auto,
+        border_collapse, set_border_collapse: BorderCollapse = BorderCollapse::Separate,
+        border_spacing, set_border_spacing: (f32, f32) = (0.0, 0.0),
+        caption_side, set_caption_side: CaptionSide = CaptionSide::Top,
+        font_stretch, set_font_stretch: f32 = 100.0,
+        text_align_last, set_text_align_last: Option<TextAlign> = None,
+        text_indent, set_text_indent: LengthPct = LengthPct::Px(0.0),
+        indented_lines, set_indented_lines: IndentedLines = IndentedLines::First,
+        orphans, set_orphans: u8 = 2,
+        widows, set_widows: u8 = 2,
+        tab_size, set_tab_size: f32 = 8.0,
+        letter_spacing, set_letter_spacing: f32 = 0.0,
+        word_spacing, set_word_spacing: f32 = 0.0,
+        list_style_type, set_list_style_type: ListStyleType = ListStyleType::Disc,
+        ruby_align, set_ruby_align: RubyAlign = RubyAlign::SpaceAround,
+        ruby_overhang, set_ruby_overhang: RubyOverhang = RubyOverhang::Auto,
+        line_clamp, set_line_clamp: Option<NonZeroU32> = None,
+        text_box, set_text_box: TextBox = TextBox::default(),
+        break_before, set_break_before: BreakValue = BreakValue::Auto,
+        break_after, set_break_after: BreakValue = BreakValue::Auto,
+        break_inside, set_break_inside: BreakValue = BreakValue::Auto,
     }
 
     flag_accessors! {
@@ -1353,6 +1361,9 @@ impl BoxStyle {
     pub fn set_rare(&mut self, fill: impl FnOnce(&mut RareBoxStyle)) {
         let mut rare = self.rare.as_deref().cloned().unwrap_or_default();
         fill(&mut rare);
+        if self.rare.as_deref() == Some(&rare) {
+            return;
+        }
         self.rare = rare.into_shared();
     }
 
@@ -1970,10 +1981,7 @@ impl BoxStyle {
     /// for edges, which no other box looks at, has to follow it.
     pub(crate) fn with_opacity_of(&self, new: &Self) -> Self {
         let mut style = self.clone();
-        let opacity = new.opacity();
-        if opacity != 1.0 || style.rare.is_some() {
-            style.rare_mut().opacity = opacity;
-        }
+        style.set_opacity(new.opacity());
         style.flags = (self.flags & !FLAG_HAS_INLINE_EDGES) | (new.flags & FLAG_HAS_INLINE_EDGES);
         style
     }
