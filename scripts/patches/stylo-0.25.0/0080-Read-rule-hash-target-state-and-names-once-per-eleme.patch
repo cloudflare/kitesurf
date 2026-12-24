@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Thu, 24 Dec 2026 01:01:04 +0000
+Subject: [PATCH] Read rule hash target state and names once per element
+
+Rule collection visits the same element's user-agent, user and author maps, and each get_all_matching_rules call re-read state, local_name and namespace. Read them once in RuleCollector::collect_all and pass the facts down.
+
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+---
+ rule_collector.rs | 53 +++++++++++++++++++++++++++++++++--------------
+ selector_map.rs   | 26 ++++++++++++++++++-----
+ 2 files changed, 59 insertions(+), 20 deletions(-)
+
+diff --git a/rule_collector.rs b/rule_collector.rs
+index 59b0619..9083b1a 100644
+--- a/rule_collector.rs
++++ b/rule_collector.rs
+@@ -8,7 +8,7 @@ use crate::applicable_declarations::{ApplicableDeclarationBlock, ApplicableDecla
+ use crate::dom::{TElement, TNode, TShadowRoot};
+ use crate::properties::{AnimationDeclarations, PropertyDeclarationBlock};
+ use crate::rule_tree::{CascadeLevel, CascadeOrigin, ShadowCascadeOrder, StyleSourceBorrow};
+-use crate::selector_map::SelectorMap;
++use crate::selector_map::{RuleHashTargetFacts, SelectorMap};
+ use crate::selector_parser::PseudoElement;
+ use crate::shared_lock::Locked;
+ use crate::stylesheets::{Origin, layer_rule::LayerOrder};
+@@ -144,7 +144,11 @@ where
+         self.in_tree(Some(host), f);
+     }
+ 
+-    fn collect_stylist_rules(&mut self, origin: Origin) {
++    fn collect_stylist_rules(
++        &mut self,
++        origin: Origin,
++        facts: &RuleHashTargetFacts<'_, E>,
++    ) {
+         let cascade_data = self.stylist.cascade_data().borrow_for_origin(origin);
+         let ua_elem_backed_map = if origin == Origin::UserAgent
+             && self.is_element_backed_pseudo_element()
+@@ -170,21 +174,30 @@ where
+             // Element-backed pseudo-elements (e.g. ::picker), also apply UA rules that target
+             // underlying element directly (like [popover] rules).
+             if let Some(map) = ua_elem_backed_map {
++                let target = collector.element;
++                let element_facts = RuleHashTargetFacts::read(&target);
+                 collector.collect_rules_in_map_with_target(
+                     map,
+                     cascade_level,
+                     cascade_data,
+-                    collector.element,
++                    target,
++                    &element_facts,
+                 );
+             }
+             if let Some(map) = normal_map {
+-                collector.collect_rules_in_map(map, cascade_level, cascade_data);
++                collector.collect_rules_in_map_with_target(
++                    map,
++                    cascade_level,
++                    cascade_data,
++                    collector.rule_hash_target,
++                    facts,
++                );
+             }
+         });
+     }
+ 
+-    fn collect_user_agent_rules(&mut self) {
+-        self.collect_stylist_rules(Origin::UserAgent);
++    fn collect_user_agent_rules(&mut self, facts: &RuleHashTargetFacts<'_, E>) {
++        self.collect_stylist_rules(Origin::UserAgent, facts);
+         #[cfg(feature = "gecko")]
+         self.collect_view_transition_dynamic_rules();
+     }
+@@ -208,12 +221,12 @@ where
+         }
+     }
+ 
+-    fn collect_user_rules(&mut self) {
++    fn collect_user_rules(&mut self, facts: &RuleHashTargetFacts<'_, E>) {
+         if !self.matches_user_and_content_rules {
+             return;
+         }
+ 
+-        self.collect_stylist_rules(Origin::User);
++        self.collect_stylist_rules(Origin::User, facts);
+     }
+ 
+     /// Presentational hints.
+@@ -275,11 +288,14 @@ where
+         cascade_level: CascadeLevel,
+         cascade_data: &'a CascadeData,
+     ) {
++        let rule_hash_target = self.rule_hash_target;
++        let facts = RuleHashTargetFacts::read(&rule_hash_target);
+         self.collect_rules_in_map_with_target(
+             map,
+             cascade_level,
+             cascade_data,
+-            self.rule_hash_target,
++            rule_hash_target,
++            &facts,
+         );
+     }
+ 
+@@ -290,11 +306,13 @@ where
+         cascade_level: CascadeLevel,
+         cascade_data: &'a CascadeData,
+         rule_hash_target: E,
++        facts: &RuleHashTargetFacts<'_, E>,
+     ) {
+         debug_assert!(self.in_sort_scope, "Rules gotta be sorted");
+         map.get_all_matching_rules(
+             self.element,
+             rule_hash_target,
++            facts,
+             self.rules,
+             self.context,
+             cascade_level,
+@@ -425,22 +443,25 @@ where
+             if collector.is_element_backed_pseudo_element()
+                 && let Some(map) = cascade_data.normal_rules(&[])
+             {
++                let target = collector.element;
++                let element_facts = RuleHashTargetFacts::read(&target);
+                 collector.collect_rules_in_map_with_target(
+                     map,
+                     cascade_level,
+                     cascade_data,
+-                    collector.element,
++                    target,
++                    &element_facts,
+                 );
+             }
+         });
+     }
+ 
+-    fn collect_document_author_rules(&mut self) {
++    fn collect_document_author_rules(&mut self, facts: &RuleHashTargetFacts<'_, E>) {
+         if !self.matches_document_author_rules {
+             return;
+         }
+ 
+-        self.collect_stylist_rules(Origin::Author);
++        self.collect_stylist_rules(Origin::Author, facts);
+     }
+ 
+     #[cold]
+@@ -562,8 +583,10 @@ where
+     ///
+     /// Note that `!important` rules are handled during rule tree insertion.
+     pub fn collect_all(mut self) {
+-        self.collect_user_agent_rules();
+-        self.collect_user_rules();
++        let rule_hash_target = self.rule_hash_target;
++        let facts = RuleHashTargetFacts::read(&rule_hash_target);
++        self.collect_user_agent_rules(&facts);
++        self.collect_user_rules(&facts);
+         if self.rule_inclusion == RuleInclusion::DefaultOnly {
+             return;
+         }
+@@ -586,7 +609,7 @@ where
+                 self.collect_rules_from_containing_shadow_tree();
+             }
+         }
+-        self.collect_document_author_rules();
++        self.collect_document_author_rules(&facts);
+         self.collect_style_attribute();
+         if may_have_shadow_context && self.rule_hash_target.has_part_attr() {
+             self.collect_part_rules_from_outer_trees();
+diff --git a/selector_map.rs b/selector_map.rs
+index 3fab5c7..5dd7a95 100644
+--- a/selector_map.rs
++++ b/selector_map.rs
+@@ -323,6 +323,23 @@ impl<T> SelectorMap<T> {
+     }
+ }
+ 
++/// Element properties shared by every bucket lookup for one rule hash target.
++pub(crate) struct RuleHashTargetFacts<'a, E: TElement> {
++    state: ElementState,
++    local_name: &'a <E::Impl as selectors::parser::SelectorImpl>::BorrowedLocalName,
++    namespace: &'a <E::Impl as selectors::parser::SelectorImpl>::BorrowedNamespaceUrl,
++}
++
++impl<'a, E: TElement> RuleHashTargetFacts<'a, E> {
++    pub(crate) fn read(target: &'a E) -> Self {
++        Self {
++            state: target.state(),
++            local_name: target.local_name(),
++            namespace: target.namespace(),
++        }
++    }
++}
++
+ impl SelectorMap<Rule> {
+     /// Append to `rule_list` all Rules in `self` that match element.
+     ///
+@@ -332,6 +349,7 @@ impl SelectorMap<Rule> {
+         &'a self,
+         element: E,
+         rule_hash_target: E,
++        facts: &RuleHashTargetFacts<'_, E>,
+         matching_rules_list: &mut ApplicableDeclarationList<'a>,
+         matching_context: &mut MatchingContext<E::Impl>,
+         cascade_level: CascadeLevel,
+@@ -405,7 +423,7 @@ impl SelectorMap<Rule> {
+         }
+ 
+         if (mask & BUCKET_LOCAL_NAME) != 0 {
+-            let local_name = rule_hash_target.local_name();
++            let local_name = facts.local_name;
+             if self.local_name_bloom_may_match(local_name)
+                 && let Some(rules) = self.local_name_hash.get(local_name)
+             {
+@@ -414,15 +432,13 @@ impl SelectorMap<Rule> {
+         }
+ 
+         if (mask & BUCKET_RARE_PSEUDO) != 0
+-            && rule_hash_target
+-                .state()
+-                .intersects(RARE_PSEUDO_CLASS_STATES)
++            && facts.state.intersects(RARE_PSEUDO_CLASS_STATES)
+         {
+             add(&self.rare_pseudo_classes);
+         }
+ 
+         if (mask & BUCKET_NAMESPACE) != 0
+-            && let Some(rules) = self.namespace_hash.get(rule_hash_target.namespace())
++            && let Some(rules) = self.namespace_hash.get(facts.namespace)
+         {
+             add(rules);
+         }

@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Thu, 24 Dec 2026 01:01:36 +0000
+Subject: [PATCH] Outline cold simple-selector arms
+
+Move the Nth, NthOf, Has, Is, Where, Negation, Host, Part, Slotted and AttributeOther arms into a cold helper so matches_simple_selector no longer reserves their shadow-stack frame on every call.
+
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+---
+ matching.rs | 104 +++++++++++++++++++++++++++++++---------------------
+ 1 file changed, 62 insertions(+), 42 deletions(-)
+
+diff --git a/matching.rs b/matching.rs
+index ae15125..2639e9e 100644
+--- a/matching.rs
++++ b/matching.rs
+@@ -1585,7 +1585,6 @@ where
+     E: Element,
+ {
+     debug_assert!(context.shared.is_nested() || !context.shared.in_negation());
+-    let rightmost = context.rightmost;
+     KleeneValue::from(match *selector {
+         Component::ID(ref id) => {
+             element.has_id(id, context.shared.classes_and_ids_case_sensitivity())
+@@ -1611,13 +1610,6 @@ where
+                 value,
+             },
+         ),
+-        Component::AttributeOther(ref attr_sel) => {
+-            matches_rare_attribute_selector(element, attr_sel)
+-        },
+-        Component::Part(ref parts) => matches_part(element, parts, context.shared),
+-        Component::Slotted(ref selector) => {
+-            return matches_slotted(element, selector, context.shared, rightmost);
+-        },
+         Component::PseudoElement(ref pseudo) => {
+             element.match_pseudo_element(pseudo, context.shared)
+         },
+@@ -1646,9 +1638,6 @@ where
+             }
+             element.is_empty()
+         },
+-        Component::Host(ref selector) => {
+-            return matches_host(element, selector.as_ref(), context.shared, rightmost);
+-        },
+         Component::ParentSelector => match context.shared.scope_element {
+             Some(ref scope_element) => element.opaque() == *scope_element,
+             None => element.is_root(),
+@@ -1668,37 +1657,17 @@ where
+                 None => element.is_root(),
+             }
+         },
+-        Component::Nth(ref nth_data) => {
+-            return matches_generic_nth_child(element, context.shared, nth_data, &[], rightmost);
+-        },
+-        Component::NthOf(ref nth_of_data) => {
+-            return context.shared.nest(|context| {
+-                matches_generic_nth_child(
+-                    element,
+-                    context,
+-                    nth_of_data.nth_data(),
+-                    nth_of_data.selectors(),
+-                    rightmost,
+-                )
+-            });
+-        },
+-        Component::Is(ref list) | Component::Where(ref list) => {
+-            return context.shared.nest(|context| {
+-                matches_complex_selector_list(list.slice(), element, context, rightmost)
+-            });
+-        },
+-        Component::Negation(ref list) => {
+-            return context.shared.nest_for_negation(|context| {
+-                !matches_complex_selector_list(list.slice(), element, context, rightmost)
+-            });
+-        },
+-        Component::Has(ref relative_selectors) => {
+-            return match_relative_selectors(
+-                relative_selectors,
+-                element,
+-                context.shared,
+-                rightmost,
+-            );
++        Component::AttributeOther(..)
++        | Component::Part(..)
++        | Component::Slotted(..)
++        | Component::Host(..)
++        | Component::Nth(..)
++        | Component::NthOf(..)
++        | Component::Is(..)
++        | Component::Where(..)
++        | Component::Negation(..)
++        | Component::Has(..) => {
++            return matches_cold_simple_selector(selector, element, context);
+         },
+         Component::Combinator(_) => unsafe {
+             debug_unreachable!("Shouldn't try to selector-match combinators")
+@@ -1712,6 +1681,57 @@ where
+     })
+ }
+ 
++/// Matches the component kinds that recurse into nested selectors or inspect siblings.
++/// Outlined so the hot `matches_simple_selector` frame stays free of their large helper calls.
++#[cold]
++#[inline(never)]
++fn matches_cold_simple_selector<E>(
++    selector: &Component<E::Impl>,
++    element: E,
++    context: &mut LocalMatchingContext<E::Impl>,
++) -> KleeneValue
++where
++    E: Element,
++{
++    let rightmost = context.rightmost;
++    match *selector {
++        Component::AttributeOther(ref attr_sel) => {
++            KleeneValue::from(matches_rare_attribute_selector(element, attr_sel))
++        },
++        Component::Part(ref parts) => {
++            KleeneValue::from(matches_part(element, parts, context.shared))
++        },
++        Component::Slotted(ref selector) => {
++            matches_slotted(element, selector, context.shared, rightmost)
++        },
++        Component::Host(ref selector) => {
++            matches_host(element, selector.as_ref(), context.shared, rightmost)
++        },
++        Component::Nth(ref nth_data) => {
++            matches_generic_nth_child(element, context.shared, nth_data, &[], rightmost)
++        },
++        Component::NthOf(ref nth_of_data) => context.shared.nest(|context| {
++            matches_generic_nth_child(
++                element,
++                context,
++                nth_of_data.nth_data(),
++                nth_of_data.selectors(),
++                rightmost,
++            )
++        }),
++        Component::Is(ref list) | Component::Where(ref list) => context.shared.nest(|context| {
++            matches_complex_selector_list(list.slice(), element, context, rightmost)
++        }),
++        Component::Negation(ref list) => context.shared.nest_for_negation(|context| {
++            !matches_complex_selector_list(list.slice(), element, context, rightmost)
++        }),
++        Component::Has(ref relative_selectors) => {
++            match_relative_selectors(relative_selectors, element, context.shared, rightmost)
++        },
++        _ => unreachable!("matches_cold_simple_selector called for a hot component"),
++    }
++}
++
+ #[inline(always)]
+ pub fn select_name<'a, E: Element, T: PartialEq>(
+     element: E,

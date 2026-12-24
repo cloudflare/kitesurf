@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Thu, 24 Dec 2026 01:00:17 +0000
+Subject: [PATCH] Inline Rule::to_applicable_declaration_block
+
+Returning the 20-byte ApplicableDeclarationBlock out of line forced an sret copy through the shadow stack for every matched rule. Inline the constructor so the value stays in registers.
+
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+---
+ stylist.rs | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/stylist.rs b/stylist.rs
+index 1a03b84..f375761 100644
+--- a/stylist.rs
++++ b/stylist.rs
+@@ -5282,6 +5282,7 @@ impl Rule {
+ 
+     /// Turns this rule into an `ApplicableDeclarationBlock` for the given
+     /// cascade level.
++    #[inline]
+     pub fn to_applicable_declaration_block(
+         &self,
+         level: CascadeLevel,

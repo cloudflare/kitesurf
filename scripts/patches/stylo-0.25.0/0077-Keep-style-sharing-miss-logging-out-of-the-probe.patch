@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bernardo Pereira <bpereira@cloudflare.com>
+Date: Thu, 24 Dec 2026 01:00:12 +0000
+Subject: [PATCH] Keep style-sharing miss logging out of the probe
+
+Dispatch the cold log helpers through opaque function pointers so wasm-opt's single-caller inlining cannot pull their fmt::Arguments shadow-stack frames into share_style_if_possible.
+
+Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
+---
+ sharing/mod.rs | 31 ++++++++++++++++++++++++++-----
+ 1 file changed, 26 insertions(+), 5 deletions(-)
+
+diff --git a/sharing/mod.rs b/sharing/mod.rs
+index 4e33c41..9aae533 100644
+--- a/sharing/mod.rs
++++ b/sharing/mod.rs
+@@ -1338,7 +1338,10 @@ impl<E: TElement> StyleSharingCache<E> {
+         target: &mut StyleSharingTarget<E>,
+     ) -> Option<ResolvedElementStyles> {
+         if shared_context.options.disable_style_sharing_cache {
+-            Self::log_miss(target.element, "style sharing cache disabled");
++            std::hint::black_box(Self::log_miss as fn(E, &str))(
++                target.element,
++                "style sharing cache disabled",
++            );
+             return None;
+         }
+ 
+@@ -1346,17 +1349,27 @@ impl<E: TElement> StyleSharingCache<E> {
+         debug_assert_eq!(target.element.as_node().depth(), dom_depth);
+         let cache = Self::cache_slot_mut(&mut self.cache_typeless, dom_depth);
+         if cache.dom_depth != dom_depth || cache.entries.len() == 0 {
+-            Self::log_depth_miss(target.element, cache.dom_depth, dom_depth);
++            std::hint::black_box(Self::log_depth_miss as fn(E, usize, usize))(
++                target.element,
++                cache.dom_depth,
++                dom_depth,
++            );
+             return None;
+         }
+ 
+         let Some(parent) = target.inheritance_parent() else {
+-            Self::log_miss(target.element, "element has no parent");
++            std::hint::black_box(Self::log_miss as fn(E, &str))(
++                target.element,
++                "element has no parent",
++            );
+             return None;
+         };
+ 
+         if !target.matches_user_and_content_rules() {
+-            Self::log_miss(target.element, "content rules");
++            std::hint::black_box(Self::log_miss as fn(E, &str))(
++                target.element,
++                "content rules",
++            );
+             return None;
+         }
+ 
+@@ -1383,7 +1396,15 @@ impl<E: TElement> StyleSharingCache<E> {
+                 key
+             },
+             FastSharingPrep::Fallback => {
+-                match Self::fallback_sharing_key(target, parent_ptr, shared_context) {
++                let fallback = std::hint::black_box(
++                    Self::fallback_sharing_key
++                        as fn(
++                            &mut StyleSharingTarget<E>,
++                            usize,
++                            &SharedStyleContext,
++                        ) -> Option<u32>,
++                );
++                match fallback(target, parent_ptr, shared_context) {
+                     Some(key) => key,
+                     None => return None,
+                 }
