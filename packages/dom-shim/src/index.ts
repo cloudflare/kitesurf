@@ -85,6 +85,10 @@ import {
   HTMLElement,
   HTML_ELEMENT_INTERFACES,
   HTMLStyleElement,
+  HTMLTemplateElement,
+  installShadowRootIdlGaps,
+  installTemplateIdlGaps,
+  resolvedAssignedSlotFor,
   ValidityStateImpl,
   resolveElementClass,
   declaredElementNamespace,
@@ -138,6 +142,14 @@ import {
 } from "./events/pointer-capture-live.js";
 import { invokeButtonCommand } from "./element/forms/button.js";
 import { installFocusManagement } from "./focus-management.js";
+import {
+  CustomElementRegistry,
+  finalizeCustomElementRegistryInterface,
+  createGlobalCustomElementRegistry,
+  isValidCustomElementName,
+  getNodeCustomElementRegistry,
+  setNodeCustomElementRegistry,
+} from "./custom-element-registry-idl.js";
 import { VTTCue } from "./element/media.js";
 import {
   MEDIA_QUERY_CSSOM_INTERFACES,
@@ -660,6 +672,8 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     ShadowRoot: ShadowRootImpl,
     createDocumentTimeline: () => new KsDocumentTimeline(),
   });
+  installShadowRootIdlGaps(ShadowRootImpl.prototype);
+  installTemplateIdlGaps(HTMLTemplateElement.prototype);
   installTreeMutationHooks(dom, nodeFor);
   setPointerEventSecureContext(true);
   setPointerCaptureDispatcher(dispatchTrustedEvent);
@@ -681,6 +695,13 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   });
   setFormDataEventConstructor(KsFormDataEvent);
   setToggleEventConstructor(KsToggleEvent);
+  Object.defineProperty(NodeBase.prototype, "assignedSlot", {
+    configurable: true,
+    enumerable: true,
+    get(this: NodeBase) {
+      return resolvedAssignedSlotFor(this._id);
+    },
+  });
   linkModernCssRuleParents({
     CSSRule: CSSRuleInterface,
     CSSGroupingRule: CSSOM_GLOBALS.CSSGroupingRule,
@@ -839,6 +860,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   finalizeCanvasInterfaces();
   finalizeOffscreenCanvasInterfaces();
   finalizeElementInternalsInterfaces();
+  finalizeCustomElementRegistryInterface();
   const touchDataTransferCompat = createDragClipboardCompat(KsDragEvent);
 
   const bag = {
@@ -903,6 +925,11 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     ...HTML_ELEMENT_INTERFACES,
     htmlElementInterfaces: HTML_ELEMENT_INTERFACES,
     wrapHtmlElementConstructor,
+    CustomElementRegistry,
+    createGlobalCustomElementRegistry,
+    isValidCustomElementName,
+    getNodeCustomElementRegistry,
+    setNodeCustomElementRegistry,
     ...SVG_ELEMENT_INTERFACES,
     svgElementInterfaces: SVG_ELEMENT_INTERFACES,
     svgTypes: SVG_TYPES,

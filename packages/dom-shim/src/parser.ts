@@ -5,6 +5,10 @@
 // Builds parser-owned DOMParser documents and their limited wrapper and mutation surface.
 
 import type { DomHandle } from "../../core/pkg/kitesurf_core";
+import {
+  markAdoptedIntoMutableDocument,
+  unmarkAdoptedIntoMutableDocument,
+} from "./focus-management.js";
 import { dom, liveDocument, pageUrl, opts } from "./state.js";
 import {
   parsedHandle,
@@ -45,7 +49,10 @@ import { RangeImpl } from "./range.js";
 import {
   adoptIntoDom,
   assertCanHaveChildren,
+  assertNotTextIntoDocument,
+  assertOneElementChild,
   parsedAttrs,
+  validateMoveBefore,
   type AdoptableNode,
   type NodeBase,
   type DocumentTypeNode,
@@ -209,6 +216,26 @@ function normalizeParsedSubtree(parent: unknown): void {
       }
     }
   }
+}
+
+// A move inside a parser-owned tree: validate against the parent, then reparent the node's
+// handle entry and its wrapper. Shared by ParsedElement and ParsedDocument.
+function moveParsedChild(
+  parent: ParsedElement | ParsedDocument,
+  parentId: number,
+  node: NodeBase | ParsedElement | null | undefined,
+  child: Idl.Node | null,
+  argCount: number,
+): void {
+  const ref = validateMoveBefore(parent, node, child, argCount, "moveBefore");
+  if (node === ref) return;
+  assertNotTextIntoDocument(parent, node, "moveBefore");
+  assertOneElementChild(parent, node, "moveBefore");
+  const id = node?._id;
+  if (typeof id !== "number" || id < 0) throw notSupported("moveBefore: bad node");
+  requireParsedHandle(parent).insertBeforeNode(parentId, id, ref?._id ?? -1);
+  if (!node) return;
+  markAdoptedIntoMutableDocument(node);
 }
 
 class ParsedElement {
@@ -599,6 +626,7 @@ class ParsedElement {
     try {
       handle.appendChildNode(this._id, candidate._id);
     } catch {}
+    markAdoptedIntoMutableDocument(candidate);
     try {
       candidate.parentNode = this;
     } catch {}
@@ -616,6 +644,7 @@ class ParsedElement {
     if (typeof childId !== "number") {
       throw notSupported("removeChild: invalid child");
     }
+    if (child && typeof child === "object") unmarkAdoptedIntoMutableDocument(child);
     try {
       requireParsedHandle(this).removeNode(childId);
     } catch {}
@@ -638,6 +667,12 @@ class ParsedElement {
   }
   replaceChild(): never {
     throw notSupported("replaceChild on DOMParser result (read-only)");
+  }
+  moveBefore(node: NodeBase | ParsedElement | null | undefined, child: Idl.Node | null): void {
+    if (!this.ownerDocument?._mutable) {
+      throw notSupported("moveBefore on DOMParser result (read-only)");
+    }
+    moveParsedChild(this, this._id, node, child, arguments.length);
   }
   // Frame documents build their elements here rather than as Elements, but the
   // inline style declaration only reads and writes the style attribute.
@@ -1296,6 +1331,16 @@ class ParsedDocument {
       );
     }
     return new ParsedFragment(requireParsedHandle(this), id, this);
+  }
+  moveBefore(node: NodeBase | ParsedElement | null | undefined, child: Idl.Node | null): void {
+    if (!this._mutable) throw notSupported("moveBefore on DOMParser result (read-only)");
+    moveParsedChild(
+      this,
+      requireParsedHandle(this).documentNodeId(),
+      node,
+      child,
+      arguments.length,
+    );
   }
   createRange(): RangeImpl {
     return new RangeImpl(this);

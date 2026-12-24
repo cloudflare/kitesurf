@@ -8,6 +8,7 @@ import type { DomHandle, KsNodeInfo } from "../../core/pkg/kitesurf_core";
 import type * as Idl from "./idl/types.generated.js";
 import {
   ksGlobal,
+  ksGlobalByKey,
   dom,
   documentImpl as document,
   liveDocument,
@@ -17,6 +18,7 @@ import {
   mintedNode,
   elementFor,
   isElementNode,
+  isCharacterDataNode,
   isShadowRootNode,
   makeNodeList,
   runCloneSteps,
@@ -44,6 +46,7 @@ import {
 import { runIteratorPreRemove } from "./traversal.js";
 import { ksSpan } from "./otel.js";
 import { withCustomElementReactions } from "./custom-element-reactions.js";
+import { getNodeCustomElementRegistry } from "./custom-element-registry-idl.js";
 import {
   cache,
   hasLiveWrapper,
@@ -73,7 +76,7 @@ import {
 import { getInternalState } from "./internal-state.js";
 import type { DocumentFragmentImpl, NodeListCls } from "./collections.js";
 import type { DetachedDocument } from "./document.js";
-import type { ParsedElement } from "./parser.js";
+import type { ParsedDocument, ParsedElement } from "./parser.js";
 import type { Element } from "./element/element.js";
 import {
   ELEMENT_NODE,
@@ -131,6 +134,8 @@ function notifyConnectedCallbacks(child: NodeBase): void {
     } catch {}
   }
 }
+
+const MOVE_MODE = Symbol("moveBefore");
 
 function ksState() {
   return getInternalState();
@@ -354,6 +359,7 @@ function treeId(n: object): unknown {
 
 // The parent side of the tree checks: a node wrapper, or a DetachedDocument.
 type TreeParent = NodeBase | DetachedDocument;
+type MoveParent = TreeParent | ParsedDocument | ParsedElement;
 // A node argument the tree checks read. The IDL says Node; page code may
 // pass any object, and the checks read nodeType, _id and the private
 // parsed handle themselves.
@@ -701,7 +707,7 @@ function assertNotAttrChild(child: TreeArg | null | undefined, op: string): void
 }
 
 function assertOneElementChild(
-  parent: TreeParent,
+  parent: MoveParent,
   newChild: TreeArg | null | undefined,
   op: string,
 ): void {
@@ -869,7 +875,7 @@ function assertDoctypeOnlyInDocument(
 }
 
 function assertNotTextIntoDocument(
-  parent: TreeParent,
+  parent: MoveParent,
   child: TreeArg | null | undefined,
   op: string,
 ): void {
@@ -898,12 +904,12 @@ function assertNotTextIntoDocument(
   }
 }
 
-function assertNotAncestor(parent: TreeParent, node: TreeArg | null | undefined, op: string): void {
+function assertNotAncestor(parent: MoveParent, node: TreeArg | null | undefined, op: string): void {
   if (!node) return;
   const rawNodeId = treeId(node);
   const nodeId = typeof rawNodeId === "number" ? rawNodeId : null;
   const nodeDom = parsedHandle(node);
-  let cur: TreeParent | null = parent;
+  let cur: MoveParent | null = parent;
   while (cur) {
     const curDom = parsedHandle(cur);
     const curId = treeId(cur);
@@ -916,13 +922,14 @@ function assertNotAncestor(parent: TreeParent, node: TreeArg | null | undefined,
         "HierarchyRequestError",
       );
     }
-    cur = cur.parentNode ?? contentHost(cur);
+    const host: unknown = cur.nodeType === DOCUMENT_FRAGMENT_NODE ? Reflect.get(cur, "host") : null;
+    cur = cur.parentNode ?? contentHost(cur) ?? (host instanceof NodeBase ? host : null);
   }
 }
 
 // A template's content has no parent, yet inserting the template or one of its ancestors there
 // would put the template inside itself; the host-including ancestor walk steps to the template.
-function contentHost(node: TreeParent): TreeParent | null {
+function contentHost(node: MoveParent): MoveParent | null {
   if (parsedHandle(node)) return null;
   const id = treeId(node);
   const template = typeof id === "number" ? templateOfContent.get(id) : undefined;
@@ -1588,9 +1595,21 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     throw notSupported("appendChild: unsupported child node");
   }
-  insertBefore(newChild: NodeBase, refChild: NodeBase | null) {
+  insertBefore(newChild: Idl.Node, refChild: Idl.Node | null, mode: symbol | null = null) {
+    // SAFETY: page-visible nodes are created by this DOM shim as NodeBase subclasses.
+    this._insertBefore(newChild as NodeBase, refChild as NodeBase | null, mode);
+    return newChild;
+  }
+  _insertBefore(
+    newChild: NodeBase,
+    refChild: NodeBase | null,
+    mode: symbol | null = null,
+  ): NodeBase {
+    const isMove = mode === MOVE_MODE;
     maybeScheduleSlotchange(this._id);
     settleTemplateContent(this);
+    // The IDL brand wrapper rejects a call with fewer than two arguments before it gets here;
+    // this check only guards internal callers.
     if (arguments.length < 2) {
       throw new TypeError(
         "insertBefore: 2 arguments required, but only " + arguments.length + " present",
@@ -1720,6 +1739,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         oldNextSibling = newChild.nextSibling || null;
       }
     } catch {}
+    if (isMove && oldParent) maybeScheduleSlotchange(oldParent._id);
     const intraParent = oldParent === this;
     // Only live ranges read these indexes, and computing one wraps every sibling.
     const tracksRanges = hasLiveRanges();
@@ -1730,11 +1750,12 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     try {
       const curParent = dom.parentId(newId);
-      if (curParent === this._id) {
+      if (!isMove && curParent === this._id) {
         // Detach before the wasm move; an attached same-parent move corrupts Blitz's child list.
         dom.removeNode(newId);
       }
     } catch {}
+    if (isMove) runIteratorPreRemove(newChild);
     if (oldParent && insertBeforeOldIndex >= 0) {
       rangeBeforeRemove(oldParent, insertBeforeOldIndex, newChild);
     }
@@ -1767,10 +1788,13 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     // A child that had a parent may have left the document; a fresh one had no name to lose.
     if (oldParent) syncNamedGlobals(newChild._id);
     else installConnectedNamedGlobals(newChild._id);
-    notifySubtreeInserts(newChild);
-    notifyConnectedCallbacks(newChild);
+    if (!isMove) {
+      notifySubtreeInserts(newChild);
+      notifyConnectedCallbacks(newChild);
+    }
     if (oldParent && oldParent !== this) {
-      treeHooks?.onRemove(oldParent, newChild);
+      if (isMove) treeHooks?.onMove?.(oldParent, this, newChild);
+      else treeHooks?.onRemove(oldParent, newChild);
       ksInternals.documentRootChildrenChanged?.(oldParent, newChild);
     }
     treeHooks?.onInsert(this, newChild);
@@ -1811,8 +1835,9 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     const removedPrev = child.previousSibling || null;
     const removedNext = child.nextSibling || null;
     const removedNodeId = child._id;
-    const removedIndex = nodeIndexOf(child);
+    const removedIndex = suppressRangeUpdate ? -1 : nodeIndexOf(child);
     if (removedIndex >= 0) rangeBeforeRemove(this, removedIndex, child);
+    registerTransientObservers(removedNodeId);
     notifyIframeRemoves(child);
     dom.removeNode(child._id);
     bumpMutationSeq(undefined, true);
@@ -1900,6 +1925,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (oldChildIdx >= 0) {
       rangeBeforeRemove(this, oldChildIdx, oldChild);
     }
+    if (!isSelfReplace) registerTransientObservers(oldChild._id);
     if (!isSelfReplace) notifyIframeRemoves(oldChild);
     dom.replaceChildNode(newChild._id, oldChild._id);
     if (oldChildIdx >= 0) {
@@ -2211,6 +2237,118 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     return false;
   }
 }
+function moveRoot(node: object): unknown {
+  let cur: unknown = node;
+  while (cur && typeof cur === "object") {
+    const getRoot = Reflect.get(cur, "getRootNode");
+    if (typeof getRoot === "function") return Reflect.apply(getRoot, cur, [{ composed: true }]);
+    cur = Reflect.get(cur, "parentNode");
+  }
+  return node;
+}
+
+export function validateMoveBefore(
+  parent: MoveParent,
+  node: unknown,
+  child: unknown,
+  argCount: number,
+  op: string,
+): NodeBase | null {
+  if (!isNodeLike(node)) throw new TypeError(op + ": first argument is not a Node");
+  if (argCount < 2)
+    throw new TypeError(op + ": 2 arguments required, but only " + argCount + " present");
+  if (child != null && !isNodeLike(child))
+    throw new TypeError(op + ": second argument is not a Node");
+  const ref = child == null ? null : child;
+  if (!isElementNode(node) && !isCharacterDataNode(node)) {
+    throw new DOMException(op + ": node is not Element or CharacterData", "HierarchyRequestError");
+  }
+  if (moveRoot(parent) !== moveRoot(node)) {
+    throw new DOMException(op + ": node and parent must share a root", "HierarchyRequestError");
+  }
+  assertNotAncestor(parent, node, op);
+  if (ref) {
+    let ok = false;
+    try {
+      ok = ref.parentNode === parent;
+    } catch {}
+    if (!ok) throw new DOMException(op + ": child is not a child of parent", "NotFoundError");
+  }
+  return ref;
+}
+
+function invokeElementCallback(element: NodeBase, callback: unknown): void {
+  if (typeof callback !== "function") return;
+  try {
+    Reflect.apply(callback, element, []);
+  } catch (error) {
+    ksInternals.reportException?.(error);
+  }
+}
+
+function customElementConstructorFor(el: NodeBase, tag: string): unknown {
+  let registry: unknown = getNodeCustomElementRegistry(el);
+  if (registry === undefined) {
+    const root: unknown = el.getRootNode();
+    if (root && typeof root === "object") {
+      registry = getNodeCustomElementRegistry(root) ?? Reflect.get(root, "customElementRegistry");
+    }
+  }
+  if (registry === undefined) registry = ksGlobalByKey.customElements;
+  if (!registry || typeof registry !== "object") return null;
+  const get = Reflect.get(registry, "get");
+  return typeof get === "function" ? Reflect.apply(get, registry, [tag]) : null;
+}
+
+function notifyMovedCallbacks(node: NodeBase): void {
+  if (!node.isConnected) return;
+  let ids: ArrayLike<number>;
+  try {
+    ids = dom.customElementCandidates(node._id, true, "");
+  } catch {
+    return;
+  }
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    if (id === undefined) continue;
+    const el = nodeFor(id);
+    const tag = el ? Reflect.get(el, "localName") : null;
+    if (!el || typeof tag !== "string") continue;
+    const ctor = customElementConstructorFor(el, tag);
+    const proto = typeof ctor === "function" ? Reflect.get(ctor, "prototype") : null;
+    if (!proto || typeof proto !== "object" || !Object.prototype.isPrototypeOf.call(proto, el))
+      continue;
+    const move = Reflect.get(el, "connectedMoveCallback");
+    if (typeof move === "function") {
+      invokeElementCallback(el, move);
+      continue;
+    }
+    invokeElementCallback(el, Reflect.get(el, "disconnectedCallback"));
+    invokeElementCallback(el, Reflect.get(el, "connectedCallback"));
+  }
+}
+
+export function moveBefore(this: NodeBase, node: NodeBase, child: NodeBase | null): void {
+  const ref = validateMoveBefore(this, node, child, arguments.length, "moveBefore");
+  if (node === ref) return;
+  NodeBase.prototype.insertBefore.call(this, node, ref, MOVE_MODE);
+  notifyMovedCallbacks(node);
+}
+
+export function moveBeforeDetachedDocument(
+  this: DetachedDocument,
+  node: NodeBase,
+  child: NodeBase | null,
+): void {
+  const ref = validateMoveBefore(this, node, child, arguments.length, "moveBefore");
+  if (node === ref) return;
+  assertNotTextIntoDocument(this, node, "moveBefore");
+  assertOneElementChild(this, node, "moveBefore");
+  if (ref) this.insertBefore(node, ref);
+  else this.appendChild(node);
+  notifyMovedCallbacks(node);
+}
+
 const NODE_CONSTANTS = {
   ELEMENT_NODE,
   ATTRIBUTE_NODE,

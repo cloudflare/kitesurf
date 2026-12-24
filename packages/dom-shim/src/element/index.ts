@@ -10,6 +10,7 @@ import { installIdlHandlersOn } from "./event-handlers.js";
 import {
   runCloneSteps,
   runCloneStepsDeep,
+  setShadowCloneHook,
   inputStateOf,
   inputTypeOf,
   inputValueMode,
@@ -162,9 +163,17 @@ import {
 import { HTMLCanvasElement } from "./canvas.js";
 import {
   applyDeclarativeShadowRoots,
+  cloneClonableShadowRoot,
   getHTMLOf,
   HTMLSlotElement,
+  installShadowRootIdlGaps,
+  installTemplateIdlGaps,
+  manualAssignedSlotFor,
   setHTMLUnsafeOn,
+  resolveCurrentScriptForDocument,
+  resolvedAssignedSlotFor,
+  retargetHitTestElement,
+  retargetHitTestElements,
 } from "./shadow.js";
 import "./tag-attributes.js";
 import { resolveElementClass } from "./resolve.js";
@@ -302,6 +311,17 @@ export {
   HTMLObjectElement,
   HTMLDetailsElement,
   HTMLDialogElement,
+  HTMLTemplateElement,
+  HTMLSlotElement,
+  setHTMLUnsafeOn,
+  installShadowRootIdlGaps,
+  installTemplateIdlGaps,
+  manualAssignedSlotFor,
+  resolvedAssignedSlotFor,
+  resolveCurrentScriptForDocument,
+  retargetHitTestElement,
+  retargetHitTestElements,
+  cloneClonableShadowRoot,
   resolveElementClass,
   resolveSvgElementClass,
   SVGElement,
@@ -343,7 +363,6 @@ export {
   onImageInserted,
   applyDeclarativeShadowRoots,
   getHTMLOf,
-  setHTMLUnsafeOn,
   parseFragmentInContext,
   setToggleEventConstructor,
   setFormDataEventConstructor,
@@ -361,6 +380,7 @@ export {
   HTMLSelectedContentElement,
 };
 
+setShadowCloneHook(cloneClonableShadowRoot);
 registerElementClickHook(activateSummaryIfNeeded);
 registerElementClickHook(invokePopoverTarget);
 registerElementClickHook(popoverLightDismissOnClick);

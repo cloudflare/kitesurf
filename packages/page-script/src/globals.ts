@@ -3017,58 +3017,98 @@ export function installGlobals(
           }
         } catch {}
       };
-      globalThis.customElements = {
-        define(tagName, customElementConstructor) {
-          if (registry.has(tagName)) return;
-          const observedAttributeNames = new Set<string>();
-          if (typeof customElementConstructor?.prototype?.attributeChangedCallback === "function") {
-            for (const attribute of Array.from(customElementConstructor.observedAttributes || [])) {
-              observedAttributeNames.add(String(attribute));
+      if (typeof built.createGlobalCustomElementRegistry === "function") {
+        const ceRegistry = built.createGlobalCustomElementRegistry({
+          onDefine(record) {
+            const tagName = record.name;
+            const customElementConstructor = record.constructor as any;
+            if (
+              typeof customElementConstructor?.prototype?.attributeChangedCallback === "function"
+            ) {
+              attributeChangedCallbacks.set(
+                customElementConstructor,
+                customElementConstructor.prototype.attributeChangedCallback,
+              );
             }
-            attributeChangedCallbacks.set(
-              customElementConstructor,
-              customElementConstructor.prototype.attributeChangedCallback,
-            );
-          }
-          registry.set(tagName, customElementConstructor);
-          ksInternals.upgradeParsedCustomElements = upgradeParsed;
-          observedAttributes.set(customElementConstructor, observedAttributeNames);
-          try {
-            ctorTagNames.set(customElementConstructor, String(tagName));
-          } catch {}
-          for (const element of customElementCandidates(document, false, String(tagName))) {
-            upgradeCustomElement(element, customElementConstructor, {
-              tagName,
-              fireConnectedCallback: element.isConnected === true,
+            registry.set(tagName, customElementConstructor);
+            ksInternals.upgradeParsedCustomElements = upgradeParsed;
+            observedAttributes.set(customElementConstructor, new Set(record.observedAttributes));
+            try {
+              ctorTagNames.set(customElementConstructor, tagName);
+            } catch {}
+            for (const element of customElementCandidates(document, false, tagName)) {
+              upgradeCustomElement(element, customElementConstructor, {
+                tagName,
+                fireConnectedCallback: element.isConnected === true,
+              });
+            }
+          },
+          upgradeSubtree(root) {
+            for (const element of customElementCandidates(root, true, "")) {
+              upgradeIfDefined(element);
+            }
+          },
+        });
+        (ceRegistry as any).polyfillWrapFlushCallback = () => {};
+        Reflect.set(globalThis, "customElements", ceRegistry);
+      } else {
+        globalThis.customElements = {
+          define(tagName, customElementConstructor) {
+            if (registry.has(tagName)) return;
+            const observedAttributeNames = new Set<string>();
+            if (
+              typeof customElementConstructor?.prototype?.attributeChangedCallback === "function"
+            ) {
+              for (const attribute of Array.from(
+                customElementConstructor.observedAttributes || [],
+              )) {
+                observedAttributeNames.add(String(attribute));
+              }
+              attributeChangedCallbacks.set(
+                customElementConstructor,
+                customElementConstructor.prototype.attributeChangedCallback,
+              );
+            }
+            registry.set(tagName, customElementConstructor);
+            ksInternals.upgradeParsedCustomElements = upgradeParsed;
+            observedAttributes.set(customElementConstructor, observedAttributeNames);
+            try {
+              ctorTagNames.set(customElementConstructor, String(tagName));
+            } catch {}
+            for (const element of customElementCandidates(document, false, String(tagName))) {
+              upgradeCustomElement(element, customElementConstructor, {
+                tagName,
+                fireConnectedCallback: element.isConnected === true,
+              });
+            }
+            const resolvers = whenDefinedResolvers.get(tagName);
+            if (resolvers) {
+              resolvers.forEach((resolve) => resolve(customElementConstructor));
+              whenDefinedResolvers.delete(tagName);
+            }
+          },
+          get(tagName) {
+            return registry.get(tagName);
+          },
+          whenDefined(tagName) {
+            if (registry.has(tagName)) return Promise.resolve(registry.get(tagName));
+            return new Promise((resolve) => {
+              const resolvers = whenDefinedResolvers.get(tagName) || [];
+              resolvers.push(resolve);
+              whenDefinedResolvers.set(tagName, resolvers);
             });
-          }
-          const resolvers = whenDefinedResolvers.get(tagName);
-          if (resolvers) {
-            resolvers.forEach((resolve) => resolve(customElementConstructor));
-            whenDefinedResolvers.delete(tagName);
-          }
-        },
-        get(tagName) {
-          return registry.get(tagName);
-        },
-        whenDefined(tagName) {
-          if (registry.has(tagName)) return Promise.resolve(registry.get(tagName));
-          return new Promise((resolve) => {
-            const resolvers = whenDefinedResolvers.get(tagName) || [];
-            resolvers.push(resolve);
-            whenDefinedResolvers.set(tagName, resolvers);
-          });
-        },
-        upgrade(root) {
-          if (!root || typeof root !== "object" || typeof root.nodeType !== "number") {
-            throw new TypeError("customElements.upgrade: parameter 1 is not of type 'Node'.");
-          }
-          for (const element of customElementCandidates(root, true, "")) {
-            upgradeIfDefined(element);
-          }
-        },
-        polyfillWrapFlushCallback() {},
-      };
+          },
+          upgrade(root) {
+            if (!root || typeof root !== "object" || typeof root.nodeType !== "number") {
+              throw new TypeError("customElements.upgrade: parameter 1 is not of type 'Node'.");
+            }
+            for (const element of customElementCandidates(root, true, "")) {
+              upgradeIfDefined(element);
+            }
+          },
+          polyfillWrapFlushCallback() {},
+        };
+      }
     }
     installIdleCallbackGlobals();
     if (Object.getOwnPropertyDescriptor(globalThis, "localStorage") === undefined) {

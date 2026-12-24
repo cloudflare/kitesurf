@@ -42,6 +42,7 @@ import {
   sheetCache,
   hasLiveWrapper,
   nodeOwnerDoc,
+  templateContentFragment,
   type NodeOwnerDocument,
 } from "./registries.js";
 import { getInternalState, getInternals } from "./internal-state.js";
@@ -606,6 +607,14 @@ export function elementsFromPointForRoot(x: number, y: number, contextRoot: Node
 let __shadowRootAllowConstruct = false;
 // root.styleSheets is [SameObject].
 const shadowStyleSheets = new WeakMap<ShadowRootImpl, EmptyStyleSheetList>();
+let cachedElementInnerHtmlDesc: PropertyDescriptor | undefined;
+function elementInnerHtmlDescriptor(): PropertyDescriptor | undefined {
+  if (!cachedElementInnerHtmlDesc) {
+    cachedElementInnerHtmlDesc = Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML");
+  }
+  return cachedElementInnerHtmlDesc;
+}
+
 const shadowAdoptedStyleSheets = new WeakMap<ShadowRootImpl, AdoptedStyleSheets>();
 class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   constructor(nodeId: number, info: WrapperInfo) {
@@ -623,14 +632,14 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
     return shadowRootModes.get(this._id) || "open";
   }
   // wasm keeps the host as the parent for traversal; the DOM shows none.
-  get parentNode() {
+  override get parentNode() {
     return null;
   }
-  get parentElement() {
+  override get parentElement() {
     return null;
   }
   // https://dom.spec.whatwg.org/#concept-node-clone
-  cloneNode(_deep?: boolean): never {
+  override cloneNode(_deep?: boolean): never {
     throw new DOMException("ShadowRoot nodes are not clonable", "NotSupportedError");
   }
   // Only named slot assignment is implemented. clonable is reported, but cloning a host does
@@ -647,7 +656,7 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   get serializable() {
     return shadowRootOptions.get(this._id)?.serializable ?? false;
   }
-  getHTML(options: unknown = undefined): string {
+  override getHTML(options: unknown = undefined): string {
     return getHTMLOf(this, options);
   }
   setHTMLUnsafe(html: unknown): void {
@@ -684,21 +693,24 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
     adopted.splice(0, adopted.length, ...sheets);
   }
   // Replacing the root's children removes the adopted-sheet mirrors with them.
-  get innerHTML(): string {
-    return super.innerHTML;
+  // DocumentFragment inherits Node (not Element), so delegate directly to Element's innerHTML.
+  override get innerHTML(): string {
+    const desc = elementInnerHtmlDescriptor();
+    return desc && typeof desc.get === "function" ? String(desc.get.call(this) ?? "") : "";
   }
-  set innerHTML(value: string) {
-    super.innerHTML = value;
+  override set innerHTML(value: string) {
+    const desc = elementInnerHtmlDescriptor();
+    if (desc && typeof desc.set === "function") desc.set.call(this, value);
     shadowAdoptedStyleSheets.get(this)?.reattach();
   }
-  get textContent(): string | null {
+  override get textContent(): string | null {
     return super.textContent;
   }
-  set textContent(value: string | null) {
+  override set textContent(value: string | null) {
     super.textContent = value;
     shadowAdoptedStyleSheets.get(this)?.reattach();
   }
-  replaceChildren(...nodes: Array<NodeBase | string>): void {
+  override replaceChildren(...nodes: Array<NodeBase | string>): void {
     super.replaceChildren(...nodes);
     shadowAdoptedStyleSheets.get(this)?.reattach();
   }
@@ -4813,6 +4825,35 @@ export function selectorHasPseudoElement(selector: string): boolean {
   return pseudoElementRegex.test(selector);
 }
 
+let templateIdsSeq = -1;
+const templateIdsCache = new Map<number, readonly number[]>();
+
+function unsettledTemplatesUnder(rootId: number): Set<number> | null {
+  const seq = ksState().mutationSeq | 0;
+  if (seq !== templateIdsSeq) {
+    templateIdsSeq = seq;
+    templateIdsCache.clear();
+  }
+  let tplIds = templateIdsCache.get(rootId);
+  if (tplIds === undefined) {
+    try {
+      const raw = dom.querySelectorAllInSubtree(rootId, "template");
+      tplIds = raw.length === 0 ? [] : Array.from<number>(raw);
+    } catch {
+      return null;
+    }
+    templateIdsCache.set(rootId, tplIds);
+  }
+  if (tplIds.length === 0) return null;
+  let set: Set<number> | null = null;
+  for (const tid of tplIds) {
+    if (templateContentFragment.has(tid)) continue;
+    if (!set) set = new Set();
+    set.add(tid);
+  }
+  return set;
+}
+
 function scopedQuerySelectorAll(rootId: number, selectorArg: unknown): NodeListCls<Element> {
   let selector: string;
   if (typeof selectorArg === "string") {
@@ -4859,8 +4900,36 @@ function scopedQuerySelectorAll(rootId: number, selectorArg: unknown): NodeListC
       "SyntaxError",
     );
   }
+  // Unsettled <template> children are inert template content (not light-DOM children) until
+  // .content or settleTemplateContent moves them into a fragment; skip matches under them.
+  // Query template ids once in Rust so the common case (no unsettled templates) does 0 walks
+  // and the slow case uses pure integer Set checks with 0 dom.nodeInfo allocations.
+  const unsettledTemplates = ids.length > 0 ? unsettledTemplatesUnder(rootId) : null;
   const matches: Element[] = [];
+  if (!unsettledTemplates) {
+    for (const id of ids) {
+      const el = elementFor(id);
+      if (el) matches.push(el);
+    }
+    return makeStaticNodeList(matches);
+  }
+  const isInsideUnsettledTemplate = (id: number): boolean => {
+    let cur = id;
+    for (let depth = 0; depth < 256; depth++) {
+      let parent: number;
+      try {
+        parent = dom.parentId(cur);
+      } catch {
+        return false;
+      }
+      if (parent < 0 || parent === rootId) return false;
+      if (unsettledTemplates.has(parent)) return true;
+      cur = parent;
+    }
+    return false;
+  };
   for (const id of ids) {
+    if (isInsideUnsettledTemplate(id)) continue;
     const el = elementFor(id);
     if (el) matches.push(el);
   }
