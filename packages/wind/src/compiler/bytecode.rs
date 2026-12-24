@@ -25,7 +25,9 @@ use crate::tuning;
 use crate::value::{ChunkId, Value};
 
 mod cache;
+mod cold;
 pub(crate) mod entry;
+pub(crate) use cold::ChunkCold;
 pub(crate) mod number;
 pub use cache::{IcKind, InlineCache, PicEntry, PicTable};
 pub(crate) use entry::{Entry, NO_RECEIVER, RETURN_UNDEFINED};
@@ -659,28 +661,28 @@ pub struct ChunkBody {
     pub max_regs: u16,
     pub code: Vec<u32>,
     pub consts: Vec<Value>,
-    pub atoms: Vec<Atom>,
-    pub ics: Vec<InlineCache>,
+    pub ics: Box<[InlineCache]>,
+    pub(crate) ic_atoms: Box<[Atom]>,
     pub pics: Vec<PicTable>,
     pub upvalues: Vec<UpvalueDesc>,
-    pub handlers: Vec<ExceptionHandler>,
-    pub child_chunks: Vec<ChunkId>,
     pub spans: SpanTable,
     pub source_span: Span,
     /// Where the text of the function is in its script. Empty for code that the engine adds.
     pub text_span: Span,
-    /// Where the body of a generator starts, after the code for its parameters. A call runs that
-    /// code at once. 0 when there is none.
-    pub body_start: u32,
+    pub(crate) cold: Option<Box<ChunkCold>>,
     pub expected_slots: u8,
     pub ctor_samples: u8,
 }
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<ChunkBody>() == 120);
 
 impl ChunkBody {
     pub(crate) fn referenced_atoms(&self) -> impl Iterator<Item = Atom> + '_ {
         [self.name, self.inferred_name]
             .into_iter()
-            .chain(self.atoms.iter().copied())
+            .chain(self.atoms().iter().copied())
+            .chain(self.ic_atoms.iter().copied())
             .chain(self.ics.iter().map(|ic| ic.atom))
     }
 
@@ -702,13 +704,12 @@ impl ChunkBody {
         core::mem::size_of::<Self>()
             + list(&self.code)
             + list(&self.consts)
-            + list(&self.atoms)
-            + list(&self.ics)
+            + core::mem::size_of_val(&*self.ics)
+            + core::mem::size_of_val(&*self.ic_atoms)
             + list(&self.pics)
             + list(&self.upvalues)
-            + list(&self.handlers)
-            + list(&self.child_chunks)
             + self.spans.bytes()
+            + self.cold.as_deref().map_or(0, ChunkCold::bytes)
     }
 
     /// What the property `name` of a function with this code starts with.
@@ -742,16 +743,14 @@ impl Default for ChunkBody {
             max_regs: 1,
             code: Vec::new(),
             consts: Vec::new(),
-            atoms: Vec::new(),
-            ics: Vec::new(),
+            ics: Box::default(),
+            ic_atoms: Box::default(),
             pics: Vec::new(),
             upvalues: Vec::new(),
-            handlers: Vec::new(),
-            child_chunks: Vec::new(),
             spans: SpanTable::default(),
             source_span: Span::default(),
             text_span: Span::default(),
-            body_start: 0,
+            cold: None,
             expected_slots: 0,
             ctor_samples: 0,
         }
@@ -915,7 +914,7 @@ impl Chunk {
     /// so a function outlives the script that created it.
     pub(crate) fn parts(&self) -> impl Iterator<Item = ChunkId> + '_ {
         let children: &[ChunkId] = match &self.storage {
-            ChunkStorage::Resident(body) => &body.child_chunks,
+            ChunkStorage::Resident(body) => body.child_chunks(),
             ChunkStorage::Swapped(meta) => &meta.children,
             ChunkStorage::Freed(_) => &[],
         };

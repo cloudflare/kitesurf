@@ -119,11 +119,11 @@ fn is_default_derived_body(body: &ChunkBody) -> bool {
         && decode_op(body.code[1]) == Opcode::Return
         && body.param_count == 0
         && body.consts.is_empty()
-        && body.atoms.is_empty()
-        && body.ics.is_empty()
+        && body.atoms().is_empty()
+        && body.ic_count() == 0
         && body.upvalues.is_empty()
-        && body.handlers.is_empty()
-        && body.child_chunks.is_empty()
+        && body.handlers().is_empty()
+        && body.child_chunks().is_empty()
 }
 
 fn reads_new_target(body: &ChunkBody) -> bool {
@@ -192,6 +192,7 @@ impl Chunk {
         }
         let body = self.as_resident_mut()?;
         let entry = Entry::of(body)?;
+        body.warm_ics();
         body.flags.0 |= ChunkFlags::HAS_RUN;
         self.entry = entry;
         entry.has(flags).then_some(())

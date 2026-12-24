@@ -318,7 +318,7 @@ fn names_past_the_table_limit_are_taken_from_constants() {
     let (chunks, _, id) = compile_source(&source).expect("compile");
     let body = root_body(&chunks, id);
     verify_chunk(body).expect("verify");
-    assert!(body.atoms.len() < 65_535);
+    assert!(body.atoms().len() < 65_535);
     assert!(has_ext_op(body, ExtOp::DefineComputedProp));
     assert_eq!(
         eval(&source),

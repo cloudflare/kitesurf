@@ -8,9 +8,9 @@ use smallvec::SmallVec;
 
 use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, HAS_THROUGH_CACHE, IcKind,
-    JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_TYPE, PRIM_TYPE_LAST, PrimKind, SCOPE_FROM_CLOSURE,
-    SPREAD_REST_MODE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c,
-    decode_imm8, decode_op, decode_sbx, decode_sjx, encode_abci,
+    InlineCache, JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_TYPE, PRIM_TYPE_LAST, PrimKind,
+    SCOPE_FROM_CLOSURE, SPREAD_REST_MODE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b,
+    decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx, encode_abci,
 };
 use crate::compiler::case_table::strict_key;
 use crate::error::{ErrorKind, JsError as CoreError};
@@ -150,7 +150,7 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
         }
         pc += words;
     }
-    for handler in &body.handlers {
+    for handler in body.handlers() {
         for boundary in [
             handler.try_start as usize,
             handler.try_end as usize,
@@ -162,8 +162,8 @@ pub(crate) fn fuse_superinstructions(body: &mut ChunkBody, jump_target: &mut Vec
         }
     }
     // The code before this runs on its own, so an instruction cannot reach across.
-    if (body.body_start as usize) <= len {
-        jump_target[body.body_start as usize] = true;
+    if (body.body_start() as usize) <= len {
+        jump_target[body.body_start() as usize] = true;
     }
     let mut pc = 0usize;
     while pc + 1 < len {
@@ -314,16 +314,16 @@ fn verify_ext(
             if source != SCOPE_FROM_CLOSURE {
                 check_reg(source, max)?;
             }
-            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
+            check_index(payload & 0xFFFF, body.atoms().len(), "atom")?;
         }
         ExtOp::ScopeGet | ExtOp::ScopeDelete | ExtOp::ScopeSet => {
             check_reg2(arg0 as u8, (arg0 >> 8) as u8, max)?;
-            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
+            check_index(payload & 0xFFFF, body.atoms().len(), "atom")?;
         }
         ExtOp::ScopeThis => check_reg(arg0 as u8, max)?,
         ExtOp::GlobalDelete => {
             check_reg(arg0 as u8, max)?;
-            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
+            check_index(payload & 0xFFFF, body.atoms().len(), "atom")?;
         }
         ExtOp::VariableScope => {
             check_reg(arg0 as u8, max)?;
@@ -331,7 +331,7 @@ fn verify_ext(
             if source != SCOPE_FROM_CLOSURE {
                 check_reg(source, max)?;
             }
-            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
+            check_index(payload & 0xFFFF, body.atoms().len(), "atom")?;
         }
         ExtOp::Pow
         | ExtOp::Eq
@@ -369,18 +369,18 @@ fn verify_ext(
             if matches!(op, ExtOp::TypeOfGlobal | ExtOp::SetGlobalIc) {
                 check_reg(arg0 as u8, max)?;
             }
-            check_index(payload & 0xFFFF, body.atoms.len(), "atom")?;
+            check_index(payload & 0xFFFF, body.atoms().len(), "atom")?;
         }
         ExtOp::DeleteProp | ExtOp::GetSuperProp => {
             check_reg2(arg0 as u8, b0, max)?;
-            check_index(atom_idx, body.atoms.len(), "atom")?;
+            check_index(atom_idx, body.atoms().len(), "atom")?;
         }
         ExtOp::CreatePrivateKey => {
             check_reg(arg0 as u8, max)?;
         }
         ExtOp::HasPrivateKey if (payload >> 24) as u8 == HAS_THROUGH_CACHE => {
             check_reg2(arg0 as u8, b0, max)?;
-            check_index(u32::from(b1), body.ics.len(), "ic")?;
+            check_index(u32::from(b1), body.ic_count(), "ic")?;
         }
         ExtOp::GetPrivateKey | ExtOp::HasPrivateKey => {
             check_reg3(arg0 as u8, b0, b1, max)?;
@@ -403,7 +403,7 @@ fn verify_ext(
         }
         ExtOp::NewClosure => {
             check_reg(arg0 as u8, max)?;
-            check_index(payload & 0xFFFF, body.child_chunks.len(), "child chunk")?;
+            check_index(payload & 0xFFFF, body.child_chunks().len(), "child chunk")?;
             let source = ((payload >> 16) & 0xFF) as u8;
             if source != 0 && source != SCOPE_FROM_CLOSURE {
                 check_reg(source, max)?;
@@ -468,7 +468,7 @@ fn verify_ext(
         }
         ExtOp::DefineDataProp | ExtOp::DefineGetter | ExtOp::DefineSetter => {
             check_reg2(b0, b1, max)?;
-            check_index(payload >> 16, body.atoms.len(), "atom")?;
+            check_index(payload >> 16, body.atoms().len(), "atom")?;
         }
         ExtOp::SuperConstruct
         | ExtOp::DynamicImport
@@ -493,7 +493,7 @@ fn verify_ext(
         }
         ExtOp::CreateClass => {
             check_reg(arg0 as u8, max)?;
-            check_index(payload & 0xFFFF, body.child_chunks.len(), "child chunk")?;
+            check_index(payload & 0xFFFF, body.child_chunks().len(), "child chunk")?;
             let heritage = payload >> 16;
             if heritage != 0xFFFF {
                 check_reg(heritage as u8, max)?;
@@ -651,7 +651,7 @@ fn verify_instruction(
         }
         Opcode::GetPropIc | Opcode::SetPropIc | Opcode::DefinePropIc => {
             check_reg2(a, b, max)?;
-            check_index(u32::from(c), body.ics.len(), "ic")?;
+            check_index(u32::from(c), body.ic_count(), "ic")?;
         }
         Opcode::GetElem | Opcode::GetElemRef | Opcode::SetElem => {
             check_reg3(a, b, c, max)?;
@@ -670,7 +670,7 @@ fn verify_instruction(
         }
         Opcode::GetGlobalIc => {
             check_reg(a, max)?;
-            check_index(u32::from(decode_bx(word)), body.atoms.len(), "atom")?;
+            check_index(u32::from(decode_bx(word)), body.atoms().len(), "atom")?;
         }
         Opcode::GetGlobalSlot => check_reg(a, max)?,
         Opcode::SetGlobalSlot => {
@@ -678,7 +678,7 @@ fn verify_instruction(
                 return Err(invalid("truncated SetGlobalSlot instruction"));
             };
             check_reg(a, max)?;
-            check_index(name & 0xFFFF, body.atoms.len(), "atom")?;
+            check_index(name & 0xFFFF, body.atoms().len(), "atom")?;
             return Ok(pc + 2);
         }
         Opcode::GetUpval | Opcode::SetUpval => {
@@ -690,7 +690,7 @@ fn verify_instruction(
         }
         Opcode::CallMethodIc => {
             check_window(a, u16::from(b) + 2, max)?;
-            check_index(u32::from(c), body.ics.len(), "ic")?;
+            check_index(u32::from(c), body.ic_count(), "ic")?;
         }
         Opcode::Construct => {
             check_window(a, u16::from(b) + 1, max)?;
@@ -862,7 +862,7 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
             )));
         }
     }
-    for (index, handler) in body.handlers.iter().enumerate() {
+    for (index, handler) in body.handlers().iter().enumerate() {
         let start = handler.try_start as usize;
         let end = handler.try_end as usize;
         let handler_pc = handler.handler_pc as usize;
@@ -883,15 +883,23 @@ pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
         }
         check_reg(handler.catch_reg, body.max_regs)?;
     }
-    for (index, ic) in body.ics.iter().enumerate() {
+    if !body.ics.is_empty() && !body.ic_atoms.is_empty() {
+        return Err(invalid("chunk has both cold and warm inline caches"));
+    }
+    if body.ic_count() > 256 {
+        return Err(invalid("inline cache table exceeds 8-bit index limit"));
+    }
+    for &atom in &body.ic_atoms {
+        if let Some(place) = InlineCache::new(atom).private_place() {
+            check_index(place & 0xFFFF, body.upvalues.len(), "upvalue")?;
+        }
+    }
+    for ic in &body.ics {
         if ic.kind() == IcKind::Polymorphic {
             check_index(ic.slot_or_pic, body.pics.len(), "pic")?;
         }
         if let Some(place) = ic.private_place() {
             check_index(place & 0xFFFF, body.upvalues.len(), "upvalue")?;
-        }
-        if index >= 256 {
-            return Err(invalid("inline cache table exceeds 8-bit index limit"));
         }
     }
     for pic in &body.pics {

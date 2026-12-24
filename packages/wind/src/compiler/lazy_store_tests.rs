@@ -78,26 +78,26 @@ fn compare_body(
     if canon_consts(left, left_side.heap) != canon_consts(right, right_side.heap) {
         return Err(format!("{path}: consts"));
     }
-    if canon_atoms(left_side.atoms, &left.atoms) != canon_atoms(right_side.atoms, &right.atoms) {
+    if canon_atoms(left_side.atoms, left.atoms()) != canon_atoms(right_side.atoms, right.atoms()) {
         return Err(format!("{path}: atoms"));
     }
-    if left.ics.len() != right.ics.len() {
+    if left.ic_count() != right.ic_count() {
         return Err(format!("{path}: ics"));
     }
-    for (index, (a, b)) in left.ics.iter().zip(right.ics.iter()).enumerate() {
-        if atom_name(left_side.atoms, a.atom) != atom_name(right_side.atoms, b.atom)
-            || (a.shape, a.slot_or_pic, a.aux) != (b.shape, b.slot_or_pic, b.aux)
-        {
+    for index in 0..left.ic_count() {
+        let a = left.ic_atom(index).unwrap_or(Atom::INVALID);
+        let b = right.ic_atom(index).unwrap_or(Atom::INVALID);
+        if atom_name(left_side.atoms, a) != atom_name(right_side.atoms, b) {
             return Err(format!("{path}: ic {index}"));
         }
     }
     if left.upvalues != right.upvalues {
         return Err(format!("{path}: upvalues"));
     }
-    if left.handlers != right.handlers {
+    if left.handlers() != right.handlers() {
         return Err(format!("{path}: handlers"));
     }
-    if left.spans != right.spans {
+    if left.spans != right.spans || left.span_index() != right.span_index() {
         return Err(format!("{path}: spans"));
     }
     if left.source_span != right.source_span {
@@ -109,7 +109,7 @@ fn compare_body(
     if left.ctor_samples != right.ctor_samples {
         return Err(format!("{path}: ctor_samples"));
     }
-    if left.child_chunks.len() != right.child_chunks.len() {
+    if left.child_chunks().len() != right.child_chunks().len() {
         return Err(format!("{path}: child count"));
     }
     Ok(())

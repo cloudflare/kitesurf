@@ -99,7 +99,7 @@ pub(super) fn with_site<T>(
 
 fn site_source(vm: &Vm, instr_pc: u32) -> Option<(Arc<str>, Span)> {
     let chunk = vm.chunks.get(vm.frames.last()?.chunk)?;
-    let span = chunk.as_resident()?.spans.get(instr_pc as usize)?;
+    let span = chunk.as_resident()?.span_at(instr_pc as usize)?;
     let (source, _) = chunk.text.clone()?;
     Some((source, span))
 }

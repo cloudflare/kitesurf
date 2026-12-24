@@ -307,7 +307,8 @@ impl<'a> SinglePass<'a> {
             chunk_atoms: Vec::new(),
             atom_map: FxHashMap::default(),
             name_consts: FxHashMap::default(),
-            ics: Vec::new(),
+            ic_atoms: Vec::new(),
+            literal_ics: [0; 4],
             upvalues: Vec::new(),
             upvalue_cache: UpvalueCache::default(),
             dynamic_scopes: SmallVec::new(),
@@ -694,6 +695,13 @@ impl<'a> SinglePass<'a> {
             }
         }
         let finished = self.buffers.finish(&mut f);
+        let cold = ChunkBody::pack_cold(
+            f.chunk_atoms,
+            Box::default(),
+            f.child_chunks,
+            finished.span_index,
+            0,
+        );
         let mut body = ChunkBody {
             name: f.name,
             inferred_name: Atom::INVALID,
@@ -703,16 +711,14 @@ impl<'a> SinglePass<'a> {
             max_regs,
             code: finished.code,
             consts: f.consts,
-            atoms: f.chunk_atoms,
-            ics: finished.ics,
+            ics: Box::default(),
+            ic_atoms: finished.ic_atoms,
             pics: Vec::new(),
             upvalues: f.upvalues,
-            handlers: Vec::new(),
-            child_chunks: f.child_chunks,
             spans: finished.spans,
             source_span: f.source_span,
             text_span: f.text_span,
-            body_start: 0,
+            cold,
             expected_slots: f.expected_slots,
             ctor_samples: f.ctor_samples,
         };

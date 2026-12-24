@@ -115,7 +115,7 @@ fn chunk_atom(vm: &Vm, chunk: ChunkId, index: u16) -> Result<Atom, JsError> {
     vm.chunks
         .get(chunk)
         .and_then(|entry| entry.as_resident())
-        .and_then(|body| body.atoms.get(usize::from(index)).copied())
+        .and_then(|body| body.atoms().get(usize::from(index)).copied())
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "atom index out of range"))
 }
 

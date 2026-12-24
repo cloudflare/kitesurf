@@ -23,7 +23,13 @@ fn push(vm: &mut Vm) -> ChunkId {
 
 fn parent_of(vm: &mut Vm, children: &[ChunkId]) -> ChunkId {
     vm.chunks.push(ChunkBody {
-        child_chunks: children.to_vec(),
+        cold: ChunkBody::pack_cold(
+            Vec::new(),
+            Box::default(),
+            children.to_vec(),
+            Box::default(),
+            0,
+        ),
         ..ChunkBody::default()
     })
 }

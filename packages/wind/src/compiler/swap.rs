@@ -13,7 +13,7 @@ use crate::value::{ChunkId, Value};
 use crate::vm::CallFrame;
 
 const MAGIC: &[u8; 4] = b"KSJB";
-pub(crate) const SWAP_VERSION: u16 = 6;
+pub(crate) const SWAP_VERSION: u16 = 7;
 
 fn corrupt(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
@@ -124,31 +124,32 @@ fn write_body(body: &ChunkBody, w: &mut Writer) -> Result<(), JsError> {
     for value in &body.consts {
         w.u64(value.to_bits());
     }
-    write_atoms(&body.atoms, w);
+    write_atoms(body.atoms(), w);
+    write_atoms(&body.ic_atoms, w);
     write_ics(&body.ics, w);
     write_pics(&body.pics, w);
     write_upvalues(&body.upvalues, w);
-    write_handlers(&body.handlers, w);
-    w.u32(body.child_chunks.len() as u32);
-    for chunk in &body.child_chunks {
+    write_handlers(body.handlers(), w);
+    w.u32(body.child_chunks().len() as u32);
+    for chunk in body.child_chunks() {
         w.u32(chunk.0.get());
     }
-    write_spans(&body.spans, w);
+    write_spans(&body.spans, body.span_index(), w);
     w.u32(body.source_span.start);
     w.u32(body.source_span.end);
-    w.u32(body.body_start);
+    w.u32(body.body_start());
     w.u8(body.expected_slots);
     w.u8(body.ctor_samples);
     Ok(())
 }
 
-fn write_spans(spans: &SpanTable, w: &mut Writer) {
+fn write_spans(spans: &SpanTable, index: &[Checkpoint], w: &mut Writer) {
     w.u32(spans.words);
     w.u32(spans.origin);
     w.u32(spans.runs.len() as u32);
     w.out.extend_from_slice(&spans.runs);
-    w.u32(spans.index.len() as u32);
-    for checkpoint in &spans.index {
+    w.u32(index.len() as u32);
+    for checkpoint in index {
         w.u32(checkpoint.word);
         w.u32(checkpoint.byte);
         w.u32(checkpoint.start);
@@ -229,12 +230,13 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
     let code = read_code(&mut r)?;
     let consts = read_consts(&mut r)?;
     let atoms = read_atoms(&mut r)?;
-    let ics = read_ics(&mut r)?;
+    let ic_atoms = read_atoms(&mut r)?.into_boxed_slice();
+    let ics = read_ics(&mut r)?.into_boxed_slice();
     let pics = read_pics(&mut r)?;
     let upvalues = read_upvalues(&mut r)?;
-    let handlers = read_handlers(&mut r)?;
+    let handlers = read_handlers(&mut r)?.into_boxed_slice();
     let child_chunks = read_children(&mut r)?;
-    let spans = read_spans(&mut r)?;
+    let (spans, span_index) = read_spans(&mut r)?;
     let source_span = crate::error::Span::new(r.u32()?, r.u32()?);
     let body_start = r.u32()?;
     let expected_slots = r.u8()?;
@@ -242,6 +244,7 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
     if r.pos != body_bytes.len() {
         return Err(corrupt("trailing bytes in swapped chunk"));
     }
+    let cold = ChunkBody::pack_cold(atoms, handlers, child_chunks, span_index, body_start);
     Ok(ChunkBody {
         name,
         inferred_name,
@@ -251,16 +254,14 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
         max_regs,
         code,
         consts,
-        atoms,
         ics,
+        ic_atoms,
         pics,
         upvalues,
-        handlers,
-        child_chunks,
         spans,
         source_span,
         text_span: crate::error::Span::default(),
-        body_start,
+        cold,
         expected_slots,
         ctor_samples,
     })
@@ -366,7 +367,7 @@ fn read_children(r: &mut Reader<'_>) -> Result<Vec<ChunkId>, JsError> {
     Ok(out)
 }
 
-fn read_spans(r: &mut Reader<'_>) -> Result<SpanTable, JsError> {
+fn read_spans(r: &mut Reader<'_>) -> Result<(SpanTable, Box<[Checkpoint]>), JsError> {
     let words = r.u32()?;
     let origin = r.u32()?;
     let len = r.len()?;
@@ -380,12 +381,14 @@ fn read_spans(r: &mut Reader<'_>) -> Result<SpanTable, JsError> {
             start: r.u32()?,
         });
     }
-    Ok(SpanTable {
-        words,
-        origin,
-        runs,
-        index: index.into(),
-    })
+    Ok((
+        SpanTable {
+            words,
+            origin,
+            runs,
+        },
+        index.into(),
+    ))
 }
 
 /// Deserializes a chunk serialized by [`serialize_chunk`], validating CRC and bounds.
@@ -475,7 +478,7 @@ pub fn evict_chunk(
             .filter(|v| v.is_gc_managed())
             .collect(),
         atoms: body.referenced_atoms().collect(),
-        children: body.child_chunks.as_slice().into(),
+        children: body.child_chunks().into(),
         name: body.name,
         inferred_name: body.inferred_name,
         length: body.length,

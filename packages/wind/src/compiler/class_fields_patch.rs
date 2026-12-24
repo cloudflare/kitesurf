@@ -13,9 +13,9 @@ pub(super) fn prepend_code(body: &mut ChunkBody, prefix: &[u32], span: Span) {
     body.code.splice(0..0, prefix.iter().copied());
     let mut spans = body.spans.unpack();
     spans.splice(0..0, core::iter::repeat_n(span, prefix.len()));
-    body.spans = SpanTable::pack(&spans);
+    body.set_spans(&spans);
     let shift = prefix.len() as u32;
-    for handler in &mut body.handlers {
+    for handler in body.handlers_mut() {
         handler.try_start += shift;
         handler.try_end += shift;
         handler.handler_pc += shift;
@@ -162,7 +162,7 @@ pub(super) fn insert_fields_after_super(
             _ => {}
         }
     }
-    for handler in &mut body.handlers {
+    for handler in body.handlers_mut() {
         handler.try_start = map
             .get(handler.try_start as usize)
             .copied()
@@ -177,6 +177,6 @@ pub(super) fn insert_fields_after_super(
             .unwrap_or(handler.handler_pc);
     }
     body.code = new_code;
-    body.spans = SpanTable::pack(&new_spans);
+    body.set_spans(&new_spans);
     Ok(())
 }

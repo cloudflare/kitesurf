@@ -7,7 +7,8 @@
 
 use smallvec::SmallVec;
 
-use crate::compiler::bytecode::{InlineCache, SpanTable};
+use crate::atom::Atom;
+use crate::compiler::bytecode::{Checkpoint, SpanTable};
 use crate::compiler::emit::FuncCtx;
 use crate::error::Span;
 
@@ -16,7 +17,7 @@ const CODE_HINT: usize = 24;
 struct Buffers {
     code: Vec<u32>,
     spans: Vec<Span>,
-    ics: Vec<InlineCache>,
+    ic_atoms: Vec<Atom>,
 }
 
 /// Has a set of lists for every level that functions are nested in, less those in use. Most
@@ -29,7 +30,8 @@ pub(crate) struct BufferPool(SmallVec<[Buffers; 2]>);
 pub(crate) struct Finished {
     pub(crate) code: Vec<u32>,
     pub(crate) spans: SpanTable,
-    pub(crate) ics: Vec<InlineCache>,
+    pub(crate) span_index: Box<[Checkpoint]>,
+    pub(crate) ic_atoms: Box<[Atom]>,
 }
 
 impl BufferPool {
@@ -37,16 +39,18 @@ impl BufferPool {
         let buffers = self.0.pop().unwrap_or_else(|| Buffers {
             code: Vec::with_capacity(CODE_HINT),
             spans: Vec::with_capacity(CODE_HINT),
-            ics: Vec::new(),
+            ic_atoms: Vec::new(),
         });
-        (f.code, f.spans, f.ics) = (buffers.code, buffers.spans, buffers.ics);
+        (f.code, f.spans, f.ic_atoms) = (buffers.code, buffers.spans, buffers.ic_atoms);
     }
 
     pub(crate) fn finish(&mut self, f: &mut FuncCtx) -> Finished {
+        let (spans, span_index) = SpanTable::pack_indexed(&f.spans);
         let finished = Finished {
             code: f.code.as_slice().into(),
-            spans: SpanTable::pack(&f.spans),
-            ics: f.ics.as_slice().into(),
+            spans,
+            span_index,
+            ic_atoms: f.ic_atoms.as_slice().into(),
         };
         self.take_back(f);
         finished
@@ -56,11 +60,11 @@ impl BufferPool {
         let mut buffers = Buffers {
             code: core::mem::take(&mut f.code),
             spans: core::mem::take(&mut f.spans),
-            ics: core::mem::take(&mut f.ics),
+            ic_atoms: core::mem::take(&mut f.ic_atoms),
         };
         buffers.code.clear();
         buffers.spans.clear();
-        buffers.ics.clear();
+        buffers.ic_atoms.clear();
         self.0.push(buffers);
     }
 }
@@ -101,7 +105,7 @@ mod tests {
                 // Only its list may have room for more.
                 let is_patched = body.name == crate::atom::Atom::INVALID;
                 assert!(is_patched || body.code.capacity() == body.code.len());
-                assert_eq!(body.ics.capacity(), body.ics.len());
+                assert!(body.ics.is_empty() || body.ic_atoms.is_empty());
                 count += 1;
             }
             assert!(count >= 9, "{count}");

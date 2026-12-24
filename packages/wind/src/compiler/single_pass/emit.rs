@@ -289,9 +289,9 @@ impl<'a> SinglePass<'a> {
 
     pub(super) fn ic_slot(&mut self, atom: Atom) -> Option<u8> {
         let f = self.ctx_mut();
-        if f.ics.len() < 256 {
-            let idx = f.ics.len() as u8;
-            f.ics.push(InlineCache::new(atom));
+        if f.ic_atoms.len() < 256 {
+            let idx = f.ic_atoms.len() as u8;
+            f.ic_atoms.push(atom);
             return Some(idx);
         }
         f.shared_ic_slot(atom)

@@ -85,11 +85,11 @@ pub(super) fn is_default_derived_ctor(vm: &Vm, callee: ObjectId, chunk: ChunkId)
                 && decode_op(body.code[1]) == Opcode::Return
                 && body.param_count == 0
                 && body.consts.is_empty()
-                && body.atoms.is_empty()
-                && body.ics.is_empty()
+                && body.atoms().is_empty()
+                && body.ic_count() == 0
                 && body.upvalues.is_empty()
-                && body.handlers.is_empty()
-                && body.child_chunks.is_empty()
+                && body.handlers().is_empty()
+                && body.child_chunks().is_empty()
         })
 }
 fn closure_chunk(vm: &Vm, closure: ObjectId) -> Option<ChunkId> {
@@ -812,7 +812,7 @@ pub(crate) fn call_value_inner(
 mod tests {
     use super::*;
     use crate::atom::Atom;
-    use crate::compiler::bytecode::{InlineCache, Opcode, encode_abc, encode_abx};
+    use crate::compiler::bytecode::{Opcode, encode_abc, encode_abx};
     use crate::host::HostHandle;
     #[derive(Default)]
     struct MethodHost {
@@ -873,7 +873,7 @@ mod tests {
             ..ChunkBody::default()
         };
         chunk.consts.push(receiver);
-        chunk.ics.push(InlineCache::new(atom));
+        chunk.ic_atoms = Box::from([atom]);
         vm.register_chunk(chunk)
     }
     #[test]

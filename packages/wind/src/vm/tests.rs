@@ -6,7 +6,7 @@
 
 use crate::compiler::bytecode::{
     encode_abc, encode_abci, encode_abx, ChunkBody, ChunkFlags, ExceptionHandler, ExtOp, IcKind,
-    InlineCache, Opcode, PrimKind, UpvalueDesc,
+    Opcode, PrimKind, UpvalueDesc,
 };
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ElementsKind, ObjHeader, SlabClass};
@@ -260,7 +260,7 @@ fn overlapping_js_call_and_return_windows() {
             encode_abx(Opcode::Return, 0, 0),
         ],
     );
-    main.child_chunks.push(child_id);
+    main.set_child_chunks(vec![child_id]);
     let closure = encode_ext(ExtOp::NewClosure, 0, 0);
     main.code[0] = closure[0];
     main.code[1] = closure[1];
@@ -285,7 +285,7 @@ fn construct_window_supplies_new_instance_and_returns_it() {
     );
     ctor.param_count = 1;
     let atom_value = vm.intern("value");
-    ctor.ics.push(InlineCache::new(atom_value));
+    ctor.ic_atoms = Box::from([atom_value]);
     let ctor_id = vm.register_chunk(ctor);
     let mut main = body(
         4,
@@ -297,7 +297,7 @@ fn construct_window_supplies_new_instance_and_returns_it() {
             encode_abx(Opcode::Return, 0, 0),
         ],
     );
-    main.child_chunks.push(ctor_id);
+    main.set_child_chunks(vec![ctor_id]);
     let closure = encode_ext(ExtOp::NewClosure, 0, 0);
     main.code[0] = closure[0];
     main.code[1] = closure[1];
@@ -324,7 +324,7 @@ fn recursion_past_1024_throws_range_error() {
             encode_abx(Opcode::Return, 0, 0),
         ],
     );
-    child.atoms.push(rec_atom);
+    child.atoms_mut().push(rec_atom);
     let child_id = vm.register_chunk(child);
     let mut main = body(
         2,
@@ -338,8 +338,8 @@ fn recursion_past_1024_throws_range_error() {
             encode_abx(Opcode::Return, 0, 0),
         ],
     );
-    main.atoms.push(rec_atom);
-    main.child_chunks.push(child_id);
+    main.atoms_mut().push(rec_atom);
+    main.set_child_chunks(vec![child_id]);
     let closure = encode_ext(ExtOp::NewClosure, 0, 0);
     let declare = encode_ext(ExtOp::SetGlobalIc, 0, 0);
     main.code[0] = closure[0];
@@ -362,13 +362,13 @@ fn try_catch_captures_thrown_value() {
     code.push(encode_abx(Opcode::LoadSmi, 1, 99));
     code.push(encode_abx(Opcode::Return, 1, 0));
     let mut chunk = body(3, code);
-    chunk.handlers.push(ExceptionHandler {
+    chunk.set_handlers(Box::from([ExceptionHandler {
         try_start: 0,
         try_end: 3,
         handler_pc: 4,
         catch_reg: 1,
         is_finally: false,
-    });
+    }]));
     let id = vm.register_chunk(chunk);
     let result = run(&mut vm, id, Value::UNDEFINED, &mut host).expect("caught");
     assert_eq!(result, Value::from_i32(1));
@@ -384,13 +384,13 @@ fn finally_handler_rethrows_original_completion() {
     code.push(encode_abx(Opcode::LoadPrim, 1, PrimKind::Undefined as u16));
     code.extend_from_slice(&encode_ext(ExtOp::Throw, 1, 0));
     let mut chunk = body(3, code);
-    chunk.handlers.push(ExceptionHandler {
+    chunk.set_handlers(Box::from([ExceptionHandler {
         try_start: 0,
         try_end: 3,
         handler_pc: 3,
         catch_reg: 1,
         is_finally: true,
-    });
+    }]));
     let id = vm.register_chunk(chunk);
     let error = run(&mut vm, id, Value::UNDEFINED, &mut host).expect_err("rethrows");
     assert_eq!(error.kind, ErrorKind::Error);
@@ -435,7 +435,7 @@ fn upvalues_stay_open_across_calls_then_close() {
             encode_abx(Opcode::Return, 2, 0),
         ],
     );
-    main.child_chunks.push(child_id);
+    main.set_child_chunks(vec![child_id]);
     let closure = encode_ext(ExtOp::NewClosure, 2, 0);
     main.code[1] = closure[0];
     main.code[2] = closure[1];
@@ -466,7 +466,7 @@ fn get_prop_ic_own_inline_overflow_transition_and_proto() {
             encode_abx(Opcode::Return, 1, 0),
         ],
     );
-    getter.ics.push(InlineCache::new(atom_x));
+    getter.ic_atoms = Box::from([atom_x]);
     let getter_id = vm.register_chunk(getter);
     let first = run(&mut vm, getter_id, object, &mut host).expect("inline get");
     assert_eq!(first, Value::from_i32(42));
@@ -509,7 +509,7 @@ fn get_prop_ic_own_inline_overflow_transition_and_proto() {
             encode_abx(Opcode::Return, 1, 0),
         ],
     );
-    overflow_getter.ics.push(InlineCache::new(atom_x));
+    overflow_getter.ic_atoms = Box::from([atom_x]);
     let overflow_getter_id = vm.register_chunk(overflow_getter);
     let overflow_result = run(
         &mut vm,
@@ -537,7 +537,7 @@ fn get_prop_ic_own_inline_overflow_transition_and_proto() {
             encode_abx(Opcode::Return, 0, 0),
         ],
     );
-    setter.ics.push(InlineCache::new(atom_x));
+    setter.ic_atoms = Box::from([atom_x]);
     let setter_id = vm.register_chunk(setter);
     let target = vm.alloc_plain_object(SlabClass::Class1, ShapeId::EMPTY);
     let out = run(&mut vm, setter_id, target, &mut host).expect("transition set");
@@ -583,7 +583,7 @@ fn get_prop_ic_own_inline_overflow_transition_and_proto() {
             encode_abx(Opcode::Return, 1, 0),
         ],
     );
-    proto_getter.ics.push(InlineCache::new(atom_m));
+    proto_getter.ic_atoms = Box::from([atom_m]);
     let proto_getter_id = vm.register_chunk(proto_getter);
     let proto_value = run(&mut vm, proto_getter_id, receiver, &mut host).expect("proto get");
     assert_eq!(proto_value, Value::from_i32(11));
@@ -629,7 +629,7 @@ fn array_and_string_length_ics() {
             encode_abx(Opcode::Return, 1, 0),
         ],
     );
-    chunk.ics.push(InlineCache::new(length_atom));
+    chunk.ic_atoms = Box::from([length_atom]);
     let id = vm.register_chunk(chunk);
     let array_len = run(&mut vm, id, Value::from_object(array_id), &mut host).expect("length");
     assert_eq!(array_len, Value::from_i32(4));
@@ -643,7 +643,7 @@ fn array_and_string_length_ics() {
             encode_abx(Opcode::Return, 1, 0),
         ],
     );
-    string_chunk.ics.push(InlineCache::new(length_atom));
+    string_chunk.ic_atoms = Box::from([length_atom]);
     let string_id = vm.register_chunk(string_chunk);
     let text = Value::from_string(vm.heap.strings.intern_str("hello"));
     let string_len = run(&mut vm, string_id, text, &mut host).expect("string length");
@@ -664,7 +664,7 @@ fn polymorphic_pic_upgrades_then_falls_back_to_megamorphic() {
             encode_abx(Opcode::Return, 1, 0),
         ],
     );
-    chunk.ics.push(InlineCache::new(atom_x));
+    chunk.ic_atoms = Box::from([atom_x]);
     let id = vm.register_chunk(chunk);
     for index in 0..9u32 {
         let mut shape = ShapeId::EMPTY;
@@ -711,7 +711,7 @@ fn host_direct_ic_call_and_element_hooks() {
             encode_abx(Opcode::Return, 1, 0),
         ],
     );
-    chunk.ics.push(InlineCache::new(atom_y));
+    chunk.ic_atoms = Box::from([atom_y]);
     let id = vm.register_chunk(chunk);
     let value = run(&mut vm, id, object, &mut host).expect("host get");
     assert_eq!(value, Value::from_i32(77));
@@ -834,7 +834,7 @@ fn global_declarations_ic_and_tdz() {
     code.push(encode_abx(Opcode::GetGlobalIc, 1, 0));
     code.push(encode_abx(Opcode::Return, 1, 0));
     let mut chunk = body(2, code);
-    chunk.atoms.push(atom_g);
+    chunk.atoms_mut().push(atom_g);
     let id = vm.register_chunk(chunk);
     let result = run(&mut vm, id, Value::UNDEFINED, &mut host).expect("global");
     assert_eq!(result, Value::from_i32(9));
@@ -844,7 +844,7 @@ fn global_declarations_ic_and_tdz() {
     tdz.push(encode_abx(Opcode::GetGlobalIc, 0, 0));
     tdz.push(encode_abx(Opcode::Return, 0, 0));
     let mut tdz_chunk = body(1, tdz);
-    tdz_chunk.atoms.push(atom_x);
+    tdz_chunk.atoms_mut().push(atom_x);
     let tdz_id = vm.register_chunk(tdz_chunk);
     let error = run(&mut vm, tdz_id, Value::UNDEFINED, &mut host).expect_err("tdz");
     assert_eq!(error.kind, ErrorKind::ReferenceError);

@@ -8,10 +8,7 @@
 use core::mem::{replace, size_of, size_of_val};
 use std::sync::Arc;
 
-use super::{
-    Chunk, ChunkBody, ChunkFlags, ChunkStorage, Entry, ExceptionHandler, InlineCache, SwappedChunk,
-    UpvalueDesc,
-};
+use super::{Chunk, ChunkBody, ChunkFlags, ChunkStorage, Entry, InlineCache, SwappedChunk, UpvalueDesc};
 use crate::atom::Atom;
 use crate::compiler::lazy_store::LazyStore;
 use crate::gc::ReachedCode;
@@ -22,6 +19,21 @@ pub(crate) fn trim_list<T>(list: &mut Vec<T>) {
     let is_large = list.capacity() * size_of::<T>() >= 64 * 1024;
     if is_large && list.len() * 4 <= list.capacity() {
         list.shrink_to_fit();
+    }
+}
+
+const QUARTER_GROW_BYTES: usize = 512 * 1024;
+
+/// Grows a large chunk table by a quarter instead of doubling so huge bundles do not keep
+/// half the table unused, while preserving flat O(1) indexing for closures and calls.
+#[cold]
+#[inline(never)]
+fn grow_chunk_list(chunks: &mut Vec<Chunk>) {
+    let len = chunks.len();
+    if len * size_of::<Chunk>() >= QUARTER_GROW_BYTES {
+        chunks.reserve_exact((len / 4).max(1));
+    } else {
+        chunks.reserve(1);
     }
 }
 
@@ -71,7 +83,12 @@ impl ChunkArena {
         self.free.pop();
         match self.chunks.get_mut(id.index()) {
             Some(place) => *place = chunk,
-            None => self.chunks.push(chunk),
+            None => {
+                if self.chunks.len() == self.chunks.capacity() {
+                    grow_chunk_list(&mut self.chunks);
+                }
+                self.chunks.push(chunk);
+            }
         }
         self.recent.push(id);
         #[cfg(test)]
@@ -412,13 +429,14 @@ impl ChunkArena {
                 source_bytes +=
                     body.source_span.end.saturating_sub(body.source_span.start) as usize;
             }
-            ic_bytes += body.ics.len() * size_of::<InlineCache>();
-            source_map_bytes += body.spans.bytes();
+            ic_bytes +=
+                body.ics.len() * size_of::<InlineCache>() + body.ic_atoms.len() * size_of::<Atom>();
+            source_map_bytes += body.span_bytes();
             other_bytes += body.consts.len() * size_of::<Value>()
-                + body.atoms.len() * size_of::<Atom>()
+                + size_of_val(body.atoms())
                 + body.upvalues.len() * size_of::<UpvalueDesc>()
-                + body.handlers.len() * size_of::<ExceptionHandler>()
-                + body.child_chunks.len() * size_of::<ChunkId>();
+                + size_of_val(body.handlers())
+                + size_of_val(body.child_chunks());
         }
         (
             self.used_len(),

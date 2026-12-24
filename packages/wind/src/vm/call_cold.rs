@@ -246,7 +246,7 @@ pub(crate) fn create_class(
             vm.frames
                 .last()
                 .and_then(|f| body_of(vm, f.chunk).ok())
-                .is_some_and(|b| b.spans.get(instr_pc as usize) == Some(span))
+                .is_some_and(|b| b.span_at(instr_pc as usize) == Some(span))
         });
     let mut null_heritage = false;
     let parent = if heritage_reg == 0xFFFF {

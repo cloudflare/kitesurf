@@ -300,7 +300,7 @@ pub(crate) fn template_concat_window(
 pub(super) fn prologue_of(vm: &mut Vm, chunk: ChunkId) -> Option<Prologue> {
     let entry = vm.chunks.get_mut(chunk)?;
     if entry.prologue.is_none() {
-        let end = entry.as_resident()?.body_start;
+        let end = entry.as_resident()?.body_start();
         entry.prologue = Some(Prologue { end, chunk: None });
     }
     entry.prologue
@@ -325,6 +325,14 @@ fn build_prologue_chunk(
     let mut spans = body.spans.unpack();
     spans.resize(end, Span::default());
     spans.resize(end + 3, body.source_span);
+    let (spans, span_index) = SpanTable::pack_indexed(&spans);
+    let cold = ChunkBody::pack_cold(
+        body.atoms().to_vec(),
+        body.handlers().into(),
+        body.child_chunks().to_vec(),
+        span_index,
+        0,
+    );
     let chunk = ChunkBody {
         name: body.name,
         inferred_name: body.inferred_name,
@@ -334,16 +342,14 @@ fn build_prologue_chunk(
         max_regs: body.max_regs,
         code,
         consts: body.consts.clone(),
-        atoms: body.atoms.clone(),
         ics: body.ics.clone(),
+        ic_atoms: body.ic_atoms.clone(),
         pics: body.pics.clone(),
         upvalues: body.upvalues.clone(),
-        handlers: body.handlers.clone(),
-        child_chunks: body.child_chunks.clone(),
-        spans: SpanTable::pack(&spans),
+        spans,
         source_span: body.source_span,
         text_span: Span::default(),
-        body_start: 0,
+        cold,
         expected_slots: body.expected_slots,
         ctor_samples: body.ctor_samples,
     };

@@ -123,7 +123,7 @@ fn collect_root_bindings(vm: &Vm, chunk: ChunkId) -> Res<Vec<(Atom, bool)>> {
         if matches!(op, Some(ExtOp::DeclareGlobalVar | ExtOp::DeclareGlobalLex)) {
             let payload = body.code.get(pc + 1).copied().unwrap_or_default();
             let atom = *body
-                .atoms
+                .atoms()
                 .get((payload & 0xFFFF) as usize)
                 .ok_or_else(|| internal("module atom index"))?;
             if seen.insert(atom) {
@@ -168,7 +168,7 @@ fn rewrite_body(
         let word = body.code[pc];
         if decode_op(word) != Opcode::Ext {
             if decode_op(word) == Opcode::GetGlobalIc {
-                let index = remap_atom(&mut body.atoms, decode_bx(word), rename)?;
+                let index = remap_atom(body.atoms_mut(), decode_bx(word), rename)?;
                 body.code[pc] = encode_abx(Opcode::GetGlobalIc, decode_a(word), index);
             }
             pc += instruction_words(word);
@@ -180,20 +180,20 @@ fn rewrite_body(
             Some(ExtOp::SetGlobalIc) => {
                 let atom_index = (payload & 0xFFFF) as u16;
                 let old = *body
-                    .atoms
+                    .atoms()
                     .get(atom_index as usize)
                     .ok_or_else(|| internal("module atom index"))?;
                 let immutable_hit = immutable.iter().find(|entry| entry.atom == old);
                 let is_init = immutable_hit
                     .and_then(|entry| entry.init_span)
-                    .is_some_and(|init| body.spans.get(pc) == Some(init));
+                    .is_some_and(|init| body.span_at(pc) == Some(init));
                 if immutable_hit.is_some() && !is_init && body.max_regs <= 254 {
                     let base = match scratch {
                         Some(base) => base,
                         None => {
                             let base = body.max_regs as u8;
                             body.max_regs += 2;
-                            let index = push_atom(&mut body.atoms, throw_helper)?;
+                            let index = push_atom(body.atoms_mut(), throw_helper)?;
                             scratch = Some(base);
                             helper_index = Some(index);
                             base
@@ -205,16 +205,16 @@ fn rewrite_body(
                     pc += 2;
                     continue;
                 }
-                let index = remap_atom(&mut body.atoms, atom_index, rename)?;
+                let index = remap_atom(body.atoms_mut(), atom_index, rename)?;
                 body.code[pc + 1] = (payload & 0xFFFF_0000) | u32::from(index);
             }
             Some(ExtOp::DeclareGlobalVar | ExtOp::DeclareGlobalLex) | Some(ExtOp::TypeOfGlobal) => {
-                let index = remap_atom(&mut body.atoms, (payload & 0xFFFF) as u16, rename)?;
+                let index = remap_atom(body.atoms_mut(), (payload & 0xFFFF) as u16, rename)?;
                 body.code[pc + 1] = (payload & 0xFFFF_0000) | u32::from(index);
             }
             Some(ExtOp::GetImportMeta) => {
                 let dst = decode_bx(header) as u8;
-                let index = push_atom(&mut body.atoms, meta)?;
+                let index = push_atom(body.atoms_mut(), meta)?;
                 body.code[pc] = encode_abx(Opcode::GetGlobalIc, dst, index);
                 body.code[pc + 1] = encode_abx(Opcode::Mov, 0, 0);
             }
@@ -243,7 +243,7 @@ pub(crate) fn rewrite_chunks(
             .get_mut(chunk)
             .and_then(|entry| entry.as_resident_mut())
             .ok_or_else(|| internal("module chunk not resident"))?;
-        stack.extend(body.child_chunks.iter().copied());
+        stack.extend(body.child_chunks().iter().copied());
         rewrite_body(body, rename, meta, immutable, throw_helper)?;
     }
     Ok(())
@@ -293,8 +293,8 @@ mod tests {
         let name = vm.intern("binding");
         let alias = vm.intern("alias");
         let mut body = ChunkBody {
-            atoms: vec![name],
             consts: vec![Value::TRUE; Opcode::Ext as usize + 1],
+            cold: ChunkBody::pack_cold(vec![name], Box::default(), Vec::new(), Box::default(), 0),
             ..ChunkBody::default()
         };
         let add = encode_abc(Opcode::BinaryConst, 0, 0, BinaryConstOp::Add as u8);
@@ -309,7 +309,7 @@ mod tests {
         let mut rename = FxHashMap::default();
         rename.insert(name, alias);
         rewrite_body(&mut body, &rename, alias, &[], alias).expect("rewrite");
-        assert_eq!(body.atoms[body.code[3] as usize], alias);
-        assert_eq!(body.atoms[decode_bx(body.code[6]) as usize], alias);
+        assert_eq!(body.atoms()[body.code[3] as usize], alias);
+        assert_eq!(body.atoms()[decode_bx(body.code[6]) as usize], alias);
     }
 }
