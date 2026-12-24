@@ -24,3 +24,6 @@ Measured with workerd 1.20261217.1 (V8 16.0.141.12):
   A warm run needs a throwaway pass in a second instance of the same `WebAssembly.Module`.
 - Every process spends about one second on calibration cases of the command.
 - The release has no disassembler: `--print-wasm-code` prints sizes only.
+- `handlers.mjs` runs in Node only: it samples the interpreter loop with `--prof`, reads V8's machine
+  code of that function with its jump table, and prints time and instructions per opcode. It needs
+  a build with names, `OPCODES` set to the opcode names in order, and a runner next to it.
