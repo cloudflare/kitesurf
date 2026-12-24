@@ -10,19 +10,27 @@ use core::ops::{
     Add, AddAssign, BitAnd, BitOr, BitXor, Div, Mul, MulAssign, Neg, Not, Rem, Shl, Shr, Sub,
     SubAssign,
 };
+mod arith;
 mod radix;
+pub(crate) use arith::mul_wide;
+pub use arith::U32Digits;
+use arith::{
+    add_limbs, any_low_bits, mul_by_u64, mul_limbs, shl_limbs, shr_limbs, sqr_limbs, sub_limbs,
+};
+#[cfg(test)]
+use arith::mul_schoolbook;
 pub const MAX_BIGINT_BITS: u64 = (1u64 << 30) - 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BigIntOverflow;
 
-pub(crate) fn try_vec_with_capacity(cap: usize) -> Result<Vec<u32>, BigIntOverflow> {
+pub(crate) fn try_vec_with_capacity(cap: usize) -> Result<Vec<u64>, BigIntOverflow> {
     let mut vec = Vec::new();
     vec.try_reserve_exact(cap).map_err(|_| BigIntOverflow)?;
     Ok(vec)
 }
 
-pub(crate) fn try_vec_zeroed(len: usize) -> Result<Vec<u32>, BigIntOverflow> {
+pub(crate) fn try_vec_zeroed(len: usize) -> Result<Vec<u64>, BigIntOverflow> {
     let mut vec = try_vec_with_capacity(len)?;
     vec.resize(len, 0);
     Ok(vec)
@@ -41,32 +49,25 @@ pub enum Sign {
     Zero,
     Plus,
 }
+#[inline(always)]
+const fn inline_u64(lo: u32, hi: u32) -> u64 {
+    (lo as u64) | ((hi as u64) << 32)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Limbs {
-    Inline([u32; 2], u8),
-    Heap(Box<[u32]>),
+    Inline(u32, u32),
+    Heap(Box<[u64]>),
 }
 impl Limbs {
-    fn as_slice(&self) -> &[u32] {
-        match self {
-            Limbs::Inline(data, len) => &data[..usize::from(*len)],
-            Limbs::Heap(data) => data,
-        }
-    }
-    fn inline(lo: u32, hi: u32) -> Limbs {
-        let len = if hi != 0 { 2 } else { u8::from(lo != 0) };
-        Limbs::Inline([lo, hi], len)
-    }
-    fn from_vec(mut digits: Vec<u32>) -> Self {
+    fn from_vec(mut digits: Vec<u64>) -> Self {
         while digits.last() == Some(&0) {
             digits.pop();
         }
-        if digits.len() <= 2 {
-            let mut data = [0u32; 2];
-            data[..digits.len()].copy_from_slice(&digits);
-            Limbs::Inline(data, digits.len() as u8)
-        } else {
-            Limbs::Heap(digits.into_boxed_slice())
+        match digits.as_slice() {
+            [] => Limbs::Inline(0, 0),
+            &[v] => Limbs::Inline(v as u32, (v >> 32) as u32),
+            _ => Limbs::Heap(digits.into_boxed_slice()),
         }
     }
 }
@@ -79,59 +80,111 @@ pub struct BigUint {
 
 impl BigUint {
     pub const ZERO: BigUint = BigUint {
-        limbs: Limbs::Inline([0, 0], 0),
+        limbs: Limbs::Inline(0, 0),
     };
     pub const ONE: BigUint = BigUint {
-        limbs: Limbs::Inline([1, 0], 1),
+        limbs: Limbs::Inline(1, 0),
     };
     pub fn new(digits: Vec<u32>) -> BigUint {
+        let mut limbs = Vec::with_capacity(digits.len().div_ceil(2));
+        for pair in digits.chunks(2) {
+            let hi = u64::from(pair.get(1).copied().unwrap_or(0));
+            limbs.push(u64::from(pair[0]) | (hi << 32));
+        }
+        BigUint::from_u64_vec(limbs)
+    }
+    pub(crate) fn from_u64_vec(digits: Vec<u64>) -> BigUint {
         BigUint {
             limbs: Limbs::from_vec(digits),
         }
     }
-    fn digits(&self) -> &[u32] {
-        self.limbs.as_slice()
+    fn from_u64_pair(lo: u64, hi: u64) -> BigUint {
+        if hi == 0 {
+            BigUint::from(lo)
+        } else {
+            BigUint {
+                limbs: Limbs::Heap(Box::new([lo, hi])),
+            }
+        }
+    }
+    pub(crate) fn from_u64_slice(limbs: &[u64]) -> BigUint {
+        match arith::trim_slice(limbs) {
+            [] => BigUint::ZERO,
+            &[v] => BigUint::from(v),
+            trimmed => BigUint {
+                limbs: Limbs::Heap(Box::from(trimmed)),
+            },
+        }
+    }
+    pub(crate) fn heap_limbs(&self) -> Option<&[u64]> {
+        match &self.limbs {
+            Limbs::Inline(..) => None,
+            Limbs::Heap(data) => Some(data),
+        }
+    }
+    pub(crate) fn low_u64(&self) -> u64 {
+        match &self.limbs {
+            Limbs::Inline(lo, hi) => inline_u64(*lo, *hi),
+            Limbs::Heap(data) => data[0],
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn with_u64_limbs<R>(&self, f: impl FnOnce(&[u64]) -> R) -> R {
+        match &self.limbs {
+            Limbs::Inline(0, 0) => f(&[]),
+            Limbs::Inline(lo, hi) => {
+                let word = inline_u64(*lo, *hi);
+                f(core::slice::from_ref(&word))
+            }
+            Limbs::Heap(data) => f(data),
+        }
+    }
+    fn limb_len(&self) -> usize {
+        match &self.limbs {
+            Limbs::Inline(0, 0) => 0,
+            Limbs::Inline(..) => 1,
+            Limbs::Heap(data) => data.len(),
+        }
     }
     pub fn is_zero(&self) -> bool {
-        self.digits().is_empty()
+        matches!(self.limbs, Limbs::Inline(0, 0))
     }
     pub fn bits(&self) -> u64 {
-        let digits = self.digits();
-        match digits.last() {
+        self.with_u64_limbs(|digits| match digits.last() {
             None => 0,
-            Some(&top) => (digits.len() as u64 - 1) * 32 + u64::from(32 - top.leading_zeros()),
-        }
+            Some(&top) => (digits.len() as u64 - 1) * 64 + u64::from(64 - top.leading_zeros()),
+        })
     }
     pub fn limb_bytes(&self) -> usize {
         match &self.limbs {
             Limbs::Inline(..) => 0,
-            Limbs::Heap(data) => data.len() * core::mem::size_of::<u32>(),
+            Limbs::Heap(data) => data.len() * core::mem::size_of::<u64>(),
         }
     }
     pub fn bit(&self, bit: u64) -> bool {
-        let Ok(index) = usize::try_from(bit / 32) else {
+        let Ok(index) = usize::try_from(bit / 64) else {
             return false;
         };
-        self.digits()
-            .get(index)
-            .is_some_and(|&limb| (limb >> (bit % 32)) & 1 != 0)
+        self.with_u64_limbs(|digits| {
+            digits
+                .get(index)
+                .is_some_and(|&limb| (limb >> (bit % 64)) & 1 != 0)
+        })
     }
-    pub fn iter_u32_digits(&self) -> core::iter::Copied<core::slice::Iter<'_, u32>> {
-        self.digits().iter().copied()
+    pub fn iter_u32_digits(&self) -> U32Digits<'_> {
+        match &self.limbs {
+            Limbs::Inline(lo, hi) => U32Digits::from_inline(*lo, *hi),
+            Limbs::Heap(data) => U32Digits::from_heap(data),
+        }
     }
     pub fn to_u64_digits(&self) -> Vec<u64> {
-        self.digits()
-            .chunks(2)
-            .map(|pair| u64::from(pair[0]) | (u64::from(pair.get(1).copied().unwrap_or(0)) << 32))
-            .collect()
+        self.with_u64_limbs(<[u64]>::to_vec)
     }
     pub fn to_u64(&self) -> Option<u64> {
-        let digits = self.digits();
-        if digits.len() > 2 {
-            return None;
+        match &self.limbs {
+            Limbs::Inline(lo, hi) => Some(inline_u64(*lo, *hi)),
+            Limbs::Heap(_) => None,
         }
-        let low = u64::from(digits.first().copied().unwrap_or(0));
-        Some(low | (u64::from(digits.get(1).copied().unwrap_or(0)) << 32))
     }
     fn as_u64(&self) -> Option<u64> {
         self.to_u64()
@@ -140,64 +193,130 @@ impl BigUint {
         if let Ok(small) = u64::try_from(value) {
             return BigUint::from(small);
         }
-        let limbs = [
-            value as u32,
-            (value >> 32) as u32,
-            (value >> 64) as u32,
-            (value >> 96) as u32,
-        ];
-        BigUint::new(limbs.to_vec())
+        BigUint::from_u64_pair(value as u64, (value >> 64) as u64)
     }
     pub fn pow(&self, exponent: u32) -> BigUint {
         self.checked_pow(exponent).expect("BigInt overflow")
     }
+    pub fn checked_sqr(&self) -> Result<BigUint, BigIntOverflow> {
+        match &self.limbs {
+            Limbs::Inline(lo, hi) => {
+                let a = inline_u64(*lo, *hi);
+                let (hi, lo) = mul_wide(a, a);
+                Ok(BigUint::from_u64_pair(lo, hi))
+            }
+            Limbs::Heap(a) => {
+                let fits_by_limbs = (a.len() as u64).saturating_mul(128) <= MAX_BIGINT_BITS;
+                if !fits_by_limbs {
+                    check_bits(self.bits().saturating_mul(2).saturating_sub(1))?;
+                }
+                let out = BigUint::from_u64_vec(sqr_limbs(a)?);
+                if !fits_by_limbs {
+                    check_bits(out.bits())?;
+                }
+                Ok(out)
+            }
+        }
+    }
     pub fn checked_pow(&self, mut exponent: u32) -> Result<BigUint, BigIntOverflow> {
+        if exponent == 0 {
+            return Ok(BigUint::ONE);
+        }
+        if exponent == 1 {
+            return Ok(self.clone());
+        }
+        if exponent == 2 {
+            return self.checked_sqr();
+        }
         let mut base = self.clone();
         let mut result = BigUint::ONE;
         while exponent > 0 {
             if exponent & 1 == 1 {
-                result = result.checked_mul(&base)?;
+                result = if result == BigUint::ONE {
+                    base.clone()
+                } else {
+                    result.checked_mul(&base)?
+                };
             }
             exponent >>= 1;
             if exponent > 0 {
-                base = base.checked_mul(&base)?;
+                base = base.checked_sqr()?;
             }
         }
         Ok(result)
     }
     pub fn checked_add(&self, rhs: &BigUint) -> Result<BigUint, BigIntOverflow> {
-        if let (Some(a), Some(b)) = (self.as_u64(), rhs.as_u64()) {
-            return Ok(BigUint::from_u128(u128::from(a) + u128::from(b)));
-        }
-        let out = BigUint::new(add_limbs(self.digits(), rhs.digits())?);
+        let limbs = match (&self.limbs, &rhs.limbs) {
+            (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => {
+                let a = inline_u64(*alo, *ahi);
+                let b = inline_u64(*blo, *bhi);
+                return Ok(BigUint::from_u128(u128::from(a) + u128::from(b)));
+            }
+            (Limbs::Heap(a), Limbs::Heap(b)) => add_limbs(a, b)?,
+            (Limbs::Heap(a), _) => rhs.with_u64_limbs(|b| add_limbs(a, b))?,
+            (_, Limbs::Heap(b)) => self.with_u64_limbs(|a| add_limbs(a, b))?,
+        };
+        let out = BigUint::from_u64_vec(limbs);
         check_bits(out.bits())?;
         Ok(out)
     }
     pub fn checked_sub(&self, rhs: &BigUint) -> Result<BigUint, BigIntOverflow> {
-        if let (Some(a), Some(b)) = (self.as_u64(), rhs.as_u64()) {
-            return Ok(BigUint::from(a - b));
-        }
-        Ok(BigUint::new(sub_limbs(self.digits(), rhs.digits())?))
-    }
-    pub fn checked_mul(&self, rhs: &BigUint) -> Result<BigUint, BigIntOverflow> {
-        if let (Some(a), Some(b)) = (self.as_u64(), rhs.as_u64()) {
-            return Ok(BigUint::from_u128(u128::from(a) * u128::from(b)));
-        }
-        let (a, b) = (self.digits(), rhs.digits());
-        let fits_by_limbs = (a.len() as u64 + b.len() as u64).saturating_mul(32) <= MAX_BIGINT_BITS;
-        if !fits_by_limbs {
-            check_bits((self.bits() + rhs.bits()).saturating_sub(1))?;
-        }
-        let limbs = match (a.len(), b.len()) {
-            (1, _) => mul_by_u32(b, a[0])?,
-            (_, 1) => mul_by_u32(a, b[0])?,
-            _ => mul_limbs(a, b)?,
+        let limbs = match (&self.limbs, &rhs.limbs) {
+            (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => {
+                let a = inline_u64(*alo, *ahi);
+                let b = inline_u64(*blo, *bhi);
+                return Ok(BigUint::from(a - b));
+            }
+            (Limbs::Heap(a), Limbs::Heap(b)) => sub_limbs(a, b)?,
+            (Limbs::Heap(a), _) => rhs.with_u64_limbs(|b| sub_limbs(a, b))?,
+            (_, Limbs::Heap(b)) => self.with_u64_limbs(|a| sub_limbs(a, b))?,
         };
-        let out = BigUint::new(limbs);
+        Ok(BigUint::from_u64_vec(limbs))
+    }
+    fn checked_mul_scalar(limbs: &[u64], scalar: u64) -> Result<BigUint, BigIntOverflow> {
+        let fits_by_limbs = (limbs.len() as u64 + 1).saturating_mul(64) <= MAX_BIGINT_BITS;
+        if !fits_by_limbs {
+            let top = limbs[limbs.len() - 1];
+            let bits = (limbs.len() as u64 - 1) * 64 + u64::from(64 - top.leading_zeros());
+            let scalar_bits = u64::from(64 - scalar.leading_zeros());
+            check_bits((bits + scalar_bits).saturating_sub(1))?;
+        }
+        let out = BigUint::from_u64_vec(mul_by_u64(limbs, scalar)?);
         if !fits_by_limbs {
             check_bits(out.bits())?;
         }
         Ok(out)
+    }
+    pub fn checked_mul(&self, rhs: &BigUint) -> Result<BigUint, BigIntOverflow> {
+        match (&self.limbs, &rhs.limbs) {
+            (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => {
+                let a = inline_u64(*alo, *ahi);
+                let b = inline_u64(*blo, *bhi);
+                let (hi, lo) = mul_wide(a, b);
+                Ok(BigUint::from_u64_pair(lo, hi))
+            }
+            (Limbs::Inline(lo, hi), Limbs::Heap(data)) => {
+                Self::checked_mul_scalar(data, inline_u64(*lo, *hi))
+            }
+            (Limbs::Heap(data), Limbs::Inline(lo, hi)) => {
+                Self::checked_mul_scalar(data, inline_u64(*lo, *hi))
+            }
+            (Limbs::Heap(a), Limbs::Heap(b)) => {
+                if core::ptr::eq(self, rhs) {
+                    return self.checked_sqr();
+                }
+                let fits_by_limbs =
+                    (a.len() as u64 + b.len() as u64).saturating_mul(64) <= MAX_BIGINT_BITS;
+                if !fits_by_limbs {
+                    check_bits((self.bits() + rhs.bits()).saturating_sub(1))?;
+                }
+                let out = BigUint::from_u64_vec(mul_limbs(a, b)?);
+                if !fits_by_limbs {
+                    check_bits(out.bits())?;
+                }
+                Ok(out)
+            }
+        }
     }
     fn shift_left(&self, shift: u64) -> BigUint {
         if shift == 0 {
@@ -206,9 +325,12 @@ impl BigUint {
         if let Some(a) = self.as_u64()
             && shift < 64
         {
-            return BigUint::from_u128(u128::from(a) << shift);
+            let lo = a << shift;
+            let hi = a >> (64 - shift);
+            return BigUint::from_u64_pair(lo, hi);
         }
-        BigUint::new(shl_limbs(self.digits(), shift).expect("BigInt overflow"))
+        let limbs = self.with_u64_limbs(|limbs| shl_limbs(limbs, shift).expect("BigInt overflow"));
+        BigUint::from_u64_vec(limbs)
     }
     fn shift_right(&self, shift: u64) -> BigUint {
         if shift == 0 {
@@ -219,7 +341,7 @@ impl BigUint {
         {
             return BigUint::from(a >> shift);
         }
-        BigUint::new(shr_limbs(self.digits(), shift))
+        BigUint::from_u64_vec(self.with_u64_limbs(|limbs| shr_limbs(limbs, shift)))
     }
 }
 
@@ -230,10 +352,17 @@ impl Default for BigUint {
 }
 impl Ord for BigUint {
     fn cmp(&self, other: &Self) -> Ordering {
-        let (a, b) = (self.digits(), other.digits());
-        a.len()
-            .cmp(&b.len())
-            .then_with(|| a.iter().rev().cmp(b.iter().rev()))
+        match (&self.limbs, &other.limbs) {
+            (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => {
+                inline_u64(*alo, *ahi).cmp(&inline_u64(*blo, *bhi))
+            }
+            (Limbs::Inline(..), Limbs::Heap(_)) => Ordering::Less,
+            (Limbs::Heap(_), Limbs::Inline(..)) => Ordering::Greater,
+            (Limbs::Heap(a), Limbs::Heap(b)) => a
+                .len()
+                .cmp(&b.len())
+                .then_with(|| a.iter().rev().cmp(b.iter().rev())),
+        }
     }
 }
 impl PartialOrd for BigUint {
@@ -249,7 +378,7 @@ impl fmt::Display for BigUint {
 impl From<u64> for BigUint {
     fn from(value: u64) -> BigUint {
         BigUint {
-            limbs: Limbs::inline(value as u32, (value >> 32) as u32),
+            limbs: Limbs::Inline(value as u32, (value >> 32) as u32),
         }
     }
 }
@@ -290,6 +419,8 @@ pub struct BigInt {
     sign: Sign,
     mag: BigUint,
 }
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<Option<BigInt>>() == 16);
 
 impl BigInt {
     pub const ZERO: BigInt = BigInt {
@@ -306,6 +437,9 @@ impl BigInt {
     };
     pub fn new(sign: Sign, digits: Vec<u32>) -> BigInt {
         BigInt::from_biguint(sign, BigUint::new(digits))
+    }
+    pub(crate) fn from_u64_slice(sign: Sign, limbs: &[u64]) -> BigInt {
+        BigInt::from_biguint(sign, BigUint::from_u64_slice(limbs))
     }
     pub fn from_biguint(sign: Sign, mag: BigUint) -> BigInt {
         if sign == Sign::Zero || mag.is_zero() {
@@ -333,7 +467,7 @@ impl BigInt {
             Sign::Minus => !(&self.mag - &BigUint::ONE).bit(bit),
         }
     }
-    pub fn iter_u32_digits(&self) -> core::iter::Copied<core::slice::Iter<'_, u32>> {
+    pub fn iter_u32_digits(&self) -> U32Digits<'_> {
         self.mag.iter_u32_digits()
     }
     pub fn to_u64_digits(&self) -> (Sign, Vec<u64>) {
@@ -419,13 +553,16 @@ impl BigInt {
         }
         check_bits(self.bits().checked_add(shift).ok_or(BigIntOverflow)?)?;
         if let (Some(a), true) = (self.mag.as_u64(), shift < 64) {
-            return Ok(BigInt::from_biguint(
-                self.sign,
-                BigUint::from_u128(u128::from(a) << shift),
-            ));
+            let lo = a << shift;
+            let hi = a >> (64 - shift);
+            let mag = BigUint::from_u64_pair(lo, hi);
+            return Ok(BigInt::from_biguint(self.sign, mag));
         }
-        let limbs = shl_limbs(self.mag.digits(), shift)?;
-        Ok(BigInt::from_biguint(self.sign, BigUint::new(limbs)))
+        let limbs = self.mag.with_u64_limbs(|limbs| shl_limbs(limbs, shift))?;
+        Ok(BigInt::from_biguint(
+            self.sign,
+            BigUint::from_u64_vec(limbs),
+        ))
     }
     fn shift_left(&self, shift: u64) -> BigInt {
         if self.sign == Sign::Zero {
@@ -440,7 +577,8 @@ impl BigInt {
             Sign::Plus => BigInt::from_biguint(Sign::Plus, quotient),
             Sign::Minus => {
                 let mut quotient = quotient;
-                if any_low_bits(self.mag.digits(), shift) {
+                let low = self.mag.with_u64_limbs(|limbs| any_low_bits(limbs, shift));
+                if low {
                     quotient += 1u8;
                 }
                 BigInt::from_biguint(Sign::Minus, quotient)
@@ -501,207 +639,71 @@ macro_rules! bigint_from_unsigned {
 bigint_from_signed!(i8, i16, i32, i64, isize, i128);
 bigint_from_unsigned!(u8, u16, u32, u64, usize, u128);
 
-fn add_limbs(a: &[u32], b: &[u32]) -> Result<Vec<u32>, BigIntOverflow> {
-    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-    let (head, tail) = long.split_at(short.len());
-    let mut out = try_vec_with_capacity(long.len() + 1)?;
-    let mut carry = 0u64;
-    for (&x, &y) in head.iter().zip(short) {
-        let sum = u64::from(x) + u64::from(y) + carry;
-        out.push(sum as u32);
-        carry = sum >> 32;
-    }
-    for &x in tail {
-        let sum = u64::from(x) + carry;
-        out.push(sum as u32);
-        carry = sum >> 32;
-    }
-    if carry != 0 {
-        out.push(carry as u32);
-    }
-    Ok(out)
-}
-fn sub_limbs(a: &[u32], b: &[u32]) -> Result<Vec<u32>, BigIntOverflow> {
-    let (head, tail) = a.split_at(a.len().min(b.len()));
-    let mut out = try_vec_with_capacity(a.len())?;
-    let mut borrow = 0i64;
-    for (&x, &y) in head.iter().zip(b) {
-        let diff = i64::from(x) - i64::from(y) - borrow;
-        borrow = i64::from(diff < 0);
-        out.push((diff + (borrow << 32)) as u32);
-    }
-    for &x in tail {
-        let diff = i64::from(x) - borrow;
-        borrow = i64::from(diff < 0);
-        out.push((diff + (borrow << 32)) as u32);
-    }
-    assert!(borrow == 0, "attempt to subtract with overflow");
-    Ok(out)
-}
-fn mul_by_u32(limbs: &[u32], scalar: u32) -> Result<Vec<u32>, BigIntOverflow> {
-    let mut out = try_vec_with_capacity(limbs.len() + 1)?;
-    let mut carry = 0u64;
-    for &limb in limbs {
-        let product = u64::from(limb) * u64::from(scalar) + carry;
-        out.push(product as u32);
-        carry = product >> 32;
-    }
-    if carry != 0 {
-        out.push(carry as u32);
-    }
-    Ok(out)
-}
-fn mul_schoolbook(outer: &[u32], inner: &[u32]) -> Result<Vec<u32>, BigIntOverflow> {
-    let mut out = try_vec_zeroed(outer.len() + inner.len())?;
-    for (i, &x) in outer.iter().enumerate() {
-        if x == 0 {
-            continue;
-        }
-        let k = u64::from(x);
-        let (head, rest) = out.split_at_mut(i + inner.len());
-        let dst = &mut head[i..];
-        let mut carry = 0u64;
-        for (slot, &y) in dst.iter_mut().zip(inner) {
-            let product = k * u64::from(y) + u64::from(*slot) + carry;
-            *slot = product as u32;
-            carry = product >> 32;
-        }
-        if let Some(slot) = rest.first_mut() {
-            *slot = carry as u32;
-        }
-    }
-    Ok(out)
-}
-fn add_into(out: &mut [u32], src: &[u32], offset: usize) {
-    let mut carry = 0u64;
-    for (i, &limb) in src.iter().enumerate() {
-        let Some(slot) = out.get_mut(offset + i) else {
-            return;
-        };
-        let sum = u64::from(*slot) + u64::from(limb) + carry;
-        *slot = sum as u32;
-        carry = sum >> 32;
-    }
-    let mut index = offset + src.len();
-    while carry != 0 {
-        let Some(slot) = out.get_mut(index) else {
-            return;
-        };
-        let sum = u64::from(*slot) + carry;
-        *slot = sum as u32;
-        carry = sum >> 32;
-        index += 1;
-    }
-}
-fn karatsuba(a: &[u32], b: &[u32]) -> Result<Vec<u32>, BigIntOverflow> {
-    let half = a.len().max(b.len()).div_ceil(2);
-    let (a0, a1) = a.split_at(half.min(a.len()));
-    let (b0, b1) = b.split_at(half.min(b.len()));
-    let z0 = mul_limbs(a0, b0)?;
-    let z2 = mul_limbs(a1, b1)?;
-    let z1 = mul_limbs(&add_limbs(a0, a1)?, &add_limbs(b0, b1)?)?;
-    let z1 = sub_limbs(&sub_limbs(&z1, &z0)?, &z2)?;
-    let mut out = try_vec_zeroed(a.len() + b.len())?;
-    add_into(&mut out, &z0, 0);
-    add_into(&mut out, &z1, half);
-    add_into(&mut out, &z2, 2 * half);
-    Ok(out)
-}
-fn mul_limbs(a: &[u32], b: &[u32]) -> Result<Vec<u32>, BigIntOverflow> {
-    if a.is_empty() || b.is_empty() {
-        return Ok(Vec::new());
-    }
-    if a.len() >= 32 && b.len() >= 32 {
-        return karatsuba(a, b);
-    }
-    let (outer, inner) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    mul_schoolbook(outer, inner)
-}
-fn shl_limbs(limbs: &[u32], shift: u64) -> Result<Vec<u32>, BigIntOverflow> {
-    if limbs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let word_shift = (shift / 32) as usize;
-    let bit_shift = (shift % 32) as u32;
-    let mut out = try_vec_zeroed(word_shift + limbs.len() + usize::from(bit_shift != 0))?;
-    if bit_shift == 0 {
-        out[word_shift..word_shift + limbs.len()].copy_from_slice(limbs);
-        return Ok(out);
-    }
-    let mut carry = 0u32;
-    for (i, &limb) in limbs.iter().enumerate() {
-        out[word_shift + i] = (limb << bit_shift) | carry;
-        carry = limb >> (32 - bit_shift);
-    }
-    out[word_shift + limbs.len()] = carry;
-    Ok(out)
-}
-fn shr_limbs(limbs: &[u32], shift: u64) -> Vec<u32> {
-    let word_shift = shift / 32;
-    if word_shift >= limbs.len() as u64 {
-        return Vec::new();
-    }
-    let word_shift = word_shift as usize;
-    let bit_shift = (shift % 32) as u32;
-    let src = &limbs[word_shift..];
-    if bit_shift == 0 {
-        return src.to_vec();
-    }
-    let mut out = Vec::with_capacity(src.len());
-    for (i, &limb) in src.iter().enumerate() {
-        let high = src.get(i + 1).map_or(0, |&next| next << (32 - bit_shift));
-        out.push((limb >> bit_shift) | high);
-    }
-    out
-}
-fn any_low_bits(limbs: &[u32], shift: u64) -> bool {
-    if shift == 0 {
-        return false;
-    }
-    let full_words = shift / 32;
-    if full_words >= limbs.len() as u64 {
-        return limbs.iter().any(|&limb| limb != 0);
-    }
-    let full_words = full_words as usize;
-    if limbs[..full_words].iter().any(|&limb| limb != 0) {
-        return true;
-    }
-    let bits = (shift % 32) as u32;
-    bits != 0 && (limbs[full_words] & ((1u32 << bits) - 1)) != 0
-}
-
 impl Add<&BigUint> for &BigUint {
     type Output = BigUint;
     fn add(self, rhs: &BigUint) -> BigUint {
-        if let (Some(a), Some(b)) = (self.as_u64(), rhs.as_u64()) {
-            return BigUint::from_u128(u128::from(a) + u128::from(b));
-        }
-        BigUint::new(add_limbs(self.digits(), rhs.digits()).expect("BigInt overflow"))
+        let limbs = match (&self.limbs, &rhs.limbs) {
+            (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => {
+                let a = inline_u64(*alo, *ahi);
+                let b = inline_u64(*blo, *bhi);
+                return BigUint::from_u128(u128::from(a) + u128::from(b));
+            }
+            (Limbs::Heap(a), Limbs::Heap(b)) => add_limbs(a, b).expect("BigInt overflow"),
+            (Limbs::Heap(a), _) => {
+                rhs.with_u64_limbs(|b| add_limbs(a, b).expect("BigInt overflow"))
+            }
+            (_, Limbs::Heap(b)) => {
+                self.with_u64_limbs(|a| add_limbs(a, b).expect("BigInt overflow"))
+            }
+        };
+        BigUint::from_u64_vec(limbs)
     }
 }
 impl Sub<&BigUint> for &BigUint {
     type Output = BigUint;
     fn sub(self, rhs: &BigUint) -> BigUint {
-        if let (Some(a), Some(b)) = (self.as_u64(), rhs.as_u64()) {
-            return BigUint::from(a - b);
-        }
-        BigUint::new(sub_limbs(self.digits(), rhs.digits()).expect("BigInt overflow"))
+        let limbs = match (&self.limbs, &rhs.limbs) {
+            (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => {
+                let a = inline_u64(*alo, *ahi);
+                let b = inline_u64(*blo, *bhi);
+                return BigUint::from(a - b);
+            }
+            (Limbs::Heap(a), Limbs::Heap(b)) => sub_limbs(a, b).expect("BigInt overflow"),
+            (Limbs::Heap(a), _) => {
+                rhs.with_u64_limbs(|b| sub_limbs(a, b).expect("BigInt overflow"))
+            }
+            (_, Limbs::Heap(b)) => {
+                self.with_u64_limbs(|a| sub_limbs(a, b).expect("BigInt overflow"))
+            }
+        };
+        BigUint::from_u64_vec(limbs)
     }
 }
 impl Mul<&BigUint> for &BigUint {
     type Output = BigUint;
     fn mul(self, rhs: &BigUint) -> BigUint {
-        if let (Some(a), Some(b)) = (self.as_u64(), rhs.as_u64()) {
-            return BigUint::from_u128(u128::from(a) * u128::from(b));
+        match (&self.limbs, &rhs.limbs) {
+            (Limbs::Inline(alo, ahi), Limbs::Inline(blo, bhi)) => {
+                let a = inline_u64(*alo, *ahi);
+                let b = inline_u64(*blo, *bhi);
+                let (hi, lo) = mul_wide(a, b);
+                BigUint::from_u64_pair(lo, hi)
+            }
+            (Limbs::Inline(lo, hi), Limbs::Heap(data)) => {
+                let scalar = inline_u64(*lo, *hi);
+                BigUint::from_u64_vec(mul_by_u64(data, scalar).expect("BigInt overflow"))
+            }
+            (Limbs::Heap(data), Limbs::Inline(lo, hi)) => {
+                let scalar = inline_u64(*lo, *hi);
+                BigUint::from_u64_vec(mul_by_u64(data, scalar).expect("BigInt overflow"))
+            }
+            (Limbs::Heap(a), Limbs::Heap(b)) => {
+                if core::ptr::eq(self, rhs) {
+                    return BigUint::from_u64_vec(sqr_limbs(a).expect("BigInt overflow"));
+                }
+                BigUint::from_u64_vec(mul_limbs(a, b).expect("BigInt overflow"))
+            }
         }
-        let (a, b) = (self.digits(), rhs.digits());
-        if a.len() == 1 {
-            return BigUint::new(mul_by_u32(b, a[0]).expect("BigInt overflow"));
-        }
-        if b.len() == 1 {
-            return BigUint::new(mul_by_u32(a, b[0]).expect("BigInt overflow"));
-        }
-        BigUint::new(mul_limbs(a, b).expect("BigInt overflow"))
     }
 }
 impl Div<&BigUint> for &BigUint {
@@ -864,52 +866,50 @@ impl Not for BigInt {
         !&self
     }
 }
-fn twos_limbs(value: &BigInt, len: usize) -> Vec<u32> {
-    let mut out = vec![0u32; len];
+fn twos_limbs(value: &BigInt, len: usize) -> Vec<u64> {
+    let mut out = vec![0u64; len];
     match value.sign {
         Sign::Minus => {
             let reduced = &value.mag - &BigUint::ONE;
-            let digits = reduced.digits();
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = !digits.get(i).copied().unwrap_or(0);
-            }
+            reduced.with_u64_limbs(|digits| {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = !digits.get(i).copied().unwrap_or(0);
+                }
+            });
         }
         _ => {
-            let digits = value.mag.digits();
-            out[..digits.len()].copy_from_slice(digits);
+            value.mag.with_u64_limbs(|digits| {
+                out[..digits.len()].copy_from_slice(digits);
+            });
         }
     }
     out
 }
-fn bitwise(x: &BigInt, y: &BigInt, op: impl Fn(u32, u32) -> u32) -> BigInt {
+fn bitwise(x: &BigInt, y: &BigInt, op: impl Fn(u64, u64) -> u64) -> BigInt {
     if x.sign != Sign::Minus
         && y.sign != Sign::Minus
         && let (Some(a), Some(b)) = (x.mag.as_u64(), y.mag.as_u64())
     {
-        let lo = op(a as u32, b as u32);
-        let hi = op((a >> 32) as u32, (b >> 32) as u32);
-        let mag = BigUint {
-            limbs: Limbs::inline(lo, hi),
-        };
+        let mag = BigUint::from(op(a, b));
         return BigInt::from_biguint(Sign::Plus, mag);
     }
-    let len = x.mag.digits().len().max(y.mag.digits().len()) + 1;
+    let len = x.mag.limb_len().max(y.mag.limb_len()) + 1;
     let a = twos_limbs(x, len);
     let b = twos_limbs(y, len);
-    let mut result: Vec<u32> = a.iter().zip(b.iter()).map(|(&l, &r)| op(l, r)).collect();
+    let mut result: Vec<u64> = a.iter().zip(b.iter()).map(|(&l, &r)| op(l, r)).collect();
     if result[len - 1] == 0 {
-        return BigInt::from_biguint(Sign::Plus, BigUint::new(result));
+        return BigInt::from_biguint(Sign::Plus, BigUint::from_u64_vec(result));
     }
     for limb in result.iter_mut() {
         *limb = !*limb;
     }
-    let mut carry = 1u64;
+    let mut carry = true;
     for limb in result.iter_mut() {
-        let sum = u64::from(*limb) + carry;
-        *limb = sum as u32;
-        carry = sum >> 32;
+        let (sum, wrapped) = limb.overflowing_add(u64::from(carry));
+        *limb = sum;
+        carry = wrapped;
     }
-    BigInt::from_biguint(Sign::Minus, BigUint::new(result))
+    BigInt::from_biguint(Sign::Minus, BigUint::from_u64_vec(result))
 }
 impl BitAnd<&BigInt> for &BigInt {
     type Output = BigInt;

@@ -184,7 +184,10 @@ fn wrap_bits(bits: u32, value: &BigInt, signed: bool) -> Result<BigInt, JsError>
     if signed && low.bit(u64::from(bits - 1)) {
         let mut digits = low_digits(low.magnitude(), bits).map_err(|_| overflow_error())?;
         twos_complement(&mut digits, bits);
-        return Ok(BigInt::from_biguint(Sign::Minus, BigUint::new(digits)));
+        return Ok(BigInt::from_biguint(
+            Sign::Minus,
+            BigUint::from_u64_vec(digits),
+        ));
     }
     Ok(low)
 }
@@ -195,36 +198,36 @@ fn low_bits(value: &BigInt, bits: u32) -> Result<BigUint, BigIntOverflow> {
     if value.sign() == Sign::Minus && digits.iter().any(|&limb| limb != 0) {
         twos_complement(&mut digits, bits);
     }
-    Ok(BigUint::new(digits))
+    Ok(BigUint::from_u64_vec(digits))
 }
 
-fn low_digits(magnitude: &BigUint, bits: u32) -> Result<Vec<u32>, BigIntOverflow> {
-    let words = bits.div_ceil(32) as usize;
+fn low_digits(magnitude: &BigUint, bits: u32) -> Result<Vec<u64>, BigIntOverflow> {
+    let words = bits.div_ceil(64) as usize;
     let mut digits = try_vec_with_capacity(words)?;
-    digits.extend(magnitude.iter_u32_digits().take(words));
+    magnitude.with_u64_limbs(|src| digits.extend(src.iter().take(words).copied()));
     digits.resize(words, 0);
     mask_top(&mut digits, bits);
     Ok(digits)
 }
 
-fn mask_top(digits: &mut [u32], bits: u32) {
-    if !bits.is_multiple_of(32) {
+fn mask_top(digits: &mut [u64], bits: u32) {
+    if !bits.is_multiple_of(64) {
         let last = digits.len() - 1;
-        digits[last] &= (1 << (bits % 32)) - 1;
+        digits[last] &= (1u64 << (bits % 64)) - 1;
     }
 }
 
-fn twos_complement(digits: &mut [u32], bits: u32) {
+fn twos_complement(digits: &mut [u64], bits: u32) {
     for limb in digits.iter_mut() {
         *limb = !*limb;
     }
     mask_top(digits, bits);
-    let mut carry = 1u64;
+    let mut carry = true;
     for limb in digits.iter_mut() {
-        let sum = u64::from(*limb) + carry;
-        *limb = sum as u32;
-        carry = sum >> 32;
-        if carry == 0 {
+        let (sum, wrapped) = limb.overflowing_add(u64::from(carry));
+        *limb = sum;
+        carry = wrapped;
+        if !carry {
             break;
         }
     }
@@ -272,7 +275,7 @@ pub fn to_string_radix(value: &BigInt, radix: u8) -> Result<String, JsError> {
 #[inline]
 pub(crate) fn round_shifted(magnitude: &BigUint, shift: u64) -> u64 {
     let shifted = magnitude >> shift;
-    let mut quotient = shifted.to_u64_digits().first().copied().unwrap_or(0);
+    let mut quotient = shifted.low_u64();
     let remainder = magnitude - (&shifted << shift);
     let half = BigUint::from(1u8) << (shift - 1);
     if remainder > half || (remainder == half && (quotient & 1) == 1) {
@@ -298,7 +301,7 @@ pub fn to_f64(value: &BigInt) -> f64 {
         };
     }
     if bits <= 53 {
-        let small = magnitude.to_u64_digits().first().copied().unwrap_or(0);
+        let small = magnitude.low_u64();
         let value = small as f64;
         return if negative { -value } else { value };
     }

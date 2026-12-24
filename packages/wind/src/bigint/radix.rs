@@ -21,7 +21,7 @@ impl BigUint {
         let value = if radix == 10 {
             parse_decimal(bytes)?
         } else {
-            parse_radix_digits(bytes, radix)?.map(BigUint::new)
+            parse_radix_digits(bytes, radix)?.map(BigUint::from_u64_vec)
         };
         let Some(value) = value else {
             return Ok(None);
@@ -64,16 +64,17 @@ impl BigUint {
         out
     }
     fn bits_at(&self, start: u64, count: u32) -> u32 {
-        let index = (start / 32) as usize;
-        let offset = (start % 32) as u32;
-        let digits = self.digits();
-        let low = digits.get(index).copied().unwrap_or(0) >> offset;
-        let high = if offset + count > 32 {
-            u64::from(digits.get(index + 1).copied().unwrap_or(0)) << (32 - offset)
-        } else {
-            0
-        };
-        ((u64::from(low) | high) & ((1u64 << count) - 1)) as u32
+        let index = (start / 64) as usize;
+        let offset = (start % 64) as u32;
+        self.with_u64_limbs(|digits| {
+            let low = digits.get(index).copied().unwrap_or(0) >> offset;
+            let high = if offset + count > 64 {
+                digits.get(index + 1).copied().unwrap_or(0) << (64 - offset)
+            } else {
+                0
+            };
+            ((low | high) & ((1u64 << count) - 1)) as u32
+        })
     }
     fn to_str_general(&self, radix: u32) -> String {
         let mut chunk_base = 1u32;
@@ -92,15 +93,21 @@ impl BigUint {
     }
     #[inline(always)]
     fn to_str_chunks(&self, radix: u32, chunk_base: u32, chunk_digits: u32) -> String {
-        let mut digits = self.digits().to_vec();
+        let mut digits = self.to_u64_digits();
         let mut chunks = Vec::new();
         let divisor = u64::from(chunk_base);
         while !digits.is_empty() {
             let mut rem = 0u64;
             for limb in digits.iter_mut().rev() {
-                let cur = (rem << 32) | u64::from(*limb);
-                *limb = (cur / divisor) as u32;
-                rem = cur % divisor;
+                let hi_part = *limb >> 32;
+                let lo_part = *limb & 0xffff_ffff;
+                let cur_hi = (rem << 32) | hi_part;
+                let q_hi = cur_hi / divisor;
+                let rem_hi = cur_hi % divisor;
+                let cur_lo = (rem_hi << 32) | lo_part;
+                let q_lo = cur_lo / divisor;
+                rem = cur_lo % divisor;
+                *limb = (q_hi << 32) | q_lo;
             }
             while digits.last() == Some(&0) {
                 digits.pop();
@@ -129,20 +136,13 @@ impl BigUint {
         if self < other {
             return (BigUint::ZERO, self.clone());
         }
-        let (u, v) = (self.digits(), other.digits());
+        let u: Vec<u32> = self.iter_u32_digits().collect();
+        let v: Vec<u32> = other.iter_u32_digits().collect();
         if v.len() == 1 {
-            if u.len() <= 4 {
-                let d = u128::from(v[0]);
-                let mut hi = 0u128;
-                for &limb in u.iter().rev() {
-                    hi = (hi << 32) | u128::from(limb);
-                }
-                return (BigUint::from_u128(hi / d), BigUint::from((hi % d) as u32));
-            }
-            let (q, r) = div_rem_small(u, v[0]);
+            let (q, r) = div_rem_small(&u, v[0]);
             return (BigUint::new(q), BigUint::from(r));
         }
-        let (q, r) = knuth_div(u, v);
+        let (q, r) = knuth_div(&u, &v);
         (BigUint::new(q), BigUint::new(r))
     }
 }
@@ -196,9 +196,9 @@ fn parse_decimal(bytes: &[u8]) -> Result<Option<BigUint>, BigIntOverflow> {
     if count > 0 {
         mul_add_u32(&mut limbs, 10u32.pow(count), chunk)?;
     }
-    Ok(Some(BigUint::new(limbs)))
+    Ok(Some(BigUint::from_u64_vec(limbs)))
 }
-fn parse_radix_digits(bytes: &[u8], radix: u32) -> Result<Option<Vec<u32>>, BigIntOverflow> {
+fn parse_radix_digits(bytes: &[u8], radix: u32) -> Result<Option<Vec<u64>>, BigIntOverflow> {
     let mut values = Vec::new();
     let mut significant = 0u64;
     let mut any_digit = false;
@@ -244,41 +244,51 @@ fn digit_char(digit: u32) -> u8 {
         b'a' + (digit - 10) as u8
     }
 }
-fn parse_pow2(values: &[u8], radix: u32) -> Result<Vec<u32>, BigIntOverflow> {
+fn parse_pow2(values: &[u8], radix: u32) -> Result<Vec<u64>, BigIntOverflow> {
     let bits = radix.trailing_zeros();
     let mut limbs = Vec::new();
     let (mut acc, mut acc_bits) = (0u64, 0u32);
     for &digit in values.iter().rev() {
-        acc |= u64::from(digit) << acc_bits;
+        let d = u64::from(digit);
+        acc |= d << acc_bits;
         acc_bits += bits;
-        if acc_bits >= 32 {
-            acc_bits -= 32;
+        if acc_bits >= 64 {
+            acc_bits -= 64;
             limbs.try_reserve(1).map_err(|_| BigIntOverflow)?;
-            limbs.push(acc as u32);
-            acc >>= 32;
+            limbs.push(acc);
+            acc = if acc_bits > 0 {
+                d >> (bits - acc_bits)
+            } else {
+                0
+            };
         }
     }
     if acc_bits > 0 {
         limbs.try_reserve(1).map_err(|_| BigIntOverflow)?;
-        limbs.push(acc as u32);
+        limbs.push(acc);
     }
     Ok(limbs)
 }
-fn mul_add_u32(limbs: &mut Vec<u32>, multiplier: u32, addend: u32) -> Result<(), BigIntOverflow> {
+fn mul_add_u32(limbs: &mut Vec<u64>, multiplier: u32, addend: u32) -> Result<(), BigIntOverflow> {
+    let m = u64::from(multiplier);
     let mut carry = u64::from(addend);
     for limb in limbs.iter_mut() {
-        let product = u64::from(*limb) * u64::from(multiplier) + carry;
-        *limb = product as u32;
-        carry = product >> 32;
+        let p0 = (*limb & 0xffff_ffff) * m;
+        let p1 = (*limb >> 32) * m;
+        let mid = (p0 >> 32) + (p1 & 0xffff_ffff);
+        let prod_lo = (p0 & 0xffff_ffff) | (mid << 32);
+        let prod_hi = (p1 >> 32) + (mid >> 32);
+        let (lo, c) = prod_lo.overflowing_add(carry);
+        *limb = lo;
+        carry = prod_hi + u64::from(c);
     }
-    while carry != 0 {
+    if carry != 0 {
         limbs.try_reserve(1).map_err(|_| BigIntOverflow)?;
-        limbs.push(carry as u32);
-        carry >>= 32;
+        limbs.push(carry);
     }
     Ok(())
 }
-fn parse_general(values: &[u8], radix: u32) -> Result<Vec<u32>, BigIntOverflow> {
+fn parse_general(values: &[u8], radix: u32) -> Result<Vec<u64>, BigIntOverflow> {
     let mut chunk_base = 1u32;
     while let Some(next) = chunk_base.checked_mul(radix) {
         chunk_base = next;
