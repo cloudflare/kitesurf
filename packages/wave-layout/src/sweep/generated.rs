@@ -44,6 +44,8 @@ pub(crate) const HAS_NONE: u8 = 8;
 pub(crate) const HAS_MARKER_INSIDE: u8 = 16;
 /// In `Walker::primary_bits`: the style puts its list marker inside of the text.
 const MARKER_INSIDE_BIT: u8 = 16;
+/// In `Open::flags`: the open node is an element.
+const OPEN_ELEMENT: u8 = 32;
 
 /// Why the walker refused a generated item.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,29 +132,6 @@ impl PseudoOut {
     }
 }
 
-/// What a skipped subtree changes in the state after it. The first version gives counter and
-/// enclosing list deltas, quote depth and prescan budget; loose list items are not included.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Summary {
-    pub(crate) counters: Vec<(String, i32)>,
-    pub(crate) lists: Vec<(NodeId, i32)>,
-    pub(crate) quotes: i32,
-    pub(crate) budget: i32,
-}
-
-impl Summary {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.counters.is_empty() && self.lists.is_empty() && self.quotes == 0 && self.budget == 0
-    }
-}
-
-struct SummaryFrame {
-    counters: Vec<(String, i32)>,
-    lists: Vec<(NodeId, i32)>,
-    quotes: u32,
-    budget: usize,
-}
-
 /// The walker and the state that a stopped sweep needs to go on.
 pub(crate) struct Walker<'a> {
     doc: &'a Document,
@@ -169,10 +148,7 @@ pub(crate) struct Walker<'a> {
     text_style_ids: FxHashMap<(usize, bool), u32>,
     /// The last primary style bits seen by the walker, by computed style address.
     primary_bits: [(usize, u8); 64],
-    frames: Vec<SummaryFrame>,
     reads_counter: bool,
-    /// Whether `leave` builds the counter and quote summary of the subtree.
-    summaries: bool,
 }
 
 impl<'a> Walker<'a> {
@@ -189,9 +165,7 @@ impl<'a> Walker<'a> {
             pseudo_styles: FxHashMap::default(),
             text_style_ids: FxHashMap::default(),
             primary_bits: [(0, 0); 64],
-            frames: Vec::new(),
             reads_counter: false,
-            summaries: true,
         }
     }
 
@@ -218,16 +192,6 @@ impl<'a> Walker<'a> {
         let id = self.styles.len() as u32;
         self.styles.push(style);
         id
-    }
-
-    #[inline(never)]
-    fn push_summary(&mut self) {
-        self.frames.push(SummaryFrame {
-            counters: Vec::new(),
-            lists: Vec::new(),
-            quotes: self.quote_depth,
-            budget: self.budget,
-        });
     }
 
     /// What the primary style of an element can generate, kept in the address-keyed cache.
@@ -261,43 +225,9 @@ impl<'a> Walker<'a> {
         bits
     }
 
-    #[inline(never)]
-    fn touch_counter(&mut self, name: &str) {
-        let value = self.counters.value(name);
-        for frame in &mut self.frames {
-            if !frame.counters.iter().any(|(known, _)| known == name) {
-                frame.counters.push((name.to_owned(), value));
-            }
-        }
-    }
-
-    #[inline(never)]
-    fn touch_list(&mut self, owner: NodeId, value: i32) {
-        for frame in &mut self.frames {
-            if !frame.lists.iter().any(|(known, _)| *known == owner) {
-                frame.lists.push((owner, value));
-            }
-        }
-    }
-
-    #[inline(never)]
-    fn touch_ops(&mut self, ops: &[CounterOp]) {
-        for op in ops {
-            let name = op.name();
-            self.touch_counter(name);
-        }
-    }
-
     /// Enter an element in document order. The returned flags say what it can generate.
-    pub(crate) fn enter(&mut self, node: NodeId) -> u8 {
-        if self.summaries {
-            self.push_summary();
-        }
-        let doc = self.doc;
-        let Some(el) = doc.element(node) else {
-            self.counters.enter_element(node, &[], false, false);
-            return 0;
-        };
+    #[inline(never)]
+    pub(crate) fn enter(&mut self, node: NodeId, el: &ElementData) -> u8 {
         let (flags, bits) = {
             let data = el.stylo_data.borrow();
             let pseudos = &data.styles.pseudos;
@@ -348,11 +278,7 @@ impl<'a> Walker<'a> {
         let is_contents = bits & 8 != 0;
         let name: &str = &el.local_name;
         let ops = self.element_ops(node, name, has_ops);
-        self.touch_ops(&ops);
         let ordinal = if is_list_item {
-            if let Some((owner, value)) = self.ordinals.list() {
-                self.touch_list(owner, value);
-            }
             let step = list_item_step(&ops);
             let fixed = list_item_fixed(self.doc, node, &ops);
             Some(
@@ -440,47 +366,11 @@ impl<'a> Walker<'a> {
         ops
     }
 
-    /// Leave an element after all of its children and its `::after`, and return what its
-    /// subtree changed in the state after it.
+    /// Leave an element after all of its children and its `::after`.
     #[inline(never)]
-    pub(crate) fn leave(&mut self, node: NodeId) -> Summary {
+    pub(crate) fn leave(&mut self, node: NodeId) {
         self.counters.exit_element(node);
         self.ordinals.exit(node);
-        if !self.summaries {
-            return Summary::default();
-        }
-        self.leave_summary()
-    }
-
-    /// What the subtree that just closed changed in counters, quotes and prescan budget.
-    #[inline(never)]
-    fn leave_summary(&mut self) -> Summary {
-        let Some(frame) = self.frames.pop() else {
-            return Summary::default();
-        };
-        let mut summary = Summary {
-            quotes: self.quote_depth as i32 - frame.quotes as i32,
-            budget: frame.budget as i32 - self.budget as i32,
-            ..Summary::default()
-        };
-        for (name, before) in frame.counters {
-            let delta = self.counters.value(&name) - before;
-            if delta != 0 {
-                summary.counters.push((name, delta));
-            }
-        }
-        for (owner, before) in frame.lists {
-            let after = self
-                .ordinals
-                .list()
-                .filter(|(known, _)| *known == owner)
-                .map_or(before, |(_, value)| value);
-            let delta = after - before;
-            if delta != 0 {
-                summary.lists.push((owner, delta));
-            }
-        }
-        summary
     }
 
     /// The text and style of `::before` or `::after` of `node`.
@@ -508,11 +398,7 @@ impl<'a> Walker<'a> {
         }
         let is_list_item = style.display == DisplayMode::ListItem || style.is_inline_list_item();
         let ops = counter_ops_from_computed(&computed);
-        self.touch_ops(&ops);
         let ordinal = if is_list_item {
-            if let Some((owner, value)) = self.ordinals.list() {
-                self.touch_list(owner, value);
-            }
             self.ordinals
                 .next_item(Some(node), list_item_step(&ops), list_item_set(&ops))
         } else {
@@ -813,6 +699,7 @@ enum Step {
 struct Open {
     node: NodeId,
     next: Option<NodeId>,
+    flags: u8,
 }
 
 /// The generated text walker at its place in the document, with the texts it has made so far.
@@ -831,10 +718,8 @@ impl<'a> GeneratedText<'a> {
     pub(crate) fn new(doc: &'a Document) -> Self {
         let asks = |pseudo: PseudoElement| doc.may_have_pseudo_rules(&pseudo);
         let walks = asks(PseudoElement::Before) || asks(PseudoElement::After);
-        let mut walker = Walker::new(doc);
-        walker.summaries = false;
         Self {
-            walker,
+            walker: Walker::new(doc),
             buffer: String::new(),
             entries: FxHashMap::default(),
             open: Vec::new(),
@@ -976,6 +861,7 @@ impl<'a> GeneratedText<'a> {
             self.open.push(Open {
                 node: root,
                 next: first_flat_child(doc, root),
+                flags: 0,
             });
         }
         let mut is_open = self.open.iter().any(|frame| frame.node == node);
@@ -1000,12 +886,13 @@ impl<'a> GeneratedText<'a> {
     }
 
     /// Enter the next node or leave the finished one, saying whether it was `node`.
+    #[inline(never)]
     fn step(&mut self, node: NodeId) -> Step {
         let Some(top) = self.open.last() else {
             self.done = true;
             return Step::Other;
         };
-        let (parent, child) = (top.node, top.next);
+        let (parent, child, parent_flags) = (top.node, top.next, top.flags);
         if let Some(child) = child {
             let next = sibling_after(self.walker.doc, parent, child);
             if let Some(frame) = self.open.last_mut() {
@@ -1019,11 +906,12 @@ impl<'a> GeneratedText<'a> {
                 Step::Other
             };
         }
-        if self.walker.doc.element(parent).is_some() {
-            if !self
-                .entries
-                .get(&parent.raw())
-                .is_some_and(|entry| entry.after.is_some())
+        if parent_flags & OPEN_ELEMENT != 0 {
+            if parent_flags & HAS_AFTER != 0
+                && !self
+                    .entries
+                    .get(&parent.raw())
+                    .is_some_and(|entry| entry.after.is_some())
             {
                 self.take_pseudo(parent, PseudoElement::After);
             }
@@ -1041,45 +929,51 @@ impl<'a> GeneratedText<'a> {
     }
 
     /// Enter `node`: its `::before`, then its children unless it has none to visit.
+    #[inline(never)]
     fn enter(&mut self, node: NodeId) {
         let doc = self.walker.doc;
-        if doc.element(node).is_none() {
+        let Some(el) = doc.element(node) else {
             if let Some(next) = first_flat_child(doc, node) {
                 self.open.push(Open {
                     node,
                     next: Some(next),
+                    flags: 0,
                 });
             }
             return;
-        }
-        let flags = self.walker.enter(node);
-        // Only nodes that can have a piece need a place in the table.
-        if flags & (HAS_BEFORE | HAS_AFTER | HAS_MARKER_INSIDE) != 0 {
-            self.entries.entry(node.raw()).or_default();
-        }
+        };
+        let flags = self.walker.enter(node, el);
         if flags & HAS_NONE != 0 {
             return;
         }
-        if flags & HAS_BEFORE != 0
-            && !self
-                .entries
-                .get(&node.raw())
-                .is_some_and(|entry| entry.before.is_some())
-        {
+        if flags & (HAS_BEFORE | HAS_AFTER | HAS_MARKER_INSIDE) != 0 {
+            self.enter_generated(node, flags);
+        }
+        let next = if &*el.local_name == "textarea" {
+            None
+        } else {
+            first_flat_child(doc, node)
+        };
+        self.open.push(Open {
+            node,
+            next,
+            flags: flags | OPEN_ELEMENT,
+        });
+    }
+
+    /// Evaluate the generated content of an element that has some.
+    #[inline(never)]
+    fn enter_generated(&mut self, node: NodeId, flags: u8) {
+        let needs_before = {
+            let entry = self.entries.entry(node.raw()).or_default();
+            flags & HAS_BEFORE != 0 && entry.before.is_none()
+        };
+        if needs_before {
             self.take_pseudo(node, PseudoElement::Before);
         }
         if flags & HAS_MARKER_INSIDE != 0 {
             self.take_marker(node);
         }
-        let is_textarea = doc
-            .element(node)
-            .is_some_and(|el| &*el.local_name == "textarea");
-        let next = if is_textarea {
-            None
-        } else {
-            first_flat_child(doc, node)
-        };
-        self.open.push(Open { node, next });
     }
 
     fn take_pseudo(&mut self, node: NodeId, pseudo: PseudoElement) {
@@ -1123,34 +1017,34 @@ impl<'a> GeneratedText<'a> {
     }
 }
 
+/// The first flat child, or the flat sibling after `after` when one is given.
+#[inline(never)]
+fn shadow_child(doc: &Document, parent: NodeId, after: Option<NodeId>) -> Option<NodeId> {
+    let mut next = None;
+    let mut seen = after.is_none();
+    for_each_flat_child(doc, parent, |child| {
+        if seen && next.is_none() {
+            next = Some(child);
+        }
+        if Some(child) == after {
+            seen = true;
+        }
+    });
+    next
+}
+
 fn first_flat_child(doc: &Document, node: NodeId) -> Option<NodeId> {
     if !doc.has_shadow_roots() {
         return doc.links(node).and_then(|links| links.first_child());
     }
-    let mut first = None;
-    for_each_flat_child(doc, node, |child| {
-        if first.is_none() {
-            first = Some(child);
-        }
-    });
-    first
+    shadow_child(doc, node, None)
 }
 
 fn sibling_after(doc: &Document, parent: NodeId, node: NodeId) -> Option<NodeId> {
     if !doc.has_shadow_roots() {
         return doc.links(node).and_then(|links| links.next_sibling);
     }
-    let mut next = None;
-    let mut seen = false;
-    for_each_flat_child(doc, parent, |child| {
-        if seen && next.is_none() {
-            next = Some(child);
-        }
-        if child == node {
-            seen = true;
-        }
-    });
-    next
+    shadow_child(doc, parent, Some(node))
 }
 
 fn is_implicit_list(name: &str) -> bool {
