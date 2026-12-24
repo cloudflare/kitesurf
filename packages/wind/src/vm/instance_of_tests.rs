@@ -152,3 +152,34 @@ fn ordinary_right_sides_stay_in_the_loop() {
     assert_eq!(found, "0");
     assert!(misses <= 1, "{misses}");
 }
+
+#[test]
+fn constructor_prototype_cache_handles_many_shapes_and_non_objects() {
+    let actual = eval_fresh(
+        r#"(() => {
+             let ok = true;
+             const ctors = [];
+             for (let i = 0; i < 24; i++) {
+                 const f = function (x) { this.x = x; };
+                 for (let j = 0; j < i; j++) f["s" + j] = j;
+                 f.prototype.tag = i;
+                 ctors.push(f);
+             }
+             for (let r = 0; r < 4; r++) {
+                 for (let i = 0; i < 24; i++) {
+                     const o = new ctors[i](r);
+                     ok = ok && Object.getPrototypeOf(o) === ctors[i].prototype
+                         && o.tag === i && o.x === r;
+                 }
+             }
+             const Prim = function (x) { this.x = x; };
+             for (let j = 0; j < 10; j++) Prim["p" + j] = j;
+             Prim.prototype = 7;
+             const p = new Prim(9);
+             ok = ok && Object.getPrototypeOf(p) === Object.prototype && p.x === 9;
+             return ok;
+         })()"#,
+    )
+    .expect("constructor prototypes");
+    assert_eq!(actual, "true");
+}
