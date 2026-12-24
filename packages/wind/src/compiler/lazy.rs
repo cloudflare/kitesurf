@@ -10,7 +10,7 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::{ChunkArena, ChunkMark};
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as CError;
-use crate::parser::ast::{ExprKind, FnId, Program, StmtKind};
+use crate::parser::ast::{ExprKind, FnId, Program, PropAst, StmtKind};
 
 /// Parent compiler scope snapshot recorded when a function body was deferred.
 #[derive(Clone, Debug)]
@@ -74,6 +74,67 @@ pub(crate) fn skip_trivia(bytes: &[u8], mut pos: usize) -> usize {
     }
 }
 
+fn skip_quoted(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    let quote = *bytes.get(pos)?;
+    pos += 1;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' => pos += 2,
+            byte if byte == quote => return Some(pos + 1),
+            _ => pos += 1,
+        }
+    }
+    None
+}
+
+fn skip_computed_key(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    let mut depth = 0u32;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\'' | b'"' | b'`' => pos = skip_quoted(bytes, pos)?,
+            b'/' => {
+                let next = skip_trivia(bytes, pos);
+                pos = if next == pos { pos + 1 } else { next };
+            }
+            b'[' => {
+                depth += 1;
+                pos += 1;
+            }
+            b']' => {
+                depth = depth.checked_sub(1)?;
+                pos += 1;
+                if depth == 0 {
+                    return Some(pos);
+                }
+            }
+            _ => pos += 1,
+        }
+    }
+    None
+}
+
+/// Byte offset of the formal parameter list in a method source slice.
+pub(crate) fn method_params_offset(source: &str) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut pos = 0usize;
+    loop {
+        pos = skip_trivia(bytes, pos);
+        match *bytes.get(pos)? {
+            b'(' => return Some(pos),
+            b'[' => pos = skip_computed_key(bytes, pos)?,
+            b'\'' | b'"' | b'`' => pos = skip_quoted(bytes, pos)?,
+            byte if byte.is_ascii_alphanumeric()
+                || matches!(byte, b'_' | b'$' | b'#' | b'.' | b'\\' | b'*')
+                || byte >= 0x80 =>
+            {
+                pos += 1;
+            }
+            _ => return None,
+        }
+    }
+}
+
 pub(crate) fn wrapper_offset(source: &str, flags: u16) -> u32 {
     if flags & crate::compiler::lazy_store::FLAG_ARROW != 0 {
         return 0;
@@ -113,6 +174,14 @@ pub(crate) fn find_function_id(program: &Program) -> Option<FnId> {
                 }
                 if let ExprKind::Function(func) | ExprKind::Arrow(func) = kind {
                     return Some(*func);
+                }
+                if let ExprKind::Object { props } = kind {
+                    return arena.prop_items(*props).iter().find_map(|prop_id| {
+                        match &arena.props[prop_id.0 as usize] {
+                            PropAst::Method { func, .. } => Some(*func),
+                            _ => None,
+                        }
+                    });
                 }
             }
             _ => {}

@@ -1,0 +1,369 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Zero-AST preparser for deferred function bodies.
+
+use memchr::memchr;
+use smallvec::SmallVec;
+
+use super::ast::Range;
+use super::lexer::{Kw, Punct, TokenKind};
+use super::pattern::{BoundName, FormalParams};
+use super::skip_scan::is_immediately_invoked;
+use super::{FuncContext, PError, PResult, Parser};
+use crate::atom::Atom;
+use crate::error::Span;
+
+pub(crate) enum PreparseOutcome {
+    Skipped {
+        had_use_strict: bool,
+        body_span: Span,
+    },
+    Fallback,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lhs {
+    Ident,
+    Eval,
+    Arguments,
+    Member,
+    Destruct,
+    Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindMode {
+    Var,
+    Let,
+    Const,
+    Param,
+}
+
+struct PpState {
+    vars: SmallVec<[Atom; 16]>,
+    labels: SmallVec<[(Atom, bool); 4]>,
+}
+
+struct FnSave {
+    strict: bool,
+    ctx: FuncContext,
+    allow_in: bool,
+    mentions_arguments: bool,
+    mentions_new_target: bool,
+    has_var: bool,
+}
+
+macro_rules! pp {
+    ($e:expr) => {
+        if !$e? {
+            return Ok(false);
+        }
+    };
+}
+
+mod class;
+mod expr;
+mod function;
+mod stmt;
+
+/// Returns true when the token at `start` is immediately preceded by `(` (skipping whitespace).
+pub(crate) fn preceded_by_lparen(source: &str, start: u32) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = start as usize;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => continue,
+            b'(' => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// True when `bytes[start..start + count]` are all ASCII hex digits.
+#[inline]
+fn hex_span(bytes: &[u8], start: usize, count: usize) -> bool {
+    bytes
+        .get(start..start + count)
+        .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit))
+}
+
+#[inline]
+fn hex_digit(b: u8) -> u32 {
+    match b {
+        b'0'..=b'9' => u32::from(b - b'0'),
+        b'a'..=b'f' => u32::from(b - b'a' + 10),
+        _ => u32::from(b - b'A' + 10),
+    }
+}
+
+#[inline(always)]
+fn brace_unicode_escape(bytes: &[u8], i: usize) -> Option<usize> {
+    let close = bytes.get(i + 2..).and_then(|r| memchr(b'}', r))?;
+    let digits = &bytes[i + 2..i + 2 + close];
+    if digits.is_empty() {
+        return None;
+    }
+    let mut cp = 0u32;
+    for &d in digits {
+        if !d.is_ascii_hexdigit() {
+            return None;
+        }
+        cp = cp.saturating_mul(16).saturating_add(hex_digit(d));
+    }
+    if cp > 0x10FFFF {
+        return None;
+    }
+    Some(close)
+}
+
+/// Validates string/template escapes without allocating; invalid escapes bail out.
+fn valid_escapes(bytes: &[u8], strict: bool) -> bool {
+    let mut i = 0;
+    while let Some(rel) = memchr(b'\\', &bytes[i..]) {
+        i += rel + 1;
+        let Some(&b) = bytes.get(i) else { return false };
+        match b {
+            b'x' => {
+                if !hex_span(bytes, i + 1, 2) {
+                    return false;
+                }
+                i += 3;
+            }
+            b'u' => {
+                if bytes.get(i + 1) == Some(&b'{') {
+                    let Some(close) = brace_unicode_escape(bytes, i) else {
+                        return false;
+                    };
+                    i += close + 3;
+                } else {
+                    if !hex_span(bytes, i + 1, 4) {
+                        return false;
+                    }
+                    i += 5;
+                }
+            }
+            b'0' if strict && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => return false,
+            b'1'..=b'9' if strict => return false,
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => i += 2,
+            _ => i += 1,
+        }
+    }
+    true
+}
+
+/// Checks if `bytes[pos..]` starts with `=>` after horizontal whitespace; `None` needs `peek()`.
+#[inline]
+fn ident_is_arrow(bytes: &[u8], mut pos: usize) -> Option<bool> {
+    while let Some(&b) = bytes.get(pos) {
+        match b {
+            b' ' | b'\t' | 0x0B | 0x0C => pos += 1,
+            b'\n' | b'\r' => return Some(false),
+            b'=' => return Some(bytes.get(pos + 1) == Some(&b'>')),
+            b'/' | 0x80..=0xFF => return None,
+            _ => return Some(false),
+        }
+    }
+    Some(false)
+}
+
+/// Checks if `bytes[pos..]` starts with `:` after whitespace; `None` needs `peek()`.
+#[inline]
+fn ident_followed_by_colon(bytes: &[u8], mut pos: usize) -> Option<bool> {
+    while let Some(&b) = bytes.get(pos) {
+        match b {
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C => pos += 1,
+            b':' => return Some(true),
+            b'/' | 0x80..=0xFF => return None,
+            _ => return Some(false),
+        }
+    }
+    Some(false)
+}
+
+#[inline(always)]
+fn arrow_after_close_paren(bytes: &[u8], mut pos: usize) -> Option<bool> {
+    while let Some(&w) = bytes.get(pos) {
+        match w {
+            b' ' | b'\t' | 0x0b | 0x0c => pos += 1,
+            b'\n' | b'\r' => return Some(false),
+            b'=' => return Some(bytes.get(pos + 1) == Some(&b'>')),
+            b'/' | 0x80..=0xFF => return None,
+            _ => return Some(false),
+        }
+    }
+    Some(false)
+}
+
+/// Checks if `(` at `open` closes right before `=>` without an intervening line terminator.
+fn paren_is_arrow(bytes: &[u8], open: usize) -> Option<bool> {
+    let (mut pos, mut depth) = (open, 0u32);
+    while let Some(&b) = bytes.get(pos) {
+        match b {
+            b'(' => {
+                depth += 1;
+                pos += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                pos += 1;
+                if depth == 0 {
+                    return arrow_after_close_paren(bytes, pos);
+                }
+            }
+            b'"' | b'\'' => {
+                pos += 1;
+                while let Some(&c) = bytes.get(pos) {
+                    pos += 1;
+                    if c == b {
+                        break;
+                    }
+                    if c == b'\\' {
+                        pos += 1;
+                    }
+                }
+            }
+            b'`' | b'/' => return None,
+            _ => pos += 1,
+        }
+    }
+    Some(false)
+}
+
+#[inline]
+fn is_assignable_lhs(lhs: Lhs, strict: bool) -> bool {
+    matches!(lhs, Lhs::Ident | Lhs::Member)
+        || (!strict && matches!(lhs, Lhs::Eval | Lhs::Arguments))
+}
+
+#[inline]
+fn is_binary_op(kind: TokenKind, allow_in: bool) -> bool {
+    match kind {
+        TokenKind::Punct(
+            Punct::QuestionQuestion
+            | Punct::OrOr
+            | Punct::AndAnd
+            | Punct::BitOr
+            | Punct::BitXor
+            | Punct::BitAnd
+            | Punct::EqEq
+            | Punct::Neq
+            | Punct::EqEqEq
+            | Punct::NeqEq
+            | Punct::Lt
+            | Punct::Le
+            | Punct::Gt
+            | Punct::Ge
+            | Punct::Shl
+            | Punct::Shr
+            | Punct::Ushr
+            | Punct::Plus
+            | Punct::Minus
+            | Punct::Star
+            | Punct::Slash
+            | Punct::Percent
+            | Punct::StarStar,
+        ) => true,
+        TokenKind::Keyword(Kw::Instanceof) => true,
+        TokenKind::Keyword(Kw::In) => allow_in,
+        _ => false,
+    }
+}
+
+fn check_lex(
+    atoms: &crate::atom::AtomTable,
+    lex: &[BoundName],
+    vars: &[Atom],
+    extra: &[BoundName],
+) -> PResult<()> {
+    for (i, &(atom, span)) in lex.iter().enumerate() {
+        if lex[..i].iter().any(|&(o, _)| o == atom)
+            || extra.iter().any(|&(o, _)| o == atom)
+            || vars.contains(&atom)
+        {
+            return Err(super::messages::redeclared(atoms, atom, span));
+        }
+    }
+    Ok(())
+}
+
+impl Parser<'_> {
+    /// Attempts zero-AST preparsing of a function body, falling back to full parsing when needed.
+    pub(crate) fn parse_or_preparse_body(
+        &mut self,
+        start: u32,
+        is_async: bool,
+        is_generator: bool,
+        params: &FormalParams,
+        name: Option<(Atom, Span)>,
+        is_arrow: bool,
+    ) -> PResult<(Range, bool, Span, bool)> {
+        let min = self.preparse_min_bytes;
+        let rem = self
+            .source
+            .len()
+            .saturating_sub(self.cur.span.start as usize);
+        if min == 0
+            || self.decode_surrogates
+            || is_async
+            || is_generator
+            || rem < min as usize
+            || preceded_by_lparen(self.source, start)
+        {
+            let (body, strict, span) = self.parse_function_body_block()?;
+            return Ok((body, strict, span, false));
+        }
+        let cp = self.checkpoint();
+        match self.preparse_function_body(params, name, is_arrow)? {
+            PreparseOutcome::Skipped {
+                had_use_strict,
+                body_span,
+            } if body_span.end - body_span.start >= min
+                && !is_immediately_invoked(self.source, body_span.end as usize)
+                && !self.has_dynamic
+                && !self.has_with
+                && !self.has_direct_eval
+                && !self.has_private =>
+            {
+                Ok((Range::EMPTY, had_use_strict, body_span, true))
+            }
+            _ => {
+                self.restore_checkpoint(cp);
+                let (body, strict, span) = self.parse_function_body_block()?;
+                Ok((body, strict, span, false))
+            }
+        }
+    }
+
+    pub(crate) fn preparse_function_body(
+        &mut self,
+        params: &FormalParams,
+        _name: Option<(Atom, Span)>,
+        _is_arrow: bool,
+    ) -> PResult<PreparseOutcome> {
+        if !self.at_punct(Punct::LBrace) {
+            return Ok(PreparseOutcome::Fallback);
+        }
+        let open = self.bump()?;
+        self.var_scopes.push();
+        let mut pp = PpState {
+            vars: SmallVec::new(),
+            labels: SmallVec::new(),
+        };
+        let Some(had_use_strict) = self.pp_body_stmts(&mut pp, &params.names)? else {
+            return Ok(PreparseOutcome::Fallback);
+        };
+        let close = self.expect_punct(Punct::RBrace)?;
+        Ok(PreparseOutcome::Skipped {
+            had_use_strict,
+            body_span: Span::new(open.start, close.end),
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "preparse_tests.rs"]
+mod tests;
