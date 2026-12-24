@@ -921,6 +921,28 @@ fn try_alloc_zeroed_bytes_and_array_buffer_oom() {
     assert_eq!(err, "RangeError");
 }
 
+#[test]
+fn imminent_growth_stays_quiet_right_after_doubling_and_quarter_growth() {
+    let mut arena: Arena<ElementsKind> = Arena::new();
+    // Grow through doubling (>= 128 KiB) and quarter growth (>= 512 KiB): right after each
+    // growth `imminent_growth` stays `None`, and it fires again before the next reallocation.
+    for target_bytes in [128 * 1024, 640 * 1024] {
+        while arena
+            .imminent_growth()
+            .is_none_or(|(_, old, _)| old < target_bytes)
+        {
+            arena.alloc_raw(ElementsKind::Empty);
+        }
+        let (_, old_before, _) = arena.imminent_growth().expect("imminent");
+        let cap_before = arena.capacity_bytes();
+        while arena.capacity_bytes() == cap_before {
+            arena.alloc_raw(ElementsKind::Empty);
+        }
+        assert!(arena.capacity_bytes() > cap_before);
+        assert!(arena.imminent_growth().is_none(), "old={old_before}");
+    }
+}
+
 #[path = "empty_array_tests.rs"]
 mod empty_array_tests;
 

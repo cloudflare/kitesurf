@@ -891,28 +891,14 @@ impl<P: PageSource> TalcHeap<P> {
         }
     }
     // SAFETY: `ptr` is the live top block base and `new_size` is smaller than its size.
-    // The returned pointer is live for `new_size`; the old pointer is stale if it moved.
+    // Keeping `top.base` in place leaves mapped pages above `top.end` ready for regrowth.
     unsafe fn shrink_top(&mut self, ptr: *mut u8, new_size: usize) -> *mut u8 {
         let top = self.0.oom_handler.4;
-        if !top.at_end {
-            let mut next = top;
-            next.size = new_size;
-            self.0.oom_handler.4 = next;
-            return ptr;
-        }
-        let align = top.align.max(WORD_SIZE);
-        let old_end = top.end as usize;
-        let ideal_base = old_end.saturating_sub(new_size) & !(align - 1);
-        if ideal_base >= (top.base as usize).saturating_add(WASM_PAGE) {
-            let slide = ideal_base - top.base as usize;
-            // SAFETY: `top` is the live top block and `ideal_base + new_size` stays inside it.
-            // Sliding keeps the bytes and updates the top block extent in place.
-            return unsafe { self.resize_top(top.size, new_size, slide) };
-        }
-        let end = self.0.oom_handler.ptr_at((top.base as usize) + new_size);
         let mut next = top;
         next.size = new_size;
-        next.end = end;
+        if top.at_end {
+            next.end = self.0.oom_handler.ptr_at((top.base as usize) + new_size);
+        }
         self.0.oom_handler.4 = next;
         ptr
     }
