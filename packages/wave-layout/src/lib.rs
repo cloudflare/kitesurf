@@ -533,19 +533,20 @@ impl LayoutEngine {
         let height = self.fragments.viewport().height.max(1.0);
         let band = (-1.5 * height, 2.5 * height);
         let keep = self.inline_keep_extent;
+        let forced_empty = self.auto_forced.is_empty();
         for &node in self.boxes.auto_nodes() {
-            if self.auto_forced.contains(&node) {
+            if !forced_empty && self.auto_forced.contains(&node) {
                 continue;
             }
             let mut relevant = false;
             for &frag in self.fragments.fragments_for_node(node) {
-                let in_keep = keep.is_some_and(|rows| {
-                    crate::query::absolute_layout_rect(&self.fragments, frag)
-                        .is_some_and(|rect| intersects_range(rect.y, rect.height, rows))
-                });
-                if in_keep {
-                    relevant = true;
-                    break;
+                if let Some(rows) = keep {
+                    let in_keep = crate::query::absolute_layout_rect(&self.fragments, frag)
+                        .is_some_and(|rect| intersects_range(rect.y, rect.height, rows));
+                    if in_keep {
+                        relevant = true;
+                        break;
+                    }
                 }
                 let in_band = match band_cache.as_mut() {
                     Some(cache) => cache.in_band(&self.fragments, frag, &self.scroll, band),
@@ -2002,58 +2003,64 @@ impl LayoutEngine {
         let root_scroll = self.scroll.get(root).y;
         let root_band = self.root_frame().band;
         cache.simple_queries = cache.simple_queries.saturating_add(1);
-        let use_bands =
-            cache.simple_queries >= BAND_QUERY_MIN && cache.simple.len() > BAND_MIN_ENTRIES;
-        let mut ranges = [(0usize, 0usize); 2];
-        let range_count = if use_bands {
-            if cache.simple_unsorted {
-                cache.sort_simple();
-            }
+        if !cache.simple.is_empty() {
+            let use_bands =
+                cache.simple_queries >= BAND_QUERY_MIN && cache.simple.len() > BAND_MIN_ENTRIES;
             let mut rows = [(0.0f32, 0.0f32); 2];
             let row_count = self.near_rows(root_scroll, root_band, &mut rows);
-            let max_height = cache.simple_max_height;
-            let mut count = 0usize;
-            for &(top, bottom) in &rows[..row_count] {
-                let lo = cache
-                    .simple
-                    .partition_point(|entry| entry.y < top - max_height);
-                let hi = cache.simple.partition_point(|entry| entry.y <= bottom);
-                if lo >= hi {
-                    continue;
+            let mut ranges = [(0usize, 0usize); 2];
+            let range_count = if use_bands {
+                if cache.simple_unsorted {
+                    cache.sort_simple();
                 }
-                if count > 0 && lo <= ranges[count - 1].1 {
-                    ranges[count - 1].1 = ranges[count - 1].1.max(hi);
-                    continue;
+                let max_height = cache.simple_max_height;
+                let mut count = 0usize;
+                for &(top, bottom) in &rows[..row_count] {
+                    let lo = cache
+                        .simple
+                        .partition_point(|entry| entry.y < top - max_height);
+                    let hi = cache.simple.partition_point(|entry| entry.y <= bottom);
+                    if lo >= hi {
+                        continue;
+                    }
+                    if count > 0 && lo <= ranges[count - 1].1 {
+                        ranges[count - 1].1 = ranges[count - 1].1.max(hi);
+                        continue;
+                    }
+                    ranges[count] = (lo, hi);
+                    count += 1;
                 }
-                ranges[count] = (lo, hi);
-                count += 1;
-            }
-            count
-        } else {
-            ranges[0] = (0, cache.simple.len());
-            1
-        };
-        for &(lo, hi) in &ranges[..range_count] {
-            for entry in &cache.simple[lo..hi] {
-                if !self.is_near_at(entry.y, entry.height, root_scroll, root_band) {
-                    continue;
+                count
+            } else {
+                ranges[0] = (0, cache.simple.len());
+                1
+            };
+            let first_row = rows[0];
+            let second_row = if row_count > 1 { rows[1] } else { first_row };
+            for &(lo, hi) in &ranges[..range_count] {
+                for entry in &cache.simple[lo..hi] {
+                    let near = intersects_range(entry.y, entry.height, first_row)
+                        || intersects_range(entry.y, entry.height, second_row);
+                    if !near {
+                        continue;
+                    }
+                    let Some(fragment) = self.fragments.get(entry.id) else {
+                        continue;
+                    };
+                    let frame = BandFrame {
+                        y: entry.y,
+                        scroll: root_scroll,
+                        band: root_band,
+                    };
+                    self.push_reshape_candidate(
+                        entry.id,
+                        fragment,
+                        frame,
+                        false,
+                        cut_columns,
+                        candidates,
+                    );
                 }
-                let Some(fragment) = self.fragments.get(entry.id) else {
-                    continue;
-                };
-                let frame = BandFrame {
-                    y: entry.y,
-                    scroll: root_scroll,
-                    band: root_band,
-                };
-                self.push_reshape_candidate(
-                    entry.id,
-                    fragment,
-                    frame,
-                    false,
-                    cut_columns,
-                    candidates,
-                );
             }
         }
         if cache.complex_ids.is_empty() {

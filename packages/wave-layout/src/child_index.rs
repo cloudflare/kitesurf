@@ -111,9 +111,9 @@ impl ChildIndex {
         let node_count = tree.len();
         let mut slots = vec![0u32; tree.slot_count()];
         let mut scratch: Vec<Span> = Vec::with_capacity(node_count.min(64));
-        let mut spans: Vec<Span> = Vec::new();
+        let mut spans: Vec<Span> = Vec::with_capacity(node_count / 4);
         let mut unbounded: Vec<u32> = Vec::new();
-        let mut entries: Vec<Entry> = Vec::new();
+        let mut entries: Vec<Entry> = Vec::with_capacity(node_count / 16);
         let mut stack: Vec<Frame> = Vec::with_capacity(node_count.min(64));
         let root_y = root_fragment.border_rect.y;
         let (top, bottom, transformed) =
@@ -128,44 +128,38 @@ impl ChildIndex {
             transformed,
         });
         loop {
-            let descend = {
-                let Some(top_frame) = stack.last_mut() else {
-                    break;
-                };
-                match top_frame.next {
-                    Some(child) => {
-                        let fragment = tree.get(child);
-                        top_frame.next = fragment.and_then(|f| f.next_sibling);
-                        let y = top_frame.y + fragment.map_or(0.0, |f| f.border_rect.y);
-                        Some((child, fragment, y, top_frame.transformed))
-                    }
-                    None => None,
-                }
+            let Some(top_frame) = stack.last_mut() else {
+                break;
             };
-            if let Some((child, fragment, y, ancestor_transformed)) = descend {
-                if let Some(fragment) = fragment {
-                    let (top, bottom, transformed) = band(
-                        tree,
-                        child,
-                        fragment,
+            if let Some(child) = top_frame.next {
+                let Some(fragment) = tree.get(child) else {
+                    top_frame.next = None;
+                    continue;
+                };
+                top_frame.next = fragment.next_sibling;
+                let y = top_frame.y + fragment.border_rect.y;
+                let ancestor_transformed = top_frame.transformed;
+                let (top, bottom, transformed) = band(
+                    tree,
+                    child,
+                    fragment,
+                    y,
+                    ancestor_transformed,
+                    has_transforms,
+                );
+                if fragment.first_child.is_none() {
+                    fold_into_parent(&mut stack, &mut scratch, child, top, bottom);
+                } else {
+                    let spans_start = scratch.len();
+                    stack.push(Frame {
+                        id: child,
+                        next: fragment.first_child,
                         y,
-                        ancestor_transformed,
-                        has_transforms,
-                    );
-                    if fragment.first_child.is_none() {
-                        fold_into_parent(&mut stack, &mut scratch, child, top, bottom);
-                    } else {
-                        let spans_start = scratch.len();
-                        stack.push(Frame {
-                            id: child,
-                            next: fragment.first_child,
-                            y,
-                            top,
-                            bottom,
-                            spans_start,
-                            transformed,
-                        });
-                    }
+                        top,
+                        bottom,
+                        spans_start,
+                        transformed,
+                    });
                 }
                 continue;
             }
@@ -193,11 +187,13 @@ impl ChildIndex {
                 }
             }
             scratch.truncate(start);
-            if let Some(parent) = stack.last_mut() {
-                scratch.push((frame.id, frame.top - parent.y, frame.bottom - parent.y));
-                parent.top = parent.top.min(frame.top);
-                parent.bottom = parent.bottom.max(frame.bottom);
-            }
+            fold_into_parent(&mut stack, &mut scratch, frame.id, frame.top, frame.bottom);
+        }
+        if spans.capacity() > spans.len() * 2 {
+            spans.shrink_to_fit();
+        }
+        if entries.capacity() > entries.len() * 2 {
+            entries.shrink_to_fit();
         }
         Self {
             slots,
