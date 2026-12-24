@@ -83,12 +83,12 @@ struct FaceKey {
 #[derive(Debug)]
 struct FaceEntry {
     key: FaceKey,
+    /// One bit per ordered pair already probed that shapes like its two singles.
+    no_interact: [u64; PAIR_WORDS],
     /// One bit per ordered pair of printable ASCII bytes already probed.
     checked: [u64; PAIR_WORDS],
     /// One bit per ordered pair that shapes differently together than apart.
     interacts: [u64; PAIR_WORDS],
-    /// One bit per ordered pair already probed that shapes like its two singles.
-    no_interact: [u64; PAIR_WORDS],
     /// Neutral neighbour before a character, 0 unknown, 0xff none found.
     neutral_before: [u8; COUNT],
     /// Neutral neighbour after a character, 0 unknown, 0xff none found.
@@ -106,9 +106,9 @@ impl FaceEntry {
     fn new(key: FaceKey) -> Self {
         Self {
             key,
+            no_interact: [0; PAIR_WORDS],
             checked: [0; PAIR_WORDS],
             interacts: [0; PAIR_WORDS],
-            no_interact: [0; PAIR_WORDS],
             neutral_before: [0; COUNT],
             neutral_after: [0; COUNT],
             joined: ShapedBuffer::default(),
@@ -311,18 +311,25 @@ struct PairKern {
     flags: u8,
 }
 
+/// Cold pair state of one size, boxed so entry scans touch only the hot header.
 #[derive(Debug)]
-struct AsciiEntry {
-    key: LutKey,
-    face: usize,
-    /// None when the font is not additive over ASCII, so later runs skip the probes.
-    lut: Option<AsciiAdvanceLut>,
+struct AsciiEntryState {
     /// One bit per interacting pair resolved with no advance effect at this size.
     verified: [u64; PAIR_WORDS],
     /// One bit per interacting pair accepted as a kerning pair at this size.
     kerned: [u64; PAIR_WORDS],
     /// Interacting pairs resolved once: additive kerning, or None to leave them to shaping.
     pairs: FxHashMap<u16, Option<PairKern>>,
+}
+
+#[derive(Debug)]
+struct AsciiEntry {
+    key: LutKey,
+    face: usize,
+    /// None when the font is not additive over ASCII, so later runs skip the probes.
+    lut: Option<Box<AsciiAdvanceLut>>,
+    /// Pair state of this size, built once with the entry.
+    state: Box<AsciiEntryState>,
 }
 
 /// ASCII advance tables of one layout pass, invalidated when the font registry changes.
@@ -332,6 +339,38 @@ pub(super) struct AsciiLuts {
     entries: Vec<AsciiEntry>,
     faces: Vec<FaceEntry>,
 }
+
+type ResetFn = fn(&mut AsciiLuts, u32);
+type InsertFaceFn = fn(&mut AsciiLuts, FaceKey) -> usize;
+type InsertEntryFn = fn(
+    &mut AsciiLuts,
+    &mut Shaper,
+    &ShapeRunParams<'_>,
+    &ShapeFeatures,
+    usize,
+    LutKey,
+    &mut ShapedBuffer,
+) -> usize;
+type VerifyBatchFn = fn(
+    &mut Shaper,
+    &ShapeRunParams<'_>,
+    &ShapeFeatures,
+    &AsciiAdvanceLut,
+    &mut FaceEntry,
+    &[u8],
+    &mut ShapedBuffer,
+) -> bool;
+type ResolvePairsFn = fn(
+    &mut Shaper,
+    &ShapeRunParams<'_>,
+    &ShapeFeatures,
+    &mut FaceEntry,
+    &mut AsciiEntry,
+    &[u8],
+    usize,
+    bool,
+    &mut ShapedBuffer,
+) -> Option<(f32, f32, f32, f32, f32)>;
 
 impl AsciiLuts {
     /// Measure a run as `(width, trailing, first, last, widest)` when it is additive ASCII.
@@ -350,106 +389,101 @@ impl AsciiLuts {
         }
         let bytes = params.text.as_bytes();
         if self.generation != params.font_generation {
-            self.generation = params.font_generation;
-            self.entries.clear();
-            self.faces.clear();
+            let reset: ResetFn = Self::reset;
+            std::hint::black_box(reset)(self, params.font_generation);
         }
         let face_key = face_key_of(params);
         let face_index = match self.faces.iter().position(|face| face.key == face_key) {
             Some(index) => index,
             None => {
-                if self.faces.len() >= MAX_FACES {
-                    self.faces.clear();
-                    self.entries.clear();
-                }
-                self.faces.push(FaceEntry::new(face_key));
-                self.faces.len() - 1
+                let insert: InsertFaceFn = Self::insert_face;
+                std::hint::black_box(insert)(self, face_key)
             }
         };
         let key = key_of(params);
         let index = match self.entries.iter().position(|entry| entry.key == key) {
             Some(index) => index,
             None => {
-                let face = &mut self.faces[face_index];
-                let lut = build_and_verify(shaper, params, features, face, scratch);
-                if self.entries.len() >= MAX_LUTS {
-                    self.entries.clear();
-                }
-                self.entries.push(AsciiEntry {
-                    key,
-                    face: face_index,
-                    lut,
-                    verified: [0; PAIR_WORDS],
-                    kerned: [0; PAIR_WORDS],
-                    pairs: FxHashMap::default(),
-                });
-                self.entries.len() - 1
+                let insert: InsertEntryFn = Self::insert_entry;
+                std::hint::black_box(insert)(
+                    self, shaper, params, features, face_index, key, scratch,
+                )
             }
         };
         let entry = &mut self.entries[index];
-        let Some(lut) = entry.lut.as_ref() else {
-            return None;
-        };
         let face_index = entry.face;
         let face = &mut self.faces[face_index];
-        if bytes.len() <= 64 {
-            let (unchecked, interacts) = scan_pairs(face, bytes);
-            if unchecked >= 2
-                && !interacts
-                && batch_matches(shaper, params, features, lut, bytes, scratch)
-            {
-                mark_checked(face, bytes);
-                let (width, trailing) = sum_advances(lut, bytes, trim);
-                let (first, last, widest) = extents(lut, bytes, clusters);
-                return Some((width, trailing, first, last, widest));
-            }
+        let Some(lut) = entry.lut.as_deref() else {
+            return None;
+        };
+        let (unchecked, interacts) = scan_pairs(face, bytes);
+        if unchecked == 0 && !interacts {
+            return Some(finish(lut, bytes, trim, clusters));
         }
-        let mut has_kern = false;
-        for window in bytes.windows(2) {
-            let (first, second) = (window[0], window[1]);
-            let (word, mask) = pair_bit(first, second);
-            if face.no_interact[word] & mask != 0 {
-                continue;
-            }
-            if face.interacts[word] & mask == 0
-                && !face.pair_interacts(shaper, params, first, second)
-            {
-                continue;
-            }
-            if entry.verified[word] & mask != 0 {
-                continue;
-            }
-            if entry.kerned[word] & mask != 0 {
-                has_kern = true;
-                continue;
-            }
-            let pair = u16::from(first) << 8 | u16::from(second);
-            let cached = entry.pairs.get(&pair).copied();
-            let kern = match cached {
-                Some(kern) => kern,
-                None => {
-                    let built =
-                        build_pair(shaper, params, features, lut, first, second, scratch, face);
-                    entry.pairs.insert(pair, built);
-                    built
-                }
-            };
-            let Some(kern) = kern else {
-                return None;
-            };
-            if kern.flags == 0 {
-                entry.verified[word] |= mask;
-            } else {
-                entry.kerned[word] |= mask;
-                has_kern = true;
-            }
+        if bytes.len() <= 64
+            && unchecked >= 2
+            && !interacts
+            && std::hint::black_box(verify_batch as VerifyBatchFn)(
+                shaper, params, features, lut, face, bytes, scratch,
+            )
+        {
+            return Some(finish(lut, bytes, trim, clusters));
         }
-        if has_kern {
-            return sum_kerned(lut, &entry.pairs, bytes, trim, clusters);
+        let resolve: ResolvePairsFn = resolve_pairs;
+        std::hint::black_box(resolve)(
+            shaper, params, features, face, entry, bytes, trim, clusters, scratch,
+        )
+    }
+
+    /// Forget all cached faces and sizes after a font registry change.
+    #[cold]
+    #[inline(never)]
+    fn reset(&mut self, generation: u32) {
+        self.generation = generation;
+        self.entries.clear();
+        self.faces.clear();
+    }
+
+    /// Add a face with empty pair verdicts and return its index.
+    #[cold]
+    #[inline(never)]
+    fn insert_face(&mut self, face_key: FaceKey) -> usize {
+        if self.faces.len() >= MAX_FACES {
+            self.faces.clear();
+            self.entries.clear();
         }
-        let (width, trailing) = sum_advances(lut, bytes, trim);
-        let (first, last, widest) = extents(lut, bytes, clusters);
-        Some((width, trailing, first, last, widest))
+        self.faces.push(FaceEntry::new(face_key));
+        self.faces.len() - 1
+    }
+
+    /// Build the LUT of a new size, add its entry and return its index.
+    #[cold]
+    #[inline(never)]
+    fn insert_entry(
+        &mut self,
+        shaper: &mut Shaper,
+        params: &ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+        face_index: usize,
+        key: LutKey,
+        scratch: &mut ShapedBuffer,
+    ) -> usize {
+        let face = &mut self.faces[face_index];
+        let lut = build_and_verify(shaper, params, features, face, scratch);
+        if self.entries.len() >= MAX_LUTS {
+            self.entries.clear();
+        }
+        self.entries.push(AsciiEntry {
+            key,
+            face: face_index,
+            lut: lut.map(Box::new),
+            state: Box::new(AsciiEntryState {
+                verified: [0; PAIR_WORDS],
+                kerned: [0; PAIR_WORDS],
+                pairs: FxHashMap::default(),
+            }),
+        });
+        self.entries.len() - 1
     }
 }
 
@@ -463,9 +497,12 @@ fn scan_pairs(face: &FaceEntry, bytes: &[u8]) -> (usize, bool) {
             continue;
         }
         let (word, mask) = pair_bit(first, second);
+        if face.no_interact[word] & mask != 0 {
+            continue;
+        }
         if face.checked[word] & mask == 0 {
             unchecked += 1;
-        } else if face.interacts[word] & mask != 0 {
+        } else {
             interacts = true;
         }
     }
@@ -481,10 +518,87 @@ fn mark_checked(face: &mut FaceEntry, bytes: &[u8]) {
         }
         let (word, mask) = pair_bit(first, second);
         face.checked[word] |= mask;
-        if face.interacts[word] & mask == 0 {
-            face.no_interact[word] |= mask;
+        face.no_interact[word] |= mask;
+    }
+}
+
+/// Verify a word by shaping it once, then mark its pairs as non-interacting.
+#[cold]
+#[inline(never)]
+fn verify_batch(
+    shaper: &mut Shaper,
+    params: &ShapeRunParams<'_>,
+    features: &ShapeFeatures,
+    lut: &AsciiAdvanceLut,
+    face: &mut FaceEntry,
+    bytes: &[u8],
+    scratch: &mut ShapedBuffer,
+) -> bool {
+    if !batch_matches(shaper, params, features, lut, bytes, scratch) {
+        return false;
+    }
+    mark_checked(face, bytes);
+    true
+}
+
+/// Resolve every interacting or unchecked pair of a word, then sum its advances.
+#[cold]
+#[inline(never)]
+fn resolve_pairs(
+    shaper: &mut Shaper,
+    params: &ShapeRunParams<'_>,
+    features: &ShapeFeatures,
+    face: &mut FaceEntry,
+    entry: &mut AsciiEntry,
+    bytes: &[u8],
+    trim: usize,
+    clusters: bool,
+    scratch: &mut ShapedBuffer,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    let Some(lut) = entry.lut.as_deref() else {
+        return None;
+    };
+    let mut has_kern = false;
+    for window in bytes.windows(2) {
+        let (first, second) = (window[0], window[1]);
+        let (word, mask) = pair_bit(first, second);
+        if face.no_interact[word] & mask != 0 {
+            continue;
+        }
+        if face.interacts[word] & mask == 0 && !face.pair_interacts(shaper, params, first, second) {
+            continue;
+        }
+        if entry.state.verified[word] & mask != 0 {
+            continue;
+        }
+        if entry.state.kerned[word] & mask != 0 {
+            has_kern = true;
+            continue;
+        }
+        let pair = u16::from(first) << 8 | u16::from(second);
+        let cached = entry.state.pairs.get(&pair).copied();
+        let kern = match cached {
+            Some(kern) => kern,
+            None => {
+                let built = build_pair(shaper, params, features, lut, first, second, scratch, face);
+                entry.state.pairs.insert(pair, built);
+                built
+            }
+        };
+        let Some(kern) = kern else {
+            return None;
+        };
+        if kern.flags == 0 {
+            entry.state.verified[word] |= mask;
+        } else {
+            entry.state.kerned[word] |= mask;
+            has_kern = true;
         }
     }
+    if has_kern {
+        return sum_kerned(lut, &entry.state.pairs, bytes, trim, clusters);
+    }
+    Some(finish(lut, bytes, trim, clusters))
 }
 
 /// Whether shaping the whole word yields exactly the cached single glyphs in order.
@@ -791,14 +905,29 @@ fn extents(lut: &AsciiAdvanceLut, bytes: &[u8], clusters: bool) -> (f32, f32, f3
     (first, last, widest)
 }
 
+#[inline]
+fn finish(
+    lut: &AsciiAdvanceLut,
+    bytes: &[u8],
+    trim: usize,
+    clusters: bool,
+) -> (f32, f32, f32, f32, f32) {
+    let (width, trailing) = sum_advances(lut, bytes, trim);
+    let (first, last, widest) = extents(lut, bytes, clusters);
+    (width, trailing, first, last, widest)
+}
+
 fn sum_advances(lut: &AsciiAdvanceLut, bytes: &[u8], trim: usize) -> (f32, f32) {
-    let (mut total, mut trailing) = (0.0f32, 0.0f32);
-    for (index, &byte) in bytes.iter().enumerate() {
+    let (head, tail) = bytes.split_at(trim.min(bytes.len()));
+    let mut total = 0.0f32;
+    for &byte in head {
+        total += advance_at(lut, byte);
+    }
+    let mut trailing = 0.0f32;
+    for &byte in tail {
         let advance = advance_at(lut, byte);
         total += advance;
-        if index >= trim {
-            trailing += advance;
-        }
+        trailing += advance;
     }
     (total, trailing)
 }
