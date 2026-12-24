@@ -77,6 +77,9 @@ pub struct PieceFacts {
 pub struct ViewLine {
     pub rect: PhysicalRect,
     pub baseline: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub central_baseline: bool,
     pub items: Vec<ViewItem>,
 }
 
@@ -413,16 +416,9 @@ impl<'a> LayoutView<'a> {
     pub fn style_owner(self, piece: Piece) -> Option<StyleOwner> {
         if let Some((id, records)) = self.record_piece(piece) {
             if let Some(source) = records.pseudo_source(id) {
-                let box_id = self
-                    .fragment(piece)
-                    .map(|fragment| fragment.box_id)
-                    .or_else(|| self.find_pseudo_box(source));
-                if let Some(box_id) = box_id {
-                    return Some(StyleOwner::Pseudo(box_id));
-                }
-            } else if let Some(node) = records.style_node(id) {
-                return Some(StyleOwner::Node(node));
+                return self.pseudo_box_id(piece, source).map(StyleOwner::Pseudo);
             }
+            return records.style_node(id).map(StyleOwner::Node);
         }
         let fragment = self.fragment(piece)?;
         if let Some(node) = fragment.node_id {
@@ -433,20 +429,25 @@ impl<'a> LayoutView<'a> {
         (!is_inner).then_some(StyleOwner::Pseudo(fragment.box_id))
     }
 
+    /// The pseudo box of a record piece, from the box tree or its bridge fragment.
+    fn pseudo_box_id(self, piece: Piece, source: PseudoSource) -> Option<BoxId> {
+        self.find_pseudo_box(source).or_else(|| {
+            self.fragment(piece)
+                .filter(|fragment| fragment.node_id.is_none())
+                .map(|fragment| fragment.box_id)
+        })
+    }
+
     /// The box tree's pseudo box for `source`, for record pieces that have no fragment.
     fn find_pseudo_box(self, source: PseudoSource) -> Option<BoxId> {
         let boxes = self.boxes?;
-        let root = boxes.root()?;
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            if let Some(found) = boxes.pseudo_box(id) {
-                if found.origin == source.origin && found.pseudo == source.pseudo {
-                    return Some(id);
-                }
-            }
-            stack.extend(boxes.children(id));
-        }
-        None
+        (0..boxes.len())
+            .filter_map(|index| BoxId::from_index(index as u32))
+            .find(|&id| {
+                boxes.pseudo_box(id).is_some_and(|found| {
+                    found.origin == source.origin && found.pseudo == source.pseudo
+                })
+            })
     }
 
     #[inline]
@@ -554,6 +555,10 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn is_table_part(self, piece: Piece) -> bool {
+        if let Some(table_part) = self.record_answer(piece, |records, id| records.is_table_part(id))
+        {
+            return table_part;
+        }
         self.fragment(piece)
             .is_some_and(|fragment| fragment.is_table_part())
     }
@@ -622,7 +627,7 @@ impl<'a> LayoutView<'a> {
             let child = records.children(id).next();
             return Some(PieceFacts {
                 border,
-                node: records.node(id),
+                node: records.style_node(id),
                 first_child: child.map(|piece| Piece::of_record(piece.0)),
                 next_sibling: records.next_paint_sibling(id).map(Piece::of_record),
                 is_stacking_context: records.is_stacking_context(id).unwrap_or(false),
@@ -667,7 +672,7 @@ impl<'a> LayoutView<'a> {
     #[inline]
     pub fn node(self, piece: Piece) -> Option<NodeId> {
         if let Some((id, records)) = self.record_piece(piece) {
-            return records.node(id);
+            return records.style_node(id);
         }
         self.fragment(piece)?.node_id
     }
@@ -741,6 +746,9 @@ impl<'a> LayoutView<'a> {
             out.lines.push(ViewLine {
                 rect: line.rect,
                 baseline: line.baseline,
+                ascent: line.ascent,
+                descent: line.descent,
+                central_baseline: line.central_baseline,
                 items,
             });
         }
@@ -879,6 +887,18 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn box_id(self, piece: Piece) -> Option<BoxId> {
+        if let Some((id, records)) = self.record_piece(piece) {
+            if let Some(source) = records.pseudo_source(id) {
+                return self.pseudo_box_id(piece, source);
+            }
+            if records.style_node(id).is_none() {
+                return self.parent(piece).and_then(|parent| self.box_id(parent));
+            }
+            if let Some(fragment) = self.fragment(piece) {
+                return Some(fragment.box_id);
+            }
+            return BoxId::from_index(0x8000_0000 | id);
+        }
         Some(self.fragment(piece)?.box_id)
     }
 

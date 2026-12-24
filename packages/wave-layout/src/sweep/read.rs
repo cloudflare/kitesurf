@@ -490,6 +490,15 @@ impl<'a> RecordView<'a> {
         Some(self.style(piece.0)?.skips_contents())
     }
 
+    /// Whether the box is a table, table row or table cell, as the old fragments flag it.
+    pub(crate) fn is_table_part(&self, piece: RecordPiece) -> Option<bool> {
+        let style = self.style(piece.0)?;
+        Some(matches!(
+            style.display,
+            DisplayMode::TableCell | DisplayMode::Table | DisplayMode::TableRow
+        ))
+    }
+
     pub(crate) fn visibility_hidden(&self, piece: RecordPiece) -> Option<bool> {
         Some(self.style(piece.0)?.visibility_hidden())
     }

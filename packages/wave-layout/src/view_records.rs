@@ -134,6 +134,7 @@ impl<'a> RecordSource<'a> {
         style_node() -> Option<NodeId>;
         box_style() -> Option<&'a BoxStyle>;
         has_lines() -> Option<bool>;
+        is_table_part() -> Option<bool>;
     }
 
     forward_piece! { scroll:
