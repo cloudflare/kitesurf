@@ -122,7 +122,7 @@ pub(super) fn ensure_cold_frame(vm: &mut Vm, frame_index: usize) -> u16 {
     let index = vm.cold_frames.len() as u16;
     vm.cold_frames.push(CallFrameCold::new());
     let frame = &mut vm.frames[frame_index];
-    frame.flags |= FRAME_HAS_COLD;
+    frame.add_flags(FRAME_HAS_COLD);
     frame.cold_idx = index;
     index
 }
@@ -263,8 +263,8 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
             vm.frames[frame_index].pc = handler.handler_pc;
             return OpResult::Caught;
         }
-        if frame.flags & (FRAME_IS_ASYNC | FRAME_IS_INVOKE) == FRAME_IS_ASYNC {
-            return reject_inline_async(vm, frame.ret_dst);
+        if frame.flags() & (FRAME_IS_ASYNC | FRAME_IS_INVOKE) == FRAME_IS_ASYNC {
+            return reject_inline_async(vm, frame.ret_dst());
         }
         if frame.is_invoke() {
             super::call::pop_frame_for_unwind(vm);
@@ -290,7 +290,7 @@ fn reject_inline_async(vm: &mut Vm, ret_dst: u16) -> OpResult {
     if let Some(caller) = vm.frames.last()
         && ret_dst != NO_RESULT
     {
-        let dst = caller.reg_base as usize + usize::from(ret_dst);
+        let dst = caller.reg_base() as usize + usize::from(ret_dst);
         if dst < vm.regs.len() {
             vm.regs[dst] = Value::from_object(promise);
         }
@@ -301,7 +301,7 @@ fn reject_inline_async(vm: &mut Vm, ret_dst: u16) -> OpResult {
 
 fn bind_catch(vm: &mut Vm, frame_index: usize, catch_reg: u8, value: Value) {
     let frame = vm.frames[frame_index];
-    let index = frame.reg_base as usize + catch_reg as usize;
+    let index = frame.reg_base() as usize + catch_reg as usize;
     if index < vm.regs.len() {
         vm.regs[index] = value;
     }

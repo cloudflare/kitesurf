@@ -66,11 +66,11 @@ pub(super) fn resume_parked(
     vm.regs_limit = vm.regs.len();
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = instr_pc + 2;
-        caller.flags &= !FRAME_HAS_PARKED;
+        caller.clear_flags(FRAME_HAS_PARKED);
     }
     let mut frame = parked.frame;
-    frame.ret_dst = loop_consumer(val_reg, payload).dest;
-    let dest = frame.reg_base as usize + usize::from(parked.reg as u8);
+    frame.set_ret_dst(loop_consumer(val_reg, payload).dest);
+    let dest = frame.reg_base() as usize + usize::from(parked.reg as u8);
     if let Some(slot) = vm.regs.get_mut(dest) {
         *slot = Value::UNDEFINED;
     }
@@ -107,15 +107,16 @@ pub(super) fn park_on_stack(
     }
     drop(data);
     let mut frame = vm.frames.pop()?;
-    let dest = frame.ret_dst;
+    let packed = frame.base_ret_flags();
+    let (reg_base, dest) = (packed as u32, (packed >> 32) as u16);
     frame.pc = instr_pc + 2;
     frame.cold_idx = count as u16;
     let owner_depth = vm.frames.len() as u32;
     if let Some(caller) = vm.frames.last_mut() {
-        caller.flags |= FRAME_HAS_PARKED;
+        caller.add_flags(FRAME_HAS_PARKED);
     }
     feed_value(vm, dest, value);
-    vm.regs_limit = (frame.reg_base as usize).saturating_sub(1);
+    vm.regs_limit = (reg_base as usize).saturating_sub(1);
     vm.parked_gen = Some(ParkedGen {
         generator,
         frame,
@@ -147,7 +148,7 @@ pub(crate) fn resume_parked_fast(
     }
     let arg0 = decode_bx(word);
     let caller = vm.frames.last_mut()?;
-    let iter = caller.reg_base as usize + usize::from(arg0 >> 8);
+    let iter = caller.reg_base() as usize + usize::from(arg0 >> 8);
     let &[iterator, next] = vm.regs.get(iter..iter + 2)? else {
         return None;
     };
@@ -157,12 +158,12 @@ pub(crate) fn resume_parked_fast(
         return None;
     }
     caller.pc = instr_pc.wrapping_add(2);
-    caller.flags &= !FRAME_HAS_PARKED;
+    caller.clear_flags(FRAME_HAS_PARKED);
     let mut frame = parked.frame;
     let reg = parked.reg as u8;
     vm.parked_gen = None;
     vm.regs_limit = vm.regs.len();
-    frame.ret_dst = u16::from(arg0 as u8) | ((delta as u16) << 8);
+    frame.set_ret_dst(u16::from(arg0 as u8) | ((delta as u16) << 8));
     let resume = Resume::at(vm, &frame);
     resume.pin.set_reg(usize::from(reg), Value::UNDEFINED);
     vm.frames.push(frame);
@@ -181,21 +182,24 @@ pub(crate) fn yield_parked_fast(
     let [.., caller, frame] = vm.frames.as_mut_slice() else {
         return None;
     };
-    let dest = frame.ret_dst;
+    let packed = frame.base_ret_flags();
+    let reg_base = packed as u32;
+    let dest = (packed >> 32) as u16;
+    let flags = (packed >> 48) as u16;
     let skip = dest >> 8;
-    if frame.flags & PARK_YIELD_MASK != PARK_YIELD_WANT
+    if flags & PARK_YIELD_MASK != PARK_YIELD_WANT
         || frame.cold_idx == u16::MAX
         || skip == 0
-        || vm.open_upvals_top > frame.reg_base
+        || vm.open_upvals_top > reg_base
         || vm.parked_gen.is_some()
     {
         return None;
     }
-    let gen_slot = (frame.reg_base as usize).checked_sub(1)?;
+    let gen_slot = (reg_base as usize).checked_sub(1)?;
     let generator = vm.regs.get(gen_slot)?.as_object()?;
     frame.pc = instr_pc.wrapping_add(2);
     caller.pc = caller.pc.wrapping_add(u32::from(skip));
-    caller.flags |= FRAME_HAS_PARKED;
+    caller.add_flags(FRAME_HAS_PARKED);
     let parked = *frame;
     let resume = Resume::at_regs(vm.regs.as_mut_ptr(), caller);
     vm.frames.pop();
@@ -221,13 +225,13 @@ pub(crate) fn spill_parked(vm: &mut Vm) {
     };
     vm.regs_limit = vm.regs.len();
     for frame in vm.frames.iter_mut().rev() {
-        if frame.flags & FRAME_HAS_PARKED != 0 {
-            frame.flags &= !FRAME_HAS_PARKED;
+        if frame.has_flag(FRAME_HAS_PARKED) {
+            frame.clear_flags(FRAME_HAS_PARKED);
             break;
         }
     }
     let payload = vm.heap.kind_payload_of(parked.generator).1;
-    let base = parked.frame.reg_base as usize;
+    let base = parked.frame.reg_base() as usize;
     let count = usize::from(parked.frame.cold_idx);
     let gc = if let Some(mut data) = vm
         .heap

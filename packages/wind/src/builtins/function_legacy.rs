@@ -80,7 +80,7 @@ fn is_eval_frame(vm: &Vm, frame: CallFrame) -> bool {
     }
     vm.global_object.is_none_or(|global| {
         vm.regs
-            .get(frame.reg_base as usize)
+            .get(frame.reg_base() as usize)
             .copied()
             .and_then(Value::as_object)
             == Some(global)

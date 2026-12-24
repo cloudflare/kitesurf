@@ -129,7 +129,7 @@ pub(crate) fn for_legacy_frame(
     host: &mut dyn HostHooks<Vm>,
     frame: CallFrame,
 ) -> Result<Value, JsError> {
-    let (mut values, root) = rooted_values(vm, frame.reg_base as usize, usize::from(frame.argc));
+    let (mut values, root) = rooted_values(vm, frame.reg_base() as usize, usize::from(frame.argc));
     let param_count = vm
         .chunk_body(frame.chunk)
         .map_or(0, |body| usize::from(body.param_count));
@@ -152,7 +152,7 @@ pub(crate) fn keep(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kept: u8, instr_pc
     if frame.argc <= u16::from(kept) {
         return OpResult::Value(Value::UNDEFINED);
     }
-    match create(vm, host, frame.reg_base as usize, frame, 0) {
+    match create(vm, host, frame.reg_base() as usize, frame, 0) {
         Ok(object) => OpResult::Value(object),
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }

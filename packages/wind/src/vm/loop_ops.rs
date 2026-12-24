@@ -94,7 +94,7 @@ fn rest_in_loop(vm: &mut Vm, word: u32, payload: u32) -> bool {
     let Some(frame) = vm.frames.last().copied() else {
         return false;
     };
-    let slot = frame.reg_base as usize + usize::from(bx as u8);
+    let slot = frame.reg_base() as usize + usize::from(bx as u8);
     if mode == REST_LENGTH_ONLY {
         let len = frame.argc.saturating_sub(payload as u16) as i32;
         if let Some(reg) = vm.regs.get_mut(slot) {

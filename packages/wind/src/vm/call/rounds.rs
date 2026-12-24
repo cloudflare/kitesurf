@@ -251,11 +251,12 @@ pub(crate) fn finish_round(
     host: &mut dyn HostHooks<Vm>,
     value: Value,
 ) -> Option<ReturnOutcome> {
-    let frame = vm.frames.last()?;
-    if frame.flags & (FRAME_IS_ROUND | FRAME_IS_INVOKE) != FRAME_IS_ROUND {
+    let packed = vm.frames.last()?.base_ret_flags();
+    let flags = (packed >> 48) as u16;
+    if flags & (FRAME_IS_ROUND | FRAME_IS_INVOKE) != FRAME_IS_ROUND {
         return None;
     }
-    let (reg_base, has_cold) = (frame.reg_base, frame.has_cold());
+    let (reg_base, has_cold) = (packed as u32, flags & FRAME_HAS_COLD != 0);
     Some(go_on(vm, host, reg_base, has_cold, value))
 }
 
@@ -538,7 +539,7 @@ fn go_on_cold(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Return
         return ReturnOutcome::Resumed;
     };
     let value = end_unusual(vm, frame, value);
-    let window = frame.reg_base as usize - STATE;
+    let window = frame.reg_base() as usize - STATE;
     let regs = state(vm, window);
     let (method, _) = unpack_method(regs[METHOD]);
     let pos = regs[POSITION].as_i32_unchecked();

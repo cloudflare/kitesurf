@@ -93,7 +93,7 @@ pub(crate) fn super_construct(
     let implicit = vm.heap.header(constructor).aux_u32 == 1;
     let forwarded: Vec<Value> = match frame {
         Some(frame) if implicit && args.is_empty() && frame.argc > 0 => {
-            let start = frame.reg_base as usize + 1;
+            let start = frame.reg_base() as usize + 1;
             let given = vm.regs.get(start..start + usize::from(frame.argc));
             given.unwrap_or(&[]).to_vec()
         }
@@ -109,14 +109,14 @@ pub(crate) fn super_construct(
     // The parent has run even when this was the second call, and only then is it an error.
     let this = match (captured, frame) {
         (Some(captured), _) => upvalue::read_upval(vm, running, captured.this),
-        (None, frame) => frame.and_then(|frame| vm.regs.get(frame.reg_base as usize).copied()),
+        (None, frame) => frame.and_then(|frame| vm.regs.get(frame.reg_base() as usize).copied()),
     };
     if this.is_some_and(|this| this.is_object()) {
         return Err(already_called());
     }
     if let Some(captured) = captured {
         upvalue::write_upval(vm, running, captured.this, value);
-    } else if let Some(slot) = frame.and_then(|f| vm.regs.get_mut(f.reg_base as usize)) {
+    } else if let Some(slot) = frame.and_then(|f| vm.regs.get_mut(f.reg_base() as usize)) {
         *slot = value;
     }
     // The constructor sets the fields itself after its own `super()`, but not after this one.
@@ -140,7 +140,7 @@ pub(super) fn push_field_init(vm: &mut Vm, instr_pc: u32) -> bool {
     let Some(init) = field_init(vm, frame.closure) else {
         return false;
     };
-    let object = vm.regs[frame.reg_base as usize];
+    let object = vm.regs[frame.reg_base() as usize];
     enter_field_init(vm, init, object, instr_pc)
 }
 
@@ -152,7 +152,7 @@ pub(super) fn init_fields(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, instr_pc: u
     let Some(init) = field_init(vm, frame.closure) else {
         return ExtOutcome::Unhandled;
     };
-    let object = vm.regs[frame.reg_base as usize];
+    let object = vm.regs[frame.reg_base() as usize];
     if enter_field_init(vm, init, object, instr_pc) {
         return ExtOutcome::Pushed;
     }

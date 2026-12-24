@@ -21,6 +21,25 @@ use super::{chunk_is_derived_ctor, instance};
 const LEAVES_LOOP: u16 =
     FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_IS_ASYNC | FRAME_HAS_PARKED;
 
+const _: () = assert!(
+    super::super::frame::CallFrame::new(
+        crate::value::ChunkId::new(core::num::NonZeroU32::MIN),
+        crate::value::ObjectId::new(core::num::NonZeroU32::MIN),
+        0,
+        u32::MAX,
+        NO_RESULT,
+        0,
+        LEAVES_LOOP,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+    .flags()
+        == LEAVES_LOOP
+);
+
 /// Returns `value` to a caller in the same loop, and tells the loop where to continue. `None`
 /// leaves everything as it was, and `return_value` takes over.
 #[inline(always)]
@@ -28,7 +47,10 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> Option<Resume> {
     let [.., _, frame] = vm.frames.as_slice() else {
         return None;
     };
-    let (flags, reg_base, ret_dst) = (frame.flags, frame.reg_base, frame.ret_dst);
+    let packed = frame.base_ret_flags();
+    let reg_base = packed as u32;
+    let ret_dst = (packed >> 32) as u16;
+    let flags = (packed >> 48) as u16;
     let value = if flags
         & (LEAVES_LOOP | FRAME_IS_ROUND | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_TRAP)
         != 0
@@ -48,8 +70,9 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> Option<Resume> {
         vm.frames.pop();
         value
     };
-    let caller = *vm.frames.last()?;
-    let resume = Resume::at(vm, &caller);
+    let regs = vm.regs.as_mut_ptr();
+    let caller = vm.frames.last()?;
+    let resume = Resume::at_regs(regs, caller);
     if ret_dst != NO_RESULT {
         resume.pin.set_reg(usize::from(ret_dst), value);
     }
@@ -63,7 +86,9 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
     let [.., caller, frame] = vm.frames.as_slice() else {
         return Value::EMPTY;
     };
-    let (flags, reg_base) = (frame.flags, frame.reg_base);
+    let packed = frame.base_ret_flags();
+    let reg_base = packed as u32;
+    let flags = (packed >> 48) as u16;
     if flags & FRAME_IS_ROUND != 0 {
         return if super::rounds::step_fast(vm, reg_base, flags, value) {
             Value::UNDEFINED
@@ -83,7 +108,7 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
             pop_unusual(vm, reg_base, answer)
         };
     }
-    let (cold_idx, chunk, caller_base) = (frame.cold_idx, frame.chunk, caller.reg_base);
+    let (cold_idx, chunk, caller_base) = (frame.cold_idx, frame.chunk, caller.reg_base());
     if flags & FRAME_HAS_COLD != 0
         && vm
             .cold_frames

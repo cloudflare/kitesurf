@@ -34,7 +34,7 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
     if depth >= caller.call_depth(limit) {
         return None;
     }
-    let caller_base = caller.reg_base as usize;
+    let caller_base = caller.reg_base() as usize;
     let window = caller_base + usize::from(a);
     let is_call = METHOD && Some(callee) == vm.intrinsics.function_call && argc <= 2;
     let (callee, new_argc) = if is_call {

@@ -557,7 +557,8 @@ pub(crate) fn finish_invoked(vm: &mut Vm) -> bool {
     let Some(frame) = vm.frames.last() else {
         return false;
     };
-    let (flags, reg_base) = (frame.flags, frame.reg_base);
+    let packed = frame.base_ret_flags();
+    let (reg_base, flags) = (packed as u32, (packed >> 48) as u16);
     if flags & (OTHER | FRAME_IS_INVOKE) != FRAME_IS_INVOKE || vm.open_upvals_top > reg_base {
         return false;
     }

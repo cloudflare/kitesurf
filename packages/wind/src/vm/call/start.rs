@@ -194,20 +194,20 @@ fn prepare<const STARTS: bool>(vm: &mut Vm, target: &Target, place: Place) -> Ca
     } else {
         0
     };
-    CallFrame {
-        chunk: target.chunk,
-        closure: target.closure,
-        pc: place.pc,
-        reg_base: place.base as u32,
-        ret_dst: place.ret_dst,
-        argc: place.argc.min(usize::from(u16::MAX)) as u16,
-        flags: place.flags | strict,
-        cold_idx: place.cold_idx,
-        reg_end: end as u32,
-        upvals_len: target.upvals_len,
-        upvals: target.upvals,
-        body: target.body,
-    }
+    CallFrame::new(
+        target.chunk,
+        target.closure,
+        place.pc,
+        place.base as u32,
+        place.ret_dst,
+        place.argc.min(usize::from(u16::MAX)) as u16,
+        place.flags | strict,
+        place.cold_idx,
+        end as u32,
+        target.upvals_len,
+        target.upvals,
+        target.body,
+    )
 }
 
 #[inline(always)]
@@ -257,7 +257,7 @@ pub(super) fn rewind_known(vm: &mut Vm, argc: usize, params: usize) {
         return;
     };
     frame.pc = 0;
-    let base = frame.reg_base as usize;
+    let base = frame.reg_base() as usize;
     #[cfg(test)]
     let end = frame.reg_end as usize;
     if argc < params {
@@ -295,10 +295,10 @@ pub(crate) fn restart_frame(vm: &mut Vm) {
     };
     let target = find_any(vm, stub.chunk, stub.closure);
     let place = Place {
-        ret_dst: stub.ret_dst,
-        flags: stub.flags,
+        ret_dst: stub.ret_dst(),
+        flags: stub.flags(),
         cold_idx: stub.cold_idx,
-        ..Place::new(stub.reg_base as usize, usize::from(stub.argc))
+        ..Place::new(stub.reg_base() as usize, usize::from(stub.argc))
     };
     let frame = prepare::<true>(vm, &target, place);
     if let Some(running) = vm.frames.last_mut() {

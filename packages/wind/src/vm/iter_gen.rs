@@ -471,7 +471,7 @@ fn run_prologue_frame_inner(
     cold.dynamic_env = Some(gen_id);
     vm.cold_frames.push(cold);
     if let Some(frame) = vm.frames.last_mut() {
-        frame.flags |= FRAME_HAS_COLD;
+        frame.add_flags(FRAME_HAS_COLD);
         frame.cold_idx = cold_idx;
     }
     while let RunStep::TierUpYield = vm.run_u32(host) {}

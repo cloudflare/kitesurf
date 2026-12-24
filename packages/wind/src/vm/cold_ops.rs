@@ -457,7 +457,7 @@ fn run_ext_inner(
             let Some(frame) = vm.frames.last().copied() else {
                 return unhandled();
             };
-            upvalue::close_scope_upvalues(vm, frame.reg_base, reg, args.payload);
+            upvalue::close_scope_upvalues(vm, frame.reg_base(), reg, args.payload);
             Ok(ExtOutcome::Continue)
         }
         ExtOp::GetIter | ExtOp::ForInStart => {

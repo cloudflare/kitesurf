@@ -416,20 +416,7 @@ fn execute_chunk_restores_roots_when_it_cannot_push_a_frame() {
         .alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY)
         .as_object()
         .expect("closure");
-    let frame = CallFrame {
-        chunk,
-        closure,
-        pc: 0,
-        reg_base: 0,
-        ret_dst: 0,
-        argc: 0,
-        flags: 0,
-        cold_idx: u16::MAX,
-        reg_end: 0,
-        upvals_len: 0,
-        upvals: 0,
-        body: 0,
-    };
+    let frame = CallFrame::new(chunk, closure, 0, 0, 0, 0, 0, u16::MAX, 0, 0, 0, 0);
     vm.frames.resize(MAX_CALL_DEPTH, frame);
     let before = vm.heap.roots.len();
     let error = vm

@@ -469,7 +469,7 @@ pub(crate) fn drop_note(vm: &mut Vm) {
 /// when the target or the assignment rules that out.
 #[inline(never)]
 pub(crate) fn finish_trap(vm: &mut Vm, frame: CallFrame, value: Value) -> Result<Value, JsError> {
-    let base = frame.reg_base as usize;
+    let base = frame.reg_base() as usize;
     let [target, name, assigned] = [3, 2, 1].map(|below| vm.regs[base - below]);
     drop_note(vm);
     let atom = Atom(name.as_i32().unwrap_or_default() as u32);
