@@ -518,22 +518,27 @@ fn parse_legacy_date_token(token: &str, fields: &mut LegacyFields) -> Option<()>
 
 #[cfg(feature = "local-date-parse")]
 #[optimize(size)]
-fn process_zone_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
+fn zone_offset_minutes(token: &str) -> Option<i32> {
     for prefix in ["gmt", "utc", "ut"] {
         if let Some(rest) = token
             .get(..prefix.len())
             .filter(|head| head.eq_ignore_ascii_case(prefix))
             .map(|_| &token[prefix.len()..])
         {
-            fields.offset_min = Some(if rest.is_empty() {
-                0
+            return if rest.is_empty() {
+                Some(0)
             } else {
-                parse_offset_token(rest)?
-            });
-            return Some(());
+                parse_offset_token(rest)
+            };
         }
     }
-    fields.offset_min = Some(named_zone(token)?);
+    named_zone(token)
+}
+
+#[cfg(feature = "local-date-parse")]
+#[optimize(size)]
+fn process_zone_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
+    fields.offset_min = Some(zone_offset_minutes(token)?);
     Some(())
 }
 
@@ -654,6 +659,86 @@ fn legacy_result(fields: LegacyFields, local_offset_ms: i32) -> Option<f64> {
 }
 
 #[cfg(feature = "local-date-parse")]
+fn next_fast_token<'a>(input: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let bytes = input.as_bytes();
+    while *pos < bytes.len() && (bytes[*pos].is_ascii_whitespace() || bytes[*pos] == b',') {
+        *pos += 1;
+    }
+    if *pos >= bytes.len() {
+        return None;
+    }
+    let start = *pos;
+    while *pos < bytes.len() && !bytes[*pos].is_ascii_whitespace() && bytes[*pos] != b',' {
+        *pos += 1;
+    }
+    core::str::from_utf8(&bytes[start..*pos]).ok()
+}
+
+#[cfg(feature = "local-date-parse")]
+type FastTime = ((u32, u32, u32, u32), Option<i32>);
+
+#[cfg(feature = "local-date-parse")]
+fn parse_fast_time_token(token: &str) -> Option<FastTime> {
+    let mut fields = LegacyFields::default();
+    process_time_token(token, &mut fields)?;
+    let time = (fields.hour?, fields.minute?, fields.second?, fields.millis?);
+    Some((time, fields.offset_min))
+}
+
+/// Fast path for `<Month> <Day> <Year> [time] [zone]` ASCII dates; bails to legacy.
+#[cfg(feature = "local-date-parse")]
+fn parse_fast_month_name(input: &str, local_offset_ms: i32) -> Option<f64> {
+    let mut pos = 0usize;
+    let first = next_fast_token(input, &mut pos)?;
+    let month = match month_index(first) {
+        Some(month) => month,
+        None if is_weekday_name(first) => month_index(next_fast_token(input, &mut pos)?)?,
+        None => return None,
+    };
+    let day_token = next_fast_token(input, &mut pos)?;
+    let (day, day_len) = classify_numeric_part(day_token)?;
+    if day_len > 2 || day == 0 || day > 31 {
+        return None;
+    }
+    let year = parse_ascii_u32(next_fast_token(input, &mut pos)?.as_bytes())?;
+    let mut time = (0u32, 0u32, 0u32, 0u32);
+    let mut offset_min: Option<i32> = None;
+    let mut next = next_fast_token(input, &mut pos);
+    if let Some(token) = next
+        && token.as_bytes().contains(&b':')
+    {
+        let (parsed, attached) = parse_fast_time_token(token)?;
+        time = parsed;
+        offset_min = attached;
+        next = next_fast_token(input, &mut pos);
+    }
+    if let Some(token) = next {
+        if token.as_bytes().contains(&b':') {
+            return None;
+        }
+        offset_min = Some(parse_offset_token(token).or_else(|| zone_offset_minutes(token))?);
+        next = next_fast_token(input, &mut pos);
+    }
+    if next.is_some() {
+        return None;
+    }
+    let (hour, minute, second, millis) = time;
+    if hour == 24 && (minute != 0 || second != 0 || millis != 0) {
+        return None;
+    }
+    let year = match year {
+        year @ 0..=49 => year + 2000,
+        year @ 50..=99 => year + 1900,
+        year => year,
+    };
+    let offset = match offset_min {
+        Some(minutes) => f64::from(minutes) * MS_PER_MINUTE,
+        None => f64::from(local_offset_ms),
+    };
+    Some(make_time_value(i64::from(year), month, day, time, offset))
+}
+
+#[cfg(feature = "local-date-parse")]
 fn parse_legacy(input: &str, local_offset_ms: i32) -> Option<f64> {
     let stripped = strip_comments(input);
     let mut fields = LegacyFields::default();
@@ -695,7 +780,9 @@ pub fn parse_date_with_offset(input: &str, local_tz_offset_ms: i32) -> f64 {
     }
     match parse_iso(trimmed, local_tz_offset_ms) {
         Some(value) => value,
-        None => parse_legacy(trimmed, local_tz_offset_ms).unwrap_or(f64::NAN),
+        None => parse_fast_month_name(trimmed, local_tz_offset_ms)
+            .or_else(|| parse_legacy(trimmed, local_tz_offset_ms))
+            .unwrap_or(f64::NAN),
     }
 }
 
