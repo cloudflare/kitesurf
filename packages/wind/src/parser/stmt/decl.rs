@@ -78,6 +78,7 @@ impl Parser<'_> {
     pub(crate) fn finish_function(&mut self, spec: FunctionSpec, saved: SavedContext) -> FnId {
         let mentions_arguments = self.mentions_arguments;
         let mentions_new_target = self.mentions_new_target;
+        let mentions_super = self.mentions_super;
         let has_direct_eval = self.has_direct_eval;
         let has_var = self.has_var;
         let mut lazy = self.function_lazy_bits(spec.lazy_allowed);
@@ -117,6 +118,7 @@ impl Parser<'_> {
             span: spec.span,
             mentions_arguments,
             mentions_new_target,
+            mentions_super,
             has_direct_eval,
             has_var,
             lazy,

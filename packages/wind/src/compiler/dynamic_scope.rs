@@ -20,6 +20,7 @@ enum ScopeAction {
     Typeof { dst: u8, arg_span: Span },
     Callee { base: u8 },
     Delete { dst: u8 },
+    Set { value: u8 },
 }
 
 /// One active dynamic `with` scope in a function frame.
@@ -224,37 +225,37 @@ impl<'a> Compiler<'a> {
             Some(scope) => scope,
             None => self.alloc_temp(span)?,
         };
+        let find_pc = self.ctx().code.len();
         self.emit_find_scope(atom, depth, scope, span)?;
-        let missing = self.new_label();
         let end = self.new_label();
-        self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, scope, missing, span);
+        let found_start = self.ctx().code.len();
         match action {
-            ScopeAction::Read { dst, at } => {
-                self.emit_scope_get(dst, scope, atom, span)?;
-                self.emit_jmp_label(end, span);
-                self.bind_label(missing);
-                self.emit_static_identifier(atom, at, span, dst)?;
-            }
-            ScopeAction::Typeof { dst, arg_span } => {
+            ScopeAction::Read { dst, .. } => self.emit_scope_get(dst, scope, atom, span)?,
+            ScopeAction::Typeof { dst, .. } => {
                 self.emit_scope_get(dst, scope, atom, span)?;
                 self.emit_ext(ExtOp::TypeOf, u16::from(dst), u32::from(dst), span);
-                self.emit_jmp_label(end, span);
-                self.bind_label(missing);
-                self.emit_static_typeof(atom, arg_span.start, arg_span, dst)?;
             }
             ScopeAction::Callee { base } => {
                 self.emit_scope_get(base, scope, atom, span)?;
                 self.emit_scope_this(scope, span);
-                self.emit_jmp_label(end, span);
-                self.bind_label(missing);
+            }
+            ScopeAction::Delete { dst } => self.emit_scope_delete(dst, scope, atom, span)?,
+            ScopeAction::Set { value } => self.emit_scope_set(value, scope, atom, span)?,
+        }
+        self.emit_jmp_label(end, span);
+        let skip = self.ctx().code.len() - found_start;
+        debug_assert!(skip > 0 && skip <= u8::MAX as usize);
+        self.ctx_mut().code[find_pc + 1] |= (skip as u32) << 24;
+        match action {
+            ScopeAction::Read { dst, at } => self.emit_static_identifier(atom, at, span, dst)?,
+            ScopeAction::Typeof { dst, arg_span } => {
+                self.emit_static_typeof(atom, arg_span.start, arg_span, dst)?;
+            }
+            ScopeAction::Callee { base } => {
                 self.emit_static_identifier(atom, span.start, span, base)?;
             }
-            ScopeAction::Delete { dst } => {
-                self.emit_scope_delete(dst, scope, atom, span)?;
-                self.emit_jmp_label(end, span);
-                self.bind_label(missing);
-                self.emit_static_delete_name(atom, dst, span)?;
-            }
+            ScopeAction::Delete { dst } => self.emit_static_delete_name(atom, dst, span)?,
+            ScopeAction::Set { value } => self.store_static_name(atom, value, span)?,
         }
         self.bind_label(end);
         self.free_temps(mark);
@@ -369,11 +370,15 @@ impl<'a> Compiler<'a> {
         value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let scope = self.find_target_scope(atom, span)?;
-        let result = self.store_in_scope(atom, scope, value_reg, span);
-        self.free_temps(mark);
-        result
+        if let Resolved::Dynamic { depth } = self.resolve_name(atom)? {
+            return self.emit_dynamic_action(
+                atom,
+                depth,
+                span,
+                ScopeAction::Set { value: value_reg },
+            );
+        }
+        self.store_static_name(atom, value_reg, span)
     }
 
     /// Loads the scope that holds `atom` now, because evaluating a value for it can delete or

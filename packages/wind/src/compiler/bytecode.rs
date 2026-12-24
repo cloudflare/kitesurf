@@ -513,6 +513,7 @@ pub(crate) const SPREAD_REST_MODE: u8 = 2;
 
 /// Operand of `CmpPrimJmp` that matches `undefined` and `null`, as `== null` does.
 pub(crate) const PRIM_NULLISH: u16 = 6;
+pub(crate) const PRIM_STRICT_NULLISH: u16 = 7;
 /// From here on the operand of `CmpPrimJmp` numbers a type in the order of `TYPE_NAMES`. Scripts
 /// ask for the type of a value to test it, and need no string for that.
 pub(crate) const PRIM_TYPE: u16 = 8;

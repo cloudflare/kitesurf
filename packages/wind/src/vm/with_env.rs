@@ -189,6 +189,22 @@ pub(super) fn skip_empty_scope(vm: &mut Vm, base: usize, args: ExtArgs) -> bool 
     true
 }
 
+pub(crate) fn skip_empty_scope_step(
+    vm: &mut Vm,
+    base: usize,
+    word: u32,
+    payload: u32,
+) -> Option<core::num::NonZeroI32> {
+    let args = ExtArgs {
+        arg0: (word >> 16) as u16,
+        payload,
+    };
+    if !skip_empty_scope(vm, base, args) {
+        return None;
+    }
+    core::num::NonZeroI32::new(2 + (payload >> 24) as i32)
+}
+
 #[optimize(size)]
 fn find_binding(
     vm: &mut Vm,
@@ -266,7 +282,9 @@ fn push_scope(
         new_variable_object(vm)
     } else {
         let raw = read_reg(vm, base, object_reg);
-        to_object(vm, host, raw)?
+        let obj = to_object(vm, host, raw)?;
+        vm.has_dynamic_binding = true;
+        obj
     };
     let parent = source_node(vm, base, args.b1()).unwrap_or(Value::UNDEFINED);
     vm.root_temp(obj);
@@ -282,12 +300,17 @@ fn find_scope(
     host: &mut dyn HostHooks<Vm>,
     base: usize,
     args: ExtArgs,
+    instr_pc: u32,
+    pc: &mut u32,
 ) -> Result<(), JsError> {
     let dst = args.reg0();
     let source = (args.arg0 >> 8) as u8;
     let atom = op_atom(vm, args.atom16())?;
     let found = find_binding(vm, host, base, source, args.b2(), atom)?;
     write_reg(vm, base, dst, found.unwrap_or(Value::UNDEFINED));
+    if found.is_none() {
+        *pc = instr_pc + 2 + u32::from(args.b3());
+    }
     Ok(())
 }
 
@@ -374,6 +397,7 @@ fn variable_scope(vm: &mut Vm, base: usize, args: ExtArgs) -> Result<(), JsError
         vm.root_temp(obj);
         vm.root_temp(parent);
         if let Some(raw) = variable_dict_raw(vm, obj) {
+            vm.has_dynamic_binding = true;
             if declare
                 && let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw)
                 && dict.get(atom).is_none()
@@ -427,10 +451,12 @@ pub(super) fn scope_op(
     base: usize,
     op: ExtOp,
     args: ExtArgs,
+    instr_pc: u32,
+    pc: &mut u32,
 ) -> Step {
     let result = match op {
         ExtOp::PushScope => push_scope(vm, host, base, args),
-        ExtOp::FindScope => find_scope(vm, host, base, args),
+        ExtOp::FindScope => find_scope(vm, host, base, args, instr_pc, pc),
         ExtOp::ScopeGet => scope_get(vm, host, base, args),
         ExtOp::ScopeSet => scope_set(vm, host, base, args),
         ExtOp::ScopeThis => scope_this(vm, base, args),
@@ -856,6 +882,38 @@ mod tests {
         assert_eq!(
             eval_fresh(with_source).expect("eval with variable object"),
             "w|g|proxy|true|ta|4|nested"
+        );
+    }
+
+    #[test]
+    fn find_scope_fast_path_transitions_and_callee_this() {
+        let source = r#"
+            var g_val = "global";
+            function sloppyThis() { return this === globalThis; }
+            function strictThis() { "use strict"; return this === undefined; }
+            function makeEmptyOther() {
+                var r;
+                eval("r = () => g_val;");
+                return r;
+            }
+            var b = makeEmptyOther();
+            function runTest() {
+                var r, c1, c2, t1, t2;
+                eval("r = () => g_val; c1 = () => sloppyThis(); c2 = () => strictThis(); \
+                    t1 = () => typeof g_val; t2 = () => typeof never_declared_xyz;");
+                var out1 = [r(), c1(), c2(), t1(), t2(), b()].join(",");
+                eval('var g_val = "shadowed";');
+                var out2 = [r(), b()].join(",");
+                var w_res;
+                var w_obj = { x: "with_x", fn() { return this.x; } };
+                with (w_obj) { w_res = [x, fn(), sloppyThis(), strictThis()].join(","); }
+                return [out1, out2, w_res].join("|");
+            }
+            runTest()
+        "#;
+        assert_eq!(
+            eval_fresh(source).expect("find_scope fast path"),
+            "global,true,true,string,undefined,global|shadowed,global|with_x,with_x,true,true"
         );
     }
 }

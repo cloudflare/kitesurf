@@ -352,6 +352,7 @@ pub struct Vm {
     pub proposals: bool,
     /// Whether `Atomics.wait` may stop this thread. A window must not, but a worker may.
     pub can_block: bool,
+    pub(crate) has_dynamic_binding: bool,
 }
 
 impl Default for Vm {
@@ -430,6 +431,7 @@ impl Vm {
             private_names: private_ops::PrivateNames::default(),
             proposals: false,
             can_block: true,
+            has_dynamic_binding: false,
         }
     }
 
