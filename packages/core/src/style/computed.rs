@@ -98,17 +98,14 @@ fn grid_template_resolved(doc: &WaveDoc, node_id: NodeId, columns: bool) -> Opti
     } else {
         &info.row_sizes
     };
-    let content = if columns {
-        let width = border.width;
-        let padding = style.padding()[1].resolve_or_zero(Some(width))
-            + style.padding()[3].resolve_or_zero(Some(width));
-        (width - padding - style.border[1] - style.border[3]).max(0.0)
+    let (extent, start, end) = if columns {
+        (border.width, 1, 3)
     } else {
-        let height = border.height;
-        let padding = style.padding()[0].resolve_or_zero(Some(height))
-            + style.padding()[2].resolve_or_zero(Some(height));
-        (height - padding - style.border[0] - style.border[2]).max(0.0)
+        (border.height, 0, 2)
     };
+    let padding = style.padding()[start].resolve_or_zero(Some(extent))
+        + style.padding()[end].resolve_or_zero(Some(extent));
+    let content = (extent - padding - style.border[start] - style.border[end]).max(0.0);
     let gap = if columns {
         style.column_gap().resolve(content).max(0.0)
     } else {
@@ -196,11 +193,8 @@ fn area_extent(style: &BoxStyle, columns: bool) -> usize {
         grid.areas
             .iter()
             .map(|area| {
-                if columns {
-                    area.col_end.saturating_sub(1) as usize
-                } else {
-                    area.row_end.saturating_sub(1) as usize
-                }
+                let end = if columns { area.col_end } else { area.row_end };
+                end.saturating_sub(1) as usize
             })
             .max()
             .unwrap_or(0)

@@ -617,17 +617,22 @@ fn svg_node_bbox(
         let Some(rect) = svg_node_bbox(doc, tree, host, child_id, depth + 1, clipped) else {
             continue;
         };
-        union = Some(match union {
-            None => rect,
-            Some(current) => usvg::Rect::from_ltrb(
-                current.left().min(rect.left()),
-                current.top().min(rect.top()),
-                current.right().max(rect.right()),
-                current.bottom().max(rect.bottom()),
-            )?,
-        });
+        union_usvg_rect(&mut union, rect)?;
     }
     union
+}
+
+fn union_usvg_rect(union: &mut Option<usvg::Rect>, rect: usvg::Rect) -> Option<()> {
+    *union = Some(match *union {
+        None => rect,
+        Some(current) => usvg::Rect::from_ltrb(
+            current.left().min(rect.left()),
+            current.top().min(rect.top()),
+            current.right().max(rect.right()),
+            current.bottom().max(rect.bottom()),
+        )?,
+    });
+    Some(())
 }
 
 fn svg_clip_path_bbox(clip: &usvg::ClipPath) -> Option<usvg::Rect> {
@@ -642,15 +647,7 @@ fn svg_clip_path_bbox(clip: &usvg::ClipPath) -> Option<usvg::Rect> {
         let Some(rect) = child.abs_bounding_box() else {
             continue;
         };
-        union = Some(match union {
-            None => rect,
-            Some(current) => usvg::Rect::from_ltrb(
-                current.left().min(rect.left()),
-                current.top().min(rect.top()),
-                current.right().max(rect.right()),
-                current.bottom().max(rect.bottom()),
-            )?,
-        });
+        union_usvg_rect(&mut union, rect)?;
     }
     union
 }

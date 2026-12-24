@@ -1113,6 +1113,14 @@ pub fn scene_to_ansi(scene: &[u8], cols: u32, rows: u32, cell_w: f32, cell_h: f3
     grid.render_ansi()
 }
 
+fn grid_image(img: &peniko::ImageData) -> Rc<GridImage> {
+    Rc::new(GridImage {
+        width: img.width,
+        height: img.height,
+        rgba: img.data.clone(),
+    })
+}
+
 pub fn inline_images(scene: &[u8]) -> HashMap<u64, Rc<GridImage>> {
     use crate::paint::scene_decode::{parse_header, parse_resources};
     let Ok(header) = parse_header(scene) else {
@@ -1123,16 +1131,7 @@ pub fn inline_images(scene: &[u8]) -> HashMap<u64, Rc<GridImage>> {
     };
     crate::paint::scene_replay::decode_inline_images(&mut res)
         .into_iter()
-        .map(|(hash, img)| {
-            (
-                hash,
-                Rc::new(GridImage {
-                    width: img.width,
-                    height: img.height,
-                    rgba: img.data.clone(),
-                }),
-            )
-        })
+        .map(|(hash, img)| (hash, grid_image(&img)))
         .collect()
 }
 
@@ -1191,16 +1190,7 @@ impl TtyImages {
         let mut out: HashMap<u64, Rc<GridImage>> = self
             .store
             .images_iter()
-            .map(|(hash, img)| {
-                (
-                    *hash,
-                    Rc::new(GridImage {
-                        width: img.width,
-                        height: img.height,
-                        rgba: img.data.clone(),
-                    }),
-                )
-            })
+            .map(|(hash, img)| (*hash, grid_image(img)))
             .collect();
         out.extend(inline_images(scene));
         out

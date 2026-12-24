@@ -154,6 +154,19 @@ enum ClipShape {
     Ellipse { center: Point, radii: (f64, f64) },
 }
 
+fn path_from_points(points: impl Iterator<Item = Point>) -> BezPath {
+    let mut path = BezPath::new();
+    for (index, point) in points.enumerate() {
+        if index == 0 {
+            path.move_to(point);
+        } else {
+            path.line_to(point);
+        }
+    }
+    path.close_path();
+    path
+}
+
 fn clip_shape_contains(shape: &ClipShape, transform: Affine, point: Point) -> bool {
     match shape {
         ClipShape::Path(path) => (transform * path).contains(point),
@@ -210,17 +223,10 @@ fn clip_shape_path(doc: &Document, node: NodeId) -> Option<ClipShape> {
         if coords.len() < 6 {
             return None;
         }
-        let mut path = BezPath::new();
-        for pair in coords.chunks_exact(2) {
-            let point = Point::new(pair[0], pair[1]);
-            if path.elements().is_empty() {
-                path.move_to(point);
-            } else {
-                path.line_to(point);
-            }
-        }
-        path.close_path();
-        Some(ClipShape::Path(path))
+        let points = coords
+            .chunks_exact(2)
+            .map(|pair| Point::new(pair[0], pair[1]));
+        Some(ClipShape::Path(path_from_points(points)))
     } else {
         None
     }
@@ -483,19 +489,12 @@ fn shape_contains(shape: &BasicShape, rect: PhysicalRect, point: Point) -> Optio
             if polygon.coordinates.len() < 3 {
                 return Some(false);
             }
-            let mut path = BezPath::new();
-            for (index, coord) in polygon.coordinates.iter().enumerate() {
+            let points = polygon.coordinates.iter().map(|coord| {
                 let x = rect.x + coord.0.resolve(Length::new(rect.width)).px();
                 let y = rect.y + coord.1.resolve(Length::new(rect.height)).px();
-                let vertex = Point::new(f64::from(x), f64::from(y));
-                if index == 0 {
-                    path.move_to(vertex);
-                } else {
-                    path.line_to(vertex);
-                }
-            }
-            path.close_path();
-            Some(path.contains(point))
+                Point::new(f64::from(x), f64::from(y))
+            });
+            Some(path_from_points(points).contains(point))
         }
         BasicShape::PathOrShape(_) => None,
     }

@@ -202,6 +202,51 @@ struct ScreenshotReplay<'a> {
 }
 
 #[cfg(feature = "blitz")]
+enum ResolvedPaint {
+    Solid(peniko::Color),
+    Gradient(peniko::Gradient),
+    Image(peniko::ImageBrush),
+}
+
+#[cfg(feature = "blitz")]
+impl ResolvedPaint {
+    fn resolve(
+        paint: &crate::paint::scene_decode::DecodedPaint,
+        images: &std::collections::HashMap<u64, peniko::ImageData>,
+    ) -> Option<Self> {
+        use crate::paint::scene_decode::DecodedPaint;
+        match paint {
+            DecodedPaint::Solid { r, g, b, a } => Some(ResolvedPaint::Solid(
+                peniko::Color::from_rgba8(*r, *g, *b, *a),
+            )),
+            DecodedPaint::Gradient(g) => Some(ResolvedPaint::Gradient(g.to_peniko_gradient())),
+            DecodedPaint::Image { content_hash } => images.get(content_hash).map(|image| {
+                ResolvedPaint::Image(peniko::ImageBrush {
+                    image: image.clone(),
+                    sampler: image_sampler(),
+                })
+            }),
+            DecodedPaint::Pattern { .. } => None,
+        }
+    }
+
+    fn as_ref(&self) -> anyrender::PaintRef<'_> {
+        match self {
+            ResolvedPaint::Solid(color) => anyrender::PaintRef::Solid(*color),
+            ResolvedPaint::Gradient(gradient) => anyrender::PaintRef::Gradient(gradient),
+            ResolvedPaint::Image(brush) => anyrender::PaintRef::Image(brush.as_ref()),
+        }
+    }
+
+    fn brush_transform(&self, transform: Option<kurbo::Affine>) -> Option<kurbo::Affine> {
+        match self {
+            ResolvedPaint::Solid(_) => None,
+            _ => transform,
+        }
+    }
+}
+
+#[cfg(feature = "blitz")]
 impl ScreenshotReplay<'_> {
     fn take_aa(&mut self) -> anyrender::AntiAliasing {
         if std::mem::take(&mut self.aliased) {
@@ -220,36 +265,11 @@ impl ScreenshotReplay<'_> {
         path: &impl kurbo::Shape,
         aa: anyrender::AntiAliasing,
     ) {
-        use crate::paint::scene_decode::DecodedPaint;
-        use peniko::ImageBrush;
-        match paint {
-            DecodedPaint::Solid { r, g, b, a } => {
-                self.scene.fill(
-                    rule,
-                    t,
-                    peniko::Color::from_rgba8(*r, *g, *b, *a),
-                    None,
-                    path,
-                    aa,
-                );
-            }
-            DecodedPaint::Gradient(g) => {
-                let gradient = g.to_peniko_gradient();
-                self.scene
-                    .fill(rule, t, &gradient, brush_transform, path, aa);
-            }
-            DecodedPaint::Image { content_hash } => {
-                if let Some(image) = self.images.get(content_hash) {
-                    let brush = ImageBrush {
-                        image: image.clone(),
-                        sampler: image_sampler(),
-                    };
-                    self.scene
-                        .fill(rule, t, brush.as_ref(), brush_transform, path, aa);
-                }
-            }
-            DecodedPaint::Pattern { .. } => {}
-        }
+        let Some(brush) = ResolvedPaint::resolve(paint, self.images) else {
+            return;
+        };
+        let bt = brush.brush_transform(brush_transform);
+        self.scene.fill(rule, t, brush.as_ref(), bt, path, aa);
     }
 }
 
@@ -352,8 +372,7 @@ impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
         paint: crate::paint::scene_decode::DecodedPaint,
         path: &[crate::paint::scene_decode::DecodedPathEl],
     ) {
-        use crate::paint::scene_decode::{DecodedCap, DecodedJoin, DecodedPaint};
-        use peniko::ImageBrush;
+        use crate::paint::scene_decode::{DecodedCap, DecodedJoin};
         let kcap = match cap {
             DecodedCap::Butt => kurbo::Cap::Butt,
             DecodedCap::Round => kurbo::Cap::Round,
@@ -373,35 +392,13 @@ impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
         }
         fill_bez_path(&mut self.path, path);
         let t = affine(transform);
-        let bt = brush_transform.map(affine);
         let aa = self.take_aa();
-        match &paint {
-            DecodedPaint::Solid { r, g, b, a } => {
-                self.scene.stroke(
-                    &style,
-                    t,
-                    peniko::Color::from_rgba8(*r, *g, *b, *a),
-                    None,
-                    &self.path,
-                    aa,
-                );
-            }
-            DecodedPaint::Gradient(g) => {
-                let gradient = g.to_peniko_gradient();
-                self.scene.stroke(&style, t, &gradient, bt, &self.path, aa);
-            }
-            DecodedPaint::Image { content_hash } => {
-                if let Some(image) = self.images.get(content_hash) {
-                    let brush = ImageBrush {
-                        image: image.clone(),
-                        sampler: image_sampler(),
-                    };
-                    self.scene
-                        .stroke(&style, t, brush.as_ref(), bt, &self.path, aa);
-                }
-            }
-            DecodedPaint::Pattern { .. } => {}
-        }
+        let Some(brush) = ResolvedPaint::resolve(&paint, self.images) else {
+            return;
+        };
+        let bt = brush.brush_transform(brush_transform.map(affine));
+        self.scene
+            .stroke(&style, t, brush.as_ref(), bt, &self.path, aa);
     }
 
     fn on_glyph_run(
@@ -1034,6 +1031,28 @@ impl Drop for RetainedJpegInput<'_> {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn stage_alpha_pixels(
+    pixels: &mut [[u8; RGBA_BYTES_PER_PIXEL]],
+    processed: usize,
+    backup: &mut Vec<u8>,
+    buffer_len: usize,
+) -> bool {
+    for (pixel, px) in pixels.iter_mut().enumerate() {
+        if px[3] == 255 {
+            continue;
+        }
+        if backup.len().saturating_add(JPEG_ALPHA_BACKUP_RECORD_BYTES) > buffer_len {
+            return false;
+        }
+        let byte_offset = processed + pixel * RGBA_BYTES_PER_PIXEL;
+        backup.extend_from_slice(&(byte_offset as u32).to_le_bytes());
+        backup.extend_from_slice(&px[..3]);
+        composite_rgba_pixel_over_white(px);
+    }
+    true
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn composite_rgba_over_white_sparse(buffer: &mut [u8], backup: &mut Vec<u8>) -> bool {
     let buffer_len = buffer.len();
     if buffer_len > u32::MAX as usize {
@@ -1048,48 +1067,16 @@ fn composite_rgba_over_white_sparse(buffer: &mut [u8], backup: &mut Vec<u8>) -> 
             processed += RGBA_SCAN_BLOCK_BYTES;
             continue;
         }
-        for (pixel, px) in block
-            .as_chunks_mut::<RGBA_BYTES_PER_PIXEL>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            if px[3] == 255 {
-                continue;
-            }
-            if backup.len().saturating_add(JPEG_ALPHA_BACKUP_RECORD_BYTES) > buffer_len {
-                sparse = false;
-                break;
-            }
-            let byte_offset = processed + pixel * RGBA_BYTES_PER_PIXEL;
-            backup.extend_from_slice(&(byte_offset as u32).to_le_bytes());
-            backup.extend_from_slice(&px[..3]);
-            composite_rgba_pixel_over_white(px);
-        }
-        if !sparse {
+        let pixels = block.as_chunks_mut::<RGBA_BYTES_PER_PIXEL>().0;
+        if !stage_alpha_pixels(pixels, processed, backup, buffer_len) {
+            sparse = false;
             break;
         }
         processed += RGBA_SCAN_BLOCK_BYTES;
     }
     if sparse {
-        for (pixel, px) in remainder
-            .as_chunks_mut::<RGBA_BYTES_PER_PIXEL>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            if px[3] == 255 {
-                continue;
-            }
-            if backup.len().saturating_add(JPEG_ALPHA_BACKUP_RECORD_BYTES) > buffer_len {
-                sparse = false;
-                break;
-            }
-            let byte_offset = processed + pixel * RGBA_BYTES_PER_PIXEL;
-            backup.extend_from_slice(&(byte_offset as u32).to_le_bytes());
-            backup.extend_from_slice(&px[..3]);
-            composite_rgba_pixel_over_white(px);
-        }
+        let pixels = remainder.as_chunks_mut::<RGBA_BYTES_PER_PIXEL>().0;
+        sparse = stage_alpha_pixels(pixels, processed, backup, buffer_len);
     }
 
     if !sparse {

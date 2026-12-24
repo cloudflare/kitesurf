@@ -739,6 +739,19 @@ fn changed_area(doc: &mut WaveDoc, flags: Damage, is_list_complete: bool) -> Dam
     area
 }
 
+fn push_all_elements(dom: &wave_dom::Document, out: &mut Vec<NodeId>, overflow: &mut bool) {
+    for (id, _) in dom.iter_nodes() {
+        if dom.element(id).is_none() {
+            continue;
+        }
+        if out.len() >= SCREENCAST_DAMAGE_CAP {
+            *overflow = true;
+            break;
+        }
+        out.push(id);
+    }
+}
+
 fn wave_damage_summary(doc: &mut WaveDoc, _fan: &mut DamageFanout) -> DamageSummary {
     let resolved = doc.pending_summary_damage | doc.last_resolve_damage;
     let flags = resolved | doc.dom.take_damage();
@@ -771,16 +784,11 @@ fn wave_damage_summary(doc: &mut WaveDoc, _fan: &mut DamageFanout) -> DamageSumm
                 &mut summary.layout_overflow,
             );
         } else {
-            for (id, _) in doc.dom.iter_nodes() {
-                if doc.dom.element(id).is_none() {
-                    continue;
-                }
-                if summary.layout_nodes.len() >= SCREENCAST_DAMAGE_CAP {
-                    summary.layout_overflow = true;
-                    break;
-                }
-                summary.layout_nodes.push(id);
-            }
+            push_all_elements(
+                &doc.dom,
+                &mut summary.layout_nodes,
+                &mut summary.layout_overflow,
+            );
         }
     } else if flags.contains(Damage::PAINT) {
         let is_named = !(doc.last_resolve_paint_nodes.is_empty() && doc.repainted_nodes.is_empty());
@@ -804,16 +812,11 @@ fn wave_damage_summary(doc: &mut WaveDoc, _fan: &mut DamageFanout) -> DamageSumm
                 &mut summary.ink_overflow,
             );
         } else {
-            for (id, _) in doc.dom.iter_nodes() {
-                if doc.dom.element(id).is_none() {
-                    continue;
-                }
-                if summary.paint_nodes.len() >= SCREENCAST_DAMAGE_CAP {
-                    summary.paint_overflow = true;
-                    break;
-                }
-                summary.paint_nodes.push(id);
-            }
+            push_all_elements(
+                &doc.dom,
+                &mut summary.paint_nodes,
+                &mut summary.paint_overflow,
+            );
         }
     }
     clear_damaged_nodes(doc);

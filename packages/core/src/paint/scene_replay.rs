@@ -28,7 +28,7 @@ use peniko::{BlendMode, Fill, ImageBrush};
 #[cfg(feature = "scene-rasterizer-wasm")]
 use wasm_bindgen::prelude::*;
 
-use crate::paint::scene_decode::{self, DecodedResources, ResourceKind};
+use crate::paint::scene_decode::{self, u32_le, u64_le, DecodedResources, ResourceKind};
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use crate::paint::scene_decode::{
     affine, compose_from_u8, fill_bez_path, image_sampler, mix_from_u8, DecodedBoxShadow,
@@ -2817,18 +2817,6 @@ fn replay_pdf_page(
     }
     surface.pop();
     Ok(())
-}
-
-fn u32_le(b: &[u8]) -> u32 {
-    let mut buf = [0u8; 4];
-    buf.copy_from_slice(&b[0..4]);
-    u32::from_le_bytes(buf)
-}
-
-fn u64_le(b: &[u8]) -> u64 {
-    let mut buf = [0u8; 8];
-    buf.copy_from_slice(&b[0..8]);
-    u64::from_le_bytes(buf)
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]

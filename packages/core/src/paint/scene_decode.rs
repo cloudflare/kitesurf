@@ -19,16 +19,15 @@ use kurbo::Point;
 
 use crate::paint::scene_record::{
     fx_hash_u64, FILTER_COLOR_MATRIX, FILTER_DROP_SHADOW, FILTER_GAUSSIAN_BLUR,
-    FONT_METADATA_BYTES, FONT_METADATA_HASH_BYTES, GLYPH_TEXT_RANGE_BYTES, HEADER_MAGIC,
-    HEADER_SIZE, MAX_PATTERN_DEPTH, PAINT_GRADIENT, PAINT_IMAGE, PAINT_PATTERN, PAINT_SAME_AS_PREV,
-    PAINT_SOLID, PATH_CLOSE, PATH_CURVE, PATH_END_TAG, PATH_LINE, PATH_MOVE, PATH_PREC_F32,
-    PATH_PREC_Q3, PATH_PREC_RECT_F32, PATH_PREC_RECT_Q3, PATH_QUAD, Q3_PIXELS_PER_UNIT,
-    RES_KIND_FONT_METADATA, RES_KIND_GLYPH_OUTLINE, RES_KIND_IMAGE, SCENE_RESOURCE_COUNT_BYTES,
-    TAG_ALIASED, TAG_BACKDROP_FILTER, TAG_BOX_SHADOW, TAG_FILL, TAG_GLYPH_RUN,
-    TAG_GLYPH_RUN_COMPACT, TAG_GLYPH_TEXT, TAG_LAYER_FILTER, TAG_PART, TAG_POP_LAYER,
-    TAG_PUSH_CLIP_LAYER, TAG_PUSH_LAYER, TAG_PUSH_MASK_LAYER, TAG_RECT_CLIP, TAG_SCENE_META,
-    TAG_STROKE, TAG_TEXT_RUN, TXFORM_FULL, TXFORM_IDENTITY, TXFORM_SAME_AS_PREV,
-    TXFORM_TRANSLATE_F32, TXFORM_TRANSLATE_Q3, WIRE_VERSION,
+    FONT_METADATA_BYTES, FONT_METADATA_HASH_BYTES, GLYPH_TEXT_RANGE_BYTES, HEADER_MAGIC, HEADER_SIZE, MAX_PATTERN_DEPTH,
+    PAINT_GRADIENT, PAINT_IMAGE, PAINT_PATTERN, PAINT_SAME_AS_PREV, PAINT_SOLID, PATH_CLOSE,
+    PATH_CURVE, PATH_END_TAG, PATH_LINE, PATH_MOVE, PATH_PREC_F32, PATH_PREC_Q3,
+    PATH_PREC_RECT_F32, PATH_PREC_RECT_Q3, PATH_QUAD, Q3_PIXELS_PER_UNIT, RES_KIND_FONT_METADATA,
+    RES_KIND_GLYPH_OUTLINE, RES_KIND_IMAGE, SCENE_RESOURCE_COUNT_BYTES, TAG_ALIASED,
+    TAG_BACKDROP_FILTER, TAG_BOX_SHADOW, TAG_FILL, TAG_GLYPH_RUN, TAG_GLYPH_RUN_COMPACT,
+    TAG_GLYPH_TEXT, TAG_LAYER_FILTER, TAG_PART, TAG_POP_LAYER, TAG_PUSH_CLIP_LAYER, TAG_PUSH_LAYER,
+    TAG_PUSH_MASK_LAYER, TAG_RECT_CLIP, TAG_SCENE_META, TAG_STROKE, TAG_TEXT_RUN, TXFORM_FULL,
+    TXFORM_IDENTITY, TXFORM_SAME_AS_PREV, TXFORM_TRANSLATE_F32, TXFORM_TRANSLATE_Q3, WIRE_VERSION,
 };
 
 /// Error returned when a KSC0 scene stream cannot be decoded.
@@ -50,51 +49,40 @@ impl std::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DecodeError::ShortHeader { got } => {
-                write!(
-                    f,
-                    "scene header short: got {} bytes, need {}",
-                    got, HEADER_SIZE
-                )
+                write!(f, "scene header short: got {got} bytes, need {HEADER_SIZE}")
             }
             DecodeError::BadMagic { got } => {
                 write!(
                     f,
-                    "scene header magic mismatch: got {:?}, want {:?}",
-                    got, HEADER_MAGIC
+                    "scene header magic mismatch: got {got:?}, want {HEADER_MAGIC:?}"
                 )
             }
             DecodeError::UnsupportedVersion { got, want } => {
                 write!(
                     f,
-                    "scene wire version {} unsupported (this build handles {})",
-                    got, want
+                    "scene wire version {got} unsupported (this build handles {want})"
                 )
             }
             DecodeError::UnexpectedEof { offset, needed } => {
                 write!(
                     f,
-                    "scene truncated at offset {}: needed {} more bytes",
-                    offset, needed
+                    "scene truncated at offset {offset}: needed {needed} more bytes"
                 )
             }
             DecodeError::UnknownOpTag { offset, tag } => {
-                write!(f, "unknown op tag 0x{:02x} at offset {}", tag, offset)
+                write!(f, "unknown op tag 0x{tag:02x} at offset {offset}")
             }
             DecodeError::UnknownPathTag { offset, tag } => {
-                write!(f, "unknown path el tag 0x{:02x} at offset {}", tag, offset)
+                write!(f, "unknown path el tag 0x{tag:02x} at offset {offset}")
             }
             DecodeError::UnknownPaintTag { offset, tag } => {
-                write!(f, "unknown paint tag 0x{:02x} at offset {}", tag, offset)
+                write!(f, "unknown paint tag 0x{tag:02x} at offset {offset}")
             }
             DecodeError::UnknownPartMarker { offset, marker } => {
-                write!(
-                    f,
-                    "unknown part marker 0x{:02x} at offset {}",
-                    marker, offset
-                )
+                write!(f, "unknown part marker 0x{marker:02x} at offset {offset}")
             }
             DecodeError::InvalidGlyphText { offset } => {
-                write!(f, "invalid glyph text at offset {}", offset)
+                write!(f, "invalid glyph text at offset {offset}")
             }
         }
     }
@@ -242,7 +230,7 @@ impl DecodedGradient {
     pub fn to_peniko_gradient(&self) -> peniko::Gradient {
         use peniko::color::HueDirection;
         use peniko::{
-            Color, Extend, Gradient, GradientKind, InterpolationAlphaSpace, LinearGradientPosition,
+            Extend, Gradient, GradientKind, InterpolationAlphaSpace, LinearGradientPosition,
             RadialGradientPosition, SweepGradientPosition,
         };
         let kind = match self.kind {
@@ -315,7 +303,6 @@ impl DecodedGradient {
                 color: dyn_color,
             });
         }
-        let _ = Color::TRANSPARENT;
         g
     }
 }
@@ -788,14 +775,7 @@ fn walk_resource_table<'a>(
             needed: count_bytes,
         });
     }
-    let mut cur = Cursor {
-        buf: bytes,
-        pos: off,
-        last_transform: None,
-        last_paint: None,
-        #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-        last_paint_opaque: None,
-    };
+    let mut cur = Cursor::new(bytes, off);
     let count = cur.read_u32()? as usize;
     for _ in 0..count {
         let hash = cur.read_u64()?;
@@ -965,22 +945,36 @@ fn rect_to_path_els(r: [f32; 4]) -> [DecodedPathEl; 5] {
     ]
 }
 
-/// Reads the leading `TAG_SCENE_META` flags word if present at the start of the op stream.
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-pub(crate) fn peek_scene_meta(bytes: &[u8], header: &SceneHeader) -> Option<u32> {
-    let op_stream_end = if header.resource_offset != 0 {
+/// Validates and returns the end offset of the framed op stream.
+fn op_stream_end(bytes: &[u8], header: &SceneHeader) -> Result<usize, DecodeError> {
+    let end = if header.resource_offset != 0 {
         header.resource_offset as usize
     } else {
         bytes.len()
     };
-    if op_stream_end > bytes.len() || op_stream_end < HEADER_SIZE + 5 {
+    if end < HEADER_SIZE {
+        return Err(DecodeError::UnexpectedEof {
+            offset: end,
+            needed: HEADER_SIZE - end,
+        });
+    }
+    if end > bytes.len() {
+        return Err(DecodeError::UnexpectedEof {
+            offset: bytes.len(),
+            needed: end - bytes.len(),
+        });
+    }
+    Ok(end)
+}
+
+/// Reads the leading `TAG_SCENE_META` flags word if present at the start of the op stream.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+pub(crate) fn peek_scene_meta(bytes: &[u8], header: &SceneHeader) -> Option<u32> {
+    let end = op_stream_end(bytes, header).ok()?;
+    if end < HEADER_SIZE + 5 || bytes[HEADER_SIZE] != TAG_SCENE_META {
         return None;
     }
-    if bytes[HEADER_SIZE] == TAG_SCENE_META {
-        Some(u32_le(&bytes[HEADER_SIZE + 1..HEADER_SIZE + 5]))
-    } else {
-        None
-    }
+    Some(u32_le(&bytes[HEADER_SIZE + 1..HEADER_SIZE + 5]))
 }
 
 /// Decodes a framed KSC0 scene into `visitor`.
@@ -988,24 +982,8 @@ pub(crate) fn peek_scene_meta(bytes: &[u8], header: &SceneHeader) -> Option<u32>
 /// which also stops each visitor callback from being inlined into every arm of the loop.
 pub fn decode(bytes: &[u8], visitor: &mut dyn SceneVisitor) -> Result<SceneHeader, DecodeError> {
     let header = parse_header(bytes)?;
-    let op_stream_end = if header.resource_offset != 0 {
-        header.resource_offset as usize
-    } else {
-        bytes.len()
-    };
-    if op_stream_end < HEADER_SIZE {
-        return Err(DecodeError::UnexpectedEof {
-            offset: op_stream_end,
-            needed: HEADER_SIZE - op_stream_end,
-        });
-    }
-    if op_stream_end > bytes.len() {
-        return Err(DecodeError::UnexpectedEof {
-            offset: bytes.len(),
-            needed: op_stream_end - bytes.len(),
-        });
-    }
-    decode_op_stream(&bytes[..op_stream_end], HEADER_SIZE, visitor)?;
+    let end = op_stream_end(bytes, &header)?;
+    decode_op_stream(&bytes[..end], HEADER_SIZE, visitor)?;
     Ok(header)
 }
 
@@ -1022,14 +1000,7 @@ fn decode_op_stream(
     start_pos: usize,
     visitor: &mut dyn SceneVisitor,
 ) -> Result<(), DecodeError> {
-    let mut cur = Cursor {
-        buf,
-        pos: start_pos,
-        last_transform: None,
-        last_paint: None,
-        #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-        last_paint_opaque: None,
-    };
+    let mut cur = Cursor::new(buf, start_pos);
     let mut path_scratch: Vec<DecodedPathEl> = Vec::with_capacity(64);
     let mut glyph_scratch: Vec<(u32, f32, f32)> = Vec::with_capacity(64);
     let mut dash_scratch: Vec<f32> = Vec::with_capacity(8);
@@ -1195,30 +1166,7 @@ fn decode_op_stream(
                 }
             }
             TAG_GLYPH_TEXT => {
-                let text_offset = cur.pos;
-                let text_len = cur.read_u32()? as usize;
-                cur.need(text_len)?;
-                let text =
-                    std::str::from_utf8(&cur.buf[cur.pos..cur.pos + text_len]).map_err(|_| {
-                        DecodeError::InvalidGlyphText {
-                            offset: text_offset,
-                        }
-                    })?;
-                cur.pos += text_len;
-                let n = cur.read_u32()? as usize;
-                cur.need(n.saturating_mul(GLYPH_TEXT_RANGE_BYTES))?;
-                text_range_scratch.clear();
-                text_range_scratch.reserve(n);
-                for _ in 0..n {
-                    let start = cur.read_u32()? as usize;
-                    let end = cur.read_u32()? as usize;
-                    if text.get(start..end).is_none() {
-                        return Err(DecodeError::InvalidGlyphText {
-                            offset: text_offset,
-                        });
-                    }
-                    text_range_scratch.push(start..end);
-                }
+                let text = cur.read_glyph_text(Some(&mut text_range_scratch))?;
                 visitor.on_glyph_text(text, &text_range_scratch);
             }
             TAG_LAYER_FILTER => {
@@ -1344,6 +1292,16 @@ struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
+    fn new(buf: &'a [u8], pos: usize) -> Self {
+        Cursor {
+            buf,
+            pos,
+            last_transform: None,
+            last_paint: None,
+            #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+            last_paint_opaque: None,
+        }
+    }
     #[inline(always)]
     fn need(&self, n: usize) -> Result<(), DecodeError> {
         if self.pos > self.buf.len() || n > self.buf.len() - self.pos {
@@ -1355,138 +1313,94 @@ impl<'a> Cursor<'a> {
             Ok(())
         }
     }
+    #[inline(always)]
+    fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        self.need(n)?;
+        let s = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
     #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
     #[inline(always)]
     fn skip(&mut self, n: usize) -> Result<(), DecodeError> {
-        self.need(n)?;
-        self.pos += n;
-        Ok(())
+        self.take(n).map(|_| ())
+    }
+    #[inline(always)]
+    fn read_le<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+        let mut out = [0u8; N];
+        out.copy_from_slice(self.take(N)?);
+        Ok(out)
     }
     #[inline(always)]
     fn read_u8(&mut self) -> Result<u8, DecodeError> {
-        self.need(1)?;
-        let v = self.buf[self.pos];
-        self.pos += 1;
-        Ok(v)
+        Ok(self.take(1)?[0])
     }
     #[inline(always)]
     fn read_u16(&mut self) -> Result<u16, DecodeError> {
-        self.need(2)?;
-        let p = self.pos;
-        let v = u16::from_le_bytes([self.buf[p], self.buf[p + 1]]);
-        self.pos = p + 2;
-        Ok(v)
+        Ok(u16::from_le_bytes(self.read_le()?))
     }
     #[inline(always)]
     fn read_u32(&mut self) -> Result<u32, DecodeError> {
-        self.need(4)?;
-        let p = self.pos;
-        let v = u32::from_le_bytes([
-            self.buf[p],
-            self.buf[p + 1],
-            self.buf[p + 2],
-            self.buf[p + 3],
-        ]);
-        self.pos = p + 4;
-        Ok(v)
+        Ok(u32::from_le_bytes(self.read_le()?))
     }
     #[inline(always)]
     fn read_u64(&mut self) -> Result<u64, DecodeError> {
-        self.need(8)?;
-        let s = &self.buf[self.pos..self.pos + 8];
-        self.pos += 8;
-        Ok(u64::from_le_bytes([
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-        ]))
+        Ok(u64::from_le_bytes(self.read_le()?))
     }
     #[inline(always)]
     fn read_i16(&mut self) -> Result<i16, DecodeError> {
-        self.need(2)?;
-        let p = self.pos;
-        let v = i16::from_le_bytes([self.buf[p], self.buf[p + 1]]);
-        self.pos = p + 2;
-        Ok(v)
+        Ok(i16::from_le_bytes(self.read_le()?))
     }
     #[inline(always)]
     fn read_f32(&mut self) -> Result<f32, DecodeError> {
-        self.need(4)?;
-        let p = self.pos;
-        let v = f32_le(&self.buf[p..p + 4]);
-        self.pos = p + 4;
-        Ok(v)
+        Ok(f32::from_le_bytes(self.read_le()?))
+    }
+    #[inline]
+    fn read_f32s<const N: usize>(&mut self) -> Result<[f32; N], DecodeError> {
+        let mut out = [0.0f32; N];
+        for (slot, chunk) in out.iter_mut().zip(self.take(N * 4)?.chunks_exact(4)) {
+            *slot = f32_le(chunk);
+        }
+        Ok(out)
     }
     #[inline]
     fn read_transform(&mut self) -> Result<DecodedTransform, DecodeError> {
         let flag = self.read_u8()?;
-        match flag {
-            TXFORM_IDENTITY => {
-                let ident = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-                self.last_transform = Some(ident);
-                Ok(DecodedTransform(ident))
-            }
+        let c = match flag {
+            TXFORM_IDENTITY => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             TXFORM_SAME_AS_PREV => {
-                let prev = self.last_transform.ok_or(DecodeError::UnknownPathTag {
-                    offset: self.pos - 1,
-                    tag: TXFORM_SAME_AS_PREV,
-                })?;
-                Ok(DecodedTransform(prev))
+                return self.last_transform.map(DecodedTransform).ok_or(
+                    DecodeError::UnknownPathTag {
+                        offset: self.pos - 1,
+                        tag: TXFORM_SAME_AS_PREV,
+                    },
+                );
             }
-            TXFORM_FULL => {
-                self.need(24)?;
-                let s = &self.buf[self.pos..self.pos + 24];
-                self.pos += 24;
-                let c = [
-                    f32_le(&s[0..4]),
-                    f32_le(&s[4..8]),
-                    f32_le(&s[8..12]),
-                    f32_le(&s[12..16]),
-                    f32_le(&s[16..20]),
-                    f32_le(&s[20..24]),
-                ];
-                self.last_transform = Some(c);
-                Ok(DecodedTransform(c))
-            }
+            TXFORM_FULL => self.read_f32s::<6>()?,
             TXFORM_TRANSLATE_Q3 => {
-                self.need(4)?;
-                let s = &self.buf[self.pos..self.pos + 4];
-                self.pos += 4;
-                let c = [1.0, 0.0, 0.0, 1.0, q3_le(&s[0..2]), q3_le(&s[2..4])];
-                self.last_transform = Some(c);
-                Ok(DecodedTransform(c))
+                let s = self.take(4)?;
+                [1.0, 0.0, 0.0, 1.0, q3_le(&s[0..2]), q3_le(&s[2..4])]
             }
             TXFORM_TRANSLATE_F32 => {
-                self.need(8)?;
-                let s = &self.buf[self.pos..self.pos + 8];
-                self.pos += 8;
-                let c = [1.0, 0.0, 0.0, 1.0, f32_le(&s[0..4]), f32_le(&s[4..8])];
-                self.last_transform = Some(c);
-                Ok(DecodedTransform(c))
+                let [x, y] = self.read_f32s::<2>()?;
+                [1.0, 0.0, 0.0, 1.0, x, y]
             }
-            _ => Err(DecodeError::UnknownPathTag {
-                offset: self.pos - 1,
-                tag: flag,
-            }),
-        }
+            _ => {
+                return Err(DecodeError::UnknownPathTag {
+                    offset: self.pos - 1,
+                    tag: flag,
+                });
+            }
+        };
+        self.last_transform = Some(c);
+        Ok(DecodedTransform(c))
     }
     #[inline]
     fn read_brush_transform(&mut self) -> Result<Option<DecodedTransform>, DecodeError> {
-        let flag = self.read_u8()?;
-        match flag {
+        match self.read_u8()? {
             0 => Ok(None),
-            1 => {
-                self.need(24)?;
-                let s = &self.buf[self.pos..self.pos + 24];
-                self.pos += 24;
-                Ok(Some(DecodedTransform([
-                    f32_le(&s[0..4]),
-                    f32_le(&s[4..8]),
-                    f32_le(&s[8..12]),
-                    f32_le(&s[12..16]),
-                    f32_le(&s[16..20]),
-                    f32_le(&s[20..24]),
-                ])))
-            }
-            _ => Err(DecodeError::UnknownPathTag {
+            1 => Ok(Some(DecodedTransform(self.read_f32s::<6>()?))),
+            flag => Err(DecodeError::UnknownPathTag {
                 offset: self.pos - 1,
                 tag: flag,
             }),
@@ -1505,9 +1419,7 @@ impl<'a> Cursor<'a> {
                 return Ok(paint);
             }
             PAINT_SOLID => {
-                self.need(4)?;
-                let s = &self.buf[self.pos..self.pos + 4];
-                self.pos += 4;
+                let s = self.take(4)?;
                 DecodedPaint::Solid {
                     r: s[0],
                     g: s[1],
@@ -1516,46 +1428,33 @@ impl<'a> Cursor<'a> {
                 }
             }
             PAINT_GRADIENT => {
-                self.need(5)?;
-                let hdr = &self.buf[self.pos..self.pos + 5];
-                self.pos += 5;
-                let kind_tag = hdr[0];
-                let extend = hdr[1];
-                let interpolation_cs = hdr[2];
-                let hue_direction = hdr[3];
-                let interpolation_alpha_space = hdr[4];
-                let kind = match kind_tag {
+                let hdr = self.take(5)?;
+                let kind = match hdr[0] {
                     0 => {
-                        self.need(16)?;
-                        let s = &self.buf[self.pos..self.pos + 16];
-                        self.pos += 16;
+                        let [sx, sy, ex, ey] = self.read_f32s::<4>()?;
                         DecodedGradientKind::Linear {
-                            start: (f32_le(&s[0..4]), f32_le(&s[4..8])),
-                            end: (f32_le(&s[8..12]), f32_le(&s[12..16])),
+                            start: (sx, sy),
+                            end: (ex, ey),
                         }
                     }
                     1 => {
-                        self.need(24)?;
-                        let s = &self.buf[self.pos..self.pos + 24];
-                        self.pos += 24;
+                        let [sx, sy, sr, ex, ey, er] = self.read_f32s::<6>()?;
                         DecodedGradientKind::Radial {
-                            start_center: (f32_le(&s[0..4]), f32_le(&s[4..8])),
-                            start_radius: f32_le(&s[8..12]),
-                            end_center: (f32_le(&s[12..16]), f32_le(&s[16..20])),
-                            end_radius: f32_le(&s[20..24]),
+                            start_center: (sx, sy),
+                            start_radius: sr,
+                            end_center: (ex, ey),
+                            end_radius: er,
                         }
                     }
                     2 => {
-                        self.need(16)?;
-                        let s = &self.buf[self.pos..self.pos + 16];
-                        self.pos += 16;
+                        let [cx, cy, start_angle, end_angle] = self.read_f32s::<4>()?;
                         DecodedGradientKind::Sweep {
-                            center: (f32_le(&s[0..4]), f32_le(&s[4..8])),
-                            start_angle: f32_le(&s[8..12]),
-                            end_angle: f32_le(&s[12..16]),
+                            center: (cx, cy),
+                            start_angle,
+                            end_angle,
                         }
                     }
-                    _ => {
+                    kind_tag => {
                         return Err(DecodeError::UnknownPaintTag {
                             offset: self.pos - 5,
                             tag: kind_tag,
@@ -1563,13 +1462,9 @@ impl<'a> Cursor<'a> {
                     }
                 };
                 let stop_count = self.read_u16()? as usize;
-                let stop_bytes = stop_count.saturating_mul(21);
-                self.need(stop_bytes)?;
+                let raw = self.take(stop_count.saturating_mul(21))?;
                 let mut stops = Vec::with_capacity(stop_count);
-                let mut off = self.pos;
-                for _ in 0..stop_count {
-                    let s = &self.buf[off..off + 21];
-                    off += 21;
+                for s in raw.chunks_exact(21) {
                     stops.push(DecodedGradientStop {
                         offset: f32_le(&s[0..4]),
                         cs: s[4],
@@ -1581,24 +1476,20 @@ impl<'a> Cursor<'a> {
                         ],
                     });
                 }
-                self.pos = off;
                 DecodedPaint::Gradient(DecodedGradient {
                     kind,
-                    extend,
-                    interpolation_cs,
-                    hue_direction,
-                    interpolation_alpha_space,
+                    extend: hdr[1],
+                    interpolation_cs: hdr[2],
+                    hue_direction: hdr[3],
+                    interpolation_alpha_space: hdr[4],
                     stops: Arc::from(stops),
                 })
             }
-            PAINT_IMAGE => {
-                let content_hash = self.read_u64()?;
-                DecodedPaint::Image { content_hash }
-            }
+            PAINT_IMAGE => DecodedPaint::Image {
+                content_hash: self.read_u64()?,
+            },
             PAINT_PATTERN => {
-                self.need(20)?;
-                let s = &self.buf[self.pos..self.pos + 20];
-                self.pos += 20;
+                let s = self.take(20)?;
                 let tile = [
                     f32_le(&s[0..4]),
                     f32_le(&s[4..8]),
@@ -1606,15 +1497,11 @@ impl<'a> Cursor<'a> {
                     f32_le(&s[12..16]),
                 ];
                 let sub_len = u32_le(&s[16..20]) as usize;
-                self.need(sub_len)?;
-                let slice = &self.buf[self.pos..self.pos + sub_len];
-                let ops_hash = fx_hash_u64(slice);
-                let ops: Arc<[u8]> = slice.into();
-                self.pos += sub_len;
+                let slice = self.take(sub_len)?;
                 DecodedPaint::Pattern {
                     tile,
-                    ops,
-                    ops_hash,
+                    ops: slice.into(),
+                    ops_hash: fx_hash_u64(slice),
                 }
             }
             _ => {
@@ -1645,14 +1532,13 @@ impl<'a> Cursor<'a> {
             PATH_PREC_RECT_Q3 | PATH_PREC_RECT_F32 => {
                 let q3 = prec == PATH_PREC_RECT_Q3;
                 let w = if q3 { 2 } else { 4 };
-                self.need(w * 4)?;
-                let s = &self.buf[self.pos..self.pos + w * 4];
-                self.pos += w * 4;
+                let s = self.take(w * 4)?;
                 let coord = |i: usize| {
+                    let bytes = &s[i * w..(i + 1) * w];
                     if q3 {
-                        q3_le(&s[i * w..(i + 1) * w])
+                        q3_le(bytes)
                     } else {
-                        f32_le(&s[i * w..(i + 1) * w])
+                        f32_le(bytes)
                     }
                 };
                 Ok(Some([coord(0), coord(1), coord(2), coord(3)]))
@@ -1685,28 +1571,18 @@ impl<'a> Cursor<'a> {
         loop {
             let tag = self.read_u8()?;
             match tag {
-                PATH_MOVE => {
-                    self.need(w * 2)?;
-                    let s = &self.buf[self.pos..self.pos + w * 2];
-                    self.pos += w * 2;
-                    out.push(DecodedPathEl::Move {
-                        x: coord::<Q3>(&s[0..w]),
-                        y: coord::<Q3>(&s[w..w * 2]),
-                    });
-                }
-                PATH_LINE => {
-                    self.need(w * 2)?;
-                    let s = &self.buf[self.pos..self.pos + w * 2];
-                    self.pos += w * 2;
-                    out.push(DecodedPathEl::Line {
-                        x: coord::<Q3>(&s[0..w]),
-                        y: coord::<Q3>(&s[w..w * 2]),
+                PATH_MOVE | PATH_LINE => {
+                    let s = self.take(w * 2)?;
+                    let x = coord::<Q3>(&s[0..w]);
+                    let y = coord::<Q3>(&s[w..w * 2]);
+                    out.push(if tag == PATH_MOVE {
+                        DecodedPathEl::Move { x, y }
+                    } else {
+                        DecodedPathEl::Line { x, y }
                     });
                 }
                 PATH_QUAD => {
-                    self.need(w * 4)?;
-                    let s = &self.buf[self.pos..self.pos + w * 4];
-                    self.pos += w * 4;
+                    let s = self.take(w * 4)?;
                     out.push(DecodedPathEl::Quad {
                         cx: coord::<Q3>(&s[0..w]),
                         cy: coord::<Q3>(&s[w..w * 2]),
@@ -1715,9 +1591,7 @@ impl<'a> Cursor<'a> {
                     });
                 }
                 PATH_CURVE => {
-                    self.need(w * 6)?;
-                    let s = &self.buf[self.pos..self.pos + w * 6];
-                    self.pos += w * 6;
+                    let s = self.take(w * 6)?;
                     out.push(DecodedPathEl::Curve {
                         c1x: coord::<Q3>(&s[0..w]),
                         c1y: coord::<Q3>(&s[w..w * 2]),
@@ -1737,6 +1611,37 @@ impl<'a> Cursor<'a> {
                 }
             }
         }
+    }
+    fn read_glyph_text(
+        &mut self,
+        mut ranges: Option<&mut Vec<core::ops::Range<usize>>>,
+    ) -> Result<&'a str, DecodeError> {
+        let text_offset = self.pos;
+        let text_len = self.read_u32()? as usize;
+        let text = std::str::from_utf8(self.take(text_len)?).map_err(|_| {
+            DecodeError::InvalidGlyphText {
+                offset: text_offset,
+            }
+        })?;
+        let n = self.read_u32()? as usize;
+        let raw = self.take(n.saturating_mul(GLYPH_TEXT_RANGE_BYTES))?;
+        if let Some(out) = ranges.as_deref_mut() {
+            out.clear();
+            out.reserve(n);
+        }
+        for s in raw.chunks_exact(GLYPH_TEXT_RANGE_BYTES) {
+            let start = u32_le(&s[0..4]) as usize;
+            let end = u32_le(&s[4..8]) as usize;
+            if text.get(start..end).is_none() {
+                return Err(DecodeError::InvalidGlyphText {
+                    offset: text_offset,
+                });
+            }
+            if let Some(out) = ranges.as_deref_mut() {
+                out.push(start..end);
+            }
+        }
+        Ok(text)
     }
     #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
     #[inline]
@@ -1889,30 +1794,8 @@ where
     let mut scan = CompositionScan::default();
     let res = (|| -> Result<(), DecodeError> {
         let header = parse_header(bytes)?;
-        let op_stream_end = if header.resource_offset != 0 {
-            header.resource_offset as usize
-        } else {
-            bytes.len()
-        };
-        if op_stream_end < HEADER_SIZE {
-            return Err(DecodeError::UnexpectedEof {
-                offset: op_stream_end,
-                needed: HEADER_SIZE - op_stream_end,
-            });
-        }
-        if op_stream_end > bytes.len() {
-            return Err(DecodeError::UnexpectedEof {
-                offset: bytes.len(),
-                needed: op_stream_end - bytes.len(),
-            });
-        }
-        let mut cur = Cursor {
-            buf: &bytes[..op_stream_end],
-            pos: HEADER_SIZE,
-            last_transform: None,
-            last_paint: None,
-            last_paint_opaque: None,
-        };
+        let end = op_stream_end(bytes, &header)?;
+        let mut cur = Cursor::new(&bytes[..end], HEADER_SIZE);
         let mut open_clips: Vec<Option<usize>> = Vec::new();
         let mut path_scratch: Vec<DecodedPathEl> = Vec::new();
 
@@ -2022,26 +1905,7 @@ where
                     }
                 }
                 TAG_GLYPH_TEXT => {
-                    let text_offset = cur.pos;
-                    let text_len = cur.read_u32()? as usize;
-                    cur.need(text_len)?;
-                    let text = std::str::from_utf8(&cur.buf[cur.pos..cur.pos + text_len]).map_err(
-                        |_| DecodeError::InvalidGlyphText {
-                            offset: text_offset,
-                        },
-                    )?;
-                    cur.pos += text_len;
-                    let n = cur.read_u32()? as usize;
-                    cur.need(n.saturating_mul(GLYPH_TEXT_RANGE_BYTES))?;
-                    for _ in 0..n {
-                        let start = cur.read_u32()? as usize;
-                        let end = cur.read_u32()? as usize;
-                        if text.get(start..end).is_none() {
-                            return Err(DecodeError::InvalidGlyphText {
-                                offset: text_offset,
-                            });
-                        }
-                    }
+                    cur.read_glyph_text(None)?;
                 }
                 TAG_LAYER_FILTER | TAG_BACKDROP_FILTER => {
                     cur.skip_layer_filter()?;
@@ -2081,8 +1945,14 @@ fn q3_le(bytes: &[u8]) -> f32 {
     i16::from_le_bytes([bytes[0], bytes[1]]) as f32 * Q3_PIXELS_PER_UNIT
 }
 #[inline(always)]
-fn u32_le(bytes: &[u8]) -> u32 {
+pub(crate) fn u32_le(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+#[inline(always)]
+pub(crate) fn u64_le(bytes: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&bytes[0..8]);
+    u64::from_le_bytes(buf)
 }
 
 type PatternMemo = (Arc<[u8]>, HashSet<u32>, HashSet<u64>);
@@ -2288,13 +2158,7 @@ mod tests {
 
     #[test]
     fn cursor_need_rejects_overflowing_end() {
-        let cursor = Cursor {
-            buf: &[],
-            pos: usize::MAX,
-            last_transform: None,
-            last_paint: None,
-            last_paint_opaque: None,
-        };
+        let cursor = Cursor::new(&[], usize::MAX);
 
         assert_eq!(
             cursor.need(1),
