@@ -643,8 +643,14 @@ impl Parser<'_> {
         };
         let params = self.parse_formal_parameters()?;
         self.push_lazy_body_scope();
-        let (body_range, had_use_strict, body_span, preparsed) =
-            self.parse_or_preparse_body(start, is_async, is_generator, &params, name, false)?;
+        let (body_range, had_use_strict, body_span, preparsed) = self.parse_or_preparse_body(
+            start,
+            is_async,
+            is_generator,
+            &params,
+            name,
+            mode == FunctionMode::Expression,
+        )?;
         let final_strict = self.strict;
         self.validate_params(&params, final_strict, false, had_use_strict)?;
         if final_strict && let Some((atom, span)) = name {
