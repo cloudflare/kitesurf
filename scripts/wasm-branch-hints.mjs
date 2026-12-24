@@ -36,6 +36,7 @@ const NON_COLD_CALL_PATTERNS = [
   "vm::call::call_known(?:_slot)?$",
   "vm::call::spread::push_apply_arguments_fast(?:_slot)?$",
   "vm::call_cold::return_value$",
+  "vm::instance_of::instance_of_function$",
 ];
 const NON_COLD_CALL_RULES = NON_COLD_CALL_PATTERNS.map((pattern) => ({
   pattern,

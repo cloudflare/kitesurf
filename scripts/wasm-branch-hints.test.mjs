@@ -323,6 +323,7 @@ const STRICT_CALLEES = [
   ["callKnown", "wind[deadbeef]::vm::call::call_known"],
   ["pushApplyArgumentsFast", "wind[deadbeef]::vm::call::spread::push_apply_arguments_fast"],
   ["returnValue", "wind[deadbeef]::vm::call_cold::return_value"],
+  ["instanceOfFunction", "wind[deadbeef]::vm::instance_of::instance_of_function"],
 ];
 
 function makeStrictModule(overrides = {}, { omitCallKey } = {}) {

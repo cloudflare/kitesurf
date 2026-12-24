@@ -8,7 +8,7 @@
 use crate::atom::Atom;
 use crate::builtins::symbol::SYMBOL_HAS_INSTANCE;
 use crate::heap::{ObjHeader, ObjectKind};
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ObjectId, ShapeId, TAG_OBJECT, Value};
 
 use super::Vm;
 use super::call::{Target, closure_flags, fast_prototype};
@@ -18,6 +18,33 @@ use super::property::read_own_slot;
 const HANDLER: Atom = Atom::from_symbol(SYMBOL_HAS_INSTANCE);
 const REMEMBERED: usize = 64;
 const FIELD_INIT_TARGETS: usize = 64;
+const INSTANCE_OF_ENTRIES: usize = 32;
+const RESOLVED_SLOW: u32 = 0;
+const RESOLVED_FALSE: u32 = u32::MAX;
+const RESOLVED_MISS: u32 = u32::MAX - 1;
+const ENTRY_DICT_BIT: u32 = 1 << 31;
+
+/// Cached constructor layout for plain `instanceof` without setting `FLAG_IS_PROTO` on it.
+/// Dynamic shapes read the inline slot; dict constructors check `DictObject::layout_epoch`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InstanceOfEntry {
+    key: u64,
+    word0: u64,
+    epoch_aux: u64,
+    dict_layout: u32,
+    _pad: u32,
+}
+
+impl InstanceOfEntry {
+    const EMPTY: Self = Self {
+        key: 0,
+        word0: 0,
+        epoch_aux: 0,
+        dict_layout: 0,
+        _pad: 0,
+    };
+}
 
 /// A shape and the slot of a fixed property on it. Shapes never change and are never
 /// freed, so what is remembered here stays true for every object with that shape.
@@ -52,6 +79,7 @@ pub(crate) struct ConstructorShapes {
     prototypes: [Known; REMEMBERED],
     field_inits: [Known; REMEMBERED],
     field_init_targets: Option<Box<[FieldInitEntry; FIELD_INIT_TARGETS]>>,
+    instance_of: [InstanceOfEntry; INSTANCE_OF_ENTRIES],
 }
 
 impl Clone for ConstructorShapes {
@@ -60,6 +88,7 @@ impl Clone for ConstructorShapes {
             prototypes: self.prototypes,
             field_inits: self.field_inits,
             field_init_targets: None,
+            instance_of: [InstanceOfEntry::EMPTY; INSTANCE_OF_ENTRIES],
         }
     }
 }
@@ -74,6 +103,7 @@ impl Default for ConstructorShapes {
             prototypes: empty,
             field_inits: empty,
             field_init_targets: None,
+            instance_of: [InstanceOfEntry::EMPTY; INSTANCE_OF_ENTRIES],
         }
     }
 }
@@ -81,6 +111,11 @@ impl Default for ConstructorShapes {
 #[inline(always)]
 fn field_init_slot(id: ObjectId) -> usize {
     (id.raw().wrapping_mul(0x9E37_79B1) >> 26) as usize
+}
+
+#[inline(always)]
+fn instance_of_slot(bits: u64) -> usize {
+    ((bits as u32).wrapping_mul(0x9E37_79B1) >> 27) as usize
 }
 
 /// Returns the cached field initializer target when the constructor ID, GC count,
@@ -121,40 +156,183 @@ pub(super) fn cache_field_init_target(vm: &mut Vm, constructor: ObjectId, target
 /// page or throw. Nothing has been observable until then, so the full check can start over.
 #[inline(never)]
 pub(super) fn instance_of_function(vm: &mut Vm, value: Value, constructor: Value) -> Option<bool> {
-    let id = constructor.as_object()?;
-    let header = vm.heap.header(id);
-    let prototype = own_prototype(vm, id, header)?;
-    // A bound function stands for its target, even after a page gave it a `prototype` and so
-    // the same shape as an ordinary function.
-    if header.kind == ObjectKind::Closure && closure_flags(vm, header)?.has(BOUND_CHUNK_FLAG) {
+    let key = constructor.0 ^ TAG_OBJECT;
+    let slot = instance_of_slot(key);
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let entry = &vm.constructor_shapes.instance_of[slot];
+    let epoch_aux = entry.epoch_aux;
+    let mut prototype = RESOLVED_MISS;
+    if entry.key == key && (epoch_aux >> 32) as u32 == epoch {
+        prototype = cached_prototype(vm, value, key as usize, entry, epoch_aux as u32);
+    }
+    if prototype == RESOLVED_MISS {
+        prototype = resolve_instance_of(vm, value, constructor, slot);
+    }
+    if prototype == RESOLVED_SLOW {
         return None;
     }
+    if prototype == RESOLVED_FALSE {
+        return Some(false);
+    }
+    let Some(obj) = value.as_object() else {
+        return Some(false);
+    };
+    walk_prototype_chain(vm.heap.cells.as_slice(), obj.raw(), prototype)
+}
+
+#[inline(always)]
+fn cached_prototype(
+    vm: &Vm,
+    value: Value,
+    id_raw: usize,
+    entry: &InstanceOfEntry,
+    aux: u32,
+) -> u32 {
+    let cells = vm.heap.cells.as_slice();
+    let Some(g0) = cells.get(id_raw) else {
+        return RESOLVED_MISS;
+    };
+    if g0[0] != entry.word0 {
+        return RESOLVED_MISS;
+    }
+    if aux & ENTRY_DICT_BIT == 0 {
+        if !value.is_object() {
+            return RESOLVED_FALSE;
+        }
+        let word_granule = id_raw + 2 + ((aux >> 1) as usize);
+        let Some(cell) = cells.get(word_granule) else {
+            return RESOLVED_MISS;
+        };
+        return Value(cell[(aux & 1) as usize])
+            .as_object()
+            .map_or(RESOLVED_SLOW, ObjectId::raw);
+    }
+    let Some(dict) = vm.heap.dicts.get_raw((g0[1] >> 32) as u32) else {
+        return RESOLVED_MISS;
+    };
+    if dict.layout_epoch() != entry.dict_layout {
+        return RESOLVED_MISS;
+    }
+    if !value.is_object() {
+        return RESOLVED_FALSE;
+    }
+    let Some(slot_entry) = dict.slots().get((aux & !ENTRY_DICT_BIT) as usize) else {
+        return RESOLVED_MISS;
+    };
+    slot_entry
+        .value
+        .as_object()
+        .map_or(RESOLVED_SLOW, ObjectId::raw)
+}
+
+#[inline(always)]
+fn walk_prototype_chain(cells: &[[u64; 2]], mut current: u32, prototype: u32) -> Option<bool> {
+    loop {
+        let pair = cells
+            .get(current as usize..)
+            .and_then(|s| s.first_chunk::<2>())?;
+        let kind = ((pair[1][1] >> 16) & 0xFF) as u8;
+        if kind == ObjectKind::Host as u8 || kind == ObjectKind::Proxy as u8 {
+            return None;
+        }
+        let next = (pair[0][0] >> 32) as u32;
+        if next == prototype {
+            return Some(true);
+        }
+        if next == 0 {
+            return Some(false);
+        }
+        current = next;
+    }
+}
+
+#[inline]
+fn prototype_slot_of(vm: &mut Vm, shape: ShapeId) -> Option<u16> {
+    let known = vm.constructor_shapes.prototypes[shape.0 as usize & (REMEMBERED - 1)];
+    if known.shape == shape {
+        return Some(known.slot);
+    }
+    remember(vm, shape)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_instance_of(vm: &mut Vm, value: Value, constructor: Value, slot: usize) -> u32 {
+    let Some(id) = constructor.as_object() else {
+        return RESOLVED_SLOW;
+    };
+    let header = vm.heap.header(id);
+    if !matches!(header.kind, ObjectKind::Closure | ObjectKind::NativeFn) {
+        return RESOLVED_SLOW;
+    }
+    // A bound function stands for its target, even after a page gave it a `prototype` and so
+    // the same shape as an ordinary function.
+    if header.kind == ObjectKind::Closure
+        && closure_flags(vm, header).is_none_or(|flags| flags.has(BOUND_CHUNK_FLAG))
+    {
+        return RESOLVED_SLOW;
+    }
+    let (prototype, cache_aux, dict_layout) = if header.shape == ShapeId::DICT {
+        let Some(dict) = vm.heap.dicts.get_raw(header.aux) else {
+            return RESOLVED_SLOW;
+        };
+        let Some(pos) = dict.position(Atom::PROTOTYPE) else {
+            return RESOLVED_SLOW;
+        };
+        let entry = dict.slots()[pos];
+        if entry.flags.is_accessor() || dict.contains_key(HANDLER) {
+            return RESOLVED_SLOW;
+        }
+        let aux = (pos < ENTRY_DICT_BIT as usize).then_some(ENTRY_DICT_BIT | pos as u32);
+        (entry.value, aux, dict.layout_epoch())
+    } else {
+        let Some(prop_slot) = prototype_slot_of(vm, header.shape) else {
+            return RESOLVED_SLOW;
+        };
+        let proto_val = read_own_slot(vm, id, header, prop_slot);
+        let aux = (prop_slot < u16::from(header.inline_cap)).then_some(u32::from(prop_slot));
+        (proto_val, aux, 0)
+    };
     // Nothing can replace `Function.prototype[Symbol.hasInstance]`, but a parent class can
     // define its own at any time.
     let mut parent = header.proto;
     while parent != vm.intrinsics.function_proto {
-        let id = parent?;
-        let header = vm.heap.header(id);
-        own_prototype(vm, id, header)?;
-        parent = header.proto;
-    }
-    let Some(mut current) = value.as_object() else {
-        return Some(false);
-    };
-    let prototype = prototype.as_object()?;
-    loop {
-        let (kind, _) = vm.heap.kind_payload_of(current);
-        if matches!(kind, ObjectKind::Host | ObjectKind::Proxy) {
-            return None;
-        }
-        let Some(next) = vm.heap.proto_of(current) else {
-            return Some(false);
+        let Some(parent_id) = parent else {
+            return RESOLVED_SLOW;
         };
-        if next == prototype {
-            return Some(true);
+        let parent_header = vm.heap.header(parent_id);
+        if own_prototype(vm, parent_id, parent_header).is_none() {
+            return RESOLVED_SLOW;
         }
-        current = next;
+        parent = parent_header.proto;
     }
+    // Watch only prototypes strictly above `id` so writes to `id` itself never bump
+    // `global_proto_epoch` or invalidate unrelated prototype caches.
+    if header.proto != vm.intrinsics.function_proto
+        && let Some(parent_id) = header.proto
+    {
+        super::ic::watch(vm, parent_id, vm.intrinsics.function_proto);
+    }
+    if let Some(aux) = cache_aux {
+        let word0 = vm.heap.get_word(id.raw(), 0);
+        let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+        vm.constructor_shapes.instance_of[slot] = InstanceOfEntry {
+            key: constructor.0 ^ TAG_OBJECT,
+            word0,
+            epoch_aux: (u64::from(epoch) << 32) | u64::from(aux),
+            dict_layout,
+            _pad: 0,
+        };
+    }
+    let Some(proto_id) = prototype.as_object() else {
+        return if value.is_object() {
+            RESOLVED_SLOW
+        } else {
+            RESOLVED_FALSE
+        };
+    };
+    debug_assert!(proto_id.raw() < RESOLVED_MISS);
+    proto_id.raw()
 }
 
 /// Reads `prototype` from a function without a `Symbol.hasInstance` of its own. Classes and
@@ -170,12 +348,7 @@ fn own_prototype(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> 
         let ordinary = !entry.flags.is_accessor() && !dict.contains_key(HANDLER);
         return ordinary.then_some(entry.value);
     }
-    let known = vm.constructor_shapes.prototypes[header.shape.0 as usize & (REMEMBERED - 1)];
-    let slot = if known.shape == header.shape {
-        known.slot
-    } else {
-        remember(vm, header.shape)?
-    };
+    let slot = prototype_slot_of(vm, header.shape)?;
     Some(read_own_slot(vm, id, header, slot))
 }
 

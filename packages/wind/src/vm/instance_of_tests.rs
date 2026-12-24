@@ -6,6 +6,7 @@
 //! after the same site has seen the same function many times.
 
 use crate::counters::{Event, total};
+use crate::value::Value;
 use crate::{Engine, eval_fresh};
 
 const SITE: &str = "
@@ -182,4 +183,278 @@ fn constructor_prototype_cache_handles_many_shapes_and_non_objects() {
     )
     .expect("constructor prototypes");
     assert_eq!(actual, "true");
+}
+
+fn is_instance_of_cached(vm: &super::Vm, constructor: super::Value) -> bool {
+    let key = constructor.0 ^ crate::value::TAG_OBJECT;
+    let entry = vm.constructor_shapes.instance_of[super::instance_of_slot(key)];
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    if entry.key != key || (entry.epoch_aux >> 32) as u32 != epoch {
+        return false;
+    }
+    if vm.heap.get_word(key as u32, 0) != entry.word0 {
+        return false;
+    }
+    let aux = entry.epoch_aux as u32;
+    if aux & super::ENTRY_DICT_BIT == 0 {
+        return true;
+    }
+    let dict_id = (vm.heap.get_word(key as u32, 1) >> 32) as u32;
+    vm.heap
+        .dicts
+        .get_raw(dict_id)
+        .is_some_and(|dict| dict.layout_epoch() == entry.dict_layout)
+}
+
+#[test]
+fn zero_rhs_and_empty_slots_never_false_hit() {
+    check(
+        "function F() {}
+         const f = new F;
+         const bad = [0, 1.5 - 1.5, -0, NaN, null, undefined, -1];
+         const seen = bad.map((r) => is(f, r));
+         seen.push(is(1, 0), is(1, 1.5 - 1.5));
+         seen.push(warm(f, F));
+         for (const r of bad) is(f, r);
+         seen.push(is(f, 0), is(f, -1));
+         seen.join()",
+        "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,true,TypeError,TypeError",
+    );
+}
+
+#[test]
+fn cached_plain_function_notices_every_mutation_path() {
+    check(
+        "function F() {}
+         const p0 = F.prototype, f = new F;
+         const p1 = {}, p2 = {}, p3 = {};
+         const seen = [warm(f, F)];
+         F.prototype = p1;
+         seen.push(is(f, F));
+         F['prototype'] = p2;
+         seen.push(is(f, F), is(new F, F));
+         Object.defineProperty(F, 'prototype', { value: p3 });
+         seen.push(is(f, F), is(new F, F));
+         F.prototype = p3;
+         seen.push(is(f, F), is(new F, F));
+         F.prototype = p0;
+         seen.push(is(f, F));
+         F.prototype = 5;
+         seen.push(is({}, F), is(1, F));
+         F.prototype = p0;
+         seen.push(is(f, F));
+         Object.defineProperty(F, Symbol.hasInstance, { value: () => false });
+         seen.push(is(f, F));
+         seen.join()",
+        "true,false,false,true,false,true,false,true,true,TypeError,false,true,false",
+    );
+}
+
+#[test]
+fn cached_class_hierarchy_notices_inherited_handler_and_proto_changes() {
+    check(
+        "class A {}
+         class B extends A {}
+         class C extends B {}
+         const c = new C;
+         const seen = [warm(c, A), warm(c, B), warm(c, C), warm(7, A), warm(7, C)];
+         Object.defineProperty(A, Symbol.hasInstance, { value: (v) => v === 7 });
+         seen.push(is(c, A), is(7, A), is(c, B), is(7, B), is(c, C), is(7, C));
+         class D {}
+         class E extends D {}
+         const e = new E;
+         seen.push(warm(e, E), warm(1, E));
+         Object.setPrototypeOf(E, { [Symbol.hasInstance]: () => true });
+         seen.push(is(1, E), is(e, E));
+         seen.join()",
+        "true,true,true,false,false,false,true,false,true,false,true,true,false,true,true",
+    );
+}
+
+#[test]
+fn cached_instance_of_handles_slot_collisions_and_gc_id_reuse() {
+    let collisions = eval_fresh(
+        r#"(() => {
+             const ctors = [];
+             for (let i = 0; i < 48; i++) ctors.push(function () {});
+             const objects = ctors.map((Ctor) => new Ctor());
+             let ok = true;
+             for (let round = 0; round < 3; round++) {
+                 for (let i = 0; i < ctors.length; i++) {
+                     ok = ok && objects[i] instanceof ctors[i];
+                     if (i % 3 === 0) {
+                         ctors[i].prototype = {};
+                         ok = ok && !(objects[i] instanceof ctors[i]);
+                         ok = ok && new ctors[i] instanceof ctors[i];
+                         objects[i] = new ctors[i];
+                     }
+                 }
+             }
+             return ok;
+         })()"#,
+    )
+    .expect("collisions");
+    assert_eq!(collisions, "true");
+
+    let mut engine = Engine::new().expect("engine");
+    let mut result = String::new();
+    for _ in 0..60 {
+        result = engine
+            .eval_script(
+                "var Temp = function () {}, t = new Temp;
+                 var ok = t instanceof Temp && t instanceof Temp;
+                 var junk = [];
+                 for (let i = 0; i < 200; i++) junk.push({ n: i });
+                 junk = null;
+                 Temp = null; t = null;
+                 ok",
+            )
+            .expect("reuse");
+        let vm = &mut engine.realm_mut().vm;
+        vm.collect_young(&mut crate::DefaultHost);
+        vm.collect_garbage(&mut crate::DefaultHost);
+    }
+    assert_eq!(result, "true");
+}
+
+#[test]
+fn cached_instance_of_invalidates_on_clone_mutation_and_gc() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var F = function () {}, f = new F;
+             class C {}
+             var c = new C;
+             f instanceof F; c instanceof C; f instanceof F; c instanceof C; 0",
+        )
+        .expect("setup");
+    let (f_val, c_val) = {
+        let vm = &mut engine.realm_mut().vm;
+        let f_val = vm.eval_source("F", &mut crate::DefaultHost).expect("F");
+        let c_val = vm.eval_source("C", &mut crate::DefaultHost).expect("C");
+        if !cfg!(feature = "gc_zeal") {
+            assert!(is_instance_of_cached(vm, f_val));
+            assert!(is_instance_of_cached(vm, c_val));
+        }
+        let mut cloned = (*vm).clone();
+        assert!(!is_instance_of_cached(&cloned, f_val));
+        assert!(!is_instance_of_cached(&cloned, c_val));
+        assert_eq!(
+            cloned
+                .eval_source("f instanceof F && c instanceof C", &mut crate::DefaultHost)
+                .expect("cloned"),
+            Value::TRUE
+        );
+        (f_val, c_val)
+    };
+    assert_eq!(
+        engine
+            .eval_script("F.prototype = {}; f instanceof F")
+            .expect("mutated"),
+        "false"
+    );
+    assert_eq!(
+        engine.eval_script("new F instanceof F").expect("fresh"),
+        "true"
+    );
+    engine
+        .eval_script(
+            "Object.defineProperty(F, Symbol.hasInstance, { value: () => false });
+             Object.defineProperty(C, Symbol.hasInstance, { value: () => false }); 0",
+        )
+        .expect("handlers");
+    {
+        let vm = &mut engine.realm_mut().vm;
+        assert!(!is_instance_of_cached(vm, f_val));
+        assert!(!is_instance_of_cached(vm, c_val));
+    }
+    assert_eq!(
+        engine.eval_script("f instanceof F").expect("F false"),
+        "false"
+    );
+    assert_eq!(
+        engine.eval_script("c instanceof C").expect("C false"),
+        "false"
+    );
+    engine
+        .eval_script(
+            "var Temp = function () {}, t = new Temp;
+             t instanceof Temp; t instanceof Temp; 0",
+        )
+        .expect("temp warm");
+    let temp_val = {
+        let vm = &mut engine.realm_mut().vm;
+        vm.eval_source("Temp", &mut crate::DefaultHost)
+            .expect("Temp")
+    };
+    engine
+        .eval_script("Temp = null; t = null; 0")
+        .expect("drop");
+    {
+        let vm = &mut engine.realm_mut().vm;
+        vm.collect_young(&mut crate::DefaultHost);
+        vm.collect_garbage(&mut crate::DefaultHost);
+        assert!(!is_instance_of_cached(vm, temp_val));
+    }
+    assert_eq!(
+        engine
+            .eval_script("var G = function () {}; new G instanceof G")
+            .expect("G"),
+        "true"
+    );
+}
+
+#[test]
+fn cached_instance_of_does_not_watch_constructor_or_bump_proto_epoch() {
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(
+        engine
+            .eval_script(
+                "function F() {} F.n = 0;
+                 class C { static n = 0; }
+                 class O { m(x) { return x + 1; } }
+                 var f = new F(), c = new C(), obj = new O();
+                 let total = 0;
+                 for (let i = 0; i < 6; i++) {
+                     if (f instanceof F) total += obj.m(1);
+                     if (c instanceof C) total += obj.m(2);
+                 }
+                 total",
+            )
+            .expect("warm"),
+        "30"
+    );
+    let (f_val, c_val, epoch_before) = {
+        let vm = &mut engine.realm_mut().vm;
+        let f_val = vm.eval_source("F", &mut crate::DefaultHost).expect("F");
+        let c_val = vm.eval_source("C", &mut crate::DefaultHost).expect("C");
+        let f_id = f_val.as_object().expect("F object");
+        let c_id = c_val.as_object().expect("C object");
+        assert_eq!(vm.heap.header(f_id).flags & crate::heap::FLAG_IS_PROTO, 0);
+        assert_eq!(vm.heap.header(c_id).flags & crate::heap::FLAG_IS_PROTO, 0);
+        (f_val, c_val, vm.heap.shapes.global_proto_epoch())
+    };
+    assert_eq!(
+        engine
+            .eval_script(
+                "(() => {
+                     let total = 0;
+                     for (let i = 0; i < 200; i++) {
+                         F.n++;
+                         C.n++;
+                         if (f instanceof F) total += obj.m(1);
+                         if (c instanceof C) total += obj.m(2);
+                     }
+                     return [total, F.n, C.n].join(',');
+                 })()",
+            )
+            .expect("counter"),
+        "1000,200,200"
+    );
+    let vm = &mut engine.realm_mut().vm;
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(vm.heap.shapes.global_proto_epoch(), epoch_before);
+        assert!(is_instance_of_cached(vm, f_val));
+        assert!(is_instance_of_cached(vm, c_val));
+    }
 }
