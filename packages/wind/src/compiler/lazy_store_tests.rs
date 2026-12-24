@@ -9,8 +9,10 @@ use std::collections::HashMap;
 use super::*;
 use crate::atom::AtomTable;
 use crate::compiler::bytecode::{ChunkBody, Opcode, decode_op};
+use crate::compiler::lazy::{find_function_id, method_params_offset};
 use crate::compiler::{compile_script, verify_chunk};
 use crate::heap::Heap;
+use crate::parser::ast::{FunctionKind, LazyBits};
 use crate::parser::parse_script;
 
 fn atom_name(atoms: &AtomTable, atom: Atom) -> String {
@@ -136,8 +138,19 @@ struct CompiledLazy {
 }
 
 fn compile_lazy(source: &str, policy: LazyPolicy) -> CompiledLazy {
+    compile_lazy_with(source, policy, false)
+}
+
+fn compile_lazy_with(source: &str, policy: LazyPolicy, allow_methods: bool) -> CompiledLazy {
     let mut atoms = AtomTable::new();
-    let program = parse_script(source, &mut atoms, false).expect("lazy parse");
+    let mut program = parse_script(source, &mut atoms, false).expect("lazy parse");
+    if allow_methods {
+        for func in &mut program.arena.functions {
+            if func.kind == FunctionKind::Method {
+                func.lazy.set(LazyBits::ALLOWED);
+            }
+        }
+    }
     let mut heap = Heap::new();
     let mut chunks = ChunkArena::new();
     let mut store = LazyStore {
@@ -202,7 +215,11 @@ fn compile_eager(source: &str) -> (AtomTable, Heap, ChunkArena, ChunkId) {
 }
 
 fn check_parity(source: &str, policy: LazyPolicy) {
-    let lazy = compile_lazy(source, policy);
+    check_parity_with(source, policy, false);
+}
+
+fn check_parity_with(source: &str, policy: LazyPolicy, allow_methods: bool) {
+    let lazy = compile_lazy_with(source, policy, allow_methods);
     let (eager_atoms, eager_heap, eager_chunks, _eager_root) = compile_eager(source);
     let eager_side = Side {
         atoms: &eager_atoms,
@@ -256,6 +273,57 @@ fn any_plan_descs(source: &str, predicate: impl Fn(u32) -> bool) -> bool {
         .iter()
         .flatten()
         .any(|entry| predicate(entry.span.source_start) && !entry.plan.descs.is_empty())
+}
+
+#[test]
+fn method_params_offset_finds_the_formal_parameter_list() {
+    let cases = [
+        ("foo(a, b) { return a + b }", "("),
+        ("get x() { return 1 }", "("),
+        ("set x(v) { this._x = v }", "("),
+        ("static foo(a) { return a }", "("),
+        ("\"str\"(a) { return a }", "("),
+        ("#priv(a) { return a }", "("),
+        ("[computed(1)](a) { return a }", "](a)"),
+        ("[\"]\" /* ) */ + f('(')](a) { return a }", "](a)"),
+        ("/* lead */ foo /* gap */ (a) { return a }", "(a)"),
+    ];
+    for (source, anchor) in cases {
+        let expected = source.find(anchor).expect(anchor) + usize::from(anchor.starts_with(']'));
+        assert_eq!(
+            method_params_offset(source),
+            Some(expected),
+            "source {source}"
+        );
+    }
+    for source in ["foo { }", "{ return 1 }", "[unclosed(a) { }", "foo]", ""] {
+        assert_eq!(method_params_offset(source), None, "source {source}");
+    }
+}
+
+#[test]
+fn find_function_id_finds_object_methods() {
+    let mut atoms = AtomTable::new();
+    let program = parse_script("({ m(a) { return a } })", &mut atoms, false).expect("parse");
+    let id = find_function_id(&program).expect("method id");
+    let func = &program.arena.functions[id.0 as usize];
+    assert_eq!(func.kind, FunctionKind::Method);
+    assert_eq!(func.params.len, 1);
+    let plain = parse_script("({ a: 1 })", &mut atoms, false).expect("parse");
+    assert!(find_function_id(&plain).is_none());
+}
+
+#[test]
+fn lazy_method_compilation_preserves_parity_and_text() {
+    for source in [
+        "class C { get x() { return 3 } static foo(a) { return a + 1 } }",
+        "class C { set x(v) { this._x = v } }",
+        "class B { get x() { return 1 } } class C extends B { m() { return () => super.x } }",
+        "const o = { [\"m\" + 1](b) { return b } }",
+        "const o = { \"str\"(a) { return a }, m(a, b = 2) { return a + b } }",
+    ] {
+        check_parity_with(source, force(), true);
+    }
 }
 
 #[test]
@@ -337,10 +405,15 @@ fn lazy_policy_threshold_immediate_and_force() {
         "function f() { eval('1') }",
         "function f(o) { with (o) { } }",
         "function f() { class C { #x; m() { return this.#x } } }",
-        "class C { m() { return 1 } get x() { return 2 } }",
+        "class C { constructor() { return 1 } }",
+        "class C { async m() { return 1 } *g() { yield 2 } }",
     ] {
         assert_eq!(entry_count(source, force()), 0, "source {source}");
     }
+    assert_eq!(
+        entry_count("class C { m() { return 1 } get x() { return 2 } }", force()),
+        2
+    );
 }
 
 fn snapshot_bytes_of(source: &str) -> u64 {
@@ -392,7 +465,7 @@ fn snapshots_hold_only_the_names_a_function_mentions() {
 fn a_failed_compilation_leaves_nothing_behind() {
     let params: String = (0..300).map(|i| format!("p{i},")).collect();
     let source = format!(
-        "function bad() {{ function good() {{ return 1 }} return {{ m({params} q = 1) {{}} }} }}
+        "function bad() {{ function good() {{ return 1 }} return {{ async m({params} q = 1) {{}} }} }}
          let seen = 0; function call() {{ try {{ bad() }} catch (error) {{ seen++ }} }}"
     );
     let mut realm = crate::realm::Realm::with_options(crate::realm::RealmOptions {
