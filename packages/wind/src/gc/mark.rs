@@ -607,6 +607,7 @@ mod tests {
                 entries: [(Value::from_object(key1), Value::from_object(key2))]
                     .into_iter()
                     .collect(),
+                ..WeakMapData::default()
             });
             scope.heap_mut().set_payload(map1, u64::from(map1_raw));
 
@@ -618,6 +619,7 @@ mod tests {
                 entries: [(Value::from_object(key2), Value::from_object(weak_val))]
                     .into_iter()
                     .collect(),
+                ..WeakMapData::default()
             });
             scope.heap_mut().set_payload(map2, u64::from(map2_raw));
 

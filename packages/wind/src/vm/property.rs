@@ -182,7 +182,7 @@ fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     vm.heap
         .shapes
         .lookup(header.shape, atom)
-        .is_some_and(|slot| !slot.flags.is_accessor() && !slot.flags.is_writable())
+        .is_some_and(|slot| slot.flags.is_accessor() || !slot.flags.is_writable())
 }
 /// Writes an own data property at `offset` and makes room for it if there is none yet. That can
 /// move the cells, so whoever points at them has to look again.

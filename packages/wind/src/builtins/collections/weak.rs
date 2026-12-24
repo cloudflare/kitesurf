@@ -18,7 +18,7 @@ use crate::heap::{
     SlabClass, WeakMapData, WeakRefData, WeakSetData,
 };
 use crate::host::HostHooks;
-use crate::shape::{DictObject, PropertyFlags};
+use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{NATIVE_WORK_PER_STEP, NativeFnPtr, Vm, get_element, get_property};
 
@@ -49,33 +49,21 @@ pub(super) fn bool_value(flag: bool) -> Value {
     if flag { TRUE } else { FALSE }
 }
 
-pub(super) fn create_dict_proto(vm: &mut Vm, proto: Option<ObjectId>) -> ObjectId {
-    let raw = vm.heap.dicts.alloc_raw(DictObject::new());
+pub(super) fn create_shaped_proto(vm: &mut Vm, proto: Option<ObjectId>) -> ObjectId {
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
-    header.shape = ShapeId::DICT;
-    header.aux = raw;
     header.proto = proto;
     header.flags |= FLAG_IS_PROTO;
     vm.rooted_alloc_object(SlabClass::Class3, header)
 }
 
-fn dict_raw(vm: &Vm, id: ObjectId) -> Option<u32> {
-    let header = vm.heap.header(id);
-    (header.shape == ShapeId::DICT).then_some(header.aux)
-}
-
-pub(super) fn set_dict_entry(
+pub(super) fn set_proto_entry(
     vm: &mut Vm,
     id: ObjectId,
     atom: Atom,
     flags: PropertyFlags,
     value: Value,
 ) {
-    if let Some(raw) = dict_raw(vm, id)
-        && let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw)
-    {
-        dict.insert(atom, flags, value, Value::UNDEFINED);
-    }
+    let _ = crate::vm::property::add_property(vm, id, atom, flags, value);
 }
 
 pub(super) fn this_payload(vm: &Vm, this: Value, kind: ObjectKind, method: &'static str) -> R<u32> {
@@ -384,16 +372,53 @@ pub(super) fn weak_map_key_error() -> crate::error::JsError {
 pub(crate) fn weak_map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
     if let Some(mut data) = vm.heap.weak_maps.get_raw_mut(payload) {
         data.entries.insert(key, value);
+        data.last_key = key;
+        data.last_value = value;
     }
 }
 
 pub(super) fn weak_map_get_value(vm: &Vm, payload: u32, key: Value) -> Option<Value> {
-    vm.heap
+    let data = vm.heap.weak_maps.get_raw(payload)?;
+    if data.last_key.to_bits() == key.to_bits() {
+        return Some(data.last_value);
+    }
+    data.entries.get(&key).copied()
+}
+
+#[inline(never)]
+pub(crate) fn weak_map_shortcut(vm: &mut Vm, this: Value, key: Value, has_only: bool) -> Value {
+    let Some(id) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    let (kind, map) = vm.heap.kind_payload_of(id);
+    if kind != ObjectKind::WeakMap || key.as_object().is_none() {
+        return Value::EMPTY;
+    }
+    let Some(data) = vm.heap.weak_maps.get_raw(map) else {
+        return Value::EMPTY;
+    };
+    if data.last_key.to_bits() == key.to_bits() {
+        return if has_only { TRUE } else { data.last_value };
+    }
+    weak_map_shortcut_miss(vm, map, key, has_only)
+}
+
+#[cold]
+#[inline(never)]
+fn weak_map_shortcut_miss(vm: &mut Vm, map: u32, key: Value, has_only: bool) -> Value {
+    let found = vm
+        .heap
         .weak_maps
-        .get_raw(payload)?
-        .entries
-        .get(&key)
-        .copied()
+        .get_raw(map)
+        .and_then(|data| data.entries.get(&key).copied());
+    let Some(value) = found else {
+        return if has_only { FALSE } else { Value::UNDEFINED };
+    };
+    vm.heap.weak_maps.revise(map, |data| {
+        data.last_key = key;
+        data.last_value = value;
+    });
+    if has_only { TRUE } else { value }
 }
 
 /// Allocates a collection object whose state lives in an arena at `raw`.
@@ -456,7 +481,13 @@ fn weak_map_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<
         return Ok(FALSE);
     }
     let data = vm.heap.weak_maps.get_raw_mut(payload);
-    let removed = data.and_then(|mut data| data.entries.remove(&key));
+    let removed = data.and_then(|mut data| {
+        if data.last_key.to_bits() == key.to_bits() {
+            data.last_key = Value::EMPTY;
+            data.last_value = Value::EMPTY;
+        }
+        data.entries.remove(&key)
+    });
     Ok(bool_value(removed.is_some()))
 }
 
@@ -646,7 +677,7 @@ pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
     let object_proto = vm.intrinsics.object_proto;
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     for (index, &(name, ctor_fn)) in WEAK_CTORS.iter().enumerate() {
-        let proto = create_dict_proto(vm, object_proto);
+        let proto = create_shaped_proto(vm, object_proto);
         vm.root_temp(Value::from_object(proto));
         let ctor_value = ctor(vm, host, name, ctor_fn, Some(proto));
         vm.root_temp(ctor_value);
@@ -676,7 +707,7 @@ pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
             _ => &FINALIZATION_METHODS,
         };
         install_methods(vm, host, Value::from_object(proto), methods);
-        set_dict_entry(vm, proto, Atom::CONSTRUCTOR, METHOD_FLAGS, ctor_value);
+        set_proto_entry(vm, proto, Atom::CONSTRUCTOR, METHOD_FLAGS, ctor_value);
         if index == 3 && vm.proposals {
             let spec = MethodSpec::direct("cleanupSome", super::finalization::cleanup_some);
             let _ = install_method_one(vm, host, Value::from_object(proto), spec);

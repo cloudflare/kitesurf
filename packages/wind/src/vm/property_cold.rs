@@ -469,6 +469,14 @@ fn get_on_object_with(
         }
     } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
         let value = read_own_slot(vm, id, header, slot.offset);
+        if slot.flags.is_accessor() {
+            let result = if is_callable(vm, value) {
+                vm.call_value(value, recv, &[], host)?
+            } else {
+                Value::UNDEFINED
+            };
+            return Ok(Some((Some(result), None)));
+        }
         return Ok(Some((Some(value), None)));
     }
     if typed_length
@@ -674,13 +682,21 @@ fn delete_own_key(
         if new_shape == ShapeId::DICT {
             convert_to_dict(vm, id)?;
             let raw = vm.heap.header(id).aux;
-            if let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) {
-                dict.remove(atom);
+            let removed = vm
+                .heap
+                .dicts
+                .get_raw_mut(raw)
+                .and_then(|mut d| d.remove(atom));
+            if removed.is_some_and(|old| old.flags.is_accessor()) {
+                vm.heap.shapes.bump_own_accessor_epoch();
             }
         } else {
             // The place stays, and the collector reads all places. Without this the value would
             // live for as long as the object does.
             if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
+                if slot.flags.is_accessor() {
+                    vm.heap.shapes.bump_own_accessor_epoch();
+                }
                 write_own_slot(vm, id, slot.offset, Value::UNDEFINED)?;
             }
             vm.heap.set_shape(id, new_shape);
@@ -921,6 +937,14 @@ pub(crate) fn own_descriptor_atom(
     }
     if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
         let value = read_own_slot(vm, id, header, slot.offset);
+        if slot.flags.is_accessor() {
+            return Ok(Some(PropDesc::accessor(
+                value,
+                Value::UNDEFINED,
+                slot.flags.contains(PropertyFlags::ENUMERABLE),
+                slot.flags.contains(PropertyFlags::CONFIGURABLE),
+            )));
+        }
         return Ok(Some(data_desc(value, slot.flags)));
     }
     Ok(synthetic_own_desc(vm, id, header, atom))
