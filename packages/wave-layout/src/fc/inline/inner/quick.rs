@@ -19,6 +19,7 @@ use super::spacing_trim::{punct_class, trimmed_mark, Punct, Trimmed};
 use super::super::baseline::AlignGroup;
 use super::*;
 use crate::style_extract::{LineBreakStrictnessMode, WordBreak};
+mod ascii;
 mod quick_rtl;
 
 const SLOT_BYTES: usize = 16;
@@ -200,6 +201,8 @@ pub(crate) struct WordWidths {
     slots: Vec<Slot>,
     len: usize,
     rare: RareWidths,
+    /// ASCII advance tables, invalidated by the font generation.
+    ascii: ascii::AsciiLuts,
     /// Segmented items of paragraphs already seen, keyed by everything that shapes them.
     para_items: ParaItems,
     para_variants: Vec<ParaVariant>,
@@ -1666,6 +1669,40 @@ fn measure_segment_miss<const RARE: bool>(
         },
     };
     let features = &quick.style_list[qs_index as usize].features;
+    if let Some(ascii) = quick.table.ascii.measure(
+        &mut text.shaper,
+        &params,
+        features,
+        trim,
+        context,
+        clusters_wanted,
+        &mut quick.shaped,
+    ) {
+        let (width, trailing, first, last, widest) = ascii;
+        quick.table.insert(Slot {
+            key,
+            width,
+            trailing,
+        });
+        if needs_rare {
+            quick.table.rare.insert(RareSlot {
+                key,
+                first,
+                last,
+                widest,
+                trimmed: 0.0,
+            });
+            let facts = &mut quick.rare_facts;
+            facts.cluster_first = first;
+            facts.cluster_last = last;
+            facts.cluster_widest = if clusters_wanted { widest } else { -1.0 };
+            facts.punct_first = 0;
+            facts.punct_last = 0;
+            facts.trim_cap = 0.0;
+            facts.trimmed = 0.0;
+        }
+        return (width, trailing);
+    }
     let glyph_mark = quick.shaped.glyphs.len();
     let run_mark = quick.shaped.runs.len();
     text.shaper
