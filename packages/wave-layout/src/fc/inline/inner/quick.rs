@@ -709,6 +709,12 @@ pub(super) struct Quick {
     bidi: Vec<BidiRun>,
     /// Whether the last collected text holds a character that can start a right-to-left run.
     text_rtl: bool,
+    /// Text collection accumulators of the paragraph being collected.
+    text_bytes: u64,
+    text_seen: bool,
+    text_prior_space: bool,
+    text_prev_punct: Option<Punct>,
+    bidi_open: Vec<&'static str>,
     /// The bidi level and font of the piece that `measure_segment` shapes next.
     piece_level: u8,
     piece_face: Option<(i32, f32)>,
@@ -755,6 +761,11 @@ impl Quick {
             breaks: Vec::new(),
             bidi: Vec::new(),
             text_rtl: false,
+            text_bytes: 0,
+            text_seen: false,
+            text_prior_space: false,
+            text_prev_punct: None,
+            bidi_open: Vec::new(),
             piece_level: 0,
             piece_face: None,
             probe_breaks: Vec::new(),
@@ -2109,6 +2120,233 @@ fn lang_is_ja_zh_at(doc: &Document, node: NodeId) -> bool {
     matches!((first, second), (b'j', b'a') | (b'z', b'h'))
 }
 
+/// Append one text run to `flow` and push its event. `node` is None for generated content.
+#[inline(never)]
+fn push_text_run(
+    quick: &mut Quick,
+    doc: &Document,
+    flow: &mut String,
+    events: &mut Vec<Event>,
+    raw: &str,
+    style_id: StyleId,
+    qs: u32,
+    base: BaselineShift,
+    node: Option<NodeId>,
+) -> Result<(), u8> {
+    let (simple, pair, last_punct, cjk) =
+        simple_text(raw, quick.text_prev_punct, &mut quick.text_rtl);
+    quick.text_prev_punct = last_punct;
+    if !simple {
+        return Err(R_WORD_NONASCII);
+    }
+    let (anywhere, white_space) = {
+        let qs_style = &quick.style_list[qs as usize];
+        (qs_style.anywhere, qs_style.white_space)
+    };
+    quick.rare_para |= anywhere;
+    quick.punct_para |= pair;
+    let trims = !quick.text_seen || quick.text_prior_space;
+    let start = flow.len();
+    if !white_space.collapses_spaces() && raw.as_bytes().contains(&b'\t') {
+        return Err(R_TAB);
+    }
+    collapse_whitespace_into_ascii_flag(raw, white_space, trims, flow);
+    let len = flow.len() - start;
+    if len == 0 {
+        return Ok(());
+    }
+    quick.text_prior_space = flow[start..].ends_with(' ');
+    quick.text_seen = true;
+    let lang = match node {
+        Some(node) => {
+            quick.cjk_para |= cjk;
+            if cjk {
+                0x80 | quick_cjk::lang_kind(doc, node)
+            } else if !raw.is_ascii() && lang_is_ja_zh_at(doc, node) {
+                0x40
+            } else {
+                0
+            }
+        }
+        None => 0,
+    };
+    events.push(Event::Text {
+        start: u32::try_from(start).unwrap_or(u32::MAX),
+        len: u32::try_from(len).unwrap_or(u32::MAX),
+        style_id,
+        qs,
+        base,
+        lang,
+    });
+    Ok(())
+}
+
+/// The shift of a child box whose vertical-align is not the baseline.
+#[cold]
+#[inline(never)]
+fn child_shift(
+    quick: &mut Quick,
+    base: BaselineShift,
+    valign: VerticalAlign,
+    extents: BoxExtents,
+    parent_qs: u32,
+) -> BaselineShift {
+    let parent = &quick.style_list[parent_qs as usize];
+    let metrics = ParentMetrics {
+        ascent: parent.ascent,
+        descent: parent.descent,
+        x_height: parent.x_height,
+        font_size: parent.font_size,
+    };
+    quick.alignment.child(base, valign, extents, || metrics)
+}
+
+/// The closing edge of an inline element.
+#[cold]
+#[inline(never)]
+fn exit_frame(
+    quick: &mut Quick,
+    boxes: &BoxTree,
+    flow: &mut String,
+    events: &mut Vec<Event>,
+    style_id: StyleId,
+    qs_index: u32,
+    emit: bool,
+    code: u8,
+    inline: f32,
+) {
+    let close = close_text(code);
+    if !close.is_empty() {
+        quick.bidi_open.pop();
+        flow.push_str(close);
+    }
+    if !emit {
+        return;
+    }
+    let style = boxes.style_by_id(style_id);
+    let (ascent, descent) = {
+        let qs = &quick.style_list[qs_index as usize];
+        (qs.ascent, qs.descent)
+    };
+    let edge = inline_edge(None, style, inline, false, 0.0, 0.0, ascent, descent, false);
+    events.push(Event::EdgeEnd {
+        width: edge.width,
+        opaque: edge.width != 0.0 || edge.margin != 0.0,
+    });
+}
+
+/// A generated `::before` or `::after` piece of an inline element.
+#[cold]
+#[inline(never)]
+fn piece_frame(
+    quick: &mut Quick,
+    doc: &Document,
+    text: &TextContext,
+    boxes: &mut BoxTree,
+    pieces: &[Piece],
+    buffer: &str,
+    flow: &mut String,
+    events: &mut Vec<Event>,
+    index: u32,
+    base: BaselineShift,
+    parent_qs: u32,
+) -> Result<(), u8> {
+    let Some(piece) = pieces.get(index as usize) else {
+        return Ok(());
+    };
+    let Some(style_id) = boxes.style_id_for_computed(piece.style) else {
+        return Err(R_ELEMENT);
+    };
+    let style_addr = piece.style;
+    let qs_index = ensure_style(
+        quick,
+        boxes,
+        style_addr,
+        |_| style_id,
+        &text.fonts,
+        R_INLINE_STYLE,
+    )?;
+    let (extents, valign) = {
+        let qs = &quick.style_list[qs_index as usize];
+        (qs.extents, boxes.style_by_id(style_id).vertical_align)
+    };
+    let child_base = if matches!(valign, VerticalAlign::Baseline) {
+        base
+    } else {
+        child_shift(quick, base, valign, extents, parent_qs)
+    };
+    let raw = buffer
+        .get(piece.start as usize..piece.end as usize)
+        .unwrap_or("");
+    quick.text_bytes += raw.len() as u64;
+    if raw.is_empty() {
+        return Ok(());
+    }
+    push_text_run(
+        quick, doc, flow, events, raw, style_id, qs_index, child_base, None,
+    )
+}
+
+/// A `<br>` element, which ends the line also when wrapping is off.
+#[cold]
+#[inline(never)]
+fn break_node(
+    quick: &mut Quick,
+    boxes: &mut BoxTree,
+    doc: &Document,
+    node: NodeId,
+    flow: &mut String,
+    events: &mut Vec<Event>,
+) -> Result<(), u8> {
+    let Some((style_id, _, _)) = element_style(boxes, doc, node) else {
+        return Err(R_ELEMENT);
+    };
+    if boxes.style_by_id(style_id).clear != ClearSide::None {
+        return Err(R_BREAK);
+    }
+    events.push(Event::Break);
+    // The full path keeps a newline in its collapsed text, and it is a
+    // paragraph separator for the bidi runs around it.
+    flow.push('\n');
+    for open in &quick.bidi_open {
+        flow.push_str(open);
+    }
+    quick.text_seen = false;
+    quick.text_prior_space = false;
+    Ok(())
+}
+
+/// An atomic inline box, one item with its own margins and baseline.
+#[cold]
+#[inline(never)]
+fn push_atomic_event(
+    quick: &mut Quick,
+    events: &mut Vec<Event>,
+    spec: &AtomicSpec,
+    node: NodeId,
+    base: BaselineShift,
+    parent_qs: u32,
+) {
+    let (width, over, under, line_height) = super::quick_boxes::atomic_metrics(spec);
+    let break_after = quick.style_list[parent_qs as usize]
+        .white_space
+        .allows_wrap();
+    quick.atomic_events.push(AtomicEvent {
+        width,
+        over,
+        under,
+        line_height,
+        base,
+        break_after,
+        node,
+        margin_left: spec.margins.left,
+        baseline: spec.baseline,
+    });
+    events.push(Event::Atomic(quick.atomic_events.len() as u32 - 1));
+    quick.text_seen = true;
+    quick.text_prior_space = false;
+}
+
 /// Walk the nodes and fill `flow` and `events`. Returns the text bytes that it read.
 pub(super) fn collect_events(
     quick: &mut Quick,
@@ -2130,11 +2368,6 @@ pub(super) fn collect_events(
         atomics,
         base_rtl,
     } = *walk;
-    let mut bytes = 0u64;
-    let (mut seen, mut prior_space) = (false, false);
-    let mut prev_punct = None;
-    let mut rtl = false;
-    let mut bidi_open: Vec<&'static str> = Vec::new();
     let has_atomics = !atomics.is_empty();
     let mut next_atomic = 0usize;
     flow.clear();
@@ -2142,16 +2375,21 @@ pub(super) fn collect_events(
     quick.rare_para = false;
     quick.punct_para = false;
     quick.cjk_para = false;
+    quick.text_rtl = false;
+    quick.text_bytes = 0;
+    quick.text_seen = false;
+    quick.text_prior_space = false;
+    quick.text_prev_punct = None;
+    quick.bidi_open.clear();
     if has_atomics {
         quick.atomic_events.clear();
     }
     quick.alignment.clear();
-    let mut stack = std::mem::take(&mut quick.stack);
-    stack.clear();
+    quick.stack.clear();
     // The block's own `::after` comes after every node, and its `::before` before every node.
     for (index, piece) in pieces.iter().enumerate() {
         if Some(piece.node) == container && piece.after {
-            stack.push(Frame::Piece(
+            quick.stack.push(Frame::Piece(
                 index as u32,
                 BaselineShift::default(),
                 text_qs,
@@ -2159,7 +2397,7 @@ pub(super) fn collect_events(
         }
     }
     for &node in nodes.iter().rev() {
-        stack.push(Frame::Enter(
+        quick.stack.push(Frame::Enter(
             node,
             text_style,
             text_qs,
@@ -2168,113 +2406,24 @@ pub(super) fn collect_events(
     }
     for (index, piece) in pieces.iter().enumerate().rev() {
         if Some(piece.node) == container && !piece.after {
-            stack.push(Frame::Piece(
+            quick.stack.push(Frame::Piece(
                 index as u32,
                 BaselineShift::default(),
                 text_qs,
             ));
         }
     }
-    while let Some(frame) = stack.pop() {
+    while let Some(frame) = quick.stack.pop() {
         match frame {
             Frame::Exit(style_id, qs_index, emit, code) => {
-                let close = close_text(code);
-                if !close.is_empty() {
-                    bidi_open.pop();
-                    flow.push_str(close);
-                }
-                if !emit {
-                    continue;
-                }
-                let style = boxes.style_by_id(style_id);
-                let (ascent, descent) = {
-                    let qs = &quick.style_list[qs_index as usize];
-                    (qs.ascent, qs.descent)
-                };
-                let edge =
-                    inline_edge(None, style, inline, false, 0.0, 0.0, ascent, descent, false);
-                events.push(Event::EdgeEnd {
-                    width: edge.width,
-                    opaque: edge.width != 0.0 || edge.margin != 0.0,
-                });
+                exit_frame(
+                    quick, boxes, flow, events, style_id, qs_index, emit, code, inline,
+                );
             }
             Frame::Piece(index, base, parent_qs) => {
-                let Some(piece) = pieces.get(index as usize) else {
-                    continue;
-                };
-                let Some(style_id) = boxes.style_id_for_computed(piece.style) else {
-                    quick.stack = stack;
-                    return Err(R_ELEMENT);
-                };
-                let style_addr = piece.style;
-                let qs_index = ensure_style(
-                    quick,
-                    boxes,
-                    style_addr,
-                    |_| style_id,
-                    &text.fonts,
-                    R_INLINE_STYLE,
+                piece_frame(
+                    quick, doc, text, boxes, pieces, buffer, flow, events, index, base, parent_qs,
                 )?;
-                let (extents, valign) = {
-                    let qs = &quick.style_list[qs_index as usize];
-                    (qs.extents, boxes.style_by_id(style_id).vertical_align)
-                };
-                let (pa, pd, px, ps) = {
-                    let parent = &quick.style_list[parent_qs as usize];
-                    (
-                        parent.ascent,
-                        parent.descent,
-                        parent.x_height,
-                        parent.font_size,
-                    )
-                };
-                let child_base = quick
-                    .alignment
-                    .child(base, valign, extents, || ParentMetrics {
-                        ascent: pa,
-                        descent: pd,
-                        x_height: px,
-                        font_size: ps,
-                    });
-                let raw = buffer
-                    .get(piece.start as usize..piece.end as usize)
-                    .unwrap_or("");
-                bytes += raw.len() as u64;
-                if raw.is_empty() {
-                    continue;
-                }
-                let (simple, pair, last_punct, _) = simple_text(raw, prev_punct, &mut rtl);
-                prev_punct = last_punct;
-                if !simple {
-                    quick.stack = stack;
-                    return Err(R_WORD_NONASCII);
-                }
-                let qs_style = &quick.style_list[qs_index as usize];
-                quick.rare_para |= qs_style.anywhere;
-                quick.punct_para |= pair;
-                let trims = !seen || prior_space;
-                let start = flow.len();
-                let white_space = quick.style_list[qs_index as usize].white_space;
-                if !white_space.collapses_spaces() && raw.as_bytes().contains(&b'\t') {
-                    quick.stack = stack;
-                    return Err(R_TAB);
-                }
-                collapse_whitespace_into_ascii_flag(raw, white_space, trims, flow);
-                let len = flow.len() - start;
-                if len == 0 {
-                    continue;
-                }
-                let source = &flow[start..];
-                prior_space = source.ends_with(' ');
-                seen = true;
-                events.push(Event::Text {
-                    start: u32::try_from(start).unwrap_or(u32::MAX),
-                    len: u32::try_from(len).unwrap_or(u32::MAX),
-                    style_id,
-                    qs: qs_index,
-                    base: child_base,
-                    lang: 0,
-                });
             }
             Frame::Enter(node, parent_style, parent_qs, base) => {
                 let Some(links) = doc.links(node) else {
@@ -2283,54 +2432,21 @@ pub(super) fn collect_events(
                 match links.kind {
                     NodeKind::Text => {
                         let raw = doc.text(node).unwrap_or("");
-                        bytes += raw.len() as u64;
+                        quick.text_bytes += raw.len() as u64;
                         if raw.is_empty() {
                             continue;
                         }
-                        let (simple, pair, last_punct, cjk) =
-                            simple_text(raw, prev_punct, &mut rtl);
-                        prev_punct = last_punct;
-                        if !simple {
-                            quick.stack = stack;
-                            return Err(R_WORD_NONASCII);
-                        }
-                        let qs_style = &quick.style_list[parent_qs as usize];
-                        quick.rare_para |= qs_style.anywhere;
-                        quick.punct_para |= pair;
-                        let trims = !seen || prior_space;
-                        let start = flow.len();
-                        let white_space = quick.style_list[parent_qs as usize].white_space;
-                        // Tabs expand to tab stops, which the quick path does not do.
-                        if !white_space.collapses_spaces() && raw.as_bytes().contains(&b'\t') {
-                            quick.stack = stack;
-                            return Err(R_TAB);
-                        }
-                        collapse_whitespace_into_ascii_flag(raw, white_space, trims, flow);
-                        let len = flow.len() - start;
-                        if len == 0 {
-                            continue;
-                        }
-                        let source = &flow[start..];
-                        prior_space = source.ends_with(' ');
-                        seen = true;
-                        quick.cjk_para |= cjk;
-                        let lang = if cjk {
-                            0x80 | quick_cjk::lang_kind(doc, node)
-                        } else if !raw.is_ascii() && lang_is_ja_zh_at(doc, node) {
-                            0x40
-                        } else {
-                            0
-                        };
-                        let start = u32::try_from(start).unwrap_or(u32::MAX);
-                        let len = u32::try_from(len).unwrap_or(u32::MAX);
-                        events.push(Event::Text {
-                            start,
-                            len,
-                            style_id: parent_style,
-                            qs: parent_qs,
+                        push_text_run(
+                            quick,
+                            doc,
+                            flow,
+                            events,
+                            raw,
+                            parent_style,
+                            parent_qs,
                             base,
-                            lang,
-                        });
+                            Some(node),
+                        )?;
                     }
                     NodeKind::Element => {
                         let Some(el) = doc.element(node) else {
@@ -2342,54 +2458,18 @@ pub(super) fn collect_events(
                         {
                             let spec = &atomics[next_atomic];
                             next_atomic += 1;
-                            let (width, over, under, line_height) =
-                                super::quick_boxes::atomic_metrics(spec);
-                            let break_after = quick.style_list[parent_qs as usize]
-                                .white_space
-                                .allows_wrap();
-                            quick.atomic_events.push(AtomicEvent {
-                                width,
-                                over,
-                                under,
-                                line_height,
-                                base,
-                                break_after,
-                                node,
-                                margin_left: spec.margins.left,
-                                baseline: spec.baseline,
-                            });
-                            events.push(Event::Atomic(quick.atomic_events.len() as u32 - 1));
-                            seen = true;
-                            prior_space = false;
+                            push_atomic_event(quick, events, spec, node, base, parent_qs);
                             continue;
                         }
                         if &*el.local_name == "br" {
-                            let Some((style_id, _, _)) = element_style(boxes, doc, node) else {
-                                quick.stack = stack;
-                                return Err(R_ELEMENT);
-                            };
-                            if boxes.style_by_id(style_id).clear != ClearSide::None {
-                                quick.stack = stack;
-                                return Err(R_BREAK);
-                            }
-                            events.push(Event::Break);
-                            // The full path keeps a newline in its collapsed text, and it is a
-                            // paragraph separator for the bidi runs around it.
-                            flow.push('\n');
-                            for open in &bidi_open {
-                                flow.push_str(open);
-                            }
-                            seen = false;
-                            prior_space = false;
+                            break_node(quick, boxes, doc, node, flow, events)?;
                             continue;
                         }
                         if !el.ns.is_html() || el.shadow_root().is_some() {
-                            quick.stack = stack;
                             return Err(R_ELEMENT);
                         }
                         let Some((style_id, style_addr, ub)) = element_style(boxes, doc, node)
                         else {
-                            quick.stack = stack;
                             return Err(R_ELEMENT);
                         };
                         let display = boxes.style_by_id(style_id).display;
@@ -2397,7 +2477,6 @@ pub(super) fn collect_events(
                             continue;
                         }
                         if display != DisplayMode::Inline {
-                            quick.stack = stack;
                             return Err(R_ELEMENT);
                         }
                         let qs_index = ensure_style(
@@ -2413,28 +2492,14 @@ pub(super) fn collect_events(
                             let style = boxes.style_by_id(style_id);
                             (qs.extents, style.vertical_align, qs.ascent, qs.descent)
                         };
-                        let (pa, pd, px, ps) = {
-                            let parent = &quick.style_list[parent_qs as usize];
-                            (
-                                parent.ascent,
-                                parent.descent,
-                                parent.x_height,
-                                parent.font_size,
-                            )
+                        let child_base = if matches!(valign, VerticalAlign::Baseline) {
+                            base
+                        } else {
+                            child_shift(quick, base, valign, extents, parent_qs)
                         };
-                        let child_base =
-                            quick
-                                .alignment
-                                .child(base, valign, extents, || ParentMetrics {
-                                    ascent: pa,
-                                    descent: pd,
-                                    x_height: px,
-                                    font_size: ps,
-                                });
                         let style = boxes.style_by_id(style_id);
                         let skip_edges = &*el.local_name == "li" && !style.has_inline_edges();
                         if !skip_edges && !fixed_inline_edges(style) {
-                            quick.stack = stack;
                             return Err(R_INLINE_STYLE);
                         }
                         let (open, close) = if skip_edges {
@@ -2463,25 +2528,31 @@ pub(super) fn collect_events(
                             });
                         }
                         if !open.is_empty() {
-                            bidi_open.push(open);
+                            quick.bidi_open.push(open);
                             flow.push_str(open);
                         }
-                        stack.push(Frame::Exit(
+                        quick.stack.push(Frame::Exit(
                             style_id,
                             qs_index,
                             !skip_edges,
                             close_code(close),
                         ));
-                        if let Some(index) = piece_index(pieces, node, true) {
-                            stack.push(Frame::Piece(index, child_base, qs_index));
+                        if !pieces.is_empty() {
+                            if let Some(index) = piece_index(pieces, node, true) {
+                                quick.stack.push(Frame::Piece(index, child_base, qs_index));
+                            }
                         }
                         quick.children.clear();
                         push_flat_children(doc, node, &mut quick.children);
                         for &child in quick.children.iter().rev() {
-                            stack.push(Frame::Enter(child, style_id, qs_index, child_base));
+                            quick
+                                .stack
+                                .push(Frame::Enter(child, style_id, qs_index, child_base));
                         }
-                        if let Some(index) = piece_index(pieces, node, false) {
-                            stack.push(Frame::Piece(index, child_base, qs_index));
+                        if !pieces.is_empty() {
+                            if let Some(index) = piece_index(pieces, node, false) {
+                                quick.stack.push(Frame::Piece(index, child_base, qs_index));
+                            }
                         }
                     }
                     _ => {}
@@ -2489,12 +2560,10 @@ pub(super) fn collect_events(
             }
         }
     }
-    quick.stack = stack;
-    quick.text_rtl = rtl;
-    if (base_rtl || rtl) && has_atomics {
+    if (base_rtl || quick.text_rtl) && has_atomics {
         return Err(R_WORD_NONASCII);
     }
-    Ok(bytes)
+    Ok(quick.text_bytes)
 }
 
 /// Turn the events into items: words split at spaces with SIMD, other ASCII text by the breaker.
@@ -3471,6 +3540,107 @@ fn float_line_band(
     free.1 - free.0
 }
 
+/// The block and style facts that line breaking and line finishing share.
+struct LineCfg<'a> {
+    style: &'a BoxStyle,
+    inline: f32,
+    indent: f32,
+    strut_height: f32,
+    wrap: bool,
+    break_word: bool,
+    base_ascent: f32,
+    base_descent: f32,
+    base_line_height: f32,
+    has_line_height: bool,
+}
+
+/// One line's running state when it is finished.
+#[derive(Clone, Copy)]
+struct LineRun {
+    start: usize,
+    index: usize,
+    block: f32,
+    plan_height: f32,
+    first_indent: f32,
+    used: f32,
+    tail: f32,
+    count: u32,
+}
+
+fn line_cfg<'a>(style: &'a BoxStyle, qs: &QuickStyle, inline: f32) -> LineCfg<'a> {
+    LineCfg {
+        style,
+        inline,
+        indent: match style.text_indent() {
+            LengthPct::Px(px) => px,
+            _ => 0.0,
+        },
+        strut_height: qs.extents.line_height.max(0.0),
+        wrap: style.white_space.allows_wrap(),
+        break_word: style.overflow_wrap != OverflowWrap::Normal,
+        base_ascent: qs.extents.over,
+        base_descent: qs.extents.under,
+        base_line_height: qs.extents.line_height,
+        has_line_height: style.line_height.is_some(),
+    }
+}
+
+/// The line that starts when an item overflows the band.
+struct WrapOut {
+    index: usize,
+    plan_height: f32,
+    shown: bool,
+    hi: f32,
+}
+
+#[cold]
+#[inline(never)]
+fn wrap_here(
+    items: &[QItem],
+    index: usize,
+    start: usize,
+    open_edge: (usize, f32),
+    previous: (usize, f32, bool),
+    breaks_at_prev: bool,
+    plan_height: f32,
+    shown: bool,
+    threshold: f32,
+    hi: f32,
+) -> Option<WrapOut> {
+    let open_at = if open_edge.0 != 0 {
+        open_edge.0 - 1
+    } else {
+        index
+    };
+    let prev_at = if previous.0 > start && previous.0 <= index {
+        previous.0
+    } else {
+        0
+    };
+    let next = wrap_target(items, breaks_at_prev, prev_at, open_at);
+    if next == usize::MAX {
+        return None;
+    }
+    let (plan_height, shown) = if breaks_at_prev {
+        (
+            if open_edge.0 != 0 {
+                open_edge.1
+            } else {
+                plan_height
+            },
+            shown,
+        )
+    } else {
+        (previous.1, previous.2)
+    };
+    Some(WrapOut {
+        index: next,
+        plan_height,
+        shown,
+        hi: if threshold < hi { threshold } else { hi },
+    })
+}
+
 /// What the quick breaker has recorded of the lines it finished so far.
 #[derive(Clone, Copy)]
 struct LineState {
@@ -3485,35 +3655,23 @@ struct LineState {
 #[inline(never)]
 fn finish_line(
     alignment: &mut Alignment,
-    style: &BoxStyle,
-    inline: f32,
+    cfg: &LineCfg<'_>,
     items: &[QItem],
-    start: usize,
-    index: usize,
-    block: f32,
-    plan_height: f32,
-    has_line_height: bool,
-    base_ascent: f32,
-    base_descent: f32,
-    base_line_height: f32,
-    first_indent: f32,
-    used: f32,
-    tail: f32,
-    strut_height: f32,
-    count: u32,
+    run: LineRun,
     state: &mut LineState,
     floats: &mut Option<FloatBand<'_>>,
     atomic_seen: &mut usize,
     atoms: &mut Option<AtomicOut<'_, '_>>,
 ) -> f32 {
-    alignment.start_line(Some((base_ascent, base_descent)));
+    let (start, index, block) = (run.start, run.index, run.block);
+    alignment.start_line(Some((cfg.base_ascent, cfg.base_descent)));
     for item in items.get(start..index).unwrap_or(&[]) {
         match item.kind {
             Kind::Text => {
-                let fits = item.line_height <= base_line_height + FIT_SLACK
-                    && (has_line_height
-                        || (item.over <= base_ascent + FIT_SLACK
-                            && item.under <= base_descent + FIT_SLACK));
+                let fits = item.line_height <= cfg.base_line_height + FIT_SLACK
+                    && (cfg.has_line_height
+                        || (item.over <= cfg.base_ascent + FIT_SLACK
+                            && item.under <= cfg.base_descent + FIT_SLACK));
                 if item.base == BaselineShift::default() && fits {
                     continue;
                 }
@@ -3524,10 +3682,10 @@ fn finish_line(
         }
     }
     let (ascent, descent) = alignment.finish_line();
-    let extra = (plan_height - (ascent + descent)).max(0.0) * 0.5;
+    let extra = (run.plan_height - (ascent + descent)).max(0.0) * 0.5;
     let (ascent, descent) = (ascent + extra, descent + extra);
-    let height = (ascent + descent).max(plan_height);
-    if count == 0 {
+    let height = (ascent + descent).max(run.plan_height);
+    if run.count == 0 {
         state.first = (block, ascent);
     }
     state.last = (block, ascent);
@@ -3538,10 +3696,10 @@ fn finish_line(
         height,
         ascent,
         descent,
-        band: (0.0, inline),
-        indent: first_indent,
-        used,
-        trailing: tail,
+        band: (0.0, cfg.inline),
+        indent: run.first_indent,
+        used: run.used,
+        trailing: run.tail,
         tail_first_end: 0.0,
         start_pad: 0.0,
         visible: true,
@@ -3553,8 +3711,8 @@ fn finish_line(
         bottom_gap: 0.0,
         own_extents: (ascent, descent),
     };
-    let one = plan_overflow(style, inline, plan);
-    if count == 0 {
+    let one = plan_overflow(cfg.style, cfg.inline, plan);
+    if run.count == 0 {
         state.scroll = one.scroll;
         state.ink = one.ink;
     } else {
@@ -3565,12 +3723,12 @@ fn finish_line(
         let band_start = match floats.as_mut() {
             Some(band) => {
                 let at = band.block_origin + block;
-                let step = strut_height.max(FIT_SLACK);
-                band.band(at, step, inline).0
+                let step = cfg.strut_height.max(FIT_SLACK);
+                band.band(at, step, cfg.inline).0
             }
             None => 0.0,
         };
-        let mut cursor = out.origin.0 + band_start + first_indent;
+        let mut cursor = out.origin.0 + band_start + run.first_indent;
         for item in items.get(start..index).unwrap_or(&[]) {
             if item.kind == Kind::Atomic {
                 if let Some(info) = out.items.get(*atomic_seen) {
@@ -3597,15 +3755,14 @@ fn finish_lines(
     count: u32,
     lo: f32,
     hi: f32,
-    inline: f32,
+    cfg: &LineCfg<'_>,
     range: bool,
-    break_word: bool,
 ) -> Lines {
-    let (mut width_lo, mut width_hi) = (inline, inline);
+    let (mut width_lo, mut width_hi) = (cfg.inline, cfg.inline);
     if range {
         width_lo = lo;
         width_hi = hi;
-        if break_word {
+        if cfg.break_word {
             let mut widest = 0.0f32;
             for item in items {
                 if item.kind == Kind::Text && item.width > widest {
@@ -3639,18 +3796,9 @@ fn closing_start(items: &[QItem]) -> usize {
 fn break_lines(
     alignment: &mut Alignment,
     items: &[QItem],
-    style: &BoxStyle,
-    inline: f32,
-    indent: f32,
-    strut_height: f32,
-    wrap: bool,
-    break_word: bool,
-    base_ascent: f32,
-    base_descent: f32,
-    base_line_height: f32,
+    cfg: &LineCfg<'_>,
     mut floats: Option<FloatBand<'_>>,
     mut atoms: Option<AtomicOut<'_, '_>>,
-    has_line_height: bool,
 ) -> Lines {
     let mut state = LineState {
         first: (f32::NAN, f32::NAN),
@@ -3671,9 +3819,9 @@ fn break_lines(
             index,
             block,
             count,
-            inline,
-            indent,
-            strut_height,
+            cfg.inline,
+            cfg.indent,
+            cfg.strut_height,
         );
         if band_width < 0.0 {
             block -= band_width;
@@ -3689,8 +3837,8 @@ fn break_lines(
         let mut open_edge = (0usize, 0.0f32);
         let mut gap = (0usize, 0usize);
         let mut has_opened = false;
-        let mut plan_height = strut_height.max(0.0);
-        let first_indent = if count == 0 { indent } else { 0.0 };
+        let mut plan_height = cfg.strut_height.max(0.0);
+        let first_indent = if count == 0 { cfg.indent } else { 0.0 };
         while index < items.len() {
             let item = &items[index];
             let width = item.width;
@@ -3707,7 +3855,7 @@ fn break_lines(
             };
             let threshold =
                 used + width - trailing_break.max(item.kept_space) + first_indent - FIT_SLACK;
-            let eligible = wrap && !(hangs && gap.0 < items.len());
+            let eligible = cfg.wrap && !(hangs && gap.0 < items.len());
             let over = eligible && threshold > band_width;
             let closes_content = item.kind == Kind::EdgeEnd && !has_opened;
             let breaks_at_prev = prev_break_after && !closes_content;
@@ -3719,30 +3867,22 @@ fn break_lines(
                 } else {
                     last_break
                 };
-                let open_at = if open_edge.0 != 0 {
-                    open_edge.0 - 1
-                } else {
-                    index
-                };
-                let prev_at = if previous.0 > start && previous.0 <= index {
-                    previous.0
-                } else {
-                    0
-                };
-                let next = wrap_target(items, breaks_at_prev, prev_at, open_at);
-                if next != usize::MAX {
-                    index = next;
-                    if breaks_at_prev {
-                        if open_edge.0 != 0 {
-                            plan_height = open_edge.1;
-                        }
-                    } else {
-                        plan_height = previous.1;
-                        shown = previous.2;
-                    }
-                    if threshold < hi {
-                        hi = threshold;
-                    }
+                if let Some(out) = wrap_here(
+                    items,
+                    index,
+                    start,
+                    open_edge,
+                    previous,
+                    breaks_at_prev,
+                    plan_height,
+                    shown,
+                    threshold,
+                    hi,
+                ) {
+                    index = out.index;
+                    plan_height = out.plan_height;
+                    shown = out.shown;
+                    hi = out.hi;
                     break;
                 }
             }
@@ -3781,7 +3921,7 @@ fn break_lines(
                 tail = item.trail_after(width, tail);
                 let closes = tail > 0.0 && index + 1 < items.len() && index + 1 >= closing_start;
                 prev_break_after =
-                    (wrap || item.kind == Kind::Atomic) && item.break_after && !closes;
+                    (cfg.wrap || item.kind == Kind::Atomic) && item.break_after && !closes;
                 if prev_break_after {
                     last_break = (index + 1, plan_height, shown);
                 }
@@ -3794,22 +3934,18 @@ fn break_lines(
         if shown {
             let height = finish_line(
                 alignment,
-                style,
-                inline,
+                cfg,
                 items,
-                start,
-                index,
-                block,
-                plan_height,
-                has_line_height,
-                base_ascent,
-                base_descent,
-                base_line_height,
-                first_indent,
-                used,
-                tail,
-                strut_height,
-                count,
+                LineRun {
+                    start,
+                    index,
+                    block,
+                    plan_height,
+                    first_indent,
+                    used,
+                    tail,
+                    count,
+                },
                 &mut state,
                 &mut floats,
                 &mut atomic_seen,
@@ -3826,9 +3962,8 @@ fn break_lines(
         count,
         lo,
         hi,
-        inline,
-        wrap && floats.is_none(),
-        break_word,
+        cfg,
+        cfg.wrap && floats.is_none(),
     )
 }
 
@@ -3858,38 +3993,13 @@ fn break_para(
         style_list,
         ..
     } = quick;
-    let (extents, indent) = {
-        let qs = &style_list[block_qs as usize];
-        (
-            qs.extents,
-            match style.text_indent() {
-                LengthPct::Px(px) => px,
-                _ => 0.0,
-            },
-        )
-    };
-    let strut_height = extents.line_height.max(0.0);
+    let cfg = line_cfg(style, &style_list[block_qs as usize], inline);
     let atoms = out.map(|out| AtomicOut {
         items: atomics.as_slice(),
         positions: out.positions,
         origin: out.origin,
     });
-    break_lines(
-        alignment,
-        items.as_slice(),
-        style,
-        inline,
-        indent,
-        strut_height,
-        style.white_space.allows_wrap(),
-        style.overflow_wrap != OverflowWrap::Normal,
-        extents.over,
-        extents.under,
-        extents.line_height,
-        floats,
-        atoms,
-        style.line_height.is_some(),
-    )
+    break_lines(alignment, items.as_slice(), &cfg, floats, atoms)
 }
 
 fn nodes_key(nodes: &[NodeId]) -> u64 {
@@ -3946,33 +4056,8 @@ pub(super) fn saved_lines(
         return None;
     }
     let items = saved.get(start as usize..(start + len) as usize)?;
-    let (extents, indent) = {
-        let qs = &style_list[block_qs as usize];
-        (
-            qs.extents,
-            match style.text_indent() {
-                LengthPct::Px(px) => px,
-                _ => 0.0,
-            },
-        )
-    };
-    let strut_height = extents.line_height.max(0.0);
-    Some(break_lines(
-        alignment,
-        items,
-        style,
-        inline,
-        indent,
-        strut_height,
-        style.white_space.allows_wrap(),
-        style.overflow_wrap != OverflowWrap::Normal,
-        extents.over,
-        extents.under,
-        extents.line_height,
-        None,
-        None,
-        style.line_height.is_some(),
-    ))
+    let cfg = line_cfg(style, &style_list[block_qs as usize], inline);
+    Some(break_lines(alignment, items, &cfg, None, None))
 }
 
 /// Try the quick path. `None` means that the full path must run.
@@ -4074,34 +4159,9 @@ pub(super) fn find(
             quick.fail(doc, nodes, R_OVERFLOW);
             return None;
         }
-        let (extents, indent) = {
-            let qs = &quick.style_list[block_qs as usize];
-            (
-                qs.extents,
-                match style.text_indent() {
-                    LengthPct::Px(px) => px,
-                    _ => 0.0,
-                },
-            )
-        };
-        let strut_height = extents.line_height.max(0.0);
+        let cfg = line_cfg(style, &quick.style_list[block_qs as usize], inline);
         quick.quick_paragraphs += 1;
-        return Some(break_lines(
-            &mut quick.alignment,
-            items,
-            style,
-            inline,
-            indent,
-            strut_height,
-            style.white_space.allows_wrap(),
-            style.overflow_wrap != OverflowWrap::Normal,
-            extents.over,
-            extents.under,
-            extents.line_height,
-            None,
-            None,
-            style.line_height.is_some(),
-        ));
+        return Some(break_lines(&mut quick.alignment, items, &cfg, None, None));
     }
     let cacheable = pieces.is_empty() && atomics.is_empty();
     let dirty = cacheable
