@@ -6,6 +6,7 @@
 
 pub(crate) mod extra;
 pub(crate) mod replace;
+pub(crate) mod search;
 
 use smallvec::SmallVec;
 

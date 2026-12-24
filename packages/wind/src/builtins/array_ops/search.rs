@@ -5,7 +5,7 @@
 //! Specialized dense-array search kernels for indexOf, includes, and lastIndexOf.
 
 use crate::heap::{ElementsKind, Heap, ObjectKind};
-use crate::string::{StringArena, Text};
+use crate::string::{DYNAMIC_ID_OFFSET, JsStringData, StringArena, StringKind, Text};
 use crate::value::{BigIntId, ShapeId, StringId, Value};
 use crate::vm::Vm;
 
@@ -526,34 +526,55 @@ fn same_flat_text(left: Text<'_>, right: Text<'_>) -> bool {
     }
 }
 
-fn string_matches(
+#[inline(always)]
+fn string_len(kind: &StringKind) -> u32 {
+    match kind {
+        StringKind::Ascii(text) => text.len() as u32,
+        StringKind::Latin1(bytes) => bytes.len() as u32,
+        StringKind::Utf16(units) => units.len() as u32,
+        StringKind::Slice { len, .. } | StringKind::Rope { len, .. } => *len,
+    }
+}
+#[cold]
+#[inline(never)]
+fn string_matches_data(
+    strings: &StringArena,
+    data: &JsStringData,
+    other_id: StringId,
+    target_id: StringId,
+    target_hash: u32,
+    target_text: Option<Text<'_>>,
+) -> bool {
+    if target_hash != 0 && data.hash != 0 && data.hash != target_hash {
+        return false;
+    }
+    if let Some(Text::Latin1(left)) = target_text {
+        return match &data.kind {
+            StringKind::Ascii(text) => left == text.as_bytes(),
+            StringKind::Latin1(bytes) => left == &**bytes,
+            _ => strings.text(other_id).map_or_else(
+                || strings.same_text(other_id, target_id),
+                |right| same_flat_text(Text::Latin1(left), right),
+            ),
+        };
+    }
+    match (target_text, strings.text(other_id)) {
+        (Some(left), Some(right)) => same_flat_text(left, right),
+        _ => strings.same_text(other_id, target_id),
+    }
+}
+#[cold]
+#[inline(never)]
+fn static_string_matches(
     strings: &StringArena,
     other_id: StringId,
     target_id: StringId,
     target_len: u32,
-    target_hash: u32,
-    target_text: Option<Text<'_>>,
 ) -> bool {
-    if !other_id.is_gc_managed() {
-        return target_id.is_gc_managed()
-            && target_len == u32::from(other_id.0 != 0)
-            && strings.same_text(other_id, target_id);
-    }
-    let Some(data) = strings.get(other_id) else {
-        return false;
-    };
-    if data.kind.len() != target_len {
-        return false;
-    }
-    if target_hash != 0 && data.hash != 0 && data.hash != target_hash {
-        return false;
-    }
-    if let (Some(left), Some(right)) = (target_text, strings.text(other_id)) {
-        return same_flat_text(left, right);
-    }
-    strings.same_text(other_id, target_id)
+    target_id.is_gc_managed()
+        && target_len == u32::from(other_id.0 != 0)
+        && strings.same_text(other_id, target_id)
 }
-
 #[inline(never)]
 fn find_string_fwd(
     strings: &StringArena,
@@ -565,26 +586,28 @@ fn find_string_fwd(
     let target_len = strings.len(target_id);
     let target_hash = strings.get(target_id).map_or(0, |data| data.hash);
     let target_text = strings.text(target_id);
+    let slots = strings.dynamic.slots_slice();
     for (offset, &value) in slice.iter().enumerate() {
         if value.to_bits() == target_bits {
             return Some(offset);
         }
-        if let Some(other_id) = value.as_string()
-            && string_matches(
-                strings,
-                other_id,
-                target_id,
-                target_len,
-                target_hash,
-                target_text,
-            )
+        let Some(other_id) = value.as_string() else {
+            continue;
+        };
+        let raw = other_id.0.wrapping_sub(DYNAMIC_ID_OFFSET) as usize;
+        if let Some(Some(data)) = slots.get(raw) {
+            if string_len(&data.kind) == target_len
+                && string_matches_data(strings, data, other_id, target_id, target_hash, target_text)
+            {
+                return Some(offset);
+            }
+        } else if target_len <= 1 && static_string_matches(strings, other_id, target_id, target_len)
         {
             return Some(offset);
         }
     }
     None
 }
-
 #[inline(never)]
 fn find_string_rev(
     strings: &StringArena,
@@ -596,19 +619,22 @@ fn find_string_rev(
     let target_len = strings.len(target_id);
     let target_hash = strings.get(target_id).map_or(0, |data| data.hash);
     let target_text = strings.text(target_id);
+    let slots = strings.dynamic.slots_slice();
     for (offset, &value) in slice.iter().enumerate().rev() {
         if value.to_bits() == target_bits {
             return Some(offset);
         }
-        if let Some(other_id) = value.as_string()
-            && string_matches(
-                strings,
-                other_id,
-                target_id,
-                target_len,
-                target_hash,
-                target_text,
-            )
+        let Some(other_id) = value.as_string() else {
+            continue;
+        };
+        let raw = other_id.0.wrapping_sub(DYNAMIC_ID_OFFSET) as usize;
+        if let Some(Some(data)) = slots.get(raw) {
+            if string_len(&data.kind) == target_len
+                && string_matches_data(strings, data, other_id, target_id, target_hash, target_text)
+            {
+                return Some(offset);
+            }
+        } else if target_len <= 1 && static_string_matches(strings, other_id, target_id, target_len)
         {
             return Some(offset);
         }

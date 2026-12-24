@@ -85,7 +85,7 @@ pub const STATIC_STRING_COUNT: u32 = 129;
 /// Static strings never own slices, so `StringId(1)` cannot collide with any real parent.
 pub(crate) const BUFFER_PARENT: StringId = StringId(1);
 const STATIC_LAST_ID: u32 = 128;
-const DYNAMIC_ID_OFFSET: u32 = 128;
+pub(crate) const DYNAMIC_ID_OFFSET: u32 = 128;
 const FNV_OFFSET: u32 = 0x811C_9DC5;
 const FNV_PRIME: u32 = 0x0100_0193;
 

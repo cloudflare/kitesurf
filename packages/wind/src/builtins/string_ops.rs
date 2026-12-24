@@ -108,7 +108,7 @@ pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     match needle {
         [] => Some(0),
         [byte] => find_byte(haystack, *byte),
-        _ => memmem::find(haystack, needle),
+        _ => super::string::search::find_bytes_rare(haystack, needle),
     }
 }
 pub fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -822,20 +822,20 @@ pub(crate) fn match_starts(
     needle: StringId,
     limit: usize,
 ) -> MatchStarts {
-    const PREPARED_SEARCH: u32 = 64;
     let hay_len = heap.strings.len(hay);
-    if heap.strings.len(needle) == 0 {
+    let needle_len = heap.strings.len(needle);
+    if needle_len == 0 {
         return MatchStarts::positions(hay_len, limit);
+    }
+    if needle_len > hay_len {
+        return MatchStarts::none();
     }
     match heap.strings.read_pair(hay, needle) {
         (Text::Latin1(hay), Text::Latin1(pat)) => match pat.len() {
-            // Preparing a search pays off over a long text, and only when it is done once for
-            // all matches.
-            2.. if hay_len >= PREPARED_SEARCH => {
-                let found = memmem::find_iter(hay, pat).take(limit);
-                MatchStarts::from_starts(found.map(|at| at as u32).collect())
-            }
-            _ => MatchStarts::from_starts(scan(hay, pat, limit, find_bytes)),
+            1 => MatchStarts::from_starts(scan(hay, pat, limit, find_bytes)),
+            _ => MatchStarts::from_starts(super::string::search::find_bytes_rare_starts(
+                hay, pat, limit,
+            )),
         },
         (Text::Latin1(_), Text::Utf16(pat)) if pat.iter().any(|&unit| unit > 0xFF) => {
             MatchStarts::none()
