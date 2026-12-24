@@ -226,6 +226,14 @@ impl<'a> Compiler<'a> {
             self.free_temps(mark);
             return Ok(());
         }
+        if !self.is_direct_eval_callee(callee)
+            && let Some((prefix, tail)) = self.trailing_spread(arg_ids)
+        {
+            self.emit_tail_spread_call(base, prefix, tail, false, span)?;
+            self.emit_mov(dst, base, span);
+            self.free_temps(mark);
+            return Ok(());
+        }
         self.emit_call_args(base + 2, arg_ids, true, span)?;
         if self.is_direct_eval_callee(callee) {
             self.emit_direct_eval(base, argc as u8, true, span)?;
@@ -494,6 +502,9 @@ impl<'a> Compiler<'a> {
         if let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids) {
             return self.emit_rest_spread_call(base, prefix, rest, false, span);
         }
+        if let Some((prefix, tail)) = self.trailing_spread(arg_ids) {
+            return self.emit_tail_spread_call(base, prefix, tail, false, span);
+        }
         self.emit_call_args(base + 2, arg_ids, true, span)?;
         let argc = arg_ids.len() as u16;
         let payload = (base + 2) as u32 | ((argc as u32) << 8);
@@ -624,6 +635,9 @@ impl<'a> Compiler<'a> {
         self.compile_expr_to(callee, base)?;
         if has_spread && let Some((prefix, rest)) = self.trailing_virtual_rest(args) {
             return self.emit_rest_spread_call(base, prefix, rest, true, span);
+        }
+        if has_spread && let Some((prefix, tail)) = self.trailing_spread(args) {
+            return self.emit_tail_spread_call(base, prefix, tail, true, span);
         }
         self.emit_call_args(base + 1, args, has_spread, span)?;
         if has_spread {
