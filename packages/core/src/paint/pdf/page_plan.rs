@@ -12,8 +12,8 @@ use wave_layout::style_extract::{BorderCollapse, BreakValue};
 use super::page_cut::{collect_landmarks, same_place, shared_cut, Landmark};
 use super::{
     collect_band_breaks_at, collect_break_intents, document_height, evict_outside_page,
-    max_printed_height, merge_break_intervals, select_band_end, walk_band, walk_fragments,
-    BandClips, EVICT_PAGES, MAX_PAGES,
+    max_printed_height, merge_break_intervals, safe_break_above, select_band_end, walk_band,
+    walk_fragments, BandClips, EVICT_PAGES, MAX_PAGES,
 };
 use crate::wave_doc::WaveDoc;
 
@@ -235,13 +235,12 @@ impl PageLayout {
         y: f64,
         page_height: f64,
         header_height: f64,
-        unbreakable: &[(f32, f32)],
-        guards: &[(f32, f32)],
+        band_end: &mut dyn FnMut(f64, f64) -> f64,
     ) -> (f64, Vec<PagePart>) {
         const MAX_TRIES: usize = 4;
         let room = page_height - header_height;
         let mut footer_height = 0.0;
-        let mut end = self.band_end(y, room, unbreakable, guards);
+        let mut end = band_end(y, room);
         for _ in 0..MAX_TRIES {
             // Inner tables come later in the list, and their footers are nearer to the rows.
             let groups = self.tables.iter().rev().filter_map(|table| {
@@ -253,7 +252,7 @@ impl PageLayout {
                 return (end, footers);
             }
             footer_height = height;
-            end = self.band_end(y, room - footer_height, unbreakable, guards);
+            end = band_end(y, room - footer_height);
         }
         (end, Vec::new())
     }
@@ -298,7 +297,8 @@ impl BandPlanner {
         (self.planned as u32) < MAX_PAGES && self.y < self.layout.total_height
     }
 
-    /// Shapes the rows of the next page band, then plans that page. Returns none at the end.
+    /// Plans the next page, shaping only the lines its break candidates meet. Returns none at
+    /// the end; recording shapes the page's rows once.
     pub(crate) fn next_page(&mut self, doc: &mut WaveDoc) -> Option<PlannedPage> {
         if !self.has_next() {
             return None;
@@ -306,13 +306,20 @@ impl BandPlanner {
         let size = self.sizes.of_page(self.planned);
         let page_height = f64::from(size.height);
         let band = (self.y, (self.y + page_height).min(self.layout.total_height));
-        shape_rows(doc, band.0, band.1);
-        let (unbreakable, guards) =
-            collect_band_breaks(doc, band, &self.layout.tables, &self.clips);
+        let table_guards: Vec<(f32, f32)> = self
+            .layout
+            .tables
+            .iter()
+            .filter_map(|table| table.header.map(|header| (table.top, header.bottom)))
+            .filter(|&(top, bottom)| top < band.1 as f32 && bottom > band.0 as f32)
+            .collect();
         let (headers, header_height) = self.layout.headers_from(self.y, page_height);
+        let layout = &self.layout;
+        let clips = &self.clips;
+        let mut band_end =
+            |y: f64, room: f64| band_end_near(doc, layout, clips, y, room, &table_guards);
         let (end, mut footers) =
-            self.layout
-                .end_and_footers(self.y, page_height, header_height, &unbreakable, &guards);
+            layout.end_and_footers(self.y, page_height, header_height, &mut band_end);
         let main = PagePart {
             rows: (self.y, end),
             columns: (0.0, size.width as f32),
@@ -350,22 +357,124 @@ pub(super) fn shape_rows(doc: &mut WaveDoc, top: f64, bottom: f64) {
     layout.ensure_visible_inline_shaped(dom, text);
 }
 
-/// Break facts of one page band, collected from the rows shaped for it.
-fn collect_band_breaks(
-    doc: &WaveDoc,
-    band: (f64, f64),
-    tables: &[TableGroups],
+/// Half-width of the row band shaped around a candidate page break.
+const SPAN_BAND: f32 = 0.5;
+/// Same overlap epsilon as `merge_break_intervals`.
+const MERGE_EPS: f32 = 0.25;
+
+/// Shapes and collects the unbreakable ranges or orphan guards near row `p`.
+fn spans_around(
+    doc: &mut WaveDoc,
+    p: f32,
+    guards: bool,
     clips: &BandClips,
-) -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
-    let band = (band.0 as f32, band.1 as f32);
-    let (ranges, mut guards) = collect_band_breaks_at(doc, band, clips);
-    guards.extend(
-        tables
-            .iter()
-            .filter_map(|table| table.header.map(|header| (table.top, header.bottom)))
-            .filter(|&(top, bottom)| top < band.1 && bottom > band.0),
-    );
-    (merge_break_intervals(ranges), merge_break_intervals(guards))
+    table_guards: &[(f32, f32)],
+    out: &mut Vec<(f32, f32)>,
+) {
+    out.clear();
+    let band = (p - SPAN_BAND, p + SPAN_BAND);
+    shape_rows(doc, band.0 as f64, band.1 as f64);
+    let (ranges, found_guards) = collect_band_breaks_at(doc, band, clips);
+    if guards {
+        out.extend_from_slice(&found_guards);
+        out.extend_from_slice(table_guards);
+    } else {
+        out.extend_from_slice(&ranges);
+    }
+}
+
+/// The merged unbreakable or orphan-guard span that holds row `y`, expanding only at its ends.
+fn merged_span_containing(
+    doc: &mut WaveDoc,
+    y: f32,
+    guards: bool,
+    clips: &BandClips,
+    table_guards: &[(f32, f32)],
+) -> Option<(f32, f32)> {
+    let mut spans = Vec::new();
+    spans_around(doc, y, guards, clips, table_guards, &mut spans);
+    let holds = |t: f32, b: f32| {
+        if guards {
+            t < y && y <= b
+        } else {
+            t < y && y < b
+        }
+    };
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &(t, b) in &spans {
+        if holds(t, b) {
+            lo = lo.min(t);
+            hi = hi.max(b);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    loop {
+        let before = (lo, hi);
+        for p in [lo, hi] {
+            spans_around(doc, p, guards, clips, table_guards, &mut spans);
+            for &(t, b) in &spans {
+                if !holds(t, b) && !(t < hi - MERGE_EPS && b > lo + MERGE_EPS) {
+                    continue;
+                }
+                lo = lo.min(t);
+                hi = hi.max(b);
+            }
+        }
+        if (lo, hi) == before {
+            break;
+        }
+    }
+    Some((lo, hi))
+}
+
+/// `select_band_end` for a band planner, shaping lines only near the rows it asks about.
+fn band_end_near(
+    doc: &mut WaveDoc,
+    layout: &PageLayout,
+    clips: &BandClips,
+    y_cur: f64,
+    room: f64,
+    table_guards: &[(f32, f32)],
+) -> f64 {
+    let y_ideal = (y_cur + room).min(layout.total_height);
+    let first_forced = layout.forced.partition_point(|&f| f as f64 <= y_cur + 1.0);
+    if let Some(&f) = layout.forced.get(first_forced) {
+        if (f as f64) < y_ideal - 0.5 {
+            return f as f64;
+        }
+    }
+    if y_ideal >= layout.total_height {
+        return layout.total_height;
+    }
+    let floor = (y_cur + 1.0) as f32;
+    let y1 = safe_break_above(&layout.avoided, y_ideal as f32, floor);
+    let y2 = near_break(doc, clips, table_guards, y1, floor, false);
+    let y3 = if y2 < y1 {
+        safe_break_above(&layout.avoided, y2, floor)
+    } else {
+        y2
+    };
+    let y4 = near_break(doc, clips, table_guards, y3, floor, true);
+    (y4 as f64).max(y_cur + 1.0)
+}
+
+fn near_break(
+    doc: &mut WaveDoc,
+    clips: &BandClips,
+    table_guards: &[(f32, f32)],
+    ideal: f32,
+    floor: f32,
+    guards: bool,
+) -> f32 {
+    let Some((t, _)) = merged_span_containing(doc, ideal, guards, clips, table_guards) else {
+        return ideal;
+    };
+    if t > floor && t.is_finite() {
+        return t;
+    }
+    ideal
 }
 
 /// Put groups under each other, or side by side if they share no columns. Returns their height.
@@ -528,13 +637,10 @@ pub(crate) fn plan_pages(doc: &mut WaveDoc, sizes: &PageSizes) -> Vec<PlannedPag
         }
         let page_height = f64::from(size.height);
         let (mut headers, header_height) = layout.headers_from(y, page_height);
-        let (mut end, mut footers) = layout.end_and_footers(
-            y,
-            page_height,
-            header_height,
-            &layout.unbreakable,
-            &layout.guards,
-        );
+        let mut band_end =
+            |y: f64, room: f64| layout.band_end(y, room, &layout.unbreakable, &layout.guards);
+        let (mut end, mut footers) =
+            layout.end_and_footers(y, page_height, header_height, &mut band_end);
         let next = layout_of(sizes.of_page(pages.len() + 1));
         let is_last = end >= layout.total_height;
         let changes_width = !is_last && next.width != layout.width;

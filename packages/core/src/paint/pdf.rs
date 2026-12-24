@@ -190,13 +190,14 @@ pub(crate) fn record_doc_pdf_page(
             *cache = wave_paint::stacking::PlanStyleCache::default();
         }
     }
-    doc.layout.set_page_scroll(0.0, y_top as f32);
+    // Shape at the entry scroll, so the viewport band does not reach rows of other pages.
     shape_rows(doc, page.main.rows.0, page.main.rows.1);
     if repeats {
         for part in page.headers.iter().chain(&page.footers) {
             shape_rows(doc, part.rows.0, part.rows.1);
         }
     }
+    doc.layout.set_page_scroll(0.0, y_top as f32);
     let PdfPageBuffer {
         scene,
         out,
@@ -662,7 +663,7 @@ fn merge_break_intervals(mut ranges: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
     ranges
 }
 
-fn safe_break_above(unbreakable: &[(f32, f32)], ideal: f32, lower_bound: f32) -> f32 {
+pub(super) fn safe_break_above(unbreakable: &[(f32, f32)], ideal: f32, lower_bound: f32) -> f32 {
     for &(t, b) in unbreakable {
         if t < ideal && ideal < b {
             if t > lower_bound && t.is_finite() {
