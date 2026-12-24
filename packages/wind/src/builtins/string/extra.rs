@@ -389,12 +389,21 @@ fn split_strings_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> 
     };
     vm.charge_work(u64::from(input_len) + 1)?;
     let share = mark_split_seen(vm, input, sep, lim);
+    #[cfg(feature = "gc_zeal")]
+    let root_base = {
+        let base = vm.enter_roots();
+        vm.root_temp(sv(input));
+        vm.root_temp(sv(sep));
+        base
+    };
     let holder = alloc_shared_owner_empty(vm);
     let parts = string_ops::split_flat_byte(&mut vm.heap, input, needle, lim as usize);
     let (array, shared) = finish_split_array(vm, holder, parts, share);
     if let Some((owner, elements)) = shared {
         insert_split(vm, input, sep, lim, owner, elements);
     }
+    #[cfg(feature = "gc_zeal")]
+    vm.exit_roots(root_base);
     Ok(Some(array))
 }
 
@@ -442,6 +451,7 @@ fn s_split(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value>
             crate::vm::ops::to_int32_with_host(vm, host, limit)? as u32
         };
         let separator_id = to_str(vm, host, separator)?;
+        vm.root_temp(sv(separator_id));
         if lim == 0 {
             return make_array_owned(vm, Vec::new());
         }

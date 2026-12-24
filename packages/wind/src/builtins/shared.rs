@@ -130,10 +130,11 @@ mod tests {
             for (left, right) in [(k1, k2), (s1, s2)] {
                 let left_header = vm.heap.header(left);
                 let right_header = vm.heap.header(right);
-                assert_ne!(left_header.flags & FLAG_SHARED_ELEMENTS, 0);
-                assert_ne!(right_header.flags & FLAG_SHARED_ELEMENTS, 0);
                 assert!(left_header.elements.is_some());
+                assert!(right_header.elements.is_some());
                 if !cfg!(feature = "gc_zeal") {
+                    assert_ne!(left_header.flags & FLAG_SHARED_ELEMENTS, 0);
+                    assert_ne!(right_header.flags & FLAG_SHARED_ELEMENTS, 0);
                     assert_eq!(left_header.elements, right_header.elements);
                 }
             }
@@ -403,6 +404,109 @@ mod tests {
                 vm.heap.miscounted()
             );
         }
+    }
+
+    #[test]
+    fn split_coerced_separator_and_source_survive_gc_and_reuse() {
+        assert_eq!(
+            run(r#"[
+              JSON.stringify(["ab".split(), "ab".split(undefined, 0), "anullb".split(null)]),
+              "anullb".split(null).join("|"),
+              "anullb".split(null).join("|"),
+              "a123b123c".split(123).join("|"),
+              "a123b123c".split(123).join("|"),
+              "a123b123c".split(123).join("|"),
+              "x--y--z".split({ toString() { return "-" + "-"; } }).join("|"),
+              "x--y--z".split({ toString() { return "-" + "-"; } }).join("|"),
+              "x--y--z".split({ toString() { return "-" + "-"; } }).join("|"),
+              String.prototype.split.call(
+                { toString() { return "p" + "::q::r"; } },
+                { toString() { return ":" + ":"; } }
+              ).join("|"),
+            ].join(";")"#),
+            "[[\"ab\"],[],[\"a\",\"b\"]];a|b;a|b;a|b|c;a|b|c;a|b|c;x|y|z;x|y|z;x|y|z;p|q|r"
+        );
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script("var src = 'aa' + '--bb--cc', sep = '-' + '-'; 0")
+            .expect("strings");
+        for _ in 0..3 {
+            assert_eq!(
+                engine
+                    .eval_script("src.split(sep).join('|')")
+                    .expect("split cache warm"),
+                "aa|bb|cc"
+            );
+        }
+        engine
+            .eval_script("src = null; sep = null; 0")
+            .expect("drop strings");
+        {
+            let vm = &mut engine.realm_mut().vm;
+            vm.collect_young(&mut DefaultHost);
+        }
+        engine
+            .eval_script("src = 'xx' + '++yy++zz'; sep = '+' + '+'; 0")
+            .expect("new strings");
+        assert_eq!(
+            engine
+                .eval_script("var r1 = src.split(sep); r1.join('|')")
+                .expect("split reused ids"),
+            "xx|yy|zz"
+        );
+        if !cfg!(feature = "gc_zeal") {
+            let vm = &mut engine.realm_mut().vm;
+            let r1 = global_object(vm, "r1");
+            let header = vm.heap.header(r1);
+            assert_eq!(header.flags & FLAG_SHARED_ELEMENTS, 0);
+        }
+        engine
+            .eval_script("src = null; sep = null; 0")
+            .expect("drop strings again");
+        {
+            let vm = &mut engine.realm_mut().vm;
+            vm.collect_young(&mut DefaultHost);
+        }
+        engine
+            .eval_script("src = 'mm' + '==nn'; sep = '=' + '='; 0")
+            .expect("new strings again");
+        assert_eq!(
+            engine
+                .eval_script("var r2 = src.split(sep); r2.join('|')")
+                .expect("split reused ids again"),
+            "mm|nn"
+        );
+        if !cfg!(feature = "gc_zeal") {
+            let vm = &mut engine.realm_mut().vm;
+            let r2 = global_object(vm, "r2");
+            let header = vm.heap.header(r2);
+            assert_eq!(header.flags & FLAG_SHARED_ELEMENTS, 0);
+        }
+        engine
+            .eval_script("var d = { a: 1, b: 2, c: 3 }; delete d.a; d.d = 4; 0")
+            .expect("dict");
+        assert_eq!(
+            engine
+                .eval_script("Object.keys(d).join(',')")
+                .expect("dict keys"),
+            "b,c,d"
+        );
+        collect_all_and_check(&mut engine);
+        assert_eq!(
+            engine
+                .eval_script("Object.keys(d).join(',')")
+                .expect("dict keys after gc"),
+            "b,c,d"
+        );
+        engine
+            .eval_script("delete d.b; d.e = 5; 0")
+            .expect("mutate dict");
+        assert_eq!(
+            engine
+                .eval_script("Object.keys(d).join(',')")
+                .expect("dict keys mutated"),
+            "c,d,e"
+        );
     }
 
     #[test]

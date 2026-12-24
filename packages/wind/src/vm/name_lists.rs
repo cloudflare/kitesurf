@@ -114,7 +114,7 @@ impl SplitEntry {
         input: StringId::EMPTY,
         sep: StringId::EMPTY,
         lim: 0,
-        gc_count: 0,
+        gc_count: u64::MAX,
         cached: None,
     };
 }
@@ -284,6 +284,12 @@ pub(crate) fn mark_split_seen(vm: &mut Vm, input: StringId, sep: StringId, lim: 
         cached: None,
     };
     false
+}
+
+/// Drops ephemeral key and split caches so cloned realm snapshots start with empty tables.
+/// Avoids carrying bootstrap cache entries across independent realms.
+pub(crate) fn clear_cached(vm: &mut Vm) {
+    vm.name_lists = NameLists::new();
 }
 
 /// Remembers the hidden owner and shared elements of a split result until the next collection.
