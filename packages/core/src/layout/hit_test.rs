@@ -47,9 +47,11 @@ fn client_point_in_viewport(doc: &WaveDoc, x: f32, y: f32) -> bool {
 
 fn top_hit(doc: &WaveDoc, x: f32, y: f32) -> Option<Hit> {
     let point = viewport_point(doc, x, y);
-    doc.layout.view().hit_candidates(point).find(|hit| {
-        hit.node
-            .is_some_and(|node| !clip_excludes_hit(doc, node, x, y))
+    doc.layout.with_view(&doc.dom, |view| {
+        view.hit_candidates(point).find(|hit| {
+            hit.node
+                .is_some_and(|node| !clip_excludes_hit(doc, node, x, y))
+        })
     })
 }
 
@@ -309,14 +311,13 @@ fn clip_path_contains(
 }
 
 fn node_border_size(doc: &WaveDoc, node: NodeId) -> (f32, f32) {
-    let view = doc.layout.view();
-    let Some(piece) = view.first_piece(node) else {
-        return (0.0, 0.0);
-    };
-    let Some(Rounded(rect)) = view.border_box(piece) else {
-        return (0.0, 0.0);
-    };
-    (rect.width, rect.height)
+    doc.layout
+        .with_view(&doc.dom, |view| {
+            let piece = view.first_piece(node)?;
+            let Rounded(rect) = view.border_box(piece)?;
+            Some((rect.width, rect.height))
+        })
+        .unwrap_or((0.0, 0.0))
 }
 
 fn point_in_physical_rect(point: Point, rect: PhysicalRect) -> bool {
@@ -328,20 +329,20 @@ fn point_in_physical_rect(point: Point, rect: PhysicalRect) -> bool {
 }
 
 fn clip_reference_rect(doc: &WaveDoc, node: NodeId, geometry: &ShapeGeometryBox) -> PhysicalRect {
-    let view = doc.layout.view();
-    let Some(piece) = view.first_piece(node) else {
+    let Some((width, height, border, padding, margin)) = doc.layout.with_view(&doc.dom, |view| {
+        let piece = view.first_piece(node)?;
+        let Rounded(rect) = view.border_box(piece)?;
+        let edges = view.edges(piece)?;
+        Some((
+            rect.width,
+            rect.height,
+            edges.border,
+            edges.padding,
+            view.margin(piece).unwrap_or_default(),
+        ))
+    }) else {
         return physical_rect(0.0, 0.0, 0.0, 0.0);
     };
-    let Some(Rounded(rect)) = view.border_box(piece) else {
-        return physical_rect(0.0, 0.0, 0.0, 0.0);
-    };
-    let (width, height) = (rect.width, rect.height);
-    let Some(edges) = view.edges(piece) else {
-        return physical_rect(0.0, 0.0, 0.0, 0.0);
-    };
-    let border = edges.border;
-    let padding = edges.padding;
-    let margin = view.margin(piece).unwrap_or_default();
     let (x0, y0, x1, y1) = match geometry {
         ShapeGeometryBox::ShapeBox(ShapeBox::PaddingBox) => (
             border.left,
@@ -598,7 +599,10 @@ pub(crate) fn form_control_caret(
     let mut current = Some(top_hit_node(doc, x, y)?);
     for _ in 0..MAX_ANCESTOR_DEPTH {
         let id = current?;
-        if let Some(offset) = doc.layout.view().field_offset_at(&doc.dom, id, viewport) {
+        let offset = doc.layout.with_view(&doc.dom, |view| {
+            view.field_offset_at(&doc.dom, id, viewport)
+        });
+        if let Some(offset) = offset {
             return Some((id, offset));
         }
         current = flat_tree_parent(&doc.dom, id);
@@ -612,12 +616,17 @@ fn shape_text_at(doc: &mut WaveDoc, point: PhysicalPoint) {
     let WaveDoc {
         dom, layout, text, ..
     } = doc;
-    let hits: Vec<Piece> = {
-        let view = layout.view();
+    let Some(hits) = layout.with_view(dom, |view| {
         if !view.has_evicted() {
-            return;
+            return None;
         }
-        view.hit_candidates(point).map(|hit| hit.piece).collect()
+        Some(
+            view.hit_candidates(point)
+                .map(|hit| hit.piece)
+                .collect::<Vec<Piece>>(),
+        )
+    }) else {
+        return;
     };
     for id in hits {
         layout.ensure_inline_shaped(dom, text, id.into());
@@ -629,8 +638,11 @@ fn shape_text_at(doc: &mut WaveDoc, point: PhysicalPoint) {
 pub(crate) fn caret_at(doc: &mut WaveDoc, x: f32, y: f32) -> Option<(NodeId, usize)> {
     let point = viewport_point(doc, x, y);
     shape_text_at(doc, point);
-    form_control_caret(doc, x, y, point)
-        .or_else(|| doc.layout.view().caret_from_point(&doc.dom, point))
+    if let Some(caret) = form_control_caret(doc, x, y, point) {
+        return Some(caret);
+    }
+    let WaveDoc { dom, layout, .. } = doc;
+    layout.with_view(dom, |view| view.caret_from_point(dom, point))
 }
 
 impl DomHandle {
@@ -712,26 +724,28 @@ impl DomHandle {
             }
             let point = viewport_point(doc, x, y);
             let mut out = Vec::new();
-            for hit in doc.layout.view().hit_candidates(point) {
-                let Some(node) = hit.node else {
-                    continue;
-                };
-                if clip_excludes_hit(doc, node, x, y) {
-                    continue;
+            doc.layout.with_view(&doc.dom, |view| {
+                for hit in view.hit_candidates(point) {
+                    let Some(node) = hit.node else {
+                        continue;
+                    };
+                    if clip_excludes_hit(doc, node, x, y) {
+                        continue;
+                    }
+                    let Some(element) = resolve_element(&doc.dom, node, true) else {
+                        continue;
+                    };
+                    if is_display_contents(&doc.dom, element)
+                        || is_hit_test_transparent(&doc.dom, element)
+                    {
+                        continue;
+                    }
+                    let external = this.external_node_id_i32(element);
+                    if external >= 0 && !out.contains(&(external as u32)) {
+                        out.push(external as u32);
+                    }
                 }
-                let Some(element) = resolve_element(&doc.dom, node, true) else {
-                    continue;
-                };
-                if is_display_contents(&doc.dom, element)
-                    || is_hit_test_transparent(&doc.dom, element)
-                {
-                    continue;
-                }
-                let external = this.external_node_id_i32(element);
-                if external >= 0 && !out.contains(&(external as u32)) {
-                    out.push(external as u32);
-                }
-            }
+            });
             if out.is_empty() {
                 let fallback = this.canvas_fallback(doc);
                 if fallback >= 0 {
@@ -777,7 +791,10 @@ impl DomHandle {
         self.with_layout_doc(|_, doc| {
             // Use the hit elementAtDocumentPoint uses: the raw top hit can be a clipped-out box,
             // which would report a pseudo-element that the event target search skipped.
-            let pseudo = top_hit(doc, x, y).and_then(|hit| doc.layout.view().hit_pseudo(hit.piece));
+            let pseudo = top_hit(doc, x, y).and_then(|hit| {
+                doc.layout
+                    .with_view(&doc.dom, |view| view.hit_pseudo(hit.piece))
+            });
             match pseudo {
                 Some(PseudoElement::Before) => 1,
                 Some(PseudoElement::After) => 2,

@@ -29,32 +29,35 @@ const SCREENCAST_DAMAGE_CAP: usize = 64;
 /// dimensions (border box or content box, within 1px for `Math.floor` rounding), so storing
 /// the bitmap only needs paint damage and can skip a full-document relayout.
 fn iframe_layout_matches_bitmap(doc: &WaveDoc, node_id: NodeId, width: u32, height: u32) -> bool {
-    let view = doc.layout.view();
-    let Some(piece) = view.own_pieces(node_id).next() else {
-        return false;
-    };
-    let Some(Rounded(rect)) = view.border_box(piece) else {
-        return false;
-    };
-    let border_w = rect.width;
-    let border_h = rect.height;
-    if border_w <= 0.0 || border_h <= 0.0 {
-        return false;
-    }
-    let target_w = width as f32;
-    let target_h = height as f32;
-    let matches = |w: f32, h: f32| (w - target_w).abs() <= 1.0 && (h - target_h).abs() <= 1.0;
-    if matches(border_w, border_h) {
-        return true;
-    }
-    let Some(edges) = view.edges(piece) else {
-        return false;
-    };
-    let padding = edges.padding;
-    let border = edges.border;
-    let content_w = (border_w - padding.left - padding.right - border.left - border.right).max(0.0);
-    let content_h = (border_h - padding.top - padding.bottom - border.top - border.bottom).max(0.0);
-    matches(content_w, content_h)
+    doc.layout.with_view(&doc.dom, |view| {
+        let Some(piece) = view.own_pieces(node_id).next() else {
+            return false;
+        };
+        let Some(Rounded(rect)) = view.border_box(piece) else {
+            return false;
+        };
+        let border_w = rect.width;
+        let border_h = rect.height;
+        if border_w <= 0.0 || border_h <= 0.0 {
+            return false;
+        }
+        let target_w = width as f32;
+        let target_h = height as f32;
+        let matches = |w: f32, h: f32| (w - target_w).abs() <= 1.0 && (h - target_h).abs() <= 1.0;
+        if matches(border_w, border_h) {
+            return true;
+        }
+        let Some(edges) = view.edges(piece) else {
+            return false;
+        };
+        let padding = edges.padding;
+        let border = edges.border;
+        let content_w =
+            (border_w - padding.left - padding.right - border.left - border.right).max(0.0);
+        let content_h =
+            (border_h - padding.top - padding.bottom - border.top - border.bottom).max(0.0);
+        matches(content_w, content_h)
+    })
 }
 // Enough to tell a page that reacted to an input from one that did not; past it the
 // read reports overflow, which callers treat as "changed".
@@ -379,9 +382,11 @@ pub(super) fn fragment_document_affine(
 }
 
 fn node_affine(doc: &WaveDoc, node_id: NodeId) -> Option<Affine> {
-    let view = doc.layout.view();
-    let piece = view.first_piece(node_id)?;
-    Some(fragment_document_affine(view, piece, doc.layout.scroll()))
+    let scroll = doc.layout.scroll();
+    doc.layout.with_view(&doc.dom, |view| {
+        let piece = view.first_piece(node_id)?;
+        Some(fragment_document_affine(view, piece, scroll))
+    })
 }
 
 pub(super) fn transform_local_rect(affine: Affine, local: PhysicalRect) -> kurbo::Rect {
@@ -424,113 +429,114 @@ pub(super) fn clamped_root_scroll(
 
 pub(super) fn ink_bounds(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
     use ::style::values::computed::Overflow;
-    let view = doc.layout.view();
-    let scroll = clamped_root_scroll(doc, view);
-    let mut roots: Vec<Piece> = view.own_pieces(node_id).collect();
-    if roots.is_empty() {
-        if let Some(piece) = view.first_piece(node_id) {
-            roots.push(piece);
+    doc.layout.with_view(&doc.dom, |view| {
+        let scroll = clamped_root_scroll(doc, view);
+        let mut roots: Vec<Piece> = view.own_pieces(node_id).collect();
+        if roots.is_empty() {
+            if let Some(piece) = view.first_piece(node_id) {
+                roots.push(piece);
+            }
         }
-    }
-    if roots.is_empty() {
-        return None;
-    }
-    let mut bounds: Option<kurbo::Rect> = None;
-    let mut add_rect = |rect: kurbo::Rect| {
-        bounds = Some(match bounds {
-            Some(existing) => existing.union(rect),
-            None => rect,
-        });
-    };
-    for root in &roots {
-        walk_piece_subtree(view, *root, &mut |piece| {
-            let affine = fragment_document_affine(view, piece, &scroll);
-            add_rect(transform_local_rect(
-                affine,
-                fragment_local_ink(view, piece),
-            ));
-            for line in view.lines(piece) {
-                let line_rect = line.rect();
-                add_rect(transform_local_rect(affine, line_rect));
-                for item in line.items() {
-                    match item {
-                        ViewItem::TextRun {
-                            x,
-                            y,
-                            width,
-                            vertical,
-                            ..
-                        } => {
-                            let run = if vertical {
-                                PhysicalRect {
-                                    x,
-                                    y,
-                                    width: line_rect.width,
-                                    height: width,
-                                }
-                            } else {
-                                PhysicalRect {
-                                    x,
-                                    y,
-                                    width,
-                                    height: line_rect.height,
-                                }
-                            };
-                            add_rect(transform_local_rect(affine, run));
+        if roots.is_empty() {
+            return None;
+        }
+        let mut bounds: Option<kurbo::Rect> = None;
+        let mut add_rect = |rect: kurbo::Rect| {
+            bounds = Some(match bounds {
+                Some(existing) => existing.union(rect),
+                None => rect,
+            });
+        };
+        for root in &roots {
+            walk_piece_subtree(view, *root, &mut |piece| {
+                let affine = fragment_document_affine(view, piece, &scroll);
+                add_rect(transform_local_rect(
+                    affine,
+                    fragment_local_ink(view, piece),
+                ));
+                for line in view.lines(piece) {
+                    let line_rect = line.rect();
+                    add_rect(transform_local_rect(affine, line_rect));
+                    for item in line.items() {
+                        match item {
+                            ViewItem::TextRun {
+                                x,
+                                y,
+                                width,
+                                vertical,
+                                ..
+                            } => {
+                                let run = if vertical {
+                                    PhysicalRect {
+                                        x,
+                                        y,
+                                        width: line_rect.width,
+                                        height: width,
+                                    }
+                                } else {
+                                    PhysicalRect {
+                                        x,
+                                        y,
+                                        width,
+                                        height: line_rect.height,
+                                    }
+                                };
+                                add_rect(transform_local_rect(affine, run));
+                            }
+                            ViewItem::Decoration {
+                                rect,
+                                margin_offset_x,
+                                ..
+                            } => {
+                                let local = PhysicalRect {
+                                    x: rect.x + margin_offset_x,
+                                    y: rect.y,
+                                    width: rect.width,
+                                    height: rect.height,
+                                };
+                                add_rect(transform_local_rect(affine, local));
+                            }
+                            ViewItem::Atomic { .. } => {}
                         }
-                        ViewItem::Decoration {
-                            rect,
-                            margin_offset_x,
-                            ..
-                        } => {
-                            let local = PhysicalRect {
-                                x: rect.x + margin_offset_x,
-                                y: rect.y,
-                                width: rect.width,
-                                height: rect.height,
-                            };
-                            add_rect(transform_local_rect(affine, local));
-                        }
-                        ViewItem::Atomic { .. } => {}
                     }
                 }
-            }
-        });
-    }
-    let mut local = bounds?;
-    let (clip_x, clip_y) = doc
-        .dom
-        .with_computed_style(node_id, |styles| {
-            let box_style = styles.get_box();
-            (
-                box_style.overflow_x != Overflow::Visible,
-                box_style.overflow_y != Overflow::Visible,
-            )
-        })
-        .unwrap_or((false, false));
-    if clip_x || clip_y {
-        let first = roots[0];
-        if let Some(Rounded(rect)) = view.border_box(first) {
-            let border = transform_local_rect(
-                fragment_document_affine(view, first, &scroll),
-                PhysicalRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: rect.width,
-                    height: rect.height,
-                },
-            );
-            if clip_x {
-                local.x0 = local.x0.max(border.x0);
-                local.x1 = local.x1.min(border.x1);
-            }
-            if clip_y {
-                local.y0 = local.y0.max(border.y0);
-                local.y1 = local.y1.min(border.y1);
+            });
+        }
+        let mut local = bounds?;
+        let (clip_x, clip_y) = doc
+            .dom
+            .with_computed_style(node_id, |styles| {
+                let box_style = styles.get_box();
+                (
+                    box_style.overflow_x != Overflow::Visible,
+                    box_style.overflow_y != Overflow::Visible,
+                )
+            })
+            .unwrap_or((false, false));
+        if clip_x || clip_y {
+            let first = roots[0];
+            if let Some(Rounded(rect)) = view.border_box(first) {
+                let border = transform_local_rect(
+                    fragment_document_affine(view, first, &scroll),
+                    PhysicalRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: rect.width,
+                        height: rect.height,
+                    },
+                );
+                if clip_x {
+                    local.x0 = local.x0.max(border.x0);
+                    local.x1 = local.x1.min(border.x1);
+                }
+                if clip_y {
+                    local.y0 = local.y0.max(border.y0);
+                    local.y1 = local.y1.min(border.y1);
+                }
             }
         }
-    }
-    (local.width() > 0.0 && local.height() > 0.0).then_some(local)
+        (local.width() > 0.0 && local.height() > 0.0).then_some(local)
+    })
 }
 
 /// Pinned candidates in tree order, valid until the next layout epoch. `None` when any
@@ -620,9 +626,10 @@ fn pinned_rects_for(
 }
 
 pub(crate) fn root_scroll(doc: &WaveDoc) -> PhysicalPoint {
-    let view = doc.layout.view();
-    view.root_piece()
-        .map_or(PhysicalPoint::default(), |root| view.scroll_offset(root))
+    doc.layout.with_view(&doc.dom, |view| {
+        view.root_piece()
+            .map_or(PhysicalPoint::default(), |root| view.scroll_offset(root))
+    })
 }
 
 /// Scroll the page to the first of the document `rows` that a frame paints, and shape their text.
@@ -727,9 +734,13 @@ fn changed_area(doc: &mut WaveDoc, flags: Damage, is_list_complete: bool) -> Dam
     if flags | Damage::PAINT != Damage::PAINT || !is_list_complete || nodes.is_empty() {
         return DamageArea::WholePage;
     }
-    let view = doc.layout.view();
-    let are_fields = nodes.iter().all(|&node| view.has_field(node));
-    if view.has_evicted() && !are_fields {
+    let (are_fields, has_evicted) = doc.layout.with_view(&doc.dom, |view| {
+        (
+            nodes.iter().all(|&node| view.has_field(node)),
+            view.has_evicted(),
+        )
+    });
+    if has_evicted && !are_fields {
         // A layout far down the page leaves its text without lines until a frame needs them.
         // Without lines, nothing tells where the text is. The box of a field needs none.
         let (scroll, height) = (root_scroll(doc), doc.dom.viewport().height);

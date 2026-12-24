@@ -27,12 +27,12 @@ use style::servo_arc::Arc as ServoArc;
 use wave_text::fonts::FontStyle;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
-use wave_layout::fragment::{LineBox, LineItem};
+use wave_layout::fragment::{FragmentGlyph, LineBox, LineItem};
 use wave_layout::geometry::{
     snap_to_pixel, Direction, LogicalEdges, PhysicalEdges, PhysicalPoint, PhysicalRect,
     PhysicalSize, WritingMode,
 };
-use wave_layout::view::{LayoutView, Piece, Rounded};
+use wave_layout::view::{LayoutView, LineCache, Piece, Rounded, ViewItem};
 use wave_layout::BoxId;
 
 /// Hard per-axis tile cap for repeating background images.
@@ -677,6 +677,7 @@ pub fn paint_line_boxes<S: PaintSink>(
     opacity: f32,
     decoration: Option<TextDecorationSpec>,
     glyph_scratch: &mut Vec<PaintGlyph>,
+    line_cache: Option<&LineCache<'_>>,
 ) {
     let ctx = LinePaintContext {
         doc: None,
@@ -692,7 +693,90 @@ pub fn paint_line_boxes<S: PaintSink>(
         selection: None,
     };
     let mut layer_budget = crate::DEFAULT_MAX_LAYERS as usize;
-    paint_line_boxes_with_context(sink, view, piece, &ctx, &mut layer_budget, glyph_scratch);
+    paint_line_boxes_with_context(
+        sink,
+        view,
+        piece,
+        &ctx,
+        &mut layer_budget,
+        glyph_scratch,
+        line_cache,
+    );
+}
+
+/// Convert a record line's items to the line items paint reads, dropping atomics.
+fn record_line_items(
+    record: wave_layout::view::ViewLines,
+) -> (Vec<(LineBox, Vec<LineItem>)>, Vec<FragmentGlyph>) {
+    let glyphs = record.glyphs;
+    let lines = record
+        .lines
+        .into_iter()
+        .map(|line| {
+            let items = line.items.into_iter().filter_map(view_item).collect();
+            let line_box = LineBox {
+                rect: line.rect,
+                baseline: line.baseline,
+                ..Default::default()
+            };
+            (line_box, items)
+        })
+        .collect();
+    (lines, glyphs)
+}
+
+fn view_item(item: ViewItem) -> Option<LineItem> {
+    Some(match item {
+        ViewItem::TextRun {
+            node,
+            generated_by,
+            font_id,
+            font_size_px,
+            glyph_start,
+            glyph_len,
+            source_start,
+            source_end,
+            x,
+            y,
+            width,
+            is_rtl,
+            vertical,
+        } => LineItem::TextRun {
+            node_id: node,
+            generated_by,
+            font_id,
+            font_size_px,
+            glyph_start,
+            glyph_len,
+            source_start,
+            source_end,
+            x,
+            y,
+            width,
+            is_rtl,
+            is_vertical: vertical,
+        },
+        ViewItem::Decoration {
+            node,
+            generated_by,
+            rect,
+            margin_offset_x,
+            opacity,
+            cut_start,
+            cut_end,
+            before,
+        } => LineItem::InlineBoxDecoration {
+            node_id: node,
+            generated_by,
+            rect,
+            margin_offset_x,
+            opacity,
+            cut_start,
+            cut_end,
+            before,
+        },
+        ViewItem::Atomic { .. } => return None,
+    })
 }
 
 /// Paint line boxes with document-backed per-run colors, decorations, and spans.
@@ -1100,17 +1184,61 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
     ctx: &LinePaintContext<'_>,
     layer_budget: &mut usize,
     glyph_scratch: &mut Vec<PaintGlyph>,
+    record_cache: Option<&LineCache<'_>>,
 ) {
-    let Some(frag_box_id) = view.box_id(fragment) else {
-        return;
+    let frag_box_id = view.box_id(fragment);
+    let record = record_cache
+        .and_then(|cache| view.record_lines(fragment, cache))
+        .map(record_line_items);
+    let glyphs = record
+        .as_ref()
+        .map_or(&[][..], |(_, glyphs)| glyphs.as_slice());
+    let view = if record.is_some() {
+        view.with_glyphs(glyphs)
+    } else {
+        view
     };
+    if let Some((lines, _)) = &record {
+        let _ = ctx.inline_piece_totals.get_or_init(|| {
+            let mut totals: HashMap<InlineBoxKey, PhysicalSize> = HashMap::new();
+            for (_, items) in lines {
+                for item in items {
+                    let LineItem::InlineBoxDecoration {
+                        node_id,
+                        generated_by,
+                        rect,
+                        ..
+                    } = item
+                    else {
+                        continue;
+                    };
+                    let total = totals.entry((*node_id, *generated_by)).or_default();
+                    total.width += rect.width.max(0.0);
+                    total.height += rect.height.max(0.0);
+                }
+            }
+            totals
+        });
+    }
     let frag_node = view.node(fragment);
     let opacity = ctx.opacity.clamp(0.0, 1.0);
     let mut last_generated = None;
     let (wants_text, mut last_source) = (sink.wants_text_run_hint(), None);
     let mut decorations: Vec<(usize, usize)> = Vec::new();
     let mut cull_cache = LineCullCache::default();
-    for (line, items) in view.lines_with_items(fragment) {
+    let mut fragment_lines = view.lines_with_items(fragment);
+    let mut record_index = 0usize;
+    loop {
+        let next = match &record {
+            Some((lines, _)) => lines
+                .get(record_index)
+                .map(|(line, items)| (line, items.as_slice())),
+            None => fragment_lines.next(),
+        };
+        let Some((line, items)) = next else {
+            break;
+        };
+        record_index += 1;
         if line_is_outside(sink, ctx, view, line, items, &mut cull_cache) {
             continue;
         }
@@ -2096,7 +2224,7 @@ struct GeneratedText {
 
 fn resolve_generated_text(
     ctx: &LinePaintContext<'_>,
-    frag_box_id: BoxId,
+    frag_box_id: Option<BoxId>,
     box_id: BoxId,
 ) -> Option<GeneratedText> {
     let provider = ctx.provider?;
@@ -2106,7 +2234,8 @@ fn resolve_generated_text(
         style: source.style(ctx.doc?),
         is_marker: source.pseudo.is_marker(),
         is_first_line: source.pseudo.is_first_line(),
-        owns_fragment: provider.generating_pseudo(frag_box_id) == Some(source),
+        owns_fragment: frag_box_id
+            .is_some_and(|frag| provider.generating_pseudo(frag) == Some(source)),
     })
 }
 
@@ -2114,7 +2243,7 @@ fn resolve_generated_text(
 /// `::first-letter` costs a cascade, and one box yields a run per font and per line.
 fn generated_text_for<'a>(
     ctx: &LinePaintContext<'_>,
-    frag_box_id: BoxId,
+    frag_box_id: Option<BoxId>,
     item: &LineItem,
     last: &'a mut Option<(BoxId, Option<GeneratedText>)>,
 ) -> Option<&'a GeneratedText> {
@@ -2126,7 +2255,7 @@ fn generated_text_for<'a>(
     else {
         return None;
     };
-    let own_line = node_id.is_none().then_some(frag_box_id);
+    let own_line = node_id.is_none().then_some(frag_box_id).flatten();
     let box_id = generated_by.or(own_line)?;
     if last.as_ref().is_none_or(|(id, _)| *id != box_id) {
         *last = Some((box_id, resolve_generated_text(ctx, frag_box_id, box_id)));
@@ -3253,7 +3382,17 @@ mod tests {
             color: Rgba8::new(255, 0, 0, 255), thickness: 2.0 };
         let mut sink = RecordingSink::default();
         let mut glyph_scratch = Vec::new();
-        paint_line_boxes(&mut sink, view, frag, PhysicalPoint { x: 100.0, y: 200.0 }, Rgba8::new(10, 20, 30, 255), 0.5, Some(spec), &mut glyph_scratch);
+        paint_line_boxes(
+            &mut sink,
+            view,
+            frag,
+            PhysicalPoint { x: 100.0, y: 200.0 },
+            Rgba8::new(10, 20, 30, 255),
+            0.5,
+            Some(spec),
+            &mut glyph_scratch,
+            None,
+        );
         assert_eq!(sink.parts, [PaintPartKind::Text, PaintPartKind::TextDecoration, PaintPartKind::Text, PaintPartKind::TextDecoration]);
         assert_eq!(sink.opacities, [0.25]);
         assert_rect_close(sink.fills[0].0, rect(104.0, 203.0, 10.0, 4.0));
@@ -3330,7 +3469,7 @@ mod tests {
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
-        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
+        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new(), None);
         assert!(sink.fills.is_empty());
     }
 
@@ -3365,7 +3504,7 @@ mod tests {
         ctx.provider = Some(&provider);
         ctx.frag_node = None;
         let mut last = None;
-        let marker = super::generated_text_for(&ctx, own_box, &run, &mut last);
+        let marker = super::generated_text_for(&ctx, Some(own_box), &run, &mut last);
         let style = super::resolve_text_run_style(&ctx, marker, &run).expect("visible marker");
         assert_close(style.glyph_style.weight, 700.0);
         assert_eq!(style.color, Rgba8::new(0, 128, 0, 255));
@@ -3390,7 +3529,7 @@ mod tests {
             selection: None,
         };
         let mut last = None;
-        let generated = super::generated_text_for(&ctx, own_box, &run, &mut last);
+        let generated = super::generated_text_for(&ctx, Some(own_box), &run, &mut last);
         super::resolve_text_run_style(&ctx, generated, &run)
     }
 
@@ -3456,7 +3595,7 @@ mod tests {
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
-        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
+        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new(), None);
         assert_eq!(sink.glyph_runs.len(), 2);
         assert_eq!(sink.glyph_runs[0].0, Rgba8::new(255, 0, 0, 255));
         assert_close(sink.glyph_runs[0].1, 35.0);
@@ -3489,7 +3628,7 @@ mod tests {
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
-        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
+        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new(), None);
         assert!(sink.parts.contains(&PaintPartKind::TextDecoration));
         assert!(!sink.fills.is_empty());
         let (doc_boundary, abs_inner) = styled_doc(
@@ -3513,7 +3652,7 @@ mod tests {
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
-        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
+        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new(), None);
         assert!(sink.fills.is_empty());
         assert!(!sink.parts.contains(&PaintPartKind::TextDecoration));
     }
@@ -3603,7 +3742,7 @@ mod tests {
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
-        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
+        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new(), None);
         let (_, gradient_rect) = sink.gradients.iter().find(|(kind, _)| *kind == "linear").expect("fixed gradient");
         assert_close(gradient_rect.width, 100.0);
         assert_close(gradient_rect.height, 100.0);
@@ -3633,7 +3772,7 @@ mod tests {
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
-        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
+        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new(), None);
         let red = Rgba8::new(255, 0, 0, 255);
         let blue = Rgba8::new(0, 0, 255, 255);
         let red_fills: Vec<_> = sink.fills.iter().filter(|(_, color)| *color == red).collect();
@@ -3667,7 +3806,7 @@ mod tests {
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
-        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
+        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new(), None);
         assert_eq!(sink.glyph_runs.len(), 3);
         assert_eq!(sink.glyph_runs[0].0, Rgba8::new(0, 255, 0, 255), "last listed shadow paints first");
         assert_eq!(sink.glyph_runs[1].0, Rgba8::new(255, 0, 0, 255), "first listed shadow paints last");
@@ -3725,7 +3864,7 @@ mod tests {
         };
         let mut sink = RecordingSink::default();
         let mut budget = 128usize;
-        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
+        paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new(), None);
         let color = crate::selected_text::Highlight::DEFAULT.background;
         let highlight = sink.fills.iter().find(|(_, c)| *c == color).expect("highlight rect");
         assert_rect_close(highlight.0, rect(35.0, 20.0, 30.0, 16.0));

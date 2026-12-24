@@ -7,6 +7,7 @@ use std::ops::Range;
 use smallvec::SmallVec;
 use style::selector_parser::PseudoElement;
 use wave_dom::{Document, NodeId};
+use wave_text::fonts::FontRegistry;
 
 use crate::box_tree::{BoxKind, BoxTree, PseudoSource};
 use crate::field_text::FieldText;
@@ -42,6 +43,7 @@ pub struct LayoutView<'a> {
     scroll: Option<&'a ScrollState>,
     engine: Option<&'a LayoutEngine>,
     records: Option<&'a RecordSource<'a>>,
+    glyphs: Option<&'a [FragmentGlyph]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -187,6 +189,7 @@ pub enum ViewItem {
         x: f32,
         y: f32,
         width: f32,
+        is_rtl: bool,
         vertical: bool,
     },
     Decoration {
@@ -194,6 +197,10 @@ pub enum ViewItem {
         generated_by: Option<BoxId>,
         rect: PhysicalRect,
         margin_offset_x: f32,
+        opacity: f32,
+        cut_start: bool,
+        cut_end: bool,
+        before: f32,
     },
     Atomic {
         piece: Piece,
@@ -229,6 +236,7 @@ impl<'a> Line<'a> {
                 x,
                 y,
                 width,
+                is_rtl,
                 is_vertical,
                 ..
             } => ViewItem::TextRun {
@@ -243,6 +251,7 @@ impl<'a> Line<'a> {
                 x: *x,
                 y: *y,
                 width: *width,
+                is_rtl: *is_rtl,
                 vertical: *is_vertical,
             },
             LineItem::InlineBoxDecoration {
@@ -250,12 +259,19 @@ impl<'a> Line<'a> {
                 generated_by,
                 rect,
                 margin_offset_x,
-                ..
+                opacity,
+                cut_start,
+                cut_end,
+                before,
             } => ViewItem::Decoration {
                 node: *node_id,
                 generated_by: *generated_by,
                 rect: *rect,
                 margin_offset_x: *margin_offset_x,
+                opacity: *opacity,
+                cut_start: *cut_start,
+                cut_end: *cut_end,
+                before: *before,
             },
             LineItem::AtomicBox { fragment_id, x, y } => ViewItem::Atomic {
                 piece: Piece::of_fragment(fragment_id.index(), offset),
@@ -281,7 +297,18 @@ impl LayoutEngine {
             scroll: Some(self.scroll()),
             engine: Some(self),
             records: None,
+            glyphs: None,
         }
+    }
+
+    /// Run `f` with a view over the last layout, backed by the sweep records when present.
+    pub fn with_view<R>(&self, doc: &Document, f: impl FnOnce(LayoutView<'_>) -> R) -> R {
+        if let Some(layout) = self.records.as_deref() {
+            let read = RecordRead::of(layout, doc);
+            let source = read.source();
+            return f(LayoutView::from_records(&source, self));
+        }
+        f(self.view())
     }
 }
 
@@ -295,6 +322,7 @@ impl<'a> LayoutView<'a> {
             scroll: None,
             engine: None,
             records: None,
+            glyphs: None,
         }
     }
 
@@ -307,7 +335,28 @@ impl<'a> LayoutView<'a> {
             scroll: Some(engine.scroll()),
             engine: Some(engine),
             records: Some(source),
+            glyphs: None,
         }
+    }
+
+    /// A copy of this view whose glyph lookups read `glyphs`, such as a record line cache's.
+    pub fn with_glyphs<'b>(self, glyphs: &'b [FragmentGlyph]) -> LayoutView<'b>
+    where
+        'a: 'b,
+    {
+        LayoutView {
+            fragments: self.fragments,
+            boxes: self.boxes,
+            scroll: self.scroll,
+            engine: self.engine,
+            records: self.records,
+            glyphs: Some(glyphs),
+        }
+    }
+
+    /// The cache that shapes this view's record lines on demand, when it has records.
+    pub fn line_cache(self, fonts: &FontRegistry) -> Option<LineCache<'a>> {
+        self.records.map(|records| records.line_cache(fonts))
     }
 
     /// Wrap a layout id as a piece, for callers that still hold one.
@@ -362,6 +411,19 @@ impl<'a> LayoutView<'a> {
     /// An inner fragment of a sticky pseudo box belongs to its outer fragment and is skipped.
     #[inline]
     pub fn style_owner(self, piece: Piece) -> Option<StyleOwner> {
+        if let Some((id, records)) = self.record_piece(piece) {
+            if let Some(source) = records.pseudo_source(id) {
+                let box_id = self
+                    .fragment(piece)
+                    .map(|fragment| fragment.box_id)
+                    .or_else(|| self.find_pseudo_box(source));
+                if let Some(box_id) = box_id {
+                    return Some(StyleOwner::Pseudo(box_id));
+                }
+            } else if let Some(node) = records.style_node(id) {
+                return Some(StyleOwner::Node(node));
+            }
+        }
         let fragment = self.fragment(piece)?;
         if let Some(node) = fragment.node_id {
             return Some(StyleOwner::Node(node));
@@ -369,6 +431,22 @@ impl<'a> LayoutView<'a> {
         let parent = fragment.parent.and_then(|id| self.fragments.get(id));
         let is_inner = parent.is_some_and(|parent| parent.box_id == fragment.box_id);
         (!is_inner).then_some(StyleOwner::Pseudo(fragment.box_id))
+    }
+
+    /// The box tree's pseudo box for `source`, for record pieces that have no fragment.
+    fn find_pseudo_box(self, source: PseudoSource) -> Option<BoxId> {
+        let boxes = self.boxes?;
+        let root = boxes.root()?;
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if let Some(found) = boxes.pseudo_box(id) {
+                if found.origin == source.origin && found.pseudo == source.pseudo {
+                    return Some(id);
+                }
+            }
+            stack.extend(boxes.children(id));
+        }
+        None
     }
 
     #[inline]
@@ -722,7 +800,7 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn glyphs(self) -> &'a [FragmentGlyph] {
-        self.fragments.glyphs()
+        self.glyphs.unwrap_or_else(|| self.fragments.glyphs())
     }
 
     /// How far a selected range of a text run reaches along the run.
@@ -733,7 +811,14 @@ impl<'a> LayoutView<'a> {
         item: &LineItem,
         range: &Range<usize>,
     ) -> Option<Range<f32>> {
-        text.span_in_run(self.fragments, item, range)
+        let run = query::Run::new(self.glyphs(), item)?;
+        let start = range.start.max(run.source.start);
+        let end = range.end.min(run.source.end);
+        if start >= end {
+            return None;
+        }
+        let (from, length) = run.extent(text.text(), &(start..end));
+        Some(from..from + length)
     }
 
     #[inline]
@@ -806,6 +891,9 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn box_style(self, piece: Piece) -> Option<&'a BoxStyle> {
+        if let Some(style) = self.record_answer(piece, |records, id| records.box_style(id)) {
+            return Some(style);
+        }
         let boxes = self.boxes?;
         let fragment = self.fragment(piece)?;
         let node = boxes.get(fragment.box_id)?;

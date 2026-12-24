@@ -210,37 +210,38 @@ fn generates_own_box(doc: &Document, node: NodeId) -> bool {
 }
 
 pub(crate) fn composed_transform_for_node(doc: &WaveDoc, node_id: NodeId) -> Option<(Affine, f64)> {
-    let view = doc.layout.view();
-    let piece = view.first_piece(node_id)?;
-    let mut cur = Some(piece);
-    let mut has_transform = false;
-    while let Some(piece) = cur {
-        if view.transform(piece).is_some() {
-            has_transform = true;
-            break;
+    doc.layout.with_view(&doc.dom, |view| {
+        let piece = view.first_piece(node_id)?;
+        let mut cur = Some(piece);
+        let mut has_transform = false;
+        while let Some(piece) = cur {
+            if view.transform(piece).is_some() {
+                has_transform = true;
+                break;
+            }
+            cur = view.parent(piece);
         }
-        cur = view.parent(piece);
-    }
-    if !has_transform {
-        return None;
-    }
-    let matrix = view.composed_transform(piece);
-    Some((Affine::new(matrix.map(f64::from)), 1.0))
+        if !has_transform {
+            return None;
+        }
+        let matrix = view.composed_transform(piece);
+        Some((Affine::new(matrix.map(f64::from)), 1.0))
+    })
 }
 
 pub(crate) fn doc_position(doc: &WaveDoc, node: NodeId) -> PhysicalPoint {
     let page = page_scroll(doc);
-    let view = doc.layout.view();
-    let Some(piece) = view.first_piece(node) else {
-        return PhysicalPoint::default();
-    };
-    let Some(rect) = view.absolute_border_rect(piece, doc.layout.scroll()) else {
-        return PhysicalPoint::default();
-    };
-    PhysicalPoint {
-        x: rect.x + page.x,
-        y: rect.y + page.y,
-    }
+    let scroll = doc.layout.scroll();
+    doc.layout
+        .with_view(&doc.dom, |view| {
+            let piece = view.first_piece(node)?;
+            let rect = view.absolute_border_rect(piece, scroll)?;
+            Some(PhysicalPoint {
+                x: rect.x + page.x,
+                y: rect.y + page.y,
+            })
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn text_node_rect(doc: &WaveDoc, node: NodeId) -> Option<Rect> {
@@ -249,7 +250,9 @@ pub(crate) fn text_node_rect(doc: &WaveDoc, node: NodeId) -> Option<Rect> {
 
 fn text_node_rect_with_scroll(doc: &WaveDoc, node: NodeId, scroll: &ScrollState) -> Option<Rect> {
     let page = page_scroll(doc);
-    let rect = doc.layout.view().text_node_rect(node, scroll)?;
+    let rect = doc
+        .layout
+        .with_view(&doc.dom, |view| view.text_node_rect(node, scroll))?;
     Some(rect_from_viewport(rect, page))
 }
 
@@ -263,7 +266,7 @@ pub(crate) fn client_rects(doc: &WaveDoc, node: NodeId) -> Vec<Rect> {
 }
 
 pub(crate) fn node_y_ranges(doc: &WaveDoc) -> Vec<(NodeId, f32, f32)> {
-    doc.layout.view().node_y_ranges()
+    doc.layout.with_view(&doc.dom, |view| view.node_y_ranges())
 }
 
 pub(crate) fn physical_rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
@@ -331,7 +334,7 @@ fn has_sized_box(view: LayoutView<'_>, node: NodeId) -> bool {
 /// Shape the evicted text that a rect read of `node` needs. A node with a sized box of its own
 /// needs none, so reading every paragraph of a page leaves the offscreen ones evicted.
 pub(super) fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
-    if !doc.layout.view().has_evicted() {
+    if !doc.layout.with_view(&doc.dom, |view| view.has_evicted()) {
         return;
     }
     // A script can read all of a long page between two frames. Callers read one node at a time, so
@@ -344,10 +347,10 @@ pub(super) fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
     if let Some(id) = nearest {
         layout.ensure_columns_shaped(dom, text, id);
     }
-    if has_sized_box(layout.view(), node) {
+    if layout.with_view(dom, |view| has_sized_box(view, node)) {
         return;
     }
-    let evicted = evicted_inline_fragments(dom, layout.view(), node);
+    let evicted = layout.with_view(dom, |view| evicted_inline_fragments(dom, view, node));
     for id in evicted {
         layout.ensure_inline_shaped(dom, text, id);
     }
@@ -357,14 +360,16 @@ pub(super) fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
 /// to build its value with.
 pub(crate) fn content_rects(doc: &mut WaveDoc, node: NodeId) -> Vec<Rect> {
     ensure_node_inline_shaped(doc, node);
-    let view = doc.layout.view();
-    if has_sized_box(view, node) {
+    let scroll = doc.layout.scroll();
+    let lines = doc.layout.with_view(&doc.dom, |view| {
+        if has_sized_box(view, node) {
+            return None;
+        }
+        Some(view.inline_line_rects(node, scroll))
+    });
+    let Some(lines) = lines.filter(|lines| !lines.is_empty()) else {
         return vec![bounding_rect_for_node(doc, node)];
-    }
-    let lines = view.inline_line_rects(node, doc.layout.scroll());
-    if lines.is_empty() {
-        return vec![bounding_rect_for_node(doc, node)];
-    }
+    };
     let page = page_scroll(doc);
     let lines = lines.into_iter();
     lines.map(|rect| rect_from_viewport(rect, page)).collect()
@@ -380,7 +385,6 @@ pub(crate) fn bounding_rect_for_node_with_scroll(
     node: NodeId,
     scroll: &ScrollState,
 ) -> Rect {
-    let view = doc.layout.view();
     let page = page_scroll(doc);
     let Some(links) = doc.links(node) else {
         return Rect::ZERO;
@@ -412,12 +416,15 @@ pub(crate) fn bounding_rect_for_node_with_scroll(
             return rect_from_viewport(end, page);
         }
     }
-    if let Some(rect) = view.bounding_client_rect(node, scroll) {
+    let rect = doc.layout.with_view(&doc.dom, |view| {
+        if let Some(rect) = view.bounding_client_rect(node, scroll) {
+            return Some(rect);
+        }
+        let line_rects = view.inline_line_rects(node, scroll);
+        union_physical(&line_rects)
+    });
+    if let Some(rect) = rect {
         return rect_from_viewport(rect, page);
-    }
-    let line_rects = view.inline_line_rects(node, scroll);
-    if let Some(union) = union_physical(&line_rects) {
-        return rect_from_viewport(union, page);
     }
     if let Some(origin) = phantom_inline_origin(doc, node) {
         return Rect::resolved(origin.x, origin.y, 0.0, 0.0);
@@ -445,29 +452,34 @@ fn phantom_inline_origin(doc: &WaveDoc, node: NodeId) -> Option<PhysicalPoint> {
         is_html(id) && (is_inline || is_display_contents(&doc.dom, id))
     };
     let mut parent = flat_tree_parent(&doc.dom, node)?;
-    while doc.layout.view().first_piece(parent).is_none() && is_boxless(parent) {
+    while doc
+        .layout
+        .with_view(&doc.dom, |view| view.first_piece(parent).is_none())
+        && is_boxless(parent)
+    {
         parent = flat_tree_parent(&doc.dom, parent)?;
     }
-    let view = doc.layout.view();
-    let piece = view.first_piece(parent)?;
-    let origin = view.absolute_layout_rect(piece)?;
-    for line in view.lines(piece) {
-        if line.items().next().is_none() {
-            let rect = line.rect();
+    doc.layout.with_view(&doc.dom, |view| {
+        let piece = view.first_piece(parent)?;
+        let origin = view.absolute_layout_rect(piece)?;
+        for line in view.lines(piece) {
+            if line.items().next().is_none() {
+                let rect = line.rect();
+                return Some(PhysicalPoint {
+                    x: origin.x + rect.x,
+                    y: origin.y + rect.y,
+                });
+            }
+        }
+        if view.lines(piece).next().is_none() {
+            let edges = view.edges(piece)?;
             return Some(PhysicalPoint {
-                x: origin.x + rect.x,
-                y: origin.y + rect.y,
+                x: origin.x + edges.border.left + edges.padding.left,
+                y: origin.y + edges.border.top + edges.padding.top,
             });
         }
-    }
-    if view.lines(piece).next().is_none() {
-        let edges = view.edges(piece)?;
-        return Some(PhysicalPoint {
-            x: origin.x + edges.border.left + edges.padding.left,
-            y: origin.y + edges.border.top + edges.padding.top,
-        });
-    }
-    None
+        None
+    })
 }
 
 fn inline_line_rect_local(
@@ -519,27 +531,28 @@ fn inline_line_rect_local(
 }
 
 fn untransformed_inline_rects(doc: &WaveDoc, node: NodeId) -> Vec<PhysicalRect> {
-    let view = doc.layout.view();
     let scroll = doc.layout.scroll();
-    let mut out = Vec::new();
-    for piece in view.line_pieces(node) {
-        let Some(origin) = view.absolute_layout_rect(piece) else {
-            continue;
-        };
-        let shift = view.sticky_shift(piece, scroll);
-        let (ox, oy) = (origin.x + shift.x, origin.y + shift.y);
-        for line in view.lines(piece) {
-            if let Some(local) = inline_line_rect_local(view, node, line) {
-                out.push(physical_rect(
-                    ox + local.x,
-                    oy + local.y,
-                    local.width,
-                    local.height,
-                ));
+    doc.layout.with_view(&doc.dom, |view| {
+        let mut out = Vec::new();
+        for piece in view.line_pieces(node) {
+            let Some(origin) = view.absolute_layout_rect(piece) else {
+                continue;
+            };
+            let shift = view.sticky_shift(piece, scroll);
+            let (ox, oy) = (origin.x + shift.x, origin.y + shift.y);
+            for line in view.lines(piece) {
+                if let Some(local) = inline_line_rect_local(view, node, line) {
+                    out.push(physical_rect(
+                        ox + local.x,
+                        oy + local.y,
+                        local.width,
+                        local.height,
+                    ));
+                }
             }
         }
-    }
-    out
+        out
+    })
 }
 
 pub(super) fn attr_value<'a>(doc: &'a Document, node: NodeId, name: &str) -> Option<&'a str> {
@@ -692,14 +705,21 @@ fn svg_descendant_rect_for_node(
     }
     let host = svg_host_of(doc, node_id)?;
     let tree = doc.svgs.tree(host)?;
-    let view = doc.layout.view();
-    let host_piece = view.first_piece(host)?;
-    let Rounded(host_rect) = view.border_box(host_piece)?;
-    if host_rect.width <= 0.0 || host_rect.height <= 0.0 {
-        return None;
-    }
-    let Rounded(content) = view.content_box(host_piece)?;
-    let edges = view.edges(host_piece)?;
+    let (content, edges, origin, matrix) = doc.layout.with_view(&doc.dom, |view| {
+        let host_piece = view.first_piece(host)?;
+        let Rounded(host_rect) = view.border_box(host_piece)?;
+        if host_rect.width <= 0.0 || host_rect.height <= 0.0 {
+            return None;
+        }
+        let Rounded(content) = view.content_box(host_piece)?;
+        let edges = view.edges(host_piece)?;
+        Some((
+            content,
+            edges,
+            view.doc_position(host_piece).unwrap_or_default(),
+            view.composed_transform(host_piece),
+        ))
+    })?;
     let (border, padding) = (edges.border, edges.padding);
     let bbox = match svg_node_bbox(doc, tree, host, node_id, 0, clipped) {
         Some(bbox) => bbox,
@@ -751,7 +771,6 @@ fn svg_descendant_rect_for_node(
             scale,
         )
     };
-    let origin = view.doc_position(host_piece).unwrap_or_default();
     let origin_x = origin.x + border.left + padding.left + fit_x;
     let origin_y = origin.y + border.top + padding.top + fit_y;
     let x0 = origin_x + bbox.x() * scale_x;
@@ -759,7 +778,6 @@ fn svg_descendant_rect_for_node(
     let x1 = x0 + bbox.width() * scale_x;
     let y1 = y0 + bbox.height() * scale_y;
     let (x0, y0, x1, y1) = if transformed {
-        let matrix = view.composed_transform(host_piece);
         let affine = Affine::new(matrix.map(f64::from));
         let local = kurbo::Rect::new(
             (x0 - origin.x) as f64,
@@ -781,8 +799,9 @@ fn svg_descendant_rect_for_node(
 }
 
 fn node_edges(doc: &WaveDoc, node: NodeId) -> Option<Edges> {
-    let view = doc.layout.view();
-    view.first_piece(node).and_then(|piece| view.edges(piece))
+    doc.layout.with_view(&doc.dom, |view| {
+        view.first_piece(node).and_then(|piece| view.edges(piece))
+    })
 }
 
 fn node_padding(doc: &WaveDoc, node: NodeId) -> PhysicalEdges {
@@ -1016,32 +1035,38 @@ fn clip_to_containing_blocks(
 }
 
 fn node_box_geometry(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32, f32, f32)> {
-    let view = doc.layout.view();
     let scroll = doc.layout.scroll();
-    if let Some(piece) = view.own_pieces(node).next() {
-        if let Some(Rounded(rect)) = view.border_box(piece) {
-            let origin = view.absolute_layout_rect(piece).unwrap_or_default();
-            let shift = view.sticky_shift(piece, scroll);
-            let width = rect.width;
-            let height = rect.height;
-            return Some((origin.x + shift.x, origin.y + shift.y, width, height));
-        }
-    }
-    if doc
+    let is_text = doc
         .links(node)
-        .is_some_and(|links| links.kind == NodeKind::Text)
-    {
-        let page = page_scroll(doc);
-        let union = view.text_node_rect(node, scroll)?;
-        return Some((
-            union.x + page.x,
-            union.y + page.y,
-            union.width,
-            union.height,
-        ));
-    }
-    if let Some(bounds) = view.split_inline_offset_box(node) {
-        return Some((bounds.x, bounds.y, bounds.width, bounds.height));
+        .is_some_and(|links| links.kind == NodeKind::Text);
+    let page = page_scroll(doc);
+    let measured = doc.layout.with_view(&doc.dom, |view| {
+        if let Some(piece) = view.own_pieces(node).next() {
+            if let Some(Rounded(rect)) = view.border_box(piece) {
+                let origin = view.absolute_layout_rect(piece).unwrap_or_default();
+                let shift = view.sticky_shift(piece, scroll);
+                return Some((
+                    origin.x + shift.x,
+                    origin.y + shift.y,
+                    rect.width,
+                    rect.height,
+                ));
+            }
+        }
+        if is_text {
+            let union = view.text_node_rect(node, scroll)?;
+            return Some((
+                union.x + page.x,
+                union.y + page.y,
+                union.width,
+                union.height,
+            ));
+        }
+        let bounds = view.split_inline_offset_box(node)?;
+        Some((bounds.x, bounds.y, bounds.width, bounds.height))
+    });
+    if measured.is_some() {
+        return measured;
     }
     let inline_rects = untransformed_inline_rects(doc, node);
     if let Some(union) = union_physical(&inline_rects) {
@@ -1303,7 +1328,9 @@ impl DomHandle {
             if !generates_box(&doc.dom, internal_id) {
                 return Some(vec![0.0; 4]);
             }
-            let boxes = doc.layout.view().resize_observer_boxes(internal_id);
+            let boxes = doc
+                .layout
+                .with_view(&doc.dom, |view| view.resize_observer_boxes(internal_id));
             Some(match boxes {
                 Some([cw, ch, bw, bh]) => vec![cw, ch, bw, bh],
                 None => vec![0.0; 4],

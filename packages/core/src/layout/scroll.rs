@@ -105,9 +105,10 @@ pub(crate) fn flat_tree_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
 
 /// The fragment, current offset, and scrollable extents of a node.
 fn scroll_target(doc: &WaveDoc, node_id: NodeId) -> Option<(FragmentId, PhysicalPoint, f32, f32)> {
-    let view = doc.layout.view();
     let scroll = doc.layout.scroll();
-    let metrics = view.scroll_metrics(node_id, scroll)?;
+    let metrics = doc
+        .layout
+        .with_view(&doc.dom, |view| view.scroll_metrics(node_id, scroll))?;
     let max_x = (metrics.scroll_width - metrics.client_width).max(0.0);
     let max_y = (metrics.scroll_height - metrics.client_height).max(0.0);
     let frag_id = node_fragment(doc, node_id)?;
@@ -144,15 +145,18 @@ fn apply_scroll(doc: &mut WaveDoc, frag_id: FragmentId, x: f64, y: f64) -> (bool
 }
 
 pub(crate) fn page_scroll(doc: &WaveDoc) -> PhysicalPoint {
-    let view = doc.layout.view();
-    let Some(root) = view.root_piece() else {
-        return PhysicalPoint::default();
-    };
-    view.scroll_offset(root)
+    doc.layout
+        .with_view(&doc.dom, |view| {
+            let root = view.root_piece()?;
+            Some(view.scroll_offset(root))
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn node_fragment(doc: &WaveDoc, node: NodeId) -> Option<FragmentId> {
-    let piece = doc.layout.view().first_piece(node)?;
+    let piece = doc
+        .layout
+        .with_view(&doc.dom, |view| view.first_piece(node))?;
     Some(FragmentId::from(piece))
 }
 
@@ -352,50 +356,51 @@ fn transformed_box_bounds(matrix: [f32; 6], width: f32, height: f32) -> (f32, f3
 
 /// Scrollable overflow excess of non-fixed fragments, including root-hoisted abspos boxes.
 fn document_scroll_excess(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32)> {
-    let view = doc.layout.view();
-    let viewport = doc.viewport();
-    let start = view.first_piece(node).or_else(|| view.root_piece())?;
-    let root_origin = view
-        .absolute_layout_rect(start)
-        .map_or((0.0, 0.0), |r| (r.x, r.y));
-    let (mut max_x, mut max_y) = (viewport.width, viewport.height);
-    let mut min_x = 0.0f32;
-    let mut visited = 0usize;
-    let mut measure = |piece: Piece, matrix: [f32; 6]| {
-        visited += 1;
-        if visited > 100_000 || fragment_is_fixed(view, &doc.dom, piece) {
-            return false;
-        }
-        let Some(Rounded(rect)) = view.border_box(piece) else {
-            return false;
+    doc.layout.with_view(&doc.dom, |view| {
+        let viewport = doc.viewport();
+        let start = view.first_piece(node).or_else(|| view.root_piece())?;
+        let root_origin = view
+            .absolute_layout_rect(start)
+            .map_or((0.0, 0.0), |r| (r.x, r.y));
+        let (mut max_x, mut max_y) = (viewport.width, viewport.height);
+        let mut min_x = 0.0f32;
+        let mut visited = 0usize;
+        let mut measure = |piece: Piece, matrix: [f32; 6]| {
+            visited += 1;
+            if visited > 100_000 || fragment_is_fixed(view, &doc.dom, piece) {
+                return false;
+            }
+            let Some(Rounded(rect)) = view.border_box(piece) else {
+                return false;
+            };
+            let (bx0, _, bx1, by1) = transformed_box_bounds(matrix, rect.width, rect.height);
+            let has_transform = view
+                .node(piece)
+                .and_then(|n| doc.primary_styles(n))
+                .is_some_and(|cv| !cv.get_box().transform.0.is_empty());
+            if has_transform {
+                min_x = min_x.min(bx0 - root_origin.0);
+                max_x = max_x.max(bx1 - root_origin.0);
+                max_y = max_y.max(by1 - root_origin.1);
+            } else {
+                let margin = view.margin(piece).unwrap_or_default();
+                min_x = min_x.min(bx0 - root_origin.0 - margin.left.max(0.0));
+                max_x = max_x.max(bx1 - root_origin.0 + margin.right.max(0.0));
+                max_y = max_y.max(by1 - root_origin.1 + margin.bottom.max(0.0));
+            }
+            piece == start || !view.clips_overflow(piece)
         };
-        let (bx0, _, bx1, by1) = transformed_box_bounds(matrix, rect.width, rect.height);
-        let has_transform = view
-            .node(piece)
-            .and_then(|n| doc.primary_styles(n))
-            .is_some_and(|cv| !cv.get_box().transform.0.is_empty());
-        if has_transform {
-            min_x = min_x.min(bx0 - root_origin.0);
-            max_x = max_x.max(bx1 - root_origin.0);
-            max_y = max_y.max(by1 - root_origin.1);
-        } else {
-            let margin = view.margin(piece).unwrap_or_default();
-            min_x = min_x.min(bx0 - root_origin.0 - margin.left.max(0.0));
-            max_x = max_x.max(bx1 - root_origin.0 + margin.right.max(0.0));
-            max_y = max_y.max(by1 - root_origin.1 + margin.bottom.max(0.0));
+        let start_matrix = view.composed_transform(start);
+        if measure(start, start_matrix) {
+            view.visit_placed(start, start_matrix, measure);
         }
-        piece == start || !view.clips_overflow(piece)
-    };
-    let start_matrix = view.composed_transform(start);
-    if measure(start, start_matrix) {
-        view.visit_placed(start, start_matrix, measure);
-    }
-    let excess_x = if document_is_rtl(&doc.dom, node) {
-        (max_x - viewport.width).max(0.0) + (-min_x).max(0.0)
-    } else {
-        (max_x - viewport.width).max(0.0)
-    };
-    Some((excess_x, (max_y - viewport.height).max(0.0)))
+        let excess_x = if document_is_rtl(&doc.dom, node) {
+            (max_x - viewport.width).max(0.0) + (-min_x).max(0.0)
+        } else {
+            (max_x - viewport.width).max(0.0)
+        };
+        Some((excess_x, (max_y - viewport.height).max(0.0)))
+    })
 }
 
 fn is_non_replaced_inline(
@@ -426,27 +431,30 @@ fn scroll_info_for(doc: &WaveDoc, node: NodeId) -> Option<ScrollInfo> {
         stop_scroll_chain_x,
         stop_scroll_chain_y,
     ) = scroll_flags(&doc.dom, node);
-    let view = doc.layout.view();
     let scroll = doc.layout.scroll();
-    let metrics = view.scroll_metrics(node, scroll);
-    let piece = view.first_piece(node);
-    let (border, padding, border_w, border_h) = piece
-        .and_then(|piece| {
-            let edges = view.edges(piece)?;
-            let Rounded(rect) = view.border_box(piece)?;
-            Some((edges.border, edges.padding, rect.width, rect.height))
-        })
-        .unwrap_or((PhysicalEdges::default(), PhysicalEdges::default(), 0.0, 0.0));
     let table = is_table_box(&doc.dom, node);
     let is_root = root_element(&doc.dom) == Some(node);
-    let inline = is_non_replaced_inline(doc, view, node, piece);
+    let (metrics, bounds, inline, excess) = doc.layout.with_view(&doc.dom, |view| {
+        let metrics = view.scroll_metrics(node, scroll);
+        let piece = view.first_piece(node);
+        let bounds = piece
+            .and_then(|piece| {
+                let edges = view.edges(piece)?;
+                let Rounded(rect) = view.border_box(piece)?;
+                Some((edges.border, edges.padding, rect.width, rect.height))
+            })
+            .unwrap_or((PhysicalEdges::default(), PhysicalEdges::default(), 0.0, 0.0));
+        let inline = is_non_replaced_inline(doc, view, node, piece);
+        let excess = metrics
+            .filter(|_| !table)
+            .and_then(|m| view.scroll_excess_from_metrics(node, m));
+        (metrics, bounds, inline, excess)
+    });
+    let (border, padding, border_w, border_h) = bounds;
     let viewport = doc.viewport();
     let (scroll_width, scroll_height) = if inline && !is_root {
         (0.0, 0.0)
     } else {
-        let excess = metrics
-            .filter(|_| !table)
-            .and_then(|m| view.scroll_excess_from_metrics(node, m));
         let base = match excess {
             Some((ex, ey)) => (f64::from(ex), f64::from(ey)),
             None => table_or_fallback_excess(metrics, border_w, border_h, border, table),

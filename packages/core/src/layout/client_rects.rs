@@ -27,8 +27,9 @@ pub(crate) type Boundary = (NodeId, usize);
 /// The bounding rect knows the boxes that are not fragments, such as those in an SVG.
 pub(crate) fn element_rects(doc: &mut WaveDoc, node: NodeId) -> Vec<Rect> {
     ensure_node_inline_shaped(doc, node);
-    let view = doc.layout.view();
-    let has_fragments = view.has_split_parts(node) || view.first_piece(node).is_some();
+    let has_fragments = doc.layout.with_view(&doc.dom, |view| {
+        view.has_split_parts(node) || view.first_piece(node).is_some()
+    });
     if has_fragments && !is_br_element(&doc.dom, node) {
         let rects = client_rects(doc, node);
         if !rects.is_empty() {

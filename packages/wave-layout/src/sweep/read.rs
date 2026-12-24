@@ -357,8 +357,20 @@ impl<'a> RecordView<'a> {
         self.records.blocks.get(piece.0)
     }
 
-    pub(crate) fn style(&self, record: u32) -> Option<&BoxStyle> {
+    pub(crate) fn style(&self, record: u32) -> Option<&'a BoxStyle> {
         self.styles.style(record)
+    }
+
+    /// The box style of a record piece, from the style table.
+    pub(crate) fn box_style(&self, piece: RecordPiece) -> Option<&'a BoxStyle> {
+        self.style(piece.0)
+    }
+
+    /// The DOM node whose computed style the record uses; anonymous and pseudo boxes have none.
+    pub(crate) fn style_node(&self, piece: RecordPiece) -> Option<NodeId> {
+        let block = self.block(piece)?;
+        let generated = block.flags & (RECORD_ANONYMOUS | RECORD_BEFORE | RECORD_AFTER);
+        (generated == 0).then_some(block.node)
     }
 
     pub(super) fn style_index(&self, record: u32) -> Option<usize> {

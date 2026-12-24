@@ -27,7 +27,8 @@ use wave_dom::{Document, NodeId};
 use wave_layout::box_tree::PseudoSource;
 use wave_layout::fragment::FragmentTree;
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
-use wave_layout::view::{LayoutView, Piece, Rounded};
+use wave_layout::view::{LayoutView, LineCache, Piece, Rounded};
+use wave_text::fonts::FontRegistry;
 
 /// Premultiplied-independent 8-bit RGBA color.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -557,16 +558,20 @@ impl DisplayListBuilder {
         viewport_clip: PhysicalRect,
         sink: &mut S,
     ) -> stacking::StackingPlan {
-        self.paint_view(
+        self.paint_view_impl(
             doc,
             LayoutView::for_paint(fragments),
             scroll,
             viewport_clip,
             sink,
+            None,
+            None,
+            None,
         )
     }
 
     /// Paint a laid-out `LayoutView` into `sink` in CSS Appendix E stacking order.
+    #[allow(clippy::too_many_arguments)]
     pub fn paint_view<S: PaintSink>(
         &mut self,
         doc: &Document,
@@ -574,8 +579,9 @@ impl DisplayListBuilder {
         scroll: &wave_layout::query::ScrollState,
         viewport_clip: PhysicalRect,
         sink: &mut S,
+        fonts: &FontRegistry,
     ) -> stacking::StackingPlan {
-        self.paint_view_with_resources(doc, view, scroll, viewport_clip, sink, None)
+        self.paint_view_with_resources(doc, view, scroll, viewport_clip, sink, None, fonts)
     }
 
     /// Paint with host-supplied resources for replaced elements and backgrounds.
@@ -590,13 +596,15 @@ impl DisplayListBuilder {
         sink: &mut S,
         resources: Option<&dyn PaintResourceProvider>,
     ) -> stacking::StackingPlan {
-        self.paint_view_with_resources(
+        self.paint_view_impl(
             doc,
             LayoutView::for_paint(fragments),
             scroll,
             viewport_clip,
             sink,
             resources,
+            None,
+            None,
         )
     }
 
@@ -611,8 +619,18 @@ impl DisplayListBuilder {
         viewport_clip: PhysicalRect,
         sink: &mut S,
         resources: Option<&dyn PaintResourceProvider>,
+        fonts: &FontRegistry,
     ) -> stacking::StackingPlan {
-        self.paint_view_impl(doc, view, scroll, viewport_clip, sink, resources, None)
+        self.paint_view_impl(
+            doc,
+            view,
+            scroll,
+            viewport_clip,
+            sink,
+            resources,
+            None,
+            Some(fonts),
+        )
     }
 
     /// Paint with host-supplied resources, reusing style facts kept across the pages of a print.
@@ -627,14 +645,15 @@ impl DisplayListBuilder {
         resources: Option<&dyn PaintResourceProvider>,
         cache: &mut stacking::PlanStyleCache,
     ) -> stacking::StackingPlan {
-        self.paint_view_with_resources_cached(
+        self.paint_view_impl(
             doc,
             LayoutView::for_paint(fragments),
             scroll,
             viewport_clip,
             sink,
             resources,
-            cache,
+            Some(cache),
+            None,
         )
     }
 
@@ -649,6 +668,7 @@ impl DisplayListBuilder {
         sink: &mut S,
         resources: Option<&dyn PaintResourceProvider>,
         cache: &mut stacking::PlanStyleCache,
+        fonts: &FontRegistry,
     ) -> stacking::StackingPlan {
         self.paint_view_impl(
             doc,
@@ -658,6 +678,7 @@ impl DisplayListBuilder {
             sink,
             resources,
             Some(cache),
+            Some(fonts),
         )
     }
 
@@ -672,7 +693,9 @@ impl DisplayListBuilder {
         sink: &mut S,
         resources: Option<&dyn PaintResourceProvider>,
         cache: Option<&mut stacking::PlanStyleCache>,
+        fonts: Option<&FontRegistry>,
     ) -> stacking::StackingPlan {
+        let line_cache = fonts.and_then(|fonts| view.line_cache(fonts));
         let styles = BoxStyles::new(doc, resources);
         let clip_radii = |piece: Piece| -> [borders_shadows::CornerRadius; 4] {
             let radii = view.border_box(piece).and_then(|Rounded(border)| {
@@ -832,6 +855,7 @@ impl DisplayListBuilder {
                 &mut layer_budget,
                 &mut self.glyph_scratch,
                 &mut work_budget,
+                line_cache.as_ref(),
             );
             if pseudo.is_some() {
                 sink.end_pseudo();
@@ -1299,6 +1323,7 @@ fn paint_fragment_entry<S: PaintSink>(
     layer_budget: &mut usize,
     glyph_scratch: &mut Vec<PaintGlyph>,
     work_budget: &mut Option<u64>,
+    line_cache: Option<&LineCache<'_>>,
 ) {
     let node = view.node(fragment);
     let hidden = view.visibility_hidden(fragment)
@@ -1312,7 +1337,7 @@ fn paint_fragment_entry<S: PaintSink>(
         style_extract::absolute_to_rgba8(&style_extract::current_color(cv))
     });
     if entry.phase == stacking::PaintPhase::ForegroundAndLines {
-        if view.lines(fragment).next().is_some() {
+        if view.has_lines(fragment) || view.lines(fragment).next().is_some() {
             let ctx = backgrounds_text::LinePaintContext {
                 doc: Some(doc),
                 frag_node: node,
@@ -1333,6 +1358,7 @@ fn paint_fragment_entry<S: PaintSink>(
                 &ctx,
                 layer_budget,
                 glyph_scratch,
+                line_cache,
             );
         }
         return;
@@ -1340,9 +1366,7 @@ fn paint_fragment_entry<S: PaintSink>(
     if hidden {
         return;
     }
-    let Some(box_id) = view.box_id(fragment) else {
-        return;
-    };
+    let box_id = view.box_id(fragment);
     let Some(Rounded(border_rect)) = view.border_box(fragment) else {
         return;
     };
@@ -1365,8 +1389,10 @@ fn paint_fragment_entry<S: PaintSink>(
                 | stacking::PaintPhase::Floats
                 | stacking::PaintPhase::Positioned
         ) {
-        view.children(fragment)
-            .find(|&child| view.box_id(child) == Some(box_id) && view.node(child).is_none())
+        box_id.and_then(|box_id| {
+            view.children(fragment)
+                .find(|&child| view.box_id(child) == Some(box_id) && view.node(child).is_none())
+        })
     } else {
         None
     };
@@ -1749,8 +1775,10 @@ fn paint_fragment_entry<S: PaintSink>(
             }
         }
     }
-    let extra_layer = marker_image_layer(doc, node, box_id, bounds, resources)
-        .or_else(|| content_image_layer(box_id, bounds, resources));
+    let extra_layer = box_id.and_then(|box_id| {
+        marker_image_layer(doc, node, box_id, bounds, resources)
+            .or_else(|| content_image_layer(box_id, bounds, resources))
+    });
     if let Some(layer) = extra_layer {
         backgrounds_text::paint_backgrounds_bounded(
             sink,

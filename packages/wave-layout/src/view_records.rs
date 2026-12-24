@@ -10,6 +10,7 @@ use wave_text::fonts::FontRegistry;
 
 use crate::box_tree::PseudoSource;
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
+use crate::style_extract::BoxStyle;
 use crate::query::ScrollState;
 use crate::sweep::read::{NodeIndex, ReadStyles, RecordChildren, RecordPiece, RecordView};
 use crate::sweep::read_lines::LineCache;
@@ -130,6 +131,8 @@ impl<'a> RecordSource<'a> {
         visibility_hidden() -> Option<bool>;
         z_index() -> Option<i32>;
         pseudo_source() -> Option<PseudoSource>;
+        style_node() -> Option<NodeId>;
+        box_style() -> Option<&'a BoxStyle>;
         has_lines() -> Option<bool>;
     }
 
