@@ -14,8 +14,7 @@ use wave_text::TextContext;
 
 use super::dirty::{self, Marks};
 use super::island::{node_boxes, Islands, OldLayout};
-use super::probe::OldPage;
-use super::probe::SweepProbe;
+use super::probe::{node_map, SweepProbe};
 use super::record::{RECORD_DEAD, NO_RECORD};
 use super::styles::Styles;
 use super::update::{self, Outcome};
@@ -34,14 +33,6 @@ impl ReuseMarks {
     pub(super) fn marks(&self) -> &Marks {
         &self.marks
     }
-}
-
-fn node_map(records: &Records) -> FxHashMap<NodeId, u32> {
-    let mut map = FxHashMap::default();
-    for (index, block) in records.blocks.live() {
-        map.entry(block.node).or_insert(index);
-    }
-    map
 }
 
 /// Build the dirty marks of the change that `doc` holds, before the old engine clears its lists.
@@ -106,55 +97,6 @@ pub fn debug_update(
         Outcome::NotCovered(reason) => (false, reason),
     };
     format!("{{\"covered\":{covered},\"reason\":\"{reason}\"}}")
-}
-
-/// Update the records and compare them with a fresh sweep. On a miss the fresh sweep replaces
-/// them, as the caller does; on a wrong covered update the fresh records are kept for later edits.
-pub fn debug_update_check(
-    probe: &mut SweepProbe,
-    engine: &LayoutEngine,
-    doc: &Document,
-    text: &mut TextContext,
-    marks: &ReuseMarks,
-    _edit: &str,
-) -> String {
-    let before = probe.result();
-    let old = OldPage {
-        boxes: &engine.boxes,
-        fragments: &engine.fragments,
-        backup: &engine.round_backup,
-    };
-    let outcome = probe.apply_update(engine, doc, text, marks.marks(), Some(old));
-    let (covered, reason, wrong, differences, first) = match outcome {
-        Outcome::Covered => {
-            let fresh = sweep_records(engine, doc, text);
-            let diffs = verify::compare(probe.records(), &fresh);
-            let first = diffs.first().map_or_else(String::new, |diff| {
-                format!("{} {}", diff.node.raw(), diff.field)
-            });
-            let wrong = !diffs.is_empty();
-            if wrong {
-                *probe.records_mut() = fresh;
-            }
-            (true, "", wrong, diffs.len(), first)
-        }
-        Outcome::NotCovered(reason) => {
-            let wrong = probe.result() != before;
-            let fresh = sweep_records(engine, doc, text);
-            *probe.records_mut() = fresh;
-            (false, reason, wrong, 0, String::new())
-        }
-    };
-    let mut out = String::from("{");
-    let _ = write!(
-        out,
-        "\"covered\":{covered},\"reason\":\"{reason}\",\"wrong\":{wrong},\"differences\":{differences}"
-    );
-    if !first.is_empty() {
-        let _ = write!(out, ",\"first\":\"{first}\"");
-    }
-    out.push('}');
-    out
 }
 
 fn sweep_records(engine: &LayoutEngine, doc: &Document, text: &mut TextContext) -> Records {
@@ -236,10 +178,9 @@ fn escape(text: &str, out: &mut String) {
     out.push('"');
 }
 
-fn tag_of(doc: &Document, node: NodeId) -> String {
+fn tag_of(doc: &Document, node: NodeId) -> &str {
     doc.element(node)
-        .map(|element| element.local_name.to_string())
-        .unwrap_or_else(|| String::from("?"))
+        .map_or("?", |element| &*element.local_name)
 }
 
 fn check_records(

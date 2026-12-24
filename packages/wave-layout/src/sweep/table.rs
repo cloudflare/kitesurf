@@ -277,7 +277,7 @@ pub(super) fn layout(
     };
     let table_block = explicit_border_h.map(|height| (height - pb_block).max(0.0));
     let spacing = track_spacing(sx, input.cols);
-    let (min_b, max_b) = measure_columns(input, sizes, scratch, out);
+    let (min_b, max_b) = measure_columns(input, &mut *sizes, scratch, out);
     let avail = input.available.max(0.0);
     let absolute = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
     let is_float = matches!(style.float, FloatSide::Left | FloatSide::Right) && !absolute;
@@ -778,7 +778,7 @@ pub(super) fn layout(
 /// The columns of the table, and the smallest and largest border-box inline size it asks for.
 fn measure_columns(
     input: &TableInput<'_>,
-    sizes: &mut impl ItemSizes,
+    sizes: &mut dyn ItemSizes,
     scratch: &mut TableScratch,
     out: &mut TableOut,
 ) -> (f32, f32) {
@@ -940,23 +940,13 @@ fn measure_columns(
     (min_b, max_b)
 }
 
-/// The smallest and largest border-box inline size of the table, without laying it out.
-pub(super) fn intrinsic(
-    input: &TableInput<'_>,
-    sizes: &mut impl ItemSizes,
-    scratch: &mut TableScratch,
-) -> (f32, f32) {
-    let mut out = TableOut::default();
-    measure_columns(input, sizes, scratch, &mut out)
-}
-
 pub(super) fn intrinsic_with_columns(
     input: &TableInput<'_>,
-    sizes: &mut impl ItemSizes,
+    sizes: &mut dyn ItemSizes,
     scratch: &mut TableScratch,
 ) -> (f32, f32, Columns) {
     let mut out = TableOut::default();
-    let sizes = measure_columns(input, sizes, scratch, &mut out);
+    let sizes = measure_columns(input, &mut *sizes, scratch, &mut out);
     (sizes.0, sizes.1, scratch.columns.clone())
 }
 

@@ -692,24 +692,22 @@ impl Container<'_> {
             for i in line.start..line.end {
                 let item = &mut items[i];
                 let align = aligns[i];
-                if self.row() && stretches[i] {
-                    let keeps = measured[i].is_some_and(|m| {
-                        m.block == item.border_cross
-                            && m.block + margin_sum(item.cross_margin) == line.cross
-                    }) && !sizes.notices_height(i, true);
+                if stretches[i] {
+                    let row = self.row();
+                    let keeps =
+                        row && measured[i].is_some_and(|m| {
+                            m.block == item.border_cross
+                                && m.block + margin_sum(item.cross_margin) == line.cross
+                        }) && !sizes.notices_height(i, true);
                     if !keeps {
                         let content =
                             (line.cross - item.cross_pb - margin_sum(item.cross_margin)).max(0.0);
                         item.cross = clamp_size(content, item.min_cross, item.max_cross);
                         item.border_cross = item.cross + item.cross_pb;
-                        measured[i] = None;
+                        if row {
+                            measured[i] = None;
+                        }
                     }
-                }
-                if !self.row() && stretches[i] {
-                    let content =
-                        (line.cross - item.cross_pb - margin_sum(item.cross_margin)).max(0.0);
-                    item.cross = clamp_size(content, item.min_cross, item.max_cross);
-                    item.border_cross = item.cross + item.cross_pb;
                 }
                 let free_cross = line.cross - (item.border_cross + margin_sum(item.cross_margin));
                 let auto_cross = item.cross_margin.iter().filter(|m| m.is_none()).count();

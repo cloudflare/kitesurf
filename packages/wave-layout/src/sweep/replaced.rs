@@ -5,7 +5,7 @@
 //! Size, intrinsic widths and baselines of replaced boxes and form controls, from the DOM and
 //! their style, without a box tree. The old engine stays the reference.
 
-use wave_dom::{Document, NaturalSize, NodeId};
+use wave_dom::{Document, NodeId};
 use wave_text::TextContext;
 
 use crate::box_tree::BoxMetadata;
@@ -65,29 +65,6 @@ pub(super) fn meta(
         false,
         text,
     ))
-}
-
-/// Natural size of the image that replaces the marker of the list item `item`.
-pub(super) fn marker_natural(doc: &Document, item: NodeId) -> Option<NaturalSize> {
-    doc.with_computed_style(item, |cv| crate::box_builder::marker_image_size(doc, cv))
-        .flatten()
-}
-
-/// Metadata of a `list-style-image` marker box, which has no element of its own.
-pub(super) fn marker_meta(
-    style: &BoxStyle,
-    natural: NaturalSize,
-    text: &mut TextContext,
-) -> BoxMetadata {
-    let meta = BoxMetadata {
-        natural_width: natural.width,
-        natural_height: natural.height,
-        aspect_ratio: natural.aspect_ratio,
-        col_span: 1,
-        row_span: 1,
-        ..BoxMetadata::default()
-    };
-    replaced_oof::control_metadata_of(None, None, style, meta, true, text)
 }
 
 /// The border box size of a replaced box at `space`, as `layout_replaced` works it out: the used

@@ -14,7 +14,7 @@ use wave_text::TextContext;
 
 use super::dirty::Marks;
 use super::flow::Frame;
-use super::island::{node_boxes, Island, Islands, NodeBoxes, OldLayout};
+use super::island::{node_boxes, Islands, NodeBoxes, OldLayout};
 use super::kept::Kept;
 use super::record::{
     BlockRecord, Origin, ParagraphRecord, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_ISLAND,
@@ -72,16 +72,6 @@ impl OldPage<'_> {
         }
         Some(offset)
     }
-
-    pub(super) fn box_id(&self, node: NodeId) -> Option<BoxId> {
-        Some(self.fragments.get(self.fragment_of(node)?)?.box_id)
-    }
-
-    fn island(&self, id: FragmentId) -> Option<Island> {
-        let mut island = Island::from_fragment(self.fragments, id)?;
-        island.rect = self.exact_rect(id)?;
-        Some(island)
-    }
 }
 
 /// What the sweep needs from the old layout of one page, and what it found on the last run.
@@ -110,6 +100,15 @@ fn bits(rect: PhysicalRect) -> [u32; 4] {
     [rect.x, rect.y, rect.width, rect.height].map(|value| (value + 0.0).to_bits())
 }
 
+/// Node to record index of the live blocks, for marks and width-store pruning.
+pub(super) fn node_map(records: &Records) -> rustc_hash::FxHashMap<NodeId, u32> {
+    let mut map = rustc_hash::FxHashMap::default();
+    for (index, block) in records.blocks.live() {
+        map.entry(block.node).or_insert(index);
+    }
+    map
+}
+
 impl SweepProbe {
     /// Sweep over a page that `engine` has laid out, and compare every block.
     pub fn new(engine: &LayoutEngine, doc: &Document, text: &mut TextContext) -> Self {
@@ -134,7 +133,8 @@ impl SweepProbe {
             &mut width_store,
         )
         .run(f32::INFINITY);
-        let mut report = String::from("{");
+        let mut report = String::with_capacity(4096);
+        report.push('{');
         let _ = write!(report, "\"quirks\":{}", doc.is_quirks_mode());
         let page = OldPage {
             boxes: &engine.boxes,
@@ -255,10 +255,7 @@ impl SweepProbe {
         if !can_keep && !width_keep {
             width_store.clear();
         } else if let Since::Marked(marks) = since {
-            let mut node_index = rustc_hash::FxHashMap::default();
-            for (index, block) in last.blocks.live() {
-                node_index.entry(block.node).or_insert(index);
-            }
+            let node_index = node_map(&last);
             width_store.retain(|node| !marked_below(doc, node, marks, &node_index));
         }
         width_store.counted = counted;
@@ -475,10 +472,11 @@ struct Raw {
 }
 
 fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut String) {
-    let mut origins: Vec<Origin> = Vec::new();
+    let count = records.blocks.len() as usize;
+    let mut origins: Vec<Origin> = Vec::with_capacity(count);
     let mut hidden = Vec::new();
-    let mut raws: Vec<Raw> = Vec::new();
-    let mut pos = vec![usize::MAX; records.blocks.len() as usize];
+    let mut raws: Vec<Raw> = Vec::with_capacity(count);
+    let mut pos = vec![usize::MAX; count];
     for (index, block) in records.blocks.live() {
         origins.resize(index as usize, Origin::default());
         let parent = origins.get(block.parent as usize).copied();
@@ -591,7 +589,6 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
         }
     }
     let mut wrong_below = vec![false; raws.len()];
-    let mut roots = Vec::new();
     for i in (0..raws.len()).rev() {
         let raw = &raws[i];
         if raw.id.is_none() || raw.rect_exact || tiny[i] {
@@ -600,19 +597,24 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
         if let Some(p) = parent_pos(raw) {
             wrong_below[p] = true;
         }
-        if !wrong_below[i] {
-            roots.push(format!(
-                "{} parent {:?} own {}: {} instead of {}",
-                raw.block.node.raw(),
-                parent_pos(raw).map(|p| raws[p].block.node.raw()),
-                raw.own,
-                show(raw.block.rect()),
-                show(raw.exact),
-            ));
-        }
     }
-    roots.reverse();
-    roots.truncate(MAX_LISTED);
+    let mut roots = Vec::with_capacity(MAX_LISTED);
+    for (i, raw) in raws.iter().enumerate() {
+        if raw.id.is_none() || raw.rect_exact || tiny[i] || wrong_below[i] {
+            continue;
+        }
+        if roots.len() >= MAX_LISTED {
+            break;
+        }
+        roots.push(format!(
+            "{} parent {:?} own {}: {} instead of {}",
+            raw.block.node.raw(),
+            parent_pos(raw).map(|p| raws[p].block.node.raw()),
+            raw.own,
+            show(raw.block.rect()),
+            show(raw.exact),
+        ));
+    }
     let _ = write!(report, ",\"roots\":{roots:?}");
     let (mut own, mut own_exact, mut own_rounded) = (0, 0, 0);
     let (mut others, mut others_rounded, mut baselines) = (0, 0, 0);
@@ -625,8 +627,8 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
         pos_placed += 1;
         pos_equal += u32::from(raw.rect_exact && raw.base_exact);
     }
-    let mut tiny_listed = Vec::new();
-    let mut listed = Vec::new();
+    let mut tiny_listed = Vec::with_capacity(5);
+    let mut listed = Vec::with_capacity(MAX_LISTED);
     for (i, raw) in raws.iter().enumerate() {
         if !raw.own {
             others += 1;
@@ -635,7 +637,7 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
         }
         own += 1;
         let block = &raw.block;
-        let name = doc.element(block.node).map(|el| el.local_name.to_string());
+        let name = doc.element(block.node).map_or("", |el| &*el.local_name);
         if raw.id.is_none() {
             listed.push(format!("{:?} has no old fragment", block.node));
             continue;
@@ -646,7 +648,7 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
             if tiny_listed.len() < 5 {
                 tiny_listed.push(format!(
                     "{} {} page {} rect {} instead of {} baselines {} {} expected {:?} {:?}",
-                    name.unwrap_or_default(),
+                    name,
                     block.node.raw(),
                     raw.page_y,
                     show(block.rect()),
@@ -675,7 +677,7 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
         if !(raw.rounded_same && raw.rect_exact && raw.base_exact) && listed.len() < MAX_LISTED {
             listed.push(format!(
                 "{} {} flags {} margins {} {}: {} instead of {}",
-                name.unwrap_or_default(),
+                name,
                 block.node.raw(),
                 block.flags,
                 block.margin_top,
@@ -720,11 +722,10 @@ fn hidden_below(doc: &Document, old: OldPage<'_>, id: FragmentId, node: NodeId) 
         blocks += usize::from(old.boxes.get(id).is_some_and(|b| b.kind == BoxKind::Block));
         stack.extend(old.boxes.children(id));
     }
-    let name = doc.element(node).map(|el| el.local_name.to_string());
+    let name = doc.element(node).map_or("", |el| &*el.local_name);
     let style = old.boxes.style(root);
     let style = style.map(|s| (s.display, s.position, s.float, s.direction));
     let kind = old.boxes.get(root).map(|b| b.kind);
-    let name = name.unwrap_or_default();
     (blocks, format!("{name} {} {kind:?} {style:?}", node.raw()))
 }
 

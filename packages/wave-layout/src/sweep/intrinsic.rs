@@ -162,17 +162,6 @@ struct FlexItems<'w, 'a, 's, 'f, 'c, 'd> {
 }
 
 /// Content-box min-content and max-content inline widths of the block `node`.
-pub(super) fn widths<'a>(
-    doc: &'a Document,
-    styles: &mut Styles<'a>,
-    finder: &mut LineFinder<'_>,
-    cache: &mut Cache,
-    node: NodeId,
-    space: &ConstraintSpace,
-) -> Result<IntrinsicSizes, Reason> {
-    widths_with(doc, styles, finder, cache, None, node, space)
-}
-
 pub(super) fn widths_with<'a>(
     doc: &'a Document,
     styles: &mut Styles<'a>,
