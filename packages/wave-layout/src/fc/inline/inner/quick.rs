@@ -24,8 +24,8 @@ mod quick_rtl;
 
 const SLOT_BYTES: usize = 16;
 const INITIAL_SLOTS: usize = 4096;
-/// 65,536 slots of 16 bytes is 1 MB, the most that the table may take.
-const MAX_SLOTS: usize = 1 << 16;
+/// 32,768 slots of 16 bytes is 512 KB, the most that the table may take.
+const MAX_SLOTS: usize = 1 << 15;
 const LOAD_NUM: usize = 3;
 const LOAD_DEN: usize = 4;
 
@@ -193,7 +193,7 @@ impl RareWidths {
 }
 
 /// Open-addressed table of segment widths. The first word takes 4,096 slots, and it doubles up to
-/// 1 MB. A key holds the font generation, so the table stays valid from one layout to the next.
+/// 512 KB. A key holds the font generation, so the table stays valid from one layout to the next.
 /// When it is at its largest and three quarters full it keeps what it holds and new words
 /// are shaped without being stored, so a page with many distinct words stays correct.
 #[derive(Debug, Default)]
@@ -214,6 +214,12 @@ pub(crate) struct WordWidths {
     /// Paragraph items by the identity of inputs that do not depend on the width.
     para_id: FxHashMap<u64, ParaEntry>,
     pub(super) evicted: u32,
+}
+
+/// Approximate bytes of a map, with its buckets and control bytes.
+fn hash_bytes<K, V>(map: &FxHashMap<K, V>) -> usize {
+    let cap = map.capacity();
+    (cap + cap / 8 + 1) * (std::mem::size_of::<(K, V)>() + 1)
 }
 
 /// The index of a paragraph variant, adding it when it is new.
@@ -349,8 +355,8 @@ impl WordWidths {
             + self.para_align.len() * std::mem::size_of::<AlignGroup>()
             + self.para_rare.len() * std::mem::size_of::<RareItem>()
             + self.para_atomics.len() * std::mem::size_of::<AtomicItem>()
-            + self.para_map.len() * 32
-            + self.para_id.len() * 128
+            + hash_bytes(&self.para_map)
+            + hash_bytes(&self.para_id)
     }
 
     /// The segmented items of the paragraph with this key, when they were kept.
@@ -365,6 +371,9 @@ impl WordWidths {
                 self.para_variant_map.remove(&variant);
             }
         }
+        self.para_align.shrink_to_fit();
+        self.para_rare.shrink_to_fit();
+        self.para_atomics.shrink_to_fit();
     }
 
     /// Keep the segmented items of a paragraph while the budget holds.
@@ -380,6 +389,10 @@ impl WordWidths {
             if let Some(range) = self.para_map.get(&key) {
                 return Some(*range);
             }
+        }
+        let empty = items.is_empty() && groups.is_empty() && rare.is_empty() && atomics.is_empty();
+        if !empty && self.para_bytes() >= MAX_PARA_BYTES {
+            return None;
         }
         let mark = (
             self.para_items.len(),
@@ -458,11 +471,9 @@ impl WordWidths {
             self.para_cut(mark.0, mark.1);
             return None;
         };
-        let range = ParaRange {
-            items: items_span,
-            align,
-            rare: rare_span,
-            atomics: atomics_span,
+        let Some(range) = ParaRange::pack(items_span, align, rare_span, atomics_span) else {
+            self.para_cut(mark.0, mark.1);
+            return None;
         };
         self.para_align.extend_from_slice(groups);
         self.para_rare.extend_from_slice(rare);
@@ -511,8 +522,10 @@ pub(super) struct QuickStyle {
     anywhere: bool,
     spacing_trim: bool,
     features: ShapeFeatures,
-    /// Font choices by the first byte of a piece.
-    picks: [FontPick; 128],
+    /// Index into `picks` for each ASCII first byte, or `u8::MAX` when it was not resolved.
+    pick_index: [u8; 128],
+    /// Font choices by the first byte of a piece, added as they are resolved.
+    picks: Vec<FontPick>,
     /// Font choices by the first character of a piece that is not ASCII.
     wide_picks: Vec<(u32, FontPick)>,
     /// Part metrics by font key (0 for none, index + 1 otherwise).
@@ -524,6 +537,79 @@ pub(super) struct QuickStyle {
     key_font: u32,
     key_weight: u32,
     key_prefix: u64,
+}
+
+impl QuickStyle {
+    /// The cached font choice for an ASCII first byte, when it was resolved.
+    #[inline]
+    fn pick(&self, code: usize) -> Option<FontPick> {
+        let at = self.pick_index[code];
+        if at == u8::MAX {
+            return None;
+        }
+        self.picks.get(at as usize).copied()
+    }
+
+    #[inline]
+    fn set_pick(&mut self, code: usize, pick: FontPick) {
+        let at = self.pick_index[code];
+        if at == u8::MAX {
+            let next = self.picks.len();
+            if next < 128 {
+                self.pick_index[code] = next as u8;
+                self.picks.push(pick);
+            }
+            return;
+        }
+        if let Some(slot) = self.picks.get_mut(at as usize) {
+            *slot = pick;
+        }
+    }
+}
+
+/// Styles in fixed chunks, so adding one never moves or copies the others.
+const STYLE_CHUNK: usize = 16;
+
+#[derive(Default)]
+pub(super) struct StyleList {
+    chunks: Vec<Vec<QuickStyle>>,
+    len: usize,
+}
+
+impl StyleList {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, style: QuickStyle) {
+        if self.len % STYLE_CHUNK == 0 {
+            self.chunks.push(Vec::with_capacity(STYLE_CHUNK));
+        }
+        if let Some(chunk) = self.chunks.last_mut() {
+            chunk.push(style);
+            self.len += 1;
+        }
+    }
+
+    fn get_mut(&mut self, index: usize) -> Option<&mut QuickStyle> {
+        self.chunks
+            .get_mut(index / STYLE_CHUNK)?
+            .get_mut(index % STYLE_CHUNK)
+    }
+}
+
+impl std::ops::Index<usize> for StyleList {
+    type Output = QuickStyle;
+
+    fn index(&self, index: usize) -> &QuickStyle {
+        &self.chunks[index / STYLE_CHUNK][index % STYLE_CHUNK]
+    }
+}
+
+impl std::ops::IndexMut<usize> for StyleList {
+    fn index_mut(&mut self, index: usize) -> &mut QuickStyle {
+        &mut self.chunks[index / STYLE_CHUNK][index % STYLE_CHUNK]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -659,8 +745,10 @@ pub(super) enum Event {
     Atomic(u32),
 }
 
-/// Bytes of segmented items that a width change keeps for reuse.
-const MAX_PARA_BYTES: usize = 6 << 20;
+/// Bytes of cached paragraph tables that a width change keeps for reuse.
+const MAX_PARA_BYTES: usize = 2 << 20;
+/// Paragraphs whose broken lines stay cached.
+const MAX_LINE_ENTRIES: usize = 8192;
 
 /// Items of one paragraph in a fixed chunk, so the store never doubles and copies nothing.
 const PARA_CHUNK: usize = 1024;
@@ -698,6 +786,9 @@ impl ParaItems {
             if tail != 0 {
                 if let Some(chunk) = self.chunks.last_mut() {
                     chunk.truncate(tail);
+                    if chunk.capacity() > tail * 2 {
+                        chunk.shrink_to_fit();
+                    }
                 }
             }
             self.len = len;
@@ -736,11 +827,13 @@ struct ParaSpan {
 }
 
 impl ParaSpan {
+    const BITS: u32 = 19;
+    const MASK: u32 = (1 << Self::BITS) - 1;
+
     fn new(start: usize, len: usize) -> Option<Self> {
-        Some(Self {
-            start: u32::try_from(start).ok()?,
-            len: u32::try_from(len).ok()?,
-        })
+        let start = u32::try_from(start).ok()?;
+        let len = u32::try_from(len).ok()?;
+        (start <= Self::MASK && len <= Self::MASK).then_some(Self { start, len })
     }
 
     fn start(self) -> usize {
@@ -753,12 +846,90 @@ impl ParaSpan {
 }
 
 /// Where the segmented output of one paragraph sits in the word table's item buffers.
+/// The eight span bounds take 19 bits each, and the paragraph flags take the last byte.
 #[derive(Clone, Copy, Debug)]
 struct ParaRange {
-    items: ParaSpan,
-    align: ParaSpan,
-    rare: ParaSpan,
-    atomics: ParaSpan,
+    bits: [u32; 5],
+}
+
+impl ParaRange {
+    const FLAGS_WORD: usize = 4;
+    const FLAGS_SHIFT: u32 = 24;
+    const FLAGS_MASK: u32 = 0xFF << Self::FLAGS_SHIFT;
+
+    fn pack(items: ParaSpan, align: ParaSpan, rare: ParaSpan, atomics: ParaSpan) -> Option<Self> {
+        let values = [
+            items.start,
+            items.len,
+            align.start,
+            align.len,
+            rare.start,
+            rare.len,
+            atomics.start,
+            atomics.len,
+        ];
+        let mut bits = [0u32; 5];
+        for (index, value) in values.into_iter().enumerate() {
+            if value > ParaSpan::MASK {
+                return None;
+            }
+            let at = index as u32 * ParaSpan::BITS;
+            let word = (at / 32) as usize;
+            let shift = at % 32;
+            bits[word] |= value << shift;
+            if shift + ParaSpan::BITS > 32 {
+                bits[word + 1] |= value >> (32 - shift);
+            }
+        }
+        Some(Self { bits })
+    }
+
+    #[inline]
+    fn value(self, index: u32) -> u32 {
+        let at = index * ParaSpan::BITS;
+        let word = (at / 32) as usize;
+        let shift = at % 32;
+        let mut value = self.bits[word] >> shift;
+        if shift + ParaSpan::BITS > 32 {
+            value |= self.bits[word + 1] << (32 - shift);
+        }
+        value & ParaSpan::MASK
+    }
+
+    #[inline]
+    fn span(self, index: u32) -> ParaSpan {
+        ParaSpan {
+            start: self.value(index * 2),
+            len: self.value(index * 2 + 1),
+        }
+    }
+
+    fn items(self) -> ParaSpan {
+        self.span(0)
+    }
+
+    fn align(self) -> ParaSpan {
+        self.span(1)
+    }
+
+    fn rare(self) -> ParaSpan {
+        self.span(2)
+    }
+
+    fn atomics(self) -> ParaSpan {
+        self.span(3)
+    }
+
+    fn flags(self) -> u8 {
+        (self.bits[Self::FLAGS_WORD] >> Self::FLAGS_SHIFT) as u8
+    }
+
+    fn with_flags(self, flags: u8) -> Self {
+        let mut out = self;
+        let masked = out.bits[Self::FLAGS_WORD] & !Self::FLAGS_MASK;
+        out.bits[Self::FLAGS_WORD] = masked | (u32::from(flags) << Self::FLAGS_SHIFT);
+        out
+    }
 }
 
 /// Bits of the paragraph flags kept beside the items of a cached paragraph.
@@ -769,17 +940,16 @@ const PARA_RTL: u8 = 8;
 /// Plain paragraph: no break or atomic item and no item grows the line extents.
 const PARA_PLAIN: u8 = 16;
 
-/// Where a paragraph's cached items sit, with the quick flags of its events.
+/// Where a paragraph's cached items sit, with the quick flags of its events in the range.
 #[derive(Debug)]
 struct ParaEntry {
     range: ParaRange,
-    flags: u8,
     /// The lines of the last width they were broken at, with that width's bits.
     lines: Option<Box<(u32, Lines)>>,
 }
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(std::mem::size_of::<(u64, ParaEntry)>() == 48);
+const _: () = assert!(std::mem::size_of::<(u64, ParaEntry)>() == 32);
 
 fn kind_code(kind: Kind) -> u8 {
     match kind {
@@ -977,7 +1147,8 @@ impl ParaView<'_> {
         variants: &'a [ParaVariant],
         range: ParaRange,
     ) -> Option<ParaView<'a>> {
-        let (start, len) = (range.items.start(), range.items.len());
+        let span = range.items();
+        let (start, len) = (span.start(), span.len());
         if !items.fits(start, len) || variants.is_empty() {
             return None;
         }
@@ -1071,7 +1242,7 @@ pub(super) struct Quick {
     pub(super) table: WordWidths,
     /// Computed style address to index in `style_list`.
     styles: FxHashMap<usize, u32>,
-    pub(super) style_list: Vec<QuickStyle>,
+    pub(super) style_list: StyleList,
     pub(super) cjk: quick_cjk::CjkCache,
     pub(super) lang: Option<&'static str>,
     pub(super) cjk_para: bool,
@@ -1125,7 +1296,7 @@ impl Quick {
         Self {
             table,
             styles: FxHashMap::default(),
-            style_list: Vec::new(),
+            style_list: StyleList::default(),
             cjk: quick_cjk::CjkCache::default(),
             lang: None,
             cjk_para: false,
@@ -1300,7 +1471,8 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
                 extra_features: Box::new([]),
                 language: None,
             },
-            picks: [UNRESOLVED; 128],
+            pick_index: [u8::MAX; 128],
+            picks: Vec::new(),
             wide_picks: Vec::new(),
             metrics: Vec::new(),
             key_cached: false,
@@ -1375,7 +1547,8 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
         anywhere: style.overflow_wrap == OverflowWrap::Anywhere && style.white_space.allows_wrap(),
         spacing_trim: style.text_spacing_trim(),
         features: shape_features_for(style),
-        picks: [UNRESOLVED; 128],
+        pick_index: [u8::MAX; 128],
+        picks: Vec::new(),
         wide_picks: Vec::new(),
         metrics: vec![(
             primary_key,
@@ -1474,14 +1647,17 @@ fn resolve_pick_qs(
     ch: char,
 ) -> (i32, f32) {
     let code = ch as u32;
-    let index = code as usize;
-    let pick = if code < 128 {
-        qs.picks[index]
+    let cached = if code < 128 {
+        qs.pick(code as usize)
     } else {
         qs.wide_picks
             .iter()
             .find(|entry| entry.0 == code)
-            .map_or(UNRESOLVED, |entry| entry.1)
+            .map(|entry| entry.1)
+    };
+    let pick = match cached {
+        Some(pick) => pick,
+        None => UNRESOLVED,
     };
     if pick.font != -2 {
         return (pick.font, pick.weight);
@@ -1503,7 +1679,7 @@ fn resolve_pick_qs(
     };
     let pick = FontPick { font, weight };
     if code < 128 {
-        qs.picks[index] = pick;
+        qs.set_pick(code as usize, pick);
     } else {
         qs.wide_picks.push((code, pick));
     }
@@ -1920,11 +2096,7 @@ fn measure_segment<const RARE: bool>(
         None => {
             let first_char = segment.chars().next().unwrap_or(' ');
             let code = first_char as usize;
-            let picked = if code < 128 {
-                Some(qs.picks[code])
-            } else {
-                None
-            };
+            let picked = if code < 128 { qs.pick(code) } else { None };
             let (font, weight) = match picked {
                 Some(pick) if pick.font != -2 => (pick.font, pick.weight),
                 _ => resolve_pick_qs(qs, text, boxes, style_id, first_char),
@@ -3262,9 +3434,10 @@ pub(super) fn transform_segment<'a>(
 
 /// Copy the items of a cached paragraph range into the working buffers.
 fn load_para_items(quick: &mut Quick, range: ParaRange) -> bool {
-    let (items_start, items_len) = (range.items.start(), range.items.len());
-    let (rare_start, rare_len) = (range.rare.start(), range.rare.len());
-    let (atomics_start, atomics_len) = (range.atomics.start(), range.atomics.len());
+    let (items_span, rare_span, atomics_span) = (range.items(), range.rare(), range.atomics());
+    let (items_start, items_len) = (items_span.start(), items_span.len());
+    let (rare_start, rare_len) = (rare_span.start(), rare_span.len());
+    let (atomics_start, atomics_len) = (atomics_span.start(), atomics_span.len());
     let kinds = &quick.table.para_variants;
     let rare = quick.table.para_rare.get(rare_start..rare_start + rare_len);
     let atomics = quick
@@ -3329,7 +3502,8 @@ fn set_para_flags(quick: &mut Quick, flags: u8) {
 /// Load a cached paragraph by identity: its items, alignment groups and event flags.
 #[inline(never)]
 fn load_para_entry(quick: &mut Quick, range: ParaRange, flags: u8) -> bool {
-    let (start, len) = (range.align.start(), range.align.len());
+    let align = range.align();
+    let (start, len) = (align.start(), align.len());
     let end = match start.checked_add(len) {
         Some(end) if end <= quick.table.para_align.len() => end,
         _ => return false,
@@ -3357,7 +3531,8 @@ fn cached_lines(
     inline: f32,
     floats: &mut Option<FloatBand<'_>>,
 ) -> Option<Lines> {
-    let (start, len) = (range.align.start(), range.align.len());
+    let align = range.align();
+    let (start, len) = (align.start(), align.len());
     let end = start.checked_add(len)?;
     let no_floats = floats.is_none();
     let bits = inline.to_bits();
@@ -3379,7 +3554,7 @@ fn cached_lines(
             let view = ParaView::new(&table.para_items, &table.para_variants, range)?;
             let cfg = line_cfg(style, &style_list[block_qs as usize], inline);
             let plain = no_floats
-                && range.atomics.len() == 0
+                && range.atomics().len() == 0
                 && groups.is_empty()
                 && cfg.wrap
                 && !cfg.break_word
@@ -3392,8 +3567,11 @@ fn cached_lines(
         }
     };
     if no_floats {
+        let keep = quick.table.para_id.len() <= MAX_LINE_ENTRIES;
         if let Some(entry) = quick.table.para_id.get_mut(&ident) {
-            entry.lines = Some(Box::new((bits, lines)));
+            if keep || entry.lines.is_some() {
+                entry.lines = Some(Box::new((bits, lines)));
+            }
         }
     }
     Some(lines)
@@ -3471,9 +3649,12 @@ fn segment_events_keyed(
 #[inline(never)]
 fn store_para_items(quick: &mut Quick, key: Option<u64>) -> Option<ParaRange> {
     let groups = quick.alignment.groups();
-    quick
+    let range = quick
         .table
-        .para_put(key, &quick.items, &quick.rare, &quick.atomics, groups)
+        .para_put(key, &quick.items, &quick.rare, &quick.atomics, groups);
+    crate::fc::measure_cache::shrink_map(&mut quick.table.para_map);
+    crate::fc::measure_cache::shrink_map(&mut quick.table.para_id);
+    range
 }
 
 fn trim_segment(segment: &str, keep: bool, wrap: bool, break_spaces: bool) -> usize {
@@ -5313,7 +5494,8 @@ pub(super) fn find(
     if !cacheable || dirty {
         quick.table.para_id.remove(&ident);
     } else if let Some(entry) = quick.table.para_id.get(&ident) {
-        let (range, flags) = (entry.range, entry.flags);
+        let range = entry.range;
+        let flags = range.flags();
         let cached = entry.lines.as_deref().copied();
         if matches!(style.overflow_wrap, OverflowWrap::Normal) {
             if let Some(lines) = cached_lines(
@@ -5428,8 +5610,7 @@ pub(super) fn find(
                 quick.table.para_id.insert(
                     ident,
                     ParaEntry {
-                        range,
-                        flags,
+                        range: range.with_flags(flags),
                         lines: None,
                     },
                 );
