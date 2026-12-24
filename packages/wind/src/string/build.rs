@@ -423,6 +423,7 @@ impl TextBuilder {
     }
 }
 
+pub(crate) use chunks::{copy_slice_no_bulk, copy_up_to_8};
 pub(super) use chunks::latin1_kind;
 
 fn push_tiny_join_part(
@@ -566,7 +567,7 @@ impl StringArena {
 
     /// Stores a chunked rope leaf as `Latin1` with known ASCII traits, avoiding `from_utf8`.
     /// Short chunks still intern inline so tiny tails keep the canonical representation.
-    pub(super) fn adopt_latin1_chunk(&mut self, bytes: Vec<u8>, ascii: bool) -> StringId {
+    pub(crate) fn adopt_latin1_chunk(&mut self, bytes: Vec<u8>, ascii: bool) -> StringId {
         debug_assert_eq!(bytes.is_ascii(), ascii);
         if bytes.len() <= SHORT {
             return if ascii {

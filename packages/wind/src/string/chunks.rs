@@ -68,7 +68,7 @@ pub(super) fn join_add_slow(arena: &mut StringArena, parts: &[Value]) -> Option<
 
 /// Copies `src` into `dst` (same length, `<= 256` B) without Wasm `memory.copy` or panics.
 /// Returns `true` when every copied byte is ASCII so callers can skip a second scan.
-pub(super) fn copy_slice_no_bulk(mut dst: &mut [u8], mut src: &[u8]) -> bool {
+pub(crate) fn copy_slice_no_bulk(mut dst: &mut [u8], mut src: &[u8]) -> bool {
     let mut acc = 0u64;
     while let Some((s, st)) = src.split_first_chunk::<8>() {
         let Some((d, dt)) = core::mem::take(&mut dst).split_first_chunk_mut::<8>() else {
@@ -105,7 +105,7 @@ pub(super) fn copy_slice_no_bulk(mut dst: &mut [u8], mut src: &[u8]) -> bool {
 /// Copies up to 8 bytes with fixed-width operations so LLVM never emits `memory.copy`.
 /// Returns `true` when every copied byte is ASCII.
 #[inline(always)]
-pub(super) fn copy_up_to_8(mut dst: &mut [u8], mut src: &[u8]) -> bool {
+pub(crate) fn copy_up_to_8(mut dst: &mut [u8], mut src: &[u8]) -> bool {
     if let Some((s, _)) = src.split_first_chunk::<8>() {
         if let Some((d, _)) = dst.split_first_chunk_mut::<8>() {
             *d = *s;
