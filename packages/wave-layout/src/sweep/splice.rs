@@ -16,6 +16,9 @@ use super::record::{
 use super::walk::Records;
 use crate::sweep::lines::{AtomicRange, ExclusionRange, ParagraphRange};
 
+/// Marks a positioned record's containing block that lies outside the spliced range.
+pub(super) const OUTSIDE: u32 = 1 << 31;
+
 #[derive(Clone, Copy)]
 struct Span {
     start: u32,
@@ -265,7 +268,11 @@ fn fix_positioned(
     spans: Spans,
     rebase: bool,
 ) -> Result<(), &'static str> {
-    position.block = map_opt(position.block, spans.block, rebase)?;
+    position.block = if rebase && position.block != NO_RECORD && position.block & OUTSIDE != 0 {
+        position.block & !OUTSIDE
+    } else {
+        map_opt(position.block, spans.block, rebase)?
+    };
     position.origin = map_opt(position.origin, spans.block, rebase)?;
     position.paragraph = map_opt(position.paragraph, spans.paragraph, rebase)?;
     Ok(())
@@ -391,8 +398,15 @@ impl Records {
                     Err("positioned")
                 }
             };
+            let block = if position.block == NO_RECORD {
+                NO_RECORD
+            } else if position.block < s {
+                0
+            } else {
+                inside(position.block, s, e)?
+            };
             local.positioned.push(PositionedRecord {
-                block: inside(position.block, s, e)?,
+                block,
                 origin: inside(position.origin, s, e)?,
                 paragraph: inside(position.paragraph, p_s, p_e)?,
                 ..position

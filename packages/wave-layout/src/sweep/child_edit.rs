@@ -5,17 +5,21 @@
 //! Relayout of a block whose child list or style changed, then one splice into the records.
 
 use wave_dom::child_changes::ChildPlace;
-use wave_dom::Document;
+use wave_dom::flat_tree::flat_parent;
+use wave_dom::{Document, NodeId};
 
 use super::dirty::{Marks, BELOW, CHILDREN, DIRTY, TEXT};
 use super::flat;
 use super::flow::{resolve_in, Used};
 use super::island::{Islands, OldLayout};
 use super::kept::Kept;
-use super::record::{BlockRecord, NO_RECORD, RECORD_FLOATED, RECORD_FLOATS_IN, RECORD_POSITIONED};
+use super::record::{
+    BlockRecord, PositionedRecord, NO_RECORD, RECORD_FLOATED, RECORD_FLOATS_IN, RECORD_POSITIONED,
+};
 use super::shift;
 use super::styles::{Role, Styles, STYLE_BFC, STYLE_SCROLLS};
 use super::update::{self, Outcome};
+use super::walk::nested::Mark;
 use super::walk::{Records, State, Sweep};
 use super::width_store::WidthStore;
 use crate::fc::inline::LineFinder;
@@ -258,6 +262,17 @@ fn attempt<'a>(
     if failed {
         return Err("subtree");
     }
+    let outside = outside_positioned(
+        records,
+        doc,
+        styles,
+        root,
+        &kept.records.positioned,
+        &mut scratch,
+    )?;
+    if !outside.is_empty() {
+        strip_outside_positioned(&mut scratch, &outside)?;
+    }
     let mut new_root = *scratch.blocks.get(0).ok_or("subtree")?;
     if new_root.end != scratch.blocks.len() {
         return Err("subtree");
@@ -299,6 +314,140 @@ fn attempt<'a>(
     }
     records.splice(root..old_end, scratch)?;
     Ok(Attempt::Done)
+}
+
+/// Keep positioned records whose containing block is above the spliced range on the page root.
+/// Any other outside containing block would be placed at the wrong rect, so refuse it.
+fn outside_positioned(
+    records: &Records,
+    doc: &Document,
+    styles: &mut Styles<'_>,
+    root: u32,
+    old: &[PositionedRecord],
+    local: &mut Records,
+) -> Result<Vec<NodeId>, &'static str> {
+    let root_node = records.blocks.get(root).ok_or("records")?.node;
+    let mut outside = Vec::new();
+    for position in &mut local.positioned {
+        if position.block != 0 {
+            continue;
+        }
+        let el = doc.element(position.node).ok_or("positioned")?;
+        let style_id = styles.of(el).ok_or("style")?;
+        let fixed = styles.get(style_id).style.position == PositionKind::Fixed;
+        let mut ancestor = flat_parent(doc, position.node);
+        let mut passed_root = false;
+        let initial = loop {
+            let Some(id) = ancestor else {
+                break true;
+            };
+            if let Some(el) = doc.element(id) {
+                let establishes = styles.of(el).is_some_and(|style_id| {
+                    let entry = styles.get(style_id);
+                    !matches!(
+                        entry.style.display,
+                        DisplayMode::None | DisplayMode::Contents
+                    ) && if fixed {
+                        entry.style.is_fixed_cb()
+                    } else {
+                        entry.style.is_abs_cb()
+                    }
+                });
+                if establishes {
+                    if passed_root {
+                        return Err("positioned");
+                    }
+                    break false;
+                }
+            }
+            if id == root_node {
+                passed_root = true;
+            }
+            ancestor = flat_parent(doc, id);
+        };
+        if !initial {
+            continue;
+        }
+        let kept = old
+            .iter()
+            .find(|record| record.node == position.node)
+            .ok_or("positioned")?;
+        if kept.position != position.position {
+            return Err("positioned");
+        }
+        position.block = super::splice::OUTSIDE | position.block;
+        position.done = true;
+        outside.push(position.node);
+    }
+    Ok(outside)
+}
+
+/// Drop the placed records of outside positioned boxes; the old tail records stay in place.
+fn strip_outside_positioned(local: &mut Records, outside: &[NodeId]) -> Result<(), &'static str> {
+    let mut tail = None;
+    for index in 0..local.blocks.len() {
+        let block = local.blocks.get(index).ok_or("block")?;
+        if block.flags & RECORD_POSITIONED != 0 && outside.contains(&block.node) {
+            tail = Some(tail.map_or(index, |first: u32| first.min(index)));
+        }
+    }
+    let Some(tail) = tail else {
+        return Ok(());
+    };
+    let len = local.blocks.len();
+    for index in tail..len {
+        let block = local.blocks.get(index).ok_or("block")?;
+        let inside = block.parent >= tail
+            || (block.flags & RECORD_POSITIONED != 0 && outside.contains(&block.node));
+        if !inside {
+            return Err("positioned");
+        }
+    }
+    local
+        .positioned
+        .retain(|position| position.block < tail || position.block & super::splice::OUTSIDE != 0);
+    let paragraph = local
+        .paragraphs
+        .iter()
+        .take_while(|p| p.block < tail)
+        .count() as u32;
+    let overflows = local
+        .paragraph_overflows
+        .iter()
+        .take_while(|o| o.paragraph < paragraph)
+        .count();
+    let atomic_ranges = local
+        .atomic_ranges
+        .iter()
+        .take_while(|r| r.paragraph < paragraph)
+        .count();
+    let atomics = local
+        .atomic_ranges
+        .get(atomic_ranges)
+        .map_or(local.atomics.len(), |range| range.start as usize);
+    let exclusion_ranges = local
+        .exclusion_ranges
+        .iter()
+        .take_while(|r| r.paragraph < paragraph)
+        .count();
+    let exclusions = local
+        .exclusion_ranges
+        .get(exclusion_ranges)
+        .map_or(local.exclusions.len(), |range| range.start as usize);
+    let mark = Mark {
+        block: tail,
+        paragraph,
+        paragraph_overflows: overflows,
+        atomics,
+        atomic_ranges,
+        exclusions,
+        exclusion_ranges,
+        positioned: local.positioned.len(),
+    };
+    local.rollback(mark);
+    local.blocks.get_mut(0).ok_or("block")?.end = tail;
+    local.recount_positioned();
+    Ok(())
 }
 
 /// Append one last block child of a root whose floats stay in its old children.
