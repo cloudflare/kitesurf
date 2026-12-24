@@ -609,6 +609,28 @@ impl BoxTree {
         self.has_ruby
     }
 
+    /// Whether `root` or a box in it is ruby or part of one, or a split inline piece, which a
+    /// layout in place cannot lay out again.
+    pub fn subtree_has_ruby_or_split(&self, root: BoxId) -> bool {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.get(id) else {
+                continue;
+            };
+            let is_ruby = node.kind == BoxKind::Ruby
+                || self.style(id).is_some_and(|style| {
+                    style.display.is_ruby_part() || style.display == DisplayMode::BlockRuby
+                });
+            let is_split = self.split_block_node(id).is_some()
+                || node.node_id.is_some_and(|node| self.is_split_inline(node));
+            if is_ruby || is_split {
+                return true;
+            }
+            stack.extend(self.children(id));
+        }
+        false
+    }
+
     /// Allocate a detached box using an explicit owned [`BoxStyle`] (convenience for tests).
     pub fn alloc_box_with_style(
         &mut self,

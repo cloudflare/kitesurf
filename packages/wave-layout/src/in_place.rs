@@ -50,11 +50,8 @@ impl LayoutEngine {
         dirty: &DirtyNodes<'_>,
         changes: &[ChildChange],
     ) -> bool {
-        let is_plain_page = self.round_grid.is_none()
-            && !self.boxes.uses_anchors()
-            && !self.boxes.has_ruby()
-            && !self.boxes.has_split_inlines()
-            && !doc.has_unplaced_change();
+        let is_plain_page =
+            self.round_grid.is_none() && !self.boxes.uses_anchors() && !doc.has_unplaced_change();
         if !is_plain_page {
             return false;
         }
@@ -63,6 +60,10 @@ impl LayoutEngine {
         };
         let has_texts = !edits.texts.is_empty();
         if edits.texts.len() > MAX_TEXTS || !(has_texts || edits.has_changes()) {
+            return false;
+        }
+        let has_ruby_or_split = self.boxes.has_ruby() || self.boxes.has_split_inlines();
+        if has_ruby_or_split && (edits.has_changes() || !self.texts_are_plain(doc, &edits.texts)) {
             return false;
         }
         // Every edit leaves the lines of the old text behind, and without a pass nothing else drops
@@ -83,6 +84,35 @@ impl LayoutEngine {
         self.cache_hits = 0;
         self.cache_misses = 0;
         true
+    }
+
+    /// Whether the blocks that lay out the dirty texts hold no ruby or split inline, which the
+    /// layout of a text alone cannot reproduce.
+    fn texts_are_plain(&self, doc: &Document, texts: &[NodeId]) -> bool {
+        texts.iter().all(|&node| {
+            let node = doc
+                .replaced_texts()
+                .find_map(|(old, new)| (new == node).then_some(old))
+                .unwrap_or(node);
+            let mut fragments = self.fragments.inline_fragments_for_node(node);
+            let (Some(id), None) = (fragments.next(), fragments.next()) else {
+                return false;
+            };
+            let Some(box_id) = self.fragments.get(id).map(|fragment| fragment.box_id) else {
+                return false;
+            };
+            self.containing_block(box_id)
+                .is_some_and(|block| !self.boxes.subtree_has_ruby_or_split(block))
+        })
+    }
+
+    /// The nearest box around `id` that lays out inline content.
+    fn containing_block(&self, id: BoxId) -> Option<BoxId> {
+        self.boxes_around(id).find(|&id| {
+            self.boxes.get(id).is_some_and(|node| {
+                !matches!(node.kind, BoxKind::Inline | BoxKind::Text | BoxKind::Ruby)
+            })
+        })
     }
 
     /// The fragments with the dirty texts, or `None` if one is not in a single fragment. A text
