@@ -16,6 +16,7 @@ use wave_text::TextContext;
 
 use super::dirty::{self, Marks};
 use super::flat;
+use super::generated::{HAS_AFTER, HAS_BEFORE};
 use super::island::{preorder, BoxIdentity, Islands, NodeBoxes, OldLayout};
 use super::kept::Kept;
 use super::probe::{marked_below, NodeLookup};
@@ -1319,7 +1320,7 @@ fn build_leaf_boxes(
     boxes: &mut BoxTree,
     box_ids: &mut NodeBoxes,
 ) {
-    let mut candidates: Vec<(u32, NodeId)> = Vec::new();
+    let mut candidates: Vec<(u32, NodeId)> = Vec::with_capacity(doc.node_count() / 16 + 4);
     for (node, _) in doc.iter_nodes() {
         let Some(el) = doc.element(node) else {
             continue;
@@ -1332,13 +1333,26 @@ fn build_leaf_boxes(
         candidates.push((depth, node));
     }
     candidates.sort_unstable_by_key(|&(depth, _)| depth);
+    box_ids.reserve(doc.node_count());
     for (_, node) in candidates {
         if box_ids.get(node).is_some() {
             continue;
         }
-        if let Some(root) = boxes.build_subtree(doc, node, text) {
-            box_ids.insert_subtree(boxes, root);
-        }
+        build_leaf_subtree(doc, text, boxes, box_ids, node);
+    }
+}
+
+/// Build the box subtree of one leaf candidate and record its nodes.
+#[inline(never)]
+fn build_leaf_subtree(
+    doc: &Document,
+    text: &mut TextContext,
+    boxes: &mut BoxTree,
+    box_ids: &mut NodeBoxes,
+    node: NodeId,
+) {
+    if let Some(root) = boxes.build_subtree(doc, node, text) {
+        box_ids.insert_subtree(boxes, root);
     }
 }
 
@@ -1347,9 +1361,9 @@ fn leaf_candidate(doc: &Document, styles: &mut Styles<'_>, el: &ElementData, nod
     let Some(style_id) = styles.of(el) else {
         return false;
     };
-    let (role, flags, display) = {
+    let (role, flags, display, pseudos) = {
         let entry = styles.get(style_id);
-        (entry.role, entry.flags, entry.style.display)
+        (entry.role, entry.flags, entry.style.display, entry.pseudos)
     };
     match role {
         Role::Island | Role::OutOfFlow | Role::Float => true,
@@ -1363,19 +1377,33 @@ fn leaf_candidate(doc: &Document, styles: &mut Styles<'_>, el: &ElementData, nod
                     | STYLE_FIRST
                     | STYLE_BIDI)
                 != 0
-                || flat::is_details_island(doc, node)
-                || flat::is_closed(doc, node)
-                || [PseudoElement::Before, PseudoElement::After]
-                    .into_iter()
-                    .any(|pseudo| {
-                        matches!(
-                            styles.pseudo_of(style_id, node, pseudo),
-                            Some(Role::Block | Role::Island)
-                        )
-                    })
+                || (el.ns.is_html()
+                    && &*el.local_name == "details"
+                    && details_needs_island(doc, node))
+                || (pseudos & (HAS_BEFORE | HAS_AFTER) != 0
+                    && block_pseudo_island(styles, style_id, node))
         }
         _ => false,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn details_needs_island(doc: &Document, node: NodeId) -> bool {
+    flat::is_details_island(doc, node) || flat::is_closed(doc, node)
+}
+
+#[cold]
+#[inline(never)]
+fn block_pseudo_island(styles: &mut Styles<'_>, style_id: u32, node: NodeId) -> bool {
+    [PseudoElement::Before, PseudoElement::After]
+        .into_iter()
+        .any(|pseudo| {
+            matches!(
+                styles.pseudo_of(style_id, node, pseudo),
+                Some(Role::Block | Role::Island)
+            )
+        })
 }
 
 /// Styles for the blocks whose records have no box in the leaf-only box tree.
@@ -1393,44 +1421,68 @@ fn fill_missing_styles(
             continue;
         }
         if block.flags & (RECORD_BEFORE | RECORD_AFTER) != 0 {
-            let pseudo = if block.flags & RECORD_BEFORE != 0 {
-                PseudoElement::Before
-            } else {
-                PseudoElement::After
-            };
-            if let Some(computed) = doc.probe_pseudo_style(block.node, pseudo) {
-                missing[id as usize] = Some(Arc::new(extract_box_style(&computed)));
-            }
+            fill_pseudo_style(doc, block, id, missing);
             continue;
         }
         let anonymous = block.flags & RECORD_ANONYMOUS != 0;
-        let text =
-            !anonymous && doc.element(block.node).is_none() && doc.text(block.node).is_some();
+        let el = doc.element(block.node);
+        let text = !anonymous && el.is_none() && doc.text(block.node).is_some();
         if anonymous || text {
-            let parent = block.parent;
-            let parent_style = match box_of.get(parent as usize).copied().flatten() {
-                Some(box_id) => boxes
-                    .get(box_id)
-                    .map(|node| Arc::new(boxes.style_by_id(node.style_id).clone())),
-                None => missing.get(parent as usize).and_then(|style| style.clone()),
-            };
-            let Some(parent) = parent_style else {
-                continue;
-            };
-            let style = if anonymous {
-                BoxStyle::inherited_for_anonymous(&parent, DisplayMode::Block)
-            } else {
-                super::generated::inline_text_style(&parent)
-            };
-            missing[id as usize] = Some(Arc::new(style));
+            fill_generated_style(boxes, box_of, missing, id, block, anonymous);
             continue;
         }
-        if let Some(el) = doc.element(block.node) {
+        if let Some(el) = el {
             if let Some(style) = styles.of(el) {
                 missing[id as usize] = Some(styles.get(style).style.clone());
             }
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn fill_pseudo_style(
+    doc: &Document,
+    block: &BlockRecord,
+    id: u32,
+    missing: &mut [Option<Arc<BoxStyle>>],
+) {
+    let pseudo = if block.flags & RECORD_BEFORE != 0 {
+        PseudoElement::Before
+    } else {
+        PseudoElement::After
+    };
+    if let Some(computed) = doc.probe_pseudo_style(block.node, pseudo) {
+        missing[id as usize] = Some(Arc::new(extract_box_style(&computed)));
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fill_generated_style(
+    boxes: &BoxTree,
+    box_of: &[Option<BoxId>],
+    missing: &mut [Option<Arc<BoxStyle>>],
+    id: u32,
+    block: &BlockRecord,
+    anonymous: bool,
+) {
+    let parent = block.parent;
+    let parent_style = match box_of.get(parent as usize).copied().flatten() {
+        Some(box_id) => boxes
+            .get(box_id)
+            .map(|node| Arc::new(boxes.style_by_id(node.style_id).clone())),
+        None => missing.get(parent as usize).and_then(|style| style.clone()),
+    };
+    let Some(parent) = parent_style else {
+        return;
+    };
+    let style = if anonymous {
+        BoxStyle::inherited_for_anonymous(&parent, DisplayMode::Block)
+    } else {
+        super::generated::inline_text_style(&parent)
+    };
+    missing[id as usize] = Some(Arc::new(style));
 }
 
 /// Style flags of a block fragment whose block has no box in the box tree.

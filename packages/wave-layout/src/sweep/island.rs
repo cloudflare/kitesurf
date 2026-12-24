@@ -210,6 +210,12 @@ impl NodeBoxes {
         self.slots.clear();
     }
 
+    /// Keep room for the box slots of a document with `nodes` live nodes.
+    pub(super) fn reserve(&mut self, nodes: usize) {
+        let room = nodes.saturating_sub(self.slots.len());
+        self.slots.reserve(room);
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
