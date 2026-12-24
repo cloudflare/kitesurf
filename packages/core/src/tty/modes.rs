@@ -6,11 +6,7 @@
 
 use wasm_bindgen::prelude::*;
 
-use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
-
-use crate::tty::ansi::row_to_ansi;
+use crate::tty::ansi::{row_to_ansi, Buffer, Color, Modifier, Rect, Style};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ImageMode {

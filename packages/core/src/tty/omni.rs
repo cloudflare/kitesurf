@@ -6,13 +6,10 @@
 
 use wasm_bindgen::prelude::*;
 
-use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::tty::ansi::row_to_ansi;
+use crate::tty::ansi::{row_to_ansi, Buffer, Color, Modifier, Rect, Style};
 
 const DONE_LINGER_TICKS: u8 = 5;
 const MAX_OMNIBOX_INPUT_CHARS: usize = 2000;
