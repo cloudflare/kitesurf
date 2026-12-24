@@ -93,10 +93,7 @@ struct FontKey {
 
 impl FontKey {
     fn new(blob_ptr: usize, coords: &[NormalizedCoord]) -> Self {
-        let mut coord_bytes = Vec::with_capacity(coords.len() * 2);
-        for c in coords {
-            coord_bytes.extend_from_slice(&c.to_le_bytes());
-        }
+        let coord_bytes: Vec<u8> = coords.iter().flat_map(|c| c.to_le_bytes()).collect();
         Self {
             blob_ptr,
             coord_bytes,
@@ -212,22 +209,15 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
             return;
         }
         let color = paint_ref_to_solid_color(&paint_ref);
-
-        let pushed_transform = if !affine_is_identity(transform) {
-            self.surface.push_transform(&affine_to_krilla(transform));
-            true
-        } else {
-            false
-        };
+        let pushed_transform = push_transform_if_needed(self.surface, transform);
 
         let krilla_stroke = KrillaStroke {
-            paint: rgb::Color::new(color.r, color.g, color.b).into(),
+            paint: solid_paint(color),
             width: style.width as f32,
             miter_limit: style.miter_limit as f32,
             line_cap: kurbo_cap_to_krilla(style.start_cap),
             line_join: kurbo_join_to_krilla(style.join),
-            opacity: NormalizedF32::new(color.a as f32 / RGBA_ALPHA_MAX)
-                .unwrap_or(NormalizedF32::ONE),
+            opacity: solid_opacity(color),
             dash: None,
         };
         self.surface.set_stroke(Some(krilla_stroke));
@@ -269,27 +259,21 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
             return;
         }
 
-        let pushed_transform = if !affine_is_identity(transform) {
-            self.surface.push_transform(&affine_to_krilla(transform));
-            true
-        } else {
-            false
-        };
+        let pushed_transform = push_transform_if_needed(self.surface, transform);
 
         if let anyrender::Paint::Image(img_ref) = &paint_ref {
             if let Some(img) = image_brush_to_krilla(img_ref) {
                 let bounds = shape.bounding_box();
-                let img_w = bounds.width() as f32;
-                let img_h = bounds.height() as f32;
-                let tx = bounds.x0 as f32;
-                let ty = bounds.y0 as f32;
+                let (img_w, img_h) = (bounds.width() as f32, bounds.height() as f32);
+                let (tx, ty) = (bounds.x0 as f32, bounds.y0 as f32);
                 if img_w > 0.0 && img_h > 0.0 {
-                    self.surface
-                        .push_transform(&KrillaTransform::from_translate(tx, ty));
-                    let size = krilla::geom::Size::from_wh(img_w, img_h)
-                        .unwrap_or(krilla::geom::Size::from_wh(1.0, 1.0).unwrap());
-                    self.surface.draw_image(img, size);
-                    self.surface.pop();
+                    let fallback = krilla::geom::Size::from_wh(1.0, 1.0);
+                    if let Some(size) = krilla::geom::Size::from_wh(img_w, img_h).or(fallback) {
+                        self.surface
+                            .push_transform(&KrillaTransform::from_translate(tx, ty));
+                        self.surface.draw_image(img, size);
+                        self.surface.pop();
+                    }
                 }
                 if pushed_transform {
                     self.surface.pop();
@@ -299,12 +283,7 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
         }
 
         let color = paint_ref_to_solid_color(&paint_ref);
-        let fill = KrillaFill {
-            paint: rgb::Color::new(color.r, color.g, color.b).into(),
-            opacity: NormalizedF32::new(color.a as f32 / RGBA_ALPHA_MAX)
-                .unwrap_or(NormalizedF32::ONE),
-            rule: peniko_fill_to_krilla(style),
-        };
+        let fill = solid_fill(color, peniko_fill_to_krilla(style));
         self.surface.set_fill(Some(fill));
 
         if let Some(path) = shape_to_krilla_path(shape) {
@@ -372,23 +351,10 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
             return;
         }
 
-        let combined = if let Some(gt) = glyph_transform {
-            transform * gt
-        } else {
-            transform
-        };
-        let pushed_transform = if !affine_is_identity(combined) {
-            self.surface.push_transform(&affine_to_krilla(combined));
-            true
-        } else {
-            false
-        };
+        let combined = glyph_transform.map_or(transform, |gt| transform * gt);
+        let pushed_transform = push_transform_if_needed(self.surface, combined);
 
-        let fill = KrillaFill {
-            paint: rgb::Color::new(color.r, color.g, color.b).into(),
-            opacity: NormalizedF32::new(color.a as f32 / 255.0).unwrap_or(NormalizedF32::ONE),
-            rule: KrillaFillRule::NonZero,
-        };
+        let fill = solid_fill(color, KrillaFillRule::NonZero);
         self.surface.set_fill(Some(fill));
 
         let start = KrillaPoint::from_xy(collected[0].x, collected[0].y);
@@ -410,13 +376,9 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
 
         for i in 0..n {
             let g = &collected[i];
-            let (next_dx, next_dy) = if i + 1 < n {
-                let nx = collected[i + 1].x - g.x;
-                let ny = collected[i + 1].y - g.y;
-                (nx, ny)
-            } else {
-                (0.0, 0.0)
-            };
+            let next = collected.get(i + 1);
+            let next_dx = next.map_or(0.0, |n| n.x - g.x);
+            let next_dy = next.map_or(0.0, |n| n.y - g.y);
             let text_range = if has_source {
                 source_ranges[i].clone()
             } else if let Some(ch) = gid_to_char.get(&g.id) {
@@ -424,8 +386,7 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
                 text_buf.push(*ch);
                 start..text_buf.len()
             } else {
-                let cursor = text_buf.len();
-                cursor..cursor
+                text_buf.len()..text_buf.len()
             };
 
             krilla_glyphs.push(KrillaGlyph::new(
@@ -514,15 +475,15 @@ fn map_clusters_to_widest_glyph(
             }));
             // Krilla spans adjacent glyphs with equal ranges, empty ones included, so keep the
             // cluster whole (one span with its text) when the split would put two side by side.
-            let left = i.checked_sub(1).map(|j| &ranges[j]);
-            let right = ranges.get(end);
-            let side_by_side = left
-                .into_iter()
-                .chain(split.iter())
-                .chain(right)
-                .collect::<Vec<_>>()
-                .windows(2)
-                .any(|w| w[0].is_empty() && w[0] == w[1]);
+            let mut previous = i.checked_sub(1).map(|j| &ranges[j]);
+            let mut side_by_side = false;
+            for next in split.iter().chain(ranges.get(end)) {
+                if previous.is_some_and(|p| p.is_empty() && p == next) {
+                    side_by_side = true;
+                    break;
+                }
+                previous = Some(next);
+            }
             if !side_by_side {
                 ranges[i..end].clone_from_slice(&split);
             }
@@ -678,21 +639,50 @@ fn paint_ref_to_solid_color(p: &PaintRef<'_>) -> peniko::color::Rgba8 {
     }
 }
 
+fn solid_paint(color: peniko::color::Rgba8) -> krilla::paint::Paint {
+    rgb::Color::new(color.r, color.g, color.b).into()
+}
+
+fn solid_opacity(color: peniko::color::Rgba8) -> NormalizedF32 {
+    NormalizedF32::new(color.a as f32 / RGBA_ALPHA_MAX).unwrap_or(NormalizedF32::ONE)
+}
+
+fn solid_fill(color: peniko::color::Rgba8, rule: KrillaFillRule) -> KrillaFill {
+    KrillaFill {
+        paint: solid_paint(color),
+        opacity: solid_opacity(color),
+        rule,
+    }
+}
+
+fn push_transform_if_needed(surface: &mut Surface<'_>, transform: Affine) -> bool {
+    if affine_is_identity(transform) {
+        return false;
+    }
+    surface.push_transform(&affine_to_krilla(transform));
+    true
+}
+
+fn rect_path(x0: f32, y0: f32, x1: f32, y1: f32) -> Option<KrillaPath> {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y0);
+    pb.line_to(x1, y1);
+    pb.line_to(x0, y1);
+    pb.close();
+    pb.finish()
+}
+
 fn image_brush_to_krilla(brush: &peniko::ImageBrushRef<'_>) -> Option<KrillaImage> {
-    use peniko::ImageFormat;
     let img = brush.image;
-    if img.width == 0 || img.height == 0 {
+    if img.format != peniko::ImageFormat::Rgba8 || img.width == 0 || img.height == 0 {
         return None;
     }
-    let bytes = img.data.data();
-    match img.format {
-        ImageFormat::Rgba8 => Some(KrillaImage::from_rgba8(
-            bytes.to_vec(),
-            img.width,
-            img.height,
-        )),
-        _ => None,
-    }
+    Some(KrillaImage::from_rgba8(
+        img.data.data().to_vec(),
+        img.width,
+        img.height,
+    ))
 }
 
 fn get_or_register_font<'c>(
@@ -700,46 +690,45 @@ fn get_or_register_font<'c>(
     font_data: &peniko::FontData,
     normalized_coords: &[NormalizedCoord],
 ) -> Option<&'c CachedFont> {
+    use std::collections::hash_map::Entry;
     let bytes_slice = font_data.data.data();
     let key = FontKey::new(bytes_slice.as_ptr() as usize, normalized_coords);
-    if !cache.contains_key(&key) {
-        let owned: Vec<u8> = bytes_slice.to_vec();
-
-        let mut gid_to_char: HashMap<u32, char> = HashMap::new();
-        let font_ref_res = FontRef::from_index(&owned, font_data.index);
-        if let Ok(ref font_ref) = font_ref_res {
-            let cmap = font_ref.charmap();
-            for (codepoint, gid) in cmap.mappings() {
-                if let Some(ch) = char::from_u32(codepoint) {
-                    gid_to_char.entry(gid.to_u32()).or_insert(ch);
+    match cache.entry(key) {
+        Entry::Occupied(entry) => Some(&*entry.into_mut()),
+        Entry::Vacant(entry) => {
+            let owned: Vec<u8> = bytes_slice.to_vec();
+            let mut gid_to_char: HashMap<u32, char> = HashMap::new();
+            let font_ref_res = FontRef::from_index(&owned, font_data.index);
+            if let Ok(ref font_ref) = font_ref_res {
+                let cmap = font_ref.charmap();
+                for (codepoint, gid) in cmap.mappings() {
+                    if let Some(ch) = char::from_u32(codepoint) {
+                        gid_to_char.entry(gid.to_u32()).or_insert(ch);
+                    }
                 }
             }
-        }
-
-        let has_variation = normalized_coords.iter().any(|c| *c != 0);
-        let kfont = if has_variation {
-            let design_coords = font_ref_res
-                .as_ref()
-                .ok()
-                .and_then(|fr| normalized_to_design_coords(fr, normalized_coords))
-                .unwrap_or_default();
-            if design_coords.is_empty() {
-                KrillaFont::new(owned.into(), font_data.index)?
+            let has_variation = normalized_coords.iter().any(|c| *c != 0);
+            let kfont = if has_variation {
+                let design_coords = font_ref_res
+                    .as_ref()
+                    .ok()
+                    .and_then(|fr| normalized_to_design_coords(fr, normalized_coords))
+                    .unwrap_or_default();
+                if design_coords.is_empty() {
+                    KrillaFont::new(owned.into(), font_data.index)?
+                } else {
+                    KrillaFont::new_variable(owned.into(), font_data.index, &design_coords)?
+                }
             } else {
-                KrillaFont::new_variable(owned.into(), font_data.index, &design_coords)?
-            }
-        } else {
-            KrillaFont::new(owned.into(), font_data.index)?
-        };
-        cache.insert(
-            key.clone(),
-            CachedFont {
+                KrillaFont::new(owned.into(), font_data.index)?
+            };
+            let font: &CachedFont = entry.insert(CachedFont {
                 font: kfont,
                 gid_to_char: std::rc::Rc::new(gid_to_char),
-            },
-        );
+            });
+            Some(font)
+        }
     }
-    cache.get(&key)
 }
 
 fn normalized_to_design_coords(
@@ -775,43 +764,20 @@ pub(crate) fn push_px_to_pt_scale(surface: &mut Surface<'_>) {
 }
 
 pub(crate) fn push_page_clip(surface: &mut Surface<'_>, width: f32, stripe_height: f32) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(0.0, 0.0);
-    pb.line_to(width, 0.0);
-    pb.line_to(width, stripe_height);
-    pb.line_to(0.0, stripe_height);
-    pb.close();
-    if let Some(path) = pb.finish() {
+    if let Some(path) = rect_path(0.0, 0.0, width, stripe_height) {
         surface.push_clip_path(&path, &KrillaFillRule::NonZero);
     }
 }
 
 pub(crate) fn paint_white_background(
-    surface: &mut krilla::surface::Surface<'_>,
+    surface: &mut Surface<'_>,
     width: u32,
     height: u32,
 ) -> Result<(), String> {
-    use krilla::color::rgb;
-    use krilla::geom::Rect as KRect;
-    use krilla::num::NormalizedF32;
-    use krilla::paint::{Fill as KFill, FillRule as KFillRule};
-
-    let white = KFill {
-        paint: rgb::Color::new(255, 255, 255).into(),
-        opacity: NormalizedF32::ONE,
-        rule: KFillRule::NonZero,
-    };
+    let white = solid_fill(Color::WHITE.to_rgba8(), KrillaFillRule::NonZero);
     surface.set_fill(Some(white));
-    if let Some(rect) = KRect::from_xywh(0.0, 0.0, width as f32, height as f32) {
-        let mut pb = krilla::geom::PathBuilder::new();
-        pb.move_to(rect.left(), rect.top());
-        pb.line_to(rect.right(), rect.top());
-        pb.line_to(rect.right(), rect.bottom());
-        pb.line_to(rect.left(), rect.bottom());
-        pb.close();
-        if let Some(path) = pb.finish() {
-            surface.draw_path(&path);
-        }
+    if let Some(path) = rect_path(0.0, 0.0, width as f32, height as f32) {
+        surface.draw_path(&path);
     }
     surface.set_fill(None);
     Ok(())

@@ -11,10 +11,11 @@ use wave_dom::Damage;
 
 use crate::paint::pdf::{
     evict_outside_page, evict_recorded_page_layouts, max_printed_height, plan_pages,
-    record_doc_pdf_page, BandPlanner, PageSize, PageSizes, PdfPageBuffer, PlannedPage, EVICT_PAGES,
+    record_doc_pdf_page, record_doc_pdf_scenes, BandPlanner, PageSize, PageSizes, PdfPageBuffer,
+    PlannedPage, EVICT_PAGES,
 };
 use crate::paint::scene_record::RecordingScene;
-use crate::paint::scene_replay::{content_box, later_page_boxes};
+use crate::paint::scene_replay::{content_box, later_page_boxes, PageBoxPx};
 use crate::wave_doc::WaveDoc;
 use crate::{emulated_color_scheme, DomHandle, LayoutMode};
 
@@ -126,6 +127,26 @@ fn viewport_matches(doc: &WaveDoc, content_w: u32, content_h: u32) -> bool {
     viewport.width == content_w as f32 && viewport.height == content_h as f32
 }
 
+fn page_size([width, height, top, right, bottom, left]: PageBoxPx) -> PageSize {
+    let (_, _, width, height) = content_box(width, height, top, right, bottom, left);
+    PageSize { width, height }
+}
+
+fn keep_all_inline(doc: &WaveDoc) -> bool {
+    !doc.layout.boxes().auto_nodes().is_empty() || doc.layout.boxes().root().is_none()
+}
+
+/// Keep every printed row shaped, or evict rows far from the current page.
+fn apply_print_keep(doc: &mut WaveDoc, keep_all: bool, max_height: f32) {
+    if keep_all {
+        doc.layout.set_inline_keep_extent(Some((0.0, max_height)));
+        doc.layout.set_inline_eviction_enabled(false);
+    } else {
+        doc.layout.set_inline_keep_extent(None);
+        doc.layout.set_inline_eviction_enabled(true);
+    }
+}
+
 #[wasm_bindgen]
 impl DomHandle {
     /// `later_pages` has the boxes of the even and of the odd pages after the first one, if they
@@ -145,28 +166,19 @@ impl DomHandle {
         if self.layout_mode.get() == LayoutMode::Off {
             return None;
         }
-        let (_, _, content_width, content_height) = content_box(
+        let first = page_size([
             width,
             height,
             margin_top,
             margin_right,
             margin_bottom,
             margin_left,
-        );
-        let later = later_pages.as_deref().and_then(later_page_boxes);
-        let sizes = PageSizes {
-            first: PageSize {
-                width: content_width,
-                height: content_height,
-            },
-            later: later.map(|boxes| {
-                boxes.map(|[width, height, top, right, bottom, left]| {
-                    let (_, _, width, height) =
-                        content_box(width, height, top, right, bottom, left);
-                    PageSize { width, height }
-                })
-            }),
-        };
+        ]);
+        let later = later_pages
+            .as_deref()
+            .and_then(later_page_boxes)
+            .map(|boxes| boxes.map(page_size));
+        let sizes = PageSizes { first, later };
         // Set before the layout pass it protects: the settle below ends with an eviction scan.
         // Auto content and page widths that differ keep every row shaped and plan at once;
         // other documents stream one shaped page band at a time.
@@ -174,26 +186,20 @@ impl DomHandle {
             let mut doc = self.doc.try_borrow_mut().ok()?;
             let entry_print = doc.dom.is_print_media();
             doc.dom.set_media_type(true);
-            let keep_all =
-                !doc.layout.boxes().auto_nodes().is_empty() || doc.layout.boxes().root().is_none();
+            let keep_all = keep_all_inline(&doc);
             let multi_width = sizes
                 .later
                 .is_some_and(|later| later.iter().any(|size| size.width != sizes.first.width));
-            if keep_all || multi_width {
-                doc.layout.set_inline_keep_extent(Some((
-                    0.0,
-                    max_printed_height(sizes.tallest()) as f32,
-                )));
-                doc.layout.set_inline_eviction_enabled(false);
-            } else {
-                doc.layout.set_inline_keep_extent(None);
-                doc.layout.set_inline_eviction_enabled(true);
-            }
-            let viewport_changed = !viewport_matches(&doc, content_width, content_height);
+            apply_print_keep(
+                &mut doc,
+                keep_all || multi_width,
+                max_printed_height(sizes.tallest()) as f32,
+            );
+            let viewport_changed = !viewport_matches(&doc, first.width, first.height);
             if viewport_changed {
                 doc.set_viewport_with_scale(
-                    content_width as f32,
-                    content_height as f32,
+                    first.width as f32,
+                    first.height as f32,
                     1.0,
                     emulated_color_scheme(),
                 );
@@ -302,7 +308,7 @@ impl DomHandle {
 
         let mut pdf_images = Vec::new();
         let scenes = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            crate::paint::pdf::record_doc_pdf_scenes(
+            record_doc_pdf_scenes(
                 &mut doc,
                 content_w,
                 content_h,
@@ -345,18 +351,11 @@ impl DomHandle {
         let Ok(mut doc) = self.doc.try_borrow_mut() else {
             return false;
         };
-        let max_height = crate::paint::pdf::max_printed_height(content_h) as f32;
+        let max_height = max_printed_height(content_h) as f32;
         // Auto content must be kept laid out across the printed range before the pass.
         // Other pages evict the far rows after the pass and shape them again per page.
-        let keep_all =
-            !doc.layout.boxes().auto_nodes().is_empty() || doc.layout.boxes().root().is_none();
-        if keep_all {
-            doc.layout.set_inline_keep_extent(Some((0.0, max_height)));
-            doc.layout.set_inline_eviction_enabled(false);
-        } else {
-            doc.layout.set_inline_keep_extent(None);
-            doc.layout.set_inline_eviction_enabled(true);
-        }
+        let keep_all = keep_all_inline(&doc);
+        apply_print_keep(&mut doc, keep_all, max_height);
         true
     }
 
@@ -387,14 +386,7 @@ impl DomHandle {
     }
 
     fn restore_print_media(&self, entry: bool) {
-        let Ok(mut doc) = self.doc.try_borrow_mut() else {
-            return;
-        };
-        if doc.dom.is_print_media() != entry {
-            doc.dom.set_media_type(entry);
-            drop(doc);
-            self.layout_dirty.set(true);
-        }
+        let _ = self.set_print_media(entry);
     }
 
     #[wasm_bindgen(js_name = "setMediaType")]
@@ -404,16 +396,7 @@ impl DomHandle {
             "" | "screen" => false,
             _ => return,
         };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return,
-        };
-        if doc.dom.is_print_media() == print {
-            return;
-        }
-        doc.dom.set_media_type(print);
-        drop(doc);
-        self.layout_dirty.set(true);
+        let _ = self.set_print_media(print);
     }
 
     // Update the live document's prefers-color-scheme media feature and mark
@@ -513,85 +496,61 @@ impl DomHandle {
                 _ => None,
             }
         }
-        let a4_short = nocalc_to_pt(&PaperSize::A4.short_edge().0).expect("paper edge is absolute");
-        let a4_long = nocalc_to_pt(&PaperSize::A4.long_edge().0).expect("paper edge is absolute");
+        fn paper_edges(paper: PaperSize) -> (f64, f64) {
+            let short = nocalc_to_pt(&paper.short_edge().0).unwrap_or(0.0);
+            let long = nocalc_to_pt(&paper.long_edge().0).unwrap_or(0.0);
+            (short, long)
+        }
+        fn oriented(edges: (f64, f64), value: PageSizeOrientation) -> (f64, f64) {
+            if value == PageSizeOrientation::Landscape {
+                (edges.1, edges.0)
+            } else {
+                edges
+            }
+        }
+        fn set_margin(slot: &mut Option<f64>, value: &GenericMargin<LengthPercentage>) {
+            if let Some(points) = margin_to_pt(value) {
+                *slot = Some(points);
+            }
+        }
+        #[derive(Default)]
+        struct Margins {
+            top: Option<f64>,
+            right: Option<f64>,
+            bottom: Option<f64>,
+            left: Option<f64>,
+        }
 
-        let mut width_pt: Option<f64> = None;
-        let mut height_pt: Option<f64> = None;
-        let mut margin_top_pt: Option<f64> = None;
-        let mut margin_right_pt: Option<f64> = None;
-        let mut margin_bottom_pt: Option<f64> = None;
-        let mut margin_left_pt: Option<f64> = None;
+        let mut size_pt: Option<(f64, f64)> = None;
+        let mut margins = Margins::default();
         let mut orientation = PageOrientation::Upright;
-        let mut had_size = false;
-        let mut had_margin = false;
 
         let mut has_selectors = false;
         let guard = doc.dom.shared_lock().read();
         {
             let mut apply_declaration = |decl: &PropertyDeclaration| match decl {
-                PropertyDeclaration::Size(size) => match size {
-                    GenericPageSize::Auto => {}
-                    GenericPageSize::Size(size2d) => {
-                        if let (Some(width), Some(height)) = (
-                            length_to_pt(&size2d.width.0),
-                            length_to_pt(&size2d.height.0),
-                        ) {
-                            width_pt = Some(width);
-                            height_pt = Some(height);
-                            had_size = true;
+                PropertyDeclaration::Size(size) => {
+                    let sized = match size {
+                        GenericPageSize::Auto => None,
+                        GenericPageSize::Size(size2d) => {
+                            length_to_pt(&size2d.width.0).zip(length_to_pt(&size2d.height.0))
                         }
-                    }
-                    GenericPageSize::Orientation(value) => {
-                        if *value == PageSizeOrientation::Landscape {
-                            width_pt = Some(a4_long);
-                            height_pt = Some(a4_short);
-                        } else {
-                            width_pt = Some(a4_short);
-                            height_pt = Some(a4_long);
+                        GenericPageSize::Orientation(value) => {
+                            Some(oriented(paper_edges(PaperSize::A4), *value))
                         }
-                        had_size = true;
-                    }
-                    GenericPageSize::PaperSize(paper, value) => {
-                        let short =
-                            nocalc_to_pt(&paper.short_edge().0).expect("paper edge is absolute");
-                        let long =
-                            nocalc_to_pt(&paper.long_edge().0).expect("paper edge is absolute");
-                        if *value == PageSizeOrientation::Landscape {
-                            width_pt = Some(long);
-                            height_pt = Some(short);
-                        } else {
-                            width_pt = Some(short);
-                            height_pt = Some(long);
+                        GenericPageSize::PaperSize(paper, value) => {
+                            Some(oriented(paper_edges(*paper), *value))
                         }
-                        had_size = true;
+                    };
+                    if let Some(pts) = sized {
+                        size_pt = Some(pts);
                     }
-                },
+                }
                 PropertyDeclaration::PageOrientation(value) => orientation = *value,
-                PropertyDeclaration::MarginTop(value) => {
-                    if let Some(points) = margin_to_pt(value) {
-                        margin_top_pt = Some(points);
-                        had_margin = true;
-                    }
-                }
-                PropertyDeclaration::MarginRight(value) => {
-                    if let Some(points) = margin_to_pt(value) {
-                        margin_right_pt = Some(points);
-                        had_margin = true;
-                    }
-                }
-                PropertyDeclaration::MarginBottom(value) => {
-                    if let Some(points) = margin_to_pt(value) {
-                        margin_bottom_pt = Some(points);
-                        had_margin = true;
-                    }
-                }
-                PropertyDeclaration::MarginLeft(value) => {
-                    if let Some(points) = margin_to_pt(value) {
-                        margin_left_pt = Some(points);
-                        had_margin = true;
-                    }
-                }
+                PropertyDeclaration::MarginTop(value) => set_margin(&mut margins.top, value),
+                PropertyDeclaration::MarginRight(value) => set_margin(&mut margins.right, value),
+                PropertyDeclaration::MarginBottom(value) => set_margin(&mut margins.bottom, value),
+                PropertyDeclaration::MarginLeft(value) => set_margin(&mut margins.left, value),
                 _ => {}
             };
 
@@ -622,6 +581,10 @@ impl DomHandle {
             }
         }
 
+        let had_size = size_pt.is_some();
+        let had_margin = [margins.top, margins.right, margins.bottom, margins.left]
+            .iter()
+            .any(|points| points.is_some());
         let orient_str = match orientation {
             PageOrientation::Upright => "upright",
             PageOrientation::RotateLeft => "rotate-left",
@@ -633,12 +596,12 @@ impl DomHandle {
             "{{\"hasSize\":{},\"hasMargin\":{},\"widthPt\":{},\"heightPt\":{},\"marginTopPt\":{},\"marginRightPt\":{},\"marginBottomPt\":{},\"marginLeftPt\":{},\"orientation\":\"{}\"}}",
             had_size,
             had_margin,
-            width_pt.unwrap_or(0.0),
-            height_pt.unwrap_or(0.0),
-            side(margin_top_pt),
-            side(margin_right_pt),
-            side(margin_bottom_pt),
-            side(margin_left_pt),
+            size_pt.map_or(0.0, |size| size.0),
+            size_pt.map_or(0.0, |size| size.1),
+            side(margins.top),
+            side(margins.right),
+            side(margins.bottom),
+            side(margins.left),
             orient_str,
         );
         (json, has_selectors)

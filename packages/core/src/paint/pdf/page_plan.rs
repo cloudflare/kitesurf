@@ -13,8 +13,8 @@ use wave_layout::style_extract::{BorderCollapse, BreakValue};
 use super::page_cut::{collect_landmarks, same_place, shared_cut, Landmark};
 use super::{
     collect_band_breaks_at, collect_break_intents, document_height, evict_outside_page,
-    max_printed_height, merge_break_intervals, safe_break_above, select_band_end, walk_band,
-    walk_fragments, BandClips, EVICT_PAGES, MAX_PAGES,
+    max_printed_height, merge_break_intervals, safe_break_above, select_band_end, settled_band_end,
+    walk_band, walk_fragments, BandClips, EVICT_PAGES, MAX_PAGES,
 };
 use crate::wave_doc::WaveDoc;
 
@@ -124,6 +124,10 @@ impl TableGroups {
         self.header.map_or(self.top, |header| header.bottom)
     }
 
+    fn header_guard(&self) -> Option<(f32, f32)> {
+        self.header.map(|header| (self.top, header.bottom))
+    }
+
     fn header_on_page_from(&self, y: f64) -> Option<GroupRows> {
         self.header.filter(|header| {
             y > f64::from(header.bottom) + EPSILON && y < f64::from(self.bottom) - EPSILON
@@ -160,12 +164,7 @@ impl PageLayout {
         let (node_ranges, mut guards) =
             collect_band_breaks_at(doc, (f32::NEG_INFINITY, limit), &clips);
         // A page does not end with a header that has no row under it.
-        guards.extend(
-            facts
-                .tables
-                .iter()
-                .filter_map(|table| table.header.map(|header| (table.top, header.bottom))),
-        );
+        guards.extend(facts.tables.iter().filter_map(TableGroups::header_guard));
         let contents = if facts.tables.is_empty() {
             Vec::new()
         } else {
@@ -311,7 +310,7 @@ impl BandPlanner {
             .layout
             .tables
             .iter()
-            .filter_map(|table| table.header.map(|header| (table.top, header.bottom)))
+            .filter_map(TableGroups::header_guard)
             .filter(|&(top, bottom)| top < band.1 as f32 && bottom > band.0 as f32)
             .collect();
         let (headers, header_height) = self.layout.headers_from(self.y, page_height);
@@ -319,22 +318,9 @@ impl BandPlanner {
         let clips = &self.clips;
         let mut band_end =
             |y: f64, room: f64| band_end_near(doc, layout, clips, y, room, &table_guards);
-        let (end, mut footers) =
+        let (end, footers) =
             layout.end_and_footers(self.y, page_height, header_height, &mut band_end);
-        let main = PagePart {
-            rows: (self.y, end),
-            columns: (0.0, size.width as f32),
-            place: header_height,
-        };
-        for footer in &mut footers {
-            footer.place += main.bottom();
-        }
-        let mut page = PlannedPage {
-            width: size.width,
-            main,
-            headers,
-            footers,
-        };
+        let mut page = assemble_page(size, self.y, end, header_height, headers, footers);
         if page.repeats_groups() {
             for part in page.headers.iter_mut().chain(&mut page.footers) {
                 shape_rows(doc, part.rows.0, part.rows.1);
@@ -430,6 +416,31 @@ fn merged_span_containing(
     Some((lo, hi))
 }
 
+/// Joins a page's parts and puts its footers below its main rows.
+fn assemble_page(
+    size: PageSize,
+    y: f64,
+    end: f64,
+    header_height: f64,
+    headers: Vec<PagePart>,
+    mut footers: Vec<PagePart>,
+) -> PlannedPage {
+    let main = PagePart {
+        rows: (y, end),
+        columns: (0.0, size.width as f32),
+        place: header_height,
+    };
+    for footer in &mut footers {
+        footer.place += main.bottom();
+    }
+    PlannedPage {
+        width: size.width,
+        main,
+        headers,
+        footers,
+    }
+}
+
 /// `select_band_end` for a band planner, shaping lines only near the rows it asks about.
 fn band_end_near(
     doc: &mut WaveDoc,
@@ -440,14 +451,8 @@ fn band_end_near(
     table_guards: &[(f32, f32)],
 ) -> f64 {
     let y_ideal = (y_cur + room).min(layout.total_height);
-    let first_forced = layout.forced.partition_point(|&f| f as f64 <= y_cur + 1.0);
-    if let Some(&f) = layout.forced.get(first_forced) {
-        if (f as f64) < y_ideal - 0.5 {
-            return f as f64;
-        }
-    }
-    if y_ideal >= layout.total_height {
-        return layout.total_height;
+    if let Some(settled) = settled_band_end(y_cur, y_ideal, layout.total_height, &layout.forced) {
+        return settled;
     }
     let floor = (y_cur + 1.0) as f32;
     let mut spans: SmallVec<[(f32, f32); 8]> = SmallVec::new();
@@ -640,10 +645,10 @@ pub(crate) fn plan_pages(doc: &mut WaveDoc, sizes: &PageSizes) -> Vec<PlannedPag
             break;
         }
         let page_height = f64::from(size.height);
-        let (mut headers, header_height) = layout.headers_from(y, page_height);
+        let (headers, header_height) = layout.headers_from(y, page_height);
         let mut band_end =
             |y: f64, room: f64| layout.band_end(y, room, &layout.unbreakable, &layout.guards);
-        let (mut end, mut footers) =
+        let (mut end, footers) =
             layout.end_and_footers(y, page_height, header_height, &mut band_end);
         let next = layout_of(sizes.of_page(pages.len() + 1));
         let is_last = end >= layout.total_height;
@@ -652,23 +657,11 @@ pub(crate) fn plan_pages(doc: &mut WaveDoc, sizes: &PageSizes) -> Vec<PlannedPag
             let lowest = y + page_height / 2.0;
             end = shared_cut(&layout.landmarks, &next.landmarks, end, lowest);
         }
-        let main = PagePart {
-            rows: (y, end),
-            columns: (0.0, size.width as f32),
-            place: header_height,
-        };
-        for footer in &mut footers {
-            footer.place += main.bottom();
-        }
-        for part in headers.iter_mut().chain(&mut footers) {
+        let mut page = assemble_page(size, y, end, header_height, headers, footers);
+        for part in page.headers.iter_mut().chain(&mut page.footers) {
             layout.widen(part, &layout.contents);
         }
-        pages.push(PlannedPage {
-            width: size.width,
-            main,
-            headers,
-            footers,
-        });
+        pages.push(page);
         if is_last {
             break;
         }

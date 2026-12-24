@@ -293,50 +293,52 @@ pub(crate) struct BandClips {
 }
 
 impl BandClips {
+    fn contains(&self, view: LayoutView<'_>, piece: Piece) -> bool {
+        view.box_id(piece)
+            .is_some_and(|box_id| self.boxes.contains(&box_id))
+    }
+
     pub(crate) fn collect(doc: &WaveDoc) -> Self {
         let view = doc.layout.view();
-        let mut boxes: FxHashSet<BoxId> = FxHashSet::default();
+        let mut clips = Self::default();
         let mut clipped = false;
         walk_fragments(view, &mut |piece, _| {
             if !view.clips_overflow(piece) {
                 return;
             }
             clipped = true;
-            if view.box_id(piece).is_some_and(|id| boxes.contains(&id)) {
+            if clips.contains(view, piece) {
                 return;
             }
             let mut child = piece;
-            let mut child_box = view.box_id(child);
-            loop {
-                let Some(box_id) = child_box else { break };
-                if !boxes.insert(box_id) {
+            while let Some(box_id) = view.box_id(child) {
+                if !clips.boxes.insert(box_id) {
                     break;
                 }
                 let Some(parent) = view.parent(child) else {
                     break;
                 };
                 child = parent;
-                child_box = view.box_id(child);
             }
         });
-        if !clipped || boxes.is_empty() {
+        if !clipped || clips.boxes.is_empty() {
             return Self::default();
         }
-        let mut specials: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         walk_fragments(view, &mut |piece, _| {
-            if !view.box_id(piece).is_some_and(|id| boxes.contains(&id)) {
+            if !clips.contains(view, piece) {
                 return;
             }
             for child in view.children(piece) {
-                if view.box_id(child).is_some_and(|id| boxes.contains(&id)) {
-                    specials
+                if clips.contains(view, child) {
+                    clips
+                        .specials
                         .entry(piece.index())
                         .or_default()
                         .push(child.index());
                 }
             }
         });
-        Self { boxes, specials }
+        clips
     }
 
     fn is_unbounded(&self, view: LayoutView<'_>, piece: Piece) -> bool {
@@ -356,9 +358,7 @@ impl BandClips {
             let child = view.piece(id);
             view.parent(child) == Some(parent)
                 && view.border_box(child).is_some()
-                && view
-                    .box_id(child)
-                    .is_some_and(|id| self.boxes.contains(&id))
+                && self.contains(view, child)
         })
     }
 }
@@ -540,6 +540,22 @@ fn document_height(doc: &WaveDoc) -> f64 {
     f64::from(max_bottom)
 }
 
+/// The forced break or document end that settles a band end, if any.
+pub(super) fn settled_band_end(
+    y_cur: f64,
+    y_ideal: f64,
+    total_height: f64,
+    forced_breaks: &[f32],
+) -> Option<f64> {
+    let first_forced = forced_breaks.partition_point(|&f| f as f64 <= y_cur + 1.0);
+    if let Some(&f) = forced_breaks.get(first_forced) {
+        if (f as f64) < y_ideal - 0.5 {
+            return Some(f as f64);
+        }
+    }
+    (y_ideal >= total_height).then_some(total_height)
+}
+
 fn select_band_end(
     y_cur: f64,
     total_height: f64,
@@ -550,14 +566,8 @@ fn select_band_end(
     orphan_guards: &[(f32, f32)],
 ) -> f64 {
     let y_ideal = (y_cur + page_height).min(total_height);
-    let first_forced = forced_breaks.partition_point(|&f| f as f64 <= y_cur + 1.0);
-    if let Some(&f) = forced_breaks.get(first_forced) {
-        if (f as f64) < y_ideal - 0.5 {
-            return f as f64;
-        }
-    }
-    if y_ideal >= total_height {
-        return total_height;
+    if let Some(settled) = settled_band_end(y_cur, y_ideal, total_height, forced_breaks) {
+        return settled;
     }
     let progress_floor = (y_cur + 1.0) as f32;
     let y1 = safe_break_above(author_unbreakable, y_ideal as f32, progress_floor);
