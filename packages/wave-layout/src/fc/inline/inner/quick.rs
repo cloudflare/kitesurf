@@ -453,7 +453,7 @@ pub(super) struct QuickStyle {
     spacing_trim: bool,
     features: ShapeFeatures,
     /// Font choices by the first byte of a piece.
-    picks: Vec<FontPick>,
+    picks: [FontPick; 128],
     /// Font choices by the first character of a piece that is not ASCII.
     wide_picks: Vec<(u32, FontPick)>,
     /// Part metrics by font key (0 for none, index + 1 otherwise).
@@ -1187,7 +1187,7 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
                 extra_features: Box::new([]),
                 language: None,
             },
-            picks: Vec::new(),
+            picks: [UNRESOLVED; 128],
             wide_picks: Vec::new(),
             metrics: Vec::new(),
         };
@@ -1257,7 +1257,7 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
         anywhere: style.overflow_wrap == OverflowWrap::Anywhere && style.white_space.allows_wrap(),
         spacing_trim: style.text_spacing_trim(),
         features: shape_features_for(style),
-        picks: vec![UNRESOLVED; 128],
+        picks: [UNRESOLVED; 128],
         wide_picks: Vec::new(),
         metrics: vec![(
             primary_key,
@@ -1336,11 +1336,13 @@ pub(super) fn resolve_pick(
     qs_index: u32,
     ch: char,
 ) -> (i32, f32) {
-    let style = boxes.style_by_id(style_id);
-    let qs = &mut quick.style_list[qs_index as usize];
     let code = ch as u32;
+    let index = code as usize;
+    let Some(qs) = quick.style_list.get_mut(qs_index as usize) else {
+        return (-1, 0.0);
+    };
     let pick = if code < 128 {
-        qs.picks[code as usize]
+        qs.picks[index]
     } else {
         qs.wide_picks
             .iter()
@@ -1350,6 +1352,7 @@ pub(super) fn resolve_pick(
     if pick.font != -2 {
         return (pick.font, pick.weight);
     }
+    let style = boxes.style_by_id(style_id);
     let mut buf = [0u8; 4];
     let base = ch.encode_utf8(&mut buf);
     let resolved = choose_font(
@@ -1366,7 +1369,7 @@ pub(super) fn resolve_pick(
     };
     let pick = FontPick { font, weight };
     if code < 128 {
-        qs.picks[code as usize] = pick;
+        qs.picks[index] = pick;
     } else {
         qs.wide_picks.push((code, pick));
     }
@@ -1755,7 +1758,6 @@ fn measure_segment<const RARE: bool>(
     if RARE {
         quick.rare_facts = RareFacts::default();
     }
-    let style = boxes.style_by_id(style_id);
     let (font, weight) = match face {
         Some(face) => face,
         None => {
@@ -1774,18 +1776,18 @@ fn measure_segment<const RARE: bool>(
         }
     };
     let font_key = if font < 0 { 0 } else { font as u32 + 1 };
-    let (known, anywhere, spacing_trim, shape_key) = {
-        let qs = &quick.style_list[qs_index as usize];
-        (
-            qs.metrics.iter().find(|entry| entry.0 == font_key).copied(),
-            qs.anywhere,
-            qs.spacing_trim,
-            qs.shape_key,
-        )
+    let Some(qs) = quick.style_list.get(qs_index as usize) else {
+        return None;
     };
+    let (known, anywhere, spacing_trim, shape_key) = (
+        qs.metrics.iter().find(|entry| entry.0 == font_key).copied(),
+        qs.anywhere,
+        qs.spacing_trim,
+        qs.shape_key,
+    );
     let (over, under, line_height) = match known {
         Some((_, over, under, line_height)) => (over, under, line_height),
-        None => segment_metrics(quick, text, style, qs_index, font_key),
+        None => segment_metrics(quick, text, boxes.style_by_id(style_id), qs_index, font_key),
     };
     let generation = text.fonts.generation();
     let mut key = fnv_bytes(0xcbf2_9ce4_8422_2325, &generation.to_le_bytes());
@@ -1828,7 +1830,7 @@ fn measure_segment<const RARE: bool>(
             facts.punct_first = punct_first;
             facts.punct_last = punct_last;
             facts.trim_cap = if punct_first != 0 || punct_last != 0 {
-                style.font_size * 0.5
+                boxes.style_by_id(style_id).font_size * 0.5
             } else {
                 0.0
             };

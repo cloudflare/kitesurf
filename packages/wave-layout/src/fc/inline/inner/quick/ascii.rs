@@ -12,6 +12,7 @@ const LAST: u8 = 0x7E;
 const COUNT: usize = (LAST - FIRST + 1) as usize;
 const PAIR_WORDS: usize = (COUNT * COUNT).div_ceil(64);
 const MAX_LUTS: usize = 64;
+const MAX_FACES: usize = 16;
 const PROBE_ALPHABET: &str =
     " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
 const PROBE_TEXT: &str =
@@ -43,6 +44,165 @@ struct LutKey {
     ligatures: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FaceKey {
+    font_id: u32,
+    face_index: u32,
+    font_generation: u32,
+    weight_bits: u32,
+    optical_size: bool,
+    kerning: bool,
+    ligatures: bool,
+}
+
+/// Pair interaction verdicts and neutral neighbours, shared by every size of one face.
+#[derive(Debug)]
+struct FaceEntry {
+    key: FaceKey,
+    /// One bit per ordered pair of printable ASCII bytes already probed.
+    checked: [u64; PAIR_WORDS],
+    /// One bit per ordered pair that shapes differently together than apart.
+    interacts: [u64; PAIR_WORDS],
+    /// Neutral neighbour before a character, 0 unknown, 0xff none found.
+    neutral_before: [u8; COUNT],
+    /// Neutral neighbour after a character, 0 unknown, 0xff none found.
+    neutral_after: [u8; COUNT],
+    /// Reusable buffers of the pair probe, so a probe allocates nothing.
+    joined: ShapedBuffer,
+    apart: ShapedBuffer,
+}
+
+impl FaceEntry {
+    fn new(key: FaceKey) -> Self {
+        Self {
+            key,
+            checked: [0; PAIR_WORDS],
+            interacts: [0; PAIR_WORDS],
+            neutral_before: [0; COUNT],
+            neutral_after: [0; COUNT],
+            joined: ShapedBuffer::default(),
+            apart: ShapedBuffer::default(),
+        }
+    }
+
+    /// Whether the pair shapes differently together than apart, probed once per face.
+    fn pair_interacts(
+        &mut self,
+        shaper: &mut Shaper,
+        params: &ShapeRunParams<'_>,
+        first: u8,
+        second: u8,
+    ) -> bool {
+        let bit = usize::from(first - FIRST) * COUNT + usize::from(second - FIRST);
+        let (word, mask) = (bit / 64, 1u64 << (bit % 64));
+        if self.checked[word] & mask == 0 {
+            let interacts = self.shape_interacts(shaper, params, first, second);
+            self.checked[word] |= mask;
+            if interacts {
+                self.interacts[word] |= mask;
+            }
+            return interacts;
+        }
+        self.interacts[word] & mask != 0
+    }
+
+    /// Shape the pair joined and apart, as the shaper's own pair check does.
+    fn shape_interacts(
+        &mut self,
+        shaper: &mut Shaper,
+        params: &ShapeRunParams<'_>,
+        first: u8,
+        second: u8,
+    ) -> bool {
+        if first == b' ' || second == b' ' {
+            let pair = [first, second];
+            let Ok(text) = std::str::from_utf8(&pair) else {
+                return true;
+            };
+            return shaper.graphemes_interact(*params, &text[..1], &text[1..]);
+        }
+        let features = ShapeFeatures::default();
+        let joined_bytes = [first, second];
+        let first_bytes = [first];
+        let second_bytes = [second];
+        let (Ok(joined_text), Ok(first_text), Ok(second_text)) = (
+            std::str::from_utf8(&joined_bytes),
+            std::str::from_utf8(&first_bytes),
+            std::str::from_utf8(&second_bytes),
+        ) else {
+            return true;
+        };
+        let joined_params = ShapeRunParams {
+            text: joined_text,
+            source_offset: 0,
+            word_spacing: 1.0,
+            ..*params
+        };
+        let first_params = ShapeRunParams {
+            text: first_text,
+            source_offset: 0,
+            word_spacing: 1.0,
+            ..*params
+        };
+        let second_params = ShapeRunParams {
+            text: second_text,
+            source_offset: 1,
+            word_spacing: 1.0,
+            ..*params
+        };
+        let (joined, apart) = (&mut self.joined, &mut self.apart);
+        joined.clear();
+        apart.clear();
+        shaper.shape_run_with_features(joined_params, &features, joined);
+        shaper.shape_run_with_features(first_params, &features, apart);
+        shaper.shape_run_with_features(second_params, &features, apart);
+        for glyph in joined.glyphs.iter_mut().chain(apart.glyphs.iter_mut()) {
+            glyph.flags = 0;
+        }
+        joined.glyphs != apart.glyphs
+    }
+
+    /// A printable non-space byte that shapes apart from a character on the given side.
+    fn neutral_neighbor(
+        &mut self,
+        shaper: &mut Shaper,
+        params: &ShapeRunParams<'_>,
+        ch: u8,
+        before: bool,
+    ) -> Option<u8> {
+        let index = usize::from(ch - FIRST);
+        let slot = if before {
+            self.neutral_before[index]
+        } else {
+            self.neutral_after[index]
+        };
+        if slot == 0 {
+            let mut found = u8::MAX;
+            for candidate in FIRST..=LAST {
+                if candidate == b' ' || candidate == ch {
+                    continue;
+                }
+                let (left, right) = if before {
+                    (candidate, ch)
+                } else {
+                    (ch, candidate)
+                };
+                if !self.pair_interacts(shaper, params, left, right) {
+                    found = candidate;
+                    break;
+                }
+            }
+            if before {
+                self.neutral_before[index] = found;
+            } else {
+                self.neutral_after[index] = found;
+            }
+            return (found != u8::MAX).then_some(found);
+        }
+        (slot != u8::MAX).then_some(slot)
+    }
+}
+
 /// Exact scaled advances of one interacting pair, from shaping the pair alone.
 #[derive(Clone, Copy, Debug)]
 struct PairKern {
@@ -57,18 +217,15 @@ struct PairKern {
 #[derive(Debug)]
 struct AsciiEntry {
     key: LutKey,
+    face: usize,
     /// None when the font is not additive over ASCII, so later runs skip the probes.
     lut: Option<AsciiAdvanceLut>,
-    /// One bit per ordered pair of printable ASCII bytes checked with no advance effect.
+    /// One bit per interacting pair resolved with no advance effect at this size.
     verified: [u64; PAIR_WORDS],
-    /// One bit per ordered pair of printable ASCII bytes accepted as a kerning pair.
+    /// One bit per interacting pair accepted as a kerning pair at this size.
     kerned: [u64; PAIR_WORDS],
     /// Interacting pairs resolved once: additive kerning, or None to leave them to shaping.
     pairs: FxHashMap<u16, Option<PairKern>>,
-    /// Neutral neighbour before a character, 0 unknown, 0xff none found.
-    neutral_before: [u8; COUNT],
-    /// Neutral neighbour after a character, 0 unknown, 0xff none found.
-    neutral_after: [u8; COUNT],
 }
 
 /// ASCII advance tables of one layout pass, invalidated when the font registry changes.
@@ -76,6 +233,7 @@ struct AsciiEntry {
 pub(super) struct AsciiLuts {
     generation: u32,
     entries: Vec<AsciiEntry>,
+    faces: Vec<FaceEntry>,
 }
 
 impl AsciiLuts {
@@ -93,19 +251,34 @@ impl AsciiLuts {
         if !usable(params, features, context) {
             return None;
         }
-        let text = params.text;
-        let bytes = text.as_bytes();
+        let bytes = params.text.as_bytes();
         if self.generation != params.font_generation {
             self.generation = params.font_generation;
             self.entries.clear();
+            self.faces.clear();
         }
+        let face_key = face_key_of(params);
+        let face_index = match self.faces.iter().position(|face| face.key == face_key) {
+            Some(index) => index,
+            None => {
+                if self.faces.len() >= MAX_FACES {
+                    self.faces.clear();
+                    self.entries.clear();
+                }
+                self.faces.push(FaceEntry::new(face_key));
+                self.faces.len() - 1
+            }
+        };
         let key = key_of(params);
         let index = match self.entries.iter().position(|entry| entry.key == key) {
             Some(index) => index,
             None => {
                 let built = build_lut(shaper, params, features, scratch);
+                let face = &mut self.faces[face_index];
                 let lut = match built {
-                    Some(lut) if probes_ok(shaper, params, features, &lut, scratch) => Some(lut),
+                    Some(lut) if probes_ok(shaper, params, features, &lut, face, scratch) => {
+                        Some(lut)
+                    }
                     _ => None,
                 };
                 if self.entries.len() >= MAX_LUTS {
@@ -113,12 +286,11 @@ impl AsciiLuts {
                 }
                 self.entries.push(AsciiEntry {
                     key,
+                    face: face_index,
                     lut,
                     verified: [0; PAIR_WORDS],
                     kerned: [0; PAIR_WORDS],
                     pairs: FxHashMap::default(),
-                    neutral_before: [0; COUNT],
-                    neutral_after: [0; COUNT],
                 });
                 self.entries.len() - 1
             }
@@ -127,9 +299,15 @@ impl AsciiLuts {
         let Some(lut) = entry.lut.as_ref() else {
             return None;
         };
+        let face_index = entry.face;
+        let face = &mut self.faces[face_index];
         let mut has_kern = false;
-        for (offset, window) in bytes.windows(2).enumerate() {
-            let bit = usize::from(window[0] - FIRST) * COUNT + usize::from(window[1] - FIRST);
+        for window in bytes.windows(2) {
+            let (first, second) = (window[0], window[1]);
+            if !face.pair_interacts(shaper, params, first, second) {
+                continue;
+            }
+            let bit = usize::from(first - FIRST) * COUNT + usize::from(second - FIRST);
             let (word, mask) = (bit / 64, 1u64 << (bit % 64));
             if entry.verified[word] & mask != 0 {
                 continue;
@@ -138,42 +316,25 @@ impl AsciiLuts {
                 has_kern = true;
                 continue;
             }
-            if shaper.graphemes_interact(
-                *params,
-                &text[offset..offset + 1],
-                &text[offset + 1..offset + 2],
-            ) {
-                let pair = u16::from(window[0]) << 8 | u16::from(window[1]);
-                let cached = entry.pairs.get(&pair).copied();
-                let kern = match cached {
-                    Some(kern) => kern,
-                    None => {
-                        let built = build_pair(
-                            shaper,
-                            params,
-                            features,
-                            lut,
-                            window[0],
-                            window[1],
-                            scratch,
-                            &mut entry.neutral_before,
-                            &mut entry.neutral_after,
-                        );
-                        entry.pairs.insert(pair, built);
-                        built
-                    }
-                };
-                let Some(kern) = kern else {
-                    return None;
-                };
-                if kern.flags == 0 {
-                    entry.verified[word] |= mask;
-                } else {
-                    entry.kerned[word] |= mask;
-                    has_kern = true;
+            let pair = u16::from(first) << 8 | u16::from(second);
+            let cached = entry.pairs.get(&pair).copied();
+            let kern = match cached {
+                Some(kern) => kern,
+                None => {
+                    let built =
+                        build_pair(shaper, params, features, lut, first, second, scratch, face);
+                    entry.pairs.insert(pair, built);
+                    built
                 }
-            } else {
+            };
+            let Some(kern) = kern else {
+                return None;
+            };
+            if kern.flags == 0 {
                 entry.verified[word] |= mask;
+            } else {
+                entry.kerned[word] |= mask;
+                has_kern = true;
             }
         }
         if has_kern {
@@ -204,6 +365,18 @@ fn usable(
             .text
             .bytes()
             .all(|byte| (FIRST..=LAST).contains(&byte))
+}
+
+fn face_key_of(params: &ShapeRunParams<'_>) -> FaceKey {
+    FaceKey {
+        font_id: params.font_id,
+        face_index: params.face_index,
+        font_generation: params.font_generation,
+        weight_bits: params.options.weight.to_bits(),
+        optical_size: params.options.optical_size,
+        kerning: params.options.kerning,
+        ligatures: params.options.ligatures,
+    }
 }
 
 fn key_of(params: &ShapeRunParams<'_>) -> LutKey {
@@ -261,14 +434,15 @@ fn probes_ok(
     params: &ShapeRunParams<'_>,
     features: &ShapeFeatures,
     lut: &AsciiAdvanceLut,
+    face: &mut FaceEntry,
     scratch: &mut ShapedBuffer,
 ) -> bool {
     PROBES.iter().all(|&(probe, strict)| {
         if strict {
-            return probe_runs_match(shaper, params, features, lut, probe, scratch);
+            return probe_runs_match(shaper, params, features, lut, probe, face, scratch);
         }
         probe_matches(shaper, params, features, lut, probe, scratch)
-            || has_pair_interaction(shaper, params, probe)
+            || has_pair_interaction(shaper, params, probe, face)
     })
 }
 
@@ -280,16 +454,16 @@ fn probe_runs_match(
     features: &ShapeFeatures,
     lut: &AsciiAdvanceLut,
     probe: &str,
+    face: &mut FaceEntry,
     scratch: &mut ShapedBuffer,
 ) -> bool {
+    if probe_matches(shaper, params, features, lut, probe, scratch) {
+        return true;
+    }
+    let bytes = probe.as_bytes();
     let mut start = 0;
-    for offset in 0..probe.len().saturating_sub(1) {
-        let interacts = shaper.graphemes_interact(
-            *params,
-            &probe[offset..offset + 1],
-            &probe[offset + 1..offset + 2],
-        );
-        if !interacts {
+    for offset in 0..bytes.len().saturating_sub(1) {
+        if !face.pair_interacts(shaper, params, bytes[offset], bytes[offset + 1]) {
             continue;
         }
         if !probe_matches(
@@ -333,14 +507,19 @@ fn probe_matches(
     advance.to_bits() == expected.to_bits()
 }
 
-fn has_pair_interaction(shaper: &mut Shaper, params: &ShapeRunParams<'_>, probe: &str) -> bool {
-    (0..probe.len().saturating_sub(1)).any(|offset| {
-        shaper.graphemes_interact(
-            *params,
-            &probe[offset..offset + 1],
-            &probe[offset + 1..offset + 2],
-        )
-    })
+fn has_pair_interaction(
+    shaper: &mut Shaper,
+    params: &ShapeRunParams<'_>,
+    probe: &str,
+    face: &mut FaceEntry,
+) -> bool {
+    let bytes = probe.as_bytes();
+    for offset in 0..bytes.len().saturating_sub(1) {
+        if face.pair_interacts(shaper, params, bytes[offset], bytes[offset + 1]) {
+            return true;
+        }
+    }
+    false
 }
 
 fn extents(lut: &AsciiAdvanceLut, bytes: &[u8], clusters: bool) -> (f32, f32, f32) {
@@ -429,8 +608,7 @@ fn build_pair(
     first: u8,
     second: u8,
     scratch: &mut ShapedBuffer,
-    neutral_before: &mut [u8; COUNT],
-    neutral_after: &mut [u8; COUNT],
+    face: &mut FaceEntry,
 ) -> Option<PairKern> {
     if first == b' ' || second == b' ' {
         return None;
@@ -449,8 +627,8 @@ fn build_pair(
         second: second_advance,
         flags,
     };
-    let before = neutral_neighbor(shaper, params, neutral_before, first, true)?;
-    let after = neutral_neighbor(shaper, params, neutral_after, second, false)?;
+    let before = face.neutral_neighbor(shaper, params, first, true)?;
+    let after = face.neutral_neighbor(shaper, params, second, false)?;
     let base_before = lut.advances[usize::from(before - FIRST)];
     let base_after = lut.advances[usize::from(after - FIRST)];
     let ok = probe_three(
@@ -537,38 +715,4 @@ fn probe_advances(
     scratch.glyphs.truncate(glyph_mark);
     scratch.runs.truncate(run_mark);
     ok
-}
-
-/// A printable non-space byte that shapes apart from `ch` on the given side.
-fn neutral_neighbor(
-    shaper: &mut Shaper,
-    params: &ShapeRunParams<'_>,
-    table: &mut [u8; COUNT],
-    ch: u8,
-    before: bool,
-) -> Option<u8> {
-    let slot = &mut table[usize::from(ch - FIRST)];
-    if *slot == 0 {
-        *slot = u8::MAX;
-        for candidate in FIRST..=LAST {
-            if candidate == b' ' || candidate == ch {
-                continue;
-            }
-            let (left, right) = if before {
-                (candidate, ch)
-            } else {
-                (ch, candidate)
-            };
-            let pair = [left, right];
-            let Ok(pair) = std::str::from_utf8(&pair) else {
-                continue;
-            };
-            if !shaper.graphemes_interact(*params, &pair[..1], &pair[1..]) {
-                *slot = candidate;
-                break;
-            }
-        }
-    }
-    let found = *slot;
-    (found != u8::MAX).then_some(found)
 }
