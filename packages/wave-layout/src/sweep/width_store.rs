@@ -155,6 +155,11 @@ impl WidthStore {
         self.used = 0;
     }
 
+    pub(super) fn shrink(&mut self) {
+        self.entries.shrink();
+        self.index.shrink_to_fit();
+    }
+
     /// Drop the entries whose node keep rejects, and compact the rest.
     pub(super) fn retain(&mut self, keep: impl Fn(NodeId) -> bool) {
         let old_entries = std::mem::take(&mut self.entries);

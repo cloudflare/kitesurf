@@ -354,6 +354,25 @@ impl BoxTree {
         *self = Self::default();
     }
 
+    /// Give back spare room that the tree's vectors and maps grew for a larger page.
+    pub fn shrink_to_fit(&mut self) {
+        self.boxes.0.shrink_to_fit();
+        self.computed_style_ids.shrink_to_fit();
+        self.meta_table.shrink_to_fit();
+        self.synthetic_texts.shrink_to_fit();
+        self.text_slices.shrink_to_fit();
+        self.pseudo_sources.shrink_to_fit();
+        self.content_images.shrink_to_fit();
+        self.first_line_boxes.shrink_to_fit();
+        self.synthetic_non_ascii.shrink_to_fit();
+        self.split_blocks.shrink_to_fit();
+        self.split_nodes.shrink_to_fit();
+        self.form_controls.shrink_to_fit();
+        self.auto_nodes.shrink_to_fit();
+        self.auto_skipped.shrink_to_fit();
+        self.auto_sizes.shrink_to_fit();
+    }
+
     /// Record an element whose computed `content-visibility` is `auto`.
     #[inline]
     pub(crate) fn record_auto_node(&mut self, node: NodeId) {

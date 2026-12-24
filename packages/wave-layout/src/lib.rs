@@ -69,6 +69,9 @@ const _: () = assert!(size_of::<FragmentId>() == 4);
 const _: () = assert!(size_of::<Option<FragmentId>>() == 4);
 const _: () = assert!(size_of::<LayoutCacheEntry>() == 24);
 
+/// Pages with more boxes than this drop the shaped inline content they keep for the next pass.
+const PREPARED_CACHE_BOXES: usize = 2048;
+
 /// Identifier of a layout box.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BoxId(NonZeroU32);
@@ -290,6 +293,12 @@ impl EvictedInlines {
         self.simple.sort_unstable_by(|a, b| a.y.total_cmp(&b.y));
         self.simple_unsorted = false;
     }
+
+    fn shrink(&mut self) {
+        self.simple.shrink_to_fit();
+        self.complex_ids.shrink();
+        self.complex_subtrees.shrink();
+    }
 }
 
 /// A dense bitset by fragment id. `slot_count` bounds every id that the tree gave out.
@@ -331,6 +340,10 @@ impl FragmentBits {
     fn is_empty(&self) -> bool {
         self.words.iter().all(|&word| word == 0)
     }
+
+    fn shrink(&mut self) {
+        self.words.shrink_to_fit();
+    }
 }
 
 /// Per-fragment answers of the `content-visibility: auto` band test at one scroll state.
@@ -354,6 +367,10 @@ impl AutoBandCache {
     fn clear(&mut self) {
         self.scroll = None;
         self.hits.clear();
+    }
+
+    fn shrink(&mut self) {
+        self.hits.shrink_to_fit();
     }
 
     /// Whether `frag`'s border box reaches the band, remembering the answer for this scroll.
@@ -849,6 +866,7 @@ impl LayoutEngine {
                     self.cache_hits = 0;
                     self.cache_misses = 0;
                     self.record_fallback = None;
+                    self.shrink_layout_scratch();
                     return &self.fragments;
                 }
                 Err(reason) => {
@@ -966,6 +984,9 @@ impl LayoutEngine {
         // and so do the caller's next steps: keeping the tree would add its size to their peaks.
         prev_fragments.clear();
         self.cache.prepared.end_pass();
+        if !self.has_laid_out || self.boxes.len() > PREPARED_CACHE_BOXES {
+            self.cache.keep_boxes(|id| Some(id));
+        }
         text.shaper.release_spare();
         self.fragments.drop_undo_log();
         self.fragments.set_root(root_frag);
@@ -986,6 +1007,7 @@ impl LayoutEngine {
         self.has_laid_out = true;
         self.last_viewport = viewport_key;
         self.last_quirks = quirks;
+        self.shrink_layout_scratch();
         &self.fragments
     }
 
@@ -2225,7 +2247,38 @@ impl LayoutEngine {
             parent_origin,
         );
         self.forget_places_around(old_id);
+        self.release_prepared_inlines();
+        text.shaper.release_spare();
         true
+    }
+
+    /// Drop shaped content that a layout outside a pass kept for reuse. The sweep never reads the
+    /// old cache; elsewhere only the recent store goes, so kept content and layouts stay.
+    fn release_prepared_inlines(&mut self) {
+        if self.records.is_some() {
+            self.cache.clear();
+        } else {
+            self.cache.prepared.end_pass();
+        }
+    }
+
+    /// Give back spare room in the layout tables and scratch maps after a pass.
+    fn shrink_layout_scratch(&mut self) {
+        self.boxes.shrink_to_fit();
+        self.first_line_sources.shrink_to_fit();
+        self.scroll_by_node.shrink_to_fit();
+        self.auto_skipped.shrink_to_fit();
+        self.auto_skipped_applied.shrink_to_fit();
+        self.auto_sizes.shrink_to_fit();
+        self.auto_forced.shrink_to_fit();
+        self.auto_scratch.shrink_to_fit();
+        self.auto_band.shrink();
+        if let Some(cache) = self.evicted_inlines.as_mut() {
+            cache.shrink();
+        }
+        if let Some(layout) = self.records.as_mut() {
+            layout.shrink();
+        }
     }
 
     /// Where the fragments are. Finding out takes one walk through the page, and what it finds

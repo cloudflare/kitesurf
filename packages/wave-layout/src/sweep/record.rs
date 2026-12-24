@@ -10,6 +10,8 @@ use rustc_hash::FxHashSet;
 use thin_vec::ThinVec;
 use wave_dom::NodeId;
 
+use super::product::RecordLayout;
+use super::walk::Records;
 use crate::geometry::PhysicalRect;
 use crate::round_grid::{snap, LAYOUT_UNIT};
 
@@ -85,6 +87,12 @@ impl CounterPieces {
         self.buffer.clear();
         self.pieces.clear();
         self.seen.clear();
+    }
+
+    pub(super) fn shrink(&mut self) {
+        self.buffer.shrink_to_fit();
+        self.pieces.shrink_to_fit();
+        self.seen.shrink_to_fit();
     }
 
     pub(super) fn len(&self) -> usize {
@@ -279,6 +287,13 @@ impl<T> Chunks<T> {
         entries * size_of::<T>() + self.chunks.capacity() * size_of::<Vec<T>>()
     }
 
+    pub(super) fn shrink(&mut self) {
+        self.chunks.shrink_to_fit();
+        for chunk in &mut self.chunks {
+            chunk.shrink_to_fit();
+        }
+    }
+
     pub(super) fn dense(&self) -> bool {
         let mut left = self.len;
         for chunk in &self.chunks {
@@ -444,6 +459,10 @@ impl<T> RecordList<T> {
     pub(super) fn entries_mut(&mut self) -> &mut ThinVec<(u32, T)> {
         &mut self.entries
     }
+
+    pub(super) fn shrink(&mut self) {
+        self.entries.shrink_to_fit();
+    }
 }
 
 /// Where a block is on the page, before and after rounding. Its children need both.
@@ -451,6 +470,33 @@ impl<T> RecordList<T> {
 pub(super) struct Origin {
     pub(super) exact: (f32, f32),
     pub(super) rounded: (f32, f32),
+}
+
+impl Records {
+    pub(super) fn shrink(&mut self) {
+        self.blocks.shrink();
+        self.paragraphs.shrink();
+        self.paragraph_overflows.shrink_to_fit();
+        self.atomics.shrink_to_fit();
+        self.atomic_ranges.shrink_to_fit();
+        self.exclusions.shrink_to_fit();
+        self.exclusion_ranges.shrink_to_fit();
+        self.positioned.shrink_to_fit();
+        self.positioned_waiting.shrink_to_fit();
+        self.margins.shrink();
+        self.captions.shrink();
+        self.borders.shrink();
+        self.counter_pieces.shrink();
+        self.live_memo.shrink_to_fit();
+        self.leaf_spaces.shrink_to_fit();
+    }
+}
+
+impl RecordLayout {
+    pub(crate) fn shrink(&mut self) {
+        self.records.shrink();
+        self.width_store.shrink();
+    }
 }
 
 impl BlockRecord {
