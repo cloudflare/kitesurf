@@ -1,0 +1,752 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use super::*;
+use crate::limits::StyleLimits;
+use SelectorParseError::*;
+
+type R<T> = Result<T, SelectorParseError>;
+
+struct ParsedCompound {
+    ops: Vec<SelectorOp>,
+    specificity: Specificity,
+    pseudo_element: Option<PseudoElement>,
+}
+
+struct Parser<'a> {
+    src: &'a str,
+    pos: usize,
+    limits: &'a StyleLimits,
+    depth: u16,
+    ops: usize,
+}
+
+pub fn parse_selector_list(input: &str, limits: &StyleLimits) -> R<SelectorList> {
+    let mut ops = 0;
+    let selectors = parse_list(input, limits, 0, &mut ops, false, false)?;
+    Ok(SelectorList { selectors })
+}
+
+fn parse_list(
+    src: &str,
+    limits: &StyleLimits,
+    depth: u16,
+    ops: &mut usize,
+    forgiving: bool,
+    relative: bool,
+) -> R<Vec<CompiledSelector>> {
+    let mut out = Vec::new();
+    for part in split_commas(src) {
+        let trimmed = part.trim();
+        match (trimmed.is_empty(), forgiving) {
+            (true, true) => continue,
+            (true, false) => return Err(Empty),
+            _ => {}
+        }
+        let mut parser = Parser {
+            src: trimmed,
+            pos: 0,
+            limits,
+            depth,
+            ops: *ops,
+        };
+        match parser.parse_complex(relative) {
+            Ok(sel) => {
+                *ops = parser.ops;
+                out.push(sel);
+            }
+            Err(e @ (TooDeep | TooManyOps)) => return Err(e),
+            Err(_) if forgiving => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if out.is_empty() && !forgiving {
+        return Err(Empty);
+    }
+    Ok(out)
+}
+
+fn split_commas(src: &str) -> Vec<&str> {
+    let bytes = src.as_bytes();
+    let (mut parts, mut start, mut index, mut depth) = (Vec::new(), 0, 0, 0i32);
+    let mut quote = None::<u8>;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(_) if byte == b'\\' => index += 1,
+            Some(q) if byte == q => quote = None,
+            Some(_) => {}
+            None => match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth -= 1,
+                b',' if depth == 0 => {
+                    parts.push(&src[start..index]);
+                    start = index + 1;
+                }
+                _ => {}
+            },
+        }
+        index += 1;
+    }
+    parts.push(&src[start..]);
+    parts
+}
+
+fn push(out: &mut ParsedCompound, op: SelectorOp, spec: Specificity) {
+    out.ops.push(op);
+    out.specificity = out.specificity.add(spec);
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.pos).copied()
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<u8> {
+        self.src.as_bytes().get(self.pos + offset).copied()
+    }
+
+    fn bump(&mut self) -> Option<u8> {
+        let byte = self.peek()?;
+        self.pos += 1;
+        Some(byte)
+    }
+
+    fn peek_char(&self) -> Option<char> {
+        self.src.get(self.pos..)?.chars().next()
+    }
+
+    fn skip_ws(&mut self) -> bool {
+        let start = self.pos;
+        while self.peek().is_some_and(|byte| byte.is_ascii_whitespace()) {
+            self.pos += 1;
+        }
+        self.pos != start
+    }
+
+    fn take_paren(&mut self) -> R<&'a str> {
+        if self.bump() != Some(b'(') {
+            return Err(UnexpectedToken);
+        }
+        let (start, mut depth, mut quote) = (self.pos, 1u32, None::<u8>);
+        while let Some(byte) = self.peek() {
+            self.pos += 1;
+            match quote {
+                Some(_) if byte == b'\\' => self.pos += 1,
+                Some(q) if byte == q => quote = None,
+                Some(_) => {}
+                None => match byte {
+                    b'"' | b'\'' => quote = Some(byte),
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Ok(&self.src[start..self.pos - 1]);
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        Err(UnexpectedEnd)
+    }
+
+    fn parse_ident(&mut self) -> R<String> {
+        let Some(first) = self.peek_char() else {
+            return Err(UnexpectedEnd);
+        };
+        if !is_ident_start(first) {
+            return Err(UnexpectedToken);
+        }
+        let mut out = String::new();
+        while let Some(ch) = self.peek_char() {
+            if ch != '\\' && !is_ident_continue(ch) {
+                break;
+            }
+            let next = if ch == '\\' {
+                self.pos += 1;
+                self.peek_char().ok_or(UnexpectedEnd)?
+            } else {
+                ch
+            };
+            out.push(next);
+            self.pos += next.len_utf8();
+        }
+        Ok(out)
+    }
+
+    fn parse_string(&mut self) -> R<String> {
+        let quote = char::from(self.bump().ok_or(UnexpectedEnd)?);
+        let mut out = String::new();
+        loop {
+            let ch = self.peek_char().ok_or(UnexpectedEnd)?;
+            self.pos += ch.len_utf8();
+            match ch {
+                c if c == quote => return Ok(out),
+                '\\' => {
+                    let next = self.peek_char().ok_or(UnexpectedEnd)?;
+                    self.pos += next.len_utf8();
+                    out.push(next);
+                }
+                '\n' => return Err(UnexpectedToken),
+                _ => out.push(ch),
+            }
+        }
+    }
+
+    fn parse_attr(&mut self) -> R<AttrSelector> {
+        self.pos += 1;
+        self.skip_ws();
+        let name = self.parse_ident()?.to_ascii_lowercase();
+        self.skip_ws();
+        let mut attr = AttrSelector {
+            name,
+            op: AttrOp::Exists,
+            value: String::new(),
+            case_insensitive: false,
+        };
+        if self.peek() != Some(b']') {
+            attr.op = match self.peek() {
+                Some(b'=') => {
+                    self.pos += 1;
+                    AttrOp::Exact
+                }
+                Some(prefix) => {
+                    let found = ATTR_OPS
+                        .iter()
+                        .find(|(p, _)| *p == prefix && self.peek_at(1) == Some(b'='));
+                    self.pos += 2;
+                    found.map(|(_, op)| *op).ok_or(UnexpectedToken)?
+                }
+                None => return Err(UnexpectedEnd),
+            };
+            self.skip_ws();
+            attr.value = match self.peek() {
+                Some(b'"') | Some(b'\'') => self.parse_string()?,
+                _ => self.parse_ident()?,
+            };
+            self.skip_ws();
+            let flag = self.peek().map(|byte| byte.to_ascii_lowercase());
+            self.pos += usize::from(matches!(flag, Some(b'i' | b's')));
+            attr.case_insensitive = flag == Some(b'i');
+            self.skip_ws();
+        }
+        if self.bump() != Some(b']') {
+            return Err(UnexpectedToken);
+        }
+        Ok(attr)
+    }
+
+    fn parse_type(&mut self, out: &mut ParsedCompound) -> R<()> {
+        let first = self.peek().ok_or(UnexpectedEnd)?;
+        let ns = match first {
+            b'|' => {
+                self.pos += 1;
+                NamespaceMatch::None
+            }
+            b'*' if self.peek_at(1) == Some(b'|') => {
+                self.pos += 2;
+                NamespaceMatch::Any
+            }
+            b'*' => {
+                self.pos += 1;
+                push(out, SelectorOp::Universal, Specificity::ZERO);
+                return Ok(());
+            }
+            _ => {
+                let prefix = self.parse_ident()?;
+                if self.peek() != Some(b'|') {
+                    push(
+                        out,
+                        SelectorOp::Tag {
+                            name: prefix,
+                            ns: NamespaceMatch::Any,
+                        },
+                        Specificity::new(0, 0, 1),
+                    );
+                    return Ok(());
+                }
+                self.pos += 1;
+                namespace_from_prefix(&prefix)
+            }
+        };
+        if self.peek() == Some(b'*') {
+            self.pos += 1;
+            if ns == NamespaceMatch::Any {
+                push(out, SelectorOp::Universal, Specificity::ZERO);
+            } else {
+                push(
+                    out,
+                    SelectorOp::Tag {
+                        name: String::new(),
+                        ns,
+                    },
+                    Specificity::new(0, 0, 1),
+                );
+            }
+            return Ok(());
+        }
+        let name = self.parse_ident()?;
+        push(out, SelectorOp::Tag { name, ns }, Specificity::new(0, 0, 1));
+        Ok(())
+    }
+
+    fn parse_compound(&mut self) -> R<ParsedCompound> {
+        let mut out = ParsedCompound {
+            ops: Vec::new(),
+            specificity: Specificity::ZERO,
+            pseudo_element: None,
+        };
+        while let Some(byte) = self.peek() {
+            match byte {
+                b'#' | b'.' => {
+                    self.pos += 1;
+                    let name = self.parse_ident()?;
+                    let (op, spec) = match byte {
+                        b'#' => (SelectorOp::Id(name), Specificity::new(1, 0, 0)),
+                        _ => (SelectorOp::Class(name), Specificity::new(0, 1, 0)),
+                    };
+                    push(&mut out, op, spec);
+                }
+                b'[' => {
+                    let attr = self.parse_attr()?;
+                    push(&mut out, SelectorOp::Attr(attr), Specificity::new(0, 1, 0));
+                }
+                b':' => self.parse_pseudo(&mut out)?,
+                b'*' | b'|' => self.parse_type(&mut out)?,
+                _ if is_ident_start_byte(byte) => self.parse_type(&mut out)?,
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_pseudo(&mut self, out: &mut ParsedCompound) -> R<()> {
+        self.pos += 1;
+        let double = self.peek() == Some(b':');
+        self.pos += usize::from(double);
+        let name = self.parse_ident()?.to_ascii_lowercase();
+        if double
+            || matches!(
+                name.as_str(),
+                "before" | "after" | "first-line" | "first-letter"
+            )
+        {
+            return self.parse_pseudo_element(&name, out);
+        }
+        let (op, spec) = self.parse_pseudo_class(&name)?;
+        push(out, op, spec);
+        Ok(())
+    }
+
+    fn parse_pseudo_element(&mut self, name: &str, out: &mut ParsedCompound) -> R<()> {
+        if name == "part" {
+            let part = self.take_paren()?.trim().to_owned();
+            if part.is_empty() {
+                return Err(UnexpectedToken);
+            }
+            push(out, SelectorOp::Part(part), Specificity::new(0, 0, 1));
+            out.pseudo_element = Some(PseudoElement::Part);
+            return Ok(());
+        }
+        let element = PSEUDO_ELEMENTS
+            .iter()
+            .find(|(entry, _)| *entry == name)
+            .map(|(_, element)| *element)
+            .ok_or(UnknownPseudoElement)?;
+        out.pseudo_element = Some(element);
+        out.specificity = out.specificity.add(Specificity::new(0, 0, 1));
+        Ok(())
+    }
+
+    fn parse_pseudo_class(&mut self, name: &str) -> R<(SelectorOp, Specificity)> {
+        let one = Specificity::new(0, 1, 0);
+        if let Some(op) = simple_pseudo(name) {
+            return Ok((op, one));
+        }
+        match name {
+            "is" | "where" => {
+                let list = self.parse_nested(true)?;
+                let spec = if name == "where" {
+                    Specificity::ZERO
+                } else {
+                    max_specificity(&list)
+                };
+                Ok((SelectorOp::Is(list), spec))
+            }
+            "not" => {
+                let list = self.parse_nested(false)?;
+                let spec = max_specificity(&list);
+                Ok((SelectorOp::Not(list), spec))
+            }
+            "has" => {
+                let list = self.parse_relative()?;
+                let spec = max_specificity(&list);
+                Ok((SelectorOp::Has(list), spec))
+            }
+            "nth-child" => self.parse_nth(NthKind::Child, true),
+            "nth-last-child" => self.parse_nth(NthKind::LastChild, true),
+            "nth-of-type" => self.parse_nth(NthKind::OfType, false),
+            "nth-last-of-type" => self.parse_nth(NthKind::LastOfType, false),
+            "lang" => {
+                let lang = self
+                    .take_paren()?
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_ascii_lowercase();
+                if lang.is_empty() {
+                    return Err(UnexpectedToken);
+                }
+                Ok((SelectorOp::Pseudo(PseudoClass::Lang(lang)), one))
+            }
+            "host" if self.peek() != Some(b'(') => {
+                Ok((SelectorOp::Pseudo(PseudoClass::Host(None)), one))
+            }
+            "host" | "host-context" => {
+                let list = self.parse_nested(false)?;
+                let spec = one.add(max_specificity(&list));
+                let pseudo = if name == "host" {
+                    PseudoClass::Host(Some(list))
+                } else {
+                    PseudoClass::HostContext(list)
+                };
+                Ok((SelectorOp::Pseudo(pseudo), spec))
+            }
+            _ => Err(UnknownPseudoClass),
+        }
+    }
+
+    fn parse_nth(&mut self, kind: NthKind, allow_of: bool) -> R<(SelectorOp, Specificity)> {
+        let content = self.take_paren()?;
+        let (anb_part, of_part) = split_nth_of(content);
+        let anb = parse_an_plus_b(anb_part.trim())?;
+        let mut spec = Specificity::new(0, 1, 0);
+        let of = match of_part {
+            Some(rest) => {
+                if !allow_of {
+                    return Err(UnexpectedToken);
+                }
+                let limits = self.limits;
+                let depth = self.depth.saturating_add(1);
+                let list = parse_list(rest.trim(), limits, depth, &mut self.ops, false, false)?;
+                spec = spec.add(max_specificity(&list));
+                Some(list)
+            }
+            None => None,
+        };
+        Ok((SelectorOp::Pseudo(PseudoClass::Nth { kind, anb, of }), spec))
+    }
+
+    fn parse_nested(&mut self, forgiving: bool) -> R<Vec<CompiledSelector>> {
+        let content = self.take_paren()?;
+        let limits = self.limits;
+        let depth = self.depth.saturating_add(1);
+        let list = parse_list(content, limits, depth, &mut self.ops, forgiving, false)?;
+        if list.is_empty() {
+            return Err(UnexpectedToken);
+        }
+        Ok(list)
+    }
+
+    fn parse_relative(&mut self) -> R<Vec<CompiledSelector>> {
+        let content = self.take_paren()?;
+        let limits = self.limits;
+        let depth = self.depth.saturating_add(1);
+        parse_list(content, limits, depth, &mut self.ops, false, true)
+    }
+
+    fn relative_comb(&mut self) -> Combinator {
+        let comb = match self.peek() {
+            Some(b'>') => Combinator::Child,
+            Some(b'+') => Combinator::NextSibling,
+            Some(b'~') => Combinator::SubsequentSibling,
+            _ => Combinator::Descendant,
+        };
+        self.pos += usize::from(matches!(self.peek(), Some(b'>' | b'+' | b'~')));
+        comb
+    }
+
+    fn parse_complex(&mut self, relative: bool) -> R<CompiledSelector> {
+        if self.depth > self.limits.max_selector_depth {
+            return Err(TooDeep);
+        }
+        self.skip_ws();
+        let leading = if relative {
+            Some(self.relative_comb())
+        } else {
+            None
+        };
+        self.skip_ws();
+        let (mut compounds, mut combinators) = (Vec::new(), Vec::new());
+        loop {
+            let compound = self.parse_compound()?;
+            if compound.ops.is_empty() && compound.pseudo_element.is_none() {
+                return Err(UnexpectedToken);
+            }
+            compounds.push(compound);
+            let had_ws = self.skip_ws();
+            let Some(byte) = self.peek() else {
+                break;
+            };
+            let comb = match byte {
+                b',' | b')' => break,
+                b'>' => Combinator::Child,
+                b'+' => Combinator::NextSibling,
+                b'~' => Combinator::SubsequentSibling,
+                _ if had_ws => Combinator::Descendant,
+                _ => return Err(UnexpectedToken),
+            };
+            self.pos += usize::from(matches!(byte, b'>' | b'+' | b'~'));
+            combinators.push(comb);
+            self.skip_ws();
+        }
+        if self.pos < self.src.len() {
+            return Err(UnexpectedToken);
+        }
+        let mut ops = Vec::new();
+        let mut specificity = Specificity::ZERO;
+        for (index, compound) in compounds.iter().enumerate().rev() {
+            ops.extend(compound.ops.iter().cloned());
+            specificity = specificity.add(compound.specificity);
+            if index > 0 {
+                ops.push(SelectorOp::Combinator(combinators[index - 1]));
+            }
+        }
+        if let Some(comb) = leading {
+            ops.push(SelectorOp::Combinator(comb));
+            ops.push(SelectorOp::Anchor);
+        }
+        self.ops = self.ops.saturating_add(ops.len());
+        if self.ops > self.limits.max_selector_ops {
+            return Err(TooManyOps);
+        }
+        let pseudo_element = compounds.last().and_then(|c| c.pseudo_element);
+        let end = ops
+            .iter()
+            .position(|op| matches!(op, SelectorOp::Combinator(_)))
+            .unwrap_or(ops.len());
+        let mut features = InvalidationFeatures::default();
+        collect_features(&ops, &mut features);
+        let rightmost = rightmost_key(&ops[..end]);
+        let mask = ancestor_hash_mask(&ops);
+        Ok(CompiledSelector {
+            ops,
+            specificity,
+            rightmost,
+            pseudo_element,
+            ancestor_hash_mask: mask,
+            features,
+        })
+    }
+}
+
+const ATTR_OPS: &[(u8, AttrOp)] = &[
+    (b'~', AttrOp::Includes),
+    (b'|', AttrOp::DashMatch),
+    (b'^', AttrOp::Prefix),
+    (b'$', AttrOp::Suffix),
+    (b'*', AttrOp::Substring),
+];
+
+#[rustfmt::skip]
+const PSEUDO_ELEMENTS: &[(&str, PseudoElement)] = &[
+    ("before", PseudoElement::Before), ("after", PseudoElement::After), ("marker", PseudoElement::Marker),
+    ("first-line", PseudoElement::FirstLine), ("first-letter", PseudoElement::FirstLetter),
+    ("placeholder", PseudoElement::Placeholder), ("selection", PseudoElement::Selection), ("backdrop", PseudoElement::Backdrop),
+];
+
+#[rustfmt::skip]
+const STATE_NAMES: &[&str] = &[
+    "hover", "active", "focus", "focus-within", "focus-visible", "checked",
+    "indeterminate", "disabled", "enabled", "required", "optional", "read-only",
+    "read-write", "valid", "invalid", "user-valid", "user-invalid", "in-range",
+    "out-of-range", "link", "visited", "target", "default", "defined",
+    "fullscreen", "modal", "popover-open", "open", "placeholder-shown", "autofill",
+];
+
+#[rustfmt::skip]
+const STRUCTURAL: &[(&str, PseudoClass)] = &[
+    ("root", PseudoClass::Root), ("empty", PseudoClass::Empty), ("first-child", PseudoClass::FirstChild),
+    ("last-child", PseudoClass::LastChild), ("only-child", PseudoClass::OnlyChild),
+    ("first-of-type", PseudoClass::FirstOfType), ("last-of-type", PseudoClass::LastOfType),
+    ("only-of-type", PseudoClass::OnlyOfType), ("scope", PseudoClass::Scope), ("any-link", PseudoClass::AnyLink),
+];
+
+fn simple_pseudo(name: &str) -> Option<SelectorOp> {
+    if let Some(index) = STATE_NAMES.iter().position(|entry| *entry == name) {
+        return Some(SelectorOp::Pseudo(PseudoClass::State(ElementState(
+            1 << index,
+        ))));
+    }
+    let (_, pseudo) = STRUCTURAL.iter().find(|(entry, _)| *entry == name)?;
+    Some(SelectorOp::Pseudo((*pseudo).clone()))
+}
+
+fn max_specificity(list: &[CompiledSelector]) -> Specificity {
+    list.iter()
+        .map(|s| s.specificity)
+        .max()
+        .unwrap_or(Specificity::ZERO)
+}
+
+fn split_nth_of(src: &str) -> (&str, Option<&str>) {
+    match src.to_ascii_lowercase().find(" of ") {
+        Some(index) => (&src[..index], Some(&src[index + 4..])),
+        None => (src, None),
+    }
+}
+
+fn parse_an_plus_b(input: &str) -> R<AnPlusB> {
+    let compact: String = input
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    match compact.as_str() {
+        "odd" => Ok(AnPlusB { a: 2, b: 1 }),
+        "even" => Ok(AnPlusB { a: 2, b: 0 }),
+        _ => {
+            let Some((left, right)) = compact.split_once('n') else {
+                return Ok(AnPlusB {
+                    a: 0,
+                    b: compact.parse().map_err(|_| InvalidNth)?,
+                });
+            };
+            let a = match left {
+                "" | "+" => 1,
+                "-" => -1,
+                _ => left.parse().map_err(|_| InvalidNth)?,
+            };
+            let b = if right.is_empty() {
+                0
+            } else {
+                right.parse().map_err(|_| InvalidNth)?
+            };
+            Ok(AnPlusB { a, b })
+        }
+    }
+}
+
+fn namespace_from_prefix(prefix: &str) -> NamespaceMatch {
+    let ns = match prefix.to_ascii_lowercase().as_str() {
+        "html" => NamespaceId::Html,
+        "svg" => NamespaceId::Svg,
+        "mathml" => NamespaceId::MathMl,
+        _ => NamespaceId::Other,
+    };
+    NamespaceMatch::Id(ns)
+}
+
+fn is_ident_start(ch: char) -> bool {
+    ch == '_' || ch == '-' || ch == '\\' || !ch.is_ascii() || ch.is_ascii_alphabetic()
+}
+
+fn is_ident_continue(ch: char) -> bool {
+    is_ident_start(ch) || ch.is_ascii_digit()
+}
+
+fn is_ident_start_byte(byte: u8) -> bool {
+    is_ident_start(char::from(byte))
+}
+
+fn rightmost_key(ops: &[SelectorOp]) -> RightmostKey {
+    let mut best = (0u8, RightmostKey::Universal);
+    for op in ops {
+        let (rank, key) = match op {
+            SelectorOp::Id(id) => (4, RightmostKey::Id(id.clone())),
+            SelectorOp::Class(class) => (3, RightmostKey::Class(class.clone())),
+            SelectorOp::Attr(attr) => (2, RightmostKey::Attr(attr.name.clone())),
+            SelectorOp::Tag { name, .. } if !name.is_empty() => {
+                (1, RightmostKey::Tag(name.clone()))
+            }
+            _ => continue,
+        };
+        if rank > best.0 {
+            best = (rank, key);
+        }
+    }
+    best.1
+}
+
+fn ancestor_hash_mask(ops: &[SelectorOp]) -> [u64; 2] {
+    let mut mask = [0u64; 2];
+    let mut in_ancestors = false;
+    for op in ops {
+        match op {
+            SelectorOp::Combinator(Combinator::Child | Combinator::Descendant) => {
+                in_ancestors = true;
+            }
+            SelectorOp::Combinator(_) => break,
+            _ if !in_ancestors => {}
+            SelectorOp::Id(id) => set_mask_bit(&mut mask, hash_str(id)),
+            SelectorOp::Class(class) => set_mask_bit(&mut mask, hash_str(class)),
+            SelectorOp::Attr(attr) => set_mask_bit(&mut mask, hash_str(attr.name.as_str())),
+            SelectorOp::Tag { name, .. } if !name.is_empty() => {
+                set_mask_bit(&mut mask, hash_str(name));
+            }
+            _ => {}
+        }
+    }
+    mask
+}
+
+fn collect_features(ops: &[SelectorOp], features: &mut InvalidationFeatures) {
+    for op in ops {
+        match op {
+            SelectorOp::Id(id) => features.ids.push(id.clone()),
+            SelectorOp::Class(class) => features.classes.push(class.clone()),
+            SelectorOp::Attr(attr) => features.attrs.push(attr.name.clone()),
+            SelectorOp::Pseudo(PseudoClass::State(state)) => {
+                features.states = features.states.union(*state);
+            }
+            SelectorOp::Pseudo(PseudoClass::AnyLink) => {
+                let link = ElementState::LINK.union(ElementState::VISITED);
+                features.states = features.states.union(link);
+            }
+            SelectorOp::Pseudo(PseudoClass::Nth { of, .. }) => {
+                features.uses_structural = true;
+                if let Some(list) = of {
+                    collect_list_features(list, features);
+                }
+            }
+            SelectorOp::Pseudo(pseudo) if is_structural(pseudo) => {
+                features.uses_structural = true;
+            }
+            SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
+            | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
+                collect_list_features(list, features);
+            }
+            SelectorOp::Is(list) | SelectorOp::Not(list) => {
+                collect_list_features(list, features);
+            }
+            SelectorOp::Has(list) => {
+                features.uses_has = true;
+                collect_list_features(list, features);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_structural(pseudo: &PseudoClass) -> bool {
+    matches!(
+        pseudo,
+        PseudoClass::Root
+            | PseudoClass::Empty
+            | PseudoClass::FirstChild
+            | PseudoClass::LastChild
+            | PseudoClass::OnlyChild
+            | PseudoClass::FirstOfType
+            | PseudoClass::LastOfType
+            | PseudoClass::OnlyOfType
+    )
+}
+
+fn collect_list_features(list: &[CompiledSelector], features: &mut InvalidationFeatures) {
+    for selector in list {
+        collect_features(&selector.ops, features);
+    }
+}

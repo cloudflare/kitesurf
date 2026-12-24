@@ -1,0 +1,252 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use super::*;
+use crate::dom::{DomView, ElementState, TestDom};
+use crate::limits::StyleLimits;
+
+fn parse(input: &str) -> SelectorList {
+    parse_selector_list(input, &StyleLimits::default()).unwrap()
+}
+
+fn compile(input: &str) -> CompiledSelector {
+    let mut list = parse(input);
+    assert_eq!(list.selectors.len(), 1);
+    list.selectors.remove(0)
+}
+
+fn matches(dom: &TestDom, node: NodeId, input: &str) -> bool {
+    let selector = compile(input);
+    matches_selector(dom, node, &selector, &MatchContext::default())
+}
+
+struct Fixture {
+    dom: TestDom,
+    html: NodeId,
+    div: NodeId,
+    p1: NodeId,
+    p2: NodeId,
+    span: NodeId,
+}
+
+fn fixture() -> Fixture {
+    let mut dom = TestDom::new();
+    let html = dom.create_element("html");
+    dom.append_child(dom.root(), html);
+    let body = dom.create_element("body");
+    dom.append_child(html, body);
+    let div = dom.create_element("div");
+    dom.set_attr(div, "id", "main");
+    dom.set_attr(div, "class", "parent box");
+    dom.set_attr(div, "data-x", "AbC");
+    dom.set_attr(div, "data-list", "a b c");
+    dom.set_attr(div, "data-lang", "en-US");
+    dom.append_child(body, div);
+    let p1 = dom.create_element("p");
+    dom.set_attr(p1, "class", "first");
+    dom.append_child(div, p1);
+    let p2 = dom.create_element("p");
+    dom.set_attr(p2, "class", "second");
+    dom.append_child(div, p2);
+    let span = dom.create_element("span");
+    dom.append_child(div, span);
+    Fixture {
+        dom,
+        html,
+        div,
+        p1,
+        p2,
+        span,
+    }
+}
+
+#[test]
+fn combinators_and_specificity() {
+    let f = fixture();
+    assert!(matches(&f.dom, f.p1, "div p"));
+    assert!(!matches(&f.dom, f.span, "div p"));
+    assert!(matches(&f.dom, f.div, "body > div"));
+    assert!(!matches(&f.dom, f.p1, "body > div"));
+    assert!(matches(&f.dom, f.p2, "p + p"));
+    assert!(!matches(&f.dom, f.p1, "p + p"));
+    assert!(matches(&f.dom, f.span, "p ~ span"));
+    assert!(matches(&f.dom, f.span, "p + span"));
+    assert!(!matches(&f.dom, f.span, "p.first + span"));
+    assert_eq!(
+        compile("#main .box div").specificity,
+        Specificity::new(1, 1, 1)
+    );
+    assert_eq!(
+        compile(":where(#main) .box").specificity,
+        Specificity::new(0, 1, 0)
+    );
+    assert_eq!(
+        compile(":is(#main, .box) p").specificity,
+        Specificity::new(1, 0, 1)
+    );
+    assert_eq!(
+        compile(":not(#main)").specificity,
+        Specificity::new(1, 0, 0)
+    );
+    assert_eq!(
+        compile("div::before").pseudo_element,
+        Some(PseudoElement::Before)
+    );
+    assert_eq!(
+        compile("div").rightmost,
+        RightmostKey::Tag("div".to_owned())
+    );
+    assert_eq!(
+        compile("#main").rightmost,
+        RightmostKey::Id("main".to_owned())
+    );
+    assert_eq!(
+        compile(".box").rightmost,
+        RightmostKey::Class("box".to_owned())
+    );
+    assert_eq!(
+        compile("[data-x]").rightmost,
+        RightmostKey::Attr("data-x".to_owned())
+    );
+}
+
+#[test]
+fn structural_and_nth_pseudos() {
+    let mut dom = TestDom::new();
+    let ul = dom.create_element("ul");
+    dom.append_child(dom.root(), ul);
+    let mut items = Vec::new();
+    for index in 0..5 {
+        let li = dom.create_element("li");
+        if index == 1 || index == 3 {
+            dom.set_attr(li, "class", "x");
+        }
+        dom.append_child(ul, li);
+        items.push(li);
+    }
+    assert!(matches(&dom, items[0], "li:first-child"));
+    assert!(matches(&dom, items[4], "li:last-child"));
+    assert!(!matches(&dom, items[2], "li:first-child"));
+    for (index, item) in items.iter().enumerate() {
+        let odd = index % 2 == 0;
+        assert_eq!(matches(&dom, *item, "li:nth-child(odd)"), odd);
+        assert_eq!(matches(&dom, *item, "li:nth-child(even)"), !odd);
+        assert_eq!(matches(&dom, *item, "li:nth-child(2n+1)"), odd);
+        assert_eq!(matches(&dom, *item, "li:nth-child(-n+3)"), index < 3);
+        assert_eq!(matches(&dom, *item, "li:nth-child(2 of .x)"), index == 3);
+    }
+    assert!(matches(&dom, items[1], "li:nth-child(1 of .x)"));
+    assert!(matches(&dom, items[0], "li:nth-of-type(1)"));
+    assert!(matches(&dom, items[4], "li:nth-last-child(1)"));
+    let wrap = dom.create_element("section");
+    dom.append_child(dom.root(), wrap);
+    let single = dom.create_element("p");
+    dom.append_child(wrap, single);
+    assert!(matches(&dom, single, "p:only-child"));
+}
+
+#[test]
+fn attribute_operators_and_flags() {
+    let f = fixture();
+    assert!(matches(&f.dom, f.div, "[data-x]"));
+    assert!(matches(&f.dom, f.div, "[data-x=abc i]"));
+    assert!(!matches(&f.dom, f.div, "[data-x=abc s]"));
+    assert!(!matches(&f.dom, f.div, "[data-x=abc]"));
+    assert!(matches(&f.dom, f.div, "[data-x^=Ab]"));
+    assert!(matches(&f.dom, f.div, "[data-x$=bC]"));
+    assert!(matches(&f.dom, f.div, "[data-x*=b]"));
+    assert!(matches(&f.dom, f.div, "[data-list~=b]"));
+    assert!(!matches(&f.dom, f.div, "[data-list~=z]"));
+    assert!(matches(&f.dom, f.div, "[data-lang|=en]"));
+    assert!(matches(&f.dom, f.div, "[data-lang|=en-US]"));
+    assert!(!matches(&f.dom, f.div, "[data-lang|=en-U]"));
+    assert!(!matches(&f.dom, f.p1, "[data-x]"));
+}
+
+#[test]
+fn functional_pseudos_and_scope() {
+    let f = fixture();
+    assert!(matches(&f.dom, f.p1, ":is(.first, .nope)"));
+    assert!(matches(&f.dom, f.div, ":where(#main)"));
+    assert!(matches(&f.dom, f.p2, ":not(.first)"));
+    assert!(!matches(&f.dom, f.p1, ":not(.first)"));
+    assert!(matches(&f.dom, f.div, ":has(> .first)"));
+    assert!(!matches(&f.dom, f.p1, ":has(> .first)"));
+    assert!(matches(&f.dom, f.p1, ":has(+ p)"));
+    assert!(matches(&f.dom, f.p2, ":has(~ span)"));
+    assert!(matches(&f.dom, f.p1, ":is(.first, :bogus)"));
+    assert!(matches(&f.dom, f.html, ":root"));
+    assert!(!matches(&f.dom, f.p1, ":root"));
+    let scoped = MatchContext {
+        scope_root: Some(f.div),
+        ..MatchContext::default()
+    };
+    let selector = compile(":scope > p");
+    assert!(matches_selector(&f.dom, f.p1, &selector, &scoped));
+    assert!(!matches_selector(
+        &f.dom,
+        f.p1,
+        &selector,
+        &MatchContext::default()
+    ));
+}
+
+#[test]
+fn bloom_filter_rejects_missing_ancestor_keys() {
+    let f = fixture();
+    let selector = compile("div p");
+    assert_ne!(selector.ancestor_hash_mask, [0, 0]);
+    let mut filter = AncestorFilter::new();
+    filter.push_str("span");
+    assert!(!filter.matches_mask(selector.ancestor_hash_mask));
+    let miss_ctx = MatchContext {
+        ancestor_filter: Some(filter),
+        ..MatchContext::default()
+    };
+    assert!(!matches_selector(&f.dom, f.p1, &selector, &miss_ctx));
+    let mut hit = AncestorFilter::new();
+    hit.push_str("div");
+    hit.push_str("body");
+    assert!(hit.matches_mask(selector.ancestor_hash_mask));
+    assert!(hit.may_contain(hash_str("div")));
+    assert!(!hit.may_contain(hash_str("span")));
+    let hit_ctx = MatchContext {
+        ancestor_filter: Some(hit),
+        ..MatchContext::default()
+    };
+    assert!(matches_selector(&f.dom, f.p1, &selector, &hit_ctx));
+}
+
+#[test]
+fn features_and_limits() {
+    let selector = compile("#main.box[data-x] p:hover:first-child");
+    assert_eq!(selector.features.ids, vec!["main".to_owned()]);
+    assert_eq!(selector.features.classes, vec!["box".to_owned()]);
+    assert_eq!(selector.features.attrs, vec!["data-x".to_owned()]);
+    assert!(selector.features.states.contains(ElementState::HOVER));
+    assert!(selector.features.uses_structural);
+    assert!(!selector.features.uses_has);
+    assert!(compile("div:has(.x)").features.uses_has);
+    let deep = format!("{}div{}", ":is(".repeat(80), ")".repeat(80));
+    assert_eq!(
+        parse_selector_list(&deep, &StyleLimits::default()).unwrap_err(),
+        SelectorParseError::TooDeep
+    );
+    let limits = StyleLimits {
+        max_selector_ops: 2,
+        ..StyleLimits::default()
+    };
+    assert_eq!(
+        parse_selector_list("a.b.c", &limits).unwrap_err(),
+        SelectorParseError::TooManyOps
+    );
+    assert_eq!(
+        parse_selector_list("", &StyleLimits::default()).unwrap_err(),
+        SelectorParseError::Empty
+    );
+    assert_eq!(
+        parse_selector_list("div:bogus", &StyleLimits::default()).unwrap_err(),
+        SelectorParseError::UnknownPseudoClass
+    );
+}

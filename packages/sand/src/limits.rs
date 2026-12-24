@@ -1,0 +1,48 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Security and resource bounds for parsing, selector matching, and cascade.
+
+/// Hard resource caps enforced on untrusted CSS input to prevent DoS and OOM.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StyleLimits {
+    /// Maximum nested block/function/parenthesis depth while parsing.
+    pub max_nesting_depth: u16,
+    /// Maximum tokens scanned per stylesheet or inline declaration list.
+    pub max_tokens: usize,
+    /// Maximum bytecode ops per compiled selector.
+    pub max_selector_ops: usize,
+    /// Maximum nested selector depth (:is/:not/:where/:has).
+    pub max_selector_depth: u16,
+    /// Maximum custom property var() substitution recursion depth.
+    pub max_var_depth: u16,
+    /// Maximum total tokens produced by var() expansion per property.
+    pub max_var_tokens: usize,
+    /// Maximum calc() expression tree nodes per value.
+    pub max_calc_nodes: usize,
+}
+
+impl Default for StyleLimits {
+    fn default() -> Self {
+        Self {
+            max_nesting_depth: 128,
+            max_tokens: 2_000_000,
+            max_selector_ops: 4_096,
+            max_selector_depth: 64,
+            max_var_depth: 64,
+            max_var_tokens: 65_536,
+            max_calc_nodes: 1_024,
+        }
+    }
+}
+
+/// Host-injected configuration for a Sand style engine instance.
+#[derive(Clone, Debug, Default)]
+pub struct SandConfig {
+    pub limits: StyleLimits,
+    /// Optional host-supplied user-agent stylesheet text.
+    pub ua_stylesheet: String,
+    /// Whether quirks mode parsing/matching rules are active.
+    pub quirks_mode: bool,
+}

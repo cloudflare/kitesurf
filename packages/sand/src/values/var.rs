@@ -1,0 +1,317 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! var() substitution with cycle detection and expansion budgets.
+
+use crate::limits::StyleLimits;
+use std::marker::PhantomData;
+
+/// Failure modes of var() substitution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VarError {
+    Cycle,
+    BudgetExceeded,
+    Malformed,
+}
+
+/// Substitute every var() call in input using lookup for custom property values.
+pub fn substitute_vars<'a, F>(
+    input: &str,
+    lookup: &F,
+    limits: &StyleLimits,
+) -> Result<String, VarError>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    let mut expander = Expander {
+        lookup,
+        limits,
+        stack: Vec::new(),
+        depth: 0,
+        produced: 0,
+        _marker: PhantomData,
+    };
+    let mut out = String::new();
+    expander.expand(input, &mut out, false)?;
+    Ok(out)
+}
+
+struct Expander<'l, 'a, F> {
+    lookup: &'l F,
+    limits: &'l StyleLimits,
+    stack: Vec<String>,
+    depth: usize,
+    produced: usize,
+    _marker: PhantomData<&'a str>,
+}
+
+impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
+    fn push_str(&mut self, out: &mut String, s: &str, budgeted: bool) -> Result<(), VarError> {
+        if budgeted {
+            let next = self.produced.saturating_add(s.len());
+            if next > self.limits.max_var_tokens {
+                return Err(VarError::BudgetExceeded);
+            }
+            self.produced = next;
+        }
+        out.push_str(s);
+        Ok(())
+    }
+
+    fn expand(&mut self, input: &str, out: &mut String, budgeted: bool) -> Result<(), VarError> {
+        let bytes = input.as_bytes();
+        let mut i = 0;
+        let mut chunk = 0;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if c == b'"' || c == b'\'' {
+                i = skip_quoted(bytes, i);
+                continue;
+            }
+            if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                i = skip_comment(bytes, i);
+                continue;
+            }
+            if c >= 0x80 {
+                i += match c {
+                    0xc0..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0.. => 4,
+                    _ => 1,
+                };
+                continue;
+            }
+            if !is_var_at(bytes, i) {
+                i += 1;
+                continue;
+            }
+            self.push_str(
+                out,
+                input.get(chunk..i).ok_or(VarError::Malformed)?,
+                budgeted,
+            )?;
+            let close = find_close(bytes, i + 4).ok_or(VarError::Malformed)?;
+            let inner = input.get(i + 4..close).ok_or(VarError::Malformed)?;
+            self.resolve_var(inner, out)?;
+            i = close + 1;
+            chunk = i;
+        }
+        self.push_str(
+            out,
+            input.get(chunk..).ok_or(VarError::Malformed)?,
+            budgeted,
+        )
+    }
+
+    fn resolve_var(&mut self, inner: &str, out: &mut String) -> Result<(), VarError> {
+        let (name, fallback) = split_var_args(inner)?;
+        if self.stack.iter().any(|entry| entry == name) {
+            return Err(VarError::Cycle);
+        }
+        if self.depth >= usize::from(self.limits.max_var_depth) {
+            return Err(VarError::BudgetExceeded);
+        }
+        self.produced = self.produced.saturating_add(1);
+        if self.produced > self.limits.max_var_tokens {
+            return Err(VarError::BudgetExceeded);
+        }
+        self.depth += 1;
+        let value = (self.lookup)(name);
+        let result = match value {
+            Some(value) => {
+                self.stack.push(name.to_owned());
+                let expanded = self.expand(value, out, true);
+                self.stack.pop();
+                expanded
+            }
+            None => match fallback {
+                Some(text) => self.expand(text, out, true),
+                None => Ok(()),
+            },
+        };
+        self.depth -= 1;
+        result
+    }
+}
+
+fn is_var_at(bytes: &[u8], i: usize) -> bool {
+    let prev = if i == 0 { 0 } else { bytes[i - 1] };
+    let ident = prev.is_ascii_alphanumeric() || matches!(prev, b'-' | b'_') || prev >= 0x80;
+    !ident
+        && bytes
+            .get(i..i + 4)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"var("))
+}
+
+fn split_var_args(inner: &str) -> Result<(&str, Option<&str>), VarError> {
+    let bytes = inner.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'"' || c == b'\'' {
+            i = skip_quoted(bytes, i);
+            continue;
+        }
+        if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_comment(bytes, i);
+            continue;
+        }
+        if c == b'(' {
+            depth += 1;
+        }
+        if c == b')' {
+            depth -= 1;
+        }
+        if c == b',' && depth == 0 {
+            let name = inner.get(..i).ok_or(VarError::Malformed)?.trim();
+            validate_name(name)?;
+            let fallback = inner.get(i + 1..).ok_or(VarError::Malformed)?.trim();
+            return Ok((name, Some(fallback)));
+        }
+        i += 1;
+    }
+    let name = inner.trim();
+    validate_name(name)?;
+    Ok((name, None))
+}
+
+fn validate_name(name: &str) -> Result<(), VarError> {
+    let rest = name.strip_prefix("--").ok_or(VarError::Malformed)?;
+    let bad = rest.is_empty()
+        || rest
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b',' | b'"' | b'\''));
+    if bad {
+        return Err(VarError::Malformed);
+    }
+    Ok(())
+}
+
+fn find_close(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 1u32;
+    let mut i = start;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'"' || c == b'\'' {
+            i = skip_quoted(bytes, i);
+            continue;
+        }
+        if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_comment(bytes, i);
+            continue;
+        }
+        if c == b'(' {
+            depth += 1;
+        }
+        if c == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_quoted(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn skip_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            return i + 2;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustc_hash::FxHashMap;
+
+    fn lookup_of(pairs: &[(&'static str, &'static str)]) -> FxHashMap<&'static str, &'static str> {
+        pairs.iter().copied().collect()
+    }
+
+    #[test]
+    fn substitutes_and_uses_fallbacks() {
+        let map = lookup_of(&[("--x", "10px"), ("--color", "red")]);
+        let lookup = |name: &str| map.get(name).copied();
+        let limits = StyleLimits::default();
+        let out = substitute_vars("var(--x) solid var(--color)", &lookup, &limits);
+        assert_eq!(out, Ok("10px solid red".to_owned()));
+        let fb = substitute_vars("var(--missing, 2px)", &lookup, &limits);
+        assert_eq!(fb, Ok("2px".to_owned()));
+        let nested = substitute_vars("var(--missing, var(--x))", &lookup, &limits);
+        assert_eq!(nested, Ok("10px".to_owned()));
+        let empty = substitute_vars("var(--missing)", &lookup, &limits);
+        assert_eq!(empty, Ok(String::new()));
+        let quoted = substitute_vars("\"var(--x)\"", &lookup, &limits);
+        assert_eq!(quoted, Ok("\"var(--x)\"".to_owned()));
+    }
+
+    #[test]
+    fn detects_cycles_and_bounds_expansion() {
+        let map = lookup_of(&[
+            ("--a", "var(--b)"),
+            ("--b", "var(--a)"),
+            ("--s", "var(--s)"),
+        ]);
+        let lookup = |name: &str| map.get(name).copied();
+        let limits = StyleLimits::default();
+        assert_eq!(
+            substitute_vars("var(--a)", &lookup, &limits),
+            Err(VarError::Cycle)
+        );
+        assert_eq!(
+            substitute_vars("var(--s)", &lookup, &limits),
+            Err(VarError::Cycle)
+        );
+        let mut laughs: FxHashMap<String, String> = FxHashMap::default();
+        laughs.insert("--a0".to_owned(), "x".to_owned());
+        for level in 1..10 {
+            let prev = format!("var(--a{})", level - 1);
+            laughs.insert(format!("--a{level}"), format!("{prev} {prev}"));
+        }
+        let laughs_lookup = |name: &str| laughs.get(name).map(String::as_str);
+        let small = StyleLimits {
+            max_var_tokens: 64,
+            ..StyleLimits::default()
+        };
+        let bomb = substitute_vars("var(--a9)", &laughs_lookup, &small);
+        assert_eq!(bomb, Err(VarError::BudgetExceeded));
+    }
+
+    #[test]
+    fn enforces_depth_and_name_syntax() {
+        let map = lookup_of(&[("--a", "var(--b)"), ("--b", "var(--c)"), ("--c", "1px")]);
+        let lookup = |name: &str| map.get(name).copied();
+        let limits = StyleLimits {
+            max_var_depth: 2,
+            ..StyleLimits::default()
+        };
+        let deep = substitute_vars("var(--a)", &lookup, &limits);
+        assert_eq!(deep, Err(VarError::BudgetExceeded));
+        let bad = substitute_vars("var(nope)", &lookup, &StyleLimits::default());
+        assert_eq!(bad, Err(VarError::Malformed));
+    }
+}

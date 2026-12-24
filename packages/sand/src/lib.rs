@@ -1,0 +1,23 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Single-threaded, arena-backed, Wasm-first CSS engine with zero host coupling.
+
+#![forbid(unsafe_code)]
+
+pub mod atom;
+pub mod cascade;
+pub mod computed;
+pub mod cssom;
+pub mod dom;
+pub mod limits;
+pub mod properties;
+pub mod selectors;
+pub mod syntax;
+pub mod values;
+
+pub use atom::{AtomId, AtomTable};
+pub use computed::{ComputedBox, PaintStyle, RareLayout, StyleId, StylePool};
+pub use dom::{DomView, ElementState, FontMetrics, MediaEnv, NamespaceId, NodeId};
+pub use limits::{SandConfig, StyleLimits};

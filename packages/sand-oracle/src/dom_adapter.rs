@@ -1,0 +1,273 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use rustc_hash::FxHashMap;
+use sand::atom::AtomTable;
+use sand::dom::{DomView, ElementState, MediaEnv, NamespaceId, NodeId};
+use stylo_dom::ElementState as StyloState;
+use wave_dom::element::ElementData;
+use wave_dom::{Document, NodeId as WaveNodeId, TreeLinks, Viewport};
+
+pub struct WaveDomAdapter<'a> {
+    doc: &'a Document,
+    nodes: Vec<WaveNodeId>,
+    index: FxHashMap<WaveNodeId, NodeId>,
+    atoms: AtomTable,
+    author_sheets: Vec<String>,
+}
+
+impl<'a> WaveDomAdapter<'a> {
+    pub fn new(doc: &'a Document) -> Self {
+        let root = doc.root();
+        let mut nodes = vec![root];
+        nodes.extend(
+            doc.iter_nodes()
+                .map(|(node, _)| node)
+                .filter(|n| *n != root),
+        );
+        let mut index = FxHashMap::default();
+        let mut atoms = AtomTable::new();
+        for (position, &wave_node) in nodes.iter().enumerate() {
+            index.insert(wave_node, NodeId(position as u32));
+            let Some(el) = doc.element(wave_node) else {
+                continue;
+            };
+            atoms.intern(&el.local_name);
+            if let Some(id) = el.id_str(doc.attr_pool(), doc.strings()) {
+                atoms.intern(id);
+            }
+        }
+        let author_sheets = collect_author_stylesheets(doc);
+        Self {
+            doc,
+            nodes,
+            index,
+            atoms,
+            author_sheets,
+        }
+    }
+
+    pub fn nodes(&self) -> &[WaveNodeId] {
+        &self.nodes
+    }
+
+    pub fn sand_id(&self, node: WaveNodeId) -> Option<NodeId> {
+        self.index.get(&node).copied()
+    }
+
+    pub fn author_stylesheets(&self) -> &[String] {
+        &self.author_sheets
+    }
+
+    fn wave_id(&self, node: NodeId) -> Option<WaveNodeId> {
+        self.nodes.get(node.as_usize()).copied()
+    }
+
+    fn element(&self, node: NodeId) -> Option<&'a ElementData> {
+        let wave = self.wave_id(node)?;
+        self.doc.element(wave)
+    }
+
+    fn links(&self, node: NodeId) -> Option<&'a TreeLinks> {
+        let wave = self.wave_id(node)?;
+        self.doc.links(wave)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WaveMediaEnv {
+    pub width: f32,
+    pub height: f32,
+    pub dpr: f32,
+}
+
+impl WaveMediaEnv {
+    pub fn from_viewport(viewport: Viewport) -> Self {
+        Self {
+            width: viewport.width,
+            height: viewport.height,
+            dpr: viewport.hidpi_scale,
+        }
+    }
+}
+
+impl MediaEnv for WaveMediaEnv {
+    fn viewport_width(&self) -> f32 {
+        self.width
+    }
+    fn viewport_height(&self) -> f32 {
+        self.height
+    }
+    fn device_pixel_ratio(&self) -> f32 {
+        self.dpr
+    }
+}
+
+pub fn collect_author_stylesheets(doc: &Document) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![doc.root()];
+    while let Some(node) = stack.pop() {
+        if is_style_element(doc, node) {
+            out.push(wave_dom::flat_tree::text_content(doc, node));
+        }
+        let mut children = doc.children(node);
+        children.reverse();
+        stack.extend(children);
+    }
+    out
+}
+
+fn is_style_element(doc: &Document, node: WaveNodeId) -> bool {
+    let Some(el) = doc.element(node) else {
+        return false;
+    };
+    let name: &str = &el.local_name;
+    el.ns.is_html() && name == "style"
+}
+
+fn map_namespace(ns: wave_dom::NamespaceId) -> NamespaceId {
+    match ns {
+        wave_dom::NamespaceId::Html => NamespaceId::Html,
+        wave_dom::NamespaceId::Svg => NamespaceId::Svg,
+        wave_dom::NamespaceId::MathMl => NamespaceId::MathMl,
+        _ => NamespaceId::Other,
+    }
+}
+
+macro_rules! state_map {
+    ($s:expr, $($a:ident => $b:ident),* $(,)?) => {{
+        let mut out = ElementState::EMPTY;
+        $(if $s.contains(StyloState::$a) { out = out.union(ElementState::$b); })*
+        out
+    }};
+}
+
+fn map_state(state: StyloState) -> ElementState {
+    state_map!(state,
+        HOVER => HOVER, ACTIVE => ACTIVE, FOCUS => FOCUS, FOCUS_WITHIN => FOCUS_WITHIN,
+        FOCUSRING => FOCUS_VISIBLE, CHECKED => CHECKED, INDETERMINATE => INDETERMINATE,
+        DISABLED => DISABLED, ENABLED => ENABLED, REQUIRED => REQUIRED, OPTIONAL_ => OPTIONAL,
+        READONLY => READ_ONLY, READWRITE => READ_WRITE, VALID => VALID, INVALID => INVALID,
+        USER_VALID => USER_VALID, USER_INVALID => USER_INVALID, INRANGE => IN_RANGE,
+        OUTOFRANGE => OUT_OF_RANGE, UNVISITED => LINK, VISITED => VISITED, URLTARGET => TARGET,
+        DEFAULT => DEFAULT, DEFINED => DEFINED, FULLSCREEN => FULLSCREEN, MODAL => MODAL,
+        POPOVER_OPEN => POPOVER_OPEN, OPEN => OPEN, PLACEHOLDER_SHOWN => PLACEHOLDER_SHOWN,
+        AUTOFILL => AUTOFILL,
+    )
+}
+
+impl<'a> DomView for WaveDomAdapter<'a> {
+    fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+    fn root(&self) -> NodeId {
+        NodeId(0)
+    }
+    fn parent(&self, node: NodeId) -> Option<NodeId> {
+        self.sand_id(self.links(node)?.parent?)
+    }
+    fn first_child(&self, node: NodeId) -> Option<NodeId> {
+        self.sand_id(self.links(node)?.first_child()?)
+    }
+    fn last_child(&self, node: NodeId) -> Option<NodeId> {
+        self.sand_id(self.doc.last_child(self.wave_id(node)?)?)
+    }
+    fn prev_sibling(&self, node: NodeId) -> Option<NodeId> {
+        self.sand_id(self.doc.prev_sibling(self.wave_id(node)?)?)
+    }
+    fn next_sibling(&self, node: NodeId) -> Option<NodeId> {
+        self.sand_id(self.links(node)?.next_sibling?)
+    }
+    fn has_shadow_roots(&self) -> bool {
+        self.doc.has_shadow_roots()
+    }
+    fn flat_parent(&self, node: NodeId) -> Option<NodeId> {
+        if !self.doc.has_shadow_roots() {
+            return self.parent(node);
+        }
+        let wave = self.wave_id(node)?;
+        self.sand_id(wave_dom::flat_tree::flat_parent(self.doc, wave)?)
+    }
+    fn is_element(&self, node: NodeId) -> bool {
+        self.wave_id(node).is_some_and(|w| self.doc.is_element(w))
+    }
+    fn is_text(&self, node: NodeId) -> bool {
+        self.wave_id(node).is_some_and(|w| self.doc.is_text_node(w))
+    }
+    fn is_empty_for_pseudo(&self, node: NodeId) -> bool {
+        let Some(wave) = self.wave_id(node) else {
+            return true;
+        };
+        for child in self.doc.children(wave) {
+            if self.doc.is_element(child) {
+                return false;
+            }
+            if self.doc.is_text_node(child)
+                && self.doc.text(child).is_some_and(|text| !text.is_empty())
+            {
+                return false;
+            }
+        }
+        true
+    }
+    fn tag_name(&self, node: NodeId) -> Option<&str> {
+        let el = self.element(node)?;
+        let name: &str = &el.local_name;
+        Some(name)
+    }
+    fn tag_atom(&self, node: NodeId) -> Option<sand::AtomId> {
+        self.atoms.get(self.tag_name(node)?)
+    }
+    fn namespace(&self, node: NodeId) -> NamespaceId {
+        self.element(node)
+            .map_or(NamespaceId::Html, |el| map_namespace(el.ns))
+    }
+    fn id_str(&self, node: NodeId) -> Option<&str> {
+        let el = self.element(node)?;
+        el.id_str(self.doc.attr_pool(), self.doc.strings())
+    }
+    fn id_atom(&self, node: NodeId) -> Option<sand::AtomId> {
+        self.atoms.get(self.id_str(node)?)
+    }
+    fn has_class(&self, node: NodeId, class_name: &str, ascii_case_insensitive: bool) -> bool {
+        let Some(el) = self.element(node) else {
+            return false;
+        };
+        el.classes(self.doc.attr_pool()).iter().any(|class| {
+            let name: &str = &class.0;
+            name == class_name || (ascii_case_insensitive && name.eq_ignore_ascii_case(class_name))
+        })
+    }
+    fn for_each_class(&self, node: NodeId, f: &mut dyn FnMut(&str)) {
+        let Some(el) = self.element(node) else {
+            return;
+        };
+        for class in el.classes(self.doc.attr_pool()) {
+            let name: &str = &class.0;
+            f(name);
+        }
+    }
+    fn attr_value(&self, node: NodeId, name: &str) -> Option<&str> {
+        let el = self.element(node)?;
+        for attr in el.attrs(self.doc.attr_pool()) {
+            let local: &str = &attr.local;
+            if attr.ns == wave_dom::NamespaceId::None && local.eq_ignore_ascii_case(name) {
+                return Some(self.doc.strings().get(attr.value));
+            }
+        }
+        None
+    }
+    fn element_state(&self, node: NodeId) -> ElementState {
+        let state = self
+            .element(node)
+            .map_or_else(StyloState::empty, |el| el.state());
+        map_state(state)
+    }
+    fn inline_style(&self, node: NodeId) -> Option<&str> {
+        self.attr_value(node, "style")
+    }
+    fn is_quirks_mode(&self) -> bool {
+        self.doc.is_quirks_mode()
+    }
+}

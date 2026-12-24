@@ -1,0 +1,569 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! CSS length units, length/percentage parsing, and calc()/min()/max()/clamp().
+
+use crate::limits::StyleLimits;
+use LengthUnit::*;
+
+/// CSS length units supported by the engine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LengthUnit {
+    Px,
+    Em,
+    Rem,
+    Vw,
+    Vh,
+    Vmin,
+    Vmax,
+    Svw,
+    Svh,
+    Lvw,
+    Lvh,
+    Dvw,
+    Dvh,
+    Cm,
+    Mm,
+    Q,
+    In,
+    Pt,
+    Pc,
+    Ch,
+    Ex,
+    Ic,
+    Cap,
+    Lh,
+    Rlh,
+}
+
+/// Metrics used to resolve relative lengths.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EvalContext {
+    pub font_size: f32,
+    pub root_font_size: f32,
+    pub viewport_width: f32,
+    pub viewport_height: f32,
+    pub line_height: f32,
+    pub ch_ratio: f32,
+    pub ex_ratio: f32,
+    pub ic_ratio: f32,
+    pub cap_ratio: f32,
+}
+
+impl Default for EvalContext {
+    fn default() -> Self {
+        Self {
+            font_size: 16.0,
+            root_font_size: 16.0,
+            viewport_width: 1280.0,
+            viewport_height: 720.0,
+            line_height: 19.2,
+            ch_ratio: 0.5,
+            ex_ratio: 0.5,
+            ic_ratio: 1.0,
+            cap_ratio: 0.7,
+        }
+    }
+}
+
+/// A length resolved to pixels, a percentage, or a px/pct linear combination.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ResolvedLengthPct {
+    Px(f32),
+    Pct(f32),
+    Calc { px: f32, pct: f32 },
+}
+
+/// Parse a length or percentage, delegating math functions to eval_calc.
+pub fn parse_length_or_pct(
+    input: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<ResolvedLengthPct> {
+    eval_calc(input, ctx, limits)
+}
+
+/// Evaluate calc(), min(), max(), or clamp() with a px/percentage basis.
+pub fn eval_calc(
+    input: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<ResolvedLengthPct> {
+    let toks = lex(input.trim(), limits)?;
+    let max_depth = (limits.max_nesting_depth as usize)
+        .min(limits.max_calc_nodes)
+        .min(128);
+    let mut parser = Parser {
+        toks: &toks,
+        pos: 0,
+        nodes: 0,
+        max_nodes: limits.max_calc_nodes,
+        max_depth,
+        ctx,
+    };
+    let value = parser.parse_bp(0, 0)?;
+    (parser.pos == toks.len()).then_some(())?;
+    into_resolved(value)
+}
+
+fn parse_unit(unit: &str) -> Option<LengthUnit> {
+    let lower = unit.to_ascii_lowercase();
+    let parsed = match lower.as_str() {
+        "px" => Px,
+        "em" => Em,
+        "rem" => Rem,
+        "vw" => Vw,
+        "vh" => Vh,
+        "vmin" => Vmin,
+        "vmax" => Vmax,
+        "svw" => Svw,
+        "svh" => Svh,
+        "lvw" => Lvw,
+        "lvh" => Lvh,
+        "dvw" => Dvw,
+        "dvh" => Dvh,
+        "cm" => Cm,
+        "mm" => Mm,
+        "q" => Q,
+        "in" => In,
+        "pt" => Pt,
+        "pc" => Pc,
+        "ch" => Ch,
+        "ex" => Ex,
+        "ic" => Ic,
+        "cap" => Cap,
+        "lh" => Lh,
+        "rlh" => Rlh,
+        _ => return None,
+    };
+    Some(parsed)
+}
+
+fn unit_px(unit: LengthUnit, ctx: &EvalContext) -> f64 {
+    let vw = f64::from(ctx.viewport_width) / 100.0;
+    let vh = f64::from(ctx.viewport_height) / 100.0;
+    let font = f64::from(ctx.font_size);
+    match unit {
+        Px => 1.0,
+        Em => font,
+        Rem => f64::from(ctx.root_font_size),
+        Vw | Svw | Lvw | Dvw => vw,
+        Vh | Svh | Lvh | Dvh => vh,
+        Vmin => vw.min(vh),
+        Vmax => vw.max(vh),
+        Cm => 96.0 / 2.54,
+        Mm => 96.0 / 25.4,
+        Q => 96.0 / 101.6,
+        In => 96.0,
+        Pt => 96.0 / 72.0,
+        Pc => 16.0,
+        Ch => font * f64::from(ctx.ch_ratio),
+        Ex => font * f64::from(ctx.ex_ratio),
+        Ic => font * f64::from(ctx.ic_ratio),
+        Cap => font * f64::from(ctx.cap_ratio),
+        Lh => f64::from(ctx.line_height),
+        Rlh => f64::from(ctx.root_font_size) * 1.2,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FuncKind {
+    Calc,
+    Min,
+    Max,
+    Clamp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tok {
+    Num(f64, Option<LengthUnit>),
+    Pct(f64),
+    Func(FuncKind),
+    Sym(u8),
+}
+
+fn split_number_unit(s: &str) -> Option<(f64, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if matches!(bytes.first().copied(), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let mut digits = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let save = i;
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            i = save;
+        }
+    }
+    let num = s.get(..i)?.parse::<f64>().ok()?;
+    num.is_finite().then_some((num, s.get(i..)?))
+}
+
+fn lex(input: &str, limits: &StyleLimits) -> Option<Vec<Tok>> {
+    let bytes = input.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if toks.len() > limits.max_tokens {
+            return None;
+        }
+        if matches!(c, b'(' | b')' | b',' | b'+' | b'-' | b'*' | b'/') {
+            toks.push(Tok::Sym(c));
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_digit() || c == b'.' {
+            let rest = input.get(i..)?;
+            let (num, after) = split_number_unit(rest)?;
+            i += rest.len() - after.len();
+            if after.starts_with('%') {
+                toks.push(Tok::Pct(num));
+                i += 1;
+                continue;
+            }
+            let unit_len = after.bytes().take_while(u8::is_ascii_alphabetic).count();
+            let unit = match unit_len {
+                0 => None,
+                n => Some(parse_unit(after.get(..n)?)?),
+            };
+            toks.push(Tok::Num(num, unit));
+            i += unit_len;
+            continue;
+        }
+        if c.is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+                i += 1;
+            }
+            let name = input.get(start..i)?.to_ascii_lowercase();
+            if bytes.get(i) != Some(&b'(') {
+                return None;
+            }
+            i += 1;
+            let kind = match name.as_str() {
+                "calc" => FuncKind::Calc,
+                "min" => FuncKind::Min,
+                "max" => FuncKind::Max,
+                "clamp" => FuncKind::Clamp,
+                _ => return None,
+            };
+            toks.push(Tok::Func(kind));
+            continue;
+        }
+        return None;
+    }
+    Some(toks)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Quantity {
+    Num(f64),
+    Len { px: f64, pct: f64 },
+}
+
+fn finite_num(v: f64) -> Option<Quantity> {
+    v.is_finite().then_some(Quantity::Num(v))
+}
+
+fn finite_len(px: f64, pct: f64) -> Option<Quantity> {
+    (px.is_finite() && pct.is_finite()).then_some(Quantity::Len { px, pct })
+}
+
+fn neg(q: Quantity) -> Quantity {
+    match q {
+        Quantity::Num(v) => Quantity::Num(-v),
+        Quantity::Len { px, pct } => Quantity::Len { px: -px, pct: -pct },
+    }
+}
+
+fn apply(op: u8, a: Quantity, b: Quantity) -> Option<Quantity> {
+    match (op, a, b) {
+        (b'+', Quantity::Num(x), Quantity::Num(y)) => finite_num(x + y),
+        (b'+', Quantity::Len { px: p1, pct: q1 }, Quantity::Len { px: p2, pct: q2 }) => {
+            finite_len(p1 + p2, q1 + q2)
+        }
+        (b'+', Quantity::Len { px, pct }, Quantity::Num(n))
+        | (b'+', Quantity::Num(n), Quantity::Len { px, pct })
+            if n == 0.0 =>
+        {
+            finite_len(px, pct)
+        }
+        (b'-', Quantity::Num(x), Quantity::Num(y)) => finite_num(x - y),
+        (b'-', Quantity::Len { px: p1, pct: q1 }, Quantity::Len { px: p2, pct: q2 }) => {
+            finite_len(p1 - p2, q1 - q2)
+        }
+        (b'-', Quantity::Len { px, pct }, Quantity::Num(n))
+        | (b'-', Quantity::Num(n), Quantity::Len { px, pct })
+            if n == 0.0 =>
+        {
+            finite_len(px, pct)
+        }
+        (b'*', Quantity::Num(x), Quantity::Num(y)) => finite_num(x * y),
+        (b'*', Quantity::Len { px, pct }, Quantity::Num(n))
+        | (b'*', Quantity::Num(n), Quantity::Len { px, pct }) => finite_len(px * n, pct * n),
+        (b'/', Quantity::Num(x), Quantity::Num(y)) if y != 0.0 => finite_num(x / y),
+        (b'/', Quantity::Len { px, pct }, Quantity::Num(y)) if y != 0.0 => {
+            finite_len(px / y, pct / y)
+        }
+        _ => None,
+    }
+}
+
+fn pick(a: f64, b: f64, want_min: bool) -> f64 {
+    if (a <= b) == want_min {
+        a
+    } else {
+        b
+    }
+}
+
+fn compare_pick(a: Quantity, b: Quantity, want_min: bool) -> Option<Quantity> {
+    match (a, b) {
+        (Quantity::Num(x), Quantity::Num(y)) => finite_num(pick(x, y, want_min)),
+        (Quantity::Len { px: p1, pct: q1 }, Quantity::Len { px: p2, pct: q2 }) => {
+            if q1 == 0.0 && q2 == 0.0 {
+                return finite_len(pick(p1, p2, want_min), 0.0);
+            }
+            if p1 == 0.0 && p2 == 0.0 {
+                return finite_len(0.0, pick(q1, q2, want_min));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn minmax(args: &[Quantity], want_min: bool) -> Option<Quantity> {
+    let mut best = *args.first()?;
+    for &arg in args.get(1..)? {
+        best = compare_pick(best, arg, want_min)?;
+    }
+    Some(best)
+}
+
+fn clamp_args(args: &[Quantity]) -> Option<Quantity> {
+    if args.len() != 3 {
+        return None;
+    }
+    let upper = compare_pick(*args.get(1)?, *args.get(2)?, true)?;
+    compare_pick(*args.first()?, upper, false)
+}
+
+fn into_resolved(value: Quantity) -> Option<ResolvedLengthPct> {
+    match value {
+        Quantity::Num(n) => (n == 0.0).then_some(ResolvedLengthPct::Px(0.0)),
+        Quantity::Len { px, pct } => {
+            if !px.is_finite() || !pct.is_finite() {
+                return None;
+            }
+            if pct == 0.0 {
+                return Some(ResolvedLengthPct::Px(px as f32));
+            }
+            if px == 0.0 {
+                return Some(ResolvedLengthPct::Pct(pct as f32));
+            }
+            Some(ResolvedLengthPct::Calc {
+                px: px as f32,
+                pct: pct as f32,
+            })
+        }
+    }
+}
+
+struct Parser<'a> {
+    toks: &'a [Tok],
+    pos: usize,
+    nodes: usize,
+    max_nodes: usize,
+    max_depth: usize,
+    ctx: &'a EvalContext,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> Option<Tok> {
+        self.toks.get(self.pos).copied()
+    }
+
+    fn count(&mut self) -> Option<()> {
+        self.nodes += 1;
+        (self.nodes <= self.max_nodes).then_some(())
+    }
+
+    fn eat(&mut self, sym: u8) -> Option<()> {
+        if matches!(self.peek(), Some(Tok::Sym(c)) if c == sym) {
+            self.pos += 1;
+            return Some(());
+        }
+        None
+    }
+
+    fn parse_bp(&mut self, min_bp: u8, depth: usize) -> Option<Quantity> {
+        if depth > self.max_depth {
+            return None;
+        }
+        let mut left = self.prefix(depth)?;
+        while let Some(tok) = self.peek() {
+            let (op, bp) = match tok {
+                Tok::Sym(op @ (b'+' | b'-')) => (op, 1u8),
+                Tok::Sym(op @ (b'*' | b'/')) => (op, 2u8),
+                _ => break,
+            };
+            if bp < min_bp {
+                break;
+            }
+            self.pos += 1;
+            self.count()?;
+            let right = self.parse_bp(bp + 1, depth)?;
+            left = apply(op, left, right)?;
+        }
+        Some(left)
+    }
+
+    fn prefix(&mut self, depth: usize) -> Option<Quantity> {
+        match self.peek()? {
+            Tok::Sym(b'+') => {
+                self.pos += 1;
+                self.count()?;
+                self.prefix(depth + 1)
+            }
+            Tok::Sym(b'-') => {
+                self.pos += 1;
+                self.count()?;
+                Some(neg(self.prefix(depth + 1)?))
+            }
+            Tok::Sym(b'(') => {
+                self.pos += 1;
+                self.count()?;
+                let value = self.parse_bp(0, depth + 1)?;
+                self.eat(b')')?;
+                Some(value)
+            }
+            Tok::Func(kind) => {
+                self.pos += 1;
+                self.count()?;
+                self.call(kind, depth)
+            }
+            Tok::Num(n, unit) => {
+                self.pos += 1;
+                self.count()?;
+                match unit {
+                    Some(u) => finite_len(n * unit_px(u, self.ctx), 0.0),
+                    None => finite_num(n),
+                }
+            }
+            Tok::Pct(n) => {
+                self.pos += 1;
+                self.count()?;
+                Some(Quantity::Len { px: 0.0, pct: n })
+            }
+            _ => None,
+        }
+    }
+
+    fn call(&mut self, kind: FuncKind, depth: usize) -> Option<Quantity> {
+        let mut args = Vec::new();
+        loop {
+            args.push(self.parse_bp(0, depth + 1)?);
+            if matches!(self.peek(), Some(Tok::Sym(b','))) {
+                self.pos += 1;
+                continue;
+            }
+            self.eat(b')')?;
+            break;
+        }
+        match kind {
+            FuncKind::Calc => {
+                if args.len() == 1 {
+                    args.pop()
+                } else {
+                    None
+                }
+            }
+            FuncKind::Min => minmax(&args, true),
+            FuncKind::Max => minmax(&args, false),
+            FuncKind::Clamp => clamp_args(&args),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn px(v: f32) -> Option<ResolvedLengthPct> {
+        Some(ResolvedLengthPct::Px(v))
+    }
+
+    fn pct(v: f32) -> Option<ResolvedLengthPct> {
+        Some(ResolvedLengthPct::Pct(v))
+    }
+
+    fn calc(px: f32, pct: f32) -> Option<ResolvedLengthPct> {
+        Some(ResolvedLengthPct::Calc { px, pct })
+    }
+
+    #[test]
+    fn lengths_and_percentages() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        assert_eq!(parse_length_or_pct("10px", &c, &l), px(10.0));
+        assert_eq!(parse_length_or_pct("2em", &c, &l), px(32.0));
+        assert_eq!(parse_length_or_pct("1in", &c, &l), px(96.0));
+        assert_eq!(parse_length_or_pct("50%", &c, &l), pct(50.0));
+        assert_eq!(parse_length_or_pct("0", &c, &l), px(0.0));
+        assert_eq!(parse_length_or_pct("10", &c, &l), None);
+        assert_eq!(parse_length_or_pct("10nope", &c, &l), None);
+    }
+
+    #[test]
+    fn calc_min_max_clamp() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        assert_eq!(eval_calc("calc(10px + 5%)", &c, &l), calc(10.0, 5.0));
+        assert_eq!(eval_calc("calc(2 * (10px + 5%))", &c, &l), calc(20.0, 10.0));
+        assert_eq!(eval_calc("min(10px, 20px)", &c, &l), px(10.0));
+        assert_eq!(eval_calc("max(10px, 20px)", &c, &l), px(20.0));
+        assert_eq!(eval_calc("clamp(5px, 100px, 50px)", &c, &l), px(50.0));
+        assert_eq!(eval_calc("calc(1px / 0)", &c, &l), None);
+        assert_eq!(eval_calc("calc(1px * 1px)", &c, &l), None);
+        assert_eq!(eval_calc("calc(10px + 5)", &c, &l), None);
+    }
+
+    #[test]
+    fn adversarial_nesting_is_rejected() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        let small = StyleLimits {
+            max_calc_nodes: 8,
+            ..StyleLimits::default()
+        };
+        assert_eq!(eval_calc("calc((((((((((1px))))))))))", &c, &small), None);
+        let deep = format!("calc({}1px{})", "(".repeat(500), ")".repeat(501));
+        assert_eq!(eval_calc(&deep, &c, &l), None);
+    }
+}

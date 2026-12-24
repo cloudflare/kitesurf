@@ -1,0 +1,65 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:executors.bzl", "RUST")
+load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
+
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//:__pkg__"],
+)
+
+_DEPS = [
+    "//packages/sand:sand",
+    "//packages/wave-dom:wave_dom",
+    "//packages/wave-layout:wave_layout",
+    "//packages/wave-paint:wave_paint",
+    "@crates//:rustc-hash",
+    "@crates//:stylo",
+    "@crates//:stylo_dom",
+]
+
+rust_library(
+    name = "sand_oracle",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    crate_name = "sand_oracle",
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    visibility = ["//visibility:public"],
+    deps = _DEPS,
+)
+
+rust_binary(
+    name = "sand_oracle_cli",
+    srcs = ["src/main.rs"],
+    edition = "2021",
+    deps = [":sand_oracle"] + _DEPS,
+)
+
+rust_test(
+    name = "sand_oracle_test",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    crate_name = "sand_oracle",
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    exec_properties = RUST,
+    deps = _DEPS,
+)
+
+rust_nesting_test(
+    name = "nesting_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_comments_test(
+    name = "comments_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_lint_tests(
+    targets = ["sand_oracle", "sand_oracle_cli", "sand_oracle_test"],
+)

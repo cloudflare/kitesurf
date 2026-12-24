@@ -1,0 +1,670 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Shorthand expansion into longhand declarations.
+
+use super::PropertyId::*;
+use super::ShorthandId::*;
+use super::{parse_css_wide, CssWideKeyword, ExpandedDecl, PropertyId, ShorthandId};
+use crate::limits::StyleLimits;
+use crate::values::parse_color;
+
+/// Expand a shorthand declaration into its longhand declarations.
+pub fn expand_shorthand(
+    shorthand: ShorthandId,
+    raw_value: &str,
+    limits: &StyleLimits,
+) -> Option<Vec<ExpandedDecl>> {
+    let raw = raw_value.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(keyword) = parse_css_wide(raw) {
+        let text = css_wide_text(keyword);
+        return Some(
+            shorthand_longhands(shorthand)
+                .iter()
+                .map(|&id| decl(id, text))
+                .collect(),
+        );
+    }
+    let tokens = split_components(raw, limits)?;
+    if tokens.is_empty() {
+        return None;
+    }
+    expand_tokens(shorthand, &tokens)
+}
+
+fn css_wide_text(keyword: CssWideKeyword) -> &'static str {
+    match keyword {
+        CssWideKeyword::Initial => "initial",
+        CssWideKeyword::Inherit => "inherit",
+        CssWideKeyword::Unset => "unset",
+        CssWideKeyword::Revert => "revert",
+        CssWideKeyword::RevertLayer => "revert-layer",
+    }
+}
+
+fn decl(property: PropertyId, value: &str) -> ExpandedDecl {
+    ExpandedDecl {
+        property,
+        value: value.to_owned(),
+    }
+}
+
+macro_rules! longhands {
+    ($($shorthand:ident => [$($longhand:ident),*];)*) => {
+        fn shorthand_longhands(shorthand: ShorthandId) -> &'static [PropertyId] {
+            match shorthand {
+                $(ShorthandId::$shorthand => &[$(PropertyId::$longhand),*],)*
+            }
+        }
+    };
+}
+
+longhands! {
+    Margin => [MarginTop, MarginRight, MarginBottom, MarginLeft];
+    Padding => [PaddingTop, PaddingRight, PaddingBottom, PaddingLeft];
+    Inset => [Top, Right, Bottom, Left];
+    Border => [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth,
+        BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle,
+        BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor];
+    BorderWidth => [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth];
+    BorderStyle => [BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle];
+    BorderColor => [BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor];
+    BorderTop => [BorderTopWidth, BorderTopStyle, BorderTopColor];
+    BorderRight => [BorderRightWidth, BorderRightStyle, BorderRightColor];
+    BorderBottom => [BorderBottomWidth, BorderBottomStyle, BorderBottomColor];
+    BorderLeft => [BorderLeftWidth, BorderLeftStyle, BorderLeftColor];
+    BorderRadius => [BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius];
+    Background => [BackgroundColor];
+    Font => [FontStyle, FontWeight, FontSize, LineHeight, FontFamily];
+    Flex => [FlexGrow, FlexShrink, FlexBasis];
+    FlexFlow => [FlexDirection, FlexWrap];
+    Gap => [RowGap, ColumnGap];
+    GridGap => [RowGap, ColumnGap];
+    Overflow => [OverflowX, OverflowY];
+    PlaceContent => [AlignContent, JustifyContent];
+    PlaceItems => [AlignItems, JustifyItems];
+    PlaceSelf => [AlignSelf, JustifySelf];
+    Outline => [OutlineWidth, OutlineStyle, OutlineColor];
+    TextDecoration => [TextDecorationLine, TextDecorationStyle, TextDecorationColor, TextDecorationThickness];
+    ListStyle => [ListStyleType, ListStylePosition, ListStyleImage];
+}
+
+fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+    match shorthand {
+        Margin => box_sides(tokens, [MarginTop, MarginRight, MarginBottom, MarginLeft]),
+        Padding => box_sides(
+            tokens,
+            [PaddingTop, PaddingRight, PaddingBottom, PaddingLeft],
+        ),
+        Inset => box_sides(tokens, [Top, Right, Bottom, Left]),
+        BorderWidth => box_sides(
+            tokens,
+            [
+                BorderTopWidth,
+                BorderRightWidth,
+                BorderBottomWidth,
+                BorderLeftWidth,
+            ],
+        ),
+        BorderStyle => box_sides(
+            tokens,
+            [
+                BorderTopStyle,
+                BorderRightStyle,
+                BorderBottomStyle,
+                BorderLeftStyle,
+            ],
+        ),
+        BorderColor => box_sides(
+            tokens,
+            [
+                BorderTopColor,
+                BorderRightColor,
+                BorderBottomColor,
+                BorderLeftColor,
+            ],
+        ),
+        BorderRadius => expand_radius(tokens),
+        Border => expand_border_all(tokens),
+        BorderTop => expand_border_side(tokens, [BorderTopWidth, BorderTopStyle, BorderTopColor]),
+        BorderRight => expand_border_side(
+            tokens,
+            [BorderRightWidth, BorderRightStyle, BorderRightColor],
+        ),
+        BorderBottom => expand_border_side(
+            tokens,
+            [BorderBottomWidth, BorderBottomStyle, BorderBottomColor],
+        ),
+        BorderLeft => {
+            expand_border_side(tokens, [BorderLeftWidth, BorderLeftStyle, BorderLeftColor])
+        }
+        Outline => expand_border_side(tokens, [OutlineWidth, OutlineStyle, OutlineColor]),
+        Background => expand_background(tokens),
+        Font => expand_font(tokens),
+        Flex => expand_flex(tokens),
+        FlexFlow => expand_flex_flow(tokens),
+        Gap | GridGap => expand_gap(tokens),
+        Overflow => expand_overflow(tokens),
+        PlaceContent => expand_place(tokens, AlignContent, JustifyContent),
+        PlaceItems => expand_place(tokens, AlignItems, JustifyItems),
+        PlaceSelf => expand_place(tokens, AlignSelf, JustifySelf),
+        TextDecoration => expand_text_decoration(tokens),
+        ListStyle => expand_list_style(tokens),
+    }
+}
+
+fn split_components<'a>(input: &'a str, limits: &StyleLimits) -> Option<Vec<&'a str>> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut quote = 0u8;
+    let mut start: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if quote != 0 {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if depth == 0 && (c.is_ascii_whitespace() || c == b'/') {
+            if let Some(s) = start.take() {
+                push_token(&mut out, input.get(s..i)?, limits)?;
+            }
+            if c == b'/' {
+                push_token(&mut out, "/", limits)?;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            quote = c;
+            start.get_or_insert(i);
+            i += 1;
+            continue;
+        }
+        if c == b'(' {
+            depth += 1;
+        }
+        if c == b')' {
+            depth -= 1;
+            if depth < 0 {
+                return None;
+            }
+        }
+        start.get_or_insert(i);
+        i += 1;
+    }
+    if quote != 0 || depth != 0 {
+        return None;
+    }
+    if let Some(s) = start {
+        push_token(&mut out, input.get(s..)?, limits)?;
+    }
+    Some(out)
+}
+
+fn push_token<'a>(out: &mut Vec<&'a str>, token: &'a str, limits: &StyleLimits) -> Option<()> {
+    if out.len() >= limits.max_tokens {
+        return None;
+    }
+    out.push(token);
+    Some(())
+}
+
+fn box4<'a>(tokens: &[&'a str]) -> Option<[&'a str; 4]> {
+    let values = match tokens {
+        [a] => [*a, *a, *a, *a],
+        [a, b] => [*a, *b, *a, *b],
+        [a, b, c] => [*a, *b, *c, *b],
+        [a, b, c, d] => [*a, *b, *c, *d],
+        _ => return None,
+    };
+    Some(values)
+}
+
+fn box_sides(tokens: &[&str], props: [PropertyId; 4]) -> Option<Vec<ExpandedDecl>> {
+    let values = box4(tokens)?;
+    let out = props
+        .into_iter()
+        .zip(values)
+        .map(|(p, v)| decl(p, v))
+        .collect();
+    Some(out)
+}
+
+fn expand_radius(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+    const CORNERS: [PropertyId; 4] = [
+        BorderTopLeftRadius,
+        BorderTopRightRadius,
+        BorderBottomRightRadius,
+        BorderBottomLeftRadius,
+    ];
+    let Some(idx) = tokens.iter().position(|t| *t == "/") else {
+        return box_sides(tokens, CORNERS);
+    };
+    let horizontal = box4(tokens.get(..idx)?)?;
+    let rest = tokens.get(idx + 1..)?;
+    if rest.contains(&"/") {
+        return None;
+    }
+    let vertical = box4(rest)?;
+    let out = CORNERS
+        .into_iter()
+        .zip(horizontal.into_iter().zip(vertical))
+        .map(|(corner, (h, v))| decl(corner, &format!("{h} {v}")))
+        .collect();
+    Some(out)
+}
+
+fn keyword_in(tok: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| tok.eq_ignore_ascii_case(w))
+}
+
+fn is_length_like(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    if keyword_in(lower.as_str(), &["calc(", "min(", "max(", "clamp(", "var("]) || lower == "0" {
+        return true;
+    }
+    let Some(&first) = lower.as_bytes().first() else {
+        return false;
+    };
+    if !first.is_ascii_digit() && !matches!(first, b'.' | b'+' | b'-') {
+        return false;
+    }
+    lower.bytes().any(|b| b.is_ascii_alphabetic() || b == b'%')
+}
+
+fn is_color_token(tok: &str) -> bool {
+    parse_color(tok, false).is_some() || keyword_in(tok, &["var(", "light-dark(", "color-mix("])
+}
+
+fn classify_border<'a>(
+    tokens: &[&'a str],
+) -> Option<(Option<&'a str>, Option<&'a str>, Option<&'a str>)> {
+    const STYLES: &[&str] = &[
+        "none", "hidden", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset",
+        "outset",
+    ];
+    const WIDTHS: &[&str] = &["thin", "medium", "thick"];
+    let mut width = None;
+    let mut style = None;
+    let mut color = None;
+    for &tok in tokens {
+        if style.is_none() && keyword_in(tok, STYLES) {
+            style = Some(tok);
+        } else if width.is_none() && (keyword_in(tok, WIDTHS) || is_length_like(tok)) {
+            width = Some(tok);
+        } else if color.is_none() && is_color_token(tok) {
+            color = Some(tok);
+        } else {
+            return None;
+        }
+    }
+    Some((width, style, color))
+}
+
+fn expand_border_all(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+    let (width, style, color) = classify_border(tokens)?;
+    let (width, style, color) = (
+        width.unwrap_or("initial"),
+        style.unwrap_or("initial"),
+        color.unwrap_or("initial"),
+    );
+    let sides: [(PropertyId, PropertyId, PropertyId); 4] = [
+        (BorderTopWidth, BorderTopStyle, BorderTopColor),
+        (BorderRightWidth, BorderRightStyle, BorderRightColor),
+        (BorderBottomWidth, BorderBottomStyle, BorderBottomColor),
+        (BorderLeftWidth, BorderLeftStyle, BorderLeftColor),
+    ];
+    let mut out = Vec::with_capacity(12);
+    for (w, s, c) in sides {
+        out.push(decl(w, width));
+        out.push(decl(s, style));
+        out.push(decl(c, color));
+    }
+    Some(out)
+}
+
+fn expand_border_side(tokens: &[&str], props: [PropertyId; 3]) -> Option<Vec<ExpandedDecl>> {
+    let (width, style, color) = classify_border(tokens)?;
+    let values = [
+        width.unwrap_or("initial"),
+        style.unwrap_or("initial"),
+        color.unwrap_or("initial"),
+    ];
+    let out = props
+        .into_iter()
+        .zip(values)
+        .map(|(p, v)| decl(p, v))
+        .collect();
+    Some(out)
+}
+
+fn expand_background(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+    let color = tokens.iter().find(|t| is_color_token(t)).copied();
+    Some(vec![decl(BackgroundColor, color.unwrap_or("initial"))])
+}
+
+fn is_font_style(tok: &str) -> bool {
+    keyword_in(tok, &["normal", "italic", "oblique"])
+}
+
+fn is_font_weight(tok: &str) -> bool {
+    if keyword_in(tok, &["bold", "bolder", "lighter", "normal"]) {
+        return true;
+    }
+    tok.parse::<u32>().is_ok_and(|n| (1..=1000).contains(&n))
+}
+
+fn is_font_size(tok: &str) -> bool {
+    const SIZES: &[&str] = &[
+        "xx-small",
+        "x-small",
+        "small",
+        "medium",
+        "large",
+        "x-large",
+        "xx-large",
+        "xxx-large",
+        "smaller",
+        "larger",
+    ];
+    keyword_in(tok, SIZES) || is_length_like(tok)
+}
+
+fn expand_font(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+    let mut style = "normal";
+    let mut weight = "normal";
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = *tokens.get(i)?;
+        if style == "normal" && is_font_style(tok) {
+            style = tok;
+            i += 1;
+        } else if weight == "normal" && is_font_weight(tok) {
+            weight = tok;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let size = *tokens.get(i)?;
+    if !is_font_size(size) {
+        return None;
+    }
+    i += 1;
+    let mut line_height = "normal";
+    if tokens.get(i) == Some(&"/") {
+        line_height = *tokens.get(i + 1)?;
+        i += 2;
+    }
+    let family = tokens.get(i..)?;
+    if family.is_empty() {
+        return None;
+    }
+    let family_text = family.join(" ");
+    Some(vec![
+        decl(FontStyle, style),
+        decl(FontWeight, weight),
+        decl(FontSize, size),
+        decl(LineHeight, line_height),
+        decl(FontFamily, &family_text),
+    ])
+}
+
+fn flex_decls(grow: &str, shrink: &str, basis: &str) -> Vec<ExpandedDecl> {
+    vec![
+        decl(FlexGrow, grow),
+        decl(FlexShrink, shrink),
+        decl(FlexBasis, basis),
+    ]
+}
+
+fn expand_flex(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+    if let [only] = tokens {
+        if only.eq_ignore_ascii_case("none") {
+            return Some(flex_decls("0", "0", "auto"));
+        }
+        if only.eq_ignore_ascii_case("auto") {
+            return Some(flex_decls("1", "1", "auto"));
+        }
+    }
+    let mut grow = None;
+    let mut shrink = None;
+    let mut basis = None;
+    for &tok in tokens {
+        let numeric = tok.parse::<f32>().is_ok();
+        if numeric && grow.is_none() {
+            grow = Some(tok);
+        } else if numeric && shrink.is_none() {
+            shrink = Some(tok);
+        } else if basis.is_none() {
+            basis = Some(tok);
+        } else {
+            return None;
+        }
+    }
+    Some(flex_decls(
+        grow.unwrap_or("1"),
+        shrink.unwrap_or("1"),
+        basis.unwrap_or("0%"),
+    ))
+}
+
+fn expand_flex_flow(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+    let mut direction = None;
+    let mut wrap = None;
+    for &tok in tokens {
+        let lower = tok.to_ascii_lowercase();
+        let is_dir = matches!(
+            lower.as_str(),
+            "row" | "row-reverse" | "column" | "column-reverse"
+        );
+        let is_wrap = matches!(lower.as_str(), "nowrap" | "wrap" | "wrap-reverse");
+        if is_dir && direction.is_none() {
+            direction = Some(tok);
+        } else if is_wrap && wrap.is_none() {
+            wrap = Some(tok);
+        } else {
+            return None;
+        }
+    }
+    let values = [direction.unwrap_or("initial"), wrap.unwrap_or("initial")];
+    Some(vec![
+        decl(FlexDirection, values[0]),
+        decl(FlexWrap, values[1]),
+    ])
+}
+
+fn expand_gap(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+    let (row, column) = match tokens {
+        [a] => (*a, *a),
+        [a, b] => (*a, *b),
+        _ => return None,
+    };
+    Some(vec![decl(RowGap, row), decl(ColumnGap, column)])
+}
+
+fn expand_overflow(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+    const KEYWORDS: &[&str] = &["visible", "hidden", "clip", "scroll", "auto"];
+    let (x, y) = match tokens {
+        [a] => (*a, *a),
+        [a, b] => (*a, *b),
+        _ => return None,
+    };
+    if !keyword_in(x, KEYWORDS) || !keyword_in(y, KEYWORDS) {
+        return None;
+    }
+    Some(vec![decl(OverflowX, x), decl(OverflowY, y)])
+}
+
+fn expand_place(
+    tokens: &[&str],
+    align: PropertyId,
+    justify: PropertyId,
+) -> Option<Vec<ExpandedDecl>> {
+    let (a, j) = match tokens {
+        [only] => (*only, *only),
+        [first, second] => (*first, *second),
+        _ => return None,
+    };
+    Some(vec![decl(align, a), decl(justify, j)])
+}
+
+fn expand_text_decoration(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+    const LINES: &[&str] = &["none", "underline", "overline", "line-through"];
+    const STYLES: &[&str] = &["solid", "double", "dotted", "dashed", "wavy"];
+    let mut lines: Vec<&str> = Vec::new();
+    let mut style = None;
+    let mut color = None;
+    let mut thickness = None;
+    for &tok in tokens {
+        if keyword_in(tok, LINES) {
+            lines.push(tok);
+        } else if style.is_none() && keyword_in(tok, STYLES) {
+            style = Some(tok);
+        } else if color.is_none() && is_color_token(tok) {
+            color = Some(tok);
+        } else if thickness.is_none()
+            && (keyword_in(tok, &["auto", "from-font"]) || is_length_like(tok))
+        {
+            thickness = Some(tok);
+        } else {
+            return None;
+        }
+    }
+    let line_text = if lines.is_empty() {
+        "initial".to_owned()
+    } else {
+        lines.join(" ")
+    };
+    Some(vec![
+        decl(TextDecorationLine, &line_text),
+        decl(TextDecorationStyle, style.unwrap_or("initial")),
+        decl(TextDecorationColor, color.unwrap_or("initial")),
+        decl(TextDecorationThickness, thickness.unwrap_or("initial")),
+    ])
+}
+
+fn expand_list_style(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+    let mut style_type = None;
+    let mut position = None;
+    let mut image = None;
+    for &tok in tokens {
+        if position.is_none() && keyword_in(tok, &["inside", "outside"]) {
+            position = Some(tok);
+        } else if image.is_none() && tok.to_ascii_lowercase().starts_with("url(") {
+            image = Some(tok);
+        } else if style_type.is_none() {
+            style_type = Some(tok);
+        } else if image.is_none() && tok.eq_ignore_ascii_case("none") {
+            image = Some(tok);
+        } else {
+            return None;
+        }
+    }
+    Some(vec![
+        decl(ListStyleType, style_type.unwrap_or("initial")),
+        decl(ListStylePosition, position.unwrap_or("initial")),
+        decl(ListStyleImage, image.unwrap_or("initial")),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expanded(shorthand: ShorthandId, value: &str) -> Vec<(PropertyId, String)> {
+        expand_shorthand(shorthand, value, &StyleLimits::default())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| (d.property, d.value))
+            .collect()
+    }
+
+    fn values(shorthand: ShorthandId, value: &str) -> Vec<String> {
+        expanded(shorthand, value)
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    fn props(shorthand: ShorthandId, value: &str) -> Vec<PropertyId> {
+        expanded(shorthand, value)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect()
+    }
+
+    #[test]
+    fn box_shorthands() {
+        assert_eq!(values(Margin, "1px"), ["1px"; 4]);
+        assert_eq!(values(Padding, "1px 2px"), ["1px", "2px", "1px", "2px"]);
+        assert_eq!(props(Inset, "1px 2px 3px"), [Top, Right, Bottom, Left]);
+        assert_eq!(values(Inset, "1px 2px 3px"), ["1px", "2px", "3px", "2px"]);
+        assert_eq!(
+            values(Margin, "1px 2px 3px 4px"),
+            ["1px", "2px", "3px", "4px"]
+        );
+        assert!(expanded(Margin, "1px 2px 3px 4px 5px").is_empty());
+    }
+
+    #[test]
+    fn border_radius_and_borders() {
+        let radius = ["10px 5px", "20px 5px", "10px 5px", "20px 5px"];
+        assert_eq!(values(BorderRadius, "10px 20px / 5px"), radius);
+        let border = expanded(Border, "1px solid red");
+        assert_eq!(border.len(), 12);
+        assert_eq!(border.first().map(|(p, _)| *p), Some(BorderTopWidth));
+        assert_eq!(
+            values(BorderLeft, "2px dashed"),
+            ["2px", "dashed", "initial"]
+        );
+        assert_eq!(values(Outline, "red 2px"), ["2px", "initial", "red"]);
+    }
+
+    #[test]
+    fn flex_font_and_misc() {
+        assert_eq!(values(Flex, "none"), ["0", "0", "auto"]);
+        assert_eq!(values(Flex, "1"), ["1", "1", "0%"]);
+        assert_eq!(values(FlexFlow, "wrap column"), ["column", "wrap"]);
+        let font_props = [FontStyle, FontWeight, FontSize, LineHeight, FontFamily];
+        assert_eq!(props(Font, "italic bold 12px/1.5 Arial"), font_props);
+        let font_values = ["italic", "bold", "12px", "1.5", "Arial"];
+        assert_eq!(values(Font, "italic bold 12px/1.5 Arial"), font_values);
+        assert_eq!(values(Gap, "10px 20px"), ["10px", "20px"]);
+        assert_eq!(values(GridGap, "5px"), ["5px", "5px"]);
+        assert_eq!(values(Overflow, "hidden auto"), ["hidden", "auto"]);
+        assert!(expanded(Overflow, "bogus").is_empty());
+        assert_eq!(values(PlaceItems, "center"), ["center", "center"]);
+        assert_eq!(values(PlaceSelf, "start end"), ["start", "end"]);
+    }
+
+    #[test]
+    fn background_decoration_list_and_wide() {
+        assert_eq!(values(Background, "url(x.png) no-repeat #fff"), ["#fff"]);
+        let decoration = ["underline", "solid", "red", "2px"];
+        assert_eq!(
+            values(TextDecoration, "underline solid red 2px"),
+            decoration
+        );
+        assert_eq!(
+            values(ListStyle, "square inside"),
+            ["square", "inside", "initial"]
+        );
+        assert_eq!(values(Margin, "inherit"), ["inherit"; 4]);
+        assert_eq!(expanded(Border, "unset").len(), 12);
+        assert!(expanded(Margin, "").is_empty());
+    }
+}

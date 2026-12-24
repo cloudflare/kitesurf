@@ -1,0 +1,476 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! CSS Syntax Level 3 tokenizer over borrowed source spans. Spans cover the raw
+//! token text (sigils, quotes, parens); Dimension carries its unit span too.
+
+use std::borrow::Cow;
+
+use crate::limits::StyleLimits;
+use crate::syntax::{Span, Token, TokenKind};
+
+fn off(pos: usize) -> u32 {
+    pos.min(u32::MAX as usize) as u32
+}
+
+fn is_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+}
+
+fn is_newline(b: u8) -> bool {
+    matches!(b, b'\n' | b'\r' | 0x0c)
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    is_ident_start(b) || b.is_ascii_digit() || b == b'-'
+}
+
+/// Decode the character at `pos`, mapping NUL and non-boundary offsets to U+FFFD.
+fn char_at(src: &str, pos: usize) -> (char, usize) {
+    match src.get(pos..).and_then(|rest| rest.chars().next()) {
+        Some('\0') => ('\u{FFFD}', 1),
+        Some(ch) => (ch, ch.len_utf8()),
+        None => ('\u{FFFD}', 1),
+    }
+}
+
+fn token(kind: TokenKind, start: usize, end: usize) -> Token {
+    let span = Span::new(off(start), off(end));
+    Token { kind, span }
+}
+
+/// Consume one whitespace byte at `i`, counting CRLF as a single newline.
+fn skip_ws_byte(bytes: &[u8], i: usize) -> usize {
+    i + 1 + usize::from(bytes.get(i) == Some(&b'\r') && bytes.get(i + 1) == Some(&b'\n'))
+}
+
+/// Tokenize `src`; the bool reports truncation at `limits.max_tokens` (no Eof pushed then).
+pub fn tokenize(src: &str, limits: &StyleLimits) -> (Vec<Token>, bool) {
+    let mut scanner = Scanner::new(src);
+    let mut tokens = Vec::new();
+    loop {
+        scanner.skip_comments();
+        if scanner.pos >= scanner.src.len() {
+            tokens.push(token(TokenKind::Eof, scanner.pos, scanner.pos));
+            return (tokens, false);
+        }
+        if tokens.len() >= limits.max_tokens {
+            return (tokens, true);
+        }
+        let start = scanner.pos;
+        let kind = scanner.scan_token(start);
+        tokens.push(token(kind, start, scanner.pos));
+    }
+}
+
+/// Decode CSS escapes in `raw`, borrowing when it has no backslash or NUL.
+pub fn unescape_css(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('\\') && !raw.contains('\0') {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw.as_bytes()[i] == b'\\' {
+            i = push_escape(raw, i + 1, &mut out);
+        } else {
+            let (ch, len) = char_at(raw, i);
+            out.push(ch);
+            i += len;
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn push_escape(raw: &str, i: usize, out: &mut String) -> usize {
+    let bytes = raw.as_bytes();
+    let Some(&b) = bytes.get(i) else { return i };
+    if is_newline(b) {
+        return skip_ws_byte(bytes, i);
+    }
+    if !b.is_ascii_hexdigit() {
+        let (ch, len) = char_at(raw, i);
+        out.push(ch);
+        return i + len;
+    }
+    let (cp, end) = consume_hex_escape(bytes, i);
+    let decoded = char::from_u32(cp);
+    out.push(decoded.filter(|&c| c != '\0').unwrap_or('\u{FFFD}'));
+    end
+}
+
+fn consume_hex_escape(bytes: &[u8], start: usize) -> (u32, usize) {
+    let mut cp = 0u32;
+    let mut i = start;
+    for &b in bytes.iter().skip(start).take(6) {
+        let Some(digit) = (b as char).to_digit(16) else {
+            break;
+        };
+        cp = cp * 16 + digit;
+        i += 1;
+    }
+    if bytes.get(i).is_some_and(|&b| is_whitespace(b)) {
+        i = skip_ws_byte(bytes, i);
+    }
+    (cp, i)
+}
+
+struct Scanner<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Scanner<'a> {
+    fn new(src: &'a str) -> Self {
+        let bytes = src.as_bytes();
+        Self { src, bytes, pos: 0 }
+    }
+
+    fn peek(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.pos + offset).copied()
+    }
+
+    fn starts_with(&self, prefix: &[u8]) -> bool {
+        self.bytes.get(self.pos..self.pos + prefix.len()) == Some(prefix)
+    }
+
+    fn advance_char(&mut self) {
+        self.pos = (self.pos + char_at(self.src, self.pos).1).min(self.bytes.len());
+    }
+
+    fn take(&mut self, n: usize, kind: TokenKind) -> TokenKind {
+        self.pos += n;
+        kind
+    }
+
+    fn skip_whitespace(&mut self) {
+        while self.peek(0).is_some_and(is_whitespace) {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_comments(&mut self) {
+        while self.starts_with(b"/*") {
+            self.pos += 2;
+            let rest = self.src.get(self.pos..).unwrap_or("");
+            let close = rest.find("*/");
+            self.pos += close.map_or(self.bytes.len() - self.pos, |at| at + 2);
+        }
+    }
+
+    fn valid_escape_at(&self, pos: usize) -> bool {
+        let next = self.bytes.get(pos + 1);
+        self.bytes.get(pos) == Some(&b'\\') && next.is_some_and(|&b| !is_newline(b))
+    }
+
+    fn starts_ident_at(&self, pos: usize) -> bool {
+        let second = self.bytes.get(pos + 1);
+        match self.bytes.get(pos) {
+            Some(&b) if is_ident_start(b) => true,
+            Some(&b'-') => {
+                let after = second.is_some_and(|&n| is_ident_start(n) || n == b'-');
+                after || self.valid_escape_at(pos + 1)
+            }
+            Some(&b'\\') => self.valid_escape_at(pos),
+            _ => false,
+        }
+    }
+
+    fn starts_number_at(&self, pos: usize) -> bool {
+        let p = pos + usize::from(matches!(self.bytes.get(pos), Some(b'+' | b'-')));
+        let digit = |i: usize| self.bytes.get(i).is_some_and(u8::is_ascii_digit);
+        digit(p) || (self.bytes.get(p) == Some(&b'.') && digit(p + 1))
+    }
+
+    fn scan_token(&mut self, start: usize) -> TokenKind {
+        let Some(b) = self.peek(0) else {
+            return TokenKind::Eof;
+        };
+        match b {
+            _ if is_whitespace(b) => {
+                self.skip_whitespace();
+                TokenKind::Whitespace
+            }
+            b'"' | b'\'' => self.consume_string(b),
+            b'#' => self.consume_hash(),
+            b'(' => self.take(1, TokenKind::LParen),
+            b')' => self.take(1, TokenKind::RParen),
+            b'[' => self.take(1, TokenKind::LBracket),
+            b']' => self.take(1, TokenKind::RBracket),
+            b'{' => self.take(1, TokenKind::LBrace),
+            b'}' => self.take(1, TokenKind::RBrace),
+            b':' => self.take(1, TokenKind::Colon),
+            b';' => self.take(1, TokenKind::Semicolon),
+            b',' => self.take(1, TokenKind::Comma),
+            b'+' | b'-' | b'.' if self.starts_number_at(self.pos) => self.consume_numeric(),
+            b'-' if self.starts_with(b"-->") => self.take(3, TokenKind::Cdc),
+            b'<' if self.starts_with(b"<!--") => self.take(4, TokenKind::Cdo),
+            b'@' if self.starts_ident_at(self.pos + 1) => {
+                self.pos += 1;
+                self.consume_ident_sequence();
+                TokenKind::AtKeyword
+            }
+            b'-' | b'\\' if self.starts_ident_at(self.pos) => self.consume_ident_like(start),
+            b'0'..=b'9' => self.consume_numeric(),
+            _ if is_ident_start(b) => self.consume_ident_like(start),
+            _ => {
+                self.advance_char();
+                TokenKind::Delim(char_at(self.src, start).0)
+            }
+        }
+    }
+
+    fn consume_ident_sequence(&mut self) {
+        while let Some(b) = self.peek(0) {
+            if is_ident_byte(b) {
+                self.pos += 1;
+            } else if b == b'\\' && self.valid_escape_at(self.pos) {
+                self.pos += 1;
+                self.consume_escape();
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// Consume the escape after a backslash: hex digits plus whitespace, or one character.
+    fn consume_escape(&mut self) {
+        if self.peek(0).is_some_and(|b| b.is_ascii_hexdigit()) {
+            self.pos = consume_hex_escape(self.bytes, self.pos).1;
+        } else {
+            self.advance_char();
+        }
+    }
+
+    fn consume_ident_like(&mut self, start: usize) -> TokenKind {
+        self.consume_ident_sequence();
+        let name = self.src.get(start..self.pos).unwrap_or("");
+        if self.peek(0) != Some(b'(') {
+            return TokenKind::Ident;
+        }
+        let is_url = name.eq_ignore_ascii_case("url");
+        self.pos += 1;
+        let after_paren = self.pos;
+        if is_url {
+            self.skip_whitespace();
+        }
+        let quoted = matches!(self.peek(0), Some(b'"' | b'\''));
+        if !is_url || quoted {
+            self.pos = after_paren;
+            return TokenKind::Function;
+        }
+        self.consume_url()
+    }
+
+    fn consume_hash(&mut self) -> TokenKind {
+        let name_start = self.pos + 1;
+        let is_id = self.starts_ident_at(name_start);
+        let named = is_id
+            || self
+                .bytes
+                .get(name_start)
+                .is_some_and(|&b| is_ident_byte(b))
+            || self.valid_escape_at(name_start);
+        if !named {
+            return TokenKind::Delim('#');
+        }
+        self.pos = name_start;
+        self.consume_ident_sequence();
+        TokenKind::Hash { is_id }
+    }
+
+    fn consume_string(&mut self, quote: u8) -> TokenKind {
+        self.pos += 1;
+        while let Some(b) = self.peek(0) {
+            if b == quote {
+                self.pos += 1;
+                return TokenKind::String;
+            }
+            if is_newline(b) {
+                return TokenKind::BadString;
+            }
+            if b != b'\\' {
+                self.advance_char();
+                continue;
+            }
+            self.pos += 1;
+            match self.peek(0) {
+                None => return TokenKind::String,
+                Some(n) if is_newline(n) => self.pos = skip_ws_byte(self.bytes, self.pos),
+                Some(_) => self.consume_escape(),
+            }
+        }
+        TokenKind::String
+    }
+
+    fn consume_digits(&mut self) {
+        while self.peek(0).is_some_and(|b| b.is_ascii_digit()) {
+            self.pos += 1;
+        }
+    }
+
+    fn sign_len(&self) -> usize {
+        usize::from(matches!(self.peek(0), Some(b'+' | b'-')))
+    }
+
+    fn consume_numeric(&mut self) -> TokenKind {
+        let start = self.pos;
+        self.pos += self.sign_len();
+        self.consume_digits();
+        let is_digit = |b: u8| b.is_ascii_digit();
+        let dot = self.peek(0) == Some(b'.') && self.peek(1).is_some_and(is_digit);
+        if dot {
+            self.pos += 1;
+            self.consume_digits();
+        }
+        let exp = matches!(self.peek(0), Some(b'e' | b'E'))
+            && (self.peek(1).is_some_and(is_digit)
+                || (matches!(self.peek(1), Some(b'+' | b'-'))
+                    && self.peek(2).is_some_and(is_digit)));
+        if exp {
+            self.pos += 1;
+            self.pos += self.sign_len();
+            self.consume_digits();
+        }
+        let is_int = !dot && !exp;
+        let raw = self.src.get(start..self.pos).unwrap_or("");
+        let value = raw.parse::<f32>().unwrap_or(0.0);
+        if self.peek(0) == Some(b'%') {
+            self.pos += 1;
+            return TokenKind::Percentage(value);
+        }
+        if !self.starts_ident_at(self.pos) {
+            return TokenKind::Number { value, is_int };
+        }
+        let unit_start = off(self.pos);
+        self.consume_ident_sequence();
+        let unit_end = off(self.pos);
+        TokenKind::Dimension {
+            value,
+            unit_start,
+            unit_end,
+        }
+    }
+
+    fn consume_url(&mut self) -> TokenKind {
+        let mut bad = false;
+        while let Some(b) = self.peek(0) {
+            if b == b')' {
+                self.pos += 1;
+                break;
+            }
+            if b == b'\\' && self.valid_escape_at(self.pos) {
+                self.pos += 1;
+                self.consume_escape();
+            } else if is_whitespace(b) {
+                self.skip_whitespace();
+                bad = bad || !matches!(self.peek(0), None | Some(b')'));
+            } else if bad || b < 0x20 || matches!(b, b'\\' | b'"' | b'\'' | b'(' | 0x7f) {
+                bad = true;
+                self.advance_char();
+            } else {
+                self.advance_char();
+            }
+        }
+        if bad {
+            return TokenKind::BadUrl;
+        }
+        TokenKind::Url
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(src: &str) -> Vec<TokenKind> {
+        let (tokens, truncated) = tokenize(src, &StyleLimits::default());
+        assert!(!truncated);
+        tokens.iter().map(|t| t.kind).collect()
+    }
+
+    fn limits(max_tokens: usize) -> StyleLimits {
+        StyleLimits {
+            max_tokens,
+            ..StyleLimits::default()
+        }
+    }
+
+    #[test]
+    fn unescapes_escapes_and_nul() {
+        assert_eq!(unescape_css("a\\62 c"), "abc");
+        assert_eq!(unescape_css("\\x"), "x");
+        assert_eq!(unescape_css("a\\\r\nb"), "ab");
+        assert_eq!(unescape_css("\\0"), "\u{FFFD}");
+        assert_eq!(unescape_css("\\d800"), "\u{FFFD}");
+        assert_eq!(unescape_css("\\110000"), "\u{FFFD}");
+        assert_eq!(unescape_css("a\0b"), "a\u{FFFD}b");
+        assert!(matches!(unescape_css("plain"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn tokenizes_strings() {
+        assert_eq!(kinds("\"a\\\nb\""), vec![TokenKind::String, TokenKind::Eof]);
+        assert_eq!(kinds("'a\n")[0], TokenKind::BadString);
+    }
+
+    #[test]
+    fn tokenizes_numbers_dimensions_percentages() {
+        let toks = kinds("10px 50% -1.5e2 .5");
+        assert_eq!(toks.len(), 8);
+        assert_eq!(toks[2], TokenKind::Percentage(50.0));
+        assert!(matches!(
+            toks[0],
+            TokenKind::Dimension { value, unit_start: 2, unit_end: 4 } if value == 10.0
+        ));
+        assert!(matches!(toks[4], TokenKind::Number { value, .. } if value == -150.0));
+        assert!(matches!(toks[4], TokenKind::Number { is_int: false, .. }));
+        assert!(matches!(toks[6], TokenKind::Number { value, .. } if value == 0.5));
+    }
+
+    #[test]
+    fn skips_comments_including_unclosed() {
+        assert_eq!(
+            kinds("a/*x*/b"),
+            vec![TokenKind::Ident, TokenKind::Ident, TokenKind::Eof]
+        );
+        assert_eq!(kinds("a /* b")[2], TokenKind::Eof);
+    }
+
+    #[test]
+    fn tokenizes_urls() {
+        assert_eq!(kinds("url(a.png)"), vec![TokenKind::Url, TokenKind::Eof]);
+        assert_eq!(kinds("url(a b)"), vec![TokenKind::BadUrl, TokenKind::Eof]);
+        let quoted = kinds("url(\"a b\")");
+        assert_eq!(quoted[0], TokenKind::Function);
+        assert_eq!(quoted[1], TokenKind::String);
+    }
+
+    #[test]
+    fn tokenizes_hash_at_cdo_cdc() {
+        let hash = kinds("#id #1");
+        assert!(matches!(hash[0], TokenKind::Hash { is_id: true }));
+        assert!(matches!(hash[2], TokenKind::Hash { is_id: false }));
+        let cdo = kinds("<!-- -->");
+        assert_eq!(cdo[0], TokenKind::Cdo);
+        assert_eq!(cdo[2], TokenKind::Cdc);
+        assert_eq!(kinds("@media")[0], TokenKind::AtKeyword);
+    }
+
+    #[test]
+    fn stops_at_max_tokens() {
+        let (tokens, truncated) = tokenize("a b", &limits(1));
+        assert!(truncated);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].span, Span::new(0, 1));
+        let (ok, truncated) = tokenize("a", &limits(2));
+        assert!(!truncated);
+        assert_eq!(ok.len(), 2);
+    }
+}

@@ -1,0 +1,156 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! CSSOM-style computed value serialization for StylePool entries.
+
+use crate::computed::types::*;
+use crate::computed::StylePool;
+
+impl StylePool {
+    pub fn serialize_property(&self, id: StyleId, prop: &str) -> Option<String> {
+        if prop.starts_with("--") {
+            return self.serialize_custom_property(id, prop);
+        }
+        let lower = prop.to_ascii_lowercase();
+        self.serialize_standard(id, &lower)
+    }
+
+    fn serialize_custom_property(&self, id: StyleId, prop: &str) -> Option<String> {
+        let name = self.atoms.get(prop)?;
+        let value = self.get_custom_prop(self.get(id).custom_props, name)?;
+        Some(value.to_owned())
+    }
+
+    fn serialize_standard(&self, id: StyleId, prop: &str) -> Option<String> {
+        let style = self.get(id);
+        let rare = self.rare_layout(style.rare_layout);
+        let paint = self.paint(style.paint);
+        let extra = self.cssom_extra(style.cssom_extra);
+        let value = match prop {
+            "display" => style.display.as_str().to_owned(),
+            "position" => style.position.as_str().to_owned(),
+            "float" => style.float.as_str().to_owned(),
+            "clear" => style.clear.as_str().to_owned(),
+            "box-sizing" => style.box_sizing.as_str().to_owned(),
+            "writing-mode" => style.writing_mode.as_str().to_owned(),
+            "direction" => style.direction.as_str().to_owned(),
+            "width" => fmt_lpa(style.width),
+            "height" => fmt_lpa(style.height),
+            "margin-top" => fmt_lpa(style.margin[0]),
+            "margin-right" => fmt_lpa(style.margin[1]),
+            "margin-bottom" => fmt_lpa(style.margin[2]),
+            "margin-left" => fmt_lpa(style.margin[3]),
+            "padding-top" => fmt_lp(rare.padding[0]),
+            "padding-right" => fmt_lp(rare.padding[1]),
+            "padding-bottom" => fmt_lp(rare.padding[2]),
+            "padding-left" => fmt_lp(rare.padding[3]),
+            "border-top-width" => fmt_px(style.border_width[0]),
+            "border-right-width" => fmt_px(style.border_width[1]),
+            "border-bottom-width" => fmt_px(style.border_width[2]),
+            "border-left-width" => fmt_px(style.border_width[3]),
+            "border-top-style" => paint.border_style[0].as_str().to_owned(),
+            "border-right-style" => paint.border_style[1].as_str().to_owned(),
+            "border-bottom-style" => paint.border_style[2].as_str().to_owned(),
+            "border-left-style" => paint.border_style[3].as_str().to_owned(),
+            "border-top-color" => fmt_opt_color(paint.border_color[0]),
+            "border-right-color" => fmt_opt_color(paint.border_color[1]),
+            "border-bottom-color" => fmt_opt_color(paint.border_color[2]),
+            "border-left-color" => fmt_opt_color(paint.border_color[3]),
+            "overflow-x" => style.overflow_x.as_str().to_owned(),
+            "overflow-y" => style.overflow_y.as_str().to_owned(),
+            "color" => fmt_color(paint.color),
+            "background-color" => fmt_color(paint.background_color),
+            "opacity" => fmt_num(paint.opacity),
+            "visibility" => paint.visibility.as_str().to_owned(),
+            "font-size" => fmt_px(style.font_size),
+            "font-weight" => fmt_num(style.font_weight),
+            "font-style" => style.font_style.as_str().to_owned(),
+            "line-height" => fmt_line_height(style.line_height),
+            "text-align" => style.text_align.as_str().to_owned(),
+            "white-space" => style.white_space.as_str().to_owned(),
+            "z-index" => fmt_z_index(rare.z_index),
+            "order" => rare.order.to_string(),
+            "flex-direction" => rare.flex_direction.as_str().to_owned(),
+            "flex-wrap" => rare.flex_wrap.as_str().to_owned(),
+            "flex-grow" => fmt_num(rare.flex_grow),
+            "flex-shrink" => fmt_num(rare.flex_shrink),
+            "flex-basis" => fmt_lpa(rare.flex_basis),
+            "align-items" => rare.align_items.as_str().to_owned(),
+            "align-self" => rare.align_self.as_str().to_owned(),
+            "align-content" => rare.align_content.as_str().to_owned(),
+            "justify-content" => rare.justify_content.as_str().to_owned(),
+            "justify-items" => rare.justify_items.as_str().to_owned(),
+            "justify-self" => rare.justify_self.as_str().to_owned(),
+            "row-gap" => fmt_lp(rare.row_gap),
+            "column-gap" => fmt_lp(rare.column_gap),
+            "outline-width" => fmt_px(paint.outline_width),
+            "outline-style" => paint.outline_style.as_str().to_owned(),
+            "outline-color" => fmt_opt_color(paint.outline_color),
+            "outline-offset" => fmt_px(paint.outline_offset),
+            "cursor" => fmt_extra(extra.cursor.as_deref(), "auto"),
+            "pointer-events" => fmt_extra(extra.pointer_events.as_deref(), "auto"),
+            "user-select" => fmt_extra(extra.user_select.as_deref(), "auto"),
+            "text-transform" => fmt_extra(extra.text_transform.as_deref(), "none"),
+            _ => return None,
+        };
+        Some(value)
+    }
+}
+
+fn fmt_num(value: f32) -> String {
+    format!("{}", canon_f32(value))
+}
+
+fn fmt_px(value: f32) -> String {
+    format!("{}px", fmt_num(value))
+}
+
+fn fmt_lp(value: LengthPct) -> String {
+    match value {
+        LengthPct::Px(px) => fmt_px(px),
+        LengthPct::Pct(pct) => format!("{}%", fmt_num(pct)),
+        LengthPct::Calc { px, pct } => {
+            format!("calc({}px + {}%)", fmt_num(px), fmt_num(pct))
+        }
+    }
+}
+
+fn fmt_lpa(value: LengthPctAuto) -> String {
+    match value {
+        LengthPctAuto::Auto => "auto".to_owned(),
+        LengthPctAuto::Px(px) => fmt_px(px),
+        LengthPctAuto::Pct(pct) => format!("{}%", fmt_num(pct)),
+        LengthPctAuto::Calc { px, pct } => {
+            format!("calc({}px + {}%)", fmt_num(px), fmt_num(pct))
+        }
+        LengthPctAuto::MinContent => "min-content".to_owned(),
+        LengthPctAuto::MaxContent => "max-content".to_owned(),
+        LengthPctAuto::FitContent => "fit-content".to_owned(),
+    }
+}
+
+fn fmt_color(color: Rgba8) -> String {
+    let [r, g, b, a] = color.0;
+    if a == 255 {
+        return format!("rgb({r}, {g}, {b})");
+    }
+    let alpha = (f32::from(a) * 1000.0 / 255.0).round() / 1000.0;
+    format!("rgba({r}, {g}, {b}, {})", fmt_num(alpha))
+}
+
+fn fmt_opt_color(color: Option<Rgba8>) -> String {
+    color.map_or_else(|| "currentcolor".to_owned(), fmt_color)
+}
+
+fn fmt_line_height(value: Option<f32>) -> String {
+    value.map_or_else(|| "normal".to_owned(), fmt_px)
+}
+
+fn fmt_z_index(value: Option<i32>) -> String {
+    value.map_or_else(|| "auto".to_owned(), |z| z.to_string())
+}
+
+fn fmt_extra(value: Option<&str>, default: &str) -> String {
+    value.unwrap_or(default).to_owned()
+}
