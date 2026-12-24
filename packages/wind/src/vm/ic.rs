@@ -195,6 +195,7 @@ pub(crate) fn fast_pic_set(
                 }
                 return true;
             }
+            kind if kind == IcKind::Accessor as u32 => {}
             _ => {
                 let outside = InlineCache::with_fields(
                     atom,
@@ -669,6 +670,9 @@ fn view_pic_rest(
                     return value;
                 }
             }
+            kind if kind == IcKind::Accessor as u32 && shape != ShapeId::DICT.0 => {
+                return Value::EMPTY;
+            }
             _ => {}
         }
     }
@@ -750,6 +754,9 @@ pub(crate) enum Entered {
     Failed(Value),
 }
 
+/// Finds an `IcKind::Accessor` PIC slot in one pass using a single 64-bit shape+kind key.
+/// Unrolls the first three slots where polymorphic accessor sites almost always hit.
+#[inline(always)]
 pub(crate) fn pic_accessor_slot(
     vm: &Vm,
     chunk: ChunkId,
@@ -758,15 +765,30 @@ pub(crate) fn pic_accessor_slot(
 ) -> Option<u32> {
     let body = vm.chunks.get(chunk)?.as_resident()?;
     let table = body.pics.get(pic_index as usize)?;
-    let len = table.len();
-    table.shape_aux[..len]
-        .iter()
-        .enumerate()
-        .find_map(|(index, &shape_aux)| {
-            let aux = (shape_aux >> 32) as u32;
-            (ShapeId(shape_aux as u32) == shape && aux & 0xFF == IcKind::Accessor as u32)
-                .then_some(table.slot_or_target[index])
-        })
+    let want = u64::from(shape.0) | (u64::from(IcKind::Accessor as u32) << 32);
+    if table.shape_aux[0] == want {
+        return Some(table.slot_or_target[0]);
+    }
+    if table.shape_aux[1] == want {
+        return Some(table.slot_or_target[1]);
+    }
+    let s2 = table.shape_aux[2];
+    if s2 == want {
+        return Some(table.slot_or_target[2]);
+    }
+    if s2 == PicEntry::EMPTY_SHAPE_AUX {
+        return None;
+    }
+    for index in 3..table.shape_aux.len() {
+        let sa = table.shape_aux[index];
+        if sa == want {
+            return Some(table.slot_or_target[index]);
+        }
+        if sa == PicEntry::EMPTY_SHAPE_AUX {
+            break;
+        }
+    }
+    None
 }
 
 pub(crate) fn store_accessor_slot(
