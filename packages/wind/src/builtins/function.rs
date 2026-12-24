@@ -159,7 +159,7 @@ fn function_ctor_parts(
 /// Skipping the wrapper script avoids an extra chunk, closure, and interpreter frame per call.
 fn compile_dynamic_function(
     vm: &mut Vm,
-    program: &crate::parser::ast::Program,
+    program: crate::parser::ast::Program,
     fn_id: crate::parser::ast::FnId,
     source: &str,
 ) -> R<ChunkId> {
@@ -171,12 +171,13 @@ fn compile_dynamic_function(
         return crate::compiler::lazy_store::compile_function_program(vm, program, fn_id, source);
     }
     let chunk = crate::compiler::compile_function_chunk(
-        program,
+        &program,
         fn_id,
         &mut vm.heap,
         &mut vm.atoms,
         &mut vm.chunks,
     )?;
+    drop(program);
     vm.attach_source(first, source);
     Ok(chunk)
 }
@@ -225,7 +226,7 @@ fn function_ctor(
             })?;
         let (program, fn_id) =
             crate::parser::parse_dynamic_function(&source, &mut vm.atoms, vm.proposals, body_open)?;
-        let chunk = compile_dynamic_function(vm, &program, fn_id, &source)?;
+        let chunk = compile_dynamic_function(vm, program, fn_id, &source)?;
         let anonymous = vm.atoms.intern("anonymous");
         if let Some(entry) = vm.chunks.get_mut(chunk) {
             entry.anonymous_source = true;

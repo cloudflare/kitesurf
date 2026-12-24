@@ -105,6 +105,7 @@ pub struct LazyPlan {
 #[derive(Clone, Debug)]
 pub struct LazyScript {
     pub source: Arc<str>,
+    pub len: usize,
     pub live: u32,
 }
 
@@ -147,7 +148,15 @@ pub struct LazyMemStats {
 impl LazyStore {
     /// Reserves a script slot for `source`.
     pub fn add_script(&mut self, source: Arc<str>) -> u32 {
-        let script = LazyScript { source, live: 0 };
+        let len = source.len();
+        self.push_script(LazyScript {
+            source,
+            len,
+            live: 0,
+        })
+    }
+
+    fn push_script(&mut self, script: LazyScript) -> u32 {
         if let Some(index) = self.script_free.pop()
             && let Some(slot) = self.scripts.get_mut(index as usize)
         {
@@ -157,6 +166,25 @@ impl LazyStore {
         let index = self.scripts.len() as u32;
         self.scripts.push(Some(script));
         index
+    }
+
+    /// Reserves a script slot with its source length so deferral checks work before copying.
+    /// The source text is filled by `set_script_source` only after the AST is dropped.
+    pub fn reserve_script(&mut self, len: usize) -> u32 {
+        self.push_script(LazyScript {
+            source: Arc::from(""),
+            len,
+            live: 0,
+        })
+    }
+
+    /// Fills a reserved script slot with its source text once compilation succeeds.
+    /// Both `source` and `len` stay in sync for any deferred function compiled later.
+    pub fn set_script_source(&mut self, script: u32, source: Arc<str>) {
+        if let Some(Some(slot)) = self.scripts.get_mut(script as usize) {
+            slot.len = source.len();
+            slot.source = source;
+        }
     }
 
     /// Releases an empty script slot after compilation.
@@ -416,8 +444,7 @@ pub(crate) fn compile_script_source(
         crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
     with_vm_store(vm, |vm, store| {
         store.proposals = vm.proposals;
-        let text: Arc<str> = Arc::from(source);
-        let script = store.add_script(Arc::clone(&text));
+        let script = store.reserve_script(source.len());
         let result = crate::compiler::compile_script_in_vm(
             &program,
             &mut vm.heap,
@@ -427,7 +454,10 @@ pub(crate) fn compile_script_source(
             store,
             script,
         );
+        drop(program);
         if result.is_ok() {
+            let text: Arc<str> = Arc::from(source);
+            store.set_script_source(script, Arc::clone(&text));
             vm.chunks.add_source(first, &text);
         } else {
             // Stubs that stay behind would later free entries that belong to other functions.
@@ -444,17 +474,16 @@ pub(crate) fn compile_script_source(
 /// Shares `source` between the lazy store and chunk table without a script wrapper chunk.
 pub(crate) fn compile_function_program(
     vm: &mut crate::vm::Vm,
-    program: &crate::parser::ast::Program,
+    program: crate::parser::ast::Program,
     fn_id: crate::parser::ast::FnId,
     source: &str,
 ) -> Result<ChunkId, JsError> {
     let first = vm.chunks.mark();
     let mut store = std::mem::take(&mut vm.lazy_store);
     store.proposals = vm.proposals;
-    let text: Arc<str> = Arc::from(source);
-    let script = store.add_script(Arc::clone(&text));
+    let script = store.reserve_script(source.len());
     let result = crate::compiler::compile_function_in_vm(
-        program,
+        &program,
         fn_id,
         &mut vm.heap,
         &mut vm.atoms,
@@ -462,7 +491,10 @@ pub(crate) fn compile_function_program(
         &mut store,
         script,
     );
+    drop(program);
     if result.is_ok() {
+        let text: Arc<str> = Arc::from(source);
+        store.set_script_source(script, Arc::clone(&text));
         vm.chunks.add_source(first, &text);
     }
     if result.is_err() {
@@ -710,7 +742,7 @@ impl<'a> Compiler<'a> {
         else {
             return false;
         };
-        if full_end as usize > script.source.len() {
+        if full_end as usize > script.len {
             return false;
         }
         policy.force || full_end - full_start >= policy.min_bytes

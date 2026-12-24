@@ -52,6 +52,7 @@ fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bo
             &mut vm.chunks,
             false,
         )?;
+        drop(program);
         vm.attach_source(first, source);
         chunk
     };

@@ -202,7 +202,7 @@ fn clear_table<T: Copy>(slot: &mut Option<Box<[T]>>, empty: T) {
 }
 
 impl ProtoCache {
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             entries: None,
             accessors: None,
@@ -216,11 +216,11 @@ impl ProtoCache {
     }
 
     pub(crate) fn new() -> Self {
-        Self {
-            entries: Some(vec![Entry::<Value>::EMPTY; ENTRIES].into_boxed_slice()),
-            places: Some(vec![Place::EMPTY; ENTRIES].into_boxed_slice()),
-            ..Self::empty()
-        }
+        Self::empty()
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::empty();
     }
 
     pub(crate) fn clear(&mut self) {
@@ -232,6 +232,16 @@ impl ProtoCache {
         clear_table(&mut self.getters, GetterEntry::EMPTY);
         clear_table(&mut self.typed_lengths, TypedLengthEntry::EMPTY);
         self.getter_misses = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_none()
+            && self.places.is_none()
+            && self.additions.is_none()
+            && self.accessors.is_none()
+            && self.getters.is_none()
+            && self.typed_lengths.is_none()
     }
 
     #[cfg(test)]

@@ -13,7 +13,7 @@ use std::alloc::{GlobalAlloc, System};
 use std::ptr::{NonNull, null_mut};
 
 /// Page size and alignment; a page header is found by masking a slot's address.
-pub(crate) const PAGE: usize = 16 * 1024;
+pub(crate) const PAGE: usize = 4 * 1024;
 /// Largest request served from pages; anything larger goes to `System`.
 pub(crate) const MAX_SMALL: usize = 256;
 /// Largest alignment a slot guarantees: page-aligned pages, an 8-byte header, and the classes
@@ -126,11 +126,13 @@ pub(crate) struct Slabs {
     chunk_next: *mut u8,
     chunk_end: *mut u8,
     chunk_bytes: usize,
+    next_chunk: usize,
 }
 
-/// Pages come from the heap this many at a time: a page-aligned request costs the heap up to a
-/// page of alignment slack, which a lone page would pay every time.
-pub(crate) const CHUNK: usize = 64 * PAGE;
+/// Pages come from the heap in geometrically growing chunks: a page-aligned request costs the heap
+/// up to a page of alignment slack, which a lone page would pay every time.
+pub(crate) const CHUNK_MIN: usize = 32 * PAGE;
+pub(crate) const CHUNK_MAX: usize = 128 * PAGE;
 
 impl Slabs {
     pub(crate) const fn new() -> Self {
@@ -141,6 +143,7 @@ impl Slabs {
             chunk_next: null_mut(),
             chunk_end: null_mut(),
             chunk_bytes: 0,
+            next_chunk: CHUNK_MIN,
         }
     }
 
@@ -158,13 +161,13 @@ impl Slabs {
         unsafe { self.alloc_with(class, alloc_system_chunk) }
     }
 
-    // SAFETY: `self` must not be used concurrently and `get_chunk` returns a 1 MiB chunk.
+    // SAFETY: `self` must not be used concurrently and `get_chunk` returns a live chunk of its size.
     // Returns a slot of `class`, or null when no page can be had.
     #[inline]
     pub(crate) unsafe fn alloc_with(
         &mut self,
         class: usize,
-        get_chunk: unsafe fn() -> *mut u8,
+        get_chunk: unsafe fn(usize) -> *mut u8,
     ) -> *mut u8 {
         let Some(mut page_ptr) =
             self.partial[class].or_else(|| unsafe { self.alloc_new_page(class, get_chunk) })
@@ -202,7 +205,7 @@ impl Slabs {
     unsafe fn alloc_new_page(
         &mut self,
         class: usize,
-        get_chunk: unsafe fn() -> *mut u8,
+        get_chunk: unsafe fn(usize) -> *mut u8,
     ) -> Option<NonNull<Page>> {
         let page_ptr = unsafe { self.new_page(get_chunk)? };
         unsafe { self.push(class, page_ptr) };
@@ -263,18 +266,20 @@ impl Slabs {
     // setup or chunk arithmetic in its frame.
     #[cold]
     #[inline(never)]
-    unsafe fn new_page(&mut self, get_chunk: unsafe fn() -> *mut u8) -> Option<NonNull<Page>> {
+    unsafe fn new_page(&mut self, get_chunk: unsafe fn(usize) -> *mut u8) -> Option<NonNull<Page>> {
         let page = if let Some(page) = self.free_pages {
             self.free_pages = unsafe { page.as_ref().next };
             page
         } else {
             if self.chunk_next == self.chunk_end {
-                // SAFETY: `get_chunk` returns a live, page-aligned CHUNK of bytes.
+                let size = self.next_chunk;
+                // SAFETY: `get_chunk` returns a live, page-aligned chunk of `size` bytes.
                 // The chunk is owned by these slabs until the allocator is torn down.
-                let chunk = NonNull::new(unsafe { get_chunk() })?;
+                let chunk = NonNull::new(unsafe { get_chunk(size) })?;
                 self.chunk_next = chunk.as_ptr();
-                self.chunk_end = unsafe { chunk.as_ptr().add(CHUNK) };
-                self.chunk_bytes += CHUNK;
+                self.chunk_end = unsafe { chunk.as_ptr().add(size) };
+                self.chunk_bytes += size;
+                self.next_chunk = (size * 2).min(CHUNK_MAX);
             }
             // SAFETY: the chunk contains a whole number of pages. Only the last
             // increment reaches the one-past pointer, which is never dereferenced.
@@ -331,18 +336,17 @@ impl Slabs {
     }
 }
 
-pub(crate) fn chunk_layout() -> Layout {
-    // PAGE is a power of two, so it is a valid alignment, and CHUNK is a multiple of it.
-    Layout::from_size_align(CHUNK, PAGE).expect("PAGE is a power of two")
+pub(crate) fn chunk_layout(bytes: usize) -> Layout {
+    Layout::from_size_align(bytes, PAGE).expect("PAGE is a power of two")
 }
 
 #[cfg(test)]
 // SAFETY: tests call this on one thread with a valid chunk layout.
-// The system allocator returns a live 1 MiB chunk or null.
-unsafe fn alloc_system_chunk() -> *mut u8 {
+// The system allocator returns a live chunk of that size or null.
+unsafe fn alloc_system_chunk(bytes: usize) -> *mut u8 {
     // SAFETY: `chunk_layout` is a valid nonzero layout and System is the host allocator.
     // The returned chunk stays live until the test process ends.
-    unsafe { System.alloc(chunk_layout()) }
+    unsafe { System.alloc(chunk_layout(bytes)) }
 }
 
 #[cfg(test)]
@@ -438,9 +442,9 @@ mod tests {
         let slots = alloc_slots(
             &mut slabs,
             class,
-            slots_per_page(class) * (CHUNK / PAGE + 1),
+            slots_per_page(class) * (CHUNK_MIN / PAGE + 1),
         );
-        assert_eq!(slabs.page_bytes(), 2 * CHUNK);
+        assert_eq!(slabs.page_bytes(), CHUNK_MIN + CHUNK_MIN * 2);
 
         for page in slots.chunks_exact(slots_per_page(class)) {
             unsafe {
@@ -489,7 +493,7 @@ mod tests {
         let more = alloc_slots(&mut slabs, other, slots_per_page(other) * 3);
         assert_eq!(slabs.pages, 4);
         assert_eq!(slabs.chunk_next, bump, "the three freed pages are reused");
-        assert_eq!(slabs.page_bytes(), CHUNK);
+        assert_eq!(slabs.page_bytes(), CHUNK_MIN);
         for &s in &more {
             unsafe { slabs.dealloc(s, layout(100, 4)) };
         }
@@ -509,6 +513,32 @@ mod tests {
         assert_eq!(slabs.pages, 1);
         for &s in &first {
             unsafe { slabs.dealloc(s, layout(256, 8)) };
+        }
+    }
+
+    #[test]
+    fn chunks_grow_from_128k_to_512k_and_keep_size_on_null() {
+        unsafe fn null_chunk(_bytes: usize) -> *mut u8 {
+            null_mut()
+        }
+        let mut slabs = Slabs::new();
+        let class = class_of(layout(256, 8)).unwrap();
+        let null_slot = unsafe { slabs.alloc_with(class, null_chunk) };
+        assert!(null_slot.is_null());
+        assert_eq!(slabs.page_bytes(), 0);
+        assert_eq!(slabs.next_chunk, CHUNK_MIN);
+
+        let per_page = slots_per_page(class);
+        let mut slots = alloc_slots(&mut slabs, class, per_page * 32);
+        assert_eq!(slabs.page_bytes(), 128 * 1024);
+        slots.extend(alloc_slots(&mut slabs, class, 1));
+        assert_eq!(slabs.page_bytes(), 384 * 1024);
+        slots.extend(alloc_slots(&mut slabs, class, per_page * 64));
+        assert_eq!(slabs.page_bytes(), 896 * 1024);
+        slots.extend(alloc_slots(&mut slabs, class, per_page * 128));
+        assert_eq!(slabs.page_bytes(), 1408 * 1024);
+        for slot in slots {
+            unsafe { slabs.dealloc(slot, layout(256, 8)) };
         }
     }
 }

@@ -4,6 +4,7 @@
 
 //! Realm intrinsics, the prebuilt `RealmSnapshot`, and script evaluation.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::builtins::install_bootstrap_realm;
@@ -313,6 +314,14 @@ impl Realm {
 
     /// Builds a fresh realm with the given options from a shared snapshot.
     pub fn with_options(options: RealmOptions) -> Result<Self, JsError> {
+        let seen = if options.proposals {
+            &PROPOSALS_REALM_SEEN
+        } else {
+            &DEFAULT_REALM_SEEN
+        };
+        if !seen.swap(true, Ordering::AcqRel) && snapshot_cell(options.proposals).get().is_none() {
+            return Self::new_unshared_with_options(options);
+        }
         Ok(RealmSnapshot::shared_with(options)?.instantiate_with(options))
     }
 
@@ -333,6 +342,7 @@ impl Realm {
         let mut host = BootstrapHost;
         let intrinsics = install_bootstrap_realm(&mut vm, &mut host)?;
         vm.intrinsics = intrinsics;
+        shrink_snapshot(&mut vm);
         apply_lazy_options(&mut vm, options.lazy);
         Ok(Self { vm, intrinsics })
     }
@@ -356,6 +366,16 @@ pub struct RealmSnapshot {
 
 static SHARED_SNAPSHOT: OnceLock<Result<RealmSnapshot, JsError>> = OnceLock::new();
 static SHARED_PROPOSALS_SNAPSHOT: OnceLock<Result<RealmSnapshot, JsError>> = OnceLock::new();
+static DEFAULT_REALM_SEEN: AtomicBool = AtomicBool::new(false);
+static PROPOSALS_REALM_SEEN: AtomicBool = AtomicBool::new(false);
+
+fn snapshot_cell(proposals: bool) -> &'static OnceLock<Result<RealmSnapshot, JsError>> {
+    if proposals {
+        &SHARED_PROPOSALS_SNAPSHOT
+    } else {
+        &SHARED_SNAPSHOT
+    }
+}
 
 impl RealmSnapshot {
     /// Builds a realm snapshot with the bootstrap builtins installed.
@@ -381,11 +401,7 @@ impl RealmSnapshot {
 
     /// Returns the cached snapshot for `options`.
     pub fn shared_with(options: RealmOptions) -> Result<&'static Self, JsError> {
-        let cell = if options.proposals {
-            &SHARED_PROPOSALS_SNAPSHOT
-        } else {
-            &SHARED_SNAPSHOT
-        };
+        let cell = snapshot_cell(options.proposals);
         match cell.get_or_init(|| Self::build_with(options)) {
             Ok(snapshot) => Ok(snapshot),
             Err(error) => Err(error.clone()),
@@ -433,6 +449,7 @@ fn shrink_snapshot(vm: &mut Vm) {
     vm.global_index.shrink_to_fit();
     vm.natives.shrink_to_fit();
     vm.native_objects.shrink_to_fit();
+    vm.proto_cache.reset();
 }
 
 #[cfg(test)]
@@ -546,6 +563,50 @@ mod tests {
             let text = realm.vm.heap.strings.to_rust_string_lossy(text);
             assert_eq!(text, expected);
         }
+    }
+
+    #[test]
+    fn second_realm_is_isolated_from_first_and_snapshot_drops_proto_cache() {
+        let mut host = crate::DefaultHost;
+        let mut first = Realm::new().expect("first");
+        first
+            .eval_value(
+                "Object.prototype.leakedProp = 1; globalThis.leakedGlobal = 2;",
+                &mut host,
+            )
+            .expect("mutate first");
+        let mut second = Realm::new().expect("second");
+        let value = second
+            .eval_value(
+                "typeof Object.prototype.leakedProp + '|' + typeof globalThis.leakedGlobal",
+                &mut host,
+            )
+            .expect("eval second");
+        let text = value.as_string().expect("string");
+        assert_eq!(
+            second.vm.heap.strings.to_rust_string_lossy(text),
+            "undefined|undefined"
+        );
+        second
+            .eval_value(
+                "Object.prototype.secondLeak = 3; globalThis.secondGlobal = 4;",
+                &mut host,
+            )
+            .expect("mutate second");
+        let mut third = Realm::new().expect("third");
+        let value = third
+            .eval_value(
+                "typeof Object.prototype.secondLeak + '|' + typeof globalThis.secondGlobal",
+                &mut host,
+            )
+            .expect("eval third");
+        let text = value.as_string().expect("string");
+        assert_eq!(
+            third.vm.heap.strings.to_rust_string_lossy(text),
+            "undefined|undefined"
+        );
+        let snapshot = RealmSnapshot::build().expect("snapshot");
+        assert!(snapshot.vm.proto_cache.is_empty());
     }
 
     #[test]

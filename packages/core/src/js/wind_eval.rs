@@ -103,22 +103,26 @@ impl WindEvalContext<DefaultHost> {
 
     /// Creates a realm of `kind` from the shared snapshot.
     pub fn with_kind(kind: RealmKind) -> Result<Self, JsError> {
-        let snapshot = RealmSnapshot::shared()?;
-        Ok(Self::from_snapshot_with_host(snapshot, DefaultHost, kind))
+        Ok(Self::from_realm_with_host(Realm::new()?, DefaultHost, kind))
     }
 }
 
 impl<H: HostHooks<Vm>> WindEvalContext<H> {
     /// Creates a realm of `kind` over `host` from the shared snapshot.
     pub fn with_host(host: H, kind: RealmKind) -> Result<Self, JsError> {
-        let snapshot = RealmSnapshot::shared()?;
-        Ok(Self::from_snapshot_with_host(snapshot, host, kind))
+        Ok(Self::from_realm_with_host(Realm::new()?, host, kind))
     }
 
     /// Creates a realm of `kind` over `host` by cloning `snapshot`.
     pub fn from_snapshot_with_host(snapshot: &RealmSnapshot, host: H, kind: RealmKind) -> Self {
+        Self::from_realm_with_host(snapshot.instantiate(), host, kind)
+    }
+
+    /// Creates a realm of `kind` over `host` from an existing realm.
+    /// The caller owns the realm and its host hooks for this context.
+    pub fn from_realm_with_host(realm: Realm, host: H, kind: RealmKind) -> Self {
         Self {
-            realm: snapshot.instantiate(),
+            realm,
             host,
             budget: EvalBudget::default(),
             stats: EvalStats::default(),

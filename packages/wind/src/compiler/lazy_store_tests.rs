@@ -583,3 +583,14 @@ fn immediate_call_apply_bind_and_sequence_compile_eagerly() {
         assert_eq!((created, compiled), (1, 0), "source {source}");
     }
 }
+
+#[test]
+fn reserved_script_defers_and_preserves_to_string() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation_forced();
+    let source = "function deferred(x) { return x + 1 } deferred(41) + '|' + deferred.toString()";
+    let result = engine.eval_script(source).expect("eval");
+    assert_eq!(result, "42|function deferred(x) { return x + 1 }");
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert!(created >= 1 && compiled >= 1);
+}

@@ -52,11 +52,11 @@ impl Drop for MockPages {
 }
 // SAFETY: called only while a TestAlloc holds TEST_LOCK and has published its heap.
 // The heap pointer is valid until TestAlloc::drop clears it before dropping the heap.
-unsafe fn test_alloc_chunk() -> *mut u8 {
+unsafe fn test_alloc_chunk(bytes: usize) -> *mut u8 {
     let heap = SLAB_HEAP.load(Relaxed) as *mut TalcHeap<MockPages>;
     // SAFETY: TEST_LOCK keeps the published heap alive and exclusively borrowed.
     // The slab chunk is allocated with the same heap that TestAlloc owns.
-    unsafe { (*heap).alloc(crate::small_alloc::chunk_layout(), false) }
+    unsafe { (*heap).alloc(crate::small_alloc::chunk_layout(bytes), false) }
 }
 struct TestAlloc {
     slabs: Slabs,

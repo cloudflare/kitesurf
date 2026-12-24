@@ -90,6 +90,7 @@ pub(crate) fn compile_script_chunk(vm: &mut Vm, source: &str) -> Result<ChunkId,
         &mut vm.chunks,
         false,
     )?;
+    drop(program);
     if !vm.installing_builtins {
         vm.attach_source(first, source);
     }
