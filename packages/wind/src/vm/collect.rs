@@ -147,6 +147,7 @@ impl Vm {
             .hidden_globals
             .values()
             .chain(self.type_names.iter().flatten())
+            .chain(self.to_string_tags.iter().flatten())
         {
             visit(value);
         }

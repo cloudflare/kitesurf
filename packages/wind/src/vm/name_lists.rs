@@ -20,6 +20,8 @@ use super::property_cold::atom_index;
 
 const INDEX_BITS: u32 = 6;
 const LISTS: usize = 1 << INDEX_BITS;
+const FOR_IN_BITS: u32 = 8;
+const FOR_IN_LISTS: usize = 1 << FOR_IN_BITS;
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -138,24 +140,28 @@ impl ForInHint {
 
 #[derive(Clone)]
 struct Tables {
-    for_in: [Entry; LISTS],
+    for_in: [Entry; FOR_IN_LISTS],
     own_keys: [OwnKeyEntry; LISTS],
     shape_keys: [ShapeKeyEntry; LISTS],
     assign_shapes: [AssignEntry; LISTS],
     split_cache: [SplitEntry; LISTS],
     plain_desc_proto: Option<(ObjectId, u32)>,
+    empty_enum_proto: Option<(ObjectId, u32)>,
+    clean_to_string_protos: Option<u32>,
     hint: ForInHint,
 }
 
 impl Tables {
     fn empty() -> Self {
         Self {
-            for_in: [Entry::EMPTY; LISTS],
+            for_in: [Entry::EMPTY; FOR_IN_LISTS],
             own_keys: [OwnKeyEntry::EMPTY; LISTS],
             shape_keys: core::array::from_fn(|_| ShapeKeyEntry::EMPTY),
             assign_shapes: [AssignEntry::EMPTY; LISTS],
             split_cache: [SplitEntry::EMPTY; LISTS],
             plain_desc_proto: None,
+            empty_enum_proto: None,
+            clean_to_string_protos: None,
             hint: ForInHint::EMPTY,
         }
     }
@@ -192,6 +198,12 @@ impl NameLists {
         (mixed >> (u32::BITS - INDEX_BITS)) as usize
     }
 
+    fn for_in_slot(shape: ShapeId, proto: Option<ObjectId>) -> usize {
+        let proto = proto.map_or(0, ObjectId::raw);
+        let mixed = (shape.0 ^ proto.rotate_left(16)).wrapping_mul(0x9E37_79B1);
+        (mixed >> (u32::BITS - FOR_IN_BITS)) as usize
+    }
+
     fn shape_slot(shape: ShapeId) -> usize {
         let mixed = shape.0.wrapping_mul(0x9E37_79B1);
         (mixed >> (u32::BITS - INDEX_BITS)) as usize
@@ -208,7 +220,7 @@ impl NameLists {
         proto: Option<ObjectId>,
         epoch: u32,
     ) -> Option<ObjectId> {
-        let entry = self.tables()?.for_in[Self::slot(shape, proto)];
+        let entry = self.tables()?.for_in[Self::for_in_slot(shape, proto)];
         let same = entry.shape == shape && entry.proto == proto && entry.epoch == epoch;
         entry.list.filter(|_| same)
     }
@@ -220,7 +232,7 @@ impl NameLists {
         epoch: u32,
         list: ObjectId,
     ) {
-        self.tables_mut().for_in[Self::slot(shape, proto)] = Entry {
+        self.tables_mut().for_in[Self::for_in_slot(shape, proto)] = Entry {
             shape,
             proto,
             epoch,
@@ -248,6 +260,97 @@ impl NameLists {
         let matched = hint.shape == shape && hint.key == key && hint.gc_count == gc_count;
         matched.then_some(hint.offset)
     }
+}
+
+pub(crate) fn is_known_empty_for_in_proto(vm: &Vm, proto: ObjectId) -> bool {
+    vm.heap.elements_of(proto).is_none()
+        && vm.name_lists.tables().is_some_and(|t| {
+            t.empty_enum_proto == Some((proto, vm.heap.shapes.global_proto_epoch() as u32))
+        })
+}
+
+pub(crate) fn proto_is_empty_for_in(vm: &mut Vm, proto: Option<ObjectId>) -> bool {
+    let Some(proto_id) = proto else {
+        return true;
+    };
+    if is_known_empty_for_in_proto(vm, proto_id) {
+        return true;
+    }
+    if Some(proto_id) != vm.intrinsics.object_proto {
+        return false;
+    }
+    let header = vm.heap.header(proto_id);
+    if header.kind != ObjectKind::Ordinary
+        || header.shape == ShapeId::PROXY
+        || header.proto.is_some()
+        || header.elements.is_some()
+        || vm.global_object == Some(proto_id)
+    {
+        return false;
+    }
+    let clean = crate::vm::plain_object::visit_names(vm, proto_id, |property| {
+        !property.flags.contains(PropertyFlags::ENUMERABLE)
+    });
+    if !clean {
+        return false;
+    }
+    watch(vm, proto_id, None);
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    vm.name_lists.tables_mut().empty_enum_proto = Some((proto_id, epoch));
+    true
+}
+
+pub(crate) fn clean_to_string_protos(vm: &mut Vm) -> bool {
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    if vm
+        .name_lists
+        .tables()
+        .is_some_and(|t| t.clean_to_string_protos == Some(epoch))
+    {
+        return true;
+    }
+    let Some(obj_proto) = vm.intrinsics.object_proto else {
+        return false;
+    };
+    let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
+    let header = vm.heap.header(obj_proto);
+    let clean_obj = header.proto.is_none()
+        && header.kind == ObjectKind::Ordinary
+        && header.shape != ShapeId::PROXY
+        && vm.global_object != Some(obj_proto)
+        && own_private(vm, obj_proto, tag_atom).is_none();
+    if !clean_obj {
+        return false;
+    }
+    let protos = [
+        vm.intrinsics.array_proto,
+        vm.intrinsics.regexp_proto,
+        vm.intrinsics.function_proto,
+        vm.intrinsics.string_proto,
+        vm.intrinsics.number_proto,
+        vm.intrinsics.boolean_proto,
+    ];
+    for proto in protos {
+        let Some(p) = proto else {
+            return false;
+        };
+        let header = vm.heap.header(p);
+        let clean = header.proto == Some(obj_proto)
+            && !matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy)
+            && header.shape != ShapeId::PROXY
+            && vm.global_object != Some(p)
+            && own_private(vm, p, tag_atom).is_none();
+        if !clean {
+            return false;
+        }
+    }
+    watch(vm, obj_proto, None);
+    for p in protos.into_iter().flatten() {
+        watch(vm, p, None);
+    }
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    vm.name_lists.tables_mut().clean_to_string_protos = Some(epoch);
+    true
 }
 
 #[inline]

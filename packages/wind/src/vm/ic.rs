@@ -707,7 +707,7 @@ pub(crate) fn fast_get_other(
         };
     }
     let member_kind = if let Some(id) = obj.as_string() {
-        if kind == IcKind::StringLength as u32 || kind == IcKind::ArrayLength as u32 {
+        if cache.atom == Atom::LENGTH && kind != IcKind::Uninitialized as u32 {
             return Value::from_u32(vm.heap.strings.len(id));
         }
         IcKind::StringMember as u32

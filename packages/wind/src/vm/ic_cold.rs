@@ -577,9 +577,13 @@ fn get_prop_ic_with(
     if let Some(id) = obj.as_string()
         && cache.atom == Atom::LENGTH
     {
-        // Replacing another entry here would discard it each time a site alternates between
-        // strings and arrays. The array entry already names `length`, so it serves both.
-        ic.once(vm, ShapeId::EMPTY, 0, pack_kind(IcKind::StringLength));
+        if super::ic::is_own(cache.aux()) {
+            let entry = make_entry(ShapeId::EMPTY, 0, pack_kind(IcKind::StringLength));
+            let next = add_pic_entry(vm, chunk, cache, entry);
+            ic.store(vm, next);
+        } else {
+            ic.once(vm, ShapeId::EMPTY, 0, pack_kind(IcKind::StringLength));
+        }
         let length = vm.heap.strings.len(id);
         return OpResult::Value(Value::from_number(f64::from(length)));
     }

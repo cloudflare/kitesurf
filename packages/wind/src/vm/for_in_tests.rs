@@ -196,11 +196,12 @@ fn loops_over_objects_of_one_shape_share_their_list() {
             "times(50, (i) => { var o = { x: 1 }; o[i] = i; o.y = 2; return o })",
             "49xy",
         ),
-        ("times(50, () => ({}))", ""),
     ] {
         let (result, lists) = lists_needed(setup, script);
         assert_eq!((result.as_str(), lists), (expected, 1), "{script}");
     }
+    let (result, lists) = lists_needed(setup, "times(50, () => ({}))");
+    assert_eq!((result.as_str(), lists), ("", 0));
     let changing = "times(3, (i) => { P.prototype['p' + i] = i; return new P(1) })";
     let (result, lists) = lists_needed(setup, changing);
     assert_eq!((result.as_str(), lists), ("nmp0p1p2", 3));
@@ -596,4 +597,24 @@ fn for_in_hint_is_invalidated_across_gc() {
             .expect("after gc"),
         "11,second,22,true,11,22"
     );
+}
+
+#[test]
+fn for_in_empty_nullish_and_proto_mutations() {
+    let source = r#"
+        (() => {
+          function keys(o) { const r = []; for (var k in o) r.push(k); return r.join(","); }
+          const out = [keys({}), keys(Object.create(null)), keys(null), keys(undefined)];
+          Object.prototype.extra = 1;
+          out.push(keys({}), keys(Object.create(null)), keys({ a: 2 }));
+          delete Object.prototype.extra;
+          out.push(keys({}), keys({ a: 2 }));
+          Object.prototype[0] = "z";
+          out.push(keys({}), keys({ a: 2 }));
+          delete Object.prototype[0];
+          out.push(keys({}), keys({ a: 2 }));
+          return out.join("|");
+        })()
+    "#;
+    assert_eq!(eval(source), "||||extra||a,extra||a|0|a,0||a");
 }

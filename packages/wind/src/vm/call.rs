@@ -553,6 +553,12 @@ pub(crate) fn call_known(
         return fail_callee_ran(vm, instr_pc, callee);
     };
     vm.safe_point(host);
+    if Some(callee_id) == vm.intrinsics.function_call
+        && argc >= 3
+        && enter::push_call_more(vm, MAX_CALL_DEPTH, caller_base, a, argc, resume_pc)
+    {
+        return Ran::Caught;
+    }
     let (native, argc) = match forward::direct_native(vm, callee_id, slot, argc) {
         Some(pair) => pair,
         None => {

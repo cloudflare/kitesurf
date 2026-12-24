@@ -207,6 +207,9 @@ pub(crate) fn iter_next(
     host: &mut dyn HostHooks<Vm>,
     token: Value,
 ) -> Result<(Value, bool), JsError> {
+    if token.is_null() {
+        return Ok((Value::UNDEFINED, true));
+    }
     if let Some(state) = token.as_object() {
         return for_in_next(vm, host, state);
     }

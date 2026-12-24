@@ -135,6 +135,7 @@ fn start_named(vm: &mut Vm, source: Value) -> Result<Option<Value>, JsError> {
     vm.charge_work(count * ELEMENT_ACCESS_WORK)?;
     let base = vm.enter_roots();
     vm.root_temp(source);
+    crate::vm::name_lists::proto_is_empty_for_in(vm, header.proto);
     let list = names_of(vm, id, header).and_then(|names| {
         vm.root_temp(names);
         match header.elements.filter(|_| count > 0) {
@@ -224,6 +225,9 @@ fn collect_names(vm: &Vm, id: ObjectId) -> Option<(Names, bool)> {
     let mut own = 0;
     let mut current = Some(id);
     while let Some(id) = current {
+        if !below.is_empty() && crate::vm::name_lists::is_known_empty_for_in_proto(vm, id) {
+            break;
+        }
         let start = names.len();
         let hidden = |name| below.iter().any(|&object| has_own_name(vm, object, name));
         let listed = visit_names(vm, id, |property| {
@@ -342,18 +346,37 @@ pub(crate) fn for_in_start_fast(vm: &mut Vm, base: usize, dst: u8, src: u8) -> b
         .get(base + usize::from(src))
         .copied()
         .unwrap_or_default();
+    if source.is_nullish() {
+        if let Some(slot) = vm.regs.get_mut(base + usize::from(dst)) {
+            *slot = Value::NULL;
+        }
+        return true;
+    }
     let Some(id) = source.as_object() else {
         return false;
     };
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Ordinary
-        || !header.shape.is_dynamic()
         || header.elements.is_some()
         || vm.global_object == Some(id)
     {
         return false;
     }
-    if header.proto.is_some() && !inherits_no_elements(vm, header.proto) {
+    if header.shape == ShapeId::EMPTY {
+        if crate::vm::name_lists::proto_is_empty_for_in(vm, header.proto) {
+            if let Some(slot) = vm.regs.get_mut(base + usize::from(dst)) {
+                *slot = Value::NULL;
+            }
+            return true;
+        }
+        return false;
+    }
+    if !header.shape.is_dynamic() {
+        return false;
+    }
+    if !crate::vm::name_lists::proto_is_empty_for_in(vm, header.proto)
+        && !inherits_no_elements(vm, header.proto)
+    {
         return false;
     }
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
@@ -379,7 +402,12 @@ pub(crate) fn for_in_next_fast(
     iter_reg: u8,
     payload: u32,
 ) -> Option<core::num::NonZeroI32> {
-    let state = vm.regs.get(base + usize::from(iter_reg))?.as_object()?;
+    let state_val = *vm.regs.get(base + usize::from(iter_reg))?;
+    if state_val.is_null() {
+        let delta = super::super::sign_extend_24(payload) as i32;
+        return core::num::NonZeroI32::new(2 + delta);
+    }
+    let state = state_val.as_object()?;
     let target_id = vm.heap.inline_value(state, TARGET).as_object()?;
     let cursor = vm.heap.inline_value(state, CURSOR).as_i32()? as usize;
     let list_id = vm.heap.inline_value(state, LIST).as_object()?;
