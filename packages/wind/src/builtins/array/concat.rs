@@ -14,7 +14,7 @@ use crate::builtins::R;
 use crate::builtins::{MAX_DENSE_ARRAY_LEN, elements_from_owned};
 use crate::heap::{ElementsKind, ObjHeader, ObjectKind};
 use crate::value::{ShapeId, Value};
-use crate::vm::{Vm, new_array, plain_object};
+use crate::vm::{Vm, plain_object};
 
 use super::SYMBOL_CONCAT_SPREADABLE;
 use super::generic::{array_concat_is_default, array_species_is_default};
@@ -33,6 +33,18 @@ enum Part<'a> {
 pub(super) fn concat_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R<Value>> {
     if !this.is_object() || !array_concat_is_default(vm) {
         return None;
+    }
+    if let Some(id) = this.as_object()
+        && vm.heap.elements_of(id).is_none()
+    {
+        vm.heap.materialize_cell_elements(id);
+    }
+    for &item in args {
+        if let Some(id) = item.as_object()
+            && vm.heap.elements_of(id).is_none()
+        {
+            vm.heap.materialize_cell_elements(id);
+        }
     }
     if let [other] = args
         && let Some(result) = concat_two_arrays(vm, this, *other)
@@ -100,11 +112,11 @@ pub(super) fn concat_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R
         let base = vm.enter_roots();
         vm.root_temp(this);
         super::root_args(vm, args);
-        let out = new_array(vm, kind);
+        let out = super::array_from_kind(vm, kind);
         vm.exit_roots(base);
-        Some(Ok(out))
+        Some(out)
     } else {
-        Some(Ok(new_array(vm, kind)))
+        Some(super::array_from_kind(vm, kind))
     }
 }
 
@@ -124,6 +136,9 @@ fn part(vm: &Vm, item: Value) -> Option<Part<'_>> {
         && header.shape == ShapeId::DENSE_ARRAY
         && header.proto == vm.intrinsics.array_proto;
     if !plain {
+        return None;
+    }
+    if header.cell_elem_tag() != 0 {
         return None;
     }
     let Some(elements) = header.elements else {
@@ -155,6 +170,9 @@ fn plain_slice_bound(value: Value, len: u32, default: u32) -> Option<u32> {
 pub(super) fn slice_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R<Value>> {
     let id = this.as_object()?;
     let header = vm.heap.header(id);
+    if header.cell_elem_tag() != 0 {
+        return None;
+    }
     if header.kind != ObjectKind::Array
         || header.shape != ShapeId::DENSE_ARRAY
         || header.proto != vm.intrinsics.array_proto
@@ -239,11 +257,11 @@ pub(super) fn slice_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R<
     ) {
         let base = vm.enter_roots();
         vm.root_temp(this);
-        let out = new_array(vm, sliced);
+        let out = super::array_from_kind(vm, sliced);
         vm.exit_roots(base);
-        Some(Ok(out))
+        Some(out)
     } else {
-        Some(Ok(new_array(vm, sliced)))
+        Some(super::array_from_kind(vm, sliced))
     }
 }
 
@@ -303,6 +321,9 @@ fn join_two_kinds(lk: &ElementsKind, rk: &ElementsKind, len: usize) -> Option<El
 fn concat_two_arrays(vm: &mut Vm, this: Value, other: Value) -> Option<R<Value>> {
     let lh = plain_array_header(vm, this)?;
     let rh = plain_array_header(vm, other)?;
+    if lh.cell_elem_tag() != 0 || rh.cell_elem_tag() != 0 {
+        return None;
+    }
     let (kind, len) = {
         let lk = match lh.elements {
             Some(elements) => vm.heap.elements.get(elements)?,
@@ -329,11 +350,11 @@ fn concat_two_arrays(vm: &mut Vm, this: Value, other: Value) -> Option<R<Value>>
         let base = vm.enter_roots();
         vm.root_temp(this);
         vm.root_temp(other);
-        let out = new_array(vm, kind);
+        let out = super::array_from_kind(vm, kind);
         vm.exit_roots(base);
-        Some(Ok(out))
+        Some(out)
     } else {
-        Some(Ok(new_array(vm, kind)))
+        Some(super::array_from_kind(vm, kind))
     }
 }
 

@@ -57,6 +57,9 @@ impl OwnKeySink<'_> {
 }
 
 fn element_slots(vm: &Vm, header: ObjHeader) -> u64 {
+    if header.cell_elem_tag() != 0 {
+        return u64::from((header.payload >> 32) as u32);
+    }
     let Some(elements) = header.elements else {
         return 0;
     };
@@ -104,6 +107,30 @@ fn own_atoms(vm: &Vm, header: ObjHeader, enumerable: bool) -> SmallVec<[Atom; 8]
 /// Adds the present element indices to `listed`, or returns the length of storage without
 /// holes, which needs no list.
 fn element_indices(vm: &Vm, header: ObjHeader, listed: &mut SmallVec<[u32; 8]>) -> u32 {
+    if header.cell_elem_tag() != 0 {
+        let len = (header.payload >> 32) as u32;
+        if header.cell_elem_tag() != crate::heap::CELL_ELEM_VALUES {
+            return len;
+        }
+        let holes = (0..len).any(|index| {
+            vm.heap
+                .get_cell_element(header, index)
+                .is_some_and(|value| value.is_empty())
+        });
+        if !holes {
+            return len;
+        }
+        for index in 0..len {
+            if vm
+                .heap
+                .get_cell_element(header, index)
+                .is_some_and(|value| !value.is_empty())
+            {
+                listed.push(index);
+            }
+        }
+        return 0;
+    }
     let Some(kind) = header
         .elements
         .and_then(|elements| vm.heap.elements.get(elements))

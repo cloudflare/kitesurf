@@ -123,7 +123,8 @@ pub(crate) fn plain_array_values(vm: &mut Vm, source: Value) -> Option<SmallVec<
     if vm.heap.kind_of(id) != ObjectKind::Array || !array_fast_path_ok(vm, id) {
         return None;
     }
-    let values: SmallVec<[Value; 8]> = match vm.heap.elements.get(vm.heap.elements_of(id)?)? {
+    let elements = vm.heap.materialize_cell_elements(id)?;
+    let values: SmallVec<[Value; 8]> = match vm.heap.elements.get(elements)? {
         ElementsKind::PackedI32(items) => items.iter().map(|&item| Value::from_i32(item)).collect(),
         ElementsKind::PackedF64(items) => items.iter().map(|&item| Value::from_f64(item)).collect(),
         ElementsKind::PackedValues(items) => SmallVec::from_slice(items),
@@ -248,7 +249,7 @@ fn insert_dense_array_into_set(vm: &mut Vm, set_id: ObjectId, arr_id: ObjectId) 
     {
         return false;
     }
-    let Some(elements_id) = header.elements else {
+    let Some(elements_id) = vm.heap.materialize_cell_elements(arr_id) else {
         return true;
     };
     let elements = &vm.heap.elements;
@@ -343,6 +344,11 @@ fn dense_entry_pair(vm: &Vm, id: ObjectId) -> Option<(Value, Value)> {
     let header = vm.heap.header(id);
     if header.shape != ShapeId::DENSE_ARRAY {
         return None;
+    }
+    if header.cell_elem_tag() != 0 {
+        let key = vm.heap.get_cell_element(header, 0)?;
+        let value = vm.heap.get_cell_element(header, 1)?;
+        return (!key.is_empty() && !value.is_empty()).then_some((key, value));
     }
     let elements = vm.heap.elements.get(header.elements?)?;
     match elements {

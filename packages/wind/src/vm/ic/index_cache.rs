@@ -61,9 +61,7 @@ pub(crate) fn inherits_no_index_at(vm: &mut Vm, start: Option<ObjectId>, index: 
 
 #[inline(always)]
 fn has_no_elements(vm: &Vm, id: ObjectId) -> bool {
-    vm.heap
-        .elements_of(id)
-        .is_none_or(|elements| vm.heap.elements.len(elements) == 0)
+    vm.heap.elements_len(id) == 0
 }
 
 /// Checks the cached plain-array prototype sentinel instead of re-reading prototype
@@ -101,9 +99,7 @@ fn stores_indices(vm: &Vm, start: ObjectId) -> bool {
         let own = matches!(
             header.kind,
             ObjectKind::Arguments | ObjectKind::TypedArray | ObjectKind::BoxedString
-        ) || header
-            .elements
-            .is_some_and(|elements| vm.heap.elements.len(elements) > 0);
+        ) || vm.heap.elements_len(id) > 0;
         if own || computes_properties(header) {
             return true;
         }

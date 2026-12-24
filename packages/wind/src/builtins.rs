@@ -57,7 +57,9 @@ pub mod typed_array_ops;
 pub mod uri;
 
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ElementsKind, FLAG_IS_PROTO, ObjHeader, ObjectKind, SlabClass, SparseElements};
+use crate::heap::{
+    ElementsKind, FLAG_IS_PROTO, MAX_CELL_VALS, ObjHeader, ObjectKind, SlabClass, SparseElements,
+};
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
@@ -191,16 +193,11 @@ pub(crate) fn global_fn(vm: &mut Vm, name: &str, func: NativeFnPtr) -> Value {
 }
 
 pub(crate) fn array_len(vm: &Vm, id: ObjectId) -> u32 {
-    vm.heap
-        .elements_of(id)
-        .map_or(0, |elements| vm.heap.elements.len(elements))
+    vm.heap.elements_len(id)
 }
 
 pub(crate) fn array_get(vm: &Vm, id: ObjectId, index: u32) -> Value {
-    let Some(elements) = vm.heap.elements_of(id) else {
-        return Value::UNDEFINED;
-    };
-    match vm.heap.elements.get_elem(elements, index) {
+    match vm.heap.get_element_raw(id, index) {
         Some(value) if !value.is_empty() => value,
         _ => Value::UNDEFINED,
     }
@@ -272,8 +269,10 @@ pub(crate) fn make_array_owned_proto(
         if values.is_empty() {
             return Ok(new_dense_array(vm, proto, None));
         }
-        let elements = vm.heap.alloc_elements(elements_from_owned(values));
-        Ok(new_dense_array(vm, proto, Some(elements)))
+        let array = new_dense_array(vm, proto, None);
+        let id = array.as_object().expect("array object");
+        vm.heap.init_cell_elements_from_slice(id, &values);
+        Ok(array)
     })
 }
 
@@ -288,6 +287,12 @@ pub(crate) fn make_array(vm: &mut Vm, values: &[Value]) -> R<Value> {
 pub(crate) fn array_with_len_proto(vm: &mut Vm, len: u32, proto: Option<ObjectId>) -> Value {
     if len == 0 {
         return new_dense_array(vm, proto, None);
+    }
+    if len <= MAX_CELL_VALS as u32 {
+        let array = new_dense_array(vm, proto, None);
+        let id = array.as_object().expect("array object");
+        vm.heap.init_cell_holes(id, len);
+        return array;
     }
     let kind = if len > MAX_DENSE_ARRAY_LEN {
         ElementsKind::Sparse(Box::new(SparseElements::with_len(len)))

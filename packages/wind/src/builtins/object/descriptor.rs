@@ -109,7 +109,7 @@ fn read_plain_desc(vm: &mut Vm, id: ObjectId, detailed: bool) -> Option<R<Desc>>
     }
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Ordinary
-        || header.elements.is_some()
+        || header.has_elements()
         || matches!(header.shape, ShapeId::DICT | ShapeId::PROXY)
     {
         return None;

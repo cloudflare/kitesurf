@@ -45,7 +45,7 @@ pub(crate) type Properties = SmallVec<[NamedProperty; 8]>;
 fn holds_by_name(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
     header.kind == ObjectKind::Ordinary
         && header.shape != ShapeId::PROXY
-        && (header.elements.is_none() || atom_index(vm, atom).is_none())
+        && (!header.has_elements() || atom_index(vm, atom).is_none())
 }
 
 fn accepts_writes(flags: PropertyFlags) -> bool {
@@ -106,17 +106,12 @@ pub(crate) fn read(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Option<Value>> {
     Some(None)
 }
 
-fn read_dense_array(vm: &mut Vm, header: ObjHeader, atom: Atom) -> Option<Value> {
+fn read_dense_array(vm: &mut Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> Option<Value> {
     if atom == Atom::LENGTH {
-        let len = header
-            .elements
-            .map_or(0, |elements| vm.heap.elements.len(elements));
-        return Some(Value::from_u32(len));
+        return Some(Value::from_u32(vm.heap.elements_len(id)));
     }
     if let Some(index) = atom_index(vm, atom) {
-        let value = header
-            .elements
-            .and_then(|elements| vm.heap.elements.get_elem(elements, index))?;
+        let value = vm.heap.get_element_raw(id, index)?;
         return (!value.is_empty()).then_some(value);
     }
     let Some(proto) = header.proto else {
@@ -134,7 +129,7 @@ pub(crate) fn read_cached(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Value
     }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
-        return read_dense_array(vm, header, atom);
+        return read_dense_array(vm, id, header, atom);
     }
     if !holds_by_name(vm, header, atom) {
         return None;
@@ -180,7 +175,7 @@ fn read_get_trap_slow(vm: &mut Vm, payload: u32, handler_id: ObjectId) -> Option
     let hh = vm.heap.header(handler_id);
     if hh.kind == ObjectKind::Ordinary
         && hh.shape.is_dynamic()
-        && hh.elements.is_none()
+        && !hh.has_elements()
         && let Some(slot) = vm.heap.shapes.lookup(hh.shape, Atom::GET)
         && !slot.flags.is_accessor()
         && slot.offset < u16::from(hh.inline_cap)
@@ -197,12 +192,12 @@ fn read_get_trap_slow(vm: &mut Vm, payload: u32, handler_id: ObjectId) -> Option
     Some((!trap.is_nullish()).then_some(trap))
 }
 
-fn has_dense_array(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
+fn has_dense_array(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     if atom == Atom::LENGTH {
         return true;
     }
     atom_index(vm, atom)
-        .and_then(|index| vm.heap.elements.get_elem(header.elements?, index))
+        .and_then(|index| vm.heap.get_element_raw(id, index))
         .is_some_and(|value| !value.is_empty())
 }
 
@@ -216,7 +211,7 @@ pub(crate) fn has_cached(vm: &Vm, id: ObjectId, atom: Atom) -> Option<bool> {
     while let Some(id) = current {
         let header = vm.heap.header(id);
         if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
-            if has_dense_array(vm, header, atom) {
+            if has_dense_array(vm, id, atom) {
                 return Some(true);
             }
             current = header.proto;
@@ -264,7 +259,7 @@ pub(crate) fn has_own(vm: &mut Vm, target: Value, key: Value) -> Option<bool> {
     let Some(atom) = atom else {
         // No object has a name that was never stored, but an element has no stored name.
         // Without elements there is nothing left that could answer.
-        let named_only = header.elements.is_none() && holds_by_name(vm, header, Atom::VALUE);
+        let named_only = !header.has_elements() && holds_by_name(vm, header, Atom::VALUE);
         return named_only.then_some(false);
     };
     holds_by_name(vm, header, atom).then(|| own_flags_cached(vm, header, atom).is_some())
@@ -431,11 +426,11 @@ pub(crate) fn delete(vm: &mut Vm, id: ObjectId, atom: Atom, from_source: bool) -
 /// saw them all. Objects with elements and exotic objects have others, too.
 fn visit_own(vm: &Vm, id: ObjectId, visit: impl FnMut(NamedProperty) -> bool) -> bool {
     let header = vm.heap.header(id);
-    let elements = header.elements.and_then(|raw| vm.heap.elements.get(raw));
+    let nonempty = vm.heap.has_elements_of(id) && vm.heap.elements_len(id) > 0;
     if header.kind != ObjectKind::Ordinary
         || header.shape == ShapeId::PROXY
         || vm.global_object == Some(id)
-        || elements.is_some_and(|elements| !elements.is_empty())
+        || nonempty
     {
         return false;
     }

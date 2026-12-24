@@ -37,7 +37,7 @@ const _: () = {
 };
 
 #[inline(always)]
-const fn granules_of(size: usize) -> usize {
+pub(super) const fn granules_of(size: usize) -> usize {
     (ROOMS[size] as usize) / 2
 }
 
@@ -48,14 +48,14 @@ const fn pow2_size(granules: usize) -> usize {
 
 /// Power-of-two sizes starting at 4 slots for objects whose final property count is unknown.
 /// Keeps the copy count of property-by-property growth identical to doubling.
-fn size_doubling(count: usize) -> Option<usize> {
+pub(super) fn size_doubling(count: usize) -> Option<usize> {
     let shift = count.div_ceil(4).next_power_of_two().trailing_zeros() as usize;
     (shift < 8).then(|| POW2_SIZES[shift + 1] as usize)
 }
 
 /// Smallest class in `ROOMS` holding `count` values, for sites that know the final count.
 /// Avoids wasting power-of-two slack on warmed constructors, JSON objects, and copies.
-fn size_exact(count: usize) -> Option<usize> {
+pub(super) fn size_exact(count: usize) -> Option<usize> {
     ROOMS.iter().position(|&room| usize::from(room) >= count)
 }
 
@@ -64,19 +64,19 @@ impl OverflowId {
         Self::from_raw((granule << 4) | size as u32)
     }
 
-    fn granule(self) -> usize {
+    pub(super) fn granule(self) -> usize {
         (self.raw() >> 4) as usize
     }
 
     /// The word index of the first value (`granule * 2`). Because all four low bits now carry
     /// the size class, bit three can be set and must be cleared before scaling.
     #[inline(always)]
-    fn first(self) -> usize {
+    pub(super) fn first(self) -> usize {
         ((self.raw() >> 4) as usize) << 1
     }
 
     #[inline(always)]
-    fn size(self) -> usize {
+    pub(super) fn size(self) -> usize {
         (self.raw() & 15) as usize
     }
 
@@ -92,6 +92,20 @@ impl OverflowId {
 pub(crate) struct Buffers {
     free: [u32; SIZES],
     pub(crate) bytes: usize,
+}
+
+impl Buffers {
+    /// Frees a buffer during a sweep without poison fills or borrows of the whole heap.
+    #[inline(always)]
+    pub(super) fn free_fast(&mut self, cells: &mut [[u64; 2]], raw: u32) {
+        let Some(buffer) = OverflowId::from_raw(raw) else {
+            return;
+        };
+        let (start, size) = (buffer.granule(), buffer.size());
+        self.bytes = self.bytes.saturating_sub(granules_of(size) * GRANULE_BYTES);
+        cells[start][0] = u64::from(self.free[size]);
+        self.free[size] = start as u32;
+    }
 }
 
 impl Heap {
@@ -247,7 +261,7 @@ impl Heap {
     }
     /// Prefers a larger free buffer to a new page. Power-of-two requests halve cleanly, while
     /// non-power-of-two sizes carve a full run of matching blocks so tiny slivers do not pile up.
-    fn take_buffer(&mut self, size: usize) -> OverflowId {
+    pub(super) fn take_buffer(&mut self, size: usize) -> OverflowId {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::Buffer);
         let need = granules_of(size);

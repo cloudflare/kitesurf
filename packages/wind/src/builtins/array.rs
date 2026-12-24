@@ -585,7 +585,13 @@ pub(super) fn array_from_kind(vm: &mut Vm, kind: ElementsKind) -> R<Value> {
             return Ok(value);
         }
         vm.root_temp(value);
-        let elements = vm.heap.alloc_elements(kind);
+        let Some(rest) = vm.heap.init_cell_from_kind(id, kind) else {
+            return Ok(value);
+        };
+        if matches!(rest, ElementsKind::Empty) {
+            return Ok(value);
+        }
+        let elements = vm.heap.alloc_elements(rest);
         let mut header = vm.heap.header(id);
         header.elements = Some(elements);
         vm.heap.set_header(id, &header);
@@ -594,7 +600,7 @@ pub(super) fn array_from_kind(vm: &mut Vm, kind: ElementsKind) -> R<Value> {
 }
 
 pub(super) fn take_kind(vm: &mut Vm, id: ObjectId) -> Option<(ElementsId, ElementsKind)> {
-    let elements = vm.heap.elements_of(id)?;
+    let elements = vm.heap.materialize_cell_elements(id)?;
     let mut slot = vm.heap.elements.get_mut(elements)?;
     Some((
         elements,
@@ -700,7 +706,7 @@ fn array_pop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Va
         // Only the last element matters. Looking for holes in all of them would make emptying an
         // array quadratic.
         if let Some(id) = this.as_object().filter(|&id| dense_mutable(vm, id))
-            && let Some(elements) = vm.heap.elements_of(id)
+            && let Some(elements) = vm.heap.materialize_cell_elements(id)
             && vm.heap.elements.get(elements).is_some_and(|kind| {
                 !matches!(kind, ElementsKind::Sparse(_))
                     && kind
@@ -736,7 +742,7 @@ fn array_shift(
         vm.root_temp(this);
         let len = length_of(vm, host, this)?;
         if let Some(id) = shiftable(vm, this, len)?
-            && let Some(elements) = vm.heap.elements_of(id)
+            && let Some(elements) = vm.heap.materialize_cell_elements(id)
             && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
         {
             return Ok(array_ops::shift_dense(&mut kind).unwrap_or(Value::UNDEFINED));
@@ -767,7 +773,7 @@ pub(super) fn array_reverse(
         vm.root_temp(this);
         let len = length_of(vm, host, this)?;
         if let Some(id) = charged_dense(vm, this, len)?
-            && let Some(elements) = vm.heap.elements_of(id)
+            && let Some(elements) = vm.heap.materialize_cell_elements(id)
             && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
             && array_ops::reverse_dense(&mut kind)
         {
@@ -817,7 +823,7 @@ fn array_fill(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
                 .is_some_and(|id| u64::from(array_len(vm, id)) == len)
             && let Some(id) = charged_dense_range(vm, this, end - start, 0..0)?
             && proto_range_clear(vm, id, start32, end32 - start32)
-            && let Some(elements) = vm.heap.elements_of(id)
+            && let Some(elements) = vm.heap.materialize_cell_elements(id)
             && let Some(mut kind) = vm.heap.elements.get_mut(elements)
             && array_ops::fill_dense(&mut kind, start32, end32, value)
         {
@@ -854,7 +860,7 @@ fn array_copy_within(
             u32::try_from(target),
             u32::try_from(count),
         ) && let Some(id) = charged_dense_range(vm, this, count, touched)?
-            && let Some(elements) = vm.heap.elements_of(id)
+            && let Some(elements) = vm.heap.materialize_cell_elements(id)
             && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
             && array_ops::copy_within_dense(&mut kind, start32, target32, count32)
         {

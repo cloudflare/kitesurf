@@ -4,11 +4,10 @@
 //! Hot per-opcode element, typed-array, arithmetic, compare, and upvalue helpers.
 use crate::builtins::number_ops::to_int32;
 use crate::compiler::bytecode::{BinaryConstOp, ChunkBody, ExtOp, InlineCache, Opcode};
-use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjectKind, TypedArrayData};
+use crate::heap::TypedArrayData;
 use crate::realm;
 use crate::host::HostHooks;
-use crate::value::{ElementsId, ObjectId, ShapeId, Value};
-use super::fast_ops::{append_array_element, overwrite_array_element, set_lone_element};
+use crate::value::{ObjectId, Value};
 use super::frame::CallFrame;
 use super::{exception, ops, OpResult, Vm};
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
@@ -143,7 +142,7 @@ impl Pin {
 /// The cells of all objects. The loop does not keep their address: V8 would put it on the stack,
 /// and taking it from there costs as much as reading it from `vm`.
 #[inline(always)]
-fn cells(vm: &Vm) -> *const u64 {
+pub(super) fn cells(vm: &Vm) -> *const u64 {
     vm.heap.cells.as_ptr() as *const u64
 }
 #[derive(Clone, Copy)]
@@ -158,84 +157,11 @@ pub(super) fn fast_get_elem(vm: &Vm, obj: Value, key: Value) -> Option<Value> {
     fast_get_elem_index(vm, obj, index)
 }
 #[inline(always)]
-pub(super) fn fast_get_elem_index(vm: &Vm, obj: Value, index: u32) -> Option<Value> {
-    let cells = cells(vm);
-    let id = obj.as_object()?;
-    let base = cell_base(id);
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; header words lie inside the object's cell.
-    let (word1, word3) = unsafe {
-        (
-            *cells.add((base + 1) as usize),
-            *cells.add((base + 3) as usize),
-        )
-    };
-    let kind = (word3 >> 16) & 0xFF;
-    if kind == ObjectKind::TypedArray as u64 {
-        // SAFETY: same object cell as above; payload word lies in the header.
-        let payload = unsafe { *cells.add((base + 2) as usize) };
-        return typed_get_fast(vm, payload, (word3 >> 32) as u32, index);
-    }
-    let elements_raw = word1 as u32;
-    if elements_raw == 0 || kind == ObjectKind::Host as u64 {
-        return None;
-    }
-    let elements = ElementsId::from_raw(elements_raw)?;
-    let kind = vm.heap.elements.get(elements)?;
-    let value = if let ElementsKind::PackedF64(data) = kind {
-        Value::from_f64(*data.get(index as usize)?)
-    } else if let ElementsKind::PackedI32(data) = kind {
-        Value::from_i32(*data.get(index as usize)?)
-    } else if let ElementsKind::PackedValues(data) = kind {
-        *data.get(index as usize)?
-    } else {
-        return kind.get_unusual(index);
-    };
-    if value.is_empty() { None } else { Some(value) }
-}
-#[inline(always)]
 pub(super) fn fast_set_elem(vm: &mut Vm, target: Value, key: Value, value: Value) -> Option<bool> {
     let index = super::ic::element_value_to_index(vm, key)?;
     fast_set_elem_index(vm, target, index, value)
 }
-#[inline(always)]
-pub(super) fn fast_set_elem_index(
-    vm: &mut Vm,
-    target: Value,
-    index: u32,
-    value: Value,
-) -> Option<bool> {
-    let cells = cells(vm);
-    let id = target.as_object()?;
-    let base = cell_base(id);
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; header words lie inside the object's cell.
-    let (word1, word3) = unsafe {
-        (
-            *cells.add((base + 1) as usize),
-            *cells.add((base + 3) as usize),
-        )
-    };
-    let kind = (word3 >> 16) & 0xFF;
-    if kind == ObjectKind::TypedArray as u64 {
-        // SAFETY: same object cell as above; payload word lies in the header.
-        let payload = unsafe { *cells.add((base + 2) as usize) };
-        return typed_set_fast(vm, payload, (word3 >> 32) as u32, index, value);
-    }
-    let elements_raw = word1 as u32;
-    if kind == ObjectKind::Array as u64 {
-        return overwrite_array_element(vm, id, word3, elements_raw, index, value)
-            .or_else(|| append_array_element(vm, id, index, value));
-    }
-    if elements_raw == 0
-        || kind == ObjectKind::Host as u64
-        || word3 & u64::from(FLAG_EXTENSIBLE) == 0
-        || vm.heap.header(id).shape != ShapeId::EMPTY
-    {
-        return None;
-    }
-    set_lone_element(vm, id, ElementsId::from_raw(elements_raw)?, index, value)
-}
+pub(super) use super::fast_ops::{fast_get_elem_index, fast_set_elem_index};
 /// Where an element of `N` bytes should be. The length of a view can be out of date, so the
 /// buffer may have become too small for it.
 #[inline(always)]
@@ -274,7 +200,7 @@ fn store_chunk<const N: usize>(bytes: &mut [u8], index: u32, element: [u8; N]) -
 }
 
 #[inline(always)]
-fn typed_get_fast(vm: &Vm, payload_word: u64, length: u32, index: u32) -> Option<Value> {
+pub(super) fn typed_get_fast(vm: &Vm, payload_word: u64, length: u32, index: u32) -> Option<Value> {
     let fast = (payload_word >> 32) as u32;
     if fast == 0 {
         let value = typed_get_view(vm, payload_word as u32, index);
@@ -309,7 +235,7 @@ fn typed_get_fast(vm: &Vm, payload_word: u64, length: u32, index: u32) -> Option
 }
 
 #[inline(always)]
-fn typed_set_fast(
+pub(super) fn typed_set_fast(
     vm: &mut Vm,
     payload_word: u64,
     length: u32,

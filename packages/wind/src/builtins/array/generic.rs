@@ -83,7 +83,7 @@ fn own_has_atom(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
     vm.heap.shapes.lookup(header.shape, atom).is_some()
 }
 
-fn own_has_element(vm: &Vm, id: ObjectId, header: ObjHeader, index: u64) -> bool {
+fn own_has_element(vm: &Vm, id: ObjectId, _header: ObjHeader, index: u64) -> bool {
     let Ok(index) = u32::try_from(index) else {
         return false;
     };
@@ -91,9 +91,8 @@ fn own_has_element(vm: &Vm, id: ObjectId, header: ObjHeader, index: u64) -> bool
     {
         return true;
     }
-    header
-        .elements
-        .and_then(|elements| vm.heap.elements.get_elem(elements, index))
+    vm.heap
+        .get_element_raw(id, index)
         .is_some_and(|value| !value.is_empty())
 }
 
@@ -203,9 +202,7 @@ fn is_only_length(vm: &mut Vm, target: Value) -> bool {
     let shape = vm.heap.shapes.shape(header.shape);
     header.kind == ObjectKind::Ordinary
         && shape.is_some_and(|shape| shape.prop_count() == 1 && shape.last_atom() == Atom::LENGTH)
-        && header
-            .elements
-            .is_none_or(|elements| vm.heap.elements.len(elements) == 0)
+        && vm.heap.elements_len(id) == 0
         && crate::vm::inherits_no_index(vm, header.proto)
 }
 
@@ -307,9 +304,22 @@ pub(super) fn elements_have_holes(vm: &Vm, id: ObjectId) -> bool {
 
 /// Returns true when `range` contains a hole, or when the storage is sparse.
 fn range_has_holes(vm: &Vm, id: ObjectId, range: core::ops::Range<u64>) -> bool {
-    let Some(kind) = vm
-        .heap
-        .elements_of(id)
+    let header = vm.heap.header(id);
+    if header.cell_elem_tag() != 0 {
+        if header.cell_elem_tag() != crate::heap::CELL_ELEM_VALUES {
+            return false;
+        }
+        let len = u64::from((header.payload >> 32) as u32);
+        let end = range.end.min(len) as u32;
+        let start = range.start.min(u64::from(end)) as u32;
+        return (start..end).any(|index| {
+            vm.heap
+                .get_cell_element(header, index)
+                .is_some_and(|value| value.is_empty())
+        });
+    }
+    let Some(kind) = header
+        .elements
         .and_then(|elements| vm.heap.elements.get(elements))
     else {
         return false;
@@ -378,7 +388,7 @@ pub(super) fn shiftable(vm: &mut Vm, target: Value, len: u64) -> R<Option<Object
     if let Some(id) = target.as_object()
         && crate::vm::inherits_no_index(vm, vm.heap.header(id).proto)
         && dense_mutable(vm, id)
-        && let Some(elements) = vm.heap.elements_of(id)
+        && let Some(elements) = vm.heap.materialize_cell_elements(id)
         && !matches!(
             vm.heap.elements.get(elements),
             Some(ElementsKind::Sparse(_))
@@ -424,13 +434,7 @@ fn proto_chain_clear(vm: &Vm, id: ObjectId) -> bool {
         }
         // Elements come before the dictionary scan: Array.prototype is a
         // dictionary (about 40 methods) and can still hold elements.
-        if let Some(elements) = header.elements
-            && vm
-                .heap
-                .elements
-                .get(elements)
-                .is_some_and(|kind| !kind.is_empty())
-        {
+        if vm.heap.has_elements_of(proto) && vm.heap.elements_len(proto) > 0 {
             return false;
         }
         if header.shape == ShapeId::DICT {

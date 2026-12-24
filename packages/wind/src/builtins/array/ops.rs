@@ -222,7 +222,7 @@ pub(super) fn splice(
             let new_count = new_len.saturating_sub(u64::from(new_start));
             if let Ok(new_count32) = u32::try_from(new_count)
                 && proto_range_clear(vm, id, new_start, new_count32)
-                && let Some(elements) = vm.heap.elements_of(id)
+                && let Some(elements) = vm.heap.materialize_cell_elements(id)
             {
                 let deleted = vm.heap.elements.get_mut(elements).and_then(|mut kind| {
                     array_ops::splice_dense(&mut kind, start32, delete32, items, len)
@@ -429,9 +429,26 @@ pub(super) fn slice_to_array(
             let header = vm.heap.header(id);
             header.kind == ObjectKind::Array && header.shape != ShapeId::DICT
         })
-        && let Some(sliced) = vm
+    {
+        if vm.heap.cell_elem_tag_of(id) != 0 && u64::from(vm.heap.elements_len(id)) == len {
+            let dst = with_roots(vm, |vm| {
+                vm.root_temp(target);
+                Ok(fresh_object(
+                    vm,
+                    ObjectKind::Array,
+                    SlabClass::Class0,
+                    ShapeId::DENSE_ARRAY,
+                    vm.intrinsics.array_proto,
+                ))
+            })?;
+            if vm.heap.slice_cell_elements(id, dst, start32, end32) {
+                vm.charge_work(end.saturating_sub(start))?;
+                return Ok(Value::from_object(dst));
+            }
+        }
+        if let Some(sliced) = vm
             .heap
-            .elements_of(id)
+            .materialize_cell_elements(id)
             .and_then(|elements| vm.heap.elements.get(elements))
             .and_then(|kind| {
                 let has_holes = match kind {
@@ -445,9 +462,10 @@ pub(super) fn slice_to_array(
                 }
                 array_ops::slice_dense(kind, start32, end32)
             })
-    {
-        vm.charge_work(end.saturating_sub(start))?;
-        return array_from_kind(vm, sliced);
+        {
+            vm.charge_work(end.saturating_sub(start))?;
+            return array_from_kind(vm, sliced);
+        }
     }
     if end.saturating_sub(start) > MAX_ARRAY_MATERIALIZE_LEN {
         return Err(err(ErrorKind::RangeError, "Invalid array length"));
@@ -885,7 +903,7 @@ fn step_in_place(vm: &mut Vm, this: Value) -> R<Option<Value>> {
     let value = match vm.heap.kind_of(source) {
         ObjectKind::Array => vm
             .heap
-            .elements_of(source)
+            .materialize_cell_elements(source)
             .and_then(|elements| vm.heap.elements.get_elem(elements, index as u32))
             .filter(|value| !value.is_empty()),
         ObjectKind::TypedArray => {

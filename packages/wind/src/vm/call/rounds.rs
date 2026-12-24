@@ -284,6 +284,9 @@ fn dense_length(vm: &Vm, array: ObjectId) -> Option<u32> {
     if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
         return None;
     }
+    if header.cell_elem_tag() != 0 {
+        return Some((header.payload >> 32) as u32);
+    }
     let Some(elements) = header.elements else {
         return Some(0);
     };
@@ -597,19 +600,22 @@ fn judge_fast(
 /// indices return `None` so the caller falls back to the full lookup path.
 #[inline(always)]
 fn dense_element(heap: &Heap, array: ObjectId, index: u32) -> Option<Value> {
-    let elements = heap.elements_of(array)?;
-    match heap.elements.get(elements)? {
-        ElementsKind::PackedI32(data) => data.get(index as usize).map(|&v| Value::from_i32(v)),
-        ElementsKind::PackedValues(data) => {
-            data.get(index as usize).copied().filter(|v| !v.is_empty())
-        }
-        ElementsKind::PackedF64(data) => data.get(index as usize).map(|&v| Value::from_f64(v)),
-        ElementsKind::InlineI32 { len, data } => ElementsKind::inline_i32_slice(*len, data)
-            .get(index as usize)
-            .map(|&v| Value::from_i32(v)),
-        ElementsKind::InlineValue(value) => (index == 0).then_some(*value),
-        ElementsKind::Sparse(_) | ElementsKind::Empty => None,
+    if let Some(elements) = heap.elements_of(array) {
+        return match heap.elements.get(elements)? {
+            ElementsKind::PackedI32(data) => data.get(index as usize).map(|&v| Value::from_i32(v)),
+            ElementsKind::PackedValues(data) => {
+                data.get(index as usize).copied().filter(|v| !v.is_empty())
+            }
+            ElementsKind::PackedF64(data) => data.get(index as usize).map(|&v| Value::from_f64(v)),
+            ElementsKind::InlineI32 { len, data } => ElementsKind::inline_i32_slice(*len, data)
+                .get(index as usize)
+                .map(|&v| Value::from_i32(v)),
+            ElementsKind::InlineValue(value) => (index == 0).then_some(*value),
+            ElementsKind::Sparse(_) | ElementsKind::Empty => None,
+        };
     }
+    let value = heap.get_element_raw(array, index)?;
+    (!value.is_empty()).then_some(value)
 }
 /// Tests truthiness inline for booleans, which predicates return almost every time. Non-boolean
 /// results go to `ops::to_boolean` out of line to keep the hot frame small.
@@ -737,7 +743,23 @@ fn end_unusual(vm: &mut Vm, frame: CallFrame, value: Value) -> Value {
 
 #[inline(never)]
 fn store_heap(heap: &mut Heap, list: Value, index: u32, value: Value) {
-    let elements = list.as_object().and_then(|id| heap.elements_of(id));
+    if let Some(id) = list.as_object() {
+        if heap.cell_store_at(id, index, value) {
+            return;
+        }
+        if let Some(elements) = heap.elements_of(id) {
+            if let Some(mut kind) = heap.elements.get_mut_storing_at(elements, index, value)
+                && let ElementsKind::PackedValues(values) = &mut *kind
+                && let Some(slot) = values.get_mut(index as usize)
+            {
+                *slot = value;
+            }
+            return;
+        }
+    }
+    let elements = list
+        .as_object()
+        .and_then(|id| heap.materialize_cell_elements(id));
     if let Some(elements) = elements
         && let Some(mut kind) = heap.elements.get_mut_storing_at(elements, index, value)
         && let ElementsKind::PackedValues(values) = &mut *kind
@@ -754,15 +776,35 @@ fn append_heap(heap: &mut Heap, list: Value, value: Value) {
     };
     if let Some(elements) = heap.elements_of(id) {
         heap.elements.push_one(elements, value);
-    } else {
-        heap.attach_first_element(id, value);
+        return;
     }
+    if heap.cell_elem_tag_of(id) != 0 {
+        heap.cell_push_one(id, value);
+        return;
+    }
+    heap.attach_first_element(id, value);
 }
 
 /// Stores numbers without their tags once all results are known, as every other array does. The
 /// methods of arrays are faster for those.
 fn pack(vm: &mut Vm, list: Value) {
-    let elements = list.as_object().and_then(|id| vm.heap.elements_of(id));
+    if let Some(id) = list.as_object() {
+        if let Some(elements) = vm.heap.elements_of(id) {
+            if let Some(mut kind) = vm.heap.elements.get_mut(elements)
+                && let ElementsKind::PackedValues(values) = &mut *kind
+            {
+                let values = core::mem::take(values);
+                *kind = elements_from_owned(values);
+            }
+            return;
+        }
+        if vm.heap.cell_elem_tag_of(id) != 0 {
+            return;
+        }
+    }
+    let elements = list
+        .as_object()
+        .and_then(|id| vm.heap.materialize_cell_elements(id));
     if let Some(elements) = elements
         && let Some(mut kind) = vm.heap.elements.get_mut(elements)
         && let ElementsKind::PackedValues(values) = &mut *kind

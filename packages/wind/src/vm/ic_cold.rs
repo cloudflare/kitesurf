@@ -225,7 +225,7 @@ fn describe_get(
         return Some(make_entry(header.shape, 0, aux));
     }
     if header.shape == ShapeId::DICT {
-        let by_kind = header.kind != ObjectKind::Ordinary || header.elements.is_some();
+        let by_kind = header.kind != ObjectKind::Ordinary || header.has_elements();
         if is_private_atom(atom) || (by_kind && answered_by_kind(vm, atom)) {
             return None;
         }

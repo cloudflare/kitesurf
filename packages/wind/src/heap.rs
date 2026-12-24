@@ -7,6 +7,7 @@
 pub(crate) mod accounting;
 pub(crate) mod arena;
 pub(crate) mod bits;
+mod cell_elements;
 pub mod data;
 mod clone;
 mod elements;
@@ -52,6 +53,11 @@ pub(crate) use literal_sites::NEW_OBJECT_LEARN;
 pub use header::{
     FLAG_CALLABLE, FLAG_CTOR, FLAG_DYNAMIC_CTOR, FLAG_ERROR, FLAG_EXOTIC, FLAG_EXTENSIBLE,
     FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_TRACE, ObjHeader, ObjectKind,
+};
+pub(crate) use cell_elements::{MAX_CELL_VALS, canonical_f64_bits};
+pub(crate) use header::{
+    CELL_ARRAY_TAG_BASE, CELL_ELEM_F64, CELL_ELEM_I32, CELL_ELEM_SHIFT, CELL_ELEM_VALUES,
+    FLAG_CELL_ELEM_MASK,
 };
 pub(crate) use header::{FLAG_CLEAN, FLAG_SHARED_ELEMENTS, FLAG_VAR_OBJECT};
 

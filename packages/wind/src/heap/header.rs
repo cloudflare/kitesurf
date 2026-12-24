@@ -37,6 +37,19 @@ pub(crate) const FLAG_VAR_OBJECT: u16 = 1 << 11;
 pub(crate) const FLAG_SHARED_ELEMENTS: u16 = 1 << 12;
 /// Header flag: dynamic function constructor that reads `newTarget.prototype` itself.
 pub const FLAG_DYNAMIC_CTOR: u16 = 1 << 15;
+/// Shift of the two-bit cell-element tag in `ObjHeader::flags` for arrays.
+pub(crate) const CELL_ELEM_SHIFT: u16 = 13;
+/// Mask of the two-bit cell-element tag in `ObjHeader::flags`.
+pub(crate) const FLAG_CELL_ELEM_MASK: u16 = 3 << CELL_ELEM_SHIFT;
+/// Cell-element tag: dense `i32` elements packed two per `u64` word.
+pub(crate) const CELL_ELEM_I32: u8 = 1;
+/// Cell-element tag: dense canonical `f64` elements, one per `u64` word.
+pub(crate) const CELL_ELEM_F64: u8 = 2;
+/// Cell-element tag: dense boxed `Value` elements, one per `u64` word.
+pub(crate) const CELL_ELEM_VALUES: u8 = 3;
+/// Packed `((word3 >> 13) & 0x7FF)` value for `ObjectKind::Array` + `CELL_ELEM_I32`.
+/// Subtracting this lets hot paths test `Array`, bit 15 == 0, and tag `1..=3` at once.
+pub(crate) const CELL_ARRAY_TAG_BASE: u32 = ((ObjectKind::Array as u32) << 3) | 1;
 
 /// Kind-specific object behavior stored in `ObjHeader::kind`.
 #[repr(u8)]
@@ -177,5 +190,21 @@ impl ObjHeader {
     #[inline(always)]
     pub const fn host_handle(&self) -> HostHandle {
         HostHandle::new(self.payload as u32)
+    }
+
+    /// Returns the cell-element tag of an array, or zero for other objects.
+    #[inline(always)]
+    pub(crate) const fn cell_elem_tag(&self) -> u8 {
+        if matches!(self.kind, ObjectKind::Array) {
+            ((self.flags >> CELL_ELEM_SHIFT) & 3) as u8
+        } else {
+            0
+        }
+    }
+
+    /// Returns whether the object stores elements in an arena or in its cell slab.
+    #[inline(always)]
+    pub(crate) const fn has_elements(&self) -> bool {
+        self.elements.is_some() || self.cell_elem_tag() != 0
     }
 }

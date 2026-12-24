@@ -38,7 +38,7 @@ pub(crate) fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Option<Value> {
         return None;
     }
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary || header.elements.is_some() {
+    if header.kind != ObjectKind::Ordinary || header.has_elements() {
         return None;
     }
     if header.shape == ShapeId::EMPTY {
@@ -129,10 +129,7 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
         return Ok(None);
     }
     let header = vm.heap.header(id);
-    let has_elements = header
-        .elements
-        .and_then(|raw| vm.heap.elements.get(raw))
-        .is_some_and(|elements| !elements.is_empty());
+    let has_elements = vm.heap.has_elements_of(id) && vm.heap.elements_len(id) > 0;
     if header.kind != ObjectKind::Ordinary || has_elements {
         return Ok(None);
     }
@@ -270,10 +267,10 @@ fn assign_empty_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> bool {
     let src = vm.heap.header(source);
     let dst = vm.heap.header(dest);
     if src.kind != ObjectKind::Ordinary
-        || src.elements.is_some()
+        || src.has_elements()
         || dst.kind != ObjectKind::Ordinary
         || dst.flags != FLAG_EXTENSIBLE
-        || dst.elements.is_some()
+        || dst.has_elements()
         || dst.shape != ShapeId::EMPTY
         || dst.aux != 0
     {

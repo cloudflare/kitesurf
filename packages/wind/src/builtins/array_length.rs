@@ -54,7 +54,7 @@ pub(super) fn size_array_storage(vm: &mut Vm, id: ObjectId, len: u32) {
 #[rustfmt::skip]
 fn shrink_stop(vm: &Vm, id: ObjectId, h: ObjHeader, new_len: u32) -> Option<u32> {
     let current = crate::builtins::array_len(vm, id);
-    let mut stop = if h.flags & (FLAG_SEALED | FLAG_FROZEN) != 0 && h.elements.is_some() && current > new_len { Some(current - 1) } else { None };
+    let mut stop = if h.flags & (FLAG_SEALED | FLAG_FROZEN) != 0 && h.has_elements() && current > new_len { Some(current - 1) } else { None };
     let Some(dict) = (if h.shape == ShapeId::DICT { vm.heap.dicts.get_raw(h.aux) } else { None }) else { return stop; };
     for entry in dict.iter() {
         let Some(index) = vm.atoms.resolve(entry.atom).and_then(crate::builtins::object::parse_index_string) else { continue };
@@ -123,7 +123,7 @@ pub(crate) fn define_array_length(vm: &mut Vm, host: crate::builtins::Host<'_>, 
         }
         if stop.is_some() { blocked = true; new_len = final_len; }
     } else if new_len > current_len { size_array_storage(vm, id, new_len); }
-    if (!new_writable && vm.heap.elements_of(id).is_some()) || blocked { sparse_for_length(vm, id, new_len); }
+    if (!new_writable && vm.heap.has_elements_of(id)) || blocked { sparse_for_length(vm, id, new_len); }
     if !new_writable || blocked || vm.heap.header(id).shape == ShapeId::DICT { store_entry(vm, id, atom, OwnEntry { flags, value: Value::from_number(f64::from(new_len)), setter: Value::UNDEFINED })?; }
     Ok(!blocked)
 }

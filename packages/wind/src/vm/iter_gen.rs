@@ -136,7 +136,7 @@ fn complete_elements(vm: &mut Vm, id: ObjectId) -> Option<&ElementsKind> {
     if header.shape == ShapeId::DICT || !builtin::is_plain_array(vm, id) {
         return None;
     }
-    let Some(elements) = header.elements else {
+    let Some(elements) = vm.heap.materialize_cell_elements(id) else {
         return Some(&EMPTY_ELEMENTS);
     };
     let kind = vm.heap.elements.get(elements)?;
@@ -303,8 +303,13 @@ pub(crate) fn array_from_window(vm: &mut Vm, base: usize, start: u8, count: u8) 
 }
 
 pub(crate) fn array_from_registers(vm: &mut Vm, range: Range<usize>) -> Value {
-    let kind = kind_from_values(vm.regs.get(range).unwrap_or(&[]));
-    new_array(vm, kind)
+    let mut header = ObjHeader::new(ObjectKind::Array);
+    header.shape = ShapeId::DENSE_ARRAY;
+    header.proto = vm.intrinsics.array_proto;
+    let id = vm.rooted_alloc_object(SlabClass::Class0, header);
+    let slice = vm.regs.get(range).unwrap_or(&[]);
+    vm.heap.init_cell_elements_from_slice(id, slice);
+    Value::from_object(id)
 }
 
 /// Creates an array of `kind`. Something else must keep the values alive until this returns,

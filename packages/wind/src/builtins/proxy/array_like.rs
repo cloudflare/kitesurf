@@ -26,7 +26,8 @@ pub(crate) fn copy_elements(vm: &mut Vm, value: Value) -> Option<Vec<Value>> {
     if length > MAX_ITEMS {
         return None;
     }
-    match vm.heap.elements.get(header.elements?)? {
+    let elements = vm.heap.materialize_cell_elements(id)?;
+    match vm.heap.elements.get(elements)? {
         ElementsKind::PackedValues(data) => {
             let items = data.get(..length)?;
             items

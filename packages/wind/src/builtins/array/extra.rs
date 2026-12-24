@@ -739,8 +739,9 @@ fn concat_item_into(
     Ok(())
 }
 
-fn dense_concat_kind(vm: &Vm, item: Value, len: u64) -> Option<&ElementsKind> {
+fn dense_concat_kind(vm: &mut Vm, item: Value, len: u64) -> Option<&ElementsKind> {
     let id = item.as_object()?;
+    vm.heap.materialize_cell_elements(id);
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Array || header.shape != ShapeId::DENSE_ARRAY {
         return None;

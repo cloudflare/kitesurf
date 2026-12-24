@@ -187,7 +187,7 @@ pub(crate) fn get_iter(
         );
     }
     let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Array || header.elements.is_some() {
+    if header.kind == ObjectKind::Array || header.has_elements() {
         return push_state(
             vm,
             host,
@@ -229,9 +229,7 @@ pub(crate) fn iter_next(
                 let is_hole = !crate::vm::arguments::is_mapped(vm, target, cursor - 1)
                     && vm
                         .heap
-                        .header(target)
-                        .elements
-                        .and_then(|elements| vm.heap.elements.get_elem(elements, cursor - 1))
+                        .get_element_raw(target, cursor - 1)
                         .is_some_and(|value| value.is_empty());
                 if is_hole {
                     continue;

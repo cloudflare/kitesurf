@@ -17,11 +17,11 @@ pub(super) fn copy_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> bool 
     let mut dst = vm.heap.header(dest);
     if src.kind != ObjectKind::Ordinary
         || src.flags != FLAG_EXTENSIBLE
-        || src.elements.is_some()
+        || src.has_elements()
         || !src.shape.is_dynamic()
         || dst.kind != ObjectKind::Ordinary
         || dst.flags != FLAG_EXTENSIBLE
-        || dst.elements.is_some()
+        || dst.has_elements()
         || dst.shape != ShapeId::EMPTY
         || dst.aux != 0
     {

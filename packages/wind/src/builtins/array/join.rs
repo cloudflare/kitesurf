@@ -26,10 +26,7 @@ pub(super) fn push_dense_run(
     sep: Text<'_>,
     out: &mut TextBuilder,
 ) -> (u64, u64) {
-    let Some(kind) = heap.elements_of(id).and_then(|e| heap.elements.get(e)) else {
-        return (start, 0);
-    };
-    let end = len.min(u64::from(kind.len()));
+    let end = len.min(u64::from(heap.elements_len(id)));
     let mut index = start;
     let mut work = 0;
     while index < end && work < RUN_WORK {
@@ -37,7 +34,9 @@ pub(super) fn push_dense_run(
         if index > 0 {
             out.push_text(sep);
         }
-        let value = kind.get(index as u32).unwrap_or(Value::EMPTY);
+        let value = heap
+            .get_element_raw(id, index as u32)
+            .unwrap_or(Value::EMPTY);
         if !value.is_nullish() && !out.push_primitive(&heap.strings, value) {
             out.truncate(before);
             break;
@@ -57,6 +56,7 @@ const SHORT_ARRAY: u32 = 64;
 #[inline(never)]
 pub(crate) fn join_plain(vm: &mut Vm, array: Value, separator: Value) -> Option<Value> {
     let id = array.as_object()?;
+    vm.heap.materialize_cell_elements(id);
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Array || header.shape != ShapeId::DENSE_ARRAY {
         return None;

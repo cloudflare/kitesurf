@@ -532,7 +532,7 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
         let header = vm.heap.header(id);
         if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY { return crate::builtins::proxy::proxy_has(vm, host, id, atom) }
         if own_entry(vm, id, atom).is_some() { return Ok(true) }
-        if let Some(elements) = header.elements && let Some(value) = vm.heap.elements.get_elem(elements, index) && !value.is_empty() { return Ok(true) }
+        if header.has_elements() && let Some(value) = vm.heap.get_element_raw(id, index) && !value.is_empty() { return Ok(true) }
         match header.proto { Some(proto) => id = proto, None => return Ok(false) }
     }
 }
@@ -545,7 +545,7 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
             return crate::vm::get_element(vm, host, target, Value::from_i32(index as i32))
         }
         if own_entry(vm, id, atom).is_some() { return crate::vm::get_property(vm, host, target, atom) }
-        if let Some(elements) = header.elements && let Some(value) = vm.heap.elements.get_elem(elements, index) && !value.is_empty() { return Ok(value) }
+        if header.has_elements() && let Some(value) = vm.heap.get_element_raw(id, index) && !value.is_empty() { return Ok(value) }
         match header.proto { Some(proto) => id = proto, None => return Ok(Value::UNDEFINED) }
     }
 }

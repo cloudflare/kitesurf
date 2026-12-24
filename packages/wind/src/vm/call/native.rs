@@ -910,6 +910,9 @@ fn reflect_set(
         if !same_target && !super::trap::defines_on(vm, receiver, id) {
             return None;
         }
+        if header.cell_elem_tag() != 0 {
+            return None;
+        }
         vm.heap.elements.overwrite(header.elements?, index, value)?;
         return Some(Value::TRUE);
     }

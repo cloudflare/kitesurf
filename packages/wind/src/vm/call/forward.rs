@@ -175,7 +175,7 @@ fn spread_list(vm: &mut Vm, list: Value, site: CallSite) -> Option<usize> {
     if header.kind != ObjectKind::Array {
         return spread_array_like(vm, id, header, list, site);
     }
-    let Some(elements) = header.elements else {
+    let Some(elements) = vm.heap.materialize_cell_elements(id) else {
         return Some(0);
     };
     let first = site.window() + 2;
@@ -306,7 +306,8 @@ fn spread_array_like(
     if length == 0 {
         return Some(0);
     }
-    spread_long(vm, header.elements?, length, list, site)
+    let elements = vm.heap.materialize_cell_elements(id)?;
+    spread_long(vm, elements, length, list, site)
 }
 
 /// Most bound functions have a receiver and no arguments, so only two registers change.

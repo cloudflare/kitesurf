@@ -59,7 +59,7 @@ fn collect_dense(vm: &mut Vm, target: Value, len: u64) -> R<Option<(Vec<Value>, 
     if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
         return Ok(None);
     }
-    let Some(elements) = header.elements else {
+    let Some(elements) = vm.heap.materialize_cell_elements(id) else {
         return Ok((len == 0).then(|| (Vec::new(), 0)));
     };
     let Some(kind) = vm.heap.elements.get(elements) else {
@@ -256,7 +256,7 @@ fn write_dense_in_place(vm: &mut Vm, id: ObjectId, values: &[Value], undefined_c
     if undefined_count != 0 {
         return false;
     }
-    let Some(elements) = vm.heap.elements_of(id) else {
+    let Some(elements) = vm.heap.materialize_cell_elements(id) else {
         return false;
     };
     let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements) else {
@@ -303,7 +303,7 @@ fn write_sorted_values(
             return Ok(());
         }
         values.resize(len32 as usize, Value::UNDEFINED);
-        if let Some(elements) = vm.heap.elements_of(id)
+        if let Some(elements) = vm.heap.materialize_cell_elements(id)
             && let Some(mut kind) = vm.heap.elements.get_mut(elements)
         {
             *kind = crate::builtins::elements_from_owned(values);

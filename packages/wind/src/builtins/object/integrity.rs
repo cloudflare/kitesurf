@@ -21,7 +21,7 @@ use super::proxy;
 #[optimize(size)]
 fn materialize_elements(vm: &mut Vm, id: ObjectId) {
     let h = vm.heap.header(id);
-    if h.kind == ObjectKind::Array || h.elements.is_none() {
+    if h.kind == ObjectKind::Array || !h.has_elements() {
         return;
     }
     let _ = convert_dict(vm, id);
@@ -104,7 +104,7 @@ fn restrict_in_shape(
     matches!(
         h.kind,
         ObjectKind::Ordinary | ObjectKind::Closure | ObjectKind::NativeFn
-    ) && h.elements.is_none()
+    ) && !h.has_elements()
         && vm.global_object != Some(id)
         && crate::vm::property::change_attributes(vm, id, restrict)
 }
@@ -113,6 +113,9 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
     let Some(id) = target.as_object() else {
         return Ok(target);
     };
+    if freeze || seal {
+        vm.heap.materialize_cell_elements(id);
+    }
     if vm.heap.header(id).kind == ObjectKind::TypedArray {
         let (blocked, indices) = typed_array_integrity(vm, id);
         if blocked {

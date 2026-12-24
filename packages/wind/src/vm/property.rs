@@ -327,7 +327,7 @@ fn store_property(
     if header.kind != ObjectKind::TypedArray
         && (header.kind == ObjectKind::Array
             || header.kind == ObjectKind::Arguments
-            || header.elements.is_some())
+            || header.has_elements())
         && let Some(index) = atom_index(vm, atom)
     {
         return set_ordinary_index(vm, host, id, target, index, value, strict);
@@ -418,11 +418,7 @@ pub fn has_property(
 }
 /// Returns the dense element length of an array-like object.
 pub(crate) fn array_length(vm: &Vm, id: ObjectId) -> u32 {
-    let header = vm.heap.header(id);
-    header
-        .elements
-        .map(|elements| vm.heap.elements.len(elements))
-        .unwrap_or(0)
+    vm.heap.elements_len(id)
 }
 /// The length of an array. Very long arrays keep it only in the dictionary, and an element written
 /// past the end updates only the elements, so the larger one is current.
@@ -661,8 +657,7 @@ fn get_index(
                 return Ok(Value::UNDEFINED);
             }
         }
-        if let Some(elements_id) = header.elements
-            && let Some(value) = vm.heap.elements.get_elem(elements_id, index)
+        if let Some(value) = vm.heap.get_element_raw(id, index)
             && !value.is_empty()
         {
             return Ok(value);
@@ -758,12 +753,10 @@ fn set_ordinary_index(
     if super::arguments::write_mapped(vm, id, index, value) {
         return Ok(true);
     }
-    if let Some(elements_id) = header.elements
-        && vm
-            .heap
-            .elements
-            .get_elem(elements_id, index)
-            .is_some_and(|current| !current.is_empty())
+    if vm
+        .heap
+        .get_element_raw(id, index)
+        .is_some_and(|current| !current.is_empty())
     {
         if header.flags & crate::heap::FLAG_FROZEN != 0 {
             if strict {
@@ -807,7 +800,10 @@ fn set_ordinary_index(
 }
 /// Stores an element that the object may have, and that no named property stands for.
 pub(super) fn store_element(vm: &mut Vm, id: ObjectId, index: u32, value: Value) {
-    let header = vm.heap.header(id);
+    if vm.heap.store_cell_element(id, index, value) {
+        bump_proto_if_needed(vm, id);
+        return;
+    }
     let stored = vm
         .heap
         .own_elements(id)
@@ -816,7 +812,7 @@ pub(super) fn store_element(vm: &mut Vm, id: ObjectId, index: u32, value: Value)
         let mut kind = crate::heap::ElementsKind::Empty;
         kind.set(index, value);
         let elements_id: ElementsId = vm.heap.alloc_elements(kind);
-        let mut next = header;
+        let mut next = vm.heap.header(id);
         next.elements = Some(elements_id);
         vm.heap.set_header(id, &next);
     }

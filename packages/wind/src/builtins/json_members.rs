@@ -50,7 +50,7 @@ impl Serializer<'_> {
     ) -> Result<(), FastError> {
         self.out.push_byte(b'{');
         let mut first = true;
-        if header.elements.is_none() && header.shape != ShapeId::DICT {
+        if !header.has_elements() && header.shape != ShapeId::DICT {
             self.objects_seen = self.objects_seen.saturating_add(1);
             if self.objects_seen < 4 {
                 match self.walk_shape_direct(header.shape, ctx)? {
@@ -398,17 +398,24 @@ fn indexed_members(
     header: &ObjHeader,
     named: &[(Atom, Value)],
 ) -> Vec<(u32, Value)> {
-    let elements = header
-        .elements
-        .and_then(|elements| ctx.heap.elements.get(elements));
-    let mut members: Vec<(u32, Value)> = match elements {
-        Some(ElementsKind::Sparse(map)) => {
-            map.iter().map(|(&index, &value)| (index, value)).collect()
+    let mut members: Vec<(u32, Value)> = if header.cell_elem_tag() != 0 {
+        let len = (header.payload >> 32) as u32;
+        (0..len)
+            .filter_map(|index| Some((index, ctx.heap.get_cell_element(*header, index)?)))
+            .collect()
+    } else {
+        let elements = header
+            .elements
+            .and_then(|elements| ctx.heap.elements.get(elements));
+        match elements {
+            Some(ElementsKind::Sparse(map)) => {
+                map.iter().map(|(&index, &value)| (index, value)).collect()
+            }
+            Some(kind) => (0..kind.len())
+                .filter_map(|index| Some((index, kind.get(index)?)))
+                .collect(),
+            None => Vec::new(),
         }
-        Some(kind) => (0..kind.len())
-            .filter_map(|index| Some((index, kind.get(index)?)))
-            .collect(),
-        None => Vec::new(),
     };
     members.retain(|(_, value)| !value.is_empty());
     members.extend(named.iter().filter_map(|&(atom, value)| {

@@ -44,6 +44,7 @@ pub(super) fn set_array_length(
     if f64::from(new_len) != second {
         return Err(JsError::new(ErrorKind::RangeError, "invalid array length"));
     }
+    vm.heap.materialize_cell_elements(id);
     let header = vm.heap.header(id);
     if !super::super::reflect_api::is_array_length_writable(vm, header) {
         return Ok(false);

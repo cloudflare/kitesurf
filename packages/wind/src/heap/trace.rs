@@ -12,16 +12,17 @@ use crate::bigint::BigInt;
 use super::arena::{Arena, BufferBytes};
 use super::parts::clip;
 use super::{
-    ArgumentsData, ArrayBufferData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS,
-    FLAG_TRACE, FinalizationRegistryData, GeneratorData, Heap, MapData, NativeSlots, ObjHeader,
-    ObjectKind, PromiseData, ProxyData, RegExpData, SetData, StackTraceData, SymbolData,
-    TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
+    ArgumentsData, ArrayBufferData, CELL_ELEM_VALUES, ClosureData, ElementsKind, FLAG_EXOTIC,
+    FLAG_SHARED_ELEMENTS, FLAG_TRACE, FinalizationRegistryData, GeneratorData, Heap, MapData,
+    NativeSlots, ObjHeader, ObjectKind, PromiseData, ProxyData, RegExpData, SetData,
+    StackTraceData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
+    payload_index,
 };
 use crate::gc::{FilteredEdges, Work};
 use crate::heap::promise::PROMISE_INLINE_FULFILLED;
 use crate::shape::DictObject;
 use crate::string::JsStringData;
-use crate::value::{ChunkId, ObjectId, UpvalId, Value};
+use crate::value::{ChunkId, ObjectId, OverflowId, UpvalId, Value};
 
 /// Receives the references of a value one by one.
 /// Values that are not collected, such as numbers, can be among them.
@@ -416,6 +417,14 @@ impl Heap {
         for value in self.outside_values(header) {
             edges.value(value);
         }
+        if header.cell_elem_tag() == CELL_ELEM_VALUES {
+            let start = header.payload as u32 as usize;
+            let len = (header.payload >> 32) as usize;
+            let words = self.cells.as_flattened();
+            for &bits in words.get(start..start + len).unwrap_or(&[]) {
+                edges.value(Value(bits));
+            }
+        }
         if header.kind == ObjectKind::Array
             && header.flags & FLAG_SHARED_ELEMENTS != 0
             && let Some(owner) = ObjectId::from_raw(header.payload as u32)
@@ -478,6 +487,11 @@ impl Heap {
     /// which lets a dead one leave its list of captured variables to the next.
     #[inline(always)]
     pub(crate) fn free_slots(&mut self, id: ObjectId, header: &ObjHeader) {
+        if header.cell_elem_tag() != 0
+            && let Some(buffer) = OverflowId::from_raw(header.aux_u32)
+        {
+            self.free_overflow(buffer);
+        }
         if let Some(elements) = header.elements
             && header.flags & FLAG_SHARED_ELEMENTS == 0
         {

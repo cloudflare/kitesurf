@@ -152,9 +152,9 @@ fn find(vm: &mut Vm, start: ObjectId, key: Value) -> Option<Found> {
 
 #[inline]
 fn find_own(vm: &mut Vm, id: ObjectId, header: &ObjHeader, name: Name) -> Option<Found> {
-    if let Some(elements) = header.elements
+    if header.has_elements()
         && let Some(index) = name.index(vm)
-        && let Some(value) = vm.heap.elements.get_elem(elements, index)
+        && let Some(value) = vm.heap.get_element_raw(id, index)
         && !value.is_empty()
     {
         return Some(Found::Value(value));
@@ -297,7 +297,7 @@ fn write_slot_fast(
 pub(super) fn write(vm: &mut Vm, object: ObjectId, key: Value, value: Value) -> bool {
     let header = vm.heap.header(object);
     if header.kind == ObjectKind::Ordinary
-        && header.elements.is_none()
+        && !header.has_elements()
         && header.shape.is_dynamic()
         && let Some(text) = key.as_string()
         && let Some(atom) = vm.heap.strings.key_atom(text)
@@ -328,7 +328,7 @@ pub(super) fn write(vm: &mut Vm, object: ObjectId, key: Value, value: Value) -> 
 }
 
 fn write_named(vm: &mut Vm, id: ObjectId, header: ObjHeader, text: StringId, value: Value) -> bool {
-    if header.elements.is_some() && text_index(vm, text).is_some() {
+    if header.has_elements() && text_index(vm, text).is_some() {
         return false;
     }
     let (atom, is_new) = enter_string(vm, text);
@@ -374,7 +374,7 @@ fn accept_addition(vm: &Vm, start: Option<ObjectId>, name: Name) -> bool {
     let mut current = start;
     while let Some(id) = current {
         let header = vm.heap.header(id);
-        if !is_plain(&header) || header.elements.is_some() && name.index(vm).is_some() {
+        if !is_plain(&header) || header.has_elements() && name.index(vm).is_some() {
             return false;
         }
         let own = name.atom.and_then(|atom| own_private(vm, id, atom));
@@ -400,7 +400,9 @@ pub(super) fn delete(vm: &mut Vm, target: Value, key: Value) -> bool {
     let Some(name) = Name::of(vm, key) else {
         return false;
     };
-    if let Some(index) = header.elements.and_then(|_| name.index(vm)) {
+    if header.has_elements()
+        && let Some(index) = name.index(vm)
+    {
         return !owns_name(vm, id, name) && matches!(remove_dense_element(vm, id, index), Ok(true));
     }
     // No object has a property of a name that was never stored.

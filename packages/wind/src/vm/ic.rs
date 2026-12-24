@@ -6,7 +6,7 @@
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{IcKind, InlineCache, PicEntry, PicTable};
-use crate::heap::{FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
+use crate::heap::{FLAG_CELL_ELEM_MASK, FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
 use crate::value::{ChunkId, ElementsId, ObjectId, OverflowId, ShapeId, Value};
 
 use super::property::write_own_slot;
@@ -393,7 +393,7 @@ fn overwrite_dictionary(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, valu
     {
         return false;
     }
-    if header.elements.is_some() && super::property_cold::atom_index(vm, atom).is_some() {
+    if header.has_elements() && super::property_cold::atom_index(vm, atom).is_some() {
         return false;
     }
     let dicts = &mut vm.heap.dicts;
@@ -504,6 +504,10 @@ fn view_array_length(cells: *mut u64, vm: &Vm, cache: &InlineCache, id: ObjectId
         let word3 = *cells.add((base + 3) as usize);
         if ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 {
             return Value::EMPTY;
+        }
+        if word3 & u64::from(FLAG_CELL_ELEM_MASK) != 0 {
+            let length = (*cells.add((base + 2) as usize) >> 32) as u32;
+            return Value::from_u32(length);
         }
         let word1 = *cells.add((base + 1) as usize);
         let length = match ElementsId::from_raw(word1 as u32) {
@@ -656,6 +660,9 @@ fn view_pic_rest(
             kind if kind == IcKind::ArrayLength as u32 => {
                 if shape == ShapeId::DICT.0 || ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 {
                     continue;
+                }
+                if word3 & u64::from(FLAG_CELL_ELEM_MASK) != 0 {
+                    return Value::from_u32((header_word(cells, id, 2) >> 32) as u32);
                 }
                 let length = match ElementsId::from_raw(header_word(cells, id, 1) as u32) {
                     Some(elements) => vm.heap.elements.len(elements),

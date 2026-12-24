@@ -238,7 +238,7 @@ fn try_spread_plain(
         {
             return Ok(None);
         }
-        let Some(elements) = header.elements else {
+        let Some(elements) = vm.heap.materialize_cell_elements(id) else {
             *part = (None, 0);
             continue;
         };
@@ -258,7 +258,7 @@ fn try_spread_plain(
         if first + total > usize::from(u8::MAX) {
             return Ok(None);
         }
-        *part = (header.elements, len);
+        *part = (Some(elements), len);
     }
     iter::charge_dense_spread(vm, total)?;
     vm.claim_registers(base + first + total);

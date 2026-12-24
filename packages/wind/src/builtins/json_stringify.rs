@@ -12,7 +12,7 @@ use super::{Ctx, is_callable};
 use crate::atom::{Atom, AtomTable};
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};
 use crate::error::JsError;
-use crate::heap::{ElementsKind, Heap, ObjHeader, ObjectKind};
+use crate::heap::{CELL_ELEM_F64, CELL_ELEM_I32, ElementsKind, Heap, ObjHeader, ObjectKind};
 use crate::string::{Text, TextBuilder};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::Vm;
@@ -319,6 +319,9 @@ impl Serializer<'_> {
         ctx: &Ctx<'_>,
         depth: usize,
     ) -> Result<(), FastError> {
+        if header.cell_elem_tag() != 0 {
+            return self.write_cell_array(header, ctx, depth);
+        }
         let kind = header.elements.and_then(|id| ctx.heap.elements.get(id));
         let Some(kind) = kind else {
             self.out.push_latin1(b"[]");
@@ -352,6 +355,55 @@ impl Serializer<'_> {
             }
             ElementsKind::Sparse(_) => self.write_sparse_array(kind, ctx, depth),
         }
+    }
+
+    fn write_cell_array(
+        &mut self,
+        header: &ObjHeader,
+        ctx: &Ctx<'_>,
+        depth: usize,
+    ) -> Result<(), FastError> {
+        let tag = header.cell_elem_tag();
+        let len = (header.payload >> 32) as u32;
+        if len == 0 {
+            self.out.push_latin1(b"[]");
+            return Ok(());
+        }
+        let start = header.payload as u32 as usize;
+        self.out.push_byte(b'[');
+        for index in 0..len {
+            self.write_array_separator(index as usize, depth);
+            let at = index as usize;
+            if tag == CELL_ELEM_I32 {
+                let bits = *ctx
+                    .heap
+                    .cells
+                    .as_flattened()
+                    .get(start + (at >> 1))
+                    .unwrap_or(&0);
+                self.push_i32((bits >> ((index & 1) << 5)) as i32);
+                continue;
+            }
+            let bits = *ctx.heap.cells.as_flattened().get(start + at).unwrap_or(&0);
+            if tag == CELL_ELEM_F64 {
+                self.push_f64(f64::from_bits(bits));
+                continue;
+            }
+            let value = Value(bits);
+            if value.is_empty() {
+                if self.mode.is_direct() {
+                    return Err(FastError::Fallback);
+                }
+                self.out.push_latin1(b"null");
+                continue;
+            }
+            if !self.write_value(value, ctx, depth + 1)? {
+                self.out.push_latin1(b"null");
+            }
+        }
+        self.newline_indent(depth);
+        self.out.push_byte(b']');
+        Ok(())
     }
 
     fn write_array_separator(&mut self, index: usize, depth: usize) {

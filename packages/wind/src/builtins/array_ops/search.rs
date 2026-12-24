@@ -68,7 +68,7 @@ pub(crate) fn search_shortcut_fwd(
     if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
         return Value::EMPTY;
     }
-    let Some(elements) = header.elements else {
+    let Some(elements) = vm.heap.materialize_cell_elements(id) else {
         return match mode {
             IndexEqMode::StrictEq => Value::from_i32(-1),
             IndexEqMode::SameValueZero => Value::FALSE,
@@ -127,7 +127,7 @@ pub(crate) fn search_shortcut_rev(vm: &mut Vm, array: Value, wanted: Value) -> V
     if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
         return Value::EMPTY;
     }
-    let Some(elements) = header.elements else {
+    let Some(elements) = vm.heap.materialize_cell_elements(id) else {
         return Value::from_i32(-1);
     };
     let Some(kind) = vm.heap.elements.get(elements) else {
@@ -177,7 +177,7 @@ pub(crate) fn search_dense_fwd(
     let Ok(from) = u32::try_from(from) else {
         return DenseHit::BAIL;
     };
-    let Some(elements) = header.elements else {
+    let Some(elements) = vm.heap.materialize_cell_elements(id) else {
         return if len == 0 {
             DenseHit::NOT_FOUND
         } else {
@@ -223,7 +223,7 @@ pub(crate) fn search_dense_rev(
     let Ok(start) = u32::try_from(start) else {
         return DenseHit::BAIL;
     };
-    let Some(elements) = header.elements else {
+    let Some(elements) = vm.heap.materialize_cell_elements(id) else {
         return if len == 0 {
             DenseHit::NOT_FOUND
         } else {

@@ -142,13 +142,8 @@ pub(super) fn capture_closure_env(
 #[optimize(size)]
 fn scope_node(vm: &Vm, value: Value) -> Option<(Value, Value)> {
     let id = value.as_object()?;
-    let elements = vm.heap.header(id).elements?;
-    let object = vm.heap.elements.get_elem(elements, 0)?;
-    let parent = vm
-        .heap
-        .elements
-        .get_elem(elements, 1)
-        .unwrap_or(Value::UNDEFINED);
+    let object = vm.heap.get_element_raw(id, 0)?;
+    let parent = vm.heap.get_element_raw(id, 1).unwrap_or(Value::UNDEFINED);
     Some((object, parent))
 }
 

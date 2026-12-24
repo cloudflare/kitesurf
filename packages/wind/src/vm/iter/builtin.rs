@@ -388,8 +388,7 @@ pub(super) fn array_item(
 ) -> Result<Option<Value>, JsError> {
     let stored = array
         .as_object()
-        .and_then(|id| vm.heap.elements_of(id))
-        .and_then(|elements| vm.heap.elements.get_elem(elements, position as u32))
+        .and_then(|id| vm.heap.get_element_raw(id, position as u32))
         .filter(|value| !value.is_empty());
     if stored.is_some() {
         return Ok(stored);
@@ -506,24 +505,56 @@ pub(in crate::vm) fn step_array_iter(vm: &mut Vm, word: u32, payload: u32) -> Op
     }
     let id = pair[1].as_object()?;
     let index = pos as usize;
-    let item = match vm
-        .heap
-        .elements_of(id)
-        .and_then(|eid| vm.heap.elements.get(eid))
-    {
-        Some(ElementsKind::PackedI32(data)) => data.get(index).map(|&v| Value::from_i32(v)),
-        Some(ElementsKind::PackedF64(data)) => data.get(index).map(|&v| Value::from_f64(v)),
-        Some(ElementsKind::PackedValues(data)) => match data.get(index) {
-            Some(&v) if !v.is_empty() => Some(v),
-            Some(_) => return None,
-            None => None,
-        },
-        Some(ElementsKind::InlineI32 { len, data }) => ElementsKind::inline_i32_slice(*len, data)
-            .get(index)
-            .map(|&v| Value::from_i32(v)),
-        Some(ElementsKind::InlineValue(value)) => (index == 0).then_some(*value),
-        Some(ElementsKind::Empty) | None => None,
-        Some(ElementsKind::Sparse(_)) => return None,
+    let item = if let Some(eid) = vm.heap.elements_of(id) {
+        match vm.heap.elements.get(eid) {
+            Some(ElementsKind::PackedI32(data)) => data.get(index).map(|&v| Value::from_i32(v)),
+            Some(ElementsKind::PackedF64(data)) => data.get(index).map(|&v| Value::from_f64(v)),
+            Some(ElementsKind::PackedValues(data)) => match data.get(index) {
+                Some(&v) if !v.is_empty() => Some(v),
+                Some(_) => return None,
+                None => None,
+            },
+            Some(ElementsKind::InlineI32 { len, data }) => {
+                ElementsKind::inline_i32_slice(*len, data)
+                    .get(index)
+                    .map(|&v| Value::from_i32(v))
+            }
+            Some(ElementsKind::InlineValue(value)) => (index == 0).then_some(*value),
+            Some(ElementsKind::Empty) | None => None,
+            Some(ElementsKind::Sparse(_)) => return None,
+        }
+    } else {
+        let cell_kind = vm
+            .heap
+            .cells
+            .get(id.raw() as usize + 1)
+            .map_or(4u32, |pair| {
+                (((pair[1] as u32) >> crate::heap::CELL_ELEM_SHIFT) & 0x7FF)
+                    .wrapping_sub(crate::heap::CELL_ARRAY_TAG_BASE)
+            });
+        if cell_kind >= 3 {
+            None
+        } else {
+            let pair = vm.heap.cells[id.raw() as usize + 1];
+            let word2 = pair[0];
+            let len = (word2 >> 32) as usize;
+            if index >= len {
+                None
+            } else {
+                let start = word2 as u32 as usize;
+                let words = vm.heap.cells.as_flattened();
+                let value = if cell_kind == 0 {
+                    let bits = *words.get(start + (index >> 1))?;
+                    Value::from_i32((bits >> ((index & 1) << 5)) as i32)
+                } else {
+                    Value(*words.get(start + index)?)
+                };
+                if value.is_empty() {
+                    return None;
+                }
+                Some(value)
+            }
+        }
     };
     let val_slot = base + usize::from(arg0 as u8);
     let step = NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32)?;

@@ -314,7 +314,7 @@ impl NameLists {
 }
 
 pub(crate) fn is_known_empty_for_in_proto(vm: &Vm, proto: ObjectId) -> bool {
-    vm.heap.elements_of(proto).is_none()
+    !vm.heap.has_elements_of(proto)
         && vm.name_lists.tables().is_some_and(|t| {
             t.empty_enum_proto == Some((proto, vm.heap.shapes.global_proto_epoch() as u32))
         })
@@ -334,7 +334,7 @@ pub(crate) fn proto_is_empty_for_in(vm: &mut Vm, proto: Option<ObjectId>) -> boo
     if header.kind != ObjectKind::Ordinary
         || header.shape == ShapeId::PROXY
         || header.proto.is_some()
-        || header.elements.is_some()
+        || header.has_elements()
         || vm.global_object == Some(proto_id)
     {
         return false;

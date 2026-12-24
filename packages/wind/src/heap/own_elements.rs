@@ -13,6 +13,9 @@ impl super::Heap {
     #[inline]
     pub(crate) fn own_elements(&mut self, id: crate::value::ObjectId) -> Option<ElementsId> {
         let header = self.header(id);
+        if header.cell_elem_tag() != 0 {
+            return self.materialize_cell_elements(id);
+        }
         let elements = header.elements?;
         if header.flags & super::FLAG_SHARED_ELEMENTS != 0 {
             return Some(self.unshare_elements(id, header, elements));
@@ -46,21 +49,6 @@ impl super::Heap {
     #[cold]
     #[inline(never)]
     pub(crate) fn attach_first_element(&mut self, id: crate::value::ObjectId, value: Value) {
-        let kind = if value.is_i32() {
-            ElementsKind::InlineI32 {
-                len: 1,
-                data: [value.as_i32_unchecked(), 0, 0],
-            }
-        } else if !value.is_empty() {
-            ElementsKind::InlineValue(value)
-        } else {
-            let mut data = Vec::with_capacity(4);
-            data.push(value);
-            ElementsKind::PackedValues(data)
-        };
-        let elements = self.alloc_elements(kind);
-        let mut header = self.header(id);
-        header.elements = Some(elements);
-        self.set_header(id, &header);
+        self.attach_cell_first_element(id, value);
     }
 }

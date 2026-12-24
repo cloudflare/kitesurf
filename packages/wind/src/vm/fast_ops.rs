@@ -5,11 +5,169 @@
 //! Checks that let the interpreter loop finish common operations without a slow call.
 
 use crate::heap::{
-    ElementsKind, FLAG_EXTENSIBLE, FLAG_IS_PROTO, FLAG_SHARED_ELEMENTS, ObjHeader, ObjectKind,
+    CELL_ARRAY_TAG_BASE, CELL_ELEM_SHIFT, ElementsKind, FLAG_CELL_ELEM_MASK, FLAG_CLEAN,
+    FLAG_EXTENSIBLE, FLAG_IS_PROTO, FLAG_SHARED_ELEMENTS, ObjHeader, ObjectKind,
+    canonical_f64_bits,
 };
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 
+use super::dispatch_cold::{cell_base, cells, typed_get_fast, typed_set_fast};
 use super::{Vm, ops};
+
+#[inline(always)]
+pub(super) fn fast_get_elem_index(vm: &Vm, obj: Value, index: u32) -> Option<Value> {
+    let cells = cells(vm);
+    let id = obj.as_object()?;
+    let base = cell_base(id);
+    // SAFETY: ObjectId granules come from alloc_object cells, which never
+    // shrink; header words lie inside the object's cell.
+    let (word2, word3) = unsafe {
+        (
+            *cells.add((base + 2) as usize),
+            *cells.add((base + 3) as usize),
+        )
+    };
+    let cell_kind = (((word3 as u32) >> CELL_ELEM_SHIFT) & 0x7FF).wrapping_sub(CELL_ARRAY_TAG_BASE);
+    if cell_kind < 3 {
+        let start = word2 as u32;
+        let len = (word2 >> 32) as u32;
+        if index >= len {
+            return None;
+        }
+        let words = vm.heap.cells.as_flattened();
+        let value = if cell_kind == 0 {
+            let bits = *words.get((start + (index >> 1)) as usize)?;
+            Value::from_i32((bits >> ((index & 1) << 5)) as i32)
+        } else {
+            Value(*words.get((start + index) as usize)?)
+        };
+        return if value.is_empty() { None } else { Some(value) };
+    }
+    if ((word3 >> 16) & 0xFF) == ObjectKind::TypedArray as u64 {
+        return typed_get_fast(vm, word2, (word3 >> 32) as u32, index);
+    }
+    get_arena_elem_cold(vm, id, word3, index)
+}
+
+#[inline(never)]
+fn get_arena_elem_cold(vm: &Vm, id: ObjectId, word3: u64, index: u32) -> Option<Value> {
+    if ((word3 >> 16) & 0xFF) == ObjectKind::Host as u64 {
+        return None;
+    }
+    let elements = vm.heap.elements_of(id)?;
+    let kind = vm.heap.elements.get(elements)?;
+    let value = if let ElementsKind::PackedF64(data) = kind {
+        Value::from_f64(*data.get(index as usize)?)
+    } else if let ElementsKind::PackedI32(data) = kind {
+        Value::from_i32(*data.get(index as usize)?)
+    } else if let ElementsKind::PackedValues(data) = kind {
+        *data.get(index as usize)?
+    } else {
+        return kind.get_unusual(index);
+    };
+    if value.is_empty() { None } else { Some(value) }
+}
+
+#[inline(always)]
+fn set_cell_values_inline(
+    vm: &mut Vm,
+    id: ObjectId,
+    word0: u64,
+    word3: u64,
+    start: usize,
+    index: u32,
+    value: Value,
+) -> Option<bool> {
+    let words = vm.heap.cells.as_flattened_mut();
+    let slot = words.get_mut(start + index as usize)?;
+    if *slot != Value::EMPTY.0 || word0 == vm.heap.shapes.plain_array_word0() {
+        *slot = value.0;
+        if value.is_gc_managed() && word3 & u64::from(FLAG_CLEAN) != 0 {
+            vm.heap.record_write(id);
+        }
+        return Some(true);
+    }
+    append_array_element(vm, id, index, value)
+}
+
+#[inline(always)]
+pub(super) fn fast_set_elem_index(
+    vm: &mut Vm,
+    target: Value,
+    index: u32,
+    value: Value,
+) -> Option<bool> {
+    let cells = cells(vm);
+    let id = target.as_object()?;
+    let base = cell_base(id);
+    // SAFETY: ObjectId granules come from alloc_object cells, which never
+    // shrink; header words lie inside the object's cell.
+    let (word0, word2, word3) = unsafe {
+        (
+            *cells.add(base as usize),
+            *cells.add((base + 2) as usize),
+            *cells.add((base + 3) as usize),
+        )
+    };
+    let cell_kind = (((word3 as u32) >> CELL_ELEM_SHIFT) & 0x7FF).wrapping_sub(CELL_ARRAY_TAG_BASE);
+    if cell_kind < 3 {
+        let checked = u64::from(FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS);
+        let dense = (word0 as u32) == ShapeId::DENSE_ARRAY.0
+            && word3 & checked == u64::from(FLAG_EXTENSIBLE)
+            && index < (word2 >> 32) as u32;
+        if dense {
+            let start = word2 as u32 as usize;
+            let at = index as usize;
+            if cell_kind == 1 {
+                if let Some(bits) = canonical_f64_bits(value) {
+                    let words = vm.heap.cells.as_flattened_mut();
+                    *words.get_mut(start + at)? = bits;
+                    return Some(true);
+                }
+            } else if cell_kind == 0 {
+                if let Some(int) = value.as_i32() {
+                    let words = vm.heap.cells.as_flattened_mut();
+                    let slot = words.get_mut(start + (at >> 1))?;
+                    let shift = (at & 1) << 5;
+                    *slot = (*slot & !(0xFFFF_FFFFu64 << shift)) | (u64::from(int as u32) << shift);
+                    return Some(true);
+                }
+            } else {
+                return set_cell_values_inline(vm, id, word0, word3, start, index, value);
+            }
+        }
+        return append_array_element(vm, id, index, value);
+    }
+    if ((word3 >> 16) & 0xFF) == ObjectKind::TypedArray as u64 {
+        return typed_set_fast(vm, word2, (word3 >> 32) as u32, index, value);
+    }
+    set_non_cell_elem_cold(vm, id, word3, index, value)
+}
+
+#[inline(never)]
+fn set_non_cell_elem_cold(
+    vm: &mut Vm,
+    id: ObjectId,
+    word3: u64,
+    index: u32,
+    value: Value,
+) -> Option<bool> {
+    let kind = (word3 >> 16) & 0xFF;
+    if kind == ObjectKind::Array as u64 {
+        let (_, word1, _) = vm.heap.array_header_words(id)?;
+        let elements_raw = word1 as u32;
+        return overwrite_array_element(vm, id, word3, elements_raw, index, value)
+            .or_else(|| append_array_element(vm, id, index, value));
+    }
+    if kind == ObjectKind::Host as u64
+        || word3 & u64::from(FLAG_EXTENSIBLE) == 0
+        || vm.heap.header(id).shape != ShapeId::EMPTY
+    {
+        return None;
+    }
+    let elements = vm.heap.elements_of(id)?;
+    set_lone_element(vm, id, elements, index, value)
+}
 
 impl Vm {
     /// Reports whether a hole of array `id` may be filled without looking at its prototypes.
@@ -61,6 +219,17 @@ pub(super) fn append_array_element(
     if !is_plain_array_word3(word3) {
         return None;
     }
+    if word3 & u64::from(FLAG_CELL_ELEM_MASK) != 0 {
+        if word0 != expected && !append_proto_clear(vm, word0, index) {
+            return None;
+        }
+        if let Some(result) = vm.heap.cell_fill_or_append(id, index, value) {
+            return Some(result);
+        }
+        let header = vm.heap.header(id);
+        let elements = header.elements?;
+        return vm.heap.elements.fill_or_append(elements, index, value);
+    }
     let Some(elements) = ElementsId::from_raw(word1 as u32) else {
         return append_first_element(vm, id, word0, expected, index, value);
     };
@@ -91,13 +260,30 @@ pub(super) fn push_array_element(vm: &mut Vm, id: ObjectId, value: Value) -> Val
     if !is_plain_array_word3(word3) {
         return Value::EMPTY;
     }
-    let Some(elements) = ElementsId::from_raw(word1 as u32) else {
-        return push_first_element(vm, id, word0, expected, value);
-    };
-    if word0 != expected {
-        return push_array_element_slow(vm, word0, elements, value);
+    if let Some(elements) = ElementsId::from_raw(word1 as u32) {
+        if word0 != expected {
+            return push_array_element_slow(vm, word0, elements, value);
+        }
+        return vm.heap.elements.push_one(elements, value);
     }
-    vm.heap.elements.push_one(elements, value)
+    if word3 & u64::from(FLAG_CELL_ELEM_MASK) != 0 {
+        if word0 != expected && !push_cell_proto_clear(vm, word0, id) {
+            return Value::EMPTY;
+        }
+        return vm.heap.cell_push_one(id, value);
+    }
+    push_first_element(vm, id, word0, expected, value)
+}
+
+#[cold]
+#[inline(never)]
+fn push_cell_proto_clear(vm: &mut Vm, word0: u64, id: ObjectId) -> bool {
+    if ShapeId(word0 as u32) != ShapeId::DENSE_ARRAY {
+        return false;
+    }
+    let proto = ObjectId::from_raw((word0 >> 32) as u32);
+    let length = vm.heap.elements_len(id);
+    super::ic::inherits_no_index_at(vm, proto, length)
 }
 
 #[cold]
@@ -168,6 +354,9 @@ pub(super) fn pop_array_element(vm: &mut Vm, id: ObjectId) -> Option<Value> {
     let header = vm.heap.header(id);
     if !is_plain_array(header) {
         return None;
+    }
+    if header.cell_elem_tag() != 0 {
+        return vm.heap.cell_pop(id);
     }
     let Some(elements) = header.elements else {
         return Some(Value::UNDEFINED);

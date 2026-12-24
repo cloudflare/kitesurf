@@ -127,6 +127,7 @@ fn start_named(vm: &mut Vm, source: Value) -> Result<Option<Value>, JsError> {
     let Some(id) = source.as_object() else {
         return Ok(None);
     };
+    vm.heap.materialize_cell_elements(id);
     let header = vm.heap.header(id);
     if !stores_names(vm, id, header) || !inherits_no_elements(vm, header.proto) {
         return Ok(None);
@@ -153,7 +154,7 @@ fn start_named(vm: &mut Vm, source: Value) -> Result<Option<Value>, JsError> {
 fn inherits_no_elements(vm: &Vm, start: Option<ObjectId>) -> bool {
     let mut current = start;
     while let Some(id) = current {
-        if stored_elements(vm, vm.heap.elements_of(id)) > 0 {
+        if vm.heap.elements_len(id) > 0 {
             return false;
         }
         current = vm.heap.proto_of(id);
@@ -356,9 +357,7 @@ pub(crate) fn for_in_start_fast(vm: &mut Vm, base: usize, dst: u8, src: u8) -> b
         return false;
     };
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary
-        || header.elements.is_some()
-        || vm.global_object == Some(id)
+    if header.kind != ObjectKind::Ordinary || header.has_elements() || vm.global_object == Some(id)
     {
         return false;
     }

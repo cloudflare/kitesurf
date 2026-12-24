@@ -44,9 +44,13 @@ pub(crate) fn element_flags(header: ObjHeader) -> PropertyFlags {
     flags
 }
 fn dense_element(vm: &Vm, header: ObjHeader, atom: Atom) -> Option<Value> {
-    let elements = header.elements?;
     let index = atom_index(vm, atom)?;
-    let value = vm.heap.elements.get_elem(elements, index)?;
+    let value = if header.cell_elem_tag() != 0 {
+        vm.heap.get_cell_element(header, index)?
+    } else {
+        let elements = header.elements?;
+        vm.heap.elements.get_elem(elements, index)?
+    };
     (!value.is_empty()).then_some(value)
 }
 type ShapeProps = smallvec::SmallVec<[(Atom, u16, PropertyFlags); 16]>;
@@ -152,7 +156,7 @@ pub(super) fn convert_to_dict(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> 
     if header.kind == ObjectKind::Array {
         let length_atom = Atom::LENGTH;
         if !dict.contains_key(length_atom) {
-            let len = header.elements.map_or(0, |e| vm.heap.elements.len(e));
+            let len = vm.heap.elements_len(id);
             let val = Value::from_number(f64::from(len));
             dict.insert(length_atom, PropertyFlags::WRITABLE, val, Value::UNDEFINED);
         }
@@ -597,7 +601,7 @@ fn delete_dense_element(kind: &mut crate::heap::ElementsKind, index: u32) {
 }
 pub(super) fn remove_dense_element(vm: &mut Vm, id: ObjectId, index: u32) -> Result<bool, JsError> {
     let header = vm.heap.header(id);
-    let Some(elements_id) = header.elements else {
+    let Some(elements_id) = vm.heap.materialize_cell_elements(id) else {
         return Ok(true);
     };
     let present = vm

@@ -11,8 +11,9 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::heap::{
-    Arena, Edges, ElementsArena, ElementsKind, FLAG_CLEAN, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS,
-    FLAG_TRACE, Heap, ObjHeader, ObjectKind, PromiseData, Trace, payload_index,
+    Arena, CELL_ELEM_SHIFT, CELL_ELEM_VALUES, Edges, ElementsArena, ElementsKind, FLAG_CLEAN,
+    FLAG_EXOTIC, FLAG_SHARED_ELEMENTS, FLAG_TRACE, Heap, ObjHeader, ObjectKind, PromiseData, Trace,
+    payload_index,
 };
 use crate::heap::promise::PROMISE_INLINE_FULFILLED;
 use crate::string::StringArena;
@@ -461,6 +462,7 @@ fn mark_object_fast(
     }
     let word0 = first[0];
     let word1 = first[1];
+    let payload = second[0];
     work.wake(value);
     if word1 == 0 && (word3 & PLAIN_MASK) == PLAIN_ORDINARY {
         *visited += 1;
@@ -469,11 +471,20 @@ fn mark_object_fast(
     }
     if (word1 >> 32) == 0 && (word3 & PLAIN_ARRAY_MASK) == PLAIN_ARRAY {
         *visited += 1;
-        scan_array_fast(marks, strings, elements, work, word0, word1 as u32);
+        scan_array_fast(
+            cells,
+            marks,
+            strings,
+            elements,
+            work,
+            word0,
+            word1 as u32,
+            word3,
+            payload,
+        );
         return None;
     }
     if word1 == 0 && (word3 & PLAIN_PROMISE_MASK) == PLAIN_PROMISE {
-        let payload = second[0];
         *visited += 1;
         scan_promise_fast(marks, strings, promises, work, word0, word3, payload);
         return None;
@@ -524,14 +535,18 @@ fn scan_plain_fast(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn scan_array_fast(
+    cells: &[[u64; 2]],
     marks: &[u64],
     strings: &StringArena,
     elements: &mut ElementsArena,
     work: &mut Work,
     word0: u64,
     elements_id: u32,
+    word3: u64,
+    payload: u64,
 ) {
     mark_proto_words(
         marks,
@@ -539,6 +554,17 @@ fn scan_array_fast(
         &mut work.last_array_proto,
         (word0 >> 32) as u32,
     );
+    let cell_tag = ((word3 as u16) >> CELL_ELEM_SHIFT) & 3;
+    if cell_tag != 0 {
+        if cell_tag == u16::from(CELL_ELEM_VALUES) {
+            let start = payload as u32 as usize;
+            let len = (payload >> 32) as usize;
+            for &bits in cells.as_flattened().get(start..start + len).unwrap_or(&[]) {
+                push_slot_words(marks, strings, work, Value(bits));
+            }
+        }
+        return;
+    }
     if elements_id == 0 {
         return;
     }

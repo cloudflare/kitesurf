@@ -351,6 +351,9 @@ fn read_apply_args(vm: &Vm, list: Value) -> Option<ApplyArgs> {
     if header.kind != ObjectKind::Array || header.shape != ShapeId::DENSE_ARRAY {
         return None;
     }
+    if header.cell_elem_tag() != 0 {
+        return None;
+    }
     let Some(elements) = header.elements else {
         return Some(ApplyArgs::Zero);
     };

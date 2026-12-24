@@ -375,7 +375,15 @@ mod tests {
                     cursor = data.parent().unwrap_or(ShapeId::EMPTY);
                 }
             }
-            if let Some(elements) = header.elements
+            if header.cell_elem_tag() == crate::heap::CELL_ELEM_VALUES {
+                let len = (header.payload >> 32) as u32;
+                for index in 0..len {
+                    if let Some(val) = vm.heap.get_cell_element(header, index) {
+                        enqueue(val, &mut seen, &mut queue);
+                    }
+                }
+            } else if header.cell_elem_tag() == 0
+                && let Some(elements) = header.elements
                 && let Some(kind) = vm.heap.elements.get(elements)
             {
                 match kind {
