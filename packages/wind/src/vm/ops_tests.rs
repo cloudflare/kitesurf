@@ -186,3 +186,28 @@ fn host_object_primitive_conversion_uses_active_host() {
     assert!(host.get_calls >= 4);
     assert!(host.call_calls >= 2);
 }
+
+#[test]
+fn bit_or_with_undefined_matches_v8() {
+    let source = "\
+        function bor(a, b) { return a | b; } \
+        const vals = [ \
+          bor(undefined, 0), bor(undefined, 42), bor(undefined, -1), \
+          bor(undefined, 2147483647), bor(undefined, -2147483648), \
+          bor(0, undefined), bor(42, undefined), bor(-1, undefined), \
+          bor(undefined, 1.5), bor(1.5, undefined), bor(undefined, undefined), \
+        ]; \
+        const errs = []; \
+        try { bor(undefined, 1n); } catch (e) { errs.push(e.name); } \
+        try { bor(1n, undefined); } catch (e) { errs.push(e.name); } \
+        try { bor({ valueOf() { throw new RangeError('vof'); } }, undefined); } \
+        catch (e) { errs.push(e.name + ':' + e.message); } \
+        const bin = []; \
+        for (let i = 0; i < 4; i++) bin[i >> 1] |= (i + 1) << ((i & 1) * 8); \
+        [vals.join(), errs.join(), bin.join()].join('|')";
+    assert_eq!(
+        crate::eval_fresh(source).expect("bit_or"),
+        "0,42,-1,2147483647,-2147483648,0,42,-1,1,1,0|\
+         TypeError,TypeError,RangeError:vof|513,1027"
+    );
+}

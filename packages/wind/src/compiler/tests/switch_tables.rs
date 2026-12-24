@@ -370,3 +370,122 @@ fn tables_survive_collections() {
     let fresh = "[f({ type: 'Program' }), g({ type: 'Identifier' }), g({})].join()";
     assert_eq!(run(fresh), "3,4,0");
 }
+
+#[test]
+fn typeof_switch_and_equality_match_v8() {
+    let source = "\
+        function swSmall(x) { \
+          switch (typeof x) { \
+            case 'object': return x === null ? 'null' : 'obj'; \
+            case 'function': return 'fn'; \
+            default: return 'other:' + typeof x; \
+          } \
+        } \
+        function swDupAndMidDefault(x) { \
+          let out = ''; \
+          switch (typeof x) { \
+            case 'number': out += 'n1'; break; \
+            default: out += 'def'; break; \
+            case 'number': out += 'n2'; break; \
+            case 'string': out += 'str'; \
+            case 'bogus': out += 'bogus'; break; \
+            case 42: out += 'num42'; break; \
+          } \
+          return out; \
+        } \
+        let sideLog = []; \
+        function tag(v) { sideLog.push(v); return v; } \
+        function swNonLiteral(x) { \
+          sideLog = []; \
+          switch (typeof x) { \
+            case 'number': return sideLog.join() + ':num'; \
+            case tag('string'): return sideLog.join() + ':str'; \
+            default: return sideLog.join() + ':def'; \
+          } \
+        } \
+        function swUndeclared() { \
+          switch (typeof neverDeclaredTypeofSwitchVar) { \
+            case 'undefined': return 'u'; \
+            case 'object': return 'o'; \
+            default: return 'd'; \
+          } \
+        } \
+        function swSideEffect() { \
+          let n = 0; let r; \
+          switch (typeof (++n)) { \
+            case 'object': r = 'o'; break; \
+            default: r = 'd'; break; \
+          } \
+          return r + n; \
+        } \
+        function swTdz() { \
+          try { \
+            switch (typeof innerLet) { \
+              case 'undefined': return 'u'; \
+              default: return 'd'; \
+            } \
+            let innerLet = 1; \
+          } catch (e) { return e.name; } \
+        } \
+        function swWith() { \
+          let x = 1; \
+          with ({ x: 'hi' }) { \
+            switch (typeof x) { \
+              case 'string': return 's'; \
+              case 'number': return 'n'; \
+              default: return 'd'; \
+            } \
+          } \
+        } \
+        function swLarge(x) { \
+          switch (typeof x) { \
+            case 'undefined': return 'u'; \
+            case 'object': return 'o'; \
+            case 'function': return 'f'; \
+            case 'boolean': return 'b'; \
+            case 'number': return 'n'; \
+            case 'string': return 's'; \
+            default: return 'd'; \
+          } \
+        } \
+        function sameType(a, b) { \
+          if (typeof a != typeof b) return 'diff'; \
+          if (typeof a == typeof b) return 'same'; \
+          return 'bad'; \
+        } \
+        function sameTypeUndeclared() { \
+          const a = typeof undefGlobalA == typeof undefGlobalB ? '1' : '0'; \
+          const b = typeof undefGlobalA != typeof undefGlobalB ? '1' : '0'; \
+          return a + b; \
+        } \
+        const sample = [undefined, null, true, 1, 'a', Symbol('s'), 1n, {}, () => {}]; \
+        [sample.map(swSmall).join(), sample.map(swDupAndMidDefault).join(), \
+          [swNonLiteral(1), swNonLiteral('a'), swNonLiteral({})].join(), \
+          swUndeclared(), swSideEffect(), swTdz(), swWith(), \
+          sample.map(swLarge).join(), \
+          [sameType(1, 2), sameType(1, '1'), sameType(null, {}), \
+            sameType(() => {}, {})].join(), \
+          sameTypeUndeclared()].join('|')";
+    check(
+        source,
+        "other:undefined,null,other:boolean,other:number,other:string,\
+         other:symbol,other:bigint,obj,fn|\
+         def,def,def,n1,strbogus,def,def,def,def|\
+         :num,string:str,string:def|u|d1|ReferenceError|s|\
+         u,o,b,n,s,d,d,o,f|same,diff,same,diff|10",
+    );
+    let small_ops = ops(&body_named(source, "swSmall"));
+    assert!(small_ops.contains(&Opcode::CmpPrimJmp));
+    assert!(!small_ops.contains(&Opcode::Switch));
+    assert!(!small_ops.contains(&Opcode::CmpConstJmp));
+    let dup_ops = ops(&body_named(source, "swDupAndMidDefault"));
+    assert!(dup_ops.contains(&Opcode::CmpPrimJmp));
+    assert!(!dup_ops.contains(&Opcode::Switch));
+    let non_lit_ops = ops(&body_named(source, "swNonLiteral"));
+    assert!(!non_lit_ops.contains(&Opcode::CmpPrimJmp));
+    let undecl_ops = ops(&body_named(source, "swUndeclared"));
+    assert!(!undecl_ops.contains(&Opcode::CmpPrimJmp));
+    let large_ops = ops(&body_named(source, "swLarge"));
+    assert!(large_ops.contains(&Opcode::Switch));
+    assert!(!large_ops.contains(&Opcode::CmpPrimJmp));
+}

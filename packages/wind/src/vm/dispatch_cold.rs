@@ -546,6 +546,10 @@ pub(super) fn fast_bit_op(op: Opcode, left: Value, right: Value) -> Option<Value
         (left.as_i32_unchecked(), right.as_i32_unchecked())
     } else if left.is_number() && right.is_number() {
         (number_to_i32(left), number_to_i32(right))
+    } else if op == Opcode::BitOr && left.is_undefined() && right.is_i32() {
+        return Some(right);
+    } else if op == Opcode::BitOr && left.is_i32() && right.is_undefined() {
+        return Some(left);
     } else {
         return None;
     };
