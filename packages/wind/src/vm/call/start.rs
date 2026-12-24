@@ -407,6 +407,21 @@ pub(crate) fn push_generator(vm: &mut Vm, closure: ObjectId, place: Place) -> Op
     Some(frame)
 }
 
+/// Pushes an async generator frame without `CallFrameCold`, using `Entry::RUNS` since
+/// async generators do not set `Entry::RESUMES`.
+#[inline(never)]
+pub(crate) fn push_async_generator(
+    vm: &mut Vm,
+    closure: ObjectId,
+    place: Place,
+) -> Option<CallFrame> {
+    let (index, chunk, _) = closure_parts(vm, closure)?;
+    let target = find(vm, closure, index, chunk, Entry::RUNS)?;
+    let frame = prepare::<false>(vm, &target, place);
+    vm.frames.push(frame);
+    Some(frame)
+}
+
 impl Vm {
     /// The first register above the running function. Whatever is there is left over, and a
     /// call that cannot use the call window of its caller starts there.

@@ -90,6 +90,7 @@ struct Delegate {
 /// general path have it in a cold entry, which costs more to create than most steps.
 pub(super) fn runs_in_loop(frame: CallFrame) -> bool {
     frame.flags() & (FRAME_IS_GENERATOR | FRAME_HAS_COLD) == FRAME_IS_GENERATOR
+        && frame.cold_idx() != 0
 }
 
 fn payload_of(vm: &Vm, frame: CallFrame) -> u32 {

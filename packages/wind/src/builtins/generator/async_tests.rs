@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use crate::Engine;
+use crate::{DefaultHost, Engine};
 
 fn run(source: &str) -> String {
     let mut engine = Engine::new().expect("engine");
@@ -159,5 +159,227 @@ fn iterator_results_have_no_visible_delegate_marker() {
     assert_eq!(
         run(source),
         "9:false:value,done:false:value,done|9:false:value,done:false:value,done|5:false:value,done:false:value,done|7:false:value,done:false:value,done"
+    );
+}
+
+#[test]
+fn async_generator_fast_paths_and_fallbacks_match_v8() {
+    let source = r#"
+    var log = [];
+    var out = "pending";
+
+    async function test1() {
+      async function* g() {
+        log.push("g0");
+        yield { x: 1 };
+        log.push("g1");
+        yield { then(r) { log.push("then"); r(2); } };
+        log.push("g2");
+        yield { then: 42 };
+        log.push("g3");
+        try {
+          yield { get then() { log.push("get-then"); throw new Error("bad-then"); } };
+        } catch (e) {
+          log.push("caught:" + e.message);
+        }
+        log.push("g4");
+        return 9;
+      }
+      var it = g();
+      var p1 = it.next();
+      Promise.resolve().then(function() { log.push("tick1"); });
+      var r1 = await p1;
+      log.push("r1:" + r1.value.x + ":" + r1.done);
+      var r2 = await it.next();
+      log.push("r2:" + r2.value + ":" + r2.done);
+      var r3 = await it.next();
+      log.push("r3:" + r3.value.then + ":" + r3.done);
+      var r4 = await it.next();
+      log.push("r4:" + r4.value + ":" + r4.done);
+    }
+
+    async function test2() {
+      async function* g1() { yield 1; }
+      var i1 = g1();
+      var a = await i1.return(77);
+      var b = await i1.next();
+      async function* g2() { yield 1; }
+      var i2 = g2();
+      var err = "none";
+      try { await i2.throw("err2"); } catch (e) { err = e; }
+      async function* g3() { yield 1; }
+      var i3 = g3();
+      var typeErr = "none";
+      try { Object.getPrototypeOf((function*(){}).prototype).next.call(i3); } catch (e) { typeErr = e.name; }
+      async function* g4() { yield 1; }
+      var origProto = g4.prototype;
+      g4.prototype = { custom: 123, __proto__: Object.getPrototypeOf(origProto) };
+      var custom = g4().custom;
+      log.push("t2:" + a.value + ":" + a.done + ":" + String(b.value) + ":" + b.done + ":" + err + ":" + typeErr + ":" + custom);
+    }
+
+    async function test3() {
+      var fin = 0;
+      async function* inner(a) {
+        let local = a;
+        const bump = () => ++local;
+        try {
+          yield arguments[0] + bump();
+          const got = await Promise.resolve(10);
+          yield got + bump();
+        } finally {
+          fin++;
+        }
+      }
+      async function* outer() { yield* inner(5); yield 99; }
+      var it = outer();
+      var rs = await Promise.all([it.next(), it.next(), it.next(), it.next()]);
+      log.push("t3:" + [rs[0].value, rs[1].value, rs[2].value, rs[3].done, fin].join(","));
+    }
+
+    async function test4() {
+      class SubP extends Promise {}
+      var ctorGets = 0;
+      var p = new SubP(function(resolve) { resolve(55); });
+      Object.defineProperty(p, "constructor", {
+        get() { ctorGets++; return Promise; },
+        configurable: true,
+      });
+      async function* g() { yield p; }
+      var r = await g().next();
+      log.push("t4:" + [r.value, r.done, ctorGets].join(":"));
+    }
+
+    async function test5() {
+      var inherited = 0;
+      async function* g() { yield { a: 1 }; }
+      var r;
+      try {
+        Object.prototype.then = function(resolve) {
+          inherited++;
+          delete Object.prototype.then;
+          resolve(321);
+        };
+        r = await g().next();
+      } finally {
+        delete Object.prototype.then;
+      }
+      log.push("t5:" + [r.value, inherited].join(":"));
+    }
+
+    Promise.resolve()
+      .then(test1)
+      .then(test2)
+      .then(test3)
+      .then(test4)
+      .then(test5)
+      .then(function() { out = log.join("|"); }, function(e) { out = "ERR:" + e; });
+    "#;
+    assert_eq!(
+        run(source),
+        "g0|tick1|r1:1:false|g1|then|r2:2:false|g2|r3:42:false|g3|get-then|caught:bad-then|g4|r4:9:true|t2:77:true:undefined:true:err2:TypeError:123|t3:11,17,99,true,1|t4:55:false:1|t5:321:1"
+    );
+}
+
+#[test]
+fn async_generator_promise_protocol_patches_match_v8() {
+    let source = r#"
+    var log = [];
+    var out = "pending";
+    var origThen = Promise.prototype.then;
+    var origCtor = Object.getOwnPropertyDescriptor(Promise.prototype, "constructor");
+    async function* g() {
+      log.push("g0");
+      yield Promise.resolve(1);
+      log.push("g1");
+      yield Object.create(Promise.prototype);
+      log.push("g2");
+      yield Promise.resolve(3);
+      log.push("g3");
+      return 4;
+    }
+    async function test() {
+      var it = g();
+      var r1 = await it.next();
+      log.push("r1:" + r1.value + ":" + r1.done);
+      Promise.prototype.then = function(onF, onR) {
+        log.push("patched-then");
+        return onF(7);
+      };
+      var r2 = await it.next();
+      Promise.prototype.then = origThen;
+      log.push("r2:" + r2.value + ":" + r2.done);
+      Object.defineProperty(Promise.prototype, "constructor", {
+        get: function() { log.push("get-ctor"); return Promise; },
+        configurable: true,
+      });
+      var r3 = await it.next();
+      Object.defineProperty(Promise.prototype, "constructor", origCtor);
+      log.push("r3:" + r3.value + ":" + r3.done);
+      var r4 = await it.next();
+      log.push("r4:" + r4.value + ":" + r4.done);
+      out = log.join("|");
+    }
+    test().catch(function(e) { out = "ERR:" + e; });
+    "#;
+    assert_eq!(
+        run(source),
+        "g0|r1:1:false|g1|patched-then|r2:7:false|g2|get-ctor|get-ctor|r3:3:false|g3|r4:4:true"
+    );
+}
+
+#[test]
+fn async_generator_intrinsics_and_plain_yield_elision() {
+    let mut engine = Engine::new().expect("engine");
+    assert!(engine.realm().vm.intrinsics.async_generator.proto.is_some());
+    assert!(engine.realm().vm.intrinsics.async_generator.next.is_some());
+    engine
+        .eval_script(
+            "async function* items() { for (let i = 0; i < 100; i++) yield { n: i }; } \
+             var out = 0; async function sum() { let s = 0; \
+             for await (const item of items()) s += item.n; out = s; }",
+        )
+        .expect("setup");
+    engine.eval_script("sum(); 0").expect("warmup");
+    let before = engine.realm().vm.heap.alloc_count();
+    engine.eval_script("sum(); 0").expect("measured");
+    let allocated = engine.realm().vm.heap.alloc_count() - before;
+    if !cfg!(feature = "gc_zeal") {
+        assert!(allocated < 350, "allocated {allocated}");
+    }
+    assert_eq!(engine.eval_script("String(out)").expect("out"), "4950");
+}
+
+fn collect_young_and_full(engine: &mut Engine) {
+    let mut host = DefaultHost;
+    engine.realm_mut().vm.collect_young(&mut host);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+    engine.realm_mut().vm.collect_garbage(&mut host);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn async_generator_survives_young_and_full_gc() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "async function* g() { yield { k: this.tag }; await Promise.resolve(1); \
+             yield { k: this.tag + 1 }; } var it = g.call({ tag: 7 }); var r1, r2;",
+        )
+        .expect("setup");
+    collect_young_and_full(&mut engine);
+    engine
+        .eval_script("it.next().then(r => { r1 = r; }); 0")
+        .expect("first");
+    collect_young_and_full(&mut engine);
+    engine
+        .eval_script("it.next().then(r => { r2 = r; }); 0")
+        .expect("second");
+    collect_young_and_full(&mut engine);
+    assert_eq!(
+        engine
+            .eval_script("r1.value.k + ',' + r1.done + ',' + r2.value.k + ',' + r2.done")
+            .expect("values"),
+        "7,false,8,false"
     );
 }

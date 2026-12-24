@@ -177,6 +177,7 @@ pub fn install_all(
     super::promise::install_promise_builtins(vm, &mut intrinsics);
     super::generator::install_iterator_builtins(vm);
     intrinsics.generator = vm.intrinsics.generator;
+    intrinsics.async_generator = vm.intrinsics.async_generator;
     intrinsics.iterator_self = vm.intrinsics.iterator_self;
     intrinsics.iter_result_shape = Some(crate::vm::iter_result_shape(vm));
     super::collections::install_collections_builtins(vm);
