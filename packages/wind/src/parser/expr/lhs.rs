@@ -7,10 +7,11 @@
 use smallvec::SmallVec;
 
 use super::super::ast::{ExprId, ExprKind, MemberProp, Range};
-use super::super::lexer::{Punct, TokenKind};
+use super::super::lexer::{Punct, Token, TokenKind};
 use super::super::Parser;
-use crate::parser::PError as JsError;
+use crate::atom::Atom;
 use crate::error::Span;
+use crate::parser::PError as JsError;
 
 impl Parser<'_> {
     pub(crate) fn parse_lhs_expression(&mut self) -> Result<ExprId, JsError> {
@@ -18,91 +19,126 @@ impl Parser<'_> {
         self.parse_member_chain(base, false)
     }
 
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn syntax(&self, message: &'static str) -> JsError {
+        JsError::syntax(message, self.cur.span)
+    }
+
     /// Parses member accesses, calls and tagged templates after a primary expression. A `new`
     /// callee stops at `(` and rejects optional chains.
     fn parse_member_chain(&mut self, base: ExprId, for_new: bool) -> Result<ExprId, JsError> {
+        if !Self::continues_member_chain(self.cur.kind, for_new) {
+            if !for_new && matches!(self.arena.expr(base).kind, ExprKind::Super) {
+                return Err(self.super_unexpected(base));
+            }
+            return Ok(base);
+        }
         let base_is_super = matches!(self.arena.expr(base).kind, ExprKind::Super);
         let mut expr = base;
         // The compiler enters optional-chain mode from the outer node's flag,
         // so continuations after `?.` must carry it too.
         let mut had_optional = false;
-        let mut super_access = for_new || !base_is_super;
         loop {
             match self.cur.kind {
                 TokenKind::Punct(Punct::Dot) => {
                     self.bump()?;
                     let (property, end) = self.parse_member_property()?;
                     expr = self.make_member(expr, property, false, end);
-                    super_access = true;
-                }
-                TokenKind::Punct(Punct::LBracket) => {
-                    self.bump()?;
-                    let index = self.with_in_allowed(|p| p.parse_expression())?;
-                    let end = self.expect_punct(Punct::RBracket)?.end;
-                    expr = self.make_member(expr, MemberProp::Expr(index), false, end);
-                    super_access = true;
                 }
                 TokenKind::Punct(Punct::LParen) if !for_new => {
-                    let is_super_call = matches!(self.arena.expr(expr).kind, ExprKind::Super);
-                    if is_super_call && !self.ctx.allow_super_call {
-                        return Err(JsError::syntax(
-                            "'super' keyword unexpected here",
-                            self.cur.span,
-                        ));
-                    }
-                    if is_super_call && self.ctx.in_arrow {
-                        self.note_new_target();
+                    if base_is_super && expr == base {
+                        self.check_super_call()?;
                     }
                     let (args, end) = self.parse_call_arguments()?;
                     expr = self.make_call(expr, args, false, end);
-                    super_access = true;
+                }
+                TokenKind::Punct(Punct::LBracket) => {
+                    expr = self.parse_computed_member(expr, false)?;
                 }
                 TokenKind::Punct(Punct::QuestionDot) => {
-                    if for_new {
-                        return Err(JsError::syntax(
-                            "Invalid optional chain from new expression",
-                            self.cur.span,
-                        ));
-                    }
-                    if matches!(self.arena.expr(expr).kind, ExprKind::Super) {
-                        return Err(JsError::syntax(
-                            "Invalid optional chain from super expression",
-                            self.cur.span,
-                        ));
-                    }
-                    self.bump()?;
+                    expr = self.parse_optional_chain(expr, for_new)?;
                     had_optional = true;
-                    expr = self.parse_optional_continuation(expr)?;
-                    super_access = true;
                 }
                 TokenKind::TemplateNoSub | TokenKind::TemplateHead => {
-                    if had_optional {
-                        return Err(JsError::syntax(
-                            "Invalid tagged template on optional chain",
-                            self.cur.span,
-                        ));
-                    }
-                    let (parts, span) = self.parse_template_literal(true)?;
-                    let start = self.arena.expr(expr).span.start;
-                    let tag = self.method_callee(expr);
-                    expr = self.arena.push_expr(
-                        ExprKind::TaggedTemplate { tag, parts },
-                        Span::new(start, span.end),
-                    );
-                    super_access = true;
+                    expr = self.parse_tagged_template(expr, had_optional)?;
                 }
                 _ => break,
             }
         }
-        if base_is_super && !super_access {
-            return Err(JsError::syntax(
-                "'super' keyword unexpected here",
-                self.arena.expr(expr).span,
-            ));
-        }
         Ok(expr)
     }
 
+    #[inline]
+    fn continues_member_chain(kind: TokenKind, for_new: bool) -> bool {
+        match kind {
+            TokenKind::Punct(Punct::Dot | Punct::LBracket | Punct::QuestionDot) => true,
+            TokenKind::Punct(Punct::LParen) => !for_new,
+            TokenKind::TemplateNoSub | TokenKind::TemplateHead => true,
+            _ => false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn check_super_call(&mut self) -> Result<(), JsError> {
+        if !self.ctx.allow_super_call {
+            return Err(self.syntax("'super' keyword unexpected here"));
+        }
+        if self.ctx.in_arrow {
+            self.note_new_target();
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn super_unexpected(&self, expr: ExprId) -> JsError {
+        JsError::syntax(
+            "'super' keyword unexpected here",
+            self.arena.expr(expr).span,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn parse_optional_chain(&mut self, expr: ExprId, for_new: bool) -> Result<ExprId, JsError> {
+        if for_new {
+            return Err(self.syntax("Invalid optional chain from new expression"));
+        }
+        if matches!(self.arena.expr(expr).kind, ExprKind::Super) {
+            return Err(self.syntax("Invalid optional chain from super expression"));
+        }
+        self.bump()?;
+        self.parse_optional_continuation(expr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn parse_tagged_template(
+        &mut self,
+        expr: ExprId,
+        had_optional: bool,
+    ) -> Result<ExprId, JsError> {
+        if had_optional {
+            return Err(self.syntax("Invalid tagged template on optional chain"));
+        }
+        let (parts, span) = self.parse_template_literal(true)?;
+        let start = self.arena.expr(expr).span.start;
+        let tag = self.method_callee(expr);
+        Ok(self.arena.push_expr(
+            ExprKind::TaggedTemplate { tag, parts },
+            Span::new(start, span.end),
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
     #[optimize(size)]
     fn parse_optional_continuation(&mut self, base: ExprId) -> Result<ExprId, JsError> {
         match self.cur.kind {
@@ -110,12 +146,7 @@ impl Parser<'_> {
                 let (args, end) = self.parse_call_arguments()?;
                 Ok(self.make_call(base, args, true, end))
             }
-            TokenKind::Punct(Punct::LBracket) => {
-                self.bump()?;
-                let index = self.with_in_allowed(|p| p.parse_expression())?;
-                let end = self.expect_punct(Punct::RBracket)?.end;
-                Ok(self.make_member(base, MemberProp::Expr(index), true, end))
-            }
+            TokenKind::Punct(Punct::LBracket) => self.parse_computed_member(base, true),
             TokenKind::Ident { .. } | TokenKind::Keyword(_) | TokenKind::PrivateIdent { .. } => {
                 let (property, end) = self.parse_member_property()?;
                 Ok(self.make_member(base, property, true, end))
@@ -127,15 +158,17 @@ impl Parser<'_> {
         }
     }
 
+    fn parse_computed_member(&mut self, base: ExprId, optional: bool) -> Result<ExprId, JsError> {
+        self.bump()?;
+        let index = self.with_in_allowed(|p| p.parse_expression())?;
+        let end = self.expect_punct(Punct::RBracket)?.end;
+        Ok(self.make_member(base, MemberProp::Expr(index), optional, end))
+    }
+
+    #[inline]
     pub(crate) fn parse_member_property(&mut self) -> Result<(MemberProp, u32), JsError> {
         let token = self.cur;
         match token.kind {
-            TokenKind::PrivateIdent { has_escape } => {
-                self.has_private = true;
-                self.bump()?;
-                let atom = self.intern_private_name(token, has_escape)?;
-                Ok((MemberProp::Private(atom), token.span.end))
-            }
             TokenKind::Ident { has_escape } => {
                 self.bump()?;
                 let atom = self.intern_ident_span(token.span, has_escape)?;
@@ -146,8 +179,25 @@ impl Parser<'_> {
                 let atom = self.atoms.intern(self.slice(token.span));
                 Ok((MemberProp::Ident(atom), token.span.end))
             }
+            TokenKind::PrivateIdent { has_escape } => {
+                self.parse_private_member_property(token, has_escape)
+            }
             _ => Err(self.unexpected_token(token)),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn parse_private_member_property(
+        &mut self,
+        token: Token,
+        has_escape: bool,
+    ) -> Result<(MemberProp, u32), JsError> {
+        self.has_private = true;
+        self.bump()?;
+        let atom = self.intern_private_name(token, has_escape)?;
+        Ok((MemberProp::Private(atom), token.span.end))
     }
 
     fn make_member(
@@ -161,7 +211,7 @@ impl Parser<'_> {
         let start = self.arena.expr(object).span.start;
         let span = Span::new(start, end);
         if let MemberProp::Private(atom) = property {
-            self.private_uses.push((atom, span));
+            self.record_private_use(atom, span);
         }
         self.arena.push_expr(
             ExprKind::Member {
@@ -171,6 +221,13 @@ impl Parser<'_> {
             },
             span,
         )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn record_private_use(&mut self, atom: Atom, span: Span) {
+        self.private_uses.push((atom, span));
     }
 
     /// Drops the parentheses of `(o.m)`, which change nothing for a call, so that the compiler
@@ -279,6 +336,8 @@ impl Parser<'_> {
         ))
     }
 
+    #[cold]
+    #[inline(never)]
     #[optimize(size)]
     fn finish_new_target(&mut self, start: u32) -> Result<ExprId, JsError> {
         if !self.at_contextual("target") {
@@ -298,6 +357,8 @@ impl Parser<'_> {
 
     /// Makes the enclosing function keep `new.target` for this code. An arrow needs it for
     /// `super()` too, because it can run after the constructor has returned.
+    #[cold]
+    #[inline(never)]
     #[optimize(size)]
     fn note_new_target(&mut self) {
         self.mentions_new_target = true;
