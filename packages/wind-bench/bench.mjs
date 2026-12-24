@@ -3,14 +3,16 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // node packages/wind-bench/bench.mjs [name ...] [--pages] [--all] [--quick] [--profile]
-//   [--against v8|baseline] [--save-baseline] [--json file] [--analyze] [--bazel flag]
-// Builds and measures on Bazelflare; without names it runs a subset in workloads.bzl. --pages
-// loads real pages in the engine; v8 then means the same scripts in V8 instead of Wind.
+//   [--memory] [--exact-mem] [--local] [--against v8|baseline] [--save-baseline]
+//   [--json file] [--analyze] [--bazel flag]. Builds and measures on Bazelflare; --pages loads
+//   real pages, --local runs case.mjs directly. Without names it runs a subset in workloads.bzl.
 
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readdirSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
-import { parseArgs } from "node:util";
+import { parseArgs, promisify } from "node:util";
 import { outputComparison } from "../../scripts/hotpath/compare.mjs";
 import { formatAnalysis } from "./analyze.mjs";
 import { average } from "./profile.mjs";
@@ -22,6 +24,9 @@ const { values, positionals } = parseArgs({
     pages: { type: "boolean" },
     quick: { type: "boolean" },
     profile: { type: "boolean" },
+    memory: { type: "boolean" },
+    "exact-mem": { type: "boolean" },
+    local: { type: "boolean" },
     against: { type: "string", default: "v8" },
     "save-baseline": { type: "boolean" },
     json: { type: "string" },
@@ -33,10 +38,58 @@ const here = import.meta.dirname;
 const root = resolve(here, "../..");
 const extraFlags = (process.env.WIND_BENCH_FLAGS ?? "").split(" ").filter(Boolean);
 const bazelFlags = ["--config=bazelflare", ...extraFlags, ...values.bazel];
+const execFileAsync = promisify(execFile);
 
 function bazel(command, args) {
   const options = { cwd: root, stdio: ["ignore", "inherit", "inherit"] };
   return spawnSync("bazel", [command, ...bazelFlags, ...args], options).status;
+}
+
+function localDriver() {
+  const info = spawnSync("bazel", ["info", "output_base"], { cwd: root, encoding: "utf8" });
+  if (info.status !== 0) throw new Error("bazel info failed: " + info.stderr.trim());
+  const external = join(info.stdout.trim(), "external");
+  const known = [
+    join(external, "+_repo_rules+jetstream/JetStreamDriver.js"),
+    join(external, "jetstream/JetStreamDriver.js"),
+  ].find(existsSync);
+  if (known) return known;
+  const files = readdirSync(external, { recursive: true });
+  const found = files.find((path) => path.endsWith("JetStreamDriver.js"));
+  if (!found) throw new Error("JetStreamDriver.js not found under " + external);
+  return join(external, found);
+}
+
+async function runLocal() {
+  console.log("[local mode — use Bazelflare for authoritative x86_64 numbers]");
+  const driver = localDriver();
+  const pkg = join(root, "bazel-bin/packages/wind-bench/pkg/wind_bench_bg.wasm");
+  const mem = join(root, "bazel-bin/packages/wind-bench/memory_pkg/wind_bench_bg.wasm");
+  const wasms = values.memory ? ["-", mem] : values.profile ? [pkg, mem] : [pkg, "-"];
+  const env = { ...process.env };
+  if (values["exact-mem"]) env.WIND_MEMPROF_INTERVAL = "1";
+  const script = join(here, "case.mjs");
+  const prefix = `WIND_RESULT:${invocation}:`;
+  const options = { cwd: root, env, maxBuffer: 1 << 28 };
+  const pending = [...selected];
+  const results = new Map();
+  const concurrency = Math.min(selected.length, Math.max(1, availableParallelism() - 1));
+  const worker = async () => {
+    while (pending.length) {
+      const name = pending.shift();
+      const args = [script, driver, ...wasms, name, mode, values.against, invocation];
+      try {
+        const { stdout } = await execFileAsync(process.execPath, args, options);
+        const line = stdout.split("\n").find((entry) => entry.startsWith(prefix));
+        results.set(name, line ? JSON.parse(line.slice(prefix.length)) : null);
+      } catch (error) {
+        const reason = error.stderr?.match(/^Error: .*/m)?.[0]?.slice(0, 300) ?? String(error);
+        console.log(`FAILED ${name}: ${reason}`);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, worker));
+  return selected.map((name) => results.get(name)).filter(Boolean);
 }
 
 function names(list) {
@@ -69,34 +122,44 @@ if (values["save-baseline"]) {
   process.exit(0);
 }
 
-if (values.pages && values.profile) throw new Error("--profile does not work with --pages yet");
+if (values.pages && (values.profile || values.memory)) {
+  throw new Error("--profile/--memory do not work with --pages yet");
+}
+if (values.pages && values.local) throw new Error("--local does not work with --pages yet");
 const known = names(values.pages ? "PAGES" : "WORKLOADS");
 const subset = values.pages ? "PAGE_SUBSET" : "SUBSET";
 const selected = positionals.length ? positionals : values.all ? known : names(subset);
-const target = (name) => (values.pages ? "page-" + name : name);
+const kind = values.memory ? "mem-" : values.profile ? "profile-" : values.pages ? "page-" : "";
+const target = (name) => kind + name;
 const unknown = selected.filter((name) => !known.includes(name));
 if (unknown.length) throw new Error("unknown workloads: " + unknown.join(" "));
-const mode = values.profile ? "profile" : values.quick ? "quick" : "full";
+let mode = "full";
+if (values.quick) mode = "quick";
+if (values.profile) mode = "profile";
+if (values.memory) mode = "memory";
 const invocation = `${process.pid}-${Date.now()}`;
-bazel("test", [
-  "--keep_going",
-  "--nocache_test_results",
-  "--test_summary=none",
-  `--test_arg=${mode}`,
-  `--test_arg=${values.against}`,
-  `--test_arg=${invocation}`,
-  ...selected.map((name) => `//packages/wind-bench:${target(name)}`),
-]);
+const results = values.local ? await runLocal() : [];
+if (!values.local) {
+  bazel("test", [
+    "--keep_going",
+    "--nocache_test_results",
+    "--test_summary=none",
+    ...(values["exact-mem"] ? ["--test_env=WIND_MEMPROF_INTERVAL=1"] : []),
+    `--test_arg=${mode}`,
+    `--test_arg=${values.against}`,
+    `--test_arg=${invocation}`,
+    ...selected.map((name) => `//packages/wind-bench:${target(name)}`),
+  ]);
 
-const results = [];
-for (const name of selected) {
-  const log = join(root, "bazel-testlogs/packages/wind-bench", target(name), "test.log");
-  const text = existsSync(log) ? readFileSync(log, "utf8") : "";
-  // A test that did not run leaves the log of an earlier invocation behind.
-  const prefix = `WIND_RESULT:${invocation}:`;
-  const line = text.split("\n").find((line) => line.startsWith(prefix));
-  if (line) results.push(JSON.parse(line.slice(prefix.length)));
-  else console.log(`FAILED ${name}: ${text.match(/^Error: .*/m)?.[0].slice(0, 300) ?? log}`);
+  for (const name of selected) {
+    const log = join(root, "bazel-testlogs/packages/wind-bench", target(name), "test.log");
+    const text = existsSync(log) ? readFileSync(log, "utf8") : "";
+    // A test that did not run leaves the log of an earlier invocation behind.
+    const prefix = `WIND_RESULT:${invocation}:`;
+    const line = text.split("\n").find((line) => line.startsWith(prefix));
+    if (line) results.push(JSON.parse(line.slice(prefix.length)));
+    else console.log(`FAILED ${name}: ${text.match(/^Error: .*/m)?.[0].slice(0, 300) ?? log}`);
+  }
 }
 if (values.json) writeFileSync(values.json, JSON.stringify(results));
 if (!results.length) process.exit(1);
@@ -108,10 +171,12 @@ function table(title, summaries, key, rows) {
     console.log(`${percent.toFixed(2).padStart(6)}%  ${name.slice(0, 140)}`);
   }
 }
-if (values.profile) {
-  const cpu = results.map((result) => result.cpu);
-  table("CPU time by part", cpu, "areas", 30);
-  table("CPU time by function", cpu, "self", 40);
+if (values.profile || values.memory) {
+  if (values.profile && !values.memory) {
+    const cpu = results.map((result) => result.cpu);
+    table("CPU time by part", cpu, "areas", 30);
+    table("CPU time by function", cpu, "self", 40);
+  }
   const memory = results.map((result) => result.memory);
   const total = memory.map((entry) => entry.total);
   const peak = memory.map((entry) => entry.peak);
@@ -133,11 +198,13 @@ if (values.profile) {
   }
 }
 if (values.analyze) {
-  const wasmPath = join(root, "bazel-bin/packages/wind-bench/pkg/wind_bench_bg.wasm");
+  const pkgPath = join(root, "bazel-bin/packages/wind-bench/pkg/wind_bench_bg.wasm");
+  const memPath = join(root, "bazel-bin/packages/wind-bench/memory_pkg/wind_bench_bg.wasm");
+  const wasmPath = existsSync(pkgPath) || !existsSync(memPath) ? pkgPath : memPath;
   const current = readFileSync(wasmPath);
   const baselinePath = join(here, "baseline/wind_bench_bg.wasm");
   const baseline = existsSync(baselinePath) ? readFileSync(baselinePath) : null;
-  const profileResults = values.profile ? results : null;
+  const profileResults = values.profile || values.memory ? results : null;
   console.log(formatAnalysis({ current, baseline, profileResults }));
 }
 if (results.length < selected.length) process.exitCode = 1;
