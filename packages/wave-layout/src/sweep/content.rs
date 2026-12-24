@@ -91,14 +91,31 @@ impl Sweep<'_, '_> {
                 frame.has(FRAME_HAS_BLOCKS),
             )
         };
-        let run = self.scan(
+        let mut run = Run {
+            first: None,
+            next: first,
+            has_content: is_generated,
+            joins: false,
+            split: None,
+            has_block: false,
+            split_at: None,
+            has_float: false,
+            obstacle: is_generated.then_some(Reason::Generated),
+            positioned: SmallVec::new(),
+            pieces: SmallVec::new(),
+            flat: container_flat,
+            first_nested: false,
+            from_scan: true,
+            atomics: SmallVec::new(),
+        };
+        self.scan(
             index,
             container,
             frame_style,
             container_flat,
             has_blocks,
-            first,
             is_generated,
+            &mut run,
         );
         self.state.frames[index].next = run.next;
         if run.has_content {
@@ -1046,29 +1063,12 @@ impl Sweep<'_, '_> {
         container_style: u32,
         container_flat: bool,
         has_blocks_flag: bool,
-        first: Option<NodeId>,
         is_generated: bool,
-    ) -> Run {
+        run: &mut Run,
+    ) {
         let white_space = self.styles.get(container_style).style.white_space;
-        let mut run = Run {
-            first: None,
-            next: first,
-            has_content: is_generated,
-            joins: false,
-            split: None,
-            has_block: false,
-            split_at: None,
-            has_float: false,
-            obstacle: is_generated.then_some(Reason::Generated),
-            positioned: SmallVec::new(),
-            pieces: SmallVec::new(),
-            flat: container_flat,
-            first_nested: false,
-            from_scan: true,
-            atomics: SmallVec::new(),
-        };
         if is_generated {
-            self.scan_generated(container, container_style, &mut run);
+            self.scan_generated(container, container_style, run);
         }
         let mut is_found = is_generated;
         let plain_tree = !container_flat && !self.doc.has_shadow_roots();
@@ -1098,12 +1098,12 @@ impl Sweep<'_, '_> {
                         run.first_nested = parent != Some(container);
                         is_found = true;
                     }
-                    self.scan_inline(node, style, &mut run);
+                    self.scan_inline(node, style, run);
                     if run.split_at.is_some() {
                         break;
                     }
                 } else {
-                    let (step, brk) = self.scan_role(node, style, role, &mut run);
+                    let (step, brk) = self.scan_role(node, style, role, run);
                     inside = step;
                     if brk {
                         break;
@@ -1136,9 +1136,8 @@ impl Sweep<'_, '_> {
             .pseudo_of(container_style, container, PseudoElement::After)
             == Some(Role::Inline)
         {
-            self.scan_after(index, container, container_style, &mut run);
+            self.scan_after(index, container, container_style, run);
         }
-        run
     }
 
     #[cold]

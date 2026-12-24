@@ -617,16 +617,17 @@ impl<'a, 'r> Sweep<'a, 'r> {
             old_height: None,
             flags,
         });
-        let floats = is_bfc.then(|| {
-            Floats::new(
+        if is_bfc {
+            self.state.floats.push(Some(Floats::new(
                 Band {
                     origin: 0.0,
                     inline: used.width,
                 },
                 entry.style.direction,
-            )
-        });
-        self.state.floats.push(floats);
+            )));
+        } else {
+            self.state.floats.push(None);
+        }
         self.enter_leaf_scope();
         depth as usize
     }
