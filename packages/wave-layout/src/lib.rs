@@ -1252,10 +1252,19 @@ impl LayoutEngine {
         }
     }
 
+    /// The scroll key of the root, from the fragments or from the records without them.
+    fn root_scroll_key(&self) -> Option<FragmentId> {
+        if let Some(root) = self.fragments.root() {
+            return Some(root);
+        }
+        let records = self.records.as_deref()?;
+        FragmentId::from_index(records.root_record()?)
+    }
+
     /// Keep the offsets by node, because a layout gives the fragments other ids. Only a box that
     /// scrolled has one. The stand-in for a box that is gone has no place, and keeps its offset.
     fn capture_scroll_offsets(&mut self) -> Option<PhysicalPoint> {
-        let root = self.fragments.root()?;
+        let root = self.root_scroll_key()?;
         let page_scroll = self.scroll.get(root);
         let tree = &self.fragments;
         let placed = self.scroll.offsets().filter_map(|(id, offset)| {
@@ -1308,7 +1317,7 @@ impl LayoutEngine {
         for node in dropped {
             self.scroll_by_node.remove(&node);
         }
-        if let (Some(root), Some(page_scroll)) = (self.fragments.root(), page_scroll) {
+        if let (Some(root), Some(page_scroll)) = (self.root_scroll_key(), page_scroll) {
             self.scroll.set(root, page_scroll);
         }
     }
@@ -1358,7 +1367,7 @@ impl LayoutEngine {
 
     /// Set the root scroll offset used by geometry and hit-test queries.
     pub fn set_page_scroll(&mut self, x: f32, y: f32) -> bool {
-        if let Some(root) = self.fragments.root() {
+        if let Some(root) = self.root_scroll_key() {
             self.scroll.set(root, PhysicalPoint { x, y });
         }
         self.recheck_auto_visibility()
@@ -1372,7 +1381,7 @@ impl LayoutEngine {
         y: f32,
         extent: Option<(f32, f32)>,
     ) -> bool {
-        if let Some(root) = self.fragments.root() {
+        if let Some(root) = self.root_scroll_key() {
             self.scroll.set(root, PhysicalPoint { x, y });
         }
         self.inline_keep_extent = extent;
@@ -2623,8 +2632,7 @@ impl LayoutEngine {
         doc: &Document,
         hit_point: PhysicalPoint,
     ) -> Option<(NodeId, usize)> {
-        let places = self.places();
-        query::caret_from_point(&self.fragments, doc, places, hit_point, &self.scroll)
+        self.with_view(doc, |view| view.caret_from_point(doc, hit_point))
     }
 
     /// Viewport-space client rects for a DOM node.

@@ -12,7 +12,7 @@ use wave_text::fonts::FontRegistry;
 
 use crate::box_tree::{BoxKind, BoxTree, PseudoSource};
 use crate::field_text::FieldText;
-use crate::style_extract::BoxStyle;
+use crate::style_extract::{BoxStyle, PositionKind};
 use crate::fragment::{
     ColumnInfo, DetailedGridInfo, Fragment, FragmentChildren, FragmentGlyph, FragmentPayload,
     FragmentTree, LineBox, LineItem,
@@ -181,6 +181,23 @@ impl<'a> Iterator for LinesWithItems<'a> {
                 *index += 1;
                 Some((line, tree.line_items(line)))
             }
+        }
+    }
+}
+
+/// Hit candidates from records or the bridge fragments.
+enum HitIter<'a> {
+    Records(std::vec::IntoIter<Hit>),
+    Fragments(Box<dyn Iterator<Item = Hit> + 'a>),
+}
+
+impl Iterator for HitIter<'_> {
+    type Item = Hit;
+
+    fn next(&mut self) -> Option<Hit> {
+        match self {
+            Self::Records(inner) => inner.next(),
+            Self::Fragments(inner) => inner.next(),
         }
     }
 }
@@ -512,6 +529,12 @@ impl<'a> LayoutView<'a> {
     /// Goes away with the switch to the new layout records.
     #[inline]
     pub fn piece(self, id: FragmentId) -> Piece {
+        if self
+            .records
+            .is_some_and(|records| id.index() < records.len())
+        {
+            return Piece::of_record(id.index());
+        }
         self.fragment_piece(id)
     }
 
@@ -831,6 +854,48 @@ impl<'a> LayoutView<'a> {
     record_flag!(visibility_hidden);
     record_flag!(is_fixed_position);
     record_flag!(clips_overflow);
+
+    /// Whether a hit on the piece is ignored by pointer events.
+    #[inline]
+    pub fn pointer_events_none(self, piece: Piece) -> bool {
+        if self.record_piece(piece).is_some() {
+            return self
+                .box_style(piece)
+                .is_some_and(|style| style.pointer_events_none());
+        }
+        self.fragment(piece)
+            .is_some_and(|fragment| fragment.pointer_events_none())
+    }
+
+    #[inline]
+    fn record_fixed_position(self, piece: Piece) -> bool {
+        if self.record_piece(piece).is_some() {
+            return self
+                .box_style(piece)
+                .is_some_and(|style| style.position == PositionKind::Fixed);
+        }
+        self.fragment(piece)
+            .is_some_and(|fragment| fragment.is_fixed_position())
+    }
+
+    #[inline]
+    fn element_name(self, piece: Piece) -> Option<&'a str> {
+        let read = self.read?;
+        let node = self.node(piece)?;
+        let el = read.doc.element(node)?;
+        Some(&el.local_name)
+    }
+
+    #[inline]
+    fn is_body_piece(self, piece: Piece) -> bool {
+        self.element_name(piece) == Some("body")
+    }
+
+    #[inline]
+    fn offset_root(self, piece: Piece) -> bool {
+        self.record_fixed_position(piece)
+            || matches!(self.element_name(piece), Some("body" | "html"))
+    }
 
     #[inline]
     pub fn z_index(self, piece: Piece) -> Option<i32> {
@@ -1544,8 +1609,22 @@ impl<'a> LayoutView<'a> {
                     }
                 }
             }
+            if let Some(rects) = read.client_rects(node, scroll) {
+                return rects;
+            }
         }
         query::inline_line_rects(self.fragments, node, scroll)
+    }
+
+    /// Viewport-space client rects for a DOM node.
+    #[inline]
+    pub fn client_rects(self, node: NodeId, scroll: &ScrollState) -> Vec<PhysicalRect> {
+        if let Some(read) = self.read {
+            if let Some(rects) = read.client_rects(node, scroll) {
+                return rects;
+            }
+        }
+        query::client_rects(self.fragments, node, scroll)
     }
 
     #[inline]
@@ -1585,10 +1664,13 @@ impl<'a> LayoutView<'a> {
         query::resize_observer_boxes(self.fragments, node)
     }
 
-    /// The pieces under `hit_point`, topmost first in visual stacking order.
+    /// The pieces under hit_point, topmost first in visual stacking order.
     #[inline]
     pub fn hit_candidates(self, hit_point: PhysicalPoint) -> impl Iterator<Item = Hit> + 'a {
-        self.scroll.into_iter().flat_map(move |scroll| {
+        if self.read.is_some() {
+            return HitIter::Records(record_hit_candidates(self, hit_point).into_iter());
+        }
+        let hits = self.scroll.into_iter().flat_map(move |scroll| {
             query::hit_candidates(self.fragments, self.boxes, hit_point, scroll).map(move |hit| {
                 let piece = self.fragment_piece(hit.fragment_id);
                 let Some(fragment) = self.fragments.get(hit.fragment_id) else {
@@ -1608,7 +1690,8 @@ impl<'a> LayoutView<'a> {
                 }
                 Hit { piece, node }
             })
-        })
+        });
+        HitIter::Fragments(Box::new(hits))
     }
 
     /// The pseudo-element a hit on `piece` landed in.
@@ -1628,6 +1711,42 @@ impl<'a> LayoutView<'a> {
         doc: &Document,
         hit_point: PhysicalPoint,
     ) -> Option<(NodeId, usize)> {
+        if let Some(read) = self.read {
+            let scroll = self.scroll?;
+            let cache = read.record_line_cache()?;
+            let root = self.root_piece()?;
+            let mut order = Vec::new();
+            record_stacking_order(self, root, &mut order);
+            let mut nearest: Option<(f32, (NodeId, usize))> = None;
+            for piece in order.into_iter().rev() {
+                if self.visibility_hidden(piece) || self.pointer_events_none(piece) {
+                    continue;
+                }
+                if !record_point_in_clipping_ancestors(self, piece, hit_point, scroll) {
+                    continue;
+                }
+                let Some(id) = piece.record() else {
+                    continue;
+                };
+                let matrix = self.viewport_transform(piece, scroll);
+                let Some(inv) = query::mat_invert(matrix) else {
+                    continue;
+                };
+                let (lx, ly) = query::mat_apply(inv, hit_point.x, hit_point.y);
+                let local = query::point(lx, ly);
+                let Some((away, caret)) = cache.caret_in_piece(RecordPiece(id), local, doc) else {
+                    continue;
+                };
+                if nearest.is_some_and(|(least, _)| least <= away) {
+                    continue;
+                }
+                nearest = Some((away, caret));
+                if away == 0.0 {
+                    break;
+                }
+            }
+            return nearest.map(|(_, caret)| caret);
+        }
         let scroll = self.scroll?;
         let places = self.engine?.places();
         query::caret_from_point(self.fragments, doc, places, hit_point, scroll)
@@ -1683,4 +1802,306 @@ impl<'a> LayoutView<'a> {
         }
         fallback
     }
+}
+
+#[derive(Default)]
+struct RecordFlowOrder {
+    blocks: Vec<Piece>,
+    floats: Vec<Piece>,
+    inline: Vec<Piece>,
+}
+
+impl RecordFlowOrder {
+    fn extend_into(self, out: &mut Vec<Piece>) {
+        out.extend(self.blocks);
+        out.extend(self.floats);
+        out.extend(self.inline);
+    }
+}
+
+enum RecordZeroOrder {
+    Stack(Piece),
+    Auto(Vec<Piece>),
+}
+
+#[derive(Default)]
+struct RecordHitBuckets {
+    neg: Vec<(i32, usize, Piece)>,
+    pos0: Vec<(usize, RecordZeroOrder)>,
+    pos: Vec<(i32, usize, Piece)>,
+}
+
+fn record_paint_children(view: LayoutView<'_>, piece: Piece) -> SmallVec<[Piece; 8]> {
+    let all: SmallVec<[Piece; 16]> = view.children(piece).collect();
+    let mut out: SmallVec<[Piece; 8]> = SmallVec::new();
+    for &child in &all {
+        if !view.is_positioned(child) {
+            out.push(child);
+        }
+    }
+    for &child in &all {
+        if view.is_positioned(child) {
+            out.push(child);
+        }
+    }
+    out
+}
+
+fn record_hit_order_key(view: LayoutView<'_>, piece: Piece, count: usize) -> usize {
+    if let Some(node) = view.node(piece) {
+        return node.index() as usize * 2;
+    }
+    if let Some(source) = view.generating_pseudo(piece) {
+        return source.origin.index() as usize * 2 + 1;
+    }
+    u32::MAX as usize + count
+}
+
+fn record_hit_order(view: LayoutView<'_>, root: Piece, out: &mut Vec<Piece>) {
+    out.push(root);
+    let mut buckets = RecordHitBuckets::default();
+    let mut flow = RecordFlowOrder::default();
+    let mut counter = 0usize;
+    record_hit_participants(view, root, &mut counter, &mut flow, &mut buckets);
+    buckets.neg.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    for (_, _, piece) in buckets.neg {
+        record_hit_order(view, piece, out);
+    }
+    flow.extend_into(out);
+    buckets.pos0.sort_by_key(|(order, _)| *order);
+    for (_, entry) in buckets.pos0 {
+        match entry {
+            RecordZeroOrder::Stack(piece) => record_hit_order(view, piece, out),
+            RecordZeroOrder::Auto(local) => out.extend(local),
+        }
+    }
+    buckets.pos.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    for (_, _, piece) in buckets.pos {
+        record_hit_order(view, piece, out);
+    }
+}
+
+fn record_hit_participants(
+    view: LayoutView<'_>,
+    parent: Piece,
+    counter: &mut usize,
+    flow: &mut RecordFlowOrder,
+    buckets: &mut RecordHitBuckets,
+) {
+    if view.skips_contents(parent) {
+        return;
+    }
+    for child in record_paint_children(view, parent) {
+        let order = record_hit_order_key(view, child, *counter);
+        *counter += 1;
+        if view.is_stacking_context(child) {
+            let zval = view.z_index(child).unwrap_or(0);
+            if zval < 0 {
+                buckets.neg.push((zval, order, child));
+            } else if zval > 0 {
+                buckets.pos.push((zval, order, child));
+            } else {
+                buckets.pos0.push((order, RecordZeroOrder::Stack(child)));
+            }
+        } else if view.is_positioned(child) {
+            let mut local = RecordFlowOrder::default();
+            record_hit_participants(view, child, counter, &mut local, buckets);
+            let mut own = vec![child];
+            local.extend_into(&mut own);
+            buckets.pos0.push((order, RecordZeroOrder::Auto(own)));
+        } else if view.is_float(child) {
+            let mut sub = RecordFlowOrder::default();
+            record_hit_participants(view, child, counter, &mut sub, buckets);
+            flow.floats.push(child);
+            sub.extend_into(&mut flow.floats);
+        } else if view.is_inline_level(child) {
+            let mut sub = RecordFlowOrder::default();
+            record_hit_participants(view, child, counter, &mut sub, buckets);
+            flow.inline.push(child);
+            sub.extend_into(&mut flow.inline);
+        } else {
+            flow.blocks.push(child);
+            record_hit_participants(view, child, counter, flow, buckets);
+        }
+    }
+}
+
+enum RecordZeroEntry {
+    Stack(Piece),
+    Auto(Vec<Piece>),
+}
+
+fn record_stacking_order(view: LayoutView<'_>, root: Piece, out: &mut Vec<Piece>) {
+    out.push(root);
+    let mut neg = Vec::new();
+    let mut pos0 = Vec::new();
+    let mut pos = Vec::new();
+    let mut flow = Vec::new();
+    let mut counter = 0usize;
+    record_stacking_participants(
+        view,
+        root,
+        &mut counter,
+        &mut flow,
+        &mut neg,
+        &mut pos0,
+        &mut pos,
+    );
+    neg.sort_by_key(|(z, order, _)| (*z, *order));
+    for (_, _, piece) in neg {
+        record_stacking_order(view, piece, out);
+    }
+    out.extend(flow);
+    pos0.sort_by_key(|(order, _)| *order);
+    for (_, entry) in pos0 {
+        match entry {
+            RecordZeroEntry::Stack(piece) => record_stacking_order(view, piece, out),
+            RecordZeroEntry::Auto(local) => out.extend(local),
+        }
+    }
+    pos.sort_by_key(|(z, order, _)| (*z, *order));
+    for (_, _, piece) in pos {
+        record_stacking_order(view, piece, out);
+    }
+}
+
+fn record_stacking_participants(
+    view: LayoutView<'_>,
+    parent: Piece,
+    counter: &mut usize,
+    flow: &mut Vec<Piece>,
+    neg: &mut Vec<(i32, usize, Piece)>,
+    pos0: &mut Vec<(usize, RecordZeroEntry)>,
+    pos: &mut Vec<(i32, usize, Piece)>,
+) {
+    for child in record_paint_children(view, parent) {
+        let order = view
+            .node(child)
+            .map_or(u32::MAX as usize + *counter, |node| node.index() as usize);
+        *counter += 1;
+        if view.is_stacking_context(child) {
+            let zval = view.z_index(child).unwrap_or(0);
+            if zval < 0 {
+                neg.push((zval, order, child));
+            } else if zval > 0 {
+                pos.push((zval, order, child));
+            } else {
+                pos0.push((order, RecordZeroEntry::Stack(child)));
+            }
+        } else if view.is_positioned(child) {
+            let mut local = vec![child];
+            record_stacking_participants(view, child, counter, &mut local, neg, pos0, pos);
+            pos0.push((order, RecordZeroEntry::Auto(local)));
+        } else {
+            flow.push(child);
+            record_stacking_participants(view, child, counter, flow, neg, pos0, pos);
+        }
+    }
+}
+
+fn record_point_in_clipping_ancestors(
+    view: LayoutView<'_>,
+    piece: Piece,
+    hit_point: PhysicalPoint,
+    scroll: &ScrollState,
+) -> bool {
+    let is_fixed = |candidate: Piece| {
+        view.record_fixed_position(candidate)
+            || (view.offset_root(candidate)
+                && view.is_positioned(candidate)
+                && !view.is_body_piece(candidate))
+    };
+    let mut fixed_skip = is_fixed(piece);
+    let root = view.root_piece();
+    let mut current = view.parent(piece);
+    while let Some(ancestor) = current {
+        if root == Some(ancestor) {
+            break;
+        }
+        let ancestor_fixed = is_fixed(ancestor);
+        if fixed_skip && view.transform(ancestor).is_some() {
+            fixed_skip = false;
+        }
+        if view.clips_overflow(ancestor) && !fixed_skip {
+            let matrix = view.viewport_transform(ancestor, scroll);
+            let Some(rect) = view.border_box(ancestor).map(|rounded| rounded.0) else {
+                return false;
+            };
+            let Some(edges) = view.edges(ancestor) else {
+                return false;
+            };
+            let local = query::rect(
+                edges.border.left,
+                edges.border.top,
+                (rect.width - edges.border.left - edges.border.right).max(0.0),
+                (rect.height - edges.border.top - edges.border.bottom).max(0.0),
+            );
+            let clip_rect = query::transform_local_rect(matrix, local);
+            if !query::rect_contains(clip_rect, hit_point) {
+                return false;
+            }
+        }
+        if ancestor_fixed {
+            fixed_skip = true;
+        }
+        current = view.parent(ancestor);
+    }
+    true
+}
+
+fn record_hit_candidates(view: LayoutView<'_>, hit_point: PhysicalPoint) -> Vec<Hit> {
+    let Some(scroll) = view.scroll else {
+        return Vec::new();
+    };
+    let Some(root) = view.root_piece() else {
+        return Vec::new();
+    };
+    let mut order = Vec::new();
+    record_hit_order(view, root, &mut order);
+    let cache = view.read.and_then(|read| read.record_line_cache());
+    let mut out = Vec::new();
+    for piece in order.into_iter().rev() {
+        if view.visibility_hidden(piece) || view.pointer_events_none(piece) {
+            continue;
+        }
+        if !record_point_in_clipping_ancestors(view, piece, hit_point, scroll) {
+            continue;
+        }
+        let Some(rect) = view.border_box(piece).map(|rounded| rounded.0) else {
+            continue;
+        };
+        let matrix = view.viewport_transform(piece, scroll);
+        let Some(inv) = query::mat_invert(matrix) else {
+            continue;
+        };
+        let (lx, ly) = query::mat_apply(inv, hit_point.x, hit_point.y);
+        let local = query::point(lx, ly);
+        let bounds = query::rect(0.0, 0.0, rect.width, rect.height);
+        if !query::rect_contains(bounds, local) {
+            continue;
+        }
+        let mut node = view.node(piece);
+        if node.is_none() {
+            node = view
+                .box_id(piece)
+                .and_then(|box_id| view.pseudo_hit_node(box_id));
+        }
+        let base = Hit { piece, node };
+        if !view.skips_contents(piece) {
+            if let (Some(cache), Some(id)) = (cache, piece.record()) {
+                if let Some((node, atomic)) = cache.inline_hit(RecordPiece(id), local) {
+                    let piece = atomic.map_or(piece, |atomic| Piece::of_record(atomic.0));
+                    let hit = Hit {
+                        piece,
+                        node: Some(node),
+                    };
+                    if hit != base {
+                        out.push(hit);
+                    }
+                }
+            }
+        }
+        out.push(base);
+    }
+    out
 }

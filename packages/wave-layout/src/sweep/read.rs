@@ -193,6 +193,15 @@ impl super::RecordLayout {
     pub(crate) fn read_records(&self) -> &Records {
         &self.records
     }
+
+    /// The root block record, for scroll keys when there are no fragments.
+    pub(crate) fn root_record(&self) -> Option<u32> {
+        self.records
+            .blocks
+            .live()
+            .find(|(_, block)| block.parent == NO_RECORD)
+            .map(|(id, _)| id)
+    }
 }
 
 /// The sweep's style table with one style per block record, filled on demand.

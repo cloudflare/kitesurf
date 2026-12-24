@@ -25,8 +25,8 @@ use super::record::{RECORD_ATOMIC, RECORD_DEAD, RECORD_ISLAND};
 use super::styles::{Styles, StylesCache};
 use crate::fc::inline::LineFinder;
 use crate::fragment::{FragmentGlyph, LineBox, LineItem};
-use crate::geometry::PhysicalRect;
-use crate::query::{self, RunText, ScrollState};
+use crate::geometry::{PhysicalPoint, PhysicalRect};
+use crate::query::{self, Run, RunText, ScrollState};
 use crate::style_extract::{BorderCollapse, OverflowMode, PositionKind};
 
 const CACHE_BYTES: usize = 256 * 1024;
@@ -871,6 +871,163 @@ impl<'a> LineCache<'a> {
         query::union_rects(rects.into_iter())
     }
 
+    /// The first inline hit in the lines of a block piece, at a point in its border box.
+    pub(crate) fn inline_hit(
+        &self,
+        piece: RecordPiece,
+        point: PhysicalPoint,
+    ) -> Option<(NodeId, Option<RecordPiece>)> {
+        let list = self.block_paragraphs(piece)?;
+        let mut text_hit = None;
+        let mut box_hit = None;
+        for paragraph in list {
+            if self.ensure(paragraph).is_err() {
+                continue;
+            }
+            let Some((ox, dy)) = paragraph_shift(&self.view, piece, paragraph) else {
+                continue;
+            };
+            let state = self.state.borrow();
+            let Some(shape) = state.entries.get(&paragraph) else {
+                continue;
+            };
+            for (index, line) in shape.lines.iter().enumerate() {
+                for item in line_items(shape, index) {
+                    match item {
+                        LineItem::TextRun {
+                            node_id: Some(node),
+                            x,
+                            y,
+                            width,
+                            ..
+                        } if query::rect_contains(
+                            query::rect(*x + ox, *y + dy, *width, line.rect.height),
+                            point,
+                        ) =>
+                        {
+                            text_hit = Some((*node, None));
+                        }
+                        LineItem::InlineBoxDecoration {
+                            node_id: Some(node),
+                            rect,
+                            ..
+                        } if query::rect_contains(
+                            query::rect(rect.x + ox, rect.y + dy, rect.width, rect.height),
+                            point,
+                        ) =>
+                        {
+                            box_hit = Some((*node, None));
+                        }
+                        _ => {}
+                    }
+                }
+                for atomic in line_atomics(shape, index) {
+                    let Some(node) = atomic.node else {
+                        continue;
+                    };
+                    let rect =
+                        query::rect(atomic.x + ox, atomic.y + dy, atomic.width, atomic.height);
+                    if query::rect_contains(rect, point) {
+                        box_hit = Some((node, self.view.first_piece(node)));
+                    }
+                }
+            }
+        }
+        text_hit.or(box_hit)
+    }
+
+    /// The caret in a block piece nearest to a point in its border box.
+    pub(crate) fn caret_in_piece(
+        &self,
+        piece: RecordPiece,
+        point: PhysicalPoint,
+        doc: &Document,
+    ) -> Option<(f32, (NodeId, usize))> {
+        let list = self.block_paragraphs(piece)?;
+        let mut nearest: Option<(f32, (NodeId, usize))> = None;
+        for paragraph in list {
+            if self.ensure(paragraph).is_err() {
+                continue;
+            }
+            let Some(record) = self.view.records.paragraphs.get(paragraph) else {
+                continue;
+            };
+            let block = RecordPiece(record.block);
+            let Some(edges) = self.view.edges(block) else {
+                continue;
+            };
+            let Some(data) = self.view.block(block) else {
+                continue;
+            };
+            let (bx, by) = if block == piece {
+                (0.0, 0.0)
+            } else {
+                match self.view.border_box(block) {
+                    Some(rounded) => (rounded.0.x, rounded.0.y),
+                    None => continue,
+                }
+            };
+            let content_x = edges.border.left + edges.padding.left;
+            let content_y = edges.border.top + edges.padding.top;
+            let width =
+                (data.width - content_x - edges.border.right - edges.padding.right).max(0.0);
+            let local = query::point(point.x - bx - content_x, point.y - by - record.y);
+            let state = self.state.borrow();
+            let Some(shape) = state.entries.get(&paragraph) else {
+                continue;
+            };
+            let shift = (-content_x, -content_y);
+            if let Some((away, caret)) =
+                caret_in_shape(shape, local, (width, record.height), shift, doc)
+            {
+                if nearest.is_none_or(|(least, _)| away < least) {
+                    nearest = Some((away, caret));
+                }
+            }
+        }
+        nearest
+    }
+
+    /// One viewport rect per line item of the node, for client rects.
+    pub(crate) fn node_line_rects(
+        &self,
+        node: NodeId,
+        scroll: &ScrollState,
+    ) -> Option<Vec<PhysicalRect>> {
+        let (paragraph, piece) = self.locate(node)?;
+        if !usable(&self.view, piece) {
+            return None;
+        }
+        let dy = self.offset(paragraph, piece)?;
+        let matrix = self.transform().viewport_transform(piece, scroll)?;
+        let mut out = Vec::new();
+        self.with_shape(paragraph, |shape| {
+            for (index, line) in shape.lines.iter().enumerate() {
+                for item in line_items(shape, index) {
+                    let local = match item {
+                        LineItem::TextRun {
+                            node_id: Some(nid),
+                            x,
+                            y,
+                            width,
+                            ..
+                        } if *nid == node => query::rect(*x, *y + dy, *width, line.rect.height),
+                        LineItem::InlineBoxDecoration {
+                            node_id: Some(nid),
+                            rect,
+                            ..
+                        } if *nid == node => {
+                            query::rect(rect.x, rect.y + dy, rect.width, rect.height)
+                        }
+                        _ => continue,
+                    };
+                    out.push(query::transform_local_rect(matrix, local));
+                }
+            }
+        });
+        Some(out)
+    }
+
     fn for_each_line(&self, piece: RecordPiece, mut f: impl FnMut(PhysicalRect)) -> Option<()> {
         if !usable(&self.view, piece) {
             return None;
@@ -920,6 +1077,83 @@ impl<'a> LineCache<'a> {
     }
 }
 
+fn caret_in_shape(
+    shape: &ParagraphShape,
+    point: PhysicalPoint,
+    size: (f32, f32),
+    shift: (f32, f32),
+    doc: &Document,
+) -> Option<(f32, (NodeId, usize))> {
+    let is_vertical = shape.lines.iter().enumerate().any(|(index, _)| {
+        line_items(shape, index).iter().find_map(|item| match item {
+            LineItem::TextRun { is_vertical, .. } => Some(*is_vertical),
+            _ => None,
+        }) == Some(true)
+    });
+    let (width, height) = size;
+    let is_inside = query::rect_contains(query::rect(0.0, 0.0, width, height), point);
+    let (along, box_length, across) = if is_vertical {
+        (point.y, height, point.x)
+    } else {
+        (point.x, width, point.y)
+    };
+    let rows = |line: &LineBox| {
+        let x = line.rect.x + shift.0;
+        let y = line.rect.y + shift.1;
+        if is_vertical {
+            x..x + line.rect.width
+        } else {
+            y..y + line.rect.height
+        }
+    };
+    let gap = |line: &LineBox| {
+        let rows = rows(line);
+        (rows.start - across).max(across - rows.end)
+    };
+    let index = shape
+        .lines
+        .iter()
+        .position(|line| rows(line).contains(&across))
+        .or_else(|| {
+            shape
+                .lines
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| gap(a).total_cmp(&gap(b)))
+                .filter(|_| is_inside)
+                .map(|(index, _)| index)
+        })?;
+    let mut best: Option<(f32, (NodeId, usize))> = None;
+    for item in line_items(shape, index) {
+        let LineItem::TextRun {
+            node_id: Some(node),
+            ..
+        } = item
+        else {
+            continue;
+        };
+        if doc.text(*node).is_none() {
+            continue;
+        }
+        let Some(mut run) = Run::new(&shape.glyphs, item) else {
+            continue;
+        };
+        run.x += shift.0;
+        run.y += shift.1;
+        let place = along - if is_vertical { run.y } else { run.x };
+        let distance = run.distance_to(place);
+        if best.is_some_and(|(least, _)| least <= distance) {
+            continue;
+        }
+        let text = RunText::of_node(doc, *node)?;
+        let caret = text.caret_offset(run.caret_near(text.text(), place).first);
+        best = Some((distance, (*node, caret)));
+    }
+    let (from_text, caret) = best?;
+    let from_box = (along - along.clamp(0.0, box_length.max(0.0))).abs();
+    Some((from_text.min(from_box), caret))
+}
+
 fn line_items(shape: &ParagraphShape, index: usize) -> &[LineItem] {
     let Some(line) = shape.lines.get(index) else {
         return &[];
@@ -941,6 +1175,32 @@ fn line_atomics(shape: &ParagraphShape, index: usize) -> &[AtomicOut] {
 }
 
 impl<'a> RecordRead<'a> {
+    /// Client rects of a node: its own box and one rect per line item it owns.
+    pub(crate) fn client_rects(
+        &self,
+        node: NodeId,
+        scroll: &ScrollState,
+    ) -> Option<Vec<PhysicalRect>> {
+        let view = self.view();
+        let mut rects = Vec::new();
+        if self.doc.element(node).is_some() {
+            if let Some(piece) = view.first_piece(node) {
+                if view.style_node(piece).is_some_and(|id| id == node) {
+                    let transform = RecordTransform::new(self.doc, view, self.records, self.index);
+                    if let Some(rect) = transform.absolute_border_rect(piece, scroll) {
+                        rects.push(rect);
+                    }
+                }
+            }
+        }
+        if let Some(cache) = self.record_line_cache() {
+            if let Some(lines) = cache.node_line_rects(node, scroll) {
+                rects.extend(lines);
+            }
+        }
+        Some(rects)
+    }
+
     /// The line cache of these records, shaped on demand, when the layout kept its fonts.
     pub(crate) fn record_line_cache(&self) -> Option<&LineCache<'a>> {
         self.line_cache.as_ref()
