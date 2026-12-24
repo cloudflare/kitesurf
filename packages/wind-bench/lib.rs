@@ -5,6 +5,7 @@
 //! Wind alone in Wasm, for benchmarks: one realm that runs the scripts of a workload in order.
 
 use std::cell::Cell;
+use std::panic::AssertUnwindSafe;
 
 use wasm_bindgen::prelude::*;
 use wind::error::JsError as WindError;
@@ -84,7 +85,7 @@ fn native_read_bytes(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, args: &[V
 
 #[wasm_bindgen]
 pub struct Session {
-    engine: wind::Engine,
+    engine: AssertUnwindSafe<wind::Engine>,
 }
 
 #[wasm_bindgen]
@@ -108,7 +109,9 @@ impl Session {
         // Pages run with a finite budget, which adds work to every loop back edge. Without
         // one the benchmark would report a speed that no page gets.
         vm.reset_fuel(1 << 60);
-        Self { engine }
+        Self {
+            engine: AssertUnwindSafe(engine),
+        }
     }
 
     /// Runs a script and its promise jobs. Returns the error of an uncaught exception.

@@ -579,6 +579,10 @@ fn construct_native(
             "native function is missing",
         ));
     };
+    debug_assert!(
+        native.magic_fn.is_none(),
+        "magic native functions are not constructible"
+    );
     let needs_context = new_target.to_bits() != callee.to_bits();
     if needs_context {
         let Some(callee_id) = callee.as_object() else {
@@ -587,7 +591,7 @@ fn construct_native(
         return with_roots(vm, |vm| {
             let context = new_target_context(vm, host, callee_id, header, new_target)?;
             vm.root_temp(context);
-            let result = (native.func)(vm, host, context, args)?;
+            let result = native.invoke(vm, host, context, args)?;
             vm.root_temp(result);
             let read_atom = vm.atoms.intern(PROTOTYPE_READ_ATOM);
             let read = property::get_property(vm, host, context, read_atom)?;
@@ -597,7 +601,7 @@ fn construct_native(
             Ok(result)
         });
     }
-    let result = (native.func)(vm, host, callee, args)?;
+    let result = native.invoke(vm, host, callee, args)?;
     Ok(result)
 }
 fn apply_new_target_prototype(

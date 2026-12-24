@@ -16,36 +16,32 @@ use crate::builtins::number::{
 };
 use crate::builtins::object::define_data;
 use crate::error::ErrorKind;
-use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
-use crate::value::{ObjectId, StringId, SymbolId, Value};
+use crate::value::{StringId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm};
 
+use super::meta::{self, MethodSpec};
 use super::number_ops;
-use super::string_ops::{self, NormalizationForm};
-use super::{FALSE, R, TRUE, arg, ctor, err, method, to_num, to_str, with_roots};
+use super::string_ops::{self, NormalizationForm, is_lead, is_trail};
+use super::{FALSE, Host, R, TRUE, arg, ctor, err, method, to_i32, to_num, to_str, with_roots};
+use crate::host::HostHooks;
 
 /// Well-known `Symbol.iterator` handle used by the string iterator method.
 pub const SYMBOL_ITERATOR: SymbolId = crate::builtins::symbol::SYMBOL_ITERATOR;
 
-fn is_lead(unit: u16) -> bool {
-    unit & 0xFC00 == 0xD800
-}
-fn is_trail(unit: u16) -> bool {
-    unit & 0xFC00 == 0xDC00
-}
-pub(crate) fn this_string_id(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-) -> R<StringId> {
+pub(super) fn require_coercible(this: Value) -> R<Value> {
     if this.is_nullish() {
         return Err(err(
             ErrorKind::TypeError,
             "String method called on null or undefined",
         ));
     }
+    Ok(this)
+}
+
+pub(crate) fn this_string_id(vm: &mut Vm, host: Host<'_>, this: Value) -> R<StringId> {
+    let this = require_coercible(this)?;
     if let Some(id) = this.as_string() {
         return Ok(id);
     }
@@ -79,40 +75,23 @@ fn with_string<T>(
         f(vm, &mut *host, id)
     })
 }
-pub(crate) fn to_integer_or_infinity(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-) -> R<f64> {
+
+pub(crate) fn to_integer_or_infinity(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
     if let Some(int) = value.as_i32() {
         return Ok(f64::from(int));
     }
     if value.is_undefined() {
         return Ok(0.0);
     }
-    let number = to_num(vm, host, value)?;
-    if number.is_nan() {
-        Ok(0.0)
-    } else if number.is_infinite() {
-        Ok(number)
-    } else {
-        Ok(number.trunc())
-    }
+    Ok(number_ops::to_integer_or_infinity(to_num(vm, host, value)?))
 }
-pub(crate) fn to_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
+pub(crate) fn to_length(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
     const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
-    let number = if let Some(int) = value.as_i32() {
-        f64::from(int)
-    } else {
-        to_num(vm, host, value)?
-    };
-    if number.is_nan() || number <= 0.0 {
+    let number = to_integer_or_infinity(vm, host, value)?;
+    if number <= 0.0 {
         return Ok(0.0);
     }
-    if number.is_infinite() {
-        return Ok(MAX_SAFE);
-    }
-    Ok(number.trunc().min(MAX_SAFE))
+    Ok(number.min(MAX_SAFE))
 }
 pub(crate) fn clamp_len(index: f64, len: usize) -> usize {
     if index <= 0.0 {
@@ -123,23 +102,20 @@ pub(crate) fn clamp_len(index: f64, len: usize) -> usize {
         index as usize
     }
 }
-fn clamp_relative(index: f64, len: usize) -> usize {
-    let shifted = if index < 0.0 {
+fn relative_index(index: f64, len: usize) -> f64 {
+    if index < 0.0 {
         len as f64 + index
     } else {
         index
-    };
-    clamp_len(shifted, len)
+    }
+}
+
+fn clamp_relative(index: f64, len: usize) -> usize {
+    clamp_len(relative_index(index, len), len)
 }
 fn resolve_index(index: f64, len: usize) -> Option<usize> {
-    let shifted = if index < 0.0 {
-        len as f64 + index
-    } else {
-        index
-    };
-    (0.0..len as f64)
-        .contains(&shifted)
-        .then_some(shifted as usize)
+    let shifted = relative_index(index, len);
+    resolve_unit_index(shifted, len)
 }
 fn resolve_unit_index(index: f64, len: usize) -> Option<usize> {
     (0.0..len as f64).contains(&index).then_some(index as usize)
@@ -149,36 +125,24 @@ fn resolve_unit_index(index: f64, len: usize) -> Option<usize> {
 fn unit_index(this: Value, args: &[Value]) -> Option<(StringId, u32)> {
     Some((this.as_string()?, arg(args, 0).as_i32()? as u32))
 }
-fn reject_regexp(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<()> {
+fn reject_regexp(vm: &mut Vm, host: Host<'_>, value: Value) -> R<()> {
     if extra::is_regexp(vm, host, value)? {
         return Err(err(ErrorKind::TypeError, "argument must not be a RegExp"));
     }
     Ok(())
 }
-fn to_uint16(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u16> {
-    let int = match value.as_i32() {
-        Some(int) => int,
-        None => number_ops::to_int32(to_num(vm, host, value)?),
-    };
-    Ok(int as u16)
-}
-fn s_from_chars(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn s_from_chars(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     if let &[value] = args {
-        let unit = to_uint16(vm, host, value)?;
+        let unit = to_i32(vm, host, value)? as u16;
         return Ok(Value::from_string(vm.heap.strings.unit_text(unit)));
     }
     let mut units: SmallVec<[u16; 16]> = SmallVec::with_capacity(args.len());
     for &value in args {
-        units.push(to_uint16(vm, host, value)?);
+        units.push(to_i32(vm, host, value)? as u16);
     }
     Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
 }
-fn s_from_cp(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+fn s_from_cp(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let mut units = Vec::with_capacity(args.len());
     for &value in args {
         let number = to_num(vm, host, value)?;
@@ -204,7 +168,7 @@ fn s_from_cp(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Va
     }
     Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
 }
-fn s_raw(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
+fn s_raw(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let template = arg(args, 0);
     if !template.is_object() {
         return Err(err(ErrorKind::TypeError, "template must be an object"));
@@ -243,7 +207,7 @@ fn s_raw(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]
         Ok(Value::from_string(vm.heap.strings.intern_utf16(&out)))
     })
 }
-fn s_at(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+fn s_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let len = vm.heap.strings.len(id) as usize;
         let index = to_integer_or_infinity(vm, host, arg(args, 0))?;
@@ -254,7 +218,8 @@ fn s_at(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) 
         Ok(Value::from_string(piece))
     })
 }
-fn s_char_at(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+
+fn s_char_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     if let Some((id, index)) = unit_index(this, args) {
         return Ok(Value::from_string(vm.heap.strings.slice(id, index, 1)));
     }
@@ -274,7 +239,7 @@ fn char_code(vm: &mut Vm, id: StringId, index: u32) -> Value {
         None => Value::from_f64(f64::NAN),
     }
 }
-fn s_char_code(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+fn s_char_code(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     if let Some((id, index)) = unit_index(this, args) {
         return Ok(char_code(vm, id, index));
     }
@@ -287,7 +252,8 @@ fn s_char_code(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
         Ok(char_code(vm, id, at as u32))
     })
 }
-fn s_cp_at(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+
+fn s_cp_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let len = vm.heap.strings.len(id) as usize;
         let index = to_integer_or_infinity(vm, host, arg(args, 0))?;
@@ -309,7 +275,8 @@ fn s_cp_at(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value
         Ok(Value::from_i32(i32::from(first)))
     })
 }
-fn s_concat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+
+fn s_concat(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let mut id = this_string_id(vm, host, this)?;
     for &value in args {
         let part = match vm.heap.strings.primitive_text(value) {
@@ -320,44 +287,24 @@ fn s_concat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Valu
     }
     Ok(Value::from_string(id))
 }
-fn s_ends(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+fn string_search(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic: u16) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let search_value = arg(args, 0);
         reject_regexp(vm, host, search_value)?;
         with_string(vm, host, search_value, false, |vm, host, search| {
             let len = vm.heap.strings.len(id) as usize;
-            let end = if arg(args, 1).is_undefined() {
+            let position = if magic == 2 && arg(args, 1).is_undefined() {
                 len as f64
             } else {
                 to_integer_or_infinity(vm, host, arg(args, 1))?
             };
-            let found = string_ops::ends_with(&mut vm.heap, id, search, clamp_len(end, len) as i64);
+            let position = clamp_len(position, len);
+            let found = match magic {
+                1 => string_ops::starts_with(&mut vm.heap, id, search, position as i64),
+                2 => string_ops::ends_with(&mut vm.heap, id, search, position as i64),
+                _ => search_forward(vm, id, search, position)?.is_some(),
+            };
             Ok(if found { TRUE } else { FALSE })
-        })
-    })
-}
-fn s_starts(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    with_string(vm, host, this, true, |vm, host, id| {
-        let search_value = arg(args, 0);
-        reject_regexp(vm, host, search_value)?;
-        with_string(vm, host, search_value, false, |vm, host, search| {
-            let len = vm.heap.strings.len(id) as usize;
-            let position = to_integer_or_infinity(vm, host, arg(args, 1))?;
-            let found =
-                string_ops::starts_with(&mut vm.heap, id, search, clamp_len(position, len) as i64);
-            Ok(if found { TRUE } else { FALSE })
-        })
-    })
-}
-fn s_includes(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    with_string(vm, host, this, true, |vm, host, id| {
-        let search_value = arg(args, 0);
-        reject_regexp(vm, host, search_value)?;
-        with_string(vm, host, search_value, false, |vm, host, search| {
-            let len = vm.heap.strings.len(id) as usize;
-            let position = to_integer_or_infinity(vm, host, arg(args, 1))?;
-            let found = search_forward(vm, id, search, clamp_len(position, len))?;
-            Ok(if found.is_some() { TRUE } else { FALSE })
         })
     })
 }
@@ -369,7 +316,7 @@ fn search_forward(vm: &mut Vm, id: StringId, search: StringId, start: usize) -> 
     vm.charge_work(end.saturating_sub(start) as u64)?;
     Ok(found)
 }
-fn s_index_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+fn s_index_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         with_string(vm, host, arg(args, 0), false, |vm, host, search| {
             let len = vm.heap.strings.len(id) as usize;
@@ -379,7 +326,8 @@ fn s_index_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
         })
     })
 }
-fn s_last_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+
+fn s_last_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         with_string(vm, host, arg(args, 0), false, |vm, host, search| {
             let len = vm.heap.strings.len(id) as usize;
@@ -402,7 +350,8 @@ fn s_last_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
         })
     })
 }
-fn s_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+
+fn s_slice(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let len = vm.heap.strings.len(id) as usize;
         let start = to_integer_or_infinity(vm, host, arg(args, 0))?;
@@ -417,7 +366,8 @@ fn s_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value
         Ok(Value::from_string(piece))
     })
 }
-fn s_substring(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+
+fn s_substring(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let len = vm.heap.strings.len(id) as usize;
         let start = to_integer_or_infinity(vm, host, arg(args, 0))?;
@@ -433,7 +383,7 @@ fn s_substring(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
     })
 }
 #[cfg(feature = "annex-b")]
-fn s_substr(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+fn s_substr(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let len = vm.heap.strings.len(id) as usize;
         let raw_start = to_integer_or_infinity(vm, host, arg(args, 0))?;
@@ -458,40 +408,60 @@ fn s_substr(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Valu
         Ok(Value::from_string(piece))
     })
 }
-fn s_well(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
+
+fn s_well(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
     let well = string_ops::is_well_formed(&vm.heap, id);
     Ok(if well { TRUE } else { FALSE })
 }
-fn s_to_well(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
+fn s_to_well(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
     let fixed = string_ops::to_well_formed(&mut vm.heap, id);
     Ok(Value::from_string(fixed))
 }
-fn s_locale(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+fn s_locale(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
-        let that = to_str(vm, host, arg(args, 0))?;
-        let id = string_ops::normalize(&mut vm.heap, id, NormalizationForm::Nfc)?;
-        let that = string_ops::normalize(&mut vm.heap, that, NormalizationForm::Nfc)?;
-        let left = vm.heap.strings.code_units(id);
-        let right = vm.heap.strings.code_units(that);
-        let order = match left.cmp(&right) {
-            core::cmp::Ordering::Less => -1,
-            core::cmp::Ordering::Equal => 0,
-            core::cmp::Ordering::Greater => 1,
-        };
-        Ok(Value::from_i32(order))
+        with_string(vm, host, arg(args, 0), false, |vm, _host, that| {
+            #[cfg(feature = "local-unicode-normalize")]
+            let (left_id, right_id) = (
+                string_ops::normalize(&mut vm.heap, id, NormalizationForm::Nfc)?,
+                string_ops::normalize(&mut vm.heap, that, NormalizationForm::Nfc)?,
+            );
+            #[cfg(not(feature = "local-unicode-normalize"))]
+            let (left_id, right_id) = {
+                let call_args = [Value::from_string(that)];
+                if let Some(result) = _host.host_call_builtin(
+                    vm,
+                    "String",
+                    "localeCompare",
+                    Value::from_string(id),
+                    &call_args,
+                ) {
+                    return result;
+                }
+                (id, that)
+            };
+            let left = vm.heap.strings.code_units(left_id);
+            let right = vm.heap.strings.code_units(right_id);
+            let order = match left.cmp(&right) {
+                core::cmp::Ordering::Less => -1,
+                core::cmp::Ordering::Equal => 0,
+                core::cmp::Ordering::Greater => 1,
+            };
+            Ok(Value::from_i32(order))
+        })
     })
 }
-fn s_norm(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+
+fn s_norm(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
-        let form = if arg(args, 0).is_undefined() {
-            "NFC".to_owned()
+        let form_id = if arg(args, 0).is_undefined() {
+            vm.heap.strings.intern_latin1(b"NFC")
         } else {
-            let form_id = to_str(vm, host, arg(args, 0))?;
-            vm.heap.strings.to_rust_string_lossy(form_id)
+            to_str(vm, host, arg(args, 0))?
         };
-        let form = match form.as_str() {
+        let name = vm.heap.strings.to_rust_string_lossy(form_id);
+        let form = match name.as_str() {
             "NFC" => NormalizationForm::Nfc,
             "NFD" => NormalizationForm::Nfd,
             "NFKC" => NormalizationForm::Nfkc,
@@ -503,17 +473,42 @@ fn s_norm(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]
                 ));
             }
         };
-        let result = string_ops::normalize(&mut vm.heap, id, form)?;
-        Ok(Value::from_string(result))
+        if vm.heap.strings.is_ascii(id) {
+            return Ok(Value::from_string(id));
+        }
+        #[cfg(feature = "local-unicode-normalize")]
+        {
+            Ok(Value::from_string(string_ops::normalize(
+                &mut vm.heap,
+                id,
+                form,
+            )?))
+        }
+        #[cfg(not(feature = "local-unicode-normalize"))]
+        {
+            let _ = form;
+            let call_args = [Value::from_string(form_id)];
+            with_roots(vm, |vm| {
+                vm.root_temp(call_args[0]);
+                host.host_call_builtin(
+                    vm,
+                    "String",
+                    "normalize",
+                    Value::from_string(id),
+                    &call_args,
+                )
+                .unwrap_or_else(|| {
+                    Err(err(
+                        ErrorKind::TypeError,
+                        "String.prototype.normalize requires a host",
+                    ))
+                })
+            })
+        }
     })
 }
-fn s_pad(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-    at_start: bool,
-) -> R<Value> {
+
+fn s_pad(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], at_start: bool) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let target = to_length(vm, host, arg(args, 0))? as i64;
         let fill = if arg(args, 1).is_undefined() {
@@ -535,13 +530,16 @@ fn s_pad(
         Ok(Value::from_string(result))
     })
 }
-fn s_pad_start(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+
+fn s_pad_start(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     s_pad(vm, host, this, args, true)
 }
-fn s_pad_end(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+
+fn s_pad_end(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     s_pad(vm, host, this, args, false)
 }
-fn s_repeat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+
+fn s_repeat(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let count = to_integer_or_infinity(vm, host, arg(args, 0))?;
         if count < 0.0 || count == f64::INFINITY {
@@ -561,19 +559,20 @@ fn s_repeat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Valu
         Ok(Value::from_string(result))
     })
 }
-fn s_lower(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
+
+fn s_lower(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
     vm.charge_work(u64::from(vm.heap.strings.len(id)))?;
     let result = string_ops::to_lower_case(&mut vm.heap, id)?;
     Ok(Value::from_string(result))
 }
-fn s_upper(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
+fn s_upper(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
     vm.charge_work(u64::from(vm.heap.strings.len(id)))?;
     let result = string_ops::to_upper_case(&mut vm.heap, id)?;
     Ok(Value::from_string(result))
 }
-fn string_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+fn string_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let constructing = is_construct_call(vm, this, string_ctor);
     if !constructing {
         if args.is_empty() {
@@ -599,111 +598,97 @@ fn string_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
         make_string_wrapper(vm, proto, id)
     })
 }
-fn this_string_value(vm: &Vm, this: Value) -> R<StringId> {
+fn s_string(vm: &mut Vm, _host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     if let Some(id) = this.as_string() {
-        return Ok(id);
+        return Ok(Value::from_string(id));
     }
-    boxed_string_id(vm, this).ok_or_else(|| {
+    let id = boxed_string_id(vm, this).ok_or_else(|| {
         err(
             ErrorKind::TypeError,
             "String.prototype.toString requires a String",
         )
-    })
-}
-fn s_string(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let id = this_string_value(vm, this)?;
+    })?;
     Ok(Value::from_string(id))
 }
-fn s_trim(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    start: bool,
-    end: bool,
-) -> R<Value> {
+
+fn s_trim_all(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
-    let result = match (start, end) {
-        (true, true) => string_ops::trim(&mut vm.heap, id),
-        (true, false) => string_ops::trim_start(&mut vm.heap, id),
-        (false, true) => string_ops::trim_end(&mut vm.heap, id),
-        (false, false) => id,
-    };
-    Ok(Value::from_string(result))
+    Ok(Value::from_string(string_ops::trim(&mut vm.heap, id)))
 }
-fn s_trim_all(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    s_trim(vm, host, this, true, true)
+fn s_trim_start(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+    let id = this_string_id(vm, host, this)?;
+    Ok(Value::from_string(string_ops::trim_start(&mut vm.heap, id)))
 }
-fn s_trim_start(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    s_trim(vm, host, this, true, false)
+
+fn s_trim_end(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+    let id = this_string_id(vm, host, this)?;
+    Ok(Value::from_string(string_ops::trim_end(&mut vm.heap, id)))
 }
-fn s_trim_end(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    s_trim(vm, host, this, false, true)
-}
-const PROTO_METHODS: &[(&str, NativeFnPtr)] = &[
-    ("at", s_at),
-    ("charAt", s_char_at),
-    ("charCodeAt", s_char_code),
-    ("codePointAt", s_cp_at),
-    ("concat", s_concat),
-    ("endsWith", s_ends),
-    ("startsWith", s_starts),
-    ("includes", s_includes),
-    ("indexOf", s_index_of),
-    ("lastIndexOf", s_last_of),
-    ("isWellFormed", s_well),
-    ("toWellFormed", s_to_well),
-    ("localeCompare", s_locale),
-    ("normalize", s_norm),
-    ("padStart", s_pad_start),
-    ("padEnd", s_pad_end),
-    ("repeat", s_repeat),
-    ("slice", s_slice),
-    ("substring", s_substring),
-    ("toLowerCase", s_lower),
-    ("toLocaleLowerCase", s_lower),
-    ("toUpperCase", s_upper),
-    ("toLocaleUpperCase", s_upper),
-    ("toString", s_string),
-    ("valueOf", s_string),
-    ("trim", s_trim_all),
-    ("trimStart", s_trim_start),
-    ("trimEnd", s_trim_end),
+
+const PROTO_METHODS: &[MethodSpec] = &[
+    MethodSpec::direct("at", s_at),
+    MethodSpec::direct("charAt", s_char_at),
+    MethodSpec::direct("charCodeAt", s_char_code),
+    MethodSpec::direct("codePointAt", s_cp_at),
+    MethodSpec::direct("concat", s_concat),
+    MethodSpec::magic("endsWith", string_search, 2),
+    MethodSpec::magic("startsWith", string_search, 1),
+    MethodSpec::magic("includes", string_search, 3),
+    MethodSpec::direct("indexOf", s_index_of),
+    MethodSpec::direct("lastIndexOf", s_last_of),
+    MethodSpec::direct("isWellFormed", s_well),
+    MethodSpec::direct("toWellFormed", s_to_well),
+    MethodSpec::direct("localeCompare", s_locale),
+    MethodSpec::direct("normalize", s_norm),
+    MethodSpec::direct("padStart", s_pad_start),
+    MethodSpec::direct("padEnd", s_pad_end),
+    MethodSpec::direct("repeat", s_repeat),
+    MethodSpec::direct("slice", s_slice),
+    MethodSpec::direct("substring", s_substring),
+    MethodSpec::direct("toLowerCase", s_lower),
+    MethodSpec::direct("toLocaleLowerCase", s_lower),
+    MethodSpec::direct("toUpperCase", s_upper),
+    MethodSpec::direct("toLocaleUpperCase", s_upper),
+    MethodSpec::direct("toString", s_string),
+    MethodSpec::direct("valueOf", s_string),
+    MethodSpec::direct("trim", s_trim_all),
+    MethodSpec::direct("trimStart", s_trim_start),
+    MethodSpec::direct("trimEnd", s_trim_end),
     #[cfg(feature = "annex-b")]
-    ("substr", s_substr),
+    MethodSpec::direct("substr", s_substr),
 ];
-pub(super) fn install_static_and_core(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    string_ctor: Value,
-    string_proto: ObjectId,
-) {
+/// Installs ECMA-262 `String`, Annex B HTML, and global URI builtins.
+#[optimize(size)]
+pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
+    let Some(string_proto) = intrinsics.string_proto.or(vm.intrinsics.string_proto) else {
+        return;
+    };
+    let mut host = crate::DefaultHost;
+    let base = vm.enter_roots();
     let proto = Value::from_object(string_proto);
+    vm.root_temp(proto);
+    let string_ctor = ctor(vm, &mut host, "String", string_ctor, Some(string_proto));
+    vm.root_temp(string_ctor);
     for &(name, func) in &[
         ("fromCharCode", s_from_chars as NativeFnPtr),
         ("fromCodePoint", s_from_cp as NativeFnPtr),
         ("raw", s_raw as NativeFnPtr),
     ] {
-        method(vm, host, string_ctor, name, func);
+        method(vm, &mut host, string_ctor, name, func);
     }
-    for &(name, func) in PROTO_METHODS {
-        method(vm, host, proto, name, func);
-    }
+    meta::install_methods(vm, &mut host, proto, PROTO_METHODS);
     let method_flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
-    let trim_start_atom = vm.atoms.intern("trimStart");
-    if let Ok(trim_start) = crate::vm::get_property(vm, host, proto, trim_start_atom) {
-        let atom = vm.atoms.intern("trimLeft");
-        let _ = define_data(vm, string_proto, atom, trim_start, method_flags);
+    for (source, alias) in [("trimStart", "trimLeft"), ("trimEnd", "trimRight")] {
+        let source_atom = vm.atoms.intern(source);
+        if let Ok(value) = crate::vm::get_property(vm, &mut host, proto, source_atom) {
+            let atom = vm.atoms.intern(alias);
+            let _ = define_data(vm, string_proto, atom, value, method_flags);
+        }
     }
-    let trim_end_atom = vm.atoms.intern("trimEnd");
-    if let Ok(trim_end) = crate::vm::get_property(vm, host, proto, trim_end_atom) {
-        let atom = vm.atoms.intern("trimRight");
-        let _ = define_data(vm, string_proto, atom, trim_end, method_flags);
-    }
-    let constructor_atom = Atom::CONSTRUCTOR;
     let _ = define_data(
         vm,
         string_proto,
-        constructor_atom,
+        Atom::CONSTRUCTOR,
         string_ctor,
         method_flags,
     );
@@ -711,27 +696,14 @@ pub(super) fn install_static_and_core(
     if let Some(ctor_id) = string_ctor.as_object() {
         let _ = define_data(vm, ctor_id, prototype_atom, proto, PropertyFlags::NONE);
     }
-}
-/// Installs ECMA-262 `String`, Annex B HTML, and global URI builtins.
-pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
-    let Some(string_proto) = intrinsics.string_proto.or(vm.intrinsics.string_proto) else {
-        return;
-    };
-    let mut host = crate::DefaultHost;
-    let base = vm.enter_roots();
-    let proto_value = Value::from_object(string_proto);
-    vm.root_temp(proto_value);
-    let string_ctor = ctor(vm, &mut host, "String", string_ctor, Some(string_proto));
-    vm.root_temp(string_ctor);
-    install_static_and_core(vm, &mut host, string_ctor, string_proto);
+
     #[cfg(feature = "annex-b")]
-    annex::install(vm, &mut host, proto_value);
-    extra::install_extra(vm, &mut host, proto_value);
-    let length_atom = Atom::LENGTH;
+    annex::install(vm, &mut host, proto);
+    extra::install_extra(vm, &mut host, proto);
     let _ = define_data(
         vm,
         string_proto,
-        length_atom,
+        Atom::LENGTH,
         Value::from_i32(0),
         PropertyFlags::NONE,
     );
@@ -745,6 +717,76 @@ pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 }
 #[cfg(feature = "annex-b")]
 mod annex;
+pub(crate) type Starts = SmallVec<[u32; 16]>;
+
+/// The positions of non-overlapping matches; an empty pattern yields every position lazily.
+pub(crate) struct MatchStarts {
+    kind: MatchStartsKind,
+}
+
+enum MatchStartsKind {
+    Starts { starts: Starts, index: usize },
+    Empty { next: u64, end: u64, left: usize },
+}
+
+impl MatchStarts {
+    pub(crate) fn from_starts(starts: Starts) -> Self {
+        Self {
+            kind: MatchStartsKind::Starts { starts, index: 0 },
+        }
+    }
+
+    pub(crate) fn none() -> Self {
+        Self::from_starts(Starts::new())
+    }
+
+    pub(crate) fn positions(len: u32, limit: usize) -> Self {
+        Self {
+            kind: MatchStartsKind::Empty {
+                next: 0,
+                end: u64::from(len) + 1,
+                left: limit,
+            },
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match &self.kind {
+            MatchStartsKind::Starts { starts, index } => starts.len().saturating_sub(*index),
+            MatchStartsKind::Empty { next, end, left } => {
+                (*left).min((*end).saturating_sub(*next) as usize)
+            }
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Iterator for MatchStarts {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        match &mut self.kind {
+            MatchStartsKind::Starts { starts, index } => {
+                let value = *starts.get(*index)?;
+                *index += 1;
+                Some(value)
+            }
+            MatchStartsKind::Empty { next, end, left } => {
+                if *left == 0 || *next >= *end {
+                    return None;
+                }
+                let value = *next as u32;
+                *next += 1;
+                *left -= 1;
+                Some(value)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) mod test_util {
     use crate::error::{ErrorKind, JsError};
@@ -897,7 +939,7 @@ mod tests {
         ] {
             env.vm.reset_fuel(10_000);
             let error = env.eval(source).expect_err(source);
-            let outcome = (error.kind, env.vm.fuel, error.message);
+            let outcome = (error.kind, env.vm.fuel, error.into_message());
             assert_eq!(outcome, exhausted, "{source}");
         }
     }

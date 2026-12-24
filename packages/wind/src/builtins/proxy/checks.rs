@@ -5,11 +5,19 @@
 //! What the answer of a trap must not contradict. Few targets have a property that restricts any
 //! answer, so each check first rules that out with a single lookup.
 
-use super::super::reflect::{desc_is_accessor, object_get_own_descriptor, object_is_extensible};
-use super::{key_text, quoted_value, same_value, type_error};
+use super::super::describe::value_text;
+use super::super::object::define_data;
+use super::super::reflect::{
+    bool_value, desc_is_accessor, desc_is_generic, object_get, object_get_own_descriptor,
+    object_is_extensible,
+};
+use super::array_like::{MAX_ITEMS, copy_elements};
+use super::{key_text, key_to_atom, quoted_value, same_value, type_error};
 use crate::atom::Atom;
-use crate::builtins::{Host, R, with_roots};
-use crate::host::PropDesc;
+use crate::builtins::{Host, R, err, sval, to_num, with_roots};
+use crate::error::{ErrorKind, error_parts};
+use crate::host::{HostHooks, PropDesc};
+use crate::shape::PropertyFlags;
 use crate::value::Value;
 use crate::vm::Vm;
 use crate::vm::plain_object::allows_any_answer;
@@ -30,27 +38,47 @@ fn fixed_property(
     Ok(found.filter(|desc| !desc.configurable.unwrap_or(false)))
 }
 
-/// A property that cannot be changed has to keep its value.
-/// One that has no getter either is always undefined.
-pub(crate) fn get(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom, result: Value) -> R<()> {
+/// Checks a get or set trap answer against a property that cannot be changed.
+fn check_fixed(
+    vm: &mut Vm,
+    host: Host<'_>,
+    target: Value,
+    atom: Atom,
+    value: Value,
+    set: bool,
+) -> R<()> {
     if allows_any_answer(vm, target, atom) {
         return Ok(());
     }
-    let Some(desc) = fixed_property(vm, host, target, atom, result)? else {
+    let Some(desc) = fixed_property(vm, host, target, atom, value)? else {
         return Ok(());
     };
     let accessor = desc_is_accessor(&desc);
     let expected = desc.value.unwrap_or(Value::UNDEFINED);
     let violated = if accessor {
-        desc.get.unwrap_or(Value::UNDEFINED).is_undefined() && !result.is_undefined()
+        if set {
+            desc.set.unwrap_or(Value::UNDEFINED).is_undefined()
+        } else {
+            desc.get.unwrap_or(Value::UNDEFINED).is_undefined() && !value.is_undefined()
+        }
     } else {
-        !desc.writable.unwrap_or(true) && !same_value(vm, result, expected)
+        !desc.writable.unwrap_or(true) && !same_value(vm, value, expected)
     };
     if !violated {
         return Ok(());
     }
     let name = key_text(vm, atom);
-    let got = quoted_value(vm, result);
+    if set {
+        let kind = if accessor {
+            "accessor property without a setter"
+        } else {
+            "data property with a different value"
+        };
+        return Err(type_error(&format!(
+            "'set' on proxy: trap returned truish for property {name} which exists in the proxy target as a non-configurable and non-writable {kind}"
+        )));
+    }
+    let got = quoted_value(vm, value);
     let message = if accessor {
         format!(
             "'get' on proxy: property {name} is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined' (got {got})"
@@ -64,34 +92,16 @@ pub(crate) fn get(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom, result
     Err(type_error(&message))
 }
 
+/// A property that cannot be changed has to keep its value.
+/// One that has no getter either is always undefined.
+pub(crate) fn get(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom, result: Value) -> R<()> {
+    check_fixed(vm, host, target, atom, result, false)
+}
+
 /// Checks a trap that reports success. It must not claim to have changed a property that
 /// cannot be changed.
 pub(crate) fn set(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom, value: Value) -> R<()> {
-    if allows_any_answer(vm, target, atom) {
-        return Ok(());
-    }
-    let Some(desc) = fixed_property(vm, host, target, atom, value)? else {
-        return Ok(());
-    };
-    let accessor = desc_is_accessor(&desc);
-    let violated = if accessor {
-        desc.set.unwrap_or(Value::UNDEFINED).is_undefined()
-    } else {
-        !desc.writable.unwrap_or(true)
-            && !same_value(vm, value, desc.value.unwrap_or(Value::UNDEFINED))
-    };
-    if !violated {
-        return Ok(());
-    }
-    let kind = if accessor {
-        "accessor property without a setter"
-    } else {
-        "data property with a different value"
-    };
-    Err(type_error(&format!(
-        "'set' on proxy: trap returned truish for property {} which exists in the proxy target as a non-configurable and non-writable {kind}",
-        key_text(vm, atom)
-    )))
+    check_fixed(vm, host, target, atom, value, true)
 }
 
 /// A trap must not hide a property that cannot be deleted, nor one of an object that cannot get
@@ -119,4 +129,172 @@ pub(crate) fn has(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom, presen
         "'has' on proxy: trap returned falsish for property {} {reason}",
         key_text(vm, atom)
     )))
+}
+
+fn same_optional(vm: &Vm, incoming: Option<Value>, current: Value) -> bool {
+    incoming.is_none_or(|value| same_value(vm, value, current))
+}
+
+pub(crate) fn is_compatible_descriptor(
+    vm: &Vm,
+    extensible: bool,
+    desc: &PropDesc,
+    current: Option<&PropDesc>,
+) -> bool {
+    if desc_is_generic(desc) && desc.enumerable.is_none() && desc.configurable.is_none() {
+        return true;
+    }
+    let Some(current) = current else {
+        return extensible;
+    };
+    let configurable = current.configurable.unwrap_or(false);
+    if !configurable {
+        let changed_config = desc.configurable == Some(true);
+        let changed_enum = desc
+            .enumerable
+            .is_some_and(|enumerable| current.enumerable != Some(enumerable));
+        if changed_config || changed_enum {
+            return false;
+        }
+    }
+    if desc_is_generic(desc) || configurable {
+        return true;
+    }
+    if desc_is_accessor(current) != desc_is_accessor(desc) {
+        return false;
+    }
+    if desc_is_accessor(desc) {
+        let get_ok = same_optional(vm, desc.get, current.get.unwrap_or(Value::UNDEFINED));
+        let set_ok = same_optional(vm, desc.set, current.set.unwrap_or(Value::UNDEFINED));
+        return get_ok && set_ok;
+    }
+    if !current.writable.unwrap_or(false) {
+        if desc.writable == Some(true) {
+            return false;
+        }
+        return same_optional(vm, desc.value, current.value.unwrap_or(Value::UNDEFINED));
+    }
+    true
+}
+
+pub(crate) fn merge_descriptor(current: &PropDesc, desc: &PropDesc) -> PropDesc {
+    let mut merged = *current;
+    merged.enumerable = desc.enumerable.or(merged.enumerable);
+    merged.configurable = desc.configurable.or(merged.configurable);
+    if desc_is_generic(desc) {
+        return merged;
+    }
+    let incoming_accessor = desc_is_accessor(desc);
+    if incoming_accessor != desc_is_accessor(current) {
+        let convert = if incoming_accessor {
+            PropDesc {
+                value: None,
+                writable: None,
+                get: Some(desc.get.unwrap_or(Value::UNDEFINED)),
+                set: Some(desc.set.unwrap_or(Value::UNDEFINED)),
+                ..merged
+            }
+        } else {
+            PropDesc {
+                value: Some(desc.value.unwrap_or(Value::UNDEFINED)),
+                writable: Some(desc.writable.unwrap_or(false)),
+                get: None,
+                set: None,
+                ..merged
+            }
+        };
+        return convert;
+    }
+    if incoming_accessor {
+        merged.get = desc.get.or(merged.get);
+        merged.set = desc.set.or(merged.set);
+    } else {
+        merged.value = desc.value.or(merged.value);
+        merged.writable = desc.writable.or(merged.writable);
+    }
+    merged
+}
+
+pub(crate) fn from_property_descriptor(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    desc: &PropDesc,
+) -> R<Value> {
+    with_roots(vm, |vm| {
+        for value in [desc.value, desc.get, desc.set].into_iter().flatten() {
+            vm.root_temp(value);
+        }
+        let id = super::fresh_ordinary(vm);
+        let object = Value::from_object(id);
+        vm.root_temp(object);
+        for (name, value) in [
+            ("value", desc.value),
+            ("writable", desc.writable.map(bool_value)),
+            ("get", desc.get),
+            ("set", desc.set),
+            ("enumerable", desc.enumerable.map(bool_value)),
+            ("configurable", desc.configurable.map(bool_value)),
+        ] {
+            if let Some(value) = value {
+                let atom = vm.atoms.intern(name);
+                define_data(vm, id, atom, value, PropertyFlags::DEFAULT)?;
+            }
+        }
+        Ok(object)
+    })
+}
+
+pub(crate) fn create_list_from_array_like(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    keys_only: bool,
+) -> R<Vec<Value>> {
+    if !value.is_object() {
+        return Err(type_error("CreateListFromArrayLike called on non-object"));
+    }
+    let is_key = |item: &Value| item.is_string() || item.is_symbol();
+    if let Some(list) = copy_elements(vm, value) {
+        if keys_only && let Some(&item) = list.iter().find(|item| !is_key(item)) {
+            let text = value_text(vm, item);
+            return Err(error_parts(
+                ErrorKind::TypeError,
+                &[text.as_str(), " is not a valid property name"],
+            ));
+        }
+        return Ok(list);
+    }
+    const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+    let length_atom = Atom::LENGTH;
+    let length_value = object_get(vm, host, value, length_atom, value)?;
+    let number = to_num(vm, host, length_value)?;
+    let length = if number.is_nan() {
+        0.0
+    } else {
+        number.max(0.0).trunc().min(MAX_SAFE)
+    };
+    if length > MAX_ITEMS as f64 {
+        return Err(err(ErrorKind::RangeError, "array-like is too large"));
+    }
+    let count = length as u32;
+    let mut list: Vec<Value> = Vec::with_capacity(count as usize);
+    with_roots(vm, |vm| {
+        vm.root_temp(value);
+        for index in 0..count {
+            let key = sval(vm, &index.to_string());
+            let atom = key_to_atom(vm, host, key)?;
+            let item = object_get(vm, host, value, atom, value)?;
+            if keys_only && !is_key(&item) {
+                let text = value_text(vm, item);
+                return Err(error_parts(
+                    ErrorKind::TypeError,
+                    &[text.as_str(), " is not a valid property name"],
+                ));
+            }
+            vm.root_temp(item);
+            list.push(item);
+        }
+        Ok(())
+    })?;
+    Ok(list)
 }

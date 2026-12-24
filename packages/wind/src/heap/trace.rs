@@ -7,7 +7,7 @@
 
 use core::ops::Range;
 
-use num_bigint::BigInt;
+use crate::bigint::BigInt;
 
 use super::arena::{Arena, BufferBytes};
 use super::parts::clip;
@@ -406,9 +406,33 @@ impl Heap {
         }
     }
 
+    /// True when `header` is an ordinary object with no elements, overflow/dict, or stack trace.
+    #[inline(always)]
+    pub(crate) fn is_plain_inline(header: &ObjHeader) -> bool {
+        header.kind == ObjectKind::Ordinary
+            && header.elements.is_none()
+            && header.aux == 0
+            && header.shape != crate::value::ShapeId::DICT
+            && header.flags & (FLAG_TRACE | FLAG_EXOTIC) == 0
+    }
+
     /// Reads the slots that `id` owns, except those that the collection has seen. An object
     /// that was written to can own a large array that was not. Returns whether `payload` is new.
+    #[inline]
     pub(crate) fn settle_slots(
+        &mut self,
+        id: ObjectId,
+        header: &ObjHeader,
+        edges: &mut impl Edges,
+    ) -> bool {
+        if Self::is_plain_inline(header) {
+            return false;
+        }
+        self.settle_slots_complex(id, header, edges)
+    }
+
+    #[inline(never)]
+    fn settle_slots_complex(
         &mut self,
         id: ObjectId,
         header: &ObjHeader,

@@ -42,7 +42,7 @@ fn mix64(domain: u8, bits: u64) -> u32 {
 pub(crate) fn hash_parts(
     value: Value,
     strings: &mut crate::string::StringArena,
-    bigints: &crate::heap::Arena<num_bigint::BigInt>,
+    bigints: &crate::heap::Arena<crate::bigint::BigInt>,
 ) -> u32 {
     if value.is_number() {
         return mix64(DOMAIN_NUMBER, number_bits(value));
@@ -77,7 +77,7 @@ pub(crate) fn same_value_zero_parts(
     left: Value,
     right: Value,
     strings: &crate::string::StringArena,
-    bigints: &crate::heap::Arena<num_bigint::BigInt>,
+    bigints: &crate::heap::Arena<crate::bigint::BigInt>,
 ) -> bool {
     #[cfg(test)]
     COMPARISONS.set(COMPARISONS.get() + 1);
@@ -95,7 +95,7 @@ fn same_value_zero_slow(
     left: Value,
     right: Value,
     strings: &crate::string::StringArena,
-    bigints: &crate::heap::Arena<num_bigint::BigInt>,
+    bigints: &crate::heap::Arena<crate::bigint::BigInt>,
 ) -> bool {
     if Value::both_number(left, right) {
         return Value::same_value_zero(left, right);
@@ -130,7 +130,7 @@ fn number_bits(value: Value) -> u64 {
 
 fn hash_bigint_in(
     hasher: &mut FxHasher,
-    bigints: &crate::heap::Arena<num_bigint::BigInt>,
+    bigints: &crate::heap::Arena<crate::bigint::BigInt>,
     id: BigIntId,
 ) {
     match bigints.get_raw(id.raw()) {
@@ -140,7 +140,7 @@ fn hash_bigint_in(
 }
 
 fn bigint_eq_in(
-    bigints: &crate::heap::Arena<num_bigint::BigInt>,
+    bigints: &crate::heap::Arena<crate::bigint::BigInt>,
     left: BigIntId,
     right: BigIntId,
 ) -> bool {
@@ -197,7 +197,7 @@ fn latin1_eq_utf16(latin: &[u8], utf16: &[u16]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::BigInt;
+    use crate::bigint::BigInt;
 
     use super::*;
     use crate::heap::{Heap, ObjHeader, ObjectKind, SlabClass};

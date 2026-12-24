@@ -498,7 +498,9 @@ fn a_loop_ends_at_the_same_step_of_its_budget() {
                 run(&mut engine, "calls = 0");
                 engine.realm_mut().vm.reset_fuel(fuel);
                 let source = format!("{list}.{name}({function}); 0");
-                let result = engine.eval_script(&source).map_err(|error| error.message);
+                let result = engine
+                    .eval_script(&source)
+                    .map_err(|error| error.into_message());
                 let left = engine.realm().vm.fuel;
                 engine.realm_mut().vm.reset_fuel(u64::MAX);
                 (result, left, run(&mut engine, "calls"))
@@ -777,7 +779,9 @@ fn inline_round_fuel_and_sparse_fallback_match_builtin() {
         run(&mut engine, "seen = 0");
         engine.realm_mut().vm.reset_fuel(fuel);
         let source = format!("list.reduce({function}, 0)");
-        let result = engine.eval_script(&source).map_err(|error| error.message);
+        let result = engine
+            .eval_script(&source)
+            .map_err(|error| error.into_message());
         let left = engine.realm().vm.fuel;
         engine.realm_mut().vm.reset_fuel(u64::MAX);
         (result, left, run(&mut engine, "seen"))

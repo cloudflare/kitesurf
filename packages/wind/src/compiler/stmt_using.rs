@@ -12,9 +12,11 @@ use crate::compiler::module::ModItem;
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
-use crate::value::{SymbolId, Value};
 
 use super::{Ctx, FinalizerFrame, R, STATE_JUMP_BASE, STATE_NORMAL, STATE_RETURN, STATE_THROW};
+
+const USING_TYPES: &[&str] = &["object", "function"];
+const CALLABLE: &[&str] = &["function"];
 
 /// One statically collected `using` declarator.
 #[derive(Clone, Copy)]
@@ -34,20 +36,12 @@ pub(super) struct UsingResource {
     pub is_async: bool,
 }
 
-/// Resources allocated for a scope before its body is compiled.
-pub(super) struct UsingPrepared {
-    pub resources: Vec<UsingResource>,
-}
-
 /// State for a using scope whose protected region is being compiled.
 pub(super) struct UsingEnter {
-    state_reg: u8,
-    value_reg: u8,
     throw_reg: u8,
     error_reg: u8,
     try_end: usize,
     trap_label: usize,
-    finally_label: usize,
     saved_locals: u16,
     saved_wide: u16,
     capture_base: u32,
@@ -58,23 +52,18 @@ pub(super) struct UsingScope {
     pub resources: Vec<UsingResource>,
 }
 
+#[optimize(size)]
 pub(super) fn collect_using_stmt_entries(arena: &AstArena, stmts: &[StmtId]) -> Vec<UsingEntry> {
     let mut out = Vec::new();
     for &stmt in stmts {
-        if let StmtKind::VarDecl { kind, decls } = &arena.stmt(stmt).kind
-            && kind.is_using()
-        {
-            for decl in arena.declarators(*decls) {
-                out.push(UsingEntry {
-                    pat: decl.pat,
-                    is_async: kind.is_await_using(),
-                });
-            }
+        if let StmtKind::VarDecl { kind, decls } = &arena.stmt(stmt).kind {
+            out.extend(collect_using_range_entries(arena, *kind, *decls));
         }
     }
     out
 }
 
+#[optimize(size)]
 pub(super) fn collect_using_range_entries(
     arena: &AstArena,
     kind: VarKind,
@@ -94,6 +83,7 @@ pub(super) fn collect_using_range_entries(
 }
 
 impl<'a> Compiler<'a> {
+    #[optimize(size)]
     pub(crate) fn compile_module_items_with_using(
         &mut self,
         items: &[ModItem],
@@ -117,27 +107,11 @@ impl<'a> Compiler<'a> {
         } else {
             Some(self.enter_using_scope(&mut ctx, &entries, span)?)
         };
-        let result = self.compile_module_items_with_ctx(items, default_atom, span, &mut ctx);
-        if result.is_ok()
-            && let Some(enter) = enter
-        {
-            self.finish_using_scope(&mut ctx, enter, span)?;
-        }
-        result
-    }
-
-    fn compile_module_items_with_ctx(
-        &mut self,
-        items: &[ModItem],
-        default_atom: Atom,
-        span: Span,
-        ctx: &mut Ctx,
-    ) -> Result<(), JsError> {
         for item in items {
             match item {
                 ModItem::Stmt(stmt) => {
                     if !self.emit_module_var_decl(*stmt, span)? {
-                        self.compile_stmt_with(*stmt, ctx)?;
+                        self.compile_stmt_with(*stmt, &mut ctx)?;
                     }
                 }
                 ModItem::DefaultExpr(expr) => {
@@ -150,21 +124,24 @@ impl<'a> Compiler<'a> {
                 ModItem::DefaultFunction | ModItem::Skip => {}
             }
         }
+        if let Some(enter) = enter {
+            self.finish_using_scope(&mut ctx, enter, span)?;
+        }
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn prepare_using_scope(
         &mut self,
         ctx: &mut Ctx,
         entries: &[UsingEntry],
         span: Span,
-    ) -> Result<UsingPrepared, JsError> {
+    ) -> Result<Vec<UsingResource>, JsError> {
         let mut resources = Vec::with_capacity(entries.len());
         for entry in entries {
-            let value_reg = self.alloc_hidden_local(span)?;
-            let method_reg = self.alloc_hidden_local(span)?;
-            let active_reg = self.alloc_hidden_local(span)?;
-            let async_hint_reg = self.alloc_hidden_local(span)?;
+            let base = self.alloc_hidden_locals(4, span)?;
+            let (value_reg, method_reg, active_reg, async_hint_reg) =
+                (base, base + 1, base + 2, base + 3);
             resources.push(UsingResource {
                 pat: entry.pat,
                 value_reg,
@@ -177,71 +154,62 @@ impl<'a> Compiler<'a> {
         ctx.using_scopes.push(UsingScope {
             resources: resources.clone(),
         });
-        Ok(UsingPrepared { resources })
+        Ok(resources)
     }
 
-    pub(super) fn reset_prepared_using(&mut self, prepared: Option<&UsingPrepared>, span: Span) {
-        let Some(prepared) = prepared else {
+    #[optimize(size)]
+    pub(super) fn reset_prepared_using(&mut self, resources: Option<&[UsingResource]>, span: Span) {
+        let Some(resources) = resources else {
             return;
         };
-        for resource in &prepared.resources {
+        for resource in resources {
             self.emit_bool(false, resource.active_reg, span);
         }
     }
 
+    #[optimize(size)]
     pub(super) fn enter_using_scope(
         &mut self,
         ctx: &mut Ctx,
         entries: &[UsingEntry],
         span: Span,
     ) -> Result<UsingEnter, JsError> {
-        let prepared = self.prepare_using_scope(ctx, entries, span)?;
-        self.reset_prepared_using(Some(&prepared), span);
-        self.enter_prepared_using_scope(ctx, prepared, span)
+        let resources = self.prepare_using_scope(ctx, entries, span)?;
+        self.reset_prepared_using(Some(resources.as_slice()), span);
+        self.enter_prepared_using_scope(ctx, span)
     }
 
+    #[optimize(size)]
     pub(super) fn enter_prepared_using_scope(
         &mut self,
         ctx: &mut Ctx,
-        prepared: UsingPrepared,
         span: Span,
     ) -> Result<UsingEnter, JsError> {
-        let _ = prepared;
         let saved_locals = self.ctx().locals_next;
         let saved_wide = self.ctx().wide_locals_next;
         let capture_base = self.ctx().capture_events;
-        let state_reg = self.alloc_hidden_local(span)?;
-        let value_reg = self.alloc_hidden_local(span)?;
-        let throw_reg = self.alloc_hidden_local(span)?;
-        let error_reg = self.alloc_hidden_local(span)?;
+        let base = self.alloc_hidden_locals(4, span)?;
+        let (state_reg, value_reg, throw_reg, error_reg) = (base, base + 1, base + 2, base + 3);
         self.emit_number(state_reg, f64::from(STATE_NORMAL), span)?;
         let try_start = self.new_label();
         let try_end = self.new_label();
         let trap_label = self.new_label();
         let finally_label = self.new_label();
         self.push_finalizer(ctx, state_reg, value_reg, finally_label);
-        self.ctx_mut().handlers_pending.push(PendingHandler {
-            try_start,
-            try_end,
-            handler: trap_label,
-            catch_reg: throw_reg,
-            is_finally: false,
-        });
+        self.push_handler(try_start, try_end, trap_label, throw_reg);
         self.bind_label(try_start);
         Ok(UsingEnter {
-            state_reg,
-            value_reg,
             throw_reg,
             error_reg,
             try_end,
             trap_label,
-            finally_label,
             saved_locals,
             saved_wide,
             capture_base,
         })
     }
 
+    #[optimize(size)]
     pub(super) fn finish_using_scope(&mut self, ctx: &mut Ctx, enter: UsingEnter, span: Span) -> R {
         let frame = self.pop_finalizer(ctx).ok_or_else(|| {
             JsError::new(
@@ -255,60 +223,43 @@ impl<'a> Compiler<'a> {
                 "missing using scope frame",
             )
         })?;
+        let (state_reg, value_reg, finally_label) =
+            (frame.state_reg, frame.value_reg, frame.finally_label);
         self.bind_label(enter.try_end);
-        self.emit_jmp_label(enter.finally_label, span);
+        self.emit_jmp_label(finally_label, span);
         self.bind_label(enter.trap_label);
-        self.emit_mov(enter.value_reg, enter.throw_reg, span);
-        self.emit_number(enter.state_reg, f64::from(STATE_THROW), span)?;
-        self.emit_jmp_label(enter.finally_label, span);
-        self.bind_label(enter.finally_label);
+        self.emit_mov(value_reg, enter.throw_reg, span);
+        self.emit_number(state_reg, f64::from(STATE_THROW), span)?;
+        self.emit_jmp_label(finally_label, span);
+        self.bind_label(finally_label);
         if self.ctx().capture_events != enter.capture_base {
             self.close_upvalues_from(enter.saved_locals, enter.saved_wide, span);
         }
         self.emit_using_cleanup(
             &scope.resources,
-            enter.state_reg,
-            enter.value_reg,
+            state_reg,
+            value_reg,
             enter.error_reg,
             span,
         )?;
-        self.emit_using_dispatch(ctx, &frame, enter.state_reg, enter.value_reg, span)?;
+        self.emit_finalizer_dispatch(ctx, &frame, span)?;
         // Anchor the dispatch skip label on a real instruction; function.rs emits Return if needed.
         self.emit_ext(ExtOp::Nop, 0, 0, span);
         Ok(())
     }
 
-    pub(super) fn using_entries_for_head(&self, left: &ForHead) -> Vec<UsingEntry> {
-        let ForHead::Var(kind, decls) = left else {
-            return Vec::new();
-        };
-        collect_using_range_entries(self.arena, *kind, *decls)
-    }
-
-    pub(super) fn prepare_for_head_using(
-        &mut self,
-        ctx: &mut Ctx,
-        left: &ForHead,
-        span: Span,
-    ) -> Result<Option<UsingPrepared>, JsError> {
-        let entries = self.using_entries_for_head(left);
-        if entries.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(self.prepare_using_scope(ctx, &entries, span)?))
-    }
-
+    #[optimize(size)]
     pub(super) fn compile_for_body_with_using(
         &mut self,
         ctx: &mut Ctx,
         body: StmtId,
-        prepared: Option<UsingPrepared>,
+        has_using: bool,
         span: Span,
     ) -> R {
-        let Some(prepared) = prepared else {
+        if !has_using {
             return self.compile_stmt_with(body, ctx);
-        };
-        let enter = self.enter_prepared_using_scope(ctx, prepared, span)?;
+        }
+        let enter = self.enter_prepared_using_scope(ctx, span)?;
         let result = self.compile_stmt_with(body, ctx);
         if result.is_ok() {
             self.finish_using_scope(ctx, enter, span)?;
@@ -316,6 +267,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     fn resource_for_pat(&self, ctx: &Ctx, pat: PatId) -> Option<UsingResource> {
         ctx.using_scopes
             .last()?
@@ -325,6 +277,7 @@ impl<'a> Compiler<'a> {
             .copied()
     }
 
+    #[optimize(size)]
     pub(super) fn emit_using_declaration(
         &mut self,
         ctx: &mut Ctx,
@@ -349,6 +302,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn emit_using_head_binding(
         &mut self,
         ctx: &mut Ctx,
@@ -363,13 +317,19 @@ impl<'a> Compiler<'a> {
         self.bind_pattern_from_reg(pat, value_reg, span)
     }
 
+    #[optimize(size)]
     fn emit_using_record(
         &mut self,
         resource: UsingResource,
         value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
+        let (dst_value, method, active, hint) = (
+            resource.value_reg,
+            resource.method_reg,
+            resource.active_reg,
+            resource.async_hint_reg,
+        );
         if resource.is_async {
             let nullish_label = self.new_label();
             let async_label = self.new_label();
@@ -377,35 +337,25 @@ impl<'a> Compiler<'a> {
             let missing_label = self.new_label();
             let done_label = self.new_label();
             self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, value_reg, nullish_label, span);
-            self.emit_require_using_object(value_reg, span)?;
-            self.emit_get_symbol_prop(resource.method_reg, value_reg, SYMBOL_ASYNC_DISPOSE, span)?;
-            self.emit_ext_nullish_jump(
-                ExtOp::JmpIfNotNullish,
-                resource.method_reg,
-                async_label,
-                span,
-            );
-            self.emit_get_symbol_prop(resource.method_reg, value_reg, SYMBOL_DISPOSE, span)?;
-            self.emit_ext_nullish_jump(
-                ExtOp::JmpIfNullish,
-                resource.method_reg,
-                missing_label,
-                span,
-            );
-            self.emit_bool(false, resource.async_hint_reg, span);
+            self.emit_require_typeof(value_reg, USING_TYPES, KnownError::NotDisposable, span)?;
+            self.emit_symbol_prop(method, value_reg, SYMBOL_ASYNC_DISPOSE, span)?;
+            self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, method, async_label, span);
+            self.emit_symbol_prop(method, value_reg, SYMBOL_DISPOSE, span)?;
+            self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, method, missing_label, span);
+            self.emit_bool(false, hint, span);
             self.emit_jmp_label(check_label, span);
             self.bind_label(async_label);
-            self.emit_bool(true, resource.async_hint_reg, span);
+            self.emit_bool(true, hint, span);
             self.bind_label(check_label);
-            self.emit_require_callable(resource.method_reg, span)?;
-            self.emit_mov(resource.value_reg, value_reg, span);
-            self.emit_bool(true, resource.active_reg, span);
+            self.emit_require_typeof(method, CALLABLE, KnownError::NoDisposeMethod, span)?;
+            self.emit_mov(dst_value, value_reg, span);
+            self.emit_bool(true, active, span);
             self.emit_jmp_label(done_label, span);
             self.bind_label(nullish_label);
-            self.emit_undefined(resource.method_reg, span);
-            self.emit_bool(true, resource.async_hint_reg, span);
-            self.emit_mov(resource.value_reg, value_reg, span);
-            self.emit_bool(true, resource.active_reg, span);
+            self.emit_undefined(method, span);
+            self.emit_bool(true, hint, span);
+            self.emit_mov(dst_value, value_reg, span);
+            self.emit_bool(true, active, span);
             self.emit_jmp_label(done_label, span);
             self.bind_label(missing_label);
             self.emit_throw_known(KnownError::NoDisposeMethod, 0, span);
@@ -414,32 +364,25 @@ impl<'a> Compiler<'a> {
             let missing_label = self.new_label();
             let done_label = self.new_label();
             self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, value_reg, done_label, span);
-            self.emit_require_using_object(value_reg, span)?;
-            self.emit_get_symbol_prop(resource.method_reg, value_reg, SYMBOL_DISPOSE, span)?;
-            self.emit_ext_nullish_jump(
-                ExtOp::JmpIfNullish,
-                resource.method_reg,
-                missing_label,
-                span,
-            );
-            self.emit_require_callable(resource.method_reg, span)?;
-            self.emit_mov(resource.value_reg, value_reg, span);
-            self.emit_bool(true, resource.active_reg, span);
+            self.emit_require_typeof(value_reg, USING_TYPES, KnownError::NotDisposable, span)?;
+            self.emit_symbol_prop(method, value_reg, SYMBOL_DISPOSE, span)?;
+            self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, method, missing_label, span);
+            self.emit_require_typeof(method, CALLABLE, KnownError::NoDisposeMethod, span)?;
+            self.emit_mov(dst_value, value_reg, span);
+            self.emit_bool(true, active, span);
             self.emit_jmp_label(done_label, span);
             self.bind_label(missing_label);
             self.emit_throw_known(KnownError::NoDisposeMethod, 0, span);
             self.bind_label(done_label);
         }
-        self.free_temps(mark);
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_using_name(&mut self, value_reg: u8, atom: Atom, span: Span) -> Result<(), JsError> {
         let mark = self.temp_mark();
-        let base = self.alloc_temps(5, span)?;
-        let key = self.alloc_temp(span)?;
-        let flag = self.alloc_temp(span)?;
-        let name_reg = self.alloc_temp(span)?;
+        let base = self.alloc_temps(8, span)?;
+        let (key, flag, name_reg) = (base + 5, base + 6, base + 7);
         let object_atom = self.atoms.intern("Object");
         let object_idx = self.chunk_atom_idx(object_atom)?;
         self.emit_abx(Opcode::GetGlobalIc, base + 1, object_idx, span);
@@ -467,57 +410,33 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_get_symbol_prop(
+    #[optimize(size)]
+    fn emit_require_typeof(
         &mut self,
-        dst: u8,
-        object: u8,
-        symbol: SymbolId,
+        reg: u8,
+        names: &[&str],
+        error: KnownError,
         span: Span,
     ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let key = self.alloc_temp(span)?;
-        self.emit_const_value(key, Value::from_symbol(symbol), span)?;
-        self.emit_abc(Opcode::GetElem, dst, object, key, span);
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    fn emit_require_using_object(&mut self, reg: u8, span: Span) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let kind = self.alloc_temp(span)?;
         let key = self.alloc_temp(span)?;
         let cmp = self.alloc_temp(span)?;
         self.emit_ext(ExtOp::TypeOf, kind as u16, reg as u32, span);
         let ok = self.new_label();
-        for name in ["object", "function"] {
+        for &name in names {
             let atom = self.atoms.intern(name);
             self.emit_atom_key_const(atom, key, span)?;
             self.emit_abc(Opcode::StrictEq, cmp, kind, key, span);
             self.emit_jmp_if_true_label(cmp, ok, span);
         }
-        self.emit_throw_known(KnownError::NotDisposable, 0, span);
+        self.emit_throw_known(error, 0, span);
         self.bind_label(ok);
         self.free_temps(mark);
         Ok(())
     }
 
-    fn emit_require_callable(&mut self, reg: u8, span: Span) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let kind = self.alloc_temp(span)?;
-        let key = self.alloc_temp(span)?;
-        let cmp = self.alloc_temp(span)?;
-        self.emit_ext(ExtOp::TypeOf, kind as u16, reg as u32, span);
-        let atom = self.atoms.intern("function");
-        self.emit_atom_key_const(atom, key, span)?;
-        self.emit_abc(Opcode::StrictEq, cmp, kind, key, span);
-        let ok = self.new_label();
-        self.emit_jmp_if_true_label(cmp, ok, span);
-        self.emit_throw_known(KnownError::NoDisposeMethod, 0, span);
-        self.bind_label(ok);
-        self.free_temps(mark);
-        Ok(())
-    }
-
+    #[optimize(size)]
     fn emit_using_cleanup(
         &mut self,
         resources: &[UsingResource],
@@ -544,7 +463,7 @@ impl<'a> Compiler<'a> {
                 self.emit_undefined(result_reg, span);
                 self.emit_jmp_label(result_label, span);
                 self.bind_label(call_label);
-                self.emit_using_call(*resource, result_reg, span)?;
+                self.emit_call_zero(result_reg, resource.method_reg, resource.value_reg, span)?;
                 self.bind_label(result_label);
                 let keep_result = self.new_label();
                 self.emit_jmp_if_true_label(resource.async_hint_reg, keep_result, span);
@@ -552,77 +471,45 @@ impl<'a> Compiler<'a> {
                 self.bind_label(keep_result);
                 self.emit_await_op(result_reg, result_reg, span);
             } else {
-                self.emit_using_call(*resource, result_reg, span)?;
+                self.emit_call_zero(result_reg, resource.method_reg, resource.value_reg, span)?;
             }
             self.free_temps(mark);
             let try_end = self.new_label();
             self.bind_label(try_end);
             let handler = self.new_label();
             let after = self.new_label();
-            self.ctx_mut().handlers_pending.push(PendingHandler {
-                try_start,
-                try_end,
-                handler,
-                catch_reg: error_reg,
-                is_finally: false,
-            });
+            self.push_handler(try_start, try_end, handler, error_reg);
             self.emit_jmp_label(after, span);
             self.bind_label(handler);
-            self.emit_using_merge_error(state_reg, value_reg, error_reg, span)?;
+            let merge_mark = self.temp_mark();
+            let is_throw = self.new_label();
+            let done = self.new_label();
+            let tmp = self.alloc_temp(span)?;
+            let cmp = self.alloc_temp(span)?;
+            self.emit_number(tmp, f64::from(STATE_THROW), span)?;
+            self.emit_abc(Opcode::StrictEq, cmp, state_reg, tmp, span);
+            self.emit_jmp_if_true_label(cmp, is_throw, span);
+            self.emit_mov(value_reg, error_reg, span);
+            self.emit_number(state_reg, f64::from(STATE_THROW), span)?;
+            self.emit_jmp_label(done, span);
+            self.bind_label(is_throw);
+            let base = self.alloc_temps(3, span)?;
+            let atom = self.atoms.intern("SuppressedError");
+            let idx = self.chunk_atom_idx(atom)?;
+            self.emit_abx(Opcode::GetGlobalIc, base, idx, span);
+            self.emit_mov(base + 1, error_reg, span);
+            self.emit_mov(base + 2, value_reg, span);
+            self.emit_abc(Opcode::Construct, base, 2, 0, span);
+            self.emit_mov(value_reg, base, span);
+            self.bind_label(done);
+            self.free_temps(merge_mark);
             self.bind_label(after);
             self.bind_label(skip);
         }
         Ok(())
     }
 
-    fn emit_using_call(
-        &mut self,
-        resource: UsingResource,
-        dst: u8,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let base = self.alloc_temps(2, span)?;
-        self.emit_mov(base, resource.method_reg, span);
-        self.emit_mov(base + 1, resource.value_reg, span);
-        self.emit_abc(Opcode::Call, base, 0, 0, span.point());
-        self.emit_mov(dst, base, span);
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    fn emit_using_merge_error(
-        &mut self,
-        state_reg: u8,
-        value_reg: u8,
-        error_reg: u8,
-        span: Span,
-    ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let is_throw = self.new_label();
-        let done = self.new_label();
-        let tmp = self.alloc_temp(span)?;
-        let cmp = self.alloc_temp(span)?;
-        self.emit_number(tmp, f64::from(STATE_THROW), span)?;
-        self.emit_abc(Opcode::StrictEq, cmp, state_reg, tmp, span);
-        self.emit_jmp_if_true_label(cmp, is_throw, span);
-        self.emit_mov(value_reg, error_reg, span);
-        self.emit_number(state_reg, f64::from(STATE_THROW), span)?;
-        self.emit_jmp_label(done, span);
-        self.bind_label(is_throw);
-        let base = self.alloc_temps(3, span)?;
-        let atom = self.atoms.intern("SuppressedError");
-        let idx = self.chunk_atom_idx(atom)?;
-        self.emit_abx(Opcode::GetGlobalIc, base, idx, span);
-        self.emit_mov(base + 1, error_reg, span);
-        self.emit_mov(base + 2, value_reg, span);
-        self.emit_abc(Opcode::Construct, base, 2, 0, span);
-        self.emit_mov(value_reg, base, span);
-        self.bind_label(done);
-        self.free_temps(mark);
-        Ok(())
-    }
-
+    #[optimize(size)]
     pub(super) fn emit_finalizer_return(&mut self, ctx: &Ctx, value: u8, span: Span) -> R {
         let Some(frame) = ctx.finalizers.last() else {
             self.emit_abx(Opcode::Return, value, 0, span);
@@ -636,6 +523,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn emit_finalizer_jump(
         &mut self,
         ctx: &mut Ctx,
@@ -665,15 +553,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(super) fn compile_throw(&mut self, arg: ExprId, span: Span) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let reg = self.alloc_temp(span)?;
-        self.compile_expr_to(arg, reg)?;
-        self.emit_ext(ExtOp::Throw, reg as u16, 0, span);
-        self.free_temps(mark);
-        Ok(())
-    }
-
+    #[optimize(size)]
     pub(super) fn compile_return(&mut self, arg: ExprId, span: Span, ctx: &Ctx) -> R {
         let finalized = ctx.finalizers.last().map(|frame| frame.value_reg);
         if arg.is_none() && finalized.is_none() {
@@ -711,6 +591,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn compile_break_continue(
         &mut self,
         lbl: Option<Atom>,
@@ -733,32 +614,48 @@ impl<'a> Compiler<'a> {
         self.emit_finalizer_jump(ctx, stack_index, is_cont, span)
     }
 
-    fn emit_using_dispatch(
+    #[optimize(size)]
+    pub(crate) fn push_handler(
+        &mut self,
+        try_start: usize,
+        try_end: usize,
+        handler: usize,
+        catch_reg: u8,
+    ) {
+        self.ctx_mut().handlers_pending.push(PendingHandler {
+            try_start,
+            try_end,
+            handler,
+            catch_reg,
+            is_finally: false,
+        });
+    }
+
+    #[optimize(size)]
+    pub(super) fn emit_finalizer_dispatch(
         &mut self,
         ctx: &mut Ctx,
         frame: &FinalizerFrame,
-        state_reg: u8,
-        value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
-        let tmp = self.alloc_temp(span)?;
-        let cmp = self.alloc_temp(span)?;
-        self.emit_number(tmp, f64::from(STATE_RETURN), span)?;
-        self.emit_abc(Opcode::StrictEq, cmp, state_reg, tmp, span);
+        let base = self.alloc_temps(2, span)?;
+        let (state_reg, cmp) = (frame.state_reg, base + 1);
+        self.emit_number(base, f64::from(STATE_RETURN), span)?;
+        self.emit_abc(Opcode::StrictEq, cmp, state_reg, base, span);
         let skip = self.new_label();
         self.emit_jmp_if_false_label(cmp, skip, span);
-        self.emit_finalizer_return(ctx, value_reg, span)?;
+        self.emit_finalizer_return(ctx, frame.value_reg, span)?;
         self.bind_label(skip);
-        self.emit_number(tmp, f64::from(STATE_THROW), span)?;
-        self.emit_abc(Opcode::StrictEq, cmp, state_reg, tmp, span);
+        self.emit_number(base, f64::from(STATE_THROW), span)?;
+        self.emit_abc(Opcode::StrictEq, cmp, state_reg, base, span);
         let skip = self.new_label();
         self.emit_jmp_if_false_label(cmp, skip, span);
-        self.emit_ext(ExtOp::Throw, value_reg as u16, 0, span);
+        self.emit_ext(ExtOp::Throw, frame.value_reg as u16, 0, span);
         self.bind_label(skip);
         for &slot in &frame.jumps {
-            self.emit_number(tmp, f64::from(STATE_JUMP_BASE + slot as i32), span)?;
-            self.emit_abc(Opcode::StrictEq, cmp, state_reg, tmp, span);
+            self.emit_number(base, f64::from(STATE_JUMP_BASE + slot as i32), span)?;
+            self.emit_abc(Opcode::StrictEq, cmp, state_reg, base, span);
             let skip = self.new_label();
             self.emit_jmp_if_false_label(cmp, skip, span);
             self.emit_finalizer_jump(ctx, slot / 2, slot % 2 == 1, span)?;

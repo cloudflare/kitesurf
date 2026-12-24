@@ -14,7 +14,11 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::super::R;
-use super::super::regexp_cache::{CompiledRegExp, RegExpMatch, ScratchGuard, Steps};
+use super::super::regexp_cache::{
+    CompiledRegExp, PatternScan, RegExpMatch, ScratchGuard, Steps, is_named_group_open,
+    scan_pattern,
+};
+pub(super) use super::super::regexp_cache::read_group_name;
 use super::backtrack::OwnRegex;
 use crate::heap::{CompiledHandle, Heap, RegExpData};
 use crate::parser::RegExpFlags;
@@ -42,6 +46,7 @@ thread_local! {
 pub struct CompiledPattern {
     regress: CompiledRegExp,
     own: Option<OwnRegex>,
+    has_named_groups: bool,
 }
 
 pub(super) enum SimpleExec {
@@ -141,10 +146,7 @@ impl CompiledPattern {
         start: u32,
         scratch: &mut regress::MatchScratch,
     ) -> R<SimpleExec> {
-        if self.own.is_some()
-            || !self.regress.named_groups().is_empty()
-            || self.regress.has_indices()
-        {
+        if self.own.is_some() || self.has_named_groups || self.regress.has_indices() {
             return Ok(SimpleExec::Complex(
                 self.exec_heap_fuel_with_scratch(vm, input, start, scratch)?,
             ));
@@ -410,20 +412,27 @@ fn has_possible_named_group(units: &[u16]) -> bool {
 fn compile_variants(units: &[u16], flags: RegExpFlags) -> R<CompiledPattern> {
     if !has_possible_named_group(units) {
         return Ok(CompiledPattern {
-            regress: CompiledRegExp::compile(units, flags)?,
+            regress: CompiledRegExp::compile_with(units, flags, Vec::new())?,
             own: None,
+            has_named_groups: false,
         });
     }
-    let scan = scan_pattern(units, flags);
-    let rewritten = rewrite_named_group_astral(units, flags, !scan.named.is_empty());
+    let scan = scan_pattern(units, flags.0 & RegExpFlags::UNICODE_SETS != 0);
+    let duplicate = has_duplicate_backref(&scan);
+    let has_named_groups = !scan.named.is_empty();
+    let rewritten = rewrite_named_group_astral(units, flags, has_named_groups);
     let source = rewritten.as_deref().unwrap_or(units);
-    let regress = CompiledRegExp::compile(source, flags)?;
-    let own = if has_duplicate_backref(&scan) {
+    let regress = CompiledRegExp::compile_with(source, flags, scan.named)?;
+    let own = if duplicate {
         OwnRegex::compile(units, flags)?
     } else {
         None
     };
-    Ok(CompiledPattern { regress, own })
+    Ok(CompiledPattern {
+        regress,
+        own,
+        has_named_groups,
+    })
 }
 
 fn is_high_surrogate(unit: u16) -> bool {
@@ -474,13 +483,6 @@ fn rewrite_name(units: &[u16], start: usize, out: &mut Vec<u16>) -> (usize, bool
         out.push(unit);
     }
     (index, changed)
-}
-
-fn is_named_group(units: &[u16], index: usize) -> bool {
-    units.get(index) == Some(&u16::from(b'('))
-        && units.get(index + 1) == Some(&u16::from(b'?'))
-        && units.get(index + 2) == Some(&u16::from(b'<'))
-        && !matches!(units.get(index + 3), Some(&u) if u == u16::from(b'=') || u == u16::from(b'!'))
 }
 
 fn rewrite_named_group_astral(
@@ -534,7 +536,7 @@ fn rewrite_named_group_astral(
             index += 1;
             continue;
         }
-        if is_named_group(units, index) {
+        if is_named_group_open(units, index) {
             out.extend_from_slice(&units[index..index + 3]);
             let (next, name_changed) = rewrite_name(units, index + 3, &mut out);
             changed |= name_changed;
@@ -547,180 +549,14 @@ fn rewrite_named_group_astral(
     changed.then_some(out)
 }
 
-struct ScanResult {
-    named: Vec<(String, u32)>,
-    backrefs: Vec<Backref>,
-}
-
-struct Backref {
-    name: String,
-}
-
-fn has_duplicate_backref(scan: &ScanResult) -> bool {
-    if scan.backrefs.is_empty() || scan.named.len() < 2 {
-        return false;
+fn has_duplicate_backref(scan: &PatternScan) -> bool {
+    let mut names: HashMap<&str, usize> = HashMap::new();
+    for (name, _) in &scan.named {
+        *names.entry(name.as_ref()).or_default() += 1;
     }
-    let mut names: HashMap<&str, Vec<u32>> = HashMap::new();
-    for (name, group) in &scan.named {
-        names.entry(name.as_str()).or_default().push(*group);
-    }
-    scan.backrefs.iter().any(|backref| {
-        names
-            .get(backref.name.as_str())
-            .is_some_and(|groups| groups.len() > 1)
-    })
-}
-
-fn scan_pattern(units: &[u16], flags: RegExpFlags) -> ScanResult {
-    let unicode_sets = flags.0 & RegExpFlags::UNICODE_SETS != 0;
-    let mut named = Vec::new();
-    let mut backrefs = Vec::new();
-    let mut group_count = 0u32;
-    let mut class_depth = 0u32;
-    let mut index = 0usize;
-    while index < units.len() {
-        let unit = units[index];
-        if unit == u16::from(b'\\') {
-            index += 1;
-            if class_depth == 0
-                && units.get(index) == Some(&u16::from(b'k'))
-                && units.get(index + 1) == Some(&u16::from(b'<'))
-            {
-                let (name, next) = read_group_name(units, index + 2);
-                if let Some(name) = name {
-                    backrefs.push(Backref { name });
-                }
-                index = next;
-                continue;
-            }
-            index = (index + 1).min(units.len());
-            continue;
-        }
-        if class_depth > 0 {
-            if unit == u16::from(b']') {
-                class_depth -= 1;
-            } else if unicode_sets && unit == u16::from(b'[') {
-                class_depth += 1;
-            }
-            index += 1;
-            continue;
-        }
-        if unit == u16::from(b'[') {
-            class_depth = 1;
-            index += 1;
-            continue;
-        }
-        if unit != u16::from(b'(') {
-            index += 1;
-            continue;
-        }
-        index += 1;
-        let Some(&next) = units.get(index) else {
-            group_count += 1;
-            continue;
-        };
-        if next != u16::from(b'?') {
-            group_count += 1;
-            continue;
-        }
-        index += 1;
-        if units.get(index) != Some(&u16::from(b'<')) {
-            continue;
-        }
-        if matches!(units.get(index + 1), Some(&u) if u == u16::from(b'=') || u == u16::from(b'!'))
-        {
-            continue;
-        }
-        group_count += 1;
-        let (name, next_index) = read_group_name(units, index + 1);
-        if let Some(name) = name {
-            named.push((name, group_count));
-        }
-        index = next_index;
-    }
-    ScanResult { named, backrefs }
-}
-
-pub(super) fn read_group_name(units: &[u16], start: usize) -> (Option<String>, usize) {
-    let mut out: Vec<u16> = Vec::new();
-    let mut index = start;
-    while index < units.len() {
-        let unit = units[index];
-        index += 1;
-        if unit == u16::from(b'>') {
-            if out.is_empty() {
-                return (None, index);
-            }
-            return (Some(String::from_utf16_lossy(&out)), index);
-        }
-        if unit == u16::from(b'\\') {
-            let (code, next) = decode_name_escape(units, index);
-            if let Some(code) = code {
-                push_code_point(&mut out, code);
-            }
-            index = next;
-            continue;
-        }
-        out.push(unit);
-    }
-    (None, index)
-}
-
-fn push_code_point(out: &mut Vec<u16>, code: u32) {
-    if code <= 0xFFFF {
-        out.push(code as u16);
-        return;
-    }
-    let adjusted = code - 0x1_0000;
-    out.push(0xD800 + ((adjusted >> 10) as u16));
-    out.push(0xDC00 + ((adjusted & 0x3FF) as u16));
-}
-
-fn decode_name_escape(units: &[u16], index: usize) -> (Option<u32>, usize) {
-    if units.get(index) != Some(&u16::from(b'u')) {
-        let next = (index + 1).min(units.len());
-        let code = units.get(index).map(|&unit| u32::from(unit));
-        return (code, next);
-    }
-    let mut cursor = index + 1;
-    let braced = units.get(cursor) == Some(&u16::from(b'{'));
-    if braced {
-        cursor += 1;
-    }
-    let mut value = 0u32;
-    let mut digits = 0u8;
-    let mut overflow = false;
-    while let Some(&unit) = units.get(cursor) {
-        if braced && unit == u16::from(b'}') {
-            cursor += 1;
-            return ((digits > 0 && !overflow).then_some(value), cursor);
-        }
-        let Some(digit) = hex_value(unit) else {
-            break;
-        };
-        value = value.saturating_mul(16).saturating_add(digit);
-        if value > 0x10_FFFF {
-            overflow = true;
-        }
-        digits = digits.saturating_add(1);
-        cursor += 1;
-        if !braced && digits > 4 {
-            return (None, cursor);
-        }
-    }
-    if braced || digits != 4 || overflow {
-        return (None, cursor);
-    }
-    (Some(value), cursor)
-}
-
-fn hex_value(unit: u16) -> Option<u32> {
-    match unit {
-        0x30..=0x39 => Some(u32::from(unit - 0x30)),
-        0x41..=0x46 => Some(u32::from(unit - 0x41 + 10)),
-        0x61..=0x66 => Some(u32::from(unit - 0x61 + 10)),
-        _ => None,
-    }
+    scan.backrefs
+        .iter()
+        .any(|name| names.get(name.as_str()).is_some_and(|&count| count > 1))
 }
 
 #[cfg(test)]

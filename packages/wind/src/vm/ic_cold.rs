@@ -8,7 +8,7 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::{
     IcKind, InlineCache, Opcode, PicEntry, PicTable, decode_a, decode_c, decode_op,
 };
-use crate::error::{ErrorKind, JsError};
+use crate::error::ErrorKind;
 use crate::heap::{ObjectKind, ObjHeader};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
@@ -17,13 +17,9 @@ use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use super::ic::{
     Entered, Found, answered_by_kind, cached_getter, describe, find, may_add, may_have_accessor,
 };
-use super::call::{
-    call_getter, enter_get, enter_get_direct, enter_get_element, enter_getter, enter_set,
-    enter_set_element, enter_setter,
-};
+use super::call::{call_getter, enter_get, enter_get_direct, enter_getter, enter_set, enter_setter};
 use super::call_cold::is_private_atom;
 use super::private_ops::{self, PrivateSite};
-use super::dispatch::bool_value;
 use super::upvalue::creates_on_first_use;
 use super::{OpResult, Vm};
 use super::{exception, property};
@@ -34,7 +30,7 @@ const PIC_CAPACITY: usize = 8;
 mod elements;
 pub(super) use elements::{get_elem_by_name, set_elem_by_name};
 pub(crate) use elements::{get_elem_slow, set_elem_slow};
-use elements::{defines_in_place, set_elsewhere};
+use elements::set_elsewhere;
 
 pub(super) fn load_ic(vm: &Vm, chunk: ChunkId, index: usize) -> Option<InlineCache> {
     let body = vm.chunks.get(chunk)?.as_resident()?;
@@ -49,6 +45,37 @@ pub(super) fn store_ic(vm: &mut Vm, chunk: ChunkId, index: usize, cache: InlineC
         && let Some(slot) = body.ics.get_mut(index)
     {
         *slot = cache;
+    }
+}
+
+fn store_next(vm: &mut Vm, chunk: ChunkId, ic_index: usize, cache: InlineCache) -> InlineCache {
+    store_ic(vm, chunk, ic_index, cache);
+    cache
+}
+
+#[derive(Clone, Copy)]
+struct IcWrite {
+    chunk: ChunkId,
+    index: usize,
+    cache: InlineCache,
+}
+
+impl IcWrite {
+    fn store(self, vm: &mut Vm, cache: InlineCache) -> InlineCache {
+        store_ic(vm, self.chunk, self.index, cache);
+        cache
+    }
+
+    fn once(self, vm: &mut Vm, shape: ShapeId, slot_or_pic: u32, aux: u32) {
+        if self.cache.kind() == IcKind::Uninitialized {
+            let next = InlineCache {
+                shape,
+                slot_or_pic,
+                aux,
+                ..self.cache
+            };
+            self.store(vm, next);
+        }
     }
 }
 
@@ -75,20 +102,12 @@ fn alloc_pic(vm: &mut Vm, chunk: ChunkId, table: &PicTable) -> Option<u32> {
     Some(index)
 }
 
-fn slot_offset(cache: &InlineCache) -> u16 {
-    (cache.slot_or_pic & SLOT_MASK) as u16
-}
-
 fn pack_kind(kind: IcKind) -> u32 {
     kind as u32
 }
 
 fn entry_kind(entry: &PicEntry) -> IcKind {
     IcKind::from_raw((entry.aux & 0xFF) as u8)
-}
-
-fn entry_meta(entry: &PicEntry) -> u32 {
-    entry.aux >> 8
 }
 
 fn make_entry(shape: ShapeId, slot_or_target: u32, aux: u32) -> PicEntry {
@@ -252,171 +271,68 @@ fn describe_get(
     Some(make_entry(header.shape, holder.0, aux))
 }
 
-/// Describes the setter that an assignment has just called. Every write to a dictionary gets
-/// here too, so own data is ruled out before anything that takes longer.
-fn describe_setter(vm: &mut Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> Option<PicEntry> {
-    let own = property::own_private(vm, id, atom);
-    let stored = own.is_some_and(|(flags, _, _)| !flags.is_accessor());
-    if stored || atom == Atom::LENGTH || vm.global_object == Some(id) {
-        return None;
-    }
-    describe_get(vm, id, header, atom).filter(|entry| entry_kind(entry) == IcKind::Accessor)
+#[derive(PartialEq, Eq)]
+enum SetTry {
+    Hit,
+    Miss,
+    Stop,
 }
 
-fn populate_get_ic(vm: &mut Vm, chunk: ChunkId, ic_index: usize, cache: InlineCache, id: ObjectId) {
-    let header = vm.heap.header(id);
-    if let Some(entry) = describe_get(vm, id, header, cache.atom) {
-        let next = add_pic_entry(vm, chunk, cache, entry);
-        store_ic(vm, chunk, ic_index, next);
-    }
-}
-
-fn bump_if_proto(vm: &mut Vm, id: ObjectId) {
-    if vm.heap.header(id).flags & crate::heap::FLAG_IS_PROTO != 0 {
-        vm.heap.shapes.bump_proto_for_object(id);
-    }
-}
-
-fn try_mono_set(
+#[allow(clippy::too_many_arguments)]
+fn try_set_entry(
     vm: &mut Vm,
-    cache: InlineCache,
+    kind: IcKind,
+    aux: u32,
+    slot_or_target: u32,
     id: ObjectId,
     header: ObjHeader,
     value: Value,
+    atom: Atom,
     defines: bool,
-) -> bool {
-    if cache.shape != header.shape {
-        return false;
-    }
-    match cache.kind() {
-        IcKind::OwnInline | IcKind::OwnOverflow => {
-            let Some(slot) = vm.heap.shapes.lookup(header.shape, cache.atom) else {
-                return false;
-            };
-            if slot.flags.is_accessor() || !slot.flags.is_writable() {
-                return false;
+) -> SetTry {
+    match kind {
+        // A read can fill the entry for a property that must not be written.
+        // The first metadata bit says whether this one may be.
+        IcKind::OwnInline | IcKind::OwnOverflow if (aux >> 8) & 1 != 0 => {
+            let offset = (slot_or_target & SLOT_MASK) as u16;
+            if property::write_own_slot(vm, id, offset, value).is_ok() {
+                property::bump_proto_if_needed(vm, id);
+                SetTry::Hit
+            } else {
+                SetTry::Miss
             }
-            let offset = slot_offset(&cache);
-            if property::write_own_slot(vm, id, offset, value).is_err() {
-                return false;
-            }
-            bump_if_proto(vm, id);
-            true
         }
         IcKind::TransitionInline => {
-            let next_shape = ShapeId(cache.slot_or_pic);
-            let offset = cache.aux_meta() as u16;
+            let next_shape = ShapeId(slot_or_target);
+            let offset = (aux >> 8) as u16;
             if header.flags & crate::heap::FLAG_EXTENSIBLE == 0
                 || offset >= u16::from(header.inline_cap)
-                || !super::ic::can_transition(vm, header.kind, header.flags, cache.atom)
             {
-                return false;
+                return SetTry::Miss;
             }
-            if !defines && !may_add(vm, header.proto, cache.atom) {
-                return false;
+            if !super::ic::can_transition(vm, header.kind, header.flags, atom)
+                || (!defines && !may_add(vm, header.proto, atom))
+            {
+                return SetTry::Stop;
             }
             let mut next_header = header;
             next_header.shape = next_shape;
             vm.heap.set_header(id, &next_header);
             if vm.heap.set_inline(id, offset as u8, value) {
-                bump_if_proto(vm, id);
-                return true;
+                property::bump_proto_if_needed(vm, id);
+                SetTry::Hit
+            } else {
+                SetTry::Miss
             }
-            false
         }
-        _ => false,
+        _ => SetTry::Miss,
     }
-}
-
-fn try_pic_set(
-    vm: &mut Vm,
-    table: &PicTable,
-    id: ObjectId,
-    header: ObjHeader,
-    value: Value,
-    atom: crate::atom::Atom,
-    defines: bool,
-) -> bool {
-    for index in 0..usize::from(table.len) {
-        let entry = table.entries[index];
-        if entry.shape != header.shape {
-            continue;
-        }
-        match entry_kind(&entry) {
-            // A read can fill the entry for a property that must not be written.
-            // The first metadata bit says whether this one may be.
-            IcKind::OwnInline | IcKind::OwnOverflow if entry_meta(&entry) & 1 != 0 => {
-                let offset = (entry.slot_or_target & SLOT_MASK) as u16;
-                if property::write_own_slot(vm, id, offset, value).is_ok() {
-                    bump_if_proto(vm, id);
-                    return true;
-                }
-            }
-            IcKind::TransitionInline => {
-                let next_shape = ShapeId(entry.slot_or_target);
-                let offset = entry_meta(&entry) as u16;
-                if header.flags & crate::heap::FLAG_EXTENSIBLE == 0
-                    || offset >= u16::from(header.inline_cap)
-                {
-                    continue;
-                }
-                if !super::ic::can_transition(vm, header.kind, header.flags, atom)
-                    || !defines && !may_add(vm, header.proto, atom)
-                {
-                    return false;
-                }
-                let mut next_header = header;
-                next_header.shape = next_shape;
-                vm.heap.set_header(id, &next_header);
-                if vm.heap.set_inline(id, offset as u8, value) {
-                    bump_if_proto(vm, id);
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 fn is_strict_frame(vm: &Vm) -> bool {
     vm.frames
         .last()
         .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT))
-}
-
-/// Describes the property that an assignment has just added, if that is all it did. A setter
-/// could have added others as well, and a site that skipped to the same shape would lose them.
-fn describe_addition(
-    vm: &Vm,
-    before: ShapeId,
-    before_inline: u8,
-    header: ObjHeader,
-    atom: Atom,
-) -> Option<PicEntry> {
-    if !header.shape.is_dynamic()
-        || header.flags & crate::heap::FLAG_IS_PROTO != 0
-        || super::property_cold::atom_index(vm, atom).is_some()
-    {
-        return None;
-    }
-    let shape = vm.heap.shapes.shape(header.shape)?;
-    let slot = shape.last_slot();
-    if shape.parent() != Some(before)
-        || shape.last_atom() != atom
-        || slot.flags != PropertyFlags::DEFAULT
-    {
-        return None;
-    }
-    let kind = if slot.offset < u16::from(before_inline) {
-        IcKind::TransitionInline
-    } else if matches!(header.kind, ObjectKind::Ordinary | ObjectKind::Array) {
-        IcKind::TransitionOverflow
-    } else {
-        return None;
-    };
-    let aux = pack_kind(kind) | (u32::from(slot.offset) << 8);
-    Some(make_entry(before, header.shape.0, aux))
 }
 
 fn populate_set_ic(
@@ -432,34 +348,56 @@ fn populate_set_ic(
     let atom = cache.atom;
     // A new property of the global object is also a new binding, which only the slow path makes.
     // No other object has a shape like it, so it is enough not to remember any for this one.
-    if vm.global_object != Some(id)
-        && let Some(entry) = describe_addition(vm, before_shape, before_inline, header, atom)
-    {
-        let next = add_pic_entry(vm, chunk, cache, entry);
-        store_ic(vm, chunk, ic_index, next);
-        return next;
+    let can_add = vm.global_object != Some(id)
+        && header.shape.is_dynamic()
+        && header.flags & crate::heap::FLAG_IS_PROTO == 0
+        && super::property_cold::atom_index(vm, atom).is_none();
+    if can_add && let Some(shape) = vm.heap.shapes.shape(header.shape) {
+        let slot = shape.last_slot();
+        let added = shape.parent() == Some(before_shape)
+            && shape.last_atom() == atom
+            && slot.flags == PropertyFlags::DEFAULT;
+        let kind = if slot.offset < u16::from(before_inline) {
+            Some(IcKind::TransitionInline)
+        } else if matches!(header.kind, ObjectKind::Ordinary | ObjectKind::Array) {
+            Some(IcKind::TransitionOverflow)
+        } else {
+            None
+        };
+        if added && let Some(kind) = kind {
+            let aux = pack_kind(kind) | (u32::from(slot.offset) << 8);
+            let entry = make_entry(before_shape, header.shape.0, aux);
+            let next = add_pic_entry(vm, chunk, cache, entry);
+            return store_next(vm, chunk, ic_index, next);
+        }
     }
     if let Some((kind, slot, writable)) = describe_own_get(vm, id, header, atom) {
-        let entry_aux = pack_kind(kind) | if writable { 1 << 8 } else { 0 };
-        if cache.kind() == IcKind::Uninitialized
-            || (cache.kind() == IcKind::TransitionInline && cache.shape == before_shape)
-        {
-            let mut next = cache;
-            next.shape = header.shape;
-            next.slot_or_pic = slot;
-            next.aux = entry_aux;
-            store_ic(vm, chunk, ic_index, next);
-            return next;
+        let aux = pack_kind(kind) | (u32::from(writable) << 8);
+        let mono = cache.kind() == IcKind::Uninitialized
+            || (cache.kind() == IcKind::TransitionInline && cache.shape == before_shape);
+        if mono {
+            let next = InlineCache {
+                shape: header.shape,
+                slot_or_pic: slot,
+                aux,
+                ..cache
+            };
+            return store_next(vm, chunk, ic_index, next);
         }
-        let entry = make_entry(header.shape, slot, entry_aux);
+        let entry = make_entry(header.shape, slot, aux);
         let next = add_pic_entry(vm, chunk, cache, entry);
-        store_ic(vm, chunk, ic_index, next);
-        return next;
+        return store_next(vm, chunk, ic_index, next);
     }
-    if let Some(entry) = describe_setter(vm, id, header, atom) {
+    let stored =
+        property::own_private(vm, id, atom).is_some_and(|(flags, _, _)| !flags.is_accessor());
+    if !stored
+        && atom != Atom::LENGTH
+        && vm.global_object != Some(id)
+        && let Some(entry) =
+            describe_get(vm, id, header, atom).filter(|entry| entry_kind(entry) == IcKind::Accessor)
+    {
         let next = add_pic_entry(vm, chunk, cache, entry);
-        store_ic(vm, chunk, ic_index, next);
-        return next;
+        return store_next(vm, chunk, ic_index, next);
     }
     if header.shape == ShapeId::DICT
         && vm.global_object != Some(id)
@@ -473,17 +411,85 @@ fn populate_set_ic(
             aux: pack_kind(IcKind::Dictionary),
             ..cache
         };
-        store_ic(vm, chunk, ic_index, next);
-        return next;
+        return store_next(vm, chunk, ic_index, next);
     }
     cache
 }
 
-pub(super) fn error_outcome(vm: &mut Vm, instr_pc: u32, error: JsError) -> OpResult {
-    exception::raise_error(vm, instr_pc, error)
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn prop_ic_common(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    chunk: Option<ChunkId>,
+    ic_index: usize,
+    obj: Value,
+    instr_pc: u32,
+    dest: u8,
+    live: bool,
+) -> OpResult {
+    super::call::store_pc(vm, instr_pc + 1);
+    if live {
+        // Getters can read each other without a single call, and setters can assign to each other.
+        vm.safe_point(host);
+    }
+    let chunk = match chunk {
+        Some(chunk) => chunk,
+        None => match vm.top_frame() {
+            Some(frame) => frame.chunk,
+            None => return OpResult::Unhandled,
+        },
+    };
+    let Some(cache) = load_ic(vm, chunk, ic_index) else {
+        return exception::throw(
+            vm,
+            instr_pc,
+            ErrorKind::InternalError,
+            "inline cache index out of range",
+        );
+    };
+    if live && cache.aux == IcKind::Accessor as u32 && cache.slot_or_pic < super::ic::GETTER_SLOTS {
+        let reg_end = vm.frames.last().map_or(0, |frame| frame.reg_end as usize);
+        if super::call::enter_fast_getter(vm, cache, obj, dest, reg_end) {
+            return OpResult::Caught;
+        }
+    }
+    if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
+        return private_ops::read(vm, host, site, obj, live.then_some(dest));
+    }
+    if live
+        && let Some(id) = obj.as_object()
+        && let (ObjectKind::Proxy, payload) = vm.heap.kind_payload_of(id)
+        && let Some(result) = enter_get_direct(vm, obj, payload, cache.atom, dest, instr_pc + 1)
+    {
+        return result;
+    }
+    let entered = if may_have_accessor(cache.aux) {
+        if live {
+            match enter_getter(vm, host, cache, obj, dest, instr_pc, chunk, ic_index) {
+                Entered::Entered => return OpResult::Caught,
+                Entered::Done(result) => return result,
+                other => other,
+            }
+        } else {
+            cached_getter(vm, cache, obj).map_or(Entered::Absent, Entered::Failed)
+        }
+    } else {
+        Entered::Absent
+    };
+    get_prop_ic_with(
+        vm,
+        host,
+        chunk,
+        ic_index,
+        cache,
+        obj,
+        instr_pc,
+        entered,
+        live.then_some(dest),
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Reads a property for `GetPropIc`. A getter may have become the top frame, and `Caught` lets
 /// the loop continue there.
 #[inline(always)]
@@ -494,48 +500,16 @@ pub(crate) fn read_prop_ic(
     obj: Value,
     pc: u32,
 ) -> OpResult {
-    let Some(caller) = vm.frames.last_mut() else {
-        return OpResult::Unhandled;
-    };
-    caller.pc = pc + 1;
-    let (chunk, reg_end) = (caller.chunk, caller.reg_end as usize);
-    // Getters can read each other without a single call, and setters can assign to each other. All
-    // that this needs is still in the registers of the instruction.
-    vm.safe_point(host);
-    let ic_index = usize::from(decode_c(word));
-    let dest = decode_a(word);
-    let Some(cache) = load_ic(vm, chunk, ic_index) else {
-        return error_outcome(
-            vm,
-            pc,
-            JsError::new(ErrorKind::InternalError, "inline cache index out of range"),
-        );
-    };
-    if cache.aux == IcKind::Accessor as u32
-        && cache.slot_or_pic < super::ic::GETTER_SLOTS
-        && super::call::enter_fast_getter(vm, cache, obj, dest, reg_end)
-    {
-        return OpResult::Caught;
-    }
-    if let Some(site) = PrivateSite::of(cache, chunk, ic_index, pc) {
-        return private_ops::read(vm, host, site, obj, Some(dest));
-    }
-    if let Some(id) = obj.as_object()
-        && let (ObjectKind::Proxy, payload) = vm.heap.kind_payload_of(id)
-        && let Some(result) = enter_get_direct(vm, obj, payload, cache.atom, dest, pc + 1)
-    {
-        return result;
-    }
-    let e = if may_have_accessor(cache.aux) {
-        match enter_getter(vm, host, cache, obj, dest, pc, chunk, ic_index) {
-            Entered::Entered => return OpResult::Caught,
-            Entered::Done(result) => return result,
-            other => other,
-        }
-    } else {
-        Entered::Absent
-    };
-    get_prop_ic_with(vm, host, chunk, ic_index, cache, obj, pc, e, Some(dest))
+    prop_ic_common(
+        vm,
+        host,
+        None,
+        usize::from(decode_c(word)),
+        obj,
+        pc,
+        decode_a(word),
+        true,
+    )
 }
 
 pub(crate) fn get_prop_ic(
@@ -546,24 +520,7 @@ pub(crate) fn get_prop_ic(
     obj: Value,
     pc: u32,
 ) -> OpResult {
-    super::call::store_pc(vm, pc + 1);
-    let cache = load_ic(vm, chunk, ic_index);
-    if let Some(site) = cache.and_then(|c| PrivateSite::of(c, chunk, ic_index, pc)) {
-        return private_ops::read(vm, host, site, obj, None);
-    }
-    let Some(cache) = cache else {
-        return error_outcome(
-            vm,
-            pc,
-            JsError::new(ErrorKind::InternalError, "inline cache index out of range"),
-        );
-    };
-    let e = if may_have_accessor(cache.aux) {
-        cached_getter(vm, cache, obj).map_or(Entered::Absent, Entered::Failed)
-    } else {
-        Entered::Absent
-    };
-    get_prop_ic_with(vm, host, chunk, ic_index, cache, obj, pc, e, None)
+    prop_ic_common(vm, host, Some(chunk), ic_index, obj, pc, 0, false)
 }
 
 fn primitive_member_kind(vm: &Vm, obj: Value, atom: Atom) -> Option<IcKind> {
@@ -590,31 +547,25 @@ fn get_prop_ic_with(
 ) -> OpResult {
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::ReadMiss);
+    let ic = IcWrite {
+        chunk,
+        index: ic_index,
+        cache,
+    };
     if let Some(id) = obj.as_string()
         && cache.atom == Atom::LENGTH
     {
         // Replacing another entry here would discard it each time a site alternates between
         // strings and arrays. The array entry already names `length`, so it serves both.
-        if cache.kind() == IcKind::Uninitialized {
-            let mut next = cache;
-            next.shape = ShapeId::EMPTY;
-            next.slot_or_pic = 0;
-            next.aux = pack_kind(IcKind::StringLength);
-            store_ic(vm, chunk, ic_index, next);
-        }
+        ic.once(vm, ShapeId::EMPTY, 0, pack_kind(IcKind::StringLength));
         let length = vm.heap.strings.len(id);
         return OpResult::Value(Value::from_number(f64::from(length)));
     }
-    if let Some(id) = obj.as_object() {
+    let id = obj.as_object();
+    if let Some(id) = id {
         let header = vm.heap.header(id);
         if header.kind == ObjectKind::Host {
-            if cache.kind() == IcKind::Uninitialized {
-                let mut next = cache;
-                next.shape = header.shape;
-                next.slot_or_pic = 0;
-                next.aux = pack_kind(IcKind::HostDirect);
-                store_ic(vm, chunk, ic_index, next);
-            }
+            ic.once(vm, header.shape, 0, pack_kind(IcKind::HostDirect));
             return match host.host_get_prop(vm, header.host_handle(), obj, cache.atom) {
                 Ok(value) => OpResult::Value(value),
                 Err(error) => exception::raise_error(vm, instr_pc, error),
@@ -633,18 +584,17 @@ fn get_prop_ic_with(
         if let Entered::Failed(getter) = entered {
             return call_getter(vm, host, getter, obj, instr_pc);
         }
-        return match property::get_property(vm, host, obj, cache.atom) {
-            Ok(value) => {
-                let fresh = load_ic(vm, chunk, ic_index).unwrap_or(cache);
-                populate_get_ic(vm, chunk, ic_index, fresh, id);
-                OpResult::Value(value)
-            }
-            Err(error) => exception::raise_error(vm, instr_pc, error),
-        };
     }
     match property::get_property(vm, host, obj, cache.atom) {
         Ok(value) => {
-            if cache.kind() == IcKind::Uninitialized
+            if let Some(id) = id {
+                let fresh = load_ic(vm, chunk, ic_index).unwrap_or(cache);
+                let header = vm.heap.header(id);
+                if let Some(entry) = describe_get(vm, id, header, fresh.atom) {
+                    let next = add_pic_entry(vm, chunk, fresh, entry);
+                    ic.store(vm, next);
+                }
+            } else if cache.kind() == IcKind::Uninitialized
                 && let Some(kind) = primitive_member_kind(vm, obj, cache.atom)
             {
                 let mut next = cache;
@@ -673,10 +623,11 @@ pub(crate) fn set_prop_ic(
     };
     let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
-        return error_outcome(
+        return exception::throw(
             vm,
             instr_pc,
-            JsError::new(ErrorKind::InternalError, "inline cache index out of range"),
+            ErrorKind::InternalError,
+            "inline cache index out of range",
         );
     };
     let defines = decode_op(word) == Opcode::DefinePropIc;
@@ -698,7 +649,9 @@ pub(crate) fn set_prop_ic(
     };
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::WriteMiss);
-    if defines && !defines_in_place(vm, target, cache.atom) {
+    let target_id = target.as_object();
+    let in_place = !defines || elements::defines_in_place(vm, target, cache.atom);
+    if defines && !in_place {
         let key = property::atom_key_value(vm, cache.atom);
         let flags = PropertyFlags::DEFAULT.0;
         return match super::reflect_api::define_member(vm, host, target, key, value, flags) {
@@ -706,7 +659,7 @@ pub(crate) fn set_prop_ic(
             Err(error) => exception::raise_error(vm, instr_pc, error),
         };
     }
-    if let Some(id) = target.as_object() {
+    if let Some(id) = target_id {
         let header = vm.heap.header(id);
         if header.kind == ObjectKind::Proxy
             && let Some(result) = enter_set(vm, target, cache.atom, value, instr_pc + 1)
@@ -725,11 +678,53 @@ pub(crate) fn set_prop_ic(
                 Err(error) => exception::raise_error(vm, instr_pc, error),
             };
         }
-        let hit = match cache.kind() {
-            IcKind::Polymorphic => load_pic(vm, chunk, cache.slot_or_pic).is_some_and(|table| {
-                try_pic_set(vm, &table, id, header, value, cache.atom, defines)
-            }),
-            _ => try_mono_set(vm, cache, id, header, value, defines),
+        let hit = if cache.kind() != IcKind::Polymorphic {
+            if cache.shape != header.shape {
+                false
+            } else {
+                let result = try_set_entry(
+                    vm,
+                    cache.kind(),
+                    cache.aux,
+                    cache.slot_or_pic,
+                    id,
+                    header,
+                    value,
+                    cache.atom,
+                    defines,
+                );
+                result == SetTry::Hit
+            }
+        } else if let Some(table) = load_pic(vm, chunk, cache.slot_or_pic) {
+            let mut hit = false;
+            for index in 0..usize::from(table.len) {
+                let entry = &table.entries[index];
+                if entry.shape != header.shape {
+                    continue;
+                }
+                let result = try_set_entry(
+                    vm,
+                    entry_kind(entry),
+                    entry.aux,
+                    entry.slot_or_target,
+                    id,
+                    header,
+                    value,
+                    cache.atom,
+                    defines,
+                );
+                match result {
+                    SetTry::Hit => {
+                        hit = true;
+                        break;
+                    }
+                    SetTry::Stop => break,
+                    SetTry::Miss => {}
+                }
+            }
+            hit
+        } else {
+            false
         };
         if hit {
             if super::cold_ops::is_global_object(vm, target) {

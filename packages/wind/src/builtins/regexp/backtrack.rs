@@ -5,10 +5,9 @@
 //! Small backtracking engine used when duplicate named groups need dynamic backrefs.
 
 use std::collections::HashMap;
-use std::ops::Range;
 use std::rc::Rc;
 
-use super::super::regexp_cache::RegExpMatch;
+use super::super::regexp_cache::{RegExpMatch, is_line_terminator_unit, make_match};
 use crate::error::{ErrorKind, JsError};
 use crate::parser::RegExpFlags;
 
@@ -34,7 +33,7 @@ pub struct OwnRegex {
     flags: RegExpFlags,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum Inst {
     Char(u16),
     Any,
@@ -97,7 +96,7 @@ impl OwnRegex {
             named: Vec::new(),
             nesting_limit: false,
         };
-        let root = match parser.parse_pattern() {
+        let root = match parser.parse_alt() {
             Some(root) => root,
             None if parser.nesting_limit => return Err(nesting_error()),
             None => return Ok(None),
@@ -108,7 +107,7 @@ impl OwnRegex {
         let mut lookup: HashMap<&str, Vec<usize>> = HashMap::new();
         for (name, index) in &parser.named {
             lookup
-                .entry(name.as_str())
+                .entry(name.as_ref())
                 .or_default()
                 .push(*index as usize);
         }
@@ -126,16 +125,11 @@ impl OwnRegex {
         if compiler.push(Inst::Match).is_none() {
             return Ok(None);
         }
-        let named_groups: Vec<(Box<str>, u32)> = parser
-            .named
-            .into_iter()
-            .map(|(name, index)| (name.into_boxed_str(), index))
-            .collect();
         Ok(Some(Self {
             insts: compiler.insts,
             group_count: parser.groups,
             slot_count: compiler.slots,
-            named_groups: named_groups.into(),
+            named_groups: parser.named.into(),
             flags,
         }))
     }
@@ -198,11 +192,10 @@ impl OwnRegex {
                 restore_caps(caps, &mut trail);
                 return (None, used, false);
             };
-            let inst = inst.clone();
             let mut ok = true;
             match inst {
                 Inst::Char(expected) => {
-                    if pos < len && input[pos] == expected {
+                    if pos < len && input[pos] == *expected {
                         pos += 1;
                         pc += 1;
                     } else {
@@ -210,7 +203,7 @@ impl OwnRegex {
                     }
                 }
                 Inst::Any => {
-                    if pos < len && (dot_all || !is_line_terminator(input[pos])) {
+                    if pos < len && (dot_all || !is_line_terminator_unit(input[pos])) {
                         pos += 1;
                         pc += 1;
                     } else {
@@ -218,27 +211,27 @@ impl OwnRegex {
                     }
                 }
                 Inst::Start => {
-                    if pos == 0 || (multiline && is_line_terminator(input[pos - 1])) {
+                    if pos == 0 || (multiline && is_line_terminator_unit(input[pos - 1])) {
                         pc += 1;
                     } else {
                         ok = false;
                     }
                 }
                 Inst::End => {
-                    if pos == len || (multiline && is_line_terminator(input[pos])) {
+                    if pos == len || (multiline && is_line_terminator_unit(input[pos])) {
                         pc += 1;
                     } else {
                         ok = false;
                     }
                 }
                 Inst::SaveStart(group) => {
-                    let slot = group - 1;
+                    let slot = *group - 1;
                     trail.push((slot, caps[slot]));
                     caps[slot] = Some((pos, pos));
                     pc += 1;
                 }
                 Inst::SaveEnd(group) => {
-                    let slot = group - 1;
+                    let slot = *group - 1;
                     let old = caps[slot];
                     trail.push((slot, old));
                     if let Some((begin, _)) = old {
@@ -247,14 +240,14 @@ impl OwnRegex {
                     pc += 1;
                 }
                 Inst::Clear(first, last) => {
-                    let extra = (last - first) as u64;
+                    let extra = (*last - *first) as u64;
                     if remaining < extra {
                         restore_caps(caps, &mut trail);
                         return (None, used.saturating_add(remaining), true);
                     }
                     remaining -= extra;
                     used += extra;
-                    for group in first..=last {
+                    for group in *first..=*last {
                         let slot = group - 1;
                         if caps[slot].is_some() {
                             trail.push((slot, caps[slot]));
@@ -264,23 +257,24 @@ impl OwnRegex {
                     pc += 1;
                 }
                 Inst::Enter(slot) => {
+                    let slot = *slot;
                     trail.push((slot, caps[slot]));
                     caps[slot] = Some((pos, pos));
                     pc += 1;
                 }
                 Inst::Moved(slot) => {
-                    ok = caps[slot] != Some((pos, pos));
+                    ok = caps[*slot] != Some((pos, pos));
                     pc += 1;
                 }
                 Inst::Split(first, second) => {
                     choices.push(Choice {
-                        pc: second,
+                        pc: *second,
                         pos,
                         trail_len: trail.len(),
                     });
-                    pc = first;
+                    pc = *first;
                 }
-                Inst::Jmp(target) => pc = target,
+                Inst::Jmp(target) => pc = *target,
                 Inst::Backref(groups) => {
                     let captured = groups
                         .iter()
@@ -344,26 +338,17 @@ impl OwnRegex {
         end: usize,
         caps: &[Option<(usize, usize)>],
     ) -> RegExpMatch {
-        let range = start as u32..end as u32;
-        let captures: Vec<Option<Range<u32>>> = caps
+        let captures = caps
             .iter()
             .take(self.group_count)
             .map(|&capture| capture.map(|(begin, finish)| begin as u32..finish as u32))
             .collect();
-        let indices = if self.flags.0 & FLAG_HAS_INDICES != 0 {
-            let mut spans = Vec::with_capacity(captures.len() + 1);
-            spans.push(Some(range.clone()));
-            spans.extend(captures.iter().cloned());
-            Some(spans.into_boxed_slice())
-        } else {
-            None
-        };
-        RegExpMatch {
-            range,
+        make_match(
+            start as u32..end as u32,
             captures,
-            named_groups: Rc::clone(&self.named_groups),
-            indices,
-        }
+            Rc::clone(&self.named_groups),
+            self.flags.0 & FLAG_HAS_INDICES != 0,
+        )
     }
 }
 
@@ -382,15 +367,11 @@ struct Choice {
     trail_len: usize,
 }
 
-fn is_line_terminator(unit: u16) -> bool {
-    matches!(unit, 0x000A | 0x000D | 0x2028 | 0x2029)
-}
-
 struct Parser<'a> {
     units: &'a [u16],
     pos: usize,
     groups: usize,
-    named: Vec<(String, u32)>,
+    named: Vec<(Box<str>, u32)>,
     nesting_limit: bool,
 }
 
@@ -415,12 +396,13 @@ impl Parser<'_> {
         Some(unit)
     }
 
-    fn parse_pattern(&mut self) -> Option<Node> {
-        let node = self.parse_alt()?;
-        if self.pos != self.units.len() {
-            return None;
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.peek() == Some(u16::from(byte)) {
+            self.pos += 1;
+            true
+        } else {
+            false
         }
-        Some(node)
     }
 
     fn parse_alt(&mut self) -> Option<Node> {
@@ -428,10 +410,9 @@ impl Parser<'_> {
         let mut alternatives = Vec::new();
         loop {
             alternatives.push(self.parse_seq()?);
-            if self.peek() != Some(u16::from(b'|')) {
+            if !self.eat(b'|') {
                 break;
             }
-            self.pos += 1;
         }
         if alternatives.len() == 1 {
             return alternatives.pop();
@@ -461,28 +442,17 @@ impl Parser<'_> {
         let Some(next_unit) = self.peek() else {
             return Some(atom);
         };
-        let quantifier = match next_unit {
-            unit if unit == u16::from(b'*') => {
-                self.pos += 1;
-                (0, None)
-            }
-            unit if unit == u16::from(b'+') => {
-                self.pos += 1;
-                (1, None)
-            }
-            unit if unit == u16::from(b'?') => {
-                self.pos += 1;
-                (0, Some(1))
-            }
-            unit if unit == u16::from(b'{') => self.parse_braces()?,
+        let quantifier = match u8::try_from(next_unit).ok() {
+            Some(b'*') => (0, None),
+            Some(b'+') => (1, None),
+            Some(b'?') => (0, Some(1)),
+            Some(b'{') => self.parse_braces()?,
             _ => return Some(atom),
         };
-        let greedy = if self.peek() == Some(u16::from(b'?')) {
+        if next_unit != u16::from(b'{') {
             self.pos += 1;
-            false
-        } else {
-            true
-        };
+        }
+        let greedy = !self.eat(b'?');
         let (min, max) = quantifier;
         if max.is_some_and(|max| max < min) {
             return None;
@@ -507,23 +477,19 @@ impl Parser<'_> {
         if min > MAX_REPEAT {
             return None;
         }
-        if self.peek() == Some(u16::from(b'}')) {
-            self.pos += 1;
+        if self.eat(b'}') {
             return Some((min, Some(min)));
         }
-        if self.peek() != Some(u16::from(b',')) {
+        if !self.eat(b',') {
             return None;
         }
-        self.pos += 1;
-        if self.peek() == Some(u16::from(b'}')) {
-            self.pos += 1;
+        if self.eat(b'}') {
             return Some((min, None));
         }
         let max = self.parse_decimal()?;
-        if max > MAX_REPEAT || self.peek() != Some(u16::from(b'}')) {
+        if max > MAX_REPEAT || !self.eat(b'}') {
             return None;
         }
-        self.pos += 1;
         Some((min, Some(max)))
     }
 
@@ -531,14 +497,18 @@ impl Parser<'_> {
         let mut value = 0u32;
         let mut digits = 0u8;
         while let Some(unit) = self.peek() {
-            if !(u16::from(b'0')..=u16::from(b'9')).contains(&unit) {
+            let Some(digit) = u8::try_from(unit)
+                .ok()
+                .and_then(|byte| byte.checked_sub(b'0'))
+                .filter(|&digit| digit < 10)
+            else {
                 break;
-            }
-            digits = digits.checked_add(1)?;
+            };
+            digits += 1;
             if digits > 3 {
                 return None;
             }
-            value = value * 10 + u32::from(unit - u16::from(b'0'));
+            value = value * 10 + u32::from(digit);
             self.pos += 1;
         }
         (digits > 0).then_some(value)
@@ -546,78 +516,57 @@ impl Parser<'_> {
 
     fn parse_atom(&mut self) -> Option<Node> {
         let unit = self.bump()?;
-        match unit {
-            unit if unit == u16::from(b'^') => Some(Node::Start),
-            unit if unit == u16::from(b'$') => Some(Node::End),
-            unit if unit == u16::from(b'.') => Some(Node::Any),
-            unit if unit == u16::from(b'(') => self.parse_group(),
-            unit if unit == u16::from(b'\\') => self.parse_escape(),
-            unit if unit == u16::from(b'[')
-                || unit == u16::from(b'*')
-                || unit == u16::from(b'+')
-                || unit == u16::from(b'?')
-                || unit == u16::from(b'{')
-                || unit == u16::from(b')') =>
-            {
-                None
-            }
-            other => Some(Node::Char(other)),
+        let Ok(byte) = u8::try_from(unit) else {
+            return Some(Node::Char(unit));
+        };
+        match byte {
+            b'^' => Some(Node::Start),
+            b'$' => Some(Node::End),
+            b'.' => Some(Node::Any),
+            b'(' => self.parse_group(),
+            b'\\' => self.parse_escape(),
+            b'[' | b'*' | b'+' | b'?' | b'{' | b')' => None,
+            _ => Some(Node::Char(unit)),
         }
     }
 
     fn parse_group(&mut self) -> Option<Node> {
-        if self.peek() != Some(u16::from(b'?')) {
+        let index = if self.eat(b'?') {
+            match u8::try_from(self.bump()?).ok()? {
+                b':' => None,
+                b'<' => {
+                    if matches!(
+                        self.peek(),
+                        Some(u) if u == u16::from(b'=') || u == u16::from(b'!')
+                    ) {
+                        return None;
+                    }
+                    let (name, next) = super::engine::read_group_name(self.units, self.pos);
+                    let name = name?;
+                    self.pos = next;
+                    self.groups += 1;
+                    self.named.push((name.into(), self.groups as u32));
+                    Some(self.groups)
+                }
+                _ => return None,
+            }
+        } else {
             self.groups += 1;
-            let index = self.groups;
-            let body = self.parse_alt()?;
-            if self.bump() != Some(u16::from(b')')) {
-                return None;
-            }
-            return Some(Node::Group {
-                index: Some(index),
-                body: Box::new(body),
-            });
+            Some(self.groups)
+        };
+        let body = self.parse_alt()?;
+        if !self.eat(b')') {
+            return None;
         }
-        self.pos += 1;
-        match self.bump()? {
-            unit if unit == u16::from(b':') => {
-                let body = self.parse_alt()?;
-                if self.bump() != Some(u16::from(b')')) {
-                    return None;
-                }
-                Some(Node::Group {
-                    index: None,
-                    body: Box::new(body),
-                })
-            }
-            unit if unit == u16::from(b'<') => {
-                if matches!(self.peek(), Some(u) if u == u16::from(b'=') || u == u16::from(b'!')) {
-                    return None;
-                }
-                let (name, next) = super::engine::read_group_name(self.units, self.pos);
-                let name = name?;
-                self.pos = next;
-                self.groups += 1;
-                let index = self.groups;
-                self.named.push((name, index as u32));
-                let body = self.parse_alt()?;
-                if self.bump() != Some(u16::from(b')')) {
-                    return None;
-                }
-                Some(Node::Group {
-                    index: Some(index),
-                    body: Box::new(body),
-                })
-            }
-            _ => None,
-        }
+        Some(Node::Group {
+            index,
+            body: Box::new(body),
+        })
     }
 
     fn parse_escape(&mut self) -> Option<Node> {
-        if self.peek() == Some(u16::from(b'k'))
-            && self.units.get(self.pos + 1) == Some(&u16::from(b'<'))
-        {
-            let (name, next) = super::engine::read_group_name(self.units, self.pos + 2);
+        if self.eat(b'k') && self.eat(b'<') {
+            let (name, next) = super::engine::read_group_name(self.units, self.pos);
             let name = name?;
             self.pos = next;
             return Some(Node::Backref(name));
@@ -659,20 +608,19 @@ impl Compiler {
             }
             Node::Alt(alternatives) => {
                 let mut jumps = Vec::new();
-                for (index, alternative) in alternatives.iter().enumerate() {
-                    if index + 1 == alternatives.len() {
+                if let Some((last, rest)) = alternatives.split_last() {
+                    for alternative in rest {
+                        let split = self.insts.len();
+                        self.push(Inst::Split(0, 0))?;
+                        let first = self.insts.len();
                         self.emit(alternative, lookup)?;
-                        break;
+                        let jump = self.insts.len();
+                        self.push(Inst::Jmp(0))?;
+                        jumps.push(jump);
+                        let second = self.insts.len();
+                        self.insts[split] = Inst::Split(first, second);
                     }
-                    let split = self.insts.len();
-                    self.push(Inst::Split(0, 0))?;
-                    let first = self.insts.len();
-                    self.emit(alternative, lookup)?;
-                    let jump = self.insts.len();
-                    self.push(Inst::Jmp(0))?;
-                    jumps.push(jump);
-                    let second = self.insts.len();
-                    self.insts[split] = Inst::Split(first, second);
+                    self.emit(last, lookup)?;
                 }
                 let end = self.insts.len();
                 for jump in jumps {
@@ -695,9 +643,6 @@ impl Compiler {
                 greedy,
                 clear,
             } => {
-                if *min > MAX_REPEAT || max.is_some_and(|max| max > MAX_REPEAT) {
-                    return None;
-                }
                 for _ in 0..*min {
                     self.emit_clear(*clear)?;
                     self.emit(body, lookup)?;

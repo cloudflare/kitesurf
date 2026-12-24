@@ -11,6 +11,7 @@ use crate::value::ChunkId;
 
 /// Byte offset of the instruction before `pc` in `chunk_id`.
 /// Returns 0 when the chunk body is no longer resident.
+#[optimize(size)]
 pub(crate) fn source_offset_at(chunks: &ChunkArena, chunk_id: ChunkId, pc: u32) -> u32 {
     let Some(chunk) = chunks.get(chunk_id) else {
         return 0;
@@ -30,6 +31,7 @@ pub(crate) fn source_offset_at(chunks: &ChunkArena, chunk_id: ChunkId, pc: u32) 
 
 /// V8 reports the property of `a.b`, not the start of the expression. `new a.b` is reported at
 /// `new`.
+#[optimize(size)]
 fn property_start(text: &str) -> usize {
     let is_name = |c: char| c == '$' || c == '_' || c == '#' || c.is_alphanumeric();
     let object = text.trim_end_matches(is_name);
@@ -62,6 +64,7 @@ pub(super) struct SourceTable {
 }
 
 impl SourceTables {
+    #[optimize(size)]
     pub(super) fn of(&mut self, source: &Arc<str>) -> &SourceTable {
         let known = self
             .0
@@ -78,12 +81,14 @@ impl SourceTables {
     }
 
     /// Lets go of the sources that nothing else holds.
+    #[optimize(size)]
     pub(crate) fn drop_unused(&mut self) {
         self.0.retain(|table| Arc::strong_count(&table.source) > 1);
     }
 }
 
 impl SourceTable {
+    #[optimize(size)]
     fn new(source: &Arc<str>) -> Self {
         let mut units = Vec::new();
         if !source.is_ascii() {
@@ -102,6 +107,7 @@ impl SourceTable {
     }
 
     /// The line and the column in UTF-16 units of byte `offset`, both from 1.
+    #[optimize(size)]
     pub(super) fn locate(&self, offset: u32) -> (usize, usize) {
         let line = self.starts.partition_point(|&start| start <= offset);
         let start = line
@@ -112,6 +118,7 @@ impl SourceTable {
         (line + 1, column + 1)
     }
 
+    #[optimize(size)]
     fn units_before(&self, offset: usize) -> usize {
         let bytes = self.source.as_bytes();
         let offset = offset.min(bytes.len());
@@ -127,12 +134,14 @@ impl SourceTable {
 }
 
 /// Counts a character at its first byte, so a block may begin inside one.
+#[optimize(size)]
 fn utf16_units(bytes: &[u8]) -> u32 {
     let units = |&byte: &u8| u32::from(byte & 0xC0 != 0x80) + u32::from(byte >= 0xF0);
     bytes.iter().map(units).sum()
 }
 
 /// The name that a script gives itself with `//# sourceURL=` near its end.
+#[optimize(size)]
 fn source_url_comment(source: &str) -> Option<&str> {
     let tail = &source[source.ceil_char_boundary(source.len().saturating_sub(1024))..];
     let start = ["//# sourceURL=", "//@ sourceURL="]
@@ -145,6 +154,7 @@ fn source_url_comment(source: &str) -> Option<&str> {
 }
 
 /// Where each line after the first begins.
+#[optimize(size)]
 fn line_starts(source: &str) -> impl Iterator<Item = u32> + '_ {
     let bytes = source.as_bytes();
     let ends = (0..bytes.len()).filter(move |&at| match bytes[at] {

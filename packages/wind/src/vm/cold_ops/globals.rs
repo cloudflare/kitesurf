@@ -16,6 +16,7 @@ use crate::module::namespace::is_module_slot;
 use crate::value::Value;
 use crate::vm::Vm;
 
+#[optimize(size)]
 fn atom_at(vm: &mut Vm, index: u16) -> Result<Atom, JsError> {
     let chunk = top_chunk(vm);
     let chunk = chunk.ok_or_else(|| JsError::new(ErrorKind::InternalError, "no active frame"))?;
@@ -24,6 +25,7 @@ fn atom_at(vm: &mut Vm, index: u16) -> Result<Atom, JsError> {
 
 /// Runs `GetGlobalIc`, and `GetGlobalSlot` when its slot is empty. An emptied slot still has
 /// the name of its binding, which may be in another slot by now.
+#[optimize(size)]
 pub(in crate::vm) fn read_global(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -67,6 +69,7 @@ pub(in crate::vm) fn read_global(
 
 /// Runs `SetGlobalIc`, and `SetGlobalSlot` when its slot cannot take the value. `index` is the
 /// index of the name in the running chunk.
+#[optimize(size)]
 pub(in crate::vm) fn write_global(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -100,6 +103,7 @@ pub(in crate::vm) fn write_global(
     }
 }
 
+#[optimize(size)]
 fn store(vm: &mut Vm, atom: Atom, slot: u16, value: Value) -> bool {
     if direct_eval::is_constant_global(vm, atom) {
         return false;

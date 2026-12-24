@@ -35,16 +35,17 @@ pub(super) fn create_plain(
     saved.push(this);
     saved.extend_from_slice(args);
     saved.resize(size, Value::UNDEFINED);
-    let roots = vm.enter_roots();
+    let mut header = ObjHeader::new(ObjectKind::Generator);
+    header.proto = Some(proto);
+    let base = vm.enter_roots();
     vm.root_temp(Value::from_object(closure));
     vm.root_temp(this);
     for &value in args {
         vm.root_temp(value);
     }
-    let mut header = ObjHeader::new(ObjectKind::Generator);
-    header.proto = Some(proto);
     let id = vm.rooted_alloc_object(SlabClass::Class0, header);
-    vm.exit_roots(roots);
+    let value = Value::from_object(id);
+    vm.root_temp(value);
     let payload = vm.heap.generators.alloc_raw(GeneratorData {
         argc,
         closure: Some(closure),
@@ -52,7 +53,8 @@ pub(super) fn create_plain(
         ..GeneratorData::default()
     });
     vm.heap.set_payload(id, u64::from(payload));
-    Some(Value::from_object(id))
+    vm.exit_roots(base);
+    Some(value)
 }
 
 /// Remembers the original methods that generators have or inherit, for the steps and loops

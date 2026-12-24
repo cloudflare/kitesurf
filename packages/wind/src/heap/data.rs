@@ -524,9 +524,9 @@ impl super::arena::BufferBytes for ArrayBufferData {
 
 impl super::arena::BufferBytes for TypedArrayData {}
 
-impl super::arena::BufferBytes for num_bigint::BigInt {
+impl super::arena::BufferBytes for crate::bigint::BigInt {
     fn buffer_bytes(&self) -> usize {
-        (self.bits() as usize / 32 + 1) * 4
+        self.magnitude().limb_bytes()
     }
 }
 

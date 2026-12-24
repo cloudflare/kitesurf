@@ -96,3 +96,20 @@ fn deep_nesting_gives_none_instead_of_overflowing() {
     let shallow = format!("importScripts('a.js');{}1{}", "(".repeat(3), ")".repeat(3));
     assert_eq!(urls(&shallow), ["a.js"]);
 }
+
+#[test]
+fn negative_controls_and_shadowed_bindings() {
+    assert!(urls("const u = 'a.js'; importScripts(u);").is_empty());
+    assert!(urls(r#"self["importScripts"]("computed.js");"#).is_empty());
+    assert!(urls(r#"importScripts(`a${b}c`);"#).is_empty());
+    assert!(urls(r#"importScripts(("paren.js"));"#).is_empty());
+    assert!(urls(r#"x?.importScripts("opt.js");"#).is_empty());
+    assert_eq!(
+        urls(r#"function f(importScripts) { importScripts("shadow.js"); }"#),
+        ["shadow.js"]
+    );
+    assert_eq!(
+        urls(r#"function f() { const importScripts = other; importScripts("local.js"); }"#),
+        ["local.js"]
+    );
+}

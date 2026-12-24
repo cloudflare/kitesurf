@@ -15,7 +15,7 @@ use super::stringify::{
     write_utf16_json,
 };
 use super::{Ctx, is_callable};
-use crate::atom::Atom;
+use crate::atom::{Atom, format_u32};
 use crate::heap::{ElementsKind, Heap, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -198,18 +198,9 @@ impl Serializer<'_> {
 
     fn push_index_key(&mut self, index: u32) {
         let mut buffer = [0u8; 10];
-        let mut value = index;
-        let mut position = buffer.len();
-        loop {
-            position -= 1;
-            buffer[position] = b'0' + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
-        }
+        let digits = format_u32(index, &mut buffer);
         self.out.push_byte(b'"');
-        self.out.push_latin1(&buffer[position..]);
+        self.out.push_latin1(digits.as_bytes());
         self.out.push_byte(b'"');
     }
 
@@ -430,7 +421,10 @@ fn indexed_members(
         let index = array_index(ctx.atoms.resolve(atom)?)?;
         Some((index, value))
     }));
-    members.sort_by_key(|&(index, _)| index);
+    // The original position breaks index ties, so an element stays ahead of a named duplicate.
+    let mut order: Vec<usize> = (0..members.len()).collect();
+    order.sort_unstable_by_key(|&index| (members[index].0, index));
+    members = order.iter().map(|&index| members[index]).collect();
     members.dedup_by_key(|&mut (index, _)| index);
     members
 }

@@ -8,6 +8,7 @@ use super::*;
 use crate::builtins::array_with_len;
 use crate::vm::{NATIVE_WORK_PER_STEP, advance_builtin, construct_value_inner, value_is_constructor};
 
+#[optimize(size)]
 pub(super) fn array_of(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -17,30 +18,12 @@ pub(super) fn array_of(
     with_roots(vm, |vm| {
         root_args(vm, args);
         let len = args.len() as u64;
-        let target = if value_is_constructor(vm, this) {
-            construct_value_inner(vm, host, this, &[Value::from_number(len as f64)])?
-        } else {
-            array_with_len(
-                vm,
-                u32::try_from(len)
-                    .map_err(|_| err(ErrorKind::RangeError, "Invalid array length"))?,
-            )?
-        };
+        let target = construct_with_len(vm, host, this, len)?;
         vm.root_temp(target);
         for (index, &item) in args.iter().enumerate() {
             create_data_property_or_throw(vm, host, target, index as u64, item)?;
         }
-        let length_atom = Atom::LENGTH;
-        if !set_property(
-            vm,
-            host,
-            target,
-            length_atom,
-            Value::from_number(len as f64),
-            true,
-        )? {
-            return Err(err(ErrorKind::TypeError, "cannot set array length"));
-        }
+        set_length(vm, host, target, len)?;
         Ok(target)
     })
 }
@@ -59,14 +42,8 @@ pub(super) fn array_from(
         ));
     }
     let mapfn = arg(args, 1);
-    if !mapfn.is_undefined() && !is_callable(vm, mapfn) {
-        return Err(err(
-            ErrorKind::TypeError,
-            &format!(
-                "{} is not a function",
-                crate::builtins::describe::call_site_text(vm, mapfn)
-            ),
-        ));
+    if !mapfn.is_undefined() {
+        require_callable(vm, mapfn)?;
     }
     let this_arg = arg(args, 2);
     with_roots(vm, |vm| {
@@ -99,6 +76,7 @@ pub(super) fn array_from(
     })
 }
 
+#[optimize(size)]
 fn close_iterator(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -142,12 +120,39 @@ fn next_item(
     get_property(vm, host, step, Atom::VALUE).map(Some)
 }
 
+#[optimize(size)]
 fn set_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, length: u64) -> R<()> {
     let length = Value::from_number(length as f64);
     if set_property(vm, host, target, Atom::LENGTH, length, true)? {
         return Ok(());
     }
     Err(err(ErrorKind::TypeError, "cannot set array length"))
+}
+
+#[optimize(size)]
+fn construct_with_len(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    len: u64,
+) -> R<Value> {
+    if value_is_constructor(vm, this) {
+        return construct_value_inner(vm, host, this, &[Value::from_number(len as f64)]);
+    }
+    let len = u32::try_from(len).map_err(|_| err(ErrorKind::RangeError, "Invalid array length"))?;
+    array_with_len(vm, len)
+}
+
+fn with_mapper<T>(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    mapfn: Value,
+    this_arg: Value,
+    body: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, Option<&Callback>) -> R<T>,
+) -> R<T> {
+    with_callback(vm, host, mapfn, this_arg, |vm, host, mapper| {
+        body(vm, host, (!mapfn.is_undefined()).then_some(mapper))
+    })
 }
 
 fn from_iterable(
@@ -166,8 +171,7 @@ fn from_iterable(
         return Err(err(ErrorKind::TypeError, "iterator next is not callable"));
     }
     vm.root_temp(next);
-    with_callback(vm, host, mapfn, this_arg, |vm, host, mapper| {
-        let mapper = (!mapfn.is_undefined()).then_some(mapper);
+    with_mapper(vm, host, mapfn, this_arg, |vm, host, mapper| {
         let mut index = 0u64;
         loop {
             let roots = vm.heap.roots.len();
@@ -187,6 +191,7 @@ fn from_iterable(
     })
 }
 
+#[optimize(size)]
 fn from_array_like(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -199,17 +204,9 @@ fn from_array_like(
     if len > MAX_ARRAY_MATERIALIZE_LEN {
         return Err(err(ErrorKind::RangeError, "Invalid array length"));
     }
-    let target = if value_is_constructor(vm, this) {
-        construct_value_inner(vm, host, this, &[Value::from_number(len as f64)])?
-    } else {
-        array_with_len(
-            vm,
-            u32::try_from(len).map_err(|_| err(ErrorKind::RangeError, "Invalid array length"))?,
-        )?
-    };
+    let target = construct_with_len(vm, host, this, len)?;
     vm.root_temp(target);
-    with_callback(vm, host, mapfn, this_arg, |vm, host, mapper| {
-        let mapper = (!mapfn.is_undefined()).then_some(mapper);
+    with_mapper(vm, host, mapfn, this_arg, |vm, host, mapper| {
         for index in 0..len {
             let roots = vm.heap.roots.len();
             let value = value_at(vm, host, items, index)?;

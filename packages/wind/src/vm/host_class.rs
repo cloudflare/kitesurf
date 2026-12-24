@@ -14,7 +14,7 @@ use crate::host::HostHooks;
 use crate::realm::Intrinsics;
 use crate::value::{ObjectId, Value};
 
-use super::{NativeFnPtr, Vm, get_property};
+use super::{MagicNativeFnPtr, NativeFnPtr, Vm, get_property};
 
 enum Branded {
     All,
@@ -58,6 +58,7 @@ const CLASSES: [(&str, Branded); 13] = [
 /// so an embedder can index its own constructors and prototypes the same way.
 pub type HostClassIds = [[Option<ObjectId>; 2]; CLASSES.len()];
 
+#[optimize(size)]
 pub fn host_class_names() -> impl Iterator<Item = &'static str> {
     CLASSES.iter().map(|(name, _)| *name)
 }
@@ -68,10 +69,29 @@ pub struct NativeFn {
     pub func: NativeFnPtr,
     pub branded: Option<u8>,
     pub(crate) has_state: bool,
+    pub magic: u16,
+    pub magic_fn: Option<MagicNativeFnPtr>,
 }
 
 impl NativeFn {
+    /// Calls the function, using the magic tag when the entry has one.
     #[inline(always)]
+    #[optimize(size)]
+    pub fn invoke(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, JsError> {
+        match self.magic_fn {
+            Some(magic) => magic(vm, host, this, args, self.magic),
+            None => (self.func)(vm, host, this, args),
+        }
+    }
+
+    #[inline(always)]
+    #[optimize(size)]
     pub(super) fn call(
         self,
         vm: &mut Vm,
@@ -83,7 +103,7 @@ impl NativeFn {
         if self.has_state {
             return call_stateful_function(vm, host, callee, args);
         }
-        match (self.func)(vm, host, this, args) {
+        match self.invoke(vm, host, this, args) {
             Err(error) => self.call_host(vm, host, this, args, error),
             result => result,
         }
@@ -92,6 +112,7 @@ impl NativeFn {
     // A branded method checks its receiver before anything else, so it had no effect yet.
     // Calling the receiver's own property instead could reenter an override that called us.
     #[cold]
+    #[optimize(size)]
     pub(super) fn call_host(
         self,
         vm: &mut Vm,
@@ -111,6 +132,7 @@ impl NativeFn {
     }
 }
 
+#[optimize(size)]
 fn is_host_object(vm: &Vm, value: Value) -> bool {
     value
         .as_object()
@@ -119,6 +141,7 @@ fn is_host_object(vm: &Vm, value: Value) -> bool {
 
 // Copying a host `Date` through ToPrimitive would format it as a string and lose the
 // milliseconds, and asking for its time directly would throw for every other object.
+#[optimize(size)]
 pub(crate) fn host_date_time(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -138,6 +161,7 @@ pub(crate) fn host_date_time(
 
 // This runs during bootstrap because page code can replace the globals and the prototype
 // `constructor` later, and a host object must keep mapping to the original class.
+#[optimize(size)]
 pub(crate) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, intrinsics: &mut Intrinsics) {
     let prototype = vm.atoms.intern("prototype");
     for (index, (name, branded)) in CLASSES.iter().enumerate() {
@@ -154,6 +178,7 @@ pub(crate) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, intrinsics: &mu
     vm.intrinsics = *intrinsics;
 }
 
+#[optimize(size)]
 fn mark_branded(vm: &mut Vm, proto: ObjectId, ctor: Value, index: u8, branded: &Branded) {
     for key in own_keys(vm, proto) {
         let KeyKind::Atom(atom) = key else { continue };

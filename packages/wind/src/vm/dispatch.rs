@@ -11,14 +11,14 @@ use crate::compiler::bytecode::{
 };
 use crate::compiler::case_table::case_hash;
 use crate::host::HostHooks;
-use crate::value::{ObjectId, Value};
-
+use crate::value::Value;
 use super::dispatch_cold::{
     BackEdges, BackwardOutcome, CompareVerdict, Pin, Resume, backward_slow, compare_fast,
     ext_ordered_opcode, ext_strict_not_eq, fast_add, fast_binary_const, fast_bit_imm, fast_bit_op,
     fast_get_elem, fast_mul, fast_mul_imm, fast_read_upval, fast_set_elem, fast_sub,
     fast_write_upval, mod_numbers, strict_eq_fast,
 };
+pub(super) use super::dispatch_cold::bool_value;
 use super::call::fast_return;
 use super::compare_jumps::{
     PureEq, compare_slow, compare_values, equals_constant, find_clause, is_prim, load_prims,
@@ -31,7 +31,6 @@ use super::indexed_ops::{
 };
 use super::packed::{self, Packed};
 use super::{ReturnOutcome, RunStep, Vm};
-
 /// Ends the loop. If something was thrown, the VM holds it, and otherwise the code is damaged.
 const ENDED: Option<RunStep> = Some(RunStep::Return(Value::UNDEFINED));
 
@@ -47,7 +46,6 @@ macro_rules! with_registers {
         result
     }};
 }
-
 macro_rules! apply_op_result {
     ($vm:expr, $pin:expr, $result:expr, $dest:expr) => {{
         let packed: Packed = with_registers!($vm, $pin, $result);
@@ -58,7 +56,6 @@ macro_rules! apply_op_result {
         }
     }};
 }
-
 macro_rules! apply_void_result {
     ($vm:expr, $pin:expr, $result:expr) => {{
         let packed: Packed = with_registers!($vm, $pin, $result);
@@ -67,9 +64,7 @@ macro_rules! apply_void_result {
         }
     }};
 }
-
-/// For helpers that have stored their result themselves, so that how they ended is all that they
-/// have to tell.
+/// For helpers that stored their own result, so they only report how they ended.
 macro_rules! apply_ran {
     ($vm:expr, $pin:expr, $ran:expr) => {
         match with_registers!($vm, $pin, $ran) {
@@ -128,7 +123,6 @@ macro_rules! backward_jump {
         }
     }};
 }
-
 macro_rules! jump_delta {
     ($vm:expr, $host:expr, $pin:expr, $ipc:expr, $delta:expr, $pc:expr, $rounds:expr,
      $back_edges:expr) => {{
@@ -141,9 +135,7 @@ macro_rules! jump_delta {
         }
     }};
 }
-
 use super::cold_ops;
-
 macro_rules! bit_arm {
     ($op:ident, $vm:expr, $host:expr, $pin:expr, $word:expr, $ipc:expr, $pc:expr) => {{
         let a = decode_a($word);
@@ -162,7 +154,6 @@ macro_rules! bit_arm {
         }
     }};
 }
-
 macro_rules! bit_imm {
     ($op:ident, $vm:expr, $host:expr, $pin:expr, $word:expr, $ipc:expr, $pc:expr) => {{
         let a = decode_a($word);
@@ -182,7 +173,6 @@ macro_rules! bit_imm {
         }
     }};
 }
-
 macro_rules! ordered_arm {
     ($op:ident, $vm:expr, $host:expr, $pin:expr, $word:expr, $ipc:expr, $pc:expr) => {{
         let a = decode_a($word);
@@ -202,16 +192,6 @@ macro_rules! ordered_arm {
     }};
 }
 
-#[inline]
-pub(super) fn bool_value(value: bool) -> Value {
-    if value { Value::TRUE } else { Value::FALSE }
-}
-
-#[inline(always)]
-pub(super) fn cell_base(id: ObjectId) -> u32 {
-    id.raw() << 1
-}
-
 impl Vm {
     /// Runs bytecode from the top frame until return, exception, or tier-up.
     #[inline(never)]
@@ -225,8 +205,7 @@ impl Vm {
         }
     }
 
-    /// The loop itself, which follows plain calls and returns on its own. `None` means that some
-    /// helper has changed the frames, and that the loop has to start over in the top one.
+    /// Runs the loop, following plain calls and returns. `None` means restart in the top frame.
     #[inline(always)]
     fn run_frames(
         &mut self,
@@ -284,24 +263,12 @@ impl Vm {
                     };
                     pin.set_reg(usize::from(a), value);
                 }
-                number::BitAnd => {
-                    bit_arm!(BitAnd, self, host, pin, word, ipc, pc);
-                }
-                number::BitOr => {
-                    bit_arm!(BitOr, self, host, pin, word, ipc, pc);
-                }
-                number::BitXor => {
-                    bit_arm!(BitXor, self, host, pin, word, ipc, pc);
-                }
-                number::Shl => {
-                    bit_arm!(Shl, self, host, pin, word, ipc, pc);
-                }
-                number::Shr => {
-                    bit_arm!(Shr, self, host, pin, word, ipc, pc);
-                }
-                number::Ushr => {
-                    bit_arm!(Ushr, self, host, pin, word, ipc, pc);
-                }
+                number::BitAnd => bit_arm!(BitAnd, self, host, pin, word, ipc, pc),
+                number::BitOr => bit_arm!(BitOr, self, host, pin, word, ipc, pc),
+                number::BitXor => bit_arm!(BitXor, self, host, pin, word, ipc, pc),
+                number::Shl => bit_arm!(Shl, self, host, pin, word, ipc, pc),
+                number::Shr => bit_arm!(Shr, self, host, pin, word, ipc, pc),
+                number::Ushr => bit_arm!(Ushr, self, host, pin, word, ipc, pc),
                 number::Add => {
                     let a = decode_a(word);
                     let left = pin.reg(usize::from(decode_b(word)));
@@ -446,12 +413,8 @@ impl Vm {
                     let equal = strict_eq_or_bail!(self, pin, ipc, left, right);
                     pin.set_reg(usize::from(a), bool_value(equal));
                 }
-                number::Lt => {
-                    ordered_arm!(Lt, self, host, pin, word, ipc, pc);
-                }
-                number::Le => {
-                    ordered_arm!(Le, self, host, pin, word, ipc, pc);
-                }
+                number::Lt => ordered_arm!(Lt, self, host, pin, word, ipc, pc),
+                number::Le => ordered_arm!(Le, self, host, pin, word, ipc, pc),
                 number::Jmp => {
                     let delta = decode_sjx(word);
                     jump_delta!(self, host, pin, ipc, delta, pc, rounds, back_edges);
@@ -790,24 +753,12 @@ impl Vm {
                     let object = super::new_object(self, decode_bx(word));
                     pin.set_reg(usize::from(decode_a(word)), object);
                 }
-                number::BitAndImm => {
-                    bit_imm!(BitAnd, self, host, pin, word, ipc, pc);
-                }
-                number::BitOrImm => {
-                    bit_imm!(BitOr, self, host, pin, word, ipc, pc);
-                }
-                number::BitXorImm => {
-                    bit_imm!(BitXor, self, host, pin, word, ipc, pc);
-                }
-                number::ShlImm => {
-                    bit_imm!(Shl, self, host, pin, word, ipc, pc);
-                }
-                number::ShrImm => {
-                    bit_imm!(Shr, self, host, pin, word, ipc, pc);
-                }
-                number::UshrImm => {
-                    bit_imm!(Ushr, self, host, pin, word, ipc, pc);
-                }
+                number::BitAndImm => bit_imm!(BitAnd, self, host, pin, word, ipc, pc),
+                number::BitOrImm => bit_imm!(BitOr, self, host, pin, word, ipc, pc),
+                number::BitXorImm => bit_imm!(BitXor, self, host, pin, word, ipc, pc),
+                number::ShlImm => bit_imm!(Shl, self, host, pin, word, ipc, pc),
+                number::ShrImm => bit_imm!(Shr, self, host, pin, word, ipc, pc),
+                number::UshrImm => bit_imm!(Ushr, self, host, pin, word, ipc, pc),
                 number::MulImm => {
                     let a = decode_a(word);
                     let left = pin.reg(usize::from(decode_b(word)));

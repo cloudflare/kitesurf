@@ -13,7 +13,8 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{Vm, get_property, has_property, set_property};
 
-use super::object::{add_accessor, add_method, define_data, own_entry, own_keys, set_function_meta};
+use super::meta::{MethodImpl, define_method_native};
+use super::object::{add_accessor, add_method, define_data, own_entry, own_keys};
 use super::{R, arg, ctor, err, fresh_object, sval, to_str, with_roots};
 
 /// Well-known `Symbol.iterator` id.
@@ -75,12 +76,13 @@ const WELL_KNOWN: &[(&str, SymbolId, &str)] = &[
 
 const REGISTRY_KEY: &str = "\u{0}ks_symbol_registry";
 
-fn registry_object(vm: &mut Vm) -> Option<ObjectId> {
+#[optimize(size)]
+fn registry_object(vm: &mut Vm) -> ObjectId {
     let atom = vm.atoms.intern(REGISTRY_KEY);
     if let Some(binding) = vm.global_binding(atom)
         && let Some(id) = binding.value.as_object()
     {
-        return Some(id);
+        return id;
     }
     let id = fresh_object(
         vm,
@@ -90,9 +92,10 @@ fn registry_object(vm: &mut Vm) -> Option<ObjectId> {
         None,
     );
     vm.declare_hidden(atom, Value::from_object(id));
-    Some(id)
+    id
 }
 
+#[optimize(size)]
 fn well_known_name(id: SymbolId) -> Option<&'static str> {
     WELL_KNOWN
         .iter()
@@ -100,6 +103,7 @@ fn well_known_name(id: SymbolId) -> Option<&'static str> {
         .map(|(_, _, name)| *name)
 }
 
+#[optimize(size)]
 fn description_value(vm: &mut Vm, id: SymbolId) -> Value {
     if id.is_well_known() {
         return match well_known_name(id) {
@@ -113,9 +117,25 @@ fn description_value(vm: &mut Vm, id: SymbolId) -> Value {
         .map_or(Value::UNDEFINED, Value::from_string)
 }
 
+/// Finds the key under which `symbol` is stored in the global symbol registry.
+#[optimize(size)]
+fn find_registry_key(vm: &mut Vm, symbol: SymbolId) -> Option<Value> {
+    let registry = registry_object(vm);
+    for key in own_keys(vm, registry) {
+        let atom = super::object::key_atom(vm, key);
+        if let Some(entry) = own_entry(vm, registry, atom)
+            && entry.value.as_symbol() == Some(symbol)
+        {
+            return Some(super::object::key_value(vm, key));
+        }
+    }
+    None
+}
+
 // Mirrors the boxed-wrapper tag used by `number::make_symbol_wrapper`.
 const BOX_TAG_SYMBOL: u32 = 0x4b53_6204;
 
+#[optimize(size)]
 fn boxed_symbol(vm: &Vm, value: Value) -> Option<SymbolId> {
     let id = value.as_object()?;
     let header = vm.heap.header(id);
@@ -128,6 +148,7 @@ fn boxed_symbol(vm: &Vm, value: Value) -> Option<SymbolId> {
     vm.heap.get_inline(id, 0).and_then(Value::as_symbol)
 }
 
+#[optimize(size)]
 fn symbol_this(vm: &Vm, this: Value) -> R<SymbolId> {
     if let Some(symbol) = this.as_symbol() {
         return Ok(symbol);
@@ -136,6 +157,7 @@ fn symbol_this(vm: &Vm, this: Value) -> R<SymbolId> {
         .ok_or_else(|| err(ErrorKind::TypeError, "Symbol method called on non-symbol"))
 }
 
+#[optimize(size)]
 fn symbol_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     if super::number::is_construct_call(vm, this, symbol_ctor) {
         return Err(err(ErrorKind::TypeError, "Symbol is not a constructor"));
@@ -148,14 +170,14 @@ fn symbol_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
     Ok(Value::from_symbol(vm.heap.alloc_symbol(description, false)))
 }
 
+#[optimize(size)]
 fn symbol_for(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     with_roots(vm, |vm| {
         let key_id = to_str(vm, host, arg(args, 0))?;
         let key_value = Value::from_string(key_id);
         vm.root_temp(key_value);
         let atom = crate::vm::ops::string_to_atom(vm, key_id);
-        let registry = registry_object(vm)
-            .ok_or_else(|| err(ErrorKind::InternalError, "missing symbol registry"))?;
+        let registry = registry_object(vm);
         let registry_value = Value::from_object(registry);
         vm.root_temp(registry_value);
         if has_property(vm, host, registry_value, atom)? {
@@ -168,6 +190,7 @@ fn symbol_for(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
     })
 }
 
+#[optimize(size)]
 fn symbol_key_for(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -182,35 +205,17 @@ fn symbol_key_for(
     if !symbol.is_gc_managed() {
         return Ok(Value::UNDEFINED);
     }
-    let registered = vm.heap.symbol(symbol).is_some_and(|data| data.registered);
-    if !registered {
+    if !vm.heap.symbol(symbol).is_some_and(|data| data.registered) {
         return Ok(Value::UNDEFINED);
     }
-    let Some(registry) = registry_object(vm) else {
-        return Ok(Value::UNDEFINED);
-    };
-    for key in own_keys(vm, registry) {
-        let atom = match key {
-            super::object::KeyKind::Atom(atom) => atom,
-            super::object::KeyKind::Index(index) => vm.atoms.intern(&index.to_string()),
-        };
-        let Some(entry) = own_entry(vm, registry, atom) else {
-            continue;
-        };
-        if entry.value.as_symbol() == Some(symbol) {
-            return Ok(super::object::key_value(vm, key));
-        }
-    }
-    Ok(Value::UNDEFINED)
+    Ok(find_registry_key(vm, symbol).unwrap_or(Value::UNDEFINED))
 }
 
 /// Looks up or creates a global symbol in the realm's `Symbol.for` registry.
+#[optimize(size)]
 pub fn symbol_for_key(vm: &mut Vm, key: &str) -> SymbolId {
     let key_atom = vm.atoms.intern(&crate::names::from_text(key));
-    let Some(registry) = registry_object(vm) else {
-        let desc = vm.heap.strings.intern_str(key);
-        return vm.heap.alloc_symbol(Some(desc), true);
-    };
+    let registry = registry_object(vm);
     if let Some(entry) = own_entry(vm, registry, key_atom)
         && let Some(sym) = entry.value.as_symbol()
     {
@@ -229,21 +234,13 @@ pub fn symbol_for_key(vm: &mut Vm, key: &str) -> SymbolId {
 }
 
 /// Returns the `Symbol.for` registry key for `symbol`, if registered.
+#[optimize(size)]
 pub fn key_for_symbol(vm: &mut Vm, symbol: SymbolId) -> Option<String> {
-    let registry = registry_object(vm)?;
-    for key in own_keys(vm, registry) {
-        let atom = match key {
-            super::object::KeyKind::Atom(atom) => atom,
-            super::object::KeyKind::Index(index) => vm.atoms.intern(&index.to_string()),
-        };
-        if own_entry(vm, registry, atom).and_then(|e| e.value.as_symbol()) == Some(symbol) {
-            let val = super::object::key_value(vm, key);
-            return val.as_string().map(|id| vm.heap.strings.name_text(id));
-        }
-    }
-    None
+    let value = find_registry_key(vm, symbol)?;
+    value.as_string().map(|id| vm.heap.strings.name_text(id))
 }
 
+#[optimize(size)]
 pub(crate) fn descriptive_text(vm: &Vm, id: SymbolId) -> String {
     let description = if id.is_well_known() {
         well_known_name(id).map(str::to_owned)
@@ -278,6 +275,7 @@ pub(crate) fn descriptive_string(vm: &mut Vm, id: SymbolId) -> R<Value> {
     Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
 }
 
+#[optimize(size)]
 fn symbol_to_string(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -288,6 +286,7 @@ fn symbol_to_string(
     descriptive_string(vm, id)
 }
 
+#[optimize(size)]
 fn symbol_value_of(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -297,6 +296,7 @@ fn symbol_value_of(
     Ok(Value::from_symbol(symbol_this(vm, this)?))
 }
 
+#[optimize(size)]
 fn symbol_description(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -306,6 +306,7 @@ fn symbol_description(
     Ok(description_value(vm, symbol_this(vm, this)?))
 }
 
+#[optimize(size)]
 fn symbol_to_primitive(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -317,6 +318,7 @@ fn symbol_to_primitive(
 }
 
 /// Installs the `Symbol` constructor, well-known symbols, and prototype methods.
+#[optimize(size)]
 pub fn install_symbol_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let current = if intrinsics.object_proto.is_some() {
         *intrinsics
@@ -346,7 +348,6 @@ pub fn install_symbol_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
             proto_value,
             PropertyFlags::NONE,
         );
-        set_function_meta(vm, symbol_value, "Symbol", 0);
         for (name, id, _) in WELL_KNOWN {
             let atom = vm.atoms.intern(name);
             let _ = define_data(
@@ -370,13 +371,14 @@ pub fn install_symbol_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let _ = define_data(vm, symbol_proto, tag_atom, tag, PropertyFlags(CONF_ONLY));
         add_method(vm, proto_value, "toString", symbol_to_string, 0);
         add_method(vm, proto_value, "valueOf", symbol_value_of, 0);
-        let to_primitive_atom = Atom::from_symbol(SYMBOL_TO_PRIMITIVE);
-        let to_primitive = vm.register_native(to_primitive_atom, symbol_to_primitive);
-        set_function_meta(vm, to_primitive, "[Symbol.toPrimitive]", 1);
+        let key = Atom::from_symbol(SYMBOL_TO_PRIMITIVE);
+        let imp = MethodImpl::Direct(symbol_to_primitive);
+        let to_primitive = define_method_native(vm, key, "[Symbol.toPrimitive]", imp, 1)
+            .map_or(Value::UNDEFINED, Value::from_object);
         let _ = define_data(
             vm,
             symbol_proto,
-            to_primitive_atom,
+            key,
             to_primitive,
             PropertyFlags::CONFIGURABLE,
         );

@@ -12,7 +12,7 @@ use super::gen_impl::*;
 use super::*;
 use crate::compiler::bytecode::decode_bx;
 use crate::heap::data::{GEN_FLAG_ASYNC, GEN_FLAG_INITIAL, GEN_FLAG_YIELDSTAR};
-use crate::vm::call::{ERR_MAX_STACK, pop_frame_cleanup, push_generator, push_suspended};
+use crate::vm::call::{pop_frame_cleanup, push_generator, push_suspended};
 use crate::vm::frame::{FRAME_COLLECTS, FRAME_FEEDS_LOOP, FRAME_IS_DELEGATE};
 use crate::vm::frame::MAX_CALL_DEPTH;
 use crate::vm::{
@@ -649,25 +649,21 @@ pub(super) fn yield_from(
             deliver(vm, consumer, item.unwrap_or_default(), false)
         }
         Step::Call => {
-            let consumer = park(vm, waiting);
-            hand_back(vm, host, consumer)
+            let frame = park(vm, waiting);
+            // Leaves the step to the general path. All generators are suspended again right
+            // before they call the iterator of the page, so `next` with `undefined` does the rest.
+            if frame.is_invoke() {
+                return ExtOutcome::Unhandled;
+            }
+            if frame.has_flag(FRAME_FEEDS_LOOP) {
+                return ExtOutcome::Caught;
+            }
+            let receiver = vm.top_reg_base() + usize::from(frame.ret_dst) + 1;
+            let generator = vm.regs.get(receiver).copied().unwrap_or_default();
+            let result = generator_method(vm, host, generator, &[], GenOp::Next);
+            settle(vm, frame.ret_dst, result)
         }
     }
-}
-
-/// Leaves a step to the general path. All generators are suspended again right before they
-/// call the iterator of the page, so a call of `next` with `undefined` does the rest.
-fn hand_back(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, frame: CallFrame) -> ExtOutcome {
-    if frame.is_invoke() {
-        return ExtOutcome::Unhandled;
-    }
-    if frame.has_flag(FRAME_FEEDS_LOOP) {
-        return ExtOutcome::Caught;
-    }
-    let receiver = vm.top_reg_base() + usize::from(frame.ret_dst) + 1;
-    let generator = vm.regs.get(receiver).copied().unwrap_or_default();
-    let result = generator_method(vm, host, generator, &[], GenOp::Next);
-    settle(vm, frame.ret_dst, result)
 }
 
 fn begin(
@@ -690,13 +686,13 @@ fn begin(
         _ => return Ok(ControlFlow::Break(Step::Call)),
     }
     if vm.frames.len() >= MAX_CALL_DEPTH {
-        return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
+        return Err(stack_error());
     }
-    Ok(match resume(vm, generator, sent, consumer) {
-        Some(Some(delegate)) => ControlFlow::Continue(delegate),
-        Some(None) => ControlFlow::Break(Step::Running),
-        None => ControlFlow::Break(Step::Call),
-    })
+    match resume(vm, generator, sent, consumer) {
+        Some(Some(delegate)) => Ok(ControlFlow::Continue(delegate)),
+        Some(None) => Ok(ControlFlow::Break(Step::Running)),
+        None => Ok(ControlFlow::Break(Step::Call)),
+    }
 }
 
 /// Takes a step of the iterator that the generator in the top frame waits for. After an item
@@ -725,15 +721,13 @@ fn follow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, mut delegate: Delegate, sen
                 return Step::Running;
             }
             Ok(ControlFlow::Break(step)) => return step,
-            Err(error) => return throw_here(vm, frame, error),
+            Err(error) => {
+                return match exception::raise_error(vm, frame.pc.saturating_sub(2), error) {
+                    OpResult::Unhandled => Step::Unhandled,
+                    _ => Step::Running,
+                };
+            }
         }
-    }
-}
-
-fn throw_here(vm: &mut Vm, frame: CallFrame, error: JsError) -> Step {
-    match exception::raise_error(vm, frame.pc.saturating_sub(2), error) {
-        OpResult::Unhandled => Step::Unhandled,
-        _ => Step::Running,
     }
 }
 
@@ -894,7 +888,7 @@ fn step_nested(
     flags: u16,
 ) -> Result<Step, JsError> {
     let Some(stack) = NativeCallGuard::enter(vm) else {
-        return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
+        return Err(stack_error());
     };
     VmRunGuard::run(stack.vm, |vm| {
         vm.clear_pending_thrown();

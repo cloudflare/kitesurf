@@ -6,7 +6,7 @@
 
 use super::{
     Buf, DETACHED, Res, TypedArrayKind, TypedElement, View, element_from_bits, element_to_bits,
-    range_error, type_error,
+    range_error, read_le, type_error, write_le,
 };
 
 const OFFSET_OOB: &str = "Offset is outside the bounds of the DataView";
@@ -15,7 +15,7 @@ const ALLOC_FAILED: &str = "ArrayBuffer allocation failed";
 const MAX_LENGTH: &str = "new ArrayBuffer length exceeds maxByteLength";
 
 /// Converts binary16 bits to an exact `f64`, preserving signed zero.
-pub fn f16_to_f64(bits: u16) -> f64 {
+pub(super) fn f16_to_f64(bits: u16) -> f64 {
     let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
     let exponent = (bits >> 10) & 0x1F;
     let mantissa = bits & 0x3FF;
@@ -29,7 +29,7 @@ pub fn f16_to_f64(bits: u16) -> f64 {
 }
 
 /// Rounds an `f64` to binary16 bits with round-to-nearest-even.
-pub fn f64_to_f16(value: f64) -> u16 {
+pub(super) fn f64_to_f16(value: f64) -> u16 {
     let bits = value.to_bits();
     let sign = ((bits >> 48) & 0x8000) as u16;
     let exponent = ((bits >> 52) & 0x7FF) as i32;
@@ -72,19 +72,6 @@ fn round_shift_even(value: u64, shift: u32) -> u64 {
     quotient + u64::from(round_up)
 }
 
-pub(super) fn to_int32(value: f64) -> i32 {
-    if !value.is_finite() || value == 0.0 {
-        return 0;
-    }
-    let modulo = value.trunc() % 4_294_967_296.0;
-    let unsigned = if modulo < 0.0 {
-        modulo + 4_294_967_296.0
-    } else {
-        modulo
-    };
-    unsigned as u32 as i32
-}
-
 pub(super) fn to_uint8_clamp(value: f64) -> u8 {
     if value.is_nan() || value <= 0.0 {
         return 0;
@@ -119,39 +106,40 @@ fn reject_clamped(kind: TypedArrayKind) -> Res<()> {
 
 fn read_ordered(bytes: &[u8], little_endian: bool) -> u64 {
     if little_endian {
-        bytes
-            .iter()
-            .rev()
-            .fold(0u64, |raw, &byte| (raw << 8) | u64::from(byte))
-    } else {
-        bytes
-            .iter()
-            .fold(0u64, |raw, &byte| (raw << 8) | u64::from(byte))
+        return read_le(bytes);
     }
+    bytes
+        .iter()
+        .fold(0u64, |raw, &byte| (raw << 8) | u64::from(byte))
 }
 
-fn write_ordered(bytes: &mut [u8], mut raw: u64, little_endian: bool) {
+fn write_ordered(bytes: &mut [u8], raw: u64, little_endian: bool) {
     if little_endian {
-        for slot in bytes {
-            *slot = raw as u8;
-            raw >>= 8;
-        }
+        write_le(bytes, raw);
         return;
     }
+    let mut value = raw;
     for slot in bytes.iter_mut().rev() {
-        *slot = raw as u8;
-        raw >>= 8;
+        *slot = value as u8;
+        value >>= 8;
     }
 }
 
-fn check_offset(offset: u32, size: usize, length: usize) -> Res<usize> {
+fn data_view_span(
+    buffer: &Buf,
+    view: &View,
+    offset: u32,
+    kind: TypedArrayKind,
+) -> Res<(usize, usize)> {
+    let (start, length) = checked_data_view(buffer, view)?;
+    let size = kind.elem_size() as usize;
     let end = (offset as usize)
         .checked_add(size)
         .ok_or_else(|| range_error(OFFSET_OOB))?;
     if end > length {
         return Err(range_error(OFFSET_OOB));
     }
-    Ok(offset as usize)
+    Ok((start + offset as usize, size))
 }
 
 /// Decodes a DataView scalar from bytes in the requested byte order.
@@ -184,14 +172,12 @@ pub fn get_value(
     little_endian: bool,
 ) -> Res<TypedElement> {
     reject_clamped(kind)?;
-    let (start, length) = checked_data_view(buffer, view)?;
-    let size = kind.elem_size() as usize;
-    let offset = check_offset(offset, size, length)?;
+    let (start, size) = data_view_span(buffer, view, offset, kind)?;
     let owned = buffer.owned().ok_or_else(|| type_error(DATA_VIEW_OOB))?;
     let bytes = owned
-        .get(start + offset..start + offset + size)
+        .get(start..start + size)
         .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
-    Ok(element_from_bits(kind, read_ordered(bytes, little_endian)))
+    Ok(get_value_bytes(kind, bytes, little_endian))
 }
 
 /// Writes a DataView scalar using the requested byte order.
@@ -204,15 +190,13 @@ pub fn set_value(
     value: TypedElement,
 ) -> Res<()> {
     reject_clamped(kind)?;
-    let (start, length) = checked_data_view(buffer, view)?;
-    let size = kind.elem_size() as usize;
-    let offset = check_offset(offset, size, length)?;
+    let (start, size) = data_view_span(buffer, view, offset, kind)?;
     let raw = element_to_bits(kind, value)?;
     let owned = buffer
         .owned_mut()
         .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
     let bytes = owned
-        .get_mut(start + offset..start + offset + size)
+        .get_mut(start..start + size)
         .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
     write_ordered(bytes, raw, little_endian);
     Ok(())

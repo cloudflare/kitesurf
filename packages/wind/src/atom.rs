@@ -112,7 +112,7 @@ impl Atom {
     pub(crate) const OWN_KEYS: Self = Self(38);
     pub(crate) const MESSAGE: Self = Self(39);
     pub(crate) const STACK: Self = Self(40);
-    pub(crate) const STACK_TRACE_LIMIT: Self = Self(41);
+    /// Slot 41 is "stackTraceLimit", which the stack code interns by text.
     pub(crate) const CAUSE: Self = Self(42);
     pub(crate) const ADD: Self = Self(43);
 
@@ -184,6 +184,39 @@ impl Atom {
             None
         }
     }
+}
+
+/// Formats an unsigned integer in decimal into `buf` without allocating.
+#[inline]
+fn write_digits(mut n: u64, buf: &mut [u8]) -> &str {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    core::str::from_utf8(&buf[pos..]).unwrap_or("0")
+}
+
+/// Formats a `u32` in decimal into `buf` without allocating.
+#[inline]
+pub(crate) fn format_u32(n: u32, buf: &mut [u8; 10]) -> &str {
+    write_digits(u64::from(n), buf)
+}
+
+/// Formats a `usize` in decimal into `buf` without allocating.
+#[inline]
+pub(crate) fn format_usize(n: usize, buf: &mut [u8; 20]) -> &str {
+    write_digits(n as u64, buf)
+}
+
+/// Formats a `u64` in decimal into `buf` without allocating.
+#[inline]
+pub(crate) fn format_u64(n: u64, buf: &mut [u8; 20]) -> &str {
+    write_digits(n, buf)
 }
 
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
@@ -341,6 +374,20 @@ impl AtomTable {
             Some(atom) => atom,
             None => self.add(hash, s),
         }
+    }
+
+    /// Interns the decimal text of `n` without allocating a `String`.
+    #[inline]
+    pub(crate) fn intern_u32(&mut self, n: u32) -> Atom {
+        let mut buf = [0u8; 10];
+        self.intern(format_u32(n, &mut buf))
+    }
+
+    /// Interns the decimal text of `n` without allocating a `String`.
+    #[inline]
+    pub(crate) fn intern_u64(&mut self, n: u64) -> Atom {
+        let mut buf = [0u8; 20];
+        self.intern(format_u64(n, &mut buf))
     }
 
     /// Interns UTF-8 text and tells whether it is new. No object can have a property of a name
@@ -581,7 +628,7 @@ mod tests {
             (Atom::OWN_KEYS, "ownKeys"),
             (Atom::MESSAGE, "message"),
             (Atom::STACK, "stack"),
-            (Atom::STACK_TRACE_LIMIT, "stackTraceLimit"),
+            (Atom(41), "stackTraceLimit"),
             (Atom::CAUSE, "cause"),
             (Atom::ADD, "add"),
         ];

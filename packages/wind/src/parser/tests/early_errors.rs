@@ -317,6 +317,27 @@ fn deep_nesting_returns_syntax_error_without_overflow() {
 }
 
 #[test]
+fn deeply_nested_blocks_track_vars_without_rewalking() {
+    for depth in [10_000usize, 100_000] {
+        let source = format!("{}1{}", "{".repeat(depth), "}".repeat(depth));
+        for strict in [false, true] {
+            assert!(parse_program(&source, strict).is_err());
+        }
+    }
+    let depth = 200;
+    let wrap = |prefix: &str, inner: &str| {
+        format!("{prefix}{}{inner}{}", "{".repeat(depth), "}".repeat(depth))
+    };
+    parse_err(&wrap("let x; ", "var x;"));
+    parse_ok(&wrap("let x; ", "var y;"));
+    parse_ok_strict(&wrap("let x; ", "var y;"));
+    parse_err(&wrap("", "let x; var x;"));
+    let statements = "var b; ".repeat(200);
+    parse_err(&wrap("let b; ", &statements));
+    parse_ok(&wrap("let a; ", &format!("{statements}var c;")));
+}
+
+#[test]
 fn asm_script_goals_and_statement_contexts() {
     parse_ok("let x = 1; let;");
     parse_err("if (x) let y = 1;");

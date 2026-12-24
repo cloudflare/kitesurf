@@ -102,6 +102,7 @@ fn string_methods_keep_converted_receivers_while_arguments_convert() {
             "String.prototype.localeCompare.call(receiver, text(\"hello \", \"world\"))",
             "0",
         ),
+        #[cfg(feature = "intl")]
         (
             "Collator.compare",
             "new Intl.Collator().compare(receiver, text(\"hello \", \"world\"))",

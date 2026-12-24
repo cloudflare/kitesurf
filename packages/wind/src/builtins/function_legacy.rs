@@ -5,14 +5,21 @@
 //! Legacy `caller` and `arguments` views of a sloppy plain function.
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::ChunkFlags;
+use crate::compiler::bytecode::{ChunkBody, ChunkFlags};
 use crate::error::JsError;
-use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, Value};
 use crate::vm::{BOUND_CHUNK_FLAG, CallFrame, FRAME_IS_INVOKE, FRAME_IS_STRICT, Vm};
 
 const THROWER_KEY: &str = "__ks_arguments_thrower";
+const RESTRICTED: u16 = ChunkFlags::STRICT
+    | ChunkFlags::ARROW
+    | ChunkFlags::METHOD
+    | ChunkFlags::GENERATOR
+    | ChunkFlags::ASYNC
+    | ChunkFlags::CONSTRUCTOR
+    | ChunkFlags::DERIVED_CTOR
+    | BOUND_CHUNK_FLAG;
 
 enum LegacyProperty {
     Caller,
@@ -33,33 +40,22 @@ fn is_realm_thrower(vm: &mut Vm, value: Value) -> bool {
         .is_some_and(|binding| binding.value.to_bits() == value.to_bits())
 }
 
+fn resident(vm: &Vm, chunk: ChunkId) -> Option<&ChunkBody> {
+    vm.chunks.get(chunk)?.as_resident()
+}
+
 /// Returns whether `value` is a sloppy plain function with legacy properties.
 pub(crate) fn is_legacy_sloppy_function(vm: &Vm, value: Value) -> bool {
     let Some(id) = value.as_object() else {
         return false;
     };
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Closure {
-        return false;
-    }
-    let Some(data) = vm.heap.closures.get_raw(header.payload as u32) else {
+    let Some(chunk) = crate::builtins::function::closure_chunk_of(vm, id) else {
         return false;
     };
-    let Some(chunk) = data.chunk else {
+    let Some(body) = resident(vm, chunk) else {
         return false;
     };
-    let Some(flags) = vm.chunks.get(chunk).and_then(|entry| entry.flags()) else {
-        return false;
-    };
-    let restricted = ChunkFlags::STRICT
-        | ChunkFlags::ARROW
-        | ChunkFlags::METHOD
-        | ChunkFlags::GENERATOR
-        | ChunkFlags::ASYNC
-        | ChunkFlags::CONSTRUCTOR
-        | ChunkFlags::DERIVED_CTOR
-        | BOUND_CHUNK_FLAG;
-    flags.0 & restricted == 0
+    body.flags.0 & RESTRICTED == 0
 }
 
 fn chunk_named(vm: &Vm, chunk: ChunkId, name: &str) -> bool {
@@ -113,12 +109,26 @@ fn caller_of(vm: &Vm, activation: usize) -> Value {
         if is_eval_frame(vm, frame) || is_bound_frame(vm, frame) {
             continue;
         }
-        if frame.is_entry() || is_strict_frame(vm, frame) {
+        let strict = is_strict_frame(vm, frame);
+        if frame.is_entry() || strict {
             return Value::NULL;
         }
         return Value::from_object(frame.closure);
     }
     Value::NULL
+}
+
+fn restricted_property(
+    vm: &mut Vm,
+    recv: Value,
+    atom: Atom,
+    thrower: Value,
+) -> Option<(LegacyProperty, ObjectId)> {
+    let property = legacy_property(vm, atom)?;
+    if !is_realm_thrower(vm, thrower) || !is_legacy_sloppy_function(vm, recv) {
+        return None;
+    }
+    Some((property, recv.as_object()?))
 }
 
 /// Computes `recv.caller` or `recv.arguments` when an inherited restricted accessor applies.
@@ -134,13 +144,7 @@ pub(crate) fn restricted_get(
     if getter.to_bits() != setter.to_bits() {
         return Ok(None);
     }
-    let Some(property) = legacy_property(vm, atom) else {
-        return Ok(None);
-    };
-    if !is_realm_thrower(vm, getter) || !is_legacy_sloppy_function(vm, recv) {
-        return Ok(None);
-    }
-    let Some(id) = recv.as_object() else {
+    let Some((property, id)) = restricted_property(vm, recv, atom, getter) else {
         return Ok(None);
     };
     let Some(activation) = activation_of(vm, id) else {
@@ -158,7 +162,5 @@ pub(crate) fn restricted_get(
 
 /// Returns whether a write through an inherited restricted setter is ignored.
 pub(crate) fn restricted_set_ignored(vm: &mut Vm, recv: Value, atom: Atom, setter: Value) -> bool {
-    legacy_property(vm, atom).is_some()
-        && is_realm_thrower(vm, setter)
-        && is_legacy_sloppy_function(vm, recv)
+    restricted_property(vm, recv, atom, setter).is_some()
 }

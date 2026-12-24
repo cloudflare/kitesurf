@@ -30,7 +30,7 @@ pub(crate) trait Entry: Copy + Default {
     ) -> (
         &mut Arena<OrderedTable<Self>>,
         &mut crate::string::StringArena,
-        &Arena<num_bigint::BigInt>,
+        &Arena<crate::bigint::BigInt>,
     );
 }
 
@@ -66,7 +66,7 @@ impl Entry for (Value, Value) {
     ) -> (
         &mut Arena<OrderedTable<Self>>,
         &mut crate::string::StringArena,
-        &Arena<num_bigint::BigInt>,
+        &Arena<crate::bigint::BigInt>,
     ) {
         (&mut heap.maps, &mut heap.strings, &heap.bigints)
     }
@@ -102,7 +102,7 @@ impl Entry for Value {
     ) -> (
         &mut Arena<OrderedTable<Self>>,
         &mut crate::string::StringArena,
-        &Arena<num_bigint::BigInt>,
+        &Arena<crate::bigint::BigInt>,
     ) {
         (&mut heap.sets, &mut heap.strings, &heap.bigints)
     }

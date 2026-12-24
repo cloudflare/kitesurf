@@ -15,52 +15,39 @@ pub(super) fn install_extra(
     object_proto: Option<ObjectId>,
     iterator_atom: Atom,
 ) {
-    let proto_value = Value::from_object(array_proto);
-    method(vm, host, proto_value, "at", ops::at);
-    method(vm, host, proto_value, "indexOf", ops::index_of);
-    method(vm, host, proto_value, "lastIndexOf", ops::rindex);
-    method(vm, host, proto_value, "includes", ops::includes);
-    method(vm, host, proto_value, "find", array_find);
-    method(vm, host, proto_value, "findIndex", array_find_index);
-    method(vm, host, proto_value, "findLast", array_find_last);
-    method(
-        vm,
-        host,
-        proto_value,
-        "findLastIndex",
-        array_find_last_index,
-    );
-    method(vm, host, proto_value, "forEach", array_for_each);
-    method(vm, host, proto_value, "map", array_map);
-    method(vm, host, proto_value, "filter", array_filter);
-    method(vm, host, proto_value, "every", array_every);
-    method(vm, host, proto_value, "some", array_some);
-    method(vm, host, proto_value, "reduce", array_reduce);
-    method(vm, host, proto_value, "reduceRight", array_reduce_right);
-    method(vm, host, proto_value, "flat", array_flat);
-    method(vm, host, proto_value, "flatMap", array_flat_map);
-    method(vm, host, proto_value, "concat", array_concat);
-    method(vm, host, proto_value, "slice", array_slice);
-    method(vm, host, proto_value, "join", array_join);
-    method(vm, host, proto_value, "toString", array_to_string);
-    method(
-        vm,
-        host,
-        proto_value,
-        "toLocaleString",
-        array_to_locale_string,
-    );
-    method(vm, host, proto_value, "toReversed", ops::reversed);
-    method(vm, host, proto_value, "toSorted", ops::sorted);
-    method(vm, host, proto_value, "toSpliced", ops::spliced);
-    method(vm, host, proto_value, "with", ops::with_index);
-    method(vm, host, proto_value, "keys", ops::keys);
-    method(vm, host, proto_value, "entries", ops::entries);
-    method(vm, host, proto_value, "values", ops::values);
+    let proto = Value::from_object(array_proto);
+    method(vm, host, proto, "at", ops::at);
+    method(vm, host, proto, "indexOf", ops::index_of);
+    method(vm, host, proto, "lastIndexOf", ops::rindex);
+    method(vm, host, proto, "includes", ops::includes);
+    method(vm, host, proto, "find", array_find);
+    method(vm, host, proto, "findIndex", array_find_index);
+    method(vm, host, proto, "findLast", array_find_last);
+    method(vm, host, proto, "findLastIndex", array_find_last_index);
+    method(vm, host, proto, "forEach", array_for_each);
+    method(vm, host, proto, "map", array_map);
+    method(vm, host, proto, "filter", array_filter);
+    method(vm, host, proto, "every", array_every);
+    method(vm, host, proto, "some", array_some);
+    method(vm, host, proto, "reduce", array_reduce);
+    method(vm, host, proto, "reduceRight", array_reduce_right);
+    method(vm, host, proto, "flat", array_flat);
+    method(vm, host, proto, "flatMap", array_flat_map);
+    method(vm, host, proto, "concat", array_concat);
+    method(vm, host, proto, "slice", array_slice);
+    method(vm, host, proto, "join", array_join);
+    method(vm, host, proto, "toString", array_to_string);
+    method(vm, host, proto, "toLocaleString", array_to_locale_string);
+    method(vm, host, proto, "toReversed", ops::reversed);
+    method(vm, host, proto, "toSorted", ops::sorted);
+    method(vm, host, proto, "toSpliced", ops::spliced);
+    method(vm, host, proto, "with", ops::with_index);
+    method(vm, host, proto, "keys", ops::keys);
+    method(vm, host, proto, "entries", ops::entries);
+    method(vm, host, proto, "values", ops::values);
     let values_atom = vm.atoms.intern("values");
-    let values_fn = match get_property(vm, host, proto_value, values_atom) {
-        Ok(value) => value,
-        Err(_) => return,
+    let Ok(values_fn) = get_property(vm, host, proto, values_atom) else {
+        return;
     };
     let _ = crate::builtins::object::define_data(
         vm,
@@ -80,24 +67,15 @@ pub(super) fn install_extra(
     let iterator_proto_value = Value::from_object(iterator_proto);
     vm.root_temp(iterator_proto_value);
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
-    let tag_value = crate::builtins::sval(vm, "Array Iterator");
+    let tag = crate::builtins::sval(vm, "Array Iterator");
     let _ = crate::builtins::object::define_data(
         vm,
         iterator_proto,
         tag_atom,
-        tag_value,
+        tag,
         PropertyFlags::CONFIGURABLE,
     );
-    let next_atom = crate::atom::Atom::NEXT;
-    let next_fn = vm.register_native(next_atom, ops::iter_next);
-    crate::builtins::object::set_function_meta(vm, next_fn, "next", 0);
-    let _ = crate::builtins::object::define_data(
-        vm,
-        iterator_proto,
-        next_atom,
-        next_fn,
-        PropertyFlags::WRITABLE | PropertyFlags::CONFIGURABLE,
-    );
+    crate::builtins::object::add_method(vm, iterator_proto_value, "next", ops::iter_next, 0);
     let self_fn = vm.register_native(iterator_atom, ops::iter_self);
     crate::builtins::object::set_function_meta(vm, self_fn, "[Symbol.iterator]", 0);
     let _ = crate::builtins::object::define_data(
@@ -167,41 +145,92 @@ fn with_elements<T>(
     })
 }
 
-fn find_impl(
+#[derive(Clone, Copy)]
+enum Search {
+    ForEach,
+    Some,
+    Every,
+    Find,
+    FindIndex,
+    FindLast,
+    FindLastIndex,
+}
+
+impl Search {
+    fn runs_backwards(self) -> bool {
+        matches!(self, Self::FindLast | Self::FindLastIndex)
+    }
+
+    fn by_index(self) -> bool {
+        matches!(self, Self::FindIndex | Self::FindLastIndex)
+    }
+}
+
+fn search_elements(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
-    from_end: bool,
-    return_index: bool,
+    kind: Search,
 ) -> R<Value> {
     let this_arg = arg(args, 1);
-    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
-        for step in 0..list.len {
-            let index = if from_end { list.len - 1 - step } else { step };
-            let value = value_at(vm, host, list.source, index)?;
-            let roots = vm.heap.roots.len();
-            vm.root_temp(value);
-            let found = list.call(vm, host, index, value)?;
-            if to_bool(vm, found) {
-                return Ok(if return_index {
-                    index_key(index)
-                } else {
-                    value
-                });
+    with_elements(
+        vm,
+        host,
+        this,
+        args,
+        this_arg,
+        |vm, host, list| match kind {
+            Search::ForEach => {
+                for index in 0..list.len {
+                    if let Some(value) = present_at(vm, host, list.source, index)? {
+                        list.call(vm, host, index, value)?;
+                    }
+                }
+                Ok(Value::UNDEFINED)
             }
-            vm.heap.roots.truncate(roots);
-        }
-        Ok(if return_index {
-            Value::from_i32(-1)
-        } else {
-            Value::UNDEFINED
-        })
-    })
+            Search::Some | Search::Every => {
+                let wanted = matches!(kind, Search::Some);
+                for index in 0..list.len {
+                    let Some(value) = present_at(vm, host, list.source, index)? else {
+                        continue;
+                    };
+                    let result = list.call(vm, host, index, value)?;
+                    if to_bool(vm, result) == wanted {
+                        return Ok(if wanted { TRUE } else { FALSE });
+                    }
+                }
+                Ok(if wanted { FALSE } else { TRUE })
+            }
+            _ => {
+                let reverse = kind.runs_backwards();
+                for step in 0..list.len {
+                    let index = if reverse { list.len - 1 - step } else { step };
+                    let value = value_at(vm, host, list.source, index)?;
+                    let roots = vm.heap.roots.len();
+                    vm.root_temp(value);
+                    let result = list.call(vm, host, index, value)?;
+                    if to_bool(vm, result) {
+                        return Ok(if kind.by_index() {
+                            index_key(index)
+                        } else {
+                            value
+                        });
+                    }
+                    vm.heap.roots.truncate(roots);
+                }
+                Ok(if kind.by_index() {
+                    Value::from_i32(-1)
+                } else {
+                    Value::UNDEFINED
+                })
+            }
+        },
+    )
 }
 
 fn array_find(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    find_impl(vm, host, this, args, false, false)
+    search_elements(vm, host, this, args, Search::Find)
 }
 
 fn array_find_index(
@@ -210,7 +239,7 @@ fn array_find_index(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    find_impl(vm, host, this, args, false, true)
+    search_elements(vm, host, this, args, Search::FindIndex)
 }
 
 fn array_find_last(
@@ -219,7 +248,7 @@ fn array_find_last(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    find_impl(vm, host, this, args, true, false)
+    search_elements(vm, host, this, args, Search::FindLast)
 }
 
 fn array_find_last_index(
@@ -228,7 +257,7 @@ fn array_find_last_index(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    find_impl(vm, host, this, args, true, true)
+    search_elements(vm, host, this, args, Search::FindLastIndex)
 }
 
 fn array_for_each(
@@ -237,15 +266,7 @@ fn array_for_each(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let this_arg = arg(args, 1);
-    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
-        for index in 0..list.len {
-            if let Some(value) = present_at(vm, host, list.source, index)? {
-                list.call(vm, host, index, value)?;
-            }
-        }
-        Ok(Value::UNDEFINED)
-    })
+    search_elements(vm, host, this, args, Search::ForEach)
 }
 
 // Callbacks can nest hundreds of levels deep, and each level keeps the frame of its method. The
@@ -259,12 +280,7 @@ fn species_target(
     source: Value,
     len: u64,
 ) -> R<Option<Value>> {
-    let species = species_info(vm, host, source)?;
-    let target = construct_species(vm, host, species, len)?;
-    if let Some(value) = target {
-        vm.root_temp(value);
-    }
-    Ok(target)
+    species_create(vm, host, source, len)
 }
 
 #[inline(never)]
@@ -292,31 +308,112 @@ fn finish_results(vm: &mut Vm, target: Option<Value>, results: Vec<Value>) -> R<
 /// Makes the array of the values that `filter` kept as the roots from `start` on.
 #[inline(never)]
 fn rooted_results(vm: &mut Vm, start: usize) -> R<Value> {
-    let results = vm.heap.roots.values()[start..].to_vec();
-    make_array_owned(vm, results)
+    let kind = crate::builtins::array_ops::kind_from_values(&vm.heap.roots.values()[start..]);
+    Ok(crate::vm::new_array(vm, kind))
+}
+
+fn map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>) -> R<Value> {
+    let target = species_target(vm, host, list.source, list.len)?;
+    let mut results = match target {
+        Some(_) => Vec::new(),
+        None => empty_results(list.len)?,
+    };
+    for index in 0..list.len {
+        let Some(value) = present_at(vm, host, list.source, index)? else {
+            continue;
+        };
+        let mapped = list.call(vm, host, index, value)?;
+        vm.root_temp(mapped);
+        match target {
+            Some(result) => create_data_property_or_throw(vm, host, result, index, mapped)?,
+            None => results[index as usize] = mapped,
+        }
+    }
+    finish_results(vm, target, results)
+}
+
+fn filter_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>) -> R<Value> {
+    let target = species_target(vm, host, list.source, 0)?;
+    let start = vm.heap.roots.len();
+    let mut count = 0;
+    for index in 0..list.len {
+        let Some(value) = present_at(vm, host, list.source, index)? else {
+            continue;
+        };
+        vm.heap.roots.truncate(start + count);
+        vm.root_temp(value);
+        let keep = list.call(vm, host, index, value)?;
+        if !to_bool(vm, keep) {
+            continue;
+        }
+        if let Some(result) = target {
+            create_data_property_or_throw(vm, host, result, count as u64, value)?;
+        }
+        count += 1;
+    }
+    vm.heap.roots.truncate(start + count);
+    match target {
+        Some(result) => Ok(result),
+        None => rooted_results(vm, start),
+    }
+}
+
+fn flat_map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>) -> R<Value> {
+    let target = species_target(vm, host, list.source, 0)?;
+    let mut out: Vec<Value> = Vec::new();
+    for index in 0..list.len {
+        let Some(value) = present_at(vm, host, list.source, index)? else {
+            continue;
+        };
+        let mapped = list.call(vm, host, index, value)?;
+        vm.root_temp(mapped);
+        if is_array_value(vm, host, mapped)? {
+            let mapped_len = length_of(vm, host, mapped)?;
+            flatten_into(vm, host, mapped, mapped_len, 0, &mut out)?;
+        } else {
+            out.push(mapped);
+        }
+    }
+    match target {
+        Some(result) => {
+            define_values(vm, host, result, &out, 0)?;
+            Ok(result)
+        }
+        None => make_array_owned(vm, out),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Build {
+    Map,
+    Filter,
+    FlatMap,
+}
+
+fn build_elements(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    kind: Build,
+) -> R<Value> {
+    let this_arg = arg(args, 1);
+    with_elements(
+        vm,
+        host,
+        this,
+        args,
+        this_arg,
+        |vm, host, list| match kind {
+            Build::Map => map_elements(vm, host, list),
+            Build::Filter => filter_elements(vm, host, list),
+            Build::FlatMap => flat_map_elements(vm, host, list),
+        },
+    )
 }
 
 fn array_map(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let this_arg = arg(args, 1);
-    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
-        let target = species_target(vm, host, list.source, list.len)?;
-        let mut results = match target {
-            Some(_) => Vec::new(),
-            None => empty_results(list.len)?,
-        };
-        for index in 0..list.len {
-            let Some(value) = present_at(vm, host, list.source, index)? else {
-                continue;
-            };
-            let mapped = list.call(vm, host, index, value)?;
-            vm.root_temp(mapped);
-            match target {
-                Some(result) => create_data_property_or_throw(vm, host, result, index, mapped)?,
-                None => results[index as usize] = mapped,
-            }
-        }
-        finish_results(vm, target, results)
-    })
+    build_elements(vm, host, this, args, Build::Map)
 }
 
 fn array_filter(
@@ -325,66 +422,15 @@ fn array_filter(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let this_arg = arg(args, 1);
-    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
-        let target = species_target(vm, host, list.source, 0)?;
-        let start = vm.heap.roots.len();
-        let mut count = 0;
-        for index in 0..list.len {
-            let Some(value) = present_at(vm, host, list.source, index)? else {
-                continue;
-            };
-            vm.heap.roots.truncate(start + count);
-            vm.root_temp(value);
-            let keep = list.call(vm, host, index, value)?;
-            if !to_bool(vm, keep) {
-                continue;
-            }
-            if let Some(result) = target {
-                create_data_property_or_throw(vm, host, result, count as u64, value)?;
-            }
-            count += 1;
-        }
-        vm.heap.roots.truncate(start + count);
-        match target {
-            Some(result) => Ok(result),
-            None => rooted_results(vm, start),
-        }
-    })
-}
-
-/// Whether the function answers `wanted` for an element. The methods `some` and `every` stop
-/// at the first such answer, and differ only in which one they look for.
-fn any_answers(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-    wanted: bool,
-) -> R<bool> {
-    let this_arg = arg(args, 1);
-    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
-        for index in 0..list.len {
-            let Some(value) = present_at(vm, host, list.source, index)? else {
-                continue;
-            };
-            let answer = list.call(vm, host, index, value)?;
-            if to_bool(vm, answer) == wanted {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    })
+    build_elements(vm, host, this, args, Build::Filter)
 }
 
 fn array_every(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let fails = any_answers(vm, host, this, args, false)?;
-    Ok(if fails { FALSE } else { TRUE })
+    search_elements(vm, host, this, args, Search::Every)
 }
 
 fn array_some(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let holds = any_answers(vm, host, this, args, true)?;
-    Ok(if holds { TRUE } else { FALSE })
+    search_elements(vm, host, this, args, Search::Some)
 }
 
 fn reduce_initial(
@@ -393,44 +439,52 @@ fn reduce_initial(
     this: Value,
     args: &[Value],
     len: u64,
+    reverse: bool,
 ) -> R<(Value, u64)> {
     if args.len() > 1 {
-        return Ok((args[1], 0));
+        return Ok((args[1], if reverse { len } else { 0 }));
     }
-    let mut cursor = 0u64;
-    while cursor < len && !has_at(vm, host, this, cursor)? {
-        cursor += 1;
-    }
-    if cursor >= len {
-        return Err(err(
-            ErrorKind::TypeError,
-            "Reduce of empty array with no initial value",
-        ));
-    }
-    Ok((get_at(vm, host, this, cursor)?, cursor + 1))
-}
-
-fn reduce_right_initial(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-    len: u64,
-) -> R<(Value, u64)> {
-    if args.len() > 1 {
-        return Ok((args[1], len));
-    }
-    let mut cursor = len;
-    while cursor > 0 {
-        cursor -= 1;
-        if has_at(vm, host, this, cursor)? {
-            return Ok((get_at(vm, host, this, cursor)?, cursor));
+    let mut cursor = if reverse { len } else { 0 };
+    let end = if reverse { 0 } else { len };
+    while cursor != end {
+        let index = if reverse { cursor - 1 } else { cursor };
+        let next = if reverse { index } else { index + 1 };
+        if let Some(value) = present_at(vm, host, this, index)? {
+            return Ok((value, next));
         }
+        cursor = next;
     }
     Err(err(
         ErrorKind::TypeError,
         "Reduce of empty array with no initial value",
     ))
+}
+
+fn reduce_impl(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    reverse: bool,
+) -> R<Value> {
+    let this_arg = Value::UNDEFINED;
+    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
+        let (mut acc, start) = reduce_initial(vm, host, list.source, args, list.len, reverse)?;
+        let roots = vm.heap.roots.len();
+        let end = if reverse { 0 } else { list.len };
+        let mut cursor = start;
+        while cursor != end {
+            let index = if reverse { cursor - 1 } else { cursor };
+            cursor = if reverse { index } else { index + 1 };
+            vm.heap.roots.truncate(roots);
+            vm.root_temp(acc);
+            if let Some(value) = present_at(vm, host, list.source, index)? {
+                let args = [acc, value, index_key(index), list.source];
+                acc = list.callback.call(vm, host, args)?;
+            }
+        }
+        Ok(acc)
+    })
 }
 
 fn array_reduce(
@@ -439,20 +493,7 @@ fn array_reduce(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let this_arg = Value::UNDEFINED;
-    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
-        let (mut acc, start) = reduce_initial(vm, host, list.source, args, list.len)?;
-        let roots = vm.heap.roots.len();
-        for index in start..list.len {
-            vm.heap.roots.truncate(roots);
-            vm.root_temp(acc);
-            if let Some(value) = present_at(vm, host, list.source, index)? {
-                let args = [acc, value, index_key(index), list.source];
-                acc = list.callback.call(vm, host, args)?;
-            }
-        }
-        Ok(acc)
-    })
+    reduce_impl(vm, host, this, args, false)
 }
 
 fn array_reduce_right(
@@ -461,20 +502,7 @@ fn array_reduce_right(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let this_arg = Value::UNDEFINED;
-    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
-        let (mut acc, end) = reduce_right_initial(vm, host, list.source, args, list.len)?;
-        let roots = vm.heap.roots.len();
-        for index in (0..end).rev() {
-            vm.heap.roots.truncate(roots);
-            vm.root_temp(acc);
-            if let Some(value) = present_at(vm, host, list.source, index)? {
-                let args = [acc, value, index_key(index), list.source];
-                acc = list.callback.call(vm, host, args)?;
-            }
-        }
-        Ok(acc)
-    })
+    reduce_impl(vm, host, this, args, true)
 }
 
 fn flat_depth(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u32> {
@@ -508,7 +536,6 @@ fn flatten_into(
     source: Value,
     len: u64,
     depth: u32,
-    _level: u32,
     out: &mut Vec<Value>,
 ) -> R<()> {
     let mut stack = vec![FlatFrame {
@@ -526,10 +553,9 @@ fn flatten_into(
         top.next += 1;
         let current = top.source;
         let remaining = top.depth;
-        if !has_at(vm, host, current, index)? {
+        let Some(value) = present_at(vm, host, current, index)? else {
             continue;
-        }
-        let value = get_at(vm, host, current, index)?;
+        };
         vm.root_temp(value);
         if remaining > 0 && is_array_value(vm, host, value)? {
             let nested_len = length_of(vm, host, value)?;
@@ -552,13 +578,9 @@ fn array_flat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
         vm.root_temp(this);
         let len = length_of(vm, host, this)?;
         let depth = flat_depth(vm, host, arg(args, 0))?;
-        let species = species_info(vm, host, this)?;
-        let target = construct_species(vm, host, species, 0)?;
-        if let Some(value) = target {
-            vm.root_temp(value);
-        }
+        let target = species_target(vm, host, this, 0)?;
         let mut out: Vec<Value> = Vec::new();
-        flatten_into(vm, host, this, len, depth, 0, &mut out)?;
+        flatten_into(vm, host, this, len, depth, &mut out)?;
         match target {
             Some(result) => {
                 define_values(vm, host, result, &out, 0)?;
@@ -575,35 +597,7 @@ fn array_flat_map(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let this_arg = arg(args, 1);
-    with_elements(vm, host, this, args, this_arg, |vm, host, list| {
-        let species = species_info(vm, host, list.source)?;
-        let target = construct_species(vm, host, species, 0)?;
-        if let Some(value) = target {
-            vm.root_temp(value);
-        }
-        let mut out: Vec<Value> = Vec::new();
-        for index in 0..list.len {
-            let Some(value) = present_at(vm, host, list.source, index)? else {
-                continue;
-            };
-            let mapped = list.call(vm, host, index, value)?;
-            vm.root_temp(mapped);
-            if is_array_value(vm, host, mapped)? {
-                let mapped_len = length_of(vm, host, mapped)?;
-                flatten_into(vm, host, mapped, mapped_len, 0, 0, &mut out)?;
-            } else {
-                out.push(mapped);
-            }
-        }
-        match target {
-            Some(result) => {
-                define_values(vm, host, result, &out, 0)?;
-                Ok(result)
-            }
-            None => make_array_owned(vm, out),
-        }
-    })
+    build_elements(vm, host, this, args, Build::FlatMap)
 }
 
 fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
@@ -617,15 +611,12 @@ fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
         let start = normalize_index_u64(vm, host, arg(args, 0), len, 0)?;
         let end = normalize_index_u64(vm, host, arg(args, 1), len, len)?;
         let count = end.saturating_sub(start);
-        let species = species_info(vm, host, this)?;
-        let target = construct_species(vm, host, species, count)?;
+        let target = species_target(vm, host, this, count)?;
         if let Some(result) = target {
-            vm.root_temp(result);
             for index in start..end {
-                if !has_at(vm, host, this, index)? {
+                let Some(element) = present_at(vm, host, this, index)? else {
                     continue;
-                }
-                let element = get_at(vm, host, this, index)?;
+                };
                 vm.root_temp(element);
                 create_data_property_or_throw(vm, host, result, index - start, element)?;
             }
@@ -662,25 +653,20 @@ fn concat_store(
     target: Option<Value>,
     values: &mut Vec<Value>,
     next: &mut u64,
-    value: Value,
-    hole: bool,
+    value: Option<Value>,
 ) -> R<()> {
-    match target {
-        Some(result) => {
-            if !hole {
-                vm.root_temp(value);
-                create_data_property_or_throw(vm, host, result, *next, value)?;
-            }
+    match (target, value) {
+        (Some(result), Some(value)) => {
+            vm.root_temp(value);
+            create_data_property_or_throw(vm, host, result, *next, value)?;
         }
-        None => {
-            if hole {
-                values.push(Value::EMPTY);
-            } else {
-                // A later getter can collect before make_array_owned roots the list.
-                vm.root_temp(value);
-                values.push(value);
-            }
+        (None, Some(value)) => {
+            // A later getter can collect before make_array_owned roots the list.
+            vm.root_temp(value);
+            values.push(value);
         }
+        (None, None) => values.push(Value::EMPTY),
+        _ => {}
     }
     *next = next
         .checked_add(1)
@@ -698,7 +684,7 @@ fn concat_item_into(
     more: bool,
 ) -> R<()> {
     if !is_concat_spreadable(vm, host, item)? {
-        return concat_store(vm, host, target, values, next, item, false);
+        return concat_store(vm, host, target, values, next, Some(item));
     }
     let len = length_of(vm, host, item)?;
     if u128::from(*next) + u128::from(len) > u128::from(MAX_SAFE_LENGTH_U64) {
@@ -731,12 +717,8 @@ fn concat_item_into(
         return Ok(());
     }
     for index in 0..len {
-        if has_at(vm, host, item, index)? {
-            let value = get_at(vm, host, item, index)?;
-            concat_store(vm, host, target, values, next, value, false)?;
-        } else {
-            concat_store(vm, host, target, values, next, Value::EMPTY, true)?;
-        }
+        let value = present_at(vm, host, item, index)?;
+        concat_store(vm, host, target, values, next, value)?;
     }
     Ok(())
 }
@@ -771,11 +753,7 @@ fn array_concat(
     with_roots(vm, |vm| {
         vm.root_temp(this);
         root_args(vm, args);
-        let species = species_info(vm, host, this)?;
-        let target = construct_species(vm, host, species, 0)?;
-        if let Some(value) = target {
-            vm.root_temp(value);
-        }
+        let target = species_target(vm, host, this, 0)?;
         let mut values: Vec<Value> = Vec::new();
         let mut next = 0u64;
         concat_item_into(

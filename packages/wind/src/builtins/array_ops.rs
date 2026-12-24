@@ -81,13 +81,11 @@ pub fn fill_dense(elements: &mut ElementsKind, start: u32, end: u32, value: Valu
             if let Some(integer) = value.as_i32() {
                 data[begin..finish].fill(integer);
             } else if value.is_number() {
-                let number = value.as_f64().unwrap_or(f64::NAN);
-                let mut widened: Vec<f64> = data.iter().map(|&item| f64::from(item)).collect();
-                widened[begin..finish].fill(number);
+                let mut widened = i32_to_f64(data);
+                widened[begin..finish].fill(number_to_f64(value));
                 *elements = ElementsKind::PackedF64(widened);
             } else {
-                let mut widened: Vec<Value> =
-                    data.iter().map(|&item| Value::from_i32(item)).collect();
+                let mut widened = i32_to_values(data);
                 widened[begin..finish].fill(value);
                 *elements = ElementsKind::PackedValues(widened);
             }
@@ -95,11 +93,9 @@ pub fn fill_dense(elements: &mut ElementsKind, start: u32, end: u32, value: Valu
         }
         ElementsKind::PackedF64(data) => {
             if value.is_number() {
-                let number = value.as_f64().unwrap_or(f64::NAN);
-                data[begin..finish].fill(number);
+                data[begin..finish].fill(number_to_f64(value));
             } else {
-                let mut widened: Vec<Value> =
-                    data.iter().map(|&item| Value::from_f64(item)).collect();
+                let mut widened = f64_to_values(data);
                 widened[begin..finish].fill(value);
                 *elements = ElementsKind::PackedValues(widened);
             }
@@ -141,11 +137,9 @@ pub fn slice_dense(elements: &ElementsKind, start: u32, end: u32) -> Option<Elem
     match elements {
         ElementsKind::Empty => Some(ElementsKind::Empty),
         ElementsKind::Sparse(_) => None,
-        ElementsKind::PackedI32(data) => Some(ElementsKind::PackedI32(slice_copy(data, lo, hi))),
-        ElementsKind::PackedF64(data) => Some(ElementsKind::PackedF64(slice_copy(data, lo, hi))),
-        ElementsKind::PackedValues(data) => {
-            Some(ElementsKind::PackedValues(slice_copy(data, lo, hi)))
-        }
+        ElementsKind::PackedI32(data) => Some(ElementsKind::PackedI32(data[lo..hi].to_vec())),
+        ElementsKind::PackedF64(data) => Some(ElementsKind::PackedF64(data[lo..hi].to_vec())),
+        ElementsKind::PackedValues(data) => Some(ElementsKind::PackedValues(data[lo..hi].to_vec())),
     }
 }
 
@@ -267,13 +261,12 @@ pub fn splice_dense(
                 let mut added = items.iter().map(|value| value.as_i32_unchecked());
                 drop(data.splice(begin..end, &mut added));
             } else if items.iter().all(|value| value.is_number()) {
-                let mut widened: Vec<f64> = data.iter().map(|&item| f64::from(item)).collect();
+                let mut widened = i32_to_f64(data);
                 let added = items.iter().map(|value| number_to_f64(*value));
                 drop(widened.splice(begin..end, added));
                 *elements = ElementsKind::PackedF64(widened);
             } else {
-                let mut widened: Vec<Value> =
-                    data.iter().map(|&item| Value::from_i32(item)).collect();
+                let mut widened = i32_to_values(data);
                 drop(widened.splice(begin..end, items.iter().copied()));
                 *elements = ElementsKind::PackedValues(widened);
             }
@@ -285,8 +278,7 @@ pub fn splice_dense(
                 let added = items.iter().map(|value| number_to_f64(*value));
                 drop(data.splice(begin..end, added));
             } else {
-                let mut widened: Vec<Value> =
-                    data.iter().map(|&item| Value::from_f64(item)).collect();
+                let mut widened = f64_to_values(data);
                 drop(widened.splice(begin..end, items.iter().copied()));
                 *elements = ElementsKind::PackedValues(widened);
             }
@@ -310,110 +302,12 @@ fn copy_slice<T: Copy>(data: &mut [T], source: usize, target: usize, length: usi
     true
 }
 
-fn slice_copy<T: Clone>(data: &[T], lo: usize, hi: usize) -> Vec<T> {
-    data[lo..hi].to_vec()
-}
-
 fn take_first<T: Copy>(data: &mut Vec<T>) -> Option<T> {
     if data.is_empty() {
         None
     } else {
         Some(data.remove(0))
     }
-}
-
-const INSERTION_SORT_THRESHOLD: usize = 24;
-
-fn stable_sort_by<T: Copy, F>(items: &mut [T], mut compare: F) -> Result<(), JsError>
-where
-    F: FnMut(T, T) -> Result<Ordering, JsError>,
-{
-    let len = items.len();
-    if len < 2 {
-        return Ok(());
-    }
-    let mut chunk_start = 0;
-    while chunk_start < len {
-        let chunk_end = (chunk_start + INSERTION_SORT_THRESHOLD).min(len);
-        insertion_sort(&mut items[chunk_start..chunk_end], &mut compare)?;
-        chunk_start = chunk_end;
-    }
-    let mut scratch = items.to_vec();
-    let mut width = INSERTION_SORT_THRESHOLD;
-    let mut result_in_scratch = false;
-    while width < len {
-        if result_in_scratch {
-            merge_pass(&scratch, items, width, &mut compare)?;
-        } else {
-            merge_pass(items, &mut scratch, width, &mut compare)?;
-        }
-        result_in_scratch = !result_in_scratch;
-        width = width.saturating_mul(2);
-    }
-    if result_in_scratch {
-        items.copy_from_slice(&scratch);
-    }
-    Ok(())
-}
-
-fn insertion_sort<T: Copy, F>(items: &mut [T], compare: &mut F) -> Result<(), JsError>
-where
-    F: FnMut(T, T) -> Result<Ordering, JsError>,
-{
-    let mut index = 1;
-    while index < items.len() {
-        let item = items[index];
-        let mut position = index;
-        while position > 0 && compare(items[position - 1], item)? == Ordering::Greater {
-            items[position] = items[position - 1];
-            position -= 1;
-        }
-        items[position] = item;
-        index += 1;
-    }
-    Ok(())
-}
-
-fn merge_pass<T: Copy, F>(
-    source: &[T],
-    destination: &mut [T],
-    width: usize,
-    compare: &mut F,
-) -> Result<(), JsError>
-where
-    F: FnMut(T, T) -> Result<Ordering, JsError>,
-{
-    let len = source.len();
-    let mut start = 0;
-    while start < len {
-        let middle = (start + width).min(len);
-        let end = (start + width.saturating_mul(2)).min(len);
-        let mut left = start;
-        let mut right = middle;
-        let mut output = start;
-        while left < middle && right < end {
-            if compare(source[left], source[right])? == Ordering::Greater {
-                destination[output] = source[right];
-                right += 1;
-            } else {
-                destination[output] = source[left];
-                left += 1;
-            }
-            output += 1;
-        }
-        while left < middle {
-            destination[output] = source[left];
-            left += 1;
-            output += 1;
-        }
-        while right < end {
-            destination[output] = source[right];
-            right += 1;
-            output += 1;
-        }
-        start = end;
-    }
-    Ok(())
 }
 
 enum SortKey {
@@ -433,11 +327,32 @@ impl SortKey {
     }
 }
 
+/// Returns `0..len` ordered by `cmp`, ties broken by the original index so the unstable
+/// sort matches a stable one.
+#[inline]
+pub(crate) fn sort_indices_stable<F: FnMut(usize, usize) -> Ordering>(
+    len: usize,
+    mut cmp: F,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_unstable_by(|&left, &right| cmp(left, right).then_with(|| left.cmp(&right)));
+    order
+}
+
 fn sort_with_keys<T: Copy>(values: &mut [T], keys: &[SortKey], vm: &mut Vm) -> Result<(), JsError> {
-    let mut order: Vec<usize> = (0..keys.len()).collect();
-    stable_sort_by(&mut order, |left, right| {
-        compare_lex_keys(&keys[left], &keys[right], vm)
-    })?;
+    let mut failure = None;
+    let order = sort_indices_stable(keys.len(), |left, right| {
+        match compare_lex_keys(&keys[left], &keys[right], vm) {
+            Ok(ordering) => ordering,
+            Err(error) => {
+                failure.get_or_insert(error);
+                Ordering::Equal
+            }
+        }
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
     let sorted: Vec<T> = order.iter().map(|&index| values[index]).collect();
     values.copy_from_slice(&sorted);
     Ok(())
@@ -670,7 +585,7 @@ fn values_equal(left: Value, right: Value, mode: IndexEqMode) -> bool {
     left == right
 }
 
-fn hole_to_undefined(value: Value) -> Value {
+pub(crate) fn hole_to_undefined(value: Value) -> Value {
     if value.is_empty() {
         Value::UNDEFINED
     } else {
@@ -680,6 +595,18 @@ fn hole_to_undefined(value: Value) -> Value {
 
 fn number_to_f64(value: Value) -> f64 {
     value.as_f64().unwrap_or(f64::NAN)
+}
+
+fn i32_to_f64(data: &[i32]) -> Vec<f64> {
+    data.iter().map(|&item| f64::from(item)).collect()
+}
+
+fn i32_to_values(data: &[i32]) -> Vec<Value> {
+    data.iter().map(|&item| Value::from_i32(item)).collect()
+}
+
+fn f64_to_values(data: &[f64]) -> Vec<Value> {
+    data.iter().map(|&item| Value::from_f64(item)).collect()
 }
 
 pub(crate) fn kind_from_values(values: &[Value]) -> ElementsKind {
@@ -719,7 +646,7 @@ mod tests {
     use super::*;
     use crate::heap::Heap;
     use crate::value::{ObjectId, SymbolId};
-    use num_bigint::BigInt;
+    use crate::bigint::BigInt;
 
     fn ints(values: &[i32]) -> ElementsKind {
         ElementsKind::PackedI32(values.to_vec())

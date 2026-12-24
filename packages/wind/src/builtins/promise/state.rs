@@ -6,13 +6,13 @@
 //! promise cannot fail and callers do not have to decide where a throwing `then` belongs.
 
 use crate::builtins::number::{is_construct_call, new_target_prototype};
-use crate::builtins::{R, arg, err, with_roots};
+use crate::builtins::{Host, R, arg, err, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::{
     ArenaMut, NativeSlots, ObjHeader, ObjectKind, Phase, PromiseData, PromiseState, Reaction,
     SlabClass,
 };
-use crate::host::{HostHooks, RejectionOp};
+use crate::host::RejectionOp;
 use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, caught_value, is_callable};
 
@@ -63,12 +63,7 @@ pub(crate) fn new_promise(vm: &mut Vm) -> ObjectId {
     alloc_promise(vm, vm.intrinsics.promise.proto)
 }
 
-fn settle(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    promise: ObjectId,
-    outcome: Result<Value, Value>,
-) {
+fn settle(vm: &mut Vm, host: Host<'_>, promise: ObjectId, outcome: Result<Value, Value>) {
     let Some(mut data) = data_mut(vm, promise) else {
         return;
     };
@@ -90,40 +85,33 @@ fn settle(
     }
 }
 
-pub(crate) fn reject_promise(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    promise: ObjectId,
-    reason: Value,
-) {
+pub(crate) fn reject_promise(vm: &mut Vm, host: Host<'_>, promise: ObjectId, reason: Value) {
     settle(vm, host, promise, Err(reason));
 }
 
 /// The caller keeps `promise` and `resolution` alive: reading `then` can run page code,
 /// which can collect.
-pub(crate) fn resolve_promise(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    promise: ObjectId,
-    resolution: Value,
-) {
+pub(crate) fn resolve_promise(vm: &mut Vm, host: Host<'_>, promise: ObjectId, resolution: Value) {
     let Some(target) = resolution.as_object() else {
         return settle(vm, host, promise, Ok(resolution));
     };
-    if target == promise {
-        let message = "Chaining cycle detected for promise";
-        let reason = caught_value(vm, &err(ErrorKind::TypeError, message));
-        return reject_promise(vm, host, promise, reason);
-    }
-    let then = match protocol::plain_then(vm, target) {
-        Some(then) => then,
-        None => match protocol::get_then(vm, host, resolution) {
-            Ok(then) => then,
-            Err(error) => {
-                let reason = caught_value(vm, &error);
-                return reject_promise(vm, host, promise, reason);
-            }
-        },
+    let then = if target == promise {
+        Err(err(
+            ErrorKind::TypeError,
+            "Chaining cycle detected for promise",
+        ))
+    } else {
+        match protocol::plain_then(vm, target) {
+            Some(then) => Ok(then),
+            None => protocol::get_then(vm, host, resolution),
+        }
+    };
+    let then = match then {
+        Ok(then) => then,
+        Err(error) => {
+            let reason = caught_value(vm, &error);
+            return reject_promise(vm, host, promise, reason);
+        }
     };
     let Some(then) = then.as_object().filter(|_| is_callable(vm, then)) else {
         return settle(vm, host, promise, Ok(resolution));
@@ -133,12 +121,7 @@ pub(crate) fn resolve_promise(
 
 /// `PerformPromiseThen`. The caller keeps `promise` and what `reaction` refers to alive,
 /// because telling the host about a handler can run host code.
-pub(super) fn react_to(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    promise: ObjectId,
-    reaction: Reaction,
-) {
+pub(super) fn react_to(vm: &mut Vm, host: Host<'_>, promise: ObjectId, reaction: Reaction) {
     let Some(mut data) = data_mut(vm, promise) else {
         return;
     };
@@ -200,7 +183,7 @@ pub(super) fn use_resolving_functions(vm: &mut Vm, promise: ObjectId, uses: u32)
 /// it used one of the functions before it threw.
 pub(super) fn call_with_resolving_functions(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: Host<'_>,
     promise: ObjectId,
     callee: Value,
     this: Value,
@@ -216,17 +199,10 @@ pub(super) fn call_with_resolving_functions(
     }
 }
 
-pub(super) fn promise_ctor(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+pub(super) fn promise_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     if !is_construct_call(vm, this, promise_ctor) {
-        return Err(err(
-            ErrorKind::TypeError,
-            "Promise constructor cannot be invoked without 'new'",
-        ));
+        let message = "Promise constructor cannot be invoked without 'new'";
+        return Err(err(ErrorKind::TypeError, message));
     }
     let executor = arg(args, 0);
     if !is_callable(vm, executor) {

@@ -4,7 +4,7 @@
 
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::ObjHeader;
+use crate::heap::{ElementsKind, FLAG_FROZEN, FLAG_SEALED, ObjHeader, SparseElements};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -18,9 +18,9 @@ fn attach_hole_elements(vm: &mut Vm, id: ObjectId, length: u32) {
         return;
     }
     let kind = if length > MAX_DENSE_ARRAY_LEN {
-        crate::heap::ElementsKind::Sparse(crate::heap::SparseElements::with_len(length))
+        ElementsKind::Sparse(SparseElements::with_len(length))
     } else {
-        crate::heap::ElementsKind::PackedValues(vec![Value::EMPTY; length as usize])
+        ElementsKind::PackedValues(vec![Value::EMPTY; length as usize])
     };
     let holes = vm.heap.alloc_elements(kind);
     let mut header = vm.heap.header(id);
@@ -63,13 +63,13 @@ pub(super) fn set_array_length(
     let mut final_len = new_len;
     let mut blocked = false;
     if new_len < current_len
-        && let Some(stop) = array_shrink_stop(vm, id, header, current_len, new_len)
+        && let Some(stop) = array_shrink_stop(vm, header, current_len, new_len)
     {
         final_len = stop.saturating_add(1);
         blocked = true;
     }
-    if vm.heap.header(id).shape == ShapeId::DICT {
-        let aux = vm.heap.header(id).aux;
+    if header.shape == ShapeId::DICT {
+        let aux = header.aux;
         if let Some(mut dict) = vm.heap.dicts.get_raw_mut(aux) {
             let flags = dict
                 .get(length_atom)
@@ -80,12 +80,27 @@ pub(super) fn set_array_length(
                 Value::from_number(f64::from(final_len)),
                 Value::UNDEFINED,
             );
+            if final_len <= current_len {
+                let remove: Vec<Atom> = dict
+                    .iter()
+                    .filter(|e| {
+                        vm.atoms
+                            .resolve(e.atom)
+                            .and_then(crate::builtins::object::parse_index_string)
+                            .is_some_and(|i| i >= final_len)
+                    })
+                    .map(|e| e.atom)
+                    .collect();
+                for atom in remove {
+                    dict.remove(atom);
+                }
+            }
         }
         bump_proto_if_needed(vm, id);
     } else if final_len > MAX_DENSE_ARRAY_LEN
-        && let Some(elements_id) = vm.heap.header(id).elements
+        && let Some(elements_id) = header.elements
         && let Some(mut kind) = vm.heap.elements.get_mut(elements_id)
-        && !matches!(&*kind, crate::heap::ElementsKind::Sparse(_))
+        && !matches!(&*kind, ElementsKind::Sparse(_))
     {
         kind.make_sparse(final_len);
     }
@@ -97,107 +112,68 @@ pub(super) fn set_array_length(
     let Some(mut kind) = vm.heap.elements.get_mut(elements_id) else {
         return Ok(!blocked);
     };
-    match &mut *kind {
-        crate::heap::ElementsKind::PackedI32(data) => {
-            if final_len as usize <= data.len() {
-                data.truncate(final_len as usize);
-            } else if final_len <= MAX_DENSE_ARRAY_LEN {
-                kind.promote_to_values();
-                if let crate::heap::ElementsKind::PackedValues(values) = &mut *kind {
-                    values.resize(final_len as usize, Value::EMPTY);
-                }
-            }
-        }
-        crate::heap::ElementsKind::PackedF64(data) => {
-            if final_len as usize <= data.len() {
-                data.truncate(final_len as usize);
-            } else if final_len <= MAX_DENSE_ARRAY_LEN {
-                kind.promote_to_values();
-                if let crate::heap::ElementsKind::PackedValues(values) = &mut *kind {
-                    values.resize(final_len as usize, Value::EMPTY);
-                }
-            }
-        }
-        crate::heap::ElementsKind::PackedValues(data) if final_len <= MAX_DENSE_ARRAY_LEN => {
-            data.resize(final_len as usize, Value::EMPTY)
-        }
-        crate::heap::ElementsKind::PackedValues(data) => data.truncate(final_len as usize),
-        crate::heap::ElementsKind::Sparse(map) => map.shrink(final_len),
-        crate::heap::ElementsKind::Empty => {
-            if final_len > 0 && final_len <= MAX_DENSE_ARRAY_LEN {
-                *kind =
-                    crate::heap::ElementsKind::PackedValues(vec![Value::EMPTY; final_len as usize]);
-            }
-        }
-    }
-    drop(kind);
-    if final_len <= current_len
-        && let Some(mut dict) = if vm.heap.header(id).shape == ShapeId::DICT {
-            vm.heap.dicts.get_raw_mut(vm.heap.header(id).aux)
-        } else {
-            None
-        }
-    {
-        let remove: Vec<Atom> = dict
-            .iter()
-            .filter(|e| {
-                vm.atoms
-                    .resolve(e.atom)
-                    .and_then(crate::builtins::object::parse_index_string)
-                    .is_some_and(|i| i >= final_len)
-            })
-            .map(|e| e.atom)
-            .collect();
-        for a in remove {
-            dict.remove(a);
-        }
-    }
+    resize_elements(&mut kind, final_len);
     Ok(!blocked)
 }
 
-fn array_shrink_stop(
-    vm: &Vm,
-    _id: ObjectId,
-    header: ObjHeader,
-    current: u32,
-    new_len: u32,
-) -> Option<u32> {
+fn resize_elements(kind: &mut ElementsKind, length: u32) {
+    let len = length as usize;
+    if matches!(
+        &*kind,
+        ElementsKind::PackedI32(_) | ElementsKind::PackedF64(_)
+    ) && len > kind.len() as usize
+    {
+        if length <= MAX_DENSE_ARRAY_LEN {
+            kind.promote_to_values();
+            if let ElementsKind::PackedValues(values) = &mut *kind {
+                values.resize(len, Value::EMPTY);
+            }
+        }
+        return;
+    }
+    match kind {
+        ElementsKind::PackedI32(data) => data.truncate(len),
+        ElementsKind::PackedF64(data) => data.truncate(len),
+        ElementsKind::PackedValues(data) if length <= MAX_DENSE_ARRAY_LEN => {
+            data.resize(len, Value::EMPTY)
+        }
+        ElementsKind::PackedValues(data) => data.truncate(len),
+        ElementsKind::Sparse(map) => map.shrink(length),
+        ElementsKind::Empty if length > 0 && length <= MAX_DENSE_ARRAY_LEN => {
+            *kind = ElementsKind::PackedValues(vec![Value::EMPTY; len]);
+        }
+        ElementsKind::Empty => {}
+    }
+}
+
+fn array_shrink_stop(vm: &Vm, header: ObjHeader, current: u32, new_len: u32) -> Option<u32> {
     let mut stop: Option<u32> = None;
     let mut note = |index: u32| {
         if index >= new_len && (index < current || header.shape == ShapeId::DICT) {
             stop = Some(stop.map_or(index, |s| s.max(index)));
         }
     };
-    if header.flags & (crate::heap::FLAG_SEALED | crate::heap::FLAG_FROZEN) != 0
-        && let Some(elements) = header.elements
-        && let Some(kind) = vm.heap.elements.get(elements)
+    if header.flags & (FLAG_SEALED | FLAG_FROZEN) != 0
+        && let Some(kind) = header
+            .elements
+            .and_then(|elements| vm.heap.elements.get(elements))
     {
-        match kind {
-            crate::heap::ElementsKind::PackedI32(data) => {
-                if !data.is_empty() {
-                    note((data.len() as u32).saturating_sub(1));
-                }
-            }
-            crate::heap::ElementsKind::PackedF64(data) => {
-                if !data.is_empty() {
-                    note((data.len() as u32).saturating_sub(1));
-                }
-            }
-            crate::heap::ElementsKind::PackedValues(data) => {
-                for (index, value) in data.iter().enumerate() {
-                    if !value.is_empty() {
-                        note(index as u32);
-                    }
-                }
-            }
-            crate::heap::ElementsKind::Sparse(map) => {
-                for (index, value) in map.iter() {
-                    if !value.is_empty() {
-                        note(*index);
-                    }
-                }
-            }
-            crate::heap::ElementsKind::Empty => {}
+        let last = match kind {
+            ElementsKind::PackedI32(data) => data.len().checked_sub(1).map(|i| i as u32),
+            ElementsKind::PackedF64(data) => data.len().checked_sub(1).map(|i| i as u32),
+            ElementsKind::PackedValues(data) => data
+                .iter()
+                .rposition(|value| !value.is_empty())
+                .map(|i| i as u32),
+            ElementsKind::Sparse(map) => map
+                .iter()
+                .filter(|entry| !entry.1.is_empty())
+                .map(|(index, _)| *index)
+                .max(),
+            ElementsKind::Empty => None,
+        };
+        if let Some(index) = last {
+            note(index);
         }
     }
     if header.shape == ShapeId::DICT

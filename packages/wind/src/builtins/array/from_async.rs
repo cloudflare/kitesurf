@@ -6,10 +6,10 @@
 //! driven by promise reaction jobs.
 
 use super::*;
+use crate::builtins::prelude::{CaptureMode, PreludeExtra, PreludeSpec};
 use crate::compiler::bytecode::ChunkFlags;
 use crate::heap::ObjectKind;
-use crate::builtins::{array_get, install::evaluate_late_builtin};
-use crate::vm::{NativeFnPtr, value_is_constructor};
+use crate::vm::value_is_constructor;
 
 /// Where the values of `INTRINSICS` and the natives wait for the first call.
 const CAPTURED: &str = "\0ks_array_from_async_captured";
@@ -30,438 +30,103 @@ const INTRINSICS: [&[&str]; 10] = [
     &["globalThis"],
 ];
 
-const FROM_ASYNC_PRELUDE: &str = r#"(function(
-  functionCall, asyncIteratorSymbol, iteratorSymbol, IntrinsicArray, ObjectCtor,
-  objectDefineProperty, objectGetOwnPropertyDescriptor, TypeErrorCtor,
-  mathFloor, globalObject, isConstructor, isSloppy, constructIntrinsic, promiseIntrinsic
-) {
-  "use strict";
-  function invoke(fn, thisArg, first, second, third) {
-    switch (arguments.length) {
-      case 2:
-        return functionCall.call(fn, thisArg);
-      case 3:
-        return functionCall.call(fn, thisArg, first);
-      case 4:
-        return functionCall.call(fn, thisArg, first, second);
-      default:
-        return functionCall.call(fn, thisArg, first, second, third);
-    }
-  }
-  var intrinsicPromise = null;
-  function promiseCtor() {
-    if (intrinsicPromise === null) {
-      intrinsicPromise = promiseIntrinsic();
-    }
-    return intrinsicPromise;
-  }
-  function isObject(value) {
-    return value !== null && (typeof value === "object" || typeof value === "function");
-  }
-  function coerceThisArg(fn, thisArg) {
-    if (!isSloppy(fn)) {
-      return thisArg;
-    }
-    if (thisArg === undefined || thisArg === null) {
-      return globalObject;
-    }
-    if (typeof thisArg !== "object" && typeof thisArg !== "function") {
-      return ObjectCtor(thisArg);
-    }
-    return thisArg;
-  }
-  function getMethod(value, key) {
-    if (value === null || value === undefined) {
-      throw new TypeErrorCtor("Array.fromAsync cannot convert null or undefined to object");
-    }
-    var method = value[key];
-    if (method === undefined || method === null) {
-      return undefined;
-    }
-    if (typeof method !== "function") {
-      throw new TypeErrorCtor("iterator method is not callable");
-    }
-    return method;
-  }
-  function toLength(value) {
-    var number = +value;
-    if (number !== number || number <= 0) {
-      return 0;
-    }
-    if (number === Infinity) {
-      return 9007199254740991;
-    }
-    var integer = mathFloor(number);
-    return integer > 9007199254740991 ? 9007199254740991 : integer;
-  }
-  function arrayLikeLength(value) {
-    return toLength(value.length);
-  }
-  function defineElement(target, index, value) {
-    var key = "" + index;
-    var existing = invoke(objectGetOwnPropertyDescriptor, ObjectCtor, target, key);
-    if (existing !== undefined && existing.configurable === false) {
-      throw new TypeErrorCtor("cannot redefine property");
-    }
-    invoke(objectDefineProperty, ObjectCtor, target, key, {
-      value: value,
-      writable: true,
-      enumerable: true,
-      configurable: true
-    });
-  }
-  function fromAsync(asyncItems, mapfn, thisArg) {
-    var C = this;
-    var PromiseCtor = promiseCtor();
-    return new PromiseCtor(function(resolve, reject) {
-      var mapping = false;
-      if (mapfn !== undefined) {
-        if (typeof mapfn !== "function") {
-          reject(new TypeErrorCtor("Array.fromAsync mapfn is not callable"));
-          return;
-        }
-        mapping = true;
-      }
-      var usingAsync = false;
-      var usingSync = false;
-      var iterator;
-      var nextMethod;
-      var iteratorDone = false;
-      var hasIterator = false;
-      var A;
-      var k = 0;
-      var len = 0;
+const FROM_ASYNC_PRELUDE: &str = concat!(
+    r#"(function(functionCall,asyncIteratorSymbol,iteratorSymbol,IntrinsicArray,ObjectCtor,obje"#,
+    r#"ctDefineProperty,objectGetOwnPropertyDescriptor,TypeErrorCtor,mathFloor,globalObjec"#,
+    r#"t,isConstructor,isSloppy,con"#,
+    r#"structIntrinsic,promiseIntrinsic){"use strict";function invoke(fn,thisArg,a,b,c){switch("#,
+    r#"arguments.length){case 2:return functionCall.call(fn,thisArg);case 3:return functionCall"#,
+    r#".call(fn,thisArg,a);case 4:return functionCall.call(fn,thisArg,a,b);default:return funct"#,
+    r#"ionCall.call(fn,thisArg,a,b,c);}}var intrinsicPromise=null;function promiseCtor(){return"#,
+    r#" intrinsicPromise===null?(intrinsicPromise=promiseIntrinsic()):intrinsicPromise;}functio"#,
+    r#"n isObject(value){return value!==null&&(typeof value==="object"||typeof value==="functio"#,
+    r#"n");}function coerceThisArg(fn,thisArg){if(!isSloppy(fn))return thisArg;if(thisArg===und"#,
+    r#"efined||thisArg===null)return globalObject;if(typeof thisArg!=="object"&&typeof thisArg!=="#,
+    r#""function")return ObjectCtor(thisArg);return thisArg;}function getMethod(value,key){if(v"#,
+    r#"alue===null||value===undefined)throw new TypeErrorCtor("Array.fromAsync cannot convert n"#,
+    r#"ull or undefined to object");var method=value[key];if(method===undefined||method===null)"#,
+    r#"return undefined;if(typeof method!=="function")throw new TypeErrorCtor("iterator method "#,
+    r#"is not callable");return method;}function toLength(value){var number=+value;if(number!=="#,
+    r#"number||number<=0)return 0;if(number===Infinity)return 9007199254740991;var integer=math"#,
+    r#"Floor(number);return integer>9007199254740991?9007199254740991:integer;}function define"#,
+    r#"Element(target,index,value){var key=""+index,existing=invoke(objectGetOwnPropertyDescrip"#,
+    r#"tor,ObjectCtor,target,key);if(existing!==undefined&&existing.configurable===false)throw "#,
+    r#"new TypeErrorCtor("cannot redefine property");invoke(objectDefineProperty,ObjectCtor,tar"#,
+    r#"get,key,{value:value,writable:true,enumerable:true,configurable:true});}function fromAsy"#,
+    r#"nc(asyncItems,mapfn,thisArg){var C=this;var PromiseCtor=promiseCtor();return new Promise"#,
+    r#"Ctor(function(resolve,reject){var mapping=false;if(mapfn!==undefined){if(typeof mapfn!=="#,
+    r#""function"){reject(new TypeErrorCtor("Array.fromAsync mapfn is not callable"));return;}m"#,
+    r#"apping=true;}var iterator,nextMethod,A;var iteratorDone=false,hasIterator=false;var k=0,"#,
+    r#"len=0,usingSync=false;function schedule(callback){PromiseCtor.resolve(undefined).then(fu"#,
+    r#"nction(){try{callback();}catch(error){fail(error);}});}function fail(error){if(!hasItera"#,
+    r#"tor||iteratorDone||iterator===undefined){reject(error);return;}var close;iteratorDone=tr"#,
+    r#"ue;try{close=iterator.return;if(typeof close!=="function"){reject(error);return;}close=i"#,
+    r#"nvoke(close,iterator);}catch(ignored){reject(error);return;}PromiseCtor.resolve(close).t"#,
+    r#"hen(function(){reject(error);},function(){reject(error);});}function awaitValue(value,on"#,
+    r#"Fulfilled){var settled=false;function succeed(result){if(settled)return;settled=true;sch"#,
+    r#"edule(function(){onFulfilled(result);});}function rejectAwait(reason){if(settled)return;"#,
+    r#"settled=true;schedule(function(){fail(reason);});}function resolve(current,depth){if(set"#,
+    r#"tled)return;if(depth>1024){rejectAwait(new TypeErrorCtor("too much recursion"));return;}"#,
+    r#"if(!isObject(current)){succeed(current);return;}var nativePromise=false,then;try{nativeP"#,
+    r#"romise=current instanceof PromiseCtor;then=current.then;}catch(error){rejectAwait(error)"#,
+    r#";return;}if(typeof then!=="function"){succeed(current);return;}if(nativePromise){try{inv"#,
+    r#"oke(then,current,function(resolved){succeed(resolved);},function(reason){rejectAwait(rea"#,
+    r#"son);});}catch(error){rejectAwait(error);}return;}schedule(function(){var called=false;f"#,
+    r#"unction onResolved(resolved){if(called)return;called=true;resolve(resolved,depth+1);}fun"#,
+    r#"ction onRejected(reason){if(called)return;called=true;rejectAwait(reason);}try{invoke(th"#,
+    r#"en,current,onResolved,onRejected);}catch(error){onRejected(error);}});}resolve(value,0);"#,
+    r#"}function finish(){iteratorDone=true;try{A.length=k;}catch(error){reject(error);return;}"#,
+    r#"resolve(A);}function nextStep(){if(hasIterator)iteratorStep();else arrayLikeStep();}func"#,
+    r#"tion storeValue(value){try{defineElement(A,k,value);}catch(error){fail(error);return;}k+"#,
+    r#"=1;nextStep();}function processValue(value){if(!mapping){storeValue(value);return;}var m"#,
+    r#"apped;try{mapped=invoke(mapfn,coerceThisArg(mapfn,thisArg),value,k);}catch(error){fail(e"#,
+    r#"rror);return;}awaitValue(mapped,storeValue);}function iteratorStep(){var result;try{resu"#,
+    r#"lt=invoke(nextMethod,iterator);}catch(error){fail(error);return;}if(usingSync){if(!isObj"#,
+    r#"ect(result)){fail(new TypeErrorCtor("iterator result is not an object"));return;}var don"#,
+    r#"e,value;try{done=!!result.done;value=result.value;}catch(error){fail(error);return;}awai"#,
+    r#"tValue(value,function(awaited){if(done){finish();return;}processValue(awaited);});return"#,
+    r#";}awaitValue(result,function(resolved){if(!isObject(resolved)){fail(new TypeErrorCtor("i"#,
+    r#"terator result is not an object"));return;}var done,value;try{done=!!resolved.done;if(!d"#,
+    r#"one)value=resolved.value;}catch(error){fail(error);return;}if(done){finish();return;}pro"#,
+    r#"cessValue(value);});}function arrayLikeStep(){if(k>=len){finish();return;}var value;try{"#,
+    r#"value=asyncItems[k];}catch(error){reject(error);return;}awaitValue(value,processValue);}"#,
+    r#"var asyncMethod,syncMethod;try{asyncMethod=getMethod(asyncItems,asyncIteratorSymbol);if("#,
+    r#"asyncMethod===undefined)syncMethod=getMethod(asyncItems,iteratorSymbol);}catch(error){re"#,
+    r#"ject(error);return;}var isIterable=asyncMethod!==undefined||syncMethod!==undefined;using"#,
+    r#"Sync=asyncMethod===undefined&&isIterable;if(isIterable){try{A=isConstructor(C)?construct"#,
+    r#"Intrinsic(C):new IntrinsicArray(0);}catch(error){reject(error);return;}try{var iteratorM"#,
+    r#"ethod=asyncMethod!==undefined?asyncMethod:syncMethod;iterator=invoke(iteratorMethod,asyn"#,
+    r#"cItems);if(!isObject(iterator)){reject(new TypeErrorCtor("iterator is not an object"));r"#,
+    r#"eturn;}nextMethod=iterator.next;if(typeof nextMethod!=="function"){reject(new TypeErrorC"#,
+    r#"tor("iterator next is not callable"));return;}}catch(error){reject(error);return;}hasIte"#,
+    r#"rator=true;iteratorStep();return;}try{len=toLength(asyncItems.length);A=isConstructor(C)"#,
+    r#"?constructIntrinsic(C,len):new IntrinsicArray(len);}catch(error){reject(error);return;}a"#,
+    r#"rrayLikeStep();});}return fromAsync;})"#
+);
 
-      function schedule(callback) {
-        PromiseCtor.resolve(undefined).then(function() {
-          try {
-            callback();
-          } catch (error) {
-            fail(error);
-          }
-        });
-      }
+#[rustfmt::skip]
+const FROM_ASYNC_NATIVES: [PreludeExtra; 4] = [
+    PreludeExtra::Native("isConstructor", from_async_is_constructor),
+    PreludeExtra::Native("isSloppy", from_async_is_sloppy),
+    PreludeExtra::Native("construct", from_async_construct),
+    PreludeExtra::Native("intrinsicPromise", from_async_intrinsic_promise),
+];
 
-      function fail(error) {
-        if (!hasIterator || iteratorDone || iterator === undefined) {
-          reject(error);
-          return;
-        }
-        iteratorDone = true;
-        var returnMethod;
-        try {
-          returnMethod = iterator.return;
-        } catch (ignored) {
-          reject(error);
-          return;
-        }
-        if (returnMethod === undefined || returnMethod === null) {
-          reject(error);
-          return;
-        }
-        if (typeof returnMethod !== "function") {
-          reject(error);
-          return;
-        }
-        var closeResult;
-        try {
-          closeResult = invoke(returnMethod, iterator);
-        } catch (ignored) {
-          reject(error);
-          return;
-        }
-        PromiseCtor.resolve(closeResult).then(function() {
-          reject(error);
-        }, function() {
-          reject(error);
-        });
-      }
+#[rustfmt::skip]
+const FROM_ASYNC_SPEC: PreludeSpec = PreludeSpec {
+    source: FROM_ASYNC_PRELUDE,
+    capture: CaptureMode::Paths {
+        intrinsics: &INTRINSICS,
+        extras: &FROM_ASYNC_NATIVES,
+    },
+    captured: CAPTURED,
+    prefix: &[],
+    outputs: &[],
+    result_name: IMPLEMENTATION,
+    result_hidden: true,
+};
 
-      function awaitValue(value, onFulfilled) {
-        var settled = false;
-        function succeed(result) {
-          if (settled) {
-            return;
-          }
-          settled = true;
-          schedule(function() {
-            onFulfilled(result);
-          });
-        }
-        function rejectAwait(reason) {
-          if (settled) {
-            return;
-          }
-          settled = true;
-          schedule(function() {
-            fail(reason);
-          });
-        }
-        function resolve(current, depth) {
-          if (settled) {
-            return;
-          }
-          if (depth > 1024) {
-            rejectAwait(new TypeErrorCtor("too much recursion"));
-            return;
-          }
-          if (current !== null && (typeof current === "object" || typeof current === "function")) {
-            var nativePromise = false;
-            try {
-              nativePromise = current instanceof PromiseCtor;
-            } catch (error) {
-              rejectAwait(error);
-              return;
-            }
-            var then;
-            try {
-              then = current.then;
-            } catch (error) {
-              rejectAwait(error);
-              return;
-            }
-            if (typeof then === "function") {
-              if (nativePromise) {
-                try {
-                  invoke(then, current, function(resolved) {
-                    succeed(resolved);
-                  }, function(reason) {
-                    rejectAwait(reason);
-                  });
-                } catch (error) {
-                  rejectAwait(error);
-                }
-                return;
-              }
-              schedule(function() {
-                var called = false;
-                function onResolved(resolved) {
-                  if (called) {
-                    return;
-                  }
-                  called = true;
-                  resolve(resolved, depth + 1);
-                }
-                function onRejected(reason) {
-                  if (called) {
-                    return;
-                  }
-                  called = true;
-                  rejectAwait(reason);
-                }
-                try {
-                  invoke(then, current, onResolved, onRejected);
-                } catch (error) {
-                  onRejected(error);
-                }
-              });
-              return;
-            }
-            succeed(current);
-            return;
-          }
-          succeed(current);
-        }
-        resolve(value, 0);
-      }
-
-      function finish() {
-        iteratorDone = true;
-        try {
-          A.length = k;
-        } catch (error) {
-          reject(error);
-          return;
-        }
-        resolve(A);
-      }
-
-      function storeValue(value) {
-        try {
-          defineElement(A, k, value);
-        } catch (error) {
-          fail(error);
-          return;
-        }
-        k += 1;
-        nextStep();
-      }
-
-      function processIteratorValue(value) {
-        if (!mapping) {
-          storeValue(value);
-          return;
-        }
-        var mapped;
-        try {
-          mapped = invoke(mapfn, coerceThisArg(mapfn, thisArg), value, k);
-        } catch (error) {
-          fail(error);
-          return;
-        }
-        awaitValue(mapped, storeValue);
-      }
-
-      function iteratorStep() {
-        var result;
-        try {
-          result = invoke(nextMethod, iterator);
-        } catch (error) {
-          fail(error);
-          return;
-        }
-        if (usingSync) {
-          if (!isObject(result)) {
-            fail(new TypeErrorCtor("iterator result is not an object"));
-            return;
-          }
-          var done;
-          var value;
-          try {
-            done = !!result.done;
-            value = result.value;
-          } catch (error) {
-            fail(error);
-            return;
-          }
-          awaitValue(value, function(awaited) {
-            if (done) {
-              finish();
-              return;
-            }
-            processIteratorValue(awaited);
-          });
-          return;
-        }
-        awaitValue(result, function(resolved) {
-          if (!isObject(resolved)) {
-            fail(new TypeErrorCtor("iterator result is not an object"));
-            return;
-          }
-          var done;
-          var value;
-          try {
-            done = !!resolved.done;
-            if (!done) {
-              value = resolved.value;
-            }
-          } catch (error) {
-            fail(error);
-            return;
-          }
-          if (done) {
-            finish();
-            return;
-          }
-          processIteratorValue(value);
-        });
-      }
-
-      function arrayLikeStep() {
-        if (k >= len) {
-          finish();
-          return;
-        }
-        var value;
-        try {
-          value = asyncItems[k];
-        } catch (error) {
-          reject(error);
-          return;
-        }
-        awaitValue(value, function(nextValue) {
-          if (!mapping) {
-            storeValue(nextValue);
-            return;
-          }
-          var mapped;
-          try {
-            mapped = invoke(mapfn, coerceThisArg(mapfn, thisArg), nextValue, k);
-          } catch (error) {
-            reject(error);
-            return;
-          }
-          awaitValue(mapped, storeValue);
-        });
-      }
-
-      function nextStep() {
-        if (hasIterator) {
-          iteratorStep();
-        } else {
-          arrayLikeStep();
-        }
-      }
-
-      var isIterable = false;
-      var asyncMethod;
-      var syncMethod;
-      try {
-        asyncMethod = getMethod(asyncItems, asyncIteratorSymbol);
-        if (asyncMethod === undefined) {
-          syncMethod = getMethod(asyncItems, iteratorSymbol);
-          if (syncMethod !== undefined) {
-            isIterable = true;
-            usingSync = true;
-          }
-        } else {
-          isIterable = true;
-          usingAsync = true;
-        }
-      } catch (error) {
-        reject(error);
-        return;
-      }
-
-      if (isIterable) {
-        try {
-          if (isConstructor(C)) {
-            A = constructIntrinsic(C);
-          } else {
-            A = new IntrinsicArray(0);
-          }
-        } catch (error) {
-          reject(error);
-          return;
-        }
-        try {
-          var iteratorMethod = usingAsync ? asyncMethod : syncMethod;
-          iterator = invoke(iteratorMethod, asyncItems);
-          if (!isObject(iterator)) {
-            reject(new TypeErrorCtor("iterator is not an object"));
-            return;
-          }
-          nextMethod = iterator.next;
-          if (typeof nextMethod !== "function") {
-            reject(new TypeErrorCtor("iterator next is not callable"));
-            return;
-          }
-        } catch (error) {
-          reject(error);
-          return;
-        }
-        hasIterator = true;
-        iteratorStep();
-        return;
-      }
-
-      try {
-        len = arrayLikeLength(asyncItems);
-        if (isConstructor(C)) {
-          A = constructIntrinsic(C, len);
-        } else {
-          A = new IntrinsicArray(len);
-        }
-      } catch (error) {
-        reject(error);
-        return;
-      }
-      arrayLikeStep();
-    });
-  }
-  return fromAsync;
-})"#;
-
+#[optimize(size)]
 fn from_async_is_constructor(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -475,6 +140,7 @@ fn from_async_is_constructor(
     })
 }
 
+#[optimize(size)]
 fn from_async_is_sloppy(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -503,6 +169,7 @@ fn from_async_is_sloppy(
     Ok(if sloppy { TRUE } else { FALSE })
 }
 
+#[optimize(size)]
 fn from_async_construct(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -522,6 +189,7 @@ fn from_async_construct(
     })
 }
 
+#[optimize(size)]
 fn from_async_intrinsic_promise(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -535,11 +203,11 @@ fn from_async_intrinsic_promise(
         .ok_or_else(|| err(ErrorKind::TypeError, "Promise constructor is missing"))
 }
 
+#[rustfmt::skip]
+#[optimize(size)]
 pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Value) {
     let base = vm.enter_roots();
-    let captured = capture(vm, host).expect("Array.fromAsync intrinsics");
-    let captured_atom = vm.atoms.intern(CAPTURED);
-    vm.declare_hidden(captured_atom, captured);
+    FROM_ASYNC_SPEC.capture(vm, host).expect("Array.fromAsync intrinsics");
     let from_async_atom = vm.atoms.intern("fromAsync");
     method(vm, host, ctor_value, "fromAsync", array_from_async);
     if let Ok(func) = get_property(vm, host, ctor_value, from_async_atom) {
@@ -548,58 +216,8 @@ pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Val
     vm.exit_roots(base);
 }
 
-/// Collects the arguments of the prelude into one array, which keeps them alive.
-fn capture(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<Value> {
-    let natives: [(&str, NativeFnPtr); 4] = [
-        ("isConstructor", from_async_is_constructor),
-        ("isSloppy", from_async_is_sloppy),
-        ("construct", from_async_construct),
-        ("intrinsicPromise", from_async_intrinsic_promise),
-    ];
-    let mut values = Vec::with_capacity(INTRINSICS.len() + natives.len());
-    for path in INTRINSICS {
-        let global = vm.atoms.intern(path[0]);
-        let mut value = vm
-            .global_binding(global)
-            .map_or(Value::UNDEFINED, |binding| binding.value);
-        for name in &path[1..] {
-            let atom = vm.atoms.intern(name);
-            value = get_property(vm, host, value, atom)?;
-        }
-        debug_assert!(!value.is_undefined(), "{path:?} is not installed yet");
-        vm.root_temp(value);
-        values.push(value);
-    }
-    for (name, native) in natives {
-        let atom = vm.atoms.intern(name);
-        let value = vm.register_native(atom, native);
-        vm.root_temp(value);
-        values.push(value);
-    }
-    make_array_owned(vm, values)
-}
-
-/// The prelude is long and few pages call `Array.fromAsync`, so its first call compiles it.
-fn implementation(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<Value> {
-    let atom = vm.atoms.intern(IMPLEMENTATION);
-    if let Some(binding) = vm.global_binding(atom) {
-        return Ok(binding.value);
-    }
-    let captured_atom = vm.atoms.intern(CAPTURED);
-    let captured = vm
-        .global_binding(captured_atom)
-        .and_then(|binding| binding.value.as_object())
-        .ok_or_else(|| err(ErrorKind::InternalError, "Array.fromAsync is not installed"))?;
-    let values: Vec<Value> = (0..array_len(vm, captured))
-        .map(|index| array_get(vm, captured, index))
-        .collect();
-    let factory = evaluate_late_builtin(vm, host, FROM_ASYNC_PRELUDE)?;
-    vm.root_temp(factory);
-    let value = vm.call_value(factory, Value::UNDEFINED, &values, host)?;
-    vm.declare_hidden(atom, value);
-    Ok(value)
-}
-
+#[rustfmt::skip]
+#[optimize(size)]
 fn array_from_async(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -611,7 +229,7 @@ fn array_from_async(
         for &value in args {
             vm.root_temp(value);
         }
-        let implementation = implementation(vm, host)?;
+        let implementation = FROM_ASYNC_SPEC.ensure(vm, host)?;
         vm.root_temp(implementation);
         vm.call_value(implementation, this, args, host)
     })
@@ -712,7 +330,7 @@ mod tests {
         engine.eval_script(source).expect("call");
         let stack = engine.eval_script("stack").expect("stack");
         assert!(stack.contains("mapper"), "{stack}");
-        for hidden in ["invoke", "awaitValue", "processIteratorValue", "nextStep"] {
+        for hidden in ["invoke", "awaitValue", "processValue", "nextStep"] {
             assert!(!stack.contains(hidden), "{hidden} in {stack}");
         }
         let later = engine

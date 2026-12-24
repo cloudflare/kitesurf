@@ -105,8 +105,8 @@ fn part(vm: &Vm, item: Value) -> Option<Part<'_>> {
     };
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Ordinary {
-        let spreads = plain_object::read(vm, id, SPREADABLE)?;
-        let whole = spreads.is_none_or(|value| value.is_undefined());
+        let whole =
+            plain_object::read(vm, id, SPREADABLE)?.is_none_or(|value| value.is_undefined());
         return whole.then_some(Part::One(item));
     }
     let plain = header.kind == ObjectKind::Array

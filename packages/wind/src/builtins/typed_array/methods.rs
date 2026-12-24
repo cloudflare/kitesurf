@@ -12,15 +12,15 @@ use super::bytes::{
     alloc_ta_from_bytes, copy_bytes, copy_view_as, load_element, store_bytes, store_element,
 };
 use super::view::{
-    ResolvedView, TAG_TA, alloc_view, alloc_view_tracked, buffer_byte_len, buffer_is_immutable,
-    buffer_meta, buffer_mut, buffer_ref, ctor_id, element_to_value, external_buffer_handle,
-    from_end, from_start, norm_rel, re, read_values, reserved_vec, resolve_ta,
-    sync_external_buffer, sync_view_buffer, ta_checked, ta_checked_write, te, to_index, to_length,
-    to_typed_array_length, typed_array_proto_for_kind, value_to_element,
+    ResolvedView, TAG_TA, alloc_ta_filled, buffer_is_immutable, buffer_mut, buffer_ref, ctor_id,
+    element_to_value, external_buffer_handle, from_end, invalid_ta_length, norm_rel, re,
+    read_values, reserved_vec, resolve_ta, species_constructor, sync_external_buffer,
+    sync_view_buffer, ta_checked, ta_checked_write, ta_elems, te, to_length, to_trunc,
+    typed_array_proto_for_kind, value_to_element,
 };
-use super::{DETACHED, callback_this, kind_name};
+use super::callback_this;
 use crate::atom::Atom;
-use crate::builtins::symbol::{SYMBOL_ITERATOR, SYMBOL_SPECIES};
+use crate::builtins::symbol::SYMBOL_ITERATOR;
 use crate::builtins::typed_array_ops::{self, TypedArrayKind as Kind, TypedElement};
 use crate::builtins::{FALSE, R, TRUE, arg, array_len, number_ops, sval, to_bool, to_text, with_roots};
 use crate::builtins::to_num;
@@ -31,101 +31,29 @@ use crate::vm::{
     ELEMENT_ACCESS_WORK, Vm, construct_value_inner, get_element, get_property, value_is_constructor,
 };
 
-pub(super) fn is_callable(vm: &Vm, value: Value) -> bool {
-    crate::builtins::proxy::is_callable_value(vm, value)
+type HostRef<'a> = &'a mut dyn HostHooks<Vm>;
+
+pub(super) use crate::builtins::object::is_callable;
+
+fn length_from_value(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u32> {
+    let length = to_length(vm, host, value)?;
+    u32::try_from(length).map_err(|_| invalid_ta_length(vm, value))
 }
 
-pub(super) fn ta_from_buffer(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    buf: ObjectId,
-    args: &[Value],
-    kind: Kind,
-    proto: ObjectId,
-) -> R<Value> {
-    let explicit = args.get(2).is_some_and(|value| !value.is_undefined());
-    let offset = if args.get(1).is_some_and(|value| !value.is_undefined()) {
-        to_index(vm, host, arg(args, 1))?
-    } else {
-        0
-    };
-    let size = kind.elem_size();
-    if offset % size != 0 {
-        return Err(re(&format!(
-            "start offset of {} should be a multiple of {}",
-            kind_name(kind),
-            size
-        )));
-    }
-    let explicit_length = if explicit {
-        Some(to_typed_array_length(vm, host, arg(args, 2))?)
-    } else {
-        None
-    };
-    sync_external_buffer(vm, host, buf);
-    if buffer_ref(vm, buf)?.is_detached() {
-        return Err(te(DETACHED));
-    }
-    let (resizable, _, growable, _) = buffer_meta(vm, buf);
-    let tracking = explicit_length.is_none() && (resizable || growable);
-    let total = buffer_byte_len(vm, buf) as u32;
-    let length = match explicit_length {
-        Some(length) => {
-            let span = length
-                .checked_mul(size)
-                .and_then(|span| offset.checked_add(span))
-                .ok_or_else(|| re("byte length is out of bounds"))?;
-            if span > total {
-                return Err(re("byte length is out of bounds"));
-            }
-            length
-        }
-        None => {
-            if !tracking && !total.is_multiple_of(size) {
-                return Err(re(&format!(
-                    "byte length of {} should be a multiple of {}",
-                    kind_name(kind),
-                    size
-                )));
-            }
-            if offset > total {
-                return Err(re("byte offset is out of bounds"));
-            }
-            (total - offset) / size
-        }
-    };
-    with_roots(vm, |vm| {
-        vm.root_temp(Value::from_object(buf));
-        let view = if tracking {
-            alloc_view_tracked(vm, buf, offset, length, kind.code(), Some(proto))
-        } else {
-            alloc_view(vm, buf, offset, length, kind.code(), Some(proto))
-        };
-        Ok(Value::from_object(view))
-    })
-}
-
-pub(super) fn source_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<u32> {
+pub(super) fn source_length(vm: &mut Vm, host: HostRef<'_>, source: Value) -> R<u32> {
     let Some(id) = source.as_object() else {
         return Err(te("source is not an object"));
     };
     if vm.heap.kind_of(id) == ObjectKind::Array {
         return Ok(array_len(vm, id));
     }
-    let atom = crate::atom::Atom::LENGTH;
-    let value = get_property(vm, host, source, atom)?;
-    let length = to_length(vm, host, value)?;
-    u32::try_from(length).map_err(|_| {
-        re(&format!(
-            "Invalid typed array length: {}",
-            crate::builtins::describe::value_text(vm, value)
-        ))
-    })
+    let value = get_property(vm, host, source, Atom::LENGTH)?;
+    length_from_value(vm, host, value)
 }
 
 pub(super) fn collect_source(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     source: Value,
     kind: Kind,
     len: u32,
@@ -142,7 +70,7 @@ pub(super) fn collect_source(
 
 pub(super) fn collect_iterable_values(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     source: Value,
     method: Value,
 ) -> R<Vec<Value>> {
@@ -189,41 +117,16 @@ fn default_ta_ctor(vm: &mut Vm, kind: Kind) -> R<Value> {
         .ok_or_else(|| te("missing TypedArray constructor"))
 }
 
-fn species_constructor(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    default: Value,
-) -> R<Value> {
-    let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
-    let ctor = get_property(vm, host, target, ctor_atom)?;
-    if ctor.is_undefined() {
-        return Ok(default);
-    }
-    if !ctor.is_object() {
-        return Err(te("constructor is not an object"));
-    }
-    let species_atom = Atom::from_symbol(SYMBOL_SPECIES);
-    let species = get_property(vm, host, ctor, species_atom)?;
-    if species.is_nullish() {
-        return Ok(default);
-    }
-    if !value_is_constructor(vm, species) {
-        return Err(te("species constructor is not a constructor"));
-    }
-    Ok(species)
-}
-
 pub(super) fn species_create(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     this: Value,
     kind: Kind,
     args: &[Value],
     min_len: Option<u32>,
 ) -> R<Value> {
     let default = default_ta_ctor(vm, kind)?;
-    let ctor = species_constructor(vm, host, this, default)?;
+    let ctor = species_constructor(vm, host, this, default, value_is_constructor)?;
     let result = construct_value_inner(vm, host, ctor, args)?;
     let parts =
         resolve_ta(vm, result).map_err(|_| te("species constructor returned a non-TypedArray"))?;
@@ -242,12 +145,7 @@ pub(super) fn species_create(
     Ok(result)
 }
 
-pub(super) fn get_iter_value(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    index: u32,
-) -> R<Value> {
+pub(super) fn get_iter_value(vm: &mut Vm, host: HostRef<'_>, this: Value, index: u32) -> R<Value> {
     let parts = resolve_ta(vm, this)?;
     let data = buffer_ref(vm, parts.buf)?;
     if data.is_detached() || parts.oob || index >= parts.view.length {
@@ -266,7 +164,7 @@ pub(super) fn get_iter_value(
 
 pub(super) fn set_result_element(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     result: Value,
     index: u32,
     value: Value,
@@ -287,12 +185,7 @@ pub(super) fn set_result_element(
     store_element(vm, host, &current, index, element)
 }
 
-fn super_ta_proto(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    kind: Kind,
-) -> Option<ObjectId> {
+fn super_ta_proto(vm: &mut Vm, host: HostRef<'_>, this: Value, kind: Kind) -> Option<ObjectId> {
     let default = default_ta_ctor(vm, kind).ok()?;
     let atom = crate::atom::Atom::PROTOTYPE;
     let base = get_property(vm, host, default, atom).ok()?.as_object()?;
@@ -332,12 +225,7 @@ ta_ctors! {
     big_uint64_array_ctor => BigUint64;
 }
 
-fn construct_from_ctor(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    ctor: Value,
-    len: u32,
-) -> R<Value> {
+fn construct_from_ctor(vm: &mut Vm, host: HostRef<'_>, ctor: Value, len: u32) -> R<Value> {
     with_roots(vm, |vm| {
         vm.root_temp(ctor);
         let len_value = Value::from_number(f64::from(len));
@@ -356,12 +244,7 @@ fn construct_from_ctor(
     })
 }
 
-pub(super) fn ta_from(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+pub(super) fn ta_from(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     if !value_is_constructor(vm, this) {
         return Err(te("TypedArray.from receiver is not a constructor"));
     }
@@ -427,12 +310,7 @@ pub(super) fn ta_from(
     })
 }
 
-pub(super) fn ta_of(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+pub(super) fn ta_of(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     if !value_is_constructor(vm, this) {
         return Err(te("TypedArray.of receiver is not a constructor"));
     }
@@ -450,21 +328,14 @@ pub(super) fn ta_of(
     })
 }
 
-fn set_source_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: Value) -> R<u32> {
+fn set_source_length(vm: &mut Vm, host: HostRef<'_>, source: Value) -> R<u32> {
     if source.is_object() {
         return source_length(vm, host, source);
     }
     // ToObject(source): primitive wrappers inherit length and indexed properties
     // from Number.prototype, String.prototype, etc.
-    let atom = crate::atom::Atom::LENGTH;
-    let value = get_property(vm, host, source, atom)?;
-    let length = to_length(vm, host, value)?;
-    u32::try_from(length).map_err(|_| {
-        re(&format!(
-            "Invalid typed array length: {}",
-            crate::builtins::describe::value_text(vm, value)
-        ))
-    })
+    let value = get_property(vm, host, source, Atom::LENGTH)?;
+    length_from_value(vm, host, value)
 }
 
 fn store_current(
@@ -490,12 +361,7 @@ fn store_current(
     store_element(vm, host, &parts, index, element)
 }
 
-pub(super) fn ta_set(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+pub(super) fn ta_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = resolve_ta(vm, this)?;
     if buffer_is_immutable(vm, parts.buf) {
         return Err(te("immutable ArrayBuffer"));
@@ -553,12 +419,7 @@ pub(super) fn ta_set(
     Ok(Value::UNDEFINED)
 }
 
-pub(super) fn ta_subarray(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+pub(super) fn ta_subarray(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = resolve_ta(vm, this)?;
     let data = buffer_ref(vm, parts.buf)?;
     let src_len = if data.is_detached() || parts.oob {
@@ -581,7 +442,7 @@ pub(super) fn ta_subarray(
         .ok_or_else(|| re("byte offset is out of bounds"))?;
     let new_length = end - begin;
     let default = default_ta_ctor(vm, parts.kind)?;
-    let ctor = species_constructor(vm, host, this, default)?;
+    let ctor = species_constructor(vm, host, this, default, value_is_constructor)?;
     let buf_value = Value::from_object(parts.buf);
     let offset_value = Value::from_number(f64::from(byte_offset));
     let length_value = Value::from_number(f64::from(new_length));
@@ -599,12 +460,7 @@ pub(super) fn ta_subarray(
     })
 }
 
-pub(super) fn ta_copyin(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+pub(super) fn ta_copyin(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = ta_checked_write(vm, this)?;
     let len = parts.view.length;
     let target = norm_rel(vm, host, arg(args, 0), len, 0)?;
@@ -628,13 +484,8 @@ pub(super) fn ta_copyin(
     Ok(this)
 }
 
-fn sort_values(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    values: &mut [Value],
-    comparator: Value,
-) -> R<()> {
-    crate::builtins::sort::merge_sort_values(values, |left, right| {
+fn sort_values(vm: &mut Vm, host: HostRef<'_>, values: &mut [Value], comparator: Value) -> R<()> {
+    crate::builtins::sort::merge_sort_values(values, &mut |left, right| {
         let result = vm.call_value(comparator, Value::UNDEFINED, &[left, right], host)?;
         let number = to_num(vm, host, result)?;
         if number.is_nan() || number == 0.0 {
@@ -649,7 +500,7 @@ fn sort_values(
 
 pub(super) fn convert_values(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     kind: Kind,
     values: &[Value],
 ) -> R<Vec<TypedElement>> {
@@ -679,40 +530,56 @@ fn store_element_bytes(kind: Kind, bytes: &mut [u8], index: usize, element: Type
     Ok(())
 }
 
-pub(super) fn ta_sort(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn sort_typed(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], copy: bool) -> R<Value> {
     let parts = ta_checked(vm, this)?;
     let comparator = arg(args, 0);
-    if !comparator.is_undefined() && !is_callable(vm, comparator) {
-        return Err(te("comparator is not callable"));
-    }
-    if buffer_is_immutable(vm, parts.buf) {
-        return Err(te("immutable ArrayBuffer"));
-    }
-    if comparator.is_undefined() {
-        typed_array_ops::sort_numeric(&mut *buffer_mut(vm, parts.buf)?, &parts.view)?;
-        return Ok(this);
+    if copy {
+        if comparator.is_undefined() {
+            let elems = ta_elems(vm, &parts, 0, parts.view.length)?;
+            let result = alloc_ta_filled(vm, parts.kind, parts.proto, &elems)?;
+            let next = resolve_ta(vm, result)?;
+            typed_array_ops::sort_numeric(&mut *buffer_mut(vm, next.buf)?, &next.view)?;
+            return Ok(result);
+        }
+        if !is_callable(vm, comparator) {
+            return Err(te("comparator is not callable"));
+        }
+    } else {
+        if !comparator.is_undefined() && !is_callable(vm, comparator) {
+            return Err(te("comparator is not callable"));
+        }
+        if buffer_is_immutable(vm, parts.buf) {
+            return Err(te("immutable ArrayBuffer"));
+        }
+        if comparator.is_undefined() {
+            typed_array_ops::sort_numeric(&mut *buffer_mut(vm, parts.buf)?, &parts.view)?;
+            return Ok(this);
+        }
     }
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(comparator);
         let mut values = read_values(vm, host, &parts)?;
         sort_values(vm, host, &mut values, comparator)?;
-        for (index, &value) in values.iter().enumerate() {
-            let element = value_to_element(vm, host, parts.kind, value)?;
-            store_current(vm, host, this, index as u32, element)?;
+        let out = convert_values(vm, host, parts.kind, &values)?;
+        if copy {
+            alloc_ta_filled(vm, parts.kind, parts.proto, &out)
+        } else {
+            for (index, &element) in out.iter().enumerate() {
+                store_current(vm, host, this, index as u32, element)?;
+            }
+            Ok(this)
         }
-        Ok(this)
     })
+}
+
+pub(super) fn ta_sort(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+    sort_typed(vm, host, this, args, false)
 }
 
 pub(super) fn ta_to_sorted(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     this: Value,
     args: &[Value],
 ) -> R<Value> {
@@ -753,16 +620,10 @@ pub(super) fn ta_to_sorted(
     })
 }
 
-pub(super) fn ta_with(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+pub(super) fn ta_with(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = ta_checked(vm, this)?;
     let len = parts.view.length;
-    let number = to_num(vm, host, arg(args, 0))?;
-    let trunc = if number.is_nan() { 0.0 } else { number.trunc() };
+    let trunc = to_trunc(vm, host, arg(args, 0))?;
     let actual = if trunc < 0.0 {
         f64::from(len) + trunc
     } else {
@@ -807,8 +668,8 @@ fn search_element(vm: &Vm, kind: Kind, search: Value, same_zero: bool) -> Option
     Some(TypedElement::Number(value))
 }
 
-fn bigint_search_element(kind: Kind, big: &num_bigint::BigInt) -> Option<TypedElement> {
-    use num_bigint::Sign;
+fn bigint_search_element(kind: Kind, big: &crate::bigint::BigInt) -> Option<TypedElement> {
+    use crate::bigint::Sign;
     let (sign, digits) = big.to_u64_digits();
     if digits.len() > 1 {
         return None;
@@ -816,7 +677,7 @@ fn bigint_search_element(kind: Kind, big: &num_bigint::BigInt) -> Option<TypedEl
     let magnitude = digits.first().copied().unwrap_or(0);
     if kind == Kind::BigInt64 {
         return match sign {
-            Sign::NoSign => Some(TypedElement::BigInt(0)),
+            Sign::Zero => Some(TypedElement::BigInt(0)),
             Sign::Minus if magnitude <= i64::MAX as u64 + 1 => {
                 Some(TypedElement::BigInt((magnitude as i64).wrapping_neg()))
             }
@@ -852,17 +713,12 @@ fn refresh_view(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> R<(Re
     Ok((parts, valid))
 }
 
-pub(super) fn ta_index_of(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+pub(super) fn ta_index_of(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let len = ta_checked(vm, this)?.view.length;
     if len == 0 {
         return Ok(Value::from_i32(-1));
     }
-    let from = from_start(vm, host, arg(args, 1), len)?;
+    let from = norm_rel(vm, host, arg(args, 1), len, 0)?;
     let search = arg(args, 0);
     let (parts, valid_len) = refresh_view(vm, host, this)?;
     if search.is_undefined() {
@@ -885,12 +741,7 @@ pub(super) fn ta_index_of(
     }))
 }
 
-pub(super) fn ta_rindex(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+pub(super) fn ta_rindex(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let len = ta_checked(vm, this)?.view.length;
     if len == 0 {
         return Ok(Value::from_i32(-1));
@@ -898,10 +749,10 @@ pub(super) fn ta_rindex(
     let start = if args.len() < 2 {
         len - 1
     } else {
-        match from_end(vm, host, arg(args, 1), len)? {
-            Some(start) => start,
-            None => return Ok(Value::from_i32(-1)),
-        }
+        let Some(start) = from_end(vm, host, arg(args, 1), len)? else {
+            return Ok(Value::from_i32(-1));
+        };
+        start
     };
     let search = arg(args, 0);
     let (parts, valid_len) = refresh_view(vm, host, this)?;
@@ -923,17 +774,12 @@ pub(super) fn ta_rindex(
     }))
 }
 
-pub(super) fn ta_includes(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+pub(super) fn ta_includes(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let len = ta_checked(vm, this)?.view.length;
     if len == 0 {
         return Ok(FALSE);
     }
-    let from = from_start(vm, host, arg(args, 1), len)?;
+    let from = norm_rel(vm, host, arg(args, 1), len, 0)?;
     let search = arg(args, 0);
     let (parts, valid_len) = refresh_view(vm, host, this)?;
     if search.is_undefined() {
@@ -958,12 +804,7 @@ pub(super) fn ta_includes(
     Ok(if found.is_some() { TRUE } else { FALSE })
 }
 
-pub(super) fn ta_join(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+pub(super) fn ta_join(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let len = ta_checked(vm, this)?.view.length;
     let separator = if arg(args, 0).is_undefined() {
         ",".to_owned()

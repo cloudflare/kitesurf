@@ -3,6 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use crate::error::JsError;
+use crate::vm::call::{enter_get_element, enter_set_element};
+use crate::vm::dispatch_cold::bool_value;
 
 /// Reads `object[key]` when that calls nothing, or a character of a string. `EMPTY` leaves the
 /// read to `get_elem_slow`. An `Option` or a result would go through memory.

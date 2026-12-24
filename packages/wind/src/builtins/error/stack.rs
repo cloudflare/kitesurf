@@ -19,7 +19,7 @@ use crate::heap::{
 use crate::host::{HostHooks, PropDesc};
 use crate::realm::Intrinsics;
 use crate::shape::{DictObject, PropertyFlags};
-use crate::value::{ChunkId, ObjectId, ShapeId, StringId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{CallFrame, FRAME_IS_CONSTRUCT, Vm, get_property};
 
 mod call_sites;
@@ -35,32 +35,26 @@ type Frames = SmallVec<[StackFrame; 4]>;
 const MAX_STACK_FRAMES: usize = 64;
 const DEFAULT_STACK_TRACE_LIMIT: usize = 10;
 
-enum StackLimit {
-    Disabled,
-    Frames(usize),
-}
-
-fn stack_limit(vm: &mut Vm) -> StackLimit {
-    let Some(id) = vm.intrinsics.error_ctor else {
-        return StackLimit::Disabled;
-    };
-    let atom = Atom::STACK_TRACE_LIMIT;
-    let Some(entry) = own_entry(vm, id, atom) else {
-        return StackLimit::Disabled;
-    };
+/// The frame limit when stack capture is enabled, or `None` when it is off.
+#[optimize(size)]
+fn stack_limit(vm: &mut Vm) -> Option<usize> {
+    let id = vm.intrinsics.error_ctor?;
+    let atom = vm.atoms.intern("stackTraceLimit");
+    let entry = own_entry(vm, id, atom)?;
     if entry.flags.is_accessor() || !entry.value.is_number() {
-        return StackLimit::Disabled;
+        return None;
     }
     let limit = entry.value.as_f64().unwrap_or(f64::NAN);
     if limit.is_nan() || limit <= 0.0 {
-        return StackLimit::Frames(0);
+        return Some(0);
     }
     if limit.is_infinite() || limit >= MAX_STACK_FRAMES as f64 {
-        return StackLimit::Frames(MAX_STACK_FRAMES);
+        return Some(MAX_STACK_FRAMES);
     }
-    StackLimit::Frames(limit.trunc() as usize)
+    Some(limit.trunc() as usize)
 }
 
+#[optimize(size)]
 fn page_frames(vm: &Vm) -> impl Iterator<Item = &CallFrame> {
     let innermost = vm.frames.iter().rev();
     innermost.filter(|frame| !vm.chunks.is_builtin(frame.chunk))
@@ -76,17 +70,19 @@ fn kept_frames<'a>(frames: impl Iterator<Item = &'a CallFrame>, limit: usize) ->
     kept.collect()
 }
 
+#[optimize(size)]
 fn limited_frames(vm: &Vm, limit: usize) -> Frames {
     kept_frames(page_frames(vm), limit)
 }
 
+#[optimize(size)]
 fn constructor_frames(vm: &Vm, constructor_opt: Value, limit: usize) -> Frames {
     if constructor_opt.is_undefined() {
         return limited_frames(vm, limit);
     }
     let chunk = constructor_opt
         .as_object()
-        .and_then(|id| closure_chunk(vm, id));
+        .and_then(|id| crate::builtins::function::closure_chunk_of(vm, id));
     let Some(chunk) = chunk else {
         return SmallVec::new();
     };
@@ -94,36 +90,47 @@ fn constructor_frames(vm: &Vm, constructor_opt: Value, limit: usize) -> Frames {
     kept_frames(outside.skip(1), limit)
 }
 
-fn closure_chunk(vm: &Vm, id: ObjectId) -> Option<ChunkId> {
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Closure {
-        return None;
-    }
-    vm.heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)
-}
-
+#[optimize(size)]
 fn free_existing_trace(vm: &mut Vm, id: ObjectId) {
     let header = vm.heap.header(id);
-    if header.flags & FLAG_EXOTIC != 0 {
+    let exotic = header.flags & FLAG_EXOTIC != 0;
+    let mut traced = header.flags & FLAG_TRACE != 0;
+    if !exotic && !traced {
+        return;
+    }
+    if exotic {
         vm.heap.stack_traces.free_raw(payload_index(&header));
-        let mut next = header;
+    }
+    if traced && let Some(slot) = vm.heap.stack_trace_objects.remove(&id) {
+        vm.heap.stack_traces.free_raw(slot);
+    } else {
+        traced = false;
+    }
+    let mut next = header;
+    if exotic {
         next.payload = 0;
         next.flags &= !FLAG_EXOTIC;
-        vm.heap.set_header(id, &next);
     }
-    if header.flags & FLAG_TRACE != 0
-        && let Some(slot) = vm.heap.stack_trace_objects.remove(&id)
-    {
-        vm.heap.stack_traces.free_raw(slot);
-        let mut next = vm.heap.header(id);
+    if traced {
         next.flags &= !FLAG_TRACE;
-        vm.heap.set_header(id, &next);
     }
+    vm.heap.set_header(id, &next);
 }
 
+#[optimize(size)]
+fn attach_trace(vm: &mut Vm, id: ObjectId, slot: u32) {
+    let mut next = vm.heap.header(id);
+    if next.kind == ObjectKind::Ordinary && next.flags & FLAG_ERROR != 0 {
+        next.payload = u64::from(slot);
+        next.flags |= FLAG_EXOTIC;
+    } else {
+        vm.heap.stack_trace_objects.insert(id, slot);
+        next.flags |= FLAG_TRACE;
+    }
+    vm.heap.set_header(id, &next);
+}
+
+#[optimize(size)]
 fn store_trace(vm: &mut Vm, id: ObjectId, frames: Option<Frames>, message: Option<StringId>) {
     free_existing_trace(vm, id);
     let Some(frames) = frames else {
@@ -133,26 +140,17 @@ fn store_trace(vm: &mut Vm, id: ObjectId, frames: Option<Frames>, message: Optio
         .heap
         .stack_traces
         .alloc_raw(StackTraceData::Frames(frames, message));
-    let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Ordinary && header.flags & FLAG_ERROR != 0 {
-        let mut next = header;
-        next.payload = u64::from(slot);
-        next.flags |= FLAG_EXOTIC;
-        vm.heap.set_header(id, &next);
-    } else {
-        vm.heap.stack_trace_objects.insert(id, slot);
-        let mut next = header;
-        next.flags |= FLAG_TRACE;
-        vm.heap.set_header(id, &next);
-    }
+    attach_trace(vm, id, slot);
 }
 
+#[optimize(size)]
 fn stack_accessors(vm: &Vm) -> Option<(Value, Value)> {
     let get = vm.intrinsics.error_stack_getter?;
     let set = vm.intrinsics.error_stack_setter?;
     Some((Value::from_object(get), Value::from_object(set)))
 }
 
+#[optimize(size)]
 fn install_error_accessor(vm: &mut Vm, id: ObjectId) {
     let Some((get, set)) = stack_accessors(vm) else {
         return;
@@ -163,6 +161,7 @@ fn install_error_accessor(vm: &mut Vm, id: ObjectId) {
 
 /// Keeps the message that the error `id` is constructed with, because its stack shows that one
 /// even after the page has changed the property.
+#[optimize(size)]
 pub(crate) fn set_message(vm: &mut Vm, id: ObjectId, text: StringId) {
     if let Some(slot) = trace_slot(vm, id)
         && let Some(mut trace) = vm.heap.stack_traces.get_raw_mut(slot)
@@ -174,14 +173,12 @@ pub(crate) fn set_message(vm: &mut Vm, id: ObjectId, text: StringId) {
 
 /// Marks `id` as an error and keeps the running frames on it. The names and URLs of chunks that
 /// a trace mentions outlive their code, so an error nobody inspects costs no text.
+#[optimize(size)]
 pub(crate) fn capture(vm: &mut Vm, id: ObjectId) {
     let mut header = vm.heap.header(id);
     header.flags |= FLAG_ERROR;
     vm.heap.set_header(id, &header);
-    let frames = match stack_limit(vm) {
-        StackLimit::Disabled => None,
-        StackLimit::Frames(limit) => Some(limited_frames(vm, limit)),
-    };
+    let frames = stack_limit(vm).map(|limit| limited_frames(vm, limit));
     store_trace(vm, id, frames, Some(StringId::EMPTY));
     if !vm.proposals {
         install_error_accessor(vm, id);
@@ -222,7 +219,7 @@ pub(crate) fn alloc_error(
     header.shape = ShapeId::DICT;
     header.aux = vm.heap.dicts.alloc_raw(dict);
     header.flags |= FLAG_ERROR;
-    if let StackLimit::Frames(limit) = stack_limit(vm) {
+    if let Some(limit) = stack_limit(vm) {
         let frames = limited_frames(vm, limit);
         let text = Some(message.unwrap_or(StringId::EMPTY));
         let slot = vm
@@ -236,17 +233,9 @@ pub(crate) fn alloc_error(
     Some(id)
 }
 
+#[optimize(size)]
 fn store_override(vm: &mut Vm, id: ObjectId, value: Value) {
-    let header = vm.heap.header(id);
-    if header.flags & FLAG_EXOTIC != 0 {
-        let slot = payload_index(&header);
-        if let Some(mut trace) = vm.heap.stack_traces.get_raw_mut(slot) {
-            *trace = StackTraceData::Override(value);
-            return;
-        }
-    }
-    if header.flags & FLAG_TRACE != 0
-        && let Some(&slot) = vm.heap.stack_trace_objects.get(&id)
+    if let Some(slot) = trace_slot(vm, id)
         && let Some(mut trace) = vm.heap.stack_traces.get_raw_mut(slot)
     {
         *trace = StackTraceData::Override(value);
@@ -256,19 +245,10 @@ fn store_override(vm: &mut Vm, id: ObjectId, value: Value) {
         .heap
         .stack_traces
         .alloc_raw(StackTraceData::Override(value));
-    if header.kind == ObjectKind::Ordinary && header.flags & FLAG_ERROR != 0 {
-        let mut next = header;
-        next.payload = u64::from(slot);
-        next.flags |= FLAG_EXOTIC;
-        vm.heap.set_header(id, &next);
-    } else {
-        vm.heap.stack_trace_objects.insert(id, slot);
-        let mut next = header;
-        next.flags |= FLAG_TRACE;
-        vm.heap.set_header(id, &next);
-    }
+    attach_trace(vm, id, slot);
 }
 
+#[optimize(size)]
 pub(crate) fn stack_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -284,6 +264,22 @@ pub(crate) fn stack_getter(
     read(vm, host, id)
 }
 
+#[optimize(size)]
+fn set_stack_property(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    atom: crate::atom::Atom,
+    value: Value,
+) -> R<()> {
+    if crate::builtins::reflect::object_set(vm, host, this, atom, value, this)? {
+        Ok(())
+    } else {
+        Err(err(ErrorKind::TypeError, "cannot set stack"))
+    }
+}
+
+#[optimize(size)]
 pub(crate) fn stack_setter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -305,61 +301,37 @@ pub(crate) fn stack_setter(
                 "cannot set stack on Error.prototype",
             ));
         }
-        let stack_value = sval(vm, "stack");
-        vm.root_temp(stack_value);
-        let desc = crate::vm::get_own_property_desc(vm, host, this, stack_value)?;
-        if let Some(own) = desc {
-            let accessor = own.get.is_some() || own.set.is_some();
-            if accessor
-                && !own
-                    .set
-                    .is_some_and(|setter| crate::builtins::object::is_callable(vm, setter))
-            {
-                return Err(err(ErrorKind::TypeError, "stack has no setter"));
-            }
-            if !crate::builtins::reflect::object_set(vm, host, this, stack_atom, value, this)? {
-                return Err(err(ErrorKind::TypeError, "cannot set stack"));
-            }
-        } else {
-            let prop = PropDesc::data(value, true, true, true);
-            if !crate::builtins::reflect::object_define_own(vm, host, this, stack_atom, &prop)? {
-                return Err(err(ErrorKind::TypeError, "cannot define stack"));
-            }
-        }
-        return Ok(Value::UNDEFINED);
     }
     let stack_value = sval(vm, "stack");
     vm.root_temp(stack_value);
-    let desc = crate::vm::get_own_property_desc(vm, host, this, stack_value)?;
-    if let Some(own) = desc {
-        if own.get.is_some() || own.set.is_some() {
-            if !own
-                .set
-                .is_some_and(|setter| crate::builtins::object::is_callable(vm, setter))
-            {
-                return Err(err(ErrorKind::TypeError, "stack has no setter"));
-            }
-            if own.set.and_then(Value::as_object) == vm.intrinsics.error_stack_setter {
-                store_override(vm, id, value);
-                return Ok(Value::UNDEFINED);
-            }
-            if let Some(setter) = own.set {
-                vm.call_value(setter, this, &[value], host)?;
-            }
-            return Ok(Value::UNDEFINED);
-        }
-        if !crate::builtins::reflect::object_set(vm, host, this, stack_atom, value, this)? {
-            return Err(err(ErrorKind::TypeError, "cannot set stack"));
-        }
-    } else {
+    let Some(own) = crate::vm::get_own_property_desc(vm, host, this, stack_value)? else {
         let prop = PropDesc::data(value, true, true, true);
         if !crate::builtins::reflect::object_define_own(vm, host, this, stack_atom, &prop)? {
             return Err(err(ErrorKind::TypeError, "cannot define stack"));
         }
+        return Ok(Value::UNDEFINED);
+    };
+    if own.get.is_none() && own.set.is_none() {
+        set_stack_property(vm, host, this, stack_atom, value)?;
+        return Ok(Value::UNDEFINED);
+    }
+    if !own
+        .set
+        .is_some_and(|setter| crate::builtins::object::is_callable(vm, setter))
+    {
+        return Err(err(ErrorKind::TypeError, "stack has no setter"));
+    }
+    if vm.proposals {
+        set_stack_property(vm, host, this, stack_atom, value)?;
+    } else if own.set.and_then(Value::as_object) == vm.intrinsics.error_stack_setter {
+        store_override(vm, id, value);
+    } else if let Some(setter) = own.set {
+        vm.call_value(setter, this, &[value], host)?;
     }
     Ok(Value::UNDEFINED)
 }
 
+#[optimize(size)]
 fn capture_stack_trace(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -383,22 +355,19 @@ fn capture_stack_trace(
         ));
     }
     let constructor_opt = arg(args, 1);
-    let frames = match stack_limit(vm) {
-        StackLimit::Disabled => None,
-        StackLimit::Frames(limit) => Some(constructor_frames(vm, constructor_opt, limit)),
-    };
-    let message = match trace_of(vm, id) {
-        Some(&StackTraceData::Frames(_, message)) => message,
+    let frames = stack_limit(vm).map(|limit| constructor_frames(vm, constructor_opt, limit));
+    let message = trace_of(vm, id).and_then(|trace| match trace {
+        StackTraceData::Frames(_, message) => *message,
         _ => None,
-    };
+    });
     store_trace(vm, id, frames, message);
     Ok(Value::UNDEFINED)
 }
 
 /// Installs the shared stack accessors, `Error.captureStackTrace`, and `Error.stackTraceLimit`.
+#[optimize(size)]
 pub(crate) fn install_handlers(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
     error_ctor: Value,
     error_proto: ObjectId,
     intrinsics: &mut Intrinsics,
@@ -406,13 +375,13 @@ pub(crate) fn install_handlers(
     let stack_atom = vm.atoms.intern("stack");
     let getter = vm.register_native(stack_atom, stack_getter);
     let setter = vm.register_native(stack_atom, stack_setter);
-    if vm.proposals {
-        crate::builtins::object::set_function_meta(vm, getter, "get stack", 0);
-        crate::builtins::object::set_function_meta(vm, setter, "set stack", 1);
+    let (getter_name, setter_name) = if vm.proposals {
+        ("get stack", "set stack")
     } else {
-        crate::builtins::object::set_function_meta(vm, getter, "", 0);
-        crate::builtins::object::set_function_meta(vm, setter, "", 1);
-    }
+        ("", "")
+    };
+    crate::builtins::object::set_function_meta(vm, getter, getter_name, 0);
+    crate::builtins::object::set_function_meta(vm, setter, setter_name, 1);
     vm.root_temp(getter);
     vm.root_temp(setter);
     intrinsics.error_stack_getter = getter.as_object();
@@ -429,7 +398,6 @@ pub(crate) fn install_handlers(
     let mutable =
         crate::shape::PropertyFlags::WRITABLE.union(crate::shape::PropertyFlags::CONFIGURABLE);
     let _ = crate::builtins::object::define_data(vm, ctor_id, capture_atom, capture_fn, mutable);
-    let _ = host;
 }
 
 pub(crate) const fn default_stack_trace_limit() -> i32 {
@@ -438,6 +406,7 @@ pub(crate) const fn default_stack_trace_limit() -> i32 {
 
 /// Returns the stack text of error `id`, fixing it on the first read. The header is read then
 /// and not at construction, so a name assigned by a subclass constructor still leads it.
+#[optimize(size)]
 pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R<Value> {
     match trace_of(vm, id) {
         None => return Ok(Value::UNDEFINED),
@@ -446,11 +415,11 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
         Some(StackTraceData::Frames(..)) => {}
     }
     let error = Value::from_object(id);
-    let name = header_part(vm, host, error, "name", "Error")?;
-    let constructed = match trace_of(vm, id) {
-        Some(&StackTraceData::Frames(_, message)) => message,
+    let name = super::property_text(vm, host, error, "name", "Error")?;
+    let constructed = trace_of(vm, id).and_then(|trace| match trace {
+        StackTraceData::Frames(_, message) => *message,
         _ => None,
-    };
+    });
     let message = match constructed {
         Some(text) => vm.heap.strings.name_text(text),
         None => header_part(vm, host, error, "message", "")?,
@@ -496,6 +465,7 @@ pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R
     Ok(result)
 }
 
+#[optimize(size)]
 fn trace_slot(vm: &Vm, id: ObjectId) -> Option<u32> {
     let header = vm.heap.header(id);
     if header.flags & FLAG_TRACE != 0 {
@@ -504,6 +474,7 @@ fn trace_slot(vm: &Vm, id: ObjectId) -> Option<u32> {
     (header.flags & FLAG_EXOTIC != 0).then(|| payload_index(&header))
 }
 
+#[optimize(size)]
 fn trace_of(vm: &Vm, id: ObjectId) -> Option<&StackTraceData> {
     vm.heap.stack_traces.get_raw(trace_slot(vm, id)?)
 }
@@ -534,6 +505,7 @@ struct FrameInfo {
     offset: u32,
 }
 
+#[optimize(size)]
 fn frame_infos(vm: &mut Vm, frames: &[StackFrame]) -> Vec<FrameInfo> {
     let mut tables = core::mem::take(&mut vm.source_tables);
     let infos = frames
@@ -570,18 +542,21 @@ fn frame_info(vm: &mut Vm, tables: &mut SourceTables, frame: &StackFrame) -> Opt
 }
 
 /// Writes the frames as V8 does, because pages and error reporters parse this text.
+#[optimize(size)]
 fn append_frames(frames: &[FrameInfo], text: &mut String) {
     for frame in frames {
         let url = frame.url.as_deref().unwrap_or("<anonymous>");
         text.push_str("\n    at ");
-        if let Some(name) = &frame.name {
-            text.push_str(if frame.construct { "new " } else { "" });
-            text.push_str(name);
-            text.push_str(" (");
-        }
-        let _ = write!(text, "{url}:{}:{}", frame.line, frame.column);
-        if frame.name.is_some() {
-            text.push(')');
+        match &frame.name {
+            Some(name) => {
+                if frame.construct {
+                    text.push_str("new ");
+                }
+                let _ = write!(text, "{name} ({url}:{}:{})", frame.line, frame.column);
+            }
+            None => {
+                let _ = write!(text, "{url}:{}:{}", frame.line, frame.column);
+            }
         }
     }
 }
@@ -908,6 +883,7 @@ mod tests {
         assert_eq!(text, expected);
     }
 
+    #[cfg(feature = "temporal")]
     #[test]
     fn a_foreign_payload_is_never_taken_for_a_trace() {
         let source = "var saved = new Error('kept'); saved.stack; \

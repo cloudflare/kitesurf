@@ -5,7 +5,7 @@
 //! BigInt division and remainder on 64-bit limbs with reusable scratch buffers and divisor
 //! caching.
 
-use num_bigint::{BigInt, BigUint, Sign};
+use crate::bigint::{BigInt, BigUint, Sign};
 
 const MAX_CACHED_LIMBS: usize = 2048;
 const MAX_DIVISOR_LIMBS: usize = 64;
@@ -58,7 +58,7 @@ fn div_or_rem(
     y: &BigInt,
     want_quotient: bool,
 ) -> BigInt {
-    let mut y_digits = y.magnitude().iter_u64_digits();
+    let y_digits = y.magnitude().to_u64_digits();
     let divisor_len = y_digits.len();
     if divisor_len == 0 {
         return if want_quotient { x / y } else { x % y };
@@ -80,7 +80,7 @@ fn div_or_rem(
         return rem;
     }
     let result = if divisor_len == 1 {
-        let d = y_digits.next().expect("single limb");
+        let d = y_digits[0];
         div_rem_by_u64(scratch, x, y, d, want_quotient)
     } else {
         divide_long(scratch, x, y, divisor_len, want_quotient)
@@ -212,10 +212,10 @@ fn div_rem_by_u64(
     d: u64,
     want_quotient: bool,
 ) -> BigInt {
-    let mut x_digits = x.magnitude().iter_u64_digits();
+    let x_digits = x.magnitude().to_u64_digits();
     let x_len = x_digits.len();
     if x_len <= 1 {
-        let a = x_digits.next().unwrap_or(0);
+        let a = x_digits.first().copied().unwrap_or(0);
         return if want_quotient {
             from_u64_word(quotient_sign(x, y), a / d)
         } else {
@@ -228,7 +228,7 @@ fn div_rem_by_u64(
     if want_quotient {
         scratch.quotient.resize(x_len, 0);
     }
-    let mut iter = x_digits.rev();
+    let mut iter = x_digits.iter().rev().copied();
     let mut cur = iter.next().unwrap_or(0);
     let mut rem = if shift == 0 { 0 } else { cur >> (64 - shift) };
     let mut idx = x_len - 1;
@@ -256,14 +256,11 @@ fn div_rem_by_u64(
 }
 
 fn prepare_divisor(scratch: &mut DivisionScratch, y: &BigInt, n: usize) {
+    let y_digits = y.magnitude().to_u64_digits();
     let mut same = scratch.divisor_raw.len() == n;
     if same {
-        for (slot, limb) in scratch
-            .divisor_raw
-            .iter()
-            .zip(y.magnitude().iter_u64_digits())
-        {
-            if *slot != limb {
+        for (slot, limb) in scratch.divisor_raw.iter().zip(y_digits.iter()) {
+            if *slot != *limb {
                 same = false;
                 break;
             }
@@ -273,7 +270,7 @@ fn prepare_divisor(scratch: &mut DivisionScratch, y: &BigInt, n: usize) {
         return;
     }
     scratch.divisor_raw.clear();
-    scratch.divisor_raw.extend(y.magnitude().iter_u64_digits());
+    scratch.divisor_raw.extend_from_slice(&y_digits);
     let shift = scratch.divisor_raw[n - 1].leading_zeros();
     scratch.divisor_shift = shift;
     scratch.divisor.resize(n, 0);
@@ -292,18 +289,18 @@ fn prepare_divisor(scratch: &mut DivisionScratch, y: &BigInt, n: usize) {
 /// Loads `x << shift` bitwise-inverted into `out` so the inner subtract-multiply loop becomes a
 /// carry-propagating addition without extra borrow comparisons.
 fn load_dividend_inverted(x: &BigInt, shift: u32, out: &mut Vec<u64>) {
-    let x_digits = x.magnitude().iter_u64_digits();
+    let x_digits = x.magnitude().to_u64_digits();
     let len = x_digits.len();
     out.resize(len + 1, 0);
     if shift == 0 {
-        for (slot, limb) in out[..len].iter_mut().zip(x_digits) {
+        for (slot, limb) in out[..len].iter_mut().zip(x_digits.iter().copied()) {
             *slot = !limb;
         }
         out[len] = !0u64;
         return;
     }
     let mut carry = 0u64;
-    for (slot, limb) in out[..len].iter_mut().zip(x_digits) {
+    for (slot, limb) in out[..len].iter_mut().zip(x_digits.iter().copied()) {
         *slot = !((limb << shift) | carry);
         carry = limb >> (64 - shift);
     }
@@ -493,21 +490,21 @@ mod tests {
     }
 
     #[test]
-    fn edge_values_match_num_bigint() {
+    fn edge_values_match_bigint() {
         let mut scratch = DivisionScratch::default();
         let zero = BigUint::ZERO;
         for y_mag in [
             BigUint::from(1u64),
             BigUint::from(10u64),
             BigUint::from(u64::MAX),
-            (BigUint::from(1u64) << 129) + 7u64,
-            (BigUint::from(1u64) << 4095) + 19u64,
+            (BigUint::from(1u64) << 129u32) + BigUint::from(7u64),
+            (BigUint::from(1u64) << 4095u32) + BigUint::from(19u64),
         ] {
             check_all_signs(&mut scratch, &zero, &y_mag);
         }
         for limbs in [1usize, 2, 3, 8, 64] {
             let y_mag = fixed_magnitude(limbs, 0x1234_5678_9abc_def0);
-            let smaller = &y_mag - 1u64;
+            let smaller = &y_mag - &BigUint::ONE;
             check_all_signs(&mut scratch, &y_mag, &y_mag);
             check_all_signs(&mut scratch, &smaller, &y_mag);
             check_all_signs(&mut scratch, &BigUint::from(1u64), &y_mag);
@@ -535,8 +532,8 @@ mod tests {
         for bit in [1u32, 31, 32, 33, 62, 63, 64, 65, 127, 128, 129] {
             let base = BigUint::from(1u64) << bit;
             powers.push(base.clone());
-            powers.push(&base - 1u64);
-            powers.push(&base + 1u64);
+            powers.push(&base - &BigUint::ONE);
+            powers.push(&base + &BigUint::ONE);
         }
         for x_mag in &powers {
             for y_mag in &powers {
@@ -554,13 +551,13 @@ mod tests {
             check_all_signs(&mut scratch, &x_mag, &d1);
             check_all_signs(&mut scratch, &x_mag, &d2);
         }
-        let big_divisor = BigUint::from(1u64) << 4160;
+        let big_divisor = BigUint::from(1u64) << 4160u32;
         let big_dividend = fixed_magnitude(130, 0x0f0f_0f0f_0f0f_0f0f);
         check_all_signs(&mut scratch, &big_dividend, &big_divisor);
     }
 
     #[test]
-    fn add_back_correction_matches_num_bigint() {
+    fn add_back_correction_matches_bigint() {
         let mut scratch = DivisionScratch::default();
         for d0 in [1u64, 1u64 << 63, u64::MAX] {
             for sh in [0u32, 1, 7, 31, 32, 62] {
@@ -578,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn random_pairs_up_to_4096_bits_match_num_bigint() {
+    fn random_pairs_up_to_4096_bits_match_bigint() {
         let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
         let mut scratch = DivisionScratch::default();
         for _ in 0..1000 {

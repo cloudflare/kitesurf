@@ -28,23 +28,23 @@ const PLAIN_ARRAY: u64 = (ObjectKind::Array as u64) << 16;
 /// dealt with at the end, when it is known what has died.
 #[derive(Default)]
 pub(crate) struct Work {
+    values: Vec<Value>,
+    upvalues: Vec<UpvalId>,
+    pub(super) visited: usize,
     pub(crate) full: bool,
-    pub(crate) weak_maps: Vec<u32>,
-    pub(crate) weak_sets: Vec<u32>,
-    pub(crate) weak_refs: Vec<u32>,
-    pub(super) registries: Vec<ObjectId>,
+    /// Set while a full collection also finds out which code is alive.
+    /// Otherwise all of it is, and its constants are among the roots.
+    pub(super) code: Option<ReachedCode>,
     pub(super) waiting: FxHashMap<Value, SmallVec<[Value; 1]>>,
     /// How many of `weak_maps` have been read. Marking comes back to them after it has read some
     /// code, and there can be more of them then.
     pub(super) maps_read: usize,
-    /// Set while a full collection also finds out which code is alive.
-    /// Otherwise all of it is, and its constants are among the roots.
-    pub(super) code: Option<ReachedCode>,
-    pub(super) visited: usize,
     last_proto: u32,
     last_array_proto: u32,
-    values: Vec<Value>,
-    upvalues: Vec<UpvalId>,
+    pub(crate) weak_maps: Vec<u32>,
+    pub(crate) weak_sets: Vec<u32>,
+    pub(crate) weak_refs: Vec<u32>,
+    pub(super) registries: Vec<ObjectId>,
 }
 
 impl Edges for Work {
@@ -111,6 +111,10 @@ impl Work {
         }
     }
 
+    fn push_root(&mut self, value: Value) {
+        self.value(value);
+    }
+
     fn note_weak(&mut self, id: ObjectId, header: &ObjHeader) {
         let payload = payload_index(header);
         match header.kind {
@@ -126,12 +130,12 @@ impl Work {
 pub(super) fn add_roots(heap: &mut Heap, work: &mut Work, extra_roots: &[Value]) {
     for id in heap.begin_collection(work) {
         heap.mark_clean(id);
-        let header = heap.header(id);
-        scan(heap, work, id, &header);
+        let mut header = heap.header(id);
+        scan(heap, work, id, &mut header);
     }
     for roots in [heap.roots.values(), extra_roots, &heap.keep_during_job] {
         for &value in roots {
-            work.value(value);
+            work.push_root(value);
         }
     }
     hold_open_cells(heap, work);
@@ -215,8 +219,8 @@ fn mark_object(heap: &mut Heap, work: &mut Work, id: ObjectId, value: Value) {
         scan_array(heap, work, word0, word1 as u32);
         return;
     }
-    let header = heap.read_header_raw(raw);
-    scan(heap, work, id, &header);
+    let mut header = heap.read_header_raw(raw);
+    scan(heap, work, id, &mut header);
 }
 
 #[inline(always)]
@@ -304,14 +308,16 @@ fn mark_string(heap: &mut Heap, work: &mut Work, mut id: StringId) {
     }
 }
 
-fn scan(heap: &mut Heap, work: &mut Work, id: ObjectId, header: &ObjHeader) {
+fn scan(heap: &mut Heap, work: &mut Work, id: ObjectId, header: &mut ObjHeader) {
     work.visited += 1;
     // Nearly all objects share a few prototypes, so this one has most likely been seen. Queueing
     // it for each of them would double the work for small objects.
-    let proto = header
-        .proto
-        .filter(|proto| !heap.marks.contains(proto.raw()));
-    heap.trace_cell(id, &ObjHeader { proto, ..*header }, work);
+    if let Some(proto) = header.proto
+        && heap.marks.contains(proto.raw())
+    {
+        header.proto = None;
+    }
+    heap.trace_cell(id, header, work);
     if heap.settle_slots(id, header, work) {
         work.note_weak(id, header);
     }

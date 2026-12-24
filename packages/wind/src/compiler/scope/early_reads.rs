@@ -8,6 +8,7 @@
 use super::{NameList, pattern_names};
 use crate::atom::Atom;
 use crate::compiler::expr::unwrap_paren;
+use crate::parser::ast::visit::{AstVisitor, walk_expr, walk_pat, walk_stmt};
 use crate::parser::ast::*;
 
 /// How many variables fit into the sets of this analysis. That is as many as get a register,
@@ -65,7 +66,96 @@ struct Flow<'a> {
     far_continue: bool,
 }
 
+impl AstVisitor for Flow<'_> {
+    fn visit_stmt(&mut self, arena: &AstArena, id: StmtId) {
+        if id.is_none() || self.early == UNREACHED {
+            return;
+        }
+        // A function exists before the statements above it. A `let` hides a variable in all
+        // cases of a `switch`, and the next case can start with less than this one ends with.
+        let declares = matches!(
+            arena.stmt(id).kind,
+            StmtKind::FunctionDecl { .. } | StmtKind::ClassDecl { .. } | StmtKind::VarDecl { .. }
+        );
+        if declares || !self.is_settled() {
+            self.deeper(|flow| flow.stmt_kind(id));
+        }
+    }
+
+    fn visit_expr(&mut self, arena: &AstArena, id: ExprId) {
+        if id.is_none() || self.is_settled() {
+            return;
+        }
+        match arena.expr(id).kind {
+            ExprKind::Identifier(atom) => self.read(atom),
+            ExprKind::Number(_) | ExprKind::String(_) | ExprKind::This => {}
+            _ => {
+                self.deeper(|flow| flow.expr_kind(id));
+            }
+        }
+    }
+
+    fn visit_function(&mut self, _: &AstArena, func: FnId) {
+        self.closure(func);
+    }
+
+    fn visit_class(&mut self, arena: &AstArena, class: ClassId) {
+        let node = &arena.classes[class.0 as usize];
+        self.expr(node.heritage);
+        for elem in arena.class_elems(node.elems) {
+            match elem {
+                ClassElementAst::Method { key, func, .. } => {
+                    self.key(key);
+                    self.closure(*func);
+                }
+                ClassElementAst::Field { key, value, .. } => {
+                    self.key(key);
+                    self.maybe(|flow| flow.expr(*value));
+                }
+                ClassElementAst::StaticBlock { body, .. } => {
+                    self.maybe(|flow| flow.stmts(*body));
+                }
+            }
+        }
+    }
+
+    fn visit_pat(&mut self, arena: &AstArena, id: PatId) {
+        if id.is_none() {
+            return;
+        }
+        match &arena.pat(id).kind {
+            PatKind::Object { props } => {
+                for prop in arena.pat_props(*props) {
+                    match prop {
+                        PatProp::KeyValue { key, value } => {
+                            self.key(key);
+                            self.visit_pat(arena, *value);
+                        }
+                        PatProp::Shorthand { init, .. } => self.maybe(|flow| flow.expr(*init)),
+                        PatProp::Rest(rest) => self.visit_pat(arena, *rest),
+                    }
+                }
+            }
+            PatKind::Default { pat, init } => {
+                self.maybe(|flow| flow.expr(*init));
+                self.visit_pat(arena, *pat);
+            }
+            _ => walk_pat(self, arena, id),
+        }
+    }
+}
+
 impl Flow<'_> {
+    fn stmt(&mut self, id: StmtId) {
+        let arena = self.arena;
+        self.visit_stmt(arena, id);
+    }
+
+    fn expr(&mut self, id: ExprId) {
+        let arena = self.arena;
+        self.visit_expr(arena, id);
+    }
+
     fn bits_of(&self, atom: Atom) -> u64 {
         if self.marks & mark(atom) == 0 {
             return 0;
@@ -110,38 +200,37 @@ impl Flow<'_> {
         if self.is_settled() {
             return (self.written, self.written);
         }
-        self.deeper(|flow| flow.condition_kind(id))
-            .unwrap_or((0, 0))
-    }
-
-    fn condition_kind(&mut self, id: ExprId) -> (u64, u64) {
-        let id = unwrap_paren(self.arena, id);
-        match self.arena.expr(id).kind {
-            ExprKind::Unary {
-                op: UnaryOp::Not,
-                arg,
-            } => {
-                let (yes, no) = self.condition(arg);
-                (no, yes)
-            }
-            ExprKind::Logical { op, left, right } if op != LogicalOp::Nullish => {
-                let (yes, no) = self.condition(left);
-                let and = op == LogicalOp::And;
-                self.written = if and { yes } else { no };
-                let (then_yes, then_no) = self.condition(right);
-                if and {
-                    (then_yes, no & then_no)
-                } else {
-                    (yes & then_yes, then_no)
+        self.deeper(|flow| {
+            let arena = flow.arena;
+            let id = unwrap_paren(arena, id);
+            match arena.expr(id).kind {
+                ExprKind::Unary {
+                    op: UnaryOp::Not,
+                    arg,
+                } => {
+                    let (yes, no) = flow.condition(arg);
+                    (no, yes)
+                }
+                ExprKind::Logical { op, left, right } if op != LogicalOp::Nullish => {
+                    let (yes, no) = flow.condition(left);
+                    let and = op == LogicalOp::And;
+                    flow.written = if and { yes } else { no };
+                    let (then_yes, then_no) = flow.condition(right);
+                    if and {
+                        (then_yes, no & then_no)
+                    } else {
+                        (yes & then_yes, then_no)
+                    }
+                }
+                ExprKind::Boolean(true) => (flow.written, UNREACHED),
+                ExprKind::Number(number) if number >= 1.0 => (flow.written, UNREACHED),
+                _ => {
+                    flow.expr(id);
+                    (flow.written, flow.written)
                 }
             }
-            ExprKind::Boolean(true) => (self.written, UNREACHED),
-            ExprKind::Number(number) if number >= 1.0 => (self.written, UNREACHED),
-            _ => {
-                self.expr(id);
-                (self.written, self.written)
-            }
-        }
+        })
+        .unwrap_or((0, 0))
     }
 
     /// Goes one level down, unless the code is nested too deeply for the stack. Every variable
@@ -154,64 +243,9 @@ impl Flow<'_> {
         Some(follow(self))
     }
 
-    fn expr(&mut self, id: ExprId) {
-        if id.is_none() || self.is_settled() {
-            return;
-        }
-        match self.arena.expr(id).kind {
-            ExprKind::Identifier(atom) => self.read(atom),
-            ExprKind::Number(_) | ExprKind::String(_) | ExprKind::This => {}
-            _ => {
-                self.deeper(|flow| flow.expr_kind(id));
-            }
-        }
-    }
-
-    fn exprs(&mut self, items: Range) {
-        for &item in self.arena.expr_items(items) {
-            self.expr(item);
-        }
-    }
-
     fn expr_kind(&mut self, id: ExprId) {
         let arena = self.arena;
         match &arena.expr(id).kind {
-            ExprKind::Identifier(atom) => self.read(*atom),
-            ExprKind::Number(_)
-            | ExprKind::BigInt(_)
-            | ExprKind::String(_)
-            | ExprKind::RegExp { .. }
-            | ExprKind::Boolean(_)
-            | ExprKind::Null
-            | ExprKind::This
-            | ExprKind::Super
-            | ExprKind::PrivateName(_)
-            | ExprKind::MetaProperty { .. } => {}
-            ExprKind::Array { elems } => {
-                for elem in arena.array_elems(*elems) {
-                    if let ArrayElem::Expr(value) = elem {
-                        self.expr(*value);
-                    }
-                }
-            }
-            ExprKind::Object { props } => self.object(*props),
-            ExprKind::Template { parts } => self.template(*parts),
-            ExprKind::TaggedTemplate { tag, parts } => {
-                self.expr(*tag);
-                self.template(*parts);
-            }
-            ExprKind::Function(func) | ExprKind::Arrow(func) => self.closure(*func),
-            ExprKind::Class(class) => self.class(*class),
-            ExprKind::Unary { arg, .. }
-            | ExprKind::Update { arg, .. }
-            | ExprKind::Spread { arg }
-            | ExprKind::Yield { arg, .. }
-            | ExprKind::Await { arg }
-            | ExprKind::Paren { inner: arg } => self.expr(*arg),
-            ExprKind::Binary { left, right, .. } => {
-                self.expr(*left);
-                self.expr(*right);
-            }
             ExprKind::Logical { op, left, right } if *op == LogicalOp::Nullish => {
                 self.expr(*left);
                 self.maybe(|flow| flow.expr(*right));
@@ -233,9 +267,6 @@ impl Flow<'_> {
                 self.written &= first;
             }
             ExprKind::Assign { op, target, value } => self.assign(*op, *target, *value),
-            ExprKind::Sequence { items } | ExprKind::ImportCall { args: items } => {
-                self.exprs(*items);
-            }
             ExprKind::Member {
                 object, property, ..
             } => {
@@ -249,13 +280,12 @@ impl Flow<'_> {
             ExprKind::Call { callee, args, .. } => {
                 self.expr(*callee);
                 let before = self.written;
-                self.exprs(*args);
+                for &arg in arena.expr_items(*args) {
+                    self.expr(arg);
+                }
                 self.after_link(id, before);
             }
-            ExprKind::New { callee, args } => {
-                self.expr(*callee);
-                self.exprs(*args);
-            }
+            _ => walk_expr(self, arena, id),
         }
     }
 
@@ -300,35 +330,9 @@ impl Flow<'_> {
         }
     }
 
-    fn object(&mut self, props: Range) {
-        let arena = self.arena;
-        for prop in arena.prop_items(props) {
-            match &arena.props[prop.0 as usize] {
-                PropAst::Init { key, value, .. } => {
-                    self.key(key);
-                    self.expr(*value);
-                }
-                PropAst::Method { key, func, .. } => {
-                    self.key(key);
-                    self.closure(*func);
-                }
-                PropAst::Spread { arg } => self.expr(*arg),
-                PropAst::CoverInitialized { init, .. } => self.expr(*init),
-            }
-        }
-    }
-
     fn key(&mut self, key: &PropKey) {
         if let PropKey::Computed(key) = key {
             self.expr(*key);
-        }
-    }
-
-    fn template(&mut self, parts: Range) {
-        for part in self.arena.template_parts(parts) {
-            if let TemplatePart::Expr(value) = part {
-                self.expr(*value);
-            }
         }
     }
 
@@ -337,69 +341,14 @@ impl Flow<'_> {
     fn closure(&mut self, func: FnId) {
         let arena = self.arena;
         let node = &arena.functions[func.0 as usize];
-        for &name in arena.names(node.lazy_refs) {
+        for &name in arena.names(node.free_refs) {
             self.read(name);
         }
         self.maybe(|flow| {
             for &param in arena.pat_items(node.params) {
-                flow.pattern(param);
+                flow.visit_pat(arena, param);
             }
         });
-    }
-
-    fn class(&mut self, class: ClassId) {
-        let arena = self.arena;
-        let node = &arena.classes[class.0 as usize];
-        self.expr(node.heritage);
-        for elem in arena.class_elems(node.elems) {
-            match elem {
-                ClassElementAst::Method { key, func, .. } => {
-                    self.key(key);
-                    self.closure(*func);
-                }
-                ClassElementAst::Field { key, value, .. } => {
-                    self.key(key);
-                    self.maybe(|flow| flow.expr(*value));
-                }
-                ClassElementAst::StaticBlock { body, .. } => {
-                    self.maybe(|flow| flow.stmts(*body));
-                }
-            }
-        }
-    }
-
-    /// Follows the expressions inside a binding pattern. A default value runs only when the
-    /// value is missing.
-    fn pattern(&mut self, id: PatId) {
-        if id.is_none() {
-            return;
-        }
-        let arena = self.arena;
-        match &arena.pat(id).kind {
-            PatKind::Ident(_) => {}
-            PatKind::Array { elems } => {
-                for &elem in arena.pat_items(*elems) {
-                    self.pattern(elem);
-                }
-            }
-            PatKind::Object { props } => {
-                for prop in arena.pat_props(*props) {
-                    match prop {
-                        PatProp::KeyValue { key, value } => {
-                            self.key(key);
-                            self.pattern(*value);
-                        }
-                        PatProp::Shorthand { init, .. } => self.maybe(|flow| flow.expr(*init)),
-                        PatProp::Rest(rest) => self.pattern(*rest),
-                    }
-                }
-            }
-            PatKind::Default { pat, init } => {
-                self.maybe(|flow| flow.expr(*init));
-                self.pattern(*pat);
-            }
-            PatKind::Rest(inner) => self.pattern(*inner),
-        }
     }
 
     fn bind(&mut self, kind: VarKind, pat: PatId) {
@@ -411,7 +360,7 @@ impl Flow<'_> {
         if let (VarKind::Var, PatKind::Ident(atom)) = (kind, &arena.pat(pat).kind) {
             return self.write(*atom);
         }
-        self.pattern(pat);
+        self.visit_pat(arena, pat);
         let mut names = NameList::new();
         pattern_names(self.arena, pat, &mut names);
         for (atom, _) in names {
@@ -439,27 +388,9 @@ impl Flow<'_> {
         }
     }
 
-    fn stmt(&mut self, id: StmtId) {
-        if id.is_none() || self.early == UNREACHED {
-            return;
-        }
-        // A function exists before the statements above it. A `let` hides a variable in all
-        // cases of a `switch`, and the next case can start with less than this one ends with.
-        let declares = matches!(
-            self.arena.stmt(id).kind,
-            StmtKind::FunctionDecl { .. } | StmtKind::ClassDecl { .. } | StmtKind::VarDecl { .. }
-        );
-        if declares || !self.is_settled() {
-            self.deeper(|flow| flow.stmt_kind(id));
-        }
-    }
-
     fn stmt_kind(&mut self, id: StmtId) {
         let arena = self.arena;
         match &arena.stmt(id).kind {
-            StmtKind::Empty | StmtKind::Debugger => {}
-            StmtKind::Block { body } => self.stmts(*body),
-            StmtKind::Expr { expr } => self.expr(*expr),
             StmtKind::VarDecl { kind, decls } => self.declare(*kind, *decls),
             StmtKind::If { .. } => self.if_chain(id),
             StmtKind::For {
@@ -533,8 +464,9 @@ impl Flow<'_> {
                 if let Some(name) = arena.classes[class.0 as usize].name {
                     self.hide(name);
                 }
-                self.class(*class);
+                self.visit_class(arena, *class);
             }
+            _ => walk_stmt(self, arena, id),
         }
     }
 

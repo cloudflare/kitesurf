@@ -490,26 +490,51 @@ impl V8HostCallbacks for V8Host {
         this: Value,
         args: &[Value],
     ) -> Option<Result<Value, JsError>> {
-        let proto = {
-            let state = self.shared.borrow();
-            match class {
-                "Object" => state.v8_object_proto.clone(),
-                _ => state.v8_classes.proto(class)?.clone(),
-            }
-        };
-        let desc = {
+        let method = {
             let _arm = ArmV8Ran;
             let _swap = match enter_crossing(vm, &self.shared) {
                 Ok(swap) => swap,
                 Err(error) => return Some(Err(error)),
             };
-            own_descriptor(&proto, &JsValue::from_str(key))
+            let key_js = JsValue::from_str(key);
+            if class == "globalThis" {
+                super::handles::global_value(key)
+            } else {
+                let (proto, ctor) = match class {
+                    "Math" => (super::handles::global_value("Math"), None),
+                    "Uint8Array" => {
+                        let ctor = super::handles::global_value("Uint8Array");
+                        (super::handles::prop_of(&ctor, "prototype"), Some(ctor))
+                    }
+                    _ => {
+                        let state = self.shared.borrow();
+                        let proto = match class {
+                            "Object" => state.v8_object_proto.clone(),
+                            _ => state.v8_classes.proto(class)?.clone(),
+                        };
+                        let ctor = match class {
+                            "Object" => None,
+                            _ => state.v8_classes.ctor(class).cloned(),
+                        };
+                        (proto, ctor)
+                    }
+                };
+                let desc = match own_descriptor(&proto, &key_js) {
+                    Ok(Some(desc)) => Some(desc),
+                    Ok(None) => match ctor.as_ref() {
+                        Some(ctor) => match own_descriptor(ctor, &key_js) {
+                            Ok(desc) => desc,
+                            Err(error) => {
+                                return Some(Err(v8_error_to_wind(vm, &self.shared, &error)));
+                            }
+                        },
+                        None => None,
+                    },
+                    Err(error) => return Some(Err(v8_error_to_wind(vm, &self.shared, &error))),
+                }?;
+                field_js(&desc, &FIELD_GET).or_else(|| field_js(&desc, &FIELD_VALUE))?
+            }
         };
-        let desc = match desc {
-            Ok(desc) => desc,
-            Err(error) => return Some(Err(v8_error_to_wind(vm, &self.shared, &error))),
-        }?;
-        let method = field_js(&desc, &FIELD_GET).or_else(|| field_js(&desc, &FIELD_VALUE))?;
         let method: Function = method.dyn_into().ok()?;
         let this_js = wind_to_v8(vm, &self.shared, this);
         Some(self.apply(vm, &method, &this_js, args))

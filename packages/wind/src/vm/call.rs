@@ -621,7 +621,7 @@ fn construct_any(
             let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
                 return fail_kind(vm, instr_pc, ErrorKind::InternalError, ERR_NATIVE_MISSING);
             };
-            (native.func)(vm, host, callee, &args)
+            native.invoke(vm, host, callee, &args)
         }
         ObjectKind::Host if is_host_callable(&header) => {
             host.host_construct(vm, header.host_handle(), callee, &args)

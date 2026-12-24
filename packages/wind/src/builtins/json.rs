@@ -4,15 +4,16 @@
 
 //! ECMA-262 `JSON` parse/stringify, reviver/replacer, and raw JSON support.
 
+use super::array::is_array_value;
 use super::json_codec::{
     JsonSources, json_parse_string, json_parse_string_with_sources, json_stringify_value,
-    validate_json_primitive,
+    member_separator, newline_indent, type_error, validate_json_primitive, write_number_json,
 };
-use super::object::{define_data, is_callable};
+use super::object::{define_data, is_callable, is_proxy_header};
 use super::{R, arg, err, fresh_object, method, sval, to_num, to_str, to_text, with_roots};
-use crate::atom::Atom;
+use crate::atom::{Atom, format_u64};
 use crate::error::ErrorKind;
-use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, ObjectKind, SlabClass};
+use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, ObjHeader, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
@@ -23,39 +24,14 @@ use crate::vm::{
 
 pub(super) const RAW_JSON_TAG: u32 = 0x4b53_6a01;
 const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
-const REVOKED_PROXY: &str = "Cannot perform 'isArray' on a proxy that has been revoked";
 
-fn is_array_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<bool> {
-    let Some(mut id) = value.as_object() else {
-        return Ok(false);
-    };
-    loop {
-        let header = vm.heap.header(id);
-        if header.kind == ObjectKind::Host {
-            return host.host_is_array(vm, header.host_handle());
-        }
-        if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
-            let Some(data) = vm.heap.proxies.get_raw(header.payload as u32) else {
-                return Err(err(ErrorKind::TypeError, "invalid proxy object"));
-            };
-            if data.revoked {
-                return Err(err(ErrorKind::TypeError, REVOKED_PROXY));
-            }
-            let Some(target) = data.target.as_object() else {
-                return Err(err(ErrorKind::TypeError, "invalid proxy target"));
-            };
-            id = target;
-            continue;
-        }
-        return Ok(header.kind == ObjectKind::Array || header.shape == ShapeId::DENSE_ARRAY);
-    }
-}
-
-fn is_raw_json(vm: &Vm, id: ObjectId) -> bool {
-    let header = vm.heap.header(id);
+fn is_raw_json(header: &ObjHeader) -> bool {
     header.kind == ObjectKind::Ordinary && header.aux_u32 == RAW_JSON_TAG
 }
 
+fn plain_object(vm: &mut Vm, class: SlabClass, proto: Option<ObjectId>) -> ObjectId {
+    fresh_object(vm, ObjectKind::Ordinary, class, ShapeId::EMPTY, proto)
+}
 fn boxed_bigint(vm: &Vm, id: ObjectId) -> Option<Value> {
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Ordinary
@@ -69,10 +45,9 @@ fn boxed_bigint(vm: &Vm, id: ObjectId) -> Option<Value> {
 
 fn key_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<Value> {
     if key.is_string() {
-        Ok(key)
-    } else {
-        Ok(Value::from_string(super::to_str(vm, host, key)?))
+        return Ok(key);
     }
+    Ok(Value::from_string(to_str(vm, host, key)?))
 }
 
 fn array_index(vm: &Vm, key: Value) -> Option<u32> {
@@ -114,8 +89,7 @@ fn to_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> 
 }
 
 fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> {
-    let length_atom = Atom::LENGTH;
-    let length = get_property(vm, host, value, length_atom)?;
+    let length = get_property(vm, host, value, Atom::LENGTH)?;
     vm.root_temp(length);
     to_length(vm, host, length)
 }
@@ -144,7 +118,7 @@ fn delete_json_property(
     };
     let atom = ops::value_to_atom(vm, host, key)?;
     let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
+    if is_proxy_header(header) {
         let _ = crate::builtins::proxy::proxy_delete_property(vm, host, id, atom)?;
         return Ok(());
     }
@@ -169,8 +143,7 @@ fn raw_json_native(
     args: &[Value],
 ) -> R<Value> {
     let text_id = to_str(vm, host, arg(args, 0))?;
-    let text = vm.heap.strings.to_rust_string_lossy(text_id);
-    validate_raw_json(&text)?;
+    validate_raw_json(&vm.heap.strings.to_rust_string_lossy(text_id))?;
     let text_value = Value::from_string(text_id);
     with_roots(vm, |vm| {
         vm.root_temp(text_value);
@@ -201,7 +174,7 @@ fn is_raw_json_native(
 ) -> R<Value> {
     let raw = arg(args, 0)
         .as_object()
-        .is_some_and(|id| is_raw_json(vm, id));
+        .is_some_and(|id| is_raw_json(&vm.heap.header(id)));
     Ok(if raw { Value::TRUE } else { Value::FALSE })
 }
 
@@ -213,14 +186,9 @@ fn source_for<'a>(
     sources: &'a JsonSources,
 ) -> Option<&'a str> {
     let holder_id = holder.as_object()?;
-    let name_id = name.as_string()?;
-    let key = vm.heap.strings.name_text(name_id);
+    let key = vm.heap.strings.name_text(name.as_string()?);
     let entry = sources.find(holder_id, &key)?;
-    if crate::builtins::proxy::same_value(vm, entry.value, value) {
-        Some(entry.source.as_str())
-    } else {
-        None
-    }
+    crate::builtins::proxy::same_value(vm, entry.value, value).then_some(entry.source.as_str())
 }
 
 /// Runs one level of a reviver. A reviver can make a cycle, so the depth has no other limit.
@@ -258,7 +226,8 @@ fn internalize_value(
             let mut index = 0u64;
             while index < length {
                 let roots = vm.heap.roots.len();
-                let key = sval(vm, &index.to_string());
+                let mut buf = [0u8; 20];
+                let key = sval(vm, format_u64(index, &mut buf));
                 vm.root_temp(key);
                 let updated = internalize(vm, host, value, key, reviver, sources)?;
                 vm.root_temp(updated);
@@ -276,10 +245,9 @@ fn internalize_value(
             for &key in &raw_keys {
                 vm.root_temp(key);
             }
-            let proxy = value.as_object().is_some_and(|id| {
-                let header = vm.heap.header(id);
-                header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY
-            });
+            let proxy = value
+                .as_object()
+                .is_some_and(|id| is_proxy_header(vm.heap.header(id)));
             let mut indexed: Vec<(u32, Value)> = Vec::new();
             let mut named: Vec<Value> = Vec::new();
             for raw in raw_keys {
@@ -290,7 +258,7 @@ fn internalize_value(
                     _ => named.push(key),
                 }
             }
-            indexed.sort_by_key(|(index, _)| *index);
+            indexed.sort_unstable_by_key(|(index, _)| *index);
             let ordered = indexed.into_iter().map(|(_, key)| key).chain(named);
             for key in ordered {
                 let roots = vm.heap.roots.len();
@@ -305,13 +273,7 @@ fn internalize_value(
             }
         }
     }
-    let context_id = fresh_object(
-        vm,
-        ObjectKind::Ordinary,
-        SlabClass::Class1,
-        ShapeId::EMPTY,
-        vm.intrinsics.object_proto,
-    );
+    let context_id = plain_object(vm, SlabClass::Class1, vm.intrinsics.object_proto);
     let context = Value::from_object(context_id);
     vm.root_temp(context);
     if let Some(source) = source_for(vm, holder, name, value, sources) {
@@ -322,6 +284,17 @@ fn internalize_value(
     }
     let call_args = [name, value, context];
     vm.call_value(reviver, holder, &call_args, host)
+}
+
+fn root_holder(vm: &mut Vm, value: Value) -> R<(ObjectId, Value, Value)> {
+    let root = plain_object(vm, SlabClass::Class1, vm.intrinsics.object_proto);
+    let holder = Value::from_object(root);
+    vm.root_temp(holder);
+    let empty = sval(vm, "");
+    vm.root_temp(empty);
+    let atom = vm.atoms.intern("");
+    let _ = define_data(vm, root, atom, value, PropertyFlags::DEFAULT)?;
+    Ok((root, holder, empty))
 }
 
 fn parse_native(
@@ -351,36 +324,10 @@ fn parse_native(
         for entry in &sources.entries {
             vm.root_temp(entry.value);
         }
-        let root = fresh_object(
-            vm,
-            ObjectKind::Ordinary,
-            SlabClass::Class1,
-            ShapeId::EMPTY,
-            object_proto,
-        );
-        let holder = Value::from_object(root);
-        vm.root_temp(holder);
-        let empty = sval(vm, "");
-        vm.root_temp(empty);
-        let atom = vm.atoms.intern("");
-        let _ = define_data(vm, root, atom, parsed, PropertyFlags::DEFAULT)?;
+        let (root, holder, empty) = root_holder(vm, parsed)?;
         sources.attach_root(root, String::new());
         internalize(vm, host, holder, empty, reviver, &sources)
     })
-}
-
-fn quote_value_string(vm: &Vm, id: crate::value::StringId) -> R<String> {
-    let value = Value::from_string(id);
-    json_stringify_value(value, &vm.heap, &vm.atoms, None)?
-        .ok_or_else(|| err(ErrorKind::TypeError, "cannot serialize string"))
-}
-
-fn quote_key(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<String> {
-    let value = key_string(vm, host, key)?;
-    let Some(id) = value.as_string() else {
-        return Err(err(ErrorKind::TypeError, "invalid JSON key"));
-    };
-    quote_value_string(vm, id)
 }
 
 fn build_property_list(
@@ -393,8 +340,7 @@ fn build_property_list(
     }
     let length = length_of(vm, host, replacer)?;
     let mut list: Vec<Value> = Vec::new();
-    let mut index = 0u64;
-    while index < length {
+    for index in 0..length {
         let item = get_element(vm, host, replacer, Value::from_number(index as f64))?;
         vm.root_temp(item);
         let key = if item.is_string() {
@@ -406,52 +352,29 @@ fn build_property_list(
         {
             Value::from_string(to_str(vm, host, item)?)
         } else {
-            index += 1;
             continue;
         };
         vm.root_temp(key);
         let duplicate = list
             .iter()
-            .any(|existing| match (existing.as_string(), key.as_string()) {
-                (Some(left), Some(right)) => {
-                    vm.heap.strings.code_units(left) == vm.heap.strings.code_units(right)
-                }
-                _ => false,
-            });
+            .any(|&existing| crate::builtins::proxy::same_value(vm, existing, key));
         if !duplicate {
             list.push(key);
         }
-        index += 1;
     }
     Ok(Some(list))
 }
 
 fn compute_gap(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, space: Value) -> R<String> {
-    let space = if space.is_object() {
-        if super::number::boxed_number_value(vm, space).is_some() {
-            Value::from_number(to_num(vm, host, space)?)
-        } else if super::number::boxed_string_id(vm, space).is_some() {
-            Value::from_string(to_str(vm, host, space)?)
-        } else {
-            space
-        }
+    let space = if super::number::boxed_number_value(vm, space).is_some() {
+        Value::from_number(to_num(vm, host, space)?)
+    } else if super::number::boxed_string_id(vm, space).is_some() {
+        Value::from_string(to_str(vm, host, space)?)
     } else {
         space
     };
     if space.is_number() {
-        let number = if let Some(int) = space.as_i32() {
-            f64::from(int)
-        } else {
-            space.as_f64_unchecked()
-        };
-        if number.is_nan() || number <= 0.0 {
-            return Ok(String::new());
-        }
-        let count = if number.is_infinite() {
-            10
-        } else {
-            number.trunc().min(10.0) as usize
-        };
+        let count = to_length(vm, host, space)?.min(10) as usize;
         return Ok(" ".repeat(count));
     }
     if let Some(id) = space.as_string() {
@@ -462,7 +385,14 @@ fn compute_gap(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, space: Value) -> R<Str
     Ok(String::new())
 }
 
+/// A property value after `toJSON`, the replacer, and boxed unboxing have run.
+enum Property {
+    Raw(String),
+    Value(Value),
+}
+
 struct StringifyState {
+    out: String,
     gap: String,
     replacer: Option<Value>,
     property_list: Option<Vec<Value>>,
@@ -470,55 +400,139 @@ struct StringifyState {
 }
 
 impl StringifyState {
-    fn newline(&self, out: &mut String, depth: usize) {
-        if self.gap.is_empty() {
-            return;
+    fn write_value(
+        &mut self,
+        value: Value,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        depth: usize,
+    ) -> R<()> {
+        if value.is_null() {
+            self.out.push_str("null");
+            return Ok(());
         }
-        out.push('\n');
-        for _ in 0..depth {
-            out.push_str(&self.gap);
+        if value.is_bool() {
+            let text = ["false", "true"][usize::from(value == Value::TRUE)];
+            self.out.push_str(text);
+            return Ok(());
         }
-    }
-}
-
-fn serialize_primitive(vm: &mut Vm, value: Value) -> R<Option<String>> {
-    if value.is_undefined() || value.is_symbol() {
-        return Ok(None);
-    }
-    if value.is_null() {
-        return Ok(Some("null".to_owned()));
-    }
-    if value.is_bool() {
-        let text = if value == Value::TRUE {
-            "true"
-        } else {
-            "false"
+        if value.is_string() {
+            if let Some(text) = json_stringify_value(value, &vm.heap, &vm.atoms, None)? {
+                self.out.push_str(&text);
+            }
+            return Ok(());
+        }
+        if write_number_json(&mut self.out, value) {
+            return Ok(());
+        }
+        let Some(id) = value.as_object() else {
+            return Ok(());
         };
-        return Ok(Some(text.to_owned()));
+        self.stack.push(id);
+        let result = if is_array_value(vm, host, value)? {
+            self.write_array(vm, host, value, depth)
+        } else {
+            self.write_object(vm, host, value, depth)
+        };
+        self.stack.pop();
+        result
     }
-    if let Some(id) = value.as_string() {
-        return quote_value_string(vm, id).map(Some);
+    fn write_resolved(
+        &mut self,
+        property: Property,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        depth: usize,
+    ) -> R<()> {
+        match property {
+            Property::Raw(text) => self.out.push_str(&text),
+            Property::Value(value) => self.write_value(value, vm, host, depth)?,
+        }
+        Ok(())
     }
-    if value.is_number() {
-        return json_stringify_value(value, &vm.heap, &vm.atoms, None);
+    fn write_array(
+        &mut self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        value: Value,
+        depth: usize,
+    ) -> R<()> {
+        let length = length_of(vm, host, value)?;
+        self.out.push('[');
+        for index in 0..length {
+            member_separator(&mut self.out, &self.gap, index == 0, depth);
+            let mut buf = [0u8; 20];
+            let key = sval(vm, format_u64(index, &mut buf));
+            vm.root_temp(key);
+            match resolve_property(vm, host, self, key, value, depth + 1)? {
+                Some(property) => self.write_resolved(property, vm, host, depth + 1)?,
+                None => self.out.push_str("null"),
+            }
+        }
+        if length > 0 {
+            newline_indent(&mut self.out, &self.gap, depth);
+        }
+        self.out.push(']');
+        Ok(())
     }
-    Ok(None)
+    fn write_object(
+        &mut self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        value: Value,
+        depth: usize,
+    ) -> R<()> {
+        let keys = match self.property_list.clone() {
+            Some(list) => list,
+            None => {
+                let raw = own_enumerable_keys(vm, host, value)?;
+                // Getters, toJSON and the replacer can collect, so root every key first.
+                for &key in &raw {
+                    vm.root_temp(key);
+                }
+                let mut keys = Vec::with_capacity(raw.len());
+                for key in raw {
+                    let key = key_string(vm, host, key)?;
+                    vm.root_temp(key);
+                    keys.push(key);
+                }
+                keys
+            }
+        };
+        self.out.push('{');
+        let mut first = true;
+        for key in keys {
+            let Some(property) = resolve_property(vm, host, self, key, value, depth + 1)? else {
+                continue;
+            };
+            member_separator(&mut self.out, &self.gap, first, depth);
+            first = false;
+            write_key(&mut self.out, vm, host, key)?;
+            self.out
+                .push_str(if self.gap.is_empty() { ":" } else { ": " });
+            self.write_resolved(property, vm, host, depth + 1)?;
+        }
+        if !first {
+            newline_indent(&mut self.out, &self.gap, depth);
+        }
+        self.out.push('}');
+        Ok(())
+    }
 }
 
-fn serialize_property(
+fn resolve_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     state: &mut StringifyState,
     key: Value,
     holder: Value,
     depth: usize,
-) -> R<Option<String>> {
+) -> R<Option<Property>> {
     super::check_json_depth(depth)?;
     let mut value = holder_get(vm, host, holder, key)?;
     vm.root_temp(value);
     if value.is_object() || value.is_bigint() {
-        let to_json_atom = Atom::TO_JSON;
-        let to_json = get_property(vm, host, value, to_json_atom)?;
+        let to_json = get_property(vm, host, value, Atom::TO_JSON)?;
         if is_callable(vm, to_json) {
             let call_args = [key];
             value = vm.call_value(to_json, value, &call_args, host)?;
@@ -530,140 +544,47 @@ fn serialize_property(
         value = vm.call_value(replacer, holder, &call_args, host)?;
         vm.root_temp(value);
     }
-    if value.is_object()
-        && let Some(id) = value.as_object()
-        && is_raw_json(vm, id)
-    {
-        let atom = vm.atoms.intern("rawJSON");
-        let raw = get_property(vm, host, value, atom)?;
-        return to_text(vm, host, raw).map(Some);
-    }
-    if value.is_object()
-        && let Some(id) = value.as_object()
-    {
+    if let Some(id) = value.as_object() {
+        if is_raw_json(&vm.heap.header(id)) {
+            let atom = vm.atoms.intern("rawJSON");
+            let raw = get_property(vm, host, value, atom)?;
+            return Ok(Some(Property::Raw(to_text(vm, host, raw)?)));
+        }
         if let Some(big) = boxed_bigint(vm, id) {
             value = big;
         } else if super::number::boxed_number_value(vm, value).is_some() {
-            value = Value::from_f64(super::to_num(vm, host, value)?);
+            value = Value::from_f64(to_num(vm, host, value)?);
             vm.root_temp(value);
         } else if super::number::boxed_string_id(vm, value).is_some() {
-            value = Value::from_string(super::to_str(vm, host, value)?);
+            value = Value::from_string(to_str(vm, host, value)?);
             vm.root_temp(value);
         } else if let Some(b) = super::number::boxed_boolean_value(vm, value) {
             value = if b { Value::TRUE } else { Value::FALSE };
         }
     }
     if value.is_bigint() {
-        return Err(err(
-            ErrorKind::TypeError,
-            "Do not know how to serialize a BigInt",
-        ));
+        return Err(type_error("Do not know how to serialize a BigInt"));
     }
     let Some(id) = value.as_object() else {
-        return serialize_primitive(vm, value);
+        let writable = value.is_null() || value.is_bool() || value.is_string() || value.is_number();
+        return Ok(writable.then_some(Property::Value(value)));
     };
     if is_callable(vm, value) {
         return Ok(None);
     }
     if state.stack.contains(&id) {
-        return Err(err(
-            ErrorKind::TypeError,
-            "Converting circular structure to JSON",
-        ));
+        return Err(type_error("Converting circular structure to JSON"));
     }
-    state.stack.push(id);
-    let result = if is_array_value(vm, host, value)? {
-        serialize_array(vm, host, state, value, depth)
-    } else {
-        serialize_object(vm, host, state, value, depth)
-    };
-    state.stack.pop();
-    result.map(Some)
+    Ok(Some(Property::Value(value)))
 }
 
-fn serialize_array(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    state: &mut StringifyState,
-    value: Value,
-    depth: usize,
-) -> R<String> {
-    super::check_json_depth(depth)?;
-    let length = length_of(vm, host, value)?;
-    if length == 0 {
-        return Ok("[]".to_owned());
-    }
-    let mut out = String::from("[");
-    let mut index = 0u64;
-    while index < length {
-        let roots = vm.heap.roots.len();
-        if index > 0 {
-            out.push(',');
-        }
-        state.newline(&mut out, depth + 1);
-        let key = sval(vm, &index.to_string());
-        vm.root_temp(key);
-        let item = serialize_property(vm, host, state, key, value, depth + 1)?;
-        match item {
-            Some(text) => out.push_str(&text),
-            None => out.push_str("null"),
-        }
-        vm.heap.roots.truncate(roots);
-        index += 1;
-    }
-    state.newline(&mut out, depth);
-    out.push(']');
-    Ok(out)
-}
-
-fn serialize_object(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    state: &mut StringifyState,
-    value: Value,
-    depth: usize,
-) -> R<String> {
-    super::check_json_depth(depth)?;
-    let keys = if let Some(list) = state.property_list.clone() {
-        list
-    } else {
-        let raw = own_enumerable_keys(vm, host, value)?;
-        // Getters, toJSON and the replacer can collect, so root every key first.
-        for &key in &raw {
-            vm.root_temp(key);
-        }
-        let mut keys = Vec::with_capacity(raw.len());
-        for key in raw {
-            let key = key_string(vm, host, key)?;
-            vm.root_temp(key);
-            keys.push(key);
-        }
-        keys
+fn write_key(out: &mut String, vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<()> {
+    let value = key_string(vm, host, key)?;
+    let Some(text) = json_stringify_value(value, &vm.heap, &vm.atoms, None)? else {
+        return Err(type_error("invalid JSON key"));
     };
-    let mut members: Vec<String> = Vec::new();
-    for key in keys {
-        let Some(serialized) = serialize_property(vm, host, state, key, value, depth + 1)? else {
-            continue;
-        };
-        let mut member = quote_key(vm, host, key)?;
-        member.push_str(if state.gap.is_empty() { ":" } else { ": " });
-        member.push_str(&serialized);
-        members.push(member);
-    }
-    if members.is_empty() {
-        return Ok("{}".to_owned());
-    }
-    let mut out = String::from("{");
-    for (index, member) in members.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        state.newline(&mut out, depth + 1);
-        out.push_str(member);
-    }
-    state.newline(&mut out, depth);
-    out.push('}');
-    Ok(out)
+    out.push_str(&text);
+    Ok(())
 }
 
 fn stringify_native(
@@ -703,45 +624,29 @@ fn stringify_native(
                 super::json_codec::DirectResult::Fallback => {}
             }
         }
-        let object_proto = vm.intrinsics.object_proto;
-        let root = fresh_object(
-            vm,
-            ObjectKind::Ordinary,
-            SlabClass::Class1,
-            ShapeId::EMPTY,
-            object_proto,
-        );
-        let holder = Value::from_object(root);
-        vm.root_temp(holder);
-        let empty = sval(vm, "");
-        vm.root_temp(empty);
-        let atom = vm.atoms.intern("");
-        let _ = define_data(vm, root, atom, value, PropertyFlags::DEFAULT)?;
+        let (_, holder, empty) = root_holder(vm, value)?;
         let mut state = StringifyState {
+            out: String::new(),
             gap,
             replacer: replacer_fn,
             property_list,
             stack: Vec::new(),
         };
-        match serialize_property(vm, host, &mut state, empty, holder, 0)? {
-            Some(text) => Ok(sval(vm, &text)),
-            None => Ok(Value::UNDEFINED),
+        match resolve_property(vm, host, &mut state, empty, holder, 0)? {
+            Some(property) => state.write_resolved(property, vm, host, 0)?,
+            None => return Ok(Value::UNDEFINED),
         }
+        Ok(sval(vm, &state.out))
     })
 }
 
 /// Installs the `JSON` namespace and its methods into the realm.
+#[optimize(size)]
 pub fn install_json_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let base = vm.enter_roots();
     let mut host = crate::DefaultHost;
     let object_proto = intrinsics.object_proto.or(vm.intrinsics.object_proto);
-    let json = fresh_object(
-        vm,
-        ObjectKind::Ordinary,
-        SlabClass::Class3,
-        ShapeId::EMPTY,
-        object_proto,
-    );
+    let json = plain_object(vm, SlabClass::Class3, object_proto);
     let json_value = Value::from_object(json);
     vm.root_temp(json_value);
     method(vm, &mut host, json_value, "parse", parse_native);
@@ -869,7 +774,7 @@ mod tests {
     }
 
     use crate::atom::AtomTable;
-    use crate::builtins::json_codec::{MAX_JSON_DEPTH, json_parse_into_heap};
+    use crate::builtins::json_codec::{MAX_JSON_DEPTH, json_parse_into_heap, json_stringify_value};
     use crate::heap::{ElementsKind, Heap, ObjHeader};
     use crate::shape::MAX_SHAPE_PROPS;
     struct Fixture { heap: Heap, atoms: AtomTable }
@@ -944,7 +849,7 @@ mod tests {
         let array = parse(&mut f, "[0]"); let id = array.as_object().expect("array"); let elements = f.heap.header(id).elements.expect("elements");
         f.heap.elements.set_elem(elements, 0, Value::from_object(function)); assert_eq!(stringify(&f, array, None).as_deref(), Some("[null]"));
         let lone = f.heap.strings.intern_utf16(&[0xD800, 0x0041]); assert_eq!(stringify(&f, Value::from_string(lone), None).as_deref(), Some("\"\\ud800A\""));
-        let bigint = f.heap.alloc_bigint(num_bigint::BigInt::from(1));
+        let bigint = f.heap.alloc_bigint(crate::bigint::BigInt::from(1));
         let error = json_stringify_value(Value::from_bigint(bigint), &f.heap, &f.atoms, None).expect_err("bigint"); assert_eq!(error.kind, ErrorKind::TypeError);
         let self_ref = f.heap.alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary)); f.heap.set_inline(self_ref, 0, Value::from_object(self_ref));
         let atom = f.atoms.intern("self"); let mut header = f.heap.header(self_ref);

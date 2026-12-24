@@ -789,6 +789,7 @@ mod tests {
         assert!(!Value::same_value(pos_zero, neg_zero));
         assert!(Value::same_value_zero(pos_zero, neg_zero));
         assert!(Value::same_value(pos_zero, int_zero));
+        assert!(!Value::same_value(neg_zero, int_zero));
         assert!(Value::same_value_zero(pos_zero, int_zero));
         assert!(!Value::same_value(Value::from_i32(1), Value::from_i32(2)));
         assert!(Value::same_value(Value::from_i32(1), Value::from_i32(1)));

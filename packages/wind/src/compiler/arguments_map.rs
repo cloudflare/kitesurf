@@ -8,6 +8,7 @@
 use super::ParamPlan;
 use crate::atom::Atom;
 use crate::compiler::emit::Compiler;
+use crate::compiler::expr::unwrap_paren;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
@@ -101,9 +102,9 @@ fn simple_names(arena: &AstArena, plans: &[ParamPlan]) -> Option<Vec<Atom>> {
     plans.iter().map(name).collect()
 }
 
-struct Scan<'a> {
-    compiler: &'a Compiler<'a>,
-    arena: &'a AstArena,
+struct Scan<'a, 'b> {
+    compiler: &'a Compiler<'b>,
+    arena: &'b AstArena,
     params: &'a [Atom],
     args_atom: Atom,
     length_atom: Atom,
@@ -124,7 +125,7 @@ struct Scan<'a> {
     nested: u32,
 }
 
-impl Scan<'_> {
+impl Scan<'_, '_> {
     fn run(mut self, func: &FunctionAst) -> Result<ArgumentsUse, JsError> {
         if self.is_param(self.args_atom) || func.name == Some(self.args_atom) {
             self.declared_args = true;
@@ -152,18 +153,13 @@ impl Scan<'_> {
         self.params.contains(&atom)
     }
 
-    fn strip(&self, mut id: ExprId) -> ExprId {
-        loop {
-            match &self.arena.expr(id).kind {
-                ExprKind::Paren { inner } => id = *inner,
-                _ => return id,
-            }
-        }
+    fn is_args(&self, id: ExprId) -> bool {
+        matches!(&self.arena.expr(unwrap_paren(self.arena, id)).kind,
+            ExprKind::Identifier(atom) if *atom == self.args_atom)
     }
 
-    fn is_args(&self, id: ExprId) -> bool {
-        matches!(&self.arena.expr(self.strip(id)).kind,
-            ExprKind::Identifier(atom) if *atom == self.args_atom)
+    fn strip(&self, id: ExprId) -> ExprId {
+        unwrap_paren(self.arena, id)
     }
 
     fn note_write(&mut self, atom: Atom, visible: bool) {
@@ -322,12 +318,11 @@ impl Scan<'_> {
             return Ok(true);
         }
         if property_atom == self.call_atom {
-            let inner = arena.expr(object);
             let ExprKind::Member {
                 object: slice_object,
                 property: MemberProp::Ident(slice_atom),
                 ..
-            } = &inner.kind
+            } = &arena.expr(object).kind
             else {
                 return Ok(false);
             };
@@ -354,6 +349,7 @@ impl Scan<'_> {
                 if visible && *atom == self.args_atom {
                     self.unsafe_args = true;
                 }
+                return Ok(());
             }
             ExprKind::Member {
                 object, property, ..

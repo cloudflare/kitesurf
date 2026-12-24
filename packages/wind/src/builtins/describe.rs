@@ -15,7 +15,18 @@ use crate::vm::Vm;
 
 const MAX_VALUE_TEXT: usize = 100;
 
+/// Joins string parts into one text without `core::fmt`.
+#[optimize(size)]
+pub(crate) fn joined(parts: &[&str]) -> String {
+    let mut text = String::with_capacity(parts.iter().map(|part| part.len()).sum());
+    for part in parts {
+        text.push_str(part);
+    }
+    text
+}
+
 /// Formats a value the way V8 prints it inside a builtin's error message.
+#[optimize(size)]
 pub(crate) fn value_text(vm: &Vm, value: Value) -> String {
     let text = if value.is_undefined() {
         "undefined".to_owned()
@@ -38,6 +49,7 @@ pub(crate) fn value_text(vm: &Vm, value: Value) -> String {
 }
 
 /// Formats a value as V8's call-site text when it has no source position.
+#[optimize(size)]
 pub(crate) fn call_site_text(vm: &Vm, value: Value) -> String {
     if value.is_undefined() {
         return "undefined".to_owned();
@@ -46,19 +58,19 @@ pub(crate) fn call_site_text(vm: &Vm, value: Value) -> String {
         return "object null".to_owned();
     }
     if let Some(flag) = value.as_bool() {
-        return format!("boolean {flag}");
+        return joined(&["boolean ", if flag { "true" } else { "false" }]);
     }
     if value.is_number() {
-        return format!("number {}", number_text(value));
+        return joined(&["number ", number_text(value).as_str()]);
     }
     if value.is_bigint() {
-        return format!("bigint {}", bigint_text(vm, value));
+        return joined(&["bigint ", bigint_text(vm, value).as_str()]);
     }
     if value.is_string() {
-        return format!("string \"{}\"", call_site_string_text(vm, value));
+        return joined(&["string \"", call_site_string_text(vm, value).as_str(), "\""]);
     }
     if value.is_symbol() {
-        return format!("symbol {}", symbol_text(vm, value));
+        return joined(&["symbol ", symbol_text(vm, value).as_str()]);
     }
     if is_callable_value(vm, value) {
         return "function".to_owned();
@@ -67,11 +79,16 @@ pub(crate) fn call_site_text(vm: &Vm, value: Value) -> String {
 }
 
 /// The source of a function, which V8 prints where it names the owner of a property.
+#[optimize(size)]
 pub(crate) fn source_text(vm: &Vm, value: Value) -> Option<String> {
     let header = vm.heap.header(value.as_object()?);
     if header.kind == ObjectKind::NativeFn {
         let name = native_name(vm, header)?;
-        return Some(format!("function {name}() {{ [native code] }}"));
+        return Some(joined(&[
+            "function ",
+            name.as_str(),
+            "() { [native code] }",
+        ]));
     }
     if header.kind != ObjectKind::Closure {
         return None;
@@ -80,6 +97,7 @@ pub(crate) fn source_text(vm: &Vm, value: Value) -> Option<String> {
     Some(vm.chunks.get(chunk)?.source_text()?.to_owned())
 }
 
+#[optimize(size)]
 fn number_text(value: Value) -> String {
     if let Some(int) = value.as_i32() {
         return int.to_string();
@@ -88,6 +106,7 @@ fn number_text(value: Value) -> String {
 }
 
 /// V8 prints this placeholder once a BigInt needs more than 6400 bits.
+#[optimize(size)]
 fn bigint_text(vm: &Vm, value: Value) -> String {
     let Some(big) = value.as_bigint().and_then(|id| vm.heap.bigint(id)) else {
         return String::new();
@@ -113,6 +132,7 @@ fn string_prefix(vm: &Vm, id: StringId, max_units: usize) -> (String, bool) {
     (String::from_utf16_lossy(&units), true)
 }
 
+#[optimize(size)]
 fn string_text(vm: &Vm, value: Value) -> String {
     let Some(id) = value.as_string() else {
         return String::new();
@@ -136,12 +156,14 @@ fn call_site_string_text(vm: &Vm, value: Value) -> String {
     }
 }
 
+#[optimize(size)]
 fn symbol_text(vm: &Vm, value: Value) -> String {
     value
         .as_symbol()
         .map_or_else(String::new, |id| descriptive_text(vm, id))
 }
 
+#[optimize(size)]
 fn object_text(vm: &Vm, value: Value) -> String {
     if is_callable_value(vm, value) {
         return "function".to_owned();
@@ -152,15 +174,17 @@ fn object_text(vm: &Vm, value: Value) -> String {
     if vm.heap.kind_of(id) == ObjectKind::Array {
         return "[object Array]".to_owned();
     }
-    format!("#<{}>", constructor_name(vm, id))
+    joined(&["#<", constructor_name(vm, id).as_str(), ">"])
 }
 
+#[optimize(size)]
 fn is_opaque_proto(header: ObjHeader) -> bool {
     header.kind == ObjectKind::Proxy
         || header.kind == ObjectKind::Host
         || header.shape == ShapeId::PROXY
 }
 
+#[optimize(size)]
 fn constructor_name(vm: &Vm, id: ObjectId) -> String {
     let mut proto = vm.heap.header(id).proto;
     while let Some(current) = proto {
@@ -183,6 +207,7 @@ fn constructor_name(vm: &Vm, id: ObjectId) -> String {
     "Object".to_owned()
 }
 
+#[optimize(size)]
 pub(crate) fn function_name(vm: &Vm, value: Value) -> Option<String> {
     let id = value.as_object()?;
     if let Some(entry) = own_entry(vm, id, Atom::NAME) {
@@ -204,6 +229,7 @@ pub(crate) fn function_name(vm: &Vm, value: Value) -> Option<String> {
     None
 }
 
+#[optimize(size)]
 fn chunk_name(vm: &Vm, header: ObjHeader) -> Option<String> {
     let name = vm
         .heap
@@ -215,6 +241,7 @@ fn chunk_name(vm: &Vm, header: ObjHeader) -> Option<String> {
     vm.atoms.resolve(name).map(str::to_owned)
 }
 
+#[optimize(size)]
 fn native_name(vm: &Vm, header: ObjHeader) -> Option<String> {
     vm.natives
         .get(header.aux_u32 as usize)
@@ -222,6 +249,7 @@ fn native_name(vm: &Vm, header: ObjHeader) -> Option<String> {
         .map(str::to_owned)
 }
 
+#[optimize(size)]
 fn cut_text(text: String) -> String {
     if text.chars().count() <= MAX_VALUE_TEXT {
         return text;

@@ -12,11 +12,9 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::name_lists::{find_own_keys, insert_own_keys, own_shape_keys, plain_assign_count};
 use crate::vm::property::read_own_slot;
-use crate::vm::{Vm, array_from_values, atom_key_value, get_own_property_desc, new_array, plain_object};
+use crate::vm::{Vm, array_from_values, atom_key_value, new_array, plain_object};
 
-use super::imp::{
-    KeyKind, is_host_object, key_value, keys_of, nn, own_get, own_key_list, own_lookup, own_set,
-};
+use super::imp::{KeyKind, key_value, keys_of, nn, own_get, own_key_list, own_lookup, own_set};
 
 #[cfg(test)]
 mod fast_tests;
@@ -92,15 +90,8 @@ pub(super) fn collect_kinds(vm: &mut Vm, host: Host<'_>, args: &[Value], mode: u
     })
 }
 
-/// Whether the property is still there and enumerable. A host object describes its own
-/// properties, for which it needs the key as a value.
+/// Whether the property is still there and enumerable.
 fn is_enumerable(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKind) -> R<bool> {
-    if is_host_object(vm, target) {
-        let key = key_value(vm, key);
-        vm.root_temp(key);
-        let desc = get_own_property_desc(vm, host, target, key)?;
-        return Ok(desc.is_some_and(|desc| desc.enumerable == Some(true)));
-    }
     let entry = own_lookup(vm, host, target, key)?;
     Ok(entry.is_some_and(|entry| entry.flags.contains(PropertyFlags::ENUMERABLE)))
 }

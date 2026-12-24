@@ -8,6 +8,7 @@ pub(crate) mod accounting;
 pub(crate) mod arena;
 pub(crate) mod bits;
 pub mod data;
+mod clone;
 mod elements;
 pub(crate) mod external;
 mod ordered;
@@ -38,7 +39,7 @@ pub use promise::{PromiseData, PromiseState};
 pub(crate) use trace::{Edges, Trace};
 pub(crate) use trim::{trim_list, trim_map};
 
-use num_bigint::BigInt;
+use crate::bigint::BigInt;
 use rustc_hash::FxHashMap;
 
 use crate::atom::Atom;
@@ -299,12 +300,6 @@ impl ObjHeader {
         self.flags & FLAG_EXTENSIBLE != 0
     }
 
-    /// Returns `true` when the object is a native host object or function.
-    #[inline(always)]
-    pub const fn is_host(&self) -> bool {
-        matches!(self.kind, ObjectKind::Host)
-    }
-
     /// Returns the native host handle stored in `payload`.
     #[inline(always)]
     pub const fn host_handle(&self) -> HostHandle {
@@ -313,7 +308,6 @@ impl ObjHeader {
 }
 
 /// Owning heap: object slab, element/property arenas, strings, shapes, and GC roots.
-#[derive(Clone)]
 pub struct Heap {
     pub(crate) cells: Vec<[u64; 2]>,
     /// The objects that the last collection reached. Those are old, and all others are young.
@@ -759,9 +753,10 @@ impl Heap {
     /// properties that the shape described, and the collector traces inline slots regardless.
     pub fn clear_inline_slots(&mut self, id: ObjectId) {
         self.note_write(id);
-        let undefined = Value::UNDEFINED.0;
-        for slot in 0..self.inline_cap(id) {
-            self.set_word(id.raw(), 4 + u32::from(slot), undefined);
+        let first = id.raw() as usize + 2;
+        let end = first + usize::from(self.inline_cap(id)).div_ceil(2);
+        if let Some(slice) = self.cells.get_mut(first..end) {
+            slice.fill([Value::UNDEFINED.0; 2]);
         }
     }
 

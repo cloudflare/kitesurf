@@ -5,7 +5,7 @@
 //! Direct eval runtime execution and arguments object construction.
 
 use crate::atom::Atom;
-use crate::error::{ErrorKind, JsError};
+use crate::error::{ErrorKind, JsError, error_parts, error_wrap};
 use crate::heap::{ClosureData, FLAG_CALLABLE, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
@@ -18,42 +18,49 @@ use crate::vm::frame::{CallFrame, FRAME_IS_STRICT};
 use crate::vm::{call, iter, property, property_cold, upvalue, ExtOutcome, Vm};
 
 use super::global_declarations;
-use super::{error_outcome, read_reg, set_dest, with_env, ExtArgs};
+use super::{ExtArgs, Step, put, read_reg, set_dest, unhandled, with_env};
 
 #[rustfmt::skip]
+#[optimize(size)]
 fn chunk_named(vm: &Vm, chunk: ChunkId, name: &str) -> bool {
     vm.chunks.get(chunk).is_some_and(|chunk| vm.atoms.resolve(chunk.name()) == Some(name))
-}
-#[rustfmt::skip]
-fn is_eval_chunk(vm: &mut Vm) -> bool {
-    vm.frames.last().copied().is_some_and(|f| chunk_named(vm, f.chunk, "eval"))
 }
 const LEXICAL_MARKER_BIT: u32 = 0x4000_0000;
 const GLOBAL_VAR_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::ENUMERABLE);
 
+#[optimize(size)]
 fn lexical_marker(atom: Atom) -> Atom {
     Atom::from_symbol(SymbolId(atom.0 | LEXICAL_MARKER_BIT))
 }
 
+#[optimize(size)]
 pub(super) fn is_lexical_global(vm: &Vm, atom: Atom) -> bool {
     vm.global_index.contains_key(&lexical_marker(atom))
 }
 
+#[optimize(size)]
 fn global_name(vm: &Vm, atom: Atom) -> String {
     vm.atoms.resolve(atom).unwrap_or("<global>").to_owned()
 }
 
+#[optimize(size)]
 pub(crate) fn tdz_error(vm: &Vm, atom: Atom) -> JsError {
     let name = global_name(vm, atom);
-    JsError::new(
+    error_wrap(
         ErrorKind::ReferenceError,
-        format!("Cannot access '{name}' before initialization"),
+        "Cannot access '",
+        &name,
+        "' before initialization",
     )
 }
 
+#[optimize(size)]
 fn not_defined_error(vm: &Vm, atom: Atom) -> JsError {
     let name = global_name(vm, atom);
-    JsError::new(ErrorKind::ReferenceError, format!("{name} is not defined"))
+    error_parts(
+        ErrorKind::ReferenceError,
+        &[name.as_str(), " is not defined"],
+    )
 }
 
 pub(crate) enum GlobalLookup {
@@ -62,6 +69,7 @@ pub(crate) enum GlobalLookup {
     Missing,
 }
 
+#[optimize(size)]
 pub(crate) fn lookup_global(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -93,19 +101,24 @@ pub(crate) fn lookup_global(
     Ok(GlobalLookup::Missing)
 }
 
+#[optimize(size)]
 pub(crate) fn is_global_object(vm: &Vm, value: Value) -> bool {
     matches!((value.as_object(), vm.global_object), (Some(id), Some(global)) if id == global)
 }
 
+#[optimize(size)]
 pub(super) fn already_declared(vm: &Vm, atom: Atom) -> JsError {
     let name = global_name(vm, atom);
-    JsError::new(
+    error_wrap(
         ErrorKind::SyntaxError,
-        format!("Identifier '{name}' has already been declared"),
+        "Identifier '",
+        &name,
+        "' has already been declared",
     )
 }
 /// Whether `atom` is a global `const` that has its value. The write that gives it one looks like
 /// any other, so only the ones after it can be told to be wrong.
+#[optimize(size)]
 pub(super) fn is_constant_global(vm: &Vm, atom: Atom) -> bool {
     let marker = vm.global_binding(lexical_marker(atom));
     marker.is_some_and(|marker| marker.value == Value::TRUE)
@@ -116,6 +129,7 @@ pub(super) fn is_constant_global(vm: &Vm, atom: Atom) -> bool {
 
 /// Creates a global lexical binding. `global_declarations::check` has found no conflict.
 /// The marker of a `const` is true, for scripts that were compiled without seeing it.
+#[optimize(size)]
 pub(crate) fn declare_global_lexical(vm: &mut Vm, atom: Atom, constant: bool) {
     let marker = lexical_marker(atom);
     let new = vm.global_binding(marker).is_none();
@@ -135,6 +149,7 @@ pub(crate) fn declare_global_lexical(vm: &mut Vm, atom: Atom, constant: bool) {
 }
 
 /// Creates a global `var` or function that `global_declarations::check` has allowed.
+#[optimize(size)]
 pub(crate) fn declare_global_var(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -150,7 +165,12 @@ pub(crate) fn declare_global_var(
     if global_declarations::declare_on_window(vm, host, atom)? {
         return Ok(());
     }
-    let flags = if is_eval_chunk(vm) {
+    let eval_chunk = vm
+        .frames
+        .last()
+        .copied()
+        .is_some_and(|f| chunk_named(vm, f.chunk, "eval"));
+    let flags = if eval_chunk {
         PropertyFlags::DEFAULT
     } else {
         GLOBAL_VAR_FLAGS
@@ -180,6 +200,7 @@ pub(crate) fn declare_global_var(
 }
 /// Stores in a global `let`, `const` or class. Other scripts can name it as well, and only here
 /// do they find out that it is constant or that its own script has not initialized it yet.
+#[optimize(size)]
 fn assign_lexical(vm: &mut Vm, atom: Atom, value: Value) -> Result<bool, JsError> {
     if vm
         .global_binding(atom)
@@ -197,6 +218,7 @@ fn assign_lexical(vm: &mut Vm, atom: Atom, value: Value) -> Result<bool, JsError
     Ok(true)
 }
 #[rustfmt::skip]
+#[optimize(size)]
 pub(crate) fn assign_global_identifier(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, atom: Atom, value: Value, strict: bool) -> Result<bool, JsError> {
     if is_lexical_global(vm, atom) { return assign_lexical(vm, atom, value); }
     if vm.is_hidden_global_atom(atom) && vm.hidden_globals_allowed() {
@@ -222,12 +244,14 @@ pub(crate) fn assign_global_identifier(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
     Ok(written)
 }
 #[rustfmt::skip]
+#[optimize(size)]
 pub(crate) fn sync_global_write(vm: &mut Vm, atom: Atom, value: Value) {
     if vm.is_hidden_global_atom(atom) && !vm.hidden_globals_allowed() { return; }
     if !is_lexical_global(vm, atom) { cache_global_write(vm, atom, value); }
 }
 /// Follows a `defineProperty` on the global object. A plain write reports its value, but this can
 /// also turn the property into a getter, which every read of the name has to call.
+#[optimize(size)]
 pub(crate) fn sync_global_definition(vm: &mut Vm, id: crate::value::ObjectId, atom: Atom) {
     // A proxy decides for itself what a definition does, and it has no properties to read back.
     let global = vm.global_object == Some(id) && vm.heap.kind_of(id) != ObjectKind::Proxy;
@@ -241,26 +265,28 @@ pub(crate) fn sync_global_definition(vm: &mut Vm, id: crate::value::ObjectId, at
 }
 /// Keeps a binding for a written global, except when the value went to the page's window or to a
 /// setter. A read then has to ask again, because either can answer with something else.
+#[optimize(size)]
 fn cache_global_write(vm: &mut Vm, atom: Atom, value: Value) {
-    let on_window = vm
-        .global_object
-        .is_some_and(|global| property::is_window_backed(vm, global, atom));
-    // A write can also end in a setter that the global inherits, and then creates no property.
-    let elsewhere = vm.global_object.is_some_and(|global| {
-        vm.heap.kind_of(global) == ObjectKind::Ordinary
-            && property::own_private(vm, global, atom).is_none_or(|(flags, ..)| flags.is_accessor())
+    // A write can end on the page's window, or in a setter that the global inherits.
+    let clear = vm.global_object.is_some_and(|global| {
+        property::is_window_backed(vm, global, atom)
+            || (vm.heap.kind_of(global) == ObjectKind::Ordinary
+                && property::own_private(vm, global, atom)
+                    .is_none_or(|(flags, ..)| flags.is_accessor()))
     });
-    if on_window || elsewhere {
+    if clear {
         clear_global_identifier(vm, atom);
     } else {
         vm.declare_global(atom, value, true);
     }
 }
 #[rustfmt::skip]
+#[optimize(size)]
 pub(crate) fn clear_global_identifier(vm: &mut Vm, atom: Atom) {
     if is_lexical_global(vm, atom) { return; }
     vm.remove_binding(atom);
 }
+#[optimize(size)]
 fn is_intrinsic_eval(vm: &Vm, value: Value) -> bool {
     let Some(id) = value.as_object() else {
         return false;
@@ -275,6 +301,7 @@ fn is_intrinsic_eval(vm: &Vm, value: Value) -> bool {
 }
 
 /// Checks the names that sloppy eval code adds to the globals and creates its functions.
+#[optimize(size)]
 fn declare_eval_functions(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -303,6 +330,7 @@ fn declare_eval_functions(
 
 /// Runs code passed to `eval` under another name. Its `let`, `const` and strict `var` bindings
 /// belong to the code itself, and only sloppy `var` and functions become globals.
+#[optimize(size)]
 pub(crate) fn indirect_eval(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -398,6 +426,7 @@ fn make_eval_closure(
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn compile_eval_program(
     program: &mut Program,
     vm: &mut Vm,
@@ -450,6 +479,7 @@ fn compile_eval_program(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
+#[optimize(size)]
 fn prepare_direct_eval(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -497,27 +527,26 @@ fn prepare_direct_eval(
         vm.attach_source(first, source);
     }
     let closure = make_eval_closure(vm, chunk, frame_index, source_reg)?;
-    let this = vm
-        .regs
-        .get(frame.reg_base as usize)
-        .copied()
-        .unwrap_or(Value::UNDEFINED);
-    Ok((closure, this))
+    Ok((closure, read_reg(vm, frame.reg_base as usize, 0)))
 }
 
+#[optimize(size)]
 pub(super) fn direct_eval(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     base: usize,
     args: ExtArgs,
     instr_pc: u32,
-) -> ExtOutcome {
+) -> Step {
     let spread = args.b1() & 2 != 0;
     let spread_values = if spread {
-        match iter::spread_arguments(vm, host, base, args.reg0() + 2, args.b0()) {
-            Ok(values) => Some(values),
-            Err(error) => return error_outcome(vm, instr_pc, error),
-        }
+        Some(iter::spread_arguments(
+            vm,
+            host,
+            base,
+            args.reg0() + 2,
+            args.b0(),
+        )?)
     } else {
         None
     };
@@ -525,15 +554,11 @@ pub(super) fn direct_eval(
     if !is_intrinsic_eval(vm, callee) {
         if let Some(values) = spread_values {
             let receiver = read_reg(vm, base, args.reg0().saturating_add(1));
-            return match vm.call_value(callee, receiver, &values, host) {
-                Ok(value) => {
-                    set_dest(vm, base + usize::from(args.reg0()), value);
-                    ExtOutcome::Continue
-                }
-                Err(error) => error_outcome(vm, instr_pc, error),
-            };
+            let value = vm.call_value(callee, receiver, &values, host)?;
+            set_dest(vm, base + usize::from(args.reg0()), value);
+            return Ok(ExtOutcome::Continue);
         }
-        return call::call_ic(vm, host, args.reg0(), args.b0(), instr_pc, instr_pc + 2).into();
+        return Ok(call::call_ic(vm, host, args.reg0(), args.b0(), instr_pc, instr_pc + 2).into());
     }
     let window = usize::from(args.reg0());
     let source_reg = (args.arg0 >> 8) as u8;
@@ -550,12 +575,11 @@ pub(super) fn direct_eval(
             .unwrap_or(Value::UNDEFINED)
     };
     let Some(source_id) = arg.as_string() else {
-        set_dest(vm, base + window, arg);
-        return ExtOutcome::Continue;
+        return Ok(put(vm, base, args.reg0(), arg));
     };
     let (source, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, source_id);
     let Some(frame) = vm.frames.last().copied() else {
-        return ExtOutcome::Unhandled;
+        return unhandled();
     };
     let strict = frame.has_flag(FRAME_IS_STRICT);
     if !strict {
@@ -571,28 +595,21 @@ pub(super) fn direct_eval(
         }
     }
     vm.collect_if_due(host, source.len());
-    let result = (|| -> Result<Value, JsError> {
-        let frame_index = vm.frames.len() - 1;
-        let (closure, this) = prepare_direct_eval(
-            vm,
-            host,
-            frame,
-            frame_index,
-            strict,
-            &source,
-            decode_surrogates,
-            args,
-            source_reg,
-        )?;
-        vm.call_value(closure, this, &[], host)
-    })();
-    match result {
-        Ok(value) => {
-            set_dest(vm, base + window, value);
-            ExtOutcome::Continue
-        }
-        Err(error) => error_outcome(vm, instr_pc, error),
-    }
+    let frame_index = vm.frames.len() - 1;
+    let (closure, this) = prepare_direct_eval(
+        vm,
+        host,
+        frame,
+        frame_index,
+        strict,
+        &source,
+        decode_surrogates,
+        args,
+        source_reg,
+    )?;
+    let value = vm.call_value(closure, this, &[], host)?;
+    set_dest(vm, base + window, value);
+    Ok(ExtOutcome::Continue)
 }
 
 #[cfg(test)]

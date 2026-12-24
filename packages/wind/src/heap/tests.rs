@@ -237,10 +237,10 @@ fn arena_symbols_bigints_and_helpers_roundtrip() {
         Some(Some(description))
     );
     assert_eq!(heap.symbol(SymbolId(4)), None);
-    let bigint = heap.alloc_bigint(num_bigint::BigInt::from(123_456_789_012_345i64));
+    let bigint = heap.alloc_bigint(crate::bigint::BigInt::from(123_456_789_012_345i64));
     assert_eq!(
         heap.bigint(bigint),
-        Some(&num_bigint::BigInt::from(123_456_789_012_345i64))
+        Some(&crate::bigint::BigInt::from(123_456_789_012_345i64))
     );
     let closure = heap.alloc_closure(ClosureData::default());
     assert_eq!(closure, 1);

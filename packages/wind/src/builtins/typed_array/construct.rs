@@ -11,16 +11,18 @@ use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, get_property};
 
-use super::DETACHED;
+type HostRef<'a> = &'a mut dyn HostHooks<Vm>;
+
 use super::bytes::{alloc_ta_from_bytes, copy_view_as};
 use super::methods::{
     collect_iterable_values, collect_source, convert_values, is_callable, source_length,
-    ta_from_buffer,
 };
 use super::view::{
-    alloc_buffer, alloc_ta_filled, alloc_view, buffer_ref, ctor_proto, re, resolve_ta,
-    sync_view_buffer, te, to_typed_array_length,
+    VIEW_TRACKING, alloc_buffer, alloc_ta_filled, alloc_view, alloc_view_flags, buffer_meta,
+    buffer_ref, buffer_state, ctor_proto, re, resolve_ta, sync_external_buffer, sync_view_buffer,
+    te, to_index, to_typed_array_length,
 };
+use super::{DETACHED, kind_name};
 
 #[derive(Clone, Copy)]
 enum ProtoSource {
@@ -29,7 +31,8 @@ enum ProtoSource {
 }
 
 impl ProtoSource {
-    fn resolve(self, vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<ObjectId> {
+    #[optimize(size)]
+    fn resolve(self, vm: &mut Vm, host: HostRef<'_>) -> R<ObjectId> {
         match self {
             Self::Ctor(ctor) => ctor_proto(vm, host, ctor),
             Self::Proto(proto) => Ok(proto),
@@ -37,9 +40,10 @@ impl ProtoSource {
     }
 }
 
+#[optimize(size)]
 pub(super) fn make_typed_array(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     args: &[Value],
     kind: Kind,
     ctor: ObjectId,
@@ -47,9 +51,10 @@ pub(super) fn make_typed_array(
     make_typed_array_with(vm, host, args, kind, ProtoSource::Ctor(ctor))
 }
 
+#[optimize(size)]
 pub(super) fn make_typed_array_proto(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     args: &[Value],
     kind: Kind,
     proto: ObjectId,
@@ -57,9 +62,10 @@ pub(super) fn make_typed_array_proto(
     make_typed_array_with(vm, host, args, kind, ProtoSource::Proto(proto))
 }
 
+#[optimize(size)]
 fn make_typed_array_with(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     args: &[Value],
     kind: Kind,
     proto_source: ProtoSource,
@@ -75,7 +81,64 @@ fn make_typed_array_with(
             if vm.heap.kind_of(id) == ObjectKind::ArrayBuffer {
                 let proto = proto_source.resolve(vm, host)?;
                 vm.root_temp(Value::from_object(proto));
-                return ta_from_buffer(vm, host, id, args, kind, proto);
+                let offset = if arg(args, 1).is_undefined() {
+                    0
+                } else {
+                    to_index(vm, host, arg(args, 1))?
+                };
+                let size = kind.elem_size();
+                if offset % size != 0 {
+                    return Err(re(&format!(
+                        "start offset of {} should be a multiple of {}",
+                        kind_name(kind),
+                        size
+                    )));
+                }
+                let explicit_length = if arg(args, 2).is_undefined() {
+                    None
+                } else {
+                    Some(to_typed_array_length(vm, host, arg(args, 2))?)
+                };
+                sync_external_buffer(vm, host, id);
+                let (total, detached) = buffer_state(vm, id)?;
+                if detached {
+                    return Err(te(DETACHED));
+                }
+                let (resizable, _, growable, _) = buffer_meta(vm, id);
+                let tracking = explicit_length.is_none() && (resizable || growable);
+                let total = total as u32;
+                let length = match explicit_length {
+                    Some(length) => {
+                        let span = length
+                            .checked_mul(size)
+                            .and_then(|span| offset.checked_add(span))
+                            .ok_or_else(|| re("byte length is out of bounds"))?;
+                        if span > total {
+                            return Err(re("byte length is out of bounds"));
+                        }
+                        length
+                    }
+                    None => {
+                        if !tracking && !total.is_multiple_of(size) {
+                            return Err(re(&format!(
+                                "byte length of {} should be a multiple of {}",
+                                kind_name(kind),
+                                size
+                            )));
+                        }
+                        if offset > total {
+                            return Err(re("byte offset is out of bounds"));
+                        }
+                        (total - offset) / size
+                    }
+                };
+                return with_roots(vm, |vm| {
+                    vm.root_temp(Value::from_object(id));
+                    let flags = if tracking { VIEW_TRACKING } else { 0 };
+                    let view =
+                        alloc_view_flags(vm, id, offset, length, kind.code(), Some(proto), flags);
+                    Ok(Value::from_object(view))
+                });
             }
             if resolve_ta(vm, source).is_ok() {
                 let proto = proto_source.resolve(vm, host)?;

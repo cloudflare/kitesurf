@@ -6,11 +6,12 @@
 
 mod decl;
 
-pub(crate) use decl::{FunctionMode, MethodOptions, ParamArity};
+pub(crate) use decl::{FunctionMode, FunctionSpec, MethodOptions, ParamArity};
 
 use smallvec::SmallVec;
 
-use super::ast::{AstArena, CatchClause, ExprId, ExprKind, StmtId, StmtKind, VarKind};
+use super::ast::{AstArena, CatchClause, ExprId, ExprKind, Range, StmtId, StmtKind, VarKind};
+use super::decl_scope::{self, ScopeKind};
 use super::lexer::{Kw, Punct, TokenKind, decode_string};
 use super::{Parser, Token};
 use crate::atom::Atom;
@@ -75,7 +76,8 @@ impl Parser<'_> {
             }
             let directive_candidate = in_prologue && self.current_is_string_token();
             let dir_span = self.cur.span;
-            let raw_use_strict = directive_candidate && self.raw_is_use_strict(dir_span);
+            let raw_use_strict = directive_candidate
+                && matches!(self.slice(dir_span), "\"use strict\"" | "'use strict'");
             let stmt = self.parse_statement(false)?;
             if directive_candidate && self.is_directive_stmt(stmt, dir_span) {
                 directive_spans.push(dir_span);
@@ -108,11 +110,6 @@ impl Parser<'_> {
         }
         self.strict = true;
         Ok(())
-    }
-
-    fn raw_is_use_strict(&self, span: Span) -> bool {
-        let raw = self.slice(span);
-        raw == "\"use strict\"" || raw == "'use strict'"
     }
 
     fn is_directive_stmt(&self, stmt: StmtId, dir_span: Span) -> bool {
@@ -306,18 +303,46 @@ impl Parser<'_> {
     }
 
     pub(crate) fn parse_block_statement(&mut self) -> Result<StmtId, JsError> {
+        self.parse_block_statement_inner(true)
+    }
+
+    /// Parses a block whose declarations the caller checks as a function scope.
+    pub(crate) fn parse_block_statement_unchecked(&mut self) -> Result<StmtId, JsError> {
+        self.parse_block_statement_inner(false)
+    }
+
+    fn parse_block_statement_inner(&mut self, check_scope: bool) -> Result<StmtId, JsError> {
         let start = self.expect_punct(Punct::LBrace)?.start;
         let saved_top_level = self.module_top_level;
         self.module_top_level = false;
+        self.var_scopes.push();
+        let scope = self.push_lazy_scope();
         let result = (|| {
             let (stmts, _) = self.parse_statement_list_inner(true, false)?;
+            self.declare_lazy_block_lexicals(&stmts);
             let end = self.expect_punct(Punct::RBrace)?.end;
+            if check_scope {
+                decl_scope::check_scope_list(
+                    &self.arena,
+                    self.atoms,
+                    self.var_scopes.top_mut(),
+                    &stmts,
+                    Range::EMPTY,
+                    &[],
+                    self.strict,
+                    ScopeKind::Block,
+                )?;
+            }
             let range = self.arena.append_stmts(&stmts);
             Ok(self
                 .arena
                 .push_stmt(StmtKind::Block { body: range }, Span::new(start, end)))
         })();
         self.module_top_level = saved_top_level;
+        if result.is_ok() {
+            self.var_scopes.pop_scope();
+            self.pop_lazy_scope(scope);
+        }
         result
     }
 
@@ -388,11 +413,12 @@ impl Parser<'_> {
             .push_stmt(StmtKind::DoWhile { body, test }, Span::new(start, end)))
     }
 
-    fn parse_loop_body(&mut self) -> Result<StmtId, JsError> {
+    #[inline(always)]
+    pub(crate) fn parse_loop_body(&mut self) -> Result<StmtId, JsError> {
         self.ctx.in_loop += 1;
-        let res = self.parse_statement(true);
+        let body = self.parse_statement(true)?;
         self.ctx.in_loop -= 1;
-        res
+        Ok(body)
     }
 
     fn parse_switch_statement(&mut self) -> Result<StmtId, JsError> {
@@ -401,8 +427,30 @@ impl Parser<'_> {
         let discriminant = self.parse_expression()?;
         self.expect_punct(Punct::RParen)?;
         self.expect_punct(Punct::LBrace)?;
+        self.var_scopes.push();
+        let scope = self.push_lazy_scope();
+        self.ctx.in_switch += 1;
         let cases = self.parse_switch_cases()?;
+        self.ctx.in_switch -= 1;
+        self.declare_lazy_switch_lexicals(&cases);
+        self.pop_lazy_scope(scope);
         let end = self.expect_punct(Punct::RBrace)?.end;
+        let mut all: SmallVec<[StmtId; 16]> = SmallVec::new();
+        for case in &cases {
+            all.extend_from_slice(self.arena.stmt_items(case.consequent));
+        }
+        let checked = decl_scope::check_scope_list(
+            &self.arena,
+            self.atoms,
+            self.var_scopes.top_mut(),
+            &all,
+            Range::EMPTY,
+            &[],
+            self.strict,
+            ScopeKind::Block,
+        );
+        self.var_scopes.pop_scope();
+        checked?;
         let range = self.arena.append_cases(cases);
         Ok(self.arena.push_stmt(
             StmtKind::Switch {
@@ -416,18 +464,6 @@ impl Parser<'_> {
     fn parse_switch_cases(&mut self) -> Result<Vec<super::ast::SwitchCase>, JsError> {
         let mut cases: Vec<super::ast::SwitchCase> = Vec::new();
         let mut has_default = false;
-        self.ctx.in_switch += 1;
-        let result = self.parse_switch_cases_inner(&mut cases, &mut has_default);
-        self.ctx.in_switch -= 1;
-        result?;
-        Ok(cases)
-    }
-
-    fn parse_switch_cases_inner(
-        &mut self,
-        cases: &mut Vec<super::ast::SwitchCase>,
-        has_default: &mut bool,
-    ) -> Result<(), JsError> {
         while !self.at_punct(Punct::RBrace) {
             if self.at_eof() {
                 return Err(self.unexpected());
@@ -437,7 +473,7 @@ impl Parser<'_> {
                 self.expect_punct(Punct::Colon)?;
                 expr
             } else if self.at_kw(Kw::Default) {
-                if *has_default {
+                if has_default {
                     return Err(JsError::syntax(
                         "More than one default clause in switch statement",
                         self.cur.span,
@@ -445,7 +481,7 @@ impl Parser<'_> {
                 }
                 self.bump()?;
                 self.expect_punct(Punct::Colon)?;
-                *has_default = true;
+                has_default = true;
                 ExprId::NONE
             } else {
                 return Err(self.unexpected());
@@ -464,7 +500,7 @@ impl Parser<'_> {
                 consequent: range,
             });
         }
-        Ok(())
+        Ok(cases)
     }
 
     fn parse_try_statement(&mut self) -> Result<StmtId, JsError> {
@@ -502,6 +538,7 @@ impl Parser<'_> {
             return Ok(None);
         }
         let catch_span = self.bump()?;
+        let scope = self.push_lazy_scope();
         let param = if self.eat_punct(Punct::LParen)? {
             let pat = self.parse_binding_pattern(false)?;
             self.expect_punct(Punct::RParen)?;
@@ -509,7 +546,23 @@ impl Parser<'_> {
         } else {
             super::ast::PatId::NONE
         };
+        if !param.is_none() {
+            self.declare_lazy_pattern_names(param);
+        }
+        self.var_scopes.push();
         let body = self.parse_block_statement()?;
+        self.pop_lazy_scope(scope);
+        let names = decl_scope::catch_names(&self.arena, self.atoms, param)?;
+        let checked = decl_scope::check_catch_body(
+            &self.arena,
+            self.atoms,
+            self.var_scopes.top(),
+            param,
+            &names,
+            body,
+        );
+        self.var_scopes.pop_scope();
+        checked?;
         let end = self.arena.stmt(body).span.end;
         Ok(Some(CatchClause {
             param,
@@ -550,11 +603,8 @@ impl Parser<'_> {
     }
 
     fn parse_break_or_continue(&mut self, is_break: bool) -> Result<StmtId, JsError> {
-        let start = if is_break {
-            self.expect_kw(Kw::Break)?.start
-        } else {
-            self.expect_kw(Kw::Continue)?.start
-        };
+        let keyword = if is_break { Kw::Break } else { Kw::Continue };
+        let start = self.expect_kw(keyword)?.start;
         let label = self.parse_optional_label()?;
         self.validate_jump_target(is_break, label)?;
         self.expect_semicolon()?;
@@ -566,19 +616,21 @@ impl Parser<'_> {
         }
     }
 
+    /// Parses a label identifier, rejecting one that is not a valid reference.
+    fn parse_label_token(&mut self) -> Result<(Atom, Span), JsError> {
+        let token = self.cur;
+        let has_escape = matches!(token.kind, TokenKind::Ident { has_escape: true });
+        self.bump()?;
+        let atom = self.intern_ident_span(token.span, has_escape)?;
+        self.check_identifier_reference(atom, token.span, has_escape)?;
+        Ok((atom, token.span))
+    }
+
     fn parse_optional_label(&mut self) -> Result<Option<Atom>, JsError> {
         if self.cur.line_terminator_before || !self.at_ident() {
             return Ok(None);
         }
-        let token = self.cur;
-        let has_escape = match token.kind {
-            TokenKind::Ident { has_escape } => has_escape,
-            _ => false,
-        };
-        self.bump()?;
-        let atom = self.intern_ident_span(token.span, has_escape)?;
-        self.check_identifier_reference(atom, token.span, has_escape)?;
-        Ok(Some(atom))
+        Ok(Some(self.parse_label_token()?.0))
     }
 
     fn validate_jump_target(&self, is_break: bool, label: Option<Atom>) -> Result<(), JsError> {
@@ -633,19 +685,12 @@ impl Parser<'_> {
         let mut labels: Vec<(Atom, u32)> = Vec::new();
         let mut label_start = start;
         loop {
-            let token = self.cur;
-            let has_escape = match token.kind {
-                TokenKind::Ident { has_escape } => has_escape,
-                _ => false,
-            };
-            self.bump()?;
-            let atom = self.intern_ident_span(token.span, has_escape)?;
-            self.check_identifier_reference(atom, token.span, has_escape)?;
+            let (atom, token_span) = self.parse_label_token()?;
             if self.label_names.contains(&atom) {
                 let name = self.atom_text(atom);
                 return Err(JsError::syntax(
                     format!("Label '{name}' has already been declared"),
-                    token.span,
+                    token_span,
                 ));
             }
             self.expect_punct(Punct::Colon)?;

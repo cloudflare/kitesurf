@@ -15,7 +15,7 @@ use crate::vm::Vm;
 
 use super::imp::{
     CONF, Desc, Host, KeyKind, WRITE, b, bump_proto, complete, convert_dict, define_own,
-    index_atom, index_flags, is_proxy_header, key_kind, own_key_list, own_lookup,
+    index_atom, is_proxy_header, key_kind, own_key_list, own_lookup,
 };
 use super::proxy;
 fn materialize_elements(vm: &mut Vm, id: ObjectId) {
@@ -28,7 +28,7 @@ fn materialize_elements(vm: &mut Vm, id: ObjectId) {
     let Some(elements) = h.elements else {
         return;
     };
-    let flags = index_flags(h);
+    let flags = crate::vm::property_cold::element_flags(h);
     for index in 0..vm.heap.elements.len(elements) {
         let Some(value) = vm.heap.elements.get_elem(elements, index) else {
             continue;
@@ -36,7 +36,7 @@ fn materialize_elements(vm: &mut Vm, id: ObjectId) {
         if value.is_empty() {
             continue;
         }
-        let atom = vm.atoms.intern(&index.to_string());
+        let atom = vm.atoms.intern_u32(index);
         if let Some(mut dict) = vm.heap.dicts.get_raw_mut(h.aux) {
             dict.insert(atom, flags, value, Value::UNDEFINED);
         }

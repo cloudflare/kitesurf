@@ -7,13 +7,20 @@ use crate::compiler::bytecode::{BinaryConstOp, ChunkBody, ExtOp, InlineCache, Op
 use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjectKind, TypedArrayData};
 use crate::realm;
 use crate::host::HostHooks;
-use crate::value::{ElementsId, ShapeId, Value};
+use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use super::fast_ops::{append_array_element, overwrite_array_element, set_lone_element};
-use super::dispatch::{bool_value, cell_base};
 use super::frame::CallFrame;
 use super::{exception, ops, OpResult, Vm};
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 type Op = OpResult;
+#[inline]
+pub(super) fn bool_value(value: bool) -> Value {
+    if value { Value::TRUE } else { Value::FALSE }
+}
+#[inline(always)]
+pub(super) fn cell_base(id: ObjectId) -> u32 {
+    id.raw() << 1
+}
 /// What the loop keeps of the running function. V8 has few registers, so anything that one read
 /// can find through `vm` or `body` is not here, and rare instructions ask the frame.
 #[derive(Clone, Copy)]

@@ -14,20 +14,8 @@ use crate::string::{MAX_STRING_UNITS, Text, TextBuilder};
 use crate::vm::property::{read_own_slot, write_own_slot};
 use crate::vm::with_callback;
 
-/// The lookups behind `exec`, `flags` and `Symbol.match` that scripts can replace or observe.
-/// While all of them are built in, skipping them changes nothing a script can see.
-const PROTOCOL: [(&str, NFn); 10] = [
-    ("exec", regexp_exec),
-    ("flags", regexp_flags_get),
-    ("hasIndices", regexp_has_indices_get),
-    ("global", regexp_global_get),
-    ("ignoreCase", regexp_ignore_case_get),
-    ("multiline", regexp_multiline_get),
-    ("dotAll", regexp_dot_all_get),
-    ("unicode", regexp_unicode_get),
-    ("unicodeSets", regexp_unicode_sets_get),
-    ("sticky", regexp_sticky_get),
-];
+/// The `$` reference marker in a replacement template.
+const DOLLAR: u16 = b'$' as u16;
 
 pub(super) fn match_shape(vm: &mut Vm) -> ShapeId {
     if let Some(shape) = vm.heap.regexp_lookups.match_shape {
@@ -62,7 +50,7 @@ pub(super) fn is_native(vm: &Vm, value: V, func: NFn) -> bool {
 
 /// Every write to a prototype moves the epoch that inline caches depend on, so the ten lookups
 /// run again only after a write to this one or to the few others that share its epoch.
-fn protocol(vm: &mut Vm) -> RegExpProtocol {
+pub(super) fn protocol(vm: &mut Vm) -> RegExpProtocol {
     let Some(proto) = vm.intrinsics.regexp_proto else {
         return RegExpProtocol::default();
     };
@@ -73,7 +61,15 @@ fn protocol(vm: &mut Vm) -> RegExpProtocol {
     {
         return verdict;
     }
-    let exec = PROTOCOL.iter().all(|&(name, func)| {
+    // The lookups behind `exec`, `flags` and the flag getters that scripts can replace or
+    // observe. While all of them are built in, skipping them changes nothing a script can see.
+    let exec = [
+        ("exec", regexp_exec as NFn),
+        ("flags", regexp_flags_get as NFn),
+    ]
+    .into_iter()
+    .chain(FLAG_GETTERS.iter().copied())
+    .all(|(name, func)| {
         let atom = vm.atoms.intern(name);
         let entry = dict_of(vm, proto).and_then(|dict| dict.get(atom));
         entry.is_some_and(|entry| is_native(vm, entry.value, func))
@@ -449,9 +445,10 @@ pub(super) fn match_strings(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
     if found.is_empty() {
         return Ok(V::NULL);
     }
-    let whole = found.iter();
-    let values = whole.map(|matched| slice_value(vm, input, &matched.range));
-    let values = values.collect();
+    let values = found
+        .iter()
+        .map(|matched| slice_value(vm, input, &matched.range))
+        .collect();
     make_array_owned(vm, values)
 }
 
@@ -502,7 +499,7 @@ pub(super) enum Replacement {
     Template(Sid),
 }
 
-enum Part {
+pub(super) enum Part {
     Text(Range<u32>),
     Group(usize),
     Named(String),
@@ -523,7 +520,7 @@ impl Part {
     }
 }
 
-type Parts = SmallVec<[Part; 4]>;
+pub(super) type Parts = SmallVec<[Part; 4]>;
 
 /// Reads the `$` reference at `dollar` and where the template goes on after it. `None` means the
 /// dollar sign stands for itself.
@@ -562,7 +559,7 @@ fn reference<T: Copy + Into<u16>>(
     }
 }
 
-fn parts_of<T: Copy + Into<u16>>(template: &[T], groups: usize, named: bool) -> Parts {
+pub(super) fn parts_of<T: Copy + Into<u16>>(template: &[T], groups: usize, named: bool) -> Parts {
     let mut parts = Parts::new();
     let (mut copied, mut at) = (0usize, 0usize);
     let is_dollar = |&unit: &T| unit.into() == DOLLAR;

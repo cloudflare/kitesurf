@@ -4,10 +4,12 @@
 
 //! Arrow function cover grammar and speculative parameter parsing.
 
-use super::super::ast::{ExprId, ExprKind, FunctionAst, FunctionKind, Range};
+use super::super::ast::{ExprId, ExprKind, FunctionKind, Range};
 use super::super::lexer::{Punct, TokenKind};
 use super::super::pattern::FormalParams;
+use super::super::stmt::FunctionSpec;
 use super::super::{Parser, SavedContext, ScopeEnter};
+use crate::atom::Atom;
 use crate::parser::PError as JsError;
 use crate::error::Span;
 
@@ -53,14 +55,21 @@ const fn paren_scan_lut() -> [u8; 256] {
     table[b'/' as usize] = 5;
     table[b'\\' as usize] = 5;
     table[b'#' as usize] = 5;
+    table[b'=' as usize] = 6;
     table
 }
 
 static PAREN_SCAN: [u8; 256] = paren_scan_lut();
 
-fn paren_arrow_possible(bytes: &[u8], open: usize) -> bool {
+// A clean scan to the matching `)` with no `=>` inside proves nested opens are not arrows,
+// so record the range and answer later opens inside it in O(1).
+fn paren_arrow_possible(bytes: &[u8], open: u32, no_arrow: &mut (u32, u32)) -> bool {
+    if no_arrow.0 <= open && open < no_arrow.1 {
+        return false;
+    }
     let mut depth = 0u32;
-    let mut pos = open;
+    let mut pos = open as usize;
+    let mut saw_arrow = false;
     while let Some(&b) = bytes.get(pos) {
         match PAREN_SCAN[b as usize] {
             0 => pos += 1,
@@ -70,15 +79,26 @@ fn paren_arrow_possible(bytes: &[u8], open: usize) -> bool {
             }
             2 => {
                 depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return after_paren_arrow_possible(bytes, pos + 1);
+                if depth != 0 {
+                    pos += 1;
+                    continue;
                 }
-                pos += 1;
+                let possible = after_paren_arrow_possible(bytes, pos + 1);
+                if !possible && !saw_arrow {
+                    *no_arrow = (open, pos as u32);
+                }
+                return possible;
             }
             3 | 4 => match skip_simple_string(bytes, pos + 1, b) {
                 Some(next) => pos = next,
                 None => return true,
             },
+            6 => {
+                if bytes.get(pos + 1) == Some(&b'>') {
+                    saw_arrow = true;
+                }
+                pos += 1;
+            }
             _ => return true,
         }
     }
@@ -107,19 +127,26 @@ impl Parser<'_> {
             if let Some(arrow) = self.try_single_ident_arrow()? {
                 return Ok(Some(arrow));
             }
-            let span = self.cur.span;
-            if span.end - span.start == 5
-                && self.lexer.bytes.get(span.start as usize) == Some(&b'a')
-                && self.at_contextual("async")
-            {
+            if self.at_async_keyword() {
                 return self.try_async_arrow();
             }
             return Ok(None);
         }
         if self.at_punct(Punct::LParen) {
-            return self.try_paren_arrow();
+            return self.try_paren_arrow(false);
         }
         Ok(None)
+    }
+
+    /// The parameters of an arrow whose parameter list is one identifier.
+    fn single_param(&mut self, atom: Atom, span: Span) -> FormalParams {
+        let pat = self.arena.pat_ident(atom, span);
+        FormalParams {
+            range: self.arena.append_pats(&[pat]),
+            names: smallvec::smallvec![(atom, span)],
+            simple: true,
+            span,
+        }
     }
 
     fn try_single_ident_arrow(&mut self) -> Result<Option<ExprId>, JsError> {
@@ -138,16 +165,8 @@ impl Parser<'_> {
         let start = self.cur.span.start;
         let saved = self.enter_arrow_scope(false);
         let (atom, span) = self.parse_binding_identifier(false)?;
-        let pat = self.arena.pat_ident(atom, span);
-        let range_pat = [pat];
-        let params = FormalParams {
-            range: self.arena.append_pats(&range_pat),
-            names: smallvec::smallvec![(atom, span)],
-            simple: true,
-            span,
-        };
-        let expr = self.finish_arrow(start, false, params, saved)?;
-        Ok(Some(expr))
+        let params = self.single_param(atom, span);
+        Ok(Some(self.finish_arrow(start, false, params, saved)?))
     }
 
     fn try_async_arrow(&mut self) -> Result<Option<ExprId>, JsError> {
@@ -156,7 +175,7 @@ impl Parser<'_> {
             return Ok(None);
         }
         match next.kind {
-            TokenKind::Punct(Punct::LParen) => self.try_async_paren_arrow(),
+            TokenKind::Punct(Punct::LParen) => self.try_paren_arrow(true),
             TokenKind::Ident { .. } => self.try_async_ident_arrow(),
             _ => Ok(None),
         }
@@ -187,28 +206,6 @@ impl Parser<'_> {
         (high << 32) | u64::from(self.cur.span.start)
     }
 
-    fn try_async_paren_arrow(&mut self) -> Result<Option<ExprId>, JsError> {
-        let key = self.arrow_attempt_key(true);
-        if self.failed_arrows.contains(&key) {
-            return Ok(None);
-        }
-        let cp = self.checkpoint();
-        let start = self.cur.span.start;
-        self.bump()?;
-        let saved = self.enter_arrow_scope(true);
-        let Ok(params) = self.parse_formal_parameters() else {
-            self.restore_checkpoint(cp);
-            self.failed_arrows.insert(key);
-            return Ok(None);
-        };
-        if !self.at_arrow_token() {
-            self.restore_checkpoint(cp);
-            self.failed_arrows.insert(key);
-            return Ok(None);
-        }
-        Ok(Some(self.finish_arrow(start, true, params, saved)?))
-    }
-
     fn try_async_ident_arrow(&mut self) -> Result<Option<ExprId>, JsError> {
         let cp = self.checkpoint();
         let start = self.cur.span.start;
@@ -222,28 +219,28 @@ impl Parser<'_> {
             self.restore_checkpoint(cp);
             return Ok(None);
         }
-        let pat = self.arena.pat_ident(atom, span);
-        let range_pat = [pat];
-        let params = FormalParams {
-            range: self.arena.append_pats(&range_pat),
-            names: smallvec::smallvec![(atom, span)],
-            simple: true,
-            span,
-        };
+        let params = self.single_param(atom, span);
         Ok(Some(self.finish_arrow(start, true, params, saved)?))
     }
 
-    fn try_paren_arrow(&mut self) -> Result<Option<ExprId>, JsError> {
-        if !paren_arrow_possible(self.lexer.bytes, self.cur.span.start as usize) {
+    /// Speculatively reads `(` as the parameter list of an arrow, skipping `async` first
+    /// when the arrow is async.
+    fn try_paren_arrow(&mut self, is_async: bool) -> Result<Option<ExprId>, JsError> {
+        let bytes = self.lexer.bytes;
+        if !is_async && !paren_arrow_possible(bytes, self.cur.span.start, &mut self.no_arrow_range)
+        {
             return Ok(None);
         }
-        let key = self.arrow_attempt_key(false);
+        let key = self.arrow_attempt_key(is_async);
         if self.failed_arrows.contains(&key) {
             return Ok(None);
         }
         let cp = self.checkpoint();
         let start = self.cur.span.start;
-        let saved = self.enter_arrow_scope(false);
+        if is_async {
+            self.bump()?;
+        }
+        let saved = self.enter_arrow_scope(is_async);
         let Ok(params) = self.parse_formal_parameters() else {
             self.restore_checkpoint(cp);
             self.failed_arrows.insert(key);
@@ -254,19 +251,14 @@ impl Parser<'_> {
             self.failed_arrows.insert(key);
             return Ok(None);
         }
-        Ok(Some(self.finish_arrow(start, false, params, saved)?))
+        Ok(Some(self.finish_arrow(start, is_async, params, saved)?))
     }
 
     fn enter_arrow_scope(&mut self, is_async: bool) -> SavedContext {
         let strict = self.strict;
         self.enter_function_scope(ScopeEnter {
-            strict,
-            is_async,
-            is_generator: false,
             is_arrow: true,
-            allow_super: false,
-            allow_super_call: false,
-            allow_return: true,
+            ..ScopeEnter::new(strict, is_async, false)
         })
     }
 
@@ -282,36 +274,31 @@ impl Parser<'_> {
         saved: SavedContext,
     ) -> Result<ExprId, JsError> {
         self.bump()?;
+        for &(atom, _) in &params.names {
+            self.declare_lazy_name(atom);
+        }
+        self.push_lazy_scope();
         self.enter_arrow_body_context(is_async);
         self.allow_in = saved.allow_in;
         let (body_range, expr_body, body_end, had_use_strict) = self.parse_arrow_body()?;
         let final_strict = self.strict;
         self.validate_params(&params, final_strict, true, had_use_strict)?;
-        let mentions_arguments = self.mentions_arguments;
-        let mentions_new_target = self.mentions_new_target;
-        let has_direct_eval = self.has_direct_eval;
-        let has_var = self.has_var;
-        let lazy = self.function_lazy_bits(true);
-        let lazy_refs = self.restore_scope(saved);
         let span = Span::new(start, body_end);
-        let func = self.arena.push_function(FunctionAst {
-            name: None,
-            params: params.range,
-            body: body_range,
-            expr_body,
-            strict: final_strict,
-            is_async,
-            is_generator: false,
-            is_arrow: true,
-            kind: FunctionKind::Arrow,
-            span,
-            mentions_arguments,
-            mentions_new_target,
-            has_direct_eval,
-            has_var,
-            lazy,
-            lazy_refs,
-        });
+        let func = self.finish_function(
+            FunctionSpec {
+                name: None,
+                params: params.range,
+                body: body_range,
+                expr_body,
+                strict: final_strict,
+                is_async,
+                is_generator: false,
+                kind: FunctionKind::Arrow,
+                span,
+                lazy_allowed: true,
+            },
+            saved,
+        );
         Ok(self.arena.push_expr(ExprKind::Arrow(func), span))
     }
 
@@ -327,5 +314,44 @@ impl Parser<'_> {
         let expr = self.parse_assignment_expression()?;
         let end = self.arena.expr(expr).span.end;
         Ok((Range::EMPTY, expr, end, false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paren_arrow_possible;
+
+    fn possible_at_opens(source: &[u8]) -> Vec<bool> {
+        let mut no_arrow = (0, 0);
+        source
+            .iter()
+            .enumerate()
+            .filter(|&(_, b)| *b == b'(')
+            .map(|(open, _)| paren_arrow_possible(source, open as u32, &mut no_arrow))
+            .collect()
+    }
+
+    #[test]
+    fn nested_paren_arrow_guard_matches_arrows() {
+        assert_eq!(possible_at_opens(b"((((x))))"), vec![false; 4]);
+        let mut no_arrow = (0, 0);
+        assert!(!paren_arrow_possible(b"((((x))))", 0, &mut no_arrow));
+        assert_eq!(no_arrow, (0, 8));
+        assert_eq!(possible_at_opens(b"(((a) => a))"), vec![false, false, true]);
+        let mut no_arrow = (0, 0);
+        assert!(!paren_arrow_possible(b"((x)) => 1", 1, &mut no_arrow));
+        assert!(paren_arrow_possible(b"((x)) => 1", 0, &mut no_arrow));
+    }
+
+    #[test]
+    fn nested_paren_arrow_forms_evaluate() {
+        assert_eq!(
+            crate::eval_fresh("var x = 7; ((((x))))").expect("nested parens"),
+            "7"
+        );
+        assert_eq!(
+            crate::eval_fresh("(((a) => a))(5)").expect("nested arrow"),
+            "5"
+        );
     }
 }

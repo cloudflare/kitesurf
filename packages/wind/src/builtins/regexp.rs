@@ -8,15 +8,17 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::number::{is_construct_call, new_target_prototype};
+use super::reflect::bool_value;
 use super::number_ops::to_uint32;
+use super::meta::{MethodImpl, define_method_native};
 use super::object::{define_data, set_function_meta};
 use super::proxy::{construct_function, is_callable_value as is_callable, is_constructor_value};
 use super::regexp_cache::{
-    RegExpMatch, alloc_regexp, escape_regexp_pattern, escape_regexp_source,
+    RegExpMatch, advance_string_index, alloc_regexp, escape_regexp_pattern, escape_regexp_source,
     parse_regexp_flags_from_heap, regexp_flags_to_string,
 };
 use engine::CompiledPattern;
-use plain::Replacement;
+use plain::{Part, Replacement, parts_of};
 use super::{
     FALSE, R, TRUE, alloc_proto, arg, err, fresh_object, make_array, make_array_owned, sval,
     to_bool, to_num, to_str, with_roots,
@@ -47,7 +49,6 @@ pub(crate) use split::split_text;
 type H<'a> = &'a mut dyn HostHooks<Vm>;
 const BAD: &str = "RegExp method called on incompatible receiver";
 const MAX_LEN: u64 = 9_007_199_254_740_991;
-const DOLLAR: u16 = b'$' as u16;
 const ACCESSOR: PFlags = PFlags::CONFIGURABLE.union(PFlags::ACCESSOR);
 const METHOD: PFlags = PFlags::WRITABLE.union(PFlags::CONFIGURABLE);
 const STRINGS: u8 = 1;
@@ -82,8 +83,6 @@ fn sv(id: Sid) -> V { V::from_string(id) }
 fn num(n: u32) -> V { V::from_u32(n) }
 #[rustfmt::skip]
 fn vnum(n: u64) -> V { V::from_number(n as f64) }
-#[rustfmt::skip]
-fn clear_ctor(vm: &mut Vm, native: V) { if let Some(id) = native.as_object() { let mut header = vm.heap.header(id); header.flags &= !crate::heap::FLAG_CTOR; vm.heap.set_header(id, &header); } }
 #[rustfmt::skip]
 fn data_prop(vm: &mut Vm, host: H<'_>, target: V, name: &str, value: V) -> R<()> {
     let id = target.as_object().ok_or_else(|| type_err(BAD))?;
@@ -126,13 +125,12 @@ fn species_constructor(vm: &mut Vm, host: H<'_>, object: V) -> R<V> {
     if species.is_nullish() { return Ok(default); }
     if is_constructor_value(vm, species) { Ok(species) } else { Err(type_err("species is not a constructor")) }
 }
-#[rustfmt::skip]
 fn advance_index(input: &[u16], index: u64, unicode: bool) -> u64 {
-    let next = index.saturating_add(1);
-    if !unicode || next >= input.len() as u64 { return next; }
-    match (input.get(index as usize), input.get(next as usize)) {
-        (Some(&first), Some(&second)) if (0xD800..=0xDBFF).contains(&first) && (0xDC00..=0xDFFF).contains(&second) => next + 1,
-        _ => next,
+    match u32::try_from(index) {
+        Ok(at) if (at as usize) < input.len() => {
+            u64::from(advance_string_index(input, at, unicode))
+        }
+        _ => index.saturating_add(1),
     }
 }
 
@@ -154,18 +152,20 @@ pub fn install_regexp_builtins(vm: &mut Vm) {
 }
 
 /// Installs RegExp builtins using the intrinsics carried by `vm`.
+#[optimize(size)]
 pub fn install_regexp_builtins_core(vm: &mut Vm) {
     let _ = with_roots(vm, install_into_vm);
 }
 
 #[rustfmt::skip]
+#[optimize(size)]
 fn install_into_vm(vm: &mut Vm) -> R<()> {
     let proto = match vm.intrinsics.regexp_proto { Some(p) => p, None => { let p = alloc_proto(vm, vm.intrinsics.object_proto); vm.intrinsics.regexp_proto = Some(p); p } };
     vm.root_temp(V::from_object(proto));
     ensure_dict(vm, proto);
-    for (name, func) in [("source", regexp_source_get as NFn), ("flags", regexp_flags_get), ("global", regexp_global_get), ("ignoreCase", regexp_ignore_case_get), ("multiline", regexp_multiline_get), ("dotAll", regexp_dot_all_get), ("sticky", regexp_sticky_get), ("unicode", regexp_unicode_get), ("unicodeSets", regexp_unicode_sets_get), ("hasIndices", regexp_has_indices_get)] {
-        add_getter(vm, proto, name, func);
-    }
+    add_getter(vm, proto, "source", regexp_source_get);
+    add_getter(vm, proto, "flags", regexp_flags_get);
+    for &(name, func) in FLAG_GETTERS { add_getter(vm, proto, name, func); }
     for (name, func, length) in [("exec", regexp_exec as NFn, 1), ("test", regexp_test, 1), ("toString", regexp_to_string, 0)] { add_native(vm, proto, name, func, length, METHOD); }
     for (symbol, name, func, length) in [
         (SYMBOL_MATCH, "[Symbol.match]", regexp_match as NFn, 1),
@@ -174,7 +174,7 @@ fn install_into_vm(vm: &mut Vm) -> R<()> {
         (SYMBOL_SEARCH, "[Symbol.search]", regexp_search, 1),
         (SYMBOL_SPLIT, "[Symbol.split]", regexp_split, 2),
     ] {
-        add_symbol_native(vm, proto, symbol, name, func, length);
+        put_native(vm, proto, Atom::from_symbol(symbol), name, func, length, METHOD);
     }
     let atom = vm.atoms.intern("RegExp");
     let ctor = vm.register_native(atom, regexp_ctor);
@@ -185,34 +185,27 @@ fn install_into_vm(vm: &mut Vm) -> R<()> {
     let ctor_id = ctor.as_object().unwrap_or(proto);
     ensure_dict(vm, ctor_id);
     dict_put(vm, ctor_id, "prototype", PFlags::NONE, V::from_object(proto));
-    let atom = vm.atoms.intern("escape"); let escape = vm.register_native(atom, regexp_escape);
-    set_function_meta(vm, escape, "escape", 1); clear_ctor(vm, escape);
-    dict_put(vm, ctor_id, "escape", METHOD, escape);
-    let species_name = vm.atoms.intern("get [Symbol.species]");
-    let species = vm.register_native(species_name, regexp_species_get);
-    set_function_meta(vm, species, "get [Symbol.species]", 0);
-    clear_ctor(vm, species);
-    dict_put_atom(vm, ctor_id, Atom::from_symbol(SYMBOL_SPECIES), ACCESSOR, species);
+    add_native(vm, ctor_id, "escape", regexp_escape, 1, METHOD);
+    put_native(vm, ctor_id, Atom::from_symbol(SYMBOL_SPECIES), "get [Symbol.species]", regexp_species_get, 0, ACCESSOR);
     dict_put(vm, proto, "constructor", METHOD, ctor);
-    let compile_atom = vm.atoms.intern("compile");
-    let compile_fn = vm.register_native(compile_atom, legacy::regexp_compile);
-    set_function_meta(vm, compile_fn, "compile", 2);
-    clear_ctor(vm, compile_fn);
-    dict_put_atom(vm, proto, compile_atom, METHOD, compile_fn);
+    add_native(vm, proto, "compile", legacy::regexp_compile, 2, METHOD);
     legacy::install_legacy(vm, ctor_id)?;
     iterator::install_iterator_proto(vm, ctor_id)?;
     Ok(())
 }
 
+#[optimize(size)]
 fn ensure_dict(vm: &mut Vm, id: Oid) {
     let _ = crate::builtins::reflect::ensure_dict(vm, id);
 }
 
+#[optimize(size)]
 fn dict_put(vm: &mut Vm, id: Oid, name: &str, flags: PFlags, value: V) {
     let atom = vm.atoms.intern(name);
     dict_put_atom(vm, id, atom, flags, value);
 }
 
+#[optimize(size)]
 fn dict_put_atom(vm: &mut Vm, id: Oid, atom: Atom, flags: PFlags, value: V) {
     let raw = vm.heap.header(id).aux;
     if let Some(mut dict) = vm.heap.dicts.get_raw_mut(raw) {
@@ -220,31 +213,33 @@ fn dict_put_atom(vm: &mut Vm, id: Oid, atom: Atom, flags: PFlags, value: V) {
     }
 }
 
+#[rustfmt::skip]
+#[optimize(size)]
+fn native_function(vm: &mut Vm, name: Atom, display: &str, func: NFn, length: u32) -> V {
+    define_method_native(vm, name, display, MethodImpl::Direct(func), length)
+        .map_or(V::UNDEFINED, V::from_object)
+}
+
+/// Registers a non-constructor native under `key` with `name` metadata and `flags` attributes.
+#[optimize(size)]
+fn put_native(vm: &mut Vm, id: Oid, key: Atom, name: &str, func: NFn, length: u32, flags: PFlags) {
+    let name_atom = vm.atoms.intern(name);
+    let native = native_function(vm, name_atom, name, func, length);
+    dict_put_atom(vm, id, key, flags, native);
+}
+
+#[optimize(size)]
 fn add_native(vm: &mut Vm, id: Oid, name: &str, func: NFn, length: u32, flags: PFlags) {
     let atom = vm.atoms.intern(name);
-    let native = vm.register_native(atom, func);
-    set_function_meta(vm, native, name, length);
-    clear_ctor(vm, native);
-    dict_put_atom(vm, id, atom, flags, native);
+    put_native(vm, id, atom, name, func, length, flags);
 }
 
+#[optimize(size)]
 fn add_getter(vm: &mut Vm, id: Oid, name: &str, func: NFn) {
     let atom = vm.atoms.intern(name);
-    let native = vm.register_native(atom, func);
     let display = format!("get {name}");
-    set_function_meta(vm, native, &display, 0);
-    clear_ctor(vm, native);
+    let native = native_function(vm, atom, &display, func, 0);
     dict_put_atom(vm, id, atom, ACCESSOR, native);
-}
-
-#[rustfmt::skip]
-fn add_symbol_native(vm: &mut Vm, id: Oid, symbol: SymbolId, name: &str, func: NFn, length: u32) {
-    let key = Atom::from_symbol(symbol);
-    let name_atom = vm.atoms.intern(name);
-    let native = vm.register_native(name_atom, func);
-    clear_ctor(vm, native);
-    set_function_meta(vm, native, name, length);
-    dict_put_atom(vm, id, key, METHOD, native);
 }
 
 fn compiled_for(vm: &mut Vm, source: Sid, flags: Flags) -> R<Rc<CompiledPattern>> {
@@ -307,15 +302,6 @@ fn result_zero(vm: &mut Vm, host: H<'_>, result: V) -> R<Sid> {
 fn fresh(vm: &mut Vm, proto: Option<Oid>, class: SlabClass) -> V {
     let id = fresh_object(vm, ObjectKind::Ordinary, class, ShapeId::EMPTY, proto);
     V::from_object(id)
-}
-
-fn fresh_obj(vm: &mut Vm) -> V {
-    let proto = vm.intrinsics.object_proto;
-    fresh(vm, proto, SlabClass::Class2)
-}
-
-fn fresh_null(vm: &mut Vm) -> V {
-    fresh(vm, None, SlabClass::Class3)
 }
 
 fn new_regexp(vm: &mut Vm, src: Sid, ftext: Sid, bits: Flags, proto: Option<Oid>) -> R<V> {
@@ -394,26 +380,36 @@ fn receiver_flags(vm: &Vm, this: V) -> R<Option<Flags>> {
     Err(type_err(BAD))
 }
 
-macro_rules! flag_getter {
-    ($name:ident, $bit:expr) => {
-        fn $name(vm: &mut Vm, _: H<'_>, this: V, _: &[V]) -> R<V> {
-            match receiver_flags(vm, this)? {
-                Some(flags) if flags.0 & $bit != 0 => Ok(TRUE),
-                Some(_) => Ok(FALSE),
-                None => Ok(V::UNDEFINED),
+/// The value of a flag accessor: `undefined` on `RegExp.prototype`, otherwise whether `bit` is set.
+fn flag_value(vm: &Vm, this: V, bit: u16) -> R<V> {
+    match receiver_flags(vm, this)? {
+        Some(flags) if flags.0 & bit != 0 => Ok(TRUE),
+        Some(_) => Ok(FALSE),
+        None => Ok(V::UNDEFINED),
+    }
+}
+
+macro_rules! flag_getters {
+    ($($prop:literal => $name:ident: $bit:expr),* $(,)?) => {
+        $(
+            fn $name(vm: &mut Vm, _: H<'_>, this: V, _: &[V]) -> R<V> {
+                flag_value(vm, this, $bit)
             }
-        }
+        )*
+        const FLAG_GETTERS: &[(&str, NFn)] = &[$(($prop, $name)),*];
     };
 }
 
-flag_getter!(regexp_global_get, Flags::GLOBAL);
-flag_getter!(regexp_ignore_case_get, Flags::IGNORE_CASE);
-flag_getter!(regexp_multiline_get, Flags::MULTILINE);
-flag_getter!(regexp_dot_all_get, Flags::DOT_ALL);
-flag_getter!(regexp_sticky_get, Flags::STICKY);
-flag_getter!(regexp_unicode_get, Flags::UNICODE);
-flag_getter!(regexp_unicode_sets_get, Flags::UNICODE_SETS);
-flag_getter!(regexp_has_indices_get, Flags::HAS_INDICES);
+flag_getters! {
+    "global" => regexp_global_get: Flags::GLOBAL,
+    "ignoreCase" => regexp_ignore_case_get: Flags::IGNORE_CASE,
+    "multiline" => regexp_multiline_get: Flags::MULTILINE,
+    "dotAll" => regexp_dot_all_get: Flags::DOT_ALL,
+    "sticky" => regexp_sticky_get: Flags::STICKY,
+    "unicode" => regexp_unicode_get: Flags::UNICODE,
+    "unicodeSets" => regexp_unicode_sets_get: Flags::UNICODE_SETS,
+    "hasIndices" => regexp_has_indices_get: Flags::HAS_INDICES,
+}
 
 #[rustfmt::skip]
 fn regexp_source_get(vm: &mut Vm, _: H<'_>, this: V, _: &[V]) -> R<V> {
@@ -455,10 +451,10 @@ pub fn regexp_split(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
             vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
             set_last_index(vm, host, splitter, num(q))?;
             let z = exec_abstract(vm, host, splitter, input)?; vm.root_temp(z);
-            if z.is_nullish() { q = clamp_u32(advance_index(&units, u64::from(q), unicode)); continue; }
+            if z.is_nullish() { q = advance_string_index(&units, q, unicode); continue; }
             let last = prop(vm, host, splitter, "lastIndex")?;
             let e = clamp_u32(to_length(vm, host, last)?).min(size32);
-            if e == p { q = clamp_u32(advance_index(&units, u64::from(q), unicode)); continue; }
+            if e == p { q = advance_string_index(&units, q, unicode); continue; }
             let head = slice_value(vm, input, &(p..q)); vm.root_temp(head); parts.push(head);
             if parts.len() as u64 >= limit { return make_array_owned(vm, parts); }
             p = e;
@@ -607,11 +603,8 @@ pub(super) fn build_match_array(vm: &mut Vm, host: H<'_>, input: Sid, matched: &
 #[rustfmt::skip]
 fn named_obj(vm: &mut Vm, host: H<'_>, i: Sid, m: &RegExpMatch, ind: bool) -> R<V> {
     with_roots(vm, |vm| {
-        let value = fresh_null(vm); vm.root_temp(value);
-        let mut seen: Vec<&str> = Vec::new();
+        let value = fresh(vm, None, SlabClass::Class3); vm.root_temp(value);
         for (name, _) in m.named_groups.iter() {
-            if seen.iter().any(|&previous| previous == name.as_ref()) { continue; }
-            seen.push(name.as_ref());
             let group = match m.named_group_range(name) { Some(r) if ind => build_pair(vm, &r)?, Some(r) => slice_value(vm, i, &r), None => V::UNDEFINED };
             vm.root_temp(group);
             data_prop(vm, host, value, name, group)?;
@@ -712,7 +705,7 @@ pub fn regexp_match_all(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
         set_last_index(vm, host, matcher, vnum(last_len))?;
         let unicode = flags.contains('u') || flags.contains('v');
         let global = flags.contains('g');
-        let state = make_array(vm, &[matcher, input_value, vb(unicode), vb(global), FALSE])?; vm.root_temp(state);
+        let state = make_array(vm, &[matcher, input_value, bool_value(unicode), bool_value(global), FALSE])?; vm.root_temp(state);
         let ctor_id = legacy::intrinsic_ctor(vm).ok_or_else(|| type_err("missing RegExp constructor"))?;
         let iterator = iterator::create_iterator(vm, ctor_id, state)?; vm.root_temp(iterator);
         Ok(iterator)
@@ -753,9 +746,9 @@ fn regexp_match_all_next(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) -> R<V> {
 fn make_iter_result(vm: &mut Vm, host: H<'_>, value: V, done: bool) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(value);
-        let result = fresh_obj(vm); vm.root_temp(result);
+        let proto = vm.intrinsics.object_proto; let result = fresh(vm, proto, SlabClass::Class2); vm.root_temp(result);
         data_prop(vm, host, result, "value", value)?;
-        data_prop(vm, host, result, "done", vb(done))?;
+        data_prop(vm, host, result, "done", bool_value(done))?;
         Ok(result)
     })
 }
@@ -797,61 +790,44 @@ fn same_value_number(a: V, b: V) -> bool {
     }
 }
 
-struct Substitution<'a> {
-    matched: &'a [u16],
-    input: &'a [u16],
-    position: usize,
-    captures: &'a [Option<Vec<u16>>],
-    named: Option<V>,
-    template: &'a [u16],
-}
-
-#[rustfmt::skip]
-fn subst_named(vm: &mut Vm, h: H<'_>, sub: &Substitution<'_>, at: usize, out: &mut Vec<u16>) -> R<usize> {
-    let Some(named) = sub.named else { out.push(DOLLAR); return Ok(at + 1); };
-    let body = at + 2;
-    let Some(rel) = sub.template[body..].iter().position(|&u| u == u16::from(b'>')) else { out.push(DOLLAR); return Ok(at + 1); };
-    let name = crate::names::from_units(&sub.template[body..body + rel]);
-    let value = prop(vm, h, named, &name)?;
-    if !value.is_undefined() {
-        let id = to_str(vm, h, value)?;
-        push_units(out, &vm.heap.strings.code_units(id))?;
-    }
-    Ok(body + rel + 1)
-}
-
-#[rustfmt::skip]
-fn append_numbered(t: &[u16], at: usize, caps: &[Option<Vec<u16>>], out: &mut Vec<u16>) -> R<usize> {
-    let digit = |unit: u16| usize::from(unit - u16::from(b'0'));
-    let first = digit(t[at + 1]);
-    let second = t.get(at + 2).copied().filter(|u| (0x30..=0x39).contains(u));
-    for (candidate, step) in [(second.map_or(0, |u| first * 10 + digit(u)), 3), (first, 2)] {
-        if (1..=caps.len()).contains(&candidate) {
-            if let Some(units) = &caps[candidate - 1] { push_units(out, units)?; }
-            return Ok(at + step);
+fn substitute(
+    vm: &mut Vm,
+    h: H<'_>,
+    job: &ReplaceJob,
+    matched: &[u16],
+    pos: usize,
+    captures: &[Option<Vec<u16>>],
+    named: V,
+) -> R<Vec<u16>> {
+    let parts = parts_of(&job.template, captures.len(), !named.is_undefined());
+    let input = &job.input_units;
+    let end = pos.saturating_add(matched.len()).min(input.len());
+    let mut out = Vec::with_capacity(job.template.len());
+    for part in &parts {
+        match part {
+            Part::Text(range) => push_units(
+                &mut out,
+                &job.template[range.start as usize..range.end as usize],
+            )?,
+            Part::Group(0) => push_units(&mut out, matched)?,
+            Part::Group(group) => {
+                if let Some(units) = captures
+                    .get(*group - 1)
+                    .and_then(|capture| capture.as_ref())
+                {
+                    push_units(&mut out, units)?;
+                }
+            }
+            Part::Named(name) => {
+                let value = prop(vm, h, named, name)?;
+                if !value.is_undefined() {
+                    let id = to_str(vm, h, value)?;
+                    push_units(&mut out, &vm.heap.strings.code_units(id))?;
+                }
+            }
+            Part::Before => push_units(&mut out, &input[..pos.min(input.len())])?,
+            Part::After => push_units(&mut out, &input[end..])?,
         }
-    }
-    out.push(DOLLAR);
-    Ok(at + 1)
-}
-
-#[rustfmt::skip]
-fn get_substitution(vm: &mut Vm, host: H<'_>, sub: &Substitution<'_>) -> R<Vec<u16>> {
-    let mut out = Vec::with_capacity(sub.template.len());
-    let mut i = 0usize;
-    while i < sub.template.len() {
-        let unit = sub.template[i];
-        let Some(&next) = sub.template.get(i + 1) else { out.push(unit); break; };
-        if unit != DOLLAR { out.push(unit); i += 1; continue; }
-        i = match next {
-            0x24 => { out.push(DOLLAR); i + 2 }
-            0x26 => { push_units(&mut out, sub.matched)?; i + 2 }
-            0x60 => { push_units(&mut out, &sub.input[..sub.position.min(sub.input.len())])?; i + 2 }
-            0x27 => { let end = sub.position.saturating_add(sub.matched.len()).min(sub.input.len()); push_units(&mut out, &sub.input[end..])?; i + 2 }
-            0x3C => subst_named(vm, host, sub, i, &mut out)?,
-            u if (0x30..=0x39).contains(&u) => append_numbered(sub.template, i, sub.captures, &mut out)?,
-            _ => { out.push(DOLLAR); i + 1 }
-        };
     }
     Ok(out)
 }
@@ -912,8 +888,7 @@ fn repl_units(vm: &mut Vm, h: H<'_>, job: &ReplaceJob, at: (Sid, usize), caps: &
     if named.is_null() { return Err(type_err("named capture groups must be an object")); }
     let matched = vm.heap.strings.code_units(matched);
     let captures: Vec<Option<Vec<u16>>> = caps.iter().map(|v| v.as_string().map(|id| vm.heap.strings.code_units(id))).collect();
-    let sub = Substitution { matched: &matched, input: &job.input_units, position: pos, captures: &captures, named: (!named.is_undefined()).then_some(named), template: &job.template };
-    get_substitution(vm, h, &sub)
+    substitute(vm, h, job, &matched, pos, &captures, named)
 }
 
 #[rustfmt::skip]

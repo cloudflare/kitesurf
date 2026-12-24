@@ -22,6 +22,7 @@ pub(super) struct Declarations {
     pub vars: Vec<Atom>,
 }
 
+#[optimize(size)]
 fn declaration_at(code: &[u32], pc: usize) -> Option<(ExtOp, bool, u16)> {
     let word = *code.get(pc)?;
     if decode_op(word) != Opcode::Ext {
@@ -33,6 +34,7 @@ fn declaration_at(code: &[u32], pc: usize) -> Option<(ExtOp, bool, u16)> {
 }
 
 /// Checks all declarations of the running script when `pc` is the first of them.
+#[optimize(size)]
 pub(super) fn check_script(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -70,6 +72,7 @@ pub(super) fn check_script(
     check(vm, host, &names)
 }
 
+#[optimize(size)]
 pub(super) fn check(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -111,6 +114,7 @@ pub(super) fn check(
 
 /// Creates the property of a global function. It replaces a getter or an attribute of a property
 /// that may be redefined, unlike a `var`, which leaves an existing property alone.
+#[optimize(size)]
 pub(super) fn define_function(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -127,6 +131,7 @@ pub(super) fn define_function(
     Ok(())
 }
 
+#[optimize(size)]
 fn stays_on_wind_global(vm: &Vm, atom: Atom) -> bool {
     vm.atoms.resolve(atom).is_some_and(|name| {
         matches!(name, "window" | "self") || crate::module::namespace::is_module_slot(name)
@@ -135,6 +140,7 @@ fn stays_on_wind_global(vm: &Vm, atom: Atom) -> bool {
 
 /// Declares a `var` or a function on the page's window, where plain writes of the name go too, and
 /// tells whether it did. A name that Wind's own global has stays there.
+#[optimize(size)]
 pub(super) fn declare_on_window(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -175,6 +181,7 @@ pub(super) fn declare_on_window(
 
 /// Defines an own property on the page's window for a definition on the Wind global.
 /// Returns `None` when the property stays on the Wind global.
+#[optimize(size)]
 pub(crate) fn define_on_window(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -199,6 +206,7 @@ pub(crate) fn define_on_window(
     Ok(Some(defined))
 }
 
+#[optimize(size)]
 fn own_descriptor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -209,6 +217,7 @@ fn own_descriptor(
     property::get_own_property_desc(vm, host, Value::from_object(global), key)
 }
 
+#[optimize(size)]
 fn cannot_declare(vm: &Vm, what: &str, atom: Atom) -> JsError {
     let name = vm.atoms.resolve(atom).unwrap_or_default();
     JsError::new(

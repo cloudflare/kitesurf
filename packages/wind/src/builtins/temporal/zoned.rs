@@ -89,7 +89,7 @@ fn get_epoch_nanoseconds(
 ) -> R<Value> {
     let ns = read_zoned(vm, this)?.epoch_nanoseconds().as_i128();
     Ok(Value::from_bigint(
-        vm.heap.alloc_bigint(num_bigint::BigInt::from(ns)),
+        vm.heap.alloc_bigint(crate::bigint::BigInt::from(ns)),
     ))
 }
 

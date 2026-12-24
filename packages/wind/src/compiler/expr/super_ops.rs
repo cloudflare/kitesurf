@@ -15,6 +15,8 @@ use crate::parser::ast::*;
 
 mod update;
 
+pub(crate) use update::update_imm;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExcludedKey {
     Atom(Atom),
@@ -138,25 +140,6 @@ impl<'a> Compiler<'a> {
         self.emit_this(recv, span)
     }
 
-    fn emit_key_register(
-        &mut self,
-        property: MemberProp,
-        span: Span,
-    ) -> Result<(u8, bool), JsError> {
-        let key = self.alloc_temp(span)?;
-        match property {
-            MemberProp::Ident(atom) => {
-                self.emit_atom_key_const(atom, key, span)?;
-                Ok((key, false))
-            }
-            MemberProp::Private(_) => Err(JsError::syntax("invalid super private name", span)),
-            MemberProp::Expr(expr) => {
-                self.compile_expr_to(expr, key)?;
-                Ok((key, true))
-            }
-        }
-    }
-
     fn emit_super_get(&mut self, dst: u8, base: u8, key: u8, recv: u8, span: Span) {
         let payload = u32::from(base) | (u32::from(key) << 8) | (u32::from(recv) << 16);
         self.emit_ext(ExtOp::GetSuperElem, u16::from(dst), payload, span);
@@ -175,18 +158,23 @@ impl<'a> Compiler<'a> {
         let recv = self.alloc_temp(span)?;
         self.emit_super_receiver(recv, span)?;
         let key = self.alloc_temp(span)?;
-        if let MemberProp::Expr(expr) = property {
-            self.compile_expr_to(expr, key)?;
-        } else {
-            let (k, _) = self.emit_key_register(property, span)?;
-            self.emit_mov(key, k, span);
+        match property {
+            MemberProp::Ident(atom) => {
+                let k = self.alloc_temp(span)?;
+                self.emit_atom_key_const(atom, k, span)?;
+                self.emit_mov(key, k, span);
+            }
+            MemberProp::Expr(expr) => self.compile_expr_to(expr, key)?,
+            MemberProp::Private(_) => {
+                return Err(JsError::syntax("invalid super private name", span));
+            }
         }
         let base = self.alloc_temp(span)?;
         self.emit_ext(ExtOp::GetSuperBase, base as u16, 0, span);
         Ok((recv, base, key))
     }
 
-    fn emit_super_member_get(
+    pub(crate) fn emit_super_member_get(
         &mut self,
         dst: u8,
         property: MemberProp,
@@ -205,15 +193,6 @@ impl<'a> Compiler<'a> {
         }
         self.free_temps(mark);
         Ok(())
-    }
-
-    pub(crate) fn emit_super_member_expr(
-        &mut self,
-        dst: u8,
-        property: MemberProp,
-        span: Span,
-    ) -> Result<(), JsError> {
-        self.emit_super_member_get(dst, property, span)
     }
 
     /// Puts `super[property]` into `base` and `this` into `base + 1`.
@@ -247,28 +226,14 @@ impl<'a> Compiler<'a> {
         let has_spread = self.args_have_spread(args);
         let mark = self.temp_mark();
         if !self.temps_fit(argc.saturating_add(2)) {
-            let base = self.alloc_temps(3, span)?;
-            self.emit_super_callee(base, property, span)?;
-            self.emit_argument_array(base + 2, arg_ids, span)?;
-            let payload = u32::from(base + 2) | (1u32 << 8) | (1u32 << 16);
-            self.emit_ext(ExtOp::CallSpread, u16::from(base), payload, span);
-            self.emit_mov(dst, base, span);
+            let call = super::LargeCall::Super(property);
+            self.emit_large_call(dst, call, arg_ids, true, span)?;
             self.free_temps(mark);
             return Ok(());
         }
         let base = self.alloc_temps(2 + argc, span)?;
         self.emit_super_callee(base, property, span)?;
-        for (index, &arg) in arg_ids.iter().enumerate() {
-            let reg = base + 2 + index as u8;
-            if let ExprKind::Spread { arg: inner } = self.arena.expr(arg).kind {
-                self.compile_expr_to(inner, reg)?;
-            } else {
-                self.compile_expr_to(arg, reg)?;
-                if has_spread {
-                    self.wrap_spread_argument(reg, span);
-                }
-            }
-        }
+        self.emit_call_args(base + 2, arg_ids, has_spread, span)?;
         if has_spread {
             let payload = (base + 2) as u32 | ((argc as u32) << 8);
             self.emit_ext(ExtOp::CallSpread, base as u16, payload, span);
@@ -376,8 +341,9 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let recv = self.alloc_temp(span)?;
         self.emit_super_receiver(recv, span)?;
-        if matches!(property, MemberProp::Expr(_)) {
-            let _ = self.emit_key_register(property, span)?;
+        if let MemberProp::Expr(expr) = property {
+            let key = self.alloc_temp(span)?;
+            self.compile_expr_to(expr, key)?;
         }
         self.emit_throw_known(KnownError::MissingSuper, 0, span);
         self.emit_bool(true, dst, span);
@@ -404,17 +370,11 @@ impl<'a> Compiler<'a> {
             self.free_temps(mark);
             return Ok(());
         }
-        if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) {
+        if let Some(logical) = super::logical_assign(op) {
             let old = self.alloc_temp(span)?;
             self.emit_super_get(old, base, key, recv, span);
             let end = self.new_label();
-            match op {
-                AssignOp::And => self.emit_jmp_if_false_label(old, end, span),
-                AssignOp::Or => self.emit_jmp_if_true_label(old, end, span),
-                _ => {
-                    self.emit_ext_nullish_jump(ExtOp::JmpIfNotNullish, old, end, span);
-                }
-            }
+            self.emit_logical_jump(logical, old, end, span);
             let rhs = self.alloc_temp(span)?;
             self.compile_expr_to(value, rhs)?;
             self.emit_super_set(base, key, rhs, recv, span);
@@ -617,9 +577,7 @@ impl<'a> Compiler<'a> {
                 init_pos,
                 needs_tdz,
             } => {
-                if needs_tdz && kind.has_tdz() && at < init_pos {
-                    self.emit_check_tdz(reg, span);
-                }
+                self.maybe_check_tdz(kind, init_pos, needs_tdz, at, reg, span);
                 Ok(super::LValue::Local {
                     reg,
                     immutable: immutable_assign(kind),

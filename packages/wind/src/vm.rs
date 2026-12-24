@@ -6,6 +6,7 @@
 
 mod call;
 mod call_cold;
+mod clone;
 pub(crate) mod call_text;
 mod collect;
 pub(crate) use call::{
@@ -96,7 +97,7 @@ pub use property::{
     delete_property, get_element, get_own_property_desc, get_property, has_property,
     own_enumerable_keys, set_element, set_property,
 };
-pub(crate) use property::{atom_key_value, define_data_property, typed_array_get};
+pub(crate) use property::{atom_key_value, typed_array_get};
 pub(crate) use iter::{
     async_generator_next, async_generator_return, async_generator_throw, get_iterator,
     protocol_step, resume_async_fn, resume_async_generator,
@@ -126,7 +127,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, encode_abx};
-use crate::error::JsError;
+use crate::error::{ErrorKind, JsError};
 use crate::heap::{ClosureData, Heap, ObjectKind, ObjHeader, SlabClass};
 use crate::host::{HostHandle, HostHooks};
 use crate::realm::Intrinsics;
@@ -251,8 +252,23 @@ pub(crate) enum ReturnOutcome {
 pub type NativeFnPtr =
     fn(&mut Vm, &mut dyn HostHooks<Vm>, Value, &[Value]) -> Result<Value, JsError>;
 
+/// Native signature for builtins that share one function and select behavior by tag.
+pub type MagicNativeFnPtr =
+    fn(&mut Vm, &mut dyn HostHooks<Vm>, Value, &[Value], u16) -> Result<Value, JsError>;
+
+fn magic_native_stub(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Err(JsError::new(
+        ErrorKind::InternalError,
+        "magic native function called directly",
+    ))
+}
+
 /// Owned VM state for one isolate.
-#[derive(Clone)]
 pub struct Vm {
     pub heap: Heap,
     pub atoms: AtomTable,
@@ -299,6 +315,7 @@ pub struct Vm {
     pub native_objects: Vec<Value>,
     pub host_roots: HostRoots,
     /// Functions that many objects use, made on first use. A native function is never freed.
+    #[cfg(feature = "intl")]
     pub(crate) shared_natives: Vec<(NativeFnPtr, Value)>,
     // Jobs belong to the realm, not to its replaceable Promise constructor.
     // A ring buffer reuses drained slots even when jobs continuously enqueue more.
@@ -377,6 +394,7 @@ impl Vm {
             natives: Vec::new(),
             native_objects: Vec::new(),
             host_roots: HostRoots::default(),
+            #[cfg(feature = "intl")]
             shared_natives: Vec::new(),
             microtasks: std::collections::VecDeque::new(),
             host_microtasks: std::collections::VecDeque::new(),
@@ -416,15 +434,9 @@ impl Vm {
         id
     }
 
-    /// Registers a native function and returns its callable object value.
-    pub fn register_native(&mut self, name: Atom, func: NativeFnPtr) -> Value {
+    fn register_native_entry(&mut self, native: NativeFn) -> Value {
         let index = self.natives.len() as u32;
-        self.natives.push(NativeFn {
-            name,
-            func,
-            branded: None,
-            has_state: false,
-        });
+        self.natives.push(native);
         let mut header = ObjHeader::new(ObjectKind::NativeFn);
         header.aux_u32 = index;
         header.proto = self.intrinsics.function_proto;
@@ -433,6 +445,35 @@ impl Vm {
         let value = Value::from_object(id);
         self.native_objects.push(value);
         value
+    }
+
+    /// Registers a native function and returns its callable object value.
+    pub fn register_native(&mut self, name: Atom, func: NativeFnPtr) -> Value {
+        self.register_native_entry(NativeFn {
+            name,
+            func,
+            branded: None,
+            has_state: false,
+            magic: 0,
+            magic_fn: None,
+        })
+    }
+
+    /// Registers a native function whose behavior is selected by a magic tag.
+    pub fn register_magic_native(
+        &mut self,
+        name: Atom,
+        magic_fn: MagicNativeFnPtr,
+        magic: u16,
+    ) -> Value {
+        self.register_native_entry(NativeFn {
+            name,
+            func: magic_native_stub,
+            branded: None,
+            has_state: false,
+            magic,
+            magic_fn: Some(magic_fn),
+        })
     }
 
     /// Hosts can cache values through a microtask checkpoint, but not across it.
@@ -616,83 +657,6 @@ impl Vm {
         {
             let _ = self;
         }
-    }
-
-    /// All roots of a collection that does not look at code. Then every chunk counts as alive,
-    /// and so do its constants.
-    fn visit_roots(&self, visit: &mut impl FnMut(Value)) {
-        self.visit_data_roots(visit);
-        self.chunks.visit_constants(visit);
-    }
-
-    fn visit_data_roots(&self, visit: &mut impl FnMut(Value)) {
-        for &value in self.live_registers() {
-            visit(value);
-        }
-        for frame in &self.frames {
-            visit(Value::from_object(frame.closure));
-        }
-        for &value in self.handle_stack.iter().chain(&self.kept_targets) {
-            visit(value);
-        }
-        for cold in &self.cold_frames {
-            visit(cold.new_target);
-            if let Some(id) = cold.arguments_obj {
-                visit(Value::from_object(id));
-            }
-            if let Some(id) = cold.dynamic_env {
-                visit(Value::from_object(id));
-            }
-            if let Some(PendingCompletion::Throw(value) | PendingCompletion::Return(value)) =
-                &cold.pending_completion
-            {
-                visit(*value);
-            }
-        }
-        if let Some(value) = self.pending_thrown_value {
-            visit(value);
-        }
-        if let Some(value) = self.pending_throw {
-            visit(value);
-        }
-        if let Some(global) = self.global_object {
-            visit(Value::from_object(global));
-        }
-        for binding in &self.globals {
-            visit(binding.value);
-        }
-        for &value in self
-            .hidden_globals
-            .values()
-            .chain(self.type_names.iter().flatten())
-        {
-            visit(value);
-        }
-        for &value in &self.native_objects {
-            visit(value);
-        }
-        for value in self.host_roots.iter() {
-            visit(value);
-        }
-        for job in self.microtasks.iter().chain(&self.host_microtasks) {
-            job.visit(visit);
-        }
-        for upvalue in &self.open_upvals {
-            if let Some(&value) = self.regs.get(upvalue.slot as usize) {
-                visit(value);
-            }
-        }
-        self.intrinsics
-            .visit_roots(&mut |id| visit(Value::from_object(id)));
-    }
-
-    /// Collects all VM roots for an explicit GC pass.
-    pub fn collect_roots(&self) -> Vec<Value> {
-        let mut roots = Vec::with_capacity(
-            self.regs.len() + self.frames.len() + self.handle_stack.len() + self.globals.len(),
-        );
-        self.visit_roots(&mut |value| roots.push(value));
-        roots
     }
 
     /// Looks up a global binding by atom.

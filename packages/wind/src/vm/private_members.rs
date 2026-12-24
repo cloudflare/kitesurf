@@ -9,7 +9,7 @@ use super::Vm;
 use super::call_cold::{fail, hidden_private};
 use super::private_errors::{PrivateFailure, PrivateFault, Verb, present_failure};
 use super::private_ops::avoids_shapes;
-use super::property::{self, Entry, MISSING, find_private, own_private};
+use super::property::{self, Entry, find_private, own_private};
 use super::property_cold;
 use crate::atom::Atom;
 use crate::error::JsError;
@@ -40,13 +40,11 @@ pub(super) fn private_owner(vm: &Vm, target: Value, atom: Atom) -> Checked<(Obje
     if target.is_empty() {
         return Err(PrivateFailure::MissingSuper);
     }
-    let no_brand = || PrivateFailure::Fault(PrivateFault::NoBrand);
-    let id = target.as_object().ok_or_else(no_brand)?;
-    if let Some(entry) = own_private(vm, id, atom) {
-        return Ok((id, entry));
-    }
-    let owner = find_private(vm, id, atom).ok_or_else(no_brand)?;
-    Ok((owner, own_private(vm, owner, atom).unwrap_or(MISSING)))
+    let id = target
+        .as_object()
+        .ok_or(PrivateFailure::Fault(PrivateFault::NoBrand))?;
+    let entry = own_private(vm, id, atom).ok_or(PrivateFailure::Fault(PrivateFault::NoBrand))?;
+    Ok((id, entry))
 }
 
 pub(super) fn get_private(vm: &mut Vm, host: Host<'_>, recv: Value, atom: Atom) -> R<Value> {
@@ -58,13 +56,13 @@ pub(super) fn get_private(vm: &mut Vm, host: Host<'_>, recv: Value, atom: Atom) 
 
 pub(super) fn read_private(vm: &mut Vm, host: Host<'_>, recv: Value, atom: Atom) -> Checked<Value> {
     let (_, (flags, value, _)) = private_owner(vm, recv, atom)?;
-    if flags.is_accessor() {
-        if !property::is_callable(vm, value) {
-            return Err(PrivateFailure::Fault(PrivateFault::NoGetter));
-        }
-        return Ok(vm.call_value(value, recv, &[], host)?);
+    if !flags.is_accessor() {
+        return Ok(value);
     }
-    Ok(value)
+    if !property::is_callable(vm, value) {
+        return Err(PrivateFailure::Fault(PrivateFault::NoGetter));
+    }
+    Ok(vm.call_value(value, recv, &[], host)?)
 }
 
 pub(super) fn set_private(vm: &mut Vm, host: Host<'_>, t: Value, a: Atom, v: Value) -> R<bool> {
@@ -79,15 +77,15 @@ pub(super) fn assign_private(
     v: Value,
 ) -> Checked<bool> {
     let (owner, (flags, _, _)) = private_owner(vm, t, a)?;
-    if flags.is_accessor() {
-        let setter = private_setter(vm, owner, a);
-        if !property::is_callable(vm, setter) {
-            return Err(PrivateFailure::Fault(PrivateFault::NoSetter));
-        }
-        vm.call_value(setter, t, &[v], host)?;
-        return Ok(true);
+    if !flags.is_accessor() {
+        return write_private(vm, owner, a, flags, v);
     }
-    write_private(vm, owner, a, flags, v)
+    let setter = private_setter(vm, owner, a);
+    if !property::is_callable(vm, setter) {
+        return Err(PrivateFailure::Fault(PrivateFault::NoSetter));
+    }
+    vm.call_value(setter, t, &[v], host)?;
+    Ok(true)
 }
 
 /// Writes a private field that `owner` has, and refuses to write a private method. `f` are the

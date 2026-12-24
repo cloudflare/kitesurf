@@ -10,7 +10,7 @@ use crate::atom::AtomTable;
 use crate::builtins::describe::{call_site_text, function_name, value_text};
 use crate::builtins::number_ops::number_to_string;
 use crate::compiler::expr::unwrap_paren;
-use crate::error::{ErrorKind, JsError, Span};
+use crate::error::{ErrorKind, JsError, Span, error_parts, error_wrap};
 use crate::parser::ast::{
     ArrayElem, AstArena, BinaryOp, ExprId, ExprKind, LogicalOp, MemberProp, Range, TemplatePart,
     UnaryOp, UpdateOp,
@@ -27,25 +27,31 @@ const UNNAMED: &str = "(intermediate value)";
 /// The error for calling `callee` with the instruction at `instr_pc`.
 pub(super) fn not_a_function(vm: &mut Vm, instr_pc: u32, callee: Value) -> JsError {
     let text = callee_text(vm, instr_pc, false).unwrap_or_else(|| call_site_text(vm, callee));
-    JsError::new(ErrorKind::TypeError, format!("{text} is not a function"))
+    error_parts(ErrorKind::TypeError, &[text.as_str(), " is not a function"])
 }
 
 /// The error for `new` with a `callee` that is not a constructor.
 pub(super) fn not_a_constructor(vm: &mut Vm, instr_pc: u32, callee: Value) -> JsError {
     let text = callee_text(vm, instr_pc, true).unwrap_or_else(|| call_site_text(vm, callee));
-    JsError::new(ErrorKind::TypeError, format!("{text} is not a constructor"))
+    error_parts(
+        ErrorKind::TypeError,
+        &[text.as_str(), " is not a constructor"],
+    )
 }
 
 /// The error for a `callee` that native code calls, which has no text in the script.
 pub(super) fn value_not_a_function(vm: &Vm, callee: Value) -> JsError {
     let text = call_site_text(vm, callee);
-    JsError::new(ErrorKind::TypeError, format!("{text} is not a function"))
+    error_parts(ErrorKind::TypeError, &[text.as_str(), " is not a function"])
 }
 
 /// The error for a `callee` that native code constructs, which has no text in the script.
 pub(crate) fn not_constructible(vm: &Vm, callee: Value) -> JsError {
     let text = value_text(vm, callee);
-    JsError::new(ErrorKind::TypeError, format!("{text} is not a constructor"))
+    error_parts(
+        ErrorKind::TypeError,
+        &[text.as_str(), " is not a constructor"],
+    )
 }
 
 /// The error for calling the class `callee`, whose constructor is `chunk`.
@@ -59,13 +65,22 @@ pub(super) fn class_without_new(vm: &Vm, callee: ObjectId, chunk: ChunkId) -> Js
     let name = written
         .or_else(|| function_name(vm, Value::from_object(callee)))
         .unwrap_or_default();
-    let who = if name.is_empty() {
-        "constructors".to_owned()
-    } else {
-        format!("constructor {name}")
-    };
-    let text = format!("Class {who} cannot be invoked without 'new'");
-    JsError::new(ErrorKind::TypeError, text)
+    if name.is_empty() {
+        return error_wrap(
+            ErrorKind::TypeError,
+            "Class ",
+            "constructors",
+            " cannot be invoked without 'new'",
+        );
+    }
+    error_parts(
+        ErrorKind::TypeError,
+        &[
+            "Class constructor ",
+            name.as_str(),
+            " cannot be invoked without 'new'",
+        ],
+    )
 }
 
 /// The parsed source text of an instruction.

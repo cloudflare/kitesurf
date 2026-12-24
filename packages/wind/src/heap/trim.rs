@@ -14,16 +14,20 @@ use super::Heap;
 /// about thirty such lists.
 pub(super) const MIN_TRIM_BYTES: usize = 64 * 1024;
 
+#[optimize(size)]
 fn is_mostly_unused(len: usize, capacity: usize, entry_bytes: usize) -> bool {
     capacity * entry_bytes >= MIN_TRIM_BYTES && len * 4 <= capacity
 }
 
+#[optimize(size)]
 pub(crate) fn trim_list<T>(list: &mut Vec<T>) {
     if is_mostly_unused(list.len(), list.capacity(), size_of::<T>()) {
         list.shrink_to_fit();
     }
 }
 
+#[optimize(size)]
+#[inline(never)]
 pub(crate) fn trim_map<K: Eq + Hash, V, S: BuildHasher>(map: &mut HashMap<K, V, S>) {
     if is_mostly_unused(map.len(), map.capacity(), size_of::<(K, V)>()) {
         map.shrink_to_fit();
@@ -50,6 +54,7 @@ macro_rules! for_arenas {
 impl Heap {
     /// Only for the end of a full collection, when nobody holds an address. Without `at_once`, room
     /// that was in use since the last one stays, because growing again leaves holes in the memory.
+    #[optimize(size)]
     pub(crate) fn trim(&mut self, at_once: bool) {
         for_arenas!(self, |arena| arena.trim(at_once));
         self.trim_pages(at_once);

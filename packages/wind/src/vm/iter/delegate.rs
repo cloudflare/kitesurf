@@ -43,85 +43,100 @@ impl DelegatePhase {
     }
 }
 
-/// Starts `yield*` for an async generator and returns the raw value to await.
-pub(super) fn start_delegation_async(
+fn delegate_method(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    value: Value,
-) -> Result<(Value, Value, Value), StepError> {
-    let (iterator, next) = iterator_from(vm, host, value, true)?;
-    let base = vm.enter_roots();
-    vm.root_temp(iterator);
-    vm.root_temp(next);
-    let outcome = (|| {
-        let result = user_call(vm, host, next, iterator, &[Value::UNDEFINED])?;
-        Ok((iterator, next, result))
-    })();
-    vm.exit_roots(base);
-    outcome
+    obj: Value,
+    name: &str,
+) -> Result<Value, StepError> {
+    let key = crate::builtins::sval(vm, name);
+    user_get(vm, host, obj, key)
 }
 
-pub(super) fn delegate_op_async(
+pub(super) fn delegate_op(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     meta: &GenMeta,
     op: GenOp,
     sent: Value,
+    async_gen: bool,
 ) -> Result<Delegation, StepError> {
     let base = vm.enter_roots();
     vm.root_temp(meta.delegate);
     vm.root_temp(meta.next);
     vm.root_temp(sent);
-    let outcome = (|| match op {
-        GenOp::Next => {
-            let result = user_call(vm, host, meta.next, meta.delegate, &[sent])?;
-            vm.root_temp(result);
-            Ok(Delegation::Await {
-                phase: DelegatePhase::NextResult,
-                value: result,
-            })
-        }
-        GenOp::Return => {
-            let key = crate::builtins::sval(vm, "return");
-            let method = user_get(vm, host, meta.delegate, key)?;
-            if method.is_undefined() || method.is_null() {
-                Ok(Delegation::Await {
-                    phase: DelegatePhase::ReturnMissing,
-                    value: sent,
-                })
-            } else {
-                let result = user_call(vm, host, method, meta.delegate, &[sent])?;
-                vm.root_temp(result);
-                Ok(Delegation::Await {
-                    phase: DelegatePhase::ReturnResult,
-                    value: result,
-                })
+    let outcome = (|| {
+        let (result, complete) = match op {
+            GenOp::Next => (
+                user_call(vm, host, meta.next, meta.delegate, &[sent])?,
+                false,
+            ),
+            GenOp::Return => {
+                let method = delegate_method(vm, host, meta.delegate, "return")?;
+                if method.is_nullish() {
+                    return Ok(if async_gen {
+                        Delegation::Await {
+                            phase: DelegatePhase::ReturnMissing,
+                            value: sent,
+                        }
+                    } else {
+                        Delegation::CompleteReturn(sent)
+                    });
+                }
+                (user_call(vm, host, method, meta.delegate, &[sent])?, true)
             }
-        }
-        GenOp::Throw => {
-            let key = crate::builtins::sval(vm, "throw");
-            let method = user_get(vm, host, meta.delegate, key)?;
-            if method.is_undefined() || method.is_null() {
-                let rkey = crate::builtins::sval(vm, "return");
-                let ret = user_get(vm, host, meta.delegate, rkey)?;
-                if ret.is_undefined() || ret.is_null() {
+            GenOp::Throw => {
+                let method = delegate_method(vm, host, meta.delegate, "throw")?;
+                if method.is_nullish() {
+                    let ret = delegate_method(vm, host, meta.delegate, "return")?;
+                    if async_gen {
+                        if ret.is_nullish() {
+                            return Err(StepError::Error(type_error(
+                                "iterator does not have a throw method",
+                            )));
+                        }
+                        let result = user_call(vm, host, ret, meta.delegate, &[])?;
+                        vm.root_temp(result);
+                        return Ok(Delegation::Await {
+                            phase: DelegatePhase::ThrowCloseResult,
+                            value: result,
+                        });
+                    }
+                    if !ret.is_nullish() {
+                        let r = user_call(vm, host, ret, meta.delegate, &[])?;
+                        if !r.is_object() {
+                            return Err(StepError::Error(type_error(
+                                "iterator return result is not an object",
+                            )));
+                        }
+                    }
                     return Err(StepError::Error(type_error(
                         "iterator does not have a throw method",
                     )));
                 }
-                let result = user_call(vm, host, ret, meta.delegate, &[])?;
-                vm.root_temp(result);
-                return Ok(Delegation::Await {
-                    phase: DelegatePhase::ThrowCloseResult,
-                    value: result,
-                });
+                (user_call(vm, host, method, meta.delegate, &[sent])?, false)
             }
-            let result = user_call(vm, host, method, meta.delegate, &[sent])?;
-            vm.root_temp(result);
-            Ok(Delegation::Await {
-                phase: DelegatePhase::ThrowResult,
+        };
+        vm.root_temp(result);
+        if async_gen {
+            let phase = match op {
+                GenOp::Next => DelegatePhase::NextResult,
+                GenOp::Return => DelegatePhase::ReturnResult,
+                GenOp::Throw => DelegatePhase::ThrowResult,
+            };
+            return Ok(Delegation::Await {
+                phase,
                 value: result,
-            })
+            });
+        }
+        match step_result(vm, host, result, false)? {
+            StepResult::Done(v) => Ok(if complete {
+                Delegation::CompleteReturn(v)
+            } else {
+                Delegation::ResumeBody(v)
+            }),
+            StepResult::Raw(r) => Ok(Delegation::Yield(r)),
+            StepResult::Yield(_) => unreachable!(),
         }
     })();
     vm.exit_roots(base);
@@ -143,33 +158,6 @@ pub(super) fn suspend_await(
         data.extra_mut().yielded = value;
     }
     Ok(Ok(Value::UNDEFINED))
-}
-
-fn process_result(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    result: Value,
-) -> Result<StepResult, StepError> {
-    let base = vm.enter_roots();
-    vm.root_temp(result);
-    let outcome = (|| {
-        if !result.is_object() {
-            return Err(StepError::Error(type_error(
-                "iterator result is not an object",
-            )));
-        }
-        let done_key = crate::builtins::sval(vm, "done");
-        let done = user_get(vm, host, result, done_key)?;
-        let value_key = crate::builtins::sval(vm, "value");
-        let value = user_get(vm, host, result, value_key)?;
-        if ops::to_boolean(vm, done) {
-            Ok(StepResult::Done(value))
-        } else {
-            Ok(StepResult::Yield(value))
-        }
-    })();
-    vm.exit_roots(base);
-    outcome
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -240,19 +228,7 @@ fn finish_return(
         return Ok(Ok(value));
     }
     meta.pc += 1;
-    resume_generator_body(
-        vm,
-        host,
-        gen_id,
-        payload,
-        saved,
-        body,
-        meta,
-        Some(value),
-        None,
-        true,
-        false,
-    )
+    resume_with_value(vm, host, gen_id, payload, saved, body, meta, value)
 }
 
 fn yield_delegate(
@@ -266,6 +242,14 @@ fn yield_delegate(
         data.extra_mut().yielded = value;
     }
     Ok(Ok(Value::UNDEFINED))
+}
+
+fn process_result(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    result: Value,
+) -> Result<StepResult, StepError> {
+    step_result(vm, host, result, true)
 }
 
 fn internal_error(message: &str) -> JsError {
@@ -359,10 +343,10 @@ pub(super) fn resume_phase(
                 finish_return(vm, host, gen_id, payload, saved, body, meta, sent)
             }
             DelegatePhase::ThrowCloseResult => {
-                let error = if sent.is_object() {
-                    type_error("iterator does not have a throw method")
+                let message = if sent.is_object() {
+                    "iterator does not have a throw method"
                 } else {
-                    type_error("iterator return result is not an object")
+                    "iterator return result is not an object"
                 };
                 let saved = take_saved(vm, payload);
                 inject_error(
@@ -373,7 +357,7 @@ pub(super) fn resume_phase(
                     saved,
                     body,
                     meta,
-                    StepError::Error(error),
+                    StepError::Error(type_error(message)),
                 )
             }
             DelegatePhase::None => Err(fail_generator(

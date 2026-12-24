@@ -8,6 +8,7 @@ use crate::atom::Atom;
 use crate::error::Span;
 
 mod arena;
+pub mod visit;
 pub use arena::{ArenaMark, AstArena, StringPool};
 
 /// Index of an expression node in `AstArena::exprs`.
@@ -599,7 +600,7 @@ pub struct FunctionAst {
     pub has_direct_eval: bool,
     pub has_var: bool,
     pub lazy: LazyBits,
-    pub lazy_refs: Range,
+    pub free_refs: Range,
 }
 
 /// Class node stored in the arena.

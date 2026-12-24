@@ -10,8 +10,9 @@ use super::iterable_fast::{
     string_fast_path_ok,
 };
 pub(super) use crate::builtins::proxy::is_callable_value;
+use crate::builtins::meta::{MethodSpec, install_method_one, install_methods};
 use crate::builtins::{FALSE, R, TRUE, arg, ctor, err, to_bool, with_roots};
-use crate::error::{ErrorKind, JsError};
+use crate::error::{ErrorKind, JsError, error_parts};
 use crate::heap::{
     FinalizationRegistration, FinalizationRegistryData, FLAG_IS_PROTO, ObjHeader, ObjectKind,
     SlabClass, WeakMapData, WeakRefData, WeakSetData,
@@ -22,7 +23,6 @@ use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{NATIVE_WORK_PER_STEP, NativeFnPtr, Vm, get_element, get_property};
 
 pub(crate) type Host<'a> = &'a mut dyn HostHooks<Vm>;
-pub(super) type Sink<'a, 'b> = dyn FnMut(&mut Vm, Host<'_>, Value) -> R<()> + 'a;
 
 pub(super) const SYMBOL_ITERATOR: SymbolId = SymbolId(0);
 pub(super) const HIDDEN_ITER_PROTO: &str = "\0ksCollIterProto";
@@ -45,30 +45,18 @@ pub(super) const MAP_ENTRIES: u32 = 0x4b53_6303;
 pub(super) const SET_VALUES: u32 = 0x4b53_6304;
 pub(super) const SET_ENTRIES: u32 = 0x4b53_6305;
 
-fn bool_value(flag: bool) -> Value {
+pub(super) fn bool_value(flag: bool) -> Value {
     if flag { TRUE } else { FALSE }
 }
 
-fn alloc_dict_object(
-    vm: &mut Vm,
-    kind: ObjectKind,
-    proto: Option<ObjectId>,
-    dict: DictObject,
-    is_proto: bool,
-) -> ObjectId {
-    let raw = vm.heap.dicts.alloc_raw(dict);
-    let mut header = ObjHeader::new(kind);
+pub(super) fn create_dict_proto(vm: &mut Vm, proto: Option<ObjectId>) -> ObjectId {
+    let raw = vm.heap.dicts.alloc_raw(DictObject::new());
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = ShapeId::DICT;
     header.aux = raw;
     header.proto = proto;
-    if is_proto {
-        header.flags |= FLAG_IS_PROTO;
-    }
+    header.flags |= FLAG_IS_PROTO;
     vm.rooted_alloc_object(SlabClass::Class3, header)
-}
-
-pub(super) fn create_dict_proto(vm: &mut Vm, proto: Option<ObjectId>) -> ObjectId {
-    alloc_dict_object(vm, ObjectKind::Ordinary, proto, DictObject::new(), true)
 }
 
 fn dict_raw(vm: &Vm, id: ObjectId) -> Option<u32> {
@@ -90,27 +78,21 @@ pub(super) fn set_dict_entry(
     }
 }
 
-pub(super) fn define_method(vm: &mut Vm, target: ObjectId, atom: Atom, func: NativeFnPtr) -> Value {
-    let name = if atom.is_symbol() {
-        vm.atoms.intern("[Symbol.iterator]")
-    } else {
-        atom
-    };
-    let native = vm.register_native(name, func);
-    set_dict_entry(vm, target, atom, METHOD_FLAGS, native);
-    native
-}
-
 pub(super) fn this_payload(vm: &Vm, this: Value, kind: ObjectKind, method: &'static str) -> R<u32> {
     this.as_object()
         .filter(|&id| vm.heap.kind_of(id) == kind)
         .map(|id| vm.heap.header(id).payload as u32)
         .ok_or_else(|| {
-            let message = format!(
-                "Method {method} called on incompatible receiver {}",
-                crate::builtins::describe::value_text(vm, this)
-            );
-            err(ErrorKind::TypeError, &message)
+            let receiver = crate::builtins::describe::value_text(vm, this);
+            error_parts(
+                ErrorKind::TypeError,
+                &[
+                    "Method ",
+                    method,
+                    " called on incompatible receiver ",
+                    receiver.as_str(),
+                ],
+            )
         })
 }
 
@@ -121,9 +103,9 @@ pub(super) fn require_new(vm: &Vm, this: Value, name: &str) -> R<()> {
     if ok {
         return Ok(());
     }
-    Err(err(
+    Err(error_parts(
         ErrorKind::TypeError,
-        &format!("Constructor {name} requires 'new'"),
+        &["Constructor ", name, " requires 'new'"],
     ))
 }
 
@@ -171,68 +153,73 @@ fn iterator_method(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     get_property(vm, host, value, Atom::from_symbol(SYMBOL_ITERATOR))
 }
 
-#[rustfmt::skip]
 pub(super) fn close_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<()> {
-    if iterator.as_object().is_none() { return Err(err(ErrorKind::TypeError, "iterator is not an object")); }
-    let atom = Atom::RETURN;
-    let ret = get_property(vm, host, iterator, atom)?;
-    if ret.is_undefined() || ret.is_null() { return Ok(()); }
-    if !is_callable_value(vm, ret) { return Err(err(ErrorKind::TypeError, "iterator return is not callable")); }
+    if iterator.as_object().is_none() {
+        return Err(err(ErrorKind::TypeError, "iterator is not an object"));
+    }
+    let ret = get_property(vm, host, iterator, Atom::RETURN)?;
+    if ret.is_undefined() || ret.is_null() {
+        return Ok(());
+    }
+    if !is_callable_value(vm, ret) {
+        return Err(err(ErrorKind::TypeError, "iterator return is not callable"));
+    }
     let result = vm.call_value(ret, iterator, &[], host)?;
-    if result.as_object().is_none() { return Err(err(ErrorKind::TypeError, "iterator return result is not object")); }
+    if result.as_object().is_none() {
+        return Err(err(
+            ErrorKind::TypeError,
+            "iterator return result is not object",
+        ));
+    }
     Ok(())
 }
-#[rustfmt::skip]
+
 fn close_on_error(vm: &mut Vm, host: Host<'_>, iterator: Value, error: JsError) -> JsError {
     let thrown = vm.take_thrown_value(&error);
     let base = vm.enter_roots();
-    if let Some(value) = thrown { vm.root_temp(value); }
+    if let Some(value) = thrown {
+        vm.root_temp(value);
+    }
     let _ = close_iterator(vm, host, iterator);
     vm.clear_pending_thrown();
-    if let Some(value) = thrown { vm.record_thrown_value(error.clone(), value); }
+    if let Some(value) = thrown {
+        vm.record_thrown_value(error.clone(), value);
+    }
     vm.exit_roots(base);
     error
 }
-#[rustfmt::skip]
+
 pub(super) fn iterator_next(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<Value> {
-    let atom = Atom::NEXT;
-    let next = get_property(vm, host, iterator, atom)?;
-    if !is_callable_value(vm, next) { return Err(err(ErrorKind::TypeError, "iterator next is not callable")); }
+    let next = get_property(vm, host, iterator, Atom::NEXT)?;
+    if !is_callable_value(vm, next) {
+        return Err(err(ErrorKind::TypeError, "iterator next is not callable"));
+    }
     Ok(next)
 }
-#[rustfmt::skip]
-pub(super) fn iterator_step_value(vm: &mut Vm, host: Host<'_>, iterator: Value, next: Value) -> R<Option<Value>> {
-    if let Some(item) = crate::vm::advance_builtin(vm, host, iterator, next)? { return Ok(item); }
+
+pub(super) fn iterator_step_value(
+    vm: &mut Vm,
+    host: Host<'_>,
+    iterator: Value,
+    next: Value,
+) -> R<Option<Value>> {
+    if let Some(item) = crate::vm::advance_builtin(vm, host, iterator, next)? {
+        return Ok(item);
+    }
     let result = vm.call_value(next, iterator, &[], host)?;
-    if result.as_object().is_none() { return Err(err(ErrorKind::TypeError, "iterator result is not object")); }
+    if result.as_object().is_none() {
+        return Err(err(ErrorKind::TypeError, "iterator result is not object"));
+    }
     with_roots(vm, |vm| {
         vm.root_temp(result);
         let done = get_property(vm, host, result, Atom::DONE)?;
-        if to_bool(vm, done) { return Ok(None); }
+        if to_bool(vm, done) {
+            return Ok(None);
+        }
         Ok(Some(get_property(vm, host, result, Atom::VALUE)?))
     })
 }
-#[rustfmt::skip]
-pub(super) fn for_each_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value, f: &mut Sink<'_, '_>) -> R<()> {
-    if iterator.as_object().is_none() { return Err(err(ErrorKind::TypeError, "iterator is not an object")); }
-    let base = vm.enter_roots();
-    vm.root_temp(iterator);
-    let outcome = (|| -> R<()> {
-        let next = iterator_next(vm, host, iterator)?;
-        vm.root_temp(next);
-        loop {
-            vm.charge_work(NATIVE_WORK_PER_STEP)?;
-            let Some(value) = iterator_step_value(vm, host, iterator, next)? else { return Ok(()); };
-            let item_base = vm.enter_roots();
-            vm.root_temp(value);
-            let step = f(vm, host, value);
-            vm.exit_roots(item_base);
-            if let Err(error) = step { return Err(close_on_error(vm, host, iterator, error)); }
-        }
-    })();
-    vm.exit_roots(base);
-    outcome
-}
+pub(super) type Sink<'a, 'b> = dyn FnMut(&mut Vm, Host<'_>, Value) -> R<()> + 'a;
 
 pub(crate) fn for_each_iterable(
     vm: &mut Vm,
@@ -255,19 +242,129 @@ pub(crate) fn for_each_iterable(
     }
     let iter_fn = iterator_method(vm, host, iterable)?;
     if !is_callable_value(vm, iter_fn) {
-        return Err(err(
+        let text = crate::builtins::describe::call_site_text(vm, iterable);
+        return Err(error_parts(
             ErrorKind::TypeError,
-            &format!(
-                "{} is not iterable (cannot read property Symbol(Symbol.iterator))",
-                crate::builtins::describe::call_site_text(vm, iterable)
-            ),
+            &[
+                text.as_str(),
+                " is not iterable (cannot read property Symbol(Symbol.iterator))",
+            ],
         ));
     }
     let iterator = vm.call_value(iter_fn, iterable, &[], host)?;
-    for_each_iterator(vm, host, iterator, &mut f)
+    if iterator.as_object().is_none() {
+        return Err(err(ErrorKind::TypeError, "iterator is not an object"));
+    }
+    let base = vm.enter_roots();
+    vm.root_temp(iterator);
+    let outcome = (|| -> R<()> {
+        let next = iterator_next(vm, host, iterator)?;
+        vm.root_temp(next);
+        loop {
+            vm.charge_work(NATIVE_WORK_PER_STEP)?;
+            let Some(value) = iterator_step_value(vm, host, iterator, next)? else {
+                return Ok(());
+            };
+            let item_base = vm.enter_roots();
+            vm.root_temp(value);
+            let step = f(vm, host, value);
+            vm.exit_roots(item_base);
+            if let Err(error) = step {
+                return Err(close_on_error(vm, host, iterator, error));
+            }
+        }
+    })();
+    vm.exit_roots(base);
+    outcome
 }
 
-fn can_be_held_weakly(vm: &Vm, value: Value) -> bool {
+#[derive(Clone, Copy)]
+pub(super) enum CollectionKind {
+    WeakMap,
+    WeakSet,
+}
+
+impl CollectionKind {
+    fn spec(self) -> (&'static str, &'static str) {
+        match self {
+            Self::WeakMap => ("WeakMap", "set"),
+            Self::WeakSet => ("WeakSet", "add"),
+        }
+    }
+
+    fn entries(self) -> bool {
+        matches!(self, Self::WeakMap)
+    }
+
+    fn alloc(self, vm: &mut Vm, proto: ObjectId) -> Value {
+        match self {
+            Self::WeakMap => alloc_weak_map(vm, proto),
+            Self::WeakSet => alloc_weak_set(vm, proto),
+        }
+    }
+}
+
+/// Builds a collection from the iterable in args[0] through the target's adder method.
+pub(super) fn construct_collection(
+    vm: &mut Vm,
+    host: Host<'_>,
+    kind: CollectionKind,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let (name, adder_name) = kind.spec();
+    require_new(vm, this, name)?;
+    let proto = ctor_proto(vm, host, this, name)?;
+    let base = vm.enter_roots();
+    let target = kind.alloc(vm, proto);
+    vm.root_temp(target);
+    let outcome = (|| -> R<()> {
+        let iterable = arg(args, 0);
+        if iterable.is_undefined() || iterable.is_null() {
+            return Ok(());
+        }
+        let adder_atom = vm.atoms.intern(adder_name);
+        let adder = get_property(vm, host, target, adder_atom)?;
+        if !is_callable_value(vm, adder) {
+            return Err(error_parts(
+                ErrorKind::TypeError,
+                &[name, " ", adder_name, " method is not callable"],
+            ));
+        }
+        vm.root_temp(adder);
+        if kind.entries() {
+            for_each_iterable(vm, host, iterable, |vm, host, item| {
+                if item.as_object().is_none() {
+                    let text = crate::builtins::describe::value_text(vm, item);
+                    return Err(error_parts(
+                        ErrorKind::TypeError,
+                        &["Iterator value ", text.as_str(), " is not an entry object"],
+                    ));
+                }
+                let inner = vm.enter_roots();
+                let step = (|| -> R<()> {
+                    let key = get_element(vm, host, item, Value::from_i32(0))?;
+                    vm.root_temp(key);
+                    let value = get_element(vm, host, item, Value::from_i32(1))?;
+                    vm.root_temp(value);
+                    vm.call_value(adder, target, &[key, value], host)?;
+                    Ok(())
+                })();
+                vm.exit_roots(inner);
+                step
+            })
+        } else {
+            for_each_iterable(vm, host, iterable, |vm, host, item| {
+                vm.call_value(adder, target, &[item], host)?;
+                Ok(())
+            })
+        }
+    })();
+    vm.exit_roots(base);
+    outcome.map(|()| target)
+}
+
+pub(super) fn can_be_held_weakly(vm: &Vm, value: Value) -> bool {
     if value.as_object().is_some() {
         return true;
     }
@@ -280,12 +377,8 @@ fn can_be_held_weakly(vm: &Vm, value: Value) -> bool {
     }
 }
 
-fn weak_map_key_error() -> crate::error::JsError {
+pub(super) fn weak_map_key_error() -> crate::error::JsError {
     err(ErrorKind::TypeError, "Invalid value used as weak map key")
-}
-
-fn weak_set_key_error() -> crate::error::JsError {
-    err(ErrorKind::TypeError, "Invalid value used in weak set")
 }
 
 pub(crate) fn weak_map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
@@ -294,71 +387,40 @@ pub(crate) fn weak_map_store(vm: &mut Vm, payload: u32, key: Value, value: Value
     }
 }
 
-fn alloc_weak_map(vm: &mut Vm, proto: ObjectId) -> Value {
-    let raw = vm.heap.weak_maps.alloc_raw(WeakMapData::default());
-    let mut header = ObjHeader::new(ObjectKind::WeakMap);
+pub(super) fn weak_map_get_value(vm: &Vm, payload: u32, key: Value) -> Option<Value> {
+    vm.heap
+        .weak_maps
+        .get_raw(payload)?
+        .entries
+        .get(&key)
+        .copied()
+}
+
+/// Allocates a collection object whose state lives in an arena at `raw`.
+pub(super) fn alloc_payload_object(
+    vm: &mut Vm,
+    kind: ObjectKind,
+    proto: ObjectId,
+    raw: u32,
+) -> Value {
+    let mut header = ObjHeader::new(kind);
     header.proto = Some(proto);
     header.payload = u64::from(raw);
     Value::from_object(vm.rooted_alloc_object(SlabClass::Class0, header))
+}
+
+fn alloc_weak_map(vm: &mut Vm, proto: ObjectId) -> Value {
+    let raw = vm.heap.weak_maps.alloc_raw(WeakMapData::default());
+    alloc_payload_object(vm, ObjectKind::WeakMap, proto, raw)
 }
 
 fn alloc_weak_set(vm: &mut Vm, proto: ObjectId) -> Value {
     let raw = vm.heap.weak_sets.alloc_raw(WeakSetData::default());
-    let mut header = ObjHeader::new(ObjectKind::WeakSet);
-    header.proto = Some(proto);
-    header.payload = u64::from(raw);
-    Value::from_object(vm.rooted_alloc_object(SlabClass::Class0, header))
+    alloc_payload_object(vm, ObjectKind::WeakSet, proto, raw)
 }
 
 fn weak_map_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    require_new(vm, this, "WeakMap")?;
-    let proto = ctor_proto(vm, host, this, "WeakMap")?;
-    let base = vm.enter_roots();
-    let map = alloc_weak_map(vm, proto);
-    vm.root_temp(map);
-    let outcome = (|| -> R<()> {
-        let iterable = arg(args, 0);
-        if iterable.is_undefined() || iterable.is_null() {
-            return Ok(());
-        }
-        let adder_atom = Atom::SET;
-        let adder = get_property(vm, host, map, adder_atom)?;
-        if !is_callable_value(vm, adder) {
-            return Err(err(
-                ErrorKind::TypeError,
-                "WeakMap set method is not callable",
-            ));
-        }
-        vm.root_temp(adder);
-        for_each_iterable(vm, host, iterable, |vm, host, entry| {
-            if entry.as_object().is_none() {
-                return Err(err(
-                    ErrorKind::TypeError,
-                    &format!(
-                        "Iterator value {} is not an entry object",
-                        crate::builtins::describe::value_text(vm, entry)
-                    ),
-                ));
-            }
-            let inner = vm.enter_roots();
-            let step = (|| -> R<()> {
-                let key = get_element(vm, host, entry, Value::from_i32(0))?;
-                vm.root_temp(key);
-                let value = get_element(vm, host, entry, Value::from_i32(1))?;
-                vm.root_temp(value);
-                vm.call_value(adder, map, &[key, value], host)?;
-                Ok(())
-            })();
-            vm.exit_roots(inner);
-            step
-        })
-    })();
-    let result = match outcome {
-        Ok(()) => Ok(map),
-        Err(error) => Err(error),
-    };
-    vm.exit_roots(base);
-    result
+    construct_collection(vm, host, CollectionKind::WeakMap, this, args)
 }
 
 fn weak_map_get(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -367,9 +429,7 @@ fn weak_map_get(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
     if !can_be_held_weakly(vm, key) {
         return Ok(Value::UNDEFINED);
     }
-    let data = vm.heap.weak_maps.get_raw(payload);
-    let value = data.and_then(|data| data.entries.get(&key).copied());
-    Ok(value.unwrap_or(Value::UNDEFINED))
+    Ok(weak_map_get_value(vm, payload, key).unwrap_or(Value::UNDEFINED))
 }
 
 fn weak_map_set(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -385,13 +445,8 @@ fn weak_map_set(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
 fn weak_map_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap.prototype.has")?;
     let key = arg(args, 0);
-    if !can_be_held_weakly(vm, key) {
-        return Ok(FALSE);
-    }
-    let data = vm.heap.weak_maps.get_raw(payload);
-    Ok(bool_value(
-        data.is_some_and(|data| data.entries.contains_key(&key)),
-    ))
+    let found = can_be_held_weakly(vm, key) && weak_map_get_value(vm, payload, key).is_some();
+    Ok(bool_value(found))
 }
 
 fn weak_map_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -406,51 +461,18 @@ fn weak_map_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<
 }
 
 fn weak_set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    require_new(vm, this, "WeakSet")?;
-    let proto = ctor_proto(vm, host, this, "WeakSet")?;
-    let base = vm.enter_roots();
-    let set = alloc_weak_set(vm, proto);
-    vm.root_temp(set);
-    let outcome = (|| -> R<()> {
-        let iterable = arg(args, 0);
-        if iterable.is_undefined() || iterable.is_null() {
-            return Ok(());
-        }
-        let adder_atom = vm.atoms.intern("add");
-        let adder = get_property(vm, host, set, adder_atom)?;
-        if !is_callable_value(vm, adder) {
-            return Err(err(
-                ErrorKind::TypeError,
-                "WeakSet add method is not callable",
-            ));
-        }
-        vm.root_temp(adder);
-        for_each_iterable(vm, host, iterable, |vm, host, value| {
-            vm.call_value(adder, set, &[value], host)?;
-            Ok(())
-        })
-    })();
-    let result = match outcome {
-        Ok(()) => Ok(set),
-        Err(error) => Err(error),
-    };
-    vm.exit_roots(base);
-    result
-}
-
-fn add_weak_set_value(vm: &mut Vm, payload: u32, value: Value) {
-    if let Some(mut data) = vm.heap.weak_sets.get_raw_mut(payload) {
-        data.entries.insert(value);
-    }
+    construct_collection(vm, host, CollectionKind::WeakSet, this, args)
 }
 
 fn weak_set_add(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(vm, this, ObjectKind::WeakSet, "WeakSet.prototype.add")?;
     let value = arg(args, 0);
     if !can_be_held_weakly(vm, value) {
-        return Err(weak_set_key_error());
+        return Err(err(ErrorKind::TypeError, "Invalid value used in weak set"));
     }
-    add_weak_set_value(vm, payload, value);
+    if let Some(mut data) = vm.heap.weak_sets.get_raw_mut(payload) {
+        data.entries.insert(value);
+    }
     Ok(this)
 }
 
@@ -489,11 +511,7 @@ fn weak_ref_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
     let raw = vm.heap.weak_refs.alloc_raw(WeakRefData {
         target: Some(target),
     });
-    let mut header = ObjHeader::new(ObjectKind::WeakRef);
-    header.proto = Some(proto);
-    header.payload = u64::from(raw);
-    let id = vm.rooted_alloc_object(SlabClass::Class0, header);
-    Ok(Value::from_object(id))
+    Ok(alloc_payload_object(vm, ObjectKind::WeakRef, proto, raw))
 }
 
 fn weak_ref_deref(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
@@ -529,12 +547,9 @@ fn finalization_registry_ctor(
             cleanup: callback,
             ..FinalizationRegistryData::default()
         });
-    let mut header = ObjHeader::new(ObjectKind::FinalizationRegistry);
-    header.payload = u64::from(payload_raw);
-    header.proto = Some(proto);
-    let id = vm.rooted_alloc_object(SlabClass::Class0, header);
+    let value = alloc_payload_object(vm, ObjectKind::FinalizationRegistry, proto, payload_raw);
     vm.exit_roots(base);
-    Ok(Value::from_object(id))
+    Ok(value)
 }
 
 fn finalization_register(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -592,122 +607,75 @@ fn finalization_unregister(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value
     ))
 }
 
-fn install_proto_methods(
-    vm: &mut Vm,
-    proto: ObjectId,
-    ctor_value: Value,
-    methods: &[(&str, NativeFnPtr)],
-) {
-    for &(name, func) in methods {
-        let atom = vm.atoms.intern(name);
-        define_method(vm, proto, atom, func);
-    }
-    let atom = Atom::CONSTRUCTOR;
-    set_dict_entry(vm, proto, atom, METHOD_FLAGS, ctor_value);
-}
+const WEAK_CTORS: [(&str, NativeFnPtr); 4] = [
+    ("WeakMap", weak_map_ctor),
+    ("WeakSet", weak_set_ctor),
+    ("WeakRef", weak_ref_ctor),
+    ("FinalizationRegistry", finalization_registry_ctor),
+];
+#[rustfmt::skip]
+const WEAK_MAP_METHODS: [MethodSpec; 4] = [
+    MethodSpec::direct("get", weak_map_get),
+    MethodSpec::direct("set", weak_map_set),
+    MethodSpec::direct("has", weak_map_has),
+    MethodSpec::direct("delete", weak_map_delete),
+];
+#[rustfmt::skip]
+const WEAK_SET_METHODS: [MethodSpec; 3] = [
+    MethodSpec::direct("add", weak_set_add),
+    MethodSpec::direct("has", weak_set_has),
+    MethodSpec::direct("delete", weak_set_delete),
+];
+#[rustfmt::skip]
+const WEAK_REF_METHODS: [MethodSpec; 1] = [MethodSpec::direct("deref", weak_ref_deref)];
+#[rustfmt::skip]
+const FINALIZATION_METHODS: [MethodSpec; 2] = [
+    MethodSpec::direct("register", finalization_register),
+    MethodSpec::direct("unregister", finalization_unregister),
+];
 
+#[rustfmt::skip]
+#[optimize(size)]
 pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
     capture_array_iterator_originals(vm, host);
     let object_proto = vm.intrinsics.object_proto;
-    let weak_map_proto = create_dict_proto(vm, object_proto);
-    vm.root_temp(Value::from_object(weak_map_proto));
-    let weak_set_proto = create_dict_proto(vm, object_proto);
-    vm.root_temp(Value::from_object(weak_set_proto));
-    let weak_ref_proto = create_dict_proto(vm, object_proto);
-    vm.root_temp(Value::from_object(weak_ref_proto));
-    let fin_proto = create_dict_proto(vm, object_proto);
-    vm.root_temp(Value::from_object(fin_proto));
-    let weak_map_ctor_value = ctor(vm, host, "WeakMap", weak_map_ctor, Some(weak_map_proto));
-    vm.root_temp(weak_map_ctor_value);
-    let weak_set_ctor_value = ctor(vm, host, "WeakSet", weak_set_ctor, Some(weak_set_proto));
-    vm.root_temp(weak_set_ctor_value);
-    let weak_ref_ctor_value = ctor(vm, host, "WeakRef", weak_ref_ctor, Some(weak_ref_proto));
-    vm.root_temp(weak_ref_ctor_value);
-    let fin_ctor_value = ctor(
-        vm,
-        host,
-        "FinalizationRegistry",
-        finalization_registry_ctor,
-        Some(fin_proto),
-    );
-    vm.root_temp(fin_ctor_value);
-    let prototype_atom = Atom::PROTOTYPE;
-    for &(ctor_value, proto_id) in &[
-        (weak_map_ctor_value, weak_map_proto),
-        (weak_set_ctor_value, weak_set_proto),
-        (weak_ref_ctor_value, weak_ref_proto),
-        (fin_ctor_value, fin_proto),
-    ] {
+    let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
+    for (index, &(name, ctor_fn)) in WEAK_CTORS.iter().enumerate() {
+        let proto = create_dict_proto(vm, object_proto);
+        vm.root_temp(Value::from_object(proto));
+        let ctor_value = ctor(vm, host, name, ctor_fn, Some(proto));
+        vm.root_temp(ctor_value);
         if let Some(id) = ctor_value.as_object() {
             let _ = crate::builtins::object::define_data(
                 vm,
                 id,
-                prototype_atom,
-                Value::from_object(proto_id),
+                Atom::PROTOTYPE,
+                Value::from_object(proto),
                 PropertyFlags::NONE,
             );
         }
-    }
-    let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
-    let weak_ref_tag = crate::builtins::sval(vm, "WeakRef");
-    let _ = crate::builtins::object::define_data(
-        vm,
-        weak_ref_proto,
-        tag_atom,
-        weak_ref_tag,
-        PropertyFlags::CONFIGURABLE,
-    );
-    let fin_tag = crate::builtins::sval(vm, "FinalizationRegistry");
-    let _ = crate::builtins::object::define_data(
-        vm,
-        fin_proto,
-        tag_atom,
-        fin_tag,
-        PropertyFlags::CONFIGURABLE,
-    );
-    install_proto_methods(
-        vm,
-        weak_map_proto,
-        weak_map_ctor_value,
-        &[
-            ("get", weak_map_get),
-            ("set", weak_map_set),
-            ("has", weak_map_has),
-            ("delete", weak_map_delete),
-        ],
-    );
-    install_proto_methods(
-        vm,
-        weak_set_proto,
-        weak_set_ctor_value,
-        &[
-            ("add", weak_set_add),
-            ("has", weak_set_has),
-            ("delete", weak_set_delete),
-        ],
-    );
-    install_proto_methods(
-        vm,
-        weak_ref_proto,
-        weak_ref_ctor_value,
-        &[("deref", weak_ref_deref)],
-    );
-    install_proto_methods(
-        vm,
-        fin_proto,
-        fin_ctor_value,
-        &[
-            ("register", finalization_register),
-            ("unregister", finalization_unregister),
-        ],
-    );
-    if vm.proposals {
-        install_proto_methods(
-            vm,
-            fin_proto,
-            fin_ctor_value,
-            &[("cleanupSome", super::finalization::cleanup_some)],
-        );
+        if index >= 2 {
+            let tag = crate::builtins::sval(vm, name);
+            let _ = crate::builtins::object::define_data(
+                vm,
+                proto,
+                tag_atom,
+                tag,
+                PropertyFlags::CONFIGURABLE,
+            );
+        }
+        let methods: &[MethodSpec] = match index {
+            0 => &WEAK_MAP_METHODS,
+            1 => &WEAK_SET_METHODS,
+            2 => &WEAK_REF_METHODS,
+            _ => &FINALIZATION_METHODS,
+        };
+        install_methods(vm, host, Value::from_object(proto), methods);
+        set_dict_entry(vm, proto, Atom::CONSTRUCTOR, METHOD_FLAGS, ctor_value);
+        if index == 3 && vm.proposals {
+            let spec = MethodSpec::direct("cleanupSome", super::finalization::cleanup_some);
+            let _ = install_method_one(vm, host, Value::from_object(proto), spec);
+        }
     }
 }
 
@@ -756,10 +724,12 @@ mod tests {
                 "var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){return Array.prototype;}}); Object.getPrototypeOf(Reflect.construct(FinalizationRegistry,[function(){}],nt))===Array.prototype",
                 "true",
             ),
+            #[cfg(feature = "local-disposable")]
             (
                 "var nt=(function(){}).bind(null); Object.defineProperty(nt,'prototype',{get:function(){return Array.prototype;}}); Object.getPrototypeOf(Reflect.construct(DisposableStack,[],nt))===Array.prototype",
                 "true",
             ),
+            #[cfg(feature = "local-disposable")]
             (
                 "var nt=(function(){}).bind(null); var calls=0; Object.defineProperty(nt,'prototype',{get:function(){calls++; throw new Error('boom');}}); var out; try{Reflect.construct(DisposableStack,[],nt); out='no';}catch(e){out=e.message;} [out,calls].join()",
                 "boom,1",

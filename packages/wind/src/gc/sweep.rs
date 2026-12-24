@@ -19,14 +19,10 @@ pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>
         ..GcStats::default()
     };
     let mut dispose = |heap: &mut Heap, id: ObjectId, header: &ObjHeader| {
-        if let Some(handle) = release_external(heap, id, header) {
-            host.on_external_object_swept(handle);
+        if Heap::is_plain_inline(header) {
+            return;
         }
-        heap.free_slots(id, header);
-        if header.kind == ObjectKind::Host {
-            heap.external.remove_wrapper();
-            host.on_host_object_swept(header.host_handle());
-        }
+        dispose_complex(heap, id, header, host);
     };
     for page in heap.pages_to_sweep(full).into_iter().rev() {
         let swept = heap.sweep_page(page, &mut dispose);
@@ -53,6 +49,23 @@ pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>
     stats.objects_live = heap.object_count();
     stats.live_bytes = heap.live_bytes();
     stats
+}
+
+#[inline(never)]
+fn dispose_complex<V>(
+    heap: &mut Heap,
+    id: ObjectId,
+    header: &ObjHeader,
+    host: &mut dyn HostHooks<V>,
+) {
+    if let Some(handle) = release_external(heap, id, header) {
+        host.on_external_object_swept(handle);
+    }
+    heap.free_slots(id, header);
+    if header.kind == ObjectKind::Host {
+        heap.external.remove_wrapper();
+        host.on_host_object_swept(header.host_handle());
+    }
 }
 
 /// Forgets what the host shares with a dead buffer or view, and returns the handle that the host

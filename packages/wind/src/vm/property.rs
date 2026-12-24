@@ -507,11 +507,11 @@ pub(crate) fn typed_array_get_with_host(
     match element {
         TypedElement::Number(number) => Some(Value::from_number(number)),
         TypedElement::BigInt(value) => {
-            let id = vm.heap.alloc_bigint(num_bigint::BigInt::from(value));
+            let id = vm.heap.alloc_bigint(crate::bigint::BigInt::from(value));
             Some(Value::from_bigint(id))
         }
         TypedElement::BigUint(value) => {
-            let id = vm.heap.alloc_bigint(num_bigint::BigInt::from(value));
+            let id = vm.heap.alloc_bigint(crate::bigint::BigInt::from(value));
             Some(Value::from_bigint(id))
         }
     }
@@ -520,7 +520,7 @@ fn to_bigint_set(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
-) -> Result<num_bigint::BigInt, JsError> {
+) -> Result<crate::bigint::BigInt, JsError> {
     let base = vm.enter_roots();
     vm.root_temp(value);
     let result = (|| {
@@ -547,12 +547,13 @@ fn to_bigint_set(
                 .ok_or_else(|| type_error("invalid BigInt"));
         }
         if let Some(flag) = primitive.as_bool() {
-            return Ok(num_bigint::BigInt::from(i32::from(flag)));
+            return Ok(crate::bigint::BigInt::from(i32::from(flag)));
         }
         if let Some(id) = primitive.as_string() {
             let text = vm.heap.strings.to_rust_string_lossy(id);
-            return crate::builtins::bigint_ops::from_str_ecma(&text)
-                .ok_or_else(|| JsError::new(ErrorKind::SyntaxError, "invalid BigInt string"));
+            return crate::builtins::bigint_ops::from_str_ecma(&text).ok_or_else(|| {
+                crate::error::error(ErrorKind::SyntaxError, "invalid BigInt string")
+            });
         }
         Err(type_error("cannot convert value to BigInt"))
     })();
@@ -633,7 +634,11 @@ fn get_index(
     index: u32,
 ) -> Result<Value, JsError> {
     if recv.is_nullish() {
-        return Err(nullish_error(recv, &index.to_string(), false));
+        return Err(nullish_error(
+            recv,
+            crate::atom::format_u32(index, &mut [0u8; 10]),
+            false,
+        ));
     }
     if let Some(id) = recv.as_object() {
         let header = vm.heap.header(id);
@@ -667,7 +672,7 @@ fn get_index(
             return Ok(crate::builtins::object::str_idx(vm, id, index));
         }
     }
-    let atom = vm.atoms.intern(&index.to_string());
+    let atom = vm.atoms.intern_u32(index);
     get_property(vm, host, recv, atom)
 }
 /// Implements `[[Set]]` for a runtime key value.
@@ -701,10 +706,14 @@ fn set_index(
     strict: bool,
 ) -> Result<bool, JsError> {
     if target.is_nullish() {
-        return Err(nullish_error(target, &index.to_string(), true));
+        return Err(nullish_error(
+            target,
+            crate::atom::format_u32(index, &mut [0u8; 10]),
+            true,
+        ));
     }
     let Some(id) = target.as_object() else {
-        let atom = vm.atoms.intern(&index.to_string());
+        let atom = vm.atoms.intern_u32(index);
         return super::inherited_set::set_on_primitive(vm, host, target, atom, value, strict);
     };
     let header = vm.heap.header(id);
@@ -716,7 +725,7 @@ fn set_index(
         return Ok(result);
     }
     if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
-        let atom = vm.atoms.intern(&index.to_string());
+        let atom = vm.atoms.intern_u32(index);
         let allowed = crate::builtins::proxy::proxy_set(vm, host, id, atom, value, target)?;
         if !allowed && strict {
             return Err(property_errors::refused_by_proxy(vm, "set", atom));
@@ -726,7 +735,7 @@ fn set_index(
     if header.kind == ObjectKind::TypedArray && is_integer_indexed(vm, id) {
         let written = typed_array_set_numeric(vm, host, id, f64::from(index), value)?;
         if !written && strict {
-            let atom = vm.atoms.intern(&index.to_string());
+            let atom = vm.atoms.intern_u32(index);
             return Err(property_errors::read_only(vm, target, atom));
         }
         return Ok(written);
@@ -756,7 +765,7 @@ fn set_ordinary_index(
     {
         if header.flags & crate::heap::FLAG_FROZEN != 0 {
             if strict {
-                let atom = vm.atoms.intern(&index.to_string());
+                let atom = vm.atoms.intern_u32(index);
                 return Err(property_errors::read_only(vm, recv, atom));
             }
             return Ok(false);
@@ -765,7 +774,7 @@ fn set_ordinary_index(
         bump_proto_if_needed(vm, id);
         return Ok(true);
     }
-    let atom = vm.atoms.intern(&index.to_string());
+    let atom = vm.atoms.intern_u32(index);
     if own_read_only(vm, id, atom) {
         if strict {
             return Err(property_errors::read_only(vm, recv, atom));
@@ -845,7 +854,7 @@ pub(crate) fn copy_data_properties(
         let len = vm.heap.strings.len(text);
         vm.charge_work(u64::from(len) * 8)?;
         for index in 0..len {
-            let atom = vm.atoms.intern(&index.to_string());
+            let atom = vm.atoms.intern_u32(index);
             if spread::excludes(vm, excluded, atom) {
                 continue;
             }
@@ -893,165 +902,5 @@ pub(crate) fn copy_data_properties(
 }
 #[cfg(test)]
 #[rustfmt::skip]
-mod tests {
-    use crate::error::ErrorKind;
-    fn eval(source: &str) -> String {
-        crate::eval_fresh(source).expect("eval")
-    }
-    fn eval_cases(cases: &[(&str, &str)]) {
-        for (source, expected) in cases {
-            assert_eq!(eval(source), *expected, "{source}");
-        }
-    }
-    #[test]
-    fn read_only_property_assignments_are_rejected() {
-        assert_eq!(
-            eval(r#"(() => { Math.abs.name = "x"; return Math.abs.name; })()"#),
-            "abs"
-        );
-        let error = crate::eval_fresh(r#""use strict"; Math.abs.name = "x";"#).expect_err("strict");
-        assert_eq!(error.kind, ErrorKind::TypeError);
-        assert!(error.message.starts_with("Cannot assign to read only property 'name' of function"));
-        eval_cases(&[
-            (r#"(() => { const o = {}; Object.defineProperty(o, "x", { value: 1, writable: false, configurable: true }); o.x = 2; return o.x; })()"#, "1"),
-            (r#"(() => { const o = { a: 1 }; o.a = 2; return o.a; })()"#, "2"),
-        ]);
-    }
-    #[test]
-    fn object_spread_reads_each_proxy_key_before_the_next() {
-        let source = r#"(() => { const log = []; const p = new Proxy({ a: 1, b: 2 }, { get(t, k, r) { log.push("get:" + String(k)); return Reflect.get(t, k, r); }, ownKeys(t) { log.push("ownKeys"); return Reflect.ownKeys(t); }, getOwnPropertyDescriptor(t, k) { log.push("gopd:" + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); } }); const copy = { ...p }; return [copy.a, copy.b, log.join()].join("|"); })()"#;
-        assert_eq!(eval(source), "1|2|ownKeys,gopd:a,get:a,gopd:b,get:b");
-    }
-    #[test]
-    fn typed_array_bigint_elements_round_trip() {
-        let source = r#"(() => { const a = new BigInt64Array([1n, -1n, 2n ** 63n - 1n, 2n ** 64n + 5n]); const b = new BigUint64Array([-1n, 0n, 2n ** 64n + 3n]); return [Array.from(a).join(), Array.from(b).join()].join("|"); })()"#;
-        assert_eq!(eval(source), "1,-1,9223372036854775807,5|18446744073709551615,0,3");
-    }
-    #[test]
-    fn nullish_property_and_element_access_throws_type_error() {
-        for (source, message) in [
-            ("null.x", "Cannot read properties of null (reading 'x')"),
-            ("undefined.x", "Cannot read properties of undefined (reading 'x')"),
-            ("null[0]", "Cannot read properties of null (reading '0')"),
-            ("undefined[0]", "Cannot read properties of undefined (reading '0')"),
-            ("null.x = 1", "Cannot set properties of null (setting 'x')"),
-            ("undefined[0] = 1", "Cannot set properties of undefined (setting '0')"),
-            ("(() => { const x = null; x['k'] = 1; })()", "Cannot set properties of null (setting 'k')"),
-        ] {
-            let error = crate::eval_fresh(source).expect_err(source);
-            assert_eq!(error.kind, ErrorKind::TypeError, "{source}");
-            assert_eq!(error.message, message, "{source}");
-        }
-        assert_eq!(
-            eval(r#"(() => { const grab = (f) => { try { return f(); } catch (e) { return String(e); } }; return grab(() => { const x = null; x["k"] = 1; }); })()"#),
-            "TypeError: Cannot set properties of null (setting 'k')",
-        );
-    }
-    #[test]
-    fn optional_chaining_and_primitive_access_still_work() {
-        eval_cases(&[
-            (r#"(() => { const a = null?.x; const b = undefined?.x; const c = null?.[0]; const d = undefined?.[0]; return [a === undefined, b === undefined, c === undefined, d === undefined].join(); })()"#, "true,true,true,true"),
-            (r#""abc".length"#, "3"),
-            ("(1).toString()", "1"),
-            ("(42).toFixed(1)", "42.0"),
-            ("typeof true.toString", "function"),
-            (r#"Symbol("s").description"#, "s"),
-            ("(1n).toString()", "1"),
-        ]);
-    }
-    #[test]
-    fn non_constructible_natives_reject_new() {
-        assert_eq!(eval(r#"(() => { try { new Math.abs(); return "none"; } catch (e) { return e.name; } })()"#), "TypeError");
-        assert_eq!(eval("new Array(2).length"), "2");
-    }
-    #[test]
-    fn functions_without_a_prototype_keep_one_that_is_assigned() {
-        eval_cases(&[
-            (r#"(() => { const f = () => {}; f.prototype = 5; return [f.prototype, "prototype" in f, Object.keys(f)].join(); })()"#, "5,true,prototype"),
-            (r#"(() => { const { m } = { m() {} }; m.prototype = { a: 1 }; return m.prototype.a; })()"#, "1"),
-            (r#"(() => { const b = (function () {}).bind(); Object.defineProperty(b, "prototype", { get: () => 9 }); return b.prototype; })()"#, "9"),
-            (r#"[(() => 1).prototype, "prototype" in (() => 1), (function () {}).bind().prototype, "prototype" in function () {}].join()"#, ",false,,true"),
-        ]);
-    }
-    #[test]
-    fn delete_dense_element_leaves_a_hole() {
-        eval_cases(&[
-            (r#"(() => { const a = [1, 2]; const ok = delete a[0]; return [ok, 0 in a, 1 in a, a[0] === undefined, a[1], a.length].join(); })()"#, "true,false,true,true,2,2"),
-            (r#"(() => { const a = [1.5, 2.5]; const ok = delete a[1]; return [ok, 0 in a, 1 in a, a[0], a.length].join(); })()"#, "true,true,false,1.5,2"),
-            (r#"(() => { const a = [1, 2]; const ok = delete a["0"]; return [ok, 0 in a, a[1]].join(); })()"#, "true,false,2"),
-            (r#"(() => { const a = [1, 2]; const ok = delete a[5]; return [ok, a.length, 5 in a].join(); })()"#, "true,2,false"),
-            (r#"(() => { const a = [1, 2]; Object.freeze(a); return [delete a[0], 0 in a, a[0]].join(); })()"#, "false,true,1"),
-        ]);
-    }
-    #[test]
-    fn extending_array_length_creates_holes() {
-        eval_cases(&[
-            (r#"(() => { const b = [1]; b.length = 3; return [b.length, 0 in b, 1 in b, 2 in b, b[0], b[1] === undefined].join(); })()"#, "3,true,false,false,1,true"),
-            (r#"(() => { const b = [1.5]; b.length = 2; return [b.length, 1 in b, b[0], b[1] === undefined].join(); })()"#, "2,false,1.5,true"),
-            (r#"(() => { const b = []; b.length = 2; return [b.length, 0 in b, 1 in b, b[0] === undefined].join(); })()"#, "2,false,false,true"),
-            (r#"(() => { const b = [1, 2, 3]; b.length = 1; return [b.length, 0 in b, 1 in b, b[0]].join(); })()"#, "1,true,false,1"),
-        ]);
-        let error = crate::eval_fresh("[1].length = 4294967296;").expect_err("too large");
-        assert_eq!(error.kind, ErrorKind::RangeError);
-    }
-    #[test]
-    fn delete_index_removes_named_properties() {
-        eval_cases(&[
-            (r#"(() => { const o = {}; Object.defineProperty(o, "0", { value: 7, writable: true, enumerable: true, configurable: true }); const ok = delete o[0]; return [ok, 0 in o, o[0] === undefined].join(); })()"#, "true,false,true"),
-            (r#"(() => { const o = {}; Object.defineProperty(o, "0", { value: 7, writable: true, enumerable: true, configurable: false }); const ok = delete o[0]; return [ok, 0 in o, o[0]].join(); })()"#, "false,true,7"),
-            (r#"(() => { const o = { a: 1 }; return [delete o.a, "a" in o, delete o.missing].join(); })()"#, "true,false,true"),
-        ]);
-    }
-    #[test]
-    fn strict_delete_of_non_configurable_property_throws() {
-        let error = crate::eval_fresh(r#""use strict"; delete Boolean.prototype;"#).expect_err("strict");
-        assert_eq!(error.kind, ErrorKind::TypeError);
-        let sloppy = crate::eval_fresh(r#"(() => { const ok = delete Boolean.prototype; return [ok, typeof Boolean.prototype].join(); })()"#).expect("sloppy");
-        assert_eq!(sloppy, "false,object");
-        assert_eq!(eval(r#""use strict"; (() => { const o = { a: 1 }; return delete o.a; })()"#), "true");
-        let array_length = crate::eval_fresh(r#""use strict"; delete [].length;"#).expect_err("length");
-        assert_eq!(array_length.kind, ErrorKind::TypeError);
-    }
-    #[test]
-    fn for_in_keys_are_strings() {
-        eval_cases(&[
-            (r#"(() => { const keys = []; for (const k in [10, 20]) keys.push(typeof k + ":" + k); return keys.join(); })()"#, "string:0,string:1"),
-            (r#"(() => { const keys = []; for (const k in { a: 1 }) keys.push(typeof k + ":" + k); return keys.join(); })()"#, "string:a"),
-            (r#"(() => { const a = [1, 2, 3]; delete a[0]; const keys = []; for (const k in a) keys.push(typeof k + ":" + k); return keys.join(); })()"#, "string:1,string:2"),
-        ]);
-    }
-    #[test]
-    fn callable_proxy_unwraps_target_recursively() {
-        eval_cases(&[
-            (r#"(() => { const target = function () { return { done: true }; }; const next = new Proxy(new Proxy(target, {}), {}); const iter = { next }; iter[Symbol.iterator] = function () { return iter; }; let count = 0; for (const item of iter) count++; return count; })()"#, "0"),
-            (r#"(() => { const pair = Proxy.revocable(function () { return { done: true }; }, {}); pair.revoke(); const iter = { next: pair.proxy }; iter[Symbol.iterator] = function () { return iter; }; try { for (const item of iter) {} return "none"; } catch (e) { return e.name; } })()"#, "TypeError"),
-            (r#"(() => { const iter = { next: new Proxy({}, {}) }; iter[Symbol.iterator] = function () { return iter; }; try { for (const item of iter) {} return "none"; } catch (e) { return e.name; } })()"#, "TypeError"),
-        ]);
-    }
-    #[test]
-    fn strict_primitive_receiver_assignment_throws_type_error() {
-        for source in [
-            r#"(() => { "use strict"; try { Symbol().x = 1; return "no"; } catch (e) { return e.name; } })()"#,
-            r#"(() => { "use strict"; try { (1).x = 1; return "no"; } catch (e) { return e.name; } })()"#,
-            r#"(() => { "use strict"; try { "a".x = 1; return "no"; } catch (e) { return e.name; } })()"#,
-            r#"(() => { "use strict"; try { true.x = 1; return "no"; } catch (e) { return e.name; } })()"#,
-            r#"(() => { "use strict"; try { Symbol()[0] = 1; return "no"; } catch (e) { return e.name; } })()"#,
-        ] {
-            assert_eq!(eval(source), "TypeError", "{source}");
-        }
-        eval_cases(&[
-            (r#"(() => { Symbol().x = 1; (1).x = 2; "a".x = 3; true.x = 4; return "ok"; })()"#, "ok"),
-            (r#"(() => { const o = {}; o.x = 1; return o.x; })()"#, "1"),
-        ]);
-    }
-    #[test]
-    fn typed_array_canonical_numeric_index_follows_exotic_rules() {
-        let source = r#"(() => { const ta = new Uint8Array([7, 8]); const proto = Object.getPrototypeOf(ta); Object.defineProperty(proto, "-1", { get() { throw new Error("proto get"); }, configurable: true }); let coerced = 0; try { ta["5"] = { valueOf() { coerced++; throw new Error("convert"); } }; } catch (_) {} const r = [ta["-1"] === undefined, ta["1.5"] === undefined, ta["NaN"] === undefined, ta["Infinity"] === undefined, ta["5"] === undefined, "-1" in ta, "1.5" in ta, "0" in ta, "5" in ta, delete ta["-1"], delete ta["0"], ta.length]; ta[-1] = 5; r.push(ta.hasOwnProperty("-1"), coerced, ta[0]); ta[0] = 9; r.push(ta[0], ta["0"]); ta["1.0"] = 3; r.push(ta["1.0"]); delete proto["-1"]; return r.join(); })()"#;
-        assert_eq!(eval(source), "true,true,true,true,true,false,false,true,false,true,false,2,false,1,7,9,9,3");
-    }
-    #[test]
-    fn array_string_index_assignment_updates_dense_elements() {
-        let source = r#"(() => { const a = [1, 2]; a["0"] = 9; a["4"] = 5; const r = [a[0], a["0"], a.length, Object.keys(a).join()]; const o = {}; o["0"] = "named"; r.push(o["0"], a["x"] = 3, a.x); return r.join(); })()"#;
-        assert_eq!(eval(source), "9,9,5,0,1,4,named,3,3");
-    }
-}
+#[path = "property_tests.rs"]
+mod tests;

@@ -22,7 +22,8 @@ use crate::string::StringKind;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 
 use super::super::fast_ops::{pop_array_element, push_array_element};
-use super::super::{CallOutcome, NativeFnPtr, OpResult, Vm, exception, iter, ops, plain_object};
+use super::super::host_class::NativeFn;
+use super::super::{CallOutcome, OpResult, Vm, exception, iter, ops, plain_object};
 use super::rounds::{self, Method};
 use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args, store_pc};
 
@@ -354,7 +355,7 @@ fn call_four(
     native: Native,
     site: CallSite,
     operands: Operands,
-    func: NativeFnPtr,
+    entry: NativeFn,
 ) -> CallOutcome {
     let extra = site.window() + 4;
     let third = vm.regs.get(extra).copied().unwrap_or_default();
@@ -364,7 +365,7 @@ fn call_four(
         Value::UNDEFINED
     };
     let few = [operands.first, operands.second, third, fourth];
-    match func(vm, host, operands.this, &few[..operands.count]) {
+    match entry.invoke(vm, host, operands.this, &few[..operands.count]) {
         Ok(value) => CallOutcome::Value(value),
         Err(error) => failed(vm, host, native, site, error),
     }
@@ -392,16 +393,16 @@ pub(super) fn call(
     store_pc(vm, site.resume_pc);
     let few = [operands.first, operands.second];
     if !native.has_state
-        && let Some(func) = vm.natives.get(native.index as usize).map(|it| it.func)
+        && let Some(entry) = vm.natives.get(native.index as usize).copied()
     {
         if let Some(args) = few.get(..operands.count) {
-            return match func(vm, host, operands.this, args) {
+            return match entry.invoke(vm, host, operands.this, args) {
                 Ok(value) => CallOutcome::Value(value),
                 Err(error) => failed(vm, host, native, site, error),
             };
         }
         if operands.count <= FAST_ARGS {
-            return call_four(vm, host, native, site, operands, func);
+            return call_four(vm, host, native, site, operands, entry);
         }
     }
     call_general(vm, host, native, site)

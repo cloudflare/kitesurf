@@ -47,12 +47,11 @@ fn update_queue<T>(
 }
 
 fn set_state(vm: &mut Vm, generator: ObjectId, state: AsyncState) {
-    update_queue(vm, generator, |queue| queue.state = state);
+    let _ = update_queue(vm, generator, |queue| queue.state = state);
 }
 
 fn first_completion(vm: &Vm, generator: ObjectId) -> Option<Completion> {
-    let request = queue(vm, generator)?.first()?;
-    Some(request.completion)
+    Some(queue(vm, generator)?.first()?.completion)
 }
 
 /// Turns a fresh generator into an async one. The queue is what tells them apart, so the
@@ -77,13 +76,17 @@ fn advance(
 ) -> Stop {
     let outcome = VmRunGuard::run(vm, |vm| step_frame(vm, host, generator, op, sent, false));
     let returned = match outcome {
-        Ok(Ok(value)) => value,
-        Ok(Err(reason)) => return Stop::Throw(reason),
-        Err(error) => return Stop::Throw(caught_value(vm, &error)),
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(reason)) => Err(reason),
+        Err(error) => Err(caught_value(vm, &error)),
+    };
+    let value = match returned {
+        Ok(value) => value,
+        Err(reason) => return Stop::Throw(reason),
     };
     let payload = vm.heap.header(generator).payload as u32;
     match suspension(vm, payload) {
-        None => Stop::Return(returned),
+        None => Stop::Return(value),
         Some(Suspension::Await) => Stop::Await(take_yielded(vm, payload)),
         Some(Suspension::Yield) => Stop::Yield(take_yielded(vm, payload)),
         Some(Suspension::Delegated) => Stop::Delegated(take_yielded(vm, payload)),
@@ -99,8 +102,8 @@ fn settle_request(
     outcome: Result<Value, Value>,
     done: bool,
 ) {
-    let request = update_queue(vm, generator, AsyncQueue::pop);
-    let Some(AsyncRequest { promise, .. }) = request.flatten() else {
+    let request = update_queue(vm, generator, AsyncQueue::pop).flatten();
+    let Some(AsyncRequest { promise, .. }) = request else {
         return;
     };
     vm.root_temp(Value::from_object(promise));
@@ -373,14 +376,13 @@ fn add_request(
     let Some(state) = state else {
         return;
     };
-    let has_body = state != AsyncState::Completed;
     match (state, completion) {
         (AsyncState::Executing | AsyncState::Draining, _) => {}
         (AsyncState::SuspendedYield, _) | (AsyncState::SuspendedStart, Completion::Normal(_)) => {
             resume(vm, host, generator, completion);
         }
         (AsyncState::SuspendedStart | AsyncState::Completed, _) => {
-            if has_body {
+            if state != AsyncState::Completed {
                 let payload = vm.heap.header(generator).payload as u32;
                 complete_generator(vm, payload);
             }
@@ -410,15 +412,19 @@ fn call(
         vm.root_temp(Value::from_object(promise));
         match is_async_generator(vm, this) {
             Some(generator) => {
-                let request = AsyncRequest {
-                    completion,
-                    promise,
-                };
-                add_request(vm, host, generator, request);
+                add_request(
+                    vm,
+                    host,
+                    generator,
+                    AsyncRequest {
+                        completion,
+                        promise,
+                    },
+                );
             }
             None => {
-                let message = "AsyncGenerator method called on incompatible receiver";
-                let reason = caught_value(vm, &type_error(message));
+                let error = type_error("AsyncGenerator method called on incompatible receiver");
+                let reason = caught_value(vm, &error);
                 reject_promise(vm, host, promise, reason);
             }
         }

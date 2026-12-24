@@ -5,8 +5,9 @@
 //! A pattern gives its names their values from left to right, so a default can safely read the
 //! names before it. Only names that something can read too early keep their checks.
 
-use super::{BodyScanner, LexDecl, RefTracker};
+use super::{LexDecl, RefTracker, expr_references_any};
 use crate::atom::Atom;
+use crate::compiler::scope::analysis::visit_expr;
 use crate::parser::ast::*;
 
 /// Each name of a pattern with the position from which every reference finds its value.
@@ -65,19 +66,18 @@ pub(crate) fn reads_class_name_early(
     eval_atom: Atom,
 ) -> bool {
     let node = &arena.classes[class.0 as usize];
-    let mut scanner = BodyScanner {
-        arena,
-        tracker: RefTracker::new([name].into_iter()),
-        max_pos: u32::MAX,
-        eval_atom,
-    };
-    scanner.expr(node.heritage);
+    if expr_references_any(arena, node.heritage, &[name], eval_atom) {
+        return true;
+    }
     for elem in arena.class_elems(node.elems) {
-        if let ClassElementAst::Method { key, .. } | ClassElementAst::Field { key, .. } = elem {
-            scanner.prop_key(key);
+        if let ClassElementAst::Method { key, .. } | ClassElementAst::Field { key, .. } = elem
+            && let PropKey::Computed(expr) = key
+            && expr_references_any(arena, *expr, &[name], eval_atom)
+        {
+            return true;
         }
     }
-    scanner.tracker.min_start(name) != u32::MAX
+    false
 }
 
 impl Walk<'_> {
@@ -131,15 +131,10 @@ impl Walk<'_> {
         }
         let end = self.arena.expr(value).span.end;
         let names = &mut self.ready[first..];
-        let mut scanner = BodyScanner {
-            arena: self.arena,
-            tracker: RefTracker::new(names.iter().map(|&(atom, _)| atom)),
-            max_pos: u32::MAX,
-            eval_atom: self.eval_atom,
-        };
-        scanner.expr(value);
+        let mut tracker = RefTracker::new(names.iter().map(|&(atom, _)| atom));
+        visit_expr(self.arena, value, self.eval_atom, &mut tracker);
         for (atom, position) in names {
-            if scanner.tracker.min_start(*atom) != u32::MAX {
+            if tracker.min_start(*atom) != u32::MAX {
                 *position = end;
             }
         }

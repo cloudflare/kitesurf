@@ -6,62 +6,37 @@
 
 use std::cmp::Ordering;
 
-use num_bigint::{BigInt, BigUint, Sign};
+use crate::bigint::{BigInt, BigIntOverflow, BigUint, MAX_BIGINT_BITS, Sign, try_vec_with_capacity};
 
+use super::number_ops::{
+    decode_positive, is_js_whitespace, parse_bigint_digits, strip_radix_prefix, strip_sign,
+};
 use crate::builtins::bigint_div::{self, DivisionScratch};
 use crate::error::{ErrorKind, JsError};
 
-const MAX_BIGINT_BITS: u64 = 1_000_000_000;
+const MAX_BIGINT_MESSAGE: &str = "Maximum BigInt size exceeded";
 
 fn range_error(message: &'static str) -> JsError {
     JsError::new(ErrorKind::RangeError, message)
 }
 
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\u{0009}'
-            | '\u{000A}'
-            | '\u{000B}'
-            | '\u{000C}'
-            | '\u{000D}'
-            | '\u{0020}'
-            | '\u{00A0}'
-            | '\u{1680}'
-            | '\u{2000}'
-            ..='\u{200A}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-                | '\u{FEFF}'
-    )
-}
-
-fn digit_value(byte: u8, radix: u8) -> Option<u32> {
-    let value = match byte {
-        b'0'..=b'9' => u32::from(byte - b'0'),
-        b'a'..=b'z' => u32::from(byte - b'a' + 10),
-        b'A'..=b'Z' => u32::from(byte - b'A' + 10),
-        _ => return None,
-    };
-    (value < u32::from(radix)).then_some(value)
+fn overflow_error() -> JsError {
+    range_error(MAX_BIGINT_MESSAGE)
 }
 
 /// Adds two BigInts.
-pub fn add(x: &BigInt, y: &BigInt) -> BigInt {
-    x + y
+pub fn add(x: &BigInt, y: &BigInt) -> Result<BigInt, JsError> {
+    x.checked_add(y).map_err(|_| overflow_error())
 }
 
 /// Subtracts two BigInts.
-pub fn sub(x: &BigInt, y: &BigInt) -> BigInt {
-    x - y
+pub fn sub(x: &BigInt, y: &BigInt) -> Result<BigInt, JsError> {
+    x.checked_sub(y).map_err(|_| overflow_error())
 }
 
 /// Multiplies two BigInts.
-pub fn mul(x: &BigInt, y: &BigInt) -> BigInt {
-    x * y
+pub fn mul(x: &BigInt, y: &BigInt) -> Result<BigInt, JsError> {
+    x.checked_mul(y).map_err(|_| overflow_error())
 }
 
 /// Divides two BigInts, truncating toward zero.
@@ -93,10 +68,10 @@ pub fn pow(base: &BigInt, exponent: &BigInt) -> Result<BigInt, JsError> {
     if exponent.sign() == Sign::Minus {
         return Err(range_error("BigInt negative exponent"));
     }
-    if exponent.sign() == Sign::NoSign {
+    if exponent.sign() == Sign::Zero {
         return Ok(BigInt::ONE);
     }
-    if base.sign() == Sign::NoSign {
+    if base.sign() == Sign::Zero {
         return Ok(BigInt::ZERO);
     }
     if base == &BigInt::ONE {
@@ -109,17 +84,10 @@ pub fn pow(base: &BigInt, exponent: &BigInt) -> Result<BigInt, JsError> {
             BigInt::ONE
         });
     }
-    let Some(exp) = bigint_to_u64(exponent) else {
-        return Err(range_error("Maximum BigInt size exceeded"));
+    let Some(exp) = u32::try_from(exponent.magnitude()).ok() else {
+        return Err(overflow_error());
     };
-    let product = base.bits().checked_mul(exp);
-    if product.is_none_or(|bits| bits > MAX_BIGINT_BITS) {
-        return Err(range_error("Maximum BigInt size exceeded"));
-    }
-    let Ok(exp32) = u32::try_from(exp) else {
-        return Err(range_error("Maximum BigInt size exceeded"));
-    };
-    Ok(base.pow(exp32))
+    base.checked_pow(exp).map_err(|_| overflow_error())
 }
 
 /// Bitwise AND of two BigInts.
@@ -144,177 +112,150 @@ pub fn not(x: &BigInt) -> BigInt {
 
 /// Shifts a BigInt left; a negative amount shifts right.
 pub fn shl(x: &BigInt, shift: &BigInt) -> Result<BigInt, JsError> {
-    if x.sign() == Sign::NoSign {
-        return Ok(BigInt::ZERO);
-    }
-    if shift.sign() == Sign::NoSign {
-        return Ok(x.clone());
-    }
-    if shift.sign() == Sign::Minus {
-        return shr_by_magnitude(x, shift.magnitude());
-    }
-    shl_by_magnitude(x, shift.magnitude())
+    shift_common(x, shift, false)
 }
 
 /// Shifts a BigInt right; a negative amount shifts left.
 pub fn shr(x: &BigInt, shift: &BigInt) -> Result<BigInt, JsError> {
-    if x.sign() == Sign::NoSign {
+    shift_common(x, shift, true)
+}
+
+fn shift_common(x: &BigInt, amount: &BigInt, right: bool) -> Result<BigInt, JsError> {
+    if x.sign() == Sign::Zero {
         return Ok(BigInt::ZERO);
     }
-    if shift.sign() == Sign::NoSign {
+    if amount.sign() == Sign::Zero {
         return Ok(x.clone());
     }
-    if shift.sign() == Sign::Minus {
-        return shl_by_magnitude(x, shift.magnitude());
+    let left = (amount.sign() != Sign::Minus) != right;
+    if left {
+        shl_by_magnitude(x, amount.magnitude())
+    } else {
+        shr_by_magnitude(x, amount.magnitude())
     }
-    shr_by_magnitude(x, shift.magnitude())
-}
-
-fn biguint_to_u64(value: &BigUint) -> Option<u64> {
-    if value.bits() > 64 {
-        return None;
-    }
-    value.to_u64_digits().first().copied()
-}
-
-fn bigint_to_u64(value: &BigInt) -> Option<u64> {
-    if value.sign() == Sign::Minus {
-        return None;
-    }
-    biguint_to_u64(value.magnitude())
 }
 
 fn shl_by_magnitude(x: &BigInt, amount: &BigUint) -> Result<BigInt, JsError> {
-    let Some(shift) = biguint_to_u64(amount) else {
-        return Err(range_error("Maximum BigInt size exceeded"));
+    let Some(shift) = u64::try_from(amount).ok() else {
+        return Err(overflow_error());
     };
-    let result_bits = x.bits().checked_add(shift);
-    if result_bits.is_none_or(|bits| bits > MAX_BIGINT_BITS) {
-        return Err(range_error("Maximum BigInt size exceeded"));
-    }
-    let Ok(shift32) = u32::try_from(shift) else {
-        return Err(range_error("Maximum BigInt size exceeded"));
-    };
-    Ok(x << shift32)
+    x.checked_shl(shift).map_err(|_| overflow_error())
 }
 
 fn shr_by_magnitude(x: &BigInt, amount: &BigUint) -> Result<BigInt, JsError> {
-    let Some(shift) = biguint_to_u64(amount) else {
+    let shift = u64::try_from(amount).ok().filter(|&shift| shift < x.bits());
+    let Some(shift) = shift else {
         return Ok(if x.sign() == Sign::Minus {
             BigInt::NEG_ONE
         } else {
             BigInt::ZERO
         });
     };
-    if shift >= x.bits() {
-        return Ok(if x.sign() == Sign::Minus {
-            BigInt::NEG_ONE
-        } else {
-            BigInt::ZERO
-        });
-    }
-    let shift32 = u32::try_from(shift).map_err(|_| range_error("Maximum BigInt size exceeded"))?;
+    let shift32 = u32::try_from(shift).map_err(|_| overflow_error())?;
     Ok(x >> shift32)
 }
 
 /// Wraps a BigInt to the signed `bits`-wide integer range.
 pub fn as_int_n(bits: u32, value: &BigInt) -> Result<BigInt, JsError> {
-    if bits == 0 {
-        return Ok(BigInt::ZERO);
-    }
-    if value.bits() < u64::from(bits) {
-        return Ok(value.clone());
-    }
-    if u64::from(bits) > MAX_BIGINT_BITS {
-        return Err(range_error("Maximum BigInt size exceeded"));
-    }
-    let wrapped = low_bits(value, bits);
-    Ok(if wrapped.bit(u64::from(bits - 1)) {
-        BigInt::from(wrapped) - (BigInt::ONE << bits)
-    } else {
-        BigInt::from(wrapped)
-    })
+    wrap_bits(bits, value, true)
 }
 
 /// Wraps a BigInt to the unsigned `bits`-wide integer range.
 pub fn as_uint_n(bits: u32, value: &BigInt) -> Result<BigInt, JsError> {
+    wrap_bits(bits, value, false)
+}
+
+fn wrap_bits(bits: u32, value: &BigInt, signed: bool) -> Result<BigInt, JsError> {
     if bits == 0 {
         return Ok(BigInt::ZERO);
     }
-    if value.sign() != Sign::Minus && value.bits() <= u64::from(bits) {
+    let unchanged = if signed {
+        value.bits() < u64::from(bits)
+    } else {
+        value.sign() != Sign::Minus && value.bits() <= u64::from(bits)
+    };
+    if unchanged {
         return Ok(value.clone());
     }
     if u64::from(bits) > MAX_BIGINT_BITS {
-        return Err(range_error("Maximum BigInt size exceeded"));
+        return Err(overflow_error());
     }
-    Ok(BigInt::from(low_bits(value, bits)))
+    let low = BigInt::from(low_bits(value, bits).map_err(|_| overflow_error())?);
+    if signed && low.bit(u64::from(bits - 1)) {
+        let mut digits = low_digits(low.magnitude(), bits).map_err(|_| overflow_error())?;
+        twos_complement(&mut digits, bits);
+        return Ok(BigInt::from_biguint(Sign::Minus, BigUint::new(digits)));
+    }
+    Ok(low)
 }
 
 /// The value modulo `2 ** bits`, without a division.
-fn low_bits(value: &BigInt, bits: u32) -> BigUint {
-    let words = bits.div_ceil(32) as usize;
-    let mut digits: Vec<u32> = value.magnitude().iter_u32_digits().take(words).collect();
-    if digits.len() == words && !bits.is_multiple_of(32) {
-        digits[words - 1] &= (1 << (bits % 32)) - 1;
+fn low_bits(value: &BigInt, bits: u32) -> Result<BigUint, BigIntOverflow> {
+    let mut digits = low_digits(value.magnitude(), bits)?;
+    if value.sign() == Sign::Minus && digits.iter().any(|&limb| limb != 0) {
+        twos_complement(&mut digits, bits);
     }
-    let low = BigUint::new(digits);
-    if value.sign() != Sign::Minus || low == BigUint::ZERO {
-        return low;
-    }
-    (BigUint::ONE << bits) - low
+    Ok(BigUint::new(digits))
 }
 
-/// Parses a `StringToBigInt` literal, returning `None` on syntax errors.
-pub fn from_str_ecma(raw: &str) -> Option<BigInt> {
+fn low_digits(magnitude: &BigUint, bits: u32) -> Result<Vec<u32>, BigIntOverflow> {
+    let words = bits.div_ceil(32) as usize;
+    let mut digits = try_vec_with_capacity(words)?;
+    digits.extend(magnitude.iter_u32_digits().take(words));
+    digits.resize(words, 0);
+    mask_top(&mut digits, bits);
+    Ok(digits)
+}
+
+fn mask_top(digits: &mut [u32], bits: u32) {
+    if !bits.is_multiple_of(32) {
+        let last = digits.len() - 1;
+        digits[last] &= (1 << (bits % 32)) - 1;
+    }
+}
+
+fn twos_complement(digits: &mut [u32], bits: u32) {
+    for limb in digits.iter_mut() {
+        *limb = !*limb;
+    }
+    mask_top(digits, bits);
+    let mut carry = 1u64;
+    for limb in digits.iter_mut() {
+        let sum = u64::from(*limb) + carry;
+        *limb = sum as u32;
+        carry = sum >> 32;
+        if carry == 0 {
+            break;
+        }
+    }
+}
+
+/// Parses a `StringToBigInt` literal; `Ok(None)` is a syntax error.
+pub fn from_str_ecma_checked(raw: &str) -> Result<Option<BigInt>, JsError> {
     let trimmed = raw.trim_matches(is_js_whitespace);
     if trimmed.is_empty() {
-        return Some(BigInt::ZERO);
+        return Ok(Some(BigInt::ZERO));
     }
-    let (negative, signed, rest) = if let Some(rest) = trimmed.strip_prefix('-') {
-        (true, true, rest)
-    } else if let Some(rest) = trimmed.strip_prefix('+') {
-        (false, true, rest)
-    } else {
-        (false, false, trimmed)
-    };
+    let (negative, rest) = strip_sign(trimmed);
+    let signed = rest.len() != trimmed.len();
     if rest.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let (radix, digits) = if let Some((radix, digits)) = strip_radix_prefix(rest) {
-        if signed {
-            return None;
-        }
-        (radix, digits)
-    } else {
-        (10, rest)
+    let (radix, digits) = match strip_radix_prefix(rest) {
+        Some(_) if signed => return Ok(None),
+        Some(prefix) => prefix,
+        None => (10, rest),
     };
-    if digits.is_empty()
-        || !digits
-            .bytes()
-            .all(|byte| digit_value(byte, radix).is_some())
-    {
-        return None;
-    }
-    let magnitude = BigInt::parse_bytes(digits.as_bytes(), u32::from(radix))?;
-    if negative {
-        Some(-magnitude)
-    } else {
-        Some(magnitude)
-    }
+    let parsed = parse_bigint_digits(digits, radix).map_err(|_| overflow_error())?;
+    let Some(magnitude) = parsed else {
+        return Ok(None);
+    };
+    Ok(Some(if negative { -magnitude } else { magnitude }))
 }
 
-fn strip_radix_prefix(s: &str) -> Option<(u8, &str)> {
-    let bytes = s.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b'0' {
-        return None;
-    }
-    let radix = match bytes[1] {
-        b'x' | b'X' => 16,
-        b'b' | b'B' => 2,
-        b'o' | b'O' => 8,
-        _ => return None,
-    };
-    Some((radix, &s[2..]))
+/// Parses a `StringToBigInt` literal, returning `None` on syntax or size errors.
+pub fn from_str_ecma(raw: &str) -> Option<BigInt> {
+    from_str_ecma_checked(raw).ok().flatten()
 }
 
 /// Formats a BigInt using lowercase digits in the given radix.
@@ -327,9 +268,22 @@ pub fn to_string_radix(value: &BigInt, radix: u8) -> Result<String, JsError> {
     Ok(value.to_str_radix(u32::from(radix)))
 }
 
+/// Divides `magnitude` by `2 ** shift`, rounding the quotient to nearest, ties to even.
+#[inline]
+pub(crate) fn round_shifted(magnitude: &BigUint, shift: u64) -> u64 {
+    let shifted = magnitude >> shift;
+    let mut quotient = shifted.to_u64_digits().first().copied().unwrap_or(0);
+    let remainder = magnitude - (&shifted << shift);
+    let half = BigUint::from(1u8) << (shift - 1);
+    if remainder > half || (remainder == half && (quotient & 1) == 1) {
+        quotient += 1;
+    }
+    quotient
+}
+
 /// Converts a BigInt to the nearest Number value, rounding ties to even.
 pub fn to_f64(value: &BigInt) -> f64 {
-    if value.sign() == Sign::NoSign {
+    if value.sign() == Sign::Zero {
         return 0.0;
     }
     let negative = value.sign() == Sign::Minus;
@@ -349,13 +303,7 @@ pub fn to_f64(value: &BigInt) -> f64 {
         return if negative { -value } else { value };
     }
     let mut shift = bits - 53;
-    let shifted = magnitude >> shift;
-    let mut quotient = shifted.to_u64_digits().first().copied().unwrap_or(0);
-    let remainder = magnitude - (&shifted << shift);
-    let half = BigUint::from(1u8) << (shift - 1);
-    if remainder > half || (remainder == half && (quotient & 1) == 1) {
-        quotient += 1;
-    }
+    let mut quotient = round_shifted(magnitude, shift);
     if quotient == (1u64 << 53) {
         quotient >>= 1;
         shift += 1;
@@ -368,9 +316,7 @@ pub fn to_f64(value: &BigInt) -> f64 {
             f64::INFINITY
         };
     }
-    let fraction = quotient & ((1u64 << 52) - 1);
-    let result = sign_mask | (exponent_field << 52) | fraction;
-    f64::from_bits(result)
+    f64::from_bits(sign_mask | (exponent_field << 52) | (quotient & ((1u64 << 52) - 1)))
 }
 
 /// Converts an integral finite Number to the BigInt of the same value.
@@ -382,19 +328,13 @@ pub fn from_f64_exact(number: f64) -> Option<BigInt> {
     if number == 0.0 {
         return Some(BigInt::ZERO);
     }
-    let bits = number.to_bits();
-    let negative = bits >> 63 != 0;
-    let exponent_field = ((bits >> 52) & 0x7ff) as i32;
-    let fraction = bits & ((1u64 << 52) - 1);
-    let significand = fraction | (1u64 << 52);
-    let exponent = exponent_field - 1075;
+    let (mantissa, exponent) = decode_positive(number.abs());
     let magnitude = if exponent >= 0 {
-        BigInt::from(significand) << exponent as u32
+        BigInt::from(mantissa) << exponent as u32
     } else {
-        let shift = (-exponent) as u32;
-        BigInt::from(significand >> shift)
+        BigInt::from(mantissa >> (-exponent) as u32)
     };
-    Some(if negative { -magnitude } else { magnitude })
+    Some(if number < 0.0 { -magnitude } else { magnitude })
 }
 
 /// Compares a BigInt with a Number by exact value; `to_f64` rounds past 2^53 and to infinity.
@@ -429,10 +369,10 @@ mod tests {
     #[test]
     fn arithmetic_and_division_errors() {
         let mut scratch = DivisionScratch::default();
-        assert_eq!(add(&int("10000"), &int("1000")), int("11000"));
-        assert_eq!(sub(&int("10000"), &int("1000")), int("9000"));
+        assert_eq!(add(&int("10000"), &int("1000")).unwrap(), int("11000"));
+        assert_eq!(sub(&int("10000"), &int("1000")).unwrap(), int("9000"));
         assert_eq!(
-            mul(&int("123456789"), &int("102030")),
+            mul(&int("123456789"), &int("102030")).unwrap(),
             int("12596296181670")
         );
         assert_eq!(
@@ -622,7 +562,13 @@ mod tests {
             as_uint_n(u32::MAX, &int("-1")).unwrap_err().kind,
             ErrorKind::RangeError
         );
+        assert_eq!(
+            as_uint_n(1_073_741_761, &int("-1")).unwrap_err().kind,
+            ErrorKind::RangeError
+        );
+        assert_eq!(as_uint_n(1u32 << 31, &int("5")).unwrap(), int("5"));
         assert_eq!(as_int_n(u32::MAX, &int("-1")).unwrap(), int("-1"));
+        assert_eq!(as_int_n(1u32 << 31, &int("-1")).unwrap(), int("-1"));
         let error = crate::eval_fresh("BigInt.asUintN(4294967295, -1n)").expect_err("width");
         assert_eq!(error.kind, ErrorKind::RangeError);
     }

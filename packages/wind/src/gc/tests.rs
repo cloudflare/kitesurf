@@ -126,7 +126,7 @@ fn strings_symbols_bigints_closures_and_upvalues_are_swept_and_marked() {
     let description = heap.alloc_latin1(b"symbol-description");
     let symbol = heap.alloc_symbol(Some(description), false);
     heap.roots.push(Value::from_symbol(symbol));
-    let bigint = heap.alloc_bigint(num_bigint::BigInt::from(7));
+    let bigint = heap.alloc_bigint(crate::bigint::BigInt::from(7));
     heap.roots.push(Value::from_bigint(bigint));
     let upvalue_string = heap.alloc_latin1(b"captured");
     let upvalue = heap.alloc_upvalue(UpvalueCell {

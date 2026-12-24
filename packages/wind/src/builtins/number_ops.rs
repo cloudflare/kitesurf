@@ -4,50 +4,43 @@
 
 //! Pure ECMA-262 Number formatting, parsing, and coercion kernels.
 
-use num_bigint::{BigInt, BigUint};
+#[cfg(not(any(feature = "local-number-formatters", feature = "host-delegation")))]
+compile_error!("Number formatting needs local-number-formatters or host-delegation");
+
+use crate::bigint::{BigInt, BigIntOverflow};
+#[cfg(feature = "local-number-formatters")]
+use crate::bigint::BigUint;
 
 use super::bigint_ops::to_f64;
+#[cfg(feature = "local-number-formatters")]
 use crate::error::{ErrorKind, JsError};
 
 mod digits;
-mod radix;
 pub(crate) use digits::{FIXED_DIGITS, INT_DIGITS, int_digits, short_fixed};
-use radix::{RadixAccumulator, radix_digit_limit};
 
+#[cfg(feature = "local-number-formatters")]
 const MAX_DIGITS: u32 = 100;
 
+#[cfg(feature = "local-number-formatters")]
 fn range_error(message: &'static str) -> JsError {
     JsError::new(ErrorKind::RangeError, message)
 }
 
-fn is_js_whitespace(c: char) -> bool {
+pub(super) fn is_js_whitespace(c: char) -> bool {
     matches!(
         c,
-        '\u{0009}'
-            | '\u{000A}'
-            | '\u{000B}'
-            | '\u{000C}'
-            | '\u{000D}'
+        '\u{0009}'..='\u{000D}'
             | '\u{0020}'
             | '\u{00A0}'
             | '\u{1680}'
-            | '\u{2000}'
-            ..='\u{200A}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-                | '\u{FEFF}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
     )
-}
-
-fn trim_js_start(s: &str) -> &str {
-    s.trim_start_matches(is_js_whitespace)
-}
-
-fn trim_js_whitespace(s: &str) -> &str {
-    s.trim_matches(is_js_whitespace)
 }
 
 /// Converts a Number to `Number.prototype.toString(radix)` form.
@@ -60,19 +53,21 @@ pub fn number_to_string(value: f64, radix: u8) -> String {
     if value.is_nan() {
         return "NaN".to_owned();
     }
+    if !value.is_finite() {
+        return if value < 0.0 { "-Infinity" } else { "Infinity" }.to_owned();
+    }
     if value == 0.0 {
         return "0".to_owned();
-    }
-    if value.is_infinite() {
-        return if value.is_sign_negative() {
-            "-Infinity".to_owned()
-        } else {
-            "Infinity".to_owned()
-        };
     }
     format_radix(value, radix)
 }
 
+#[cfg(not(feature = "local-number-formatters"))]
+fn format_radix(_value: f64, _radix: u8) -> String {
+    unreachable!("radix formatting needs local-number-formatters or host-delegation")
+}
+
+#[cfg(feature = "local-number-formatters")]
 fn format_radix(value: f64, radix: u8) -> String {
     let negative = value.is_sign_negative();
     let value = value.abs();
@@ -104,6 +99,7 @@ fn format_radix(value: f64, radix: u8) -> String {
     out
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn next_up(value: f64) -> f64 {
     if value == f64::MAX {
         return value;
@@ -111,6 +107,7 @@ fn next_up(value: f64) -> f64 {
     f64::from_bits(value.to_bits() + 1)
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn format_fraction(radix: u8, mut fraction: f64, mut delta: f64) -> (Vec<u8>, bool) {
     let radix_f = f64::from(radix);
     let mut digits = Vec::new();
@@ -135,6 +132,7 @@ fn format_fraction(radix: u8, mut fraction: f64, mut delta: f64) -> (Vec<u8>, bo
     }
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn round_up_fraction(digits: &mut Vec<u8>, radix: u8) -> bool {
     loop {
         let Some(last) = digits.last_mut() else {
@@ -148,6 +146,7 @@ fn round_up_fraction(digits: &mut Vec<u8>, radix: u8) -> bool {
     }
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn format_integer_digits(mut integer: f64, radix: u8) -> Vec<u8> {
     let radix_f = f64::from(radix);
     let mut digits = Vec::new();
@@ -167,6 +166,7 @@ fn format_integer_digits(mut integer: f64, radix: u8) -> Vec<u8> {
     digits
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn exponent_field(value: f64) -> u32 {
     ((value.to_bits() >> 52) & 0x7ff) as u32
 }
@@ -179,40 +179,36 @@ fn digit_char(digit: u8) -> u8 {
     }
 }
 
+/// The shortest decimal digits of a positive finite number and their leading exponent.
+#[cfg(feature = "local-number-formatters")]
 fn shortest_digits(value: f64) -> (String, i32) {
     let mut buffer = ryu_js::Buffer::new();
     let text = buffer.format_finite(value);
-    parse_shortest_digits(text)
-}
-
-fn parse_shortest_digits(text: &str) -> (String, i32) {
-    let (mantissa, explicit_exp) = match text.find('e') {
-        Some(index) => (
-            &text[..index],
-            text[index + 1..].parse::<i32>().unwrap_or(0),
-        ),
+    let (mantissa, explicit_exp) = match text.split_once('e') {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().unwrap_or(0)),
         None => (text, 0),
     };
     let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let mut combined = String::with_capacity(int_part.len() + frac_part.len());
     combined.push_str(int_part);
     combined.push_str(frac_part);
-    let leading_zeros = combined.bytes().take_while(|&b| b == b'0').count();
-    if leading_zeros == combined.len() {
+    let significant = combined.trim_start_matches('0');
+    if significant.is_empty() {
         return ("0".to_owned(), 0);
     }
-    let trimmed_end = combined.trim_end_matches('0').len().max(leading_zeros + 1);
-    let digits = combined[leading_zeros..trimmed_end].to_owned();
-    let decimal_point = int_part.len() as i32;
-    let exponent = decimal_point - leading_zeros as i32 - 1 + explicit_exp;
-    (digits, exponent)
+    let leading_zeros = combined.len() - significant.len();
+    let digits = significant.trim_end_matches('0');
+    let exponent = int_part.len() as i32 - leading_zeros as i32 - 1 + explicit_exp;
+    (digits.to_owned(), exponent)
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn pow10(exponent: u32) -> BigUint {
     BigUint::from(10u8).pow(exponent)
 }
 
-fn decode_positive(value: f64) -> (u64, i32) {
+#[inline]
+pub(super) fn decode_positive(value: f64) -> (u64, i32) {
     let bits = value.to_bits();
     let exp_field = ((bits >> 52) & 0x7ff) as i32;
     let frac = bits & ((1u64 << 52) - 1);
@@ -223,13 +219,13 @@ fn decode_positive(value: f64) -> (u64, i32) {
     }
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn decimal_exponent(num: &BigUint, den: &BigUint) -> i32 {
     let mut exponent = num.to_str_radix(10).len() as i32 - den.to_str_radix(10).len() as i32;
-    let ten = BigUint::from(10u8);
     let at_least = if exponent >= 0 {
-        num >= &(den.clone() * ten.pow(exponent as u32))
+        num >= &(den * pow10(exponent as u32))
     } else {
-        &(num.clone() * ten.pow((-exponent) as u32)) >= den
+        &(num * pow10((-exponent) as u32)) >= den
     };
     if !at_least {
         exponent -= 1;
@@ -238,6 +234,7 @@ fn decimal_exponent(num: &BigUint, den: &BigUint) -> i32 {
 }
 
 /// Returns exactly `precision` significant decimal digits and the leading exponent.
+#[cfg(feature = "local-number-formatters")]
 fn significant_digits(value: f64, precision: u32) -> (String, i32) {
     let (mantissa, e2) = decode_positive(value);
     let numerator = BigUint::from(mantissa);
@@ -267,34 +264,40 @@ fn significant_digits(value: f64, precision: u32) -> (String, i32) {
     let mut digits = quotient.to_str_radix(10);
     if digits.len() < precision as usize {
         let zeros = "0".repeat(precision as usize - digits.len());
-        digits = zeros + &digits;
+        digits.insert_str(0, &zeros);
     }
     (digits, exponent)
 }
 
+#[cfg(feature = "local-number-formatters")]
+fn push_mantissa(out: &mut String, digits: &str) {
+    out.push(char::from(digits.as_bytes()[0]));
+    if digits.len() > 1 {
+        out.push('.');
+        out.push_str(&digits[1..]);
+    }
+}
+
+#[cfg(feature = "local-number-formatters")]
+fn push_exponent(out: &mut String, exponent: i32) {
+    out.push('e');
+    out.push(if exponent >= 0 { '+' } else { '-' });
+    out.push_str(&exponent.unsigned_abs().to_string());
+}
+
+#[cfg(feature = "local-number-formatters")]
 fn format_exponential(negative: bool, digits: &str, exponent: i32) -> String {
     let mut out = String::new();
     if negative {
         out.push('-');
     }
-    let bytes = digits.as_bytes();
-    out.push(char::from(bytes[0]));
-    if bytes.len() > 1 {
-        out.push('.');
-        out.push_str(&digits[1..]);
-    }
-    out.push('e');
-    if exponent >= 0 {
-        out.push('+');
-        out.push_str(&exponent.to_string());
-    } else {
-        out.push('-');
-        out.push_str(&(-exponent).to_string());
-    }
+    push_mantissa(&mut out, digits);
+    push_exponent(&mut out, exponent);
     out
 }
 
 /// Formats `Number.prototype.toFixed(digits)`.
+#[cfg(feature = "local-number-formatters")]
 pub fn to_fixed(value: f64, digits: u32) -> Result<String, JsError> {
     if digits > MAX_DIGITS {
         return Err(range_error(
@@ -324,6 +327,7 @@ pub fn to_fixed(value: f64, digits: u32) -> Result<String, JsError> {
 }
 
 /// Formats `Number.prototype.toExponential(fractionDigits)`.
+#[cfg(feature = "local-number-formatters")]
 pub fn to_exponential(value: f64, fraction_digits: Option<u32>) -> Result<String, JsError> {
     if !value.is_finite() {
         return Ok(number_to_string(value, 10));
@@ -334,13 +338,10 @@ pub fn to_exponential(value: f64, fraction_digits: Option<u32>) -> Result<String
         ));
     }
     let negative = value < 0.0;
-    let magnitude = if negative { -value } else { value };
+    let magnitude = value.abs();
     if magnitude == 0.0 {
-        let digits = match fraction_digits {
-            Some(digits) => "0".repeat(digits as usize + 1),
-            None => "0".to_owned(),
-        };
-        return Ok(format_exponential(false, &digits, 0));
+        let zeros = fraction_digits.map_or(1, |digits| digits as usize + 1);
+        return Ok(format_exponential(false, &"0".repeat(zeros), 0));
     }
     let (digits, exponent) = match fraction_digits {
         Some(digits) => significant_digits(magnitude, digits + 1),
@@ -350,6 +351,7 @@ pub fn to_exponential(value: f64, fraction_digits: Option<u32>) -> Result<String
 }
 
 /// Formats `Number.prototype.toPrecision(precision)`.
+#[cfg(feature = "local-number-formatters")]
 pub fn to_precision(value: f64, precision: u32) -> Result<String, JsError> {
     if !value.is_finite() {
         return Ok(number_to_string(value, 10));
@@ -360,7 +362,7 @@ pub fn to_precision(value: f64, precision: u32) -> Result<String, JsError> {
         ));
     }
     let negative = value < 0.0;
-    let magnitude = if negative { -value } else { value };
+    let magnitude = value.abs();
     if magnitude == 0.0 {
         let digits = "0".repeat(precision as usize);
         return Ok(format_precision(false, &digits, 0, precision));
@@ -369,6 +371,7 @@ pub fn to_precision(value: f64, precision: u32) -> Result<String, JsError> {
     Ok(format_precision(negative, &digits, exponent, precision))
 }
 
+#[cfg(feature = "local-number-formatters")]
 fn format_precision(negative: bool, digits: &str, exponent: i32, precision: u32) -> String {
     let p = precision as i32;
     let mut out = String::new();
@@ -376,19 +379,8 @@ fn format_precision(negative: bool, digits: &str, exponent: i32, precision: u32)
         out.push('-');
     }
     if exponent < -6 || exponent >= p {
-        out.push(char::from(digits.as_bytes()[0]));
-        if digits.len() > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
-        }
-        out.push('e');
-        if exponent >= 0 {
-            out.push('+');
-            out.push_str(&exponent.to_string());
-        } else {
-            out.push('-');
-            out.push_str(&(-exponent).to_string());
-        }
+        push_mantissa(&mut out, digits);
+        push_exponent(&mut out, exponent);
         return out;
     }
     let e_inc = exponent + 1;
@@ -411,7 +403,7 @@ fn format_precision(negative: bool, digits: &str, exponent: i32, precision: u32)
     out
 }
 
-fn digit_value(byte: u8, radix: u8) -> Option<u32> {
+pub(super) fn digit_value(byte: u8, radix: u8) -> Option<u32> {
     let value = match byte {
         b'0'..=b'9' => u32::from(byte - b'0'),
         b'a'..=b'z' => u32::from(byte - b'a' + 10),
@@ -421,17 +413,15 @@ fn digit_value(byte: u8, radix: u8) -> Option<u32> {
     (value < u32::from(radix)).then_some(value)
 }
 
-fn strip_sign(s: &str) -> (bool, &str) {
-    if let Some(rest) = s.strip_prefix('-') {
-        (true, rest)
-    } else if let Some(rest) = s.strip_prefix('+') {
-        (false, rest)
-    } else {
-        (false, s)
+pub(super) fn strip_sign(s: &str) -> (bool, &str) {
+    match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
     }
 }
 
-fn strip_radix_prefix(s: &str) -> Option<(u8, &str)> {
+pub(super) fn strip_radix_prefix(s: &str) -> Option<(u8, &str)> {
     let bytes = s.as_bytes();
     if bytes.len() < 2 || bytes[0] != b'0' {
         return None;
@@ -445,37 +435,46 @@ fn strip_radix_prefix(s: &str) -> Option<(u8, &str)> {
     Some((radix, &s[2..]))
 }
 
-fn parse_radix_digits(digits: &str, radix: u8) -> Option<f64> {
-    if digits.is_empty() {
-        return None;
-    }
-    if !digits
-        .bytes()
-        .all(|byte| digit_value(byte, radix).is_some())
+/// Parses `digits` in `radix`, rejecting bytes that are not digits of that radix.
+pub(super) fn parse_bigint_digits(
+    digits: &str,
+    radix: u8,
+) -> Result<Option<BigInt>, BigIntOverflow> {
+    if digits.is_empty()
+        || !digits
+            .bytes()
+            .all(|byte| digit_value(byte, radix).is_some())
     {
-        return None;
+        return Ok(None);
     }
-    let start = digits
-        .bytes()
-        .position(|byte| byte != b'0')
-        .unwrap_or(digits.len());
-    if start == digits.len() {
-        return Some(0.0);
-    }
-    let significant = &digits[start..];
-    if significant.len() > radix_digit_limit(radix) {
-        return Some(f64::INFINITY);
-    }
-    let value = BigInt::parse_bytes(significant.as_bytes(), u32::from(radix))?;
-    Some(to_f64(&value))
+    BigInt::try_parse_bytes(digits.as_bytes(), u32::from(radix))
 }
 
-fn is_valid_decimal(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut index = 0;
-    if matches!(bytes.first(), Some(b'+' | b'-')) {
-        index += 1;
+/// Parses `digits` in `radix`, returning `None` on invalid or oversized input.
+pub(super) fn parse_digits(digits: &str, radix: u8) -> Option<BigInt> {
+    parse_bigint_digits(digits, radix).ok().flatten()
+}
+
+/// More significant digits than this can only be infinity in a Number.
+fn radix_digit_limit(radix: u8) -> usize {
+    (1025.0 / f64::from(radix).log2()).ceil() as usize
+}
+
+fn parse_radix_digits(digits: &str, radix: u8) -> Option<f64> {
+    if digits
+        .bytes()
+        .all(|byte| digit_value(byte, radix).is_some())
+        && digits.trim_start_matches('0').len() > radix_digit_limit(radix)
+    {
+        return Some(f64::INFINITY);
     }
+    parse_digits(digits, radix).map(|value| to_f64(&value))
+}
+
+/// Scans the decimal number at `start` and returns its end. With `strict`, an exponent marker
+/// without digits fails the scan instead of ending the number before it.
+fn scan_decimal(bytes: &[u8], start: usize, strict: bool) -> Option<usize> {
+    let mut index = start;
     let mut digits = 0;
     while matches!(bytes.get(index), Some(b'0'..=b'9')) {
         index += 1;
@@ -489,27 +488,35 @@ fn is_valid_decimal(s: &str) -> bool {
         }
     }
     if digits == 0 {
-        return false;
+        return None;
     }
     if matches!(bytes.get(index), Some(b'e' | b'E')) {
-        index += 1;
-        if matches!(bytes.get(index), Some(b'+' | b'-')) {
-            index += 1;
+        let mut exponent_end = index + 1;
+        if matches!(bytes.get(exponent_end), Some(b'+' | b'-')) {
+            exponent_end += 1;
         }
-        let exponent_start = index;
-        while matches!(bytes.get(index), Some(b'0'..=b'9')) {
-            index += 1;
+        let exponent_start = exponent_end;
+        while matches!(bytes.get(exponent_end), Some(b'0'..=b'9')) {
+            exponent_end += 1;
         }
-        if index == exponent_start {
-            return false;
+        if exponent_end > exponent_start {
+            index = exponent_end;
+        } else if strict {
+            return None;
         }
     }
-    index == bytes.len()
+    Some(index)
+}
+
+fn is_valid_decimal(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let start = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    scan_decimal(bytes, start, true) == Some(bytes.len())
 }
 
 /// Implements `ToNumber` for a String value.
 pub fn string_to_number(raw: &str) -> f64 {
-    let s = trim_js_whitespace(raw);
+    let s = raw.trim_matches(is_js_whitespace);
     if s.is_empty() {
         return 0.0;
     }
@@ -527,46 +534,44 @@ pub fn string_to_number(raw: &str) -> f64 {
     if rest.is_empty() || !is_valid_decimal(s) {
         return f64::NAN;
     }
-    fast_float2::parse::<f64, _>(s).unwrap_or(f64::NAN)
+    s.parse::<f64>().unwrap_or(f64::NAN)
 }
 
 /// Implements `parseInt(string, radix)` with an already-converted `ToInt32` radix.
 pub fn parse_int(raw: &str, radix: i32) -> f64 {
-    let s = trim_js_start(raw);
+    let s = raw.trim_start_matches(is_js_whitespace);
     let (negative, mut digits) = strip_sign(s);
     if radix != 0 && !(2..=36).contains(&radix) {
         return f64::NAN;
     }
     let mut base = if radix == 0 { 10 } else { radix as u8 };
-    let strip_prefix = radix == 0 || radix == 16;
-    if strip_prefix && digits.len() >= 2 {
-        let bytes = digits.as_bytes();
-        if bytes[0] == b'0' && matches!(bytes[1], b'x' | b'X') {
-            digits = &digits[2..];
-            base = 16;
-        }
+    let has_prefix = (radix == 0 || radix == 16)
+        && digits
+            .get(..2)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("0x"));
+    if has_prefix {
+        digits = &digits[2..];
+        base = 16;
     }
-    let mut acc = RadixAccumulator {
-        small: Some(0),
-        big: None,
-        count: 0,
-        significant: 0,
-        limit: radix_digit_limit(base),
-        infinite: false,
-    };
-    for &byte in digits.as_bytes() {
-        let Some(digit) = digit_value(byte, base) else {
-            break;
-        };
-        acc.push(base, digit);
-        if acc.infinite {
-            break;
-        }
-    }
-    if acc.count == 0 {
+    let end = digits
+        .bytes()
+        .take_while(|&byte| digit_value(byte, base).is_some())
+        .count();
+    if end == 0 {
         return f64::NAN;
     }
-    let magnitude = acc.magnitude();
+    let digits = &digits[..end];
+    if digits.trim_start_matches('0').len() > radix_digit_limit(base) {
+        return if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    let magnitude = match u64::from_str_radix(digits, u32::from(base)) {
+        Ok(small) => small as f64,
+        Err(_) => parse_digits(digits, base).map_or(f64::NAN, |big| to_f64(&big)),
+    };
     if magnitude == 0.0 {
         return if negative { -0.0 } else { 0.0 };
     }
@@ -575,53 +580,29 @@ pub fn parse_int(raw: &str, radix: i32) -> f64 {
 
 /// Implements `parseFloat(string)`.
 pub fn parse_float(raw: &str) -> f64 {
-    let s = trim_js_start(raw);
+    let s = raw.trim_start_matches(is_js_whitespace);
     if s.is_empty() {
         return f64::NAN;
     }
     let bytes = s.as_bytes();
-    let mut index = 0;
-    let negative = bytes.first() == Some(&b'-');
-    if matches!(bytes.first(), Some(b'+' | b'-')) {
-        index += 1;
-    }
-    if s[index..].starts_with("Infinity") {
+    let (negative, start) = if bytes.first() == Some(&b'-') {
+        (true, 1)
+    } else if bytes.first() == Some(&b'+') {
+        (false, 1)
+    } else {
+        (false, 0)
+    };
+    if s[start..].starts_with("Infinity") {
         return if negative {
             f64::NEG_INFINITY
         } else {
             f64::INFINITY
         };
     }
-    let mut digits = 0;
-    let mut end = index;
-    while matches!(bytes.get(end), Some(b'0'..=b'9')) {
-        end += 1;
-        digits += 1;
-    }
-    if bytes.get(end) == Some(&b'.') {
-        end += 1;
-        while matches!(bytes.get(end), Some(b'0'..=b'9')) {
-            end += 1;
-            digits += 1;
-        }
-    }
-    if digits == 0 {
+    let Some(end) = scan_decimal(bytes, start, false) else {
         return f64::NAN;
-    }
-    if matches!(bytes.get(end), Some(b'e' | b'E')) {
-        let mut exponent_end = end + 1;
-        if matches!(bytes.get(exponent_end), Some(b'+' | b'-')) {
-            exponent_end += 1;
-        }
-        let exponent_start = exponent_end;
-        while matches!(bytes.get(exponent_end), Some(b'0'..=b'9')) {
-            exponent_end += 1;
-        }
-        if exponent_end > exponent_start {
-            end = exponent_end;
-        }
-    }
-    fast_float2::parse::<f64, _>(&s[..end]).unwrap_or(f64::NAN)
+    };
+    s[..end].parse::<f64>().unwrap_or(f64::NAN)
 }
 
 /// Implements `ToInt32` over an already-converted Number.
@@ -655,9 +636,6 @@ pub fn to_uint32(value: f64) -> u32 {
 pub fn to_integer_or_infinity(value: f64) -> f64 {
     if value.is_nan() || value == 0.0 {
         return 0.0;
-    }
-    if value.is_infinite() {
-        return value;
     }
     let truncated = value.trunc();
     if truncated == 0.0 { 0.0 } else { truncated }
@@ -707,6 +685,7 @@ mod tests {
         assert_eq!(number_to_string(123456789.0, 10), "123456789");
     }
 
+    #[cfg(feature = "local-number-formatters")]
     #[test]
     fn number_to_string_radix_matches_node() {
         assert_eq!(number_to_string(255.0, 16), "ff");
@@ -732,6 +711,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "local-number-formatters")]
     #[test]
     fn number_to_string_large_binary_matches_node() {
         let expected = format!(
@@ -741,6 +721,7 @@ mod tests {
         assert_eq!(number_to_string(1e308, 2), expected);
     }
 
+    #[cfg(feature = "local-number-formatters")]
     #[test]
     fn to_fixed_cases_and_range_errors() {
         assert_eq!(to_fixed(0.0, 0).unwrap(), "0");
@@ -781,6 +762,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "local-number-formatters")]
     #[test]
     fn to_exponential_default_and_fixed_digits() {
         assert_eq!(to_exponential(0.0, None).unwrap(), "0e+0");
@@ -809,6 +791,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "local-number-formatters")]
     #[test]
     fn to_precision_cases_and_range_errors() {
         assert_eq!(to_precision(123456789.0, 1).unwrap(), "1e+8");

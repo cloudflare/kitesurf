@@ -4,8 +4,9 @@
 
 //! Exception handler lookup, frame unwinding, and finally completion state.
 
+use crate::builtins::number_ops::number_to_string;
 use crate::compiler::bytecode::{ChunkBody, ExceptionHandler};
-use crate::error::{ErrorKind, JsError};
+use crate::error::{ErrorKind, JsError, push_i64, push_u64};
 use crate::heap::{ObjHeader, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
@@ -16,8 +17,21 @@ use super::{OpResult, Vm};
 
 const HIDDEN: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 
-fn error_proto_for(vm: &Vm, kind: ErrorKind) -> Option<crate::value::ObjectId> {
-    match kind {
+const ERROR_LABELS: [&str; 9] = [
+    "Error",
+    "SyntaxError",
+    "TypeError",
+    "ReferenceError",
+    "RangeError",
+    "URIError",
+    "EvalError",
+    "AggregateError",
+    "InternalError",
+];
+
+fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
+    let base = vm.enter_roots();
+    let proto = match error.kind {
         ErrorKind::Error => vm.intrinsics.error_proto,
         ErrorKind::SyntaxError => vm.intrinsics.syntax_error_proto,
         ErrorKind::TypeError => vm.intrinsics.type_error_proto,
@@ -26,26 +40,7 @@ fn error_proto_for(vm: &Vm, kind: ErrorKind) -> Option<crate::value::ObjectId> {
         ErrorKind::UriError => vm.intrinsics.uri_error_proto,
         ErrorKind::EvalError => vm.intrinsics.eval_error_proto,
         ErrorKind::AggregateError | ErrorKind::InternalError => vm.intrinsics.error_proto,
-    }
-}
-
-fn error_label(kind: ErrorKind) -> &'static str {
-    match kind {
-        ErrorKind::Error => "Error",
-        ErrorKind::SyntaxError => "SyntaxError",
-        ErrorKind::TypeError => "TypeError",
-        ErrorKind::ReferenceError => "ReferenceError",
-        ErrorKind::RangeError => "RangeError",
-        ErrorKind::UriError => "URIError",
-        ErrorKind::EvalError => "EvalError",
-        ErrorKind::AggregateError => "AggregateError",
-        ErrorKind::InternalError => "InternalError",
-    }
-}
-
-fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
-    let base = vm.enter_roots();
-    let proto = error_proto_for(vm, error.kind);
+    };
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = ShapeId::EMPTY;
     header.proto = proto;
@@ -58,7 +53,7 @@ fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
         error.kind,
         ErrorKind::AggregateError | ErrorKind::InternalError
     ) {
-        let label = error_label(error.kind);
+        let label = ERROR_LABELS[error.kind as usize];
         let name_atom = vm.atoms.intern("name");
         let name = Value::from_string(vm.heap.strings.intern_latin1(label.as_bytes()));
         vm.root_temp(name);
@@ -115,14 +110,6 @@ fn pending_completion(vm: &mut Vm) -> PendingCompletion {
         return PendingCompletion::Error(error);
     }
     PendingCompletion::Throw(Value::UNDEFINED)
-}
-
-fn completion_value(vm: &mut Vm, completion: &PendingCompletion) -> Value {
-    match completion {
-        PendingCompletion::Throw(value) => *value,
-        PendingCompletion::Error(error) => make_error_value(vm, error),
-        PendingCompletion::Return(value) => *value,
-    }
 }
 
 pub(super) fn ensure_cold_frame(vm: &mut Vm, frame_index: usize) -> u16 {
@@ -185,6 +172,13 @@ pub(crate) fn raise_error(vm: &mut Vm, instruction_pc: u32, mut error: JsError) 
     propagate(vm, instruction_pc)
 }
 
+/// Throws a static engine error at `pc` through the shared cold constructor.
+#[cold]
+#[inline(never)]
+pub(crate) fn throw(vm: &mut Vm, pc: u32, kind: ErrorKind, text: &'static str) -> OpResult {
+    raise_error(vm, pc, crate::error::error(kind, text))
+}
+
 /// The value that a `catch` around the failed call would bind. It is no longer rooted by the
 /// VM afterwards, so callers root it before they allocate.
 pub(crate) fn caught_value(vm: &mut Vm, error: &JsError) -> Value {
@@ -197,7 +191,7 @@ pub(crate) fn caught_value(vm: &mut Vm, error: &JsError) -> Value {
 /// Makes native code throw `value` itself. The text is only seen if no caller looks for the
 /// value, and reading a better one from it could run a getter of the page.
 pub(crate) fn thrown_error(vm: &mut Vm, value: Value) -> JsError {
-    let error = JsError::new(ErrorKind::Error, "a rejected promise was passed on");
+    let error = crate::error::error(ErrorKind::Error, "a rejected promise was passed on");
     vm.record_thrown_value(error.clone(), value);
     error
 }
@@ -251,7 +245,11 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
         if let Some(handler) = handler {
             if handler.is_finally {
                 let completion = pending_completion(vm);
-                let value = completion_value(vm, &completion);
+                let value = match &completion {
+                    PendingCompletion::Throw(value) => *value,
+                    PendingCompletion::Error(error) => make_error_value(vm, error),
+                    PendingCompletion::Return(value) => *value,
+                };
                 store_pending_completion(vm, frame_index, completion);
                 vm.clear_pending_thrown();
                 bind_catch(vm, frame_index, handler.catch_reg, value);
@@ -297,6 +295,181 @@ fn error_text_property(
     Some(vm.heap.strings.to_rust_string_lossy(id))
 }
 
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+fn push_some_id(out: &mut String, prefix: &str, type_name: &str, raw: Option<u32>) {
+    out.push_str(prefix);
+    match raw {
+        Some(raw) => {
+            out.push_str("Some(");
+            out.push_str(type_name);
+            out.push('(');
+            push_u64(out, u64::from(raw));
+            out.push_str("))");
+        }
+        None => out.push_str("None"),
+    }
+    out.push(')');
+}
+
+fn push_digits(out: &mut String, digits: &[u8]) {
+    for &digit in digits {
+        out.push(char::from(digit));
+    }
+}
+
+fn push_fixed_from_exponent(out: &mut String, mantissa: &str, exponent: &str) {
+    let Ok(exponent) = exponent.parse::<i32>() else {
+        out.push_str(mantissa);
+        return;
+    };
+    let (negative, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mantissa),
+    };
+    let mut digits = [0u8; 32];
+    let mut len = 0;
+    for byte in mantissa.bytes() {
+        if byte != b'.' {
+            digits[len] = byte;
+            len += 1;
+        }
+    }
+    if negative {
+        out.push('-');
+    }
+    let point = 1 + exponent;
+    if point <= 0 {
+        out.push_str("0.");
+        for _ in 0..-point {
+            out.push('0');
+        }
+        push_digits(out, &digits[..len]);
+    } else if point as usize >= len {
+        push_digits(out, &digits[..len]);
+        for _ in 0..point as usize - len {
+            out.push('0');
+        }
+    } else {
+        let split = point as usize;
+        push_digits(out, &digits[..split]);
+        out.push('.');
+        push_digits(out, &digits[split..len]);
+    }
+}
+
+fn push_f64_display(out: &mut String, value: f64) {
+    if value.is_nan() {
+        out.push_str("NaN");
+        return;
+    }
+    if value.is_infinite() {
+        if value < 0.0 {
+            out.push_str("-inf");
+        } else {
+            out.push_str("inf");
+        }
+        return;
+    }
+    if value == 0.0 {
+        if value.is_sign_negative() {
+            out.push_str("-0");
+        } else {
+            out.push('0');
+        }
+        return;
+    }
+    // Rust's Display prints fixed decimal; number_to_string uses exponent forms.
+    let text = number_to_string(value, 10);
+    match text.find('e') {
+        Some(at) => push_fixed_from_exponent(out, &text[..at], &text[at + 1..]),
+        None => out.push_str(&text),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn format_uncaught_value(value: Value) -> String {
+    let mut out = String::with_capacity(64);
+    out.push_str("uncaught exception: ");
+    if value.is_f64() {
+        out.push_str("f64(");
+        push_f64_display(&mut out, value.as_f64_unchecked());
+        out.push(')');
+        return out;
+    }
+    if value.is_i32() {
+        out.push_str("i32(");
+        push_i64(&mut out, i64::from(value.as_i32_unchecked()));
+        out.push(')');
+        return out;
+    }
+    if value.is_object() {
+        push_some_id(
+            &mut out,
+            "object(",
+            "ObjectId",
+            value.as_object().map(|id| id.raw()),
+        );
+        return out;
+    }
+    if value.is_string() {
+        push_some_id(
+            &mut out,
+            "string(",
+            "StringId",
+            value.as_string().map(|id| id.0),
+        );
+        return out;
+    }
+    if value.is_symbol() {
+        push_some_id(
+            &mut out,
+            "symbol(",
+            "SymbolId",
+            value.as_symbol().map(|id| id.0),
+        );
+        return out;
+    }
+    if value.is_bigint() {
+        push_some_id(
+            &mut out,
+            "bigint(",
+            "BigIntId",
+            value.as_bigint().map(|id| id.raw()),
+        );
+        return out;
+    }
+    if value.is_nullish() {
+        if value.is_null() {
+            out.push_str("null");
+        } else {
+            out.push_str("undefined");
+        }
+        return out;
+    }
+    if value.is_bool() {
+        if value.as_bool() == Some(true) {
+            out.push_str("bool(true)");
+        } else {
+            out.push_str("bool(false)");
+        }
+        return out;
+    }
+    if value.is_empty() {
+        out.push_str("EMPTY");
+        return out;
+    }
+    out.push_str("raw(0x");
+    for shift in (0..16u32).rev() {
+        let nibble = ((value.to_bits() >> (shift * 4)) & 0xF) as usize;
+        out.push(char::from(HEX[nibble]));
+    }
+    out.push(')');
+    out
+}
+
 /// Converts an uncaught thrown value into a reportable error.
 pub(crate) fn thrown_to_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> JsError {
     let base = vm.enter_roots();
@@ -339,13 +512,13 @@ pub(crate) fn thrown_to_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: 
         } else if let Some(message) = error_text_property(vm, host, value, "message") {
             JsError::new(ErrorKind::Error, message)
         } else {
-            JsError::new(ErrorKind::Error, format!("uncaught exception: {value:?}"))
+            JsError::new(ErrorKind::Error, format_uncaught_value(value))
         }
     } else if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
         JsError::new(ErrorKind::Error, text)
     } else {
-        JsError::new(ErrorKind::Error, format!("uncaught exception: {value:?}"))
+        JsError::new(ErrorKind::Error, format_uncaught_value(value))
     };
     vm.record_thrown_value(error.clone(), value);
     vm.exit_roots(base);
@@ -385,15 +558,16 @@ pub(crate) fn fetch_error(vm: &mut Vm, chunk: ChunkId, _instr_pc: u32) {
 }
 
 pub(crate) fn upvalue_error(vm: &mut Vm, instr_pc: u32) -> OpResult {
-    raise_error(
+    throw(
         vm,
         instr_pc,
-        JsError::new(ErrorKind::InternalError, "upvalue index out of range"),
+        ErrorKind::InternalError,
+        "upvalue index out of range",
     )
 }
 
 pub(crate) fn fuel_error() -> JsError {
-    JsError::new(ErrorKind::InternalError, super::FUEL_EXHAUSTED_MESSAGE)
+    crate::error::error(ErrorKind::InternalError, super::FUEL_EXHAUSTED_MESSAGE)
 }
 
 pub(crate) fn fuel_exhausted(vm: &mut Vm, instr_pc: u32) -> OpResult {
@@ -401,7 +575,7 @@ pub(crate) fn fuel_exhausted(vm: &mut Vm, instr_pc: u32) -> OpResult {
 }
 
 /// Pops the cold side-table entry belonging to a returning frame.
-pub(crate) fn pop_cold_frame(vm: &mut Vm, frame_index: usize, has_cold: bool, cold_idx: u16) {
+pub(crate) fn pop_cold_frame(vm: &mut Vm, _frame_index: usize, has_cold: bool, cold_idx: u16) {
     if !has_cold {
         return;
     }
@@ -411,7 +585,6 @@ pub(crate) fn pop_cold_frame(vm: &mut Vm, frame_index: usize, has_cold: bool, co
     } else if let Some(cold) = vm.cold_frames.get_mut(index) {
         *cold = CallFrameCold::new();
     }
-    let _ = frame_index;
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ fn corrupt(message: impl Into<String>) -> JsError {
 }
 
 /// CRC-32 (IEEE 802.3, reflected polynomial `0xEDB88320`).
+#[optimize(size)]
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in bytes {
@@ -47,16 +48,28 @@ impl Writer {
         self.out.push(value);
     }
 
+    fn slice(&mut self, bytes: &[u8]) {
+        self.out.extend_from_slice(bytes);
+    }
+
     fn u16(&mut self, value: u16) {
-        self.out.extend_from_slice(&value.to_le_bytes());
+        self.slice(&value.to_le_bytes());
     }
 
     fn u32(&mut self, value: u32) {
-        self.out.extend_from_slice(&value.to_le_bytes());
+        self.slice(&value.to_le_bytes());
     }
 
     fn u64(&mut self, value: u64) {
-        self.out.extend_from_slice(&value.to_le_bytes());
+        self.slice(&value.to_le_bytes());
+    }
+
+    #[optimize(size)]
+    fn list<T>(&mut self, items: &[T], mut write: impl FnMut(&mut Self, &T)) {
+        self.u32(items.len() as u32);
+        for item in items {
+            write(self, item);
+        }
     }
 }
 
@@ -70,6 +83,7 @@ impl<'a> Reader<'a> {
         Self { bytes, pos: 0 }
     }
 
+    #[optimize(size)]
     fn take(&mut self, len: usize) -> Result<&'a [u8], JsError> {
         let end = self
             .pos
@@ -87,21 +101,22 @@ impl<'a> Reader<'a> {
         Ok(self.take(1)?[0])
     }
 
+    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], JsError> {
+        let mut array = [0u8; N];
+        array.copy_from_slice(self.take(N)?);
+        Ok(array)
+    }
+
     fn u16(&mut self) -> Result<u16, JsError> {
-        let bytes = self.take(2)?;
-        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+        Ok(u16::from_le_bytes(self.bytes()?))
     }
 
     fn u32(&mut self) -> Result<u32, JsError> {
-        let bytes = self.take(4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        Ok(u32::from_le_bytes(self.bytes()?))
     }
 
     fn u64(&mut self) -> Result<u64, JsError> {
-        let bytes = self.take(8)?;
-        let mut array = [0u8; 8];
-        array.copy_from_slice(bytes);
-        Ok(u64::from_le_bytes(array))
+        Ok(u64::from_le_bytes(self.bytes()?))
     }
 
     fn len(&mut self) -> Result<usize, JsError> {
@@ -109,115 +124,95 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn write_body(body: &ChunkBody, w: &mut Writer) -> Result<(), JsError> {
+#[optimize(size)]
+fn read_vec<T>(
+    r: &mut Reader<'_>,
+    cap: usize,
+    mut read: impl FnMut(&mut Reader<'_>) -> Result<T, JsError>,
+) -> Result<Vec<T>, JsError> {
+    let len = r.len()?;
+    let mut out = Vec::with_capacity(len.min(cap));
+    for _ in 0..len {
+        out.push(read(r)?);
+    }
+    Ok(out)
+}
+
+#[optimize(size)]
+fn write_body(body: &ChunkBody, w: &mut Writer) {
     w.u32(body.name.0);
     w.u32(body.inferred_name.0);
     w.u16(body.flags.0);
     w.u16(body.param_count);
     w.u16(body.length);
     w.u16(body.max_regs);
-    w.u32(body.code.len() as u32);
-    for &word in &body.code {
-        w.u32(word);
-    }
-    w.u32(body.consts.len() as u32);
-    for value in &body.consts {
-        w.u64(value.to_bits());
-    }
-    write_atoms(&body.atoms, w);
-    write_ics(&body.ics, w);
-    write_pics(&body.pics, w);
-    write_upvalues(&body.upvalues, w);
-    write_handlers(&body.handlers, w);
-    w.u32(body.child_chunks.len() as u32);
-    for chunk in &body.child_chunks {
-        w.u32(chunk.0.get());
-    }
-    write_spans(&body.spans, w);
-    w.u32(body.source_span.start);
-    w.u32(body.source_span.end);
-    w.u32(body.body_start);
-    w.u8(body.expected_slots);
-    w.u8(body.ctor_samples);
-    Ok(())
-}
-
-fn write_spans(spans: &SpanTable, w: &mut Writer) {
-    w.u32(spans.words);
-    w.u32(spans.origin);
-    w.u32(spans.runs.len() as u32);
-    w.out.extend_from_slice(&spans.runs);
-    w.u32(spans.index.len() as u32);
-    for checkpoint in &spans.index {
-        w.u32(checkpoint.word);
-        w.u32(checkpoint.byte);
-        w.u32(checkpoint.start);
-    }
-}
-
-fn write_atoms(atoms: &[Atom], w: &mut Writer) {
-    w.u32(atoms.len() as u32);
-    for atom in atoms {
-        w.u32(atom.0);
-    }
-}
-
-fn write_ics(ics: &[InlineCache], w: &mut Writer) {
-    w.u32(ics.len() as u32);
-    for ic in ics {
+    w.list(&body.code, |w, word| w.u32(*word));
+    w.list(&body.consts, |w, value| w.u64(value.to_bits()));
+    w.list(&body.atoms, |w, atom| w.u32(atom.0));
+    w.list(&body.ics, |w, ic| {
         w.u32(ic.atom.0);
         w.u32(ic.shape.0);
         w.u32(ic.slot_or_pic);
         w.u32(ic.aux);
-    }
-}
-
-fn write_pics(pics: &[PicTable], w: &mut Writer) {
-    w.u32(pics.len() as u32);
-    for pic in pics {
+    });
+    w.list(&body.pics, |w, pic| {
         w.u8(pic.len);
         for entry in &pic.entries {
             w.u32(entry.shape.0);
             w.u32(entry.slot_or_target);
             w.u32(entry.aux);
         }
-    }
-}
-
-fn write_upvalues(ups: &[UpvalueDesc], w: &mut Writer) {
-    w.u32(ups.len() as u32);
-    for up in ups {
+    });
+    w.list(&body.upvalues, |w, up| {
         w.u8(u8::from(up.is_local));
         w.u16(up.index);
-    }
-}
-
-fn write_handlers(handlers: &[ExceptionHandler], w: &mut Writer) {
-    w.u32(handlers.len() as u32);
-    for h in handlers {
+    });
+    w.list(&body.handlers, |w, h| {
         w.u32(h.try_start);
         w.u32(h.try_end);
         w.u32(h.handler_pc);
         w.u8(h.catch_reg);
         w.u8(u8::from(h.is_finally));
-    }
+    });
+    w.list(&body.child_chunks, |w, chunk| w.u32(chunk.0.get()));
+    write_spans(&body.spans, w);
+    w.u32(body.source_span.start);
+    w.u32(body.source_span.end);
+    w.u32(body.body_start);
+    w.u8(body.expected_slots);
+    w.u8(body.ctor_samples);
+}
+
+#[optimize(size)]
+fn write_spans(spans: &SpanTable, w: &mut Writer) {
+    w.u32(spans.words);
+    w.u32(spans.origin);
+    w.u32(spans.runs.len() as u32);
+    w.slice(&spans.runs);
+    w.list(&spans.index, |w, checkpoint| {
+        w.u32(checkpoint.word);
+        w.u32(checkpoint.byte);
+        w.u32(checkpoint.start);
+    });
 }
 
 /// Serializes `body` deterministically with header, length, and trailing CRC-32.
+#[optimize(size)]
 pub fn serialize_chunk(body: &ChunkBody) -> Vec<u8> {
     let mut payload = Writer::new(1024);
-    let _ = write_body(body, &mut payload);
+    write_body(body, &mut payload);
     let payload_bytes = payload.out;
     let checksum = crc32(&payload_bytes);
     let mut out = Writer::new(payload_bytes.len() + 16);
-    out.out.extend_from_slice(MAGIC);
+    out.slice(MAGIC);
     out.u16(SWAP_VERSION);
     out.u32(payload_bytes.len() as u32);
-    out.out.extend_from_slice(&payload_bytes);
+    out.slice(&payload_bytes);
     out.u32(checksum);
     out.out
 }
 
+#[optimize(size)]
 fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
     let mut r = Reader::new(body_bytes);
     let name = Atom(r.u32()?);
@@ -226,14 +221,52 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
     let param_count = r.u16()?;
     let length = r.u16()?;
     let max_regs = r.u16()?;
-    let code = read_code(&mut r)?;
-    let consts = read_consts(&mut r)?;
-    let atoms = read_atoms(&mut r)?;
-    let ics = read_ics(&mut r)?;
-    let pics = read_pics(&mut r)?;
-    let upvalues = read_upvalues(&mut r)?;
-    let handlers = read_handlers(&mut r)?;
-    let child_chunks = read_children(&mut r)?;
+    let code = read_vec(&mut r, 65_536, |r| r.u32())?;
+    let consts = read_vec(&mut r, 65_536, |r| Ok(Value::from_bits(r.u64()?)))?;
+    let atoms = read_vec(&mut r, 65_536, |r| Ok(Atom(r.u32()?)))?;
+    let ics = read_vec(&mut r, 65_536, |r| {
+        Ok(InlineCache {
+            atom: Atom(r.u32()?),
+            shape: crate::value::ShapeId(r.u32()?),
+            slot_or_pic: r.u32()?,
+            aux: r.u32()?,
+        })
+    })?;
+    let pics = read_vec(&mut r, 4096, |r| {
+        let mut pic = PicTable {
+            len: r.u8()?,
+            ..Default::default()
+        };
+        for entry in &mut pic.entries {
+            entry.shape = crate::value::ShapeId(r.u32()?);
+            entry.slot_or_target = r.u32()?;
+            entry.aux = r.u32()?;
+        }
+        Ok(pic)
+    })?;
+    let upvalues = read_vec(&mut r, 4096, |r| {
+        let flag = r.u8()?;
+        let index = r.u16()?;
+        Ok(UpvalueDesc {
+            is_local: flag != 0,
+            index,
+        })
+    })?;
+    let handlers = read_vec(&mut r, 4096, |r| {
+        Ok(ExceptionHandler {
+            try_start: r.u32()?,
+            try_end: r.u32()?,
+            handler_pc: r.u32()?,
+            catch_reg: r.u8()?,
+            is_finally: r.u8()? != 0,
+        })
+    })?;
+    let child_chunks = read_vec(&mut r, 4096, |r| {
+        let raw = r.u32()?;
+        let nz = core::num::NonZeroU32::new(raw)
+            .ok_or_else(|| corrupt("child chunk id must be nonzero"))?;
+        Ok(ChunkId::new(nz))
+    })?;
     let spans = read_spans(&mut r)?;
     let source_span = crate::error::Span::new(r.u32()?, r.u32()?);
     let body_start = r.u32()?;
@@ -266,120 +299,19 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
     })
 }
 
-fn read_code(r: &mut Reader<'_>) -> Result<Vec<u32>, JsError> {
-    let len = r.len()?;
-    let mut out = Vec::with_capacity(len.min(65_536));
-    for _ in 0..len {
-        out.push(r.u32()?);
-    }
-    Ok(out)
-}
-
-fn read_consts(r: &mut Reader<'_>) -> Result<Vec<Value>, JsError> {
-    let len = r.len()?;
-    let mut out = Vec::with_capacity(len.min(65_536));
-    for _ in 0..len {
-        out.push(Value::from_bits(r.u64()?));
-    }
-    Ok(out)
-}
-
-fn read_atoms(r: &mut Reader<'_>) -> Result<Vec<Atom>, JsError> {
-    let len = r.len()?;
-    let mut out = Vec::with_capacity(len.min(65_536));
-    for _ in 0..len {
-        out.push(Atom(r.u32()?));
-    }
-    Ok(out)
-}
-
-fn read_ics(r: &mut Reader<'_>) -> Result<Vec<InlineCache>, JsError> {
-    let len = r.len()?;
-    let mut out = Vec::with_capacity(len.min(65_536));
-    for _ in 0..len {
-        out.push(InlineCache {
-            atom: Atom(r.u32()?),
-            shape: crate::value::ShapeId(r.u32()?),
-            slot_or_pic: r.u32()?,
-            aux: r.u32()?,
-        });
-    }
-    Ok(out)
-}
-
-fn read_pics(r: &mut Reader<'_>) -> Result<Vec<PicTable>, JsError> {
-    let len = r.len()?;
-    let mut out = Vec::with_capacity(len.min(4096));
-    for _ in 0..len {
-        let mut pic = PicTable {
-            len: r.u8()?,
-            ..Default::default()
-        };
-        for entry in &mut pic.entries {
-            entry.shape = crate::value::ShapeId(r.u32()?);
-            entry.slot_or_target = r.u32()?;
-            entry.aux = r.u32()?;
-        }
-        out.push(pic);
-    }
-    Ok(out)
-}
-
-fn read_upvalues(r: &mut Reader<'_>) -> Result<Vec<UpvalueDesc>, JsError> {
-    let len = r.len()?;
-    let mut out = Vec::with_capacity(len.min(4096));
-    for _ in 0..len {
-        let flag = r.u8()?;
-        let index = r.u16()?;
-        out.push(UpvalueDesc {
-            is_local: flag != 0,
-            index,
-        });
-    }
-    Ok(out)
-}
-
-fn read_handlers(r: &mut Reader<'_>) -> Result<Vec<ExceptionHandler>, JsError> {
-    let len = r.len()?;
-    let mut out = Vec::with_capacity(len.min(4096));
-    for _ in 0..len {
-        out.push(ExceptionHandler {
-            try_start: r.u32()?,
-            try_end: r.u32()?,
-            handler_pc: r.u32()?,
-            catch_reg: r.u8()?,
-            is_finally: r.u8()? != 0,
-        });
-    }
-    Ok(out)
-}
-
-fn read_children(r: &mut Reader<'_>) -> Result<Vec<ChunkId>, JsError> {
-    let len = r.len()?;
-    let mut out = Vec::with_capacity(len.min(4096));
-    for _ in 0..len {
-        let raw = r.u32()?;
-        let nz = core::num::NonZeroU32::new(raw)
-            .ok_or_else(|| corrupt("child chunk id must be nonzero"))?;
-        out.push(ChunkId::new(nz));
-    }
-    Ok(out)
-}
-
+#[optimize(size)]
 fn read_spans(r: &mut Reader<'_>) -> Result<SpanTable, JsError> {
     let words = r.u32()?;
     let origin = r.u32()?;
     let len = r.len()?;
     let runs = r.take(len)?.into();
-    let len = r.len()?;
-    let mut index = Vec::with_capacity(len.min(4096));
-    for _ in 0..len {
-        index.push(Checkpoint {
+    let index = read_vec(r, 4096, |r| {
+        Ok(Checkpoint {
             word: r.u32()?,
             byte: r.u32()?,
             start: r.u32()?,
-        });
-    }
+        })
+    })?;
     Ok(SpanTable {
         words,
         origin,
@@ -389,6 +321,7 @@ fn read_spans(r: &mut Reader<'_>) -> Result<SpanTable, JsError> {
 }
 
 /// Deserializes a chunk serialized by [`serialize_chunk`], validating CRC and bounds.
+#[optimize(size)]
 pub fn deserialize_chunk(bytes: &[u8]) -> Result<ChunkBody, JsError> {
     if bytes.len() < 14 {
         return Err(corrupt("swapped chunk is shorter than header"));
@@ -413,11 +346,8 @@ pub fn deserialize_chunk(bytes: &[u8]) -> Result<ChunkBody, JsError> {
         return Err(corrupt("truncated swapped chunk payload"));
     }
     let payload = &bytes[payload_start..payload_end];
-    let stored_crc = {
-        let mut crc_bytes = [0u8; 4];
-        crc_bytes.copy_from_slice(&bytes[payload_end..total]);
-        u32::from_le_bytes(crc_bytes)
-    };
+    let mut tail = Reader::new(&bytes[payload_end..]);
+    let stored_crc = tail.u32()?;
     if crc32(payload) != stored_crc {
         return Err(corrupt("swapped chunk CRC mismatch"));
     }
@@ -429,6 +359,7 @@ pub fn deserialize_chunk(bytes: &[u8]) -> Result<ChunkBody, JsError> {
 
 /// Evicts a resident chunk into `store` when it is large enough and none of `frames` runs it.
 /// Those hold addresses into its code, and they are the only record of what is running.
+#[optimize(size)]
 pub fn evict_chunk(
     chunks: &mut ChunkArena,
     frames: &[CallFrame],
@@ -533,6 +464,7 @@ fn verify_restored_constants(body: &ChunkBody, roots: &[Value]) -> Result<(), Js
 }
 
 /// Restores a swapped chunk from `store`, returning `InternalError` on missing or corrupt data.
+#[optimize(size)]
 pub fn restore_chunk(
     chunks: &mut ChunkArena,
     id: ChunkId,

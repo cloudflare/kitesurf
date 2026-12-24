@@ -55,9 +55,8 @@ fn inherits_default_has_instance(vm: &Vm, constructor: Value) -> bool {
             return true;
         }
         let header = vm.heap.header(id);
-        let replaced = crate::builtins::object::own_entry(vm, id, handler).is_some();
         let function = matches!(header.kind, ObjectKind::Closure | ObjectKind::NativeFn);
-        if !function || replaced {
+        if !function || crate::builtins::object::own_entry(vm, id, handler).is_some() {
             return false;
         }
         current = header.proto;

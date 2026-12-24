@@ -4,6 +4,17 @@
 
 //! ArrayBuffer, SharedArrayBuffer, and TypedArray builtins.
 
+macro_rules! value_getter {
+    ($name:ident, |$vm:ident, $host:ident, $this:ident| $body:expr) => {
+        pub(super) fn $name(v: &mut Vm, h: HostRef<'_>, t: Value, _: &[Value]) -> R<Value> {
+            let $vm = v;
+            let $host = h;
+            let $this = t;
+            $body
+        }
+    };
+}
+
 pub mod view;
 
 mod buffer;
@@ -14,100 +25,64 @@ mod methods;
 use buffer::*;
 use methods::*;
 
-use super::object::{define_data, get_global, set_function_meta};
-use super::symbol::{SYMBOL_ITERATOR, SYMBOL_SPECIES, SYMBOL_TO_STRING_TAG};
+use super::array::install_species_getter;
+use super::meta::{MethodImpl, MethodSpec, define_method_native, install_methods};
+use super::object::define_data;
+use super::symbol::{SYMBOL_ITERATOR, SYMBOL_TO_STRING_TAG};
 use super::typed_array_ops::TypedArrayKind as Kind;
 use crate::atom::Atom;
 use crate::shape::PropertyFlags;
-use crate::builtins::{
-    FALSE, R, TRUE, arg, ctor, fresh_object, method, set_prop, sval, to_bool, to_text, with_roots,
-};
-use crate::heap::{ObjectKind, SlabClass};
+use crate::builtins::{FALSE, R, TRUE, arg, ctor, method, set_prop, sval, to_bool, to_text, with_roots};
+use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ObjectId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property};
 use view::{
-    TAG_AB, TAG_SAB, TAG_TA, define_getter, dict_proto, install_data_view, install_getter_atom, re,
-    ta_at, ta_buffer, ta_byte_length, ta_byte_offset, ta_checked, ta_fill, ta_length, ta_reverse,
-    ta_reversed, ta_slice, tag_ctor, te,
+    TAG_AB, TAG_SAB, TAG_TA, define_getter, dict_proto, install_data_view, install_getter_atom,
+    install_method_with_length, lock_ctor_prototype, re, ta_at, ta_buffer, ta_byte_length,
+    ta_byte_offset, ta_checked, ta_fill, ta_length, ta_reverse, ta_reversed, ta_slice, tag_ctor,
+    te,
 };
+
+type HostRef<'a> = &'a mut dyn HostHooks<Vm>;
 
 const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 
 const DETACHED: &str = "detached ArrayBuffer";
 
+/// Constructor name and function for each kind, in installation order.
+const KIND_SPECS: [(&str, Kind, NativeFnPtr); 12] = [
+    ("Int8Array", Kind::Int8, int8_array_ctor),
+    ("Uint8Array", Kind::Uint8, uint8_array_ctor),
+    (
+        "Uint8ClampedArray",
+        Kind::Uint8Clamped,
+        uint8_clamped_array_ctor,
+    ),
+    ("Int16Array", Kind::Int16, int16_array_ctor),
+    ("Uint16Array", Kind::Uint16, uint16_array_ctor),
+    ("Int32Array", Kind::Int32, int32_array_ctor),
+    ("Uint32Array", Kind::Uint32, uint32_array_ctor),
+    ("Float16Array", Kind::Float16, float16_array_ctor),
+    ("Float32Array", Kind::Float32, float32_array_ctor),
+    ("Float64Array", Kind::Float64, float64_array_ctor),
+    ("BigInt64Array", Kind::BigInt64, big_int64_array_ctor),
+    ("BigUint64Array", Kind::BigUint64, big_uint64_array_ctor),
+];
+
 fn kind_name(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Int8 => "Int8Array",
-        Kind::Uint8 => "Uint8Array",
-        Kind::Uint8Clamped => "Uint8ClampedArray",
-        Kind::Int16 => "Int16Array",
-        Kind::Uint16 => "Uint16Array",
-        Kind::Int32 => "Int32Array",
-        Kind::Uint32 => "Uint32Array",
-        Kind::Float16 => "Float16Array",
-        Kind::Float32 => "Float32Array",
-        Kind::Float64 => "Float64Array",
-        Kind::BigInt64 => "BigInt64Array",
-        Kind::BigUint64 => "BigUint64Array",
-    }
+    KIND_SPECS
+        .iter()
+        .find(|spec| spec.1 == kind)
+        .map_or("", |spec| spec.0)
 }
 
-fn ta_intrinsic_ctor(_vm: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, _: &[Value]) -> R<Value> {
+fn ta_intrinsic_ctor(_vm: &mut Vm, _: HostRef<'_>, _: Value, _: &[Value]) -> R<Value> {
     Err(te("%TypedArray% is not directly constructible"))
 }
 
-fn ta_species_getter(_: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
-    Ok(this)
-}
-
-fn ab_species_getter(_: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
-    Ok(this)
-}
-
-fn install_species_getter(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    ctor_value: Value,
-    getter_func: NativeFnPtr,
-) {
-    let species_atom = Atom::from_symbol(SYMBOL_SPECIES);
-    let species_getter = vm.register_native(species_atom, getter_func);
-    set_function_meta(vm, species_getter, "get [Symbol.species]", 0);
-    if let Some(object_value) = get_global(vm, "Object") {
-        let get_atom = vm.atoms.intern("get");
-        let configurable_atom = vm.atoms.intern("configurable");
-        let desc_id = fresh_object(
-            vm,
-            ObjectKind::Ordinary,
-            SlabClass::Class0,
-            ShapeId::EMPTY,
-            vm.intrinsics.object_proto,
-        );
-        let desc = Value::from_object(desc_id);
-        let _ = define_data(
-            vm,
-            desc_id,
-            get_atom,
-            species_getter,
-            PropertyFlags::DEFAULT,
-        );
-        let _ = define_data(vm, desc_id, configurable_atom, TRUE, PropertyFlags::DEFAULT);
-        let define_property_atom = vm.atoms.intern("defineProperty");
-        if let Ok(define_property) = get_property(vm, host, object_value, define_property_atom) {
-            let species_key = Value::from_symbol(SYMBOL_SPECIES);
-            let _ = vm.call_value(
-                define_property,
-                object_value,
-                &[ctor_value, species_key, desc],
-                host,
-            );
-        }
-    }
-}
-
-fn ta_to_string_tag(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
+fn ta_to_string_tag(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     let Some(id) = this.as_object() else {
         return Ok(Value::UNDEFINED);
     };
@@ -124,29 +99,24 @@ fn ta_to_string_tag(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, this: Value, _: &[Va
     }
 }
 
-fn ta_make_iterator(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, kind: i32) -> R<Value> {
+fn ta_make_iterator(vm: &mut Vm, host: HostRef<'_>, this: Value, kind: i32) -> R<Value> {
     ta_checked(vm, this)?;
     super::array::create_array_iterator(vm, host, this, kind)
 }
 
-fn ta_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
+fn ta_keys(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     ta_make_iterator(vm, host, this, 0)
 }
 
-fn ta_values(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
+fn ta_values(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     ta_make_iterator(vm, host, this, 1)
 }
 
-fn ta_entries(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _: &[Value]) -> R<Value> {
+fn ta_entries(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     ta_make_iterator(vm, host, this, 2)
 }
 
-fn ta_to_locale_string(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
+fn ta_to_locale_string(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = ta_checked(vm, this)?;
     let len = parts.view.length;
     if len == 0 {
@@ -195,7 +165,7 @@ enum CbMode {
 
 fn run_reduce(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     this: Value,
     len: u32,
     callback: Value,
@@ -206,6 +176,7 @@ fn run_reduce(
     if !has_init && len == 0 {
         return Err(te("Reduce of empty typed array with no initial value"));
     }
+    let step: i64 = if reverse { -1 } else { 1 };
     let mut index: i64 = if has_init {
         if reverse { i64::from(len) - 1 } else { 0 }
     } else if reverse {
@@ -219,11 +190,8 @@ fn run_reduce(
         get_iter_value(vm, host, this, if reverse { len - 1 } else { 0 })?
     };
     vm.root_temp(acc);
-    while if reverse {
-        index >= 0
-    } else {
-        index < i64::from(len)
-    } {
+    let limit = if reverse { -1 } else { i64::from(len) };
+    while index != limit {
         let k = index as u32;
         let value = get_iter_value(vm, host, this, k)?;
         vm.root_temp(value);
@@ -231,14 +199,14 @@ fn run_reduce(
         let next = vm.call_value(callback, Value::UNDEFINED, &[acc, value, key, this], host)?;
         vm.root_temp(next);
         acc = next;
-        index += if reverse { -1 } else { 1 };
+        index += step;
     }
     Ok(acc)
 }
 
 fn run_predicate(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     this: Value,
     len: u32,
     callback: Value,
@@ -246,12 +214,14 @@ fn run_predicate(
     mode: CbMode,
 ) -> R<Value> {
     let reverse = matches!(mode, CbMode::FindLast | CbMode::FindLastIndex);
-    let indices: Box<dyn Iterator<Item = u32>> = if reverse {
-        Box::new((0..len).rev())
+    let (mut cursor, limit, step) = if reverse {
+        (i64::from(len) - 1, -1, -1)
     } else {
-        Box::new(0..len)
+        (0, i64::from(len), 1)
     };
-    for index in indices {
+    while cursor != limit {
+        let index = cursor as u32;
+        cursor += step;
         let value = get_iter_value(vm, host, this, index)?;
         vm.root_temp(value);
         let key = Value::from_number(f64::from(index));
@@ -283,10 +253,12 @@ fn is_sloppy_closure(vm: &Vm, value: Value) -> bool {
     if header.kind != ObjectKind::Closure {
         return false;
     }
-    let Some(data) = vm.heap.closures.get_raw(header.payload as u32) else {
-        return false;
-    };
-    let Some(chunk) = data.chunk else {
+    let Some(chunk) = vm
+        .heap
+        .closures
+        .get_raw(header.payload as u32)
+        .and_then(|data| data.chunk)
+    else {
         return false;
     };
     !vm.chunks
@@ -307,7 +279,7 @@ fn callback_this(vm: &Vm, callback: Value, this_arg: Value) -> Value {
 
 fn ta_callback(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     this: Value,
     args: &[Value],
     mode: CbMode,
@@ -415,15 +387,17 @@ ta_callbacks! {
     ta_reduce_right => ReduceRight;
 }
 
+#[optimize(size)]
 fn tag_proto(vm: &mut Vm, proto: ObjectId, name: &str) {
     let atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     let tag = sval(vm, name);
     let _ = define_data(vm, proto, atom, tag, PropertyFlags::CONFIGURABLE);
 }
 
+#[optimize(size)]
 fn install_ta_ctor(
     vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
+    host: HostRef<'_>,
     name: &str,
     kind: Kind,
     func: NativeFnPtr,
@@ -444,15 +418,8 @@ fn install_ta_ctor(
         let mut header = vm.heap.header(ctor_object);
         header.proto = Some(ta_ctor);
         vm.heap.set_header(ctor_object, &header);
-        let proto_atom = crate::atom::Atom::PROTOTYPE;
-        let _ = define_data(
-            vm,
-            ctor_object,
-            proto_atom,
-            Value::from_object(proto),
-            PropertyFlags::NONE,
-        );
     }
+    lock_ctor_prototype(vm, ctor_value, proto);
     set_prop(
         vm,
         host,
@@ -480,6 +447,7 @@ macro_rules! external_guards {
                 $orig(vm, host, this, args)
             }
         )+
+        const TA_METHODS: &[MethodSpec] = &[$(MethodSpec::direct($name, $wrap)),+];
     };
 }
 
@@ -517,6 +485,7 @@ external_guards! {
 }
 
 /// Installs ArrayBuffer, SharedArrayBuffer, DataView, and all TypedArrays.
+#[optimize(size)]
 pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let base = vm.enter_roots();
     let mut host = crate::DefaultHost;
@@ -532,17 +501,11 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     if vm.proposals {
         define_getter(vm, ab_proto, "immutable", ab_immutable);
     }
-    view::install_method_with_length(vm, ab_value, "slice", ab_slice, 2);
+    install_method_with_length(vm, ab_value, "slice", ab_slice, 2);
     method(vm, &mut host, ab_value, "resize", ab_resize);
     method(vm, &mut host, ab_value, "transfer", ab_transfer);
     if vm.proposals {
-        view::install_method_with_length(
-            vm,
-            ab_value,
-            "sliceToImmutable",
-            ab_slice_to_immutable,
-            2,
-        );
+        install_method_with_length(vm, ab_value, "sliceToImmutable", ab_slice_to_immutable, 2);
     }
     method(
         vm,
@@ -564,11 +527,8 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     intrinsics.array_buffer_ctor = ab_ctor_value.as_object();
     tag_ctor(vm, ab_ctor_value, TAG_AB);
     set_prop(vm, &mut host, ab_value, "constructor", ab_ctor_value);
-    if let Some(id) = ab_ctor_value.as_object() {
-        let atom = crate::atom::Atom::PROTOTYPE;
-        let _ = define_data(vm, id, atom, ab_value, PropertyFlags::NONE);
-    }
-    install_species_getter(vm, &mut host, ab_ctor_value, ab_species_getter);
+    lock_ctor_prototype(vm, ab_ctor_value, ab_proto);
+    install_species_getter(vm, &mut host, ab_ctor_value);
     method(vm, &mut host, ab_ctor_value, "isView", ab_is_view);
 
     let sab_proto = dict_proto(vm, object_proto);
@@ -589,11 +549,8 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     intrinsics.shared_array_buffer_ctor = sab_ctor_value.as_object();
     tag_ctor(vm, sab_ctor_value, TAG_SAB);
     set_prop(vm, &mut host, sab_value, "constructor", sab_ctor_value);
-    if let Some(id) = sab_ctor_value.as_object() {
-        let atom = crate::atom::Atom::PROTOTYPE;
-        let _ = define_data(vm, id, atom, sab_value, PropertyFlags::NONE);
-    }
-    install_species_getter(vm, &mut host, sab_ctor_value, ab_species_getter);
+    lock_ctor_prototype(vm, sab_ctor_value, sab_proto);
+    install_species_getter(vm, &mut host, sab_ctor_value);
 
     let ta_proto = dict_proto(vm, object_proto);
     let ta_value = Value::from_object(ta_proto);
@@ -608,41 +565,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         "get [Symbol.toStringTag]",
         ta_to_string_tag,
     );
-    let methods: [(&str, NativeFnPtr); 30] = [
-        ("at", ta_at_x),
-        ("set", ta_set_x),
-        ("subarray", ta_subarray_x),
-        ("slice", ta_slice_x),
-        ("fill", ta_fill_x),
-        ("copyWithin", ta_copyin_x),
-        ("reverse", ta_reverse_x),
-        ("sort", ta_sort_x),
-        ("indexOf", ta_index_of_x),
-        ("lastIndexOf", ta_rindex_x),
-        ("includes", ta_includes_x),
-        ("join", ta_join_x),
-        ("toLocaleString", ta_to_locale_string_x),
-        ("map", ta_map_x),
-        ("filter", ta_filter_x),
-        ("reduce", ta_reduce_x),
-        ("reduceRight", ta_reduce_right_x),
-        ("forEach", ta_for_each_x),
-        ("every", ta_every_x),
-        ("some", ta_some_x),
-        ("find", ta_find_x),
-        ("findIndex", ta_find_index_x),
-        ("findLast", ta_find_last_x),
-        ("findLastIndex", ta_find_last_index_x),
-        ("toReversed", ta_reversed_x),
-        ("toSorted", ta_to_sorted_x),
-        ("with", ta_with_x),
-        ("keys", ta_keys_x),
-        ("values", ta_values_x),
-        ("entries", ta_entries_x),
-    ];
-    for (name, func) in methods {
-        method(vm, &mut host, ta_value, name, func);
-    }
+    install_methods(vm, &mut host, ta_value, TA_METHODS);
     let values_atom = vm.atoms.intern("values");
     if let Ok(values_fn) = get_property(vm, &mut host, ta_value, values_atom) {
         let _ = define_data(
@@ -665,42 +588,22 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         }
     }
     let ta_ctor_atom = vm.atoms.intern("TypedArray");
-    let ta_ctor_value = vm.register_native(ta_ctor_atom, ta_intrinsic_ctor);
-    set_function_meta(vm, ta_ctor_value, "TypedArray", 0);
-    let Some(ta_ctor) = ta_ctor_value.as_object() else {
+    let imp = MethodImpl::Direct(ta_intrinsic_ctor);
+    let Some(ta_ctor) = define_method_native(vm, ta_ctor_atom, "TypedArray", imp, 0) else {
         vm.exit_roots(base);
         return;
     };
-    let proto_atom = crate::atom::Atom::PROTOTYPE;
-    let _ = define_data(vm, ta_ctor, proto_atom, ta_value, PropertyFlags::NONE);
+    let ta_ctor_value = Value::from_object(ta_ctor);
+    lock_ctor_prototype(vm, ta_ctor_value, ta_proto);
     let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
     let _ = define_data(vm, ta_proto, ctor_atom, ta_ctor_value, METHOD_FLAGS);
-    install_species_getter(vm, &mut host, ta_ctor_value, ta_species_getter);
-    let _ = ta_ctor;
+    install_species_getter(vm, &mut host, ta_ctor_value);
     method(vm, &mut host, ta_ctor_value, "from", ta_from);
     method(vm, &mut host, ta_ctor_value, "of", ta_of);
 
-    let specs: [(&str, Kind, NativeFnPtr); 12] = [
-        ("Int8Array", Kind::Int8, int8_array_ctor),
-        ("Uint8Array", Kind::Uint8, uint8_array_ctor),
-        (
-            "Uint8ClampedArray",
-            Kind::Uint8Clamped,
-            uint8_clamped_array_ctor,
-        ),
-        ("Int16Array", Kind::Int16, int16_array_ctor),
-        ("Uint16Array", Kind::Uint16, uint16_array_ctor),
-        ("Int32Array", Kind::Int32, int32_array_ctor),
-        ("Uint32Array", Kind::Uint32, uint32_array_ctor),
-        ("Float16Array", Kind::Float16, float16_array_ctor),
-        ("Float32Array", Kind::Float32, float32_array_ctor),
-        ("Float64Array", Kind::Float64, float64_array_ctor),
-        ("BigInt64Array", Kind::BigInt64, big_int64_array_ctor),
-        ("BigUint64Array", Kind::BigUint64, big_uint64_array_ctor),
-    ];
     let mut protos = [None; 12];
     let mut ctors = [None; 12];
-    for (name, kind, func) in specs {
+    for (name, kind, func) in KIND_SPECS {
         let (proto, ctor) = install_ta_ctor(vm, &mut host, name, kind, func, ta_proto, ta_ctor);
         protos[kind.code() as usize] = Some(proto);
         ctors[kind.code() as usize] = ctor;
@@ -919,6 +822,37 @@ mod tests {
              out = [error instanceof TypeError, dv.getUint8(0)].join(','); } out",
             "true,0",
         );
+    }
+
+    #[test]
+    fn builtin_functions_are_not_constructors() {
+        let source = r#"
+            var targets = [
+              ArrayBuffer.prototype,
+              SharedArrayBuffer.prototype,
+              DataView.prototype,
+              Object.getPrototypeOf(Int8Array.prototype),
+              Atomics,
+            ];
+            var bad = [];
+            for (var target of targets) {
+              for (var key of Reflect.ownKeys(target)) {
+                if (key === "constructor") continue;
+                var desc = Object.getOwnPropertyDescriptor(target, key);
+                for (var fn of [desc.value, desc.get, desc.set]) {
+                  if (typeof fn !== "function") continue;
+                  try {
+                    Reflect.construct(Object, [], fn);
+                    bad.push(String(key));
+                  } catch (e) {
+                    if (!(e instanceof TypeError)) bad.push(String(key));
+                  }
+                }
+              }
+            }
+            bad.join(",");
+        "#;
+        check(source, "");
     }
 }
 

@@ -9,7 +9,7 @@ mod formatter;
 #[cfg(test)]
 mod gaps_tests;
 mod misc;
-mod number_format;
+pub(crate) mod number_format;
 mod parts;
 #[cfg(test)]
 mod reuse_tests;
@@ -18,6 +18,7 @@ mod tables;
 use std::rc::Rc;
 
 use crate::atom::Atom;
+use crate::builtins::meta::{MethodImpl, MethodSpec, define_method_native, install_methods, set_flags};
 use crate::builtins::object::{add_accessor, add_method, define_data, own_entry};
 use crate::builtins::symbol::SYMBOL_TO_STRING_TAG;
 #[rustfmt::skip] use crate::builtins::{FALSE, R, TRUE, arg, err, fresh_object, make_array_owned, sval, to_bool, to_num, to_text, with_roots};
@@ -150,13 +151,8 @@ pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
     Ok((id, vm.heap.strings.to_rust_string_lossy(state)))
 }
 #[rustfmt::skip] pub(super) fn make_native(vm: &mut Vm, func: NativeFnPtr, name: &str, length: u32) -> Value {
-    let atom = if name.is_empty() { vm.atoms.intern("") } else { vm.atoms.intern(name) };
-    let value = vm.register_native(atom, func);
-    if let Some(id) = value.as_object() {
-        let mut header = vm.heap.header(id); header.flags &= !FLAG_CTOR;
-        header.flags |= super::meta::FLAG_NON_CONSTRUCTIBLE; vm.heap.set_header(id, &header);
-    }
-    crate::builtins::object::set_function_meta(vm, value, name, length); value
+    let atom = vm.atoms.intern(name);
+    define_method_native(vm, atom, name, MethodImpl::Direct(func), length).map_or(Value::UNDEFINED, Value::from_object)
 }
 /// Returns the one function object for `func` that all instances share.
 pub(super) fn shared_native(vm: &mut Vm, func: NativeFnPtr, name: &str, length: u32) -> Value {
@@ -198,8 +194,7 @@ pub(super) fn make_bound_function(
     if let Some(id) = native.as_object() {
         let atom = crate::atom::Atom::PROTOTYPE;
         let _ = define_data(vm, id, atom, Value::from_object(proto), PropertyFlags::NONE);
-        let mut header = vm.heap.header(id);
-        header.flags |= FLAG_CTOR; header.flags &= !super::meta::FLAG_NON_CONSTRUCTIBLE; vm.heap.set_header(id, &header);
+        set_flags(vm, native, FLAG_CTOR);
     }
     add_to_intl(vm, intl, name, native); native
 }
@@ -877,57 +872,17 @@ const OPTION_KEYS: &[&str] = &[
 #[rustfmt::skip] fn date_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { date_locale_string(vm, host, this, args, "full") }
 #[rustfmt::skip] fn date_to_locale_date_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { date_locale_string(vm, host, this, args, "date") }
 #[rustfmt::skip] fn date_to_locale_time_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { date_locale_string(vm, host, this, args, "time") }
-#[rustfmt::skip] fn number_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let number = this.as_f64().or_else(|| crate::builtins::number::boxed_number_value(vm, this))
-        .ok_or_else(|| err(ErrorKind::TypeError, "Number.prototype.toLocaleString called on non-Number"))?;
-    format_with_intl_number_format(vm, host, Value::from_number(number), args)
-}
 #[rustfmt::skip] fn intrinsic_intl_ctor(vm: &mut Vm, hidden: &str) -> Option<Value> {
     let atom = vm.atoms.intern(hidden);
     vm.global_binding(atom).map(|binding| binding.value)
 }
-
-/// Formats `value` (Number or BigInt) with the intrinsic `Intl.NumberFormat`.
-#[rustfmt::skip] pub(crate) fn format_with_intl_number_format(
-    vm: &mut Vm,
-    host: Host<'_>,
-    value: Value,
-    args: &[Value],
-) -> R<Value> {
-    if let Some(ctor) = intrinsic_intl_ctor(vm, "__ks_intl_number_format")
-        && ctor.as_object().is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Host)
-    {
-        return with_roots(vm, |vm| {
-            vm.root_temp(ctor);
-            vm.root_temp(value);
-            let locales = arg(args, 0);
-            let options = arg(args, 1);
-            vm.root_temp(locales);
-            vm.root_temp(options);
-            let formatter = vm.call_value(ctor, Value::UNDEFINED, &[locales, options], host)?;
-            vm.root_temp(formatter);
-            let format = get_prop(vm, host, formatter, "format")?;
-            vm.root_temp(format);
-            vm.call_value(format, formatter, &[value], host)
-        });
-    }
-    with_roots(vm, |vm| {
-        vm.root_temp(value);
-        let locales = arg(args, 0);
-        let options = arg(args, 1);
-        vm.root_temp(locales);
-        vm.root_temp(options);
-        number_format::to_locale_string(vm, host, value, locales, options)
-    })
-}
 #[rustfmt::skip] fn install_locale_string_overrides(vm: &mut Vm) {
-    if let Some(number) = get_global_value(vm, "Number") && let Some(proto) = get_prop(vm, &mut crate::DefaultHost, number, "prototype").ok().and_then(Value::as_object) {
-        add_method(vm, Value::from_object(proto), "toLocaleString", number_to_locale_string, 0);
-    }
     if let Some(date) = get_global_value(vm, "Date") && let Some(proto) = get_prop(vm, &mut crate::DefaultHost, date, "prototype").ok().and_then(Value::as_object) {
-        add_method(vm, Value::from_object(proto), "toLocaleString", date_to_locale_string, 0);
-        add_method(vm, Value::from_object(proto), "toLocaleDateString", date_to_locale_date_string, 0);
-        add_method(vm, Value::from_object(proto), "toLocaleTimeString", date_to_locale_time_string, 0);
+        install_methods(vm, &mut crate::DefaultHost, Value::from_object(proto), &[
+            MethodSpec::named("toLocaleString", date_to_locale_string, 0),
+            MethodSpec::named("toLocaleDateString", date_to_locale_date_string, 0),
+            MethodSpec::named("toLocaleTimeString", date_to_locale_time_string, 0),
+        ]);
     }
 }
 
@@ -935,23 +890,27 @@ const OPTION_KEYS: &[&str] = &[
 #[rustfmt::skip] pub fn install_intl_builtins(vm: &mut Vm) {
     let _scope = super::meta::InstallScope::enter();
     let intl_id = new_object(vm, object_proto(vm)); let intl = Value::from_object(intl_id); vm.root_temp(intl);
-    add_method(vm, intl, "getCanonicalLocales", get_canonical_locales, 1);
-    add_method(vm, intl, "supportedValuesOf", supported_values_of, 1);
+    install_methods(vm, &mut crate::DefaultHost, intl, &[
+        MethodSpec::named("getCanonicalLocales", get_canonical_locales, 1),
+        MethodSpec::named("supportedValuesOf", supported_values_of, 1),
+    ]);
     define_to_string_tag(vm, intl_id, "Intl");
     let locale_proto = super::alloc_proto(vm, object_proto(vm)); vm.root_temp(Value::from_object(locale_proto));
     let locale_ctor_value = install_constructor(vm, intl, "Locale", locale_ctor, locale_proto, 1);
     define_proto_constructor(vm, locale_proto, locale_ctor_value);
     let proto_value = Value::from_object(locale_proto);
-    add_method(vm, proto_value, "toString", locale_to_string, 0);
-    add_method(vm, proto_value, "maximize", locale_maximize, 0);
-    add_method(vm, proto_value, "minimize", locale_minimize, 0);
-    add_method(vm, proto_value, "getCalendars", locale_get_calendars, 0);
-    add_method(vm, proto_value, "getCollations", locale_get_collations, 0);
-    add_method(vm, proto_value, "getHourCycles", locale_get_hour_cycles, 0);
-    add_method(vm, proto_value, "getNumberingSystems", locale_get_numbering_systems, 0);
-    add_method(vm, proto_value, "getTextInfo", locale_get_text_info, 0);
-    add_method(vm, proto_value, "getTimeZones", locale_get_time_zones, 0);
-    add_method(vm, proto_value, "getWeekInfo", locale_get_week_info, 0);
+    install_methods(vm, &mut crate::DefaultHost, proto_value, &[
+        MethodSpec::named("toString", locale_to_string, 0),
+        MethodSpec::named("maximize", locale_maximize, 0),
+        MethodSpec::named("minimize", locale_minimize, 0),
+        MethodSpec::named("getCalendars", locale_get_calendars, 0),
+        MethodSpec::named("getCollations", locale_get_collations, 0),
+        MethodSpec::named("getHourCycles", locale_get_hour_cycles, 0),
+        MethodSpec::named("getNumberingSystems", locale_get_numbering_systems, 0),
+        MethodSpec::named("getTextInfo", locale_get_text_info, 0),
+        MethodSpec::named("getTimeZones", locale_get_time_zones, 0),
+        MethodSpec::named("getWeekInfo", locale_get_week_info, 0),
+    ]);
     add_accessor(vm, proto_value, "baseName", Some(locale_base_name), None);
     add_accessor(vm, proto_value, "language", Some(locale_lang_prop), None);
     add_accessor(vm, proto_value, "script", Some(locale_script_prop), None);

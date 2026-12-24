@@ -43,10 +43,11 @@ pub(crate) fn native_slot_get(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let Some(kind) = args.get(1).and_then(|value| value.as_i32()) else {
-        return Ok(Value::UNDEFINED);
-    };
-    let Some(atom) = slot_atom(vm, kind) else {
+    let Some(atom) = args
+        .get(1)
+        .and_then(|v| v.as_i32())
+        .and_then(|k| slot_atom(vm, k))
+    else {
         return Ok(Value::UNDEFINED);
     };
     let Some(id) = args.first().and_then(|value| receiver_object(vm, *value)) else {
@@ -61,17 +62,20 @@ pub(crate) fn native_slot_set(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let Some(kind) = args.get(1).and_then(|value| value.as_i32()) else {
-        return Err(JsError::new(ErrorKind::TypeError, "invalid slot kind"));
-    };
-    let Some(id) = args.first().and_then(|value| receiver_object(vm, *value)) else {
-        return Err(JsError::new(
-            ErrorKind::TypeError,
-            "slot receiver is not an object",
-        ));
-    };
-    let value = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-    write_slot(vm, id, kind, value)?;
+    let kind = args
+        .get(1)
+        .and_then(|value| value.as_i32())
+        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "invalid slot kind"))?;
+    let id = args
+        .first()
+        .and_then(|value| receiver_object(vm, *value))
+        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "slot receiver is not an object"))?;
+    write_slot(
+        vm,
+        id,
+        kind,
+        args.get(2).copied().unwrap_or(Value::UNDEFINED),
+    )?;
     Ok(Value::UNDEFINED)
 }
 

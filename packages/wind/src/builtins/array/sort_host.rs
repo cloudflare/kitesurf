@@ -110,6 +110,35 @@ fn collect_dense(vm: &mut Vm, target: Value, len: u64) -> R<Option<(Vec<Value>, 
     Ok(Some((values, undefined_count)))
 }
 
+/// Collects rooted defined values plus the count of `undefined` entries.
+pub(super) fn collect_sortable(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: Value,
+    len: u64,
+    skip_holes: bool,
+) -> R<(Vec<Value>, u64)> {
+    let mut values: Vec<Value> = Vec::with_capacity(len.min(4096) as usize);
+    let mut undefined_count: u64 = 0;
+    for index in 0..len {
+        let found = if skip_holes {
+            present_at(vm, host, source, index)?
+        } else {
+            Some(get_at(vm, host, source, index)?)
+        };
+        let Some(value) = found else {
+            continue;
+        };
+        if value.is_undefined() {
+            undefined_count += 1;
+        } else {
+            vm.root_temp(value);
+            values.push(value);
+        }
+    }
+    Ok((values, undefined_count))
+}
+
 /// Sorts rooted values, none of them undefined, in the order in which V8 compares them.
 pub(super) fn sort_defined_values(
     vm: &mut Vm,
@@ -157,9 +186,11 @@ fn sort_primitives_by_text(
         entries.push((sort_text(vm, host, value)?, value));
     }
     let strings = &vm.heap.strings;
-    entries.sort_by(|left, right| array_ops::str_cmp(strings, left.0, right.0));
-    for (slot, (_, value)) in values.iter_mut().zip(entries) {
-        *slot = value;
+    let order = array_ops::sort_indices_stable(entries.len(), |left, right| {
+        array_ops::str_cmp(strings, entries[left].0, entries[right].0)
+    });
+    for (slot, &index) in values.iter_mut().zip(&order) {
+        *slot = entries[index].1;
     }
     Ok(())
 }

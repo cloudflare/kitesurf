@@ -6,7 +6,7 @@
 
 use super::super::call::{call_ic, construct_ic};
 use super::super::{ExtOutcome, iter};
-use super::{ExtArgs, error_outcome, holder_array_values, read_reg, set_dest};
+use super::{ExtArgs, Step, holder_array_values, read_reg, set_dest};
 use crate::host::HostHooks;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -18,7 +18,7 @@ pub(super) fn call_spread(
     args: ExtArgs,
     construct: bool,
     instr_pc: u32,
-) -> ExtOutcome {
+) -> Step {
     let callee = read_reg(vm, base, args.reg0());
     let receiver = if construct {
         Value::UNDEFINED
@@ -29,26 +29,18 @@ pub(super) fn call_spread(
         let holder = read_reg(vm, base, args.b0());
         holder_array_values(vm, holder)
     } else {
-        match iter::spread_arguments(vm, host, base, args.b0(), args.b1()) {
-            Ok(values) => values,
-            Err(error) => return error_outcome(vm, instr_pc, error),
-        }
+        iter::spread_arguments(vm, host, base, args.b0(), args.b1())?
     };
     if let Some(outcome) = call_in_window(vm, host, base, args, construct, &flattened, instr_pc) {
-        return outcome;
+        return Ok(outcome);
     }
     let result = if construct {
         super::super::call::construct_value(vm, host, callee, &flattened)
     } else {
         vm.call_value(callee, receiver, &flattened, host)
     };
-    match result {
-        Ok(value) => {
-            set_dest(vm, base + usize::from(args.reg0()), value);
-            ExtOutcome::Continue
-        }
-        Err(error) => error_outcome(vm, instr_pc, error),
-    }
+    set_dest(vm, base + usize::from(args.reg0()), result?);
+    Ok(ExtOutcome::Continue)
 }
 
 /// Puts the arguments where a call without spread has them. The callee then runs in the current

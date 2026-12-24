@@ -7,10 +7,13 @@
 use smallvec::SmallVec;
 
 use super::ast::{
-    ClassAst, ClassElementAst, ClassId, ExprId, ExprKind, MethodKind, PropKey, StmtId, StmtKind,
+    ClassAst, ClassElementAst, ClassId, ExprId, ExprKind, MethodKind, PropKey, Range, StmtId,
+    StmtKind,
 };
+use super::decl_scope::{self, ScopeKind};
+use super::expr::{MethodModifiers, is_property_key_start, method_arity};
 use super::lexer::{Kw, Punct, TokenKind};
-use super::stmt::{MethodOptions, ParamArity};
+use super::stmt::MethodOptions;
 use super::{Parser, ScopeEnter};
 use crate::atom::Atom;
 use crate::parser::PError as JsError;
@@ -21,19 +24,6 @@ struct PrivateEntry {
     atom: Atom,
     accessor_bits: u8,
     is_static: bool,
-}
-
-fn is_property_key_start(kind: TokenKind) -> bool {
-    matches!(
-        kind,
-        TokenKind::Ident { .. }
-            | TokenKind::PrivateIdent { .. }
-            | TokenKind::Keyword(_)
-            | TokenKind::String
-            | TokenKind::Number { .. }
-            | TokenKind::BigInt
-            | TokenKind::Punct(Punct::LBracket)
-    )
 }
 
 impl Parser<'_> {
@@ -54,7 +44,17 @@ impl Parser<'_> {
         let start = self.expect_kw(Kw::Class)?.start;
         let saved_strict = self.strict;
         self.strict = true;
-        let name = self.parse_class_name(require_name)?;
+        let name = if matches!(self.cur.kind, TokenKind::Ident { .. }) {
+            Some(self.parse_binding_identifier(false)?)
+        } else if require_name {
+            return Err(self.unexpected());
+        } else {
+            None
+        };
+        let scope = self.push_lazy_scope();
+        if let Some((atom, _)) = &name {
+            self.declare_lazy_name(*atom);
+        }
         let heritage = if self.eat_kw(Kw::Extends)? {
             self.push_depth(self.cur.span)?;
             let heritage = self.parse_lhs_expression();
@@ -64,9 +64,11 @@ impl Parser<'_> {
             ExprId::NONE
         };
         let derived = !heritage.is_none();
+        let priv_mark = self.private_uses.len();
         self.expect_punct(Punct::LBrace)?;
-        let elems = self.parse_class_elements(derived)?;
+        let elems = self.parse_class_elements(derived, priv_mark)?;
         let end = self.expect_punct(Punct::RBrace)?.end;
+        self.pop_lazy_scope(scope);
         self.strict = saved_strict;
         let range = self.arena.append_class_elems(elems);
         let span = Span::new(start, end);
@@ -79,25 +81,15 @@ impl Parser<'_> {
         Ok((id, span))
     }
 
-    fn parse_class_name(&mut self, require_name: bool) -> Result<Option<(Atom, Span)>, JsError> {
-        if matches!(self.cur.kind, TokenKind::Ident { .. }) {
-            return Ok(Some(self.parse_binding_identifier(false)?));
-        }
-        if require_name {
-            return Err(self.unexpected());
-        }
-        Ok(None)
-    }
-
     fn parse_class_elements(
         &mut self,
         derived: bool,
+        priv_mark: usize,
     ) -> Result<SmallVec<[ClassElementAst; 4]>, JsError> {
         let mut elems: SmallVec<[ClassElementAst; 4]> = SmallVec::new();
         let mut state = ClassElementState {
             derived,
-            has_constructor: false,
-            private_names: SmallVec::new(),
+            ..ClassElementState::default()
         };
         while !self.at_punct(Punct::RBrace) && !self.at_eof() {
             if self.eat_punct(Punct::Semicolon)? {
@@ -109,6 +101,15 @@ impl Parser<'_> {
         if self.at_eof() {
             return Err(self.unexpected());
         }
+        let mut write = priv_mark;
+        for read in priv_mark..self.private_uses.len() {
+            let entry = self.private_uses[read];
+            if !state.private_names.iter().any(|decl| decl.atom == entry.0) {
+                self.private_uses[write] = entry;
+                write += 1;
+            }
+        }
+        self.private_uses.truncate(write);
         Ok(elems)
     }
 
@@ -135,110 +136,54 @@ impl Parser<'_> {
         let mut is_accessor_field = false;
         if self.at_contextual("accessor") {
             let next = self.peek()?;
-            if !next.line_terminator_before && is_property_key_start(next.kind) {
+            if !next.line_terminator_before && is_property_key_start(next.kind, true) {
                 self.bump()?;
                 is_accessor_field = true;
             }
         }
-        let mut is_async = false;
-        let mut is_generator = false;
-        let mut accessor: Option<MethodKind> = None;
         let method_start = self.cur.span.start;
-        if !is_accessor_field {
-            self.parse_method_modifiers(&mut is_async, &mut is_generator, &mut accessor)?;
-        }
+        let modifiers = if is_accessor_field {
+            MethodModifiers::default()
+        } else {
+            self.parse_method_modifiers(true)?
+        };
         let key = self.parse_class_element_key()?;
-        let has_modifiers = is_async || is_generator || accessor.is_some();
-        if has_modifiers || self.at_punct(Punct::LParen) {
+        if modifiers.has() || self.at_punct(Punct::LParen) {
             if is_accessor_field {
                 return Err(JsError::syntax(
                     "Auto-accessor cannot be a method",
                     self.cur.span,
                 ));
             }
-            let elem = self.finish_class_method(
-                method_start,
-                key,
-                is_static,
-                is_async,
-                is_generator,
-                accessor,
-                state,
-            )?;
-            return Ok(elem);
+            return self.finish_class_method(method_start, key, is_static, modifiers, state);
         }
-        self.finish_class_field(start, key, is_static, is_accessor_field, state)
-    }
-
-    fn parse_method_modifiers(
-        &mut self,
-        is_async: &mut bool,
-        is_generator: &mut bool,
-        accessor: &mut Option<MethodKind>,
-    ) -> Result<(), JsError> {
-        if self.at_contextual("async") {
-            let next = self.peek()?;
-            if !next.line_terminator_before
-                && (is_property_key_start(next.kind)
-                    || matches!(next.kind, TokenKind::Punct(Punct::Star)))
-            {
-                self.bump()?;
-                *is_async = true;
-                if self.at_punct(Punct::Star) {
-                    self.bump()?;
-                    *is_generator = true;
-                }
-            }
-        }
-        if !*is_async
-            && !*is_generator
-            && accessor.is_none()
-            && (self.at_contextual("get") || self.at_contextual("set"))
-        {
-            let next = self.peek()?;
-            if is_property_key_start(next.kind) {
-                let kind = if self.at_contextual("get") {
-                    MethodKind::Get
-                } else {
-                    MethodKind::Set
-                };
-                self.bump()?;
-                *accessor = Some(kind);
-            }
-        }
-        if !*is_async && !*is_generator && accessor.is_none() && self.at_punct(Punct::Star) {
-            self.bump()?;
-            *is_generator = true;
-        }
-        Ok(())
+        self.finish_class_field(key, is_static, is_accessor_field, state)
     }
 
     fn parse_class_element_key(&mut self) -> Result<PropKey, JsError> {
         let token = self.cur;
         if let TokenKind::PrivateIdent { has_escape } = token.kind {
             self.bump()?;
-            let inner = Span::new(token.span.start + 1, token.span.end);
-            let atom = if has_escape {
-                self.intern_ident_span(inner, true)?
-            } else {
-                self.atoms.intern(self.slice(inner))
-            };
-            return Ok(PropKey::Private(atom));
+            return Ok(PropKey::Private(
+                self.intern_private_name(token, has_escape)?,
+            ));
         }
         Ok(self.parse_prop_key()?.key)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish_class_method(
         &mut self,
         start: u32,
         key: PropKey,
         is_static: bool,
-        is_async: bool,
-        is_generator: bool,
-        accessor: Option<MethodKind>,
+        modifiers: MethodModifiers,
         state: &mut ClassElementState,
     ) -> Result<ClassElementAst, JsError> {
+        let MethodModifiers {
+            is_async,
+            is_generator,
+            accessor,
+        } = modifiers;
         self.reject_private_constructor(key)?;
         if !self.at_punct(Punct::LParen) {
             return Err(self.unexpected());
@@ -278,11 +223,7 @@ impl Parser<'_> {
             };
             self.record_private_name(state, atom, bits, is_static, self.cur.span)?;
         }
-        let arity = match kind {
-            MethodKind::Get => ParamArity::Zero,
-            MethodKind::Set => ParamArity::One,
-            _ => ParamArity::Any,
-        };
+        let arity = method_arity(kind);
         let allow_super_call = kind == MethodKind::Constructor && state.derived;
         let func = self.parse_method_function(MethodOptions {
             start,
@@ -303,7 +244,6 @@ impl Parser<'_> {
 
     fn finish_class_field(
         &mut self,
-        start: u32,
         key: PropKey,
         is_static: bool,
         is_accessor: bool,
@@ -335,14 +275,16 @@ impl Parser<'_> {
             self.ctx.await_reserved = self.is_module;
             self.ctx.in_generator = false;
             self.ctx.yield_reserved = true;
+            let scope = self.push_lazy_scope();
+            self.declare_lazy_specials(false);
             let value = self.with_in_allowed(|p| p.parse_assignment_expression());
+            self.pop_lazy_scope(scope);
             self.ctx = outer;
             value?
         } else {
             ExprId::NONE
         };
         self.finish_class_field_terminator()?;
-        let _ = start;
         Ok(ClassElementAst::Field {
             key,
             value,
@@ -395,38 +337,42 @@ impl Parser<'_> {
     }
 
     fn parse_static_block(&mut self, start: u32) -> Result<ClassElementAst, JsError> {
-        self.expect_contextual_token("static")?;
+        self.bump()?;
         let saved = self.enter_function_scope(ScopeEnter {
-            strict: true,
-            is_async: false,
-            is_generator: false,
-            is_arrow: false,
             allow_super: true,
-            allow_super_call: false,
             allow_return: false,
+            bind_arguments: false,
+            ..ScopeEnter::new(true, false, false)
         });
+        self.push_lazy_scope();
         self.ctx.await_reserved = true;
         self.ctx.allow_await = false;
         self.ctx.yield_reserved = true;
         self.ctx.class_init = true;
-        let block = self.parse_block_statement()?;
+        self.var_scopes.push();
+        let block = self.parse_block_statement_unchecked()?;
         let body = match &self.arena.stmt(block).kind {
             StmtKind::Block { body } => *body,
-            _ => super::Range::EMPTY,
+            _ => Range::EMPTY,
         };
         let end = self.arena.stmt(block).span.end;
-        let _ = self.restore_scope(saved);
+        let checked = decl_scope::check_scope_list(
+            &self.arena,
+            self.atoms,
+            self.var_scopes.top_mut(),
+            self.arena.stmt_items(body),
+            Range::EMPTY,
+            &[],
+            true,
+            ScopeKind::TopLevel,
+        );
+        self.var_scopes.pop_boundary();
+        checked?;
+        self.restore_scope(saved, body, false, None);
         Ok(ClassElementAst::StaticBlock {
             body,
             span: Span::new(start, end),
         })
-    }
-
-    fn expect_contextual_token(&mut self, name: &str) -> Result<Span, JsError> {
-        if !self.at_contextual(name) {
-            return Err(self.unexpected());
-        }
-        self.bump()
     }
 
     pub(crate) fn key_is_name(&self, key: PropKey, name: &str) -> bool {
@@ -450,6 +396,7 @@ impl Parser<'_> {
     }
 }
 
+#[derive(Default)]
 struct ClassElementState {
     derived: bool,
     has_constructor: bool,

@@ -10,10 +10,9 @@ use core::cmp::Ordering;
 
 use memchr::{memchr, memrchr};
 
-use data_view::{to_int32, to_uint8_clamp};
+use data_view::{f16_to_f64, f64_to_f16, to_uint8_clamp};
 
-pub use data_view::{f16_to_f64, f64_to_f16};
-
+use crate::builtins::number_ops::to_int32;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::data::{ArrayBufferData, TypedArrayData};
 use crate::value::Value;
@@ -23,7 +22,7 @@ type View = TypedArrayData;
 type Res<T> = Result<T, JsError>;
 
 const DETACHED: &str = "detached ArrayBuffer";
-const OOB: &str = "TypedArray view is out of bounds";
+pub(super) const OOB: &str = "TypedArray view is out of bounds";
 const INVALID_KIND: &str = "invalid TypedArray element kind";
 
 /// Element kind of a TypedArray view; codes are stable indices `0..=11`.
@@ -71,12 +70,8 @@ impl TypedArrayKind {
 
     /// Returns the element size in bytes.
     pub const fn elem_size(self) -> u32 {
-        match self {
-            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
-            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
-            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
-            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
-        }
+        const SIZES: [u32; 12] = [1, 1, 1, 2, 2, 4, 4, 4, 8, 2, 8, 8];
+        SIZES[self as usize]
     }
 
     /// Returns `true` for BigInt64 and BigUint64 views.
@@ -103,11 +98,11 @@ impl TypedElement {
     }
 }
 
-pub(super) fn type_error(message: &'static str) -> JsError {
+pub(super) fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
 }
 
-pub(super) fn range_error(message: &'static str) -> JsError {
+pub(super) fn range_error(message: &str) -> JsError {
     JsError::new(ErrorKind::RangeError, message)
 }
 
@@ -146,7 +141,7 @@ pub(super) fn element_from_bits(kind: TypedArrayKind, raw: u64) -> TypedElement 
     TypedElement::Number(number)
 }
 
-fn number_bits(kind: TypedArrayKind, value: f64) -> Res<u64> {
+pub(super) fn number_bits(kind: TypedArrayKind, value: f64) -> Res<u64> {
     Ok(match kind {
         TypedArrayKind::Int8 | TypedArrayKind::Uint8 => u64::from(to_int32(value) as u8),
         TypedArrayKind::Uint8Clamped => u64::from(to_uint8_clamp(value)),

@@ -24,28 +24,13 @@ use crate::vm::{ELEMENT_ACCESS_WORK, Vm, construct_value_inner, get_property};
 use super::index_key;
 
 /// Returns true when `value` is callable, unwrapping live proxies.
-/// Mirrors `vm::property::is_callable`, which is not reachable from builtins.
 pub(super) fn is_callable(vm: &Vm, value: Value) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
-        return vm
-            .heap
-            .proxies
-            .get_raw(header.payload as u32)
-            .is_some_and(|data| !data.revoked && is_callable(vm, data.target));
-    }
-    matches!(
-        header.kind,
-        ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn
-    ) || (header.kind == ObjectKind::Host && header.flags & crate::heap::FLAG_CALLABLE != 0)
+    proxy::is_callable_value(vm, value)
 }
 
 /// Interns an array index as its property key atom.
-pub(super) fn index_atom<T: Into<u64>>(vm: &mut Vm, index: T) -> Atom {
-    vm.atoms.intern(&index.into().to_string())
+pub(super) fn index_atom(vm: &mut Vm, index: u64) -> Atom {
+    vm.atoms.intern_u64(index)
 }
 
 /// ECMA-262 `ToObject`: wraps primitives in an ordinary object with the
@@ -95,15 +80,11 @@ fn own_has_atom(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
 }
 
 fn own_has_element(vm: &Vm, id: ObjectId, header: ObjHeader, index: u64) -> bool {
-    if let Ok(index) = u32::try_from(index)
-        && crate::vm::arguments::is_mapped(vm, id, index)
-    {
-        return true;
-    }
     let Ok(index) = u32::try_from(index) else {
         return false;
     };
-    if boxed_string::has_character(vm, id, index) {
+    if crate::vm::arguments::is_mapped(vm, id, index) || boxed_string::has_character(vm, id, index)
+    {
         return true;
     }
     header
@@ -140,8 +121,7 @@ pub(super) fn has_at(
             return proxy::proxy_has(vm, host, id, atom);
         }
         if header.kind == ObjectKind::TypedArray {
-            let length_atom = Atom::LENGTH;
-            let value = get_property(vm, host, Value::from_object(id), length_atom)?;
+            let value = get_property(vm, host, Value::from_object(id), Atom::LENGTH)?;
             if let Some(length) = value.as_f64()
                 && (index as f64) < length
             {
@@ -482,13 +462,11 @@ pub(super) fn put_at(
         return Err(err(ErrorKind::TypeError, "cannot set array element"));
     };
     let header = vm.heap.header(id);
-    if matches!(header.kind, ObjectKind::Host | ObjectKind::TypedArray) || is_proxy_header(header) {
-        return match crate::vm::set_element(vm, host, target, index_key(index), value, true)? {
-            true => Ok(()),
-            false => Err(err(ErrorKind::TypeError, "cannot set array element")),
-        };
-    }
-    if header.kind == ObjectKind::Arguments {
+    if matches!(
+        header.kind,
+        ObjectKind::Host | ObjectKind::TypedArray | ObjectKind::Arguments
+    ) || is_proxy_header(header)
+    {
         return match crate::vm::set_element(vm, host, target, index_key(index), value, true)? {
             true => Ok(()),
             false => Err(err(ErrorKind::TypeError, "cannot set array element")),
@@ -566,6 +544,14 @@ fn clear_element(kind: &mut ElementsKind, index: u32) {
     }
 }
 
+fn delete_or_throw(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value, atom: Atom) -> R<()> {
+    if crate::vm::delete_property(vm, host, target, atom)? {
+        Ok(())
+    } else {
+        Err(property_errors::not_deletable(vm, target, atom))
+    }
+}
+
 /// Implements `DeletePropertyOrThrow(O, Pk)` for an array index.
 pub(super) fn delete_at(
     vm: &mut Vm,
@@ -578,29 +564,15 @@ pub(super) fn delete_at(
         return Ok(());
     };
     let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Host || is_proxy_header(header) {
-        let atom = index_atom(vm, index);
-        if crate::vm::delete_property(vm, host, target, atom)? {
-            return Ok(());
-        }
-        return Err(property_errors::not_deletable(vm, target, atom));
-    }
     if header.kind == ObjectKind::TypedArray {
         return Ok(());
     }
-    if header.kind == ObjectKind::Arguments {
-        let atom = index_atom(vm, index);
-        if crate::vm::delete_property(vm, host, target, atom)? {
-            return Ok(());
-        }
-        return Err(property_errors::not_deletable(vm, target, atom));
-    }
     let atom = index_atom(vm, index);
-    if own_entry(vm, id, atom).is_some() {
-        if crate::vm::delete_property(vm, host, target, atom)? {
-            return Ok(());
-        }
-        return Err(property_errors::not_deletable(vm, target, atom));
+    if matches!(header.kind, ObjectKind::Host | ObjectKind::Arguments)
+        || is_proxy_header(header)
+        || own_entry(vm, id, atom).is_some()
+    {
+        return delete_or_throw(vm, host, target, atom);
     }
     if own_has_element(vm, id, header, index) {
         if header.flags & (FLAG_SEALED | FLAG_FROZEN) != 0 {
@@ -649,18 +621,16 @@ pub(super) fn create_data_property_or_throw(
         normalize_proxy(vm, id, header);
         let desc = PropDesc::data(value, true, true, true);
         proxy::proxy_define_own_property(vm, host, id, atom, &desc)?
-    } else if let Ok(slot) = u32::try_from(index) {
-        if own_entry(vm, id, atom).is_some() {
-            define_data(vm, id, atom, value, PropertyFlags::DEFAULT)?
-        } else {
-            define_own(
-                vm,
-                host,
-                id,
-                KeyKind::Index(slot),
-                &Desc::data(value, PropertyFlags::DEFAULT),
-            )?
-        }
+    } else if let Ok(slot) = u32::try_from(index)
+        && own_entry(vm, id, atom).is_none()
+    {
+        define_own(
+            vm,
+            host,
+            id,
+            KeyKind::Index(slot),
+            &Desc::data(value, PropertyFlags::DEFAULT),
+        )?
     } else {
         define_data(vm, id, atom, value, PropertyFlags::DEFAULT)?
     };
@@ -674,34 +644,28 @@ pub(super) fn create_data_property_or_throw(
     ))
 }
 
-/// Result of `ArraySpeciesCreate` before the result object is constructed.
-pub(super) enum Species {
-    /// Default `ArrayCreate(len)`.
-    Array,
-    /// `Construct(C, [len])`.
-    Constructor(Value),
-}
-
-/// Computes the `ArraySpeciesCreate(original, len)` constructor decision.
-pub(super) fn species_info(
+/// Computes `ArraySpeciesCreate(original, len)` and constructs the result, rooting a
+/// custom one. `None` means the caller builds a plain Array.
+pub(super) fn species_create(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     original: Value,
-) -> R<Species> {
+    len: u64,
+) -> R<Option<Value>> {
     if makes_plain_arrays(vm, original) {
-        return Ok(Species::Array);
+        return Ok(None);
     }
     // A host array's constructor is another realm's %Array%, which the spec ignores.
     let target = super::proxy_target(vm, original)?;
     if !target.is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Array) {
-        return Ok(Species::Array);
+        return Ok(None);
     }
     let constructor_atom = Atom::CONSTRUCTOR;
     let mut ctor = get_property(vm, host, original, constructor_atom)?;
     if is_foreign_array_constructor(vm, host, ctor)
         || (is_construct_call(vm, ctor, super::array_ctor) && array_species_is_default(vm))
     {
-        return Ok(Species::Array);
+        return Ok(None);
     }
     if ctor.is_object() {
         let species_atom = Atom::from_symbol(SYMBOL_SPECIES);
@@ -711,9 +675,11 @@ pub(super) fn species_info(
         }
     }
     if ctor.is_undefined() || is_construct_call(vm, ctor, super::array_ctor) {
-        return Ok(Species::Array);
+        return Ok(None);
     }
-    Ok(Species::Constructor(ctor))
+    let target = construct_value_inner(vm, host, ctor, &[Value::from_number(len as f64)])?;
+    vm.root_temp(target);
+    Ok(Some(target))
 }
 
 fn is_foreign_array_constructor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> bool {
@@ -782,23 +748,6 @@ pub(crate) fn makes_plain_arrays(vm: &mut Vm, original: Value) -> bool {
         && header.shape == ShapeId::DENSE_ARRAY
         && header.proto == vm.intrinsics.array_proto
         && array_species_is_default(vm)
-}
-
-/// Constructs the custom species object when [`Species::Constructor`] is used,
-/// or returns `None` so the caller can build a plain Array.
-pub(super) fn construct_species(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    species: Species,
-    len: u64,
-) -> R<Option<Value>> {
-    match species {
-        Species::Array => Ok(None),
-        Species::Constructor(ctor) => {
-            let target = construct_value_inner(vm, host, ctor, &[Value::from_number(len as f64)])?;
-            Ok(Some(target))
-        }
-    }
 }
 
 /// Defines sequential own data properties starting at `start`, skipping holes.

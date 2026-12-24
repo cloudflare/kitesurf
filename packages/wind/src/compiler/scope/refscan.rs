@@ -10,33 +10,14 @@ mod patterns;
 pub(crate) use patterns::reads_class_name_early;
 
 use rustc_hash::FxHashMap;
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
+use super::analysis::{BodyScanner, SMALL_TRACKER, Visit, visit_expr};
 use super::{BindingKind, LexDecl};
-use patterns::drop_needless_checks;
 use crate::atom::Atom;
+use crate::parser::ast::visit::AstVisitor;
 use crate::parser::ast::*;
-
-/// Receives what a walk over statements and expressions finds. Nested functions and classes are
-/// walked like the code around them.
-pub(crate) trait Visit {
-    fn identifier(&mut self, _: Atom, _start: u32) {}
-    fn eval_call(&mut self, _start: u32) {}
-    fn expr(&mut self, _: &AstArena, _: ExprId) {}
-    fn declarator(&mut self, _: &AstArena, _: VarKind, _: &VarDeclarator) {}
-    fn loop_head(&mut self, _: &AstArena, _: &ForHead) {}
-    fn catch_param(&mut self, _: &AstArena, _: PatId) {}
-    fn with_statement(&mut self) {}
-    fn closure(&mut self) {}
-    fn enter_loop(&mut self) {}
-    fn leave_loop(&mut self) {}
-}
-
-/// Expressions that are still to be visited. This runs for each expression below every block
-/// with a `let`, so it must not allocate for short ones.
-type Pending = SmallVec<[ExprId; 8]>;
-
-const SMALL_TRACKER: usize = 16;
+use patterns::drop_needless_checks;
 
 #[derive(Clone)]
 enum RefTracker {
@@ -147,416 +128,28 @@ impl Visit for RefTracker {
     }
 }
 
-struct BodyScanner<'a, V> {
-    arena: &'a AstArena,
-    tracker: V,
-    max_pos: u32,
-    eval_atom: Atom,
+/// Tracks lexical and function references in one body walk. Top-level function declarations
+/// count only for lexical references; propagation walks their bodies when reached.
+struct MergedTracker {
+    lexical: RefTracker,
+    functions: RefTracker,
+    skip_functions: bool,
 }
 
-impl<V: Visit> BodyScanner<'_, V> {
-    fn stmt(&mut self, id: StmtId) {
-        if id.is_none() {
-            return;
-        }
-        let arena = self.arena;
-        let node = arena.stmt(id);
-        if node.span.start >= self.max_pos {
-            return;
-        }
-        match &node.kind {
-            StmtKind::Block { body } => {
-                for &s in arena.stmt_items(*body) {
-                    self.stmt(s);
-                }
-            }
-            StmtKind::Expr { expr } => self.expr(*expr),
-            StmtKind::VarDecl { kind, decls } => self.declarators(*kind, *decls),
-            StmtKind::If { .. } => self.if_chain(id),
-            StmtKind::For {
-                init,
-                test,
-                update,
-                body,
-            } => {
-                match init {
-                    ForInit::Expr(e) => self.expr(*e),
-                    ForInit::Var(kind, decls) => self.declarators(*kind, *decls),
-                    ForInit::None => {}
-                }
-                self.tracker.enter_loop();
-                self.expr(*test);
-                self.expr(*update);
-                self.stmt(*body);
-                self.tracker.leave_loop();
-            }
-            StmtKind::ForIn { left, right, body }
-            | StmtKind::ForOf {
-                left, right, body, ..
-            } => {
-                self.head(left);
-                self.expr(*right);
-                self.tracker.enter_loop();
-                self.stmt(*body);
-                self.tracker.leave_loop();
-            }
-            StmtKind::While { test, body } => {
-                self.tracker.enter_loop();
-                self.expr(*test);
-                self.stmt(*body);
-                self.tracker.leave_loop();
-            }
-            StmtKind::DoWhile { body, test } => {
-                self.tracker.enter_loop();
-                self.stmt(*body);
-                self.expr(*test);
-                self.tracker.leave_loop();
-            }
-            StmtKind::Switch {
-                discriminant,
-                cases,
-            } => {
-                self.expr(*discriminant);
-                for case in arena.cases(*cases) {
-                    self.expr(case.test);
-                    for &s in arena.stmt_items(case.consequent) {
-                        self.stmt(s);
-                    }
-                }
-            }
-            StmtKind::Try {
-                block,
-                handler,
-                finalizer,
-            } => {
-                self.stmt(*block);
-                if let Some(clause) = handler {
-                    self.tracker.catch_param(arena, clause.param);
-                    self.binding_pat(clause.param);
-                    self.stmt(clause.body);
-                }
-                self.stmt(*finalizer);
-            }
-            StmtKind::Throw { arg } | StmtKind::Return { arg } => self.expr(*arg),
-            StmtKind::With { object, body } => {
-                self.tracker.with_statement();
-                self.expr(*object);
-                self.stmt(*body);
-            }
-            StmtKind::Labeled { body, .. } => {
-                let mut cur = *body;
-                loop {
-                    if cur.is_none() {
-                        return;
-                    }
-                    let inner = arena.stmt(cur);
-                    if inner.span.start >= self.max_pos {
-                        return;
-                    }
-                    let StmtKind::Labeled { body, .. } = inner.kind else {
-                        self.stmt(cur);
-                        return;
-                    };
-                    cur = body;
-                }
-            }
-            StmtKind::FunctionDecl { func } => self.function(*func),
-            StmtKind::ClassDecl { class } => self.class(*class),
-            StmtKind::Empty
-            | StmtKind::Break { .. }
-            | StmtKind::Continue { .. }
-            | StmtKind::Debugger => {}
+impl Visit for MergedTracker {
+    fn identifier(&mut self, atom: Atom, start: u32) {
+        self.lexical.note(atom, start);
+        if !self.skip_functions {
+            self.functions.note(atom, start);
         }
     }
 
-    fn declarators(&mut self, kind: VarKind, decls: Range) {
-        let arena = self.arena;
-        for decl in arena.declarators(decls) {
-            self.tracker.declarator(arena, kind, decl);
-            self.binding_pat(decl.pat);
-            self.expr(decl.init);
+    fn eval_call(&mut self, start: u32) {
+        self.lexical.note_all(start);
+        if !self.skip_functions {
+            self.functions.note_all(start);
         }
     }
-
-    fn if_chain(&mut self, first: StmtId) {
-        let arena = self.arena;
-        let mut cur = first;
-        loop {
-            let node = arena.stmt(cur);
-            if node.span.start >= self.max_pos {
-                return;
-            }
-            let (test, consequent, alternate) = match node.kind {
-                StmtKind::If {
-                    test,
-                    consequent,
-                    alternate,
-                } => (test, consequent, alternate),
-                _ => {
-                    self.stmt(cur);
-                    return;
-                }
-            };
-            self.expr(test);
-            self.stmt(consequent);
-            if alternate.is_none() {
-                return;
-            }
-            cur = alternate;
-        }
-    }
-
-    fn head(&mut self, head: &ForHead) {
-        self.tracker.loop_head(self.arena, head);
-        match head {
-            ForHead::Var(_, decls) => {
-                for d in self.arena.declarators(*decls) {
-                    self.binding_pat(d.pat);
-                }
-            }
-            ForHead::Expr(e) => self.expr(*e),
-        }
-    }
-
-    /// Visits expression positions inside a binding pattern, skipping bound names.
-    fn binding_pat(&mut self, id: PatId) {
-        if id.is_none() {
-            return;
-        }
-        let arena = self.arena;
-        let node = arena.pat(id);
-        match &node.kind {
-            PatKind::Ident(_) => {}
-            PatKind::Array { elems } => {
-                for &p in arena.pat_items(*elems) {
-                    self.binding_pat(p);
-                }
-            }
-            PatKind::Object { props } => {
-                for prop in arena.pat_props(*props) {
-                    match prop {
-                        PatProp::KeyValue { key, value } => {
-                            self.prop_key(key);
-                            self.binding_pat(*value);
-                        }
-                        PatProp::Shorthand { init, .. } => self.expr(*init),
-                        PatProp::Rest(rest) => self.binding_pat(*rest),
-                    }
-                }
-            }
-            PatKind::Default { pat, init } => {
-                self.binding_pat(*pat);
-                self.expr(*init);
-            }
-            PatKind::Rest(inner) => self.binding_pat(*inner),
-        }
-    }
-
-    fn prop_key(&mut self, key: &PropKey) {
-        if let PropKey::Computed(e) = key {
-            self.expr(*e);
-        }
-    }
-
-    fn object_props(&mut self, props: Range, pending: &mut Pending) {
-        let arena = self.arena;
-        for prop_id in arena.prop_items(props).iter().rev() {
-            match &arena.props[prop_id.0 as usize] {
-                PropAst::Init { key, value, .. } => {
-                    pending.push(*value);
-                    if let PropKey::Computed(e) = key {
-                        pending.push(*e);
-                    }
-                }
-                PropAst::Method { key, func, .. } => {
-                    self.prop_key(key);
-                    self.function(*func);
-                }
-                PropAst::Spread { arg } => pending.push(*arg),
-                PropAst::CoverInitialized { name, init } => {
-                    // The name has no position of its own, and nothing stands between the two.
-                    self.tracker.identifier(*name, arena.expr(*init).span.start);
-                    pending.push(*init);
-                }
-            }
-        }
-    }
-
-    fn function(&mut self, id: FnId) {
-        self.tracker.closure();
-        self.function_parts(id);
-    }
-
-    fn function_parts(&mut self, id: FnId) {
-        let arena = self.arena;
-        let node = &arena.functions[id.0 as usize];
-        for &p in arena.pat_items(node.params) {
-            self.binding_pat(p);
-        }
-        for &s in arena.stmt_items(node.body) {
-            self.stmt(s);
-        }
-        self.expr(node.expr_body);
-    }
-
-    fn class(&mut self, id: ClassId) {
-        self.tracker.closure();
-        let arena = self.arena;
-        let node = &arena.classes[id.0 as usize];
-        self.expr(node.heritage);
-        for elem in arena.class_elems(node.elems) {
-            match elem {
-                ClassElementAst::Method { key, func, .. } => {
-                    self.prop_key(key);
-                    self.function(*func);
-                }
-                ClassElementAst::Field { key, value, .. } => {
-                    self.prop_key(key);
-                    self.expr(*value);
-                }
-                ClassElementAst::StaticBlock { body, .. } => {
-                    for &s in arena.stmt_items(*body) {
-                        self.stmt(s);
-                    }
-                }
-            }
-        }
-    }
-
-    fn template(&mut self, range: Range) {
-        for part in self.arena.template_parts(range) {
-            if let TemplatePart::Expr(e) = part {
-                self.expr(*e);
-            }
-        }
-    }
-
-    fn expr(&mut self, root: ExprId) {
-        let mut pending: Pending = smallvec![root];
-        while let Some(id) = pending.pop() {
-            if id.is_none() {
-                continue;
-            }
-            let arena = self.arena;
-            let node = arena.expr(id);
-            if node.span.start >= self.max_pos {
-                continue;
-            }
-            self.tracker.expr(arena, id);
-            match &node.kind {
-                ExprKind::Identifier(atom) => self.tracker.identifier(*atom, node.span.start),
-                ExprKind::Array { elems } => {
-                    for elem in arena.array_elems(*elems) {
-                        if let ArrayElem::Expr(e) = elem {
-                            pending.push(*e);
-                        }
-                    }
-                }
-                ExprKind::Object { props } => self.object_props(*props, &mut pending),
-                ExprKind::Template { parts } => self.template(*parts),
-                ExprKind::TaggedTemplate { tag, parts } => {
-                    self.template(*parts);
-                    pending.push(*tag);
-                }
-                ExprKind::Function(func) | ExprKind::Arrow(func) => self.function(*func),
-                ExprKind::Class(class) => self.class(*class),
-                ExprKind::Unary { arg, .. } | ExprKind::Update { arg, .. } => pending.push(*arg),
-                ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-                    pending.push(*right);
-                    pending.push(*left);
-                }
-                ExprKind::Assign { target, value, .. } => {
-                    pending.push(*value);
-                    pending.push(*target);
-                }
-                ExprKind::Conditional {
-                    test,
-                    consequent,
-                    alternate,
-                } => {
-                    pending.push(*alternate);
-                    pending.push(*consequent);
-                    pending.push(*test);
-                }
-                ExprKind::Sequence { items } => {
-                    for &e in arena.expr_items(*items).iter().rev() {
-                        pending.push(e);
-                    }
-                }
-                ExprKind::Member {
-                    object, property, ..
-                } => {
-                    if let MemberProp::Expr(e) = property {
-                        pending.push(*e);
-                    }
-                    pending.push(*object);
-                }
-                ExprKind::Call { callee, args, .. } => {
-                    let mut id = *callee;
-                    while let ExprKind::Paren { inner } = arena.expr(id).kind {
-                        id = inner;
-                    }
-                    if matches!(arena.expr(id).kind, ExprKind::Identifier(atom) if atom == self.eval_atom)
-                    {
-                        self.tracker.eval_call(node.span.start);
-                    }
-                    for &a in arena.expr_items(*args).iter().rev() {
-                        pending.push(a);
-                    }
-                    pending.push(*callee);
-                }
-                ExprKind::New { callee, args } => {
-                    for &a in arena.expr_items(*args).iter().rev() {
-                        pending.push(a);
-                    }
-                    pending.push(*callee);
-                }
-                ExprKind::Spread { arg } | ExprKind::Yield { arg, .. } => pending.push(*arg),
-                ExprKind::Await { arg } => pending.push(*arg),
-                ExprKind::ImportCall { args } => {
-                    for &a in arena.expr_items(*args).iter().rev() {
-                        pending.push(a);
-                    }
-                }
-                ExprKind::Paren { inner } => pending.push(*inner),
-                _ => {}
-            }
-        }
-    }
-}
-
-/// Shows `visitor` the parameters and the body of a function.
-/// The function itself does not count as a closure.
-pub(crate) fn visit_function<V: Visit>(
-    arena: &AstArena,
-    id: FnId,
-    eval_atom: Atom,
-    visitor: V,
-) -> V {
-    let mut scanner = BodyScanner {
-        arena,
-        tracker: visitor,
-        max_pos: u32::MAX,
-        eval_atom,
-    };
-    scanner.function_parts(id);
-    scanner.tracker
-}
-
-pub(crate) fn visit_expr<V: Visit>(
-    arena: &AstArena,
-    expr: ExprId,
-    eval_atom: Atom,
-    visitor: V,
-) -> V {
-    let mut scanner = BodyScanner {
-        arena,
-        tracker: visitor,
-        max_pos: u32::MAX,
-        eval_atom,
-    };
-    scanner.expr(expr);
-    scanner.tracker
 }
 
 /// Returns true when `expr` reads any of `atoms` or performs a direct eval.
@@ -569,8 +162,8 @@ pub(crate) fn expr_references_any(
     if atoms.is_empty() {
         return false;
     }
-    let tracker = RefTracker::new(atoms.iter().copied());
-    let tracker = visit_expr(arena, expr, eval_atom, tracker);
+    let mut tracker = RefTracker::new(atoms.iter().copied());
+    visit_expr(arena, expr, eval_atom, &mut tracker);
     atoms
         .iter()
         .any(|&atom| tracker.min_start(atom) != u32::MAX)
@@ -588,24 +181,41 @@ pub(crate) fn analyze_lexicals(
     let Some(max_init) = eligible().map(|decl| decl.init_pos).max() else {
         return;
     };
-    let tracker = RefTracker::new(eligible().map(|decl| decl.atom));
-    let mut scanner = BodyScanner {
-        arena,
-        tracker,
-        max_pos: max_init,
-        eval_atom,
+    let function_name = |stmt: StmtId| match &arena.stmt(stmt).kind {
+        StmtKind::FunctionDecl { func } => arena.functions[func.0 as usize].name,
+        _ => None,
+    };
+    let functions: FxHashMap<Atom, StmtId> = stmts
+        .iter()
+        .filter(|&&stmt| !stmt.is_none())
+        .filter_map(|&stmt| function_name(stmt).map(|name| (name, stmt)))
+        .collect();
+    let mut tracker = MergedTracker {
+        lexical: RefTracker::new(eligible().map(|decl| decl.atom)),
+        functions: RefTracker::new(functions.keys().copied()),
+        skip_functions: false,
     };
     for &stmt in stmts {
-        if !stmt.is_none() && arena.stmt(stmt).span.start >= max_init {
+        if stmt.is_none() {
+            continue;
+        }
+        let node = arena.stmt(stmt);
+        if node.span.start >= max_init {
             break;
         }
-        scanner.stmt(stmt);
+        tracker.skip_functions = matches!(&node.kind, StmtKind::FunctionDecl { .. });
+        BodyScanner::new(&mut tracker, max_init, eval_atom).visit_stmt(arena, stmt);
     }
+    let MergedTracker {
+        lexical,
+        functions: start_of,
+        ..
+    } = tracker;
     for decl in decls.iter_mut() {
-        let read_early = scanner.tracker.min_start(decl.atom) < decl.init_pos;
+        let read_early = lexical.min_start(decl.atom) < decl.init_pos;
         decl.needs_tdz |= is_eligible(decl) && read_early;
     }
-    early_functions::keep_checks(arena, stmts, decls, max_init, eval_atom);
+    early_functions::keep_checks(arena, stmts, decls, &functions, start_of, eval_atom);
     if !decls.iter().any(|decl| decl.needs_tdz) {
         return;
     }
@@ -613,7 +223,7 @@ pub(crate) fn analyze_lexicals(
         if let StmtKind::VarDecl { decls: list, .. } = arena.stmt(stmt).kind {
             for decl in arena.declarators(list) {
                 let pattern = (decl.pat, decl.init);
-                drop_needless_checks(arena, pattern, &scanner.tracker, decls, eval_atom);
+                drop_needless_checks(arena, pattern, &lexical, decls, eval_atom);
             }
         }
     }
@@ -632,25 +242,25 @@ pub(crate) fn analyze_switch_lexicals(
         return;
     }
     let unread = RefTracker::new(decls.iter().map(|decl| decl.atom));
-    let scanner = || BodyScanner {
-        arena,
-        tracker: unread.clone(),
-        max_pos: end,
-        eval_atom,
-    };
-    let mut tests = scanner();
+    let mut tests_tracker = unread.clone();
     let mut bodies = Vec::with_capacity(cases.len());
-    for &(test, body) in cases {
-        tests.expr(test);
-        let stmts = arena.stmt_items(body);
-        let Some(&last) = stmts.last() else {
-            continue;
-        };
-        let mut scan = scanner();
-        for &stmt in stmts {
-            scan.stmt(stmt);
+    {
+        let mut tests = BodyScanner::new(&mut tests_tracker, end, eval_atom);
+        for &(test, body) in cases {
+            tests.visit_expr(arena, test);
+            let stmts = arena.stmt_items(body);
+            let Some(&last) = stmts.last() else {
+                continue;
+            };
+            let mut scan_tracker = unread.clone();
+            {
+                let mut scan = BodyScanner::new(&mut scan_tracker, end, eval_atom);
+                for &stmt in stmts {
+                    scan.visit_stmt(arena, stmt);
+                }
+            }
+            bodies.push((arena.stmt(last).span.end, scan_tracker));
         }
-        bodies.push((arena.stmt(last).span.end, scan.tracker));
     }
     for decl in decls.iter_mut() {
         if !decl.kind.is_lexical() || decl.kind == BindingKind::Function {
@@ -663,12 +273,18 @@ pub(crate) fn analyze_switch_lexicals(
             .skip(1);
         let shared = later
             .map(|(_, tracker)| tracker)
-            .chain([&tests.tracker])
+            .chain([&tests_tracker])
             .any(|tracker| tracker.min_start(decl.atom) != u32::MAX);
         if shared {
             decl.init_pos = end;
             decl.needs_tdz = true;
         }
+    }
+}
+
+fn mark_tdz(decls: &mut [LexDecl], tracker: &RefTracker) {
+    for decl in decls.iter_mut() {
+        decl.needs_tdz = tracker.min_start(decl.atom) < decl.init_pos;
     }
 }
 
@@ -683,22 +299,17 @@ pub(crate) fn analyze_params(
     let Some(max_pos) = decls.iter().map(|decl| decl.init_pos).max() else {
         return;
     };
-    let tracker = RefTracker::new(decls.iter().map(|decl| decl.atom));
-    let mut scanner = BodyScanner {
-        arena,
-        tracker,
-        max_pos,
-        eval_atom,
-    };
-    for param in params.clone() {
-        scanner.binding_pat(param);
+    let mut tracker = RefTracker::new(decls.iter().map(|decl| decl.atom));
+    {
+        let mut scanner = BodyScanner::new(&mut tracker, max_pos, eval_atom);
+        for param in params.clone() {
+            scanner.visit_pat(arena, param);
+        }
     }
-    for decl in decls.iter_mut() {
-        decl.needs_tdz = scanner.tracker.min_start(decl.atom) < decl.init_pos;
-    }
+    mark_tdz(decls, &tracker);
     for param in params {
         let pattern = (param, ExprId::NONE);
-        drop_needless_checks(arena, pattern, &scanner.tracker, decls, eval_atom);
+        drop_needless_checks(arena, pattern, &tracker, decls, eval_atom);
     }
 }
 
@@ -714,22 +325,17 @@ pub(crate) fn analyze_for_decl_lexicals(
     let Some(max_pos) = out.iter().map(|decl| decl.init_pos).max() else {
         return;
     };
-    let tracker = RefTracker::new(out.iter().map(|decl| decl.atom));
-    let mut scanner = BodyScanner {
-        arena,
-        tracker,
-        max_pos,
-        eval_atom,
-    };
-    for decl in arena.declarators(decls) {
-        scanner.binding_pat(decl.pat);
-        scanner.expr(decl.init);
+    let mut tracker = RefTracker::new(out.iter().map(|decl| decl.atom));
+    {
+        let mut scanner = BodyScanner::new(&mut tracker, max_pos, eval_atom);
+        for decl in arena.declarators(decls) {
+            scanner.visit_pat(arena, decl.pat);
+            scanner.visit_expr(arena, decl.init);
+        }
     }
-    for decl in out.iter_mut() {
-        decl.needs_tdz = scanner.tracker.min_start(decl.atom) < decl.init_pos;
-    }
+    mark_tdz(out, &tracker);
     for decl in arena.declarators(decls) {
         let pattern = (decl.pat, decl.init);
-        drop_needless_checks(arena, pattern, &scanner.tracker, out, eval_atom);
+        drop_needless_checks(arena, pattern, &tracker, out, eval_atom);
     }
 }

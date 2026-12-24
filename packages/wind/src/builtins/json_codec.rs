@@ -5,7 +5,7 @@
 use smallvec::SmallVec;
 
 use crate::atom::{Atom, AtomTable};
-use crate::error::{ErrorKind, JsError};
+use crate::error::{ErrorKind, JsError, push_i64};
 
 use super::json_errors::{fault, unexpected_token};
 use crate::heap::{ElementsKind, FLAG_CALLABLE, Heap, ObjHeader, ObjectKind, SlabClass};
@@ -28,39 +28,25 @@ pub(crate) use stringify::{DirectResult, json_stringify_direct};
 pub const MAX_JSON_DEPTH: usize = 512;
 /// Source text recorded for one parsed primitive property value.
 pub struct JsonSource {
-    pub owner: ObjectId,
-    pub key: String,
     pub value: Value,
     pub source: String,
 }
-#[rustfmt::skip]
-impl JsonSource {
-    fn new(owner: ObjectId, key: String, value: Value, source: String) -> Self {
-        Self { owner, key, value, source } }
-}
-/// Source text table collected by [`json_parse_into_heap_with_sources`].
+/// Source text table collected during JSON parsing.
 #[derive(Default)]
 pub struct JsonSources {
     pub entries: Vec<JsonSource>,
-    pub root: Option<(Value, String)>,
+    root: Option<(Value, String)>,
     index: rustc_hash::FxHashMap<ObjectId, rustc_hash::FxHashMap<String, usize>>,
 }
 impl JsonSources {
-    fn push_entry(&mut self, entry: JsonSource) {
+    fn push_entry(&mut self, owner: ObjectId, key: String, value: Value, source: String) {
         let position = self.entries.len();
-        self.index
-            .entry(entry.owner)
-            .or_default()
-            .insert(entry.key.clone(), position);
-        self.entries.push(entry);
+        self.index.entry(owner).or_default().insert(key, position);
+        self.entries.push(JsonSource { value, source });
     }
-    #[rustfmt::skip]
-    fn record(&mut self, owner: ObjectId, key: String, value: Value, source: String) {
-        self.push_entry(JsonSource::new(owner, key, value, source)); }
-    #[rustfmt::skip]
     pub fn attach_root(&mut self, owner: ObjectId, key: String) {
         if let Some((value, source)) = self.root.take() {
-            self.push_entry(JsonSource::new(owner, key, value, source));
+            self.push_entry(owner, key, value, source);
         }
     }
     pub fn find(&self, owner: ObjectId, key: &str) -> Option<&JsonSource> {
@@ -75,7 +61,7 @@ const SWAR16_ONES: u64 = 0x0001_0001_0001_0001;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 #[cold]
 #[inline(never)]
-fn type_error(message: &str) -> JsError {
+pub(crate) fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
 }
 fn load_u64(chunk: &[u8]) -> u64 {
@@ -243,8 +229,11 @@ impl<'a> Parser<'a> {
     ) {
         let source = self.input[start..self.pos].to_owned();
         if let Some(sources) = self.sources.as_deref_mut() {
-            sources.record(owner, index.to_string(), value, source);
+            sources.push_entry(owner, index.to_string(), value, source);
         }
+    }
+    fn fault(&self, what: &str) -> JsError {
+        fault(self.input, what, self.pos)
     }
     #[inline]
     fn root_value(&mut self, _value: Value) {
@@ -277,11 +266,11 @@ impl<'a> Parser<'a> {
         if self.pos >= self.bytes.len() { return Err(unexpected_token(self.input, self.pos)); }
         let start = self.pos;
         let value = self.parse_value(0)?;
-        if !value.is_object() && self.sources.is_some() {
+        if !value.is_object()
+            && let Some(sources) = self.sources.as_deref_mut()
+        {
             let source = self.input[start..self.pos].to_owned();
-            if let Some(sources) = self.sources.as_deref_mut() {
-                sources.root = Some((value, source));
-            }
+            sources.root = Some((value, source));
         }
         self.skip_ws();
         if self.pos != self.bytes.len() {
@@ -360,8 +349,7 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let escape = self.peek().ok_or_else(|| unexpected_token(self.input, self.pos))?;
         if escape != b'u' {
-            let value = simple_escape(escape)
-                .ok_or_else(|| fault(self.input, "Bad escaped character", self.pos))?;
+            let value = simple_escape(escape).ok_or_else(|| self.fault("Bad escaped character"))?;
             self.pos += 1;
             units.push(value);
             return Ok(());
@@ -516,7 +504,7 @@ impl<'a> Parser<'a> {
                 let what = if is_first { "Expected property name or '}'" } else {
                     "Expected double-quoted property name"
                 };
-                return Err(fault(self.input, what, self.pos));
+                return Err(self.fault(what));
             }
             is_first = false;
             let atom = self.parse_key_atom()?;
@@ -745,7 +733,7 @@ impl<'a> Parser<'a> {
         for (rel, source) in entry_sources.drain(src_base..) {
             let Some(&(atom, value)) = entries.get(base + rel) else { continue; };
             let key = atoms.resolve(atom).unwrap_or("").to_owned();
-            sources.record(id, key, value, source);
+            sources.push_entry(id, key, value, source);
         }
     }
     #[cold]
@@ -849,25 +837,6 @@ pub(crate) fn json_parse_js_literal(
         Some(proto_atom),
     )
 }
-/// Parses JSON and records source text for every primitive value.
-#[rustfmt::skip]
-pub fn json_parse_into_heap_with_sources(
-    input: &str, heap: &mut Heap, atoms: &mut AtomTable,
-    proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
-) -> Result<(Value, JsonSources), JsError> {
-    let mut sources = JsonSources::default();
-    let value = parse_impl(
-        input,
-        heap,
-        atoms,
-        proto_obj,
-        proto_arr,
-        Some(&mut sources),
-        None,
-    )?;
-    Ok((value, sources))
-}
-
 #[rustfmt::skip]
 pub(crate) fn json_parse_string(
     id: StringId, heap: &mut Heap, atoms: &mut AtomTable,
@@ -923,12 +892,48 @@ struct Ctx<'a> {
     heap: &'a Heap,
     atoms: &'a AtomTable,
 }
+pub(crate) fn newline_indent(out: &mut String, gap: &str, depth: usize) {
+    if gap.is_empty() {
+        return;
+    }
+    out.push('\n');
+    for _ in 0..depth {
+        out.push_str(gap);
+    }
+}
+pub(crate) fn member_separator(out: &mut String, gap: &str, first: bool, depth: usize) {
+    if !first {
+        out.push(',');
+    }
+    newline_indent(out, gap, depth + 1);
+}
+pub(crate) fn write_number_json(out: &mut String, value: Value) -> bool {
+    if value.is_i32() {
+        push_i64(out, i64::from(value.as_i32_unchecked()));
+        return true;
+    }
+    if value.is_f64() {
+        push_f64(out, value.as_f64_unchecked());
+        return true;
+    }
+    false
+}
 pub(crate) fn is_callable(header: &ObjHeader) -> bool {
     header.flags & FLAG_CALLABLE != 0
         || matches!(
             header.kind,
             ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn
         )
+}
+fn push_f64(out: &mut String, value: f64) {
+    if !value.is_finite() {
+        out.push_str("null");
+    } else if value == 0.0 {
+        out.push('0');
+    } else {
+        let mut buffer = ryu_js::Buffer::new();
+        out.push_str(buffer.format_finite(value));
+    }
 }
 
 #[cfg(test)]

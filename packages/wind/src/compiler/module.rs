@@ -37,6 +37,7 @@ pub(crate) enum ModulePart {
 }
 
 impl<'a> Compiler<'a> {
+    #[optimize(size)]
     pub(crate) fn compile_module_root(
         &mut self,
         program: &Program,
@@ -58,6 +59,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn collect_module_items(&self, program: &Program) -> Vec<ModItem> {
         let mut out = Vec::new();
         for &item_id in program.module_items() {
@@ -79,6 +81,7 @@ impl<'a> Compiler<'a> {
         out
     }
 
+    #[optimize(size)]
     fn hoist_module(
         &mut self,
         program: &Program,
@@ -166,6 +169,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_module_default_expr(
         &mut self,
         expr: ExprId,
@@ -191,6 +195,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_module_var_decl(
         &mut self,
         stmt_id: StmtId,
@@ -231,6 +236,7 @@ impl<'a> Compiler<'a> {
         Ok(true)
     }
 
+    #[optimize(size)]
     fn validate_module_exports(&self, program: &Program) -> Result<(), JsError> {
         let arena = self.arena;
         let mut decls: Vec<(Atom, BindingKind)> = Vec::new();
@@ -286,6 +292,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn collect_decl_names(
         &self,
         stmt_id: StmtId,
@@ -443,6 +450,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_folded(
         &mut self,
         dst: u8,
@@ -471,6 +479,7 @@ impl<'a> Compiler<'a> {
         self.fold_expr_depth(expr, 0)
     }
 
+    #[optimize(size)]
     fn fold_expr_depth(&self, expr: ExprId, depth: u32) -> Option<Folded> {
         if expr.is_none() || depth > MAX_FOLD_DEPTH {
             return None;
@@ -498,6 +507,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn fold_unary(&self, op: UnaryOp, arg: ExprId, depth: u32) -> Option<Folded> {
         let value = self.fold_expr_depth(arg, depth + 1)?;
         Some(match op {
@@ -525,6 +535,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_bigint(&mut self, dst: u8, id: StrId, span: Span) -> Result<(), JsError> {
         let text = self.strings.to_lossy_string(id);
         let cleaned = text.trim_end_matches('n');
@@ -546,12 +557,20 @@ impl<'a> Compiler<'a> {
         } else {
             (10, cleaned)
         };
-        let value = num_bigint::BigInt::parse_bytes(digits.as_bytes(), radix).unwrap_or_default();
+        let value = crate::bigint::BigInt::try_parse_bytes(digits.as_bytes(), radix)
+            .map_err(|_| {
+                JsError::new(
+                    crate::error::ErrorKind::RangeError,
+                    "Maximum BigInt size exceeded",
+                )
+            })?
+            .unwrap_or_default();
         let handle = self.heap.alloc_bigint(value);
         let packed = Value::from_bigint(handle);
         self.emit_const_value(dst, packed, span)
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_regexp(
         &mut self,
         dst: u8,
@@ -581,6 +600,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_array_literal(
         &mut self,
         dst: u8,
@@ -635,6 +655,7 @@ impl<'a> Compiler<'a> {
         Ok(base)
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_object_literal(
         &mut self,
         dst: u8,
@@ -667,6 +688,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Compiles a closure child chunk with a compile-time name, then creates the closure in `dst`.
+    #[optimize(size)]
     fn compile_named_closure(
         &mut self,
         func: FnId,
@@ -721,6 +743,7 @@ impl<'a> Compiler<'a> {
         Ok(Some(self.atoms.intern(&name)))
     }
 
+    #[optimize(size)]
     fn emit_object_prop(&mut self, obj: u8, prop_id: PropId, span: Span) -> Result<(), JsError> {
         let prop = &self.arena.props[prop_id.0 as usize];
         match prop {
@@ -773,6 +796,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    #[optimize(size)]
     fn emit_literal_data(
         &mut self,
         obj: u8,
@@ -798,6 +822,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_define_prop_value(
         &mut self,
         obj: u8,
@@ -866,6 +891,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     fn emit_method_define(
         &mut self,
         obj: u8,

@@ -6,20 +6,20 @@
 use rustc_hash::FxHashSet;
 use crate::atom::Atom;
 use crate::compiler::bytecode::ChunkFlags;
-use crate::error::{ErrorKind, JsError};
+use crate::error::{ErrorKind, JsError, error_parts};
 use crate::heap::{FLAG_CALLABLE, FLAG_CTOR, ObjectKind, ObjHeader, ProxyData, SlabClass};
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::call_text::not_constructible;
 use crate::vm::plain_object;
-use crate::vm::{Vm, ops};
+use crate::vm::Vm;
 use super::reflect::{
-    atom_key, complete_descriptor, desc_is_accessor, desc_is_generic, ensure_dict,
-    object_define_own, object_delete, object_get, object_get_own_descriptor, object_get_proto,
-    object_has, object_is_extensible, object_own_keys, object_prevent_extensions, object_set,
-    object_set_proto,
+    atom_key, complete_descriptor, desc_is_accessor, ensure_dict, object_define_own, object_delete,
+    object_get, object_get_own_descriptor, object_get_proto, object_has, object_is_extensible,
+    object_own_keys, object_prevent_extensions, object_set, object_set_proto,
 };
+pub(crate) use super::object::descriptor::to_property_descriptor;
 use super::describe::value_text;
 use super::object::define_data;
 use super::{
@@ -28,11 +28,11 @@ use super::{
 };
 mod array_like;
 pub(crate) mod checks;
-mod descriptor;
-pub(crate) use array_like::stored_length;
-pub(crate) use descriptor::{
-    create_list_from_array_like, from_property_descriptor, to_property_descriptor,
+pub(crate) use checks::{
+    create_list_from_array_like, from_property_descriptor, is_compatible_descriptor,
+    merge_descriptor,
 };
+pub(crate) use array_like::stored_length;
 const CTOR_FLAGS: u16 = FLAG_CTOR | FLAG_NON_CONSTRUCTIBLE;
 fn type_error(message: &str) -> JsError {
     err(ErrorKind::TypeError, message)
@@ -48,25 +48,15 @@ fn quoted_value(vm: &Vm, value: Value) -> String {
     format!("'{}'", value_text(vm, value))
 }
 pub(crate) fn same_value(vm: &Vm, left: Value, right: Value) -> bool {
-    if left.is_number() && right.is_number() {
-        let a = left.as_f64().unwrap_or(f64::NAN);
-        let b = right.as_f64().unwrap_or(f64::NAN);
-        return a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
-    }
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
         return vm.heap.strings.code_units(a) == vm.heap.strings.code_units(b);
     }
     if let (Some(a), Some(b)) = (left.as_bigint(), right.as_bigint()) {
         return vm.heap.bigint(a) == vm.heap.bigint(b);
     }
-    left.to_bits() == right.to_bits()
+    Value::same_value(left, right)
 }
-pub(crate) fn key_to_atom(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<Atom> {
-    ops::value_to_atom(vm, host, key)
-}
-pub(crate) fn index_to_key(vm: &mut Vm, index: u32) -> Value {
-    sval(vm, &index.to_string())
-}
+pub(crate) use crate::vm::ops::value_to_atom as key_to_atom;
 fn closure_constructible(vm: &Vm, header: ObjHeader) -> bool {
     let flags = vm
         .heap
@@ -152,87 +142,7 @@ pub(crate) fn construct_function(
 ) -> R<Value> {
     vm.construct_value_with_target(host, target, args, new_target)
 }
-fn same_optional(vm: &Vm, incoming: Option<Value>, current: Value) -> bool {
-    incoming.is_none_or(|value| same_value(vm, value, current))
-}
-pub(crate) fn is_compatible_descriptor(
-    vm: &Vm,
-    extensible: bool,
-    desc: &PropDesc,
-    current: Option<&PropDesc>,
-) -> bool {
-    if desc_is_generic(desc) && desc.enumerable.is_none() && desc.configurable.is_none() {
-        return true;
-    }
-    let Some(current) = current else {
-        return extensible;
-    };
-    let configurable = current.configurable.unwrap_or(false);
-    if !configurable {
-        let changed_config = desc.configurable == Some(true);
-        let changed_enum = desc
-            .enumerable
-            .is_some_and(|enumerable| current.enumerable != Some(enumerable));
-        if changed_config || changed_enum {
-            return false;
-        }
-    }
-    if desc_is_generic(desc) || configurable {
-        return true;
-    }
-    if desc_is_accessor(current) != desc_is_accessor(desc) {
-        return false;
-    }
-    if desc_is_accessor(desc) {
-        let get_ok = same_optional(vm, desc.get, current.get.unwrap_or(Value::UNDEFINED));
-        let set_ok = same_optional(vm, desc.set, current.set.unwrap_or(Value::UNDEFINED));
-        return get_ok && set_ok;
-    }
-    if !current.writable.unwrap_or(false) {
-        if desc.writable == Some(true) {
-            return false;
-        }
-        return same_optional(vm, desc.value, current.value.unwrap_or(Value::UNDEFINED));
-    }
-    true
-}
-pub(crate) fn merge_descriptor(current: &PropDesc, desc: &PropDesc) -> PropDesc {
-    let mut merged = *current;
-    merged.enumerable = desc.enumerable.or(merged.enumerable);
-    merged.configurable = desc.configurable.or(merged.configurable);
-    if desc_is_generic(desc) {
-        return merged;
-    }
-    let incoming_accessor = desc_is_accessor(desc);
-    if incoming_accessor != desc_is_accessor(current) {
-        let convert = if incoming_accessor {
-            PropDesc {
-                value: None,
-                writable: None,
-                get: Some(desc.get.unwrap_or(Value::UNDEFINED)),
-                set: Some(desc.set.unwrap_or(Value::UNDEFINED)),
-                ..merged
-            }
-        } else {
-            PropDesc {
-                value: Some(desc.value.unwrap_or(Value::UNDEFINED)),
-                writable: Some(desc.writable.unwrap_or(false)),
-                get: None,
-                set: None,
-                ..merged
-            }
-        };
-        return convert;
-    }
-    if incoming_accessor {
-        merged.get = desc.get.or(merged.get);
-        merged.set = desc.set.or(merged.set);
-    } else {
-        merged.value = desc.value.or(merged.value);
-        merged.writable = desc.writable.or(merged.writable);
-    }
-    merged
-}
+
 fn fresh_ordinary(vm: &mut Vm) -> ObjectId {
     fresh_object(
         vm,
@@ -271,9 +181,10 @@ fn get_trap(
     }
     if !is_callable_value(vm, value) {
         let name = vm.atoms.resolve(atom).unwrap_or("");
-        return Err(type_error(&format!(
-            "proxy handler trap {name} is not a function"
-        )));
+        return Err(error_parts(
+            ErrorKind::TypeError,
+            &["proxy handler trap ", name, " is not a function"],
+        ));
     }
     Ok(Some(value))
 }
@@ -313,6 +224,7 @@ fn hop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, trap: Atom) -> R
         }
     }
 }
+
 /// Whether a definition on `receiver` goes straight to `target`. It does for a proxy that only
 /// watches reads and assignments, whose `set` trap mostly ends with `Reflect.set`.
 pub(crate) fn defines_on(vm: &Vm, receiver: Value, target: ObjectId) -> bool {
@@ -660,14 +572,24 @@ pub fn proxy_delete_property(
         };
         let key_name = key_text(vm, atom);
         if !target_desc.configurable.unwrap_or(false) {
-            return Err(type_error(&format!(
-                "'deleteProperty' on proxy: trap returned truish for property {key_name} which is non-configurable in the proxy target"
-            )));
+            return Err(error_parts(
+                ErrorKind::TypeError,
+                &[
+                    "'deleteProperty' on proxy: trap returned truish for property ",
+                    key_name.as_str(),
+                    " which is non-configurable in the proxy target",
+                ],
+            ));
         }
         if !object_is_extensible(vm, host, data.target)? {
-            return Err(type_error(&format!(
-                "'deleteProperty' on proxy: trap returned truish for property {key_name} but the proxy target is non-extensible"
-            )));
+            return Err(error_parts(
+                ErrorKind::TypeError,
+                &[
+                    "'deleteProperty' on proxy: trap returned truish for property ",
+                    key_name.as_str(),
+                    " but the proxy target is non-extensible",
+                ],
+            ));
         }
         Ok(true)
     })
@@ -747,9 +669,15 @@ pub fn proxy_is_extensible(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: Object
         let trap_result = to_bool(vm, result);
         let target_extensible = object_is_extensible(vm, host, data.target)?;
         if trap_result != target_extensible {
-            return Err(type_error(&format!(
-                "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is '{target_extensible}')"
-            )));
+            let text = if target_extensible { "true" } else { "false" };
+            return Err(error_parts(
+                ErrorKind::TypeError,
+                &[
+                    "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is '",
+                    text,
+                    "')",
+                ],
+            ));
         }
         Ok(trap_result)
     })
@@ -801,9 +729,13 @@ pub fn proxy_get_own_property_descriptor(
         } else if result.is_object() {
             Some(to_property_descriptor(vm, host, result)?)
         } else {
-            return Err(type_error(&format!(
-                "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined for property {key_name}"
-            )));
+            return Err(error_parts(
+                ErrorKind::TypeError,
+                &[
+                    "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined for property ",
+                    key_name.as_str(),
+                ],
+            ));
         };
         let target_desc = object_get_own_descriptor(vm, host, data.target, atom)?;
         let extensible = object_is_extensible(vm, host, data.target)?;
@@ -812,39 +744,64 @@ pub fn proxy_get_own_property_descriptor(
                 return Ok(None);
             };
             if !target_desc.configurable.unwrap_or(false) {
-                return Err(type_error(&format!(
-                    "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property {key_name} which is non-configurable in the proxy target"
-                )));
+                return Err(error_parts(
+                    ErrorKind::TypeError,
+                    &[
+                        "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property ",
+                        key_name.as_str(),
+                        " which is non-configurable in the proxy target",
+                    ],
+                ));
             }
             if !extensible {
-                return Err(type_error(&format!(
-                    "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property {key_name} which exists in the non-extensible proxy target"
-                )));
+                return Err(error_parts(
+                    ErrorKind::TypeError,
+                    &[
+                        "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property ",
+                        key_name.as_str(),
+                        " which exists in the non-extensible proxy target",
+                    ],
+                ));
             }
             return Ok(None);
         };
         let full = complete_descriptor(trap_desc);
         if !is_compatible_descriptor(vm, extensible, &full, target_desc.as_ref()) {
-            return Err(type_error(&format!(
-                "'getOwnPropertyDescriptor' on proxy: trap returned descriptor for property {key_name} that is incompatible with the existing property in the proxy target"
-            )));
+            return Err(error_parts(
+                ErrorKind::TypeError,
+                &[
+                    "'getOwnPropertyDescriptor' on proxy: trap returned descriptor for property ",
+                    key_name.as_str(),
+                    " that is incompatible with the existing property in the proxy target",
+                ],
+            ));
         }
         let target_config = target_desc
             .as_ref()
             .map(|d| d.configurable.unwrap_or(false));
         if !full.configurable.unwrap_or(false) && target_config != Some(false) {
-            return Err(type_error(&format!(
-                "'getOwnPropertyDescriptor' on proxy: trap reported non-configurability for property {key_name} which is either non-existent or configurable in the proxy target"
-            )));
+            return Err(error_parts(
+                ErrorKind::TypeError,
+                &[
+                    "'getOwnPropertyDescriptor' on proxy: trap reported non-configurability for property ",
+                    key_name.as_str(),
+                    " which is either non-existent or configurable in the proxy target",
+                ],
+            ));
         }
         let drops_writable = !desc_is_accessor(&full) && full.writable == Some(false);
         let target_writable = target_desc
             .as_ref()
             .is_some_and(|d| !desc_is_accessor(d) && d.writable == Some(true));
         if drops_writable && target_writable && full.configurable != Some(true) {
-            return Err(type_error(&format!(
-                "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable and non-writable for property {key_name} which is non-configurable, writable in the proxy target"
-            )));
+            return Err(error_parts(
+                ErrorKind::TypeError,
+                &[
+                    "'getOwnPropertyDescriptor' on proxy: trap reported non-configurable and non-writable for property ",
+                    key_name.as_str(),
+                    " which is non-configurable, writable in the proxy target",
+                ],
+            ));
         }
         Ok(Some(full))
     })
@@ -883,35 +840,60 @@ pub fn proxy_define_own_property(
         let key_name = key_text(vm, atom);
         let Some(target_desc) = target_desc else {
             if !extensible {
-                return Err(type_error(&format!(
-                    "'defineProperty' on proxy: trap returned truish for adding property {key_name}  to the non-extensible proxy target"
-                )));
+                return Err(error_parts(
+                    ErrorKind::TypeError,
+                    &[
+                        "'defineProperty' on proxy: trap returned truish for adding property ",
+                        key_name.as_str(),
+                        "  to the non-extensible proxy target",
+                    ],
+                ));
             }
             if setting_config_false {
-                return Err(type_error(&format!(
-                    "'defineProperty' on proxy: trap returned truish for defining non-configurable property {key_name} which is either non-existent or configurable in the proxy target"
-                )));
+                return Err(error_parts(
+                    ErrorKind::TypeError,
+                    &[
+                        "'defineProperty' on proxy: trap returned truish for defining non-configurable property ",
+                        key_name.as_str(),
+                        " which is either non-existent or configurable in the proxy target",
+                    ],
+                ));
             }
             return Ok(true);
         };
         if !is_compatible_descriptor(vm, extensible, desc, Some(&target_desc)) {
-            return Err(type_error(&format!(
-                "'defineProperty' on proxy: trap returned truish for adding property {key_name}  that is incompatible with the existing property in the proxy target"
-            )));
+            return Err(error_parts(
+                ErrorKind::TypeError,
+                &[
+                    "'defineProperty' on proxy: trap returned truish for adding property ",
+                    key_name.as_str(),
+                    "  that is incompatible with the existing property in the proxy target",
+                ],
+            ));
         }
         let drops_writable = !desc_is_accessor(&target_desc)
             && target_desc.writable == Some(true)
             && desc.writable == Some(false);
         let target_configurable = target_desc.configurable.unwrap_or(false);
         if setting_config_false && target_configurable {
-            return Err(type_error(&format!(
-                "'defineProperty' on proxy: trap returned truish for defining non-configurable property {key_name} which is either non-existent or configurable in the proxy target"
-            )));
+            return Err(error_parts(
+                ErrorKind::TypeError,
+                &[
+                    "'defineProperty' on proxy: trap returned truish for defining non-configurable property ",
+                    key_name.as_str(),
+                    " which is either non-existent or configurable in the proxy target",
+                ],
+            ));
         }
         if !target_configurable && drops_writable {
-            return Err(type_error(&format!(
-                "'defineProperty' on proxy: trap returned truish for defining non-configurable property {key_name} which cannot be non-writable, unless there exists a corresponding non-configurable, non-writable own property of the target object."
-            )));
+            return Err(error_parts(
+                ErrorKind::TypeError,
+                &[
+                    "'defineProperty' on proxy: trap returned truish for defining non-configurable property ",
+                    key_name.as_str(),
+                    " which cannot be non-writable, unless there exists a corresponding non-configurable, non-writable own property of the target object.",
+                ],
+            ));
         }
         Ok(true)
     })
@@ -971,10 +953,14 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
         let mut unchecked = trap_result.clone();
         for &key in &non_configurable {
             let Some(position) = key_position(vm, &unchecked, key) else {
-                return Err(type_error(&format!(
-                    "'ownKeys' on proxy: trap result did not include {}",
-                    quoted_value(vm, key)
-                )));
+                let text = quoted_value(vm, key);
+                return Err(error_parts(
+                    ErrorKind::TypeError,
+                    &[
+                        "'ownKeys' on proxy: trap result did not include ",
+                        text.as_str(),
+                    ],
+                ));
             };
             unchecked.remove(position);
         }
@@ -983,10 +969,14 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
         }
         for &key in &configurable {
             let Some(position) = key_position(vm, &unchecked, key) else {
-                return Err(type_error(&format!(
-                    "'ownKeys' on proxy: trap result did not include {}",
-                    quoted_value(vm, key)
-                )));
+                let text = quoted_value(vm, key);
+                return Err(error_parts(
+                    ErrorKind::TypeError,
+                    &[
+                        "'ownKeys' on proxy: trap result did not include ",
+                        text.as_str(),
+                    ],
+                ));
             };
             unchecked.remove(position);
         }

@@ -95,8 +95,8 @@ where
         return Ok(());
     }
     let middle = len / 2;
-    merge_sort_rec(&mut values[..middle], &mut temp[..middle], compare)?;
-    merge_sort_rec(&mut values[middle..], &mut temp[middle..], compare)?;
+    merge_sort_rec(&mut values[..middle], &mut temp[..middle], &mut *compare)?;
+    merge_sort_rec(&mut values[middle..], &mut temp[middle..], &mut *compare)?;
     let mut left = 0;
     let mut right = middle;
     let mut out = 0;

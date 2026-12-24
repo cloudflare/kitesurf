@@ -7,6 +7,7 @@
 use super::Vm;
 use crate::atom::Atom;
 
+#[optimize(size)]
 fn mark(live: &mut [bool], atom: Atom) {
     // A private text atom encodes its backing string atom's index in the symbol id,
     // so the chunk and heap scans never see the string atom itself.
@@ -24,12 +25,14 @@ fn mark(live: &mut [bool], atom: Atom) {
 
 impl Vm {
     /// Pins the atoms present at bootstrap so later reclaims keep them.
+    #[optimize(size)]
     pub fn pin_bootstrap_atoms(&mut self) {
         self.pinned_atoms_end = self.atoms.len();
         self.atoms_watermark = self.atoms.live_len();
     }
 
     /// Reclaims unreferenced atoms once no frame runs and growth reaches `min_growth`.
+    #[optimize(size)]
     pub fn reclaim_atoms(&mut self, min_growth: usize) -> usize {
         if !self.frames.is_empty() {
             return 0;

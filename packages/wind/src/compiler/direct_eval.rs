@@ -19,6 +19,7 @@ use crate::value::ChunkId;
 use crate::vm::eval_scope::{EvalBinding, EvalKind, EvalScope};
 use smallvec::SmallVec;
 
+#[optimize(size)]
 fn binding_kind_from_eval(kind: EvalKind) -> BindingKind {
     match kind {
         EvalKind::Var => BindingKind::Var,
@@ -33,18 +34,16 @@ fn binding_kind_from_eval(kind: EvalKind) -> BindingKind {
     }
 }
 
+#[optimize(size)]
 fn push_eval_binding(
     c: &mut Compiler<'_>,
     binding: &EvalBinding,
     kind: BindingKind,
 ) -> Result<(), JsError> {
     let id = c.alloc_binding_id();
-    let (reg, wide_slot) = if binding.upvalue {
-        (0, None)
-    } else if let Ok(reg) = u8::try_from(binding.slot) {
-        (reg, None)
-    } else {
-        (0, Some(binding.slot))
+    let (reg, wide_slot) = match u8::try_from(binding.slot) {
+        Ok(reg) if !binding.upvalue => (reg, None),
+        _ => (0, (!binding.upvalue).then_some(binding.slot)),
     };
     let entry = Binding {
         atom: binding.atom,
@@ -72,6 +71,19 @@ fn push_eval_binding(
 }
 
 impl Compiler<'_> {
+    #[optimize(size)]
+    fn emit_set_global(&mut self, atom: Atom, value_reg: u8, span: Span) -> Result<(), JsError> {
+        let idx = self.chunk_atom_idx(atom)?;
+        self.emit_ext(
+            ExtOp::SetGlobalIc,
+            u16::from(value_reg),
+            u32::from(idx),
+            span,
+        );
+        Ok(())
+    }
+
+    #[optimize(size)]
     pub(crate) fn store_eval_var(
         &mut self,
         atom: Atom,
@@ -85,13 +97,7 @@ impl Compiler<'_> {
         {
             if func == self.cur {
                 if binding.global {
-                    let idx = self.chunk_atom_idx(atom)?;
-                    self.emit_ext(
-                        ExtOp::SetGlobalIc,
-                        u16::from(value_reg),
-                        u32::from(idx),
-                        span,
-                    );
+                    self.emit_set_global(atom, value_reg, span)?;
                 } else if let Some(slot) = binding.wide_slot {
                     self.emit_set_wide_local(value_reg, slot, span);
                 } else {
@@ -105,13 +111,7 @@ impl Compiler<'_> {
             return Ok(());
         }
         if self.ctx().eval.eval_script == Some(true) {
-            let idx = self.chunk_atom_idx(atom)?;
-            self.emit_ext(
-                ExtOp::SetGlobalIc,
-                u16::from(value_reg),
-                u32::from(idx),
-                span,
-            );
+            self.emit_set_global(atom, value_reg, span)?;
             return Ok(());
         }
         let mark = self.temp_mark();
@@ -126,6 +126,7 @@ impl Compiler<'_> {
 
 impl Program {
     /// Returns top-level var and function declaration names for global validation.
+    #[optimize(size)]
     pub(crate) fn eval_declared_names(&self) -> SmallVec<[Atom; 8]> {
         collect_function_vars(&self.arena, self.statements(), !self.strict)
             .iter()
@@ -134,6 +135,7 @@ impl Program {
     }
 
     /// Compiles eval source against caller bindings as an isolated scope.
+    #[optimize(size)]
     pub(crate) fn compile_direct_eval(
         &mut self,
         heap: &mut crate::heap::Heap,
@@ -179,6 +181,7 @@ impl Program {
         result
     }
 
+    #[optimize(size)]
     fn compile_eval_body(
         &self,
         c: &mut Compiler<'_>,
@@ -189,19 +192,16 @@ impl Program {
         let sloppy = !strict;
         let arena = &self.arena;
         let stmts = self.statements();
-        let private_pairs: Vec<(String, Atom)> = scope
-            .bindings
-            .iter()
-            .filter_map(|binding| {
-                let name = c.atoms.resolve(binding.atom)?;
-                name.strip_prefix("\0#")
-                    .map(|raw| (raw.to_owned(), binding.atom))
-            })
-            .collect();
-        let privates: Vec<(Atom, Atom)> = private_pairs
-            .into_iter()
-            .map(|(raw, atom)| (c.atoms.intern(&raw), atom))
-            .collect();
+        let mut privates: Vec<(Atom, Atom)> = Vec::new();
+        for binding in &scope.bindings {
+            let Some(raw) = c.atoms.resolve(binding.atom) else {
+                continue;
+            };
+            if let Some(raw) = raw.strip_prefix("\0#") {
+                let raw = raw.to_owned();
+                privates.push((c.atoms.intern(&raw), binding.atom));
+            }
+        }
         if !privates.is_empty() {
             c.private_scopes.push(privates);
         }
@@ -209,19 +209,15 @@ impl Program {
         c.ctx_mut().class_init = class_init;
         c.ctx_mut().super_call = scope.super_call;
         let bindings = &scope.bindings;
-        let mut groups: Vec<(u8, bool, usize, usize)> = Vec::new();
-        let mut start = 0usize;
-        while start < bindings.len() {
-            let (depth, own) = (bindings[start].depth, bindings[start].own);
-            let mut end = start + 1;
-            while end < bindings.len() && bindings[end].depth == depth && bindings[end].own == own {
-                end += 1;
+        let mut frame_depths: Vec<u8> = Vec::new();
+        let mut end = bindings.len();
+        while end > 0 {
+            let (depth, own) = (bindings[end - 1].depth, bindings[end - 1].own);
+            let mut start = end - 1;
+            while start > 0 && bindings[start - 1].depth == depth && bindings[start - 1].own == own
+            {
+                start -= 1;
             }
-            groups.push((depth, own, start, end));
-            start = end;
-        }
-        let mut frame_depths: Vec<u8> = Vec::with_capacity(groups.len());
-        for &(depth, own, start, end) in groups.iter().rev() {
             c.push_scope_frame(0);
             let frame_idx = c.funcs[0].scopes.len() - 1;
             c.funcs[0].scopes[frame_idx].own_vars = own;
@@ -229,8 +225,9 @@ impl Program {
                 push_eval_binding(c, binding, binding_kind_from_eval(binding.kind))?;
             }
             frame_depths.push(depth);
+            end = start;
         }
-        if !groups.is_empty() {
+        if !bindings.is_empty() {
             c.ctx_mut().func_scope = 0;
         }
         for d in 1..=scope.total {
@@ -242,11 +239,7 @@ impl Program {
         c.push_func(Some(0), strict, true, Atom::INVALID);
         c.ctx_mut().name = c.atom_eval;
         c.ctx_mut().eval.eval_script = Some(scope.script);
-        let mut flags = 0u16;
-        if strict {
-            flags |= ChunkFlags::STRICT;
-        }
-        c.ctx_mut().flags = flags;
+        c.ctx_mut().flags = if strict { ChunkFlags::STRICT } else { 0 };
         let eval_frame = c.push_scope_frame(0);
         c.ctx_mut().func_scope = eval_frame;
         let span = Span::default();

@@ -7,13 +7,15 @@
 //! `CallMethodIc` window `[dst, receiver, args..]` at `a` (`b=argc`, `c=ic`); `Ext` is two
 //! words (`encode_abx(Ext, op, arg0)` + payload); jumps are relative to the next instruction.
 
+use std::rc::Rc;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::compiler::buffers::BufferPool;
 use crate::compiler::bytecode::*;
-use crate::compiler::const_fold::{eval_const_binary, eval_const_unary};
+use crate::compiler::scope::analysis::Facts;
 use crate::compiler::scope::{Binding, BindingKind, ScopeFrame, UpvalueCache};
 use crate::compiler::verify::verify_chunk_inner;
 use crate::parser::PError as JsError;
@@ -21,16 +23,12 @@ use crate::error::{ErrorKind, Span};
 use crate::heap::Heap;
 
 pub use crate::compiler::verify::verify_chunk;
-use crate::parser::ast::{
-    AstArena, ExprId, ExprKind, PatKind, PropKey, Range, StmtKind, StringPool, VarKind,
-};
+use crate::parser::ast::{AstArena, ExprId, FnId, PropKey, Range, StringPool};
 use crate::value::{ChunkId, Value};
 
 mod scope_ops;
 mod shared;
 mod tables;
-
-const MAX_FOLD_DEPTH: u32 = 512;
 
 /// Registers that an instruction can name. The last index stays free, because some operands use
 /// it to say that there is no register.
@@ -265,6 +263,8 @@ pub(crate) struct Compiler<'a> {
     pub(crate) proposals: bool,
     pub(crate) lazy_plan: Option<Box<(usize, crate::compiler::lazy_store::LazyPlan)>>,
     pub(crate) pending_lazy_plan: Option<Box<crate::compiler::lazy_store::LazyPlan>>,
+    /// Facts about each function, computed at most once per source.
+    pub(crate) facts: FxHashMap<FnId, Rc<Facts>>,
 }
 
 impl<'a> Compiler<'a> {
@@ -310,6 +310,7 @@ impl<'a> Compiler<'a> {
             proposals: false,
             lazy_plan: None,
             pending_lazy_plan: None,
+            facts: FxHashMap::default(),
         }
     }
 
@@ -425,33 +426,32 @@ impl<'a> Compiler<'a> {
         self.add_fixup(pc, label, FixupKind::Rel24);
     }
 
+    fn emit_cond_jump(&mut self, op: Opcode, reg: u8, label: usize, span: Span) {
+        let pc = self.ctx().code.len();
+        self.emit_abx(op, reg, 0, span);
+        let kind = FixupKind::Rel16 { op, a: reg };
+        self.add_fixup(pc, label, kind);
+    }
+
     /// Emits `JmpIfFalse r[reg]` to `label` (16-bit, expanded if far).
     pub(crate) fn emit_jmp_if_false_label(&mut self, reg: u8, label: usize, span: Span) {
-        let pc = self.ctx().code.len();
-        self.emit_abx(Opcode::JmpIfFalse, reg, 0, span);
-        let kind = FixupKind::Rel16 {
-            op: Opcode::JmpIfFalse,
-            a: reg,
-        };
-        self.add_fixup(pc, label, kind);
+        self.emit_cond_jump(Opcode::JmpIfFalse, reg, label, span);
     }
 
     /// Emits `JmpIfTrue r[reg]` to `label`.
     pub(crate) fn emit_jmp_if_true_label(&mut self, reg: u8, label: usize, span: Span) {
+        self.emit_cond_jump(Opcode::JmpIfTrue, reg, label, span);
+    }
+
+    fn emit_ext_jump(&mut self, op: ExtOp, arg0: u16, label: usize, span: Span) {
         let pc = self.ctx().code.len();
-        self.emit_abx(Opcode::JmpIfTrue, reg, 0, span);
-        let kind = FixupKind::Rel16 {
-            op: Opcode::JmpIfTrue,
-            a: reg,
-        };
-        self.add_fixup(pc, label, kind);
+        self.emit_ext(op, arg0, 0, span);
+        self.add_fixup(pc, label, FixupKind::ExtRel24);
     }
 
     /// Emits an `Ext` conditional nullish jump to `label`.
     pub(crate) fn emit_ext_nullish_jump(&mut self, op: ExtOp, reg: u8, label: usize, span: Span) {
-        let pc = self.ctx().code.len();
-        self.emit_ext(op, reg as u16, 0, span);
-        self.add_fixup(pc, label, FixupKind::ExtRel24);
+        self.emit_ext_jump(op, reg as u16, label, span);
     }
 
     /// Emits a jump to `label` that is taken when a built-in iterator needs no call. Its `next`
@@ -464,9 +464,7 @@ impl<'a> Compiler<'a> {
         label: usize,
         span: Span,
     ) {
-        let pc = self.ctx().code.len();
-        self.emit_ext(op, u16::from(reg) | (u16::from(iter) << 8), 0, span);
-        self.add_fixup(pc, label, FixupKind::ExtRel24);
+        self.emit_ext_jump(op, u16::from(reg) | (u16::from(iter) << 8), label, span);
     }
 
     #[inline(always)]
@@ -491,10 +489,7 @@ impl<'a> Compiler<'a> {
             ));
         }
         f.temp_live += n;
-        let high = base + n;
-        if high > f.max_regs {
-            f.max_regs = high;
-        }
+        f.max_regs = f.max_regs.max(base + n);
         let _ = span;
         Ok(base as u8)
     }
@@ -522,11 +517,8 @@ impl<'a> Compiler<'a> {
                 super::spill::OUT_OF_LOCALS,
             ));
         }
-        let high = reg + count;
-        f.locals_next = high;
-        if high > f.max_regs {
-            f.max_regs = high;
-        }
+        f.locals_next = reg + count;
+        f.max_regs = f.max_regs.max(reg + count);
         let _ = span;
         Ok(reg as u8)
     }
@@ -549,9 +541,7 @@ impl<'a> Compiler<'a> {
             ));
         }
         f.wide_locals_next = slot + 1;
-        if slot + 1 > f.max_regs {
-            f.max_regs = slot + 1;
-        }
+        f.max_regs = f.max_regs.max(slot + 1);
         let _ = span;
         Ok((0, Some(slot)))
     }
@@ -833,144 +823,6 @@ impl<'a> Compiler<'a> {
         let frame_idx = self.ctx().scopes.len().saturating_sub(1);
         if let Some(frame) = self.ctx_mut().scopes.get_mut(frame_idx) {
             frame.push_binding(binding);
-        }
-        Ok(())
-    }
-
-    /// Returns the primitive value of a statically known leading `const` binding.
-    pub(crate) fn const_binding_value(&mut self, atom: Atom, at: u32) -> Option<Value> {
-        let cur = self.cur;
-        self.const_binding_value_from(cur, atom, at)
-    }
-
-    fn const_binding_value_from(&mut self, mut func: usize, atom: Atom, at: u32) -> Option<Value> {
-        if !self.const_atoms.contains(&atom) || self.dynamic_shadows(atom) {
-            return None;
-        }
-        loop {
-            let found = self.find_in_func_scopes(func, atom);
-            if let Some(binding) = found {
-                if binding.global
-                    || !matches!(binding.kind, BindingKind::Const | BindingKind::FunctionName)
-                    || binding.wide_slot.is_some()
-                {
-                    return None;
-                }
-                if binding.needs_tdz && at < binding.init_pos {
-                    return None;
-                }
-                let owner = binding.owner;
-                self.scan_owner_consts(owner);
-                return self
-                    .funcs
-                    .get(owner)
-                    .and_then(|ctx| ctx.const_regs.get(&binding.reg).copied());
-            }
-            func = self.funcs.get(func)?.parent?;
-        }
-    }
-
-    /// Evaluates a leading pure-declaration prefix for `owner`'s const bindings.
-    pub(crate) fn scan_owner_consts(&mut self, owner: usize) {
-        if self.funcs.get(owner).is_none_or(|ctx| ctx.const_scan_done) {
-            return;
-        }
-        self.funcs[owner].const_scan_done = true;
-        let arena = self.arena;
-        for &stmt_id in arena.stmt_items(self.funcs[owner].body) {
-            let (kind, decls) = match &arena.stmt(stmt_id).kind {
-                StmtKind::FunctionDecl { .. } | StmtKind::Empty => continue,
-                StmtKind::VarDecl { kind, decls } => (*kind, *decls),
-                _ => break,
-            };
-            let mut pure = true;
-            for decl in arena.declarators(decls) {
-                let (pat, init) = (decl.pat, decl.init);
-                let PatKind::Ident(atom) = arena.pat(pat).kind else {
-                    pure = false;
-                    break;
-                };
-                if init.is_none() {
-                    continue;
-                }
-                let Some(value) = self.eval_const_expr(init, owner) else {
-                    pure = false;
-                    break;
-                };
-                let owner_scope = self.funcs[owner].func_scope;
-                if kind == VarKind::Const
-                    && let Some(binding) = self.funcs[owner]
-                        .scopes
-                        .get(owner_scope)
-                        .and_then(|frame| frame.find(atom))
-                    && matches!(binding.kind, BindingKind::Const | BindingKind::FunctionName)
-                    && !binding.global
-                    && binding.wide_slot.is_none()
-                {
-                    self.funcs[owner].const_regs.insert(binding.reg, value);
-                }
-            }
-            if !pure {
-                break;
-            }
-        }
-    }
-
-    /// Evaluates a side-effect-free constant expression for `owner`.
-    pub(crate) fn eval_const_expr(&mut self, expr: ExprId, owner: usize) -> Option<Value> {
-        self.eval_const_expr_depth(expr, owner, 0)
-    }
-
-    fn eval_const_expr_depth(&mut self, expr: ExprId, owner: usize, depth: u32) -> Option<Value> {
-        if depth > MAX_FOLD_DEPTH {
-            return None;
-        }
-        let arena = self.arena;
-        let node = arena.expr(expr);
-        let at = node.span.start;
-        match node.kind {
-            ExprKind::Number(number) => Some(Value::from_number(number)),
-            ExprKind::Boolean(value) => Some(if value { Value::TRUE } else { Value::FALSE }),
-            ExprKind::Null => Some(Value::NULL),
-            ExprKind::Paren { inner } => self.eval_const_expr_depth(inner, owner, depth + 1),
-            ExprKind::Identifier(atom) => self.const_binding_value_from(owner, atom, at),
-            ExprKind::Unary { op, arg } => {
-                let value = self.eval_const_expr_depth(arg, owner, depth + 1)?;
-                eval_const_unary(op, value)
-            }
-            ExprKind::Binary { op, left, right } => {
-                let left = self.eval_const_expr_depth(left, owner, depth + 1)?;
-                let right = self.eval_const_expr_depth(right, owner, depth + 1)?;
-                eval_const_binary(op, left, right)
-            }
-            _ => None,
-        }
-    }
-
-    /// Loads a primitive constant directly without a register copy.
-    pub(crate) fn emit_plain_const(
-        &mut self,
-        dst: u8,
-        value: Value,
-        span: Span,
-    ) -> Result<(), JsError> {
-        if value.is_i32() {
-            let int = value.as_i32_unchecked();
-            if (-32768..=32767).contains(&int) {
-                self.emit_abx(Opcode::LoadSmi, dst, int as i16 as u16, span);
-                return Ok(());
-            }
-            return self.emit_const_value(dst, value, span);
-        }
-        if value.is_f64() {
-            return self.emit_const_value(dst, value, span);
-        }
-        if let Some(flag) = value.as_bool() {
-            self.emit_bool(flag, dst, span);
-        } else if value.is_null() {
-            self.emit_load_prim(PrimKind::Null, dst, span);
-        } else {
-            self.emit_undefined(dst, span);
         }
         Ok(())
     }

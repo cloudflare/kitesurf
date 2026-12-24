@@ -5,13 +5,12 @@
 //! Functions that carry state, such as the pair an executor receives. A native function is
 //! only a table entry, so these keep theirs in a heap record that dies with the function.
 
-use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, R, arg, err, sval, with_roots};
+use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, Host, R, arg, err, sval, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::{
     ArenaMutFixed, FLAG_CALLABLE, FLAG_EXOTIC, NativeSlots, ObjHeader, ObjectKind, SlabClass,
     payload_index,
 };
-use crate::host::HostHooks;
 use crate::value::{ObjectId, StringId, Value};
 use crate::vm::ops::to_string_value_with_host;
 use crate::vm::{Vm, is_callable, thrown_error};
@@ -57,21 +56,11 @@ pub(super) fn slots_mut(vm: &mut Vm, function: ObjectId) -> Option<ArenaMutFixed
 
 /// Stands in the native table for every function above. `NativeFn::call` never reaches it,
 /// because only the function object knows which record it belongs to.
-pub(super) fn without_object(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> R<Value> {
+pub(super) fn without_object(_vm: &mut Vm, _host: Host<'_>, _: Value, _: &[Value]) -> R<Value> {
     Err(err(ErrorKind::InternalError, "function has no state"))
 }
 
-pub(crate) fn call(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    function: ObjectId,
-    args: &[Value],
-) -> R<Value> {
+pub(crate) fn call(vm: &mut Vm, host: Host<'_>, function: ObjectId, args: &[Value]) -> R<Value> {
     let Some(slots) = slots(vm, function) else {
         return Err(err(ErrorKind::InternalError, "function has no state"));
     };
@@ -119,22 +108,24 @@ pub(crate) fn call(
                 vm.root_temp(result);
                 let promise = protocol::promise_resolve(vm, host, ctor, result)?;
                 vm.root_temp(promise);
-                let outcome = NativeSlots::Outcome {
-                    value,
-                    throws: rejected,
-                };
-                let pass_on = alloc(vm, outcome, 0);
+                let pass_on = alloc(
+                    vm,
+                    NativeSlots::Outcome {
+                        value,
+                        throws: rejected,
+                    },
+                    0,
+                );
                 vm.root_temp(pass_on);
                 protocol::invoke_then(vm, host, promise, &[pass_on])
             }
-            NativeSlots::Outcome {
-                value,
-                throws: false,
-            } => Ok(value),
-            NativeSlots::Outcome {
-                value,
-                throws: true,
-            } => Err(thrown_error(vm, value)),
+            NativeSlots::Outcome { value, throws } => {
+                if throws {
+                    Err(thrown_error(vm, value))
+                } else {
+                    Ok(value)
+                }
+            }
             NativeSlots::ResolveUrl { referrer } => resolve_url(vm, host, referrer, value),
             NativeSlots::Element {
                 combinator,
@@ -166,12 +157,7 @@ pub(crate) fn module_url_resolver(vm: &mut Vm, referrer: Value) -> R<Value> {
     })
 }
 
-fn resolve_url(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    referrer: Value,
-    specifier: Value,
-) -> R<Value> {
+fn resolve_url(vm: &mut Vm, host: Host<'_>, referrer: Value, specifier: Value) -> R<Value> {
     let specifier = to_string_value_with_host(vm, host, specifier)?;
     let text = |value: Value| {
         let id = value.as_string()?;

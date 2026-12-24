@@ -50,31 +50,20 @@ fn set_on_host_proto(
                 return Ok(Some(Inherited::Handled));
             }
             if !is_window_of_global {
-                return if strict {
-                    Err(property_errors::read_only(vm, recv, atom))
-                } else {
-                    Ok(Some(Inherited::Refused))
-                };
+                return shadow(vm, recv, atom, false, strict).map(Some);
             }
         } else if !desc.writable.unwrap_or(true) {
-            return if strict {
-                Err(property_errors::read_only(vm, recv, atom))
-            } else {
-                Ok(Some(Inherited::Refused))
-            };
+            return shadow(vm, recv, atom, false, strict).map(Some);
         } else if !is_window_of_global {
             return Ok(Some(Inherited::Absent));
         }
     }
     if is_window_of_global {
         let ok = host.host_set_prop(vm, handle, Value::from_object(proto), atom, value)?;
-        return if ok {
-            Ok(Some(Inherited::Handled))
-        } else if strict {
-            Err(property_errors::read_only(vm, recv, atom))
-        } else {
-            Ok(Some(Inherited::Refused))
-        };
+        if ok {
+            return Ok(Some(Inherited::Handled));
+        }
+        return shadow(vm, recv, atom, false, strict).map(Some);
     }
     Ok(None)
 }
@@ -124,9 +113,7 @@ pub(super) fn set_on_proto(
             });
         }
         if let Some(writable) = unnamed_property(vm, proto, header, atom) {
-            return shadow(writable, strict, || {
-                property_errors::read_only(vm, recv, atom)
-            });
+            return shadow(vm, recv, atom, writable, strict);
         }
         if header.shape == ShapeId::DICT {
             if let Some(dict) = vm.heap.dicts.get_raw(header.aux)
@@ -135,9 +122,7 @@ pub(super) fn set_on_proto(
                 return invoke_proto_setter(vm, host, entry, atom, recv, value, strict);
             }
         } else if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
-            return shadow(slot.flags.is_writable(), strict, || {
-                property_errors::read_only(vm, recv, atom)
-            });
+            return shadow(vm, recv, atom, slot.flags.is_writable(), strict);
         }
         current = header.proto;
     }
@@ -147,15 +132,17 @@ pub(super) fn set_on_proto(
 /// What an inherited data property means for the assignment: the receiver gets a property of its
 /// own, unless the inherited one is read-only.
 fn shadow(
+    vm: &Vm,
+    recv: Value,
+    atom: Atom,
     writable: bool,
     strict: bool,
-    read_only: impl FnOnce() -> JsError,
 ) -> Result<Inherited, JsError> {
     if writable {
         return Ok(Inherited::Absent);
     }
     if strict {
-        return Err(read_only());
+        return Err(property_errors::read_only(vm, recv, atom));
     }
     Ok(Inherited::Refused)
 }
@@ -195,17 +182,10 @@ fn invoke_proto_setter(
             vm.call_value(entry.setter, recv, &[value], host)?;
             return Ok(Inherited::Handled);
         }
-        return if strict {
-            Err(property_errors::read_only(vm, recv, atom))
-        } else {
-            Ok(Inherited::Refused)
-        };
+        return shadow(vm, recv, atom, false, strict);
     }
     if !entry.flags.is_writable() {
-        if strict {
-            return Err(property_errors::read_only(vm, recv, atom));
-        }
-        return Ok(Inherited::Refused);
+        return shadow(vm, recv, atom, false, strict);
     }
     Ok(Inherited::Absent)
 }

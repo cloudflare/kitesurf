@@ -135,7 +135,7 @@ wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = "0.4"
 js-sys = { workspace = true }
 # Wind runs page JS and CDP evaluations in the core wasm.
-wind = { path = "../wind", default-features = false, features = ["annex-b"] }
+wind = { path = "../wind", default-features = false, features = ["annex-b", "host-delegation"] }
 # getrandom 0.2 on wasm32-unknown-unknown sources entropy through crypto.getRandomValues.
 getrandom = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }

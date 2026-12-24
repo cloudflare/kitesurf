@@ -95,6 +95,32 @@ fn deep_nesting_gives_none_instead_of_overflowing() {
 }
 
 #[test]
+fn nesting_up_to_the_walk_limit_is_searched() {
+    // Each sum adds one level, and the parser accepts long sums. The limits show the levels that
+    // the code around the sum adds.
+    for (open, close, limit) in [
+        ("", "", 1020),
+        ("var a = ", "", 1019),
+        ("for (var a = ", ";;) {}", 1019),
+        ("{", "}", 1018),
+        ("switch (0) { case 0: ", "}", 1018),
+        ("`${", "}`", 1018),
+        ("f(", ")", 1018),
+        ("({ a: ", "})", 1017),
+        ("({ [", "]: 1 })", 1017),
+        ("function f() { ", "}", 1017),
+        ("class A { static { ", "} }", 1017),
+    ] {
+        let nested = |count: usize| {
+            let sum = " + 1".repeat(count);
+            urls(&format!("{open}importScripts('a.js'){sum}{close}"))
+        };
+        assert_eq!(nested(limit), ["a.js"], "{open} at the limit");
+        assert_eq!(nested(limit + 1), Vec::<String>::new(), "{open} over it");
+    }
+}
+
+#[test]
 fn nested_calls_are_visited_in_source_order() {
     assert_eq!(
         urls(r#"importScripts("a.js", importScripts("b.js"));"#),

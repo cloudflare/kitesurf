@@ -10,7 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::Vm;
 use super::call::{enter_private, store_pc};
 use super::call_cold::{PRIVATE_KEY_BIT, PRIVATE_SYMBOL_BIT, is_private_key};
-use super::cold_ops::{error_outcome, read_reg, set_dest};
+use super::cold_ops::{Step, read_reg, set_dest};
 use super::dispatch::bool_value;
 use super::ic_cold::{add_pic_entry, describe_own_get, load_ic, store_ic};
 use super::private_errors::{PrivateFailure, Verb, named};
@@ -76,6 +76,7 @@ pub(crate) struct PrivateNames {
 impl PrivateNames {
     /// Has to follow every collection that freed code. The next class with the same number would
     /// count as another evaluation of the old one, and no cache could rely on it.
+    #[optimize(size)]
     pub(super) fn forget_freed_code(&mut self, chunks: &ChunkArena) {
         self.declared.retain(|&(id, _), _| {
             let chunk = chunks.get(id);
@@ -99,6 +100,7 @@ impl PrivateSite {
     /// Returns `None` for the cache of a public property. Every miss asks this, so it has to be
     /// quick.
     #[inline]
+    #[optimize(size)]
     pub(super) fn of(
         cache: InlineCache,
         chunk: ChunkId,
@@ -115,12 +117,14 @@ impl PrivateSite {
         })
     }
 
+    #[optimize(size)]
     fn key(self, vm: &Vm) -> Result<Atom, JsError> {
         let variable = usize::from(self.place as u16);
         let top = vm.frames.len().wrapping_sub(1);
         key_atom(upvalue::read_upval(vm, top, variable).unwrap_or(Value::UNDEFINED))
     }
 
+    #[optimize(size)]
     fn keep(self, vm: &mut Vm, entry: PicEntry) {
         let next = add_pic_entry(vm, self.chunk, self.cache, entry);
         store_ic(vm, self.chunk, self.index, next);
@@ -129,6 +133,7 @@ impl PrivateSite {
 
     /// Lets the next read or write of an object like `id` find the member `key` by its shape.
     /// Methods can be cached too, as a write looks at the attributes that are kept.
+    #[optimize(size)]
     fn remember(self, vm: &mut Vm, id: ObjectId, key: Atom) {
         if self.cache.kind() == IcKind::Megamorphic || !is_unique(vm, key) {
             return;
@@ -146,6 +151,7 @@ impl PrivateSite {
 
     /// Lets the next object that looks like `before` get the member without a check. An object
     /// that already has it has another shape, so it still gets an error.
+    #[optimize(size)]
     fn remember_addition(self, vm: &mut Vm, before: ObjHeader, id: ObjectId, key: Atom) {
         let after = vm.heap.header(id);
         let from_shape = before.shape.is_dynamic()
@@ -179,6 +185,7 @@ impl PrivateSite {
 
 /// Whether the class that made `key` was evaluated once, so that whoever runs its code uses the
 /// same key.
+#[optimize(size)]
 fn is_unique(vm: &Vm, key: Atom) -> bool {
     let Some(SymbolId(name)) = key.symbol_id() else {
         return false;
@@ -189,10 +196,12 @@ fn is_unique(vm: &Vm, key: Atom) -> bool {
 
 /// Whether an object with the private member `key` should have a dictionary. The answer is the
 /// same for the second half of an accessor.
+#[optimize(size)]
 pub(super) fn avoids_shapes(key: Atom) -> bool {
     is_private_key(key) && key.0 & WITHOUT_SHAPE != 0
 }
 
+#[optimize(size)]
 fn finish(
     vm: &mut Vm,
     site: PrivateSite,
@@ -208,6 +217,7 @@ fn finish(
 
 /// Reads a private member that the cache of `site` does not know. With `dest`, a getter may have
 /// become the top frame, and `Caught` lets the loop continue there.
+#[optimize(size)]
 pub(super) fn read(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -220,6 +230,7 @@ pub(super) fn read(
     finish(vm, site, Verb::Read, object, result)
 }
 
+#[optimize(size)]
 fn try_read(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -245,6 +256,7 @@ fn try_read(
 
 /// Writes a private member that the cache of `site` does not know. A setter may have become the
 /// top frame, like a getter in `read`.
+#[optimize(size)]
 pub(super) fn write(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -257,6 +269,7 @@ pub(super) fn write(
     finish(vm, site, Verb::Write, target, result)
 }
 
+#[optimize(size)]
 fn try_write(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -285,11 +298,13 @@ fn try_write(
 
 /// Adds a private member to an object with a shape that the cache of `site` does not know.
 /// This runs no other code, because the function or value exists already.
+#[optimize(size)]
 pub(super) fn define(vm: &mut Vm, site: PrivateSite, target: Value, value: Value) -> OpResult {
     let result = try_define(vm, site, target, value);
     result.unwrap_or_else(|error| exception::raise_error(vm, site.instr_pc, error))
 }
 
+#[optimize(size)]
 fn try_define(
     vm: &mut Vm,
     site: PrivateSite,
@@ -311,6 +326,7 @@ fn try_define(
     Ok(OpResult::Value(Value::TRUE))
 }
 
+#[optimize(size)]
 fn add_member(
     vm: &mut Vm,
     id: ObjectId,
@@ -332,6 +348,7 @@ fn add_member(
     members::def_private(vm, id, key, value, flags)
 }
 
+#[optimize(size)]
 pub(super) fn exec(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -340,30 +357,28 @@ pub(super) fn exec(
     payload: u32,
     instr_pc: u32,
     base: usize,
-) -> ExtOutcome {
-    let result = match op {
-        ExtOp::CreatePrivateKey => create_key(vm, instr_pc).map(Some),
-        _ => with_key(vm, host, op, payload, base).map_err(|failure| {
-            let verb = match op {
-                ExtOp::SetPrivateKey => Verb::Write,
-                ExtOp::HasPrivateKey => Verb::Has,
-                _ => Verb::Read,
-            };
-            let target = read_reg(vm, base, payload as u8);
-            named(vm, instr_pc, failure, verb, target)
-        }),
-    };
-    match result {
-        Ok(value) => {
-            if let Some(value) = value {
-                set_dest(vm, base + usize::from(arg0 as u8), value);
-            }
-            ExtOutcome::Continue
-        }
-        Err(error) => error_outcome(vm, instr_pc, error),
+) -> Step {
+    if op == ExtOp::CreatePrivateKey {
+        let value = create_key(vm, instr_pc)?;
+        set_dest(vm, base + usize::from(arg0 as u8), value);
+        return Ok(ExtOutcome::Continue);
     }
+    let value = with_key(vm, host, op, payload, base).map_err(|failure| {
+        let verb = match op {
+            ExtOp::SetPrivateKey => Verb::Write,
+            ExtOp::HasPrivateKey => Verb::Has,
+            _ => Verb::Read,
+        };
+        let target = read_reg(vm, base, payload as u8);
+        named(vm, instr_pc, failure, verb, target)
+    })?;
+    if let Some(value) = value {
+        set_dest(vm, base + usize::from(arg0 as u8), value);
+    }
+    Ok(ExtOutcome::Continue)
 }
 
+#[optimize(size)]
 fn with_key(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -374,7 +389,23 @@ fn with_key(
     let [object, key, value, mode] = payload.to_le_bytes();
     let object = read_reg(vm, base, object);
     if op == ExtOp::HasPrivateKey && mode == HAS_THROUGH_CACHE {
-        return has_through_cache(vm, object, usize::from(key)).map(Some);
+        let index = usize::from(key);
+        let chunk = vm.frames.last().map(|frame| frame.chunk);
+        let site = chunk
+            .and_then(|chunk| PrivateSite::of(load_ic(vm, chunk, index)?, chunk, index, 0))
+            .ok_or_else(|| internal("missing private cache"))?;
+        let cache = site.cache;
+        let own = matches!(cache.kind(), IcKind::OwnInline | IcKind::OwnOverflow);
+        let id = object.as_object();
+        if own && id.is_some_and(|id| vm.heap.shape_of(id) == cache.shape) {
+            return Ok(Some(Value::TRUE));
+        }
+        let key = site.key(vm)?;
+        let found = members::finds_private(vm, object, key)?;
+        if let Some(id) = id.filter(|_| found) {
+            site.remember(vm, id, key);
+        }
+        return Ok(Some(bool_value(found)));
     }
     let key = key_atom(read_reg(vm, base, key))?;
     let value = read_reg(vm, base, value);
@@ -395,29 +426,14 @@ fn with_key(
     }
 }
 
-fn internal(message: &str) -> JsError {
-    JsError::new(ErrorKind::InternalError, message)
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn internal(message: &'static str) -> JsError {
+    crate::error::error(ErrorKind::InternalError, message)
 }
 
-fn has_through_cache(vm: &mut Vm, object: Value, index: usize) -> Result<Value, PrivateFailure> {
-    let chunk = vm.frames.last().map(|frame| frame.chunk);
-    let site = chunk
-        .and_then(|chunk| PrivateSite::of(load_ic(vm, chunk, index)?, chunk, index, 0))
-        .ok_or_else(|| internal("missing private cache"))?;
-    let cache = site.cache;
-    let own = matches!(cache.kind(), IcKind::OwnInline | IcKind::OwnOverflow);
-    let id = object.as_object();
-    if own && id.is_some_and(|id| vm.heap.shape_of(id) == cache.shape) {
-        return Ok(Value::TRUE);
-    }
-    let key = site.key(vm)?;
-    let found = members::finds_private(vm, object, key)?;
-    if let Some(id) = id.filter(|_| found) {
-        site.remember(vm, id, key);
-    }
-    Ok(bool_value(found))
-}
-
+#[optimize(size)]
 fn key_atom(key: Value) -> Result<Atom, JsError> {
     let number = key.as_i32().and_then(|key| u32::try_from(key).ok());
     let number = number
@@ -429,6 +445,7 @@ fn key_atom(key: Value) -> Result<Atom, JsError> {
 
 /// Makes the key of one private name for one evaluation of its class. From the second one on
 /// no cache can rely on the class of an object, so those that already do have to be emptied.
+#[optimize(size)]
 fn create_key(vm: &mut Vm, instr_pc: u32) -> Result<Value, JsError> {
     let chunk = vm.frames.last().map(|frame| frame.chunk);
     let chunk = chunk.ok_or_else(|| internal("no class to make a private key for"))?;

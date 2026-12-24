@@ -13,10 +13,11 @@ use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 
-use super::{R, arg, fresh_object, set_prop, sval, to_str, with_roots};
+use super::{R, arg, fresh_object, with_roots};
 
 const GLOBAL_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 
+#[optimize(size)]
 pub(super) fn global_eval(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -31,6 +32,7 @@ pub(super) fn global_eval(
     crate::vm::cold_ops::indirect_eval(vm, host, &source, decode_surrogates)
 }
 
+#[optimize(size)]
 fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bool) -> R<Value> {
     vm.collect_if_due(host, source.len());
     let first = vm.chunks.mark();
@@ -41,29 +43,15 @@ fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bo
     let chunk = if lazy {
         crate::compiler::lazy_store::compile_script_source(vm, source)?
     } else {
-        let chunk = if let Some(result) =
-            crate::compiler::single_pass::try_compile_script_single_pass(
-                source,
-                &mut vm.heap,
-                &mut vm.atoms,
-                &mut vm.chunks,
-            ) {
-            result?
-        } else {
-            let program = crate::parser::parse_script_with_proposals(
-                source,
-                &mut vm.atoms,
-                false,
-                vm.proposals,
-            )?;
-            crate::compiler::compile_script(
-                &program,
-                &mut vm.heap,
-                &mut vm.atoms,
-                &mut vm.chunks,
-                false,
-            )?
-        };
+        let program =
+            crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
+        let chunk = crate::compiler::compile_script(
+            &program,
+            &mut vm.heap,
+            &mut vm.atoms,
+            &mut vm.chunks,
+            false,
+        )?;
         vm.attach_source(first, source);
         chunk
     };
@@ -83,6 +71,7 @@ fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bo
 
 /// Compiles a builtin written in JS when a page first needs it. Page code may have run by then,
 /// so the source must take every intrinsic it uses from its caller.
+#[optimize(size)]
 pub(super) fn evaluate_late_builtin(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -178,9 +167,10 @@ pub fn install_all(
     super::object::install_object_builtins(vm, &mut intrinsics);
     super::function::install_function_builtins(vm, &mut intrinsics);
     super::error::install_error_builtins(vm, &mut intrinsics);
+    // Array.fromAsync captures Math.floor while the realm is built, so Math must come first.
+    super::math::install_math_builtins(vm, &mut intrinsics);
     super::array::install_array_builtins(vm, &mut intrinsics);
     super::number::install_number_builtins(vm, &mut intrinsics);
-    super::math::install_math_builtins(vm, &mut intrinsics);
     super::bigint::install_bigint_builtins(vm, &mut intrinsics);
     super::date::install_date_builtins(vm, &mut intrinsics);
     super::json::install_json_builtins(vm, &mut intrinsics);
@@ -200,6 +190,7 @@ pub fn install_all(
     super::disposable::install_disposable_builtins(vm);
     #[cfg(feature = "temporal")]
     super::temporal::install_temporal_builtins(vm);
+    #[cfg(feature = "intl")]
     super::intl::install_intl_builtins(vm);
     super::string::install_string_builtins(vm, &mut intrinsics);
     super::regexp::install_regexp_builtins_core(vm);
@@ -211,61 +202,6 @@ pub fn install_all(
     sync_global_object_properties(vm);
     intrinsics
 }
-
-fn make_error(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    proto: Option<ObjectId>,
-    name: &str,
-    args: &[Value],
-) -> R<Value> {
-    with_roots(vm, |vm| {
-        let id = fresh_object(
-            vm,
-            ObjectKind::Ordinary,
-            SlabClass::Class2,
-            ShapeId::EMPTY,
-            proto,
-        );
-        let value = Value::from_object(id);
-        vm.root_temp(value);
-        if !arg(args, 0).is_undefined() {
-            let message = Value::from_string(to_str(vm, host, arg(args, 0))?);
-            vm.root_temp(message);
-            set_prop(vm, host, value, "message", message);
-        }
-        let name_value = sval(vm, name);
-        vm.root_temp(name_value);
-        set_prop(vm, host, value, "name", name_value);
-        Ok(value)
-    })
-}
-
-macro_rules! error_ctor_fn {
-    ($name:ident, $proto:ident, $label:literal) => {
-        pub(super) fn $name(
-            vm: &mut Vm,
-            host: &mut dyn HostHooks<Vm>,
-            _this: Value,
-            args: &[Value],
-        ) -> R<Value> {
-            let proto = vm.intrinsics.$proto;
-            make_error(vm, host, proto, $label, args)
-        }
-    };
-}
-
-error_ctor_fn!(error_ctor, error_proto, "Error");
-error_ctor_fn!(type_error_ctor, type_error_proto, "TypeError");
-error_ctor_fn!(range_error_ctor, range_error_proto, "RangeError");
-error_ctor_fn!(
-    reference_error_ctor,
-    reference_error_proto,
-    "ReferenceError"
-);
-error_ctor_fn!(syntax_error_ctor, syntax_error_proto, "SyntaxError");
-error_ctor_fn!(eval_error_ctor, eval_error_proto, "EvalError");
-error_ctor_fn!(uri_error_ctor, uri_error_proto, "URIError");
 
 #[cfg(test)]
 mod tests {
@@ -350,14 +286,111 @@ mod tests {
                 "(function(){return [Iterator.from([1,2,3]).map(function(x){return x*2}).toArray().join(','),typeof Promise.resolve(1).then].join('|')})()",
                 "2,4,6|function",
             ),
-            (
-                "(function(){return [(1234567).toLocaleString('en-US'),'a'.localeCompare('b')<0,typeof new Proxy({},{}).x].join('|')})()",
-                "1,234,567|true|undefined",
-            ),
         ];
         for (source, expected) in rows {
             assert_eq!(eval(source), *expected, "{source}");
         }
+        #[cfg(feature = "intl")]
+        let locale_expected = "1,234,567|true|undefined";
+        #[cfg(not(feature = "intl"))]
+        let locale_expected = "1234567|true|undefined";
+        assert_eq!(
+            eval(
+                "(function(){return [(1234567).toLocaleString('en-US'),'a'.localeCompare('b')<0,typeof new Proxy({},{}).x].join('|')})()"
+            ),
+            locale_expected
+        );
+    }
+
+    #[test]
+    fn no_bootstrap_placeholder_remains_in_finished_realm() {
+        use crate::heap::{ElementsKind, ObjectKind};
+        use crate::value::{ObjectId, ShapeId, Value};
+        use crate::vm::NativeFnPtr;
+        use crate::vm::property::read_own_slot;
+        use rustc_hash::FxHashSet;
+
+        let engine = Engine::new().expect("engine");
+        let vm = &engine.realm().vm;
+        let placeholder: NativeFnPtr = super::super::bootstrap::bootstrap_placeholder;
+        assert!(core::ptr::fn_addr_eq(placeholder, placeholder));
+
+        let mut seen: FxHashSet<ObjectId> = FxHashSet::default();
+        let mut queue: Vec<ObjectId> = Vec::new();
+        let enqueue = |value: Value, seen: &mut FxHashSet<ObjectId>, queue: &mut Vec<ObjectId>| {
+            if let Some(id) = value.as_object()
+                && seen.insert(id)
+            {
+                queue.push(id);
+            }
+        };
+        if let Some(global) = vm.global_object {
+            enqueue(Value::from_object(global), &mut seen, &mut queue);
+        }
+        for binding in &vm.globals {
+            enqueue(binding.value, &mut seen, &mut queue);
+        }
+        for &value in vm.hidden_globals.values() {
+            enqueue(value, &mut seen, &mut queue);
+        }
+
+        let mut checked_natives = 0usize;
+        while let Some(id) = queue.pop() {
+            let header = vm.heap.header(id);
+            if header.kind == ObjectKind::NativeFn {
+                let native = &vm.natives[header.aux_u32 as usize];
+                checked_natives += 1;
+                assert!(
+                    !core::ptr::fn_addr_eq(native.func, placeholder),
+                    "bootstrap_placeholder remained reachable at native {}",
+                    vm.atoms.resolve(native.name).unwrap_or("<unnamed>")
+                );
+            }
+            if let Some(proto) = header.proto {
+                enqueue(Value::from_object(proto), &mut seen, &mut queue);
+            }
+            if header.shape == ShapeId::DICT {
+                if let Some(dict) = vm.heap.dicts.get_raw(header.aux) {
+                    for entry in dict.iter() {
+                        enqueue(entry.value, &mut seen, &mut queue);
+                        enqueue(entry.setter, &mut seen, &mut queue);
+                    }
+                }
+            } else {
+                let mut cursor = header.shape;
+                while cursor.is_dynamic() {
+                    let Some(data) = vm.heap.shapes.shape(cursor) else {
+                        break;
+                    };
+                    let val = read_own_slot(vm, id, header, data.last_slot().offset);
+                    enqueue(val, &mut seen, &mut queue);
+                    cursor = data.parent().unwrap_or(ShapeId::EMPTY);
+                }
+            }
+            if let Some(elements) = header.elements
+                && let Some(kind) = vm.heap.elements.get(elements)
+            {
+                match kind {
+                    ElementsKind::PackedValues(vals) => {
+                        for &val in vals {
+                            enqueue(val, &mut seen, &mut queue);
+                        }
+                    }
+                    ElementsKind::Sparse(map) => {
+                        for &val in map.values() {
+                            enqueue(val, &mut seen, &mut queue);
+                        }
+                    }
+                    ElementsKind::Empty
+                    | ElementsKind::PackedI32(_)
+                    | ElementsKind::PackedF64(_) => {}
+                }
+            }
+        }
+        assert!(
+            checked_natives > 100,
+            "walked too few natives: {checked_natives}"
+        );
     }
 
     #[test]

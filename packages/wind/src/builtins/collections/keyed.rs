@@ -5,12 +5,12 @@
 //! Keyed access to the `Map` and `Set` tables of a heap, by the payload index of their object.
 //! `(Value, Value)` entries select a `Map` and `Value` entries a `Set`.
 
-use crate::atom::Atom;
 use crate::builtins::collections_ops::{hash_parts, same_value_zero_parts};
-use crate::heap::{Arena, BufferBytes, Entry, ObjHeader, ObjectKind, OrderedTable, SlabClass};
+use crate::heap::arena::BufferBytes;
+use crate::heap::{Arena, Entry, ObjHeader, ObjectKind, OrderedTable, SlabClass};
 use crate::shape::DictObject;
 use crate::string::StringArena;
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ShapeId, Value};
 use crate::vm::Vm;
 
 #[inline]
@@ -18,7 +18,7 @@ fn locate_in<E: Entry>(
     table: &OrderedTable<E>,
     key: Value,
     strings: &mut StringArena,
-    bigints: &Arena<num_bigint::BigInt>,
+    bigints: &Arena<crate::bigint::BigInt>,
 ) -> (Option<usize>, Option<u32>) {
     if !table.is_indexed() {
         let at = table.scan(|stored| same_value_zero_parts(stored, key, strings, bigints));
@@ -38,7 +38,7 @@ pub(super) fn store_in_table<E: Entry>(
     table: &mut OrderedTable<E>,
     entry: E,
     strings: &mut StringArena,
-    bigints: &Arena<num_bigint::BigInt>,
+    bigints: &Arena<crate::bigint::BigInt>,
 ) -> Option<usize> {
     let key = entry.key();
     let (at, mut hash) = locate_in(table, key, strings, bigints);
@@ -135,22 +135,6 @@ pub(super) fn size<E: Entry>(vm: &Vm, payload: u32) -> usize {
 /// by its insertion number and not by a position that a compaction could move.
 pub(crate) fn next_entry<E: Entry>(vm: &Vm, payload: u32, cursor: &mut u64) -> Option<E> {
     E::arena(&vm.heap).get_raw(payload)?.next_live(cursor)
-}
-
-/// Saves the original `Map` prototype, `[Symbol.iterator]` method, and iterator prototypes.
-/// Loops compare against these to tell whether a page has replaced built-in iteration.
-pub(super) fn record_intrinsics(
-    vm: &mut Vm,
-    map_proto: ObjectId,
-    symbol: Atom,
-    map_iter_proto: ObjectId,
-    set_iter_proto: ObjectId,
-) {
-    vm.intrinsics.map_proto = Some(map_proto);
-    vm.intrinsics.map_entries = crate::builtins::object::own_entry(vm, map_proto, symbol)
-        .and_then(|entry| entry.value.as_object());
-    vm.intrinsics.map_iterator = crate::vm::iterator_ids(vm, map_iter_proto);
-    vm.intrinsics.set_iterator = crate::vm::iterator_ids(vm, set_iter_proto);
 }
 
 /// Creates a `Map` entries iterator already positioned at `cursor`.

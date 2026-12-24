@@ -5,7 +5,7 @@
 //! A slow path must root the operand it is not converting: user code run for the other
 //! operand can overwrite the only register that still held it, then trigger a collection.
 
-use num_bigint::BigInt;
+use crate::bigint::BigInt;
 
 use crate::atom::Atom;
 use crate::error::JsError;

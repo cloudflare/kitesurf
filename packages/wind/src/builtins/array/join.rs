@@ -26,10 +26,7 @@ pub(super) fn push_dense_run(
     sep: Text<'_>,
     out: &mut TextBuilder,
 ) -> (u64, u64) {
-    let Some(elements) = heap.elements_of(id) else {
-        return (start, 0);
-    };
-    let Some(kind) = heap.elements.get(elements) else {
+    let Some(kind) = heap.elements_of(id).and_then(|e| heap.elements.get(e)) else {
         return (start, 0);
     };
     let end = len.min(u64::from(kind.len()));

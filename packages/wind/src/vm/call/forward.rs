@@ -427,7 +427,10 @@ pub(super) fn invoke_bound(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let Some(bound) = bound_function(vm, callee) else {
-        return Err(JsError::new(ErrorKind::InternalError, super::ERR_NO_CHUNK));
+        return Err(crate::error::error(
+            ErrorKind::InternalError,
+            super::ERR_NO_CHUNK,
+        ));
     };
     if !is_bound_value(vm, bound.target) {
         let mut all = bound.args;

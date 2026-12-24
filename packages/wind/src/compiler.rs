@@ -17,7 +17,6 @@ pub(crate) mod expr;
 mod function;
 mod ic_slots;
 pub mod lazy;
-mod lazy_free;
 pub mod lazy_store;
 mod lazy_snapshot;
 mod local_facts;
@@ -26,9 +25,9 @@ mod operand_order;
 mod pattern;
 mod private_names;
 mod retarget;
-mod scope;
+pub(crate) mod scope;
+mod segment;
 pub(crate) mod spill;
-pub mod single_pass;
 mod stmt;
 mod swap;
 mod verify;
@@ -39,7 +38,7 @@ pub use emit::verify_chunk;
 pub use swap::{
     crc32, deserialize_chunk, evict_chunk, evict_chunk_round, restore_chunk, serialize_chunk,
 };
-pub(crate) use verify::instruction_words;
+pub(crate) use verify::{instruction_words, jump_target};
 
 use crate::atom::AtomTable;
 use crate::compiler::bytecode::{ChunkArena, ChunkFlags};
@@ -205,7 +204,7 @@ fn expand_unfit_pass(f: &mut emit::FuncCtx, fused: bool) -> CResult<bool> {
         return Ok(false);
     }
     let mut order: Vec<usize> = (0..expansions.len()).collect();
-    order.sort_by_key(|&index| expansions[index].old_pc);
+    order.sort_unstable_by_key(|&index| (expansions[index].old_pc, index));
     let old_len = f.code.len();
     let mut new_code = Vec::with_capacity(old_len + expansions.len());
     let mut new_spans = Vec::with_capacity(old_len + expansions.len());

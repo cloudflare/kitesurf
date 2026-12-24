@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 
 use super::*;
 use crate::builtins::array_ops::kind_from_values;
-use crate::error::{ErrorKind, JsError};
+use crate::error::JsError;
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ExtOp, Opcode, Prologue, SpanTable, encode_abx};
 use crate::error::Span;
 use crate::shape::PropertyFlags;
@@ -317,10 +317,7 @@ pub(crate) fn template_concat_window(
         vm.exit_roots(base);
         let text = converted?;
         let Some(id) = text.as_string() else {
-            return Err(JsError::new(
-                ErrorKind::TypeError,
-                "string conversion failed",
-            ));
+            return Err(type_error("string conversion failed"));
         };
         result = Some(match result {
             Some(left) => vm.heap.strings.concat(left, id)?,
@@ -351,7 +348,7 @@ fn build_prologue_chunk(
         .chunks
         .get(original)
         .and_then(|entry| entry.as_resident())
-        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "generator chunk is not resident"))?;
+        .ok_or_else(|| internal_error("generator chunk is not resident"))?;
     let end = prefix_end.min(body.code.len());
     let mut code = Vec::with_capacity(end + 3);
     code.extend_from_slice(&body.code[..end]);
@@ -425,10 +422,7 @@ pub(super) fn run_prologue_frame(
 ) -> Result<(), JsError> {
     if !guarded {
         let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
-            return Err(JsError::new(
-                ErrorKind::RangeError,
-                crate::vm::call::ERR_MAX_STACK,
-            ));
+            return Err(stack_error());
         };
         let vm = &mut *guard.vm;
         return run_prologue_frame_inner(vm, host, closure, chunk, gen_id, this, args);

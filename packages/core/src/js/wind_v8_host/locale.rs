@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Gives a page V8's `Intl` and locale methods, because Wind carries no locale or time zone data.
+//! Gives a page V8's `Intl`, locale methods, and disposable stacks that Wind delegates.
 
 use js_sys::Reflect;
 use wasm_bindgen::JsValue;
@@ -61,7 +61,7 @@ fn copy_from_v8(
     define_own_property(vm, host, to, key, &desc).map(drop)
 }
 
-/// Replaces Wind's `Intl` and locale methods on a new realm's `global`.
+/// Replaces Wind's `Intl`, locale methods, and disposable stacks on a new realm's `global`.
 pub(super) fn install(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -71,6 +71,14 @@ pub(super) fn install(
     let v8_global: JsValue = super::global_this();
     let global = Value::from_object(global);
     copy_from_v8(vm, host, shared, (&v8_global, global), "Intl")?;
+    copy_from_v8(vm, host, shared, (&v8_global, global), "DisposableStack")?;
+    copy_from_v8(
+        vm,
+        host,
+        shared,
+        (&v8_global, global),
+        "AsyncDisposableStack",
+    )?;
     // Wind's own methods of Number and BigInt format with it, because V8's refuse a boxed number
     // of another engine.
     if let Some(format) = v8_get(&v8_global, "Intl").and_then(|intl| v8_get(&intl, "NumberFormat"))

@@ -4,9 +4,7 @@
 
 //! `try`/`catch`/`finally` lowering.
 
-use super::{Ctx, R, STATE_JUMP_BASE, STATE_NORMAL, STATE_RETURN, STATE_THROW};
-use crate::compiler::bytecode::*;
-use crate::compiler::emit::PendingHandler;
+use super::{Ctx, R, STATE_NORMAL, STATE_THROW};
 use crate::compiler::scope::{BindingKind, LexDecls, analyze_params, declare_param_names};
 use crate::error::Span;
 use crate::parser::PError as JsError;
@@ -50,13 +48,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
             self.bind_label(try_start);
             self.compile_stmt_with(block, ctx)?;
             self.bind_label(try_end);
-            self.ctx_mut().handlers_pending.push(PendingHandler {
-                try_start,
-                try_end,
-                handler: handler_label,
-                catch_reg,
-                is_finally: false,
-            });
+            self.push_handler(try_start, try_end, handler_label, catch_reg);
             self.emit_jmp_label(after, span);
             self.bind_label(handler_label);
             if self.ctx().capture_events != capture_base {
@@ -80,28 +72,20 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
             None => throw_reg,
         };
         self.push_finalizer(ctx, state_reg, value_reg, finally_label);
-        self.ctx_mut().handlers_pending.push(PendingHandler {
+        self.push_handler(
             try_start,
             try_end,
-            handler: catch_label.unwrap_or(trap_label),
+            catch_label.unwrap_or(trap_label),
             catch_reg,
-            is_finally: false,
-        });
+        );
         self.bind_label(try_start);
         self.compile_stmt_with(block, ctx)?;
         self.bind_label(try_end);
         self.emit_number(state_reg, f64::from(STATE_NORMAL), span)?;
         self.emit_jmp_label(finally_label, span);
-        if let Some(clause) = handler {
-            let catch_label = catch_label.expect("catch label");
+        if let (Some(clause), Some(catch_label)) = (handler, catch_label) {
             self.bind_label(catch_label);
-            self.ctx_mut().handlers_pending.push(PendingHandler {
-                try_start: catch_label,
-                try_end: catch_end,
-                handler: trap_label,
-                catch_reg: throw_reg,
-                is_finally: false,
-            });
+            self.push_handler(catch_label, catch_end, trap_label, throw_reg);
             if self.ctx().capture_events != capture_base {
                 self.close_upvalues_from(try_locals, try_wide, span);
             }
@@ -122,30 +106,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         let saved = self.enter_finally_completion(ctx, span)?;
         self.compile_stmt_with(finalizer, ctx)?;
         self.leave_finally_completion(ctx, saved, span);
-        let mark = self.temp_mark();
-        let base = self.alloc_temps(2, span)?;
-        let (state_reg, cmp) = (frame.state_reg, base + 1);
-        self.emit_number(base, f64::from(STATE_RETURN), span)?;
-        self.emit_abc(Opcode::StrictEq, cmp, state_reg, base, span);
-        let skip = self.new_label();
-        self.emit_jmp_if_false_label(cmp, skip, span);
-        self.emit_finalizer_return(ctx, frame.value_reg, span)?;
-        self.bind_label(skip);
-        self.emit_number(base, f64::from(STATE_THROW), span)?;
-        self.emit_abc(Opcode::StrictEq, cmp, state_reg, base, span);
-        let skip = self.new_label();
-        self.emit_jmp_if_false_label(cmp, skip, span);
-        self.emit_ext(ExtOp::Throw, frame.value_reg as u16, 0, span);
-        self.bind_label(skip);
-        for &slot in &frame.jumps {
-            self.emit_number(base, f64::from(STATE_JUMP_BASE + slot as i32), span)?;
-            self.emit_abc(Opcode::StrictEq, cmp, state_reg, base, span);
-            let skip = self.new_label();
-            self.emit_jmp_if_false_label(cmp, skip, span);
-            self.emit_finalizer_jump(ctx, slot / 2, slot % 2 == 1, span)?;
-            self.bind_label(skip);
-        }
-        self.free_temps(mark);
+        self.emit_finalizer_dispatch(ctx, &frame, span)?;
         Ok(())
     }
 

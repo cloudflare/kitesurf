@@ -21,6 +21,7 @@ pub(crate) mod state;
 pub mod zoned;
 
 use crate::atom::Atom;
+use crate::builtins::meta::{MethodImpl, define_method_native, set_flags};
 use crate::builtins::object::{add_accessor, define_data, own_entry, set_function_meta};
 use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, R, err, fresh_object, sval};
 use crate::error::ErrorKind;
@@ -58,16 +59,13 @@ fn state_atom() -> Atom {
 }
 
 /// Marks a native function value as non-constructible.
+#[rustfmt::skip]
 pub(crate) fn mark_non_ctor(vm: &mut Vm, value: Value) {
-    let Some(id) = value.as_object() else {
-        return;
-    };
-    let mut header = vm.heap.header(id);
-    header.flags = (header.flags & !FLAG_CTOR) | FLAG_NON_CONSTRUCTIBLE;
-    vm.heap.set_header(id, &header);
+    set_flags(vm, value, FLAG_NON_CONSTRUCTIBLE);
 }
 
 /// Registers and defines a method with the given function length.
+#[rustfmt::skip]
 pub(crate) fn add_method_len(
     vm: &mut Vm,
     target: ObjectId,
@@ -76,10 +74,12 @@ pub(crate) fn add_method_len(
     length: u32,
 ) {
     let atom = vm.atoms.intern(name);
-    let native = vm.register_native(atom, func);
-    set_function_meta(vm, native, name, length);
-    mark_non_ctor(vm, native);
-    let _ = define_data(vm, target, atom, native, METHOD_FLAGS);
+    let Some(native) =
+        define_method_native(vm, atom, name, MethodImpl::Direct(func), length)
+    else {
+        return;
+    };
+    let _ = define_data(vm, target, atom, Value::from_object(native), METHOD_FLAGS);
 }
 
 /// Registers and defines a prototype getter accessor.
@@ -126,6 +126,7 @@ pub(crate) fn add_constructor(
     result
 }
 
+#[rustfmt::skip]
 fn init_constructor(
     vm: &mut Vm,
     temporal: ObjectId,
@@ -137,11 +138,7 @@ fn init_constructor(
     let ctor_id = native
         .as_object()
         .ok_or_else(|| err(ErrorKind::InternalError, "constructor allocation failed"))?;
-    {
-        let mut header = vm.heap.header(ctor_id);
-        header.flags = (header.flags & !FLAG_NON_CONSTRUCTIBLE) | FLAG_CTOR;
-        vm.heap.set_header(ctor_id, &header);
-    }
+    set_flags(vm, native, FLAG_CTOR);
     let proto_value = Value::from_object(proto);
     let proto_atom = crate::atom::Atom::PROTOTYPE;
     let _ = define_data(vm, ctor_id, proto_atom, proto_value, PropertyFlags::NONE);

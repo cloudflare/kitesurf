@@ -124,6 +124,7 @@ fn native_array_work_spends_back_edge_fuel() {
 #[test]
 fn to_locale_string_forwards_locales_and_options() {
     let rows: &[(&str, &str)] = &[
+        #[cfg(feature = "intl")]
         (
             "[0].toLocaleString('th-u-nu-thai',{minimumFractionDigits:3})",
             "๐.๐๐๐",
@@ -136,6 +137,7 @@ fn to_locale_string_forwards_locales_and_options() {
             "(function(){var got=[];var spy={toLocaleString:function(){got.push(arguments.length);return 'x'}};[spy].toLocaleString('en',{},9);[spy].toLocaleString();return got.join(',')+'|'+[1,null,undefined,2].toLocaleString('en-US')})()",
             "2,2|1,,,2",
         ),
+        #[cfg(feature = "intl")]
         ("[1234.5].toLocaleString('de-DE')", "1.234,5"),
         (
             "(function(){var o=Object.create(null);o.toLocaleString=function(){return 'custom'};return [o].toLocaleString()+[1,2].toLocaleString('en-US')})()",

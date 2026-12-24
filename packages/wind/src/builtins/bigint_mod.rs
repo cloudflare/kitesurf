@@ -6,7 +6,7 @@
 //! $1 \le c < 2^{64}$) over plain 64-bit limb slices without heap scratch or bulk-memory clears.
 
 use arrayvec::ArrayVec;
-use num_bigint::{BigInt, BigUint, Sign};
+use crate::bigint::{BigInt, BigUint, Sign};
 
 const MAX_MODULUS_LIMBS: usize = 10;
 
@@ -210,16 +210,16 @@ pub(crate) fn reduce_slices(
 /// $1 \le c < 2^{64}$) and `|x| < 2^(2b)`; exits on a single top-limb bit check otherwise.
 #[inline(never)]
 pub(crate) fn rem(x: &BigInt, y: &BigInt) -> Option<BigInt> {
-    let y_digits = y.magnitude().iter_u64_digits();
+    let y_digits = y.magnitude().to_u64_digits();
     let n = y_digits.len();
     if !(2..=MAX_MODULUS_LIMBS).contains(&n) {
         return None;
     }
-    let top = y.magnitude().iter_u64_digits().next_back().unwrap_or(0);
+    let top = y_digits[n - 1];
     if top & top.wrapping_add(1) != 0 {
         return None;
     }
-    let x_digits = x.magnitude().iter_u64_digits();
+    let x_digits = x.magnitude().to_u64_digits();
     if x_digits.len() > 2 * n {
         return None;
     }
@@ -302,35 +302,44 @@ mod tests {
 
     fn pseudo_mersenne_cases() -> [(BigUint, usize); 7] {
         [
-            ((BigUint::from(1u64) << 128) - 1u64, 128),
-            ((BigUint::from(1u64) << 128) - u64::MAX, 128),
-            ((BigUint::from(1u64) << 129) - u64::MAX, 129),
-            ((BigUint::from(1u64) << 130) - 5u64, 130),
-            ((BigUint::from(1u64) << 255) - 19u64, 255),
-            ((BigUint::from(1u64) << 256) - ((1u64 << 32) + 977), 256),
-            ((BigUint::from(1u64) << 521) - 1u64, 521),
+            ((BigUint::from(1u64) << 128u32) - &BigUint::ONE, 128),
+            (
+                (BigUint::from(1u64) << 128u32) - BigUint::from(u64::MAX),
+                128,
+            ),
+            (
+                (BigUint::from(1u64) << 129u32) - BigUint::from(u64::MAX),
+                129,
+            ),
+            ((BigUint::from(1u64) << 130u32) - BigUint::from(5u64), 130),
+            ((BigUint::from(1u64) << 255u32) - BigUint::from(19u64), 255),
+            (
+                (BigUint::from(1u64) << 256u32) - BigUint::from((1u64 << 32) + 977),
+                256,
+            ),
+            ((BigUint::from(1u64) << 521u32) - &BigUint::ONE, 521),
         ]
     }
 
     #[test]
-    fn pseudo_mersenne_edges_match_num_bigint() {
+    fn pseudo_mersenne_edges_match_bigint() {
         for (m, bits) in pseudo_mersenne_cases() {
             let pow_b = BigUint::from(1u64) << bits;
-            let max_x = (BigUint::from(1u64) << (2 * bits)) - 1u64;
+            let max_x = (BigUint::from(1u64) << (2 * bits)) - &BigUint::ONE;
             let max_mult = (&max_x / &m) * &m;
             let edges = [
                 BigUint::ZERO,
                 BigUint::from(1u64),
-                &m - 1u64,
+                &m - &BigUint::ONE,
                 m.clone(),
-                &m + 1u64,
-                (&m << 1) - 1u64,
-                &m << 1,
-                &pow_b - 1u64,
+                &m + &BigUint::ONE,
+                (&m << 1u32) - &BigUint::ONE,
+                &m << 1u32,
+                &pow_b - &BigUint::ONE,
                 pow_b.clone(),
-                &pow_b + 1u64,
-                (&m - 1u64) * (&m - 1u64),
-                &max_mult - 1u64,
+                &pow_b + &BigUint::ONE,
+                (&m - &BigUint::ONE) * (&m - &BigUint::ONE),
+                &max_mult - &BigUint::ONE,
                 max_mult,
                 max_x,
             ];
@@ -347,15 +356,15 @@ mod tests {
         let rejected = [
             BigUint::from(10u64),
             BigUint::from(u64::MAX),
-            (BigUint::from(1u64) << 65) - 1u64,
-            (BigUint::from(1u64) << 127) - 1u64,
-            (BigUint::from(1u64) << 256) - (BigUint::from(1u64) << 64),
+            (BigUint::from(1u64) << 65u32) - &BigUint::ONE,
+            (BigUint::from(1u64) << 127u32) - &BigUint::ONE,
+            (BigUint::from(1u64) << 256u32) - (BigUint::from(1u64) << 64u32),
             biguint_from_u64(&[u64::MAX - 18, u64::MAX - 1, u64::MAX, (1u64 << 63) - 1]),
             biguint_from_u64(&[1, 2, 3, 0x1a01_11ea_397f_e69a]),
-            (BigUint::from(1u64) << 704) - 1u64,
+            (BigUint::from(1u64) << 704u32) - &BigUint::ONE,
         ];
         for m in &rejected {
-            let x = (m * 3u64) + 7u64;
+            let x = (m * BigUint::from(3u64)) + BigUint::from(7u64);
             check_rem_all_signs(&x, m, false);
         }
         let mut out = ArrayVec::<u64, MAX_MODULUS_LIMBS>::new();
@@ -384,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn random_pairs_match_num_bigint() {
+    fn random_pairs_match_bigint() {
         let mut rng = XorShift(0x517c_c1b7_2722_0a95);
         for (m, bits) in pseudo_mersenne_cases() {
             for _ in 0..400 {

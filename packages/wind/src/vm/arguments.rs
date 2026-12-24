@@ -6,7 +6,7 @@
 
 use crate::atom::Atom;
 use crate::builtins::symbol::SYMBOL_ITERATOR;
-use crate::error::{ErrorKind, JsError};
+use crate::error::JsError;
 use crate::heap::{ArgumentsData, ElementsKind, ObjectKind, ObjHeader, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::{DictObject, PropertyFlags};
@@ -61,14 +61,9 @@ pub(crate) fn mapped_props(
 ) -> Option<(PropertyFlags, Value)> {
     let cell = cell_of(vm, id, index)?;
     let value = upvalue::read_cell(vm, cell);
-    let atom = vm.atoms.intern(&index.to_string());
-    let header = vm.heap.header(id);
-    let flags = vm
-        .heap
-        .dicts
-        .get_raw(header.aux)
-        .and_then(|dict| dict.get(atom).map(|entry| entry.flags))
-        .unwrap_or(PropertyFlags::DEFAULT);
+    let atom = vm.atoms.intern_u32(index);
+    let flags = super::property::own_private(vm, id, atom)
+        .map_or(PropertyFlags::DEFAULT, |(flags, _, _)| flags);
     Some((flags, value))
 }
 
@@ -87,15 +82,14 @@ pub(crate) fn clear_mapping(vm: &mut Vm, id: ObjectId, index: u32) {
 
 /// All currently mapped indices, ascending.
 pub(crate) fn mapped_indices(vm: &Vm, id: ObjectId) -> Vec<u32> {
-    data(vm, id)
-        .map(|data| {
-            data.map
-                .iter()
-                .enumerate()
-                .filter_map(|(index, cell)| cell.map(|_| index as u32))
-                .collect()
-        })
-        .unwrap_or_default()
+    let Some(data) = data(vm, id) else {
+        return Vec::new();
+    };
+    data.map
+        .iter()
+        .enumerate()
+        .filter_map(|(index, cell)| cell.map(|_| index as u32))
+        .collect()
 }
 
 fn arguments_thrower(
@@ -104,10 +98,7 @@ fn arguments_thrower(
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    Err(JsError::new(
-        ErrorKind::TypeError,
-        "restricted property access on strict arguments object",
-    ))
+    super::call_cold::fail("restricted property access on strict arguments object")
 }
 
 fn strict_thrower(vm: &mut Vm) -> Value {
@@ -119,26 +110,31 @@ fn strict_thrower(vm: &mut Vm) -> Value {
     value
 }
 
+/// Copies the frame's argument registers and roots them for the build.
+fn rooted_values(vm: &mut Vm, base: usize, argc: usize) -> (Vec<Value>, usize) {
+    let start = base.saturating_add(1);
+    let end = start.saturating_add(argc).min(vm.regs.len());
+    let values = vm.regs.get(start..end).unwrap_or(&[]).to_vec();
+    let root = vm.enter_roots();
+    for &value in &values {
+        vm.root_temp(value);
+    }
+    (values, root)
+}
+
 /// Builds an unmapped arguments object from the frame's current registers.
 pub(crate) fn for_legacy_frame(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     frame: CallFrame,
 ) -> Result<Value, JsError> {
-    let argc = usize::from(frame.argc);
-    let start = (frame.reg_base as usize).saturating_add(1);
-    let end = start.saturating_add(argc).min(vm.regs.len());
-    let mut values: Vec<Value> = vm.regs.get(start..end).unwrap_or(&[]).to_vec();
+    let (mut values, root) = rooted_values(vm, frame.reg_base as usize, usize::from(frame.argc));
     let param_count = vm
         .chunk_body(frame.chunk)
         .map_or(0, |body| usize::from(body.param_count));
     // Locals may have overwritten the arguments that have no parameter.
     for value in values.iter_mut().skip(param_count) {
         *value = Value::UNDEFINED;
-    }
-    let root = vm.enter_roots();
-    for &value in &values {
-        vm.root_temp(value);
     }
     let result = build(vm, host, frame, values, Vec::new(), false);
     vm.exit_roots(root);
@@ -230,13 +226,7 @@ pub(crate) fn create(
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::ArgumentsObject);
     let argc = usize::from(frame.argc);
-    let start = base.saturating_add(1);
-    let end = start.saturating_add(argc).min(vm.regs.len());
-    let mut values: Vec<Value> = vm.regs.get(start..end).unwrap_or(&[]).to_vec();
-    let root = vm.enter_roots();
-    for &value in &values {
-        vm.root_temp(value);
-    }
+    let (mut values, root) = rooted_values(vm, base, argc);
     let mut mapping: Vec<Option<UpvalId>> = Vec::new();
     if payload & MAPPED_REQUEST != 0 && !frame.has_flag(FRAME_IS_STRICT) && argc > 0 {
         let const_index = (payload >> 1) as usize;
@@ -257,9 +247,9 @@ pub(crate) fn create(
             slots[index] = Some(upvalue::capture_upvalue(vm, register as u32));
         }
         if slots.iter().any(Option::is_some) {
-            for (index, cell) in slots.iter().enumerate() {
+            for (value, cell) in values.iter_mut().zip(&slots) {
                 if cell.is_some() {
-                    values[index] = Value::EMPTY;
+                    *value = Value::EMPTY;
                 }
             }
             mapping = slots;
@@ -286,11 +276,8 @@ fn build(
         .intrinsics
         .array_values
         .map_or(Value::UNDEFINED, Value::from_object);
-    let elements = if values.is_empty() {
-        None
-    } else {
-        Some(vm.heap.alloc_elements(ElementsKind::PackedValues(values)))
-    };
+    let elements =
+        (!values.is_empty()).then(|| vm.heap.alloc_elements(ElementsKind::PackedValues(values)));
     let hidden = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
     let length = Value::from_i32(argc as i32);
     let callee = Value::from_object(frame.closure);

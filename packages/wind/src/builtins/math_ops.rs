@@ -4,10 +4,62 @@
 
 //! Pure ES2025 `Math.*` kernels with ECMA-262 special-case handling.
 
+#[cfg(not(any(feature = "local-math-cold", feature = "host-delegation")))]
+compile_error!("Cold Math kernels need local-math-cold or host-delegation");
+
 use core::f64::consts::{FRAC_PI_2, FRAC_PI_4, LN_2, PI};
-use num_bigint::{BigInt, BigUint, Sign};
+use crate::bigint::{BigInt, Sign};
+
+use super::bigint_ops::round_shifted;
+use super::number_ops::decode_positive;
 
 const MAX_SAFE_INTEGER_PLUS_ONE: f64 = 9_007_199_254_740_992.0;
+
+/// Applies a kernel that is its own answer for NaN, zero and infinity.
+#[inline]
+fn keep_special(x: f64, kernel: impl Fn(f64) -> f64) -> f64 {
+    if !x.is_finite() || x == 0.0 {
+        x
+    } else {
+        kernel(x)
+    }
+}
+
+/// Applies an odd kernel that is undefined at infinity.
+#[inline]
+fn odd_kernel(x: f64, kernel: impl Fn(f64) -> f64) -> f64 {
+    if x.is_nan() || x == 0.0 {
+        return x;
+    }
+    if x.is_infinite() { f64::NAN } else { kernel(x) }
+}
+
+enum LogBase {
+    Natural,
+    Ten,
+    Two,
+}
+
+#[inline]
+fn log_common(x: f64, base: LogBase) -> f64 {
+    if x.is_nan() || x == f64::INFINITY {
+        return x;
+    }
+    if x == 1.0 {
+        return 0.0;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x < 0.0 {
+        return f64::NAN;
+    }
+    match base {
+        LogBase::Natural => x.ln(),
+        LogBase::Ten => x.log10(),
+        LogBase::Two => x.log2(),
+    }
+}
 
 pub fn abs(x: f64) -> f64 {
     x.abs()
@@ -95,51 +147,37 @@ pub fn atan2(y: f64, x: f64) -> f64 {
         return f64::NAN;
     }
     if y.is_infinite() {
-        if x.is_infinite() {
-            let angle = if x.is_sign_negative() {
+        let angle = if x.is_infinite() {
+            if x.is_sign_negative() {
                 3.0 * FRAC_PI_4
             } else {
                 FRAC_PI_4
-            };
-            return if y.is_sign_negative() { -angle } else { angle };
-        }
-        return if y.is_sign_negative() {
-            -FRAC_PI_2
+            }
         } else {
             FRAC_PI_2
         };
+        return angle.copysign(y);
     }
     if y == 0.0 {
         let base = if x.is_sign_negative() { PI } else { 0.0 };
-        return if y.is_sign_negative() { -base } else { base };
+        return base.copysign(y);
     }
     if x.is_infinite() {
-        let positive_x = x.is_sign_positive();
-        return match (y > 0.0, positive_x) {
-            (true, true) => 0.0,
-            (true, false) => PI,
-            (false, true) => -0.0,
-            (false, false) => -PI,
-        };
+        let angle = if x.is_sign_negative() { PI } else { 0.0 };
+        return angle.copysign(y);
     }
     if x == 0.0 {
-        return if y > 0.0 { FRAC_PI_2 } else { -FRAC_PI_2 };
+        return FRAC_PI_2.copysign(y);
     }
     y.atan2(x)
 }
 
 pub fn cbrt(x: f64) -> f64 {
-    if x.is_nan() || x == 0.0 || x.is_infinite() {
-        return x;
-    }
-    x.cbrt()
+    keep_special(x, f64::cbrt)
 }
 
 pub fn ceil(x: f64) -> f64 {
-    if x.is_nan() || x == 0.0 || x.is_infinite() {
-        return x;
-    }
-    x.ceil()
+    keep_special(x, f64::ceil)
 }
 
 pub fn clz32(x: u32) -> u32 {
@@ -193,10 +231,7 @@ pub fn expm1(x: f64) -> f64 {
 }
 
 pub fn floor(x: f64) -> f64 {
-    if x.is_nan() || x == 0.0 || x.is_infinite() {
-        return x;
-    }
-    x.floor()
+    keep_special(x, f64::floor)
 }
 
 pub fn fround(x: f64) -> f64 {
@@ -204,6 +239,7 @@ pub fn fround(x: f64) -> f64 {
 }
 
 /// Rounds to IEEE 754 binary16 precision and returns the binary64 value.
+#[cfg(feature = "local-math-cold")]
 pub fn f16round(x: f64) -> f64 {
     if x.is_nan() || x == 0.0 || x.is_infinite() {
         return x;
@@ -214,34 +250,35 @@ pub fn f16round(x: f64) -> f64 {
     if exp_field == 0 {
         return f64::from_bits(sign_mask);
     }
-    let frac = bits & ((1u64 << 52) - 1);
-    let significand = frac | (1u64 << 52);
+    let significand = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
     let mut exponent = exp_field - 1023;
     if exponent < -14 {
         return round_f16_subnormal(sign_mask, significand, exponent);
     }
     if exponent > 15 {
-        return signed_infinity(sign_mask != 0);
+        return if sign_mask != 0 {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
     }
-    let shift = 42u32;
-    let mut mantissa = significand >> shift;
-    let remainder = significand & ((1u64 << shift) - 1);
-    let half = 1u64 << (shift - 1);
-    if remainder > half || (remainder == half && (mantissa & 1) == 1) {
-        mantissa += 1;
-    }
+    let mut mantissa = round_shift_half_even(significand, 42);
     if mantissa >= 2048 {
         mantissa >>= 1;
         exponent += 1;
     }
     if exponent > 15 {
-        return signed_infinity(sign_mask != 0);
+        return if sign_mask != 0 {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
     }
     let field = (exponent + 1023) as u64;
-    let fraction = (mantissa & 0x3ff) << 42;
-    f64::from_bits(sign_mask | (field << 52) | fraction)
+    f64::from_bits(sign_mask | (field << 52) | ((mantissa & 0x3ff) << 42))
 }
 
+#[cfg(feature = "local-math-cold")]
 fn round_f16_subnormal(sign_mask: u64, significand: u64, exponent: i32) -> f64 {
     let shift = 28 - exponent;
     let rounded = if shift >= 64 {
@@ -259,6 +296,7 @@ fn round_f16_subnormal(sign_mask: u64, significand: u64, exponent: i32) -> f64 {
     f64::from_bits(sign_mask | value.to_bits())
 }
 
+#[cfg(feature = "local-math-cold")]
 fn round_shift_half_even(value: u64, shift: u32) -> u64 {
     let quotient = value >> shift;
     let remainder = value & ((1u64 << shift) - 1);
@@ -267,14 +305,6 @@ fn round_shift_half_even(value: u64, shift: u32) -> u64 {
         quotient + 1
     } else {
         quotient
-    }
-}
-
-fn signed_infinity(negative: bool) -> f64 {
-    if negative {
-        f64::NEG_INFINITY
-    } else {
-        f64::INFINITY
     }
 }
 
@@ -312,19 +342,7 @@ pub fn imul(a: i32, b: i32) -> i32 {
 }
 
 pub fn log(x: f64) -> f64 {
-    if x.is_nan() || x == f64::INFINITY {
-        return x;
-    }
-    if x == 1.0 {
-        return 0.0;
-    }
-    if x == 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if x < 0.0 {
-        return f64::NAN;
-    }
-    x.ln()
+    log_common(x, LogBase::Natural)
 }
 
 pub fn log1p(x: f64) -> f64 {
@@ -341,41 +359,17 @@ pub fn log1p(x: f64) -> f64 {
 }
 
 pub fn log10(x: f64) -> f64 {
-    if x.is_nan() || x == f64::INFINITY {
-        return x;
-    }
-    if x == 1.0 {
-        return 0.0;
-    }
-    if x == 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if x < 0.0 {
-        return f64::NAN;
-    }
-    x.log10()
+    log_common(x, LogBase::Ten)
 }
 
 pub fn log2(x: f64) -> f64 {
-    if x.is_nan() || x == f64::INFINITY {
-        return x;
-    }
-    if x == 1.0 {
-        return 0.0;
-    }
-    if x == 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if x < 0.0 {
-        return f64::NAN;
-    }
-    x.log2()
+    log_common(x, LogBase::Two)
 }
 
 pub fn max(values: &[f64]) -> f64 {
     let mut highest = f64::NEG_INFINITY;
     for &value in values {
-        highest = max_pair(highest, value);
+        highest = extreme::<false>(highest, value);
     }
     highest
 }
@@ -383,39 +377,34 @@ pub fn max(values: &[f64]) -> f64 {
 pub fn min(values: &[f64]) -> f64 {
     let mut lowest = f64::INFINITY;
     for &value in values {
-        lowest = min_pair(lowest, value);
+        lowest = extreme::<true>(lowest, value);
     }
     lowest
 }
 
-fn max_pair(a: f64, b: f64) -> f64 {
+/// The larger or the smaller of two numbers, with the sign rules of the spec.
+#[inline]
+pub(crate) fn extreme<const MIN: bool>(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         return f64::NAN;
     }
-    if a > b {
-        a
-    } else if b > a {
-        b
-    } else if a == 0.0 && b == 0.0 && a.is_sign_negative() && !b.is_sign_negative() {
-        0.0
-    } else {
-        a
+    let a_first = if MIN { a < b } else { a > b };
+    if a_first {
+        return a;
     }
-}
-
-fn min_pair(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        return f64::NAN;
+    let b_first = if MIN { b < a } else { b > a };
+    if b_first {
+        return b;
     }
-    if a < b {
-        a
-    } else if b < a {
-        b
-    } else if a == 0.0 && b == 0.0 && (a.is_sign_negative() || b.is_sign_negative()) {
-        -0.0
-    } else {
-        a
+    if a == 0.0 && b == 0.0 {
+        if MIN && (a.is_sign_negative() || b.is_sign_negative()) {
+            return -0.0;
+        }
+        if !MIN && a.is_sign_negative() && !b.is_sign_negative() {
+            return 0.0;
+        }
     }
+    a
 }
 
 fn is_integer(x: f64) -> bool {
@@ -441,45 +430,18 @@ pub fn pow(base: f64, exponent: f64) -> f64 {
     }
     if exponent.is_infinite() {
         let magnitude = base.abs();
-        if magnitude > 1.0 {
-            return if exponent.is_sign_positive() {
-                f64::INFINITY
-            } else {
-                0.0
-            };
-        }
         if magnitude == 1.0 {
             return f64::NAN;
         }
-        return if exponent.is_sign_positive() {
-            0.0
-        } else {
-            f64::INFINITY
-        };
+        let large = (magnitude > 1.0) == exponent.is_sign_positive();
+        return if large { f64::INFINITY } else { 0.0 };
     }
-    if base.is_infinite() {
+    if base.is_infinite() || base == 0.0 {
         let odd = is_odd_integer(exponent);
-        let negative = base.is_sign_negative();
-        if exponent > 0.0 {
-            return if negative && odd {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            };
-        }
-        return if negative && odd { -0.0 } else { 0.0 };
-    }
-    if base == 0.0 {
-        let odd = is_odd_integer(exponent);
-        let negative = base.is_sign_negative();
-        if exponent > 0.0 {
-            return if negative && odd { -0.0 } else { 0.0 };
-        }
-        return if negative && odd {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
+        let negative = base.is_sign_negative() && odd;
+        let infinite_result = base.is_infinite() == (exponent > 0.0);
+        let value = if infinite_result { f64::INFINITY } else { 0.0 };
+        return if negative { -value } else { value };
     }
     if base < 0.0 && !is_integer(exponent) {
         return f64::NAN;
@@ -490,12 +452,6 @@ pub fn pow(base: f64, exponent: f64) -> f64 {
 pub fn round(x: f64) -> f64 {
     if !x.is_finite() || x.fract() == 0.0 {
         return x;
-    }
-    if x > 0.0 && x < 0.5 {
-        return 0.0;
-    }
-    if (-0.5..0.0).contains(&x) {
-        return -0.0;
     }
     let truncated = x.trunc();
     let fraction = x - truncated;
@@ -510,46 +466,34 @@ pub fn round(x: f64) -> f64 {
 
 pub fn sign(x: f64) -> f64 {
     if x.is_nan() || x == 0.0 {
-        return x;
+        x
+    } else if x < 0.0 {
+        -1.0
+    } else {
+        1.0
     }
-    if x < 0.0 { -1.0 } else { 1.0 }
 }
 
 pub fn sin(x: f64) -> f64 {
-    if x.is_nan() || x == 0.0 {
-        return x;
-    }
-    if x.is_infinite() {
-        return f64::NAN;
-    }
-    x.sin()
+    odd_kernel(x, f64::sin)
 }
 
 pub fn sinh(x: f64) -> f64 {
-    if x.is_nan() || x == 0.0 || x.is_infinite() {
-        return x;
-    }
-    x.sinh()
+    keep_special(x, f64::sinh)
 }
 
 pub fn sqrt(x: f64) -> f64 {
     if x.is_nan() || x == 0.0 || x == f64::INFINITY {
-        return x;
+        x
+    } else if x < 0.0 {
+        f64::NAN
+    } else {
+        x.sqrt()
     }
-    if x < 0.0 {
-        return f64::NAN;
-    }
-    x.sqrt()
 }
 
 pub fn tan(x: f64) -> f64 {
-    if x.is_nan() || x == 0.0 {
-        return x;
-    }
-    if x.is_infinite() {
-        return f64::NAN;
-    }
-    x.tan()
+    odd_kernel(x, f64::tan)
 }
 
 pub fn tanh(x: f64) -> f64 {
@@ -563,10 +507,7 @@ pub fn tanh(x: f64) -> f64 {
 }
 
 pub fn trunc(x: f64) -> f64 {
-    if x.is_nan() || x == 0.0 || x.is_infinite() {
-        return x;
-    }
-    x.trunc()
+    keep_special(x, f64::trunc)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -579,12 +520,13 @@ enum SumState {
 }
 
 /// Implements `Math.sumPrecise` over an already-validated Number list.
+#[optimize(size)]
 pub fn sum_precise(values: &[f64]) -> f64 {
     let mut state = SumState::MinusZero;
     let mut total = BigInt::ZERO;
     for &value in values {
         state = accumulate_state(state, value);
-        if state == SumState::Finite && value != 0.0 && !value.is_nan() && !value.is_infinite() {
+        if state == SumState::Finite && value != 0.0 {
             add_exact(&mut total, value);
         }
     }
@@ -597,6 +539,7 @@ pub fn sum_precise(values: &[f64]) -> f64 {
     }
 }
 
+#[optimize(size)]
 fn accumulate_state(state: SumState, value: f64) -> SumState {
     if state == SumState::NotANumber {
         return state;
@@ -627,27 +570,20 @@ fn accumulate_state(state: SumState, value: f64) -> SumState {
     SumState::Finite
 }
 
+#[optimize(size)]
 fn add_exact(total: &mut BigInt, value: f64) {
-    let bits = value.to_bits();
-    let negative = (bits >> 63) != 0;
-    let exp_field = ((bits >> 52) & 0x7ff) as i32;
-    let frac = bits & ((1u64 << 52) - 1);
-    let (mantissa, e2) = if exp_field == 0 {
-        (frac, -1074)
-    } else {
-        (frac | (1u64 << 52), exp_field - 1075)
-    };
-    let shift = (e2 + 1074) as u32;
-    let term = BigInt::from(mantissa) << shift;
-    if negative {
+    let (mantissa, e2) = decode_positive(value.abs());
+    let term = BigInt::from(mantissa) << (e2 + 1074) as u32;
+    if value < 0.0 {
         *total -= term;
     } else {
         *total += term;
     }
 }
 
+#[optimize(size)]
 fn dyadic_to_f64(total: &BigInt) -> f64 {
-    if total.sign() == Sign::NoSign {
+    if total.sign() == Sign::Zero {
         return 0.0;
     }
     let negative = total.sign() == Sign::Minus;
@@ -663,13 +599,7 @@ fn dyadic_to_f64(total: &BigInt) -> f64 {
         return f64::from_bits(sign_mask | (1u64 << 52) | fraction);
     }
     let shift = bits - 53;
-    let shifted = magnitude >> shift;
-    let mut quotient = shifted.to_u64_digits().first().copied().unwrap_or(0);
-    let remainder = magnitude - (&shifted << shift);
-    let half = BigUint::from(1u8) << (shift - 1);
-    if remainder > half || (remainder == half && (quotient & 1) == 1) {
-        quotient += 1;
-    }
+    let mut quotient = round_shifted(magnitude, shift);
     let mut exponent = shift as i64 - 1074;
     if quotient == (1u64 << 53) {
         quotient >>= 1;
@@ -677,7 +607,11 @@ fn dyadic_to_f64(total: &BigInt) -> f64 {
     }
     let subject_exponent = exponent + 52;
     if subject_exponent > 1023 {
-        return signed_infinity(negative);
+        return if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
     }
     let field = (subject_exponent + 1023) as u64;
     let fraction = quotient & ((1u64 << 52) - 1);
@@ -827,6 +761,11 @@ mod tests {
         assert_eq!(fround(1.1), f64::from(1.1f32));
         assert!(same_bits(fround(-0.0), -0.0));
         assert_eq!(fround(f64::INFINITY), f64::INFINITY);
+    }
+
+    #[cfg(feature = "local-math-cold")]
+    #[test]
+    fn f16round_matches_ieee_binary16() {
         assert_eq!(f16round(65519.0), 65504.0);
         assert_eq!(f16round(65520.0), f64::INFINITY);
         assert_eq!(f16round(-65520.0), f64::NEG_INFINITY);

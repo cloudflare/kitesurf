@@ -67,6 +67,11 @@ impl V8Classes {
         let index = host_class_names().position(|name| name == class)?;
         self.values.get(2 * index + 1)
     }
+
+    pub(super) fn ctor(&self, class: &str) -> Option<&JsValue> {
+        let index = host_class_names().position(|name| name == class)?;
+        self.values.get(2 * index)
+    }
 }
 
 pub(super) fn class_at(vm: &Vm, position: u32) -> Option<Value> {

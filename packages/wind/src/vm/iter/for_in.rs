@@ -100,24 +100,23 @@ fn every_key(vm: &mut Vm, host: Host<'_>, source: Value) -> Result<Vec<Value>, J
                 keys.push(key);
             }
         }
-        let Some(proto) = prototype_of(vm, host, id)? else {
+        let proto = {
+            let header = vm.heap.header(id);
+            if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
+                crate::builtins::proxy::proxy_get_prototype_of(vm, host, id)?
+            } else if header.kind == ObjectKind::Host {
+                host.host_get_proto(vm, header.host_handle())?
+            } else {
+                header.proto
+            }
+        };
+        let Some(proto) = proto else {
             break;
         };
         current = Value::from_object(proto);
         vm.root_temp(current);
     }
     Ok(keys)
-}
-
-fn prototype_of(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> Result<Option<ObjectId>, JsError> {
-    let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
-        crate::builtins::proxy::proxy_get_prototype_of(vm, host, id)
-    } else if header.kind == ObjectKind::Host {
-        host.host_get_proto(vm, header.host_handle())
-    } else {
-        Ok(header.proto)
-    }
 }
 
 /// Starts a loop over an object whose names are all in shapes and dictionaries, and so are those
@@ -206,7 +205,7 @@ fn names_of(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> {
 /// all are its own. Returns `None` when something other than the names decides.
 fn collect_names(vm: &Vm, id: ObjectId) -> Option<(Names, bool)> {
     let mut names = Names::new();
-    let mut indices = SmallVec::<[(u32, Atom); 8]>::new();
+    let mut indices = SmallVec::<[u64; 8]>::new();
     let mut below = SmallVec::<[ObjectId; 4]>::new();
     let mut own = 0;
     let mut current = Some(id);
@@ -218,7 +217,9 @@ fn collect_names(vm: &Vm, id: ObjectId) -> Option<(Names, bool)> {
             let shown = property.flags.contains(PropertyFlags::ENUMERABLE) && !hidden(name);
             match property_cold::atom_index(vm, name) {
                 Some(_) if !below.is_empty() => return false,
-                Some(index) if shown => indices.push((index, name)),
+                Some(index) if shown => {
+                    indices.push((u64::from(index) << 32) | u64::from(name.0));
+                }
                 None if shown => names.push(name),
                 _ => {}
             }
@@ -235,8 +236,8 @@ fn collect_names(vm: &Vm, id: ObjectId) -> Option<(Names, bool)> {
         current = vm.heap.proto_of(id);
     }
     let all_own = own == names.len();
-    indices.sort_unstable_by_key(|&(index, _)| index);
-    names.insert_many(0, indices.into_iter().map(|(_, name)| name));
+    indices.sort_unstable();
+    names.insert_many(0, indices.into_iter().map(|packed| Atom(packed as u32)));
     Some((names, all_own))
 }
 
@@ -288,8 +289,7 @@ pub(super) fn for_in_next(
     let (target, cursor, list) = (read(TARGET), read(CURSOR), read(LIST));
     let list = list.as_object().and_then(|list| vm.heap.elements_of(list));
     let (Some(list), Some(cursor)) = (list, cursor.as_i32()) else {
-        let message = "invalid for-in state";
-        return Err(JsError::new(ErrorKind::InternalError, message));
+        return Err(internal_error("invalid for-in state"));
     };
     let shape = target.as_object().map(|id| vm.heap.shape_of(id).0 as i32);
     let listed = vm.heap.elements.get_elem(list, SHAPE);

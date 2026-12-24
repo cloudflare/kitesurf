@@ -33,6 +33,7 @@ const IS_CONSTRUCTOR: u32 = 4;
 const BYTE_OFFSET: u32 = 5;
 
 /// Calls `Error.prepareStackTrace` on the first read of an error's stack.
+#[optimize(size)]
 pub(super) fn prepare(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -62,15 +63,12 @@ pub(super) fn prepare(
         vm.call_value(hook, ctor, &[error, sites], host)
     });
     let restored = define_hidden_slot(vm, ctor_id, formatting, Value::UNDEFINED);
-    match outcome {
-        Ok(value) => {
-            restored?;
-            Ok(Some(value))
-        }
-        Err(error) => Err(error),
-    }
+    let value = outcome?;
+    restored?;
+    Ok(Some(value))
 }
 
+#[optimize(size)]
 fn call_site_array(vm: &mut Vm, ctor_id: ObjectId, rows: Vec<FrameInfo>) -> R<Value> {
     with_roots(vm, |vm| {
         let proto = call_site_prototype(vm, ctor_id)?;
@@ -85,6 +83,7 @@ fn call_site_array(vm: &mut Vm, ctor_id: ObjectId, rows: Vec<FrameInfo>) -> R<Va
     })
 }
 
+#[optimize(size)]
 fn call_site_prototype(vm: &mut Vm, ctor_id: ObjectId) -> R<ObjectId> {
     let prototype_atom = hidden_slot_atom(vm, PROTOTYPE_SLOT);
     if let Some(proto) =
@@ -107,16 +106,11 @@ fn call_site_prototype(vm: &mut Vm, ctor_id: ObjectId) -> R<ObjectId> {
     Ok(proto)
 }
 
+#[optimize(size)]
 fn call_site_value(vm: &mut Vm, proto: ObjectId, row: FrameInfo) -> R<Value> {
-    let name = match row.name {
-        Some(name) => sval(vm, &name),
-        None => Value::NULL,
-    };
+    let name = row.name.map_or(Value::NULL, |name| sval(vm, &name));
     vm.root_temp(name);
-    let url = match row.url {
-        Some(url) => sval(vm, &url),
-        None => Value::UNDEFINED,
-    };
+    let url = row.url.map_or(Value::UNDEFINED, |url| sval(vm, &url));
     vm.root_temp(url);
     let values = [
         name,
@@ -142,6 +136,7 @@ fn call_site_value(vm: &mut Vm, proto: ObjectId, row: FrameInfo) -> R<Value> {
     Ok(site_value)
 }
 
+#[optimize(size)]
 fn receiver_fields(vm: &mut Vm, this: Value, method: &str) -> R<ObjectId> {
     let atom = hidden_slot_atom(vm, CALL_SITE_SLOT);
     let fields = this
@@ -158,95 +153,50 @@ fn receiver_fields(vm: &mut Vm, this: Value, method: &str) -> R<ObjectId> {
     })
 }
 
-fn field(vm: &mut Vm, this: Value, index: u32, method: &str) -> R<Value> {
-    let fields = receiver_fields(vm, this, method)?;
-    Ok(element_value(vm, fields, index).unwrap_or(Value::UNDEFINED))
+enum MethodValue {
+    Field(u32),
+    Null,
+    Undefined,
+    EmptyString,
+    True,
+    False,
+    ToString,
 }
 
-fn constant(vm: &mut Vm, this: Value, value: Value, method: &str) -> R<Value> {
-    receiver_fields(vm, this, method)?;
-    Ok(value)
-}
-
-macro_rules! field_method {
-    ($func:ident, $name:literal, $index:expr) => {
-        fn $func(
-            vm: &mut Vm,
-            _host: &mut dyn HostHooks<Vm>,
-            this: Value,
-            _args: &[Value],
-        ) -> R<Value> {
-            field(vm, this, $index, $name)
-        }
-    };
-}
-
-macro_rules! constant_method {
-    ($func:ident, $name:literal, $value:expr) => {
-        fn $func(
-            vm: &mut Vm,
-            _host: &mut dyn HostHooks<Vm>,
-            this: Value,
-            _args: &[Value],
-        ) -> R<Value> {
-            constant(vm, this, $value, $name)
-        }
-    };
-}
-
-field_method!(get_function_name, "getFunctionName", FUNCTION_NAME);
-field_method!(get_file_name, "getFileName", URL);
-field_method!(
-    get_script_name_or_source_url,
-    "getScriptNameOrSourceURL",
-    URL
-);
-field_method!(get_line_number, "getLineNumber", LINE);
-field_method!(get_column_number, "getColumnNumber", COLUMN);
-field_method!(get_position, "getPosition", BYTE_OFFSET);
-field_method!(get_enclosing_line_number, "getEnclosingLineNumber", LINE);
-field_method!(
-    get_enclosing_column_number,
-    "getEnclosingColumnNumber",
-    COLUMN
-);
-field_method!(is_constructor_call, "isConstructor", IS_CONSTRUCTOR);
-
-constant_method!(get_type_name, "getTypeName", Value::NULL);
-constant_method!(get_method_name, "getMethodName", Value::NULL);
-constant_method!(get_eval_origin, "getEvalOrigin", Value::UNDEFINED);
-constant_method!(get_this, "getThis", Value::UNDEFINED);
-constant_method!(get_function, "getFunction", Value::UNDEFINED);
-constant_method!(get_promise_index, "getPromiseIndex", Value::NULL);
-constant_method!(
-    get_script_hash,
-    "getScriptHash",
-    Value::from_string(StringId::EMPTY)
-);
-constant_method!(is_toplevel, "isToplevel", TRUE);
-constant_method!(is_eval, "isEval", FALSE);
-constant_method!(is_native, "isNative", FALSE);
-constant_method!(is_async, "isAsync", FALSE);
-constant_method!(is_promise_all, "isPromiseAll", FALSE);
-
-fn call_site_to_string(
+#[optimize(size)]
+fn method_result(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    _args: &[Value],
+    method: &str,
+    kind: MethodValue,
 ) -> R<Value> {
-    let fields = receiver_fields(vm, this, "toString")?;
+    let fields = receiver_fields(vm, this, method)?;
+    match kind {
+        MethodValue::Field(index) => {
+            Ok(element_value(vm, fields, index).unwrap_or(Value::UNDEFINED))
+        }
+        MethodValue::Null => Ok(Value::NULL),
+        MethodValue::Undefined => Ok(Value::UNDEFINED),
+        MethodValue::EmptyString => Ok(Value::from_string(StringId::EMPTY)),
+        MethodValue::True => Ok(TRUE),
+        MethodValue::False => Ok(FALSE),
+        MethodValue::ToString => call_site_text(vm, host, fields),
+    }
+}
+
+#[optimize(size)]
+fn call_site_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, fields: ObjectId) -> R<Value> {
     let read = |index| element_value(vm, fields, index).unwrap_or(Value::UNDEFINED);
     let name_value = read(FUNCTION_NAME);
     let url_value = read(URL);
     let line_value = read(LINE);
     let column_value = read(COLUMN);
     let construct = read(IS_CONSTRUCTOR) == TRUE;
-    let name = if name_value.is_string() {
-        Some(to_text(vm, host, name_value)?)
-    } else {
-        None
-    };
+    let name = name_value
+        .is_string()
+        .then(|| to_text(vm, host, name_value))
+        .transpose()?;
     let url = if url_value.is_undefined() {
         "<anonymous>".to_owned()
     } else {
@@ -269,30 +219,47 @@ fn call_site_to_string(
     Ok(sval(vm, &text))
 }
 
-const METHODS: &[(&str, NativeFnPtr)] = &[
-    ("getFunctionName", get_function_name),
-    ("getTypeName", get_type_name),
-    ("getMethodName", get_method_name),
-    ("getFileName", get_file_name),
-    ("getScriptNameOrSourceURL", get_script_name_or_source_url),
-    ("getLineNumber", get_line_number),
-    ("getColumnNumber", get_column_number),
-    ("getPosition", get_position),
-    ("getEnclosingLineNumber", get_enclosing_line_number),
-    ("getEnclosingColumnNumber", get_enclosing_column_number),
-    ("getEvalOrigin", get_eval_origin),
-    ("getThis", get_this),
-    ("getFunction", get_function),
-    ("getPromiseIndex", get_promise_index),
-    ("getScriptHash", get_script_hash),
-    ("isToplevel", is_toplevel),
-    ("isEval", is_eval),
-    ("isNative", is_native),
-    ("isAsync", is_async),
-    ("isPromiseAll", is_promise_all),
-    ("isConstructor", is_constructor_call),
-    ("toString", call_site_to_string),
-];
+macro_rules! call_site_methods {
+    ($($func:ident => $name:literal, $value:expr;)*) => {
+        $(
+            #[optimize(size)]
+            fn $func(
+                vm: &mut Vm,
+                host: &mut dyn HostHooks<Vm>,
+                this: Value,
+                _args: &[Value],
+            ) -> R<Value> {
+                method_result(vm, host, this, $name, $value)
+            }
+        )*
+        const METHODS: &[(&str, NativeFnPtr)] = &[$(($name, $func)),*];
+    };
+}
+
+call_site_methods! {
+    get_function_name => "getFunctionName", MethodValue::Field(FUNCTION_NAME);
+    get_type_name => "getTypeName", MethodValue::Null;
+    get_method_name => "getMethodName", MethodValue::Null;
+    get_file_name => "getFileName", MethodValue::Field(URL);
+    get_script_name_or_source_url => "getScriptNameOrSourceURL", MethodValue::Field(URL);
+    get_line_number => "getLineNumber", MethodValue::Field(LINE);
+    get_column_number => "getColumnNumber", MethodValue::Field(COLUMN);
+    get_position => "getPosition", MethodValue::Field(BYTE_OFFSET);
+    get_enclosing_line_number => "getEnclosingLineNumber", MethodValue::Field(LINE);
+    get_enclosing_column_number => "getEnclosingColumnNumber", MethodValue::Field(COLUMN);
+    get_eval_origin => "getEvalOrigin", MethodValue::Undefined;
+    get_this => "getThis", MethodValue::Undefined;
+    get_function => "getFunction", MethodValue::Undefined;
+    get_promise_index => "getPromiseIndex", MethodValue::Null;
+    get_script_hash => "getScriptHash", MethodValue::EmptyString;
+    is_toplevel => "isToplevel", MethodValue::True;
+    is_eval => "isEval", MethodValue::False;
+    is_native => "isNative", MethodValue::False;
+    is_async => "isAsync", MethodValue::False;
+    is_promise_all => "isPromiseAll", MethodValue::False;
+    is_constructor_call => "isConstructor", MethodValue::Field(IS_CONSTRUCTOR);
+    call_site_to_string => "toString", MethodValue::ToString;
+}
 
 #[cfg(test)]
 #[path = "call_sites_tests.rs"]

@@ -75,30 +75,21 @@ impl Vm {
     }
 }
 
-/// Compiles one classic script, choosing the lazy, single-pass, or full path.
+/// Compiles one classic script, choosing the lazy or full AST path.
 pub(crate) fn compile_script_chunk(vm: &mut Vm, source: &str) -> Result<ChunkId, JsError> {
     if vm.lazy_enabled && !vm.installing_builtins {
         return crate::compiler::lazy_store::compile_script_source(vm, source);
     }
     let first = vm.chunks.mark();
-    let chunk = if let Some(result) = crate::compiler::single_pass::try_compile_script_single_pass(
-        source,
+    let program =
+        crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
+    let chunk = crate::compiler::compile_script(
+        &program,
         &mut vm.heap,
         &mut vm.atoms,
         &mut vm.chunks,
-    ) {
-        result?
-    } else {
-        let program =
-            crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
-        crate::compiler::compile_script(
-            &program,
-            &mut vm.heap,
-            &mut vm.atoms,
-            &mut vm.chunks,
-            false,
-        )?
-    };
+        false,
+    )?;
     if !vm.installing_builtins {
         vm.attach_source(first, source);
     }

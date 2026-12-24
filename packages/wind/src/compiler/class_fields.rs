@@ -9,7 +9,7 @@ use crate::builtins::object::parse_index_string;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::scope::Resolved;
-use crate::error::{ErrorKind, Span};
+use crate::error::{ErrorKind, Span, push_u64};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 use crate::shape::PropertyFlags;
@@ -45,7 +45,13 @@ pub(super) struct PrivateMethodInit {
 
 impl<'a> Compiler<'a> {
     pub(crate) fn intern_hidden(&mut self, class_id: ClassId, tag: &str, index: usize) -> Atom {
-        let name = format!("\u{0}ks_{}_{}_{}", tag, class_id.0, index);
+        let mut name = String::with_capacity(tag.len() + 24);
+        name.push_str("\u{0}ks_");
+        name.push_str(tag);
+        name.push('_');
+        push_u64(&mut name, u64::from(class_id.0));
+        name.push('_');
+        push_u64(&mut name, index as u64);
         self.atoms.intern(&name)
     }
 
@@ -55,6 +61,7 @@ impl<'a> Compiler<'a> {
             .ok_or_else(|| JsError::new(ErrorKind::InternalError, "missing hidden class binding"))
     }
 
+    #[optimize(size)]
     pub(crate) fn load_name_to(&mut self, atom: Atom, dst: u8, span: Span) -> Result<(), JsError> {
         match self.resolve_static(atom)? {
             Resolved::Local { reg, .. } => self.emit_mov(dst, reg, span),
@@ -74,11 +81,8 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_atom_string(&mut self, atom: Atom, dst: u8, span: Span) -> Result<(), JsError> {
-        self.emit_atom_key_const(atom, dst, span)
-    }
-
     /// Derives a function name from a runtime property key value (string or symbol).
+    #[optimize(size)]
     pub(super) fn emit_key_name(
         &mut self,
         key_reg: u8,
@@ -87,37 +91,40 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
-        let type_str = self.alloc_temp(span)?;
+        let base = self.alloc_temps(10, span)?;
+        let (type_str, sym_str, cmp, open, empty, close, desc_key, desc, undef, bracket) = (
+            base,
+            base + 1,
+            base + 2,
+            base + 3,
+            base + 4,
+            base + 5,
+            base + 6,
+            base + 7,
+            base + 8,
+            base + 9,
+        );
         let sym_atom = self.atoms.intern("symbol");
-        let sym_str = self.alloc_temp(span)?;
-        let cmp = self.alloc_temp(span)?;
         self.emit_ext(ExtOp::TypeOf, type_str as u16, key_reg as u32, span);
-        self.emit_atom_string(sym_atom, sym_str, span)?;
+        self.emit_atom_key_const(sym_atom, sym_str, span)?;
         self.emit_abc(Opcode::StrictEq, cmp, type_str, sym_str, span);
         let non_symbol = self.new_label();
         let end = self.new_label();
         self.emit_jmp_if_false_label(cmp, non_symbol, span);
         let open_atom = self.atoms.intern("[");
-        let open = self.alloc_temp(span)?;
-        self.emit_atom_string(open_atom, open, span)?;
+        self.emit_atom_key_const(open_atom, open, span)?;
         let empty_atom = self.atoms.intern("");
-        let empty = self.alloc_temp(span)?;
-        self.emit_atom_string(empty_atom, empty, span)?;
+        self.emit_atom_key_const(empty_atom, empty, span)?;
         let close_atom = self.atoms.intern("]");
-        let close = self.alloc_temp(span)?;
-        self.emit_atom_string(close_atom, close, span)?;
+        self.emit_atom_key_const(close_atom, close, span)?;
         let desc_atom = self.atoms.intern("description");
-        let desc_key = self.alloc_temp(span)?;
-        self.emit_atom_string(desc_atom, desc_key, span)?;
-        let desc = self.alloc_temp(span)?;
+        self.emit_atom_key_const(desc_atom, desc_key, span)?;
         self.emit_abc(Opcode::GetElem, desc, key_reg, desc_key, span);
-        let undef = self.alloc_temp(span)?;
         self.emit_undefined(undef, span);
         self.emit_abc(Opcode::StrictEq, cmp, desc, undef, span);
         let no_desc = self.new_label();
         let join = self.new_label();
         self.emit_jmp_if_true_label(cmp, no_desc, span);
-        let bracket = self.alloc_temp(span)?;
         self.emit_abc(Opcode::Add, bracket, open, desc, span);
         self.emit_abc(Opcode::Add, dst, bracket, close, span);
         self.emit_jmp_label(join, span);
@@ -128,57 +135,44 @@ impl<'a> Compiler<'a> {
         self.bind_label(non_symbol);
         self.emit_mov(dst, key_reg, span);
         self.bind_label(end);
-        self.prepend_method_prefix(dst, kind, span)?;
-        self.free_temps(mark);
-        Ok(())
-    }
-
-    fn prepend_method_prefix(
-        &mut self,
-        value_reg: u8,
-        kind: MethodKind,
-        span: Span,
-    ) -> Result<(), JsError> {
         let prefix = match kind {
-            MethodKind::Get => "get ",
-            MethodKind::Set => "set ",
-            _ => return Ok(()),
+            MethodKind::Get => Some("get "),
+            MethodKind::Set => Some("set "),
+            _ => None,
         };
-        let mark = self.temp_mark();
-        let prefix_atom = self.atoms.intern(prefix);
-        let prefix_reg = self.alloc_temp(span)?;
-        self.emit_atom_string(prefix_atom, prefix_reg, span)?;
-        let out = self.alloc_temp(span)?;
-        self.emit_abc(Opcode::Add, out, prefix_reg, value_reg, span);
-        self.emit_mov(value_reg, out, span);
+        if let Some(prefix) = prefix {
+            let prefix_mark = self.temp_mark();
+            let prefix_atom = self.atoms.intern(prefix);
+            let prefix_reg = self.alloc_temp(span)?;
+            self.emit_atom_key_const(prefix_atom, prefix_reg, span)?;
+            let out = self.alloc_temp(span)?;
+            self.emit_abc(Opcode::Add, out, prefix_reg, dst, span);
+            self.emit_mov(dst, out, span);
+            self.free_temps(prefix_mark);
+        }
         self.free_temps(mark);
         Ok(())
     }
 
+    #[optimize(size)]
     fn define_function_prop(
         &mut self,
         func_reg: u8,
         key_atom: Atom,
         value_reg: u8,
+        attributes: u8,
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let key_reg = self.alloc_temp(span)?;
         let result = self
-            .emit_atom_string(key_atom, key_reg, span)
-            .and_then(|_| {
-                self.emit_descriptor(
-                    func_reg,
-                    key_reg,
-                    value_reg,
-                    PropertyFlags::CONFIGURABLE.0,
-                    span,
-                )
-            });
+            .emit_atom_key_const(key_atom, key_reg, span)
+            .and_then(|_| self.emit_descriptor(func_reg, key_reg, value_reg, attributes, span));
         self.free_temps(mark);
         result
     }
 
+    #[optimize(size)]
     pub(super) fn define_function_prop_reg(
         &mut self,
         func_reg: u8,
@@ -186,10 +180,12 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let key_atom = self.atoms.intern("name");
-        self.define_function_prop(func_reg, key_atom, value_reg, span)
+        let attributes = PropertyFlags::CONFIGURABLE.0;
+        self.define_function_prop(func_reg, key_atom, value_reg, attributes, span)
     }
 
-    pub(crate) fn apply_computed_member_name(
+    #[optimize(size)]
+    fn define_computed_name(
         &mut self,
         value_reg: u8,
         key_reg: u8,
@@ -205,6 +201,35 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
+    fn apply_computed_key_name(
+        &mut self,
+        atom: Atom,
+        kind: MethodKind,
+        value_reg: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let key_reg = self.alloc_temp(span)?;
+        let result = self
+            .load_name_to(atom, key_reg, span)
+            .and_then(|_| self.define_computed_name(value_reg, key_reg, kind, span));
+        self.free_temps(mark);
+        result
+    }
+
+    #[optimize(size)]
+    pub(crate) fn apply_computed_member_name(
+        &mut self,
+        value_reg: u8,
+        key_reg: u8,
+        kind: MethodKind,
+        span: Span,
+    ) -> Result<(), JsError> {
+        self.define_computed_name(value_reg, key_reg, kind, span)
+    }
+
+    #[optimize(size)]
     pub(super) fn apply_length(
         &mut self,
         func_reg: u8,
@@ -217,12 +242,14 @@ impl<'a> Compiler<'a> {
             .emit_number(len_reg, length as f64, span)
             .and_then(|_| {
                 let key_atom = self.atoms.intern("length");
-                self.define_function_prop(func_reg, key_atom, len_reg, span)
+                let attributes = PropertyFlags::CONFIGURABLE.0;
+                self.define_function_prop(func_reg, key_atom, len_reg, attributes, span)
             });
         self.free_temps(mark);
         result
     }
 
+    #[optimize(size)]
     pub(super) fn apply_name_atom(
         &mut self,
         func_reg: u8,
@@ -232,12 +259,13 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let name_reg = self.alloc_temp(span)?;
         let result = self
-            .emit_atom_string(name, name_reg, span)
+            .emit_atom_key_const(name, name_reg, span)
             .and_then(|_| self.define_function_prop_reg(func_reg, name_reg, span));
         self.free_temps(mark);
         result
     }
 
+    #[optimize(size)]
     pub(super) fn apply_class_metadata(
         &mut self,
         class_reg: u8,
@@ -250,38 +278,43 @@ impl<'a> Compiler<'a> {
         if let Some(name) = name {
             self.apply_name_atom(class_reg, name, span)?;
         }
-        let mark = self.temp_mark();
-        let key_reg = self.alloc_temp(span)?;
         let key_atom = self.atoms.intern("prototype");
-        let result = self
-            .emit_atom_string(key_atom, key_reg, span)
-            .and_then(|_| {
-                self.emit_descriptor(class_reg, key_reg, proto_reg, PropertyFlags::NONE.0, span)
-            });
-        self.free_temps(mark);
-        result
+        let attributes = PropertyFlags::NONE.0;
+        self.define_function_prop(class_reg, key_atom, proto_reg, attributes, span)
     }
 
-    fn field_key_name_atom(&mut self, key: FieldKey) -> Option<Atom> {
-        let atom = match key {
-            FieldKey::Literal(PropKey::Ident(atom)) => atom,
-            FieldKey::Literal(PropKey::Private(atom)) => {
-                let name = format!("#{}", self.atoms.resolve(atom).unwrap_or(""));
-                return Some(self.atoms.intern(&name));
-            }
-            FieldKey::Literal(PropKey::String(id)) => {
+    #[optimize(size)]
+    fn simple_key_atom(&mut self, key: PropKey) -> Option<Atom> {
+        Some(match key {
+            PropKey::Ident(atom) => atom,
+            PropKey::String(id) => {
                 let text = self.strings.name(id);
-                return Some(self.atoms.intern(&text));
+                self.atoms.intern(&text)
             }
-            FieldKey::Literal(PropKey::Number(number)) => {
+            PropKey::Number(number) => {
                 let name = crate::builtins::number_ops::number_to_string(number, 10);
-                return Some(self.atoms.intern(&name));
+                self.atoms.intern(&name)
             }
-            FieldKey::Literal(PropKey::Computed(_)) | FieldKey::Computed(_) => return None,
-        };
-        Some(atom)
+            _ => return None,
+        })
     }
 
+    #[optimize(size)]
+    fn field_key_name_atom(&mut self, key: FieldKey) -> Option<Atom> {
+        match key {
+            FieldKey::Literal(PropKey::Private(atom)) => {
+                let text = self.atoms.resolve(atom).unwrap_or("");
+                let mut name = String::with_capacity(text.len() + 1);
+                name.push('#');
+                name.push_str(text);
+                Some(self.atoms.intern(&name))
+            }
+            FieldKey::Literal(key) => self.simple_key_atom(key),
+            FieldKey::Computed(_) => None,
+        }
+    }
+
+    #[optimize(size)]
     pub(crate) fn finalize_function(&mut self, params: Range) -> Result<ChunkId, JsError> {
         let length = self.function_length(params) as u16;
         let id = self.finalize_current()?;
@@ -295,6 +328,7 @@ impl<'a> Compiler<'a> {
         Ok(id)
     }
 
+    #[optimize(size)]
     pub(crate) fn function_length(&self, params: Range) -> usize {
         let mut length = 0usize;
         for &pat in self.arena.pat_items(params) {
@@ -309,6 +343,7 @@ impl<'a> Compiler<'a> {
         length
     }
 
+    #[optimize(size)]
     pub(super) fn apply_method_metadata(
         &mut self,
         key: FieldKey,
@@ -327,27 +362,21 @@ impl<'a> Compiler<'a> {
                     } else {
                         "set "
                     };
-                    let text = format!("{}{}", prefix, self.atoms.resolve(base).unwrap_or(""));
+                    let base_text = self.atoms.resolve(base).unwrap_or("");
+                    let mut text = String::with_capacity(prefix.len() + base_text.len());
+                    text.push_str(prefix);
+                    text.push_str(base_text);
                     self.atoms.intern(&text)
                 } else {
                     base
                 };
                 self.apply_name_atom(value_reg, name, span)
             }
-            FieldKey::Computed(atom) => {
-                let mark = self.temp_mark();
-                let key_reg = self.alloc_temp(span)?;
-                let name_reg = self.alloc_temp(span)?;
-                let result = self
-                    .load_name_to(atom, key_reg, span)
-                    .and_then(|_| self.emit_key_name(key_reg, name_reg, kind, span))
-                    .and_then(|_| self.define_function_prop_reg(value_reg, name_reg, span));
-                self.free_temps(mark);
-                result
-            }
+            FieldKey::Computed(atom) => self.apply_computed_key_name(atom, kind, value_reg, span),
         }
     }
 
+    #[optimize(size)]
     pub(super) fn set_field_function_metadata(
         &mut self,
         value_expr: ExprId,
@@ -355,9 +384,6 @@ impl<'a> Compiler<'a> {
         value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        if value_expr.is_none() {
-            return Ok(());
-        }
         if value_expr.is_none() || !self.is_anonymous_function_definition(value_expr) {
             return Ok(());
         }
@@ -369,19 +395,12 @@ impl<'a> Compiler<'a> {
                 Ok(())
             }
             FieldKey::Computed(atom) => {
-                let mark = self.temp_mark();
-                let key_reg = self.alloc_temp(span)?;
-                let name_reg = self.alloc_temp(span)?;
-                let result = self
-                    .load_name_to(atom, key_reg, span)
-                    .and_then(|_| self.emit_key_name(key_reg, name_reg, MethodKind::Method, span))
-                    .and_then(|_| self.define_function_prop_reg(value_reg, name_reg, span));
-                self.free_temps(mark);
-                result
+                self.apply_computed_key_name(atom, MethodKind::Method, value_reg, span)
             }
         }
     }
 
+    #[optimize(size)]
     pub(super) fn define_instance_literal_field(
         &mut self,
         key: PropKey,
@@ -396,6 +415,7 @@ impl<'a> Compiler<'a> {
 
     /// Defines a field like a property of an object literal, which can remember where it went.
     /// Indices are elements instead, and have to be told apart when they are defined.
+    #[optimize(size)]
     fn emit_named_field(
         &mut self,
         obj: u8,
@@ -413,15 +433,17 @@ impl<'a> Compiler<'a> {
         }
         let mark = self.temp_mark();
         let key_reg = self.alloc_temp(span)?;
-        let result = self
-            .emit_atom_key_const(atom, key_reg, span)
-            .and_then(|_| self.emit_data_field(obj, key_reg, value, span));
+        let result = self.emit_atom_key_const(atom, key_reg, span).and_then(|_| {
+            let attributes = PropertyFlags::DEFAULT.0;
+            self.emit_descriptor(obj, key_reg, value, attributes, span)
+        });
         self.free_temps(mark);
         result
     }
 
     /// Makes a constructor set the fields. That comes before its parameters are looked at, or
     /// right after `super()`, which an implicit constructor calls with its own arguments.
+    #[optimize(size)]
     pub(super) fn patch_constructor_fields(
         &mut self,
         chunk: ChunkId,
@@ -446,6 +468,20 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
+    fn load_hidden_key(&mut self, atom: Atom, span: Span) -> Result<u8, JsError> {
+        let (stored, wide) = self.local_binding_slot(atom)?;
+        match wide {
+            Some(slot) => {
+                let tmp = self.alloc_temp(span)?;
+                self.emit_get_wide_local(tmp, slot, span);
+                Ok(tmp)
+            }
+            None => Ok(stored),
+        }
+    }
+
+    #[optimize(size)]
     pub(super) fn define_member_key(
         &mut self,
         obj: u8,
@@ -458,15 +494,7 @@ impl<'a> Compiler<'a> {
         match key {
             FieldKey::Computed(atom) => {
                 let mark = self.temp_mark();
-                let (stored, wide) = self.local_binding_slot(atom)?;
-                let key_reg = match wide {
-                    Some(slot) => {
-                        let tmp = self.alloc_temp(span)?;
-                        self.emit_get_wide_local(tmp, slot, span);
-                        tmp
-                    }
-                    None => stored,
-                };
+                let key_reg = self.load_hidden_key(atom, span)?;
                 let result = if accessor {
                     self.emit_accessor(obj, key_reg, kind, value, false, span)
                 } else {
@@ -477,12 +505,9 @@ impl<'a> Compiler<'a> {
                 self.free_temps(mark);
                 result?;
             }
-            FieldKey::Literal(PropKey::Private(raw)) if accessor => {
-                let mode = if kind == MethodKind::Get { 2 } else { 3 };
-                self.emit_private_define(obj, raw, value, mode, span)?;
-            }
             FieldKey::Literal(PropKey::Private(raw)) => {
-                self.emit_private_define(obj, raw, value, 1, span)?;
+                let mode = crate::compiler::private_names::private_member_mode(kind);
+                self.emit_private_define(obj, raw, value, mode, span)?;
             }
             FieldKey::Literal(key) if accessor => {
                 let mark = self.temp_mark();
@@ -504,6 +529,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn define_field_key(
         &mut self,
         obj: u8,
@@ -517,16 +543,9 @@ impl<'a> Compiler<'a> {
         match key {
             FieldKey::Computed(atom) => {
                 let mark = self.temp_mark();
-                let (stored, wide) = self.local_binding_slot(atom)?;
-                let key_reg = match wide {
-                    Some(slot) => {
-                        let tmp = self.alloc_temp(span)?;
-                        self.emit_get_wide_local(tmp, slot, span);
-                        tmp
-                    }
-                    None => stored,
-                };
-                let result = self.emit_data_field(obj, key_reg, value, span);
+                let key_reg = self.load_hidden_key(atom, span)?;
+                let attributes = PropertyFlags::DEFAULT.0;
+                let result = self.emit_descriptor(obj, key_reg, value, attributes, span);
                 self.free_temps(mark);
                 result
             }
@@ -534,6 +553,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn emit_descriptor(
         &mut self,
         target: u8,
@@ -550,16 +570,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_data_field(
-        &mut self,
-        target: u8,
-        key: u8,
-        value: u8,
-        span: Span,
-    ) -> Result<(), JsError> {
-        self.emit_descriptor(target, key, value, PropertyFlags::DEFAULT.0, span)
-    }
-
+    #[optimize(size)]
     pub(crate) fn emit_accessor(
         &mut self,
         target: u8,
@@ -579,22 +590,13 @@ impl<'a> Compiler<'a> {
         self.emit_descriptor(target, key, value, attributes, span)
     }
 
+    #[optimize(size)]
     pub(super) fn key_atom(&mut self, key: PropKey) -> Result<Atom, JsError> {
         match key {
-            PropKey::Ident(atom) => Ok(atom),
             PropKey::Private(atom) => Ok(private_atom(atom)),
-            PropKey::Number(n) => {
-                let text = crate::builtins::number_ops::number_to_string(n, 10);
-                Ok(self.atoms.intern(&text))
-            }
-            PropKey::String(id) => {
-                let text = self.strings.name(id);
-                Ok(self.atoms.intern(&text))
-            }
-            PropKey::Computed(_) => Err(JsError::new(
-                ErrorKind::InternalError,
-                "computed key reached key_atom",
-            )),
+            _ => self.simple_key_atom(key).ok_or_else(|| {
+                JsError::new(ErrorKind::InternalError, "computed key reached key_atom")
+            }),
         }
     }
 }

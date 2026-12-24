@@ -5,7 +5,7 @@
 //! Completion values of script and eval code, collected in one register while the statements
 //! whose value is observable run; function bodies never pay for it.
 
-use super::Ctx;
+use super::{Ctx, is_iteration_stmt};
 use crate::compiler::bytecode::Opcode;
 use crate::compiler::emit::Compiler;
 use crate::error::Span;
@@ -17,23 +17,11 @@ use crate::parser::ast::*;
 fn resets_completion(arena: &AstArena, kind: &StmtKind) -> bool {
     match kind {
         StmtKind::If { .. }
-        | StmtKind::While { .. }
-        | StmtKind::DoWhile { .. }
-        | StmtKind::For { .. }
-        | StmtKind::ForIn { .. }
-        | StmtKind::ForOf { .. }
         | StmtKind::Switch { .. }
         | StmtKind::Try { .. }
         | StmtKind::With { .. } => true,
-        StmtKind::Labeled { body, .. } => matches!(
-            arena.stmt(*body).kind,
-            StmtKind::While { .. }
-                | StmtKind::DoWhile { .. }
-                | StmtKind::For { .. }
-                | StmtKind::ForIn { .. }
-                | StmtKind::ForOf { .. }
-        ),
-        _ => false,
+        StmtKind::Labeled { body, .. } => is_iteration_stmt(&arena.stmt(*body).kind),
+        kind => is_iteration_stmt(kind),
     }
 }
 
@@ -45,7 +33,8 @@ impl Compiler<'_> {
             && let StmtKind::Expr { expr } = arena.stmt(last).kind
         {
             for &stmt in leading {
-                self.compile_stmt(stmt)?;
+                let mut ctx = Ctx::default();
+                self.compile_stmt_with(stmt, &mut ctx)?;
             }
             let span = arena.stmt(last).span;
             let mark = self.temp_mark();

@@ -6,51 +6,17 @@
 
 use crate::atom::Atom;
 use crate::builtins::R;
-use crate::builtins::number_ops::{number_to_string, string_to_number};
 use crate::builtins::typed_array_ops::TypedArrayKind;
 use crate::heap::ObjectKind;
 use crate::host::{HostHooks, PropDesc};
 use crate::realm::TYPED_DATA_VIEW;
 use crate::value::{ObjectId, Value};
-use crate::vm::{Vm, get_property, has_property, set_property};
-
-fn canonical_numeric_index(vm: &Vm, atom: Atom) -> Option<f64> {
-    let text = vm.atoms.resolve(atom)?;
-    if text == "-0" {
-        return Some(-0.0);
-    }
-    let number = string_to_number(text);
-    (number_to_string(number, 10) == text).then_some(number)
-}
+use crate::vm::{Vm, has_property, set_property};
 
 /// Returns true when `atom` is a canonical numeric index of an integer-indexed object.
 pub(super) fn is_typed_numeric_key(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::TypedArray {
-        return false;
-    }
-    let Some(view) = vm.heap.typed_arrays.get_raw(header.payload as u32) else {
-        return false;
-    };
-    if view.kind == TYPED_DATA_VIEW {
-        return false;
-    }
-    canonical_numeric_index(vm, atom).is_some()
-}
-
-/// Implements `[[GetOwnProperty]]` for a TypedArray canonical numeric index.
-pub(super) fn own_descriptor(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    id: ObjectId,
-    atom: Atom,
-) -> R<Option<PropDesc>> {
-    let target = Value::from_object(id);
-    if !has_property(vm, host, target, atom)? {
-        return Ok(None);
-    }
-    let value = get_property(vm, host, target, atom)?;
-    Ok(Some(PropDesc::data(value, true, true, true)))
+    crate::vm::property::is_integer_indexed(vm, id)
+        && crate::vm::property::canonical_numeric_index(vm, atom).is_some()
 }
 
 /// Implements `[[DefineOwnProperty]]` for a TypedArray canonical numeric index.
@@ -82,15 +48,7 @@ pub(super) fn define_own(
 
 /// Returns the number of integer index keys, or `None` for non-indexed objects.
 pub(crate) fn own_index_count(vm: &Vm, id: ObjectId) -> Option<u32> {
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::TypedArray {
-        return None;
-    }
-    let view = vm
-        .heap
-        .typed_arrays
-        .get_raw(header.payload as u32)
-        .copied()?;
+    let view = crate::vm::property::typed_view(vm, id)?;
     if view.kind == TYPED_DATA_VIEW {
         return None;
     }
@@ -284,7 +242,9 @@ ok ? "ok" : "fail";
             ("var x = { a: 1, b: 2, c: 3, [Symbol.iterator]: 4 }", ("4", 999)),
         ] {
             let mut engine = own_keys_engine(setup, 1_000);
-            let text = engine.eval_script("Reflect.ownKeys(x).length").unwrap_or_else(|e| e.message);
+            let text = engine
+                .eval_script("Reflect.ownKeys(x).length")
+                .unwrap_or_else(|e| e.into_message());
             assert_eq!((text.as_str(), engine.realm().vm.fuel), expected, "{setup}");
         }
     }
@@ -296,7 +256,7 @@ ok ? "ok" : "fail";
         vm.reset_fuel(1_000);
         let before = vm.heap.strings.live_bytes();
         let error = super::super::object_own_keys(vm, &mut crate::DefaultHost, target).err();
-        let outcome = (error.map(|e| e.message), vm.fuel, vm.heap.strings.live_bytes());
+        let outcome = (error.map(|e| e.into_message()), vm.fuel, vm.heap.strings.live_bytes());
         assert_eq!(outcome, (Some(crate::vm::FUEL_EXHAUSTED_MESSAGE.to_owned()), 0, before));
     }
     #[test]
