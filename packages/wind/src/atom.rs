@@ -15,7 +15,7 @@ pub struct Atom(pub u32);
 
 /// Names the engine looks up while a page runs. A VM interns them first and in this order,
 /// so each one has a fixed atom and needs no lookup by text.
-const KNOWN_NAMES: [&str; 44] = [
+const KNOWN_NAMES: [&str; 46] = [
     "prototype",
     "length",
     "name",
@@ -60,6 +60,8 @@ const KNOWN_NAMES: [&str; 44] = [
     "stackTraceLimit",
     "cause",
     "add",
+    "this",
+    "arguments",
 ];
 /// Marks a symbol that no script can reach, whose text is the atom in the lower bits.
 /// Built-ins keep their state in properties with such names.
@@ -115,6 +117,8 @@ impl Atom {
     pub(crate) const STACK_TRACE_LIMIT: Self = Self(41);
     pub(crate) const CAUSE: Self = Self(42);
     pub(crate) const ADD: Self = Self(43);
+    pub(crate) const THIS: Self = Self(44);
+    pub(crate) const ARGUMENTS: Self = Self(45);
 
     /// Sentinel for an absent atom.
     pub const INVALID: Self = Self(u32::MAX);
@@ -333,6 +337,9 @@ pub struct AtomTable {
     /// parses, because clearing it for every short function would cost more than it saves.
     last_users: Vec<u32>,
     users: u32,
+    /// Set on a VM's table, which holds the known names and the static strings at their fixed
+    /// atoms. Those strings then never need a hash lookup or a probe.
+    known_names: bool,
 }
 
 impl AtomTable {
@@ -351,6 +358,7 @@ impl AtomTable {
         for byte in 0..0x80_u8 {
             table.intern(char::from(byte).encode_utf8(&mut [0; 4]));
         }
+        table.known_names = true;
         table
     }
 
@@ -371,10 +379,46 @@ impl AtomTable {
         table.reserve(extra, table_hasher(&|&id| hash_entry(buf, offsets, id)));
     }
 
+    /// Returns the fixed atom of the empty string or a one-byte ASCII string, when this table
+    /// pre-interns the static strings as a VM's does.
+    #[inline]
+    fn static_atom(&self, name: &[u8]) -> Option<Atom> {
+        if !self.known_names {
+            return None;
+        }
+        let id = match name {
+            [] => 0,
+            [byte] if byte.is_ascii() => u32::from(*byte) + 1,
+            _ => return None,
+        };
+        Atom::of_static(StringId(id))
+    }
+
+    /// Returns the atom for `"this"` without hashing when known names are installed.
+    #[inline]
+    pub(crate) fn this_atom(&mut self) -> Atom {
+        if self.known_names {
+            return Atom::THIS;
+        }
+        self.intern("this")
+    }
+
+    /// Returns the atom for `"arguments"` without hashing when known names are installed.
+    #[inline]
+    pub(crate) fn arguments_atom(&mut self) -> Atom {
+        if self.known_names {
+            return Atom::ARGUMENTS;
+        }
+        self.intern("arguments")
+    }
+
     /// Interns a UTF-8 string and returns its stable `Atom`.
     pub fn intern(&mut self, s: &str) -> Atom {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::Intern);
+        if let Some(atom) = self.static_atom(s.as_bytes()) {
+            return atom;
+        }
         let hash = hash_bytes(s.as_bytes());
         match self.find_hashed(hash, s.as_bytes()) {
             Some(atom) => atom,
@@ -401,6 +445,9 @@ impl AtomTable {
     pub(crate) fn enter(&mut self, name: &[u8]) -> (Atom, bool) {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::Intern);
+        if let Some(atom) = self.static_atom(name) {
+            return (atom, false);
+        }
         let hash = hash_bytes(name);
         match self.find_hashed(hash, name) {
             Some(atom) => (atom, false),
@@ -641,6 +688,8 @@ mod tests {
             (Atom::STACK_TRACE_LIMIT, "stackTraceLimit"),
             (Atom::CAUSE, "cause"),
             (Atom::ADD, "add"),
+            (Atom::THIS, "this"),
+            (Atom::ARGUMENTS, "arguments"),
         ];
         let mut table = AtomTable::with_known_names();
         assert_eq!(known.len(), KNOWN_NAMES.len());

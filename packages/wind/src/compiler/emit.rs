@@ -290,8 +290,8 @@ impl<'a> Compiler<'a> {
         chunks: &'a mut ChunkArena,
         spill: bool,
     ) -> Self {
-        let atom_this = atoms.intern("this");
-        let atom_arguments = atoms.intern("arguments");
+        let atom_this = atoms.this_atom();
+        let atom_arguments = atoms.arguments_atom();
         // The dot keeps the hidden binding apart from every identifier.
         let atom_new_target = atoms.intern("new.target");
         let atom_eval = atoms.intern("eval");
