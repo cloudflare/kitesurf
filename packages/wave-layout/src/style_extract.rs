@@ -20,7 +20,7 @@ use wave_text::fonts::{FontStyle, GenericFamily};
 use style::counter_style::CounterStyle;
 use style::properties::{ComputedValues, LonghandId};
 use style::Atom;
-use style::values::computed::font::{GenericFontFamily, SingleFontFamily};
+use style::values::computed::font::{FontFamilyList, GenericFontFamily, SingleFontFamily};
 use style::values::computed::length::NonNegativeLengthPercentageOrNormal;
 use style::values::computed::length_percentage::{CalcLengthPercentage, Unpacked};
 use style::values::computed::table::CaptionSide as StyloCaptionSide;
@@ -654,11 +654,13 @@ pub enum FontFamilyEntry {
     Generic(GenericFamily),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct FontStyleData {
     families: Box<[FontFamilyEntry]>,
     variant_caps: FontVariantCapsMode,
     feature_settings: Box<[([u8; 4], u32)]>,
+    /// Stylo's shared family list; one allocation means equal families with no scan.
+    stylo_families: Option<FontFamilyList>,
 }
 
 /// Font family list plus the caps and feature settings that shape its text.
@@ -671,6 +673,15 @@ impl FontFamilies {
         variant_caps: FontVariantCapsMode,
         feature_settings: Vec<([u8; 4], u32)>,
     ) -> Self {
+        Self::with_stylo(families, variant_caps, feature_settings, None)
+    }
+
+    fn with_stylo(
+        families: Vec<FontFamilyEntry>,
+        variant_caps: FontVariantCapsMode,
+        feature_settings: Vec<([u8; 4], u32)>,
+        stylo_families: Option<FontFamilyList>,
+    ) -> Self {
         if families.is_empty()
             && variant_caps == FontVariantCapsMode::Normal
             && feature_settings.is_empty()
@@ -681,6 +692,7 @@ impl FontFamilies {
             families: families.into_boxed_slice(),
             variant_caps,
             feature_settings: feature_settings.into_boxed_slice(),
+            stylo_families,
         })))
     }
 
@@ -707,9 +719,20 @@ impl Deref for FontFamilies {
 
 impl PartialEq for FontFamilies {
     fn eq(&self, other: &Self) -> bool {
-        self.variant_caps() == other.variant_caps()
-            && self.feature_settings() == other.feature_settings()
-            && self.deref() == other.deref()
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+            (Some(a), Some(b)) => {
+                if a.variant_caps != b.variant_caps || a.feature_settings != b.feature_settings {
+                    return false;
+                }
+                match (&a.stylo_families, &b.stylo_families) {
+                    (Some(left), Some(right)) if left.list.as_ptr() == right.list.as_ptr() => true,
+                    _ => a.families == b.families,
+                }
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1047,7 +1070,7 @@ impl Drop for RareBoxStyle {
 }
 
 /// Concrete layout style values for one box.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct BoxStyle {
     pub display: DisplayMode,
     pub position: PositionKind,
@@ -1079,6 +1102,40 @@ pub struct BoxStyle {
     pub line_break: LineBreakStrictnessMode,
     pub vertical_align: VerticalAlign,
     pub rare: Option<Arc<RareBoxStyle>>,
+}
+
+impl PartialEq for BoxStyle {
+    fn eq(&self, other: &Self) -> bool {
+        self.display == other.display
+            && self.position == other.position
+            && self.float == other.float
+            && self.clear == other.clear
+            && self.box_sizing == other.box_sizing
+            && self.writing_mode == other.writing_mode
+            && self.text_orientation == other.text_orientation
+            && self.direction == other.direction
+            && self.width == other.width
+            && self.height == other.height
+            && self.margin == other.margin
+            && self.border == other.border
+            && self.overflow_x == other.overflow_x
+            && self.overflow_y == other.overflow_y
+            && self.flags == other.flags
+            && self.font_size == other.font_size
+            && self.line_height == other.line_height
+            && self.generic_family == other.generic_family
+            && self.font_weight == other.font_weight
+            && self.font_style == other.font_style
+            && self.text_align == other.text_align
+            && self.white_space == other.white_space
+            && self.text_wrap == other.text_wrap
+            && self.word_break == other.word_break
+            && self.overflow_wrap == other.overflow_wrap
+            && self.line_break == other.line_break
+            && self.vertical_align == other.vertical_align
+            && self.font_families == other.font_families
+            && self.rare == other.rare
+    }
 }
 
 #[cfg(target_pointer_width = "32")]
@@ -3202,7 +3259,12 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         flags,
         font_size: used_font_size(adjusted_font_size),
         line_height: line_height(font.line_height, font_size),
-        font_families: FontFamilies::new(font_families, font_caps, font_settings),
+        font_families: FontFamilies::with_stylo(
+            font_families,
+            font_caps,
+            font_settings,
+            Some(font.font_family.families.clone()),
+        ),
         generic_family,
         font_weight: font.font_weight.value(),
         font_style: font_style(font.font_style),
