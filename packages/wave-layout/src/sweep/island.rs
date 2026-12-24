@@ -136,6 +136,8 @@ impl Iterator for Preorder<'_> {
 #[derive(Debug, Default)]
 pub(super) struct NodeBoxes {
     slots: Vec<Option<BoxId>>,
+    /// Box ids waiting for the preorder walk, kept to avoid reallocating it.
+    stack: Vec<BoxId>,
 }
 
 impl NodeBoxes {
@@ -146,36 +148,22 @@ impl NodeBoxes {
         let Some(root) = boxes.root() else {
             return;
         };
-        let mut id = root;
-        loop {
+        self.stack.clear();
+        self.stack.push(root);
+        while let Some(id) = self.stack.pop() {
             let Some(node) = boxes.get(id) else {
-                return;
+                continue;
             };
             if let Some(node_id) = node.node_id {
                 self.insert_if_vacant(node_id, id);
             }
-            if let Some(child) = node.first_child {
-                id = child;
-                continue;
+            if id != root && node.parent.is_some() {
+                if let Some(sibling) = node.next_sibling {
+                    self.stack.push(sibling);
+                }
             }
-            let mut current = id;
-            let mut cursor = node;
-            loop {
-                if current == root {
-                    return;
-                }
-                if let Some(sibling) = cursor.next_sibling {
-                    id = sibling;
-                    break;
-                }
-                let Some(parent) = cursor.parent else {
-                    return;
-                };
-                current = parent;
-                let Some(parent_node) = boxes.get(parent) else {
-                    return;
-                };
-                cursor = parent_node;
+            if let Some(child) = node.first_child {
+                self.stack.push(child);
             }
         }
     }
@@ -195,8 +183,8 @@ impl NodeBoxes {
         if slot == self.slots.len() {
             self.slots.push(Some(id));
         } else if slot > self.slots.len() {
-            self.slots.resize(slot, None);
-            self.slots.push(Some(id));
+            self.slots.resize(slot + 1, None);
+            self.slots[slot] = Some(id);
         }
     }
 }

@@ -342,21 +342,39 @@ impl Sweep<'_, '_> {
         let Some(style_id) = style else {
             return false;
         };
+        let entry = self.styles.get(style_id);
+        if entry.flags & STYLE_FIRST != 0 {
+            return false;
+        }
+        let own = &entry.style;
+        let display = own.display;
+        if !matches!(
+            display,
+            DisplayMode::Inline
+                | DisplayMode::InlineBlock
+                | DisplayMode::InlineFlex
+                | DisplayMode::InlineGrid
+                | DisplayMode::InlineTable
+        ) {
+            return false;
+        }
         let Some(el) = self.doc.element(node) else {
             return false;
         };
-        let own = &self.styles.get(style_id).style;
-        if self.styles.get(style_id).flags & STYLE_FIRST != 0 {
+        let special = is_special(el);
+        let replaced_tag = crate::box_builder::is_replaced_tag(el);
+        // A plain inline element is never atomic: only a replaced tag can be, at inline display.
+        if display == DisplayMode::Inline && !special && !replaced_tag {
             return false;
         }
-        let replaced = replaced::is_replaced(self.doc, node, own);
+        let replaced = replaced_tag && replaced::is_replaced(self.doc, node, own);
         let button = el.ns.is_html() && &*el.local_name == "button";
-        if is_special(el) && !replaced && !button {
+        if special && !replaced && !button {
             return false;
         }
         let display_ok = if replaced {
             matches!(
-                own.display,
+                display,
                 DisplayMode::Inline
                     | DisplayMode::InlineBlock
                     | DisplayMode::InlineFlex
@@ -364,10 +382,10 @@ impl Sweep<'_, '_> {
                     | DisplayMode::InlineTable
             )
         } else if button {
-            own.display == DisplayMode::InlineBlock
+            display == DisplayMode::InlineBlock
         } else {
             matches!(
-                own.display,
+                display,
                 DisplayMode::InlineBlock
                     | DisplayMode::InlineFlex
                     | DisplayMode::InlineGrid
@@ -380,8 +398,14 @@ impl Sweep<'_, '_> {
             && matches!(own.position, PositionKind::Static | PositionKind::Relative)
     }
 
-    fn inline_atomic_candidate(&mut self, node: NodeId, style: Option<u32>, run: &mut Run) {
-        if self.atomic_candidate(node, style) {
+    fn inline_atomic_candidate(
+        &mut self,
+        node: NodeId,
+        style: Option<u32>,
+        is_atomic: bool,
+        run: &mut Run,
+    ) {
+        if is_atomic {
             if let Some(style_id) = style {
                 run.atomics.push((node, style_id));
                 return;
@@ -1191,8 +1215,9 @@ impl Sweep<'_, '_> {
     /// Look for blocks and floats in an inline element.
     fn scan_inline(&mut self, root: NodeId, style: Option<u32>, run: &mut Run) {
         let display = style.map(|id| self.styles.get(id).style.display);
-        if display != Some(DisplayMode::Inline) || self.atomic_candidate(root, style) {
-            self.inline_atomic_candidate(root, style, run);
+        let is_atomic = self.atomic_candidate(root, style);
+        if display != Some(DisplayMode::Inline) || is_atomic {
+            self.inline_atomic_candidate(root, style, is_atomic, run);
             run.joins = true;
             return;
         }
@@ -1217,13 +1242,13 @@ impl Sweep<'_, '_> {
                 };
                 run.flat |= child_flat;
                 if role == Role::Inline {
-                    goes_inside =
-                        child_display == DisplayMode::Inline && !self.atomic_candidate(node, style);
+                    let is_atomic = self.atomic_candidate(node, style);
+                    goes_inside = child_display == DisplayMode::Inline && !is_atomic;
                     if goes_inside {
                         let obstacle = self.inline_obstacle(node, style, run);
                         run.obstacle = run.obstacle.or(obstacle);
                     } else {
-                        self.inline_atomic_candidate(node, style, run);
+                        self.inline_atomic_candidate(node, style, is_atomic, run);
                     }
                     run.joins |= !goes_inside;
                 } else {

@@ -11,7 +11,7 @@ use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
 use super::dirty::{self, Marks};
-use super::island::{node_boxes, preorder, Islands, NodeBoxes, OldLayout};
+use super::island::{preorder, Islands, NodeBoxes, OldLayout};
 use super::kept::Kept;
 use super::probe::{marked_below, NodeLookup};
 use super::record::{
@@ -69,6 +69,8 @@ pub(crate) struct RecordLayout {
     pub(super) lines: Kept,
     pub(super) inputs: LayoutInputs,
     pub(super) generation: u32,
+    /// Node to first box of the last layout, refilled in place on the next one.
+    box_ids: NodeBoxes,
     /// The style table of the last layout, kept while the document style epoch stays the same.
     styles: Option<StylesCache>,
     /// Whether the document was in print media at the last layout.
@@ -110,13 +112,26 @@ impl LayoutEngine {
         };
         let mut layout = match old {
             Some(layout) if can_keep => *layout,
-            _ => RecordLayout {
+            Some(mut layout) => RecordLayout {
                 records: Records::default(),
                 widths: WordWidths::default(),
                 width_store: WidthStore::default(),
                 lines: Kept::default(),
                 inputs,
                 generation,
+                box_ids: std::mem::take(&mut layout.box_ids),
+                styles: None,
+                print_media: doc.is_print_media(),
+                scratch: FragScratch::default(),
+            },
+            None => RecordLayout {
+                records: Records::default(),
+                widths: WordWidths::default(),
+                width_store: WidthStore::default(),
+                lines: Kept::default(),
+                inputs,
+                generation,
+                box_ids: NodeBoxes::default(),
                 styles: None,
                 print_media: doc.is_print_media(),
                 scratch: FragScratch::default(),
@@ -132,10 +147,11 @@ impl LayoutEngine {
             layout.print_media,
         );
         layout.width_store.reset_stats();
-        let box_ids = node_boxes(&self.boxes);
+        layout.box_ids.refill(&self.boxes);
+        let box_ids = &layout.box_ids;
         let old = OldLayout {
             boxes: &self.boxes,
-            box_ids: &box_ids,
+            box_ids,
         };
         let mut finder = LineFinder::with_widths(text, std::mem::take(&mut layout.widths));
         let mut records = Records::default();
@@ -187,7 +203,7 @@ impl LayoutEngine {
             layout.widths = WordWidths::default();
         }
         layout.styles = cache;
-        let root = self.write_fragments(doc, text, &records, viewport, &box_ids, &mut scratch)?;
+        let root = self.write_fragments(doc, text, &records, viewport, box_ids, &mut scratch)?;
         layout.scratch = scratch;
         layout.print_media = doc.is_print_media();
         layout.records = records;

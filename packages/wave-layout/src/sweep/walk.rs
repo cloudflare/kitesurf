@@ -770,8 +770,11 @@ impl<'a, 'r> Sweep<'a, 'r> {
         }
         let (record, shift) = (frame.record, frame.used.shift.1);
         let margin = frame.collapsed_top.sum();
-        let flags = self.styles.get(frame.style).flags;
-        let clear = self.styles.get(frame.style).style.clear;
+        let style_id = frame.style;
+        let (flags, clear, auto_inline) = {
+            let entry = self.styles.get(style_id);
+            (entry.flags, entry.style.clear, entry.style.width.is_auto())
+        };
         let parent_with_floats = frame
             .has(FRAME_BFC)
             .then(|| index.checked_sub(1))
@@ -809,7 +812,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             height: frame.used.height.unwrap_or(0.0) + frame.used.edges_y,
             margins,
             child: Some(index),
-            auto_inline: self.styles.get(frame.style).style.width.is_auto(),
+            auto_inline,
         };
         let (placed, y, page) = match index.checked_sub(1) {
             None => (margin, margin + shift, 0.0),
@@ -1077,6 +1080,34 @@ fn adjust_band_child(
 impl<'a, 'r> Sweep<'a, 'r> {
     pub(super) fn place_top(&mut self, index: usize, top: Top) -> f32 {
         let has_floats = self.context_has_floats(index);
+        // A plain block with no floats, clearance or strut needs none of the edge machinery.
+        if !has_floats && !top.is_bfc && !top.clears && top.margin_strut.is_none() {
+            let doc = self.doc;
+            let parent = &mut self.state.frames[index];
+            let pending = if top.node.is_none() && top.margin == 0.0 {
+                parent.pending
+            } else {
+                let mut pending = parent.pending;
+                pending.append_start(doc, top.node, top.margin);
+                pending
+            };
+            let mut placed = parent.cursor + pending.sum();
+            if parent.has(FRAME_TOP_OPEN) {
+                let closed = parent.open.with(pending);
+                let shift = closed.sum() - parent.open.sum();
+                parent.collapsed_top = parent.collapsed_top.with(pending);
+                parent.pending = Strut::default();
+                parent.bfc_top += shift;
+                parent.flags &= !FRAME_TOP_OPEN;
+                parent.open = Strut::default();
+                placed = 0.0;
+            }
+            self.settle(index, top.line);
+            if self.state.frames[index].flags & FRAME_MARKER == 0 {
+                return placed;
+            }
+            return placed + self.marker_push(index, &top, placed);
+        }
         if has_floats {
             self.set_band(index);
         }
@@ -1333,25 +1364,21 @@ impl<'a, 'r> Sweep<'a, 'r> {
         if flat::is_closed(self.doc, node) {
             self.close_closed(index, node);
         }
-        let context = self.state.frames[index].context as usize;
-        let floats_in = self
-            .state
-            .floats
-            .get(context)
-            .and_then(|floats| floats.as_ref())
-            .is_some_and(|floats| {
-                floats.has_old()
-                    || (!floats.is_empty() && floats.end() > self.state.frames[index].bfc_top)
-            });
-        let ends_with_floats = context == index
-            && self
-                .state
-                .floats
-                .get(context)
-                .and_then(|floats| floats.as_ref())
-                .is_some_and(|floats| floats.has_old());
-        let has_loose_marker = self.state.frames[index].has(FRAME_MARKER);
-        let style = self.state.frames[index].style;
+        let frame = &self.state.frames[index];
+        let context = frame.context as usize;
+        let (floats_in, ends_with_floats) =
+            match self.state.floats.get(context).and_then(|f| f.as_ref()) {
+                Some(floats) => {
+                    let old = floats.has_old();
+                    (
+                        old || (!floats.is_empty() && floats.end() > frame.bfc_top),
+                        context == index && old,
+                    )
+                }
+                None => (false, false),
+            };
+        let has_loose_marker = frame.has(FRAME_MARKER);
+        let style = frame.style;
         let has_end = self.styles.pseudo_of(style, node, PseudoElement::After);
         if matches!(has_end, Some(Role::Inline))
             && self.state.frames[index].flags & FRAME_END_TAKEN == 0
