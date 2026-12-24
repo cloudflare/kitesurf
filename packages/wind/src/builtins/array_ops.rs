@@ -404,6 +404,26 @@ fn owned_len(text: &str) -> u32 {
     u32::try_from(text.len()).unwrap_or(u32::MAX)
 }
 
+fn string_len(strings: &StringArena, id: StringId) -> u32 {
+    string_view(strings, id).map_or_else(|| strings.len(id), view_len)
+}
+
+fn compare_str_owned(strings: &StringArena, id: StringId, owned: &str) -> Ordering {
+    if let Some(view) = string_view(strings, id) {
+        return compare_views(view, StrView::Latin1(owned.as_bytes()));
+    }
+    if owned.is_ascii()
+        && let Some(crate::string::Text::Wide(wide)) = strings.text(id)
+    {
+        return wide.cmp_latin1(owned.as_bytes());
+    }
+    strings
+        .code_units(id)
+        .iter()
+        .copied()
+        .cmp(owned.encode_utf16())
+}
+
 fn compare_lex_keys(left: &SortKey, right: &SortKey, vm: &mut Vm) -> Result<Ordering, JsError> {
     let left_rank = left.rank();
     let right_rank = right.rank();
@@ -417,17 +437,13 @@ fn compare_lex_keys(left: &SortKey, right: &SortKey, vm: &mut Vm) -> Result<Orde
                 if a == b {
                     return Ok(Ordering::Equal);
                 }
-                let left_view = string_view(strings, *a);
-                let right_view = string_view(strings, *b);
-                string_compare_work(view_len(left_view), view_len(right_view))
+                string_compare_work(string_len(strings, *a), string_len(strings, *b))
             }
             (SortKey::Str(a), SortKey::Owned(b)) => {
-                let left_view = string_view(strings, *a);
-                string_compare_work(view_len(left_view), owned_len(b))
+                string_compare_work(string_len(strings, *a), owned_len(b))
             }
             (SortKey::Owned(a), SortKey::Str(b)) => {
-                let right_view = string_view(strings, *b);
-                string_compare_work(owned_len(a), view_len(right_view))
+                string_compare_work(owned_len(a), string_len(strings, *b))
             }
             (SortKey::Owned(a), SortKey::Owned(b)) => {
                 if a == b {
@@ -443,15 +459,9 @@ fn compare_lex_keys(left: &SortKey, right: &SortKey, vm: &mut Vm) -> Result<Orde
     }
     let strings = &vm.heap.strings;
     Ok(match (left, right) {
-        (SortKey::Str(a), SortKey::Str(b)) => {
-            compare_views(string_view(strings, *a), string_view(strings, *b))
-        }
-        (SortKey::Str(a), SortKey::Owned(b)) => {
-            compare_views(string_view(strings, *a), StrView::Latin1(b.as_bytes()))
-        }
-        (SortKey::Owned(a), SortKey::Str(b)) => {
-            compare_views(StrView::Latin1(a.as_bytes()), string_view(strings, *b))
-        }
+        (SortKey::Str(a), SortKey::Str(b)) => str_cmp(strings, *a, *b),
+        (SortKey::Str(a), SortKey::Owned(b)) => compare_str_owned(strings, *a, b),
+        (SortKey::Owned(a), SortKey::Str(b)) => compare_str_owned(strings, *b, a).reverse(),
         (SortKey::Owned(a), SortKey::Owned(b)) => a.as_bytes().cmp(b.as_bytes()),
         _ => Ordering::Equal,
     })
@@ -525,22 +535,22 @@ const fn build_static_latin1() -> [u8; 128] {
 
 const STATIC_LATIN1: [u8; 128] = build_static_latin1();
 
-fn string_view(strings: &StringArena, id: StringId) -> StrView<'_> {
+fn string_view(strings: &StringArena, id: StringId) -> Option<StrView<'_>> {
     if !id.is_gc_managed() {
         if id.0 == 0 || id.0 > 128 {
-            return StrView::Latin1(&[]);
+            return Some(StrView::Latin1(&[]));
         }
         let index = (id.0 - 1) as usize;
-        return StrView::Latin1(&STATIC_LATIN1[index..=index]);
+        return Some(StrView::Latin1(&STATIC_LATIN1[index..=index]));
     }
     match strings.get(id).map(|data| &data.kind) {
-        Some(StringKind::Ascii(text)) => StrView::Latin1(text.as_bytes()),
-        Some(StringKind::Slice { parent, start, .. }) if *parent == StringId::EMPTY => {
-            StrView::Latin1(strings.shared_text(*start).map_or(&[], str::as_bytes))
-        }
-        Some(StringKind::Latin1(bytes)) => StrView::Latin1(bytes),
-        Some(StringKind::Utf16(units)) => StrView::Utf16(units),
-        _ => StrView::Latin1(&[]),
+        Some(StringKind::Ascii(text)) => Some(StrView::Latin1(text.as_bytes())),
+        Some(StringKind::Slice { parent, start, .. }) if *parent == StringId::EMPTY => Some(
+            StrView::Latin1(strings.shared_text(*start).map_or(&[], str::as_bytes)),
+        ),
+        Some(StringKind::Latin1(bytes)) => Some(StrView::Latin1(bytes)),
+        Some(StringKind::Utf16(units)) => Some(StrView::Utf16(units)),
+        _ => None,
     }
 }
 
@@ -555,7 +565,10 @@ fn compare_views(left: StrView<'_>, right: StrView<'_>) -> Ordering {
 
 /// Compares flattened string handles by UTF-16 code units, matching JS `<`.
 pub(crate) fn str_cmp(strings: &StringArena, left: StringId, right: StringId) -> Ordering {
-    compare_views(string_view(strings, left), string_view(strings, right))
+    match (string_view(strings, left), string_view(strings, right)) {
+        (Some(left_view), Some(right_view)) => compare_views(left_view, right_view),
+        _ => strings.compare(left, right),
+    }
 }
 
 fn compare_latin1_utf16(latin1: &[u8], utf16: &[u16]) -> Ordering {

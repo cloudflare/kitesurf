@@ -567,6 +567,7 @@ fn write_string_slow(out: &mut JsonBuf, id: StringId, heap: &Heap) {
             }
         }
         Some(Text::Utf16(units)) => write_utf16_json(out, units),
+        Some(Text::Wide(wide)) => write_utf16_json(out, &wide.to_vec()),
         None => {
             let units = heap.strings.code_units(id);
             write_utf16_json(out, &units);

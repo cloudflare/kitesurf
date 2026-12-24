@@ -293,6 +293,8 @@ fn rfind_units_kmp(hay: &[u16], needle: &[u16], start: usize) -> Option<usize> {
 fn equals_at(heap: &mut Heap, hay: StringId, needle: StringId, start: usize) -> bool {
     match heap.strings.read_pair(hay, needle) {
         (Text::Latin1(hay), Text::Latin1(pat)) => hay[start..start + pat.len()] == *pat,
+        (Text::Wide(wide), Text::Latin1(pat)) => wide.eq_latin1(start, pat),
+        (Text::Wide(wide), Text::Utf16(pat)) => wide.eq_utf16(start, pat),
         (hay, pat) => {
             let (hay, pat) = (hay.units(), pat.units());
             hay[start..start + pat.len()] == pat[..]
@@ -447,6 +449,11 @@ pub fn index_of(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64) -> O
     if needle_len > len - start {
         return None;
     }
+    if let (Text::Wide(wide), Text::Latin1(pat)) = heap.strings.read_pair(hay, needle)
+        && let Some(found) = wide.find_latin1(start, pat)
+    {
+        return found;
+    }
     search_pair(
         heap,
         hay,
@@ -464,6 +471,11 @@ pub fn last_index_of(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64)
         return None;
     }
     let prefix = len.min(limit.saturating_add(needle_len));
+    if let (Text::Wide(wide), Text::Latin1(pat)) = heap.strings.read_pair(hay, needle)
+        && let Some(found) = wide.rfind_latin1(prefix, pat)
+    {
+        return found;
+    }
     search_pair(
         heap,
         hay,
@@ -510,6 +522,7 @@ fn trim_impl(heap: &mut Heap, id: StringId, trim_start: bool, trim_end: bool) ->
     let bounds = match heap.strings.read(id) {
         Text::Latin1(bytes) => trim_bounds(bytes, u16::from, trim_start, trim_end),
         Text::Utf16(units) => trim_bounds(units, |unit| unit, trim_start, trim_end),
+        Text::Wide(wide) => wide.trim_bounds(trim_start, trim_end, is_whitespace),
     };
     match bounds {
         None => id,

@@ -601,7 +601,7 @@ impl Output {
     fn for_input(input: Text<'_>) -> Self {
         let text = match input {
             Text::Latin1(bytes) => TextBuilder::with_capacity(bytes.len()),
-            Text::Utf16(_) => TextBuilder::default(),
+            Text::Utf16(_) | Text::Wide(_) => TextBuilder::default(),
         };
         Self { text, copied: 0 }
     }
@@ -758,6 +758,7 @@ fn expand(vm: &mut Vm, input: Sid, template: Sid, found: &[RegExpMatch]) -> R<V>
     let parts = match template {
         Text::Latin1(bytes) => parts_of(bytes, groups, named),
         Text::Utf16(units) => parts_of(units, groups, named),
+        Text::Wide(wide) => parts_of(&wide.to_vec(), groups, named),
     };
     let mut out = Output::for_input(text);
     for matched in found {
@@ -777,6 +778,7 @@ fn expand_ranges(vm: &mut Vm, input: Sid, template: Sid, ranges: &[Range<u32>]) 
     let parts = match template {
         Text::Latin1(bytes) => parts_of(bytes, 0, false),
         Text::Utf16(units) => parts_of(units, 0, false),
+        Text::Wide(wide) => parts_of(&wide.to_vec(), 0, false),
     };
     let mut out = Output::for_input(text);
     for matched in ranges {

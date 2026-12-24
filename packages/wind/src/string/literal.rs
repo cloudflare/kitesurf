@@ -65,6 +65,7 @@ impl StringArena {
                 .map(|&byte| u16::from(byte))
                 .eq(units.iter().copied()),
             Some(Text::Utf16(text)) => text == units,
+            Some(Text::Wide(wide)) => wide.len() == units.len() && wide.eq_utf16(0, units),
             None => false,
         }
     }

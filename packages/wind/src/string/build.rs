@@ -144,10 +144,8 @@ impl TextBuilder {
     }
 
     pub(crate) fn push_text(&mut self, text: Text<'_>) {
-        if self.buf_len != UTF16_SENTINEL
-            && let Text::Utf16(units) = text
-        {
-            self.widen_to_utf16(units.len());
+        if self.buf_len != UTF16_SENTINEL && matches!(text, Text::Utf16(_) | Text::Wide(_)) {
+            self.widen_to_utf16(text.len());
         }
         match text {
             Text::Latin1(&[byte]) => self.push_byte(byte),
@@ -155,6 +153,11 @@ impl TextBuilder {
             Text::Utf16(units) => {
                 if let Units::Utf16(out) = &mut self.units {
                     out.extend_from_slice(units);
+                }
+            }
+            Text::Wide(wide) => {
+                if let Units::Utf16(out) = &mut self.units {
+                    wide.append_to(out);
                 }
             }
         }
