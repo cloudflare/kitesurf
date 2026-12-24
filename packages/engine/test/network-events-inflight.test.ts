@@ -24,8 +24,9 @@ function newTracker(): NetworkEventTracker {
   return tracker;
 }
 
-function startRequest(tracker: NetworkEventTracker, name: string): string {
+function startRequest(tracker: NetworkEventTracker, name: string, requestId?: string): string {
   return tracker.beginRequest({
+    requestId,
     url: `https://example.test/${name}`,
     method: "GET",
     headers: {},
@@ -151,6 +152,36 @@ describe("NetworkEventTracker in-flight tracking", () => {
       finishRequest(tracker, at(ids, i));
     }
     expect(tracker.getInFlight()).toBe(0);
+  });
+
+  it("replaces a retained record when beginRequest reuses its request id", () => {
+    const tracker = newTracker();
+    tracker.setEnabled(undefined, true);
+
+    const id = startRequest(tracker, "reused-first", "reused-id");
+    finishRequest(tracker, id, '{"first":true}');
+    expect(tracker.getInFlight()).toBe(0);
+    expect(tracker.getResponseBody(id)).not.toBeNull();
+
+    startRequest(tracker, "reused-second", id);
+    expect(tracker.retainedRequestCount()).toBe(1);
+    expect(tracker.getInFlight()).toBe(1);
+    expect(tracker.getResponseBody(id)).toBeNull();
+
+    // A stale completed entry would make eviction drop the live replacement first.
+    const others: string[] = [];
+    for (let i = 0; i < MAX_RETAINED_REQUESTS; i++) {
+      const other = startRequest(tracker, `reused-filler-${i}`);
+      finishRequest(tracker, other, "{}");
+      others.push(other);
+    }
+    expect(tracker.retainedRequestCount()).toBe(MAX_RETAINED_REQUESTS);
+    expect(tracker.knowsRequest(id)).toBe(true);
+    expect(tracker.knowsRequest(at(others, 0))).toBe(false);
+
+    finishRequest(tracker, id, '{"second":true}');
+    expect(tracker.getInFlight()).toBe(0);
+    expect(tracker.getResponseBody(id)).toEqual({ body: '{"second":true}', base64Encoded: false });
   });
 
   it("clears in-flight tracking on dispose", () => {
