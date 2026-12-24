@@ -394,7 +394,7 @@ pub(super) fn weak_map_get_value(vm: &Vm, payload: u32, key: Value) -> Option<Va
     data.entries.get(&key).copied()
 }
 
-#[inline(never)]
+#[inline(always)]
 pub(crate) fn weak_map_shortcut(vm: &mut Vm, this: Value, key: Value, has_only: bool) -> Value {
     let Some(id) = this.as_object() else {
         return Value::EMPTY;
@@ -412,7 +412,6 @@ pub(crate) fn weak_map_shortcut(vm: &mut Vm, this: Value, key: Value, has_only: 
     weak_map_shortcut_miss(vm, map, key, has_only)
 }
 
-#[cold]
 #[inline(never)]
 fn weak_map_shortcut_miss(vm: &mut Vm, map: u32, key: Value, has_only: bool) -> Value {
     let found = vm
@@ -428,6 +427,25 @@ fn weak_map_shortcut_miss(vm: &mut Vm, map: u32, key: Value, has_only: bool) -> 
         data.last_value = value;
     });
     if has_only { TRUE } else { value }
+}
+
+/// Checks `WeakSet.prototype.has` for object keys without entering `call_native_slow`.
+/// Non-WeakSet receivers and non-object keys return `Value::EMPTY` for the full built-in.
+#[inline(never)]
+pub(crate) fn weak_set_shortcut(vm: &Vm, this: Value, key: Value) -> Value {
+    let Some(id) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    let (kind, set) = vm.heap.kind_payload_of(id);
+    if kind != ObjectKind::WeakSet || key.as_object().is_none() {
+        return Value::EMPTY;
+    }
+    let found = vm
+        .heap
+        .weak_sets
+        .get_raw(set)
+        .is_some_and(|data| data.entries.contains(&key));
+    bool_value(found)
 }
 
 /// Allocates a collection object whose state lives in an arena at `raw`.

@@ -54,7 +54,7 @@ pub(super) fn unit_at(vm: &mut Vm, id: StringId, index: i32) -> Option<u16> {
         Some(&StringKind::Slice { parent, start, len }) if parent.is_gc_managed() => {
             unit_at_slice(vm, id, (parent, start, len), index)
         }
-        _ => vm.heap.strings.unit_at(id, index),
+        _ => super::unit_at_fallback(vm, id, index),
     }
 }
 
@@ -78,7 +78,7 @@ pub(super) fn unit_at_slice(
             start: slot,
             ..
         }) if tag == BUFFER_PARENT => vm.heap.strings.buffer_byte(slot, at).map(u16::from),
-        _ => vm.heap.strings.unit_at(id, index),
+        _ => super::unit_at_fallback(vm, id, index),
     }
 }
 

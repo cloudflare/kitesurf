@@ -64,9 +64,21 @@ pub(crate) fn closure_payload(index: u32, chunk: Option<ChunkId>) -> u64 {
 }
 
 /// Returns the index of the data, the code and the header flags of a closure.
+/// Delegates to `closure_parts_from_words` after loading the cell pair.
 #[inline(always)]
 pub(super) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, u16)> {
     let &[payload, word] = vm.heap.cells.get(callee.raw() as usize + 1)?;
+    closure_parts_from_words(vm, payload, word)
+}
+
+/// Decodes closure data index, chunk id and flags from already-loaded cell words.
+/// Avoids a second `Heap::cells` read when the caller already checked the kind.
+#[inline(always)]
+pub(super) fn closure_parts_from_words(
+    vm: &Vm,
+    payload: u64,
+    word: u64,
+) -> Option<(u32, ChunkId, u16)> {
     if (word >> 16) & 0xFF != ObjectKind::Closure as u64 {
         return None;
     }

@@ -26,7 +26,7 @@ use super::super::{Vm, arguments, plain_object};
 use super::enter::{push_call, push_known};
 use super::native::Native;
 use super::start::closure_parts;
-use super::{CallSite, call_known, current_site, fail_call, settle};
+use super::{CallSite, call_known, current_site, fail_call, pack_call_site, settle};
 
 pub(crate) type Args = SmallVec<[Value; 8]>;
 
@@ -410,7 +410,12 @@ pub(crate) fn apply_arguments(
         vm.regs[base + usize::from(a) + 3] = vm.regs[list];
     }
     let callee = vm.regs[base + usize::from(a)];
-    call_known(vm, host, callee, a, argc, instr_pc, resume_pc)
+    call_known(
+        vm,
+        host,
+        callee,
+        pack_call_site(a, argc, instr_pc, resume_pc),
+    )
 }
 
 /// Undoes the `apply` like `forwarded`, but without a list to copy from. `None` leaves the

@@ -13,7 +13,7 @@ use crate::value::{ChunkId, ElementsId, ObjectId, ShapeId, Value};
 use super::super::Vm;
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{CallFrame, FRAME_IS_ASYNC};
-use super::start::{Place, Target, closure_parts, find, push, target_cached};
+use super::start::{self, Place, Target, closure_parts, find, push, target_cached};
 use super::CallSite;
 
 /// Pushes a plain JS closure frame when the callee needs no cold state, and tells the loop where
@@ -26,29 +26,29 @@ pub(crate) fn push_closure_fast<const METHOD: bool>(
     argc: u8,
     resume_pc: u32,
 ) -> Option<Resume> {
-    let limit = vm.heap.call_limit();
-    let depth = vm.frames.len();
+    let &[payload, word] = vm.heap.cells.get(callee.raw() as usize + 1)?;
+    let is_forward = METHOD && super::native::is_forward_words(payload, word);
+    if (word >> 16) & 0xFF != ObjectKind::Closure as u64 && !is_forward {
+        return None;
+    }
     let caller = vm.frames.last()?;
-    if depth >= caller.call_depth(limit) {
+    if vm.frames.len() >= caller.call_depth(vm.heap.call_limit()) {
         return None;
     }
     let caller_base = caller.reg_base as usize;
     let window = caller_base + usize::from(a);
-    let is_call = METHOD && Some(callee) == vm.intrinsics.function_call && argc <= 2;
-    let (callee, new_argc) = if is_call {
-        (
-            vm.regs.get(window + 1)?.as_object()?,
-            argc.saturating_sub(1),
-        )
+    let is_call = is_forward && Some(callee) == vm.intrinsics.function_call && argc <= 2;
+    let (callee, new_argc, payload, word) = if is_call {
+        let target = vm.regs.get(window + 1)?.as_object()?;
+        let &[p, w] = vm.heap.cells.get(target.raw() as usize + 1)?;
+        (target, argc.saturating_sub(1), p, w)
+    } else if is_forward {
+        return (Some(callee) == vm.intrinsics.function_apply)
+            .then(|| push_apply_fast(vm, caller_base, a, argc, resume_pc))?;
     } else {
-        (callee, argc)
+        (callee, argc, payload, word)
     };
-    let Some((index, chunk, marks)) = closure_parts(vm, callee) else {
-        if METHOD && !is_call && Some(callee) == vm.intrinsics.function_apply {
-            return push_apply_fast(vm, caller_base, a, argc, resume_pc);
-        }
-        return None;
-    };
+    let (index, chunk, marks) = start::closure_parts_from_words(vm, payload, word)?;
     if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
         if METHOD || marks & FLAG_CTOR != 0 {
             return None;
