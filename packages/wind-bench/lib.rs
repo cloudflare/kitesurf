@@ -67,11 +67,16 @@ fn native_now(_: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, _: &[Value]) -> N
 }
 
 fn native_read_text(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, args: &[Value]) -> Native {
-    let content = read_text(&text(vm, args.first()));
+    // The host's copy goes before the program continues, as in the product, and grows only once
+    // because a realloc while the program holds its heap adds a second peak.
+    let mut content = read_text(&text(vm, args.first()));
+    content.shrink_to_fit();
     let id = if content.is_ascii() {
         vm.heap.alloc_latin1(content.as_bytes())
     } else {
-        let units: Vec<u16> = content.encode_utf16().collect();
+        let mut units: Vec<u16> = Vec::with_capacity(content.encode_utf16().count());
+        units.extend(content.encode_utf16());
+        drop(content);
         vm.heap.alloc_utf16(&units)
     };
     Ok(Value::from_string(id))
@@ -115,10 +120,10 @@ impl Session {
     }
 
     /// Runs a script and its promise jobs. Returns the error of an uncaught exception.
-    pub fn eval(&mut self, source: &str, url: &str) -> Option<String> {
+    pub fn eval(&mut self, source: String, url: &str) -> Option<String> {
         let vm = &mut self.engine.realm_mut().vm;
         let result = vm
-            .eval_source_named(&mut Host, source, Some(url))
+            .eval_source_named_owned(&mut Host, source, Some(url))
             .and_then(|value| wind::finish_job(vm, &mut Host, value, usize::MAX));
         let error = result.err()?;
         let stack = error.stack.as_deref().unwrap_or("").to_owned();

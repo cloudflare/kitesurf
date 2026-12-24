@@ -5,11 +5,20 @@
 //! Script evaluation, host-to-JS call entrypoints, and unwind-safe run guards.
 //! Keeps trampoline execution and panic cleanup isolated from `Vm` state layout.
 
+use crate::compiler::bytecode::{SourceText, source_text_from_string};
 use crate::error::JsError;
 use crate::host::HostHooks;
 use crate::value::{ChunkId, Value};
 
 use super::{RunStep, Vm, call, cold_ops, exception};
+
+/// Prepared classic script before execution: either evaluated as a data script or compiled
+/// into a chunk so callers owning the input text can drop it before running the chunk.
+#[derive(Clone, Copy, Debug)]
+pub enum PreparedScript {
+    Value(Value),
+    Chunk(ChunkId),
+}
 
 impl Vm {
     /// Parses, compiles, and executes a script source string.
@@ -30,6 +39,59 @@ impl Vm {
         result
     }
 
+    /// Collects if due and either fast-paths a data script or compiles `source` with `url`.
+    /// Callers owning `source` can drop it before running the chunk with `run_script_chunk`.
+    pub fn prepare_script_named(
+        &mut self,
+        host: &mut dyn HostHooks<Vm>,
+        source: &str,
+        url: Option<&str>,
+    ) -> Result<PreparedScript, JsError> {
+        self.collect_if_due(host, source.len());
+        if let Some(result) = cold_ops::data_script::try_eval_data_script(self, host, source) {
+            return result.map(PreparedScript::Value);
+        }
+        let first = self.chunks.mark();
+        let chunk = crate::vm::lazy::compile_script_chunk(self, source)?;
+        if let Some(url) = url {
+            self.chunks.set_source_url(first, url);
+        }
+        Ok(PreparedScript::Chunk(chunk))
+    }
+
+    /// Collects if due and either fast-paths a data script or compiles `source` with `url`.
+    /// Shares `source` with `LazyStore` and `ChunkArena` without copying or freeing its buffer.
+    pub fn prepare_script_shared(
+        &mut self,
+        host: &mut dyn HostHooks<Vm>,
+        source: &SourceText,
+        url: Option<&str>,
+    ) -> Result<PreparedScript, JsError> {
+        self.collect_if_due(host, source.len());
+        if let Some(result) = cold_ops::data_script::try_eval_data_script(self, host, source) {
+            return result.map(PreparedScript::Value);
+        }
+        let first = self.chunks.mark();
+        let chunk = crate::vm::lazy::compile_script_chunk_shared(self, source)?;
+        if let Some(url) = url {
+            self.chunks.set_source_url(first, url);
+        }
+        Ok(PreparedScript::Chunk(chunk))
+    }
+
+    /// Runs a compiled top-level script chunk with the realm's global object as `this`.
+    /// Pairs with `prepare_script_named` so callers can drop the input text before execution.
+    pub fn run_script_chunk(
+        &mut self,
+        chunk: ChunkId,
+        host: &mut dyn HostHooks<Vm>,
+    ) -> Result<Value, JsError> {
+        let this = self
+            .global_object
+            .map_or(Value::UNDEFINED, Value::from_object);
+        self.execute_chunk(chunk, this, &[], host)
+    }
+
     /// Parses, compiles, and executes a script with an optional source URL.
     pub fn eval_source_named(
         &mut self,
@@ -37,19 +99,27 @@ impl Vm {
         source: &str,
         url: Option<&str>,
     ) -> Result<Value, JsError> {
-        self.collect_if_due(host, source.len());
-        if let Some(result) = cold_ops::data_script::try_eval_data_script(self, host, source) {
-            return result;
+        match self.prepare_script_named(host, source, url)? {
+            PreparedScript::Value(value) => Ok(value),
+            PreparedScript::Chunk(chunk) => self.run_script_chunk(chunk, host),
         }
-        let first = self.chunks.mark();
-        let chunk = crate::vm::lazy::compile_script_chunk(self, source)?;
-        if let Some(url) = url {
-            self.chunks.set_source_url(first, url);
+    }
+
+    /// Parses, compiles, and executes an owned script without copying its source buffer.
+    /// Moves `source` into one shared `SourceText` before parsing so no second copy or hole exists.
+    pub fn eval_source_named_owned(
+        &mut self,
+        host: &mut dyn HostHooks<Vm>,
+        source: String,
+        url: Option<&str>,
+    ) -> Result<Value, JsError> {
+        let text = source_text_from_string(source);
+        let prepared = self.prepare_script_shared(host, &text, url)?;
+        drop(text);
+        match prepared {
+            PreparedScript::Value(value) => Ok(value),
+            PreparedScript::Chunk(chunk) => self.run_script_chunk(chunk, host),
         }
-        let this = self
-            .global_object
-            .map_or(Value::UNDEFINED, Value::from_object);
-        self.execute_chunk(chunk, this, &[], host)
     }
 
     /// Runs an entry chunk with `this` and `args` until it returns.

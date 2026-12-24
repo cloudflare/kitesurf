@@ -159,51 +159,17 @@ pub(crate) fn with_realm<T>(
     result
 }
 
-/// Compiles and runs `source` in `vm`.
-pub(crate) fn eval_source_in(
+/// Compiles and runs owned classic script `source` in `vm`, dropping it before execution.
+/// Drains microtasks afterwards so CDP and call entrypoints see settled synchronous work.
+pub(crate) fn eval_source_in_owned(
     vm: &mut Vm,
     host: &mut WindBridgeHost<V8Host>,
-    source: &str,
-    is_module: bool,
-) -> Result<Value, JsError> {
-    eval_source_in_named(vm, host, source, is_module, None)
-}
-
-/// Compiles and runs `source` in `vm` with an optional script `url`.
-pub(crate) fn eval_source_in_named(
-    vm: &mut Vm,
-    host: &mut WindBridgeHost<V8Host>,
-    source: &str,
-    is_module: bool,
+    source: String,
     url: Option<&str>,
 ) -> Result<Value, JsError> {
-    let value = eval_direct(vm, host, source, is_module, url)?;
+    let value = vm.eval_source_named_owned(host, source, url)?;
     drain_in(vm, host, value)?;
     Ok(value)
-}
-
-fn eval_direct(
-    vm: &mut Vm,
-    host: &mut WindBridgeHost<V8Host>,
-    source: &str,
-    is_module: bool,
-    url: Option<&str>,
-) -> Result<Value, JsError> {
-    if !is_module {
-        return vm.eval_source_named(host, source, url);
-    }
-    let first_chunk = vm.chunks.mark();
-    let this = vm
-        .global_object
-        .map_or(Value::UNDEFINED, Value::from_object);
-    let program = wind::parser::parse_module_with_proposals(source, &mut vm.atoms, vm.proposals)?;
-    let chunk =
-        wind::compiler::compile_module(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks)?;
-    if let Some(name) = url {
-        vm.chunks.set_source_url(first_chunk, name);
-    }
-    vm.attach_source(first_chunk, source);
-    vm.execute_chunk(chunk, this, &[], host)
 }
 
 pub(crate) fn drain_in(

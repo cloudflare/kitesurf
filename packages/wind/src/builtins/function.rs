@@ -161,7 +161,7 @@ fn compile_dynamic_function(
     vm: &mut Vm,
     program: crate::parser::ast::Program,
     fn_id: crate::parser::ast::FnId,
-    source: &std::sync::Arc<str>,
+    source: &crate::compiler::bytecode::SourceText,
 ) -> R<ChunkId> {
     let first = vm.chunks.mark();
     let lazy = vm.lazy_enabled
@@ -215,8 +215,9 @@ fn function_ctor(
         vm.collect_if_due(host, params.len().saturating_add(body.len()));
         // Omit the name from the wrapper so the body never sees an inner `anonymous` binding.
         // `anonymous_source` and `inferred_name` supply `toString` and `name` lazily instead.
-        let source: std::sync::Arc<str> =
-            std::sync::Arc::from(format!("(function ({params}\n) {{\n{body}\n}})"));
+        let source = crate::compiler::bytecode::source_text_from_string(format!(
+            "(function ({params}\n) {{\n{body}\n}})"
+        ));
         let body_open = params
             .len()
             .checked_add(14)

@@ -111,7 +111,7 @@ pub use reflect_api::{
     define_own_property, delete_element, has_element, is_extensible, own_property_keys,
     prevent_extensions,
 };
-pub use run::VmRunGuard;
+pub use run::{PreparedScript, VmRunGuard};
 pub use host_class::{HostClassIds, NativeFn, host_class_names};
 pub(crate) use host_class::{host_date_time, install as install_host_classes};
 pub use upvalue::OpenUpvalue;
