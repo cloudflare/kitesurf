@@ -20,7 +20,7 @@ use super::record::{
     BlockRecord, Origin, ParagraphRecord, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_ISLAND,
     RECORD_POSITIONED,
 };
-use super::styles::Styles;
+use super::styles::{Styles, StylesCache};
 use super::update::{self, Outcome};
 use super::Since;
 use super::walk::{Records, State, Sweep};
@@ -87,6 +87,8 @@ pub struct SweepProbe {
     generation: u32,
     /// Style and width of the last run, to keep the width store across a width change.
     styles: u64,
+    /// The style table of the last run, kept while the document style epoch stays the same.
+    styles_cache: Option<StylesCache>,
     width: u32,
     /// Width and first stopping point of a run that finished in one step.
     complete: Option<(u32, f32)>,
@@ -169,6 +171,7 @@ impl SweepProbe {
     ) -> Outcome {
         self.complete = None;
         self.records.live_memo.clear();
+        self.styles_cache = None;
         let old = OldLayout {
             boxes: &engine.boxes,
             box_ids: &self.box_ids,
@@ -272,13 +275,24 @@ impl SweepProbe {
             box_ids: &box_ids,
         };
         let mut islands = Islands::new(old);
-        let (mut styles, mut state) = (Styles::new(doc), State::default());
+        let cached = if can_keep && print == self.styles {
+            self.styles_cache.take()
+        } else {
+            self.styles_cache = None;
+            None
+        };
+        let mut styles = match cached {
+            Some(cache) if cache.matches(doc) => Styles::with_cache(doc, cache),
+            _ => Styles::new(doc),
+        };
+        let mut state = State::default();
         let mut finder = LineFinder::with_widths(text, std::mem::take(&mut self.widths));
         if counted {
             self.records.count_work();
             finder.count_work();
         }
         let mut bottom = step;
+        let mut finished = false;
         while self.stops < stops {
             let mut sweep = Sweep::new(
                 doc,
@@ -295,6 +309,7 @@ impl SweepProbe {
                 sweep.marks = Some(marks);
             }
             if sweep.run(bottom) {
+                finished = true;
                 if self.stops == 0 {
                     self.complete = Some((width, step));
                 }
@@ -304,6 +319,11 @@ impl SweepProbe {
             self.state_bytes = self.state_bytes.max(state.bytes());
             bottom += step;
         }
+        self.styles_cache = if !finished || !styles.has_stale() {
+            Some(styles.into_cache())
+        } else {
+            None
+        };
         self.work = counted.then(|| {
             let own = self.records.tally_json(old);
             format!("{{\"replayed\":{{}}{own}{}}}", finder.stats_json())

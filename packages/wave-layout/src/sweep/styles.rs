@@ -6,9 +6,10 @@
 
 use std::sync::Arc;
 
-use markup5ever::LocalName;
 use rustc_hash::FxHashMap;
+use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
+use style::servo_arc::Arc as ServoArc;
 use wave_dom::element::ElementData;
 use wave_dom::{Document, NodeId};
 
@@ -56,17 +57,19 @@ pub(super) struct SweepStyle {
     pub(super) hash: u64,
     /// Where the computed style is.
     pub(super) address: usize,
-    /// The element name that `role` is for. Elements of other kinds can share a computed style.
-    tag: LocalName,
+    /// The role that the style alone gives. `role` adds the element's own kind.
+    base_role: Role,
     pub(super) style: Arc<BoxStyle>,
+    /// Keeps the computed style at `address` alive, so no other style takes its address.
+    keep: ServoArc<ComputedValues>,
+    /// The pass that last used this entry, to drop what a full pass did not use.
+    seen: u64,
     /// The style of text in the block, once a paragraph asked for it.
     pub(super) text: Option<StyleId>,
     pub(super) role: Role,
     pub(super) flags: u8,
-    /// Which eager pseudo styles the element has: `HAS_BEFORE` and `HAS_AFTER`.
+    /// Which eager pseudo styles the element has: `HAS_BEFORE`, `HAS_AFTER` and first styles.
     pub(super) pseudos: u8,
-    /// The element's `content-visibility` is `auto`, which the old engine lays out.
-    auto_visibility: bool,
     /// Its children need the flat tree: a `details`, a slot or a shadow host.
     pub(super) flat: bool,
 }
@@ -80,7 +83,7 @@ pub(super) struct PseudoInfo {
 }
 
 /// One remembered lookup, by the address of a computed style and its pseudo bits.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Slot {
     address: usize,
     bits: u8,
@@ -89,19 +92,57 @@ struct Slot {
 
 const SLOTS: usize = 64;
 
-/// Styles by the address of their computed style. The document keeps those alive, and it cannot
-/// change while the table borrows it, so an address never gets another style.
-pub(super) struct Styles<'a> {
-    doc: &'a Document,
+/// A pseudo-element lookup, with the style that keeps its address from being reused.
+#[derive(Debug)]
+struct PseudoEntry {
+    keep: ServoArc<ComputedValues>,
+    info: Option<PseudoInfo>,
+    seen: u64,
+}
+
+/// What a `Styles` table keeps between layout passes of one document. Each address it keys is
+/// held by an `Arc`, so another style cannot take the address of a style it still knows.
+#[derive(Debug)]
+pub(super) struct StylesCache {
+    epoch: u32,
     ids: FxHashMap<(usize, u8), u32>,
     /// A direct-mapped cache in front of `ids`, since neighbouring elements mostly share a style.
     slots: [Slot; SLOTS],
     list: Vec<SweepStyle>,
-    pseudo_infos: FxHashMap<usize, Option<PseudoInfo>>,
-    /// The generated text walker, made on the first pseudo that needs its text.
-    generated: Option<GeneratedText<'a>>,
+    pseudo_infos: FxHashMap<usize, PseudoEntry>,
     /// Styles of anonymous boxes, by the style they inherit from and their box tree style.
     anonymous: FxHashMap<(u32, StyleId), u32>,
+    /// Counts the passes that looked entries up, so a full pass can drop the ones it missed.
+    seen: u64,
+}
+
+impl StylesCache {
+    fn new(doc: &Document) -> Self {
+        let room = (doc.node_count() / 8).clamp(32, 4096);
+        Self {
+            epoch: doc.style_epoch(),
+            ids: FxHashMap::with_capacity_and_hasher(room, Default::default()),
+            slots: [Slot::default(); SLOTS],
+            list: Vec::with_capacity(room),
+            pseudo_infos: FxHashMap::with_capacity_and_hasher(room / 4, Default::default()),
+            anonymous: FxHashMap::with_capacity_and_hasher(room / 8, Default::default()),
+            seen: 0,
+        }
+    }
+
+    /// Whether the document still has the style epoch that the table was built for.
+    pub(super) fn matches(&self, doc: &Document) -> bool {
+        self.epoch == doc.style_epoch()
+    }
+}
+
+/// Styles by the address of their computed style. The table holds a counted reference to each
+/// style it keys, so an address never gets another style while the entry is kept.
+pub(super) struct Styles<'a> {
+    doc: &'a Document,
+    cache: StylesCache,
+    /// The generated text walker, made on the first pseudo that needs its text.
+    generated: Option<GeneratedText<'a>>,
 }
 
 impl<'a> Styles<'a> {
@@ -110,48 +151,81 @@ impl<'a> Styles<'a> {
     }
 
     pub(super) fn new(doc: &'a Document) -> Self {
-        let room = (doc.node_count() / 8).clamp(32, 4096);
         Self {
             doc,
-            ids: FxHashMap::with_capacity_and_hasher(room, Default::default()),
-            slots: [Slot::default(); SLOTS],
-            list: Vec::with_capacity(room),
-            pseudo_infos: FxHashMap::with_capacity_and_hasher(room / 4, Default::default()),
+            cache: StylesCache::new(doc),
             generated: None,
-            anonymous: FxHashMap::with_capacity_and_hasher(room / 8, Default::default()),
         }
+    }
+
+    /// A table that continues `cache`, with no text style from the pass that built it.
+    pub(super) fn with_cache(doc: &'a Document, mut cache: StylesCache) -> Self {
+        cache.seen += 1;
+        for entry in &mut cache.list {
+            entry.text = None;
+        }
+        Self {
+            doc,
+            cache,
+            generated: None,
+        }
+    }
+
+    /// The table, to keep for the next layout pass of the same document.
+    pub(super) fn into_cache(self) -> StylesCache {
+        self.cache
+    }
+
+    /// Whether a full pass did not use some entry, which a restyle or a removed node leaves.
+    pub(super) fn has_stale(&self) -> bool {
+        let seen = self.cache.seen;
+        self.cache.list.iter().any(|entry| entry.seen != seen)
+            || self
+                .cache
+                .pseudo_infos
+                .values()
+                .any(|entry| entry.seen != seen)
     }
 
     /// The style of an anonymous box that inherits from `base` and has `style`.
     pub(super) fn anonymous(&mut self, base: u32, key: StyleId, style: &BoxStyle) -> u32 {
-        if let Some(&id) = self.anonymous.get(&(base, key)) {
-            return id;
+        let seen = self.cache.seen;
+        if let Some(&id) = self.cache.anonymous.get(&(base, key)) {
+            let entry = &mut self.cache.list[id as usize];
+            if *entry.style == *style {
+                entry.seen = seen;
+                return id;
+            }
         }
-        let parent = &self.list[base as usize];
-        let (tag, address, parent_flags) = (parent.tag.clone(), parent.address, parent.flags);
+        let (address, parent_flags, keep) = {
+            let parent = &self.cache.list[base as usize];
+            (parent.address, parent.flags, parent.keep.clone())
+        };
         let style = Arc::new(style.clone());
-        let id = self.list.len() as u32;
+        let role = box_role(&style);
+        let id = self.cache.list.len() as u32;
         let entry = SweepStyle {
             hash: style.hash64(),
             address,
-            tag,
-            role: box_role(&style),
+            base_role: role,
+            role,
             flags: flags_of(&style) | (parent_flags & STYLE_FIRST),
             pseudos: 0,
-            auto_visibility: false,
             flat: false,
             text: None,
             style,
+            keep,
+            seen,
         };
-        self.list.push(entry);
-        self.anonymous.insert((base, key), id);
+        self.cache.list.push(entry);
+        self.cache.anonymous.insert((base, key), id);
         id
     }
 
     /// The generated text piece of `node`'s `::before` or `::after`.
     pub(super) fn piece(&mut self, style: u32, node: NodeId, before: bool) -> Option<PieceText> {
         let bit = if before { HAS_BEFORE } else { HAS_AFTER };
-        if self.list[style as usize].pseudos & bit == 0 {
+        if self.cache.list[style as usize].pseudos & bit == 0 {
             return None;
         }
         if let Some(generated) = self.generated.as_ref() {
@@ -197,11 +271,11 @@ impl<'a> Styles<'a> {
     }
 
     pub(super) fn get(&self, id: u32) -> &SweepStyle {
-        &self.list[id as usize]
+        &self.cache.list[id as usize]
     }
 
     pub(super) fn len(&self) -> usize {
-        self.list.len()
+        self.cache.list.len()
     }
 
     /// The style of an element. `None` is for one that was never styled.
@@ -209,9 +283,9 @@ impl<'a> Styles<'a> {
         let data = el.stylo_data.borrow();
         let computed = data.styles.get_primary()?;
         let pseudos = &data.styles.pseudos;
-        let address = &**computed as *const style::properties::ComputedValues as usize;
+        let address = &**computed as *const ComputedValues as usize;
         let slot = (address.wrapping_mul(0x9E37_79B9) >> (usize::BITS - 6)) & (SLOTS - 1);
-        let known = self.slots[slot];
+        let known = self.cache.slots[slot];
         let id = if known.address == address && known.bits == 0 && pseudos.is_empty() {
             known.id
         } else {
@@ -219,26 +293,21 @@ impl<'a> Styles<'a> {
             if known.address == address && known.bits == bits {
                 known.id
             } else {
-                let next = self.list.len() as u32;
-                let id = *self.ids.entry((address, bits)).or_insert(next);
-                self.slots[slot] = Slot { address, bits, id };
+                let next = self.cache.list.len() as u32;
+                let id = *self.cache.ids.entry((address, bits)).or_insert(next);
+                self.cache.slots[slot] = Slot { address, bits, id };
                 if id == next {
-                    self.push_new(el, computed, address, bits, pseudos);
+                    self.push_new(el, computed, address, bits);
                     return Some(id);
                 }
                 id
             }
         };
-        if self.list[id as usize].tag != el.local_name {
-            let entry = &mut self.list[id as usize];
-            entry.tag = el.local_name.clone();
-            entry.role = if entry.auto_visibility {
-                Role::Island
-            } else {
-                role_of(el, &entry.style)
-            };
-            entry.flat = flat::needs_flat(el);
-        }
+        let seen = self.cache.seen;
+        let entry = &mut self.cache.list[id as usize];
+        entry.seen = seen;
+        entry.role = role_from(el, entry.base_role);
+        entry.flat = flat::needs_flat(el);
         Some(id)
     }
 
@@ -246,10 +315,9 @@ impl<'a> Styles<'a> {
     fn push_new(
         &mut self,
         el: &ElementData,
-        computed: &style::properties::ComputedValues,
+        computed: &ServoArc<ComputedValues>,
         address: usize,
         bits: u8,
-        pseudos: &style::data::EagerPseudoStyles,
     ) {
         let mut style = Arc::new(extract_box_style(computed));
         let flows = !matches!(
@@ -268,15 +336,13 @@ impl<'a> Styles<'a> {
         }
         let auto_visibility =
             *computed.get_content_visibility() == style::values::computed::ContentVisibility::Auto;
-        let role = if auto_visibility {
+        let base_role = if auto_visibility {
             Role::Island
         } else {
-            role_of(el, &style)
+            box_role(&style)
         };
         let mut flags = flags_of(&style);
-        if pseudos.get(&PseudoElement::FirstLine).is_some()
-            || pseudos.get(&PseudoElement::FirstLetter).is_some()
-        {
+        if bits & PSEUDO_FIRST != 0 {
             flags |= STYLE_FIRST;
         }
         if !matches!(
@@ -286,22 +352,27 @@ impl<'a> Styles<'a> {
         ) {
             flags |= STYLE_BIDI;
         }
-        self.list.push(SweepStyle {
+        let seen = self.cache.seen;
+        self.cache.list.push(SweepStyle {
             hash: style.hash64(),
             address,
-            tag: el.local_name.clone(),
+            base_role,
+            role: role_from(el, base_role),
             style,
             text: None,
-            role,
             flags,
             pseudos: bits,
-            auto_visibility,
             flat: flat::needs_flat(el),
+            keep: computed.clone(),
+            seen,
         });
     }
 
     pub(super) fn get_mut(&mut self, id: u32) -> &mut SweepStyle {
-        &mut self.list[id as usize]
+        let seen = self.cache.seen;
+        let entry = &mut self.cache.list[id as usize];
+        entry.seen = seen;
+        entry
     }
 
     /// Whether `::first-line` or `::first-letter` changes the first line in an element.
@@ -336,7 +407,7 @@ impl<'a> Styles<'a> {
             PseudoElement::After => HAS_AFTER,
             _ => return None,
         };
-        if self.list[style as usize].pseudos & bit == 0 {
+        if self.cache.list[style as usize].pseudos & bit == 0 {
             return None;
         }
         self.pseudo_info(node, pseudo)
@@ -351,9 +422,11 @@ impl<'a> Styles<'a> {
         let el = self.doc.element(node)?;
         let data = el.stylo_data.borrow();
         let computed = data.styles.pseudos.get(&pseudo)?;
-        let key: *const style::properties::ComputedValues = &**computed;
-        if let Some(&info) = self.pseudo_infos.get(&(key as usize)) {
-            return info;
+        let key: *const ComputedValues = &**computed;
+        let seen = self.cache.seen;
+        if let Some(entry) = self.cache.pseudo_infos.get_mut(&(key as usize)) {
+            entry.seen = seen;
+            return entry.info;
         }
         let doc = self.doc;
         let generated = self
@@ -372,10 +445,20 @@ impl<'a> Styles<'a> {
             edges: style.has_inline_edges(),
             image: content_image,
         });
-        self.pseudo_infos.insert(key as usize, info);
+        self.cache.pseudo_infos.insert(
+            key as usize,
+            PseudoEntry {
+                keep: computed.clone(),
+                info,
+                seen,
+            },
+        );
         info
     }
 }
+
+/// An eager `::first-line` or `::first-letter` style is present.
+const PSEUDO_FIRST: u8 = 1 << 2;
 
 /// Which eager pseudo styles an element has that the sweep keys on.
 #[inline]
@@ -389,6 +472,11 @@ fn pseudo_bits(pseudos: &style::data::EagerPseudoStyles) -> u8 {
     }
     if pseudos.get(&PseudoElement::After).is_some() {
         bits |= HAS_AFTER;
+    }
+    if pseudos.get(&PseudoElement::FirstLine).is_some()
+        || pseudos.get(&PseudoElement::FirstLetter).is_some()
+    {
+        bits |= PSEUDO_FIRST;
     }
     bits
 }
@@ -479,11 +567,11 @@ pub(super) fn display_key(display: DisplayMode) -> &'static str {
     }
 }
 
-fn role_of(el: &ElementData, style: &BoxStyle) -> Role {
-    match box_role(style) {
-        Role::Block if is_special(el) => Role::Island,
-        // The children of these come from somewhere else, so they cannot be looked through.
-        Role::Contents if is_special(el) => Role::Island,
+/// The role of a style for one element kind. The children of a special element that has no box
+/// of its own come from somewhere else, so they cannot be looked through.
+fn role_from(el: &ElementData, role: Role) -> Role {
+    match role {
+        Role::Block | Role::Contents if is_special(el) => Role::Island,
         role => role,
     }
 }

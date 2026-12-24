@@ -18,7 +18,7 @@ use super::record::{
     BlockRecord, ParagraphOverflow, ParagraphRecord, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS,
     RECORD_ATOMIC, RECORD_BEFORE, RECORD_ISLAND,
 };
-use super::styles::Styles;
+use super::styles::{Styles, StylesCache};
 use super::update::{self, Outcome};
 use super::walk::{Records, State, Sweep};
 use super::width_store::WidthStore;
@@ -44,6 +44,8 @@ pub(crate) struct RecordLayout {
     pub(super) lines: Kept,
     pub(super) inputs: LayoutInputs,
     pub(super) generation: u32,
+    /// The style table of the last layout, kept while the document style epoch stays the same.
+    styles: Option<StylesCache>,
 }
 
 impl LayoutEngine {
@@ -64,12 +66,16 @@ impl LayoutEngine {
         viewport: PhysicalSize,
     ) -> Result<(), String> {
         let generation = text.fonts.generation();
-        let old = self.records.take();
+        let mut old = self.records.take();
         let can_keep = old
             .as_ref()
             .is_some_and(|layout| layout.inputs == inputs && layout.generation == generation);
         let mut marks = Marks::default();
-        let mut styles = Styles::new(doc);
+        let cached = old.as_mut().and_then(|layout| layout.styles.take());
+        let mut styles = match cached {
+            Some(cache) if cache.matches(doc) => Styles::with_cache(doc, cache),
+            _ => Styles::new(doc),
+        };
         let mut layout = match old {
             Some(layout) if can_keep => *layout,
             _ => RecordLayout {
@@ -79,6 +85,7 @@ impl LayoutEngine {
                 lines: Kept::default(),
                 inputs,
                 generation,
+                styles: None,
             },
         };
         let mut since = since_for(
@@ -135,7 +142,16 @@ impl LayoutEngine {
                 &mut layout.width_store,
             )?;
         }
+        let cache = if updated || !styles.has_stale() {
+            Some(styles.into_cache())
+        } else {
+            None
+        };
         layout.widths = finder.into_widths();
+        if cache.is_none() {
+            layout.widths = WordWidths::default();
+        }
+        layout.styles = cache;
         let root = self.write_fragments(doc, text, &records, viewport, &box_ids)?;
         layout.records = records;
         self.finish_tree(doc, viewport, root);
