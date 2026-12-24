@@ -96,9 +96,8 @@ impl Engine {
 
     /// Creates an engine with the given realm options.
     pub fn with_options(options: crate::realm::RealmOptions) -> Result<Self, JsError> {
-        let snapshot = RealmSnapshot::shared_with(options)?;
         Ok(Self {
-            realm: snapshot.instantiate_with(options),
+            realm: Realm::with_options(options)?,
             host: DefaultHost,
         })
     }

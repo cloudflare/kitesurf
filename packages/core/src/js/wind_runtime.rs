@@ -21,7 +21,6 @@ use wind::compiler::bytecode::{
 use wind::compiler::{evict_chunk, restore_chunk};
 use wind::error::{ErrorKind, JsError};
 use wind::host::{CodeStore, HostHooks, RejectionOp};
-use wind::realm::RealmSnapshot;
 use wind::value::{ChunkId, ObjectId, Value};
 use wind::vm::Vm;
 
@@ -447,10 +446,8 @@ fn build_realm(
     rejections: Rc<RefCell<Vec<PromiseRejectionEvent>>>,
     kind: RealmKind,
 ) -> Result<RealmContext, RuntimeError> {
-    let snapshot = RealmSnapshot::shared().map_err(|error| RuntimeError::from_js(&error))?;
     let host = CycleHost::new(RuntimeHost { rejections });
-    let context = WindEvalContext::from_snapshot_with_host(snapshot, host, kind);
-    Ok(context)
+    WindEvalContext::with_host(host, kind).map_err(|error| RuntimeError::from_js(&error))
 }
 
 fn eval_script_value(
