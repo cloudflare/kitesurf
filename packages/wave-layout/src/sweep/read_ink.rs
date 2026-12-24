@@ -7,9 +7,11 @@
 use wave_dom::{Document, NodeId};
 
 use super::read::{RecordPiece, RecordView};
+use super::read_transform::content_of;
 use super::record::{BlockRecord, ParagraphRecord, RECORD_DEAD, RECORD_ISLAND, RECORD_POSITIONED};
 use super::walk::Records;
 use crate::geometry::{PhysicalEdges, PhysicalRect};
+use crate::query;
 use crate::style_extract::{
     paint_ink_edges, text_ink_edges, BoxStyle, DisplayMode, LengthPct, OverflowMode,
 };
@@ -19,12 +21,7 @@ fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
     let y0 = a.y.min(b.y);
     let x1 = (a.x + a.width).max(b.x + b.width);
     let y1 = (a.y + a.height).max(b.y + b.height);
-    PhysicalRect {
-        x: x0,
-        y: y0,
-        width: (x1 - x0).max(0.0),
-        height: (y1 - y0).max(0.0),
-    }
+    query::rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 
 /// The ink facts of a style id, when it has any.
@@ -58,24 +55,17 @@ fn skip_paragraphs(
         let Some(index) = order.get(*cursor - 1).copied() else {
             break;
         };
-        let Some(paragraph) = records.paragraphs.get(index) else {
-            *cursor -= 1;
-            continue;
-        };
-        if !skip(paragraph.block) {
-            break;
+        if let Some(paragraph) = records.paragraphs.get(index) {
+            if !skip(paragraph.block) {
+                break;
+            }
         }
         *cursor -= 1;
     }
 }
 
-fn border_rect(block: &BlockRecord) -> PhysicalRect {
-    PhysicalRect {
-        x: 0.0,
-        y: 0.0,
-        width: block.width,
-        height: block.height,
-    }
+pub(super) fn border_rect(block: &BlockRecord) -> PhysicalRect {
+    query::rect(0.0, 0.0, block.width, block.height)
 }
 
 fn same_rect(a: PhysicalRect, b: PhysicalRect) -> bool {
@@ -102,31 +92,6 @@ struct StyleInk {
     transformed: bool,
     percent_padding: bool,
 }
-
-const NO_STYLE: StyleInk = StyleInk {
-    left: 0.0,
-    right: 0.0,
-    top: 0.0,
-    bottom: 0.0,
-    box_edges: [0.0; 4],
-    border: PhysicalEdges {
-        top: 0.0,
-        right: 0.0,
-        bottom: 0.0,
-        left: 0.0,
-    },
-    padding: PhysicalEdges {
-        top: 0.0,
-        right: 0.0,
-        bottom: 0.0,
-        left: 0.0,
-    },
-    clips: false,
-    marker: false,
-    marker_reach: 0.0,
-    transformed: false,
-    percent_padding: false,
-};
 
 fn compute_style_ink(doc: &Document, node: NodeId, style: &BoxStyle) -> StyleInk {
     let font_size = style.font_size.max(0.0);
@@ -214,27 +179,17 @@ fn moved(view: RecordView<'_>, id: u32, child: &BlockRecord, rect: PhysicalRect)
         if let Some(transform) = style.transform() {
             let origin = style.transform_origin_pct();
             let (ox, oy) = (child.width * origin[0], child.height * origin[1]);
-            let local = PhysicalRect {
-                x: rect.x - ox,
-                y: rect.y - oy,
-                width: rect.width,
-                height: rect.height,
-            };
-            let bbox = crate::query::transform_local_rect(transform, local);
-            return PhysicalRect {
-                x: child.x + ox + bbox.x,
-                y: child.y + oy + bbox.y,
-                width: bbox.width,
-                height: bbox.height,
-            };
+            let local = query::rect(rect.x - ox, rect.y - oy, rect.width, rect.height);
+            let bbox = query::transform_local_rect(transform, local);
+            return query::rect(
+                child.x + ox + bbox.x,
+                child.y + oy + bbox.y,
+                bbox.width,
+                bbox.height,
+            );
         }
     }
-    PhysicalRect {
-        x: child.x + rect.x,
-        y: child.y + rect.y,
-        width: rect.width,
-        height: rect.height,
-    }
+    query::rect(child.x + rect.x, child.y + rect.y, rect.width, rect.height)
 }
 
 /// Ink answers for all records, built once in a backward pass over the record list.
@@ -274,36 +229,24 @@ impl Build<'_> {
             }
             parent_node = self.doc.links(node).and_then(|links| links.parent);
         }
-        let mut chain: smallvec::SmallVec<[u32; 16]> = smallvec::SmallVec::new();
-        let mut current = start;
-        let mut reached = false;
-        for _ in 0..4096 {
-            if current >= len {
-                break;
+        let mut chain: smallvec::SmallVec<[u32; 16]> =
+            std::iter::successors(Some(start), |&current| {
+                self.records.blocks.get(current).map(|record| record.parent)
+            })
+            .take(4096)
+            .take_while(|&current| current < len)
+            .collect();
+        match chain.iter().position(|&current| current == cb) {
+            Some(at) => chain.truncate(at + 1),
+            None => {
+                chain.clear();
+                chain.push(cb);
             }
-            chain.push(current);
-            if current == cb {
-                reached = true;
-                break;
-            }
-            let Some(record) = self.records.blocks.get(current) else {
-                break;
-            };
-            current = record.parent;
-            if current == super::record::NO_RECORD {
-                break;
-            }
-        }
-        if !reached {
-            chain.clear();
-            chain.push(cb);
         }
         let mut abs: smallvec::SmallVec<[(f32, f32); 16]> =
             smallvec::SmallVec::from_elem((0.0, 0.0), chain.len());
-        for index in (0..chain.len()).rev() {
-            if index + 1 == chain.len() {
-                abs[index] = (0.0, 0.0);
-            } else if let Some(record) = self.records.blocks.get(chain[index]) {
+        for index in (0..chain.len().saturating_sub(1)).rev() {
+            if let Some(record) = self.records.blocks.get(chain[index]) {
                 abs[index] = (abs[index + 1].0 + record.x, abs[index + 1].1 + record.y);
             }
         }
@@ -318,12 +261,12 @@ impl Build<'_> {
             if record.flags & RECORD_DEAD != 0 || clips_at(style_inks, style_index) {
                 break;
             }
-            let moved = PhysicalRect {
-                x: block.x - abs[index].0 + ink.x,
-                y: block.y - abs[index].1 + ink.y,
-                width: ink.width,
-                height: ink.height,
-            };
+            let moved = query::rect(
+                block.x - abs[index].0 + ink.x,
+                block.y - abs[index].1 + ink.y,
+                ink.width,
+                ink.height,
+            );
             if let Some(slot) = rects.get_mut(ancestor as usize) {
                 *slot = union_rect(*slot, moved);
             }
@@ -340,46 +283,39 @@ fn paragraph_ink(
     style: Option<&BoxStyle>,
     ink: &StyleInk,
 ) -> (PhysicalRect, bool) {
-    let content_x = border.left + padding.left;
-    let content_w =
-        (block.width - border.left - border.right - padding.left - padding.right).max(0.0);
+    let content = content_of(border_rect(block), border, padding);
     let indent = style
-        .map(|style| style.text_indent().resolve_or_zero(Some(content_w)))
+        .map(|style| style.text_indent().resolve_or_zero(Some(content.width)))
         .unwrap_or(0.0);
     let left = indent.min(0.0);
-    let mut rect = PhysicalRect {
-        x: content_x + left,
-        y: paragraph.y,
-        width: (content_w - left).max(0.0),
-        height: paragraph.height,
-    };
+    let mut rect = query::rect(
+        content.x + left,
+        paragraph.y,
+        (content.width - left).max(0.0),
+        paragraph.height,
+    );
     let wrap = style.is_some_and(|style| style.white_space.allows_wrap());
-    let wide = overflow.is_some() || paragraph.widths[0] > content_w || !wrap;
+    let wide = overflow.is_some() || paragraph.widths[0] > content.width || !wrap;
     let mut refused = false;
     if wide {
         if let Some(overflow) = overflow {
-            let delta = paragraph.y - (border.top + padding.top);
+            let delta = paragraph.y - content.y;
             for one in [overflow.scroll, overflow.ink] {
                 rect = union_rect(
                     rect,
-                    PhysicalRect {
-                        x: content_x + one.x,
-                        y: delta + one.y,
-                        width: one.width,
-                        height: one.height,
-                    },
+                    query::rect(content.x + one.x, delta + one.y, one.width, one.height),
                 );
             }
         } else {
             refused = true;
         }
     }
-    let rect = PhysicalRect {
-        x: rect.x - ink.left,
-        y: rect.y - ink.top,
-        width: rect.width + ink.left + ink.right,
-        height: rect.height + ink.top + ink.bottom,
-    };
+    let rect = query::rect(
+        rect.x - ink.left,
+        rect.y - ink.top,
+        rect.width + ink.left + ink.right,
+        rect.height + ink.top + ink.bottom,
+    );
     (rect, refused)
 }
 
@@ -395,15 +331,18 @@ impl<'a> InkAnswers<'a> {
             if block.flags & RECORD_DEAD != 0 {
                 continue;
             }
-            if let Some(style_index) = view.style_index(index as u32) {
-                record_styles[index] = style_index as u32;
-                if let Some(style) = view.style_at(style_index) {
-                    if let Some(slot) = style_inks.get_mut(style_index) {
-                        if slot.is_none() {
-                            *slot = Some(compute_style_ink(doc, block.node, style));
-                        }
-                    }
-                }
+            let Some(style_index) = view.style_index(index as u32) else {
+                continue;
+            };
+            record_styles[index] = style_index as u32;
+            let Some(style) = view.style_at(style_index) else {
+                continue;
+            };
+            let Some(slot) = style_inks.get_mut(style_index) else {
+                continue;
+            };
+            if slot.is_none() {
+                *slot = Some(compute_style_ink(doc, block.node, style));
             }
         }
         let mut refuse = vec![false; len as usize];
@@ -428,6 +367,7 @@ impl<'a> InkAnswers<'a> {
         }
         let mut paragraph_cursor = order.len();
         let mut overflow_cursor = records.paragraph_overflows.len();
+        let no_style = StyleInk::default();
         for id in (0..len).rev() {
             let Some(block) = records.blocks.get(id).copied() else {
                 continue;
@@ -437,14 +377,9 @@ impl<'a> InkAnswers<'a> {
             }
             skip_paragraphs(&order, records, &mut paragraph_cursor, |block| block > id);
             let style_index = record_styles[id as usize];
-            let style_ink = style_ink_at(&style_inks, style_index).unwrap_or(&NO_STYLE);
+            let style_ink = style_ink_at(&style_inks, style_index).unwrap_or(&no_style);
             let border = border_rect(&block);
-            let pending = rects[id as usize];
-            let mut ink = if pending == PhysicalRect::default() {
-                border
-            } else {
-                union_rect(border, pending)
-            };
+            let mut ink = union_rect(border, rects[id as usize]);
             if block.flags & RECORD_ISLAND != 0 {
                 skip_paragraphs(&order, records, &mut paragraph_cursor, |block| block == id);
                 if let Some(old) = old_ink(view, id, &block) {
@@ -455,12 +390,12 @@ impl<'a> InkAnswers<'a> {
                 if edges != [0.0; 4] {
                     ink = union_rect(
                         ink,
-                        PhysicalRect {
-                            x: -edges[3],
-                            y: -edges[0],
-                            width: block.width + edges[3] + edges[1],
-                            height: block.height + edges[0] + edges[2],
-                        },
+                        query::rect(
+                            -edges[3],
+                            -edges[0],
+                            block.width + edges[3] + edges[1],
+                            block.height + edges[0] + edges[2],
+                        ),
                     );
                 }
                 if !style_ink.clips {
@@ -497,13 +432,10 @@ impl<'a> InkAnswers<'a> {
                         {
                             overflow_cursor -= 1;
                         }
-                        let overflow = if overflow_cursor > 0
-                            && records.paragraph_overflows[overflow_cursor - 1].paragraph == index
-                        {
-                            records.paragraph_overflows.get(overflow_cursor - 1)
-                        } else {
-                            None
-                        };
+                        let overflow = records
+                            .paragraph_overflows
+                            .get(overflow_cursor.wrapping_sub(1))
+                            .filter(|overflow| overflow.paragraph == index);
                         let (rect, block_refused) = paragraph_ink(
                             overflow, &paragraph, &block, border, padding, para_style, style_ink,
                         );
@@ -517,9 +449,7 @@ impl<'a> InkAnswers<'a> {
                 }
             }
             if refuse[id as usize] {
-                if let Some(old) = old_ink(view, id, &block) {
-                    ink = union_rect(ink, old);
-                }
+                ink = old_ink(view, id, &block).map_or(ink, |old| union_rect(ink, old));
             }
             if style_ink.marker {
                 let right = ink.x + ink.width;
@@ -528,12 +458,7 @@ impl<'a> InkAnswers<'a> {
                 ink.width = (right - left).max(0.0);
             }
             if block.flags & (RECORD_ISLAND | RECORD_POSITIONED) == 0 && !same_rect(ink, border) {
-                ink = PhysicalRect {
-                    x: ink.x - 2.0,
-                    y: ink.y - 2.0,
-                    width: ink.width + 4.0,
-                    height: ink.height + 4.0,
-                };
+                ink = query::rect(ink.x - 2.0, ink.y - 2.0, ink.width + 4.0, ink.height + 4.0);
             }
             rects[id as usize] = ink;
             if block.flags & RECORD_POSITIONED != 0 {
@@ -545,12 +470,7 @@ impl<'a> InkAnswers<'a> {
                     let contribution = if style_ink.transformed {
                         moved(view, id, &block, ink)
                     } else {
-                        PhysicalRect {
-                            x: block.x + ink.x,
-                            y: block.y + ink.y,
-                            width: ink.width,
-                            height: ink.height,
-                        }
+                        query::rect(block.x + ink.x, block.y + ink.y, ink.width, ink.height)
                     };
                     rects[parent] = union_rect(rects[parent], contribution);
                 }

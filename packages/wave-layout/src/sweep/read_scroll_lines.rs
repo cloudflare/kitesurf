@@ -5,6 +5,9 @@
 //! Line and paragraph parts of the scroll answers read from the sweep's records.
 
 use super::*;
+use crate::query;
+use crate::sweep::read_ink::border_rect;
+use crate::sweep::read_transform::{content_of, physical_size};
 
 impl<'a, 't> ScrollView<'a, 't> {
     pub(super) fn paragraphs(&self, id: u32) -> SmallVec<[(u32, ParagraphRecord); 4]> {
@@ -42,26 +45,7 @@ impl<'a, 't> ScrollView<'a, 't> {
     }
 
     pub(super) fn content_width(&self, block: &BlockRecord, facts: &Facts) -> f32 {
-        (block.width
-            - facts.border.left
-            - facts.border.right
-            - facts.padding.left
-            - facts.padding.right)
-            .max(0.0)
-    }
-
-    fn has_atomic(&self, index: u32) -> bool {
-        self.records
-            .atomic_ranges
-            .binary_search_by_key(&index, |range| range.paragraph)
-            .is_ok()
-    }
-
-    fn has_exclusion(&self, index: u32) -> bool {
-        self.records
-            .exclusion_ranges
-            .binary_search_by_key(&index, |range| range.paragraph)
-            .is_ok()
+        content_of(border_rect(block), facts.border, facts.padding).width
     }
 
     pub(super) fn paragraph_extent(
@@ -73,25 +57,17 @@ impl<'a, 't> ScrollView<'a, 't> {
     ) -> Option<(PhysicalSize, PhysicalRect)> {
         let content_w = self.content_width(block, facts);
         let content_y = facts.border.top + facts.padding.top;
-        let border = PhysicalRect {
-            x: 0.0,
-            y: 0.0,
-            width: block.width,
-            height: block.height,
-        };
-        let excluded = self.has_atomic(index) || self.has_exclusion(index);
+        let border = border_rect(block);
+        let excluded = has_range(&self.records.atomic_ranges, index, |range| range.paragraph)
+            || has_range(&self.records.exclusion_ranges, index, |range| {
+                range.paragraph
+            });
         if paragraph.widths[0] <= content_w
             && paragraph.y + paragraph.height <= block.height
             && !excluded
             && self.records.paragraph_overflow(index).is_none()
         {
-            return Some((
-                PhysicalSize {
-                    width: block.width,
-                    height: block.height,
-                },
-                border,
-            ));
+            return Some((physical_size(block.width, block.height), border));
         }
         let mut band = self.band.borrow_mut();
         let mut finder = self.finder.borrow_mut();
@@ -108,16 +84,12 @@ impl<'a, 't> ScrollView<'a, 't> {
         let (scroll, ink) = band.extent(index)?;
         let delta = paragraph.y - content_y;
         Some((
-            PhysicalSize {
-                width: scroll.width,
-                height: scroll.height + delta,
-            },
-            PhysicalRect {
-                x: ink.x,
-                y: ink.y + delta,
-                width: ink.width,
-                height: ink.height,
-            },
+            physical_size(scroll.width, scroll.height + delta),
+            query::rect(ink.x, ink.y + delta, ink.width, ink.height),
         ))
     }
+}
+
+fn has_range<T>(ranges: &[T], index: u32, key: impl Fn(&T) -> u32) -> bool {
+    ranges.binary_search_by_key(&index, key).is_ok()
 }
