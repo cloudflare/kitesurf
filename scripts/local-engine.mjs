@@ -14,7 +14,7 @@ const ROOT = resolve(import.meta.dirname, "..");
 const ENGINE_DIR = resolve(ROOT, "packages/engine");
 
 const MAX_PORT_ALLOCATION_ATTEMPTS = 500;
-const ENGINE_HEALTH_POLL_INTERVAL_MS = 300;
+const ENGINE_HEALTH_POLL_INTERVAL_MS = 25;
 const ENGINE_HEALTH_STARTUP_BUDGET_MS = 90_000;
 const MINIFLARE_VARS = [
   "KITESURF_ENV:local",

@@ -91,6 +91,17 @@ const fixturesWorker = {
   },
 };
 
+// A single-file action names its test with KS_E2E_FILE; only boot workers whose
+// binding names appear in it. A multi-file run, or an unreadable path, keeps all.
+function onlyTestSourceText(only: string | undefined): string | null {
+  if (only === undefined) return null;
+  try {
+    return readFileSync(resolve(HERE, only), "utf8");
+  } catch {
+    return null;
+  }
+}
+
 export interface EngineE2EOptions {
   wranglerConfig: string;
   engineDist: string;
@@ -127,6 +138,19 @@ export function engineE2EConfig(opts: EngineE2EOptions): ReturnType<typeof defin
       outdir,
     })),
   );
+  const only = process.env.KS_E2E_FILE;
+  const onlyTestSource = onlyTestSourceText(only);
+  function needsBinding(name: string): boolean {
+    if (onlyTestSource === null) return true;
+    return onlyTestSource.includes(name);
+  }
+  const needsNoInspector = needsBinding("ENGINE_NO_INSPECTOR");
+  const needsSameOriginInspector = needsBinding("ENGINE_SAME_ORIGIN_INSPECTOR");
+  const needsNativeEval = needsBinding("ENGINE_NATIVE_EVAL");
+  const needsCommandExtension = needsBinding("ENGINE_COMMAND_EXTENSION");
+  const needsOtlpCapture = needsBinding("OTLP_CAPTURE");
+  const needsCoreWasm = needsBinding("CORE_WASM");
+  const needsSceneHost = needsBinding("SCENE_HOST_WASM");
   const { workerOptions } = unstable_getMiniflareWorkerOptions(opts.wranglerConfig);
   const wo = workerOptions as Record<string, unknown>;
   if (opts.engineDurableObjects) {
@@ -136,12 +160,13 @@ export function engineE2EConfig(opts: EngineE2EOptions): ReturnType<typeof defin
       ...opts.engineDurableObjects,
     };
   }
-  wo.serviceBindings = {
+  const engineServiceBindings: Record<string, unknown> = {
     ...(wo.serviceBindings as Record<string, unknown> | undefined),
     FIXTURES: "kitesurf-fixtures",
     ...opts.engineServiceBindings,
-    OTLP_CAPTURE: "kitesurf-otlp-capture",
   };
+  if (needsOtlpCapture) engineServiceBindings.OTLP_CAPTURE = "kitesurf-otlp-capture";
+  wo.serviceBindings = engineServiceBindings;
   const engineBindings = {
     ...(wo.bindings as Record<string, unknown> | undefined),
     KITESURF_ENV: "local",
@@ -203,48 +228,86 @@ export function engineE2EConfig(opts: EngineE2EOptions): ReturnType<typeof defin
 
   // Keep modules lazy: global setup replaces the dist before the pool starts.
   // Spreading these options would snapshot the previous build's module paths.
-  const noInspectorEngineWorker = engineWorkerOptions(
-    "kitesurf-engine-no-inspector",
-    "kitesurf-engine-no-inspector",
-    { ...engineBindings, KITESURF_INSPECTOR_BASE_URL: "" },
-  );
+  const extraEngineWorkers: object[] = [];
+  if (needsNoInspector) {
+    extraEngineWorkers.push(
+      engineWorkerOptions("kitesurf-engine-no-inspector", "kitesurf-engine-no-inspector", {
+        ...engineBindings,
+        KITESURF_INSPECTOR_BASE_URL: "",
+      }),
+    );
+  }
   // The same-origin frontend copy that the bundle_devtools build stages; the routes need no assets.
-  const sameOriginInspectorEngineWorker = engineWorkerOptions(
-    "kitesurf-engine-same-origin-inspector",
-    "kitesurf-engine-same-origin-inspector",
-    { ...engineBindings, KITESURF_INSPECTOR_BASE_URL: "/inspector/inspector.html" },
-  );
-
+  if (needsSameOriginInspector) {
+    extraEngineWorkers.push(
+      engineWorkerOptions(
+        "kitesurf-engine-same-origin-inspector",
+        "kitesurf-engine-same-origin-inspector",
+        { ...engineBindings, KITESURF_INSPECTOR_BASE_URL: "/inspector/inspector.html" },
+      ),
+    );
+  }
   // Page isolates with native eval, which the engine may grant only with the experimental flag.
-  const nativeEvalEngineWorker = engineWorkerOptions(
-    "kitesurf-engine-native-eval",
-    "kitesurf-engine-native-eval",
-    { ...engineBindings, KITESURF_NATIVE_EVAL: "1" },
-    [...new Set([...((wo.compatibilityFlags as string[] | undefined) ?? []), "experimental"])],
-  );
-
+  if (needsNativeEval) {
+    extraEngineWorkers.push(
+      engineWorkerOptions(
+        "kitesurf-engine-native-eval",
+        "kitesurf-engine-native-eval",
+        { ...engineBindings, KITESURF_NATIVE_EVAL: "1" },
+        [...new Set([...((wo.compatibilityFlags as string[] | undefined) ?? []), "experimental"])],
+      ),
+    );
+  }
   // The same dist under an embedder's host, whose command extension opens tabs on the asking
-  // connection. An action that runs one other file (KS_E2E_FILE) does not boot it.
-  const only = process.env.KS_E2E_FILE;
-  const commandExtensionEngineWorkers =
-    only === undefined || only.endsWith("/command-extension-dispatch.e2e.test.ts")
-      ? [
-          engineWorkerOptions(
-            "kitesurf-engine-command-extension",
-            "kitesurf-engine-command-extension",
-            engineBindings,
-            wo.compatibilityFlags,
-            resolve(HERE, "test/e2e/command-extension-engine.mjs"),
-          ),
-        ]
-      : [];
+  // connection. A single-file action boots it only when that file uses the binding.
+  if (needsCommandExtension) {
+    extraEngineWorkers.push(
+      engineWorkerOptions(
+        "kitesurf-engine-command-extension",
+        "kitesurf-engine-command-extension",
+        engineBindings,
+        wo.compatibilityFlags,
+        resolve(HERE, "test/e2e/command-extension-engine.mjs"),
+      ),
+    );
+  }
+  for (const engine of opts.extraEngines ?? []) {
+    extraEngineWorkers.push(
+      engineWorkerOptions(engine.name, engine.outboundService, {
+        ...engineBindings,
+        ...engine.bindings,
+      }),
+    );
+  }
 
-  const extraEngineWorkers = (opts.extraEngines ?? []).map((engine) =>
-    engineWorkerOptions(engine.name, engine.outboundService, {
-      ...engineBindings,
-      ...engine.bindings,
-    }),
-  );
+  const serviceBindings: Record<string, unknown> = { ENGINE: "kitesurf-engine" };
+  if (needsNoInspector) serviceBindings.ENGINE_NO_INSPECTOR = "kitesurf-engine-no-inspector";
+  if (needsSameOriginInspector) {
+    serviceBindings.ENGINE_SAME_ORIGIN_INSPECTOR = "kitesurf-engine-same-origin-inspector";
+  }
+  if (needsNativeEval) serviceBindings.ENGINE_NATIVE_EVAL = "kitesurf-engine-native-eval";
+  if (needsCommandExtension) {
+    serviceBindings.ENGINE_COMMAND_EXTENSION = "kitesurf-engine-command-extension";
+  }
+  if (opts.serviceBindings !== undefined) {
+    for (const [name, binding] of Object.entries(opts.serviceBindings)) {
+      serviceBindings[name] = binding;
+    }
+  }
+  if (needsOtlpCapture) serviceBindings.OTLP_CAPTURE = "kitesurf-otlp-capture";
+  if (needsCoreWasm) serviceBindings.CORE_WASM = "kitesurf-core-wasm";
+  if (needsSceneHost) serviceBindings.SCENE_HOST_WASM = "kitesurf-scene-host";
+
+  const workers: object[] = [
+    engineWorker,
+    ...extraEngineWorkers,
+    fixturesWorker,
+    ...(opts.workers ?? []),
+    ...fixtureWorkers,
+  ];
+  if (needsOtlpCapture) workers.push(otlpCaptureWorker);
+  if (needsCoreWasm) workers.push(coreWasmWorker);
+  if (needsSceneHost) workers.push(sceneHostWorker);
 
   return defineConfig({
     plugins: [
@@ -252,32 +315,8 @@ export function engineE2EConfig(opts: EngineE2EOptions): ReturnType<typeof defin
         miniflare: {
           compatibilityDate: "2026-09-11",
           bindings: opts.bindings ?? {},
-          serviceBindings: {
-            ENGINE: "kitesurf-engine",
-            ENGINE_NO_INSPECTOR: "kitesurf-engine-no-inspector",
-            ENGINE_SAME_ORIGIN_INSPECTOR: "kitesurf-engine-same-origin-inspector",
-            ENGINE_NATIVE_EVAL: "kitesurf-engine-native-eval",
-            ...(commandExtensionEngineWorkers.length > 0
-              ? { ENGINE_COMMAND_EXTENSION: "kitesurf-engine-command-extension" }
-              : {}),
-            ...opts.serviceBindings,
-            OTLP_CAPTURE: "kitesurf-otlp-capture",
-            CORE_WASM: "kitesurf-core-wasm",
-            SCENE_HOST_WASM: "kitesurf-scene-host",
-          },
-          workers: [
-            engineWorker as never,
-            noInspectorEngineWorker as never,
-            sameOriginInspectorEngineWorker as never,
-            nativeEvalEngineWorker as never,
-            ...(commandExtensionEngineWorkers as never[]),
-            ...(extraEngineWorkers as never[]),
-            fixturesWorker as never,
-            ...((opts.workers ?? []).concat(fixtureWorkers) as never[]),
-            otlpCaptureWorker as never,
-            coreWasmWorker as never,
-            sceneHostWorker as never,
-          ],
+          serviceBindings: serviceBindings as never,
+          workers: workers as never[],
         },
       }),
     ],

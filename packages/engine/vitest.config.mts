@@ -5,6 +5,8 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
+import { PURE_NODE_TESTS } from "./vitest.node-tests.mts";
+
 export default defineConfig({
   plugins: [
     {
@@ -41,6 +43,7 @@ export default defineConfig({
   ],
   test: {
     include: ["test/*.test.ts"],
+    exclude: PURE_NODE_TESTS,
     // `vitest --typecheck.only` reports these by name; //packages/engine:types is their CI gate.
     typecheck: { include: ["test/*.test-d.ts"], tsconfig: "./tsconfig.json" },
   },

@@ -72,7 +72,7 @@ async function poll<T>(probe: () => Promise<T>, settled: (v: T) => boolean) {
   for (;;) {
     const v = await probe();
     if (settled(v) || Date.now() > deadline) return v;
-    await new Promise((r) => setTimeout(r, 250));
+    await new Promise((r) => setTimeout(r, 25));
   }
 }
 
