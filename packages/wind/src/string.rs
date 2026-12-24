@@ -12,7 +12,7 @@ use crate::error::{ErrorKind, JsError};
 use crate::heap::Arena;
 use crate::value::StringId;
 
-pub(crate) use build::TextBuilder;
+pub(crate) use build::{TextBuilder, copy_slice_no_bulk, copy_up_to_8};
 pub(crate) use text::EvalSource;
 pub(crate) use text::Text;
 pub use ascii::AsciiText;

@@ -618,8 +618,7 @@ fn write_ascii_json(out: &mut JsonBuf, bytes: &[u8]) {
 }
 
 fn write_latin1_json(out: &mut JsonBuf, bytes: &[u8]) {
-    out.mark_non_ascii();
-    out.push_byte(b'"');
+    out.push_ascii_byte(b'"');
     let mut index = 0;
     while index < bytes.len() {
         let run = super::scan_ascii_stop::<false>(&bytes[index..]);
@@ -638,7 +637,7 @@ fn write_latin1_json(out: &mut JsonBuf, bytes: &[u8]) {
         }
         index += 1;
     }
-    out.push_byte(b'"');
+    out.push_ascii_byte(b'"');
 }
 
 #[optimize(size)]

@@ -412,9 +412,8 @@ impl NameLists {
         (&mut json.layouts, buf)
     }
 
-    pub(crate) fn return_json_buf(&mut self, mut buf: Vec<u8>) {
+    pub(crate) fn return_json_buf(&mut self, buf: Vec<u8>) {
         if buf.capacity() > 0 && buf.capacity() <= 4096 {
-            buf.clear();
             self.json_mut().buf = buf;
         }
     }
