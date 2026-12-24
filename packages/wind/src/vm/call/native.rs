@@ -629,7 +629,8 @@ fn take_shortcut(
             return rounds::start(vm, host, method, window, a, argc, instr_pc, resume_pc);
         }
         if shortcut.0 >= Shortcut::REGEXP_EXEC.0 {
-            return date_string::regexp_packed(vm, shortcut, this, first, instr_pc, resume_pc);
+            let pcs = u64::from(instr_pc) | (u64::from(resume_pc) << 32);
+            return date_string::regexp_packed(vm, shortcut, this, first, pcs);
         }
         return date_string::extended_shortcut(
             vm, host, shortcut, window, argc, this, first, second,

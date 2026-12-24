@@ -232,6 +232,24 @@ impl CompiledRegExp {
         self.flags.0 & RegExpFlags::HAS_INDICES != 0
     }
 
+    /// Runs an ASCII match with `budget`, returning `(match, steps_used, exhausted)`.
+    /// Keeps the ASCII-only backend separate from `exec_view_into` and records test steps.
+    #[inline(always)]
+    pub(crate) fn exec_ascii_raw(
+        &self,
+        text: &str,
+        start: u32,
+        budget: u64,
+        scratch: &mut regress::MatchScratch,
+    ) -> (Option<Range<usize>>, u64, bool) {
+        let out = self
+            .regex
+            .find_from_ascii_with_scratch(text, start as usize, budget, scratch);
+        #[cfg(test)]
+        STEPS_SPENT.with(|spent| spent.set(spent.get() + out.1));
+        out
+    }
+
     pub(crate) fn exec_view_into(
         &self,
         text: TextView<'_>,

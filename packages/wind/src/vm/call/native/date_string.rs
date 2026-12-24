@@ -334,21 +334,22 @@ pub(super) fn regexp_packed(
     shortcut: Shortcut,
     this: Value,
     first: Value,
-    instr_pc: u32,
-    resume_pc: u32,
+    pcs: u64,
 ) -> u64 {
-    let result = if shortcut == Shortcut::REGEXP_EXEC {
-        regexp::exec_shortcut(vm, this, first)
-    } else {
-        regexp::test_shortcut(vm, this, first)
-    };
-    match result {
+    let is_test = shortcut != Shortcut::REGEXP_EXEC;
+    match regexp::exec_or_test_shortcut(vm, this, first, is_test) {
         Ok(value) => value.to_bits(),
-        Err(error) => {
-            super::super::store_pc(vm, resume_pc);
-            Packed::from(exception::raise_error(vm, instr_pc, error)).to_bits()
-        }
+        Err(error) => raise_regexp_error(vm, pcs, error),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn raise_regexp_error(vm: &mut Vm, pcs: u64, error: crate::error::JsError) -> u64 {
+    let instr_pc = pcs as u32;
+    let resume_pc = (pcs >> 32) as u32;
+    super::super::store_pc(vm, resume_pc);
+    Packed::from(exception::raise_error(vm, instr_pc, error)).to_bits()
 }
 
 #[inline]

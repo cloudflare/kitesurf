@@ -398,6 +398,43 @@ impl StringArena {
         self.alloc_with_ascii(StringKind::Ascii(AsciiText::from_ascii(text)), true)
     }
 
+    /// Returns the ASCII `&str` directly for static and flat ASCII strings without flattening.
+    /// Slices of ASCII and shared text run out-of-line; ropes, Latin-1 and UTF-16 return `None`.
+    #[inline(always)]
+    pub(crate) fn fast_ascii_str(&self, id: StringId) -> Option<&str> {
+        if !id.is_gc_managed() {
+            let end = id.0 as usize;
+            return Some(
+                view::STATIC_TEXT
+                    .get(end.saturating_sub(1)..end)
+                    .unwrap_or(""),
+            );
+        }
+        match &self.get(id)?.kind {
+            StringKind::Ascii(text) => Some(text.as_str()),
+            StringKind::Slice { parent, start, len } => self.slice_ascii_str(*parent, *start, *len),
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn slice_ascii_str(&self, parent: StringId, start: u32, len: u32) -> Option<&str> {
+        if parent == StringId::EMPTY {
+            return self.shared_text(start)?.get(..len as usize);
+        }
+        let end = (start as usize).checked_add(len as usize)?;
+        let range = start as usize..end;
+        match &self.get(parent)?.kind {
+            StringKind::Ascii(text) => text.get(range),
+            StringKind::Slice {
+                parent: root,
+                start: slot,
+                ..
+            } if *root == StringId::EMPTY => self.shared_text(*slot)?.get(range),
+            _ => None,
+        }
+    }
+
     /// Creates a slice view of `parent`, clamping ranges to the parent length.
     /// Slice views compose onto one root. A Latin-1 view smaller than 64 units
     /// or 1/16 of a root longer than 64 units copies out, so a small slice keeps
