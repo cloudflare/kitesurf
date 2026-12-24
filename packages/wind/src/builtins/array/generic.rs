@@ -14,10 +14,11 @@ use crate::builtins::{
     R, array_len, array_with_len_proto, ensure_elements, err, make_array_owned_proto,
 };
 use crate::error::ErrorKind;
-use crate::heap::{ElementsKind, FLAG_FROZEN, FLAG_SEALED, ObjectKind, ObjHeader};
+use crate::heap::{ElementsKind, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind, ObjHeader};
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::property::bump_proto_if_needed;
 use crate::vm::property_errors;
 use crate::vm::{ELEMENT_ACCESS_WORK, Vm, construct_value_inner, get_property};
 
@@ -291,8 +292,7 @@ pub(super) fn dense_mutable(vm: &mut Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
     header.kind == ObjectKind::Array
         && header.shape != ShapeId::DICT
-        && header.flags & FLAG_FROZEN == 0
-        && header.flags & FLAG_SEALED == 0
+        && header.flags & (FLAG_FROZEN | FLAG_SEALED | FLAG_IS_PROTO) == 0
         && header.is_extensible()
         && array_length_writable(vm, id)
 }
@@ -491,6 +491,7 @@ pub(super) fn put_at(
         }
         if let (Some(slot), Some(elements)) = (element_slot, header.elements) {
             vm.heap.elements.set_elem(elements, slot, value);
+            bump_proto_if_needed(vm, id);
         }
         return Ok(());
     }
@@ -514,6 +515,7 @@ pub(super) fn put_at(
             && let Some(elements) = ensure_elements(vm, id)
         {
             vm.heap.elements.set_elem(elements, slot, value);
+            bump_proto_if_needed(vm, id);
             bump_dict_array_length(vm, id, index);
             return Ok(());
         }
@@ -580,9 +582,11 @@ pub(super) fn delete_at(
         }
         if let Ok(slot) = u32::try_from(index)
             && let Some(elements) = header.elements
-            && let Some(mut kind) = vm.heap.elements.get_mut(elements)
         {
-            clear_element(&mut kind, slot);
+            if let Some(mut kind) = vm.heap.elements.get_mut(elements) {
+                clear_element(&mut kind, slot);
+            }
+            bump_proto_if_needed(vm, id);
         }
     }
     Ok(())
@@ -606,7 +610,7 @@ pub(super) fn create_data_property_or_throw(
     if !is_proxy_header(header)
         && header.kind == ObjectKind::Array
         && header.shape != ShapeId::DICT
-        && header.flags & (FLAG_FROZEN | FLAG_SEALED) == 0
+        && header.flags & (FLAG_FROZEN | FLAG_SEALED | FLAG_IS_PROTO) == 0
         && header.is_extensible()
         && index < u64::from(u32::MAX)
         && !atom.is_some_and(|atom| own_has_atom(vm, header, atom))

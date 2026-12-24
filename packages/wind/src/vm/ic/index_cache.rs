@@ -66,19 +66,11 @@ fn has_no_elements(vm: &Vm, id: ObjectId) -> bool {
         .is_none_or(|elements| vm.heap.elements.len(elements) == 0)
 }
 
-/// Verifies the standard `Array.prototype -> Object.prototype -> null` chain once per epoch so
-/// subsequent appends only check that neither prototype has elements.
+/// Checks the cached plain-array prototype sentinel instead of re-reading prototype
+/// element slots. Any element write or prototype mutation bumps the epoch and clears it.
 #[inline(always)]
 fn fast_chain_clear(vm: &Vm, start: ObjectId) -> bool {
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    let plain =
-        Some(start) == vm.intrinsics.array_proto && vm.proto_cache.plain_array_epoch == Some(epoch);
-    plain
-        && has_no_elements(vm, start)
-        && vm
-            .intrinsics
-            .object_proto
-            .is_none_or(|p| has_no_elements(vm, p))
+    vm.heap.shapes.is_plain_array_proto(start)
 }
 
 /// Fast path for `push` that skips reading the array length when the prototype chain is known
@@ -175,7 +167,7 @@ fn names_no_index(vm: &mut Vm, start: ObjectId) -> bool {
     let (names, plain) = read_names(vm, start);
     vm.proto_cache.indices[base].names = names;
     if plain {
-        vm.proto_cache.plain_array_epoch = Some(epoch);
+        vm.heap.shapes.set_plain_array_word0(start);
     }
     matches!(names, Names::Clear)
 }
@@ -211,6 +203,8 @@ fn is_plain_array_chain(vm: &Vm, start: ObjectId) -> bool {
         && h2.kind == ObjectKind::Ordinary
         && !computes_properties(h1)
         && !computes_properties(h2)
+        && has_no_elements(vm, start)
+        && has_no_elements(vm, second)
 }
 
 fn own_names(vm: &Vm, header: ObjHeader) -> impl Iterator<Item = Atom> + '_ {
