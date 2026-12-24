@@ -20,6 +20,10 @@ use crate::value::{ChunkId, ObjectId, ShapeId, StringId, SymbolId, UpvalId, Valu
 
 use super::code::ReachedCode;
 
+#[path = "filtered.rs"]
+mod filtered;
+pub(crate) use filtered::FilteredEdges;
+
 const PLAIN_MASK: u64 = (0xFF << 16) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
 const PLAIN_ORDINARY: u64 = (ObjectKind::Ordinary as u64) << 16;
 const PLAIN_ARRAY_MASK: u64 =
@@ -204,70 +208,6 @@ impl Work {
             ObjectKind::FinalizationRegistry => self.registries.push(id),
             _ => {}
         }
-    }
-}
-
-// Skips already-marked objects and settled strings so scanning dirty old slots
-// does not bloat `Work::values` with old references during young collections.
-pub(crate) struct FilteredEdges<'a> {
-    marks: &'a [u64],
-    strings: &'a StringArena,
-    work: &'a mut Work,
-}
-
-impl<'a> FilteredEdges<'a> {
-    #[inline(always)]
-    pub(crate) fn new(marks: &'a [u64], strings: &'a StringArena, work: &'a mut Work) -> Self {
-        Self {
-            marks,
-            strings,
-            work,
-        }
-    }
-}
-
-#[inline(always)]
-fn push_filtered_value(marks: &[u64], strings: &StringArena, work: &mut Work, value: Value) {
-    if !value.is_gc_managed() {
-        return;
-    }
-    if let Some(id) = value.as_object() {
-        if bit_contains(marks, id.raw()) {
-            return;
-        }
-    } else if let Some(id) = value.as_string()
-        && strings.is_settled(id)
-    {
-        return;
-    }
-    work.values.push(value);
-}
-
-impl Edges for FilteredEdges<'_> {
-    #[inline(always)]
-    fn value(&mut self, value: Value) {
-        push_filtered_value(self.marks, self.strings, self.work, value);
-    }
-
-    #[inline(always)]
-    fn upvalue(&mut self, id: UpvalId) {
-        self.work.upvalue(id);
-    }
-
-    #[inline]
-    fn weak(&mut self, target: Value) {
-        if !self.work.full {
-            self.value(target);
-        }
-    }
-
-    #[inline(always)]
-    fn code(&mut self, id: ChunkId) {
-        self.work.code(id);
-    }
-
-    fn code_name(&mut self, id: ChunkId) {
-        self.work.code_name(id);
     }
 }
 
