@@ -113,17 +113,42 @@ pub struct LayoutCtx<'a> {
 }
 
 /// Resolve a deferred transform and store the transform and perspective of a fragment.
+#[cold]
 #[inline(never)]
-fn apply_transform_flags(fragments: &mut FragmentTree, style: &BoxStyle, frag_id: FragmentId) {
-    if let Some(fragment) = fragments.get(frag_id) {
-        style.resolve_deferred_transform(fragment.border_rect.width, fragment.border_rect.height);
-    }
+fn apply_transform_style_flags(
+    fragments: &mut FragmentTree,
+    style: &BoxStyle,
+    frag_id: FragmentId,
+) {
     if style.display.is_ruby_part() {
+        if style.has_transform() {
+            if let Some(fragment) = fragments.get(frag_id) {
+                style.resolve_deferred_transform(
+                    fragment.border_rect.width,
+                    fragment.border_rect.height,
+                );
+            }
+        }
         return;
     }
-    let origin = style.transform_origin_pct();
-    fragments.set_transform(frag_id, style.transform(), origin);
-    fragments.set_perspective_transform(frag_id, style.transform_perspective(), origin);
+    if style.has_transform() {
+        if let Some(fragment) = fragments.get(frag_id) {
+            style.resolve_deferred_transform(
+                fragment.border_rect.width,
+                fragment.border_rect.height,
+            );
+        }
+        let origin = style.transform_origin_pct();
+        fragments.set_transform(frag_id, style.transform(), origin);
+        fragments.set_perspective_transform(frag_id, style.transform_perspective(), origin);
+        return;
+    }
+    if fragments.has_transforms() {
+        fragments.set_transform(frag_id, None, [0.5, 0.5]);
+    }
+    if fragments.has_perspective() {
+        fragments.set_perspective_transform(frag_id, None, [0.5, 0.5]);
+    }
 }
 
 impl<'a> LayoutCtx<'a> {
@@ -239,21 +264,39 @@ impl<'a> LayoutCtx<'a> {
     }
 
     fn cache_hash(&self, box_id: BoxId, style_id: StyleId, space: &ConstraintSpace) -> u64 {
+        self.cache_hash_of(box_id, style_id, self.boxes.get(box_id), space)
+    }
+
+    /// The cache key of a box whose node the caller already holds.
+    fn cache_hash_of(
+        &self,
+        box_id: BoxId,
+        style_id: StyleId,
+        node: Option<&BoxNode>,
+        space: &ConstraintSpace,
+    ) -> u64 {
         let style_hash = self.boxes.style_hash(style_id);
-        let first_line_hash = self.first_line_sources.get(&box_id).map_or(0, |source| {
-            (source.pseudo_box.raw() as u64) ^ (&*source.style as *const _ as usize as u64)
-        });
-        let space_hash = space.layout_cache_hash(self.outer_heights(box_id, space));
+        let first_line_hash = self.first_line_hash(box_id);
+        let space_hash = space.layout_cache_hash(self.outer_heights_of(node, space));
         combine_cache_hash(combine_cache_hash(space_hash, style_hash), first_line_hash)
+    }
+
+    fn first_line_hash(&self, box_id: BoxId) -> u64 {
+        if self.first_line_sources.is_empty() {
+            return 0;
+        }
+        self.first_line_sources.get(&box_id).map_or(0, |source| {
+            (source.pseudo_box.raw() as u64) ^ (&*source.style as *const _ as usize as u64)
+        })
     }
 
     /// Lines of vertical text are as long as the room below them, and in quirks mode heights go
     /// through any box. Otherwise a block only passes on a height that it has itself.
-    fn outer_heights(&self, box_id: BoxId, space: &ConstraintSpace) -> OuterHeights {
+    fn outer_heights_of(&self, node: Option<&BoxNode>, space: &ConstraintSpace) -> OuterHeights {
         if self.reads_free_height(space) {
             return OuterHeights::All;
         }
-        let is_plain_block = self.boxes.get(box_id).is_some_and(|node| {
+        let is_plain_block = node.is_some_and(|node| {
             let style = self.boxes.style_by_id(node.style_id);
             node.kind == BoxKind::Block && !given_height::follows_container(style)
         });
@@ -268,9 +311,7 @@ impl<'a> LayoutCtx<'a> {
     /// still depends on goes in: style, writing mode, direction, quirks and cell borders.
     fn room_free_hash(&self, box_id: BoxId, style_id: StyleId, space: &ConstraintSpace) -> u64 {
         let style_hash = self.boxes.style_hash(style_id);
-        let first_line_hash = self.first_line_sources.get(&box_id).map_or(0, |source| {
-            (source.pseudo_box.raw() as u64) ^ (&*source.style as *const _ as usize as u64)
-        });
+        let first_line_hash = self.first_line_hash(box_id);
         let mut bits = (space.writing_mode as u8 as u64)
             | ((space.direction as u8 as u64) << 8)
             | ((space.quirks_mode as u64) << 16)
@@ -469,7 +510,7 @@ impl<'a> LayoutCtx<'a> {
             (node.kind, node.node_id, node.style_id, node.parent);
         let exclusions_before = exclusions.len();
         let clear_of_floats = exclusions.ends_above(space.fragmentainer_offset);
-        let cache_hash = self.cache_hash(box_id, style_id, space);
+        let cache_hash = self.cache_hash_of(box_id, style_id, Some(node), space);
         if let Some(kept) = self.kept_child(box_id, cache_hash, space) {
             return kept;
         }
@@ -491,74 +532,146 @@ impl<'a> LayoutCtx<'a> {
         }
         #[cfg(test)]
         LAID_OUT.with(|count| count.set(count.get() + 1));
-        let is_cb = {
-            let style = self.boxes.style_by_id(style_id);
-            let is_split_block = self.boxes.split_block_node(box_id).is_some();
-            (style.is_abs_cb() && !is_split_block) || parent.is_none()
-        };
         let oof_mark = self.oof_candidates.len();
         let prev_invalidate = self.invalidate_descendant_cache;
         self.invalidate_descendant_cache = invalidate_descendants;
         self.last_block_is_solid = false;
         let frag_id = match kind {
-            BoxKind::Block
-            | BoxKind::AnonymousBlock
-            | BoxKind::InlineBlock
-            | BoxKind::TableCell
-            | BoxKind::TableCaption
-            | BoxKind::TableRow
-            | BoxKind::TableRowGroup
-            | BoxKind::TableHeaderGroup
-            | BoxKind::TableFooterGroup => {
-                if self.has_only_inline_children(box_id) {
-                    self.layout_inline_dispatch(box_id, space, exclusions)
-                } else {
-                    block::layout_block(self, box_id, space, exclusions)
-                }
+            BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::InlineBlock => {
+                self.layout_block_like(box_id, kind, space, exclusions)
             }
             BoxKind::Inline | BoxKind::Text => {
-                self.layout_inline_dispatch(box_id, space, exclusions)
+                self.layout_inline_dispatch(box_id, kind, space, exclusions)
             }
-            BoxKind::Ruby => ruby::layout_ruby(self, box_id, space),
             BoxKind::Flex => flex::layout_flex(self, box_id, space),
-            BoxKind::Grid => grid::layout_grid(self, box_id, space),
-            BoxKind::Table | BoxKind::AnonymousTableWrapper => {
-                table::layout_table(self, box_id, space)
-            }
-            BoxKind::TableColumn | BoxKind::TableColumnGroup => self.alloc_empty_fragment(box_id),
-            BoxKind::Replaced => replaced_oof::layout_replaced(self, box_id, space),
+            _ => self.layout_cold_fc(box_id, kind, space, exclusions),
         };
         let block_solid =
             matches!(kind, BoxKind::Block | BoxKind::AnonymousBlock) && self.last_block_is_solid;
         if let Some(node) = self.boxes.split_block_node(box_id) {
             self.fragments.register_split_block(node, frag_id);
         }
-        for candidate in &mut self.oof_candidates[oof_mark..] {
-            candidate.origin.get_or_insert(frag_id);
+        if self.oof_candidates.len() > oof_mark {
+            self.finish_oof(box_id, kind, style_id, parent, frag_id, oof_mark, space);
         }
-        if self.boxes.has_split_inlines() && self.oof_candidates.len() > oof_mark {
-            self.resolve_split_inline_oofs(box_id, frag_id, oof_mark, space);
-        }
-        // A positioned cell places its out-of-flow boxes once the row has given it its size.
-        if is_cb && kind != BoxKind::TableCell && self.oof_candidates.len() > oof_mark {
-            self.resolve_oof_for_cb(box_id, frag_id, oof_mark, space);
-        }
-        let marker_style = self.boxes.style_by_id(style_id);
-        let has_outside_list_marker = (kind == BoxKind::Block
-            && marker_style.display == DisplayMode::ListItem)
-            || (kind == BoxKind::InlineBlock && marker_style.is_inline_list_item());
-        if has_outside_list_marker {
-            self.layout_outside_marker(box_id, frag_id, space);
+        if matches!(kind, BoxKind::Block | BoxKind::InlineBlock) {
+            let style = self.boxes.style_by_id(style_id);
+            let has_outside_list_marker = (kind == BoxKind::Block
+                && style.display == DisplayMode::ListItem)
+                || (kind == BoxKind::InlineBlock && style.is_inline_list_item());
+            if has_outside_list_marker {
+                self.layout_outside_marker(box_id, frag_id, space);
+            }
         }
         // The boxes placed since then have set it for themselves.
         self.last_block_is_solid = block_solid;
-        self.apply_style_flags(box_id, frag_id);
-        let payload = self.fragments.get(frag_id).map(Fragment::payload);
-        let is_columns = matches!(payload, Some(FragmentPayload::Columns(_)));
-        if is_columns && self.fragments.has_evicted() {
-            self.fragments.keep_evicted_layout(frag_id, space, 0.0);
+        self.apply_style_flags_of(style_id, node_id, kind, frag_id);
+        if self.fragments.has_evicted() {
+            self.keep_evicted_columns(frag_id, space);
         }
         let added_uncontained_floats = exclusions.len() > exclusions_before;
+        self.finish_child_cache(
+            box_id,
+            frag_id,
+            cache_hash,
+            clear_of_floats,
+            added_uncontained_floats,
+            block_solid,
+            oof_mark,
+        );
+        self.invalidate_descendant_cache = prev_invalidate;
+        frag_id
+    }
+
+    /// Lay out a block-like box, through inline layout when its children are all inline.
+    fn layout_block_like(
+        &mut self,
+        box_id: BoxId,
+        kind: BoxKind,
+        space: &ConstraintSpace,
+        exclusions: &mut ExclusionSpace,
+    ) -> FragmentId {
+        if self.has_only_inline_children(box_id) {
+            self.layout_inline_dispatch(box_id, kind, space, exclusions)
+        } else {
+            block::layout_block(self, box_id, space, exclusions)
+        }
+    }
+
+    /// Rare formatting contexts and table parts, kept out of the hot dispatch.
+    #[cold]
+    #[inline(never)]
+    fn layout_cold_fc(
+        &mut self,
+        box_id: BoxId,
+        kind: BoxKind,
+        space: &ConstraintSpace,
+        exclusions: &mut ExclusionSpace,
+    ) -> FragmentId {
+        match kind {
+            BoxKind::Ruby => ruby::layout_ruby(self, box_id, space),
+            BoxKind::Grid => grid::layout_grid(self, box_id, space),
+            BoxKind::Table | BoxKind::AnonymousTableWrapper => {
+                table::layout_table(self, box_id, space)
+            }
+            BoxKind::TableColumn | BoxKind::TableColumnGroup => self.alloc_empty_fragment(box_id),
+            BoxKind::Replaced => replaced_oof::layout_replaced(self, box_id, space),
+            _ => self.layout_block_like(box_id, kind, space, exclusions),
+        }
+    }
+
+    /// Place the out-of-flow boxes that this layout started, once its fragment is known.
+    #[cold]
+    #[inline(never)]
+    fn finish_oof(
+        &mut self,
+        box_id: BoxId,
+        kind: BoxKind,
+        style_id: StyleId,
+        parent: Option<BoxId>,
+        frag_id: FragmentId,
+        mark: usize,
+        space: &ConstraintSpace,
+    ) {
+        for candidate in &mut self.oof_candidates[mark..] {
+            candidate.origin.get_or_insert(frag_id);
+        }
+        if self.boxes.has_split_inlines() && self.oof_candidates.len() > mark {
+            self.resolve_split_inline_oofs(box_id, frag_id, mark, space);
+        }
+        let is_cb = {
+            let style = self.boxes.style_by_id(style_id);
+            let is_split_block = self.boxes.split_block_node(box_id).is_some();
+            (style.is_abs_cb() && !is_split_block) || parent.is_none()
+        };
+        // A positioned cell places its out-of-flow boxes once the row has given it its size.
+        if is_cb && kind != BoxKind::TableCell && self.oof_candidates.len() > mark {
+            self.resolve_oof_for_cb(box_id, frag_id, mark, space);
+        }
+    }
+
+    /// Keep the space of columns whose text was evicted.
+    #[cold]
+    #[inline(never)]
+    fn keep_evicted_columns(&mut self, frag_id: FragmentId, space: &ConstraintSpace) {
+        let payload = self.fragments.get(frag_id).map(Fragment::payload);
+        if matches!(payload, Some(FragmentPayload::Columns(_))) {
+            self.fragments.keep_evicted_layout(frag_id, space, 0.0);
+        }
+    }
+
+    /// Note the layout in the cache, or drop what it read when it cannot be reused.
+    #[inline(never)]
+    fn finish_child_cache(
+        &mut self,
+        box_id: BoxId,
+        frag_id: FragmentId,
+        cache_hash: u64,
+        clear_of_floats: bool,
+        added_uncontained_floats: bool,
+        block_solid: bool,
+        oof_mark: usize,
+    ) {
         if self.cache_enabled
             && !self.suppress_cache
             && clear_of_floats
@@ -602,8 +715,6 @@ impl<'a> LayoutCtx<'a> {
             // Floats beside the text decide about it, which no question covers either.
             self.cache.measures.lose_requests(box_id);
         }
-        self.invalidate_descendant_cache = prev_invalidate;
-        frag_id
     }
 
     /// Whether the box is a ruby column or a part of one. The line around a column narrows it and
@@ -656,6 +767,7 @@ impl<'a> LayoutCtx<'a> {
     fn layout_inline_dispatch(
         &mut self,
         box_id: BoxId,
+        kind: BoxKind,
         space: &ConstraintSpace,
         exclusions: &mut ExclusionSpace,
     ) -> FragmentId {
@@ -663,10 +775,18 @@ impl<'a> LayoutCtx<'a> {
             .boxes
             .get(box_id)
             .is_some_and(|node| inline_establishes_bfc(self.boxes.style_by_id(node.style_id)))
-            || fieldset::is_fieldset(self, box_id);
+            || (!matches!(kind, BoxKind::Inline | BoxKind::Text)
+                && fieldset::is_fieldset(self, box_id));
         if !establishes {
             return inline::layout_inline(self, box_id, space, exclusions);
         }
+        self.layout_inline_bfc(box_id, space)
+    }
+
+    /// Lay out an inline container that establishes its own formatting context.
+    #[cold]
+    #[inline(never)]
+    fn layout_inline_bfc(&mut self, box_id: BoxId, space: &ConstraintSpace) -> FragmentId {
         let mut local_exclusions = ExclusionSpace::new();
         let mut local_space = space.clone();
         local_space.bfc_inline_offset = 0.0;
@@ -675,6 +795,7 @@ impl<'a> LayoutCtx<'a> {
         inline::layout_inline(self, box_id, &local_space, &mut local_exclusions)
     }
 
+    #[inline(never)]
     fn try_reuse_cached(
         &mut self,
         prev: &FragmentTree,
@@ -715,21 +836,19 @@ impl<'a> LayoutCtx<'a> {
         let Some(node) = self.boxes.get(box_id) else {
             return;
         };
-        let style: &BoxStyle = self.boxes.style_by_id(node.style_id);
-        let node_id = node.node_id;
-        let kind = node.kind;
-        // Transforms have no effect on an inline box, and the parts of a ruby are inline boxes.
-        if style.has_transform() {
-            apply_transform_flags(self.fragments, style, frag_id);
-        } else if !style.display.is_ruby_part() {
-            if self.fragments.has_transforms() {
-                self.fragments.set_transform(frag_id, None, [0.5, 0.5]);
-            }
-            if self.fragments.has_perspective() {
-                self.fragments
-                    .set_perspective_transform(frag_id, None, [0.5, 0.5]);
-            }
-        }
+        self.apply_style_flags_of(node.style_id, node.node_id, node.kind, frag_id);
+    }
+
+    #[inline(never)]
+    fn apply_style_flags_of(
+        &mut self,
+        style_id: StyleId,
+        node_id: Option<wave_dom::NodeId>,
+        kind: BoxKind,
+        frag_id: FragmentId,
+    ) {
+        let style: &BoxStyle = self.boxes.style_by_id(style_id);
+        apply_transform_style_flags(self.fragments, style, frag_id);
         let element_name = node_id
             .zip(self.doc)
             .and_then(|(node_id, doc)| doc.element(node_id))
@@ -795,6 +914,8 @@ impl<'a> LayoutCtx<'a> {
         owned
     }
 
+    #[cold]
+    #[inline(never)]
     fn resolve_oof_for_cb(
         &mut self,
         box_id: BoxId,
@@ -834,6 +955,8 @@ impl<'a> LayoutCtx<'a> {
 
     /// The item lays its marker out after its own content, because the marker follows the first
     /// line; keeping it out of the out-of-flow candidates lets a clean item be reused whole.
+    #[cold]
+    #[inline(never)]
     fn layout_outside_marker(
         &mut self,
         item: BoxId,
