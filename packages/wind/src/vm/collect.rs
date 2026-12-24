@@ -77,7 +77,9 @@ impl Vm {
             let heap = &self.heap;
             roots.retain(|value| !heap.is_settled(*value));
         }
-        crate::gc::collect_young(&mut self.heap, &roots, host)
+        let stats = crate::gc::collect_young(&mut self.heap, &roots, host);
+        self.adopt_texts();
+        stats
     }
 
     /// All roots of a collection that does not look at code. Then every chunk counts as alive,

@@ -46,7 +46,19 @@ impl Vm {
         if stats.chunks_freed > 0 {
             self.private_names.forget_freed_code(&self.chunks);
         }
+        self.adopt_texts();
         stats
+    }
+
+    /// Hands the texts that outlived their strings to the table of chunks. Only that can tell
+    /// when the last code with such a text is gone.
+    pub(super) fn adopt_texts(&mut self) {
+        let texts = self.heap.external.take_texts();
+        if !texts.is_empty() {
+            self.chunks.adopt_texts(texts);
+            let bytes = self.chunks.page_bytes();
+            self.heap.external.set_code_bytes(bytes);
+        }
     }
 
     /// Makes room before something is compiled. Loops do so at their back edge, but a timer that

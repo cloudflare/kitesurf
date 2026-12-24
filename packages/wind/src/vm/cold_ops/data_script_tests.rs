@@ -565,3 +565,37 @@ fn unicode_escapes_surrogates_u2028_and_proto_values_take_fast_path() {
         "4,1110016"
     );
 }
+
+/// Nothing would share the text of a script that leaves no code, so its string keeps its own.
+/// The last one looks like data at first, but its method makes it code.
+#[test]
+fn only_code_shares_the_text_of_its_string() {
+    let mut engine = Engine::new().expect("engine");
+    let obj = large_json_object();
+    let method = obj.replacen("{\"k0\"", "{f() { return 5 },\"k0\"", 1);
+    for (text, read, expected, is_shared) in [
+        (
+            format!("viaData = {obj};"),
+            "viaData.k0.name",
+            "item_0",
+            false,
+        ),
+        (format!("viaCode = {method};"), "viaCode.f()", "5", true),
+    ] {
+        let id = engine.realm_mut().vm.heap.alloc_latin1(text.as_bytes());
+        let atom = engine.realm_mut().vm.atoms.intern("text");
+        let vm = &mut engine.realm_mut().vm;
+        vm.declare_global(atom, Value::from_string(id), true);
+        engine.eval_script("(0, eval)(text); 0").expect("eval");
+        assert_eq!(engine.eval_script(read).expect(read), expected);
+        assert_eq!(
+            engine.realm().vm.heap.strings.is_shared(id),
+            is_shared,
+            "{read}"
+        );
+        assert_eq!(
+            engine.eval_script("text.length").expect("length"),
+            text.len().to_string()
+        );
+    }
+}
