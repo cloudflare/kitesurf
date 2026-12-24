@@ -47,7 +47,9 @@ pool_index!(
     PaintStyleId,
     CustomPropsId,
     CssomExtraId,
-    FontFamilyId
+    FontFamilyId,
+    GridStyleId,
+    EffectsStyleId
 );
 
 fn hash_item<T: Hash>(value: &T) -> u32 {
@@ -217,6 +219,8 @@ pub struct StylePool {
     custom_props: Interner<CustomPropsEntry, CustomPropsId>,
     cssom_extras: Interner<CssomExtra, CssomExtraId>,
     font_families: Interner<Vec<String>, FontFamilyId>,
+    grids: Interner<grid::GridStyle, GridStyleId>,
+    effects: Interner<EffectsStyle, EffectsStyleId>,
     atoms: AtomTable,
 }
 
@@ -239,6 +243,8 @@ impl StylePool {
             }),
             cssom_extras: Interner::with_initial(CssomExtra::default()),
             font_families: Interner::with_initial(Vec::new()),
+            grids: Interner::with_initial(grid::GridStyle::default()),
+            effects: Interner::with_initial(EffectsStyle::default()),
             atoms: AtomTable::new(),
         }
     }
@@ -268,6 +274,14 @@ impl StylePool {
         self.font_families.get(id).as_slice()
     }
 
+    pub fn grid(&self, id: GridStyleId) -> &grid::GridStyle {
+        self.grids.get(id)
+    }
+
+    pub fn effects(&self, id: EffectsStyleId) -> &EffectsStyle {
+        self.effects.get(id)
+    }
+
     pub fn intern_box(&mut self, style: ComputedBox) -> StyleId {
         self.boxes.intern(style.canonical())
     }
@@ -290,6 +304,14 @@ impl StylePool {
         self.font_families.intern(names)
     }
 
+    pub fn intern_grid(&mut self, value: grid::GridStyle) -> GridStyleId {
+        self.grids.intern(value)
+    }
+
+    pub fn intern_effects(&mut self, value: EffectsStyle) -> EffectsStyleId {
+        self.effects.intern(value)
+    }
+
     /// Intern a custom property name so serialization can resolve it by string.
     pub fn lookup_atom(&self, name: &str) -> Option<AtomId> {
         self.atoms.get(name)
@@ -307,6 +329,8 @@ impl StylePool {
         self.custom_props.release_lookup();
         self.cssom_extras.release_lookup();
         self.font_families.release_lookup();
+        self.grids.release_lookup();
+        self.effects.release_lookup();
         self.atoms.release_lookup();
     }
 
@@ -462,6 +486,17 @@ mod tests {
             pool.intern_cssom_extra(extra.clone()),
             pool.intern_cssom_extra(extra)
         );
+        let grid = grid::GridStyle::default();
+        assert_eq!(pool.intern_grid(grid.clone()), pool.intern_grid(grid));
+        let effects_id = pool.intern_effects(effects_with_blur(-0.0));
+        assert_eq!(effects_id, pool.intern_effects(effects_with_blur(0.0)));
+    }
+
+    fn effects_with_blur(blur: f32) -> EffectsStyle {
+        EffectsStyle {
+            filters: vec![bg_filters::FilterOp::Blur(blur)],
+            ..EffectsStyle::default()
+        }
     }
 
     #[test]
@@ -660,6 +695,10 @@ mod tests {
         let extra_id = pool.intern_cssom_extra(extra.clone());
         let fonts = vec!["Arial".to_owned()];
         let fonts_id = pool.intern_font_families(fonts.clone());
+        let grid = grid::GridStyle::default();
+        let grid_id = pool.intern_grid(grid.clone());
+        let effects = effects_with_blur(2.0);
+        let effects_id = pool.intern_effects(effects.clone());
         let mut boxed = pool.inherit_from(StyleId::INITIAL);
         boxed.display = DisplayMode::Block;
         boxed.custom_props = custom;
@@ -673,6 +712,8 @@ mod tests {
         assert_eq!(pool.paint(paint_id).color, Rgba8::rgba(1, 2, 3, 255));
         assert_eq!(pool.cssom_extra(extra_id), &extra);
         assert_eq!(pool.font_families(fonts_id), &fonts[..]);
+        assert_eq!(pool.grid(grid_id), &grid);
+        assert_eq!(pool.effects(effects_id), &effects);
         assert_eq!(pool.get_custom_prop(custom, accent), Some("red"));
         assert_eq!(
             pool.serialize_property(box_id, "--accent").as_deref(),
@@ -685,6 +726,8 @@ mod tests {
         assert_eq!(pool.intern_paint(paint), paint_id);
         assert_eq!(pool.intern_cssom_extra(extra), extra_id);
         assert_eq!(pool.intern_font_families(fonts), fonts_id);
+        assert_eq!(pool.intern_grid(grid.clone()), grid_id);
+        assert_eq!(pool.intern_effects(effects.clone()), effects_id);
         assert_eq!(
             pool.set_custom_prop(CustomPropsId(0), accent, "red".to_owned()),
             custom

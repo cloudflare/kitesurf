@@ -8,12 +8,15 @@ use rustc_hash::FxHashMap;
 
 use crate::atom::{AtomId, AtomTable};
 use crate::conditional::{eval_media_query_list, eval_supports_condition};
+use crate::cssom::PropertyRegistry;
 use crate::dom::MediaEnv;
 use crate::limits::StyleLimits;
 use crate::properties::{
     expand_shorthand, lookup_property, lookup_shorthand, shorthand_longhands, PropertyId,
 };
-use crate::selectors::{parse_selector_list, CompiledSelector, RightmostKey, SelectorList, Specificity};
+use crate::selectors::{
+    parse_selector_list, CompiledSelector, RightmostKey, RuleFeatureSet, SelectorList, Specificity,
+};
 use crate::syntax::{parse_stylesheet, AtRule, RawDecl, Rule, StyleRule};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -99,6 +102,8 @@ pub struct RuleIndex {
     pub universal: Vec<u32>,
     pub has_structural_rules: bool,
     pub has_attr_rules: bool,
+    pub feature_set: RuleFeatureSet,
+    pub properties: PropertyRegistry,
 }
 
 impl RuleIndex {
@@ -116,6 +121,10 @@ impl RuleIndex {
 
     pub fn universal_rules(&self) -> &[u32] {
         &self.universal
+    }
+
+    pub fn release_invalidation(&mut self) {
+        self.feature_set = RuleFeatureSet::default();
     }
 
     fn rules_for(&self, ranges: &FxHashMap<AtomId, (u32, u32)>, key: &str) -> &[u32] {
@@ -272,6 +281,7 @@ impl BucketBuilder {
 impl<M: MediaEnv> Builder<'_, M> {
     fn add_sheet(&mut self, src: &str, origin: Origin) {
         let sheet = parse_stylesheet(src, self.limits);
+        self.index.properties.register_from_stylesheet(src, &sheet);
         let ctx = RuleCtx::new(origin, u16::MAX, None, None);
         self.add_rules(&sheet.rules, src, &sheet.decls, &ctx);
     }
@@ -416,6 +426,7 @@ impl<M: MediaEnv> Builder<'_, M> {
 
     fn bucket(&mut self, rule: IndexedRule) {
         let idx = self.index.rules.len() as u32;
+        self.index.feature_set.collect_selector(&rule.selector);
         let features = &rule.selector.features;
         self.index.has_structural_rules |= features.uses_structural || features.uses_has;
         match &rule.selector.rightmost {
@@ -583,5 +594,28 @@ mod tests {
             index.rules[first].selector.rightmost,
             RightmostKey::Class("box".to_owned())
         );
+    }
+
+    #[test]
+    fn build_rule_index_collects_features_and_properties() {
+        let css = ".open .panel { color: red } \
+                   @property --accent { syntax: \"<color>\"; inherits: false; initial-value: red; }";
+        let mut index = build_rule_index(
+            "",
+            &[css],
+            &DefaultMediaEnv::default(),
+            &StyleLimits::default(),
+        );
+        let open = index.feature_set.scope_for_class("open");
+        assert!(open.descendants);
+        assert_eq!(
+            index.feature_set.scope_for_class("missing"),
+            crate::selectors::InvalidationScope::default()
+        );
+        let accent = index.properties.get("--accent");
+        assert!(accent.is_some());
+        assert!(!index.properties.is_empty());
+        index.release_invalidation();
+        assert!(!index.feature_set.scope_for_class("open").descendants);
     }
 }

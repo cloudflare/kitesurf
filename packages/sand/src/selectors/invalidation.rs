@@ -2,7 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use std::collections::HashMap;
+#![forbid(unsafe_code)]
+
+use rustc_hash::FxHashMap;
 
 use crate::dom::ElementState;
 
@@ -26,9 +28,9 @@ pub struct InvalidationSet {
 
 #[derive(Clone, Debug, Default)]
 pub struct RuleFeatureSet {
-    pub classes: HashMap<String, InvalidationSet>,
-    pub ids: HashMap<String, InvalidationSet>,
-    pub attrs: HashMap<String, InvalidationSet>,
+    pub classes: FxHashMap<String, InvalidationSet>,
+    pub ids: FxHashMap<String, InvalidationSet>,
+    pub attrs: FxHashMap<String, InvalidationSet>,
     pub state_mask: ElementState,
     pub has_structural: bool,
     pub has_has: bool,
@@ -113,6 +115,22 @@ impl RuleFeatureSet {
         (self.state_mask.0 & state.0) != 0
     }
 
+    pub fn scope_for_class(&self, name: &str) -> InvalidationScope {
+        self.invalidation_for_class(name)
+            .map_or_else(InvalidationScope::default, |set| set.scope)
+    }
+
+    pub fn scope_for_id(&self, name: &str) -> InvalidationScope {
+        self.invalidation_for_id(name)
+            .map_or_else(InvalidationScope::default, |set| set.scope)
+    }
+
+    pub fn scope_for_attr(&self, name: &str) -> InvalidationScope {
+        let key = name.to_ascii_lowercase();
+        self.invalidation_for_attr(&key)
+            .map_or_else(InvalidationScope::default, |set| set.scope)
+    }
+
     fn collect_ops(&mut self, ops: &[SelectorOp], outer: Relation, names: &FeatureNames) {
         let mut relation = outer;
         for op in ops {
@@ -167,7 +185,7 @@ fn merge_scope(left: InvalidationScope, right: InvalidationScope) -> Invalidatio
 }
 
 fn record_key(
-    map: &mut HashMap<String, InvalidationSet>,
+    map: &mut FxHashMap<String, InvalidationSet>,
     key: &str,
     kind: KeyKind,
     scope: InvalidationScope,

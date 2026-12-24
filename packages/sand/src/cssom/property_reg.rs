@@ -4,6 +4,8 @@
 
 //! @property typed custom property registration and syntax validation.
 
+#![forbid(unsafe_code)]
+
 use crate::limits::StyleLimits;
 use crate::properties::parse_css_wide;
 use crate::syntax::{parse_stylesheet, tokenize, AtRule, Rule, Stylesheet};
@@ -42,14 +44,16 @@ impl PropertyRegistry {
     pub fn parse_at_property_rules(src: &str, limits: &StyleLimits) -> Self {
         let sheet = parse_stylesheet(src, limits);
         let mut registry = Self::default();
+        registry.register_from_stylesheet(src, &sheet);
+        registry
+    }
+
+    pub fn register_from_stylesheet(&mut self, src: &str, sheet: &Stylesheet) {
         let rules = sheet.rules.iter().filter_map(|rule| match rule {
-            Rule::At(at) if at.name_span.slice(src).eq_ignore_ascii_case("@property") => {
-                parse_one_property(src, &sheet, at)
-            }
+            Rule::At(at) if is_property_at_rule(src, at) => parse_one_property(src, sheet, at),
             _ => None,
         });
-        rules.for_each(|reg| registry.register(reg));
-        registry
+        rules.for_each(|reg| self.register(reg));
     }
 
     pub fn register(&mut self, reg: PropertyRegistration) {
@@ -62,6 +66,14 @@ impl PropertyRegistry {
     pub fn get(&self, name: &str) -> Option<&PropertyRegistration> {
         let trimmed = name.trim();
         self.regs.iter().find(|r| r.name == trimmed)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.regs.is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, PropertyRegistration> {
+        self.regs.iter()
     }
 
     pub fn validate_value(syntax: PropertySyntax, value: &str, limits: &StyleLimits) -> bool {
@@ -84,6 +96,13 @@ impl PropertyRegistry {
             PropertySyntax::CustomIdent => valid_custom_ident(value),
         }
     }
+}
+
+fn is_property_at_rule(src: &str, at: &AtRule) -> bool {
+    let raw = at.name_span.slice(src).trim();
+    raw.strip_prefix('@')
+        .unwrap_or(raw)
+        .eq_ignore_ascii_case("property")
 }
 
 fn parse_one_property(src: &str, sheet: &Stylesheet, at: &AtRule) -> Option<PropertyRegistration> {
@@ -209,5 +228,11 @@ mod tests {
             initial_value: None,
         });
         assert!(custom.get("--x").is_some());
+        let sheet = parse_stylesheet(src, &limits);
+        let mut from_sheet = PropertyRegistry::default();
+        assert!(from_sheet.is_empty());
+        from_sheet.register_from_stylesheet(src, &sheet);
+        assert_eq!(from_sheet.iter().count(), 2);
+        assert!(from_sheet.get("--gap").is_some());
     }
 }

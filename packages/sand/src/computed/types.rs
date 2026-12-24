@@ -8,6 +8,9 @@ use std::hash::{Hash, Hasher};
 
 use crate::atom::AtomId;
 
+use super::bg_filters::{BgImage, ClipPathSpec, FilterOp, GradientStop};
+use super::shadows_transforms::{BoxShadow, TextShadow, TransformOp};
+
 /// Canonical float for structural hashing: -0.0 becomes +0.0 and NaN becomes 0.0.
 pub(crate) fn canon_f32(value: f32) -> f32 {
     if value.is_nan() || value == 0.0 {
@@ -33,8 +36,10 @@ impl Rgba8 {
 }
 
 /// Canonicalization and hashing for every field stored in an interned style struct.
-trait FieldOps: Copy {
-    fn canon_field(self) -> Self;
+trait FieldOps: Clone + Sized {
+    fn canon_field(&self) -> Self {
+        self.clone()
+    }
     fn hash_field<H: Hasher>(&self, state: &mut H);
 }
 
@@ -42,9 +47,6 @@ macro_rules! identity_ops {
     ($($ty:ty),* $(,)?) => {
         $(
             impl FieldOps for $ty {
-                fn canon_field(self) -> Self {
-                    self
-                }
                 fn hash_field<H: Hasher>(&self, state: &mut H) {
                     self.hash(state);
                 }
@@ -53,11 +55,11 @@ macro_rules! identity_ops {
     };
 }
 
-identity_ops!(u8, u16, u32, i32, Rgba8);
+identity_ops!(u8, u16, u32, i32, bool, Rgba8);
 
 impl FieldOps for f32 {
-    fn canon_field(self) -> Self {
-        canon_f32(self)
+    fn canon_field(&self) -> Self {
+        canon_f32(*self)
     }
     fn hash_field<H: Hasher>(&self, state: &mut H) {
         state.write_u32(canon_f32(*self).to_bits());
@@ -65,8 +67,8 @@ impl FieldOps for f32 {
 }
 
 impl<T: FieldOps> FieldOps for Option<T> {
-    fn canon_field(self) -> Self {
-        self.map(T::canon_field)
+    fn canon_field(&self) -> Self {
+        self.as_ref().map(|value| value.canon_field())
     }
     fn hash_field<H: Hasher>(&self, state: &mut H) {
         state.write_u8(u8::from(self.is_some()));
@@ -77,8 +79,8 @@ impl<T: FieldOps> FieldOps for Option<T> {
 }
 
 impl<T: FieldOps, const N: usize> FieldOps for [T; N] {
-    fn canon_field(self) -> Self {
-        self.map(T::canon_field)
+    fn canon_field(&self) -> Self {
+        std::array::from_fn(|index| self[index].canon_field())
     }
     fn hash_field<H: Hasher>(&self, state: &mut H) {
         for item in self {
@@ -88,7 +90,7 @@ impl<T: FieldOps, const N: usize> FieldOps for [T; N] {
 }
 
 impl<A: FieldOps, B: FieldOps> FieldOps for (A, B) {
-    fn canon_field(self) -> Self {
+    fn canon_field(&self) -> Self {
         (self.0.canon_field(), self.1.canon_field())
     }
     fn hash_field<H: Hasher>(&self, state: &mut H) {
@@ -112,7 +114,9 @@ id_type!(
     PaintStyleId,
     CustomPropsId,
     CssomExtraId,
-    FontFamilyId
+    FontFamilyId,
+    GridStyleId,
+    EffectsStyleId
 );
 
 impl StyleId {
@@ -140,8 +144,8 @@ fn hash_length<H: Hasher>(state: &mut H, tag: u8, px: f32, pct: f32) {
 }
 
 impl FieldOps for LengthPct {
-    fn canon_field(self) -> Self {
-        match self {
+    fn canon_field(&self) -> Self {
+        match *self {
             Self::Px(px) => Self::Px(canon_f32(px)),
             Self::Pct(pct) => Self::Pct(canon_f32(pct)),
             Self::Calc { px, pct } => Self::Calc {
@@ -177,8 +181,8 @@ pub enum LengthPctAuto {
 }
 
 impl FieldOps for LengthPctAuto {
-    fn canon_field(self) -> Self {
-        match self {
+    fn canon_field(&self) -> Self {
+        match *self {
             Self::Px(px) => Self::Px(canon_f32(px)),
             Self::Pct(pct) => Self::Pct(canon_f32(pct)),
             Self::Calc { px, pct } => Self::Calc {
@@ -247,8 +251,8 @@ impl Hash for LineHeightValue {
 }
 
 impl FieldOps for LineHeightValue {
-    fn canon_field(self) -> Self {
-        match self {
+    fn canon_field(&self) -> Self {
+        match *self {
             Self::Normal => Self::Normal,
             Self::Number(n) => Self::Number(canon_f32(n)),
             Self::Px(px) => Self::Px(canon_f32(px)),
@@ -258,6 +262,80 @@ impl FieldOps for LineHeightValue {
         self.hash(state);
     }
 }
+
+impl FieldOps for String {
+    fn hash_field<H: Hasher>(&self, state: &mut H) {
+        self.hash(state);
+    }
+}
+
+impl<T: FieldOps> FieldOps for Vec<T> {
+    fn canon_field(&self) -> Self {
+        self.iter().map(|item| item.canon_field()).collect()
+    }
+    fn hash_field<H: Hasher>(&self, state: &mut H) {
+        state.write_usize(self.len());
+        for item in self {
+            item.hash_field(state);
+        }
+    }
+}
+
+macro_rules! field_hash {
+    (struct $ty:ty; $pat:pat => [$($field:ident),*]) => {
+        impl FieldOps for $ty {
+            fn hash_field<H: Hasher>(&self, state: &mut H) {
+                let $pat = self;
+                $( $field.hash_field(state); )*
+            }
+        }
+    };
+    ($ty:ty; $($pat:pat => [$($field:ident),*]),* $(,)?) => {
+        impl FieldOps for $ty {
+            fn hash_field<H: Hasher>(&self, state: &mut H) {
+                std::mem::discriminant(self).hash(state);
+                match self {
+                    $($pat => { $( $field.hash_field(state); )* })*
+                }
+            }
+        }
+    };
+}
+
+field_hash!(struct GradientStop; GradientStop { color, position } => [color, position]);
+field_hash!(struct BoxShadow; BoxShadow { offset_x, offset_y, blur, spread, color, inset } =>
+    [offset_x, offset_y, blur, spread, color, inset]);
+field_hash!(struct TextShadow; TextShadow { offset_x, offset_y, blur, color } =>
+    [offset_x, offset_y, blur, color]);
+field_hash!(TransformOp;
+    TransformOp::Translate(x, y) => [x, y],
+    TransformOp::TranslateX(v) | TransformOp::TranslateY(v) => [v],
+    TransformOp::Scale(x, y) | TransformOp::Skew(x, y) => [x, y],
+    TransformOp::ScaleX(v) | TransformOp::ScaleY(v) | TransformOp::Rotate(v)
+        | TransformOp::SkewX(v) | TransformOp::SkewY(v) | TransformOp::Perspective(v) => [v],
+    TransformOp::Matrix(m) => [m],
+);
+field_hash!(FilterOp;
+    FilterOp::Blur(v) | FilterOp::Brightness(v) | FilterOp::Contrast(v)
+        | FilterOp::Grayscale(v) | FilterOp::HueRotate(v) | FilterOp::Invert(v)
+        | FilterOp::Opacity(v) | FilterOp::Saturate(v) | FilterOp::Sepia(v) => [v],
+    FilterOp::DropShadow { offset_x, offset_y, blur, color } => [offset_x, offset_y, blur, color],
+);
+field_hash!(BgImage;
+    BgImage::None => [],
+    BgImage::Url(url) => [url],
+    BgImage::LinearGradient { angle_deg, stops, repeating }
+        | BgImage::ConicGradient { from_deg: angle_deg, stops, repeating } =>
+        [angle_deg, stops, repeating],
+    BgImage::RadialGradient { stops, repeating } => [stops, repeating],
+);
+field_hash!(ClipPathSpec;
+    ClipPathSpec::None => [],
+    ClipPathSpec::Inset { edges, radius } => [edges, radius],
+    ClipPathSpec::Circle { radius } => [radius],
+    ClipPathSpec::Ellipse { rx, ry } => [rx, ry],
+    ClipPathSpec::Polygon { points } => [points],
+);
 
 macro_rules! css_enums {
     (
@@ -333,6 +411,8 @@ identity_ops!(
     CustomPropsId,
     CssomExtraId,
     FontFamilyId,
+    GridStyleId,
+    EffectsStyleId,
     DisplayMode,
     PositionKind,
     FloatSide,
@@ -379,6 +459,43 @@ pub struct CssomExtra {
     pub text_transform: Option<String>,
     pub object_fit: Option<String>,
     pub resize: Option<String>,
+}
+
+/// Visual effects stored in the pool's effects table.
+#[derive(Clone, Debug, Default)]
+pub struct EffectsStyle {
+    pub box_shadows: Vec<BoxShadow>,
+    pub text_shadows: Vec<TextShadow>,
+    pub transforms: Vec<TransformOp>,
+    pub filters: Vec<FilterOp>,
+    pub background_images: Vec<BgImage>,
+    pub clip_path: Option<ClipPathSpec>,
+}
+
+// Inner effects lack Eq/Hash; compare fields and hash canonical float bits.
+#[allow(clippy::derivable_impls)]
+impl PartialEq for EffectsStyle {
+    fn eq(&self, other: &Self) -> bool {
+        self.box_shadows == other.box_shadows
+            && self.text_shadows == other.text_shadows
+            && self.transforms == other.transforms
+            && self.filters == other.filters
+            && self.background_images == other.background_images
+            && self.clip_path == other.clip_path
+    }
+}
+
+impl Eq for EffectsStyle {}
+
+impl Hash for EffectsStyle {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.box_shadows.hash_field(state);
+        self.text_shadows.hash_field(state);
+        self.transforms.hash_field(state);
+        self.filters.hash_field(state);
+        self.background_images.hash_field(state);
+        self.clip_path.hash_field(state);
+    }
 }
 
 /// Bits copied from the parent box: the properties they encode inherit.
@@ -493,7 +610,7 @@ style_struct! {
         text_indent: LengthPct = LengthPct::Px(0.0), tab_size: f32 = 8.0,
         list_style_type: ListStyleType = ListStyleType::Disc,
         column_count: u16 = 0, column_width: Option<f32> = None,
-        orphans: u8 = 2, widows: u8 = 2,
+        orphans: u8 = 2, widows: u8 = 2, grid: GridStyleId = GridStyleId(0),
     }
 }
 
@@ -507,7 +624,8 @@ style_struct! {
         opacity: f32 = 1.0, visibility: Visibility = Visibility::Visible,
         mix_blend_mode: BlendMode = BlendMode::Normal,
         outline_width: f32 = 3.0, outline_style: BorderStyle = BorderStyle::None,
-        outline_color: Option<Rgba8> = None, outline_offset: f32 = 0.0,
+        outline_color: Option<Rgba8> = None,
+        outline_offset: f32 = 0.0, effects: EffectsStyleId = EffectsStyleId(0),
         text_decoration_line: u8 = 0, text_decoration_color: Option<Rgba8> = None,
     }
 }

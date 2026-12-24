@@ -9,7 +9,7 @@ pub mod rule_index;
 
 use smallvec::SmallVec;
 
-use crate::cascade::apply::{apply_declarations, ResolveEnv, WinnerDecl};
+use crate::cascade::apply::{apply_declarations_with_registry, ResolveEnv, WinnerDecl};
 use crate::cascade::rule_index::{
     build_rule_index, expand_raw_decl, CascadeKey, IndexedDecl, IndexedRule, Origin, RuleIndex,
 };
@@ -19,7 +19,8 @@ use crate::hints::collect_presentational_hints;
 use crate::limits::{SandConfig, StyleLimits};
 use crate::properties::PropertyId;
 use crate::selectors::{
-    matches_selector, matches_selector_list, AncestorFilter, MatchContext, Specificity,
+    matches_selector, matches_selector_list, AncestorFilter, InvalidationScope, MatchContext,
+    Specificity,
 };
 use crate::syntax::parse_declaration_list;
 
@@ -41,6 +42,76 @@ impl DocumentStyles {
     /// Drop interning lookup tables once the document enters read-only layout/paint.
     pub fn release_intern_tables(&mut self) {
         self.pool.release_lookup_tables();
+    }
+
+    pub fn restyle_for_class_change<D: DomView>(
+        &mut self,
+        dom: &D,
+        index: &RuleIndex,
+        changed: NodeId,
+        class_name: &str,
+        env: ResolveEnv,
+        limits: &StyleLimits,
+    ) -> usize {
+        let scope = index.feature_set.scope_for_class(class_name);
+        self.restyle_by_scope(dom, index, changed, env, limits, scope)
+    }
+
+    pub fn restyle_for_id_change<D: DomView>(
+        &mut self,
+        dom: &D,
+        index: &RuleIndex,
+        changed: NodeId,
+        id_name: &str,
+        env: ResolveEnv,
+        limits: &StyleLimits,
+    ) -> usize {
+        let scope = index.feature_set.scope_for_id(id_name);
+        self.restyle_by_scope(dom, index, changed, env, limits, scope)
+    }
+
+    pub fn restyle_for_attr_change<D: DomView>(
+        &mut self,
+        dom: &D,
+        index: &RuleIndex,
+        changed: NodeId,
+        attr_name: &str,
+        env: ResolveEnv,
+        limits: &StyleLimits,
+    ) -> usize {
+        let scope = index.feature_set.scope_for_attr(attr_name);
+        self.restyle_by_scope(dom, index, changed, env, limits, scope)
+    }
+
+    fn restyle_by_scope<D: DomView>(
+        &mut self,
+        dom: &D,
+        index: &RuleIndex,
+        changed: NodeId,
+        env: ResolveEnv,
+        limits: &StyleLimits,
+        scope: InvalidationScope,
+    ) -> usize {
+        let no_match = !scope.self_dirty && !scope.descendants && !scope.siblings;
+        if no_match && !index.feature_set.has_has {
+            return 0;
+        }
+        let mut resolver = Resolver::new(dom, index, limits, env);
+        if index.feature_set.has_has {
+            let root = dom.parent(changed).unwrap_or_else(|| dom.root());
+            return resolver.restyle_from(root, self);
+        }
+        let mut count = resolver.restyle_from(changed, self);
+        if scope.siblings {
+            let mut next = dom.next_sibling(changed);
+            while let Some(sibling) = next {
+                next = dom.next_sibling(sibling);
+                if dom.is_element(sibling) {
+                    count += resolver.restyle_from(sibling, self);
+                }
+            }
+        }
+        count
     }
 }
 
@@ -73,23 +144,7 @@ pub fn restyle_subtree<D: DomView, M: MediaEnv, F: FontMetrics>(
 ) {
     let index = build_rule_index(&config.ua_stylesheet, author_sheets, media, &config.limits);
     let mut resolver = Resolver::new(dom, &index, &config.limits, resolve_env(media, fonts));
-    styles
-        .node_styles
-        .resize(dom.node_count(), StyleId::INITIAL);
-    let parent_style = dom
-        .parent(root)
-        .map_or(StyleId::INITIAL, |p| styles.style_for(p.as_usize()));
-    let mut filter = AncestorFilter::new();
-    let mut lower = String::new();
-    let mut current = dom.parent(root);
-    while let Some(node) = current {
-        if dom.is_element(node) {
-            push_ancestor_keys(dom, node, &mut filter, &mut lower);
-        }
-        current = dom.parent(node);
-    }
-    let start = Frame::new(parent_style, filter, root);
-    resolver.walk_subtree(start, styles);
+    resolver.restyle_from(root, styles);
 }
 
 fn resolve_env<M: MediaEnv, F: FontMetrics>(media: &M, fonts: &F) -> ResolveEnv {
@@ -155,16 +210,50 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
     }
 
-    fn walk_subtree(&mut self, start: Frame, styles: &mut DocumentStyles) {
-        let mut stack = vec![start];
+    fn walk_stack(&mut self, stack: &mut Vec<Frame>, styles: &mut DocumentStyles) -> usize {
+        let mut visited = 0usize;
         while let Some(frame) = stack.last_mut() {
             let Some(node) = frame.next else {
                 stack.pop();
                 continue;
             };
             frame.next = self.dom.next_sibling(node);
-            self.visit_node(node, &mut stack, styles);
+            self.visit_node(node, stack, styles);
+            visited += 1;
         }
+        visited
+    }
+
+    fn walk_subtree(&mut self, start: Frame, styles: &mut DocumentStyles) -> usize {
+        let mut stack = vec![start];
+        self.walk_stack(&mut stack, styles)
+    }
+
+    fn restyle_from(&mut self, root: NodeId, styles: &mut DocumentStyles) -> usize {
+        let dom = self.dom;
+        styles
+            .node_styles
+            .resize(dom.node_count(), StyleId::INITIAL);
+        let parent_style = dom
+            .parent(root)
+            .map_or(StyleId::INITIAL, |p| styles.style_for(p.as_usize()));
+        let mut filter = AncestorFilter::new();
+        let mut lower = String::new();
+        let mut current = dom.parent(root);
+        while let Some(node) = current {
+            if dom.is_element(node) {
+                push_ancestor_keys(dom, node, &mut filter, &mut lower);
+            }
+            current = dom.parent(node);
+        }
+        let mut stack = vec![Frame {
+            parent_style,
+            filter,
+            next: None,
+            prev: None,
+        }];
+        self.visit_node(root, &mut stack, styles);
+        1 + self.walk_stack(&mut stack, styles)
     }
 
     fn visit_node(&mut self, node: NodeId, stack: &mut Vec<Frame>, styles: &mut DocumentStyles) {
@@ -275,7 +364,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 push_winner(&mut winners, key, decl);
             }
         }
-        let resolved = apply_declarations(parent_style, &mut winners, self.env, self.limits, pool);
+        let resolved = apply_declarations_with_registry(
+            parent_style,
+            &mut winners,
+            self.env,
+            self.limits,
+            &index.properties,
+            pool,
+        );
         drop(winners);
         if self.expanded.capacity() > 256 {
             self.expanded = Vec::new();
@@ -686,5 +782,44 @@ mod tests {
             let right_color = fresh.pool.paint(right.paint).color;
             assert_eq!(left_color, right_color, "node {index} color");
         }
+    }
+
+    #[test]
+    fn targeted_restyle_skips_unused_class_and_unrelated_trees() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let toggle = element(&mut dom, root, "div", &[("class", "toggle")]);
+        let panel = element(&mut dom, toggle, "div", &[("class", "panel")]);
+        let other = element(&mut dom, root, "div", &[("class", "other")]);
+        let leaf = element(&mut dom, other, "span", &[]);
+        let css = ".panel { display: flex; } .open .panel { display: block; }";
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let limits = StyleLimits::default();
+        let index = build_rule_index("", &[css], &media, &limits);
+        let mut styles = resolve(&dom, "", &[css]);
+        let leaf_style = styles.style_for(leaf.as_usize());
+        assert_eq!(computed(&styles, panel).display, DisplayMode::Flex);
+        let env = resolve_env(&media, &fonts);
+        let unused = styles.restyle_for_class_change(&dom, &index, toggle, "unused", env, &limits);
+        assert_eq!(unused, 0);
+        dom.set_attr(toggle, "class", "toggle open");
+        let count = styles.restyle_for_class_change(&dom, &index, toggle, "open", env, &limits);
+        assert_eq!(count, 2);
+        assert_eq!(computed(&styles, panel).display, DisplayMode::Block);
+        assert_eq!(styles.style_for(leaf.as_usize()), leaf_style);
+    }
+
+    #[test]
+    fn registered_non_inheriting_property_uses_initial_value() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[("class", "parent")]);
+        let child = element(&mut dom, parent, "div", &[("class", "child")]);
+        let css = "@property --accent { syntax: \"<color>\"; inherits: false; \
+                   initial-value: #ff0000; } \
+                   .parent { --accent: #00ff00; } .child { color: var(--accent); }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, child), Rgba8::rgba(255, 0, 0, 255));
     }
 }

@@ -10,11 +10,13 @@ use std::borrow::Cow;
 
 use rustc_hash::FxHashMap;
 
+use crate::atom::AtomId;
 use crate::cascade::rule_index::CascadeKey;
 use crate::computed::{
     BorderStyle, ComputedBox, CustomPropsId, DisplayMode, FloatSide, OverflowMode, PaintStyle,
     PositionKind, RareLayout, Rgba8, StyleId, StylePool,
 };
+use crate::cssom::PropertyRegistry;
 use crate::limits::StyleLimits;
 use crate::properties::{
     expand_shorthand, lookup_shorthand, parse_css_wide, property_meta, resolve_logical_property,
@@ -178,9 +180,22 @@ pub fn apply_declarations<'a>(
     limits: &StyleLimits,
     pool: &mut StylePool,
 ) -> StyleId {
+    let registry = PropertyRegistry::default();
+    apply_declarations_with_registry(parent, winners, env, limits, &registry, pool)
+}
+
+/// Apply declarations with `@property` registrations enforced for custom properties.
+pub fn apply_declarations_with_registry<'a>(
+    parent: StyleId,
+    winners: &mut [WinnerDecl<'a>],
+    env: ResolveEnv,
+    limits: &StyleLimits,
+    registry: &PropertyRegistry,
+    pool: &mut StylePool,
+) -> StyleId {
     winners.sort_by_key(|w| w.key);
     let mut state = ApplyState::new(parent, pool);
-    apply_custom_pass(&mut state, winners, limits, pool);
+    apply_custom_pass(&mut state, winners, parent, limits, registry, pool);
     let mut cache: ShorthandCache<'a> = FxHashMap::default();
     apply_early_pass(&mut state, winners, env, limits, pool, &mut cache);
     let ctx = state.eval_ctx(state.box_style.font_size, env);
@@ -337,9 +352,32 @@ fn blockify_display(display: DisplayMode) -> DisplayMode {
 fn apply_custom_pass(
     state: &mut ApplyState,
     winners: &[WinnerDecl<'_>],
-    _limits: &StyleLimits,
+    parent: StyleId,
+    limits: &StyleLimits,
+    registry: &PropertyRegistry,
     pool: &mut StylePool,
 ) {
+    let is_root = parent == StyleId::INITIAL;
+    if !registry.is_empty() {
+        for reg in registry.iter() {
+            let atom = pool.intern_atom(&reg.name);
+            let current = state.box_style.custom_props;
+            let next = if !reg.inherits {
+                match reg.initial_value.as_deref() {
+                    Some(init) => pool.set_custom_prop(current, atom, init.to_owned()),
+                    None => pool.unset_custom_prop(current, atom),
+                }
+            } else if is_root && pool.get_custom_prop(current, atom).is_none() {
+                match reg.initial_value.as_deref() {
+                    Some(init) => pool.set_custom_prop(current, atom, init.to_owned()),
+                    None => current,
+                }
+            } else {
+                current
+            };
+            state.box_style.custom_props = next;
+        }
+    }
     for decl in winners {
         if decl.property != PropertyId::Custom {
             continue;
@@ -349,16 +387,35 @@ fn apply_custom_pass(
         };
         let atom = pool.intern_atom(name);
         let current = state.box_style.custom_props;
-        let parent = state.parent_box.custom_props;
         let next = match parse_css_wide(decl.value) {
             Some(CssWideKeyword::Initial) => pool.unset_custom_prop(current, atom),
-            Some(_) => match pool.get_custom_prop(parent, atom) {
+            Some(_) => match pool.get_custom_prop(state.parent_box.custom_props, atom) {
                 Some(value) => pool.set_custom_prop(current, atom, value.to_owned()),
                 None => pool.unset_custom_prop(current, atom),
             },
-            None => pool.set_custom_prop(current, atom, decl.value.to_owned()),
+            None => apply_typed_custom(decl.value, name, current, atom, limits, registry, pool),
         };
         state.box_style.custom_props = next;
+    }
+}
+
+fn apply_typed_custom(
+    raw: &str,
+    name: &str,
+    current: CustomPropsId,
+    atom: AtomId,
+    limits: &StyleLimits,
+    registry: &PropertyRegistry,
+    pool: &mut StylePool,
+) -> CustomPropsId {
+    let Some(reg) = registry.get(name) else {
+        return pool.set_custom_prop(current, atom, raw.to_owned());
+    };
+    match resolve_var_or_unset(raw, current, limits, pool) {
+        Some(value) if PropertyRegistry::validate_value(reg.syntax, &value, limits) => {
+            pool.set_custom_prop(current, atom, value.into_owned())
+        }
+        _ => current,
     }
 }
 
