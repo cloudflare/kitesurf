@@ -111,7 +111,7 @@ enum_parser!(
 pub(super) fn parse_text_align(v: &str) -> Option<TextAlign> {
     let lower = v.trim().to_ascii_lowercase();
     let alias = match lower.as_str() {
-        "-webkit-center" | "-moz-center" => Some(TextAlign::Center),
+        "-webkit-center" | "-moz-center" | "-moz-center-or-inherit" => Some(TextAlign::Center),
         "-webkit-left" | "-moz-left" => Some(TextAlign::Left),
         "-webkit-right" | "-moz-right" => Some(TextAlign::Right),
         "-webkit-auto" | "-webkit-match-parent" | "match-parent" => Some(TextAlign::Start),

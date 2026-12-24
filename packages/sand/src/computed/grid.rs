@@ -287,11 +287,15 @@ fn parse_repeat(inner: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<
     let count = parse_repeat_count(count_raw)?;
     let tokens = split_top_level(tracks_raw, limits.max_tokens)?;
     (!tokens.is_empty()).then_some(())?;
-    let tracks = tokens
-        .into_iter()
-        .map(|token| parse_track_size(token, ctx, limits))
-        .collect::<Option<Vec<_>>>()?;
-    Some(TrackListItem::Repeat(count, tracks))
+    let mut tracks = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        if token.starts_with('[') {
+            parse_line_name_list(token)?;
+            continue;
+        }
+        tracks.push(parse_track_size(token, ctx, limits)?);
+    }
+    (!tracks.is_empty()).then_some(TrackListItem::Repeat(count, tracks))
 }
 
 fn parse_line_name_list(token: &str) -> Option<()> {
@@ -340,16 +344,21 @@ pub fn parse_track_list(
             .collect::<Option<Vec<_>>>()?;
         return Some(GridTrackList::Subgrid);
     }
-    let items = tokens
-        .into_iter()
-        .map(|token| match split_function(token) {
+    let mut items = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        if token.starts_with('[') {
+            parse_line_name_list(token)?;
+            continue;
+        }
+        let item = match split_function(token) {
             Some((name, inner)) if name.eq_ignore_ascii_case("repeat") => {
-                parse_repeat(inner, ctx, limits)
+                parse_repeat(inner, ctx, limits)?
             }
-            _ => parse_track_size(token, ctx, limits).map(TrackListItem::Track),
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(GridTrackList::Tracks(items))
+            _ => TrackListItem::Track(parse_track_size(token, ctx, limits)?),
+        };
+        items.push(item);
+    }
+    (!items.is_empty()).then_some(GridTrackList::Tracks(items))
 }
 
 fn valid_ident(token: &str) -> bool {

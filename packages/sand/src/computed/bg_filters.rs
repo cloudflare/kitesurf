@@ -140,7 +140,10 @@ fn drop_shadow(args: &str, env: &Env) -> Option<FilterOp> {
 
 fn one<'a>(args: &'a str, env: &Env) -> Option<&'a str> {
     let tokens = split(args, env, char::is_whitespace)?;
-    (tokens.len() == 1).then_some(tokens[0])
+    match tokens.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }
 }
 
 fn amount(args: &str, env: &Env) -> Option<f32> {
