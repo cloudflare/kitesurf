@@ -42,11 +42,13 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  rule_collector.rs                             |  72 ++-
  rule_tree/mod.rs                              | 203 +++++---
  selector_map.rs                               | 441 +++++++++++++++---
+ servo/selector_parser.rs                      |  19 +
  sharing/checks.rs                             |   2 +-
- sharing/mod.rs                                | 267 +++++++----
+ sharing/mod.rs                                | 296 ++++++++----
  style_resolver.rs                             | 119 +++--
+ stylesheets/container_rule.rs                 |   6 +
  stylesheets/scope_rule.rs                     |  85 +++-
- stylist.rs                                    | 149 +++++-
+ stylist.rs                                    | 233 +++++++--
  traversal.rs                                  |  22 +-
  typed_om/mod.rs                               |  22 +
  url/servo.rs                                  |   8 +
@@ -66,7 +68,7 @@ Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
  values/specified/color.rs                     |  10 +
  values/specified/image.rs                     |  17 +
  values/specified/position.rs                  |  10 +
- 43 files changed, 1932 insertions(+), 553 deletions(-)
+ 45 files changed, 2042 insertions(+), 581 deletions(-)
 
 diff --git a/bloom.rs b/bloom.rs
 index 7652a0d..222868f 100644
@@ -2270,6 +2272,50 @@ index 3fab5c7..81e6625 100644
              let mut stack = [0u8; 128];
              if key.len() <= stack.len() {
                  let buf = &mut stack[..key.len()];
+diff --git a/servo/selector_parser.rs b/servo/selector_parser.rs
+index 69c2b02..bc0efdf 100644
+--- a/servo/selector_parser.rs
++++ b/servo/selector_parser.rs
+@@ -17,6 +17,7 @@ use crate::properties::longhands::display::computed_value::T as Display;
+ use crate::properties::{ComputedValues, PropertyFlags};
+ use crate::selector_parser::AttrValue as SelectorAttrValue;
+ use crate::selector_parser::{PseudoElementCascadeType, SelectorParser};
++use crate::stylist::ContainerConditionId;
+ use crate::values::{AtomIdent, AtomString};
+ use crate::{Atom, CaseSensitivityExt, LocalName, Namespace, Prefix};
+ use cssparser::{Parser as CssParser, ToCss, match_ignore_ascii_case, serialize_identifier};
+@@ -582,6 +583,21 @@ impl NonTSPseudoClass {
+ #[derive(Clone, Debug, MallocSizeOf, PartialEq)]
+ pub struct SelectorImpl;
+
++/// Memoized outcome of one `@container` condition check in a matching pass.
++#[derive(Clone, Copy, Debug)]
++pub struct ContainerConditionCacheEntry {
++    /// The element whose container chain was searched.
++    pub element: OpaqueNode,
++    /// The condition id inside `cascade_data`.
++    pub condition_id: ContainerConditionId,
++    /// The `CascadeData` that owns the condition id.
++    pub cascade_data: usize,
++    /// Whether the condition matched.
++    pub matches: bool,
++    /// Cascade input flags the evaluation added.
++    pub added_flags: ComputedValueFlags,
++}
++
+ /// A set of extra data to carry along with the matching context, either for
+ /// selector-matching or invalidation.
+ #[derive(Debug, Default)]
+@@ -596,6 +612,9 @@ pub struct ExtraMatchingData<'a> {
+     /// The style of the originating element in order to evaluate @container
+     /// size queries affecting pseudo-elements.
+     pub originating_element_style: Option<&'a ComputedValues>,
++
++    /// The last container condition evaluated for this element.
++    pub container_condition_cache: Option<ContainerConditionCacheEntry>,
+ }
+
+ impl ::selectors::SelectorImpl for SelectorImpl {
 diff --git a/sharing/checks.rs b/sharing/checks.rs
 index c470e32..8c20d54 100644
 --- a/sharing/checks.rs
@@ -2284,7 +2330,7 @@ index c470e32..8c20d54 100644
      target: &mut StyleSharingTarget<E>,
      candidate: &mut StyleSharingCandidate<E>,
 diff --git a/sharing/mod.rs b/sharing/mod.rs
-index 9aae533..27d55db 100644
+index 9aae533..74df559 100644
 --- a/sharing/mod.rs
 +++ b/sharing/mod.rs
 @@ -101,7 +101,9 @@ mod checks;
@@ -2298,7 +2344,53 @@ index 9aae533..27d55db 100644
 
  /// Maximum unique primary styles kept in the per-traversal rule-node sharing map.
  /// Bounded during a traversal and dropped when the traversal ends.
-@@ -491,6 +493,12 @@ const CANDIDATE_SPECIAL_MASK: u16 = CANDIDATE_NONTRIVIAL_SCOPED
+@@ -257,6 +259,10 @@ pub struct ValidationData {
+     /// The pointer identity of the parent ComputedValues.
+     parent_style_identity: Option<OpaqueComputedValues>,
+
++    /// The traversal parent of this element, cached alongside `parent_style_identity`
++    /// so candidate probes compare parents without walking the DOM again.
++    parent_opaque: Option<OpaqueNode>,
++
+     /// Cached `parent.borrow_data().safe_for_cousin_sharing()`, populated alongside
+     /// `parent_style_identity` so cousin checks avoid extra `AtomicRefCell` borrows.
+     parent_safe_for_cousin: bool,
+@@ -377,6 +383,17 @@ impl ValidationData {
+         })
+     }
+
++    /// Whether the bloom filter's current parent is this entry's traversal parent.
++    #[inline]
++    fn parent_matches_bloom<E: TElement>(&self, bloom: &StyleBloom<E>, element: E) -> bool {
++        match self.parent_opaque {
++            Some(parent) => bloom
++                .current_parent()
++                .is_some_and(|current| current.as_node().opaque() == parent),
++            None => bloom.current_parent() == element.traversal_parent(),
++        }
++    }
++
+     /// Get or compute the parent style identity (and whether that parent allows cousin sharing).
+     #[inline(always)]
+     pub fn parent_style_identity<E>(&mut self, el: E) -> OpaqueComputedValues
+@@ -396,6 +413,7 @@ impl ValidationData {
+         E: TElement,
+     {
+         let parent = el.inheritance_parent().unwrap();
++        self.parent_opaque = Some(parent.as_node().opaque());
+         let parent_data = parent.borrow_data().unwrap();
+         self.parent_safe_for_cousin = parent_data.safe_for_cousin_sharing();
+         let id = OpaqueComputedValues::from(parent_data.styles.primary());
+@@ -448,7 +466,7 @@ impl ValidationData {
+         let bloom_to_use = if bloom_known_valid {
+             debug_assert_eq!(bloom.current_parent(), element.traversal_parent());
+             Some(bloom.filter())
+-        } else if bloom.current_parent() == element.traversal_parent() {
++        } else if self.parent_matches_bloom(bloom, element) {
+             Some(bloom.filter())
+         } else {
+             None
+@@ -491,6 +509,12 @@ const CANDIDATE_SPECIAL_MASK: u16 = CANDIDATE_NONTRIVIAL_SCOPED
      | CANDIDATE_HAS_PRES_HINTS
      | CANDIDATE_MAY_MATCH_ID_RULES;
 
@@ -2311,7 +2403,7 @@ index 9aae533..27d55db 100644
  #[inline]
  fn element_sharing_flags<E: TElement>(element: E, shared: &SharedStyleContext) -> u16 {
      if let Some(flags) = element.fast_sharing_flags(shared) {
-@@ -658,16 +666,6 @@ impl<E: TElement> StyleSharingTarget<E> {
+@@ -658,16 +682,6 @@ impl<E: TElement> StyleSharingTarget<E> {
          }
      }
 
@@ -2328,7 +2420,7 @@ index 9aae533..27d55db 100644
      fn class_list(&mut self) -> &[AtomIdent] {
          self.validation_data.class_list(self.element)
      }
-@@ -809,7 +807,9 @@ struct KeyedLruCache<Candidate, const N: usize> {
+@@ -809,7 +823,9 @@ struct KeyedLruCache<Candidate, const N: usize> {
      referenced: u64,
      clock_hand: u8,
      len: u8,
@@ -2339,7 +2431,7 @@ index 9aae533..27d55db 100644
  }
 
  impl<Candidate, const N: usize> Default for KeyedLruCache<Candidate, N> {
-@@ -823,7 +823,7 @@ impl<Candidate, const N: usize> Default for KeyedLruCache<Candidate, N> {
+@@ -823,7 +839,7 @@ impl<Candidate, const N: usize> Default for KeyedLruCache<Candidate, N> {
              referenced: 0,
              clock_hand: 0,
              len: 0,
@@ -2348,7 +2440,7 @@ index 9aae533..27d55db 100644
          }
      }
  }
-@@ -928,33 +928,47 @@ impl<Candidate, const N: usize> KeyedLruCache<Candidate, N> {
+@@ -928,33 +944,47 @@ impl<Candidate, const N: usize> KeyedLruCache<Candidate, N> {
      where
          F: FnMut(&mut Candidate) -> Option<R>,
      {
@@ -2404,7 +2496,15 @@ index 9aae533..27d55db 100644
          }
          None
      }
-@@ -1083,9 +1097,15 @@ type SharingCache<E> = SharingCacheBase<StyleSharingCandidate<E>>;
+@@ -1047,6 +1077,7 @@ impl<E: TElement> SharingCache<E> {
+                     },
+                 };
+                 validation_data.parent_safe_for_cousin = safe;
++                validation_data.parent_opaque = Some(parent_opaque);
+                 let ptr = id.0.as_ptr() as usize;
+                 validation_data.parent_style_identity = Some(id);
+                 ptr
+@@ -1083,9 +1114,15 @@ type SharingCache<E> = SharingCacheBase<StyleSharingCandidate<E>>;
  type TypelessSharingCache = SharingCacheBase<StyleSharingCandidate<usize>>;
 
  thread_local! {
@@ -2423,7 +2523,7 @@ index 9aae533..27d55db 100644
  }
 
  /// A set of LRU caches of the last few nodes seen, one per DOM depth, so that we can try to
-@@ -1100,7 +1120,7 @@ thread_local! {
+@@ -1100,7 +1137,7 @@ thread_local! {
  pub struct StyleSharingCache<E: TElement> {
      /// The per-depth LRU caches, with the type cast away to allow persisting the allocation across
      /// traversals.
@@ -2432,7 +2532,7 @@ index 9aae533..27d55db 100644
      /// Last inheritance parent's `(opaque_node, primary_style_ptr, safe_for_cousin)` so
      /// consecutive sibling lookups skip `parent.borrow_data()`.
      last_parent: Option<(OpaqueNode, OpaqueComputedValues, bool)>,
-@@ -1133,10 +1153,12 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1133,10 +1170,12 @@ impl<E: TElement> StyleSharingCache<E> {
      }
 
      fn cache_slot_mut(
@@ -2447,7 +2547,7 @@ index 9aae533..27d55db 100644
          unsafe { mem::transmute(base) }
      }
 
-@@ -1157,7 +1179,7 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1157,7 +1196,7 @@ impl<E: TElement> StyleSharingCache<E> {
              mem::align_of::<TypelessSharingCache>()
          );
          let cache = SHARING_CACHE_KEY.with(|c| c.borrow_mut());
@@ -2456,7 +2556,7 @@ index 9aae533..27d55db 100644
          StyleSharingCache {
              cache_typeless: cache,
              last_parent: None,
-@@ -1270,7 +1292,7 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1270,7 +1309,7 @@ impl<E: TElement> StyleSharingCache<E> {
 
      /// Clear the style sharing candidate cache (all depths).
      pub fn clear(&mut self) {
@@ -2465,7 +2565,7 @@ index 9aae533..27d55db 100644
              c.clear();
          }
          self.last_parent = None;
-@@ -1299,14 +1321,14 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1299,14 +1338,14 @@ impl<E: TElement> StyleSharingCache<E> {
      }
 
      /// Cold key computation for elements without a fast sharing key. Returns `None` when the
@@ -2482,7 +2582,7 @@ index 9aae533..27d55db 100644
          if target.element.has_unique_presentational_hints() {
              debug!(
                  "{:?} Cannot share style: unique presentational hints",
-@@ -1321,11 +1343,23 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1321,11 +1360,23 @@ impl<E: TElement> StyleSharingCache<E> {
              return None;
          }
 
@@ -2510,7 +2610,7 @@ index 9aae533..27d55db 100644
      }
 
      /// Attempts to share a style with another node.
-@@ -1337,11 +1371,23 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1337,11 +1388,23 @@ impl<E: TElement> StyleSharingCache<E> {
          selector_caches: &mut SelectorCaches,
          target: &mut StyleSharingTarget<E>,
      ) -> Option<ResolvedElementStyles> {
@@ -2538,7 +2638,7 @@ index 9aae533..27d55db 100644
              return None;
          }
 
-@@ -1349,27 +1395,33 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1349,31 +1412,39 @@ impl<E: TElement> StyleSharingCache<E> {
          debug_assert_eq!(target.element.as_node().depth(), dom_depth);
          let cache = Self::cache_slot_mut(&mut self.cache_typeless, dom_depth);
          if cache.dom_depth != dom_depth || cache.entries.len() == 0 {
@@ -2571,6 +2671,9 @@ index 9aae533..27d55db 100644
              return None;
          };
 
++        let parent_opaque = parent.as_node().opaque();
++        target.validation_data.parent_opaque = Some(parent_opaque);
++
          if !target.matches_user_and_content_rules() {
 -            std::hint::black_box(Self::log_miss as fn(E, &str))(
 -                target.element,
@@ -2585,7 +2688,11 @@ index 9aae533..27d55db 100644
              return None;
          }
 
-@@ -1386,15 +1438,12 @@ impl<E: TElement> StyleSharingCache<E> {
+-        let parent_opaque = parent.as_node().opaque();
+         let (parent_ptr, safe_for_cousin) = match self.last_parent {
+             Some((op, ref id, safe)) if op == parent_opaque => (id.0.as_ptr() as usize, safe),
+             _ => {
+@@ -1386,15 +1457,12 @@ impl<E: TElement> StyleSharingCache<E> {
              },
          };
          target.validation_data.parent_safe_for_cousin = safe_for_cousin;
@@ -2603,7 +2710,7 @@ index 9aae533..27d55db 100644
              FastSharingPrep::Fallback => {
                  let fallback = std::hint::black_box(
                      Self::fallback_sharing_key
-@@ -1402,16 +1451,20 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1402,25 +1470,28 @@ impl<E: TElement> StyleSharingCache<E> {
                              &mut StyleSharingTarget<E>,
                              usize,
                              &SharedStyleContext,
@@ -2626,17 +2733,18 @@ index 9aae533..27d55db 100644
          cache
              .entries
              .lookup_keyed(target_key, parent_ptr, |candidate| {
-@@ -1419,8 +1472,7 @@ impl<E: TElement> StyleSharingCache<E> {
+                 Self::test_candidate(
                      target,
                      candidate,
-                     parent,
+-                    parent,
 -                    parent_ptr,
 -                    safe_for_cousin,
++                    parent_opaque,
 +                    probe_flags,
                      shared_context,
                      bloom_filter,
                      selector_caches,
-@@ -1428,12 +1480,12 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1428,12 +1499,12 @@ impl<E: TElement> StyleSharingCache<E> {
              })
      }
 
@@ -2644,14 +2752,15 @@ index 9aae533..27d55db 100644
      fn test_candidate(
          target: &mut StyleSharingTarget<E>,
          candidate: &mut StyleSharingCandidate<E>,
-         target_parent: E,
+-        target_parent: E,
 -        parent_ptr: usize,
 -        safe_for_cousin: bool,
++        target_parent: OpaqueNode,
 +        probe_flags: u32,
          shared: &SharedStyleContext,
          bloom: &StyleBloom<E>,
          selector_caches: &mut SelectorCaches,
-@@ -1443,14 +1495,16 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1443,14 +1514,16 @@ impl<E: TElement> StyleSharingCache<E> {
 
          // `lookup_keyed` already verified identical `parent_style_identity` pointers.
          // Only reject cousins when either parent forbids cousin sharing.
@@ -2664,7 +2773,8 @@ index 9aae533..27d55db 100644
 +        let log_flags = (probe_flags >> PROBE_LOG_SHIFT) as u8;
 +        let trace = log_flags & LOG_TRACE != 0;
          if !(safe_for_cousin && candidate.parent_safe_for_cousin())
-             && candidate.element.inheritance_parent() != Some(target_parent)
+-            && candidate.element.inheritance_parent() != Some(target_parent)
++            && candidate.validation_data.parent_opaque != Some(target_parent)
          {
 -            trace!("Miss: Parent");
 +            if trace {
@@ -2673,20 +2783,20 @@ index 9aae533..27d55db 100644
              return None;
          }
 
-@@ -1461,36 +1515,17 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1461,36 +1534,17 @@ impl<E: TElement> StyleSharingCache<E> {
              Some(true) => true,
              Some(false) => return None,
              None => {
 -                if target.local_name() != candidate.element.local_name() {
 -                    trace!("Miss: Local Name");
--                    return None;
--                }
--
--                if target.namespace() != candidate.element.namespace() {
--                    trace!("Miss: Namespace");
 +                if !Self::slow_same_sharing_basics(target, candidate) {
                      return None;
                  }
+-
+-                if target.namespace() != candidate.element.namespace() {
+-                    trace!("Miss: Namespace");
+-                    return None;
+-                }
 -
 -                // We do not ignore visited state here, because Gecko needs to store
 -                // extra bits on visited styles, so these contexts cannot be shared.
@@ -2714,7 +2824,7 @@ index 9aae533..27d55db 100644
              return None;
          }
 
-@@ -1498,7 +1533,9 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1498,7 +1552,9 @@ impl<E: TElement> StyleSharingCache<E> {
          // after insertion, so a cached candidate can start an animation later in the traversal.
          // `Some(true)` above already proved the candidate has no running animations.
          if !animations_known_absent && candidate.element.has_animations(shared) {
@@ -2725,7 +2835,7 @@ index 9aae533..27d55db 100644
              return None;
          }
 
-@@ -1510,7 +1547,9 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1510,7 +1566,9 @@ impl<E: TElement> StyleSharingCache<E> {
          }
 
          if !checks::revalidate(target, candidate, shared, bloom, selector_caches) {
@@ -2736,7 +2846,7 @@ index 9aae533..27d55db 100644
              return None;
          }
 
-@@ -1520,17 +1559,49 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1520,17 +1578,49 @@ impl<E: TElement> StyleSharingCache<E> {
          if (candidate.candidate_flags & CANDIDATE_NONTRIVIAL_SCOPED != 0)
              && !checks::revalidate_scope(target, candidate, shared, selector_caches)
          {
@@ -2956,6 +3066,23 @@ index 9878ff9..8396758 100644
          let bloom_filter = self.context.thread_local.bloom_filter.filter();
          let selector_caches = &mut self.context.thread_local.selector_caches;
 
+diff --git a/stylesheets/container_rule.rs b/stylesheets/container_rule.rs
+index 7e5f712..7754b03 100644
+--- a/stylesheets/container_rule.rs
++++ b/stylesheets/container_rule.rs
+@@ -151,6 +151,12 @@ pub struct ContainerCondition {
+     attributes_referenced: AttrReferenceSet,
+ }
+
++impl PartialEq for ContainerCondition {
++    fn eq(&self, other: &Self) -> bool {
++        self.name == other.name && self.condition == other.condition
++    }
++}
++
+ /// The result of a successful container query lookup.
+ pub struct ContainerLookupResult<E> {
+     /// The relevant container.
 diff --git a/stylesheets/scope_rule.rs b/stylesheets/scope_rule.rs
 index 836c657..39ff0c6 100644
 --- a/stylesheets/scope_rule.rs
@@ -3073,10 +3200,19 @@ index 836c657..39ff0c6 100644
                          return true;
                      }
 diff --git a/stylist.rs b/stylist.rs
-index 65bc7e1..936bce1 100644
+index 65bc7e1..0d161d2 100644
 --- a/stylist.rs
 +++ b/stylist.rs
-@@ -48,10 +48,11 @@ use crate::rule_tree::{
+@@ -16,7 +16,7 @@ use crate::custom_properties::ComputedCustomProperties;
+ use crate::custom_properties::{SpecifiedValue, parse_name};
+ use crate::derives::*;
+ use crate::device::Device;
+-use crate::dom::TElement;
++use crate::dom::{TElement, TNode};
+ use crate::dom::TShadowRoot;
+ #[cfg(feature = "gecko")]
+ use crate::gecko_bindings::structs::{ServoStyleSetSizes, StyleRuleInclusion};
+@@ -48,11 +48,15 @@ use crate::rule_tree::{
      StyleSourceBorrow,
  };
  use crate::selector_map::{
@@ -3086,11 +3222,16 @@ index 65bc7e1..936bce1 100644
  };
  #[cfg(feature = "servo")]
 -use crate::selector_map::id_masks;
+-use crate::selector_parser::{NonTSPseudoClass, PerPseudoElementMap, PseudoElement, SelectorImpl};
 +use crate::selector_map::{PseudoRuleFilter, id_masks};
- use crate::selector_parser::{NonTSPseudoClass, PerPseudoElementMap, PseudoElement, SelectorImpl};
++use crate::selector_parser::{
++    ContainerConditionCacheEntry, NonTSPseudoClass, PerPseudoElementMap, PseudoElement,
++    SelectorImpl,
++};
  use crate::shared_lock::{Locked, SharedRwLockReadGuard, StylesheetGuards};
  use crate::sharing::{RevalidationResult, ScopeRevalidationResult};
-@@ -63,8 +64,8 @@ use crate::stylesheets::import_rule::ImportLayer;
+ use crate::stylesheet_set::{DataValidity, DocumentStylesheetSet, SheetRebuildKind};
+@@ -63,8 +67,8 @@ use crate::stylesheets::import_rule::ImportLayer;
  use crate::stylesheets::keyframes_rule::KeyframesAnimation;
  use crate::stylesheets::layer_rule::{LayerName, LayerOrder};
  use crate::stylesheets::scope_rule::{
@@ -3101,7 +3242,7 @@ index 65bc7e1..936bce1 100644
  };
  use crate::stylesheets::{
      CounterStyleRule, CssRule, CssRuleRef, EffectiveRulesIterator, FontFaceRule,
-@@ -689,6 +690,14 @@ pub struct Stylist {
+@@ -689,6 +693,14 @@ pub struct Stylist {
      /// Whether any stylesheet origin currently has `@property` registrations.
      has_stylesheet_custom_property_registrations: bool,
 
@@ -3116,7 +3257,7 @@ index 65bc7e1..936bce1 100644
      /// The total number of times the stylist has been rebuilt.
      num_rebuilds: usize,
  }
-@@ -915,6 +924,11 @@ impl Stylist {
+@@ -915,6 +927,11 @@ impl Stylist {
              initial_values_for_custom_properties: Default::default(),
              initial_values_for_custom_properties_flags: Default::default(),
              has_stylesheet_custom_property_registrations: false,
@@ -3128,7 +3269,7 @@ index 65bc7e1..936bce1 100644
              num_rebuilds: 0,
          }
      }
-@@ -1143,6 +1157,10 @@ impl Stylist {
+@@ -1143,6 +1160,10 @@ impl Stylist {
              });
 
          self.rebuild_initial_values_for_custom_properties();
@@ -3139,7 +3280,7 @@ index 65bc7e1..936bce1 100644
          invalidations
      }
 
-@@ -2003,20 +2021,35 @@ impl Stylist {
+@@ -2003,20 +2024,35 @@ impl Stylist {
              true
          };
 
@@ -3160,9 +3301,6 @@ index 65bc7e1..936bce1 100644
 -
 -        for (data, origin) in self.cascade_data.iter_origins() {
 -            if origin == Origin::Author && !matches_document_rules {
--                continue;
--            }
--            if data.selectors_for_cache_revalidation.is_empty() {
 +        let facts = RuleHashTargetFacts::read(&element);
 +
 +        // Same order as `iter_origins`: author, user, then user agent.
@@ -3174,6 +3312,9 @@ index 65bc7e1..936bce1 100644
 +            if !check {
                  continue;
              }
+-            if data.selectors_for_cache_revalidation.is_empty() {
+-                continue;
+-            }
 -
              data.selectors_for_cache_revalidation
                  .match_revalidation_buckets(
@@ -3182,7 +3323,7 @@ index 65bc7e1..936bce1 100644
                      self.quirks_mode,
                      Some(&mut relevant_attributes),
                      &mut matching_context,
-@@ -2067,6 +2100,56 @@ impl Stylist {
+@@ -2067,6 +2103,56 @@ impl Stylist {
          false
      }
 
@@ -3239,7 +3380,7 @@ index 65bc7e1..936bce1 100644
      /// Computes currently active scopes for the given element for revalidation purposes.
      pub fn revalidate_scopes<E: TElement>(
          &self,
-@@ -3197,6 +3280,7 @@ pub struct ScopeBoundWithHashes {
+@@ -3197,6 +3283,7 @@ pub struct ScopeBoundWithHashes {
      #[ignore_malloc_size_of = "Arc"]
      selectors: SelectorList<SelectorImpl>,
      hashes: SmallVec<[AncestorHashes; 1]>,
@@ -3247,7 +3388,7 @@ index 65bc7e1..936bce1 100644
  }
 
  impl ScopeBoundWithHashes {
-@@ -3205,7 +3289,12 @@ impl ScopeBoundWithHashes {
+@@ -3205,7 +3292,12 @@ impl ScopeBoundWithHashes {
          for selector in selectors.slice() {
              hashes.push(AncestorHashes::new(selector, quirks_mode));
          }
@@ -3261,7 +3402,7 @@ index 65bc7e1..936bce1 100644
      }
 
      fn new_no_hash(selectors: SelectorList<SelectorImpl>) -> Self {
-@@ -3216,7 +3305,22 @@ impl ScopeBoundWithHashes {
+@@ -3216,7 +3308,22 @@ impl ScopeBoundWithHashes {
                  packed_hashes: [0, 0, 0],
              })
              .collect();
@@ -3285,7 +3426,7 @@ index 65bc7e1..936bce1 100644
      }
  }
 
-@@ -3336,7 +3440,7 @@ where
+@@ -3336,7 +3443,7 @@ where
              }
          }
          (
@@ -3294,7 +3435,80 @@ index 65bc7e1..936bce1 100644
              scope_start_matches_shadow_host(&start.selectors),
          )
      } else {
-@@ -4324,22 +4428,19 @@ impl CascadeData {
+@@ -3981,11 +4088,10 @@ impl CascadeData {
+         self.scope_conditions.len() > 1 || self.container_conditions.len() > 1
+     }
+
+-    #[cold]
+     #[inline(never)]
+     pub(crate) fn container_condition_matches<E>(
+         &self,
+-        mut id: ContainerConditionId,
++        id: ContainerConditionId,
+         stylist: &Stylist,
+         element: E,
+         context: &mut MatchingContext<E::Impl>,
+@@ -3993,26 +4099,45 @@ impl CascadeData {
+     where
+         E: TElement,
+     {
+-        loop {
+-            let condition_ref = &self.container_conditions[id.0 as usize];
++        let element_opaque = element.as_node().opaque();
++        let cascade_data = self as *const Self as usize;
++        if let Some(entry) = context.extra_data.container_condition_cache {
++            if entry.element == element_opaque
++                && entry.condition_id == id
++                && entry.cascade_data == cascade_data
++            {
++                context.extra_data.cascade_input_flags.insert(entry.added_flags);
++                return entry.matches;
++            }
++        }
++        let originating_style = context.extra_data.originating_element_style;
++        let flags = &mut context.extra_data.cascade_input_flags;
++        let before = *flags;
++        let mut current = id;
++        let matches = loop {
++            let condition_ref = &self.container_conditions[current.0 as usize];
+             if condition_ref.conditions.is_empty() {
+-                return true;
++                break true;
+             }
+-            let matches = condition_ref.conditions.iter().any(|condition| {
++            let matched = condition_ref.conditions.iter().any(|condition| {
+                 condition
+-                    .matches(
+-                        stylist,
+-                        element,
+-                        context.extra_data.originating_element_style,
+-                        &mut context.extra_data.cascade_input_flags,
+-                    )
++                    .matches(stylist, element, originating_style, &mut *flags)
+                     .to_bool(/* unknown = */ false)
+             });
+-            if !matches {
+-                return false;
++            if !matched {
++                break false;
+             }
+-            id = condition_ref.parent;
+-        }
++            current = condition_ref.parent;
++        };
++        let added_flags = ComputedValueFlags::from_bits_retain(flags.bits() & !before.bits());
++        context.extra_data.container_condition_cache = Some(ContainerConditionCacheEntry {
++            element: element_opaque,
++            condition_id: id,
++            cascade_data,
++            matches,
++            added_flags,
++        });
++        matches
+     }
+
+     #[cold]
+@@ -4324,22 +4449,19 @@ impl CascadeData {
          Ok(())
      }
 
@@ -3320,7 +3534,42 @@ index 65bc7e1..936bce1 100644
          for rule in rules {
              // Handle leaf rules first, as those are by far the most common
              // ones, and are always effective, so we can skip some checks.
-@@ -4675,7 +4776,7 @@ impl CascadeData {
+@@ -4631,12 +4753,29 @@ impl CascadeData {
+                     }
+                 },
+                 CssRule::Container(ref rule) => {
+-                    let id = ContainerConditionId(self.container_conditions.len() as u16);
+-                    let condition = ContainerConditionReference {
+-                        parent: containing_rule_state.container_condition_id,
+-                        conditions: rule.conditions.0.clone(),
++                    let parent = containing_rule_state.container_condition_id;
++                    let existing = self
++                        .container_conditions
++                        .iter()
++                        .enumerate()
++                        .rev()
++                        .take(16)
++                        .find(|(_, reference)| {
++                            reference.parent == parent
++                                && reference.conditions.iter().eq(rule.conditions.0.iter())
++                        })
++                        .map(|(index, _)| ContainerConditionId(index as u16));
++                    let id = match existing {
++                        Some(id) => id,
++                        None => {
++                            let id = ContainerConditionId(self.container_conditions.len() as u16);
++                            self.container_conditions.push(ContainerConditionReference {
++                                parent,
++                                conditions: rule.conditions.0.clone(),
++                            });
++                            id
++                        },
+                     };
+-                    self.container_conditions.push(condition);
+                     containing_rule_state.container_condition_id = id;
+
+                     if rebuild_kind.should_rebuild_invalidation() {
+@@ -4675,7 +4814,7 @@ impl CascadeData {
                          containing_rule_state.saw_implicit_scope_root = true;
                          // (Re)Moving stylesheets trigger a complete flush, so saving the implicit
                          // root here should be safe.
@@ -3329,7 +3578,7 @@ index 65bc7e1..936bce1 100644
                              matches_shadow_host = root.matches_shadow_host();
                              match root {
                                  ImplicitScopeRoot::InLightTree(_)
-@@ -4750,7 +4851,7 @@ impl CascadeData {
+@@ -4750,7 +4889,7 @@ impl CascadeData {
                      children.iter(),
                      device,
                      quirks_mode,
@@ -3338,7 +3587,7 @@ index 65bc7e1..936bce1 100644
                      sheet_index,
                      guard,
                      rebuild_kind,
-@@ -4846,7 +4947,7 @@ impl CascadeData {
+@@ -4846,7 +4985,7 @@ impl CascadeData {
              contents.rules(guard).iter(),
              device,
              quirks_mode,
@@ -3347,7 +3596,7 @@ index 65bc7e1..936bce1 100644
              sheet_index,
              guard,
              rebuild_kind,
-@@ -5372,7 +5473,7 @@ impl Rule {
+@@ -5372,7 +5511,7 @@ impl Rule {
      ///
      /// Callers that hoist the bloom filter out of their loop (see
      /// `SelectorMap<Rule>::get_matching_rules`) avoid re-reading it per rule.
