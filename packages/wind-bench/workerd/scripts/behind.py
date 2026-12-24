@@ -7,7 +7,7 @@ for l in open(log,errors='replace'):
     p=l.rstrip('\n').split('\t')
     if len(p)>=5 and p[0]=='RESULT' and b:
         s='js' if p[3].startswith('js_') else 'small' if (p[3]=='builtins' or p[3].startswith('n_')) else 'octane'
-        for n,v in re.findall(r'(\w+): ([\d.]+)(?= ;|$)',p[4]): b[-1].setdefault((s,n),{})[p[2]]=float(v)
+        for n,v in re.findall(r'(\w+): ([\d.]+)(?: \([^)]*\))?(?= ;|$)',p[4]): b[-1].setdefault((s,n),{})[p[2]]=float(v)
 tot=0
 for s in('octane','js','small'):
     r=[]

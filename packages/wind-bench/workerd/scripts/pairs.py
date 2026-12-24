@@ -12,7 +12,7 @@ for line in open(log, errors="replace"):
     elif line.startswith("RESULT\t") and blocks:
         parts = line.rstrip("\n").split("\t") + ["", ""]
         engine, kernel, text = parts[2], parts[3], parts[4]
-        found = re.findall(r"(\w+): ([\d.]+)(?= ;|$)", text)
+        found = re.findall(r"(\w+): ([\d.]+)(?: \([^)]*\))?(?= ;|$)", text)
         small = 2 if kernel.startswith("js_") else 1 if kernel in ("builtins", "async") or kernel.startswith("n_") else 0
         for name, value in found:
             blocks[-1].setdefault((small, name), {})[engine] = float(value)

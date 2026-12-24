@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { formatOctaneScore, geomMean } from "./workload-config.mjs";
+import { formatOctaneScore, geomMean, OCTANE_ITERS } from "./workload-config.mjs";
 
 const here = import.meta.dirname;
 
@@ -14,8 +14,7 @@ export function classifyKernel(scriptPath, kernel) {
   if (text.includes("BenchmarkSuite.RunSuites(")) return "octane";
   if (text.includes("for (var name of ") && text.includes("cases[")) return "builtins";
   if (kernel === "async") return "async";
-  if (kernel === "micro" || kernel === "n_pagedata" || /var f = cases\.\w+/.test(text))
-    return "n_single";
+  if (kernel === "micro" || kernel === "n_pagedata" || /var f = cases\.\w+/.test(text)) return "n_single";
   return "raw";
 }
 
@@ -32,8 +31,7 @@ function readVmHwmKiB(pid) {
 function formatMemTail(meta, hwmKiB) {
   const parts = ["mem=" + meta.memMiB.toFixed(1) + "MiB"];
   if (meta.gc !== undefined) parts.push("gc=" + meta.gc);
-  if (meta.lifetimePeakLiveBytes !== undefined)
-    parts.push("lifetimePeakLiveBytes=" + meta.lifetimePeakLiveBytes);
+  if (meta.lifetimePeakLiveBytes !== undefined) parts.push("lifetimePeakLiveBytes=" + meta.lifetimePeakLiveBytes);
   if (meta.slabPageBytes !== undefined) parts.push("slabPageBytes=" + meta.slabPageBytes);
   if (hwmKiB > 0) parts.push("hwm=" + (hwmKiB / 1024).toFixed(1) + "MiB");
   return parts.join(" ");
@@ -68,20 +66,18 @@ function formatBenchResults(benchJson, meta, stdoutLines, hwmKiB) {
       const usec = runSamples.reduce((a, b) => a + b, 0) / 1000 / runSamples.length;
       out.push("Splay: " + formatOctaneScore(100 * (suite.ref[0] / usec)));
       const allMs = [...setupSamples, ...runSamples].map((ns) => ns / 1e6);
-      const rms = Math.round(
-        Math.sqrt(allMs.reduce((a, t) => a + t * t, 0) / allMs.length) * 10000,
-      );
+      const rms = Math.round(Math.sqrt(allMs.reduce((a, t) => a + t * t, 0) / allMs.length) * 10000);
       out.push("SplayLatency: " + formatOctaneScore(100 * (suite.ref[1] / rms)));
     } else if (suite.name === "Mandreel") {
       const runSamples = byName.Mandreel.wallNs.samples;
       const usec = runSamples.reduce((a, b) => a + b, 0) / 1000 / runSamples.length;
       out.push("Mandreel: " + formatOctaneScore(100 * (suite.ref[0] / usec)));
-      if (meta.mandreelRms > 0)
-        out.push("MandreelLatency: " + formatOctaneScore(100 * (suite.ref[1] / meta.mandreelRms)));
+      if (meta.mandreelRms > 0) out.push("MandreelLatency: " + formatOctaneScore(100 * (suite.ref[1] / meta.mandreelRms)) + " (not comparable with rivals)");
     } else {
       const usecs = suite.bms.map((bm) => {
         const samples = byName[bm.name].wallNs.samples;
-        return samples.reduce((a, b) => a + b, 0) / 1000 / samples.length;
+        const iters = OCTANE_ITERS[bm.name] ?? bm.minIter ?? 32;
+        return samples.reduce((a, b) => a + b, 0) / 1000 / (samples.length * iters);
       });
       out.push(suite.name + ": " + formatOctaneScore(100 * (suite.ref[0] / geomMean(usecs))));
     }
@@ -123,17 +119,7 @@ function formatBenchResults(benchJson, meta, stdoutLines, hwmKiB) {
   return out;
 }
 
-export async function runWorkerdBench({
-  workerdBin,
-  pkgDir,
-  scriptPath,
-  kernel,
-  warm,
-  mem,
-  v8Flags,
-  profileLog,
-  tmpDir,
-}) {
+export async function runWorkerdBench({ workerdBin, pkgDir, scriptPath, kernel, warm, mem, v8Flags, profileLog, tmpDir }) {
   const runDir = join(tmpDir, "wd-" + Math.random().toString(36).slice(2, 10));
   mkdirSync(runDir, { recursive: true });
   try {
@@ -144,8 +130,7 @@ export async function runWorkerdBench({
     copyFileSync(join(pkgDir, "wind_zoo_bg.wasm"), join(runDir, "wind_zoo_bg.wasm"));
     if (warm) {
       const glue = readFileSync(join(pkgDir, "wind_zoo.js"), "utf8");
-      const release =
-        "\nexport function __zoo_release__() { wasm = wasmInstance = wasmModule = undefined; cachedDataViewMemory0 = cachedInt32ArrayMemory0 = cachedUint8ArrayMemory0 = null; }\n";
+      const release = "\nexport function __zoo_release__() { wasm = wasmInstance = wasmModule = undefined; cachedDataViewMemory0 = cachedInt32ArrayMemory0 = cachedUint8ArrayMemory0 = null; }\n";
       writeFileSync(join(runDir, "wind_zoo_warm.js"), glue + release);
     } else {
       writeFileSync(join(runDir, "wind_zoo_warm.js"), "export function __zoo_release__() {}\n");
@@ -155,12 +140,7 @@ export async function runWorkerdBench({
 
     const allFlags = [...v8Flags];
     if (profileLog) {
-      allFlags.push(
-        "--prof",
-        "--prof-sampling-interval=250",
-        "--logfile=" + profileLog,
-        "--no-logfile-per-isolate",
-      );
+      allFlags.push("--prof", "--prof-sampling-interval=250", "--logfile=" + profileLog, "--no-logfile-per-isolate");
     }
     const payloadType = kind === "jetstream" ? "data" : "text";
     const flagsList = allFlags.map((f) => JSON.stringify(f)).join(", ");
@@ -190,13 +170,9 @@ export async function runWorkerdBench({
     writeFileSync(capnpPath, capnp);
 
     const { stdout, stderr, code, hwmKiB, timedOut } = await new Promise((resolve) => {
-      const child = spawn(
-        workerdBin,
-        ["bench", "--no-startup", "--format", "json", "--output", outJson, capnpPath],
-        {
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
+      const child = spawn(workerdBin, ["bench", "--no-startup", "--format", "json", "--output", outJson, capnpPath], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
       let out = "";
       let err = "";
       let peakKiB = 0;
@@ -222,34 +198,18 @@ export async function runWorkerdBench({
       child.on("close", (exitCode) => {
         clearInterval(poll);
         clearTimeout(timer);
-        resolve({
-          stdout: out,
-          stderr: err,
-          code: exitCode ?? 1,
-          hwmKiB: peakKiB,
-          timedOut: killed,
-        });
+        resolve({ stdout: out, stderr: err, code: exitCode ?? 1, hwmKiB: peakKiB, timedOut: killed });
       });
       child.on("error", (e) => {
         clearInterval(poll);
         clearTimeout(timer);
-        resolve({
-          stdout: out,
-          stderr: err + "\n" + String(e),
-          code: 1,
-          hwmKiB: peakKiB,
-          timedOut: false,
-        });
+        resolve({ stdout: out, stderr: err + "\n" + String(e), code: 1, hwmKiB: peakKiB, timedOut: false });
       });
     });
 
-    if (timedOut)
-      return { lines: ["ERROR workerd bench timed out after 300s"], counts: [], ok: false };
+    if (timedOut) return { lines: ["ERROR workerd bench timed out after 300s"], counts: [], ok: false };
 
-    const rawLines = stdout
-      .split("\n")
-      .map((l) => l.trimEnd())
-      .filter(Boolean);
+    const rawLines = stdout.split("\n").map((l) => l.trimEnd()).filter(Boolean);
     const counts = [];
     const plainLines = [];
     let zooMeta = null;
@@ -260,21 +220,13 @@ export async function runWorkerdBench({
     }
 
     if (!existsSync(outJson)) {
-      const errLines = stderr
-        .split("\n")
-        .filter((l) => l && !l.includes("per-isolate bootstrap compile cache"));
-      return {
-        lines: ["ERROR workerd exit " + code + " " + errLines.join(" ; ").slice(0, 1200)],
-        counts,
-        ok: false,
-      };
+      const errLines = stderr.split("\n").filter((l) => l && !l.includes("per-isolate bootstrap compile cache"));
+      return { lines: ["ERROR workerd exit " + code + " " + errLines.join(" ; ").slice(0, 1200)], counts, ok: false };
     }
     const benchJson = JSON.parse(readFileSync(outJson, "utf8"));
     if (!zooMeta) {
       const failed = benchJson.groups?.[0]?.cases?.find((c) => c.status !== "ok");
-      const detail = failed
-        ? `${failed.name}: ${failed.error ?? failed.status}`
-        : stderr.slice(0, 800);
+      const detail = failed ? `${failed.name}: ${failed.error ?? failed.status}` : stderr.slice(0, 800);
       return { lines: ["ERROR " + detail.replaceAll("\n", " ")], counts, ok: false };
     }
     const lines = formatBenchResults(benchJson, zooMeta, plainLines, hwmKiB);
@@ -312,6 +264,7 @@ export function parseV8ProfLog(logPath, label) {
   const libs = [];
   const ticks = [];
   let lastTs = 0;
+  let startTs = 0;
 
   for (const line of readFileSync(logPath, "latin1").split("\n")) {
     if (line.startsWith("shared-library,")) {
@@ -321,8 +274,10 @@ export function parseV8ProfLog(logPath, label) {
       const p = parseCsvLine(line);
       const start = Number(p[4]);
       const size = Number(p[5]);
-      if (size > 0)
-        entries.push({ start, end: start + size, name: p[6] || "(anonymous)", ts: Number(p[3]) });
+      const name = p[6] || "(anonymous)";
+      const ts = Number(p[3]);
+      if (name.includes("__zoo_profile_start__") && (startTs === 0 || ts < startTs)) startTs = ts;
+      if (size > 0) entries.push({ start, end: start + size, name, ts });
     } else if (line.startsWith("code-move,")) {
       const p = parseCsvLine(line);
       const from = Number(p[1]);
@@ -373,17 +328,14 @@ export function parseV8ProfLog(logPath, label) {
   };
 
   // Exclude workerd bench overhead calibration and @warm warmup ticks by keeping ticks with
-  // wind_zoo.js on the stack when any such ticks exist.
+  // wind_zoo.js on the stack when any such ticks exist, and drop everything before the timed start marker.
   const resolved = ticks.map((t) => {
     const frames = [resolveAddr(t.pc), ...t.stack.map(resolveAddr)];
-    return { dt: t.dt, frames };
+    return { ts: t.ts, dt: t.dt, frames };
   });
-  const measured = resolved.filter(
-    (t) =>
-      t.frames.some((f) => f.includes("wind_zoo.js")) &&
-      !t.frames.some((f) => f.includes("wind_zoo_warm.js")),
-  );
-  const chosen = measured.length > 0 ? measured : resolved;
+  const afterStart = startTs > 0 ? resolved.filter((t) => t.ts >= startTs) : resolved;
+  const measured = afterStart.filter((t) => t.frames.some((f) => f.includes("wind_zoo.js")) && !t.frames.some((f) => f.includes("wind_zoo_warm.js")));
+  const chosen = measured.length > 0 ? measured : afterStart;
 
   const self = new Map();
   const chains = new Map();
@@ -392,10 +344,7 @@ export function parseV8ProfLog(logPath, label) {
     total += dt;
     const top = frames[0] || "(anonymous)";
     self.set(top, (self.get(top) ?? 0) + dt);
-    const key = frames
-      .slice(0, 6)
-      .map((n) => n.replace(/\[[0-9a-f]{12,}\]/g, "").slice(0, 70))
-      .join(" < ");
+    const key = frames.slice(0, 6).map((n) => n.replace(/\[[0-9a-f]{12,}\]/g, "").slice(0, 70)).join(" < ");
     chains.set(key, (chains.get(key) ?? 0) + dt);
   }
   if (total === 0) return [];
