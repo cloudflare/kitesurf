@@ -425,6 +425,66 @@ fn plain_promise_resolve_then_catch_and_handler_fast_paths_match_v8() {
 }
 
 #[test]
+fn async_fn_nested_await_then_getter_and_async_gen_loops_preserve_state() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var out1 = []; \
+             async function inner(x) { \
+               const a = await Promise.resolve(x + 1); \
+               return a * 2; \
+             } \
+             async function outer(x) { \
+               let acc = x; \
+               const thenable = { \
+                 get then() { \
+                   inner(10).then(v => out1.push('inner:' + v)); \
+                   return (resolve) => resolve(acc + 5); \
+                 } \
+               }; \
+               acc = await thenable; \
+               try { \
+                 await Promise.reject('bad'); \
+               } catch (e) { \
+                 out1.push('caught:' + e); \
+               } \
+               const b = await Promise.resolve(acc + 1); \
+               return b; \
+             } \
+             outer(3).then(v => { out1.push('done:' + v); });",
+        )
+        .expect("setup");
+    assert_eq!(
+        engine.eval_script("out1.join('|')").expect("out1"),
+        "inner:22|caught:bad|done:9"
+    );
+    engine
+        .eval_script(
+            "var out2 = []; \
+             async function* leaf(prefix) { \
+               let n = 0; \
+               for (let i = 0; i < 3; i++) { \
+                 n += await Promise.resolve(i + 1); \
+                 yield prefix + ':' + n; \
+               } \
+             } \
+             async function* wrap() { \
+               for await (const v of leaf('a')) yield v; \
+               yield* leaf('b'); \
+             } \
+             (async () => { \
+               for await (const x of wrap()) out2.push(x); \
+             })();",
+        )
+        .expect("setup2");
+    assert_eq!(
+        engine.eval_script("out2.join('|')").expect("out2"),
+        "a:1|a:3|a:6|b:1|b:3|b:6"
+    );
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
 fn old_promises_keep_young_results_and_reactions_across_gc() {
     let mut realm = Realm::new().expect("realm");
     let host = &mut DefaultHost;

@@ -166,7 +166,6 @@ fn inject_error(
     host: &mut dyn HostHooks<Vm>,
     gen_id: ObjectId,
     payload: u32,
-    saved: Vec<Value>,
     body: GenBody,
     meta: GenMeta,
     error: StepError,
@@ -176,7 +175,6 @@ fn inject_error(
         host,
         gen_id,
         payload,
-        saved,
         body,
         meta,
         None,
@@ -192,7 +190,6 @@ fn resume_with_value(
     host: &mut dyn HostHooks<Vm>,
     gen_id: ObjectId,
     payload: u32,
-    saved: Vec<Value>,
     body: GenBody,
     meta: GenMeta,
     value: Value,
@@ -202,7 +199,6 @@ fn resume_with_value(
         host,
         gen_id,
         payload,
-        saved,
         body,
         meta,
         Some(value),
@@ -218,7 +214,6 @@ fn finish_return(
     host: &mut dyn HostHooks<Vm>,
     gen_id: ObjectId,
     payload: u32,
-    saved: Vec<Value>,
     body: GenBody,
     mut meta: GenMeta,
     value: Value,
@@ -228,7 +223,7 @@ fn finish_return(
         return Ok(Ok(value));
     }
     meta.pc += 1;
-    resume_with_value(vm, host, gen_id, payload, saved, body, meta, value)
+    resume_with_value(vm, host, gen_id, payload, body, meta, value)
 }
 
 fn yield_delegate(
@@ -256,16 +251,6 @@ fn internal_error(message: &str) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
 }
 
-/// Takes the saved registers only when the body resumes or ends. While a result getter runs,
-/// the generator still owns them, so a collection keeps them alive.
-fn take_saved(vm: &mut Vm, payload: u32) -> Vec<Value> {
-    vm.heap
-        .generators
-        .get_raw_mut(payload)
-        .map(|mut data| core::mem::take(&mut data.saved))
-        .unwrap_or_default()
-}
-
 fn fail_generator(vm: &mut Vm, payload: u32, message: &str) -> JsError {
     complete_generator(vm, payload);
     internal_error(message)
@@ -289,13 +274,11 @@ pub(super) fn resume_phase(
         meta.phase = DelegatePhase::None;
         meta.awaiting = false;
         if op == GenOp::Throw {
-            let saved = take_saved(vm, payload);
             return inject_error(
                 vm,
                 host,
                 gen_id,
                 payload,
-                saved,
                 body,
                 meta,
                 StepError::Thrown(sent),
@@ -306,8 +289,7 @@ pub(super) fn resume_phase(
                 match process_result(vm, host, sent) {
                     Ok(StepResult::Done(value)) => {
                         vm.root_temp(value);
-                        let saved = take_saved(vm, payload);
-                        resume_with_value(vm, host, gen_id, payload, saved, body, meta, value)
+                        resume_with_value(vm, host, gen_id, payload, body, meta, value)
                     }
                     Ok(StepResult::Yield(value)) => yield_delegate(vm, payload, value),
                     Ok(StepResult::Raw(_)) => Err(fail_generator(
@@ -315,17 +297,13 @@ pub(super) fn resume_phase(
                         payload,
                         "async delegation result is raw",
                     )),
-                    Err(error) => {
-                        let saved = take_saved(vm, payload);
-                        inject_error(vm, host, gen_id, payload, saved, body, meta, error)
-                    }
+                    Err(error) => inject_error(vm, host, gen_id, payload, body, meta, error),
                 }
             }
             DelegatePhase::ReturnResult => match process_result(vm, host, sent) {
                 Ok(StepResult::Done(value)) => {
                     vm.root_temp(value);
-                    let saved = take_saved(vm, payload);
-                    finish_return(vm, host, gen_id, payload, saved, body, meta, value)
+                    finish_return(vm, host, gen_id, payload, body, meta, value)
                 }
                 Ok(StepResult::Yield(value)) => yield_delegate(vm, payload, value),
                 Ok(StepResult::Raw(_)) => Err(fail_generator(
@@ -333,14 +311,10 @@ pub(super) fn resume_phase(
                     payload,
                     "async delegation result is raw",
                 )),
-                Err(error) => {
-                    let saved = take_saved(vm, payload);
-                    inject_error(vm, host, gen_id, payload, saved, body, meta, error)
-                }
+                Err(error) => inject_error(vm, host, gen_id, payload, body, meta, error),
             },
             DelegatePhase::ReturnMissing => {
-                let saved = take_saved(vm, payload);
-                finish_return(vm, host, gen_id, payload, saved, body, meta, sent)
+                finish_return(vm, host, gen_id, payload, body, meta, sent)
             }
             DelegatePhase::ThrowCloseResult => {
                 let message = if sent.is_object() {
@@ -348,13 +322,11 @@ pub(super) fn resume_phase(
                 } else {
                     "iterator return result is not an object"
                 };
-                let saved = take_saved(vm, payload);
                 inject_error(
                     vm,
                     host,
                     gen_id,
                     payload,
-                    saved,
                     body,
                     meta,
                     StepError::Error(type_error(message)),

@@ -154,24 +154,29 @@ fn settle(vm: &mut Vm, host: Host<'_>, promise: ObjectId, outcome: Result<Value,
         return;
     }
     let index = payload as u32;
-    let Some(Some((reactions, result, is_unhandled))) =
-        vm.heap.promises.mutate_bytes(index, |data| {
-            let Phase::Pending(pending) = &mut data.phase else {
-                return (None, None);
-            };
-            let before = reactions_bytes(pending);
-            let reactions = core::mem::take(pending);
-            let (phase, result, is_unhandled) = match outcome {
-                Ok(value) => (Phase::Fulfilled(value), value, false),
-                Err(reason) => (Phase::Rejected(reason), reason, !data.handled),
-            };
-            data.phase = phase;
-            let delta = (before != 0).then_some((before, 0));
-            (Some((reactions, result, is_unhandled)), delta)
-        })
-    else {
+    let mut reactions = Reactions::None;
+    let mut result = Value::UNDEFINED;
+    let mut is_unhandled = false;
+    let mut did_settle = false;
+    vm.heap.promises.mutate_bytes(index, |data| {
+        let Phase::Pending(pending) = &mut data.phase else {
+            return ((), None);
+        };
+        let before = reactions_bytes(pending);
+        reactions = core::mem::take(pending);
+        let (phase, value, unhandled) = match outcome {
+            Ok(value) => (Phase::Fulfilled(value), value, false),
+            Err(reason) => (Phase::Rejected(reason), reason, !data.handled),
+        };
+        data.phase = phase;
+        result = value;
+        is_unhandled = unhandled;
+        did_settle = true;
+        ((), (before != 0).then_some((before, 0)))
+    });
+    if !did_settle {
         return;
-    };
+    }
     if result.is_gc_managed() {
         vm.heap.promises.note_write(index);
     }

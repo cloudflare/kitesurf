@@ -310,7 +310,7 @@ pub(crate) fn restart_frame(vm: &mut Vm) {
 }
 
 fn find_any(vm: &mut Vm, chunk: ChunkId, closure: ObjectId) -> Target {
-    let index = vm.heap.header(closure).payload as u32;
+    let index = vm.heap.kind_payload_of(closure).1;
     find(vm, closure, index, chunk, Entry::RUNS).unwrap_or(Target {
         chunk,
         closure,
