@@ -64,6 +64,7 @@ impl<'a> Compiler<'a> {
             parents.push(LazyParentSnapshot {
                 strict: ctx.strict,
                 class_init: ctx.class_init,
+                super_call: ctx.super_call,
                 scopes,
                 dynamic_scopes: ctx.dynamic_scopes.to_vec(),
                 eval: ctx.eval.clone(),
@@ -103,6 +104,7 @@ impl<'a> Compiler<'a> {
         for (index, parent) in snapshot.parents.iter().enumerate() {
             let mut ctx = FuncCtx::new(index.checked_sub(1), parent.strict, false, Atom::INVALID);
             ctx.class_init = parent.class_init;
+            ctx.super_call = parent.super_call;
             ctx.checks_uninitialized_this = parent.checks_uninitialized_this;
             ctx.this_initialized = parent.this_initialized;
             ctx.prove_this_initialized = parent.prove_this_initialized;

@@ -17,6 +17,7 @@ use crate::parser::ast::{ExprKind, FnId, Program, PropAst, StmtKind};
 pub(crate) struct LazyParentSnapshot {
     pub(crate) strict: bool,
     pub(crate) class_init: bool,
+    pub(crate) super_call: bool,
     pub(crate) scopes: Vec<crate::compiler::scope::ScopeSnapshot>,
     pub(crate) dynamic_scopes: Vec<crate::compiler::dynamic_scope::DynamicScope>,
     pub(crate) eval: crate::compiler::dynamic_scope::EvalState,
