@@ -9,16 +9,27 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 static SLAB_HEAP: AtomicUsize = AtomicUsize::new(0);
-struct MockPages(*mut u8, usize, usize, usize);
+struct MockPages(*mut u8, usize, usize, usize, bool);
 impl MockPages {
     const TOTAL_PAGES: usize = 32 * 1024 * 1024 / WASM_PAGE;
     fn new() -> Self {
         let layout = Layout::from_size_align(Self::TOTAL_PAGES * WASM_PAGE, WASM_PAGE).unwrap();
         // SAFETY: the layout is valid and System returns a live aligned buffer or null.
         // The buffer is owned by MockPages and freed with the same layout in Drop.
+        let base = unsafe { System.alloc_zeroed(layout) };
+        assert!(!base.is_null());
+        Self(base, 0, Self::TOTAL_PAGES, 0, true)
+    }
+    fn new_dirty() -> Self {
+        let layout = Layout::from_size_align(Self::TOTAL_PAGES * WASM_PAGE, WASM_PAGE).unwrap();
+        // SAFETY: the layout is valid and System returns a live aligned buffer or null.
+        // The buffer is owned by MockPages and freed with the same layout in Drop.
         let base = unsafe { System.alloc(layout) };
         assert!(!base.is_null());
-        Self(base, 0, Self::TOTAL_PAGES, 0)
+        // SAFETY: `base` is a live buffer of `TOTAL_PAGES * WASM_PAGE` bytes.
+        // Filling it with a nonzero pattern makes fresh pages dirty for zeroing tests.
+        unsafe { base.write_bytes(0xA5, Self::TOTAL_PAGES * WASM_PAGE) };
+        Self(base, 0, Self::TOTAL_PAGES, 0, false)
     }
 }
 impl PageSource for MockPages {
@@ -27,6 +38,9 @@ impl PageSource for MockPages {
     }
     fn total_bytes(&self) -> usize {
         self.1 * WASM_PAGE
+    }
+    fn grown_zeroed(&self) -> bool {
+        self.4
     }
     // SAFETY: `pages` must fit the remaining mock buffer capacity.
     // The returned pointer is the previous end and remains valid for the grown region.
@@ -177,6 +191,11 @@ fn check(ptr: *mut u8, len: usize, seed: u64) {
             assert_eq!(ptr.add(full * 8 + j).read(), byte, "tail {j}");
         }
     }
+}
+fn fill_byte(ptr: *mut u8, len: usize, byte: u8) {
+    // SAFETY: `ptr` is a live block of at least `len` bytes from TestAlloc.
+    // Writing `len` bytes covers only that block.
+    unsafe { ptr.write_bytes(byte, len) };
 }
 fn check_zero(ptr: *mut u8, len: usize) {
     // SAFETY: `ptr` is a live block of at least `len` bytes from TestAlloc.
@@ -902,4 +921,225 @@ fn hi_span_trims_freed_bottom_and_top_extends_in_place() {
     check(a3, seven.size(), 251);
     alloc.dealloc(a3, nine);
     wind::heap::clear_cell_table_hint();
+}
+
+#[test]
+fn alloc_zeroed_skips_fresh_and_clears_reuse_shrink_slide_aligned_and_hi_span() {
+    let mut alloc = TestAlloc::new(MockPages::new());
+    let init_layout = layout(512 * 1024, 8);
+    let init = alloc.alloc(init_layout);
+    assert!(!init.is_null());
+    fill_byte(init, init_layout.size(), 0xA5);
+    alloc.dealloc(init, init_layout);
+    let s0 = alloc.heap.1;
+    let four = layout(4 << 20, 8);
+    let p = alloc.alloc_zeroed(four);
+    assert!(!p.is_null());
+    check_zero(p, four.size());
+    assert!(alloc.heap.1 - s0 >= (3 << 20));
+    fill_byte(p, four.size(), 0x5A);
+    alloc.dealloc(p, four);
+    let s1 = alloc.heap.1;
+    let p2 = alloc.alloc_zeroed(four);
+    assert!(!p2.is_null());
+    check_zero(p2, four.size());
+    assert_eq!(alloc.heap.1, s1);
+    fill_byte(p2, four.size(), 0x3C);
+    alloc.dealloc(p2, four);
+    let one = layout(1 << 20, 8);
+    let top = alloc.alloc(one);
+    assert!(!top.is_null());
+    fill_byte(top, one.size(), 0xEE);
+    wind::heap::CELL_TABLE.store(top as usize, Relaxed);
+    let top4 = alloc.realloc(top, one, four.size());
+    assert!(!top4.is_null() && top4 != top);
+    fill_byte(top4, four.size(), 0xEE);
+    let two = layout(2 << 20, 8);
+    let top2 = alloc.realloc(top4, four, two.size());
+    assert!(!top2.is_null());
+    let list_layout = layout((2 << 20) + 4096, 8);
+    let list = alloc.alloc(list_layout);
+    assert!(!list.is_null());
+    fill_byte(list, list_layout.size(), 0x42);
+    let top_base = alloc.heap.0.oom_handler.4.base as usize;
+    let heap_acme = alloc.heap.0.oom_handler.1.get_base_acme().unwrap().1 as usize;
+    let gap = top_base - heap_acme;
+    wind::heap::set_room_request(0, 0, gap - 256 * 1024 + 1);
+    let two_m16 = layout(two.size() - 16, 8);
+    let (_, slides, _, _, _) = memory_stats();
+    let top3 = alloc.realloc(top2, two, two_m16.size());
+    assert!(!top3.is_null());
+    assert!(memory_stats().1 > slides);
+    let hi_layout = layout(2 << 20, 8);
+    let hi = alloc.alloc_zeroed(hi_layout);
+    assert!(!hi.is_null());
+    assert!((hi as usize) >= (top3 as usize) + two_m16.size());
+    check_zero(hi, hi_layout.size());
+    assert!(alloc.heap.1 > s1);
+    fill_byte(hi, hi_layout.size(), 0x77);
+    alloc.dealloc(hi, hi_layout);
+    alloc.dealloc(top3, two_m16);
+    alloc.dealloc(list, list_layout);
+    for (size, align) in [
+        (128usize, 8usize),
+        (512, 8),
+        (4096, 4096),
+        (65536, 65536),
+        (3 << 20, 4096),
+        (6 << 20, 65536),
+    ] {
+        let l = layout(size, align);
+        let ptr = alloc.alloc_zeroed(l);
+        assert!(!ptr.is_null());
+        assert!((ptr as usize).is_multiple_of(align));
+        check_zero(ptr, size);
+        alloc.dealloc(ptr, l);
+    }
+    wind::heap::clear_cell_table_hint();
+}
+#[test]
+fn alloc_zeroed_two_grows_clears_first_grow_tag() {
+    struct TwoGrowOom(HeapOom<MockPages>, usize, usize);
+    impl OomHandler for TwoGrowOom {
+        fn handle_oom(talc: &mut Talc<Self>, layout: Layout) -> Result<(), ()> {
+            if talc.oom_handler.0 .1.is_empty() {
+                let pages = 16;
+                let base = {
+                    let oom = &mut talc.oom_handler.0;
+                    // SAFETY: this is the first heap and `pages` fits the mock source.
+                    // Growing the source returns the old end and leaves memory unchanged.
+                    unsafe { oom.0.grow(pages) }
+                };
+                if base.is_null() {
+                    return Err(());
+                }
+                let mem_end = base.wrapping_add(pages * WASM_PAGE);
+                // SAFETY: `base..mem_end` is fresh memory grown from the mock source.
+                // Claiming it initializes talc metadata before any allocation.
+                let claimed = unsafe { talc.claim(Span::new(base, mem_end))? };
+                let oom = &mut talc.oom_handler.0;
+                oom.1 = claimed;
+                oom.2 = mem_end;
+                oom.6 = 0;
+                return Ok(());
+            }
+            talc.oom_handler.1 += 1;
+            let call = talc.oom_handler.1;
+            if call == 1 {
+                let (heap, base, new_acme, old_acme, mid) = {
+                    let oom = &mut talc.oom_handler.0;
+                    oom.6 = 0;
+                    let heap = oom.1;
+                    let (base, old_acme_ptr) = heap.get_base_acme().ok_or(())?;
+                    let old_acme = old_acme_ptr as usize;
+                    let mid = (oom.2 as usize).checked_add(2 << 20).ok_or(())?;
+                    // SAFETY: `mid` is above the current memory end and within the mock source.
+                    // Growing to `mid` leaves live blocks untouched and records fresh_from.
+                    let new_acme = unsafe { oom.grow_mem_to(mid, mid)? };
+                    (heap, base, new_acme, old_acme, mid)
+                };
+                // SAFETY: `heap` is the live span and `new_acme` stays within grown memory.
+                // Extending it registers a free gap ending at `mid`.
+                let next_heap = unsafe { talc.extend(heap, Span::new(base, new_acme)) };
+                let (_, next_acme) = next_heap.get_base_acme().ok_or(())?;
+                if (next_acme as usize) <= old_acme {
+                    return Err(());
+                }
+                talc.oom_handler.0 .1 = next_heap;
+                talc.oom_handler.2 = mid;
+                return Ok(());
+            }
+            let heap = talc.oom_handler.0 .1;
+            let (base, old_acme_ptr) = heap.get_base_acme().ok_or(())?;
+            let old_acme = old_acme_ptr as usize;
+            let base_addr = base as usize;
+            // SAFETY: `heap` is this allocator's live span and reading it mutates nothing.
+            // Its allocated span bounds the live blocks used to size the extension.
+            let alloc_span = unsafe { talc.get_allocated_span(heap) };
+            let alloc_end = alloc_span
+                .get_base_acme()
+                .map_or(base_addr.checked_add(TAG_SIZE).ok_or(())?, |(_, end)| {
+                    end as usize
+                });
+            let (size, align) = (layout.size(), layout.align());
+            let alloc_base = align_up_by(alloc_end, align).ok_or(())?;
+            let req_end = block_end(alloc_base, size).ok_or(())?;
+            let min_extra = size.max(MIN_CHUNK_SIZE - TAG_SIZE);
+            let exact_end = req_end
+                .max(alloc_end.checked_add(min_extra + TAG_SIZE).ok_or(())?)
+                .max(old_acme.checked_add(MIN_CHUNK_SIZE).ok_or(())?);
+            let target_acme = if size >= LARGE_MIN {
+                exact_end
+            } else {
+                let offset = exact_end.checked_sub(base_addr).ok_or(())?;
+                let rounded = offset.div_ceil(WASM_PAGE) * WASM_PAGE;
+                base_addr.checked_add(rounded).ok_or(())?
+            };
+            let new_acme = {
+                let oom = &mut talc.oom_handler.0;
+                oom.6 = 0;
+                // SAFETY: `target_acme` is above the current heap acme and within the source.
+                // Growing to it records the pre-grow memory end as fresh_from.
+                unsafe { oom.grow_mem_to(target_acme, exact_end)? }
+            };
+            // SAFETY: `heap` is the live span and `new_acme` stays within grown memory.
+            // Extending it keeps all live blocks inside the heap.
+            let next_heap = unsafe { talc.extend(heap, Span::new(base, new_acme)) };
+            let (_, next_acme) = next_heap.get_base_acme().ok_or(())?;
+            if (next_acme as usize) <= old_acme {
+                return Err(());
+            }
+            talc.oom_handler.0 .1 = next_heap;
+            if size >= LARGE_MIN {
+                talc.oom_handler.0 .3 = true;
+            }
+            Ok(())
+        }
+    }
+    let mut talc = Talc::new(TwoGrowOom(HeapOom::new(MockPages::new()), 0, 0));
+    let init_layout = layout(512 * 1024, 8);
+    // SAFETY: the talc allocator is live and `init_layout` has nonzero size.
+    // The returned block is freed below with the same layout.
+    let init = unsafe { talc.malloc(init_layout) }.expect("initial allocation");
+    fill_byte(init.as_ptr(), init_layout.size(), 0xA5);
+    // SAFETY: `init` came from `talc.malloc` with `init_layout` and is still live.
+    // Freeing it returns the block to talc's bins before the target allocation.
+    unsafe { talc.free(init, init_layout) };
+    talc.oom_handler.1 = 0;
+    talc.oom_handler.2 = 0;
+    let target_layout = layout(4 << 20, 8);
+    // SAFETY: the talc allocator is live and `target_layout` has nonzero size.
+    // The returned block is not freed because the test only checks zeroing in place.
+    let ptr = unsafe { talc.malloc(target_layout) }.expect("4 MiB allocation");
+    assert_eq!(talc.oom_handler.1, 2);
+    let mid = talc.oom_handler.2;
+    let fresh_from = talc.oom_handler.0 .6;
+    let p = ptr.as_ptr();
+    let tag_addr = mid - TAG_SIZE;
+    assert!(tag_addr > p as usize + ZERO_GUARD);
+    assert!(tag_addr < p as usize + (4 << 20) - ZERO_GUARD);
+    // SAFETY: `tag_addr` lies inside the live block and is word-aligned.
+    // Reading it observes talc's first-grow footer before zeroing runs.
+    let tag_word = unsafe { (tag_addr as *const usize).read_unaligned() };
+    assert_ne!(tag_word, 0);
+    // SAFETY: `p` is live for 4 MiB and `fresh_from` is the last grow's pre-grow end.
+    // Zeroing verifies the first grow's tag is cleared as part of the guarded prefix.
+    let skipped = unsafe { zero_allocated(p, 4 << 20, fresh_from, true) };
+    assert!(skipped >= (1 << 20));
+    check_zero(p, 4 << 20);
+}
+#[test]
+fn alloc_zeroed_dirty_page_source_clears_everything() {
+    let mut alloc = TestAlloc::new(MockPages::new_dirty());
+    let init_layout = layout(512 * 1024, 8);
+    let init = alloc.alloc(init_layout);
+    assert!(!init.is_null());
+    fill_byte(init, init_layout.size(), 0xA5);
+    let two = layout(2 << 20, 8);
+    let p = alloc.alloc_zeroed(two);
+    assert!(!p.is_null());
+    assert_eq!(alloc.heap.1, 0);
+    check_zero(p, two.size());
+    alloc.dealloc(p, two);
+    alloc.dealloc(init, init_layout);
 }

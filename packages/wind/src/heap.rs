@@ -38,8 +38,10 @@ pub(crate) use promise::{
 };
 pub use promise::{PromiseData, PromiseState};
 pub use room::{
-    CELL_TABLE, cell_table_hint, clear_cell_table_hint, set_room_request, take_room_request,
+    CELL_TABLE, cell_table_hint, clear_cell_table_hint, set_room_request, set_zeroed_bytes_alloc,
+    take_room_request,
 };
+pub(crate) use room::try_alloc_zeroed_bytes;
 pub(crate) use trace::{Edges, Trace};
 pub(crate) use trim::{trim_list, trim_map};
 

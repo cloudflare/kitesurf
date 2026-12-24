@@ -161,7 +161,8 @@ pub(super) fn alloc_immutable_buffer_parts(
     vm.heap.set_header(id, &header);
     id
 }
-/// Allocates a zero-filled ArrayBuffer object.
+/// Allocates a zero-filled ArrayBuffer object via fallible zeroed allocation so fresh Wasm
+/// pages skip redundant clearing while OOM still throws a JavaScript `RangeError`.
 pub(super) fn alloc_buffer(
     vm: &mut Vm,
     len: u32,
@@ -171,11 +172,9 @@ pub(super) fn alloc_buffer(
     growable: bool,
     proto: Option<ObjectId>,
 ) -> R<ObjectId> {
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(len as usize)
-        .map_err(|_| re("ArrayBuffer allocation failed"))?;
-    bytes.resize(len as usize, 0);
+    let bytes = crate::heap::try_alloc_zeroed_bytes(len as usize)
+        .ok_or_else(|| re("ArrayBuffer allocation failed"))?;
+    debug_assert!(bytes.iter().all(|&byte| byte == 0));
     Ok(alloc_buffer_parts(
         vm, bytes, max, resizable, shared, growable, proto,
     ))

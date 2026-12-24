@@ -518,3 +518,18 @@ pub fn stats_json() -> String {
     out.push('}');
     out
 }
+pub(crate) fn try_alloc_zeroed_vec(len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let layout = Layout::from_size_align(len, 1).ok()?;
+    // SAFETY: `layout` has nonzero size and alignment 1; `alloc_zeroed` returns null or a
+    // zero-initialized global-allocator block matching `Vec<u8>`'s deallocation layout.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` came from the global allocator with `Layout::from_size_align(len, 1)`
+    // and every byte in `0..len` is initialized to zero.
+    Some(unsafe { Vec::from_raw_parts(ptr, len, len) })
+}

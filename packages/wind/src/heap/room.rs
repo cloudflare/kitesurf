@@ -51,6 +51,27 @@ pub fn set_room_request(ptr: usize, old_bytes: usize, new_bytes: usize) {
     ROOM_NEW.store(new_bytes, ord);
 }
 
+type ZeroedBytesAlloc = fn(usize) -> Option<Vec<u8>>;
+static ZEROED_BYTES: std::sync::OnceLock<ZeroedBytesAlloc> = std::sync::OnceLock::new();
+
+/// Registers the embedder's fallible zeroed `Vec<u8>` allocator for `ArrayBuffer` backing
+/// stores so Wasm builds route through `alloc_zeroed` without aborting on OOM.
+pub fn set_zeroed_bytes_alloc(alloc: fn(usize) -> Option<Vec<u8>>) {
+    let _ = ZEROED_BYTES.set(alloc);
+}
+
+/// Allocates a zeroed `Vec<u8>` of length `len`, returning `None` on OOM so JS throws
+/// `RangeError` instead of aborting. Falls back to `try_reserve_exact` + `resize`.
+pub(crate) fn try_alloc_zeroed_bytes(len: usize) -> Option<Vec<u8>> {
+    if let Some(&alloc) = ZEROED_BYTES.get() {
+        return alloc(len);
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    bytes.resize(len, 0);
+    Some(bytes)
+}
+
 #[cfg(all(test, not(target_arch = "wasm32"), not(feature = "gc_zeal")))]
 thread_local! {
     static FORCE_MOVE_CELLS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
