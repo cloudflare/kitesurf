@@ -58,7 +58,7 @@ fn only_selectors_count() {
         (".a{&:has(b){color:red}}", relative),
     ] {
         let sheet = doc.build_stylesheet(css, None, None);
-        assert_eq!(doc.selector_features(&sheet), expected, "{css}");
+        assert_eq!(doc.selector_features(&sheet.0), expected, "{css}");
     }
 }
 
@@ -82,7 +82,7 @@ fn selectors_that_count_from_the_end_have_a_reach() {
     ] {
         let sheet = doc.build_stylesheet(&format!("{selector}{{color:red}}"), None, None);
         let expected = EndReach { child, of_type };
-        assert_eq!(doc.selector_features(&sheet).end, expected, "{selector}");
+        assert_eq!(doc.selector_features(&sheet.0).end, expected, "{selector}");
     }
 }
 
