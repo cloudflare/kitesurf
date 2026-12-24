@@ -161,6 +161,7 @@ pub(crate) struct ProtoCache {
     pub(super) places: Option<Box<[Place]>>,
     pub(super) indices: [Indices; INDEX_CHAINS],
     pub(super) plain_array_epoch: Option<u32>,
+    pub(super) dv_byte_length_epoch: u64,
     getters: Option<Box<[GetterEntry]>>,
     typed_lengths: Option<Box<[TypedLengthEntry]>>,
     getter_misses: u64,
@@ -186,6 +187,7 @@ impl ProtoCache {
             places: None,
             indices: [Indices::EMPTY; INDEX_CHAINS],
             plain_array_epoch: None,
+            dv_byte_length_epoch: u64::MAX,
             getters: None,
             typed_lengths: None,
             getter_misses: 0,
@@ -207,6 +209,7 @@ impl ProtoCache {
         clear_table(&mut self.places, Place::EMPTY);
         self.indices.fill(Indices::EMPTY);
         self.plain_array_epoch = None;
+        self.dv_byte_length_epoch = u64::MAX;
         clear_table(&mut self.getters, GetterEntry::EMPTY);
         clear_table(&mut self.typed_lengths, TypedLengthEntry::EMPTY);
         self.getter_misses = 0;
@@ -381,6 +384,15 @@ pub(crate) fn probe_getter(vm: &Vm, start: ObjectId, atom: Atom) -> Option<Value
     (found.getter.to_bits() != found.setter.to_bits()).then_some(found.getter)
 }
 
+/// Returns the cached getter and whether it lives above `start` when the epoch matches.
+/// Keeps direct `DataView.prototype.byteLength` caching scoped to `DataView.prototype` itself.
+#[inline(always)]
+pub(crate) fn probe_getter_entry(vm: &Vm, start: ObjectId, atom: Atom) -> Option<(Value, bool)> {
+    let entry = probe_entry::<Accessor, ACCESSORS>(vm, &vm.proto_cache.accessors, start, atom)?;
+    let valid = entry.value.getter.to_bits() != entry.value.setter.to_bits();
+    valid.then_some((entry.value.getter, entry.key.above))
+}
+
 pub(crate) fn note_getter_miss(vm: &mut Vm) {
     vm.proto_cache.getter_misses = vm.proto_cache.getter_misses.wrapping_add(1);
 }
@@ -412,6 +424,39 @@ pub(crate) fn accessor_target_at(
         (id, vm.heap.shapes.own_accessor_epoch())
     } else {
         let proto = header.proto?;
+        let above = entry.flags & ACCESSOR_ABOVE != 0;
+        (proto, epoch(vm, proto, above))
+    };
+    if entry.subject != subject(holder.raw(), atom) || entry.epoch != current_epoch {
+        return None;
+    }
+    entry.target
+}
+
+/// Validates a cached JS accessor for an ordinary receiver from its first header word alone.
+/// Avoids copying a 32-byte `ObjHeader` on monomorphic getter and setter hits.
+#[inline(always)]
+pub(crate) fn accessor_target_ordinary(
+    vm: &Vm,
+    word0: u64,
+    id: ObjectId,
+    atom: Atom,
+    pair_base: u32,
+    is_setter: bool,
+) -> Option<crate::vm::call::Target> {
+    let slot = if is_setter { pair_base ^ 1 } else { pair_base };
+    let entry = vm.proto_cache.getters.as_deref()?.get(slot as usize)?;
+    let shape = ShapeId(word0 as u32);
+    let expected = u8::from(shape == ShapeId::DICT) | if is_setter { ACCESSOR_SETTER } else { 0 };
+    if entry.flags & (ACCESSOR_OWN | ACCESSOR_SETTER) != expected
+        || entry.code_epoch != vm.chunks.evictions()
+    {
+        return None;
+    }
+    let (holder, current_epoch) = if entry.flags & ACCESSOR_OWN != 0 {
+        (id, vm.heap.shapes.own_accessor_epoch())
+    } else {
+        let proto = ObjectId::from_raw((word0 >> 32) as u32)?;
         let above = entry.flags & ACCESSOR_ABOVE != 0;
         (proto, epoch(vm, proto, above))
     };
@@ -623,6 +668,25 @@ pub(crate) fn typed_length_valid(vm: &Vm, proto: Option<ObjectId>) -> bool {
     })
 }
 
+/// Records that `DataView.prototype.byteLength` is the original getter at its current epoch.
+/// Watching `proto` ensures any mutation or freeing GC sweep bumps the epoch and misses.
+pub(crate) fn remember_dv_byte_length(vm: &mut Vm, proto: ObjectId) {
+    watch(vm, proto, Some(proto));
+    vm.proto_cache.dv_byte_length_epoch = u64::from(vm.heap.shapes.proto_epoch_for(proto));
+}
+
+/// Whether `proto` is `DataView.prototype` and still at the epoch where `byteLength` was valid.
+/// Any write to `DataView.prototype` or freeing GC sweep bumps the epoch and misses here.
+#[inline(always)]
+pub(crate) fn dv_byte_length_valid(vm: &Vm, proto: Option<ObjectId>) -> bool {
+    let Some(dv_proto) = vm.intrinsics.data_view_proto else {
+        return false;
+    };
+    proto == Some(dv_proto)
+        && vm.proto_cache.dv_byte_length_epoch
+            == u64::from(vm.heap.shapes.proto_epoch_for(dv_proto))
+}
+
 /// Writes to a marked object leave the fast path and bump its epoch, which is what makes the
 /// stored value safe. An unmarked object anywhere on the chain could change unnoticed.
 pub(crate) fn watch(vm: &mut Vm, start: ObjectId, owner: Option<ObjectId>) {
@@ -711,7 +775,7 @@ pub(crate) fn lookup(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<Value> {
 
 /// Dictionaries all have the same shape, and a full site has no room for another one. In both
 /// cases the shape decides nothing, so the receiver itself is searched before its prototypes.
-#[inline(always)]
+#[inline(never)]
 pub(super) fn find_by_name(vm: &mut Vm, id: ObjectId, atom: Atom) -> Value {
     let header = vm.heap.header(id);
     if computes_properties(header) {

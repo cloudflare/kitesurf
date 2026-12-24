@@ -25,8 +25,8 @@ pub(crate) use index_cache::{inherits_no_index, inherits_no_index_at, inherits_n
 use proto_cache::Accessor;
 pub(crate) use proto_cache::{
     Found, GETTER_SLOTS, ProtoCache, accessor as proto_accessor, accessor_target_at,
-    answered_by_kind, describe, find, inherited, lookup, note_getter_miss, place, record_accessor,
-    watch,
+    accessor_target_ordinary, answered_by_kind, describe, find, inherited, lookup,
+    note_getter_miss, place, record_accessor, watch,
 };
 pub(super) use super::ic_cold::{get_elem_by_name, set_elem_by_name};
 pub(crate) use super::ic_cold::{get_elem_slow, get_prop_ic, read_prop_ic, set_elem_slow, set_prop_ic};
@@ -571,12 +571,26 @@ pub(super) fn typed_length_fill(vm: &mut Vm, id: ObjectId) -> bool {
     }
 }
 
-/// Checks whether `(proto, atom)` currently caches a stateless getter with a direct shortcut.
-/// `describe` has already watched the prototype chain, so epoch checks keep the site sound.
-pub(super) fn fast_native_getter_ready(vm: &Vm, proto: ObjectId, atom: Atom) -> bool {
-    proto_cache::probe_getter(vm, proto, atom)
-        .and_then(Value::as_object)
-        .is_some_and(|callee| super::call::is_fast_getter(vm, callee))
+const FAST_NATIVE_GETTER: u32 = 1;
+const FAST_DV_BYTE_LENGTH: u32 = 2;
+
+/// Classifies a cached stateless getter for `IcKind::TypedLength` metadata (`1` = generic,
+/// `2` = direct `DataView.prototype.byteLength` on `DataView.prototype`).
+pub(super) fn fast_native_getter_tag(vm: &mut Vm, proto: ObjectId, atom: Atom) -> Option<u32> {
+    let (callee, above) = proto_cache::probe_getter_entry(vm, proto, atom)?;
+    let kind = super::call::fast_getter_kind(vm, callee.as_object()?);
+    if kind == 0 {
+        return None;
+    }
+    if kind == 2
+        && !above
+        && Some(proto) == vm.intrinsics.data_view_proto
+        && vm.atoms.resolve(atom) == Some("byteLength")
+    {
+        proto_cache::remember_dv_byte_length(vm, proto);
+        return Some(FAST_DV_BYTE_LENGTH);
+    }
+    Some(FAST_NATIVE_GETTER)
 }
 
 #[inline(always)]
@@ -591,7 +605,24 @@ fn fast_native_getter(vm: &Vm, id: ObjectId, proto: Option<ObjectId>, atom: Atom
 }
 
 #[inline(always)]
-fn read_typed_length_inline(
+fn read_dv_byte_length_words(vm: &Vm, payload: u64, word3: u64, proto: Option<ObjectId>) -> Value {
+    if !proto_cache::dv_byte_length_valid(vm, proto) {
+        return Value::EMPTY;
+    }
+    let is_dv = ((word3 >> 16) & 0xFF) == ObjectKind::TypedArray as u64
+        && ((payload >> 32) as u32 & 0xF) == crate::builtins::typed_array::view::FAST_DATA_VIEW;
+    if is_dv {
+        Value::from_u32((word3 >> 32) as u32)
+    } else {
+        Value::EMPTY
+    }
+}
+
+/// Handles non-packed `DataView.byteLength`, other fast native getters, and typed-array `length`.
+/// Shared by `view_elsewhere` and `pic_typed_length` so wasm-opt keeps it out of `view_elsewhere`.
+#[cold]
+#[inline(never)]
+fn read_typed_length_slow(
     vm: &Vm,
     aux: u32,
     atom: Atom,
@@ -610,12 +641,19 @@ fn read_typed_length_inline(
 
 #[inline(never)]
 fn pic_typed_length(vm: &Vm, entry: &PicEntry, cache: &InlineCache, id: ObjectId) -> Option<Value> {
+    let Some(&[g0, g1]) = vm.heap.cells.get(id.raw() as usize..id.raw() as usize + 2) else {
+        return None;
+    };
     let proto = (entry.aux >> 8 != 0)
-        .then(|| vm.heap.proto_of(id))
+        .then(|| ObjectId::from_raw((g0[0] >> 32) as u32))
         .flatten();
-    answer(read_typed_length_inline(
-        vm, entry.aux, cache.atom, id, proto,
-    ))
+    if entry.aux >> 8 == FAST_DV_BYTE_LENGTH {
+        let value = read_dv_byte_length_words(vm, g1[0], g1[1], proto);
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    answer(read_typed_length_slow(vm, entry.aux, cache.atom, id, proto))
 }
 
 /// Reads what the cell of the object says little about. One call for all of these keeps the
@@ -623,14 +661,21 @@ fn pic_typed_length(vm: &Vm, entry: &PicEntry, cache: &InlineCache, id: ObjectId
 #[inline(never)]
 fn view_elsewhere(vm: &mut Vm, aux: u32, shape: ShapeId, atom: Atom, id: ObjectId) -> Value {
     let kind = aux & 0xFF;
-    let word0 = vm.heap.get_word(id.raw(), 0);
-    let current = ShapeId(word0 as u32);
     if kind == IcKind::TypedLength as u32 {
-        if current != shape {
+        let Some(&[g0, g1]) = vm.heap.cells.get(id.raw() as usize..id.raw() as usize + 2) else {
+            return Value::EMPTY;
+        };
+        if ShapeId(g0[0] as u32) != shape {
             return Value::EMPTY;
         }
-        let proto = ObjectId::from_raw((word0 >> 32) as u32);
-        return read_typed_length_inline(vm, aux, atom, id, proto);
+        let proto = ObjectId::from_raw((g0[0] >> 32) as u32);
+        if aux >> 8 == FAST_DV_BYTE_LENGTH {
+            let value = read_dv_byte_length_words(vm, g1[0], g1[1], proto);
+            if !value.is_empty() {
+                return value;
+            }
+        }
+        return read_typed_length_slow(vm, aux, atom, id, proto);
     }
     if kind == IcKind::Megamorphic as u32 && aux >> 8 != 0 {
         proto_cache::find_by_name(vm, id, atom)

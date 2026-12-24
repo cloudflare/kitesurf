@@ -14,7 +14,8 @@ use super::super::super::call_cold::is_private_atom;
 use super::super::super::dispatch_cold::Resume;
 use super::super::super::frame::{FRAME_IS_TRAP, NO_RESULT};
 use super::super::super::ic::{
-    GETTER_SLOTS, accessor_target_at, note_getter_miss, pic_accessor_slot, proto_accessor,
+    GETTER_SLOTS, accessor_target_at, accessor_target_ordinary, note_getter_miss,
+    pic_accessor_slot, proto_accessor,
 };
 use super::super::super::property::atom_key_value;
 use super::super::super::{Vm, plain_object};
@@ -32,35 +33,46 @@ pub(crate) fn enter_prop_get_fast(
     resume_pc: u32,
 ) -> Option<Resume> {
     let id = obj.as_object()?;
+    if cache.aux != IcKind::Accessor as u32 || cache.slot_or_pic >= GETTER_SLOTS {
+        return enter_prop_other(vm, cache, id, obj, None, u16::from(dest), resume_pc);
+    }
+    let Some(&[g0, g1]) = vm.heap.cells.get(id.raw() as usize..id.raw() as usize + 2) else {
+        return None;
+    };
+    let word0 = g0[0];
+    let kind = (g1[1] >> 16) & 0xFF;
+    if word0 as u32 != cache.shape.0 {
+        return if kind == ObjectKind::Proxy as u64 {
+            enter_prop_other(vm, cache, id, obj, None, u16::from(dest), resume_pc)
+        } else {
+            None
+        };
+    }
+    if kind != ObjectKind::Ordinary as u64 {
+        return enter_prop_other(vm, cache, id, obj, None, u16::from(dest), resume_pc);
+    }
     let limit = vm.heap.call_limit();
     let depth = vm.frames.len();
     let caller = vm.frames.last()?;
     if depth >= caller.call_depth(limit) {
         return None;
     }
-    let header = vm.heap.header(id);
-    if cache.aux == IcKind::Accessor as u32
-        && cache.slot_or_pic < GETTER_SLOTS
-        && header.shape == cache.shape
-    {
-        let Some(target) = accessor_target_at(vm, header, id, cache.atom, cache.slot_or_pic, false)
-        else {
-            note_getter_miss(vm);
-            return None;
-        };
-        return Some(push_accessor(
-            vm,
-            &target,
-            obj,
-            None,
-            u16::from(dest),
-            resume_pc,
-        ));
-    }
-    if header.kind == ObjectKind::Proxy {
-        return enter_proxy_get(vm, obj, header.payload as u32, cache.atom, dest, resume_pc);
-    }
-    enter_multi_accessor(vm, cache, header, id, obj, None, u16::from(dest), resume_pc)
+    let base = caller.reg_end as usize;
+    let Some(target) =
+        accessor_target_ordinary(vm, word0, id, cache.atom, cache.slot_or_pic, false)
+    else {
+        note_getter_miss(vm);
+        return None;
+    };
+    Some(push_accessor_known(
+        vm,
+        &target,
+        obj,
+        None,
+        u16::from(dest),
+        base,
+        resume_pc,
+    ))
 }
 
 /// Enters a cached JS setter from `SetPropIc`, returning `None` on any miss or global target
@@ -77,6 +89,54 @@ pub(crate) fn enter_prop_set_fast(
     if vm.global_object == Some(id) {
         return None;
     }
+    if cache.aux != IcKind::Accessor as u32 || cache.slot_or_pic >= GETTER_SLOTS {
+        return enter_prop_other(vm, cache, id, target_val, Some(value), NO_RESULT, resume_pc);
+    }
+    let Some(&[g0, g1]) = vm.heap.cells.get(id.raw() as usize..id.raw() as usize + 2) else {
+        return None;
+    };
+    let word0 = g0[0];
+    let kind = (g1[1] >> 16) & 0xFF;
+    if word0 as u32 != cache.shape.0 {
+        return None;
+    }
+    if kind != ObjectKind::Ordinary as u64 {
+        return enter_prop_other(vm, cache, id, target_val, Some(value), NO_RESULT, resume_pc);
+    }
+    let limit = vm.heap.call_limit();
+    let depth = vm.frames.len();
+    let caller = vm.frames.last()?;
+    if depth >= caller.call_depth(limit) {
+        return None;
+    }
+    let base = caller.reg_end as usize;
+    let Some(target) = accessor_target_ordinary(vm, word0, id, cache.atom, cache.slot_or_pic, true)
+    else {
+        note_getter_miss(vm);
+        return None;
+    };
+    Some(push_accessor_known(
+        vm,
+        &target,
+        target_val,
+        Some(value),
+        NO_RESULT,
+        base,
+        resume_pc,
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn enter_prop_other(
+    vm: &mut Vm,
+    cache: &InlineCache,
+    id: ObjectId,
+    obj: Value,
+    argument: Option<Value>,
+    dest: u16,
+    resume_pc: u32,
+) -> Option<Resume> {
     let limit = vm.heap.call_limit();
     let depth = vm.frames.len();
     let caller = vm.frames.last()?;
@@ -88,30 +148,26 @@ pub(crate) fn enter_prop_set_fast(
         && cache.slot_or_pic < GETTER_SLOTS
         && header.shape == cache.shape
     {
-        let Some(target) = accessor_target_at(vm, header, id, cache.atom, cache.slot_or_pic, true)
+        let is_setter = argument.is_some();
+        let Some(target) =
+            accessor_target_at(vm, header, id, cache.atom, cache.slot_or_pic, is_setter)
         else {
             note_getter_miss(vm);
             return None;
         };
-        return Some(push_accessor(
-            vm,
-            &target,
-            target_val,
-            Some(value),
-            NO_RESULT,
-            resume_pc,
-        ));
+        return Some(push_accessor(vm, &target, obj, argument, dest, resume_pc));
     }
-    enter_multi_accessor(
-        vm,
-        cache,
-        header,
-        id,
-        target_val,
-        Some(value),
-        NO_RESULT,
-        resume_pc,
-    )
+    if argument.is_none() && header.kind == ObjectKind::Proxy {
+        return enter_proxy_get(
+            vm,
+            obj,
+            header.payload as u32,
+            cache.atom,
+            dest as u8,
+            resume_pc,
+        );
+    }
+    enter_multi_accessor(vm, cache, header, id, obj, argument, dest, resume_pc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -162,6 +218,19 @@ fn push_accessor(
     resume_pc: u32,
 ) -> Resume {
     let base = vm.register_top();
+    push_accessor_known(vm, target, object, argument, dest, base, resume_pc)
+}
+
+#[inline(always)]
+fn push_accessor_known(
+    vm: &mut Vm,
+    target: &Target,
+    object: Value,
+    argument: Option<Value>,
+    dest: u16,
+    base: usize,
+    resume_pc: u32,
+) -> Resume {
     if let Some(caller) = vm.frames.last_mut() {
         caller.pc = resume_pc;
     }

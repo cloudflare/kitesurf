@@ -827,8 +827,8 @@ fn answer(
             }
         }
         Shortcut::TO_FIXED => date_string::to_fixed_short(vm, this, first),
-        Shortcut::DV_GET_F64 => date_string::dv_get_f64(vm, this, first, second, count),
-        Shortcut::DV_SET_F64 => date_string::dv_set_f64(vm, window, this, first, second, count),
+        Shortcut::DV_GET_F64 => data_view::dv_get_f64(vm, this, first, second, count),
+        Shortcut::DV_SET_F64 => data_view::dv_set_f64(vm, window, this, first, second, count),
         Shortcut::TO_LOWER_CASE => date_string::string_case(vm, this, false),
         Shortcut::TO_UPPER_CASE => date_string::string_case(vm, this, true),
         Shortcut::REPLACE => date_string::string_replace(vm, this, first, second),
@@ -886,8 +886,9 @@ fn unit_at(vm: &mut Vm, id: StringId, index: i32) -> Option<u16> {
     }
 }
 
+mod data_view;
 mod date_string;
-pub(crate) use date_string::{is_fast_getter, run_fast_getter};
+pub(crate) use date_string::{fast_getter_kind, run_fast_getter};
 
 /// A proxy is an array if its target is one, and only the host knows about its own objects.
 /// Both can also throw, which `Value::EMPTY` leaves to the function itself.
