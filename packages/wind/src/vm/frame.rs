@@ -388,3 +388,122 @@ impl CallFrame {
         if self.is_wide() { 0 } else { limit }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval_fresh;
+
+    #[test]
+    fn packed_mutators_preserve_sibling_fields() {
+        let mut frame = CallFrame::new(
+            ChunkId::new(NonZeroU32::new(7).unwrap()),
+            ObjectId::new(NonZeroU32::new(11).unwrap()),
+            0x1234_5678,
+            0x89ab_cdef,
+            0x4321,
+            0x2468,
+            FRAME_IS_STRICT | FRAME_IS_CONSTRUCT,
+            0x1357,
+            0xdead_beef,
+            0x55aa_33cc,
+            0x1020,
+            0x3040,
+        );
+        let fixed = |frame: &CallFrame| {
+            assert_eq!(frame.chunk().0.get(), 7);
+            assert_eq!(frame.closure().raw(), 11);
+            assert_eq!(frame.upvals(), 0x1020);
+            assert_eq!(frame.body(), 0x3040);
+        };
+        frame.set_pc(0xfeed_face);
+        assert_eq!(frame.pc(), 0xfeed_face);
+        assert_eq!(frame.upvals_len(), 0x55aa_33cc);
+        assert_eq!(frame.reg_base(), 0x89ab_cdef);
+        fixed(&frame);
+        frame.set_pc_with_upvals_len(42, 0x55aa_33cc);
+        assert_eq!(frame.pc(), 42);
+        assert_eq!(frame.upvals_len(), 0x55aa_33cc);
+        assert_eq!(frame.reg_base(), 0x89ab_cdef);
+        fixed(&frame);
+        frame.add_flags(FRAME_HAS_PARKED);
+        assert_eq!(
+            frame.flags(),
+            FRAME_IS_STRICT | FRAME_IS_CONSTRUCT | FRAME_HAS_PARKED
+        );
+        assert_eq!(frame.reg_base(), 0x89ab_cdef);
+        assert_eq!(frame.ret_dst(), 0x4321);
+        fixed(&frame);
+        frame.clear_flags(FRAME_IS_CONSTRUCT);
+        assert_eq!(frame.flags(), FRAME_IS_STRICT | FRAME_HAS_PARKED);
+        assert_eq!(frame.reg_base(), 0x89ab_cdef);
+        assert_eq!(frame.ret_dst(), 0x4321);
+        fixed(&frame);
+        frame.set_ret_dst(NO_RESULT);
+        assert_eq!(frame.ret_dst(), NO_RESULT);
+        assert_eq!(frame.reg_base(), 0x89ab_cdef);
+        assert_eq!(frame.flags(), FRAME_IS_STRICT | FRAME_HAS_PARKED);
+        fixed(&frame);
+        frame.set_reg_end(999);
+        assert_eq!(frame.reg_end(), 999);
+        assert_eq!(frame.argc(), 0x2468);
+        assert_eq!(frame.cold_idx(), 0x1357);
+        fixed(&frame);
+        frame.set_cold_idx(u16::MAX);
+        assert_eq!(frame.cold_idx(), u16::MAX);
+        assert_eq!(frame.reg_end(), 999);
+        assert_eq!(frame.argc(), 0x2468);
+        assert_eq!(frame.pc(), 42);
+        assert_eq!(frame.upvals_len(), 0x55aa_33cc);
+        fixed(&frame);
+    }
+
+    #[test]
+    fn packed_frames_and_active_code_across_calls_rewinds_generators_and_throws() {
+        let first = eval_fresh(
+            r#"(() => {
+              function leaf(x) { return x * 2 + 1; }
+              function mid(x) { return leaf(x) + leaf(x + 1); }
+              const obj = {
+                v: 10,
+                get g() { return this.v + 3; },
+                set g(n) { this.v = n * 2; },
+                m(a) { return this.g + a; },
+              };
+              obj.g = 7;
+              const mapped = [1, 2, 3].map((x, i) => mid(x) + obj.m(i));
+              function* seq(n) { for (let i = 0; i < n; i++) yield i * 10; }
+              let gsum = 0;
+              for (const x of seq(5)) gsum += x + leaf(1);
+              let caught = '';
+              try {
+                (function boom(k) {
+                  if (k === 0) throw new TypeError('hit');
+                  return boom(k - 1);
+                })(4);
+              } catch (e) {
+                caught = e.name + ':' + e.message;
+              }
+              return [mapped.join(','), gsum, caught].join('|');
+            })()"#,
+        )
+        .expect("first");
+        assert_eq!(first, "25,30,35|115|TypeError:hit");
+        let second = eval_fresh(
+            r#"(() => {
+              let decls = '';
+              let sum = '0';
+              for (let i = 0; i < 250; i++) {
+                decls += 'let v' + i + ' = ' + i + ';';
+                sum += ' + v' + i;
+              }
+              const wide = new Function('f', decls + 'return f(' + sum + ');');
+              const outer = 100;
+              function addOuter(x) { return x + outer; }
+              return wide(addOuter);
+            })()"#,
+        )
+        .expect("second");
+        assert_eq!(second, "31225");
+    }
+}

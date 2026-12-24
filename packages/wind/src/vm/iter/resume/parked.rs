@@ -99,7 +99,7 @@ impl SavedPin {
     }
 
     #[inline(always)]
-    fn to_pin(self) -> Pin {
+    fn to_pin(self, code: usize) -> Pin {
         #[cfg(target_pointer_width = "32")]
         let (body, regs, upvals, upvals_len) = (
             self.body_regs as u32 as usize,
@@ -109,7 +109,7 @@ impl SavedPin {
         );
         #[cfg(not(target_pointer_width = "32"))]
         let (body, regs, upvals, upvals_len) = (self.body, self.regs, self.upvals, self.upvals_len);
-        crate::vm::slot::set_active_frame(body, upvals, upvals_len);
+        crate::vm::slot::set_active_frame(body, code, upvals, upvals_len);
         Pin {
             regs: core::ptr::with_exposed_provenance_mut(regs),
         }
@@ -128,6 +128,7 @@ pub(crate) struct ParkedSlot {
     expected_next: u64,
     caller_iter_ipc: usize,
     caller_pc: usize,
+    caller_code_start: usize,
     gen_pc: usize,
     gen_code_start: usize,
     caller_pin: SavedPin,
@@ -147,6 +148,7 @@ impl ParkedSlot {
             expected_next: 0,
             caller_iter_ipc: 0,
             caller_pc: 0,
+            caller_code_start: 0,
             gen_pc: 0,
             gen_code_start: 0,
             caller_pin: SavedPin::ZERO,
@@ -192,12 +194,12 @@ impl ParkedSlot {
 
     #[inline(always)]
     pub(crate) fn caller_pin(&self) -> Pin {
-        self.caller_pin.to_pin()
+        self.caller_pin.to_pin(self.caller_code_start)
     }
 
     #[inline(always)]
     pub(crate) fn gen_pin(&self) -> Pin {
-        self.gen_pin.to_pin()
+        self.gen_pin.to_pin(self.gen_code_start)
     }
 
     #[inline(always)]
@@ -306,6 +308,7 @@ pub(super) fn park_on_stack(
         expected_next: 0,
         caller_iter_ipc: 0,
         caller_pc: 0,
+        caller_code_start: 0,
         gen_pc: gen_code_start.wrapping_add((instr_pc as usize + 2) * size_of::<u32>()),
         gen_code_start,
         caller_pin: SavedPin::ZERO,
@@ -477,6 +480,7 @@ fn park_first(vm: &mut Vm, word: u32, value: Value, ipc: *const u32) -> Option<N
         expected_next: Value::from_object(gen_next).to_bits(),
         caller_iter_ipc,
         caller_pc,
+        caller_code_start: caller_code.expose_provenance(),
         gen_pc,
         gen_code_start,
         caller_pin,
