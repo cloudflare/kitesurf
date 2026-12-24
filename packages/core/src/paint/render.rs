@@ -634,15 +634,16 @@ fn scroll_to_rows(doc: &mut WaveDoc, x: f32, rows: (f32, f32)) {
     // This comes before the page moves, because a capture moves it back. A hit test then reads the
     // lines that are on screen, and shapes none.
     layout.evict_far_text();
-    layout.set_page_scroll(x, rows.0);
     let keep = layout.inline_keep_extent();
     let extent = keep.map_or(rows, |keep| (keep.0.min(rows.0), keep.1.max(rows.1)));
-    layout.set_inline_keep_extent(Some(extent));
+    layout.set_scroll_and_keep_extent(x, rows.0, Some(extent));
+    let mut fragments_changed = false;
     if layout.auto_visibility_changed() {
+        fragments_changed = true;
         layout.layout_document_incremental(dom, text);
     }
-    layout.ensure_visible_inline_shaped(dom, text);
-    layout.set_inline_keep_extent(keep);
+    fragments_changed |= layout.ensure_visible_inline_shaped(dom, text) > 0;
+    layout.finish_scroll_frame(keep, fragments_changed);
 }
 
 /// Shape the text in the document `rows` of a clip that starts at `x`. One on the screen takes what

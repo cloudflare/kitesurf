@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::f64::consts::SQRT_2;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyrender::{
@@ -285,7 +286,7 @@ fn resolve_form_font(doc: &WaveDoc, node: Option<NodeId>, sample: Option<char>) 
 struct ActivePart {
     node: Option<NodeId>,
     scene_part_emitted: bool,
-    mask: Option<MaskSpec>,
+    mask: Option<Rc<MaskSpec>>,
 }
 
 /// The image that a hash stands for.
@@ -354,6 +355,8 @@ pub(crate) struct WaveRecordingSink<'a> {
     pending_layer_filter: Option<Arc<anyrender::Filter>>,
     part_stack: Vec<ActivePart>,
     mask_ancestors: FxHashMap<NodeId, Option<NodeId>>,
+    /// Resolved masks per masked ancestor, valid while this sink records one frame.
+    mask_specs: FxHashMap<NodeId, Option<Rc<MaskSpec>>>,
     mask_layer_depth: u32,
     shaper: Shaper,
     shaped: ShapedBuffer,
@@ -378,6 +381,8 @@ pub(crate) struct WaveRecordingSink<'a> {
     /// coordinates. No font index or finite weight bits reach `u32::MAX`.
     coords_cache: [CoordsEntry; COORDS_CACHE_ENTRIES],
     coords_next: usize,
+    /// Resolved text fill colours per part node: (text colour, -webkit-text-fill-color).
+    glyph_colors: FxHashMap<NodeId, (Rgba8, Rgba8)>,
 }
 
 const COORDS_CACHE_ENTRIES: usize = 4;
@@ -399,6 +404,7 @@ impl<'a> WaveRecordingSink<'a> {
             pending_layer_filter: None,
             part_stack: Vec::new(),
             mask_ancestors: FxHashMap::default(),
+            mask_specs: FxHashMap::default(),
             mask_layer_depth: 0,
             shaper: Shaper::new(),
             shaped: ShapedBuffer::default(),
@@ -420,6 +426,7 @@ impl<'a> WaveRecordingSink<'a> {
                 coords: smallvec::SmallVec::new(),
             }),
             coords_next: 0,
+            glyph_colors: FxHashMap::default(),
         }
     }
 
@@ -487,6 +494,10 @@ impl<'a> WaveRecordingSink<'a> {
         let mut current = Some(node);
         let mut found = None;
         while let Some(id) = current {
+            if let Some(&cached) = self.mask_ancestors.get(&id) {
+                found = cached;
+                break;
+            }
             let has_mask = doc
                 .dom
                 .with_computed_style(id, effects_replaced::has_mask_image)
@@ -501,8 +512,18 @@ impl<'a> WaveRecordingSink<'a> {
         found
     }
 
-    fn part_mask_for(&mut self, node: NodeId) -> Option<MaskSpec> {
+    fn part_mask_for(&mut self, node: NodeId) -> Option<Rc<MaskSpec>> {
         let masked = self.masked_ancestor(node)?;
+        if let Some(cached) = self.mask_specs.get(&masked) {
+            return cached.clone();
+        }
+        let spec = self.compute_part_mask(masked).map(Rc::new);
+        self.mask_specs.insert(masked, spec.clone());
+        spec
+    }
+
+    /// The mask of one masked ancestor, the same for every descendant part that asks for it.
+    fn compute_part_mask(&self, masked: NodeId) -> Option<MaskSpec> {
         let doc = self.doc;
         let view = doc.layout.view();
         let border_rect = view
@@ -547,7 +568,7 @@ impl<'a> WaveRecordingSink<'a> {
         &mut self,
         node: Option<NodeId>,
         scene_part_emitted: bool,
-        mask: Option<MaskSpec>,
+        mask: Option<Rc<MaskSpec>>,
     ) {
         if let Some(spec) = &mask {
             self.push_scene_layer(
@@ -571,30 +592,40 @@ impl<'a> WaveRecordingSink<'a> {
         self.part_stack.iter().any(|part| part.node.is_none())
     }
 
-    fn glyph_fill_color_at(doc: &WaveDoc, id: NodeId, fallback: Rgba8) -> Option<Rgba8> {
-        doc.dom.with_computed_style(id, |cv| {
-            let text = cv.get_inherited_text();
-            let normal = wave_paint::style_extract::absolute_to_rgba8(&text.color);
-            // A caller-chosen colour (placeholder, shadow, mask) keeps its RGB.
-            if fallback.0[..3] != normal.0[..3] {
-                return fallback;
+    fn glyph_fill_color_at(&mut self, id: NodeId, fallback: Rgba8) -> Option<Rgba8> {
+        let doc = self.doc;
+        let cached = self.glyph_colors.get(&id).copied();
+        let (normal, resolved) = match cached {
+            Some(colors) => colors,
+            None => {
+                let colors = doc.dom.with_computed_style(id, |cv| {
+                    let text = cv.get_inherited_text();
+                    let normal = wave_paint::style_extract::absolute_to_rgba8(&text.color);
+                    let resolved = wave_paint::style_extract::resolve_color(
+                        &text._webkit_text_fill_color,
+                        &text.color,
+                    );
+                    (normal, resolved)
+                })?;
+                self.glyph_colors.insert(id, colors);
+                colors
             }
-            let resolved = wave_paint::style_extract::resolve_color(
-                &text._webkit_text_fill_color,
-                &text.color,
-            );
-            apply_fallback_alpha(fallback, normal, resolved)
-        })
+        };
+        // A caller-chosen colour (placeholder, shadow, mask) keeps its RGB.
+        if fallback.0[..3] != normal.0[..3] {
+            return Some(fallback);
+        }
+        Some(apply_fallback_alpha(fallback, normal, resolved))
     }
 
-    fn glyph_fill_color(&self, fallback: Rgba8) -> Rgba8 {
+    fn glyph_fill_color(&mut self, fallback: Rgba8) -> Rgba8 {
         if self.mask_layer_depth > 0 || self.is_in_pseudo() {
             return fallback;
         }
         let Some(node) = self.part_stack.last().and_then(|part| part.node) else {
             return fallback;
         };
-        if let Some(color) = Self::glyph_fill_color_at(self.doc, node, fallback) {
+        if let Some(color) = self.glyph_fill_color_at(node, fallback) {
             return color;
         }
         self.glyph_fill_color_ancestor(node, fallback)
@@ -603,11 +634,11 @@ impl<'a> WaveRecordingSink<'a> {
     /// Only a part whose own node has no computed style walks up the tree.
     #[cold]
     #[inline(never)]
-    fn glyph_fill_color_ancestor(&self, node: NodeId, fallback: Rgba8) -> Rgba8 {
+    fn glyph_fill_color_ancestor(&mut self, node: NodeId, fallback: Rgba8) -> Rgba8 {
         let doc = self.doc;
         let mut current = doc.links(node).and_then(|links| links.parent);
         while let Some(id) = current {
-            if let Some(color) = Self::glyph_fill_color_at(doc, id, fallback) {
+            if let Some(color) = self.glyph_fill_color_at(id, fallback) {
                 return color;
             }
             current = doc.links(id).and_then(|links| links.parent);
@@ -1999,7 +2030,7 @@ impl PaintSink for WaveRecordingSink<'_> {
             return;
         };
         if let Some(spec) = &active.mask {
-            effects_replaced::paint_mask_layers(self, spec);
+            effects_replaced::paint_mask_layers(self, spec.as_ref());
             self.scene.pop_layer();
         }
         if active.scene_part_emitted {
@@ -2010,7 +2041,10 @@ impl PaintSink for WaveRecordingSink<'_> {
     // No node goes on the stack: glyphs would take the fill of `origin`, and a scene part
     // would report the pseudo-element's box as the element.
     fn begin_pseudo(&mut self, origin: NodeId, mask: Option<MaskSpec>) {
-        let mask = mask.or_else(|| self.part_mask_for(origin));
+        let mask = match mask {
+            Some(spec) => Some(Rc::new(spec)),
+            None => self.part_mask_for(origin),
+        };
         self.push_active_part(None, false, mask);
     }
 

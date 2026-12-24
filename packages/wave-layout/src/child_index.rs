@@ -258,7 +258,11 @@ fn band(
     ancestor_transformed: bool,
     has_transforms: bool,
 ) -> (f32, f32, bool) {
-    let transformed = ancestor_transformed || (has_transforms && has_transform(tree, id));
+    // A transformed ancestor already makes the whole subtree unbounded, whatever the ink is.
+    if ancestor_transformed {
+        return (f32::NEG_INFINITY, f32::INFINITY, true);
+    }
+    let transformed = has_transforms && tree.transform(id).is_some();
     let border = fragment.border_rect;
     let ink = fragment.ink_overflow(tree);
     let plain =
@@ -281,8 +285,7 @@ fn band(
 }
 
 /// Band offsets for a fragment whose ink overflow reaches past its own border box.
-#[cold]
-#[inline(never)]
+#[inline]
 fn extent(ink: PhysicalRect, border: PhysicalRect) -> (f32, f32) {
     if ink.width <= 0.0 || ink.height <= 0.0 {
         (0.0, border.height)
@@ -291,12 +294,6 @@ fn extent(ink: PhysicalRect, border: PhysicalRect) -> (f32, f32) {
     } else {
         (ink.y, ink.height)
     }
-}
-
-#[cold]
-#[inline(never)]
-fn has_transform(tree: &FragmentTree, id: FragmentId) -> bool {
-    tree.transform(id).is_some()
 }
 
 struct Frame {

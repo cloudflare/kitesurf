@@ -160,6 +160,8 @@ pub struct LayoutEngine {
     auto_pending: bool,
     /// Reusable buffer for `compute_auto_skipped`.
     auto_scratch: FxHashSet<NodeId>,
+    /// Reused answers of the auto-visibility band test for one scroll state.
+    auto_band: AutoBandCache,
     laid_out_with: Option<restyle::LayoutInputs>,
     text_left: usize,
     /// Dead line storage that print eviction has not compacted yet.
@@ -323,6 +325,52 @@ impl FragmentBits {
     }
 }
 
+/// Per-fragment answers of the `content-visibility: auto` band test at one scroll state.
+#[derive(Debug, Default)]
+struct AutoBandCache {
+    scroll: Option<ScrollState>,
+    /// 0 unknown, 1 outside the band, 2 inside it, indexed by fragment index.
+    hits: Vec<u8>,
+}
+
+impl AutoBandCache {
+    /// Keep the answers only for the same scroll, then make room for `slots` fragments.
+    fn prepare(&mut self, scroll: &ScrollState, slots: usize) {
+        if self.scroll.as_ref() != Some(scroll) {
+            self.scroll = Some(scroll.clone());
+            self.hits.clear();
+        }
+        self.hits.resize(slots, 0);
+    }
+
+    fn clear(&mut self) {
+        self.scroll = None;
+        self.hits.clear();
+    }
+
+    /// Whether `frag`'s border box reaches the band, remembering the answer for this scroll.
+    fn in_band(
+        &mut self,
+        tree: &FragmentTree,
+        frag: FragmentId,
+        scroll: &ScrollState,
+        band: (f32, f32),
+    ) -> bool {
+        let index = frag.index() as usize;
+        if let Some(&known) = self.hits.get(index) {
+            if known != 0 {
+                return known == 2;
+            }
+        }
+        let reaches = crate::query::absolute_border_rect(tree, frag, scroll)
+            .is_some_and(|rect| intersects_range(rect.y, rect.height, band));
+        if let Some(slot) = self.hits.get_mut(index) {
+            *slot = if reaches { 2 } else { 1 };
+        }
+        reaches
+    }
+}
+
 /// State the old layout engine needs for the tail of a pass that the sweep did not finish.
 struct OldPass<'a> {
     doc: &'a Document,
@@ -476,7 +524,11 @@ impl LayoutEngine {
 
     /// Fill `skipped` with the `content-visibility: auto` elements whose border boxes lie
     /// outside the band around the scroll position: 1.5 viewport heights above it and 2.5 below.
-    fn compute_auto_skipped(&self, skipped: &mut FxHashSet<NodeId>) {
+    fn compute_auto_skipped(
+        &self,
+        skipped: &mut FxHashSet<NodeId>,
+        mut band_cache: Option<&mut AutoBandCache>,
+    ) {
         skipped.clear();
         let height = self.fragments.viewport().height.max(1.0);
         let band = (-1.5 * height, 2.5 * height);
@@ -495,9 +547,11 @@ impl LayoutEngine {
                     relevant = true;
                     break;
                 }
-                let in_band =
-                    crate::query::absolute_border_rect(&self.fragments, frag, &self.scroll)
-                        .is_some_and(|rect| intersects_range(rect.y, rect.height, band));
+                let in_band = match band_cache.as_mut() {
+                    Some(cache) => cache.in_band(&self.fragments, frag, &self.scroll, band),
+                    None => crate::query::absolute_border_rect(&self.fragments, frag, &self.scroll)
+                        .is_some_and(|rect| intersects_range(rect.y, rect.height, band)),
+                };
                 if in_band {
                     relevant = true;
                     break;
@@ -511,6 +565,11 @@ impl LayoutEngine {
 
     /// Recompute the skipped `auto` set and return whether it changed.
     fn refresh_auto_skipped(&mut self) -> bool {
+        self.auto_band.clear();
+        self.refresh_auto_skipped_with(None)
+    }
+
+    fn refresh_auto_skipped_with(&mut self, band_cache: Option<&mut AutoBandCache>) -> bool {
         if self.boxes.auto_nodes().is_empty() || self.inline_eviction_disabled {
             if self.auto_skipped.is_empty() {
                 return false;
@@ -520,7 +579,7 @@ impl LayoutEngine {
             return true;
         }
         let mut next = std::mem::take(&mut self.auto_scratch);
-        self.compute_auto_skipped(&mut next);
+        self.compute_auto_skipped(&mut next, band_cache);
         if next == self.auto_skipped {
             self.auto_scratch = next;
             return false;
@@ -1200,6 +1259,46 @@ impl LayoutEngine {
             self.scroll.set(root, PhysicalPoint { x, y });
         }
         self.recheck_auto_visibility()
+    }
+
+    /// Move the scroll and keep extent for one frame and recheck auto visibility once, keeping
+    /// the band answers for `finish_scroll_frame`.
+    pub fn set_scroll_and_keep_extent(
+        &mut self,
+        x: f32,
+        y: f32,
+        extent: Option<(f32, f32)>,
+    ) -> bool {
+        if let Some(root) = self.fragments.root() {
+            self.scroll.set(root, PhysicalPoint { x, y });
+        }
+        self.inline_keep_extent = extent;
+        self.auto_band.clear();
+        self.auto_band
+            .prepare(&self.scroll, self.fragments.slot_count());
+        let mut cache = std::mem::take(&mut self.auto_band);
+        let changed = self.refresh_auto_skipped_with(Some(&mut cache));
+        self.auto_band = cache;
+        changed
+    }
+
+    /// Restore the keep extent after a frame and recheck auto visibility, reusing the band
+    /// answers of `set_scroll_and_keep_extent` while the fragments did not change.
+    pub fn finish_scroll_frame(
+        &mut self,
+        extent: Option<(f32, f32)>,
+        fragments_changed: bool,
+    ) -> bool {
+        self.inline_keep_extent = extent;
+        if fragments_changed {
+            self.auto_band.clear();
+        }
+        self.auto_band
+            .prepare(&self.scroll, self.fragments.slot_count());
+        let mut cache = std::mem::take(&mut self.auto_band);
+        let changed = self.refresh_auto_skipped_with(Some(&mut cache));
+        self.auto_band = cache;
+        changed
     }
 
     /// Re-shape evicted inline blocks that intersect the current visible band. Finding them visits
