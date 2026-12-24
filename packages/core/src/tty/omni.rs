@@ -3,8 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Draws and manages the terminal browser's URL bar, navigation controls, and loading state.
-
-use wasm_bindgen::prelude::*;
+#![cfg(test)]
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -64,7 +63,6 @@ pub enum Hit {
     Url,
 }
 
-#[wasm_bindgen]
 pub struct Omni {
     url: String,
     can_back: bool,
@@ -77,9 +75,7 @@ pub struct Omni {
     painted_while_loading: bool,
 }
 
-#[wasm_bindgen]
 impl Omni {
-    #[wasm_bindgen(constructor)]
     pub fn new(url: &str) -> Self {
         Omni {
             url: url.to_string(),
@@ -94,7 +90,6 @@ impl Omni {
         }
     }
 
-    #[wasm_bindgen(js_name = "notePainted")]
     pub fn note_painted(&mut self) {
         if self.loading {
             self.painted_while_loading = true;
@@ -123,7 +118,6 @@ impl Omni {
         true
     }
 
-    #[wasm_bindgen(js_name = "renderRule")]
     pub fn render_rule(&self, cols: usize) -> String {
         let area = Rect::new(0, 0, cols.min(u16::MAX as usize) as u16, 1);
         let mut buf = Buffer::empty(area);
@@ -141,48 +135,18 @@ impl Omni {
         changed
     }
 
-    pub fn clear_hover(&mut self) -> bool {
-        let had = self.hover.is_some();
-        self.hover = None;
-        had
-    }
-
-    #[wasm_bindgen(js_name = "hitName")]
     pub fn hit_name(&self, col: usize, cols: usize) -> String {
         name_of(self.hit(col, cols))
     }
 
-    #[wasm_bindgen(js_name = "isEditing")]
     pub fn is_editing(&self) -> bool {
         self.editing.is_some()
     }
 
-    #[wasm_bindgen(js_name = "currentUrl")]
-    pub fn current_url(&self) -> &str {
-        &self.url
-    }
-
-    #[wasm_bindgen(js_name = "canBack")]
-    pub fn can_back(&self) -> bool {
-        self.can_back
-    }
-
-    #[wasm_bindgen(js_name = "canForward")]
-    pub fn can_forward(&self) -> bool {
-        self.can_fwd
-    }
-
-    #[wasm_bindgen(js_name = "isLoading")]
-    pub fn is_loading(&self) -> bool {
-        self.loading
-    }
-
-    #[wasm_bindgen(js_name = "setLoading")]
     pub fn set_loading(&mut self, v: bool) {
         self.apply_loading(v);
     }
 
-    #[wasm_bindgen(js_name = "setNav")]
     pub fn set_nav(&mut self, url: &str, can_back: bool, can_fwd: bool, loading: bool) -> bool {
         let changed = url != self.url
             || can_back != self.can_back
@@ -230,17 +194,14 @@ impl Omni {
         }
     }
 
-    #[wasm_bindgen(js_name = "beginEdit")]
     pub fn begin_edit(&mut self) {
         self.editing = Some(Input::new(self.url.clone()));
     }
 
-    #[wasm_bindgen(js_name = "cancelEdit")]
     pub fn cancel_edit(&mut self) {
         self.editing = None;
     }
 
-    #[wasm_bindgen(js_name = "commitEdit")]
     pub fn commit_edit(&mut self) -> Option<String> {
         let buf = self.editing.take()?;
         let buf = buf.value().to_string();
@@ -255,7 +216,6 @@ impl Omni {
         })
     }
 
-    #[wasm_bindgen(js_name = "pushText")]
     pub fn push_text(&mut self, s: &str) {
         for c in s.chars() {
             self.push_char(c);
@@ -270,7 +230,6 @@ impl Omni {
         }
     }
 
-    #[wasm_bindgen(js_name = "pressAt")]
     pub fn press_at(&mut self, col: usize, cols: usize, on_chrome: bool) -> PressOutcome {
         let hit = if on_chrome { self.hit(col, cols) } else { None };
         if hit != Some(Hit::Url) {
@@ -296,7 +255,6 @@ impl Omni {
         }
     }
 
-    #[wasm_bindgen(js_name = "handleKey")]
     pub fn handle_key(&mut self, key: &str, text: &str, alt: bool, ctrl: bool) -> KeyOutcome {
         if self.editing.is_none() {
             return KeyOutcome {
@@ -364,20 +322,6 @@ impl Omni {
         done(true)
     }
 
-    #[wasm_bindgen(js_name = "editText")]
-    pub fn edit_text(&self) -> &str {
-        self.editing.as_ref().map_or("", |i| i.value())
-    }
-
-    #[wasm_bindgen(js_name = "editCursor")]
-    pub fn edit_cursor(&self) -> u32 {
-        self.editing
-            .as_ref()
-            .map(|i| i.visual_cursor() as u32)
-            .unwrap_or(0)
-    }
-
-    #[wasm_bindgen(js_name = "cursorCol")]
     pub fn cursor_col(&self, cols: usize) -> Option<u32> {
         let input = self.editing.as_ref()?;
         let url = Chrome::of(row_area(cols)).url;
@@ -661,45 +605,36 @@ fn name_of(h: Option<Hit>) -> String {
     .to_string()
 }
 
-#[wasm_bindgen]
 pub struct PressOutcome {
     hit: String,
     redraw: bool,
 }
 
-#[wasm_bindgen]
 impl PressOutcome {
-    #[wasm_bindgen(getter)]
     pub fn hit(&self) -> &str {
         &self.hit
     }
 
-    #[wasm_bindgen(getter)]
     pub fn redraw(&self) -> bool {
         self.redraw
     }
 }
 
-#[wasm_bindgen]
 pub struct KeyOutcome {
     handled: bool,
     redraw: bool,
     navigate: Option<String>,
 }
 
-#[wasm_bindgen]
 impl KeyOutcome {
-    #[wasm_bindgen(getter)]
     pub fn handled(&self) -> bool {
         self.handled
     }
 
-    #[wasm_bindgen(getter)]
     pub fn redraw(&self) -> bool {
         self.redraw
     }
 
-    #[wasm_bindgen(getter)]
     pub fn navigate(&self) -> Option<String> {
         self.navigate.clone()
     }

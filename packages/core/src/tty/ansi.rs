@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Terminal cell buffer and ANSI row output with style changes between cells.
+#![cfg(test)]
 
 use std::ops::{Index, IndexMut, Sub};
 

@@ -4,6 +4,7 @@
 
 //! Maps decoded paint scenes, text, and image resources onto terminal cells.
 //! Supplies the cell data used by the ANSI and Kitty rendering paths.
+#![cfg(any(test, feature = "native-host"))]
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1455,12 +1456,6 @@ fn b64(data: &[u8]) -> String {
         });
     }
     o
-}
-
-#[cfg(not(feature = "native-host"))]
-#[wasm_bindgen(js_name = "osc52")]
-pub fn osc52_js(text: &str) -> String {
-    osc52(text)
 }
 
 #[cfg(test)]

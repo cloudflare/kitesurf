@@ -3,8 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Parses terminal keyboard, mouse, and wheel input into page-facing events.
-
-use wasm_bindgen::prelude::*;
+#![cfg(test)]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Mods {
@@ -852,104 +851,4 @@ mod tests {
         assert_eq!(e.len(), 1);
         assert_eq!(as_key(&e[0]).0, "F3");
     }
-}
-
-#[wasm_bindgen(js_name = "decodeTermInput")]
-pub fn decode_term_input_json(buf: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let (events, consumed) = decode(buf);
-    let mut out = String::with_capacity(64 + events.len() * 96);
-    out.push_str("{\"consumed\":");
-    let _ = write!(out, "{consumed}");
-    out.push_str(",\"events\":[");
-    for (i, e) in events.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        match e {
-            Event::Key {
-                key,
-                code,
-                key_code,
-                text,
-                mods,
-                phase,
-                ctrl_char,
-            } => {
-                out.push_str("{\"t\":\"key\",\"key\":");
-                push_json_str(&mut out, key);
-                out.push_str(",\"code\":");
-                push_json_str(&mut out, code);
-                let _ = write!(out, ",\"keyCode\":{key_code},\"text\":");
-                push_json_str(&mut out, text);
-                let _ = write!(
-                    out,
-                    ",\"mods\":{{\"shift\":{},\"alt\":{},\"ctrl\":{},\"meta\":{}}},\"phase\":\"{}\",\"ctrlChar\":",
-                    mods.shift,
-                    mods.alt,
-                    mods.ctrl,
-                    mods.meta,
-                    match phase {
-                        KeyPhase::Press => "press",
-                        KeyPhase::Release => "release",
-                    },
-                );
-                match ctrl_char {
-                    Some(c) => {
-                        let mut buf = [0u8; 4];
-                        push_json_str(&mut out, c.encode_utf8(&mut buf));
-                    }
-                    None => out.push_str("null"),
-                }
-                out.push('}');
-            }
-            Event::Mouse { x, y, phase } => {
-                let _ = write!(
-                    out,
-                    "{{\"t\":\"mouse\",\"x\":{x},\"y\":{y},\"phase\":\"{}\"}}",
-                    match phase {
-                        MousePhase::Down => "down",
-                        MousePhase::Up => "up",
-                        MousePhase::Move => "move",
-                    },
-                );
-            }
-            Event::Wheel { x, y, dir } => {
-                let _ = write!(
-                    out,
-                    "{{\"t\":\"wheel\",\"x\":{x},\"y\":{y},\"dir\":\"{}\"}}",
-                    match dir {
-                        WheelDir::Up => "up",
-                        WheelDir::Down => "down",
-                        WheelDir::Left => "left",
-                        WheelDir::Right => "right",
-                    },
-                );
-            }
-        }
-    }
-    out.push_str("]}");
-    out
-}
-
-fn push_json_str(o: &mut String, s: &str) {
-    o.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let hex = b"0123456789abcdef";
-                let v = c as u32;
-                o.push_str("\\u00");
-                o.push(hex[(v >> 4) as usize & 15] as char);
-                o.push(hex[v as usize & 15] as char);
-            }
-            c => o.push(c),
-        }
-    }
-    o.push('"');
 }

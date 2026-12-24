@@ -3,8 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Defines terminal display modes, image handling, and the mode picker.
-
-use wasm_bindgen::prelude::*;
+#![cfg(test)]
 
 use crate::tty::ansi::{row_to_ansi, Buffer, Color, Modifier, Rect, Style};
 
@@ -285,95 +284,6 @@ impl ModePicker {
             out.push_str(&row_to_ansi(&buf, y));
         }
         out
-    }
-}
-
-fn parse_or_default(slug: &str) -> TermMode {
-    TermMode::from_slug(slug).unwrap_or(TermMode::Ansi)
-}
-
-#[wasm_bindgen]
-pub struct PickResult {
-    handled: bool,
-    redraw: bool,
-    chosen: String,
-}
-
-#[wasm_bindgen]
-impl PickResult {
-    #[wasm_bindgen(getter)]
-    pub fn handled(&self) -> bool {
-        self.handled
-    }
-    #[wasm_bindgen(getter)]
-    pub fn redraw(&self) -> bool {
-        self.redraw
-    }
-    #[wasm_bindgen(getter)]
-    pub fn chosen(&self) -> &str {
-        &self.chosen
-    }
-}
-
-impl From<PickOutcome> for PickResult {
-    fn from(o: PickOutcome) -> Self {
-        PickResult {
-            handled: o.handled,
-            redraw: o.redraw,
-            chosen: o.chosen.map(|m| m.slug().to_string()).unwrap_or_default(),
-        }
-    }
-}
-
-#[wasm_bindgen(js_name = "ModePicker")]
-pub struct JsModePicker {
-    inner: ModePicker,
-}
-
-#[wasm_bindgen(js_class = "ModePicker")]
-impl JsModePicker {
-    #[wasm_bindgen(constructor)]
-    pub fn new(current: &str) -> JsModePicker {
-        JsModePicker {
-            inner: ModePicker::new(parse_or_default(current)),
-        }
-    }
-
-    #[wasm_bindgen(js_name = "isOpen")]
-    pub fn is_open(&self) -> bool {
-        self.inner.is_open()
-    }
-
-    pub fn open(&mut self) {
-        self.inner.open();
-    }
-
-    pub fn close(&mut self) {
-        self.inner.close();
-    }
-
-    #[wasm_bindgen(js_name = "currentSlug")]
-    pub fn current_slug(&self) -> &str {
-        self.inner.current().slug()
-    }
-
-    #[wasm_bindgen(js_name = "setCurrent")]
-    pub fn set_current(&mut self, slug: &str) {
-        self.inner.set_current(parse_or_default(slug));
-    }
-
-    #[wasm_bindgen(js_name = "handleKey")]
-    pub fn handle_key(&mut self, key: &str) -> PickResult {
-        self.inner.handle_key(key).into()
-    }
-
-    #[wasm_bindgen(js_name = "pressAt")]
-    pub fn press_at(&mut self, col: usize, row: usize, cols: usize, rows: usize) -> PickResult {
-        self.inner.press_at(col, row, cols, rows).into()
-    }
-
-    pub fn render(&self, cols: usize, rows: usize) -> String {
-        self.inner.render(cols, rows)
     }
 }
 
