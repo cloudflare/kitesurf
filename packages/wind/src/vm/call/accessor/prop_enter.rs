@@ -7,7 +7,7 @@
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{IcKind, InlineCache};
-use crate::heap::{ObjHeader, ObjectKind};
+use crate::heap::ObjectKind;
 use crate::value::{ObjectId, Value};
 
 use super::super::super::call_cold::is_private_atom;
@@ -60,7 +60,7 @@ pub(crate) fn enter_prop_get_fast(
     if header.kind == ObjectKind::Proxy {
         return enter_proxy_get(vm, obj, header.payload as u32, cache.atom, dest, resume_pc);
     }
-    enter_multi_accessor(vm, cache, header, id, obj, None, u16::from(dest), resume_pc)
+    enter_multi_accessor(vm, cache, id, obj, None, u16::from(dest), resume_pc)
 }
 
 /// Enters a cached JS setter from `SetPropIc`, returning `None` on any miss or global target
@@ -102,23 +102,16 @@ pub(crate) fn enter_prop_set_fast(
             resume_pc,
         ));
     }
-    enter_multi_accessor(
-        vm,
-        cache,
-        header,
-        id,
-        target_val,
-        Some(value),
-        NO_RESULT,
-        resume_pc,
-    )
+    enter_multi_accessor(vm, cache, id, target_val, Some(value), NO_RESULT, resume_pc)
 }
 
+#[cold]
+#[inline(never)]
+#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn enter_multi_accessor(
     vm: &mut Vm,
     cache: &InlineCache,
-    header: ObjHeader,
     id: ObjectId,
     obj: Value,
     argument: Option<Value>,
@@ -128,6 +121,7 @@ fn enter_multi_accessor(
     let kind = cache.aux & 0xFF;
     let is_setter = argument.is_some();
     if kind == IcKind::Polymorphic as u32 {
+        let header = vm.heap.header(id);
         let chunk = vm.frames.last()?.chunk;
         let slot = pic_accessor_slot(vm, chunk, cache.slot_or_pic, header.shape)?;
         let Some(target) = accessor_target_at(vm, header, id, cache.atom, slot, is_setter) else {
@@ -161,22 +155,32 @@ fn push_accessor(
     dest: u16,
     resume_pc: u32,
 ) -> Resume {
-    let base = vm.register_top();
-    if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = resume_pc;
-    }
+    // Read the base and update the caller's pc in one frame lookup.
+    let base = match vm.frames.last_mut() {
+        Some(caller) => {
+            let base = caller.reg_end as usize;
+            caller.pc = resume_pc;
+            base
+        }
+        None => 0,
+    };
     let place = Place {
         ret_dst: dest,
         ..Place::new(base, usize::from(argument.is_some()))
     };
     let frame = start::push(vm, target, place);
-    vm.regs[base] = object;
-    if let Some(arg) = argument {
-        vm.regs[base + 1] = arg;
+    if let Some(register) = vm.regs.get_mut(base) {
+        *register = object;
+    }
+    if let Some(arg) = argument
+        && let Some(register) = vm.regs.get_mut(base + 1)
+    {
+        *register = arg;
     }
     Resume::at_code(vm, &frame, target.code)
 }
 
+#[inline(never)]
 fn enter_proxy_get(
     vm: &mut Vm,
     proxy: Value,
@@ -195,22 +199,40 @@ fn enter_proxy_get(
     let trap = plain_object::read_get_trap(vm, payload, data)??;
     let target = find_plain(vm, trap.as_object()?)?;
     let key_value = atom_key_value(vm, atom);
-    let below = vm.register_top();
+    let below = match vm.frames.last_mut() {
+        Some(caller) => {
+            let below = caller.reg_end as usize;
+            caller.reg_end = (below + NOTE) as u32;
+            caller.pc = resume_pc;
+            below
+        }
+        None => 0,
+    };
     let base = below + NOTE;
-    if let Some(caller) = vm.frames.last_mut() {
-        caller.reg_end = base as u32;
-        caller.pc = resume_pc;
-    }
     let place = Place {
         ret_dst: u16::from(dest),
         flags: FRAME_IS_TRAP,
         ..Place::new(base, 3)
     };
     let frame = start::push(vm, &target, place);
-    if let Some(saved) = vm.regs[below..].first_chunk_mut::<NOTE>() {
-        *saved = [data.target, atom_note(atom), Value::UNDEFINED];
+    // The trap note and the frame's receiver and arguments sit next to each other;
+    // write them with one bounds check instead of two.
+    const SAVED: usize = NOTE + 4;
+    if let Some(saved) = vm
+        .regs
+        .get_mut(below..)
+        .and_then(|registers| registers.first_chunk_mut::<SAVED>())
+    {
+        *saved = [
+            data.target,
+            atom_note(atom),
+            Value::UNDEFINED,
+            data.handler,
+            data.target,
+            key_value,
+            proxy,
+        ];
     }
-    start::pass(vm, base, data.handler, [data.target, key_value, proxy]);
     Some(Resume::at_code(vm, &frame, target.code))
 }
 

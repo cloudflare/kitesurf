@@ -114,39 +114,6 @@ fn run_callback(vm: &mut Vm, host: Host<'_>, callback: Value) -> R<()> {
 }
 
 #[inline(always)]
-fn root_job(vm: &mut Vm, job: Job) {
-    match job.0 {
-        Kind::Callback(callback) => {
-            if callback.is_gc_managed() {
-                vm.root_temp(callback);
-            }
-        }
-        Kind::React {
-            reaction,
-            rejected,
-            result,
-        } => {
-            if result.is_gc_managed() {
-                vm.root_temp(result);
-            }
-            root_reaction(vm, reaction, rejected);
-        }
-        Kind::CallThen {
-            promise,
-            thenable,
-            then,
-        } => {
-            for id in [promise, thenable, then] {
-                vm.root_temp(Value::from_object(id));
-            }
-        }
-        Kind::ReportRejection(promise) => {
-            vm.root_temp(Value::from_object(promise));
-        }
-    }
-}
-
-#[inline(always)]
 fn root_reaction(vm: &mut Vm, reaction: Reaction, rejected: bool) {
     match reaction {
         Reaction::Handlers {
@@ -177,8 +144,8 @@ fn root_reaction(vm: &mut Vm, reaction: Reaction, rejected: bool) {
 #[inline(always)]
 fn root_target(vm: &mut Vm, target: ReactionTarget) {
     match target {
-        ReactionTarget::Nothing => {}
         ReactionTarget::Promise(promise) => vm.root_temp(Value::from_object(promise)),
+        ReactionTarget::Nothing => {}
         ReactionTarget::Functions { resolve, reject } => {
             vm.root_temp(Value::from_object(resolve));
             vm.root_temp(Value::from_object(reject));
@@ -186,17 +153,59 @@ fn root_target(vm: &mut Vm, target: ReactionTarget) {
     }
 }
 
-fn run_job_inner(vm: &mut Vm, host: Host<'_>, job: Job, guarded: bool) -> R<()> {
-    root_job(vm, job);
+// One whole step leaves the work remainder untouched, so only the fuel count moves.
+#[inline(always)]
+fn charge_step(vm: &mut Vm) -> R<()> {
+    if vm.fuel == u64::MAX {
+        return Ok(());
+    }
+    if vm.fuel > 1 {
+        vm.fuel -= 1;
+        return Ok(());
+    }
+    charge_step_slow(vm)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn charge_step_slow(vm: &mut Vm) -> R<()> {
+    vm.charge_work(NATIVE_WORK_PER_STEP)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn run_report_rejection(vm: &mut Vm, host: Host<'_>, promise: ObjectId) -> R<()> {
+    vm.root_temp(Value::from_object(promise));
     vm.safe_point(host);
+    if state::note_unhandled(vm, promise) {
+        host.on_promise_rejection(vm, promise, RejectionOp::Reject);
+    }
+    Ok(())
+}
+
+#[inline]
+fn run_job_inner(vm: &mut Vm, host: Host<'_>, job: Job, guarded: bool) -> R<()> {
     match job.0 {
-        Kind::Callback(callback) => run_callback(vm, host, callback),
+        Kind::Callback(callback) => {
+            if callback.is_gc_managed() {
+                vm.root_temp(callback);
+            }
+            vm.safe_point(host);
+            run_callback(vm, host, callback)
+        }
         Kind::React {
             reaction,
             rejected,
             result,
         } => {
-            vm.charge_work(NATIVE_WORK_PER_STEP)?;
+            if result.is_gc_managed() {
+                vm.root_temp(result);
+            }
+            root_reaction(vm, reaction, rejected);
+            vm.safe_point(host);
+            charge_step(vm)?;
             let outcome = if rejected { Err(result) } else { Ok(result) };
             reactions::run(vm, host, reaction, outcome, guarded)
         }
@@ -205,16 +214,15 @@ fn run_job_inner(vm: &mut Vm, host: Host<'_>, job: Job, guarded: bool) -> R<()> 
             thenable,
             then,
         } => {
-            vm.charge_work(NATIVE_WORK_PER_STEP)?;
+            for id in [promise, thenable, then] {
+                vm.root_temp(Value::from_object(id));
+            }
+            vm.safe_point(host);
+            charge_step(vm)?;
             reactions::call_then(vm, host, promise, thenable, then);
             Ok(())
         }
-        Kind::ReportRejection(promise) => {
-            if state::note_unhandled(vm, promise) {
-                host.on_promise_rejection(vm, promise, RejectionOp::Reject);
-            }
-            Ok(())
-        }
+        Kind::ReportRejection(promise) => run_report_rejection(vm, host, promise),
     }
 }
 

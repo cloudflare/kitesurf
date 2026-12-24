@@ -67,6 +67,9 @@ pub(crate) fn map_get(vm: &mut Vm, payload: u32, key: Value) -> Value {
     let Some(table) = arena.get_raw(payload) else {
         return Value::UNDEFINED;
     };
+    if table.len() == 0 {
+        return Value::UNDEFINED;
+    }
     if !table.is_indexed() {
         return map_get_scan(table, key, strings, bigints);
     }
@@ -79,9 +82,7 @@ pub(crate) fn map_get(vm: &mut Vm, payload: u32, key: Value) -> Value {
     }
 }
 
-#[cold]
-#[inline(never)]
-#[optimize(size)]
+#[inline]
 fn map_get_scan(
     table: &OrderedTable<(Value, Value)>,
     key: Value,
@@ -99,6 +100,9 @@ fn has_in<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
     let Some(table) = arena.get_raw(payload) else {
         return false;
     };
+    if table.len() == 0 {
+        return false;
+    }
     if !table.is_indexed() {
         return scan_has(table, key, strings, bigints);
     }
@@ -110,9 +114,7 @@ fn has_in<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
         .is_some()
 }
 
-#[cold]
-#[inline(never)]
-#[optimize(size)]
+#[inline]
 fn scan_has<E: Entry>(
     table: &OrderedTable<E>,
     key: Value,

@@ -6,7 +6,7 @@ use crate::atom::Atom;
 use crate::builtins::date::cache as date_cache;
 use crate::builtins::regexp;
 use crate::builtins::symbol::SYMBOL_TO_STRING_TAG;
-use crate::builtins::typed_array::view::{buffer_info, buffer_is_immutable, view_parts};
+use crate::builtins::typed_array::view::buffer_info;
 use crate::builtins::typed_array_ops::TypedArrayKind;
 use crate::builtins::{date_math, math_ops, number_ops, string_ops};
 use crate::heap::{FLAG_ERROR, FLAG_TRACE, ObjHeader, ObjectKind};
@@ -139,25 +139,62 @@ pub(super) fn extreme_f64(a: f64, b: f64, smaller: bool) -> Value {
     })
 }
 
-/// Returns the buffer, byte offset, and length of an ordinary in-bounds DataView. `None` leaves
-/// detached, external, resizable, shared, tracking, or out-of-bounds views to the generic path.
-#[inline]
-pub(super) fn fast_data_view(vm: &Vm, this: Value) -> Option<(ObjectId, usize, usize)> {
+// Flag bits mirror builtins/typed_array/view.rs, as integrity.rs does, so the fast path
+// reads one header per object instead of calling the out-of-line accessors.
+const AB_RESIZABLE: u16 = 1 << 8;
+const AB_SHARED: u16 = 1 << 9;
+const AB_GROWABLE: u16 = 1 << 10;
+const VIEW_TRACKING: u16 = 1 << 11;
+const AB_IMMUTABLE: u16 = 1 << 13;
+
+/// Resolved ordinary in-bounds DataView for the fast DataView accessors.
+pub(super) struct FastView {
+    payload: u32,
+    start: usize,
+    length: usize,
+    immutable: bool,
+}
+
+/// Resolves an ordinary in-bounds DataView to its backing store slot, byte offset, and length.
+/// `None` leaves detached, external, resizable, shared, tracking, or out-of-bounds views to the
+/// generic path.
+#[inline(always)]
+pub(super) fn fast_data_view(vm: &Vm, this: Value) -> Option<FastView> {
     let id = this.as_object()?;
-    let parts = view_parts(vm, id)?;
-    if TypedArrayKind::from_code(parts.kind).is_some() || parts.tracking {
+    let view_header = vm.heap.header(id);
+    if view_header.kind != ObjectKind::TypedArray || view_header.flags & VIEW_TRACKING != 0 {
         return None;
     }
-    let info = buffer_info(vm, parts.buffer)?;
-    if info.detached || info.external.is_some() || info.resizable || info.growable || info.shared {
+    let view = vm.heap.typed_arrays.get_raw(view_header.payload as u32)?;
+    if TypedArrayKind::from_code(view.kind).is_some() {
         return None;
     }
-    let start = parts.byte_offset as usize;
-    let length = parts.length as usize;
-    if start.checked_add(length)? > info.len as usize {
+    let buffer = view.buffer?;
+    let buffer_header = vm.heap.header(buffer);
+    if buffer_header.kind != ObjectKind::ArrayBuffer
+        || buffer_header.flags & (AB_RESIZABLE | AB_SHARED | AB_GROWABLE) != 0
+    {
         return None;
     }
-    Some((parts.buffer, start, length))
+    let payload = buffer_header.payload as u32;
+    if vm.heap.external.buffer(payload).is_some() {
+        return None;
+    }
+    let data = vm.heap.array_buffers.get_raw(payload)?;
+    if data.is_detached() {
+        return None;
+    }
+    let start = view.byte_offset as usize;
+    let length = view.length as usize;
+    if start.checked_add(length)? > data.len() {
+        return None;
+    }
+    Some(FastView {
+        payload,
+        start,
+        length,
+        immutable: buffer_header.flags & AB_IMMUTABLE != 0,
+    })
 }
 
 /// Converts an offset that is already a number without calling any conversion code. Non-numbers
@@ -182,30 +219,25 @@ pub(super) fn fast_dv_offset(value: Value) -> Option<u32> {
 /// `Value::EMPTY` leaves every other case to the built-in function.
 #[inline(never)]
 pub(super) fn dv_get_f64(vm: &Vm, this: Value, first: Value, second: Value, count: usize) -> Value {
-    let Some((buffer, start, length)) = fast_data_view(vm, this) else {
+    let Some(view) = fast_data_view(vm, this) else {
         return Value::EMPTY;
     };
     let Some(offset) = fast_dv_offset(first) else {
         return Value::EMPTY;
     };
     let offset = offset as usize;
-    if offset.checked_add(8).is_none_or(|end| end > length) {
+    if offset.checked_add(8).is_none_or(|end| end > view.length) {
         return Value::EMPTY;
     }
-    let Some(at) = start.checked_add(offset) else {
-        return Value::EMPTY;
-    };
-    let Some(end) = at.checked_add(8) else {
-        return Value::EMPTY;
-    };
     let little = count > 1 && ops::to_boolean(vm, second);
-    let payload = vm.heap.header(buffer).payload as u32;
-    let Some(data) = vm.heap.array_buffers.get_raw(payload) else {
+    let Some(data) = vm.heap.array_buffers.get_raw(view.payload) else {
         return Value::EMPTY;
     };
+    // `fast_data_view` proved start + length <= data.len().
+    let at = view.start + offset;
     let Some(bytes) = data
         .owned()
-        .and_then(|bytes| bytes.get(at..end))
+        .and_then(|bytes| bytes.get(at..at + 8))
         .and_then(|bytes| bytes.try_into().ok())
     else {
         return Value::EMPTY;
@@ -229,17 +261,17 @@ pub(super) fn dv_set_f64(
     second: Value,
     count: usize,
 ) -> Value {
-    let Some((buffer, start, length)) = fast_data_view(vm, this) else {
+    let Some(view) = fast_data_view(vm, this) else {
         return Value::EMPTY;
     };
-    if buffer_is_immutable(vm, buffer) {
+    if view.immutable {
         return Value::EMPTY;
     }
     let Some(offset) = fast_dv_offset(first) else {
         return Value::EMPTY;
     };
     let offset = offset as usize;
-    if offset.checked_add(8).is_none_or(|end| end > length) || !second.is_number() {
+    if offset.checked_add(8).is_none_or(|end| end > view.length) || !second.is_number() {
         return Value::EMPTY;
     }
     let Some(value) = second.as_f64() else {
@@ -251,23 +283,17 @@ pub(super) fn dv_set_f64(
     } else {
         false
     };
-    let Some(at) = start.checked_add(offset) else {
-        return Value::EMPTY;
-    };
-    let Some(end) = at.checked_add(8) else {
-        return Value::EMPTY;
-    };
+    let at = view.start + offset;
     let raw = value.to_bits();
     let bytes = if little {
         raw.to_le_bytes()
     } else {
         raw.to_be_bytes()
     };
-    let payload = vm.heap.header(buffer).payload as u32;
-    let Some(mut data) = vm.heap.array_buffers.get_raw_mut_same_bytes(payload) else {
+    let Some(mut data) = vm.heap.array_buffers.get_raw_mut_same_bytes(view.payload) else {
         return Value::EMPTY;
     };
-    let Some(slot) = data.owned_mut().and_then(|bytes| bytes.get_mut(at..end)) else {
+    let Some(slot) = data.owned_mut().and_then(|bytes| bytes.get_mut(at..at + 8)) else {
         return Value::EMPTY;
     };
     slot.copy_from_slice(&bytes);
@@ -380,10 +406,10 @@ pub(crate) fn run_fast_getter(vm: &Vm, callee: ObjectId, id: ObjectId) -> Value 
 
 #[inline]
 fn dv_byte_length_id(vm: &Vm, id: ObjectId) -> Value {
-    let Some((_, _, length)) = fast_data_view(vm, Value::from_object(id)) else {
+    let Some(view) = fast_data_view(vm, Value::from_object(id)) else {
         return Value::EMPTY;
     };
-    Value::from_u32(length as u32)
+    Value::from_u32(view.length as u32)
 }
 
 #[inline]

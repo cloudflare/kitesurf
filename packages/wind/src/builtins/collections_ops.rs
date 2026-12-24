@@ -71,31 +71,39 @@ fn hash_parts_slow(
         if f64::from(int) == number {
             return mix32((int as u32).wrapping_add(1));
         }
-        let bits = if number.is_nan() {
-            CANON_NAN
-        } else {
-            number.to_bits()
-        };
-        return mix64(DOMAIN_NUMBER, bits);
+        if number.is_nan() {
+            return hash_nan();
+        }
+        return mix64(DOMAIN_NUMBER, number.to_bits());
     }
     if let Some(id) = value.as_string() {
         return mix64(DOMAIN_STRING, u64::from(strings.hash_of(id)));
     }
     if let Some(id) = value.as_bigint() {
-        let mut hasher = FxHasher::default();
-        hasher.write_u8(DOMAIN_BIGINT);
-        hash_bigint_in(&mut hasher, bigints, id);
-        let hash = hasher.finish();
-        return (hash ^ (hash >> 32)) as u32;
+        return hash_bigint_cold(bigints, id);
     }
     mix64(DOMAIN_RAW, value.to_bits())
 }
 
-/// Objects, symbols, booleans, `null`, and `undefined` only match identical bit patterns.
-/// Knowing this lets scans reject mismatches inline without calling the slow path.
-#[inline(always)]
-fn is_bit_unique(key: Value) -> bool {
-    key.is_object() || key.is_symbol() || key.is_bool() || key.is_nullish()
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn hash_nan() -> u32 {
+    mix64(DOMAIN_NUMBER, CANON_NAN)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn hash_bigint_cold(bigints: &crate::heap::Arena<crate::bigint::BigInt>, id: BigIntId) -> u32 {
+    let mut hasher = FxHasher::default();
+    hasher.write_u8(DOMAIN_BIGINT);
+    match bigints.get_raw(id.raw()) {
+        Some(value) => value.hash(&mut hasher),
+        None => hasher.write_u32(id.raw()),
+    }
+    let hash = hasher.finish();
+    (hash ^ (hash >> 32)) as u32
 }
 
 /// Compares `left` and `right` with ECMAScript `SameValueZero`.
@@ -115,42 +123,32 @@ pub(crate) fn same_value_zero_parts(
     if left.to_bits() == right.to_bits() {
         return true;
     }
-    if is_bit_unique(right) || Value::both_i32(left, right) {
+    if Value::both_i32(left, right) {
         return false;
     }
-    same_value_zero_slow(left, right, strings, bigints)
-}
-
-#[inline(never)]
-fn same_value_zero_slow(
-    left: Value,
-    right: Value,
-    strings: &crate::string::StringArena,
-    bigints: &crate::heap::Arena<crate::bigint::BigInt>,
-) -> bool {
+    if let Some(a) = left.as_string()
+        && let Some(b) = right.as_string()
+    {
+        let len = strings.len(a);
+        if len != strings.len(b) {
+            return false;
+        }
+        return string_eq_in(strings, a, b, len);
+    }
     if Value::both_number(left, right) {
         return Value::same_value_zero(left, right);
     }
-    if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        return string_eq_in(strings, a, b);
-    }
-    if let (Some(a), Some(b)) = (left.as_bigint(), right.as_bigint()) {
+    if let Some(a) = left.as_bigint()
+        && let Some(b) = right.as_bigint()
+    {
         return bigint_eq_in(bigints, a, b);
     }
     false
 }
 
-fn hash_bigint_in(
-    hasher: &mut FxHasher,
-    bigints: &crate::heap::Arena<crate::bigint::BigInt>,
-    id: BigIntId,
-) {
-    match bigints.get_raw(id.raw()) {
-        Some(value) => value.hash(hasher),
-        None => hasher.write_u32(id.raw()),
-    }
-}
-
+#[cold]
+#[inline(never)]
+#[optimize(size)]
 fn bigint_eq_in(
     bigints: &crate::heap::Arena<crate::bigint::BigInt>,
     left: BigIntId,
@@ -162,14 +160,12 @@ fn bigint_eq_in(
     }
 }
 
-fn string_eq_in(strings: &crate::string::StringArena, left: StringId, right: StringId) -> bool {
-    if left == right {
-        return true;
-    }
-    let len = strings.len(left);
-    if len != strings.len(right) {
-        return false;
-    }
+fn string_eq_in(
+    strings: &crate::string::StringArena,
+    left: StringId,
+    right: StringId,
+    len: u32,
+) -> bool {
     if len == 0 {
         return true;
     }
@@ -177,7 +173,7 @@ fn string_eq_in(strings: &crate::string::StringArena, left: StringId, right: Str
         return false;
     }
     if !left.is_gc_managed() || !right.is_gc_managed() {
-        return strings.code_units(left) == strings.code_units(right);
+        return strings.same_text(left, right);
     }
     let Some(left_data) = strings.get(left) else {
         return false;
@@ -191,20 +187,19 @@ fn string_eq_in(strings: &crate::string::StringArena, left: StringId, right: Str
         (StringKind::Latin1(a), StringKind::Ascii(b)) => a.as_ref() == b.as_bytes(),
         (StringKind::Latin1(a), StringKind::Latin1(b)) => a == b,
         (StringKind::Utf16(a), StringKind::Utf16(b)) => a == b,
-        (StringKind::Ascii(a), StringKind::Utf16(b)) => latin1_eq_utf16(a.as_bytes(), b),
-        (StringKind::Utf16(a), StringKind::Ascii(b)) => latin1_eq_utf16(b.as_bytes(), a),
-        (StringKind::Latin1(a), StringKind::Utf16(b)) => latin1_eq_utf16(a, b),
-        (StringKind::Utf16(a), StringKind::Latin1(b)) => latin1_eq_utf16(b, a),
-        _ => strings.same_text(left, right),
+        _ => string_eq_fallback(strings, left, right),
     }
 }
 
-fn latin1_eq_utf16(latin: &[u8], utf16: &[u16]) -> bool {
-    latin.len() == utf16.len()
-        && latin
-            .iter()
-            .zip(utf16)
-            .all(|(&byte, &unit)| u16::from(byte) == unit)
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn string_eq_fallback(
+    strings: &crate::string::StringArena,
+    left: StringId,
+    right: StringId,
+) -> bool {
+    strings.same_text(left, right)
 }
 
 #[cfg(test)]

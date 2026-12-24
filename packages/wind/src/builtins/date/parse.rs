@@ -11,20 +11,21 @@ compile_error!("Date parsing needs local-date-parse or host-delegation");
 use super::super::date_math::{MS_PER_MINUTE, make_date, make_day, make_time, time_clip};
 
 #[cfg(feature = "local-date-parse")]
-#[optimize(size)]
+#[inline]
 fn parse_digits(bytes: &[u8], pos: usize, count: usize) -> Option<(u32, usize)> {
     let digits = bytes.get(pos..pos + count)?;
-    if !digits.iter().all(|byte| byte.is_ascii_digit()) {
-        return None;
+    let mut value = 0u32;
+    for &byte in digits {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        value = value * 10 + u32::from(digit);
     }
-    let value = digits
-        .iter()
-        .fold(0u32, |value, &byte| value * 10 + u32::from(byte - b'0'));
     Some((value, pos + count))
 }
 
 #[cfg(feature = "local-date-parse")]
-#[optimize(size)]
 fn parse_iso_year(bytes: &[u8]) -> Option<(i64, usize)> {
     let first = *bytes.first()?;
     if first != b'+' && first != b'-' {
@@ -43,7 +44,6 @@ fn parse_iso_year(bytes: &[u8]) -> Option<(i64, usize)> {
 }
 
 #[cfg(feature = "local-date-parse")]
-#[optimize(size)]
 fn parse_iso_offset(bytes: &[u8], pos: usize) -> Option<(f64, usize)> {
     let sign = if bytes[pos] == b'-' { -1.0 } else { 1.0 };
     let (hours, after_hours) = parse_digits(bytes, pos + 1, 2)?;
@@ -60,7 +60,7 @@ fn parse_iso_offset(bytes: &[u8], pos: usize) -> Option<(f64, usize)> {
 }
 
 #[cfg(feature = "local-date-parse")]
-#[optimize(size)]
+#[inline]
 fn make_time_value(
     year: i64,
     month: u32,
@@ -79,7 +79,6 @@ fn make_time_value(
 }
 
 #[cfg(feature = "local-date-parse")]
-#[optimize(size)]
 fn parse_iso_time_fields(bytes: &[u8], mut pos: usize) -> Option<((u32, u32, u32, u32), usize)> {
     let (hour, next) = parse_digits(bytes, pos, 2)?;
     if hour > 24 || bytes.get(next) != Some(&b':') {
@@ -117,7 +116,7 @@ fn parse_iso_time_fields(bytes: &[u8], mut pos: usize) -> Option<((u32, u32, u32
 }
 
 #[cfg(feature = "local-date-parse")]
-#[optimize(size)]
+#[inline]
 fn fractional_millis(digits: &[u8]) -> u32 {
     let mut value = 0u32;
     for index in 0..3 {
@@ -130,7 +129,6 @@ fn fractional_millis(digits: &[u8]) -> u32 {
 }
 
 #[cfg(feature = "local-date-parse")]
-#[optimize(size)]
 fn parse_iso(input: &str, local_offset_ms: i32) -> Option<f64> {
     let bytes = input.as_bytes();
     let (year, mut pos) = parse_iso_year(bytes)?;
@@ -182,12 +180,6 @@ fn parse_iso(input: &str, local_offset_ms: i32) -> Option<f64> {
 
 #[cfg(feature = "local-date-parse")]
 #[optimize(size)]
-fn all_digits(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-#[cfg(feature = "local-date-parse")]
-#[optimize(size)]
 fn strip_comments(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut depth = 0usize;
@@ -207,28 +199,95 @@ fn strip_comments(input: &str) -> String {
 }
 
 #[cfg(feature = "local-date-parse")]
+const MONTH_NAMES: [&str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+];
+
+#[cfg(feature = "local-date-parse")]
 #[optimize(size)]
 fn month_index(token: &str) -> Option<u32> {
-    const FULL: &str = concat!(
-        "january|february|march|april|may|june|july|august|september|",
-        "october|november|december"
-    );
-    FULL.split('|')
-        .position(|name| token.eq_ignore_ascii_case(name) || token.eq_ignore_ascii_case(&name[..3]))
-        .map(|index| index as u32 + 1)
-        .or_else(|| token.eq_ignore_ascii_case("sept").then_some(9))
+    month_index_bytes(token.as_bytes())
+}
+
+#[cfg(feature = "local-date-parse")]
+#[optimize(size)]
+fn month_index_bytes(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 3 {
+        return None;
+    }
+    let month = match (bytes[0] | 0x20, bytes[1] | 0x20, bytes[2] | 0x20) {
+        (b'j', b'a', b'n') => 1u32,
+        (b'f', b'e', b'b') => 2,
+        (b'm', b'a', b'r') => 3,
+        (b'a', b'p', b'r') => 4,
+        (b'm', b'a', b'y') => 5,
+        (b'j', b'u', b'n') => 6,
+        (b'j', b'u', b'l') => 7,
+        (b'a', b'u', b'g') => 8,
+        (b's', b'e', b'p') => 9,
+        (b'o', b'c', b't') => 10,
+        (b'n', b'o', b'v') => 11,
+        (b'd', b'e', b'c') => 12,
+        _ => return None,
+    };
+    if bytes.len() == 3 {
+        return Some(month);
+    }
+    if month == 9 && bytes.len() == 4 && bytes.eq_ignore_ascii_case(b"sept") {
+        return Some(9);
+    }
+    let full = MONTH_NAMES[(month - 1) as usize];
+    bytes.eq_ignore_ascii_case(full.as_bytes()).then_some(month)
 }
 
 #[cfg(feature = "local-date-parse")]
 #[optimize(size)]
 fn is_weekday_name(token: &str) -> bool {
-    const NAMES: &str = concat!(
-        "sun|sunday|mon|monday|tue|tues|tuesday|wed|wednesday|",
-        "thu|thur|thurs|thursday|fri|friday|sat|saturday"
-    );
-    NAMES
-        .split('|')
-        .any(|name| token.eq_ignore_ascii_case(name))
+    let bytes = token.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    let weekday = match (bytes[0] | 0x20, bytes[1] | 0x20, bytes[2] | 0x20) {
+        (b's', b'u', b'n') => 0usize,
+        (b'm', b'o', b'n') => 1,
+        (b't', b'u', b'e') => 2,
+        (b'w', b'e', b'd') => 3,
+        (b't', b'h', b'u') => 4,
+        (b'f', b'r', b'i') => 5,
+        (b's', b'a', b't') => 6,
+        _ => return false,
+    };
+    if bytes.len() == 3 {
+        return true;
+    }
+    const FULL: [&str; 7] = [
+        "sunday",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+    ];
+    if bytes.eq_ignore_ascii_case(FULL[weekday].as_bytes()) {
+        return true;
+    }
+    match weekday {
+        2 => bytes.eq_ignore_ascii_case(b"tues"),
+        4 => bytes.eq_ignore_ascii_case(b"thur") || bytes.eq_ignore_ascii_case(b"thurs"),
+        _ => false,
+    }
 }
 
 #[cfg(feature = "local-date-parse")]
@@ -251,22 +310,34 @@ fn named_zone(token: &str) -> Option<i32> {
 }
 
 #[cfg(feature = "local-date-parse")]
-#[optimize(size)]
-fn parse_two_digit_or_one(text: &str) -> Option<u32> {
-    (text.len() <= 2 && all_digits(text)).then(|| text.parse::<u32>().ok())?
+#[inline]
+fn parse_two_digit_or_one(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || bytes.len() > 2 {
+        return None;
+    }
+    let mut value = 0u32;
+    for &byte in bytes {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        value = value * 10 + u32::from(digit);
+    }
+    Some(value)
 }
 
 #[cfg(feature = "local-date-parse")]
 #[optimize(size)]
 fn parse_offset_token(token: &str) -> Option<i32> {
-    let sign = match *token.as_bytes().first()? {
+    let bytes = token.as_bytes();
+    let sign = match *bytes.first()? {
         b'+' => 1,
         b'-' => -1,
         _ => return None,
     };
-    let rest = &token[1..];
-    let (h, m) = match rest.split_once(':') {
-        Some((h, m)) => (h, Some(m)),
+    let rest = &bytes[1..];
+    let (h, m) = match rest.iter().position(|&byte| byte == b':') {
+        Some(index) => (&rest[..index], Some(&rest[index + 1..])),
         None if rest.len() == 2 => (rest, None),
         None if rest.len() == 4 && rest.is_ascii() => (&rest[..2], Some(&rest[2..])),
         None => return None,
@@ -311,39 +382,55 @@ impl LegacyFields {
 }
 
 #[cfg(feature = "local-date-parse")]
-#[optimize(size)]
-fn process_time_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
-    let (time_part, zone_part) = token
-        .char_indices()
-        .skip(1)
-        .find(|(_, c)| matches!(c, '+' | '-'))
-        .map_or((token, ""), |(index, _)| token.split_at(index));
-    let time_part = time_part
-        .strip_suffix(['Z', 'z'])
-        .map_or(time_part, |stripped| {
-            fields.offset_min.get_or_insert(0);
-            stripped
-        });
-    let mut pieces = time_part.split(':');
-    let hour = pieces.next().and_then(parse_two_digit_or_one)?;
-    let minute = pieces.next().and_then(parse_two_digit_or_one)?;
+#[inline]
+fn parse_time_bytes(time_part: &[u8]) -> Option<(u32, u32, u32, u32)> {
+    let mut pieces = time_part.split(|&byte| byte == b':');
+    let hour = parse_two_digit_or_one(pieces.next()?)?;
+    let minute = parse_two_digit_or_one(pieces.next()?)?;
     let (second, millis) = match pieces.next() {
         None => (0, 0),
         Some(piece) => {
-            let (whole, fraction) = piece
-                .split_once('.')
-                .map_or((piece, None), |(whole, fraction)| (whole, Some(fraction)));
+            let (whole, fraction) = match piece.iter().position(|&byte| byte == b'.') {
+                Some(index) => (&piece[..index], Some(&piece[index + 1..])),
+                None => (piece, None),
+            };
             let second = parse_two_digit_or_one(whole)?;
-            let millis = fraction.map_or(Some(0), |fraction| {
-                (fraction.len() <= 9 && all_digits(fraction))
-                    .then(|| fractional_millis(fraction.as_bytes()))
-            })?;
+            let millis = match fraction {
+                None => 0,
+                Some(fraction)
+                    if !fraction.is_empty()
+                        && fraction.len() <= 9
+                        && fraction.iter().all(|byte| byte.is_ascii_digit()) =>
+                {
+                    fractional_millis(fraction)
+                }
+                Some(_) => return None,
+            };
             (second, millis)
         }
     };
     if pieces.next().is_some() || hour > 24 || minute > 59 || second > 59 {
         return None;
     }
+    Some((hour, minute, second, millis))
+}
+
+#[cfg(feature = "local-date-parse")]
+#[optimize(size)]
+fn process_time_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
+    let bytes = token.as_bytes();
+    let search_start = token.chars().next().map_or(0, char::len_utf8);
+    let zone_index = bytes[search_start..]
+        .iter()
+        .position(|&byte| byte == b'+' || byte == b'-')
+        .map_or(bytes.len(), |offset| search_start + offset);
+    let mut time_part = &bytes[..zone_index];
+    let zone_part = &token[zone_index..];
+    if matches!(time_part.last(), Some(b'Z' | b'z')) {
+        fields.offset_min.get_or_insert(0);
+        time_part = &time_part[..time_part.len() - 1];
+    }
+    let (hour, minute, second, millis) = parse_time_bytes(time_part)?;
     if !zone_part.is_empty() {
         fields.offset_min = Some(parse_offset_token(zone_part)?);
     }
@@ -355,63 +442,113 @@ fn process_time_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
 }
 
 #[cfg(feature = "local-date-parse")]
-#[optimize(size)]
-fn classify_numeric_part(part: &str) -> Option<(u32, usize)> {
-    let value = part.parse::<u32>().ok().filter(|_| all_digits(part))?;
-    Some((value, part.len()))
+#[inline]
+fn parse_u32_digits(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0u32;
+    for &byte in bytes {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u32::from(digit))?;
+    }
+    Some(value)
 }
 
 #[cfg(feature = "local-date-parse")]
 #[optimize(size)]
-fn classify_date_part(part: &str, index: usize) -> Option<(i64, usize)> {
-    if index == 0
-        && let Some(rest) = part.strip_prefix('+').or_else(|| part.strip_prefix('-'))
-        && (4..=6).contains(&rest.len())
-        && all_digits(rest)
-        && let Some(value) = rest.parse::<u32>().ok()
-    {
-        let signed = i64::from(value) * if part.starts_with('-') { -1 } else { 1 };
-        return Some((signed, rest.len()));
+fn classify_numeric_part(part: &str) -> Option<(u32, usize)> {
+    classify_numeric_bytes(part.as_bytes())
+}
+
+#[cfg(feature = "local-date-parse")]
+#[inline]
+fn classify_numeric_bytes(bytes: &[u8]) -> Option<(u32, usize)> {
+    parse_u32_digits(bytes).map(|value| (value, bytes.len()))
+}
+
+#[cfg(feature = "local-date-parse")]
+#[optimize(size)]
+fn classify_date_bytes(bytes: &[u8], index: usize) -> Option<(i64, usize)> {
+    if index == 0 && matches!(bytes.first(), Some(b'+' | b'-')) {
+        let rest = &bytes[1..];
+        if (4..=6).contains(&rest.len())
+            && let Some(value) = parse_u32_digits(rest)
+        {
+            let signed = i64::from(value) * if bytes[0] == b'-' { -1 } else { 1 };
+            return Some((signed, rest.len()));
+        }
     }
-    classify_numeric_part(part).map(|(value, len)| (i64::from(value), len))
+    parse_u32_digits(bytes).map(|value| (i64::from(value), bytes.len()))
+}
+
+#[cfg(feature = "local-date-parse")]
+#[inline]
+fn split_three_bytes(bytes: &[u8], separator: u8) -> Option<[&[u8]; 3]> {
+    let mut parts = [bytes; 3];
+    let mut start = 0usize;
+    let mut count = 0usize;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte == separator {
+            if count >= 3 {
+                return None;
+            }
+            parts[count] = &bytes[start..index];
+            count += 1;
+            start = index + 1;
+        }
+    }
+    if count != 2 {
+        return None;
+    }
+    parts[2] = &bytes[start..];
+    Some(parts)
 }
 
 #[cfg(feature = "local-date-parse")]
 #[optimize(size)]
 fn parse_legacy_date_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
-    if let Some(rest) = token.strip_prefix("-000000-") {
-        let mut pieces = rest.split('-');
-        let first = pieces.next().unwrap_or("");
+    const ZERO_YEAR_PREFIX: &[u8] = b"-000000-";
+    let bytes = token.as_bytes();
+    if let Some(rest_bytes) = bytes.strip_prefix(ZERO_YEAR_PREFIX) {
+        let mut pieces = rest_bytes.split(|&byte| byte == b'-');
+        let first = pieces.next().unwrap_or(&[]);
         let second = pieces.next();
         let third = pieces.next();
         if pieces.next().is_some() {
             return None;
         }
         if third.is_some() {
+            let rest = &token[ZERO_YEAR_PREFIX.len()..];
             return parse_legacy_date_token(rest, fields);
         }
-        let (month, _) = classify_numeric_part(first)?;
+        let (month, _) = classify_numeric_bytes(first)?;
         let day = match second {
             None => 1,
-            Some(part) => classify_numeric_part(part)?.0,
+            Some(part) => classify_numeric_bytes(part)?.0,
         };
         return fields.set_date(i64::from(month), i64::from(day), None);
     }
-    let separator = if token.contains('/') { '/' } else { '-' };
-    let mut split = token.split(separator);
-    let parts = match (split.next(), split.next(), split.next(), split.next()) {
-        (Some(first), Some(second), Some(third), None) => [first, second, third],
-        _ => return None,
-    };
-    if let Some(month_pos) = parts.iter().position(|part| month_index(part).is_some()) {
-        let month = month_index(parts[month_pos])?;
+    let separator = if bytes.contains(&b'/') { b'/' } else { b'-' };
+    let parts = split_three_bytes(bytes, separator)?;
+    let mut month_match = None;
+    for (index, part) in parts.iter().enumerate() {
+        if let Some(month) = month_index_bytes(part) {
+            month_match = Some((index, month));
+            break;
+        }
+    }
+    if let Some((month_pos, month)) = month_match {
         let (first_part, second_part) = match month_pos {
             0 => (parts[1], parts[2]),
             1 => (parts[0], parts[2]),
             _ => (parts[0], parts[1]),
         };
-        let (first, first_len) = classify_numeric_part(first_part)?;
-        let (second, _) = classify_numeric_part(second_part)?;
+        let (first, first_len) = classify_numeric_bytes(first_part)?;
+        let (second, _) = classify_numeric_bytes(second_part)?;
         let (day, year) = if first_len == 4 || first > 31 || month_pos == 2 {
             (second, i64::from(first))
         } else {
@@ -421,7 +558,7 @@ fn parse_legacy_date_token(token: &str, fields: &mut LegacyFields) -> Option<()>
     }
     let mut nums = [(0i64, 0usize); 3];
     for (index, part) in parts.iter().enumerate() {
-        nums[index] = classify_date_part(part, index)?;
+        nums[index] = classify_date_bytes(part, index)?;
     }
     let (month, day, year) = if nums[0].1 == 4 || nums[0].0 > 31 {
         (nums[1].0, nums[2].0, nums[0].0)
@@ -455,11 +592,12 @@ fn process_zone_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
 #[cfg(feature = "local-date-parse")]
 #[optimize(size)]
 fn process_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
-    if token.contains(':') {
+    let bytes = token.as_bytes();
+    if bytes.contains(&b':') {
         return process_time_token(token, fields);
     }
-    if matches!(token.as_bytes().first(), Some(b'+' | b'-')) {
-        if token.matches('-').count() >= 2 {
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        if bytes.iter().filter(|&&byte| byte == b'-').take(2).count() == 2 {
             return parse_legacy_date_token(token, fields);
         }
         fields.offset_min = Some(parse_offset_token(token)?);
@@ -480,7 +618,7 @@ fn process_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
     if process_zone_token(token, fields).is_some() {
         return Some(());
     }
-    if token.contains('/') || token.contains('-') {
+    if bytes.contains(&b'/') || bytes.contains(&b'-') {
         return parse_legacy_date_token(token, fields);
     }
     let (value, len) = classify_numeric_part(token)?;
@@ -562,6 +700,82 @@ fn legacy_result(fields: LegacyFields, local_offset_ms: i32) -> Option<f64> {
 }
 
 #[cfg(feature = "local-date-parse")]
+fn trim_ascii_whitespace(input: &str) -> &str {
+    let bytes = input.as_bytes();
+    let start = bytes
+        .iter()
+        .position(|&b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|&b| !b.is_ascii_whitespace())
+        .map_or(start, |i| i + 1);
+    &input[start..end]
+}
+
+#[cfg(feature = "local-date-parse")]
+fn parse_fast_date_token(token: &[u8]) -> Option<(u32, u32, u32)> {
+    let separator = if token.contains(&b'/') { b'/' } else { b'-' };
+    let parts = split_three_bytes(token, separator)?;
+    let (first, first_len) = classify_numeric_bytes(parts[0])?;
+    let (second, _) = classify_numeric_bytes(parts[1])?;
+    let (third, _) = classify_numeric_bytes(parts[2])?;
+    let (month, day, year) = if first_len == 4 || first > 31 {
+        (second, third, first)
+    } else {
+        (first, second, third)
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some((month, day, year))
+}
+
+#[cfg(feature = "local-date-parse")]
+fn parse_fast_legacy(input: &str, local_offset_ms: i32) -> Option<f64> {
+    let bytes = input.as_bytes();
+    let date_end = bytes
+        .iter()
+        .position(|&byte| byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let (month, day, year) = parse_fast_date_token(&bytes[..date_end])?;
+    let mut pos = date_end;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let time = if pos == bytes.len() {
+        (0, 0, 0, 0)
+    } else {
+        let time_end = bytes[pos..]
+            .iter()
+            .position(|&byte| byte.is_ascii_whitespace())
+            .map_or(bytes.len(), |offset| pos + offset);
+        if time_end != bytes.len() {
+            return None;
+        }
+        parse_time_bytes(&bytes[pos..time_end])?
+    };
+    let (hour, minute, second, millis) = time;
+    if hour == 24 && (minute != 0 || second != 0 || millis != 0) {
+        return None;
+    }
+    let year = match year {
+        year @ 0..=49 => year + 2000,
+        year @ 50..=99 => year + 1900,
+        year => year,
+    };
+    Some(make_time_value(
+        i64::from(year),
+        month,
+        day,
+        time,
+        f64::from(local_offset_ms),
+    ))
+}
+
+#[cfg(feature = "local-date-parse")]
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn parse_legacy(input: &str, local_offset_ms: i32) -> Option<f64> {
     let stripped = strip_comments(input);
@@ -591,23 +805,24 @@ fn parse_legacy(input: &str, local_offset_ms: i32) -> Option<f64> {
 
 /// Parses an ECMAScript date string, treating zone-less times as UTC.
 #[cfg(feature = "local-date-parse")]
-#[optimize(size)]
 pub fn parse_date(input: &str) -> f64 {
     parse_date_with_offset(input, 0)
 }
 
 /// Parses an ECMAScript date string, treating zone-less times as local time with `offset_ms`.
 #[cfg(feature = "local-date-parse")]
-#[optimize(size)]
 pub fn parse_date_with_offset(input: &str, local_tz_offset_ms: i32) -> f64 {
-    let trimmed = input.trim_matches(|c: char| c.is_ascii_whitespace());
+    let trimmed = trim_ascii_whitespace(input);
     if trimmed.is_empty() {
         return f64::NAN;
     }
-    match parse_iso(trimmed, local_tz_offset_ms) {
-        Some(value) => value,
-        None => parse_legacy(trimmed, local_tz_offset_ms).unwrap_or(f64::NAN),
+    if let Some(value) = parse_iso(trimmed, local_tz_offset_ms) {
+        return value;
     }
+    if let Some(value) = parse_fast_legacy(trimmed, local_tz_offset_ms) {
+        return value;
+    }
+    parse_legacy(trimmed, local_tz_offset_ms).unwrap_or(f64::NAN)
 }
 
 /// Returns NaN when the local parser is disabled; the host parses dates instead.

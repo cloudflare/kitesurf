@@ -20,6 +20,8 @@ use super::call::closure_payload;
 use super::property_cold::{atom_index, closure_has_prototype};
 
 const CLOSED_SLOT: u32 = u32::MAX;
+/// Upvalue descriptors copied to the stack so the capture loop keeps no chunk borrow.
+const INLINE_UPVALUES: usize = 4;
 
 /// One open upvalue cell pointing at a live register slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,10 +41,13 @@ fn slot_for_raw(vm: &Vm, raw: u32) -> Option<u32> {
 
 fn register_open(vm: &mut Vm, raw: u32, slot: u32) {
     let index = raw as usize;
-    if vm.open_by_upval.len() <= index {
-        vm.open_by_upval.resize(index + 1, CLOSED_SLOT);
+    if vm.open_by_upval.len() > index {
+        vm.open_by_upval[index] = slot;
+        return;
     }
-    vm.open_by_upval[index] = slot;
+    // Fresh cells arrive in order, so the table usually grows by one entry.
+    vm.open_by_upval.resize(index, CLOSED_SLOT);
+    vm.open_by_upval.push(slot);
 }
 
 /// Adds an open cell where the order by register puts it. Recursion can leave thousands open,
@@ -55,6 +60,22 @@ fn insert_open(vm: &mut Vm, at: usize, entry: OpenUpvalue) {
 
 /// Captures register `slot`, reusing an existing open cell when present.
 pub(crate) fn capture_upvalue(vm: &mut Vm, slot: u32) -> UpvalId {
+    let len = vm.open_upvals.len();
+    // Most captures repeat a recent cell or add a slot above every open one, so the end of
+    // the sorted list answers before the binary search does.
+    if len == 0 {
+        return open_new_upvalue(vm, 0, slot);
+    }
+    let last = vm.open_upvals[len - 1];
+    if last.slot == slot {
+        return last.upval;
+    }
+    if last.slot < slot {
+        return open_new_upvalue(vm, len, slot);
+    }
+    if len > 1 && vm.open_upvals[len - 2].slot == slot {
+        return vm.open_upvals[len - 2].upval;
+    }
     let at = match vm
         .open_upvals
         .binary_search_by_key(&slot, |entry| entry.slot)
@@ -62,6 +83,10 @@ pub(crate) fn capture_upvalue(vm: &mut Vm, slot: u32) -> UpvalId {
         Ok(found) => return vm.open_upvals[found].upval,
         Err(at) => at,
     };
+    open_new_upvalue(vm, at, slot)
+}
+
+fn open_new_upvalue(vm: &mut Vm, at: usize, slot: u32) -> UpvalId {
     let upval = vm.heap.alloc_upvalue(UpvalueCell::open_at(slot));
     insert_open(vm, at, OpenUpvalue { upval, slot });
     upval
@@ -337,11 +362,24 @@ pub(crate) fn create_closure(
         })?;
     let body = resident_body(vm, chunk)?;
     let (flags, count) = (body.flags, body.upvalues.len());
+    // Copying the descriptors out ends the borrow of `vm`, so capturing does not look the
+    // chunk up again for each of them.
+    let mut copied = [UpvalueDesc {
+        is_local: false,
+        index: 0,
+    }; INLINE_UPVALUES];
+    let inline = count.min(INLINE_UPVALUES);
+    copied[..inline].copy_from_slice(&body.upvalues[..inline]);
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = special_proto(vm, flags).or(vm.intrinsics.function_proto);
     header.flags |= crate::heap::FLAG_CALLABLE;
     let mut upvalues = vm.heap.spare_lists.take(count);
-    for index in 0..count {
+    for &descriptor in &copied[..inline] {
+        if let Some(upval) = resolve_upvalue(vm, frame_index, frame.reg_base, descriptor) {
+            upvalues.push(upval);
+        }
+    }
+    for index in inline..count {
         let descriptor = resident_body(vm, chunk)?.upvalues[index];
         if let Some(upval) = resolve_upvalue(vm, frame_index, frame.reg_base, descriptor) {
             upvalues.push(upval);
