@@ -122,7 +122,7 @@ pub(crate) fn install_stdlib_tags(vm: &mut Vm, host: Host<'_>) {
     }
 }
 /// Converts a property key with ToPropertyKey, preserving Symbol results.
-pub(crate) fn property_key_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> R<Atom> {
+pub fn property_key_atom(vm: &mut Vm, host: Host<'_>, key: Value) -> R<Atom> {
     crate::vm::ops::value_to_atom(vm, host, key)
 }
 /// Converts a runtime property key into an indexed or atom key.
@@ -856,8 +856,9 @@ pub(crate) use imp::{
     element_value, Desc, KeyKind, add_accessor, add_method, b, builtin_tag, define_accessor,
     define_data, define_own, get_global, install_stdlib_tags, is_callable, is_proxy_header,
     key_atom, key_kind, key_value, own_entry, own_enumerable_keys, parse_index_string,
-    property_key_atom, set_function_meta, str_idx,
+    set_function_meta, str_idx,
 };
+pub use imp::property_key_atom;
 pub(crate) use integrity::typed_array_prevent_extensions_blocked;
 #[path = "array_length.rs"]
 pub(crate) mod array_length;

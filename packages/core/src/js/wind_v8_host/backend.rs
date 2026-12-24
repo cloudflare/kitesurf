@@ -525,12 +525,16 @@ impl V8HostCallbacks for V8Host {
                         Some(ctor) => match own_descriptor(ctor, &key_js) {
                             Ok(desc) => desc,
                             Err(error) => {
+                                drop(_swap);
                                 return Some(Err(v8_error_to_wind(vm, &self.shared, &error)));
                             }
                         },
                         None => None,
                     },
-                    Err(error) => return Some(Err(v8_error_to_wind(vm, &self.shared, &error))),
+                    Err(error) => {
+                        drop(_swap);
+                        return Some(Err(v8_error_to_wind(vm, &self.shared, &error)));
+                    }
                 }?;
                 field_js(&desc, &FIELD_GET).or_else(|| field_js(&desc, &FIELD_VALUE))?
             }

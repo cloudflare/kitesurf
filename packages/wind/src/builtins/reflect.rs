@@ -18,7 +18,7 @@ use super::proxy::{
     call_function, construct_function, create_list_from_array_like, from_property_descriptor,
     is_callable_value, is_constructor_value, to_property_descriptor,
 };
-pub(crate) use super::object::property_key_atom as key_to_atom;
+pub use super::object::property_key_atom as key_to_atom;
 use super::{FALSE, R, TRUE, arg, fresh_object, make_array_owned, sval, with_roots};
 
 #[path = "reflect_ta.rs"]
@@ -228,7 +228,7 @@ fn call_setter(
     call_function(vm, host, setter, receiver, &[value])?;
     Ok(true)
 }
-pub(crate) fn object_set(
+pub fn object_set(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: Value,
