@@ -27,7 +27,7 @@ use super::record::{
     RecordList, NO_BASELINE, NO_RECORD, RECORD_ANONYMOUS, RECORD_FLOATS_IN, RECORD_THROUGH,
 };
 use super::styles::{
-    share_strut, Role, Styles, STYLE_BFC, STYLE_CLEARS, STYLE_FIRST, STYLE_MARKER,
+    share_strut, Role, Styles, STYLE_BFC, STYLE_BIDI, STYLE_CLEARS, STYLE_FIRST, STYLE_MARKER,
     STYLE_PLACES_ITEMS, STYLE_SCROLLS,
 };
 use super::width_store::{self, WidthStore};
@@ -41,6 +41,8 @@ use crate::style_extract::{AlignValue, DisplayMode, FloatSide, PositionKind};
 
 /// A frame or one of its ancestors has `::first-line` or `::first-letter`.
 pub(super) const FRAME_FIRST: u16 = 1 << 12;
+/// The unicode-bidi value of the frame's block is not plain normal or isolate.
+pub(super) const FRAME_BIDI: u16 = 1 << 13;
 
 /// Everything that a later sweep needs to go on. Its size follows the depth of the page.
 #[derive(Debug, Default)]
@@ -190,11 +192,17 @@ impl<'a, 'r> Sweep<'a, 'r> {
         for frame in &mut state.frames {
             let style = doc.element(frame.node).and_then(|el| styles.of(el));
             frame.style = style.unwrap_or(frame.style);
-            let first = inherited_first || styles.get(frame.style).flags & STYLE_FIRST != 0;
-            frame.flags = if first {
+            let entry = styles.get(frame.style);
+            let first = inherited_first || entry.flags & STYLE_FIRST != 0;
+            let flags = if first {
                 frame.flags | FRAME_FIRST
             } else {
                 frame.flags & !FRAME_FIRST
+            };
+            frame.flags = if entry.flags & STYLE_BIDI != 0 {
+                flags | FRAME_BIDI
+            } else {
+                flags & !FRAME_BIDI
             };
             inherited_first = first;
         }
@@ -504,6 +512,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
         }
         if entry.flags & STYLE_FIRST != 0 || parent.is_some_and(|p| p.has(FRAME_FIRST)) {
             flags |= FRAME_FIRST;
+        }
+        if entry.flags & STYLE_BIDI != 0 {
+            flags |= FRAME_BIDI;
         }
         if entry.style.height.is_auto() {
             flags |= FRAME_AUTO_HEIGHT;
@@ -1064,11 +1075,6 @@ impl<'a, 'r> Sweep<'a, 'r> {
         if self.context_has_floats(index) {
             self.set_band(index);
         }
-        let dir = self
-            .styles
-            .get(self.state.frames[index].style)
-            .style
-            .direction;
         let State { frames, floats, .. } = &mut *self.state;
         let settles_top = !top.is_bfc
             && top
@@ -1106,7 +1112,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
         } else {
             before
         };
-        open_moves(parent, &mut space, &top, &edge, clears_open);
+        if edge.is_open && (top.is_bfc || top.clears) {
+            open_moves(parent, &mut space, &top, &edge, clears_open);
+        }
         // A block with a top edge settles the floats its margins leave open, as fc/block.rs does.
         if settles_top {
             settle_top_edge(parent, &mut space, &top, &edge, clears_open, float_limit);
@@ -1135,8 +1143,11 @@ impl<'a, 'r> Sweep<'a, 'r> {
             placed = band_y;
             band_placed = band;
         }
-        placed = close_edge(parent, &mut space, &edge, &top, placed, has_clearance);
+        if edge.is_open || has_clearance {
+            placed = close_edge(parent, &mut space, &edge, &top, placed, has_clearance);
+        }
         if band_placed.is_some() {
+            let dir = self.styles.get(parent.style).style.direction;
             let (edge_left, parent_width, parent_height) =
                 (parent.used.edge_left, parent.used.width, parent.used.height);
             adjust_band_child(
@@ -1152,7 +1163,11 @@ impl<'a, 'r> Sweep<'a, 'r> {
             );
         }
         self.settle(index, top.line);
-        placed + self.marker_push(index, &top, placed)
+        if self.state.frames[index].flags & FRAME_MARKER == 0 {
+            placed
+        } else {
+            placed + self.marker_push(index, &top, placed)
+        }
     }
 
     /// How far the marker of a list item moves the child with the first line down. The marker of
@@ -1498,35 +1513,43 @@ impl<'a, 'r> Sweep<'a, 'r> {
             );
         }
         if !self.split_wraps.is_empty() {
-            if let Some(w) = self.take_split_wrap(record_id) {
-                let host = self.state.frames.get(index.wrapping_sub(1));
-                let host_left = host.map_or(0.0, |parent| parent.used.edge_left);
-                let host_record = host.map_or(NO_RECORD, |parent| parent.record);
-                let Some(record) = self.records.blocks.get_mut(record_id) else {
-                    return;
-                };
-                let (x, y, width, height, end) =
-                    (record.x, record.y, record.width, record.height, record.end);
-                let Some(wrapper) = self.records.blocks.get_mut(w) else {
-                    return;
-                };
-                if wrapper.end == u32::MAX {
-                    wrapper.x = host_left;
-                    wrapper.y = y - shift;
-                }
-                let (wx, wy) = (wrapper.x, wrapper.y);
-                let new_x = x - wx;
-                let new_y = y - wy;
-                wrapper.width = wrapper.width.max(new_x + width);
-                wrapper.height = wrapper.height.max(new_y + height);
-                wrapper.end = end;
-                if let Some(record) = self.records.blocks.get_mut(record_id) {
-                    record.x = new_x;
-                    record.y = new_y;
-                }
-                self.open_wrap = Some((host_record, w));
-            }
+            self.close_split_wrap(record_id, index, shift);
         }
+    }
+
+    /// Fit the anonymous block of a split inline around its finished block.
+    #[cold]
+    #[inline(never)]
+    fn close_split_wrap(&mut self, record_id: u32, index: usize, shift: f32) {
+        let Some(w) = self.take_split_wrap(record_id) else {
+            return;
+        };
+        let host = self.state.frames.get(index.wrapping_sub(1));
+        let host_left = host.map_or(0.0, |parent| parent.used.edge_left);
+        let host_record = host.map_or(NO_RECORD, |parent| parent.record);
+        let Some(record) = self.records.blocks.get_mut(record_id) else {
+            return;
+        };
+        let (x, y, width, height, end) =
+            (record.x, record.y, record.width, record.height, record.end);
+        let Some(wrapper) = self.records.blocks.get_mut(w) else {
+            return;
+        };
+        if wrapper.end == u32::MAX {
+            wrapper.x = host_left;
+            wrapper.y = y - shift;
+        }
+        let (wx, wy) = (wrapper.x, wrapper.y);
+        let new_x = x - wx;
+        let new_y = y - wy;
+        wrapper.width = wrapper.width.max(new_x + width);
+        wrapper.height = wrapper.height.max(new_y + height);
+        wrapper.end = end;
+        if let Some(record) = self.records.blocks.get_mut(record_id) {
+            record.x = new_x;
+            record.y = new_y;
+        }
+        self.open_wrap = Some((host_record, w));
     }
 
     fn new_split_wrapper(&mut self, host: u32, node: NodeId) -> u32 {
