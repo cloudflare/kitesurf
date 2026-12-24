@@ -160,14 +160,18 @@ impl BufferArena {
     }
 
     #[inline]
-    pub(crate) fn imminent_growth(&self) -> Option<(usize, usize, usize)> {
+    pub(crate) fn imminent_growth_within(
+        &self,
+        max_lookahead: usize,
+    ) -> Option<(usize, usize, usize)> {
         let cap = self.slots.capacity();
         let old_bytes = cap.saturating_mul(Self::SLOT_BYTES);
         if old_bytes < 128 * 1024 {
             return None;
         }
         let free_slots = self.free.len() + (cap - self.slots.len());
-        if free_slots.saturating_mul(Self::SLOT_BYTES) > 256 * 1024 {
+        let lookahead = (old_bytes / 8).min(max_lookahead);
+        if free_slots.saturating_mul(Self::SLOT_BYTES) > lookahead {
             return None;
         }
         let new_bytes = cap

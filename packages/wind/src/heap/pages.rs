@@ -326,7 +326,8 @@ impl Heap {
     #[inline(never)]
     fn take_from_next_page(&mut self, class: SlabClass) -> u32 {
         self.ask_for_look();
-        self.ensure_arena_room();
+        let lookahead = if self.gc_due() { 32 * 1024 } else { 128 * 1024 };
+        self.ensure_arena_room_within(lookahead);
         let index = class.index();
         if let Some(head) = self.pages.free[index].pop() {
             self.pages.used.push(head >> PAGE_SHIFT);

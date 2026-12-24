@@ -39,10 +39,10 @@ impl Vm {
     #[inline(never)]
     fn look_at_heap(&mut self, host: &mut dyn HostHooks<Vm>) {
         self.heap.strings.call_limit = MAX_CALL_DEPTH;
-        self.heap.ensure_arena_room();
         if self.heap.gc_due() {
             self.collect_due(host);
         }
+        self.heap.ensure_arena_room();
     }
 
     /// Makes room for new objects. Usually it is enough to look at the young ones.

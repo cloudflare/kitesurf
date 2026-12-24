@@ -21,7 +21,8 @@ pub(super) const UNNOTICED_BYTES: usize = 128 * 1024;
 /// Keeps small arenas fast while avoiding huge unused tails and pinning moves in large heaps.
 const QUARTER_GROW_BYTES: usize = 512 * 1024;
 const ROOM_MIN_BYTES: usize = 256 * 1024;
-const ROOM_LOOKAHEAD_BYTES: usize = 256 * 1024;
+#[cfg(test)]
+const ROOM_LOOKAHEAD_BYTES: usize = 128 * 1024;
 
 /// Owned buffers held by a value stored in an arena slot.
 /// The collector adds this to the heap live bytes so garbage with large buffers triggers GC.
@@ -366,17 +367,28 @@ impl<T: BufferBytes> Arena<T> {
         (self.slots.len() - 1) as u32
     }
 
-    /// Fires when free room drops to at most an eighth of `old_bytes` (capped at 256 KiB),
+    /// Fires when free room drops to at most an eighth of `old_bytes` (capped at 128 KiB),
     /// so freshly grown arenas do not trigger redundant room requests or stale probes.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn imminent_growth(&self) -> Option<(usize, usize, usize)> {
+        self.imminent_growth_within(ROOM_LOOKAHEAD_BYTES)
+    }
+
+    /// Checks imminent growth with a caller-supplied lookahead cap so per-page checks do not
+    /// slide the cell table thousands of slots ahead of a collection.
+    #[inline]
+    pub(crate) fn imminent_growth_within(
+        &self,
+        max_lookahead: usize,
+    ) -> Option<(usize, usize, usize)> {
         let cap = self.slots.capacity();
         let old_bytes = cap.saturating_mul(Self::SLOT_BYTES);
         if old_bytes < ROOM_MIN_BYTES / 2 {
             return None;
         }
         let free_slots = self.meta.unused + (cap - self.slots.len());
-        let lookahead = (old_bytes / 8).min(ROOM_LOOKAHEAD_BYTES);
+        let lookahead = (old_bytes / 8).min(max_lookahead);
         if free_slots.saturating_mul(Self::SLOT_BYTES) > lookahead {
             return None;
         }

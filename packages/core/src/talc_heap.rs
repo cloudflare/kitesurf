@@ -23,8 +23,8 @@ const TOP_OLD_MIN: usize = 128 * 1024;
 const TOP_MIN: usize = 256 * 1024;
 const GAP_MIN: usize = 256 * 1024;
 const GAP_LOW_MIN: usize = 128 * 1024;
-const GAP_LOW_MAX: usize = 2 * 1024 * 1024;
-const GAP_MAX: usize = 6 * 1024 * 1024;
+const GAP_LOW_MAX: usize = 1536 * 1024;
+const GAP_MAX: usize = 2560 * 1024;
 static PROMOTIONS: AtomicUsize = AtomicUsize::new(0);
 static SLIDES: AtomicUsize = AtomicUsize::new(0);
 static SLIDE_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -852,8 +852,7 @@ impl<P: PageSource> TalcHeap<P> {
         let slide = if need == 0 || gap >= need {
             0
         } else {
-            let floor = if last { req_new / 2 } else { 0 };
-            let extra = (new_size / 8).max(floor).clamp(512 * 1024, 4 * 1024 * 1024);
+            let extra = (new_size / 16).clamp(512 * 1024, 1536 * 1024);
             let target = need.saturating_add(extra);
             align_up_by(target.saturating_sub(gap), top.align.max(WORD_SIZE)).unwrap_or(0)
         };
