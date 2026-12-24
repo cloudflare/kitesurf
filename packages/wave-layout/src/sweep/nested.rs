@@ -369,6 +369,8 @@ impl Sweep<'_, '_> {
         let mark = self.records.mark();
         let open = self.work.open.len();
         let saved = self.swap_state();
+        // A refusal of the sweep that asked for this block stays: it decides the whole page.
+        let outer = self.refusal.take();
         self.depth += 1;
         let index = self.build_frame(node, style, used, parent, true);
         self.state.frames[index].flags |= FRAME_PLACED;
@@ -395,7 +397,9 @@ impl Sweep<'_, '_> {
         self.depth -= 1;
         self.work.open.truncate(open);
         self.restore_state(saved);
-        if let Some(reason) = self.refusal.take() {
+        let refused = self.refusal.take();
+        self.refusal = outer;
+        if let Some(reason) = refused {
             self.records.rollback(mark);
             return Err(reason.key());
         }

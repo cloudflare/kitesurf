@@ -168,9 +168,6 @@ impl Sweep<'_, '_> {
             Some(Reason::Split)
         } else if run.has_float {
             Some(Reason::FloatInText)
-        } else if !is_all && !run.positioned.is_empty() {
-            // Beside blocks the old engine puts these boxes into the block flow, not into a line.
-            Some(Reason::Positioned)
         } else {
             run.obstacle.or_else(|| self.line_obstacle(index))
         };
@@ -285,9 +282,9 @@ impl Sweep<'_, '_> {
             }
         } else {
             let Some(old) = self.live_lines(index, old_first, is_all, why, None, propagate) else {
-                if self.depth == 0 {
-                    self.refusal = Some(why);
-                } else if run.has_float || why == Reason::Floated {
+                // The old engine lays out a block whose lines it cannot take from a run whole, so
+                // a page with one such block keeps its records. Without a box, the page falls back.
+                if run.has_float || why == Reason::Floated {
                     self.cut_float_context(index, why);
                 } else {
                     self.cut_for(index, why);

@@ -1389,12 +1389,35 @@ fn build_leaf_boxes(
         let Some(el) = doc.element(node) else {
             continue;
         };
-        if !leaf_candidate(doc, styles, el, node) {
+        let Some(style_id) = styles.of(el) else {
             continue;
-        }
-        let depth = std::iter::successors(flat_parent(doc, node), |&node| flat_parent(doc, node))
+        };
+        let (role, pseudos) = {
+            let entry = styles.get(style_id);
+            (entry.role, entry.pseudos)
+        };
+        let target = if leaf_candidate(doc, styles, el, node) {
+            node
+        } else {
+            let pseudo =
+                pseudos & (HAS_BEFORE | HAS_AFTER) != 0 && pseudo_needs_old(styles, style_id, node);
+            // The old engine lays out an inline element whose pseudo the sweep cannot, and a block
+            // inside an inline element; either way it needs the box of the block that holds them.
+            let split = role == Role::Block;
+            if !pseudo && !split {
+                continue;
+            }
+            let Some((block, in_inline)) = block_above(doc, styles, node) else {
+                continue;
+            };
+            if !pseudo && !in_inline {
+                continue;
+            }
+            block
+        };
+        let depth = std::iter::successors(flat_parent(doc, target), |&node| flat_parent(doc, node))
             .count() as u32;
-        candidates.push((depth, node));
+        candidates.push((depth, target));
     }
     candidates.sort_unstable_by_key(|&(depth, _)| depth);
     box_ids.reserve(doc.node_count());
@@ -1445,7 +1468,7 @@ fn leaf_candidate(doc: &Document, styles: &mut Styles<'_>, el: &ElementData, nod
                     && &*el.local_name == "details"
                     && details_needs_island(doc, node))
                 || (pseudos & (HAS_BEFORE | HAS_AFTER) != 0
-                    && block_pseudo_island(styles, style_id, node))
+                    && pseudo_needs_old(styles, style_id, node))
         }
         _ => false,
     }
@@ -1457,17 +1480,42 @@ fn details_needs_island(doc: &Document, node: NodeId) -> bool {
     flat::is_details_island(doc, node) || flat::is_closed(doc, node)
 }
 
+/// Whether the sweep cannot lay out the `::before` or `::after` of `node` in the lines of its
+/// block. An inline pseudo with text is a piece of the lines; one without text, or with a box of
+/// its own, needs the old engine.
 #[cold]
 #[inline(never)]
-fn block_pseudo_island(styles: &mut Styles<'_>, style_id: u32, node: NodeId) -> bool {
+fn pseudo_needs_old(styles: &mut Styles<'_>, style_id: u32, node: NodeId) -> bool {
     [PseudoElement::Before, PseudoElement::After]
         .into_iter()
-        .any(|pseudo| {
-            matches!(
-                styles.pseudo_of(style_id, node, pseudo),
-                Some(Role::Block | Role::Island)
-            )
+        .any(|pseudo| match styles.pseudo_of(style_id, node, pseudo) {
+            None => false,
+            Some(Role::Inline) => styles
+                .piece(style_id, node, pseudo == PseudoElement::Before)
+                .is_none(),
+            Some(_) => true,
         })
+}
+
+/// The nearest block above `node`, and whether an inline element lies between them.
+#[cold]
+#[inline(never)]
+fn block_above(doc: &Document, styles: &mut Styles<'_>, node: NodeId) -> Option<(NodeId, bool)> {
+    let mut in_inline = false;
+    let mut current = flat_parent(doc, node);
+    while let Some(id) = current {
+        let style_id = styles.of(doc.element(id)?)?;
+        match styles.get(style_id).role {
+            Role::Block => return Some((id, in_inline)),
+            Role::Inline => {
+                in_inline = true;
+                current = flat_parent(doc, id);
+            }
+            Role::Contents => current = flat_parent(doc, id),
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Styles for the blocks whose records have no box in the leaf-only box tree.
