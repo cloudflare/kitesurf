@@ -54,8 +54,8 @@ fn stack_error() -> JsError {
 }
 
 fn waiting_at(vm: &mut Vm, frame: CallFrame) -> Option<Waiting> {
-    let end = frame.pc as usize;
-    let body = vm.chunk_body(frame.chunk).ok()?;
+    let end = frame.pc() as usize;
+    let body = vm.chunk_body(frame.chunk()).ok()?;
     let &[word, payload] = body.code.get(end.checked_sub(2)?..end)? else {
         return None;
     };
@@ -100,7 +100,7 @@ pub(crate) fn await_in_async_fn(
         }
     }
     if let Some(frame) = vm.frames.last_mut() {
-        frame.pc = instr_pc + 2;
+        frame.set_pc(instr_pc + 2);
     }
     ExtOutcome::Unhandled
 }
@@ -145,7 +145,7 @@ fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callers: usize, task: Option<T
 /// Moves the registers of a waiting function to its record and removes the frame. Registers
 /// that the instruction does not list hold leftovers, which must not stay alive that long.
 fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) -> Turn {
-    let base = frame.reg_base as usize;
+    let base = frame.reg_base() as usize;
     let source = vm.regs.get_mut(base + waiting.source);
     let operand = source.map(core::mem::take).unwrap_or_default();
     vm.root_temp(operand);
@@ -162,8 +162,8 @@ fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) ->
         Task { record, promise }
     });
     let index = vm.heap.kind_payload_of(task.record).1;
-    let end = (base + waiting.in_use).min(frame.reg_end as usize);
-    let captures = vm.open_upvals_top > frame.reg_base;
+    let end = (base + waiting.in_use).min(frame.reg_end() as usize);
+    let captures = vm.open_upvals_top > frame.reg_base();
     if let Some(mut data) = vm.heap.generators.get_raw_mut(index) {
         let registers = &mut vm.regs[base..end];
         // Later waits often need a few registers more than earlier ones.
@@ -173,9 +173,9 @@ fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) ->
         data.saved.clear();
         data.saved.reserve_exact(size);
         data.saved.extend([
-            Value::from_object(frame.closure),
-            Value::from_i32(frame.pc as i32),
-            Value::from_i32((i32::from(frame.argc) << 8) | i32::from(waiting.dest)),
+            Value::from_object(frame.closure()),
+            Value::from_i32(frame.pc() as i32),
+            Value::from_i32((i32::from(frame.argc()) << 8) | i32::from(waiting.dest)),
         ]);
         // Closing captured variables still reads them from the registers. All others are moved,
         // for the reason that `move_values` gives.
@@ -186,7 +186,7 @@ fn park(vm: &mut Vm, frame: CallFrame, waiting: &Waiting, task: Option<Task>) ->
         }
     }
     if captures {
-        close_captured(vm, index, POSITION, frame.reg_base);
+        close_captured(vm, index, POSITION, frame.reg_base());
     }
     pop_frame_cleanup(vm, frame);
     Turn::Wait(task, operand)
@@ -224,7 +224,7 @@ fn unpark(vm: &mut Vm, record: ObjectId) -> Result<usize, JsError> {
     };
     let mut captures = false;
     if let Some(mut data) = vm.heap.generators.get_raw_mut(index) {
-        let registers = &mut vm.regs[base..frame.reg_end as usize];
+        let registers = &mut vm.regs[base..frame.reg_end() as usize];
         move_back(
             data.saved.get_mut(POSITION..).unwrap_or_default(),
             registers,
@@ -303,7 +303,7 @@ pub(crate) fn resume_async_fn(
         match outcome {
             Ok(value) => vm.regs[dest] = value,
             Err(reason) => {
-                let after = vm.frames.last().map_or(0, |frame| frame.pc);
+                let after = vm.frames.last().map_or(0, |frame| frame.pc());
                 let thrown = raise_throw(vm, after.saturating_sub(2), reason);
                 if matches!(thrown, OpResult::Unhandled) {
                     return failure(vm, callers);
@@ -338,7 +338,7 @@ pub(crate) fn call_async_fn(
             push_invoke_frame(vm, closure, chunk, this, args)?;
             vm.clear_leftovers(args.len());
             if let Some(frame) = vm.frames.last_mut() {
-                frame.flags |= FRAME_IS_ASYNC;
+                frame.add_flags(FRAME_IS_ASYNC);
             }
             Ok(run(vm, host, callers, None))
         })?;

@@ -354,7 +354,7 @@ fn sync_global_bindings(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: usize) ->
 fn root_exec_state(vm: &mut Vm) {
     let mut values: Vec<Value> = vm.regs.clone();
     values.extend_from_slice(&vm.handle_stack);
-    values.extend(vm.frames.iter().map(|f| Value::from_object(f.closure)));
+    values.extend(vm.frames.iter().map(|f| Value::from_object(f.closure())));
     for cold in &vm.cold_frames {
         values.push(cold.new_target);
         if let Some(id) = cold.arguments_obj {

@@ -127,7 +127,7 @@ pub(crate) fn new_object_learn(vm: &mut Vm, word: u32, ipc: u32) -> Value {
     let Some(frame) = vm.frames.last().copied() else {
         return Value::from_object(alloc_plain_id(vm, init_class));
     };
-    let chunk = frame.chunk;
+    let chunk = frame.chunk();
     let depth = vm.frames.len().min(usize::from(u16::MAX)) as u16;
     let key = (chunk, ipc);
     let outcome = literal_sites::observe_site(&mut vm.heap, &vm.frames, key, init_class, depth);
@@ -140,7 +140,7 @@ pub(crate) fn new_object_learn(vm: &mut Vm, word: u32, ipc: u32) -> Value {
         return Value::from_object(alloc_plain_id(vm, best));
     }
     let id = alloc_plain_id(vm, init_class);
-    literal_sites::record_site_last(&mut vm.heap, key, id, depth, frame.reg_base);
+    literal_sites::record_site_last(&mut vm.heap, key, id, depth, frame.reg_base());
     Value::from_object(id)
 }
 

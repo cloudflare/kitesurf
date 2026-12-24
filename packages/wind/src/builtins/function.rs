@@ -356,7 +356,7 @@ fn bound_call_trampoline(
     _this: Value,
     args: &[Value],
 ) -> R<Value> {
-    let Some(closure) = vm.frames.last().map(|frame| frame.closure) else {
+    let Some(closure) = vm.frames.last().map(|frame| frame.closure()) else {
         return Err(err(ErrorKind::InternalError, "bound function is missing"));
     };
     let Some(bound) = bound_function(vm, closure) else {

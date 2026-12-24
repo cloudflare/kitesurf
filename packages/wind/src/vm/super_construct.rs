@@ -43,7 +43,7 @@ fn constructor_frame(vm: &Vm, closure: ObjectId) -> Option<usize> {
     (0..running).rev().find(|&index| {
         let candidate = vm.frames[index];
         candidate.has_flag(FRAME_IS_CONSTRUCT)
-            && upvalue::closure_home(vm, candidate.closure) == home
+            && upvalue::closure_home(vm, candidate.closure()) == home
     })
 }
 
@@ -73,7 +73,7 @@ pub(crate) fn super_construct(
     let running = vm.frames.len().saturating_sub(1);
     let frame_index = constructor_frame(vm, closure);
     let constructor = match (frame_index, captured) {
-        (Some(index), _) => vm.frames[index].closure,
+        (Some(index), _) => vm.frames[index].closure(),
         (None, Some(_)) => class_constructor(vm, closure).ok_or_else(already_called)?,
         (None, None) => return Err(already_called()),
     };
@@ -84,7 +84,7 @@ pub(crate) fn super_construct(
     let frame = frame_index.map(|index| vm.frames[index]);
     let kept = frame
         .filter(|frame| frame.has_flag(FRAME_HAS_COLD))
-        .and_then(|frame| vm.cold_frames.get(frame.cold_idx as usize))
+        .and_then(|frame| vm.cold_frames.get(frame.cold_idx() as usize))
         .map(|cold| cold.new_target);
     let new_target = captured
         .map(|captured| captured.new_target)
@@ -93,9 +93,9 @@ pub(crate) fn super_construct(
         .unwrap_or(Value::from_object(constructor));
     let implicit = vm.heap.header(constructor).aux_u32 == 1;
     let forwarded: Vec<Value> = match frame {
-        Some(frame) if implicit && args.is_empty() && frame.argc > 0 => {
-            let start = frame.reg_base as usize + 1;
-            let given = vm.regs.get(start..start + usize::from(frame.argc));
+        Some(frame) if implicit && args.is_empty() && frame.argc() > 0 => {
+            let start = frame.reg_base() as usize + 1;
+            let given = vm.regs.get(start..start + usize::from(frame.argc()));
             given.unwrap_or(&[]).to_vec()
         }
         _ => Vec::new(),
@@ -110,14 +110,14 @@ pub(crate) fn super_construct(
     // The parent has run even when this was the second call, and only then is it an error.
     let this = match (captured, frame) {
         (Some(captured), _) => upvalue::read_upval(vm, running, captured.this),
-        (None, frame) => frame.and_then(|frame| vm.regs.get(frame.reg_base as usize).copied()),
+        (None, frame) => frame.and_then(|frame| vm.regs.get(frame.reg_base() as usize).copied()),
     };
     if this.is_some_and(|this| this.is_object()) {
         return Err(already_called());
     }
     if let Some(captured) = captured {
         upvalue::write_upval(vm, running, captured.this, value);
-    } else if let Some(slot) = frame.and_then(|f| vm.regs.get_mut(f.reg_base as usize)) {
+    } else if let Some(slot) = frame.and_then(|f| vm.regs.get_mut(f.reg_base() as usize)) {
         *slot = value;
     }
     // The constructor sets the fields itself after its own `super()`, but not after this one.
@@ -138,9 +138,9 @@ pub(super) fn push_field_init_resume(vm: &mut Vm, instr_pc: u32) -> Option<Resum
     let (closure, reg_base, base) = {
         let frame = vm.frames.last()?;
         (
-            frame.closure,
-            frame.reg_base as usize,
-            frame.reg_end as usize,
+            frame.closure(),
+            frame.reg_base() as usize,
+            frame.reg_end() as usize,
         )
     };
     let init = field_init(vm, closure)?;
@@ -153,10 +153,10 @@ pub(super) fn init_fields(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, instr_pc: u
     let Some(frame) = vm.frames.last().copied() else {
         return ExtOutcome::Unhandled;
     };
-    let Some(init) = field_init(vm, frame.closure) else {
+    let Some(init) = field_init(vm, frame.closure()) else {
         return ExtOutcome::Unhandled;
     };
-    let object = vm.regs[frame.reg_base as usize];
+    let object = vm.regs[frame.reg_base() as usize];
     if enter_field_init(vm, init, object, instr_pc) {
         return ExtOutcome::Pushed;
     }

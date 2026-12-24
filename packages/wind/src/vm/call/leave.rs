@@ -36,8 +36,11 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> FastReturn {
     let [.., _, frame] = vm.frames.as_slice() else {
         return FastReturn::Slow;
     };
-    let (flags, reg_base) = (frame.flags, frame.reg_base);
-    let (ret_dst, value) = if flags
+    let packed = frame.base_ret_flags();
+    let reg_base = packed as u32;
+    let ret_dst = (packed >> 32) as u16;
+    let flags = (packed >> 48) as u16;
+    let value = if flags
         & (LEAVES_LOOP | FRAME_IS_ROUND | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_TRAP)
         != 0
     {
@@ -51,24 +54,23 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> FastReturn {
                 FastReturn::Slow
             };
         }
-        let ret_dst = frame.ret_dst;
         let value = finish_unusual(vm, value);
         if value.is_empty() {
             return FastReturn::Slow;
         }
-        (ret_dst, value)
+        value
     } else {
-        let ret_dst = frame.ret_dst;
         if vm.open_upvals_top > reg_base {
             upvalue::close_upvalues(vm, reg_base);
         }
         vm.frames.pop();
-        (ret_dst, value)
+        value
     };
-    let Some(caller) = vm.frames.last().copied() else {
+    let regs = vm.regs.as_mut_ptr();
+    let Some(caller) = vm.frames.last() else {
         return FastReturn::Slow;
     };
-    let resume = Resume::at(vm, &caller);
+    let resume = Resume::at_regs(regs, caller);
     if ret_dst != NO_RESULT {
         resume.pin.set_reg(usize::from(ret_dst), value);
     }
@@ -82,12 +84,14 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
     let [.., caller, frame] = vm.frames.as_slice() else {
         return Value::EMPTY;
     };
-    let (flags, reg_base) = (frame.flags, frame.reg_base);
+    let packed = frame.base_ret_flags();
+    let reg_base = packed as u32;
+    let flags = (packed >> 48) as u16;
     if flags & FRAME_IS_TRAP != 0 {
         if flags & FRAME_HAS_COLD != 0 {
             return Value::EMPTY;
         }
-        let (strict, argc) = (caller.has_flag(FRAME_IS_STRICT), frame.argc);
+        let (strict, argc) = (caller.has_flag(FRAME_IS_STRICT), frame.argc());
         let answer = super::trap::finish_trap_fast(vm, strict, reg_base, argc, value);
         return if answer.is_empty() {
             Value::EMPTY
@@ -95,7 +99,7 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
             pop_unusual(vm, reg_base, answer)
         };
     }
-    let (cold_idx, chunk, caller_base) = (frame.cold_idx, frame.chunk, caller.reg_base);
+    let (cold_idx, chunk, caller_base) = (frame.cold_idx(), frame.chunk(), caller.reg_base());
     if flags & FRAME_HAS_COLD != 0
         && vm
             .cold_frames

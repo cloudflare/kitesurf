@@ -173,7 +173,7 @@ pub(crate) fn declare_global_var(
         .frames
         .last()
         .copied()
-        .is_some_and(|f| chunk_named(vm, f.chunk, "eval"));
+        .is_some_and(|f| chunk_named(vm, f.chunk(), "eval"));
     let flags = if eval_chunk {
         PropertyFlags::DEFAULT
     } else {
@@ -214,7 +214,7 @@ fn assign_lexical(vm: &mut Vm, atom: Atom, value: Value) -> Result<bool, JsError
             return Err(property::type_error("Assignment to constant variable."));
         }
     } else if !vm.frames.last().is_some_and(|frame| {
-        chunk_named(vm, frame.chunk, "script") || chunk_named(vm, frame.chunk, "module")
+        chunk_named(vm, frame.chunk(), "script") || chunk_named(vm, frame.chunk(), "module")
     }) {
         return Err(tdz_error(vm, atom));
     }
@@ -445,7 +445,8 @@ fn make_eval_closure(
 ) -> Result<Value, JsError> {
     let frame = vm.frames[frame_index];
     let descriptors = vm.chunk_body(chunk)?.upvalues.clone();
-    let env = with_env::source_node(vm, frame.reg_base as usize, source).and_then(Value::as_object);
+    let env =
+        with_env::source_node(vm, frame.reg_base() as usize, source).and_then(Value::as_object);
     let base = vm.enter_roots();
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
@@ -453,8 +454,8 @@ fn make_eval_closure(
     let object = vm.heap.alloc_object(SlabClass::Class2, header);
     let value = Value::from_object(object);
     vm.heap.roots.push(value);
-    let upvalues = upvalue::resolve_upvalues(vm, frame_index, frame.reg_base, &descriptors);
-    let home = upvalue::closure_home(vm, frame.closure);
+    let upvalues = upvalue::resolve_upvalues(vm, frame_index, frame.reg_base(), &descriptors);
+    let home = upvalue::closure_home(vm, frame.closure());
     let index = vm.heap.alloc_closure(ClosureData {
         chunk: Some(chunk),
         env,
@@ -534,7 +535,7 @@ fn prepare_direct_eval(
     args: ExtArgs,
     source_reg: u8,
 ) -> Result<(Value, Value), JsError> {
-    let mut eval_scope = parse_eval_scope(vm, frame.chunk, args.atom_hi16());
+    let mut eval_scope = parse_eval_scope(vm, frame.chunk(), args.atom_hi16());
     let new_target = vm.atoms.intern("new.target");
     let private_names: Vec<String> = eval_scope
         .bindings
@@ -549,7 +550,7 @@ fn prepare_direct_eval(
     let class_init = args.b1() & 1 != 0;
     eval_scope.super_call = args.b1() & 4 != 0;
     let rules = crate::parser::EvalRules {
-        allow_super: upvalue::closure_home(vm, frame.closure).is_some(),
+        allow_super: upvalue::closure_home(vm, frame.closure()).is_some(),
         allow_super_call: eval_scope.super_call,
         allow_new_target: eval_scope.bindings.iter().any(|b| b.atom == new_target),
         class_init,
@@ -576,7 +577,7 @@ fn prepare_direct_eval(
         }
     }
     let closure = make_eval_closure(vm, chunk, frame_index, source_reg)?;
-    Ok((closure, read_reg(vm, frame.reg_base as usize, 0)))
+    Ok((closure, read_reg(vm, frame.reg_base() as usize, 0)))
 }
 
 #[optimize(size)]
@@ -632,7 +633,7 @@ pub(super) fn direct_eval(
     };
     let strict = frame.has_flag(FRAME_IS_STRICT);
     if !strict {
-        let slot = frame.reg_base as usize;
+        let slot = frame.reg_base() as usize;
         if vm
             .regs
             .get(slot)

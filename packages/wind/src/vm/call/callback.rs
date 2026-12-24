@@ -434,7 +434,7 @@ pub(crate) fn finish_invoked(vm: &mut Vm, value: Value) -> InvokeReturn {
     let Some(frame) = vm.frames.last() else {
         return InvokeReturn::Slow;
     };
-    let (flags, reg_base) = (frame.flags, frame.reg_base);
+    let (flags, reg_base) = (frame.flags(), frame.reg_base());
     if flags & (OTHER | FRAME_IS_INVOKE) != FRAME_IS_INVOKE || vm.open_upvals_top > reg_base {
         return InvokeReturn::Slow;
     }
@@ -459,7 +459,7 @@ fn clear_sort_extra(vm: &mut Vm, from: usize, to: usize) {
 
 #[cfg(test)]
 fn rewind_sort_test_tail(vm: &mut Vm, from: usize) {
-    let end = vm.frames.last().map_or(0, |frame| frame.reg_end as usize);
+    let end = vm.frames.last().map_or(0, |frame| frame.reg_end() as usize);
     if let Some(unwritten) = vm.regs.get_mut(from..end) {
         unwritten.fill(Value::from_i32(-559_038_737));
     }

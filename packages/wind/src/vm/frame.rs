@@ -4,6 +4,8 @@
 
 //! Compact call frames and the cold side table for rare frame state.
 
+use core::num::NonZeroU32;
+
 use crate::compiler::bytecode::WIDE_SLOT_BASE;
 use crate::error::JsError;
 use crate::value::{ChunkId, ObjectId, Value};
@@ -95,53 +97,280 @@ impl Default for CallFrameCold {
     }
 }
 
-/// A running function. The last fields repeat what its chunk and its closure say, so that a
-/// return to it needs neither of them. They hold addresses, as pointers would not be `Sync`.
+/// Pointer pair (`upvals`, `body`) packed into one `u64` on 32-bit targets so `Resume::at_regs`
+/// loads both with one `i64.load` and frame pushes write both with one `i64.store`.
+#[cfg(target_pointer_width = "32")]
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FramePtrs(u64);
+
+#[cfg(target_pointer_width = "32")]
+impl FramePtrs {
+    #[inline(always)]
+    pub(crate) const fn new(upvals: usize, body: usize) -> Self {
+        Self((upvals as u64) | ((body as u64) << 32))
+    }
+
+    #[inline(always)]
+    pub(crate) const fn upvals(self) -> usize {
+        self.0 as u32 as usize
+    }
+
+    #[inline(always)]
+    pub(crate) const fn body(self) -> usize {
+        (self.0 >> 32) as u32 as usize
+    }
+}
+
+#[cfg(not(target_pointer_width = "32"))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FramePtrs {
+    upvals: usize,
+    body: usize,
+}
+
+#[cfg(not(target_pointer_width = "32"))]
+impl FramePtrs {
+    #[inline(always)]
+    pub(crate) const fn new(upvals: usize, body: usize) -> Self {
+        Self { upvals, body }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn upvals(self) -> usize {
+        self.upvals
+    }
+
+    #[inline(always)]
+    pub(crate) const fn body(self) -> usize {
+        self.body
+    }
+}
+
+/// Running JS frame packed into five `u64` words on wasm32 so pushes emit five `i64.store`s
+/// and in-loop returns read callee and caller metadata with minimal explicit bounds checks.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CallFrame {
-    pub chunk: ChunkId,
-    pub closure: ObjectId,
-    pub pc: u32,
-    pub reg_base: u32,
-    pub ret_dst: u16,
-    pub argc: u16,
-    pub flags: u16,
-    pub cold_idx: u16,
-    /// The end of its registers. Calls from Rust and accessors start there, and the garbage
-    /// collector looks no further, because old values stay above it.
-    pub reg_end: u32,
-    pub(crate) upvals_len: u32,
-    pub(crate) upvals: usize,
-    /// The address of the code, or zero for code that is not loaded or could run past its end.
-    /// Nothing evicts the code of a frame, and replacing a stub renews the frame that runs it.
-    pub(crate) body: usize,
+    base_ret_flags: u64,
+    ptrs: FramePtrs,
+    pc_upvals: u64,
+    chunk_closure: u64,
+    end_argc_cold: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<CallFrame>() == 32 + 2 * size_of::<usize>());
+const _: () = assert!(core::mem::align_of::<CallFrame>() == 8);
+
+const _: () = {
+    let min = NonZeroU32::MIN;
+    let max = NonZeroU32::MAX;
+    let a = CallFrame::new(
+        ChunkId::new(max),
+        ObjectId::new(min),
+        u32::MAX,
+        0,
+        0,
+        u16::MAX,
+        u16::MAX,
+        0,
+        u32::MAX,
+        0,
+        0,
+        0,
+    );
+    assert!(a.chunk().0.get() == max.get() && a.closure().raw() == min.get());
+    assert!(a.pc() == u32::MAX && a.upvals_len() == 0);
+    assert!(a.reg_base() == 0 && a.ret_dst() == 0 && a.flags() == u16::MAX);
+    assert!(a.reg_end() == u32::MAX && a.argc() == u16::MAX && a.cold_idx() == 0);
+    let b = CallFrame::new(
+        ChunkId::new(min),
+        ObjectId::new(max),
+        0,
+        u32::MAX,
+        NO_RESULT,
+        0,
+        0,
+        u16::MAX,
+        0,
+        u32::MAX,
+        0,
+        0,
+    );
+    assert!(b.chunk().0.get() == min.get() && b.closure().raw() == max.get());
+    assert!(b.pc() == 0 && b.upvals_len() == u32::MAX);
+    assert!(b.reg_base() == u32::MAX && b.ret_dst() == NO_RESULT && b.flags() == 0);
+    assert!(b.reg_end() == 0 && b.argc() == 0 && b.cold_idx() == u16::MAX);
+};
 
 impl CallFrame {
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(crate) const fn new(
+        chunk: ChunkId,
+        closure: ObjectId,
+        pc: u32,
+        reg_base: u32,
+        ret_dst: u16,
+        argc: u16,
+        flags: u16,
+        cold_idx: u16,
+        reg_end: u32,
+        upvals_len: u32,
+        upvals: usize,
+        body: usize,
+    ) -> Self {
+        Self {
+            base_ret_flags: (reg_base as u64) | ((ret_dst as u64) << 32) | ((flags as u64) << 48),
+            ptrs: FramePtrs::new(upvals, body),
+            pc_upvals: (pc as u64) | ((upvals_len as u64) << 32),
+            chunk_closure: (chunk.0.get() as u64) | ((closure.raw() as u64) << 32),
+            end_argc_cold: (reg_end as u64) | ((argc as u64) << 32) | ((cold_idx as u64) << 48),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn base_ret_flags(&self) -> u64 {
+        self.base_ret_flags
+    }
+
+    #[inline(always)]
+    pub(crate) const fn ptrs(&self) -> FramePtrs {
+        self.ptrs
+    }
+
+    #[inline(always)]
+    pub(crate) const fn pc_upvals(&self) -> u64 {
+        self.pc_upvals
+    }
+
+    #[inline(always)]
+    pub const fn reg_base(&self) -> u32 {
+        self.base_ret_flags as u32
+    }
+
+    #[inline(always)]
+    pub const fn ret_dst(&self) -> u16 {
+        (self.base_ret_flags >> 32) as u16
+    }
+
+    #[inline(always)]
+    pub const fn flags(&self) -> u16 {
+        (self.base_ret_flags >> 48) as u16
+    }
+
+    #[inline(always)]
+    pub const fn pc(&self) -> u32 {
+        self.pc_upvals as u32
+    }
+
+    #[inline(always)]
+    pub(crate) const fn upvals_len(&self) -> u32 {
+        (self.pc_upvals >> 32) as u32
+    }
+
+    #[inline(always)]
+    pub(crate) const fn upvals(&self) -> usize {
+        self.ptrs.upvals()
+    }
+
+    #[inline(always)]
+    pub(crate) const fn body(&self) -> usize {
+        self.ptrs.body()
+    }
+
+    #[inline(always)]
+    pub const fn chunk(&self) -> ChunkId {
+        match NonZeroU32::new(self.chunk_closure as u32) {
+            Some(raw) => ChunkId::new(raw),
+            None => ChunkId::new(NonZeroU32::MIN),
+        }
+    }
+
+    #[inline(always)]
+    pub const fn closure(&self) -> ObjectId {
+        match NonZeroU32::new((self.chunk_closure >> 32) as u32) {
+            Some(raw) => ObjectId::new(raw),
+            None => ObjectId::new(NonZeroU32::MIN),
+        }
+    }
+
+    #[inline(always)]
+    pub const fn reg_end(&self) -> u32 {
+        self.end_argc_cold as u32
+    }
+
+    #[inline(always)]
+    pub const fn argc(&self) -> u16 {
+        (self.end_argc_cold >> 32) as u16
+    }
+
+    #[inline(always)]
+    pub const fn cold_idx(&self) -> u16 {
+        (self.end_argc_cold >> 48) as u16
+    }
+
+    #[inline(always)]
+    pub fn set_pc(&mut self, pc: u32) {
+        self.pc_upvals = (self.pc_upvals & !0xFFFF_FFFF) | u64::from(pc);
+    }
+
+    /// Replaces `pc` using the active frame's static `upvals_len` to avoid a read-modify-write
+    /// load on the caller frame during in-loop calls.
+    #[inline(always)]
+    pub(crate) fn set_pc_with_upvals_len(&mut self, pc: u32, upvals_len: u32) {
+        debug_assert_eq!(self.upvals_len(), upvals_len);
+        self.pc_upvals = u64::from(pc) | (u64::from(upvals_len) << 32);
+    }
+
+    #[inline(always)]
+    pub fn add_flags(&mut self, mask: u16) {
+        self.base_ret_flags |= u64::from(mask) << 48;
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_flags(&mut self, mask: u16) {
+        self.base_ret_flags &= !(u64::from(mask) << 48);
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_ret_dst(&mut self, dst: u16) {
+        self.base_ret_flags = (self.base_ret_flags & !(0xFFFF_u64 << 32)) | (u64::from(dst) << 32);
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_reg_end(&mut self, reg_end: u32) {
+        self.end_argc_cold = (self.end_argc_cold & !0xFFFF_FFFF) | u64::from(reg_end);
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_cold_idx(&mut self, cold_idx: u16) {
+        self.end_argc_cold =
+            (self.end_argc_cold & !(0xFFFF_u64 << 48)) | (u64::from(cold_idx) << 48);
+    }
+
     /// Returns `true` when all bits of `flag` are set.
     #[inline]
-    pub const fn has_flag(self, flag: u16) -> bool {
-        self.flags & flag != 0
+    pub const fn has_flag(&self, flag: u16) -> bool {
+        self.flags() & flag != 0
     }
 
     /// Returns `true` when this frame owns a cold side-table entry.
     #[inline]
-    pub const fn has_cold(self) -> bool {
+    pub const fn has_cold(&self) -> bool {
         self.has_flag(FRAME_HAS_COLD)
     }
 
     /// Returns `true` for an entry frame.
     #[inline]
-    pub const fn is_entry(self) -> bool {
+    pub const fn is_entry(&self) -> bool {
         self.has_flag(FRAME_IS_ENTRY)
     }
 
     /// Returns `true` for an invoke frame returning directly to Rust.
     #[inline]
-    pub const fn is_invoke(self) -> bool {
+    pub const fn is_invoke(&self) -> bool {
         self.has_flag(FRAME_IS_INVOKE)
     }
 
@@ -149,7 +378,7 @@ impl CallFrame {
     /// it cannot start in that window.
     #[inline(always)]
     pub(super) const fn is_wide(&self) -> bool {
-        self.reg_end - self.reg_base > WIDE_SLOT_BASE as u32
+        self.reg_end() - self.reg_base() > WIDE_SLOT_BASE as u32
     }
 
     /// How deep the stack may be for a call to stay in the fast path. `limit` is

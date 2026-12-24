@@ -391,7 +391,7 @@ fn with_key(
     let object = read_reg(vm, base, object);
     if op == ExtOp::HasPrivateKey && mode == HAS_THROUGH_CACHE {
         let index = usize::from(key);
-        let chunk = vm.frames.last().map(|frame| frame.chunk);
+        let chunk = vm.frames.last().map(|frame| frame.chunk());
         let site = chunk
             .and_then(|chunk| PrivateSite::of(load_ic(vm, chunk, index)?, chunk, index, 0))
             .ok_or_else(|| internal("missing private cache"))?;
@@ -448,7 +448,7 @@ fn key_atom(key: Value) -> Result<Atom, JsError> {
 /// no cache can rely on the class of an object, so those that already do have to be emptied.
 #[optimize(size)]
 fn create_key(vm: &mut Vm, instr_pc: u32) -> Result<Value, JsError> {
-    let chunk = vm.frames.last().map(|frame| frame.chunk);
+    let chunk = vm.frames.last().map(|frame| frame.chunk());
     let chunk = chunk.ok_or_else(|| internal("no class to make a private key for"))?;
     let names = &mut vm.private_names;
     let key = names.last + 1;

@@ -67,7 +67,7 @@ fn call_spread_rest(
     let rest_obj = read_reg(vm, base, (args.arg0 >> 8) as u8);
     if rest_obj.is_undefined() && iter::arrays_are_intact(vm) {
         let leading = usize::from(args.b3());
-        let rest_count = usize::from(frame.argc).saturating_sub(leading);
+        let rest_count = usize::from(frame.argc()).saturating_sub(leading);
         let prefix = usize::from(args.b1());
         let first = usize::from(args.b0());
         let total = prefix + rest_count;
@@ -117,7 +117,7 @@ fn call_spread_rest_slow(
     let rest_obj_reg = (args.arg0 >> 8) as u8;
     let mut rest_obj = read_reg(vm, base, rest_obj_reg);
     if rest_obj.is_undefined() {
-        let end = base + 1 + usize::from(frame.argc);
+        let end = base + 1 + usize::from(frame.argc());
         let start = (base + 1 + usize::from(args.b3())).min(end);
         rest_obj = iter::array_from_registers(vm, start..end);
         set_dest(vm, base + usize::from(rest_obj_reg), rest_obj);

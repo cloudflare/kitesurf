@@ -92,20 +92,20 @@ impl Vm {
     pub(super) fn visit_data_roots(&self, visit: &mut impl FnMut(Value)) {
         for frame in &self.frames {
             let gen_slot = usize::from(frame.has_flag(FRAME_IS_GENERATOR));
-            let start = (frame.reg_base as usize).saturating_sub(gen_slot);
-            let end = (frame.reg_end as usize).min(self.regs.len());
+            let start = (frame.reg_base() as usize).saturating_sub(gen_slot);
+            let end = (frame.reg_end() as usize).min(self.regs.len());
             for &value in self.regs.get(start..end).unwrap_or(&[]) {
                 visit(value);
             }
-            visit(Value::from_object(frame.closure));
+            visit(Value::from_object(frame.closure()));
         }
         if let Some(frame) = self.parked_gen.parked_frame() {
-            let start = (frame.reg_base as usize).saturating_sub(1);
-            let end = (frame.reg_end as usize).min(self.regs.len());
+            let start = (frame.reg_base() as usize).saturating_sub(1);
+            let end = (frame.reg_end() as usize).min(self.regs.len());
             for &value in self.regs.get(start..end).unwrap_or(&[]) {
                 visit(value);
             }
-            visit(Value::from_object(frame.closure));
+            visit(Value::from_object(frame.closure()));
         }
         for &value in self.handle_stack.iter().chain(&self.kept_targets) {
             visit(value);

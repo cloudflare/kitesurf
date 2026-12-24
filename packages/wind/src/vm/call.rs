@@ -156,7 +156,7 @@ pub(crate) fn pop_frame_cleanup(vm: &mut Vm, frame: CallFrame) {
         vm,
         vm.frames.len().saturating_sub(1),
         frame.has_cold(),
-        frame.cold_idx,
+        frame.cold_idx(),
     );
     if frame.has_flag(super::frame::FRAME_HAS_PARKED)
         || vm
@@ -301,7 +301,7 @@ fn push_js_frame(
     let Some(caller_frame) = vm.frames.last_mut() else {
         return fail_kind(vm, instr_pc, ErrorKind::InternalError, "no caller frame");
     };
-    caller_frame.pc = resume_pc;
+    caller_frame.set_pc(resume_pc);
     if construct && is_default_derived_ctor(vm, callee, chunk) {
         match super_call::push_inherited(vm, callee, site) {
             SuperPush::Pushed => return CallOutcome::Pushed,
@@ -383,9 +383,12 @@ pub(super) fn fail_callee(vm: &mut Vm, instr_pc: u32, callee: Value) -> CallOutc
 #[inline(never)]
 fn iterated_value(vm: &mut Vm, instr_pc: u32) -> Option<Value> {
     let frame = vm.frames.last().copied()?;
-    let word = *body_of(vm, frame.chunk).ok()?.code.get(instr_pc as usize)?;
+    let word = *body_of(vm, frame.chunk())
+        .ok()?
+        .code
+        .get(instr_pc as usize)?;
     let creates = decode_op(word) == Opcode::Call && decode_c(word) == CALL_ITERATOR_METHOD;
-    let receiver = frame.reg_base as usize + usize::from(decode_a(word)) + 1;
+    let receiver = frame.reg_base() as usize + usize::from(decode_a(word)) + 1;
     creates.then(|| vm.regs.get(receiver).copied())?
 }
 fn fail_constructor(vm: &mut Vm, instr_pc: u32, callee: Value) -> CallOutcome {
@@ -395,7 +398,7 @@ fn fail_constructor(vm: &mut Vm, instr_pc: u32, callee: Value) -> CallOutcome {
 /// Stores where the running frame continues, so that a stack trace can find its line.
 pub(super) fn store_pc(vm: &mut Vm, resume_pc: u32) {
     if let Some(frame) = vm.frames.last_mut() {
-        frame.pc = resume_pc;
+        frame.set_pc(resume_pc);
     }
 }
 fn set_reg(vm: &mut Vm, slot: usize, value: Value) {
@@ -412,7 +415,7 @@ fn current_site(
     resume_pc: u32,
 ) -> Option<(CallSite, CallFrame)> {
     let frame = vm.frames.last().copied()?;
-    let caller_base = frame.reg_base as usize;
+    let caller_base = frame.reg_base() as usize;
     Some((
         CallSite {
             caller_base,
@@ -547,7 +550,7 @@ pub(crate) fn call_known(
     let Some(caller) = vm.frames.last() else {
         return Ran::Unhandled;
     };
-    let caller_base = caller.reg_base as usize;
+    let caller_base = caller.reg_base() as usize;
     let slot = caller_base + usize::from(a);
     let Some(callee_id) = callee.as_object() else {
         return fail_callee_ran(vm, instr_pc, callee);
@@ -737,10 +740,10 @@ pub(crate) fn call_method_ic(
         .get(receiver_slot)
         .copied()
         .unwrap_or(Value::UNDEFINED);
-    if let Some(outcome) = host_method_call(vm, host, frame.chunk, ic_index, site, receiver) {
+    if let Some(outcome) = host_method_call(vm, host, frame.chunk(), ic_index, site, receiver) {
         return settle(vm, slot, outcome);
     }
-    let callee = match ic::get_prop_ic(vm, host, frame.chunk, ic_index, receiver, instr_pc) {
+    let callee = match ic::get_prop_ic(vm, host, frame.chunk(), ic_index, receiver, instr_pc) {
         OpResult::Value(value) => value,
         OpResult::Caught => return Ran::Caught,
         OpResult::Unhandled => return Ran::Unhandled,

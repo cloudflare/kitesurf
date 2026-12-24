@@ -134,7 +134,7 @@ pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
 }
 
 fn new_regexp_in_loop(vm: &mut Vm, base: usize, word: u32, payload: u32) -> bool {
-    let Some(chunk) = vm.frames.last().map(|frame| frame.chunk) else {
+    let Some(chunk) = vm.frames.last().map(|frame| frame.chunk()) else {
         return false;
     };
     let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
@@ -176,9 +176,9 @@ fn rest_in_loop(vm: &mut Vm, word: u32, payload: u32) -> bool {
     let Some(frame) = vm.frames.last().copied() else {
         return false;
     };
-    let slot = frame.reg_base as usize + usize::from(bx as u8);
+    let slot = frame.reg_base() as usize + usize::from(bx as u8);
     if mode == REST_LENGTH_ONLY {
-        let len = frame.argc.saturating_sub(payload as u16) as i32;
+        let len = frame.argc().saturating_sub(payload as u16) as i32;
         if let Some(reg) = vm.regs.get_mut(slot) {
             *reg = Value::from_i32(len);
         }
@@ -187,7 +187,7 @@ fn rest_in_loop(vm: &mut Vm, word: u32, payload: u32) -> bool {
     if mode == REST_MATERIALIZE {
         return vm.regs.get(slot).is_some_and(|v| !v.is_undefined());
     }
-    if frame.argc <= u16::from(mode) {
+    if frame.argc() <= u16::from(mode) {
         if let Some(reg) = vm.regs.get_mut(slot) {
             *reg = Value::UNDEFINED;
         }

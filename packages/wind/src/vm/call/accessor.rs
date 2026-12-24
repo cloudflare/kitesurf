@@ -147,7 +147,7 @@ pub(crate) fn enter_field_init_resume(
     }
     let target = find_plain(vm, callee)?;
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = instr_pc + 2;
+        caller.set_pc(instr_pc + 2);
     }
     let place = Place {
         ret_dst: NO_RESULT,
@@ -194,7 +194,7 @@ fn enter(vm: &mut Vm, call: Call) -> Option<Target> {
     // any of them can hold a value that is still needed.
     let base = vm.register_top();
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = call.resume_pc;
+        caller.set_pc(call.resume_pc);
     }
     let place = Place {
         ret_dst: call.dest,

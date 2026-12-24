@@ -47,20 +47,21 @@ impl Resume {
     /// inside `vm.frames` do not have to copy the 40-byte `CallFrame` first.
     #[inline(always)]
     pub(super) fn at_regs(regs: *mut Value, frame: &CallFrame) -> Self {
-        super::slot::set_active_frame(frame.body, frame.upvals, frame.upvals_len);
+        let (ptrs, pc_upvals) = (frame.ptrs(), frame.pc_upvals());
+        super::slot::set_active_frame(ptrs.body(), ptrs.upvals(), (pc_upvals >> 32) as u32);
         let pin = Pin {
-            regs: regs.wrapping_add(frame.reg_base as usize),
+            regs: regs.wrapping_add(frame.reg_base() as usize),
         };
-        let pc = pin.address(frame.pc);
+        let pc = pin.address(pc_upvals as u32);
         Self { pin, pc }
     }
     /// Continues in `frame` at a cached code address, skipping the body's code pointer read.
     /// Only for newly pushed frames whose `pc` is zero.
     #[inline(always)]
     pub(super) fn at_code(vm: &mut Vm, frame: &CallFrame, code: usize) -> Self {
-        super::slot::set_active_frame(frame.body, frame.upvals, frame.upvals_len);
+        super::slot::set_active_frame(frame.body(), frame.upvals(), frame.upvals_len());
         let pin = Pin {
-            regs: vm.regs.as_mut_ptr().wrapping_add(frame.reg_base as usize),
+            regs: vm.regs.as_mut_ptr().wrapping_add(frame.reg_base() as usize),
         };
         let pc = core::ptr::with_exposed_provenance(code);
         Self { pin, pc }
@@ -70,8 +71,8 @@ impl Resume {
     #[inline(always)]
     pub(super) fn top(vm: &mut Vm) -> Option<Self> {
         let frame = vm.frames.last().copied()?;
-        if frame.body == 0 {
-            super::exception::fetch_error(vm, frame.chunk, frame.pc);
+        if frame.body() == 0 {
+            super::exception::fetch_error(vm, frame.chunk(), frame.pc());
             return None;
         }
         Some(Self::at(vm, &frame))
@@ -978,7 +979,7 @@ pub(super) fn backward_slow(
     if (yields || moved)
         && let Some(frame) = vm.frames.last_mut()
     {
-        frame.pc = target;
+        frame.set_pc(target);
     }
     if yields {
         vm.tier_up.lengthen();

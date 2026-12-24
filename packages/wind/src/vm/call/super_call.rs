@@ -70,7 +70,7 @@ pub(crate) fn push_construct_fast(
         return None;
     }
     let site = CallSite {
-        caller_base: caller.reg_base as usize,
+        caller_base: caller.reg_base() as usize,
         a,
         argc,
         instr_pc: 0,
@@ -121,7 +121,7 @@ fn push_construct_checked(vm: &mut Vm, callee: ObjectId, site: CallSite) -> Opti
         *register = this;
     }
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = site.resume_pc;
+        caller.set_pc(site.resume_pc);
     }
     let place = Place {
         ret_dst: u16::from(site.a),
@@ -168,18 +168,18 @@ fn push_super_inner(
     let Some(frame) = vm.frames.last().copied() else {
         return PushOutcome::Fallback;
     };
-    let base = frame.reg_base as usize;
+    let base = frame.reg_base() as usize;
     let started = vm.regs.get(base).is_none_or(|this| this.is_object());
     if started || !frame.has_flag(FRAME_IS_CONSTRUCT) {
         return PushOutcome::Fallback;
     }
-    let new_target = vm.new_target_of(frame);
-    let header = vm.heap.header(frame.closure);
+    let new_target = vm.new_target_of(&frame);
+    let header = vm.heap.header(frame.closure());
     let Some(parent) = header.proto else {
         return PushOutcome::Fallback;
     };
     let (first, argc) = if header.aux_u32 == 1 && argc == 0 {
-        (base + 1, usize::from(frame.argc))
+        (base + 1, usize::from(frame.argc()))
     } else {
         (base + usize::from(arg_base), argc)
     };
@@ -289,7 +289,7 @@ fn push_constructor(vm: &mut Vm, start: Start) -> PushOutcome {
         instance::create_inline(vm, Some(proto))
     };
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = start.resume_pc;
+        caller.set_pc(start.resume_pc);
     }
     let (cold_flag, cold_idx) = if target.entry.has(Entry::NEEDS_NEW_TARGET)
         && start.new_target.as_object() != Some(callee)

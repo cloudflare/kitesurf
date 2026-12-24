@@ -426,7 +426,7 @@ fn prop_ic_common(
     let chunk = match chunk {
         Some(chunk) => chunk,
         None => match vm.top_frame() {
-            Some(frame) => frame.chunk,
+            Some(frame) => frame.chunk(),
             None => return OpResult::Unhandled,
         },
     };
@@ -643,7 +643,7 @@ pub(crate) fn set_prop_ic(
     let Some(frame) = vm.top_frame() else {
         return OpResult::Unhandled;
     };
-    let chunk = frame.chunk;
+    let chunk = frame.chunk();
     let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
         return exception::throw(
