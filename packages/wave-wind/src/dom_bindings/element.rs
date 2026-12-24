@@ -318,6 +318,27 @@ attr_string_getter!(element_class_name_get, "class");
 attr_string_setter!(element_class_name_set, "class");
 attr_string_getter!(element_slot_get, "slot");
 attr_string_setter!(element_slot_set, "slot");
+
+pub(super) fn element_assigned_slot(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let slot = with_state_mut(|s| {
+        s.page.doc.flush_slot_assignments();
+        let slot = s.page.doc.assigned_slot(node)?;
+        let root = s.page.doc.containing_shadow_root_id(slot)?;
+        let open = s
+            .page
+            .doc
+            .shadow_root_data(root)
+            .is_some_and(|data| data.mode == wave_dom::ShadowRootMode::Open);
+        open.then_some(slot)
+    });
+    Ok(wrap_opt(vm, slot))
+}
 pub(super) fn element_request_fullscreen(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

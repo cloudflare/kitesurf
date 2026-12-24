@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use markup5ever::LocalName;
 use wave_dom::NodeId;
+use wave_dom::element::FormControlState;
 use wind::value::Value;
 use wind::vm::Vm;
 
@@ -258,18 +259,74 @@ fn dispatch_input_event(
     );
 }
 
+fn selection_for_target(page: &WavePage, node: NodeId, len: usize) -> (usize, usize) {
+    let selection = match page.doc.form_control_state(node) {
+        Some(
+            FormControlState::TextInput { selection, .. }
+            | FormControlState::TextArea { selection, .. },
+        ) => *selection,
+        _ => (len, len),
+    };
+    let start = selection.0.min(len);
+    let end = selection.1.min(len);
+    (start.min(end), start.max(end))
+}
+
 fn insert_text_at_target(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId, text: &str) -> bool {
-    if text.is_empty() {
-        return false;
-    }
-    let changed = append_text_at_target(host, target, text);
+    let changed = insert_text_in_target(host, target, text);
     if changed {
         dispatch_input_event(vm, host, target, text, "insertText");
     }
     changed
 }
 
-fn append_text_at_target(host: &mut WaveWindHost, target: NodeId, text: &str) -> bool {
+fn insert_text_in_target(host: &mut WaveWindHost, target: NodeId, text: &str) -> bool {
+    let mut state = host.state.borrow_mut();
+    let page = &mut state.page;
+    if !is_editable(page, target) {
+        return false;
+    }
+    let tag = local_name_string(page, target);
+    if tag != "input" && tag != "textarea" {
+        let current = page.text_content(target);
+        page.set_text_content(target, &format!("{current}{text}"));
+        return true;
+    }
+    let current = page.input_value(target);
+    let mut chars: Vec<char> = current.chars().collect();
+    let (start, end) = selection_for_target(page, target, chars.len());
+    let inserted: Vec<char> = text.chars().collect();
+    if start == end && inserted.is_empty() {
+        return false;
+    }
+    let inserted_len = inserted.len();
+    chars.splice(start..end, inserted);
+    let next: String = chars.into_iter().collect();
+    page.set_input_value(target, &next);
+    let caret = start + inserted_len;
+    page.doc.set_text_input_selection(target, caret, caret);
+    true
+}
+
+fn delete_text_at_target(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    target: NodeId,
+    backward: bool,
+) -> bool {
+    let changed = delete_text_in_target(host, target, backward);
+    if changed {
+        let input_type = if backward {
+            "deleteContentBackward"
+        } else {
+            "deleteContentForward"
+        };
+        dispatch_input_event(vm, host, target, "", input_type);
+    }
+    changed
+}
+
+fn delete_text_in_target(host: &mut WaveWindHost, target: NodeId, backward: bool) -> bool {
     let mut state = host.state.borrow_mut();
     let page = &mut state.page;
     if !is_editable(page, target) {
@@ -277,46 +334,45 @@ fn append_text_at_target(host: &mut WaveWindHost, target: NodeId, text: &str) ->
     }
     let tag = local_name_string(page, target);
     if tag == "input" || tag == "textarea" {
-        let current = page.input_value(target);
-        page.set_input_value(target, &format!("{current}{text}"));
-    } else {
-        let current = page.text_content(target);
-        page.set_text_content(target, &format!("{current}{text}"));
+        return delete_in_text_control(page, target, backward);
     }
-    true
-}
-
-fn delete_last_char_at_target(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) -> bool {
-    let changed = delete_last_char_from_target(host, target);
-    if changed {
-        dispatch_input_event(vm, host, target, "", "deleteContentBackward");
-    }
-    changed
-}
-
-fn delete_last_char_from_target(host: &mut WaveWindHost, target: NodeId) -> bool {
-    let mut state = host.state.borrow_mut();
-    let page = &mut state.page;
-    if !is_editable(page, target) {
+    if !backward {
         return false;
     }
-    let tag = local_name_string(page, target);
-    let is_input = tag == "input" || tag == "textarea";
-    let current = if is_input {
-        page.input_value(target)
-    } else {
-        page.text_content(target)
-    };
+    let current = page.text_content(target);
     let mut chars: Vec<char> = current.chars().collect();
     if chars.pop().is_none() {
         return false;
     }
     let next: String = chars.into_iter().collect();
-    if is_input {
-        page.set_input_value(target, &next);
+    page.set_text_content(target, &next);
+    true
+}
+
+fn delete_in_text_control(page: &mut WavePage, target: NodeId, backward: bool) -> bool {
+    let current = page.input_value(target);
+    let mut chars: Vec<char> = current.chars().collect();
+    let len = chars.len();
+    let (start, end) = selection_for_target(page, target, len);
+    let caret = if start < end {
+        chars.drain(start..end);
+        start
+    } else if backward {
+        if start == 0 {
+            return false;
+        }
+        chars.remove(start - 1);
+        start - 1
     } else {
-        page.set_text_content(target, &next);
-    }
+        if start >= len {
+            return false;
+        }
+        chars.remove(start);
+        start
+    };
+    let next: String = chars.into_iter().collect();
+    page.set_input_value(target, &next);
+    page.doc.set_text_input_selection(target, caret, caret);
     true
 }
 
@@ -331,6 +387,13 @@ fn input_type_of(page: &WavePage, target: NodeId) -> String {
 }
 
 fn activate_click_default(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) -> bool {
+    if activate_checkable_click(vm, host, target) {
+        return true;
+    }
+    activate_submit_click(vm, host, target)
+}
+
+fn activate_checkable_click(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) -> bool {
     let (is_checkbox, is_radio, was_checked) = {
         let state = host.state.borrow();
         let page = &state.page;
@@ -346,6 +409,142 @@ fn activate_click_default(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) 
     toggle_click_target(host, target, is_checkbox, was_checked);
     let _ = dispatch_simple_event(vm, host, target, "input", true, false);
     let _ = dispatch_simple_event(vm, host, target, "change", true, false);
+    true
+}
+
+fn is_submit_control(page: &WavePage, node: NodeId) -> bool {
+    let tag = local_name_string(page, node);
+    if tag == "button" {
+        let ty = page
+            .get_attribute(node, &LocalName::from("type"))
+            .map(|(_, value)| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "submit".to_owned());
+        return ty == "submit";
+    }
+    tag == "input" && input_type_of(page, node) == "submit"
+}
+
+fn find_submit_control(page: &WavePage, target: NodeId) -> Option<NodeId> {
+    let mut current = Some(target);
+    while let Some(node) = current {
+        if page.node_type(node) == 1 && is_submit_control(page, node) {
+            return Some(node);
+        }
+        current = page.parent_node(node);
+    }
+    None
+}
+
+fn find_owning_form(page: &WavePage, node: NodeId) -> Option<NodeId> {
+    if let Some((_, id)) = page.get_attribute(node, &LocalName::from("form")) {
+        let id = id.trim();
+        if !id.is_empty() {
+            return page
+                .get_element_by_id(id)
+                .filter(|&form| local_name_string(page, form) == "form");
+        }
+    }
+    let mut current = page.parent_node(node);
+    while let Some(parent) = current {
+        if local_name_string(page, parent) == "form" {
+            return Some(parent);
+        }
+        current = page.parent_node(parent);
+    }
+    None
+}
+
+fn form_passes_validation(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    form: NodeId,
+    submitter: Option<NodeId>,
+) -> bool {
+    let skip = {
+        let state = host.state.borrow();
+        let page = &state.page;
+        page.has_attribute(form, &LocalName::from("novalidate"))
+            || submitter
+                .is_some_and(|node| page.has_attribute(node, &LocalName::from("formnovalidate")))
+    };
+    if skip {
+        return true;
+    }
+    let form_val = crate::state::with_state_mut(|state| state.wrap_node(vm, form));
+    let atom = vm.intern("checkValidity");
+    let Ok(func) = wind::vm::get_property(vm, host, form_val, atom) else {
+        return true;
+    };
+    match vm.call_value(func, form_val, &[], host) {
+        Ok(result) => result.as_bool().unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
+fn activate_submit_click(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) -> bool {
+    let found = {
+        let state = host.state.borrow();
+        let page = &state.page;
+        find_submit_control(page, target).and_then(|submitter| {
+            if page.has_attribute(submitter, &LocalName::from("disabled")) {
+                return None;
+            }
+            let form = find_owning_form(page, submitter)?;
+            if !page.is_connected(form) {
+                return None;
+            }
+            Some((submitter, form))
+        })
+    };
+    let Some((submitter, form)) = found else {
+        return false;
+    };
+    if !form_passes_validation(vm, host, form, Some(submitter)) {
+        return false;
+    }
+    let _ = dispatch_simple_event(vm, host, form, "submit", true, true);
+    true
+}
+
+fn is_text_input_type(ty: &str) -> bool {
+    !matches!(
+        ty,
+        "button"
+            | "submit"
+            | "reset"
+            | "checkbox"
+            | "radio"
+            | "hidden"
+            | "image"
+            | "file"
+            | "range"
+            | "color"
+    )
+}
+
+fn is_text_input_target(host: &WaveWindHost, target: NodeId) -> bool {
+    let state = host.state.borrow();
+    let page = &state.page;
+    local_name_string(page, target) == "input" && is_text_input_type(&input_type_of(page, target))
+}
+
+fn submit_form_on_enter(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) -> bool {
+    let form = {
+        let state = host.state.borrow();
+        let page = &state.page;
+        let Some(form) = find_owning_form(page, target) else {
+            return false;
+        };
+        if !page.is_connected(form) {
+            return false;
+        }
+        form
+    };
+    if !form_passes_validation(vm, host, form, None) {
+        return false;
+    }
+    let _ = dispatch_simple_event(vm, host, form, "submit", true, true);
     true
 }
 
@@ -523,10 +722,19 @@ fn dispatch_key_down_default(
     data: &KeyboardEventData<'_>,
 ) {
     let text = data.text.unwrap_or("");
+    if (data.key == "Enter" || data.code == "Enter") && is_text_input_target(host, target) {
+        let _ = submit_form_on_enter(vm, host, target);
+        return;
+    }
+    if data.key == "Delete" || data.code == "Delete" {
+        let _ = delete_text_at_target(vm, host, target, false);
+        return;
+    }
+    if data.key == "Backspace" {
+        let _ = delete_text_at_target(vm, host, target, true);
+        return;
+    }
     if text.is_empty() {
-        if data.key == "Backspace" {
-            let _ = delete_last_char_at_target(vm, host, target);
-        }
         return;
     }
     let press_ok = dispatch_keyboard_event_on(vm, host, target, "keypress", data);
@@ -543,6 +751,10 @@ fn dispatch_char_event(
 ) {
     let text = data.text.unwrap_or("");
     let effective_text = if text.is_empty() { data.key } else { text };
+    let is_line_break = effective_text == "\r" || effective_text == "\n";
+    if is_line_break && is_text_input_target(host, target) {
+        return;
+    }
     let press = KeyboardEventData {
         text: Some(effective_text),
         ..*data

@@ -851,6 +851,7 @@ impl WaveElement for WavePage {
         } else {
             self.doc.set_text_input_value(node, value);
         }
+        self.doc.refresh_form_validity();
     }
 
     fn input_checked(&self, node: NodeId) -> bool {
@@ -869,6 +870,7 @@ impl WaveElement for WavePage {
         self.dom_ops += 1;
         self.mark_mutated();
         self.doc.set_checkbox_checked(node, checked);
+        self.doc.refresh_form_validity();
     }
 
     fn template_content(&self, node: NodeId) -> Option<NodeId> {

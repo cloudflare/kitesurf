@@ -6,7 +6,7 @@
 
 use wind::host::HostHooks;
 use wind::vm::{NativeFnPtr, Vm};
-use crate::state::{install_accessor, install_ctor, install_method, make_proto};
+use crate::state::{install_accessor, install_ctor, install_method, make_proto, with_state_mut};
 
 use super::install::DomProtos;
 use super::canvas_media::*;
@@ -762,6 +762,28 @@ pub(super) fn install_html_elements_proto(
         "HTMLUnknownElement",
         protos.html_unknown,
         ctor_illegal,
+    );
+
+    let html_slot = child_proto(vm, protos.html_element);
+    install_ctor(vm, host, "HTMLSlotElement", html_slot, slot_ctor);
+    with_state_mut(|s| {
+        s.protos.tag_protos.insert("slot".to_owned(), html_slot);
+    });
+    install_accessor(
+        vm,
+        host,
+        html_slot,
+        "name",
+        Some(slot_name_get),
+        Some(slot_name_set),
+    );
+    install_method(vm, host, html_slot, "assignedNodes", slot_assigned_nodes);
+    install_method(
+        vm,
+        host,
+        html_slot,
+        "assignedElements",
+        slot_assigned_elements,
     );
 
     // Alias constructors.

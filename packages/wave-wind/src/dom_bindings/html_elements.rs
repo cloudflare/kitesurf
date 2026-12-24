@@ -11,13 +11,13 @@ use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
-use crate::state::{HostObjData, alloc_host_with_proto, with_state, with_state_mut};
+use crate::state::{HostObjData, alloc_host_with_proto, make_js_array, with_state, with_state_mut};
 use crate::traits::{WaveDocument, WaveNode};
 
 use super::helpers::{
     arg, arg_bool, arg_i32, arg_str, arg_u32, attr_bool, attr_reflect_get, attr_string,
-    get_internal, resolve_url_attr, resolved_promise, set_attr_raw, set_bool_attr, set_internal,
-    str_of, str_value, this_node, wrap_node,
+    element_tag, get_internal, get_prop_bool, node_children, resolve_url_attr, resolved_promise,
+    set_attr_raw, set_bool_attr, set_internal, str_of, str_value, this_node, wrap_node,
 };
 use super::macros::{attr_string_getter, attr_string_setter, bool_attr_getter, bool_attr_setter};
 use super::named_props::sync_named_after_attr;
@@ -501,5 +501,87 @@ pub(super) fn audio_ctor(
         let src = arg_str(vm, host, args, 0);
         set_attr_raw(vm, node, "src", &src);
     }
+    Ok(wrap_node(vm, node))
+}
+
+fn slot_assigned_node_ids(_vm: &mut Vm, slot: NodeId) -> Vec<NodeId> {
+    with_state_mut(|s| {
+        s.page.doc.flush_slot_assignments();
+        s.page
+            .doc
+            .assigned_nodes(slot)
+            .map(|nodes| nodes.to_vec())
+            .unwrap_or_default()
+    })
+}
+
+fn flatten_slot_nodes(vm: &mut Vm, slot: NodeId) -> Vec<NodeId> {
+    let assigned = slot_assigned_node_ids(vm, slot);
+    if assigned.is_empty() {
+        return node_children(vm, slot);
+    }
+    let mut out = Vec::new();
+    for child in assigned {
+        if element_tag(vm, child) == "slot" {
+            out.extend(flatten_slot_nodes(vm, child));
+        } else {
+            out.push(child);
+        }
+    }
+    out
+}
+
+fn slot_nodes_from_args(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Vec<NodeId>, JsError> {
+    let node = this_node(vm, this)?;
+    let options = arg(args, 0);
+    let flatten = options.is_object() && get_prop_bool(vm, host, options, "flatten");
+    if flatten {
+        Ok(flatten_slot_nodes(vm, node))
+    } else {
+        Ok(slot_assigned_node_ids(vm, node))
+    }
+}
+
+pub(super) fn slot_assigned_nodes(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let nodes = slot_nodes_from_args(vm, host, this, args)?;
+    let items: Vec<Value> = nodes.into_iter().map(|n| wrap_node(vm, n)).collect();
+    Ok(make_js_array(vm, host, &items, None))
+}
+
+pub(super) fn slot_assigned_elements(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let nodes = slot_nodes_from_args(vm, host, this, args)?;
+    let items: Vec<Value> = nodes
+        .into_iter()
+        .filter(|&n| with_state(|s| s.page.doc.is_element(n)))
+        .map(|n| wrap_node(vm, n))
+        .collect();
+    Ok(make_js_array(vm, host, &items, None))
+}
+
+attr_string_getter!(slot_name_get, "name");
+attr_string_setter!(slot_name_set, "name");
+
+pub(super) fn slot_ctor(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = with_state_mut(|s| s.page.create_element(LocalName::from("slot")));
     Ok(wrap_node(vm, node))
 }

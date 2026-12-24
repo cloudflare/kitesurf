@@ -730,6 +730,30 @@ fn select_value_missing(vm: &mut Vm, node: NodeId) -> bool {
     super::select::option_value_string(vm, options[index as usize]).is_empty()
 }
 
+fn parse_non_negative_length(raw: Option<String>) -> Option<usize> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<usize>().ok()
+}
+
+fn apply_length_validity(vm: &mut Vm, node: NodeId, value: &str, flags: &mut ValidityFlags) {
+    if value.is_empty() {
+        return;
+    }
+    let min = parse_non_negative_length(attr_string(vm, node, "minlength"));
+    let max = parse_non_negative_length(attr_string(vm, node, "maxlength"));
+    let len = value.encode_utf16().count();
+    if min.is_some_and(|min| len < min) {
+        flags.too_short = true;
+    }
+    if max.is_some_and(|max| len > max) {
+        flags.too_long = true;
+    }
+}
+
 fn input_validity_flags(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) -> ValidityFlags {
     let mut flags = ValidityFlags {
         custom_error: !control_custom_validity(vm, host, node).is_empty(),
@@ -770,6 +794,12 @@ fn input_validity_flags(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId)
             }
             flags.pattern_mismatch = pattern_mismatch(vm, host, node, &ty, &raw);
             input_range_step_flags(vm, node, &ty, &raw, &mut flags);
+            if matches!(
+                ty.as_str(),
+                "text" | "search" | "url" | "tel" | "email" | "password"
+            ) {
+                apply_length_validity(vm, node, &raw, &mut flags);
+            }
         }
     }
     flags
@@ -784,13 +814,18 @@ pub(super) fn control_validity(
     let tag = element_tag(vm, node);
     match tag.as_str() {
         "input" => input_validity_flags(vm, host, node),
-        "textarea" => ValidityFlags {
-            custom_error,
-            value_missing: attr_exists(vm, node, "required")
-                && control_mutable(vm, host, node)
-                && control_value(vm, node).is_empty(),
-            ..Default::default()
-        },
+        "textarea" => {
+            let value = control_value(vm, node);
+            let mut flags = ValidityFlags {
+                custom_error,
+                value_missing: attr_exists(vm, node, "required")
+                    && control_mutable(vm, host, node)
+                    && value.is_empty(),
+                ..Default::default()
+            };
+            apply_length_validity(vm, node, &value, &mut flags);
+            flags
+        }
         "select" => ValidityFlags {
             custom_error,
             value_missing: select_value_missing(vm, node),
@@ -1029,6 +1064,7 @@ pub(super) fn input_value_set(
     } else {
         with_state_mut(|s| s.page.set_input_value(node, &value));
     }
+    with_state_mut(|s| s.page.doc.refresh_form_validity());
     Ok(Value::UNDEFINED)
 }
 
@@ -1076,6 +1112,7 @@ pub(super) fn input_checked_set(
     if checked && input_type_of(vm, node) == "radio" {
         uncheck_other_radios(vm, node);
     }
+    with_state_mut(|s| s.page.doc.refresh_form_validity());
     Ok(Value::UNDEFINED)
 }
 
@@ -1295,6 +1332,7 @@ pub(super) fn textarea_value_set(
     let node = this_node(vm, this)?;
     let value = str_of(vm, host, arg(args, 0));
     with_state_mut(|s| s.page.set_input_value(node, &value));
+    with_state_mut(|s| s.page.doc.refresh_form_validity());
     Ok(Value::UNDEFINED)
 }
 pub(super) fn textarea_default_value_get(

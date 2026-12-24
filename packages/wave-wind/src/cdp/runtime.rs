@@ -387,7 +387,12 @@ fn settle_await(
     }
     for _ in 0..32 {
         match vm.promise_state(value) {
-            Some((PromiseState::Fulfilled, result)) => return Ok(result),
+            Some((PromiseState::Fulfilled, result)) => {
+                crate::observers::flush_layout_observers(vm, &mut *host);
+                let _ =
+                    crate::web_apis::drain_timers_and_microtasks(vm, &mut *host, 256, false, 0.0);
+                return Ok(result);
+            }
             Some((PromiseState::Rejected, reason)) => {
                 return Err(js_to_string(vm, host, reason));
             }

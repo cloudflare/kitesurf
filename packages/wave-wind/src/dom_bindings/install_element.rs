@@ -159,6 +159,22 @@ pub(super) fn install_element_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, p
         Some(element_slot_get),
         Some(element_slot_set),
     );
+    install_accessor(
+        vm,
+        host,
+        protos.element,
+        "assignedSlot",
+        Some(element_assigned_slot),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        protos.text,
+        "assignedSlot",
+        Some(element_assigned_slot),
+        None,
+    );
     install_aria_reflections(vm, host, protos.element);
     install_accessor(
         vm,

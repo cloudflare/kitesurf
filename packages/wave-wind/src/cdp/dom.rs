@@ -216,17 +216,29 @@ pub(super) fn cdp_emulation_set_device_metrics_override(
     let height = opt_f64(params, "height")
         .ok_or_else(|| CdpError::new(-32602, "Missing or invalid parameter: height"))?;
     let scale = opt_f64(params, "deviceScaleFactor");
-    let mut state = engine.state.borrow_mut();
-    let page = &mut state.page;
-    let current = page.doc.viewport();
-    page.doc.set_viewport(Viewport {
-        width: width.max(0.0) as f32,
-        height: height.max(0.0) as f32,
-        hidpi_scale: scale
-            .map(|value| value.max(0.0) as f32)
-            .unwrap_or(current.hidpi_scale),
-    });
-    page.layout_dirty = true;
+    {
+        let mut state = engine.state.borrow_mut();
+        let page = &mut state.page;
+        let current = page.doc.viewport();
+        page.doc.set_viewport(Viewport {
+            width: width.max(0.0) as f32,
+            height: height.max(0.0) as f32,
+            hidpi_scale: scale
+                .map(|value| value.max(0.0) as f32)
+                .unwrap_or(current.hidpi_scale),
+        });
+        page.layout_dirty = true;
+    }
+    let mut host = crate::state::WaveWindHost::new(std::rc::Rc::clone(&engine.state));
+    let _guard = crate::state::StateGuard::enter(&engine.state);
+    crate::observers::flush_layout_observers(&mut engine.realm.vm, &mut host);
+    let _ = crate::web_apis::drain_timers_and_microtasks(
+        &mut engine.realm.vm,
+        &mut host,
+        256,
+        false,
+        0.0,
+    );
     Ok(json_obj(Vec::new()))
 }
 

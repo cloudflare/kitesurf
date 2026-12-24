@@ -325,6 +325,19 @@ pub(super) fn html_offset_parent(
     Ok(wrap_opt(vm, parent))
 }
 
+fn dispatch_focus_event(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    event_type: &str,
+    bubbles: bool,
+) {
+    let event =
+        crate::web_apis::create_event_obj(vm, host, "FocusEvent", event_type, bubbles, false);
+    let target_val = wrap_node(vm, node);
+    let _ = dispatch_event_on(vm, host, TargetKey::Node(node), target_val, event);
+}
+
 pub(super) fn html_focus(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -332,14 +345,18 @@ pub(super) fn html_focus(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let already = with_state(|s| s.page.doc.get_focussed_node_id() == Some(node));
-    if already {
+    let prev = with_state(|s| s.page.doc.get_focussed_node_id());
+    if prev == Some(node) {
         return Ok(Value::UNDEFINED);
+    }
+    if let Some(old) = prev {
+        dispatch_focus_event(vm, host, old, "blur", false);
+        dispatch_focus_event(vm, host, old, "focusout", true);
     }
     let changed = with_state_mut(|s| s.page.doc.set_focus_to(node));
     if changed {
-        dispatch_simple_event(vm, host, node, "focus", false, false);
-        dispatch_simple_event(vm, host, node, "focusin", true, false);
+        dispatch_focus_event(vm, host, node, "focus", false);
+        dispatch_focus_event(vm, host, node, "focusin", true);
     }
     Ok(Value::UNDEFINED)
 }
@@ -354,8 +371,8 @@ pub(super) fn html_blur(
     let focused = with_state(|s| s.page.doc.get_focussed_node_id());
     if focused == Some(node) {
         with_state_mut(|s| s.page.doc.clear_focus());
-        dispatch_simple_event(vm, host, node, "blur", false, false);
-        dispatch_simple_event(vm, host, node, "focusout", true, false);
+        dispatch_focus_event(vm, host, node, "blur", false);
+        dispatch_focus_event(vm, host, node, "focusout", true);
     }
     Ok(Value::UNDEFINED)
 }
@@ -425,6 +442,9 @@ pub(super) fn html_click(
         dispatch_event_on(vm, host, TargetKey::Node(node), target_val, event).unwrap_or(true);
     if !not_canceled && (is_checkbox || is_radio) {
         with_state_mut(|s| s.page.set_input_checked(node, was_checked));
+    }
+    if is_checkbox || is_radio {
+        with_state_mut(|s| s.page.doc.refresh_form_validity());
     }
     if not_canceled && (is_checkbox || is_radio) {
         dispatch_simple_event(vm, host, node, "input", true, false);
