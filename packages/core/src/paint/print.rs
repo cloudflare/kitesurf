@@ -4,6 +4,7 @@
 
 //! Print output: PDF scenes, the page box, and the print media type.
 
+use std::fmt::Write as _;
 use std::panic;
 
 use wasm_bindgen::prelude::*;
@@ -461,7 +462,11 @@ impl DomHandle {
             let (even, _) = Self::page_box_of(&doc, even);
             let (odd, _) = Self::page_box_of(&doc, odd);
             json.pop();
-            json.push_str(&format!(",\"laterPages\":[{even},{odd}]}}"));
+            json.push_str(",\"laterPages\":[");
+            json.push_str(&even);
+            json.push(',');
+            json.push_str(&odd);
+            json.push_str("]}");
         }
         Ok(json)
     }
@@ -570,16 +575,14 @@ impl DomHandle {
                         matched.push((specificity, page_rule.block.read_with(&guard)));
                     }
                 }
-                let mut order: Vec<(usize, usize)> = matched
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (specificity, _))| (*specificity as usize, index))
-                    .collect();
-                order.sort_unstable();
+                let order =
+                    crate::paint::scene_record::sorted_indices(matched.len(), &mut |&a, &b| {
+                        matched[a].0.cmp(&matched[b].0)
+                    });
                 for is_important in [false, true] {
                     order
                         .iter()
-                        .flat_map(|&(_, index)| matched[index].1.declaration_importance_iter())
+                        .flat_map(|&index| matched[index].1.declaration_importance_iter())
                         .filter(|(_, importance)| importance.important() == is_important)
                         .for_each(|(decl, _)| apply_declaration(decl));
                 }
@@ -596,19 +599,34 @@ impl DomHandle {
             PageOrientation::RotateRight => "rotate-right",
         };
 
-        let side = |points: Option<f64>| points.map_or(String::from("null"), |pt| pt.to_string());
-        let json = format!(
-            "{{\"hasSize\":{},\"hasMargin\":{},\"widthPt\":{},\"heightPt\":{},\"marginTopPt\":{},\"marginRightPt\":{},\"marginBottomPt\":{},\"marginLeftPt\":{},\"orientation\":\"{}\"}}",
-            had_size,
-            had_margin,
-            size_pt.map_or(0.0, |size| size.0),
-            size_pt.map_or(0.0, |size| size.1),
-            side(margins.top),
-            side(margins.right),
-            side(margins.bottom),
-            side(margins.left),
-            orient_str,
-        );
+        fn push_side(json: &mut String, value: Option<f64>) {
+            match value {
+                Some(points) => {
+                    let _ = write!(json, "{points}");
+                }
+                None => json.push_str("null"),
+            }
+        }
+        let mut json = String::new();
+        json.push_str("{\"hasSize\":");
+        json.push_str(if had_size { "true" } else { "false" });
+        json.push_str(",\"hasMargin\":");
+        json.push_str(if had_margin { "true" } else { "false" });
+        json.push_str(",\"widthPt\":");
+        let _ = write!(&mut json, "{}", size_pt.map_or(0.0, |size| size.0));
+        json.push_str(",\"heightPt\":");
+        let _ = write!(&mut json, "{}", size_pt.map_or(0.0, |size| size.1));
+        json.push_str(",\"marginTopPt\":");
+        push_side(&mut json, margins.top);
+        json.push_str(",\"marginRightPt\":");
+        push_side(&mut json, margins.right);
+        json.push_str(",\"marginBottomPt\":");
+        push_side(&mut json, margins.bottom);
+        json.push_str(",\"marginLeftPt\":");
+        push_side(&mut json, margins.left);
+        json.push_str(",\"orientation\":\"");
+        json.push_str(orient_str);
+        json.push_str("\"}");
         (json, has_selectors)
     }
 }

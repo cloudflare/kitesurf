@@ -7,6 +7,7 @@
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use wasm_bindgen::prelude::wasm_bindgen;
 
@@ -1607,25 +1608,6 @@ fn wave_face_families(
     out
 }
 
-#[derive(serde::Serialize)]
-struct FaceSummaryJson<'a> {
-    weight: f32,
-    style: &'a str,
-    width: f32,
-    #[serde(rename = "hasWghtAxis")]
-    has_wght_axis: bool,
-    #[serde(rename = "axisCount")]
-    axis_count: u32,
-}
-
-#[derive(serde::Serialize)]
-struct FamilySummaryJson<'a> {
-    family: &'a str,
-    #[serde(rename = "faceCount")]
-    face_count: usize,
-    faces: Vec<FaceSummaryJson<'a>>,
-}
-
 /// Return each registered family and its face attributes as JSON.
 #[wasm_bindgen]
 pub fn font_families_json() -> String {
@@ -1650,45 +1632,52 @@ pub fn font_families_json() -> String {
             });
             resolved.push(info);
         }
-        let families: Vec<FamilySummaryJson> = summaries
-            .iter()
-            .zip(resolved.iter())
-            .map(|(summary, info)| {
-                let faces = summary
-                    .weights
-                    .iter()
-                    .zip(summary.styles.iter())
-                    .enumerate()
-                    .map(|(index, (weight, style))| {
-                        let style = match style {
-                            WaveFontStyle::Normal => "Normal",
-                            _ => "Italic",
-                        };
-                        let (weight, has_wght, axis_count) =
-                            match (*info).and_then(|faces| faces.get(index).copied()) {
-                                Some((true, default_wght, axis_count)) => {
-                                    (default_wght, true, axis_count)
-                                }
-                                Some((has_wght, _, axis_count)) => (*weight, has_wght, axis_count),
-                                None => (*weight, summary.has_variable_wght, 0),
-                            };
-                        FaceSummaryJson {
-                            weight,
-                            style,
-                            width: 1.0,
-                            has_wght_axis: has_wght,
-                            axis_count,
-                        }
-                    })
-                    .collect();
-                FamilySummaryJson {
-                    family: &summary.name,
-                    face_count: summary.face_count,
-                    faces,
+        let mut out = String::from("[");
+        for (family_index, summary) in summaries.iter().enumerate() {
+            if family_index != 0 {
+                out.push(',');
+            }
+            out.push_str("{\"family\":");
+            let quoted =
+                serde_json::to_string(&summary.name).unwrap_or_else(|_| "\"\"".to_string());
+            out.push_str(&quoted);
+            out.push_str(",\"faceCount\":");
+            let _ = write!(&mut out, "{}", summary.face_count);
+            out.push_str(",\"faces\":[");
+            let info = resolved[family_index];
+            for (index, (weight, style)) in summary
+                .weights
+                .iter()
+                .zip(summary.styles.iter())
+                .enumerate()
+            {
+                if index != 0 {
+                    out.push(',');
                 }
-            })
-            .collect();
-        serde_json::to_string(&families).unwrap_or_else(|_| "[]".to_string())
+                let style = match style {
+                    WaveFontStyle::Normal => "Normal",
+                    _ => "Italic",
+                };
+                let (weight, has_wght, axis_count) =
+                    match info.and_then(|faces| faces.get(index).copied()) {
+                        Some((true, default_wght, axis_count)) => (default_wght, true, axis_count),
+                        Some((has_wght, _, axis_count)) => (*weight, has_wght, axis_count),
+                        None => (*weight, summary.has_variable_wght, 0),
+                    };
+                out.push_str("{\"weight\":");
+                let _ = write!(&mut out, "{weight:?}");
+                out.push_str(",\"style\":\"");
+                out.push_str(style);
+                out.push_str("\",\"width\":1.0,\"hasWghtAxis\":");
+                out.push_str(if has_wght { "true" } else { "false" });
+                out.push_str(",\"axisCount\":");
+                let _ = write!(&mut out, "{axis_count}");
+                out.push('}');
+            }
+            out.push_str("]}");
+        }
+        out.push(']');
+        out
     })
 }
 

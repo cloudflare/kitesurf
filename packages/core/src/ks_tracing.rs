@@ -6,11 +6,11 @@
 
 use std::cell::RefCell;
 use std::fmt;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value as Json};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
@@ -37,13 +37,57 @@ enum AttrValue {
     Str(String),
 }
 
+fn push_json_string(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let code = ch as u32;
+                out.push_str("\\u00");
+                out.push(HEX[(code >> 4) as usize] as char);
+                out.push(HEX[(code & 0xf) as usize] as char);
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
 impl AttrValue {
-    fn to_json(&self) -> Json {
+    fn write_json(&self, out: &mut String) {
         match self {
-            Self::Bool(value) => json!({ "boolValue": value }),
-            Self::Int(value) => json!({ "intValue": value.to_string() }),
-            Self::Double(value) => json!({ "doubleValue": value }),
-            Self::Str(value) => json!({ "stringValue": value }),
+            Self::Bool(value) => {
+                out.push_str("{\"boolValue\":");
+                out.push_str(if *value { "true" } else { "false" });
+                out.push('}');
+            }
+            Self::Int(value) => {
+                out.push_str("{\"intValue\":\"");
+                let _ = write!(out, "{value}");
+                out.push_str("\"}");
+            }
+            Self::Double(value) => {
+                out.push_str("{\"doubleValue\":");
+                if value.is_finite() {
+                    let _ = write!(out, "{value}");
+                } else {
+                    out.push_str("null");
+                }
+                out.push('}');
+            }
+            Self::Str(value) => {
+                out.push_str("{\"stringValue\":");
+                push_json_string(out, value);
+                out.push('}');
+            }
         }
     }
 
@@ -136,23 +180,43 @@ fn emit(rec: SpanRec) {
                 .and_then(|(_, value)| value.as_str())
         })
         .flatten();
-    let attributes: Vec<Json> = rec
-        .attrs
-        .iter()
-        .filter(|(key, _)| !(op.is_some() && *key == "op"))
-        .map(|(key, value)| json!({ "key": key, "value": value.to_json() }))
-        .collect();
     let parent = PARENT_SPAN.load(Ordering::Relaxed);
-    let json = json!({
-        "name": op.unwrap_or(rec.name),
-        "traceId": format!("{:032x}", syn_trace_id()),
-        "spanId": format!("{:016x}", rec.id),
-        "parentSpanId": (parent != 0).then(|| format!("{parent:016x}")),
-        "startTimeUnixNano": rec.start.to_string(),
-        "endTimeUnixNano": now_nanos().to_string(),
-        "attributes": attributes,
-    });
-    let line = json.to_string();
+    let mut line = String::with_capacity(256);
+    line.push_str("{\"attributes\":[");
+    let mut first = true;
+    for (key, value) in &rec.attrs {
+        if op.is_some() && *key == "op" {
+            continue;
+        }
+        if !first {
+            line.push(',');
+        }
+        first = false;
+        line.push_str("{\"key\":");
+        push_json_string(&mut line, key);
+        line.push_str(",\"value\":");
+        value.write_json(&mut line);
+        line.push('}');
+    }
+    line.push_str("],\"endTimeUnixNano\":\"");
+    let _ = write!(&mut line, "{}", now_nanos());
+    line.push_str("\",\"name\":");
+    push_json_string(&mut line, op.unwrap_or(rec.name));
+    line.push_str(",\"parentSpanId\":");
+    if parent != 0 {
+        line.push('"');
+        let _ = write!(&mut line, "{parent:016x}");
+        line.push('"');
+    } else {
+        line.push_str("null");
+    }
+    line.push_str(",\"spanId\":\"");
+    let _ = write!(&mut line, "{:016x}", rec.id);
+    line.push_str("\",\"startTimeUnixNano\":\"");
+    let _ = write!(&mut line, "{}", rec.start);
+    line.push_str("\",\"traceId\":\"");
+    let _ = write!(&mut line, "{:032x}", syn_trace_id());
+    line.push_str("\"}");
     let hooked = EMIT_HOOK.with(|hook| {
         if let Some(f) = hook.borrow().as_ref() {
             f.call1(&JsValue::NULL, &JsValue::from_str(&line)).is_ok()
@@ -161,7 +225,9 @@ fn emit(rec: SpanRec) {
         }
     });
     if !hooked {
-        console_log(&format!("[ks-otel-span] {line}"));
+        let mut message = String::from("[ks-otel-span] ");
+        message.push_str(&line);
+        console_log(&message);
     }
 }
 
