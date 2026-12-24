@@ -7,6 +7,7 @@
 
 use crate::atom::Atom;
 use crate::compiler::emit::Compiler;
+use crate::nesting::NestingGuard;
 use crate::parser::ast::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,6 +64,14 @@ impl RestScan<'_> {
             return RestUse::Kept;
         }
         RestUse::Array
+    }
+
+    /// Goes one level down, unless the code is nested too deeply for the stack. The function then
+    /// gets an ordinary array, which is right for every use.
+    fn deeper(&mut self) -> Option<NestingGuard> {
+        let guard = crate::nesting::guard().ok();
+        self.disqualified |= guard.is_none();
+        guard
     }
 
     fn note_plain_read(&mut self) {
@@ -127,6 +136,9 @@ impl RestScan<'_> {
         if pat.is_none() {
             return;
         }
+        let Some(_guard) = self.deeper() else {
+            return;
+        };
         let arena = self.arena;
         match &arena.pat(pat).kind {
             PatKind::Ident(atom) => {
@@ -171,6 +183,9 @@ impl RestScan<'_> {
         if pat.is_none() {
             return;
         }
+        let Some(_guard) = self.deeper() else {
+            return;
+        };
         let arena = self.arena;
         match &arena.pat(pat).kind {
             PatKind::Ident(_) => {}
@@ -218,6 +233,9 @@ impl RestScan<'_> {
         if pat.is_none() {
             return;
         }
+        let Some(_guard) = self.deeper() else {
+            return;
+        };
         let arena = self.arena;
         match &arena.pat(pat).kind {
             PatKind::Ident(atom) => {
@@ -402,18 +420,51 @@ impl RestScan<'_> {
         }
     }
 
-    fn expr(&mut self, mut id: ExprId, write: bool) {
+    /// The parser accepts chains of these operators that are longer than the stack is deep, as
+    /// it does not recurse for them either.
+    fn expr(&mut self, mut id: ExprId, mut write: bool) {
         if id.is_none() {
             return;
         }
+        let Some(_guard) = self.deeper() else {
+            return;
+        };
         let arena = self.arena;
-        while let ExprKind::Binary { left, right, .. } = &arena.expr(id).kind {
-            let (left, right) = (*left, *right);
-            self.expr(right, false);
-            id = left;
+        let depth = self.branch_depth;
+        loop {
+            let next = match arena.expr(id).kind {
+                ExprKind::Binary { left, right, .. } => {
+                    self.expr(right, false);
+                    left
+                }
+                ExprKind::Logical { left, right, .. } => {
+                    self.in_branch(|scan| scan.expr(right, false));
+                    left
+                }
+                ExprKind::Conditional {
+                    test,
+                    consequent,
+                    alternate,
+                } => {
+                    self.expr(test, false);
+                    self.branch_depth += 1;
+                    self.expr(consequent, false);
+                    alternate
+                }
+                _ => break,
+            };
+            (id, write) = (next, false);
         }
+        self.operand(id, write);
+        self.branch_depth = depth;
+    }
+
+    fn operand(&mut self, id: ExprId, write: bool) {
+        let arena = self.arena;
         match &arena.expr(id).kind {
             ExprKind::Binary { .. }
+            | ExprKind::Logical { .. }
+            | ExprKind::Conditional { .. }
             | ExprKind::Number(_)
             | ExprKind::BigInt(_)
             | ExprKind::String(_)
@@ -455,23 +506,6 @@ impl RestScan<'_> {
                 } else {
                     self.expr(arg, false);
                 }
-            }
-            ExprKind::Logical { left, right, .. } => {
-                let (left, right) = (*left, *right);
-                self.expr(left, false);
-                self.in_branch(|scan| scan.expr(right, false));
-            }
-            ExprKind::Conditional {
-                test,
-                consequent,
-                alternate,
-            } => {
-                let (test, consequent, alternate) = (*test, *consequent, *alternate);
-                self.expr(test, false);
-                self.in_branch(|scan| {
-                    scan.expr(consequent, false);
-                    scan.expr(alternate, false);
-                });
             }
             ExprKind::Sequence { items } => {
                 let items = *items;
@@ -649,10 +683,34 @@ impl RestScan<'_> {
         }
     }
 
+    fn if_chain(&mut self, mut id: StmtId) {
+        let arena = self.arena;
+        let depth = self.branch_depth;
+        while let StmtKind::If {
+            test,
+            consequent,
+            alternate,
+        } = arena.stmt(id).kind
+        {
+            self.expr(test, false);
+            self.branch_depth = depth + 1;
+            self.stmt(consequent);
+            id = alternate;
+            if id.is_none() {
+                break;
+            }
+        }
+        self.stmt(id);
+        self.branch_depth = depth;
+    }
+
     fn stmt(&mut self, id: StmtId) {
         if id.is_none() {
             return;
         }
+        let Some(_guard) = self.deeper() else {
+            return;
+        };
         let arena = self.arena;
         match &arena.stmt(id).kind {
             StmtKind::Block { body } => {
@@ -671,20 +729,7 @@ impl RestScan<'_> {
                 let (kind, decls) = (*kind, *decls);
                 self.var_decl(kind, decls);
             }
-            StmtKind::If {
-                test,
-                consequent,
-                alternate,
-            } => {
-                let (test, consequent, alternate) = (*test, *consequent, *alternate);
-                self.expr(test, false);
-                self.in_branch(|scan| {
-                    scan.stmt(consequent);
-                    if !alternate.is_none() {
-                        scan.stmt(alternate);
-                    }
-                });
-            }
+            StmtKind::If { .. } => self.if_chain(id),
             StmtKind::For {
                 init,
                 test,

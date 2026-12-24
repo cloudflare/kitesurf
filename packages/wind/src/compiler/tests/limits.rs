@@ -728,6 +728,32 @@ fn deep_source_shapes_return_errors_without_overflow() {
     }
 }
 
+/// The use of a rest parameter decides whether the function creates an array for it. The scan for
+/// that reads the whole function, so it has to survive the same code as the rest of the compiler.
+#[test]
+fn deep_code_around_a_rest_parameter_compiles_and_runs() {
+    let run = |code: String| {
+        let source = format!("(function (x, ...a) {{ {code} }})(0, 1, 2)");
+        run_on_stack(NESTING_TEST_STACK, move || {
+            super::run_with(&source, false).expect("deep script result")
+        })
+    };
+    for count in [560usize, 10_000, 30_000] {
+        let conditional = format!("return {}a.length", "x?0:".repeat(count));
+        assert_eq!(run(conditional), "2", "conditional {count}");
+        let arms = "else if(x)return 'b';".repeat(count);
+        let else_if = format!("if(x)return 'a';{arms}else return a.length");
+        assert_eq!(run(else_if), "2", "else if {count}");
+    }
+    let logical = format!("return {}a.length", "x||".repeat(10_000));
+    assert_eq!(run(logical), "2");
+    let members = format!(
+        "(function (x, ...a) {{ return [x{}, a.length] }})",
+        ".a".repeat(70_000)
+    );
+    compile_on_stack(NESTING_TEST_STACK, members).expect("a scan that gives up is no error");
+}
+
 #[test]
 fn impossible_24_bit_jump_reports_the_existing_error() {
     with_test_ctx(|compiler| {
