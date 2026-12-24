@@ -168,7 +168,7 @@ impl Trace for ArrayBufferData {
 
 impl Trace for TypedArrayData {
     fn trace(&self, edges: &mut impl Edges) {
-        if let Some(buffer) = self.buffer {
+        if let Some(buffer) = self.buffer() {
             edges.value(Value::from_object(buffer));
         }
     }

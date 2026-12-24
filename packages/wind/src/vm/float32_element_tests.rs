@@ -381,7 +381,7 @@ fn externalizing_a_buffer_clears_its_views_fast_payload_tag() {
         vm.heap
             .typed_arrays
             .get_raw(raw)
-            .and_then(|view| view.buffer)
+            .and_then(|view| view.buffer())
             .expect("buffer")
     };
     crate::builtins::typed_array::view::externalize_buffer(

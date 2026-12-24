@@ -49,13 +49,13 @@ pub(super) fn define_own(
 /// Returns the number of integer index keys, or `None` for non-indexed objects.
 pub(crate) fn own_index_count(vm: &Vm, id: ObjectId) -> Option<u32> {
     let view = crate::vm::property::typed_view(vm, id)?;
-    if view.kind == TYPED_DATA_VIEW {
+    if view.kind() == TYPED_DATA_VIEW {
         return None;
     }
-    let Some(kind) = TypedArrayKind::from_code(view.kind) else {
+    let Some(kind) = TypedArrayKind::from_code(view.kind()) else {
         return Some(0);
     };
-    let Some(buffer) = view.buffer else {
+    let Some(buffer) = view.buffer() else {
         return Some(0);
     };
     let buffer_header = vm.heap.header(buffer);
@@ -66,10 +66,10 @@ pub(crate) fn own_index_count(vm: &Vm, id: ObjectId) -> Option<u32> {
         return Some(0);
     };
     let byte_length =
-        u64::from(view.byte_offset) + u64::from(view.length) * u64::from(kind.elem_size());
+        u64::from(view.byte_offset()) + u64::from(view.length()) * u64::from(kind.elem_size());
     let in_bounds = !data.is_detached()
         && byte_length <= crate::builtins::typed_array::view::buffer_byte_len(vm, buffer) as u64;
-    Some(if in_bounds { view.length } else { 0 })
+    Some(if in_bounds { view.length() } else { 0 })
 }
 
 #[cfg(test)]

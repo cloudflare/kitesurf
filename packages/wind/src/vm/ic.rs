@@ -508,13 +508,13 @@ fn view_dictionary(vm: &mut Vm, view: RawView, cache: &InlineCache, id: ObjectId
 fn typed_length(vm: &Vm, id: ObjectId) -> Option<Value> {
     let view = typed_view(vm, id)?;
     let header = vm.heap.header(id);
-    if view.kind == crate::realm::TYPED_DATA_VIEW
+    if view.kind() == crate::realm::TYPED_DATA_VIEW
         || !proto_cache::typed_length_valid(vm, header.proto)
     {
         return None;
     }
     let oob = header.flags & crate::builtins::typed_array::view::VIEW_OOB != 0;
-    let detached = view.buffer.is_some_and(|buffer| {
+    let detached = view.buffer().is_some_and(|buffer| {
         vm.heap.kind_of(buffer) == ObjectKind::ArrayBuffer
             && vm
                 .heap
@@ -525,7 +525,7 @@ fn typed_length(vm: &Vm, id: ObjectId) -> Option<Value> {
     Some(if oob || detached {
         Value::ZERO
     } else {
-        Value::from_u32(view.length)
+        Value::from_u32(view.length())
     })
 }
 

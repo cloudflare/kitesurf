@@ -117,7 +117,7 @@ pub(crate) fn sync_view_buffer(vm: &mut Vm, host: HostRef<'_>, view: ObjectId) {
     let Some((_, data)) = view_slot(vm, view) else {
         return;
     };
-    if let Some(buffer) = data.buffer {
+    if let Some(buffer) = data.buffer() {
         sync_external_buffer(vm, host, buffer);
     }
 }
@@ -130,24 +130,24 @@ pub(super) fn sync_buffer_views(vm: &mut Vm, buf: ObjectId) {
     let buffer_len = buffer_len as u32;
     let targets = buffer_view_targets(vm, buf);
     for (id, payload, declared, tracking, view) in targets {
-        let Some(kind) = Kind::from_code(view.kind) else {
+        let Some(kind) = Kind::from_code(view.kind()) else {
             continue;
         };
         let size = kind.elem_size();
         let (oob, length) = if detached {
             (true, 0)
         } else if tracking {
-            let fits = view.byte_offset <= buffer_len;
+            let fits = view.byte_offset() <= buffer_len;
             (
                 !fits,
                 if fits {
-                    (buffer_len - view.byte_offset) / size
+                    (buffer_len - view.byte_offset()) / size
                 } else {
                     0
                 },
             )
         } else {
-            let fits = u64::from(view.byte_offset) + u64::from(declared) * u64::from(size)
+            let fits = u64::from(view.byte_offset()) + u64::from(declared) * u64::from(size)
                 <= u64::from(buffer_len);
             (!fits, if fits { declared } else { 0 })
         };
@@ -158,12 +158,12 @@ pub(super) fn sync_buffer_views(vm: &mut Vm, buf: ObjectId) {
 /// Writes a view's length and out-of-bounds flag back to the heap.
 fn set_view_length(vm: &mut Vm, id: ObjectId, payload: u32, length: u32, oob: bool) {
     if let Some(mut slot) = vm.heap.typed_arrays.get_raw_mut(payload) {
-        slot.length = length;
+        slot.set_length(length);
     }
     let mut header = vm.heap.header(id);
+    header.payload &= 0xFFFF_FFFF;
     if oob {
         header.flags |= VIEW_OOB;
-        header.payload &= 0xFFFF_FFFF;
     } else {
         header.flags &= !VIEW_OOB;
     }
@@ -188,13 +188,13 @@ fn sync_external_views(vm: &mut Vm, host: HostRef<'_>, buf: ObjectId) {
         let Some((payload, view)) = view_slot(vm, id) else {
             continue;
         };
-        if view.buffer != Some(buf) {
+        if view.buffer() != Some(buf) {
             continue;
         }
         let Some(entry) = vm.heap.external.view(payload).copied() else {
             continue;
         };
-        targets.push((id, payload, entry.handle, view.kind == VIEW_KIND));
+        targets.push((id, payload, entry.handle, view.kind() == VIEW_KIND));
     }
     for (id, payload, handle, is_dv) in targets {
         let (length, oob) = match host.host_view_len(vm, handle, is_dv) {
@@ -203,7 +203,7 @@ fn sync_external_views(vm: &mut Vm, host: HostRef<'_>, buf: ObjectId) {
                     .heap
                     .typed_arrays
                     .get_raw(payload)
-                    .map_or(0, |view| view.byte_offset);
+                    .map_or(0, |view| view.byte_offset());
                 let oob = !is_dv && len == 0 && v8_offset == 0 && current_offset > 0;
                 (len, oob)
             }
@@ -281,10 +281,10 @@ pub fn alloc_external_data_view(
 pub fn view_parts(vm: &Vm, id: ObjectId) -> Option<ViewParts> {
     let (_, view) = view_slot(vm, id)?;
     Some(ViewParts {
-        buffer: view.buffer?,
-        kind: view.kind,
-        byte_offset: view.byte_offset,
-        length: view.length,
+        buffer: view.buffer()?,
+        kind: view.kind(),
+        byte_offset: view.byte_offset(),
+        length: view.length(),
         tracking: view_tracking(vm, id),
     })
 }
@@ -345,7 +345,7 @@ pub fn record_external_view(vm: &mut Vm, view: ObjectId, handle: HostHandle) {
     let mut header = vm.heap.header(view);
     header.payload &= 0xFFFF_FFFF;
     vm.heap.set_header(view, &header);
-    let Some(buffer) = data.buffer else {
+    let Some(buffer) = data.buffer() else {
         return;
     };
     vm.heap.external.insert_view(
@@ -388,9 +388,9 @@ pub(super) fn external_typed_call(
     }
     let parts = resolve_ta(vm, this).unwrap_or(parts);
     let spec = BufferViewSpec {
-        kind: parts.view.kind,
-        byte_offset: parts.view.byte_offset,
-        length: parts.view.length,
+        kind: parts.view.kind(),
+        byte_offset: parts.view.byte_offset(),
+        length: parts.view.length(),
         wind_id: id.raw(),
         tracking: parts.tracking,
     };
@@ -498,7 +498,7 @@ fn collect_heap_views(vm: &Vm, buf: ObjectId) -> Vec<ObjectId> {
     let mut views = Vec::new();
     visit_heap_cells(vm, |id| {
         if let Some((_, view)) = view_slot(vm, id)
-            && view.buffer == Some(buf)
+            && view.buffer() == Some(buf)
         {
             views.push(id);
         }
@@ -532,7 +532,7 @@ fn collect_view_target(
     let Some((payload, view)) = view_slot(vm, id) else {
         return;
     };
-    if view.buffer != Some(buf) || view.kind == VIEW_KIND {
+    if view.buffer() != Some(buf) || view.kind() == VIEW_KIND {
         return;
     }
     if vm.heap.external.view(payload).is_some() {

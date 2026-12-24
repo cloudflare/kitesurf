@@ -86,8 +86,8 @@ fn checked_data_view(buffer: &Buf, view: &View) -> Res<(usize, usize)> {
     if buffer.is_detached() {
         return Err(type_error(DETACHED));
     }
-    let start = view.byte_offset as usize;
-    let length = view.length as usize;
+    let start = view.byte_offset() as usize;
+    let length = view.length() as usize;
     let end = start
         .checked_add(length)
         .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
@@ -271,11 +271,7 @@ mod tests {
     }
 
     fn view(offset: u32, length: u32) -> View {
-        View {
-            byte_offset: offset,
-            length,
-            ..View::default()
-        }
+        View::new(None, offset, length, crate::realm::TYPED_DATA_VIEW, 0)
     }
 
     fn err<T: core::fmt::Debug>(result: Res<T>, kind: ErrorKind) {

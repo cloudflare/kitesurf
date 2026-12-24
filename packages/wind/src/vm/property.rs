@@ -104,7 +104,7 @@ pub(crate) fn canonical_numeric_index(vm: &Vm, atom: Atom) -> Option<f64> {
     (rendered == text).then_some(number)
 }
 pub(crate) fn is_integer_indexed(vm: &Vm, id: ObjectId) -> bool {
-    typed_view(vm, id).is_some_and(|view| view.kind != crate::realm::TYPED_DATA_VIEW)
+    typed_view(vm, id).is_some_and(|view| view.kind() != crate::realm::TYPED_DATA_VIEW)
 }
 /// Returns true when `index` is a valid integer index into the typed array.
 pub(crate) fn typed_numeric_index_valid(
@@ -124,10 +124,10 @@ pub(crate) fn typed_numeric_index_valid(
     let Some(view) = typed_view(vm, id) else {
         return false;
     };
-    if view.kind == crate::realm::TYPED_DATA_VIEW {
+    if view.kind() == crate::realm::TYPED_DATA_VIEW {
         return false;
     }
-    let Some(buffer) = view.buffer else {
+    let Some(buffer) = view.buffer() else {
         return false;
     };
     if vm.heap.header(buffer).kind != ObjectKind::ArrayBuffer {
@@ -139,7 +139,7 @@ pub(crate) fn typed_numeric_index_valid(
     let Some(view) = typed_view(vm, id) else {
         return false;
     };
-    if index >= f64::from(view.length) {
+    if index >= f64::from(view.length()) {
         return false;
     }
     let header = vm.heap.header(buffer);
@@ -147,10 +147,10 @@ pub(crate) fn typed_numeric_index_valid(
         return false;
     };
     !data.is_detached()
-        && crate::builtins::typed_array_ops::TypedArrayKind::from_code(view.kind).is_some_and(
+        && crate::builtins::typed_array_ops::TypedArrayKind::from_code(view.kind()).is_some_and(
             |kind| {
                 let size = u64::from(kind.elem_size());
-                u64::from(view.byte_offset) + u64::from(view.length) * size
+                u64::from(view.byte_offset()) + u64::from(view.length()) * size
                     <= crate::builtins::typed_array::view::buffer_byte_len(vm, buffer) as u64
             },
         )
@@ -476,10 +476,10 @@ pub(crate) fn typed_array_get_with_host(
 ) -> Option<Value> {
     use crate::builtins::typed_array_ops::{read_element_bytes, TypedElement};
     let view = typed_view(vm, id)?;
-    if view.kind == crate::realm::TYPED_DATA_VIEW {
+    if view.kind() == crate::realm::TYPED_DATA_VIEW {
         return None;
     }
-    let buffer = view.buffer?;
+    let buffer = view.buffer()?;
     let header = vm.heap.header(buffer);
     if header.kind != ObjectKind::ArrayBuffer {
         return None;
@@ -488,20 +488,20 @@ pub(crate) fn typed_array_get_with_host(
         crate::builtins::typed_array::view::sync_external_buffer(vm, host, buffer);
     }
     let view = typed_view(vm, id)?;
-    if view.kind == crate::realm::TYPED_DATA_VIEW || index >= view.length {
+    if view.kind() == crate::realm::TYPED_DATA_VIEW || index >= view.length() {
         return None;
     }
     let element = if let Some(handle) =
         crate::builtins::typed_array::view::external_buffer_handle(vm, buffer)
     {
-        let kind = crate::builtins::typed_array_ops::TypedArrayKind::from_code(view.kind)?;
+        let kind = crate::builtins::typed_array_ops::TypedArrayKind::from_code(view.kind())?;
         let size = kind.elem_size() as usize;
-        let start = view.byte_offset as usize + index as usize * size;
+        let start = view.byte_offset() as usize + index as usize * size;
         let mut bytes = [0u8; 8];
         if !host.host_buffer_read(vm, handle, start as u32, &mut bytes[..size]) {
             return None;
         }
-        read_element_bytes(view.kind, &bytes[..size])?
+        read_element_bytes(view.kind(), &bytes[..size])?
     } else {
         let data = vm.heap.array_buffers.get_raw(header.payload as u32)?;
         crate::builtins::typed_array_ops::get_elem(data, &view, index).ok()??
@@ -573,10 +573,10 @@ pub(crate) fn typed_array_set_numeric(
     let Some(view) = typed_view(vm, id) else {
         return Ok(false);
     };
-    let Some(kind) = TypedArrayKind::from_code(view.kind) else {
+    let Some(kind) = TypedArrayKind::from_code(view.kind()) else {
         return Ok(false);
     };
-    if let Some(buffer) = view.buffer
+    if let Some(buffer) = view.buffer()
         && crate::builtins::typed_array::view::buffer_is_immutable(vm, buffer)
     {
         return Ok(false);
@@ -600,7 +600,7 @@ pub(crate) fn typed_array_set_numeric(
     let Some(view) = typed_view(vm, id) else {
         return Ok(true);
     };
-    let Some(buffer) = view.buffer else {
+    let Some(buffer) = view.buffer() else {
         return Ok(true);
     };
     let header = vm.heap.header(buffer);
@@ -609,10 +609,10 @@ pub(crate) fn typed_array_set_numeric(
     }
     if let Some(handle) = crate::builtins::typed_array::view::external_buffer_handle(vm, buffer) {
         let size = kind.elem_size() as usize;
-        let start = view.byte_offset as usize + index as usize * size;
+        let start = view.byte_offset() as usize + index as usize * size;
         let mut bytes = [0u8; 8];
         if !crate::builtins::typed_array_ops::write_element_bytes(
-            view.kind,
+            view.kind(),
             element,
             &mut bytes[..size],
         ) {
@@ -657,7 +657,7 @@ fn get_index(
             if let Some(value) = typed_array_get_with_host(vm, host, id, index) {
                 return Ok(value);
             }
-            if typed_view(vm, id).is_some_and(|view| view.kind != crate::realm::TYPED_DATA_VIEW) {
+            if typed_view(vm, id).is_some_and(|view| view.kind() != crate::realm::TYPED_DATA_VIEW) {
                 return Ok(Value::UNDEFINED);
             }
         }

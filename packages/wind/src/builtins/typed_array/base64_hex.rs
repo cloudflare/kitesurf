@@ -410,8 +410,8 @@ fn set_from_base64(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> 
         let units = read_string(vm, arg(args, 0))?; let options = arg(args, 1);
         let alphabet = read_alphabet(vm, host, options)?; let handling = read_last_chunk(vm, host, options)?;
         let parts = uint8_attached(vm, host, this)?;
-        let decoded = decode_base64(&units, alphabet, handling, parts.view.length as usize);
-        store_bytes(vm, host, parts.buf, parts.view.byte_offset as usize, &decoded.bytes)?;
+        let decoded = decode_base64(&units, alphabet, handling, parts.view.length() as usize);
+        store_bytes(vm, host, parts.buf, parts.view.byte_offset() as usize, &decoded.bytes)?;
         if decoded.failed { return Err(syntax_error()); }
         result_pair(vm, decoded.read, decoded.bytes.len())
     }
@@ -426,8 +426,8 @@ fn set_from_hex(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<V
     let parts = uint8_writable(vm, host, this)?;
     #[cfg(feature = "local-base64-hex")]
     {
-        let decoded = decode_hex(&read_string(vm, arg(args, 0))?, parts.view.length as usize);
-        store_bytes(vm, host, parts.buf, parts.view.byte_offset as usize, &decoded.bytes)?;
+        let decoded = decode_hex(&read_string(vm, arg(args, 0))?, parts.view.length() as usize);
+        store_bytes(vm, host, parts.buf, parts.view.byte_offset() as usize, &decoded.bytes)?;
         if decoded.failed { return Err(syntax_error()); }
         result_pair(vm, decoded.read, decoded.bytes.len())
     }

@@ -4,7 +4,7 @@
 //! Hot per-opcode element, typed-array, arithmetic, compare, and upvalue helpers.
 use crate::builtins::number_ops::to_int32;
 use crate::compiler::bytecode::{BinaryConstOp, ChunkBody, ExtOp, InlineCache, Opcode};
-use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjectKind, TypedArrayData};
+use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, ObjectKind};
 use crate::realm;
 use crate::host::HostHooks;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
@@ -259,26 +259,25 @@ pub(super) fn fast_set_elem_index(
 /// Where an element of `N` bytes should be. The length of a view can be out of date, so the
 /// buffer may have become too small for it.
 #[inline(always)]
-fn element_range<const N: usize>(view: &TypedArrayData, index: u32) -> core::ops::Range<usize> {
-    let start = view.byte_offset as usize + index as usize * N;
+fn element_range<const N: usize>(byte_offset: u32, index: u32) -> core::ops::Range<usize> {
+    let start = byte_offset as usize + index as usize * N;
     start..start + N
 }
 #[inline(always)]
-fn load_element<const N: usize>(
-    bytes: &[u8],
-    view: &TypedArrayData,
-    index: u32,
-) -> Option<[u8; N]> {
-    bytes.get(element_range::<N>(view, index))?.try_into().ok()
+fn load_element<const N: usize>(bytes: &[u8], byte_offset: u32, index: u32) -> Option<[u8; N]> {
+    bytes
+        .get(element_range::<N>(byte_offset, index))?
+        .try_into()
+        .ok()
 }
 #[inline(always)]
 fn store_element<const N: usize>(
     bytes: &mut [u8],
-    view: &TypedArrayData,
+    byte_offset: u32,
     index: u32,
     element: [u8; N],
 ) -> Option<()> {
-    let target = bytes.get_mut(element_range::<N>(view, index))?;
+    let target = bytes.get_mut(element_range::<N>(byte_offset, index))?;
     target.copy_from_slice(&element);
     Some(())
 }
@@ -383,45 +382,50 @@ fn typed_set_fast(
 
 #[inline(always)]
 fn typed_get_view_inner(vm: &Vm, payload: u32, index: u32) -> Option<Value> {
-    let view = vm.heap.typed_arrays.get_raw(payload)?;
+    let view = *vm.heap.typed_arrays.get_raw(payload)?;
+    let meta = view.meta_bits();
+    let kind = ((meta >> 56) & 0x0F) as u8;
     // The kinds after this one are half floats, BigInts and `DataView`. The general path reads
     // those, and it also decides about a view whose buffer has no bytes here.
-    if view.kind > realm::TYPED_FLOAT64 {
+    if kind > realm::TYPED_FLOAT64 {
         return None;
     }
-    if index >= view.length {
+    let lo = view.len_offset_bits();
+    if index >= lo as u32 {
         return Some(Value::UNDEFINED);
     }
-    let bytes = vm.heap.array_buffers.get_raw(view.data)?.owned()?;
-    Some(match view.kind {
+    let byte_offset = (lo >> 32) as u32;
+    let data = (meta & 0x0FFF_FFFF) as u32;
+    let bytes = vm.heap.array_buffers.get_raw(data)?.owned()?;
+    Some(match kind {
         realm::TYPED_INT8 => {
-            let raw = i8::from_le_bytes(load_element(bytes, view, index)?);
+            let raw = i8::from_le_bytes(load_element(bytes, byte_offset, index)?);
             Value::from_i32(i32::from(raw))
         }
         realm::TYPED_UINT8 | realm::TYPED_UINT8_CLAMPED => {
-            let raw = u8::from_le_bytes(load_element(bytes, view, index)?);
+            let raw = u8::from_le_bytes(load_element(bytes, byte_offset, index)?);
             Value::from_i32(i32::from(raw))
         }
         realm::TYPED_INT16 => {
-            let raw = i16::from_le_bytes(load_element(bytes, view, index)?);
+            let raw = i16::from_le_bytes(load_element(bytes, byte_offset, index)?);
             Value::from_i32(i32::from(raw))
         }
         realm::TYPED_UINT16 => {
-            let raw = u16::from_le_bytes(load_element(bytes, view, index)?);
+            let raw = u16::from_le_bytes(load_element(bytes, byte_offset, index)?);
             Value::from_i32(i32::from(raw))
         }
         realm::TYPED_INT32 => {
-            Value::from_i32(i32::from_le_bytes(load_element(bytes, view, index)?))
+            Value::from_i32(i32::from_le_bytes(load_element(bytes, byte_offset, index)?))
         }
         realm::TYPED_UINT32 => {
-            Value::from_u32(u32::from_le_bytes(load_element(bytes, view, index)?))
+            Value::from_u32(u32::from_le_bytes(load_element(bytes, byte_offset, index)?))
         }
         realm::TYPED_FLOAT32 => {
-            let raw = f32::from_le_bytes(load_element(bytes, view, index)?);
+            let raw = f32::from_le_bytes(load_element(bytes, byte_offset, index)?);
             Value::from_number(f64::from(raw))
         }
         realm::TYPED_FLOAT64 => {
-            Value::from_f64(f64::from_le_bytes(load_element(bytes, view, index)?))
+            Value::from_f64(f64::from_le_bytes(load_element(bytes, byte_offset, index)?))
         }
         _ => return None,
     })
@@ -430,39 +434,50 @@ fn typed_get_view_inner(vm: &Vm, payload: u32, index: u32) -> Option<Value> {
 #[inline(always)]
 fn typed_set_view_inner(vm: &mut Vm, payload: u32, index: u32, value: Value) -> Option<bool> {
     let view = *vm.heap.typed_arrays.get_raw(payload)?;
-    let is_float = view.kind >= realm::TYPED_FLOAT32;
-    if view.kind > realm::TYPED_FLOAT64 || !(value.is_i32() || (is_float && value.is_f64())) {
+    let meta = view.meta_bits();
+    let kind = ((meta >> 56) & 0x0F) as u8;
+    let is_float = kind >= realm::TYPED_FLOAT32;
+    if kind > realm::TYPED_FLOAT64 || !(value.is_i32() || (is_float && value.is_f64())) {
         return None;
     }
-    if crate::builtins::typed_array::view::buffer_is_immutable(vm, view.buffer?) {
+    let buffer = ObjectId::from_raw(((meta >> 28) & 0x0FFF_FFFF) as u32)?;
+    if crate::builtins::typed_array::view::buffer_is_immutable(vm, buffer) {
         return Some(false);
     }
-    if index >= view.length {
+    let lo = view.len_offset_bits();
+    if index >= lo as u32 {
         return Some(true);
     }
-    let mut data = vm.heap.array_buffers.get_raw_mut_same_bytes(view.data)?;
+    let byte_offset = (lo >> 32) as u32;
+    let data = (meta & 0x0FFF_FFFF) as u32;
+    let mut data = vm.heap.array_buffers.get_raw_mut_same_bytes(data)?;
     let bytes = data.owned_mut()?.as_mut_slice();
     let int = value.as_i32().unwrap_or(0);
-    match view.kind {
+    match kind {
         realm::TYPED_INT8 | realm::TYPED_UINT8 => {
-            store_element(bytes, &view, index, (int as u8).to_le_bytes())?;
+            store_element(bytes, byte_offset, index, (int as u8).to_le_bytes())?;
         }
         realm::TYPED_UINT8_CLAMPED => {
-            store_element(bytes, &view, index, (int.clamp(0, 255) as u8).to_le_bytes())?;
+            store_element(
+                bytes,
+                byte_offset,
+                index,
+                (int.clamp(0, 255) as u8).to_le_bytes(),
+            )?;
         }
         realm::TYPED_INT16 | realm::TYPED_UINT16 => {
-            store_element(bytes, &view, index, (int as u16).to_le_bytes())?;
+            store_element(bytes, byte_offset, index, (int as u16).to_le_bytes())?;
         }
         realm::TYPED_INT32 | realm::TYPED_UINT32 => {
-            store_element(bytes, &view, index, int.to_le_bytes())?;
+            store_element(bytes, byte_offset, index, int.to_le_bytes())?;
         }
         realm::TYPED_FLOAT32 => {
             let number = value.as_f64().unwrap_or(f64::NAN);
-            store_element(bytes, &view, index, (number as f32).to_le_bytes())?;
+            store_element(bytes, byte_offset, index, (number as f32).to_le_bytes())?;
         }
         realm::TYPED_FLOAT64 => {
             let number = value.as_f64().unwrap_or(f64::NAN);
-            store_element(bytes, &view, index, number.to_le_bytes())?;
+            store_element(bytes, byte_offset, index, number.to_le_bytes())?;
         }
         _ => return None,
     }

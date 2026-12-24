@@ -470,11 +470,11 @@ fn get_on_object_with(
         && recv.as_object() == Some(id)
         && header.kind == ObjectKind::TypedArray
         && atom == Atom::LENGTH
-        && typed_view(vm, id).is_some_and(|view| view.kind != crate::realm::TYPED_DATA_VIEW)
+        && typed_view(vm, id).is_some_and(|view| view.kind() != crate::realm::TYPED_DATA_VIEW)
         && super::ic::typed_length_fill(vm, id)
     {
         crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
-        let length = typed_view(vm, id).map_or(0, |view| view.length);
+        let length = typed_view(vm, id).map_or(0, |view| view.length());
         return Ok(Some((Some(Value::from_number(f64::from(length))), None)));
     }
     Ok(Some((None, header.proto)))

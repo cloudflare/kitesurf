@@ -129,10 +129,10 @@ fn validate_target(
         return Err(type_error("cannot use Atomics on a detached buffer"));
     }
     let size = parts.kind.elem_size() as usize;
-    let span = (parts.view.length as usize)
+    let span = (parts.view.length() as usize)
         .checked_mul(size)
         .ok_or_else(not_view)?;
-    let start = parts.view.byte_offset as usize;
+    let start = parts.view.byte_offset() as usize;
     let end = start.checked_add(span).ok_or_else(not_view)?;
     if end > view::buffer_byte_len(vm, buffer) {
         return Err(type_error(OOB));
@@ -144,7 +144,7 @@ fn validate_target(
         kind: parts.kind,
         buffer,
         offset: start,
-        length: parts.view.length,
+        length: parts.view.length(),
         shared: view::buffer_is_shared(vm, buffer),
     })
 }

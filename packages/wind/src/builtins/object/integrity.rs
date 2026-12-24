@@ -52,10 +52,10 @@ fn typed_array_integrity(vm: &Vm, id: ObjectId) -> (bool, bool) {
     let Some(view) = vm.heap.typed_arrays.get_raw(h.payload as u32).copied() else {
         return (false, false);
     };
-    if view.kind == crate::realm::TYPED_DATA_VIEW {
+    if view.kind() == crate::realm::TYPED_DATA_VIEW {
         return (false, false);
     }
-    let Some(buffer) = view.buffer else {
+    let Some(buffer) = view.buffer() else {
         return (false, false);
     };
     let bh = vm.heap.header(buffer);
@@ -70,7 +70,7 @@ fn typed_array_integrity(vm: &Vm, id: ObjectId) -> (bool, bool) {
         .array_buffers
         .get_raw(bh.payload as u32)
         .is_some_and(|d| d.is_detached());
-    (blocked, view.length > 0 && live)
+    (blocked, view.length() > 0 && live)
 }
 #[optimize(size)]
 pub(crate) fn typed_array_prevent_extensions_blocked(vm: &Vm, id: ObjectId) -> bool {

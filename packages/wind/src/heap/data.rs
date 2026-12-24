@@ -4,6 +4,8 @@
 
 //! Kind-specific payload structs owned by the heap's typed arenas.
 
+use core::num::NonZeroU64;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -194,20 +196,107 @@ impl ArrayBufferData {
     }
 }
 
-/// TypedArray view metadata.
-#[derive(Clone, Copy, Debug, Default)]
+/// What an element access needs of a view, in two words, as V8 checks the bounds of each load.
+/// A granule and an arena slot of 4 GiB of memory fit 28 bits, and code 15 is a `DataView`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct TypedArrayData {
-    /// Referenced `ArrayBuffer` object.
-    pub buffer: Option<ObjectId>,
-    /// Byte offset into the buffer.
-    pub byte_offset: u32,
-    /// Element count.
-    pub length: u32,
-    /// Element kind code.
-    pub kind: u8,
-    /// Where the bytes of the buffer are in their arena. That never changes, and knowing it saves
-    /// every access a look at the buffer object.
-    pub data: u32,
+    /// Bits 0..28 are the arena slot of the bytes, 28..56 the buffer object and 56..60 the kind.
+    /// The topmost bit is always set, so that `None` needs no word of its own.
+    meta: NonZeroU64,
+    len_offset: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<TypedArrayData>() == 16);
+const _: () = assert!(core::mem::size_of::<Option<TypedArrayData>>() == 16);
+
+impl Default for TypedArrayData {
+    fn default() -> Self {
+        Self::new(None, 0, 0, 0, 0)
+    }
+}
+
+impl TypedArrayData {
+    const SENTINEL: u64 = 1 << 63;
+    const ID_MASK: u64 = (1 << 28) - 1;
+    const DATA_VIEW_CODE: u64 = 15;
+
+    #[inline(always)]
+    pub const fn new(
+        buffer: Option<ObjectId>,
+        byte_offset: u32,
+        length: u32,
+        kind: u8,
+        data: u32,
+    ) -> Self {
+        let buf_raw = match buffer {
+            Some(id) => id.raw() as u64,
+            None => 0,
+        };
+        debug_assert!((data as u64) <= Self::ID_MASK);
+        debug_assert!(buf_raw <= Self::ID_MASK);
+        let code = if kind == crate::realm::TYPED_DATA_VIEW {
+            Self::DATA_VIEW_CODE
+        } else {
+            (kind & 0x0F) as u64
+        };
+        let bits = Self::SENTINEL
+            | (data as u64 & Self::ID_MASK)
+            | ((buf_raw & Self::ID_MASK) << 28)
+            | (code << 56);
+        Self {
+            meta: match NonZeroU64::new(bits) {
+                Some(meta) => meta,
+                None => unreachable!(),
+            },
+            len_offset: (length as u64) | ((byte_offset as u64) << 32),
+        }
+    }
+
+    #[inline(always)]
+    pub const fn meta_bits(self) -> u64 {
+        self.meta.get()
+    }
+
+    #[inline(always)]
+    pub const fn len_offset_bits(self) -> u64 {
+        self.len_offset
+    }
+
+    #[inline(always)]
+    pub const fn buffer(self) -> Option<ObjectId> {
+        ObjectId::from_raw(((self.meta.get() >> 28) & Self::ID_MASK) as u32)
+    }
+
+    #[inline(always)]
+    pub const fn data(self) -> u32 {
+        (self.meta.get() & Self::ID_MASK) as u32
+    }
+
+    #[inline(always)]
+    pub const fn kind(self) -> u8 {
+        let code = ((self.meta.get() >> 56) & 0x0F) as u8;
+        if code == Self::DATA_VIEW_CODE as u8 {
+            crate::realm::TYPED_DATA_VIEW
+        } else {
+            code
+        }
+    }
+
+    #[inline(always)]
+    pub const fn length(self) -> u32 {
+        self.len_offset as u32
+    }
+
+    #[inline(always)]
+    pub const fn byte_offset(self) -> u32 {
+        (self.len_offset >> 32) as u32
+    }
+
+    #[inline(always)]
+    pub fn set_length(&mut self, length: u32) {
+        self.len_offset = (self.len_offset & 0xFFFF_FFFF_0000_0000) | (length as u64);
+    }
 }
 
 /// `WeakMap` ephemeron entries.

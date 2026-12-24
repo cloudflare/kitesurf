@@ -79,7 +79,10 @@ fn release_external(heap: &mut Heap, id: ObjectId, header: &ObjHeader) -> Option
     if header.kind != ObjectKind::TypedArray {
         return None;
     }
-    let buffer = heap.typed_arrays.get_raw(slot).and_then(|view| view.buffer);
+    let buffer = heap
+        .typed_arrays
+        .get_raw(slot)
+        .and_then(|view| view.buffer());
     if let Some(buffer) = buffer {
         unlink_view(heap, buffer, id);
     }

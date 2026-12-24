@@ -93,7 +93,7 @@ fn ta_to_string_tag(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -> R<
     let Some(view) = vm.heap.typed_arrays.get_raw(header.payload as u32).copied() else {
         return Ok(Value::UNDEFINED);
     };
-    match Kind::from_code(view.kind) {
+    match Kind::from_code(view.kind()) {
         Some(kind) => Ok(sval(vm, kind_name(kind))),
         None => Ok(Value::UNDEFINED),
     }
@@ -118,7 +118,7 @@ fn ta_entries(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Val
 
 fn ta_to_locale_string(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = ta_checked(vm, this)?;
-    let len = parts.view.length;
+    let len = parts.view.length();
     if len == 0 {
         return Ok(sval(vm, ""));
     }
@@ -301,7 +301,7 @@ fn ta_callback(
     } else {
         arg(args, 1)
     };
-    let len = parts.view.length;
+    let len = parts.view.length();
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(callback);
