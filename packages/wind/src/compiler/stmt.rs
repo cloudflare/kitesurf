@@ -936,7 +936,7 @@ impl<'a> Compiler<'a> {
         }
         self.emit_jmp_label(loop_label, span);
         self.bind_label(done);
-        self.emit_ext(ExtOp::IterClose, iter as u16, 0, span);
+        self.emit_load_prim(PrimKind::Null, iter, span);
         self.free_temps(mark);
         Ok(())
     }
