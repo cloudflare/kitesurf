@@ -161,7 +161,7 @@ fn quick_widths(
         _ => 0.0,
     };
     let (min, max) = if quick.rare.is_empty() {
-        intrinsic_widths_plain(&quick.items, indent)
+        intrinsic_widths::<false>(&quick.items, &quick.rare, indent)
     } else {
         intrinsic_widths::<true>(&quick.items, &quick.rare, indent)
     };
@@ -174,52 +174,6 @@ fn quick_widths(
     Some((sizes, line))
 }
 
-fn intrinsic_widths_plain(items: &[QItem], indent: f32) -> (f32, f32) {
-    let (mut min, mut max) = (0.0f32, 0.0f32);
-    let (mut segment, mut line) = (0.0f32, indent);
-    let (mut trailing, mut kept) = (0.0f32, 0.0f32);
-    let mut first = true;
-    for item in items {
-        if item.kind == Kind::Break {
-            min = min.max((segment + if first { indent } else { 0.0 } - trailing - kept).max(0.0));
-            (segment, kept) = (0.0, 0.0);
-            max = max.max((line - trailing).max(0.0));
-            (line, trailing) = (0.0, 0.0);
-            first = false;
-            continue;
-        }
-        let width = if item.kind == Kind::Text {
-            (line + item.width) - line
-        } else {
-            item.width
-        };
-        line += width;
-        segment += width;
-        if item.kind != Kind::Text {
-            continue;
-        }
-        let kept_space = item.kept_space;
-        trailing = item.trailing;
-        let before = if width > 0.0 && kept_space >= width {
-            kept
-        } else {
-            0.0
-        };
-        kept = before + kept_space;
-        if kept > 0.0 {
-            trailing = 0.0;
-        }
-        if item.break_after {
-            min = min.max((segment + if first { indent } else { 0.0 } - trailing - kept).max(0.0));
-            (segment, kept) = (0.0, 0.0);
-            first = false;
-        }
-    }
-    min = min.max((segment + if first { indent } else { 0.0 } - trailing - kept).max(0.0));
-    let line = (line - trailing).max(0.0);
-    (min, max.max(line).max(min))
-}
-
 fn intrinsic_widths<const RARE: bool>(
     items: &[QItem],
     rare_items: &[RareItem],
@@ -228,7 +182,7 @@ fn intrinsic_widths<const RARE: bool>(
     let (mut min, mut max) = (0.0f32, 0.0f32);
     let (mut segment, mut line) = (0.0f32, indent);
     let (mut trailing, mut kept) = (0.0f32, 0.0f32);
-    let mut first = true;
+    let mut leading = indent;
     let mut rare_index = 0usize;
     for (index, item) in items.iter().enumerate() {
         let rare = if RARE {
@@ -244,11 +198,11 @@ fn intrinsic_widths<const RARE: bool>(
             None
         };
         if item.kind == Kind::Break {
-            min = min.max((segment + if first { indent } else { 0.0 } - trailing - kept).max(0.0));
+            min = min.max((segment + leading - trailing - kept).max(0.0));
             (segment, kept) = (0.0, 0.0);
             max = max.max((line - trailing).max(0.0));
             (line, trailing) = (0.0, 0.0);
-            first = false;
+            leading = 0.0;
             continue;
         }
         let width = if item.kind == Kind::Text {
@@ -260,10 +214,10 @@ fn intrinsic_widths<const RARE: bool>(
         if let Some(entry) = rare.filter(|entry| entry.cluster_widest >= 0.0) {
             if item.kind == Kind::Text {
                 min = min
-                    .max(segment + entry.cluster_first + if first { indent } else { 0.0 })
+                    .max(segment + entry.cluster_first + leading)
                     .max(entry.cluster_widest);
                 segment = entry.cluster_last;
-                first = false;
+                leading = 0.0;
             } else {
                 segment += width;
             }
@@ -285,12 +239,12 @@ fn intrinsic_widths<const RARE: bool>(
             trailing = 0.0;
         }
         if item.break_after {
-            min = min.max((segment + if first { indent } else { 0.0 } - trailing - kept).max(0.0));
+            min = min.max((segment + leading - trailing - kept).max(0.0));
             (segment, kept) = (0.0, 0.0);
-            first = false;
+            leading = 0.0;
         }
     }
-    min = min.max((segment + if first { indent } else { 0.0 } - trailing - kept).max(0.0));
+    min = min.max((segment + leading - trailing - kept).max(0.0));
     let line = (line - trailing).max(0.0);
     (min, max.max(line).max(min))
 }

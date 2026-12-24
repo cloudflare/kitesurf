@@ -4,6 +4,7 @@
 
 //! Cuts the shaped runs of a word that is too long for its line into one piece per character.
 
+use smallvec::SmallVec;
 use wave_text::shape::ShapedGlyph;
 
 use super::Part;
@@ -21,7 +22,7 @@ pub(super) struct Piece {
 /// first character last, so it is read from its end.
 pub(super) struct WordPieces {
     parts: Vec<Part>,
-    cursors: Vec<usize>,
+    cursors: SmallVec<[usize; 8]>,
     first: usize,
 }
 

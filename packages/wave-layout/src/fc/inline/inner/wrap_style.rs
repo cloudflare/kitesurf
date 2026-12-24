@@ -43,8 +43,14 @@ pub(super) fn apply(
                 line_ends: &ends,
                 ..input
             };
-            let groups = alignment.groups().to_vec();
-            trial_lines(input, &groups, input.inline, plans);
+            let mut trial_alignment = Alignment::default();
+            trial_lines(
+                input,
+                &mut trial_alignment,
+                alignment.groups(),
+                input.inline,
+                plans,
+            );
         }
         return;
     }
@@ -101,12 +107,14 @@ fn ends_without_orphan(input: PlanInput<'_>, plans: &[Plan]) -> Option<Vec<usize
         start = at;
     }
     // The least cost of the lines before each stop, and the stop where the last of them starts.
-    let mut costs = vec![f32::INFINITY; stops.len()];
+    let count = stops.len();
+    let mut costs = vec![f32::INFINITY; count];
     costs[0] = 0.0;
-    let mut starts: Vec<Vec<usize>> = Vec::with_capacity(lines);
+    let mut next = vec![f32::INFINITY; count];
+    let mut starts = vec![0usize; lines * count];
     for line in 0..lines {
-        let mut next = vec![f32::INFINITY; stops.len()];
-        let mut from = vec![0; stops.len()];
+        next.fill(f32::INFINITY);
+        let from = &mut starts[line * count..(line + 1) * count];
         for (start, &cost) in costs
             .iter()
             .enumerate()
@@ -123,8 +131,7 @@ fn ends_without_orphan(input: PlanInput<'_>, plans: &[Plan]) -> Option<Vec<usize
                 }
             }
         }
-        starts.push(from);
-        costs = next;
+        std::mem::swap(&mut costs, &mut next);
     }
     let whole = stops.last()?;
     let fits = |at: &usize| whole.width_from(&stops[*at]) <= room(lines);
@@ -136,7 +143,7 @@ fn ends_without_orphan(input: PlanInput<'_>, plans: &[Plan]) -> Option<Vec<usize
     let mut ends: Vec<usize> = plans.iter().map(|plan| plan.end).collect();
     for line in (0..lines).rev() {
         ends[first + line] = stops[at].item;
-        at = starts[line][at];
+        at = starts[line * count + at];
     }
     Some(ends)
 }
@@ -202,14 +209,15 @@ fn line_stops(input: PlanInput<'_>, start: usize, end: usize) -> Option<Vec<Stop
 }
 
 fn narrowest_width(input: PlanInput<'_>, alignment: &Alignment, lines: usize) -> Option<Vec<Plan>> {
-    let groups = alignment.groups().to_vec();
+    let groups = alignment.groups();
     let mut low = 0.0f32;
     let mut high = input.inline;
     let mut found: Option<Vec<Plan>> = None;
     let mut plans = Vec::new();
+    let mut trial_alignment = Alignment::default();
     for _ in 0..SEARCH_STEPS {
         let mid = (low + high) * 0.5;
-        let count = trial_lines(input, &groups, mid, &mut plans);
+        let count = trial_lines(input, &mut trial_alignment, groups, mid, &mut plans);
         if count <= lines {
             high = mid;
             if count == lines {
@@ -219,7 +227,7 @@ fn narrowest_width(input: PlanInput<'_>, alignment: &Alignment, lines: usize) ->
             low = mid;
         }
     }
-    let count = trial_lines(input, &groups, high, &mut plans);
+    let count = trial_lines(input, &mut trial_alignment, groups, high, &mut plans);
     if count == lines {
         return Some(plans);
     }
@@ -228,22 +236,17 @@ fn narrowest_width(input: PlanInput<'_>, alignment: &Alignment, lines: usize) ->
 
 fn trial_lines(
     input: PlanInput<'_>,
+    alignment: &mut Alignment,
     groups: &[AlignGroup],
     inline: f32,
     plans: &mut Vec<Plan>,
 ) -> usize {
-    let mut alignment = Alignment::default();
+    alignment.clear();
     alignment.restore(groups);
     let mut exclusions = ExclusionSpace::new();
     let mut floats: [LineFloat; 0] = [];
     let mut trial = input;
     trial.inline = inline;
-    make_plans(
-        trial,
-        &mut alignment,
-        &mut floats[..],
-        &mut exclusions,
-        plans,
-    );
+    make_plans(trial, alignment, &mut floats[..], &mut exclusions, plans);
     plans.iter().filter(|plan| plan.visible).count()
 }

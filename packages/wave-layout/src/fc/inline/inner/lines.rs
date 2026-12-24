@@ -136,12 +136,13 @@ pub(crate) fn shape(
         height: 0.0,
     };
     let mut scroll = container;
+    let has_atomics = !atomic_nodes.is_empty();
     let mut out = ShapedLines {
-        lines: Vec::new(),
+        lines: Vec::with_capacity(s.plans.len()),
         items: Vec::new(),
         glyphs: Vec::new(),
-        atomics: Vec::new(),
-        atomic_ranges: Vec::new(),
+        atomics: Vec::with_capacity(if has_atomics { atomic_nodes.len() } else { 0 }),
+        atomic_ranges: Vec::with_capacity(if has_atomics { s.plans.len() } else { 0 }),
         height: 0.0,
         scroll,
         ink: PhysicalRect {
@@ -151,16 +152,20 @@ pub(crate) fn shape(
             height: 0.0,
         },
     };
-    let mut plan_atomics: Vec<(bool, u32)> = Vec::with_capacity(s.plans.len());
+    let mut plan_atomics: Vec<(bool, u32)> =
+        Vec::with_capacity(if has_atomics { s.plans.len() } else { 0 });
     for index in 0..s.plans.len() {
         let plan = s.plans[index];
-        let count = s
-            .items
-            .get(plan.start..plan.end)
-            .unwrap_or_default()
-            .iter()
-            .filter(|item| matches!(item, Item::Atomic(_)))
-            .count() as u32;
+        let count = if has_atomics {
+            s.items
+                .get(plan.start..plan.end)
+                .unwrap_or_default()
+                .iter()
+                .filter(|item| matches!(item, Item::Atomic(_)))
+                .count() as u32
+        } else {
+            0
+        };
         let line = render_line(
             &mut ctx,
             &mut s,
@@ -176,38 +181,39 @@ pub(crate) fn shape(
             },
             &mut scroll,
         );
-        plan_atomics.push((line.is_some(), count));
+        if has_atomics {
+            plan_atomics.push((line.is_some(), count));
+        }
         let Some(mut line) = line else { continue };
         if !plan.hidden {
             out.ink = union_rect(out.ink, line.rect);
         }
         out.height = out.height.max(plan.block + plan.height);
         let item_start = out.items.len() as u32;
-        let mut items = ctx.fragments.line_items(&line).to_vec();
         let old_glyphs = ctx.fragments.glyphs();
-        for item in &mut items {
-            let LineItem::TextRun {
+        for source in ctx.fragments.line_items(&line) {
+            let mut item = source.clone();
+            if let LineItem::TextRun {
                 glyph_start,
                 glyph_len,
                 ..
-            } = item
-            else {
-                continue;
-            };
-            let start = out.glyphs.len() as u32;
-            let from = *glyph_start as usize;
-            let to = from.saturating_add(*glyph_len as usize);
-            out.glyphs
-                .extend_from_slice(old_glyphs.get(from..to).unwrap_or_default());
-            *glyph_start = start;
+            } = &mut item
+            {
+                let start = out.glyphs.len() as u32;
+                let from = *glyph_start as usize;
+                let to = from.saturating_add(*glyph_len as usize);
+                out.glyphs
+                    .extend_from_slice(old_glyphs.get(from..to).unwrap_or_default());
+                *glyph_start = start;
+            }
+            out.items.push(item);
         }
         line.item_start = item_start;
-        line.item_len = items.len() as u32;
-        out.items.extend(items);
+        line.item_len = out.items.len() as u32 - item_start;
         out.lines.push(line);
     }
-    let mut positions = Vec::new();
-    if !atomic_nodes.is_empty() {
+    if has_atomics {
+        let mut positions = Vec::new();
         atomic::place_atomics(
             &mut ctx,
             &mut s,
@@ -221,23 +227,23 @@ pub(crate) fn shape(
             },
             &atomic_nodes,
         );
-    }
-    let mut pos_index = 0usize;
-    for &(visible, count) in &plan_atomics {
-        let end = pos_index.saturating_add(count as usize);
-        if visible {
-            let start = out.atomics.len() as u32;
-            for pos in positions.get(pos_index..end).unwrap_or_default() {
-                out.atomics.push(AtomicPos {
-                    node: pos.node,
-                    x: pos.x + raw_edges.logical.inline_start,
-                    y: pos.y + raw_edges.logical.block_start,
-                });
+        let mut pos_index = 0usize;
+        for &(visible, count) in &plan_atomics {
+            let end = pos_index.saturating_add(count as usize);
+            if visible {
+                let start = out.atomics.len() as u32;
+                for pos in positions.get(pos_index..end).unwrap_or_default() {
+                    out.atomics.push(AtomicPos {
+                        node: pos.node,
+                        x: pos.x + raw_edges.logical.inline_start,
+                        y: pos.y + raw_edges.logical.block_start,
+                    });
+                }
+                let len = out.atomics.len() as u32 - start;
+                out.atomic_ranges.push((start, len));
             }
-            let len = out.atomics.len() as u32 - start;
-            out.atomic_ranges.push((start, len));
+            pos_index = end;
         }
-        pos_index = end;
     }
     out.scroll = scroll;
     *scratch = Some(s);

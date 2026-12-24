@@ -117,33 +117,33 @@ pub(super) fn make_atomics(
         let Some(style_id) = resolve_dom_style(ctx, s, node) else {
             continue;
         };
-        let atom_style = style_by_id(ctx.boxes, &s.dom_styles, style_id).clone();
+        let atom_style = style_by_id(ctx.boxes, &s.dom_styles, style_id);
         let parent_style = doc
             .links(node)
             .and_then(|links| links.parent)
             .and_then(|parent| doc.with_computed_style(parent, extract_box_style));
-        let parent = parent_metrics(&ctx.text.fonts, parent_style.as_ref().unwrap_or(style));
+        let parent_ref = parent_style.as_ref().unwrap_or(style);
+        let parent = parent_metrics(&ctx.text.fonts, parent_ref);
         let margin_logical = spec.margins.to_logical(mode, style.direction);
         let line_height = atom_style
             .line_height
-            .unwrap_or_else(|| style_metrics(&ctx.text.fonts, &atom_style).2);
-        let break_after = parent_style
-            .as_ref()
-            .unwrap_or(style)
-            .white_space
-            .allows_wrap();
-        let (rx, ry) = relative_inline_offset(&atom_style, inline, block_basis);
+            .unwrap_or_else(|| style_metrics(&ctx.text.fonts, atom_style).2);
+        let break_after = parent_ref.white_space.allows_wrap();
+        let (rx, ry) = relative_inline_offset(atom_style, inline, block_basis);
         let (rx, ry) = if mode.is_vertical() {
             (ry, rx)
         } else {
             (rx, ry)
         };
+        let padding_edges = padding(atom_style, Some(inline));
+        let border_edges = phys(atom_style.border);
+        let valign = atom_style.vertical_align;
         s.items[index] = Item::Atomic(Atomic {
             saved: 0.0,
             fragment: None,
             size: spec.size,
-            padding: padding(&atom_style, Some(inline)),
-            border: phys(atom_style.border),
+            padding: padding_edges,
+            border: border_edges,
             margin: spec.margins,
             inline: spec.size.width,
             block: spec.size.height,
@@ -155,7 +155,7 @@ pub(super) fn make_atomics(
             level: bidi_level_at(&s.para_bidi, bidi_offset),
             bidi_offset,
             break_after,
-            valign: atom_style.vertical_align,
+            valign,
             line_height,
             offset_x: offset_x + rx,
             offset_y: offset_y + ry,

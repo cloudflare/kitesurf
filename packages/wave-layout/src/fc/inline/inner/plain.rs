@@ -132,10 +132,13 @@ impl<'t> LineFinder<'t> {
     }
 
     fn note_prepared(&mut self, nodes: &[NodeId], container: Option<NodeId>, purpose: usize) {
-        let first = nodes.first().copied().or(container);
-        if let (Some(prepared), Some(first)) = (&mut self.prepared, first) {
-            prepared.entry(first).or_default()[purpose] += 1;
-        }
+        let Some(prepared) = self.prepared.as_deref_mut() else {
+            return;
+        };
+        let Some(first) = nodes.first().copied().or(container) else {
+            return;
+        };
+        prepared.entry(first).or_default()[purpose] += 1;
     }
 
     /// The word widths, for the next layout.
@@ -500,9 +503,9 @@ impl<'t> LineFinder<'t> {
                 margin_logical: LogicalEdges::default(),
             };
             let trims = style.white_space.collapses_spaces();
-            let plans = s.plans.clone();
             let (mut seen, mut visible_line) = (0usize, 0u32);
-            for plan in plans {
+            for index in 0..s.plans.len() {
+                let plan = s.plans[index];
                 let show = plan.visible && !plan.hidden;
                 let origin = inline_start + plan.band.0 + plan.indent + align(style, plan);
                 let block = block_start + plan.block;
