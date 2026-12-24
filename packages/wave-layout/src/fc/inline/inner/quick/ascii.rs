@@ -85,8 +85,6 @@ struct FaceEntry {
     key: FaceKey,
     /// One bit per ordered pair already probed that shapes like its two singles.
     no_interact: [u64; PAIR_WORDS],
-    /// One bit per ordered pair of printable ASCII bytes already probed.
-    checked: [u64; PAIR_WORDS],
     /// One bit per ordered pair that shapes differently together than apart.
     interacts: [u64; PAIR_WORDS],
     /// Neutral neighbour before a character, 0 unknown, 0xff none found.
@@ -107,7 +105,6 @@ impl FaceEntry {
         Self {
             key,
             no_interact: [0; PAIR_WORDS],
-            checked: [0; PAIR_WORDS],
             interacts: [0; PAIR_WORDS],
             neutral_before: [0; COUNT],
             neutral_after: [0; COUNT],
@@ -132,22 +129,16 @@ impl FaceEntry {
         if self.no_interact[word] & mask != 0 {
             return false;
         }
-        if self.checked[word] & mask == 0 {
-            let single = self
-                .reference
-                .as_ref()
-                .filter(|(size, _)| size.to_bits() == params.font_size_px.to_bits())
-                .map(|(_, lut)| *lut);
-            let interacts = self.shape_interacts(shaper, params, first, second, single.as_ref());
-            self.checked[word] |= mask;
-            if interacts {
-                self.interacts[word] |= mask;
-            } else {
-                self.no_interact[word] |= mask;
-            }
-            return interacts;
+        if self.interacts[word] & mask != 0 {
+            return true;
         }
-        self.interacts[word] & mask != 0
+        let interacts = self.shape_interacts(shaper, params, first, second);
+        if interacts {
+            self.interacts[word] |= mask;
+        } else {
+            self.no_interact[word] |= mask;
+        }
+        interacts
     }
 
     /// Shape the pair joined, and apart only when the joined pair differs from its two singles.
@@ -159,7 +150,6 @@ impl FaceEntry {
         params: &ShapeRunParams<'_>,
         first: u8,
         second: u8,
-        single: Option<&AsciiAdvanceLut>,
     ) -> bool {
         if first == b' ' || second == b' ' {
             let pair = [first, second];
@@ -188,16 +178,18 @@ impl FaceEntry {
         for glyph in joined.glyphs.iter_mut() {
             glyph.flags = 0;
         }
-        if let Some(lut) = single {
-            if let [first_glyph, second_glyph] = joined.glyphs.as_slice() {
-                let first_single = &lut.glyphs[ascii_index(first)];
-                let second_single = &lut.glyphs[ascii_index(second)];
-                if first_glyph.cluster == 0
-                    && second_glyph.cluster == 1
-                    && single_matches(first_glyph, first_single)
-                    && single_matches(second_glyph, second_single)
-                {
-                    return false;
+        if let Some((size, lut)) = self.reference.as_ref() {
+            if size.to_bits() == params.font_size_px.to_bits() {
+                if let [first_glyph, second_glyph] = joined.glyphs.as_slice() {
+                    let first_single = &lut.glyphs[ascii_index(first)];
+                    let second_single = &lut.glyphs[ascii_index(second)];
+                    if first_glyph.cluster == 0
+                        && second_glyph.cluster == 1
+                        && single_matches(first_glyph, first_single)
+                        && single_matches(second_glyph, second_single)
+                    {
+                        return false;
+                    }
                 }
             }
         }
@@ -500,10 +492,10 @@ fn scan_pairs(face: &FaceEntry, bytes: &[u8]) -> (usize, bool) {
         if face.no_interact[word] & mask != 0 {
             continue;
         }
-        if face.checked[word] & mask == 0 {
-            unchecked += 1;
-        } else {
+        if face.interacts[word] & mask != 0 {
             interacts = true;
+        } else {
+            unchecked += 1;
         }
     }
     (unchecked, interacts)
@@ -517,7 +509,6 @@ fn mark_checked(face: &mut FaceEntry, bytes: &[u8]) {
             continue;
         }
         let (word, mask) = pair_bit(first, second);
-        face.checked[word] |= mask;
         face.no_interact[word] |= mask;
     }
 }
@@ -649,10 +640,46 @@ fn usable(
         && params.font_size_px > 0.0
         && (!params.font_bytes.is_empty() || params.font_blob.is_some())
         && !params.text.is_empty()
-        && params
-            .text
-            .bytes()
-            .all(|byte| (FIRST..=LAST).contains(&byte))
+        && printable_ascii(params.text.as_bytes())
+}
+
+/// Whether every byte is printable ASCII.
+#[inline]
+fn printable_ascii(bytes: &[u8]) -> bool {
+    let mut at = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{u8x16_bitmask, u8x16_ge, u8x16_le, u8x16_splat, v128_and};
+        let lo = u8x16_splat(FIRST);
+        let hi = u8x16_splat(LAST);
+        while at + 16 <= bytes.len() {
+            let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[at..at + 16]) else {
+                break;
+            };
+            let value = load_v128(chunk);
+            let ok = v128_and(u8x16_ge(value, lo), u8x16_le(value, hi));
+            if u8x16_bitmask(ok) != 0xFFFF {
+                return false;
+            }
+            at += 16;
+        }
+    }
+    bytes[at..]
+        .iter()
+        .all(|&byte| (FIRST..=LAST).contains(&byte))
+}
+
+/// A 16-byte unaligned load; LLVM lowers `u64x2` of two little-endian words to `v128.load`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn load_v128(chunk: &[u8; 16]) -> core::arch::wasm32::v128 {
+    let lo = u64::from_le_bytes([
+        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+    ]);
+    core::arch::wasm32::u64x2(lo, hi)
 }
 
 fn face_key_of(params: &ShapeRunParams<'_>) -> FaceKey {
@@ -690,8 +717,8 @@ fn build_and_verify(
     face: &mut FaceEntry,
     scratch: &mut ShapedBuffer,
 ) -> Option<AsciiAdvanceLut> {
-    if let Some((ref_size, ref_lut)) = face.reference {
-        if let Some(scaled) = scale_lut(ref_size, &ref_lut, params) {
+    if let Some((ref_size, ref_lut)) = face.reference.as_ref() {
+        if let Some(scaled) = scale_lut(*ref_size, ref_lut, params) {
             if probes_ok(shaper, params, features, &scaled, face, scratch) {
                 return Some(scaled);
             }
