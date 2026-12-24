@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From ca389fcfda0dadc28e81787d6f47f25358002873 Mon Sep 17 00:00:00 2001
 From: Bernardo Pereira <bpereira@cloudflare.com>
 Date: Thu, 24 Dec 2026 07:46:26 +0000
 Subject: [PATCH] Read rule hash target state and names once per element
@@ -9,19 +9,9 @@ Also cut Stylo Wasm size and unwind bloat: outline the computed value serializat
 
 Outline the style-sharing candidate test and its slow basics fallback so the cache probe loop stays small, pass the target sharing flags from the probe into test_candidate, move its trace/debug logging into cold helpers, split the scope/container and no-bloom rule loops out of get_matching_rules, keep matches_selector_after_bloom out of line, share one traversal preorder copy across both frame paths, and keep recalc_style_at, process_animations and bloom rebuilds out of the traversal loop.
 
-Also wire the outlined style-node helper into both traversal frame paths,
-cache which eager pseudo-elements have document rules on the stylist, reject
-pseudo-elements whose rule buckets cannot match the element before building a
-matching context, skip reading rule hash target facts when no origin has
-revalidation selectors, and skip the selector match call for rules whose
-whole selector was covered by their rule hash bucket.
+Also wire the outlined style-node helper into both traversal frame paths, cache which eager pseudo-elements have document rules on the stylist, reject pseudo-elements whose rule buckets cannot match the element before building a matching context, skip reading rule hash target facts when no origin has revalidation selectors, and skip the selector match call for rules whose whole selector was covered by their rule hash bucket.
 
-Flag every traversal ancestor when a style using viewport units is installed,
-and clear that flag only when a full walk proves the subtree has no usage, so
-viewport-unit invalidation skips clean subtrees in O(1) instead of walking the
-whole document. Use the traversal child visitor for the remaining walk, skip
-the pseudo scan for elements without pseudos, hoist the sharing probe's
-log-level check out of test_candidate, and outline its revalidation arm.
+Flag every traversal ancestor when a style using viewport units is installed, and clear that flag only when a full walk proves the subtree has no usage, so viewport-unit invalidation skips clean subtrees in O(1) instead of walking the whole document. Use the traversal child visitor for the remaining walk, skip the pseudo scan for elements without pseudos, hoist the sharing probe's log-level check out of test_candidate, and outline its revalidation arm.
 
 Also fold downstream crates' duplicate Stylo monomorphizations: serialize AbsoluteColor, urls, registered computed custom properties and media lists through concrete non-generic entry points, route Image and MediaList Debug formatting through to_css_string instead of a Formatter writer, pass the typed value match through a single-method trait object, borrow computed values in computed_or_resolved_value instead of cloning in every arm, and expose concrete calc-node typed-value entry points.
 
@@ -29,43 +19,53 @@ Also collapse the remaining downstream calc and image monomorphizations: keep Ca
 
 Route computed_or_resolved_value through one property match and a shared serializer helper, pass the calc tree leaf callbacks to resolve_internal and map_leaves_internal as trait objects so closure monomorphs collapse, serialize AbsoluteColor and images through concrete erased-writer entry points so downstream crates reuse one copy, keep enabled_for_all_content out of line, and outline display:none subtree clearing out of recalc_style_at.
 
+Add a merged eager-pseudo bucket and bloom filter on the stylist so match_pseudo rejects non-matching pseudo-elements without reading rule target facts or borrowing origin cascade data, and route property declaration and computed value serialization through one erased writer so writer-generic Stylo monomorphizations collapse. Give concrete PartialEq impls to basic shapes, computed colors and images, and pass relative selector invalidation callbacks as one trait object.
+
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
 ---
  bloom.rs                                      |   2 +
+ color/component.rs                            |  13 +
+ color/mix.rs                                  |  10 +
  color/to_css.rs                               |  13 +
  data.rs                                       |  32 +-
- dom_apis.rs                                   | 129 +++---
+ dom_apis.rs                                   | 129 ++---
+ invalidation/element/relative_selector.rs     |  17 +-
  invalidation/viewport_units.rs                |  60 ++-
  matching.rs                                   |  32 +-
  media_queries/media_list.rs                   |  17 +-
  parallel.rs                                   |  66 +--
+ properties/declaration_block.rs               |  11 +-
  .../helpers/animated_properties.mako.rs       |  15 +-
  properties/mod.rs                             |   4 +-
  properties/properties.mako.rs                 |  60 ++-
- properties_and_values/value.rs                |   8 +
- rule_collector.rs                             |  72 +++-
- rule_tree/mod.rs                              | 203 +++++----
- selector_map.rs                               | 396 ++++++++++++++----
+ properties_and_values/value.rs                |  51 +-
+ rule_collector.rs                             |  72 ++-
+ rule_tree/mod.rs                              | 203 +++++---
+ selector_map.rs                               | 441 +++++++++++++++---
  sharing/checks.rs                             |   2 +-
- sharing/mod.rs                                | 224 ++++++----
- style_resolver.rs                             | 107 +++--
- stylist.rs                                    |  91 +++-
+ sharing/mod.rs                                | 224 +++++----
+ style_resolver.rs                             | 119 +++--
+ stylist.rs                                    | 118 ++++-
  traversal.rs                                  |  22 +-
  typed_om/mod.rs                               |  22 +
  url/servo.rs                                  |   8 +
- values/computed/basic_shape.rs                |   2 +
+ values/computed/basic_shape.rs                |   3 +
  values/computed/calc.rs                       |  14 +
- values/computed/image.rs                      |  16 +
- values/computed/length_percentage.rs          |  42 +-
- values/generics/basic_shape.rs                |  20 +-
- values/generics/calc.rs                       | 119 ++++--
+ values/computed/color.rs                      |  23 +
+ values/computed/image.rs                      |  17 +
+ values/computed/length_percentage.rs          |  52 ++-
+ values/computed/position.rs                   |  10 +
+ values/generics/basic_shape.rs                |  40 +-
+ values/generics/calc.rs                       | 138 ++++--
  values/generics/color.rs                      |  15 +-
- values/generics/image.rs                      | 119 ++++--
- values/mod.rs                                 |  14 +
- values/specified/basic_shape.rs               |   2 +
+ values/generics/image.rs                      | 146 ++++--
+ values/mod.rs                                 |  27 ++
+ values/specified/basic_shape.rs               |   3 +
  values/specified/calc.rs                      |  38 ++
- values/specified/image.rs                     |  16 +
- 34 files changed, 1485 insertions(+), 517 deletions(-)
+ values/specified/color.rs                     |  10 +
+ values/specified/image.rs                     |  17 +
+ values/specified/position.rs                  |  10 +
+ 42 files changed, 1794 insertions(+), 532 deletions(-)
 
 diff --git a/bloom.rs b/bloom.rs
 index 7652a0d..222868f 100644
@@ -73,20 +73,73 @@ index 7652a0d..222868f 100644
 +++ b/bloom.rs
 @@ -249,6 +249,8 @@ impl<E: TElement> StyleBloom<E> {
      }
-
+ 
      /// Rebuilds the bloom filter up to the parent of the given element.
 +    #[cold]
 +    #[inline(never)]
      pub fn rebuild(&mut self, mut element: E) {
          self.clear();
-
+ 
+diff --git a/color/component.rs b/color/component.rs
+index 1681ed3..05aa568 100644
+--- a/color/component.rs
++++ b/color/component.rs
+@@ -192,10 +192,23 @@ impl<ValueType: ColorComponentType> ColorComponent<ValueType> {
+ }
+ 
+ impl<ValueType: ToCss> ToCss for ColorComponent<ValueType> {
++    #[inline(never)]
+     fn to_css<W>(&self, dest: &mut style_traits::CssWriter<W>) -> std::fmt::Result
+     where
+         W: Write,
+     {
++        let mut erased: &mut dyn Write = dest;
++        let mut writer = style_traits::CssWriter::new(&mut erased);
++        self.to_css_dyn(&mut writer)
++    }
++}
++
++impl<ValueType: ToCss> ColorComponent<ValueType> {
++    #[inline(never)]
++    fn to_css_dyn(
++        &self,
++        dest: &mut style_traits::CssWriter<&mut dyn Write>,
++    ) -> std::fmt::Result {
+         match self {
+             ColorComponent::None => dest.write_str("none")?,
+             ColorComponent::Value(value) => value.to_css(dest)?,
+diff --git a/color/mix.rs b/color/mix.rs
+index d470cc3..5df73a9 100644
+--- a/color/mix.rs
++++ b/color/mix.rs
+@@ -131,10 +131,20 @@ impl Parse for ColorInterpolationMethod {
+ }
+ 
+ impl ToCss for ColorInterpolationMethod {
++    #[inline(never)]
+     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+     where
+         W: Write,
+     {
++        let mut erased: &mut dyn Write = dest;
++        let mut writer = CssWriter::new(&mut erased);
++        self.to_css_dyn(&mut writer)
++    }
++}
++
++impl ColorInterpolationMethod {
++    #[inline(never)]
++    fn to_css_dyn(&self, dest: &mut CssWriter<&mut dyn Write>) -> fmt::Result {
+         dest.write_str("in ")?;
+         self.space.to_css(dest)?;
+         if self.hue != HueInterpolationMethod::Shorter {
 diff --git a/color/to_css.rs b/color/to_css.rs
 index f23341c..a1dee61 100644
 --- a/color/to_css.rs
 +++ b/color/to_css.rs
 @@ -92,10 +92,23 @@ impl ToCss for NumberOrAngleComponent {
  }
-
+ 
  impl ToCss for AbsoluteColor {
 +    fn to_css_string(&self) -> String {
 +        crate::values::to_css_string(self)
@@ -124,17 +177,17 @@ index a045440..2ba5ac1 100644
 +        const HAS_VIEWPORT_UNIT_DESCENDANT = 1 << 3;
      }
  }
-
+ 
 @@ -202,21 +208,33 @@ impl ElementStyles {
              ViewportUnitUsage::None
          }
-
+ 
 -        let primary = self.primary();
 +        let Some(primary) = self.primary.as_ref() else {
 +            return ViewportUnitUsage::None;
 +        };
          let mut usage = usage_from_flags(primary.flags);
-
+ 
          // Check cached lazy pseudos on the primary style.
 -        primary.each_cached_lazy_pseudo(|style| {
 -            usage = std::cmp::max(usage, usage_from_flags(style.flags));
@@ -149,7 +202,7 @@ index a045440..2ba5ac1 100644
 +        if usage == ViewportUnitUsage::FromQuery || self.pseudos.is_empty() {
 +            return usage;
 +        }
-
+ 
          for pseudo_style in self.pseudos.as_array() {
              if let Some(pseudo_style) = pseudo_style {
                  usage = std::cmp::max(usage, usage_from_flags(pseudo_style.flags));
@@ -165,7 +218,7 @@ index a045440..2ba5ac1 100644
 +                }
              }
          }
-
+ 
 diff --git a/dom_apis.rs b/dom_apis.rs
 index 2562835..3d4af44 100644
 --- a/dom_apis.rs
@@ -175,13 +228,13 @@ index 2562835..3d4af44 100644
  use smallvec::SmallVec;
  use std::borrow::Borrow;
 +use std::marker::PhantomData;
-
+ 
  /// <https://dom.spec.whatwg.org/#dom-element-matches>
  pub fn element_matches<E>(
 @@ -143,23 +144,46 @@ impl<E: TElement> SelectorQuery<E> for QueryFirst {
      }
  }
-
+ 
 -struct QuerySelectorProcessor<'a, 'b, E, Q>
 +/// Receives the matches of a selector query, erasing the query kind so the
 +/// query traversal code is monomorphized once per element type.
@@ -222,7 +275,7 @@ index 2562835..3d4af44 100644
      traversal_map: SiblingTraversalMap<E>,
      dependencies: &'a [Dependency],
  }
-
+ 
 -impl<'a, 'b, E, Q> InvalidationProcessor<'a, 'b, E> for QuerySelectorProcessor<'a, 'b, E, Q>
 +impl<'a, 'b, E> InvalidationProcessor<'a, 'b, E> for QuerySelectorProcessor<'a, 'b, E>
  where
@@ -234,32 +287,32 @@ index 2562835..3d4af44 100644
          true
 @@ -221,19 +245,19 @@ where
      }
-
+ 
      fn should_process_descendants(&mut self, _: E) -> bool {
 -        if Q::should_stop_after_first_match() {
 -            return Q::is_empty(self.results);
 +        if self.sink.should_stop_after_first_match() {
 +            return self.sink.is_empty();
          }
-
+ 
          true
      }
-
+ 
      fn invalidated_self(&mut self, e: E) {
 -        Q::append_element(self.results, e);
 +        self.sink.append_element(e);
      }
-
+ 
      fn invalidated_sibling(&mut self, e: E, _of: E) {
 -        Q::append_element(self.results, e);
 +        self.sink.append_element(e);
      }
-
+ 
      fn recursion_limit_exceeded(&mut self, _e: E) {}
 @@ -257,10 +281,9 @@ impl From<bool> for Operation {
      }
  }
-
+ 
 -fn collect_all_elements<E, Q, F>(root: E::ConcreteNode, results: &mut Q::Output, mut filter: F)
 +fn collect_all_elements<E, F>(root: E::ConcreteNode, sink: &mut dyn QuerySink<E>, mut filter: F)
  where
@@ -281,7 +334,7 @@ index 2562835..3d4af44 100644
              },
 @@ -362,21 +385,20 @@ where
  }
-
+ 
  /// Collects elements with a given id under `root`, that pass `filter`.
 -fn collect_elements_with_id<E, Q, F>(
 +fn collect_elements_with_id<E, F>(
@@ -303,11 +356,11 @@ index 2562835..3d4af44 100644
 +            collect_all_elements::<E, _>(root, sink, |e| {
                  Operation::from(e.has_id(id, class_and_id_case_sensitivity) && filter(e))
              });
-
+ 
 @@ -395,8 +417,8 @@ fn collect_elements_with_id<E, Q, F>(
              continue;
          }
-
+ 
 -        Q::append_element(results, *element);
 -        if Q::should_stop_after_first_match() {
 +        sink.append_element(*element);
@@ -317,7 +370,7 @@ index 2562835..3d4af44 100644
      }
 @@ -447,19 +469,18 @@ fn get_id(component: &Component<SelectorImpl>) -> Option<&AtomIdent> {
  }
-
+ 
  /// Fast paths for querySelector with a single simple selector.
 -fn query_selector_single_query<E, Q>(
 +fn query_selector_single_query<E>(
@@ -341,7 +394,7 @@ index 2562835..3d4af44 100644
 @@ -469,7 +490,7 @@ where
                  None
              };
-
+ 
 -            collect_all_elements::<E, Q, _>(root, results, |element| {
 +            collect_all_elements::<E, _>(root, sink, |element| {
                  if bloom_hash.is_some_and(|hash| !element.subtree_may_have_hashes(hash)) {
@@ -359,7 +412,7 @@ index 2562835..3d4af44 100644
 @@ -508,7 +529,7 @@ where
                  hash_for_subtree_filter(local_name_lower.0.get_hash32())
              };
-
+ 
 -            collect_all_elements::<E, Q, _>(root, results, |element| {
 +            collect_all_elements::<E, _>(root, sink, |element| {
                  // Check bloom filter first
@@ -368,7 +421,7 @@ index 2562835..3d4af44 100644
 @@ -547,7 +568,7 @@ where
              // Only use bloom filter to check for attribute name existence.
              let bloom_hash = hash_for_subtree_filter(local_name.0.get_hash32());
-
+ 
 -            collect_all_elements::<E, Q, _>(root, results, |element| {
 +            collect_all_elements::<E, _>(root, sink, |element| {
                  if !element.subtree_may_have_hashes(bloom_hash) {
@@ -439,11 +492,11 @@ index 2562835..3d4af44 100644
 +                        if !sink.should_stop_after_first_match() && elements.len() > 1 {
                              continue;
                          }
-
+ 
 @@ -712,14 +732,14 @@ where
                                  continue 'component_loop;
                              }
-
+ 
 -                            query_selector_slow::<E, Q>(
 +                            query_selector_slow::<E>(
                                  element.as_node(),
@@ -452,7 +505,7 @@ index 2562835..3d4af44 100644
 +                                sink,
                                  matching_context,
                              );
-
+ 
 -                            if Q::should_stop_after_first_match() && !Q::is_empty(results) {
 +                            if sink.should_stop_after_first_match() && !sink.is_empty() {
                                  break;
@@ -487,7 +540,7 @@ index 2562835..3d4af44 100644
                  }
 @@ -832,16 +852,15 @@ where
  }
-
+ 
  // Slow path for a given selector query.
 -fn query_selector_slow<E, Q>(
 +fn query_selector_slow<E>(
@@ -508,7 +561,7 @@ index 2562835..3d4af44 100644
 @@ -889,8 +908,12 @@ pub fn query_selector<E, Q>(
          None => root.as_shadow_root().map(|root| root.host().opaque()),
      };
-
+ 
 +    let mut sink = QuerySinkAdapter::<E, Q> {
 +        results,
 +        _marker: PhantomData,
@@ -516,12 +569,12 @@ index 2562835..3d4af44 100644
      let fast_result =
 -        query_selector_fast::<E, Q>(root, selector_list, results, &mut matching_context);
 +        query_selector_fast::<E>(root, selector_list, &mut sink, &mut matching_context);
-
+ 
      if fast_result.is_ok() {
          return;
 @@ -912,15 +935,15 @@ pub fn query_selector<E, Q>(
          && selector_list.slice().iter().any(|s| s.len() > 2);
-
+ 
      if root_element.is_some() || !invalidation_may_be_useful {
 -        query_selector_slow::<E, Q>(root, selector_list, results, &mut matching_context);
 +        query_selector_slow::<E>(root, selector_list, &mut sink, &mut matching_context);
@@ -538,20 +591,55 @@ index 2562835..3d4af44 100644
              matching_context,
              traversal_map: SiblingTraversalMap::default(),
              dependencies: &dependencies,
+diff --git a/invalidation/element/relative_selector.rs b/invalidation/element/relative_selector.rs
+index a4af723..42ed224 100644
+--- a/invalidation/element/relative_selector.rs
++++ b/invalidation/element/relative_selector.rs
+@@ -788,7 +788,7 @@ where
+     E: TElement + 'a,
+ {
+     /// Gather relative selector dependencies for the given element, and invalidate as necessary.
+-    #[inline(never)]
++    #[inline]
+     pub fn invalidate_relative_selectors_for_this<F>(
+         self,
+         stylist: &'a Stylist,
+@@ -802,6 +802,21 @@ where
+             &mut RelativeSelectorDependencyCollector<'a, 'b, E>,
+         ),
+     {
++        self.invalidate_relative_selectors_for_this_dyn(stylist, &mut gather_dependencies)
++    }
++
++    #[inline(never)]
++    fn invalidate_relative_selectors_for_this_dyn(
++        self,
++        stylist: &'a Stylist,
++        gather_dependencies: &mut dyn FnMut(
++            &E,
++            Option<OpaqueElement>,
++            &'a CascadeData,
++            QuirksMode,
++            &mut RelativeSelectorDependencyCollector<'a, 'b, E>,
++        ),
++    ) {
+         let mut collector = RelativeSelectorDependencyCollector::new(
+             self.element,
+             self.quirks_mode,
 diff --git a/invalidation/viewport_units.rs b/invalidation/viewport_units.rs
 index 06faeb1..65dd304 100644
 --- a/invalidation/viewport_units.rs
 +++ b/invalidation/viewport_units.rs
 @@ -4,8 +4,8 @@
-
+ 
  //! Invalidates style of all elements that depend on viewport units.
-
+ 
 -use crate::data::ViewportUnitUsage;
 -use crate::dom::{TElement, TNode};
 +use crate::data::{ElementDataFlags, ViewportUnitUsage};
 +use crate::dom::TElement;
  use crate::invalidation::element::restyle_hints::RestyleHint;
-
+ 
  /// Invalidates style of all elements that depend on viewport units.
 @@ -16,23 +16,40 @@ where
      E: TElement,
@@ -560,7 +648,7 @@ index 06faeb1..65dd304 100644
 -    invalidate_recursively(root)
 +    invalidate_recursively(root).0
  }
-
+ 
 -fn invalidate_recursively<E>(element: E) -> bool
 +/// Returns whether this element was invalidated and whether its subtree uses viewport units.
 +///
@@ -593,7 +681,7 @@ index 06faeb1..65dd304 100644
 -        None => return false,
 +        None => return (false, false),
      };
-
+ 
 -    if data.hint.will_recascade_subtree() {
 -        debug!("invalidate_recursively: {:?} was already invalid", element);
 -        return false;
@@ -604,7 +692,7 @@ index 06faeb1..65dd304 100644
      if uses_viewport_units {
 @@ -53,11 +70,19 @@ where
      }
-
+ 
      let mut any_children_invalid = false;
 -    for child in element.traversal_children() {
 -        if let Some(child) = child.as_element() {
@@ -624,13 +712,13 @@ index 06faeb1..65dd304 100644
 +        has_viewport_units,
 +    );
 +    drop(data);
-
+ 
      if any_children_invalid {
          debug!(
 @@ -67,5 +92,8 @@ where
          unsafe { element.set_dirty_descendants() }
      }
-
+ 
 -    uses_viewport_units || any_children_invalid
 +    (
 +        uses_viewport_units || any_children_invalid,
@@ -652,7 +740,7 @@ index f9870c3..b9126e4 100644
  use crate::dom::TNode;
 @@ -540,6 +540,7 @@ trait PrivateMatchMethods: TElement {
      }
-
+ 
      #[cfg(feature = "servo")]
 +    #[inline(never)]
      fn process_animations(
@@ -661,18 +749,18 @@ index f9870c3..b9126e4 100644
 @@ -1065,6 +1066,10 @@ pub trait MatchMethods: TElement {
          // First of all, update the styles.
          let old_styles = data.set_styles(new_styles);
-
+ 
 +        if data.styles.viewport_unit_usage() != ViewportUnitUsage::None {
 +            self.mark_viewport_unit_usage(data);
 +        }
 +
          let new_primary_style = data.styles.primary.as_ref().unwrap();
-
+ 
          let is_root = new_primary_style
 @@ -1090,6 +1095,31 @@ pub trait MatchMethods: TElement {
          self.finish_restyle_update(context, data, old_styles, is_root)
      }
-
+ 
 +    /// Flags this element and its traversal ancestors as containing viewport-unit usage.
 +    #[cold]
 +    #[inline(never)]
@@ -712,7 +800,7 @@ index 03dba14..2b210dd 100644
 -use style_traits::ParsingMode;
 +use std::fmt::{self, Write};
 +use style_traits::{CssStringWriter, CssWriter, ParsingMode, ToCss};
-
+ 
  /// A type that encapsulates a media query list.
  #[derive(Clone, MallocSizeOf, ToCss, ToShmem)]
 -#[css(comma, derive_debug)]
@@ -722,7 +810,7 @@ index 03dba14..2b210dd 100644
      #[css(iterable)]
      pub media_queries: Vec<MediaQuery>,
  }
-
+ 
 +impl fmt::Debug for MediaList {
 +    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 +        f.write_str(&self.to_css_string())
@@ -827,6 +915,33 @@ index 6cb08d6..f1a9ea4 100644
 +        traversal.handle_postorder_traversal(context, traversal_root, node, children_to_process);
 +    }
 +}
+diff --git a/properties/declaration_block.rs b/properties/declaration_block.rs
+index 3cac105..63935a5 100644
+--- a/properties/declaration_block.rs
++++ b/properties/declaration_block.rs
+@@ -117,12 +117,21 @@ impl Importance {
+ }
+ 
+ /// A set of properties.
+-#[derive(Clone, Debug, ToShmem, Default, MallocSizeOf)]
++#[derive(Debug, ToShmem, Default, MallocSizeOf)]
+ pub struct PropertyDeclarationIdSet {
+     longhands: LonghandIdSet,
+     custom: PrecomputedHashSet<custom_properties::Name>,
+ }
+ 
++impl Clone for PropertyDeclarationIdSet {
++    fn clone(&self) -> Self {
++        Self {
++            longhands: self.longhands.clone(),
++            custom: self.custom.clone(),
++        }
++    }
++}
++
+ impl PropertyDeclarationIdSet {
+     /// Add the given property to the set.
+     pub fn insert(&mut self, id: PropertyDeclarationId) -> bool {
 diff --git a/properties/helpers/animated_properties.mako.rs b/properties/helpers/animated_properties.mako.rs
 index 1f9c974..92e237f 100644
 --- a/properties/helpers/animated_properties.mako.rs
@@ -834,7 +949,7 @@ index 1f9c974..92e237f 100644
 @@ -42,6 +42,13 @@ use void::{self, Void};
  use crate::properties_and_values::value::CustomAnimatedValue;
  use debug_unreachable::debug_unreachable;
-
+ 
 +/// Clones an animated value out of line so the property match does not inline
 +/// the clone and drop glue in every arm.
 +#[inline(never)]
@@ -868,13 +983,13 @@ index c21bd1d..93224b8 100644
 --- a/properties/mod.rs
 +++ b/properties/mod.rs
 @@ -209,7 +209,7 @@ pub struct CustomDeclaration {
-
+ 
  impl fmt::Debug for PropertyDeclaration {
      fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 -        self.id().to_css(&mut CssWriter::new(f))?;
 +        f.write_str(&self.id().to_css_string())?;
          f.write_str(": ")?;
-
+ 
          // Because PropertyDeclaration::to_css requires CssStringWriter, we can't write
 @@ -217,7 +217,7 @@ impl fmt::Debug for PropertyDeclaration {
          // fine for debug-only code.
@@ -884,7 +999,7 @@ index c21bd1d..93224b8 100644
 +        f.write_str(&s)
      }
  }
-
+ 
 diff --git a/properties/properties.mako.rs b/properties/properties.mako.rs
 index 710bcf6..90065f5 100644
 --- a/properties/properties.mako.rs
@@ -892,7 +1007,7 @@ index 710bcf6..90065f5 100644
 @@ -58,6 +58,27 @@ impl<T> MaybeBoxed<Box<T>> for T {
      fn maybe_boxed(self) -> Box<T> { Box::new(self) }
  }
-
+ 
 +/// Serializes a computed or resolved property value out of line through the
 +/// type-erased writer, so each property type shares one serialization copy.
 +#[inline(never)]
@@ -928,7 +1043,7 @@ index 710bcf6..90065f5 100644
          }
 @@ -364,7 +385,7 @@ impl NonCustomPropertyId {
      }
-
+ 
      /// Whether this property is enabled for all content right now.
 -    #[inline]
 +    #[inline(never)]
@@ -936,7 +1051,7 @@ index 710bcf6..90065f5 100644
          static EXPERIMENTAL: NonCustomPropertyIdSet = ${non_custom_property_id_set(lambda p: p.experimental(engine))};
          static ALWAYS_ENABLED: NonCustomPropertyIdSet = ${non_custom_property_id_set(
 @@ -1708,7 +1729,7 @@ impl ComputedValues {
-
+ 
      /// Clones the computed value of a given property. Prefer `get_${prop.ident}`
      /// where a reference is enough.
 -    #[inline(always)]
@@ -990,7 +1105,7 @@ index 710bcf6..90065f5 100644
 +            _ => unsafe { debug_unreachable!() },
          }
      }
-
+ 
 @@ -1787,7 +1803,7 @@ impl ComputedValues {
                      % endfor
                      _ => unsafe { debug_unreachable!() },
@@ -1001,13 +1116,59 @@ index 710bcf6..90065f5 100644
              % endfor
          }
 diff --git a/properties_and_values/value.rs b/properties_and_values/value.rs
-index f9a3a94..69a3065 100644
+index f9a3a94..212ae69 100644
 --- a/properties_and_values/value.rs
 +++ b/properties_and_values/value.rs
-@@ -289,6 +289,14 @@ where
+@@ -65,6 +65,36 @@ pub type SpecifiedValueComponent = GenericValueComponent<
+     specified::Transform,
+ >;
+ 
++/// Implements PartialEq for a concrete value-component instantiation.
++macro_rules! impl_value_component_eq {
++    ($component:ty) => {
++        impl PartialEq for $component {
++            fn eq(&self, other: &Self) -> bool {
++                match (self, other) {
++                    (Self::Length(a), Self::Length(b)) => a == b,
++                    (Self::Number(a), Self::Number(b)) => a == b,
++                    (Self::Percentage(a), Self::Percentage(b)) => a == b,
++                    (Self::LengthPercentage(a), Self::LengthPercentage(b)) => a == b,
++                    (Self::Color(a), Self::Color(b)) => a == b,
++                    (Self::Image(a), Self::Image(b)) => a == b,
++                    (Self::Url(a), Self::Url(b)) => a == b,
++                    (Self::Integer(a), Self::Integer(b)) => a == b,
++                    (Self::Angle(a), Self::Angle(b)) => a == b,
++                    (Self::Time(a), Self::Time(b)) => a == b,
++                    (Self::Resolution(a), Self::Resolution(b)) => a == b,
++                    (Self::TransformFunction(a), Self::TransformFunction(b)) => a == b,
++                    (Self::CustomIdent(a), Self::CustomIdent(b)) => a == b,
++                    (Self::TransformList(a), Self::TransformList(b)) => a == b,
++                    (Self::String(a), Self::String(b)) => a == b,
++                    _ => false,
++                }
++            }
++        }
++    };
++}
++impl_value_component_eq!(ComputedValueComponent);
++impl_value_component_eq!(SpecifiedValueComponent);
++
+ impl<L, N, P, LP, C, Image, U, Integer, A, T, R, Transform>
+     GenericValueComponent<L, N, P, LP, C, Image, U, Integer, A, T, R, Transform>
+ {
+@@ -94,7 +124,7 @@ impl<L, N, P, LP, C, Image, U, Integer, A, T, R, Transform>
+ 
+ /// A generic enum used for both specified value components and computed value components.
+ #[derive(
+-    Animate, Clone, ToCss, ToComputedValue, ToResolvedValue, Debug, MallocSizeOf, PartialEq, ToShmem,
++    Animate, Clone, ToCss, ToComputedValue, ToResolvedValue, Debug, MallocSizeOf, ToShmem,
+ )]
+ #[animation(no_bound(Image, Url))]
+ pub enum GenericValueComponent<
+@@ -289,6 +319,14 @@ where
      }
  }
-
+ 
 +impl ComputedValue {
 +    /// Serializes through this crate's monomorphization so downstream crates
 +    /// do not instantiate the component tree for this common entry point.
@@ -1019,6 +1180,31 @@ index f9a3a94..69a3065 100644
  /// A specified registered custom property value.
  #[derive(
      Animate, ToComputedValue, ToResolvedValue, ToCss, Clone, Debug, MallocSizeOf, PartialEq, ToShmem,
+@@ -632,7 +670,7 @@ impl<'a> Parser<'a> {
+ }
+ 
+ /// An animated value for custom property.
+-#[derive(Clone, Debug, MallocSizeOf, PartialEq)]
++#[derive(Debug, MallocSizeOf, PartialEq)]
+ pub struct CustomAnimatedValue {
+     /// The name of the custom property.
+     pub(crate) name: crate::custom_properties::Name,
+@@ -641,6 +679,15 @@ pub struct CustomAnimatedValue {
+     pub(crate) value: Option<ComputedValue>,
+ }
+ 
++impl Clone for CustomAnimatedValue {
++    fn clone(&self) -> Self {
++        Self {
++            name: self.name.clone(),
++            value: self.value.clone(),
++        }
++    }
++}
++
+ impl Animate for CustomAnimatedValue {
+     fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
+         if self.name != other.name {
 diff --git a/rule_collector.rs b/rule_collector.rs
 index 59b0619..4b7ae8e 100644
 --- a/rule_collector.rs
@@ -1035,7 +1221,7 @@ index 59b0619..4b7ae8e 100644
 @@ -144,7 +144,32 @@ where
          self.in_tree(Some(host), f);
      }
-
+ 
 -    fn collect_stylist_rules(&mut self, origin: Origin) {
 +    /// Cold path for element-backed pseudo-elements, which also collect UA rules for the
 +    /// underlying element.
@@ -1087,7 +1273,7 @@ index 59b0619..4b7ae8e 100644
 -            }
          });
      }
-
+ 
 -    fn collect_user_agent_rules(&mut self) {
 -        self.collect_stylist_rules(Origin::UserAgent);
 +    fn collect_user_agent_rules(&mut self, facts: &RuleHashTargetFacts<'_, E>) {
@@ -1098,17 +1284,17 @@ index 59b0619..4b7ae8e 100644
 @@ -208,12 +234,12 @@ where
          }
      }
-
+ 
 -    fn collect_user_rules(&mut self) {
 +    fn collect_user_rules(&mut self, facts: &RuleHashTargetFacts<'_, E>) {
          if !self.matches_user_and_content_rules {
              return;
          }
-
+ 
 -        self.collect_stylist_rules(Origin::User);
 +        self.collect_stylist_rules(Origin::User, facts);
      }
-
+ 
      /// Presentational hints.
 @@ -275,26 +301,31 @@ where
          cascade_level: CascadeLevel,
@@ -1125,7 +1311,7 @@ index 59b0619..4b7ae8e 100644
 +            &facts,
          );
      }
-
+ 
 -    #[inline]
 +    #[inline(never)]
      fn collect_rules_in_map_with_target(
@@ -1161,17 +1347,17 @@ index 59b0619..4b7ae8e 100644
              }
          });
      }
-
+ 
 -    fn collect_document_author_rules(&mut self) {
 +    fn collect_document_author_rules(&mut self, facts: &RuleHashTargetFacts<'_, E>) {
          if !self.matches_document_author_rules {
              return;
          }
-
+ 
 -        self.collect_stylist_rules(Origin::Author);
 +        self.collect_stylist_rules(Origin::Author, facts);
      }
-
+ 
      #[cold]
 @@ -562,8 +596,10 @@ where
      ///
@@ -1200,9 +1386,9 @@ index c6bd802..8bda15f 100644
 --- a/rule_tree/mod.rs
 +++ b/rule_tree/mod.rs
 @@ -38,6 +38,86 @@ bitflags! {
-
+ 
  malloc_size_of::malloc_size_of_is_0!(RuleCascadeFlags);
-
+ 
 +/// The !important rules collected while walking applicable declarations.
 +#[derive(Default)]
 +struct ImportantRules<'a> {
@@ -1301,11 +1487,11 @@ index c6bd802..8bda15f 100644
 -        let mut important_ua = SmallVec::<[(StyleSourceBorrow, CascadePriority); 4]>::new();
 -        let mut transition = None;
 +        let mut important = ImportantRules::default();
-
+ 
          for (source, priority) in iter {
              let level = priority.cascade_level();
 @@ -84,12 +160,7 @@ impl RuleTree {
-
+ 
              if any_important {
                  found_important = true;
 -                match level.origin() {
@@ -1316,7 +1502,7 @@ index c6bd802..8bda15f 100644
 -                };
 +                important.push(level.origin(), source, priority.important());
              }
-
+ 
              // We don't optimize out empty rules, even though we could.
 @@ -106,10 +177,10 @@ impl RuleTree {
                  // There can be at most one transition, and it will come at
@@ -1331,11 +1517,11 @@ index c6bd802..8bda15f 100644
 +                current = current.ensure_child(root, source, priority);
              }
          }
-
+ 
 @@ -118,52 +189,7 @@ impl RuleTree {
              return current;
          }
-
+ 
 -        // Insert important declarations, in order of increasing importance,
 -        // followed by any transition rule.
 -        //
@@ -1384,7 +1570,7 @@ index c6bd802..8bda15f 100644
 -        current
 +        insert_important_rules(root, current, &mut important)
      }
-
+ 
      /// Given a list of applicable declarations, insert the rules and return the
 @@ -173,20 +199,47 @@ impl RuleTree {
          applicable_declarations: &mut ApplicableDeclarationList,
@@ -1445,10 +1631,10 @@ index c6bd802..8bda15f 100644
 +
 +        insert_important_rules(root, current, &mut important)
      }
-
+ 
      /// Insert the given rules, that must be in proper order by specifity, and
 diff --git a/selector_map.rs b/selector_map.rs
-index 3fab5c7..caeb39b 100644
+index 3fab5c7..81e6625 100644
 --- a/selector_map.rs
 +++ b/selector_map.rs
 @@ -16,6 +16,7 @@ use crate::stylist::{
@@ -1462,7 +1648,7 @@ index 3fab5c7..caeb39b 100644
 @@ -268,6 +269,19 @@ impl<T> SelectorMap<T> {
          self.non_empty_mask == 0
      }
-
+ 
 +    #[cfg(feature = "servo")]
 +    #[inline(always)]
 +    fn lookup_id_rules_by_str(
@@ -1494,7 +1680,7 @@ index 3fab5c7..caeb39b 100644
 @@ -288,6 +299,25 @@ impl<T> SelectorMap<T> {
          }
      }
-
+ 
 +    #[inline(always)]
 +    fn lookup_id_rules_for_facts<E: TElement>(
 +        &self,
@@ -1517,10 +1703,57 @@ index 3fab5c7..caeb39b 100644
      #[inline(always)]
      fn id_str_may_match(&self, id: &str) -> bool {
          let (len_bit, first_bit) = id_masks(id);
-@@ -323,6 +353,31 @@ impl<T> SelectorMap<T> {
+@@ -321,6 +351,76 @@ impl<T> SelectorMap<T> {
+     pub fn len(&self) -> usize {
+         self.count
      }
- }
-
++
++    /// Merges this map's bucket mask and local-name bloom into an eager pseudo filter.
++    pub(crate) fn merge_pseudo_filter(&self, filter: &mut PseudoRuleFilter) {
++        filter.mask |= self.non_empty_mask;
++        filter.local_name_bloom.0 |= self.local_name_bloom.0;
++        filter.local_name_bloom.1 |= self.local_name_bloom.1;
++    }
++}
++
++/// Bucket mask and local-name bloom of all origin rule maps for one eager pseudo.
++#[derive(Clone, Copy, Default, MallocSizeOf)]
++pub(crate) struct PseudoRuleFilter {
++    mask: u8,
++    local_name_bloom: (u64, u64),
++}
++
++impl PseudoRuleFilter {
++    #[inline]
++    pub(crate) fn is_empty(&self) -> bool {
++        self.mask == 0
++    }
++
++    /// Whether no rule in any merged map can match `element` for this pseudo.
++    #[inline]
++    pub(crate) fn rejects<E: TElement>(&self, element: &E) -> bool {
++        if self.mask == 0 {
++            return true;
++        }
++        if (self.mask & !(BUCKET_LOCAL_NAME | BUCKET_ROOT)) != 0 {
++            return false;
++        }
++        if (self.mask & BUCKET_ROOT) != 0 && element.is_root() {
++            return false;
++        }
++        if (self.mask & BUCKET_LOCAL_NAME) != 0 {
++            use crate::bloom::AtomExt;
++            let h = element.local_name().get_hash32();
++            if (self.local_name_bloom.0 & (1u64 << (h & 63))) != 0
++                && (self.local_name_bloom.1 & (1u64 << ((h >> 6) & 63))) != 0
++            {
++                return false;
++            }
++        }
++        true
++    }
++}
++
 +/// Element properties shared by every bucket lookup for one rule hash target.
 +pub(crate) struct RuleHashTargetFacts<'a, E: TElement> {
 +    state: ElementState,
@@ -1544,12 +1777,10 @@ index 3fab5c7..caeb39b 100644
 +            is_root: target.is_root(),
 +        }
 +    }
-+}
-+
+ }
+ 
  impl SelectorMap<Rule> {
-     /// Append to `rule_list` all Rules in `self` that match element.
-     ///
-@@ -332,6 +387,7 @@ impl SelectorMap<Rule> {
+@@ -332,6 +432,7 @@ impl SelectorMap<Rule> {
          &'a self,
          element: E,
          rule_hash_target: E,
@@ -1557,9 +1788,9 @@ index 3fab5c7..caeb39b 100644
          matching_rules_list: &mut ApplicableDeclarationList<'a>,
          matching_context: &mut MatchingContext<E::Impl>,
          cascade_level: CascadeLevel,
-@@ -346,50 +402,56 @@ impl SelectorMap<Rule> {
+@@ -346,50 +447,56 @@ impl SelectorMap<Rule> {
          }
-
+ 
          let quirks_mode = matching_context.quirks_mode();
 -        let mut add = |rules: &'a [Rule]| {
 -            SelectorMap::get_matching_rules(
@@ -1585,13 +1816,13 @@ index 3fab5c7..caeb39b 100644
 +                )
 +            };
 +        }
-
+ 
 -        if (mask & BUCKET_ROOT) != 0 && rule_hash_target.is_root() {
 -            add(&self.root);
 +        if (mask & BUCKET_ROOT) != 0 && facts.is_root {
 +            add!(&self.root);
          }
-
+ 
          if (mask & BUCKET_ID) != 0
 -            && let Some(rules) = self.lookup_id_rules(rule_hash_target, quirks_mode)
 +            && let Some(rules) =
@@ -1600,7 +1831,7 @@ index 3fab5c7..caeb39b 100644
 -            add(rules);
 +            add!(rules);
          }
-
+ 
          if (mask & BUCKET_CLASS) != 0 {
              let check_bloom = quirks_mode != QuirksMode::Quirks;
              // Elements that expose their class list as a slice skip the
@@ -1638,8 +1869,8 @@ index 3fab5c7..caeb39b 100644
 +                );
              }
          }
-
-@@ -399,39 +461,130 @@ impl SelectorMap<Rule> {
+ 
+@@ -399,37 +506,128 @@ impl SelectorMap<Rule> {
                      return;
                  }
                  if let Some(rules) = self.attribute_hash.get(name) {
@@ -1648,7 +1879,7 @@ index 3fab5c7..caeb39b 100644
                  }
              });
          }
-
+ 
          if (mask & BUCKET_LOCAL_NAME) != 0 {
 -            let local_name = rule_hash_target.local_name();
 +            let local_name = facts.local_name;
@@ -1659,7 +1890,7 @@ index 3fab5c7..caeb39b 100644
 +                add!(rules);
              }
          }
-
+ 
          if (mask & BUCKET_RARE_PSEUDO) != 0
 -            && rule_hash_target
 -                .state()
@@ -1669,7 +1900,7 @@ index 3fab5c7..caeb39b 100644
 -            add(&self.rare_pseudo_classes);
 +            add!(&self.rare_pseudo_classes);
          }
-
+ 
          if (mask & BUCKET_NAMESPACE) != 0
 -            && let Some(rules) = self.namespace_hash.get(rule_hash_target.namespace())
 +            && let Some(rules) = self.namespace_hash.get(facts.namespace)
@@ -1677,13 +1908,13 @@ index 3fab5c7..caeb39b 100644
 -            add(rules);
 +            add!(rules);
          }
-
+ 
          if (mask & BUCKET_OTHER) != 0 {
 -            add(&self.other);
 +            add!(&self.other);
-         }
-     }
-
++        }
++    }
++
 +    /// Whether any rule in this map can match an element with `facts`, without
 +    /// running selector matching. Conservative: `true` may still fail to match.
 +    pub(crate) fn may_match_facts<E: TElement>(
@@ -1701,7 +1932,7 @@ index 3fab5c7..caeb39b 100644
 +        }
 +        if (mask & BUCKET_ROOT) != 0 && facts.is_root {
 +            return true;
-+        }
+         }
 +        if (mask & BUCKET_ID) != 0
 +            && self
 +                .lookup_id_rules_for_facts(element, facts, quirks_mode)
@@ -1775,12 +2006,10 @@ index 3fab5c7..caeb39b 100644
 +                );
 +            }
 +        });
-+    }
-+
+     }
+ 
      /// Adds rules in `rules` that match `element` to the `matching_rules` list.
-     pub(crate) fn get_matching_rules<'a, E>(
-         element: E,
-@@ -450,24 +603,26 @@ impl SelectorMap<Rule> {
+@@ -450,24 +648,26 @@ impl SelectorMap<Rule> {
          if !cascade_data.has_scope_or_container_conditions() {
              // The filter is loop-invariant, so test it once instead of per rule.
              let Some(bloom) = matching_context.bloom_filter else {
@@ -1822,10 +2051,10 @@ index 3fab5c7..caeb39b 100644
                  }
                  matching_rules.push(rule.to_applicable_declaration_block(
                      cascade_level,
-@@ -478,6 +633,56 @@ impl SelectorMap<Rule> {
+@@ -478,6 +678,56 @@ impl SelectorMap<Rule> {
              return;
          }
-
+ 
 +        Self::match_rules_with_conditions(
 +            element,
 +            rules,
@@ -1879,7 +2108,7 @@ index 3fab5c7..caeb39b 100644
          for rule in rules {
              if rule.scope_condition_id == ScopeConditionId::none()
                  && rule.container_condition_id == ContainerConditionId::none()
-@@ -921,10 +1126,12 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -921,10 +1171,12 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
          // The filter is loop-invariant: hoist it so the common path pays no
          // `Option` test per entry.
          let Some(filter) = matching_context.bloom_filter else {
@@ -1896,10 +2125,10 @@ index 3fab5c7..caeb39b 100644
              return;
          };
          for entry in bucket {
-@@ -939,6 +1146,20 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -939,6 +1191,20 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
          }
      }
-
+ 
 +    #[cold]
 +    #[inline(never)]
 +    fn match_revalidation_slice_without_bloom<E: TElement>(
@@ -1917,7 +2146,7 @@ index 3fab5c7..caeb39b 100644
      /// Matches the revalidation selectors in every bucket that can apply to
      /// `element`, appending one bit per selector to `selectors_matched`.
      ///
-@@ -948,6 +1169,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -948,6 +1214,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
      pub(crate) fn match_revalidation_buckets<E: TElement>(
          &self,
          element: E,
@@ -1925,22 +2154,22 @@ index 3fab5c7..caeb39b 100644
          quirks_mode: QuirksMode,
          mut relevant_attributes: Option<&mut RelevantAttributes>,
          matching_context: &mut MatchingContext<E::Impl>,
-@@ -969,19 +1191,19 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -969,19 +1236,19 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
              };
          }
-
+ 
 -        if (mask & BUCKET_ROOT) != 0 && element.is_root() {
 +        if (mask & BUCKET_ROOT) != 0 && facts.is_root {
              visit!(&self.root);
          }
-
+ 
          if (mask & BUCKET_ID) != 0
 -            && let Some(v) = self.lookup_id_rules(element, quirks_mode)
 +            && let Some(v) = self.lookup_id_rules_for_facts(element, facts, quirks_mode)
          {
              visit!(v);
          }
-
+ 
          if (mask & BUCKET_CLASS) != 0 {
              let check_bloom = quirks_mode != QuirksMode::Quirks;
 -            if let Some(classes) = element.class_slice() {
@@ -1948,7 +2177,7 @@ index 3fab5c7..caeb39b 100644
                  for class in classes {
                      if check_bloom && !self.class_bloom_may_match(class) {
                          continue;
-@@ -991,14 +1213,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -991,14 +1258,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
                      }
                  }
              } else {
@@ -1969,33 +2198,33 @@ index 3fab5c7..caeb39b 100644
 +                );
              }
          }
-
-@@ -1017,7 +1238,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+ 
+@@ -1017,7 +1283,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
          }
-
+ 
          if (mask & BUCKET_LOCAL_NAME) != 0 {
 -            let local_name = element.local_name();
 +            let local_name = facts.local_name;
              if self.local_name_bloom_may_match(local_name)
                  && let Some(v) = self.local_name_hash.get(local_name)
              {
-@@ -1026,13 +1247,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -1026,13 +1292,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
          }
-
+ 
          if (mask & BUCKET_NAMESPACE) != 0
 -            && let Some(v) = self.namespace_hash.get(element.namespace())
 +            && let Some(v) = self.namespace_hash.get(facts.namespace)
          {
              visit!(v);
          }
-
+ 
          if (mask & BUCKET_RARE_PSEUDO) != 0
 -            && element.state().intersects(RARE_PSEUDO_CLASS_STATES)
 +            && facts.state.intersects(RARE_PSEUDO_CLASS_STATES)
          {
              visit!(&self.rare_pseudo_classes);
          }
-@@ -1041,6 +1262,26 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -1041,6 +1307,26 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
              visit!(&self.other);
          }
      }
@@ -2020,9 +2249,9 @@ index 3fab5c7..caeb39b 100644
 +        });
 +    }
  }
-
+ 
  #[derive(PartialEq)]
-@@ -1446,7 +1687,16 @@ impl<V> MaybeCaseInsensitiveHashMap<Atom, V> {
+@@ -1446,7 +1732,16 @@ impl<V> MaybeCaseInsensitiveHashMap<Atom, V> {
          if self.0.is_empty() {
              return None;
          }
@@ -2060,7 +2289,7 @@ index 9aae533..c6e7027 100644
 @@ -491,6 +491,12 @@ const CANDIDATE_SPECIAL_MASK: u16 = CANDIDATE_NONTRIVIAL_SCOPED
      | CANDIDATE_HAS_PRES_HINTS
      | CANDIDATE_MAY_MATCH_ID_RULES;
-
+ 
 +/// Probe flag bits packed alongside `target_flags` in `test_candidate`'s `probe_flags`.
 +const PROBE_SAFE_FOR_COUSIN: u32 = 1 << 16;
 +const PROBE_LOG_SHIFT: u32 = 17;
@@ -2073,7 +2302,7 @@ index 9aae533..c6e7027 100644
 @@ -658,16 +664,6 @@ impl<E: TElement> StyleSharingTarget<E> {
          }
      }
-
+ 
 -    #[inline]
 -    fn sharing_flags(&mut self, shared: &SharedStyleContext) -> u16 {
 -        if let Some(flags) = self.cached_flags {
@@ -2096,7 +2325,7 @@ index 9aae533..c6e7027 100644
 +    /// on the Wasm shadow stack.
 +    slots: Box<[Option<Candidate>]>,
  }
-
+ 
  impl<Candidate, const N: usize> Default for KeyedLruCache<Candidate, N> {
 @@ -823,7 +821,7 @@ impl<Candidate, const N: usize> Default for KeyedLruCache<Candidate, N> {
              referenced: 0,
@@ -2108,7 +2337,7 @@ index 9aae533..c6e7027 100644
      }
  }
 @@ -1084,8 +1082,13 @@ type TypelessSharingCache = SharingCacheBase<StyleSharingCandidate<usize>>;
-
+ 
  thread_local! {
      // See the comment on bloom.rs about why do we leak this.
 -    static SHARING_CACHE_KEY: &'static AtomicRefCell<[TypelessSharingCache; SHARING_MAX_LEVELS]> =
@@ -2121,7 +2350,7 @@ index 9aae533..c6e7027 100644
 +                .into_boxed_slice(),
 +        )));
  }
-
+ 
  /// A set of LRU caches of the last few nodes seen, one per DOM depth, so that we can try to
 @@ -1100,7 +1103,7 @@ thread_local! {
  pub struct StyleSharingCache<E: TElement> {
@@ -2134,7 +2363,7 @@ index 9aae533..c6e7027 100644
      last_parent: Option<(OpaqueNode, OpaqueComputedValues, bool)>,
 @@ -1133,7 +1136,7 @@ impl<E: TElement> StyleSharingCache<E> {
      }
-
+ 
      fn cache_slot_mut(
 -        cache_typeless: &mut [TypelessSharingCache; SHARING_MAX_LEVELS],
 +        cache_typeless: &mut Box<[TypelessSharingCache]>,
@@ -2142,7 +2371,7 @@ index 9aae533..c6e7027 100644
      ) -> &mut SharingCache<E> {
          let base: &mut TypelessSharingCache = &mut cache_typeless[index % SHARING_MAX_LEVELS];
 @@ -1270,7 +1273,7 @@ impl<E: TElement> StyleSharingCache<E> {
-
+ 
      /// Clear the style sharing candidate cache (all depths).
      pub fn clear(&mut self) {
 -        for c in &mut *self.cache_typeless {
@@ -2152,7 +2381,7 @@ index 9aae533..c6e7027 100644
          self.last_parent = None;
 @@ -1299,14 +1302,14 @@ impl<E: TElement> StyleSharingCache<E> {
      }
-
+ 
      /// Cold key computation for elements without a fast sharing key. Returns `None` when the
 -    /// element must not share; otherwise stores the probe flags and returns the key.
 +    /// element must not share; otherwise returns the key and probe flags.
@@ -2170,7 +2399,7 @@ index 9aae533..c6e7027 100644
 @@ -1321,11 +1324,23 @@ impl<E: TElement> StyleSharingCache<E> {
              return None;
          }
-
+ 
 -        let (key, flags) = target
 +        target
              .element
@@ -2193,7 +2422,7 @@ index 9aae533..c6e7027 100644
 +    fn log_sharing_allowed(target: E, candidate: E) {
 +        debug!("Sharing allowed between {:?} and {:?}", target, candidate);
      }
-
+ 
      /// Attempts to share a style with another node.
 @@ -1337,11 +1352,23 @@ impl<E: TElement> StyleSharingCache<E> {
          selector_caches: &mut SelectorCaches,
@@ -2222,7 +2451,7 @@ index 9aae533..c6e7027 100644
 +            }
              return None;
          }
-
+ 
 @@ -1349,27 +1376,33 @@ impl<E: TElement> StyleSharingCache<E> {
          debug_assert_eq!(target.element.as_node().depth(), dom_depth);
          let cache = Self::cache_slot_mut(&mut self.cache_typeless, dom_depth);
@@ -2241,7 +2470,7 @@ index 9aae533..c6e7027 100644
 +            }
              return None;
          }
-
+ 
          let Some(parent) = target.inheritance_parent() else {
 -            std::hint::black_box(Self::log_miss as fn(E, &str))(
 -                target.element,
@@ -2255,7 +2484,7 @@ index 9aae533..c6e7027 100644
 +            }
              return None;
          };
-
+ 
          if !target.matches_user_and_content_rules() {
 -            std::hint::black_box(Self::log_miss as fn(E, &str))(
 -                target.element,
@@ -2269,7 +2498,7 @@ index 9aae533..c6e7027 100644
 +            }
              return None;
          }
-
+ 
 @@ -1386,15 +1419,12 @@ impl<E: TElement> StyleSharingCache<E> {
              },
          };
@@ -2324,7 +2553,7 @@ index 9aae533..c6e7027 100644
 @@ -1428,12 +1461,12 @@ impl<E: TElement> StyleSharingCache<E> {
              })
      }
-
+ 
 +    #[inline(never)]
      fn test_candidate(
          target: &mut StyleSharingTarget<E>,
@@ -2337,7 +2566,7 @@ index 9aae533..c6e7027 100644
          bloom: &StyleBloom<E>,
          selector_caches: &mut SelectorCaches,
 @@ -1443,14 +1476,16 @@ impl<E: TElement> StyleSharingCache<E> {
-
+ 
          // `lookup_keyed` already verified identical `parent_style_identity` pointers.
          // Only reject cousins when either parent forbids cousin sharing.
 -        debug_assert_eq!(
@@ -2357,7 +2586,7 @@ index 9aae533..c6e7027 100644
 +            }
              return None;
          }
-
+ 
 @@ -1461,36 +1496,17 @@ impl<E: TElement> StyleSharingCache<E> {
              Some(true) => true,
              Some(false) => return None,
@@ -2388,7 +2617,7 @@ index 9aae533..c6e7027 100644
                  false
              },
          };
-
+ 
 -        // Misses above skip this per-element flag computation on the probe path.
 -        let target_flags = target.sharing_flags(shared);
          if (target_flags ^ candidate.candidate_flags) & CANDIDATE_IS_LINK != 0 {
@@ -2398,7 +2627,7 @@ index 9aae533..c6e7027 100644
 +            }
              return None;
          }
-
+ 
 @@ -1498,7 +1514,9 @@ impl<E: TElement> StyleSharingCache<E> {
          // after insertion, so a cached candidate can start an animation later in the traversal.
          // `Some(true)` above already proved the candidate has no running animations.
@@ -2409,10 +2638,10 @@ index 9aae533..c6e7027 100644
 +            }
              return None;
          }
-
+ 
 @@ -1510,7 +1528,9 @@ impl<E: TElement> StyleSharingCache<E> {
          }
-
+ 
          if !checks::revalidate(target, candidate, shared, bloom, selector_caches) {
 -            trace!("Miss: Revalidation");
 +            if trace {
@@ -2420,7 +2649,7 @@ index 9aae533..c6e7027 100644
 +            }
              return None;
          }
-
+ 
 @@ -1520,17 +1540,49 @@ impl<E: TElement> StyleSharingCache<E> {
          if (candidate.candidate_flags & CANDIDATE_NONTRIVIAL_SCOPED != 0)
              && !checks::revalidate_scope(target, candidate, shared, selector_caches)
@@ -2431,7 +2660,7 @@ index 9aae533..c6e7027 100644
 +            }
              return None;
          }
-
+ 
 -        debug!(
 -            "Sharing allowed between {:?} and {:?}",
 -            target.element, candidate.element
@@ -2444,7 +2673,7 @@ index 9aae533..c6e7027 100644
 +        }
          Some(candidate.element.borrow_data().unwrap().share_styles())
      }
-
+ 
 +    /// Cold fallback for candidates whose class lists have different order.
 +    #[cold]
 +    #[inline(never)]
@@ -2477,7 +2706,7 @@ index 9aae533..c6e7027 100644
      /// parts, `attr()` references, or element-dependent functions. Outlined so the probe loop in
      /// `test_candidate` does not inline them.
 diff --git a/style_resolver.rs b/style_resolver.rs
-index 9878ff9..d10bb68 100644
+index 9878ff9..8396758 100644
 --- a/style_resolver.rs
 +++ b/style_resolver.rs
 @@ -15,9 +15,11 @@ use crate::properties::{
@@ -2555,12 +2784,12 @@ index 9878ff9..d10bb68 100644
 +                })
 +            }
          }
-
+ 
          ResolvedElementStyles {
-@@ -720,6 +720,54 @@ where
+@@ -720,6 +720,61 @@ where
          }
      }
-
+ 
 +    /// Whether any document origin has a rule that could target `pseudo` on this element.
 +    fn may_have_rules_for_eager_pseudo(&self, pseudo: &PseudoElement) -> bool {
 +        #[cfg(feature = "servo")]
@@ -2585,6 +2814,13 @@ index 9878ff9..d10bb68 100644
 +            return true;
 +        }
 +        let stylist = &self.context.shared.stylist;
++        #[cfg(feature = "servo")]
++        if pseudo.is_eager() {
++            let filter = stylist.eager_pseudo_filter(pseudo.eager_index());
++            if filter.rejects(&element) {
++                return false;
++            }
++        }
 +        let facts = RuleHashTargetFacts::read(&element);
 +        let quirks = self.context.shared.quirks_mode();
 +        let pseudo_slice = std::slice::from_ref(pseudo);
@@ -2612,7 +2848,15 @@ index 9878ff9..d10bb68 100644
      #[inline(never)]
      fn match_pseudo(
          &mut self,
-@@ -741,6 +789,7 @@ where
+@@ -733,18 +788,18 @@ where
+         );
+         debug_assert!(pseudo_element.is_eager());
+ 
+-        let animation_declarations = AnimationDeclarations::default();
+-        let mut applicable_declarations = ApplicableDeclarationList::new();
+-
+         let stylist = &self.context.shared.stylist;
+ 
          if !self
              .element
              .may_generate_pseudo(pseudo_element, originating_element_style)
@@ -2620,11 +2864,17 @@ index 9878ff9..d10bb68 100644
          {
              return None;
          }
+ 
++        let animation_declarations = AnimationDeclarations::default();
++        let mut applicable_declarations = ApplicableDeclarationList::new();
+         let bloom_filter = self.context.thread_local.bloom_filter.filter();
+         let selector_caches = &mut self.context.thread_local.selector_caches;
+ 
 diff --git a/stylist.rs b/stylist.rs
-index 65bc7e1..95b9ad1 100644
+index 65bc7e1..69ff965 100644
 --- a/stylist.rs
 +++ b/stylist.rs
-@@ -48,7 +48,8 @@ use crate::rule_tree::{
+@@ -48,10 +48,11 @@ use crate::rule_tree::{
      StyleSourceBorrow,
  };
  use crate::selector_map::{
@@ -2633,42 +2883,53 @@ index 65bc7e1..95b9ad1 100644
 +    SelectorMapEntry,
  };
  #[cfg(feature = "servo")]
- use crate::selector_map::id_masks;
-@@ -689,6 +690,10 @@ pub struct Stylist {
+-use crate::selector_map::id_masks;
++use crate::selector_map::{PseudoRuleFilter, id_masks};
+ use crate::selector_parser::{NonTSPseudoClass, PerPseudoElementMap, PseudoElement, SelectorImpl};
+ use crate::shared_lock::{Locked, SharedRwLockReadGuard, StylesheetGuards};
+ use crate::sharing::{RevalidationResult, ScopeRevalidationResult};
+@@ -689,6 +690,14 @@ pub struct Stylist {
      /// Whether any stylesheet origin currently has `@property` registrations.
      has_stylesheet_custom_property_registrations: bool,
-
+ 
 +    /// Bitmask of eagerly-cascaded pseudo-elements with rules in a document origin.
 +    #[cfg(feature = "servo")]
 +    eager_pseudo_rule_mask: u8,
 +
++    /// Per-eager-pseudo bucket masks and blooms merged across origins.
++    #[cfg(feature = "servo")]
++    eager_pseudo_filters: [PseudoRuleFilter; crate::selector_parser::EAGER_PSEUDO_COUNT],
++
      /// The total number of times the stylist has been rebuilt.
      num_rebuilds: usize,
  }
-@@ -915,6 +920,8 @@ impl Stylist {
+@@ -915,6 +924,11 @@ impl Stylist {
              initial_values_for_custom_properties: Default::default(),
              initial_values_for_custom_properties_flags: Default::default(),
              has_stylesheet_custom_property_registrations: false,
 +            #[cfg(feature = "servo")]
 +            eager_pseudo_rule_mask: 0,
++            #[cfg(feature = "servo")]
++            eager_pseudo_filters:
++                [PseudoRuleFilter::default(); crate::selector_parser::EAGER_PSEUDO_COUNT],
              num_rebuilds: 0,
          }
      }
-@@ -1143,6 +1150,10 @@ impl Stylist {
+@@ -1143,6 +1157,10 @@ impl Stylist {
              });
-
+ 
          self.rebuild_initial_values_for_custom_properties();
 +        #[cfg(feature = "servo")]
 +        {
-+            self.eager_pseudo_rule_mask = self.compute_eager_pseudo_rule_mask();
++            self.eager_pseudo_rule_mask = self.compute_eager_pseudo_filters();
 +        }
          invalidations
      }
-
-@@ -2003,20 +2014,35 @@ impl Stylist {
+ 
+@@ -2003,20 +2021,35 @@ impl Stylist {
              true
          };
-
+ 
 +        let cascade_data = &self.cascade_data;
 +        let ua_data = &cascade_data.user_agent.cascade_data;
 +        let user_data = &cascade_data.user;
@@ -2708,15 +2969,22 @@ index 65bc7e1..95b9ad1 100644
                      self.quirks_mode,
                      Some(&mut relevant_attributes),
                      &mut matching_context,
-@@ -2067,6 +2093,38 @@ impl Stylist {
+@@ -2067,6 +2100,56 @@ impl Stylist {
          false
      }
-
+ 
 +    /// Bitmask of eagerly-cascaded pseudo-elements that have rules in a document origin.
 +    #[cfg(feature = "servo")]
 +    #[inline]
 +    pub fn eager_pseudo_rule_mask(&self) -> u8 {
 +        self.eager_pseudo_rule_mask
++    }
++
++    /// Merged rule bucket filter for an eager pseudo-element.
++    #[cfg(feature = "servo")]
++    #[inline]
++    pub fn eager_pseudo_filter(&self, index: usize) -> PseudoRuleFilter {
++        self.eager_pseudo_filters[index]
 +    }
 +
 +    /// Whether any eagerly-cascaded pseudo-element has rules in a document origin.
@@ -2733,24 +3001,35 @@ index 65bc7e1..95b9ad1 100644
 +    }
 +
 +    #[cfg(feature = "servo")]
-+    fn compute_eager_pseudo_rule_mask(&self) -> u8 {
++    fn compute_eager_pseudo_filters(&mut self) -> u8 {
 +        let mut mask = 0u8;
++        let mut filters =
++            [PseudoRuleFilter::default(); crate::selector_parser::EAGER_PSEUDO_COUNT];
 +        for i in 0..crate::selector_parser::EAGER_PSEUDO_COUNT {
 +            let pseudo = PseudoElement::from_eager_index(i);
-+            if self.has_any_document_rules_for_pseudo(&pseudo) {
++            let slice = std::slice::from_ref(&pseudo);
++            let mut filter = PseudoRuleFilter::default();
++            for (data, _) in self.cascade_data.iter_origins() {
++                if let Some(map) = data.normal_rules(slice) {
++                    map.merge_pseudo_filter(&mut filter);
++                }
++            }
++            if !filter.is_empty() {
 +                mask |= 1 << i;
 +            }
++            filters[i] = filter;
 +        }
++        self.eager_pseudo_filters = filters;
 +        mask
 +    }
 +
      /// Computes currently active scopes for the given element for revalidation purposes.
      pub fn revalidate_scopes<E: TElement>(
          &self,
-@@ -4324,22 +4382,19 @@ impl CascadeData {
+@@ -4324,22 +4407,19 @@ impl CascadeData {
          Ok(())
      }
-
+ 
 -    fn add_rule_list<S>(
 +    fn add_rule_list(
          &mut self,
@@ -2773,7 +3052,7 @@ index 65bc7e1..95b9ad1 100644
          for rule in rules {
              // Handle leaf rules first, as those are by far the most common
              // ones, and are always effective, so we can skip some checks.
-@@ -4675,7 +4730,7 @@ impl CascadeData {
+@@ -4675,7 +4755,7 @@ impl CascadeData {
                          containing_rule_state.saw_implicit_scope_root = true;
                          // (Re)Moving stylesheets trigger a complete flush, so saving the implicit
                          // root here should be safe.
@@ -2782,7 +3061,7 @@ index 65bc7e1..95b9ad1 100644
                              matches_shadow_host = root.matches_shadow_host();
                              match root {
                                  ImplicitScopeRoot::InLightTree(_)
-@@ -4750,7 +4805,7 @@ impl CascadeData {
+@@ -4750,7 +4830,7 @@ impl CascadeData {
                      children.iter(),
                      device,
                      quirks_mode,
@@ -2791,7 +3070,7 @@ index 65bc7e1..95b9ad1 100644
                      sheet_index,
                      guard,
                      rebuild_kind,
-@@ -4846,7 +4901,7 @@ impl CascadeData {
+@@ -4846,7 +4926,7 @@ impl CascadeData {
              contents.rules(guard).iter(),
              device,
              quirks_mode,
@@ -2800,7 +3079,7 @@ index 65bc7e1..95b9ad1 100644
              sheet_index,
              guard,
              rebuild_kind,
-@@ -5372,7 +5427,7 @@ impl Rule {
+@@ -5372,7 +5452,7 @@ impl Rule {
      ///
      /// Callers that hoist the bloom filter out of their loop (see
      /// `SelectorMap<Rule>::get_matching_rules`) avoid re-reading it per rule.
@@ -2815,7 +3094,7 @@ index 2ab37fb..63d5791 100644
 +++ b/traversal.rs
 @@ -336,7 +336,7 @@ where
  }
-
+ 
  /// Calculates the style for a single node.
 -#[inline]
 +#[inline(never)]
@@ -2835,12 +3114,12 @@ index 2ab37fb..63d5791 100644
 -            }
 +            clear_display_none_subtree(element);
          }
-
+ 
          // Inform any paint worklets of changed style, to speculatively
 @@ -467,6 +461,18 @@ pub fn recalc_style_at<E, D, F>(
      clear_state_after_traversing(element, data, flags);
  }
-
+ 
 +#[cold]
 +#[inline(never)]
 +fn clear_display_none_subtree<E: TElement>(element: E) {
@@ -2863,7 +3142,7 @@ index 3273b3e..3b0a940 100644
 @@ -947,6 +947,28 @@ where
      }
  }
-
+ 
 +/// Single-method view of [`ToTyped`] so the property match can pass a trait
 +/// object without pulling the other default methods into every vtable.
 +pub(crate) trait ToTypedList {
@@ -2895,7 +3174,7 @@ index 979d448..8452aa3 100644
 +++ b/url/servo.rs
 @@ -146,6 +146,10 @@ impl PartialEq for CssUrl {
  impl Eq for CssUrl {}
-
+ 
  impl ToCss for CssUrl {
 +    fn to_css_string(&self) -> String {
 +        crate::values::to_css_string(self)
@@ -2906,7 +3185,7 @@ index 979d448..8452aa3 100644
          W: Write,
 @@ -241,6 +245,10 @@ impl ComputedUrl {
  }
-
+ 
  impl ToCss for ComputedUrl {
 +    fn to_css_string(&self) -> String {
 +        crate::values::to_css_string(self)
@@ -2916,25 +3195,26 @@ index 979d448..8452aa3 100644
      where
          W: Write,
 diff --git a/values/computed/basic_shape.rs b/values/computed/basic_shape.rs
-index 51cb5a2..35e8395 100644
+index 51cb5a2..ee3da90 100644
 --- a/values/computed/basic_shape.rs
 +++ b/values/computed/basic_shape.rs
-@@ -28,6 +28,8 @@ pub type ShapeOutside = generic::GenericShapeOutside<BasicShape, Image>;
+@@ -28,6 +28,9 @@ pub type ShapeOutside = generic::GenericShapeOutside<BasicShape, Image>;
  pub type BasicShape =
      generic::GenericBasicShape<Angle, LengthPercentage, Position, LengthPercentage, InsetRect>;
-
+ 
 +generic::impl_basic_shape_clone!(BasicShape);
++generic::impl_basic_shape_eq!(BasicShape);
 +
  /// The computed value of `inset()`.
  pub type InsetRect = generic::GenericInsetRect<LengthPercentage>;
-
+ 
 diff --git a/values/computed/calc.rs b/values/computed/calc.rs
 index 4149b18..b16f2e1 100644
 --- a/values/computed/calc.rs
 +++ b/values/computed/calc.rs
 @@ -53,6 +53,20 @@ impl ComputedLeaf {
  }
-
+ 
  impl calc::CalcNodeLeaf for ComputedLeaf {
 +    #[inline(never)]
 +    fn simplify_and_sort_node(
@@ -2953,15 +3233,61 @@ index 4149b18..b16f2e1 100644
      fn numeric_type(&self) -> NumericType {
          match self {
              Self::Length(_) => NumericType::length(),
+diff --git a/values/computed/color.rs b/values/computed/color.rs
+index eede2da..955b035 100644
+--- a/values/computed/color.rs
++++ b/values/computed/color.rs
+@@ -27,10 +27,20 @@ pub type Color = GenericColor<Percentage>;
+ pub type ColorMix = GenericColorMix<Color, Percentage>;
+ 
+ impl ToCss for Color {
++    #[inline(never)]
+     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+     where
+         W: fmt::Write,
+     {
++        let mut erased: &mut dyn Write = dest;
++        let mut writer = CssWriter::new(&mut erased);
++        self.to_css_dyn(&mut writer)
++    }
++}
++
++impl Color {
++    #[inline(never)]
++    fn to_css_dyn(&self, dest: &mut CssWriter<&mut dyn Write>) -> fmt::Result {
+         match *self {
+             Self::Absolute(ref c) => c.to_css(dest),
+             Self::ColorFunction(ref color_function) => color_function.to_css(dest),
+@@ -45,6 +55,19 @@ impl ToCss for Color {
+     }
+ }
+ 
++impl PartialEq for Color {
++    fn eq(&self, other: &Self) -> bool {
++        match (self, other) {
++            (Self::Absolute(a), Self::Absolute(b)) => a == b,
++            (Self::ColorFunction(a), Self::ColorFunction(b)) => a == b,
++            (Self::CurrentColor, Self::CurrentColor) => true,
++            (Self::ColorMix(a), Self::ColorMix(b)) => a == b,
++            (Self::ContrastColor(a), Self::ContrastColor(b)) => a == b,
++            _ => false,
++        }
++    }
++}
++
+ impl ToTyped for Color {
+     fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
+         match *self {
 diff --git a/values/computed/image.rs b/values/computed/image.rs
-index c06b6db..22c83a9 100644
+index c06b6db..3873119 100644
 --- a/values/computed/image.rs
 +++ b/values/computed/image.rs
-@@ -31,6 +31,22 @@ pub use specified::{ImageDecoding, ImageRendering};
+@@ -31,6 +31,23 @@ pub use specified::{ImageDecoding, ImageRendering};
  /// <https://drafts.csswg.org/css-images/#image-values>
  pub type Image = generic::GenericImage<Gradient, ComputedUrl, Color, Percentage, Resolution>;
-
+ 
 +generic::impl_image_clone!(Image);
++generic::impl_image_eq!(Image);
 +
 +impl generic::ImageDebugCss for Image {
 +    #[inline(never)]
@@ -2981,13 +3307,34 @@ index c06b6db..22c83a9 100644
      fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
          match *self {
 diff --git a/values/computed/length_percentage.rs b/values/computed/length_percentage.rs
-index 6d63d98..2da1c6a 100644
+index 6d63d98..6c7c424 100644
 --- a/values/computed/length_percentage.rs
 +++ b/values/computed/length_percentage.rs
-@@ -559,9 +559,34 @@ impl<'de> Deserialize<'de> for LengthPercentage {
+@@ -499,10 +499,20 @@ impl ComputeSquaredDistance for LengthPercentage {
+ }
+ 
+ impl ToCss for LengthPercentage {
++    #[inline(never)]
+     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+     where
+         W: Write,
+     {
++        let mut erased: &mut dyn Write = dest;
++        let mut writer = CssWriter::new(&mut erased);
++        self.to_css_dyn(&mut writer)
++    }
++}
++
++impl LengthPercentage {
++    #[inline(never)]
++    fn to_css_dyn(&self, dest: &mut CssWriter<&mut dyn Write>) -> fmt::Result {
+         self.unpack().to_css(dest)
+     }
+ }
+@@ -559,9 +569,34 @@ impl<'de> Deserialize<'de> for LengthPercentage {
  /// The computed version of a calc() node for `<length-percentage>` values.
  pub type CalcNode = calc::GenericCalcNode<ComputedLeaf>;
-
+ 
 +impl Clone for CalcNode {
 +    fn clone(&self) -> Self {
 +        self.clone_node()
@@ -3020,10 +3367,10 @@ index 6d63d98..2da1c6a 100644
      Debug,
      Deserialize,
      MallocSizeOf,
-@@ -581,6 +606,16 @@ pub struct CalcLengthPercentage {
+@@ -581,6 +616,16 @@ pub struct CalcLengthPercentage {
      node: CalcNode,
  }
-
+ 
 +impl Clone for CalcLengthPercentage {
 +    #[inline(never)]
 +    fn clone(&self) -> Self {
@@ -3036,10 +3383,10 @@ index 6d63d98..2da1c6a 100644
 +
  /// Type for anchor side in `calc()` and other math fucntions.
  pub type CalcAnchorSide = GenericAnchorSide<Box<CalcNode>>;
-
-@@ -636,8 +671,9 @@ impl From<&CalcAnchorSide> for AnchorSide {
+ 
+@@ -636,8 +681,9 @@ impl From<&CalcAnchorSide> for AnchorSide {
  }
-
+ 
  impl CalcLengthPercentage {
 -    /// Resolves the percentage.
 -    #[inline]
@@ -3049,11 +3396,36 @@ index 6d63d98..2da1c6a 100644
      pub fn resolve(&self, basis: Length) -> Length {
          let resolved = self
              .node
+diff --git a/values/computed/position.rs b/values/computed/position.rs
+index 86970b3..65ffc5d 100644
+--- a/values/computed/position.rs
++++ b/values/computed/position.rs
+@@ -182,10 +182,20 @@ impl Position {
+ }
+ 
+ impl ToCss for Position {
++    #[inline(never)]
+     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+     where
+         W: Write,
+     {
++        let mut erased: &mut dyn Write = dest;
++        let mut writer = CssWriter::new(&mut erased);
++        self.to_css_dyn(&mut writer)
++    }
++}
++
++impl Position {
++    #[inline(never)]
++    fn to_css_dyn(&self, dest: &mut CssWriter<&mut dyn Write>) -> fmt::Result {
+         self.horizontal.to_css(dest)?;
+         dest.write_char(' ')?;
+         self.vertical.to_css(dest)
 diff --git a/values/generics/basic_shape.rs b/values/generics/basic_shape.rs
-index f511e39..d79183a 100644
+index f511e39..5a16701 100644
 --- a/values/generics/basic_shape.rs
 +++ b/values/generics/basic_shape.rs
-@@ -171,7 +171,6 @@ pub use self::GenericShapeOutside as ShapeOutside;
+@@ -171,12 +171,10 @@ pub use self::GenericShapeOutside as ShapeOutside;
  /// https://drafts.csswg.org/css-shapes-1/#supported-basic-shapes
  #[derive(
      Animate,
@@ -3061,10 +3433,15 @@ index f511e39..d79183a 100644
      ComputeSquaredDistance,
      Debug,
      Deserialize,
-@@ -216,6 +215,25 @@ pub enum GenericBasicShape<Angle, AxisPosition, Position, LengthPercentage, Basi
-
+     MallocSizeOf,
+-    PartialEq,
+     Serialize,
+     SpecifiedValueInfo,
+     ToAnimatedValue,
+@@ -216,6 +214,44 @@ pub enum GenericBasicShape<Angle, AxisPosition, Position, LengthPercentage, Basi
+ 
  pub use self::GenericBasicShape as BasicShape;
-
+ 
 +/// Implements Clone for a concrete basic-shape instantiation, so downstream
 +/// crates call one copy instead of monomorphizing the enum.
 +macro_rules! impl_basic_shape_clone {
@@ -3084,11 +3461,30 @@ index f511e39..d79183a 100644
 +}
 +pub(crate) use impl_basic_shape_clone;
 +
++/// Implements PartialEq for a concrete basic-shape instantiation.
++macro_rules! impl_basic_shape_eq {
++    ($shape:ty) => {
++        impl PartialEq for $shape {
++            fn eq(&self, other: &Self) -> bool {
++                match (self, other) {
++                    (Self::Rect(a), Self::Rect(b)) => a == b,
++                    (Self::Circle(a), Self::Circle(b)) => a == b,
++                    (Self::Ellipse(a), Self::Ellipse(b)) => a == b,
++                    (Self::Polygon(a), Self::Polygon(b)) => a == b,
++                    (Self::PathOrShape(a), Self::PathOrShape(b)) => a == b,
++                    _ => false,
++                }
++            }
++        }
++    };
++}
++pub(crate) use impl_basic_shape_eq;
++
  /// <https://drafts.csswg.org/css-shapes/#funcdef-inset>
  #[allow(missing_docs)]
  #[derive(
 diff --git a/values/generics/calc.rs b/values/generics/calc.rs
-index 18e0666..1ee32e4 100644
+index 18e0666..4e52225 100644
 --- a/values/generics/calc.rs
 +++ b/values/generics/calc.rs
 @@ -238,7 +238,6 @@ pub enum SortKey {
@@ -3099,10 +3495,10 @@ index 18e0666..1ee32e4 100644
      Debug,
      Deserialize,
      MallocSizeOf,
-@@ -264,6 +263,15 @@ impl<L> GenericAnchorFunctionFallback<L> {
+@@ -264,13 +263,25 @@ impl<L> GenericAnchorFunctionFallback<L> {
      }
  }
-
+ 
 +impl<L: CalcNodeLeaf> Clone for GenericAnchorFunctionFallback<L> {
 +    fn clone(&self) -> Self {
 +        Self {
@@ -3113,9 +3509,20 @@ index 18e0666..1ee32e4 100644
 +}
 +
  impl<L: CalcNodeLeaf> ToCss for GenericAnchorFunctionFallback<L> {
++    #[inline(never)]
      fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
      where
-@@ -291,7 +299,6 @@ pub type GenericCalcAnchorSizeFunction<L> =
+         W: Write,
+     {
++        let mut erased: &mut dyn Write = dest;
++        let mut writer = CssWriter::new(&mut erased);
+         self.node.to_css_impl(
+-            dest,
++            &mut writer,
+             if self.is_calc_node {
+                 ArgumentLevel::CalculationRoot
+             } else {
+@@ -291,7 +302,6 @@ pub type GenericCalcAnchorSizeFunction<L> =
  /// https://drafts.csswg.org/css-values-5/#funcdef-random
  #[repr(C)]
  #[derive(
@@ -3123,7 +3530,7 @@ index 18e0666..1ee32e4 100644
      Debug,
      Deserialize,
      MallocSizeOf,
-@@ -325,7 +332,6 @@ pub struct GenericRandomFunction<L> {
+@@ -325,7 +335,6 @@ pub struct GenericRandomFunction<L> {
  /// cbindgen:eq-attributes=MOZ_NEVER_INLINE
  #[repr(u8)]
  #[derive(
@@ -3131,7 +3538,7 @@ index 18e0666..1ee32e4 100644
      Debug,
      Deserialize,
      MallocSizeOf,
-@@ -652,6 +658,12 @@ pub trait CalcNodeLeaf: Clone + Sized + PartialEq + ToCss + ToTyped + fmt::Debug
+@@ -652,6 +661,12 @@ pub trait CalcNodeLeaf: Clone + Sized + PartialEq + ToCss + ToTyped + fmt::Debug
      fn should_serialize_with_root_calc_wrapper(&self) -> bool {
          true
      }
@@ -3142,12 +3549,12 @@ index 18e0666..1ee32e4 100644
 +    /// Returns the numeric type of the calculation tree rooted at `node`.
 +    fn node_numeric_type(node: &GenericCalcNode<Self>) -> Result<NumericType, ()>;
  }
-
+ 
  /// The level of any argument being serialized in `to_css_impl`.
-@@ -675,6 +687,17 @@ pub enum SimplificationResult {
+@@ -675,6 +690,17 @@ pub enum SimplificationResult {
      Unchanged,
  }
-
+ 
 +impl<L: CalcNodeLeaf> Clone for GenericRandomFunction<L> {
 +    fn clone(&self) -> Self {
 +        Self {
@@ -3162,7 +3569,7 @@ index 18e0666..1ee32e4 100644
  impl<L: CalcNodeLeaf> CalcNode<L> {
      /// Create a dummy CalcNode that can be used to do replacements of other nodes.
      fn dummy() -> Self {
-@@ -704,23 +727,28 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+@@ -704,23 +730,28 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
      /// If the node has a valid type outcome, then return it, otherwise fail. Note that this
      /// type may not represent a valid CSS production and it is the responsibility of the caller
      /// to determine whether this type is acceptable (see NumericType::as_calc_type).
@@ -3189,14 +3596,14 @@ index 18e0666..1ee32e4 100644
              CalcNode::Product(children) => {
 -                let mut ty = children.first().unwrap().numeric_type()?;
 +                let mut ty = children.first().unwrap().numeric_type_impl()?;
-
+ 
                  for child in children.iter().skip(1) {
 -                    let child_ty = child.numeric_type()?;
 +                    let child_ty = child.numeric_type_impl()?;
-
+ 
                      // When typed arithmetic is not enabled, at most one side of the multiplication
                      // operation can have a non-number type.
-@@ -734,38 +762,38 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+@@ -734,38 +765,38 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
                  ty
              },
              CalcNode::MinMax(children, _) | CalcNode::Hypot(children) => {
@@ -3216,7 +3623,7 @@ index 18e0666..1ee32e4 100644
 +                let min_ty = min.numeric_type_impl()?;
 +                let center_ty = center.numeric_type_impl()?;
 +                let max_ty = max.numeric_type_impl()?;
-
+ 
                  let mut ty = NumericType::add_two_types(&min_ty, &center_ty)?;
                  ty = NumericType::add_two_types(&ty, &max_ty)?;
                  ty
@@ -3245,7 +3652,7 @@ index 18e0666..1ee32e4 100644
                  NumericType::number()
              },
              CalcNode::Anchor(..) | CalcNode::AnchorSize(..) => {
-@@ -786,8 +814,8 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+@@ -786,8 +817,8 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
              },
              CalcNode::Atan2(a, b) => {
                  // Ensure that the types of a and b can be made consistent
@@ -3256,7 +3663,7 @@ index 18e0666..1ee32e4 100644
                  let _ = NumericType::add_two_types(&a_ty, &b_ty)?;
                  NumericType::angle()
              },
-@@ -801,7 +829,7 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+@@ -801,7 +832,7 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
              },
              CalcNode::Invert(c) => {
                  if typed_arithmetic_enabled() {
@@ -3265,7 +3672,7 @@ index 18e0666..1ee32e4 100644
                      ty.invert();
                      ty
                  } else {
-@@ -831,9 +859,9 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+@@ -831,9 +862,9 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
              CalcNode::Progress {
                  value, start, end, ..
              } => {
@@ -3275,10 +3682,10 @@ index 18e0666..1ee32e4 100644
 +                let value_ty = value.numeric_type_impl()?;
 +                let start_ty = start.numeric_type_impl()?;
 +                let end_ty = end.numeric_type_impl()?;
-
+ 
                  // Ensure that the types of the arguments are consistent.
                  let _ = NumericType::add_two_types(&value_ty, &start_ty)?;
-@@ -841,11 +869,11 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+@@ -841,11 +872,11 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
                  NumericType::number()
              },
              CalcNode::Random(random) => {
@@ -3293,10 +3700,10 @@ index 18e0666..1ee32e4 100644
                      ty = NumericType::add_two_types(&ty, &step_ty)?;
                  }
                  ty
-@@ -1115,19 +1143,23 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+@@ -1115,19 +1146,23 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
          self.map_leaves_internal(&mut map)
      }
-
+ 
 -    fn map_leaves_internal<O, F>(&self, map: &mut F) -> CalcNode<O>
 +    /// Deep-clones the node through this crate's monomorphization, so
 +    /// downstream crates reuse one Clone copy per leaf type.
@@ -3322,10 +3729,10 @@ index 18e0666..1ee32e4 100644
          {
              children
                  .iter()
-@@ -1279,10 +1311,10 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+@@ -1279,10 +1314,10 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
          L::new_from_typed_value(value, ty)
      }
-
+ 
 -    fn resolve_internal<F>(&self, leaf_to_output_fn: &mut F) -> Result<(f32, NumericType), ()>
 -    where
 -        F: FnMut(&L) -> Result<L, ()>,
@@ -3337,7 +3744,7 @@ index 18e0666..1ee32e4 100644
          match self {
              Self::Leaf(l) => {
                  let result = leaf_to_output_fn(l)?;
-@@ -2058,8 +2090,8 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+@@ -2058,8 +2093,8 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
                          replace_self_with!(&mut lower_bound);
                      },
                      RoundingStrategy::ToZero => {
@@ -3345,10 +3752,10 @@ index 18e0666..1ee32e4 100644
 -                        let mut upper_diff = upper_bound.clone();
 +                        let mut lower_diff = lower_bound.clone_node();
 +                        let mut upper_diff = upper_bound.clone_node();
-
+ 
                          if value_or_stop!(lower_diff.is_negative_leaf()) {
                              lower_diff.negate();
-@@ -2574,17 +2606,17 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+@@ -2574,17 +2609,17 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
              Self::Leaf(ref mut l) => l.simplify(),
              Self::Anchor(ref mut f) => {
                  if let GenericAnchorSide::Percentage(ref mut n) = f.side {
@@ -3369,9 +3776,9 @@ index 18e0666..1ee32e4 100644
                  }
                  SimplificationResult::Unchanged
              },
-@@ -2592,7 +2624,12 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+@@ -2592,7 +2627,12 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
      }
-
+ 
      /// Simplifies and sorts the kids in the whole calculation subtree.
 +    #[inline]
      pub fn simplify_and_sort(&mut self) -> SimplificationResult {
@@ -3382,23 +3789,55 @@ index 18e0666..1ee32e4 100644
          let mut res = SimplificationResult::Unchanged;
          self.visit_depth_first(|node| {
              if let SimplificationResult::Simplified = node.simplify_and_sort_direct_children() {
+@@ -2602,10 +2642,11 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+         res
+     }
+ 
+-    fn to_css_impl<W>(&self, dest: &mut CssWriter<W>, level: ArgumentLevel) -> fmt::Result
+-    where
+-        W: Write,
+-    {
++    fn to_css_impl(
++        &self,
++        dest: &mut CssWriter<&mut dyn Write>,
++        level: ArgumentLevel,
++    ) -> fmt::Result {
+         let write_closing_paren = match self {
+             Self::MinMax(_, op) => {
+                 dest.write_str(match op {
+@@ -3112,11 +3153,14 @@ impl<L: CalcNodeLeaf> CalcNode<L> {
+ 
+ impl<L: CalcNodeLeaf> ToCss for CalcNode<L> {
+     /// <https://drafts.csswg.org/css-values/#calc-serialize>
++    #[inline(never)]
+     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+     where
+         W: Write,
+     {
+-        self.to_css_impl(dest, ArgumentLevel::CalculationRoot)
++        let mut erased: &mut dyn Write = dest;
++        let mut writer = CssWriter::new(&mut erased);
++        self.to_css_impl(&mut writer, ArgumentLevel::CalculationRoot)
+     }
+ }
+ 
 diff --git a/values/generics/color.rs b/values/generics/color.rs
-index e15a638..ab5cfce 100644
+index e15a638..7142ecb 100644
 --- a/values/generics/color.rs
 +++ b/values/generics/color.rs
 @@ -17,7 +17,7 @@ use style_traits::{CssWriter, ToCss, owned_slice::OwnedSlice};
-
+ 
  /// This struct represents a combined color from a numeric color and
  /// the current foreground color (currentcolor keyword).
 -#[derive(Clone, Debug, MallocSizeOf, PartialEq, ToAnimatedValue, ToShmem)]
-+#[derive(Debug, MallocSizeOf, PartialEq, ToAnimatedValue, ToShmem)]
++#[derive(Debug, MallocSizeOf, ToAnimatedValue, ToShmem)]
  #[repr(C)]
  pub enum GenericColor<Percentage> {
      /// The actual numeric color.
 @@ -32,6 +32,19 @@ pub enum GenericColor<Percentage> {
      ContrastColor(Box<Self>),
  }
-
+ 
 +impl Clone for GenericColor<crate::values::computed::Percentage> {
 +    #[inline(never)]
 +    fn clone(&self) -> Self {
@@ -3416,7 +3855,7 @@ index e15a638..ab5cfce 100644
  #[derive(Clone, Copy, Debug, Default, MallocSizeOf, PartialEq, ToShmem)]
  #[repr(C)]
 diff --git a/values/generics/image.rs b/values/generics/image.rs
-index b249bc2..872d003 100644
+index b249bc2..443954f 100644
 --- a/values/generics/image.rs
 +++ b/values/generics/image.rs
 @@ -19,7 +19,7 @@ use style_traits::{CssWriter, ToCss};
@@ -3424,14 +3863,14 @@ index b249bc2..872d003 100644
  ///
  /// https://drafts.csswg.org/css-images/#image-values
 -#[derive(Clone, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToResolvedValue, ToShmem)]
-+#[derive(MallocSizeOf, PartialEq, SpecifiedValueInfo, ToResolvedValue, ToShmem)]
++#[derive(MallocSizeOf, SpecifiedValueInfo, ToResolvedValue, ToShmem)]
  #[repr(C, u8)]
  pub enum GenericImage<G, ImageUrl, Color, Percentage, Resolution> {
      /// `none` variant.
-@@ -68,6 +68,33 @@ pub enum GenericImage<G, ImageUrl, Color, Percentage, Resolution> {
-
+@@ -68,6 +68,60 @@ pub enum GenericImage<G, ImageUrl, Color, Percentage, Resolution> {
+ 
  pub use self::GenericImage as Image;
-
+ 
 +/// Implements Clone for a concrete image instantiation, so downstream crates
 +/// call one copy instead of monomorphizing the enum.
 +macro_rules! impl_image_clone {
@@ -3459,13 +3898,40 @@ index b249bc2..872d003 100644
 +}
 +pub(crate) use impl_image_clone;
 +
++/// Implements PartialEq for a concrete image instantiation.
++macro_rules! impl_image_eq {
++    ($image:ty) => {
++        impl PartialEq for $image {
++            fn eq(&self, other: &Self) -> bool {
++                match (self, other) {
++                    (Self::None, Self::None) => true,
++                    (Self::Url(a), Self::Url(b)) => a == b,
++                    (Self::Gradient(a), Self::Gradient(b)) => a == b,
++                    #[cfg(feature = "gecko")]
++                    (Self::Element(a), Self::Element(b)) => a == b,
++                    #[cfg(feature = "gecko")]
++                    (Self::MozSymbolicIcon(a), Self::MozSymbolicIcon(b)) => a == b,
++                    #[cfg(feature = "servo")]
++                    (Self::PaintWorklet(a), Self::PaintWorklet(b)) => a == b,
++                    (Self::CrossFade(a), Self::CrossFade(b)) => a == b,
++                    (Self::ImageSet(a), Self::ImageSet(b)) => a == b,
++                    (Self::LightDark(a), Self::LightDark(b)) => a == b,
++                    (Self::Image(a), Self::Image(b)) => a == b,
++                    _ => false,
++                }
++            }
++        }
++    };
++}
++pub(crate) use impl_image_eq;
++
  /// <https://drafts.csswg.org/css-images-4/#cross-fade-function>
  #[derive(
      Clone, Debug, MallocSizeOf, PartialEq, ToResolvedValue, ToShmem, ToCss, ToComputedValue,
-@@ -402,12 +429,67 @@ impl ToCss for PaintWorklet {
+@@ -402,12 +456,67 @@ impl ToCss for PaintWorklet {
      }
  }
-
+ 
 +/// Serializes an image through a concrete implementation in this crate so
 +/// downstream `Debug` formatting reuses this crate's `ToCss` copy.
 +pub trait ImageDebugCss {
@@ -3531,8 +3997,8 @@ index b249bc2..872d003 100644
 +        Image::LightDark(ref ld) => ld.to_css(dest),
      }
  }
-
-@@ -418,38 +500,15 @@ where
+ 
+@@ -418,38 +527,15 @@ where
      C: ToCss,
      P: ToCss,
      Resolution: ToCss,
@@ -3574,15 +4040,15 @@ index b249bc2..872d003 100644
 +        self.image_to_css_dyn(&mut writer)
      }
  }
-
+ 
 diff --git a/values/mod.rs b/values/mod.rs
-index b8a076f..ba3a47f 100644
+index b8a076f..11e511b 100644
 --- a/values/mod.rs
 +++ b/values/mod.rs
 @@ -37,6 +37,16 @@ pub mod tagged_numeric;
  /// A CSS float value.
  pub type CSSFloat = f32;
-
+ 
 +/// Serializes a CSS value into a new string through this crate's
 +/// monomorphization, so downstream crates share the single copy.
 +pub(crate) fn to_css_string<T: ToCss + ?Sized>(value: &T) -> String {
@@ -3596,9 +4062,36 @@ index b8a076f..ba3a47f 100644
  /// Normalizes a float value to zero after a set of operations that might turn
  /// it into NaN.
  #[inline]
-@@ -744,6 +754,10 @@ impl CustomIdent {
+@@ -255,6 +265,7 @@ where
  }
-
+ 
+ /// Serialize a specified dimension with unit, calc, and NaN/infinity handling (if enabled)
++#[inline(never)]
+ pub fn serialize_specified_dimension<W>(
+     v: f32,
+     unit: &str,
+@@ -264,6 +275,18 @@ pub fn serialize_specified_dimension<W>(
+ where
+     W: Write,
+ {
++    let mut erased: &mut dyn Write = dest;
++    let mut writer = CssWriter::new(&mut erased);
++    serialize_specified_dimension_dyn(v, unit, was_calc, &mut writer)
++}
++
++#[inline(never)]
++fn serialize_specified_dimension_dyn(
++    v: f32,
++    unit: &str,
++    was_calc: bool,
++    dest: &mut CssWriter<&mut dyn Write>,
++) -> fmt::Result {
+     if was_calc {
+         dest.write_str("calc(")?;
+     }
+@@ -744,6 +767,10 @@ impl CustomIdent {
+ }
+ 
  impl ToCss for CustomIdent {
 +    fn to_css_string(&self) -> String {
 +        crate::values::to_css_string(self)
@@ -3608,25 +4101,26 @@ index b8a076f..ba3a47f 100644
      where
          W: Write,
 diff --git a/values/specified/basic_shape.rs b/values/specified/basic_shape.rs
-index a31ff4c..787062e 100644
+index a31ff4c..cfa3aaa 100644
 --- a/values/specified/basic_shape.rs
 +++ b/values/specified/basic_shape.rs
-@@ -44,6 +44,8 @@ pub type ShapeOutside = generic::GenericShapeOutside<BasicShape, Image>;
+@@ -44,6 +44,9 @@ pub type ShapeOutside = generic::GenericShapeOutside<BasicShape, Image>;
  pub type BasicShape =
      generic::GenericBasicShape<Angle, AxisPosition, Position, LengthPercentage, BasicShapeRect>;
-
+ 
 +generic::impl_basic_shape_clone!(BasicShape);
++generic::impl_basic_shape_eq!(BasicShape);
 +
  /// The specified value of `inset()`.
  pub type InsetRect = generic::GenericInsetRect<LengthPercentage>;
-
+ 
 diff --git a/values/specified/calc.rs b/values/specified/calc.rs
 index cf82d55..f7ff581 100644
 --- a/values/specified/calc.rs
 +++ b/values/specified/calc.rs
 @@ -388,6 +388,20 @@ impl Default for CalcParseFlags {
  }
-
+ 
  impl generic::CalcNodeLeaf for Leaf {
 +    #[inline(never)]
 +    fn simplify_and_sort_node(
@@ -3648,7 +4142,7 @@ index cf82d55..f7ff581 100644
 @@ -913,7 +927,31 @@ pub enum CalcNodeParseInPlaceOperations {
  pub type SpecifiedCalcNode = generic::GenericCalcNode<Leaf>;
  pub use self::SpecifiedCalcNode as CalcNode;
-
+ 
 +impl Clone for CalcNode {
 +    fn clone(&self) -> Self {
 +        self.clone_node()
@@ -3677,15 +4171,41 @@ index cf82d55..f7ff581 100644
      /// Tries to parse a single element in the expression, that is, a
      /// `<length>`, `<angle>`, `<time>`, `<percentage>`, `<resolution>`, etc.
      ///
+diff --git a/values/specified/color.rs b/values/specified/color.rs
+index 484ce4f..7a5d002 100644
+--- a/values/specified/color.rs
++++ b/values/specified/color.rs
+@@ -644,10 +644,20 @@ impl Color {
+ }
+ 
+ impl ToCss for Color {
++    #[inline(never)]
+     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+     where
+         W: Write,
+     {
++        let mut erased: &mut dyn Write = dest;
++        let mut writer = CssWriter::new(&mut erased);
++        self.to_css_dyn(&mut writer)
++    }
++}
++
++impl Color {
++    #[inline(never)]
++    fn to_css_dyn(&self, dest: &mut CssWriter<&mut dyn Write>) -> fmt::Result {
+         match *self {
+             Color::CurrentColor => dest.write_str("currentcolor"),
+             Color::Absolute(ref absolute) => absolute.to_css(dest),
 diff --git a/values/specified/image.rs b/values/specified/image.rs
-index c3f6d63..d21578a 100644
+index c3f6d63..74780e1 100644
 --- a/values/specified/image.rs
 +++ b/values/specified/image.rs
-@@ -40,6 +40,22 @@ use thin_vec::ThinVec;
+@@ -40,6 +40,23 @@ use thin_vec::ThinVec;
  /// <https://drafts.csswg.org/css-images/#image-values>
  pub type Image = generic::Image<Gradient, SpecifiedUrl, Color, Percentage, Resolution>;
-
+ 
 +generic::impl_image_clone!(Image);
++generic::impl_image_eq!(Image);
 +
 +impl generic::ImageDebugCss for Image {
 +    #[inline(never)]
@@ -3704,3 +4224,31 @@ index c3f6d63..d21578a 100644
  impl ToTyped for Image {
      fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
          match *self {
+diff --git a/values/specified/position.rs b/values/specified/position.rs
+index ff27adb..fd61c94 100644
+--- a/values/specified/position.rs
++++ b/values/specified/position.rs
+@@ -215,10 +215,20 @@ impl Position {
+ }
+ 
+ impl ToCss for Position {
++    #[inline(never)]
+     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+     where
+         W: Write,
+     {
++        let mut erased: &mut dyn Write = dest;
++        let mut writer = CssWriter::new(&mut erased);
++        self.to_css_dyn(&mut writer)
++    }
++}
++
++impl Position {
++    #[inline(never)]
++    fn to_css_dyn(&self, dest: &mut CssWriter<&mut dyn Write>) -> fmt::Result {
+         match (&self.horizontal, &self.vertical) {
+             (x_pos @ &PositionComponent::Side(_, Some(_)), PositionComponent::Length(y_lp)) => {
+                 x_pos.to_css(dest)?;
+-- 
+2.54.0 (Apple Git-157)
+
