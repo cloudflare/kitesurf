@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rui Figueira <rfigueira@cloudflare.com>
+Date: Thu, 24 Dec 2026 16:26:26 +0000
+Subject: [PATCH] Drop the LSTM line segmenter feature from icu_segmenter
+
+Stylo only uses GraphemeClusterSegmenter, which needs just compiled_data,
+but its icu_segmenter dependency also enables auto, which turns on lstm
+and compiles the 311 KB of incompressible LSTM float models for Burmese,
+Khmer, Lao and Thai into the wasm. Enable only compiled_data.
+
+Signed-off-by: Rui Figueira <rfigueira@cloudflare.com>
+---
+ Cargo.toml | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index eb7ee4d..77bd367 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -110,7 +110,6 @@ version = "0.17"
+ [dependencies.icu_segmenter]
+ version = ">= 1.5, <= 2.*"
+ features = [
+-    "auto",
+     "compiled_data",
+ ]
+ default-features = false

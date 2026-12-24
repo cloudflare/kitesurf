@@ -952,7 +952,7 @@ fn line_segmenter_for(cfg: LineBreakConfig) -> LineSegmenterBorrowed<'static> {
                 let mut options = LineBreakOptions::default();
                 options.strictness = Some(strictness);
                 options.word_option = Some(word_option);
-                built.push(LineSegmenter::new_auto(options));
+                built.push(LineSegmenter::new_for_non_complex_scripts(options));
             }
         }
         built
@@ -973,7 +973,7 @@ fn ja_zh_segmenter(strictness: LineBreakStrictness) -> LineSegmenterBorrowed<'st
         options.word_option = Some(LineBreakWordOption::Normal);
         let locale = icu_locale_core::langid!("ja");
         options.content_locale = Some(&locale);
-        LineSegmenter::new_auto(options)
+        LineSegmenter::new_for_non_complex_scripts(options)
     })
 }
 
