@@ -10,9 +10,6 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-#[cfg(not(feature = "native-host"))]
-use wasm_bindgen::prelude::*;
-
 use crate::paint::scene_decode::{
     ScenePart, DecodedCap, DecodedFillRule, DecodedJoin, DecodedMaskMode, DecodedPaint,
     DecodedPathEl, DecodedTransform, SceneVisitor,
@@ -86,11 +83,6 @@ pub struct TtyGrid {
     cell_w: f32,
     cell_h: f32,
     cells: Vec<Cell>,
-    pub text_runs: u32,
-    pub glyph_runs: u32,
-    pub glyphs_dropped: u64,
-    pub chars_placed: u64,
-    pub chars_clipped: u64,
     pub page_bg: Option<[u8; 3]>,
     bg_coverage: f32,
     part: Vec<(u64, ScenePart)>,
@@ -100,7 +92,6 @@ pub struct TtyGrid {
     mask_depth: u32,
     pending_rules: Vec<(isize, isize, isize, [u8; 3])>,
     pending_table_bg: Option<(f32, f32, f32, f32, [u8; 3])>,
-    pub cell_collisions: u64,
     images: HashMap<u64, Rc<GridImage>>,
     pub images_placed: u32,
     pub images_missing: u32,
@@ -122,17 +113,11 @@ impl TtyGrid {
             cell_w,
             cell_h,
             cells: vec![Cell::default(); cols * rows],
-            text_runs: 0,
-            glyph_runs: 0,
-            glyphs_dropped: 0,
-            chars_placed: 0,
-            chars_clipped: 0,
             page_bg: None,
             bg_coverage: 0.0,
             part: Vec::new(),
             pending_rules: Vec::new(),
             pending_table_bg: None,
-            cell_collisions: 0,
             images: HashMap::new(),
             images_placed: 0,
             images_missing: 0,
@@ -416,13 +401,9 @@ impl TtyGrid {
             return;
         }
         if col < 0 || row < 0 || col as usize >= self.cols || row as usize >= self.rows {
-            self.chars_clipped += 1;
             return;
         }
         let idx = row as usize * self.cols + col as usize;
-        if self.cells[idx].ch != ' ' && self.cells[idx].ch != ch {
-            self.cell_collisions += 1;
-        }
         let underline = self.cells[idx].underline;
         let bg = self.cells[idx].bg;
         self.cells[idx] = Cell {
@@ -433,7 +414,6 @@ impl TtyGrid {
             italic,
             underline,
         };
-        self.chars_placed += 1;
     }
 
     pub fn render_ansi(&mut self) -> String {
@@ -819,22 +799,12 @@ impl SceneVisitor for TtyGrid {
         _kerns: &[(u16, i8)],
         flags: u8,
     ) {
-        self.text_runs += 1;
         if self.mask_depth > 0 {
             return;
         }
         let Ok(text) = std::str::from_utf8(text_utf8) else {
             return;
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        if std::env::var("KS_TTY_COORDS").is_ok() {
-            eprintln!(
-                "run coords={:?} size={:.1} text={:?}",
-                normalized_coords,
-                font_size,
-                text.chars().take(24).collect::<String>()
-            );
-        }
         let (bx, by) = apply(
             &transform,
             start_x_q3 as f32 / Q3_UNITS_PER_PIXEL,
@@ -862,10 +832,8 @@ impl SceneVisitor for TtyGrid {
         _coords: &[i16],
         _t: DecodedTransform,
         _paint: DecodedPaint,
-        glyphs: &[(u32, f32, f32)],
+        _glyphs: &[(u32, f32, f32)],
     ) {
-        self.glyph_runs += 1;
-        self.glyphs_dropped += glyphs.len() as u64;
     }
 
     fn on_push_layer(
@@ -953,16 +921,6 @@ impl SceneVisitor for TtyGrid {
         let Some((x0, y0, x1, y1)) = path_bbox(&t, path) else {
             return;
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        if std::env::var("KS_TTY_FILLS").is_ok() {
-            eprintln!(
-                "fill  {:.0}x{:.0} at ({:.0},{:.0}) rgba=({r},{g},{b},{a})",
-                x1 - x0,
-                y1 - y0,
-                x0,
-                y0
-            );
-        }
         let (vw, vh) = (
             self.cols as f32 * self.cell_w,
             self.rows as f32 * self.cell_h,
@@ -1034,16 +992,6 @@ impl SceneVisitor for TtyGrid {
         let Some((x0, y0, x1, y1)) = path_bbox(&t, path) else {
             return;
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        if std::env::var("KS_TTY_FILLS").is_ok() {
-            eprintln!(
-                "strk  {:.0}x{:.0} at ({:.0},{:.0}) width={stroke_w:.1}",
-                x1 - x0,
-                y1 - y0,
-                x0,
-                y0
-            );
-        }
         if self.take_control(x0, y0, x1, y1) {
             return;
         }
@@ -1081,8 +1029,6 @@ fn grid_dims_ok(cols: u32, rows: u32, cell_w: f32, cell_h: f32) -> bool {
         && (MIN_CELL_PX..=MAX_CELL_PX).contains(&cell_h)
 }
 
-#[cfg(not(feature = "native-host"))]
-#[wasm_bindgen(js_name = "sceneToAnsi")]
 pub fn scene_to_ansi(scene: &[u8], cols: u32, rows: u32, cell_w: f32, cell_h: f32) -> String {
     let Some(mut grid) = decode_grid(scene, cols, rows, cell_w, cell_h) else {
         return String::new();
@@ -1190,136 +1136,6 @@ impl TtyImages {
         grid.set_images(self.images_for(scene));
         crate::paint::scene_decode::decode(scene, &mut grid).ok()?;
         Some(grid)
-    }
-}
-
-#[cfg(not(feature = "native-host"))]
-#[wasm_bindgen]
-#[derive(Default)]
-pub struct TtyRenderer {
-    inner: std::cell::RefCell<TtyImages>,
-    last_placed: std::cell::Cell<u32>,
-    last_missing: std::cell::Cell<u32>,
-    last_collisions: std::cell::Cell<u32>,
-    image_mode: std::cell::Cell<ImageMode>,
-    placements: std::cell::RefCell<Vec<KittyPlacement>>,
-}
-
-#[cfg(not(feature = "native-host"))]
-impl std::panic::RefUnwindSafe for TtyRenderer {}
-
-#[cfg(not(feature = "native-host"))]
-#[wasm_bindgen]
-impl TtyRenderer {
-    #[wasm_bindgen(constructor)]
-    pub fn new() -> TtyRenderer {
-        TtyRenderer::default()
-    }
-
-    #[wasm_bindgen(js_name = "missingImages")]
-    pub fn missing_images(&self, scene: &[u8]) -> Vec<u8> {
-        self.inner.borrow().missing_images(scene)
-    }
-
-    #[wasm_bindgen(js_name = "putResources")]
-    pub fn put_resources(&self, batch: &[u8]) -> u32 {
-        self.inner.borrow_mut().put_resources(batch)
-    }
-
-    #[wasm_bindgen(js_name = "pendingImages")]
-    pub fn pending_images(&self) -> Vec<String> {
-        self.inner.borrow().pending_images()
-    }
-
-    #[wasm_bindgen(js_name = "putImageBytes")]
-    pub fn put_image_bytes(&self, key: &str, bytes: &[u8]) -> u32 {
-        let Ok(parsed) = key.parse::<u64>() else {
-            return 0;
-        };
-        self.inner.borrow_mut().put_image_bytes(parsed, bytes)
-    }
-
-    #[wasm_bindgen(js_name = "abandonImage")]
-    pub fn abandon_image(&self, key: &str) -> u32 {
-        let Ok(parsed) = key.parse::<u64>() else {
-            return 0;
-        };
-        u32::from(self.inner.borrow_mut().abandon_image(parsed))
-    }
-
-    #[wasm_bindgen(js_name = "sceneToAnsi")]
-    pub fn scene_to_ansi(
-        &self,
-        scene: &[u8],
-        cols: u32,
-        rows: u32,
-        cell_w: f32,
-        cell_h: f32,
-    ) -> String {
-        let mut inner = self.inner.borrow_mut();
-        let Some(mut grid) =
-            inner.scene_to_ansi(scene, cols, rows, cell_w, cell_h, self.image_mode.get())
-        else {
-            return String::new();
-        };
-        self.last_placed.set(grid.images_placed);
-        self.last_missing.set(grid.images_missing);
-        self.last_collisions
-            .set(grid.cell_collisions.min(u32::MAX as u64) as u32);
-        *self.placements.borrow_mut() = std::mem::take(&mut grid.placements);
-        grid.render_ansi()
-    }
-
-    #[wasm_bindgen(js_name = "setImageMode")]
-    pub fn set_image_mode(&self, mode: &str) {
-        self.image_mode
-            .set(ImageMode::from_slug(mode).unwrap_or(ImageMode::Halfblocks));
-    }
-
-    #[wasm_bindgen(js_name = "placementMeta")]
-    pub fn placement_meta(&self) -> String {
-        let p = self.placements.borrow();
-        let mut out = String::from("[");
-        for (i, k) in p.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str(&format!(
-                "{{\"col\":{},\"row\":{},\"cols\":{},\"rows\":{},\"key\":\"{}\"}}",
-                k.col, k.row, k.cols, k.rows, k.key
-            ));
-        }
-        out.push(']');
-        out
-    }
-
-    #[wasm_bindgen(js_name = "placementPng")]
-    pub fn placement_png(&self, i: usize) -> Vec<u8> {
-        self.placements
-            .borrow()
-            .get(i)
-            .and_then(KittyPlacement::png)
-            .unwrap_or_default()
-    }
-
-    #[wasm_bindgen(js_name = "placementCount")]
-    pub fn placement_count(&self) -> usize {
-        self.placements.borrow().len()
-    }
-
-    #[wasm_bindgen(js_name = "cellCollisions")]
-    pub fn cell_collisions(&self) -> u32 {
-        self.last_collisions.get()
-    }
-
-    #[wasm_bindgen(js_name = "imagesPlaced")]
-    pub fn images_placed(&self) -> u32 {
-        self.last_placed.get()
-    }
-
-    #[wasm_bindgen(js_name = "imagesMissing")]
-    pub fn images_missing(&self) -> u32 {
-        self.last_missing.get()
     }
 }
 

@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Defines terminal display modes, image handling, and the mode picker.
-#![cfg(test)]
+#![cfg(any(test, feature = "native-host"))]
 
 use crate::tty::ansi::{row_to_ansi, Buffer, Color, Modifier, Rect, Style};
 
@@ -12,16 +12,6 @@ pub enum ImageMode {
     #[default]
     Halfblocks,
     Kitty,
-}
-
-impl ImageMode {
-    pub fn from_slug(s: &str) -> Option<ImageMode> {
-        match s {
-            "halfblocks" => Some(ImageMode::Halfblocks),
-            "kitty" => Some(ImageMode::Kitty),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -124,10 +114,6 @@ impl ModePicker {
     pub fn open(&mut self) {
         self.open = true;
         self.sel = Self::index_of(self.current);
-    }
-
-    pub fn close(&mut self) {
-        self.open = false;
     }
 
     fn commit_mode(&mut self, index: usize) -> PickOutcome {

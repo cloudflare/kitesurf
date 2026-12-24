@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Draws and manages the terminal browser's URL bar, navigation controls, and loading state.
-#![cfg(test)]
+#![cfg(any(test, feature = "native-host"))]
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};

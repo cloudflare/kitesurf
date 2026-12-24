@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Parses terminal keyboard, mouse, and wheel input into page-facing events.
-#![cfg(test)]
+#![cfg(any(test, feature = "native-host"))]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Mods {
