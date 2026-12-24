@@ -82,7 +82,9 @@ impl CompiledPattern {
         steps: &mut Steps,
         scratch: &mut regress::MatchScratch,
     ) -> Option<RegExpMatch> {
-        if let (Some(fast), TextView::Ascii(s)) = (&self.fast, text) {
+        if let (Some(fast), TextView::Ascii(s)) = (&self.fast, text)
+            && fast.prefers_fast(s.len().saturating_sub(start as usize))
+        {
             let range = steps.run(|budget| fast.find_ascii(s.as_bytes(), start as usize, budget))?;
             return Some(self.regress.build_from_scratch(range, &[]));
         }
@@ -146,7 +148,8 @@ impl CompiledPattern {
             vm.heap
                 .strings
                 .with_view(input, false, |text| match (&self.fast, text) {
-                    (Some(fast), TextView::Ascii(s)) => (
+                    (Some(fast), TextView::Ascii(s))
+                        if fast.prefers_fast(s.len().saturating_sub(start as usize)) => (
                         true,
                         steps.run(|budget| {
                             fast.find_ascii(s.as_bytes(), start as usize, budget)
@@ -186,7 +189,8 @@ impl CompiledPattern {
         }
         let mut steps = Steps::of(vm);
         let range = vm.heap.strings.with_view(input, false, |text| match (&self.fast, text) {
-            (Some(fast), TextView::Ascii(s)) => {
+            (Some(fast), TextView::Ascii(s))
+                if fast.prefers_fast(s.len().saturating_sub(start as usize)) => {
                 let found = steps.run(|budget| {
                     fast.find_ascii(s.as_bytes(), start as usize, budget)
                 });
@@ -247,7 +251,9 @@ impl CompiledPattern {
         let mut guard = ScratchGuard::take();
         let scratch = guard.get_mut();
         let result = vm.heap.strings.with_view(input, false, |text| {
-            if let (Some(fast), TextView::Ascii(s)) = (&self.fast, text) {
+            if let (Some(fast), TextView::Ascii(s)) = (&self.fast, text)
+                && fast.prefers_fast(s.len())
+            {
                 let bytes = s.as_bytes();
                 let len = bytes.len();
                 let mut ranges = Vec::new();
@@ -820,7 +826,9 @@ pub(super) fn exec_ascii_cached(handle_u64: u64, text: &str, start: u32, budget:
             entry.used = *tick;
         }
         let limit = *budget;
-        if let Some(fast) = &entry.compiled.fast {
+        if let Some(fast) = &entry.compiled.fast
+            && fast.prefers_fast(text.len().saturating_sub(start as usize))
+        {
             let (found, used, exhausted) = fast.find_ascii(text.as_bytes(), start as usize, limit);
             #[cfg(test)]
             crate::builtins::regexp_cache::add_steps_spent(used);

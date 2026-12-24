@@ -10,6 +10,9 @@ use smallvec::SmallVec;
 
 use crate::parser::RegExpFlags;
 
+mod parse;
+mod simd;
+
 /// 128-bit ASCII byte membership set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct AsciiSet([u64; 2]);
@@ -129,6 +132,10 @@ impl AsciiSet {
         if let Some((a, b)) = self.pair_bytes() {
             return memchr::memchr2(a, b, tail).map(|i| from + i);
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if tail.len() >= 32 {
+            return simd::simd_find_first(self, bytes, from);
+        }
         for (i, &b) in tail.iter().enumerate() {
             if self.contains(b) {
                 return Some(from + i);
@@ -140,6 +147,10 @@ impl AsciiSet {
     #[inline]
     fn find_first_not(&self, bytes: &[u8], from: usize, max_end: usize) -> usize {
         let end = max_end.min(bytes.len());
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if end.saturating_sub(from) >= 32 {
+            return simd::simd_find_first_not(self, bytes, from, end);
+        }
         let mut i = from;
         while i < end && self.contains(bytes[i]) {
             i += 1;
@@ -150,8 +161,22 @@ impl AsciiSet {
 
 #[derive(Debug)]
 enum SeqStep {
-    Literal { bytes: SmallVec<[u8; 8]>, icase: bool },
-    ClassRun { set: AsciiSet, min: u32, max: u32 },
+    Literal {
+        bytes: SmallVec<[u8; 8]>,
+        icase: bool,
+    },
+    ClassRun {
+        set: AsciiSet,
+        min: u32,
+        max: u32,
+    },
+    Group {
+        steps: Box<[SeqStep]>,
+        first_set: AsciiSet,
+        min_len: usize,
+        min: u32,
+        max: u32,
+    },
 }
 
 impl SeqStep {
@@ -164,7 +189,7 @@ impl SeqStep {
                 }
                 s
             }
-            Self::ClassRun { set, .. } => *set,
+            Self::ClassRun { set, .. } | Self::Group { first_set: set, .. } => *set,
         }
     }
 
@@ -172,6 +197,7 @@ impl SeqStep {
         match self {
             Self::Literal { bytes, .. } => bytes.len(),
             Self::ClassRun { min, .. } => *min as usize,
+            Self::Group { min_len, min, .. } => min_len.saturating_mul(*min as usize),
         }
     }
 
@@ -194,6 +220,23 @@ impl SeqStep {
                 let cap = pos.saturating_add(*max as usize);
                 let end = set.find_first_not(bytes, pos, cap);
                 (end - pos >= *min as usize).then_some(end)
+            }
+            Self::Group {
+                steps, min, max, ..
+            } => {
+                let mut cur = pos;
+                let mut count = 0u32;
+                while count < *max {
+                    let Some(next) = match_seq_at(bytes, cur, steps, false, false).0 else {
+                        break;
+                    };
+                    if next <= cur {
+                        break;
+                    }
+                    cur = next;
+                    count += 1;
+                }
+                (count >= *min).then_some(cur)
             }
         }
     }
@@ -277,9 +320,28 @@ fn charge_fuel(scanned: usize, limit: u64) -> (u64, bool) {
 }
 
 impl FastAsciiMatcher {
+    /// Defers long unanchored multi-step or alternation scans to `regress`'s multi-byte anchor.
+    #[inline(always)]
+    pub(super) fn prefers_fast(&self, tail_len: usize) -> bool {
+        if tail_len <= 64 {
+            return true;
+        }
+        match &self.kind {
+            Kind::SingleChar { .. } | Kind::CharClassRun { .. } => true,
+            Kind::DisjointSeq {
+                anchor_start,
+                sticky,
+                multiline,
+                ..
+            } => *sticky || (*anchor_start && !*multiline),
+            Kind::LiteralAlt { sticky, .. } => *sticky,
+        }
+    }
+
     /// Compiles a capture-free ASCII pattern into a fast matcher when zero-backtracking holds.
     pub(super) fn compile(units: &[u16], flags: RegExpFlags) -> Option<Self> {
-        let disallowed = RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS | RegExpFlags::HAS_INDICES;
+        let disallowed =
+            RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS | RegExpFlags::HAS_INDICES;
         if flags.0 & disallowed != 0 || units.is_empty() || units.len() > 512 {
             return None;
         }
@@ -294,10 +356,10 @@ impl FastAsciiMatcher {
         let multiline = flags.0 & RegExpFlags::MULTILINE != 0;
         let dot_all = flags.0 & RegExpFlags::DOT_ALL != 0;
         let sticky = flags.0 & RegExpFlags::STICKY != 0;
-        if let Some(alt) = try_compile_literal_alt(&pat, icase, sticky) {
+        if let Some(alt) = parse::try_compile_literal_alt(&pat, icase, sticky) {
             return Some(Self { kind: alt });
         }
-        compile_seq(&pat, icase, multiline, dot_all, sticky).map(|kind| Self { kind })
+        parse::compile_seq(&pat, icase, multiline, dot_all, sticky).map(|kind| Self { kind })
     }
 
     /// Searches `bytes` from `start` with fuel budget `limit`.
@@ -313,7 +375,9 @@ impl FastAsciiMatcher {
         let max_scan = if limit == u64::MAX {
             bytes.len()
         } else {
-            start.saturating_add((limit.saturating_mul(8)) as usize).min(bytes.len())
+            start
+                .saturating_add((limit.saturating_mul(8)) as usize)
+                .min(bytes.len())
         };
         let (res, furthest) = match &self.kind {
             Kind::SingleChar { set, sticky } => {
@@ -380,7 +444,8 @@ impl FastAsciiMatcher {
         };
         let scanned = furthest.saturating_sub(start);
         let match_work = res.as_ref().map_or(0, |r| usize::from(r.len() >= 2));
-        let (used, exhausted) = charge_fuel(scanned.saturating_add(match_work.saturating_mul(8)), limit);
+        let (used, exhausted) =
+            charge_fuel(scanned.saturating_add(match_work.saturating_mul(8)), limit);
         if exhausted {
             (None, used, true)
         } else {
@@ -495,7 +560,10 @@ fn find_disjoint_seq(
         if sticky || (anchor_start && !multiline) {
             return (None, reached);
         }
-        if let SeqStep::ClassRun { set, max: u32::MAX, .. } = steps[0] {
+        if let SeqStep::ClassRun {
+            set, max: u32::MAX, ..
+        } = steps[0]
+        {
             let end0 = set.find_first_not(bytes, pos, max_scan);
             pos = end0 + 1;
         } else {
@@ -587,359 +655,6 @@ fn next_line_start(bytes: &[u8], from: usize, max_scan: usize) -> Option<usize> 
     Some(from + idx + 1)
 }
 
-fn try_compile_literal_alt(pat: &[u8], icase: bool, sticky: bool) -> Option<Kind> {
-    let mut slice = pat;
-    let word_start = slice.starts_with(b"\\b");
-    if word_start {
-        slice = &slice[2..];
-    }
-    let word_end = slice.ends_with(b"\\b");
-    if word_end {
-        slice = &slice[..slice.len().checked_sub(2)?];
-    }
-    if slice.starts_with(b"(?:") && slice.ends_with(b")") {
-        slice = &slice[3..slice.len() - 1];
-    }
-    if !slice.contains(&b'|') {
-        return None;
-    }
-    let mut alts = Vec::new();
-    let mut first_set = AsciiSet::default();
-    for part in slice.split(|&b| b == b'|') {
-        let lit = parse_plain_literal(part)?;
-        if lit.is_empty() {
-            return None;
-        }
-        first_set.insert_icase(lit[0], icase);
-        alts.push(lit.into_boxed_slice());
-    }
-    if alts.len() < 2 || alts.len() > 64 {
-        return None;
-    }
-    Some(Kind::LiteralAlt {
-        alts: alts.into_boxed_slice(),
-        first_set,
-        word_start,
-        word_end,
-        icase,
-        sticky,
-    })
-}
-
-fn parse_plain_literal(part: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(part.len());
-    let mut i = 0;
-    while i < part.len() {
-        let b = part[i];
-        if b == b'\\' {
-            let esc = *part.get(i + 1)?;
-            out.push(decode_simple_escape(esc)?);
-            i += 2;
-            continue;
-        }
-        if matches!(b, b'^' | b'$' | b'.' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'|') {
-            return None;
-        }
-        out.push(b);
-        i += 1;
-    }
-    Some(out)
-}
-
-fn decode_simple_escape(b: u8) -> Option<u8> {
-    match b {
-        b'n' => Some(b'\n'),
-        b'r' => Some(b'\r'),
-        b't' => Some(b'\t'),
-        b'f' => Some(0x0C),
-        b'v' => Some(0x0B),
-        b'0' => Some(0),
-        b if b.is_ascii_punctuation() => Some(b),
-        _ => None,
-    }
-}
-
-fn compile_seq(
-    mut pat: &[u8],
-    icase: bool,
-    multiline: bool,
-    dot_all: bool,
-    sticky: bool,
-) -> Option<Kind> {
-    let anchor_start = pat.starts_with(b"^");
-    if anchor_start {
-        pat = &pat[1..];
-    }
-    let anchor_end = ends_with_unescaped_dollar(pat);
-    if anchor_end {
-        pat = &pat[..pat.len() - 1];
-    }
-    let steps = parse_steps(pat, icase, dot_all)?;
-    if steps.is_empty() || !is_zero_backtrack(&steps) {
-        return None;
-    }
-    if steps.len() == 1
-        && let SeqStep::ClassRun { set, min, max } = steps[0]
-    {
-        if !anchor_start && !anchor_end && min == 1 && max == 1 {
-            return Some(Kind::SingleChar { set, sticky });
-        }
-        return Some(Kind::CharClassRun {
-            set,
-            min,
-            max,
-            anchor_start,
-            anchor_end,
-            sticky,
-            multiline,
-        });
-    }
-    let first_set = if steps[0].min_len() > 0 {
-        steps[0].first_set()
-    } else {
-        AsciiSet::default()
-    };
-    let min_len = steps.iter().map(SeqStep::min_len).sum();
-    Some(Kind::DisjointSeq {
-        steps: steps.into_boxed_slice(),
-        first_set,
-        min_len,
-        anchor_start,
-        anchor_end,
-        sticky,
-        multiline,
-    })
-}
-
-fn ends_with_unescaped_dollar(pat: &[u8]) -> bool {
-    if !pat.ends_with(b"$") {
-        return false;
-    }
-    let mut slashes = 0usize;
-    for &b in pat[..pat.len() - 1].iter().rev() {
-        if b == b'\\' {
-            slashes += 1;
-        } else {
-            break;
-        }
-    }
-    slashes.is_multiple_of(2)
-}
-
-fn is_zero_backtrack(steps: &[SeqStep]) -> bool {
-    for i in 0..steps.len().saturating_sub(1) {
-        let SeqStep::ClassRun { set, min, max } = steps[i] else {
-            continue;
-        };
-        if min == max {
-            continue;
-        }
-        let next = &steps[i + 1];
-        if next.min_len() == 0 || !set.is_disjoint(&next.first_set()) {
-            return false;
-        }
-    }
-    true
-}
-
-fn parse_steps(pat: &[u8], icase: bool, dot_all: bool) -> Option<SmallVec<[SeqStep; 8]>> {
-    let mut steps = SmallVec::<[SeqStep; 8]>::new();
-    let mut i = 0;
-    while i < pat.len() {
-        let (atom, next_i) = parse_atom(pat, i, icase, dot_all)?;
-        let (min, max, after_q) = parse_quantifier(pat, next_i)?;
-        i = after_q;
-        push_step(&mut steps, atom, min, max, icase)?;
-    }
-    Some(steps)
-}
-
-enum Atom {
-    Byte(u8),
-    Class(AsciiSet),
-}
-
-fn parse_atom(pat: &[u8], i: usize, icase: bool, dot_all: bool) -> Option<(Atom, usize)> {
-    match pat[i] {
-        b'^' | b'$' | b'|' | b'(' | b')' | b'*' | b'+' | b'?' | b'{' | b'}' => None,
-        b'.' => Some((Atom::Class(AsciiSet::dot(dot_all)), i + 1)),
-        b'[' => parse_bracket_class(pat, i + 1, icase),
-        b'\\' => parse_escape_atom(pat, i + 1, icase),
-        b => Some((Atom::Byte(b), i + 1)),
-    }
-}
-
-fn parse_escape_atom(pat: &[u8], i: usize, icase: bool) -> Option<(Atom, usize)> {
-    let b = *pat.get(i)?;
-    let set = match b {
-        b'd' => AsciiSet::digits(),
-        b'D' => {
-            let mut s = AsciiSet::digits();
-            s.invert_ascii();
-            s
-        }
-        b'w' => AsciiSet::word(),
-        b'W' => {
-            let mut s = AsciiSet::word();
-            s.invert_ascii();
-            s
-        }
-        b's' => AsciiSet::space(),
-        b'S' => {
-            let mut s = AsciiSet::space();
-            s.invert_ascii();
-            s
-        }
-        _ => {
-            let decoded = decode_simple_escape(b)?;
-            let _ = icase;
-            return Some((Atom::Byte(decoded), i + 1));
-        }
-    };
-    Some((Atom::Class(set), i + 1))
-}
-
-fn parse_bracket_class(pat: &[u8], mut i: usize, icase: bool) -> Option<(Atom, usize)> {
-    let negated = pat.get(i) == Some(&b'^');
-    if negated {
-        i += 1;
-    }
-    let mut set = AsciiSet::default();
-    let mut prev: Option<u8> = None;
-    let mut in_range = false;
-    while i < pat.len() {
-        let b = pat[i];
-        if b == b']' && !in_range {
-            if negated {
-                set.invert_ascii();
-            }
-            return Some((Atom::Class(set), i + 1));
-        }
-        if b == b'-' && prev.is_some() && !in_range && pat.get(i + 1) != Some(&b']') {
-            in_range = true;
-            i += 1;
-            continue;
-        }
-        let (ch, next_i) = parse_class_item(pat, i, &mut set)?;
-        i = next_i;
-        if in_range {
-            let lo = prev?;
-            let hi = ch?;
-            if lo > hi {
-                return None;
-            }
-            set.insert_range(lo, hi, icase);
-            prev = None;
-            in_range = false;
-        } else if let Some(c) = ch {
-            set.insert_icase(c, icase);
-            prev = Some(c);
-        } else {
-            prev = None;
-        }
-    }
-    None
-}
-
-fn parse_class_item(pat: &[u8], i: usize, set: &mut AsciiSet) -> Option<(Option<u8>, usize)> {
-    if pat[i] != b'\\' {
-        return Some((Some(pat[i]), i + 1));
-    }
-    let b = *pat.get(i + 1)?;
-    match b {
-        b'd' => set.union(AsciiSet::digits()),
-        b'w' => set.union(AsciiSet::word()),
-        b's' => set.union(AsciiSet::space()),
-        b'D' | b'W' | b'S' => return None,
-        _ => return Some((Some(decode_simple_escape(b)?), i + 2)),
-    }
-    Some((None, i + 2))
-}
-
-fn parse_quantifier(pat: &[u8], i: usize) -> Option<(u32, u32, usize)> {
-    let Some(&b) = pat.get(i) else {
-        return Some((1, 1, i));
-    };
-    let (min, max, next) = match b {
-        b'*' => (0, u32::MAX, i + 1),
-        b'+' => (1, u32::MAX, i + 1),
-        b'?' => (0, 1, i + 1),
-        b'{' => parse_brace_quantifier(pat, i + 1)?,
-        _ => return Some((1, 1, i)),
-    };
-    if pat.get(next) == Some(&b'?') {
-        return None;
-    }
-    Some((min, max, next))
-}
-
-fn parse_brace_quantifier(pat: &[u8], mut i: usize) -> Option<(u32, u32, usize)> {
-    let (min, next) = parse_u32(pat, i)?;
-    i = next;
-    match *pat.get(i)? {
-        b'}' => Some((min, min, i + 1)),
-        b',' => {
-            i += 1;
-            if pat.get(i) == Some(&b'}') {
-                return Some((min, u32::MAX, i + 1));
-            }
-            let (max, end) = parse_u32(pat, i)?;
-            if pat.get(end) != Some(&b'}') || max < min {
-                return None;
-            }
-            Some((min, max, end + 1))
-        }
-        _ => None,
-    }
-}
-
-fn parse_u32(pat: &[u8], mut i: usize) -> Option<(u32, usize)> {
-    let start = i;
-    let mut v = 0u32;
-    while let Some(&b) = pat.get(i) {
-        if !b.is_ascii_digit() {
-            break;
-        }
-        v = v.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
-        i += 1;
-    }
-    (i > start).then_some((v, i))
-}
-
-fn push_step(
-    steps: &mut SmallVec<[SeqStep; 8]>,
-    atom: Atom,
-    min: u32,
-    max: u32,
-    icase: bool,
-) -> Option<()> {
-    match atom {
-        Atom::Byte(b) if min == 1 && max == 1 => {
-            if let Some(SeqStep::Literal { bytes, .. }) = steps.last_mut()
-                && bytes.len() < 8
-            {
-                bytes.push(b);
-                return Some(());
-            }
-            let mut bytes = SmallVec::new();
-            bytes.push(b);
-            steps.push(SeqStep::Literal { bytes, icase });
-        }
-        Atom::Byte(b) => {
-            let mut set = AsciiSet::default();
-            set.insert_icase(b, icase);
-            steps.push(SeqStep::ClassRun { set, min, max });
-        }
-        Atom::Class(set) => {
-            if set.is_empty() {
-                return None;
-            }
-            steps.push(SeqStep::ClassRun { set, min, max });
-        }
-    }
-    (steps.len() <= 8).then_some(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -960,7 +675,10 @@ mod tests {
     #[test]
     fn matches_disjoint_seq_anchors_and_icase() {
         let m = compile(r"^[a-z0-9._%+-]+@[a-z0-9.-]+$", RegExpFlags::IGNORE_CASE).expect("c");
-        assert_eq!(m.find_ascii(b"User@Example.COM", 0, u64::MAX).0, Some(0..16));
+        assert_eq!(
+            m.find_ascii(b"User@Example.COM", 0, u64::MAX).0,
+            Some(0..16)
+        );
         assert_eq!(m.find_ascii(b"bad email", 0, u64::MAX).0, None);
         let ml = compile(r"^foo$", RegExpFlags::MULTILINE).expect("c");
         assert_eq!(ml.find_ascii(b"bar\nfoo\nbaz", 0, u64::MAX).0, Some(4..7));
@@ -986,5 +704,21 @@ mod tests {
         assert!(hit.is_none());
         assert!(exhausted);
         assert_eq!(used, 10);
+    }
+
+    #[test]
+    fn matches_non_capturing_groups_with_disjoint_repeats() {
+        let num = compile(r"^[+-]?\d+(?:\.\d+)?$", 0).expect("compile");
+        assert_eq!(num.find_ascii(b"-12.5", 0, u64::MAX).0, Some(0..5));
+        assert_eq!(num.find_ascii(b"+7", 0, u64::MAX).0, Some(0..2));
+        assert_eq!(num.find_ascii(b"12.", 0, u64::MAX).0, None);
+        let host = compile(r"^[a-z0-9]+(?:\.[a-z0-9]+)*$", RegExpFlags::IGNORE_CASE).expect("c");
+        assert_eq!(host.find_ascii(b"A.b.c0", 0, u64::MAX).0, Some(0..6));
+        assert_eq!(host.find_ascii(b"a..b", 0, u64::MAX).0, None);
+    }
+
+    #[test]
+    fn bails_out_on_ambiguous_non_capturing_group_repeat() {
+        assert!(compile(r"(?:a)+a", 0).is_none());
     }
 }
