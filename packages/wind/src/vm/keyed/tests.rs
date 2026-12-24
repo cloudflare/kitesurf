@@ -335,3 +335,156 @@ fn keyed_read_dict_fast_path_handles_own_accessors_deleted_and_elements() {
         ShapeId::DICT
     );
 }
+
+#[test]
+fn dense_array_holes_and_oob_respect_prototypes() {
+    let source = "\
+        function readAt(a, i) { return a[i]; }\
+        const clean = [, 10, , 30];\
+        const sparse = new Array(2000000);\
+        sparse[5] = 50;\
+        const ownAcc = [1, 2];\
+        Object.defineProperty(ownAcc, 0, { get() { return 77; } });\
+        let r1 = [];\
+        for (let k = 0; k < 5; k++) {\
+          r1 = [\
+            String(readAt(clean, 0)), String(readAt(clean, 1)),\
+            String(readAt(clean, 2)), String(readAt(clean, 9)),\
+            String(readAt([], 0)), String(readAt(sparse, 0)),\
+            String(readAt(sparse, 5)), String(readAt(ownAcc, 0)),\
+          ];\
+        }\
+        Array.prototype[0] = 'ap0';\
+        Object.defineProperty(Array.prototype, 2, {\
+          get() { return 'apg2'; }, configurable: true,\
+        });\
+        const r2 = [\
+          String(readAt(clean, 0)), String(readAt(clean, 1)),\
+          String(readAt(clean, 2)), String(readAt(clean, 9)),\
+          String(readAt([], 0)), String(readAt(sparse, 0)),\
+        ];\
+        delete Array.prototype[0];\
+        delete Array.prototype[2];\
+        const r3 = [String(readAt(clean, 0)), String(readAt(clean, 2))];\
+        Object.prototype[0] = 'op0';\
+        Object.defineProperty(Object.prototype, 9, {\
+          get() { return 'opg9'; }, configurable: true,\
+        });\
+        const r4 = [\
+          String(readAt(clean, 0)), String(readAt(clean, 2)),\
+          String(readAt(clean, 9)), String(readAt([], 0)),\
+        ];\
+        delete Object.prototype[0];\
+        delete Object.prototype[9];\
+        Array.prototype[0] = 'preA';\
+        Object.defineProperty(Object.prototype, 2, {\
+          get() { return 'preO'; }, configurable: true,\
+        });\
+        function readCold(a, i) { return a[i]; }\
+        const r5 = [\
+          String(readCold(clean, 0)), String(readCold(clean, 2)),\
+          String(readCold(clean, 9)),\
+        ];\
+        delete Array.prototype[0];\
+        delete Object.prototype[2];\
+        const r6 = [String(readCold(clean, 0)), String(readCold(clean, 2))];\
+        [r1.join(), r2.join(), r3.join(), r4.join(), r5.join(), r6.join()].join('|')";
+    assert_eq!(
+        eval(source),
+        "undefined,10,undefined,undefined,undefined,undefined,50,77|\
+         ap0,10,apg2,undefined,ap0,ap0|undefined,undefined|\
+         op0,undefined,opg9,op0|preA,preO,undefined|undefined,undefined"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        let setup = "const holey = new Array(500); \
+            function probe(start) { let found = 0; \
+              for (let i = start; i < start + 500; i++) \
+                if (holey[i] !== undefined) found++; \
+              return found; } \
+            probe(0)";
+        assert_eq!(engine.eval_script(setup).expect("setup"), "0");
+        let before = engine.realm().vm.atoms.live_len();
+        assert_eq!(engine.eval_script("probe(10000)").expect("probe"), "0");
+        assert_eq!(engine.realm().vm.atoms.live_len(), before);
+    }
+}
+
+#[test]
+fn dense_array_hole_shortcut_skips_exotic_keys_and_receivers() {
+    let source = "\
+        function readAt(a, i) { return a[i]; }\
+        function readPlus(a, i) { return a[i + 1]; }\
+        const arr = [10, , 30];\
+        Array.prototype['-1'] = 'neg';\
+        Array.prototype['1.5'] = 'frac';\
+        Object.prototype[4294967295] = 'maxu32';\
+        const special = [\
+          String(readAt(arr, -1)), String(readAt(arr, 1.5)),\
+          String(readAt(arr, -0)), String(readAt([, 2], -0)),\
+          String(readAt(arr, 4294967295)), String(readPlus(arr, -1.0)),\
+          String(readPlus(arr, 0.0)), String(readPlus(arr, 1.0)),\
+        ];\
+        delete Array.prototype['-1'];\
+        delete Array.prototype['1.5'];\
+        delete Object.prototype[4294967295];\
+        const ta = new Int32Array([4, 5]);\
+        Array.prototype[5] = 'ap5';\
+        Object.prototype[5] = 'op5';\
+        const taRes = [\
+          String(readAt(ta, 0)), String(readAt(ta, 2)),\
+          String(readAt(ta, 5)), String(readAt(ta, -1)),\
+        ];\
+        delete Array.prototype[5];\
+        delete Object.prototype[5];\
+        function argTest(a, b) {\
+          return [String(readAt(arguments, 0)), String(readAt(arguments, 1)),\
+            String(readAt(arguments, 2)), String(readAt(arguments, 5))].join();\
+        }\
+        function argStrict(a, b) {\
+          'use strict';\
+          return [String(readAt(arguments, 0)), String(readAt(arguments, 1)),\
+            String(readAt(arguments, 5))].join();\
+        }\
+        Object.prototype[5] = 'argProto';\
+        const argRes = [argTest(7), argStrict(8)];\
+        delete Object.prototype[5];\
+        const proxied = [, 2];\
+        const proxyLog = [];\
+        Object.setPrototypeOf(proxied, new Proxy({}, {\
+          get(t, k) { proxyLog.push(String(k)); return 'p:' + String(k); },\
+        }));\
+        const proxyRes = [\
+          String(readAt(proxied, 0)), String(readAt(proxied, 1)),\
+          String(readAt(proxied, 4)), proxyLog.join('+'),\
+        ];\
+        const replaced = [, 2, , 4];\
+        Object.setPrototypeOf(replaced, { 0: 'rep0', get 2() { return 'repg2'; } });\
+        const repRes1 = [\
+          String(readAt(replaced, 0)), String(readAt(replaced, 1)),\
+          String(readAt(replaced, 2)), String(readAt(replaced, 5)),\
+        ];\
+        Object.setPrototypeOf(replaced, null);\
+        const repRes2 = [\
+          String(readAt(replaced, 0)), String(readAt(replaced, 1)),\
+          String(readAt(replaced, 5)),\
+        ];\
+        class Sub extends Array {}\
+        const sub = new Sub(3);\
+        sub[1] = 9;\
+        const subClean = [\
+          String(readAt(sub, 0)), String(readAt(sub, 1)), String(readAt(sub, 5)),\
+        ];\
+        Sub.prototype[0] = 'sub0';\
+        const subDirty = [String(readAt(sub, 0)), String(readAt(sub, 2))];\
+        [special.join(), taRes.join(), argRes.join(';'), proxyRes.join(),\
+          repRes1.join(), repRes2.join(), subClean.join(), subDirty.join()].join('|')";
+    assert_eq!(
+        eval(source),
+        "neg,frac,10,undefined,maxu32,10,undefined,30|\
+         4,undefined,undefined,undefined|\
+         7,undefined,undefined,argProto;8,undefined,argProto|\
+         p:0,2,p:4,0+4|rep0,2,repg2,undefined|undefined,2,undefined|\
+         undefined,9,undefined|sub0,undefined"
+    );
+}

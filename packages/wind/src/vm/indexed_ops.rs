@@ -5,7 +5,7 @@
 //! Instructions that do the work of two to four. Numeric code computes an index before nearly
 //! every element, and cuts nearly every sum to 32 bits.
 
-use super::dispatch_cold::{Pin, fast_get_elem_index, fast_set_elem_index};
+use super::dispatch_cold::{Pin, fast_get_elem, fast_get_elem_index, fast_set_elem_index};
 use super::{ExtOutcome, OpResult, Vm, ic, ops};
 use crate::builtins::number_ops::to_int32;
 use crate::compiler::bytecode::{ElemIndex, Opcode, WrapOperand, decode_a, decode_b, decode_c};
@@ -204,7 +204,8 @@ fn read_at(
     index: ElemIndex,
     pc: u32,
 ) -> OpResult {
-    let mut value = ic::get_elem_by_name(vm, object, key);
+    let mut value =
+        fast_get_elem(vm, object, key).unwrap_or_else(|| ic::get_elem_by_name(vm, object, key));
     if value.is_empty() {
         value = value_of!(ic::get_elem_slow(vm, host, object, key, None, pc));
     }

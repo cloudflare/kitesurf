@@ -105,7 +105,7 @@ impl Compiler<'_> {
                 return Ok(());
             }
             ExprKind::Binary { op, left, right } => {
-                let (test, when) = match op {
+                let (mut test, when) = match op {
                     BinaryOp::StrictEq => (CompareTest::StrictEq, when),
                     BinaryOp::StrictNeq => (CompareTest::StrictEq, !when),
                     BinaryOp::Eq => (CompareTest::LooseEq, when),
@@ -116,6 +116,12 @@ impl Compiler<'_> {
                     BinaryOp::Ge => (CompareTest::Ge, when),
                     _ => return self.emit_truth_jump(id, label, when, span),
                 };
+                if test == CompareTest::LooseEq
+                    && self.is_typeof_expr(left)
+                    && self.is_typeof_expr(right)
+                {
+                    test = CompareTest::StrictEq;
+                }
                 if matches!(test, CompareTest::StrictEq | CompareTest::LooseEq)
                     && self.emit_constant_test(test, (left, right), label, when, span)?
                 {
@@ -151,6 +157,16 @@ impl Compiler<'_> {
         }
         self.free_temps(mark);
         Ok(())
+    }
+
+    fn is_typeof_expr(&self, expr: ExprId) -> bool {
+        matches!(
+            self.arena.expr(unwrap_paren(self.arena, expr)).kind,
+            ExprKind::Unary {
+                op: UnaryOp::Typeof,
+                ..
+            }
+        )
     }
 
     /// Returns what `typeof` is asked about in `test`, and the operand for the type that

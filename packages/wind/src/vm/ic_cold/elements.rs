@@ -11,10 +11,22 @@ use crate::vm::dispatch_cold::bool_value;
 /// read to `get_elem_slow`. An `Option` or a result would go through memory.
 #[inline(never)]
 pub(crate) fn get_elem_by_name(vm: &mut Vm, object: Value, key: Value) -> Value {
-    match object.as_object() {
-        Some(id) => crate::vm::keyed::read(vm, id, key),
-        None => crate::vm::fast_ops::string_char(vm, object, key).unwrap_or(Value::EMPTY),
+    let Some(id) = object.as_object() else {
+        return crate::vm::fast_ops::string_char(vm, object, key).unwrap_or(Value::EMPTY);
+    };
+    if key.is_number()
+        && let Some(index) = crate::vm::ic::element_value_to_index(vm, key)
+    {
+        let header = vm.heap.header(id);
+        if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
+            return if crate::vm::ic::inherits_no_index_at(vm, header.proto, index) {
+                Value::UNDEFINED
+            } else {
+                Value::EMPTY
+            };
+        }
     }
+    crate::vm::keyed::read(vm, id, key)
 }
 
 /// Assigns `object[key] = value` when that calls nothing and is allowed. Otherwise it returns
