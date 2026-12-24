@@ -165,18 +165,25 @@ impl Question {
     }
 }
 
+/// Pools for intrinsic widths, kept between calls of one sweep.
+#[derive(Default)]
+struct Widths {
+    grids: Vec<Grid>,
+    table: TableScratch,
+}
+
 #[derive(Default)]
 pub(super) struct Scratch {
     kernel: Grid,
     last: Vec<Option<(Question, bool)>>,
-    grids: Vec<Grid>,
+    widths: Widths,
 }
 
 struct Questions<'s, 'i, 'a, 'r> {
     items: &'s mut Items<'i, 'a, 'r>,
     last: &'s mut [Option<(Question, bool)>],
     parent: ConstraintSpace,
-    grids: &'s mut Vec<Grid>,
+    widths: &'s mut Widths,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -226,6 +233,7 @@ fn widths_for<'a, 'r>(
     sweep: &mut Sweep<'a, 'r>,
     child: Child<'a>,
     space: &ConstraintSpace,
+    table: &mut TableScratch,
 ) -> Option<(f32, f32)> {
     if let Some(size) = super::live::child_widths(sweep, child, space) {
         return Some(size);
@@ -237,10 +245,10 @@ fn widths_for<'a, 'r>(
         let layout = sweep.islands.layout;
         let boxes = layout.boxes;
         let doc = sweep.doc;
-        let mut scratch = TableScratch::default();
+        table.cached = None;
         let mut host = super::table::SweepHost { sweep };
         if let Some(size) =
-            super::table::intrinsic_for(&mut host, boxes, doc, child.id, space, &mut scratch)
+            super::table::intrinsic_for(&mut host, boxes, doc, child.id, space, table)
         {
             return Some((size.min_content, size.max_content));
         }
@@ -253,22 +261,22 @@ fn grid_intrinsic<'a, 'r>(
     sweep: &mut Sweep<'a, 'r>,
     child: Child<'a>,
     space: &ConstraintSpace,
-    grids: &mut Vec<Grid>,
+    widths: &mut Widths,
 ) -> Option<(f32, f32)> {
     let boxes = sweep.islands.layout.boxes;
     let mut kids = Vec::new();
     let count = children(boxes, child.id, &mut kids)?;
-    let mut grid = grids.pop().unwrap_or_default();
+    let mut grid = widths.grids.pop().unwrap_or_default();
     let result = {
         let mut q = GridWidths {
             sweep,
             children: &kids,
             parent: space,
-            grids,
+            widths,
         };
         grid.intrinsic(child.style, count, &mut q)
     };
-    grids.push(grid);
+    widths.grids.push(grid);
     result.ok()
 }
 
@@ -277,31 +285,32 @@ fn intrinsic_widths<'a, 'r>(
     child: Child<'a>,
     block: Option<f32>,
     parent: &ConstraintSpace,
-    grids: &mut Vec<Grid>,
+    widths: &mut Widths,
 ) -> (f32, f32) {
     let space = intrinsic_space(parent, block);
     let boxes: &'a BoxTree = sweep.islands.layout.boxes;
-    let key = (!space.quirks_mode && room_free(boxes, child.id))
-        .then(|| IntrinsicKey::new(child.id, block, &space));
+    let key = (!space.quirks_mode).then(|| IntrinsicKey::new(child.id, block, &space));
     if let Some(key) = key {
-        if let Some(&widths) = sweep.work.intrinsic.get(&key) {
-            return widths;
+        if let Some(&cached) = sweep.work.intrinsic.get(&key) {
+            return cached;
         }
     }
     sweep.records.stats.intrinsic += 1;
-    let widths = if child.node.kind == BoxKind::Grid {
-        grid_intrinsic(sweep, child, &intrinsic_space(parent, None), grids)
+    let result = if child.node.kind == BoxKind::Grid {
+        grid_intrinsic(sweep, child, &intrinsic_space(parent, None), widths)
     } else {
         None
     };
-    let widths = match widths.or_else(|| widths_for(sweep, child, &space)) {
-        Some(widths) => widths,
+    let result = match result.or_else(|| widths_for(sweep, child, &space, &mut widths.table)) {
+        Some(result) => result,
         None => old_widths(sweep, child, &space),
     };
     if let Some(key) = key {
-        sweep.work.intrinsic.insert(key, widths);
+        if room_free(boxes, child.id) {
+            sweep.work.intrinsic.insert(key, result);
+        }
     }
-    widths
+    result
 }
 
 /// The old engine's widths for an item that the sweep cannot measure.
@@ -324,7 +333,7 @@ struct GridWidths<'s, 'a, 'r, 'p> {
     sweep: &'s mut Sweep<'a, 'r>,
     children: &'s [Child<'a>],
     parent: &'p ConstraintSpace,
-    grids: &'s mut Vec<Grid>,
+    widths: &'s mut Widths,
 }
 
 impl ItemSizes for GridWidths<'_, '_, '_, '_> {
@@ -337,7 +346,13 @@ impl ItemSizes for GridWidths<'_, '_, '_, '_> {
     }
 
     fn intrinsic(&mut self, n: usize, block: Option<f32>) -> (f32, f32) {
-        intrinsic_widths(self.sweep, self.children[n], block, self.parent, self.grids)
+        intrinsic_widths(
+            self.sweep,
+            self.children[n],
+            block,
+            self.parent,
+            self.widths,
+        )
     }
 }
 
@@ -363,7 +378,7 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
             self.items.children[n],
             block,
             &self.parent,
-            self.grids,
+            self.widths,
         )
     }
 
@@ -433,7 +448,7 @@ impl Adapter for Scratch {
         let Scratch {
             kernel,
             last,
-            grids,
+            widths,
         } = self;
         last.clear();
         last.resize(count, None);
@@ -448,7 +463,7 @@ impl Adapter for Scratch {
             items,
             last,
             parent,
-            grids,
+            widths,
         };
         let block = kernel
             .run(

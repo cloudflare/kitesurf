@@ -12,7 +12,7 @@ use crate::fc::grid::{
     content_align_offset, content_size, covered, effective_safe, expanded_tracks,
     fit_content_inline, is_flexible, item_row_tracks, logical, logical_margins, offsets, place,
     positions_aligned, relative_offset, resolve_axis, resolve_non_pct, row_span_basis,
-    rows_are_fixed, run_starts, size_tracks, span_size, track_count, track_pct, tracks_from_defs,
+    rows_are_fixed, run_starts, size_tracks, span_size, track_pct, tracks_from_defs,
     tracks_of_runs, Axis, Contribution, Item, ItemSet, OptMargins, Placement, Sizing, Track,
     MAX_TRACKS,
 };
@@ -425,6 +425,13 @@ fn base_at(table: &[[f32; 2]], line: usize, side: usize) -> f32 {
     } else {
         0.0
     }
+}
+
+fn tracks_fixed(tracks: &[Track]) -> bool {
+    !tracks.is_empty()
+        && tracks
+            .iter()
+            .all(|t| matches!(t.min, Sizing::Fixed(_)) && matches!(t.max, Sizing::Fixed(_)))
 }
 
 /// Inline baseline group of an item: line, end side, and the two group values.
@@ -908,15 +915,10 @@ impl Grid {
             bases.col_min,
             cg,
         );
-        let nc = track_count(
-            s.grid_template_columns(),
-            None,
-            bases.inline,
-            bases.col_max,
-            bases.col_min,
-            cg,
-        )
-        .max(area_extent(s, Axis::Columns));
+        let nc = col_defs
+            .len()
+            .min(MAX_TRACKS)
+            .max(area_extent(s, Axis::Columns));
         let row_defs = track_defs(
             s.grid_template_rows(),
             bases.block,
@@ -924,15 +926,10 @@ impl Grid {
             bases.row_min,
             rg,
         );
-        let nr = track_count(
-            s.grid_template_rows(),
-            None,
-            bases.block,
-            bases.row_max,
-            bases.row_min,
-            rg,
-        )
-        .max(area_extent(s, Axis::Rows));
+        let nr = row_defs
+            .len()
+            .min(MAX_TRACKS)
+            .max(area_extent(s, Axis::Rows));
         // Line names matter only to an item that names a line.
         let is_named = (0..count).any(|n| {
             q.style(n).grid_rare().is_some_and(|g| {
@@ -1067,6 +1064,7 @@ impl Grid {
         ctracks: &[Track],
     ) {
         let (mode, dir) = (st.mode, st.dir);
+        let all_fixed = tracks_fixed(ctracks);
         for (n, (item, base)) in self
             .items
             .iter_mut()
@@ -1079,21 +1077,19 @@ impl Grid {
                 .resolve(None)
                 .filter(|v| v.is_finite())
                 .is_some();
-            let fixed_tracks = {
+            let fixed_tracks = (all_fixed && item.x < st.cols_n) || {
                 let columns = covered(ctracks, item.x, item.x.saturating_add(item.col.span));
-                !columns.is_empty()
-                    && ctracks.get(columns).is_some_and(|tracks| {
-                        tracks.iter().all(|t| {
-                            matches!(t.min, Sizing::Fixed(_)) && matches!(t.max, Sizing::Fixed(_))
-                        })
-                    })
+                ctracks.get(columns).is_some_and(tracks_fixed)
             };
-            let (ja, _, _, _) = align_of(c, s);
-            let margin_opts = logical_margins(c.margin, None, mode, dir);
-            let ic = auto_count(margin_opts.inline_start, margin_opts.inline_end);
-            let stretch_fills = ja == AlignValue::Stretch && c.width.is_auto() && ic == 0;
-            let uses_fit = c.width.is_auto() && !stretch_fills;
-            let needs = !preferred && (!fixed_tracks || uses_fit);
+            let needs = !preferred
+                && (!fixed_tracks || {
+                    c.width.is_auto() && {
+                        let (ja, _, _, _) = align_of(c, s);
+                        let margin_opts = logical_margins(c.margin, None, mode, dir);
+                        let ic = auto_count(margin_opts.inline_start, margin_opts.inline_end);
+                        !(ja == AlignValue::Stretch && ic == 0)
+                    }
+                });
             let table = q.is_table(n);
             let (min_content, max_content) = if table || needs {
                 q.intrinsic(n, base)
@@ -1190,31 +1186,33 @@ impl Grid {
         } else {
             st.rg
         };
-        let rows_have_pct = match s.grid_template_rows() {
-            GridTrackList::Tracks(v) => v.iter().any(track_pct),
-            GridTrackList::AutoRepeat {
-                before,
-                repeated,
-                after,
-                ..
-            } => before.iter().chain(repeated).chain(after).any(track_pct),
-            GridTrackList::Subgrid => false,
-        };
-        if st.height.is_none() && rows_have_pct {
-            let basis = Some(content_b);
-            let pct_tracks = st.tracks(s, Axis::Rows, basis);
-            rows = size_tracks(
-                pct_tracks,
-                ItemSet {
-                    items: &self.items,
-                    extra: &[],
-                },
-                Axis::Rows,
-                final_gap_r,
-                basis,
-                false,
-                s.align_content(),
-            );
+        if st.height.is_none() {
+            let rows_have_pct = match s.grid_template_rows() {
+                GridTrackList::Tracks(v) => v.iter().any(track_pct),
+                GridTrackList::AutoRepeat {
+                    before,
+                    repeated,
+                    after,
+                    ..
+                } => before.iter().chain(repeated).chain(after).any(track_pct),
+                GridTrackList::Subgrid => false,
+            };
+            if rows_have_pct {
+                let basis = Some(content_b);
+                let pct_tracks = st.tracks(s, Axis::Rows, basis);
+                rows = size_tracks(
+                    pct_tracks,
+                    ItemSet {
+                        items: &self.items,
+                        extra: &[],
+                    },
+                    Axis::Rows,
+                    final_gap_r,
+                    basis,
+                    false,
+                    s.align_content(),
+                );
+            }
         }
         st.rows = rows;
         st.content_b = content_b;
@@ -1282,6 +1280,7 @@ impl Grid {
         rtracks: &[Track],
     ) -> Result<bool, Refusal> {
         let (mode, dir) = (st.mode, st.dir);
+        let all_fixed = tracks_fixed(rtracks);
         let mut row_used = false;
         let Grid {
             items,
@@ -1294,7 +1293,7 @@ impl Grid {
             let prepared = {
                 let c = q.style(n);
                 let (_, _, aa, _) = align_of(c, s);
-                let row_fixed = rows_are_fixed(item, rtracks);
+                let row_fixed = (all_fixed && item.y < st.rows_n) || rows_are_fixed(item, rtracks);
                 let is_cyclic = axis_value(c, mode, Axis::Rows).has_percentage() && !row_fixed;
                 let aligned =
                     !is_cyclic && matches!(aa, AlignValue::Baseline | AlignValue::LastBaseline);

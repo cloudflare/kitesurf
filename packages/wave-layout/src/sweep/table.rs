@@ -6,7 +6,6 @@
 //! captions of a table, from the style of the table and the answers of `ItemSizes`. It builds
 //! nothing and knows no DOM. The arithmetic is the one of `fc::table` and `fc::table::columns`.
 
-use super::island::preorder;
 use super::walk::nested::copy_at;
 use crate::fc::table::{
     apply_fixed_single_cell, axis_positions, baseline_aligned, box_border_size, caption_extra,
@@ -1254,21 +1253,31 @@ impl TableParts {
             copy_at(&items, *a, table).cmp(&copy_at(&items, *b, table))
         });
         let mut order: Vec<usize> = (0..items.len()).collect();
-        for (counter, id) in preorder(boxes, table).enumerate() {
-            let (mut lo, mut hi) = (0usize, by_id.len());
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let index = copy_at(&by_id, mid, usize::MAX);
-                let known = copy_at(&items, index, table);
-                if known < id {
-                    lo = mid + 1;
-                } else if known > id {
-                    hi = mid;
-                } else {
-                    if let Some(slot) = order.get_mut(index) {
-                        *slot = counter;
-                    }
-                    break;
+        // Walk only this table's own rows, groups and captions, not nested table subtrees.
+        let mut stack = vec![table];
+        let mut counter = 0usize;
+        while let Some(id) = stack.pop() {
+            let Some(node) = boxes.get(id) else {
+                continue;
+            };
+            if id != table && node.parent.is_some() {
+                if let Some(sibling) = node.next_sibling {
+                    stack.push(sibling);
+                }
+            }
+            let mut descend = true;
+            if let Ok(pos) = by_id.binary_search_by_key(&id, |&index| copy_at(&items, index, table))
+            {
+                let index = copy_at(&by_id, pos, usize::MAX);
+                if let Some(slot) = order.get_mut(index) {
+                    *slot = counter;
+                }
+                counter += 1;
+                descend = !matches!(kinds.get(index), Some(Kind::Cell | Kind::Caption));
+            }
+            if descend {
+                if let Some(child) = node.first_child {
+                    stack.push(child);
                 }
             }
         }

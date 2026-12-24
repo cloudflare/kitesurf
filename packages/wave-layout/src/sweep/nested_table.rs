@@ -124,7 +124,6 @@ impl ItemSizes for TableItems<'_, '_> {
             }
         }
     }
-
 }
 
 #[inline(never)]
@@ -350,22 +349,6 @@ impl<'s, 'i, 'a, 'r> Questions<'s, 'i, 'a, 'r> {
             self.caption_basis,
         )
     }
-
-    fn leaf(&mut self, item: usize, inline: f32) -> ConstraintSpace {
-        let (id, padding, border) = self.edges(item);
-        let style = self.child_style(item);
-        let (parent, caption_basis) = (self.parent, self.caption_basis);
-        leaf_space(
-            self.items,
-            style,
-            id,
-            inline,
-            padding,
-            border,
-            parent,
-            caption_basis,
-        )
-    }
 }
 
 impl ItemSizes for Questions<'_, '_, '_, '_> {
@@ -423,8 +406,19 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
     }
 
     fn at(&mut self, item: usize, inline: f32, block: Option<f32>) -> KernelSize {
-        let space = self.leaf(item, inline);
         let (id, padding, border) = self.edges(item);
+        let style = self.child_style(item);
+        let (parent, caption_basis) = (self.parent, self.caption_basis);
+        let space = leaf_space(
+            self.items,
+            style,
+            id,
+            inline,
+            padding,
+            border,
+            parent,
+            caption_basis,
+        );
         let inset = padding[1] + padding[3] + border[1] + border[3];
         let content = (inline - inset).max(0.0);
         let given = Given::new(id, &space, content, block);

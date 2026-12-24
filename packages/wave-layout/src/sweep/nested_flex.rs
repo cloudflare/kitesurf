@@ -185,13 +185,6 @@ fn measure_calc(
 }
 
 impl Answers<'_, '_> {
-    fn measure_space(&self, item: usize, stretch: Option<f32>, kind: Intrinsic) -> ConstraintSpace {
-        let mut space = self.cfg.space.clone();
-        let child = &self.children[item];
-        write_measure_space(&mut space, self.cfg, child, self.ctx.boxes, stretch, kind);
-        space
-    }
-
     fn measure(&mut self, item: usize, kind: Intrinsic, space: &ConstraintSpace) -> (f32, f32) {
         let child = self.children[item];
         let preferred = !self.cfg.is_row && kind == Intrinsic::Preferred && !is_oof(child.style);
@@ -323,15 +316,30 @@ impl ItemSizes for Flex<'_, '_, '_, '_, '_> {
         } = self;
         let (items, cfg, measure) = (&mut **items, &**cfg, measure);
         let measure = measure.get_or_insert_with(|| cfg.space.clone());
-        let child = &items.children[item];
+        let child = items.children[item];
         write_measure_space(
             measure,
             cfg,
-            child,
+            &child,
             items.sweep.islands.layout.boxes,
             stretch,
             kind,
         );
+        let calc = !cfg.is_row
+            && kind == Intrinsic::Preferred
+            && !is_oof(child.style)
+            && matches!(child.style.width, LengthPctAuto::CalcSize { .. });
+        if !calc
+            && matches!(
+                child.node.kind,
+                BoxKind::Flex | BoxKind::Grid | BoxKind::Table | BoxKind::AnonymousTableWrapper
+            )
+        {
+            if let Some(node) = child.node.node_id {
+                let sizes = items.sweep.intrinsic_widths(node, measure);
+                return (sizes.min_content, sizes.max_content);
+            }
+        }
         if let Some(size) = items.widths(item, measure) {
             return size;
         }
