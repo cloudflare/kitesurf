@@ -85,8 +85,8 @@ impl TableHost for SweepHost<'_, '_, '_> {
     }
 }
 
-struct TableItems<'w, 'a, H> {
-    host: &'w mut H,
+struct TableItems<'w, 'a> {
+    host: &'w mut dyn TableHost,
     boxes: &'a BoxTree,
     parts: &'w TableParts,
     fallback: &'a BoxStyle,
@@ -94,7 +94,7 @@ struct TableItems<'w, 'a, H> {
     failed: bool,
 }
 
-impl<H: TableHost> ItemSizes for TableItems<'_, '_, H> {
+impl ItemSizes for TableItems<'_, '_> {
     fn style(&self, item: usize) -> &BoxStyle {
         self.parts
             .items
@@ -125,13 +125,11 @@ impl<H: TableHost> ItemSizes for TableItems<'_, '_, H> {
         }
     }
 
-    fn at(&mut self, _item: usize, _inline: f32, _block: Option<f32>) -> KernelSize {
-        KernelSize::default()
-    }
 }
 
+#[inline(never)]
 pub(in crate::sweep) fn intrinsic_for(
-    host: &mut impl TableHost,
+    host: &mut dyn TableHost,
     boxes: &BoxTree,
     doc: &Document,
     id: BoxId,
@@ -441,18 +439,8 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
                     let sweep = &mut *self.items.sweep;
                     let mut used = resolve(child.style, content, self.parent.pct_block);
                     used.width = content;
-                    used.height = block;
-                    if block.is_some() {
-                        used.min_height = 0.0;
-                        used.max_height = f32::INFINITY;
-                    }
-                    used.edge_left = b[3] + p[3];
-                    used.edge_top = b[0] + p[0];
-                    used.top_parts = (b[0], p[0]);
-                    used.edges_x = p[1] + p[3] + b[1] + b[3];
-                    used.edges_y = p[0] + p[2] + b[0] + b[2];
-                    used.has_top_edge = b[0] != 0.0 || p[0] != 0.0;
-                    used.has_bottom_edge = b[2] != 0.0 || p[2] != 0.0;
+                    used.set_block(block);
+                    used.set_cell_edges(p, b);
                     let style_id = sweep.doc.element(node).and_then(|el| sweep.styles.of(el));
                     let start = sweep.records.mark();
                     let record = style_id
@@ -768,17 +756,7 @@ fn emit(
     ends.clear();
     ends.resize(parts.items.len(), 0);
     let mut sorted = std::mem::take(&mut sweep.work.sorted);
-    sorted.blocks.clear();
-    sorted.paragraphs.clear();
-    sorted.paragraph_overflows.clear();
-    sorted.atomics.clear();
-    sorted.atomic_ranges.clear();
-    sorted.exclusions.clear();
-    sorted.exclusion_ranges.clear();
-    sorted.positioned.clear();
-    sorted.margins.clear();
-    sorted.captions.clear();
-    sorted.borders.clear();
+    sorted.clear();
     let rows_of = &mut scratch.rows_of;
     rows_of.clear();
     rows_of.resize(parts.items.len(), usize::MAX);
@@ -957,28 +935,7 @@ fn emit(
         );
     }
     sweep.records.rollback(start);
-    for block in sorted.blocks.drain(..) {
-        sweep.records.blocks.push(block);
-    }
-    for text in sorted.paragraphs.drain(..) {
-        sweep.records.paragraphs.push(text);
-    }
-    sweep
-        .records
-        .paragraph_overflows
-        .append(&mut sorted.paragraph_overflows);
-    sweep.records.atomics.append(&mut sorted.atomics);
-    sweep
-        .records
-        .atomic_ranges
-        .append(&mut sorted.atomic_ranges);
-    sweep.records.exclusions.append(&mut sorted.exclusions);
-    sweep
-        .records
-        .exclusion_ranges
-        .append(&mut sorted.exclusion_ranges);
-    sweep.records.positioned.append(&mut sorted.positioned);
-    sweep.records.recount_positioned();
+    sorted.commit(&mut sweep.records);
     for (id, border) in scratch.borders.drain(..) {
         sweep.records.borders.insert(id, border);
     }

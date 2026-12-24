@@ -221,7 +221,30 @@ impl Records {
     }
 }
 
+type SavedState = (
+    Vec<crate::sweep::flow::Frame>,
+    Vec<Option<crate::sweep::floats::Floats>>,
+);
+
 impl Sweep<'_, '_> {
+    fn swap_state(&mut self) -> SavedState {
+        let frames = std::mem::replace(&mut self.state.frames, self.pool.pop().unwrap_or_default());
+        let floats = std::mem::replace(
+            &mut self.state.floats,
+            self.float_pool.pop().unwrap_or_default(),
+        );
+        (frames, floats)
+    }
+
+    fn restore_state(&mut self, saved: SavedState) {
+        self.state.frames.clear();
+        self.pool
+            .push(std::mem::replace(&mut self.state.frames, saved.0));
+        self.state.floats.clear();
+        self.float_pool
+            .push(std::mem::replace(&mut self.state.floats, saved.1));
+    }
+
     pub(in crate::sweep) fn inline_block(&mut self, node: NodeId, style: Option<u32>) {
         if self.depth != 0
             || !style
@@ -318,11 +341,7 @@ impl Sweep<'_, '_> {
     ) -> Result<u32, String> {
         let mark = self.records.mark();
         let open = self.work.open.len();
-        let saved = std::mem::replace(&mut self.state.frames, self.pool.pop().unwrap_or_default());
-        let saved_floats = std::mem::replace(
-            &mut self.state.floats,
-            self.float_pool.pop().unwrap_or_default(),
-        );
+        let saved = self.swap_state();
         self.depth += 1;
         let index = self.build_frame(node, style, used, parent, true);
         self.state.frames[index].flags |= FRAME_PLACED;
@@ -348,12 +367,7 @@ impl Sweep<'_, '_> {
         }
         self.depth -= 1;
         self.work.open.truncate(open);
-        self.state.frames.clear();
-        self.pool
-            .push(std::mem::replace(&mut self.state.frames, saved));
-        self.state.floats.clear();
-        self.float_pool
-            .push(std::mem::replace(&mut self.state.floats, saved_floats));
+        self.restore_state(saved);
         if let Some(reason) = self.refusal.take() {
             self.records.rollback(mark);
             return Err(reason.key());
@@ -618,6 +632,43 @@ struct Sorted {
     borders: RecordList<PhysicalEdges>,
 }
 
+impl Sorted {
+    fn clear(&mut self) {
+        self.blocks.clear();
+        self.paragraphs.clear();
+        self.paragraph_overflows.clear();
+        self.atomics.clear();
+        self.atomic_ranges.clear();
+        self.exclusions.clear();
+        self.exclusion_ranges.clear();
+        self.positioned.clear();
+        self.margins.clear();
+        self.captions.clear();
+        self.borders.clear();
+    }
+
+    fn commit(&mut self, records: &mut Records) {
+        for block in self.blocks.drain(..) {
+            records.blocks.push(block);
+        }
+        for text in self.paragraphs.drain(..) {
+            records.paragraphs.push(text);
+        }
+        records
+            .paragraph_overflows
+            .append(&mut self.paragraph_overflows);
+        records.atomics.append(&mut self.atomics);
+        records.atomic_ranges.append(&mut self.atomic_ranges);
+        records.exclusions.append(&mut self.exclusions);
+        records.exclusion_ranges.append(&mut self.exclusion_ranges);
+        records.positioned.append(&mut self.positioned);
+        records.recount_positioned();
+        records.margins.append(&mut self.margins);
+        records.captions.append(&mut self.captions);
+        records.borders.append(&mut self.borders);
+    }
+}
+
 impl Records {
     fn note_dead(&mut self, at: u32) {
         self.first_dead = Some(self.first_dead.map_or(at, |first| first.min(at)));
@@ -731,17 +782,7 @@ impl Records {
         if ordered && next == self.blocks.len() {
             return Some(());
         }
-        sorted.blocks.clear();
-        sorted.paragraphs.clear();
-        sorted.paragraph_overflows.clear();
-        sorted.atomics.clear();
-        sorted.atomic_ranges.clear();
-        sorted.exclusions.clear();
-        sorted.exclusion_ranges.clear();
-        sorted.positioned.clear();
-        sorted.margins.clear();
-        sorted.captions.clear();
-        sorted.borders.clear();
+        sorted.clear();
         for item in live.iter().flatten() {
             let base = start.block + sorted.blocks.len() as u32;
             let paragraph = start.paragraph + sorted.paragraphs.len() as u32;
@@ -755,23 +796,7 @@ impl Records {
             )?;
         }
         self.rollback(start);
-        for block in sorted.blocks.drain(..) {
-            self.blocks.push(block);
-        }
-        for text in sorted.paragraphs.drain(..) {
-            self.paragraphs.push(text);
-        }
-        self.paragraph_overflows
-            .append(&mut sorted.paragraph_overflows);
-        self.atomics.append(&mut sorted.atomics);
-        self.atomic_ranges.append(&mut sorted.atomic_ranges);
-        self.exclusions.append(&mut sorted.exclusions);
-        self.exclusion_ranges.append(&mut sorted.exclusion_ranges);
-        self.positioned.append(&mut sorted.positioned);
-        self.recount_positioned();
-        self.margins.append(&mut sorted.margins);
-        self.captions.append(&mut sorted.captions);
-        self.borders.append(&mut sorted.borders);
+        sorted.commit(self);
         Some(())
     }
 }
@@ -987,10 +1012,8 @@ impl Items<'_, '_, '_> {
         sweep.records.stats.layout(child.id);
         let mut used = resolve(child.style, basis, space.pct_block);
         used.width = inline;
-        used.height = block;
+        used.set_block(block);
         if block.is_some() {
-            used.min_height = 0.0;
-            used.max_height = f32::INFINITY;
             used.pct_height = block;
         }
         let trial = std::mem::replace(&mut sweep.work.trial, !final_place);
@@ -1023,6 +1046,7 @@ impl Items<'_, '_, '_> {
 
     /// The last layout of container `i`, when the block size it is given is the one it had by
     /// itself. Such a size leaves its rows and lines nothing to stretch into.
+    #[inline(never)]
     fn natural(
         &mut self,
         i: usize,
@@ -1149,6 +1173,7 @@ impl<'a> Sweep<'a, '_> {
         reads
     }
 
+    #[inline(never)]
     fn item(
         &mut self,
         child: Child<'a>,
@@ -1237,13 +1262,7 @@ impl<'a> Sweep<'a, '_> {
                 .style
                 .padding()
                 .map(|v| v.resolve_or_zero(Some(basis)).max(0.0));
-            used.edge_left = b[3] + p[3];
-            used.edge_top = b[0] + p[0];
-            used.top_parts = (b[0], p[0]);
-            used.edges_x = p[1] + p[3] + b[1] + b[3];
-            used.edges_y = p[0] + p[2] + b[0] + b[2];
-            used.has_top_edge = b[0] != 0.0 || p[0] != 0.0;
-            used.has_bottom_edge = b[2] != 0.0 || p[2] != 0.0;
+            used.set_cell_edges(p, b);
         }
         Ok(used)
     }
@@ -1394,11 +1413,7 @@ impl<'a> Sweep<'a, '_> {
         let next = last.and_then(|last| self.after(container, last, false));
         let mark = self.records.mark();
         let open = self.work.open.len();
-        let saved = std::mem::replace(&mut self.state.frames, self.pool.pop().unwrap_or_default());
-        let saved_floats = std::mem::replace(
-            &mut self.state.floats,
-            self.float_pool.pop().unwrap_or_default(),
-        );
+        let saved = self.swap_state();
         self.depth += 1;
         let index = self.build_frame(container, style, used, parent, true);
         let record = self.state.frames[index].record;
@@ -1413,12 +1428,7 @@ impl<'a> Sweep<'a, '_> {
         let frame = ok.then(|| self.state.frames.pop()).flatten();
         self.depth -= 1;
         self.work.open.truncate(open);
-        self.state.frames.clear();
-        self.pool
-            .push(std::mem::replace(&mut self.state.frames, saved));
-        self.state.floats.clear();
-        self.float_pool
-            .push(std::mem::replace(&mut self.state.floats, saved_floats));
+        self.restore_state(saved);
         let Some(frame) = frame else {
             self.records.rollback(mark);
             return Err("anonymous".to_string());
@@ -1443,11 +1453,7 @@ impl<'a> Sweep<'a, '_> {
     ) -> Result<u32, String> {
         let mark = self.records.mark();
         let open = self.work.open.len();
-        let saved = std::mem::replace(&mut self.state.frames, self.pool.pop().unwrap_or_default());
-        let saved_floats = std::mem::replace(
-            &mut self.state.floats,
-            self.float_pool.pop().unwrap_or_default(),
-        );
+        let saved = self.swap_state();
         let is_bfc = self.is_bfc(node, self.styles.get(style).flags);
         let index = self.build_frame(node, style, used, NO_RECORD, is_bfc);
         if !self.state.frames[index].has(crate::sweep::flow::FRAME_TOP_OPEN) {
@@ -1464,12 +1470,7 @@ impl<'a> Sweep<'a, '_> {
             }
         }
         self.work.open.truncate(open);
-        self.state.frames.clear();
-        self.pool
-            .push(std::mem::replace(&mut self.state.frames, saved));
-        self.state.floats.clear();
-        self.float_pool
-            .push(std::mem::replace(&mut self.state.floats, saved_floats));
+        self.restore_state(saved);
         if let Some(reason) = self.refusal.take() {
             self.records.rollback(mark);
             return Err(reason.key());

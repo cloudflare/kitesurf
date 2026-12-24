@@ -604,6 +604,7 @@ impl<'a> Walker<'a> {
     }
 
     #[inline(never)]
+    #[inline(never)]
     fn eval_content(
         &mut self,
         style: &BoxStyle,

@@ -40,6 +40,7 @@ pub(super) struct Full<'a, 'b> {
     pub(super) is_atomic: IsAtomic<'b>,
 }
 /// Measure the content widths of a paragraph. `None` means it holds a box of its own.
+#[inline(never)]
 pub(super) fn widths(
     quick: &mut Quick,
     text: &mut TextContext,

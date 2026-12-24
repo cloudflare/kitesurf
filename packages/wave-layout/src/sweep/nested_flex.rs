@@ -32,27 +32,10 @@ pub(in crate::sweep) struct Answers<'a, 'b> {
     pub store: &'a mut WidthStore,
     pub children: &'a [Child<'a>],
     pub cfg: &'a Cfg<'a>,
-    pub intrinsic: usize,
-    pub at: usize,
 }
 
-impl ItemSizes for Answers<'_, '_> {
-    fn style(&self, item: usize) -> &BoxStyle {
-        self.children[item].style
-    }
-
-    fn info(&self, item: usize) -> ItemInfo {
-        self.children[item].info(self.ctx.boxes)
-    }
-
-    fn intrinsic(&mut self, item: usize, stretch: Option<f32>, kind: Intrinsic) -> (f32, f32) {
-        self.intrinsic += 1;
-        let space = self.measure_space(item, stretch, kind);
-        self.measure(item, kind, &space)
-    }
-
+impl Answers<'_, '_> {
     fn at(&mut self, item: usize, inline: f32, block: Option<f32>) -> ItemSize {
-        self.at += 1;
         let space = self.item_space(item, inline, block);
         super::probe(self.ctx, self.children[item], &space).size
     }
@@ -277,8 +260,6 @@ impl Flex<'_, '_, '_, '_, '_> {
             store,
             children: self.items.children,
             cfg: self.cfg,
-            intrinsic: 0,
-            at: 0,
         })
     }
 }
@@ -360,8 +341,6 @@ impl ItemSizes for Flex<'_, '_, '_, '_, '_> {
             store,
             children: items.children,
             cfg,
-            intrinsic: 0,
-            at: 0,
         };
         answers.measure(item, kind, measure)
     }

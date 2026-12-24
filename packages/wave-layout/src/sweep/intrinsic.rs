@@ -666,6 +666,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         Ok((min, max))
     }
 
+    #[inline(never)]
     fn collect_atomics(
         &mut self,
         nodes: &[NodeId],

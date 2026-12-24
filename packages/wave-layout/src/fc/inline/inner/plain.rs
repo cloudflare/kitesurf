@@ -573,6 +573,7 @@ impl<'t> LineFinder<'t> {
 
     /// The min-content and max-content widths of the paragraph `find` lays out. `None` means
     /// that the quick path refused it.
+    #[inline(never)]
     pub(crate) fn widths(
         &mut self,
         request: super::widths::Request<'_, '_>,

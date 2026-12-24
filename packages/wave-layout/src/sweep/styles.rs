@@ -523,8 +523,8 @@ fn size_key(style: &BoxStyle) -> Option<&'static str> {
     })
 }
 
-/// A condition on the style that keeps the sweep from laying out a block itself.
-fn style_key(style: &BoxStyle) -> Option<&'static str> {
+/// Conditions that keep both a block and a nested block from being laid out here.
+fn shared_style_key(style: &BoxStyle) -> Option<&'static str> {
     if style.is_multicol() {
         return Some("multicol");
     }
@@ -537,13 +537,14 @@ fn style_key(style: &BoxStyle) -> Option<&'static str> {
     if style.aspect_ratio().is_some() {
         return Some("aspect");
     }
-    if style.spans_columns() {
-        return Some("spans");
-    }
-    if style.content_image() {
-        return Some("image");
-    }
     None
+}
+
+/// A condition on the style that keeps the sweep from laying out a block itself.
+fn style_key(style: &BoxStyle) -> Option<&'static str> {
+    shared_style_key(style)
+        .or_else(|| style.spans_columns().then_some("spans"))
+        .or_else(|| style.content_image().then_some("image"))
 }
 
 /// The condition that keeps a block in flow from being a plain block, for the counts.
@@ -612,19 +613,7 @@ pub(super) fn nested_key(style: &BoxStyle) -> Option<&'static str> {
     if let Some(key) = late_key(style) {
         return Some(key);
     }
-    if style.is_multicol() {
-        return Some("multicol");
-    }
-    if style.writing_mode.is_vertical() {
-        return Some("vertical");
-    }
-    if style.skips_contents() {
-        return Some("skips");
-    }
-    if style.aspect_ratio().is_some() {
-        return Some("aspect");
-    }
-    None
+    shared_style_key(style)
 }
 
 /// The condition in an inline element that makes the sweep leave the lines to the old engine.

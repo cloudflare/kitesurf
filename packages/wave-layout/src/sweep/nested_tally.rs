@@ -44,13 +44,35 @@ pub(in crate::sweep) struct Tally {
     old: BTreeMap<String, [u32; 2]>,
 }
 
-/// How often the boxes of one kind were laid out.
-#[derive(Debug, Default)]
-struct Repeats {
-    boxes: u32,
-    again: u32,
-    /// Boxes laid out twice, three times and more often.
-    times: [u32; 3],
+fn push_u64(out: &mut String, mut value: u64) {
+    if value == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut at = buf.len();
+    while value > 0 {
+        at -= 1;
+        buf[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    out.push_str(std::str::from_utf8(&buf[at..]).unwrap_or(""));
+}
+
+fn push_field(out: &mut String, name: &str, value: u64) {
+    out.push_str(name);
+    push_u64(out, value);
+}
+
+fn push_numbers(out: &mut String, values: &[u32]) {
+    out.push('[');
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        push_u64(out, u64::from(*value));
+    }
+    out.push(']');
 }
 
 fn boxes_below(boxes: &BoxTree, root: BoxId) -> u32 {
@@ -117,7 +139,7 @@ impl Records {
                 hidden += root.map_or(0, |id| boxes_below(old.boxes, id) - 1);
             }
         }
-        let mut kinds: BTreeMap<String, Repeats> = BTreeMap::new();
+        let mut kinds: Vec<(String, [u32; 5])> = Vec::new();
         for (&(node, part), &count) in &again {
             let kind = old.box_id(node).and_then(|id| old.boxes.get(id));
             let name = match kind {
@@ -126,30 +148,58 @@ impl Records {
             };
             let kept = live.get(&(node, part)).copied().unwrap_or(0);
             let count = count.max(0) as u32;
-            let entry = kinds.entry(name).or_default();
-            entry.boxes += kept;
-            entry.again += count;
+            let index = match kinds.iter().position(|(known, _)| known == &name) {
+                Some(index) => index,
+                None => {
+                    kinds.push((name, [0; 5]));
+                    kinds.len() - 1
+                }
+            };
+            let entry = &mut kinds[index].1;
+            entry[0] += kept;
+            entry[1] += count;
             if let Some(more) = (count + kept.min(1)).checked_sub(2) {
-                entry.times[more.min(2) as usize] += 1;
+                entry[2 + more.min(2) as usize] += 1;
+            }
+        }
+        for i in 1..kinds.len() {
+            let mut j = i;
+            while j > 0 && kinds[j - 1].0 > kinds[j].0 {
+                kinds.swap(j - 1, j);
+                j -= 1;
             }
         }
         let kept: u32 = live.values().sum();
-        let again: u32 = kinds.values().map(|kind| kind.again).sum();
-        let kinds: BTreeMap<_, _> = kinds
-            .iter()
-            .map(|(name, kind)| {
-                let [two, three, more] = kind.times;
-                (name, [kind.boxes, kind.again, two, three, more])
-            })
-            .collect();
-        format!(
-            ",\"kept\":{kept},\"again\":{again},\"written\":{},\"hidden\":{hidden},\
-             \"copiedRecords\":{},\"copiedBytes\":{},\"kinds\":{kinds:?},\"old\":{:?}",
-            kept + again + tally.copied_records,
-            tally.copied_records,
-            tally.copied_bytes,
-            tally.old,
-        )
+        let again: u32 = kinds.iter().map(|(_, kind)| kind[1]).sum();
+        let mut out = String::new();
+        push_field(&mut out, ",\"kept\":", u64::from(kept));
+        push_field(&mut out, ",\"again\":", u64::from(again));
+        push_field(&mut out, ",\"written\":", u64::from(kept + again + tally.copied_records));
+        push_field(&mut out, ",\"hidden\":", u64::from(hidden));
+        push_field(&mut out, ",\"copiedRecords\":", u64::from(tally.copied_records));
+        push_field(&mut out, ",\"copiedBytes\":", u64::from(tally.copied_bytes));
+        out.push_str(",\"kinds\":{");
+        for (i, (name, values)) in kinds.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(name);
+            out.push_str("\":");
+            push_numbers(&mut out, values);
+        }
+        out.push_str("},\"old\":{");
+        for (i, (name, values)) in tally.old.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(name);
+            out.push_str("\":");
+            push_numbers(&mut out, values);
+        }
+        out.push('}');
+        out
     }
 }
 

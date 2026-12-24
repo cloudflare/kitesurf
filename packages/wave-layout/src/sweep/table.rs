@@ -42,7 +42,9 @@ pub(super) struct ItemSize {
 pub(super) trait ItemSizes {
     fn style(&self, item: usize) -> &BoxStyle;
     fn intrinsic(&mut self, item: usize) -> (f32, f32);
-    fn at(&mut self, item: usize, inline: f32, block: Option<f32>) -> ItemSize;
+    fn at(&mut self, _item: usize, _inline: f32, _block: Option<f32>) -> ItemSize {
+        ItemSize::default()
+    }
 }
 
 /// One cell of the grid, with the item that answers for it.

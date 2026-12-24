@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 
+use crate::box_tree::BoxKind;
 use crate::fc::grid::shared_baselines::inline_baseline_group;
 use crate::fc::grid::{
     add, apply_auto_fit_collapse, area_extent, auto_count, auto_margins, auto_repeat_iterations,
@@ -50,25 +51,36 @@ pub(super) struct ItemSize {
 }
 pub(super) trait ItemSizes {
     fn style(&self, item: usize) -> &BoxStyle;
-    fn is_replaced(&self, item: usize) -> bool;
-    fn is_table(&self, item: usize) -> bool;
-    fn is_grid(&self, item: usize) -> bool;
-    fn reads_height(&self, item: usize) -> bool;
+    fn kind(&self, item: usize) -> BoxKind;
+    fn is_replaced(&self, item: usize) -> bool {
+        self.kind(item) == BoxKind::Replaced
+    }
+    fn is_table(&self, item: usize) -> bool {
+        matches!(self.kind(item), BoxKind::Table | BoxKind::AnonymousTableWrapper)
+    }
+    fn is_grid(&self, item: usize) -> bool {
+        self.kind(item) == BoxKind::Grid
+    }
+    fn reads_height(&self, _item: usize) -> bool {
+        false
+    }
     /// Intrinsic content sizes with the percentage block basis the old contribution uses.
     fn intrinsic(&mut self, item: usize, block: Option<f32>) -> (f32, f32);
     /// Widest content max-content of a table item, when the caller can measure it.
-    fn table_widest(&mut self, _item: usize, _block: Option<f32>) -> Option<f32> {
-        None
+    fn table_widest(&mut self, item: usize, block: Option<f32>) -> Option<f32> {
+        if self.is_table(item) { Some(self.intrinsic(item, block).1) } else { None }
     }
     /// Layout at a content inline size, grid area, content block size and whether it is definite.
     fn at(
         &mut self,
-        item: usize,
-        inline: f32,
-        area: (f32, f32),
-        block: Option<f32>,
-        block_definite: bool,
-    ) -> Option<ItemSize>;
+        _item: usize,
+        _inline: f32,
+        _area: (f32, f32),
+        _block: Option<f32>,
+        _block_definite: bool,
+    ) -> Option<ItemSize> {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -784,6 +796,7 @@ fn item_box(
 }
 
 impl Grid {
+    #[inline(never)]
     pub(super) fn run(
         &mut self,
         s: &BoxStyle,
@@ -794,15 +807,16 @@ impl Grid {
         count: usize,
         q: &mut impl ItemSizes,
     ) -> Result<f32, Refusal> {
-        let mut st = self.place_items(s, width, height, count, q)?;
-        self.size_columns(&mut st, s, q);
-        self.size_rows(&mut st, s, q, min_b, max_b)?;
-        self.align_items(&mut st, s, q)?;
+        let mut st = self.place_items(s, width, height, count, &mut *q)?;
+        self.size_columns(&mut st, s, &mut *q);
+        self.size_rows(&mut st, s, &mut *q, min_b, max_b)?;
+        self.align_items(&mut st, s, &mut *q)?;
         self.apply_baselines(&st);
         self.finish(&st);
         Ok(st.content_b)
     }
 
+    #[inline(never)]
     fn place_items<'s>(
         &mut self,
         s: &'s BoxStyle,
@@ -820,7 +834,7 @@ impl Grid {
             row_max: height,
             row_min: None,
         };
-        let mut st = self.place(s, count, q, &bases, false)?;
+        let mut st = self.place(s, count, &mut *q, &bases, false)?;
         if let Some(n) = collapse_auto_fit(
             &mut self.items,
             s.grid_template_columns(),
@@ -844,11 +858,12 @@ impl Grid {
     }
 
     /// Check the container, place its items and build its track definitions.
+    #[inline(never)]
     fn place<'s>(
         &mut self,
         s: &'s BoxStyle,
         count: usize,
-        q: &mut impl ItemSizes,
+        q: &mut dyn ItemSizes,
         bases: &Bases,
         intrinsic: bool,
     ) -> Result<State<'s>, Refusal> {
@@ -956,15 +971,16 @@ impl Grid {
     }
 
     /// Min-content and max-content inline size of the container, without a layout.
+    #[inline(never)]
     pub(super) fn intrinsic(
         &mut self,
         s: &BoxStyle,
         count: usize,
-        q: &mut impl ItemSizes,
+        q: &mut dyn ItemSizes,
     ) -> Result<(f32, f32), Refusal> {
         check(s, true)?;
         let ib = intrinsic_bases(s);
-        let mut st = self.place(s, count, q, &ib.bases, true)?;
+        let mut st = self.place(s, count, &mut *q, &ib.bases, true)?;
         st.find_runs(s, &self.items);
         for n in 0..self.items.len() {
             let (ja, _, _, _) = align_of(q.style(n), s);
@@ -1019,11 +1035,12 @@ impl Grid {
     }
 
     /// Fill each item's column contribution; fixed-size items ask no intrinsic size.
+    #[inline(never)]
     fn column_contributions(
         &mut self,
         st: &State,
         s: &BoxStyle,
-        q: &mut impl ItemSizes,
+        q: &mut dyn ItemSizes,
         ctracks: &[Track],
     ) {
         let (mode, dir) = (st.mode, st.dir);
@@ -1063,9 +1080,10 @@ impl Grid {
     }
 
     /// Size the columns from the item contributions and inline baselines.
+    #[inline(never)]
     fn size_columns(&mut self, st: &mut State, s: &BoxStyle, q: &mut impl ItemSizes) {
         let ctracks = st.tracks(s, Axis::Columns, Some(st.width));
-        self.column_contributions(st, s, q, &ctracks);
+        self.column_contributions(st, s, &mut *q, &ctracks);
         self.trials.clear();
         self.trials.resize(self.items.len(), None);
         self.inline_baselines(s, q, st.mode, st.dir);
@@ -1119,6 +1137,7 @@ impl Grid {
     }
 
     /// Size the rows from item trials, row baselines and percentage rows.
+    #[inline(never)]
     fn size_rows(
         &mut self,
         st: &mut State,
@@ -1128,9 +1147,9 @@ impl Grid {
         max_b: f32,
     ) -> Result<(), Refusal> {
         let rtracks = st.tracks(s, Axis::Rows, st.height);
-        let row_used = self.try_items(st, s, q, &rtracks)?;
+        let row_used = self.try_items(st, s, &mut *q, &rtracks)?;
         if row_used {
-            self.row_baselines(st, s, q, &rtracks);
+            self.row_baselines(st, s, &mut *q, &rtracks);
         }
         let mut rows = self.sized_rows(st, s, rtracks, min_b, max_b);
         let auto_b = rows.iter().sum::<f32>() + st.rg * rows.len().saturating_sub(1) as f32;
@@ -1223,6 +1242,7 @@ impl Grid {
     }
 
     /// Trial each item at its column area size and collect its row baseline group.
+    #[inline(never)]
     fn try_items(
         &mut self,
         st: &State,
@@ -1348,6 +1368,7 @@ impl Grid {
     }
 
     /// Place every item inside its grid area at its final size.
+    #[inline(never)]
     fn align_items(
         &mut self,
         st: &mut State,
@@ -1377,7 +1398,7 @@ impl Grid {
             st.dir,
         );
         for n in 0..self.items.len() {
-            let laid = self.align_item(st, s, q, n)?;
+            let laid = self.align_item(st, s, &mut *q, n)?;
             self.laid.push(laid);
         }
         Ok(())

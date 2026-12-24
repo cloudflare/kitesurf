@@ -44,6 +44,26 @@ pub(super) struct Used {
     pub(super) shift: (f32, f32),
 }
 
+impl Used {
+    pub(super) fn set_block(&mut self, block: Option<f32>) {
+        self.height = block;
+        if block.is_some() {
+            self.min_height = 0.0;
+            self.max_height = f32::INFINITY;
+        }
+    }
+
+    pub(super) fn set_cell_edges(&mut self, padding: [f32; 4], border: [f32; 4]) {
+        self.edge_left = border[3] + padding[3];
+        self.edge_top = border[0] + padding[0];
+        self.top_parts = (border[0], padding[0]);
+        self.edges_x = padding[1] + padding[3] + border[1] + border[3];
+        self.edges_y = padding[0] + padding[2] + border[0] + border[2];
+        self.has_top_edge = border[0] != 0.0 || padding[0] != 0.0;
+        self.has_bottom_edge = border[2] != 0.0 || padding[2] != 0.0;
+    }
+}
+
 /// Resolve a length bound to the content box. `edges` is zero for content-box sizing.
 fn bound(value: LengthPctAuto, basis: Option<f32>, edges: f32) -> Option<f32> {
     value.resolve(basis).map(|value| (value - edges).max(0.0))

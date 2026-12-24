@@ -58,23 +58,8 @@ impl ItemSizes for WalkGridWidths<'_, '_, '_, '_, '_, '_, '_> {
         self.children[n].style
     }
 
-    fn is_replaced(&self, n: usize) -> bool {
-        self.children[n].node.kind == BoxKind::Replaced
-    }
-
-    fn is_table(&self, n: usize) -> bool {
-        matches!(
-            self.children[n].node.kind,
-            BoxKind::Table | BoxKind::AnonymousTableWrapper
-        )
-    }
-
-    fn is_grid(&self, n: usize) -> bool {
-        self.children[n].node.kind == BoxKind::Grid
-    }
-
-    fn reads_height(&self, _n: usize) -> bool {
-        false
+    fn kind(&self, n: usize) -> BoxKind {
+        self.children[n].node.kind
     }
 
     fn intrinsic(&mut self, n: usize, block: Option<f32>) -> (f32, f32) {
@@ -91,27 +76,9 @@ impl ItemSizes for WalkGridWidths<'_, '_, '_, '_, '_, '_, '_> {
             }
         }
     }
-
-    fn table_widest(&mut self, n: usize, block: Option<f32>) -> Option<f32> {
-        if self.is_table(n) {
-            Some(self.intrinsic(n, block).1)
-        } else {
-            None
-        }
-    }
-
-    fn at(
-        &mut self,
-        _n: usize,
-        _inline: f32,
-        _area: (f32, f32),
-        _block: Option<f32>,
-        _block_definite: bool,
-    ) -> Option<GridSize> {
-        None
-    }
 }
 
+#[inline(never)]
 fn grid_intrinsic_in<'a, 's, 'f, 'c, 'd>(
     walk: &mut intrinsic::Walk<'a, 's, 'f, 'c, 'd>,
     node: wave_dom::NodeId,
@@ -254,6 +221,7 @@ fn room_free(boxes: &BoxTree, id: BoxId) -> bool {
     }
 }
 
+#[inline(never)]
 fn widths_for<'a, 'r>(
     sweep: &mut Sweep<'a, 'r>,
     child: Child<'a>,
@@ -303,6 +271,7 @@ fn widths_for<'a, 'r>(
     None
 }
 
+#[inline(never)]
 fn grid_intrinsic<'a, 'r>(
     sweep: &mut Sweep<'a, 'r>,
     child: Child<'a>,
@@ -350,25 +319,34 @@ fn intrinsic_widths<'a, 'r>(
     };
     let widths = match widths.or_else(|| widths_for(sweep, child, &space)) {
         Some(widths) => widths,
-        None => {
-            sweep.records.stats.live_intrinsic += 1;
-            sweep.tally_old("widths", child.id, || format!("{:?}", child.node.kind));
-            let (mut ctx, store) = sweep.context_and_store();
-            let sizes = width_store::old_measure(
-                store,
-                &mut ctx,
-                child.id,
-                child.node.node_id,
-                &space,
-                false,
-            );
-            (sizes.min_content, sizes.max_content)
-        }
+        None => old_widths(sweep, child, &space),
     };
     if let Some(key) = key {
         sweep.work.intrinsic.insert(key, widths);
     }
     widths
+}
+
+/// The old engine's widths for an item that the sweep cannot measure.
+#[cold]
+#[inline(never)]
+fn old_widths<'a, 'r>(
+    sweep: &mut Sweep<'a, 'r>,
+    child: Child<'a>,
+    space: &ConstraintSpace,
+) -> (f32, f32) {
+    sweep.records.stats.live_intrinsic += 1;
+    sweep.tally_old("widths", child.id, || format!("{:?}", child.node.kind));
+    let (mut ctx, store) = sweep.context_and_store();
+    let sizes = width_store::old_measure(
+        store,
+        &mut ctx,
+        child.id,
+        child.node.node_id,
+        space,
+        false,
+    );
+    (sizes.min_content, sizes.max_content)
 }
 
 struct GridWidths<'s, 'a, 'r, 'p> {
@@ -383,46 +361,12 @@ impl ItemSizes for GridWidths<'_, '_, '_, '_> {
         self.children[n].style
     }
 
-    fn is_replaced(&self, n: usize) -> bool {
-        self.children[n].node.kind == BoxKind::Replaced
-    }
-
-    fn is_table(&self, n: usize) -> bool {
-        matches!(
-            self.children[n].node.kind,
-            BoxKind::Table | BoxKind::AnonymousTableWrapper
-        )
-    }
-
-    fn is_grid(&self, n: usize) -> bool {
-        self.children[n].node.kind == BoxKind::Grid
-    }
-
-    fn reads_height(&self, _n: usize) -> bool {
-        false
+    fn kind(&self, n: usize) -> BoxKind {
+        self.children[n].node.kind
     }
 
     fn intrinsic(&mut self, n: usize, block: Option<f32>) -> (f32, f32) {
         intrinsic_widths(self.sweep, self.children[n], block, self.parent, self.grids)
-    }
-
-    fn table_widest(&mut self, n: usize, block: Option<f32>) -> Option<f32> {
-        if self.is_table(n) {
-            Some(self.intrinsic(n, block).1)
-        } else {
-            None
-        }
-    }
-
-    fn at(
-        &mut self,
-        _n: usize,
-        _inline: f32,
-        _area: (f32, f32),
-        _block: Option<f32>,
-        _block_definite: bool,
-    ) -> Option<GridSize> {
-        None
     }
 }
 
@@ -434,19 +378,8 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
             .map_or(self.items.style, |child| child.style)
     }
 
-    fn is_replaced(&self, n: usize) -> bool {
-        self.items.children[n].node.kind == BoxKind::Replaced
-    }
-
-    fn is_table(&self, n: usize) -> bool {
-        matches!(
-            self.items.children[n].node.kind,
-            BoxKind::Table | BoxKind::AnonymousTableWrapper
-        )
-    }
-
-    fn is_grid(&self, n: usize) -> bool {
-        self.items.children[n].node.kind == BoxKind::Grid
+    fn kind(&self, n: usize) -> BoxKind {
+        self.items.children[n].node.kind
     }
 
     fn reads_height(&self, n: usize) -> bool {
@@ -461,14 +394,6 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
             &self.parent,
             self.grids,
         )
-    }
-
-    fn table_widest(&mut self, n: usize, block: Option<f32>) -> Option<f32> {
-        if self.is_table(n) {
-            Some(self.intrinsic(n, block).1)
-        } else {
-            None
-        }
     }
 
     fn at(
