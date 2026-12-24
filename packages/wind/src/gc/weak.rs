@@ -83,6 +83,7 @@ pub(super) fn forget_dead(heap: &mut Heap, work: &Work) {
     let mut pending = core::mem::take(&mut heap.pending_finalizations);
     pending.retain(|&registry| heap.is_settled(registry));
     heap.pending_finalizations = pending;
+    crate::heap::literal_sites::harvest_dead_literal_sites(heap);
     if work.full {
         for &registry in &work.registries {
             expire_targets(heap, registry);

@@ -791,7 +791,12 @@ impl Vm {
                 number::NewObject => {
                     // An allocation can collect garbage, but only calls make room for registers. So
                     // these are still where they were, and there is no need to look.
-                    let object = super::new_object(self, decode_bx(word));
+                    let bx = decode_bx(word);
+                    let object = if bx & crate::heap::NEW_OBJECT_LEARN == 0 {
+                        super::new_object(self, bx)
+                    } else {
+                        super::call::instance::new_object_learn(self, word, pin.index(ipc))
+                    };
                     pin.set_reg(usize::from(decode_a(word)), object);
                 }
                 number::BitAndImm => bit_imm!(BitAnd, self, host, pin, word, ipc, pc),

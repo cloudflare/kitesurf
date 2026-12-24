@@ -11,6 +11,7 @@ pub mod data;
 mod clone;
 mod elements;
 pub(crate) mod external;
+pub(crate) mod literal_sites;
 mod ordered;
 mod outside;
 mod pace;
@@ -44,6 +45,7 @@ pub use room::{
 pub(crate) use room::try_alloc_zeroed_bytes;
 pub(crate) use trace::{Edges, Trace};
 pub(crate) use trim::{trim_list, trim_map};
+pub(crate) use literal_sites::NEW_OBJECT_LEARN;
 
 use crate::bigint::BigInt;
 use rustc_hash::FxHashMap;
@@ -369,6 +371,7 @@ pub struct Heap {
     gc_count: u64,
     gc_threshold: usize,
     pace: pace::Pace,
+    pub(crate) literal_sites: Option<Box<literal_sites::LiteralSites>>,
 }
 
 impl Default for Heap {
@@ -430,6 +433,7 @@ impl Heap {
             gc_count: 0,
             gc_threshold: MIN_GC_THRESHOLD,
             pace: pace::Pace::default(),
+            literal_sites: None,
         }
     }
 
