@@ -23,24 +23,35 @@ whole document. Use the traversal child visitor for the remaining walk, skip
 the pseudo scan for elements without pseudos, hoist the sharing probe's
 log-level check out of test_candidate, and outline its revalidation arm.
 
+Also fold downstream crates' duplicate Stylo monomorphizations: serialize AbsoluteColor, urls, registered computed custom properties and media lists through concrete non-generic entry points, route Image and MediaList Debug formatting through to_css_string instead of a Formatter writer, pass the typed value match through a single-method trait object, borrow computed values in computed_or_resolved_value instead of cloning in every arm, and expose concrete calc-node typed-value entry points.
+
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
 ---
- bloom.rs                                      |   2 +
- data.rs                                       |  32 +-
- invalidation/viewport_units.rs                |  60 ++-
- matching.rs                                   |  32 +-
- parallel.rs                                   |  66 +--
- .../helpers/animated_properties.mako.rs       |  15 +-
- properties/properties.mako.rs                 |  34 +-
- rule_collector.rs                             |  72 +++-
- selector_map.rs                               | 385 ++++++++++++++----
- sharing/checks.rs                             |   2 +-
- sharing/mod.rs                                | 155 ++++---
- style_resolver.rs                             | 107 +++--
- stylist.rs                                    |  76 +++-
- traversal.rs                                  |   2 +-
- typed_om/mod.rs                               |   7 +
- 15 files changed, 800 insertions(+), 247 deletions(-)
+ bloom.rs                                       |   2 +
+ color/to_css.rs                                |   4 +
+ data.rs                                        |  32 +-
+ invalidation/viewport_units.rs                 |  60 +++-
+ matching.rs                                    |  32 +-
+ media_queries/media_list.rs                    |  17 +-
+ parallel.rs                                    |  66 +++--
+ properties/helpers/animated_properties.mako.rs |  15 +-
+ properties/mod.rs                              |   4 +-
+ properties/properties.mako.rs                  |  41 ++-
+ properties_and_values/value.rs                 |   8 +
+ rule_collector.rs                              |  72 +++--
+ selector_map.rs                                | 385 ++++++++++++++++++++-----
+ sharing/checks.rs                              |   2 +-
+ sharing/mod.rs                                 | 155 ++++++----
+ style_resolver.rs                              | 107 +++++--
+ stylist.rs                                     |  76 ++++-
+ traversal.rs                                   |   2 +-
+ typed_om/mod.rs                                |  22 ++
+ url/servo.rs                                   |   8 +
+ values/computed/length_percentage.rs           |  13 +
+ values/generics/image.rs                       |   2 +-
+ values/mod.rs                                  |  14 +
+ values/specified/calc.rs                       |  11 +
+ 24 files changed, 898 insertions(+), 252 deletions(-)
 
 diff --git a/bloom.rs b/bloom.rs
 index 7652a0d..222868f 100644
@@ -55,6 +66,21 @@ index 7652a0d..222868f 100644
      pub fn rebuild(&mut self, mut element: E) {
          self.clear();
  
+diff --git a/color/to_css.rs b/color/to_css.rs
+index f23341c..58fa829 100644
+--- a/color/to_css.rs
++++ b/color/to_css.rs
+@@ -92,6 +92,10 @@ impl ToCss for NumberOrAngleComponent {
+ }
+ 
+ impl ToCss for AbsoluteColor {
++    fn to_css_string(&self) -> String {
++        crate::values::to_css_string(self)
++    }
++
+     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+     where
+         W: Write,
 diff --git a/data.rs b/data.rs
 index a045440..2ba5ac1 100644
 --- a/data.rs
@@ -276,6 +302,44 @@ index f9870c3..b9126e4 100644
      /// Cold path for initial style on the root element.
      #[cold]
      #[inline(never)]
+diff --git a/media_queries/media_list.rs b/media_queries/media_list.rs
+index 03dba14..2b210dd 100644
+--- a/media_queries/media_list.rs
++++ b/media_queries/media_list.rs
+@@ -18,18 +18,31 @@ use crate::values::computed;
+ use cssparser::Token;
+ use cssparser::{Delimiter, Parser};
+ use selectors::kleene_value::KleeneValue;
+-use style_traits::ParsingMode;
++use std::fmt::{self, Write};
++use style_traits::{CssStringWriter, CssWriter, ParsingMode, ToCss};
+ 
+ /// A type that encapsulates a media query list.
+ #[derive(Clone, MallocSizeOf, ToCss, ToShmem)]
+-#[css(comma, derive_debug)]
++#[css(comma)]
+ pub struct MediaList {
+     /// The list of media queries.
+     #[css(iterable)]
+     pub media_queries: Vec<MediaQuery>,
+ }
+ 
++impl fmt::Debug for MediaList {
++    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
++        f.write_str(&self.to_css_string())
++    }
++}
++
+ impl MediaList {
++    /// Serializes the media list without monomorphizing the query tree in
++    /// downstream crates.
++    pub fn to_css(&self, dest: &mut CssWriter<'_, CssStringWriter>) -> fmt::Result {
++        <Self as ToCss>::to_css(self, dest)
++    }
++
+     /// Parse a media query list from CSS.
+     ///
+     /// Always returns a media query list. If any invalid media query is
 diff --git a/parallel.rs b/parallel.rs
 index 6cb08d6..f1a9ea4 100644
 --- a/parallel.rs
@@ -400,36 +464,58 @@ index 1f9c974..92e237f 100644
              }
              % else:
              AnimationValue::${prop.camel_case}(..) => unreachable!(),
+diff --git a/properties/mod.rs b/properties/mod.rs
+index c21bd1d..93224b8 100644
+--- a/properties/mod.rs
++++ b/properties/mod.rs
+@@ -209,7 +209,7 @@ pub struct CustomDeclaration {
+ 
+ impl fmt::Debug for PropertyDeclaration {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+-        self.id().to_css(&mut CssWriter::new(f))?;
++        f.write_str(&self.id().to_css_string())?;
+         f.write_str(": ")?;
+ 
+         // Because PropertyDeclaration::to_css requires CssStringWriter, we can't write
+@@ -217,7 +217,7 @@ impl fmt::Debug for PropertyDeclaration {
+         // fine for debug-only code.
+         let mut s = CssString::new();
+         self.to_css(&mut s)?;
+-        write!(f, "{}", s)
++        f.write_str(&s)
+     }
+ }
+ 
 diff --git a/properties/properties.mako.rs b/properties/properties.mako.rs
-index 710bcf6..c92767f 100644
+index 710bcf6..dee6162 100644
 --- a/properties/properties.mako.rs
 +++ b/properties/properties.mako.rs
 @@ -58,6 +58,30 @@ impl<T> MaybeBoxed<Box<T>> for T {
      fn maybe_boxed(self) -> Box<T> { Box::new(self) }
  }
  
-+/// Serializes a cloned computed value out of line so the property match does
-+/// not inline the clone and drop glue in every arm.
++/// Serializes a borrowed computed value out of line so the property match does
++/// not inline the conversion in every arm.
 +#[inline(never)]
 +fn computed_value_to_css<T: ToCss>(
-+    value: T,
++    value: &T,
 +    dest: &mut CssWriter<'_, CssStringWriter>,
 +) -> fmt::Result {
 +    value.to_css(dest)
 +}
 +
-+/// Resolves and serializes a computed value out of line for the same reason.
++/// Clones, resolves and serializes a computed value out of line.
 +#[inline(never)]
 +fn resolved_value_to_css<T>(
-+    value: T,
++    value: &T,
 +    context: &mut resolved::Context,
 +    dest: &mut CssWriter<'_, CssStringWriter>,
 +) -> fmt::Result
 +where
-+    T: ToResolvedValue,
++    T: Clone + ToResolvedValue,
 +    T::ResolvedValue: ToCss,
 +{
-+    value.to_resolved_value(context).to_css(dest)
++    T::clone(value).to_resolved_value(context).to_css(dest)
 +}
 +
  /// A module with all the code for longhand properties.
@@ -453,7 +539,26 @@ index 710bcf6..c92767f 100644
      #[allow(non_snake_case)]
      pub fn slow_clone_${prop.ident}(
          &self,
-@@ -1759,9 +1783,9 @@ impl ComputedValues {
+@@ -1744,11 +1768,18 @@ impl ComputedValues {
+                 let value = match property_id {
+                     % for prop in props:
+                     % if not prop.logical:
++                    % if engine == "servo":
++                    LonghandId::${prop.camel_case} => &self.get_${prop.style_struct.name_lower}().${prop.ident},
++                    % else:
+                     LonghandId::${prop.camel_case} => self.slow_clone_${prop.ident}(),
+                     % endif
++                    % endif
+                     % endfor
+                     _ => unsafe { debug_unreachable!() },
+                 };
++                % if engine != "servo":
++                let value = &value;
++                % endif
+                 % if specified_type == "crate::values::specified::GridTemplateComponent":
+                 // A computed `<auto-repeat>` only accepts fixed sizes, so an intrinsic
+                 // auto-repeat has no computed track list to serialize.
+@@ -1759,9 +1790,9 @@ impl ComputedValues {
                  % endif
                  if let Some(c) = context {
                      c.current_longhand = Some(property_id);
@@ -465,15 +570,34 @@ index 710bcf6..c92767f 100644
                  }
              }
              % endfor
-@@ -1787,7 +1811,7 @@ impl ComputedValues {
+@@ -1787,7 +1818,7 @@ impl ComputedValues {
                      % endfor
                      _ => unsafe { debug_unreachable!() },
                  };
 -                value.to_typed_value_list()
-+                crate::typed_om::to_typed_value_list_of(value)
++                crate::typed_om::to_typed_value_list_of(&value)
              }
              % endfor
          }
+diff --git a/properties_and_values/value.rs b/properties_and_values/value.rs
+index f9a3a94..69a3065 100644
+--- a/properties_and_values/value.rs
++++ b/properties_and_values/value.rs
+@@ -289,6 +289,14 @@ where
+     }
+ }
+ 
++impl ComputedValue {
++    /// Serializes through this crate's monomorphization so downstream crates
++    /// do not instantiate the component tree for this common entry point.
++    pub fn to_css_string(&self) -> String {
++        crate::values::to_css_string(self)
++    }
++}
++
+ /// A specified registered custom property value.
+ #[derive(
+     Animate, ToComputedValue, ToResolvedValue, ToCss, Clone, Debug, MallocSizeOf, PartialEq, ToShmem,
 diff --git a/rule_collector.rs b/rule_collector.rs
 index 59b0619..4b7ae8e 100644
 --- a/rule_collector.rs
@@ -1866,23 +1990,152 @@ index 2ab37fb..3ae4c74 100644
  pub fn recalc_style_at<E, D, F>(
      _traversal: &D,
 diff --git a/typed_om/mod.rs b/typed_om/mod.rs
-index 3273b3e..262ded7 100644
+index 3273b3e..3b0a940 100644
 --- a/typed_om/mod.rs
 +++ b/typed_om/mod.rs
-@@ -947,6 +947,13 @@ where
+@@ -947,6 +947,28 @@ where
      }
  }
  
-+/// Outlined so a property match shares one copy per value type instead of
-+/// inlining the derived conversion in every arm.
++/// Single-method view of [`ToTyped`] so the property match can pass a trait
++/// object without pulling the other default methods into every vtable.
++pub(crate) trait ToTypedList {
++    fn to_typed_list(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()>;
++}
++
++impl<T: ToTyped + ?Sized> ToTypedList for T {
++    #[inline]
++    fn to_typed_list(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
++        self.to_typed(dest)
++    }
++}
++
++/// Outlined behind a trait object so a property match shares one copy of the
++/// list boilerplate instead of inlining it in every arm.
 +#[inline(never)]
-+pub(crate) fn to_typed_value_list_of<T: ToTyped>(value: T) -> Option<TypedValueList> {
-+    value.to_typed_value_list()
++pub(crate) fn to_typed_value_list_of(value: &dyn ToTypedList) -> Option<TypedValueList> {
++    let mut dest = ThinVec::new();
++    value.to_typed_list(&mut dest).ok()?;
++    Some(TypedValueList { values: dest })
 +}
 +
  impl ToTyped for Au {
      fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
          let numeric_type = NumericType::length();
--- 
-2.54.0 (Apple Git-157)
-
+diff --git a/url/servo.rs b/url/servo.rs
+index 979d448..8452aa3 100644
+--- a/url/servo.rs
++++ b/url/servo.rs
+@@ -146,6 +146,10 @@ impl PartialEq for CssUrl {
+ impl Eq for CssUrl {}
+ 
+ impl ToCss for CssUrl {
++    fn to_css_string(&self) -> String {
++        crate::values::to_css_string(self)
++    }
++
+     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+     where
+         W: Write,
+@@ -241,6 +245,10 @@ impl ComputedUrl {
+ }
+ 
+ impl ToCss for ComputedUrl {
++    fn to_css_string(&self) -> String {
++        crate::values::to_css_string(self)
++    }
++
+     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+     where
+         W: Write,
+diff --git a/values/computed/length_percentage.rs b/values/computed/length_percentage.rs
+index 6d63d98..ddb8898 100644
+--- a/values/computed/length_percentage.rs
++++ b/values/computed/length_percentage.rs
+@@ -559,6 +559,19 @@ impl<'de> Deserialize<'de> for LengthPercentage {
+ /// The computed version of a calc() node for `<length-percentage>` values.
+ pub type CalcNode = calc::GenericCalcNode<ComputedLeaf>;
+ 
++impl CalcNode {
++    /// Serializes the typed value through this crate's monomorphization so
++    /// downstream crates do not instantiate the calc node conversion.
++    pub fn to_typed_value(&self) -> Option<crate::typed_om::TypedValue> {
++        crate::typed_om::ToTyped::to_typed_value(self)
++    }
++
++    /// Returns the typed value list through this crate's monomorphization.
++    pub fn to_typed_value_list(&self) -> Option<crate::typed_om::TypedValueList> {
++        crate::typed_om::ToTyped::to_typed_value_list(self)
++    }
++}
++
+ /// The representation of a calc() function with mixed lengths and percentages.
+ #[derive(
+     Clone,
+diff --git a/values/generics/image.rs b/values/generics/image.rs
+index b249bc2..6faa607 100644
+--- a/values/generics/image.rs
++++ b/values/generics/image.rs
+@@ -407,7 +407,7 @@ where
+     Image<G, U, C, P, Resolution>: ToCss,
+ {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+-        self.to_css(&mut CssWriter::new(f))
++        f.write_str(&self.to_css_string())
+     }
+ }
+ 
+diff --git a/values/mod.rs b/values/mod.rs
+index b8a076f..ba3a47f 100644
+--- a/values/mod.rs
++++ b/values/mod.rs
+@@ -37,6 +37,16 @@ pub mod tagged_numeric;
+ /// A CSS float value.
+ pub type CSSFloat = f32;
+ 
++/// Serializes a CSS value into a new string through this crate's
++/// monomorphization, so downstream crates share the single copy.
++pub(crate) fn to_css_string<T: ToCss + ?Sized>(value: &T) -> String {
++    let mut s = String::new();
++    if value.to_css(&mut CssWriter::new(&mut s)).is_err() {
++        unreachable!("writing CSS into a String cannot fail");
++    }
++    s
++}
++
+ /// Normalizes a float value to zero after a set of operations that might turn
+ /// it into NaN.
+ #[inline]
+@@ -744,6 +754,10 @@ impl CustomIdent {
+ }
+ 
+ impl ToCss for CustomIdent {
++    fn to_css_string(&self) -> String {
++        crate::values::to_css_string(self)
++    }
++
+     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+     where
+         W: Write,
+diff --git a/values/specified/calc.rs b/values/specified/calc.rs
+index cf82d55..6606181 100644
+--- a/values/specified/calc.rs
++++ b/values/specified/calc.rs
+@@ -914,6 +914,17 @@ pub type SpecifiedCalcNode = generic::GenericCalcNode<Leaf>;
+ pub use self::SpecifiedCalcNode as CalcNode;
+ 
+ impl CalcNode {
++    /// Serializes the typed value through this crate's monomorphization so
++    /// downstream crates do not instantiate the calc node conversion.
++    pub fn to_typed_value(&self) -> Option<crate::typed_om::TypedValue> {
++        crate::typed_om::ToTyped::to_typed_value(self)
++    }
++
++    /// Returns the typed value list through this crate's monomorphization.
++    pub fn to_typed_value_list(&self) -> Option<crate::typed_om::TypedValueList> {
++        crate::typed_om::ToTyped::to_typed_value_list(self)
++    }
++
+     /// Tries to parse a single element in the expression, that is, a
+     /// `<length>`, `<angle>`, `<time>`, `<percentage>`, `<resolution>`, etc.
+     ///
