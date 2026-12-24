@@ -373,6 +373,7 @@ _TYPES_DATA = [
     "vitest.config.mts",
     "vitest.e2e.config.mts",
     "vitest.node.config.mts",
+    "vitest.node-tests.mts",
     ":config",
     ":fixtures_worker_configuration",
     ":node_modules/@cloudflare/puppeteer",
