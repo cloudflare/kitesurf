@@ -197,6 +197,7 @@ fn alloc_dynamic_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     Value::from_object(object)
 }
 
+#[optimize(size)]
 fn function_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -344,6 +345,7 @@ fn function_apply(
 
 /// Runs for `new` and for targets that cannot be called. Every other call goes to the target
 /// at once. The running frame is that of the bound function.
+#[optimize(size)]
 fn bound_call_trampoline(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -833,6 +835,7 @@ fn throw_restricted_property(
 }
 
 /// Installs the `Function` constructor, prototype methods, and `hasInstance`.
+#[inline(never)]
 #[optimize(size)]
 pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let Some(function_proto) = intrinsics.function_proto.or(vm.intrinsics.function_proto) else {

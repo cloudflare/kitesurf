@@ -706,6 +706,7 @@ pub fn proxy_prevent_extensions(
     })
 }
 /// Implements the `Proxy` `[[GetOwnProperty]]` internal method and its trap.
+#[optimize(size)]
 pub fn proxy_get_own_property_descriptor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -807,6 +808,7 @@ pub fn proxy_get_own_property_descriptor(
     })
 }
 /// Implements the `Proxy` `[[DefineOwnProperty]]` internal method and its trap.
+#[optimize(size)]
 pub fn proxy_define_own_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -902,6 +904,7 @@ fn key_position(vm: &Vm, keys: &[Value], target: Value) -> Option<usize> {
     keys.iter().position(|&key| same_value(vm, key, target))
 }
 /// Implements the `Proxy` `[[OwnPropertyKeys]]` internal method and its trap.
+#[optimize(size)]
 pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R<Vec<Value>> {
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));

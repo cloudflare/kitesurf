@@ -5,7 +5,7 @@
 //! Private class members. Each evaluation of a class makes new keys for them, and an object keeps
 //! them in its shape under those keys, where the caches for properties can find them.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use super::Vm;
 use super::call::{enter_private, store_pc};
@@ -25,6 +25,7 @@ use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
+use crate::SmallMap;
 use crate::value::{ChunkId, ObjectId, ShapeId, SymbolId, Value};
 
 #[cfg(test)]
@@ -64,7 +65,7 @@ struct Declared {
 #[derive(Clone, Default)]
 pub(crate) struct PrivateNames {
     last: u32,
-    declared: FxHashMap<(ChunkId, u32), Declared>,
+    declared: SmallMap<(ChunkId, u32), Declared>,
     /// Keys of first evaluations that were not the only one.
     /// Nothing marks them, because objects already used them by then.
     repeated: FxHashSet<u32>,

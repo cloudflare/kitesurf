@@ -4,6 +4,13 @@
 
 //! Arena storage, pooled ranges, and UTF-16 literal string pool.
 
+#![allow(private_interfaces)]
+
+use std::{
+    mem::ManuallyDrop,
+    ops::{Deref, DerefMut},
+};
+
 use super::{
     ArrayElem, ClassAst, ClassElementAst, ClassId, ExportSpecifier, Expr, ExprId, ExprKind, FnId,
     FunctionAst, ImportAttrAst, ImportSpecifier, ModuleItem, ModuleItemId, Pat, PatId, PatKind,
@@ -131,6 +138,12 @@ impl StringPool {
 /// Flat arena owning every parsed AST node and pooled list.
 #[derive(Debug)]
 pub struct AstArena {
+    inner: ManuallyDrop<AstArenaInner>,
+}
+
+/// The fields of an arena, reached through `Deref`.
+#[derive(Debug)]
+pub struct AstArenaInner {
     pub exprs: Vec<Expr>,
     pub expr_list: Vec<ExprId>,
     pub stmts: Vec<Stmt>,
@@ -154,6 +167,28 @@ pub struct AstArena {
     pub import_attr_list: Vec<ImportAttrAst>,
     pub name_list: Vec<Atom>,
     pub strings: StringPool,
+}
+
+impl Deref for AstArena {
+    type Target = AstArenaInner;
+    fn deref(&self) -> &AstArenaInner {
+        &self.inner
+    }
+}
+
+impl DerefMut for AstArena {
+    fn deref_mut(&mut self) -> &mut AstArenaInner {
+        &mut self.inner
+    }
+}
+
+impl Drop for AstArena {
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: the inner fields are never moved out and drop once here.
+        unsafe { ManuallyDrop::drop(&mut self.inner) };
+    }
 }
 
 impl Default for AstArena {
@@ -220,7 +255,7 @@ fn grow_arena_list<T>(list: &mut Vec<T>) {
 impl AstArena {
     /// Creates an empty arena with a reserved empty string id.
     pub fn new() -> Self {
-        Self {
+        let inner = AstArenaInner {
             exprs: Vec::new(),
             expr_list: Vec::new(),
             stmts: Vec::new(),
@@ -244,6 +279,9 @@ impl AstArena {
             import_attr_list: Vec::new(),
             name_list: Vec::new(),
             strings: StringPool::new(),
+        };
+        Self {
+            inner: ManuallyDrop::new(inner),
         }
     }
 

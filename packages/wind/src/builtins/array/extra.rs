@@ -8,6 +8,8 @@ use super::format::{array_to_locale_string, array_to_string};
 use super::ops;
 use super::*;
 
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn install_extra(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -679,6 +681,7 @@ fn concat_store(
     Ok(())
 }
 
+#[optimize(size)]
 fn concat_item_into(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -745,6 +748,7 @@ fn dense_concat_kind(vm: &Vm, item: Value, len: u64) -> Option<&ElementsKind> {
     }
 }
 
+#[optimize(size)]
 fn array_concat(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

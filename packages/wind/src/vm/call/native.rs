@@ -534,8 +534,8 @@ pub(super) fn call_getter(
     if native.has_state {
         return None;
     }
-    let func = vm.natives.get(native.index as usize)?.func;
-    Some(match func(vm, host, receiver, &[]) {
+    let entry = *vm.natives.get(native.index as usize)?;
+    Some(match entry.invoke(vm, host, receiver, &[]) {
         Ok(value) => OpResult::Value(value),
         Err(error) => getter_failed(vm, host, native, receiver, instr_pc, error),
     })

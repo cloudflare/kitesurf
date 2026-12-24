@@ -776,16 +776,12 @@ impl<'a> Compiler<'a> {
         let refs = self.arena.names(func.free_refs).to_vec();
         let func_kind = func.kind;
         let parse_flags = lazy_span_flags(func, strict);
+        let (full_start, full_end) = shifted_bounds(span, self.lazy_origin)
+            .ok_or_else(|| internal("lazy span out of range"))?;
         let length = self.function_length(params) as u16;
         let param_count =
             u16::try_from(params.len).map_err(|_| internal("too many function parameters"))?;
         let chunk_flags = extra_flags | (parse_flags & (FLAG_STRICT | FLAG_ARROW));
-        let privates: Vec<Atom> = self
-            .private_scopes
-            .iter()
-            .flatten()
-            .map(|&(raw, _)| raw)
-            .collect();
         self.push_func(Some(parent), strict, is_arrow, name);
         let child_idx = self.cur;
         let mut plan = LazyPlan::default();
@@ -819,9 +815,17 @@ impl<'a> Compiler<'a> {
         self.cur = parent;
         result?;
         let mut snapshot = self.capture_lazy_snapshot(parent, &refs);
+        drop(refs);
         snapshot.shift(self.lazy_origin);
-        let (full_start, full_end) = shifted_bounds(span, self.lazy_origin)
-            .ok_or_else(|| internal("lazy span out of range"))?;
+        let Some(store) = self.lazy_store.as_mut() else {
+            return Err(internal("missing lazy store").into());
+        };
+        let privates: Vec<Atom> = self
+            .private_scopes
+            .iter()
+            .flatten()
+            .map(|&(raw, _)| raw)
+            .collect();
         let context = LazyContext {
             is_module: bits.has(LazyBits::IS_MODULE),
             allow_super: bits.has(LazyBits::ALLOW_SUPER),
@@ -842,6 +846,7 @@ impl<'a> Compiler<'a> {
             context,
             kind: func_kind,
         };
+        let body_upvalues = plan.descs.clone();
         let entry = LazyEntry {
             script: self.lazy_script,
             span: lazy_span,
@@ -849,13 +854,9 @@ impl<'a> Compiler<'a> {
             name,
             length,
             param_count,
-            plan: plan.clone(),
+            plan,
         };
-        let lazy_id = self
-            .lazy_store
-            .as_mut()
-            .ok_or_else(|| internal("missing lazy store"))?
-            .add_entry(entry);
+        let lazy_id = store.add_entry(entry);
         let body = ChunkBody {
             name,
             flags: ChunkFlags(chunk_flags),
@@ -867,7 +868,7 @@ impl<'a> Compiler<'a> {
                 lazy_id,
                 encode_abx(Opcode::Return, 0, 0),
             ],
-            upvalues: plan.descs,
+            upvalues: body_upvalues,
             // `shift_chunk_spans` adds the offset of the outer function to these.
             source_span: span,
             text_span: span,

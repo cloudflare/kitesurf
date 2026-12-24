@@ -15,7 +15,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{MagicNativeFnPtr, NativeFnPtr, Vm};
 
-use super::object::{define_data, own_entry};
+use super::object::{define_data, own_entry, set_function_meta};
 use super::symbol::{
     SYMBOL_ASYNC_DISPOSE, SYMBOL_ASYNC_ITERATOR, SYMBOL_DISPOSE, SYMBOL_HAS_INSTANCE,
     SYMBOL_ITERATOR, SYMBOL_MATCH, SYMBOL_MATCH_ALL, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPLIT,
@@ -317,6 +317,141 @@ pub(crate) fn install_methods(
     }
 }
 
+/// Registers a getter accessor under `atom` on a dictionary object.
+#[inline(never)]
+#[optimize(size)]
+pub(crate) fn install_getter_atom(
+    vm: &mut Vm,
+    obj: ObjectId,
+    atom: Atom,
+    display: &str,
+    imp: MethodImpl,
+) -> Value {
+    let native = match imp {
+        MethodImpl::Direct(func) => vm.register_native(atom, func),
+        MethodImpl::Magic(magic_fn, magic) => vm.register_magic_native(atom, magic_fn, magic),
+    };
+    set_function_meta(vm, native, display, 0);
+    let header = vm.heap.header(obj);
+    if let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) {
+        let flags = PropertyFlags::CONFIGURABLE.union(PropertyFlags::ACCESSOR);
+        dict.insert(atom, flags, native, Value::UNDEFINED);
+    }
+    native
+}
+
+/// Installs magic getters from `(name, magic)` entries and returns the last one.
+#[inline(never)]
+#[optimize(size)]
+pub(crate) fn install_magic_getters(
+    vm: &mut Vm,
+    obj: ObjectId,
+    func: MagicNativeFnPtr,
+    entries: &[(&str, u16)],
+) -> Value {
+    let mut last = Value::UNDEFINED;
+    for &(name, magic) in entries {
+        let atom = vm.atoms.intern(name);
+        let display = format!("get {name}");
+        let imp = MethodImpl::Magic(func, magic);
+        last = install_getter_atom(vm, obj, atom, &display, imp);
+    }
+    last
+}
+
+/// Installs getters then methods on `target` from compact name/function tables.
+#[inline(never)]
+#[optimize(size)]
+pub(crate) fn install_prop_table(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    methods: &[(&str, NativeFnPtr)],
+    getters: &[(&str, NativeFnPtr)],
+) {
+    if let Some(id) = target.as_object() {
+        for &(name, func) in getters {
+            let atom = vm.atoms.intern(name);
+            let display = format!("get {name}");
+            let imp = MethodImpl::Direct(func);
+            let _ = install_getter_atom(vm, id, atom, &display, imp);
+        }
+    }
+    for &(name, func) in methods {
+        install_method(vm, host, target, name, func);
+    }
+}
+
+/// Locks a constructor's `prototype` property to `proto` with spec attributes.
+#[inline(never)]
+#[optimize(size)]
+pub(crate) fn lock_ctor_prototype(vm: &mut Vm, ctor: Value, proto: ObjectId) {
+    if let Some(id) = ctor.as_object() {
+        let _ = define_data(
+            vm,
+            id,
+            Atom::PROTOTYPE,
+            Value::from_object(proto),
+            PropertyFlags::NONE,
+        );
+    }
+}
+
+/// Records a constructor payload tag on a native constructor object.
+#[inline(never)]
+#[optimize(size)]
+pub(crate) fn tag_ctor(vm: &mut Vm, value: Value, tag: u64) {
+    if let Some(id) = value.as_object() {
+        let mut header = vm.heap.header(id);
+        header.payload = tag;
+        vm.heap.set_header(id, &header);
+    }
+}
+
+/// Links a builtin constructor to its prototype with its tag and optional species getter.
+#[inline(never)]
+#[optimize(size)]
+pub(crate) fn link_builtin_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    proto: ObjectId,
+    ctor_value: Value,
+    tag: Option<u64>,
+    species: bool,
+) -> Value {
+    lock_ctor_prototype(vm, ctor_value, proto);
+    set_builtin_prop(
+        vm,
+        host,
+        Value::from_object(proto),
+        "constructor",
+        ctor_value,
+    );
+    if let Some(tag) = tag {
+        tag_ctor(vm, ctor_value, tag);
+    }
+    if species {
+        super::array::install_species_getter(vm, host, ctor_value);
+    }
+    ctor_value
+}
+
+/// Creates a builtin constructor and links it to its prototype.
+#[inline(never)]
+#[optimize(size)]
+pub(crate) fn install_builtin_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    name: &str,
+    func: NativeFnPtr,
+    proto: ObjectId,
+    tag: Option<u64>,
+    species: bool,
+) -> Value {
+    let value = install_ctor(vm, host, name, func, Some(proto));
+    link_builtin_ctor(vm, host, proto, value, tag, species)
+}
+
 /// Registers a builtin constructor and declares its global binding.
 #[optimize(size)]
 pub(crate) fn install_ctor(
@@ -579,8 +714,9 @@ const NAME_LENGTHS: &str = concat!(
     "setFromHex=1\nsetFullYear=3\nsetHours=4\nsetMilliseconds=1\nsetMinutes=3\nsetMonth=2\n",
     "setPrototypeOf=2\nsetSeconds=2\nsetTime=1\nsetUTCDate=1\nsetUTCFullYear=3\n",
     "setUTCHours=4\nsetUTCMilliseconds=1\nsetUTCMinutes=3\nsetUTCMonth=2\nsetUTCSeconds=2\n",
-    "setYear=1\nshift=0\nsign=1\nsin=1\nsinh=1\nslice=2\nsmall=0\nsome=1\nsort=1\nsplice=2\n",
-    "split=2\nsqrt=1\nstartsWith=1\nstrike=0\nstringify=3\nsub=0\nsubarray=2\nsubstr=2\n",
+    "setYear=1\nshift=0\nsign=1\nsin=1\nsinh=1\nslice=2\nsliceToImmutable=2\n",
+    "small=0\nsome=1\nsort=1\nsplice=2\nsplit=2\nsqrt=1\nstartsWith=1\nstrike=0\n",
+    "stringify=3\nsub=0\nsubarray=2\nsubstr=2\n",
     "substring=2\nsup=0\nsymmetricDifference=1\ntan=1\ntanh=1\ntest=1\nthen=2\ntoBase64=0\n",
     "toDateString=0\ntoExponential=1\ntoFixed=1\ntoHex=0\ntoISOString=0\ntoJSON=1\n",
     "toLocaleDateString=0\ntoLocaleLowerCase=0\ntoLocaleString=0\ntoLocaleTimeString=0\n",

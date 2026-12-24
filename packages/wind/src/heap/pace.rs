@@ -20,13 +20,27 @@ const MAX_DOUBLING_BYTES: usize = 2 * 1024 * 1024;
 /// fifteen full ones.
 const MAX_MISSES: u32 = 4;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Pace {
     full_at: usize,
     kept: usize,
     misses: u32,
     skips: u32,
     compile_after: usize,
+    young_room: usize,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            full_at: 0,
+            kept: 0,
+            misses: 0,
+            skips: 0,
+            compile_after: 0,
+            young_room: MIN_YOUNG_BYTES,
+        }
+    }
 }
 
 impl Pace {
@@ -58,8 +72,8 @@ impl Pace {
         let goal = if self.wants_full() {
             self.full_at
         } else {
-            let room = self.kept / 4;
-            self.full_at.min(self.kept + room.min(MAX_YOUNG_BYTES))
+            let room = (self.kept / 4).max(self.young_room).min(MAX_YOUNG_BYTES);
+            self.full_at.min(self.kept + room)
         };
         goal.max(self.kept + MIN_YOUNG_BYTES)
     }
@@ -68,6 +82,7 @@ impl Pace {
     /// `young_died` ends a series of full collections, as pages keep little once they have loaded.
     pub(crate) fn after_full(&mut self, live: usize, external: usize, young_died: bool) {
         self.kept = live;
+        self.young_room = MIN_YOUNG_BYTES;
         let owned = live.saturating_sub(external);
         let room = (owned / 7 * 3).max(owned.min(MAX_DOUBLING_BYTES));
         self.full_at = (owned + room).max(MIN_GC_THRESHOLD) + external;
@@ -86,8 +101,10 @@ impl Pace {
         self.kept = live;
         if is_worth_it(freed, young) {
             self.misses = 0;
+            self.young_room = (self.young_room * 2).min(MAX_YOUNG_BYTES);
             return;
         }
+        self.young_room = (self.young_room / 2).max(MIN_YOUNG_BYTES);
         self.misses = (self.misses + 1).min(MAX_MISSES);
         self.skips = (1 << self.misses) - 1;
     }

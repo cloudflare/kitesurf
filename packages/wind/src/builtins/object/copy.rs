@@ -159,38 +159,34 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
         }
         return make_array_owned(vm, out).map(Some);
     }
-    if mode == 0 {
-        let mut out = Vec::with_capacity(keys.len());
-        for key in keys.iter() {
-            let name = atom_key_value(vm, key.atom);
-            if name.as_string().is_some_and(StringId::is_gc_managed) {
-                vm.root_temp(name);
-            }
-            out.push(name);
-        }
-        let copy = out.clone();
-        let result = new_array(vm, ElementsKind::PackedValues(out));
-        vm.root_temp(result);
-        let cached = new_array(vm, ElementsKind::PackedValues(copy));
-        if let Some(list_id) = cached.as_object()
-            && let Some(elements) = vm.heap.elements_of(list_id)
-        {
-            insert_own_keys(vm, header.shape, list_id, elements);
-        }
-        return Ok(Some(result));
-    }
     let mut out = Vec::with_capacity(keys.len());
     for key in keys.iter() {
         let name = atom_key_value(vm, key.atom);
         if name.as_string().is_some_and(StringId::is_gc_managed) {
             vm.root_temp(name);
         }
-        let value = read_own_slot(vm, id, header, key.offset);
-        let pair = new_array(vm, ElementsKind::PackedValues(vec![name, value]));
-        vm.root_temp(pair);
-        out.push(pair);
+        if mode == 2 {
+            let value = read_own_slot(vm, id, header, key.offset);
+            let pair = new_array(vm, ElementsKind::PackedValues(vec![name, value]));
+            vm.root_temp(pair);
+            out.push(pair);
+            continue;
+        }
+        out.push(name);
     }
-    Ok(Some(new_array(vm, ElementsKind::PackedValues(out))))
+    if mode == 2 {
+        return Ok(Some(new_array(vm, ElementsKind::PackedValues(out))));
+    }
+    let copy = out.clone();
+    let result = new_array(vm, ElementsKind::PackedValues(out));
+    vm.root_temp(result);
+    let cached = new_array(vm, ElementsKind::PackedValues(copy));
+    if let Some(list_id) = cached.as_object()
+        && let Some(elements) = vm.heap.elements_of(list_id)
+    {
+        insert_own_keys(vm, header.shape, list_id, elements);
+    }
+    Ok(Some(result))
 }
 
 #[optimize(size)]

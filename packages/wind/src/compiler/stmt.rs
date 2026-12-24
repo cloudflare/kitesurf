@@ -359,6 +359,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn compile_stmt_inner(&mut self, stmt_id: StmtId, ctx: &mut Ctx) -> Result<(), JsError> {
         let node = self.arena.stmt(stmt_id);

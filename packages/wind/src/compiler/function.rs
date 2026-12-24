@@ -180,6 +180,16 @@ impl<'a> Compiler<'a> {
         extra_flags: u16,
     ) -> Result<ChunkId, JsError> {
         let _guard = crate::nesting::guard()?;
+        self.compile_function_chunk_inner(fn_id, parent, extra_flags)
+    }
+
+    #[inline(never)]
+    fn compile_function_chunk_inner(
+        &mut self,
+        fn_id: FnId,
+        parent: usize,
+        extra_flags: u16,
+    ) -> Result<ChunkId, JsError> {
         let arena = self.arena;
         let func = &arena.functions[fn_id.0 as usize];
         let name = func.name.unwrap_or(Atom::INVALID);
@@ -487,6 +497,7 @@ impl<'a> Compiler<'a> {
             self.push_variable_object_scope(variable_object_reg);
             self.emit_params_prologue(&plans, arguments_reg, span)?;
         }
+        drop(plans);
         self.emit_undefined_vars(&undefined_vars, func, span)?;
         let mut func_decls: SmallVec<[(Atom, FnId); 4]> = SmallVec::new();
         if func_has_var {

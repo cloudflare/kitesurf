@@ -99,6 +99,7 @@ pub(crate) fn alloc_script_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     value
 }
 
+#[inline(never)]
 #[optimize(size)]
 pub(super) fn install_global_object(vm: &mut Vm, object_proto: ObjectId) {
     let id = fresh_object(
@@ -116,6 +117,7 @@ pub(super) fn install_global_object(vm: &mut Vm, object_proto: ObjectId) {
     vm.declare_global(atom, value, true);
 }
 
+#[inline(never)]
 #[optimize(size)]
 fn sync_global_object_properties(vm: &mut Vm) {
     let Some(global) = vm.global_object else {
@@ -143,6 +145,7 @@ fn sync_global_object_properties(vm: &mut Vm) {
 }
 
 /// Installs the bootstrap and extended builtins and returns realm intrinsics.
+#[inline(never)]
 #[optimize(size)]
 pub fn install_bootstrap_realm(
     vm: &mut Vm,
@@ -161,6 +164,7 @@ pub fn install_bootstrap_realm(
 }
 
 /// Installs all extended builtin namespaces on top of the bootstrap realm.
+#[inline(never)]
 #[optimize(size)]
 pub fn install_all(
     vm: &mut Vm,

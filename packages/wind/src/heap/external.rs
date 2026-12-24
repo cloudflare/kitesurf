@@ -4,12 +4,11 @@
 
 //! Buffers and views whose bytes live in the host.
 
-use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
-use super::trim::trim_map;
 use crate::host::HostHandle;
 use crate::value::ObjectId;
+use crate::SmallMap;
 
 const ENTRY_BYTES: usize = 32;
 /// An embedder has a handle for every wrapper, the way back from it, and an entry in the map from
@@ -35,8 +34,8 @@ pub(crate) struct ExternalView {
 /// small wrappers of large buffers still lead to a collection.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ExternalBinary {
-    buffers: FxHashMap<u32, ExternalBuffer>,
-    views: FxHashMap<u32, ExternalView>,
+    buffers: SmallMap<u32, ExternalBuffer>,
+    views: SmallMap<u32, ExternalView>,
     bytes: usize,
     wrappers: usize,
     code: usize,
@@ -64,8 +63,8 @@ impl ExternalBinary {
     }
 
     pub(super) fn trim(&mut self) {
-        trim_map(&mut self.buffers);
-        trim_map(&mut self.views);
+        self.buffers.trim();
+        self.views.trim();
     }
 
     /// Compiled code counts like memory of the host. New code makes a collection due, but a page

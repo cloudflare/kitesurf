@@ -29,6 +29,24 @@ use class_fields::{FieldKey, InstanceField, PrivateMethodInit, StaticEntry};
 
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 
+#[derive(Default)]
+struct ClassBuild {
+    instance_fields: Vec<InstanceField>,
+    instance_private_methods: Vec<PrivateMethodInit>,
+    static_entries: Vec<StaticEntry>,
+}
+
+impl Drop for ClassBuild {
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {
+        // Outline the Vec deallocations so unwind pads stay small.
+        drop(std::mem::take(&mut self.instance_fields));
+        drop(std::mem::take(&mut self.instance_private_methods));
+        drop(std::mem::take(&mut self.static_entries));
+    }
+}
+
 #[optimize(size)]
 pub(crate) fn private_atom(atom: Atom) -> Atom {
     Atom::from_symbol(crate::value::SymbolId(atom.0 | PRIVATE_SYMBOL_BIT))
@@ -102,9 +120,7 @@ impl<'a> Compiler<'a> {
             class_name_reg = Some((reg, wide));
         }
         let mut ctor_func: Option<FnId> = None;
-        let mut instance_fields: Vec<InstanceField> = Vec::new();
-        let mut instance_private_methods: Vec<PrivateMethodInit> = Vec::new();
-        let mut static_entries: Vec<StaticEntry> = Vec::new();
+        let mut build = ClassBuild::default();
         for (idx, elem) in arena.class_elems(elems).iter().enumerate() {
             let computed = match elem {
                 ClassElementAst::Method {
@@ -137,7 +153,7 @@ impl<'a> Compiler<'a> {
                     func: _,
                 } if *kind != MethodKind::Constructor => {
                     let binding = self.intern_hidden(class_id, "pm", idx);
-                    instance_private_methods.push(PrivateMethodInit {
+                    build.instance_private_methods.push(PrivateMethodInit {
                         key: *atom,
                         binding,
                         kind: *kind,
@@ -153,12 +169,12 @@ impl<'a> Compiler<'a> {
                         .map(FieldKey::Computed)
                         .unwrap_or(FieldKey::Literal(*key));
                     if *is_static {
-                        static_entries.push(StaticEntry::Field {
+                        build.static_entries.push(StaticEntry::Field {
                             key: field_key,
                             value: *value,
                         });
                     } else {
-                        instance_fields.push(InstanceField {
+                        build.instance_fields.push(InstanceField {
                             key: field_key,
                             value: *value,
                         });
@@ -168,7 +184,7 @@ impl<'a> Compiler<'a> {
                     body,
                     span: block_span,
                 } => {
-                    static_entries.push(StaticEntry::Block {
+                    build.static_entries.push(StaticEntry::Block {
                         body: *body,
                         span: *block_span,
                     });
@@ -176,7 +192,7 @@ impl<'a> Compiler<'a> {
                 _ => {}
             }
         }
-        for init in &instance_private_methods {
+        for init in &build.instance_private_methods {
             let (reg, wide) = self.alloc_local_slot(span)?;
             match wide {
                 Some(slot) => {
@@ -198,81 +214,18 @@ impl<'a> Compiler<'a> {
             heritage_reg = u16::from(reg);
         }
         self.declare_private_names(class_id, elems, span)?;
-        let result = (|| {
-            let hidden_fields = if instance_fields.is_empty() && instance_private_methods.is_empty()
-            {
-                None
-            } else {
-                Some(private_atom(self.atoms.intern("\0ks_fields")))
-            };
-            let field_chunk = if hidden_fields.is_some() {
-                Some(self.compile_instance_fields_chunk(
-                    parent,
-                    &instance_fields,
-                    &instance_private_methods,
-                    span,
-                )?)
-            } else {
-                None
-            };
-            let ctor_length = match ctor_func {
-                Some(id) => self.function_length(self.arena.functions[id.0 as usize].params),
-                None => 0,
-            };
-            let flags = if derived {
-                ChunkFlags::DERIVED_CTOR
-            } else {
-                ChunkFlags::CONSTRUCTOR
-            };
-            let explicit = ctor_func.is_some();
-            let ctor_chunk = match ctor_func {
-                Some(id) => self.compile_child_function(id, parent, flags)?,
-                None => self.compile_child_empty_constructor(parent, derived, &[], span)?,
-            };
-            if hidden_fields.is_some() {
-                self.patch_constructor_fields(ctor_chunk, derived && !explicit, span)?;
-            }
-            // A class is its constructor, so its text is the text of the whole class.
-            if let Some(body) = self
-                .chunks
-                .get_mut(ctor_chunk)
-                .and_then(|chunk| chunk.as_resident_mut())
-            {
-                body.text_span = self.arena.classes[class_id.0 as usize].span;
-            }
-            let ctor_idx = self.push_child_chunk(ctor_chunk)?;
-            let payload = ctor_idx as u32 | ((heritage_reg as u32) << 16);
-            self.emit_ext(ExtOp::CreateClass, dst as u16, payload, span);
-            let proto_reg = self.alloc_temp(span)?;
-            let proto_atom = self.atoms.intern("prototype");
-            self.emit_get_prop_atom(proto_reg, dst, proto_atom, span)?;
-            let is_module_root =
-                self.funcs.len() == 1 && self.atoms.resolve(self.funcs[0].name) == Some("module");
-            let metadata_name = match class_name.or(fn_name) {
-                Some(atom) => Some(atom),
-                None if !is_module_root => Some(self.atoms.intern("")),
-                None => None,
-            };
-            self.apply_class_metadata(dst, metadata_name, ctor_length, proto_reg, span)?;
-            if let (Some(chunk), Some(hidden)) = (field_chunk, hidden_fields) {
-                let child_idx = self.push_child_chunk(chunk)?;
-                let closure = self.alloc_temp(span)?;
-                self.emit_new_closure(closure, child_idx, span);
-                self.emit_ext(ExtOp::SetHomeObject, closure as u16, proto_reg as u32, span);
-                let atom_idx = self.chunk_atom_idx(hidden)?;
-                let payload =
-                    proto_reg as u32 | ((closure as u32) << 8) | ((atom_idx as u32) << 16);
-                self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
-            }
-            self.emit_class_definition_ops(class_id, elems, dst, proto_reg, span)?;
-            if let Some((reg, wide)) = class_name_reg {
-                match wide {
-                    Some(slot) => self.emit_set_wide_local(dst, slot, span),
-                    None => self.emit_mov(reg, dst, span),
-                }
-            }
-            self.emit_static_ops(&static_entries, dst, span)
-        })();
+        let result = self.emit_named_class_body(
+            class_id,
+            dst,
+            parent,
+            span,
+            class_name.or(fn_name),
+            class_name_reg,
+            ctor_func,
+            heritage_reg,
+            &build,
+        );
+        drop(build);
         self.private_scopes.pop();
         if result.is_ok() && self.ctx().capture_events != capture_base {
             self.close_upvalues_from(saved_locals, saved_wide, span);
@@ -281,6 +234,97 @@ impl<'a> Compiler<'a> {
         self.free_temps(mark);
         self.restore_locals(saved_locals, saved_wide);
         result
+    }
+
+    #[optimize(size)]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_named_class_body(
+        &mut self,
+        class_id: ClassId,
+        dst: u8,
+        parent: usize,
+        span: Span,
+        name: Option<Atom>,
+        class_name_reg: Option<(u8, Option<u16>)>,
+        ctor_func: Option<FnId>,
+        heritage_reg: u16,
+        build: &ClassBuild,
+    ) -> Result<(), JsError> {
+        let derived = heritage_reg != 0xFFFF;
+        let elems = self.arena.classes[class_id.0 as usize].elems;
+        let hidden_fields =
+            if build.instance_fields.is_empty() && build.instance_private_methods.is_empty() {
+                None
+            } else {
+                Some(private_atom(self.atoms.intern("\0ks_fields")))
+            };
+        let field_chunk = if hidden_fields.is_some() {
+            Some(self.compile_instance_fields_chunk(
+                parent,
+                &build.instance_fields,
+                &build.instance_private_methods,
+                span,
+            )?)
+        } else {
+            None
+        };
+        let ctor_length = match ctor_func {
+            Some(id) => self.function_length(self.arena.functions[id.0 as usize].params),
+            None => 0,
+        };
+        let flags = if derived {
+            ChunkFlags::DERIVED_CTOR
+        } else {
+            ChunkFlags::CONSTRUCTOR
+        };
+        let explicit = ctor_func.is_some();
+        let ctor_chunk = match ctor_func {
+            Some(id) => self.compile_child_function(id, parent, flags)?,
+            None => self.compile_child_empty_constructor(parent, derived, &[], span)?,
+        };
+        if hidden_fields.is_some() {
+            self.patch_constructor_fields(ctor_chunk, derived && !explicit, span)?;
+        }
+        // A class is its constructor, so its text is the text of the whole class.
+        if let Some(body) = self
+            .chunks
+            .get_mut(ctor_chunk)
+            .and_then(|chunk| chunk.as_resident_mut())
+        {
+            body.text_span = self.arena.classes[class_id.0 as usize].span;
+        }
+        let ctor_idx = self.push_child_chunk(ctor_chunk)?;
+        let payload = ctor_idx as u32 | ((heritage_reg as u32) << 16);
+        self.emit_ext(ExtOp::CreateClass, dst as u16, payload, span);
+        let proto_reg = self.alloc_temp(span)?;
+        let proto_atom = self.atoms.intern("prototype");
+        self.emit_get_prop_atom(proto_reg, dst, proto_atom, span)?;
+        let is_module_root =
+            self.funcs.len() == 1 && self.atoms.resolve(self.funcs[0].name) == Some("module");
+        let metadata_name = match name {
+            Some(atom) => Some(atom),
+            None if !is_module_root => Some(self.atoms.intern("")),
+            None => None,
+        };
+        self.apply_class_metadata(dst, metadata_name, ctor_length, proto_reg, span)?;
+        if let (Some(chunk), Some(hidden)) = (field_chunk, hidden_fields) {
+            let child_idx = self.push_child_chunk(chunk)?;
+            let closure = self.alloc_temp(span)?;
+            self.emit_new_closure(closure, child_idx, span);
+            self.emit_ext(ExtOp::SetHomeObject, closure as u16, proto_reg as u32, span);
+            let atom_idx = self.chunk_atom_idx(hidden)?;
+            let payload = proto_reg as u32 | ((closure as u32) << 8) | ((atom_idx as u32) << 16);
+            self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
+        }
+        self.emit_class_definition_ops(class_id, elems, dst, proto_reg, span)?;
+        if let Some((reg, wide)) = class_name_reg {
+            match wide {
+                Some(slot) => self.emit_set_wide_local(dst, slot, span),
+                None => self.emit_mov(reg, dst, span),
+            }
+        }
+        self.emit_static_ops(&build.static_entries, dst, span)
     }
 
     #[optimize(size)]
