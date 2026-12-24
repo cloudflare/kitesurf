@@ -2083,8 +2083,84 @@ fn para_ident(doc: &Document, style_hash: u64, nodes: &[NodeId], fonts: &FontReg
     }
 }
 
+/// Which rare facts a segment needs, worked out only on the rare path.
+#[derive(Clone, Copy)]
+struct RarePlan {
+    clusters: bool,
+    first: u8,
+    last: u8,
+    pair: bool,
+}
+
+impl RarePlan {
+    const NONE: RarePlan = RarePlan {
+        clusters: false,
+        first: 0,
+        last: 0,
+        pair: false,
+    };
+
+    fn needs(self) -> bool {
+        self.clusters || self.first != 0 || self.last != 0 || self.pair
+    }
+}
+
+/// Clear the rare facts of the last item and work out what this segment needs.
+#[cold]
+#[inline(never)]
+fn rare_plan(quick: &mut Quick, segment: &str, anywhere: bool, spacing_trim: bool) -> RarePlan {
+    quick.rare_facts.clear();
+    let clusters = anywhere && multi_char(segment);
+    let (first, last, pair) = if spacing_trim {
+        segment_punct(segment)
+    } else {
+        (0, 0, false)
+    };
+    RarePlan {
+        clusters,
+        first,
+        last,
+        pair,
+    }
+}
+
+/// The rare table's facts of a segment the word table hit, or None when they are missing.
+#[cold]
+#[inline(never)]
+fn rare_hit(
+    quick: &mut Quick,
+    boxes: &BoxTree,
+    style_id: StyleId,
+    segment: &str,
+    anywhere: bool,
+    spacing_trim: bool,
+    key: u64,
+    measured: (f32, f32, f32, f32, f32),
+) -> Option<(f32, f32, f32, f32, f32)> {
+    let plan = rare_plan(quick, segment, anywhere, spacing_trim);
+    if !plan.needs() {
+        quick.table_hits += 1;
+        return Some(measured);
+    }
+    let rare = quick.table.rare.lookup(key)?;
+    quick.table_hits += 1;
+    let facts = &mut quick.rare_facts;
+    facts.cluster_first = rare.first;
+    facts.cluster_last = rare.last;
+    facts.cluster_widest = if plan.clusters { rare.widest } else { -1.0 };
+    facts.punct_first = plan.first;
+    facts.punct_last = plan.last;
+    facts.trim_cap = if plan.first != 0 || plan.last != 0 {
+        boxes.style_by_id(style_id).font_size * 0.5
+    } else {
+        0.0
+    };
+    facts.trimmed = rare.trimmed;
+    Some(measured)
+}
+
 /// A segment width from the table, or from the same shaping call that the full path uses.
-fn measure_segment<const RARE: bool>(
+fn measure_segment(
     quick: &mut Quick,
     text: &mut TextContext,
     boxes: &BoxTree,
@@ -2092,12 +2168,10 @@ fn measure_segment<const RARE: bool>(
     segment: &str,
     trim: usize,
     context: ShapeContext<'_>,
+    rare: bool,
 ) -> Option<(f32, f32, f32, f32, f32)> {
     let (style_id, qs_index) = style;
     let (level, face) = (quick.piece_level, quick.piece_face);
-    if RARE {
-        quick.rare_facts.clear();
-    }
     let Some(qs) = quick.style_list.get_mut(qs_index as usize) else {
         return None;
     };
@@ -2148,37 +2222,27 @@ fn measure_segment<const RARE: bool>(
         key = key_with_context(key, level, context);
     }
     key |= u64::from(key == 0);
-    let clusters_wanted = RARE && anywhere && multi_char(segment);
-    let (punct_first, punct_last, punct_pair) = if RARE && spacing_trim {
-        segment_punct(segment)
-    } else {
-        (0, 0, false)
-    };
-    let needs_rare = clusters_wanted || punct_first != 0 || punct_last != 0 || punct_pair;
     if let Some((width, trailing)) = quick.table.lookup(key) {
-        if !RARE || !needs_rare {
+        if !rare {
             quick.table_hits += 1;
             return Some((width, trailing, over, under, line_height));
         }
-        if let Some(rare) = quick.table.rare.lookup(key) {
-            quick.table_hits += 1;
-            let facts = &mut quick.rare_facts;
-            facts.cluster_first = rare.first;
-            facts.cluster_last = rare.last;
-            facts.cluster_widest = if clusters_wanted { rare.widest } else { -1.0 };
-            facts.punct_first = punct_first;
-            facts.punct_last = punct_last;
-            facts.trim_cap = if punct_first != 0 || punct_last != 0 {
-                boxes.style_by_id(style_id).font_size * 0.5
-            } else {
-                0.0
-            };
-            facts.trimmed = rare.trimmed;
-            return Some((width, trailing, over, under, line_height));
+        let measured = (width, trailing, over, under, line_height);
+        if let Some(hit) = rare_hit(
+            quick,
+            boxes,
+            style_id,
+            segment,
+            anywhere,
+            spacing_trim,
+            key,
+            measured,
+        ) {
+            return Some(hit);
         }
     }
     quick.table_misses += 1;
-    let (width, trailing) = measure_segment_miss::<RARE>(
+    let (width, trailing) = measure_segment_miss(
         quick,
         text,
         boxes,
@@ -2192,11 +2256,9 @@ fn measure_segment<const RARE: bool>(
         context,
         key,
         level,
-        clusters_wanted,
-        punct_first,
-        punct_last,
-        punct_pair,
-        needs_rare,
+        rare,
+        anywhere,
+        spacing_trim,
     );
     Some((width, trailing, over, under, line_height))
 }
@@ -2289,7 +2351,7 @@ fn segment_metrics(
 /// Shape a segment that is not in the word table and keep its width there.
 #[cold]
 #[inline(never)]
-fn measure_segment_miss<const RARE: bool>(
+fn measure_segment_miss(
     quick: &mut Quick,
     text: &mut TextContext,
     boxes: &BoxTree,
@@ -2303,12 +2365,18 @@ fn measure_segment_miss<const RARE: bool>(
     context: ShapeContext<'_>,
     key: u64,
     level: u8,
-    clusters_wanted: bool,
-    punct_first: u8,
-    punct_last: u8,
-    punct_pair: bool,
-    needs_rare: bool,
+    rare: bool,
+    anywhere: bool,
+    spacing_trim: bool,
 ) -> (f32, f32) {
+    let plan = if rare {
+        rare_plan(quick, segment, anywhere, spacing_trim)
+    } else {
+        RarePlan::NONE
+    };
+    let clusters_wanted = plan.clusters;
+    let (punct_first, punct_last, punct_pair) = (plan.first, plan.last, plan.pair);
+    let needs_rare = plan.needs();
     let style = boxes.style_by_id(style_id);
     let generation = text.fonts.generation();
     let font_id = if font_key == 0 {
@@ -2495,7 +2563,7 @@ pub(super) fn measure_plain(
     boxes: &BoxTree,
     segment: Segment<'_, '_>,
 ) -> Option<(f32, f32, f32, f32, f32)> {
-    measure_segment::<false>(
+    measure_segment(
         quick,
         text,
         boxes,
@@ -2503,6 +2571,7 @@ pub(super) fn measure_plain(
         segment.text,
         segment.trim,
         segment.context,
+        false,
     )
 }
 
@@ -3968,27 +4037,16 @@ fn segment_text_breaker(
             };
             let trim = trim_segment(segment, event.keep, wrap, event.break_spaces);
             let measured = if plain_runs {
-                if rare {
-                    measure_segment::<true>(
-                        quick,
-                        text,
-                        boxes,
-                        (event.style_id, event.qs),
-                        shaped,
-                        trim,
-                        context,
-                    )
-                } else {
-                    measure_segment::<false>(
-                        quick,
-                        text,
-                        boxes,
-                        (event.style_id, event.qs),
-                        shaped,
-                        trim,
-                        context,
-                    )
-                }
+                measure_segment(
+                    quick,
+                    text,
+                    boxes,
+                    (event.style_id, event.qs),
+                    shaped,
+                    trim,
+                    context,
+                    rare,
+                )
             } else {
                 measure_bidi_segment(
                     quick,
@@ -4070,11 +4128,16 @@ fn shape_ascii_piece(
     };
     let trim = trim_segment(segment, event.keep, event.wrap, event.break_spaces);
     let measured = if runs.is_empty() {
-        if rare {
-            measure_segment::<true>(quick, text, boxes, (style_id, qs), shaped, trim, context)
-        } else {
-            measure_segment::<false>(quick, text, boxes, (style_id, qs), shaped, trim, context)
-        }
+        measure_segment(
+            quick,
+            text,
+            boxes,
+            (style_id, qs),
+            shaped,
+            trim,
+            context,
+            rare,
+        )
     } else {
         quick_rtl::measure(
             quick,
@@ -4132,11 +4195,7 @@ fn shape_ascii_space(
     };
     let trim = trim_segment(" ", event.keep, event.wrap, event.break_spaces);
     let measured = if runs.is_empty() {
-        if rare {
-            measure_segment::<true>(quick, text, boxes, (style_id, qs), " ", trim, context)
-        } else {
-            measure_segment::<false>(quick, text, boxes, (style_id, qs), " ", trim, context)
-        }
+        measure_segment(quick, text, boxes, (style_id, qs), " ", trim, context, rare)
     } else {
         quick_rtl::measure(
             quick,

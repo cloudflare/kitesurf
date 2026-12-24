@@ -191,7 +191,7 @@ pub(super) fn measure(
         };
         quick.piece_level = piece.level;
         quick.piece_face = Some(piece.face);
-        let shaped = measure_segment::<false>(
+        let shaped = measure_segment(
             quick,
             text,
             boxes,
@@ -199,6 +199,7 @@ pub(super) fn measure(
             slice,
             trim_local,
             run_context,
+            false,
         );
         quick.piece_level = 0;
         quick.piece_face = None;
