@@ -33,11 +33,11 @@ impl ShapeHint {
 }
 
 #[derive(Clone, Copy)]
-struct CachedShape {
-    shape: ShapeId,
-    class: SlabClass,
-    count: u8,
-    atoms: [Atom; MAX_CACHED_PROPS],
+pub(super) struct CachedShape {
+    pub(super) shape: ShapeId,
+    pub(super) class: SlabClass,
+    pub(super) count: u8,
+    pub(super) atoms: [Atom; MAX_CACHED_PROPS],
 }
 
 pub(super) struct ShapeCache {
@@ -52,17 +52,9 @@ impl ShapeCache {
     }
 
     #[inline]
-    pub(super) fn header_of(&self, slot_idx: u8, expected: ShapeId) -> Option<(usize, SlabClass)> {
+    pub(super) fn entry_of(&self, slot_idx: u8, expected: ShapeId) -> Option<CachedShape> {
         let entry = (*self.slots.get(usize::from(slot_idx))?)?;
-        (entry.shape == expected && entry.shape.is_dynamic())
-            .then_some((usize::from(entry.count), entry.class))
-    }
-
-    #[inline]
-    pub(super) fn atom_at(&self, slot_idx: u8, expected: ShapeId, index: usize) -> Option<Atom> {
-        let entry = (*self.slots.get(usize::from(slot_idx))?)?;
-        (entry.shape == expected && entry.shape.is_dynamic() && index < usize::from(entry.count))
-            .then_some(entry.atoms[index])
+        (entry.shape == expected && entry.shape.is_dynamic()).then_some(entry)
     }
 
     pub(super) fn lookup_after_first(

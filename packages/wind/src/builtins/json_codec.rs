@@ -557,18 +557,15 @@ impl<'a> Parser<'a> {
     fn try_cached_keys(
         &mut self, depth: usize, base: usize, slot_idx: u8, expected: ShapeId, start_idx: usize,
     ) -> Result<CacheOutcome, JsError> {
-        let header = self.shape_cache.as_deref()
-            .and_then(|cache| cache.header_of(slot_idx, expected));
-        let Some((count, class)) = header else {
+        let cached = self.shape_cache.as_deref()
+            .and_then(|cache| cache.entry_of(slot_idx, expected));
+        let Some(cached) = cached else {
             return Ok(CacheOutcome::Continue { is_first: start_idx == 0 });
         };
+        let (count, class) = (usize::from(cached.count), cached.class);
         for idx in start_idx..count {
             self.skip_ws();
-            let atom = self.shape_cache.as_deref()
-                .and_then(|cache| cache.atom_at(slot_idx, expected, idx));
-            let Some(atom) = atom else {
-                return Ok(CacheOutcome::Continue { is_first: idx == 0 });
-            };
+            let atom = cached.atoms[idx];
             let Some(after) = shape_cache::key_matches_at(self.atoms, atom, self.bytes, self.pos)
             else {
                 return Ok(CacheOutcome::Continue { is_first: idx == 0 });
@@ -610,6 +607,7 @@ impl<'a> Parser<'a> {
         }
         Ok(CacheOutcome::Continue { is_first: start_idx == 0 })
     }
+    #[inline]
     #[rustfmt::skip]
     fn finish_cached_object(
         &mut self, base: usize, count: usize, class: SlabClass, shape: ShapeId,
@@ -617,12 +615,9 @@ impl<'a> Parser<'a> {
         let mut header = ObjHeader::new(ObjectKind::Ordinary);
         header.shape = shape;
         header.proto = self.proto_obj;
-        let id = self.heap.alloc_object(class, header);
+        let id = self.heap
+            .alloc_object_filled_pairs(class, header, &self.entries[base..base + count]);
         self.root_value(Value::from_object(id));
-        for index in 0..count {
-            let value = self.entries[base + index].1;
-            self.heap.set_inline_value(id, index as u8, value);
-        }
         self.entries.truncate(base);
         id
     }
@@ -641,7 +636,7 @@ impl<'a> Parser<'a> {
         for index in base..self.entries.len() {
             let (atom, value) = self.entries[index];
             let Some(offset) = self.transition_or_lookup(&mut shape, &mut prop_count, atom) else {
-                self.heap.set_shape(id, shape);
+                self.heap.set_shape_admitted(id, shape);
                 let dict_raw = self.heap.convert_shaped_to_dict(id);
                 self.insert_dict_entries(dict_raw, index);
                 if src_base < self.entry_sources.len() {
@@ -651,17 +646,17 @@ impl<'a> Parser<'a> {
                 return (Value::from_object(id), ShapeHint::NONE);
             };
             if usize::from(offset) < cap {
-                self.heap.set_inline_value(id, offset as u8, value);
+                self.heap.set_inline_fresh(id, offset as u8, value);
             } else {
                 let slot = usize::from(offset) - cap;
                 if !outside_reserved {
                     let count = members.saturating_sub(cap).max(slot + 1);
                     outside_reserved = self.heap.reserve_outside_exact(id, count).is_some();
                 }
-                if outside_reserved { self.heap.set_outside_value(id, slot as u32, value); }
+                if outside_reserved { self.heap.set_outside_admitted(id, slot as u32, value); }
             }
         }
-        self.heap.set_shape(id, shape);
+        self.heap.set_shape_admitted(id, shape);
         if src_base < self.entry_sources.len() { self.flush_object_sources(base, src_base, id); }
         let hint = if self.sources.is_none() && self.objects_seen >= 2
             && members <= shape_cache::MAX_CACHED_PROPS && usize::from(prop_count) == members {
@@ -742,8 +737,12 @@ impl<'a> Parser<'a> {
         if depth > MAX_JSON_DEPTH { return Err(fault(self.input, "Too much nesting", self.pos)); }
         self.pos += 1;
         self.skip_ws();
-        let id = self.alloc_object(SlabClass::Class0, true);
-        if self.peek() == Some(b']') { self.pos += 1; return Ok(Value::from_object(id)); }
+        let pre_id = self.sources.is_some().then(|| self.alloc_object(SlabClass::Class0, true));
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            let id = pre_id.unwrap_or_else(|| self.alloc_object(SlabClass::Class0, true));
+            return Ok(Value::from_object(id));
+        }
         let (base, mut all_i32, mut all_number, mut hint) =
             (self.array_values.len(), true, true, ShapeHint::NONE);
         loop {
@@ -757,7 +756,7 @@ impl<'a> Parser<'a> {
             } else {
                 self.parse_value(depth)?
             };
-            self.record_array_source(id, index, value, start);
+            if let Some(id) = pre_id { self.record_array_source(id, index, value, start); }
             self.root_value(value);
             all_i32 &= value.is_i32();
             all_number &= value.is_number();
@@ -777,11 +776,16 @@ impl<'a> Parser<'a> {
             }
         }
         let packed = pack_array(&self.array_values[base..], all_i32, all_number);
-        let elements = self.heap.alloc_elements(packed);
         self.array_values.truncate(base);
-        let mut header = self.heap.header(id);
-        header.elements = Some(elements);
-        self.heap.set_header(id, &header);
+        let id = pre_id.unwrap_or_else(|| self.alloc_object(SlabClass::Class0, true));
+        let elements = self.heap.alloc_elements(packed);
+        if pre_id.is_some() {
+            let mut header = self.heap.header(id);
+            header.elements = Some(elements);
+            self.heap.set_header(id, &header);
+        } else {
+            self.heap.set_elements_fresh(id, elements);
+        }
         Ok(Value::from_object(id))
     }
 }

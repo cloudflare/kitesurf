@@ -222,6 +222,44 @@ fn parse_objects_at_shape_table_cap_use_correct_dictionaries() {
 }
 
 #[test]
+fn parse_fresh_cached_overflow_and_array_objects_pass_young_gc() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let setup = r#"
+        globalThis.cached = JSON.parse(
+            '[{"a":1,"b":"x","c":[1,2]},{"a":2,"b":"y","c":[3,4]},' +
+            '{"a":3,"b":"z","c":[5,6]},{"a":4,"b":"w","c":[]}]');
+        globalThis.wide = JSON.parse(
+            '{"p1":1,"p2":2,"p3":3,"p4":4,"p5":5,"p6":6,"p7":7,"p8":8,' +
+            '"p9":9,"p10":10,"p1":11}');
+        globalThis.arrs = JSON.parse(
+            '[[],[1,2,3],[1.5,2.5],[1,"s",{"k":true,"n":null}]]');
+        globalThis.srcs = [];
+        JSON.parse('[10,{"v":20}]', function(k, v, ctx) {
+            if (ctx && ctx.source !== undefined) srcs.push(k + "=" + ctx.source);
+            return v;
+        });
+        0
+    "#;
+    engine.eval_script(setup).expect("setup");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let verify = r#"
+        cached.map(o => o.a + o.b + o.c.length).join(',')
+        + ' ; ' + [wide.p1, wide.p9, wide.p10, Object.keys(wide).length].join(',')
+        + ' ; ' + [arrs[0].length, arrs[1].join('+'), arrs[2].join('+'),
+            arrs[3][2].k + ',' + arrs[3][2].n].join(',')
+        + ' ; ' + srcs.join('|')
+    "#;
+    assert_eq!(
+        engine.eval_script(verify).expect("verify"),
+        "1x2,2y2,3z2,4w0 ; 11,9,10,10 ; 0,1+2+3,1.5+2.5,true,null ; 0=10|v=20"
+    );
+}
+
+#[test]
 fn parse_large_json_shares_repeated_ascii_values_and_preserves_reviver_and_keys() {
     let mut json = String::from("[");
     for i in 0..40 {
