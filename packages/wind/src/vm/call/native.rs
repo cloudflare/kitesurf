@@ -100,6 +100,8 @@ impl Shortcut {
     const REPLACE: Self = Self(51);
     const LAST_INDEX_OF: Self = Self(52);
     const BIND: Self = Self(53);
+    const PARSE_INT: Self = Self(54);
+    const NUMBER_CALL: Self = Self(55);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -118,7 +120,14 @@ enum Owner {
 }
 
 const MARKS: [(Owner, &[(&str, Shortcut)]); 17] = [
-    (Owner::Global, &[("String", Shortcut::STRING_CALL)]),
+    (
+        Owner::Global,
+        &[
+            ("String", Shortcut::STRING_CALL),
+            ("parseInt", Shortcut::PARSE_INT),
+            ("Number", Shortcut::NUMBER_CALL),
+        ],
+    ),
     (
         Owner::Prototype("Function"),
         &[
@@ -797,6 +806,8 @@ fn answer(
         Shortcut::TO_LOWER_CASE => date_string::string_case(vm, this, false),
         Shortcut::TO_UPPER_CASE => date_string::string_case(vm, this, true),
         Shortcut::REPLACE => date_string::string_replace(vm, this, first, second),
+        Shortcut::PARSE_INT => date_string::parse_int(vm, first, second),
+        Shortcut::NUMBER_CALL => date_string::number_call(vm, first, count),
         _ => Value::EMPTY,
     }
 }

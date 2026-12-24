@@ -8,8 +8,8 @@ use crate::builtins::typed_array_ops::TypedArrayKind;
 use crate::builtins::{math_ops, number_ops, string_ops};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
-use crate::string::Text;
-use crate::value::{ObjectId, Value};
+use crate::string::{StringArena, StringKind, Text};
+use crate::value::{ObjectId, StringId, Value};
 use crate::vm::Vm;
 
 use crate::vm::ops;
@@ -273,4 +273,210 @@ pub(super) fn to_fixed_short(vm: &mut Vm, this: Value, digits: Value) -> Value {
         return Value::EMPTY;
     };
     Value::from_string(vm.heap.strings.intern_ascii(text))
+}
+
+#[inline(always)]
+fn is_latin1_ws(byte: u8) -> bool {
+    byte == b' ' || byte.wrapping_sub(0x09) <= 4 || byte == 0xA0
+}
+
+#[inline(always)]
+fn flat_latin1(strings: &StringArena, id: StringId) -> Option<&[u8]> {
+    if let Some(data) = strings.get(id) {
+        return match &data.kind {
+            StringKind::Ascii(text) => Some(text.as_bytes()),
+            StringKind::Latin1(bytes) => Some(bytes),
+            StringKind::Slice { .. } => match strings.text(id) {
+                Some(Text::Latin1(bytes)) => Some(bytes),
+                _ => None,
+            },
+            StringKind::Utf16(_) | StringKind::Rope { .. } => None,
+        };
+    }
+    match strings.text(id) {
+        Some(Text::Latin1(bytes)) => Some(bytes),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn pack_decimal(acc: u64, negative: bool) -> Value {
+    if negative {
+        if acc == 0 {
+            return Value::from_f64(-0.0);
+        }
+        if acc <= 0x8000_0000 {
+            return Value::from_i32(acc.wrapping_neg() as i32);
+        }
+        return Value::from_f64(-(acc as f64));
+    }
+    if acc <= i32::MAX as u64 {
+        return Value::from_i32(acc as i32);
+    }
+    Value::from_f64(acc as f64)
+}
+
+/// Parses up to 15 decimal digits with optional leading JS whitespace and sign, stopping at
+/// the first non-digit. Returns `None` for hex prefixes with radix 0 or longer digit runs.
+#[inline(always)]
+fn parse_int_bytes(bytes: &[u8], radix: i32) -> Option<Value> {
+    let mut i = 0;
+    let len = bytes.len();
+    while i < len && is_latin1_ws(bytes[i]) {
+        i += 1;
+    }
+    if i == len {
+        return Some(Value::from_f64(f64::NAN));
+    }
+    let negative = match bytes[i] {
+        b'-' => {
+            i += 1;
+            true
+        }
+        b'+' => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    if i == len {
+        return Some(Value::from_f64(f64::NAN));
+    }
+    if radix == 0 && i + 1 < len && bytes[i] == b'0' && (bytes[i + 1] | 0x20) == b'x' {
+        return None;
+    }
+    let first = bytes[i].wrapping_sub(b'0');
+    if first > 9 {
+        return Some(Value::from_f64(f64::NAN));
+    }
+    let mut acc = u64::from(first);
+    let mut digits = 1usize;
+    i += 1;
+    while i < len {
+        let digit = bytes[i].wrapping_sub(b'0');
+        if digit > 9 {
+            break;
+        }
+        digits += 1;
+        if digits > 15 {
+            return None;
+        }
+        acc = acc * 10 + u64::from(digit);
+        i += 1;
+    }
+    Some(pack_decimal(acc, negative))
+}
+
+/// Parses a decimal integer string for `Number(text)` with optional JS whitespace at both
+/// ends. Empty/blank text yields `+0`; floats, prefixes, and trailing junk return `None`.
+#[inline(always)]
+fn parse_number_bytes(bytes: &[u8]) -> Option<Value> {
+    let mut i = 0;
+    let len = bytes.len();
+    while i < len && is_latin1_ws(bytes[i]) {
+        i += 1;
+    }
+    if i == len {
+        return Some(Value::from_i32(0));
+    }
+    let negative = match bytes[i] {
+        b'-' => {
+            i += 1;
+            true
+        }
+        b'+' => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    if i == len {
+        return None;
+    }
+    let first = bytes[i].wrapping_sub(b'0');
+    if first > 9 {
+        return None;
+    }
+    let mut acc = u64::from(first);
+    let mut digits = 1usize;
+    i += 1;
+    while i < len {
+        let digit = bytes[i].wrapping_sub(b'0');
+        if digit > 9 {
+            break;
+        }
+        digits += 1;
+        if digits > 15 {
+            return None;
+        }
+        acc = acc * 10 + u64::from(digit);
+        i += 1;
+    }
+    while i < len && is_latin1_ws(bytes[i]) {
+        i += 1;
+    }
+    if i != len {
+        return None;
+    }
+    Some(pack_decimal(acc, negative))
+}
+
+/// Fast path for `parseInt` / `Number.parseInt` on flat Latin-1 strings and safe numbers
+/// with radix `undefined`, `0`, or `10`. Everything else returns `Value::EMPTY`.
+#[inline(never)]
+pub(super) fn parse_int(vm: &Vm, first: Value, second: Value) -> Value {
+    let radix = if second.is_undefined() {
+        0
+    } else if let Some(r @ (0 | 10)) = second.as_i32() {
+        r
+    } else {
+        return Value::EMPTY;
+    };
+    if let Some(id) = first.as_string() {
+        let Some(bytes) = flat_latin1(&vm.heap.strings, id) else {
+            return Value::EMPTY;
+        };
+        return parse_int_bytes(bytes, radix).unwrap_or(Value::EMPTY);
+    }
+    if first.is_i32() {
+        return first;
+    }
+    if first.is_f64() {
+        let value = first.as_f64_unchecked();
+        if value == 0.0 {
+            return Value::from_i32(0);
+        }
+        if (1e-6..1e15).contains(&value.abs()) {
+            return number(value.trunc());
+        }
+    }
+    Value::EMPTY
+}
+
+/// Fast path for `Number(x)` calls (never `new Number`) on primitives and flat Latin-1
+/// decimal integers. Objects, symbols, bigints, floats, and prefixes return `Value::EMPTY`.
+#[inline(never)]
+pub(super) fn number_call(vm: &Vm, first: Value, count: usize) -> Value {
+    if count == 0 {
+        return Value::from_i32(0);
+    }
+    if first.is_number() {
+        return first;
+    }
+    if let Some(flag) = first.as_bool() {
+        return Value::from_i32(i32::from(flag));
+    }
+    if first.is_null() {
+        return Value::from_i32(0);
+    }
+    if first.is_undefined() {
+        return Value::from_f64(f64::NAN);
+    }
+    if let Some(id) = first.as_string() {
+        let Some(bytes) = flat_latin1(&vm.heap.strings, id) else {
+            return Value::EMPTY;
+        };
+        return parse_number_bytes(bytes).unwrap_or(Value::EMPTY);
+    }
+    Value::EMPTY
 }
