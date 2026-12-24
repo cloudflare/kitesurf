@@ -52,7 +52,7 @@ impl Method {
 
     #[inline(always)]
     pub(super) fn of(shortcut: u32) -> Option<Self> {
-        (shortcut >= Self::FOR_EACH.0).then_some(Self(shortcut))
+        matches!(shortcut, 67..=76).then_some(Self(shortcut))
     }
 
     /// Whether this visits a map or a set. Those have no fixed end, because they also visit what

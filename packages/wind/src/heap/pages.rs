@@ -8,8 +8,8 @@
 use super::bits::take_highest;
 use super::trim::MIN_TRIM_BYTES;
 use super::{
-    ElementsArena, FLAG_CLEAN, FLAG_EXOTIC, FLAG_TRACE, GRANULE_BYTES, Heap, ObjHeader, ObjectKind,
-    PAGE_GRANULES, PAGE_SHIFT, SlabClass,
+    ElementsArena, FLAG_CLEAN, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS, FLAG_TRACE, GRANULE_BYTES, Heap,
+    ObjHeader, ObjectKind, PAGE_GRANULES, PAGE_SHIFT, SlabClass,
 };
 use crate::value::{DEAD_POISON_BITS, ElementsId, ObjectId, ShapeId};
 
@@ -92,8 +92,10 @@ fn sweep_word_fast(
             continue;
         }
         if !cfg!(feature = "gc_zeal") && masked == PLAIN_ARRAY && (word1 >> 32) == 0 {
-            if let Some(id) = ElementsId::from_raw(word1 as u32) {
-                elements.free(id);
+            if word3 & u64::from(FLAG_SHARED_ELEMENTS) == 0
+                && let Some(id) = ElementsId::from_raw(word1 as u32)
+            {
+                elements.free_owner(id);
             }
             second[1] = free_word3;
             first[0] = u64::from(*head);

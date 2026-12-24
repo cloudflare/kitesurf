@@ -480,6 +480,7 @@ fn shrink_snapshot(vm: &mut Vm) {
     vm.natives.shrink_to_fit();
     vm.native_objects.shrink_to_fit();
     vm.proto_cache.reset();
+    crate::vm::name_lists::clear_cached(vm);
 }
 
 #[cfg(test)]

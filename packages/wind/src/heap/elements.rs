@@ -381,6 +381,8 @@ impl ElementsKind {
 #[derive(Clone, Debug, Default)]
 pub struct ElementsArena {
     pub(super) slots: Arena<ElementsKind>,
+    #[cfg(any(test, debug_assertions))]
+    shared: rustc_hash::FxHashSet<u32>,
 }
 
 impl ElementsArena {
@@ -388,6 +390,32 @@ impl ElementsArena {
     pub fn new() -> Self {
         Self::default()
     }
+
+    #[cfg(any(test, debug_assertions))]
+    #[inline(always)]
+    fn assert_mutable(&self, id: ElementsId) {
+        assert!(
+            !self.shared.contains(&id.raw()),
+            "mutating shared elements {id:?}"
+        );
+    }
+
+    #[cfg(not(any(test, debug_assertions)))]
+    #[inline(always)]
+    fn assert_mutable(&self, _id: ElementsId) {}
+
+    /// Marks an elements buffer as shared with the hidden owner array of a cached result.
+    /// Cleared by the owner's free path; every other mutable access panics in checked builds.
+    #[cfg(any(test, debug_assertions))]
+    #[inline(always)]
+    pub(crate) fn mark_shared(&mut self, id: ElementsId) {
+        self.shared.insert(id.raw());
+    }
+
+    /// Release builds keep no shared-element guard state.
+    #[cfg(not(any(test, debug_assertions)))]
+    #[inline(always)]
+    pub(crate) fn mark_shared(&mut self, _id: ElementsId) {}
 
     /// Allocates an elements buffer.
     #[inline]
@@ -404,6 +432,7 @@ impl ElementsArena {
     /// Mutably borrows the elements buffer at `id`.
     #[inline(always)]
     pub fn get_mut(&mut self, id: ElementsId) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
+        self.assert_mutable(id);
         self.slots.get_raw_mut(id.raw())
     }
 
@@ -415,6 +444,7 @@ impl ElementsArena {
         id: ElementsId,
         index: u32,
     ) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
+        self.assert_mutable(id);
         self.slots.get_raw_mut_at(id.raw(), index as usize)
     }
 
@@ -427,6 +457,7 @@ impl ElementsArena {
         index: u32,
         value: Value,
     ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
+        self.assert_mutable(id);
         self.slots
             .get_raw_mut_storing_at(id.raw(), index as usize, value)
     }
@@ -437,6 +468,7 @@ impl ElementsArena {
         &mut self,
         id: ElementsId,
     ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
+        self.assert_mutable(id);
         self.slots.get_raw_mut_storing(id.raw(), Value::UNDEFINED)
     }
 
@@ -446,6 +478,7 @@ impl ElementsArena {
         &mut self,
         id: ElementsId,
     ) -> Option<super::arena::ArenaMutFixed<'_, ElementsKind>> {
+        self.assert_mutable(id);
         self.slots.get_raw_mut_same_bytes(id.raw())
     }
 
@@ -453,6 +486,7 @@ impl ElementsArena {
     /// nothing for the collector, so loops over them must not pay for telling it.
     #[inline(always)]
     pub(crate) fn overwrite(&mut self, id: ElementsId, index: u32, value: Value) -> Option<()> {
+        self.assert_mutable(id);
         let position = index as usize;
         match self.slots.slot_mut(id.raw())? {
             ElementsKind::PackedF64(data) => *data.get_mut(position)? = value.as_f64()?,
@@ -476,6 +510,7 @@ impl ElementsArena {
     /// representation. Growth, promotion and `Empty` fall back to `get_mut_at` for byte accounting.
     #[inline(always)]
     pub(crate) fn push_one(&mut self, id: ElementsId, value: Value) -> Value {
+        self.assert_mutable(id);
         let raw = id.raw();
         let max = MAX_DENSE_ARRAY_LEN as usize;
         let Some(slot) = self.slots.slot_mut(raw) else {
@@ -551,6 +586,7 @@ impl ElementsArena {
         index: u32,
         value: Value,
     ) -> Option<bool> {
+        self.assert_mutable(id);
         let raw = id.raw();
         let pos = index as usize;
         let max = MAX_DENSE_ARRAY_LEN as usize;
@@ -610,6 +646,20 @@ impl ElementsArena {
     /// Frees the elements buffer at `id`.
     #[inline]
     pub fn free(&mut self, id: ElementsId) -> Option<ElementsKind> {
+        #[cfg(any(test, debug_assertions))]
+        assert!(
+            !self.shared.contains(&id.raw()),
+            "freeing shared elements {id:?}"
+        );
+        self.slots.free_raw(id.raw())
+    }
+
+    /// Frees a buffer that its object owns, clearing any shared marker left by the owner.
+    /// Ordinary objects and hidden owner arrays both use this path.
+    #[inline(always)]
+    pub fn free_owner(&mut self, id: ElementsId) -> Option<ElementsKind> {
+        #[cfg(any(test, debug_assertions))]
+        self.shared.remove(&id.raw());
         self.slots.free_raw(id.raw())
     }
 
@@ -683,5 +733,40 @@ impl ElementsArena {
         self.get_mut(id)
             .map(|mut kind| kind.promote_to_values())
             .unwrap_or(false)
+    }
+}
+
+impl super::Heap {
+    /// Returns an exclusively owned `ElementsId` for `id`, copying shared storage on first write.
+    /// Never allocates an object, so callers need no extra roots even under `gc_zeal`.
+    #[inline]
+    pub(crate) fn own_elements(&mut self, id: crate::value::ObjectId) -> Option<ElementsId> {
+        let header = self.header(id);
+        let elements = header.elements?;
+        if header.flags & super::FLAG_SHARED_ELEMENTS != 0 {
+            return Some(self.unshare_elements(id, header, elements));
+        }
+        Some(elements)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unshare_elements(
+        &mut self,
+        id: crate::value::ObjectId,
+        mut header: super::ObjHeader,
+        shared: ElementsId,
+    ) -> ElementsId {
+        let copy = self
+            .elements
+            .get(shared)
+            .cloned()
+            .unwrap_or(ElementsKind::Empty);
+        let owned = self.alloc_elements(copy);
+        header.elements = Some(owned);
+        header.flags &= !super::FLAG_SHARED_ELEMENTS;
+        header.payload = 0;
+        self.set_header(id, &header);
+        owned
     }
 }

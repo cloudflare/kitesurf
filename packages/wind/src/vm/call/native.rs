@@ -12,7 +12,10 @@ use crate::builtins::collections::{keyed, weak};
 use crate::builtins::object::{get_global, own_entry};
 use crate::builtins::{date_math, math_ops};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_EXOTIC, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind};
+use crate::heap::{
+    FLAG_EXOTIC, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS,
+    ObjectKind,
+};
 use crate::host::HostHooks;
 use crate::string::StringKind;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
@@ -114,6 +117,8 @@ impl Shortcut {
     const OBJ_TO_STRING: Self = Self(64);
     const REGEXP_EXEC: Self = Self(65);
     const REGEXP_TEST: Self = Self(66);
+    const OBJECT_KEYS: Self = Self(77);
+    const STRING_SPLIT: Self = Self(78);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -131,6 +136,7 @@ enum Owner {
     Prototype(&'static str),
 }
 
+#[rustfmt::skip]
 const MARKS: [(Owner, &[(&str, Shortcut)]); 19] = [
     (
         Owner::Global,
@@ -173,6 +179,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 19] = [
             ("replace", Shortcut::REPLACE),
             ("codePointAt", Shortcut::CODE_POINT_AT),
             ("slice", Shortcut::STRING_SLICE),
+            ("split", Shortcut::STRING_SPLIT),
         ],
     ),
     (
@@ -186,7 +193,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 19] = [
             ("toString", Shortcut::OBJ_TO_STRING),
         ],
     ),
-    (Owner::Object("Object"), &[("hasOwn", Shortcut::HAS_OWN)]),
+    (Owner::Object("Object"), &[("hasOwn", Shortcut::HAS_OWN), ("keys", Shortcut::OBJECT_KEYS)]),
     (Owner::Object("Array"), &[("isArray", Shortcut::IS_ARRAY)]),
     (
         Owner::Prototype("Array"),
@@ -628,7 +635,7 @@ fn take_shortcut(
         if let Some(method) = Method::of(shortcut.0) {
             return rounds::start(vm, host, method, window, a, argc, instr_pc, resume_pc);
         }
-        if shortcut.0 >= Shortcut::REGEXP_EXEC.0 {
+        if shortcut.0 >= Shortcut::REGEXP_EXEC.0 && shortcut.0 <= Shortcut::REGEXP_TEST.0 {
             return date_string::regexp_packed(vm, shortcut, this, first, instr_pc, resume_pc);
         }
         return date_string::extended_shortcut(
@@ -968,7 +975,8 @@ fn reflect_set(
     let same_target = receiver.as_object() == Some(id);
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
-        let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_FROZEN | FLAG_SEALED;
+        let checked =
+            FLAG_EXTENSIBLE | FLAG_IS_PROTO | FLAG_FROZEN | FLAG_SEALED | FLAG_SHARED_ELEMENTS;
         if header.flags & checked != FLAG_EXTENSIBLE {
             return None;
         }
