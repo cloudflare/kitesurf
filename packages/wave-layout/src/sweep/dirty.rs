@@ -49,9 +49,8 @@ pub struct Marks {
 }
 
 impl Marks {
-    pub(super) fn reset(&mut self, records: u32) {
+    pub(super) fn reset(&mut self) {
         self.bytes.clear();
-        self.bytes.resize(records as usize, 0);
         self.roots.clear();
         self.counters = false;
         self.candidates.clear();
@@ -194,7 +193,7 @@ pub(super) fn build(
     out: &mut Marks,
 ) {
     let record_count = records.blocks.len();
-    out.reset(record_count);
+    out.reset();
     let changes = doc.child_changes();
     let damage = doc.damage();
     let emptied_unknown = emptied.is_none();
@@ -207,16 +206,18 @@ pub(super) fn build(
         || (!emptied.is_empty() && other_bits);
     out.counters = changes.is_none() && !is_unknown && damage.contains(Damage::COUNTERS);
     if is_unknown {
-        for byte in &mut out.bytes {
-            *byte |= DIRTY;
-        }
+        out.bytes.resize(record_count as usize, DIRTY);
         if record_count > 0 {
             out.roots.push(0);
         }
         return;
     }
-    let is_child_edit = changes.is_some() || !emptied.is_empty();
     let dirty = DirtyNodes::of(doc);
+    if !out.counters && changes.is_none() && emptied.is_empty() && dirty.nodes().is_empty() {
+        return;
+    }
+    out.bytes.resize(record_count as usize, 0);
+    let is_child_edit = changes.is_some() || !emptied.is_empty();
     for &node in dirty.nodes() {
         if dirty.is_text(node) {
             out.mark_node(doc, node, TEXT, &index_of);

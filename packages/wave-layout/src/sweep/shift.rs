@@ -13,7 +13,7 @@ use super::record::{BlockRecord, ParagraphRecord, NO_BASELINE, NO_RECORD};
 use super::styles::{Role, Styles, STYLE_BFC, STYLE_PLACES_ITEMS, STYLE_SCROLLS};
 use super::update::{
     chain_ids, check_block, check_island, check_positioned, collect_children, ending,
-    positioned_checks, write_patches, ChangedParagraph, Patches,
+    positioned_checks, write_patches, ChangedParagraph, Patches, PositionedInfo,
 };
 use super::walk::Records;
 use crate::geometry::Direction;
@@ -283,14 +283,13 @@ fn replay<'d>(
         last: None,
         old_first: block.first_baseline,
         old_last: block.last_baseline,
-        origin_records: positioned.origins,
+        positioned,
         origin_seen: Vec::new(),
-        auto_top: positioned.auto_top,
         changed_hit: false,
         mixed: !blocks.is_empty(),
         block,
     };
-    run.origin_seen = vec![false; run.origin_records.len()];
+    run.origin_seen = vec![false; run.positioned.origins.len()];
     run.run(&blocks, paragraphs)?;
     run.finish()
 }
@@ -312,9 +311,8 @@ struct Replay<'a, 'd> {
     last: Option<Last>,
     old_first: f32,
     old_last: f32,
-    origin_records: Vec<usize>,
+    positioned: PositionedInfo,
     origin_seen: Vec<bool>,
-    auto_top: Vec<(usize, u32)>,
     changed_hit: bool,
     mixed: bool,
     block: BlockRecord,
@@ -323,7 +321,7 @@ struct Replay<'a, 'd> {
 impl Replay<'_, '_> {
     fn run(&mut self, blocks: &[u32], paragraphs: &[u32]) -> Result<(), &'static str> {
         let need_dom =
-            !self.origin_records.is_empty() || (!blocks.is_empty() && !paragraphs.is_empty());
+            !self.positioned.origins.is_empty() || (!blocks.is_empty() && !paragraphs.is_empty());
         if !need_dom {
             if blocks.is_empty() {
                 for &p in paragraphs {
@@ -337,7 +335,7 @@ impl Replay<'_, '_> {
             return Ok(());
         }
         let (mut ib, mut ip) = (0, 0);
-        let mut remaining = self.origin_records.len();
+        let mut remaining = self.positioned.origins.len();
         let mut current = flat::first_child(self.doc, self.info.node, false);
         while let Some(node) = current {
             if ib < blocks.len()
@@ -373,7 +371,8 @@ impl Replay<'_, '_> {
                 if role == Role::OutOfFlow {
                     self.oof(node)?;
                     let seen = self
-                        .origin_records
+                        .positioned
+                        .origins
                         .iter()
                         .enumerate()
                         .filter(|&(pos, &index)| {
@@ -401,8 +400,8 @@ impl Replay<'_, '_> {
 
     fn oof(&mut self, node: NodeId) -> Result<(), &'static str> {
         let (old_block, new_block) = (self.flow_block(self.old), self.flow_block(self.new));
-        for pos in 0..self.origin_records.len() {
-            let index = self.origin_records[pos];
+        for pos in 0..self.positioned.origins.len() {
+            let index = self.positioned.origins[pos];
             let record = self
                 .records
                 .positioned
@@ -412,11 +411,18 @@ impl Replay<'_, '_> {
             if record.node != node || self.origin_seen[pos] {
                 continue;
             }
-            if record.position.ok_or("positioned")?.y.to_bits() != old_block.to_bits() {
+            let position = record
+                .position
+                .filter(|p| p.x_center.is_none() && p.y_center.is_none());
+            let simple = record.logical && position.is_some();
+            if simple && position.is_some_and(|p| p.y.to_bits() != old_block.to_bits()) {
                 return Err("positioned");
             }
             self.origin_seen[pos] = true;
             if new_block.to_bits() != old_block.to_bits() {
+                if !simple {
+                    return Err("positioned");
+                }
                 let el = self.doc.element(node).ok_or("positioned")?;
                 let style_id = self.styles.of(el).ok_or("style")?;
                 if matches!(
@@ -743,7 +749,14 @@ impl Replay<'_, '_> {
             return Err("heightLimit");
         }
         let new_rb = self.new_reach.1.max(new.height);
-        check_positioned(self.records, self.patches, &self.auto_top, self.info.id)?;
+        check_positioned(
+            self.records,
+            self.patches,
+            &self.positioned,
+            self.info.id,
+            self.block.height,
+            new.height,
+        )?;
         let result = BlockRecord {
             height: new.height,
             margin_bottom: new.margin_bottom,

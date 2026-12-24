@@ -77,11 +77,17 @@ impl Patches {
     pub(super) fn positioned_moved(&self, index: usize) -> bool {
         self.positioned.iter().any(|&(at, _)| at == index)
     }
+
+    pub(super) fn paragraph_moved(&self, index: u32) -> bool {
+        self.paragraphs.iter().any(|&(at, _)| at == index)
+    }
 }
 
 pub(super) struct PositionedInfo {
     pub(super) origins: Vec<usize>,
+    pub(super) inline_origins: Vec<(usize, u32)>,
     pub(super) auto_top: Vec<(usize, u32)>,
+    pub(super) height_dependent: Vec<usize>,
 }
 
 pub(super) const KNOWN: u32 = RECORD_ISLAND
@@ -253,18 +259,19 @@ pub(super) fn positioned_checks(
     styles: &mut Styles<'_>,
     id: u32,
 ) -> Result<PositionedInfo, &'static str> {
-    let (mut origins, mut auto_top) = (Vec::new(), Vec::new());
+    let mut info = PositionedInfo {
+        origins: Vec::new(),
+        inline_origins: Vec::new(),
+        auto_top: Vec::new(),
+        height_dependent: Vec::new(),
+    };
     for (index, record) in records.positioned.iter().enumerate() {
         if record.origin == id {
-            let position = record.position.ok_or("positioned")?;
-            if record.paragraph != NO_RECORD
-                || !record.logical
-                || position.x_center.is_some()
-                || position.y_center.is_some()
-            {
-                return Err("positioned");
+            if record.paragraph != NO_RECORD {
+                info.inline_origins.push((index, record.paragraph));
+            } else {
+                info.origins.push(index);
             }
-            origins.push(index);
         }
         if record.block != id {
             continue;
@@ -272,19 +279,22 @@ pub(super) fn positioned_checks(
         let el = doc.element(record.node).ok_or("positioned")?;
         let style_id = styles.of(el).ok_or("style")?;
         let style = &styles.get(style_id).style;
+        if matches!(style.inset()[0], LengthPctAuto::Auto) {
+            info.auto_top.push((index, record.origin));
+        }
+        if style.position == PositionKind::Fixed {
+            continue;
+        }
         if !matches!(style.inset()[2], LengthPctAuto::Auto)
             || !matches!(style.inset()[0], LengthPctAuto::Auto | LengthPctAuto::Px(_))
             || pct(style.height)
             || pct(style.min_height())
             || pct(style.max_height())
         {
-            return Err("positioned");
-        }
-        if matches!(style.inset()[0], LengthPctAuto::Auto) {
-            auto_top.push((index, record.origin));
+            info.height_dependent.push(index);
         }
     }
-    Ok(PositionedInfo { origins, auto_top })
+    Ok(info)
 }
 
 pub(super) fn collect_children(
@@ -351,10 +361,12 @@ pub(super) fn ending(used: &Used, bfc: bool, cursor: f32, pending: Strut) -> End
 pub(super) fn check_positioned(
     records: &Records,
     patches: &Patches,
-    auto_top: &[(usize, u32)],
+    info: &PositionedInfo,
     id: u32,
+    old_height: f32,
+    new_height: f32,
 ) -> Result<(), &'static str> {
-    for &(index, origin) in auto_top {
+    for &(index, origin) in &info.auto_top {
         if patches.positioned_moved(index) {
             return Err("positioned");
         }
@@ -372,6 +384,14 @@ pub(super) fn check_positioned(
             }
         }
     }
+    for &(_, paragraph) in &info.inline_origins {
+        if patches.paragraph_moved(paragraph) {
+            return Err("positioned");
+        }
+    }
+    if old_height.to_bits() != new_height.to_bits() && !info.height_dependent.is_empty() {
+        return Err("positioned");
+    }
     Ok(())
 }
 
@@ -385,6 +405,9 @@ pub(super) fn apply<'a>(
     live: Option<super::probe::OldPage<'_>>,
     layout: Option<super::island::OldLayout<'a>>,
 ) -> Outcome {
+    if marks.roots.is_empty() && !marks.counters {
+        return Outcome::Covered;
+    }
     if super::child_edit::wanted(marks) {
         if let Some(layout) = layout {
             match super::child_edit::apply(records, doc, styles, finder, marks, layout) {

@@ -123,7 +123,8 @@ fn run<'a>(
         }
     }
     if root == 0 {
-        return Err("multi");
+        // Every candidate was a paint-only change, so the layout records stay as they are.
+        return Ok(());
     }
     check(records, marks, root)?;
     for _ in 0..8 {
