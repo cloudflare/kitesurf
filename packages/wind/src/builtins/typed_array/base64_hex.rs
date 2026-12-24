@@ -51,10 +51,12 @@ impl Decoded {
 }
 #[cfg(feature = "local-base64-hex")]
 #[rustfmt::skip]
+#[optimize(size)]
 fn read_string(vm: &Vm, value: Value) -> R<Vec<u16>> {
     let id = value.as_string().ok_or_else(|| te("argument must be a string"))?; Ok(vm.heap.strings.code_units(id))
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn option_value(vm: &mut Vm, host: Host<'_>, options: Value, name: &str) -> R<Option<Value>> {
     if options.is_undefined() { return Ok(None); }
     if !options.is_object() { return Err(te("options must be an object")); }
@@ -62,11 +64,13 @@ fn option_value(vm: &mut Vm, host: Host<'_>, options: Value, name: &str) -> R<Op
     Ok((!value.is_undefined()).then_some(value))
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn option_string(vm: &mut Vm, host: Host<'_>, options: Value, name: &str, bad: &str) -> R<Option<StringId>> {
     let Some(value) = option_value(vm, host, options, name)? else { return Ok(None); };
     value.as_string().map(Some).ok_or_else(|| te(bad))
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn read_alphabet(vm: &mut Vm, host: Host<'_>, options: Value) -> R<Alphabet> {
     let Some(id) = option_string(vm, host, options, "alphabet", "alphabet must be a string")? else { return Ok(Alphabet::Base64); };
     let s = &vm.heap.strings;
@@ -76,6 +80,7 @@ fn read_alphabet(vm: &mut Vm, host: Host<'_>, options: Value) -> R<Alphabet> {
 }
 #[cfg(feature = "local-base64-hex")]
 #[rustfmt::skip]
+#[optimize(size)]
 fn read_last_chunk(vm: &mut Vm, host: Host<'_>, options: Value) -> R<LastChunkHandling> {
     let bad = "lastChunkHandling must be a string";
     let Some(id) = option_string(vm, host, options, "lastChunkHandling", bad)? else { return Ok(LastChunkHandling::Loose); };
@@ -86,11 +91,13 @@ fn read_last_chunk(vm: &mut Vm, host: Host<'_>, options: Value) -> R<LastChunkHa
     else { Err(te("invalid lastChunkHandling option")) }
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn read_omit_padding(vm: &mut Vm, host: Host<'_>, options: Value) -> R<bool> {
     Ok(option_value(vm, host, options, "omitPadding")?.is_some_and(|value| to_bool(vm, value)))
 }
 #[cfg(not(feature = "local-base64-hex"))]
 #[rustfmt::skip]
+#[optimize(size)]
 fn normalized_options(vm: &mut Vm, alphabet: Alphabet, omit_padding: bool) -> R<Value> {
     if alphabet == Alphabet::Base64 && !omit_padding { return Ok(Value::UNDEFINED); }
     with_roots(vm, |vm| {
@@ -108,12 +115,15 @@ fn normalized_options(vm: &mut Vm, alphabet: Alphabet, omit_padding: bool) -> R<
 }
 #[cfg(feature = "local-base64-hex")]
 #[rustfmt::skip]
+#[optimize(size)]
 fn syntax_error() -> JsError { JsError::new(ErrorKind::SyntaxError, "invalid base64 or hex input") }
 #[cfg(feature = "local-base64-hex")]
 #[rustfmt::skip]
+#[optimize(size)]
 fn is_ws(unit: u16) -> bool { WHITESPACE.contains(&unit) }
 #[cfg(feature = "local-base64-hex")]
 #[rustfmt::skip]
+#[optimize(size)]
 fn decode_char(unit: u16, alphabet: Alphabet) -> Option<u8> {
     let value = match unit {
         0x41..=0x5A => unit - 0x41, 0x61..=0x7A => unit - 0x61 + 26, 0x30..=0x39 => unit - 0x30 + 52,
@@ -125,6 +135,7 @@ fn decode_char(unit: u16, alphabet: Alphabet) -> Option<u8> {
 }
 #[cfg(feature = "local-base64-hex")]
 #[rustfmt::skip]
+#[optimize(size)]
 fn hex_nibble(unit: u16) -> Option<u8> {
     match unit {
         0x30..=0x39 => Some((unit - 0x30) as u8), 0x41..=0x46 => Some((unit - 0x41 + 10) as u8),
@@ -133,6 +144,7 @@ fn hex_nibble(unit: u16) -> Option<u8> {
 }
 #[cfg(feature = "local-base64-hex")]
 #[rustfmt::skip]
+#[optimize(size)]
 fn emit(bytes: &mut Vec<u8>, chunk: &[u8; 4], count: usize) {
     let [a, b, c, d] = *chunk;
     bytes.push((a << 2) | (b >> 4));
@@ -141,11 +153,13 @@ fn emit(bytes: &mut Vec<u8>, chunk: &[u8; 4], count: usize) {
 }
 #[cfg(feature = "local-base64-hex")]
 #[rustfmt::skip]
+#[optimize(size)]
 fn padding_bits_ok(chunk: &[u8; 4], have: usize) -> bool {
     match have { 2 => chunk[1] & 0x0F == 0, 3 => chunk[2] & 0x03 == 0, _ => false }
 }
 #[cfg(feature = "local-base64-hex")]
 #[rustfmt::skip]
+#[optimize(size)]
 fn decode_base64(units: &[u16], alphabet: Alphabet, handling: LastChunkHandling, max_length: usize) -> Decoded {
     let len = units.len();
     let (mut read, mut bytes, mut last_boundary) = (0usize, Vec::new(), 0usize);
@@ -193,6 +207,7 @@ fn decode_base64(units: &[u16], alphabet: Alphabet, handling: LastChunkHandling,
 }
 #[cfg(feature = "local-base64-hex")]
 #[rustfmt::skip]
+#[optimize(size)]
 fn decode_hex(units: &[u16], max_length: usize) -> Decoded {
     let len = units.len();
     if !len.is_multiple_of(2) { return Decoded::fail(Vec::new(), 0); }
@@ -205,6 +220,7 @@ fn decode_hex(units: &[u16], max_length: usize) -> Decoded {
     Decoded::ok(bytes, read)
 }
 #[cfg(feature = "local-base64-hex")]
+#[optimize(size)]
 fn base64_len(len: usize, omit_padding: bool) -> Option<usize> {
     let full = (len / 3).checked_mul(4)?;
     let tail = match len % 3 {
@@ -228,6 +244,7 @@ fn base64_len(len: usize, omit_padding: bool) -> Option<usize> {
 }
 
 #[cfg(feature = "local-base64-hex")]
+#[optimize(size)]
 fn encode_base64_with_limit(
     bytes: &[u8],
     alphabet: Alphabet,
@@ -272,10 +289,12 @@ fn encode_base64_with_limit(
     Ok(out)
 }
 #[cfg(feature = "local-base64-hex")]
+#[optimize(size)]
 fn encode_base64(bytes: &[u8], alphabet: Alphabet, omit_padding: bool) -> R<Vec<u8>> {
     encode_base64_with_limit(bytes, alphabet, omit_padding, MAX_STRING_UNITS as usize)
 }
 #[cfg(feature = "local-base64-hex")]
+#[optimize(size)]
 fn encode_hex_with_limit(bytes: &[u8], limit: usize) -> R<Vec<u8>> {
     let len = bytes
         .len()
@@ -291,10 +310,12 @@ fn encode_hex_with_limit(bytes: &[u8], limit: usize) -> R<Vec<u8>> {
 }
 
 #[cfg(feature = "local-base64-hex")]
+#[optimize(size)]
 fn encode_hex(bytes: &[u8]) -> R<Vec<u8>> {
     encode_hex_with_limit(bytes, MAX_STRING_UNITS as usize)
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn uint8_kind(vm: &mut Vm, host: Host<'_>, this: Value) -> R<ResolvedView> {
     if let Some(id) = this.as_object() { sync_view_buffer(vm, host, id); }
     let parts = resolve_ta(vm, this)?;
@@ -302,15 +323,18 @@ fn uint8_kind(vm: &mut Vm, host: Host<'_>, this: Value) -> R<ResolvedView> {
     Ok(parts)
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn uint8_attached(vm: &mut Vm, host: Host<'_>, this: Value) -> R<ResolvedView> {
     uint8_kind(vm, host, this)?; ta_checked(vm, this)
 }
 #[cfg(feature = "local-base64-hex")]
 #[rustfmt::skip]
+#[optimize(size)]
 fn uint8_bytes(vm: &mut Vm, host: Host<'_>, this: Value) -> R<Vec<u8>> {
     let parts = uint8_attached(vm, host, this)?; copy_view_as(vm, host, &parts, Kind::Uint8)
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn uint8_writable(vm: &mut Vm, host: Host<'_>, this: Value) -> R<ResolvedView> {
     let parts = uint8_attached(vm, host, this)?;
     if buffer_is_immutable(vm, parts.buf) { return Err(te("immutable ArrayBuffer")); }
@@ -318,11 +342,13 @@ fn uint8_writable(vm: &mut Vm, host: Host<'_>, this: Value) -> R<ResolvedView> {
 }
 #[cfg(feature = "local-base64-hex")]
 #[rustfmt::skip]
+#[optimize(size)]
 fn make_uint8_array(vm: &mut Vm, bytes: Vec<u8>) -> R<Value> {
     let proto = vm.intrinsics.uint8_array_proto; alloc_ta_from_bytes(vm, Kind::Uint8, proto, bytes)
 }
 #[cfg(feature = "local-base64-hex")]
 #[rustfmt::skip]
+#[optimize(size)]
 fn result_pair(vm: &mut Vm, read: usize, written: usize) -> R<Value> {
     with_roots(vm, |vm| {
         let id = fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, vm.intrinsics.object_proto);
@@ -335,6 +361,7 @@ fn result_pair(vm: &mut Vm, read: usize, written: usize) -> R<Value> {
     })
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn from_base64(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     #[cfg(feature = "local-base64-hex")]
     {
@@ -351,6 +378,7 @@ fn from_base64(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<V
     }
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn from_hex(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     #[cfg(feature = "local-base64-hex")]
     {
@@ -365,6 +393,7 @@ fn from_hex(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Val
     }
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn to_base64(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     uint8_kind(vm, host, this)?;
     let options = arg(args, 0);
@@ -387,6 +416,7 @@ fn to_base64(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Valu
     }
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn to_hex(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     #[cfg(feature = "local-base64-hex")]
     {
@@ -403,6 +433,7 @@ fn to_hex(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value>
     }
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn set_from_base64(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     uint8_writable(vm, host, this)?;
     #[cfg(feature = "local-base64-hex")]
@@ -422,6 +453,7 @@ fn set_from_base64(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> 
     }
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn set_from_hex(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = uint8_writable(vm, host, this)?;
     #[cfg(feature = "local-base64-hex")]
@@ -440,6 +472,7 @@ fn set_from_hex(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<V
 }
 /// Installs the Uint8Array base64 and hex static and prototype methods.
 #[rustfmt::skip]
+#[optimize(size)]
 pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
     let Some(ctor) = named_ctor(vm, "Uint8Array") else { return; };
     let Ok(proto_value) = get_property(vm, host, ctor, crate::atom::Atom::PROTOTYPE) else { return; };
@@ -452,6 +485,7 @@ pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
     method(vm, host, proto_value, "setFromHex", set_from_hex);
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn named_ctor(vm: &mut Vm, name: &str) -> Option<Value> {
     let atom = vm.atoms.intern(name);
     vm.global_binding(atom).map(|binding| binding.value).filter(|value| value.is_object())

@@ -21,6 +21,7 @@ type HostRef<'a> = &'a mut dyn HostHooks<Vm>;
 
 const OUT_OF_BOUNDS: &str = "TypedArray view is out of bounds";
 
+#[optimize(size)]
 pub(super) fn copy_bytes(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -47,6 +48,7 @@ pub(super) fn copy_bytes(
     Ok(out)
 }
 
+#[optimize(size)]
 pub(super) fn store_bytes(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -72,6 +74,7 @@ pub(super) fn store_bytes(
 }
 
 /// Copies the elements of a view, converted to `kind`, as the bytes of a view of that kind.
+#[optimize(size)]
 pub(super) fn copy_view_as(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -99,6 +102,7 @@ pub(super) fn copy_view_as(
 }
 
 /// Copies `len` bytes between buffers in bounded chunks, preserving overlap.
+#[optimize(size)]
 pub(super) fn copy_between(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -158,6 +162,7 @@ pub(super) fn store_element(
 }
 
 /// Allocates a typed array that owns `bytes`, whose length is a multiple of the element size.
+#[optimize(size)]
 pub(super) fn alloc_ta_from_bytes(
     vm: &mut Vm,
     kind: Kind,

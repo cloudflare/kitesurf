@@ -25,11 +25,13 @@ const STRING_ITER_GLOBALS: [&str; 3] = [
     "__ks_string_iter_next",
 ];
 
+#[optimize(size)]
 fn hidden_global(vm: &mut Vm, name: &str) -> Option<Value> {
     let atom = vm.atoms.intern(name);
     vm.global_binding(atom).map(|binding| binding.value)
 }
 
+#[optimize(size)]
 fn own_data_value(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Value> {
     let entry = crate::builtins::object::own_entry(vm, id, atom)?;
     if entry.flags.is_accessor() {
@@ -38,6 +40,7 @@ fn own_data_value(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Value> {
     Some(entry.value)
 }
 
+#[optimize(size)]
 fn is_native_named(vm: &Vm, value: Value, name: &str) -> bool {
     let Some(id) = value.as_object() else {
         return false;
@@ -53,6 +56,7 @@ fn is_native_named(vm: &Vm, value: Value, name: &str) -> bool {
 
 /// Checks that the iterator method of `proto` and the `next` of its original iterator are still
 /// the built-ins captured at install time.
+#[optimize(size)]
 fn iterator_originals_ok(vm: &mut Vm, proto: ObjectId, globals: &[&str; 3], name: &str) -> bool {
     let (Some(orig_fn), Some(orig_proto), Some(orig_next)) = (
         hidden_global(vm, globals[0]),
@@ -77,6 +81,7 @@ fn iterator_originals_ok(vm: &mut Vm, proto: ObjectId, globals: &[&str; 3], name
     current_next.to_bits() == orig_next.to_bits() && is_native_named(vm, current_next, "next")
 }
 
+#[optimize(size)]
 pub(super) fn capture_array_iterator_originals(vm: &mut Vm, host: Host<'_>) {
     let Some(array_proto) = vm.intrinsics.array_proto else {
         return;
@@ -165,6 +170,7 @@ pub(crate) fn array_fast_path_ok(vm: &mut Vm, id: ObjectId) -> bool {
         && current_next == Some(Value::from_object(orig_next))
 }
 
+#[optimize(size)]
 pub(super) fn proto_method(
     vm: &mut Vm,
     host: Host<'_>,
@@ -184,6 +190,7 @@ pub(super) fn proto_method(
     get_property(vm, host, instance, atom)
 }
 
+#[optimize(size)]
 fn is_native_fn(vm: &Vm, value: Value, expected: crate::vm::NativeFnPtr) -> bool {
     let Some(id) = value.as_object() else {
         return false;
@@ -196,6 +203,7 @@ fn is_native_fn(vm: &Vm, value: Value, expected: crate::vm::NativeFnPtr) -> bool
             .is_some_and(|native| core::ptr::fn_addr_eq(native.func, expected))
 }
 
+#[optimize(size)]
 pub(super) fn fill_set(
     vm: &mut Vm,
     host: Host<'_>,
@@ -231,6 +239,7 @@ pub(super) fn fill_set(
     })
 }
 
+#[optimize(size)]
 fn insert_dense_array_into_set(vm: &mut Vm, payload: u32, arr_id: ObjectId) -> bool {
     let header = vm.heap.header(arr_id);
     if header.kind != ObjectKind::Array
@@ -292,6 +301,7 @@ fn insert_dense_array_into_set(vm: &mut Vm, payload: u32, arr_id: ObjectId) -> b
     true
 }
 
+#[optimize(size)]
 pub(super) fn fill_map(
     vm: &mut Vm,
     host: Host<'_>,
@@ -313,6 +323,7 @@ pub(super) fn fill_map(
     })
 }
 
+#[optimize(size)]
 fn dense_entry_pair(vm: &Vm, id: ObjectId) -> Option<(Value, Value)> {
     let header = vm.heap.header(id);
     if header.shape != ShapeId::DENSE_ARRAY {
@@ -337,6 +348,7 @@ fn dense_entry_pair(vm: &Vm, id: ObjectId) -> Option<(Value, Value)> {
     }
 }
 
+#[optimize(size)]
 fn store_map_entry(
     vm: &mut Vm,
     host: Host<'_>,
@@ -354,6 +366,7 @@ fn store_map_entry(
     Ok(())
 }
 
+#[optimize(size)]
 fn insert_map_entry(
     vm: &mut Vm,
     host: Host<'_>,

@@ -83,6 +83,7 @@ fn prepare_stateful_functions(vm: &mut Vm, promise: &mut PromiseIntrinsics) {
 }
 
 /// A fresh ordinary object with the slab class that its property count needs.
+#[optimize(size)]
 pub(super) fn ordinary(vm: &mut Vm, class: SlabClass, proto: Option<ObjectId>) -> ObjectId {
     fresh_object(vm, ObjectKind::Ordinary, class, ShapeId::EMPTY, proto)
 }
@@ -149,6 +150,7 @@ fn install_prototype(vm: &mut Vm, proto: ObjectId, promise: &mut PromiseIntrinsi
     let _ = define_data(vm, proto, key, tag, PropertyFlags::CONFIGURABLE);
 }
 
+#[optimize(size)]
 fn prelude_resolve(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let value = arg(args, 0);
     with_roots(vm, |vm| {
@@ -157,6 +159,7 @@ fn prelude_resolve(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) ->
     })
 }
 
+#[optimize(size)]
 fn prelude_capability(vm: &mut Vm, host: Host<'_>, _this: Value, _args: &[Value]) -> R<Value> {
     let ctor = protocol::object_value(vm.intrinsics.promise.ctor);
     statics::promise_with_resolvers(vm, host, ctor, &[])

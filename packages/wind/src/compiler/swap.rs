@@ -15,6 +15,7 @@ use crate::vm::CallFrame;
 const MAGIC: &[u8; 4] = b"KSJB";
 pub(crate) const SWAP_VERSION: u16 = 8;
 
+#[optimize(size)]
 fn corrupt(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
 }
@@ -38,28 +39,34 @@ struct Writer {
 }
 
 impl Writer {
+    #[optimize(size)]
     fn new(capacity: usize) -> Self {
         Self {
             out: Vec::with_capacity(capacity),
         }
     }
 
+    #[optimize(size)]
     fn u8(&mut self, value: u8) {
         self.out.push(value);
     }
 
+    #[optimize(size)]
     fn slice(&mut self, bytes: &[u8]) {
         self.out.extend_from_slice(bytes);
     }
 
+    #[optimize(size)]
     fn u16(&mut self, value: u16) {
         self.slice(&value.to_le_bytes());
     }
 
+    #[optimize(size)]
     fn u32(&mut self, value: u32) {
         self.slice(&value.to_le_bytes());
     }
 
+    #[optimize(size)]
     fn u64(&mut self, value: u64) {
         self.slice(&value.to_le_bytes());
     }
@@ -79,6 +86,7 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    #[optimize(size)]
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
     }
@@ -97,28 +105,34 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
+    #[optimize(size)]
     fn u8(&mut self) -> Result<u8, JsError> {
         Ok(self.take(1)?[0])
     }
 
+    #[optimize(size)]
     fn bytes<const N: usize>(&mut self) -> Result<[u8; N], JsError> {
         let mut array = [0u8; N];
         array.copy_from_slice(self.take(N)?);
         Ok(array)
     }
 
+    #[optimize(size)]
     fn u16(&mut self) -> Result<u16, JsError> {
         Ok(u16::from_le_bytes(self.bytes()?))
     }
 
+    #[optimize(size)]
     fn u32(&mut self) -> Result<u32, JsError> {
         Ok(u32::from_le_bytes(self.bytes()?))
     }
 
+    #[optimize(size)]
     fn u64(&mut self) -> Result<u64, JsError> {
         Ok(u64::from_le_bytes(self.bytes()?))
     }
 
+    #[optimize(size)]
     fn len(&mut self) -> Result<usize, JsError> {
         Ok(self.u32()? as usize)
     }
@@ -419,6 +433,7 @@ pub(crate) const SPARE_ROUNDS: u8 = 4;
 
 /// Empties everything that a chunk carries from running: inline caches, polymorphic tables and
 /// private keys. Stored code must start without them.
+#[optimize(size)]
 fn clear_swap_caches(body: &mut ChunkBody) {
     for cache in &mut body.ics {
         *cache = InlineCache::new(cache.atom);
@@ -427,6 +442,7 @@ fn clear_swap_caches(body: &mut ChunkBody) {
 }
 
 /// A constant that is not managed by the collector must be a real value with canonical bits.
+#[optimize(size)]
 fn valid_constant(value: Value) -> bool {
     if value.is_dead_poison() {
         return false;
@@ -448,6 +464,7 @@ fn valid_constant(value: Value) -> bool {
     .contains(&value)
 }
 
+#[optimize(size)]
 fn verify_restored_constants(body: &ChunkBody, roots: &[Value]) -> Result<(), JsError> {
     let mut allowed: Vec<u64> = roots.iter().map(|value| value.to_bits()).collect();
     allowed.sort_unstable();
@@ -498,6 +515,7 @@ pub fn restore_chunk(
 }
 
 /// Evicts a chunk for a pressure round unless a recent restore still spares it.
+#[optimize(size)]
 pub fn evict_chunk_round(
     chunks: &mut ChunkArena,
     frames: &[CallFrame],

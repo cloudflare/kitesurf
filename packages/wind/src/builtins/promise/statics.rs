@@ -15,6 +15,7 @@ use crate::vm::{Vm, caught_value};
 
 use super::{ordinary, protocol};
 
+#[optimize(size)]
 fn check_receiver(this: Value, method: &str) -> R<()> {
     if this.is_object() {
         return Ok(());

@@ -84,6 +84,7 @@ pub(crate) fn new_fulfilled_promise(vm: &mut Vm, value: Value) -> ObjectId {
     alloc_promise_with(vm, vm.intrinsics.promise.proto, Phase::Fulfilled(value))
 }
 
+#[optimize(size)]
 pub(crate) fn new_resolved_promise(vm: &mut Vm, host: Host<'_>, value: Value) -> ObjectId {
     if !value.is_object() {
         return new_fulfilled_promise(vm, value);
@@ -102,6 +103,7 @@ pub(crate) fn new_resolved_promise(vm: &mut Vm, host: Host<'_>, value: Value) ->
     promise
 }
 
+#[optimize(size)]
 pub(crate) fn new_rejected_promise_deferred(vm: &mut Vm, reason: Value) -> ObjectId {
     if reason.is_gc_managed() {
         let base = vm.enter_roots();
@@ -115,6 +117,7 @@ pub(crate) fn new_rejected_promise_deferred(vm: &mut Vm, reason: Value) -> Objec
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn report_deferred_rejection(vm: &mut Vm, host: Host<'_>, promise: ObjectId) {
     let base = vm.enter_roots();
     vm.root_temp(Value::from_object(promise));
@@ -216,6 +219,7 @@ pub(super) fn react_to(vm: &mut Vm, host: Host<'_>, promise: ObjectId, reaction:
 
 /// Whether the host still has to hear about this rejection; asking marks it as reported.
 /// A handler can arrive between the rejection and the job that wants to report it.
+#[optimize(size)]
 pub(super) fn note_unhandled(vm: &mut Vm, promise: ObjectId) -> bool {
     data_mut(vm, promise).is_some_and(|mut data| {
         let is_rejected = matches!(data.phase, Phase::Rejected(_));

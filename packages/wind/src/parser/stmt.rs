@@ -113,6 +113,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn is_directive_stmt(&self, stmt: StmtId, dir_span: Span) -> bool {
         match &self.arena.stmt(stmt).kind {
             StmtKind::Expr { expr } => {
@@ -744,6 +745,7 @@ impl Parser<'_> {
         Ok(acc)
     }
 
+    #[optimize(size)]
     fn lookahead_is_iteration_body(&mut self) -> Result<bool, JsError> {
         let state = self.lexer.state();
         let mut token = self.cur;

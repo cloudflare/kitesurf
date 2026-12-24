@@ -57,6 +57,7 @@ const KIND_SPECS: [(&str, Kind); 12] = [
     ("BigUint64Array", Kind::BigUint64),
 ];
 
+#[optimize(size)]
 fn kind_name(kind: Kind) -> &'static str {
     KIND_SPECS
         .iter()
@@ -64,10 +65,12 @@ fn kind_name(kind: Kind) -> &'static str {
         .map_or("", |spec| spec.0)
 }
 
+#[optimize(size)]
 fn ta_intrinsic_ctor(_vm: &mut Vm, _: HostRef<'_>, _: Value, _: &[Value]) -> R<Value> {
     Err(te("%TypedArray% is not directly constructible"))
 }
 
+#[optimize(size)]
 fn ta_to_string_tag(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     let Some(id) = this.as_object() else {
         return Ok(Value::UNDEFINED);
@@ -85,23 +88,28 @@ fn ta_to_string_tag(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -> R<
     }
 }
 
+#[optimize(size)]
 fn ta_make_iterator(vm: &mut Vm, host: HostRef<'_>, this: Value, kind: i32) -> R<Value> {
     ta_checked(vm, this)?;
     super::array::create_array_iterator(vm, host, this, kind)
 }
 
+#[optimize(size)]
 fn ta_keys(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     ta_make_iterator(vm, host, this, 0)
 }
 
+#[optimize(size)]
 fn ta_values(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     ta_make_iterator(vm, host, this, 1)
 }
 
+#[optimize(size)]
 fn ta_entries(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     ta_make_iterator(vm, host, this, 2)
 }
 
+#[optimize(size)]
 fn ta_to_locale_string(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = ta_checked(vm, this)?;
     let len = parts.view.length;
@@ -149,6 +157,7 @@ enum CbMode {
     ReduceRight,
 }
 
+#[optimize(size)]
 fn run_reduce(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -190,6 +199,7 @@ fn run_reduce(
     Ok(acc)
 }
 
+#[optimize(size)]
 fn run_predicate(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -231,6 +241,7 @@ fn run_predicate(
     }
 }
 
+#[optimize(size)]
 fn is_sloppy_closure(vm: &Vm, value: Value) -> bool {
     let Some(id) = value.as_object() else {
         return false;
@@ -253,6 +264,7 @@ fn is_sloppy_closure(vm: &Vm, value: Value) -> bool {
         .is_some_and(|flags| flags.has(crate::compiler::bytecode::ChunkFlags::STRICT))
 }
 
+#[optimize(size)]
 fn callback_this(vm: &Vm, callback: Value, this_arg: Value) -> Value {
     if this_arg.is_nullish()
         && is_sloppy_closure(vm, callback)
@@ -263,6 +275,7 @@ fn callback_this(vm: &Vm, callback: Value, this_arg: Value) -> Value {
     this_arg
 }
 
+#[optimize(size)]
 fn ta_callback(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -352,6 +365,7 @@ fn ta_callback(
 macro_rules! ta_callbacks {
     ($($name:ident => $mode:ident;)+) => {
         $(
+            #[optimize(size)]
             fn $name(vm: &mut Vm, h: &mut dyn HostHooks<Vm>, t: Value, a: &[Value]) -> R<Value> {
                 ta_callback(vm, h, t, a, CbMode::$mode)
             }

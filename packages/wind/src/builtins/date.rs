@@ -42,6 +42,7 @@ fn get_time_value(vm: &Vm, this: Value) -> R<f64> {
     Ok(f64::from_bits(vm.heap.header(id).payload))
 }
 
+#[optimize(size)]
 fn store_time(vm: &mut Vm, id: ObjectId, time: f64) -> Value {
     let clipped = dm::time_clip(time);
     let mut header = vm.heap.header(id);
@@ -50,6 +51,7 @@ fn store_time(vm: &mut Vm, id: ObjectId, time: f64) -> Value {
     Value::from_number(clipped)
 }
 
+#[optimize(size)]
 fn to_primitive_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -97,6 +99,7 @@ fn to_primitive_impl(
     Err(err(ErrorKind::TypeError, NOT_PRIMITIVE))
 }
 
+#[optimize(size)]
 fn date_to_primitive(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -136,6 +139,7 @@ fn unbase_time(host: &dyn HostHooks<Vm>, base: f64, local: bool) -> f64 {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn parse_with_host(host: &dyn HostHooks<Vm>, text: &str) -> f64 {
     let initial = host.local_tz_offset_ms(0.0);
     let first = dm::parse_date_with_offset(text, initial);
@@ -150,6 +154,7 @@ fn parse_with_host(host: &dyn HostHooks<Vm>, text: &str) -> f64 {
     if second.is_finite() { second } else { first }
 }
 
+#[optimize(size)]
 fn parse_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, text: String) -> R<f64> {
     #[cfg(feature = "local-date-parse")]
     {
@@ -191,6 +196,7 @@ fn format_local(host: &dyn HostHooks<Vm>, t: f64, shown: Shown) -> String {
     }
 }
 
+#[optimize(size)]
 fn adjust_year(year: f64) -> f64 {
     let int = year.trunc();
     if (0.0..=99.0).contains(&int) {
@@ -260,11 +266,13 @@ fn date_now(_vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, _args: &[V
     Ok(Value::from_number(dm::time_clip(host.now_ms())))
 }
 
+#[optimize(size)]
 fn date_parse(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     let text = to_text(vm, host, arg(args, 0))?;
     Ok(Value::from_number(parse_text(vm, host, text)?))
 }
 
+#[optimize(size)]
 fn date_utc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
     let time = component_time(vm, host, args, true)?;
     Ok(Value::from_number(dm::time_clip(time)))
@@ -340,6 +348,7 @@ fn get_timezone_offset(
     Ok(Value::from_number(minutes))
 }
 
+#[optimize(size)]
 fn set_time_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -351,6 +360,7 @@ fn set_time_native(
     Ok(store_time(vm, id, time))
 }
 
+#[optimize(size)]
 fn optional_num(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -370,6 +380,7 @@ enum SetField {
     Year,
 }
 
+#[optimize(size)]
 fn set_field(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -442,6 +453,7 @@ fn set_field(
     Ok(store_time(vm, id, unbase_time(host, built, local)))
 }
 
+#[optimize(size)]
 fn date_setter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -522,6 +534,7 @@ fn to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Val
 }
 
 #[cfg(feature = "temporal")]
+#[optimize(size)]
 fn to_temporal_instant(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,

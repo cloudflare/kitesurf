@@ -74,6 +74,7 @@ enum Node {
     Backref(String),
 }
 
+#[optimize(size)]
 fn nesting_error() -> JsError {
     JsError::new(
         ErrorKind::RangeError,
@@ -83,6 +84,7 @@ fn nesting_error() -> JsError {
 
 impl OwnRegex {
     /// Parses a pattern and compiles it; returns `None` for syntax it does not handle.
+    #[optimize(size)]
     pub fn compile(units: &[u16], flags: RegExpFlags) -> Result<Option<Self>, JsError> {
         if flags.0 & (FLAG_UNICODE | FLAG_UNICODE_SETS | FLAG_IGNORE_CASE) != 0 {
             return Ok(None);
@@ -377,6 +379,7 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
+    #[optimize(size)]
     fn enter(&mut self) -> Option<crate::nesting::NestingGuard> {
         match crate::nesting::guard() {
             Ok(guard) => Some(guard),
@@ -387,16 +390,19 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     fn peek(&self) -> Option<u16> {
         self.units.get(self.pos).copied()
     }
 
+    #[optimize(size)]
     fn bump(&mut self) -> Option<u16> {
         let unit = self.peek()?;
         self.pos += 1;
         Some(unit)
     }
 
+    #[optimize(size)]
     fn eat(&mut self, byte: u8) -> bool {
         if self.peek() == Some(u16::from(byte)) {
             self.pos += 1;
@@ -406,6 +412,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     fn parse_alt(&mut self) -> Option<Node> {
         let _guard = self.enter()?;
         let mut alternatives = Vec::new();
@@ -421,6 +428,7 @@ impl Parser<'_> {
         Some(Node::Alt(alternatives))
     }
 
+    #[optimize(size)]
     fn parse_seq(&mut self) -> Option<Node> {
         let mut items = Vec::new();
         while let Some(unit) = self.peek() {
@@ -436,6 +444,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     fn parse_term(&mut self) -> Option<Node> {
         let first_group = self.groups + 1;
         let atom = self.parse_atom()?;
@@ -472,6 +481,7 @@ impl Parser<'_> {
         })
     }
 
+    #[optimize(size)]
     fn parse_braces(&mut self) -> Option<(u32, Option<u32>)> {
         self.pos += 1;
         let min = self.parse_decimal()?;
@@ -494,6 +504,7 @@ impl Parser<'_> {
         Some((min, Some(max)))
     }
 
+    #[optimize(size)]
     fn parse_decimal(&mut self) -> Option<u32> {
         let mut value = 0u32;
         let mut digits = 0u8;
@@ -515,6 +526,7 @@ impl Parser<'_> {
         (digits > 0).then_some(value)
     }
 
+    #[optimize(size)]
     fn parse_atom(&mut self) -> Option<Node> {
         let unit = self.bump()?;
         let Ok(byte) = u8::try_from(unit) else {
@@ -531,6 +543,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     fn parse_group(&mut self) -> Option<Node> {
         let index = if self.eat(b'?') {
             match u8::try_from(self.bump()?).ok()? {
@@ -565,6 +578,7 @@ impl Parser<'_> {
         })
     }
 
+    #[optimize(size)]
     fn parse_escape(&mut self) -> Option<Node> {
         if self.eat(b'k') && self.eat(b'<') {
             let (name, next) = super::engine::read_group_name(self.units, self.pos);
@@ -583,6 +597,7 @@ struct Compiler {
 }
 
 impl Compiler {
+    #[optimize(size)]
     fn push(&mut self, inst: Inst) -> Option<()> {
         if self.insts.len() >= MAX_OWN_REGEX_INSTS {
             return None;
@@ -591,6 +606,7 @@ impl Compiler {
         Some(())
     }
 
+    #[optimize(size)]
     fn emit(&mut self, node: &Node, lookup: &[(&str, Vec<usize>)]) -> Option<()> {
         let Ok(_guard) = crate::nesting::guard() else {
             self.nesting_limit = true;
@@ -686,6 +702,7 @@ impl Compiler {
         Some(())
     }
 
+    #[optimize(size)]
     fn emit_clear(&mut self, clear: Option<(usize, usize)>) -> Option<()> {
         if let Some((first, last)) = clear {
             self.push(Inst::Clear(first, last))?;

@@ -26,6 +26,7 @@ pub(super) fn object_value(id: Option<ObjectId>) -> Value {
     id.map_or(Value::UNDEFINED, Value::from_object)
 }
 
+#[optimize(size)]
 fn holds(vm: &Vm, owner: ObjectId, atom: Atom, expected: Option<ObjectId>) -> bool {
     expected.is_some()
         && own_entry(vm, owner, atom).is_some_and(|entry| entry.value.as_object() == expected)
@@ -71,6 +72,7 @@ pub(super) fn is_intrinsic_ctor(vm: &Vm, ctor: Value) -> bool {
     ctor.is_object() && ctor.as_object() == vm.intrinsics.promise.ctor
 }
 
+#[optimize(size)]
 pub(super) fn species_constructor(vm: &mut Vm, host: Host<'_>, object: Value) -> R<Value> {
     let default = object_value(vm.intrinsics.promise.ctor);
     if let Some(id) = object.as_object()
@@ -139,6 +141,7 @@ pub(super) fn new_capability(vm: &mut Vm, host: Host<'_>, ctor: Value) -> R<Capa
 
 /// The functions that settle a capability, for callers that hand them on. A plain promise
 /// gets them only now; its `target` must not be used afterwards.
+#[optimize(size)]
 pub(super) fn capability_functions(vm: &mut Vm, capability: &Capability) -> (Value, Value) {
     match capability.target {
         ReactionTarget::Nothing => (Value::UNDEFINED, Value::UNDEFINED),
@@ -176,6 +179,7 @@ pub(super) fn settle_target(
 
 /// Reads `then` or `constructor`. A host promise inherits from the prototype of this realm,
 /// but the host would answer with its own functions, which know nothing of this realm.
+#[optimize(size)]
 fn get_shared(vm: &mut Vm, host: Host<'_>, target: Value, atom: Atom) -> R<Value> {
     let mut holder = target;
     while let Some(id) = holder.as_object()

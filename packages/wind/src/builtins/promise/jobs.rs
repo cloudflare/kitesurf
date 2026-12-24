@@ -64,6 +64,7 @@ impl Job {
         Self(Kind::ReportRejection(promise))
     }
 
+    #[optimize(size)]
     pub(crate) fn visit(self, visit: &mut dyn FnMut(Value)) {
         match self.0 {
             Kind::Callback(callback) => visit(callback),

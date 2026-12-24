@@ -56,6 +56,7 @@ pub(super) fn slots_mut(vm: &mut Vm, function: ObjectId) -> Option<ArenaMutFixed
 
 /// Stands in the native table for every function above. `NativeFn::call` never reaches it,
 /// because only the function object knows which record it belongs to.
+#[optimize(size)]
 pub(super) fn without_object(_vm: &mut Vm, _host: Host<'_>, _: Value, _: &[Value]) -> R<Value> {
     Err(err(ErrorKind::InternalError, "function has no state"))
 }
@@ -144,6 +145,7 @@ pub(crate) fn call(vm: &mut Vm, host: Host<'_>, function: ObjectId, args: &[Valu
 
 /// Creates the `import.meta.resolve` of the module at the URL `referrer`. A page can keep it and
 /// call it at any time, so it asks the host of that call and not the loader of the module.
+#[optimize(size)]
 pub(crate) fn module_url_resolver(vm: &mut Vm, referrer: Value) -> R<Value> {
     with_roots(vm, |vm| {
         vm.root_temp(referrer);
@@ -157,6 +159,7 @@ pub(crate) fn module_url_resolver(vm: &mut Vm, referrer: Value) -> R<Value> {
     })
 }
 
+#[optimize(size)]
 fn resolve_url(vm: &mut Vm, host: Host<'_>, referrer: Value, specifier: Value) -> R<Value> {
     let specifier = to_string_value_with_host(vm, host, specifier)?;
     let text = |value: Value| {
@@ -172,6 +175,7 @@ fn resolve_url(vm: &mut Vm, host: Host<'_>, referrer: Value, specifier: Value) -
 
 /// Creates the two wrappers that `finally` passes to `then`; both stay rooted.
 /// Anything not callable is passed through as it is, for both outcomes.
+#[optimize(size)]
 pub(super) fn finally_handlers(vm: &mut Vm, on_finally: Value, ctor: Value) -> [Value; 2] {
     if !is_callable(vm, on_finally) {
         return [on_finally; 2];

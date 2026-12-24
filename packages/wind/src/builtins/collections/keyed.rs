@@ -81,6 +81,7 @@ pub(crate) fn map_get(vm: &mut Vm, payload: u32, key: Value) -> Value {
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn map_get_scan(
     table: &OrderedTable<(Value, Value)>,
     key: Value,
@@ -111,6 +112,7 @@ fn has_in<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn scan_has<E: Entry>(
     table: &OrderedTable<E>,
     key: Value,
@@ -132,6 +134,7 @@ pub(crate) fn set_has(vm: &mut Vm, payload: u32, key: Value) -> bool {
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn store_insert_slow<E: Entry>(vm: &mut Vm, payload: u32, entry: E, known_hash: Option<u32>) {
     let (arena, strings, bigints) = E::split_mut(&mut vm.heap);
     let write_at = arena.mutate_bytes(payload, |table| {
@@ -245,6 +248,7 @@ pub(crate) fn set_add_value(vm: &mut Vm, payload: u32, value: Value) {
     }
 }
 
+#[optimize(size)]
 pub(super) fn clear<E: Entry>(vm: &mut Vm, payload: u32) {
     if let Some(mut table) = E::arena_mut(&mut vm.heap).get_raw_mut(payload) {
         table.clear();
@@ -264,6 +268,7 @@ pub(crate) fn next_entry<E: Entry>(vm: &Vm, payload: u32, cursor: &mut u64) -> O
 
 /// Creates a `Map` entries iterator already positioned at `cursor`.
 /// Used when a loop over a `Map` exits early after a `return` method was added.
+#[optimize(size)]
 pub(crate) fn map_iterator_at(vm: &mut Vm, target: Value, cursor: u64) -> Value {
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = ShapeId::DICT;

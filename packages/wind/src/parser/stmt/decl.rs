@@ -20,6 +20,7 @@ use crate::parser::skip_scan::is_immediately_invoked;
 use crate::error::Span;
 
 /// Returns true if a class method header before `(` can name `constructor`.
+#[optimize(size)]
 fn is_constructor_header(header: &str) -> bool {
     let trimmed = header.trim();
     if trimmed.contains('\\') {
@@ -145,6 +146,7 @@ impl Parser<'_> {
         })
     }
 
+    #[optimize(size)]
     fn peek_after_current(&mut self) -> Result<(Token, Token), JsError> {
         let state = self.lexer.state();
         let outcome = match self.lexer.next_token() {
@@ -155,6 +157,7 @@ impl Parser<'_> {
         outcome
     }
 
+    #[optimize(size)]
     fn token_is_contextual(&self, token: &Token, name: &str) -> bool {
         matches!(token.kind, TokenKind::Ident { has_escape: false })
             && self.slice(token.span) == name

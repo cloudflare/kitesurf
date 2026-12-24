@@ -55,10 +55,12 @@ const HARD_KEYWORDS: [&str; 36] = [
     "with",
 ];
 
+#[optimize(size)]
 fn is_hard_keyword_name(name: &str) -> bool {
     HARD_KEYWORDS.binary_search(&name).is_ok()
 }
 
+#[optimize(size)]
 fn is_strict_reserved_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     match bytes.len() {
@@ -242,6 +244,7 @@ impl Parser<'_> {
             .push_pat(PatKind::Default { pat, init }, Span::new(start, end)))
     }
 
+    #[optimize(size)]
     fn parse_array_binding(&mut self, is_lexical: bool) -> Result<PatId, JsError> {
         let start = self.expect_punct(Punct::LBracket)?.start;
         self.with_in_allowed(|p| p.parse_array_binding_elements(start, is_lexical))
@@ -283,6 +286,7 @@ impl Parser<'_> {
             .push_pat(PatKind::Array { elems: range }, Span::new(start, end)))
     }
 
+    #[optimize(size)]
     fn parse_object_binding(&mut self, is_lexical: bool) -> Result<PatId, JsError> {
         let start = self.expect_punct(Punct::LBrace)?.start;
         self.with_in_allowed(|p| p.parse_object_binding_props(start, is_lexical))

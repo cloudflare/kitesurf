@@ -67,6 +67,7 @@ const SWAR16_ONES: u64 = 0x0001_0001_0001_0001;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn type_error(message: &str) -> JsError {
     JsError::new(ErrorKind::TypeError, message)
 }
@@ -205,6 +206,7 @@ impl<'a> Parser<'a> {
 
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     fn record_array_source_slow(
         &mut self,
         owner: ObjectId,
@@ -235,6 +237,7 @@ impl<'a> Parser<'a> {
 
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     #[rustfmt::skip]
     fn skip_ws_slow(&mut self) {
         while let Some(&byte) = self.bytes.get(self.pos) {
@@ -415,6 +418,7 @@ impl<'a> Parser<'a> {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     #[rustfmt::skip]
     fn parse_float(&mut self, start: usize, mut pos: usize) -> Result<Value, JsError> {
         let bytes = self.bytes;
@@ -527,6 +531,7 @@ impl<'a> Parser<'a> {
     }
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     #[rustfmt::skip]
     fn push_entry_source(&mut self, base: usize, start: usize) {
         let rel = self.entries.len() - base;
@@ -710,6 +715,7 @@ impl<'a> Parser<'a> {
     }
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     #[rustfmt::skip]
     fn flush_object_sources(&mut self, base: usize, src_base: usize, id: ObjectId) {
         let Self { entries, entry_sources, atoms, sources, .. } = self;
@@ -725,6 +731,7 @@ impl<'a> Parser<'a> {
     }
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     #[rustfmt::skip]
     fn finish_dict_object(&mut self, base: usize, src_base: usize) -> ObjectId {
         let id = self.alloc_object(SlabClass::Class0, false);

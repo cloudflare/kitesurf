@@ -314,6 +314,7 @@ impl<'a> Compiler<'a> {
 
     /// Returns the first register when `left` is `let`/`const [k, v]` in two adjacent locals.
     /// Anything else (defaults, holes, rest, nested, wide, or dynamic) returns `None`.
+    #[optimize(size)]
     fn simple_pair_target(&self, left: &ForHead) -> Option<u8> {
         let ForHead::Var(VarKind::Let | VarKind::Const, decls) = left else {
             return None;

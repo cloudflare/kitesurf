@@ -34,9 +34,11 @@ pub(crate) use checks::{
 };
 pub(crate) use array_like::stored_length;
 const CTOR_FLAGS: u16 = FLAG_CTOR | FLAG_NON_CONSTRUCTIBLE;
+#[optimize(size)]
 fn type_error(message: &str) -> JsError {
     err(ErrorKind::TypeError, message)
 }
+#[optimize(size)]
 fn key_text(vm: &Vm, atom: Atom) -> String {
     let text = match atom.symbol_id() {
         Some(symbol) => value_text(vm, Value::from_symbol(symbol)),
@@ -44,6 +46,7 @@ fn key_text(vm: &Vm, atom: Atom) -> String {
     };
     format!("'{text}'")
 }
+#[optimize(size)]
 fn quoted_value(vm: &Vm, value: Value) -> String {
     format!("'{}'", value_text(vm, value))
 }
@@ -143,6 +146,7 @@ pub(crate) fn construct_function(
     vm.construct_value_with_target(host, target, args, new_target)
 }
 
+#[optimize(size)]
 fn fresh_ordinary(vm: &mut Vm) -> ObjectId {
     fresh_object(
         vm,
@@ -253,6 +257,7 @@ fn target_has_call(vm: &Vm, target: Value) -> bool {
         _ => is_callable_value(vm, target),
     }
 }
+#[optimize(size)]
 fn create_proxy(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -280,6 +285,7 @@ fn create_proxy(
         Ok(Value::from_object(id))
     })
 }
+#[optimize(size)]
 fn revoke_proxy_native(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -297,6 +303,7 @@ fn revoke_proxy_native(
     }
     Ok(Value::UNDEFINED)
 }
+#[optimize(size)]
 fn reset_fn_meta(vm: &mut Vm, value: Value, name: &str, length: u32, non_ctor: bool) -> R<()> {
     let Some(id) = value.as_object() else {
         return Ok(());
@@ -325,6 +332,7 @@ fn reset_fn_meta(vm: &mut Vm, value: Value, name: &str, length: u32, non_ctor: b
     }
     Ok(())
 }
+#[optimize(size)]
 fn proxy_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let proxy =
         super::object::get_global(vm, "Proxy").ok_or_else(|| type_error("uninitialized"))?;
@@ -336,6 +344,7 @@ fn proxy_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
     }
     create_proxy(vm, host, arg(args, 0), arg(args, 1))
 }
+#[optimize(size)]
 fn proxy_revocable(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -363,6 +372,7 @@ fn proxy_revocable(
     })
 }
 /// Installs the global `Proxy` constructor and `Proxy.revocable`.
+#[optimize(size)]
 pub fn install_proxy_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let base = vm.enter_roots();
     let proxy = ctor(vm, host, "Proxy", proxy_ctor, None);
@@ -425,6 +435,7 @@ pub fn proxy_apply(
     })
 }
 /// Implements the `Proxy` `[[Construct]]` internal method and its trap.
+#[optimize(size)]
 pub fn proxy_construct(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -547,6 +558,7 @@ pub fn proxy_has(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: 
     })
 }
 /// Implements the `Proxy` `[[Delete]]` internal method and its trap.
+#[optimize(size)]
 pub fn proxy_delete_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -595,6 +607,7 @@ pub fn proxy_delete_property(
     })
 }
 /// Implements the `Proxy` `[[GetPrototypeOf]]` internal method and its trap.
+#[optimize(size)]
 pub fn proxy_get_prototype_of(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -627,6 +640,7 @@ pub fn proxy_get_prototype_of(
     })
 }
 /// Implements the `Proxy` `[[SetPrototypeOf]]` internal method and its trap.
+#[optimize(size)]
 pub fn proxy_set_prototype_of(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -657,6 +671,7 @@ pub fn proxy_set_prototype_of(
     })
 }
 /// Implements the `Proxy` `[[IsExtensible]]` internal method and its trap.
+#[optimize(size)]
 pub fn proxy_is_extensible(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R<bool> {
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
@@ -683,6 +698,7 @@ pub fn proxy_is_extensible(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: Object
     })
 }
 /// Implements the `Proxy` `[[PreventExtensions]]` internal method and its trap.
+#[optimize(size)]
 pub fn proxy_prevent_extensions(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -900,6 +916,7 @@ pub fn proxy_define_own_property(
         Ok(true)
     })
 }
+#[optimize(size)]
 fn key_position(vm: &Vm, keys: &[Value], target: Value) -> Option<usize> {
     keys.iter().position(|&key| same_value(vm, key, target))
 }

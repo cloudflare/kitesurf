@@ -27,11 +27,13 @@ struct PrivateEntry {
 }
 
 impl Parser<'_> {
+    #[optimize(size)]
     pub(crate) fn parse_class_expression(&mut self) -> Result<ExprId, JsError> {
         let (class, span) = self.parse_class_after_keyword(false)?;
         Ok(self.arena.push_expr(ExprKind::Class(class), span))
     }
 
+    #[optimize(size)]
     pub(crate) fn parse_class_declaration_statement(&mut self) -> Result<StmtId, JsError> {
         let (class, span) = self.parse_class_after_keyword(true)?;
         Ok(self.arena.push_stmt(StmtKind::ClassDecl { class }, span))
@@ -384,6 +386,7 @@ impl Parser<'_> {
         })
     }
 
+    #[optimize(size)]
     pub(crate) fn key_is_name(&self, key: PropKey, name: &str) -> bool {
         match key {
             PropKey::Ident(atom) => self.atom_is(atom, name),

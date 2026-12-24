@@ -54,6 +54,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn compile_labeled_loop(
         &mut self,
         labels: &[Atom],

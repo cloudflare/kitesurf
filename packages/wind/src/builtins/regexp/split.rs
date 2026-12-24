@@ -12,6 +12,7 @@ use crate::heap::RegExpProtocol;
 
 /// Returns `None` when a script could see the difference or when a sticky pattern or a limit
 /// needs the general way.
+#[optimize(size)]
 pub(super) fn split(vm: &mut Vm, rx: V, input: Sid, limit: V) -> R<Option<V>> {
     if !limit.is_undefined() || vm.heap.strings.len(input) == 0 {
         return Ok(None);
@@ -70,6 +71,7 @@ fn split_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
 }
 
 /// Whether a plain RegExp makes its copy with the built-in constructor.
+#[optimize(size)]
 fn species_is_builtin(vm: &mut Vm) -> bool {
     let constructor = vm.atoms.intern("constructor");
     let Some(proto) = vm.intrinsics.regexp_proto else {
@@ -92,6 +94,7 @@ fn species_is_builtin(vm: &mut Vm) -> bool {
 
 /// All built-in getters with this name return `this`. The compiler can keep several copies of
 /// such a small function, so its address does not identify it.
+#[optimize(size)]
 fn is_species_getter(vm: &Vm, getter: V) -> bool {
     let Some(header) = getter.as_object().map(|id| vm.heap.header(id)) else {
         return false;

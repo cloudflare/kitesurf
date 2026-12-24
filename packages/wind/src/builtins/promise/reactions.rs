@@ -76,6 +76,7 @@ pub(super) fn promise_then(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Val
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn promise_then_slow(
     vm: &mut Vm,
     host: Host<'_>,
@@ -208,6 +209,7 @@ pub(super) fn call_then(
     state::call_with_resolving_functions(vm, host, promise, then, receiver);
 }
 
+#[optimize(size)]
 pub(super) fn promise_catch(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     if let Some(promise) = this.as_object()
         && protocol::is_plain(vm, promise)
@@ -222,6 +224,7 @@ pub(super) fn promise_catch(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Va
     })
 }
 
+#[optimize(size)]
 pub(super) fn promise_finally(
     vm: &mut Vm,
     host: Host<'_>,
@@ -246,6 +249,7 @@ pub(super) fn promise_finally(
 
 /// For the parts of async iteration that are still JavaScript: reads the functions out of a
 /// `withResolvers` object and passes them to a reaction, without a promise that nobody uses.
+#[optimize(size)]
 pub(super) fn react_for_prelude(vm: &mut Vm, host: Host<'_>, _: Value, args: &[Value]) -> R<Value> {
     let Some(promise) = state::promise_id(vm, arg(args, 0)) else {
         return Err(err(ErrorKind::TypeError, "not a promise"));

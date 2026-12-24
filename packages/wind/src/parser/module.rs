@@ -18,6 +18,7 @@ use crate::parser::PError as JsError;
 use crate::error::Span;
 
 impl Parser<'_> {
+    #[optimize(size)]
     pub(crate) fn parse_module_statement_list(
         &mut self,
     ) -> Result<SmallVec<[ModuleItemId; 16]>, JsError> {
@@ -30,6 +31,7 @@ impl Parser<'_> {
         Ok(items)
     }
 
+    #[optimize(size)]
     fn validate_module_items(&self, items: &[ModuleItemId]) -> Result<(), JsError> {
         let mut lex: Vec<(Atom, Span)> = Vec::new();
         let mut vars: Vec<(Atom, Span)> = Vec::new();
@@ -103,6 +105,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn item_span(&self, item: &ModuleItem) -> Span {
         match item {
             ModuleItem::Stmt(stmt) => self.arena.stmt(*stmt).span,
@@ -117,6 +120,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     fn module_name_text(&self, name: ModuleExportName) -> String {
         match name {
             ModuleExportName::Ident(atom) => self.atoms.resolve(atom).unwrap_or("").to_owned(),
@@ -124,6 +128,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     fn collect_stmt_decls(
         &self,
         stmt_id: StmtId,
@@ -167,6 +172,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn collect_exported_decls(
         &self,
         stmt_id: StmtId,
@@ -198,6 +204,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     fn pat_names(&self, pat_id: PatId, out: &mut Vec<(Atom, Span)>) {
         if pat_id.is_none() {
             return;
@@ -226,6 +233,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     fn collect_nested_vars(
         &self,
         stmt_id: StmtId,
@@ -328,6 +336,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn parse_module_item(&mut self) -> Result<ModuleItemId, JsError> {
         if self.at_kw(Kw::Import) {
             let next = self.peek()?;
@@ -348,6 +357,7 @@ impl Parser<'_> {
         Ok(self.arena.push_module_item(ModuleItem::Stmt(stmt)))
     }
 
+    #[optimize(size)]
     fn parse_import_declaration(&mut self) -> Result<ImportDecl, JsError> {
         let start = self.expect_kw(Kw::Import)?.start;
         let mut specs: Vec<ImportSpecifier> = Vec::new();
@@ -409,6 +419,7 @@ impl Parser<'_> {
         })
     }
 
+    #[optimize(size)]
     fn parse_namespace_import(
         &mut self,
         specs: &mut Vec<ImportSpecifier>,
@@ -422,6 +433,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn parse_named_imports(
         &mut self,
         specs: &mut Vec<ImportSpecifier>,
@@ -461,6 +473,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn check_duplicate_import_names(&self, names: &[(Atom, Span)]) -> Result<(), JsError> {
         for (index, &(atom, span)) in names.iter().enumerate() {
             if names[..index].iter().any(|&(other, _)| other == atom) {
@@ -470,6 +483,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn parse_import_attributes(&mut self) -> Result<Range, JsError> {
         if !self.at_kw(Kw::With) || !matches!(self.peek()?.kind, TokenKind::Punct(Punct::LBrace)) {
             return Ok(Range::EMPTY);
@@ -502,6 +516,7 @@ impl Parser<'_> {
         Ok(self.arena.append_import_attrs(attrs))
     }
 
+    #[optimize(size)]
     fn parse_module_export_name(&mut self) -> Result<(ModuleExportName, Span, bool), JsError> {
         let token = self.cur;
         match token.kind {
@@ -529,6 +544,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     fn export_names_equal(&self, left: ModuleExportName, right: ModuleExportName) -> bool {
         match (left, right) {
             (ModuleExportName::Ident(a), ModuleExportName::Ident(b)) => a == b,
@@ -539,6 +555,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     fn parse_export_declaration(&mut self) -> Result<ExportDecl, JsError> {
         self.expect_kw(Kw::Export)?;
         match self.cur.kind {
@@ -560,6 +577,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     fn parse_exported_declaration(&mut self) -> Result<StmtId, JsError> {
         let start = self.cur.span.start;
         match self.cur.kind {
@@ -593,6 +611,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     fn parse_export_default(&mut self) -> Result<ExportDecl, JsError> {
         self.expect_kw(Kw::Default)?;
         if self.at_kw(Kw::Function) {
@@ -629,6 +648,7 @@ impl Parser<'_> {
         Ok(ExportDecl::DefaultExpr(expr))
     }
 
+    #[optimize(size)]
     fn parse_export_all(&mut self) -> Result<ExportDecl, JsError> {
         self.expect_punct(Punct::Star)?;
         let exported = if self.eat_contextual("as")? {
@@ -648,6 +668,7 @@ impl Parser<'_> {
         })
     }
 
+    #[optimize(size)]
     fn parse_export_named(&mut self) -> Result<ExportDecl, JsError> {
         self.expect_punct(Punct::LBrace)?;
         let mut specs: Vec<ExportSpecifier> = Vec::new();
@@ -696,6 +717,7 @@ impl Parser<'_> {
         })
     }
 
+    #[optimize(size)]
     fn expect_contextual(&mut self, name: &str) -> Result<Span, JsError> {
         if !self.at_contextual(name) {
             return Err(self.unexpected());
@@ -704,6 +726,7 @@ impl Parser<'_> {
     }
 }
 
+#[optimize(size)]
 fn is_well_formed_utf16(units: &[u16]) -> bool {
     let mut index = 0;
     while index < units.len() {
