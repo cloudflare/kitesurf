@@ -430,7 +430,7 @@ impl<'a> Compiler<'a> {
                 Some(self.atoms.intern(&text))
             }
             PropKey::Number(n) => {
-                let text = crate::builtins::number_ops::number_to_string(n, 10);
+                let text = crate::builtins::number_ops::number_to_string(n.to_f64(), 10);
                 Some(self.atoms.intern(&text))
             }
             PropKey::Computed(_) => None,

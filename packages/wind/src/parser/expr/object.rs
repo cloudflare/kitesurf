@@ -6,7 +6,7 @@
 
 use smallvec::SmallVec;
 
-use super::super::ast::{ExprId, ExprKind, MethodKind, PropAst, PropId, PropKey};
+use super::super::ast::{AstF64, ExprId, ExprKind, MethodKind, PropAst, PropId, PropKey};
 use super::super::lexer::{Punct, TokenKind};
 use super::super::stmt::{MethodOptions, ParamArity};
 use super::super::{ObjEarlyError, Parser};
@@ -133,7 +133,7 @@ impl Parser<'_> {
             } => {
                 self.reject_legacy_octal(legacy_octal, token.span)?;
                 self.bump()?;
-                PropKey::Number(value)
+                PropKey::Number(AstF64::from_f64(value))
             }
             TokenKind::Ident { has_escape } => {
                 self.bump()?;

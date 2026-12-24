@@ -128,7 +128,7 @@ pub(crate) fn pack_const_array(arena: &AstArena, items: &[ArrayElem]) -> Option<
 fn const_array_value(arena: &AstArena, expr: ExprId) -> Option<Value> {
     let id = unwrap_paren(arena, expr);
     match arena.expr(id).kind {
-        ExprKind::Number(number) => Some(Value::from_number(number)),
+        ExprKind::Number(number) => Some(Value::from_number(number.to_f64())),
         ExprKind::Null => Some(Value::NULL),
         ExprKind::Boolean(value) => Some(if value { Value::TRUE } else { Value::FALSE }),
         ExprKind::Unary { op, arg } => const_array_unary(arena, op, arg),
@@ -139,8 +139,8 @@ fn const_array_value(arena: &AstArena, expr: ExprId) -> Option<Value> {
 fn const_array_unary(arena: &AstArena, op: UnaryOp, arg: ExprId) -> Option<Value> {
     let inner = &arena.expr(unwrap_paren(arena, arg)).kind;
     match (op, inner) {
-        (UnaryOp::Minus, ExprKind::Number(number)) => Some(Value::from_number(-*number)),
-        (UnaryOp::Plus, ExprKind::Number(number)) => Some(Value::from_number(*number)),
+        (UnaryOp::Minus, ExprKind::Number(number)) => Some(Value::from_number(-number.to_f64())),
+        (UnaryOp::Plus, ExprKind::Number(number)) => Some(Value::from_number(number.to_f64())),
         (UnaryOp::Void, ExprKind::Number(_) | ExprKind::Null | ExprKind::Boolean(_)) => {
             Some(Value::UNDEFINED)
         }

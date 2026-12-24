@@ -207,7 +207,7 @@ impl<'a> Compiler<'a> {
         let node = arena.expr(expr);
         let at = node.span.start;
         match node.kind {
-            ExprKind::Number(number) => Some(Value::from_number(number)),
+            ExprKind::Number(number) => Some(Value::from_number(number.to_f64())),
             ExprKind::Boolean(value) => Some(bool_value(value)),
             ExprKind::Null => Some(Value::NULL),
             ExprKind::Paren { inner } => self.eval_const_expr_depth(inner, owner, depth + 1),

@@ -294,7 +294,7 @@ impl<'a> Compiler<'a> {
                 self.atoms.intern(&text)
             }
             PropKey::Number(number) => {
-                let name = crate::builtins::number_ops::number_to_string(number, 10);
+                let name = crate::builtins::number_ops::number_to_string(number.to_f64(), 10);
                 self.atoms.intern(&name)
             }
             _ => return None,
