@@ -401,6 +401,16 @@ impl Heap {
         }
     }
 
+    /// Writes `ObjHeader::payload` on a freshly allocated cell without `note_write`.
+    /// Callers must guarantee `FLAG_CLEAN` is clear on `id`.
+    #[inline(always)]
+    pub(crate) fn set_payload_fresh(&mut self, id: ObjectId, payload: u64) {
+        debug_assert_eq!(self.get_word(id.raw(), 3) & u64::from(FLAG_CLEAN), 0);
+        if let Some(cell) = self.cells.get_mut(id.raw() as usize + 1) {
+            cell[0] = payload;
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn take_from_next_page(&mut self, class: SlabClass) -> u32 {
@@ -690,5 +700,7 @@ mod tests {
         heap.set_shape_admitted(id, ShapeId::DENSE_ARRAY);
         assert_eq!(heap.inline_value(id, 2), Value::from_i32(99));
         assert_eq!(heap.shape_of(id), ShapeId::DENSE_ARRAY);
+        heap.set_payload_fresh(id, 0x0003_0000_0000_0007);
+        assert_eq!(heap.header(id).payload, 0x0003_0000_0000_0007);
     }
 }

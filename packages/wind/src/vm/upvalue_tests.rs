@@ -387,3 +387,81 @@ fn open_for_slot_handles_out_of_order_captures_scope_close_and_generator_resume(
         "16:27,3,8",
     );
 }
+
+#[test]
+fn create_closure_fast_paths_cover_local_nonlocal_multi_and_home() {
+    check(
+        r#"(() => {
+            const plain = () => 1;
+            let a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7;
+            const one = () => a;
+            const same = () => a;
+            const all7 = () => a + b + c + d + e + f + g;
+            const nested = () => {
+                let local = 10;
+                const onlyOuter = () => b;
+                const mixed = () => local + c + g;
+                local = 20;
+                return onlyOuter() + ':' + mixed();
+            };
+            class Base { tag() { return 100; } }
+            class Sub extends Base {
+                zeroHome() { const fn = () => super.tag(); return fn(); }
+                oneHome() {
+                    let k = 5;
+                    const fn = () => super.tag() + k;
+                    k = 9;
+                    return fn();
+                }
+            }
+            const sub = new Sub();
+            a = 10; g = 70;
+            return [
+                plain(), one(), same(), all7(), nested(), sub.zeroHome(), sub.oneHome(),
+            ].join(',');
+        })()"#,
+        "1,10,10,100,2:93,100,109",
+    );
+}
+
+#[test]
+fn close_last_open_and_storing_barrier_survive_young_and_full_gc() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var prims = [], objs = [], multi = []; \
+             for (let i = 0; i < 6; i++) { prims.push(() => i); } \
+             for (let i = 0; i < 6; i++) { \
+                 const box = { v: 'v' + i }; \
+                 objs.push(() => box.v); \
+             } \
+             (() => { \
+                 let outer = 10; \
+                 const readOuter = () => outer; \
+                 for (let j = 0; j < 3; j++) { \
+                     let k = j * 10; \
+                     multi.push(() => outer + j + k); \
+                 } \
+                 outer = 100; \
+                 multi.push(readOuter); \
+             })(); 0",
+        )
+        .expect("setup");
+    {
+        let vm = &mut engine.realm_mut().vm;
+        vm.collect_young(&mut DefaultHost);
+        assert!(vm.heap.miscounted().is_empty());
+        vm.collect_garbage(&mut DefaultHost);
+        assert!(vm.heap.miscounted().is_empty());
+    }
+    assert_eq!(
+        engine
+            .eval_script(
+                "[prims.map(f => f()).join(''), \
+                  objs.map(f => f()).join('-'), \
+                  multi.map(f => f()).join(':')].join('|')"
+            )
+            .expect("after gc"),
+        "012345|v0-v1-v2-v3-v4-v5|100:111:122:100"
+    );
+}
