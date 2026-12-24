@@ -13,10 +13,13 @@ use wind::vm::Vm;
 use crate::state::{with_state, with_state_mut};
 use crate::traits::{WaveDocument, WaveElement, WaveNode};
 
+use super::event_target::dispatch_simple_event;
 use super::helpers::{
     arg, arg_bool, arg_i32, arg_str, arg_u32, attr_bool, attr_exists, attr_reflect_get,
-    attr_string, element_tag, get_internal, node_list_value, parent_of, set_attr_raw,
-    set_bool_attr, set_internal, str_of, str_value, this_node, wrap_node, wrap_opt,
+    attr_string, bool_of, element_tag, first_child_of, get_internal, get_prop, global_value,
+    hidden_proto, make_plain_object_with_proto, next_sibling_of, node_list_value, parent_of,
+    resolve_url_attr, set_attr_raw, set_bool_attr, set_internal, str_of, str_value, this_node,
+    wrap_node, wrap_opt,
 };
 use super::html_element::{input_type_of, uncheck_other_radios};
 use super::macros::{attr_string_getter, attr_string_setter, bool_attr_getter, bool_attr_setter};
@@ -111,14 +114,693 @@ pub(super) fn number_to_string_value(n: f64) -> String {
 }
 
 pub(super) fn control_value(_vm: &Vm, node: NodeId) -> String {
+    let is_textarea = element_tag(_vm, node) == "textarea";
     with_state(|s| match s.page.doc.form_control_state(node) {
         Some(FormControlState::Range { value, .. }) => number_to_string_value(*value),
+        Some(FormControlState::TextArea {
+            value, value_dirty, ..
+        }) if *value_dirty => value.clone(),
+        _ if is_textarea => s.page.text_content(node),
         _ => s.page.input_value(node),
     })
 }
 
-pub(super) fn control_is_required(vm: &Vm, node: NodeId) -> bool {
-    attr_exists(vm, node, "required")
+#[derive(Clone, Copy, Default)]
+pub(super) struct ValidityFlags {
+    value_missing: bool,
+    type_mismatch: bool,
+    pattern_mismatch: bool,
+    too_long: bool,
+    too_short: bool,
+    range_underflow: bool,
+    range_overflow: bool,
+    step_mismatch: bool,
+    bad_input: bool,
+    custom_error: bool,
+}
+
+impl ValidityFlags {
+    fn any(&self) -> bool {
+        self.value_missing
+            || self.type_mismatch
+            || self.pattern_mismatch
+            || self.too_long
+            || self.too_short
+            || self.range_underflow
+            || self.range_overflow
+            || self.step_mismatch
+            || self.bad_input
+            || self.custom_error
+    }
+}
+
+fn trim_ascii_ws(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_ascii_whitespace())
+}
+
+fn in_datalist(vm: &Vm, node: NodeId) -> bool {
+    let mut cur = parent_of(vm, node);
+    while let Some(p) = cur {
+        if element_tag(vm, p) == "datalist" {
+            return true;
+        }
+        cur = parent_of(vm, p);
+    }
+    false
+}
+
+fn first_legend(vm: &Vm, fieldset: NodeId) -> Option<NodeId> {
+    let mut child = first_child_of(vm, fieldset);
+    while let Some(c) = child {
+        if element_tag(vm, c) == "legend" {
+            return Some(c);
+        }
+        child = next_sibling_of(vm, c);
+    }
+    None
+}
+
+fn fieldset_disabled(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, fieldset: NodeId) -> bool {
+    if attr_exists(vm, fieldset, "disabled") {
+        return true;
+    }
+    let wrapped = wrap_node(vm, fieldset);
+    get_internal(vm, host, wrapped, "disabled").is_some_and(|v| bool_of(vm, v))
+}
+
+fn in_disabled_fieldset(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) -> bool {
+    let mut cur = parent_of(vm, node);
+    while let Some(p) = cur {
+        if element_tag(vm, p) == "fieldset" && fieldset_disabled(vm, host, p) {
+            let exempt = first_legend(vm, p)
+                .is_some_and(|legend| with_state(|s| s.page.contains(legend, node)));
+            if !exempt {
+                return true;
+            }
+        }
+        cur = parent_of(vm, p);
+    }
+    false
+}
+
+fn control_mutable(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) -> bool {
+    if attr_exists(vm, node, "disabled") || attr_exists(vm, node, "readonly") {
+        return false;
+    }
+    !in_datalist(vm, node) && !in_disabled_fieldset(vm, host, node)
+}
+
+pub(super) fn control_will_validate(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+) -> bool {
+    let tag = element_tag(vm, node);
+    let type_ok = match tag.as_str() {
+        "input" => !matches!(
+            input_type_of(vm, node).as_str(),
+            "hidden" | "button" | "reset"
+        ),
+        "button" => {
+            let ty = attr_string(vm, node, "type")
+                .map(|t| t.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "submit".to_owned());
+            !matches!(ty.as_str(), "button" | "reset")
+        }
+        "select" | "textarea" => true,
+        _ => false,
+    };
+    if !type_ok || attr_exists(vm, node, "disabled") {
+        return false;
+    }
+    if matches!(tag.as_str(), "input" | "textarea") && attr_exists(vm, node, "readonly") {
+        return false;
+    }
+    !in_datalist(vm, node) && !in_disabled_fieldset(vm, host, node)
+}
+
+fn parse_ascii_uint(s: &str, min_len: usize, max_len: usize) -> Option<u32> {
+    if !(min_len..=max_len).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_html_float(raw: &str) -> Option<f64> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    if bytes[i] == b'-' {
+        i += 1;
+    }
+    let int_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let int_digits = i - int_start;
+    let mut frac_digits = 0usize;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        frac_digits = i - frac_start;
+    }
+    if int_digits + frac_digits == 0 {
+        return None;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return None;
+        }
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    let n: f64 = raw.parse().ok()?;
+    n.is_finite().then_some(n)
+}
+
+fn parse_decimal(raw: &str) -> Option<(i128, i32)> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    let mut negative = false;
+    if bytes[i] == b'-' {
+        negative = true;
+        i += 1;
+    }
+    let mut digits = String::new();
+    let mut frac_digits = 0i32;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        digits.push(bytes[i] as char);
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            digits.push(bytes[i] as char);
+            frac_digits += 1;
+            i += 1;
+        }
+    }
+    if digits.is_empty() {
+        return None;
+    }
+    let mut exp = 0i32;
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        let mut exp_negative = false;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            exp_negative = bytes[i] == b'-';
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            exp = exp
+                .saturating_mul(10)
+                .saturating_add(i32::from(bytes[i] - b'0'));
+            i += 1;
+        }
+        if i == exp_start {
+            return None;
+        }
+        if exp_negative {
+            exp = -exp;
+        }
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some((0, 0));
+    }
+    if trimmed.len() > 38 {
+        return None;
+    }
+    let mut mantissa: i128 = trimmed.parse().ok()?;
+    if negative {
+        mantissa = -mantissa;
+    }
+    Some((mantissa, exp - frac_digits))
+}
+
+fn pow10_i128(exp: i32) -> Option<i128> {
+    if !(0..=38).contains(&exp) {
+        return None;
+    }
+    let mut value: i128 = 1;
+    for _ in 0..exp {
+        value = value.checked_mul(10)?;
+    }
+    Some(value)
+}
+
+fn decimal_step_mismatch(
+    value_raw: &str,
+    base_raw: Option<&str>,
+    step_raw: Option<&str>,
+) -> Option<bool> {
+    let (mut vm, mut ve) = parse_decimal(value_raw)?;
+    if let Some(base_raw) = base_raw
+        && let Some((bm, be)) = parse_decimal(base_raw)
+    {
+        let e = ve.min(be);
+        let vs = pow10_i128(ve - e)?;
+        let bs = pow10_i128(be - e)?;
+        vm = vm.checked_mul(vs)?.checked_sub(bm.checked_mul(bs)?)?;
+        ve = e;
+    }
+    let (sm, se) = step_raw
+        .and_then(parse_decimal)
+        .filter(|(m, _)| *m > 0)
+        .unwrap_or((1, 0));
+    let k = ve - se;
+    if k >= 0 {
+        let numerator = vm.checked_mul(pow10_i128(k)?)?;
+        Some(numerator % sm != 0)
+    } else {
+        let denominator = sm.checked_mul(pow10_i128(-k)?)?;
+        Some(vm % denominator != 0)
+    }
+}
+
+fn is_leap_year(year: i64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = i64::from((month + 9) % 12);
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn parse_date_value(raw: &str) -> Option<f64> {
+    let mut parts = raw.split('-');
+    let ys = parts.next()?;
+    let ms = parts.next()?;
+    let ds = parts.next()?;
+    if parts.next().is_some() || ys.len() < 4 || !ys.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i64 = ys.parse().ok()?;
+    let month = parse_ascii_uint(ms, 2, 2)?;
+    let day = parse_ascii_uint(ds, 2, 2)?;
+    if year < 1 || !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) as f64)
+}
+
+fn parse_month_value(raw: &str) -> Option<f64> {
+    let (ys, ms) = raw.split_once('-')?;
+    if ms.contains('-') || ys.len() < 4 || !ys.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i64 = ys.parse().ok()?;
+    let month = parse_ascii_uint(ms, 2, 2)?;
+    if year < 1 || !(1..=12).contains(&month) {
+        return None;
+    }
+    Some(((year - 1970) * 12 + i64::from(month - 1)) as f64)
+}
+
+fn weeks_in_year(year: i64) -> u32 {
+    let jan1 = days_from_civil(year, 1, 1);
+    let weekday = (jan1 + 3).rem_euclid(7);
+    if weekday == 3 || (weekday == 2 && is_leap_year(year)) {
+        53
+    } else {
+        52
+    }
+}
+
+fn parse_week_value(raw: &str) -> Option<f64> {
+    let (ys, ws) = raw.split_once("-W")?;
+    if ys.len() < 4 || !ys.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i64 = ys.parse().ok()?;
+    let week = parse_ascii_uint(ws, 2, 2)?;
+    if year < 1 || !(1..=weeks_in_year(year)).contains(&week) {
+        return None;
+    }
+    let jan4 = days_from_civil(year, 1, 4);
+    let weekday = (jan4 + 3).rem_euclid(7);
+    let monday_w1 = jan4 - weekday;
+    let day = monday_w1 + i64::from(week - 1) * 7;
+    Some(((day + 3) / 7) as f64)
+}
+
+fn parse_time_value(raw: &str) -> Option<f64> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return None;
+    }
+    let hour = parse_ascii_uint(parts[0], 2, 2)?;
+    let minute = parse_ascii_uint(parts[1], 2, 2)?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    let mut seconds = f64::from(hour * 3600 + minute * 60);
+    if parts.len() == 3 {
+        let sec_part = parts[2];
+        let (sec, frac) = match sec_part.split_once('.') {
+            Some((s, f)) => (s, Some(f)),
+            None => (sec_part, None),
+        };
+        let s = parse_ascii_uint(sec, 2, 2)?;
+        if s > 59 {
+            return None;
+        }
+        seconds += f64::from(s);
+        if let Some(f) = frac {
+            if f.is_empty() || f.len() > 3 || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let digits: u32 = f.parse().ok()?;
+            seconds += f64::from(digits) / 10f64.powi(f.len() as i32);
+        }
+    }
+    Some(seconds)
+}
+
+fn parse_datetime_local_value(raw: &str) -> Option<f64> {
+    let idx = raw.find(['T', ' '])?;
+    let date_part = &raw[..idx];
+    let time_part = &raw[idx + 1..];
+    let days = parse_date_value(date_part)?;
+    let secs = parse_time_value(time_part)?;
+    Some(days * 86400.0 + secs)
+}
+
+fn parse_input_value_for_type(ty: &str, raw: &str) -> Option<f64> {
+    match ty {
+        "number" | "range" => parse_html_float(raw),
+        "date" => parse_date_value(raw),
+        "month" => parse_month_value(raw),
+        "week" => parse_week_value(raw),
+        "time" => parse_time_value(raw),
+        "datetime-local" => parse_datetime_local_value(raw),
+        _ => None,
+    }
+}
+
+fn default_step_for_type(ty: &str) -> f64 {
+    match ty {
+        "time" | "datetime-local" => 60.0,
+        _ => 1.0,
+    }
+}
+
+fn is_valid_email(s: &str) -> bool {
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut parts = s.split('@');
+    let (Some(local), Some(domain)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    if parts.next().is_some() || local.is_empty() || domain.is_empty() {
+        return false;
+    }
+    if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+        return false;
+    }
+    domain.contains('.') && domain.split('.').all(|label| !label.is_empty())
+}
+
+fn email_mismatch(vm: &Vm, node: NodeId, raw: &str) -> bool {
+    let trimmed = trim_ascii_ws(raw);
+    if trimmed.is_empty() {
+        return false;
+    }
+    if attr_exists(vm, node, "multiple") {
+        trimmed
+            .split(',')
+            .any(|part| !is_valid_email(trim_ascii_ws(part)))
+    } else {
+        !is_valid_email(trimmed)
+    }
+}
+
+fn js_regex_matches(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    pattern: &str,
+    value: &str,
+) -> Option<bool> {
+    let ctor = global_value(vm, host, "RegExp");
+    if !wind::vm::is_callable(vm, ctor) {
+        return None;
+    }
+    let pat_val = str_value(vm, pattern);
+    let flags = str_value(vm, "v");
+    vm.call_value(ctor, Value::UNDEFINED, &[pat_val, flags], host)
+        .ok()?;
+    let anchored = format!("^(?:{pattern})$");
+    let anchored_val = str_value(vm, &anchored);
+    let flags = str_value(vm, "v");
+    let re = vm
+        .call_value(ctor, Value::UNDEFINED, &[anchored_val, flags], host)
+        .ok()?;
+    let test = get_prop(vm, host, re, "test").ok()?;
+    let input = str_value(vm, value);
+    let result = vm.call_value(test, re, &[input], host).ok()?;
+    Some(bool_of(vm, result))
+}
+
+fn pattern_mismatch(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    ty: &str,
+    raw: &str,
+) -> bool {
+    if !matches!(ty, "text" | "search" | "tel" | "url" | "email" | "password") {
+        return false;
+    }
+    if raw.is_empty() {
+        return false;
+    }
+    let Some(pattern) = attr_string(vm, node, "pattern") else {
+        return false;
+    };
+    if pattern.is_empty() {
+        return false;
+    }
+    if ty == "email" && attr_exists(vm, node, "multiple") {
+        return raw
+            .split(',')
+            .any(|part| js_regex_matches(vm, host, &pattern, part) == Some(false));
+    }
+    js_regex_matches(vm, host, &pattern, raw) == Some(false)
+}
+
+fn input_range_step_flags(
+    vm: &mut Vm,
+    node: NodeId,
+    ty: &str,
+    raw: &str,
+    flags: &mut ValidityFlags,
+) {
+    let Some(value) = parse_input_value_for_type(ty, raw) else {
+        return;
+    };
+    let min = attr_string(vm, node, "min").and_then(|s| parse_input_value_for_type(ty, &s));
+    let max = attr_string(vm, node, "max").and_then(|s| parse_input_value_for_type(ty, &s));
+    if ty == "time"
+        && let (Some(min_value), Some(max_value)) = (min, max)
+        && min_value > max_value
+    {
+        let outside = value > max_value && value < min_value;
+        flags.range_underflow = outside;
+        flags.range_overflow = outside;
+    } else {
+        if let Some(min) = min
+            && value < min
+        {
+            flags.range_underflow = true;
+        }
+        if let Some(max) = max
+            && value > max
+        {
+            flags.range_overflow = true;
+        }
+    }
+    let step_attr = attr_string(vm, node, "step");
+    if step_attr
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("any"))
+    {
+        return;
+    }
+    if ty == "number" || ty == "range" {
+        let base = attr_string(vm, node, "min")
+            .filter(|s| parse_decimal(s).is_some())
+            .or_else(|| attr_string(vm, node, "value").filter(|s| parse_decimal(s).is_some()));
+        if let Some(mismatch) = decimal_step_mismatch(raw, base.as_deref(), step_attr.as_deref()) {
+            flags.step_mismatch = mismatch;
+        }
+        return;
+    }
+    let step = match step_attr {
+        Some(s) => parse_html_float(trim_ascii_ws(&s))
+            .filter(|n| *n > 0.0)
+            .unwrap_or_else(|| default_step_for_type(ty)),
+        None => default_step_for_type(ty),
+    };
+    let base = min
+        .or_else(|| attr_string(vm, node, "value").and_then(|s| parse_input_value_for_type(ty, &s)))
+        .unwrap_or(0.0);
+    let ratio = (value - base) / step;
+    if (ratio - ratio.round()).abs() > 1e-6 {
+        flags.step_mismatch = true;
+    }
+}
+
+fn radio_group_missing(vm: &mut Vm, node: NodeId) -> bool {
+    let Some(name) = attr_string(vm, node, "name") else {
+        return false;
+    };
+    if name.is_empty() {
+        return false;
+    }
+    let form = nearest_form(vm, node);
+    let root = with_state(|s| s.page.document_root());
+    let inputs = with_state(|s| s.page.get_elements_by_tag_name(root, "input"));
+    let mut any_required = false;
+    let mut any_checked = false;
+    for candidate in inputs {
+        if input_type_of(vm, candidate) != "radio" {
+            continue;
+        }
+        if attr_string(vm, candidate, "name").as_deref() != Some(name.as_str()) {
+            continue;
+        }
+        if nearest_form(vm, candidate) != form {
+            continue;
+        }
+        any_required |= attr_exists(vm, candidate, "required");
+        any_checked |= with_state(|s| s.page.input_checked(candidate));
+    }
+    any_required && !any_checked
+}
+
+fn select_value_missing(vm: &mut Vm, node: NodeId) -> bool {
+    if !attr_exists(vm, node, "required") {
+        return false;
+    }
+    let options = super::select::select_options(vm, node);
+    if options.is_empty() {
+        return true;
+    }
+    let index = super::select::select_selected_index_for(vm, node, &options);
+    if index < 0 || (index as usize) >= options.len() {
+        return true;
+    }
+    super::select::option_value_string(vm, options[index as usize]).is_empty()
+}
+
+fn input_validity_flags(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) -> ValidityFlags {
+    let mut flags = ValidityFlags {
+        custom_error: !control_custom_validity(vm, host, node).is_empty(),
+        ..Default::default()
+    };
+    let ty = input_type_of(vm, node);
+    match ty.as_str() {
+        "checkbox" => {
+            let required = attr_exists(vm, node, "required");
+            flags.value_missing = required && !with_state(|s| s.page.input_checked(node));
+        }
+        "radio" => {
+            flags.value_missing = radio_group_missing(vm, node);
+        }
+        "file" => {
+            flags.value_missing = attr_exists(vm, node, "required");
+        }
+        _ => {
+            let raw = control_value(vm, node);
+            let parsed = parse_input_value_for_type(&ty, &raw);
+            let effective_empty = if matches!(
+                ty.as_str(),
+                "number" | "date" | "month" | "week" | "time" | "datetime-local"
+            ) {
+                parsed.is_none()
+            } else {
+                raw.is_empty()
+            };
+            flags.value_missing = attr_exists(vm, node, "required")
+                && control_mutable(vm, host, node)
+                && effective_empty;
+            if !trim_ascii_ws(&raw).is_empty() {
+                match ty.as_str() {
+                    "email" => flags.type_mismatch = email_mismatch(vm, node, &raw),
+                    "url" => flags.type_mismatch = url::Url::parse(trim_ascii_ws(&raw)).is_err(),
+                    _ => {}
+                }
+            }
+            flags.pattern_mismatch = pattern_mismatch(vm, host, node, &ty, &raw);
+            input_range_step_flags(vm, node, &ty, &raw, &mut flags);
+        }
+    }
+    flags
+}
+
+pub(super) fn control_validity(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+) -> ValidityFlags {
+    let custom_error = !control_custom_validity(vm, host, node).is_empty();
+    let tag = element_tag(vm, node);
+    match tag.as_str() {
+        "input" => input_validity_flags(vm, host, node),
+        "textarea" => ValidityFlags {
+            custom_error,
+            value_missing: attr_exists(vm, node, "required")
+                && control_mutable(vm, host, node)
+                && control_value(vm, node).is_empty(),
+            ..Default::default()
+        },
+        "select" => ValidityFlags {
+            custom_error,
+            value_missing: select_value_missing(vm, node),
+            ..Default::default()
+        },
+        _ => ValidityFlags {
+            custom_error,
+            ..Default::default()
+        },
+    }
 }
 
 pub(super) fn control_check_validity(
@@ -126,25 +808,178 @@ pub(super) fn control_check_validity(
     host: &mut dyn HostHooks<Vm>,
     node: NodeId,
 ) -> bool {
-    if !control_custom_validity(vm, host, node).is_empty() {
-        return false;
-    }
-    if !control_is_required(vm, node) {
+    if !control_will_validate(vm, host, node) {
         return true;
     }
-    let tag = element_tag(vm, node);
-    match tag.as_str() {
-        "input" => {
-            let ty = input_type_of(vm, node);
-            if ty == "checkbox" || ty == "radio" {
-                with_state(|s| s.page.input_checked(node))
-            } else {
-                !control_value(vm, node).is_empty()
-            }
-        }
-        "textarea" | "select" => !control_value(vm, node).is_empty(),
-        _ => true,
+    if !control_validity(vm, host, node).any() {
+        return true;
     }
+    let _ = dispatch_simple_event(vm, host, node, "invalid", false, true);
+    false
+}
+
+pub(super) fn form_validate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, form: NodeId) -> bool {
+    let controls = form_controls(vm, form);
+    let mut all_valid = true;
+    for control in controls {
+        if !control_will_validate(vm, host, control) {
+            continue;
+        }
+        if !control_validity(vm, host, control).any() {
+            continue;
+        }
+        all_valid = false;
+        let _ = dispatch_simple_event(vm, host, control, "invalid", false, true);
+    }
+    all_valid
+}
+
+pub(super) fn control_will_validate_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let ok = control_will_validate(vm, host, node);
+    Ok(if ok { Value::TRUE } else { Value::FALSE })
+}
+
+pub(super) fn control_validity_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let flags = control_validity(vm, host, node);
+    let entries = [
+        (
+            "valueMissing",
+            if flags.value_missing {
+                Value::TRUE
+            } else {
+                Value::FALSE
+            },
+        ),
+        (
+            "typeMismatch",
+            if flags.type_mismatch {
+                Value::TRUE
+            } else {
+                Value::FALSE
+            },
+        ),
+        (
+            "patternMismatch",
+            if flags.pattern_mismatch {
+                Value::TRUE
+            } else {
+                Value::FALSE
+            },
+        ),
+        (
+            "tooLong",
+            if flags.too_long {
+                Value::TRUE
+            } else {
+                Value::FALSE
+            },
+        ),
+        (
+            "tooShort",
+            if flags.too_short {
+                Value::TRUE
+            } else {
+                Value::FALSE
+            },
+        ),
+        (
+            "rangeUnderflow",
+            if flags.range_underflow {
+                Value::TRUE
+            } else {
+                Value::FALSE
+            },
+        ),
+        (
+            "rangeOverflow",
+            if flags.range_overflow {
+                Value::TRUE
+            } else {
+                Value::FALSE
+            },
+        ),
+        (
+            "stepMismatch",
+            if flags.step_mismatch {
+                Value::TRUE
+            } else {
+                Value::FALSE
+            },
+        ),
+        (
+            "badInput",
+            if flags.bad_input {
+                Value::TRUE
+            } else {
+                Value::FALSE
+            },
+        ),
+        (
+            "customError",
+            if flags.custom_error {
+                Value::TRUE
+            } else {
+                Value::FALSE
+            },
+        ),
+        (
+            "valid",
+            if flags.any() {
+                Value::FALSE
+            } else {
+                Value::TRUE
+            },
+        ),
+    ];
+    let proto = hidden_proto(vm, "__ks_validity_state_proto");
+    Ok(make_plain_object_with_proto(vm, host, proto, &entries))
+}
+
+pub(super) fn control_validation_message_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    if !control_will_validate(vm, host, node) {
+        return Ok(str_value(vm, ""));
+    }
+    let custom = control_custom_validity(vm, host, node);
+    if !custom.is_empty() {
+        return Ok(str_value(vm, &custom));
+    }
+    let flags = control_validity(vm, host, node);
+    let message = if flags.value_missing {
+        "Please fill out this field."
+    } else if flags.type_mismatch {
+        "Please enter a valid value."
+    } else if flags.pattern_mismatch {
+        "Please match the requested format."
+    } else if flags.range_underflow
+        || flags.range_overflow
+        || flags.step_mismatch
+        || flags.too_long
+        || flags.too_short
+        || flags.bad_input
+    {
+        "Please enter a valid value."
+    } else {
+        ""
+    };
+    Ok(str_value(vm, message))
 }
 
 pub(super) fn form_controls(vm: &mut Vm, form: NodeId) -> Vec<NodeId> {
@@ -270,6 +1105,23 @@ attr_string_getter!(input_pattern_get, "pattern");
 attr_string_setter!(input_pattern_set, "pattern");
 attr_string_getter!(input_accept_get, "accept");
 attr_string_setter!(input_accept_set, "accept");
+attr_string_setter!(input_form_action_set, "formaction");
+
+pub(super) fn input_form_action_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let action = resolve_url_attr(vm, node, "formaction");
+    let action = if action.is_empty() {
+        with_state(|s| s.url.to_string())
+    } else {
+        action
+    };
+    Ok(str_value(vm, &action))
+}
 
 pub(super) fn input_type_get(
     vm: &mut Vm,

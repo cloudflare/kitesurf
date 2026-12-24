@@ -8,6 +8,7 @@ use wind::host::HostHooks;
 use wind::vm::Vm;
 use crate::state::{install_accessor, install_ctor, install_method};
 
+use super::collections::{element_attributes_collection, element_dataset_proxy};
 use super::install::DomProtos;
 use super::aria::*;
 use super::element::*;
@@ -57,7 +58,7 @@ pub(super) fn install_element_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, p
         host,
         protos.element,
         "attributes",
-        Some(element_attributes),
+        Some(element_attributes_collection),
         None,
     );
     install_accessor(
@@ -339,6 +340,13 @@ pub(super) fn install_element_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, p
         vm,
         host,
         protos.element,
+        "getElementsByTagNameNS",
+        element_get_elements_by_tag_name_ns,
+    );
+    install_method(
+        vm,
+        host,
+        protos.element,
         "getElementsByClassName",
         element_get_elements_by_class_name,
     );
@@ -472,7 +480,7 @@ pub(super) fn install_element_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, p
         host,
         protos.html_element,
         "dataset",
-        Some(html_dataset_get),
+        Some(element_dataset_proxy),
         None,
     );
     install_accessor(
@@ -661,7 +669,7 @@ pub(super) fn install_element_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, p
         host,
         protos.svg_element,
         "dataset",
-        Some(html_dataset_get),
+        Some(element_dataset_proxy),
         None,
     );
     install_accessor(

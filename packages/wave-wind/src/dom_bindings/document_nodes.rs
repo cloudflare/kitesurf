@@ -6,7 +6,7 @@
 
 use markup5ever::LocalName;
 use wave_dom::element::NamespaceId;
-use wave_dom::NodeKind;
+use wave_dom::{NodeId, NodeKind};
 use wave_layout::geometry::PhysicalPoint;
 use wind::error::JsError;
 use wind::host::HostHooks;
@@ -448,6 +448,7 @@ pub(super) fn doc_open(
         s.page.text = wave_text::TextContext::new();
         s.page.paint = wave_paint::DisplayListBuilder::new();
         s.ready_state = "loading";
+        s.pending_scripts.clear();
     });
     bump_dom_epoch();
     let doc_val = current_doc_value(vm);
@@ -497,6 +498,7 @@ pub(super) fn doc_write_impl(
             s.page.text = wave_text::TextContext::new();
             s.page.paint = wave_paint::DisplayListBuilder::new();
             s.ready_state = "loading";
+            s.pending_scripts.clear();
         });
         bump_dom_epoch();
         let new_doc_val = current_doc_value(vm);
@@ -541,6 +543,72 @@ pub(super) fn doc_writeln(
 ) -> Result<Value, JsError> {
     doc_write_impl(vm, host, this, args, true)
 }
+fn is_js_script_type(script_type: &str) -> bool {
+    matches!(
+        script_type,
+        "text/javascript"
+            | "application/javascript"
+            | "application/ecmascript"
+            | "text/ecmascript"
+            | "module"
+    )
+}
+
+fn inline_script_source(s: &WaveWindState, node: NodeId) -> Option<String> {
+    if s.page
+        .has_attribute(node, &markup5ever::local_name!("nomodule"))
+    {
+        return None;
+    }
+    if s.page
+        .get_attribute(node, &markup5ever::local_name!("src"))
+        .is_some_and(|(_, value)| !value.is_empty())
+    {
+        return None;
+    }
+    let script_type = s
+        .page
+        .get_attribute(node, &markup5ever::local_name!("type"))
+        .map(|(_, value)| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !script_type.is_empty() && !is_js_script_type(&script_type) {
+        return None;
+    }
+    let code = s.page.text_content(node);
+    if code.trim().is_empty() {
+        return None;
+    }
+    Some(code)
+}
+
+/// Collects inline JS `<script>` elements in tree order.
+fn collect_inline_scripts() -> Vec<(NodeId, String)> {
+    with_state(|s| {
+        let root = s.page.document_root();
+        s.page
+            .get_elements_by_tag_name(root, "script")
+            .into_iter()
+            .filter_map(|node| inline_script_source(s, node).map(|code| (node, code)))
+            .collect()
+    })
+}
+
+/// Runs inline scripts written via `document.write`/`document.close` in tree order.
+fn execute_inline_scripts(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    for (node, code) in collect_inline_scripts() {
+        with_state_mut(|s| {
+            s.current_script = Some(node);
+            s.pending_scripts.retain(|queued| *queued != node);
+        });
+        let result = vm.eval_source_named(host, &code, Some("<inline>"));
+        with_state_mut(|s| s.current_script = None);
+        if let Err(err) = result {
+            with_state_mut(|s| s.errors.push(format!("<inline>: {err:?}")));
+        }
+    }
+    let _ = crate::web_apis::drain_timers_and_microtasks(vm, host, 256, false, 0.0);
+}
+
 pub(super) fn doc_close(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -566,6 +634,7 @@ pub(super) fn doc_close(
                 s.page.load_html(&buf, &url);
                 s.page.text = wave_text::TextContext::new();
                 s.page.paint = wave_paint::DisplayListBuilder::new();
+                s.pending_scripts.clear();
             });
             bump_dom_epoch();
         }
@@ -575,8 +644,9 @@ pub(super) fn doc_close(
         set_internal(vm, host, doc_val, "__ks_open_write_buf", empty_buf);
         set_internal(vm, host, doc_val, "__ks_open_write_flushed", Value::FALSE);
     }
-    with_state_mut(|s| s.ready_state = "complete");
     sync_named_properties(vm, host);
+    execute_inline_scripts(vm, host);
+    with_state_mut(|s| s.ready_state = "complete");
     Ok(Value::UNDEFINED)
 }
 pub(super) fn doc_create_range(

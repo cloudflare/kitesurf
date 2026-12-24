@@ -15,7 +15,7 @@ use crate::state::{with_state, with_state_mut};
 use crate::traits::{WaveElement, WaveNode};
 
 use super::event_target::dispatch_event_on;
-use super::forms::{control_check_validity, form_controls, nearest_form};
+use super::forms::{control_check_validity, form_controls, form_validate, nearest_form};
 use super::helpers::{
     arg, arg_bool, arg_str, attr_bool, attr_exists, attr_reflect_get, attr_string, element_tag,
     node_list_value, remove_attr_raw, resolve_url_attr, set_attr_raw, set_bool_attr, set_prop,
@@ -55,6 +55,22 @@ attr_string_getter!(button_name_get, "name");
 attr_string_setter!(button_name_set, "name");
 bool_attr_getter!(button_disabled_get, "disabled");
 bool_attr_setter!(button_disabled_set, "disabled");
+attr_string_setter!(button_form_action_set, "formaction");
+pub(super) fn button_form_action_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let action = resolve_url_attr(vm, node, "formaction");
+    let action = if action.is_empty() {
+        with_state(|s| s.url.to_string())
+    } else {
+        action
+    };
+    Ok(str_value(vm, &action))
+}
 pub(super) fn button_form_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -260,11 +276,6 @@ pub(super) fn form_check_validity(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let controls = form_controls(vm, node);
-    for control in controls {
-        if !control_check_validity(vm, host, control) {
-            return Ok(Value::FALSE);
-        }
-    }
-    Ok(Value::TRUE)
+    let ok = form_validate(vm, host, node);
+    Ok(if ok { Value::TRUE } else { Value::FALSE })
 }

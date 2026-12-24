@@ -8,6 +8,10 @@ use wind::host::HostHooks;
 use wind::vm::Vm;
 use crate::state::{install_accessor, install_ctor, install_method};
 
+use super::collections::{
+    doc_get_elements_by_class_name_collection, doc_get_elements_by_tag_name_collection,
+    doc_get_elements_by_tag_name_ns_collection,
+};
 use super::install::DomProtos;
 use super::document::*;
 use super::document_fragments::*;
@@ -348,8 +352,29 @@ pub(super) fn install_document_proto(
         vm,
         host,
         protos.document,
+        "getElementsByTagName",
+        doc_get_elements_by_tag_name_collection,
+    );
+    install_method(
+        vm,
+        host,
+        protos.document,
+        "getElementsByTagNameNS",
+        doc_get_elements_by_tag_name_ns_collection,
+    );
+    install_method(
+        vm,
+        host,
+        protos.document,
         "getElementsByClassName",
         doc_get_elements_by_class_name,
+    );
+    install_method(
+        vm,
+        host,
+        protos.document,
+        "getElementsByClassName",
+        doc_get_elements_by_class_name_collection,
     );
     install_method(
         vm,

@@ -6,7 +6,7 @@
 
 use wind::host::HostHooks;
 use wind::vm::Vm;
-use crate::state::{install_accessor, install_ctor, install_method};
+use crate::state::{install_accessor, install_ctor, install_method, make_proto};
 
 use super::install::DomProtos;
 use super::form_elements::*;
@@ -16,6 +16,58 @@ use super::html_elements::*;
 use super::select::*;
 
 pub(super) fn install_forms_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, protos: &DomProtos) {
+    let validity_proto = make_proto(vm, None);
+    install_ctor(vm, host, "ValidityState", validity_proto, ctor_illegal);
+    declare_hidden_proto(vm, "__ks_validity_state_proto", validity_proto);
+    install_to_string_tag(vm, host, validity_proto, "ValidityState");
+
+    // HTMLElement-level constraint validation covers HTMLFieldSetElement.
+    install_accessor(
+        vm,
+        host,
+        protos.html_element,
+        "willValidate",
+        Some(control_will_validate_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        protos.html_element,
+        "validity",
+        Some(control_validity_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        protos.html_element,
+        "validationMessage",
+        Some(control_validation_message_get),
+        None,
+    );
+    install_method(
+        vm,
+        host,
+        protos.html_element,
+        "setCustomValidity",
+        input_set_custom_validity,
+    );
+    install_method(
+        vm,
+        host,
+        protos.html_element,
+        "checkValidity",
+        input_check_validity,
+    );
+    install_method(
+        vm,
+        host,
+        protos.html_element,
+        "reportValidity",
+        input_check_validity,
+    );
+
     // ---- HTML element subclasses ----
     install_ctor(
         vm,
@@ -151,6 +203,45 @@ pub(super) fn install_forms_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, pro
         "accept",
         Some(input_accept_get),
         Some(input_accept_set),
+    );
+    install_accessor(
+        vm,
+        host,
+        protos.html_input,
+        "formAction",
+        Some(input_form_action_get),
+        Some(input_form_action_set),
+    );
+    install_accessor(
+        vm,
+        host,
+        protos.html_input,
+        "willValidate",
+        Some(control_will_validate_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        protos.html_input,
+        "validity",
+        Some(control_validity_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        protos.html_input,
+        "validationMessage",
+        Some(control_validation_message_get),
+        None,
+    );
+    install_method(
+        vm,
+        host,
+        protos.html_input,
+        "reportValidity",
+        input_check_validity,
     );
     install_accessor(
         vm,
@@ -340,6 +431,37 @@ pub(super) fn install_forms_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, pro
         "setCustomValidity",
         input_set_custom_validity,
     );
+    install_accessor(
+        vm,
+        host,
+        protos.html_textarea,
+        "willValidate",
+        Some(control_will_validate_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        protos.html_textarea,
+        "validity",
+        Some(control_validity_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        protos.html_textarea,
+        "validationMessage",
+        Some(control_validation_message_get),
+        None,
+    );
+    install_method(
+        vm,
+        host,
+        protos.html_textarea,
+        "reportValidity",
+        input_check_validity,
+    );
 
     install_ctor(
         vm,
@@ -428,6 +550,30 @@ pub(super) fn install_forms_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, pro
         Some(select_form_get),
         None,
     );
+    install_accessor(
+        vm,
+        host,
+        protos.html_select,
+        "willValidate",
+        Some(control_will_validate_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        protos.html_select,
+        "validity",
+        Some(control_validity_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        protos.html_select,
+        "validationMessage",
+        Some(control_validation_message_get),
+        None,
+    );
     install_method(
         vm,
         host,
@@ -435,6 +581,21 @@ pub(super) fn install_forms_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, pro
         "checkValidity",
         select_check_validity,
     );
+    install_method(
+        vm,
+        host,
+        protos.html_select,
+        "reportValidity",
+        select_check_validity,
+    );
+    install_method(
+        vm,
+        host,
+        protos.html_select,
+        "setCustomValidity",
+        input_set_custom_validity,
+    );
+    install_method(vm, host, protos.html_select, "add", select_add);
 
     install_ctor(
         vm,
@@ -459,6 +620,14 @@ pub(super) fn install_forms_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, pro
         "text",
         Some(option_text_get),
         Some(option_text_set),
+    );
+    install_accessor(
+        vm,
+        host,
+        protos.html_option,
+        "label",
+        Some(option_label_get),
+        Some(option_label_set),
     );
     install_accessor(
         vm,
@@ -548,6 +717,38 @@ pub(super) fn install_forms_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, pro
         Some(button_form_get),
         None,
     );
+    install_accessor(
+        vm,
+        host,
+        protos.html_button,
+        "formAction",
+        Some(button_form_action_get),
+        Some(button_form_action_set),
+    );
+    install_accessor(
+        vm,
+        host,
+        protos.html_button,
+        "willValidate",
+        Some(control_will_validate_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        protos.html_button,
+        "validity",
+        Some(control_validity_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        protos.html_button,
+        "validationMessage",
+        Some(control_validation_message_get),
+        None,
+    );
     install_method(
         vm,
         host,
@@ -555,6 +756,56 @@ pub(super) fn install_forms_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, pro
         "checkValidity",
         button_check_validity,
     );
+    install_method(
+        vm,
+        host,
+        protos.html_button,
+        "reportValidity",
+        button_check_validity,
+    );
+    install_method(
+        vm,
+        host,
+        protos.html_button,
+        "setCustomValidity",
+        input_set_custom_validity,
+    );
+
+    for proto in [protos.html_output, protos.html_object] {
+        install_accessor(
+            vm,
+            host,
+            proto,
+            "willValidate",
+            Some(control_will_validate_get),
+            None,
+        );
+        install_accessor(
+            vm,
+            host,
+            proto,
+            "validity",
+            Some(control_validity_get),
+            None,
+        );
+        install_accessor(
+            vm,
+            host,
+            proto,
+            "validationMessage",
+            Some(control_validation_message_get),
+            None,
+        );
+        install_method(
+            vm,
+            host,
+            proto,
+            "setCustomValidity",
+            input_set_custom_validity,
+        );
+        install_method(vm, host, proto, "checkValidity", input_check_validity);
+        install_method(vm, host, proto, "reportValidity", input_check_validity);
+    }
 
     install_ctor(vm, host, "HTMLFormElement", protos.html_form, ctor_illegal);
     install_accessor(
@@ -611,6 +862,13 @@ pub(super) fn install_forms_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, pro
         host,
         protos.html_form,
         "checkValidity",
+        form_check_validity,
+    );
+    install_method(
+        vm,
+        host,
+        protos.html_form,
+        "reportValidity",
         form_check_validity,
     );
 }

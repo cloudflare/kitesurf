@@ -11,10 +11,11 @@ use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
-use crate::state::{make_dom_rect, with_state, with_state_mut};
+use crate::state::{WaveWindState, make_dom_rect, with_state, with_state_mut};
 use crate::traits::{WaveElement, WaveNode};
 
 use super::forms::{control_check_validity, nearest_form};
+use super::mutation::dom_insert_before;
 use super::helpers::{
     arg, arg_bool, arg_i32, arg_str, attr_bool, attr_exists, attr_reflect_get, attr_string,
     element_tag, node_list_value, parent_of, remove_attr_raw, set_attr_raw, set_bool_attr, str_of,
@@ -278,6 +279,36 @@ pub(super) fn select_check_validity(
     })
 }
 
+pub(super) fn select_add(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let element_val = arg(args, 0);
+    let Some(element) = WaveWindState::unwrap_node(vm, element_val) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let before = arg(args, 1);
+    let reference = if before.is_nullish() {
+        None
+    } else if before.is_number() {
+        let options = select_options(vm, node);
+        let idx = before.as_f64().map(|n| n as i32).unwrap_or(-1);
+        if idx >= 0 && (idx as usize) < options.len() {
+            Some(options[idx as usize])
+        } else {
+            None
+        }
+    } else {
+        WaveWindState::unwrap_node(vm, before)
+            .filter(|&ref_node| parent_of(vm, ref_node) == Some(node))
+    };
+    let _ = dom_insert_before(vm, host, node, element, reference);
+    Ok(Value::UNDEFINED)
+}
+
 pub(super) fn option_value_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -324,6 +355,45 @@ bool_attr_getter!(option_disabled_get, "disabled");
 bool_attr_setter!(option_disabled_set, "disabled");
 bool_attr_getter!(option_default_selected_get, "selected");
 bool_attr_setter!(option_default_selected_set, "selected");
+attr_string_setter!(option_label_set, "label");
+
+fn collapse_ascii_whitespace(text: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_ascii_whitespace() {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn option_label_string(vm: &mut Vm, node: NodeId) -> String {
+    if let Some(label) = attr_string(vm, node, "label")
+        && !label.is_empty()
+    {
+        return label;
+    }
+    let text = with_state(|s| s.page.text_content(node));
+    collapse_ascii_whitespace(&text)
+}
+
+pub(super) fn option_label_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let label = option_label_string(vm, node);
+    Ok(str_value(vm, &label))
+}
 
 pub(super) fn option_owner_select(vm: &mut Vm, node: NodeId) -> Option<NodeId> {
     let mut cur = parent_of(vm, node);

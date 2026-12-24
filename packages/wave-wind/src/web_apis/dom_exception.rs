@@ -7,17 +7,21 @@
 use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
-use wind::vm::{Vm, get_element};
+use wind::vm::{Vm, get_element, set_element};
 
-use crate::state::{install_ctor, install_data, install_method, make_proto, with_state, with_state_mut};
+use crate::state::{
+    install_ctor, install_data, install_method, make_js_array, make_proto, with_state,
+    with_state_mut,
+};
 
+use super::event_dispatch::dispatch_object_event;
+use super::event_init::create_event_obj;
 use super::helpers::{
     arg, arg_string, array_len, define_prop, define_str_prop, get_prop_bool, get_prop_named,
     illegal_constructor, install_symbol_data, new_object_with_proto, proto_of_global,
-    set_prop_named, str_value, this_obj, to_bool, value_to_string,
+    set_prop_named, str_value, this_obj, to_bool, value_to_number, value_to_string,
 };
-use super::event_init::create_event_obj;
-use super::event_dispatch::dispatch_object_event;
+use super::timers::timer_schedule;
 
 // ---------------------------------------------------------------------------
 // DOMException, AbortController, AbortSignal
@@ -183,18 +187,104 @@ pub(super) fn abort_signal_static_abort(
     } else {
         arg(args, 0)
     };
-    let _ = set_prop_named(vm, host, Value::from_object(signal), "aborted", Value::TRUE);
-    let _ = set_prop_named(vm, host, Value::from_object(signal), "reason", reason);
+    abort_signal_with_reason(vm, host, Value::from_object(signal), reason)?;
     Ok(Value::from_object(signal))
+}
+
+fn add_signal_dependent(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: Value,
+    target: Value,
+) -> Result<(), JsError> {
+    let Some(source_obj) = source.as_object() else {
+        return Ok(());
+    };
+    let existing = get_prop_named(vm, host, source, "__ks_dependents")?;
+    let list = if existing.is_object() {
+        existing
+    } else {
+        let list = make_js_array(vm, host, &[], None);
+        define_prop(vm, host, source_obj, "__ks_dependents", list);
+        list
+    };
+    let len = array_len(vm, host, list);
+    set_element(vm, host, list, Value::from_i32(len as i32), target, false)?;
+    Ok(())
+}
+
+fn propagate_dependents(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    signal: Value,
+    reason: Value,
+) -> Result<(), JsError> {
+    let dependents = get_prop_named(vm, host, signal, "__ks_dependents")?;
+    if !dependents.is_object() {
+        return Ok(());
+    }
+    let len = array_len(vm, host, dependents);
+    for i in 0..len {
+        let target = get_element(vm, host, dependents, Value::from_i32(i as i32))?;
+        abort_signal_with_reason(vm, host, target, reason)?;
+    }
+    Ok(())
+}
+
+fn abort_signal_with_reason(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    signal: Value,
+    reason: Value,
+) -> Result<(), JsError> {
+    if get_prop_bool(vm, host, signal, "aborted") {
+        return Ok(());
+    }
+    let _ = set_prop_named(vm, host, signal, "aborted", Value::TRUE);
+    let _ = set_prop_named(vm, host, signal, "reason", reason);
+    let Some(signal_id) = signal.as_object() else {
+        return Ok(());
+    };
+    let event = create_event_obj(vm, host, "Event", "abort", false, false);
+    let _ = dispatch_object_event(vm, host, signal_id, event);
+    propagate_dependents(vm, host, signal, reason)
+}
+
+fn abort_signal_timeout_fire(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let signal = arg(args, 0);
+    let reason = make_dom_exception(vm, host, "TimeoutError", "The operation timed out.")?;
+    abort_signal_with_reason(vm, host, signal, reason)?;
+    Ok(Value::UNDEFINED)
 }
 
 pub(super) fn abort_signal_static_timeout(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     _this: Value,
-    _args: &[Value],
+    args: &[Value],
 ) -> Result<Value, JsError> {
     let signal = new_abort_signal(vm, host)?;
+    let raw = value_to_number(vm, host, arg(args, 0)).unwrap_or(0.0);
+    let delay = if raw.is_finite() && raw > 0.0 {
+        raw
+    } else {
+        0.0
+    };
+    let atom = vm.intern("abortSignalTimeout");
+    let callback = vm.register_native(atom, abort_signal_timeout_fire);
+    let _ = timer_schedule(
+        vm,
+        delay,
+        None,
+        callback,
+        vec![Value::from_object(signal)],
+        false,
+    );
     Ok(Value::from_object(signal))
 }
 
@@ -205,21 +295,22 @@ pub(super) fn abort_signal_static_any(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let signal = new_abort_signal(vm, host)?;
+    let signal_val = Value::from_object(signal);
     let signals = arg(args, 0);
-    if signals.is_object() {
-        let len = array_len(vm, host, signals);
-        for i in 0..len {
-            let item = get_element(vm, host, signals, Value::from_i32(i as i32))?;
-            if get_prop_bool(vm, host, item, "aborted") {
-                let reason = get_prop_named(vm, host, item, "reason").unwrap_or(Value::UNDEFINED);
-                let _ =
-                    set_prop_named(vm, host, Value::from_object(signal), "aborted", Value::TRUE);
-                let _ = set_prop_named(vm, host, Value::from_object(signal), "reason", reason);
-                break;
-            }
-        }
+    if !signals.is_object() {
+        return Ok(signal_val);
     }
-    Ok(Value::from_object(signal))
+    let len = array_len(vm, host, signals);
+    for i in 0..len {
+        let item = get_element(vm, host, signals, Value::from_i32(i as i32))?;
+        if get_prop_bool(vm, host, item, "aborted") {
+            let reason = get_prop_named(vm, host, item, "reason").unwrap_or(Value::UNDEFINED);
+            abort_signal_with_reason(vm, host, signal_val, reason)?;
+            break;
+        }
+        add_signal_dependent(vm, host, item, signal_val)?;
+    }
+    Ok(signal_val)
 }
 
 pub(super) fn abort_signal_throw_if_aborted(
@@ -231,7 +322,9 @@ pub(super) fn abort_signal_throw_if_aborted(
     if get_prop_bool(vm, host, this, "aborted") {
         let reason = get_prop_named(vm, host, this, "reason")?;
         let text = value_to_string(vm, host, reason).unwrap_or_else(|_| "AbortError".to_owned());
-        return Err(JsError::new(ErrorKind::Error, text));
+        let error = JsError::new(ErrorKind::Error, text);
+        vm.record_thrown_value(error.clone(), reason);
+        return Err(error);
     }
     Ok(Value::UNDEFINED)
 }
@@ -255,11 +348,11 @@ pub(super) fn abort_controller_abort(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
+    this_obj(this)?;
     let signal = get_prop_named(vm, host, this, "signal")?;
-    let Some(signal_id) = signal.as_object() else {
+    if signal.as_object().is_none() {
         return Ok(Value::UNDEFINED);
-    };
+    }
     let aborted = get_prop_named(vm, host, signal, "aborted")?;
     if to_bool(vm, aborted) {
         return Ok(Value::UNDEFINED);
@@ -269,11 +362,7 @@ pub(super) fn abort_controller_abort(
     } else {
         arg(args, 0)
     };
-    let _ = set_prop_named(vm, host, signal, "aborted", Value::TRUE);
-    let _ = set_prop_named(vm, host, signal, "reason", reason);
-    let event = create_event_obj(vm, host, "Event", "abort", false, false);
-    let _ = dispatch_object_event(vm, host, signal_id, event);
-    let _ = obj;
+    abort_signal_with_reason(vm, host, signal, reason)?;
     Ok(Value::UNDEFINED)
 }
 

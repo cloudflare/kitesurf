@@ -12,9 +12,10 @@ use wind::vm::Vm;
 use crate::state::{WaveWindState, make_dom_rect, make_js_array, with_state, with_state_mut};
 use crate::traits::{WaveDocument, WaveElement, WaveGeometry};
 
+use super::collections::{collection_by_class_name, collection_by_tag_name, collection_by_tag_name_ns};
 use super::helpers::{
     arg, arg_f64, arg_i32, arg_str, f64_of, first_child_of, get_internal, get_prop, is_fragment,
-    node_kind, node_list_value, parent_of, set_internal, this_node, wrap_opt,
+    node_kind, node_list_value, opt_str, parent_of, set_internal, this_node, wrap_opt,
 };
 use super::mutation::{
     RelativeInsert, args_to_nodes, dom_insert_before, dom_remove_child, insert_relative,
@@ -261,8 +262,19 @@ pub(super) fn element_get_elements_by_tag_name(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let tag = arg_str(vm, host, args, 0);
-    let found = with_state(|s| s.page.get_elements_by_tag_name(node, &tag));
-    Ok(node_list_value(vm, host, found, true))
+    collection_by_tag_name(vm, host, node, &tag)
+}
+
+pub(super) fn element_get_elements_by_tag_name_ns(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let ns = opt_str(vm, host, args, 0).filter(|s| !s.is_empty());
+    let local = arg_str(vm, host, args, 1);
+    collection_by_tag_name_ns(vm, host, node, ns, &local)
 }
 
 pub(super) fn element_get_elements_by_class_name(
@@ -273,8 +285,7 @@ pub(super) fn element_get_elements_by_class_name(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let names = arg_str(vm, host, args, 0);
-    let found = with_state(|s| s.page.get_elements_by_class_name(node, &names));
-    Ok(node_list_value(vm, host, found, true))
+    collection_by_class_name(vm, host, node, &names)
 }
 
 pub(super) fn element_append(
