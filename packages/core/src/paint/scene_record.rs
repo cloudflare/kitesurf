@@ -2675,16 +2675,11 @@ pub(crate) fn fx_hash_u64(bytes: &[u8]) -> u64 {
     const SEED: u64 = 0xcbf29ce484222325;
     const K: u64 = 0x100000001b3;
     let mut h: u64 = SEED;
-    let mut i = 0;
-    while i + 8 <= bytes.len() {
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(&bytes[i..i + 8]);
-        let w = u64::from_le_bytes(buf);
-        h = h.rotate_left(5) ^ w;
-        h = h.wrapping_mul(K);
-        i += 8;
+    let (words, tail) = bytes.as_chunks::<8>();
+    for w in words {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(*w)).wrapping_mul(K);
     }
-    for &b in &bytes[i..] {
+    for &b in tail {
         h = (h ^ b as u64).wrapping_mul(K);
     }
     h ^ (bytes.len() as u64)
