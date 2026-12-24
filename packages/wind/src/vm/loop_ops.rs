@@ -18,6 +18,7 @@ const IN_LOOP: u64 = set_of(&[
     ExtOp::TypeOf,
     ExtOp::NewClosure,
     ExtOp::CloseUpvals,
+    ExtOp::NewRegExp,
     ExtOp::NewArray,
     ExtOp::RestParams,
     ExtOp::TemplateConcat,
@@ -71,6 +72,9 @@ pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
     if op == ExtOp::NewClosure as u8 || op == ExtOp::CloseUpvals as u8 {
         return upvalue::run_in_loop(vm, word, payload).then_some(STEP_TWO);
     }
+    if op == ExtOp::NewRegExp as u8 {
+        return new_regexp_in_loop(vm, base, word, payload).then_some(STEP_TWO);
+    }
     if op == ExtOp::RestParams as u8 {
         return rest_in_loop(vm, word, payload).then_some(STEP_TWO);
     }
@@ -121,6 +125,40 @@ pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
         *slot = result;
     }
     Some(STEP_TWO)
+}
+
+fn new_regexp_in_loop(vm: &mut Vm, base: usize, word: u32, payload: u32) -> bool {
+    let Some(chunk) = vm.frames.last().map(|frame| frame.chunk) else {
+        return false;
+    };
+    let Some(body) = vm.chunks.get(chunk).and_then(|entry| entry.as_resident()) else {
+        return false;
+    };
+    let Some(source) = body
+        .consts
+        .get((payload & 0xFFFF) as usize)
+        .and_then(|value| value.as_string())
+    else {
+        return false;
+    };
+    let Some(flag_id) = body
+        .consts
+        .get((payload >> 16) as usize)
+        .and_then(|value| value.as_string())
+    else {
+        return false;
+    };
+    let Ok(bits) = crate::builtins::regexp_cache::parse_regexp_flags_from_heap(&vm.heap, flag_id)
+    else {
+        return false;
+    };
+    let data = crate::heap::RegExpData::new(source, flag_id, bits.0);
+    let proto = vm.intrinsics.regexp_proto;
+    let id = crate::builtins::regexp_cache::alloc_regexp(vm, data, proto);
+    if let Some(slot) = vm.regs.get_mut(base + usize::from(decode_bx(word) as u8)) {
+        *slot = Value::from_object(id);
+    }
+    true
 }
 
 fn rest_in_loop(vm: &mut Vm, word: u32, payload: u32) -> bool {
@@ -179,6 +217,39 @@ mod tests {
             crate::eval_fresh(source).expect("bit_not"),
             "-1,0,-43,2147483647,-1,-2,0,-1,-1,-1,2147483647,-1,-43,-1,-1,-2,-1,-1,-1,-8\
              |-1,-2,0,-123456789012345678901234567891,-6|TypeError|RangeError:boom"
+        );
+    }
+
+    #[test]
+    fn new_regexp_in_loop_and_non_global_last_index() {
+        let source = r#"(() => {
+            let prev = null;
+            const seen = [];
+            for (let i = 0; i < 3; i++) {
+                const r = /a/g;
+                seen.push(r.lastIndex);
+                r.lastIndex = i + 5;
+                if (i > 0) seen.push(r === prev);
+                prev = r;
+            }
+            const flags = [/a/, /a/d, /a/g, /a/i, /a/m, /a/s, /a/u, /a/v, /a/y, /a/dgimsuy]
+                .map((r) => r.flags)
+                .join(",");
+            let badFlag = "";
+            try { new RegExp("a", "x"); } catch (e) { badFlag = e.name; }
+            const emptyFlags = new RegExp("a", "").flags;
+            const ng = /^[a-z]+\d$/;
+            const liOut = [];
+            for (const v of [NaN, Infinity, -5, 1e30, 0]) {
+                ng.lastIndex = v;
+                liOut.push(ng.test("hello5") + ":" + Object.is(ng.lastIndex, v));
+            }
+            return [seen.join(","), flags, badFlag, emptyFlags, liOut.join(",")].join(" | ");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("new_regexp_in_loop"),
+            "0,0,false,0,false | ,d,g,i,m,s,u,v,y,dgimsuy | SyntaxError |  | \
+             true:true,true:true,true:true,true:true,true:true"
         );
     }
 }

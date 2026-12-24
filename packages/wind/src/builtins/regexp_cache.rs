@@ -397,6 +397,14 @@ pub fn parse_regexp_flags_units(flags: &[u16]) -> Result<RegExpFlags, JsError> {
 
 /// Parses and validates flags from a heap string.
 pub fn parse_regexp_flags_from_heap(heap: &Heap, flags: StringId) -> Result<RegExpFlags, JsError> {
+    if flags == StringId::EMPTY {
+        return Ok(RegExpFlags(0));
+    }
+    if !flags.is_gc_managed() {
+        return flag_bit((flags.0 - 1) as u16)
+            .map(RegExpFlags)
+            .ok_or_else(|| invalid_flags(&heap.strings.to_rust_string_lossy(flags)));
+    }
     let parsed = match heap.strings.text(flags) {
         Some(Text::Latin1(bytes)) => parse_flag_units(bytes.iter().map(|&b| u16::from(b))),
         Some(Text::Utf16(units)) => parse_flag_units(units.iter().copied()),
