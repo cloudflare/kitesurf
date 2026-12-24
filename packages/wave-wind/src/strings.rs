@@ -280,7 +280,7 @@ impl StringBridge {
         id
     }
 
-    /// Returns a cached Wind JS string for a Wave InternedStr slot, avoiding copies on repeat reads.
+    /// Returns a cached Wind JS string for a Wave InternedStr slot, avoiding repeat copies.
     #[inline]
     pub fn js_for_wave_interned(&mut self, vm: &mut Vm, interned_raw: u32, text: &str) -> Value {
         let idx = interned_raw as usize;
@@ -388,7 +388,7 @@ fn to_ascii_lower_stack<'a>(s: &str, buf: &'a mut [u8; 64]) -> Option<&'a str> {
     std::str::from_utf8(&buf[..bytes.len()]).ok()
 }
 
-fn fmt_i32(mut n: i32, buf: &mut [u8; 16]) -> &str {
+fn fmt_i32(n: i32, buf: &mut [u8; 16]) -> &str {
     if n == 0 {
         return "0";
     }

@@ -1,0 +1,115 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! CDP method router and request-parameter helpers.
+
+use wave_dom::NodeId;
+
+use crate::traits::{WaveDocument, WavePage};
+
+use super::dom::{
+    cdp_css_get_computed_style_for_node, cdp_dom_get_attributes, cdp_dom_get_box_model,
+    cdp_dom_get_document, cdp_dom_get_outer_html, cdp_dom_query_selector,
+    cdp_dom_query_selector_all, cdp_dom_remove_attribute, cdp_dom_remove_node,
+    cdp_dom_set_attribute_value, cdp_emulation_set_device_metrics_override,
+    cdp_page_get_frame_tree, cdp_page_set_document_content, cdp_runtime_evaluate,
+};
+use super::input::{cdp_input_dispatch_key_event, cdp_input_dispatch_mouse_event, input_insert_text};
+use super::json::{CdpError, Json, error_response, ok_response, parse_json};
+
+/// Dispatches one CDP method call and returns a JSON envelope (`result` or `error`).
+pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_json: &str) -> String {
+    let trimmed = params_json.trim();
+    let params = if trimmed.is_empty() {
+        Json::Object(Vec::new())
+    } else {
+        match parse_json(trimmed) {
+            Ok(value) => value,
+            Err(err) => return error_response(-32700, &format!("Parse error: {err}")),
+        }
+    };
+    if !matches!(&params, Json::Object(_)) {
+        return error_response(-32602, "Invalid params: expected object");
+    }
+    let result = match method {
+        "Runtime.evaluate" => cdp_runtime_evaluate(engine, &params),
+        "Page.setDocumentContent" => cdp_page_set_document_content(engine, &params),
+        "Page.getFrameTree" => cdp_page_get_frame_tree(engine),
+        "Emulation.setDeviceMetricsOverride" => {
+            cdp_emulation_set_device_metrics_override(engine, &params)
+        }
+        "DOM.getDocument" => cdp_dom_get_document(engine, &params),
+        "DOM.querySelector" => cdp_dom_query_selector(engine, &params),
+        "DOM.querySelectorAll" => cdp_dom_query_selector_all(engine, &params),
+        "DOM.getOuterHTML" => cdp_dom_get_outer_html(engine, &params),
+        "DOM.getAttributes" => cdp_dom_get_attributes(engine, &params),
+        "DOM.setAttributeValue" => cdp_dom_set_attribute_value(engine, &params),
+        "DOM.removeAttribute" => cdp_dom_remove_attribute(engine, &params),
+        "DOM.removeNode" => cdp_dom_remove_node(engine, &params),
+        "DOM.getBoxModel" => cdp_dom_get_box_model(engine, &params),
+        "CSS.getComputedStyleForNode" => cdp_css_get_computed_style_for_node(engine, &params),
+        "Input.dispatchMouseEvent" => cdp_input_dispatch_mouse_event(engine, &params),
+        "Input.dispatchKeyEvent" => cdp_input_dispatch_key_event(engine, &params),
+        "Input.insertText" => input_insert_text(engine, &params),
+        _ => return error_response(-32601, &format!("Method not found: {method}")),
+    };
+    match result {
+        Ok(value) => ok_response(value),
+        Err(err) => error_response(err.code, &err.message),
+    }
+}
+
+pub(super) fn require_str<'a>(params: &'a Json, key: &str) -> Result<&'a str, CdpError> {
+    params
+        .get(key)
+        .and_then(Json::as_str)
+        .ok_or_else(|| CdpError::new(-32602, format!("Missing or invalid parameter: {key}")))
+}
+
+pub(super) fn opt_str<'a>(params: &'a Json, key: &str) -> Option<&'a str> {
+    params.get(key).and_then(Json::as_str)
+}
+
+pub(super) fn opt_f64(params: &Json, key: &str) -> Option<f64> {
+    params.get(key).and_then(Json::as_f64)
+}
+
+pub(super) fn opt_i64(params: &Json, key: &str) -> Option<i64> {
+    params.get(key).and_then(Json::as_i64)
+}
+
+pub(super) fn opt_bool(params: &Json, key: &str) -> Option<bool> {
+    params.get(key).and_then(Json::as_bool)
+}
+
+pub(super) fn raw_node_id_param(params: &Json) -> Option<u32> {
+    params
+        .get("nodeId")
+        .and_then(Json::as_u32)
+        .or_else(|| params.get("backendNodeId").and_then(Json::as_u32))
+}
+
+pub(super) fn require_node(page: &WavePage, params: &Json) -> Result<NodeId, CdpError> {
+    let raw = raw_node_id_param(params)
+        .ok_or_else(|| CdpError::new(-32602, "Missing or invalid parameter: nodeId"))?;
+    let node = NodeId::from_raw(raw).ok_or_else(|| CdpError::new(-32000, "Invalid nodeId"))?;
+    if page.doc.links(node).is_none() {
+        return Err(CdpError::new(-32000, "No node with given id found"));
+    }
+    Ok(node)
+}
+
+pub(super) fn optional_scope_node(page: &WavePage, params: &Json) -> Result<NodeId, CdpError> {
+    let Some(raw) = raw_node_id_param(params) else {
+        return Ok(page.document_root());
+    };
+    if raw == 0 {
+        return Ok(page.document_root());
+    }
+    let node = NodeId::from_raw(raw).ok_or_else(|| CdpError::new(-32000, "Invalid nodeId"))?;
+    if page.doc.links(node).is_none() {
+        return Err(CdpError::new(-32000, "No node with given id found"));
+    }
+    Ok(node)
+}

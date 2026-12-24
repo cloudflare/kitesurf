@@ -5,7 +5,7 @@
 //! Rust DOM trait hierarchy directly over Wave (`wave-dom`, `wave-layout`, `wave-paint`).
 //! Replaces the 95k-LOC JS `dom-shim` with typed Rust traits backed directly by Wave's arenas.
 
-use markup5ever::{LocalName, Namespace, QualName, ns};
+use markup5ever::{LocalName, Namespace, ns};
 use rustc_hash::FxHashMap;
 use url::Url;
 use wave_dom::element::{FormControlState, NamespaceId};
@@ -110,7 +110,8 @@ impl WavePage {
             return;
         }
         self.doc.resolve_styles();
-        self.layout.layout_document_incremental(&mut self.doc, &mut self.text);
+        self.layout
+            .layout_document_incremental(&mut self.doc, &mut self.text);
         self.layout_dirty = false;
         self.layout_runs += 1;
     }
@@ -151,7 +152,8 @@ impl WavePage {
         if self.selector_cache.len() >= MAX_SELECTOR_CACHE {
             self.selector_cache.clear();
         }
-        self.selector_cache.insert(selector.to_owned(), parsed.clone());
+        self.selector_cache
+            .insert(selector.to_owned(), parsed.clone());
         Ok(parsed)
     }
 
@@ -669,7 +671,9 @@ impl WaveElement for WavePage {
         if scope == self.doc.root()
             && let Some(id) = trimmed.strip_prefix('#')
             && !id.is_empty()
-            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
             return Ok(self.doc.get_element_by_id(id));
         }
@@ -1026,12 +1030,14 @@ impl WaveDocument for WavePage {
 impl WaveGeometry for WavePage {
     fn bounding_client_rect(&mut self, node: NodeId) -> PhysicalRect {
         self.ensure_layout();
-        self.layout.bounding_client_rect(node).unwrap_or(PhysicalRect {
-            x: 0.0,
-            y: 0.0,
-            width: 0.0,
-            height: 0.0,
-        })
+        self.layout
+            .bounding_client_rect(node)
+            .unwrap_or(PhysicalRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            })
     }
 
     fn client_rects(&mut self, node: NodeId) -> Vec<PhysicalRect> {

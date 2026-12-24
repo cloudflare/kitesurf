@@ -1,0 +1,686 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Extended CSSOM prototypes: CSSRule hierarchy, CSSRuleList, constructable sheets, MediaList.
+
+use wind::error::JsError;
+use wind::host::HostHooks;
+use wind::value::{ObjectId, Value};
+use wind::vm::{NativeFnPtr, Vm};
+
+use crate::state::{install_accessor, install_ctor, install_data, install_method, type_error};
+use crate::strings::intern_js_str;
+
+use super::font_feature_values::{
+    js_ffv_annotation_get, js_ffv_character_variant_get, js_ffv_family_get, js_ffv_family_set,
+    js_ffv_map_clear, js_ffv_map_delete, js_ffv_map_get, js_ffv_map_has, js_ffv_map_set,
+    js_ffv_map_size_get, js_ffv_ornaments_get, js_ffv_styleset_get, js_ffv_stylistic_get,
+    js_ffv_swash_get, js_namespace_prefix_get, js_namespace_uri_get,
+};
+use super::helpers::{
+    alloc_ordinary, get_symbol_property, global_ctor_proto, install_symbol_data,
+    install_symbol_method,
+};
+use super::rule_methods::{
+    js_condition_text_get, js_condition_text_set, js_container_name_get, js_container_query_get,
+    js_grouping_delete_rule, js_grouping_insert_rule, js_grouping_rules_get,
+    js_keyframes_append_rule, js_keyframes_delete_rule, js_keyframes_find_rule,
+    js_keyframes_name_get, js_keyframes_name_set, js_rule_css_text_get, js_rule_parent_rule_get,
+    js_rule_parent_style_sheet_get, js_rule_type_get, js_style_iterator,
+    js_style_rule_selector_text_get, js_style_rule_selector_text_set, js_style_rule_style_get,
+    js_style_rule_style_set,
+};
+use super::style_sheet::{
+    js_rule_list_item, js_style_sheet_add_rule, js_style_sheet_remove_rule, js_style_sheet_replace,
+    js_style_sheet_replace_sync,
+};
+use super::stylesheet::{
+    js_adopted_style_sheets_get, js_adopted_style_sheets_set, js_document_style_sheets,
+    js_html_link_sheet_get, js_html_style_sheet_get, js_import_rule_style_sheet_get,
+    js_media_list_append_medium, js_media_list_delete_medium, js_media_list_item,
+    js_media_list_length_get, js_media_list_text_get, js_media_list_text_set,
+    js_media_list_to_string, js_media_rule_media_get, js_media_rule_media_set,
+    js_shadow_inner_html_get, js_shadow_inner_html_set, js_shadow_style_sheets,
+};
+
+fn js_illegal_constructor(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Err(type_error("Illegal constructor"))
+}
+
+pub(super) fn install_cssom_extensions(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    object_proto: Option<ObjectId>,
+    style_decl_proto: ObjectId,
+    token_list_proto: ObjectId,
+    style_sheet_proto: ObjectId,
+    css_obj: ObjectId,
+) {
+    // CSS namespace object @@toStringTag.
+    let css_tag = intern_js_str(vm, "CSS");
+    install_symbol_data(vm, host, css_obj, "toStringTag", css_tag, false);
+
+    // CSSStyleDeclaration: iterable over property names and @@toStringTag.
+    install_symbol_method(vm, host, style_decl_proto, "iterator", js_style_iterator);
+    let decl_tag = intern_js_str(vm, "CSSStyleDeclaration");
+    install_symbol_data(vm, host, style_decl_proto, "toStringTag", decl_tag, false);
+
+    // DOMTokenList: borrow Array.prototype's iteration methods (same function objects) and
+    // expose the class string.
+    if let Some(array_proto) = vm.intrinsics.array_proto {
+        for name in ["keys", "values", "entries", "forEach"] {
+            let atom = vm.intern(name);
+            if let Ok(func) =
+                wind::vm::get_property(vm, host, Value::from_object(array_proto), atom)
+                && !func.is_undefined()
+            {
+                install_data(vm, host, token_list_proto, name, func, true, false, true);
+            }
+        }
+        if let Some(iter_func) = get_symbol_property(vm, host, array_proto, "iterator") {
+            install_symbol_data(vm, host, token_list_proto, "iterator", iter_func, true);
+        }
+    }
+    let token_list_tag = intern_js_str(vm, "DOMTokenList");
+    install_symbol_data(
+        vm,
+        host,
+        token_list_proto,
+        "toStringTag",
+        token_list_tag,
+        false,
+    );
+
+    // CSSStyleSheet: constructable methods and @@toStringTag.
+    install_method(
+        vm,
+        host,
+        style_sheet_proto,
+        "replaceSync",
+        js_style_sheet_replace_sync,
+    );
+    install_method(
+        vm,
+        host,
+        style_sheet_proto,
+        "replace",
+        js_style_sheet_replace,
+    );
+    install_method(
+        vm,
+        host,
+        style_sheet_proto,
+        "addRule",
+        js_style_sheet_add_rule,
+    );
+    install_method(
+        vm,
+        host,
+        style_sheet_proto,
+        "removeRule",
+        js_style_sheet_remove_rule,
+    );
+    let sheet_tag = intern_js_str(vm, "CSSStyleSheet");
+    install_symbol_data(vm, host, style_sheet_proto, "toStringTag", sheet_tag, false);
+
+    // MediaList.
+    let media_list_proto = alloc_ordinary(vm, object_proto);
+    install_accessor(
+        vm,
+        host,
+        media_list_proto,
+        "length",
+        Some(js_media_list_length_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        media_list_proto,
+        "mediaText",
+        Some(js_media_list_text_get),
+        Some(js_media_list_text_set),
+    );
+    install_method(vm, host, media_list_proto, "item", js_media_list_item);
+    install_method(
+        vm,
+        host,
+        media_list_proto,
+        "appendMedium",
+        js_media_list_append_medium,
+    );
+    install_method(
+        vm,
+        host,
+        media_list_proto,
+        "deleteMedium",
+        js_media_list_delete_medium,
+    );
+    install_method(
+        vm,
+        host,
+        media_list_proto,
+        "toString",
+        js_media_list_to_string,
+    );
+    let media_list_tag = intern_js_str(vm, "MediaList");
+    install_symbol_data(
+        vm,
+        host,
+        media_list_proto,
+        "toStringTag",
+        media_list_tag,
+        false,
+    );
+    install_ctor(
+        vm,
+        host,
+        "MediaList",
+        media_list_proto,
+        js_illegal_constructor,
+    );
+
+    // Document / ShadowRoot style sheet collections and adoptedStyleSheets overrides.
+    if let Some(doc_proto) = global_ctor_proto(vm, host, "Document") {
+        install_accessor(
+            vm,
+            host,
+            doc_proto,
+            "styleSheets",
+            Some(js_document_style_sheets),
+            None,
+        );
+        install_accessor(
+            vm,
+            host,
+            doc_proto,
+            "adoptedStyleSheets",
+            Some(js_adopted_style_sheets_get),
+            Some(js_adopted_style_sheets_set),
+        );
+    }
+    if let Some(shadow_proto) = global_ctor_proto(vm, host, "ShadowRoot") {
+        install_accessor(
+            vm,
+            host,
+            shadow_proto,
+            "styleSheets",
+            Some(js_shadow_style_sheets),
+            None,
+        );
+        install_accessor(
+            vm,
+            host,
+            shadow_proto,
+            "adoptedStyleSheets",
+            Some(js_adopted_style_sheets_get),
+            Some(js_adopted_style_sheets_set),
+        );
+        install_accessor(
+            vm,
+            host,
+            shadow_proto,
+            "innerHTML",
+            Some(js_shadow_inner_html_get),
+            Some(js_shadow_inner_html_set),
+        );
+    }
+    if let Some(style_proto) = global_ctor_proto(vm, host, "HTMLStyleElement") {
+        install_accessor(
+            vm,
+            host,
+            style_proto,
+            "sheet",
+            Some(js_html_style_sheet_get),
+            None,
+        );
+    }
+    if let Some(link_proto) = global_ctor_proto(vm, host, "HTMLLinkElement") {
+        install_accessor(
+            vm,
+            host,
+            link_proto,
+            "sheet",
+            Some(js_html_link_sheet_get),
+            None,
+        );
+    }
+
+    // CSSRule and constants.
+    let css_rule_proto = alloc_ordinary(vm, object_proto);
+    install_accessor(
+        vm,
+        host,
+        css_rule_proto,
+        "type",
+        Some(js_rule_type_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        css_rule_proto,
+        "cssText",
+        Some(js_rule_css_text_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        css_rule_proto,
+        "parentRule",
+        Some(js_rule_parent_rule_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        css_rule_proto,
+        "parentStyleSheet",
+        Some(js_rule_parent_style_sheet_get),
+        None,
+    );
+    let rule_tag = intern_js_str(vm, "CSSRule");
+    install_symbol_data(vm, host, css_rule_proto, "toStringTag", rule_tag, false);
+    let css_rule_ctor = install_ctor(vm, host, "CSSRule", css_rule_proto, js_illegal_constructor);
+    for (name, value) in [
+        ("STYLE_RULE", 1),
+        ("CHARSET_RULE", 2),
+        ("IMPORT_RULE", 3),
+        ("MEDIA_RULE", 4),
+        ("FONT_FACE_RULE", 5),
+        ("PAGE_RULE", 6),
+        ("KEYFRAMES_RULE", 7),
+        ("KEYFRAME_RULE", 8),
+        ("MARGIN_RULE", 9),
+        ("NAMESPACE_RULE", 10),
+        ("COUNTER_STYLE_RULE", 11),
+        ("SUPPORTS_RULE", 12),
+        ("FONT_FEATURE_VALUES_RULE", 14),
+        ("VIEWPORT_RULE", 15),
+        ("CONTAINER_RULE", 28),
+    ] {
+        install_data(
+            vm,
+            host,
+            css_rule_proto,
+            name,
+            Value::from_i32(value),
+            false,
+            true,
+            false,
+        );
+        install_data(
+            vm,
+            host,
+            css_rule_ctor,
+            name,
+            Value::from_i32(value),
+            false,
+            true,
+            false,
+        );
+    }
+
+    // CSSStyleRule.
+    let style_rule_proto = alloc_ordinary(vm, Some(css_rule_proto));
+    install_accessor(
+        vm,
+        host,
+        style_rule_proto,
+        "selectorText",
+        Some(js_style_rule_selector_text_get),
+        Some(js_style_rule_selector_text_set),
+    );
+    install_accessor(
+        vm,
+        host,
+        style_rule_proto,
+        "style",
+        Some(js_style_rule_style_get),
+        Some(js_style_rule_style_set),
+    );
+    let style_rule_tag = intern_js_str(vm, "CSSStyleRule");
+    install_symbol_data(
+        vm,
+        host,
+        style_rule_proto,
+        "toStringTag",
+        style_rule_tag,
+        false,
+    );
+    install_ctor(
+        vm,
+        host,
+        "CSSStyleRule",
+        style_rule_proto,
+        js_illegal_constructor,
+    );
+
+    // CSSGroupingRule -> CSSConditionRule -> CSSMediaRule / CSSSupportsRule / CSSContainerRule.
+    let grouping_proto = alloc_ordinary(vm, Some(css_rule_proto));
+    install_accessor(
+        vm,
+        host,
+        grouping_proto,
+        "cssRules",
+        Some(js_grouping_rules_get),
+        None,
+    );
+    install_method(
+        vm,
+        host,
+        grouping_proto,
+        "insertRule",
+        js_grouping_insert_rule,
+    );
+    install_method(
+        vm,
+        host,
+        grouping_proto,
+        "deleteRule",
+        js_grouping_delete_rule,
+    );
+    let grouping_tag = intern_js_str(vm, "CSSGroupingRule");
+    install_symbol_data(vm, host, grouping_proto, "toStringTag", grouping_tag, false);
+    install_ctor(
+        vm,
+        host,
+        "CSSGroupingRule",
+        grouping_proto,
+        js_illegal_constructor,
+    );
+    let condition_proto = alloc_ordinary(vm, Some(grouping_proto));
+    install_accessor(
+        vm,
+        host,
+        condition_proto,
+        "conditionText",
+        Some(js_condition_text_get),
+        Some(js_condition_text_set),
+    );
+    let condition_tag = intern_js_str(vm, "CSSConditionRule");
+    install_symbol_data(
+        vm,
+        host,
+        condition_proto,
+        "toStringTag",
+        condition_tag,
+        false,
+    );
+    install_ctor(
+        vm,
+        host,
+        "CSSConditionRule",
+        condition_proto,
+        js_illegal_constructor,
+    );
+    let media_proto = alloc_ordinary(vm, Some(condition_proto));
+    install_accessor(
+        vm,
+        host,
+        media_proto,
+        "media",
+        Some(js_media_rule_media_get),
+        Some(js_media_rule_media_set),
+    );
+    let media_tag = intern_js_str(vm, "CSSMediaRule");
+    install_symbol_data(vm, host, media_proto, "toStringTag", media_tag, false);
+    install_ctor(
+        vm,
+        host,
+        "CSSMediaRule",
+        media_proto,
+        js_illegal_constructor,
+    );
+    let supports_proto = alloc_ordinary(vm, Some(condition_proto));
+    let supports_tag = intern_js_str(vm, "CSSSupportsRule");
+    install_symbol_data(vm, host, supports_proto, "toStringTag", supports_tag, false);
+    install_ctor(
+        vm,
+        host,
+        "CSSSupportsRule",
+        supports_proto,
+        js_illegal_constructor,
+    );
+    let container_proto = alloc_ordinary(vm, Some(condition_proto));
+    install_accessor(
+        vm,
+        host,
+        container_proto,
+        "containerName",
+        Some(js_container_name_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        container_proto,
+        "containerQuery",
+        Some(js_container_query_get),
+        None,
+    );
+    let container_tag = intern_js_str(vm, "CSSContainerRule");
+    install_symbol_data(
+        vm,
+        host,
+        container_proto,
+        "toStringTag",
+        container_tag,
+        false,
+    );
+    install_ctor(
+        vm,
+        host,
+        "CSSContainerRule",
+        container_proto,
+        js_illegal_constructor,
+    );
+
+    // CSSKeyframesRule / CSSKeyframeRule.
+    let keyframes_proto = alloc_ordinary(vm, Some(css_rule_proto));
+    install_accessor(
+        vm,
+        host,
+        keyframes_proto,
+        "name",
+        Some(js_keyframes_name_get),
+        Some(js_keyframes_name_set),
+    );
+    install_accessor(
+        vm,
+        host,
+        keyframes_proto,
+        "cssRules",
+        Some(js_grouping_rules_get),
+        None,
+    );
+    install_method(
+        vm,
+        host,
+        keyframes_proto,
+        "appendRule",
+        js_keyframes_append_rule,
+    );
+    install_method(
+        vm,
+        host,
+        keyframes_proto,
+        "findRule",
+        js_keyframes_find_rule,
+    );
+    install_method(
+        vm,
+        host,
+        keyframes_proto,
+        "deleteRule",
+        js_keyframes_delete_rule,
+    );
+    let keyframes_tag = intern_js_str(vm, "CSSKeyframesRule");
+    install_symbol_data(
+        vm,
+        host,
+        keyframes_proto,
+        "toStringTag",
+        keyframes_tag,
+        false,
+    );
+    install_ctor(
+        vm,
+        host,
+        "CSSKeyframesRule",
+        keyframes_proto,
+        js_illegal_constructor,
+    );
+    let keyframe_proto = alloc_ordinary(vm, Some(css_rule_proto));
+    install_accessor(
+        vm,
+        host,
+        keyframe_proto,
+        "style",
+        Some(js_style_rule_style_get),
+        Some(js_style_rule_style_set),
+    );
+    let keyframe_tag = intern_js_str(vm, "CSSKeyframeRule");
+    install_symbol_data(vm, host, keyframe_proto, "toStringTag", keyframe_tag, false);
+    install_ctor(
+        vm,
+        host,
+        "CSSKeyframeRule",
+        keyframe_proto,
+        js_illegal_constructor,
+    );
+
+    // CSSNamespaceRule.
+    let namespace_proto = alloc_ordinary(vm, Some(css_rule_proto));
+    install_accessor(
+        vm,
+        host,
+        namespace_proto,
+        "prefix",
+        Some(js_namespace_prefix_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        namespace_proto,
+        "namespaceURI",
+        Some(js_namespace_uri_get),
+        None,
+    );
+    let namespace_tag = intern_js_str(vm, "CSSNamespaceRule");
+    install_symbol_data(
+        vm,
+        host,
+        namespace_proto,
+        "toStringTag",
+        namespace_tag,
+        false,
+    );
+    install_ctor(
+        vm,
+        host,
+        "CSSNamespaceRule",
+        namespace_proto,
+        js_illegal_constructor,
+    );
+
+    // CSSFontFeatureValuesRule and its per-feature maps.
+    let ffv_proto = alloc_ordinary(vm, Some(css_rule_proto));
+    install_accessor(
+        vm,
+        host,
+        ffv_proto,
+        "fontFamily",
+        Some(js_ffv_family_get),
+        Some(js_ffv_family_set),
+    );
+    let ffv_getters: [(&str, NativeFnPtr); 6] = [
+        ("annotation", js_ffv_annotation_get),
+        ("ornaments", js_ffv_ornaments_get),
+        ("stylistic", js_ffv_stylistic_get),
+        ("styleset", js_ffv_styleset_get),
+        ("characterVariant", js_ffv_character_variant_get),
+        ("swash", js_ffv_swash_get),
+    ];
+    for (prop_name, getter) in ffv_getters {
+        install_accessor(vm, host, ffv_proto, prop_name, Some(getter), None);
+    }
+    let ffv_tag = intern_js_str(vm, "CSSFontFeatureValuesRule");
+    install_symbol_data(vm, host, ffv_proto, "toStringTag", ffv_tag, false);
+    install_ctor(
+        vm,
+        host,
+        "CSSFontFeatureValuesRule",
+        ffv_proto,
+        js_illegal_constructor,
+    );
+    let ffv_map_proto = alloc_ordinary(vm, object_proto);
+    install_method(vm, host, ffv_map_proto, "get", js_ffv_map_get);
+    install_method(vm, host, ffv_map_proto, "set", js_ffv_map_set);
+    install_method(vm, host, ffv_map_proto, "has", js_ffv_map_has);
+    install_method(vm, host, ffv_map_proto, "delete", js_ffv_map_delete);
+    install_method(vm, host, ffv_map_proto, "clear", js_ffv_map_clear);
+    install_accessor(
+        vm,
+        host,
+        ffv_map_proto,
+        "size",
+        Some(js_ffv_map_size_get),
+        None,
+    );
+    let ffv_map_tag = intern_js_str(vm, "CSSFontFeatureValuesMap");
+    install_symbol_data(vm, host, ffv_map_proto, "toStringTag", ffv_map_tag, false);
+    install_ctor(
+        vm,
+        host,
+        "CSSFontFeatureValuesMap",
+        ffv_map_proto,
+        js_illegal_constructor,
+    );
+
+    // Remaining CSSRule subclasses.
+    for ctor_name in ["CSSFontFaceRule", "CSSCounterStyleRule", "CSSImportRule"] {
+        let proto = alloc_ordinary(vm, Some(css_rule_proto));
+        if ctor_name == "CSSImportRule" {
+            install_accessor(
+                vm,
+                host,
+                proto,
+                "styleSheet",
+                Some(js_import_rule_style_sheet_get),
+                None,
+            );
+        }
+        let ctor_tag = intern_js_str(vm, ctor_name);
+        install_symbol_data(vm, host, proto, "toStringTag", ctor_tag, false);
+        install_ctor(vm, host, ctor_name, proto, js_illegal_constructor);
+    }
+
+    // CSSRuleList.
+    let rule_list_proto = alloc_ordinary(vm, object_proto);
+    install_method(vm, host, rule_list_proto, "item", js_rule_list_item);
+    let rule_list_tag = intern_js_str(vm, "CSSRuleList");
+    install_symbol_data(
+        vm,
+        host,
+        rule_list_proto,
+        "toStringTag",
+        rule_list_tag,
+        false,
+    );
+    install_ctor(
+        vm,
+        host,
+        "CSSRuleList",
+        rule_list_proto,
+        js_illegal_constructor,
+    );
+}

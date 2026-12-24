@@ -1,5 +1,6 @@
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_shared_library", "rust_test")
 load("//bazel:executors.bzl", "RUST", "RUST_LTO")
+load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
 
 exports_files(
     ["Cargo.toml", "shell.js"],
@@ -151,4 +152,18 @@ rust_test(
     edition = "2024",
     exec_properties = RUST,
     deps = _DEPS,
+)
+
+rust_nesting_test(
+    name = "nesting_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_comments_test(
+    name = "comments_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_lint_tests(
+    targets = ["wave_wind", "wave_wind_test"],
 )
