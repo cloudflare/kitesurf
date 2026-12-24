@@ -10,7 +10,7 @@ use crate::host::HostHooks;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use super::fast_ops::{append_array_element, overwrite_array_element, set_lone_element};
 use super::frame::CallFrame;
-use super::{exception, ops, OpResult, Vm};
+use super::{exception, ops, slot, OpResult, Vm};
 type Host<'a> = &'a mut dyn HostHooks<Vm>;
 type Op = OpResult;
 #[inline]
@@ -47,21 +47,23 @@ impl Resume {
     /// inside `vm.frames` do not have to copy the 40-byte `CallFrame` first.
     #[inline(always)]
     pub(super) fn at_regs(regs: *mut Value, frame: &CallFrame) -> Self {
-        super::slot::set_active_frame(frame.body, frame.upvals, frame.upvals_len);
-        let pin = Pin {
-            regs: regs.wrapping_add(frame.reg_base as usize),
-        };
-        let pc = pin.address(frame.pc);
+        let (ptrs, pc_upvals) = (frame.ptrs(), frame.pc_upvals());
+        let regs = regs.wrapping_add(frame.reg_base() as usize);
+        let pin = Pin { regs };
+        slot::set_active_body(ptrs.body());
+        let code = pin.body().code.as_ptr();
+        let (upvals, upvals_len) = (ptrs.upvals(), (pc_upvals >> 32) as u32);
+        slot::set_active_rest(code.expose_provenance(), upvals, upvals_len);
+        let pc = code.wrapping_add(pc_upvals as u32 as usize);
         Self { pin, pc }
     }
     /// Continues in `frame` at a cached code address, skipping the body's code pointer read.
     /// Only for newly pushed frames whose `pc` is zero.
     #[inline(always)]
     pub(super) fn at_code(vm: &mut Vm, frame: &CallFrame, code: usize) -> Self {
-        super::slot::set_active_frame(frame.body, frame.upvals, frame.upvals_len);
-        let pin = Pin {
-            regs: vm.regs.as_mut_ptr().wrapping_add(frame.reg_base as usize),
-        };
+        slot::set_active_frame(frame.body(), code, frame.upvals(), frame.upvals_len());
+        let regs = vm.regs.as_mut_ptr().wrapping_add(frame.reg_base() as usize);
+        let pin = Pin { regs };
         let pc = core::ptr::with_exposed_provenance(code);
         Self { pin, pc }
     }
@@ -70,8 +72,8 @@ impl Resume {
     #[inline(always)]
     pub(super) fn top(vm: &mut Vm) -> Option<Self> {
         let frame = vm.frames.last().copied()?;
-        if frame.body == 0 {
-            super::exception::fetch_error(vm, frame.chunk, frame.pc);
+        if frame.body() == 0 {
+            super::exception::fetch_error(vm, frame.chunk(), frame.pc());
             return None;
         }
         Some(Self::at(vm, &frame))
@@ -90,13 +92,13 @@ impl Pin {
     /// the loop by their addresses, which spares it the start of the code.
     #[inline(always)]
     pub(super) fn address(self, index: u32) -> *const u32 {
-        self.body().code.as_ptr().wrapping_add(index as usize)
+        core::ptr::with_exposed_provenance::<u32>(slot::active_code()).wrapping_add(index as usize)
     }
     /// The number of the instruction at `pc`. Calls keep it in the frame, and helpers that can
     /// throw look for a handler with it.
     #[inline(always)]
     pub(super) fn index(self, pc: *const u32) -> u32 {
-        let start = self.body().code.as_ptr().addr();
+        let start = slot::active_code();
         (pc.addr().wrapping_sub(start) / size_of::<u32>()) as u32
     }
     #[inline(always)]
@@ -978,7 +980,7 @@ pub(super) fn backward_slow(
     if (yields || moved)
         && let Some(frame) = vm.frames.last_mut()
     {
-        frame.pc = target;
+        frame.set_pc(target);
     }
     if yields {
         vm.tier_up.lengthen();
@@ -990,7 +992,6 @@ pub(super) fn backward_slow(
     }
     BackwardOutcome::Continue
 }
-
 #[cfg(test)]
 #[path = "float_path_tests.rs"]
 mod float_path_tests;

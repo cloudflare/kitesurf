@@ -254,7 +254,7 @@ pub(super) fn start(
     };
     vm.claim_registers(window + STATE);
     if let Some(caller) = vm.frames.last_mut() {
-        caller.pc = resume_pc;
+        caller.set_pc(resume_pc);
     }
     *state(vm, window) = [
         packed,
@@ -309,10 +309,10 @@ pub(crate) fn finish_round(
     value: Value,
 ) -> Option<ReturnOutcome> {
     let frame = vm.frames.last()?;
-    if frame.flags & (FRAME_IS_ROUND | FRAME_IS_INVOKE) != FRAME_IS_ROUND {
+    if frame.flags() & (FRAME_IS_ROUND | FRAME_IS_INVOKE) != FRAME_IS_ROUND {
         return None;
     }
-    let (reg_base, has_cold) = (frame.reg_base, frame.has_cold());
+    let (reg_base, has_cold) = (frame.reg_base(), frame.has_cold());
     Some(go_on(vm, host, reg_base, has_cold, value))
 }
 #[inline(always)]
@@ -653,7 +653,7 @@ fn go_on_cold(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Return
         return ReturnOutcome::Resumed;
     };
     let value = end_unusual(vm, frame, value);
-    let window = frame.reg_base as usize - STATE;
+    let window = frame.reg_base() as usize - STATE;
     let regs = state(vm, window);
     let packed = regs[METHOD].to_bits();
     let method = method_of(packed);
@@ -957,7 +957,7 @@ fn complete(vm: &mut Vm, window: usize, result: Value) {
 /// Throws an error where the built-in was called. The caller goes on right after its call, so
 /// the word before that belongs to it.
 fn throw(vm: &mut Vm, error: JsError) -> ReturnOutcome {
-    let resume_pc = vm.frames.last().map_or(0, |caller| caller.pc);
+    let resume_pc = vm.frames.last().map_or(0, |caller| caller.pc());
     match exception::raise_error(vm, resume_pc.saturating_sub(1), error) {
         OpResult::Unhandled => ReturnOutcome::Finished(Value::UNDEFINED),
         _ => ReturnOutcome::Resumed,

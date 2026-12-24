@@ -129,9 +129,10 @@ pub(crate) fn for_legacy_frame(
     host: &mut dyn HostHooks<Vm>,
     frame: CallFrame,
 ) -> Result<Value, JsError> {
-    let (mut values, root) = rooted_values(vm, frame.reg_base as usize, usize::from(frame.argc));
+    let (mut values, root) =
+        rooted_values(vm, frame.reg_base() as usize, usize::from(frame.argc()));
     let param_count = vm
-        .chunk_body(frame.chunk)
+        .chunk_body(frame.chunk())
         .map_or(0, |body| usize::from(body.param_count));
     // Locals may have overwritten the arguments that have no parameter.
     for value in values.iter_mut().skip(param_count) {
@@ -149,10 +150,10 @@ pub(crate) fn keep(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kept: u8, instr_pc
     let Some(frame) = vm.frames.last().copied() else {
         return OpResult::Unhandled;
     };
-    if frame.argc <= u16::from(kept) {
+    if frame.argc() <= u16::from(kept) {
         return OpResult::Value(Value::UNDEFINED);
     }
-    match create(vm, host, frame.reg_base as usize, frame, 0) {
+    match create(vm, host, frame.reg_base() as usize, frame, 0) {
         Ok(object) => OpResult::Value(object),
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }
@@ -185,7 +186,7 @@ pub(crate) fn get_length(
             };
         }
     }
-    let len = usize::from(frame.argc).saturating_sub(payload as usize) as i32;
+    let len = usize::from(frame.argc()).saturating_sub(payload as usize) as i32;
     OpResult::Value(Value::from_i32(len))
 }
 
@@ -202,7 +203,7 @@ fn materialize_element_list(
         return Ok(list);
     }
     let obj = if let Some(leading) = rest_leading {
-        let end = base + 1 + usize::from(frame.argc);
+        let end = base + 1 + usize::from(frame.argc());
         let start = (base + 1 + leading).min(end);
         super::iter::array_from_registers(vm, start..end)
     } else {
@@ -245,7 +246,7 @@ pub(crate) fn get_element(
     if list.is_undefined()
         && let Some(index) = key.as_i32()
         && index >= 0
-        && (index as usize) < usize::from(frame.argc).saturating_sub(leading)
+        && (index as usize) < usize::from(frame.argc()).saturating_sub(leading)
     {
         let value = vm
             .regs
@@ -275,13 +276,13 @@ pub(crate) fn create(
 ) -> Result<Value, JsError> {
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::ArgumentsObject);
-    let argc = usize::from(frame.argc);
+    let argc = usize::from(frame.argc());
     let (mut values, root) = rooted_values(vm, base, argc);
     let mut mapping: Vec<Option<UpvalId>> = Vec::new();
     if payload & MAPPED_REQUEST != 0 && !frame.has_flag(FRAME_IS_STRICT) && argc > 0 {
         let const_index = (payload >> 1) as usize;
         let map_text = vm
-            .chunk_body(frame.chunk)
+            .chunk_body(frame.chunk())
             .ok()
             .and_then(|body| body.consts.get(const_index))
             .and_then(|value| value.as_string());
@@ -320,7 +321,7 @@ fn build(
     mapping: Vec<Option<UpvalId>>,
     restricted: bool,
 ) -> Result<Value, JsError> {
-    let argc = usize::from(frame.argc);
+    let argc = usize::from(frame.argc());
     let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
     let array_iter = vm
         .intrinsics
@@ -330,7 +331,7 @@ fn build(
         (!values.is_empty()).then(|| vm.heap.alloc_elements(ElementsKind::PackedValues(values)));
     let hidden = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
     let length = Value::from_i32(argc as i32);
-    let callee = Value::from_object(frame.closure);
+    let callee = Value::from_object(frame.closure());
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.elements = elements;
     header.proto = vm.intrinsics.object_proto;

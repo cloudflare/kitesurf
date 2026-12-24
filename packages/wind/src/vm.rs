@@ -709,7 +709,7 @@ impl Vm {
             || self
                 .frames
                 .last()
-                .is_some_and(|frame| self.chunks.is_builtin(frame.chunk))
+                .is_some_and(|frame| self.chunks.is_builtin(frame.chunk()))
     }
 
     pub(crate) fn declare_hidden(&mut self, atom: Atom, value: Value) {
@@ -734,14 +734,15 @@ impl Vm {
     pub(crate) fn active_source_url(&self) -> Option<&str> {
         let frame = self.frames.last()?;
         self.chunks
-            .get(frame.chunk)
+            .get(frame.chunk())
             .and_then(|chunk| chunk.source_url.as_deref())
     }
 
     /// Returns the register base of the top frame.
     #[inline]
     pub(crate) fn top_reg_base(&self) -> usize {
-        self.top_frame().map_or(0, |frame| frame.reg_base as usize)
+        self.top_frame()
+            .map_or(0, |frame| frame.reg_base() as usize)
     }
 
     /// Clears pending exception state.

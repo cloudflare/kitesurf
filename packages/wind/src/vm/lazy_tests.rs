@@ -890,10 +890,10 @@ fn frame_shape(
 ) -> Result<Value, JsError> {
     let frame = vm.frames.last().expect("caller");
     let parts = [
-        frame.reg_end - frame.reg_base,
-        u32::from(frame.argc),
-        u32::from(frame.flags),
-        frame.upvals_len,
+        frame.reg_end() - frame.reg_base(),
+        u32::from(frame.argc()),
+        u32::from(frame.flags()),
+        frame.upvals_len(),
     ];
     let shape = parts
         .iter()

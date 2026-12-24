@@ -35,7 +35,7 @@ impl Code<'_> {
         let mut reached = ReachedCode::new(chunks);
         // Their closures keep the code as well, but a frame has its address. The part of a
         // generator for its parameters is not the code of any closure.
-        frames.iter().for_each(|frame| reached.reach(frame.chunk));
+        frames.iter().for_each(|frame| reached.reach(frame.chunk()));
         loop {
             reached.read(chunks, work);
             work.code = Some(reached);

@@ -254,13 +254,13 @@ impl FuelCharge {
 pub(super) fn find_clause(vm: &mut Vm, first: u32, mask: u32, value: Value) -> u32 {
     // The interpreter keeps the running code resident, so this read does not fail in practice.
     if let Some(frame) = vm.top_frame().copied()
-        && vm.load_chunk(frame.chunk).is_err()
+        && vm.load_chunk(frame.chunk()).is_err()
     {
         return u32::MAX;
     }
     let consts = vm
         .top_frame()
-        .and_then(|frame| vm.chunks.get(frame.chunk)?.as_resident())
+        .and_then(|frame| vm.chunks.get(frame.chunk())?.as_resident())
         .map_or(&[] as &[Value], |body| body.consts.as_slice());
     let slots = consts
         .get(first as usize..=(first + mask) as usize)

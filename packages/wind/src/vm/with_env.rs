@@ -87,7 +87,7 @@ fn new_variable_object(vm: &mut Vm) -> Value {
 pub(super) fn source_node(vm: &Vm, base: usize, source: u8) -> Option<Value> {
     if source == SCOPE_FROM_CLOSURE {
         let frame = vm.frames.last().copied()?;
-        let header = vm.heap.header(frame.closure);
+        let header = vm.heap.header(frame.closure());
         let closure = vm.heap.closures.get_raw(header.payload as u32)?;
         return closure.env.map(Value::from_object);
     }

@@ -33,7 +33,7 @@ pub(super) fn load_const(vm: &mut Vm, base: usize, arg0: u16, payload: u32) -> R
     let chunk = vm
         .frames
         .last()
-        .map(|frame| frame.chunk)
+        .map(|frame| frame.chunk())
         .ok_or_else(|| internal("missing frame"))?;
     let value = {
         let body = vm.chunk_body(chunk)?;

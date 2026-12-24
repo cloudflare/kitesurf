@@ -194,7 +194,7 @@ impl Vm {
 
     /// Lets the running instruction at `pc` keep `slot` instead of a name.
     pub(super) fn hold_global(&mut self, pc: u32, op: Opcode, reg: u8, slot: u16) {
-        let chunk = self.frames.last().map(|frame| frame.chunk);
+        let chunk = self.frames.last().map(|frame| frame.chunk());
         let body = chunk
             .and_then(|chunk| self.chunks.get_mut(chunk))
             .and_then(|entry| entry.as_resident_mut());
