@@ -5,7 +5,7 @@
 //! Loops over arrays remember that nothing has changed how arrays iterate. Whatever a page changes
 //! after that has to take effect in the very next loop.
 
-use super::{ARRAY_INTACT, MAP_INTACT};
+use super::{ARRAY_INTACT, GENERATOR_INTACT, MAP_INTACT};
 use crate::{Engine, eval_fresh};
 
 /// Everything runs often enough to be remembered before the page changes something. `closed`
@@ -629,4 +629,119 @@ fn plain_array_for_of_creates_no_objects() {
         known.map(|(.., flags)| flags & ARRAY_INTACT != 0),
         Some(true)
     );
+}
+
+#[test]
+fn generator_for_of_and_yield_star_track_prototype_integrity() {
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(
+        engine
+            .eval_script(
+                "function* inner() { yield 1; yield 2; } \
+                 function* outer() { yield* inner(); } \
+                 let s = 0; for (const v of outer()) s += v; s",
+            )
+            .expect("warm generator loop"),
+        "3"
+    );
+    assert_eq!(
+        engine
+            .realm()
+            .vm
+            .array_iteration
+            .map(|(.., flags)| flags & GENERATOR_INTACT != 0),
+        Some(true)
+    );
+    let mutations = r#"
+(() => {
+  function* inner() { yield 1; yield 2; }
+  function* outer() { yield* inner(); }
+  const collect = (gen) => {
+    const out = [];
+    for (const v of gen) out.push(v);
+    return out.join(",");
+  };
+  const baseline = collect(outer());
+  const g = inner();
+  const ownNext = g.next;
+  const innerProto = inner.prototype;
+  const genProto = Object.getPrototypeOf(innerProto);
+  const generatorNext = genProto.next;
+  const iteratorProto = Object.getPrototypeOf(genProto);
+  const iteratorSelf = iteratorProto[Symbol.iterator];
+  innerProto.next = function () { return { value: 0, done: true }; };
+  const mutatedProto = collect(outer());
+  delete innerProto.next;
+  g.next = function () { return { value: 0, done: true }; };
+  const mutatedOwn = collect(g);
+  g.next = ownNext;
+  const afterOwn = collect(g);
+  const ownCheck = g.next === ownNext;
+  let wrapped = "";
+  genProto.next = function () { return generatorNext.call(this); };
+  iteratorProto[Symbol.iterator] = function () { return iteratorSelf.call(this); };
+  try {
+    wrapped = collect(outer());
+  } finally {
+    genProto.next = generatorNext;
+    iteratorProto[Symbol.iterator] = iteratorSelf;
+  }
+  const restored = genProto.next === generatorNext
+    && iteratorProto[Symbol.iterator] === iteratorSelf;
+  return [baseline, mutatedProto, mutatedOwn, afterOwn, ownCheck, wrapped, restored].join("|");
+})()
+"#;
+    assert_eq!(
+        eval_fresh(mutations).expect("generator mutations"),
+        "1,2|||1,2|true|1,2|true"
+    );
+    engine
+        .eval_script(
+            "Object.getPrototypeOf(inner.prototype).next = () => ({ value: 0, done: true })",
+        )
+        .expect("mutate generator prototype");
+    assert_eq!(
+        engine
+            .eval_script("for (const v of inner()) s += v; s")
+            .expect("mutated generator loop"),
+        "3"
+    );
+    assert_eq!(
+        engine
+            .realm()
+            .vm
+            .array_iteration
+            .map(|(.., flags)| flags & GENERATOR_INTACT != 0),
+        Some(false)
+    );
+}
+
+#[test]
+fn map_early_exit_calls_return_when_added_mid_loop() {
+    let script = r#"
+(() => {
+  const m = new Map([[1, 10], [2, 20], [3, 30]]);
+  let sum = 0;
+  for (const [k, v] of m) {
+    sum += v;
+    if (k === 1) break;
+  }
+  let second = 0;
+  let closed = 0;
+  const mapIterProto = Object.getPrototypeOf(m.entries());
+  try {
+    for (const [k, v] of m) {
+      second += v;
+      if (k === 2) {
+        mapIterProto.return = () => { closed++; return { done: true }; };
+        break;
+      }
+    }
+  } finally {
+    delete mapIterProto.return;
+  }
+  return [sum, second, closed].join(",");
+})()
+"#;
+    assert_eq!(eval_fresh(script).expect("map early exit"), "10,30,1");
 }

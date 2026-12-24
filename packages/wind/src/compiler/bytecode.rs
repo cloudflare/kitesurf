@@ -18,7 +18,7 @@ pub(crate) use spans::Checkpoint;
 
 pub use known_error::KnownError;
 pub(crate) use known_error::{
-    CALL_ITERATOR_METHOD, CHECK_ASYNC_ITERATOR, CHECK_ITERATOR, CHECK_STEP_RESULT,
+    CALL_ITER_NEXT, CALL_ITERATOR_METHOD, CHECK_ASYNC_ITERATOR, CHECK_ITERATOR, CHECK_STEP_RESULT,
 };
 
 use crate::atom::Atom;
@@ -30,7 +30,7 @@ mod cache;
 pub(crate) mod entry;
 pub(crate) mod number;
 pub use cache::{IcKind, InlineCache, PicEntry, PicTable};
-pub(crate) use entry::{Entry, NO_RECEIVER, RETURN_UNDEFINED};
+pub(crate) use entry::{Entry, NO_RECEIVER, RETURN_ITER_RESULT, RETURN_UNDEFINED};
 mod operands;
 pub use operands::CompareTest;
 pub(crate) use operands::{ElemIndex, JUMP_WHEN_TRUE, WrapOperand};

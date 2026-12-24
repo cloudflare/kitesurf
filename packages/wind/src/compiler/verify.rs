@@ -9,9 +9,9 @@ use smallvec::SmallVec;
 use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, HAS_THROUGH_CACHE, IcKind,
     JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH, PRIM_TYPE, PRIM_TYPE_LAST, PicEntry,
-    PrimKind, SCOPE_FROM_CLOSURE, SPREAD_REST_MODE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a,
-    decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx, encode_abci,
-    entry::ends_safely_code,
+    PrimKind, RETURN_ITER_RESULT, RETURN_UNDEFINED, SCOPE_FROM_CLOSURE, SPREAD_REST_MODE,
+    WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c, decode_imm8,
+    decode_op, decode_sbx, decode_sjx, encode_abci, entry::ends_safely_code,
 };
 use crate::compiler::case_table::strict_key;
 use crate::error::{ErrorKind, JsError as CoreError, push_u64};
@@ -607,7 +607,15 @@ fn verify_instruction(
             check_reg(a, max)?;
             check_index(u32::from(decode_bx(word)), body.consts.len(), "const")?;
         }
-        Opcode::LoadSmi | Opcode::GetGlobalSlot | Opcode::Return => check_reg(a, max)?,
+        Opcode::LoadSmi | Opcode::GetGlobalSlot => check_reg(a, max)?,
+        Opcode::Return => {
+            check_reg(a, max)?;
+            if c == RETURN_ITER_RESULT {
+                check_reg(b, max)?;
+            } else if decode_bx(word) > RETURN_UNDEFINED {
+                return Err(invalid("invalid Return operand"));
+            }
+        }
         Opcode::LoadPrim => {
             check_reg(a, max)?;
             if decode_bx(word) > PrimKind::This as u16 {

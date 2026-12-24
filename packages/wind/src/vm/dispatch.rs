@@ -774,10 +774,20 @@ impl Vm {
                 }
                 number::Return => {
                     let a = decode_a(word);
-                    let value = if decode_bx(word) == RETURN_UNDEFINED {
+                    let bx = decode_bx(word);
+                    let value = if bx == 0 {
+                        pin.reg(usize::from(a))
+                    } else if bx == RETURN_UNDEFINED {
                         Value::UNDEFINED
                     } else {
-                        pin.reg(usize::from(a))
+                        match super::call::return_iter_result(self, a, bx as u8) {
+                            super::call::IterReturn::Resumed(caller) => {
+                                pin = caller.pin;
+                                pc = caller.pc;
+                                continue;
+                            }
+                            super::call::IterReturn::Object(obj) => obj,
+                        }
                     };
                     match fast_return(self, value) {
                         FastReturn::Resumed(caller) => {

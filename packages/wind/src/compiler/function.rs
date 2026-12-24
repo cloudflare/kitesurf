@@ -534,12 +534,14 @@ impl<'a> Compiler<'a> {
         }
         if !expr_body.is_none() {
             let mark = self.temp_mark();
-            if let Some(reg) = self.try_direct_local(expr_body)? {
-                self.emit_abx(Opcode::Return, reg, 0, span);
-            } else {
-                let dst = self.alloc_temp(span)?;
-                self.compile_expr_to(expr_body, dst)?;
-                self.emit_abx(Opcode::Return, dst, 0, span);
+            if !self.try_compile_return_iter_result(expr_body, span)? {
+                if let Some(reg) = self.try_direct_local(expr_body)? {
+                    self.emit_abx(Opcode::Return, reg, 0, span);
+                } else {
+                    let dst = self.alloc_temp(span)?;
+                    self.compile_expr_to(expr_body, dst)?;
+                    self.emit_abx(Opcode::Return, dst, 0, span);
+                }
             }
             self.free_temps(mark);
             let result = self.finalize_function(params_range);

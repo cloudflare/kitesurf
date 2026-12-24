@@ -5,6 +5,9 @@
 //! Returns that stay in the interpreter loop. The frame of the caller has everything the loop
 //! needs to go on, so a plain return reads two frames and little else.
 
+use crate::compiler::bytecode::{
+    CALL_ITER_NEXT, ExtOp, Opcode, decode_a, decode_bx, decode_c, decode_op,
+};
 use crate::value::Value;
 
 use super::super::dispatch_cold::Resume;
@@ -27,6 +30,11 @@ pub(crate) enum FastReturn {
     Resumed(Resume),
     Rewound,
     Slow,
+}
+
+pub(crate) enum IterReturn {
+    Resumed(Resume),
+    Object(Value),
 }
 
 /// Returns `value` to a caller in the same loop, and tells the loop where to continue. `Slow`
@@ -168,6 +176,104 @@ fn pop_unusual(vm: &mut Vm, reg_base: u32, value: Value) -> Value {
     }
     vm.frames.pop();
     value
+}
+
+fn try_return_to_for_of(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<Resume> {
+    let len = vm.frames.len();
+    if len < 2 {
+        return None;
+    }
+    let caller = vm.frames.get(len - 2)?;
+    let frame = vm.frames.get(len - 1)?;
+    if frame.flags()
+        & (LEAVES_LOOP
+            | FRAME_IS_ROUND
+            | FRAME_IS_CONSTRUCT
+            | FRAME_HAS_COLD
+            | FRAME_IS_TRAP
+            | FRAME_IS_SAMPLED)
+        != 0
+        || caller.pc() < 5
+        || caller.body() == 0
+    {
+        return None;
+    }
+    let (caller_chunk, caller_pc, ret_dst, reg_base) = (
+        caller.chunk(),
+        caller.pc() as usize,
+        frame.ret_dst(),
+        frame.reg_base(),
+    );
+    let body = vm.chunks.get(caller_chunk)?.as_resident()?;
+    let call_word = *body.code.get(caller_pc - 1)?;
+    let mov_word = *body.code.get(caller_pc - 2)?;
+    let step_word = *body.code.get(caller_pc - 5)?;
+    let step_payload = *body.code.get(caller_pc - 4)?;
+    if decode_op(call_word) != Opcode::Call
+        || decode_c(call_word) != CALL_ITER_NEXT
+        || u16::from(decode_a(call_word)) != ret_dst
+        || decode_op(mov_word) != Opcode::Mov
+        || decode_op(step_word) != Opcode::Ext
+        || decode_a(step_word) != ExtOp::IterStep as u8
+    {
+        return None;
+    }
+    let value = *vm.regs.get(reg_base as usize + usize::from(val_reg))?;
+    let done_val = *vm.regs.get(reg_base as usize + usize::from(done_reg))?;
+    let is_done = super::super::ops::to_boolean(vm, done_val);
+    let step_bx = decode_bx(step_word);
+    let target_val_reg = usize::from(step_bx as u8);
+    let target_iter_reg = usize::from(step_bx >> 8);
+    let stepped = (caller_pc as i64 - 5) + 2 + super::super::sign_extend_24(step_payload);
+    let stepped_pc = usize::try_from(stepped).ok()?;
+    if stepped_pc >= body.code.len() {
+        return None;
+    }
+    let resume_pc = if is_done {
+        stepped_pc as u32
+    } else {
+        let skip = stepped_pc + 1 < body.code.len()
+            && body.code.get(stepped_pc).is_some_and(|&word| {
+                decode_op(word) == Opcode::JmpIfTrue
+                    && usize::from(decode_a(word)) == target_iter_reg + 2
+            });
+        (stepped_pc + usize::from(skip)) as u32
+    };
+    if vm.open_upvals_top > reg_base {
+        upvalue::close_upvalues(vm, reg_base);
+    }
+    vm.frames.pop();
+    let regs = vm.regs.as_mut_ptr();
+    let caller = vm.frames.last_mut()?;
+    caller.set_pc(resume_pc);
+    let resume = Resume::at_regs(regs, caller);
+    if is_done {
+        resume.pin.set_reg(target_iter_reg + 2, Value::TRUE);
+    } else {
+        resume.pin.set_reg(target_val_reg, value);
+    }
+    Some(resume)
+}
+
+/// Returns `{ value, done }` directly into a sync `for-of` loop when the caller matches its
+/// marked `next()` call, and otherwise allocates the result object for the caller.
+#[inline(never)]
+pub(crate) fn return_iter_result(vm: &mut Vm, val_reg: u8, done_reg: u8) -> IterReturn {
+    if let Some(resume) = try_return_to_for_of(vm, val_reg, done_reg) {
+        return IterReturn::Resumed(resume);
+    }
+    let base = vm.top_reg_base();
+    let value = vm
+        .regs
+        .get(base + usize::from(val_reg))
+        .copied()
+        .unwrap_or(Value::UNDEFINED);
+    let done = vm
+        .regs
+        .get(base + usize::from(done_reg))
+        .copied()
+        .unwrap_or(Value::UNDEFINED);
+    IterReturn::Object(super::super::iter::make_iter_result_raw(vm, value, done))
 }
 
 #[cfg(test)]
