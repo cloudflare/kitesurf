@@ -59,6 +59,9 @@ impl ExternalBinary {
         self.wrappers * WRAPPER_BYTES
     }
 
+    pub(crate) fn has_host_objects(&self) -> bool {
+        self.wrappers > 0 || !self.buffers.is_empty() || !self.views.is_empty()
+    }
     pub(crate) fn add_wrapper(&mut self) {
         self.wrappers += 1;
     }

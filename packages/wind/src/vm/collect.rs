@@ -47,6 +47,10 @@ impl Vm {
 
     /// Makes room for new objects. Usually it is enough to look at the young ones.
     pub(crate) fn collect_due(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
+        if self.heap.unswept.is_some() {
+            self.heap.sweep_step();
+            return GcStats::default();
+        }
         if !self.heap.wants_full_collection() {
             return self.collect_young(host);
         }

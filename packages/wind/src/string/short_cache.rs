@@ -106,6 +106,17 @@ impl StringArena {
         id
     }
 
+    #[optimize(size)]
+    pub(super) fn prune_dead_short_cache(&mut self) {
+        let slot = self.short_cache.0.as_deref_mut();
+        let Some(cache) = slot else { return };
+        let dynamic = &self.dynamic;
+        for (key, id) in cache.keys.iter_mut().zip(cache.ids.iter_mut()) {
+            if *key != 0 && Self::raw(*id).is_none_or(|raw| !dynamic.is_clean(raw)) {
+                (*key, *id) = (0, StringId::EMPTY);
+            }
+        }
+    }
     /// Clears entries whose string was freed during sweep so no stale id can be returned.
     /// Live entries survive across collections and keep their cached property atom.
     #[optimize(size)]

@@ -1,0 +1,88 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use core::ops::Range;
+use super::{Arena, BufferBytes};
+use crate::heap::bits::{BitSet, take_highest};
+pub(crate) const PIECE: usize = 4096;
+#[derive(Clone, Debug)]
+pub(crate) struct ArenaSweep {
+    kept: BitSet,
+    pub(crate) words: Range<usize>,
+    recent: Vec<u32>,
+    pub(crate) free_pending: usize,
+    pub(crate) bytes_swept: usize,
+}
+impl<T: BufferBytes> Arena<T> {
+    pub(crate) fn start_sweep(&mut self) -> ArenaSweep {
+        let len = self.slots.len();
+        let free_pending = self.meta.unused;
+        self.meta.free.clear();
+        self.meta.unused = 0;
+        self.meta.swept_len = len;
+        let words = 0..len.div_ceil(64);
+        let mut kept = self.meta.clean.clone();
+        kept.resize(len);
+        kept.insert(0);
+        for raw in len..words.end * 64 {
+            kept.insert(raw as u32);
+        }
+        ArenaSweep {
+            kept,
+            words,
+            recent: Vec::new(),
+            free_pending,
+            bytes_swept: 0,
+        }
+    }
+    pub(crate) fn sweep_some(
+        &mut self,
+        s: &mut ArenaSweep,
+        n: usize,
+        up: bool,
+        mut f: impl FnMut(T),
+    ) -> usize {
+        let recent = &mut s.recent;
+        recent.extend(self.meta.free.drain(self.meta.unused..));
+        let mut spent = 0;
+        while spent < n {
+            let at = match up {
+                true => s.words.next_back(),
+                false => s.words.next(),
+            };
+            let Some(at) = at else { break };
+            let mut absent = !s.kept.word(at);
+            spent += 1 + absent.count_ones() as usize;
+            while let Some(bit) = take_highest(&mut absent) {
+                let raw = at as u32 * 64 + bit;
+                if let Some(value) = self.slots.get_mut(raw as usize).and_then(Option::take) {
+                    let bytes = value.buffer_bytes() + Self::SLOT_BYTES;
+                    self.meta.bytes = self.meta.bytes.saturating_sub(bytes);
+                    s.bytes_swept += bytes;
+                    f(value);
+                } else {
+                    s.free_pending = s.free_pending.saturating_sub(1);
+                }
+                self.meta.free.push(raw);
+            }
+        }
+        self.meta.unused = self.meta.free.len();
+        spent
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn make_room(&mut self, sweep: &mut ArenaSweep, mut freed: impl FnMut(T)) {
+        while self.meta.unused == 0 && !sweep.words.is_empty() {
+            self.sweep_some(sweep, PIECE, false, &mut freed);
+        }
+    }
+    pub(crate) fn finish_sweep(&mut self, sweep: ArenaSweep) -> usize {
+        debug_assert!(sweep.words.is_empty() && sweep.free_pending == 0);
+        self.meta.free.extend(sweep.recent);
+        sweep.bytes_swept
+    }
+    pub(crate) fn work_to_sweep(&self) -> usize {
+        self.live_len().saturating_sub(self.meta.clean.count()) + self.slots.len() / 64
+    }
+}

@@ -20,6 +20,7 @@ pub mod promise;
 pub(crate) mod room;
 mod trace;
 mod trim;
+mod unswept;
 #[cfg(test)]
 mod tests;
 
@@ -370,6 +371,7 @@ pub struct Heap {
     gc_count: u64,
     gc_threshold: usize,
     pace: pace::Pace,
+    pub(crate) unswept: Option<Box<unswept::Unswept>>,
 }
 
 impl Default for Heap {
@@ -431,6 +433,7 @@ impl Heap {
             gc_count: 0,
             gc_threshold: MIN_GC_THRESHOLD,
             pace: pace::Pace::default(),
+            unswept: None,
         }
     }
 
@@ -788,7 +791,7 @@ impl Heap {
         if self.class_of_granule(id.raw()).is_none() {
             return false;
         }
-        self.kind_of(id) != ObjectKind::Free
+        self.kind_of(id) != ObjectKind::Free && !self.is_condemned(id)
     }
 
     /// Allocates an object cell of `class` with `header`.

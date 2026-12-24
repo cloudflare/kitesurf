@@ -11,7 +11,8 @@ use super::bits::BitSet;
 use super::parts::Parts;
 use super::trim::MIN_TRIM_BYTES;
 use crate::value::Value;
-
+mod pieces;
+pub(crate) use pieces::{ArenaSweep, PIECE};
 /// How much the buffers of an arena may gain before anything looks at the size of the heap. It is
 /// a fraction of what a small heap may gain between two collections.
 const UNNOTICED_BYTES: usize = 128 * 1024;
@@ -384,6 +385,41 @@ impl<T: BufferBytes> Arena<T> {
         (self.slots.len() - 1) as u32
     }
 
+    #[inline(always)]
+    fn pop_free(&mut self) -> Option<(u32, &mut Option<T>)> {
+        let last = self.meta.unused.checked_sub(1)?;
+        let raw = *self.meta.free.get(last)?;
+        let slot = self.slots.get_mut(raw as usize)?;
+        self.meta.unused = last;
+        Some((raw, slot))
+    }
+    #[inline(always)]
+    pub(crate) fn alloc_with_fallback(&mut self, v: T, b: usize, f: impl FnOnce(&mut Self)) -> u32 {
+        self.meta.bytes += b + Self::SLOT_BYTES;
+        if let Some((raw, slot)) = self.pop_free() {
+            *slot = Some(v);
+            return raw;
+        }
+        self.alloc_fallback_slow(v, f)
+    }
+    #[cold]
+    #[inline(never)]
+    fn alloc_fallback_slow(&mut self, value: T, fallback: impl FnOnce(&mut Self)) -> u32 {
+        fallback(self);
+        if let Some((raw, slot)) = self.pop_free() {
+            *slot = Some(value);
+            return raw;
+        }
+        if self.slots.len() == self.slots.capacity() {
+            return self.push_slot_cold(value);
+        }
+        self.slots.push(Some(value));
+        (self.slots.len() - 1) as u32
+    }
+    pub(crate) fn buffer_bytes_with_pending(&self, free_pending: usize) -> usize {
+        let live = (self.slots.len() - 1).saturating_sub(self.meta.unused + free_pending);
+        self.meta.bytes.saturating_sub(live * Self::SLOT_BYTES)
+    }
     /// Allocates a slot and returns its nonzero one-based index.
     pub fn alloc_id(&mut self, value: T) -> core::num::NonZeroU32 {
         let raw = self.alloc_raw(value);
@@ -636,6 +672,8 @@ impl<T: BufferBytes> Arena<T> {
         {
             return;
         }
+        let mut young: Vec<u32> = self.meta.free.drain(self.meta.unused..).collect();
+        young.extend(self.meta.swept_len as u32..self.slots.len() as u32);
         let last = self.slots.iter().rposition(Option::is_some);
         let len = last.unwrap_or(0) + 1;
         self.slots.truncate(len);
@@ -654,6 +692,8 @@ impl<T: BufferBytes> Arena<T> {
             self.meta.scratch.shrink_to_fit();
         }
         self.meta.finish_trim(len);
+        young.retain(|&raw| (raw as usize) < len && self.slots[raw as usize].is_some());
+        self.meta.free.extend(young);
     }
 
     /// The memory of the arena itself, whether anything is in it or not.

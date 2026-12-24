@@ -219,7 +219,9 @@ impl Heap {
         self.cells[granule][0] = u64::from(self.buffers.free[size]);
         self.buffers.free[size] = granule as u32;
     }
-
+    pub(super) fn has_free_buffer(&self, size: usize) -> bool {
+        (size..SIZES).any(|s| self.buffers.free[s] != 0)
+    }
     /// Prefers a larger free buffer to a new page. Power-of-two requests halve cleanly, while
     /// non-power-of-two sizes carve a full run of matching blocks so tiny slivers do not pile up.
     fn take_buffer(&mut self, size: usize) -> OverflowId {
@@ -227,7 +229,7 @@ impl Heap {
         crate::counters::count(crate::counters::Event::Buffer);
         let need = granules_of(size);
         let found = (size..SIZES).find(|&s| self.buffers.free[s] != 0);
-        let found = found.unwrap_or_else(|| self.open_buffer_page());
+        let found = found.unwrap_or_else(|| self.open_buffer_page(size));
         let granule = self.buffers.free[found];
         self.buffers.free[found] = self.cells[granule as usize][0] as u32;
         let mut avail = granules_of(found);
@@ -261,9 +263,15 @@ impl Heap {
 
     #[cold]
     #[inline(never)]
-    fn open_buffer_page(&mut self) -> usize {
+    fn open_buffer_page(&mut self, size: usize) -> usize {
         // Free buffers are in memory already, so only a new page makes the heap larger.
         self.ask_for_look();
+        if self.unswept.is_some() {
+            self.sweep_for_buffer(size);
+            if let Some(found) = (size..SIZES).find(|&s| self.buffers.free[s] != 0) {
+                return found;
+            }
+        }
         let start = self.cells.len();
         let end = start + PAGE_GRANULES as usize;
         assert!(end <= MAX_GRANULES, "the heap is too large for a buffer");

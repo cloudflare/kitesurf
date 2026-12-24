@@ -23,6 +23,8 @@ mod code;
 mod gray;
 #[cfg(test)]
 mod gray_tests;
+#[cfg(all(test, not(feature = "gc_zeal")))]
+mod lazy_sweep_tests;
 mod mark;
 #[cfg(all(test, not(feature = "gc_zeal")))]
 mod pace_tests;
@@ -309,6 +311,9 @@ fn run<V>(
     kind: Kind,
     code: Option<Code<'_>>,
 ) -> GcStats {
+    if heap.unswept.is_some() {
+        heap.complete_sweep();
+    }
     let full = kind != Kind::Young;
     #[cfg(test)]
     if !full {
@@ -328,6 +333,19 @@ fn run<V>(
     };
     weak::forget_dead(heap, &work);
     let young_died = full && heap.enough_young_died();
+    if kind == Kind::Full && heap.try_begin_sweep(bytes_before, young_died) {
+        let stats = GcStats {
+            full: true,
+            objects_visited: work.visited,
+            chunks_freed,
+            objects_live: heap.object_count(),
+            live_bytes: heap.live_bytes(),
+            ..GcStats::default()
+        };
+        work.cap_retained();
+        heap.roots.mark_work = work;
+        return stats;
+    }
     let stats = GcStats {
         chunks_freed,
         ..sweep::sweep(heap, &work, host)

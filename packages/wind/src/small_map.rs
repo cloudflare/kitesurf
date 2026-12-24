@@ -80,7 +80,6 @@ impl<K, V> SmallMap<K, V> {
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
