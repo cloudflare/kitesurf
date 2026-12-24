@@ -355,6 +355,145 @@ rust_library(
     crate = "slotmap",
     repositories = ["crates"],
 )
+# Optimize pure-compute external crates on host builds only so wasm32 output stays bit-identical.
+# Explicit flags keep debug assertions and overflow checks on, matching fastbuild opt-level=0.
+_HOST_OPT_FLAGS = [
+    "-Copt-level=2",
+    "-Cdebug-assertions=on",
+    "-Coverflow-checks=on",
+]
+crate.annotation_select(
+    crate = "regress",
+    repositories = [
+        "crates",
+        "crates_wind",
+    ],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "memchr",
+    repositories = [
+        "crates",
+        "crates_wind",
+    ],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "vello_cpu",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "vello_common",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "taffy",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "stylo",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "selectors",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "cssparser",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "parley",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "parley_engine",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "harfrust",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "read-fonts",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "skrifa",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "image",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "image-webp",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "png",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "fdeflate",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "flate2",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "miniz_oxide",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "crc32fast",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
+crate.annotation_select(
+    crate = "simd-adler32",
+    repositories = ["crates"],
+    rustc_flags = _HOST_OPT_FLAGS,
+    triples = RUST_HOST_TRIPLES,
+)
 use_repo(
     crate,
     "crates",
