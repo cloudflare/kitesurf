@@ -6,6 +6,7 @@
 //! it is in straight to the one that places it, and only a pass comes by all blocks between them.
 
 use rustc_hash::FxHashSet;
+use smallvec::SmallVec;
 use wave_dom::Document;
 use wave_text::TextContext;
 
@@ -56,7 +57,7 @@ impl LayoutEngine {
         text: &mut TextContext,
         id: BoxId,
     ) -> Option<()> {
-        let around: Vec<BoxId> = self.boxes_around(id).skip(1).collect();
+        let around: SmallVec<[BoxId; 16]> = self.boxes_around(id).skip(1).collect();
         for block in around {
             let id = self.cache.last_fragment(block)?;
             let (mut in_flow, mut placed) = (Vec::new(), Vec::new());

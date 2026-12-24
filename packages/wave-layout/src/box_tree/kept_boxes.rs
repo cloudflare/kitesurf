@@ -85,19 +85,32 @@ fn pair_children(old: &BoxTree, new: &BoxTree, pairs: &mut Vec<Pair>, parent: us
         pairs[parent].is_intact = false;
         return;
     }
-    let before: Vec<BoxId> = old.children(pair.old).collect();
-    let after: Vec<BoxId> = new.children(pair.new).collect();
-    let is_same_node = |(&a, &b): &(&BoxId, &BoxId)| node_of(old, a) == node_of(new, b);
-    let head = before.iter().zip(&after).take_while(is_same_node).count();
-    pairs[parent].is_intact = head == before.len() && head == after.len();
-    let same = before.iter().zip(&after).take(head);
-    pairs.extend(same.map(|(&a, &b)| Pair::new(a, b, parent)));
+    let mut before = old.children(pair.old);
+    let mut after = new.children(pair.new);
+    let (old_tail, new_tail);
+    loop {
+        match (before.next(), after.next()) {
+            (Some(a), Some(b)) if node_of(old, a) == node_of(new, b) => {
+                pairs.push(Pair::new(a, b, parent));
+            }
+            (a, b) => {
+                (old_tail, new_tail) = (a, b);
+                break;
+            }
+        }
+    }
+    let is_intact = old_tail.is_none() && new_tail.is_none();
+    pairs[parent].is_intact = is_intact;
+    if is_intact {
+        return;
+    }
 
-    let mut unpaired: FxHashMap<NodeId, BoxId> = after[head..]
-        .iter()
-        .filter_map(|&id| Some((node_of(new, id)?, id)))
+    let mut unpaired: FxHashMap<NodeId, BoxId> = new_tail
+        .into_iter()
+        .chain(after)
+        .filter_map(|id| Some((node_of(new, id)?, id)))
         .collect();
-    pairs.extend(before[head..].iter().filter_map(|&id| {
+    pairs.extend(old_tail.into_iter().chain(before).filter_map(|id| {
         let new_id = unpaired.remove(&node_of(old, id)?)?;
         Some(Pair::new(id, new_id, parent))
     }));
