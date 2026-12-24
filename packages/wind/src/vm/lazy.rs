@@ -81,8 +81,16 @@ pub(crate) fn compile_script_chunk(vm: &mut Vm, source: &str) -> Result<ChunkId,
         return crate::compiler::lazy_store::compile_script_source(vm, source);
     }
     let first = vm.chunks.mark();
-    let program =
-        crate::parser::parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
+    let program = crate::parser::parse_script_rules(
+        source,
+        &mut vm.atoms,
+        false,
+        crate::parser::EvalRules {
+            proposals: vm.proposals,
+            skip_lazy_blocks: true,
+            ..Default::default()
+        },
+    )?;
     let chunk = crate::compiler::compile_script(
         &program,
         &mut vm.heap,

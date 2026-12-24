@@ -559,6 +559,7 @@ fn prepare_direct_eval(
         await_reserved: false,
         yield_reserved: false,
         proposals: vm.proposals,
+        skip_lazy_blocks: true,
     };
     let mut program =
         crate::parser::parse_direct_eval(source.as_str(), &mut vm.atoms, strict, rules)?;

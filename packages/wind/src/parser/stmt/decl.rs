@@ -642,7 +642,7 @@ impl Parser<'_> {
             declaration_name
         };
         let params = self.parse_formal_parameters()?;
-        self.push_lazy_scope();
+        self.push_lazy_body_scope();
         let (body_range, had_use_strict, body_span) = self.parse_function_body_block()?;
         let final_strict = self.strict;
         self.validate_params(&params, final_strict, false, had_use_strict)?;
@@ -719,7 +719,7 @@ impl Parser<'_> {
         });
         let params = self.parse_formal_parameters()?;
         self.check_param_arity(&params, opts.arity)?;
-        self.push_lazy_scope();
+        self.push_lazy_body_scope();
         let (body_range, had_use_strict, body_span) = self.parse_function_body_block()?;
         let final_strict = self.strict;
         self.validate_params(&params, final_strict, true, had_use_strict)?;

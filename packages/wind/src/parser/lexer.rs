@@ -9,7 +9,7 @@ mod literals;
 mod strings;
 mod swar;
 
-use memchr::{memchr2, memmem};
+use memchr::{memchr, memchr2};
 use crate::parser::PError as JsError;
 use crate::error::Span;
 use crate::parser::ast::RegExpFlags;
@@ -217,6 +217,19 @@ pub struct LexerState {
     pub(crate) pos: u32,
 }
 
+#[inline]
+fn find_block_comment_end(body: &[u8]) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(rel) = memchr(b'*', &body[offset..]) {
+        let star = offset + rel;
+        if body.get(star + 1) == Some(&b'/') {
+            return Some(star);
+        }
+        offset = star + 1;
+    }
+    None
+}
+
 /// Zero-copy byte lexer over a UTF-8 source buffer.
 pub struct Lexer<'a> {
     pub(crate) source: &'a str,
@@ -317,6 +330,23 @@ impl<'a> Lexer<'a> {
                 kind
             }};
         }
+        macro_rules! punct1 {
+            ($p:expr) => {{
+                pos = start + 1;
+                TokenKind::Punct($p)
+            }};
+        }
+        macro_rules! punct_ext {
+            ($p:expr, $pat:pat) => {{
+                if matches!(bytes.get(start + 1).copied(), $pat) {
+                    let (punct, consumed) = lex_punct(bytes, start, $p);
+                    pos = start + consumed;
+                    TokenKind::Punct(punct)
+                } else {
+                    punct1!($p)
+                }
+            }};
+        }
         let kind = if ident::is_ascii_ident_start(b) {
             let mut end = start + 1;
             end += swar::ascii_ident_continue_len(&bytes[end..]);
@@ -324,21 +354,48 @@ impl<'a> Lexer<'a> {
                 slow!()
             } else {
                 pos = end;
-                ident::keyword_or_ident(&bytes[start..end])
-            }
-        } else if let Some((base, extend)) = PUNCT_START[b as usize] {
-            if !extend {
-                pos = start + 1;
-                TokenKind::Punct(base)
-            } else if b == b'.' && bytes.get(start + 1).is_some_and(u8::is_ascii_digit) {
-                slow!()
-            } else {
-                let (punct, consumed) = lex_punct(bytes, start, base);
-                pos = start + consumed;
-                TokenKind::Punct(punct)
+                if !ident::maybe_keyword(b, end - start) {
+                    TokenKind::Ident { has_escape: false }
+                } else {
+                    ident::keyword_or_ident(&bytes[start..end])
+                }
             }
         } else {
-            slow!()
+            match b {
+                b'{' => punct1!(Punct::LBrace),
+                b'}' => punct1!(Punct::RBrace),
+                b'(' => punct1!(Punct::LParen),
+                b')' => punct1!(Punct::RParen),
+                b'[' => punct1!(Punct::LBracket),
+                b']' => punct1!(Punct::RBracket),
+                b';' => punct1!(Punct::Semicolon),
+                b',' => punct1!(Punct::Comma),
+                b':' => punct1!(Punct::Colon),
+                b'~' => punct1!(Punct::Tilde),
+                b'.' => match bytes.get(start + 1).copied() {
+                    Some(b'0'..=b'9') => slow!(),
+                    Some(b'.') => {
+                        let (punct, consumed) = lex_punct(bytes, start, Punct::Dot);
+                        pos = start + consumed;
+                        TokenKind::Punct(punct)
+                    }
+                    _ => punct1!(Punct::Dot),
+                },
+                b'=' => punct_ext!(Punct::Assign, Some(b'=' | b'>')),
+                b'+' => punct_ext!(Punct::Plus, Some(b'+' | b'=')),
+                b'-' => punct_ext!(Punct::Minus, Some(b'-' | b'=')),
+                b'*' => punct_ext!(Punct::Star, Some(b'*' | b'=')),
+                b'/' => punct_ext!(Punct::Slash, Some(b'=')),
+                b'%' => punct_ext!(Punct::Percent, Some(b'=')),
+                b'!' => punct_ext!(Punct::Not, Some(b'=')),
+                b'<' => punct_ext!(Punct::Lt, Some(b'<' | b'=')),
+                b'>' => punct_ext!(Punct::Gt, Some(b'>' | b'=')),
+                b'&' => punct_ext!(Punct::BitAnd, Some(b'&' | b'=')),
+                b'|' => punct_ext!(Punct::BitOr, Some(b'|' | b'=')),
+                b'^' => punct_ext!(Punct::BitXor, Some(b'=')),
+                b'?' => punct_ext!(Punct::Question, Some(b'?' | b'.')),
+                _ => slow!(),
+            }
         };
         self.pos = pos as u32;
         let end = pos as u32;
@@ -410,7 +467,7 @@ impl<'a> Lexer<'a> {
                 }
                 b'/' if bytes.get(pos + 1) == Some(&b'*') => {
                     let body = &bytes[pos + 2..];
-                    let Some(rel) = memmem::find(body, b"*/") else {
+                    let Some(rel) = find_block_comment_end(body) else {
                         return Err(syntax_at("Unterminated comment", pos, len));
                     };
                     if swar::has_line_terminator(&body[..rel]) {
@@ -465,7 +522,7 @@ impl<'a> Lexer<'a> {
                 pos += 1;
             } else if b == b'/' && bytes.get(pos + 1) == Some(&b'*') {
                 let body_start = pos + 2;
-                let Some(rel) = memmem::find(&bytes[body_start..], b"*/") else {
+                let Some(rel) = find_block_comment_end(&bytes[body_start..]) else {
                     return false;
                 };
                 if swar::has_line_terminator(&bytes[body_start..body_start + rel]) {
@@ -666,5 +723,19 @@ mod tests {
             assert_eq!(token.kind, TokenKind::String);
         }
         assert!(!parses("\"a\nb\""));
+    }
+    #[test]
+    fn block_comments_and_inline_punctuation_lex_cleanly() {
+        let source = "(function() { \
+            /*a*//* * b **//**/ \
+            let a = 1, b = 2; \
+            let r1 = a?.5:9; \
+            let r2 = .5 + 1.5; \
+            let r3 = (a == 1 && b === 2 && a != 2 && b !== 1 && a <= 1 && b >= 2); \
+            a += 3; a++; \
+            return [r1, r2, r3, a].join(','); \
+        })()";
+        assert_eq!(crate::eval_fresh(source).expect("lex"), "0.5,2,true,5");
+        assert!(!parses("/* unterminated *"));
     }
 }

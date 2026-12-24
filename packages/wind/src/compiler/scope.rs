@@ -712,7 +712,6 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
     }
 
     /// Resolves an identifier against current and enclosing lexical scopes only.
-    #[optimize(size)]
     pub(crate) fn resolve_static(&mut self, atom: Atom) -> Result<Resolved, JsError> {
         let cur = self.cur;
         if let Some((binding, _)) = self.lookup_binding(cur, atom) {

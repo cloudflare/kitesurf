@@ -325,3 +325,111 @@ fn wide_named_function_expressions_reuse_their_name_temps() {
          return out.length === 64 && out.every((f) => f() === f) && g() === 299;"
     ))));
 }
+
+fn assert_eager_and_lazy(source: &str, expected: &str) {
+    assert_eq!(crate::eval_fresh(source).expect("eager"), expected);
+    let options = crate::realm::RealmOptions {
+        lazy: crate::compiler::lazy_store::LazyPolicy {
+            min_bytes: 0,
+            force: true,
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        crate::eval_fresh_with_options(source, options).expect("lazy"),
+        expected
+    );
+}
+
+#[test]
+fn free_refs_dynamic_eval_with_and_private_keep_tdz() {
+    let source = "(function() {
+        let out = [];
+        function run(src) {
+            try { out.push(eval(src)); } catch (e) { out.push(e.name); }
+        }
+        run(\"function f() { return eval('x'); } let r = f(); let x = 1; r\");
+        run(\"let f = () => eval('x'); let r = f(); let x = 2; r\");
+        run(\"function f(a = eval('x')) { return a; } let r = f(); let x = 3; r\");
+        run(\"function f() { return eval('x'); } let x = 4; f()\");
+        run(\"function f(o) { with (o) { return x; } } let r = f({}); let x = 1; r\");
+        run(\"function f(o) { with (o) { return x; } } let r = f({ x: 9 }); let x = 1; r\");
+        run(\"function f(o) { with (o) { return x; } } let x = 5; f({})\");
+        run(\"function f() { class K { #p = x; get() { return this.#p; } } return new K().get(); \
+            } let r = f(); let x = 5; r\");
+        run(\"function f() { class K { #p = x; get() { return this.#p; } } return new K().get(); \
+            } let x = 5; f()\");
+        return out.join(',');
+    })()";
+    assert_eager_and_lazy(
+        source,
+        "ReferenceError,ReferenceError,ReferenceError,4,ReferenceError,9,5,ReferenceError,5",
+    );
+}
+
+#[test]
+fn free_refs_arguments_in_arrow_vs_function_and_defaults() {
+    let source = "(function() {
+        let out = [];
+        function run(src) {
+            try { out.push(eval(src)); } catch (e) { out.push(e.name); }
+        }
+        run(\"(() => { const f = () => arguments; const r = f(); let arguments = 7; return r; \
+            })()\");
+        run(\"(() => { function f() { return arguments.length; } const r = f(1, 2); let arguments \
+            = 7; return r + ':' + arguments; })()\");
+        run(\"(() => { const f = (a = arguments) => a; const r = f(); let arguments = 7; return \
+            r; })()\");
+        run(\"(() => { function f(a = arguments.length) { return a; } const r = f(); let \
+            arguments = 7; return r + ':' + arguments; })()\");
+        return out.join(',');
+    })()";
+    assert_eager_and_lazy(source, "ReferenceError,2:7,ReferenceError,0:7");
+}
+
+#[test]
+fn free_refs_this_new_target_and_super_in_arrows() {
+    let body = "(function() {
+        class Base { tag() { return 'B:' + this.v; } }
+        class Sub extends Base {
+            constructor(v) {
+                super();
+                this.v = v;
+                this.getThis = () => this.v;
+                this.getNT = () => new.target === Sub;
+                this.getSuper = () => super.tag();
+            }
+        }
+        const s = new Sub(42);
+        return [s.getThis(), s.getNT(), s.getSuper()].join(',');
+    })()";
+    assert_eager_and_lazy(body, "42,true,B:42");
+    assert_eager_and_lazy(&format!("eval(`{body}`)"), "42,true,B:42");
+}
+
+#[test]
+fn free_refs_param_defaults_hoisted_fns_and_block_shadowing() {
+    let source = "(function() {
+        let out = [];
+        function run(src) {
+            try { out.push(eval(src)); } catch (e) { out.push(e.name); }
+        }
+        run(\"function f(a = x) { var x = 2; return a; } let r = f(); let x = 1; r\");
+        run(\"function f(a = x) { var x = 2; return a; } let x = 10; f()\");
+        run(\"let [a = (() => b)(), b = 1] = []; a\");
+        run(\"let [a = () => b, b = 1] = []; a()\");
+        run(\"f(); let x = 1; function f() { return g(); } function g() { return x; }\");
+        run(\"let x = 11; function f() { return g(); } function g() { return x; } f()\");
+        run(\"function outer() { let a = 1, b = 2; return (function f() { { let a = 3; var t = a \
+            + b; } return t + a; })(); } outer()\");
+        run(\"let x = 1; function f() { { let x = 2; var t = x; } return t + x; } f()\");
+        run(\"function f() { { let x = 2; x; } return x; } let r = f(); let x = 1; r\");
+        run(\"let C = 9; function f(a = class C { static v() { return 1; } }) { return a.v() + C; \
+            } f()\");
+        return out.join(',');
+    })()";
+    assert_eager_and_lazy(
+        source,
+        "ReferenceError,10,ReferenceError,1,ReferenceError,11,6,3,ReferenceError,10",
+    );
+}

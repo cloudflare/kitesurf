@@ -11,12 +11,14 @@ use super::{BindingKind, NameList, pattern_names};
 use crate::atom::Atom;
 use crate::compiler::expr::{compound_binary, unwrap_paren};
 use crate::compiler::local_facts::{Fact, Kind};
-use crate::parser::ast::visit::{AstVisitor, walk_class, walk_expr, walk_function, walk_stmt};
+use crate::parser::ast::visit::{AstVisitor, walk_class, walk_function, walk_stmt};
 use crate::parser::ast::*;
 
 /// Receives what a walk over statements and expressions finds. Nested functions and classes are
 /// walked like the code around them.
 pub(crate) trait Visit {
+    const NEEDS_EXPR: bool = false;
+
     fn identifier(&mut self, _: Atom, _start: u32) {}
     fn eval_call(&mut self, _start: u32) {}
     fn expr(&mut self, _: &AstArena, _: ExprId) {}
@@ -35,22 +37,61 @@ type Pending = SmallVec<[ExprId; 8]>;
 
 pub(super) const SMALL_TRACKER: usize = 16;
 
-struct Children<'a>(&'a mut Pending);
-
-impl AstVisitor for Children<'_> {
-    fn visit_expr(&mut self, _: &AstArena, id: ExprId) {
-        self.0.push(id);
+fn push_expr_children(arena: &AstArena, id: ExprId, pending: &mut Pending) {
+    match &arena.expr(id).kind {
+        ExprKind::Array { elems } => {
+            for elem in arena.array_elems(*elems).iter().rev() {
+                if let ArrayElem::Expr(e) = elem {
+                    pending.push(*e);
+                }
+            }
+        }
+        ExprKind::Template { parts } => push_template_children(arena, *parts, pending),
+        ExprKind::TaggedTemplate { tag, parts } => {
+            push_template_children(arena, *parts, pending);
+            pending.push(*tag);
+        }
+        ExprKind::Conditional {
+            test,
+            consequent,
+            alternate,
+        } => {
+            pending.push(*alternate);
+            pending.push(*consequent);
+            pending.push(*test);
+        }
+        ExprKind::Sequence { items } | ExprKind::ImportCall { args: items } => {
+            for &item in arena.expr_items(*items).iter().rev() {
+                pending.push(item);
+            }
+        }
+        ExprKind::New { callee, args } => {
+            for &arg in arena.expr_items(*args).iter().rev() {
+                pending.push(arg);
+            }
+            pending.push(*callee);
+        }
+        ExprKind::Yield { arg, .. } => pending.push(*arg),
+        _ => {}
     }
 }
 
-pub(super) struct BodyScanner<'a> {
-    tracker: &'a mut dyn Visit,
+fn push_template_children(arena: &AstArena, parts: Range, pending: &mut Pending) {
+    for part in arena.template_parts(parts).iter().rev() {
+        if let TemplatePart::Expr(e) = part {
+            pending.push(*e);
+        }
+    }
+}
+
+pub(super) struct BodyScanner<'a, V: Visit> {
+    tracker: &'a mut V,
     max_pos: u32,
     eval_atom: Atom,
 }
 
-impl<'a> BodyScanner<'a> {
-    pub(super) fn new(tracker: &'a mut dyn Visit, max_pos: u32, eval_atom: Atom) -> Self {
+impl<'a, V: Visit> BodyScanner<'a, V> {
+    pub(super) fn new(tracker: &'a mut V, max_pos: u32, eval_atom: Atom) -> Self {
         Self {
             tracker,
             max_pos,
@@ -59,8 +100,7 @@ impl<'a> BodyScanner<'a> {
     }
 }
 
-impl AstVisitor for BodyScanner<'_> {
-    #[optimize(size)]
+impl<V: Visit> AstVisitor for BodyScanner<'_, V> {
     fn visit_stmt(&mut self, arena: &AstArena, id: StmtId) {
         if id.is_none() {
             return;
@@ -130,10 +170,8 @@ impl AstVisitor for BodyScanner<'_> {
         }
     }
 
-    #[optimize(size)]
     fn visit_expr(&mut self, arena: &AstArena, root: ExprId) {
         let mut pending: Pending = smallvec![root];
-        let mut children: Pending = SmallVec::new();
         while let Some(id) = pending.pop() {
             if id.is_none() {
                 continue;
@@ -142,63 +180,83 @@ impl AstVisitor for BodyScanner<'_> {
             if node.span.start >= self.max_pos {
                 continue;
             }
-            self.tracker.expr(arena, id);
+            if V::NEEDS_EXPR {
+                self.tracker.expr(arena, id);
+            }
             match &node.kind {
+                ExprKind::Number(_)
+                | ExprKind::BigInt(_)
+                | ExprKind::String(_)
+                | ExprKind::RegExp { .. }
+                | ExprKind::Boolean(_)
+                | ExprKind::Null
+                | ExprKind::This
+                | ExprKind::Super
+                | ExprKind::PrivateName(_)
+                | ExprKind::MetaProperty { .. } => {}
                 ExprKind::Identifier(atom) => {
                     self.tracker.identifier(*atom, node.span.start);
-                    continue;
                 }
-                ExprKind::Array { elems } => {
-                    for elem in arena.array_elems(*elems) {
-                        if let ArrayElem::Expr(e) = elem {
-                            pending.push(*e);
-                        }
+                ExprKind::Member {
+                    object, property, ..
+                } => {
+                    if let MemberProp::Expr(key) = property {
+                        pending.push(*key);
                     }
-                    continue;
+                    pending.push(*object);
                 }
-                ExprKind::Object { props } => {
-                    self.object_props(arena, *props, &mut pending);
-                    continue;
+                ExprKind::Binary { left, right, .. }
+                | ExprKind::Logical { left, right, .. }
+                | ExprKind::Assign {
+                    target: left,
+                    value: right,
+                    ..
+                } => {
+                    pending.push(*right);
+                    pending.push(*left);
                 }
-                ExprKind::TaggedTemplate { tag, parts } => {
-                    pending.push(*tag);
-                    for part in arena.template_parts(*parts).iter().rev() {
-                        if let TemplatePart::Expr(e) = part {
-                            pending.push(*e);
-                        }
-                    }
-                    continue;
-                }
-                ExprKind::Function(func) | ExprKind::Arrow(func) => {
-                    self.visit_function(arena, *func);
-                    continue;
-                }
-                ExprKind::Class(class) => {
-                    self.visit_class(arena, *class);
-                    continue;
-                }
-                ExprKind::Call { callee, .. } => {
-                    let id = unwrap_paren(arena, *callee);
-                    if matches!(
-                        arena.expr(id).kind,
-                        ExprKind::Identifier(atom) if atom == self.eval_atom
-                    ) {
+                ExprKind::Unary { arg, .. }
+                | ExprKind::Update { arg, .. }
+                | ExprKind::Paren { inner: arg }
+                | ExprKind::Spread { arg }
+                | ExprKind::Await { arg } => pending.push(*arg),
+                ExprKind::Call { callee, args, .. } => {
+                    let inner = unwrap_paren(arena, *callee);
+                    let is_eval = matches!(
+                        arena.expr(inner).kind,
+                        ExprKind::Identifier(a) if a == self.eval_atom
+                    );
+                    if is_eval {
                         self.tracker.eval_call(node.span.start);
                     }
+                    for &arg in arena.expr_items(*args).iter().rev() {
+                        pending.push(arg);
+                    }
+                    pending.push(*callee);
                 }
-                _ => {}
-            }
-            children.clear();
-            walk_expr(&mut Children(&mut children), arena, id);
-            while let Some(child) = children.pop() {
-                pending.push(child);
+                ExprKind::Object { props } => self.object_props(arena, *props, &mut pending),
+                ExprKind::Function(func) | ExprKind::Arrow(func) => {
+                    self.visit_function(arena, *func);
+                }
+                ExprKind::Class(class) => self.visit_class(arena, *class),
+                _ => push_expr_children(arena, id, &mut pending),
             }
         }
     }
 
     fn visit_function(&mut self, arena: &AstArena, id: FnId) {
         self.tracker.closure();
-        walk_function(self, arena, id);
+        let func = &arena.functions[id.0 as usize];
+        if func.span.start >= self.max_pos {
+            return;
+        }
+        if func.lazy.has(LazyBits::DYNAMIC) {
+            walk_function(self, arena, id);
+            return;
+        }
+        for &atom in arena.names(func.free_refs) {
+            self.tracker.identifier(atom, func.span.start);
+        }
     }
 
     fn visit_class(&mut self, arena: &AstArena, id: ClassId) {
@@ -207,7 +265,7 @@ impl AstVisitor for BodyScanner<'_> {
     }
 }
 
-impl BodyScanner<'_> {
+impl<V: Visit> BodyScanner<'_, V> {
     fn declarators(&mut self, arena: &AstArena, kind: VarKind, decls: Range) {
         for decl in arena.declarators(decls) {
             self.tracker.declarator(arena, kind, decl);
@@ -307,17 +365,32 @@ impl BodyScanner<'_> {
 
 /// Shows `visitor` the parameters and the body of a function.
 /// The function itself does not count as a closure.
-pub(crate) fn visit_function(arena: &AstArena, id: FnId, eval_atom: Atom, visitor: &mut dyn Visit) {
+pub(crate) fn visit_function<V: Visit>(
+    arena: &AstArena,
+    id: FnId,
+    eval_atom: Atom,
+    visitor: &mut V,
+) {
     let mut scanner = BodyScanner::new(visitor, u32::MAX, eval_atom);
     walk_function(&mut scanner, arena, id);
 }
 
-pub(crate) fn visit_expr(arena: &AstArena, expr: ExprId, eval_atom: Atom, visitor: &mut dyn Visit) {
+pub(crate) fn visit_expr<V: Visit>(
+    arena: &AstArena,
+    expr: ExprId,
+    eval_atom: Atom,
+    visitor: &mut V,
+) {
     let mut scanner = BodyScanner::new(visitor, u32::MAX, eval_atom);
     scanner.visit_expr(arena, expr);
 }
 
-pub(crate) fn visit_stmt(arena: &AstArena, stmt: StmtId, eval_atom: Atom, visitor: &mut dyn Visit) {
+pub(crate) fn visit_stmt<V: Visit>(
+    arena: &AstArena,
+    stmt: StmtId,
+    eval_atom: Atom,
+    visitor: &mut V,
+) {
     let mut scanner = BodyScanner::new(visitor, u32::MAX, eval_atom);
     scanner.visit_stmt(arena, stmt);
 }
@@ -403,6 +476,8 @@ impl Facts {
 }
 
 impl Visit for Facts {
+    const NEEDS_EXPR: bool = true;
+
     fn identifier(&mut self, atom: Atom, _start: u32) {
         let depth = self.depth.min(8);
         if let Some(uses) = &mut self.uses

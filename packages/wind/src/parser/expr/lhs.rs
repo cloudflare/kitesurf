@@ -301,8 +301,7 @@ impl Parser<'_> {
     #[optimize(size)]
     fn note_new_target(&mut self) {
         self.mentions_new_target = true;
-        let atom = self.intern_text("new.target");
-        self.note_lazy_ref(atom);
+        self.note_lazy_special(2);
     }
 }
 
