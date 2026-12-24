@@ -1,6 +1,6 @@
-From 1a946bfa47575053399a12f51ad9f508f25a43b6 Mon Sep 17 00:00:00 2001
+From 287f4a7e27fa72eb7a25c0b35344e3b750432644 Mon Sep 17 00:00:00 2001
 From: Bernardo Pereira <bpereira@cloudflare.com>
-Date: Thu, 24 Dec 2026 06:40:17 +0000
+Date: Thu, 24 Dec 2026 07:46:26 +0000
 Subject: [PATCH] Read rule hash target state and names once per element
 
 Rule collection visits the same element's user-agent, user and author maps, and each get_all_matching_rules call re-read state, local_name and namespace. Read them once in RuleCollector::collect_all and pass the facts down. Extend the same facts with class_slice, id_str and is_root so rule collection and revalidation reuse them across origins, and outline the cold each_class, quirks-lookup and no-bloom loops out of the hot paths.
@@ -15,21 +15,32 @@ pseudo-elements whose rule buckets cannot match the element before building a
 matching context, skip reading rule hash target facts when no origin has
 revalidation selectors, and skip the selector match call for rules whose
 whole selector was covered by their rule hash bucket.
+
+Flag every traversal ancestor when a style using viewport units is installed,
+and clear that flag only when a full walk proves the subtree has no usage, so
+viewport-unit invalidation skips clean subtrees in O(1) instead of walking the
+whole document. Use the traversal child visitor for the remaining walk, skip
+the pseudo scan for elements without pseudos, hoist the sharing probe's
+log-level check out of test_candidate, and outline its revalidation arm.
+
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
 ---
  bloom.rs                                      |   2 +
- matching.rs                                   |   1 +
+ data.rs                                       |  32 +-
+ invalidation/viewport_units.rs                |  60 ++-
+ matching.rs                                   |  32 +-
  parallel.rs                                   |  66 +--
  .../helpers/animated_properties.mako.rs       |  15 +-
  properties/properties.mako.rs                 |  34 +-
  rule_collector.rs                             |  72 +++-
  selector_map.rs                               | 385 ++++++++++++++----
- sharing/mod.rs                                | 151 ++++---
+ sharing/checks.rs                             |   2 +-
+ sharing/mod.rs                                | 155 ++++---
  style_resolver.rs                             | 107 +++--
  stylist.rs                                    |  76 +++-
  traversal.rs                                  |   2 +-
  typed_om/mod.rs                               |   7 +
- 12 files changed, 696 insertions(+), 222 deletions(-)
+ 15 files changed, 800 insertions(+), 247 deletions(-)
 
 diff --git a/bloom.rs b/bloom.rs
 index 7652a0d..222868f 100644
@@ -44,10 +55,176 @@ index 7652a0d..222868f 100644
      pub fn rebuild(&mut self, mut element: E) {
          self.clear();
  
+diff --git a/data.rs b/data.rs
+index a045440..2ba5ac1 100644
+--- a/data.rs
++++ b/data.rs
+@@ -48,6 +48,12 @@ bitflags! {
+         /// The former gives us stronger transitive guarantees that allows us to
+         /// apply the style sharing cache to cousins.
+         const PRIMARY_STYLE_REUSED_VIA_RULE_NODE = 1 << 2;
++
++        /// Whether this element or a traversal descendant may use viewport units.
++        ///
++        /// Set on every traversal ancestor when a style using viewport units is installed so
++        /// invalidation skips clean subtrees in O(1); cleared only by a full clean walk.
++        const HAS_VIEWPORT_UNIT_DESCENDANT = 1 << 3;
+     }
+ }
+ 
+@@ -202,21 +208,33 @@ impl ElementStyles {
+             ViewportUnitUsage::None
+         }
+ 
+-        let primary = self.primary();
++        let Some(primary) = self.primary.as_ref() else {
++            return ViewportUnitUsage::None;
++        };
+         let mut usage = usage_from_flags(primary.flags);
+ 
+         // Check cached lazy pseudos on the primary style.
+-        primary.each_cached_lazy_pseudo(|style| {
+-            usage = std::cmp::max(usage, usage_from_flags(style.flags));
+-        });
++        #[cfg(feature = "gecko")]
++        {
++            primary.each_cached_lazy_pseudo(|style| {
++                usage = std::cmp::max(usage, usage_from_flags(style.flags));
++            });
++        }
++
++        if usage == ViewportUnitUsage::FromQuery || self.pseudos.is_empty() {
++            return usage;
++        }
+ 
+         for pseudo_style in self.pseudos.as_array() {
+             if let Some(pseudo_style) = pseudo_style {
+                 usage = std::cmp::max(usage, usage_from_flags(pseudo_style.flags));
+                 // Also check cached lazy pseudos on eager pseudo styles.
+-                pseudo_style.each_cached_lazy_pseudo(|style| {
+-                    usage = std::cmp::max(usage, usage_from_flags(style.flags));
+-                });
++                #[cfg(feature = "gecko")]
++                {
++                    pseudo_style.each_cached_lazy_pseudo(|style| {
++                        usage = std::cmp::max(usage, usage_from_flags(style.flags));
++                    });
++                }
+             }
+         }
+ 
+diff --git a/invalidation/viewport_units.rs b/invalidation/viewport_units.rs
+index 06faeb1..65dd304 100644
+--- a/invalidation/viewport_units.rs
++++ b/invalidation/viewport_units.rs
+@@ -4,8 +4,8 @@
+ 
+ //! Invalidates style of all elements that depend on viewport units.
+ 
+-use crate::data::ViewportUnitUsage;
+-use crate::dom::{TElement, TNode};
++use crate::data::{ElementDataFlags, ViewportUnitUsage};
++use crate::dom::TElement;
+ use crate::invalidation::element::restyle_hints::RestyleHint;
+ 
+ /// Invalidates style of all elements that depend on viewport units.
+@@ -16,23 +16,40 @@ where
+     E: TElement,
+ {
+     debug!("invalidation::viewport_units::invalidate({:?})", root);
+-    invalidate_recursively(root)
++    invalidate_recursively(root).0
+ }
+ 
+-fn invalidate_recursively<E>(element: E) -> bool
++/// Returns whether this element was invalidated and whether its subtree uses viewport units.
++///
++/// Elements whose subtree never computed a viewport unit are skipped in O(1): the
++/// `HAS_VIEWPORT_UNIT_DESCENDANT` flag is set on every traversal ancestor when a style with
++/// viewport units is installed, and cleared here when a full walk proves the subtree is clean.
++fn invalidate_recursively<E>(element: E) -> (bool, bool)
+ where
+     E: TElement,
+ {
++    {
++        let Some(data) = element.borrow_data() else {
++            return (false, false);
++        };
++        if !data.has_styles()
++            || !data
++                .flags
++                .contains(ElementDataFlags::HAS_VIEWPORT_UNIT_DESCENDANT)
++        {
++            return (false, false);
++        }
++        if data.hint.will_recascade_subtree() {
++            debug!("invalidate_recursively: {:?} was already invalid", element);
++            return (false, true);
++        }
++    }
++
+     let mut data = match element.mutate_data() {
+         Some(data) => data,
+-        None => return false,
++        None => return (false, false),
+     };
+ 
+-    if data.hint.will_recascade_subtree() {
+-        debug!("invalidate_recursively: {:?} was already invalid", element);
+-        return false;
+-    }
+-
+     let usage = data.styles.viewport_unit_usage();
+     let uses_viewport_units = usage != ViewportUnitUsage::None;
+     if uses_viewport_units {
+@@ -53,11 +70,19 @@ where
+     }
+ 
+     let mut any_children_invalid = false;
+-    for child in element.traversal_children() {
+-        if let Some(child) = child.as_element() {
+-            any_children_invalid |= invalidate_recursively(child);
+-        }
+-    }
++    let mut any_children_use = false;
++    element.for_each_traversal_child_element(|child| {
++        let (invalid, uses) = invalidate_recursively(child);
++        any_children_invalid |= invalid;
++        any_children_use |= uses;
++    });
++
++    let has_viewport_units = uses_viewport_units || any_children_use;
++    data.flags.set(
++        ElementDataFlags::HAS_VIEWPORT_UNIT_DESCENDANT,
++        has_viewport_units,
++    );
++    drop(data);
+ 
+     if any_children_invalid {
+         debug!(
+@@ -67,5 +92,8 @@ where
+         unsafe { element.set_dirty_descendants() }
+     }
+ 
+-    uses_viewport_units || any_children_invalid
++    (
++        uses_viewport_units || any_children_invalid,
++        has_viewport_units,
++    )
+ }
 diff --git a/matching.rs b/matching.rs
-index f9870c3..8e030b2 100644
+index f9870c3..b9126e4 100644
 --- a/matching.rs
 +++ b/matching.rs
+@@ -12,7 +12,7 @@ use crate::computed_value_flags::ComputedValueFlags;
+ use crate::context::CascadeInputs;
+ use crate::context::{ElementCascadeInputs, QuirksMode};
+ use crate::context::{SharedStyleContext, StyleContext};
+-use crate::data::{ElementData, ElementStyles};
++use crate::data::{ElementData, ElementDataFlags, ElementStyles, ViewportUnitUsage};
+ use crate::dom::TElement;
+ #[cfg(feature = "servo")]
+ use crate::dom::TNode;
 @@ -540,6 +540,7 @@ trait PrivateMatchMethods: TElement {
      }
  
@@ -56,6 +233,49 @@ index f9870c3..8e030b2 100644
      fn process_animations(
          &self,
          context: &mut StyleContext<Self>,
+@@ -1065,6 +1066,10 @@ pub trait MatchMethods: TElement {
+         // First of all, update the styles.
+         let old_styles = data.set_styles(new_styles);
+ 
++        if data.styles.viewport_unit_usage() != ViewportUnitUsage::None {
++            self.mark_viewport_unit_usage(data);
++        }
++
+         let new_primary_style = data.styles.primary.as_ref().unwrap();
+ 
+         let is_root = new_primary_style
+@@ -1090,6 +1095,31 @@ pub trait MatchMethods: TElement {
+         self.finish_restyle_update(context, data, old_styles, is_root)
+     }
+ 
++    /// Flags this element and its traversal ancestors as containing viewport-unit usage.
++    #[cold]
++    #[inline(never)]
++    fn mark_viewport_unit_usage(&self, data: &mut ElementData) {
++        data.flags
++            .insert(ElementDataFlags::HAS_VIEWPORT_UNIT_DESCENDANT);
++        let mut parent = self.traversal_parent();
++        while let Some(element) = parent {
++            let Some(mut parent_data) = element.mutate_data() else {
++                break;
++            };
++            if parent_data
++                .flags
++                .contains(ElementDataFlags::HAS_VIEWPORT_UNIT_DESCENDANT)
++            {
++                break;
++            }
++            parent_data
++                .flags
++                .insert(ElementDataFlags::HAS_VIEWPORT_UNIT_DESCENDANT);
++            drop(parent_data);
++            parent = element.traversal_parent();
++        }
++    }
++
+     /// Cold path for initial style on the root element.
+     #[cold]
+     #[inline(never)]
 diff --git a/parallel.rs b/parallel.rs
 index 6cb08d6..f1a9ea4 100644
 --- a/parallel.rs
@@ -1015,8 +1235,21 @@ index 3fab5c7..e56b18e 100644
              let mut stack = [0u8; 128];
              if key.len() <= stack.len() {
                  let buf = &mut stack[..key.len()];
+diff --git a/sharing/checks.rs b/sharing/checks.rs
+index c470e32..8c20d54 100644
+--- a/sharing/checks.rs
++++ b/sharing/checks.rs
+@@ -93,7 +93,7 @@ where
+ /// Revalidation selectors are those that depend on the DOM structure, like
+ /// :first-child, etc, or on attributes that we don't check off-hand (pretty
+ /// much every attribute selector except `id` and `class`.
+-#[inline]
++#[inline(never)]
+ pub fn revalidate<E>(
+     target: &mut StyleSharingTarget<E>,
+     candidate: &mut StyleSharingCandidate<E>,
 diff --git a/sharing/mod.rs b/sharing/mod.rs
-index 9aae533..027c17c 100644
+index 9aae533..8372995 100644
 --- a/sharing/mod.rs
 +++ b/sharing/mod.rs
 @@ -658,16 +658,6 @@ impl<E: TElement> StyleSharingTarget<E> {
@@ -1203,18 +1436,25 @@ index 9aae533..027c17c 100644
          shared: &SharedStyleContext,
          bloom: &StyleBloom<E>,
          selector_caches: &mut SelectorCaches,
-@@ -1450,7 +1460,9 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1447,10 +1457,16 @@ impl<E: TElement> StyleSharingCache<E> {
+             parent_ptr,
+             candidate.parent_style_identity().0.as_ptr() as usize
+         );
++        // One max-level check for every miss log below keeps the probe body free of repeated
++        // logger probes and their static indirect calls.
++        let debug = log_enabled!(log::Level::Debug);
++        let trace = debug && log_enabled!(log::Level::Trace);
          if !(safe_for_cousin && candidate.parent_safe_for_cousin())
              && candidate.element.inheritance_parent() != Some(target_parent)
          {
 -            trace!("Miss: Parent");
-+            if log_enabled!(log::Level::Trace) {
++            if trace {
 +                Self::log_trace_miss("Miss: Parent");
 +            }
              return None;
          }
  
-@@ -1461,36 +1473,17 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1461,36 +1477,17 @@ impl<E: TElement> StyleSharingCache<E> {
              Some(true) => true,
              Some(false) => return None,
              None => {
@@ -1249,40 +1489,40 @@ index 9aae533..027c17c 100644
 -        let target_flags = target.sharing_flags(shared);
          if (target_flags ^ candidate.candidate_flags) & CANDIDATE_IS_LINK != 0 {
 -            trace!("Miss: Link");
-+            if log_enabled!(log::Level::Trace) {
++            if trace {
 +                Self::log_trace_miss("Miss: Link");
 +            }
              return None;
          }
  
-@@ -1498,7 +1491,9 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1498,7 +1495,9 @@ impl<E: TElement> StyleSharingCache<E> {
          // after insertion, so a cached candidate can start an animation later in the traversal.
          // `Some(true)` above already proved the candidate has no running animations.
          if !animations_known_absent && candidate.element.has_animations(shared) {
 -            trace!("Miss: Has Animations");
-+            if log_enabled!(log::Level::Trace) {
++            if trace {
 +                Self::log_trace_miss("Miss: Has Animations");
 +            }
              return None;
          }
  
-@@ -1510,7 +1505,9 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1510,7 +1509,9 @@ impl<E: TElement> StyleSharingCache<E> {
          }
  
          if !checks::revalidate(target, candidate, shared, bloom, selector_caches) {
 -            trace!("Miss: Revalidation");
-+            if log_enabled!(log::Level::Trace) {
++            if trace {
 +                Self::log_trace_miss("Miss: Revalidation");
 +            }
              return None;
          }
  
-@@ -1520,17 +1517,49 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1520,17 +1521,49 @@ impl<E: TElement> StyleSharingCache<E> {
          if (candidate.candidate_flags & CANDIDATE_NONTRIVIAL_SCOPED != 0)
              && !checks::revalidate_scope(target, candidate, shared, selector_caches)
          {
 -            trace!("Miss: Active Scopes");
-+            if log_enabled!(log::Level::Trace) {
++            if trace {
 +                Self::log_trace_miss("Miss: Active Scopes");
 +            }
              return None;
@@ -1292,7 +1532,7 @@ index 9aae533..027c17c 100644
 -            "Sharing allowed between {:?} and {:?}",
 -            target.element, candidate.element
 -        );
-+        if log_enabled!(log::Level::Debug) {
++        if debug {
 +            std::hint::black_box(Self::log_sharing_allowed as fn(E, E))(
 +                target.element,
 +                candidate.element,
