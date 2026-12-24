@@ -168,6 +168,9 @@ pub(super) struct PositionedRecord {
 const _: () = assert!(size_of::<BlockRecord>() == 64);
 const _: () = assert!(size_of::<ParagraphRecord>() == 40);
 
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<PositionedRecord>() <= 60);
+
 const CHUNK_BYTES: usize = 64 * 1024;
 
 /// A list that grows by whole chunks, so that growing copies nothing and leaves no hole behind.
@@ -188,13 +191,31 @@ impl<T> Default for Chunks<T> {
 
 impl<T> Chunks<T> {
     const PER_CHUNK: usize = CHUNK_BYTES / size_of::<T>();
+    const FIRST_CHUNK: usize = 32;
+
+    fn push_chunk(&mut self) {
+        let capacity = if self.chunks.is_empty() {
+            Self::PER_CHUNK.min(Self::FIRST_CHUNK)
+        } else {
+            Self::PER_CHUNK
+        };
+        self.chunks.push(Vec::with_capacity(capacity));
+    }
 
     pub(super) fn push(&mut self, value: T) -> u32 {
         let index = self.len;
         if index.is_multiple_of(Self::PER_CHUNK) {
-            self.chunks.push(Vec::with_capacity(Self::PER_CHUNK));
+            self.push_chunk();
         }
         if let Some(chunk) = self.chunks.last_mut() {
+            if chunk.len() == chunk.capacity() && chunk.len() < Self::PER_CHUNK {
+                let target = chunk
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(1)
+                    .min(Self::PER_CHUNK);
+                chunk.reserve_exact(target - chunk.len());
+            }
             chunk.push(value);
         }
         self.len += 1;
@@ -234,7 +255,7 @@ impl<T> Chunks<T> {
             let index = self.len / Self::PER_CHUNK;
             let start = self.len % Self::PER_CHUNK;
             if start == 0 {
-                self.chunks.push(Vec::with_capacity(Self::PER_CHUNK));
+                self.push_chunk();
             }
             let count = (Self::PER_CHUNK - start).min(end as usize - self.len);
             self.chunks[index].extend_from_slice(&old.chunks[index][start..start + count]);
@@ -260,7 +281,10 @@ impl<T> Chunks<T> {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.chunks.len() * Self::PER_CHUNK * size_of::<T>()
+        self.chunks
+            .iter()
+            .map(|chunk| chunk.capacity() * size_of::<T>())
+            .sum::<usize>()
             + self.chunks.capacity() * size_of::<Vec<T>>()
     }
 

@@ -46,8 +46,11 @@ pub(super) struct WidthStore {
     pub(super) hits: u32,
     pub(super) misses: u32,
     pub(super) counted: bool,
-    refusals: [u32; 9 * 16],
+    refusals: Option<Box<[u32; 9 * 16]>>,
 }
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<WidthStore>() <= 48);
 
 impl Default for WidthStore {
     fn default() -> Self {
@@ -58,7 +61,7 @@ impl Default for WidthStore {
             hits: 0,
             misses: 0,
             counted: false,
-            refusals: [0; 9 * 16],
+            refusals: None,
         }
     }
 }
@@ -91,14 +94,17 @@ impl WidthStore {
     pub(super) fn reset_stats(&mut self) {
         self.hits = 0;
         self.misses = 0;
-        if self.counted {
-            self.refusals = [0; 9 * 16];
-        }
+        self.refusals = if self.counted {
+            Some(Box::new([0; 9 * 16]))
+        } else {
+            None
+        };
     }
 
     pub(super) fn note_refusal(&mut self, kind: u8, reason: Reason) {
         if self.counted {
-            self.refusals[kind as usize * 16 + reason as usize] += 1;
+            let refusals = self.refusals.get_or_insert_with(|| Box::new([0; 9 * 16]));
+            refusals[kind as usize * 16 + reason as usize] += 1;
         }
     }
 
@@ -115,7 +121,11 @@ impl WidthStore {
             "Cell",
         ];
         let mut out = String::from("{");
-        for (kind, chunk) in self.refusals.chunks(16).enumerate() {
+        let Some(refusals) = self.refusals.as_deref() else {
+            out.push('}');
+            return out;
+        };
+        for (kind, chunk) in refusals.chunks(16).enumerate() {
             for (index, &count) in chunk.iter().enumerate() {
                 if count == 0 {
                     continue;

@@ -45,6 +45,13 @@ pub static DEFAULT_META: BoxMetadata = BoxMetadata {
 const _: () = assert!(size_of::<StyleId>() == 4);
 const _: () = assert!(size_of::<BoxNode>() == 32);
 
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<BoxMetadata>() <= 32);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<PseudoSource>() <= 16);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<TextSlice>() <= 16);
+
 /// Structural role of a box in the CSS box tree.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[repr(u8)]
