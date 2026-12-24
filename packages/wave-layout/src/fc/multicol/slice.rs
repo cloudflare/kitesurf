@@ -14,6 +14,7 @@ use crate::geometry::{ceil_to_layout_unit, Direction, PhysicalEdges, PhysicalRec
 use crate::style_extract::{
     BoxSizing, BoxStyle, BreakValue, DisplayMode, OverflowMode, PositionKind,
 };
+use crate::sort::stable_by;
 use crate::FragmentId;
 
 use super::{starts_column, EPS, MAX_COLUMNS};
@@ -429,17 +430,19 @@ fn is_monolithic(kind: BoxKind, style: &BoxStyle) -> bool {
 }
 
 pub(super) fn sort_breaks(breaks: &mut Breaks) {
-    breaks.cuts.sort_by(f32::total_cmp);
+    let mut total = |a: &f32, b: &f32| a.total_cmp(b);
+    stable_by(&mut breaks.cuts, &mut total);
     breaks.cuts.dedup_by(|a, b| (*a - *b).abs() < EPS);
-    breaks.forced.sort_by(f32::total_cmp);
+    stable_by(&mut breaks.forced, &mut total);
     breaks.forced.dedup_by(|a, b| (*a - *b).abs() < EPS);
-    breaks.avoid_before.sort_by(f32::total_cmp);
+    stable_by(&mut breaks.avoid_before, &mut total);
     breaks.avoid_before.dedup_by(|a, b| (*a - *b).abs() < EPS);
-    breaks.edges.sort_by(|a, b| a.0.total_cmp(&b.0));
-    breaks.glued.sort_by(f32::total_cmp);
-    breaks.content_ends.sort_by(f32::total_cmp);
-    breaks.bottoms.sort_by(f32::total_cmp);
-    breaks.margins.sort_by(|a, b| a.0.total_cmp(&b.0));
+    stable_by(&mut breaks.glued, &mut total);
+    stable_by(&mut breaks.content_ends, &mut total);
+    stable_by(&mut breaks.bottoms, &mut total);
+    let mut pair = |a: &(f32, f32), b: &(f32, f32)| a.0.total_cmp(&b.0);
+    stable_by(&mut breaks.edges, &mut pair);
+    stable_by(&mut breaks.margins, &mut pair);
 }
 
 /// Where the rows of a table are, in order, with the space around them left out.
@@ -483,7 +486,7 @@ fn note_row_spacing(
 ) -> Option<f32> {
     let mut spans = Vec::new();
     row_spans(boxes, tree, id, top, axis, &mut spans);
-    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    stable_by(&mut spans, &mut |a: &(f32, f32), b: &(f32, f32)| a.0.total_cmp(&b.0));
     let (first, last) = (spans.first()?.0, spans.last()?.1);
     if first > top + EPS {
         breaks.edges.push((top, first));
@@ -567,7 +570,7 @@ fn note_rows(
             }
         }
     }
-    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    stable_by(&mut spans, &mut |a: &(f32, f32), b: &(f32, f32)| a.0.total_cmp(&b.0));
     let &(first, mut last) = spans.first()?;
     for &(start, end) in &spans {
         breaks.note_margin(Some(last), start);

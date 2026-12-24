@@ -15,6 +15,7 @@ use crate::geometry::{Direction, IntrinsicSizes, PhysicalEdges, PhysicalRect, Wr
 use crate::style_extract::{
     BorderCollapse, BoxSizing, BoxStyle, LengthPctAuto, TableLayoutMode, VerticalAlign,
 };
+use crate::sort::stable_by;
 use crate::sweep::record::{BlockRecord, NO_BASELINE, RECORD_ANONYMOUS, RECORD_POSITIONED};
 use crate::sweep::width_store;
 use crate::sweep::table::{
@@ -673,7 +674,9 @@ fn emit(
     let order = &mut scratch.order;
     order.clear();
     order.extend(0..parts.items.len());
-    order.sort_by_key(|&i| copy_at(&parts.order, i, usize::MAX));
+    stable_by(order, &mut |a: &usize, b: &usize| {
+        copy_at(&parts.order, *a, usize::MAX).cmp(&copy_at(&parts.order, *b, usize::MAX))
+    });
     let table_node = sweep.records.blocks.get(table).map(|b| b.node);
     let rects = &out.rects;
     let index = &mut scratch.index;

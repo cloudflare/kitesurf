@@ -12,6 +12,7 @@ use ::style::properties::OwnedPropertyDeclarationId;
 use stylo_atoms::Atom;
 use wave_dom::flat_tree;
 use wave_dom::{Document, NodeId};
+use wave_layout::sort::stable_by;
 
 use crate::wave_doc::count_visits;
 
@@ -406,7 +407,7 @@ pub(crate) fn collect_animation_events(
     }
 
     *prev = next;
-    ordered.sort_by_key(|(order, _)| *order);
+    stable_by(&mut ordered, &mut |a: &(EventOrder, AnimationEvent), b: &(EventOrder, AnimationEvent)| a.0.cmp(&b.0));
     out.extend(ordered.into_iter().map(|(_, event)| event));
 }
 

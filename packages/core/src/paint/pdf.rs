@@ -12,6 +12,7 @@ mod page_plan;
 use wave_dom::NodeId;
 use wave_layout::box_tree::BoxKind;
 use wave_layout::geometry::PhysicalRect;
+use wave_layout::sort::stable_by;
 use wave_layout::style_extract::DisplayMode;
 use wave_layout::view::{LayoutView, Piece};
 
@@ -293,7 +294,7 @@ fn collect_break_intents(doc: &WaveDoc) -> (Vec<f32>, Vec<(f32, f32)>) {
             avoid.push((top, bot));
         }
     }
-    forced.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    stable_by(&mut forced, &mut |a: &f32, b: &f32| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     forced.dedup_by(|a, b| (*a - *b).abs() < 0.5);
     (forced, avoid)
 }
@@ -394,7 +395,7 @@ fn collect_orphan_guards(doc: &WaveDoc) -> Vec<(f32, f32)> {
 fn merge_break_intervals(ranges: &[(f32, f32)]) -> Vec<(f32, f32)> {
     const EPSILON: f32 = 0.25;
     let mut filtered: Vec<(f32, f32)> = ranges.iter().copied().filter(|&(t, b)| b > t).collect();
-    filtered.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
+    stable_by(&mut filtered, &mut |a: &(f32, f32), b: &(f32, f32)| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
     let mut out: Vec<(f32, f32)> = Vec::with_capacity(filtered.len());
     for (t, b) in filtered {
         if let Some(last) = out.last_mut() {

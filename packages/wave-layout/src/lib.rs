@@ -30,6 +30,7 @@ pub mod restyle;
 pub mod round_grid;
 #[cfg(test)]
 mod sibling_visits;
+pub mod sort;
 pub mod style_extract;
 pub mod sweep;
 pub mod child_index;

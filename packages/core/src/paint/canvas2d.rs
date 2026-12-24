@@ -36,6 +36,8 @@ use vello_cpu::{
     filter_effects::{EdgeMode, Filter, FilterPrimitive},
 };
 
+use wave_layout::sort::stable_by;
+
 use crate::paint::canvas_svg::{SvgKey, SvgSource, SvgView};
 use crate::paint::screenshot::encode_png;
 use crate::resources::fonts::with_wave_font_registry;
@@ -3352,7 +3354,9 @@ fn text_clusters(
     }
     // Visual order makes the advance of one cluster the distance to the next
     // pen position, which is where kerning shows up.
-    clusters.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(core::cmp::Ordering::Equal));
+    stable_by(&mut clusters, &mut |a: &TextCluster, b: &TextCluster| {
+        a.x.partial_cmp(&b.x).unwrap_or(core::cmp::Ordering::Equal)
+    });
     for i in 0..clusters.len() {
         let base_width = match clusters.get(i + 1) {
             Some(next) => next.x - clusters[i].x,
@@ -3387,7 +3391,7 @@ fn text_clusters(
         }
     }
     // Callers and the JavaScript side index the text in logical order.
-    clusters.sort_by_key(|cluster| cluster.start);
+    stable_by(&mut clusters, &mut |a: &TextCluster, b: &TextCluster| a.start.cmp(&b.start));
     clusters
 }
 

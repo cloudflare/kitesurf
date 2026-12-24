@@ -19,6 +19,7 @@ use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::ConstraintSpace;
 use wave_dom::Document;
 use crate::geometry::{LogicalPoint, LogicalRect, LogicalSize, PhysicalRect, PhysicalSize};
+use crate::sort::stable_by;
 use crate::style_extract::{
     BorderCollapse, BoxStyle, DisplayMode, FloatSide, LengthPctAuto, PositionKind, TableLayoutMode,
 };
@@ -843,7 +844,9 @@ fn measure_columns(
             singles.push(idx);
         }
     }
-    spanning.sort_by_key(|&idx| input.cells[idx].col_span);
+    stable_by(spanning, &mut |a: &usize, b: &usize| {
+        input.cells[*a].col_span.cmp(&input.cells[*b].col_span)
+    });
     for &idx in singles.iter().chain(spanning.iter()) {
         let cell = &input.cells[idx];
         let cs = sizes.style(cell.item);
