@@ -112,18 +112,34 @@ impl Addition {
     };
 }
 
+const NO_SLOT: u32 = u32::MAX;
+
+#[inline(always)]
+fn pack_slot(slot: Option<PropSlot>) -> u32 {
+    let Some(slot) = slot else { return NO_SLOT };
+    u32::from(slot.offset) | (u32::from(slot.flags.0) << 16)
+}
+
+#[inline(always)]
+fn unpack_slot(packed: u32) -> Option<PropSlot> {
+    (packed != NO_SLOT).then_some(PropSlot {
+        offset: packed as u16,
+        flags: crate::shape::PropertyFlags((packed >> 16) as u8),
+    })
+}
+
 /// Where a shape has a property, if at all. A shape never changes and no other one gets its
 /// number, so unlike everything else here this never becomes wrong.
 #[derive(Clone, Copy)]
 pub(super) struct Place {
     pub(super) subject: u64,
-    slot: Option<PropSlot>,
+    slot: u32,
 }
 
 impl Place {
     const EMPTY: Self = Self {
         subject: 0,
-        slot: None,
+        slot: NO_SLOT,
     };
 }
 
@@ -259,26 +275,59 @@ pub(super) fn index_of(id: u32, atom: Atom) -> usize {
 
 /// Finds a property of a shape. A site that has met more shapes than it can hold asks this
 /// every time, and searching the shape itself takes several times as long.
-#[inline]
-pub(crate) fn place(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot> {
+#[inline(never)]
+fn place_packed(vm: &mut Vm, shape: ShapeId, atom: Atom) -> u32 {
     if !shape.is_dynamic() {
-        return None;
+        return NO_SLOT;
     }
     let subject = subject(shape.0, atom);
     let index = index_of(shape.0, atom) & !1;
     if let Some(places) = vm.proto_cache.places.as_deref() {
-        for way in [index, index ^ 1] {
-            let known = places[way];
-            if known.subject == subject {
-                return known.slot;
-            }
+        let first = places[index];
+        if first.subject == subject {
+            return first.slot;
+        }
+        let second = places[index ^ 1];
+        if second.subject == subject {
+            return second.slot;
         }
     }
-    let slot = vm.heap.shapes.lookup(shape, atom);
+    place_miss(vm, shape, atom, subject, index)
+}
+
+#[cold]
+#[inline(never)]
+fn place_miss(vm: &mut Vm, shape: ShapeId, atom: Atom, subject: u64, index: usize) -> u32 {
+    let slot = pack_slot(vm.heap.shapes.lookup(shape, atom));
     let places = table::<Place, ENTRIES>(&mut vm.proto_cache.places, Place::EMPTY);
-    places[index ^ 1] = places[index];
+    let prev = places[index].subject;
+    if prev != 0 && prev != subject {
+        places[index ^ 1] = places[index];
+    }
     places[index] = Place { subject, slot };
     slot
+}
+
+#[inline(always)]
+pub(crate) fn place(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot> {
+    unpack_slot(place_packed(vm, shape, atom))
+}
+
+#[inline(always)]
+pub(crate) fn probe_place(vm: &Vm, shape: ShapeId, atom: Atom) -> Option<Option<PropSlot>> {
+    if !shape.is_dynamic() {
+        return Some(None);
+    }
+    let places = vm.proto_cache.places.as_deref()?;
+    let subject = subject(shape.0, atom);
+    let index = index_of(shape.0, atom) & !1;
+    for way in [index, index ^ 1] {
+        let known = places[way];
+        if known.subject == subject {
+            return Some(unpack_slot(known.slot));
+        }
+    }
+    None
 }
 
 #[inline(never)]
@@ -521,7 +570,7 @@ fn probe_or_search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
 
 #[inline(never)]
 fn search_value(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
-    match search(vm, start, atom) {
+    match search_after_entries_miss(vm, start, atom) {
         Some(Found::Data(value)) => value,
         _ => Value::EMPTY,
     }
@@ -532,6 +581,11 @@ fn search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Found> {
     if let Some(value) = probe::<Value, ENTRIES>(vm, &vm.proto_cache.entries, start, atom) {
         return Some(Found::Data(value));
     }
+    search_after_entries_miss(vm, start, atom)
+}
+
+#[inline(never)]
+fn search_after_entries_miss(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Found> {
     if let Some(accessor) = probe::<Accessor, ACCESSORS>(vm, &vm.proto_cache.accessors, start, atom)
     {
         return Some(Found::Accessor(accessor));

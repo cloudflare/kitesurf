@@ -37,12 +37,12 @@ fn slot_for_raw(vm: &Vm, raw: u32) -> Option<u32> {
     }
 }
 
-fn register_open(vm: &mut Vm, raw: u32, slot: u32) {
+fn register_open_in(open_by_upval: &mut Vec<u32>, raw: u32, slot: u32) {
     let index = raw as usize;
-    if vm.open_by_upval.len() <= index {
-        vm.open_by_upval.resize(index + 1, CLOSED_SLOT);
+    if open_by_upval.len() <= index {
+        open_by_upval.resize(index + 1, CLOSED_SLOT);
     }
-    vm.open_by_upval[index] = slot;
+    open_by_upval[index] = slot;
 }
 
 /// Adds an open cell where the order by register puts it. Recursion can leave thousands open,
@@ -50,21 +50,95 @@ fn register_open(vm: &mut Vm, raw: u32, slot: u32) {
 fn insert_open(vm: &mut Vm, at: usize, entry: OpenUpvalue) {
     vm.open_upvals.insert(at, entry);
     vm.open_upvals_top = vm.open_upvals_top.max(entry.slot.saturating_add(1));
-    register_open(vm, entry.upval.raw(), entry.slot);
+    register_open_in(&mut vm.open_by_upval, entry.upval.raw(), entry.slot);
+}
+
+fn insert_open_in(
+    upvalues: &mut crate::heap::Arena<UpvalueCell>,
+    open_upvals: &mut Vec<OpenUpvalue>,
+    open_upvals_top: &mut u32,
+    open_by_upval: &mut Vec<u32>,
+    at: usize,
+    slot: u32,
+) -> UpvalId {
+    let upval = UpvalId::new(upvalues.alloc_id(UpvalueCell::open_at(slot)));
+    open_upvals.insert(at, OpenUpvalue { upval, slot });
+    *open_upvals_top = (*open_upvals_top).max(slot.saturating_add(1));
+    register_open_in(open_by_upval, upval.raw(), slot);
+    upval
+}
+
+#[inline(always)]
+fn capture_upvalue_in(
+    upvalues: &mut crate::heap::Arena<UpvalueCell>,
+    open_upvals: &mut Vec<OpenUpvalue>,
+    open_upvals_top: &mut u32,
+    open_by_upval: &mut Vec<u32>,
+    slot: u32,
+) -> UpvalId {
+    if open_upvals.last().is_some_and(|last| slot <= last.slot) {
+        let len = open_upvals.len();
+        let floor = len.saturating_sub(4);
+        let mut index = len;
+        while index > floor {
+            index -= 1;
+            let entry = open_upvals[index];
+            if entry.slot == slot {
+                return entry.upval;
+            }
+            if entry.slot < slot {
+                return insert_open_in(
+                    upvalues,
+                    open_upvals,
+                    open_upvals_top,
+                    open_by_upval,
+                    index + 1,
+                    slot,
+                );
+            }
+        }
+        return capture_upvalue_search(upvalues, open_upvals, open_upvals_top, open_by_upval, slot);
+    }
+    let upval = UpvalId::new(upvalues.alloc_id(UpvalueCell::open_at(slot)));
+    open_upvals.push(OpenUpvalue { upval, slot });
+    *open_upvals_top = slot.saturating_add(1);
+    register_open_in(open_by_upval, upval.raw(), slot);
+    upval
+}
+
+#[cold]
+#[inline(never)]
+fn capture_upvalue_search(
+    upvalues: &mut crate::heap::Arena<UpvalueCell>,
+    open_upvals: &mut Vec<OpenUpvalue>,
+    open_upvals_top: &mut u32,
+    open_by_upval: &mut Vec<u32>,
+    slot: u32,
+) -> UpvalId {
+    let at = match open_upvals.binary_search_by_key(&slot, |entry| entry.slot) {
+        Ok(found) => return open_upvals[found].upval,
+        Err(at) => at,
+    };
+    insert_open_in(
+        upvalues,
+        open_upvals,
+        open_upvals_top,
+        open_by_upval,
+        at,
+        slot,
+    )
 }
 
 /// Captures register `slot`, reusing an existing open cell when present.
+/// Top-frame captures hit the tail scan instead of binary search.
 pub(crate) fn capture_upvalue(vm: &mut Vm, slot: u32) -> UpvalId {
-    let at = match vm
-        .open_upvals
-        .binary_search_by_key(&slot, |entry| entry.slot)
-    {
-        Ok(found) => return vm.open_upvals[found].upval,
-        Err(at) => at,
-    };
-    let upval = vm.heap.alloc_upvalue(UpvalueCell::open_at(slot));
-    insert_open(vm, at, OpenUpvalue { upval, slot });
-    upval
+    capture_upvalue_in(
+        &mut vm.heap.upvalues,
+        &mut vm.open_upvals,
+        &mut vm.open_upvals_top,
+        &mut vm.open_by_upval,
+        slot,
+    )
 }
 
 fn read_cell_opt(vm: &Vm, upval: UpvalId) -> Option<Value> {
@@ -303,18 +377,53 @@ pub(crate) fn create_closure(
         .ok_or_else(|| {
             JsError::new(ErrorKind::InternalError, "closure child index out of range")
         })?;
-    let body = resident_body(vm, chunk)?;
-    let (flags, count) = (body.flags, body.upvalues.len());
+    if vm
+        .chunks
+        .get(chunk)
+        .and_then(crate::compiler::bytecode::Chunk::as_resident)
+        .is_none()
+    {
+        vm.ensure_resident(chunk)?;
+    }
+    let parent_payload = vm.heap.header(frame.closure).payload as u32;
+    let flags;
+    let upvalues = {
+        let body = vm
+            .chunks
+            .get(chunk)
+            .and_then(crate::compiler::bytecode::Chunk::as_resident)
+            .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))?;
+        let (body_flags, descriptors) = (body.flags, body.upvalues.as_slice());
+        flags = body_flags;
+        let mut upvalues = vm.heap.spare_lists.take(descriptors.len());
+        if !descriptors.is_empty() {
+            let parent_upvals = vm
+                .heap
+                .closures
+                .get_raw(parent_payload)
+                .map(|data| data.upvalues.as_slice());
+            for &descriptor in descriptors {
+                if descriptor.is_local {
+                    let slot = frame.reg_base.saturating_add(u32::from(descriptor.index));
+                    upvalues.push(capture_upvalue_in(
+                        &mut vm.heap.upvalues,
+                        &mut vm.open_upvals,
+                        &mut vm.open_upvals_top,
+                        &mut vm.open_by_upval,
+                        slot,
+                    ));
+                } else if let Some(&upval) =
+                    parent_upvals.and_then(|list| list.get(usize::from(descriptor.index)))
+                {
+                    upvalues.push(upval);
+                }
+            }
+        }
+        upvalues
+    };
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = special_proto(vm, flags).or(vm.intrinsics.function_proto);
     header.flags |= crate::heap::FLAG_CALLABLE;
-    let mut upvalues = vm.heap.spare_lists.take(count);
-    for index in 0..count {
-        let descriptor = resident_body(vm, chunk)?.upvalues[index];
-        if let Some(upval) = resolve_upvalue(vm, frame_index, frame.reg_base, descriptor) {
-            upvalues.push(upval);
-        }
-    }
     let home = if flags.has(ChunkFlags::ARROW) {
         closure_home(vm, frame.closure)
     } else {
@@ -531,11 +640,13 @@ pub(crate) fn observe_closure_meta(
 
 /// Until something looks for one of these names, the object only seems to lack it. An answer
 /// cached for its shape would then come from a prototype instead.
+#[inline(always)]
 pub(super) fn creates_on_first_use(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
     creates_on_first_use_flags(vm, header.kind, header.flags, atom)
 }
 
 /// The same check for a header whose kind and flags were read without a full `ObjHeader`.
+#[inline(always)]
 pub(super) fn creates_on_first_use_flags(
     vm: &Vm,
     kind: ObjectKind,
@@ -547,9 +658,15 @@ pub(super) fn creates_on_first_use_flags(
             flags & CLOSURE_META_FLAG == 0
                 && matches!(atom, Atom::LENGTH | Atom::NAME | Atom::PROTOTYPE)
         }
-        ObjectKind::BoxedString => atom_index(vm, atom).is_some(),
+        ObjectKind::BoxedString => creates_boxed_string_index(vm, atom),
         _ => false,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn creates_boxed_string_index(vm: &Vm, atom: Atom) -> bool {
+    atom_index(vm, atom).is_some()
 }
 
 fn define_plain_property(
