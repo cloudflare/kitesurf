@@ -31,9 +31,10 @@ const RECORD_BIT: u32 = 1 << 31;
 
 /// The records of one page with the style table and node index that read them.
 pub struct RecordRead<'a> {
+    pub(crate) doc: &'a Document,
     pub(crate) records: &'a Records,
-    pub(crate) styles: ReadStyles<'a>,
-    pub(crate) index: NodeIndex,
+    pub(crate) styles: &'a ReadStyles,
+    pub(crate) index: &'a NodeIndex,
 }
 
 #[derive(Clone, Copy)]
@@ -289,8 +290,15 @@ impl LayoutEngine {
     /// The records of the last layout, with the tables that read them. None when the old
     /// layout owns the page.
     pub fn record_read<'a>(&'a self, doc: &'a Document) -> Option<RecordRead<'a>> {
-        let layout = self.records.as_deref()?;
-        Some(RecordRead::of(layout, doc))
+        let records = self.records.as_deref()?.read_records();
+        let index = self.record_index.get_or_init(|| NodeIndex::build(records));
+        let styles = self.record_styles.get_or_init(|| ReadStyles::new(records));
+        Some(RecordRead {
+            doc,
+            records,
+            styles,
+            index,
+        })
     }
 
     pub fn view(&self) -> LayoutView<'_> {
@@ -307,8 +315,7 @@ impl LayoutEngine {
     /// Run `f` with a view over the last layout, backed by sweep records when no fragments exist.
     pub fn with_view<R>(&self, doc: &Document, f: impl FnOnce(LayoutView<'_>) -> R) -> R {
         if self.fragments().root().is_none() {
-            if let Some(layout) = self.records.as_deref() {
-                let read = RecordRead::of(layout, doc);
+            if let Some(read) = self.record_read(doc) {
                 let source = read.source();
                 return f(LayoutView::from_records(&source, self));
             }

@@ -4,10 +4,13 @@
 
 //! Geometry answers read from the sweep's records, beside the old FragmentTree answers.
 
+use std::cell::OnceCell;
 use std::mem::size_of;
+use std::sync::Arc;
 
 use smallvec::SmallVec;
 use style::selector_parser::PseudoElement;
+use wave_dom::element::ElementData;
 use wave_dom::{Document, NodeId};
 
 use super::flow::resolve_in;
@@ -15,14 +18,15 @@ use super::record::{
     BlockRecord, Chunks, Origin, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_ATOMIC,
     RECORD_BEFORE, RECORD_DEAD, RECORD_FLOATED, RECORD_POSITIONED,
 };
-use super::styles::Styles;
 use super::walk::Records;
 use crate::box_tree::{is_inline_level_box, BoxKind, PseudoSource};
 use crate::fc::block::resolve_edges;
 use crate::fragment::{inset_rect, FragmentTree};
 use crate::FragmentId;
 use crate::geometry::{Direction, PhysicalEdges, PhysicalPoint, PhysicalRect, WritingMode};
-use crate::style_extract::{extract_box_style, BoxStyle, DisplayMode, FloatSide, PositionKind};
+use crate::style_extract::{
+    extract_box_style, AlignValue, BoxStyle, DisplayMode, FloatSide, PositionKind,
+};
 use crate::view::{Edges, Rounded};
 
 const EMPTY: u32 = u32::MAX;
@@ -87,6 +91,7 @@ impl Placement {
 }
 
 /// Node to record, in an open-addressed table keyed by the record's node.
+#[derive(Debug)]
 pub(crate) struct NodeIndex {
     slots: Vec<u32>,
     len: u32,
@@ -99,7 +104,7 @@ impl NodeIndex {
         value as usize
     }
 
-    pub(super) fn build(records: &Records) -> Self {
+    pub(crate) fn build(records: &Records) -> Self {
         let count = records.blocks.len() as usize;
         let capacity = if count == 0 {
             0
@@ -178,67 +183,47 @@ impl NodeIndex {
     }
 }
 
-impl<'a> crate::view::RecordRead<'a> {
-    /// Build the style table and node index that read the records of `layout`.
-    pub(crate) fn of(layout: &'a super::RecordLayout, doc: &'a Document) -> Self {
-        let records = &layout.records;
-        Self {
-            records,
-            styles: ReadStyles::new(Styles::new(doc), doc, records),
-            index: NodeIndex::build(records),
-        }
+impl super::RecordLayout {
+    /// The block records of this layout, for the readers over them.
+    pub(crate) fn read_records(&self) -> &Records {
+        &self.records
     }
 }
 
-/// A style id that points into `ReadStyles::extra` rather than the sweep's table.
-const EXTRA: u32 = 1 << 31;
-
-/// The sweep's style table with one style per block record.
-pub(crate) struct ReadStyles<'a> {
-    styles: Styles<'a>,
-    ids: Vec<u32>,
-    extra: Vec<BoxStyle>,
+/// The sweep's style table with one style per block record, filled on demand.
+#[derive(Debug)]
+pub(crate) struct ReadStyles {
+    slots: Vec<OnceCell<Option<Arc<BoxStyle>>>>,
 }
 
-impl<'a> ReadStyles<'a> {
-    pub(super) fn new(mut styles: Styles<'a>, doc: &Document, records: &Records) -> Self {
-        let mut ids = vec![u32::MAX; records.blocks.len() as usize];
-        for (id, block) in records.blocks.live() {
-            if let Some(el) = doc.element(block.node) {
-                if let Some(style) = styles.of(el) {
-                    ids[id as usize] = style;
-                }
-            }
-        }
-        let mut read = Self {
-            styles,
-            ids,
-            extra: Vec::new(),
-        };
-        let mut progress = true;
-        while progress {
-            progress = false;
-            for (id, block) in records.blocks.live() {
-                if read.ids[id as usize] != u32::MAX {
-                    continue;
-                }
-                let style = read.missing_style(doc, block);
-                if let Some(style) = style {
-                    read.ids[id as usize] = read.push_extra(style);
-                    progress = true;
-                }
-            }
-        }
-        read
+impl ReadStyles {
+    pub(crate) fn new(records: &Records) -> Self {
+        let mut slots = Vec::with_capacity(records.blocks.len() as usize);
+        slots.resize_with(records.blocks.len() as usize, OnceCell::new);
+        Self { slots }
     }
 
-    fn push_extra(&mut self, style: BoxStyle) -> u32 {
-        let id = EXTRA | self.extra.len() as u32;
-        self.extra.push(style);
-        id
+    pub(super) fn style<'s>(
+        &'s self,
+        doc: &Document,
+        records: &Records,
+        record: u32,
+    ) -> Option<&'s BoxStyle> {
+        let slot = self.slots.get(record as usize)?;
+        slot.get_or_init(|| self.compute(doc, records, record))
+            .as_deref()
     }
 
-    fn missing_style(&self, doc: &Document, block: &BlockRecord) -> Option<BoxStyle> {
+    fn compute(&self, doc: &Document, records: &Records, record: u32) -> Option<Arc<BoxStyle>> {
+        let block = records.blocks.get(record)?;
+        if block.flags & RECORD_DEAD != 0 {
+            return None;
+        }
+        if let Some(el) = doc.element(block.node) {
+            if let Some(style) = element_style(el) {
+                return Some(style);
+            }
+        }
         if block.flags & (RECORD_BEFORE | RECORD_AFTER) != 0 {
             let pseudo = if block.flags & RECORD_BEFORE != 0 {
                 PseudoElement::Before
@@ -246,60 +231,65 @@ impl<'a> ReadStyles<'a> {
                 PseudoElement::After
             };
             let computed = doc.probe_pseudo_style(block.node, pseudo)?;
-            return Some(extract_box_style(&computed));
+            return Some(Arc::new(extract_box_style(&computed)));
         }
         if block.flags & RECORD_ANONYMOUS != 0 {
-            let parent = self.style(block.parent)?;
-            return Some(BoxStyle::inherited_for_anonymous(
+            let parent = self.style(doc, records, block.parent)?;
+            return Some(Arc::new(BoxStyle::inherited_for_anonymous(
                 parent,
                 DisplayMode::Block,
-            ));
+            )));
         }
         if doc.element(block.node).is_none() && doc.text(block.node).is_some() {
-            let parent = self.style(block.parent)?;
-            return Some(text_style(parent));
+            let parent = self.style(doc, records, block.parent)?;
+            return Some(Arc::new(text_style(parent)));
         }
         None
     }
 
-    pub(crate) fn doc(&self) -> &'a Document {
-        self.styles.doc()
-    }
-
-    pub(super) fn style(&self, record: u32) -> Option<&BoxStyle> {
-        let id = *self.ids.get(record as usize)?;
-        if id == u32::MAX {
-            return None;
-        }
-        if id & EXTRA != 0 {
-            return self.extra.get((id & !EXTRA) as usize);
-        }
-        Some(&self.styles.get(id).style)
-    }
-
-    pub(super) fn style_index(&self, record: u32) -> Option<usize> {
-        let id = *self.ids.get(record as usize)?;
-        if id == u32::MAX {
-            return None;
-        }
-        Some(if id & EXTRA != 0 {
-            self.styles.len() + (id & !EXTRA) as usize
-        } else {
-            id as usize
-        })
+    pub(super) fn style_index(
+        &self,
+        doc: &Document,
+        records: &Records,
+        record: u32,
+    ) -> Option<usize> {
+        self.style(doc, records, record)?;
+        Some(record as usize)
     }
 
     pub(super) fn style_count(&self) -> usize {
-        self.styles.len() + self.extra.len()
+        self.slots.len()
     }
 
-    pub(super) fn style_at(&self, index: usize) -> Option<&BoxStyle> {
-        if index < self.styles.len() {
-            Some(&self.styles.get(index as u32).style)
-        } else {
-            self.extra.get(index - self.styles.len())
+    pub(super) fn style_at<'s>(
+        &'s self,
+        doc: &Document,
+        records: &Records,
+        index: usize,
+    ) -> Option<&'s BoxStyle> {
+        u32::try_from(index)
+            .ok()
+            .and_then(|record| self.style(doc, records, record))
+    }
+}
+
+/// The sweep's style of one element, extracted the way the layout table makes it.
+fn element_style(el: &ElementData) -> Option<Arc<BoxStyle>> {
+    let data = el.stylo_data.borrow();
+    let computed = data.styles.get_primary()?;
+    let mut style = Arc::new(extract_box_style(computed));
+    let flows = !matches!(
+        style.display,
+        DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid
+    );
+    if flows && el.ns.is_html() && &*el.local_name == "button" {
+        let style = Arc::make_mut(&mut style);
+        style.rare_mut().align_content = AlignValue::Center;
+        if let Some(rare) = style.rare.as_mut().filter(|rare| rare.align_content_unsafe) {
+            Arc::make_mut(rare).align_content_unsafe = false;
         }
     }
+    Some(style)
 }
 
 fn text_style(base: &BoxStyle) -> BoxStyle {
@@ -316,7 +306,7 @@ fn text_style(base: &BoxStyle) -> BoxStyle {
 #[derive(Clone, Copy)]
 pub(crate) struct RecordView<'a> {
     pub(super) doc: &'a Document,
-    styles: &'a ReadStyles<'a>,
+    styles: &'a ReadStyles,
     pub(super) records: &'a Records,
     pub(super) index: &'a NodeIndex,
     fragments: Option<&'a FragmentTree>,
@@ -325,7 +315,7 @@ pub(crate) struct RecordView<'a> {
 impl<'a> RecordView<'a> {
     pub(crate) fn new(
         doc: &'a Document,
-        styles: &'a ReadStyles<'a>,
+        styles: &'a ReadStyles,
         records: &'a Records,
         index: &'a NodeIndex,
         fragments: Option<&'a FragmentTree>,
@@ -358,7 +348,7 @@ impl<'a> RecordView<'a> {
     }
 
     pub(crate) fn style(&self, record: u32) -> Option<&'a BoxStyle> {
-        self.styles.style(record)
+        self.styles.style(self.doc, self.records, record)
     }
 
     /// The box style of a record piece, from the style table.
@@ -374,15 +364,15 @@ impl<'a> RecordView<'a> {
     }
 
     pub(super) fn style_index(&self, record: u32) -> Option<usize> {
-        self.styles.style_index(record)
+        self.styles.style_index(self.doc, self.records, record)
     }
 
     pub(super) fn style_count(&self) -> usize {
         self.styles.style_count()
     }
 
-    pub(super) fn style_at(&self, index: usize) -> Option<&BoxStyle> {
-        self.styles.style_at(index)
+    pub(super) fn style_at(&self, index: usize) -> Option<&'a BoxStyle> {
+        self.styles.style_at(self.doc, self.records, index)
     }
 
     pub(crate) fn first_piece(&self, node: NodeId) -> Option<RecordPiece> {

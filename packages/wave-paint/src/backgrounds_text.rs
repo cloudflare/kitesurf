@@ -704,7 +704,7 @@ pub fn paint_line_boxes<S: PaintSink>(
     );
 }
 
-/// Convert a record line's items to the line items paint reads, dropping atomics.
+/// Convert a record line's items to the line items paint reads.
 fn record_line_items(
     record: wave_layout::view::ViewLines,
 ) -> (Vec<(LineBox, Vec<LineItem>)>, Vec<FragmentGlyph>) {
@@ -713,10 +713,13 @@ fn record_line_items(
         .lines
         .into_iter()
         .map(|line| {
-            let items = line.items.into_iter().filter_map(view_item).collect();
+            let items = line.items.into_iter().map(view_item).collect();
             let line_box = LineBox {
                 rect: line.rect,
                 baseline: line.baseline,
+                ascent: line.ascent,
+                descent: line.descent,
+                central_baseline: line.central_baseline,
                 ..Default::default()
             };
             (line_box, items)
@@ -725,8 +728,8 @@ fn record_line_items(
     (lines, glyphs)
 }
 
-fn view_item(item: ViewItem) -> Option<LineItem> {
-    Some(match item {
+fn view_item(item: ViewItem) -> LineItem {
+    match item {
         ViewItem::TextRun {
             node,
             generated_by,
@@ -775,8 +778,12 @@ fn view_item(item: ViewItem) -> Option<LineItem> {
             cut_end,
             before,
         },
-        ViewItem::Atomic { .. } => return None,
-    })
+        ViewItem::Atomic { piece, x, y } => LineItem::AtomicBox {
+            fragment_id: piece.into(),
+            x,
+            y,
+        },
+    }
 }
 
 /// Paint line boxes with document-backed per-run colors, decorations, and spans.

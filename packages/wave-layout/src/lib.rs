@@ -61,6 +61,7 @@ use crate::fc::LayoutCtx;
 use crate::fragment::{Fragment, FragmentInit, FragmentPayload, FragmentTree, LayoutCache, LineItem};
 use crate::geometry::{Direction, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
 use crate::query::{Places, ScrollState};
+use crate::sweep::read::{NodeIndex, ReadStyles};
 
 const _: () = assert!(size_of::<BoxId>() == 4);
 const _: () = assert!(size_of::<Option<BoxId>>() == 4);
@@ -176,6 +177,10 @@ pub struct LayoutEngine {
     /// while `shaped_view` is set, which the page clears when the tree changes.
     evicted_inlines: Option<EvictedInlines>,
     places: OnceCell<Places>,
+    /// Node to record table over `records`, built once per layout pass.
+    record_index: OnceCell<NodeIndex>,
+    /// Lazy per-record style slots over `records`, filled on demand and kept for one layout.
+    record_styles: OnceCell<ReadStyles>,
     /// The sweep's records when it laid out the current page, or `None` for the old layout.
     records: Option<Box<sweep::RecordLayout>>,
     /// Whether pages lay out with the old engine only. The sweep is on by default.
@@ -708,6 +713,8 @@ impl LayoutEngine {
         self.shaped_view = None;
         self.print_dead_text = 0;
         self.places.take();
+        self.record_index.take();
+        self.record_styles.take();
         self.fragments.invalidate_child_index();
         let inputs = self.inputs(doc, text);
         let has_same_inputs = self.laid_out_with.as_ref() == Some(&inputs);

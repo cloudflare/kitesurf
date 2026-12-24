@@ -5,7 +5,7 @@
 //! Record answers for `LayoutView`: boxes, geometry, effects and scroll read from the sweep's
 //! records. A method that returns None leaves the question to the fragment answer.
 
-use wave_dom::NodeId;
+use wave_dom::{Document, NodeId};
 use wave_text::fonts::FontRegistry;
 
 use crate::box_tree::PseudoSource;
@@ -22,7 +22,7 @@ use crate::view::{Edges, RecordRead, Rounded};
 impl<'a> RecordRead<'a> {
     /// The readers over these records, borrowing the tables of `self`.
     pub fn source<'s>(&'s self) -> RecordSource<'s> {
-        RecordSource::new(self.records, &self.styles, &self.index)
+        RecordSource::new(self.doc, self.records, self.styles, self.index)
     }
 }
 
@@ -57,11 +57,11 @@ pub struct RecordSource<'a> {
 
 impl<'a> RecordSource<'a> {
     pub(crate) fn new(
+        doc: &'a Document,
         records: &'a Records,
-        styles: &'a ReadStyles<'a>,
+        styles: &'a ReadStyles,
         index: &'a NodeIndex,
     ) -> Self {
-        let doc = styles.doc();
         let view = RecordView::new(doc, styles, records, index, None);
         let transform = RecordTransform::new(doc, view, records, index);
         let scroll_view = ScrollView::without_text(doc, records, view);
