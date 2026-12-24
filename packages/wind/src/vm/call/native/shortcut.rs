@@ -5,7 +5,18 @@
 //! Numeric tags identifying built-in functions that take a shortcut in `vm::call::native`.
 //! Stored in the function header payload so replacing a method drops its shortcut automatically.
 
+use crate::heap::ObjectKind;
+
 use super::super::rounds::Method;
+
+macro_rules! miss {
+    ($value:expr) => {
+        match $value {
+            Some(value) => value,
+            None => return Value::EMPTY,
+        }
+    };
+}
 
 /// Names a built-in that calls treat in a special way. Its function object holds the number, so
 /// a page that replaces the method also gets rid of the shortcut.
@@ -90,10 +101,19 @@ impl Shortcut {
     pub(super) const OBJECT_ASSIGN: Self = Self(80);
     pub(super) const ARRAY_SLICE: Self = Self(81);
     pub(super) const ARRAY_CONCAT: Self = Self(82);
+    pub(super) const WEAK_SET_HAS: Self = Self(83);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
     pub(super) const fn round(method: Method) -> Self {
         Self(method.number())
     }
+}
+
+/// Reports whether cell words belong to `Function.prototype.call` or `apply`.
+/// Lets `push_closure_fast` skip frame and intrinsic loads for all other natives.
+#[inline(always)]
+pub(in crate::vm::call) fn is_forward_words(payload: u64, word: u64) -> bool {
+    (word >> 16) & 0xFF == ObjectKind::NativeFn as u64
+        && (payload >> 32) as u32 == Shortcut::FORWARD.0
 }

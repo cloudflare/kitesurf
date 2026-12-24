@@ -245,7 +245,8 @@ pub(crate) fn finish_method_call(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, a: u
     };
     let slot = caller.reg_base() as usize + usize::from(a);
     let callee = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
-    match super::call_known(vm, host, callee, a, decode_b(word), instr_pc, resume_pc) {
+    let site = super::pack_call_one(a, decode_b(word), resume_pc);
+    match super::call_known(vm, host, callee, site) {
         Ran::Done | Ran::Caught => Ran::Caught,
         Ran::Unhandled => Ran::Unhandled,
     }

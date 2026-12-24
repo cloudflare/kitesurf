@@ -53,51 +53,65 @@ pub(super) fn push_dense_run(
 const SHORT_ARRAY: u32 = 64;
 
 /// Joins a short array of strings and numbers, which needs no roots because it creates nothing
-/// but the result. `None` has done nothing, and leaves the rest to the complete function.
+/// but the result. `Value::EMPTY` leaves the rest to the complete function.
 #[inline(never)]
-pub(crate) fn join_plain(vm: &mut Vm, array: Value, separator: Value) -> Option<Value> {
-    let id = array.as_object()?;
-    let (word0, word1, word3) = vm.heap.array_header_words(id)?;
+pub(crate) fn join_plain(vm: &mut Vm, array: Value, separator: Value) -> Value {
+    let Some(id) = array.as_object() else {
+        return Value::EMPTY;
+    };
+    let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else {
+        return Value::EMPTY;
+    };
     if ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 || word0 as u32 != ShapeId::DENSE_ARRAY.0
     {
-        return None;
+        return Value::EMPTY;
     }
     let Some(elements) = ElementsId::from_raw(word1 as u32) else {
-        return (separator.is_undefined() || separator.is_string())
-            .then_some(Value::from_string(StringId::EMPTY));
+        return if separator.is_undefined() || separator.is_string() {
+            Value::from_string(StringId::EMPTY)
+        } else {
+            Value::EMPTY
+        };
     };
-    let kind = vm.heap.elements.get(elements)?;
+    let Some(kind) = vm.heap.elements.get(elements) else {
+        return Value::EMPTY;
+    };
     let len = kind.len();
     if len > SHORT_ARRAY {
-        return None;
+        return Value::EMPTY;
     }
     if let Some((result, written)) = vm.heap.strings.join_short_ascii(kind, separator) {
         if vm.fuel != u64::MAX {
             let work = u64::from(len) * ELEMENT_ACCESS_WORK + written as u64;
-            vm.charge_work(work).ok()?;
+            if vm.charge_work(work).is_err() {
+                return Value::EMPTY;
+            }
         }
-        return Some(Value::from_string(result));
+        return Value::from_string(result);
     }
     join_plain_builder(vm, id, len, separator)
 }
 
 #[inline(never)]
-fn join_plain_builder(vm: &mut Vm, id: ObjectId, len: u32, separator: Value) -> Option<Value> {
+fn join_plain_builder(vm: &mut Vm, id: ObjectId, len: u32, separator: Value) -> Value {
     let separator = if separator.is_undefined() {
         COMMA
     } else {
-        vm.heap.strings.text(separator.as_string()?)?
+        let Some(text) = separator.as_string().and_then(|s| vm.heap.strings.text(s)) else {
+            return Value::EMPTY;
+        };
+        text
     };
     let len = u64::from(len);
     let mut out = TextBuilder::default();
     let (end, work) = push_dense_run(&vm.heap, id, 0, len, separator, &mut out);
     if end != len {
-        return None;
+        return Value::EMPTY;
     }
-    if vm.fuel != u64::MAX {
-        vm.charge_work(work).ok()?;
+    if vm.fuel != u64::MAX && vm.charge_work(work).is_err() {
+        return Value::EMPTY;
     }
-    Some(Value::from_string(out.finish(&mut vm.heap.strings)))
+    Value::from_string(out.finish(&mut vm.heap.strings))
 }
 
 #[cfg(test)]

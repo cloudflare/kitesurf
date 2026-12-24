@@ -19,7 +19,7 @@ use super::dispatch_cold::{
     fast_sub, fast_write_upval, mod_numbers, strict_eq_fast,
 };
 pub(super) use super::dispatch_cold::bool_value;
-use super::call::{FastReturn, fast_return};
+use super::call::{FastReturn, call_known, fast_return, pack_call_one};
 use super::frame::METHOD_GET_DST;
 use super::compare_jumps::{
     PureEq, compare_slow, compare_values, equals_constant, find_clause, follow_get_prop, is_prim,
@@ -700,7 +700,7 @@ impl Vm {
                     apply_ran!(
                         self,
                         pin,
-                        super::call::call_known(self, host, callee, a, argc, pin.index(ipc), next)
+                        call_known(self, host, callee, pack_call_one(a, argc, next))
                     );
                 }
                 number::CallMethodIc => {
@@ -753,7 +753,7 @@ impl Vm {
                     apply_ran!(
                         self,
                         pin,
-                        super::call::call_known(self, host, callee, a, argc, pin.index(ipc), next)
+                        call_known(self, host, callee, pack_call_one(a, argc, next))
                     );
                 }
                 number::KeepArguments => {
