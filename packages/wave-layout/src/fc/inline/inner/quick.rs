@@ -1639,6 +1639,8 @@ pub(super) fn resolve_pick(
 }
 
 /// The font and weight of a segment whose first character is `ch`, cached in `qs`.
+#[cold]
+#[inline(never)]
 fn resolve_pick_qs(
     qs: &mut QuickStyle,
     text: &mut TextContext,
@@ -2101,13 +2103,10 @@ fn measure_segment<const RARE: bool>(
                 Some(pick) if pick.font != -2 => (pick.font, pick.weight),
                 _ => resolve_pick_qs(qs, text, boxes, style_id, first_char),
             };
-            if !segment.is_ascii() {
-                for ch in segment.chars().skip(1) {
-                    let (other, other_weight) = resolve_pick_qs(qs, text, boxes, style_id, ch);
-                    if other != font || other_weight.to_bits() != weight.to_bits() {
-                        return None;
-                    }
-                }
+            if !segment.is_ascii()
+                && !segment_same_face(qs, text, boxes, style_id, segment, font, weight)
+            {
+                return None;
             }
             (font, weight)
         }
@@ -2128,16 +2127,7 @@ fn measure_segment<const RARE: bool>(
     {
         qs.key_prefix
     } else {
-        let mut prefix = fnv_bytes(0xcbf2_9ce4_8422_2325, &generation.to_le_bytes());
-        prefix = fnv_bytes(prefix, &shape_key.to_le_bytes());
-        prefix = fnv_bytes(prefix, &font.to_le_bytes());
-        prefix = fnv_bytes(prefix, &weight_bits.to_le_bytes());
-        qs.key_cached = true;
-        qs.key_gen = generation;
-        qs.key_font = font as u32;
-        qs.key_weight = weight_bits;
-        qs.key_prefix = prefix;
-        prefix
+        key_prefix(qs, generation, shape_key, font, weight_bits)
     };
     let (over, under, line_height) = match known {
         Some((_, over, under, line_height)) => (over, under, line_height),
@@ -2146,14 +2136,8 @@ fn measure_segment<const RARE: bool>(
     key = fnv_segment(key, segment.as_bytes());
     // The same bytes keep or drop their trailing spaces, depending on the white-space mode.
     key ^= (trim as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    if level != 0 {
-        key = fnv_bytes(key, &[level]);
-    }
-    if !context.before.is_empty() || !context.after.is_empty() {
-        key = fnv_segment(key, context.before.as_bytes());
-        key = fnv_bytes(key, &[0xff]);
-        key = fnv_segment(key, context.after.as_bytes());
-        key = fnv_bytes(key, &[0xfe]);
+    if level != 0 || !context.before.is_empty() || !context.after.is_empty() {
+        key = key_with_context(key, level, context);
     }
     key |= u64::from(key == 0);
     let clusters_wanted = RARE && anywhere && multi_char(segment);
@@ -2207,6 +2191,65 @@ fn measure_segment<const RARE: bool>(
         needs_rare,
     );
     Some((width, trailing, over, under, line_height))
+}
+
+/// Whether every character of a non-ASCII segment resolves to the face of its first one.
+#[cold]
+#[inline(never)]
+fn segment_same_face(
+    qs: &mut QuickStyle,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    style_id: StyleId,
+    segment: &str,
+    font: i32,
+    weight: f32,
+) -> bool {
+    for ch in segment.chars().skip(1) {
+        let (other, other_weight) = resolve_pick_qs(qs, text, boxes, style_id, ch);
+        if other != font || other_weight.to_bits() != weight.to_bits() {
+            return false;
+        }
+    }
+    true
+}
+
+/// FNV prefix of a style's key, recomputed when the font generation, face or weight changes.
+#[cold]
+#[inline(never)]
+fn key_prefix(
+    qs: &mut QuickStyle,
+    generation: u32,
+    shape_key: u64,
+    font: i32,
+    weight_bits: u32,
+) -> u64 {
+    let mut prefix = fnv_bytes(0xcbf2_9ce4_8422_2325, &generation.to_le_bytes());
+    prefix = fnv_bytes(prefix, &shape_key.to_le_bytes());
+    prefix = fnv_bytes(prefix, &font.to_le_bytes());
+    prefix = fnv_bytes(prefix, &weight_bits.to_le_bytes());
+    qs.key_cached = true;
+    qs.key_gen = generation;
+    qs.key_font = font as u32;
+    qs.key_weight = weight_bits;
+    qs.key_prefix = prefix;
+    prefix
+}
+
+/// Fold the bidi level and the joined context of a segment into its table key.
+#[cold]
+#[inline(never)]
+fn key_with_context(mut key: u64, level: u8, context: ShapeContext<'_>) -> u64 {
+    if level != 0 {
+        key = fnv_bytes(key, &[level]);
+    }
+    if !context.before.is_empty() || !context.after.is_empty() {
+        key = fnv_segment(key, context.before.as_bytes());
+        key = fnv_bytes(key, &[0xff]);
+        key = fnv_segment(key, context.after.as_bytes());
+        key = fnv_bytes(key, &[0xfe]);
+    }
+    key
 }
 
 /// Metrics of a font that the style has not measured yet.
