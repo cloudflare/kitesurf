@@ -34,7 +34,7 @@ use crate::sweep::lines::{copy_ranges, AtomicRange, ExclusionRange};
 use crate::fc::inline::AtomicSpec;
 use crate::context::FloatExclusion;
 use crate::sweep::replaced;
-use crate::box_tree::BoxKind;
+use crate::box_tree::{BoxKind, BoxTree};
 use crate::context::ConstraintSpace;
 use crate::fragment::{FragmentTree, LayoutCache};
 use crate::geometry::{Direction, LogicalSize, PhysicalEdges, PhysicalRect, WritingMode};
@@ -631,6 +631,7 @@ pub(in crate::sweep) struct Work<'a> {
     open: Vec<live::Open>,
     roots: Vec<ConstraintSpace>,
     fragments: FragmentTree,
+    scratch_boxes: BoxTree,
     cache: LayoutCache,
     memo: FxHashMap<(BoxId, Given), Answer>,
     reads: Vec<u8>,

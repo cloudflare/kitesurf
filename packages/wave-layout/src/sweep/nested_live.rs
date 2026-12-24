@@ -98,10 +98,20 @@ impl Sweep<'_, '_> {
     }
 
     fn flow_space(&self, index: usize, id: BoxId, band: Option<f32>) -> Option<ConstraintSpace> {
+        self.flow_space_in(self.islands.layout.boxes, index, id, band)
+    }
+
+    fn flow_space_in(
+        &self,
+        boxes: &BoxTree,
+        index: usize,
+        id: BoxId,
+        band: Option<f32>,
+    ) -> Option<ConstraintSpace> {
         let parent = &self.state.frames[index];
         let width = parent.used.width;
         let height = parent.used.pct_height;
-        let style = self.islands.layout.boxes.style(id)?;
+        let style = boxes.style(id)?;
         let parent_style = &self.styles.get(parent.style).style;
         let align = parent_style.rare.as_ref().and_then(|rare| rare.block_align);
         let used = resolve_in(style, width, height, parent_style.direction, align);
@@ -525,11 +535,15 @@ impl Sweep<'_, '_> {
         all: bool,
         why: Reason,
         stop: Option<BoxId>,
+        propagate: bool,
     ) -> Option<Island> {
         if matches!(why, Reason::Float | Reason::Floated) {
             return None;
         }
         let node = self.state.frames[index].node;
+        if propagate {
+            return self.live_lines_floats(index, node, first, all, why, stop);
+        }
         let id = self.islands.layout.box_id(node)?;
         let record = Some(self.state.frames[index].record);
         if all && index == 0 {
@@ -546,6 +560,85 @@ impl Sweep<'_, '_> {
             let run = self.run_box(id, first, stop)?;
             self.live_flow(index, run, why, record)
         }
+    }
+
+    /// Lay out one block's lines in the old engine and keep the floats it places in the context.
+    fn live_lines_floats(
+        &mut self,
+        index: usize,
+        node: NodeId,
+        first: Option<NodeId>,
+        all: bool,
+        why: Reason,
+        stop: Option<BoxId>,
+    ) -> Option<Island> {
+        let context = self.state.frames[index].context as usize;
+        let mut exclusions = self.floats_of(index)?.exclusion_space().clone();
+        let parent_index = if all { index.checked_sub(1)? } else { index };
+        let main = self.islands.layout.box_id(node);
+        let using_scratch = main.is_none();
+        let mut scratch_root = None;
+        if using_scratch {
+            let doc = self.doc;
+            let boxes = &mut self.work.scratch_boxes;
+            *boxes = BoxTree::new();
+            boxes.set_auto_skipped(self.islands.layout.boxes.auto_skipped().clone());
+            scratch_root = boxes.build_subtree(doc, node, &mut *self.finder.text);
+            if scratch_root.is_none() {
+                return None;
+            }
+        }
+        let boxes: &BoxTree = if using_scratch {
+            &self.work.scratch_boxes
+        } else {
+            self.islands.layout.boxes
+        };
+        let root = main.or(scratch_root)?;
+        let id = if all {
+            root
+        } else {
+            if using_scratch && stop.is_some() {
+                return None;
+            }
+            find_run_box(boxes, root, first, stop)?
+        };
+        let space = self.flow_space_in(boxes, parent_index, id, None)?;
+        self.tally_old("box", id, || why.key());
+        let result = {
+            let Sweep {
+                doc,
+                finder,
+                islands,
+                work,
+                ..
+            } = self;
+            let boxes = if using_scratch {
+                &work.scratch_boxes
+            } else {
+                islands.layout.boxes
+            };
+            let mut ctx = LayoutCtx::new(
+                Some(*doc),
+                boxes,
+                &mut *finder.text,
+                &mut work.fragments,
+                &mut work.cache,
+            );
+            let mark = ctx.mark();
+            ctx.suppress_cache = true;
+            let fragment = ctx.layout_child(id, &space, &mut exclusions);
+            let result = Island::from_fragment(ctx.fragments, fragment);
+            ctx.take_back(mark);
+            result
+        };
+        let result = result?;
+        let stats = &mut self.records.stats;
+        stats.live += 1;
+        *stats.leaves.entry(why.key()).or_default() += 1;
+        if let Some(floats) = self.state.floats.get_mut(context).and_then(|f| f.as_mut()) {
+            floats.replace_exclusions(exclusions);
+        }
+        Some(result)
     }
 
     /// The space the old engine lays the root box out with, from its style and the viewport.
@@ -579,6 +672,31 @@ impl Sweep<'_, '_> {
         frame.reach = (0.0, old.rect.height);
         Some(old)
     }
+}
+
+/// The anonymous block child of `parent` whose lines start at `first`.
+fn find_run_box(
+    boxes: &BoxTree,
+    parent: BoxId,
+    first: Option<NodeId>,
+    stop: Option<BoxId>,
+) -> Option<BoxId> {
+    let mut next = boxes.get(parent)?.first_child;
+    while let Some(id) = next {
+        if Some(id) == stop {
+            break;
+        }
+        let node = boxes.get(id)?;
+        next = node.next_sibling;
+        if node.kind != BoxKind::AnonymousBlock {
+            continue;
+        }
+        let start = node.first_child.and_then(|child| boxes.get(child));
+        if start.is_some_and(|start| start.node_id == first) {
+            return Some(id);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy)]

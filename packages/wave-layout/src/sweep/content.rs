@@ -268,18 +268,23 @@ impl Sweep<'_, '_> {
             self.place_atomic_islands(&run.atomics);
         }
         let why = why.unwrap_or(Reason::Generated);
+        let propagate = why == Reason::FloatInText
+            && run.has_float
+            && self
+                .floats_of(index)
+                .is_some_and(|floats| !floats.has_old());
         let old_first = split_first.or(run.first);
         let old = if split_first.is_some() {
             let stop = run
                 .split_at
                 .and_then(|block| self.split_block_box(container, block));
             // A split piece without an old anonymous block has no line to lay out.
-            match self.live_lines(index, old_first, is_all, why, stop) {
+            match self.live_lines(index, old_first, is_all, why, stop, false) {
                 Some(old) => old,
                 None => return,
             }
         } else {
-            let Some(old) = self.live_lines(index, old_first, is_all, why, None) else {
+            let Some(old) = self.live_lines(index, old_first, is_all, why, None, propagate) else {
                 if self.depth == 0 {
                     self.refusal = Some(why);
                 } else if run.has_float || why == Reason::Floated {
@@ -297,7 +302,7 @@ impl Sweep<'_, '_> {
         if is_all {
             self.state.frames[index].old_height = Some(old.rect.height);
         }
-        if run.has_float {
+        if run.has_float && !propagate {
             if let Some(floats) = self.floats_of_mut(index) {
                 floats.note_old();
             }

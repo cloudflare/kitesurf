@@ -70,6 +70,16 @@ impl Floats {
         self.space.floats_from(0)
     }
 
+    /// The whole exclusion space, for an old layout of one block in this context.
+    pub(super) fn exclusion_space(&self) -> &ExclusionSpace {
+        &self.space
+    }
+
+    /// Replace the exclusion space with one the old engine laid the same context out with.
+    pub(super) fn replace_exclusions(&mut self, space: ExclusionSpace) {
+        self.space = space;
+    }
+
     /// The band of the block whose children are about to be laid out.
     pub fn set_band(&mut self, band: Band) {
         self.band = band;
