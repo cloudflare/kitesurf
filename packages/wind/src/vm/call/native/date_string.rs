@@ -11,7 +11,7 @@ use crate::builtins::typed_array_ops::TypedArrayKind;
 use crate::builtins::{date_math, math_ops, number_ops, string_ops};
 use crate::heap::{FLAG_ERROR, FLAG_TRACE, ObjHeader, ObjectKind};
 use crate::host::HostHooks;
-use crate::string::{StringArena, StringKind, Text};
+use crate::string::{BUFFER_PARENT, StringArena, StringKind, Text};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::exception;
 use crate::vm::packed::Packed;
@@ -40,6 +40,50 @@ pub(super) fn string_case(vm: &mut Vm, this: Value, to_upper: bool) -> Value {
         Some((buf, len)) => vm.heap.strings.alloc_short_ascii(buf, len),
     };
     Value::from_string(result)
+}
+/// Flat text is read in place. Everything else, such as a rope that has to be joined first,
+/// takes the way that knows all kinds of strings.
+#[inline(always)]
+pub(super) fn unit_at(vm: &mut Vm, id: StringId, index: i32) -> Option<u16> {
+    let index = index as u32;
+    if !id.is_gc_managed() {
+        return (index == 0 && id.0 != 0).then(|| (id.0 - 1) as u16);
+    }
+    match vm.heap.strings.get(id).map(|data| &data.kind) {
+        Some(StringKind::Ascii(text)) => {
+            text.as_bytes().get(index as usize).copied().map(u16::from)
+        }
+        Some(StringKind::Latin1(bytes)) => bytes.get(index as usize).copied().map(u16::from),
+        Some(StringKind::Utf16(units)) => units.get(index as usize).copied(),
+        Some(&StringKind::Slice { parent, start, len }) if parent.is_gc_managed() => {
+            unit_at_slice(vm, id, (parent, start, len), index)
+        }
+        _ => vm.heap.strings.unit_at(id, index),
+    }
+}
+
+#[inline(always)]
+pub(super) fn unit_at_slice(
+    vm: &mut Vm,
+    id: StringId,
+    (parent, start, len): (StringId, u32, u32),
+    index: u32,
+) -> Option<u16> {
+    if index >= len {
+        return None;
+    }
+    let at = (start + index) as usize;
+    match vm.heap.strings.get(parent).map(|data| &data.kind) {
+        Some(StringKind::Ascii(text)) => text.as_bytes().get(at).copied().map(u16::from),
+        Some(StringKind::Latin1(bytes)) => bytes.get(at).copied().map(u16::from),
+        Some(StringKind::Utf16(units)) => units.get(at).copied(),
+        Some(&StringKind::Slice {
+            parent: tag,
+            start: slot,
+            ..
+        }) if tag == BUFFER_PARENT => vm.heap.strings.buffer_byte(slot, at).map(u16::from),
+        _ => vm.heap.strings.unit_at(id, index),
+    }
 }
 
 #[inline(never)]

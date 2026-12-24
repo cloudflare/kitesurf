@@ -350,3 +350,169 @@ fn tiny_templates_match_general_path_around_short_boundary() {
         assert_eq!(arena.code_units(got), expected);
     }
 }
+
+#[test]
+fn tail_buffer_preserves_immutability_traits_slicing_and_gc() {
+    let mut arena = StringArena::new();
+    let mut s = arena.intern_str("0123456789ab");
+    s = arena.concat(s, StringId(1 + u32::from(b'c'))).expect("c");
+    assert_eq!(arena.len(s), 13);
+    assert!(arena.buffers.is_empty());
+    s = arena.concat(s, StringId(1 + u32::from(b'd'))).expect("d");
+    assert_eq!(arena.len(s), 14);
+    assert!(arena.buffers.is_empty());
+    s = arena.concat(s, StringId(1 + u32::from(b'e'))).expect("e");
+    assert_eq!(arena.len(s), 15);
+    assert!(!arena.buffers.is_empty());
+    let mut mid = StringId::EMPTY;
+    for _ in 0..200 {
+        s = arena.concat(s, StringId(1 + u32::from(b'x'))).expect("x");
+        if arena.len(s) == 100 {
+            mid = s;
+        }
+    }
+    assert_eq!(arena.len(s), 215);
+    assert_ne!(mid, StringId::EMPTY);
+    let forked = arena
+        .concat(mid, StringId(1 + u32::from(b'Z')))
+        .expect("fork");
+    assert_eq!(arena.len(mid), 100);
+    assert_eq!(arena.code_units(mid).last(), Some(&u16::from(b'x')));
+    assert_eq!(arena.len(forked), 101);
+    assert_eq!(arena.code_units(forked).last(), Some(&u16::from(b'Z')));
+    assert_eq!(arena.len(s), 215);
+    assert_eq!(arena.code_units(s).last(), Some(&u16::from(b'x')));
+    let latin = arena.intern_latin1(&[0xE9]);
+    let s_latin = arena.concat(s, latin).expect("latin");
+    assert!(arena.is_ascii(s));
+    assert!(!arena.is_ascii(s_latin));
+    assert_eq!(arena.code_units(s_latin).last(), Some(&0xE9));
+    assert_eq!(arena.code_units(s).last(), Some(&u16::from(b'x')));
+    let wide = arena.intern_utf16(&[0x20AC]);
+    let s_wide = arena.concat(s_latin, wide).expect("wide");
+    assert!(arena.is_utf16(s_wide));
+    assert_eq!(arena.code_units(s_wide).last(), Some(&0x20AC));
+    let mut short = arena.intern_str("0123456789ab");
+    for &byte in b"cde" {
+        short = arena
+            .concat(short, StringId(1 + u32::from(byte)))
+            .expect("short");
+    }
+    assert_eq!(arena.len(short), 15);
+    let doubled = arena.concat(short, short).expect("double");
+    assert_eq!(
+        arena.to_rust_string_lossy(doubled),
+        "0123456789abcde0123456789abcde"
+    );
+    let small = arena.slice(s, 5, 4);
+    assert_eq!(arena.to_rust_string_lossy(small), "5678");
+    arena.dynamic.begin_collection(true, |_, _| {});
+    arena.settle(small);
+    arena.sweep(true, drop);
+    assert!(arena.buffers.is_empty());
+    assert_eq!(arena.to_rust_string_lossy(small), "5678");
+    let mut fresh = StringArena::new();
+    let mut grown = fresh.intern_str("0123456789ab");
+    for &byte in b"cde" {
+        grown = fresh
+            .concat(grown, StringId(1 + u32::from(byte)))
+            .expect("grow");
+    }
+    for _ in 0..85 {
+        grown = fresh
+            .concat(grown, StringId(1 + u32::from(b'x')))
+            .expect("x");
+    }
+    assert_eq!(fresh.len(grown), 100);
+    let mut cloned = fresh.clone();
+    cloned.dynamic.begin_collection(true, |_, _| {});
+    cloned.sweep(true, drop);
+    assert!(cloned.buffers.is_empty());
+    assert_eq!(cloned.live_bytes(), 0);
+}
+
+#[test]
+fn from_char_code_f64_and_static_char_access_match_v8() {
+    let source = r#"(() => {
+        const show = (value) => {
+            const text = String.fromCharCode(value);
+            const code = text.charCodeAt(0);
+            return code >= 32 && code < 127 ? text : code;
+        };
+        const fromF64 = [97.9, NaN, Infinity, -Infinity, -0.0, 65536 + 65, 200.7,
+            0x20AC + 0.5, { valueOf() { return 66 } }].map(show);
+        const empties = [
+            Number.isNaN("".charCodeAt(0)), "", "=".charCodeAt(0),
+            Number.isNaN("=".charCodeAt(1)), Number.isNaN("=".charCodeAt(-1)),
+            "=".charAt(0), "=".charAt(1), "=".charAt(-1), "abc".charCodeAt(),
+        ];
+        return JSON.stringify({ fromF64, empties });
+    })()"#;
+    let expected = concat!(
+        r#"{"fromF64":["a",0,0,0,0,"A",200,8364,"B"],"#,
+        r#""empties":[true,"",61,true,true,"=","","",97]}"#
+    );
+    assert_eq!(crate::eval_fresh(source).as_deref(), Ok(expected));
+}
+
+#[test]
+fn tail_buffer_slots_are_reused_after_half_are_collected() {
+    fn built(arena: &mut StringArena, index: u32) -> StringId {
+        let mut text = arena.intern_str("0123456789ab");
+        for &byte in b"cde" {
+            text = arena
+                .concat(text, StringId(1 + u32::from(byte)))
+                .expect("prefix");
+        }
+        for digit in [1000, 100, 10, 1] {
+            let byte = b'0' + ((index / digit) % 10) as u8;
+            text = arena
+                .concat(text, StringId(1 + u32::from(byte)))
+                .expect("digit");
+        }
+        text
+    }
+    fn keep(arena: &mut StringArena, mut id: StringId) {
+        while let Some(data) = arena.settle(id) {
+            match data.children()[0] {
+                Some(child) => id = child,
+                None => return,
+            }
+        }
+    }
+    let mut arena = StringArena::new();
+    let mut old = Vec::with_capacity(5000);
+    for index in 0..5000 {
+        old.push((built(&mut arena, index), index));
+    }
+    assert_eq!(arena.buffers.len(), 5000);
+    let kept: Vec<_> = old
+        .iter()
+        .copied()
+        .filter(|&(_, index)| index % 2 == 0)
+        .collect();
+    arena.dynamic.begin_collection(true, |_, _| {});
+    for &(id, _) in &kept {
+        keep(&mut arena, id);
+    }
+    arena.sweep(true, drop);
+    let mut fresh = Vec::with_capacity(5000);
+    for index in 5000..10000 {
+        fresh.push((built(&mut arena, index), index));
+    }
+    let alive = kept.len() + fresh.len();
+    assert!(arena.buffers.len() <= alive);
+    assert!(arena.buffers.len() <= 5000 + alive);
+    for &(id, index) in &kept {
+        assert_eq!(
+            arena.to_rust_string_lossy(id),
+            format!("0123456789abcde{index:04}")
+        );
+    }
+    for &(id, index) in &fresh {
+        assert_eq!(
+            arena.to_rust_string_lossy(id),
+            format!("0123456789abcde{index:04}")
+        );
+    }
+}

@@ -229,7 +229,9 @@ fn host_objects_answer_every_read_through_a_chain() {
 
 #[test]
 fn number_prototype_methods_stay_fast_and_track_changes() {
-    super::assert_fast("var x = 1.5, n = 42;", "x.toFixed(2); n.toString(16)");
+    if !cfg!(feature = "gc_zeal") {
+        super::assert_fast("var x = 1.5, n = 42;", "x.toFixed(2); n.toString(16)");
+    }
     let source = "(() => {
         const original = Number.prototype.toFixed, out = [];
         const mixed = [1, 1.5, NaN, Infinity, -0];

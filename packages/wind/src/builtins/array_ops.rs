@@ -403,7 +403,7 @@ fn lex_key(value: Value, vm: &mut Vm) -> Result<Option<SortKey>, JsError> {
             .get(id)
             .is_some_and(|data| match &data.kind {
                 StringKind::Rope { .. } => true,
-                StringKind::Slice { parent, .. } => *parent != StringId::EMPTY,
+                StringKind::Slice { parent, .. } => parent.is_gc_managed(),
                 _ => false,
             });
         if pending {
