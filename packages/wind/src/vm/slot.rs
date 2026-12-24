@@ -80,6 +80,39 @@ pub(crate) fn addr() -> *mut Vm {
     SLOT.with(|cell| cell.as_ptr().cast::<Vm>())
 }
 
+/// Generates a `ptr::eq` dispatcher to a constant-address `*_slot` copy and a cold `*_slow` copy.
+/// Callers already on `SLOT` fold the check to `true` and omit the `vm` parameter entirely.
+macro_rules! slot_dispatch {
+    (
+        $vis:vis fn $name:ident -> ($slot_fn:ident, $slow_fn:ident, $body_fn:ident)(
+            $vm:ident : &mut $vm_ty:ty $(, $arg:ident : $ty:ty)* $(,)?
+        ) -> $ret:ty
+    ) => {
+        #[inline(always)]
+        $vis fn $name($vm: &mut $vm_ty $(, $arg: $ty)*) -> $ret {
+            if core::ptr::eq($vm, crate::vm::slot::addr()) {
+                $slot_fn($vm $(, $arg)*)
+            } else {
+                $slow_fn($vm $(, $arg)*)
+            }
+        }
+
+        #[inline(never)]
+        fn $slot_fn($vm: &mut $vm_ty $(, $arg: $ty)*) -> $ret {
+            $body_fn($vm $(, $arg)*)
+        }
+
+        #[cold]
+        #[inline(never)]
+        #[optimize(size)]
+        fn $slow_fn($vm: &mut $vm_ty $(, $arg: $ty)*) -> $ret {
+            $body_fn($vm $(, $arg)*)
+        }
+    };
+}
+
+pub(crate) use slot_dispatch;
+
 struct SwapGuard<'a> {
     caller: &'a mut Vm,
     slot: &'a mut Vm,
@@ -569,6 +602,44 @@ mod tests {
           })();
         })()"#;
         assert_both_slot_paths(script, "37,40,43:13");
+    }
+
+    #[test]
+    fn step_fast_slot_and_slow_match() {
+        let script = r#"(() => {
+          const xs = [1, 2, 3, 4, 5, 6];
+          let fe = 0;
+          xs.forEach((x, i) => { fe += x * (i + 1); });
+          const mapped = xs.map((x) => x * 2 + 1);
+          const filtered = xs.filter((x) => (x & 1) === 0);
+          const found = xs.find((x) => x > 4);
+          const reduced = xs.reduce((acc, x) => acc + x * x, 0);
+          return [fe, mapped.join('.'), filtered.join('.'), found, reduced].join('|');
+        })()"#;
+        assert_both_slot_paths(script, "91|3.5.7.9.11.13|2.4.6|5|91");
+    }
+
+    #[test]
+    fn step_sort_fast_slot_and_slow_match() {
+        let script = r#"(() => {
+          const a = [9, 2, 7, 1, 8, 3, 6, 4, 5, 0];
+          a.sort((x, y, extra) => (extra === undefined ? x - y : 0));
+          const b = [1.5, -0.5, 2.25, 0.0, -2.5];
+          b.sort((x, y) => y - x);
+          return a.join(',') + '|' + b.join(',');
+        })()"#;
+        assert_both_slot_paths(script, "0,1,2,3,4,5,6,7,8,9|2.25,1.5,0,-0.5,-2.5");
+    }
+
+    #[test]
+    fn set_global_property_at_slot_and_slow_match() {
+        let script = r#"var g = 0;
+        function bump(n) {
+          for (let i = 1; i <= n; i++) g = g + i;
+          return g + ':' + globalThis.g;
+        }
+        bump(20);"#;
+        assert_both_slot_paths(script, "210:210");
     }
 
     #[test]

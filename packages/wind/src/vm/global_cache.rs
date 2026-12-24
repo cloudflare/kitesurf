@@ -144,29 +144,9 @@ impl Vm {
         true
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn set_global_property_at(&mut self, slot: u16, value: Value) -> bool {
-        let Some(global) = self.global_object else {
-            return false;
-        };
-        let header = self.heap.header(global);
-        // Objects that inherit from the global object may have cached its properties, and only
-        // the general way tells them about a write.
-        let plain = header.kind == ObjectKind::Ordinary && header.flags & FLAG_IS_PROTO == 0;
-        if !plain || header.shape != ShapeId::DICT {
-            return false;
-        }
-        let Some(binding) = self.globals.get_mut(usize::from(slot)) else {
-            return false;
-        };
-        let place = usize::from(binding.place);
-        let dicts = &mut self.heap.dicts;
-        let dict = dicts.get_raw_mut_storing_at(header.aux, place, value);
-        if !dict.is_some_and(|mut dict| dict.overwrite_at(place, binding.atom, value)) {
-            return false;
-        }
-        binding.value = value;
-        true
+        set_global_property_at_dispatch(self, slot, value)
     }
 
     /// Looks up where writes to the binding in `slot` go, and returns whether that is known.
@@ -278,6 +258,43 @@ impl Vm {
             name_globals(body, &self.globals);
         }
     }
+}
+
+crate::vm::slot::slot_dispatch!(
+    fn set_global_property_at_dispatch -> (
+        set_global_property_at_slot,
+        set_global_property_at_slow,
+        set_global_property_at_body
+    )(
+        vm: &mut Vm,
+        slot: u16,
+        value: Value,
+    ) -> bool
+);
+
+#[inline(always)]
+fn set_global_property_at_body(vm: &mut Vm, slot: u16, value: Value) -> bool {
+    let Some(global) = vm.global_object else {
+        return false;
+    };
+    let header = vm.heap.header(global);
+    // Objects that inherit from the global object may have cached its properties, and only
+    // the general way tells them about a write.
+    let plain = header.kind == ObjectKind::Ordinary && header.flags & FLAG_IS_PROTO == 0;
+    if !plain || header.shape != ShapeId::DICT {
+        return false;
+    }
+    let Some(binding) = vm.globals.get_mut(usize::from(slot)) else {
+        return false;
+    };
+    let place = usize::from(binding.place);
+    let dicts = &mut vm.heap.dicts;
+    let dict = dicts.get_raw_mut_storing_at(header.aux, place, value);
+    if !dict.is_some_and(|mut dict| dict.overwrite_at(place, binding.atom, value)) {
+        return false;
+    }
+    binding.value = value;
+    true
 }
 
 pub(super) fn name_globals(body: &mut ChunkBody, globals: &[GlobalBinding]) {

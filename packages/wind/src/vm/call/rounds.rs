@@ -416,10 +416,18 @@ fn finish_step_test(vm: &mut Vm, window: usize, write_argc: usize) {
     let _ = (vm, window, write_argc);
 }
 
+crate::vm::slot::slot_dispatch!(
+    pub(super) fn step_fast -> (step_fast_slot, step_fast_slow, step_fast_body)(
+        vm: &mut Vm,
+        reg_base: u32,
+        value: Value,
+    ) -> bool
+);
+
 /// Steps a dense-array round without popping or reloading the top frame.
 /// Returns `false` without mutating state for any cold, terminating, or non-dense case.
-#[inline(never)]
-pub(super) fn step_fast(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
+#[inline(always)]
+fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     let Some(window) = (reg_base as usize).checked_sub(STATE) else {
         return false;
     };

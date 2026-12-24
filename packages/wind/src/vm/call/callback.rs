@@ -465,8 +465,16 @@ fn rewind_sort_test_tail(vm: &mut Vm, from: usize) {
     }
 }
 
-#[inline(never)]
-fn step_sort_fast(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
+crate::vm::slot::slot_dispatch!(
+    fn step_sort_fast -> (step_sort_fast_slot, step_sort_fast_slow, step_sort_fast_body)(
+        vm: &mut Vm,
+        reg_base: u32,
+        value: Value,
+    ) -> bool
+);
+
+#[inline(always)]
+fn step_sort_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     let less = if let Some(int) = value.as_i32() {
         int < 0
     } else if value.is_f64() {
