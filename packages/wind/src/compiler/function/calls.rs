@@ -257,6 +257,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_direct_eval(
         &mut self,
         base: u8,

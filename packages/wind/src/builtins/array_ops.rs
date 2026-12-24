@@ -295,11 +295,11 @@ impl SortKey {
 }
 
 /// Returns `0..len` ordered by `cmp`, ties broken by the original index so the unstable
-/// sort matches a stable one.
-#[inline]
-pub(crate) fn sort_indices_stable<F: FnMut(usize, usize) -> Ordering>(
+/// sort matches a stable one. Takes a dyn comparator so the sort is monomorphized once.
+#[inline(never)]
+pub(crate) fn sort_indices_stable(
     len: usize,
-    mut cmp: F,
+    cmp: &mut dyn FnMut(usize, usize) -> Ordering,
 ) -> Vec<usize> {
     let mut order: Vec<usize> = (0..len).collect();
     order.sort_unstable_by(|&left, &right| cmp(left, right).then_with(|| left.cmp(&right)));
@@ -308,13 +308,15 @@ pub(crate) fn sort_indices_stable<F: FnMut(usize, usize) -> Ordering>(
 
 fn sort_with_keys<T: Copy>(values: &mut [T], keys: &[SortKey], vm: &mut Vm) -> Result<(), JsError> {
     let mut failure = None;
-    let order = sort_indices_stable(keys.len(), |left, right| {
-        match compare_lex_keys(&keys[left], &keys[right], vm) {
-            Ok(ordering) => ordering,
-            Err(error) => {
-                failure.get_or_insert(error);
-                Ordering::Equal
-            }
+    let order = sort_indices_stable(keys.len(), &mut |left, right| match compare_lex_keys(
+        &keys[left],
+        &keys[right],
+        vm,
+    ) {
+        Ok(ordering) => ordering,
+        Err(error) => {
+            failure.get_or_insert(error);
+            Ordering::Equal
         }
     });
     if let Some(error) = failure {

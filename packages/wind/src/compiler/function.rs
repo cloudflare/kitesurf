@@ -183,6 +183,7 @@ impl<'a> Compiler<'a> {
         self.compile_function_chunk_inner(fn_id, parent, extra_flags)
     }
 
+    #[optimize(size)]
     #[inline(never)]
     fn compile_function_chunk_inner(
         &mut self,

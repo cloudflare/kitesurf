@@ -221,24 +221,35 @@ pub(super) fn iterator_step_value(
 }
 pub(super) type Sink<'a, 'b> = dyn FnMut(&mut Vm, Host<'_>, Value) -> R<()> + 'a;
 
+#[optimize(size)]
 pub(crate) fn for_each_iterable(
     vm: &mut Vm,
     host: Host<'_>,
     iterable: Value,
     mut f: impl FnMut(&mut Vm, Host<'_>, Value) -> R<()>,
 ) -> R<()> {
+    for_each_iterable_sink(vm, host, iterable, &mut f)
+}
+
+#[optimize(size)]
+fn for_each_iterable_sink(
+    vm: &mut Vm,
+    host: Host<'_>,
+    iterable: Value,
+    f: &mut Sink<'_, '_>,
+) -> R<()> {
     if iterable.is_undefined() || iterable.is_null() {
         return Ok(());
     }
     if let Some(id) = iterable.as_string() {
         if string_fast_path_ok(vm) {
-            return for_each_string(vm, host, id, &mut f);
+            return for_each_string(vm, host, id, f);
         }
     } else if let Some(id) = iterable.as_object()
         && vm.heap.kind_of(id) == ObjectKind::Array
         && array_fast_path_ok(vm, id)
     {
-        return for_each_array(vm, host, id, &mut f);
+        return for_each_array(vm, host, id, f);
     }
     let iter_fn = iterator_method(vm, host, iterable)?;
     if !is_callable_value(vm, iter_fn) {
@@ -305,6 +316,7 @@ impl CollectionKind {
 }
 
 /// Builds a collection from the iterable in args[0] through the target's adder method.
+#[optimize(size)]
 pub(super) fn construct_collection(
     vm: &mut Vm,
     host: Host<'_>,

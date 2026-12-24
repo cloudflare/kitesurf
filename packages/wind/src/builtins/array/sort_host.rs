@@ -186,7 +186,7 @@ fn sort_primitives_by_text(
         entries.push((sort_text(vm, host, value)?, value));
     }
     let strings = &vm.heap.strings;
-    let order = array_ops::sort_indices_stable(entries.len(), |left, right| {
+    let order = array_ops::sort_indices_stable(entries.len(), &mut |left, right| {
         array_ops::str_cmp(strings, entries[left].0, entries[right].0)
     });
     for (slot, &index) in values.iter_mut().zip(&order) {

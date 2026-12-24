@@ -226,6 +226,7 @@ impl Serializer<'_> {
         )))
     }
 
+    #[optimize(size)]
     fn write_object(
         &mut self,
         id: ObjectId,
