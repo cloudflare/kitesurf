@@ -1115,13 +1115,29 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
             continue;
         }
         decorations.clear();
+        let mut line_cache = LineInlineCache {
+            line_rect: line_bounds(ctx, line),
+            ..LineInlineCache::default()
+        };
         for (index, item) in items.iter().enumerate() {
             if let LineItem::InlineBoxDecoration {
                 node_id,
                 generated_by,
+                rect: local,
+                margin_offset_x,
                 ..
             } = item
             {
+                if let Some(id) = node_id {
+                    line_cache.decorations.entry(*id).or_insert_with(|| {
+                        rect(
+                            ctx.abs_origin.x + local.x + margin_offset_x,
+                            ctx.abs_origin.y + local.y,
+                            local.width,
+                            local.height,
+                        )
+                    });
+                }
                 decorations.push((decoration_depth(ctx, *node_id, *generated_by), index));
             }
         }
@@ -1150,8 +1166,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                         ctx,
                         view,
                         fragment,
-                        items,
-                        line,
+                        &mut line_cache,
                         &pseudo,
                         *generated_by,
                         target,
@@ -1161,10 +1176,11 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                     continue;
                 }
                 let effects = (*node_id).map_or_else(Vec::new, |id| {
-                    inline_effect_specs(ctx, items, line, id, Some(id), Some(target), None)
+                    inline_effect_specs(ctx, id, Some(id), Some(target), None, &mut line_cache)
                 });
                 let parent = node_id.and_then(|id| flat_parent(ctx.doc?, id));
-                let ancestor_opacity = inline_ancestor_opacity(ctx, parent);
+                let ancestor_opacity =
+                    inline_ancestor_opacity(ctx, parent, &mut line_cache.opacity);
                 let alpha = (*item_opacity * ancestor_opacity * opacity).clamp(0.0, 1.0);
                 paint_with_inline_effects(sink, &effects, layer_budget, |sink| {
                     paint_inline_decoration(
@@ -1177,10 +1193,11 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
             if matches!(item, LineItem::TextRun { .. }) && !item.is_newline() {
                 let generated = generated_text_for(ctx, frag_box_id, item, &mut last_generated);
                 if let Some(style) = resolve_text_run_style(ctx, generated, item) {
-                    let effects = text_run_effects(ctx, items, line, item, generated);
+                    let effects = text_run_effects(ctx, line, item, generated, &mut line_cache);
                     let inline_pseudo = generated.filter(|text| !text.owns_fragment);
                     let (doc, selection) = (ctx.doc, ctx.selection);
                     let source = source_text(doc, selection, item, wants_text, &mut last_source);
+                    let decorations = &line_cache.decorations;
                     paint_with_inline_effects(sink, &effects, layer_budget, |sink| {
                         if let Some(text) = inline_pseudo {
                             sink.begin_pseudo(text.origin, None);
@@ -1190,7 +1207,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                             view,
                             fragment,
                             frag_node,
-                            items,
+                            decorations,
                             line,
                             item,
                             ctx,
@@ -1220,10 +1237,10 @@ fn decoration_target(
 
 fn text_run_effects(
     ctx: &LinePaintContext<'_>,
-    items: &[LineItem],
     line: &LineBox,
     item: &LineItem,
     generated: Option<&GeneratedText>,
+    cache: &mut LineInlineCache,
 ) -> Vec<EffectLayerSpec> {
     let LineItem::TextRun { node_id, .. } = item else {
         return Vec::new();
@@ -1231,7 +1248,7 @@ fn text_run_effects(
     let run_rect = text_run_rect(ctx, line, item);
     let Some(text) = generated else {
         return node_id.map_or_else(Vec::new, |node| {
-            inline_effect_specs(ctx, items, line, node, None, None, Some(run_rect))
+            inline_effect_specs(ctx, node, None, None, Some(run_rect), cache)
         });
     };
     // The box of a pseudo-element with its own fragment already sits in its effect scope.
@@ -1241,18 +1258,17 @@ fn text_run_effects(
     }
     let cv = text.style.as_deref();
     let start = node_id.unwrap_or(text.origin);
-    pseudo_effect_specs(ctx, items, line, start, cv, run_rect)
+    pseudo_effect_specs(ctx, start, cv, run_rect, cache)
 }
 
 fn pseudo_effect_specs(
     ctx: &LinePaintContext<'_>,
-    items: &[LineItem],
-    line: &LineBox,
     origin: NodeId,
     cv: Option<&ComputedValues>,
     rect: PhysicalRect,
+    cache: &mut LineInlineCache,
 ) -> Vec<EffectLayerSpec> {
-    let mut specs = inline_effect_specs(ctx, items, line, origin, None, None, Some(rect));
+    let mut specs = inline_effect_specs(ctx, origin, None, None, Some(rect), cache);
     if let Some((doc, cv)) = ctx.doc.zip(cv.filter(|cv| inline_element_has_effects(cv))) {
         specs.push(extract_inline_effect_spec(cv, doc, rect));
     }
@@ -1303,32 +1319,6 @@ fn text_run_rect(ctx: &LinePaintContext<'_>, line: &LineBox, item: &LineItem) ->
     }
 }
 
-fn inline_decoration_rect(
-    items: &[LineItem],
-    node: NodeId,
-    abs_origin: PhysicalPoint,
-) -> Option<PhysicalRect> {
-    for item in items {
-        if let LineItem::InlineBoxDecoration {
-            node_id: Some(id),
-            rect: local,
-            margin_offset_x,
-            ..
-        } = item
-        {
-            if *id == node {
-                return Some(rect(
-                    abs_origin.x + local.x + margin_offset_x,
-                    abs_origin.y + local.y,
-                    local.width,
-                    local.height,
-                ));
-            }
-        }
-    }
-    None
-}
-
 fn line_bounds(ctx: &LinePaintContext<'_>, line: &LineBox) -> Option<PhysicalRect> {
     if line.rect.width <= 0.0 || line.rect.height <= 0.0 {
         return None;
@@ -1350,30 +1340,61 @@ fn box_opacity(cv: &ComputedValues) -> f32 {
     cv.get_effects().opacity.clamp(0.0, 1.0)
 }
 
-fn inline_ancestor_opacity(ctx: &LinePaintContext<'_>, nearest: Option<NodeId>) -> f32 {
+#[derive(Default)]
+struct LineInlineCache {
+    decorations: FxHashMap<NodeId, PhysicalRect>,
+    line_rect: Option<PhysicalRect>,
+    steps: FxHashMap<NodeId, InlineEffectStep>,
+    opacity: FxHashMap<NodeId, f32>,
+}
+
+fn inline_ancestor_opacity(
+    ctx: &LinePaintContext<'_>,
+    nearest: Option<NodeId>,
+    cache: &mut FxHashMap<NodeId, f32>,
+) -> f32 {
     let Some(doc) = ctx.doc else {
         return 1.0;
     };
     let root = doc.root();
-    let mut current = nearest;
-    let mut opacity = 1.0_f32;
-    while let Some(id) = current {
-        if id == root || Some(id) == ctx.frag_node {
+    let Some(id) = nearest else {
+        return 1.0;
+    };
+    if id == root || Some(id) == ctx.frag_node {
+        return 1.0;
+    }
+    if let Some(&value) = cache.get(&id) {
+        return value.clamp(0.0, 1.0);
+    }
+    let mut path: Vec<(NodeId, f32, bool)> = Vec::new();
+    let mut base = 1.0_f32;
+    let mut current = Some(id);
+    while let Some(cur) = current {
+        if cur == root || Some(cur) == ctx.frag_node {
             break;
         }
-        let Some((value, boundary)) = doc.with_computed_style(id, |cv| {
-            let boundary = is_decoration_boundary(cv, doc, id) || is_item_container(cv);
+        if let Some(&value) = cache.get(&cur) {
+            base = value;
+            break;
+        }
+        let Some((value, boundary)) = doc.with_computed_style(cur, |cv| {
+            let boundary = is_decoration_boundary(cv, doc, cur) || is_item_container(cv);
             (box_opacity(cv), boundary)
         }) else {
             break;
         };
-        opacity *= value;
+        path.push((cur, value, boundary));
         if boundary {
             break;
         }
-        current = flat_parent(doc, id);
+        current = flat_parent(doc, cur);
     }
-    opacity.clamp(0.0, 1.0)
+    let mut running = base;
+    for &(node, value, boundary) in path.iter().rev() {
+        running = if boundary { value } else { value * running };
+        cache.insert(node, running);
+    }
+    running.clamp(0.0, 1.0)
 }
 
 fn inline_element_has_effects(cv: &style::properties::ComputedValues) -> bool {
@@ -1393,21 +1414,43 @@ fn is_inline_level_style(cv: &style::properties::ComputedValues) -> bool {
     !display.is_none() && display.outside() == DisplayOutside::Inline
 }
 
+#[derive(Clone)]
 enum InlineEffectStep {
     Stop,
     Continue,
-    Apply(Box<EffectLayerSpec>),
+    Apply(EffectLayerSpec),
 }
 
-#[allow(clippy::too_many_arguments)]
+fn inline_effect_step(
+    doc: &Document,
+    id: NodeId,
+    candidate_rect: PhysicalRect,
+) -> Option<InlineEffectStep> {
+    doc.with_computed_style(id, |cv| {
+        if cv.get_box().display.is_contents() {
+            return InlineEffectStep::Continue;
+        }
+        if !is_inline_level_style(cv) {
+            return InlineEffectStep::Stop;
+        }
+        if !inline_element_has_effects(cv) {
+            return InlineEffectStep::Continue;
+        }
+        InlineEffectStep::Apply(crate::style_extract::extract_inline_effect_spec(
+            cv,
+            doc,
+            candidate_rect,
+        ))
+    })
+}
+
 fn inline_effect_specs(
     ctx: &LinePaintContext<'_>,
-    items: &[LineItem],
-    line: &LineBox,
     start_node: NodeId,
     own_node: Option<NodeId>,
     own_rect: Option<PhysicalRect>,
     run_rect: Option<PhysicalRect>,
+    cache: &mut LineInlineCache,
 ) -> Vec<EffectLayerSpec> {
     let mut specs = Vec::new();
     let Some(doc) = ctx.doc else {
@@ -1421,12 +1464,13 @@ fn inline_effect_specs(
         if Some(id) == ctx.frag_node {
             break;
         }
-        let candidate_rect = match own_rect {
-            Some(rect) if own_node == Some(id) => rect,
-            _ => {
-                if let Some(found) = inline_decoration_rect(items, id, ctx.abs_origin) {
+        let own = own_rect.filter(|_| own_node == Some(id));
+        let candidate_rect = match own {
+            Some(rect) => rect,
+            None => {
+                if let Some(found) = cache.decorations.get(&id).copied() {
                     found
-                } else if let Some(found) = line_bounds(ctx, line) {
+                } else if let Some(found) = cache.line_rect {
                     found
                 } else if let Some(found) = run_rect {
                     found
@@ -1435,25 +1479,24 @@ fn inline_effect_specs(
                 }
             }
         };
-        let step = doc.with_computed_style(id, |cv| {
-            if cv.get_box().display.is_contents() {
-                return InlineEffectStep::Continue;
+        let fixed =
+            own.is_none() && (cache.decorations.contains_key(&id) || cache.line_rect.is_some());
+        let step = if fixed {
+            if let Some(found) = cache.steps.get(&id) {
+                Some(found.clone())
+            } else {
+                let step = inline_effect_step(doc, id, candidate_rect);
+                if let Some(found) = step.as_ref() {
+                    cache.steps.insert(id, found.clone());
+                }
+                step
             }
-            if !is_inline_level_style(cv) {
-                return InlineEffectStep::Stop;
-            }
-            if !inline_element_has_effects(cv) {
-                return InlineEffectStep::Continue;
-            }
-            InlineEffectStep::Apply(Box::new(crate::style_extract::extract_inline_effect_spec(
-                cv,
-                doc,
-                candidate_rect,
-            )))
-        });
+        } else {
+            inline_effect_step(doc, id, candidate_rect)
+        };
         match step {
             Some(InlineEffectStep::Apply(spec)) => {
-                specs.push(*spec);
+                specs.push(spec);
                 current = flat_parent(doc, id);
             }
             Some(InlineEffectStep::Stop) | None => break,
@@ -1786,8 +1829,7 @@ fn paint_pseudo_inline_box<S: PaintSink>(
     ctx: &LinePaintContext<'_>,
     view: LayoutView,
     fragment: Piece,
-    items: &[LineItem],
-    line: &LineBox,
+    cache: &mut LineInlineCache,
     pseudo: &PseudoBox,
     generated_by: Option<BoxId>,
     target: PhysicalRect,
@@ -1795,9 +1837,9 @@ fn paint_pseudo_inline_box<S: PaintSink>(
     piece: InlinePiece,
 ) {
     let (origin, cv) = (pseudo.origin, &*pseudo.style);
-    let effects = pseudo_effect_specs(ctx, items, line, origin, Some(cv), target);
+    let effects = pseudo_effect_specs(ctx, origin, Some(cv), target, cache);
     let ancestor_opacity = match ctx.frag_node {
-        Some(_) => inline_ancestor_opacity(ctx, Some(origin)),
+        Some(_) => inline_ancestor_opacity(ctx, Some(origin), &mut cache.opacity),
         None => 1.0,
     };
     let alpha = cv.get_effects().opacity * ancestor_opacity * ctx.opacity;
@@ -2401,7 +2443,7 @@ fn text_clip_background(
     view: LayoutView,
     fragment: Piece,
     frag_node: Option<NodeId>,
-    items: &[LineItem],
+    decorations: &FxHashMap<NodeId, PhysicalRect>,
     line: &LineBox,
     item: &LineItem,
     generated: Option<&GeneratedText>,
@@ -2436,7 +2478,9 @@ fn text_clip_background(
         let boxes = if ctx.frag_node == Some(element) && frag_node == Some(element) {
             TextClipBoxes::of_fragment(ctx, view, fragment)?
         } else {
-            let target = inline_decoration_rect(items, element, ctx.abs_origin)
+            let target = decorations
+                .get(&element)
+                .copied()
                 .or_else(|| line_bounds(ctx, line))
                 .unwrap_or_else(|| text_run_rect(ctx, line, item));
             TextClipBoxes::of_inline(target, cv)
@@ -2452,7 +2496,7 @@ fn paint_text_run<S: PaintSink>(
     view: LayoutView,
     fragment: Piece,
     frag_node: Option<NodeId>,
-    items: &[LineItem],
+    decorations: &FxHashMap<NodeId, PhysicalRect>,
     line: &LineBox,
     item: &LineItem,
     ctx: &LinePaintContext<'_>,
@@ -2564,9 +2608,16 @@ fn paint_text_run<S: PaintSink>(
     sink.set_glyph_run_style(Some(style.glyph_style));
     let wants_hint = sink.wants_text_run_hint();
     let text_hint = text.filter(|_| wants_hint).and_then(SourceText::text);
-    if let Some(bg) =
-        text_clip_background(ctx, view, fragment, frag_node, items, line, item, generated)
-    {
+    if let Some(bg) = text_clip_background(
+        ctx,
+        view,
+        fragment,
+        frag_node,
+        decorations,
+        line,
+        item,
+        generated,
+    ) {
         sink.push_layer(BlendModeKind::Normal, 1.0, Some(ClipShape::Rect(bg.bounds)));
         paint_backgrounds(
             sink,
