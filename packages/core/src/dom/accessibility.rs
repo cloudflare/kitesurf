@@ -7,8 +7,11 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::hash::Hasher;
 
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 use wave_dom::{Document, NodeKind};
 
@@ -397,117 +400,77 @@ struct Request {
     clickable: Vec<u32>,
 }
 
-fn invalid(key: &'static str) -> String {
-    format!("invalid `{key}`")
-}
+impl<'de> Deserialize<'de> for FormValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FormValueVisitor;
+        impl<'de> Visitor<'de> for FormValueVisitor {
+            type Value = FormValue;
 
-fn json_string(value: serde_json::Value, key: &'static str) -> Result<String, String> {
-    match value {
-        serde_json::Value::String(text) => Ok(text),
-        _ => Err(invalid(key)),
-    }
-}
-
-fn json_bool(value: serde_json::Value, key: &'static str) -> Result<bool, String> {
-    match value {
-        serde_json::Value::Bool(flag) => Ok(flag),
-        _ => Err(invalid(key)),
-    }
-}
-
-fn json_unsigned<T: TryFrom<u64>>(
-    value: serde_json::Value,
-    key: &'static str,
-) -> Result<T, String> {
-    value
-        .as_u64()
-        .and_then(|number| T::try_from(number).ok())
-        .ok_or_else(|| invalid(key))
-}
-
-fn json_u32(value: serde_json::Value, key: &'static str) -> Result<u32, String> {
-    json_unsigned(value, key)
-}
-
-fn json_i32(value: serde_json::Value, key: &'static str) -> Result<i32, String> {
-    value
-        .as_i64()
-        .and_then(|number| i32::try_from(number).ok())
-        .ok_or_else(|| invalid(key))
-}
-
-fn json_u32_list(value: serde_json::Value, key: &'static str) -> Result<Vec<u32>, String> {
-    let serde_json::Value::Array(items) = value else {
-        return Err(invalid(key));
-    };
-    items.into_iter().map(|item| json_u32(item, key)).collect()
-}
-
-fn json_pairs<T>(
-    value: serde_json::Value,
-    key: &'static str,
-    convert: fn(serde_json::Value, &'static str) -> Result<T, String>,
-) -> Result<Vec<(u32, T)>, String> {
-    let serde_json::Value::Array(items) = value else {
-        return Err(invalid(key));
-    };
-    items
-        .into_iter()
-        .map(|item| {
-            let serde_json::Value::Array(pair) = item else {
-                return Err(invalid(key));
-            };
-            let mut pair = pair.into_iter();
-            let id = json_u32(pair.next().ok_or_else(|| invalid(key))?, key)?;
-            let value = convert(pair.next().ok_or_else(|| invalid(key))?, key)?;
-            if pair.next().is_some() {
-                return Err(invalid(key));
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a form value string or UTF-16 code units")
             }
-            Ok((id, value))
-        })
-        .collect()
-}
 
-fn json_bool_pairs(
-    value: serde_json::Value,
-    key: &'static str,
-) -> Result<Vec<(u32, bool)>, String> {
-    json_pairs(value, key, json_bool)
-}
-
-fn json_form_value(value: serde_json::Value, key: &'static str) -> Result<FormValue, String> {
-    match value {
-        serde_json::Value::String(text) => Ok(FormValue::String(text)),
-        serde_json::Value::Array(units) => {
-            let mut out = Vec::with_capacity(units.len());
-            for unit in units {
-                out.push(json_unsigned::<u16>(unit, key)?);
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<FormValue, E> {
+                Ok(FormValue::String(value.to_string()))
             }
-            Ok(FormValue::Utf16(out))
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<FormValue, A::Error> {
+                let mut units = Vec::new();
+                while let Some(unit) = seq.next_element::<u16>()? {
+                    units.push(unit);
+                }
+                Ok(FormValue::Utf16(units))
+            }
         }
-        _ => Err(invalid(key)),
+        deserializer.deserialize_any(FormValueVisitor)
     }
 }
 
-fn json_form_values(
-    value: serde_json::Value,
-    key: &'static str,
-) -> Result<Vec<(u32, FormValue)>, String> {
-    json_pairs(value, key, json_form_value)
-}
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RequestVisitor;
+        impl<'de> Visitor<'de> for RequestVisitor {
+            type Value = Request;
 
-fn json_method(value: serde_json::Value) -> Result<Method, String> {
-    let serde_json::Value::String(name) = value else {
-        return Err(invalid("method"));
-    };
-    match name.as_str() {
-        "full" => Ok(Method::Full),
-        "root" => Ok(Method::Root),
-        "children" => Ok(Method::Children),
-        "ancestors" => Ok(Method::Ancestors),
-        "partial" => Ok(Method::Partial),
-        "query" => Ok(Method::Query),
-        other => Err(format!("unknown variant `{other}`")),
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an accessibility request object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Request, A::Error> {
+                let mut request = Request {
+                    fetch_relatives: true,
+                    ..Request::default()
+                };
+                let mut method: Option<Method> = None;
+                while let Some(key) = map.next_key::<&str>()? {
+                    match key {
+                        "method" => method = Some(map.next_value()?),
+                        "nodeId" => request.node_id = Some(map.next_value()?),
+                        "axId" => request.ax_id = Some(map.next_value()?),
+                        "fetchRelatives" => request.fetch_relatives = map.next_value()?,
+                        "role" => request.role = Some(map.next_value()?),
+                        "accessibleName" => request.accessible_name = Some(map.next_value()?),
+                        "frameId" => request.frame_id = map.next_value()?,
+                        "title" => request.title = map.next_value()?,
+                        "url" => request.url = map.next_value()?,
+                        "depth" => request.depth = Some(map.next_value()?),
+                        "buffered" => request.buffered = map.next_value()?,
+                        "visibility" => request.visibility = map.next_value()?,
+                        "values" => request.values = map.next_value()?,
+                        "checked" => request.checked = map.next_value()?,
+                        "selected" => request.selected = map.next_value()?,
+                        "focusPath" => request.focus_path = map.next_value()?,
+                        "clickable" => request.clickable = map.next_value()?,
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                request.method = method.ok_or_else(|| de::Error::missing_field("method"))?;
+                Ok(request)
+            }
+        }
+        deserializer.deserialize_map(RequestVisitor)
     }
 }
 
@@ -515,42 +478,7 @@ impl Request {
     /// Reads the request object. Unknown keys are ignored and a repeated key keeps its last
     /// value, as a JSON object map does.
     fn from_json(request_json: &str) -> Result<Self, String> {
-        let value: serde_json::Value =
-            serde_json::from_str(request_json).map_err(|error| error.to_string())?;
-        let serde_json::Value::Object(map) = value else {
-            return Err(invalid("request"));
-        };
-        let mut request = Request {
-            fetch_relatives: true,
-            ..Request::default()
-        };
-        let mut method = None;
-        for (key, value) in map {
-            match key.as_str() {
-                "method" => method = Some(json_method(value)?),
-                "nodeId" => request.node_id = Some(json_u32(value, "nodeId")?),
-                "axId" => request.ax_id = Some(json_string(value, "axId")?),
-                "fetchRelatives" => request.fetch_relatives = json_bool(value, "fetchRelatives")?,
-                "role" => request.role = Some(json_string(value, "role")?),
-                "accessibleName" => {
-                    request.accessible_name = Some(json_string(value, "accessibleName")?)
-                }
-                "frameId" => request.frame_id = json_string(value, "frameId")?,
-                "title" => request.title = json_string(value, "title")?,
-                "url" => request.url = json_string(value, "url")?,
-                "depth" => request.depth = Some(json_i32(value, "depth")?),
-                "buffered" => request.buffered = json_bool(value, "buffered")?,
-                "visibility" => request.visibility = json_bool(value, "visibility")?,
-                "values" => request.values = json_form_values(value, "values")?,
-                "checked" => request.checked = json_bool_pairs(value, "checked")?,
-                "selected" => request.selected = json_bool_pairs(value, "selected")?,
-                "focusPath" => request.focus_path = json_u32_list(value, "focusPath")?,
-                "clickable" => request.clickable = json_u32_list(value, "clickable")?,
-                _ => {}
-            }
-        }
-        request.method = method.ok_or_else(|| invalid("method"))?;
-        Ok(request)
+        serde_json::from_str(request_json).map_err(|error| error.to_string())
     }
     /// A negative or oversized depth means no limit.
     fn depth_limit(&self) -> Option<u32> {
@@ -567,7 +495,8 @@ impl Request {
     }
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 enum Method {
     #[default]
     Full,

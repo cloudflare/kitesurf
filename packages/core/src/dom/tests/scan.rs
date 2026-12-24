@@ -38,8 +38,8 @@ fn scan_value(html: &str) -> Value {
 }
 
 fn scan_in_chunks(html: &str, chunk_bytes: usize) -> Value {
-    serde_json::to_value(crate::dom::scan::scan_document_in_chunks(html, chunk_bytes))
-        .expect("scan serializes")
+    let scan = crate::dom::scan::scan_document_in_chunks(html, chunk_bytes);
+    serde_json::from_str(&crate::dom::scan::write_scan_json(&scan)).expect("scan JSON parses")
 }
 
 #[test]

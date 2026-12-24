@@ -5,43 +5,34 @@
 //! Pre-navigation source scans folded into [`super::scan::DocScanner`]: font requirements,
 //! leading doctype byte offset, and inline `on*=` event-handler attribute detection.
 
-use serde::Serialize;
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SourceFontScan {
     pub outline: bool,
-    #[serde(rename = "outlineNonLatin")]
     pub outline_non_latin: bool,
     pub symbols: bool,
     pub symbols2: bool,
     pub math: bool,
     pub emoji: bool,
     pub cjk: bool,
-    #[serde(rename = "cjkRegions")]
     pub cjk_regions: Vec<&'static str>,
     pub mono: bool,
     pub serif: bool,
     pub scripts: Vec<&'static str>,
-    #[serde(rename = "namedRefs")]
     pub named_refs: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SourceDoctype {
     pub markup: String,
-    #[serde(rename = "utf8End")]
     pub utf8_end: usize,
     pub name: String,
-    #[serde(rename = "publicId")]
     pub public_id: String,
-    #[serde(rename = "systemId")]
     pub system_id: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SourceScan {
     pub fonts: SourceFontScan,
-    #[serde(rename = "eventHandlerAttributes")]
     pub event_handler_attributes: bool,
     pub doctype: Option<SourceDoctype>,
 }

@@ -10,8 +10,8 @@ use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{
     BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
 };
-use serde::Serialize;
 use std::cell::{Cell, RefCell};
+use std::fmt::Write as _;
 use wasm_bindgen::prelude::*;
 
 mod integration_html;
@@ -24,29 +24,18 @@ const MAX_UTF8_CONT_BACKUP_BYTES: usize = 3;
 const UTF8_CONT_MASK: u8 = 0xC0;
 const UTF8_CONT_TAG: u8 = 0x80;
 
-/// Serialized scan used when `serde_json` fails, which no `ScanResult` value does.
-const SCAN_JSON_FALLBACK: &str = concat!(
-    "{\"title\":\"\",\"baseHref\":null,\"metaCsp\":[],\"importMaps\":[],\"scripts\":[],",
-    "\"iframes\":[],\"modulePreloads\":[]}"
-);
-
-#[derive(Serialize)]
 pub(crate) struct ScanScript {
     pub src: Option<String>,
     pub kind: &'static str,
     pub defer: bool,
-    #[serde(rename = "async")]
     pub is_async: bool,
     pub body: String,
-    #[serde(rename = "crossOrigin")]
     pub cross_origin: Option<String>,
     pub integrity: Option<String>,
     pub nonce: Option<String>,
-    #[serde(rename = "scriptDomIndex")]
     pub script_dom_index: usize,
 }
 
-#[derive(Serialize)]
 pub(crate) struct ScanIframe {
     pub src: Option<String>,
     pub srcdoc: Option<String>,
@@ -54,43 +43,197 @@ pub(crate) struct ScanIframe {
     pub name: Option<String>,
     pub id: Option<String>,
     pub loading: Option<String>,
-    #[serde(rename = "docOrderIndex")]
     pub doc_order_index: usize,
 }
 
-#[derive(Serialize)]
 pub(crate) struct ScanImportMap {
     pub body: String,
-    #[serde(rename = "scriptDomIndex")]
     pub script_dom_index: usize,
-    #[serde(rename = "baseHref")]
     pub base_href: Option<String>,
     pub nonce: Option<String>,
 }
 
-#[derive(Serialize)]
 pub(crate) struct ScanModulePreload {
     pub href: String,
     pub nonce: Option<String>,
     pub integrity: Option<String>,
-    #[serde(rename = "crossOrigin")]
     pub cross_origin: Option<String>,
 }
 
-#[derive(Serialize)]
 pub(crate) struct ScanResult {
     pub title: String,
-    #[serde(rename = "baseHref")]
     pub base_href: Option<String>,
-    #[serde(rename = "metaCsp")]
     pub meta_csp: Vec<String>,
-    #[serde(rename = "importMaps")]
     pub import_maps: Vec<ScanImportMap>,
     pub scripts: Vec<ScanScript>,
     pub iframes: Vec<ScanIframe>,
-    #[serde(rename = "modulePreloads")]
     pub module_preloads: Vec<ScanModulePreload>,
     pub source: SourceScan,
+}
+
+fn write_string(out: &mut String, value: &str) {
+    crate::dom::accessibility::write_string(out, value);
+}
+
+fn write_flag(out: &mut String, value: bool) {
+    out.push_str(if value { "true" } else { "false" });
+}
+
+fn write_index(out: &mut String, value: usize) {
+    let _ = write!(out, "{value}");
+}
+
+fn write_opt_string(out: &mut String, value: Option<&str>) {
+    match value {
+        Some(text) => write_string(out, text),
+        None => out.push_str("null"),
+    }
+}
+
+fn write_items<T>(out: &mut String, items: &[T], write: impl Fn(&mut String, &T)) {
+    for (index, item) in items.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        write(out, item);
+    }
+}
+
+fn write_script(out: &mut String, script: &ScanScript) {
+    out.push_str("{\"src\":");
+    write_opt_string(out, script.src.as_deref());
+    out.push_str(",\"kind\":");
+    write_string(out, script.kind);
+    out.push_str(",\"defer\":");
+    write_flag(out, script.defer);
+    out.push_str(",\"async\":");
+    write_flag(out, script.is_async);
+    out.push_str(",\"body\":");
+    write_string(out, &script.body);
+    out.push_str(",\"crossOrigin\":");
+    write_opt_string(out, script.cross_origin.as_deref());
+    out.push_str(",\"integrity\":");
+    write_opt_string(out, script.integrity.as_deref());
+    out.push_str(",\"nonce\":");
+    write_opt_string(out, script.nonce.as_deref());
+    out.push_str(",\"scriptDomIndex\":");
+    write_index(out, script.script_dom_index);
+    out.push('}');
+}
+
+fn write_iframe(out: &mut String, frame: &ScanIframe) {
+    out.push_str("{\"src\":");
+    write_opt_string(out, frame.src.as_deref());
+    out.push_str(",\"srcdoc\":");
+    write_opt_string(out, frame.srcdoc.as_deref());
+    out.push_str(",\"sandbox\":");
+    write_opt_string(out, frame.sandbox.as_deref());
+    out.push_str(",\"name\":");
+    write_opt_string(out, frame.name.as_deref());
+    out.push_str(",\"id\":");
+    write_opt_string(out, frame.id.as_deref());
+    out.push_str(",\"loading\":");
+    write_opt_string(out, frame.loading.as_deref());
+    out.push_str(",\"docOrderIndex\":");
+    write_index(out, frame.doc_order_index);
+    out.push('}');
+}
+
+fn write_import_map(out: &mut String, map: &ScanImportMap) {
+    out.push_str("{\"body\":");
+    write_string(out, &map.body);
+    out.push_str(",\"scriptDomIndex\":");
+    write_index(out, map.script_dom_index);
+    out.push_str(",\"baseHref\":");
+    write_opt_string(out, map.base_href.as_deref());
+    out.push_str(",\"nonce\":");
+    write_opt_string(out, map.nonce.as_deref());
+    out.push('}');
+}
+
+fn write_module_preload(out: &mut String, preload: &ScanModulePreload) {
+    out.push_str("{\"href\":");
+    write_string(out, &preload.href);
+    out.push_str(",\"nonce\":");
+    write_opt_string(out, preload.nonce.as_deref());
+    out.push_str(",\"integrity\":");
+    write_opt_string(out, preload.integrity.as_deref());
+    out.push_str(",\"crossOrigin\":");
+    write_opt_string(out, preload.cross_origin.as_deref());
+    out.push('}');
+}
+
+fn write_source_scan(out: &mut String, source: &SourceScan) {
+    let fonts = &source.fonts;
+    out.push_str("{\"fonts\":{\"outline\":");
+    write_flag(out, fonts.outline);
+    out.push_str(",\"outlineNonLatin\":");
+    write_flag(out, fonts.outline_non_latin);
+    out.push_str(",\"symbols\":");
+    write_flag(out, fonts.symbols);
+    out.push_str(",\"symbols2\":");
+    write_flag(out, fonts.symbols2);
+    out.push_str(",\"math\":");
+    write_flag(out, fonts.math);
+    out.push_str(",\"emoji\":");
+    write_flag(out, fonts.emoji);
+    out.push_str(",\"cjk\":");
+    write_flag(out, fonts.cjk);
+    out.push_str(",\"cjkRegions\":[");
+    write_items(out, &fonts.cjk_regions, |out, tag| write_string(out, tag));
+    out.push_str("],\"mono\":");
+    write_flag(out, fonts.mono);
+    out.push_str(",\"serif\":");
+    write_flag(out, fonts.serif);
+    out.push_str(",\"scripts\":[");
+    write_items(out, &fonts.scripts, |out, tag| write_string(out, tag));
+    out.push_str("],\"namedRefs\":");
+    write_flag(out, fonts.named_refs);
+    out.push_str("},\"eventHandlerAttributes\":");
+    write_flag(out, source.event_handler_attributes);
+    out.push_str(",\"doctype\":");
+    match &source.doctype {
+        None => out.push_str("null"),
+        Some(doctype) => {
+            out.push_str("{\"markup\":");
+            write_string(out, &doctype.markup);
+            out.push_str(",\"utf8End\":");
+            write_index(out, doctype.utf8_end);
+            out.push_str(",\"name\":");
+            write_string(out, &doctype.name);
+            out.push_str(",\"publicId\":");
+            write_string(out, &doctype.public_id);
+            out.push_str(",\"systemId\":");
+            write_string(out, &doctype.system_id);
+            out.push('}');
+        }
+    }
+    out.push('}');
+}
+
+/// The scan as JSON. Absent optional values are `null`, as the startup probe expects.
+pub(crate) fn write_scan_json(result: &ScanResult) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str("{\"title\":");
+    write_string(&mut out, &result.title);
+    out.push_str(",\"baseHref\":");
+    write_opt_string(&mut out, result.base_href.as_deref());
+    out.push_str(",\"metaCsp\":[");
+    write_items(&mut out, &result.meta_csp, |out, value| {
+        write_string(out, value)
+    });
+    out.push_str("],\"importMaps\":[");
+    write_items(&mut out, &result.import_maps, write_import_map);
+    out.push_str("],\"scripts\":[");
+    write_items(&mut out, &result.scripts, write_script);
+    out.push_str("],\"iframes\":[");
+    write_items(&mut out, &result.iframes, write_iframe);
+    out.push_str("],\"modulePreloads\":[");
+    write_items(&mut out, &result.module_preloads, write_module_preload);
+    out.push_str("],\"source\":");
+    write_source_scan(&mut out, &result.source);
+    out.push('}');
+    out
 }
 
 enum Capture {
@@ -1484,8 +1627,7 @@ impl DocScanner {
 
     /// The scan of everything pushed, as JSON.
     pub fn finish(self) -> String {
-        serde_json::to_string(&self.finish_scan())
-            .unwrap_or_else(|_| SCAN_JSON_FALLBACK.to_string())
+        write_scan_json(&self.finish_scan())
     }
 
     /// The scan of everything pushed: JSON with inline script bodies blanked, plus those bodies
@@ -1595,8 +1737,6 @@ impl DocScanner {
         for script in &mut result.scripts {
             bodies.push(std::mem::take(&mut script.body));
         }
-        let meta_json =
-            serde_json::to_string(&result).unwrap_or_else(|_| SCAN_JSON_FALLBACK.to_string());
-        (meta_json, bodies)
+        (write_scan_json(&result), bodies)
     }
 }
