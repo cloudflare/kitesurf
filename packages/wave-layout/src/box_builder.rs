@@ -24,9 +24,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::box_tree::splice::Counters;
 use crate::box_tree::{
-    is_inline_level_box, BoxKind, BoxMetadata, BoxNode, BoxTree, StyleId,
-    BOX_FLAG_INLINE_CONTENT, BOX_FLAG_INLINE_DOM_DIRECT, BOX_FLAG_MARKER_IMAGE,
-    BOX_FLAG_OUTSIDE_MARKER, BOX_FLAG_PLACEHOLDER_LINE,
+    is_inline_level_box, BoxKind, BoxMetadata, BoxNode, BoxTree, StyleId, BOX_FLAG_INLINE_CONTENT,
+    BOX_FLAG_INLINE_DOM_DIRECT, BOX_FLAG_MARKER_IMAGE, BOX_FLAG_OUTSIDE_MARKER,
+    BOX_FLAG_PLACEHOLDER_LINE,
 };
 use crate::geometry::LogicalEdges;
 use crate::style_extract::{
@@ -37,7 +37,7 @@ use crate::style_extract::{
 };
 use crate::BoxId;
 use style::properties::generated::longhands::_moz_box_orient::computed_value::T as BoxOrient;
-use style::values::specified::box_::DisplayInside;
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 
 mod base_select;
 mod children;
@@ -204,6 +204,7 @@ struct Builder<'a> {
     reads_outside: bool, // Text shows a counter that starts in front of the elements built here.
 }
 
+#[derive(Default)]
 struct ElementCounterState {
     ops: Vec<CounterOp>,
     is_list_item: bool,
@@ -265,28 +266,11 @@ impl Builder<'_> {
         {
             return cached;
         }
-        let id = self.inline_content_style(base);
+        let style = inline_content_style_of(self.tree.style_by_id(base));
+        let id = self.tree.push_style(style);
         self.display_override_cache
             .insert((base, DisplayMode::Inline), id);
         id
-    }
-
-    /// The style of an inline box that holds generated content: no edges, size, position or
-    /// content of its own, so only the inherited text properties remain.
-    fn inline_content_style(&mut self, base: StyleId) -> StyleId {
-        let mut cloned = self.tree.style_by_id(base).clone();
-        cloned.display = DisplayMode::Inline;
-        cloned.position = PositionKind::Static;
-        cloned.float = FloatSide::None;
-        cloned.vertical_align = VerticalAlign::Baseline;
-        let text_box = cloned.text_box().without_trim();
-        cloned.rare = None;
-        cloned.set_rare(|rare| rare.text_box = text_box);
-        cloned.margin = [LengthPctAuto::Px(0.0); 4];
-        cloned.border = [0.0; 4];
-        cloned.width = LengthPctAuto::Auto;
-        cloned.height = LengthPctAuto::Auto;
-        self.tree.push_style(cloned)
     }
 
     fn build_node(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
@@ -422,58 +406,22 @@ impl Builder<'_> {
         plain.position = PositionKind::Static;
         plain.float = FloatSide::None;
         let text_box = plain.text_box().without_trim();
-        plain.set_rare(|rare| rare.text_box = text_box);
+        plain.set_text_box(text_box);
         self.tree.push_style(plain)
     }
 
+    #[inline(never)]
     fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
         let doc = self.doc;
-        if doc.element(node).is_some_and(shows_no_children) {
+        let el = doc.element(node);
+        if el.is_some_and(shows_no_children) {
             return;
         }
-        let is_details = doc
-            .element(node)
-            .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("details"));
-        if is_details {
-            let summary = light_children(doc, node).find(|&child| {
-                doc.element(child)
-                    .is_some_and(|c| c.ns.is_html() && c.local_name == local_name!("summary"))
-            });
-            if let Some(summary) = summary {
-                self.build_node(summary, style, kind);
-            } else {
-                self.push_default_summary(node, style);
-            }
-            if is_closed_details(doc, node) {
-                let mark = self.child_stack.len();
-                for child in light_children(doc, node) {
-                    if Some(child) == summary {
-                        continue;
-                    }
-                    self.build_node(child, style, kind);
-                }
-                if self.child_stack.len() > mark {
-                    self.skip_children(mark, style);
-                }
-                return;
-            }
-            let mark = self.child_stack.len();
-            for_each_flat_child(doc, node, |child| {
-                if Some(child) == summary {
-                    return;
-                }
-                self.build_node(child, style, kind);
-            });
-            // The content of the element is one item of a flex or grid container.
-            if matches!(kind, BoxKind::Flex | BoxKind::Grid) && self.child_stack.len() > mark {
-                self.wrap_children(mark, style);
-            }
+        if el.is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("details")) {
+            self.build_details_children(node, style, kind);
             return;
         }
-        let optgroup = doc
-            .element(node)
-            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "optgroup");
-        if optgroup {
+        if el.is_some_and(|el| el.ns.is_html() && &*el.local_name == "optgroup") {
             self.push_optgroup_label(node, style);
         }
         if self.push_alt_text(node, style) || self.push_base_select(node, style, kind) {
@@ -482,6 +430,43 @@ impl Builder<'_> {
         for_each_flat_child(doc, node, |child| {
             self.build_node(child, style, kind);
         });
+    }
+
+    /// The children of a `<details>`: its summary and the content that follows it.
+    #[cold]
+    #[inline(never)]
+    fn build_details_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
+        let doc = self.doc;
+        let summary = light_children(doc, node).find(|&child| {
+            doc.element(child)
+                .is_some_and(|c| c.ns.is_html() && c.local_name == local_name!("summary"))
+        });
+        if let Some(summary) = summary {
+            self.build_node(summary, style, kind);
+        } else {
+            self.push_default_summary(node, style);
+        }
+        if is_closed_details(doc, node) {
+            let mark = self.child_stack.len();
+            for child in light_children(doc, node).filter(|&child| Some(child) != summary) {
+                self.build_node(child, style, kind);
+            }
+            if self.child_stack.len() > mark {
+                self.skip_children(mark, style);
+            }
+            return;
+        }
+        let mark = self.child_stack.len();
+        for_each_flat_child(doc, node, |child| {
+            if Some(child) == summary {
+                return;
+            }
+            self.build_node(child, style, kind);
+        });
+        // The content of the element is one item of a flex or grid container.
+        if matches!(kind, BoxKind::Flex | BoxKind::Grid) && self.child_stack.len() > mark {
+            self.wrap_children(mark, style);
+        }
     }
 
     /// The line of a `<details>` without a `<summary>`: a marker and the label the UA supplies.
@@ -537,16 +522,8 @@ impl Builder<'_> {
         let keeps_size = has_sizes && (is_sized_icon || lacks_alt_or_quirks(doc, node));
         let mark = self.child_stack.len();
         let icon_style = self.alt_icon_style(style);
-        let mut icon = BoxNode::new(BoxKind::Replaced, None, icon_style);
-        icon.extra_idx = self.tree.push_meta(BoxMetadata {
-            natural_width: Some(16.0),
-            natural_height: Some(16.0),
-            has_natural_size: true,
-            col_span: 1,
-            row_span: 1,
-            ..BoxMetadata::default()
-        });
-        let icon = self.tree.alloc_box(icon);
+        let meta = natural_meta(Some(16.0), Some(16.0), None, true);
+        let icon = self.alloc_replaced_box(None, icon_style, meta, 0);
         self.child_stack.push(icon);
         if let Some(text) = text {
             let text_style = self.text_style_for(style);
@@ -561,6 +538,7 @@ impl Builder<'_> {
 
     /// Put the icon and the text in a clipped box as large as the image, with 2px sides. A height
     /// from the ratio is none that a percentage can use, so the box is as high as its content.
+    #[inline(never)]
     fn wrap_alt_text(&mut self, mark: usize, style: StyleId) {
         let parent = self.tree.style_by_id(style);
         let mut frame = filled_label_style(parent);
@@ -568,7 +546,7 @@ impl Builder<'_> {
         if parent.height.is_auto() {
             frame.height = LengthPctAuto::Auto;
         }
-        frame.rare_mut().padding = [LengthPct::Px(2.0); 4];
+        frame.set_padding([LengthPct::Px(2.0); 4]);
         let frame = self.tree.push_style(frame);
         let frame = self
             .tree
@@ -581,6 +559,7 @@ impl Builder<'_> {
 
     /// The label of an image button without a picture has a fixed room of 8px on both sides. With
     /// a width and a height, a button without `alt` shows it in a clipped box as large as itself.
+    #[inline(never)]
     fn push_image_input_label(&mut self, node: NodeId, text: String, style: StyleId) {
         let parent = self.tree.style_by_id(style);
         let is_sized = matches!(
@@ -595,18 +574,16 @@ impl Builder<'_> {
             let label = BoxStyle::inherited_for_anonymous(parent, DisplayMode::Inline);
             (BoxKind::Inline, label)
         };
-        label.rare_mut().padding = [
+        label.set_padding([
             LengthPct::Px(0.0),
             LengthPct::Px(8.0),
             LengthPct::Px(0.0),
             LengthPct::Px(8.0),
-        ];
+        ]);
         let label_style = self.tree.push_style(label);
         let text_style = self.text_style_for(style);
         let text = self.tree.alloc_synthetic_text(text, text_style);
-        let label = self
-            .tree
-            .alloc_box(BoxNode::new(kind, None, label_style));
+        let label = self.tree.alloc_box(BoxNode::new(kind, None, label_style));
         self.tree.append_child(label, text);
         self.child_stack.push(label);
     }
@@ -619,14 +596,13 @@ impl Builder<'_> {
         let mut label_style = BoxStyle::inherited_for_anonymous(parent, DisplayMode::Block);
         label_style.font_weight = 700.0;
         label_style.line_height = None;
-        let rare = label_style.rare_mut();
-        rare.min_height = LengthPctAuto::Px(layout_length(parent.font_size * 1.2));
-        rare.padding = [
+        label_style.set_min_height(LengthPctAuto::Px(layout_length(parent.font_size * 1.2)));
+        label_style.set_padding([
             LengthPct::Px(0.0),
             LengthPct::Px(2.0),
             LengthPct::Px(1.0),
             LengthPct::Px(2.0),
-        ];
+        ]);
         let style_id = self.tree.push_style(label_style);
         let block = self
             .tree
@@ -652,12 +628,7 @@ impl Builder<'_> {
     fn element_counter_ops(&mut self, node: NodeId) -> ElementCounterState {
         let doc = self.doc;
         let Some(el) = doc.element(node) else {
-            return ElementCounterState {
-                ops: Vec::new(),
-                is_list_item: false,
-                is_contents: false,
-                ordinal: None,
-            };
+            return ElementCounterState::default();
         };
         let sid = self.element_style(node, el);
         let (display, is_list_item, is_contents) = {
@@ -670,12 +641,7 @@ impl Builder<'_> {
             )
         };
         if display == DisplayMode::None {
-            return ElementCounterState {
-                ops: Vec::new(),
-                is_list_item: false,
-                is_contents: false,
-                ordinal: None,
-            };
+            return ElementCounterState::default();
         }
         let (mut resets, increments, sets) = partition_counter_ops(style_counter_ops(doc, node));
         let is_list_item_reset =
@@ -834,17 +800,22 @@ impl Builder<'_> {
     /// The box of an element that its `content` replaces with an image.
     #[inline(never)]
     fn push_content_image(&mut self, node: NodeId, style: StyleId) {
-        let mut image = BoxNode::new(BoxKind::Replaced, Some(node), style);
-        image.extra_idx = self.tree.push_meta(BoxMetadata {
-            natural_width: Some(0.0),
-            natural_height: Some(0.0),
-            has_natural_size: true,
-            col_span: 1,
-            row_span: 1,
-            ..BoxMetadata::default()
-        });
-        let id = self.tree.alloc_box(image);
+        let meta = natural_meta(Some(0.0), Some(0.0), None, true);
+        let id = self.alloc_replaced_box(Some(node), style, meta, 0);
         self.child_stack.push(id);
+    }
+
+    fn alloc_replaced_box(
+        &mut self,
+        node: Option<NodeId>,
+        style: StyleId,
+        meta: BoxMetadata,
+        flags: u8,
+    ) -> BoxId {
+        let mut box_node = BoxNode::new(BoxKind::Replaced, node, style);
+        box_node.extra_idx = self.tree.push_meta(meta);
+        box_node.flags = flags;
+        self.tree.alloc_box(box_node)
     }
 
     fn build_element_box(
@@ -1009,7 +980,11 @@ impl Builder<'_> {
             // Zero reaches to the end of the section; `place_cell` cuts it there.
             let rows = self.doc.attr(node, &LocalName::from("rowspan"));
             let is_rest = rows.is_some_and(|rows| rows.trim().parse::<i64>() == Ok(0));
-            meta.row_span = if is_rest { u16::MAX } else { parse_table_span(self.doc, node, "rowspan") };
+            meta.row_span = if is_rest {
+                u16::MAX
+            } else {
+                parse_table_span(self.doc, node, "rowspan")
+            };
         } else {
             let style_data = self.tree.style_by_id(style).clone();
             populate_replaced_metadata(self.doc, node, el, &mut meta, &style_data, self.fonts);
@@ -1084,6 +1059,7 @@ impl Builder<'_> {
     /// An inline image with text or a size is an inline-block that holds its icon and the text.
     /// Its width and height count only when it keeps its size. The text is never in columns.
     #[inline(never)]
+    #[inline(never)]
     fn alt_text_style(&mut self, base: StyleId, alt: AltBox) -> StyleId {
         if let Some(&cached) = self.alt_text_style_cache.get(&(base, alt)) {
             return cached;
@@ -1096,7 +1072,7 @@ impl Builder<'_> {
             if !matches!(alt, AltBox::SizedText | AltBox::SizedIcon) {
                 cloned.width = LengthPctAuto::Auto;
                 cloned.height = LengthPctAuto::Auto;
-                cloned.set_rare(|rare| rare.aspect_ratio = None);
+                cloned.set_aspect_ratio(None);
             }
         }
         if self.doc.is_quirks_mode() && !matches!(alt, AltBox::Text | AltBox::Icon) {
@@ -1108,7 +1084,7 @@ impl Builder<'_> {
             }
         }
         if alt == AltBox::Button && cloned.min_height().is_auto() && cloned.height.is_auto() {
-            cloned.rare_mut().min_height = LengthPctAuto::Px(16.0);
+            cloned.set_min_height(LengthPctAuto::Px(16.0));
         }
         if cloned.is_multicol() {
             if let Some(rare) = cloned.rare.as_mut().map(Arc::make_mut) {
@@ -1123,6 +1099,7 @@ impl Builder<'_> {
     }
 
     /// The broken image icon is a 16px square that floats left of the alt text.
+    #[inline(never)]
     fn alt_icon_style(&mut self, base: StyleId) -> StyleId {
         if let Some(&cached) = self.alt_icon_style_cache.get(&base) {
             return cached;
@@ -1221,10 +1198,9 @@ impl Builder<'_> {
             return children;
         }
         let mut out = match kind {
-            BoxKind::Table
-            | BoxKind::TableRowGroup
-            | BoxKind::TableHeaderGroup
-            | BoxKind::TableFooterGroup => self.fixup_table_children(children, style, kind),
+            kind if kind == BoxKind::Table || is_table_section(kind) => {
+                self.fixup_table_children(children, style, kind)
+            }
             BoxKind::TableRow => self.fixup_row_children(children, style),
             BoxKind::TableColumn => Vec::new(),
             BoxKind::TableColumnGroup => children
@@ -1232,8 +1208,7 @@ impl Builder<'_> {
                 .filter(|&id| self.box_kind(id) == Some(BoxKind::TableColumn))
                 .collect(),
             BoxKind::Inline | BoxKind::Block if self.is_ruby_container(style) => {
-                let children = self.wrap_orphan_table_children(children, style, kind);
-                self.fixup_ruby_children(children, style)
+                self.normalize_ruby_children(children, style, kind)
             }
             _ => self.wrap_orphan_table_children(children, style, kind),
         };
@@ -1281,6 +1256,18 @@ impl Builder<'_> {
         out
     }
 
+    #[cold]
+    #[inline(never)]
+    fn normalize_ruby_children(
+        &mut self,
+        children: Vec<BoxId>,
+        style: StyleId,
+        kind: BoxKind,
+    ) -> Vec<BoxId> {
+        let children = self.wrap_orphan_table_children(children, style, kind);
+        self.fixup_ruby_children(children, style)
+    }
+
     fn is_valid_table_container_child(&self, id: BoxId, container: BoxKind) -> bool {
         if container == BoxKind::Table {
             self.is_valid_table_child(id)
@@ -1289,6 +1276,8 @@ impl Builder<'_> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn fixup_table_children(
         &mut self,
         children: Vec<BoxId>,
@@ -1324,18 +1313,7 @@ impl Builder<'_> {
     }
 
     fn is_valid_table_child(&self, id: BoxId) -> bool {
-        matches!(
-            self.box_kind(id),
-            Some(
-                BoxKind::TableRowGroup
-                    | BoxKind::TableHeaderGroup
-                    | BoxKind::TableFooterGroup
-                    | BoxKind::TableRow
-                    | BoxKind::TableColumn
-                    | BoxKind::TableColumnGroup
-                    | BoxKind::TableCaption
-            )
-        )
+        self.box_kind(id).is_some_and(is_table_internal_kind)
     }
 
     fn trim_collapsible_table_whitespace<'b>(&self, mut run: &'b [BoxId]) -> &'b [BoxId] {
@@ -1417,7 +1395,7 @@ impl Builder<'_> {
         let mut cloned = self.tree.style_by_id(style_id).clone();
         cloned.display = DisplayMode::Inline;
         let text_box = cloned.text_box().without_trim();
-        cloned.set_rare(|rare| rare.text_box = text_box);
+        cloned.set_text_box(text_box);
         let sid = self.tree.push_style(cloned);
         if let Some(node) = self.tree.get_mut(child) {
             node.style_id = sid;
@@ -1575,19 +1553,8 @@ impl Builder<'_> {
     }
 
     fn is_orphan_table_internal(&self, id: BoxId) -> bool {
-        matches!(
-            self.box_kind(id),
-            Some(
-                BoxKind::TableRowGroup
-                    | BoxKind::TableHeaderGroup
-                    | BoxKind::TableFooterGroup
-                    | BoxKind::TableRow
-                    | BoxKind::TableCell
-                    | BoxKind::TableColumn
-                    | BoxKind::TableColumnGroup
-                    | BoxKind::TableCaption
-            )
-        )
+        self.box_kind(id)
+            .is_some_and(|kind| matches!(kind, BoxKind::TableCell) || is_table_internal_kind(kind))
     }
 
     fn wrap_mixed_children(&mut self, children: Vec<BoxId>, style: StyleId) -> Vec<BoxId> {
@@ -1897,7 +1864,8 @@ impl Builder<'_> {
                     }
                 }
                 GeneratedContent::Image(url) => {
-                    let style = self.inline_content_style(base_style);
+                    let style = inline_content_style_of(self.tree.style_by_id(base_style));
+                    let style = self.tree.push_style(style);
                     if let Some(image) = self.alloc_generated_image(&url, style) {
                         self.tree.append_child(pseudo_box, image);
                     }
@@ -1942,17 +1910,14 @@ impl Builder<'_> {
     /// A replaced box for one loaded `content: url()` image, with its natural size.
     fn alloc_generated_image(&mut self, url: &str, style: StyleId) -> Option<BoxId> {
         let natural = self.doc.content_image_size(url)?;
-        let mut image = BoxNode::new(BoxKind::Replaced, None, style);
-        image.extra_idx = self.tree.push_meta(BoxMetadata {
-            natural_width: natural.width,
-            natural_height: natural.height,
-            aspect_ratio: natural.aspect_ratio,
-            has_natural_size: natural.width.is_some() && natural.height.is_some(),
-            col_span: 1,
-            row_span: 1,
-            ..BoxMetadata::default()
-        });
-        let id = self.tree.alloc_box(image);
+        let has_natural_size = natural.width.is_some() && natural.height.is_some();
+        let meta = natural_meta(
+            natural.width,
+            natural.height,
+            natural.aspect_ratio,
+            has_natural_size,
+        );
+        let id = self.alloc_replaced_box(None, style, meta, 0);
         self.tree.set_content_image_url(id, url.to_string());
         Some(id)
     }
@@ -2089,21 +2054,10 @@ impl Builder<'_> {
         let marker = if let Some(image) = image {
             self.alloc_marker_image(image, text_style, inside)
         } else {
-            let marker_text_style = if inside {
-                let mut style = self.tree.style_by_id(text_style).clone();
-                if symbol.is_some() {
-                    // The space is the gap after the symbol, and no break may part them from
-                    // the content.
-                    style.white_space = WhiteSpaceMode::Pre;
-                }
-                style.rare_mut().list_style_type = symbol.unwrap_or(ListStyleType::None);
-                self.tree.push_style(style)
-            } else {
-                if symbol.is_some() {
-                    text.truncate(text.trim_end().len());
-                }
-                self.outside_marker_style(text_style, symbol)
-            };
+            if !inside && symbol.is_some() {
+                text.truncate(text.trim_end().len());
+            }
+            let marker_text_style = self.marker_text_style(text_style, inside, symbol);
             self.tree.alloc_synthetic_text(text, marker_text_style)
         };
         if !inside {
@@ -2114,6 +2068,33 @@ impl Builder<'_> {
         self.tree
             .set_pseudo_source(marker, node, PseudoElement::Marker);
         Some(marker)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn marker_text_style(
+        &mut self,
+        base: StyleId,
+        inside: bool,
+        symbol: Option<ListStyleType>,
+    ) -> StyleId {
+        let mut style = if inside {
+            self.tree.style_by_id(base).clone()
+        } else {
+            let mut style = BoxStyle::inherited_for_anonymous(
+                self.tree.style_by_id(base),
+                DisplayMode::InlineBlock,
+            );
+            style.position = PositionKind::Absolute;
+            style.text_align = TextAlign::Start;
+            style.set_text_indent(LengthPct::Px(0.0));
+            style
+        };
+        if !inside || symbol.is_some() {
+            style.white_space = WhiteSpaceMode::Pre;
+        }
+        style.set_list_style_type(symbol.unwrap_or(ListStyleType::None));
+        self.tree.push_style(style)
     }
 
     /// The marker of a list item, which is `node` or its `pseudo`. `style` is only read when there
@@ -2136,20 +2117,6 @@ impl Builder<'_> {
         marker_style_from_computed(&computed.get_list().list_style_type.0, scope, author)
     }
 
-    /// Without a `::marker` rule `base` is the item's own style, whose padding, size, alignment
-    /// and indent would move text that has to end on the item's content edge.
-    fn outside_marker_style(&mut self, base: StyleId, symbol: Option<ListStyleType>) -> StyleId {
-        let parent = self.tree.style_by_id(base);
-        let mut style = BoxStyle::inherited_for_anonymous(parent, DisplayMode::InlineBlock);
-        style.position = PositionKind::Absolute;
-        style.white_space = WhiteSpaceMode::Pre;
-        style.text_align = TextAlign::Start;
-        let rare = style.rare_mut();
-        rare.text_indent = LengthPct::Px(0.0);
-        rare.list_style_type = symbol.unwrap_or(ListStyleType::None);
-        self.tree.push_style(style)
-    }
-
     /// The image is a replaced box so that line layout stands it on the baseline. Its end margin
     /// is the gap before the item's text, which stays when the marker is inside.
     fn alloc_marker_image(&mut self, natural: NaturalSize, base: StyleId, inside: bool) -> BoxId {
@@ -2166,19 +2133,10 @@ impl Builder<'_> {
         }
         .to_physical(style.writing_mode, style.direction);
         style.margin = [gap.top, gap.right, gap.bottom, gap.left].map(LengthPctAuto::Px);
-        style.rare_mut().list_style_type = ListStyleType::None;
+        style.set_list_style_type(ListStyleType::None);
         let style_id = self.tree.push_style(style);
-        let mut node = BoxNode::new(BoxKind::Replaced, None, style_id);
-        node.flags = BOX_FLAG_MARKER_IMAGE;
-        node.extra_idx = self.tree.push_meta(BoxMetadata {
-            natural_width: natural.width,
-            natural_height: natural.height,
-            aspect_ratio: natural.aspect_ratio,
-            col_span: 1,
-            row_span: 1,
-            ..BoxMetadata::default()
-        });
-        self.tree.alloc_box(node)
+        let meta = natural_meta(natural.width, natural.height, natural.aspect_ratio, false);
+        self.alloc_replaced_box(None, style_id, meta, BOX_FLAG_MARKER_IMAGE)
     }
 
     fn box_kind(&self, id: BoxId) -> Option<BoxKind> {
@@ -2208,9 +2166,8 @@ impl Builder<'_> {
             let parent = self.tree.style_by_id(base_style);
             let mut style = BoxStyle::inherited_for_anonymous(parent, display);
             if kind == BoxKind::Table {
-                let rare = style.rare_mut();
-                rare.border_collapse = parent.border_collapse();
-                rare.border_spacing = parent.border_spacing();
+                style.set_border_collapse(parent.border_collapse());
+                style.set_border_spacing(parent.border_spacing());
             }
             let id = self.tree.push_style(style);
             self.anonymous_style_cache.insert((base_style, display), id);
@@ -2827,6 +2784,23 @@ fn range_size() -> (f32, f32) {
     (RANGE_WIDTH, RANGE_HEIGHT)
 }
 
+fn natural_meta(
+    width: Option<f32>,
+    height: Option<f32>,
+    aspect_ratio: Option<f32>,
+    has_natural_size: bool,
+) -> BoxMetadata {
+    BoxMetadata {
+        natural_width: width,
+        natural_height: height,
+        aspect_ratio,
+        has_natural_size,
+        col_span: 1,
+        row_span: 1,
+        ..BoxMetadata::default()
+    }
+}
+
 fn set_natural_dimensions(meta: &mut BoxMetadata, width: f32, height: f32) {
     // A control can be empty. For other elements zero means that the size is not known.
     let is_control = meta.is_form_control;
@@ -2852,6 +2826,8 @@ fn apply_dimension_attr(doc: &Document, node: NodeId, name: &str, target: &mut O
         .or(*target);
 }
 
+#[cold]
+#[inline(never)]
 fn apply_svg_view_box(doc: &Document, node: NodeId, el: &ElementData, meta: &mut BoxMetadata) {
     if meta.aspect_ratio.is_some() || &*el.local_name != "svg" {
         return;
@@ -2871,6 +2847,22 @@ fn apply_svg_view_box(doc: &Document, node: NodeId, el: &ElementData, meta: &mut
     }
 }
 
+fn inline_content_style_of(base: &BoxStyle) -> BoxStyle {
+    let mut cloned = base.clone();
+    cloned.display = DisplayMode::Inline;
+    cloned.position = PositionKind::Static;
+    cloned.float = FloatSide::None;
+    cloned.vertical_align = VerticalAlign::Baseline;
+    let text_box = cloned.text_box().without_trim();
+    cloned.rare = None;
+    cloned.set_text_box(text_box);
+    cloned.margin = [LengthPctAuto::Px(0.0); 4];
+    cloned.border = [0.0; 4];
+    cloned.width = LengthPctAuto::Auto;
+    cloned.height = LengthPctAuto::Auto;
+    cloned
+}
+
 pub(crate) fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> StyleId {
     let base = tree.style_by_id(base_id);
     if base.display == DisplayMode::Inline
@@ -2882,20 +2874,17 @@ pub(crate) fn inline_text_style_id(tree: &mut BoxTree, base_id: StyleId) -> Styl
     if let Some(cached) = tree.inline_text_style(base_id) {
         return cached;
     }
-    let mut cloned = base.clone();
-    cloned.display = DisplayMode::Inline;
-    cloned.position = PositionKind::Static;
-    cloned.float = FloatSide::None;
-    cloned.vertical_align = VerticalAlign::Baseline;
-    let text_box = cloned.text_box().without_trim();
-    cloned.rare = None;
-    cloned.set_rare(|rare| rare.text_box = text_box);
-    cloned.margin = [LengthPctAuto::Px(0.0); 4];
-    cloned.border = [0.0; 4];
-    cloned.width = LengthPctAuto::Auto;
-    cloned.height = LengthPctAuto::Auto;
-    let id = tree.push_style(cloned);
+    let id = tree.push_style(inline_content_style_of(base));
     tree.cache_inline_text_style(base_id, id);
+    id
+}
+
+fn intern_box_style(tree: &mut BoxTree, key: usize, style: BoxStyle) -> StyleId {
+    let hash = style.hash64();
+    let id = tree
+        .find_style_with_hash(&style, hash)
+        .unwrap_or_else(|| tree.push_style_hashed(style, hash));
+    tree.cache_computed_style(key, id);
     id
 }
 
@@ -2910,14 +2899,47 @@ fn add_element_style(
 ) -> StyleId {
     let style = element_box_style(doc, node, el, computed);
     // Elements that were styled one at a time have equal styles at other addresses.
-    let hash = style.hash64();
-    let known = tree.find_style_with_hash(&style, hash);
-    let id = known.unwrap_or_else(|| tree.push_style_hashed(style, hash));
-    tree.cache_computed_style(computed as *const _ as usize, id);
-    id
+    intern_box_style(tree, computed as *const _ as usize, style)
 }
 
 /// The box style of `el`, with what its element or display type changes in the computed style.
+#[cold]
+#[inline(never)]
+fn apply_native_control_style(style: &mut BoxStyle) {
+    style.set_padding([LengthPct::Px(0.0); 4]);
+    style.border = [0.0; 4];
+}
+
+#[cold]
+#[inline(never)]
+fn apply_ruby_display(el: &ElementData, computed: &ComputedValues, style: &mut BoxStyle) {
+    let default = default_display_for_element(el);
+    let inside_ruby = computed
+        .flags
+        .contains(style::computed_value_flags::ComputedValueFlags::SHOULD_SUPPRESS_LINEBREAK);
+    style.display = if default == DisplayMode::Block && inside_ruby {
+        DisplayMode::InlineBlock
+    } else {
+        default
+    };
+}
+
+#[cold]
+#[inline(never)]
+fn button_align_content(style: &mut BoxStyle) {
+    style.set_align_content(AlignValue::Center);
+    if let Some(rare) = style.rare.as_mut().filter(|rare| rare.align_content_unsafe) {
+        Arc::make_mut(rare).align_content_unsafe = false;
+    }
+}
+
+fn is_internal_table_or_ruby(display: StyloDisplay) -> bool {
+    matches!(
+        display.outside(),
+        DisplayOutside::InternalTable | DisplayOutside::InternalRuby
+    ) || matches!(display, StyloDisplay::TableCaption)
+}
+
 pub(crate) fn element_box_style(
     doc: &Document,
     node: NodeId,
@@ -2927,47 +2949,22 @@ pub(crate) fn element_box_style(
     let mut style = extract_box_style(computed);
     // The native look of a checkbox or radio button leaves no room for padding or a border.
     if computed.get_box().appearance != Appearance::None && is_checkable(doc, node, el) {
-        style.set_rare(|rare| rare.padding = [LengthPct::Px(0.0); 4]);
-        style.border = [0.0; 4];
+        apply_native_control_style(&mut style);
     }
     let display = *computed.get_box().get_display();
-    if is_replaced_tag(el)
-        && matches!(
-            display,
-            StyloDisplay::TableRowGroup
-                | StyloDisplay::TableHeaderGroup
-                | StyloDisplay::TableFooterGroup
-                | StyloDisplay::TableRow
-                | StyloDisplay::TableCell
-                | StyloDisplay::TableColumn
-                | StyloDisplay::TableColumnGroup
-                | StyloDisplay::TableCaption
-                | StyloDisplay::RubyBase
-                | StyloDisplay::RubyBaseContainer
-                | StyloDisplay::RubyText
-                | StyloDisplay::RubyTextContainer
-        )
-    {
+    if is_replaced_tag(el) && is_internal_table_or_ruby(display) {
         style.display = DisplayMode::InlineBlock;
     } else if matches!(
         display,
         StyloDisplay::RubyBase | StyloDisplay::RubyBaseContainer | StyloDisplay::RubyTextContainer
     ) {
-        let default = default_display_for_element(el);
-        let inside_ruby = computed
-            .flags
-            .contains(style::computed_value_flags::ComputedValueFlags::SHOULD_SUPPRESS_LINEBREAK);
-        style.display = if default == DisplayMode::Block && inside_ruby {
-            DisplayMode::InlineBlock
-        } else {
-            default
-        };
+        apply_ruby_display(el, computed, &mut style);
     }
     // CSS 2.1 §17.6.2: the collapsing border model ignores table padding.
     if matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable)
         && style.border_collapse() == BorderCollapse::Collapse
     {
-        style.set_rare(|rare| rare.padding = [LengthPct::Px(0.0); 4]);
+        style.set_padding([LengthPct::Px(0.0); 4]);
     }
     if display.inside() == DisplayInside::WebkitBox {
         style.display = DisplayMode::Flex;
@@ -2975,7 +2972,7 @@ pub(crate) fn element_box_style(
             BoxOrient::Vertical => FlexDirection::Column,
             _ => FlexDirection::Row,
         };
-        style.set_rare(|rare| rare.flex_direction = flex_direction);
+        style.set_flex_direction(flex_direction);
     }
     if style.display == DisplayMode::Inline && el.ns.is_html() {
         style.display = inline_display_of(el);
@@ -2986,10 +2983,7 @@ pub(crate) fn element_box_style(
         DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid
     );
     if flows && el.ns.is_html() && el.local_name == local_name!("button") {
-        style.rare_mut().align_content = AlignValue::Center;
-        if let Some(rare) = style.rare.as_mut().filter(|rare| rare.align_content_unsafe) {
-            Arc::make_mut(rare).align_content_unsafe = false;
-        }
+        button_align_content(&mut style);
     }
     style
 }
@@ -3006,14 +3000,7 @@ fn computed_style_id(tree: &mut BoxTree, doc: &Document, node: NodeId) -> Option
                 return existing;
             }
         }
-        let hash = style.hash64();
-        if let Some(existing) = tree.find_style_with_hash(&style, hash) {
-            tree.cache_computed_style(key, existing);
-            return existing;
-        }
-        let sid = tree.push_style_hashed(style, hash);
-        tree.cache_computed_style(key, sid);
-        sid
+        intern_box_style(tree, key, style)
     })
 }
 
@@ -3127,18 +3114,24 @@ pub(crate) fn list_item_fixed(doc: &Document, node: NodeId, ops: &[CounterOp]) -
         .and_then(ordinals::parse_integer)
 }
 
+fn list_attrs(doc: &Document, node: NodeId) -> (Option<i32>, bool) {
+    let start = doc
+        .attr(node, &LocalName::from("start"))
+        .and_then(ordinals::parse_integer);
+    let reversed = doc.attr(node, &LocalName::from("reversed")).is_some();
+    (start, reversed)
+}
+
 #[inline(never)]
 pub(crate) fn list_start(doc: &Document, node: NodeId, budget: &mut usize) -> (i32, bool) {
     let is_ol = doc
         .element(node)
         .is_some_and(|el| el.ns.is_html() && &*el.local_name == "ol");
-    let start = if is_ol {
-        doc.attr(node, &LocalName::from("start"))
-            .and_then(ordinals::parse_integer)
+    let (start, reversed) = if is_ol {
+        list_attrs(doc, node)
     } else {
-        None
+        (None, false)
     };
-    let reversed = is_ol && doc.attr(node, &LocalName::from("reversed")).is_some();
     let before_first = match (reversed, start) {
         (false, start) => start.unwrap_or(1).saturating_sub(1),
         (true, Some(start)) => start.saturating_add(1),
@@ -3149,11 +3142,7 @@ pub(crate) fn list_start(doc: &Document, node: NodeId, budget: &mut usize) -> (i
 
 pub(crate) fn implicit_list_op(doc: &Document, node: NodeId, tag: &str) -> CounterOp {
     let (start, reversed) = if tag == "ol" {
-        let start = doc
-            .attr(node, &LocalName::from("start"))
-            .and_then(ordinals::parse_integer);
-        let reversed = doc.attr(node, &LocalName::from("reversed")).is_some();
-        (start, reversed)
+        list_attrs(doc, node)
     } else {
         (None, false)
     };
@@ -3373,20 +3362,29 @@ fn element_is_list_item(doc: &Document, node: NodeId) -> bool {
         .unwrap_or(false)
 }
 
+fn is_table_section(kind: BoxKind) -> bool {
+    matches!(
+        kind,
+        BoxKind::TableRowGroup | BoxKind::TableHeaderGroup | BoxKind::TableFooterGroup
+    )
+}
+
+fn is_table_internal_kind(kind: BoxKind) -> bool {
+    is_table_section(kind)
+        || matches!(
+            kind,
+            BoxKind::TableRow
+                | BoxKind::TableColumn
+                | BoxKind::TableColumnGroup
+                | BoxKind::TableCaption
+        )
+}
+
 fn is_anonymous_table_box(kind: BoxKind) -> bool {
     matches!(
         kind,
-        BoxKind::Table
-            | BoxKind::TableRowGroup
-            | BoxKind::TableHeaderGroup
-            | BoxKind::TableFooterGroup
-            | BoxKind::TableRow
-            | BoxKind::TableCell
-            | BoxKind::TableColumn
-            | BoxKind::TableColumnGroup
-            | BoxKind::TableCaption
-            | BoxKind::AnonymousTableWrapper
-    )
+        BoxKind::Table | BoxKind::TableCell | BoxKind::AnonymousTableWrapper
+    ) || is_table_internal_kind(kind)
 }
 
 /// Give layout-dirty boxes their new styles and return the boxes whose style changed, or `None`
@@ -3442,7 +3440,8 @@ pub fn sync_dirty_styles(
                     let sid = inline_text_style_id(tree, base_id);
                     updates.push((id, sid));
                 }
-            } else if dirty && (holds_fieldset_content(tree, id) || changes_select(doc, nid, kind)) {
+            } else if dirty && (holds_fieldset_content(tree, id) || changes_select(doc, nid, kind))
+            {
                 return None;
             } else if dirty {
                 // Each piece of a split element has its own edges, and edges decide which pieces
@@ -3618,9 +3617,8 @@ mod tests {
 
     #[test]
     fn adjacent_text_nodes_are_one_grid_item() {
-        let doc = parse_resolved(
-            "<div id=\"host\" style=\"display:grid\">two <!--gap-->words</div>",
-        );
+        let doc =
+            parse_resolved("<div id=\"host\" style=\"display:grid\">two <!--gap-->words</div>");
         let tree = build_box_tree(&doc);
         let host = box_for(&tree, &doc, "host");
         assert_eq!(child_kinds(&tree, host), [BoxKind::Block]);
