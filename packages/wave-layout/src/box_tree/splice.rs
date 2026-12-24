@@ -6,16 +6,20 @@
 //! in tree order only right after a build.
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use style::selector_parser::PseudoElement;
 use wave_dom::NodeId;
 
-use super::{BoxKind, BoxNode, BoxTree};
+use super::{BoxKind, BoxNode, BoxTree, StyleId};
 use crate::style_extract::{BoxStyle, DisplayMode, PositionKind};
 use crate::BoxId;
 
 /// Boxes to look at for a layer in the one before a change. A larger one counts as a box without,
 /// which only means that waiting boxes are ordered again.
 const MAX_LAYER_SEARCH: usize = 256;
+
+/// A walk over boxes, mostly a few siblings or descendants, so the heap stays out of it.
+type BoxStack = SmallVec<[BoxId; 16]>;
 
 /// What boxes that are gone had done to those after them. No later look at the tree can find that
 /// out.
@@ -172,7 +176,7 @@ impl BoxTree {
     /// Whether one of the boxes or a box in them can paint in a layer. A `z-index` makes one for an
     /// item of a flex or grid container, and those count here wherever they are.
     pub(crate) fn may_have_layers(&self, ids: &[BoxId]) -> bool {
-        let mut stack = ids.to_vec();
+        let mut stack = BoxStack::from_slice(ids);
         while let Some(id) = stack.pop() {
             let style = self.style(id);
             if style.is_some_and(|style| paints_in_layer(style, true)) {
@@ -186,7 +190,7 @@ impl BoxTree {
     /// Whether there is a layer for sure in a box that is not large. It must not count one that is
     /// only there for some kinds of parents.
     pub(crate) fn has_layers(&self, id: BoxId) -> bool {
-        let (mut stack, mut count) = (vec![id], 0);
+        let (mut stack, mut count) = (BoxStack::from_slice(&[id]), 0);
         while let Some(id) = stack.pop() {
             count += 1;
             let style = self.style(id);
@@ -257,7 +261,7 @@ impl BoxTree {
             counters: self.changed_by_boxes(ids),
             ..Dropped::default()
         };
-        let mut stack = ids.to_vec();
+        let mut stack = BoxStack::from_slice(ids);
         while let Some(id) = stack.pop() {
             #[cfg(test)]
             crate::fragment_visits::visit();
@@ -283,7 +287,7 @@ impl BoxTree {
     /// its own, but the elements in it can.
     pub(crate) fn changed_by_boxes(&self, ids: &[BoxId]) -> Counters {
         let mut changed = Counters::default();
-        let mut stack = ids.to_vec();
+        let mut stack = BoxStack::from_slice(ids);
         while let Some(id) = stack.pop() {
             let own = self.counters.changed_by.get(&id).copied();
             changed = changed.with(own.unwrap_or_default());
@@ -312,7 +316,8 @@ impl BoxTree {
     /// Give the boxes from `first_box` on the styles that the tree has already, and free those that
     /// nothing uses. A list that grows for hours would otherwise get one more for each item.
     pub(crate) fn share_styles(&mut self, first_box: u32, first_style: usize) {
-        let mut used = Vec::new();
+        let slots = self.box_slots().saturating_sub(first_box) as usize;
+        let mut used: SmallVec<[StyleId; 8]> = SmallVec::with_capacity(slots);
         for index in first_box..self.box_slots() {
             let Some(style) = self.boxes.get(index).map(|node| node.style_id) else {
                 continue;

@@ -20,7 +20,7 @@ pub(crate) struct KeptBoxes(Vec<Option<BoxId>>);
 struct Pair {
     old: BoxId,
     new: BoxId,
-    parent: usize,
+    parent: u32,
     is_intact: bool, // No box in it changed, came or went.
 }
 
@@ -33,10 +33,12 @@ impl KeptBoxes {
         if affects_all_layouts(old, new) {
             return kept;
         }
-        let mut pairs = vec![Pair::new(old_root, new_root, 0)];
+        let count = old.boxes.len().min(new.boxes.len());
+        let mut pairs = Vec::with_capacity(count);
+        pairs.push(Pair::new(old_root, new_root, 0));
         let mut index = 0;
         while index < pairs.len() {
-            pair_children(old, new, &mut pairs, index);
+            pair_children(old, new, &mut pairs, index as u32);
             index += 1;
         }
         for index in (0..pairs.len()).rev() {
@@ -44,7 +46,7 @@ impl KeptBoxes {
             if pair.is_intact {
                 kept.0[pair.old.index() as usize] = Some(pair.new);
             } else {
-                pairs[pair.parent].is_intact = false;
+                pairs[pair.parent as usize].is_intact = false;
             }
         }
         kept
@@ -62,7 +64,7 @@ impl KeptBoxes {
 }
 
 impl Pair {
-    fn new(old: BoxId, new: BoxId, parent: usize) -> Self {
+    fn new(old: BoxId, new: BoxId, parent: u32) -> Self {
         Self {
             old,
             new,
@@ -82,10 +84,10 @@ fn affects_all_layouts(old: &BoxTree, new: &BoxTree) -> bool {
 
 /// Pair the children of a pair, or none if the two differ, because layout also reads the styles of
 /// ancestors. Boxes without a node have no name, so they only pair up before the first change.
-fn pair_children(old: &BoxTree, new: &BoxTree, pairs: &mut Vec<Pair>, parent: usize) {
-    let pair = pairs[parent];
+fn pair_children(old: &BoxTree, new: &BoxTree, pairs: &mut Vec<Pair>, parent: u32) {
+    let pair = pairs[parent as usize];
     if !looks_same(old, pair.old, new, pair.new) {
-        pairs[parent].is_intact = false;
+        pairs[parent as usize].is_intact = false;
         return;
     }
     let (mut before, mut after) = (old.children(pair.old), new.children(pair.new));
@@ -95,8 +97,8 @@ fn pair_children(old: &BoxTree, new: &BoxTree, pairs: &mut Vec<Pair>, parent: us
                 pairs.push(Pair::new(a, b, parent));
             }
             (old_tail, new_tail) => {
-                pairs[parent].is_intact = old_tail.is_none() && new_tail.is_none();
-                if pairs[parent].is_intact {
+                pairs[parent as usize].is_intact = old_tail.is_none() && new_tail.is_none();
+                if pairs[parent as usize].is_intact {
                     return;
                 }
                 let mut unpaired: FxHashMap<NodeId, BoxId> = new_tail

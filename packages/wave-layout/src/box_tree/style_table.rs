@@ -74,15 +74,17 @@ impl StyleTable {
     /// A style in an earlier slot is missed then, which does no more than store it twice.
     pub(super) fn find(&self, style: &BoxStyle, hash: u64) -> Option<StyleId> {
         let first = self.by_hash.get(&hash)?.0 as usize;
-        (first..self.entries.len())
-            .find(|&index| {
+        self.entries
+            .get(first..)?
+            .iter()
+            .position(|entry| {
                 #[cfg(test)]
                 crate::lookup_steps::record();
-                self.entries[index]
+                entry
                     .as_ref()
                     .is_some_and(|entry| entry.hash == hash && entry.style == *style)
             })
-            .map(|index| StyleId(index as u32))
+            .map(|offset| StyleId((first + offset) as u32))
     }
 
     #[inline]
