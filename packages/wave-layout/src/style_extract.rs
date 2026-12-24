@@ -893,184 +893,113 @@ impl AnchorRare {
     }
 }
 
-/// Cold style fields stored out of line so [`BoxStyle`] stays compact and cheap to clone.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RareBoxStyle {
-    pub transform: Option<[f32; 6]>,
-    pub transform_perspective: Option<Box<[f32; 16]>>,
-    pub transform_origin_pct: [f32; 2],
-    pub content_text: Option<String>,
-    pub content_pieces: Box<[ContentPiece]>,
-    pub content_none: bool,
-    pub content_image: bool,
-    pub align_content_unsafe: bool,
-    pub align_self_unsafe: bool,
-    pub justify_self_unsafe: bool,
-    pub safe_align_items: bool,
-    pub safe_align_self: bool,
-    pub safe_align_content: bool,
-    pub safe_justify_content: bool,
-    pub safe_justify_items: bool,
-    pub safe_justify_self: bool,
-    pub will_change_cb: bool,
-    pub will_change_stacking: bool,
-    pub clips_paint_contain: bool,
-    pub aspect_ratio_auto: bool,
-    pub grid: Option<Box<GridRareStyle>>,
-    pub column_count: u16,
-    pub column_width: Option<f32>,
-    pub column_height: Option<f32>,
-    pub column_fill: ColumnFill,
-    pub column_wrap: ColumnWrap,
-    pub column_span: ColumnSpan,
-    pub text_overflow_ellipsis: bool,
-    /// `box-decoration-break: clone`: every line fragment gets both inline edges.
-    pub clone_decoration: bool,
-    /// How `<center>` and the `align` attributes align the block-level children: `Left`, `Center`
-    /// or `Right`.
-    pub block_align: Option<AlignValue>,
-    pub contain_intrinsic_width: Option<f32>,
-    pub contain_intrinsic_height: Option<f32>,
-    /// Whether the width or height uses the `auto` keyword, which remembers the last size.
-    pub contain_intrinsic_width_auto: bool,
-    pub contain_intrinsic_height_auto: bool,
-    /// Whether the automatic minimum of a flex item holds next to `min-width` and `min-height`.
-    pub keeps_auto_min: [bool; 2],
-    /// Whether layout containment hides the baselines inside the box.
-    pub hides_baselines: bool,
-    pub anchor: Option<Box<AnchorRare>>,
-    pub padding: [LengthPct; 4],
-    pub inset: [LengthPctAuto; 4],
-    pub min_width: LengthPctAuto,
-    pub min_height: LengthPctAuto,
-    pub max_width: LengthPctAuto,
-    pub max_height: LengthPctAuto,
-    pub aspect_ratio: Option<f32>,
-    pub z_index: Option<i32>,
-    pub opacity: f32,
-    pub order: i32,
-    pub flex_direction: FlexDirection,
-    pub flex_wrap: FlexWrap,
-    pub flex_grow: f32,
-    pub flex_shrink: f32,
-    pub flex_basis: LengthPctAuto,
-    pub align_items: AlignValue,
-    pub align_self: AlignValue,
-    pub align_content: AlignValue,
-    pub justify_content: AlignValue,
-    pub justify_items: AlignValue,
-    pub justify_self: AlignValue,
-    pub row_gap: LengthPct,
-    pub column_gap: LengthPct,
-    pub table_layout: TableLayoutMode,
-    pub border_collapse: BorderCollapse,
-    pub border_spacing: (f32, f32),
-    pub caption_side: CaptionSide,
-    pub font_stretch: f32,
-    pub text_align_last: Option<TextAlign>,
-    pub text_indent: LengthPct,
-    pub indented_lines: IndentedLines,
-    pub orphans: u8,
-    pub widows: u8,
-    pub tab_size: f32,
-    pub letter_spacing: f32,
-    pub word_spacing: f32,
-    pub list_style_type: ListStyleType,
-    pub ruby_align: RubyAlign,
-    pub ruby_overhang: RubyOverhang,
-    pub line_clamp: Option<NonZeroU32>,
-    pub text_box: TextBox,
-    pub break_before: BreakValue,
-    pub break_after: BreakValue,
-    pub break_inside: BreakValue,
+macro_rules! rare_style_fields {
+    ($( $(#[$meta:meta])* $name:ident: $ty:ty = $default:expr ),* $(,)?) => {
+        /// Cold style fields stored out of line so [`BoxStyle`] stays compact and cheap to clone.
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct RareBoxStyle {
+            $(
+                $(#[$meta])*
+                pub $name: $ty,
+            )*
+        }
+
+        impl Default for RareBoxStyle {
+            fn default() -> Self {
+                Self { $($name: $default,)* }
+            }
+        }
+    };
 }
 
-impl Default for RareBoxStyle {
-    fn default() -> Self {
-        Self {
-            transform: None,
-            transform_perspective: None,
-            transform_origin_pct: [0.5, 0.5],
-            content_text: None,
-            content_pieces: Vec::new().into_boxed_slice(),
-            content_none: false,
-            content_image: false,
-            align_content_unsafe: false,
-            align_self_unsafe: false,
-            justify_self_unsafe: false,
-            safe_align_items: false,
-            safe_align_self: false,
-            safe_align_content: false,
-            safe_justify_content: false,
-            safe_justify_items: false,
-            safe_justify_self: false,
-            will_change_cb: false,
-            will_change_stacking: false,
-            clips_paint_contain: false,
-            aspect_ratio_auto: false,
-            grid: None,
-            column_count: 0,
-            column_width: None,
-            column_height: None,
-            column_fill: ColumnFill::Balance,
-            column_wrap: ColumnWrap::Auto,
-            column_span: ColumnSpan::None,
-            text_overflow_ellipsis: false,
-            clone_decoration: false,
-            block_align: None,
-            contain_intrinsic_width: None,
-            contain_intrinsic_height: None,
-            contain_intrinsic_width_auto: false,
-            contain_intrinsic_height_auto: false,
-            keeps_auto_min: [false; 2],
-            hides_baselines: false,
-            anchor: None,
-            padding: [LengthPct::Px(0.0); 4],
-            inset: [LengthPctAuto::Auto; 4],
-            min_width: LengthPctAuto::Auto,
-            min_height: LengthPctAuto::Auto,
-            max_width: LengthPctAuto::Auto,
-            max_height: LengthPctAuto::Auto,
-            aspect_ratio: None,
-            z_index: None,
-            opacity: 1.0,
-            order: 0,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::NoWrap,
-            flex_grow: 0.0,
-            flex_shrink: 1.0,
-            flex_basis: LengthPctAuto::Auto,
-            align_items: AlignValue::Normal,
-            align_self: AlignValue::Auto,
-            align_content: AlignValue::Normal,
-            justify_content: AlignValue::Normal,
-            justify_items: AlignValue::Normal,
-            justify_self: AlignValue::Auto,
-            row_gap: LengthPct::Px(0.0),
-            column_gap: LengthPct::Px(0.0),
-            table_layout: TableLayoutMode::Auto,
-            border_collapse: BorderCollapse::Separate,
-            border_spacing: (0.0, 0.0),
-            caption_side: CaptionSide::Top,
-            font_stretch: 100.0,
-            text_align_last: None,
-            text_indent: LengthPct::Px(0.0),
-            indented_lines: IndentedLines::First,
-            orphans: 2,
-            widows: 2,
-            tab_size: 8.0,
-            letter_spacing: 0.0,
-            word_spacing: 0.0,
-            list_style_type: ListStyleType::Disc,
-            ruby_align: RubyAlign::SpaceAround,
-            ruby_overhang: RubyOverhang::Auto,
-            line_clamp: None,
-            text_box: TextBox::default(),
-            break_before: BreakValue::Auto,
-            break_after: BreakValue::Auto,
-            break_inside: BreakValue::Auto,
-        }
-    }
+rare_style_fields! {
+    transform: Option<[f32; 6]> = None,
+    transform_perspective: Option<Box<[f32; 16]>> = None,
+    transform_origin_pct: [f32; 2] = [0.5, 0.5],
+    content_text: Option<String> = None,
+    content_pieces: Box<[ContentPiece]> = Vec::new().into_boxed_slice(),
+    content_none: bool = false,
+    content_image: bool = false,
+    align_content_unsafe: bool = false,
+    align_self_unsafe: bool = false,
+    justify_self_unsafe: bool = false,
+    safe_align_items: bool = false,
+    safe_align_self: bool = false,
+    safe_align_content: bool = false,
+    safe_justify_content: bool = false,
+    safe_justify_items: bool = false,
+    safe_justify_self: bool = false,
+    will_change_cb: bool = false,
+    will_change_stacking: bool = false,
+    clips_paint_contain: bool = false,
+    aspect_ratio_auto: bool = false,
+    grid: Option<Box<GridRareStyle>> = None,
+    column_count: u16 = 0,
+    column_width: Option<f32> = None,
+    column_height: Option<f32> = None,
+    column_fill: ColumnFill = ColumnFill::Balance,
+    column_wrap: ColumnWrap = ColumnWrap::Auto,
+    column_span: ColumnSpan = ColumnSpan::None,
+    text_overflow_ellipsis: bool = false,
+    /// `box-decoration-break: clone`: every line fragment gets both inline edges.
+    clone_decoration: bool = false,
+    /// How `<center>` and the `align` attributes align the block-level children: `Left`, `Center`
+    /// or `Right`.
+    block_align: Option<AlignValue> = None,
+    contain_intrinsic_width: Option<f32> = None,
+    contain_intrinsic_height: Option<f32> = None,
+    /// Whether the width or height uses the `auto` keyword, which remembers the last size.
+    contain_intrinsic_width_auto: bool = false,
+    contain_intrinsic_height_auto: bool = false,
+    /// Whether the automatic minimum of a flex item holds next to `min-width` and `min-height`.
+    keeps_auto_min: [bool; 2] = [false; 2],
+    /// Whether layout containment hides the baselines inside the box.
+    hides_baselines: bool = false,
+    anchor: Option<Box<AnchorRare>> = None,
+    padding: [LengthPct; 4] = [LengthPct::Px(0.0); 4],
+    inset: [LengthPctAuto; 4] = [LengthPctAuto::Auto; 4],
+    min_width: LengthPctAuto = LengthPctAuto::Auto,
+    min_height: LengthPctAuto = LengthPctAuto::Auto,
+    max_width: LengthPctAuto = LengthPctAuto::Auto,
+    max_height: LengthPctAuto = LengthPctAuto::Auto,
+    aspect_ratio: Option<f32> = None,
+    z_index: Option<i32> = None,
+    opacity: f32 = 1.0,
+    order: i32 = 0,
+    flex_direction: FlexDirection = FlexDirection::Row,
+    flex_wrap: FlexWrap = FlexWrap::NoWrap,
+    flex_grow: f32 = 0.0,
+    flex_shrink: f32 = 1.0,
+    flex_basis: LengthPctAuto = LengthPctAuto::Auto,
+    align_items: AlignValue = AlignValue::Normal,
+    align_self: AlignValue = AlignValue::Auto,
+    align_content: AlignValue = AlignValue::Normal,
+    justify_content: AlignValue = AlignValue::Normal,
+    justify_items: AlignValue = AlignValue::Normal,
+    justify_self: AlignValue = AlignValue::Auto,
+    row_gap: LengthPct = LengthPct::Px(0.0),
+    column_gap: LengthPct = LengthPct::Px(0.0),
+    table_layout: TableLayoutMode = TableLayoutMode::Auto,
+    border_collapse: BorderCollapse = BorderCollapse::Separate,
+    border_spacing: (f32, f32) = (0.0, 0.0),
+    caption_side: CaptionSide = CaptionSide::Top,
+    font_stretch: f32 = 100.0,
+    text_align_last: Option<TextAlign> = None,
+    text_indent: LengthPct = LengthPct::Px(0.0),
+    indented_lines: IndentedLines = IndentedLines::First,
+    orphans: u8 = 2,
+    widows: u8 = 2,
+    tab_size: f32 = 8.0,
+    letter_spacing: f32 = 0.0,
+    word_spacing: f32 = 0.0,
+    list_style_type: ListStyleType = ListStyleType::Disc,
+    ruby_align: RubyAlign = RubyAlign::SpaceAround,
+    ruby_overhang: RubyOverhang = RubyOverhang::Auto,
+    line_clamp: Option<NonZeroU32> = None,
+    text_box: TextBox = TextBox::default(),
+    break_before: BreakValue = BreakValue::Auto,
+    break_after: BreakValue = BreakValue::Auto,
+    break_inside: BreakValue = BreakValue::Auto,
 }
 
 impl RareBoxStyle {
@@ -1233,6 +1162,30 @@ macro_rules! flag_accessors {
             #[inline]
             pub fn $set(&mut self, value: bool) {
                 self.flags = if value { self.flags | $flag } else { self.flags & !$flag };
+            }
+        )*
+    };
+}
+
+macro_rules! flag_getters {
+    ($( $(#[$meta:meta])* $name:ident = $flag:ident ),* $(,)?) => {
+        $(
+            $(#[$meta])*
+            #[inline]
+            pub fn $name(&self) -> bool {
+                self.flag($flag)
+            }
+        )*
+    };
+}
+
+macro_rules! rare_flags {
+    ($( $(#[$meta:meta])* $name:ident = $field:ident ),* $(,)?) => {
+        $(
+            $(#[$meta])*
+            #[inline]
+            pub fn $name(&self) -> bool {
+                self.rare.as_ref().is_some_and(|rare| rare.$field)
             }
         )*
     };
@@ -1420,112 +1373,68 @@ impl BoxStyle {
         key
     }
 
-    /// Whether the element has any transform, translate, rotate, or scale.
-    #[inline]
-    pub fn has_transform(&self) -> bool {
-        self.flag(FLAG_HAS_TRANSFORM)
+    flag_getters! {
+        /// Whether the element has any transform, translate, rotate, or scale.
+        has_transform = FLAG_HAS_TRANSFORM,
+        /// Whether the element has a backdrop-filter.
+        has_backdrop_filter = FLAG_HAS_BACKDROP_FILTER,
+        /// Whether the element has a filter.
+        has_filter = FLAG_HAS_FILTER,
+        /// Whether the element has isolation: isolate.
+        has_isolation = FLAG_HAS_ISOLATION,
+        /// Whether the element has a non-normal mix-blend-mode.
+        has_mix_blend_mode = FLAG_HAS_MIX_BLEND_MODE,
+        /// Whether the element has a clip-path.
+        has_clip_path = FLAG_HAS_CLIP_PATH,
+        /// Whether the element has a mask image.
+        has_mask = FLAG_HAS_MASK,
+        /// Whether the element has a perspective.
+        has_perspective = FLAG_HAS_PERSPECTIVE,
+        /// Whether layout/paint containment creates a stacking context and CB.
+        has_contain_cb = FLAG_HAS_CONTAIN_CB,
+        /// Whether this box is a size container for container queries.
+        is_size_container = FLAG_IS_SIZE_CONTAINER,
+        /// Whether size containment makes auto block size ignore the box's contents.
+        has_size_containment = FLAG_HAS_SIZE_CONTAINMENT,
+        /// Whether inline-size containment makes the intrinsic inline size ignore the contents.
+        has_inline_size_containment = FLAG_HAS_INLINE_SIZE_CONTAINMENT,
+        /// Whether the box skips painting and hit testing its contents.
+        skips_contents = FLAG_SKIPS_CONTENTS,
+        /// Whether this box is an inline-level list item.
+        is_inline_list_item = FLAG_INLINE_LIST_ITEM,
+        /// Whether the element's original display was inline-level before blockification.
+        original_inline_level = FLAG_ORIGINAL_INLINE_LEVEL,
+        /// Whether `text-transform` requests uppercase mapping.
+        text_transform_uppercase = FLAG_TEXT_TRANSFORM_UPPERCASE,
+        /// Whether `text-transform` requests lowercase mapping.
+        text_transform_lowercase = FLAG_TEXT_TRANSFORM_LOWERCASE,
+        /// Whether `text-transform` requests titlecase per word.
+        text_transform_capitalize = FLAG_TEXT_TRANSFORM_CAPITALIZE,
+        /// Whether `column-gap` is the `normal` keyword.
+        column_gap_normal = FLAG_COLUMN_GAP_NORMAL,
+        /// Whether `row-gap` is the `normal` keyword.
+        row_gap_normal = FLAG_ROW_GAP_NORMAL,
     }
 
-    /// Whether the element has a backdrop-filter.
-    #[inline]
-    pub fn has_backdrop_filter(&self) -> bool {
-        self.flag(FLAG_HAS_BACKDROP_FILTER)
-    }
-
-    /// Whether the element has a filter.
-    #[inline]
-    pub fn has_filter(&self) -> bool {
-        self.flag(FLAG_HAS_FILTER)
-    }
-
-    /// Whether the element has isolation: isolate.
-    #[inline]
-    pub fn has_isolation(&self) -> bool {
-        self.flag(FLAG_HAS_ISOLATION)
-    }
-
-    /// Whether the element has a non-normal mix-blend-mode.
-    #[inline]
-    pub fn has_mix_blend_mode(&self) -> bool {
-        self.flag(FLAG_HAS_MIX_BLEND_MODE)
-    }
-
-    /// Whether the element has a clip-path.
-    #[inline]
-    pub fn has_clip_path(&self) -> bool {
-        self.flag(FLAG_HAS_CLIP_PATH)
-    }
-
-    /// Whether the element has a mask image.
-    #[inline]
-    pub fn has_mask(&self) -> bool {
-        self.flag(FLAG_HAS_MASK)
-    }
-
-    /// Whether the element has a perspective.
-    #[inline]
-    pub fn has_perspective(&self) -> bool {
-        self.flag(FLAG_HAS_PERSPECTIVE)
-    }
-
-    /// Whether will-change hints at a fixed-position containing block.
-    #[inline]
-    pub fn has_will_change_cb(&self) -> bool {
-        self.rare.as_ref().is_some_and(|rare| rare.will_change_cb)
-    }
-
-    /// Whether will-change hints at a fixed-position containing block.
-    #[inline]
-    pub fn has_will_change_fixed_cb(&self) -> bool {
-        self.rare.as_ref().is_some_and(|rare| rare.will_change_cb)
-    }
-
-    /// Whether will-change hints at a stacking context.
-    #[inline]
-    pub fn has_will_change_stacking(&self) -> bool {
-        self.rare
-            .as_ref()
-            .is_some_and(|rare| rare.will_change_stacking)
-    }
-
-    /// Whether layout/paint containment creates a stacking context and CB.
-    #[inline]
-    pub fn has_contain_cb(&self) -> bool {
-        self.flag(FLAG_HAS_CONTAIN_CB)
-    }
-
-    /// Whether paint containment clips this box's overflow.
-    #[inline]
-    pub fn clips_paint_contain(&self) -> bool {
-        self.rare
-            .as_ref()
-            .is_some_and(|rare| rare.clips_paint_contain)
-    }
-
-    /// Whether `aspect-ratio` included the `auto` keyword with a ratio.
-    #[inline]
-    pub fn aspect_ratio_auto(&self) -> bool {
-        self.rare
-            .as_ref()
-            .is_some_and(|rare| rare.aspect_ratio_auto)
-    }
-
-    /// Whether this box is a size container for container queries.
-    #[inline]
-    pub fn is_size_container(&self) -> bool {
-        self.flag(FLAG_IS_SIZE_CONTAINER)
-    }
-
-    /// Whether size containment makes auto block size ignore the box's contents.
-    #[inline]
-    pub fn has_size_containment(&self) -> bool {
-        self.flag(FLAG_HAS_SIZE_CONTAINMENT)
-    }
-
-    /// Whether inline-size containment makes the intrinsic inline size ignore the contents.
-    #[inline]
-    pub fn has_inline_size_containment(&self) -> bool {
-        self.flag(FLAG_HAS_INLINE_SIZE_CONTAINMENT)
+    rare_flags! {
+        /// Whether will-change hints at a fixed-position containing block.
+        has_will_change_cb = will_change_cb,
+        /// Whether will-change hints at a fixed-position containing block.
+        has_will_change_fixed_cb = will_change_cb,
+        /// Whether will-change hints at a stacking context.
+        has_will_change_stacking = will_change_stacking,
+        /// Whether paint containment clips this box's overflow.
+        clips_paint_contain = clips_paint_contain,
+        /// Whether `aspect-ratio` included the `auto` keyword with a ratio.
+        aspect_ratio_auto = aspect_ratio_auto,
+        /// Whether every line fragment of the inline box gets its own inline edges.
+        clones_decoration = clone_decoration,
+        /// Whether `content` was explicitly set to `none`.
+        content_none = content_none,
+        /// Whether `content` is one generated image, which replaces the element's children.
+        content_image = content_image,
+        /// Whether a clipped single-line block truncates with an ellipsis.
+        text_overflow_ellipsis = text_overflow_ellipsis,
     }
 
     /// Content-box intrinsic inline size from `contain-intrinsic-size`, zero when unset.
@@ -1559,18 +1468,6 @@ impl BoxStyle {
         })
     }
 
-    /// Whether the box skips painting and hit testing its contents.
-    #[inline]
-    pub fn skips_contents(&self) -> bool {
-        self.flag(FLAG_SKIPS_CONTENTS)
-    }
-
-    /// Whether every line fragment of the inline box gets its own inline edges.
-    #[inline]
-    pub fn clones_decoration(&self) -> bool {
-        self.rare.as_ref().is_some_and(|rare| rare.clone_decoration)
-    }
-
     /// Make a `content-visibility: auto` box skip its contents while they are off screen. It
     /// takes the size of its `contain-intrinsic-size`, as a hidden box does.
     pub fn skip_auto_contents(&mut self) {
@@ -1593,96 +1490,25 @@ impl BoxStyle {
         }
     }
 
-    /// Whether this box is an inline-level list item.
-    #[inline]
-    pub fn is_inline_list_item(&self) -> bool {
-        self.flag(FLAG_INLINE_LIST_ITEM)
-    }
-
-    /// Whether the element's original display was inline-level before blockification.
-    #[inline]
-    pub fn original_inline_level(&self) -> bool {
-        self.flag(FLAG_ORIGINAL_INLINE_LEVEL)
-    }
-
-    /// Whether `content` was explicitly set to `none`.
-    #[inline]
-    pub fn content_none(&self) -> bool {
-        self.rare.as_ref().is_some_and(|rare| rare.content_none)
-    }
-
-    /// Whether `content` is one generated image, which replaces the element's children.
-    #[inline]
-    pub fn content_image(&self) -> bool {
-        self.rare.as_ref().is_some_and(|rare| rare.content_image)
-    }
-
-    /// Whether `align-items` specified the `safe` overflow keyword.
-    #[inline]
-    pub fn align_items_safe(&self) -> bool {
-        self.rare.as_ref().is_some_and(|rare| rare.safe_align_items)
-    }
-
-    /// Whether `align-self` specified the `safe` overflow keyword.
-    #[inline]
-    pub fn align_self_safe(&self) -> bool {
-        self.rare.as_ref().is_some_and(|rare| rare.safe_align_self)
-    }
-
-    /// Whether `align-content` specified the `safe` overflow keyword.
-    #[inline]
-    pub fn align_content_safe(&self) -> bool {
-        self.rare
-            .as_ref()
-            .is_some_and(|rare| rare.safe_align_content)
-    }
-
-    /// Whether `align-content` specified the `unsafe` overflow keyword.
-    #[inline]
-    pub fn align_content_unsafe(&self) -> bool {
-        self.rare
-            .as_ref()
-            .is_some_and(|rare| rare.align_content_unsafe)
-    }
-
-    /// Whether `align-self` specified the `unsafe` overflow keyword.
-    #[inline]
-    pub fn align_self_unsafe(&self) -> bool {
-        self.rare
-            .as_ref()
-            .is_some_and(|rare| rare.align_self_unsafe)
-    }
-
-    /// Whether `justify-self` specified the `unsafe` overflow keyword.
-    #[inline]
-    pub fn justify_self_unsafe(&self) -> bool {
-        self.rare
-            .as_ref()
-            .is_some_and(|rare| rare.justify_self_unsafe)
-    }
-
-    /// Whether `justify-content` specified the `safe` overflow keyword.
-    #[inline]
-    pub fn justify_content_safe(&self) -> bool {
-        self.rare
-            .as_ref()
-            .is_some_and(|rare| rare.safe_justify_content)
-    }
-
-    /// Whether `justify-items` specified the `safe` overflow keyword.
-    #[inline]
-    pub fn justify_items_safe(&self) -> bool {
-        self.rare
-            .as_ref()
-            .is_some_and(|rare| rare.safe_justify_items)
-    }
-
-    /// Whether `justify-self` specified the `safe` overflow keyword.
-    #[inline]
-    pub fn justify_self_safe(&self) -> bool {
-        self.rare
-            .as_ref()
-            .is_some_and(|rare| rare.safe_justify_self)
+    rare_flags! {
+        /// Whether `align-items` specified the `safe` overflow keyword.
+        align_items_safe = safe_align_items,
+        /// Whether `align-self` specified the `safe` overflow keyword.
+        align_self_safe = safe_align_self,
+        /// Whether `align-content` specified the `safe` overflow keyword.
+        align_content_safe = safe_align_content,
+        /// Whether `align-content` specified the `unsafe` overflow keyword.
+        align_content_unsafe = align_content_unsafe,
+        /// Whether `align-self` specified the `unsafe` overflow keyword.
+        align_self_unsafe = align_self_unsafe,
+        /// Whether `justify-self` specified the `unsafe` overflow keyword.
+        justify_self_unsafe = justify_self_unsafe,
+        /// Whether `justify-content` specified the `safe` overflow keyword.
+        justify_content_safe = safe_justify_content,
+        /// Whether `justify-items` specified the `safe` overflow keyword.
+        justify_items_safe = safe_justify_items,
+        /// Whether `justify-self` specified the `safe` overflow keyword.
+        justify_self_safe = safe_justify_self,
     }
 
     /// Cold grid metadata when present.
@@ -1701,38 +1527,6 @@ impl BoxStyle {
     #[inline]
     pub fn text_spacing_trim(&self) -> bool {
         !self.flag(FLAG_TEXT_SPACING_TRIM_NONE)
-    }
-
-    /// Whether `text-transform` requests uppercase mapping.
-    #[inline]
-    pub fn text_transform_uppercase(&self) -> bool {
-        self.flag(FLAG_TEXT_TRANSFORM_UPPERCASE)
-    }
-
-    /// Whether `text-transform` requests lowercase mapping.
-    #[inline]
-    pub fn text_transform_lowercase(&self) -> bool {
-        self.flag(FLAG_TEXT_TRANSFORM_LOWERCASE)
-    }
-
-    /// Whether `text-transform` requests titlecase per word.
-    #[inline]
-    pub fn text_transform_capitalize(&self) -> bool {
-        self.flag(FLAG_TEXT_TRANSFORM_CAPITALIZE)
-    }
-
-    /// Whether a clipped single-line block truncates with an ellipsis.
-    #[inline]
-    pub fn text_overflow_ellipsis(&self) -> bool {
-        self.rare
-            .as_ref()
-            .is_some_and(|rare| rare.text_overflow_ellipsis)
-    }
-
-    /// Whether `column-gap` is the `normal` keyword.
-    #[inline]
-    pub fn column_gap_normal(&self) -> bool {
-        self.flag(FLAG_COLUMN_GAP_NORMAL)
     }
 
     /// Requested `column-count`, or zero for `auto`.
@@ -1827,65 +1621,44 @@ impl BoxStyle {
             )
     }
 
-    /// Whether `row-gap` is the `normal` keyword.
-    #[inline]
-    pub fn row_gap_normal(&self) -> bool {
-        self.flag(FLAG_ROW_GAP_NORMAL)
+    fn deferred_state<T>(&self, read: impl FnOnce(&TransformState) -> T) -> Option<T> {
+        let rare = self.rare.as_ref()?;
+        let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
+        DEFERRED_TRANSFORMS
+            .try_with(|map| map.borrow().get(&key).map(read))
+            .ok()
+            .flatten()
     }
 
     /// CSS transform matrix, if the element has one.
     #[inline]
     pub fn transform(&self) -> Option<[f32; 6]> {
-        if let Some(rare) = &self.rare {
-            let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
-            if let Some(resolved) = DEFERRED_TRANSFORMS
-                .try_with(|map| map.borrow().get(&key).map(|state| state.resolved.get()))
-                .ok()
-                .flatten()
-            {
-                return resolved;
-            }
-            return rare.transform;
+        let rare = self.rare.as_ref()?;
+        if let Some(resolved) = self.deferred_state(|state| state.resolved.get()) {
+            return resolved;
         }
-        None
+        rare.transform
     }
 
     /// Full transform matrix, when it has a perspective row.
     #[inline]
     pub fn transform_perspective(&self) -> Option<[f32; 16]> {
-        if let Some(rare) = &self.rare {
-            let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
-            if let Some(resolved) = DEFERRED_TRANSFORMS
-                .try_with(|map| {
-                    map.borrow()
-                        .get(&key)
-                        .map(|state| state.resolved_perspective.get())
-                })
-                .ok()
-                .flatten()
-            {
-                return resolved;
-            }
-            return rare.transform_perspective.as_deref().copied();
+        let rare = self.rare.as_ref()?;
+        if let Some(resolved) = self.deferred_state(|state| state.resolved_perspective.get()) {
+            return resolved;
         }
-        None
+        rare.transform_perspective.as_deref().copied()
     }
 
     /// Transform origin as fractions of the border box.
     #[inline]
     pub fn transform_origin_pct(&self) -> [f32; 2] {
-        if let Some(rare) = &self.rare {
-            let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
-            if let Some(origin) = DEFERRED_TRANSFORMS
-                .try_with(|map| map.borrow().get(&key).map(|state| state.origin_pct.get()))
-                .ok()
-                .flatten()
-            {
-                return origin;
-            }
-            return rare.transform_origin_pct;
+        if let Some(origin) = self.deferred_state(|state| state.origin_pct.get()) {
+            return origin;
         }
-        [0.5, 0.5]
+        self.rare
+            .as_ref()
+            .map_or([0.5, 0.5], |rare| rare.transform_origin_pct)
     }
 
     /// Resolve a deferred transform against the used border-box size.
@@ -2119,13 +1892,7 @@ impl BoxStyle {
         h.u8(self.ruby_align() as u8);
         h.u8(self.ruby_overhang() as u8);
         h.rare(self.rare.as_deref());
-        let deferred = self.rare.as_ref().and_then(|rare| {
-            let key = Arc::as_ptr(rare) as *const RareBoxStyle as usize;
-            DEFERRED_TRANSFORMS
-                .try_with(|map| map.borrow().get(&key).map(|state| state.deferred))
-                .ok()
-                .flatten()
-        });
+        let deferred = self.deferred_state(|state| state.deferred);
         match deferred {
             Some(deferred) => {
                 h.u8(1);
@@ -2232,6 +1999,22 @@ impl BoxStyle {
     }
 }
 
+macro_rules! opt_hashers {
+    ($($name:ident($ty:ty) = $put:ident),* $(,)?) => {
+        $(
+            fn $name(&mut self, value: Option<$ty>) {
+                match value {
+                    Some(value) => {
+                        self.u8(1);
+                        self.$put(value);
+                    }
+                    None => self.u8(0),
+                }
+            }
+        )*
+    };
+}
+
 struct StyleHasher {
     h: FxHasher,
 }
@@ -2274,34 +2057,10 @@ impl StyleHasher {
         self.h.write_u32(bits);
     }
 
-    fn opt_f32(&mut self, value: Option<f32>) {
-        match value {
-            Some(value) => {
-                self.u8(1);
-                self.f32(value);
-            }
-            None => self.u8(0),
-        }
-    }
-
-    fn opt_i32(&mut self, value: Option<i32>) {
-        match value {
-            Some(value) => {
-                self.u8(1);
-                self.i32(value);
-            }
-            None => self.u8(0),
-        }
-    }
-
-    fn opt_u32(&mut self, value: Option<u32>) {
-        match value {
-            Some(value) => {
-                self.u8(1);
-                self.u32(value);
-            }
-            None => self.u8(0),
-        }
+    opt_hashers! {
+        opt_f32(f32) = f32,
+        opt_i32(i32) = i32,
+        opt_u32(u32) = u32,
     }
 
     fn str(&mut self, value: &str) {
@@ -2998,6 +2757,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let adjusted_font_size = adjusted_font_size(font, font_size);
     let direction = direction(*inherited_box.get_direction());
     let ltr = direction == Direction::Ltr;
+    let width = size_value(&pos.width);
+    let height = size_value(&pos.height);
     let aspect_ratio_value = aspect_ratio(pos.aspect_ratio);
     let z_index = match *cv.get_z_index() {
         ZIndex::Integer(value) => Some(value),
@@ -3210,43 +2971,10 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     if matches!(&pos.row_gap, NonNegativeLengthPercentageOrNormal::Normal) {
         flags |= FLAG_ROW_GAP_NORMAL;
     }
-    let auto_columns = implicit_tracks(&pos.grid_auto_columns);
-    let auto_rows = implicit_tracks(&pos.grid_auto_rows);
-    let subgrid_allowed = !matches!(
-        position_kind(box_style.position),
-        PositionKind::Absolute | PositionKind::Fixed
-    ) && !(box_style.contain.contains(Contain::LAYOUT)
-        || box_style.contain.contains(Contain::PAINT)
-        || box_style.contain.contains(Contain::STRICT)
-        || box_style.contain.contains(Contain::CONTENT))
-        && !box_style.get_container_type().is_size_container_type();
-    let grid_template_columns = track_list(&pos.grid_template_columns, subgrid_allowed);
-    let grid_template_rows = track_list(&pos.grid_template_rows, subgrid_allowed);
-    let grid_column_value = (
-        grid_line(&pos.grid_column_start),
-        grid_line(&pos.grid_column_end),
-    );
-    let grid_row_value = (grid_line(&pos.grid_row_start), grid_line(&pos.grid_row_end));
-    let grid_rare = build_grid_rare(
-        &pos.grid_template_columns,
-        &pos.grid_template_rows,
-        &pos.grid_template_areas,
-        auto_columns.clone(),
-        auto_rows.clone(),
-        &pos.grid_column_start,
-        &pos.grid_column_end,
-        &pos.grid_row_start,
-        &pos.grid_row_end,
-        grid_template_columns,
-        grid_template_rows,
-        auto_columns.first().cloned().unwrap_or(TrackSize::Auto),
-        auto_rows.first().cloned().unwrap_or(TrackSize::Auto),
-        grid_column_value,
-        grid_row_value,
-    );
+    let grid_rare = extract_grid_rare(cv);
     let reference_size = transform_reference_size(
-        size_value(&pos.width),
-        size_value(&pos.height),
+        width,
+        height,
         &padding_values,
         &border_values,
         box_sizing(*cv.get_box_sizing()),
@@ -3340,10 +3068,17 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     } else {
         None
     };
-    let content_none = matches!(cv.get_content(), Content::None);
-    let content_image = content_has_image(cv.get_content());
-    let content_text = content_text(cv.get_content());
-    let content_pieces = content_pieces(cv.get_content());
+    let content = cv.get_content();
+    let content_none = matches!(content, Content::None);
+    let (content_image, content_text, content_pieces) = if matches!(content, Content::Items(_)) {
+        (
+            content_has_image(content),
+            content_text(content),
+            content_pieces(content),
+        )
+    } else {
+        (false, None, Box::new([]) as Box<[ContentPiece]>)
+    };
     let (contain_intrinsic_width, contain_intrinsic_width_auto) =
         contain_intrinsic_length(pos.get_contain_intrinsic_width());
     let (contain_intrinsic_height, contain_intrinsic_height_auto) =
@@ -3422,89 +3157,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let break_before_value = break_between(box_style.break_before);
     let break_after_value = break_between(box_style.break_after);
     let break_inside_value = break_within(box_style.break_inside);
-    let has_rare = transform.is_some()
-        || transform_perspective.is_some()
-        || transform_state.is_some()
-        || transform_origin_pct != [0.5, 0.5]
-        || content_text.is_some()
-        || !content_pieces.is_empty()
-        || content_none
-        || content_image
-        || align_content_unsafe
-        || align_self_unsafe
-        || justify_self_unsafe
-        || safe_align_items
-        || safe_align_self
-        || safe_align_content
-        || safe_justify_content
-        || safe_justify_items
-        || safe_justify_self
-        || will_change_cb
-        || will_change_stacking
-        || clips_paint_contain
-        || aspect_ratio_auto
-        || grid_rare.is_some()
-        || column_count > 0
-        || column_width.is_some()
-        || column_height.is_some()
-        || column_fill != ColumnFill::Balance
-        || column_wrap != ColumnWrap::Auto
-        || column_span != ColumnSpan::None
-        || text_overflow_ellipsis
-        || clone_decoration
-        || block_align.is_some()
-        || contain_intrinsic_width.is_some()
-        || contain_intrinsic_height.is_some()
-        || contain_intrinsic_width_auto
-        || contain_intrinsic_height_auto
-        || hides_baselines
-        || anchor_rare_value.is_some()
-        || padding_values != [LengthPct::Px(0.0); 4]
-        || inset_values != [LengthPctAuto::Auto; 4]
-        || min_width_value != LengthPctAuto::Auto
-        || min_height_value != LengthPctAuto::Auto
-        || max_width_value != LengthPctAuto::Auto
-        || max_height_value != LengthPctAuto::Auto
-        || aspect_ratio_value.is_some()
-        || z_index.is_some()
-        || opacity_value != 1.0
-        || order_value != 0
-        || flex_dir != FlexDirection::Row
-        || flex_wrap_value != FlexWrap::NoWrap
-        || flex_grow_value != 0.0
-        || flex_shrink_value != 1.0
-        || flex_basis_value != LengthPctAuto::Auto
-        || align_items_value != AlignValue::Normal
-        || align_self_value != AlignValue::Auto
-        || align_content_value != AlignValue::Normal
-        || justify_content_value != AlignValue::Normal
-        || justify_items_value != AlignValue::Normal
-        || justify_self_value != AlignValue::Auto
-        || row_gap_value != LengthPct::Px(0.0)
-        || column_gap_value != LengthPct::Px(0.0)
-        || table_layout_value != TableLayoutMode::Auto
-        || border_collapse_value != BorderCollapse::Separate
-        || border_spacing_value != (0.0, 0.0)
-        || caption_side_value != CaptionSide::Top
-        || font_stretch_value != 100.0
-        || text_align_last_value.is_some()
-        || text_indent_value != LengthPct::Px(0.0)
-        || indented_lines_value != IndentedLines::First
-        || orphans_value != 2
-        || widows_value != 2
-        || tab_size != 8.0
-        || letter_spacing_value != 0.0
-        || word_spacing_value != 0.0
-        || list_style_type_value != ListStyleType::Disc
-        || ruby_align_value != RubyAlign::SpaceAround
-        || ruby_overhang_value != RubyOverhang::Auto
-        || line_clamp_value.is_some()
-        || text_box_style != TextBox::default()
-        || break_before_value != BreakValue::Auto
-        || break_after_value != BreakValue::Auto
-        || break_inside_value != BreakValue::Auto;
-    let rare = has_rare.then(|| {
-        Arc::new(RareBoxStyle {
+    let rare = {
+        let rare = RareBoxStyle {
             transform,
             transform_perspective,
             transform_origin_pct,
@@ -3586,8 +3240,13 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             break_before: break_before_value,
             break_after: break_after_value,
             break_inside: break_inside_value,
-        })
-    });
+        };
+        if transform_state.is_some() {
+            Some(Arc::new(rare))
+        } else {
+            rare.into_shared()
+        }
+    };
     if let (Some(state), Some(rare_ref)) = (transform_state, rare.as_ref()) {
         let key = Arc::as_ptr(rare_ref) as *const RareBoxStyle as usize;
         DEFERRED_TRANSFORMS.with(|map| {
@@ -3604,8 +3263,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
         writing_mode: writing_mode(*inherited_box.get_writing_mode()),
         text_orientation: text_orientation(*inherited_box.get_text_orientation()),
         direction,
-        width: size_value(&pos.width),
-        height: size_value(&pos.height),
+        width,
+        height,
         margin: margin_values,
         border: border_values,
         overflow_x: overflow_x_value,
@@ -3811,6 +3470,8 @@ fn list_style_type(value: &CounterStyle) -> ListStyleType {
 
 /// Whether `content` is one generated image, which replaces the element's contents. A `url()`
 /// image keeps the element's children: its natural size is not known here.
+#[cold]
+#[inline(never)]
 fn content_has_image(value: &Content) -> bool {
     let Content::Items(items) = value else {
         return false;
@@ -3822,6 +3483,8 @@ fn content_has_image(value: &Content) -> bool {
     )
 }
 
+#[cold]
+#[inline(never)]
 fn content_text(value: &Content) -> Option<String> {
     let Content::Items(items) = value else {
         return None;
@@ -3836,6 +3499,8 @@ fn content_text(value: &Content) -> Option<String> {
     Some(text)
 }
 
+#[cold]
+#[inline(never)]
 fn content_pieces(value: &Content) -> Box<[ContentPiece]> {
     let Content::Items(items) = value else {
         return Box::new([]);
@@ -4751,12 +4416,15 @@ fn area_axisless(keyword: PositionAreaKeyword) -> bool {
     )
 }
 
+#[cold]
+#[inline(never)]
 fn anchor_rare(
     cv: &ComputedValues,
     pos: &Position,
     align_self: AlignFlags,
     justify_self: AlignFlags,
 ) -> Option<Box<AnchorRare>> {
+    let margin = cv.get_margin();
     let name = cv.get_anchor_name();
     let names: Box<[Atom]> = name
         .value
@@ -4776,7 +4444,6 @@ fn anchor_rare(
         | PositionAnchorKeyword::None
         | PositionAnchorKeyword::Auto => None,
     };
-    let margin = cv.get_margin();
     let anchor = AnchorRare {
         insets: [
             inset_anchor_fn(&pos.top),
@@ -5310,6 +4977,68 @@ fn named_line(value: &StyloGridLine) -> Option<NamedGridLine> {
         line_num: value.line_num.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
         is_span: value.is_span,
     })
+}
+
+#[cold]
+#[inline(never)]
+fn extract_grid_rare(cv: &ComputedValues) -> Option<Box<GridRareStyle>> {
+    let box_style = cv.get_box();
+    let pos = cv.get_position();
+    let grid_plain = matches!(pos.grid_template_columns, GridTemplateComponent::None)
+        && matches!(pos.grid_template_rows, GridTemplateComponent::None)
+        && matches!(pos.grid_template_areas, GridTemplateAreas::None)
+        && pos.grid_auto_columns.0.len() <= 1
+        && pos.grid_auto_rows.0.len() <= 1
+        && [&pos.grid_auto_columns.0, &pos.grid_auto_rows.0]
+            .iter()
+            .all(|tracks| {
+                tracks
+                    .first()
+                    .map_or(true, |track| track_size(track) == TrackSize::Auto)
+            })
+        && [
+            &pos.grid_column_start,
+            &pos.grid_column_end,
+            &pos.grid_row_start,
+            &pos.grid_row_end,
+        ]
+        .iter()
+        .all(|line| line.is_auto());
+    if grid_plain {
+        return None;
+    }
+    let auto_columns = implicit_tracks(&pos.grid_auto_columns);
+    let auto_rows = implicit_tracks(&pos.grid_auto_rows);
+    let subgrid_allowed = !matches!(
+        position_kind(box_style.position),
+        PositionKind::Absolute | PositionKind::Fixed
+    ) && !(box_style.contain.contains(Contain::LAYOUT)
+        || box_style.contain.contains(Contain::PAINT)
+        || box_style.contain.contains(Contain::STRICT)
+        || box_style.contain.contains(Contain::CONTENT))
+        && !box_style.get_container_type().is_size_container_type();
+    let template_columns = track_list(&pos.grid_template_columns, subgrid_allowed);
+    let template_rows = track_list(&pos.grid_template_rows, subgrid_allowed);
+    build_grid_rare(
+        &pos.grid_template_columns,
+        &pos.grid_template_rows,
+        &pos.grid_template_areas,
+        auto_columns.clone(),
+        auto_rows.clone(),
+        &pos.grid_column_start,
+        &pos.grid_column_end,
+        &pos.grid_row_start,
+        &pos.grid_row_end,
+        template_columns,
+        template_rows,
+        auto_columns.first().cloned().unwrap_or(TrackSize::Auto),
+        auto_rows.first().cloned().unwrap_or(TrackSize::Auto),
+        (
+            grid_line(&pos.grid_column_start),
+            grid_line(&pos.grid_column_end),
+        ),
+        (grid_line(&pos.grid_row_start), grid_line(&pos.grid_row_end)),
+    )
 }
 
 #[cold]
