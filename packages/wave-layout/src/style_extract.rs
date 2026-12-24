@@ -1787,136 +1787,59 @@ impl BoxStyle {
         ) && self.text_orientation != TextOrientation::Sideways
     }
 
-    /// Fast deterministic 64-bit hash of every field that affects layout.
+    /// Fast deterministic 64-bit hash of every field that affects layout. Every field that
+    /// lives in `rare` is hashed there, so the common style with no rare fields stays small.
     pub fn hash64(&self) -> u64 {
         let mut h = StyleHasher::new();
-        h.hash(&self.display);
-        h.hash(&self.position);
-        h.hash(&self.float);
-        h.hash(&self.clear);
-        h.hash(&self.box_sizing);
-        h.hash(&self.writing_mode);
-        h.hash(&self.text_orientation);
-        h.hash(&self.direction);
+        h.u64(u64::from_le_bytes([
+            self.display as u8,
+            self.position as u8,
+            self.float as u8,
+            self.clear as u8,
+            self.box_sizing as u8,
+            self.writing_mode as u8,
+            self.text_orientation as u8,
+            self.direction as u8,
+        ]));
+        h.u64(u64::from_le_bytes([
+            self.overflow_x as u8,
+            self.overflow_y as u8,
+            self.text_align as u8,
+            self.white_space as u8,
+            self.text_wrap as u8,
+            self.word_break as u8,
+            self.overflow_wrap as u8,
+            self.line_break as u8,
+        ]));
+        h.u64(u64::from(self.flags) | (u64::from(self.generic_family as u8) << 32));
         h.lpa(self.width);
         h.lpa(self.height);
-        h.lpa(self.min_width());
-        h.lpa(self.min_height());
-        h.lpa(self.max_width());
-        h.lpa(self.max_height());
-        h.opt_f32(self.aspect_ratio());
         for value in self.margin {
             h.lpa(value);
-        }
-        for value in self.padding() {
-            h.lp(value);
         }
         for value in self.border {
             h.f32(value);
         }
-        for value in self.inset() {
-            h.lpa(value);
-        }
-        h.hash(&self.overflow_x);
-        h.hash(&self.overflow_y);
-        h.opt_i32(self.z_index());
-        h.f32(self.opacity());
-        h.u32(u32::from(self.flags));
-        h.i32(self.order());
-        h.hash(&self.flex_direction());
-        h.hash(&self.flex_wrap());
-        h.f32(self.flex_grow());
-        h.f32(self.flex_shrink());
-        h.lpa(self.flex_basis());
-        h.hash(&self.align_items());
-        h.hash(&self.align_self());
-        h.hash(&self.align_content());
-        h.hash(&self.justify_content());
-        h.hash(&self.justify_items());
-        h.hash(&self.justify_self());
-        h.lp(self.row_gap());
-        h.lp(self.column_gap());
-        h.track_list(self.grid_template_columns());
-        h.track_list(self.grid_template_rows());
-        h.track(self.grid_auto_columns());
-        h.track(self.grid_auto_rows());
-        h.bool(self.grid_auto_flow_column());
-        h.bool(self.grid_auto_flow_dense());
-        h.hash(&self.grid_column());
-        h.hash(&self.grid_row());
-        h.hash(&self.table_layout());
-        h.hash(&self.border_collapse());
-        h.f32(self.border_spacing().0);
-        h.f32(self.border_spacing().1);
-        h.hash(&self.caption_side());
         h.f32(self.font_size);
         h.opt_f32(self.line_height);
+        h.f32(self.font_weight);
+        h.font_style(self.font_style);
         h.u32(self.font_families.len() as u32);
         for family in self.font_families.iter() {
             h.font_family(family);
         }
-        h.hash(&self.generic_family);
-        h.f32(self.font_weight);
-        h.font_style(self.font_style);
-        h.f32(self.font_stretch());
-        h.bool(self.font_kerning());
-        h.bool(self.font_ligatures());
-        h.hash(&self.font_variant_caps());
-        h.u32(self.font_feature_settings().len() as u32);
-        for (tag, value) in self.font_feature_settings().iter() {
+        h.u8(self.font_variant_caps() as u8);
+        let features = self.font_feature_settings();
+        h.u32(features.len() as u32);
+        for (tag, value) in features {
             h.u32(u32::from_be_bytes(*tag));
             h.u32(*value);
         }
-        h.hash(&self.text_align);
-        h.hash(&self.text_align_last());
-        h.white_space(self.white_space);
-        h.hash(&self.text_wrap);
-        h.lp(self.text_indent());
-        h.hash(&self.indented_lines());
-        h.word_break(self.word_break);
-        h.overflow_wrap(self.overflow_wrap);
-        h.line_break(self.line_break);
-        h.bool(self.hyphens_none());
-        h.u8(self.orphans());
-        h.u8(self.widows());
         h.vertical_align(self.vertical_align);
-        h.f32(self.tab_size());
-        h.bool(self.tab_size_is_length());
-        h.f32(self.letter_spacing());
-        h.f32(self.word_spacing());
-        h.bool(self.visibility_hidden());
-        h.bool(self.pointer_events_none());
-        h.hash(&self.list_style_type());
-        h.bool(self.list_style_inside());
-        h.bool(self.ruby_under());
-        h.u8(self.ruby_align() as u8);
-        h.u8(self.ruby_overhang() as u8);
-        h.rare(self.rare.as_deref());
-        let deferred = self.deferred_state(|state| state.deferred);
-        match deferred {
-            Some(deferred) => {
-                h.u8(1);
-                for value in deferred
-                    .c
-                    .iter()
-                    .chain(deferred.w.iter())
-                    .chain(deferred.h.iter())
-                {
-                    h.f32(*value);
-                }
-                h.bool(deferred.is_3d);
-                h.f32(deferred.origin_pct[0]);
-                h.f32(deferred.origin_pct[1]);
-                h.f32(deferred.origin_px[0]);
-                h.f32(deferred.origin_px[1]);
-            }
+        match self.rare.as_deref() {
+            Some(rare) => h.hash_rare(self, rare),
             None => h.u8(0),
         }
-        h.opt_u32(self.line_clamp().map(NonZeroU32::get));
-        h.hash(&self.text_box());
-        h.hash(&self.break_before());
-        h.hash(&self.break_after());
-        h.hash(&self.break_inside());
         h.finish()
     }
 
@@ -2015,6 +1938,17 @@ macro_rules! opt_hashers {
     };
 }
 
+/// Canonical bits of a float for hashing: both zeros hash alike and every NaN alike.
+fn hash_f32_bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0
+    } else if value.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
 struct StyleHasher {
     h: FxHasher,
 }
@@ -2046,19 +1980,23 @@ impl StyleHasher {
         self.h.write_i32(value);
     }
 
+    fn u64(&mut self, value: u64) {
+        self.h.write_u64(value);
+    }
+
     fn f32(&mut self, value: f32) {
-        let bits = if value == 0.0 {
-            0
-        } else if value.is_nan() {
-            f32::NAN.to_bits()
-        } else {
-            value.to_bits()
+        self.h.write_u32(hash_f32_bits(value));
+    }
+
+    fn opt_f32(&mut self, value: Option<f32>) {
+        let word = match value {
+            Some(value) => 1 | (u64::from(hash_f32_bits(value)) << 8),
+            None => 0,
         };
-        self.h.write_u32(bits);
+        self.u64(word);
     }
 
     opt_hashers! {
-        opt_f32(f32) = f32,
         opt_i32(i32) = i32,
         opt_u32(u32) = u32,
     }
@@ -2072,6 +2010,7 @@ impl StyleHasher {
         value.hash(&mut self.h);
     }
 
+    #[inline(never)]
     fn lp(&mut self, value: LengthPct) {
         match value {
             LengthPct::Px(px) => {
@@ -2104,6 +2043,7 @@ impl StyleHasher {
         }
     }
 
+    #[inline(never)]
     fn lpa(&mut self, value: LengthPctAuto) {
         match value {
             LengthPctAuto::Auto => self.u8(0),
@@ -2145,6 +2085,7 @@ impl StyleHasher {
         }
     }
 
+    #[inline(never)]
     fn track(&mut self, value: &TrackSize) {
         match value {
             TrackSize::Px(px) => {
@@ -2183,6 +2124,7 @@ impl StyleHasher {
         }
     }
 
+    #[inline(never)]
     fn track_list(&mut self, value: &GridTrackList) {
         match value {
             GridTrackList::Tracks(tracks) => {
@@ -2205,6 +2147,7 @@ impl StyleHasher {
         }
     }
 
+    #[inline(never)]
     fn tracks(&mut self, tracks: &[TrackSize]) {
         self.u32(tracks.len() as u32);
         for track in tracks {
@@ -2213,14 +2156,12 @@ impl StyleHasher {
     }
 
     fn font_style(&mut self, value: FontStyle) {
-        match value {
-            FontStyle::Normal => self.u8(0),
-            FontStyle::Italic => self.u8(1),
-            FontStyle::Oblique(degrees) => {
-                self.u8(2);
-                self.f32(degrees);
-            }
-        }
+        let (tag, degrees) = match value {
+            FontStyle::Normal => (0u64, 0),
+            FontStyle::Italic => (1, 0),
+            FontStyle::Oblique(degrees) => (2, u64::from(hash_f32_bits(degrees))),
+        };
+        self.u64(tag | (degrees << 8));
     }
 
     fn font_family(&mut self, value: &FontFamilyEntry) {
@@ -2262,47 +2203,6 @@ impl StyleHasher {
         }
     }
 
-    fn white_space(&mut self, value: WhiteSpaceMode) {
-        let tag = match value {
-            WhiteSpaceMode::Normal => 0,
-            WhiteSpaceMode::Nowrap => 1,
-            WhiteSpaceMode::Pre => 2,
-            WhiteSpaceMode::PreWrap => 3,
-            WhiteSpaceMode::PreLine => 4,
-            WhiteSpaceMode::BreakSpaces => 5,
-        };
-        self.u8(tag);
-    }
-
-    fn word_break(&mut self, value: WordBreak) {
-        let tag = match value {
-            WordBreak::Normal => 0,
-            WordBreak::BreakAll => 1,
-            WordBreak::KeepAll => 2,
-        };
-        self.u8(tag);
-    }
-
-    fn overflow_wrap(&mut self, value: OverflowWrap) {
-        let tag = match value {
-            OverflowWrap::Normal => 0,
-            OverflowWrap::BreakWord => 1,
-            OverflowWrap::Anywhere => 2,
-        };
-        self.u8(tag);
-    }
-
-    fn line_break(&mut self, value: LineBreakStrictnessMode) {
-        let tag = match value {
-            LineBreakStrictnessMode::Auto => 0,
-            LineBreakStrictnessMode::Loose => 1,
-            LineBreakStrictnessMode::Normal => 2,
-            LineBreakStrictnessMode::Strict => 3,
-            LineBreakStrictnessMode::Anywhere => 4,
-        };
-        self.u8(tag);
-    }
-
     /// Styles made by `symbols()` share a hash. They are rare, and whoever finds two styles with
     /// one hash compares them.
     fn counter_style(&mut self, style: &CounterStyle) {
@@ -2312,6 +2212,7 @@ impl StyleHasher {
         }
     }
 
+    #[inline(never)]
     fn content_piece(&mut self, piece: &ContentPiece) {
         match piece {
             ContentPiece::String(value) => {
@@ -2344,12 +2245,34 @@ impl StyleHasher {
         }
     }
 
-    fn rare(&mut self, value: Option<&RareBoxStyle>) {
-        let Some(rare) = value else {
-            self.u8(0);
-            return;
-        };
+    /// Hash every field of the out-of-line style and the deferred transform it owns.
+    #[cold]
+    #[inline(never)]
+    fn hash_rare(&mut self, style: &BoxStyle, rare: &RareBoxStyle) {
         self.u8(1);
+        self.rare(rare);
+        match style.deferred_state(|state| state.deferred) {
+            Some(deferred) => {
+                self.u8(1);
+                for value in deferred
+                    .c
+                    .iter()
+                    .chain(deferred.w.iter())
+                    .chain(deferred.h.iter())
+                {
+                    self.f32(*value);
+                }
+                self.bool(deferred.is_3d);
+                self.f32(deferred.origin_pct[0]);
+                self.f32(deferred.origin_pct[1]);
+                self.f32(deferred.origin_px[0]);
+                self.f32(deferred.origin_px[1]);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    fn rare(&mut self, rare: &RareBoxStyle) {
         match rare.transform {
             Some(matrix) => {
                 self.u8(1);
@@ -2463,6 +2386,7 @@ impl StyleHasher {
         self.u8(rare.column_span as u8);
         self.bool(rare.text_overflow_ellipsis);
         self.bool(rare.clone_decoration);
+        self.hash(&rare.block_align);
         self.opt_f32(rare.contain_intrinsic_width);
         self.opt_f32(rare.contain_intrinsic_height);
         self.bool(rare.contain_intrinsic_width_auto);
@@ -2476,6 +2400,7 @@ impl StyleHasher {
         }
     }
 
+    #[inline(never)]
     fn anchor_rare(&mut self, anchor: &AnchorRare) {
         for slot in anchor
             .insets
@@ -2551,6 +2476,7 @@ impl StyleHasher {
         self.bool(anchor.align_anchor_center);
     }
 
+    #[inline(never)]
     fn grid_rare(&mut self, grid: &GridRareStyle) {
         self.track_list(&grid.template_columns);
         self.track_list(&grid.template_rows);
@@ -2568,6 +2494,8 @@ impl StyleHasher {
             self.u32(area.row_start);
             self.u32(area.row_end);
         }
+        self.u32(u32::from(grid.area_extent.0));
+        self.u32(u32::from(grid.area_extent.1));
         self.tracks(&grid.auto_columns);
         self.tracks(&grid.auto_rows);
         for line in [
@@ -2588,6 +2516,7 @@ impl StyleHasher {
         }
     }
 
+    #[inline(never)]
     fn line_names(&mut self, value: &GridLineNameList) {
         self.bool(value.auto_repeat);
         self.bool(value.auto_fit);
@@ -2597,6 +2526,7 @@ impl StyleHasher {
         self.name_groups(&value.after);
     }
 
+    #[inline(never)]
     fn name_groups(&mut self, groups: &[Vec<String>]) {
         self.u32(groups.len() as u32);
         for group in groups {
