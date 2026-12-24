@@ -344,33 +344,30 @@ pub(super) fn construct_collection(
             ));
         }
         vm.root_temp(adder);
-        if kind.entries() {
-            for_each_iterable(vm, host, iterable, |vm, host, item| {
-                if item.as_object().is_none() {
-                    let text = crate::builtins::describe::value_text(vm, item);
-                    return Err(error_parts(
-                        ErrorKind::TypeError,
-                        &["Iterator value ", text.as_str(), " is not an entry object"],
-                    ));
-                }
-                let inner = vm.enter_roots();
-                let step = (|| -> R<()> {
-                    let key = get_element(vm, host, item, Value::from_i32(0))?;
-                    vm.root_temp(key);
-                    let value = get_element(vm, host, item, Value::from_i32(1))?;
-                    vm.root_temp(value);
-                    vm.call_value(adder, target, &[key, value], host)?;
-                    Ok(())
-                })();
-                vm.exit_roots(inner);
-                step
-            })
-        } else {
-            for_each_iterable(vm, host, iterable, |vm, host, item| {
+        for_each_iterable(vm, host, iterable, |vm, host, item| {
+            if !kind.entries() {
                 vm.call_value(adder, target, &[item], host)?;
+                return Ok(());
+            }
+            if item.as_object().is_none() {
+                let text = crate::builtins::describe::value_text(vm, item);
+                return Err(error_parts(
+                    ErrorKind::TypeError,
+                    &["Iterator value ", text.as_str(), " is not an entry object"],
+                ));
+            }
+            let inner = vm.enter_roots();
+            let step = (|| -> R<()> {
+                let key = get_element(vm, host, item, Value::from_i32(0))?;
+                vm.root_temp(key);
+                let value = get_element(vm, host, item, Value::from_i32(1))?;
+                vm.root_temp(value);
+                vm.call_value(adder, target, &[key, value], host)?;
                 Ok(())
-            })
-        }
+            })();
+            vm.exit_roots(inner);
+            step
+        })
     })();
     vm.exit_roots(base);
     outcome.map(|()| target)

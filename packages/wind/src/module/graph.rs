@@ -671,9 +671,22 @@ impl ModuleGraph {
         self.mark_evaluated(m, None);
         let mut ready = Vec::new();
         self.gather_available_ancestors(m, &mut ready);
-        ready.sort_by_key(|id| self.record(*id).async_eval_order.unwrap_or(u32::MAX));
+        self.sort_ready_by_eval_order(&mut ready);
         for next in ready {
             self.run_available_ancestor(next, host);
+        }
+    }
+
+    /// Stable insertion sort for the cold async ancestor list, keeping gather order on ties.
+    #[optimize(size)]
+    fn sort_ready_by_eval_order(&self, ready: &mut [ModuleId]) {
+        let order = |id: ModuleId| self.record(id).async_eval_order.unwrap_or(u32::MAX);
+        for index in 1..ready.len() {
+            let mut current = index;
+            while current > 0 && order(ready[current]) < order(ready[current - 1]) {
+                ready.swap(current, current - 1);
+                current -= 1;
+            }
         }
     }
     fn run_available_ancestor(&self, m: ModuleId, host: &mut impl ModuleHost) {

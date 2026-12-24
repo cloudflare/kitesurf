@@ -207,8 +207,29 @@ pub(crate) fn collect_export_names(graph: &ModuleGraph, id: ModuleId) -> Res<Vec
             names.push(name);
         }
     }
-    names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    sort_export_names(&mut names);
     Ok(names)
+}
+
+/// Shell sort by UTF-16 code units; export names are unique, so stability does not matter.
+#[optimize(size)]
+fn sort_export_names(names: &mut [String]) {
+    let mut gap = names.len() / 2;
+    while gap > 0 {
+        for index in gap..names.len() {
+            let mut current = index;
+            while current >= gap
+                && names[current]
+                    .encode_utf16()
+                    .cmp(names[current - gap].encode_utf16())
+                    .is_lt()
+            {
+                names.swap(current, current - gap);
+                current -= gap;
+            }
+        }
+        gap /= 2;
+    }
 }
 
 fn build_script(

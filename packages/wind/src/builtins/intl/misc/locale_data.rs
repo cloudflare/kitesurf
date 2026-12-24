@@ -172,7 +172,7 @@ pub(in super::super) fn collations_for_locale(loc: &super::super::LocaleId) -> V
         "und" => vec!["emoji", "eor"],
         _ => return vec!["emoji".to_owned(), "eor".to_owned()],
     };
-    list.sort_unstable();
+    super::super::sort_strs(&mut list);
     list.into_iter().map(str::to_owned).collect()
 }
 pub(in super::super) fn hour_cycles_for_locale(loc: &super::super::LocaleId) -> Vec<String> {
@@ -271,6 +271,6 @@ pub(in super::super) fn zones_for_region(region: &str) -> Vec<&'static str> {
         "CA" => vec!["America/Toronto"],
         _ => vec!["UTC"],
     };
-    list.sort_unstable();
+    super::super::sort_strs(&mut list);
     list
 }
