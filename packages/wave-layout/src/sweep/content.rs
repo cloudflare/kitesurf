@@ -17,6 +17,7 @@ use super::flow::{
 };
 use super::island::{Island, Reason};
 use super::kept::Ask;
+use super::walk::nested::Mark;
 use super::lines::{AtomicRange, ExclusionRange};
 use super::record::{BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_ISLAND};
 use super::replaced;
@@ -24,7 +25,8 @@ use super::styles::{block_key, inline_key, is_special, Role, STYLE_BIDI, STYLE_C
 use super::walk::{Sweep, Top};
 use crate::context::{overlaps_band, ConstraintSpace};
 use crate::fc::block::{bound_content, logical_inline_extent, resolve_edges};
-use crate::fc::inline::{AtomicLayout, AtomicPos, AtomicSpec, LineOof, Piece, Pieces};
+use crate::box_tree::StyleId;
+use crate::fc::inline::{AtomicLayout, AtomicPos, AtomicSpec, LineOof, Lines, Piece, Pieces};
 use crate::geometry::Direction;
 use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
 
@@ -55,6 +57,12 @@ struct Run {
     atomics: SmallVec<[(NodeId, u32); 4]>,
 }
 
+enum InlineRole {
+    Descend,
+    Continue,
+    Return,
+}
+
 fn is_blank(text: &str, white_space: WhiteSpaceMode) -> bool {
     let keeps_newlines = white_space.preserves_newlines();
     let mut bytes = text.bytes();
@@ -76,17 +84,22 @@ impl Sweep<'_, '_> {
             self.open_wrap = None;
         }
         if run.has_block {
-            self.place_atomic_islands(&run.atomics);
-            self.cut(index, "hasBlock");
+            self.cut_run(index, &run, "hasBlock");
             return;
         }
         let frame_style = self.state.frames[index].style;
-        let split_first = match self.split_run(container, &run, frame_style) {
-            Ok(split) => split,
-            Err(()) => {
-                self.place_atomic_islands(&run.atomics);
-                self.cut(index, "splitInline");
-                return;
+        let split_first = if run.split_at.is_none()
+            && run.first.is_none_or(|node| {
+                self.doc.links(node).and_then(|links| links.parent) == Some(container)
+            }) {
+            None
+        } else {
+            match self.split_run(container, &run, frame_style) {
+                Ok(split) => split,
+                Err(()) => {
+                    self.cut_run(index, &run, "splitInline");
+                    return;
+                }
             }
         };
         if split_first.is_some() && !self.split_allowed(&run) {
@@ -117,30 +130,82 @@ impl Sweep<'_, '_> {
         };
         let mut placed = Vec::new();
         let mut mark = None;
-        if !run.atomics.is_empty() && why.is_none() {
-            let parent = self.state.frames[index].record;
-            let width = self.state.frames[index].used.width;
-            let height = self.state.frames[index].used.height;
-            mark = Some(self.records.mark());
-            let style = self.state.frames[index].style;
-            match self.inline_atomics(&run.atomics, parent, width, height, style) {
-                Ok(list) => placed = list,
-                Err(_) => {
-                    if let Some(mark) = mark.take() {
-                        self.records.rollback(mark);
-                    }
-                    self.place_atomic_islands(&run.atomics);
-                    why = Some(Reason::Atomic("inline-block"));
-                }
+        if !run.atomics.is_empty() {
+            if why.is_none() {
+                why = self.prepare_atomics(index, &run.atomics, &mut placed, &mut mark);
+            } else {
+                self.place_atomic_islands(&run.atomics);
             }
-        } else if !run.atomics.is_empty() {
-            self.place_atomic_islands(&run.atomics);
         }
         if why.is_none() && self.text_lines(index, &run, is_all, first, &placed) {
             return;
         }
+        self.old_lines(
+            index,
+            &run,
+            container,
+            split_first,
+            is_all,
+            why,
+            placed,
+            mark,
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cut_run(&mut self, index: usize, run: &Run, caller: &'static str) {
+        self.place_atomic_islands(&run.atomics);
+        self.cut(index, caller);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_atomics(
+        &mut self,
+        index: usize,
+        atomics: &[(NodeId, u32)],
+        placed: &mut Vec<(u32, AtomicSpec)>,
+        mark: &mut Option<Mark>,
+    ) -> Option<Reason> {
+        let frame = &self.state.frames[index];
+        let (parent, width, height, style) = (
+            frame.record,
+            frame.used.width,
+            frame.used.height,
+            frame.style,
+        );
+        *mark = Some(self.records.mark());
+        match self.inline_atomics(atomics, parent, width, height, style) {
+            Ok(list) => {
+                *placed = list;
+                None
+            }
+            Err(_) => {
+                if let Some(mark) = mark.take() {
+                    self.records.rollback(mark);
+                }
+                self.place_atomic_islands(atomics);
+                Some(Reason::Atomic("inline-block"))
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn old_lines(
+        &mut self,
+        index: usize,
+        run: &Run,
+        container: NodeId,
+        split_first: Option<NodeId>,
+        is_all: bool,
+        why: Option<Reason>,
+        placed: Vec<(u32, AtomicSpec)>,
+        mark: Option<Mark>,
+    ) {
         if !placed.is_empty() {
-            if let Some(mark) = mark.take() {
+            if let Some(mark) = mark {
                 self.records.rollback(mark);
             }
             self.place_atomic_islands(&run.atomics);
@@ -201,10 +266,12 @@ impl Sweep<'_, '_> {
             last_ascent: old.last_baseline,
             widths: [frame.used.width; 2],
         });
-        self.position_run(&run, paragraph, &[]);
+        self.position_run(run, paragraph, &[]);
     }
 
     /// The first node of the old anonymous block when the run is a piece of a split inline.
+    #[cold]
+    #[inline(never)]
     fn split_run(
         &mut self,
         container: NodeId,
@@ -235,6 +302,8 @@ impl Sweep<'_, '_> {
     }
 
     /// What a split run may hold: nothing the old anonymous block cannot lay out on its own.
+    #[cold]
+    #[inline(never)]
     fn split_allowed(&self, run: &Run) -> bool {
         run.split.is_none()
             && !run.has_float
@@ -303,6 +372,8 @@ impl Sweep<'_, '_> {
         self.inline_block(node, style);
     }
 
+    #[cold]
+    #[inline(never)]
     fn place_atomic_islands(&mut self, atomics: &[(NodeId, u32)]) {
         for &(node, style) in atomics {
             self.inline_block(node, Some(style));
@@ -337,6 +408,7 @@ impl Sweep<'_, '_> {
     }
 
     /// What keeps the sweep from laying out lines in a block, whatever they hold.
+    #[inline(never)]
     fn line_obstacle(&self, index: usize) -> Option<Reason> {
         let frame = &self.state.frames[index];
         let is_plain = self.styles.get(frame.style).flags & STYLE_BIDI == 0;
@@ -450,21 +522,46 @@ impl Sweep<'_, '_> {
         first: Option<NodeId>,
         atomics: &[(u32, AtomicSpec)],
     ) -> bool {
-        let frame = &self.state.frames[index];
-        let (container, style, width) = (frame.node, frame.style, frame.used.width);
-        let flat = frame.flags & FRAME_FLAT != 0;
-        let (edge_top, edge_left, edges_x) = (
-            frame.used.edge_top,
-            frame.used.edge_left,
-            frame.used.edges_x,
-        );
-        let border_inline = if is_all { width + edges_x } else { width };
-        let block_basis = if is_all {
-            frame.used.height
-        } else {
-            frame.used.pct_height
+        let (
+            container,
+            style,
+            width,
+            flat,
+            edge_top,
+            edge_left,
+            edges_x,
+            border_inline,
+            block_basis,
+            provisional,
+        ) = {
+            let frame = &self.state.frames[index];
+            let (container, style, width) = (frame.node, frame.style, frame.used.width);
+            let flat = frame.flags & FRAME_FLAT != 0;
+            let (edge_top, edge_left, edges_x) = (
+                frame.used.edge_top,
+                frame.used.edge_left,
+                frame.used.edges_x,
+            );
+            let border_inline = if is_all { width + edges_x } else { width };
+            let block_basis = if is_all {
+                frame.used.height
+            } else {
+                frame.used.pct_height
+            };
+            let provisional = frame.bfc_top + frame.cursor + frame.pending.sum();
+            (
+                container,
+                style,
+                width,
+                flat,
+                edge_top,
+                edge_left,
+                edges_x,
+                border_inline,
+                block_basis,
+                provisional,
+            )
         };
-        let provisional = frame.bfc_top + frame.cursor + frame.pending.sum();
         let first_node = run.first.unwrap_or(container);
         let clear_of_floats = self.floats_of(index).is_none_or(|floats| {
             !floats.has_old() && (floats.is_empty() || floats.end() <= provisional)
@@ -492,11 +589,7 @@ impl Sweep<'_, '_> {
             .as_deref_mut()
             .and_then(|kept| kept.paragraph(&ask));
         if let Some(old) = kept {
-            return self.kept_lines(index, run, first_node, old, is_all);
-        }
-        let mut specs: SmallVec<[AtomicSpec; 4]> = SmallVec::new();
-        if !atomics.is_empty() {
-            specs.extend(atomics.iter().map(|&(_, spec)| spec));
+            return self.kept_lines(index, run, first_node, &old, is_all);
         }
         let mut positions: Vec<AtomicPos> = Vec::new();
         let mut oofs: Vec<LineOof> = Vec::new();
@@ -507,7 +600,6 @@ impl Sweep<'_, '_> {
             edges_x - edge_left
         };
         let box_edges = (inline_start, edge_top, width + edges_x);
-        let provisional = frame.bfc_top + frame.cursor + frame.pending.sum();
         let floats_end = self
             .floats_of(index)
             .filter(|floats| !floats.is_empty() && !floats.has_old())
@@ -541,94 +633,58 @@ impl Sweep<'_, '_> {
                 .get_or_insert_with(|| self.finder.text_style(&entry.style));
             (text, entry.role)
         };
-        let mut seen = None;
-        let lines = if run.pieces.is_empty()
+        let block_origin = self.state.frames[index].bfc_top + placed_early.unwrap_or(0.0);
+        let needs = floats_end.is_some_and(|end| block_origin < end);
+        let complex = !run.pieces.is_empty()
             || !run.positioned.is_empty()
             || !run.atomics.is_empty()
-        {
-            let placed = placed_early.unwrap_or(0.0);
-            let frame = &self.state.frames[index];
-            let block_origin = frame.bfc_top + placed;
-            let inline_origin = frame.bfc_inline;
-            let context = frame.context as usize;
-            let needs = floats_end.is_some_and(|end| block_origin < end);
-            let entry = self.styles.get(style);
-            let pieces: &[Piece] = &run.pieces;
-            let container_node = (!pieces.is_empty()).then_some(container);
-            let buffer = if pieces.is_empty() {
-                ""
-            } else {
-                self.styles.generated_buffer()
-            };
-            if needs {
-                let Some(floats) = self.state.floats.get_mut(context).and_then(|f| f.as_mut())
-                else {
-                    return false;
-                };
-                seen = Some((context, inline_origin, block_origin));
-                self.finder.find(
-                    self.doc,
-                    &entry.style,
-                    entry.address,
-                    text,
-                    &self.nodes,
-                    width,
-                    Some((floats.space_mut(), inline_origin, block_origin)),
-                    (!atomics.is_empty()).then(|| AtomicLayout {
-                        specs: &specs,
-                        origin: layout_origin,
-                        border_inline,
-                        positions: &mut positions,
-                        block_basis,
-                    }),
-                    &run.positioned,
-                    box_edges,
-                    &mut oofs,
-                    container_node,
-                    pieces,
-                    buffer,
-                )
-            } else {
-                self.finder.find(
-                    self.doc,
-                    &entry.style,
-                    entry.address,
-                    text,
-                    &self.nodes,
-                    width,
-                    None,
-                    (!atomics.is_empty()).then(|| AtomicLayout {
-                        specs: &specs,
-                        origin: layout_origin,
-                        border_inline,
-                        positions: &mut positions,
-                        block_basis,
-                    }),
-                    &run.positioned,
-                    box_edges,
-                    &mut oofs,
-                    container_node,
-                    pieces,
-                    buffer,
-                )
-            }
-        } else {
-            let entry = self.styles.get(style);
-            let Some(lines) = self.finder.find_pieces(Pieces {
-                doc: self.doc,
-                style: &entry.style,
-                style_addr: entry.address,
-                text_style: text,
-                nodes: &self.nodes,
-                inline: width,
-                container: Some(container),
-                pieces: &run.pieces,
-                buffer: self.styles.generated_buffer(),
-            }) else {
+            || !atomics.is_empty()
+            || needs;
+        let lines = if complex {
+            let Some(lines) = self.find_lines_complex(
+                index,
+                run,
+                style,
+                text,
+                width,
+                atomics,
+                placed_early,
+                floats_end,
+                box_edges,
+                layout_origin,
+                border_inline,
+                block_basis,
+                &mut positions,
+                &mut oofs,
+            ) else {
                 return false;
             };
             lines
+        } else {
+            let entry = self.styles.get(style);
+            self.finder.find(
+                self.doc,
+                &entry.style,
+                entry.address,
+                text,
+                &self.nodes,
+                width,
+                None,
+                None,
+                &[],
+                box_edges,
+                &mut oofs,
+                None,
+                &[],
+                "",
+            )
         };
+        let find_pieces =
+            !run.pieces.is_empty() && run.positioned.is_empty() && run.atomics.is_empty();
+        let seen = (needs && !find_pieces).then(|| {
+            let frame = &self.state.frames[index];
+            (frame.context as usize, frame.bfc_inline, block_origin)
+        });
         // A shrink-to-fit float can wrap differently at the reconstructed content width.
         if self.depth != 0 && lines.count > 1 && role == Role::Float {
             self.refusal = Some(Reason::Lines);
@@ -674,55 +730,169 @@ impl Sweep<'_, '_> {
             lines.height,
         );
         if !atomics.is_empty() {
-            let start = self.records.atomics.len() as u32;
-            self.records
-                .atomics
-                .extend(atomics.iter().map(|&(_, spec)| spec));
-            self.records.atomic_ranges.push(AtomicRange {
-                paragraph,
-                start,
-                len: atomics.len() as u32,
-                block_basis,
-            });
+            self.record_atomics(paragraph, atomics, block_basis);
         }
-        if let Some((context, inline_origin, block_origin)) = seen {
-            let block_end = block_origin + lines.height;
-            let exclusions = self
-                .state
-                .floats
-                .get(context)
-                .and_then(|floats| floats.as_ref())
-                .map_or(&[][..], |floats| floats.exclusions());
-            let start = self.records.exclusions.len() as u32;
-            for exclusion in exclusions {
-                if !overlaps_band(exclusion, block_origin, block_end) {
-                    continue;
-                }
-                let mut moved = *exclusion;
-                moved.rect.origin.inline -= inline_origin;
-                moved.rect.origin.block -= block_origin;
-                self.records.exclusions.push(moved);
-            }
-            let len = self.records.exclusions.len() as u32 - start;
-            if len > 0 {
-                self.records.exclusion_ranges.push(ExclusionRange {
-                    paragraph,
-                    start,
-                    len,
-                });
-            }
+        if let Some(seen) = seen {
+            self.record_exclusions(paragraph, seen, lines.height);
         }
-        self.position_run(run, paragraph, &oofs);
+        if !run.positioned.is_empty() {
+            self.position_run(run, paragraph, &oofs);
+        }
         true
     }
 
+    #[cold]
+    #[inline(never)]
+    fn find_lines_complex(
+        &mut self,
+        index: usize,
+        run: &Run,
+        style: u32,
+        text: StyleId,
+        width: f32,
+        atomics: &[(u32, AtomicSpec)],
+        placed_early: Option<f32>,
+        floats_end: Option<f32>,
+        box_edges: (f32, f32, f32),
+        layout_origin: (f32, f32),
+        border_inline: f32,
+        block_basis: Option<f32>,
+        positions: &mut Vec<AtomicPos>,
+        oofs: &mut Vec<LineOof>,
+    ) -> Option<Lines> {
+        let (container, bfc_top, bfc_inline, context) = {
+            let frame = &self.state.frames[index];
+            (
+                frame.node,
+                frame.bfc_top,
+                frame.bfc_inline,
+                frame.context as usize,
+            )
+        };
+        let placed = placed_early.unwrap_or(0.0);
+        let block_origin = bfc_top + placed;
+        let needs = floats_end.is_some_and(|end| block_origin < end);
+        let entry = self.styles.get(style);
+        if run.pieces.is_empty() || !run.positioned.is_empty() || !run.atomics.is_empty() {
+            let mut specs: SmallVec<[AtomicSpec; 4]> = SmallVec::new();
+            if !atomics.is_empty() {
+                specs.extend(atomics.iter().map(|&(_, spec)| spec));
+            }
+            let pieces: &[Piece] = &run.pieces;
+            let container_node = (!pieces.is_empty()).then_some(container);
+            let buffer = if pieces.is_empty() {
+                ""
+            } else {
+                self.styles.generated_buffer()
+            };
+            let band = if needs {
+                let Some(floats) = self.state.floats.get_mut(context).and_then(|f| f.as_mut())
+                else {
+                    return None;
+                };
+                Some((floats.space_mut(), bfc_inline, block_origin))
+            } else {
+                None
+            };
+            Some(self.finder.find(
+                self.doc,
+                &entry.style,
+                entry.address,
+                text,
+                &self.nodes,
+                width,
+                band,
+                (!atomics.is_empty()).then(|| AtomicLayout {
+                    specs: &specs,
+                    origin: layout_origin,
+                    border_inline,
+                    positions: &mut *positions,
+                    block_basis,
+                }),
+                &run.positioned,
+                box_edges,
+                oofs,
+                container_node,
+                pieces,
+                buffer,
+            ))
+        } else {
+            let Some(lines) = self.finder.find_pieces(Pieces {
+                doc: self.doc,
+                style: &entry.style,
+                style_addr: entry.address,
+                text_style: text,
+                nodes: &self.nodes,
+                inline: width,
+                container: Some(container),
+                pieces: &run.pieces,
+                buffer: self.styles.generated_buffer(),
+            }) else {
+                return None;
+            };
+            Some(lines)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_atomics(
+        &mut self,
+        paragraph: u32,
+        atomics: &[(u32, AtomicSpec)],
+        block_basis: Option<f32>,
+    ) {
+        let start = self.records.atomics.len() as u32;
+        self.records
+            .atomics
+            .extend(atomics.iter().map(|&(_, spec)| spec));
+        self.records.atomic_ranges.push(AtomicRange {
+            paragraph,
+            start,
+            len: atomics.len() as u32,
+            block_basis,
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_exclusions(&mut self, paragraph: u32, seen: (usize, f32, f32), height: f32) {
+        let (context, inline_origin, block_origin) = seen;
+        let block_end = block_origin + height;
+        let exclusions = self
+            .state
+            .floats
+            .get(context)
+            .and_then(|floats| floats.as_ref())
+            .map_or(&[][..], |floats| floats.exclusions());
+        let start = self.records.exclusions.len() as u32;
+        for exclusion in exclusions {
+            if !overlaps_band(exclusion, block_origin, block_end) {
+                continue;
+            }
+            let mut moved = *exclusion;
+            moved.rect.origin.inline -= inline_origin;
+            moved.rect.origin.block -= block_origin;
+            self.records.exclusions.push(moved);
+        }
+        let len = self.records.exclusions.len() as u32 - start;
+        if len > 0 {
+            self.records.exclusion_ranges.push(ExclusionRange {
+                paragraph,
+                start,
+                len,
+            });
+        }
+    }
+
     /// Place the lines of a kept paragraph and write its record with the new y.
+    #[inline(never)]
     fn kept_lines(
         &mut self,
         index: usize,
         run: &Run,
         first: NodeId,
-        old: ParagraphRecord,
+        old: &ParagraphRecord,
         is_all: bool,
     ) -> bool {
         let placed = self.place_lines(index);
@@ -747,10 +917,14 @@ impl Sweep<'_, '_> {
             last_ascent: old.last_ascent,
             widths: old.widths,
         });
-        self.position_run(run, paragraph, &[]);
+        if !run.positioned.is_empty() {
+            self.position_run(run, paragraph, &[]);
+        }
         true
     }
 
+    #[cold]
+    #[inline(never)]
     fn place_atomics(
         &mut self,
         atomics: &[(u32, AtomicSpec)],
@@ -769,6 +943,7 @@ impl Sweep<'_, '_> {
     }
 
     /// Lines close the top of their block. Returns where they start in the content box.
+    #[inline(never)]
     fn place_lines(&mut self, index: usize) -> f32 {
         let line = Some(self.state.frames[index].style);
         let placed = self.place_top(
@@ -795,6 +970,7 @@ impl Sweep<'_, '_> {
     }
 
     /// Find the end of the lines that start at `first`.
+    #[inline(never)]
     fn scan(&mut self, index: usize, first: Option<NodeId>, is_generated: bool) -> Run {
         let frame = &self.state.frames[index];
         let container = frame.node;
@@ -816,23 +992,9 @@ impl Sweep<'_, '_> {
             flat: container_flat,
             atomics: SmallVec::new(),
         };
-        if is_generated && self.add_piece(container, container_style, true, &mut run.pieces) {
-            run.obstacle = None;
+        if is_generated {
+            self.scan_generated(container, container_style, &mut run);
         }
-        // As `has_inline_content` in the old engine: only an empty inline ::before is no content.
-        run.joins = is_generated
-            && !self
-                .styles
-                .piece(container_style, container, true)
-                .is_some_and(|piece| {
-                    piece.start == piece.end
-                        && self
-                            .styles
-                            .generated_style(piece.style)
-                            .is_some_and(|style| {
-                                style.display == DisplayMode::Inline && !style.has_inline_edges()
-                            })
-                });
         let mut is_found = is_generated;
         while let Some(node) = run.next {
             let Some(links) = self.doc.links(node) else {
@@ -850,41 +1012,21 @@ impl Sweep<'_, '_> {
             } else if let Some(el) = self.doc.element(node) {
                 let style = self.styles.of(el);
                 let role = style.map_or(Role::None, |style| self.styles.get(style).role);
-                match role {
-                    Role::None => {}
-                    Role::Contents => {
-                        run.obstacle = run.obstacle.or(Some(Reason::Lines));
-                        let flat = style.is_some_and(|id| self.styles.get(id).flat);
-                        if flat
-                            && (flat::is_details_island(self.doc, node)
-                                || flat::is_closed(self.doc, node))
-                        {
-                            run.has_block = true;
-                        }
-                        inside = flat::first_child(self.doc, node, flat);
+                if role == Role::Inline {
+                    run.has_content = true;
+                    if !is_found {
+                        (run.first, is_found) = (Some(node), true);
                     }
-                    Role::Inline => {
-                        run.has_content = true;
-                        if !is_found {
-                            (run.first, is_found) = (Some(node), true);
-                        }
-                        self.scan_inline(node, style, &mut run);
-                        if run.split_at.is_some() {
-                            break;
-                        }
-                    }
-                    Role::Block => {
-                        run.split_at = Some(node);
+                    self.scan_inline(node, style, &mut run);
+                    if run.split_at.is_some() {
                         break;
                     }
-                    Role::OutOfFlow if run.joins || run.has_content => {
-                        if !run.joins && run.has_content {
-                            run.split = run.split.or(Some(node));
-                        }
-                        run.positioned.push(node);
+                } else {
+                    let (step, brk) = self.scan_role(node, style, role, &mut run);
+                    inside = step;
+                    if brk {
+                        break;
                     }
-                    Role::Float if run.joins => run.has_float = true,
-                    _ => break,
                 }
             }
             run.next = inside.or_else(|| self.after(container, node, container_flat));
@@ -895,21 +1037,88 @@ impl Sweep<'_, '_> {
         if let Some(split) = run.split.filter(|_| has_blocks) {
             run.next = Some(split);
         }
-        let after = self
+        if self
             .styles
-            .pseudo_of(container_style, container, PseudoElement::After);
-        if after == Some(Role::Inline) {
-            run.has_content = true;
-            if run.next.is_some() {
-                // Behind blocks the ::after has a line of its own after the last one.
-                run.obstacle = run.obstacle.or(Some(Reason::Generated));
-            } else if self.add_piece(container, container_style, false, &mut run.pieces) {
-                self.state.frames[index].flags |= FRAME_END_TAKEN;
-            } else {
-                run.obstacle = run.obstacle.or(Some(Reason::Generated));
-            }
+            .pseudo_of(container_style, container, PseudoElement::After)
+            == Some(Role::Inline)
+        {
+            self.scan_after(index, container, container_style, &mut run);
         }
         run
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scan_generated(&mut self, container: NodeId, style: u32, run: &mut Run) {
+        if self.add_piece(container, style, true, &mut run.pieces) {
+            run.obstacle = None;
+        }
+        // As `has_inline_content` in the old engine: only an empty inline ::before is no content.
+        run.joins = !self
+            .styles
+            .piece(style, container, true)
+            .is_some_and(|piece| {
+                piece.start == piece.end
+                    && self
+                        .styles
+                        .generated_style(piece.style)
+                        .is_some_and(|style| {
+                            style.display == DisplayMode::Inline && !style.has_inline_edges()
+                        })
+            });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scan_role(
+        &mut self,
+        node: NodeId,
+        style: Option<u32>,
+        role: Role,
+        run: &mut Run,
+    ) -> (Option<NodeId>, bool) {
+        match role {
+            Role::Contents => {
+                run.obstacle = run.obstacle.or(Some(Reason::Lines));
+                let flat = style.is_some_and(|id| self.styles.get(id).flat);
+                if flat
+                    && (flat::is_details_island(self.doc, node) || flat::is_closed(self.doc, node))
+                {
+                    run.has_block = true;
+                }
+                (flat::first_child(self.doc, node, flat), false)
+            }
+            Role::Block => {
+                run.split_at = Some(node);
+                (None, true)
+            }
+            Role::OutOfFlow if run.joins || run.has_content => {
+                if !run.joins && run.has_content {
+                    run.split = run.split.or(Some(node));
+                }
+                run.positioned.push(node);
+                (None, false)
+            }
+            Role::Float if run.joins => {
+                run.has_float = true;
+                (None, false)
+            }
+            _ => (None, true),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scan_after(&mut self, index: usize, container: NodeId, style: u32, run: &mut Run) {
+        run.has_content = true;
+        if run.next.is_some() {
+            // Behind blocks the ::after has a line of its own after the last one.
+            run.obstacle = run.obstacle.or(Some(Reason::Generated));
+        } else if self.add_piece(container, style, false, &mut run.pieces) {
+            self.state.frames[index].flags |= FRAME_END_TAKEN;
+        } else {
+            run.obstacle = run.obstacle.or(Some(Reason::Generated));
+        }
     }
 
     /// Look for blocks and floats in an inline element.
@@ -940,33 +1149,22 @@ impl Sweep<'_, '_> {
                     None => (Role::None, DisplayMode::Inline),
                 };
                 run.flat |= child_flat;
-                match role {
-                    Role::Contents => {
-                        goes_inside = true;
-                        run.obstacle = run.obstacle.or(Some(Reason::Lines));
+                if role == Role::Inline {
+                    goes_inside =
+                        child_display == DisplayMode::Inline && !self.atomic_candidate(node, style);
+                    if goes_inside {
+                        let obstacle = self.inline_obstacle(node, style, run);
+                        run.obstacle = run.obstacle.or(obstacle);
+                    } else {
+                        self.inline_atomic_candidate(node, style, run);
                     }
-                    Role::Inline => {
-                        goes_inside = child_display == DisplayMode::Inline
-                            && !self.atomic_candidate(node, style);
-                        if goes_inside {
-                            let obstacle = self.inline_obstacle(node, style, run);
-                            run.obstacle = run.obstacle.or(obstacle);
-                        } else {
-                            self.inline_atomic_candidate(node, style, run);
-                        }
-                        run.joins |= !goes_inside;
+                    run.joins |= !goes_inside;
+                } else {
+                    match Self::scan_inline_role(node, role, run) {
+                        InlineRole::Descend => goes_inside = true,
+                        InlineRole::Continue => {}
+                        InlineRole::Return => return,
                     }
-                    Role::Float => run.has_float = true,
-                    Role::Block => {
-                        run.split_at = Some(node);
-                        run.next = Some(node);
-                        return;
-                    }
-                    Role::Island => run.has_block = true,
-                    Role::OutOfFlow => {
-                        run.positioned.push(node);
-                    }
-                    Role::None => {}
                 }
             } else if let Some(text) = self.doc.text(node).filter(|_| !run.joins) {
                 run.joins = !is_blank(text, white_space.unwrap_or_default());
@@ -975,6 +1173,35 @@ impl Sweep<'_, '_> {
                 .then(|| self.first_child(node, child_flat))
                 .flatten();
             next = inside.or_else(|| self.after(root, node, run.flat));
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scan_inline_role(node: NodeId, role: Role, run: &mut Run) -> InlineRole {
+        match role {
+            Role::Contents => {
+                run.obstacle = run.obstacle.or(Some(Reason::Lines));
+                InlineRole::Descend
+            }
+            Role::Float => {
+                run.has_float = true;
+                InlineRole::Continue
+            }
+            Role::Block => {
+                run.split_at = Some(node);
+                run.next = Some(node);
+                InlineRole::Return
+            }
+            Role::Island => {
+                run.has_block = true;
+                InlineRole::Continue
+            }
+            Role::OutOfFlow => {
+                run.positioned.push(node);
+                InlineRole::Continue
+            }
+            _ => InlineRole::Continue,
         }
     }
 
