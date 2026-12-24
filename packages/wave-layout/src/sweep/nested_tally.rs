@@ -15,7 +15,7 @@ use super::Mark;
 use crate::box_tree::BoxTree;
 use crate::context::FloatExclusion;
 use crate::fc::inline::AtomicSpec;
-use crate::sweep::island::OldLayout;
+use crate::sweep::island::{preorder, OldLayout};
 use crate::sweep::record::{
     BlockRecord, ParagraphRecord, PositionedRecord, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_BEFORE,
     RECORD_ISLAND,
@@ -54,12 +54,7 @@ struct Repeats {
 }
 
 fn boxes_below(boxes: &BoxTree, root: BoxId) -> u32 {
-    let (mut count, mut stack) = (0, vec![root]);
-    while let Some(id) = stack.pop() {
-        count += 1;
-        stack.extend(boxes.children(id));
-    }
-    count
+    preorder(boxes, root).count() as u32
 }
 
 impl Records {

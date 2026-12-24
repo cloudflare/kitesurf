@@ -9,6 +9,7 @@
 use std::fmt::Write as _;
 use std::mem::size_of;
 
+use smallvec::SmallVec;
 use wave_dom::{Document, NodeId, NodeKind};
 
 use super::record::{ParagraphRecord, NO_RECORD};
@@ -230,8 +231,8 @@ pub(crate) struct ParagraphShape {
     pub(crate) lines: Vec<LineBox>,
     pub(crate) items: Vec<LineItem>,
     pub(crate) glyphs: Vec<FragmentGlyph>,
-    pub(crate) atomics: Vec<AtomicOut>,
-    pub(crate) line_atomics: Vec<(u32, u32)>,
+    pub(crate) atomics: SmallVec<[AtomicOut; 2]>,
+    pub(crate) line_atomics: SmallVec<[(u32, u32); 4]>,
     pub(crate) height: f32,
     pub(crate) scroll: PhysicalSize,
     pub(crate) ink: PhysicalRect,
@@ -613,7 +614,7 @@ pub(super) fn shape_paragraph(
             exclusions.add_float(*exclusion);
         }
     }
-    let mut pieces = Vec::new();
+    let mut pieces: SmallVec<[Piece; 2]> = SmallVec::new();
     for &node in &nodes {
         collect_pieces(doc, styles, finder, node, &mut pieces);
     }
@@ -645,8 +646,8 @@ pub(super) fn shape_paragraph(
     {
         return Err(Refusal::Content);
     }
-    let mut atomics = Vec::new();
-    let mut line_atomics = Vec::with_capacity(shaped.lines.len());
+    let mut atomics: SmallVec<[AtomicOut; 2]> = SmallVec::new();
+    let mut line_atomics: SmallVec<[(u32, u32); 4]> = SmallVec::with_capacity(shaped.lines.len());
     for line_index in 0..shaped.lines.len() {
         let start = atomics.len() as u32;
         let (from, len) = shaped
@@ -701,7 +702,7 @@ fn collect_pieces(
     styles: &mut Styles<'_>,
     finder: &mut LineFinder<'_>,
     node: NodeId,
-    out: &mut Vec<Piece>,
+    out: &mut SmallVec<[Piece; 2]>,
 ) {
     let Some(el) = doc.element(node) else {
         return;
@@ -750,8 +751,8 @@ fn paragraph_nodes(
     styles: &mut Styles<'_>,
     container: NodeId,
     first: NodeId,
-) -> Vec<NodeId> {
-    let mut nodes = Vec::new();
+) -> SmallVec<[NodeId; 8]> {
+    let mut nodes = SmallVec::new();
     let mut next = Some(first);
     while let Some(node) = next {
         let Some(links) = doc.links(node) else {

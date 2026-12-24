@@ -6,10 +6,11 @@
 //! stored constraint space; the probe's old layout is only compared with, after the sweep.
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use wave_dom::NodeId;
 
 use super::flow::Strut;
-use crate::box_tree::BoxTree;
+use crate::box_tree::{BoxChildren, BoxTree};
 use crate::fragment::FragmentTree;
 use crate::geometry::PhysicalRect;
 use crate::BoxId;
@@ -99,23 +100,57 @@ impl OldLayout<'_> {
     }
 }
 
+/// The boxes from `root` down in document order, without a heap allocation per node.
+pub(super) fn preorder<'a>(boxes: &'a BoxTree, root: BoxId) -> Preorder<'a> {
+    Preorder {
+        boxes,
+        stack: SmallVec::new(),
+        root: Some(root),
+    }
+}
+
+pub(super) struct Preorder<'a> {
+    boxes: &'a BoxTree,
+    stack: SmallVec<[BoxChildren<'a>; 16]>,
+    root: Option<BoxId>,
+}
+
+impl Iterator for Preorder<'_> {
+    type Item = BoxId;
+
+    fn next(&mut self) -> Option<BoxId> {
+        if let Some(root) = self.root.take() {
+            self.stack.push(self.boxes.children(root));
+            return Some(root);
+        }
+        loop {
+            let next = match self.stack.last_mut() {
+                Some(kids) => kids.next(),
+                None => return None,
+            };
+            let Some(id) = next else {
+                self.stack.pop();
+                continue;
+            };
+            self.stack.push(self.boxes.children(id));
+            return Some(id);
+        }
+    }
+}
+
 /// The first box of each node, in document order.
 pub(super) fn node_boxes(boxes: &BoxTree) -> FxHashMap<NodeId, BoxId> {
     let mut map = FxHashMap::default();
     let Some(root) = boxes.root() else {
         return map;
     };
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
+    for id in preorder(boxes, root) {
         let Some(node) = boxes.get(id) else {
             continue;
         };
         if let Some(node_id) = node.node_id {
             map.entry(node_id).or_insert(id);
         }
-        let mut kids: Vec<BoxId> = boxes.children(id).collect();
-        kids.reverse();
-        stack.extend(kids);
     }
     map
 }

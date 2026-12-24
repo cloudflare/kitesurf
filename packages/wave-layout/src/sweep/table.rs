@@ -6,6 +6,7 @@
 //! captions of a table, from the style of the table and the answers of `ItemSizes`. It builds
 //! nothing and knows no DOM. The arithmetic is the one of `fc::table` and `fc::table::columns`.
 
+use super::island::preorder;
 use crate::fc::table::{
     apply_fixed_single_cell, axis_positions, baseline_aligned, box_border_size, caption_extra,
     cell_block_edges, cell_border, collect_structure, column_width, distribute_fixed_span,
@@ -1126,14 +1127,8 @@ impl TableParts {
             kinds.push(Kind::Caption);
         }
         let mut seen = rustc_hash::FxHashMap::default();
-        let mut stack = vec![table];
-        let mut counter = 0usize;
-        while let Some(id) = stack.pop() {
+        for (counter, id) in preorder(boxes, table).enumerate() {
             seen.insert(id, counter);
-            counter += 1;
-            let mut kids: Vec<BoxId> = boxes.children(id).collect();
-            kids.reverse();
-            stack.extend(kids);
         }
         let mut cell_of = vec![usize::MAX; items.len()];
         let mut row_of = vec![usize::MAX; items.len()];

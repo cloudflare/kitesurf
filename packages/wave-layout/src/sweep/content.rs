@@ -4,6 +4,7 @@
 
 //! What is in a block besides blocks that the sweep lays out: lines, floats, and islands.
 
+use smallvec::SmallVec;
 use style::selector_parser::PseudoElement;
 use wave_dom::{Document, NodeId, NodeKind};
 use wave_text::bidi_segment::WhiteSpaceMode;
@@ -45,13 +46,13 @@ struct Run {
     /// Why the old engine has to lay out the lines.
     obstacle: Option<Reason>,
     /// Out-of-flow boxes in the run, in document order.
-    positioned: Vec<NodeId>,
+    positioned: SmallVec<[NodeId; 4]>,
     /// Generated text pieces of the lines, in document order.
-    pieces: Vec<Piece>,
+    pieces: SmallVec<[Piece; 2]>,
     /// A child of the run needs the flat tree.
     flat: bool,
     /// Atomic boxes in the run that the line breaker places, in document order.
-    atomics: Vec<(NodeId, u32)>,
+    atomics: SmallVec<[(NodeId, u32); 4]>,
 }
 
 fn is_blank(text: &str, white_space: WhiteSpaceMode) -> bool {
@@ -359,7 +360,7 @@ impl Sweep<'_, '_> {
         node: NodeId,
         style: u32,
         before: bool,
-        pieces: &mut Vec<Piece>,
+        pieces: &mut SmallVec<[Piece; 2]>,
     ) -> bool {
         let Some(piece) = self.styles.piece(style, node, before) else {
             return false;
@@ -403,10 +404,10 @@ impl Sweep<'_, '_> {
             split_at: None,
             has_float: false,
             obstacle: None,
-            positioned: Vec::new(),
-            pieces: Vec::new(),
+            positioned: SmallVec::new(),
+            pieces: SmallVec::new(),
             flat: false,
-            atomics: Vec::new(),
+            atomics: SmallVec::new(),
         };
         let style = self.state.frames[index].style;
         if !self.add_piece(container, style, false, &mut run.pieces) {
@@ -432,10 +433,10 @@ impl Sweep<'_, '_> {
             split_at: None,
             has_float: false,
             obstacle: None,
-            positioned: Vec::new(),
-            pieces: Vec::new(),
+            positioned: SmallVec::new(),
+            pieces: SmallVec::new(),
             flat: false,
-            atomics: Vec::new(),
+            atomics: SmallVec::new(),
         };
         self.line_obstacle(index).is_none() && self.text_lines(index, &run, true, Some(first), &[])
     }
@@ -493,7 +494,7 @@ impl Sweep<'_, '_> {
         if let Some(old) = kept {
             return self.kept_lines(index, run, first_node, old, is_all);
         }
-        let mut specs = Vec::new();
+        let mut specs: SmallVec<[AtomicSpec; 4]> = SmallVec::new();
         if !atomics.is_empty() {
             specs.extend(atomics.iter().map(|&(_, spec)| spec));
         }
@@ -810,10 +811,10 @@ impl Sweep<'_, '_> {
             split_at: None,
             has_float: false,
             obstacle: is_generated.then_some(Reason::Generated),
-            positioned: Vec::new(),
-            pieces: Vec::new(),
+            positioned: SmallVec::new(),
+            pieces: SmallVec::new(),
             flat: container_flat,
-            atomics: Vec::new(),
+            atomics: SmallVec::new(),
         };
         if is_generated && self.add_piece(container, container_style, true, &mut run.pieces) {
             run.obstacle = None;

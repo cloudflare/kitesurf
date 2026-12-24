@@ -4,6 +4,7 @@
 
 //! Rule 2 when an edited paragraph changes height: shift its later siblings in place.
 
+use smallvec::SmallVec;
 use wave_dom::{Document, NodeId};
 
 use super::flat;
@@ -87,7 +88,8 @@ fn propagate_change<'d>(
 ) -> Result<Patches, &'static str> {
     let chain = chain_ids(records, root)?;
     let infos = chain_infos(records, doc, styles, &chain)?;
-    let mut paragraphs: Vec<Vec<u32>> = vec![Vec::new(); infos.len()];
+    let mut paragraphs: SmallVec<[SmallVec<[u32; 4]>; 8]> =
+        smallvec::smallvec![SmallVec::new(); infos.len()];
     for (index, paragraph) in records.paragraphs.iter().enumerate() {
         if let Some(pos) = infos.iter().position(|info| info.id == paragraph.block) {
             if paragraph.first == infos[pos].node {
@@ -247,7 +249,7 @@ fn replay<'d>(
         block,
     };
     run.origin_seen = vec![false; run.origin_records.len()];
-    run.run(blocks, paragraphs.to_vec())?;
+    run.run(&blocks, paragraphs)?;
     run.finish()
 }
 
@@ -277,16 +279,16 @@ struct Replay<'a, 'd> {
 }
 
 impl Replay<'_, '_> {
-    fn run(&mut self, blocks: Vec<u32>, paragraphs: Vec<u32>) -> Result<(), &'static str> {
+    fn run(&mut self, blocks: &[u32], paragraphs: &[u32]) -> Result<(), &'static str> {
         let need_dom =
             !self.origin_records.is_empty() || (!blocks.is_empty() && !paragraphs.is_empty());
         if !need_dom {
             if blocks.is_empty() {
-                for p in paragraphs {
+                for &p in paragraphs {
                     self.paragraph_item(p)?;
                 }
             } else {
-                for b in blocks {
+                for &b in blocks {
                     self.block_item(b)?;
                 }
             }
