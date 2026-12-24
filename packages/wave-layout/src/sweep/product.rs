@@ -17,7 +17,7 @@ use super::kept::Kept;
 use super::probe::marked_below;
 use super::record::{
     BlockRecord, ParagraphOverflow, ParagraphRecord, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS,
-    RECORD_ATOMIC, RECORD_BEFORE,
+    RECORD_ATOMIC, RECORD_BEFORE, RECORD_ISLAND,
 };
 use super::styles::Styles;
 use super::walk::{Records, State, Sweep};
@@ -259,8 +259,25 @@ impl LayoutEngine {
                 let parent = (block.parent != NO_RECORD)
                     .then(|| frag_of.get(block.parent as usize).copied().flatten())
                     .flatten();
-                if let Some((leaf_box, space)) = leaf_space_at(records, id) {
-                    let frag = ctx.layout(leaf_box, space);
+                let stored = leaf_space_at(records, id).map(|(leaf, space)| (leaf, space.clone()));
+                if stored.is_some() || block.flags & RECORD_ISLAND != 0 {
+                    let (leaf_box, space) = match stored {
+                        Some(entry) => entry,
+                        None => {
+                            let box_id = box_of[id as usize].ok_or("box")?;
+                            let style = boxes.style_by_id(boxes.get(box_id).ok_or("box")?.style_id);
+                            let parent_width = (block.parent != NO_RECORD)
+                                .then(|| content_widths.get(block.parent as usize).copied())
+                                .flatten()
+                                .unwrap_or(viewport.width);
+                            (
+                                box_id,
+                                island_space(doc, style, block, parent_width, viewport),
+                            )
+                        }
+                    };
+                    let leaf_box = split_leaf_box(boxes, leaf_box);
+                    let frag = ctx.layout(leaf_box, &space);
                     ctx.oof_candidates.clear();
                     if block.parent != NO_RECORD {
                         if let Some(fragment) = ctx.fragments.get_mut(frag) {
@@ -741,6 +758,50 @@ fn box_contains_node(boxes: &BoxTree, root: BoxId, node: NodeId) -> bool {
     false
 }
 
+fn island_space(
+    doc: &Document,
+    style: &BoxStyle,
+    block: &BlockRecord,
+    parent_width: f32,
+    viewport: PhysicalSize,
+) -> ConstraintSpace {
+    let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
+    let edges = resolve_edges(style, parent_width, style.writing_mode, style.direction);
+    let mut space = ConstraintSpace::for_viewport(
+        viewport.width,
+        viewport.height,
+        style.writing_mode,
+        style.direction,
+        quirks,
+    );
+    space.is_new_bfc = false;
+    space.available.inline = block.width;
+    space.pct_inline = Some(parent_width);
+    space.fixed_inline = Some(block.width);
+    space.used_inline = Some(content_width(&edges, block.width));
+    space.pct_block = None;
+    space.fixed_block = None;
+    space.abs_block_y = 0.0;
+    space
+}
+
+fn split_box(boxes: &BoxTree, node: NodeId) -> Option<BoxId> {
+    BoxWalk::new(boxes).find(|&id| boxes.split_block_node(id) == Some(node))
+}
+
+fn split_leaf_box(boxes: &BoxTree, id: BoxId) -> BoxId {
+    let node = boxes.get(id).and_then(|node| node.node_id);
+    if boxes
+        .get(id)
+        .is_some_and(|node| node.kind == BoxKind::Inline)
+    {
+        if let Some(found) = node.and_then(|node| split_box(boxes, node)) {
+            return found;
+        }
+    }
+    id
+}
+
 fn mark_used(used: &mut [bool], id: BoxId) {
     if let Some(slot) = used.get_mut(id.index() as usize) {
         *slot = true;
@@ -785,6 +846,9 @@ fn find_box(
         return parent
             .and_then(|parent| boxes.children(parent).find(|&id| matches(id)))
             .or_else(|| BoxWalk::new(boxes).find(|&id| matches(id)));
+    }
+    if let Some(id) = split_box(boxes, block.node).filter(|&id| free(&id)) {
+        return Some(id);
     }
     if let Some(&id) = box_ids.get(&block.node) {
         if free(&id) {

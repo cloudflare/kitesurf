@@ -762,8 +762,8 @@ impl Sweep<'_, '_> {
             width: output.rect.width,
             height: output.rect.height,
         };
+        let space = positioned_space(cb, style, output.inline, output.block);
         let probed = probed.or_else(|| {
-            let space = positioned_space(cb, style, output.inline, output.block);
             self.islands
                 .layout
                 .box_id(node)
@@ -771,7 +771,7 @@ impl Sweep<'_, '_> {
         });
         let (first, last) = probed.map_or((None, None), |p| (p.first, p.last));
         let end = self.records.blocks.len() + 1;
-        self.records.blocks.push(BlockRecord {
+        let record = self.records.blocks.push(BlockRecord {
             node,
             parent: cb_record,
             end,
@@ -788,6 +788,9 @@ impl Sweep<'_, '_> {
             reach_bottom: size.height,
             key: [0; 2],
         });
+        if let Some(id) = self.islands.layout.box_id(node) {
+            self.records.note_leaf_space(record, id, &space);
+        }
     }
 
     fn refuse(&mut self, cb_record: u32, node: NodeId, reason: &str, style: Option<&BoxStyle>) {
