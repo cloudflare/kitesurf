@@ -230,6 +230,69 @@ impl ApplyArgs {
     }
 }
 
+/// Enters a plain closure through `Function.prototype.call` for 3..=8 arguments in place.
+/// Returns `bool` without building `Resume` because `call_known` re-enters `run_u32` via `Caught`.
+#[inline(never)]
+pub(super) fn push_call_more(
+    vm: &mut Vm,
+    limit: usize,
+    caller_base: usize,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+) -> bool {
+    if argc < 3
+        || usize::from(argc) > MAX_APPLY_ARGS
+        || vm.frames.len() >= vm.top_frame().map_or(0, |f| f.call_depth(limit))
+    {
+        return false;
+    }
+    let window = caller_base + usize::from(a);
+    let end = window + 2 + usize::from(argc);
+    if end > vm.regs.len() {
+        return false;
+    }
+    let Some(target_id) = vm.regs[window + 1].as_object() else {
+        return false;
+    };
+    let Some((target_index, chunk, marks)) = closure_parts(vm, target_id) else {
+        return false;
+    };
+    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
+        return false;
+    }
+    let Some(target) = target_cached(vm, target_id, target_index, chunk) else {
+        return false;
+    };
+    if target.entry.has(Entry::ASYNC_SYNC) {
+        return false;
+    }
+    let Some(this) = bound_this(vm, target.entry, vm.regs[window + 2]) else {
+        return false;
+    };
+    let count = usize::from(argc - 1);
+    if count == 2 {
+        vm.regs[window + 2] = vm.regs[window + 3];
+        vm.regs[window + 3] = vm.regs[window + 4];
+    } else if count == 3 {
+        vm.regs[window + 2] = vm.regs[window + 3];
+        vm.regs[window + 3] = vm.regs[window + 4];
+        vm.regs[window + 4] = vm.regs[window + 5];
+    } else {
+        vm.regs.copy_within(window + 3..end, window + 2);
+    }
+    vm.regs[window + 1] = this;
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.pc = resume_pc;
+    }
+    let place = Place {
+        ret_dst: u16::from(a),
+        ..Place::new(window + 1, count)
+    };
+    push(vm, &target, place);
+    true
+}
+
 /// Enters a plain closure through `Function.prototype.apply` without leaving `run_u32`.
 /// Returns the new frame's loop state, or `None` when the call must take the slow path.
 #[inline(never)]

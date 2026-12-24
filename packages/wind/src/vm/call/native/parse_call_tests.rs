@@ -439,3 +439,143 @@ fn call_chain_mutation_and_radix_throw_edge_cases() {
            same(parseInt, undefined, undefined, ["", badRadix]);"#,
     );
 }
+
+#[test]
+fn object_to_string_fast_path_and_invalidations() {
+    let script = r#"(() => {
+        const ts = Object.prototype.toString;
+        const err = (f) => { try { return f(); } catch (e) { return e.name; } };
+        const dict = {};
+        for (let i = 0; i < 25; i++) dict["k" + i] = i;
+        const nullProto = Object.create(null);
+        nullProto.a = 1;
+        const sloppyArgs = (function () { return arguments; })(1, 2);
+        const mappedArgs = (function (a) { a = 9; return arguments; })(1);
+        const strictArgs = (function () { "use strict"; return arguments; })(1);
+        const asyncFn = async function () {};
+        const genFn = function* () {};
+        const retaggedAsync = async function () {};
+        Object.setPrototypeOf(retaggedAsync, Function.prototype);
+        const dynTag = { a: 1, [Symbol.toStringTag]: "Dyn" };
+        const dictTag = {};
+        for (let i = 0; i < 20; i++) dictTag["p" + i] = i;
+        dictTag[Symbol.toStringTag] = "DictT";
+        const throwTag = { get [Symbol.toStringTag]() { throw new RangeError("boom"); } };
+        const prox = new Proxy({}, {
+            get(t, k) { return k === Symbol.toStringTag ? "Prox" : t[k]; },
+        });
+        const res = [
+          ts.call(undefined), ts.call(null), ts.call("x"), ts.call(42), ts.call(true),
+          ts.call(Symbol("s")), ts.call(1n), ts.call({}), ts.call({ a: 1, b: 2 }),
+          ts.call(nullProto), ts.call(dict), ts.call(/abc/g), ts.call([1, 2]),
+          ts.call(function () {}), ts.call(parseInt), ts.call((function () {}).bind(null)),
+          ts.call(asyncFn), ts.call(genFn), ts.call(retaggedAsync), ts.call(new Date(0)),
+          ts.call(new Error("e")), ts.call(sloppyArgs), ts.call(mappedArgs), ts.call(strictArgs),
+          ts.call(new Number(1)), ts.call(new String("s")), ts.call(new Boolean(false)),
+          ts.call(dynTag), ts.call(dictTag), err(() => ts.call(throwTag)), ts.call(prox),
+        ];
+        Object.prototype[Symbol.toStringTag] = "AllObj";
+        res.push(ts.call({}), ts.call(/a/), ts.call([1]), ts.call("s"), ts.call(nullProto));
+        delete Object.prototype[Symbol.toStringTag];
+        res.push(ts.call({}), ts.call(/a/), ts.call([1]), ts.call("s"));
+        Array.prototype[Symbol.toStringTag] = "MyArr";
+        res.push(ts.call([1]), ts.call({}));
+        delete Array.prototype[Symbol.toStringTag];
+        res.push(ts.call([1]));
+        return res.join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("Object.prototype.toString"),
+        "[object Undefined]|[object Null]|[object String]|[object Number]|[object Boolean]|\
+         [object Symbol]|[object BigInt]|[object Object]|[object Object]|[object Object]|\
+         [object Object]|[object RegExp]|[object Array]|[object Function]|[object Function]|\
+         [object Function]|[object AsyncFunction]|[object GeneratorFunction]|[object Function]|\
+         [object Date]|[object Error]|[object Arguments]|[object Arguments]|[object Arguments]|\
+         [object Number]|[object String]|[object Boolean]|[object Dyn]|[object DictT]|RangeError|\
+         [object Prox]|[object AllObj]|[object AllObj]|[object AllObj]|[object AllObj]|\
+         [object Object]|[object Object]|[object RegExp]|[object Array]|[object String]|\
+         [object MyArr]|[object Object]|[object Array]"
+    );
+    let mut engine = crate::Engine::new().expect("engine");
+    let first = engine
+        .eval_script(
+            "Object.prototype.toString.call({}) + \"|\" + Object.prototype.toString.call(/a/)",
+        )
+        .expect("first");
+    assert_eq!(first, "[object Object]|[object RegExp]");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let pressure = "var tmp = []; for (var i = 0; i < 200; i++) tmp.push(\"s\" + i); tmp.length";
+    assert_eq!(engine.eval_script(pressure).expect("pressure"), "200");
+    let again = engine
+        .eval_script(
+            "Object.prototype.toString.call({}) + \"|\" + Object.prototype.toString.call(/a/)",
+        )
+        .expect("after gc");
+    assert_eq!(again, "[object Object]|[object RegExp]");
+}
+
+#[test]
+fn multi_arg_function_call_fast_path_and_guards() {
+    let locals: String = (0..300)
+        .map(|n| format!("v{n} = {n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let script = format!(
+        r#"(() => {{
+            const err = (f) => {{ try {{ return String(f()); }} catch (e) {{ return e.name; }} }};
+            const box = {{ v: 7 }};
+            function sloppy3(a, b, c) {{
+                const self = this === globalThis ? "g" : typeof this;
+                const v = this === globalThis ? "" : ":" + this.v;
+                return self + v + ":" + (a + b + (c || 0)) + ":" + arguments.length;
+            }}
+            function strict3(a, b, c) {{
+                "use strict";
+                return String(this) + ":" + (a + b + (c || 0)) + ":" + arguments.length;
+            }}
+            function sum8(a, b, c, d, e, f, g, h) {{
+                return this.v + a + b + c + d + e + f + g + (h || 0);
+            }}
+            const bound = (function (a, b, c, d) {{
+                return this.tag + ":" + (a + b + c + d) + ":" + arguments.length;
+            }}).bind({{ tag: "B" }}, 6);
+            class C {{}}
+            function* gen(a, b, c) {{ yield this.v + a + b + c; }}
+            function rec(a, b, c, d) {{ return rec.call(null, a, b, c, d); }}
+            function add(a, b, c) {{ return this.v + a + b + c; }}
+            function wide() {{
+                let {locals};
+                let r;
+                for (let i = 0; i < 3; i++) r = add.call(box, 1, 2, v299);
+                return [r, v298, v299].join();
+            }}
+            return [
+                sloppy3.call(box, 1, 2),
+                sloppy3.call(box, 1, 2, 3),
+                sloppy3.call(null, 1, 2, 3),
+                sloppy3.call(undefined, 1, 2, 3),
+                sloppy3.call(5, 1, 2, 3),
+                strict3.call("S", 1, 2, 3),
+                strict3.call(null, 1, 2, 3),
+                strict3.call(undefined, 1, 2, 3),
+                sum8.call(box, 1, 2, 3, 4, 5, 6, 7),
+                sum8.call(box, 1, 2, 3, 4, 5, 6, 7, 8),
+                bound.call("ignored", 2, 3, 4),
+                err(() => C.call(box, 1, 2, 3)),
+                gen.call(box, 1, 2, 3).next().value,
+                err(() => Function.prototype.call.call(42, box, 1, 2, 3)),
+                err(() => rec(1, 1, 2, 3)),
+                wide(),
+            ].join("|");
+        }})()"#
+    );
+    assert_eq!(
+        eval_fresh(&script).expect("multi arg call"),
+        "object:7:3:2|object:7:6:3|g:6:3|g:6:3|object:undefined:6:3|S:6:3|\
+         null:6:3|undefined:6:3|35|43|B:15:4|TypeError|13|TypeError|RangeError|309,298,299"
+    );
+}

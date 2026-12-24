@@ -75,6 +75,7 @@ impl Clone for Vm {
             name_lists: self.name_lists.clone(),
             constructor_shapes: self.constructor_shapes.clone(),
             type_names: self.type_names,
+            to_string_tags: self.to_string_tags,
             private_names: self.private_names.clone(),
             proposals: self.proposals,
             can_block: self.can_block,
