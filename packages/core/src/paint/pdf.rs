@@ -257,30 +257,31 @@ fn walk_fragments(view: LayoutView<'_>, visit: &mut impl FnMut(Piece, PhysicalRe
     let Some(Rounded(root_border)) = view.border_box(root) else {
         return;
     };
-    let mut stack = smallvec::SmallVec::<[(Piece, f32, f32); 16]>::from_slice(&[(
+    let mut stack = smallvec::SmallVec::<[(Piece, PhysicalRect); 16]>::from_slice(&[(
         root,
-        root_border.x,
-        root_border.y,
+        PhysicalRect {
+            x: root_border.x,
+            y: root_border.y,
+            width: root_border.width,
+            height: root_border.height,
+        },
     )]);
     let mut children = smallvec::SmallVec::<[Piece; 16]>::new();
-    while let Some((piece, abs_x, abs_y)) = stack.pop() {
-        let Some(Rounded(border)) = view.border_box(piece) else {
-            continue;
-        };
-        visit(
-            piece,
-            PhysicalRect {
-                x: abs_x,
-                y: abs_y,
-                width: border.width,
-                height: border.height,
-            },
-        );
+    while let Some((piece, rect)) = stack.pop() {
+        visit(piece, rect);
         children.clear();
         children.extend(view.children(piece));
         for &child in children.iter().rev() {
             if let Some(Rounded(child_border)) = view.border_box(child) {
-                stack.push((child, abs_x + child_border.x, abs_y + child_border.y));
+                stack.push((
+                    child,
+                    PhysicalRect {
+                        x: rect.x + child_border.x,
+                        y: rect.y + child_border.y,
+                        width: child_border.width,
+                        height: child_border.height,
+                    },
+                ));
             }
         }
     }
@@ -321,10 +322,9 @@ fn build_line_facts(view: LayoutView<'_>, piece: Piece) -> LineFacts {
             facts.max_height = facts.max_height.max(height);
         }
         facts.lines.push((top, height));
-        facts.sorted_tops.push(top);
     }
     facts.lines.sort_by(|a, b| a.0.total_cmp(&b.0));
-    facts.sorted_tops.sort_by(f32::total_cmp);
+    facts.sorted_tops = facts.lines.iter().map(|&(top, _)| top).collect();
     facts
 }
 
@@ -430,6 +430,9 @@ impl BandClips {
     }
 
     fn specials_for(&self, piece: Piece) -> Option<&[u32]> {
+        if self.specials.is_empty() {
+            return None;
+        }
         self.specials.get(&piece.index()).map(Vec::as_slice)
     }
 
@@ -482,16 +485,14 @@ fn walk_band(
     let Some(Rounded(root_border)) = view.border_box(root) else {
         return;
     };
-    let mut stack = smallvec::SmallVec::<[(Piece, f32, f32); 16]>::from_slice(&[(
+    let mut stack = smallvec::SmallVec::<[(Piece, f32, f32, PhysicalRect); 16]>::from_slice(&[(
         root,
         root_border.x,
         root_border.y,
+        root_border,
     )]);
     let mut children = smallvec::SmallVec::<[Piece; 16]>::new();
-    while let Some((piece, abs_x, abs_y)) = stack.pop() {
-        let Some(Rounded(border)) = view.border_box(piece) else {
-            continue;
-        };
+    while let Some((piece, abs_x, abs_y, border)) = stack.pop() {
         let unbounded = clips.is_unbounded(view, piece);
         if !unbounded && !band_hits(view, piece, abs_y, border, band) {
             continue;
@@ -519,7 +520,12 @@ fn walk_band(
                             return;
                         }
                         if let Some(Rounded(child_border)) = view.border_box(child) {
-                            stack.push((child, abs_x + child_border.x, abs_y + child_border.y));
+                            stack.push((
+                                child,
+                                abs_x + child_border.x,
+                                abs_y + child_border.y,
+                                child_border,
+                            ));
                         }
                     });
                     if let Some(list) = specials {
@@ -529,7 +535,12 @@ fn walk_band(
                             };
                             let child = view.piece(child_id);
                             if let Some(Rounded(child_border)) = view.border_box(child) {
-                                stack.push((child, abs_x + child_border.x, abs_y + child_border.y));
+                                stack.push((
+                                    child,
+                                    abs_x + child_border.x,
+                                    abs_y + child_border.y,
+                                    child_border,
+                                ));
                             }
                         }
                     }
@@ -544,7 +555,12 @@ fn walk_band(
         children.extend(view.children(piece));
         for &child in children.iter().rev() {
             if let Some(Rounded(child_border)) = view.border_box(child) {
-                stack.push((child, abs_x + child_border.x, abs_y + child_border.y));
+                stack.push((
+                    child,
+                    abs_x + child_border.x,
+                    abs_y + child_border.y,
+                    child_border,
+                ));
             }
         }
     }

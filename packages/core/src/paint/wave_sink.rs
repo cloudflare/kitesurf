@@ -358,6 +358,7 @@ pub(crate) struct WaveRecordingSink<'a> {
     /// Resolved masks per masked ancestor, valid while this sink records one frame.
     mask_specs: FxHashMap<NodeId, Option<Rc<MaskSpec>>>,
     mask_layer_depth: u32,
+    pseudo_depth: u32,
     shaper: Shaper,
     shaped: ShapedBuffer,
     form_glyphs: Vec<PaintGlyph>,
@@ -406,6 +407,7 @@ impl<'a> WaveRecordingSink<'a> {
             mask_ancestors: FxHashMap::default(),
             mask_specs: FxHashMap::default(),
             mask_layer_depth: 0,
+            pseudo_depth: 0,
             shaper: Shaper::new(),
             shaped: ShapedBuffer::default(),
             form_glyphs: Vec::new(),
@@ -465,8 +467,13 @@ impl<'a> WaveRecordingSink<'a> {
     /// Whether nothing with these bounds shows in the frame.
     /// Whole boxes were left out before, but not the parts of a picture.
     fn is_outside(&self, bounds: Rect, transform: Affine) -> bool {
-        let frame = self.frame.filter(|_| self.filter_depths.is_empty());
-        frame.is_some_and(|frame| !frame.overlaps(transform.transform_rect_bbox(bounds)))
+        if !self.filter_depths.is_empty() {
+            return false;
+        }
+        let Some(frame) = self.frame else {
+            return false;
+        };
+        !frame.overlaps(transform.transform_rect_bbox(bounds))
     }
 
     fn image_by_hash(&mut self, hash: u64) -> Option<HashedImage<'a>> {
@@ -574,6 +581,9 @@ impl<'a> WaveRecordingSink<'a> {
         if let Some(spec) = &mask {
             self.push_part_mask_layer(spec);
         }
+        if node.is_none() {
+            self.pseudo_depth += 1;
+        }
         self.part_stack.push(ActivePart {
             node,
             scene_part_emitted,
@@ -596,7 +606,7 @@ impl<'a> WaveRecordingSink<'a> {
     /// Whether a pseudo-element is being drawn. A first letter names its text node as a part,
     /// but its fill is resolved and the mask of its element is already applied.
     fn is_in_pseudo(&self) -> bool {
-        self.part_stack.iter().any(|part| part.node.is_none())
+        self.pseudo_depth > 0
     }
 
     fn glyph_fill_color_at(&mut self, id: NodeId, fallback: Rgba8) -> Option<Rgba8> {
@@ -2044,6 +2054,9 @@ impl PaintSink for WaveRecordingSink<'_> {
         let Some(active) = self.part_stack.pop() else {
             return;
         };
+        if active.node.is_none() {
+            self.pseudo_depth = self.pseudo_depth.saturating_sub(1);
+        }
         if let Some(spec) = &active.mask {
             self.pop_part_mask_layer(spec);
         }

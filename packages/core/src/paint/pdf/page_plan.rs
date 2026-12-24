@@ -210,6 +210,9 @@ impl PageLayout {
 
     /// Show the backgrounds beside a repeated group too, unless other content stands there.
     fn widen(&self, part: &mut PagePart, contents: &[PhysicalRect]) {
+        if part.columns == (0.0, self.width as f32) {
+            return;
+        }
         let has_neighbours = contents.iter().any(|rect| {
             f64::from(rect.y) < part.rows.1 - EPSILON
                 && f64::from(rect.y + rect.height) > part.rows.0 + EPSILON

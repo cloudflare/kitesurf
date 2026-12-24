@@ -125,7 +125,7 @@ pub(crate) fn sorted_indices(
 }
 
 fn fits_q3(v: f32) -> bool {
-    v.is_finite() && (-Q3_MAX_ABS..=Q3_MAX_ABS).contains(&v)
+    (-Q3_MAX_ABS..=Q3_MAX_ABS).contains(&v)
 }
 
 /// Round half away from zero without the libm roundf call; wasm has floor and copysign.
@@ -143,7 +143,7 @@ fn round_half_away(v: f32) -> f32 {
 
 #[inline]
 fn q3_value(v: f32) -> i16 {
-    round_half_away(v * Q3_UNITS_PER_PIXEL).clamp(i16::MIN as f32, i16::MAX as f32) as i16
+    round_half_away(v * Q3_UNITS_PER_PIXEL) as i16
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -963,7 +963,7 @@ impl RecordingScene {
                     if delta.abs() > KERN_MAX_ABS {
                         return false;
                     }
-                    let dx_q3 = (delta * Q3_UNITS_PER_PIXEL).round() as i32;
+                    let dx_q3 = round_half_away(delta * Q3_UNITS_PER_PIXEL) as i32;
                     if !(-127..=127).contains(&dx_q3) {
                         return false;
                     }
@@ -979,8 +979,8 @@ impl RecordingScene {
             return false;
         }
 
-        let start_x_q3 = (glyphs[0].x * Q3_UNITS_PER_PIXEL).round();
-        let start_y_q3 = (baseline_y * Q3_UNITS_PER_PIXEL).round();
+        let start_x_q3 = round_half_away(glyphs[0].x * Q3_UNITS_PER_PIXEL);
+        let start_y_q3 = round_half_away(baseline_y * Q3_UNITS_PER_PIXEL);
         if !(-32_768.0..=32_767.0).contains(&start_x_q3)
             || !(-32_768.0..=32_767.0).contains(&start_y_q3)
         {
@@ -1000,9 +1000,7 @@ impl RecordingScene {
         self.buf.extend_from_slice(&start_x_i16.to_le_bytes());
         self.buf.extend_from_slice(&start_y_i16.to_le_bytes());
         self.w_u16(self.text_scratch.len() as u16);
-        let text = std::mem::take(&mut self.text_scratch);
-        self.buf.extend_from_slice(text.as_bytes());
-        self.text_scratch = text;
+        self.buf.extend_from_slice(self.text_scratch.as_bytes());
         self.w_u16(kerns.len() as u16);
         for (char_idx, dx) in &kerns {
             self.w_u16(*char_idx);
@@ -1145,8 +1143,7 @@ impl RecordingScene {
             }
         }
         if els.is_empty() {
-            self.w_u8(PATH_PREC_Q3);
-            self.w_u8(PATH_END);
+            self.buf.extend_from_slice(&[PATH_PREC_Q3, PATH_END]);
             return (false, None);
         }
         if fold_bez_rect {
@@ -1612,7 +1609,7 @@ impl RecordingScene {
         };
         let mut rgba = c.to_rgba8();
         if brush_alpha != 1.0 {
-            rgba.a = ((rgba.a as f32) * brush_alpha.clamp(0.0, 1.0)).round() as u8;
+            rgba.a = round_half_away(rgba.a as f32 * brush_alpha.clamp(0.0, 1.0)) as u8;
         }
         self.try_emit_text_run(
             font,
@@ -2158,16 +2155,11 @@ impl anyrender::PaintScene for RecordingScene {
             kurbo::Join::Round => 1,
             kurbo::Join::Bevel => 2,
         });
-        let dashes: Vec<f32> = style
-            .dash_pattern
-            .iter()
-            .take(255)
-            .map(|d| *d as f32)
-            .collect();
+        let dash_len = style.dash_pattern.len().min(255);
         self.w_f32(style.dash_offset as f32);
-        self.w_u8(dashes.len() as u8);
-        for d in &dashes {
-            self.w_f32(*d);
+        self.w_u8(dash_len as u8);
+        for d in &style.dash_pattern[..dash_len] {
+            self.w_f32(*d as f32);
         }
         self.w_transform(transform);
         self.w_brush_transform(brush_transform);
@@ -2282,7 +2274,7 @@ impl anyrender::PaintScene for RecordingScene {
                 Paint::Solid(c) => {
                     let mut rgba = c.to_rgba8();
                     if brush_alpha != 1.0 {
-                        rgba.a = ((rgba.a as f32) * brush_alpha.clamp(0.0, 1.0)).round() as u8;
+                        rgba.a = round_half_away(rgba.a as f32 * brush_alpha.clamp(0.0, 1.0)) as u8;
                     }
                     scene.w_solid_paint(rgba);
                 }
