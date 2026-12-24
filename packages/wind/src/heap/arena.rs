@@ -153,6 +153,7 @@ impl ArenaMeta {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     fn clone_for_snapshot(&self, live_bytes: usize) -> Self {
         Self {
             bytes: live_bytes,
@@ -282,6 +283,7 @@ pub struct Arena<T: BufferBytes> {
 /// Every realm starts as a copy of a snapshot, and its total would never become right again.
 impl<T: BufferBytes + Clone> Clone for Arena<T> {
     #[inline(never)]
+    #[optimize(size)]
     fn clone(&self) -> Self {
         let mut copy = Self {
             slots: self.slots.clone(),
@@ -656,6 +658,8 @@ impl<T: BufferBytes> Arena<T> {
     }
 
     /// Recomputes the buffer bytes by scanning live slots; used by the accounting check.
+    #[inline(never)]
+    #[optimize(size)]
     pub fn recompute_bytes(&self) -> usize {
         self.slots
             .iter()

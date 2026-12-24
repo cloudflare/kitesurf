@@ -11,6 +11,7 @@ use crate::heap::{Heap, ObjHeader, ObjectKind, payload_index};
 use crate::host::{HostHandle, HostHooks};
 use crate::value::ObjectId;
 
+#[inline(never)]
 pub(super) fn sweep<V>(heap: &mut Heap, work: &Work, host: &mut dyn HostHooks<V>) -> GcStats {
     let full = work.full;
     let mut stats = GcStats {

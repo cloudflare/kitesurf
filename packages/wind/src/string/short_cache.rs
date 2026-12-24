@@ -95,6 +95,7 @@ impl StringArena {
 
     /// Clears entries whose string was freed during sweep so no stale id can be returned.
     /// Live entries survive across collections and keep their cached property atom.
+    #[optimize(size)]
     pub(super) fn prune_short_cache(&mut self) {
         let Some(cache) = self.short_cache.0.as_deref_mut() else {
             return;

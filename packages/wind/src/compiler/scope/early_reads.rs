@@ -243,6 +243,7 @@ impl Flow<'_> {
         Some(follow(self))
     }
 
+    #[optimize(size)]
     fn expr_kind(&mut self, id: ExprId) {
         let arena = self.arena;
         match &arena.expr(id).kind {
@@ -388,6 +389,7 @@ impl Flow<'_> {
         }
     }
 
+    #[optimize(size)]
     fn stmt_kind(&mut self, id: StmtId) {
         let arena = self.arena;
         match &arena.stmt(id).kind {

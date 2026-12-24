@@ -358,6 +358,7 @@ fn filter_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>
     }
 }
 
+#[optimize(size)]
 fn flat_map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>) -> R<Value> {
     let target = species_target(vm, host, list.source, 0)?;
     let mut out: Vec<Value> = Vec::new();
@@ -505,6 +506,7 @@ fn array_reduce_right(
     reduce_impl(vm, host, this, args, true)
 }
 
+#[optimize(size)]
 fn flat_depth(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u32> {
     if value.is_undefined() {
         return Ok(1);
@@ -530,6 +532,7 @@ struct FlatFrame {
     next: u64,
 }
 
+#[optimize(size)]
 fn flatten_into(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -572,6 +575,7 @@ fn flatten_into(
     Ok(())
 }
 
+#[optimize(size)]
 fn array_flat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let this = to_object(vm, host, this)?;
     with_roots(vm, |vm| {
@@ -591,6 +595,7 @@ fn array_flat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
     })
 }
 
+#[optimize(size)]
 fn array_flat_map(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

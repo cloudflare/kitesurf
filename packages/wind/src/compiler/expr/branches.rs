@@ -62,6 +62,7 @@ impl Compiler<'_> {
     }
 
     /// Jumps to `label` when the truth of `expr` is `when`.
+    #[optimize(size)]
     fn emit_branch(
         &mut self,
         expr: ExprId,
@@ -154,6 +155,7 @@ impl Compiler<'_> {
 
     /// Returns what `typeof` is asked about in `test`, and the operand for the type that
     /// `constant` names. A global stays out, because it may be missing.
+    #[optimize(size)]
     fn tested_type(
         &mut self,
         test: ExprId,
@@ -186,6 +188,7 @@ impl Compiler<'_> {
 
     /// Tests an equality with a constant on either side, or returns false if there is none. A
     /// loose test converts most values, so only `null` and `undefined` qualify for it.
+    #[optimize(size)]
     fn emit_constant_test(
         &mut self,
         test: CompareTest,
@@ -269,6 +272,7 @@ impl Compiler<'_> {
     }
 
     /// Compares two operands and jumps to `label` when the result is `when`.
+    #[optimize(size)]
     fn emit_test_jump(
         &mut self,
         test: CompareTest,
@@ -295,6 +299,7 @@ impl Compiler<'_> {
     }
 
     /// Compares two operands and jumps to `label` when the result is false.
+    #[optimize(size)]
     fn emit_fused_jump(
         &mut self,
         fused: Opcode,

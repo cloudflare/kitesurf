@@ -56,15 +56,18 @@ pub(super) fn is_ident_continue_char(ch: char) -> bool {
         || unicode_ident::is_xid_continue(ch)
 }
 
+#[optimize(size)]
 fn unicode_escape_error(start: usize, end: usize) -> JsError {
     syntax_at("Invalid Unicode escape sequence", start, end)
 }
 
+#[optimize(size)]
 fn ident_escape_error(start: usize, end: usize) -> JsError {
     syntax_at("Invalid Unicode escape sequence in identifier", start, end)
 }
 
 /// Parses a `\uXXXX` or `\u{XXXXX}` escape from `pos` and returns `(cp, next)`.
+#[optimize(size)]
 pub(crate) fn parse_unicode_escape_cp(bytes: &[u8], pos: usize) -> Result<(u32, usize), JsError> {
     if bytes.get(pos) != Some(&b'\\') || bytes.get(pos + 1) != Some(&b'u') {
         return Err(unicode_escape_error(pos, (pos + 1).min(bytes.len())));
@@ -76,6 +79,7 @@ pub(crate) fn parse_unicode_escape_cp(bytes: &[u8], pos: usize) -> Result<(u32, 
     }
 }
 
+#[optimize(size)]
 fn parse_braced_unescape(bytes: &[u8], pos: usize) -> Result<(u32, usize), JsError> {
     let mut i = pos + 3;
     let mut value = 0u32;
@@ -100,6 +104,7 @@ fn parse_braced_unescape(bytes: &[u8], pos: usize) -> Result<(u32, usize), JsErr
     Ok((value, i + 1))
 }
 
+#[optimize(size)]
 fn parse_four_hex_unescape(bytes: &[u8], pos: usize) -> Result<(u32, usize), JsError> {
     let mut value = 0u32;
     for offset in 0..4 {
@@ -215,6 +220,7 @@ fn scan_ident_start(
 }
 
 /// Decodes an identifier span containing Unicode escapes into UTF-8.
+#[optimize(size)]
 pub(crate) fn decode_identifier(source: &str, span: Span) -> Result<String, JsError> {
     let bytes = source.as_bytes();
     let start = span.start as usize;

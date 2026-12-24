@@ -60,6 +60,7 @@ impl<'a> BodyScanner<'a> {
 }
 
 impl AstVisitor for BodyScanner<'_> {
+    #[optimize(size)]
     fn visit_stmt(&mut self, arena: &AstArena, id: StmtId) {
         if id.is_none() {
             return;
@@ -129,6 +130,7 @@ impl AstVisitor for BodyScanner<'_> {
         }
     }
 
+    #[optimize(size)]
     fn visit_expr(&mut self, arena: &AstArena, root: ExprId) {
         let mut pending: Pending = smallvec![root];
         let mut children: Pending = SmallVec::new();

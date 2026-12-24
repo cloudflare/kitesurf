@@ -63,6 +63,7 @@ fn append(vm: &mut Vm, list: ObjectId, value: Value) -> u32 {
     index
 }
 
+#[optimize(size)]
 fn settled_entry(vm: &mut Vm, value: Value, fulfilled: bool) -> R<Value> {
     let (status, key) = if fulfilled {
         ("fulfilled", "value")
@@ -80,6 +81,7 @@ fn settled_entry(vm: &mut Vm, value: Value, fulfilled: bool) -> R<Value> {
     Ok(entry)
 }
 
+#[optimize(size)]
 fn aggregate_error(vm: &mut Vm, errors: Value) -> R<Value> {
     let proto = vm.intrinsics.promise.aggregate_error_proto;
     let id = ordinary(vm, SlabClass::Class2, proto.or(vm.intrinsics.error_proto));
@@ -98,6 +100,7 @@ fn aggregate_error(vm: &mut Vm, errors: Value) -> R<Value> {
     Ok(error)
 }
 
+#[optimize(size)]
 fn keyed_result(vm: &mut Vm, host: Host<'_>, keys: ObjectId, values: ObjectId) -> R<Value> {
     let id = ordinary(vm, SlabClass::Class3, None);
     let result = Value::from_object(id);
@@ -128,6 +131,7 @@ fn keyed_result(vm: &mut Vm, host: Host<'_>, keys: ObjectId, values: ObjectId) -
 
 /// Counts one finished element, or the end of the items, and settles the result after the
 /// last one. The caller has opened a root frame that holds `combinator`.
+#[optimize(size)]
 fn count_down(vm: &mut Vm, host: Host<'_>, combinator: ObjectId) -> R<()> {
     let Some(NativeSlots::Combinator {
         kind,
@@ -164,6 +168,7 @@ fn count_down(vm: &mut Vm, host: Host<'_>, combinator: ObjectId) -> R<()> {
 
 /// Runs an element function. Each element counts once, whatever the thenable does with the
 /// functions it got, and after the last one the list belongs to the page.
+#[optimize(size)]
 pub(super) fn settle_element(
     vm: &mut Vm,
     host: Host<'_>,
@@ -199,6 +204,7 @@ pub(super) fn settle_element(
 
 /// Does for a promise of the engine what the element functions do for any other. Page code
 /// cannot tell the difference, because it never gets to see the functions.
+#[optimize(size)]
 pub(super) fn finish_element(
     vm: &mut Vm,
     host: Host<'_>,
@@ -251,6 +257,7 @@ fn add_place(vm: &mut Vm, combinator: ObjectId) -> u32 {
     append(vm, values, Value::EMPTY)
 }
 
+#[optimize(size)]
 fn add_item(vm: &mut Vm, host: Host<'_>, combination: &Combination, item: Value) -> R<()> {
     with_roots(vm, |vm| {
         vm.root_temp(item);
@@ -316,6 +323,7 @@ fn add_item(vm: &mut Vm, host: Host<'_>, combination: &Combination, item: Value)
 
 /// Fails with the reason instead of an error, because closing the iterator can run page code
 /// and that would lose the value behind the error.
+#[optimize(size)]
 fn add_iterable(
     vm: &mut Vm,
     host: Host<'_>,
@@ -349,6 +357,7 @@ fn add_iterable(
     }
 }
 
+#[optimize(size)]
 fn add_properties(
     vm: &mut Vm,
     host: Host<'_>,
@@ -382,6 +391,7 @@ fn add_properties(
     Ok(())
 }
 
+#[optimize(size)]
 fn combine(
     vm: &mut Vm,
     host: Host<'_>,
@@ -454,6 +464,7 @@ fn combine(
 
 macro_rules! combinator {
     ($name:ident, $kind:expr, $keyed:expr) => {
+        #[optimize(size)]
         pub(super) fn $name(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
             combine(vm, host, this, arg(args, 0), $kind, $keyed)
         }

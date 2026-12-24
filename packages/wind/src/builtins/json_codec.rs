@@ -39,16 +39,19 @@ pub struct JsonSources {
     index: rustc_hash::FxHashMap<ObjectId, rustc_hash::FxHashMap<String, usize>>,
 }
 impl JsonSources {
+    #[optimize(size)]
     fn push_entry(&mut self, owner: ObjectId, key: String, value: Value, source: String) {
         let position = self.entries.len();
         self.index.entry(owner).or_default().insert(key, position);
         self.entries.push(JsonSource { value, source });
     }
+    #[optimize(size)]
     pub fn attach_root(&mut self, owner: ObjectId, key: String) {
         if let Some((value, source)) = self.root.take() {
             self.push_entry(owner, key, value, source);
         }
     }
+    #[optimize(size)]
     pub fn find(&self, owner: ObjectId, key: &str) -> Option<&JsonSource> {
         let position = *self.index.get(&owner)?.get(key)?;
         self.entries.get(position)
@@ -117,6 +120,7 @@ fn scan_ascii_stop<const HIGH: bool>(bytes: &[u8]) -> usize {
     }
     offset
 }
+#[optimize(size)]
 fn scan_utf16_stop(units: &[u16]) -> usize {
     let mut offset = 0;
     for chunk in units.chunks_exact(4) {
@@ -138,6 +142,7 @@ fn scan_utf16_stop(units: &[u16]) -> usize {
     }
     offset
 }
+#[optimize(size)]
 fn push_utf8_units(text: &str, out: &mut Vec<u16>) {
     for character in text.chars() {
         if (character as u32) <= 0x7F {
@@ -150,13 +155,16 @@ fn push_utf8_units(text: &str, out: &mut Vec<u16>) {
         }
     }
 }
+#[optimize(size)]
 fn simple_escape(byte: u8) -> Option<u16> {
     let index = b"\"\\/bfnrt".iter().position(|&b| b == byte)?;
     Some([0x22, 0x5C, 0x2F, 0x08, 0x0C, 0x0A, 0x0D, 0x09][index])
 }
+#[optimize(size)]
 fn hex_value(byte: u8) -> Option<u16> {
     char::from(byte).to_digit(16).map(|value| value as u16)
 }
+#[optimize(size)]
 #[rustfmt::skip]
 fn scan_number(input: &str, bytes: &[u8], start: usize) -> Result<usize, JsError> {
     let mut pos = start;
@@ -232,6 +240,7 @@ impl<'a> Parser<'a> {
             sources.push_entry(owner, index.to_string(), value, source);
         }
     }
+    #[optimize(size)]
     fn fault(&self, what: &str) -> JsError {
         fault(self.input, what, self.pos)
     }
@@ -344,6 +353,7 @@ impl<'a> Parser<'a> {
             }
         }
     }
+    #[optimize(size)]
     #[rustfmt::skip]
     fn decode_escape(&mut self, units: &mut Vec<u16>) -> Result<(), JsError> {
         self.pos += 1;
@@ -845,6 +855,7 @@ pub(crate) fn json_parse_string(
     parse_string_impl(id, heap, atoms, proto_obj, proto_arr, None)
 }
 
+#[optimize(size)]
 #[rustfmt::skip]
 pub(crate) fn json_parse_string_with_sources(
     id: StringId, heap: &mut Heap, atoms: &mut AtomTable,
@@ -892,6 +903,7 @@ struct Ctx<'a> {
     heap: &'a Heap,
     atoms: &'a AtomTable,
 }
+#[optimize(size)]
 pub(crate) fn newline_indent(out: &mut String, gap: &str, depth: usize) {
     if gap.is_empty() {
         return;
@@ -901,12 +913,14 @@ pub(crate) fn newline_indent(out: &mut String, gap: &str, depth: usize) {
         out.push_str(gap);
     }
 }
+#[optimize(size)]
 pub(crate) fn member_separator(out: &mut String, gap: &str, first: bool, depth: usize) {
     if !first {
         out.push(',');
     }
     newline_indent(out, gap, depth + 1);
 }
+#[optimize(size)]
 pub(crate) fn write_number_json(out: &mut String, value: Value) -> bool {
     if value.is_i32() {
         push_i64(out, i64::from(value.as_i32_unchecked()));
@@ -925,6 +939,7 @@ pub(crate) fn is_callable(header: &ObjHeader) -> bool {
             ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn
         )
 }
+#[optimize(size)]
 fn push_f64(out: &mut String, value: f64) {
     if !value.is_finite() {
         out.push_str("null");

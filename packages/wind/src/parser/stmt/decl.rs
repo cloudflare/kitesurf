@@ -140,6 +140,7 @@ impl Parser<'_> {
     }
 
     /// Whether a `using` declaration starts here. A `for` head rules out `using of of`.
+    #[optimize(size)]
     fn using_starts_declaration(&mut self, for_head: bool) -> Result<bool, JsError> {
         let (first, second) = self.peek_after_current()?;
         if first.line_terminator_before || !matches!(first.kind, TokenKind::Ident { .. }) {
@@ -154,6 +155,7 @@ impl Parser<'_> {
     }
 
     /// Whether an `await using` declaration starts here.
+    #[optimize(size)]
     fn await_using_starts_declaration(&mut self) -> Result<bool, JsError> {
         let (first, second) = self.peek_after_current()?;
         if first.line_terminator_before
@@ -165,6 +167,7 @@ impl Parser<'_> {
         Ok(matches!(second.kind, TokenKind::Ident { .. }))
     }
 
+    #[optimize(size)]
     pub(crate) fn try_parse_using_statement(
         &mut self,
         single_position: bool,
@@ -294,6 +297,7 @@ impl Parser<'_> {
         Ok(self.arena.append_declarators(decls))
     }
 
+    #[optimize(size)]
     fn require_declarator_initializer(
         &self,
         kind: VarKind,
@@ -315,6 +319,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn validate_for_in_of_declarators(
         &self,
         kind: VarKind,
@@ -349,6 +354,7 @@ impl Parser<'_> {
         Err(JsError::syntax(message, self.arena.pat(decl.pat).span))
     }
 
+    #[optimize(size)]
     pub(crate) fn parse_for_statement(&mut self) -> Result<StmtId, JsError> {
         let start = self.expect_kw(Kw::For)?.start;
         let is_await = if self.at_contextual("await") {
@@ -395,6 +401,7 @@ impl Parser<'_> {
     }
 
     /// Reads the keyword that starts a `for` head declaration.
+    #[optimize(size)]
     fn for_var_kind(&mut self) -> Result<VarKind, JsError> {
         let kind = if self.at_kw(Kw::Var) {
             VarKind::Var
@@ -423,6 +430,7 @@ impl Parser<'_> {
     }
 
     /// Parses a `for` head, which is a declaration or an expression, and finishes the statement.
+    #[optimize(size)]
     fn parse_for_head(
         &mut self,
         start: u32,
@@ -530,6 +538,7 @@ impl Parser<'_> {
         self.parse_loop_body()
     }
 
+    #[optimize(size)]
     fn finish_for_classic(&mut self, start: u32, init: ForInit) -> Result<StmtId, JsError> {
         self.expect_punct(Punct::Semicolon)?;
         let test = if self.at_punct(Punct::Semicolon) {
@@ -594,6 +603,7 @@ impl Parser<'_> {
         Ok(self.arena.push_stmt(StmtKind::FunctionDecl { func }, span))
     }
 
+    #[optimize(size)]
     pub(crate) fn parse_function_after_keyword(
         &mut self,
         start: u32,
@@ -660,6 +670,7 @@ impl Parser<'_> {
         Ok((func, span))
     }
 
+    #[optimize(size)]
     fn check_outer_function_name(
         &self,
         atom: Atom,
@@ -672,6 +683,7 @@ impl Parser<'_> {
         self.check_reserved_word(name, span, outer_await_reserved, outer_yield_reserved)
     }
 
+    #[optimize(size)]
     fn parse_function_name(&mut self, mode: FunctionMode) -> Result<Option<(Atom, Span)>, JsError> {
         if matches!(self.cur.kind, TokenKind::Ident { .. }) {
             let pair = self.parse_binding_identifier(false)?;
@@ -695,6 +707,7 @@ impl Parser<'_> {
         Ok((range, had_use_strict, Span::new(open.start, close.end)))
     }
 
+    #[optimize(size)]
     pub(crate) fn parse_method_function(&mut self, opts: MethodOptions) -> Result<FnId, JsError> {
         let strict = opts.strict_override.unwrap_or(self.strict);
         let saved: SavedContext = self.enter_function_scope(ScopeEnter {
@@ -726,6 +739,7 @@ impl Parser<'_> {
         )
     }
 
+    #[optimize(size)]
     fn check_param_arity(
         &self,
         params: &super::super::pattern::FormalParams,

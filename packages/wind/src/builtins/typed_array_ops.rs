@@ -6,8 +6,6 @@
 
 pub mod data_view;
 
-use core::cmp::Ordering;
-
 use memchr::{memchr, memrchr};
 
 use data_view::{f16_to_f64, f64_to_f16, to_uint8_clamp};
@@ -456,15 +454,7 @@ pub fn sort_numeric(buffer: &mut Buf, view: &View) -> Res<()> {
             |b, v: u16| b.copy_from_slice(&v.to_le_bytes()),
             |v: &mut [u16]| v.sort_unstable(),
         )?,
-        TypedArrayKind::Float16 => sort_temp(
-            span,
-            length,
-            |b| u16::from_le_bytes([b[0], b[1]]),
-            |b, v: u16| b.copy_from_slice(&v.to_le_bytes()),
-            |v: &mut [u16]| {
-                v.sort_unstable_by(|a, b| compare_numbers(f16_to_f64(*a), f16_to_f64(*b)));
-            },
-        )?,
+        TypedArrayKind::Float16 => sort_float(span, 2, 0x7C00, 0x03FF, 0x8000)?,
         TypedArrayKind::Int32 => sort_temp(
             span,
             length,
@@ -479,25 +469,13 @@ pub fn sort_numeric(buffer: &mut Buf, view: &View) -> Res<()> {
             |b, v: u32| b.copy_from_slice(&v.to_le_bytes()),
             |v: &mut [u32]| v.sort_unstable(),
         )?,
-        TypedArrayKind::Float32 => sort_temp(
+        TypedArrayKind::Float32 => sort_float(span, 4, 0x7F80_0000, 0x007F_FFFF, 0x8000_0000)?,
+        TypedArrayKind::Float64 => sort_float(
             span,
-            length,
-            |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            |b, v: u32| b.copy_from_slice(&v.to_le_bytes()),
-            |v: &mut [u32]| {
-                v.sort_unstable_by(|a, b| {
-                    compare_numbers(f64::from(f32::from_bits(*a)), f64::from(f32::from_bits(*b)))
-                });
-            },
-        )?,
-        TypedArrayKind::Float64 => sort_temp(
-            span,
-            length,
-            |b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-            |b, v: u64| b.copy_from_slice(&v.to_le_bytes()),
-            |v: &mut [u64]| {
-                v.sort_unstable_by(|a, b| compare_numbers(f64::from_bits(*a), f64::from_bits(*b)));
-            },
+            8,
+            0x7FF0_0000_0000_0000,
+            0x000F_FFFF_FFFF_FFFF,
+            0x8000_0000_0000_0000,
         )?,
         TypedArrayKind::BigInt64 => sort_temp(
             span,
@@ -570,13 +548,52 @@ fn sort_temp<T: Copy>(
     Ok(())
 }
 
-fn compare_numbers(left: f64, right: f64) -> Ordering {
-    match (left.is_nan(), right.is_nan()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => left.total_cmp(&right),
+/// Sorts IEEE-754 bit patterns ascending with `-0.0 < +0.0` and all NaNs last.
+fn sort_float(span: &mut [u8], size: usize, exp: u64, mant: u64, sign: u64) -> Res<()> {
+    let mask = if size == 8 {
+        u64::MAX
+    } else {
+        (1u64 << (size * 8)) - 1
+    };
+    let is_nan = |bits: u64| (bits & exp) == exp && (bits & mant) != 0;
+    let mut finite = 0;
+    for index in 0..span.len() / size {
+        let start = index * size;
+        if is_nan(read_le(&span[start..start + size])) {
+            continue;
+        }
+        if finite != index {
+            swap_chunks(span, finite * size, start, size);
+        }
+        finite += 1;
     }
+    let flip = |bits: u64| {
+        if bits & sign != 0 {
+            !bits & mask
+        } else {
+            bits ^ sign
+        }
+    };
+    let unflip = |bits: u64| {
+        if bits & sign != 0 {
+            bits ^ sign
+        } else {
+            !bits & mask
+        }
+    };
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(finite)
+        .map_err(|_| range_error("ArrayBuffer allocation failed"))?;
+    let active = &mut span[..finite * size];
+    for chunk in active.chunks_exact(size) {
+        values.push(flip(read_le(chunk)));
+    }
+    values.sort_unstable();
+    for (chunk, bits) in active.chunks_exact_mut(size).zip(values.iter()) {
+        write_le(chunk, unflip(*bits));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -166,6 +166,7 @@ impl TextBuilder {
         }
     }
 
+    #[optimize(size)]
     pub(crate) fn into_lossy_string(self) -> String {
         match self.units {
             Units::Latin1(bytes) => bytes.iter().map(|&byte| char::from(byte)).collect(),
@@ -201,7 +202,8 @@ pub(super) fn latin1_kind(bytes: Vec<u8>) -> StringKind {
         return StringKind::Latin1(bytes.into_boxed_slice());
     }
     match String::from_utf8(bytes) {
-        Ok(text) => StringKind::Ascii(text.into()),
+        Ok(text) if text.len() > SHORT => StringKind::Ascii(AsciiText::from_long_str(text)),
+        Ok(text) => StringKind::Ascii(AsciiText::from_ascii(&text)),
         Err(error) => StringKind::Latin1(error.into_bytes().into_boxed_slice()),
     }
 }
@@ -593,6 +595,7 @@ impl StringArena {
         Some(self.alloc_with_ascii(StringKind::Ascii(text), true))
     }
 
+    #[optimize(size)]
     #[inline(never)]
     fn short_template_slow(&mut self, parts: &[Value]) -> Option<StringId> {
         let mut out = TextBuilder::default();
@@ -675,6 +678,7 @@ impl StringArena {
 
     /// Code for `eval` is long and nearly all of it is ASCII, which is UTF-8 already.
     /// Returns `None` for text that is stored as UTF-16.
+    #[optimize(size)]
     pub(crate) fn latin1_to_utf8(&self, id: StringId) -> Option<String> {
         let bytes = self.latin1_bytes(id)?;
         let others = bytes.iter().filter(|byte| !byte.is_ascii()).count();

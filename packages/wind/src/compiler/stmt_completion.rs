@@ -27,6 +27,7 @@ fn resets_completion(arena: &AstArena, kind: &StmtKind) -> bool {
 
 impl Compiler<'_> {
     /// Compiles top-level script or eval statements and returns their completion value.
+    #[optimize(size)]
     pub(crate) fn compile_completion_body(&mut self, stmts: &[StmtId]) -> Result<(), JsError> {
         let arena = self.arena;
         if let Some((&last, leading)) = stmts.split_last()

@@ -433,6 +433,7 @@ fn binary_kind(op: BinaryOp, left: Kind, right: Kind) -> Kind {
     }
 }
 
+#[optimize(size)]
 fn kind_of(arena: &AstArena, expr: ExprId, read: &Read<'_, '_>, depth: u32) -> Kind {
     if expr.is_none() || depth > MAX_DEPTH {
         return Kind::Any;

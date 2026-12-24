@@ -20,6 +20,7 @@ pub(super) enum ChainLink {
 }
 
 impl<'a> Compiler<'a> {
+    #[optimize(size)]
     pub(super) fn chain_length(&self, root: ExprId, link: ChainLink) -> usize {
         let mut count = 0;
         let mut cur = root;
@@ -44,6 +45,7 @@ impl<'a> Compiler<'a> {
         count
     }
 
+    #[optimize(size)]
     pub(super) fn emit_conditional_chain(&mut self, dst: u8, root: ExprId) -> Result<(), JsError> {
         let mut nodes: Vec<(ExprId, ExprId, Span)> = Vec::new();
         let mut cur = root;
@@ -70,6 +72,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn emit_binary_chain(
         &mut self,
         dst: u8,
@@ -102,6 +105,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn emit_logical_chain(
         &mut self,
         dst: u8,
@@ -135,6 +139,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn emit_member_chain(
         &mut self,
         dst: u8,

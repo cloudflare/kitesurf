@@ -83,6 +83,7 @@ struct Ctx {
     completion: Option<u8>,
 }
 
+#[optimize(size)]
 fn stmt_terminates(a: &AstArena, s: StmtId) -> bool {
     if s.is_none() {
         return false;
@@ -254,6 +255,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn enter_lexical_scope(
         &mut self,
         stmts: &[StmtId],
@@ -309,6 +311,7 @@ impl<'a> Compiler<'a> {
         self.pop_scope_frame();
     }
 
+    #[optimize(size)]
     fn compile_block_with(
         &mut self,
         body: Range,
@@ -356,6 +359,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     fn compile_stmt_inner(&mut self, stmt_id: StmtId, ctx: &mut Ctx) -> Result<(), JsError> {
         let node = self.arena.stmt(stmt_id);
         let span = node.span;
@@ -407,6 +411,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn compile_var_decl(
         &mut self,
         kind: VarKind,
@@ -436,6 +441,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_uninitialized_let(&mut self, pat: PatId) -> Result<(), JsError> {
         let mut names = NameList::new();
         pattern_names(self.arena, pat, &mut names);
@@ -460,6 +466,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_decl_init(
         &mut self,
         pat: PatId,
@@ -497,6 +504,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     fn compile_if(
         &mut self,
         test: ExprId,
@@ -565,6 +573,7 @@ impl<'a> Compiler<'a> {
 
     /// Starts a loop. Testing at the end saves a jump in every round, unless `jumps_anyway` says
     /// that the last instruction before the test includes one.
+    #[optimize(size)]
     fn open_loop(
         &mut self,
         test: ExprId,
@@ -630,6 +639,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[optimize(size)]
     fn compile_for_stmt(
         &mut self,
         init: &ForInit,
@@ -685,6 +695,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     fn declare_loop_lexicals(
         &mut self,
         kind: VarKind,
@@ -733,6 +744,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[optimize(size)]
     fn compile_for_rest(
         &mut self,
         init: &ForInit,
@@ -785,6 +797,7 @@ impl<'a> Compiler<'a> {
         self.close_loop(&head, test, span)
     }
 
+    #[optimize(size)]
     fn compile_for_in(
         &mut self,
         left: &ForHead,
@@ -849,6 +862,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[optimize(size)]
     fn compile_for_in_body(
         &mut self,
         left: &ForHead,
@@ -926,6 +940,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn compile_class_decl(&mut self, class: ClassId, span: Span) -> Result<(), JsError> {
         let name = self.arena.classes[class.0 as usize].name;
         let Some(atom) = name else {

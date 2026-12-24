@@ -43,6 +43,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Loads a named property, taking an inline cache slot when `reusable` allows sharing one.
+    #[optimize(size)]
     pub(crate) fn emit_atom_get(
         &mut self,
         dst: u8,
@@ -82,6 +83,7 @@ impl<'a> Compiler<'a> {
 
     /// Compiles call arguments into the window starting at `first`, wrapping non-spread ones
     /// when the call flattens spread arguments.
+    #[optimize(size)]
     pub(crate) fn emit_call_args(
         &mut self,
         first: u8,
@@ -173,6 +175,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Compiles an array literal, chunking large literals below the register cap.
+    #[optimize(size)]
     pub(super) fn emit_array_expr(
         &mut self,
         dst: u8,
@@ -212,6 +215,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_array_chunked(
         &mut self,
         dst: u8,
@@ -272,6 +276,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn emit_spread_array_chunked(
         &mut self,
         dst: u8,
@@ -329,6 +334,7 @@ impl<'a> Compiler<'a> {
         self.emit_atom_get(dst, array, length_atom, true, span)
     }
 
+    #[optimize(size)]
     fn emit_spread_append(
         &mut self,
         dst: u8,
@@ -376,6 +382,7 @@ impl<'a> Compiler<'a> {
         Ok(tmp)
     }
 
+    #[optimize(size)]
     pub(super) fn binary_left_operand(
         &mut self,
         left: ExprId,
@@ -399,6 +406,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Evaluates `args` left-to-right into a fresh dense Array in `dst` (constant registers).
+    #[optimize(size)]
     pub(crate) fn emit_argument_array(
         &mut self,
         dst: u8,
@@ -434,6 +442,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Large call via `CallSpread` with one array argument holder.
+    #[optimize(size)]
     pub(crate) fn emit_large_call(
         &mut self,
         dst: u8,
@@ -469,6 +478,7 @@ impl<'a> Compiler<'a> {
 
     /// Returns the register of the `arguments` object that `x.apply(y, arguments)` may have to
     /// make. `Scan` has to refuse every function with a use that this does not recognize.
+    #[optimize(size)]
     pub(crate) fn applied_arguments(&self, callee: ExprId, args: &[ExprId]) -> Option<u8> {
         if self.ctx().kept_arguments == 0
             || self.ctx().arguments_length_reg.is_some()
@@ -497,6 +507,7 @@ impl<'a> Compiler<'a> {
 
     /// Reads `apply` before `this` is evaluated, like any call whose arguments can run code. The
     /// last register of the window is for the object, if the call turns out to need one.
+    #[optimize(size)]
     pub(crate) fn emit_apply_arguments(
         &mut self,
         base: u8,
@@ -528,6 +539,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Large `o.m(args...)` (Member Ident, non-optional, non-super).
+    #[optimize(size)]
     pub(crate) fn emit_large_method_call(
         &mut self,
         dst: u8,
@@ -549,6 +561,7 @@ impl<'a> Compiler<'a> {
         self.emit_large_call(dst, call, arg_ids, want_result, span)
     }
 
+    #[optimize(size)]
     pub(super) fn emit_computed_method_call(
         &mut self,
         dst: u8,
@@ -576,6 +589,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn emit_private_method_call(
         &mut self,
         dst: u8,

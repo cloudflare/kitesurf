@@ -28,6 +28,7 @@ pub(super) fn array_of(
     })
 }
 
+#[optimize(size)]
 pub(super) fn array_from(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -96,6 +97,7 @@ fn close_iterator(
     }
 }
 
+#[optimize(size)]
 fn next_item(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -143,6 +145,7 @@ fn construct_with_len(
     array_with_len(vm, len)
 }
 
+#[optimize(size)]
 fn with_mapper<T>(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -155,6 +158,7 @@ fn with_mapper<T>(
     })
 }
 
+#[optimize(size)]
 fn from_iterable(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

@@ -40,6 +40,7 @@ fn native_function(vm: &mut Vm, name: &str, func: NativeFnPtr, length: u32) -> O
     define_method_native(vm, atom, name, MethodImpl::Direct(func), length)
 }
 
+#[inline(never)]
 #[optimize(size)]
 fn method(
     vm: &mut Vm,

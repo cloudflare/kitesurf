@@ -314,6 +314,12 @@ fn hash_entry(buf: &str, offsets: &[(u32, u32)], id: u32) -> u64 {
     hash_bytes(entry_bytes(buf, offsets, id))
 }
 
+/// Erases an entry hasher to one closure type, so hashbrown compiles its rehash path once.
+#[inline]
+pub(crate) fn table_hasher<'a>(hash: &'a dyn Fn(&u32) -> u64) -> impl Fn(&u32) -> u64 + Copy + 'a {
+    move |id| hash(id)
+}
+
 /// String interner shared by the parser, compiler, and VM.
 #[derive(Clone, Default, Debug)]
 pub struct AtomTable {
@@ -362,7 +368,7 @@ impl AtomTable {
         } = self;
         offsets.reserve(extra);
         buf.reserve(extra.saturating_mul(8));
-        table.reserve(extra, |&id| hash_entry(buf, offsets, id));
+        table.reserve(extra, table_hasher(&|&id| hash_entry(buf, offsets, id)));
     }
 
     /// Interns a UTF-8 string and returns its stable `Atom`.
@@ -431,7 +437,11 @@ impl AtomTable {
         };
         buf.push_str(s);
         *live_count += 1;
-        table.insert_unique(hash, id, |&existing| hash_entry(buf, offsets, existing));
+        table.insert_unique(
+            hash,
+            id,
+            table_hasher(&|&existing| hash_entry(buf, offsets, existing)),
+        );
         Atom(id)
     }
 

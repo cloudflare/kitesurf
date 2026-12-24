@@ -27,6 +27,7 @@ impl FuncCtx {
 
     /// Makes the last instruction write `to` instead of the temp `from`.
     /// Returns false when the caller must emit a `Mov`.
+    #[optimize(size)]
     pub(crate) fn retarget_last(&mut self, start: usize, from: u8, to: u8) -> bool {
         let end = self.code.len();
         if self.last_label == Some(end) {
@@ -79,6 +80,7 @@ impl FuncCtx {
 
 impl Compiler<'_> {
     /// Assigns `value` to the live local `reg`, which keeps its old value until the end.
+    #[optimize(size)]
     pub(crate) fn compile_local_store(
         &mut self,
         value: ExprId,

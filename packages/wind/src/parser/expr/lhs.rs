@@ -103,6 +103,7 @@ impl Parser<'_> {
         Ok(expr)
     }
 
+    #[optimize(size)]
     fn parse_optional_continuation(&mut self, base: ExprId) -> Result<ExprId, JsError> {
         match self.cur.kind {
             TokenKind::Punct(Punct::LParen) => {
@@ -251,6 +252,7 @@ impl Parser<'_> {
         res
     }
 
+    #[optimize(size)]
     fn parse_new_expression_inner(&mut self) -> Result<ExprId, JsError> {
         let new_tok = self.bump()?;
         if self.at_punct(Punct::Dot) {
@@ -277,6 +279,7 @@ impl Parser<'_> {
         ))
     }
 
+    #[optimize(size)]
     fn finish_new_target(&mut self, start: u32) -> Result<ExprId, JsError> {
         if !self.at_contextual("target") {
             return Err(self.unexpected());
@@ -295,6 +298,7 @@ impl Parser<'_> {
 
     /// Makes the enclosing function keep `new.target` for this code. An arrow needs it for
     /// `super()` too, because it can run after the constructor has returned.
+    #[optimize(size)]
     fn note_new_target(&mut self) {
         self.mentions_new_target = true;
         let atom = self.intern_text("new.target");

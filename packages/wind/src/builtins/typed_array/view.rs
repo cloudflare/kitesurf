@@ -248,6 +248,8 @@ pub(super) fn dict_proto(vm: &mut Vm, parent: Option<ObjectId>) -> ObjectId {
     id
 }
 /// Defines a getter accessor on a dictionary-mode prototype.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn define_getter(vm: &mut Vm, obj: ObjectId, name: &str, func: NativeFnPtr) -> Value {
     let atom = vm.atoms.intern(name);
     install_getter_atom(vm, obj, atom, &format!("get {name}"), func)

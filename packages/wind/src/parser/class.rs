@@ -37,6 +37,7 @@ impl Parser<'_> {
         Ok(self.arena.push_stmt(StmtKind::ClassDecl { class }, span))
     }
 
+    #[optimize(size)]
     pub(crate) fn parse_class_after_keyword(
         &mut self,
         require_name: bool,
@@ -81,6 +82,7 @@ impl Parser<'_> {
         Ok((id, span))
     }
 
+    #[optimize(size)]
     fn parse_class_elements(
         &mut self,
         derived: bool,
@@ -113,6 +115,7 @@ impl Parser<'_> {
         Ok(elems)
     }
 
+    #[optimize(size)]
     fn parse_class_element(
         &mut self,
         state: &mut ClassElementState,
@@ -160,6 +163,7 @@ impl Parser<'_> {
         self.finish_class_field(key, is_static, is_accessor_field, state)
     }
 
+    #[optimize(size)]
     fn parse_class_element_key(&mut self) -> Result<PropKey, JsError> {
         let token = self.cur;
         if let TokenKind::PrivateIdent { has_escape } = token.kind {
@@ -171,6 +175,7 @@ impl Parser<'_> {
         Ok(self.parse_prop_key()?.key)
     }
 
+    #[optimize(size)]
     fn finish_class_method(
         &mut self,
         start: u32,
@@ -242,6 +247,7 @@ impl Parser<'_> {
         })
     }
 
+    #[optimize(size)]
     fn finish_class_field(
         &mut self,
         key: PropKey,
@@ -293,6 +299,7 @@ impl Parser<'_> {
         })
     }
 
+    #[optimize(size)]
     fn finish_class_field_terminator(&mut self) -> Result<(), JsError> {
         if self.at_punct(Punct::Semicolon) {
             self.bump()?;
@@ -304,6 +311,7 @@ impl Parser<'_> {
         Err(self.unexpected())
     }
 
+    #[optimize(size)]
     fn record_private_name(
         &self,
         state: &mut ClassElementState,
@@ -336,6 +344,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn parse_static_block(&mut self, start: u32) -> Result<ClassElementAst, JsError> {
         self.bump()?;
         let saved = self.enter_function_scope(ScopeEnter {
@@ -383,6 +392,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     fn reject_private_constructor(&self, key: PropKey) -> Result<(), JsError> {
         if let PropKey::Private(atom) = key
             && self.atom_is(atom, "constructor")

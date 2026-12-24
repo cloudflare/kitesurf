@@ -700,6 +700,7 @@ fn regress_flags(flags: RegExpFlags, unicode: bool) -> regress::Flags {
     }
 }
 
+#[optimize(size)]
 fn decode_and_flags(
     pattern: &[u16],
     flags: RegExpFlags,
@@ -711,6 +712,7 @@ fn decode_and_flags(
     Ok((codepoints, regress_flags))
 }
 
+#[optimize(size)]
 fn compile_named(
     pattern: &[u16],
     flags: RegExpFlags,
@@ -728,6 +730,7 @@ fn compile_named(
     })
 }
 
+#[optimize(size)]
 fn compile_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<CompiledRegExp, JsError> {
     let named = scan_pattern(pattern, flags.0 & RegExpFlags::UNICODE_SETS != 0).named;
     compile_named(pattern, flags, named)
@@ -739,6 +742,7 @@ pub(super) struct PatternScan {
     pub backrefs: Vec<String>,
 }
 
+#[optimize(size)]
 pub(super) fn scan_pattern(pattern: &[u16], unicode_sets: bool) -> PatternScan {
     let has_named = pattern
         .windows(3)

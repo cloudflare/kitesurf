@@ -442,7 +442,8 @@ fn install_bound_template(vm: &mut Vm) -> R<Value> {
         let object = vm.rooted_alloc_object(SlabClass::Class1, header);
         let upvalues = [Value::UNDEFINED, Value::UNDEFINED, helper]
             .map(|value| closed_cell(vm, value))
-            .to_vec();
+            .into_iter()
+            .collect();
         set_bound_data(vm, object, chunk, (None, None), upvalues);
         Ok(Value::from_object(object))
     })?;
@@ -506,7 +507,7 @@ fn alloc_bound_closure(
         }
     };
     // Nothing can collect from here on, as a collection would free cells without a closure.
-    let mut upvalues = vm.heap.spare_lists.take(BOUND_CELLS + args.len());
+    let mut upvalues = Vec::with_capacity(BOUND_CELLS + args.len());
     upvalues.push(closed_cell(vm, target));
     upvalues.push(closed_cell(vm, this));
     upvalues.push(helper);

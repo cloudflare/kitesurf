@@ -33,6 +33,7 @@ fn is_raw_json(header: &ObjHeader) -> bool {
 fn plain_object(vm: &mut Vm, class: SlabClass, proto: Option<ObjectId>) -> ObjectId {
     fresh_object(vm, ObjectKind::Ordinary, class, ShapeId::EMPTY, proto)
 }
+#[optimize(size)]
 fn boxed_bigint(vm: &Vm, id: ObjectId) -> Option<Value> {
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Ordinary
@@ -44,6 +45,7 @@ fn boxed_bigint(vm: &Vm, id: ObjectId) -> Option<Value> {
     vm.heap.get_inline(id, 0).filter(|value| value.is_bigint())
 }
 
+#[optimize(size)]
 fn key_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<Value> {
     if key.is_string() {
         return Ok(key);
@@ -51,6 +53,7 @@ fn key_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<Value>
     Ok(Value::from_string(to_str(vm, host, key)?))
 }
 
+#[optimize(size)]
 fn array_index(vm: &Vm, key: Value) -> Option<u32> {
     let id = key.as_string()?;
     let units = vm.heap.strings.code_units(id);
@@ -70,6 +73,7 @@ fn array_index(vm: &Vm, key: Value) -> Option<u32> {
     Some(value)
 }
 
+#[optimize(size)]
 fn holder_get(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, holder: Value, key: Value) -> R<Value> {
     if let Some(index) = array_index(vm, key) {
         return get_element(vm, host, holder, Value::from_number(f64::from(index)));
@@ -77,6 +81,7 @@ fn holder_get(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, holder: Value, key: Val
     get_element(vm, host, holder, key)
 }
 
+#[optimize(size)]
 fn to_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> {
     const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
     let number = to_num(vm, host, value)?;
@@ -89,12 +94,14 @@ fn to_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> 
     Ok(number.trunc().min(MAX_SAFE) as u64)
 }
 
+#[optimize(size)]
 fn length_of(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u64> {
     let length = get_property(vm, host, value, Atom::LENGTH)?;
     vm.root_temp(length);
     to_length(vm, host, length)
 }
 
+#[optimize(size)]
 fn create_json_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -108,6 +115,7 @@ fn create_json_property(
     Ok(())
 }
 
+#[optimize(size)]
 fn delete_json_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -133,10 +141,12 @@ fn delete_json_property(
     Ok(())
 }
 
+#[optimize(size)]
 fn validate_raw_json(text: &str) -> R<()> {
     validate_json_primitive(text)
 }
 
+#[optimize(size)]
 fn raw_json_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -167,6 +177,7 @@ fn raw_json_native(
     })
 }
 
+#[optimize(size)]
 fn is_raw_json_native(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -179,6 +190,7 @@ fn is_raw_json_native(
     Ok(if raw { Value::TRUE } else { Value::FALSE })
 }
 
+#[optimize(size)]
 fn source_for<'a>(
     vm: &Vm,
     holder: Value,
@@ -193,6 +205,7 @@ fn source_for<'a>(
 }
 
 /// Runs one level of a reviver. A reviver can make a cycle, so the depth has no other limit.
+#[optimize(size)]
 fn internalize(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -211,6 +224,7 @@ fn internalize(
     internalize_value(vm, host, holder, name, reviver, sources)
 }
 
+#[optimize(size)]
 fn internalize_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -291,6 +305,7 @@ fn internalize_value(
     vm.call_value(reviver, holder, &call_args, host)
 }
 
+#[optimize(size)]
 fn root_holder(vm: &mut Vm, value: Value) -> R<(ObjectId, Value, Value)> {
     let root = plain_object(vm, SlabClass::Class1, vm.intrinsics.object_proto);
     let holder = Value::from_object(root);
@@ -335,6 +350,7 @@ fn parse_native(
     })
 }
 
+#[optimize(size)]
 fn build_property_list(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -370,6 +386,7 @@ fn build_property_list(
     Ok(Some(list))
 }
 
+#[optimize(size)]
 fn compute_gap(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, space: Value) -> R<String> {
     let space = if super::number::boxed_number_value(vm, space).is_some() {
         Value::from_number(to_num(vm, host, space)?)
@@ -405,6 +422,7 @@ struct StringifyState {
 }
 
 impl StringifyState {
+    #[optimize(size)]
     fn write_value(
         &mut self,
         value: Value,
@@ -442,6 +460,7 @@ impl StringifyState {
         self.stack.pop();
         result
     }
+    #[optimize(size)]
     fn write_resolved(
         &mut self,
         property: Property,
@@ -455,6 +474,7 @@ impl StringifyState {
         }
         Ok(())
     }
+    #[optimize(size)]
     fn write_array(
         &mut self,
         vm: &mut Vm,
@@ -480,6 +500,7 @@ impl StringifyState {
         self.out.push(']');
         Ok(())
     }
+    #[optimize(size)]
     fn write_object(
         &mut self,
         vm: &mut Vm,
@@ -525,6 +546,7 @@ impl StringifyState {
     }
 }
 
+#[optimize(size)]
 fn resolve_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -583,6 +605,7 @@ fn resolve_property(
     Ok(Some(Property::Value(value)))
 }
 
+#[optimize(size)]
 fn write_key(out: &mut String, vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<()> {
     let value = key_string(vm, host, key)?;
     let Some(text) = json_stringify_value(value, &vm.heap, &vm.atoms, None)? else {

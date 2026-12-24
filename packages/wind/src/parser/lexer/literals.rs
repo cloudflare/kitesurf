@@ -125,6 +125,7 @@ pub(super) fn lex_number(lexer: &mut Lexer, start: usize) -> Result<TokenKind, J
     })
 }
 
+#[optimize(size)]
 fn parse_decimal_slice(slice: &[u8], start: usize) -> Result<f64, JsError> {
     if !slice.is_empty() && slice.len() <= 15 && slice.iter().all(u8::is_ascii_digit) {
         let mut value: u64 = 0;
@@ -195,6 +196,7 @@ fn scan_decimal_digits(bytes: &[u8], mut i: usize, start: usize) -> Result<usize
     Ok(i)
 }
 
+#[optimize(size)]
 fn lex_leading_zero(lexer: &mut Lexer, start: usize) -> Result<TokenKind, JsError> {
     let bytes = lexer.bytes;
     let mut i = start;
@@ -240,6 +242,7 @@ fn lex_leading_zero(lexer: &mut Lexer, start: usize) -> Result<TokenKind, JsErro
     })
 }
 
+#[optimize(size)]
 fn lex_radix(lexer: &mut Lexer, start: usize, prefix: u8) -> Result<TokenKind, JsError> {
     let bytes = lexer.bytes;
     let (radix, width) = match prefix {
@@ -291,6 +294,7 @@ fn lex_radix(lexer: &mut Lexer, start: usize, prefix: u8) -> Result<TokenKind, J
     })
 }
 
+#[optimize(size)]
 fn check_numeric_follow(source: &str, end: usize, start: usize) -> Result<(), JsError> {
     let bytes = source.as_bytes();
     let Some(&b) = bytes.get(end) else {
@@ -312,6 +316,7 @@ fn check_numeric_follow(source: &str, end: usize, start: usize) -> Result<(), Js
     ))
 }
 
+#[optimize(size)]
 fn line_term_error(pos: usize, width: usize) -> JsError {
     syntax_at(
         "Line terminator not allowed in regular expression literal",
@@ -328,11 +333,13 @@ fn regexp_char_len(source: &str, pos: usize) -> Result<usize, JsError> {
     Ok(ch.len_utf8())
 }
 
+#[optimize(size)]
 fn regexp_flags_error(start: usize, end: usize) -> JsError {
     syntax_at("Invalid regular expression flags", start, end)
 }
 
 /// Lexes a RegExp literal starting at the current `/` position.
+#[optimize(size)]
 pub(super) fn lex_regexp(lexer: &mut Lexer) -> Result<Token, JsError> {
     let bytes = lexer.bytes;
     let source = lexer.source;
@@ -397,6 +404,7 @@ pub(super) fn lex_regexp(lexer: &mut Lexer) -> Result<Token, JsError> {
     })
 }
 
+#[optimize(size)]
 fn parse_regexp_flags(flags: &[u8], offset: usize) -> Result<RegExpFlags, JsError> {
     let mut bits = 0u16;
     for (idx, &b) in flags.iter().enumerate() {

@@ -44,6 +44,7 @@ fn keep_locals(excluded: &[ExcludedKey], saved: u16) -> u16 {
 }
 
 impl<'a> Compiler<'a> {
+    #[optimize(size)]
     pub(super) fn emit_default_if_undefined(
         &mut self,
         init: ExprId,
@@ -140,6 +141,7 @@ impl<'a> Compiler<'a> {
         self.bind_label(ok);
     }
     /// Binds a declaration/parameter pattern from a register value.
+    #[optimize(size)]
     pub(crate) fn bind_pattern_from_reg(
         &mut self,
         pat: PatId,
@@ -204,6 +206,7 @@ impl<'a> Compiler<'a> {
         self.store_in_scope(atom, Some(scope), value_reg, span)
     }
 
+    #[optimize(size)]
     fn bind_array_pattern(
         &mut self,
         elems: Range,
@@ -287,6 +290,7 @@ impl<'a> Compiler<'a> {
         Ok(state)
     }
 
+    #[optimize(size)]
     fn emit_iter_step(&mut self, iter: &IterState, val_reg: u8, span: Span) -> Result<(), JsError> {
         self.emit_undefined(val_reg, span);
         let skip = self.new_label();
@@ -341,6 +345,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_iter_close_on_throw(
         &mut self,
         iter: &IterState,
@@ -369,6 +374,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn collect_iter_rest(
         &mut self,
         array: u8,
@@ -396,6 +402,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn bind_object_pattern(
         &mut self,
         props: Range,
@@ -459,6 +466,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Destructuring assignment to an Array/Object expression target.
+    #[optimize(size)]
     pub(crate) fn assign_destructure_expr(
         &mut self,
         target: ExprId,
@@ -483,6 +491,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn assign_array_pattern(
         &mut self,
         elems: Range,
@@ -528,6 +537,7 @@ impl<'a> Compiler<'a> {
         self.emit_iter_guard(&iter, handler, span)
     }
 
+    #[optimize(size)]
     fn assign_object_pattern(
         &mut self,
         props: Range,
@@ -554,6 +564,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn assign_prop_item(
         &mut self,
         prop_id: PropId,
@@ -624,6 +635,7 @@ impl<'a> Compiler<'a> {
 impl<'a> Compiler<'a> {
     // Direct register writes bypass the checks in prepare_lvalue and store_lvalue.
     // A rejected write must still evaluate the RHS without clobbering the binding.
+    #[optimize(size)]
     pub(crate) fn writable_local(&mut self, target: ExprId) -> Result<Option<u8>, JsError> {
         let node = self.arena.expr(target);
         let ExprKind::Identifier(atom) = node.kind else {
@@ -646,6 +658,7 @@ impl<'a> Compiler<'a> {
         Ok(Some(reg))
     }
 
+    #[optimize(size)]
     fn store_checked(
         &mut self,
         atom: Atom,
@@ -715,6 +728,7 @@ impl<'a> Compiler<'a> {
         self.store_lvalue(&lv, value_reg, span)
     }
 
+    #[optimize(size)]
     fn emit_plain_assign(
         &mut self,
         dst: u8,
@@ -793,6 +807,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     fn emit_logical_assign(
         &mut self,
         dst: u8,

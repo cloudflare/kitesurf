@@ -71,6 +71,7 @@ fn new_state(vm: &mut Vm, target: Value, list: Value) -> Value {
 
 /// Lists the keys of any object. Proxies and the embedder answer for their own objects, which can
 /// run code of the page, so every key is asked about in turn.
+#[optimize(size)]
 fn every_key(vm: &mut Vm, host: Host<'_>, source: Value) -> Result<Vec<Value>, JsError> {
     let mut keys = Vec::new();
     let mut seen = rustc_hash::FxHashSet::<Atom>::default();
@@ -203,6 +204,7 @@ fn names_of(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> {
 
 /// Collects the names of an object and its prototypes in the order of the loop, and tells whether
 /// all are its own. Returns `None` when something other than the names decides.
+#[optimize(size)]
 fn collect_names(vm: &Vm, id: ObjectId) -> Option<(Names, bool)> {
     let mut names = Names::new();
     let mut indices = SmallVec::<[u64; 8]>::new();
@@ -248,6 +250,7 @@ fn has_own_name(vm: &Vm, id: ObjectId, name: Atom) -> bool {
 
 /// Makes a list for one object, with its elements before the shared names. They stay numbers
 /// until the loop gets to them, because each one needs a new string.
+#[optimize(size)]
 fn with_elements(vm: &mut Vm, elements: ElementsId, names: Value) -> Option<Value> {
     let names = vm.heap.elements_of(names.as_object()?)?;
     let (ElementsKind::PackedValues(names), stored) = (

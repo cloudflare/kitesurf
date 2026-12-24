@@ -818,6 +818,7 @@ fn array_fill(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
     })
 }
 
+#[optimize(size)]
 fn array_copy_within(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

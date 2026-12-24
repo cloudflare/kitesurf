@@ -19,6 +19,7 @@ pub(crate) enum Folded {
     Str(SmallVec<[u16; 16]>),
 }
 
+#[optimize(size)]
 fn const_value(value: &Folded) -> Option<Value> {
     Some(match value {
         Folded::Number(n) => Value::from_number(*n),
@@ -30,6 +31,7 @@ fn const_value(value: &Folded) -> Option<Value> {
     })
 }
 
+#[optimize(size)]
 pub(super) fn const_number(value: &Folded) -> Option<f64> {
     match value {
         Folded::Number(n) => Some(*n),
@@ -40,6 +42,7 @@ pub(super) fn const_number(value: &Folded) -> Option<f64> {
     }
 }
 
+#[optimize(size)]
 pub(super) fn apply_binary_const(op: BinaryOp, left: &Folded, right: &Folded) -> Option<Folded> {
     use BinaryOp::*;
     if let (Folded::Str(a), Folded::Str(b)) = (left, right) {
@@ -88,6 +91,7 @@ pub(super) fn apply_binary_const(op: BinaryOp, left: &Folded, right: &Folded) ->
     Some(Folded::Number(value))
 }
 
+#[optimize(size)]
 pub(super) fn regexp_flag_units(flags: RegExpFlags) -> SmallVec<[u16; 8]> {
     let mut out = SmallVec::new();
     let table = [

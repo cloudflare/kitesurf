@@ -526,6 +526,7 @@ fn define_error(vm: &mut Vm, host: Host<'_>, id: ObjectId, key: KeyKind) -> R<cr
     }
     Ok(error_parts(ErrorKind::TypeError, &["Cannot redefine property: ", name]))
 }
+#[optimize(size)]
 fn define_props(vm: &mut Vm, host: Host<'_>, target: ObjectId, props: Value) -> R<()> {
     let props = nn(props)?;
     with_roots(vm, |vm| {
@@ -555,6 +556,7 @@ fn define_props(vm: &mut Vm, host: Host<'_>, target: ObjectId, props: Value) -> 
         Ok(())
     })
 }
+#[optimize(size)]
 fn create(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
     let proto_value = arg(args, 0);
     let proto = if proto_value.is_null() {
@@ -573,6 +575,7 @@ fn create(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
     })
 }
 fn object_create(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { create(vm, host, args) }
+#[optimize(size)]
 fn object_define_property(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = arg(args, 0);
     let id = require_object(target, "Object.defineProperty called on non-object")?;
@@ -584,10 +587,12 @@ fn object_define_property(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Val
         Ok(target)
     })
 }
+#[optimize(size)]
 fn object_define_properties(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = arg(args, 0); let id = require_object(target, "Object.defineProperties called on non-object")?;
     define_props(vm, host, id, arg(args, 1))?; Ok(target)
 }
+#[optimize(size)]
 fn object_from_entries(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let iterable = arg(args, 0);
     if iterable.as_object().is_none() {
@@ -619,6 +624,7 @@ fn object_from_entries(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]
         })?; Ok(result)
     })
 }
+#[optimize(size)]
 fn object_get_own_property_descriptor(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = nn(arg(args, 0))?;
     if let Some(id) = target.as_object() && vm.heap.kind_of(id) == ObjectKind::Host {
@@ -632,6 +638,7 @@ fn object_get_own_property_descriptor(vm: &mut Vm, host: Host<'_>, _this: Value,
     let key = key_kind(vm, host, arg(args, 1))?;
     match own_lookup(vm, host, target, key)? { Some(entry) => Ok(entry_object(vm, entry)), None => Ok(Value::UNDEFINED) }
 }
+#[optimize(size)]
 fn object_get_own_property_descriptors(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = nn(arg(args, 0))?;
     with_roots(vm, |vm| {
@@ -651,6 +658,7 @@ fn object_get_own_property_descriptors(vm: &mut Vm, host: Host<'_>, _this: Value
         Ok(result)
     })
 }
+#[optimize(size)]
 fn get_names(vm: &mut Vm, host: Host<'_>, args: &[Value], symbols: bool) -> R<Value> {
     let target = arg(args, 0);
     let keys = keys_of(vm, host, target, symbols)?;
@@ -663,6 +671,7 @@ fn get_names(vm: &mut Vm, host: Host<'_>, args: &[Value], symbols: bool) -> R<Va
 fn object_get_own_property_names(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { get_names(vm, host, args, false) }
 fn object_get_own_property_symbols(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> { get_names(vm, host, args, true) }
 
+#[optimize(size)]
 fn object_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let (items, callback) = (arg(args, 0), arg(args, 1));
     if !is_callable(vm, callback) || items.is_nullish() { return Err(err(ErrorKind::TypeError, "value is not iterable")); }
@@ -734,6 +743,7 @@ fn proto_is_prototype_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value
         vm.root_temp(current);
     })
 }
+#[optimize(size)]
 fn legacy_define(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], getter: bool) -> R<Value> {
     let id = require_object(nn(this)?, "this is not an object")?; let func = arg(args, 1);
     if !is_callable(vm, func) { return Err(err(ErrorKind::TypeError, "accessor is not callable")); }
@@ -747,6 +757,7 @@ fn legacy_define(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], gette
 }
 fn proto_define_getter(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { legacy_define(vm, host, this, args, true) }
 fn proto_define_setter(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> { legacy_define(vm, host, this, args, false) }
+#[optimize(size)]
 fn legacy_lookup(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], getter: bool) -> R<Value> {
     let this = nn(this)?; let key = key_kind(vm, host, arg(args, 0))?;
     let Some(id) = this.as_object() else { return Ok(Value::UNDEFINED) };

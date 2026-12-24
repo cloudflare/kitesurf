@@ -12,6 +12,7 @@ use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
 impl Compiler<'_> {
+    #[optimize(size)]
     pub(crate) fn chain_needs_optional(&self, expr: ExprId) -> bool {
         let mut id = expr;
         loop {
@@ -63,6 +64,7 @@ impl Compiler<'_> {
     /// Emits one link of a chain. A nullish `?.` base jumps to `fail`. `pair` is the start of the
     /// caller's function and receiver registers. A call here reuses them if no register follows,
     /// because the caller fills them only afterwards.
+    #[optimize(size)]
     pub(crate) fn emit_chain_node(
         &mut self,
         expr: ExprId,
@@ -112,6 +114,7 @@ impl Compiler<'_> {
 
     /// Calls with the function and receiver in `base` and `base + 1`, the last live temporaries.
     /// The result replaces the function.
+    #[optimize(size)]
     fn emit_chain_call(
         &mut self,
         callee: ExprId,
@@ -147,6 +150,7 @@ impl Compiler<'_> {
     }
 
     /// Puts the function into `base` and its receiver into `base + 1`.
+    #[optimize(size)]
     fn emit_chain_callee(
         &mut self,
         callee: ExprId,

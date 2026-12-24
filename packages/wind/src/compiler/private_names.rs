@@ -25,6 +25,7 @@ pub(crate) fn private_member_mode(kind: MethodKind) -> u8 {
 }
 
 impl<'a> Compiler<'a> {
+    #[optimize(size)]
     pub(crate) fn declare_private_names(
         &mut self,
         class_id: ClassId,

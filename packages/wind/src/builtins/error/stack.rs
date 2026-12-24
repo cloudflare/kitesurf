@@ -60,6 +60,7 @@ fn page_frames(vm: &Vm) -> impl Iterator<Item = &CallFrame> {
     innermost.filter(|frame| !vm.chunks.is_builtin(frame.chunk))
 }
 
+#[optimize(size)]
 fn kept_frames<'a>(frames: impl Iterator<Item = &'a CallFrame>, limit: usize) -> Frames {
     let kept = frames.take(limit).map(|frame| StackFrame {
         chunk: frame.chunk,
@@ -187,6 +188,7 @@ pub(crate) fn capture(vm: &mut Vm, id: ObjectId) {
 
 /// Builds a non-proposals error with its stack accessor, optional message and captured frames
 /// in one step. Returns `None` in proposals mode or before handlers are installed.
+#[optimize(size)]
 pub(crate) fn alloc_error(
     vm: &mut Vm,
     proto: ObjectId,
@@ -479,6 +481,7 @@ fn trace_of(vm: &Vm, id: ObjectId) -> Option<&StackTraceData> {
     vm.heap.stack_traces.get_raw(trace_slot(vm, id)?)
 }
 
+#[optimize(size)]
 fn header_part(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -516,6 +519,7 @@ fn frame_infos(vm: &mut Vm, frames: &[StackFrame]) -> Vec<FrameInfo> {
     infos
 }
 
+#[optimize(size)]
 fn frame_info(vm: &mut Vm, tables: &mut SourceTables, frame: &StackFrame) -> Option<FrameInfo> {
     if !frame.resolved {
         let _ = vm.load_chunk(frame.chunk);

@@ -477,6 +477,7 @@ pub(crate) fn compile_function_program(
 }
 
 /// Compiles one deferred function's source slice and returns the new root chunk id.
+#[optimize(size)]
 pub(crate) fn compile_lazy_entry(
     store: &mut Box<LazyStore>,
     entry: &LazyEntry,
@@ -573,6 +574,7 @@ pub(crate) fn compile_lazy_entry(
 
 /// Compiles the deferred function behind `lazy_id` into its stub chunk slot in place. A frame
 /// that runs the stub refers to code that is gone after that, so the caller has to renew it.
+#[optimize(size)]
 pub(crate) fn compile_lazy_at(
     vm: &mut crate::vm::Vm,
     lazy_id: u32,
@@ -757,6 +759,7 @@ impl<'a> Compiler<'a> {
         self.make_lazy_stub(fn_id, parent, extra_flags)
     }
 
+    #[optimize(size)]
     pub(crate) fn make_lazy_stub(
         &mut self,
         fn_id: crate::parser::ast::FnId,

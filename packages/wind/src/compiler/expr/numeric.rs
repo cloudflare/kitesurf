@@ -80,6 +80,7 @@ impl Compiler<'_> {
 
     /// Splits `base + 4` into `base` and the constant. A constant that does not fit stays part of
     /// the expression.
+    #[optimize(size)]
     fn split_offset(&mut self, expr: ExprId) -> (ExprId, ElemIndex) {
         let expr = unwrap_paren(self.arena, expr);
         let whole = (expr, ElemIndex::default());
@@ -101,6 +102,7 @@ impl Compiler<'_> {
         }
     }
 
+    #[optimize(size)]
     fn split_key(&mut self, key: ExprId) -> Result<SplitKey, JsError> {
         let key = unwrap_paren(self.arena, key);
         if self.const_expr_value(key).is_some() {
@@ -153,6 +155,7 @@ impl Compiler<'_> {
 
     /// Reads an element of the object in register `obj`. The key may be evaluated into `dst` when
     /// that is another register.
+    #[optimize(size)]
     pub(super) fn emit_element_of(
         &mut self,
         dst: u8,
@@ -186,6 +189,7 @@ impl Compiler<'_> {
 
     /// Evaluates the key of an element that is written later. The store computes the index if
     /// nobody can tell that this happens after the value is evaluated.
+    #[optimize(size)]
     pub(super) fn prepare_element(
         &mut self,
         obj: u8,
@@ -235,6 +239,7 @@ impl Compiler<'_> {
         Ok(tmp)
     }
 
+    #[optimize(size)]
     fn index_can_wait(
         &mut self,
         base: ExprId,
@@ -263,6 +268,7 @@ impl Compiler<'_> {
 
     /// Compiles `value | 0` and `(a + b) & 255` when they need fewer instructions than their
     /// operators. Returns `false` if nothing was emitted.
+    #[optimize(size)]
     pub(super) fn emit_cut(
         &mut self,
         dst: u8,
@@ -310,6 +316,7 @@ impl Compiler<'_> {
         }
     }
 
+    #[optimize(size)]
     fn emit_cut_sum(
         &mut self,
         dst: u8,
@@ -347,6 +354,7 @@ impl Compiler<'_> {
 
     /// Emits `dst = left op value` for an operand that already is in a register.
     /// A constant value becomes part of the instruction.
+    #[optimize(size)]
     pub(crate) fn emit_binary_value(
         &mut self,
         dst: u8,
@@ -387,6 +395,7 @@ impl Compiler<'_> {
 
     /// Turns a comparison of two `>>> 0` results, or of one with a small constant, into one that
     /// compares the operands unsigned.
+    #[optimize(size)]
     pub(super) fn unsigned_test(
         &mut self,
         test: CompareTest,

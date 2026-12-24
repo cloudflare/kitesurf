@@ -14,6 +14,7 @@ use crate::parser::ast::*;
 use super::Ctx;
 
 impl<'a> Compiler<'a> {
+    #[optimize(size)]
     pub(super) fn compile_with(
         &mut self,
         object: ExprId,

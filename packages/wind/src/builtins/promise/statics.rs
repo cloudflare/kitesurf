@@ -42,6 +42,7 @@ pub(super) fn promise_resolve(
 
 /// The caller has opened a root frame that holds `ctor` and `reason`.
 /// The promise stays rooted in it.
+#[optimize(size)]
 fn rejected(vm: &mut Vm, host: Host<'_>, ctor: Value, reason: Value) -> R<Value> {
     let capability = protocol::new_capability(vm, host, ctor)?;
     protocol::settle_target(vm, host, capability.target, Err(reason))?;
@@ -58,6 +59,7 @@ pub(super) fn promise_reject(vm: &mut Vm, host: Host<'_>, this: Value, args: &[V
     })
 }
 
+#[optimize(size)]
 pub(super) fn promise_with_resolvers(
     vm: &mut Vm,
     host: Host<'_>,
@@ -87,6 +89,7 @@ pub(super) fn promise_with_resolvers(
 
 /// A promise of the same constructor is returned as it is. Test262 requires that, although
 /// V8 13.6 still wraps the promise in a new one.
+#[optimize(size)]
 pub(super) fn promise_try(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     check_receiver(this, "Promise.try")?;
     with_roots(vm, |vm| {

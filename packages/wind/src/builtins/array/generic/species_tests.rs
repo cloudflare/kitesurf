@@ -202,7 +202,7 @@ fn bit_state_for_mutations_harmless_ops_and_instance_overrides() {
 
 #[test]
 fn two_realms_are_isolated_and_snapshot_after_change_keeps_cleared_bit() {
-    let snapshot = RealmSnapshot::build().expect("snapshot");
+    let snapshot = RealmSnapshot::shared().expect("snapshot");
     let mut r1 = snapshot.instantiate();
     let mut r2 = snapshot.instantiate();
     assert!(array_species_is_default(&mut r1.vm));

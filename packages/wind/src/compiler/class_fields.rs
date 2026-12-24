@@ -44,6 +44,7 @@ pub(super) struct PrivateMethodInit {
 }
 
 impl<'a> Compiler<'a> {
+    #[optimize(size)]
     pub(crate) fn intern_hidden(&mut self, class_id: ClassId, tag: &str, index: usize) -> Atom {
         let mut name = String::with_capacity(tag.len() + 24);
         name.push_str("\u{0}ks_");
@@ -55,6 +56,7 @@ impl<'a> Compiler<'a> {
         self.atoms.intern(&name)
     }
 
+    #[optimize(size)]
     pub(super) fn local_binding_slot(&self, atom: Atom) -> Result<(u8, Option<u16>), JsError> {
         self.local_binding(atom)
             .map(|binding| (binding.reg, binding.wide_slot))

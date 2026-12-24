@@ -19,6 +19,7 @@ pub(crate) fn update_imm(op: UpdateOp) -> i8 {
 }
 
 impl Compiler<'_> {
+    #[optimize(size)]
     pub(crate) fn emit_update_ast(
         &mut self,
         dst: u8,

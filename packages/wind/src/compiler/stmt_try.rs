@@ -25,6 +25,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     fn compile_try_parts(
         &mut self,
         block: StmtId,
@@ -110,6 +111,7 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn compile_catch_clause(
         &mut self,
         cl: &CatchClause,

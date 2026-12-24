@@ -66,15 +66,16 @@ fn root_state_values(vm: &mut Vm, state: &IteratorState) {
     }
 }
 
-fn state_payload(vm: &mut Vm, state: &IteratorState) -> Value {
-    let kind = match state {
-        IteratorState::Array { target, .. } => kind_from_values(&[Value::from_object(*target)]),
-        IteratorState::String { id, .. } => kind_from_values(&[Value::from_string(*id)]),
-        IteratorState::Keys { keys, .. } => kind_from_values(keys),
-        IteratorState::Protocol { iterator, next } => kind_from_values(&[*iterator, *next]),
-        IteratorState::Done => kind_from_values(&[]),
-    };
-    new_array(vm, kind)
+fn state_root(vm: &mut Vm, state: &IteratorState) -> Value {
+    match state {
+        IteratorState::Array { target, .. } => Value::from_object(*target),
+        IteratorState::String { id, .. } => Value::from_string(*id),
+        IteratorState::Keys { keys, .. } => new_array(vm, kind_from_values(keys)),
+        IteratorState::Protocol { iterator, next } => {
+            new_array(vm, kind_from_values(&[*iterator, *next]))
+        }
+        IteratorState::Done => Value::UNDEFINED,
+    }
 }
 mod async_fn;
 mod async_gen;
@@ -119,7 +120,7 @@ fn push_state(
             }
         };
         vm.root_temp(store);
-        let payload = state_payload(vm, &state);
+        let payload = state_root(vm, &state);
         vm.root_temp(payload);
         let reused = vm.iterators.iter().position(|slot| {
             slot.as_ref()

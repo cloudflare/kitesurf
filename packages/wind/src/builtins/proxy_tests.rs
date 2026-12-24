@@ -326,19 +326,27 @@ fn define_property_trap_descriptor_uses_create_data_property() {
 
 #[test]
 fn deep_trapless_proxy_chains_do_not_overflow() {
-    let source = "var target = { x: 7 }; var getter = target; \
-        for (var i = 0; i < 2000; i++) getter = new Proxy(getter, {}); \
-        var fn = function (a) { return a + 1; }; \
-        for (var j = 0; j < 2000; j++) fn = new Proxy(fn, {}); \
-        [Reflect.get(getter, 'x'), fn(41)].join('|')";
-    assert_eq!(eval(source), "7|42");
+    // The gc_zeal build collects before each proxy, so shorter chains cover the same path.
+    let count = if cfg!(feature = "gc_zeal") { 200 } else { 2000 };
+    let source = format!(
+        "var target = {{ x: 7 }}; var getter = target; \
+        for (var i = 0; i < {count}; i++) getter = new Proxy(getter, {{}}); \
+        var fn = function (a) {{ return a + 1; }}; \
+        for (var j = 0; j < {count}; j++) fn = new Proxy(fn, {{}}); \
+        [Reflect.get(getter, 'x'), fn(41)].join('|')"
+    );
+    assert_eq!(eval(&source), "7|42");
 }
 
 #[test]
 fn deep_proxy_handler_chains_throw_range_error() {
-    let source = "var h = {}; for (var i = 0; i < 2000; i++) h = new Proxy({}, h); \
-        new Proxy({ x: 7 }, h).x";
-    let error = crate::eval_fresh(source).expect_err("handler chain");
+    // The chain must pass MAX_NATIVE_DEPTH to reach the limit, so keep more than 512 links.
+    let count = if cfg!(feature = "gc_zeal") { 600 } else { 2000 };
+    let source = format!(
+        "var h = {{}}; for (var i = 0; i < {count}; i++) h = new Proxy({{}}, h); \
+        new Proxy({{ x: 7 }}, h).x"
+    );
+    let error = crate::eval_fresh(&source).expect_err("handler chain");
     assert_eq!(error.kind, crate::error::ErrorKind::RangeError);
     assert_eq!(error.message, "Maximum call stack size exceeded");
 }

@@ -496,7 +496,7 @@ fn getter_failed(
 
 /// Handles a call whose function has a number. `None` has changed nothing, and leaves the call
 /// to the function itself.
-#[inline(always)]
+#[inline(never)]
 fn take_shortcut(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -630,42 +630,17 @@ fn answer(
             weak::weak_map_store(vm, map, first, second);
             Some(this)
         }
-        Shortcut::DATE_NOW => Some(number(date_math::time_clip(host.now_ms()))),
-        Shortcut::DATE_GET_TIME => Some(number(date_string::date_time(vm, this)?)),
-        Shortcut::DATE_SET_TIME if count == 1 => {
-            let id = this.as_object()?;
-            if vm.heap.kind_of(id) != ObjectKind::Date {
-                return None;
-            }
-            let clipped = date_math::time_clip(first.as_f64()?);
-            let mut header = vm.heap.header(id);
-            header.payload = clipped.to_bits();
-            vm.heap.set_header(id, &header);
-            Some(number(clipped))
-        }
-        Shortcut::DATE_GET_FULL_YEAR
+        Shortcut::DATE_NOW
+        | Shortcut::DATE_GET_TIME
+        | Shortcut::DATE_SET_TIME
+        | Shortcut::DATE_GET_FULL_YEAR
         | Shortcut::DATE_GET_MONTH
         | Shortcut::DATE_GET_DATE
         | Shortcut::DATE_GET_DAY
         | Shortcut::DATE_GET_HOURS
         | Shortcut::DATE_GET_MINUTES
         | Shortcut::DATE_GET_SECONDS
-        | Shortcut::DATE_GET_MILLISECONDS => {
-            let Some(parts) = date_string::date_local_parts(vm, host, this)? else {
-                return Some(Value::from_f64(f64::NAN));
-            };
-            let field = match shortcut {
-                Shortcut::DATE_GET_FULL_YEAR => parts.year,
-                Shortcut::DATE_GET_MONTH => i32::from(parts.month),
-                Shortcut::DATE_GET_DATE => i32::from(parts.date),
-                Shortcut::DATE_GET_DAY => i32::from(parts.week_day),
-                Shortcut::DATE_GET_HOURS => i32::from(parts.hours),
-                Shortcut::DATE_GET_MINUTES => i32::from(parts.minutes),
-                Shortcut::DATE_GET_SECONDS => i32::from(parts.seconds),
-                _ => i32::from(parts.millis),
-            };
-            Some(Value::from_i32(field))
-        }
+        | Shortcut::DATE_GET_MILLISECONDS => date_shortcut(vm, host, shortcut, operands),
         Shortcut::STRING_CALL if count == 1 => {
             if first.is_string() {
                 Some(first)
@@ -685,6 +660,52 @@ fn answer(
         Shortcut::TO_UPPER_CASE => date_string::string_case(vm, this, true),
         Shortcut::REPLACE => date_string::string_replace(vm, this, first, second),
         _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn date_shortcut(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shortcut: Shortcut,
+    operands: Operands,
+) -> Option<Value> {
+    let Operands {
+        this, first, count, ..
+    } = operands;
+    match shortcut {
+        Shortcut::DATE_NOW => Some(number(date_math::time_clip(host.now_ms()))),
+        Shortcut::DATE_GET_TIME => Some(number(date_string::date_time(vm, this)?)),
+        Shortcut::DATE_SET_TIME if count == 1 => {
+            let id = this.as_object()?;
+            if vm.heap.kind_of(id) != ObjectKind::Date {
+                return None;
+            }
+            let clipped = date_math::time_clip(first.as_f64()?);
+            let mut header = vm.heap.header(id);
+            header.payload = clipped.to_bits();
+            vm.heap.set_header(id, &header);
+            Some(number(clipped))
+        }
+        Shortcut::DATE_SET_TIME => None,
+        _ => {
+            let Some(parts) = date_string::date_local_parts(vm, host, this)? else {
+                return Some(Value::from_f64(f64::NAN));
+            };
+            let field = match shortcut {
+                Shortcut::DATE_GET_FULL_YEAR => parts.year,
+                Shortcut::DATE_GET_MONTH => i32::from(parts.month),
+                Shortcut::DATE_GET_DATE => i32::from(parts.date),
+                Shortcut::DATE_GET_DAY => i32::from(parts.week_day),
+                Shortcut::DATE_GET_HOURS => i32::from(parts.hours),
+                Shortcut::DATE_GET_MINUTES => i32::from(parts.minutes),
+                Shortcut::DATE_GET_SECONDS => i32::from(parts.seconds),
+                Shortcut::DATE_GET_MILLISECONDS => i32::from(parts.millis),
+                _ => return None,
+            };
+            Some(Value::from_i32(field))
+        }
     }
 }
 

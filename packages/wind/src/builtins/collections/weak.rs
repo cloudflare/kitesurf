@@ -500,6 +500,7 @@ fn weak_set_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<
     ))
 }
 
+#[optimize(size)]
 fn weak_ref_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     require_new(vm, this, "WeakRef")?;
     let target = arg(args, 0);
@@ -514,6 +515,7 @@ fn weak_ref_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
     Ok(alloc_payload_object(vm, ObjectKind::WeakRef, proto, raw))
 }
 
+#[optimize(size)]
 fn weak_ref_deref(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let payload = this_payload(vm, this, ObjectKind::WeakRef, "WeakRef.prototype.deref")?;
     let Some(value) = vm.heap.weak_refs.get_raw(payload).and_then(|d| d.target) else {
@@ -523,6 +525,7 @@ fn weak_ref_deref(vm: &mut Vm, _h: Host<'_>, this: Value, _args: &[Value]) -> R<
     Ok(value)
 }
 
+#[optimize(size)]
 fn finalization_registry_ctor(
     vm: &mut Vm,
     host: Host<'_>,
@@ -552,6 +555,7 @@ fn finalization_registry_ctor(
     Ok(value)
 }
 
+#[optimize(size)]
 fn finalization_register(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(
         vm,
@@ -584,6 +588,7 @@ fn finalization_register(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value])
     Ok(Value::UNDEFINED)
 }
 
+#[optimize(size)]
 fn finalization_unregister(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(
         vm,

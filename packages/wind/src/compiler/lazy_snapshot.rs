@@ -14,6 +14,7 @@ use crate::compiler::scope::{BindingKind, ScopeFrame};
 impl<'a> Compiler<'a> {
     /// Saves what a function that mentions only `refs` can see of the functions around it. A copy
     /// of all their names for each function would grow with the square of the script.
+    #[optimize(size)]
     pub(crate) fn capture_lazy_snapshot(
         &mut self,
         parent: usize,

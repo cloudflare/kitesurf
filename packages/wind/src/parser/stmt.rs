@@ -94,6 +94,7 @@ impl Parser<'_> {
     }
 
     /// Turns on strict mode and rejects earlier directives that strict code does not allow.
+    #[optimize(size)]
     fn enter_strict(&mut self, directives: &[Span]) -> Result<(), JsError> {
         if self.strict {
             return Ok(());
@@ -161,6 +162,7 @@ impl Parser<'_> {
         (cur != stmt && function).then_some(cur)
     }
 
+    #[optimize(size)]
     fn parse_function_statement(
         &mut self,
         start: u32,
@@ -281,6 +283,7 @@ impl Parser<'_> {
         self.parse_expression_statement()
     }
 
+    #[optimize(size)]
     fn parse_import_statement_or_expression(&mut self) -> Result<StmtId, JsError> {
         let next = self.peek()?;
         if matches!(
@@ -400,6 +403,7 @@ impl Parser<'_> {
             .push_stmt(StmtKind::While { test, body }, Span::new(start, end)))
     }
 
+    #[optimize(size)]
     fn parse_do_while_statement(&mut self) -> Result<StmtId, JsError> {
         let start = self.expect_kw(Kw::Do)?.start;
         let body = self.parse_loop_body()?;
@@ -421,6 +425,7 @@ impl Parser<'_> {
         Ok(body)
     }
 
+    #[optimize(size)]
     fn parse_switch_statement(&mut self) -> Result<StmtId, JsError> {
         let start = self.expect_kw(Kw::Switch)?.start;
         self.expect_punct(Punct::LParen)?;
@@ -461,6 +466,7 @@ impl Parser<'_> {
         ))
     }
 
+    #[optimize(size)]
     fn parse_switch_cases(&mut self) -> Result<Vec<super::ast::SwitchCase>, JsError> {
         let mut cases: Vec<super::ast::SwitchCase> = Vec::new();
         let mut has_default = false;
@@ -503,6 +509,7 @@ impl Parser<'_> {
         Ok(cases)
     }
 
+    #[optimize(size)]
     fn parse_try_statement(&mut self) -> Result<StmtId, JsError> {
         let start = self.expect_kw(Kw::Try)?.start;
         let block = self.parse_block_statement()?;
@@ -533,6 +540,7 @@ impl Parser<'_> {
         ))
     }
 
+    #[optimize(size)]
     fn parse_catch_clause(&mut self) -> Result<Option<CatchClause>, JsError> {
         if !self.at_kw(Kw::Catch) {
             return Ok(None);
@@ -571,6 +579,7 @@ impl Parser<'_> {
         }))
     }
 
+    #[optimize(size)]
     fn parse_throw_statement(&mut self) -> Result<StmtId, JsError> {
         let start = self.expect_kw(Kw::Throw)?.start;
         if self.cur.line_terminator_before {
@@ -586,6 +595,7 @@ impl Parser<'_> {
             .push_stmt(StmtKind::Throw { arg }, Span::new(start, self.prev_end)))
     }
 
+    #[optimize(size)]
     fn parse_return_statement(&mut self) -> Result<StmtId, JsError> {
         if !self.ctx.allow_return {
             return Err(JsError::syntax("Illegal return statement", self.cur.span));
@@ -602,6 +612,7 @@ impl Parser<'_> {
             .push_stmt(StmtKind::Return { arg }, Span::new(start, self.prev_end)))
     }
 
+    #[optimize(size)]
     fn parse_break_or_continue(&mut self, is_break: bool) -> Result<StmtId, JsError> {
         let keyword = if is_break { Kw::Break } else { Kw::Continue };
         let start = self.expect_kw(keyword)?.start;
@@ -617,6 +628,7 @@ impl Parser<'_> {
     }
 
     /// Parses a label identifier, rejecting one that is not a valid reference.
+    #[optimize(size)]
     fn parse_label_token(&mut self) -> Result<(Atom, Span), JsError> {
         let token = self.cur;
         let has_escape = matches!(token.kind, TokenKind::Ident { has_escape: true });
@@ -633,6 +645,7 @@ impl Parser<'_> {
         Ok(Some(self.parse_label_token()?.0))
     }
 
+    #[optimize(size)]
     fn validate_jump_target(&self, is_break: bool, label: Option<Atom>) -> Result<(), JsError> {
         if let Some(atom) = label {
             let found = self.labels.iter().rev().find(|(name, _)| *name == atom);
@@ -662,6 +675,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn parse_with_statement(&mut self) -> Result<StmtId, JsError> {
         if self.strict {
             return Err(JsError::syntax(
@@ -681,6 +695,7 @@ impl Parser<'_> {
             .push_stmt(StmtKind::With { object, body }, Span::new(start, end)))
     }
 
+    #[optimize(size)]
     fn parse_labeled_statement(&mut self, start: u32) -> Result<StmtId, JsError> {
         let mut labels: Vec<(Atom, u32)> = Vec::new();
         let mut label_start = start;
@@ -737,6 +752,7 @@ impl Parser<'_> {
         result
     }
 
+    #[optimize(size)]
     fn lookahead_iteration_tokens(&mut self, token: &mut Token) -> Result<bool, JsError> {
         loop {
             match token.kind {
@@ -753,6 +769,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     pub(crate) fn let_starts_declaration(&mut self) -> Result<bool, JsError> {
         let next = self.peek()?;
         Ok(matches!(

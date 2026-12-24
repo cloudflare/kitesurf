@@ -18,6 +18,7 @@ use super::imp::{
     index_atom, is_proxy_header, key_kind, own_key_list, own_lookup,
 };
 use super::proxy;
+#[optimize(size)]
 fn materialize_elements(vm: &mut Vm, id: ObjectId) {
     let h = vm.heap.header(id);
     if h.kind == ObjectKind::Array || h.elements.is_none() {
@@ -45,6 +46,7 @@ fn materialize_elements(vm: &mut Vm, id: ObjectId) {
     next.elements = None;
     vm.heap.set_header(id, &next);
 }
+#[optimize(size)]
 fn typed_array_integrity(vm: &Vm, id: ObjectId) -> (bool, bool) {
     let h = vm.heap.header(id);
     let Some(view) = vm.heap.typed_arrays.get_raw(h.payload as u32).copied() else {
@@ -70,10 +72,12 @@ fn typed_array_integrity(vm: &Vm, id: ObjectId) -> (bool, bool) {
         .is_some_and(|d| d.is_detached());
     (blocked, view.length > 0 && live)
 }
+#[optimize(size)]
 pub(crate) fn typed_array_prevent_extensions_blocked(vm: &Vm, id: ObjectId) -> bool {
     typed_array_integrity(vm, id).0
 }
 /// Moves mapped attributes into the dictionary before the seal/freeze flag sweep.
+#[optimize(size)]
 fn prepare_arguments_integrity(vm: &mut Vm, id: ObjectId, freeze: bool) {
     for index in crate::vm::arguments::mapped_indices(vm, id) {
         let Some((flags, value)) = crate::vm::arguments::mapped_props(vm, id, index) else {
@@ -90,6 +94,7 @@ fn prepare_arguments_integrity(vm: &mut Vm, id: ObjectId, freeze: bool) {
 }
 /// Restricts all properties of an object that has only named ones, and keeps its shape. Code
 /// that reads a frozen object often is common, and a dictionary would make it slower.
+#[optimize(size)]
 fn restrict_in_shape(
     vm: &mut Vm,
     id: ObjectId,
@@ -103,6 +108,7 @@ fn restrict_in_shape(
         && vm.global_object != Some(id)
         && crate::vm::property::change_attributes(vm, id, restrict)
 }
+#[optimize(size)]
 fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal: bool) -> R<Value> {
     let Some(id) = target.as_object() else {
         return Ok(target);
@@ -255,6 +261,7 @@ pub(super) fn object_seal(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Val
 pub(super) fn object_freeze(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     set_integrity(vm, host, arg(args, 0), true, true)
 }
+#[optimize(size)]
 fn integrity_check(vm: &mut Vm, host: Host<'_>, target: Value, frozen: bool) -> R<bool> {
     let Some(id) = target.as_object() else {
         return Ok(true);

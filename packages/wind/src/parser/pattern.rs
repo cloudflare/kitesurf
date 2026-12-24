@@ -94,6 +94,7 @@ impl Parser<'_> {
     }
 
     /// Rejects `await` or `yield` in a context that reserves it.
+    #[optimize(size)]
     pub(crate) fn check_reserved_word(
         &self,
         name: &str,
@@ -110,6 +111,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn check_identifier_reference(
         &mut self,
         atom: Atom,
@@ -143,6 +145,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn check_binding_identifier(
         &mut self,
         atom: Atom,
@@ -167,6 +170,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn check_strict_binding_name(&self, atom: Atom, span: Span) -> Result<(), JsError> {
         let escaped = self.slice(span).as_bytes().contains(&b'\\');
         let name = self.token_identifier_text(atom, span, escaped);
@@ -196,6 +200,7 @@ impl Parser<'_> {
         Ok((atom, token.span))
     }
 
+    #[optimize(size)]
     pub(crate) fn parse_binding_pattern(&mut self, is_lexical: bool) -> Result<PatId, JsError> {
         self.push_depth(self.cur.span)?;
         let res = match self.cur.kind {
@@ -222,6 +227,7 @@ impl Parser<'_> {
             .push_pat(PatKind::Rest(inner), Span::new(start, end)))
     }
 
+    #[optimize(size)]
     pub(crate) fn parse_binding_element(&mut self, is_lexical: bool) -> Result<PatId, JsError> {
         let pat = self.parse_binding_pattern(is_lexical)?;
         if !self.at_punct(Punct::Assign) {
@@ -241,6 +247,7 @@ impl Parser<'_> {
         self.with_in_allowed(|p| p.parse_array_binding_elements(start, is_lexical))
     }
 
+    #[optimize(size)]
     fn parse_array_binding_elements(
         &mut self,
         start: u32,
@@ -281,6 +288,7 @@ impl Parser<'_> {
         self.with_in_allowed(|p| p.parse_object_binding_props(start, is_lexical))
     }
 
+    #[optimize(size)]
     fn parse_object_binding_props(
         &mut self,
         start: u32,
@@ -322,6 +330,7 @@ impl Parser<'_> {
             .push_pat(PatKind::Object { props: range }, Span::new(start, end)))
     }
 
+    #[optimize(size)]
     fn parse_shorthand_binding(
         &mut self,
         props: &mut SmallVec<[PatProp; 4]>,
@@ -353,6 +362,7 @@ impl Parser<'_> {
         result
     }
 
+    #[optimize(size)]
     fn parse_formal_parameters_inner(&mut self) -> Result<FormalParams, JsError> {
         let start = self.expect_punct(Punct::LParen)?.start;
         let mut params: SmallVec<[PatId; 8]> = SmallVec::new();
@@ -396,6 +406,7 @@ impl Parser<'_> {
         })
     }
 
+    #[optimize(size)]
     pub(crate) fn validate_params(
         &self,
         params: &FormalParams,
@@ -420,6 +431,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn check_duplicate_names(
         &self,
         names: &[BoundName],
@@ -442,6 +454,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn check_simple_assign_target(
         &self,
         expr: ExprId,
@@ -475,6 +488,7 @@ impl Parser<'_> {
     }
 
     /// Rejects a target chain that contains an unparenthesized `?.` continuation.
+    #[optimize(size)]
     fn check_target_chain(&self, mut current: ExprId) -> Result<(), JsError> {
         loop {
             let node = self.arena.expr(current);
@@ -495,6 +509,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     pub(crate) fn check_assign_target(
         &mut self,
         expr: ExprId,
@@ -526,6 +541,7 @@ impl Parser<'_> {
         self.check_simple_assign_target(expr, allow_call)
     }
 
+    #[optimize(size)]
     fn check_array_target(&mut self, elems: Range, span: Span) -> Result<(), JsError> {
         let len = self.arena.array_elems(elems).len();
         for index in 0..len {
@@ -571,6 +587,7 @@ impl Parser<'_> {
     }
 
     /// Returns true when a comma separates `from` from the closing bracket ending at `close_end`.
+    #[optimize(size)]
     fn has_comma_before_close(&self, from: u32, close_end: u32) -> bool {
         let bytes = self.source.as_bytes();
         let end = close_end.saturating_sub(1).min(bytes.len() as u32) as usize;
@@ -599,6 +616,7 @@ impl Parser<'_> {
         false
     }
 
+    #[optimize(size)]
     fn check_assign_element(&mut self, id: ExprId) -> Result<(), JsError> {
         let unwrapped = self.unwrap_parens(id);
         let assign = {
@@ -620,6 +638,7 @@ impl Parser<'_> {
         self.check_assign_target(id, true, false)
     }
 
+    #[optimize(size)]
     fn check_object_target(&mut self, props: Range, span: Span) -> Result<(), JsError> {
         let len = self.arena.prop_items(props).len();
         for index in 0..len {
@@ -668,6 +687,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn check_delete_target(&self, expr: ExprId) -> Result<(), JsError> {
         let id = self.unwrap_parens(expr);
         let node = self.arena.expr(id);
@@ -701,6 +721,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     pub(crate) fn check_for_in_of_target(&mut self, head: &ForHead) -> Result<(), JsError> {
         match head {
             ForHead::Expr(expr) => self.check_assign_target(*expr, true, true),
