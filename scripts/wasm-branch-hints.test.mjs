@@ -267,7 +267,7 @@ test("non-cold dispatch calls are not deferred", () => {
       [1, "wind[deadbeef]::vm::cold_ops::helpers::exec_ext"],
       [2, "wind[deadbeef]::vm::loop_ops::run"],
       [3, "wind[deadbeef]::vm::fast_ops::append_array_element"],
-      [4, "wind[deadbeef]::vm::ic_cold::elements::set_elem_slow"],
+      [4, "wind[deadbeef]::vm::packed::set_elem_slow"],
       [5, "wind[deadbeef]::vm::dispatch_cold::typed_set_view"],
       [
         6,
@@ -298,6 +298,93 @@ test("non-cold dispatch calls are not deferred", () => {
     assert.equal(runBody[1 + offset], 0x04);
   }
   assert.equal(WebAssembly.validate(result.wasm), true);
+});
+
+const STRICT_CALLEES = [
+  ["loopRun", "wind[deadbeef]::vm::loop_ops::run"],
+  ["execExt", "wind[deadbeef]::vm::cold_ops::helpers::exec_ext"],
+  ["stepArrayIter", "wind[deadbeef]::vm::iter::builtin::step_array_iter"],
+  ["stepObjectIter", "wind[deadbeef]::vm::iter::resume::step_object_iter"],
+  ["getElemByName", "wind[deadbeef]::vm::ic_cold::elements::get_elem_by_name"],
+  ["setElemByName", "wind[deadbeef]::vm::ic_cold::elements::set_elem_by_name"],
+  ["getElemSlow", "wind[deadbeef]::vm::packed::get_elem_slow"],
+  ["setElemSlow", "wind[deadbeef]::vm::packed::set_elem_slow"],
+  ["getAtRest", "wind[deadbeef]::vm::indexed_ops::get_at_rest"],
+  ["setAtRest", "wind[deadbeef]::vm::indexed_ops::set_at_rest"],
+  ["typedGetView", "wind[deadbeef]::vm::dispatch_cold::typed_get_view"],
+  ["typedSetView", "wind[deadbeef]::vm::dispatch_cold::typed_set_view"],
+  ["appendArrayElement", "wind[deadbeef]::vm::fast_ops::append_array_element"],
+  ["setLoneElement", "wind[deadbeef]::vm::fast_ops::set_lone_element"],
+  [
+    "recordWriteAt",
+    "<wind[deadbeef]::heap::arena::Arena<wind[deadbeef]::heap::elements::ElementsKind>>::record_write_at",
+  ],
+  ["protoInherited", "wind[deadbeef]::vm::ic::proto_cache::inherited"],
+  ["callKnown", "wind[deadbeef]::vm::call::call_known"],
+  ["returnValue", "wind[deadbeef]::vm::call_cold::return_value"],
+];
+
+function makeStrictModule(overrides = {}, { omitCallKey } = {}) {
+  const entries = STRICT_CALLEES.map(([key, name]) => ({ key, name: overrides[key] ?? name }));
+  const coldIndex = entries.length + 1;
+  const runIndex = entries.length + 2;
+  const bodies = entries.map(() => bodyOf([]));
+  const names = entries.map((entry, i) => [i + 1, entry.name]);
+  names.push([coldIndex, "wind[deadbeef]::vm::dispatch_cold::backward_slow"]);
+  names.push([runIndex, RUN_U32]);
+  const code = [];
+  code.push(0x03, 0x40);
+  code.push(0x02, 0x40);
+  code.push(0x41, 0x00);
+  code.push(0x0e, 0x01, 0x00, 0x00);
+  code.push(0x0b);
+  entries.forEach((entry, i) => {
+    if (entry.key === omitCallKey) return;
+    code.push(0x41, 0x01);
+    code.push(0x04, 0x40, 0x10, i + 1, 0x0b);
+  });
+  code.push(0x41, 0x01);
+  code.push(0x04, 0x40, 0x10, coldIndex, 0x0b);
+  code.push(0x0c, 0x00);
+  code.push(0x0b);
+  bodies.push(bodyOf([]));
+  bodies.push(bodyOf(code));
+  return simpleModule({ bodies, names });
+}
+
+test("strict mode passes when every NON_COLD_CALL pattern is called directly by run_u32", () => {
+  const withKnown = addRunU32BranchHints(makeStrictModule(), { strict: true });
+  assert.equal(withKnown.hintCount, 1);
+  assert.equal(WebAssembly.validate(withKnown.wasm), true);
+  const withSlot = addRunU32BranchHints(
+    makeStrictModule({ callKnown: "wind[deadbeef]::vm::call::call_known_slot" }),
+    { strict: true },
+  );
+  assert.equal(withSlot.hintCount, 1);
+  assert.equal(WebAssembly.validate(withSlot.wasm), true);
+});
+
+test("strict mode fails when a NON_COLD_CALL pattern is renamed or not called by run_u32", () => {
+  const renamed = makeStrictModule({
+    callKnown: "wind[deadbeef]::vm::call::call_known_other",
+  });
+  assert.throws(
+    () => addRunU32BranchHints(renamed, { strict: true }),
+    /unmatched NON_COLD_CALL.*call_known/i,
+  );
+  assert.equal(addRunU32BranchHints(renamed).hintCount, 2);
+  const halfRenamed = makeStrictModule({
+    setElemSlow: "wind[deadbeef]::vm::packed::set_elem_other",
+  });
+  assert.throws(
+    () => addRunU32BranchHints(halfRenamed, { strict: true }),
+    /vm::packed::set_elem_slow\$/,
+  );
+  const omitted = makeStrictModule({}, { omitCallKey: "returnValue" });
+  assert.throws(
+    () => addRunU32BranchHints(omitted, { strict: true }),
+    /vm::call_cold::return_value\$/,
+  );
 });
 
 test("hints only run_u32 when run_u32_slow is also present", () => {

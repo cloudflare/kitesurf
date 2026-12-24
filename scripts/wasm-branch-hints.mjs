@@ -16,26 +16,31 @@ const BLOCK_KIND = new Map([
   [0x04, "if"],
   [0x1f, "try_table"],
 ]);
-const NON_COLD_CALL = new RegExp(
-  [
-    "vm::loop_ops::run$",
-    "vm::cold_ops::helpers::exec_ext$",
-    "vm::iter::resume::parked::(?:yield|resume)_parked_fast$",
-    "vm::iter::builtin::step_array_iter$",
-    "vm::iter::resume::step_object_iter$",
-    "vm::call::accessor::enter_field_init_resume$",
-    "vm::ic_cold::elements::(?:get|set)_elem_by_name$",
-    "vm::ic_cold::elements::(?:set_elem_slow|read_element)$",
-    "vm::packed::(?:get|set)_elem_slow$",
-    "vm::indexed_ops::(?:get|set)_at_rest$",
-    "vm::dispatch_cold::typed_(?:get|set)_view$",
-    "vm::fast_ops::(?:append_array_element|set_lone_element)$",
-    "ElementsKind>>::record_write_at$",
-    "vm::ic::proto_cache::inherited$",
-    "vm::call::call_known(?:_slot)?$",
-    "vm::call_cold::return_value$",
-  ].join("|"),
-);
+const NON_COLD_CALL_PATTERNS = [
+  "vm::loop_ops::run$",
+  "vm::cold_ops::helpers::exec_ext$",
+  "vm::iter::builtin::step_array_iter$",
+  "vm::iter::resume::step_object_iter$",
+  "vm::ic_cold::elements::get_elem_by_name$",
+  "vm::ic_cold::elements::set_elem_by_name$",
+  "vm::packed::get_elem_slow$",
+  "vm::packed::set_elem_slow$",
+  "vm::indexed_ops::get_at_rest$",
+  "vm::indexed_ops::set_at_rest$",
+  "vm::dispatch_cold::typed_get_view$",
+  "vm::dispatch_cold::typed_set_view$",
+  "vm::fast_ops::append_array_element$",
+  "vm::fast_ops::set_lone_element$",
+  "ElementsKind>>::record_write_at$",
+  "vm::ic::proto_cache::inherited$",
+  "vm::call::call_known(?:_slot)?$",
+  "vm::call_cold::return_value$",
+];
+const NON_COLD_CALL_RULES = NON_COLD_CALL_PATTERNS.map((pattern) => ({
+  pattern,
+  re: new RegExp(pattern),
+}));
+const NON_COLD_CALL = new RegExp(NON_COLD_CALL_PATTERNS.join("|"));
 
 class Reader {
   /** @param {Uint8Array} bytes */
@@ -610,8 +615,32 @@ function collectHints(ops, flow, hot, targetOp) {
   return hints;
 }
 
-function analyzeRunU32(body, funcNames) {
+function validateNonColdCalls(ops, funcNames) {
+  const called = new Set();
+  for (const { op, imm } of ops) {
+    if (op === 0x10) called.add(stripHash(funcNames.get(imm) ?? ""));
+  }
+  const unmatched = [];
+  for (const { pattern, re } of NON_COLD_CALL_RULES) {
+    let matched = false;
+    for (const name of called) {
+      if (re.test(name)) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) unmatched.push(pattern);
+  }
+  if (unmatched.length > 0) {
+    throw new Error(
+      `wasm-branch-hints: unmatched NON_COLD_CALL pattern(s) in run_u32: ${unmatched.join(", ")}`,
+    );
+  }
+}
+
+function analyzeRunU32(body, funcNames, strict) {
   const ops = walkBody(body);
+  if (strict) validateNonColdCalls(ops, funcNames);
   const flow = buildControlFlow(ops);
   const targetOp = makeTargetOp(ops, flow.blockByStart);
   const loops = dispatchLoopStarts(ops, flow);
@@ -653,15 +682,16 @@ function writeSections(sections) {
   return Buffer.concat(parts);
 }
 
-/** @param {Uint8Array} wasm
+/** @param {Uint8Array} wasm @param {{ strict?: boolean }} [options]
  * @returns {{ wasm: Buffer, funcIndex: number, hintCount: number, addedBytes: number }} */
-export function addRunU32BranchHints(wasm) {
+export function addRunU32BranchHints(wasm, options = {}) {
+  const strict = options.strict === true;
   const sections = parseSections(wasm);
   const importCount = countImportedFunctions(sections);
   const funcNames = parseFunctionNames(sections);
   const funcIndex = findRunU32(funcNames);
   const body = extractFunctionBody(sections, funcIndex, importCount);
-  const hints = analyzeRunU32(body, funcNames);
+  const hints = analyzeRunU32(body, funcNames, strict);
   const filtered = sections.filter((section) => !isHintSection(section));
   const hintSection = { id: 0, body: encodeHintSection(funcIndex, hints) };
   const codeIndex = filtered.findIndex((section) => section.id === 10);
@@ -683,15 +713,18 @@ function main() {
   const { values, positionals } = parseArgs({
     args: process.argv.slice(2),
     allowPositionals: true,
-    options: { out: { type: "string" } },
+    options: {
+      out: { type: "string" },
+      strict: { type: "boolean", default: false },
+    },
   });
   const input = positionals[0];
   if (!input || positionals.length > 1) {
-    throw new Error("usage: wasm-branch-hints.mjs <input.wasm> [--out <output.wasm>]");
+    throw new Error("usage: wasm-branch-hints.mjs <input.wasm> [--out <output.wasm>] [--strict]");
   }
   const inputPath = resolve(input);
   const outputPath = values.out ? resolve(values.out) : inputPath;
-  const result = addRunU32BranchHints(readFileSync(inputPath));
+  const result = addRunU32BranchHints(readFileSync(inputPath), { strict: values.strict });
   writeFileSync(outputPath, result.wasm);
   console.log(
     `[branch-hints] run_u32 (#${result.funcIndex}): ${result.hintCount} hints (+${result.addedBytes} B)`,

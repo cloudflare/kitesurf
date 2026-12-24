@@ -46,7 +46,7 @@ genrule(
         _BINDGEN + "$(RULEDIR)/pkg",
         _WASM_OPT + " $(RULEDIR)/pkg/wind_bench_bg.wasm -o $(RULEDIR)/pkg/opt.wasm",
         "mv $(RULEDIR)/pkg/opt.wasm $(RULEDIR)/pkg/wind_bench_bg.wasm",
-        "$(execpath //scripts:wasm_branch_hints) $(RULEDIR)/pkg/wind_bench_bg.wasm",
+        "$(execpath //scripts:wasm_branch_hints) --strict $(RULEDIR)/pkg/wind_bench_bg.wasm",
     ]),
     exec_properties = RUST,
     tags = ["manual"],

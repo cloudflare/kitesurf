@@ -250,7 +250,7 @@ if (memprof) {
   } else {
     console.log(`[build-wasm] wasm-opt not found at ${WASM_OPT} — skipping post-pass`);
   }
-  const hinted = addRunU32BranchHints(readFileSync(WASM_OUT));
+  const hinted = addRunU32BranchHints(readFileSync(WASM_OUT), { strict: true });
   writeFileSync(WASM_OUT, hinted.wasm);
   console.log(
     `[build-wasm] branch-hints: run_u32 (#${hinted.funcIndex}) ${hinted.hintCount} hints (+${hinted.addedBytes} B)`,
