@@ -39,10 +39,10 @@ pub enum PaintPhase {
     Outline,
 }
 
-/// One fragment scheduled in a stacking plan.
+/// One piece scheduled in a stacking plan.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PaintEntry {
-    pub fragment_id: FragmentId,
+    pub piece: Piece,
     pub abs_origin: PhysicalPoint,
     pub clip_rect: Option<PhysicalRect>,
     pub clip_radii: [CornerRadius; 4],
@@ -70,21 +70,21 @@ impl ClipInfo {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ScopeMarkerKind {
     BeginEffectScope {
-        fragment_id: FragmentId,
+        piece: Piece,
         abs_origin: PhysicalPoint,
         node_id: Option<NodeId>,
         border_rect: Option<PhysicalRect>,
     },
     EndEffectScope {
-        fragment_id: FragmentId,
+        piece: Piece,
     },
     BeginClip {
-        fragment_id: FragmentId,
+        piece: Piece,
         rect: PhysicalRect,
         radii: [CornerRadius; 4],
     },
     EndClip {
-        fragment_id: FragmentId,
+        piece: Piece,
     },
 }
 
@@ -103,14 +103,34 @@ pub struct StackingPlan {
     pub culled_count: u32,
 }
 
+/// Build a stacking plan for `view` clipped to `viewport_clip`.
+pub fn build_stacking_plan_for_view(
+    view: LayoutView<'_>,
+    scroll: &ScrollState,
+    viewport_clip: PhysicalRect,
+) -> StackingPlan {
+    let no_radii = |_: Piece| [CornerRadius::ZERO; 4];
+    build_stacking_plan_with_context(view, scroll, viewport_clip, None, &no_radii, None)
+}
+
 /// Build a stacking plan for `tree` clipped to `viewport_clip`.
 pub fn build_stacking_plan(
     tree: &FragmentTree,
     scroll: &ScrollState,
     viewport_clip: PhysicalRect,
 ) -> StackingPlan {
-    let no_radii = |_: FragmentId| [CornerRadius::ZERO; 4];
-    build_stacking_plan_with_context(tree, scroll, viewport_clip, None, &no_radii, None)
+    build_stacking_plan_for_view(LayoutView::for_paint(tree), scroll, viewport_clip)
+}
+
+/// Build a stacking plan with per-piece circular padding-box radii for clips.
+pub fn build_stacking_plan_for_view_with_radii(
+    view: LayoutView<'_>,
+    scroll: &ScrollState,
+    viewport_clip: PhysicalRect,
+    clip_radii: &dyn Fn(Piece) -> [f32; 4],
+) -> StackingPlan {
+    let elliptical = |id: Piece| clip_radii(id).map(CornerRadius::circular);
+    build_stacking_plan_with_context(view, scroll, viewport_clip, None, &elliptical, None)
 }
 
 /// Build a stacking plan with per-fragment circular padding-box radii for clips.
@@ -120,8 +140,24 @@ pub fn build_stacking_plan_with_radii(
     viewport_clip: PhysicalRect,
     clip_radii: &dyn Fn(FragmentId) -> [f32; 4],
 ) -> StackingPlan {
-    let elliptical = |id: FragmentId| clip_radii(id).map(CornerRadius::circular);
-    build_stacking_plan_with_context(tree, scroll, viewport_clip, None, &elliptical, None)
+    let piece_radii = |piece: Piece| clip_radii(FragmentId::from(piece));
+    build_stacking_plan_for_view_with_radii(
+        LayoutView::for_paint(tree),
+        scroll,
+        viewport_clip,
+        &piece_radii,
+    )
+}
+
+/// Build a stacking plan preserving elliptical padding-box clip radii.
+pub fn build_stacking_plan_for_view_with_elliptical_radii(
+    view: LayoutView<'_>,
+    scroll: &ScrollState,
+    viewport_clip: PhysicalRect,
+    styles: Option<BoxStyles<'_>>,
+    clip_radii: &dyn Fn(Piece) -> [CornerRadius; 4],
+) -> StackingPlan {
+    build_stacking_plan_with_context(view, scroll, viewport_clip, styles, clip_radii, None)
 }
 
 /// Build a stacking plan preserving elliptical padding-box clip radii.
@@ -132,7 +168,14 @@ pub fn build_stacking_plan_with_elliptical_radii(
     styles: Option<BoxStyles<'_>>,
     clip_radii: &dyn Fn(FragmentId) -> [CornerRadius; 4],
 ) -> StackingPlan {
-    build_stacking_plan_with_context(tree, scroll, viewport_clip, styles, clip_radii, None)
+    let piece_radii = |piece: Piece| clip_radii(FragmentId::from(piece));
+    build_stacking_plan_for_view_with_elliptical_radii(
+        LayoutView::for_paint(tree),
+        scroll,
+        viewport_clip,
+        styles,
+        &piece_radii,
+    )
 }
 
 /// What style facts depend on: the computed style, the fragment flags, and for a pseudo
@@ -183,6 +226,18 @@ pub struct PlanStyleCache {
 }
 
 /// Build a stacking plan while reusing style facts from earlier pages of the same layout.
+pub fn build_stacking_plan_for_view_with_elliptical_radii_cached(
+    view: LayoutView<'_>,
+    scroll: &ScrollState,
+    viewport_clip: PhysicalRect,
+    styles: Option<BoxStyles<'_>>,
+    clip_radii: &dyn Fn(Piece) -> [CornerRadius; 4],
+    cache: &mut PlanStyleCache,
+) -> StackingPlan {
+    build_stacking_plan_with_context(view, scroll, viewport_clip, styles, clip_radii, Some(cache))
+}
+
+/// Build a stacking plan while reusing style facts from earlier pages of the same layout.
 pub fn build_stacking_plan_with_elliptical_radii_cached(
     tree: &FragmentTree,
     scroll: &ScrollState,
@@ -191,19 +246,26 @@ pub fn build_stacking_plan_with_elliptical_radii_cached(
     clip_radii: &dyn Fn(FragmentId) -> [CornerRadius; 4],
     cache: &mut PlanStyleCache,
 ) -> StackingPlan {
-    build_stacking_plan_with_context(tree, scroll, viewport_clip, styles, clip_radii, Some(cache))
+    let piece_radii = |piece: Piece| clip_radii(FragmentId::from(piece));
+    build_stacking_plan_for_view_with_elliptical_radii_cached(
+        LayoutView::for_paint(tree),
+        scroll,
+        viewport_clip,
+        styles,
+        &piece_radii,
+        cache,
+    )
 }
 
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn build_stacking_plan_with_context(
-    tree: &FragmentTree,
+    view: LayoutView<'_>,
     scroll: &ScrollState,
     viewport_clip: PhysicalRect,
     styles: Option<BoxStyles<'_>>,
-    clip_radii: &dyn Fn(FragmentId) -> [CornerRadius; 4],
+    clip_radii: &dyn Fn(Piece) -> [CornerRadius; 4],
     cache: Option<&mut PlanStyleCache>,
 ) -> StackingPlan {
-    let view = LayoutView::for_paint(tree);
     let Some(root) = view.root_piece() else {
         return StackingPlan::default();
     };
@@ -756,7 +818,7 @@ struct PlanBuilder<'a> {
     scroll: &'a ScrollState,
     viewport_clip: PhysicalRect,
     styles: Option<BoxStyles<'a>>,
-    clip_radii: &'a dyn Fn(FragmentId) -> [CornerRadius; 4],
+    clip_radii: &'a dyn Fn(Piece) -> [CornerRadius; 4],
     root: Piece,
     root_origin: PhysicalPoint,
     root_scroll: PhysicalPoint,
@@ -776,7 +838,7 @@ impl<'a> PlanBuilder<'a> {
         scroll: &'a ScrollState,
         viewport_clip: PhysicalRect,
         styles: Option<BoxStyles<'a>>,
-        clip_radii: &'a dyn Fn(FragmentId) -> [CornerRadius; 4],
+        clip_radii: &'a dyn Fn(Piece) -> [CornerRadius; 4],
         root: Piece,
         root_origin: PhysicalPoint,
         root_scroll: PhysicalPoint,
@@ -1220,7 +1282,7 @@ impl<'a> PlanBuilder<'a> {
         let Some(padding_rect) = absolute_padding_rect(self.view, id, origin) else {
             let info = ClipInfo {
                 rect: PhysicalRect::default(),
-                radii: (self.clip_radii)(FragmentId::from(id)),
+                radii: (self.clip_radii)(id),
             };
             scratch.state.set_clip_info(id, info);
             return info;
@@ -1232,7 +1294,7 @@ impl<'a> PlanBuilder<'a> {
             );
             Some(ClipInfo {
                 rect,
-                radii: (self.clip_radii)(FragmentId::from(id)),
+                radii: (self.clip_radii)(id),
             })
         } else {
             None
@@ -1246,7 +1308,7 @@ impl<'a> PlanBuilder<'a> {
             (None, Some(legacy)) => legacy,
             (None, None) => ClipInfo {
                 rect: padding_rect,
-                radii: (self.clip_radii)(FragmentId::from(id)),
+                radii: (self.clip_radii)(id),
             },
         };
         scratch.state.set_clip_info(id, info);
@@ -1306,7 +1368,7 @@ impl<'a> PlanBuilder<'a> {
         let outline_base = scratch.outline_entries.len();
         if visible {
             let entry = PaintEntry {
-                fragment_id: FragmentId::from(id),
+                piece: id,
                 abs_origin: origin,
                 clip_rect: entry_clip.map(|info| info.rect),
                 clip_radii: entry_clip.map_or([CornerRadius::ZERO; 4], |info| info.radii),
@@ -1403,6 +1465,7 @@ impl<'a> PlanBuilder<'a> {
             index.visit_rev(top, bottom, |id| push(id, pending));
             return;
         }
+        // Fragment child index is keyed by FragmentId; record views need a piece-keyed index.
         if let Some(index) = self.view.child_index().get(FragmentId::from(parent_id)) {
             let view = self.view;
             index.visit_rev(top, bottom, |id| push(view.piece(id), pending));
@@ -1818,7 +1881,7 @@ impl<'a> PlanBuilder<'a> {
         entry: PaintEntry,
         scratch: &mut PlanScratch,
     ) {
-        let id = self.view.piece(entry.fragment_id);
+        let id = entry.piece;
         let head = self.frame_head(id, scratch);
         let extra_clip =
             entry.phase == PaintPhase::ForegroundAndLines && self.view.clips_overflow(id);
@@ -1833,7 +1896,7 @@ impl<'a> PlanBuilder<'a> {
         extra_clip: bool,
         scratch: &mut PlanScratch,
     ) {
-        let id = self.view.piece(entry.fragment_id);
+        let id = entry.piece;
         scratch.state.materialize(head, &mut scratch.frames_scratch);
         let desired_len = scratch.frames_scratch.len() + usize::from(extra_clip);
         let common = self.common_frame_prefix(&scratch.frames_scratch, id, extra_clip, desired_len);
@@ -1911,7 +1974,7 @@ impl<'a> PlanBuilder<'a> {
         if entry.phase == PaintPhase::ForegroundAndLines {
             return;
         }
-        let id = self.view.piece(entry.fragment_id);
+        let id = entry.piece;
         if self.view.border_box(id).is_none() {
             return;
         }
@@ -2010,7 +2073,7 @@ impl<'a> PlanBuilder<'a> {
             FrameSpec::Effect(fragment_id) => {
                 let abs_origin = self.origin_for(fragment_id, scratch);
                 ScopeMarkerKind::BeginEffectScope {
-                    fragment_id: FragmentId::from(fragment_id),
+                    piece: fragment_id,
                     abs_origin,
                     node_id: None,
                     border_rect: None,
@@ -2037,7 +2100,7 @@ impl<'a> PlanBuilder<'a> {
                     })
                     .map(PhysicalRect::pixel_snapped);
                 ScopeMarkerKind::BeginEffectScope {
-                    fragment_id: FragmentId::from(fragment),
+                    piece: fragment,
                     abs_origin,
                     node_id: Some(node),
                     border_rect,
@@ -2047,7 +2110,7 @@ impl<'a> PlanBuilder<'a> {
                 let origin = self.origin_for(fragment_id, scratch);
                 let info = self.clip_info_for(fragment_id, origin, scratch);
                 ScopeMarkerKind::BeginClip {
-                    fragment_id: FragmentId::from(fragment_id),
+                    piece: fragment_id,
                     rect: info.rect,
                     radii: info.radii,
                 }
@@ -2060,7 +2123,7 @@ impl<'a> PlanBuilder<'a> {
                     None => self.clip_info_for(fragment_id, origin, scratch).rect,
                 };
                 ScopeMarkerKind::BeginClip {
-                    fragment_id: FragmentId::from(fragment_id),
+                    piece: fragment_id,
                     rect,
                     radii: [CornerRadius::ZERO; 4],
                 }
@@ -2076,13 +2139,9 @@ impl<'a> PlanBuilder<'a> {
             | FrameSpec::DomEffect {
                 fragment: fragment_id,
                 ..
-            } => ScopeMarkerKind::EndEffectScope {
-                fragment_id: FragmentId::from(fragment_id),
-            },
+            } => ScopeMarkerKind::EndEffectScope { piece: fragment_id },
             FrameSpec::Clip(fragment_id) | FrameSpec::LegacyClip(fragment_id) => {
-                ScopeMarkerKind::EndClip {
-                    fragment_id: FragmentId::from(fragment_id),
-                }
+                ScopeMarkerKind::EndClip { piece: fragment_id }
             }
         };
         plan.scope_markers.push(ScopeMarker { entry_index, kind });
@@ -2128,7 +2187,7 @@ impl<'a> PlanBuilder<'a> {
 
 fn entry_from_item(item: ContextItem) -> PaintEntry {
     PaintEntry {
-        fragment_id: FragmentId::from(item.id),
+        piece: item.id,
         abs_origin: item.origin,
         clip_rect: item.clip.map(|info| info.rect),
         clip_radii: item.clip.map_or([CornerRadius::ZERO; 4], |info| info.radii),
@@ -2312,7 +2371,10 @@ mod tests {
     }
 
     fn ids(plan: &StackingPlan) -> Vec<FragmentId> {
-        plan.entries.iter().map(|entry| entry.fragment_id).collect()
+        plan.entries
+            .iter()
+            .map(|entry| FragmentId::from(entry.piece))
+            .collect()
     }
 
     fn layout_html(html: &str) -> (Document, wave_layout::LayoutEngine) {
@@ -2386,7 +2448,7 @@ mod tests {
         let entry = plan
             .entries
             .iter()
-            .find(|entry| entry.fragment_id == hoisted)
+            .find(|entry| FragmentId::from(entry.piece) == hoisted)
             .expect("hoisted entry");
         assert_eq!(entry.clip_rect, Some(rect(20.0, 30.0, 100.0, 80.0)));
         assert_eq!(entry.abs_origin.x, 25.0);
@@ -2450,7 +2512,7 @@ mod tests {
         let entries: Vec<_> = plan
             .entries
             .iter()
-            .map(|entry| (entry.fragment_id, entry.phase))
+            .map(|entry| (FragmentId::from(entry.piece), entry.phase))
             .collect();
         assert_eq!(
             entries,
@@ -2478,7 +2540,7 @@ mod tests {
         let entry = plan
             .entries
             .iter()
-            .find(|entry| entry.fragment_id == child_id)
+            .find(|entry| FragmentId::from(entry.piece) == child_id)
             .expect("child entry");
         assert_eq!(entry.abs_origin.y, 30.0);
     }
@@ -2502,12 +2564,12 @@ mod tests {
         let fixed_entry = plan
             .entries
             .iter()
-            .find(|entry| entry.fragment_id == fixed)
+            .find(|entry| FragmentId::from(entry.piece) == fixed)
             .expect("fixed entry");
         let normal_entry = plan
             .entries
             .iter()
-            .find(|entry| entry.fragment_id == normal)
+            .find(|entry| FragmentId::from(entry.piece) == normal)
             .expect("normal entry");
         assert_eq!(fixed_entry.abs_origin.y, 20.0);
         assert_eq!(normal_entry.abs_origin.y, 30.0);
@@ -2534,19 +2596,19 @@ mod tests {
             .collect();
         let begin_clip = markers
             .iter()
-            .position(|kind| matches!(kind, ScopeMarkerKind::BeginClip { fragment_id, .. } if *fragment_id == clipper))
+            .position(|kind| matches!(kind, ScopeMarkerKind::BeginClip { piece, .. } if FragmentId::from(*piece) == clipper))
             .expect("clip begin");
         let begin_effect = markers
             .iter()
-            .position(|kind| matches!(kind, ScopeMarkerKind::BeginEffectScope { fragment_id, .. } if *fragment_id == transformed))
+            .position(|kind| matches!(kind, ScopeMarkerKind::BeginEffectScope { piece, .. } if FragmentId::from(*piece) == transformed))
             .expect("effect begin");
         let end_effect = markers
             .iter()
-            .position(|kind| matches!(kind, ScopeMarkerKind::EndEffectScope { fragment_id } if *fragment_id == transformed))
+            .position(|kind| matches!(kind, ScopeMarkerKind::EndEffectScope { piece } if FragmentId::from(*piece) == transformed))
             .expect("effect end");
         let end_clip = markers
             .iter()
-            .position(|kind| matches!(kind, ScopeMarkerKind::EndClip { fragment_id } if *fragment_id == clipper))
+            .position(|kind| matches!(kind, ScopeMarkerKind::EndClip { piece } if FragmentId::from(*piece) == clipper))
             .expect("clip end");
         assert!(begin_clip < begin_effect);
         assert!(end_effect < end_clip);
@@ -2568,7 +2630,7 @@ mod tests {
         let static_entry = plan
             .entries
             .iter()
-            .find(|entry| entry.fragment_id == static_high)
+            .find(|entry| FragmentId::from(entry.piece) == static_high)
             .expect("static entry");
         assert_eq!(static_entry.z_index, 0);
     }
@@ -2629,13 +2691,13 @@ mod tests {
         let entry = plan
             .entries
             .iter()
-            .find(|entry| entry.fragment_id == inside)
+            .find(|entry| FragmentId::from(entry.piece) == inside)
             .expect("inside entry");
         assert_eq!(entry.clip_radii, radii);
         assert!(plan.scope_markers.iter().any(|marker| matches!(
             marker.kind,
-            ScopeMarkerKind::BeginClip { fragment_id, radii: marker_radii, .. }
-                if fragment_id == clipper && marker_radii == radii
+            ScopeMarkerKind::BeginClip { piece, radii: marker_radii, .. }
+                if FragmentId::from(*piece) == clipper && marker_radii == radii
         )));
     }
 
@@ -2691,7 +2753,8 @@ mod tests {
             .entries
             .iter()
             .find(|entry| {
-                entry.fragment_id == block && entry.phase == PaintPhase::ForegroundAndLines
+                FragmentId::from(entry.piece) == block
+                    && entry.phase == PaintPhase::ForegroundAndLines
             })
             .expect("foreground entry");
         assert_eq!(foreground.clip_rect, Some(rect(10.0, 10.0, 60.0, 30.0)));
@@ -2721,7 +2784,7 @@ mod tests {
         let child_entry = plan
             .entries
             .iter()
-            .position(|entry| entry.fragment_id != layout.fragments().root().unwrap())
+            .position(|entry| FragmentId::from(entry.piece) != layout.fragments().root().unwrap())
             .expect("child entry");
         let end_scope = plan
             .scope_markers
@@ -2754,26 +2817,26 @@ mod tests {
         let abs_index = plan
             .entries
             .iter()
-            .position(|entry| entry.fragment_id == abs_fragment)
+            .position(|entry| FragmentId::from(entry.piece) == abs_fragment)
             .expect("abs entry");
         let opacity_begin = plan
             .scope_markers
             .iter()
             .position(|marker| {
-                matches!(marker.kind, ScopeMarkerKind::BeginEffectScope { fragment_id, .. }
-                    if fragment_id != abs_fragment)
+                matches!(marker.kind, ScopeMarkerKind::BeginEffectScope { piece, .. }
+                    if FragmentId::from(piece) != abs_fragment)
             })
             .expect("opacity scope begin");
         let opacity_fragment = match plan.scope_markers[opacity_begin].kind {
-            ScopeMarkerKind::BeginEffectScope { fragment_id, .. } => fragment_id,
+            ScopeMarkerKind::BeginEffectScope { piece, .. } => FragmentId::from(piece),
             _ => unreachable!(),
         };
         let opacity_end = plan
             .scope_markers
             .iter()
             .position(|marker| {
-                matches!(marker.kind, ScopeMarkerKind::EndEffectScope { fragment_id }
-                    if fragment_id == opacity_fragment)
+                matches!(marker.kind, ScopeMarkerKind::EndEffectScope { piece }
+                    if FragmentId::from(piece) == opacity_fragment)
             })
             .expect("opacity scope end");
         let begin_index = plan.scope_markers[opacity_begin].entry_index as usize;
@@ -2838,14 +2901,14 @@ mod tests {
         assert!(
             plan.entries
                 .iter()
-                .any(|entry| entry.fragment_id == shadow_fragment),
+                .any(|entry| FragmentId::from(entry.piece) == shadow_fragment),
             "offscreen shadow reaching viewport must not be culled"
         );
         assert!(
             !plan
                 .entries
                 .iter()
-                .any(|entry| entry.fragment_id == plain_fragment),
+                .any(|entry| FragmentId::from(entry.piece) == plain_fragment),
             "plain offscreen fragment is still culled"
         );
     }

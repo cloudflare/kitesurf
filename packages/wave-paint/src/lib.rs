@@ -523,7 +523,7 @@ impl PaintSink for NullSink {
 /// Default cap on simultaneously active effect layers.
 pub(crate) const DEFAULT_MAX_LAYERS: u32 = 128;
 
-/// Top-level paint coordinator over a laid-out `FragmentTree`.
+/// Top-level paint coordinator over a laid-out `LayoutView`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DisplayListBuilder {
     pub max_layers: u32,
@@ -557,7 +557,25 @@ impl DisplayListBuilder {
         viewport_clip: PhysicalRect,
         sink: &mut S,
     ) -> stacking::StackingPlan {
-        self.paint_document_with_resources(doc, fragments, scroll, viewport_clip, sink, None)
+        self.paint_view(
+            doc,
+            LayoutView::for_paint(fragments),
+            scroll,
+            viewport_clip,
+            sink,
+        )
+    }
+
+    /// Paint a laid-out `LayoutView` into `sink` in CSS Appendix E stacking order.
+    pub fn paint_view<S: PaintSink>(
+        &mut self,
+        doc: &Document,
+        view: LayoutView<'_>,
+        scroll: &wave_layout::query::ScrollState,
+        viewport_clip: PhysicalRect,
+        sink: &mut S,
+    ) -> stacking::StackingPlan {
+        self.paint_view_with_resources(doc, view, scroll, viewport_clip, sink, None)
     }
 
     /// Paint with host-supplied resources for replaced elements and backgrounds.
@@ -572,7 +590,29 @@ impl DisplayListBuilder {
         sink: &mut S,
         resources: Option<&dyn PaintResourceProvider>,
     ) -> stacking::StackingPlan {
-        self.paint_document_impl(doc, fragments, scroll, viewport_clip, sink, resources, None)
+        self.paint_view_with_resources(
+            doc,
+            LayoutView::for_paint(fragments),
+            scroll,
+            viewport_clip,
+            sink,
+            resources,
+        )
+    }
+
+    /// Paint a `LayoutView` with host-supplied resources for replaced elements and backgrounds.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    pub fn paint_view_with_resources<S: PaintSink>(
+        &mut self,
+        doc: &Document,
+        view: LayoutView<'_>,
+        scroll: &wave_layout::query::ScrollState,
+        viewport_clip: PhysicalRect,
+        sink: &mut S,
+        resources: Option<&dyn PaintResourceProvider>,
+    ) -> stacking::StackingPlan {
+        self.paint_view_impl(doc, view, scroll, viewport_clip, sink, resources, None)
     }
 
     /// Paint with host-supplied resources, reusing style facts kept across the pages of a print.
@@ -587,9 +627,32 @@ impl DisplayListBuilder {
         resources: Option<&dyn PaintResourceProvider>,
         cache: &mut stacking::PlanStyleCache,
     ) -> stacking::StackingPlan {
-        self.paint_document_impl(
+        self.paint_view_with_resources_cached(
             doc,
-            fragments,
+            LayoutView::for_paint(fragments),
+            scroll,
+            viewport_clip,
+            sink,
+            resources,
+            cache,
+        )
+    }
+
+    /// Paint a `LayoutView` with host-supplied resources, reusing style facts across pages.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_view_with_resources_cached<S: PaintSink>(
+        &mut self,
+        doc: &Document,
+        view: LayoutView<'_>,
+        scroll: &wave_layout::query::ScrollState,
+        viewport_clip: PhysicalRect,
+        sink: &mut S,
+        resources: Option<&dyn PaintResourceProvider>,
+        cache: &mut stacking::PlanStyleCache,
+    ) -> stacking::StackingPlan {
+        self.paint_view_impl(
+            doc,
+            view,
             scroll,
             viewport_clip,
             sink,
@@ -600,10 +663,10 @@ impl DisplayListBuilder {
 
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    fn paint_document_impl<S: PaintSink>(
+    fn paint_view_impl<S: PaintSink>(
         &mut self,
         doc: &Document,
-        fragments: &FragmentTree,
+        view: LayoutView<'_>,
         scroll: &wave_layout::query::ScrollState,
         viewport_clip: PhysicalRect,
         sink: &mut S,
@@ -611,9 +674,7 @@ impl DisplayListBuilder {
         cache: Option<&mut stacking::PlanStyleCache>,
     ) -> stacking::StackingPlan {
         let styles = BoxStyles::new(doc, resources);
-        let view = LayoutView::for_paint(fragments);
-        let clip_radii = |id: wave_layout::FragmentId| -> [borders_shadows::CornerRadius; 4] {
-            let piece = view.piece(id);
+        let clip_radii = |piece: Piece| -> [borders_shadows::CornerRadius; 4] {
             let radii = view.border_box(piece).and_then(|Rounded(border)| {
                 styles.with_style(view, piece, |cv| {
                     style_extract::padding_clip_elliptical_radii(cv, border)
@@ -625,16 +686,16 @@ impl DisplayListBuilder {
             view.scroll_offset_in(scroll, root)
         });
         let plan = match cache {
-            Some(cache) => stacking::build_stacking_plan_with_elliptical_radii_cached(
-                fragments,
+            Some(cache) => stacking::build_stacking_plan_for_view_with_elliptical_radii_cached(
+                view,
                 scroll,
                 viewport_clip,
                 Some(styles),
                 &clip_radii,
                 cache,
             ),
-            None => stacking::build_stacking_plan_with_elliptical_radii(
-                fragments,
+            None => stacking::build_stacking_plan_for_view_with_elliptical_radii(
+                view,
                 scroll,
                 viewport_clip,
                 Some(styles),
@@ -654,10 +715,10 @@ impl DisplayListBuilder {
                 .iter()
                 .find_map(|marker| match marker.kind {
                     stacking::ScopeMarkerKind::BeginEffectScope {
-                        fragment_id,
+                        piece,
                         node_id: None,
                         ..
-                    } if view.piece(fragment_id) == fragment => Some(marker.entry_index as usize),
+                    } if piece == fragment => Some(marker.entry_index as usize),
                     _ => None,
                 })
         });
@@ -718,7 +779,7 @@ impl DisplayListBuilder {
             if suppressed_depth > 0 {
                 continue;
             }
-            let piece = view.piece(entry.fragment_id);
+            let piece = entry.piece;
             let Some(Rounded(border)) = view.border_box(piece) else {
                 continue;
             };
@@ -838,7 +899,7 @@ fn apply_scope_marker<S: PaintSink>(
 ) {
     match marker.kind {
         stacking::ScopeMarkerKind::BeginEffectScope {
-            fragment_id,
+            piece,
             abs_origin,
             node_id,
             border_rect,
@@ -851,7 +912,7 @@ fn apply_scope_marker<S: PaintSink>(
             match begin_effect_scope(
                 styles,
                 view,
-                view.piece(fragment_id),
+                piece,
                 abs_origin,
                 node_id,
                 border_rect,
