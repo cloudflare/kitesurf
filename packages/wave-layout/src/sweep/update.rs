@@ -290,7 +290,18 @@ pub(super) fn apply<'a>(
 ) -> Outcome {
     if super::child_edit::wanted(marks) {
         if let Some(layout) = layout {
-            return super::child_edit::apply(records, doc, styles, finder, marks, layout);
+            match super::child_edit::apply(records, doc, styles, finder, marks, layout) {
+                Outcome::Covered => return Outcome::Covered,
+                Outcome::NotCovered(reason) => {
+                    let text_only = marks
+                        .bytes
+                        .get(marks.roots[0] as usize)
+                        .is_some_and(|&byte| byte == TEXT);
+                    if !text_only {
+                        return Outcome::NotCovered(reason);
+                    }
+                }
+            }
         }
     }
     let collected = match collect(records, doc, styles, finder, marks, live) {
@@ -694,7 +705,7 @@ pub(super) fn content_width(
         let record = records.blocks.get(id).ok_or("records")?;
         let el = doc.element(record.node).ok_or("records")?;
         let style = styles.of(el).ok_or("records")?;
-        let used = resolve_in(
+        let mut used = resolve_in(
             &styles.get(style).style,
             basis.max(0.0),
             None,
@@ -738,7 +749,10 @@ pub(super) fn content_width(
         }
         if id == index {
             if (used.width + used.edges_x).to_bits() != block.width.to_bits() {
-                return Err("width");
+                if !styles.get(style).style.width.is_auto() {
+                    return Err("width");
+                }
+                used.width = (block.width - used.edges_x).max(0.0);
             }
             return Ok((used.width, used, flex));
         }

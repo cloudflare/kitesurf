@@ -64,7 +64,7 @@ pub fn build_marks(
     dirty::build(
         doc,
         &mut styles,
-        records.blocks.len(),
+        records,
         |node| index_of.get(&node).copied(),
         options,
         emptied,

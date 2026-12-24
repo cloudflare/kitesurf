@@ -29,7 +29,7 @@ pub(super) fn wanted(marks: &Marks) -> bool {
         && marks
             .bytes
             .get(*root as usize)
-            .is_some_and(|&byte| byte & (DIRTY | CHILDREN) != 0)
+            .is_some_and(|&byte| byte & (DIRTY | TEXT | CHILDREN) != 0)
 }
 
 enum Attempt {
@@ -137,9 +137,7 @@ fn attempt<'a>(
         return Err("generated");
     }
     update::check_ancestors(doc, styles, block.node)?;
-    if flex {
-        return Err("width");
-    }
+    let _ = flex;
     let old_end = block.end;
     let local_old = records.extract(root..old_end)?;
     let local_marks = marks.local(root, old_end);
@@ -175,25 +173,26 @@ fn attempt<'a>(
     let same = |a: f32, b: f32| a.to_bits() == b.to_bits();
     if !same(new_root.width, block.width)
         || !same(new_root.margin_top, block.margin_top)
-        || !same(new_root.margin_bottom, block.margin_bottom)
-        || !same(new_root.first_baseline, block.first_baseline)
-        || !same(new_root.last_baseline, block.last_baseline)
-        || !same(new_root.reach_top, block.reach_top)
-        || !same(new_root.reach_bottom, block.reach_bottom)
         || new_root.flags != block.flags
         || new_root.key != block.key
     {
         return Ok(Attempt::Lift);
     }
-    let patches = if same(new_root.height, block.height) {
-        None
-    } else {
+    let moved = !same(new_root.height, block.height)
+        || !same(new_root.margin_bottom, block.margin_bottom)
+        || !same(new_root.first_baseline, block.first_baseline)
+        || !same(new_root.last_baseline, block.last_baseline)
+        || !same(new_root.reach_top, block.reach_top)
+        || !same(new_root.reach_bottom, block.reach_bottom);
+    let patches = if moved {
         if block.parent == NO_RECORD {
             return Err("root");
         }
         Some(shift::propagate_block(
             records, doc, styles, root, &new_root,
         )?)
+    } else {
+        None
     };
     if let Some(patches) = patches {
         update::write_patches(records, patches);

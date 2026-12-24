@@ -10,6 +10,7 @@ use wave_dom::{Damage, Document, NodeId};
 use super::generated::GeneratedText;
 use super::record::CounterPieces;
 use super::styles::Styles;
+use super::walk::Records;
 use crate::dirty_nodes::DirtyNodes;
 
 /// The element's own style or the style around a box without one changed.
@@ -185,7 +186,7 @@ fn mark_counters(
 pub(super) fn build(
     doc: &Document,
     styles: &mut Styles<'_>,
-    records: u32,
+    records: &Records,
     index_of: impl Fn(NodeId) -> Option<u32>,
     options: u8,
     emptied: Option<&[NodeId]>,
@@ -193,7 +194,8 @@ pub(super) fn build(
     counter_pieces: &CounterPieces,
     out: &mut Marks,
 ) {
-    out.reset(records);
+    let record_count = records.blocks.len();
+    out.reset(record_count);
     let changes = doc.child_changes();
     let damage = doc.damage();
     let emptied_unknown = emptied.is_none();
@@ -209,20 +211,33 @@ pub(super) fn build(
         for byte in &mut out.bytes {
             *byte |= DIRTY;
         }
-        if records > 0 {
+        if record_count > 0 {
             out.roots.push(0);
         }
         return;
     }
+    let is_child_edit = changes.is_some() || !emptied.is_empty();
     let dirty = DirtyNodes::of(doc);
     for &node in dirty.nodes() {
         if dirty.is_text(node) {
             out.mark_node(doc, node, TEXT, &index_of);
         } else {
-            if let Some(element) = doc.element(node) {
-                let _ = styles.of(element);
+            let style = doc.element(node).and_then(|element| styles.of(element));
+            let changed = match (index_of(node), style) {
+                (Some(index), Some(style_id)) => {
+                    let hash = styles.get(style_id).hash;
+                    let old = records
+                        .blocks
+                        .get(index)
+                        .map(|block| block.key[0] as u64 | ((block.key[1] as u64) << 32));
+                    old != Some(hash)
+                }
+                (Some(_), None) => true,
+                (None, _) => !is_child_edit,
+            };
+            if changed {
+                out.mark_node(doc, node, DIRTY, &index_of);
             }
-            out.mark_node(doc, node, DIRTY, &index_of);
         }
     }
     if let Some(changes) = changes {

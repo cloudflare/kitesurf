@@ -29,6 +29,7 @@ struct ChainInfo {
     style_flags: u8,
 }
 
+#[derive(Clone, Copy)]
 enum Change<'a> {
     Paragraph(&'a ChangedParagraph),
     Block(&'a BlockRecord),
@@ -97,12 +98,20 @@ fn propagate_change<'d>(
     }
     let mut patches = Patches::default();
     let mut child: Option<BlockRecord> = None;
-    for pos in (0..infos.len()).rev() {
-        let change = if pos + 1 == infos.len() {
-            match change {
-                Change::Paragraph(changed) => Change::Paragraph(changed),
-                Change::Block(changed) => Change::Block(changed),
-            }
+    let is_block = matches!(change, Change::Block(_));
+    let first = if is_block {
+        infos.len().checked_sub(2).ok_or("root")?
+    } else {
+        infos.len().checked_sub(1).ok_or("root")?
+    };
+    for pos in (0..=first).rev() {
+        let is_changed = if is_block {
+            pos + 2 == infos.len()
+        } else {
+            pos + 1 == infos.len()
+        };
+        let step = if is_changed {
+            change
         } else {
             Change::Block(child.as_ref().ok_or("records")?)
         };
@@ -112,7 +121,7 @@ fn propagate_change<'d>(
             styles,
             &infos,
             pos,
-            change,
+            step,
             &paragraphs[pos],
             &mut patches,
         )?);
@@ -404,8 +413,13 @@ impl Replay<'_, '_> {
             Change::Block(c) if index == child => *c,
             _ => old_rec,
         };
+        let (new_margin_top, new_margin_bottom) = if changed {
+            (new.margin_top, new.margin_bottom)
+        } else {
+            (old_rec.margin_top, old_rec.margin_bottom)
+        };
         let old_placed = self.place(self.old, old_rec.margin_top);
-        let new_placed = self.place(self.new, old_rec.margin_top);
+        let new_placed = self.place(self.new, new_margin_top);
         let edge = self.info.used.edge_top;
         let shift = self.block_shift(index, &old_rec, edge, old_placed)?;
         let (old_y, new_y) = ((edge + old_placed) + shift, (edge + new_placed) + shift);
@@ -426,12 +440,11 @@ impl Replay<'_, '_> {
                 },
             ));
         }
-        let mb = Strut::of(old_rec.margin_bottom);
         self.old.cursor = old_placed + old_rec.height.max(0.0);
-        self.old.pending = mb;
+        self.old.pending = Strut::of(old_rec.margin_bottom);
         self.old.top_open = false;
         self.new.cursor = new_placed + new.height.max(0.0);
-        self.new.pending = mb;
+        self.new.pending = Strut::of(new_margin_bottom);
         self.new.top_open = false;
         self.note_reach(
             old_y + old_rec.reach_top,
@@ -637,9 +650,6 @@ impl Replay<'_, '_> {
             return Err("layout");
         }
         let new = ending(used, bfc, self.new.cursor, self.new.pending);
-        if new.margin_bottom.to_bits() != self.block.margin_bottom.to_bits() {
-            return Err("margin");
-        }
         if new.content.to_bits() != new.auto_content.to_bits() {
             return Err("heightLimit");
         }
@@ -647,6 +657,7 @@ impl Replay<'_, '_> {
         check_positioned(self.records, self.patches, &self.auto_top, self.info.id)?;
         let result = BlockRecord {
             height: new.height,
+            margin_bottom: new.margin_bottom,
             first_baseline: first,
             last_baseline: last,
             reach_top: self.new_reach.0,
