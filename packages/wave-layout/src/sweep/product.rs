@@ -17,7 +17,7 @@ use wave_text::TextContext;
 use super::dirty::{self, Marks};
 use super::flat;
 use super::generated::{HAS_AFTER, HAS_BEFORE};
-use super::island::{preorder, BoxIdentity, Islands, NodeBoxes, OldLayout};
+use super::island::{preorder, BoxIdentity, Islands, KeepBand, NodeBoxes, OldLayout};
 use super::kept::Kept;
 use super::probe::{marked_below, NodeLookup};
 use super::record::{
@@ -316,6 +316,12 @@ impl LayoutEngine {
             layout.widths = WordWidths::default();
         }
         layout.styles = cache;
+        let keep = KeepBand::new(
+            self.inline_eviction_disabled,
+            doc.is_print_media(),
+            viewport.height,
+            self.inline_keep_extent,
+        );
         let root = self.write_fragments(
             doc,
             text,
@@ -324,6 +330,7 @@ impl LayoutEngine {
             &layout.box_ids,
             &mut scratch,
             &missing,
+            keep,
         )?;
         drop(missing);
         scratch.trim();
@@ -386,6 +393,7 @@ impl LayoutEngine {
         box_ids: &NodeBoxes,
         scratch: &mut FragScratch,
         missing: &[Option<Arc<BoxStyle>>],
+        keep: KeepBand,
     ) -> Result<FragmentId, String> {
         self.fragments
             .reserve_fragments(records.blocks.len() as usize);
@@ -417,7 +425,7 @@ impl LayoutEngine {
                 let stored = leaf_space_for(records, boxes, id, block)
                     .map(|(leaf, space)| (leaf, space.clone()));
                 if stored.is_some() || block.flags & RECORD_ISLAND != 0 {
-                    let (leaf_box, space) = match stored {
+                    let (leaf_box, mut space) = match stored {
                         Some(entry) => entry,
                         None => {
                             let box_id =
@@ -433,6 +441,7 @@ impl LayoutEngine {
                             )
                         }
                     };
+                    keep.place(&mut space, record_y(records, id));
                     let leaf_box = split_leaf_box(boxes, &scratch.splits, leaf_box);
                     let frag = ctx.layout(leaf_box, &space);
                     ctx.oof_candidates.clear();
@@ -939,6 +948,19 @@ fn parent_width(block: &BlockRecord, widths: &[f32]) -> Option<f32> {
         return None;
     }
     widths.get(block.parent as usize).copied()
+}
+
+/// The document block offset of a record, summing the parent-relative y of its chain.
+fn record_y(records: &Records, mut id: u32) -> f32 {
+    let mut y = 0.0;
+    while let Some(block) = records.blocks.get(id) {
+        y += block.y;
+        if block.parent == NO_RECORD {
+            break;
+        }
+        id = block.parent;
+    }
+    y
 }
 
 fn paragraph_slice<'a>(para_start: &[u32], para_list: &'a [u32], block: u32) -> &'a [u32] {

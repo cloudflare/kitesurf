@@ -10,6 +10,7 @@ use wave_dom::{Document, NodeId};
 
 use super::flow::Strut;
 use crate::box_tree::BoxTree;
+use crate::context::ConstraintSpace;
 use crate::fragment::FragmentTree;
 use crate::geometry::PhysicalRect;
 use crate::BoxId;
@@ -267,6 +268,42 @@ impl Island {
             first_baseline: fragment.first_baseline().unwrap_or(f32::NAN),
             last_baseline: fragment.last_baseline().unwrap_or(f32::NAN),
         })
+    }
+}
+
+/// The document rows where old-engine islands keep their shaped lines.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct KeepBand {
+    band: (f32, f32),
+    extent: Option<(f32, f32)>,
+}
+
+impl KeepBand {
+    /// All rows stay shaped for print, PDF and when eviction is off.
+    pub(super) fn new(
+        disabled: bool,
+        print_media: bool,
+        viewport_height: f32,
+        extent: Option<(f32, f32)>,
+    ) -> Self {
+        if disabled || print_media {
+            return Self {
+                band: (f32::NEG_INFINITY, f32::INFINITY),
+                extent: None,
+            };
+        }
+        let vh = viewport_height.max(1.0);
+        Self {
+            band: (-2.0 * vh, 3.0 * vh),
+            extent,
+        }
+    }
+
+    /// Put the band at `y`, the box's document block offset, so far lines can be evicted.
+    pub(super) fn place(&self, space: &mut ConstraintSpace, y: f32) {
+        space.keep_inline_band = self.band;
+        space.keep_inline_extent = self.extent;
+        space.abs_block_y = y;
     }
 }
 
