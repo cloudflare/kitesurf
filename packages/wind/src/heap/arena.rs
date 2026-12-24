@@ -527,6 +527,13 @@ impl<T: BufferBytes> Arena<T> {
         self.bytes
     }
 
+    /// Returns the slot and owned buffer bytes for one live raw index.
+    /// Used by non-destructive heap accounting without mutating arena marks.
+    pub(crate) fn slot_held_bytes(&self, raw: u32) -> usize {
+        self.get_raw(raw)
+            .map_or(0, |value| value.buffer_bytes() + Self::SLOT_BYTES)
+    }
+
     /// Returns the tracked buffer bytes of every live slot.
     pub fn buffer_bytes(&self) -> usize {
         let slots = self.live_len() * Self::SLOT_BYTES;

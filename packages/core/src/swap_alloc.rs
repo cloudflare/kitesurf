@@ -508,3 +508,35 @@ pub fn stats_json() -> String {
     out.push('}');
     out
 }
+
+#[cfg(shipped_allocator)]
+mod gc_probe_hook {
+    use super::{LIVE, PEAK, Relaxed, wasm_memory_bytes};
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = console)]
+        fn log(text: &str);
+        #[wasm_bindgen(js_namespace = process, js_name = on)]
+        fn on_process(event: &str, listener: &JsValue);
+    }
+
+    fn alloc_stats() -> (usize, usize, usize) {
+        (LIVE.load(Relaxed), PEAK.load(Relaxed), wasm_memory_bytes())
+    }
+
+    /// Registers the allocator probe and prints compile/GC lines when the benchmark exits.
+    /// Only compiled into the zoo harness (`--cfg=shipped_allocator`), never into `core`.
+    #[wasm_bindgen(start)]
+    pub fn start_gc_probe() {
+        wind::vm::gc_probe::install_alloc_probe(alloc_stats);
+        let print = Closure::<dyn Fn()>::own_aborting(|| {
+            let text = wind::vm::gc_probe::report();
+            if !text.is_empty() {
+                log(&text);
+            }
+        });
+        on_process("exit", &print.into_js_value());
+    }
+}

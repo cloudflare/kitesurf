@@ -41,6 +41,8 @@ impl Vm {
     }
 
     pub(crate) fn collect_young(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
+        let before =
+            (!self.installing_builtins).then(|| super::gc_probe::GcBefore::capture(self, false));
         host.before_gc(self);
         self.drop_unused_registers();
         let mut roots = Vec::new();
@@ -63,6 +65,10 @@ impl Vm {
             add(value);
         });
         self.chunks.constants_are_marked();
-        crate::gc::collect_young(&mut self.heap, &roots, host)
+        let stats = crate::gc::collect_young(&mut self.heap, &roots, host);
+        if let Some(before) = before {
+            before.finish(self, stats.chunks_freed);
+        }
+        stats
     }
 }

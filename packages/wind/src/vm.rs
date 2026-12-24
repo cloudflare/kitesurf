@@ -22,6 +22,7 @@ pub(crate) mod cold_ops;
 pub(crate) use cold_ops::define_on_window;
 pub(crate) use cold_ops::sync_global_definition;
 mod code;
+pub mod gc_probe;
 #[macro_use]
 mod compare_jumps;
 mod indexed_ops;

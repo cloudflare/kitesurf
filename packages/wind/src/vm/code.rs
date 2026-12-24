@@ -25,6 +25,8 @@ impl Vm {
     /// Does so because an embedder `asked`, or because it is due. The builtins are not complete
     /// while they are installed, so nothing is known about their code until then.
     pub(super) fn collect_all(&mut self, host: &mut dyn HostHooks<Vm>, asked: bool) -> GcStats {
+        let before =
+            (!self.installing_builtins).then(|| super::gc_probe::GcBefore::capture(self, true));
         host.before_gc(self);
         self.source_tables.drop_unused();
         self.drop_unused_registers();
@@ -46,6 +48,9 @@ impl Vm {
         if stats.chunks_freed > 0 {
             self.private_names.forget_freed_code(&self.chunks);
         }
+        if let Some(before) = before {
+            before.finish(self, stats.chunks_freed);
+        }
         stats
     }
 
@@ -65,16 +70,30 @@ impl Vm {
         let live = self.heap.live_bytes();
         let owned = live.saturating_sub(self.heap.external.bytes());
         let compile = source_bytes.saturating_mul(COMPILE_PRESSURE_FACTOR);
-        if source_bytes >= MIN_PRE_COMPILE_FULL_BYTES
+        let pre_full = source_bytes >= MIN_PRE_COMPILE_FULL_BYTES
             && self.chunks.page_bytes() >= MIN_PRE_COMPILE_FULL_BYTES
             && self.heap.may_collect_before_compile(owned)
-            && live.saturating_add(compile) >= self.heap.full_gc_threshold()
-        {
+            && live.saturating_add(compile) >= self.heap.full_gc_threshold();
+        let due = live >= self.heap.gc_threshold();
+        let action = if pre_full {
+            "pre_full"
+        } else if due && self.heap.wants_full_collection() {
+            "due_full"
+        } else if due {
+            "due_young"
+        } else {
+            "none"
+        };
+        super::gc_probe::note_compile(self, source_bytes, action);
+        if pre_full {
+            let _guard = super::gc_probe::SiteGuard::enter("pre_full");
             self.collect_all(host, false);
             self.heap.note_pre_compile_collection(live);
+            super::gc_probe::update_last_compile_after(self.heap.compile_after());
             return;
         }
-        if live >= self.heap.gc_threshold() {
+        if due {
+            let _guard = super::gc_probe::SiteGuard::enter("due_compile");
             self.collect_due(host);
         }
     }

@@ -14,8 +14,8 @@ use super::parts::clip;
 use super::{
     ArgumentsData, ArrayBufferData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_TRACE,
     FinalizationRegistryData, GeneratorData, Heap, MapData, NativeSlots, ObjHeader, ObjectKind,
-    PromiseData, ProxyData, RegExpData, SetData, StackTraceData, SymbolData, TypedArrayData,
-    UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
+    PAGE_SHIFT, PromiseData, ProxyData, RegExpData, SetData, SlabClass, StackTraceData, SymbolData,
+    TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
 };
 use crate::gc::Work;
 use crate::shape::DictObject;
@@ -449,6 +449,49 @@ impl Heap {
         }
         let payload = payload_index(header);
         with_payload_arena!([&mut] self, header, |arena| { arena.free_raw(payload); }, else {});
+    }
+
+    /// Returns all heap bytes owned by one live object, excluding shared closure payloads.
+    /// Mirrors `free_slots` and `sweep_page` so dry-run full marking matches `live_bytes`.
+    pub(crate) fn object_owned_bytes(&self, id: ObjectId, header: &ObjHeader) -> usize {
+        let page = (id.raw() >> PAGE_SHIFT) as usize;
+        let mut bytes = self
+            .page_class
+            .get(page)
+            .copied()
+            .and_then(SlabClass::from_u8)
+            .map_or(0, |class| class.cell_bytes() as usize);
+        if let Some(elements) = header.elements {
+            bytes += self.elements.slots.slot_held_bytes(elements.raw());
+        }
+        if let Some(dict) = self.dict_of(header) {
+            bytes += self.dicts.slot_held_bytes(dict.raw());
+        } else if let Some(buffer) = self.overflow_of(header) {
+            bytes += buffer.room() * 8;
+        }
+        if let Some(slot) = self.stack_trace_of(id, header) {
+            bytes += self.stack_traces.slot_held_bytes(slot);
+        }
+        let payload = payload_index(header);
+        if header.kind != ObjectKind::Closure {
+            bytes += with_payload_arena!(
+                [&] self, header, |arena| arena.slot_held_bytes(payload), else 0
+            );
+        }
+        bytes += self.external_object_bytes(header.kind, payload);
+        bytes
+    }
+
+    fn external_object_bytes(&self, kind: ObjectKind, payload: u32) -> usize {
+        match kind {
+            ObjectKind::ArrayBuffer => self
+                .external
+                .buffer(payload)
+                .map_or(0, |buf| 32 + buf.len as usize),
+            ObjectKind::TypedArray => usize::from(self.external.view(payload).is_some()) * 32,
+            ObjectKind::Host => 64,
+            _ => 0,
+        }
     }
 
     fn stack_trace_of(&self, id: ObjectId, header: &ObjHeader) -> Option<u32> {

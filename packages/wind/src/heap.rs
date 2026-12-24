@@ -464,6 +464,13 @@ impl Heap {
         owned >= self.pace.compile_after()
     }
 
+    /// Returns the current owned-byte backoff floor for pre-compile full collections.
+    /// Exposed for the temporary compile/GC counting probe.
+    #[inline(always)]
+    pub(crate) fn compile_after(&self) -> usize {
+        self.pace.compile_after()
+    }
+
     /// Backs off pre-compile full collections when the one just run freed less than one eighth.
     /// Leaves `compile_after` clear otherwise so repeated dead scripts keep collecting promptly.
     pub(crate) fn note_pre_compile_collection(&mut self, before: usize) {
