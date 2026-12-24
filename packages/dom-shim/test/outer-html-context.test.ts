@@ -21,7 +21,10 @@ import { CommentNode, GenericNode, TextNode } from "../src/node-base.js";
 import { elemNs, fragmentIds, resetRegistries } from "../src/registries.js";
 import { setDocumentImpl, setNodeFor, setNodePeek } from "../src/state.js";
 
-const holder = vi.hoisted(() => ({ dom: null as FakeDom | null }));
+const holder = vi.hoisted(() => ({
+  dom: null as FakeDom | null,
+  page: null as DocumentImpl | null,
+}));
 
 vi.mock("../src/state.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/state.js")>();
@@ -29,6 +32,13 @@ vi.mock("../src/state.js", async (importOriginal) => {
     ...actual,
     get dom() {
       return holder.dom;
+    },
+    get windowObj() {
+      return holder.page ? { document: holder.page } : null;
+    },
+    liveWindow: () => {
+      if (!holder.page) throw new TypeError("dom-shim: no window is built");
+      return { document: holder.page };
     },
   };
 });
@@ -302,44 +312,64 @@ class FakeDom {
 
   private parseSimpleMarkup(parentId: number, context: FakeNode, html: string): void {
     const ns = context.namespaceURI ?? HTML_NS;
-    const match = /^<([a-zA-Z0-9-]+)([^>]*)>([\s\S]*)<\/\1>$/.exec(html.trim());
-    if (!match) {
+    const trimmed = html.trim();
+    if (!trimmed.startsWith("<")) {
       if (html.length > 0) this.appendChildNode(parentId, this.createTextNode(html));
       return;
     }
-    const [, rawTag, rawAttrs, inner] = match;
-    const tag = ns === HTML_NS ? rawTag.toLowerCase() : rawTag;
-    // Mirror HTML fragment parsing: table/row tags are stripped outside their table context.
-    const tableCellDropped =
-      ns === HTML_NS && (tag === "td" || tag === "th") && context.localName !== "tr";
-    const tableRowDropped =
-      ns === HTML_NS &&
-      tag === "tr" &&
-      context.localName !== "tbody" &&
-      context.localName !== "thead" &&
-      context.localName !== "tfoot";
-    if (tableCellDropped || tableRowDropped) {
-      const stripped = inner.replace(/<[^>]+>/g, "");
-      if (stripped.length > 0) this.appendChildNode(parentId, this.createTextNode(stripped));
-      return;
-    }
-    const elId = this.createElementNS(ns, tag);
-    for (const attr of rawAttrs.matchAll(/([a-zA-Z0-9-]+)="([^"]*)"/g)) {
-      this.setAttribute(elId, attr[1], attr[2]);
-    }
-    const elNode = this.nodes[elId];
-    if (inner.length > 0 && elNode) {
-      // Handle two adjacent simple children like `<td>2</td><td>3</td>`.
-      const childMatches = Array.from(inner.matchAll(/<([a-zA-Z0-9-]+)([^>]*)>([^<]*)<\/\1>/g));
-      if (childMatches.length > 0 && childMatches.map((m) => m[0]).join("") === inner) {
-        for (const child of childMatches) {
-          this.parseSimpleMarkup(elId, elNode, child[0]);
-        }
-      } else {
-        this.appendChildNode(elId, this.createTextNode(inner));
+    let pos = 0;
+    while (pos < trimmed.length) {
+      const open = trimmed.indexOf("<", pos);
+      if (open < 0) {
+        this.appendChildNode(parentId, this.createTextNode(trimmed.slice(pos)));
+        break;
       }
+      if (open > pos) {
+        this.appendChildNode(parentId, this.createTextNode(trimmed.slice(pos, open)));
+      }
+      const close = trimmed.indexOf(">", open + 1);
+      if (close < 0) {
+        this.appendChildNode(parentId, this.createTextNode(trimmed.slice(open)));
+        break;
+      }
+      const header = trimmed.slice(open + 1, close).trim();
+      const spaceIdx = header.indexOf(" ");
+      const rawTag = spaceIdx < 0 ? header : header.slice(0, spaceIdx);
+      const rawAttrs = spaceIdx < 0 ? "" : header.slice(spaceIdx + 1);
+      const endTag = `</${rawTag}>`;
+      const endIdx = trimmed.indexOf(endTag, close + 1);
+      if (endIdx < 0) {
+        this.appendChildNode(parentId, this.createTextNode(trimmed.slice(open)));
+        break;
+      }
+      const inner = trimmed.slice(close + 1, endIdx);
+      pos = endIdx + endTag.length;
+
+      const tag = ns === HTML_NS ? rawTag.toLowerCase() : rawTag;
+      // Mirror HTML fragment parsing: table/row tags are ignored outside their table context.
+      const tableCellDropped =
+        ns === HTML_NS && (tag === "td" || tag === "th") && context.localName !== "tr";
+      const tableRowDropped =
+        ns === HTML_NS &&
+        tag === "tr" &&
+        context.localName !== "tbody" &&
+        context.localName !== "thead" &&
+        context.localName !== "tfoot";
+      if (tableCellDropped || tableRowDropped) {
+        if (inner.length > 0) this.parseSimpleMarkup(parentId, context, inner);
+        continue;
+      }
+
+      const elId = this.createElementNS(ns, tag);
+      for (const attr of rawAttrs.matchAll(/([a-zA-Z0-9-]+)="([^"]*)"/g)) {
+        this.setAttribute(elId, attr[1], attr[2]);
+      }
+      const elNode = this.nodes[elId];
+      if (inner.length > 0 && elNode) {
+        this.parseSimpleMarkup(elId, elNode, inner);
+      }
+      this.appendChildNode(parentId, elId);
     }
-    this.appendChildNode(parentId, elId);
   }
 
   private push(node: FakeNode): number {
@@ -398,6 +428,7 @@ beforeEach(() => {
   setNodeFor(nodeFor);
   setNodePeek((id) => wrappers.get(id) ?? null);
   page = new DocumentImpl();
+  holder.page = page;
   setDocumentImpl(page);
 });
 
