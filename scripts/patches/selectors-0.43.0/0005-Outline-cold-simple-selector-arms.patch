@@ -1,20 +1,73 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Bernardo Pereira <bpereira@cloudflare.com>
-Date: Thu, 24 Dec 2026 01:01:36 +0000
+Date: Thu, 24 Dec 2026 05:59:08 +0000
 Subject: [PATCH] Outline cold simple-selector arms
 
-Move the Nth, NthOf, Has, Is, Where, Negation, Host, Part, Slotted and AttributeOther arms into a cold helper so matches_simple_selector no longer reserves their shadow-stack frame on every call.
+Move the Nth, NthOf, Has, Is, Where, Negation, Host, Part, Slotted and AttributeOther arms into a cold helper so matches_simple_selector no longer reserves their shadow-stack frame on every call. Also move pseudo-element, namespace and attribute parsing arms out of parse_selector's inlined frame, outline the qualified-name slow path, and split the general combinator walk out of matches_complex_selector_after_compound with cold combinator helpers.
 
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
 ---
- matching.rs | 246 +++++++++++++++++++++++++++++++++++-------------------------
- 1 file changed, 142 insertions(+), 104 deletions(-)
+ matching.rs | 354 +++++++++++++++++++++++++++++++++-------------------
+ parser.rs   | 304 ++++++++++++++++++++++++++------------------
+ 2 files changed, 409 insertions(+), 249 deletions(-)
 
 diff --git a/matching.rs b/matching.rs
-index ae15125..058376d 100644
+index ae15125..5277464 100644
 --- a/matching.rs
 +++ b/matching.rs
-@@ -1022,12 +1022,6 @@ where
+@@ -892,11 +892,30 @@ where
+             };
+             NextElement::new(element, true)
+         },
++        _ => next_element_for_cold_combinator(element, combinator, context),
++    }
++}
++
++#[cold]
++#[inline(never)]
++fn next_element_for_cold_combinator<E>(
++    element: E,
++    combinator: Combinator,
++    context: &MatchingContext<E::Impl>,
++) -> NextElement<E>
++where
++    E: Element,
++{
++    match combinator {
+         Combinator::Part => NextElement::new(host_for_part(element, context), false),
+         Combinator::SlotAssignment => NextElement::new(assigned_slot(element, context), false),
+         Combinator::PseudoElement => {
+             NextElement::new(element.pseudo_element_originating_element(), false)
+         },
++        Combinator::Child
++        | Combinator::Descendant
++        | Combinator::NextSibling
++        | Combinator::LaterSibling => unreachable!("hot combinator routed to the cold helper"),
+     }
+ }
+ 
+@@ -983,20 +1002,6 @@ where
+         rightmost = SubjectOrPseudoElement::No;
+     }
+ 
+-    // Stop matching :visited as soon as we find a link, or a combinator for
+-    // something that isn't an ancestor.
+-    let mut visited_handling = if is_sibling_combinator {
+-        VisitedHandlingMode::AllLinksUnvisited
+-    } else {
+-        context.visited_handling()
+-    };
+-
+-    let candidate_not_found = if is_sibling_combinator {
+-        SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant
+-    } else {
+-        SelectorMatchingResult::NotMatchedGlobally
+-    };
+-
+     let remaining = selector_iter.remaining_slice();
+     let cs = context.classes_and_ids_case_sensitivity();
+ 
+@@ -1022,12 +1027,6 @@ where
              [Component::ID(id)] => {
                  Some(match_single_leftmost(element, combinator, |el| el.has_id(id, cs)))
              },
@@ -27,7 +80,52 @@ index ae15125..058376d 100644
              slice if is_simple_leftmost_compound(slice) => {
                  Some(match_single_leftmost(element, combinator, |el| {
                      matches_simple_leftmost_compound(el, slice, cs)
-@@ -1049,13 +1043,7 @@ where
+@@ -1045,17 +1044,52 @@ where
+         }
+     }
+ 
++    matches_complex_selector_after_compound_slow(
++        selector_iter,
++        element,
++        context,
++        combinator,
++        rightmost,
++        matches_compound_selector,
++    )
++}
++
++/// General combinator walk for left compounds the fast path cannot scan.
++#[inline(never)]
++fn matches_complex_selector_after_compound_slow<E>(
++    selector_iter: SelectorIter<E::Impl>,
++    mut element: E,
++    context: &mut MatchingContext<E::Impl>,
++    combinator: Combinator,
++    rightmost: SubjectOrPseudoElement,
++    matches_compound_selector: KleeneValue,
++) -> SelectorMatchingResult
++where
++    E: Element,
++{
++    let is_sibling_combinator = combinator.is_sibling();
++    // Stop matching :visited as soon as we find a link, or a combinator for
++    // something that isn't an ancestor.
++    let mut visited_handling = if is_sibling_combinator {
++        VisitedHandlingMode::AllLinksUnvisited
++    } else {
++        context.visited_handling()
++    };
++
++    let candidate_not_found = if is_sibling_combinator {
++        SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant
++    } else {
++        SelectorMatchingResult::NotMatchedGlobally
++    };
++
++    let remaining = selector_iter.remaining_slice();
++    let cs = context.classes_and_ids_case_sensitivity();
++
+     // Loop-invariant: the leftmost component that can reject a candidate without recursing.
      let prefilter_first = if matches!(combinator, Combinator::Descendant | Combinator::LaterSibling)
          && matches!(
              remaining.first(),
@@ -42,7 +140,7 @@ index ae15125..058376d 100644
          )
          && (!context.needs_selector_flags() || !next_combinator_is_sibling(remaining))
      {
-@@ -1415,24 +1403,33 @@ fn match_simple_ident<E: Element>(
+@@ -1415,24 +1449,33 @@ fn match_simple_ident<E: Element>(
          Component::Class(ref class) => Some(el.has_class(class, cs)),
          Component::LocalName(ref local_name) => Some(matches_local_name(*el, local_name)),
          Component::ID(ref id) => Some(el.has_id(id, cs)),
@@ -80,7 +178,7 @@ index ae15125..058376d 100644
      }
  }
  
-@@ -1443,15 +1440,41 @@ fn matches_simple_leftmost_compound<E: Element>(
+@@ -1443,15 +1486,41 @@ fn matches_simple_leftmost_compound<E: Element>(
      cs: CaseSensitivity,
  ) -> bool {
      for c in slice {
@@ -126,7 +224,7 @@ index ae15125..058376d 100644
  #[inline]
  fn match_single_leftmost<E, F>(
      element: E,
-@@ -1481,13 +1504,7 @@ where
+@@ -1481,13 +1550,7 @@ where
                      SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant
                  }
              },
@@ -141,7 +239,7 @@ index ae15125..058376d 100644
          },
          Combinator::LaterSibling => {
              let mut cur = element.prev_sibling_element();
-@@ -1509,15 +1526,22 @@ where
+@@ -1509,15 +1572,22 @@ where
              },
              None => SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant,
          },
@@ -169,7 +267,7 @@ index ae15125..058376d 100644
  /// Determines whether the given element matches the given compound selector.
  #[inline]
  pub fn matches_compound_selector<E>(
-@@ -1529,12 +1553,7 @@ pub fn matches_compound_selector<E>(
+@@ -1529,12 +1599,7 @@ pub fn matches_compound_selector<E>(
  where
      E: Element,
  {
@@ -183,7 +281,7 @@ index ae15125..058376d 100644
          return KleeneValue::False;
      }
      // Only quirks mode consults the iterator for the :hover/:active quirk, so the
-@@ -1585,38 +1604,17 @@ where
+@@ -1585,49 +1650,17 @@ where
      E: Element,
  {
      debug_assert!(context.shared.is_nested() || !context.shared.in_negation());
@@ -219,6 +317,17 @@ index ae15125..058376d 100644
 -        Component::Part(ref parts) => matches_part(element, parts, context.shared),
 -        Component::Slotted(ref selector) => {
 -            return matches_slotted(element, selector, context.shared, rightmost);
+-        },
+-        Component::PseudoElement(ref pseudo) => {
+-            element.match_pseudo_element(pseudo, context.shared)
+-        },
+-        Component::ExplicitUniversalType | Component::ExplicitAnyNamespace => true,
+-        Component::Namespace(_, ref url) | Component::DefaultNamespace(ref url) => {
+-            element.has_namespace(url.borrow())
+-        },
+-        Component::ExplicitNoNamespace => {
+-            let ns = crate::parser::namespace_empty_string::<E::Impl>();
+-            element.has_namespace(ns.borrow())
 +        Component::ID(..)
 +        | Component::Class(..)
 +        | Component::LocalName(..)
@@ -230,9 +339,9 @@ index ae15125..058376d 100644
 +                context.shared.classes_and_ids_case_sensitivity(),
 +            ));
          },
-         Component::PseudoElement(ref pseudo) => {
-             element.match_pseudo_element(pseudo, context.shared)
-@@ -1646,9 +1644,6 @@ where
+         Component::NonTSPseudoClass(ref pc) => {
+             if let Some(ref iter) = context.quirks_data
+@@ -1646,9 +1679,6 @@ where
              }
              element.is_empty()
          },
@@ -242,7 +351,7 @@ index ae15125..058376d 100644
          Component::ParentSelector => match context.shared.scope_element {
              Some(ref scope_element) => element.opaque() == *scope_element,
              None => element.is_root(),
-@@ -1668,37 +1663,17 @@ where
+@@ -1668,48 +1698,110 @@ where
                  None => element.is_root(),
              }
          },
@@ -259,25 +368,13 @@ index ae15125..058376d 100644
 -                    rightmost,
 -                )
 -            });
--        },
--        Component::Is(ref list) | Component::Where(ref list) => {
--            return context.shared.nest(|context| {
--                matches_complex_selector_list(list.slice(), element, context, rightmost)
--            });
--        },
--        Component::Negation(ref list) => {
--            return context.shared.nest_for_negation(|context| {
--                !matches_complex_selector_list(list.slice(), element, context, rightmost)
--            });
--        },
--        Component::Has(ref relative_selectors) => {
--            return match_relative_selectors(
--                relative_selectors,
--                element,
--                context.shared,
--                rightmost,
--            );
-+        Component::AttributeOther(..)
++        Component::PseudoElement(..)
++        | Component::ExplicitUniversalType
++        | Component::ExplicitAnyNamespace
++        | Component::Namespace(..)
++        | Component::DefaultNamespace(..)
++        | Component::ExplicitNoNamespace
++        | Component::AttributeOther(..)
 +        | Component::Part(..)
 +        | Component::Slotted(..)
 +        | Component::Host(..)
@@ -286,15 +383,25 @@ index ae15125..058376d 100644
 +        | Component::Is(..)
 +        | Component::Where(..)
 +        | Component::Negation(..)
-+        | Component::Has(..) => {
++        | Component::Has(..)
++        | Component::RelativeSelectorAnchor
++        | Component::Invalid(..) => {
 +            return matches_cold_simple_selector(selector, element, context);
          },
-         Component::Combinator(_) => unsafe {
-             debug_unreachable!("Shouldn't try to selector-match combinators")
-@@ -1712,6 +1687,69 @@ where
-     })
- }
- 
+-        Component::Is(ref list) | Component::Where(ref list) => {
+-            return context.shared.nest(|context| {
+-                matches_complex_selector_list(list.slice(), element, context, rightmost)
+-            });
++        Component::Combinator(_) => unsafe {
++            debug_unreachable!("Shouldn't try to selector-match combinators")
+         },
+-        Component::Negation(ref list) => {
+-            return context.shared.nest_for_negation(|context| {
+-                !matches_complex_selector_list(list.slice(), element, context, rightmost)
+-            });
++    })
++}
++
 +#[inline(never)]
 +fn matches_ident_simple_selector<E: Element>(
 +    selector: &Component<E::Impl>,
@@ -321,6 +428,35 @@ index ae15125..058376d 100644
 +{
 +    let rightmost = context.rightmost;
 +    match *selector {
++        Component::PseudoElement(ref pseudo) => {
++            KleeneValue::from(element.match_pseudo_element(pseudo, context.shared))
+         },
+-        Component::Has(ref relative_selectors) => {
+-            return match_relative_selectors(
+-                relative_selectors,
+-                element,
+-                context.shared,
+-                rightmost,
+-            );
++        Component::ExplicitUniversalType | Component::ExplicitAnyNamespace => KleeneValue::True,
++        Component::Namespace(_, ref url) | Component::DefaultNamespace(ref url) => {
++            KleeneValue::from(element.has_namespace(url.borrow()))
+         },
+-        Component::Combinator(_) => unsafe {
+-            debug_unreachable!("Shouldn't try to selector-match combinators")
++        Component::ExplicitNoNamespace => {
++            let ns = crate::parser::namespace_empty_string::<E::Impl>();
++            KleeneValue::from(element.has_namespace(ns.borrow()))
+         },
+         Component::RelativeSelectorAnchor => {
+             let anchor = context.shared.relative_selector_anchor();
+             // We may match inner relative selectors, in which case we want to always match.
+-            anchor.is_none_or(|a| a == element.opaque())
++            KleeneValue::from(anchor.is_none_or(|a| a == element.opaque()))
+         },
+-        Component::Invalid(..) => false,
+-    })
++        Component::Invalid(..) => KleeneValue::False,
 +        Component::AttributeOther(ref attr_sel) => {
 +            KleeneValue::from(matches_rare_attribute_selector(element, attr_sel))
 +        },
@@ -356,8 +492,401 @@ index ae15125..058376d 100644
 +        },
 +        _ => unreachable!("matches_cold_simple_selector called for a hot component"),
 +    }
+ }
+ 
+ #[inline(always)]
+diff --git a/parser.rs b/parser.rs
+index 369e114..380ed64 100644
+--- a/parser.rs
++++ b/parser.rs
+@@ -3013,38 +3013,54 @@ type OptionalQName<'i, Impl> = Option<(QNamePrefix<Impl>, Option<CowRcStr<'i>>)>
+ /// * `Err(())`: Invalid selector, abort
+ /// * `Ok(None)`: Not a simple selector, could be something else. `input` was not consumed.
+ /// * `Ok(Some((namespace, local_name)))`: `None` for the local name means a `*` universal selector
+-fn parse_qualified_name<'i, P, Impl>(
++fn qname_default_namespace<'i, P, Impl>(
+     parser: &P,
+-    input: &mut CssParser<'i>,
+-    in_attr_selector: bool,
++    local_name: Option<CowRcStr<'i>>,
+ ) -> Result<OptionalQName<'i, Impl>, ParseError<P::Error>>
+ where
+     P: Parser<'i, Impl = Impl>,
+     Impl: SelectorImpl,
+ {
+-    let default_namespace = |local_name| {
+-        let namespace = match parser.default_namespace() {
+-            Some(url) => QNamePrefix::ImplicitDefaultNamespace(url),
+-            None => QNamePrefix::ImplicitAnyNamespace,
+-        };
+-        Ok(Some((namespace, local_name)))
++    let namespace = match parser.default_namespace() {
++        Some(url) => QNamePrefix::ImplicitDefaultNamespace(url),
++        None => QNamePrefix::ImplicitAnyNamespace,
+     };
++    Ok(Some((namespace, local_name)))
++}
+ 
+-    let explicit_namespace =
+-        |input: &mut CssParser<'i>, namespace| match input.next_including_whitespace() {
+-            Ok(&Token::Delim('*')) if !in_attr_selector => Ok(Some((namespace, None))),
+-            Ok(Token::Ident(local_name)) => Ok(Some((namespace, Some(local_name.clone())))),
+-            Ok(_) => {
+-                let e = if in_attr_selector {
+-                    SelectorParseErrorKind::InvalidQualNameInAttr
+-                } else {
+-                    SelectorParseErrorKind::ExplicitNamespaceUnexpectedToken
+-                };
+-                Err(ParseError::custom(e))
+-            },
+-            Err(e) => Err(e.into()),
+-        };
++fn qname_explicit_namespace<'i, P, Impl>(
++    input: &mut CssParser<'i>,
++    namespace: QNamePrefix<Impl>,
++    in_attr_selector: bool,
++) -> Result<OptionalQName<'i, Impl>, ParseError<P::Error>>
++where
++    P: Parser<'i, Impl = Impl>,
++    Impl: SelectorImpl,
++{
++    match input.next_including_whitespace() {
++        Ok(&Token::Delim('*')) if !in_attr_selector => Ok(Some((namespace, None))),
++        Ok(Token::Ident(local_name)) => Ok(Some((namespace, Some(local_name.clone())))),
++        Ok(_) => {
++            let e = if in_attr_selector {
++                SelectorParseErrorKind::InvalidQualNameInAttr
++            } else {
++                SelectorParseErrorKind::ExplicitNamespaceUnexpectedToken
++            };
++            Err(ParseError::custom(e))
++        },
++        Err(e) => Err(e.into()),
++    }
++}
+ 
++fn parse_qualified_name<'i, P, Impl>(
++    parser: &P,
++    input: &mut CssParser<'i>,
++    in_attr_selector: bool,
++) -> Result<OptionalQName<'i, Impl>, ParseError<P::Error>>
++where
++    P: Parser<'i, Impl = Impl>,
++    Impl: SelectorImpl,
++{
+     if !in_attr_selector {
+         if let Some(b) = input.peek_byte() {
+             if matches!(
+@@ -3076,7 +3092,7 @@ where
+                     return if in_attr_selector {
+                         Ok(Some((QNamePrefix::ImplicitNoNamespace, Some(value))))
+                     } else {
+-                        default_namespace(Some(value))
++                        qname_default_namespace(parser, Some(value))
+                     };
+                 }
+                 input.reset(&start);
+@@ -3084,6 +3100,20 @@ where
+         }
+     }
+ 
++    parse_qualified_name_slow(parser, input, in_attr_selector)
 +}
 +
- #[inline(always)]
- pub fn select_name<'a, E: Element, T: PartialEq>(
-     element: E,
++#[cold]
++#[inline(never)]
++fn parse_qualified_name_slow<'i, P, Impl>(
++    parser: &P,
++    input: &mut CssParser<'i>,
++    in_attr_selector: bool,
++) -> Result<OptionalQName<'i, Impl>, ParseError<P::Error>>
++where
++    P: Parser<'i, Impl = Impl>,
++    Impl: SelectorImpl,
++{
+     let start = input.state();
+     match input.next_including_whitespace() {
+         Ok(Token::Ident(value)) => {
+@@ -3092,7 +3122,7 @@ where
+                 return if in_attr_selector {
+                     Ok(Some((QNamePrefix::ImplicitNoNamespace, Some(value))))
+                 } else {
+-                    default_namespace(Some(value))
++                    qname_default_namespace(parser, Some(value))
+                 };
+             }
+             let after_ident = input.state();
+@@ -3103,30 +3133,36 @@ where
+                     let url = result.ok_or(ParseError::custom(
+                         SelectorParseErrorKind::ExpectedNamespace,
+                     ))?;
+-                    explicit_namespace(input, QNamePrefix::ExplicitNamespace(prefix, url))
++                    qname_explicit_namespace::<P, Impl>(
++                        input,
++                        QNamePrefix::<Impl>::ExplicitNamespace(prefix, url),
++                        in_attr_selector,
++                    )
+                 },
+                 _ => {
+                     input.reset(&after_ident);
+                     if in_attr_selector {
+                         Ok(Some((QNamePrefix::ImplicitNoNamespace, Some(value))))
+                     } else {
+-                        default_namespace(Some(value))
++                        qname_default_namespace(parser, Some(value))
+                     }
+                 },
+             }
+         },
+         Ok(Token::Delim('*')) => {
+             if !in_attr_selector && !matches!(input.peek_byte(), Some(b'|' | b'/')) {
+-                return default_namespace(None);
++                return qname_default_namespace(parser, None);
+             }
+             let after_star = input.state();
+             match input.next_including_whitespace() {
+-                Ok(&Token::Delim('|')) => {
+-                    explicit_namespace(input, QNamePrefix::ExplicitAnyNamespace)
+-                },
++                Ok(&Token::Delim('|')) => qname_explicit_namespace::<P, Impl>(
++                    input,
++                    QNamePrefix::ExplicitAnyNamespace,
++                    in_attr_selector,
++                ),
+                 _ if !in_attr_selector => {
+                     input.reset(&after_star);
+-                    default_namespace(None)
++                    qname_default_namespace(parser, None)
+                 },
+                 result => {
+                     result?;
+@@ -3136,7 +3172,11 @@ where
+                 },
+             }
+         },
+-        Ok(Token::Delim('|')) => explicit_namespace(input, QNamePrefix::ExplicitNoNamespace),
++        Ok(Token::Delim('|')) => qname_explicit_namespace::<P, Impl>(
++            input,
++            QNamePrefix::ExplicitNoNamespace,
++            in_attr_selector,
++        ),
+         Ok(_) => {
+             input.reset(&start);
+             Ok(None)
+@@ -3749,93 +3789,10 @@ where
+             })
+         },
+         Token::SquareBracketBlock => {
+-            if state.intersects(SelectorParsingState::AFTER_PSEUDO) {
+-                return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
+-            }
+-            let attr = input.parse_nested_block(|input| parse_attribute_selector(parser, input))?;
+-            SimpleSelectorParseResult::SimpleSelector(attr)
++            return parse_attribute_selector_block(parser, input, state).map(Some);
+         },
+         Token::Colon => {
+-            let (is_single_colon, next_token) = match input.next_including_whitespace()? {
+-                Token::Colon => (false, input.next_including_whitespace()?),
+-                t => (true, t),
+-            };
+-            let (name, is_functional) = match next_token {
+-                Token::Ident(name) => (name, false),
+-                Token::Function(name) => (name, true),
+-                _ => {
+-                    let e = SelectorParseErrorKind::PseudoElementExpectedIdent;
+-                    return Err(ParseError::custom(e));
+-                },
+-            };
+-            let is_pseudo_element = !is_single_colon || is_css2_pseudo_element(name);
+-            if is_pseudo_element {
+-                // Pseudos after pseudo elements are not allowed in some cases:
+-                // - Some states will disallow pseudos, such as the interiors of
+-                // :has/:is/:where/:not (DISALLOW_PSEUDOS).
+-                // - Non-element backed pseudos do not allow other pseudos to follow (AFTER_NON_ELEMENT_BACKED_PSEUDO)...
+-                // - ... except ::before and ::after, which allow _some_ pseudos.
+-                if state.intersects(SelectorParsingState::DISALLOW_PSEUDOS)
+-                    || (state.intersects(SelectorParsingState::AFTER_NON_ELEMENT_BACKED_PSEUDO)
+-                        && !state.intersects(SelectorParsingState::AFTER_BEFORE_OR_AFTER_PSEUDO))
+-                {
+-                    return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
+-                }
+-                let pseudo_element = if is_functional {
+-                    if P::parse_part(parser) && name.eq_ignore_ascii_case("part") {
+-                        if !state.allows_part() {
+-                            return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
+-                        }
+-                        let names = input.parse_nested_block(|input| {
+-                            let mut result = Vec::with_capacity(1);
+-                            result.push(input.expect_ident()?.as_ref().into());
+-                            while !input.is_exhausted() {
+-                                result.push(input.expect_ident()?.as_ref().into());
+-                            }
+-                            Ok(result.into_boxed_slice())
+-                        })?;
+-                        return Ok(Some(SimpleSelectorParseResult::PartPseudo(names)));
+-                    }
+-                    if P::parse_slotted(parser) && name.eq_ignore_ascii_case("slotted") {
+-                        if !state.allows_slotted() {
+-                            return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
+-                        }
+-                        let selector = input.parse_nested_block(|input| {
+-                            parse_inner_compound_selector(parser, input, state)
+-                        })?;
+-                        return Ok(Some(SimpleSelectorParseResult::SlottedPseudo(selector)));
+-                    }
+-                    let name = name.clone();
+-                    input.parse_nested_block(|input| {
+-                        P::parse_functional_pseudo_element(parser, name.as_ref(), input)
+-                    })?
+-                } else {
+-                    P::parse_pseudo_element(parser, name.as_ref())?
+-                };
+-
+-                if state.intersects(SelectorParsingState::AFTER_BEFORE_OR_AFTER_PSEUDO)
+-                    && !pseudo_element.valid_after_before_or_after()
+-                {
+-                    return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
+-                }
+-
+-                if state.intersects(SelectorParsingState::AFTER_SLOTTED)
+-                    && !pseudo_element.valid_after_slotted()
+-                {
+-                    return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
+-                }
+-                SimpleSelectorParseResult::PseudoElement(pseudo_element)
+-            } else {
+-                let pseudo_class = if is_functional {
+-                    let name = name.clone();
+-                    input.parse_nested_block(|input| {
+-                        parse_functional_pseudo_class(parser, input, name.as_ref(), state)
+-                    })?
+-                } else {
+-                    parse_simple_pseudo_class(parser, name, state)?
+-                };
+-                SimpleSelectorParseResult::SimpleSelector(pseudo_class)
+-            }
++            return parse_pseudo_selector(parser, input, state).map(Some);
+         },
+         _ => {
+             input.reset(&start);
+@@ -3844,6 +3801,117 @@ where
+     }))
+ }
+ 
++#[cold]
++#[inline(never)]
++fn parse_attribute_selector_block<'i, P, Impl>(
++    parser: &P,
++    input: &mut CssParser<'i>,
++    state: SelectorParsingState,
++) -> Result<SimpleSelectorParseResult<Impl>, ParseError<P::Error>>
++where
++    P: Parser<'i, Impl = Impl>,
++    Impl: SelectorImpl,
++{
++    if state.intersects(SelectorParsingState::AFTER_PSEUDO) {
++        return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
++    }
++    let attr = input.parse_nested_block(|input| parse_attribute_selector(parser, input))?;
++    Ok(SimpleSelectorParseResult::SimpleSelector(attr))
++}
++
++#[cold]
++#[inline(never)]
++fn parse_pseudo_selector<'i, P, Impl>(
++    parser: &P,
++    input: &mut CssParser<'i>,
++    state: SelectorParsingState,
++) -> Result<SimpleSelectorParseResult<Impl>, ParseError<P::Error>>
++where
++    P: Parser<'i, Impl = Impl>,
++    Impl: SelectorImpl,
++{
++    let (is_single_colon, next_token) = match input.next_including_whitespace()? {
++        Token::Colon => (false, input.next_including_whitespace()?),
++        t => (true, t),
++    };
++    let (name, is_functional) = match next_token {
++        Token::Ident(name) => (name, false),
++        Token::Function(name) => (name, true),
++        _ => {
++            let e = SelectorParseErrorKind::PseudoElementExpectedIdent;
++            return Err(ParseError::custom(e));
++        },
++    };
++    let is_pseudo_element = !is_single_colon || is_css2_pseudo_element(name);
++    if is_pseudo_element {
++        // Pseudos after pseudo elements are not allowed in some cases:
++        // - Some states will disallow pseudos, such as the interiors of
++        // :has/:is/:where/:not (DISALLOW_PSEUDOS).
++        // - Non-element backed pseudos do not allow other pseudos to follow (AFTER_NON_ELEMENT_BACKED_PSEUDO)...
++        // - ... except ::before and ::after, which allow _some_ pseudos.
++        if state.intersects(SelectorParsingState::DISALLOW_PSEUDOS)
++            || (state.intersects(SelectorParsingState::AFTER_NON_ELEMENT_BACKED_PSEUDO)
++                && !state.intersects(SelectorParsingState::AFTER_BEFORE_OR_AFTER_PSEUDO))
++        {
++            return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
++        }
++        let pseudo_element = if is_functional {
++            if P::parse_part(parser) && name.eq_ignore_ascii_case("part") {
++                if !state.allows_part() {
++                    return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
++                }
++                let names = input.parse_nested_block(|input| {
++                    let mut result = Vec::with_capacity(1);
++                    result.push(input.expect_ident()?.as_ref().into());
++                    while !input.is_exhausted() {
++                        result.push(input.expect_ident()?.as_ref().into());
++                    }
++                    Ok(result.into_boxed_slice())
++                })?;
++                return Ok(SimpleSelectorParseResult::PartPseudo(names));
++            }
++            if P::parse_slotted(parser) && name.eq_ignore_ascii_case("slotted") {
++                if !state.allows_slotted() {
++                    return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
++                }
++                let selector = input.parse_nested_block(|input| {
++                    parse_inner_compound_selector(parser, input, state)
++                })?;
++                return Ok(SimpleSelectorParseResult::SlottedPseudo(selector));
++            }
++            let name = name.clone();
++            input.parse_nested_block(|input| {
++                P::parse_functional_pseudo_element(parser, name.as_ref(), input)
++            })?
++        } else {
++            P::parse_pseudo_element(parser, name.as_ref())?
++        };
++
++        if state.intersects(SelectorParsingState::AFTER_BEFORE_OR_AFTER_PSEUDO)
++            && !pseudo_element.valid_after_before_or_after()
++        {
++            return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
++        }
++
++        if state.intersects(SelectorParsingState::AFTER_SLOTTED)
++            && !pseudo_element.valid_after_slotted()
++        {
++            return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
++        }
++        Ok(SimpleSelectorParseResult::PseudoElement(pseudo_element))
++    } else {
++        let pseudo_class = if is_functional {
++            let name = name.clone();
++            input.parse_nested_block(|input| {
++                parse_functional_pseudo_class(parser, input, name.as_ref(), state)
++            })?
++        } else {
++            parse_simple_pseudo_class(parser, name, state)?
++        };
++        Ok(SimpleSelectorParseResult::SimpleSelector(pseudo_class))
++    }
++}
++
+ fn parse_simple_pseudo_class<'i, P, Impl>(
+     parser: &P,
+     name: &str,
+-- 
+2.54.0 (Apple Git-157)
+
