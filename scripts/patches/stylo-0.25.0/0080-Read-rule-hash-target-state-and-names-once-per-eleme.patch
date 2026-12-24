@@ -1,4 +1,4 @@
-From 436269df13ccfc6c04446f71b337adac66fe796e Mon Sep 17 00:00:00 2001
+From 45fb5347b2ee49e5be4991f972f166997908d959 Mon Sep 17 00:00:00 2001
 From: Bernardo Pereira <bpereira@cloudflare.com>
 Date: Thu, 24 Dec 2026 01:01:04 +0000
 Subject: [PATCH] Read rule hash target state and names once per element
@@ -7,16 +7,80 @@ Rule collection visits the same element's user-agent, user and author maps, and 
 
 Also cut Stylo Wasm size and unwind bloat: outline the computed value serialization, typed value conversion and animated value cloning helpers, mark slow_clone out of line, and heap-allocate the style sharing cache slots so the thread-local array never lands on the Wasm shadow stack.
 
+Outline the style-sharing candidate test and its slow basics fallback so the cache probe loop stays small, split the scope/container and no-bloom rule loops out of get_matching_rules, keep matches_selector_after_bloom out of line, share one traversal preorder copy across both frame paths, and keep recalc_style_at, process_animations and bloom rebuilds out of the traversal loop.
+
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
 ---
- .../helpers/animated_properties.mako.rs       | 15 ++--
- properties/properties.mako.rs                 | 34 ++++++++--
- rule_collector.rs                             | 53 +++++++++++----
- selector_map.rs                               | 68 ++++++++++++-------
- sharing/mod.rs                                | 21 ++++--
- typed_om/mod.rs                               |  7 ++
- 6 files changed, 142 insertions(+), 56 deletions(-)
+ bloom.rs                                      |   2 +
+ matching.rs                                   |   1 +
+ parallel.rs                                   |  24 ++++
+ .../helpers/animated_properties.mako.rs       |  15 +-
+ properties/properties.mako.rs                 |  34 ++++-
+ rule_collector.rs                             |  53 +++++--
+ selector_map.rs                               | 134 +++++++++++++-----
+ sharing/mod.rs                                |  71 ++++++----
+ stylist.rs                                    |   2 +-
+ traversal.rs                                  |   2 +-
+ typed_om/mod.rs                               |   7 +
+ 11 files changed, 257 insertions(+), 88 deletions(-)
 
+diff --git a/bloom.rs b/bloom.rs
+index 7652a0d..222868f 100644
+--- a/bloom.rs
++++ b/bloom.rs
+@@ -249,6 +249,8 @@ impl<E: TElement> StyleBloom<E> {
+     }
+ 
+     /// Rebuilds the bloom filter up to the parent of the given element.
++    #[cold]
++    #[inline(never)]
+     pub fn rebuild(&mut self, mut element: E) {
+         self.clear();
+ 
+diff --git a/matching.rs b/matching.rs
+index f9870c3..8e030b2 100644
+--- a/matching.rs
++++ b/matching.rs
+@@ -540,6 +540,7 @@ trait PrivateMatchMethods: TElement {
+     }
+ 
+     #[cfg(feature = "servo")]
++    #[inline(never)]
+     fn process_animations(
+         &self,
+         context: &mut StyleContext<Self>,
+diff --git a/parallel.rs b/parallel.rs
+index 6cb08d6..23754e1 100644
+--- a/parallel.rs
++++ b/parallel.rs
+@@ -351,3 +351,27 @@ fn style_trees_single_threaded<E, D>(
+         }
+     }
+ }
++
++/// Styles one node out of line so both frame paths share one copy of
++/// `process_preorder` and the traversal loop keeps a small stack frame.
++#[inline(never)]
++fn style_node_single_threaded<E, D>(
++    context: &mut StyleContext<E>,
++    traversal: &D,
++    traversal_root: OpaqueNode,
++    needs_postorder: bool,
++    node: E::ConcreteNode,
++    children: &mut Vec<E::ConcreteNode>,
++) where
++    E: TElement,
++    D: DomTraversal<E>,
++{
++    let mut children_to_process = 0isize;
++    traversal.process_preorder(context, node, |n| {
++        children_to_process += 1;
++        children.push(n);
++    });
++    if needs_postorder {
++        traversal.handle_postorder_traversal(context, traversal_root, node, children_to_process);
++    }
++}
 diff --git a/properties/helpers/animated_properties.mako.rs b/properties/helpers/animated_properties.mako.rs
 index 1f9c974..92e237f 100644
 --- a/properties/helpers/animated_properties.mako.rs
@@ -285,7 +349,7 @@ index 59b0619..9083b1a 100644
          if may_have_shadow_context && self.rule_hash_target.has_part_attr() {
              self.collect_part_rules_from_outer_trees();
 diff --git a/selector_map.rs b/selector_map.rs
-index 3fab5c7..74e9dc9 100644
+index 3fab5c7..0ae18a8 100644
 --- a/selector_map.rs
 +++ b/selector_map.rs
 @@ -323,6 +323,23 @@ impl<T> SelectorMap<T> {
@@ -425,8 +489,88 @@ index 3fab5c7..74e9dc9 100644
          }
      }
  
+@@ -450,16 +468,14 @@ impl SelectorMap<Rule> {
+         if !cascade_data.has_scope_or_container_conditions() {
+             // The filter is loop-invariant, so test it once instead of per rule.
+             let Some(bloom) = matching_context.bloom_filter else {
+-                for rule in rules {
+-                    if !rule.matches_selector_after_bloom(element, matching_context) {
+-                        continue;
+-                    }
+-                    matching_rules.push(rule.to_applicable_declaration_block(
+-                        cascade_level,
+-                        cascade_data,
+-                        ScopeProximity::infinity(),
+-                    ));
+-                }
++                Self::match_rules_without_bloom(
++                    element,
++                    rules,
++                    matching_rules,
++                    matching_context,
++                    cascade_level,
++                    cascade_data,
++                );
+                 return;
+             };
+             for rule in rules {
+@@ -478,6 +494,54 @@ impl SelectorMap<Rule> {
+             return;
+         }
+ 
++        Self::match_rules_with_conditions(
++            element,
++            rules,
++            matching_rules,
++            matching_context,
++            cascade_level,
++            cascade_data,
++            stylist,
++        );
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn match_rules_without_bloom<'a, E>(
++        element: E,
++        rules: &'a [Rule],
++        matching_rules: &mut ApplicableDeclarationList<'a>,
++        matching_context: &mut MatchingContext<E::Impl>,
++        cascade_level: CascadeLevel,
++        cascade_data: &'a CascadeData,
++    ) where
++        E: TElement,
++    {
++        for rule in rules {
++            if !rule.matches_selector_after_bloom(element, matching_context) {
++                continue;
++            }
++            matching_rules.push(rule.to_applicable_declaration_block(
++                cascade_level,
++                cascade_data,
++                ScopeProximity::infinity(),
++            ));
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn match_rules_with_conditions<'a, E>(
++        element: E,
++        rules: &'a [Rule],
++        matching_rules: &mut ApplicableDeclarationList<'a>,
++        matching_context: &mut MatchingContext<E::Impl>,
++        cascade_level: CascadeLevel,
++        cascade_data: &'a CascadeData,
++        stylist: &Stylist,
++    ) where
++        E: TElement,
++    {
+         for rule in rules {
+             if rule.scope_condition_id == ScopeConditionId::none()
+                 && rule.container_condition_id == ContainerConditionId::none()
 diff --git a/sharing/mod.rs b/sharing/mod.rs
-index 9aae533..ade0c46 100644
+index 9aae533..12b1074 100644
 --- a/sharing/mod.rs
 +++ b/sharing/mod.rs
 @@ -809,7 +809,9 @@ struct KeyedLruCache<Candidate, const N: usize> {
@@ -492,6 +636,105 @@ index 9aae533..ade0c46 100644
              c.clear();
          }
          self.last_parent = None;
+@@ -1428,6 +1435,7 @@ impl<E: TElement> StyleSharingCache<E> {
+             })
+     }
+ 
++    #[inline(never)]
+     fn test_candidate(
+         target: &mut StyleSharingTarget<E>,
+         candidate: &mut StyleSharingCandidate<E>,
+@@ -1461,28 +1469,9 @@ impl<E: TElement> StyleSharingCache<E> {
+             Some(true) => true,
+             Some(false) => return None,
+             None => {
+-                if target.local_name() != candidate.element.local_name() {
+-                    trace!("Miss: Local Name");
+-                    return None;
+-                }
+-
+-                if target.namespace() != candidate.element.namespace() {
+-                    trace!("Miss: Namespace");
+-                    return None;
+-                }
+-
+-                // We do not ignore visited state here, because Gecko needs to store
+-                // extra bits on visited styles, so these contexts cannot be shared.
+-                if target.element.state() != candidate.state() {
+-                    trace!("Miss: User and Author State");
++                if !Self::slow_same_sharing_basics(target, candidate) {
+                     return None;
+                 }
+-
+-                if !checks::have_same_class(target, candidate) {
+-                    trace!("Miss: Class");
+-                    return None;
+-                }
+-
+                 false
+             },
+         };
+@@ -1531,6 +1520,34 @@ impl<E: TElement> StyleSharingCache<E> {
+         Some(candidate.element.borrow_data().unwrap().share_styles())
+     }
+ 
++    /// Cold fallback for candidates whose class lists have different order.
++    #[cold]
++    #[inline(never)]
++    fn slow_same_sharing_basics(
++        target: &mut StyleSharingTarget<E>,
++        candidate: &mut StyleSharingCandidate<E>,
++    ) -> bool {
++        if target.local_name() != candidate.element.local_name() {
++            trace!("Miss: Local Name");
++            return false;
++        }
++        if target.namespace() != candidate.element.namespace() {
++            trace!("Miss: Namespace");
++            return false;
++        }
++        // We do not ignore visited state here, because Gecko needs to store
++        // extra bits on visited styles, so these contexts cannot be shared.
++        if target.element.state() != candidate.state() {
++            trace!("Miss: User and Author State");
++            return false;
++        }
++        if !checks::have_same_class(target, candidate) {
++            trace!("Miss: Class");
++            return false;
++        }
++        true
++    }
++
+     /// Cold checks for elements with shadow/slot context, style attributes, presentational hints,
+     /// parts, `attr()` references, or element-dependent functions. Outlined so the probe loop in
+     /// `test_candidate` does not inline them.
+diff --git a/stylist.rs b/stylist.rs
+index 65bc7e1..2f87904 100644
+--- a/stylist.rs
++++ b/stylist.rs
+@@ -5372,7 +5372,7 @@ impl Rule {
+     ///
+     /// Callers that hoist the bloom filter out of their loop (see
+     /// `SelectorMap<Rule>::get_matching_rules`) avoid re-reading it per rule.
+-    #[inline]
++    #[inline(never)]
+     pub(crate) fn matches_selector_after_bloom<E: TElement>(
+         &self,
+         element: E,
+diff --git a/traversal.rs b/traversal.rs
+index 2ab37fb..3ae4c74 100644
+--- a/traversal.rs
++++ b/traversal.rs
+@@ -336,7 +336,7 @@ where
+ }
+ 
+ /// Calculates the style for a single node.
+-#[inline]
++#[inline(never)]
+ #[allow(unsafe_code)]
+ pub fn recalc_style_at<E, D, F>(
+     _traversal: &D,
 diff --git a/typed_om/mod.rs b/typed_om/mod.rs
 index 3273b3e..262ded7 100644
 --- a/typed_om/mod.rs
