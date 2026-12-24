@@ -149,14 +149,12 @@ fn scan_utf16_stop(units: &[u16]) -> usize {
 #[optimize(size)]
 fn push_utf8_units(text: &str, out: &mut Vec<u16>) {
     for character in text.chars() {
-        if (character as u32) <= 0x7F {
-            out.push(character as u16);
-        } else if let Some(unit) = crate::parser::surrogate_placeholder_unit(character) {
+        if let Some(unit) = crate::parser::surrogate_placeholder_unit(character) {
             out.push(unit);
-        } else {
-            let mut buffer = [0u16; 2];
-            out.extend_from_slice(character.encode_utf16(&mut buffer));
+            continue;
         }
+        let mut buffer = [0u16; 2];
+        out.extend_from_slice(character.encode_utf16(&mut buffer));
     }
 }
 #[optimize(size)]
@@ -192,7 +190,7 @@ struct Parser<'a> {
 }
 enum CacheOutcome {
     Hit(ObjectId, ShapeHint),
-    Continue { is_first: bool },
+    Continue,
     Closed,
 }
 impl<'a> Parser<'a> {
@@ -304,16 +302,17 @@ impl<'a> Parser<'a> {
             at += scan_ascii_stop::<false>(&self.bytes[at..]);
         }
         match self.bytes.get(at) {
-            None => return Err(fault(self.input, "Unterminated string", at)),
-            Some(b'"') => {
-                self.pos = at + 1;
-                return Ok(ParsedStr::Plain(&self.input[start..at]));
-            }
-            Some(b'\\') => {}
-            Some(_) => {
-                return Err(fault(self.input, "Bad control character in string literal", at));
-            }
+            None => Err(fault(self.input, "Unterminated string", at)),
+            Some(b'"') => { self.pos = at + 1; Ok(ParsedStr::Plain(&self.input[start..at])) }
+            Some(b'\\') => self.parse_escaped_string(start, at),
+            Some(_) => Err(fault(self.input, "Bad control character in string literal", at)),
         }
+    }
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    #[rustfmt::skip]
+    fn parse_escaped_string(&mut self, start: usize, at: usize) -> Result<ParsedStr<'a>, JsError> {
         let mut units = Vec::new();
         push_utf8_units(&self.input[start..at], &mut units);
         self.pos = at;
@@ -322,9 +321,30 @@ impl<'a> Parser<'a> {
                 .ok_or_else(|| fault(self.input, "Unterminated string", self.pos))?;
             match byte {
                 b'"' => { self.pos += 1; return Ok(ParsedStr::Units(units)); }
-                b'\\' => self.decode_escape(&mut units)?,
                 0..=0x1F => return Err(fault(
                     self.input, "Bad control character in string literal", self.pos)),
+                b'\\' => {
+                    self.pos += 1;
+                    let escape = self.peek()
+                        .ok_or_else(|| unexpected_token(self.input, self.pos))?;
+                    if escape == b'u' {
+                        let mut value = 0u16;
+                        for _ in 0..4 {
+                            self.pos += 1;
+                            let nibble = self.peek().and_then(hex_value).ok_or_else(|| {
+                                fault(self.input, "Bad Unicode escape", self.pos)
+                            })?;
+                            value = value * 16 + nibble;
+                        }
+                        self.pos += 1;
+                        units.push(value);
+                    } else {
+                        let value = simple_escape(escape)
+                            .ok_or_else(|| self.fault("Bad escaped character"))?;
+                        self.pos += 1;
+                        units.push(value);
+                    }
+                }
                 _ => {
                     let run = scan_ascii_stop::<false>(&self.bytes[self.pos..]);
                     push_utf8_units(&self.input[self.pos..self.pos + run], &mut units);
@@ -332,28 +352,6 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-    }
-    #[optimize(size)]
-    #[rustfmt::skip]
-    fn decode_escape(&mut self, units: &mut Vec<u16>) -> Result<(), JsError> {
-        self.pos += 1;
-        let escape = self.peek().ok_or_else(|| unexpected_token(self.input, self.pos))?;
-        if escape != b'u' {
-            let value = simple_escape(escape).ok_or_else(|| self.fault("Bad escaped character"))?;
-            self.pos += 1;
-            units.push(value);
-            return Ok(());
-        }
-        let mut value = 0u16;
-        for _ in 0..4 {
-            self.pos += 1;
-            let nibble = self.peek().and_then(hex_value)
-                .ok_or_else(|| fault(self.input, "Bad Unicode escape", self.pos))?;
-            value = value * 16 + nibble;
-        }
-        self.pos += 1;
-        units.push(value);
-        Ok(())
     }
     fn parse_string_value(&mut self) -> Result<Value, JsError> {
         let id = match self.parse_string_parts()? {
@@ -379,7 +377,7 @@ impl<'a> Parser<'a> {
         let mut pos = start;
         let negative = bytes.get(pos) == Some(&b'-');
         if negative { pos += 1; }
-        let Some(&first) = bytes.get(pos) else {
+        let Some(&first) = bytes.get(pos).filter(|byte| byte.is_ascii_digit()) else {
             return Err(fault(self.input, "No number after minus sign", pos));
         };
         if first == b'0' {
@@ -392,9 +390,6 @@ impl<'a> Parser<'a> {
                     Ok(if negative { Value::from_f64(-0.0) } else { Value::ZERO })
                 }
             };
-        }
-        if !matches!(first, b'1'..=b'9') {
-            return Err(fault(self.input, "No number after minus sign", pos));
         }
         let (mut acc, mut digits) = (u64::from(first - b'0'), 1u32);
         pos += 1;
@@ -476,19 +471,10 @@ impl<'a> Parser<'a> {
             match self.try_cached_keys(depth, base, hint.slot, hint.shape, 0)? {
                 CacheOutcome::Hit(id, next) => return Ok((Value::from_object(id), next)),
                 CacheOutcome::Closed => return Ok(self.finish_object(base, src_base)),
-                CacheOutcome::Continue { is_first: first } => is_first = first,
+                CacheOutcome::Continue => is_first = self.entries.len() == base,
             }
         }
-        if let Some((id, next)) = self.parse_object_entries(depth, base, is_first)? {
-            return Ok((Value::from_object(id), next));
-        }
-        Ok(self.finish_object(base, src_base))
-    }
-    #[rustfmt::skip]
-    fn parse_object_entries(
-        &mut self, depth: usize, base: usize, is_first: bool,
-    ) -> Result<Option<(ObjectId, ShapeHint)>, JsError> {
-        let (mut is_first, mut first_entry) = (is_first, is_first);
+        let mut first_entry = is_first;
         loop {
             self.skip_ws();
             if self.peek() != Some(b'"') {
@@ -499,34 +485,47 @@ impl<'a> Parser<'a> {
             }
             is_first = false;
             let atom = self.parse_key_atom()?;
-            if self.reject_proto == Some(atom) {
-                return Err(fault(self.input, "__proto__ key", self.pos));
-            }
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(fault(self.input, "Expected ':' after property name", self.pos));
-            }
-            self.pos += 1;
-            self.skip_ws();
-            let start = self.pos;
-            let value = self.parse_value(depth)?;
-            if self.sources.is_some() && !value.is_object() { self.push_entry_source(base, start); }
-            self.root_value(value);
-            self.entries.push((atom, value));
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
+            self.parse_member(atom, depth, base)?;
+            match self.value_end(b'}', "Expected ',' or '}' after property value")? {
+                b',' => {
                     self.pos += 1;
                     if first_entry && self.sources.is_none()
-                        && let Some(done) = self.try_after_first(depth, base, atom)? {
-                        return Ok(Some(done));
+                        && let Some((id, next)) = self.try_after_first(depth, base, atom)? {
+                        return Ok((Value::from_object(id), next));
                     }
                     first_entry = false;
                 }
-                Some(b'}') => { self.pos += 1; return Ok(None); }
-                _ => return Err(fault(
-                    self.input, "Expected ',' or '}' after property value", self.pos)),
+                _ => { self.pos += 1; break; }
             }
+        }
+        Ok(self.finish_object(base, src_base))
+    }
+    #[inline]
+    #[rustfmt::skip]
+    fn parse_member(&mut self, atom: Atom, depth: usize, base: usize) -> Result<(), JsError> {
+        if self.reject_proto == Some(atom) {
+            return Err(fault(self.input, "__proto__ key", self.pos));
+        }
+        self.skip_ws();
+        if self.peek() != Some(b':') {
+            return Err(fault(self.input, "Expected ':' after property name", self.pos));
+        }
+        self.pos += 1;
+        self.skip_ws();
+        let start = self.pos;
+        let value = self.parse_value(depth)?;
+        if self.sources.is_some() && !value.is_object() { self.push_entry_source(base, start); }
+        self.root_value(value);
+        self.entries.push((atom, value));
+        Ok(())
+    }
+    #[inline]
+    #[rustfmt::skip]
+    fn value_end(&mut self, closing: u8, message: &str) -> Result<u8, JsError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(byte) if byte == b',' || byte == closing => Ok(byte),
+            _ => Err(fault(self.input, message, self.pos)),
         }
     }
     #[cold]
@@ -543,9 +542,8 @@ impl<'a> Parser<'a> {
         &mut self, depth: usize, base: usize, first: Atom,
     ) -> Result<Option<(ObjectId, ShapeHint)>, JsError> {
         self.skip_ws();
-        let Some(cache) = self.shape_cache.as_deref() else { return Ok(None); };
-        let Some((slot_idx, shape)) =
-            cache.lookup_after_first(first, self.atoms, self.bytes, self.pos)
+        let Some((slot_idx, shape)) = self.shape_cache.as_deref()
+            .and_then(|cache| cache.lookup_after_first(first, self.atoms, self.bytes, self.pos))
         else {
             return Ok(None);
         };
@@ -555,53 +553,35 @@ impl<'a> Parser<'a> {
                 let (value, hint) = self.finish_object(base, self.entry_sources.len());
                 Ok(value.as_object().map(|id| (id, hint)))
             }
-            CacheOutcome::Continue { .. } => Ok(None),
+            CacheOutcome::Continue => Ok(None),
         }
     }
     #[rustfmt::skip]
     fn try_cached_keys(
         &mut self, depth: usize, base: usize, slot_idx: u8, expected: ShapeId, start_idx: usize,
     ) -> Result<CacheOutcome, JsError> {
-        let header = self.shape_cache.as_deref()
-            .and_then(|cache| cache.header_of(slot_idx, expected));
-        let Some((count, class)) = header else {
-            return Ok(CacheOutcome::Continue { is_first: start_idx == 0 });
+        let Some((count, class)) = self.shape_cache.as_deref()
+            .and_then(|cache| cache.header_of(slot_idx, expected)) else {
+            return Ok(CacheOutcome::Continue);
         };
         for idx in start_idx..count {
             self.skip_ws();
-            let atom = self.shape_cache.as_deref()
-                .and_then(|cache| cache.atom_at(slot_idx, expected, idx));
-            let Some(atom) = atom else {
-                return Ok(CacheOutcome::Continue { is_first: idx == 0 });
+            let Some(atom) = self.shape_cache.as_deref()
+                .and_then(|cache| cache.atom_at(slot_idx, expected, idx)) else {
+                return Ok(CacheOutcome::Continue);
             };
             let Some(after) = shape_cache::key_matches_at(self.atoms, atom, self.bytes, self.pos)
             else {
-                return Ok(CacheOutcome::Continue { is_first: idx == 0 });
+                return Ok(CacheOutcome::Continue);
             };
             self.pos = after;
-            if self.reject_proto == Some(atom) {
-                return Err(fault(self.input, "__proto__ key", self.pos));
-            }
-            if self.peek() == Some(b':') {
-                self.pos += 1;
-            } else {
-                self.skip_ws();
-                if self.peek() != Some(b':') {
-                    return Err(fault(self.input, "Expected ':' after property name", self.pos));
-                }
-                self.pos += 1;
-            }
-            self.skip_ws();
-            let value = self.parse_value(depth)?;
-            self.root_value(value);
-            self.entries.push((atom, value));
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
+            self.parse_member(atom, depth, base)?;
+            match self.value_end(b'}', "Expected ',' or '}' after property value")? {
+                b',' => {
                     self.pos += 1;
-                    if idx + 1 == count { return Ok(CacheOutcome::Continue { is_first: false }); }
+                    if idx + 1 == count { return Ok(CacheOutcome::Continue); }
                 }
-                Some(b'}') => {
+                _ => {
                     self.pos += 1;
                     if idx + 1 == count {
                         let id = self.finish_cached_object(base, count, class, expected);
@@ -609,11 +589,9 @@ impl<'a> Parser<'a> {
                     }
                     return Ok(CacheOutcome::Closed);
                 }
-                _ => return Err(fault(
-                    self.input, "Expected ',' or '}' after property value", self.pos)),
             }
         }
-        Ok(CacheOutcome::Continue { is_first: start_idx == 0 })
+        Ok(CacheOutcome::Continue)
     }
     #[rustfmt::skip]
     fn finish_cached_object(
@@ -646,14 +624,7 @@ impl<'a> Parser<'a> {
         for index in base..self.entries.len() {
             let (atom, value) = self.entries[index];
             let Some(offset) = self.transition_or_lookup(&mut shape, &mut prop_count, atom) else {
-                self.heap.set_shape(id, shape);
-                let dict_raw = self.heap.convert_shaped_to_dict(id);
-                self.insert_dict_entries(dict_raw, index);
-                if src_base < self.entry_sources.len() {
-                    self.flush_object_sources(base, src_base, id);
-                }
-                self.entries.truncate(base);
-                return (Value::from_object(id), ShapeHint::NONE);
+                return self.convert_object_to_dict(id, shape, base, src_base, index);
             };
             if usize::from(offset) < cap {
                 self.heap.set_inline_value(id, offset as u8, value);
@@ -676,6 +647,20 @@ impl<'a> Parser<'a> {
         };
         self.entries.truncate(base);
         (Value::from_object(id), hint)
+    }
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    #[rustfmt::skip]
+    fn convert_object_to_dict(
+        &mut self, id: ObjectId, shape: ShapeId, base: usize, src_base: usize, index: usize,
+    ) -> (Value, ShapeHint) {
+        self.heap.set_shape(id, shape);
+        let dict_raw = self.heap.convert_shaped_to_dict(id);
+        self.insert_dict_entries(dict_raw, index);
+        if src_base < self.entry_sources.len() { self.flush_object_sources(base, src_base, id); }
+        self.entries.truncate(base);
+        (Value::from_object(id), ShapeHint::NONE)
     }
     #[rustfmt::skip]
     fn record_cached_shape(
@@ -769,18 +754,15 @@ impl<'a> Parser<'a> {
             all_i32 &= value.is_i32();
             all_number &= value.is_number();
             self.array_values.push(value);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
+            match self.value_end(b']', "Expected ',' or ']' after array element")? {
+                b',' => {
                     self.pos += 1;
                     self.skip_ws();
                     if self.peek() == Some(b']') {
                         return Err(unexpected_token(self.input, self.pos));
                     }
                 }
-                Some(b']') => { self.pos += 1; break; }
-                _ => return Err(fault(
-                    self.input, "Expected ',' or ']' after array element", self.pos)),
+                _ => { self.pos += 1; break; }
             }
         }
         let packed = pack_array(&self.array_values[base..], all_i32, all_number);
@@ -850,6 +832,7 @@ pub(crate) fn json_parse_string_with_sources(
     Ok((value, sources))
 }
 
+#[optimize(size)]
 #[rustfmt::skip]
 fn parse_string_impl(
     id: StringId, heap: &mut Heap, atoms: &mut AtomTable,
@@ -887,6 +870,7 @@ pub(crate) fn validate_json_primitive_impl(input: &str) -> Result<(), JsError> {
     Ok(())
 }
 
+#[optimize(size)]
 #[rustfmt::skip]
 fn parse_impl(
     input: &str, heap: &mut Heap, atoms: &mut AtomTable,

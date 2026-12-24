@@ -53,6 +53,7 @@ pub(super) struct UsingScope {
 }
 
 #[optimize(size)]
+#[inline(never)]
 pub(super) fn collect_using_stmt_entries(arena: &AstArena, stmts: &[StmtId]) -> Vec<UsingEntry> {
     let mut out = Vec::new();
     for &stmt in stmts {
@@ -64,6 +65,7 @@ pub(super) fn collect_using_stmt_entries(arena: &AstArena, stmts: &[StmtId]) -> 
 }
 
 #[optimize(size)]
+#[inline(never)]
 pub(super) fn collect_using_range_entries(
     arena: &AstArena,
     kind: VarKind,
@@ -131,6 +133,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn prepare_using_scope(
         &mut self,
         ctx: &mut Ctx,
@@ -158,6 +161,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn reset_prepared_using(&mut self, resources: Option<&[UsingResource]>, span: Span) {
         let Some(resources) = resources else {
             return;
@@ -168,6 +172,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn enter_using_scope(
         &mut self,
         ctx: &mut Ctx,
@@ -180,6 +185,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn enter_prepared_using_scope(
         &mut self,
         ctx: &mut Ctx,
@@ -210,6 +216,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn finish_using_scope(&mut self, ctx: &mut Ctx, enter: UsingEnter, span: Span) -> R {
         let frame = self.pop_finalizer(ctx).ok_or_else(|| {
             JsError::new(
@@ -249,6 +256,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn compile_for_body_with_using(
         &mut self,
         ctx: &mut Ctx,
@@ -268,6 +276,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn resource_for_pat(&self, ctx: &Ctx, pat: PatId) -> Option<UsingResource> {
         ctx.using_scopes
             .last()?
@@ -278,6 +287,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn emit_using_declaration(
         &mut self,
         ctx: &mut Ctx,
@@ -303,6 +313,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn emit_using_head_binding(
         &mut self,
         ctx: &mut Ctx,
@@ -318,6 +329,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn emit_using_record(
         &mut self,
         resource: UsingResource,
@@ -347,19 +359,12 @@ impl<'a> Compiler<'a> {
             self.bind_label(async_label);
             self.emit_bool(true, hint, span);
             self.bind_label(check_label);
-            self.emit_require_typeof(method, CALLABLE, KnownError::NoDisposeMethod, span)?;
-            self.emit_mov(dst_value, value_reg, span);
-            self.emit_bool(true, active, span);
-            self.emit_jmp_label(done_label, span);
+            self.emit_using_method_accept(method, dst_value, value_reg, active, done_label, span)?;
             self.bind_label(nullish_label);
             self.emit_undefined(method, span);
             self.emit_bool(true, hint, span);
-            self.emit_mov(dst_value, value_reg, span);
-            self.emit_bool(true, active, span);
-            self.emit_jmp_label(done_label, span);
-            self.bind_label(missing_label);
-            self.emit_throw_known(KnownError::NoDisposeMethod, 0, span);
-            self.bind_label(done_label);
+            self.emit_using_activate(dst_value, value_reg, active, done_label, span);
+            self.emit_using_missing(missing_label, done_label, span);
         } else {
             let missing_label = self.new_label();
             let done_label = self.new_label();
@@ -367,18 +372,50 @@ impl<'a> Compiler<'a> {
             self.emit_require_typeof(value_reg, USING_TYPES, KnownError::NotDisposable, span)?;
             self.emit_symbol_prop(method, value_reg, SYMBOL_DISPOSE, span)?;
             self.emit_ext_nullish_jump(ExtOp::JmpIfNullish, method, missing_label, span);
-            self.emit_require_typeof(method, CALLABLE, KnownError::NoDisposeMethod, span)?;
-            self.emit_mov(dst_value, value_reg, span);
-            self.emit_bool(true, active, span);
-            self.emit_jmp_label(done_label, span);
-            self.bind_label(missing_label);
-            self.emit_throw_known(KnownError::NoDisposeMethod, 0, span);
-            self.bind_label(done_label);
+            self.emit_using_method_accept(method, dst_value, value_reg, active, done_label, span)?;
+            self.emit_using_missing(missing_label, done_label, span);
         }
         Ok(())
     }
 
     #[optimize(size)]
+    fn emit_using_method_accept(
+        &mut self,
+        method: u8,
+        dst_value: u8,
+        value_reg: u8,
+        active: u8,
+        done_label: usize,
+        span: Span,
+    ) -> Result<(), JsError> {
+        self.emit_require_typeof(method, CALLABLE, KnownError::NoDisposeMethod, span)?;
+        self.emit_using_activate(dst_value, value_reg, active, done_label, span);
+        Ok(())
+    }
+
+    #[optimize(size)]
+    fn emit_using_activate(
+        &mut self,
+        dst_value: u8,
+        value_reg: u8,
+        active: u8,
+        done_label: usize,
+        span: Span,
+    ) {
+        self.emit_mov(dst_value, value_reg, span);
+        self.emit_bool(true, active, span);
+        self.emit_jmp_label(done_label, span);
+    }
+
+    #[optimize(size)]
+    fn emit_using_missing(&mut self, missing_label: usize, done_label: usize, span: Span) {
+        self.bind_label(missing_label);
+        self.emit_throw_known(KnownError::NoDisposeMethod, 0, span);
+        self.bind_label(done_label);
+    }
+
+    #[optimize(size)]
+    #[inline(never)]
     fn emit_using_name(&mut self, value_reg: u8, atom: Atom, span: Span) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let base = self.alloc_temps(8, span)?;
@@ -411,6 +448,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn emit_require_typeof(
         &mut self,
         reg: u8,
@@ -437,6 +475,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn emit_using_cleanup(
         &mut self,
         resources: &[UsingResource],
@@ -452,27 +491,7 @@ impl<'a> Compiler<'a> {
             self.bind_label(try_start);
             let mark = self.temp_mark();
             let result_reg = self.alloc_temp(span)?;
-            if resource.is_async {
-                let call_label = self.new_label();
-                let result_label = self.new_label();
-                let undef = self.alloc_temp(span)?;
-                let cmp = self.alloc_temp(span)?;
-                self.emit_load_prim(PrimKind::Undefined, undef, span);
-                self.emit_abc(Opcode::StrictEq, cmp, resource.method_reg, undef, span);
-                self.emit_jmp_if_false_label(cmp, call_label, span);
-                self.emit_undefined(result_reg, span);
-                self.emit_jmp_label(result_label, span);
-                self.bind_label(call_label);
-                self.emit_call_zero(result_reg, resource.method_reg, resource.value_reg, span)?;
-                self.bind_label(result_label);
-                let keep_result = self.new_label();
-                self.emit_jmp_if_true_label(resource.async_hint_reg, keep_result, span);
-                self.emit_undefined(result_reg, span);
-                self.bind_label(keep_result);
-                self.emit_await_op(result_reg, result_reg, span);
-            } else {
-                self.emit_call_zero(result_reg, resource.method_reg, resource.value_reg, span)?;
-            }
+            self.emit_using_dispose(*resource, result_reg, span)?;
             self.free_temps(mark);
             let try_end = self.new_label();
             self.bind_label(try_end);
@@ -510,6 +529,38 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
+    fn emit_using_dispose(
+        &mut self,
+        resource: UsingResource,
+        result_reg: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if !resource.is_async {
+            return self.emit_call_zero(result_reg, resource.method_reg, resource.value_reg, span);
+        }
+        let call_label = self.new_label();
+        let result_label = self.new_label();
+        let undef = self.alloc_temp(span)?;
+        let cmp = self.alloc_temp(span)?;
+        self.emit_load_prim(PrimKind::Undefined, undef, span);
+        self.emit_abc(Opcode::StrictEq, cmp, resource.method_reg, undef, span);
+        self.emit_jmp_if_false_label(cmp, call_label, span);
+        self.emit_undefined(result_reg, span);
+        self.emit_jmp_label(result_label, span);
+        self.bind_label(call_label);
+        self.emit_call_zero(result_reg, resource.method_reg, resource.value_reg, span)?;
+        self.bind_label(result_label);
+        let keep_result = self.new_label();
+        self.emit_jmp_if_true_label(resource.async_hint_reg, keep_result, span);
+        self.emit_undefined(result_reg, span);
+        self.bind_label(keep_result);
+        self.emit_await_op(result_reg, result_reg, span);
+        Ok(())
+    }
+
+    #[optimize(size)]
+    #[inline(never)]
     pub(super) fn emit_finalizer_return(&mut self, ctx: &Ctx, value: u8, span: Span) -> R {
         let Some(frame) = ctx.finalizers.last() else {
             self.emit_abx(Opcode::Return, value, 0, span);
@@ -524,6 +575,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn emit_finalizer_jump(
         &mut self,
         ctx: &mut Ctx,
@@ -554,6 +606,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn compile_return(&mut self, arg: ExprId, span: Span, ctx: &Ctx) -> R {
         let finalized = ctx.finalizers.last().map(|frame| frame.value_reg);
         if arg.is_none() && finalized.is_none() {
@@ -592,6 +645,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn compile_break_continue(
         &mut self,
         lbl: Option<Atom>,
@@ -632,6 +686,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn emit_finalizer_dispatch(
         &mut self,
         ctx: &mut Ctx,

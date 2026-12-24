@@ -27,15 +27,16 @@ use instance_of::function_has_instance;
 #[cfg(test)]
 mod source_tests;
 
+use super::meta::{MethodSpec, lock_ctor_prototype};
 use super::object::{
     CLOSURE_META_FLAG, add_method, define_accessor, define_data, is_callable, own_entry,
     set_function_meta,
 };
 use super::{R, arg, array_get, array_len, ctor, err, sval, to_bool, to_str, with_roots};
 
-const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 const META_FLAGS: PropertyFlags = PropertyFlags::CONFIGURABLE;
 const SOURCE_SLOT: &str = "\0ksFunctionSource";
+const TO_STRING_ERROR: &str = "Function.prototype.toString requires that 'this' be a Function";
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 const BOUND_CHUNK_FLAG: u16 = 1 << 15;
 /// The helper and the receiver cell. Bound arguments follow, each in a cell of its own;
@@ -44,6 +45,10 @@ pub(crate) const BOUND_CELLS: usize = 2;
 // Header flag on `ObjectKind::Closure` marking bound functions so calls skip chunk entry
 // checks. Bit 11 is free on closures and only used as a view flag on typed arrays.
 pub(crate) const FLAG_BOUND: u16 = 1 << 11;
+const BOUND_UPVALUE: UpvalueDesc = UpvalueDesc {
+    is_local: false,
+    index: 0,
+};
 
 fn source_slot_atom(vm: &mut Vm) -> Atom {
     let raw = vm.atoms.intern(SOURCE_SLOT);
@@ -76,16 +81,25 @@ pub(crate) fn set_function_source(
     });
 }
 
+#[inline(always)]
+fn chunk_from_payload(vm: &Vm, payload: u64) -> Option<ChunkId> {
+    core::num::NonZeroU32::new((payload >> 32) as u32)
+        .map(ChunkId::new)
+        .or_else(|| {
+            vm.heap
+                .closures
+                .get_raw(payload as u32)
+                .and_then(|data| data.chunk)
+        })
+}
+
 /// The code of `id` when it is a closure, also when its code is not resident.
 pub(crate) fn closure_chunk_of(vm: &Vm, id: ObjectId) -> Option<ChunkId> {
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Closure {
         return None;
     }
-    vm.heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)
+    chunk_from_payload(vm, header.payload)
 }
 
 fn closure_body(vm: &Vm, value: Value) -> Option<&ChunkBody> {
@@ -103,17 +117,9 @@ fn bound_target(vm: &Vm, value: Value) -> Option<Value> {
     data.env.map(Value::from_object)
 }
 
-fn push_source_escape(out: &mut String, unit: u16) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push('\\');
-    out.push('u');
-    for shift in (0..4u32).rev() {
-        let nibble = ((u32::from(unit) >> (shift * 4)) & 0xF) as usize;
-        out.push(char::from(HEX[nibble]));
-    }
-}
-
+#[optimize(size)]
 fn function_source_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<String> {
+    use std::fmt::Write;
     let id = to_str(vm, host, value)?;
     if vm.heap.strings.is_ascii(id) {
         return Ok(vm.heap.strings.to_rust_string_lossy(id));
@@ -125,7 +131,7 @@ fn function_source_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value)
     let mut escaped = String::with_capacity(source.len() + 12);
     for ch in source.chars() {
         if let Some(unit) = crate::parser::surrogate_placeholder_unit(ch) {
-            push_source_escape(&mut escaped, unit);
+            let _ = write!(escaped, "\\u{unit:04x}");
         } else {
             escaped.push(ch);
         }
@@ -133,30 +139,25 @@ fn function_source_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value)
     Ok(escaped)
 }
 
+#[optimize(size)]
 fn function_ctor_parts(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     args: &[Value],
 ) -> R<(String, String)> {
-    let mut params = String::new();
-    let mut body = String::new();
-    let count = args.len();
-    for (index, &value) in args.iter().enumerate() {
-        let text = function_source_text(vm, host, value)?;
-        if index + 1 == count {
-            body = text;
-        } else {
-            if index > 0 {
-                params.push(',');
-            }
-            params.push_str(&text);
-        }
+    let Some((body, params_args)) = args.split_last() else {
+        return Ok((String::new(), String::new()));
+    };
+    let mut params = Vec::with_capacity(params_args.len());
+    for &value in params_args {
+        params.push(function_source_text(vm, host, value)?);
     }
-    Ok((params, body))
+    Ok((params.join(","), function_source_text(vm, host, *body)?))
 }
 
 /// Compiles a parsed `new Function` body directly, keeping the 4 KB lazy deferral threshold.
 /// Skipping the wrapper script avoids an extra chunk, closure, and interpreter frame per call.
+#[optimize(size)]
 fn compile_dynamic_function(
     vm: &mut Vm,
     program: crate::parser::ast::Program,
@@ -182,22 +183,6 @@ fn compile_dynamic_function(
     let bytes = vm.chunks.page_bytes();
     vm.heap.external.set_code_bytes(bytes);
     Ok(chunk)
-}
-
-fn alloc_dynamic_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
-    let mut header = ObjHeader::new(ObjectKind::Closure);
-    header.proto = vm.intrinsics.function_proto;
-    header.flags |= FLAG_CALLABLE;
-    let object = vm.rooted_alloc_object(SlabClass::Class2, header);
-    let index = vm.heap.alloc_closure(ClosureData {
-        chunk: Some(chunk),
-        env: None,
-        upvalues: Vec::new(),
-        home: None,
-    });
-    vm.heap
-        .set_payload(object, closure_payload(index, Some(chunk)));
-    Value::from_object(object)
 }
 
 #[optimize(size)]
@@ -237,7 +222,17 @@ fn function_ctor(
                 body.inferred_name = anonymous;
             }
         }
-        Ok(alloc_dynamic_closure(vm, chunk))
+        let mut header = ObjHeader::new(ObjectKind::Closure);
+        header.proto = vm.intrinsics.function_proto;
+        header.flags |= FLAG_CALLABLE;
+        let object = vm.rooted_alloc_object(SlabClass::Class2, header);
+        let index = vm.heap.alloc_closure(ClosureData {
+            chunk: Some(chunk),
+            ..ClosureData::default()
+        });
+        vm.heap
+            .set_payload(object, closure_payload(index, Some(chunk)));
+        Ok(Value::from_object(object))
     })
 }
 
@@ -274,35 +269,24 @@ fn coerce_this_argument(
 /// Text for `Function.prototype.call`/`apply` or `Reflect.apply` on a non-callable value.
 pub(crate) fn non_callable_message(vm: &Vm, method: &str, value: Value) -> String {
     let text = super::describe::value_text(vm, value);
-    let parts = [
-        "Function.prototype.",
-        method,
-        " was called on ",
-        text.as_str(),
-        ", which is a ",
-        crate::vm::ops::type_of(value),
-        " and not a function",
-    ];
-    super::describe::joined(&parts)
+    let kind = crate::vm::ops::type_of(value);
+    format!(
+        "Function.prototype.{method} was called on {text}, which is a {kind} and not a function"
+    )
 }
 
-#[derive(Clone, Copy)]
-enum InvokeKind {
-    Call,
-    Apply,
-}
+const MAGIC_CALL: u16 = 0;
+const MAGIC_APPLY: u16 = 1;
 
 fn invoke_method(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
-    kind: InvokeKind,
+    magic: u16,
 ) -> R<Value> {
-    let method = match kind {
-        InvokeKind::Call => "call",
-        InvokeKind::Apply => "apply",
-    };
+    let apply = magic == MAGIC_APPLY;
+    let method = if apply { "apply" } else { "call" };
     if !is_callable(vm, this) {
         return Err(err(
             ErrorKind::TypeError,
@@ -310,9 +294,10 @@ fn invoke_method(
         ));
     }
     let this_arg = arg(args, 0);
-    let list = match kind {
-        InvokeKind::Apply => Some(array_like_list(vm, host, arg(args, 1))?),
-        InvokeKind::Call => None,
+    let list = if apply {
+        Some(array_like_list(vm, host, arg(args, 1))?)
+    } else {
+        None
     };
     let rest = match &list {
         Some(list) => &list[..],
@@ -327,24 +312,6 @@ fn array_like_list(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R
         return Ok(Vec::new());
     }
     crate::builtins::proxy::create_list_from_array_like(vm, host, value, false)
-}
-
-fn function_call(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    invoke_method(vm, host, this, args, InvokeKind::Call)
-}
-
-fn function_apply(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    invoke_method(vm, host, this, args, InvokeKind::Apply)
 }
 
 /// Runs for `new` and for targets that cannot be called. Every other call goes to the target
@@ -365,7 +332,7 @@ fn bound_call_trampoline(
     let new_target = arg(args, 0);
     let call_args = arg(args, 1).as_object();
     let call_count = call_args.map_or(0, |id| array_len(vm, id));
-    if is_bound_value(vm, bound.target) {
+    let (target, this, args, new_target) = if is_bound_value(vm, bound.target) {
         let unwound = unwind_bound_chain(
             vm,
             bound,
@@ -379,58 +346,29 @@ fn bound_call_trampoline(
                 Ok(())
             },
         )?;
-        if unwound.new_target.is_undefined() {
-            let this_arg = coerce_this_argument(vm, host, unwound.target, unwound.this)?;
-            return vm.call_value(unwound.target, this_arg, &unwound.args, host);
-        }
-        return vm.construct_value_with_target(
-            host,
+        (
             unwound.target,
-            &unwound.args,
+            unwound.this,
+            unwound.args,
             unwound.new_target,
-        );
-    }
-    let mut combined = bound.args;
-    if let Some(id) = call_args {
-        combined.extend((0..call_count).map(|index| array_get(vm, id, index)));
-    }
-    let target = bound.target;
+        )
+    } else {
+        let mut combined = bound.args;
+        if let Some(id) = call_args {
+            combined.extend((0..call_count).map(|index| array_get(vm, id, index)));
+        }
+        (bound.target, bound.this, combined, new_target)
+    };
     if new_target.is_undefined() {
-        let this_arg = coerce_this_argument(vm, host, target, bound.this)?;
-        return vm.call_value(target, this_arg, &combined, host);
+        let this_arg = coerce_this_argument(vm, host, target, this)?;
+        return vm.call_value(target, this_arg, &args, host);
     }
     let effective = if new_target.as_object() == Some(closure) {
         target
     } else {
         new_target
     };
-    vm.construct_value_with_target(host, target, &combined, effective)
-}
-
-#[optimize(size)]
-fn bound_chunk(vm: &mut Vm) -> ChunkId {
-    let mut body = ChunkBody {
-        flags: ChunkFlags(BOUND_CHUNK_FLAG),
-        max_regs: 4,
-        upvalues: vec![
-            UpvalueDesc {
-                is_local: false,
-                index: 0
-            };
-            BOUND_CELLS
-        ],
-        ..ChunkBody::default()
-    };
-    body.code
-        .extend_from_slice(&encode_ext(ExtOp::CreateArguments, 3, 0));
-    body.code
-        .extend_from_slice(&encode_ext(ExtOp::GetNewTarget, 2, 0));
-    body.code
-        .push(encode_abx(Opcode::LoadPrim, 1, PrimKind::Undefined as u16));
-    body.code.push(encode_abx(Opcode::GetUpval, 0, 0));
-    body.code.push(encode_abc(Opcode::Call, 0, 2, 0));
-    body.code.push(encode_abx(Opcode::Return, 0, 0));
-    vm.register_chunk(body)
+    vm.construct_value_with_target(host, target, &args, effective)
 }
 
 /// Every bound function runs the same code with other captured values. One that nobody can
@@ -439,7 +377,21 @@ fn bound_chunk(vm: &mut Vm) -> ChunkId {
 fn install_bound_template(vm: &mut Vm) -> R<Value> {
     let name = vm.atoms.intern("boundCall");
     let helper = vm.register_native(name, bound_call_trampoline);
-    let chunk = bound_chunk(vm);
+    let mut body = ChunkBody {
+        flags: ChunkFlags(BOUND_CHUNK_FLAG),
+        max_regs: 4,
+        upvalues: vec![BOUND_UPVALUE; BOUND_CELLS],
+        ..ChunkBody::default()
+    };
+    body.code.extend(encode_ext(ExtOp::CreateArguments, 3, 0));
+    body.code.extend(encode_ext(ExtOp::GetNewTarget, 2, 0));
+    body.code.extend([
+        encode_abx(Opcode::LoadPrim, 1, PrimKind::Undefined as u16),
+        encode_abx(Opcode::GetUpval, 0, 0),
+        encode_abc(Opcode::Call, 0, 2, 0),
+        encode_abx(Opcode::Return, 0, 0),
+    ]);
+    let chunk = vm.register_chunk(body);
     let template = with_roots(vm, |vm| {
         vm.root_temp(helper);
         let mut header = ObjHeader::new(ObjectKind::Closure);
@@ -447,8 +399,7 @@ fn install_bound_template(vm: &mut Vm) -> R<Value> {
         let object = vm.rooted_alloc_object(SlabClass::Class1, header);
         let upvalues = [helper, Value::UNDEFINED, Value::NULL]
             .map(|value| closed_cell(vm, value))
-            .into_iter()
-            .collect();
+            .to_vec();
         set_bound_data(vm, object, chunk, (None, None), upvalues);
         Ok(Value::from_object(object))
     })?;
@@ -540,11 +491,8 @@ fn alloc_bound_closure(
     // Nothing can collect from here on, as a collection would free cells without a closure.
     let mut upvalues = vm.heap.spare_lists.take(BOUND_CELLS + args.len());
     let (home, this_cell) = bound_this_cell(vm, this, undef, null);
-    upvalues.push(helper);
-    upvalues.push(this_cell);
-    for &value in args {
-        upvalues.push(closed_cell(vm, value));
-    }
+    upvalues.extend([helper, this_cell]);
+    upvalues.extend(args.iter().map(|&value| closed_cell(vm, value)));
     set_bound_data(vm, object, chunk, (target.as_object(), home), upvalues);
     Ok(Value::from_object(object))
 }
@@ -571,15 +519,9 @@ pub(crate) fn bind_plain_closure(
     {
         return Value::EMPTY;
     }
-    let target_chunk = core::num::NonZeroU32::new((target_header.payload >> 32) as u32)
-        .map(ChunkId::new)
-        .or_else(|| {
-            vm.heap
-                .closures
-                .get_raw(target_header.payload as u32)
-                .and_then(|data| data.chunk)
-        });
-    let Some(target_entry) = target_chunk.and_then(|chunk| vm.chunks.get(chunk)) else {
+    let Some(target_entry) =
+        chunk_from_payload(vm, target_header.payload).and_then(|chunk| vm.chunks.get(chunk))
+    else {
         return Value::EMPTY;
     };
     if target_entry.flags().is_none() {
@@ -707,12 +649,7 @@ fn function_bind(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    if !is_callable(vm, this) {
-        return Err(err(
-            ErrorKind::TypeError,
-            "Function.prototype.bind called on non-callable",
-        ));
-    }
+    require_callable_object(vm, this, "Function.prototype.bind called on non-callable")?;
     let proto = crate::builtins::reflect::object_get_proto(vm, host, this)?;
     with_roots(vm, |vm| {
         vm.root_temp(this);
@@ -748,55 +685,47 @@ fn meta_for_bound(
     Ok([length, name])
 }
 
+/// Requires `this` to be callable, throwing the caller's TypeError message otherwise.
+#[optimize(size)]
+fn require_callable_object(vm: &Vm, this: Value, message: &str) -> R<ObjectId> {
+    this.as_object()
+        .filter(|_| is_callable(vm, this))
+        .ok_or_else(|| err(ErrorKind::TypeError, message))
+}
+
+#[optimize(size)]
 fn function_to_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> R<Value> {
-    let Some(id) = this.as_object().filter(|_| is_callable(vm, this)) else {
-        return Err(err(
-            ErrorKind::TypeError,
-            "Function.prototype.toString requires that 'this' be a Function",
-        ));
-    };
+    let id = require_callable_object(vm, this, TO_STRING_ERROR)?;
     let source_atom = source_slot_atom(vm);
     let source = get_property(vm, host, this, source_atom)?;
     if source.is_string() {
         return Ok(source);
     }
     let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Closure {
-        let entry = vm
-            .heap
-            .closures
-            .get_raw(header.payload as u32)
-            .and_then(|data| data.chunk)
-            .and_then(|chunk| vm.chunks.get(chunk));
-        if let Some(entry) = entry
-            && let Some(text) = entry.source_text()
+    let entry = closure_chunk_of(vm, id).and_then(|chunk| vm.chunks.get(chunk));
+    if let Some(entry) = entry
+        && let Some(text) = entry.source_text()
+    {
+        if entry.anonymous_source
+            && let Some(rest) = text.strip_prefix("function ")
         {
-            if entry.anonymous_source
-                && let Some(rest) = text.strip_prefix("function ")
-            {
-                let formatted = format!("function anonymous{rest}");
-                return Ok(sval(vm, &formatted));
-            }
-            let id = if text.is_ascii() {
-                vm.heap.strings.intern_latin1(text.as_bytes())
-            } else {
-                vm.heap.strings.intern_str(text)
-            };
-            return Ok(Value::from_string(id));
+            let formatted = format!("function anonymous{rest}");
+            return Ok(sval(vm, &formatted));
         }
+        let id = if text.is_ascii() {
+            vm.heap.strings.intern_latin1(text.as_bytes())
+        } else {
+            vm.heap.strings.intern_str(text)
+        };
+        return Ok(Value::from_string(id));
     }
     let name = match header.kind {
-        ObjectKind::Closure => vm
-            .heap
-            .closures
-            .get_raw(header.payload as u32)
-            .and_then(|data| data.chunk)
-            .and_then(|chunk| vm.chunks.get(chunk))
+        ObjectKind::Closure => entry
             .map(|entry| vm.atoms.resolve(entry.name()).unwrap_or(""))
             .unwrap_or(""),
         ObjectKind::NativeFn => vm
@@ -838,6 +767,27 @@ fn throw_restricted_property(
     ))
 }
 
+/// Returns the realm's frozen `caller`/`arguments` thrower, creating it once per realm.
+#[inline(never)]
+#[optimize(size)]
+fn realm_arguments_thrower(vm: &mut Vm) -> Value {
+    let key = vm.atoms.intern("__ks_arguments_thrower");
+    if let Some(binding) = vm.global_binding(key) {
+        return binding.value;
+    }
+    let value = vm.register_native(Atom::CALLEE, throw_restricted_property);
+    super::meta::set_flags(vm, value, FLAG_NON_CONSTRUCTIBLE);
+    if let Some(id) = value.as_object() {
+        define_meta(vm, id, "", 0, PropertyFlags::NONE);
+        let mut header = vm.heap.header(id);
+        header.flags &= !crate::heap::FLAG_EXTENSIBLE;
+        header.flags |= crate::heap::FLAG_SEALED | crate::heap::FLAG_FROZEN;
+        vm.heap.set_header(id, &header);
+    }
+    vm.declare_global(key, value, true);
+    value
+}
+
 /// Installs the `Function` constructor, prototype methods, and `hasInstance`.
 #[inline(never)]
 #[optimize(size)]
@@ -873,55 +823,29 @@ pub fn install_function_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let Some(function_id) = function_value.as_object() else {
             return Ok(());
         };
-        let _ = define_data(
-            vm,
-            function_id,
-            Atom::PROTOTYPE,
-            proto_value,
-            PropertyFlags::NONE,
-        );
+        lock_ctor_prototype(vm, function_value, function_proto);
         let _ = crate::builtins::reflect::object_delete(vm, &mut host, function_value, Atom::NAME);
         define_meta(vm, function_id, "Function", 1, META_FLAGS);
         set_function_meta(vm, proto_value, "", 0);
-        let _ = define_data(
-            vm,
-            function_proto,
-            Atom::CONSTRUCTOR,
-            function_value,
-            METHOD_FLAGS,
-        );
-        add_method(vm, proto_value, "call", function_call, 1);
-        add_method(vm, proto_value, "apply", function_apply, 2);
-        add_method(vm, proto_value, "bind", function_bind, 1);
-        for (name, method) in [
-            ("call", &mut intrinsics.function_call),
-            ("apply", &mut intrinsics.function_apply),
-        ] {
-            let atom = vm.atoms.intern(name);
-            *method = super::object::own_entry(vm, function_proto, atom)
-                .and_then(|entry| entry.value.as_object());
-        }
+        super::meta::set_builtin_prop(vm, &mut host, proto_value, "constructor", function_value);
+        let methods = [
+            MethodSpec::magic_named("call", invoke_method, MAGIC_CALL, 1),
+            MethodSpec::magic_named("apply", invoke_method, MAGIC_APPLY, 2),
+            MethodSpec::named("bind", function_bind, 1),
+        ];
+        super::meta::install_methods(vm, &mut host, proto_value, &methods);
+        let atom = vm.atoms.intern("call");
+        intrinsics.function_call =
+            own_entry(vm, function_proto, atom).and_then(|entry| entry.value.as_object());
+        let atom = vm.atoms.intern("apply");
+        intrinsics.function_apply =
+            own_entry(vm, function_proto, atom).and_then(|entry| entry.value.as_object());
         intrinsics.bound_template = install_bound_template(vm)?.as_object();
         vm.intrinsics.function_call = intrinsics.function_call;
         vm.intrinsics.function_apply = intrinsics.function_apply;
         vm.intrinsics.bound_template = intrinsics.bound_template;
         add_method(vm, proto_value, "toString", function_to_string, 0);
-        let thrower_key = vm.atoms.intern("__ks_arguments_thrower");
-        let thrower = if let Some(binding) = vm.global_binding(thrower_key) {
-            binding.value
-        } else {
-            let value = vm.register_native(Atom::CALLEE, throw_restricted_property);
-            super::meta::set_flags(vm, value, FLAG_NON_CONSTRUCTIBLE);
-            if let Some(thrower_id) = value.as_object() {
-                define_meta(vm, thrower_id, "", 0, PropertyFlags::NONE);
-                let mut header = vm.heap.header(thrower_id);
-                header.flags &= !crate::heap::FLAG_EXTENSIBLE;
-                header.flags |= crate::heap::FLAG_SEALED | crate::heap::FLAG_FROZEN;
-                vm.heap.set_header(thrower_id, &header);
-            }
-            vm.declare_global(thrower_key, value, true);
-            value
-        };
+        let thrower = realm_arguments_thrower(vm);
         intrinsics.throw_type_error = thrower.as_object();
         vm.intrinsics.throw_type_error = intrinsics.throw_type_error;
         for restricted in ["caller", "arguments"] {

@@ -184,12 +184,9 @@ pub(crate) fn install_boolean_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
     let Some(proto) = vm.intrinsics.boolean_proto else {
         return Ok(());
     };
-    let ctor_atom = Atom::CONSTRUCTOR;
     let value = super::ctor(vm, host, "Boolean", boolean_ctor, Some(proto));
     let proto_value = Value::from_object(proto);
-    set_prototype_none(vm, value, proto_value);
-    let method_flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
-    let _ = crate::builtins::object::define_data(vm, proto, ctor_atom, value, method_flags);
+    meta::link_builtin_ctor(vm, host, proto, value, None, false);
     crate::builtins::object::add_method(vm, proto_value, "toString", boolean_to_string, 0);
     crate::builtins::object::add_method(vm, proto_value, "valueOf", boolean_value_of, 0);
     mark_boxed_prototype(vm, proto, BOX_TAG_BOOLEAN, b(false));
@@ -260,25 +257,16 @@ pub(crate) fn to_radix_arg(vm: &mut Vm, host: Host<'_>, value: Value) -> R<u8> {
     Ok(radix as u8)
 }
 
-/// Which formatting method a digit count belongs to, with its lowest allowed value.
-enum DigitRange {
-    Fixed,
-    Exponential,
-    Precision,
-}
+const FIXED_DIGITS: (f64, &str) = (0.0, "toFixed() digits argument must be between 0 and 100");
+const EXPONENTIAL_DIGITS: (f64, &str) = (0.0, "toExponential() argument must be between 0 and 100");
+const PRECISION_DIGITS: (f64, &str) = (1.0, "toPrecision() argument must be between 1 and 100");
 
 /// Fails with the method's RangeError when a digit count is outside its inclusive range.
-fn check_digits(digits: f64, kind: DigitRange) -> R<()> {
-    let (min, message) = match kind {
-        DigitRange::Fixed => (0.0, "toFixed() digits argument must be between 0 and 100"),
-        DigitRange::Exponential => (0.0, "toExponential() argument must be between 0 and 100"),
-        DigitRange::Precision => (1.0, "toPrecision() argument must be between 1 and 100"),
-    };
+fn check_digits(digits: f64, (min, message): (f64, &str)) -> R<()> {
     if (min..=100.0).contains(&digits) {
-        Ok(())
-    } else {
-        Err(err(ErrorKind::RangeError, message))
+        return Ok(());
     }
+    Err(err(ErrorKind::RangeError, message))
 }
 
 fn js_to_string(vm: &mut Vm, host: Host<'_>, value: Value) -> R<String> {
@@ -343,21 +331,21 @@ fn number_is_predicate(
     args: &[Value],
     magic: u16,
 ) -> R<Value> {
-    let value = arg(args, 0);
+    let Some(number) = arg(args, 0).as_f64() else {
+        return Ok(b(false));
+    };
+    let integer = number.is_finite() && number.fract() == 0.0;
     let result = match magic {
-        1 => value.as_f64().is_some_and(f64::is_finite),
-        2 => value
-            .as_f64()
-            .is_some_and(|number| number.is_finite() && number.fract() == 0.0),
-        3 => value.as_f64().is_some_and(f64::is_nan),
-        4 => value.as_f64().is_some_and(|number| {
-            number.is_finite() && number.fract() == 0.0 && number.abs() <= MAX_SAFE_INTEGER
-        }),
+        1 => number.is_finite(),
+        2 => integer,
+        3 => number.is_nan(),
+        4 => integer && number.abs() <= MAX_SAFE_INTEGER,
         _ => false,
     };
     Ok(b(result))
 }
 
+#[optimize(size)]
 fn number_parse_float(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -386,6 +374,7 @@ fn whole_part(value: Value) -> Option<f64> {
     plain.then(|| number.trunc())
 }
 
+#[optimize(size)]
 fn number_parse_int(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -417,6 +406,7 @@ fn number_parse_int(
     Ok(Value::from_number(number_ops::parse_int(&text, radix)))
 }
 
+#[optimize(size)]
 fn number_to_string_method(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -448,6 +438,7 @@ fn number_to_string_method(
     }
 }
 
+#[optimize(size)]
 fn number_to_fixed(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -456,7 +447,7 @@ fn number_to_fixed(
 ) -> R<Value> {
     let value = this_number(vm, this)?;
     let digits = to_integer_arg(vm, host, arg(args, 0))?;
-    check_digits(digits, DigitRange::Fixed)?;
+    check_digits(digits, FIXED_DIGITS)?;
     let mut buffer = [0; number_ops::FIXED_DIGITS];
     if let Some(text) = number_ops::short_fixed(value, digits as u32, &mut buffer) {
         return Ok(Value::from_string(vm.heap.strings.intern_ascii(text)));
@@ -473,6 +464,7 @@ fn number_to_fixed(
     }
 }
 
+#[optimize(size)]
 fn number_to_exponential(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -490,7 +482,7 @@ fn number_to_exponential(
     {
         let text = match digits {
             Some(digits) if value.is_finite() => {
-                check_digits(digits, DigitRange::Exponential)?;
+                check_digits(digits, EXPONENTIAL_DIGITS)?;
                 number_ops::to_exponential(value, Some(digits as u32))?
             }
             None => number_ops::to_exponential(value, None)?,
@@ -506,7 +498,7 @@ fn number_to_exponential(
         let mut buffer = [Value::UNDEFINED; 1];
         let call_args: &[Value] = match digits {
             Some(digits) => {
-                check_digits(digits, DigitRange::Exponential)?;
+                check_digits(digits, EXPONENTIAL_DIGITS)?;
                 buffer[0] = Value::from_number(digits);
                 &buffer[..]
             }
@@ -516,6 +508,7 @@ fn number_to_exponential(
     }
 }
 
+#[optimize(size)]
 fn number_to_precision(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -533,7 +526,7 @@ fn number_to_precision(
     {
         let text = match precision {
             Some(precision) if value.is_finite() => {
-                check_digits(precision, DigitRange::Precision)?;
+                check_digits(precision, PRECISION_DIGITS)?;
                 number_ops::to_precision(value, precision as u32)?
             }
             _ => number_ops::number_to_string(value, 10),
@@ -545,7 +538,7 @@ fn number_to_precision(
         let Some(precision) = precision.filter(|_| value.is_finite()) else {
             return Ok(sval(vm, &number_ops::number_to_string(value, 10)));
         };
-        check_digits(precision, DigitRange::Precision)?;
+        check_digits(precision, PRECISION_DIGITS)?;
         let call_args = [Value::from_number(precision)];
         host_number_builtin(vm, host, "toPrecision", value, &call_args)
     }
@@ -561,6 +554,7 @@ fn number_value_of(
     Ok(Value::from_number(value))
 }
 
+#[optimize(size)]
 fn number_to_locale_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -594,6 +588,8 @@ const STATIC_METHODS: &[MethodSpec] = &[
     MethodSpec::magic_named("isInteger", number_is_predicate, 2, 1),
     MethodSpec::magic_named("isNaN", number_is_predicate, 3, 1),
     MethodSpec::magic_named("isSafeInteger", number_is_predicate, 4, 1),
+    MethodSpec::named("parseInt", number_parse_int, 2),
+    MethodSpec::named("parseFloat", number_parse_float, 1),
 ];
 
 const CONSTANTS: [(&str, f64); 8] = [
@@ -607,36 +603,6 @@ const CONSTANTS: [(&str, f64); 8] = [
     ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
 ];
 
-#[optimize(size)]
-fn install_proto_methods(vm: &mut Vm, host: &mut BuiltinHost, proto: Value) {
-    meta::install_methods(vm, host, proto, PROTO_METHODS);
-}
-
-#[optimize(size)]
-fn install_static_constants(vm: &mut Vm, host: &mut BuiltinHost, constructor: Value) {
-    for (name, value) in CONSTANTS {
-        super::set_prop(vm, host, constructor, name, Value::from_f64(value));
-    }
-}
-
-#[optimize(size)]
-fn install_static_methods(vm: &mut Vm, host: &mut BuiltinHost, constructor: Value) -> R<()> {
-    meta::install_methods(vm, host, constructor, STATIC_METHODS);
-    let parse_int_spec = MethodSpec::named("parseInt", number_parse_int, 2);
-    let parse_float_spec = MethodSpec::named("parseFloat", number_parse_float, 1);
-    meta::install_method_one(vm, host, constructor, parse_int_spec)?;
-    meta::install_method_one(vm, host, constructor, parse_float_spec)?;
-    let parse_int_atom = vm.atoms.intern("parseInt");
-    let parse_float_atom = vm.atoms.intern("parseFloat");
-    let parse_int = get_property(vm, host, constructor, parse_int_atom)?;
-    vm.root_temp(parse_int);
-    let parse_float = get_property(vm, host, constructor, parse_float_atom)?;
-    vm.root_temp(parse_float);
-    vm.declare_global(parse_int_atom, parse_int, true);
-    vm.declare_global(parse_float_atom, parse_float, true);
-    Ok(())
-}
-
 /// Installs `Number` constants, statics, and prototype methods.
 #[optimize(size)]
 pub fn install_number_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
@@ -648,11 +614,18 @@ pub fn install_number_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         vm.intrinsics.number_proto = Some(proto);
         let constructor = super::ctor(vm, &mut host, "Number", number_ctor, Some(proto));
         let proto_value = Value::from_object(proto);
-        set_prototype_none(vm, constructor, proto_value);
-        super::set_prop(vm, &mut host, proto_value, "constructor", constructor);
-        install_static_constants(vm, &mut host, constructor);
-        install_static_methods(vm, &mut host, constructor)?;
-        install_proto_methods(vm, &mut host, proto_value);
+        meta::link_builtin_ctor(vm, &mut host, proto, constructor, None, false);
+        for (name, value) in CONSTANTS {
+            super::set_prop(vm, &mut host, constructor, name, Value::from_f64(value));
+        }
+        meta::install_methods(vm, &mut host, constructor, STATIC_METHODS);
+        for name in ["parseInt", "parseFloat"] {
+            let atom = vm.atoms.intern(name);
+            let value = get_property(vm, &mut host, constructor, atom)?;
+            vm.root_temp(value);
+            vm.declare_global(atom, value, true);
+        }
+        meta::install_methods(vm, &mut host, proto_value, PROTO_METHODS);
         mark_boxed_prototype(vm, proto, BOX_TAG_NUMBER, Value::from_i32(0));
         Ok(())
     });

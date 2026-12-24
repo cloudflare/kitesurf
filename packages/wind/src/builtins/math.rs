@@ -42,6 +42,7 @@ fn number_result(value: f64) -> Value {
     }
 }
 
+#[optimize(size)]
 fn collect_numbers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> R<Vec<f64>> {
     let mut values = Vec::with_capacity(args.len());
     for &value in args {
@@ -51,27 +52,13 @@ fn collect_numbers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) ->
 }
 
 #[cfg(feature = "local-math-cold")]
+#[rustfmt::skip]
 const UNARY_KERNELS: [fn(f64) -> f64; 20] = [
-    math_ops::acos,
-    math_ops::acosh,
-    math_ops::asin,
-    math_ops::asinh,
-    math_ops::atan,
-    math_ops::atanh,
-    math_ops::cbrt,
-    math_ops::cos,
-    math_ops::cosh,
-    math_ops::exp,
-    math_ops::expm1,
-    math_ops::fround,
-    math_ops::log,
-    math_ops::log1p,
-    math_ops::log10,
-    math_ops::log2,
-    math_ops::sin,
-    math_ops::sinh,
-    math_ops::tan,
-    math_ops::tanh,
+    math_ops::acos, math_ops::acosh, math_ops::asin, math_ops::asinh,
+    math_ops::atan, math_ops::atanh, math_ops::cbrt, math_ops::cos,
+    math_ops::cosh, math_ops::exp, math_ops::expm1, math_ops::fround,
+    math_ops::log, math_ops::log1p, math_ops::log10, math_ops::log2,
+    math_ops::sin, math_ops::sinh, math_ops::tan, math_ops::tanh,
 ];
 
 #[cfg(not(feature = "local-math-cold"))]
@@ -119,6 +106,7 @@ fn math_unary(
     }
 }
 
+#[optimize(size)]
 fn math_f16round(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -147,12 +135,9 @@ fn math_f16round(
     }
 }
 
-const INTEGRAL_KERNELS: [fn(f64) -> f64; 4] = [
-    math_ops::ceil,
-    math_ops::floor,
-    math_ops::round,
-    math_ops::trunc,
-];
+#[rustfmt::skip]
+const INTEGRAL_KERNELS: [fn(f64) -> f64; 4] =
+    [math_ops::ceil, math_ops::floor, math_ops::round, math_ops::trunc];
 
 fn math_integral_unary(
     vm: &mut Vm,
@@ -203,11 +188,18 @@ fn math_sqrt(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Va
     Ok(Value::from_number(math_ops::sqrt(number)))
 }
 
-#[cfg(feature = "local-math-cold")]
+#[optimize(size)]
 fn math_atan2(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    let y = to_number_arg(vm, host, arg(args, 0))?;
-    let x = to_number_arg(vm, host, arg(args, 1))?;
-    Ok(Value::from_number(math_ops::atan2(y, x)))
+    #[cfg(feature = "local-math-cold")]
+    {
+        let y = to_number_arg(vm, host, arg(args, 0))?;
+        let x = to_number_arg(vm, host, arg(args, 1))?;
+        Ok(Value::from_number(math_ops::atan2(y, x)))
+    }
+    #[cfg(not(feature = "local-math-cold"))]
+    {
+        host_math(vm, host, "atan2", args)
+    }
 }
 
 fn math_clz32(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
@@ -218,33 +210,6 @@ fn math_clz32(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
     let number = to_number_arg(vm, host, value)?;
     let bits = number_ops::to_uint32(number);
     Ok(Value::from_i32(math_ops::clz32(bits) as i32))
-}
-
-#[optimize(size)]
-fn math_special(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-    magic: u16,
-) -> R<Value> {
-    match magic {
-        1 => math_abs(vm, host, _this, args),
-        2 => math_sign(vm, host, _this, args),
-        3 => math_sqrt(vm, host, _this, args),
-        4 => math_f16round(vm, host, _this, args),
-        #[cfg(feature = "local-math-cold")]
-        5 => math_atan2(vm, host, _this, args),
-        #[cfg(feature = "local-math-cold")]
-        6 => math_pow(vm, host, _this, args),
-        7 => math_imul(vm, host, _this, args),
-        8 => math_clz32(vm, host, _this, args),
-        #[cfg(not(feature = "local-math-cold"))]
-        5 => host_math(vm, host, "atan2", args),
-        #[cfg(not(feature = "local-math-cold"))]
-        6 => host_math(vm, host, "pow", args),
-        _ => Err(err(ErrorKind::InternalError, "invalid Math method tag")),
-    }
 }
 
 #[cfg(feature = "local-math-cold")]
@@ -273,12 +238,13 @@ fn math_imul(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Va
 
 #[inline(always)]
 fn fold_numbers<const MIN: bool>(args: &[Value]) -> Value {
+    let identity = if MIN {
+        f64::INFINITY
+    } else {
+        f64::NEG_INFINITY
+    };
     match args {
-        [] => Value::from_f64(if MIN {
-            f64::INFINITY
-        } else {
-            f64::NEG_INFINITY
-        }),
+        [] => Value::from_f64(identity),
         [value] => Value::from_number(value.as_f64().unwrap_or(f64::NAN)),
         [first, second] => {
             let a = first.as_f64().unwrap_or(f64::NAN);
@@ -286,11 +252,7 @@ fn fold_numbers<const MIN: bool>(args: &[Value]) -> Value {
             Value::from_number(math_ops::extreme::<MIN>(a, b))
         }
         _ => {
-            let mut accumulator = if MIN {
-                f64::INFINITY
-            } else {
-                f64::NEG_INFINITY
-            };
+            let mut accumulator = identity;
             for &value in args {
                 let number = value.as_f64().unwrap_or(f64::NAN);
                 accumulator = math_ops::extreme::<MIN>(accumulator, number);
@@ -332,26 +294,17 @@ fn min_max<const MIN: bool>(
 }
 
 #[optimize(size)]
-fn math_min_max(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-    magic: u16,
-) -> R<Value> {
-    match magic {
-        1 => min_max::<true>(vm, host, this, args),
-        2 => min_max::<false>(vm, host, this, args),
-        _ => Err(err(ErrorKind::InternalError, "invalid Math method tag")),
-    }
-}
-
-#[cfg(feature = "local-math-cold")]
-#[optimize(size)]
 fn math_pow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    let base = to_number_arg(vm, host, arg(args, 0))?;
-    let exponent = to_number_arg(vm, host, arg(args, 1))?;
-    Ok(Value::from_number(math_ops::pow(base, exponent)))
+    #[cfg(feature = "local-math-cold")]
+    {
+        let base = to_number_arg(vm, host, arg(args, 0))?;
+        let exponent = to_number_arg(vm, host, arg(args, 1))?;
+        Ok(Value::from_number(math_ops::pow(base, exponent)))
+    }
+    #[cfg(not(feature = "local-math-cold"))]
+    {
+        host_math(vm, host, "pow", args)
+    }
 }
 
 fn math_random(
@@ -459,47 +412,40 @@ fn math_sum_precise(
     Ok(Value::from_number(math_ops::sum_precise(&values)))
 }
 
-#[optimize(size)]
-fn install_constants(vm: &mut Vm, host: &mut BuiltinHost, math: Value) {
-    for (name, value) in CONSTANTS {
-        super::set_prop(vm, host, math, name, Value::from_f64(value));
-    }
-}
-
 const METHODS: &[MethodSpec] = &[
-    MethodSpec::magic("abs", math_special, 1),
+    MethodSpec::direct("abs", math_abs),
     MethodSpec::magic("acos", math_unary, 1),
     MethodSpec::magic("acosh", math_unary, 2),
     MethodSpec::magic("asin", math_unary, 3),
     MethodSpec::magic("asinh", math_unary, 4),
     MethodSpec::magic("atan", math_unary, 5),
     MethodSpec::magic("atanh", math_unary, 6),
-    MethodSpec::magic("atan2", math_special, 5),
+    MethodSpec::direct("atan2", math_atan2),
     MethodSpec::magic("cbrt", math_unary, 7),
     MethodSpec::magic("ceil", math_integral_unary, 1),
-    MethodSpec::magic("clz32", math_special, 8),
+    MethodSpec::direct("clz32", math_clz32),
     MethodSpec::magic("cos", math_unary, 8),
     MethodSpec::magic("cosh", math_unary, 9),
     MethodSpec::magic("exp", math_unary, 10),
     MethodSpec::magic("expm1", math_unary, 11),
     MethodSpec::magic("floor", math_integral_unary, 2),
     MethodSpec::magic("fround", math_unary, 12),
-    MethodSpec::magic("f16round", math_special, 4),
+    MethodSpec::direct("f16round", math_f16round),
     MethodSpec::direct("hypot", math_hypot),
-    MethodSpec::magic("imul", math_special, 7),
+    MethodSpec::direct("imul", math_imul),
     MethodSpec::magic("log", math_unary, 13),
     MethodSpec::magic("log1p", math_unary, 14),
     MethodSpec::magic("log10", math_unary, 15),
     MethodSpec::magic("log2", math_unary, 16),
-    MethodSpec::magic("max", math_min_max, 2),
-    MethodSpec::magic("min", math_min_max, 1),
-    MethodSpec::magic("pow", math_special, 6),
+    MethodSpec::direct("max", min_max::<false>),
+    MethodSpec::direct("min", min_max::<true>),
+    MethodSpec::direct("pow", math_pow),
     MethodSpec::direct("random", math_random),
     MethodSpec::magic("round", math_integral_unary, 3),
-    MethodSpec::magic("sign", math_special, 2),
+    MethodSpec::direct("sign", math_sign),
     MethodSpec::magic("sin", math_unary, 17),
     MethodSpec::magic("sinh", math_unary, 18),
-    MethodSpec::magic("sqrt", math_special, 3),
+    MethodSpec::direct("sqrt", math_sqrt),
     MethodSpec::named("sumPrecise", math_sum_precise, 1),
     MethodSpec::magic("tan", math_unary, 19),
     MethodSpec::magic("tanh", math_unary, 20),
@@ -526,7 +472,9 @@ pub fn install_math_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let math_value = Value::from_object(math);
         vm.root_temp(math_value);
         vm.declare_global(math_atom, math_value, true);
-        install_constants(vm, &mut host, math_value);
+        for (name, value) in CONSTANTS {
+            super::set_prop(vm, &mut host, math_value, name, Value::from_f64(value));
+        }
         meta::install_methods(vm, &mut host, math_value, METHODS);
         let tag_atom = Atom::from_symbol(super::symbol::SYMBOL_TO_STRING_TAG);
         let tag = sval(vm, "Math");

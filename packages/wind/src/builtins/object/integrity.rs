@@ -5,7 +5,7 @@
 //! Integrity levels: preventExtensions, seal, freeze, and the checks for them.
 
 use crate::atom::Atom;
-use crate::builtins::{R, arg, err, with_roots};
+use crate::builtins::{FALSE, R, TRUE, arg, err, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_SEALED, ObjectKind};
 use crate::host::PropDesc;
@@ -15,9 +15,32 @@ use crate::vm::Vm;
 
 use super::imp::{
     CONF, Desc, Host, KeyKind, WRITE, b, bump_proto, complete, convert_dict, define_own,
-    index_atom, is_proxy_header, key_kind, own_key_list, own_lookup,
+    index_atom, is_proxy_header, key_atom, key_kind, own_key_list, own_lookup,
 };
 use super::proxy;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Level {
+    Prevent,
+    Seal,
+    Freeze,
+}
+
+impl Level {
+    fn from_magic(magic: u16) -> Self {
+        match magic {
+            0 => Self::Prevent,
+            1 => Self::Seal,
+            _ => Self::Freeze,
+        }
+    }
+    fn seals(self) -> bool {
+        self != Self::Prevent
+    }
+    fn freezes(self) -> bool {
+        self == Self::Freeze
+    }
+}
 #[optimize(size)]
 fn materialize_elements(vm: &mut Vm, id: ObjectId) {
     let h = vm.heap.header(id);
@@ -92,24 +115,17 @@ fn prepare_arguments_integrity(vm: &mut Vm, id: ObjectId, freeze: bool) {
         }
     }
 }
-/// Restricts all properties of an object that has only named ones, and keeps its shape. Code
-/// that reads a frozen object often is common, and a dictionary would make it slower.
 #[optimize(size)]
-fn restrict_in_shape(
+pub(super) fn set_integrity(
     vm: &mut Vm,
-    id: ObjectId,
-    restrict: impl Fn(Atom, PropertyFlags) -> PropertyFlags,
-) -> bool {
-    let h = vm.heap.header(id);
-    matches!(
-        h.kind,
-        ObjectKind::Ordinary | ObjectKind::Closure | ObjectKind::NativeFn
-    ) && h.elements.is_none()
-        && vm.global_object != Some(id)
-        && crate::vm::property::change_attributes(vm, id, restrict)
-}
-#[optimize(size)]
-fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal: bool) -> R<Value> {
+    host: Host<'_>,
+    _this: Value,
+    args: &[Value],
+    magic: u16,
+) -> R<Value> {
+    let level = Level::from_magic(magic);
+    let (freeze, seal) = (level.freezes(), level.seals());
+    let target = arg(args, 0);
     let Some(id) = target.as_object() else {
         return Ok(target);
     };
@@ -154,10 +170,8 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
                 vm.root_temp(key);
             }
             for key in keys {
-                let atom = match key_kind(vm, host, key)? {
-                    KeyKind::Index(i) => index_atom(vm, i),
-                    KeyKind::Atom(a) => a,
-                };
+                let kind = key_kind(vm, host, key)?;
+                let atom = key_atom(vm, kind);
                 let mut desc = Desc {
                     configurable: Some(false),
                     ..Desc::default()
@@ -172,14 +186,7 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
                         desc.writable = Some(false);
                     }
                 }
-                let prop = PropDesc {
-                    value: desc.value,
-                    get: desc.get,
-                    set: desc.set,
-                    writable: desc.writable,
-                    enumerable: desc.enumerable,
-                    configurable: desc.configurable,
-                };
+                let prop = PropDesc::from(&desc);
                 if !proxy::proxy_define_own_property(vm, host, id, atom, &prop)? {
                     return Err(err(ErrorKind::TypeError, "Cannot define property"));
                 }
@@ -222,7 +229,14 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
             };
             PropertyFlags(old.0 & kept)
         };
-        if !restrict_in_shape(vm, id, restrict) {
+        // Keep the shape when possible: frozen-object readers are common and a dictionary is slower.
+        let h = vm.heap.header(id);
+        let in_shape = matches!(
+            h.kind,
+            ObjectKind::Ordinary | ObjectKind::Closure | ObjectKind::NativeFn
+        ) && h.elements.is_none()
+            && vm.global_object != Some(id);
+        if !in_shape || !crate::vm::property::change_attributes(vm, id, restrict) {
             convert_dict(vm, id)?;
             materialize_elements(vm, id);
             let raw = vm.heap.header(id).aux;
@@ -247,54 +261,56 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
     }
     Ok(target)
 }
-pub(super) fn object_prevent_extensions(
+#[optimize(size)]
+pub(super) fn integrity_query(
     vm: &mut Vm,
     host: Host<'_>,
     _this: Value,
     args: &[Value],
+    magic: u16,
 ) -> R<Value> {
-    set_integrity(vm, host, arg(args, 0), false, false)
-}
-pub(super) fn object_seal(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
-    set_integrity(vm, host, arg(args, 0), false, true)
-}
-pub(super) fn object_freeze(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
-    set_integrity(vm, host, arg(args, 0), true, true)
-}
-#[optimize(size)]
-fn integrity_check(vm: &mut Vm, host: Host<'_>, target: Value, frozen: bool) -> R<bool> {
+    let target = arg(args, 0);
+    if magic == 0 {
+        let Some(id) = target.as_object() else {
+            return Ok(FALSE);
+        };
+        return Ok(b(crate::builtins::reflect::object_is_extensible(
+            vm,
+            host,
+            Value::from_object(id),
+        )?));
+    }
+    let frozen = Level::from_magic(magic).freezes();
     let Some(id) = target.as_object() else {
-        return Ok(true);
+        return Ok(TRUE);
     };
     let h = vm.heap.header(id);
     if is_proxy_header(h) {
         return with_roots(vm, |vm| {
             if proxy::proxy_is_extensible(vm, host, id)? {
-                return Ok(false);
+                return Ok(b(false));
             }
             let keys = proxy::proxy_own_keys(vm, host, id)?;
             for &key in &keys {
                 vm.root_temp(key);
             }
             for key in keys {
-                let atom = match key_kind(vm, host, key)? {
-                    KeyKind::Index(i) => index_atom(vm, i),
-                    KeyKind::Atom(a) => a,
-                };
+                let kind = key_kind(vm, host, key)?;
+                let atom = key_atom(vm, kind);
                 if let Some(desc) = proxy::proxy_get_own_property_descriptor(vm, host, id, atom)?
                     && (desc.configurable.unwrap_or(false)
                         || (frozen && !desc.is_accessor() && desc.writable.unwrap_or(false)))
                 {
-                    return Ok(false);
+                    return Ok(b(false));
                 }
             }
-            Ok(true)
+            Ok(b(true))
         });
     }
     if h.flags & FLAG_EXTENSIBLE != 0
         || (h.kind == ObjectKind::Host && host.host_is_extensible(vm, h.host_handle())?)
     {
-        return Ok(false);
+        return Ok(b(false));
     }
     for key in own_key_list(vm, host, target)? {
         let Some(entry) = own_lookup(vm, host, target, key)? else {
@@ -303,24 +319,8 @@ fn integrity_check(vm: &mut Vm, host: Host<'_>, target: Value, frozen: bool) -> 
         if entry.flags.contains(CONF)
             || (frozen && !entry.flags.is_accessor() && entry.flags.is_writable())
         {
-            return Ok(false);
+            return Ok(b(false));
         }
     }
-    Ok(true)
-}
-pub(super) fn object_is_sealed(
-    vm: &mut Vm,
-    host: Host<'_>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
-    Ok(b(integrity_check(vm, host, arg(args, 0), false)?))
-}
-pub(super) fn object_is_frozen(
-    vm: &mut Vm,
-    host: Host<'_>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
-    Ok(b(integrity_check(vm, host, arg(args, 0), true)?))
+    Ok(b(true))
 }

@@ -20,7 +20,27 @@ enum Wrap {
     Attr(fn(&[u16], &[u16]) -> Vec<u16>),
 }
 
-fn wrap_html(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], wrap: Wrap) -> R<Value> {
+const HTML_METHODS: &[(&str, Wrap)] = &[
+    ("big", Wrap::Simple(ab::big)),
+    ("blink", Wrap::Simple(ab::blink)),
+    ("bold", Wrap::Simple(ab::bold)),
+    ("fixed", Wrap::Simple(ab::fixed)),
+    ("italics", Wrap::Simple(ab::italics)),
+    ("small", Wrap::Simple(ab::small)),
+    ("strike", Wrap::Simple(ab::strike)),
+    ("sub", Wrap::Simple(ab::sub)),
+    ("sup", Wrap::Simple(ab::sup)),
+    ("anchor", Wrap::Attr(ab::anchor)),
+    ("fontcolor", Wrap::Attr(ab::fontcolor)),
+    ("fontsize", Wrap::Attr(ab::fontsize)),
+    ("link", Wrap::Attr(ab::link)),
+];
+
+#[optimize(size)]
+fn html_wrapper(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic: u16) -> R<Value> {
+    let Some(&(_, wrap)) = HTML_METHODS.get(magic as usize) else {
+        unreachable!("invalid HTML wrapper magic");
+    };
     match wrap {
         Wrap::Simple(wrap) => {
             let id = this_string_id(vm, host, this)?;
@@ -37,48 +57,15 @@ fn wrap_html(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], wrap: Wra
     }
 }
 
-fn html_wrapper(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic: u16) -> R<Value> {
-    let wrap = match magic {
-        1 => Wrap::Simple(ab::big),
-        2 => Wrap::Simple(ab::blink),
-        3 => Wrap::Simple(ab::bold),
-        4 => Wrap::Simple(ab::fixed),
-        5 => Wrap::Simple(ab::italics),
-        6 => Wrap::Simple(ab::small),
-        7 => Wrap::Simple(ab::strike),
-        8 => Wrap::Simple(ab::sub),
-        9 => Wrap::Simple(ab::sup),
-        10 => Wrap::Attr(ab::anchor),
-        11 => Wrap::Attr(ab::fontcolor),
-        12 => Wrap::Attr(ab::fontsize),
-        13 => Wrap::Attr(ab::link),
-        _ => unreachable!("invalid HTML wrapper magic"),
-    };
-    wrap_html(vm, host, this, args, wrap)
-}
-
-const HTML_METHODS: &[MethodSpec] = &[
-    MethodSpec::magic("big", html_wrapper, 1),
-    MethodSpec::magic("blink", html_wrapper, 2),
-    MethodSpec::magic("bold", html_wrapper, 3),
-    MethodSpec::magic("fixed", html_wrapper, 4),
-    MethodSpec::magic("italics", html_wrapper, 5),
-    MethodSpec::magic("small", html_wrapper, 6),
-    MethodSpec::magic("strike", html_wrapper, 7),
-    MethodSpec::magic("sub", html_wrapper, 8),
-    MethodSpec::magic("sup", html_wrapper, 9),
-    MethodSpec::magic("anchor", html_wrapper, 10),
-    MethodSpec::magic("fontcolor", html_wrapper, 11),
-    MethodSpec::magic("fontsize", html_wrapper, 12),
-    MethodSpec::magic("link", html_wrapper, 13),
-];
-
 uri_global!(g_escape, uri::escape_id);
 uri_global!(g_unescape, uri::unescape_id);
 
 #[optimize(size)]
 pub(super) fn install(vm: &mut Vm, host: Host<'_>, proto: Value) {
-    meta::install_methods(vm, host, proto, HTML_METHODS);
+    for (magic, &(name, _)) in HTML_METHODS.iter().enumerate() {
+        let spec = MethodSpec::magic(name, html_wrapper, magic as u16);
+        let _ = meta::install_method_one(vm, host, proto, spec);
+    }
     let _ = global_fn(vm, "escape", g_escape);
     let _ = global_fn(vm, "unescape", g_unescape);
 }

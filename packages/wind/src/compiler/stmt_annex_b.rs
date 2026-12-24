@@ -20,6 +20,7 @@ use crate::value::Value;
 impl Compiler<'_> {
     /// Copies a block-scoped function value to its Annex B outer var binding.
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn emit_annex_b_function_update(
         &mut self,
         func: FnId,
@@ -61,6 +62,7 @@ impl Compiler<'_> {
 
     /// Compiles a single-statement function declaration in an if clause.
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn compile_implicit_block_function(
         &mut self,
         stmt: StmtId,
@@ -81,6 +83,7 @@ impl Compiler<'_> {
     /// Whether every test is a constant, so that no test can change the value they compare with.
     /// A test that is missing marks the default clause.
     #[optimize(size)]
+    #[inline(never)]
     fn has_constant_cases(&mut self, cases: Range) -> bool {
         let arena = self.arena;
         arena.cases(cases).iter().all(|case| {
@@ -91,6 +94,7 @@ impl Compiler<'_> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn typeof_switch_arg(
         &mut self,
         discriminant: ExprId,
@@ -135,6 +139,7 @@ impl Compiler<'_> {
 
     /// Compiles a switch statement with its shared case-clause lexical scope.
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn compile_switch_scoped(
         &mut self,
         discriminant: ExprId,
@@ -187,6 +192,23 @@ impl Compiler<'_> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
+    fn alloc_case_labels(
+        &mut self,
+        case_items: &[(ExprId, Range)],
+    ) -> (Vec<usize>, usize, Option<usize>) {
+        let labels: Vec<usize> = case_items.iter().map(|_| self.new_label()).collect();
+        let end = self.new_label();
+        let default_label = case_items
+            .iter()
+            .zip(&labels)
+            .rev()
+            .find_map(|(&(test, _), &label)| test.is_none().then_some(label));
+        (labels, end, default_label)
+    }
+
+    #[optimize(size)]
+    #[inline(never)]
     fn compile_switch_cases(
         &mut self,
         disc: u8,
@@ -194,14 +216,7 @@ impl Compiler<'_> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
-        let labels: Vec<usize> = case_items.iter().map(|_| self.new_label()).collect();
-        let end = self.new_label();
-        let mut default_label = None;
-        for ((test, _), &label) in case_items.iter().zip(labels.iter()) {
-            if test.is_none() {
-                default_label = Some(label);
-            }
-        }
+        let (labels, end, default_label) = self.alloc_case_labels(case_items);
         // Constants run no code, so a row of them can be tested at once. Any other test has to
         // wait until all the cases above it have failed.
         let mut constants: Vec<(Value, usize)> = Vec::new();
@@ -232,6 +247,7 @@ impl Compiler<'_> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn compile_typeof_switch_cases(
         &mut self,
         disc: u8,
@@ -239,13 +255,10 @@ impl Compiler<'_> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
-        let labels: Vec<usize> = case_items.iter().map(|_| self.new_label()).collect();
-        let end = self.new_label();
-        let mut default_label = None;
+        let (labels, end, default_label) = self.alloc_case_labels(case_items);
         let mut seen = 0u8;
         for (&(test, _), &label) in case_items.iter().zip(&labels) {
             if test.is_none() {
-                default_label = Some(label);
                 continue;
             }
             let test_id = unwrap_paren(self.arena, test);
@@ -269,6 +282,7 @@ impl Compiler<'_> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn emit_switch_bodies(
         &mut self,
         case_items: &[(ExprId, Range)],
@@ -292,6 +306,7 @@ impl Compiler<'_> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn emit_constant_cases(
         &mut self,
         disc: u8,

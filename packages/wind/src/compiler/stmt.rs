@@ -121,6 +121,7 @@ fn stmt_terminates(a: &AstArena, s: StmtId) -> bool {
     }
 }
 
+#[optimize(size)]
 fn is_iteration_stmt(kind: &StmtKind) -> bool {
     matches!(
         kind,
@@ -132,6 +133,7 @@ fn is_iteration_stmt(kind: &StmtKind) -> bool {
     )
 }
 
+#[optimize(size)]
 pub(super) fn lexical_for_head(left: &ForHead) -> Option<(VarKind, Range)> {
     match left {
         ForHead::Var(
@@ -142,6 +144,7 @@ pub(super) fn lexical_for_head(left: &ForHead) -> Option<(VarKind, Range)> {
     }
 }
 
+#[optimize(size)]
 pub(super) fn lexical_binding_kind(kind: VarKind) -> BindingKind {
     if kind == VarKind::Let {
         BindingKind::Let
@@ -152,6 +155,7 @@ pub(super) fn lexical_binding_kind(kind: VarKind) -> BindingKind {
 
 impl<'a> Compiler<'a> {
     /// Returns a register that holds the value of a fast or wide local.
+    #[optimize(size)]
     pub(crate) fn slot_value_reg(
         &mut self,
         reg: u8,
@@ -166,6 +170,7 @@ impl<'a> Compiler<'a> {
         Ok(tmp)
     }
 
+    #[optimize(size)]
     pub(super) fn push_yield_cleanup(&mut self, cleanup: YieldCleanup) {
         let flags = self.ctx().flags;
         if flags & ChunkFlags::GENERATOR != 0 {
@@ -173,6 +178,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn push_finalizer(&mut self, ctx: &mut Ctx, state: u8, value: u8, label: usize) {
         self.push_yield_cleanup(YieldCleanup::Finally {
             state,
@@ -188,11 +194,13 @@ impl<'a> Compiler<'a> {
         });
     }
 
+    #[optimize(size)]
     fn pop_finalizer(&mut self, ctx: &mut Ctx) -> Option<FinalizerFrame> {
         self.ctx_mut().yield_cleanups.pop();
         ctx.finalizers.pop()
     }
 
+    #[optimize(size)]
     pub(super) fn emit_yield_with_cleanup(&mut self, op: ExtOp, dst: u8, src: u8, span: Span) -> R {
         if self.ctx().yield_cleanups.is_empty() {
             self.emit_ext(op, u16::from(dst), u32::from(src), span);
@@ -210,6 +218,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_yield_return(&mut self, src: u8, span: Span) -> R {
         for index in (0..self.ctx().yield_cleanups.len()).rev() {
             match self.ctx().yield_cleanups[index] {
@@ -230,6 +239,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn compile_statements(&mut self, stmts: &[StmtId]) -> Result<(), JsError> {
         let mut ctx = Ctx::default();
         let entries = collect_using_stmt_entries(self.arena, stmts);
@@ -248,6 +258,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     fn compile_statements_with(&mut self, stmts: &[StmtId], ctx: &mut Ctx) -> Result<(), JsError> {
         for &stmt in stmts {
             self.compile_stmt_with(stmt, ctx)?;
@@ -306,12 +317,14 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    #[optimize(size)]
     fn leave_lexical_scope(&mut self, exit: BlockExit, span: Span) {
         self.emit_scope_close_if_captured(exit.scope_idx, exit.start_reg, span);
         self.pop_scope_frame();
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn compile_block_with(
         &mut self,
         body: Range,
@@ -347,6 +360,8 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
+    #[inline(never)]
     fn compile_stmt_with(&mut self, stmt_id: StmtId, ctx: &mut Ctx) -> Result<(), JsError> {
         if stmt_id.is_none() {
             return Ok(());
@@ -368,22 +383,64 @@ impl<'a> Compiler<'a> {
         match &node.kind {
             StmtKind::Block { body } => self.compile_block_with(*body, span, ctx),
             StmtKind::Empty => Ok(()),
-            StmtKind::Debugger => {
-                self.emit_ext(ExtOp::Debugger, 0, 0, span);
-                Ok(())
-            }
-            StmtKind::Expr { expr } => self.compile_expr_stmt(*expr, ctx),
+            StmtKind::Expr { expr } => self.compile_expr_stmt_outlined(*expr, ctx),
             StmtKind::VarDecl { kind, decls } => self.compile_var_decl(*kind, *decls, span, ctx),
             StmtKind::If {
                 test,
                 consequent,
                 alternate,
             } => self.compile_if(*test, *consequent, *alternate, span, ctx),
-            StmtKind::While { .. }
-            | StmtKind::DoWhile { .. }
-            | StmtKind::For { .. }
-            | StmtKind::ForIn { .. }
-            | StmtKind::ForOf { .. } => self.compile_loop_stmt(stmt_id, &[], span, ctx),
+            StmtKind::While { .. } | StmtKind::DoWhile { .. } | StmtKind::For { .. } => {
+                self.compile_loop_stmt_outlined(stmt_id, span, ctx)
+            }
+            StmtKind::Return { arg } => self.compile_return(*arg, span, ctx),
+            _ => self.compile_cold_stmt(stmt_id, ctx),
+        }
+    }
+
+    #[optimize(size)]
+    #[inline(never)]
+    fn compile_expr_stmt_outlined(&mut self, expr: ExprId, ctx: &Ctx) -> Result<(), JsError> {
+        self.compile_expr_stmt(expr, ctx)
+    }
+
+    #[optimize(size)]
+    #[inline(never)]
+    fn compile_loop_stmt_outlined(
+        &mut self,
+        stmt_id: StmtId,
+        span: Span,
+        ctx: &mut Ctx,
+    ) -> Result<(), JsError> {
+        self.compile_loop_stmt(stmt_id, &[], span, ctx)
+    }
+
+    #[optimize(size)]
+    #[inline(never)]
+    fn compile_cold_stmt(&mut self, stmt_id: StmtId, ctx: &mut Ctx) -> Result<(), JsError> {
+        let node = self.arena.stmt(stmt_id);
+        let span = node.span;
+        match &node.kind {
+            StmtKind::Debugger => {
+                self.emit_ext(ExtOp::Debugger, 0, 0, span);
+                Ok(())
+            }
+            StmtKind::ForIn { left, right, body } => {
+                self.compile_for_in(left, *right, *body, &[], span, ctx)
+            }
+            StmtKind::ForOf {
+                left,
+                right,
+                body,
+                is_await,
+            } => {
+                let kind = if *is_await {
+                    for_await::IterKind::Await
+                } else {
+                    for_await::IterKind::Sync
+                };
+                self.compile_for_head(kind, left, *right, *body, &[], span, ctx)
+            }
             StmtKind::Switch {
                 discriminant,
                 cases,
@@ -394,25 +451,25 @@ impl<'a> Compiler<'a> {
                 finalizer,
             } => self.compile_try(*block, handler.as_ref(), *finalizer, span, ctx),
             StmtKind::Throw { arg } => {
-                let arg = *arg;
                 let mark = self.temp_mark();
                 let reg = self.alloc_temp(span)?;
-                self.compile_expr_to(arg, reg)?;
+                self.compile_expr_to(*arg, reg)?;
                 self.emit_ext(ExtOp::Throw, reg as u16, 0, span);
                 self.free_temps(mark);
                 Ok(())
             }
-            StmtKind::Return { arg } => self.compile_return(*arg, span, ctx),
             StmtKind::Break { label } => self.compile_break_continue(*label, false, span, ctx),
             StmtKind::Continue { label } => self.compile_break_continue(*label, true, span, ctx),
             StmtKind::With { object, body } => self.compile_with(*object, *body, span, ctx),
             StmtKind::Labeled { label, body } => self.compile_labeled(*label, *body, span, ctx),
             StmtKind::FunctionDecl { func } => self.emit_annex_b_function_update(*func, span),
             StmtKind::ClassDecl { class } => self.compile_class_decl(*class, span),
+            _ => Ok(()),
         }
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn compile_var_decl(
         &mut self,
         kind: VarKind,
@@ -506,6 +563,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn compile_if(
         &mut self,
         test: ExprId,
@@ -564,6 +622,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn compile_if_branch(&mut self, stmt: StmtId, span: Span, ctx: &mut Ctx) -> R {
         if !self.ctx().strict && matches!(self.arena.stmt(stmt).kind, StmtKind::FunctionDecl { .. })
         {
@@ -608,6 +667,7 @@ impl<'a> Compiler<'a> {
         Ok(head)
     }
 
+    #[optimize(size)]
     fn close_loop(&mut self, head: &LoopHead, test: ExprId, span: Span) -> R {
         if head.tests_last {
             self.bind_label(head.test);
@@ -621,6 +681,7 @@ impl<'a> Compiler<'a> {
 
     /// Whether `update` ends in a step of a local, which one instruction does together with the
     /// jump that follows it.
+    #[optimize(size)]
     fn steps_and_jumps(&mut self, update: ExprId) -> Result<bool, JsError> {
         if update.is_none() {
             return Ok(false);
@@ -641,6 +702,7 @@ impl<'a> Compiler<'a> {
 
     #[allow(clippy::too_many_arguments)]
     #[optimize(size)]
+    #[inline(never)]
     fn compile_for_stmt(
         &mut self,
         init: &ForInit,
@@ -746,6 +808,7 @@ impl<'a> Compiler<'a> {
 
     #[allow(clippy::too_many_arguments)]
     #[optimize(size)]
+    #[inline(never)]
     fn compile_for_rest(
         &mut self,
         init: &ForInit,
@@ -799,6 +862,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn compile_for_in(
         &mut self,
         left: &ForHead,
@@ -842,6 +906,7 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[optimize(size)]
     pub(super) fn enter_for_head_scope(
         &mut self,
         left: &ForHead,
@@ -864,6 +929,7 @@ impl<'a> Compiler<'a> {
 
     #[allow(clippy::too_many_arguments)]
     #[optimize(size)]
+    #[inline(never)]
     fn compile_for_in_body(
         &mut self,
         left: &ForHead,
@@ -942,6 +1008,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn compile_class_decl(&mut self, class: ClassId, span: Span) -> Result<(), JsError> {
         let name = self.arena.classes[class.0 as usize].name;
         let Some(atom) = name else {

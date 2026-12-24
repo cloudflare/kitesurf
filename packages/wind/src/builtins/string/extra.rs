@@ -10,6 +10,7 @@
 mod collator;
 
 use crate::atom::Atom;
+use crate::builtins::meta::{self, MethodSpec};
 use crate::builtins::object::{define_data, get_global, own_entry, set_function_meta};
 use crate::builtins::proxy::is_callable_value as is_callable;
 use crate::builtins::regexp::{match_text, replace_text, search_text, split_text};
@@ -18,11 +19,11 @@ use crate::builtins::symbol::{
 };
 use crate::builtins::uri;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ElementsKind, FLAG_CTOR, Heap, ObjectKind, SlabClass};
+use crate::heap::{ElementsKind, Heap, ObjectKind, SlabClass};
 use crate::shape::PropertyFlags;
 use crate::string::Text;
 use crate::value::{ShapeId, StringId, SymbolId, Value};
-use crate::vm::{NativeFnPtr, Vm};
+use crate::vm::Vm;
 
 use super::replace::{Replacement, replace, replace_first};
 use super::string_ops;
@@ -100,30 +101,35 @@ fn call_symbol_method(
     Ok(Some(result))
 }
 
-/// The well-known-symbol protocol shared by `match` and `matchAll`.
-enum SymbolOp {
-    Match,
-    MatchAll,
-}
-
-fn symbol_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], op: SymbolOp) -> R<Value> {
-    let fast_match = matches!(op, SymbolOp::Match);
-    let (symbol, create_flags, global_check, missing) = match op {
-        SymbolOp::Match => (SYMBOL_MATCH, None, None, "RegExp @@match is not a function"),
-        SymbolOp::MatchAll => (
+/// The well-known-symbol protocol shared by `match`, `matchAll` and `search`.
+#[optimize(size)]
+fn symbol_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic: u16) -> R<Value> {
+    let (symbol, create_flags, global_check, missing) = match magic {
+        0 => (SYMBOL_MATCH, None, None, "RegExp @@match is not a function"),
+        1 => (
             SYMBOL_MATCH_ALL,
             Some("g"),
             Some("String.prototype.matchAll called with a non-global RegExp argument"),
             "RegExp @@matchAll is not a function",
         ),
+        _ => (
+            SYMBOL_SEARCH,
+            None,
+            None,
+            "RegExp @@search is not a function",
+        ),
     };
     let receiver = require_coercible(this)?;
     let regexp = arg(args, 0);
-    if fast_match
-        && regexp.is_object()
-        && let Some(result) = match_text(vm, &mut *host, regexp, receiver)
-    {
-        return result;
+    if regexp.is_object() {
+        let fast = match magic {
+            0 => match_text(vm, &mut *host, regexp, receiver),
+            2 => search_text(vm, regexp, receiver),
+            _ => None,
+        };
+        if let Some(result) = fast {
+            return result;
+        }
     }
     with_roots(vm, |vm| {
         vm.root_temp(receiver);
@@ -152,50 +158,12 @@ fn symbol_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], op: Sym
     })
 }
 
-fn s_match(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    symbol_call(vm, host, this, args, SymbolOp::Match)
-}
-
-fn s_search(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = require_coercible(this)?;
-    let regexp = arg(args, 0);
-    if regexp.is_object()
-        && let Some(result) = search_text(vm, regexp, receiver)
-    {
-        return result;
-    }
-    with_roots(vm, |vm| {
-        vm.root_temp(receiver);
-        vm.root_temp(regexp);
-        if regexp.is_object()
-            && let Some(result) =
-                call_symbol_method(vm, &mut *host, regexp, SYMBOL_SEARCH, &[receiver])?
-        {
-            return Ok(result);
-        }
-        let input = to_str(vm, &mut *host, receiver)?;
-        let input_value = sv(input);
-        vm.root_temp(input_value);
-        let rx = regexp_create(vm, &mut *host, regexp, Value::UNDEFINED)?;
-        vm.root_temp(rx);
-        match call_symbol_method(vm, &mut *host, rx, SYMBOL_SEARCH, &[input_value])? {
-            Some(result) => Ok(result),
-            None => Err(err(
-                ErrorKind::TypeError,
-                "RegExp @@search is not a function",
-            )),
-        }
-    })
-}
-
-fn s_match_all(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    symbol_call(vm, host, this, args, SymbolOp::MatchAll)
-}
-
+#[optimize(size)]
 fn to_index(vm: &mut Vm, host: Host<'_>, value: Value) -> R<u32> {
     Ok(to_num(vm, host, value)?.max(0.0).min(f64::from(u32::MAX)) as u32)
 }
 
+#[optimize(size)]
 fn s_iter(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     let receiver = require_coercible(this)?;
     let input = to_str(vm, host, receiver)?;
@@ -226,6 +194,7 @@ fn s_iter(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     })
 }
 
+#[optimize(size)]
 fn s_iter_next(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     let Some(id) = this.as_object() else {
         return Err(err(ErrorKind::TypeError, "bad iterator receiver"));
@@ -252,6 +221,7 @@ fn s_iter_next(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Valu
     })
 }
 
+#[optimize(size)]
 fn require_global_flags(vm: &mut Vm, host: Host<'_>, regexp: Value, message: &str) -> R<()> {
     let flags_atom = vm.atoms.intern("flags");
     let flags = crate::vm::get_property(vm, host, regexp, flags_atom)?;
@@ -445,6 +415,7 @@ fn s_split(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value>
 
 type UriOp = fn(&mut Heap, StringId) -> Result<StringId, JsError>;
 
+#[optimize(size)]
 pub(super) fn uri_global_call(
     vm: &mut Vm,
     host: Host<'_>,
@@ -498,30 +469,25 @@ uri_global!(g_encode_comp, uri::encode_uri_component_id);
 uri_global!(g_decode_uri, uri::decode_uri_id);
 uri_global!(g_decode_comp, uri::decode_uri_component_id);
 
+const EXTRA_METHODS: &[MethodSpec] = &[
+    MethodSpec::magic("match", symbol_call, 0),
+    MethodSpec::magic("matchAll", symbol_call, 1),
+    MethodSpec::direct("replace", s_replace),
+    MethodSpec::direct("replaceAll", s_replace_all),
+    MethodSpec::magic("search", symbol_call, 2),
+    MethodSpec::direct("split", s_split),
+];
+
 #[optimize(size)]
 pub(super) fn install_extra(vm: &mut Vm, host: Host<'_>, proto: Value) {
-    let methods: &[(&str, NativeFnPtr)] = &[
-        ("match", s_match),
-        ("matchAll", s_match_all),
-        ("replace", s_replace),
-        ("replaceAll", s_replace_all),
-        ("search", s_search),
-        ("split", s_split),
-    ];
-    for &(name, func) in methods {
-        method(vm, host, proto, name, func);
-    }
+    meta::install_methods(vm, host, proto, EXTRA_METHODS);
     let proto_id = proto.as_object();
     if let Some(id) = proto_id {
         let atom = Atom::from_symbol(SYMBOL_ITERATOR);
         let name_atom = vm.atoms.intern("[Symbol.iterator]");
         let native = vm.register_native(name_atom, s_iter);
         set_function_meta(vm, native, "[Symbol.iterator]", 0);
-        if let Some(fn_id) = native.as_object() {
-            let mut header = vm.heap.header(fn_id);
-            header.flags = (header.flags & !FLAG_CTOR) | crate::builtins::FLAG_NON_CONSTRUCTIBLE;
-            vm.heap.set_header(fn_id, &header);
-        }
+        meta::set_flags(vm, native, crate::builtins::FLAG_NON_CONSTRUCTIBLE);
         let _ = define_data(vm, id, atom, native, METHOD_FLAGS);
     }
     let iterator_proto = get_global(vm, "Iterator")

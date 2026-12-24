@@ -14,20 +14,20 @@ use crate::vm::name_lists::{find_own_keys, insert_own_keys, own_shape_keys, plai
 use crate::vm::property::read_own_slot;
 use crate::vm::{Vm, array_from_values, atom_key_value, new_array, plain_object};
 
-use super::imp::{KeyKind, key_value, keys_of, nn, own_get, own_key_list, own_lookup, own_set};
+use super::imp::{KeyKind, key_value, keys_of, nn, own_get, own_keys_rooted, own_lookup, own_set};
 
 #[cfg(test)]
 mod fast_tests;
 
 /// Copies the cached key array so callers can mutate their result without touching the cache,
 /// avoiding per-key atom resolution and hash lookups on every hit.
-pub(super) fn keys_fast(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
+pub(super) fn keys_fast(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     if let Some(id) = arg(args, 0).as_object()
         && let Some(list) = copy_cached_keys(vm, id)
     {
         return Ok(list);
     }
-    collect_kinds(vm, host, args, 0)
+    collect_kinds(vm, host, _this, args, 0)
 }
 
 #[inline]
@@ -56,7 +56,13 @@ fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Option<Value> {
 
 /// Lists the enumerable string keys (`mode` 0), their values (1) or pairs of both (2), as
 /// `Object.keys`, `Object.values` and `Object.entries` do.
-pub(super) fn collect_kinds(vm: &mut Vm, host: Host<'_>, args: &[Value], mode: u8) -> R<Value> {
+pub(super) fn collect_kinds(
+    vm: &mut Vm,
+    host: Host<'_>,
+    _this: Value,
+    args: &[Value],
+    mode: u16,
+) -> R<Value> {
     let target = nn(arg(args, 0))?;
     with_roots(vm, |vm| {
         vm.root_temp(target);
@@ -98,7 +104,7 @@ fn is_enumerable(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKind) -> R<
 
 /// Lists a plain object at once, unless a getter could change it in between.
 /// Its keys are strings that all objects share.
-fn collect_plain(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
+fn collect_plain(vm: &mut Vm, id: ObjectId, mode: u16) -> R<Option<Value>> {
     if let Some(list) = collect_shaped(vm, id, mode)? {
         return Ok(Some(list));
     }
@@ -130,7 +136,7 @@ fn collect_plain(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
     make_array_owned(vm, out).map(Some)
 }
 
-fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
+fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u16) -> R<Option<Value>> {
     if vm.global_object == Some(id) {
         return Ok(None);
     }
@@ -188,7 +194,7 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
     Ok(Some(result))
 }
 
-pub(super) fn assign(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
+pub(super) fn assign(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let target = nn(arg(args, 0))?;
     let target = if target.is_object() {
         target
@@ -211,12 +217,7 @@ pub(super) fn assign(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
             if assign_plain(vm, host, target, source)? {
                 continue;
             }
-            let keys = own_key_list(vm, host, source)?;
-            for &key in &keys {
-                if let KeyKind::Atom(atom) = key {
-                    vm.root_atom(atom);
-                }
-            }
+            let keys = own_keys_rooted(vm, host, source)?;
             for key in keys {
                 assign_key(vm, host, target, source, key)?;
             }

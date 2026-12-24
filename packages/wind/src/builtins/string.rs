@@ -24,7 +24,7 @@ use crate::vm::{NativeFnPtr, Vm};
 use super::meta::{self, MethodSpec};
 use super::number_ops;
 use super::string_ops::{self, NormalizationForm, is_lead, is_trail};
-use super::{FALSE, Host, R, TRUE, arg, ctor, err, method, to_i32, to_num, to_str, with_roots};
+use super::{FALSE, Host, R, TRUE, arg, ctor, err, to_i32, to_num, to_str, with_roots};
 use crate::host::HostHooks;
 
 /// Well-known `Symbol.iterator` handle used by the string iterator method.
@@ -60,11 +60,8 @@ fn with_string<T>(
     if let Some(id) = value.as_string() {
         return f(vm, host, id);
     }
-    if receiver && value.is_nullish() {
-        return Err(err(
-            ErrorKind::TypeError,
-            "String method called on null or undefined",
-        ));
+    if receiver {
+        require_coercible(value)?;
     }
     let id = to_str(vm, host, value)?;
     if !id.is_gc_managed() {
@@ -142,6 +139,7 @@ fn s_from_chars(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
     }
     Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
 }
+#[optimize(size)]
 fn s_from_cp(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let mut units = Vec::with_capacity(args.len());
     for &value in args {
@@ -168,6 +166,7 @@ fn s_from_cp(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Val
     }
     Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
 }
+#[optimize(size)]
 fn s_raw(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let template = arg(args, 0);
     if !template.is_object() {
@@ -180,8 +179,7 @@ fn s_raw(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> 
     }
     with_roots(vm, |vm| {
         vm.root_temp(raw);
-        let length_atom = Atom::LENGTH;
-        let length_value = crate::vm::get_property(vm, &mut *host, raw, length_atom)?;
+        let length_value = crate::vm::get_property(vm, &mut *host, raw, Atom::LENGTH)?;
         let length = vm.with_root(length_value, |vm| to_length(vm, &mut *host, length_value))?;
         if length > u32::MAX as f64 {
             return Err(err(ErrorKind::RangeError, "raw length too large"));
@@ -195,10 +193,7 @@ fn s_raw(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> 
             let id = vm.with_root(segment, |vm| to_str(vm, &mut *host, segment))?;
             vm.charge_work(crate::vm::ELEMENT_ACCESS_WORK + u64::from(vm.heap.strings.len(id)))?;
             out.extend_from_slice(&vm.heap.strings.code_units(id));
-            if index + 1 == count {
-                break;
-            }
-            if index < substitutions {
+            if index < substitutions && index + 1 < count {
                 let id = to_str(vm, &mut *host, args[index + 1])?;
                 vm.charge_work(u64::from(vm.heap.strings.len(id)))?;
                 out.extend_from_slice(&vm.heap.strings.code_units(id));
@@ -207,6 +202,7 @@ fn s_raw(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> 
         Ok(Value::from_string(vm.heap.strings.intern_utf16(&out)))
     })
 }
+#[optimize(size)]
 fn s_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let len = vm.heap.strings.len(id) as usize;
@@ -253,6 +249,7 @@ fn s_char_code(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Va
     })
 }
 
+#[optimize(size)]
 fn s_cp_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let len = vm.heap.strings.len(id) as usize;
@@ -294,11 +291,10 @@ fn string_search(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic
         with_string(vm, host, search_value, false, |vm, host, search| {
             let len = vm.heap.strings.len(id) as usize;
             let position = if magic == 2 && arg(args, 1).is_undefined() {
-                len as f64
+                len
             } else {
-                to_integer_or_infinity(vm, host, arg(args, 1))?
+                clamp_len(to_integer_or_infinity(vm, host, arg(args, 1))?, len)
             };
-            let position = clamp_len(position, len);
             let found = match magic {
                 1 => string_ops::starts_with(&mut vm.heap, id, search, position as i64),
                 2 => string_ops::ends_with(&mut vm.heap, id, search, position as i64),
@@ -383,16 +379,12 @@ fn s_substring(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Va
     })
 }
 #[cfg(feature = "annex-b")]
+#[optimize(size)]
 fn s_substr(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let len = vm.heap.strings.len(id) as usize;
         let raw_start = to_integer_or_infinity(vm, host, arg(args, 0))?;
-        let start = if raw_start < 0.0 {
-            (len as f64 + raw_start).clamp(0.0, len as f64)
-        } else {
-            raw_start.min(len as f64)
-        };
-        let start = start as usize;
+        let start = clamp_relative(raw_start, len);
         let remaining = len.saturating_sub(start);
         let length = if args.len() > 1 && !arg(args, 1).is_undefined() {
             let raw_length = to_integer_or_infinity(vm, host, args[1])?;
@@ -409,16 +401,17 @@ fn s_substr(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value
     })
 }
 
-fn s_well(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+#[optimize(size)]
+fn s_well(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value], magic: u16) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
+    if magic == 1 {
+        let fixed = string_ops::to_well_formed(&mut vm.heap, id);
+        return Ok(Value::from_string(fixed));
+    }
     let well = string_ops::is_well_formed(&vm.heap, id);
     Ok(if well { TRUE } else { FALSE })
 }
-fn s_to_well(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
-    let id = this_string_id(vm, host, this)?;
-    let fixed = string_ops::to_well_formed(&mut vm.heap, id);
-    Ok(Value::from_string(fixed))
-}
+#[optimize(size)]
 fn s_locale(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         with_string(vm, host, arg(args, 0), false, |vm, _host, that| {
@@ -443,16 +436,12 @@ fn s_locale(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value
             };
             let left = vm.heap.strings.code_units(left_id);
             let right = vm.heap.strings.code_units(right_id);
-            let order = match left.cmp(&right) {
-                core::cmp::Ordering::Less => -1,
-                core::cmp::Ordering::Equal => 0,
-                core::cmp::Ordering::Greater => 1,
-            };
-            Ok(Value::from_i32(order))
+            Ok(Value::from_i32(left.cmp(&right) as i32))
         })
     })
 }
 
+#[optimize(size)]
 fn s_norm(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let form_id = if arg(args, 0).is_undefined() {
@@ -508,7 +497,8 @@ fn s_norm(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> 
     })
 }
 
-fn s_pad(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], at_start: bool) -> R<Value> {
+#[optimize(size)]
+fn s_pad(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic: u16) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let target = to_length(vm, host, arg(args, 0))? as i64;
         let fill = if arg(args, 1).is_undefined() {
@@ -522,23 +512,12 @@ fn s_pad(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], at_start: boo
         {
             vm.charge_work(target as u64)?;
         }
-        let result = if at_start {
-            string_ops::pad_start(&mut vm.heap, id, target, fill)?
-        } else {
-            string_ops::pad_end(&mut vm.heap, id, target, fill)?
-        };
-        Ok(Value::from_string(result))
+        let padded = string_ops::pad_impl(&mut vm.heap, id, target, fill, magic == 0)?;
+        Ok(Value::from_string(padded))
     })
 }
 
-fn s_pad_start(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    s_pad(vm, host, this, args, true)
-}
-
-fn s_pad_end(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    s_pad(vm, host, this, args, false)
-}
-
+#[optimize(size)]
 fn s_repeat(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let count = to_integer_or_infinity(vm, host, arg(args, 0))?;
@@ -560,16 +539,14 @@ fn s_repeat(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value
     })
 }
 
-fn s_lower(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+#[optimize(size)]
+fn s_case(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value], magic: u16) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
     vm.charge_work(u64::from(vm.heap.strings.len(id)))?;
-    let result = string_ops::to_lower_case(&mut vm.heap, id)?;
-    Ok(Value::from_string(result))
-}
-fn s_upper(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
-    let id = this_string_id(vm, host, this)?;
-    vm.charge_work(u64::from(vm.heap.strings.len(id)))?;
-    let result = string_ops::to_upper_case(&mut vm.heap, id)?;
+    let result = match magic {
+        0 => string_ops::to_lower_case(&mut vm.heap, id)?,
+        _ => string_ops::to_upper_case(&mut vm.heap, id)?,
+    };
     Ok(Value::from_string(result))
 }
 fn string_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -611,18 +588,11 @@ fn s_string(vm: &mut Vm, _host: Host<'_>, this: Value, _a: &[Value]) -> R<Value>
     Ok(Value::from_string(id))
 }
 
-fn s_trim_all(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
+#[optimize(size)]
+fn s_trim(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value], magic: u16) -> R<Value> {
     let id = this_string_id(vm, host, this)?;
-    Ok(Value::from_string(string_ops::trim(&mut vm.heap, id)))
-}
-fn s_trim_start(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
-    let id = this_string_id(vm, host, this)?;
-    Ok(Value::from_string(string_ops::trim_start(&mut vm.heap, id)))
-}
-
-fn s_trim_end(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
-    let id = this_string_id(vm, host, this)?;
-    Ok(Value::from_string(string_ops::trim_end(&mut vm.heap, id)))
+    let trimmed = string_ops::trim_impl(&mut vm.heap, id, magic != 2, magic != 1);
+    Ok(Value::from_string(trimmed))
 }
 
 const PROTO_METHODS: &[MethodSpec] = &[
@@ -636,27 +606,34 @@ const PROTO_METHODS: &[MethodSpec] = &[
     MethodSpec::magic("includes", string_search, 3),
     MethodSpec::direct("indexOf", s_index_of),
     MethodSpec::direct("lastIndexOf", s_last_of),
-    MethodSpec::direct("isWellFormed", s_well),
-    MethodSpec::direct("toWellFormed", s_to_well),
+    MethodSpec::magic("isWellFormed", s_well, 0),
+    MethodSpec::magic("toWellFormed", s_well, 1),
     MethodSpec::direct("localeCompare", s_locale),
     MethodSpec::direct("normalize", s_norm),
-    MethodSpec::direct("padStart", s_pad_start),
-    MethodSpec::direct("padEnd", s_pad_end),
+    MethodSpec::magic("padStart", s_pad, 0),
+    MethodSpec::magic("padEnd", s_pad, 1),
     MethodSpec::direct("repeat", s_repeat),
     MethodSpec::direct("slice", s_slice),
     MethodSpec::direct("substring", s_substring),
-    MethodSpec::direct("toLowerCase", s_lower),
-    MethodSpec::direct("toLocaleLowerCase", s_lower),
-    MethodSpec::direct("toUpperCase", s_upper),
-    MethodSpec::direct("toLocaleUpperCase", s_upper),
+    MethodSpec::magic("toLowerCase", s_case, 0),
+    MethodSpec::magic("toLocaleLowerCase", s_case, 0),
+    MethodSpec::magic("toUpperCase", s_case, 1),
+    MethodSpec::magic("toLocaleUpperCase", s_case, 1),
     MethodSpec::direct("toString", s_string),
     MethodSpec::direct("valueOf", s_string),
-    MethodSpec::direct("trim", s_trim_all),
-    MethodSpec::direct("trimStart", s_trim_start),
-    MethodSpec::direct("trimEnd", s_trim_end),
+    MethodSpec::magic("trim", s_trim, 0),
+    MethodSpec::magic("trimStart", s_trim, 1),
+    MethodSpec::magic("trimEnd", s_trim, 2),
     #[cfg(feature = "annex-b")]
     MethodSpec::direct("substr", s_substr),
 ];
+
+const CTOR_METHODS: &[(&str, NativeFnPtr)] = &[
+    ("fromCharCode", s_from_chars),
+    ("fromCodePoint", s_from_cp),
+    ("raw", s_raw),
+];
+
 /// Installs ECMA-262 `String`, Annex B HTML, and global URI builtins.
 #[optimize(size)]
 pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
@@ -669,13 +646,7 @@ pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     vm.root_temp(proto);
     let string_ctor = ctor(vm, &mut host, "String", string_ctor, Some(string_proto));
     vm.root_temp(string_ctor);
-    for &(name, func) in &[
-        ("fromCharCode", s_from_chars as NativeFnPtr),
-        ("fromCodePoint", s_from_cp as NativeFnPtr),
-        ("raw", s_raw as NativeFnPtr),
-    ] {
-        method(vm, &mut host, string_ctor, name, func);
-    }
+    meta::install_prop_table(vm, &mut host, string_ctor, CTOR_METHODS, &[]);
     meta::install_methods(vm, &mut host, proto, PROTO_METHODS);
     let method_flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
     for (source, alias) in [("trimStart", "trimLeft"), ("trimEnd", "trimRight")] {
@@ -685,17 +656,7 @@ pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
             let _ = define_data(vm, string_proto, atom, value, method_flags);
         }
     }
-    let _ = define_data(
-        vm,
-        string_proto,
-        Atom::CONSTRUCTOR,
-        string_ctor,
-        method_flags,
-    );
-    let prototype_atom = Atom::PROTOTYPE;
-    if let Some(ctor_id) = string_ctor.as_object() {
-        let _ = define_data(vm, ctor_id, prototype_atom, proto, PropertyFlags::NONE);
-    }
+    meta::link_builtin_ctor(vm, &mut host, string_proto, string_ctor, None, false);
 
     #[cfg(feature = "annex-b")]
     annex::install(vm, &mut host, proto);

@@ -4,7 +4,6 @@
 
 //! Central installer invoking all extended ECMA-262 builtin modules.
 
-use crate::atom::Atom;
 use crate::error::JsError;
 use crate::heap::{ClosureData, FLAG_CALLABLE, ObjHeader, ObjectKind, SlabClass};
 use crate::host::HostHooks;
@@ -13,7 +12,11 @@ use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 
-use super::{R, arg, fresh_object, with_roots};
+use super::typed_array::install_typed_array_builtins as install_typed_array;
+use super::{
+    R, arg, array, bigint, date, error, fresh_object, function, json, math, number, object,
+    promise, string, symbol, with_roots,
+};
 
 const GLOBAL_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 
@@ -89,9 +92,7 @@ pub(crate) fn alloc_script_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     vm.root_temp(value);
     let index = vm.heap.alloc_closure(ClosureData {
         chunk: Some(chunk),
-        env: None,
-        upvalues: Vec::new(),
-        home: None,
+        ..ClosureData::default()
     });
     let mut patched = vm.heap.header(object);
     patched.payload = u64::from(index);
@@ -123,24 +124,20 @@ fn sync_global_object_properties(vm: &mut Vm) {
     let Some(global) = vm.global_object else {
         return;
     };
-    let entries: Vec<(Atom, Value, PropertyFlags)> = vm
-        .globals
-        .iter()
-        .filter_map(|binding| {
-            let name = vm.atoms.resolve(binding.atom)?;
-            if name.starts_with("__ks") || !binding.defined {
-                return None;
-            }
-            let flags = if matches!(name, "undefined" | "NaN" | "Infinity") {
-                PropertyFlags::NONE
-            } else {
-                GLOBAL_FLAGS
-            };
-            Some((binding.atom, binding.value, flags))
-        })
-        .collect();
-    for (atom, value, flags) in entries {
-        let _ = super::object::define_data(vm, global, atom, value, flags);
+    for index in 0..vm.globals.len() {
+        let binding = vm.globals[index];
+        let Some(name) = vm.atoms.resolve(binding.atom) else {
+            continue;
+        };
+        if name.starts_with("__ks") || !binding.defined {
+            continue;
+        }
+        let flags = if matches!(name, "undefined" | "NaN" | "Infinity") {
+            PropertyFlags::NONE
+        } else {
+            GLOBAL_FLAGS
+        };
+        let _ = super::object::define_data(vm, global, binding.atom, binding.value, flags);
     }
 }
 
@@ -163,6 +160,29 @@ pub fn install_bootstrap_realm(
     Ok(intrinsics)
 }
 
+type TwoArg = fn(&mut Vm, &mut Intrinsics);
+type OneArg = fn(&mut Vm);
+type WithHost = fn(&mut Vm, &mut dyn HostHooks<Vm>);
+
+/// Indirect calls keep each sub-installer in its own function instead of `install_all`.
+#[inline(never)]
+#[optimize(size)]
+fn install_two(vm: &mut Vm, intrinsics: &mut Intrinsics, install: TwoArg) {
+    install(vm, intrinsics);
+}
+
+#[inline(never)]
+#[optimize(size)]
+fn install_one(vm: &mut Vm, install: OneArg) {
+    install(vm);
+}
+
+#[inline(never)]
+#[optimize(size)]
+fn install_host(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, install: WithHost) {
+    install(vm, host);
+}
+
 /// Installs all extended builtin namespaces on top of the bootstrap realm.
 #[inline(never)]
 #[optimize(size)]
@@ -171,42 +191,42 @@ pub fn install_all(
     host: &mut dyn HostHooks<Vm>,
     mut intrinsics: Intrinsics,
 ) -> Intrinsics {
-    super::symbol::install_symbol_builtins(vm, &mut intrinsics);
-    super::object::install_object_builtins(vm, &mut intrinsics);
-    super::function::install_function_builtins(vm, &mut intrinsics);
-    super::error::install_error_builtins(vm, &mut intrinsics);
+    install_two(vm, &mut intrinsics, symbol::install_symbol_builtins);
+    install_two(vm, &mut intrinsics, object::install_object_builtins);
+    install_two(vm, &mut intrinsics, function::install_function_builtins);
+    install_two(vm, &mut intrinsics, error::install_error_builtins);
     // Array.fromAsync captures Math.floor while the realm is built, so Math must come first.
-    super::math::install_math_builtins(vm, &mut intrinsics);
-    super::array::install_array_builtins(vm, &mut intrinsics);
-    super::number::install_number_builtins(vm, &mut intrinsics);
-    super::bigint::install_bigint_builtins(vm, &mut intrinsics);
-    super::date::install_date_builtins(vm, &mut intrinsics);
-    super::json::install_json_builtins(vm, &mut intrinsics);
-    super::promise::install_promise_builtins(vm, &mut intrinsics);
-    super::generator::install_iterator_builtins(vm);
+    install_two(vm, &mut intrinsics, math::install_math_builtins);
+    install_two(vm, &mut intrinsics, array::install_array_builtins);
+    install_two(vm, &mut intrinsics, number::install_number_builtins);
+    install_two(vm, &mut intrinsics, bigint::install_bigint_builtins);
+    install_two(vm, &mut intrinsics, date::install_date_builtins);
+    install_two(vm, &mut intrinsics, json::install_json_builtins);
+    install_two(vm, &mut intrinsics, promise::install_promise_builtins);
+    install_one(vm, super::generator::install_iterator_builtins);
     intrinsics.generator = vm.intrinsics.generator;
     intrinsics.iterator_self = vm.intrinsics.iterator_self;
     intrinsics.iter_result_shape = Some(crate::vm::iter_result_shape(vm));
-    super::collections::install_collections_builtins(vm);
+    install_one(vm, super::collections::install_collections_builtins);
     intrinsics.map_proto = vm.intrinsics.map_proto;
     intrinsics.set_proto = vm.intrinsics.set_proto;
     intrinsics.map_entries = vm.intrinsics.map_entries;
     intrinsics.map_iterator = vm.intrinsics.map_iterator;
     intrinsics.set_iterator = vm.intrinsics.set_iterator;
-    super::typed_array::install_typed_array_builtins(vm, &mut intrinsics);
-    super::atomics::install_atomics_builtins(vm);
-    super::disposable::install_disposable_builtins(vm);
+    install_two(vm, &mut intrinsics, install_typed_array);
+    install_one(vm, super::atomics::install_atomics_builtins);
+    install_one(vm, super::disposable::install_disposable_builtins);
     #[cfg(feature = "temporal")]
-    super::temporal::install_temporal_builtins(vm);
+    install_one(vm, super::temporal::install_temporal_builtins);
     #[cfg(feature = "intl")]
-    super::intl::install_intl_builtins(vm);
-    super::string::install_string_builtins(vm, &mut intrinsics);
-    super::regexp::install_regexp_builtins_core(vm);
+    install_one(vm, super::intl::install_intl_builtins);
+    install_two(vm, &mut intrinsics, string::install_string_builtins);
+    install_one(vm, super::regexp::install_regexp_builtins_core);
     intrinsics.regexp_ctor = vm.intrinsics.regexp_ctor;
-    super::proxy::install_proxy_builtins(vm, host);
-    super::reflect::install_reflect_builtins(vm, host);
+    install_host(vm, host, super::proxy::install_proxy_builtins);
+    install_host(vm, host, super::reflect::install_reflect_builtins);
     super::generator::capture_iterator_helpers(vm, host).expect("iterator helper intrinsics");
-    super::console::install_console_builtins(vm);
+    install_one(vm, super::console::install_console_builtins);
     sync_global_object_properties(vm);
     intrinsics
 }

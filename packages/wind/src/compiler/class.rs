@@ -90,6 +90,7 @@ impl<'a> Compiler<'a> {
     // NamedEvaluation names an anonymous class before its static elements run, so a static
     // `name` member still overrides `fn_name` and static initializers already observe it.
     #[optimize(size)]
+    #[inline(never)]
     pub(crate) fn compile_named_class_into(
         &mut self,
         class_id: ClassId,
@@ -239,6 +240,54 @@ impl<'a> Compiler<'a> {
     #[optimize(size)]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    fn emit_class_constructor_chunk(
+        &mut self,
+        parent: usize,
+        span: Span,
+        class_span: Span,
+        dst: u8,
+        ctor_func: Option<FnId>,
+        derived: bool,
+        heritage_reg: u16,
+        has_hidden_fields: bool,
+    ) -> Result<(u8, usize), JsError> {
+        let ctor_length = match ctor_func {
+            Some(id) => self.function_length(self.arena.functions[id.0 as usize].params),
+            None => 0,
+        };
+        let flags = if derived {
+            ChunkFlags::DERIVED_CTOR
+        } else {
+            ChunkFlags::CONSTRUCTOR
+        };
+        let explicit = ctor_func.is_some();
+        let ctor_chunk = match ctor_func {
+            Some(id) => self.compile_child_function(id, parent, flags)?,
+            None => self.compile_child_empty_constructor(parent, derived, &[], span)?,
+        };
+        if has_hidden_fields {
+            self.patch_constructor_fields(ctor_chunk, derived && !explicit, span)?;
+        }
+        // A class is its constructor, so its text is the text of the whole class.
+        if let Some(body) = self
+            .chunks
+            .get_mut(ctor_chunk)
+            .and_then(|chunk| chunk.as_resident_mut())
+        {
+            body.text_span = class_span;
+        }
+        let ctor_idx = self.push_child_chunk(ctor_chunk)?;
+        let payload = ctor_idx as u32 | ((heritage_reg as u32) << 16);
+        self.emit_ext(ExtOp::CreateClass, dst as u16, payload, span);
+        let proto_reg = self.alloc_temp(span)?;
+        let proto_atom = self.atoms.intern("prototype");
+        self.emit_get_prop_atom(proto_reg, dst, proto_atom, span)?;
+        Ok((proto_reg, ctor_length))
+    }
+
+    #[optimize(size)]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn emit_named_class_body(
         &mut self,
         class_id: ClassId,
@@ -253,6 +302,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let derived = heritage_reg != 0xFFFF;
         let elems = self.arena.classes[class_id.0 as usize].elems;
+        let class_span = self.arena.classes[class_id.0 as usize].span;
         let hidden_fields =
             if build.instance_fields.is_empty() && build.instance_private_methods.is_empty() {
                 None
@@ -269,37 +319,16 @@ impl<'a> Compiler<'a> {
         } else {
             None
         };
-        let ctor_length = match ctor_func {
-            Some(id) => self.function_length(self.arena.functions[id.0 as usize].params),
-            None => 0,
-        };
-        let flags = if derived {
-            ChunkFlags::DERIVED_CTOR
-        } else {
-            ChunkFlags::CONSTRUCTOR
-        };
-        let explicit = ctor_func.is_some();
-        let ctor_chunk = match ctor_func {
-            Some(id) => self.compile_child_function(id, parent, flags)?,
-            None => self.compile_child_empty_constructor(parent, derived, &[], span)?,
-        };
-        if hidden_fields.is_some() {
-            self.patch_constructor_fields(ctor_chunk, derived && !explicit, span)?;
-        }
-        // A class is its constructor, so its text is the text of the whole class.
-        if let Some(body) = self
-            .chunks
-            .get_mut(ctor_chunk)
-            .and_then(|chunk| chunk.as_resident_mut())
-        {
-            body.text_span = self.arena.classes[class_id.0 as usize].span;
-        }
-        let ctor_idx = self.push_child_chunk(ctor_chunk)?;
-        let payload = ctor_idx as u32 | ((heritage_reg as u32) << 16);
-        self.emit_ext(ExtOp::CreateClass, dst as u16, payload, span);
-        let proto_reg = self.alloc_temp(span)?;
-        let proto_atom = self.atoms.intern("prototype");
-        self.emit_get_prop_atom(proto_reg, dst, proto_atom, span)?;
+        let (proto_reg, ctor_length) = self.emit_class_constructor_chunk(
+            parent,
+            span,
+            class_span,
+            dst,
+            ctor_func,
+            derived,
+            heritage_reg,
+            hidden_fields.is_some(),
+        )?;
         let is_module_root =
             self.funcs.len() == 1 && self.atoms.resolve(self.funcs[0].name) == Some("module");
         let metadata_name = match name {
@@ -311,8 +340,7 @@ impl<'a> Compiler<'a> {
         if let (Some(chunk), Some(hidden)) = (field_chunk, hidden_fields) {
             let child_idx = self.push_child_chunk(chunk)?;
             let closure = self.alloc_temp(span)?;
-            self.emit_new_closure(closure, child_idx, span);
-            self.emit_ext(ExtOp::SetHomeObject, closure as u16, proto_reg as u32, span);
+            self.emit_closure_with_home(closure, child_idx, proto_reg, span);
             let atom_idx = self.chunk_atom_idx(hidden)?;
             let payload = proto_reg as u32 | ((closure as u32) << 8) | ((atom_idx as u32) << 16);
             self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
@@ -328,6 +356,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn emit_class_definition_ops(
         &mut self,
         class_id: ClassId,
@@ -390,8 +419,7 @@ impl<'a> Compiler<'a> {
                 let child_id = self.compile_child_function(func, self.cur, ChunkFlags::METHOD)?;
                 let child_idx = self.push_child_chunk(child_id)?;
                 let result = (|| {
-                    self.emit_new_closure(value, child_idx, span);
-                    self.emit_ext(ExtOp::SetHomeObject, value as u16, target as u32, span);
+                    self.emit_closure_with_home(value, child_idx, target, span);
                     self.apply_method_metadata(field_key, kind, value, span)?;
                     if let PropKey::Private(raw_atom) = prop_key {
                         let params = self.arena.functions[func.0 as usize].params;
@@ -414,6 +442,13 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    fn emit_closure_with_home(&mut self, dst: u8, child_idx: u16, home: u8, span: Span) {
+        self.emit_new_closure(dst, child_idx, span);
+        self.emit_ext(ExtOp::SetHomeObject, dst as u16, home as u32, span);
+    }
+
+    #[optimize(size)]
+    #[inline(never)]
     fn emit_class_chunk_call(
         &mut self,
         chunk: ChunkId,
@@ -423,8 +458,7 @@ impl<'a> Compiler<'a> {
         let child_idx = self.push_child_chunk(chunk)?;
         let mark = self.temp_mark();
         let base = self.alloc_temps(2, span)?;
-        self.emit_new_closure(base, child_idx, span);
-        self.emit_ext(ExtOp::SetHomeObject, base as u16, class as u32, span);
+        self.emit_closure_with_home(base, child_idx, class, span);
         self.emit_mov(base + 1, class, span);
         self.emit_abc(Opcode::Call, base, 0, 0, span.point());
         self.free_temps(mark);
@@ -432,6 +466,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn emit_static_ops(
         &mut self,
         entries: &[StaticEntry],
@@ -534,6 +569,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn compile_expression_chunk(
         &mut self,
         parent: usize,
@@ -553,6 +589,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn compile_instance_fields_chunk(
         &mut self,
         parent: usize,
@@ -612,6 +649,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn compile_static_block_chunk(
         &mut self,
         parent: usize,
@@ -675,6 +713,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     pub(crate) fn emit_instance_fields(
         &mut self,
         fields: &[(PropKey, ExprId)],

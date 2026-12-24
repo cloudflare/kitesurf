@@ -153,55 +153,91 @@ fn find_units_with_limit(hay: &[u16], needle: &[u16], limit: usize) -> Option<us
             }
         }
         if compared > limit {
-            return find_units_kmp(hay, needle, start);
+            return kmp_find(hay, needle, start, false);
         }
         start += 1;
     }
     None
 }
-fn find_units_naive_from(hay: &[u16], needle: &[u16], start: usize) -> Option<usize> {
+fn naive_from(hay: &[u16], needle: &[u16], start: usize, reversed: bool) -> Option<usize> {
     let last = hay.len().checked_sub(needle.len())?;
-    (start..=last).find(|&i| hay[i..i + needle.len()] == *needle)
+    if reversed {
+        (0..=start.min(last))
+            .rev()
+            .find(|&i| hay[i..i + needle.len()] == *needle)
+    } else {
+        (start..=last).find(|&i| hay[i..i + needle.len()] == *needle)
+    }
 }
-fn find_units_kmp(hay: &[u16], needle: &[u16], start: usize) -> Option<usize> {
+fn unit_at(needle: &[u16], k: usize, reversed: bool) -> u16 {
+    if reversed {
+        needle[needle.len() - 1 - k]
+    } else {
+        needle[k]
+    }
+}
+#[optimize(size)]
+fn kmp_lps(needle: &[u16], reversed: bool) -> Option<Vec<u32>> {
+    let m = needle.len();
+    let unit = |k: usize| unit_at(needle, k, reversed);
+    let mut lps = Vec::new();
+    lps.try_reserve_exact(m).ok()?;
+    lps.push(0u32);
+    let mut length = 0usize;
+    for idx in 1..m {
+        while length > 0 && unit(idx) != unit(length) {
+            length = lps[length - 1] as usize;
+        }
+        if unit(idx) == unit(length) {
+            length += 1;
+        }
+        lps.push(length as u32);
+    }
+    Some(lps)
+}
+#[optimize(size)]
+fn kmp_find(hay: &[u16], needle: &[u16], start: usize, reversed: bool) -> Option<usize> {
     let m = needle.len();
     if m == 0 {
-        return Some(0);
+        return Some(if reversed { hay.len() } else { 0 });
     }
     if m > hay.len() {
         return None;
     }
     if m > u32::MAX as usize {
-        return find_units_naive_from(hay, needle, start);
+        return naive_from(hay, needle, start, reversed);
     }
-    let mut lps = Vec::new();
-    if lps.try_reserve_exact(m).is_err() {
-        return find_units_naive_from(hay, needle, start);
-    }
-    lps.push(0u32);
-    let mut length = 0usize;
-    for idx in 1..m {
-        while length > 0 && needle[idx] != needle[length] {
-            length = lps[length - 1] as usize;
-        }
-        if needle[idx] == needle[length] {
-            length += 1;
-        }
-        lps.push(length as u32);
-    }
+    let Some(lps) = kmp_lps(needle, reversed) else {
+        return naive_from(hay, needle, start, reversed);
+    };
+    let pattern = |k: usize| unit_at(needle, k, reversed);
     let mut matched = 0usize;
-    for (index, &unit) in hay.iter().enumerate().skip(start) {
-        while matched > 0 && needle[matched] != unit {
+    let mut pos = if reversed { start + m } else { start };
+    loop {
+        let value = if reversed {
+            if pos == 0 {
+                return None;
+            }
+            pos -= 1;
+            hay[pos]
+        } else {
+            if pos >= hay.len() {
+                return None;
+            }
+            let at = pos;
+            pos += 1;
+            hay[at]
+        };
+        while matched > 0 && pattern(matched) != value {
             matched = lps[matched - 1] as usize;
         }
-        if needle[matched] == unit {
+        if pattern(matched) == value {
             matched += 1;
             if matched == m {
-                return Some(index + 1 - m);
+                return Some(if reversed { pos } else { pos - m });
             }
         }
     }
-    None
 }
 fn rfind_units(hay: &[u16], needle: &[u16]) -> Option<usize> {
     rfind_units_with_limit(hay, needle, search_budget(hay.len()))
@@ -231,7 +267,7 @@ fn rfind_units_with_limit(hay: &[u16], needle: &[u16], limit: usize) -> Option<u
             return Some(start);
         }
         if compared > limit {
-            return rfind_units_kmp(hay, needle, start);
+            return kmp_find(hay, needle, start, true);
         }
         if start == 0 {
             return None;
@@ -239,57 +275,7 @@ fn rfind_units_with_limit(hay: &[u16], needle: &[u16], limit: usize) -> Option<u
         start -= 1;
     }
 }
-fn rfind_units_naive_from(hay: &[u16], needle: &[u16], start: usize) -> Option<usize> {
-    let last = hay.len().checked_sub(needle.len())?;
-    (0..=start.min(last))
-        .rev()
-        .find(|&i| hay[i..i + needle.len()] == *needle)
-}
-fn rfind_units_kmp(hay: &[u16], needle: &[u16], start: usize) -> Option<usize> {
-    let m = needle.len();
-    if m == 0 {
-        return Some(hay.len());
-    }
-    if m > hay.len() {
-        return None;
-    }
-    if m > u32::MAX as usize {
-        return rfind_units_naive_from(hay, needle, start);
-    }
-    let rev = |k: usize| needle[m - 1 - k];
-    let mut lps = Vec::new();
-    if lps.try_reserve_exact(m).is_err() {
-        return rfind_units_naive_from(hay, needle, start);
-    }
-    lps.push(0u32);
-    let mut length = 0usize;
-    for idx in 1..m {
-        let unit = rev(idx);
-        while length > 0 && unit != rev(length) {
-            length = lps[length - 1] as usize;
-        }
-        if unit == rev(length) {
-            length += 1;
-        }
-        lps.push(length as u32);
-    }
-    let mut matched = 0usize;
-    let mut index = start + m;
-    while index > 0 {
-        index -= 1;
-        let unit = hay[index];
-        while matched > 0 && rev(matched) != unit {
-            matched = lps[matched - 1] as usize;
-        }
-        if rev(matched) == unit {
-            matched += 1;
-            if matched == m {
-                return Some(index);
-            }
-        }
-    }
-    None
-}
+
 fn equals_at(heap: &mut Heap, hay: StringId, needle: StringId, start: usize) -> bool {
     match heap.strings.read_pair(hay, needle) {
         (Text::Latin1(hay), Text::Latin1(pat)) => hay[start..start + pat.len()] == *pat,
@@ -326,6 +312,7 @@ fn prev(units: &[u16], end: usize) -> (Option<char>, usize) {
     let start = if paired { end - 2 } else { end - 1 };
     (dec(units, start).0, start)
 }
+#[optimize(size)]
 fn is_cased_context(units: &[u16], index: usize, forward: bool) -> bool {
     let cased = CodePointSetData::new::<Cased>();
     let ignorable = CodePointSetData::new::<CaseIgnorable>();
@@ -344,6 +331,7 @@ fn is_cased_context(units: &[u16], index: usize, forward: bool) -> bool {
     }
     false
 }
+#[optimize(size)]
 fn is_final_sigma(units: &[u16], index: usize) -> bool {
     is_cased_context(units, index, false) && !is_cased_context(units, index + 1, true)
 }
@@ -397,6 +385,7 @@ fn push_chars(out: &mut Vec<u16>, chars: impl Iterator<Item = char>, limit: usiz
     }
     Ok(())
 }
+#[optimize(size)]
 fn unicode_case(units: &[u16], to_upper: bool, limit: usize) -> JsResult<Vec<u16>> {
     let mut out = Vec::new();
     reserve_string_units(&mut out, units.len().min(limit), limit)?;
@@ -506,10 +495,11 @@ fn trim_bounds<T: Copy>(slice: &[T], unit: impl Fn(T) -> u16, head: bool, tail: 
     }
     (start != 0 || end != slice.len()).then_some((start as u32, end as u32))
 }
-fn trim_impl(heap: &mut Heap, id: StringId, trim_start: bool, trim_end: bool) -> StringId {
+#[optimize(size)]
+pub(crate) fn trim_impl(heap: &mut Heap, id: StringId, head: bool, tail: bool) -> StringId {
     let bounds = match heap.strings.read(id) {
-        Text::Latin1(bytes) => trim_bounds(bytes, u16::from, trim_start, trim_end),
-        Text::Utf16(units) => trim_bounds(units, |unit| unit, trim_start, trim_end),
+        Text::Latin1(bytes) => trim_bounds(bytes, u16::from, head, tail),
+        Text::Utf16(units) => trim_bounds(units, |unit| unit, head, tail),
     };
     match bounds {
         None => id,
@@ -607,6 +597,7 @@ fn scalar_span(units: &[u16], index: usize) -> (usize, bool) {
     (index + 1, is_lead(unit) || is_trail(unit))
 }
 #[cfg(feature = "local-unicode-normalize")]
+#[optimize(size)]
 fn normalize_units(units: &[u16], form: NormalizationForm, limit: usize) -> JsResult<Vec<u16>> {
     let mut out = Vec::new();
     reserve_string_units(&mut out, units.len().min(limit), limit)?;
@@ -634,6 +625,7 @@ fn normalize_units(units: &[u16], form: NormalizationForm, limit: usize) -> JsRe
     Ok(out)
 }
 #[cfg(feature = "local-unicode-normalize")]
+#[optimize(size)]
 fn normalize_with_limit(
     heap: &mut Heap,
     id: StringId,
@@ -668,10 +660,7 @@ fn units_well_formed(units: &[u16]) -> bool {
     true
 }
 pub fn is_well_formed(heap: &Heap, id: StringId) -> bool {
-    if !heap.strings.is_utf16(id) {
-        return true;
-    }
-    units_well_formed(&heap.strings.code_units(id))
+    !heap.strings.is_utf16(id) || units_well_formed(&heap.strings.code_units(id))
 }
 pub fn to_well_formed(heap: &mut Heap, id: StringId) -> StringId {
     if !heap.strings.is_utf16(id) {
@@ -720,7 +709,8 @@ fn place_padded<T: Copy>(out: &mut Vec<T>, text: &[T], fill: &[T], need: usize, 
         out.extend_from_slice(text);
     }
 }
-fn pad_impl(
+#[optimize(size)]
+pub(crate) fn pad_impl(
     heap: &mut Heap,
     id: StringId,
     target: i64,
@@ -761,6 +751,7 @@ pub fn pad_start(heap: &mut Heap, id: StringId, target: i64, pad: StringId) -> J
 pub fn pad_end(heap: &mut Heap, id: StringId, target: i64, pad: StringId) -> JsResult<StringId> {
     pad_impl(heap, id, target, pad, false)
 }
+#[optimize(size)]
 pub fn repeat(heap: &mut Heap, id: StringId, count: i64) -> JsResult<StringId> {
     if count < 0 {
         return Err(JsError::new(ErrorKind::RangeError, "Invalid count value"));

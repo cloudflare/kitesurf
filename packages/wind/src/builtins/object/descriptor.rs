@@ -8,7 +8,7 @@
 use crate::atom::Atom;
 use crate::builtins::describe::value_text;
 use crate::builtins::reflect::{object_get, object_has};
-use crate::builtins::{FALSE, Host, R, TRUE, err, to_bool};
+use crate::builtins::{FALSE, Host, R, TRUE, err};
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_EXTENSIBLE, ObjHeader, ObjectKind, SlabClass};
 use crate::host::PropDesc;
@@ -34,6 +34,21 @@ const FIELDS: [Atom; 6] = [
 ];
 
 #[optimize(size)]
+fn check_accessor(vm: &Vm, label: &str, found: Value, detailed: bool) -> R<()> {
+    if found.is_undefined() || is_callable(vm, found) {
+        return Ok(());
+    }
+    if !detailed {
+        return Err(err(ErrorKind::TypeError, "accessor must be callable"));
+    }
+    let text = value_text(vm, found);
+    Err(err(
+        ErrorKind::TypeError,
+        &format!("{label} must be a function: {text}"),
+    ))
+}
+
+#[optimize(size)]
 fn descriptor_from_object(
     vm: &mut Vm,
     host: Host<'_>,
@@ -54,52 +69,24 @@ fn descriptor_from_object(
     if let Some(result) = read_plain_desc(vm, id, detailed) {
         return result.map(|desc| PropDesc::from(&desc));
     }
-    let mut desc = PropDesc::default();
+    let mut desc = Desc::default();
     for field in FIELDS {
         let Some(found) = read_field(vm, host, id, field)? else {
             continue;
         };
         vm.root_temp(found);
-        match field {
-            Atom::ENUMERABLE => desc.enumerable = Some(to_bool(vm, found)),
-            Atom::CONFIGURABLE => desc.configurable = Some(to_bool(vm, found)),
-            Atom::WRITABLE => desc.writable = Some(to_bool(vm, found)),
-            Atom::VALUE => desc.value = Some(found),
-            _ if !found.is_undefined() && !is_callable(vm, found) => {
-                if !detailed {
-                    return Err(err(ErrorKind::TypeError, "accessor must be callable"));
-                }
-                let kind = if field == Atom::GET {
-                    "Getter"
-                } else {
-                    "Setter"
-                };
-                let text = value_text(vm, found);
-                return Err(err(
-                    ErrorKind::TypeError,
-                    &format!("{kind} must be a function: {text}"),
-                ));
-            }
-            Atom::GET => desc.get = Some(found),
-            _ => desc.set = Some(found),
+        if matches!(field, Atom::GET | Atom::SET) {
+            let label = if field == Atom::GET {
+                "Getter"
+            } else {
+                "Setter"
+            };
+            check_accessor(vm, label, found, detailed)?;
         }
+        desc.set_field(vm, field, found);
     }
-    if desc.is_accessor() && (desc.value.is_some() || desc.writable.is_some()) {
-        if !detailed {
-            return Err(err(
-                ErrorKind::TypeError,
-                "invalid descriptor with mixed fields",
-            ));
-        }
-        let text = value_text(vm, Value::from_object(id));
-        return Err(err(
-            ErrorKind::TypeError,
-            &format!(
-                "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, {text}"
-            ),
-        ));
-    }
-    Ok(desc)
+    desc.check_mixed(vm, id, detailed)?;
+    Ok(PropDesc::from(&desc))
 }
 
 #[optimize(size)]
@@ -139,15 +126,7 @@ fn apply_plain_field(
     slot: PropSlot,
     desc: &mut Desc,
 ) -> bool {
-    if !matches!(
-        atom,
-        Atom::ENUMERABLE
-            | Atom::CONFIGURABLE
-            | Atom::VALUE
-            | Atom::WRITABLE
-            | Atom::GET
-            | Atom::SET
-    ) {
+    if !FIELDS.contains(&atom) {
         return true;
     }
     if slot.flags.is_accessor() {
@@ -157,51 +136,18 @@ fn apply_plain_field(
     if found.is_empty() {
         return false;
     }
-    match atom {
-        Atom::ENUMERABLE => desc.enumerable = Some(to_bool(vm, found)),
-        Atom::CONFIGURABLE => desc.configurable = Some(to_bool(vm, found)),
-        Atom::WRITABLE => desc.writable = Some(to_bool(vm, found)),
-        Atom::VALUE => desc.value = Some(found),
-        Atom::GET => desc.get = Some(found),
-        _ => desc.set = Some(found),
-    }
+    desc.set_field(vm, atom, found);
     true
 }
 
 #[optimize(size)]
 fn validate_desc(vm: &Vm, id: ObjectId, desc: Desc, detailed: bool) -> R<Desc> {
     for (value, label) in [(desc.get, "Getter"), (desc.set, "Setter")] {
-        let Some(found) = value else {
-            continue;
-        };
-        if found.is_undefined() || is_callable(vm, found) {
-            continue;
+        if let Some(found) = value {
+            check_accessor(vm, label, found, detailed)?;
         }
-        if !detailed {
-            return Err(err(ErrorKind::TypeError, "accessor must be callable"));
-        }
-        let text = value_text(vm, found);
-        return Err(err(
-            ErrorKind::TypeError,
-            &format!("{label} must be a function: {text}"),
-        ));
     }
-    if desc.accessor() && (desc.value.is_some() || desc.writable.is_some()) {
-        if !detailed {
-            return Err(err(
-                ErrorKind::TypeError,
-                "invalid descriptor with mixed fields",
-            ));
-        }
-        let text = value_text(vm, Value::from_object(id));
-        return Err(err(
-            ErrorKind::TypeError,
-            &format!(
-                "Invalid property descriptor. Cannot both specify accessors and a value or \
-                 writable attribute, {text}"
-            ),
-        ));
-    }
+    desc.check_mixed(vm, id, detailed)?;
     Ok(desc)
 }
 
@@ -236,16 +182,7 @@ fn define_empty_plain(vm: &mut Vm, id: ObjectId, key: KeyKind, desc: &Desc) -> O
     if header.flags & FLAG_EXTENSIBLE == 0 {
         return Some(Ok(false));
     }
-    let mut flags = PropertyFlags::NONE;
-    if desc.enumerable == Some(true) {
-        flags = flags.union(PropertyFlags::ENUMERABLE);
-    }
-    if desc.configurable == Some(true) {
-        flags = flags.union(PropertyFlags::CONFIGURABLE);
-    }
-    if desc.writable == Some(true) {
-        flags = flags.union(PropertyFlags::WRITABLE);
-    }
+    let flags = flags_for(desc.enumerable, desc.configurable, desc.writable);
     let value = desc.value.unwrap_or(Value::UNDEFINED);
     Some(add_property(vm, id, atom, flags, value).map(|()| true))
 }
@@ -279,36 +216,34 @@ fn read_field(vm: &mut Vm, host: Host<'_>, id: ObjectId, field: Atom) -> R<Optio
     object_get(vm, host, value, field, value).map(Some)
 }
 
-fn entry_to_prop(entry: OwnEntry) -> PropDesc {
-    let flags = entry.flags;
-    let (enumerable, configurable) = (
-        flags.contains(PropertyFlags::ENUMERABLE),
-        flags.contains(PropertyFlags::CONFIGURABLE),
-    );
-    if flags.is_accessor() {
-        PropDesc::accessor(entry.value, entry.setter, enumerable, configurable)
-    } else {
-        PropDesc::data(entry.value, flags.is_writable(), enumerable, configurable)
-    }
+#[optimize(size)]
+fn flags_for(
+    enumerable: Option<bool>,
+    configurable: Option<bool>,
+    writable: Option<bool>,
+) -> PropertyFlags {
+    let bit = |on: Option<bool>, flag: PropertyFlags| {
+        if on == Some(true) {
+            flag
+        } else {
+            PropertyFlags::NONE
+        }
+    };
+    bit(enumerable, PropertyFlags::ENUMERABLE)
+        .union(bit(configurable, PropertyFlags::CONFIGURABLE))
+        .union(bit(writable, PropertyFlags::WRITABLE))
 }
 #[optimize(size)]
 pub(crate) fn entry_from_desc(desc: &PropDesc) -> OwnEntry {
-    let mut flags = PropertyFlags::NONE;
-    if desc.enumerable == Some(true) {
-        flags = flags.union(PropertyFlags::ENUMERABLE);
-    }
-    if desc.configurable == Some(true) {
-        flags = flags.union(PropertyFlags::CONFIGURABLE);
-    }
-    if desc.is_accessor() {
+    let accessor = desc.is_accessor();
+    let writable = if accessor { None } else { desc.writable };
+    let flags = flags_for(desc.enumerable, desc.configurable, writable);
+    if accessor {
         return OwnEntry {
             flags: flags.union(PropertyFlags::ACCESSOR),
             value: desc.get.unwrap_or(Value::UNDEFINED),
             setter: desc.set.unwrap_or(Value::UNDEFINED),
         };
-    }
-    if desc.writable == Some(true) {
-        flags = flags.union(PropertyFlags::WRITABLE);
     }
     OwnEntry {
         flags,
@@ -318,7 +253,16 @@ pub(crate) fn entry_from_desc(desc: &PropDesc) -> OwnEntry {
 }
 #[optimize(size)]
 pub(crate) fn merge_desc(vm: &Vm, cur: OwnEntry, desc: &Desc) -> Option<OwnEntry> {
-    let current = entry_to_prop(cur);
+    let flags = cur.flags;
+    let (enumerable, configurable) = (
+        flags.contains(PropertyFlags::ENUMERABLE),
+        flags.contains(PropertyFlags::CONFIGURABLE),
+    );
+    let current = if flags.is_accessor() {
+        PropDesc::accessor(cur.value, cur.setter, enumerable, configurable)
+    } else {
+        PropDesc::data(cur.value, flags.is_writable(), enumerable, configurable)
+    };
     let incoming = PropDesc::from(desc);
     if !proxy::is_compatible_descriptor(vm, true, &incoming, Some(&current)) {
         return None;

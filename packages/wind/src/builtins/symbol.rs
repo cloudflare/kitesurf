@@ -13,66 +13,36 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{Vm, get_property, has_property, set_property};
 
-use super::meta::{MethodImpl, define_method_native};
+use super::meta::{MethodImpl, define_method_native, link_builtin_ctor};
 use super::object::{add_accessor, add_method, define_data, own_entry, own_keys};
 use super::{R, arg, ctor, err, fresh_object, sval, to_str, with_roots};
 
-/// Well-known `Symbol.iterator` id.
-pub(crate) const SYMBOL_ITERATOR: SymbolId = SymbolId(0);
-/// Well-known `Symbol.asyncIterator` id.
-pub(crate) const SYMBOL_ASYNC_ITERATOR: SymbolId = SymbolId(1);
-/// Well-known `Symbol.toStringTag` id.
-pub(crate) const SYMBOL_TO_STRING_TAG: SymbolId = SymbolId(2);
-/// Well-known `Symbol.toPrimitive` id.
-pub(crate) const SYMBOL_TO_PRIMITIVE: SymbolId = SymbolId(3);
-/// Well-known `Symbol.hasInstance` id.
-pub(crate) const SYMBOL_HAS_INSTANCE: SymbolId = SymbolId(4);
-/// Well-known `Symbol.isConcatSpreadable` id.
-pub(crate) const SYMBOL_IS_CONCAT_SPREADABLE: SymbolId = SymbolId(5);
-/// Well-known `Symbol.species` id.
-pub(crate) const SYMBOL_SPECIES: SymbolId = SymbolId(6);
-/// Well-known `Symbol.match` id.
-pub(crate) const SYMBOL_MATCH: SymbolId = SymbolId(7);
-/// Well-known `Symbol.matchAll` id.
-pub(crate) const SYMBOL_MATCH_ALL: SymbolId = SymbolId(8);
-/// Well-known `Symbol.replace` id.
-pub(crate) const SYMBOL_REPLACE: SymbolId = SymbolId(9);
-/// Well-known `Symbol.search` id.
-pub(crate) const SYMBOL_SEARCH: SymbolId = SymbolId(10);
-/// Well-known `Symbol.split` id.
-pub(crate) const SYMBOL_SPLIT: SymbolId = SymbolId(11);
-/// Well-known `Symbol.unscopables` id.
-pub(crate) const SYMBOL_UNSCOPABLES: SymbolId = SymbolId(12);
-/// Well-known `Symbol.dispose` id.
-pub(crate) const SYMBOL_DISPOSE: SymbolId = SymbolId(13);
-/// Well-known `Symbol.asyncDispose` id.
-pub(crate) const SYMBOL_ASYNC_DISPOSE: SymbolId = SymbolId(14);
+// Well-known symbols: id constant, property key, and display name.
+macro_rules! well_known_symbols {
+    ($(($const:ident, $id:expr, $key:literal, $name:literal)),* $(,)?) => {
+        $(pub(crate) const $const: SymbolId = SymbolId($id);)*
+        const WELL_KNOWN: &[(&str, SymbolId, &str)] = &[$(($key, $const, $name)),*];
+    };
+}
 
-const WELL_KNOWN: &[(&str, SymbolId, &str)] = &[
-    ("iterator", SYMBOL_ITERATOR, "Symbol.iterator"),
-    (
-        "asyncIterator",
-        SYMBOL_ASYNC_ITERATOR,
-        "Symbol.asyncIterator",
-    ),
-    ("toStringTag", SYMBOL_TO_STRING_TAG, "Symbol.toStringTag"),
-    ("toPrimitive", SYMBOL_TO_PRIMITIVE, "Symbol.toPrimitive"),
-    ("hasInstance", SYMBOL_HAS_INSTANCE, "Symbol.hasInstance"),
-    (
-        "isConcatSpreadable",
-        SYMBOL_IS_CONCAT_SPREADABLE,
-        "Symbol.isConcatSpreadable",
-    ),
-    ("species", SYMBOL_SPECIES, "Symbol.species"),
-    ("match", SYMBOL_MATCH, "Symbol.match"),
-    ("matchAll", SYMBOL_MATCH_ALL, "Symbol.matchAll"),
-    ("replace", SYMBOL_REPLACE, "Symbol.replace"),
-    ("search", SYMBOL_SEARCH, "Symbol.search"),
-    ("split", SYMBOL_SPLIT, "Symbol.split"),
-    ("unscopables", SYMBOL_UNSCOPABLES, "Symbol.unscopables"),
-    ("dispose", SYMBOL_DISPOSE, "Symbol.dispose"),
-    ("asyncDispose", SYMBOL_ASYNC_DISPOSE, "Symbol.asyncDispose"),
-];
+#[rustfmt::skip]
+well_known_symbols!(
+    (SYMBOL_ITERATOR, 0, "iterator", "Symbol.iterator"),
+    (SYMBOL_ASYNC_ITERATOR, 1, "asyncIterator", "Symbol.asyncIterator"),
+    (SYMBOL_TO_STRING_TAG, 2, "toStringTag", "Symbol.toStringTag"),
+    (SYMBOL_TO_PRIMITIVE, 3, "toPrimitive", "Symbol.toPrimitive"),
+    (SYMBOL_HAS_INSTANCE, 4, "hasInstance", "Symbol.hasInstance"),
+    (SYMBOL_IS_CONCAT_SPREADABLE, 5, "isConcatSpreadable", "Symbol.isConcatSpreadable"),
+    (SYMBOL_SPECIES, 6, "species", "Symbol.species"),
+    (SYMBOL_MATCH, 7, "match", "Symbol.match"),
+    (SYMBOL_MATCH_ALL, 8, "matchAll", "Symbol.matchAll"),
+    (SYMBOL_REPLACE, 9, "replace", "Symbol.replace"),
+    (SYMBOL_SEARCH, 10, "search", "Symbol.search"),
+    (SYMBOL_SPLIT, 11, "split", "Symbol.split"),
+    (SYMBOL_UNSCOPABLES, 12, "unscopables", "Symbol.unscopables"),
+    (SYMBOL_DISPOSE, 13, "dispose", "Symbol.dispose"),
+    (SYMBOL_ASYNC_DISPOSE, 14, "asyncDispose", "Symbol.asyncDispose"),
+);
 
 const REGISTRY_KEY: &str = "\u{0}ks_symbol_registry";
 
@@ -101,20 +71,6 @@ fn well_known_name(id: SymbolId) -> Option<&'static str> {
         .iter()
         .find(|(_, symbol, _)| *symbol == id)
         .map(|(_, _, name)| *name)
-}
-
-#[optimize(size)]
-fn description_value(vm: &mut Vm, id: SymbolId) -> Value {
-    if id.is_well_known() {
-        return match well_known_name(id) {
-            Some(name) => sval(vm, name),
-            None => Value::UNDEFINED,
-        };
-    }
-    vm.heap
-        .symbol(id)
-        .and_then(|data| data.description)
-        .map_or(Value::UNDEFINED, Value::from_string)
 }
 
 /// Finds the key under which `symbol` is stored in the global symbol registry.
@@ -250,12 +206,10 @@ pub(crate) fn descriptive_text(vm: &Vm, id: SymbolId) -> String {
             .and_then(|data| data.description)
             .map(|desc| vm.heap.strings.to_rust_string_lossy(desc))
     };
-    match description {
-        Some(desc) => format!("Symbol({desc})"),
-        None => "Symbol()".to_owned(),
-    }
+    description.map_or_else(|| "Symbol()".to_owned(), |desc| format!("Symbol({desc})"))
 }
 
+#[optimize(size)]
 pub(crate) fn descriptive_string(vm: &mut Vm, id: SymbolId) -> R<Value> {
     if id.is_well_known() {
         let text = descriptive_text(vm, id);
@@ -303,7 +257,15 @@ fn symbol_description(
     this: Value,
     _args: &[Value],
 ) -> R<Value> {
-    Ok(description_value(vm, symbol_this(vm, this)?))
+    let id = symbol_this(vm, this)?;
+    if id.is_well_known() {
+        return Ok(well_known_name(id).map_or(Value::UNDEFINED, |name| sval(vm, name)));
+    }
+    Ok(vm
+        .heap
+        .symbol(id)
+        .and_then(|data| data.description)
+        .map_or(Value::UNDEFINED, Value::from_string))
 }
 
 #[optimize(size)]
@@ -340,14 +302,7 @@ pub fn install_symbol_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let Some(symbol_id) = symbol_value.as_object() else {
             return Ok(());
         };
-        let prototype_atom = crate::atom::Atom::PROTOTYPE;
-        let _ = define_data(
-            vm,
-            symbol_id,
-            prototype_atom,
-            proto_value,
-            PropertyFlags::NONE,
-        );
+        link_builtin_ctor(vm, &mut host, symbol_proto, symbol_value, None, false);
         for (name, id, _) in WELL_KNOWN {
             let atom = vm.atoms.intern(name);
             let _ = define_data(
@@ -358,14 +313,6 @@ pub fn install_symbol_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
                 PropertyFlags::NONE,
             );
         }
-        let ctor_atom = crate::atom::Atom::CONSTRUCTOR;
-        let _ = define_data(
-            vm,
-            symbol_proto,
-            ctor_atom,
-            symbol_value,
-            PropertyFlags(WRITE_CONF),
-        );
         let tag_atom = Atom::from_symbol(SYMBOL_TO_STRING_TAG);
         let tag = sval(vm, "Symbol");
         let _ = define_data(vm, symbol_proto, tag_atom, tag, PropertyFlags(CONF_ONLY));
@@ -406,7 +353,6 @@ pub fn install_symbol_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     });
 }
 
-const WRITE_CONF: u8 = PropertyFlags::WRITABLE.0 | PropertyFlags::CONFIGURABLE.0;
 const CONF_ONLY: u8 = PropertyFlags::CONFIGURABLE.0;
 
 #[cfg(test)]
