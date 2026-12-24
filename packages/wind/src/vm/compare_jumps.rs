@@ -139,11 +139,7 @@ pub(super) fn compare_values(
     right: Value,
 ) -> Option<bool> {
     match test {
-        CompareTest::StrictEq => match strict_eq_fast(left, right) {
-            Some(equal) => Some(equal),
-            None if left.is_string() && right.is_string() => None,
-            None => Some(ops::strict_eq_value(vm, left, right)),
-        },
+        CompareTest::StrictEq => strict_eq_fast(left, right),
         CompareTest::LooseEq => super::fast_ops::loose_eq_fast(vm, left, right),
         CompareTest::Lt => compare_fast(Opcode::Lt, left, right),
         CompareTest::Le => compare_fast(Opcode::Le, left, right),
