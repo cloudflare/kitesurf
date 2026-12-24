@@ -134,7 +134,7 @@ pub(crate) use accessor::{
 pub(crate) use callback::{
     Callback, call_reaction_handler, finish_invoked, with_callback, with_microtask_drain,
 };
-pub(crate) use enter::{push_closure_fast, push_construct_fast};
+pub(crate) use enter::push_closure_fast;
 pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind_bound_chain};
 pub(crate) use leave::{FastReturn, fast_return};
 pub(crate) use native::{is_fast_getter, mark_shortcuts, run_fast_getter};
@@ -142,7 +142,7 @@ pub(crate) use rounds::finish_round;
 pub(crate) use start::{
     Place, Target, closure_payload, push_frame, push_generator, push_suspended, restart_frame,
 };
-pub(crate) use super_call::{SuperPush, push_super};
+pub(crate) use super_call::{SuperPush, push_class_ext_resume, push_construct_fast};
 pub(crate) use trap::{
     drop_note, enter_get, enter_get_direct, enter_get_element, enter_has, enter_set,
     enter_set_element, finish_trap,
@@ -642,7 +642,7 @@ fn construct_any(
             return CallOutcome::Value(value);
         }
     }
-    if enter::push_construct(vm, MAX_CALL_DEPTH, callee_id, site).is_some() {
+    if super_call::push_construct(vm, MAX_CALL_DEPTH, callee_id, site).is_some() {
         return CallOutcome::Pushed;
     }
     let header = vm.heap.header(callee_id);

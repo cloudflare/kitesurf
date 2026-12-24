@@ -742,9 +742,12 @@ impl Vm {
                     let callee = pin.reg(usize::from(a));
                     let next = pin.index(pc);
                     if let Some(callee_id) = callee.as_object()
-                        && super::call::push_construct_fast(self, callee_id, a, argc, next)
+                        && let Some(callee) =
+                            super::call::push_construct_fast(self, callee_id, a, argc, next)
                     {
-                        return None;
+                        pin = callee.pin;
+                        pc = callee.pc;
+                        continue;
                     }
                     apply_ran!(
                         self,
@@ -1075,9 +1078,15 @@ impl Vm {
                     {
                         pc = ipc.wrapping_offset(step.get() as isize);
                         continue;
-                    } else if op_byte == ExtOp::InitFields as u8
-                        && let Some(next) =
-                            super::super_construct::push_field_init_resume(self, pin.index(ipc))
+                    } else if (op_byte == ExtOp::InitFields as u8
+                        || op_byte == ExtOp::SuperConstruct as u8)
+                        && let Some(next) = super::call::push_class_ext_resume(
+                            self,
+                            op_byte,
+                            word,
+                            payload,
+                            pin.index(ipc),
+                        )
                     {
                         pin = next.pin;
                         pc = next.pc;
