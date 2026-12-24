@@ -10,9 +10,9 @@ mod clone;
 pub(crate) mod call_text;
 mod collect;
 pub(crate) use call::{
-    Callback, bound_function, call_reaction_handler, closure_payload, fast_prototype,
-    is_bound_value, mark_shortcuts, replace_in_loop, sort_in_loop, unwind_bound_chain,
-    with_callback, with_microtask_drain,
+    Callback, bound_function, call_reaction_handler, call_reaction_handler_slot, closure_payload,
+    fast_prototype, is_bound_value, mark_shortcuts, replace_in_loop, sort_in_loop,
+    unwind_bound_chain, with_callback, with_microtask_drain,
 };
 pub(crate) use call::instance::class_for_create;
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
@@ -648,6 +648,21 @@ impl Vm {
         if self.fuel == 0 {
             return Err(exception::fuel_error());
         }
+        Ok(())
+    }
+
+    /// Spends one full step of back-edge fuel without touching `work_remainder`.
+    /// Promise jobs always pay `NATIVE_WORK_PER_STEP`, which leaves the remainder invariant.
+    #[inline(always)]
+    pub(crate) fn charge_one_step(&mut self) -> Result<(), JsError> {
+        if self.fuel == u64::MAX {
+            return Ok(());
+        }
+        if self.fuel <= 1 {
+            self.fuel = 0;
+            return Err(exception::fuel_error());
+        }
+        self.fuel -= 1;
         Ok(())
     }
 

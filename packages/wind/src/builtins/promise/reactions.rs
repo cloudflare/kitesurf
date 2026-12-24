@@ -19,6 +19,48 @@ fn handler(vm: &Vm, args: &[Value], index: usize) -> Option<ObjectId> {
     value.as_object().filter(|_| is_callable(vm, value))
 }
 
+#[inline(always)]
+fn callable_id(vm: &Vm, value: Value) -> Option<ObjectId> {
+    value.as_object().filter(|_| is_callable(vm, value))
+}
+
+/// `Promise.prototype.then` and `catch` shortcut for a plain promise receiver.
+/// Returns `Value::EMPTY` when the general capability path is needed.
+#[inline(always)]
+pub(super) fn then_shortcut(
+    vm: &mut Vm,
+    host: Host<'_>,
+    this: Value,
+    first: Value,
+    second: Value,
+    is_catch: bool,
+) -> Value {
+    let Some(promise) = this.as_object() else {
+        return Value::EMPTY;
+    };
+    if !protocol::is_plain(vm, promise) {
+        return Value::EMPTY;
+    }
+    let (on_fulfilled, on_rejected) = if is_catch {
+        (None, callable_id(vm, first))
+    } else {
+        (callable_id(vm, first), callable_id(vm, second))
+    };
+    let derived = state::new_promise(vm);
+    let reaction = Reaction::Handlers {
+        on_fulfilled,
+        on_rejected,
+        target: ReactionTarget::Promise(derived),
+    };
+    if !state::react_to_pending_fast(vm, promise, reaction) {
+        let base = vm.heap.roots.len();
+        vm.root_temp(Value::from_object(derived));
+        state::react_to(vm, host, promise, reaction);
+        vm.heap.roots.truncate(base);
+    }
+    Value::from_object(derived)
+}
+
 fn plain_then(
     vm: &mut Vm,
     host: Host<'_>,
@@ -257,7 +299,7 @@ pub(super) fn call_then(
 
 #[cold]
 #[inline(never)]
-fn call_then_slow(
+pub(super) fn call_then_slow(
     vm: &mut Vm,
     host: Host<'_>,
     promise: ObjectId,

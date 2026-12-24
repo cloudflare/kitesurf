@@ -51,6 +51,14 @@ impl Drop for ActiveFrameGuard {
     }
 }
 
+/// Saves and restores the active-frame cells once across a batch of nested runs.
+/// Microtask drains have no active caller frame between sibling jobs.
+#[inline(always)]
+pub(crate) fn with_active_frame_guard<R>(body: impl FnOnce() -> R) -> R {
+    let _active = ActiveFrameGuard::enter();
+    body()
+}
+
 /// Records the running frame's chunk, code start, and upvalue slice in static cells.
 /// Keeping them out of `Pin` removes loop phis so TurboFan keeps `pc` in a register.
 #[inline(always)]
@@ -285,6 +293,16 @@ impl Vm {
         let _active = ActiveFrameGuard::enter();
         let slot_addr = addr();
         if core::ptr::eq(self, slot_addr) {
+            return self.run_u32(host);
+        }
+        run_outer(self, host)
+    }
+
+    /// Enters `run_u32` without saving `ACTIVE_*` cells; caller holds `with_active_frame_guard`.
+    /// Keeps the `ptr::eq` guard so `run_u32` only ever receives the constant `SLOT` address.
+    #[inline(always)]
+    pub(crate) fn run_bytecode_unguarded(&mut self, host: &mut dyn HostHooks<Vm>) -> RunStep {
+        if core::ptr::eq(self, addr()) {
             return self.run_u32(host);
         }
         run_outer(self, host)
