@@ -445,9 +445,9 @@ pub fn sort_numeric(buffer: &mut Buf, view: &View) -> Res<()> {
         TypedArrayKind::Int16 => sort_temp(
             span,
             length,
-            |b| i16::from_le_bytes([b[0], b[1]]),
-            |b, v: i16| b.copy_from_slice(&v.to_le_bytes()),
-            |v: &mut [i16]| v.sort_unstable(),
+            |b| u16::from_le_bytes([b[0], b[1]]) ^ 0x8000,
+            |b, v: u16| b.copy_from_slice(&(v ^ 0x8000).to_le_bytes()),
+            |v: &mut [u16]| v.sort_unstable(),
         )?,
         TypedArrayKind::Uint16 => sort_temp(
             span,
@@ -468,9 +468,9 @@ pub fn sort_numeric(buffer: &mut Buf, view: &View) -> Res<()> {
         TypedArrayKind::Int32 => sort_temp(
             span,
             length,
-            |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            |b, v: i32| b.copy_from_slice(&v.to_le_bytes()),
-            |v: &mut [i32]| v.sort_unstable(),
+            |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) ^ 0x8000_0000,
+            |b, v: u32| b.copy_from_slice(&(v ^ 0x8000_0000).to_le_bytes()),
+            |v: &mut [u32]| v.sort_unstable(),
         )?,
         TypedArrayKind::Uint32 => sort_temp(
             span,
@@ -502,9 +502,14 @@ pub fn sort_numeric(buffer: &mut Buf, view: &View) -> Res<()> {
         TypedArrayKind::BigInt64 => sort_temp(
             span,
             length,
-            |b| i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-            |b, v: i64| b.copy_from_slice(&v.to_le_bytes()),
-            |v: &mut [i64]| v.sort_unstable(),
+            |b| {
+                u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+                    ^ 0x8000_0000_0000_0000
+            },
+            |b, v: u64| {
+                b.copy_from_slice(&(v ^ 0x8000_0000_0000_0000).to_le_bytes());
+            },
+            |v: &mut [u64]| v.sort_unstable(),
         )?,
         TypedArrayKind::BigUint64 => sort_temp(
             span,

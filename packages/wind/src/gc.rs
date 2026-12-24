@@ -44,10 +44,32 @@ mod young_outside_tests;
 mod young_tests;
 
 /// Stack of GC roots with frame markers for RAII scopes.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct RootStack {
     values: Vec<Value>,
     frames: Vec<usize>,
+    // Collector scratch. It lives here because the heap's field pattern in `trace.rs` names
+    // every field, and this one starts empty on clone.
+    mark_work: Work,
+}
+
+impl Clone for RootStack {
+    fn clone(&self) -> Self {
+        Self {
+            values: self.values.clone(),
+            frames: self.frames.clone(),
+            mark_work: Work::default(),
+        }
+    }
+}
+
+impl core::fmt::Debug for RootStack {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RootStack")
+            .field("values", &self.values)
+            .field("frames", &self.frames)
+            .finish()
+    }
 }
 
 impl RootStack {
@@ -97,6 +119,7 @@ impl RootStack {
     /// That is no reason to keep the room for them.
     pub(crate) fn trim(&mut self) {
         crate::heap::trim_list(&mut self.values);
+        self.mark_work.trim();
     }
 
     /// Returns the number of open root frames.
@@ -292,7 +315,9 @@ fn run<V>(
         check::every_write_was_noted(heap);
     }
     let bytes_before = heap.live_bytes();
-    let mut work = Work::new(full);
+    let mut work = core::mem::take(&mut heap.roots.mark_work);
+    work.clear();
+    work.full = full;
     mark::add_roots(heap, &mut work, extra_roots);
     let chunks_freed = match code {
         Some(code) => code.mark_and_sweep(heap, &mut work),
@@ -307,6 +332,8 @@ fn run<V>(
         chunks_freed,
         ..sweep::sweep(heap, &work, host)
     };
+    work.cap_retained();
+    heap.roots.mark_work = work;
     if full {
         heap.trim(kind == Kind::FullAndTrim);
     }

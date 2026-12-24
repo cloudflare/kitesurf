@@ -41,6 +41,7 @@ pub use swap::{
 pub(crate) use verify::{instruction_words, jump_target};
 
 use crate::atom::AtomTable;
+use crate::cold_sort::cold_sort_indices;
 use crate::compiler::bytecode::{ChunkArena, ChunkFlags};
 use crate::compiler::emit::Compiler;
 use crate::compiler::module::ModulePart;
@@ -204,7 +205,9 @@ fn expand_unfit_pass(f: &mut emit::FuncCtx, fused: bool) -> CResult<bool> {
         return Ok(false);
     }
     let mut order: Vec<usize> = (0..expansions.len()).collect();
-    order.sort_unstable_by_key(|&index| (expansions[index].old_pc, index));
+    cold_sort_indices(&mut order, &mut |left, right| {
+        (expansions[left].old_pc, left).cmp(&(expansions[right].old_pc, right))
+    });
     let old_len = f.code.len();
     let mut new_code = Vec::with_capacity(old_len + expansions.len());
     let mut new_spans = Vec::with_capacity(old_len + expansions.len());

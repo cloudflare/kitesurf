@@ -12,6 +12,7 @@ pub(crate) mod bigint;
 mod browser_parity_tests;
 pub mod builtins;
 pub mod compiler;
+mod cold_sort;
 #[cfg(test)]
 mod counters;
 pub mod error;

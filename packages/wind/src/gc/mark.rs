@@ -82,6 +82,13 @@ impl Edges for Work {
     }
 }
 
+/// Drops the room of a list that a very large collection grew, so a young one keeps its own.
+fn cap_list<T>(list: &mut Vec<T>) {
+    if list.capacity() > 4096 {
+        *list = Vec::new();
+    }
+}
+
 /// An object like `document.all` has a second value. Either one can reach it after a weak map
 /// has been read, so the entry waits for the usual one.
 pub(super) fn waiting_key(key: Value) -> Value {
@@ -89,11 +96,46 @@ pub(super) fn waiting_key(key: Value) -> Value {
 }
 
 impl Work {
-    pub(super) fn new(full: bool) -> Self {
-        Self {
-            full,
-            ..Self::default()
+    /// Empties the lists for the next collection, keeping their room.
+    pub(super) fn clear(&mut self) {
+        self.values.clear();
+        self.upvalues.clear();
+        self.visited = 0;
+        self.full = false;
+        self.code = None;
+        self.waiting.clear();
+        self.maps_read = 0;
+        self.last_proto = 0;
+        self.last_array_proto = 0;
+        self.weak_maps.clear();
+        self.weak_sets.clear();
+        self.weak_refs.clear();
+        self.registries.clear();
+    }
+
+    /// Empties the lists and drops any buffer that a very large collection grew.
+    pub(crate) fn cap_retained(&mut self) {
+        self.clear();
+        cap_list(&mut self.values);
+        cap_list(&mut self.upvalues);
+        cap_list(&mut self.weak_maps);
+        cap_list(&mut self.weak_sets);
+        cap_list(&mut self.weak_refs);
+        cap_list(&mut self.registries);
+        if self.waiting.capacity() > 4096 {
+            self.waiting = FxHashMap::default();
         }
+    }
+
+    /// Gives back the room that a very large collection needed.
+    pub(crate) fn trim(&mut self) {
+        crate::heap::trim_list(&mut self.values);
+        crate::heap::trim_list(&mut self.upvalues);
+        crate::heap::trim_list(&mut self.weak_maps);
+        crate::heap::trim_list(&mut self.weak_sets);
+        crate::heap::trim_list(&mut self.weak_refs);
+        crate::heap::trim_list(&mut self.registries);
+        crate::heap::trim_map(&mut self.waiting);
     }
 
     #[inline(always)]

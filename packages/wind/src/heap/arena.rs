@@ -117,6 +117,8 @@ struct ArenaMeta {
     // The free slots, up to `unused`. The ones after that have been handed out since the last
     // sweep, so a young sweep looks at those and at the slots from `swept_len` on.
     free: Vec<u32>,
+    // Handed-out free slots, copied here by `prepare_sweep` so a sweep does not allocate.
+    scratch: Vec<u32>,
     unused: usize,
     swept_len: usize,
     // Slots that the last collection reached and that nobody has written to since. They refer
@@ -138,6 +140,7 @@ impl ArenaMeta {
     fn new() -> Self {
         Self {
             free: Vec::new(),
+            scratch: Vec::new(),
             unused: 0,
             swept_len: 1,
             clean: BitSet::default(),
@@ -155,6 +158,7 @@ impl ArenaMeta {
             bytes: live_bytes,
             notice_at: 0,
             needed: 0,
+            scratch: Vec::new(),
             ..self.clone()
         }
     }
@@ -187,19 +191,21 @@ impl ArenaMeta {
     }
 
     #[inline(never)]
-    fn prepare_sweep(&mut self, full: bool) -> Vec<u32> {
-        let recent = self.free.split_off(self.unused);
+    fn prepare_sweep(&mut self, full: bool) {
+        self.scratch.clear();
         if full {
             self.free.clear();
+            return;
         }
-        recent
+        self.scratch.extend_from_slice(&self.free[self.unused..]);
+        self.free.truncate(self.unused);
     }
 
     #[inline(always)]
     fn sweep_candidates(
         clean: &BitSet,
         swept_len: usize,
-        recent: Vec<u32>,
+        recent: &[u32],
         slots_len: usize,
         full: bool,
         mut visit: impl FnMut(u32),
@@ -212,7 +218,7 @@ impl ArenaMeta {
             });
         } else {
             let added = (swept_len as u32..slots_len as u32).rev();
-            for raw in recent.into_iter().chain(added) {
+            for raw in recent.iter().copied().chain(added) {
                 if !clean.contains(raw) {
                     visit(raw);
                 }
@@ -224,6 +230,10 @@ impl ArenaMeta {
     fn finish_sweep(&mut self, slots_len: usize) {
         self.unused = self.free.len();
         self.swept_len = slots_len;
+        self.scratch.clear();
+        if self.scratch.capacity() > 4096 {
+            self.scratch = Vec::new();
+        }
     }
 
     #[inline(never)]
@@ -538,11 +548,15 @@ impl<T: BufferBytes> Arena<T> {
         let Self { slots, meta } = self;
         let len = slots.len();
         let before = meta.live_len(len);
-        let recent = meta.prepare_sweep(full);
+        meta.prepare_sweep(full);
         let swept_len = meta.swept_len;
         {
             let ArenaMeta {
-                free, clean, bytes, ..
+                free,
+                clean,
+                bytes,
+                scratch,
+                ..
             } = meta;
             let release = |raw: u32| {
                 if let Some(value) = slots.get_mut(raw as usize).and_then(Option::take) {
@@ -551,7 +565,7 @@ impl<T: BufferBytes> Arena<T> {
                 }
                 free.push(raw);
             };
-            ArenaMeta::sweep_candidates(clean, swept_len, recent, len, full, release);
+            ArenaMeta::sweep_candidates(clean, swept_len, scratch.as_slice(), len, full, release);
         }
         meta.finish_sweep(len);
         before - meta.live_len(len)
@@ -578,6 +592,7 @@ impl<T: BufferBytes> Arena<T> {
             }
         }
         self.meta.free.shrink_to_fit();
+        self.meta.scratch.shrink_to_fit();
         self.meta.finish_trim(len);
     }
 
@@ -587,6 +602,7 @@ impl<T: BufferBytes> Arena<T> {
     pub(crate) fn capacity_bytes(&self) -> usize {
         self.slots.capacity() * Self::SLOT_BYTES
             + (self.meta.free.capacity() + self.meta.written.capacity()) * size_of::<u32>()
+            + self.meta.scratch.capacity() * size_of::<u32>()
             + self.meta.clean.capacity_bytes()
             + self.meta.parts.capacity_bytes()
     }

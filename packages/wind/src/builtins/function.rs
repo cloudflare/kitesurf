@@ -655,13 +655,6 @@ fn meta_for_bound(
     Ok([length, name])
 }
 
-fn format_closure_source(text: &str, anonymous: bool) -> String {
-    if anonymous && let Some(rest) = text.strip_prefix("function ") {
-        return format!("function anonymous{rest}");
-    }
-    text.to_owned()
-}
-
 fn function_to_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -681,18 +674,27 @@ fn function_to_string(
     }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Closure {
-        let text = vm
+        let entry = vm
             .heap
             .closures
             .get_raw(header.payload as u32)
             .and_then(|data| data.chunk)
-            .and_then(|chunk| vm.chunks.get(chunk))
-            .and_then(|entry| {
-                let text = entry.source_text()?;
-                Some(format_closure_source(text, entry.anonymous_source))
-            });
-        if let Some(text) = text {
-            return Ok(sval(vm, &text));
+            .and_then(|chunk| vm.chunks.get(chunk));
+        if let Some(entry) = entry
+            && let Some(text) = entry.source_text()
+        {
+            if entry.anonymous_source
+                && let Some(rest) = text.strip_prefix("function ")
+            {
+                let formatted = format!("function anonymous{rest}");
+                return Ok(sval(vm, &formatted));
+            }
+            let id = if text.is_ascii() {
+                vm.heap.strings.intern_latin1(text.as_bytes())
+            } else {
+                vm.heap.strings.intern_str(text)
+            };
+            return Ok(Value::from_string(id));
         }
     }
     let name = match header.kind {
@@ -703,15 +705,13 @@ fn function_to_string(
             .and_then(|data| data.chunk)
             .and_then(|chunk| vm.chunks.get(chunk))
             .map(|entry| vm.atoms.resolve(entry.name()).unwrap_or(""))
-            .unwrap_or("")
-            .to_owned(),
+            .unwrap_or(""),
         ObjectKind::NativeFn => vm
             .natives
             .get(header.aux_u32 as usize)
             .and_then(|native| vm.atoms.resolve(native.name))
-            .unwrap_or("")
-            .to_owned(),
-        _ => String::new(),
+            .unwrap_or(""),
+        _ => "",
     };
     Ok(sval(vm, &format!("function {name}() {{ [native code] }}")))
 }

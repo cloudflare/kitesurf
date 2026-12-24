@@ -16,6 +16,7 @@ use super::stringify::{
 };
 use super::{Ctx, is_callable};
 use crate::atom::{Atom, format_u32};
+use crate::cold_sort::cold_sort_indices;
 use crate::heap::{ElementsKind, Heap, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -423,7 +424,9 @@ fn indexed_members(
     }));
     // The original position breaks index ties, so an element stays ahead of a named duplicate.
     let mut order: Vec<usize> = (0..members.len()).collect();
-    order.sort_unstable_by_key(|&index| (members[index].0, index));
+    cold_sort_indices(&mut order, &mut |left, right| {
+        (members[left].0, left).cmp(&(members[right].0, right))
+    });
     members = order.iter().map(|&index| members[index]).collect();
     members.dedup_by_key(|&mut (index, _)| index);
     members

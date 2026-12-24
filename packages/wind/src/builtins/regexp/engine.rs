@@ -33,7 +33,7 @@ const PATTERN_CACHE_MAX_UNITS: usize = 1 << 20;
 
 /// The matches of one operation. Most texts are short and have only a few, which then need no
 /// memory of their own.
-pub(super) type Matches = SmallVec<[RegExpMatch; 4]>;
+pub(super) type Matches = SmallVec<[RegExpMatch; 8]>;
 
 static NEXT_STAMP: AtomicU32 = AtomicU32::new(1);
 

@@ -4,6 +4,8 @@
 
 //! Guarded direct iteration for plain arrays and strings whose built-in iterator is unchanged.
 
+use smallvec::SmallVec;
+
 use super::weak::{Host, Sink, SYMBOL_ITERATOR, for_each_iterable, is_callable_value};
 use crate::atom::Atom;
 use crate::builtins::{R, err, make_array_owned};
@@ -116,15 +118,15 @@ pub(super) fn capture_array_iterator_originals(vm: &mut Vm, host: Host<'_>) {
 
 /// Copies the elements that iterating `source` yields, when it is an array without holes and the
 /// page has not changed how arrays iterate.
-pub(crate) fn plain_array_values(vm: &mut Vm, source: Value) -> Option<Vec<Value>> {
+pub(crate) fn plain_array_values(vm: &mut Vm, source: Value) -> Option<SmallVec<[Value; 8]>> {
     let id = source.as_object()?;
     if vm.heap.kind_of(id) != ObjectKind::Array || !array_fast_path_ok(vm, id) {
         return None;
     }
-    let values: Vec<Value> = match vm.heap.elements.get(vm.heap.elements_of(id)?)? {
+    let values: SmallVec<[Value; 8]> = match vm.heap.elements.get(vm.heap.elements_of(id)?)? {
         ElementsKind::PackedI32(items) => items.iter().map(|&item| Value::from_i32(item)).collect(),
         ElementsKind::PackedF64(items) => items.iter().map(|&item| Value::from_f64(item)).collect(),
-        ElementsKind::PackedValues(items) => items.clone(),
+        ElementsKind::PackedValues(items) => SmallVec::from_slice(items),
         ElementsKind::Empty | ElementsKind::Sparse(_) => return None,
     };
     let header = vm.heap.header(id);

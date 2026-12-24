@@ -5,12 +5,12 @@
 //! What is certain about the locals of a function without inner functions and `eval`. Nothing
 //! else can reach them, so its own source shows every value they can hold.
 
-use core::cmp::Reverse;
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
 use crate::atom::Atom;
+use crate::cold_sort::cold_sort_indices;
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::{compound_binary, unwrap_paren};
 use crate::compiler::scope::BindingKind;
@@ -239,9 +239,14 @@ impl Compiler<'_> {
         };
         visit_function(self.arena, id, self.atom_eval, &mut uses);
         let count = |atom: &Atom| uses.weights.get(atom).copied().unwrap_or(0);
-        let mut ordered: Vec<_> = variables.iter().copied().enumerate().collect();
-        ordered.sort_unstable_by_key(|&(index, (atom, _))| (Reverse(count(&atom)), index));
-        for (slot, (_, variable)) in variables.iter_mut().zip(ordered) {
+        let mut order: Vec<usize> = (0..variables.len()).collect();
+        cold_sort_indices(&mut order, &mut |left, right| {
+            count(&variables[right].0)
+                .cmp(&count(&variables[left].0))
+                .then_with(|| left.cmp(&right))
+        });
+        let ordered: Vec<_> = order.iter().map(|&index| variables[index]).collect();
+        for (slot, variable) in variables.iter_mut().zip(ordered) {
             *slot = variable;
         }
     }

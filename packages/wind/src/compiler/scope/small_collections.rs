@@ -5,13 +5,14 @@
 //! List-backed compiler indexes that spill to hashing above a small size.
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 /// Entries kept on the linear list before a hash index is built.
 const SMALL_COLLECTION_LIMIT: usize = 16;
 
 #[derive(Default)]
 pub(crate) struct UpvalueCache {
-    list: Vec<(u32, u16)>,
+    list: SmallVec<[(u32, u16); 8]>,
     index: Option<FxHashMap<u32, u16>>,
 }
 
@@ -71,7 +72,7 @@ impl UpvalueCache {
         for &(id, value) in &self.list {
             index.entry(id).or_insert(value);
         }
-        self.list = Vec::new();
+        self.list = SmallVec::new();
         self.index = Some(index);
     }
 }

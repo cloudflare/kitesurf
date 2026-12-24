@@ -206,30 +206,33 @@ pub(crate) fn reduce_slices(
     true
 }
 
+fn pack_u64_limbs<const N: usize>(
+    mut digits: impl Iterator<Item = u32>,
+) -> Option<ArrayVec<u64, N>> {
+    let mut limbs = ArrayVec::new();
+    while let Some(lo) = digits.next() {
+        let hi = digits.next().unwrap_or(0);
+        limbs.try_push(u64::from(lo) | (u64::from(hi) << 32)).ok()?;
+    }
+    Some(limbs)
+}
+
 /// Computes `x % y` via pseudo-Mersenne folding when `|y| = 2^b - c` ($b \ge 128$,
 /// $1 \le c < 2^{64}$) and `|x| < 2^(2b)`; exits on a single top-limb bit check otherwise.
 #[inline(never)]
 pub(crate) fn rem(x: &BigInt, y: &BigInt) -> Option<BigInt> {
-    let y_digits = y.magnitude().to_u64_digits();
-    let n = y_digits.len();
+    let y_buf = pack_u64_limbs::<MAX_MODULUS_LIMBS>(y.magnitude().iter_u32_digits())?;
+    let n = y_buf.len();
     if !(2..=MAX_MODULUS_LIMBS).contains(&n) {
         return None;
     }
-    let top = y_digits[n - 1];
+    let top = y_buf[n - 1];
     if top & top.wrapping_add(1) != 0 {
         return None;
     }
-    let x_digits = x.magnitude().to_u64_digits();
-    if x_digits.len() > 2 * n {
+    let x_buf = pack_u64_limbs::<{ MAX_MODULUS_LIMBS * 2 }>(x.magnitude().iter_u32_digits())?;
+    if x_buf.len() > 2 * n {
         return None;
-    }
-    let mut y_buf = ArrayVec::<u64, MAX_MODULUS_LIMBS>::new();
-    for limb in y_digits {
-        y_buf.push(limb);
-    }
-    let mut x_buf = ArrayVec::<u64, { MAX_MODULUS_LIMBS * 2 }>::new();
-    for limb in x_digits {
-        x_buf.push(limb);
     }
     let mut out = ArrayVec::<u64, MAX_MODULUS_LIMBS>::new();
     if !reduce_slices(&x_buf, &y_buf, &mut out) {

@@ -12,6 +12,7 @@ use super::json_codec::{
 use super::object::{define_data, is_callable, is_proxy_header};
 use super::{R, arg, err, fresh_object, method, sval, to_num, to_str, to_text, with_roots};
 use crate::atom::{Atom, format_u64};
+use crate::cold_sort::cold_sort_indices;
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, ObjHeader, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
@@ -258,7 +259,11 @@ fn internalize_value(
                     _ => named.push(key),
                 }
             }
-            indexed.sort_unstable_by_key(|(index, _)| *index);
+            let mut order: Vec<usize> = (0..indexed.len()).collect();
+            cold_sort_indices(&mut order, &mut |left, right| {
+                indexed[left].0.cmp(&indexed[right].0)
+            });
+            let indexed: Vec<(u32, Value)> = order.iter().map(|&index| indexed[index]).collect();
             let ordered = indexed.into_iter().map(|(_, key)| key).chain(named);
             for key in ordered {
                 let roots = vm.heap.roots.len();

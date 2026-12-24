@@ -8,6 +8,7 @@ use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::builtins::R;
+use crate::cold_sort::cold_sort_u32;
 use crate::heap::{ElementsKind, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -165,7 +166,7 @@ pub(crate) fn own_keys_into<S: OwnKeySink>(
     if !listed.is_empty() {
         listed.extend(0..std::mem::take(&mut dense));
         if !listed.is_sorted_by(|left, right| left < right) {
-            listed.sort_unstable();
+            cold_sort_u32(&mut listed, &mut |left, right| left.cmp(&right));
             listed.dedup();
         }
     }

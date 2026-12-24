@@ -176,40 +176,51 @@ impl Indices {
 }
 
 /// Boxed because embedders move the `Vm` in and out of its owner around host callbacks,
-/// and the table would otherwise be copied each time.
+/// and the table would otherwise be copied each time. Tables are allocated on first insert.
 pub(crate) struct ProtoCache {
-    entries: Box<[Entry<Value>; ENTRIES]>,
-    accessors: Box<[Entry<Accessor>; ACCESSORS]>,
-    additions: Box<[Addition; ENTRIES]>,
-    places: Box<[Place; ENTRIES]>,
+    entries: Option<Box<[Entry<Value>; ENTRIES]>>,
+    accessors: Option<Box<[Entry<Accessor>; ACCESSORS]>>,
+    additions: Option<Box<[Addition; ENTRIES]>>,
+    places: Option<Box<[Place; ENTRIES]>>,
     indices: [Indices; INDEX_CHAINS],
-    getters: Box<[GetterEntry; GETTERS]>,
-    typed_lengths: Box<[TypedLengthEntry; TYPED_LENGTHS]>,
+    getters: Option<Box<[GetterEntry; GETTERS]>>,
+    typed_lengths: Option<Box<[TypedLengthEntry; TYPED_LENGTHS]>>,
     getter_misses: u64,
+}
+
+fn table<T: Copy, const N: usize>(slot: &mut Option<Box<[T; N]>>, empty: T) -> &mut [T; N] {
+    slot.get_or_insert_with(|| Box::new([empty; N]))
+}
+
+/// Clears a table that was allocated already and leaves a missing one missing.
+fn clear_table<T: Copy, const N: usize>(slot: &mut Option<Box<[T; N]>>, empty: T) {
+    if let Some(entries) = slot.as_deref_mut() {
+        entries.fill(empty);
+    }
 }
 
 impl ProtoCache {
     pub(crate) fn new() -> Self {
         Self {
-            entries: Box::new([Entry::<Value>::EMPTY; ENTRIES]),
-            accessors: Box::new([Entry::<Accessor>::EMPTY; ACCESSORS]),
-            additions: Box::new([Addition::EMPTY; ENTRIES]),
-            places: Box::new([Place::EMPTY; ENTRIES]),
+            entries: None,
+            accessors: None,
+            additions: None,
+            places: None,
             indices: [Indices::EMPTY; INDEX_CHAINS],
-            getters: Box::new([GetterEntry::EMPTY; GETTERS]),
-            typed_lengths: Box::new([TypedLengthEntry::EMPTY; TYPED_LENGTHS]),
+            getters: None,
+            typed_lengths: None,
             getter_misses: 0,
         }
     }
 
     pub(crate) fn clear(&mut self) {
-        self.entries.fill(Entry::<Value>::EMPTY);
-        self.accessors.fill(Entry::<Accessor>::EMPTY);
-        self.additions.fill(Addition::EMPTY);
-        self.places.fill(Place::EMPTY);
+        clear_table(&mut self.entries, Entry::<Value>::EMPTY);
+        clear_table(&mut self.accessors, Entry::<Accessor>::EMPTY);
+        clear_table(&mut self.additions, Addition::EMPTY);
+        clear_table(&mut self.places, Place::EMPTY);
         self.indices.fill(Indices::EMPTY);
-        self.getters.fill(GetterEntry::EMPTY);
-        self.typed_lengths.fill(TypedLengthEntry::EMPTY);
+        clear_table(&mut self.getters, GetterEntry::EMPTY);
+        clear_table(&mut self.typed_lengths, TypedLengthEntry::EMPTY);
         self.getter_misses = 0;
     }
 
@@ -220,19 +231,9 @@ impl ProtoCache {
 }
 
 impl Clone for ProtoCache {
-    /// `getters` holds raw pointers into this VM's chunks and heap, so a clone starts empty.
-    /// All other tables store only values, shapes and epoch numbers.
+    /// Every table is a pure cache invalidated by epochs, so a clone starts empty.
     fn clone(&self) -> Self {
-        Self {
-            entries: self.entries.clone(),
-            accessors: self.accessors.clone(),
-            additions: self.additions.clone(),
-            places: self.places.clone(),
-            indices: self.indices,
-            getters: Box::new([GetterEntry::EMPTY; GETTERS]),
-            typed_lengths: self.typed_lengths.clone(),
-            getter_misses: 0,
-        }
+        Self::new()
     }
 }
 
@@ -430,11 +431,13 @@ fn own_names(vm: &Vm, header: ObjHeader) -> impl Iterator<Item = Atom> + '_ {
 #[inline]
 pub(crate) fn inherited_allows_addition(vm: &mut Vm, start: ObjectId, atom: Atom) -> bool {
     let index = index_of(start.raw(), atom);
-    let entry = &vm.proto_cache.additions[index];
-    if entry.subject == subject(start.raw(), atom)
-        && entry.epoch == vm.heap.shapes.global_proto_epoch() as u32
-    {
-        return true;
+    if let Some(additions) = vm.proto_cache.additions.as_deref() {
+        let entry = &additions[index];
+        if entry.subject == subject(start.raw(), atom)
+            && entry.epoch == vm.heap.shapes.global_proto_epoch() as u32
+        {
+            return true;
+        }
     }
     check_addition(vm, start, atom, index)
 }
@@ -454,14 +457,16 @@ pub(crate) fn place(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot>
     }
     let subject = subject(shape.0, atom);
     let index = index_of(shape.0, atom);
-    for way in [index, index ^ 1] {
-        let known = vm.proto_cache.places[way];
-        if known.subject == subject {
-            return known.slot;
+    if let Some(places) = vm.proto_cache.places.as_deref() {
+        for way in [index, index ^ 1] {
+            let known = places[way];
+            if known.subject == subject {
+                return known.slot;
+            }
         }
     }
     let slot = vm.heap.shapes.lookup(shape, atom);
-    let places = &mut vm.proto_cache.places;
+    let places = table(&mut vm.proto_cache.places, Place::EMPTY);
     places[index ^ 1] = places[index];
     places[index] = Place { subject, slot };
     slot
@@ -510,7 +515,8 @@ fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> boo
     }
     watch(vm, start, owner);
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    vm.proto_cache.additions[index] = Addition {
+    let additions = table(&mut vm.proto_cache.additions, Addition::EMPTY);
+    additions[index] = Addition {
         subject: subject(start.raw(), atom),
         epoch,
     };
@@ -529,10 +535,11 @@ fn epoch(vm: &Vm, start: ObjectId, above: bool) -> u32 {
 #[inline(always)]
 fn probe_entry<T: Copy, const N: usize>(
     vm: &Vm,
-    entries: &[Entry<T>; N],
+    entries: &Option<Box<[Entry<T>; N]>>,
     start: ObjectId,
     atom: Atom,
 ) -> Option<Entry<T>> {
+    let entries = entries.as_deref()?;
     let subject = subject(start.raw(), atom);
     let index = index_of(start.raw(), atom) % N;
     for way in [index, index ^ 1] {
@@ -550,7 +557,7 @@ fn probe_entry<T: Copy, const N: usize>(
 #[inline(always)]
 fn probe<T: Copy, const N: usize>(
     vm: &Vm,
-    entries: &[Entry<T>; N],
+    entries: &Option<Box<[Entry<T>; N]>>,
     start: ObjectId,
     atom: Atom,
 ) -> Option<T> {
@@ -574,7 +581,7 @@ pub(crate) fn getter_at(
     {
         return None;
     }
-    let entry = *vm.proto_cache.getters.get(slot as usize)?;
+    let entry = *vm.proto_cache.getters.as_deref()?.get(slot as usize)?;
     let target = entry.target?;
     if entry.own != (header.shape == ShapeId::DICT) {
         return None;
@@ -634,7 +641,8 @@ pub(crate) fn record_getter(
         (start, found.key.epoch, false, found.key.above)
     };
     let slot = index_of(holder.raw(), atom) % GETTERS;
-    vm.proto_cache.getters[slot] = GetterEntry {
+    let getters = table(&mut vm.proto_cache.getters, GetterEntry::EMPTY);
+    getters[slot] = GetterEntry {
         subject: subject(holder.raw(), atom),
         epoch,
         code_epoch: vm.chunks.evictions(),
@@ -699,8 +707,14 @@ fn search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<Found> {
     };
     let cache = &mut vm.proto_cache;
     match found {
-        Found::Data(value) => insert(&mut cache.entries, start, atom, Entry { key, value }),
-        Found::Accessor(value) => insert(&mut cache.accessors, start, atom, Entry { key, value }),
+        Found::Data(value) => {
+            let entries = table(&mut cache.entries, Entry::<Value>::EMPTY);
+            insert(entries, start, atom, Entry { key, value });
+        }
+        Found::Accessor(value) => {
+            let accessors = table(&mut cache.accessors, Entry::<Accessor>::EMPTY);
+            insert(accessors, start, atom, Entry { key, value });
+        }
     }
     Some(found)
 }
@@ -737,7 +751,7 @@ pub(crate) fn remember_typed_length(vm: &mut Vm, proto: ObjectId, owner: ObjectI
         epoch: vm.heap.shapes.global_proto_epoch() as u32,
     };
     let index = index_of(proto.raw(), Atom::LENGTH) % TYPED_LENGTHS;
-    let entries = &mut vm.proto_cache.typed_lengths;
+    let entries = table(&mut vm.proto_cache.typed_lengths, TypedLengthEntry::EMPTY);
     for slot in [index, index ^ 1] {
         if entries[slot].proto == proto.raw() || entries[slot].proto == 0 {
             entries[slot] = entry;
@@ -755,10 +769,13 @@ pub(crate) fn typed_length_valid(vm: &Vm, proto: Option<ObjectId>) -> bool {
     let Some(proto) = proto else {
         return false;
     };
+    let Some(entries) = vm.proto_cache.typed_lengths.as_deref() else {
+        return false;
+    };
     let index = index_of(proto.raw(), Atom::LENGTH) % TYPED_LENGTHS;
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
     [index, index ^ 1].into_iter().any(|slot| {
-        let entry = vm.proto_cache.typed_lengths[slot];
+        let entry = entries[slot];
         entry.proto == proto.raw() && entry.epoch == epoch
     })
 }

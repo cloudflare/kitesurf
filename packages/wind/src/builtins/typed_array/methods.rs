@@ -5,6 +5,7 @@
 //! TypedArray constructors, conversions, and prototype method implementations.
 
 use core::cmp::Ordering;
+use smallvec::SmallVec;
 
 pub(super) use super::construct::{make_typed_array, make_typed_array_proto};
 
@@ -73,7 +74,7 @@ pub(super) fn collect_iterable_values(
     host: HostRef<'_>,
     source: Value,
     method: Value,
-) -> R<Vec<Value>> {
+) -> R<SmallVec<[Value; 8]>> {
     with_roots(vm, |vm| {
         vm.root_temp(source);
         vm.root_temp(method);
@@ -90,7 +91,7 @@ pub(super) fn collect_iterable_values(
         vm.root_temp(next);
         let done_atom = crate::atom::Atom::DONE;
         let value_atom = crate::atom::Atom::VALUE;
-        let mut values = Vec::new();
+        let mut values: SmallVec<[Value; 8]> = SmallVec::new();
         loop {
             vm.charge_work(ELEMENT_ACCESS_WORK)?;
             let step = vm.call_value(next, iterator, &[], host)?;
@@ -503,8 +504,10 @@ pub(super) fn convert_values(
     host: HostRef<'_>,
     kind: Kind,
     values: &[Value],
-) -> R<Vec<TypedElement>> {
-    let mut out = reserved_vec(values.len())?;
+) -> R<SmallVec<[TypedElement; 8]>> {
+    let mut out: SmallVec<[TypedElement; 8]> = SmallVec::new();
+    out.try_reserve_exact(values.len())
+        .map_err(|_| re("ArrayBuffer allocation failed"))?;
     for &value in values {
         out.push(value_to_element(vm, host, kind, value)?);
     }

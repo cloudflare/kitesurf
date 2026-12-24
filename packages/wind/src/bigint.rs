@@ -183,15 +183,20 @@ impl BigUint {
         if let (Some(a), Some(b)) = (self.as_u64(), rhs.as_u64()) {
             return Ok(BigUint::from_u128(u128::from(a) * u128::from(b)));
         }
-        check_bits((self.bits() + rhs.bits()).saturating_sub(1))?;
         let (a, b) = (self.digits(), rhs.digits());
+        let fits_by_limbs = (a.len() as u64 + b.len() as u64).saturating_mul(32) <= MAX_BIGINT_BITS;
+        if !fits_by_limbs {
+            check_bits((self.bits() + rhs.bits()).saturating_sub(1))?;
+        }
         let limbs = match (a.len(), b.len()) {
             (1, _) => mul_by_u32(b, a[0])?,
             (_, 1) => mul_by_u32(a, b[0])?,
             _ => mul_limbs(a, b)?,
         };
         let out = BigUint::new(limbs);
-        check_bits(out.bits())?;
+        if !fits_by_limbs {
+            check_bits(out.bits())?;
+        }
         Ok(out)
     }
     fn shift_left(&self, shift: u64) -> BigUint {
@@ -533,17 +538,6 @@ fn sub_limbs(a: &[u32], b: &[u32]) -> Result<Vec<u32>, BigIntOverflow> {
     assert!(borrow == 0, "attempt to subtract with overflow");
     Ok(out)
 }
-#[inline(always)]
-fn add_mul_limb(dst: &mut [u32], offset: usize, slice: &[u32], k: u32) {
-    let k = u64::from(k);
-    let mut carry = 0u64;
-    for (slot, &y) in dst[offset..offset + slice.len()].iter_mut().zip(slice) {
-        let product = k * u64::from(y) + u64::from(*slot) + carry;
-        *slot = product as u32;
-        carry = product >> 32;
-    }
-    dst[offset + slice.len()] = carry as u32;
-}
 fn mul_by_u32(limbs: &[u32], scalar: u32) -> Result<Vec<u32>, BigIntOverflow> {
     let mut out = try_vec_with_capacity(limbs.len() + 1)?;
     let mut carry = 0u64;
@@ -560,7 +554,21 @@ fn mul_by_u32(limbs: &[u32], scalar: u32) -> Result<Vec<u32>, BigIntOverflow> {
 fn mul_schoolbook(outer: &[u32], inner: &[u32]) -> Result<Vec<u32>, BigIntOverflow> {
     let mut out = try_vec_zeroed(outer.len() + inner.len())?;
     for (i, &x) in outer.iter().enumerate() {
-        add_mul_limb(&mut out, i, inner, x);
+        if x == 0 {
+            continue;
+        }
+        let k = u64::from(x);
+        let (head, rest) = out.split_at_mut(i + inner.len());
+        let dst = &mut head[i..];
+        let mut carry = 0u64;
+        for (slot, &y) in dst.iter_mut().zip(inner) {
+            let product = k * u64::from(y) + u64::from(*slot) + carry;
+            *slot = product as u32;
+            carry = product >> 32;
+        }
+        if let Some(slot) = rest.first_mut() {
+            *slot = carry as u32;
+        }
     }
     Ok(out)
 }
