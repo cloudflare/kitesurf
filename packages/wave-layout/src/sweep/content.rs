@@ -22,7 +22,7 @@ use super::lines::{AtomicRange, ExclusionRange};
 use super::record::{BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_ISLAND};
 use super::replaced;
 use super::styles::{block_key, inline_key, is_special, Role, STYLE_BIDI, STYLE_CLEARS, STYLE_FIRST};
-use super::walk::{Sweep, Top};
+use super::walk::{Sweep, Top, FRAME_FIRST};
 use crate::context::{overlaps_band, ConstraintSpace};
 use crate::fc::block::{bound_content, logical_inline_extent, resolve_edges};
 use crate::box_tree::StyleId;
@@ -79,7 +79,10 @@ impl Sweep<'_, '_> {
     pub(super) fn lines(&mut self, index: usize, first: Option<NodeId>, is_generated: bool) {
         let container = self.state.frames[index].node;
         let run = self.scan(index, first, is_generated);
-        self.state.frames[index].next = run.next;
+        let frame = &mut self.state.frames[index];
+        frame.next = run.next;
+        let frame_style = frame.style;
+        let has_blocks = frame.has(FRAME_HAS_BLOCKS);
         if run.has_content {
             self.open_wrap = None;
         }
@@ -87,7 +90,6 @@ impl Sweep<'_, '_> {
             self.cut_run(index, &run, "hasBlock");
             return;
         }
-        let frame_style = self.state.frames[index].style;
         let split_first = if run.split_at.is_none()
             && run.first.is_none_or(|node| {
                 self.doc.links(node).and_then(|links| links.parent) == Some(container)
@@ -111,7 +113,7 @@ impl Sweep<'_, '_> {
             return;
         }
         let is_all = run.next.is_none()
-            && !self.state.frames[index].has(FRAME_HAS_BLOCKS)
+            && !has_blocks
             && !(self.depth != 0
                 && matches!(
                     self.styles
@@ -408,17 +410,9 @@ impl Sweep<'_, '_> {
     }
 
     /// What keeps the sweep from laying out lines in a block, whatever they hold.
-    #[inline(never)]
     fn line_obstacle(&self, index: usize) -> Option<Reason> {
         let frame = &self.state.frames[index];
-        let is_plain = self.styles.get(frame.style).flags & STYLE_BIDI == 0;
-        if !is_plain
-            || self
-                .state
-                .frames
-                .iter()
-                .any(|frame| self.styles.get(frame.style).flags & STYLE_FIRST != 0)
-        {
+        if frame.has(FRAME_FIRST) || self.styles.get(frame.style).flags & STYLE_BIDI != 0 {
             return Some(Reason::Lines);
         }
         self.floats_of(index)
@@ -996,12 +990,14 @@ impl Sweep<'_, '_> {
             self.scan_generated(container, container_style, &mut run);
         }
         let mut is_found = is_generated;
+        let plain_tree = !container_flat && !self.doc.has_shadow_roots();
         while let Some(node) = run.next {
             let Some(links) = self.doc.links(node) else {
                 break;
             };
+            let (kind, next_sibling, parent) = (links.kind, links.next_sibling, links.parent);
             let mut inside = None;
-            if links.kind == NodeKind::Text {
+            if kind == NodeKind::Text {
                 let text = self.doc.text(node).unwrap_or_default();
                 let has_text = !text.is_empty() && !is_blank(text, white_space);
                 run.has_content |= has_text;
@@ -1029,7 +1025,20 @@ impl Sweep<'_, '_> {
                     }
                 }
             }
-            run.next = inside.or_else(|| self.after(container, node, container_flat));
+            let next = if let Some(inside) = inside {
+                Some(inside)
+            } else if plain_tree {
+                if next_sibling.is_some() {
+                    next_sibling
+                } else if parent == Some(container) {
+                    None
+                } else {
+                    self.after(container, node, false)
+                }
+            } else {
+                self.after(container, node, container_flat)
+            };
+            run.next = next;
         }
         // Behind generated text or an empty element, the old engine ends the line in front of an
         // out-of-flow box. That shows only if there are blocks, which put lines into boxes.

@@ -27,8 +27,8 @@ use super::record::{
     RecordList, NO_BASELINE, NO_RECORD, RECORD_ANONYMOUS, RECORD_FLOATS_IN, RECORD_THROUGH,
 };
 use super::styles::{
-    share_strut, Role, Styles, STYLE_BFC, STYLE_CLEARS, STYLE_MARKER, STYLE_PLACES_ITEMS,
-    STYLE_SCROLLS,
+    share_strut, Role, Styles, STYLE_BFC, STYLE_CLEARS, STYLE_FIRST, STYLE_MARKER,
+    STYLE_PLACES_ITEMS, STYLE_SCROLLS,
 };
 use super::width_store::{self, WidthStore};
 
@@ -38,6 +38,9 @@ use crate::fragment::{FragmentTree, LayoutCache};
 use crate::fc::LayoutCtx;
 use crate::geometry::{Direction, IntrinsicSizes, PhysicalEdges, PhysicalRect};
 use crate::style_extract::{AlignValue, DisplayMode, FloatSide, PositionKind};
+
+/// A frame or one of its ancestors has `::first-line` or `::first-letter`.
+pub(super) const FRAME_FIRST: u16 = 1 << 12;
 
 /// Everything that a later sweep needs to go on. Its size follows the depth of the page.
 #[derive(Debug, Default)]
@@ -183,9 +186,17 @@ impl<'a, 'r> Sweep<'a, 'r> {
             records.counter_pieces.clear();
         }
         // The state must not depend on what the last sweep looked up.
+        let mut inherited_first = false;
         for frame in &mut state.frames {
             let style = doc.element(frame.node).and_then(|el| styles.of(el));
             frame.style = style.unwrap_or(frame.style);
+            let first = inherited_first || styles.get(frame.style).flags & STYLE_FIRST != 0;
+            frame.flags = if first {
+                frame.flags | FRAME_FIRST
+            } else {
+                frame.flags & !FRAME_FIRST
+            };
+            inherited_first = first;
         }
         Self {
             doc,
@@ -491,6 +502,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
         if entry.flags & STYLE_MARKER != 0 {
             flags |= FRAME_MARKER;
         }
+        if entry.flags & STYLE_FIRST != 0 || parent.is_some_and(|p| p.has(FRAME_FIRST)) {
+            flags |= FRAME_FIRST;
+        }
         if entry.style.height.is_auto() {
             flags |= FRAME_AUTO_HEIGHT;
         }
@@ -673,11 +687,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
 
     #[cold]
     #[inline(never)]
-    fn old_intrinsic_widths(
-        &mut self,
-        node: NodeId,
-        space: &ConstraintSpace,
-    ) -> IntrinsicSizes {
+    fn old_intrinsic_widths(&mut self, node: NodeId, space: &ConstraintSpace) -> IntrinsicSizes {
         let old = self.islands.layout;
         let Some(box_id) = old.box_id(node) else {
             return IntrinsicSizes::default();
@@ -1102,7 +1112,14 @@ impl<'a, 'r> Sweep<'a, 'r> {
             settle_top_edge(parent, &mut space, &top, &edge, clears_open, float_limit);
         }
         let (mut placed, has_clearance) = if top.clears {
-            clear_position(parent, space.as_deref(), &top, pre, clears_open, float_limit)
+            clear_position(
+                parent,
+                space.as_deref(),
+                &top,
+                pre,
+                clears_open,
+                float_limit,
+            )
         } else {
             (pre, clears_open)
         };
@@ -1363,9 +1380,10 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let hidden = flat::has_hidden_box(self.doc, self.styles, node);
         let old = if hidden {
             let id = self.islands.layout.box_id(node);
-            index.checked_sub(1).zip(id).and_then(|(parent, id)| {
-                self.live_flow(parent, id, Reason::Cut("closed"), None)
-            })
+            index
+                .checked_sub(1)
+                .zip(id)
+                .and_then(|(parent, id)| self.live_flow(parent, id, Reason::Cut("closed"), None))
         } else {
             None
         };
@@ -1405,42 +1423,50 @@ impl<'a, 'r> Sweep<'a, 'r> {
         floats_in: bool,
         cleared_through: bool,
     ) {
-        let Some(frame) = self.state.frames.pop() else {
+        let Some(top) = self.state.frames.last() else {
             return;
         };
-        if self.open_wrap.is_some_and(|(host, _)| host == frame.record) {
+        let record_id = top.record;
+        let style = top.style;
+        let placed_top = top.placed_top;
+        let first_baseline = top.first_baseline;
+        let last_baseline = top.last_baseline;
+        let reach = top.reach;
+        let shift = top.used.shift.1;
+        let flags = top.flags;
+        let _ = self.state.frames.pop();
+        if self.open_wrap.is_some_and(|(host, _)| host == record_id) {
             self.open_wrap = None;
         }
         self.state.floats.pop();
         self.exit_leaf_scope();
-        let shift = frame.used.shift.1;
         let mut y = None;
         if let Some(parent) = index.checked_sub(1) {
             let placed = if let Some((all, before_end)) = ending.through {
                 let placed = if cleared_through {
                     let parent = &mut self.state.frames[parent];
                     parent.pending = all;
-                    parent.cursor = frame.placed_top - before_end.sum();
+                    parent.cursor = placed_top - before_end.sum();
                     parent.flags |= FRAME_CLEARED_END;
-                    frame.placed_top
+                    placed_top
                 } else {
                     self.collapse(parent, ending)
                 };
                 y = Some((self.state.frames[parent].used.edge_top + placed) + shift);
                 placed
             } else {
-                self.advance(parent, frame.placed_top, ending);
-                frame.placed_top
+                self.advance(parent, placed_top, ending);
+                placed_top
             };
             let parent = &mut self.state.frames[parent];
             let top = (parent.used.edge_top + placed) + shift;
             if !hides_baselines {
-                parent.note_baselines(top + frame.first_baseline, top + frame.last_baseline);
+                parent.note_baselines(top + first_baseline, top + last_baseline);
             }
-            parent.note_reach(top + frame.reach.0, top + ending.height.max(frame.reach.1));
+            parent.note_reach(top + reach.0, top + ending.height.max(reach.1));
         }
         let end = self.records.blocks.len();
-        if let Some(record) = self.records.blocks.get_mut(frame.record) {
+        if let Some(record) = self.records.blocks.get_mut(record_id) {
             if let Some((all, _)) = ending.through {
                 record.flags |= RECORD_THROUGH;
                 record.margin_top = all.sum();
@@ -1449,54 +1475,57 @@ impl<'a, 'r> Sweep<'a, 'r> {
             record.end = end;
             record.height = ending.height;
             record.margin_bottom = ending.margin_bottom;
-            record.first_baseline = frame.first_baseline;
-            record.last_baseline = frame.last_baseline;
-            record.reach_top = frame.reach.0;
-            record.reach_bottom = frame.reach.1.max(ending.height);
+            record.first_baseline = first_baseline;
+            record.last_baseline = last_baseline;
+            record.reach_top = reach.0;
+            record.reach_bottom = reach.1.max(ending.height);
             if floats_in {
                 record.flags |= RECORD_FLOATS_IN;
             }
         }
-        let establishes = self.styles.get(frame.style).style.is_abs_cb();
-        self.place_in_cb(frame.record, establishes);
-        let end = self.records.blocks.len();
-        if let Some(record) = self.records.blocks.get_mut(frame.record) {
-            record.end = end;
+        if !self.records.positioned_waiting.is_empty() {
+            let establishes = self.styles.get(style).style.is_abs_cb();
+            self.place_in_cb(record_id, establishes);
+            let end = self.records.blocks.len();
+            if let Some(record) = self.records.blocks.get_mut(record_id) {
+                record.end = end;
+            }
         }
-        if frame.has(FRAME_SAVING) {
+        if flags & FRAME_SAVING != 0 {
             self.save_range(
-                frame.record,
-                ending.through.is_some() || (!frame.has(FRAME_BFC) && self.has_floats()),
+                record_id,
+                ending.through.is_some() || (flags & FRAME_BFC == 0 && self.has_floats()),
             );
         }
-        if let Some(w) = self.take_split_wrap(frame.record) {
-            let host = self.state.frames.get(index.wrapping_sub(1));
-            let host_left = host.map_or(0.0, |parent| parent.used.edge_left);
-            let host_record = host.map_or(NO_RECORD, |parent| parent.record);
-            let shift = frame.used.shift.1;
-            let Some(record) = self.records.blocks.get_mut(frame.record) else {
-                return;
-            };
-            let (x, y, width, height, end) =
-                (record.x, record.y, record.width, record.height, record.end);
-            let Some(wrapper) = self.records.blocks.get_mut(w) else {
-                return;
-            };
-            if wrapper.end == u32::MAX {
-                wrapper.x = host_left;
-                wrapper.y = y - shift;
+        if !self.split_wraps.is_empty() {
+            if let Some(w) = self.take_split_wrap(record_id) {
+                let host = self.state.frames.get(index.wrapping_sub(1));
+                let host_left = host.map_or(0.0, |parent| parent.used.edge_left);
+                let host_record = host.map_or(NO_RECORD, |parent| parent.record);
+                let Some(record) = self.records.blocks.get_mut(record_id) else {
+                    return;
+                };
+                let (x, y, width, height, end) =
+                    (record.x, record.y, record.width, record.height, record.end);
+                let Some(wrapper) = self.records.blocks.get_mut(w) else {
+                    return;
+                };
+                if wrapper.end == u32::MAX {
+                    wrapper.x = host_left;
+                    wrapper.y = y - shift;
+                }
+                let (wx, wy) = (wrapper.x, wrapper.y);
+                let new_x = x - wx;
+                let new_y = y - wy;
+                wrapper.width = wrapper.width.max(new_x + width);
+                wrapper.height = wrapper.height.max(new_y + height);
+                wrapper.end = end;
+                if let Some(record) = self.records.blocks.get_mut(record_id) {
+                    record.x = new_x;
+                    record.y = new_y;
+                }
+                self.open_wrap = Some((host_record, w));
             }
-            let (wx, wy) = (wrapper.x, wrapper.y);
-            let new_x = x - wx;
-            let new_y = y - wy;
-            wrapper.width = wrapper.width.max(new_x + width);
-            wrapper.height = wrapper.height.max(new_y + height);
-            wrapper.end = end;
-            if let Some(record) = self.records.blocks.get_mut(frame.record) {
-                record.x = new_x;
-                record.y = new_y;
-            }
-            self.open_wrap = Some((host_record, w));
         }
     }
 

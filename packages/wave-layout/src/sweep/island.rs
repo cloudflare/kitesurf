@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 use wave_dom::NodeId;
 
 use super::flow::Strut;
-use crate::box_tree::{BoxChildren, BoxTree};
+use crate::box_tree::BoxTree;
 use crate::fragment::FragmentTree;
 use crate::geometry::PhysicalRect;
 use crate::BoxId;
@@ -101,39 +101,33 @@ impl OldLayout<'_> {
 
 /// The boxes from `root` down in document order, without a heap allocation per node.
 pub(super) fn preorder<'a>(boxes: &'a BoxTree, root: BoxId) -> Preorder<'a> {
-    Preorder {
-        boxes,
-        stack: SmallVec::new(),
-        root: Some(root),
-    }
+    let mut stack = SmallVec::new();
+    stack.push(root);
+    Preorder { boxes, stack }
 }
 
 pub(super) struct Preorder<'a> {
     boxes: &'a BoxTree,
-    stack: SmallVec<[BoxChildren<'a>; 16]>,
-    root: Option<BoxId>,
+    stack: SmallVec<[BoxId; 16]>,
 }
 
 impl Iterator for Preorder<'_> {
     type Item = BoxId;
 
     fn next(&mut self) -> Option<BoxId> {
-        if let Some(root) = self.root.take() {
-            self.stack.push(self.boxes.children(root));
-            return Some(root);
-        }
-        loop {
-            let next = match self.stack.last_mut() {
-                Some(kids) => kids.next(),
-                None => return None,
-            };
-            let Some(id) = next else {
-                self.stack.pop();
-                continue;
-            };
-            self.stack.push(self.boxes.children(id));
+        let id = self.stack.pop()?;
+        let Some(node) = self.boxes.get(id) else {
             return Some(id);
+        };
+        if node.parent.is_some() {
+            if let Some(sibling) = node.next_sibling {
+                self.stack.push(sibling);
+            }
         }
+        if let Some(child) = node.first_child {
+            self.stack.push(child);
+        }
+        Some(id)
     }
 }
 
@@ -150,30 +144,61 @@ impl NodeBoxes {
 
     pub(super) fn insert_if_vacant(&mut self, node: NodeId, id: BoxId) {
         let slot = node.index() as usize;
-        if slot >= self.slots.len() {
-            self.slots.resize(slot + 1, None);
+        if let Some(entry) = self.slots.get_mut(slot) {
+            if entry.is_none() {
+                *entry = Some(id);
+            }
+            return;
         }
-        if self.slots[slot].is_none() {
-            self.slots[slot] = Some(id);
+        if slot == self.slots.len() {
+            self.slots.push(Some(id));
+        } else if slot > self.slots.len() {
+            self.slots.resize(slot, None);
+            self.slots.push(Some(id));
         }
     }
 }
 
 /// The first box of each node, in document order.
 pub(super) fn node_boxes(boxes: &BoxTree) -> NodeBoxes {
-    let mut map = NodeBoxes::default();
+    let mut map = NodeBoxes {
+        slots: Vec::with_capacity(boxes.len()),
+    };
     let Some(root) = boxes.root() else {
         return map;
     };
-    for id in preorder(boxes, root) {
+    let mut id = root;
+    loop {
         let Some(node) = boxes.get(id) else {
-            continue;
+            return map;
         };
         if let Some(node_id) = node.node_id {
             map.insert_if_vacant(node_id, id);
         }
+        if let Some(child) = node.first_child {
+            id = child;
+            continue;
+        }
+        let mut current = id;
+        let mut cursor = node;
+        loop {
+            if current == root {
+                return map;
+            }
+            if let Some(sibling) = cursor.next_sibling {
+                id = sibling;
+                break;
+            }
+            let Some(parent) = cursor.parent else {
+                return map;
+            };
+            current = parent;
+            let Some(parent_node) = boxes.get(parent) else {
+                return map;
+            };
+            cursor = parent_node;
+        }
     }
-    map
 }
 
 impl Island {
