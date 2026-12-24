@@ -912,6 +912,7 @@ fn clip_shape_for_radii(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn apply_scope_marker<S: PaintSink>(
     marker: stacking::ScopeMarker,
     styles: BoxStyles<'_>,
@@ -972,6 +973,8 @@ fn apply_scope_marker<S: PaintSink>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
 fn begin_effect_scope<S: PaintSink>(
     styles: BoxStyles<'_>,
     view: LayoutView,
@@ -1419,29 +1422,8 @@ fn paint_fragment_entry<S: PaintSink>(
     let border_widths = grid_child.map_or(edges.border, |(_, _, edges)| edges.border);
     let padding_widths = grid_child.map_or(edges.padding, |(_, _, edges)| edges.padding);
     let full_bounds = bounds;
-    let outline_radii = style.map_or([borders_shadows::CornerRadius::ZERO; 4], |cv| {
-        style_extract::border_radii(cv, full_bounds)
-    });
     if entry.phase == stacking::PaintPhase::Outline {
-        if let Some(cv) = style {
-            if let Some(outline) = style_extract::extract_outline(cv) {
-                if let Some(node) = node {
-                    sink.begin_part(node, PaintPartKind::Outline);
-                }
-                borders_shadows::paint_outline(
-                    sink,
-                    full_bounds,
-                    outline_radii,
-                    outline.width,
-                    outline.offset,
-                    outline.style,
-                    outline.color,
-                );
-                if node.is_some() {
-                    sink.end_part();
-                }
-            }
-        }
+        paint_outline_entry(sink, style, node, full_bounds);
         return;
     }
     let piece = fragment;
@@ -1709,71 +1691,18 @@ fn paint_fragment_entry<S: PaintSink>(
             viewport_clip,
         );
     }
-    if let Some(info) = view.column_info(fragment) {
-        if let Some(cv) = style {
-            if let Some((rule_width, color)) = style_extract::extract_column_rule(cv) {
-                let Some(Rounded(content_local)) = view.content_box(geometry_piece) else {
-                    return;
-                };
-                let mut content_abs = local_to_abs(content_local, paint_border_rect, paint_origin);
-                let clips = view.clips_overflow(fragment);
-                let scroll_offset = if clips && view.root_piece() != Some(fragment) {
-                    view.scroll_offset_in(scroll, fragment)
-                } else {
-                    PhysicalPoint::default()
-                };
-                content_abs.x -= scroll_offset.x;
-                content_abs.y -= scroll_offset.y;
-                let used = info.used_columns.max(1);
-                let box_style = cv.get_inherited_box();
-                let mode = *box_style.get_writing_mode();
-                let direction = *box_style.get_direction();
-                let vertical = !matches!(
-                    mode,
-                    style::values::computed::WritingModeProperty::HorizontalTb
-                );
-                let reversed = match (mode, direction) {
-                    (
-                        style::values::computed::WritingModeProperty::SidewaysLr,
-                        style::values::computed::DirectionProperty::Ltr,
-                    ) => true,
-                    (_, style::values::computed::DirectionProperty::Rtl) => true,
-                    _ => false,
-                };
-                // Column rules are content: they follow the box's scroll offset and clip to its
-                // own overflow like its children.
-                let rule_clip = if clips {
-                    let axes = style_extract::overflow_clips_axes(cv);
-                    let Some(Rounded(padding_local)) = view.padding_box(geometry_piece) else {
-                        return;
-                    };
-                    let mut rect = local_to_abs(padding_local, paint_border_rect, paint_origin);
-                    let reach_x = ((!axes.0) as u8) as f32 * 1.0e6;
-                    let reach_y = ((!axes.1) as u8) as f32 * 1.0e6;
-                    rect.x -= reach_x;
-                    rect.width += reach_x * 2.0;
-                    rect.y -= reach_y;
-                    rect.height += reach_y * 2.0;
-                    let radii = style_extract::padding_clip_elliptical_radii(cv, border_rect);
-                    Some(clip_shape_for_radii(rect, radii))
-                } else {
-                    None
-                };
-                let clipped = rule_clip.is_some();
-                if let Some(clip) = rule_clip {
-                    sink.push_clip(clip);
-                }
-                for i in 1..used {
-                    let offset = i as f32 * (info.width + info.gap) - info.gap * 0.5;
-                    let rect =
-                        column_rule_rect(content_abs, offset, rule_width, vertical, reversed);
-                    sink.fill_rect(rect.pixel_snapped(), color);
-                }
-                if clipped {
-                    sink.pop_clip();
-                }
-            }
-        }
+    if !paint_column_rules(
+        sink,
+        view,
+        style,
+        fragment,
+        geometry_piece,
+        paint_border_rect,
+        border_rect,
+        paint_origin,
+        scroll,
+    ) {
+        return;
     }
     let extra_layer = box_id.and_then(|box_id| {
         marker_image_layer(doc, node, box_id, bounds, resources)
@@ -1817,6 +1746,116 @@ fn paint_fragment_entry<S: PaintSink>(
         style,
         resources,
     );
+}
+
+#[cold]
+#[inline(never)]
+fn paint_outline_entry<S: PaintSink>(
+    sink: &mut S,
+    style: Option<&style::properties::ComputedValues>,
+    node: Option<NodeId>,
+    bounds: PhysicalRect,
+) {
+    let Some((cv, outline)) =
+        style.and_then(|cv| style_extract::extract_outline(cv).map(|outline| (cv, outline)))
+    else {
+        return;
+    };
+    let radii = style_extract::border_radii(cv, bounds);
+    if let Some(node) = node {
+        sink.begin_part(node, PaintPartKind::Outline);
+    }
+    borders_shadows::paint_outline(
+        sink,
+        bounds,
+        radii,
+        outline.width,
+        outline.offset,
+        outline.style,
+        outline.color,
+    );
+    if node.is_some() {
+        sink.end_part();
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn paint_column_rules<S: PaintSink>(
+    sink: &mut S,
+    view: LayoutView,
+    style: Option<&style::properties::ComputedValues>,
+    fragment: Piece,
+    geometry_piece: Piece,
+    paint_border_rect: PhysicalRect,
+    border_rect: PhysicalRect,
+    paint_origin: PhysicalPoint,
+    scroll: &wave_layout::query::ScrollState,
+) -> bool {
+    let Some(info) = view.column_info(fragment) else {
+        return true;
+    };
+    let Some(cv) = style else {
+        return true;
+    };
+    let Some((rule_width, color)) = style_extract::extract_column_rule(cv) else {
+        return true;
+    };
+    let Some(Rounded(content_local)) = view.content_box(geometry_piece) else {
+        return false;
+    };
+    let mut content_abs = local_to_abs(content_local, paint_border_rect, paint_origin);
+    let clips = view.clips_overflow(fragment);
+    let scroll_offset = if clips && view.root_piece() != Some(fragment) {
+        view.scroll_offset_in(scroll, fragment)
+    } else {
+        PhysicalPoint::default()
+    };
+    content_abs.x -= scroll_offset.x;
+    content_abs.y -= scroll_offset.y;
+    use style::values::computed::{DirectionProperty, WritingModeProperty};
+    let used = info.used_columns.max(1);
+    let box_style = cv.get_inherited_box();
+    let (mode, direction) = (*box_style.get_writing_mode(), *box_style.get_direction());
+    let vertical = !matches!(mode, WritingModeProperty::HorizontalTb);
+    let reversed = match (mode, direction) {
+        (WritingModeProperty::SidewaysLr, DirectionProperty::Ltr) => true,
+        (_, DirectionProperty::Rtl) => true,
+        _ => false,
+    };
+    // Column rules are content: they follow the box's scroll offset and clip to its
+    // own overflow like its children.
+    let rule_clip = if clips {
+        let axes = style_extract::overflow_clips_axes(cv);
+        let Some(Rounded(padding_local)) = view.padding_box(geometry_piece) else {
+            return false;
+        };
+        let mut rect = local_to_abs(padding_local, paint_border_rect, paint_origin);
+        let reach_x = ((!axes.0) as u8) as f32 * 1.0e6;
+        let reach_y = ((!axes.1) as u8) as f32 * 1.0e6;
+        rect.x -= reach_x;
+        rect.width += reach_x * 2.0;
+        rect.y -= reach_y;
+        rect.height += reach_y * 2.0;
+        let radii = style_extract::padding_clip_elliptical_radii(cv, border_rect);
+        Some(clip_shape_for_radii(rect, radii))
+    } else {
+        None
+    };
+    let clipped = rule_clip.is_some();
+    if let Some(clip) = rule_clip {
+        sink.push_clip(clip);
+    }
+    for i in 1..used {
+        let offset = i as f32 * (info.width + info.gap) - info.gap * 0.5;
+        let rect = column_rule_rect(content_abs, offset, rule_width, vertical, reversed);
+        sink.fill_rect(rect.pixel_snapped(), color);
+    }
+    if clipped {
+        sink.pop_clip();
+    }
+    true
 }
 
 /// The image `frag` draws if it is the image box of a list marker. The item names the image, but
@@ -2100,6 +2139,7 @@ fn hash_str(value: &str) -> u64 {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn paint_replaced_content<S: PaintSink>(
     sink: &mut S,
     doc: &Document,
