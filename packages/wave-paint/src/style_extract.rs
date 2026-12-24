@@ -5,6 +5,7 @@
 //! Stylo computed-value extraction for paint: backgrounds, effects, borders, text.
 
 use style::color::AbsoluteColor;
+use style::properties::style_structs::{Background, Border};
 use style::properties::ComputedValues;
 use style::values::computed::basic_shape::{
     BasicShape, ClipPath, FillRule, PathOrShapeFunction, Shape as ComputedShape,
@@ -14,8 +15,8 @@ use style::values::computed::image::LineDirection;
 use style::values::computed::{
     BackgroundClip, BackgroundOrigin, BackgroundRepeat, BackgroundSize, Blend, BoxShadow, Color,
     ColorOrAuto, Filter, FontStyle as StyloFontStyle, Image, Isolation, Length, LengthPercentage,
-    Margin, NonNegativeLengthPercentage, ObjectFit, OutlineStyle, Position, PositionOrAuto,
-    TextDecorationLine, TextDecorationStyle,
+    ImageLayerAttachment, Margin, NonNegativeLengthPercentage, ObjectFit, OutlineStyle, Position,
+    PositionOrAuto, TextDecorationLine, TextDecorationStyle,
 };
 use style::values::generics::basic_shape::{
     ArcSize, ArcSweep, AxisEndPoint, CommandEndPoint, ControlPoint, ControlReference,
@@ -28,6 +29,7 @@ use style::values::generics::image::{
 use style::values::generics::length::GenericLengthPercentageOrAuto;
 use style::values::specified::box_::WillChangeBits;
 use style::values::specified::position::{HorizontalPositionKeyword, VerticalPositionKeyword};
+use style::Zero;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 use wave_layout::geometry::{PhysicalEdges, PhysicalRect};
@@ -73,7 +75,11 @@ fn gradient_space(space: style::color::ColorSpace) -> GradientSpace {
 
 /// Convert an absolute Stylo color to sRGB 8-bit RGBA.
 pub fn absolute_to_rgba8(color: &AbsoluteColor) -> Rgba8 {
-    let srgb = color.to_color_space(style::color::ColorSpace::Srgb);
+    let srgb = if color.color_space == style::color::ColorSpace::Srgb {
+        *color
+    } else {
+        color.to_color_space(style::color::ColorSpace::Srgb)
+    };
     let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     Rgba8::new(
         to_u8(srgb.components.0),
@@ -85,7 +91,18 @@ pub fn absolute_to_rgba8(color: &AbsoluteColor) -> Rgba8 {
 
 /// Resolve a computed CSS color against the element's current color.
 pub fn resolve_color(color: &Color, current: &AbsoluteColor) -> Rgba8 {
-    absolute_to_rgba8(&color.resolve_to_absolute(current))
+    match color {
+        Color::Absolute(absolute) => absolute_to_rgba8(absolute),
+        _ => absolute_to_rgba8(&color.resolve_to_absolute(current)),
+    }
+}
+
+/// Resolve a computed CSS color, reading the current color only when needed.
+fn resolve_color_in(cv: &ComputedValues, color: &Color) -> Rgba8 {
+    match color {
+        Color::Absolute(absolute) => absolute_to_rgba8(absolute),
+        _ => resolve_color(color, &current_color(cv)),
+    }
 }
 
 /// Resolve `(weight, style, stretch)` for text painted with `cv`.
@@ -159,8 +176,7 @@ fn nearest_styled_element(
 /// Whether a computed style paints any background color or image.
 pub fn has_background(cv: &ComputedValues) -> bool {
     let bg = cv.get_background();
-    let current = current_color(cv);
-    if !resolve_color(&bg.background_color, &current).is_transparent() {
+    if !resolve_color_in(cv, &bg.background_color).is_transparent() {
         return true;
     }
     bg.background_image
@@ -172,11 +188,10 @@ pub fn has_background(cv: &ComputedValues) -> bool {
 /// Whether an opaque border-box background hides anything painted beneath the border shape.
 pub fn background_covers_border_box(cv: &ComputedValues) -> bool {
     let bg = cv.get_background();
-    let current = current_color(cv);
-    if resolve_color(&bg.background_color, &current).0[3] < 255 {
+    if resolve_color_in(cv, &bg.background_color).0[3] < 255 {
         return false;
     }
-    let lists = background_lists(cv);
+    let lists = background_lists(bg);
     let clip = lists
         .clip
         .last()
@@ -187,23 +202,25 @@ pub fn background_covers_border_box(cv: &ComputedValues) -> bool {
 
 /// Extract computed border radii resolved against `border_rect`.
 pub fn border_radii(cv: &ComputedValues, border_rect: PhysicalRect) -> [CornerRadius; 4] {
-    let border = cv.get_border();
+    border_radii_of(cv.get_border(), border_rect)
+}
+
+fn border_radii_of(border: &Border, border_rect: PhysicalRect) -> [CornerRadius; 4] {
+    let corners = [
+        &border.border_top_left_radius,
+        &border.border_top_right_radius,
+        &border.border_bottom_right_radius,
+        &border.border_bottom_left_radius,
+    ];
+    if corners
+        .iter()
+        .all(|corner| corner.0.width.0.is_zero() && corner.0.height.0.is_zero())
+    {
+        return [CornerRadius::ZERO; 4];
+    }
     let w = Length::new(border_rect.width.max(0.0));
     let h = Length::new(border_rect.height.max(0.0));
-    let resolve = |corner: &style::values::computed::BorderCornerRadius| {
-        let rx = corner.0.width.0.resolve(w).px();
-        let ry = corner.0.height.0.resolve(h).px();
-        CornerRadius::new(
-            if rx.is_finite() { rx.max(0.0) } else { 0.0 },
-            if ry.is_finite() { ry.max(0.0) } else { 0.0 },
-        )
-    };
-    [
-        resolve(&border.border_top_left_radius),
-        resolve(&border.border_top_right_radius),
-        resolve(&border.border_bottom_right_radius),
-        resolve(&border.border_bottom_left_radius),
-    ]
+    corners.map(|corner| corner_radius_from_lp(corner, w, h))
 }
 
 fn corner_radius_from_lp(
@@ -265,6 +282,9 @@ pub fn padding_clip_elliptical_radii(
     border_rect: PhysicalRect,
 ) -> [CornerRadius; 4] {
     let radii = border_radii(cv, border_rect);
+    if radii.iter().all(|r| r.is_zero()) {
+        return radii;
+    }
     let border = computed_border_widths(cv);
     inset_radii(radii, border, PhysicalEdges::default(), false)
 }
@@ -314,24 +334,29 @@ pub fn extract_border_spec(
     widths: PhysicalEdges,
     border_rect: PhysicalRect,
 ) -> BorderSpec {
-    let current = current_color(cv);
+    if widths.top <= 0.0 && widths.right <= 0.0 && widths.bottom <= 0.0 && widths.left <= 0.0 {
+        return BorderSpec {
+            widths,
+            colors: [Rgba8::TRANSPARENT; 4],
+            styles: [BorderStyleKind::None; 4],
+            radii: [CornerRadius::ZERO; 4],
+            corner_shapes: [CornerShape::Round; 4],
+        };
+    }
     let b = cv.get_border();
+    let current = current_color(cv);
+    let sides = [
+        (&b.border_top_color, b.border_top_style),
+        (&b.border_right_color, b.border_right_style),
+        (&b.border_bottom_color, b.border_bottom_style),
+        (&b.border_left_color, b.border_left_style),
+    ];
     BorderSpec {
         widths,
-        colors: [
-            resolve_color(&b.border_top_color, &current),
-            resolve_color(&b.border_right_color, &current),
-            resolve_color(&b.border_bottom_color, &current),
-            resolve_color(&b.border_left_color, &current),
-        ],
-        styles: [
-            stylo_border_style(b.border_top_style),
-            stylo_border_style(b.border_right_style),
-            stylo_border_style(b.border_bottom_style),
-            stylo_border_style(b.border_left_style),
-        ],
-        radii: border_radii(cv, border_rect),
-        corner_shapes: border_corner_shapes(cv),
+        colors: sides.map(|(color, _)| resolve_color(color, &current)),
+        styles: sides.map(|(_, style)| stylo_border_style(style)),
+        radii: border_radii_of(b, border_rect),
+        corner_shapes: border_corner_shapes_of(b),
     }
 }
 
@@ -354,12 +379,15 @@ fn stylo_corner_shape(shape: &style::values::computed::CornerShape) -> CornerSha
 
 /// Extract computed `corner-shape` values in top-left, top-right, bottom-right, bottom-left order.
 pub fn border_corner_shapes(cv: &ComputedValues) -> [CornerShape; 4] {
-    let b = cv.get_border();
+    border_corner_shapes_of(cv.get_border())
+}
+
+fn border_corner_shapes_of(border: &Border) -> [CornerShape; 4] {
     [
-        stylo_corner_shape(&b.corner_top_left_shape),
-        stylo_corner_shape(&b.corner_top_right_shape),
-        stylo_corner_shape(&b.corner_bottom_right_shape),
-        stylo_corner_shape(&b.corner_bottom_left_shape),
+        stylo_corner_shape(&border.corner_top_left_shape),
+        stylo_corner_shape(&border.corner_top_right_shape),
+        stylo_corner_shape(&border.corner_bottom_right_shape),
+        stylo_corner_shape(&border.corner_bottom_left_shape),
     ]
 }
 
@@ -369,6 +397,10 @@ pub fn extract_box_shadows(
     border_rect: PhysicalRect,
     radii: [CornerRadius; 4],
 ) -> Vec<BoxShadowParams> {
+    let shadows = &cv.get_effects().box_shadow.0;
+    if shadows.is_empty() {
+        return Vec::new();
+    }
     let current = current_color(cv);
     let circular = radii.map(|r| r.rx.max(r.ry).max(0.0));
     let mut radii_xy = [0.0_f32; 8];
@@ -376,9 +408,7 @@ pub fn extract_box_shadows(
         radii_xy[index * 2] = radius.rx.max(0.0);
         radii_xy[index * 2 + 1] = radius.ry.max(0.0);
     }
-    cv.get_effects()
-        .box_shadow
-        .0
+    shadows
         .iter()
         .map(|shadow: &BoxShadow| BoxShadowParams {
             rect: border_rect,
@@ -2003,15 +2033,15 @@ struct BackgroundLists<'a> {
 }
 
 fn nth_layer<T>(list: &[T], index: usize) -> Option<&T> {
-    if list.is_empty() {
-        None
-    } else {
-        list.get(index % list.len())
+    match list.len() {
+        0 => None,
+        1 => list.first(),
+        len if index < len => list.get(index),
+        len => list.get(index % len),
     }
 }
 
-fn background_lists(cv: &ComputedValues) -> BackgroundLists<'_> {
-    let bg = cv.get_background();
+fn background_lists(bg: &Background) -> BackgroundLists<'_> {
     BackgroundLists {
         images: &bg.background_image.0,
         position_x: &bg.background_position_x.0,
@@ -2474,60 +2504,78 @@ fn extract_background_layers_inner(
     text_clip: bool,
 ) -> Vec<BackgroundLayer> {
     let bg = cv.get_background();
-    let current = current_color(cv);
-    let lists = background_lists(cv);
-    let shapes = border_corner_shapes(cv);
-    let shaped = shapes
-        .iter()
-        .any(|shape| !matches!(shape, CornerShape::Round))
-        && radii.iter().any(|radius| !radius.is_zero());
-    let mut layers = Vec::new();
-    let solid = resolve_color(&bg.background_color, &current);
-    let solid_clip = lists
-        .clip
+    let solid = resolve_color_in(cv, &bg.background_color);
+    let solid_clip = bg
+        .background_clip
+        .0
         .last()
         .copied()
         .unwrap_or(BackgroundClip::BorderBox);
-    if !solid.is_transparent() && matches!(solid_clip, BackgroundClip::Text) == text_clip {
-        let clip =
-            match solid_clip {
-                BackgroundClip::BorderBox if shaped => Some(ClipShape::Path(build_shaped_contour(
-                    border_rect,
-                    radii,
-                    shapes,
-                    PhysicalEdges::default(),
-                ))),
-                BackgroundClip::BorderBox => None,
-                BackgroundClip::PaddingBox if shaped => Some(ClipShape::Path(
-                    build_shaped_contour(border_rect, radii, shapes, border),
-                )),
-                BackgroundClip::PaddingBox => Some(rounded_clip_shape(
-                    padding_rect,
-                    inset_radii(radii, border, padding, false),
-                )),
-                BackgroundClip::ContentBox if shaped => Some(ClipShape::Path(
-                    build_shaped_contour(border_rect, radii, shapes, add_edges(border, padding)),
-                )),
-                BackgroundClip::ContentBox => Some(rounded_clip_shape(
-                    content_rect,
-                    inset_radii(radii, border, padding, true),
-                )),
-                _ => None,
-            };
-        layers.push(BackgroundLayer::Solid { color: solid, clip });
-    }
-    let count = lists.images.len().max(1);
-    for index in (0..count).rev() {
-        let Some(image) = lists.images.get(index) else {
-            continue;
+    let solid_layer = if !solid.is_transparent()
+        && matches!(solid_clip, BackgroundClip::Text) == text_clip
+    {
+        let clip = match solid_clip {
+            BackgroundClip::BorderBox | BackgroundClip::PaddingBox | BackgroundClip::ContentBox => {
+                let (rect, inset_edges, include_padding) = match solid_clip {
+                    BackgroundClip::BorderBox => (border_rect, PhysicalEdges::default(), false),
+                    BackgroundClip::PaddingBox => (padding_rect, border, false),
+                    _ => (content_rect, add_edges(border, padding), true),
+                };
+                let shapes = if radii.iter().any(|r| !r.is_zero()) {
+                    border_corner_shapes(cv)
+                } else {
+                    [CornerShape::Round; 4]
+                };
+                if shapes
+                    .iter()
+                    .any(|shape| !matches!(shape, CornerShape::Round))
+                {
+                    Some(ClipShape::Path(build_shaped_contour(
+                        border_rect,
+                        radii,
+                        shapes,
+                        inset_edges,
+                    )))
+                } else if matches!(solid_clip, BackgroundClip::BorderBox) {
+                    None
+                } else {
+                    Some(rounded_clip_shape(
+                        rect,
+                        inset_radii(radii, border, padding, include_padding),
+                    ))
+                }
+            }
+            _ => None,
         };
+        Some(BackgroundLayer::Solid { color: solid, clip })
+    } else {
+        None
+    };
+    let images: &[Image] = &bg.background_image.0;
+    let plain_images = match images {
+        [] => true,
+        [image] => matches!(image, Image::None),
+        _ => false,
+    };
+    if plain_images {
+        return solid_layer.into_iter().collect();
+    }
+    let lists = background_lists(bg);
+    let shapes = border_corner_shapes(cv);
+    let current = current_color(cv);
+    let mut layers: Vec<BackgroundLayer> = solid_layer.into_iter().collect();
+    for index in (0..lists.images.len()).rev() {
+        let image = &lists.images[index];
+        if matches!(image, Image::None) {
+            continue;
+        }
         let clip_kind = nth_layer(lists.clip, index)
             .copied()
             .unwrap_or(BackgroundClip::BorderBox);
         if matches!(clip_kind, BackgroundClip::Text) != text_clip {
             continue;
         }
-        let fixed = background_attachment_fixed(cv, index);
+        let fixed = attachment_fixed(&bg.background_attachment.0, index);
         let fixed_viewport = if fixed { viewport_rect } else { None };
         if let Some(layer) = extract_image_layer(
             image,
@@ -2585,10 +2633,12 @@ pub fn extract_text_decoration(cv: &ComputedValues, font_size: f32) -> Option<Te
 
 /// Extract computed text-shadow list for one element.
 pub fn extract_text_shadows(cv: &ComputedValues) -> Vec<TextShadowSpec> {
+    let shadows = &cv.get_inherited_text().text_shadow.0;
+    if shadows.is_empty() {
+        return Vec::new();
+    }
     let current = current_color(cv);
-    cv.get_inherited_text()
-        .text_shadow
-        .0
+    shadows
         .iter()
         .map(|shadow| TextShadowSpec {
             dx: shadow.horizontal.px(),
@@ -2607,7 +2657,10 @@ pub fn extract_object_position(cv: &ComputedValues) -> [LengthPercentage; 2] {
 
 /// Whether the background layer at `index` uses fixed attachment.
 pub fn background_attachment_fixed(cv: &ComputedValues, index: usize) -> bool {
-    let attachments = &cv.get_background().background_attachment.0;
+    attachment_fixed(&cv.get_background().background_attachment.0, index)
+}
+
+fn attachment_fixed(attachments: &[ImageLayerAttachment], index: usize) -> bool {
     nth_layer(attachments, index).is_some_and(|attachment| {
         matches!(
             attachment,
