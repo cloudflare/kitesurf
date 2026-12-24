@@ -262,7 +262,9 @@ fn run_ext_step(
         | ExtOp::JmpIfNotNullish
         | ExtOp::ToPropertyKey
         | ExtOp::ToAddPrim
-        | ExtOp::ToObject => run_family(vm, instr_pc, run_ops, host, op, args, pc, base),
+        | ExtOp::ToObject
+        | ExtOp::AppendLocal
+        | ExtOp::SealTail => run_family(vm, instr_pc, run_ops, host, op, args, pc, base),
         ExtOp::DeleteProp
         | ExtOp::DeleteElem
         | ExtOp::DefineDataProp
@@ -380,6 +382,17 @@ fn run_ops(
             let b = read_reg(vm, base, args.b1());
             let m = read_reg(vm, base, args.b2());
             let result = super::bigint_fast::mul_mod(vm, host, a, b, m, args.b3() != 0, instr_pc);
+            Ok(apply_result(vm, result, base, reg))
+        }
+        ExtOp::SealTail => {
+            vm.heap.strings.seal_tail();
+            Ok(ExtOutcome::Continue)
+        }
+        ExtOp::AppendLocal => {
+            let left = read_reg(vm, base, reg);
+            let right = read_reg(vm, base, args.b0());
+            vm.heap.strings.seal_tail();
+            let result = ops::add_slow(vm, host, left, right, instr_pc);
             Ok(apply_result(vm, result, base, reg))
         }
         ExtOp::BitNot => {

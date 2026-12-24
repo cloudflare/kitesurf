@@ -198,6 +198,7 @@ pub struct StringArena {
     literals: FxHashMap<u32, StringId>,
     short_cache: short_cache::ShortCacheSlot,
     last_indexed_rope: (StringId, u32),
+    pub(super) tail_unique: (StringId, u32),
     pub(super) scratch: Vec<u8>,
     /// See `Heap::call_limit`. It is here because strings are created without the heap, and some
     /// programs create nothing else.
@@ -882,6 +883,9 @@ impl StringArena {
             }
             self.prune_short_cache();
             self.view = view::ViewCache::default();
+            if self.tail_unique.0 == id {
+                self.tail_unique = (StringId::EMPTY, 0);
+            }
         }
     }
 
@@ -926,6 +930,9 @@ impl StringArena {
         }
         if self.get(self.last_indexed_rope.0).is_none() {
             self.last_indexed_rope = (StringId::EMPTY, 0);
+        }
+        if self.get(self.tail_unique.0).is_none() {
+            self.tail_unique = (StringId::EMPTY, 0);
         }
         freed
     }

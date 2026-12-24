@@ -48,7 +48,9 @@ const fn set_of(ops: &[ExtOp]) -> u64 {
 
 const IN_LOOP_HI: u64 = (1 << (ExtOp::IterOpen as u32 - 64))
     | (1 << (ExtOp::IterSkipClose as u32 - 64))
-    | (1 << (ExtOp::NewConstArray as u32 - 64));
+    | (1 << (ExtOp::NewConstArray as u32 - 64))
+    | (1 << (ExtOp::AppendLocal as u32 - 64))
+    | (1 << (ExtOp::SealTail as u32 - 64));
 
 /// Whether `run` knows this instruction. The loop asks for every one behind `Ext`, and a set
 /// takes the same code there however many it has.
@@ -73,6 +75,13 @@ pub(super) fn run(
 ) -> Option<NonZeroI32> {
     let op = decode_a(word);
     let base = vm.top_reg_base();
+    if op == ExtOp::AppendLocal as u8 {
+        return append_local_in_loop(vm, base, decode_bx(word) as u8, payload as u8);
+    }
+    if op == ExtOp::SealTail as u8 {
+        vm.heap.strings.seal_tail();
+        return Some(STEP_TWO);
+    }
     if op == ExtOp::NewArray as u8 {
         let (first, count) = (payload as u8, (payload >> 8) as u8);
         let result = iter::array_from_window(vm, base, first, count);
@@ -213,6 +222,24 @@ fn new_const_array_miss(vm: &mut Vm, pin: Pin, chunk: ChunkId, payload: u32) -> 
     Some(result)
 }
 
+fn append_local_in_loop(vm: &mut Vm, base: usize, dst: u8, rhs: u8) -> Option<NonZeroI32> {
+    let left = vm.regs.get(base + usize::from(dst)).copied()?;
+    let right = vm.regs.get(base + usize::from(rhs)).copied()?;
+    if let (Some(l), Some(r)) = (left.as_string(), right.as_string()) {
+        let out = vm.heap.strings.append_local(l, r).ok()?;
+        if out != l {
+            vm.regs[base + usize::from(dst)] = Value::from_string(out);
+        }
+        return Some(STEP_TWO);
+    }
+    if left.is_i32() && right.is_i32() {
+        let sum = i64::from(left.as_i32_unchecked()) + i64::from(right.as_i32_unchecked());
+        vm.regs[base + usize::from(dst)] = Value::from_number(sum as f64);
+        return Some(STEP_TWO);
+    }
+    None
+}
+
 #[inline(never)]
 fn throw_in_loop(
     vm: &mut Vm,
@@ -249,6 +276,7 @@ fn throw_in_loop(
         vm.clear_pending();
     }
     pin.set_reg(usize::from(handler.catch_reg), value);
+    vm.heap.strings.seal_tail();
     NonZeroI32::new(handler.handler_pc.wrapping_sub(instr_pc) as i32)
 }
 

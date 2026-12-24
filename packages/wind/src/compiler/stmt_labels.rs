@@ -7,9 +7,10 @@
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
+use crate::compiler::bytecode::ExtOp;
 use crate::compiler::emit::Compiler;
 use crate::error::Span;
-use crate::parser::ast::{StmtId, StmtKind};
+use crate::parser::ast::{ExprId, StmtId, StmtKind};
 
 use super::for_await::IterKind;
 use super::{Ctx, R, is_iteration_stmt};
@@ -78,26 +79,55 @@ impl<'a> Compiler<'a> {
         match &node.kind {
             StmtKind::While { test, body } => {
                 let (test, body) = (*test, *body);
+                let tail_reg = self.find_tail_append_local(
+                    test,
+                    ExprId::NONE,
+                    body,
+                    ctx.completion.is_some(),
+                )?;
                 let head = self.open_loop(test, false, span)?;
                 self.push_loop_targets(labels, head.end, head.test);
+                let saved_tail = self.ctx().tail_append_reg;
+                if tail_reg.is_some() {
+                    self.ctx_mut().tail_append_reg = tail_reg;
+                }
                 let result = self.compile_stmt_with(body, ctx);
+                self.ctx_mut().tail_append_reg = saved_tail;
                 self.pop_loop_targets(labels);
                 result?;
-                self.close_loop(&head, test, span)
+                self.close_loop(&head, test, span)?;
+                if tail_reg.is_some() {
+                    self.emit_ext(ExtOp::SealTail, 0, 0, span);
+                }
+                Ok(())
             }
             StmtKind::DoWhile { body, test } => {
                 let (body, test) = (*body, *test);
+                let tail_reg = self.find_tail_append_local(
+                    test,
+                    ExprId::NONE,
+                    body,
+                    ctx.completion.is_some(),
+                )?;
                 let start = self.new_label();
                 let cont = self.new_label();
                 let end = self.new_label();
                 self.bind_label(start);
                 self.push_loop_targets(labels, end, cont);
+                let saved_tail = self.ctx().tail_append_reg;
+                if tail_reg.is_some() {
+                    self.ctx_mut().tail_append_reg = tail_reg;
+                }
                 let result = self.compile_stmt_with(body, ctx);
+                self.ctx_mut().tail_append_reg = saved_tail;
                 self.pop_loop_targets(labels);
                 result?;
                 self.bind_label(cont);
                 self.emit_loop_test(test, (start, end), span)?;
                 self.bind_label(end);
+                if tail_reg.is_some() {
+                    self.emit_ext(ExtOp::SealTail, 0, 0, span);
+                }
                 Ok(())
             }
             StmtKind::For {

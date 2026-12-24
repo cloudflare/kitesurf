@@ -229,11 +229,13 @@ pub(crate) fn throw_to_own_catch(vm: &mut Vm, instruction_pc: u32, value: Value)
     vm.clear_pending();
     bind_catch(vm, index, handler.catch_reg, value);
     vm.frames[index].set_pc(handler.handler_pc);
+    vm.heap.strings.seal_tail();
     true
 }
 
 /// Unwinds pending exception state to the nearest handler or invoke boundary.
 pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
+    vm.heap.strings.seal_tail();
     let mut current_pc = instruction_pc;
     loop {
         let Some(frame_index) = vm.frames.len().checked_sub(1) else {

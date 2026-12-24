@@ -251,6 +251,14 @@ fn verify_ext(
                 return Err(invalid("MulMod flags out of range"));
             }
         }
+        ExtOp::SealTail => {}
+        ExtOp::AppendLocal => {
+            if arg0 >= 256 || payload >= 256 {
+                return Err(invalid("AppendLocal operand out of range"));
+            }
+            check_reg(arg0 as u8, max)?;
+            check_reg(b0, max)?;
+        }
         ExtOp::BitNot
         | ExtOp::Pos
         | ExtOp::TypeOf

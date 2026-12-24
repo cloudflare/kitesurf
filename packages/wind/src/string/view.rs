@@ -174,6 +174,7 @@ impl StringArena {
             buffer_free: Vec::new(),
             wide: None,
             last_indexed_rope: (StringId::EMPTY, 0),
+            tail_unique: (StringId::EMPTY, 0),
             scratch: Vec::new(),
             unswept: None,
         }
@@ -190,6 +191,9 @@ impl StringArena {
         self.view = ViewCache::default();
         if !self.is_settled(self.last_indexed_rope.0) {
             self.last_indexed_rope = (StringId::EMPTY, 0);
+        }
+        if !self.is_settled(self.tail_unique.0) {
+            self.tail_unique = (StringId::EMPTY, 0);
         }
         self.forget_dead_literals();
         self.prune_dead_short_cache();
