@@ -1232,6 +1232,7 @@ fn refusal_kind(doc: &Document, styles: &Styles<'_>, node: NodeId, style_id: u32
     }
 }
 
+/// A size the intrinsic walk resolves itself; content keywords size from the content.
 fn plain_width(value: LengthPctAuto) -> bool {
     matches!(
         value,
@@ -1239,6 +1240,9 @@ fn plain_width(value: LengthPctAuto) -> bool {
             | LengthPctAuto::Px(_)
             | LengthPctAuto::Percent(_)
             | LengthPctAuto::Calc { .. }
+            | LengthPctAuto::MinContent
+            | LengthPctAuto::MaxContent
+            | LengthPctAuto::FitContent
     )
 }
 

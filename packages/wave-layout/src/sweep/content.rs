@@ -29,7 +29,7 @@ use crate::fc::block::{bound_content, logical_inline_extent, resolve_edges};
 use crate::box_tree::StyleId;
 use crate::fc::inline::{AtomicLayout, AtomicPos, AtomicSpec, LineOof, Lines, Piece, Pieces};
 use crate::geometry::Direction;
-use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
+use crate::style_extract::{DisplayMode, FloatSide, LengthPctAuto, PositionKind};
 
 /// Lines between two blocks, or all that a block holds.
 struct Run {
@@ -1552,7 +1552,7 @@ impl Sweep<'_, '_> {
         dir: Direction,
         (pb_inline, ms, me): (f32, f32, f32),
     ) -> f32 {
-        let (min_w, max_w, explicit, mode) = {
+        let (min_w, max_w, width_style, explicit, mode, sizing, available) = {
             let style = &self.styles.get(style_id).style;
             let min_w = bound_content(style.min_width(), Some(basis), pb_inline, style.box_sizing)
                 .unwrap_or(0.0)
@@ -1560,8 +1560,20 @@ impl Sweep<'_, '_> {
             let max_w = bound_content(style.max_width(), Some(basis), pb_inline, style.box_sizing)
                 .unwrap_or(f32::INFINITY)
                 .max(min_w);
-            let explicit = bound_content(style.width, Some(basis), pb_inline, style.box_sizing);
-            (min_w, max_w, explicit, style.writing_mode)
+            let available = (basis - ms - me - pb_inline).max(0.0);
+            let explicit = style
+                .width
+                .stretch_size(available, Some(basis))
+                .or_else(|| bound_content(style.width, Some(basis), pb_inline, style.box_sizing));
+            (
+                min_w,
+                max_w,
+                style.width,
+                explicit,
+                style.writing_mode,
+                style.box_sizing,
+                available,
+            )
         };
         let content = match explicit {
             Some(width) => width,
@@ -1581,9 +1593,25 @@ impl Sweep<'_, '_> {
                 space.definite_block = false;
                 space.is_new_bfc = false;
                 let intrinsic = self.intrinsic_widths(node, &space);
-                let available = (basis - ms - me - pb_inline).max(0.0);
                 let max_content = intrinsic.max_content.max(intrinsic.min_content);
-                max_content.min(available).max(intrinsic.min_content)
+                let shrink = max_content.min(available).max(intrinsic.min_content);
+                if width_style.is_auto_basis_calc() {
+                    width_style.calc_size_auto(shrink, pb_inline, sizing, Some(basis))
+                } else {
+                    match width_style {
+                        LengthPctAuto::MinContent => intrinsic.min_content,
+                        LengthPctAuto::MaxContent => max_content,
+                        LengthPctAuto::CalcSize { .. } => width_style
+                            .calc_size_basis(
+                                intrinsic.min_content,
+                                max_content,
+                                available,
+                                Some(basis),
+                            )
+                            .unwrap_or(shrink),
+                        _ => shrink,
+                    }
+                }
             }
         };
         content.max(min_w).min(max_w).max(0.0)
