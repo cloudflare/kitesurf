@@ -12,6 +12,9 @@ use core::ops::{
 };
 mod arith;
 mod radix;
+mod small;
+#[cfg(test)]
+mod small_tests;
 pub(crate) use arith::mul_wide;
 pub use arith::U32Digits;
 use arith::{

@@ -97,6 +97,13 @@ pub(super) fn raise_fuel_error(vm: &mut Vm, pc: u32) -> bool {
 /// length lookups and unlimited fuel skips work accounting.
 #[inline(never)]
 pub(super) fn strict_eq_slow(vm: &mut Vm, left: Value, right: Value) -> PureEq {
+    if Value::both_bigint(left, right) {
+        return if super::bigint_fast::eq_bigints(&vm.heap, left, right) {
+            PureEq::True
+        } else {
+            PureEq::False
+        };
+    }
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
         if a == b {
             return PureEq::True;
@@ -299,6 +306,9 @@ pub(super) fn compare_slow(
     right: Value,
     pc: u32,
 ) -> CompareVerdict {
+    if let Some(equal) = super::bigint_fast::compare_jump(&vm.heap, test, left, right) {
+        return CompareVerdict::Bool(equal);
+    }
     let result = match test {
         CompareTest::StrictEq => match ops::strict_eq_checked(vm, left, right) {
             Ok(equal) => OpResult::Value(super::dispatch::bool_value(equal)),

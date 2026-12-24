@@ -887,7 +887,9 @@ impl Heap {
     /// Allocates a BigInt value.
     pub fn alloc_bigint(&mut self, value: BigInt) -> BigIntId {
         let raw = self.bigints.alloc_id(value);
-        self.notice_buffers();
+        if self.bigints.has_grown() {
+            self.ask_for_look();
+        }
         BigIntId::new(raw)
     }
 

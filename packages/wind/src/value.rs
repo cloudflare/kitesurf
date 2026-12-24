@@ -330,6 +330,20 @@ impl Value {
         }
     }
 
+    /// Returns `true` when both values carry `TAG_BIGINT`.
+    /// Compares both 16-bit tag prefixes with one branch.
+    #[inline(always)]
+    pub const fn both_bigint(a: Self, b: Self) -> bool {
+        (((a.0 ^ TAG_BIGINT) | (b.0 ^ TAG_BIGINT)) >> 48) == 0
+    }
+
+    /// Extracts the raw one-based bigint slot index without checking the tag.
+    /// Callers must verify `is_bigint` or `both_bigint` first.
+    #[inline(always)]
+    pub const fn bigint_raw_unchecked(self) -> u32 {
+        self.0 as u32
+    }
+
     /// Packs an object handle.
     #[inline(always)]
     pub const fn from_object(id: ObjectId) -> Self {
