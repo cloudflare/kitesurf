@@ -32,20 +32,83 @@ pub(super) fn keys_fast(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value>
     collect_kinds(vm, host, args, 0)
 }
 
-#[inline(never)]
+#[inline]
 pub(crate) fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Option<Value> {
     if vm.global_object == Some(id) {
         return None;
     }
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary || header.elements.is_some() {
+    let (word0, word1, word3) = vm.heap.array_header_words(id)?;
+    if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 || word1 as u32 != 0 {
         return None;
     }
-    if header.shape == ShapeId::EMPTY {
+    let shape = ShapeId(word0 as u32);
+    if shape == ShapeId::EMPTY {
         return Some(new_array(vm, ElementsKind::Empty));
     }
-    let (cached, elems) = find_own_keys(vm, header.shape)?;
-    Some(alloc_shared_array(vm, cached, elems))
+    let (cached, elems) = find_own_keys(vm, shape)?;
+    #[cfg(not(feature = "gc_zeal"))]
+    let list = vm
+        .heap
+        .alloc_shared_class0(cached, elems, vm.intrinsics.array_proto);
+    #[cfg(feature = "gc_zeal")]
+    let list = alloc_shared_array(vm, cached, elems);
+    Some(list)
+}
+
+#[cfg(feature = "gc_zeal")]
+pub(crate) fn entries_fast(_vm: &mut Vm, _id: ObjectId) -> Option<Value> {
+    None
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[inline]
+pub(crate) fn entries_fast(vm: &mut Vm, id: ObjectId) -> Option<Value> {
+    if vm.global_object == Some(id) {
+        return None;
+    }
+    let (word0, word1, word3) = vm.heap.array_header_words(id)?;
+    if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 || word1 as u32 != 0 {
+        return None;
+    }
+    let shape = ShapeId(word0 as u32);
+    if shape == ShapeId::EMPTY {
+        return Some(new_array(vm, ElementsKind::Empty));
+    }
+    let count = vm.heap.shapes.plain_spread_count(shape)?;
+    let len = usize::from(count);
+    if len == 0 {
+        return Some(new_array(vm, ElementsKind::Empty));
+    }
+    if len > 8 {
+        return None;
+    }
+    let (_, key_elems) = find_own_keys(vm, shape)?;
+    let mut keys = [Value::UNDEFINED; 8];
+    match vm.heap.elements.get(key_elems) {
+        Some(ElementsKind::PackedValues(slice)) if slice.len() == len => {
+            keys[..len].copy_from_slice(slice);
+        }
+        Some(ElementsKind::InlineValue(key)) if len == 1 => {
+            keys[0] = *key;
+        }
+        _ => return None,
+    }
+    let inline_cap = ((word3 >> 24) & 0xFF) as usize;
+    let mut vals = [Value::UNDEFINED; 8];
+    if len <= inline_cap {
+        for (slot, dst) in vals.iter_mut().take(len).enumerate() {
+            *dst = vm.heap.inline_value(id, slot as u8);
+        }
+    } else {
+        let header = vm.heap.header(id);
+        for (slot, dst) in vals.iter_mut().take(len).enumerate() {
+            *dst = read_own_slot(vm, id, header, slot as u16);
+        }
+    }
+    Some(
+        vm.heap
+            .alloc_entry_arrays(&keys[..len], &vals[..len], vm.intrinsics.array_proto),
+    )
 }
 
 /// Lists the enumerable string keys (`mode` 0), their values (1) or pairs of both (2), as
@@ -152,6 +215,14 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
         }
         return make_array_owned(vm, out).map(Some);
     }
+    let cache_keys = mode == 2
+        && keys.len() <= MAX_SHARED_ELEMENTS_LEN
+        && find_own_keys(vm, header.shape).is_none();
+    let mut cached_names = if cache_keys {
+        Vec::with_capacity(keys.len())
+    } else {
+        Vec::new()
+    };
     let mut out = Vec::with_capacity(keys.len());
     for key in keys.iter() {
         let name = atom_key_value(vm, key.atom);
@@ -159,6 +230,9 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
             vm.root_temp(name);
         }
         if mode == 2 {
+            if cache_keys {
+                cached_names.push(name);
+            }
             let value = read_own_slot(vm, id, header, key.offset);
             let pair = new_array(vm, ElementsKind::PackedValues(vec![name, value]));
             vm.root_temp(pair);
@@ -168,7 +242,23 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
         out.push(name);
     }
     if mode == 2 {
-        return Ok(Some(new_array(vm, ElementsKind::PackedValues(out))));
+        let result = new_array(vm, ElementsKind::PackedValues(out));
+        if cache_keys {
+            vm.root_temp(result);
+            let owner = alloc_shared_owner_empty(vm);
+            let kind = if cached_names.len() == 1 {
+                ElementsKind::InlineValue(cached_names[0])
+            } else {
+                ElementsKind::PackedValues(cached_names)
+            };
+            let elements = vm.heap.alloc_elements(kind);
+            vm.heap.elements.mark_shared(elements);
+            let mut owner_header = vm.heap.header(owner);
+            owner_header.elements = Some(elements);
+            vm.heap.set_header(owner, &owner_header);
+            insert_own_keys(vm, header.shape, owner, elements);
+        }
+        return Ok(Some(result));
     }
     if out.len() > MAX_SHARED_ELEMENTS_LEN {
         return Ok(Some(new_array(vm, ElementsKind::PackedValues(out))));
@@ -263,7 +353,7 @@ fn assign_plain(vm: &mut Vm, host: Host<'_>, target: Value, source: Value) -> R<
 
 /// Copies all own slots and the shape of `source` onto an empty ordinary `dest`.
 /// Returns false when prototypes, flags or keys require property-by-property assignment.
-fn assign_empty_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> bool {
+pub(crate) fn assign_empty_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> bool {
     if vm.global_object == Some(dest) || vm.global_object == Some(source) {
         return false;
     }
@@ -286,6 +376,11 @@ fn assign_empty_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> bool {
         return false;
     };
     let inline = count.min(u16::from(dst.inline_cap));
+    if inline == count && u16::from(src.inline_cap) >= inline {
+        vm.heap
+            .copy_inline_and_shape(dest, source, inline, src.shape);
+        return true;
+    }
     if inline < count
         && vm
             .heap

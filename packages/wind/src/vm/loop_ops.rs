@@ -27,6 +27,7 @@ const IN_LOOP: u64 = set_of(&[
     ExtOp::ForInStart,
     ExtOp::ForInNext,
     ExtOp::FindScope,
+    ExtOp::CopyDataProps,
 ]);
 
 const fn set_of(ops: &[ExtOp]) -> u64 {
@@ -76,6 +77,9 @@ pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
         let val = arg0 as u8;
         let iter_reg = (arg0 >> 8) as u8;
         return iter::for_in_next_fast(vm, base, val, iter_reg, payload);
+    }
+    if op == ExtOp::CopyDataProps as u8 {
+        return copy_data_props_in_loop(vm, base, word, payload).then_some(STEP_TWO);
     }
     if op == ExtOp::NewClosure as u8 || op == ExtOp::CloseUpvals as u8 {
         return upvalue::run_in_loop(vm, word, payload).then_some(STEP_TWO);
@@ -131,6 +135,32 @@ pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
         *slot = result;
     }
     Some(STEP_TWO)
+}
+
+fn copy_data_props_in_loop(vm: &mut Vm, base: usize, word: u32, payload: u32) -> bool {
+    if (payload >> 8) as u8 != 0 {
+        return false;
+    }
+    let dest = vm
+        .regs
+        .get(base + usize::from(decode_bx(word) as u8))
+        .copied()
+        .unwrap_or(Value::UNDEFINED);
+    let source = vm
+        .regs
+        .get(base + usize::from(payload as u8))
+        .copied()
+        .unwrap_or(Value::UNDEFINED);
+    let Some(dest_id) = dest.as_object() else {
+        return false;
+    };
+    if source.is_nullish() {
+        return true;
+    }
+    let Some(src_id) = source.as_object() else {
+        return !source.is_string();
+    };
+    super::property::spread::copy_plain(vm, dest_id, src_id)
 }
 
 fn new_regexp_in_loop(vm: &mut Vm, base: usize, word: u32, payload: u32) -> bool {

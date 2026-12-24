@@ -242,6 +242,22 @@ pub(super) fn extended_shortcut(
             .unwrap_or(Value::EMPTY)
             .to_bits();
     }
+    if shortcut == Shortcut::OBJECT_ENTRIES {
+        return first
+            .as_object()
+            .and_then(|id| crate::builtins::object::copy::entries_fast(vm, id))
+            .unwrap_or(Value::EMPTY)
+            .to_bits();
+    }
+    if shortcut == Shortcut::OBJECT_ASSIGN {
+        if argc == 2
+            && let (Some(dest), Some(from)) = (first.as_object(), second.as_object())
+            && crate::builtins::object::copy::assign_empty_plain(vm, dest, from)
+        {
+            return first.to_bits();
+        }
+        return Value::EMPTY.to_bits();
+    }
     if shortcut == Shortcut::STRING_SPLIT {
         return split_shortcut(vm, this, first, second).to_bits();
     }

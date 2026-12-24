@@ -199,13 +199,16 @@ enum ShapeLookup {
     Shared(u32),
 }
 
+const SHAPE_ALL_CONFIGURABLE: u8 = 1 << 0;
+const SHAPE_ALL_PLAIN_DATA: u8 = 1 << 1;
+
 /// One node of the hidden-class transition tree.
 #[derive(Debug)]
 pub struct Shape {
     parent: Option<ShapeId>,
     atom: Atom,
     slot: PropSlot,
-    all_configurable: bool,
+    flags: u8,
     prop_count: u16,
     computed_branches: u16,
     transitions: Transitions,
@@ -221,7 +224,7 @@ impl Clone for Shape {
             parent,
             atom,
             slot,
-            all_configurable,
+            flags,
             prop_count,
             computed_branches,
             transitions,
@@ -231,7 +234,7 @@ impl Clone for Shape {
             parent: *parent,
             atom: *atom,
             slot: *slot,
-            all_configurable: *all_configurable,
+            flags: *flags,
             prop_count: *prop_count,
             computed_branches: *computed_branches,
             transitions: transitions.clone(),
@@ -249,7 +252,7 @@ impl Shape {
                 offset: 0,
                 flags: PropertyFlags::NONE,
             },
-            all_configurable: true,
+            flags: SHAPE_ALL_CONFIGURABLE | SHAPE_ALL_PLAIN_DATA,
             prop_count: 0,
             computed_branches: 0,
             transitions: Transitions::None,
@@ -340,7 +343,19 @@ impl ShapeTable {
     /// Reserved shapes other than `EMPTY` are excluded by callers checking `is_dynamic`.
     #[inline(always)]
     pub fn all_configurable(&self, shape: ShapeId) -> bool {
-        self.shape(shape).is_some_and(|s| s.all_configurable)
+        self.shape(shape)
+            .is_some_and(|s| s.flags & SHAPE_ALL_CONFIGURABLE != 0)
+    }
+
+    /// Returns the property count when every property of dynamic `shape` has default
+    /// attributes and a non-symbol key, avoiding a parent-chain walk on object spread.
+    #[inline(always)]
+    pub fn plain_spread_count(&self, shape: ShapeId) -> Option<u16> {
+        if !shape.is_dynamic() {
+            return None;
+        }
+        let node = self.shapes.get(shape.0 as usize)?;
+        (node.flags & SHAPE_ALL_PLAIN_DATA != 0).then_some(node.prop_count)
     }
 
     /// Returns the number of shapes including reserved sentinels.
@@ -656,14 +671,24 @@ impl ShapeTable {
         } else {
             (None, 0)
         };
-        let all_configurable = self.shape(parent).is_some_and(|s| s.all_configurable)
-            && flags.contains(PropertyFlags::CONFIGURABLE);
+        let parent_flags = self.shape(parent).map_or(0, |s| s.flags);
+        let mut shape_flags = 0u8;
+        if parent_flags & SHAPE_ALL_CONFIGURABLE != 0 && flags.contains(PropertyFlags::CONFIGURABLE)
+        {
+            shape_flags |= SHAPE_ALL_CONFIGURABLE;
+        }
+        if parent_flags & SHAPE_ALL_PLAIN_DATA != 0
+            && flags == PropertyFlags::DEFAULT
+            && !atom.is_symbol()
+        {
+            shape_flags |= SHAPE_ALL_PLAIN_DATA;
+        }
         let id = ShapeId(self.shapes.len() as u32);
         self.shapes.push(Shape {
             parent: Some(parent),
             atom,
             slot,
-            all_configurable,
+            flags: shape_flags,
             prop_count,
             computed_branches: 0,
             transitions: Transitions::None,

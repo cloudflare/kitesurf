@@ -118,6 +118,8 @@ impl Shortcut {
     const REGEXP_TEST: Self = Self(66);
     const OBJECT_KEYS: Self = Self(77);
     const STRING_SPLIT: Self = Self(78);
+    const OBJECT_ENTRIES: Self = Self(79);
+    const OBJECT_ASSIGN: Self = Self(80);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -192,7 +194,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 19] = [
             ("toString", Shortcut::OBJ_TO_STRING),
         ],
     ),
-    (Owner::Object("Object"), &[("hasOwn", Shortcut::HAS_OWN), ("keys", Shortcut::OBJECT_KEYS)]),
+    (Owner::Object("Object"), &[("hasOwn", Shortcut::HAS_OWN), ("keys", Shortcut::OBJECT_KEYS), ("entries", Shortcut::OBJECT_ENTRIES), ("assign", Shortcut::OBJECT_ASSIGN)]),
     (Owner::Object("Array"), &[("isArray", Shortcut::IS_ARRAY)]),
     (
         Owner::Prototype("Array"),
