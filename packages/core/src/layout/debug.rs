@@ -576,6 +576,14 @@ impl DomHandle {
         wave_layout::sweep::positioned_probe(&doc.layout, &doc.dom, &mut doc.text)
     }
 
+    /// The layout engine of the last layout: records or old, its reason and its leaves.
+    #[wasm_bindgen(js_name = "layoutEngineReport")]
+    pub fn layout_engine_report(&self) -> String {
+        self.ensure_layout();
+        let doc = self.doc.borrow();
+        doc.layout.layout_report()
+    }
+
     /// Compare the sweep of `wave_layout::sweep` with the layout of the page.
     #[wasm_bindgen(js_name = "debugSweep")]
     pub fn debug_sweep(&self) -> SweepHandle {

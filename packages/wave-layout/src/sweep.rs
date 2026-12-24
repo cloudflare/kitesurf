@@ -35,7 +35,6 @@ mod product;
 pub(crate) mod read;
 mod read_ink;
 pub(crate) mod read_lines;
-pub(crate) mod read_ink;
 mod read_probe;
 pub(crate) mod read_transform;
 mod read_transform_probe;
@@ -53,9 +52,8 @@ mod table;
 mod table_probe;
 mod update;
 mod verify;
-mod walk;
-mod width_store;
 pub(crate) mod walk;
+mod width_store;
 
 pub use flex_probe::flex_probe;
 pub use generated_probe::GeneratedProbe;

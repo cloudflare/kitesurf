@@ -756,6 +756,7 @@ impl Sweep<'_, '_> {
                     leaf.flags |= RECORD_ANONYMOUS;
                 }
             }
+            self.records.note_leaf_space(id, child.id, space);
         }
         answer
     }

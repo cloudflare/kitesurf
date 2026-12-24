@@ -431,6 +431,12 @@ impl<'a> LayoutCtx<'a> {
         }
     }
 
+    /// Lay out one box in its own space, with no floats from outside.
+    pub(crate) fn layout(&mut self, box_id: BoxId, space: &ConstraintSpace) -> FragmentId {
+        let mut exclusions = ExclusionSpace::new();
+        self.layout_child(box_id, space, &mut exclusions)
+    }
+
     /// Lay out `box_id` within `space` and return its allocated fragment id.
     pub fn layout_child(
         &mut self,

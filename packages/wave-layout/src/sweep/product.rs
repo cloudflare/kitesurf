@@ -4,26 +4,34 @@
 
 //! The product bridge: lay a page out with the sweep and write its fragments in record order.
 
+use std::fmt::Write as _;
+
+use rustc_hash::FxHashMap;
 use style::selector_parser::PseudoElement;
-use wave_dom::Document;
+use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
-use super::island::{Islands, OldLayout};
+use super::dirty::{self, Marks};
+use super::island::{node_boxes, Islands, OldLayout};
 use super::kept::Kept;
+use super::probe::marked_below;
 use super::record::{
-    BlockRecord, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_BEFORE,
+    BlockRecord, ParagraphOverflow, ParagraphRecord, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS,
+    RECORD_ATOMIC, RECORD_BEFORE,
 };
 use super::styles::Styles;
 use super::walk::{Records, State, Sweep};
+use super::width_store::WidthStore;
+use super::Since;
 use crate::box_tree::{BoxKind, BoxTree};
-use crate::context::{ConstraintSpace, ExclusionSpace};
+use crate::context::ConstraintSpace;
 use crate::fc::block::{finished_block_init, resolve_edges, solve_auto_margins, ResolvedEdges};
 use crate::fc::inline::{LineFinder, WordWidths};
 use crate::fc::LayoutCtx;
 use crate::fragment::{Fragment, FragmentPayload, FragmentTree};
 use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, PhysicalSize};
 use crate::restyle::LayoutInputs;
-use crate::round_grid::{self, RoundBackup, LAYOUT_UNIT};
+use crate::round_grid::{self, LAYOUT_UNIT};
 use crate::style_extract::{BoxStyle, OverflowMode, PositionKind};
 use crate::{BoxId, FragmentId, LayoutEngine};
 
@@ -32,9 +40,10 @@ use crate::{BoxId, FragmentId, LayoutEngine};
 pub(crate) struct RecordLayout {
     pub(super) records: Records,
     pub(super) widths: WordWidths,
+    pub(super) width_store: WidthStore,
     pub(super) lines: Kept,
-    pub(super) leaf_spaces: Vec<(u32, BoxId, ConstraintSpace)>,
     pub(super) inputs: LayoutInputs,
+    pub(super) generation: u32,
 }
 
 impl LayoutEngine {
@@ -53,37 +62,97 @@ impl LayoutEngine {
         text: &mut TextContext,
         inputs: LayoutInputs,
         viewport: PhysicalSize,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), String> {
+        let generation = text.fonts.generation();
+        let old = self.records.take();
+        let can_keep = old
+            .as_ref()
+            .is_some_and(|layout| layout.inputs == inputs && layout.generation == generation);
+        let clean = can_keep && is_clean(doc);
+        let mut marks = Marks::default();
+        let mut styles = Styles::new(doc);
+        let (mut widths, mut width_store, mut kept, mut last) = match old {
+            Some(layout) if can_keep => {
+                let RecordLayout {
+                    records,
+                    widths,
+                    width_store,
+                    lines,
+                    inputs: _,
+                    generation: _,
+                } = *layout;
+                (widths, width_store, lines, records)
+            }
+            _ => (
+                WordWidths::default(),
+                WidthStore::default(),
+                Kept::default(),
+                Records::default(),
+            ),
+        };
+        let since = if !can_keep {
+            Since::Unknown
+        } else if clean {
+            Since::Unchanged
+        } else {
+            let mut index = FxHashMap::default();
+            for (id, block) in last.blocks.live() {
+                index.entry(block.node).or_insert(id);
+            }
+            let emptied = doc.emptied_lists();
+            dirty::build(
+                doc,
+                &mut styles,
+                last.blocks.len(),
+                |node| index.get(&node).copied(),
+                0,
+                emptied.as_deref(),
+                doc.raw_damage(),
+                &last.counter_pieces,
+                &mut marks,
+            );
+            width_store.retain(|node| !marked_below(doc, node, &marks, &index));
+            Since::Marked(&marks)
+        };
+        width_store.reset_stats();
+        kept.start(last, generation);
+        let box_ids = node_boxes(&self.boxes);
         let old = OldLayout {
             boxes: &self.boxes,
-            fragments: &FragmentTree::new(),
-            backup: &RoundBackup::default(),
+            box_ids: &box_ids,
         };
-        let mut islands = Islands::record(old);
+        let mut islands = Islands::new(old);
         let mut records = Records::default();
         let mut state = State::default();
-        let (done, widths) = {
-            let (mut styles, mut finder) = (Styles::new(doc), LineFinder::new(text));
-            let done = Sweep::new(
+        let mut finder = LineFinder::with_widths(text, std::mem::take(&mut widths));
+        let (done, refusal) = {
+            let mut sweep = Sweep::new(
                 doc,
                 &mut styles,
                 &mut finder,
                 &mut islands,
                 &mut records,
                 &mut state,
-            )
-            .run(f32::INFINITY);
-            (done, finder.into_widths())
+                &mut width_store,
+            );
+            sweep.kept = Some(&mut kept);
+            if let Since::Marked(marked) = since {
+                sweep.marks = Some(marked);
+            }
+            let done = sweep.run(f32::INFINITY);
+            (done, sweep.refusal)
         };
-        let asked = islands.used > 0 || islands.missing > 0;
+        let widths = finder.into_widths();
         drop(islands);
-        if asked {
-            return Err("island");
+        if let Some(reason) = refusal {
+            return Err(reason.key());
         }
         if !done {
-            return Err("incomplete");
+            return Err("incomplete".to_string());
         }
-        let root = self.write_fragments(doc, text, &records, viewport, &[])?;
+        let root = self
+            .write_fragments(doc, text, &records, viewport)
+            .map_err(str::to_string)?;
         self.fragments.set_root(root);
         self.fragments.set_viewport(viewport);
         self.first_line_sources =
@@ -97,11 +166,32 @@ impl LayoutEngine {
         self.records = Some(Box::new(RecordLayout {
             records,
             widths,
-            lines: Kept::default(),
-            leaf_spaces: Vec::new(),
+            width_store,
+            lines: kept,
             inputs,
+            generation,
         }));
+        self.record_fallback = None;
         Ok(())
+    }
+
+    /// The last layout's engine, reason, block count and leaf counts as JSON.
+    pub fn layout_report(&self) -> String {
+        let (used, reason) = match &self.records {
+            Some(_) => ("records", String::new()),
+            None => ("old", self.record_fallback.clone().unwrap_or_default()),
+        };
+        let (blocks, leaves) = match &self.records {
+            Some(layout) => (
+                layout.records.blocks.live().count(),
+                json_map(&layout.records.stats.leaves),
+            ),
+            None => (0, String::from("{}")),
+        };
+        format!(
+            "{{\"used\":\"{used}\",\"reason\":\"{}\",\"blocks\":{blocks},\"leaves\":{leaves}}}",
+            escape(&reason)
+        )
     }
 
     fn write_fragments(
@@ -110,13 +200,25 @@ impl LayoutEngine {
         text: &mut TextContext,
         records: &Records,
         viewport: PhysicalSize,
-        leaves: &[(u32, BoxId, ConstraintSpace)],
     ) -> Result<FragmentId, &'static str> {
         let boxes = &self.boxes;
+        let box_ids = node_boxes(boxes);
         let mut box_of: Vec<Option<BoxId>> = vec![None; records.blocks.len() as usize];
-        let mut walk = BoxWalk::new(boxes);
+        let mut used = vec![false; boxes.len()];
+        let mut skip_boxes = 0u32;
         for (id, block) in records.blocks.live() {
-            box_of[id as usize] = Some(walk.find_for(block).ok_or("box")?);
+            if id < skip_boxes {
+                continue;
+            }
+            if let Some((leaf_box, _)) = leaf_space_at(records, id) {
+                box_of[id as usize] = Some(leaf_box);
+                mark_used(&mut used, leaf_box);
+                skip_boxes = block.end.max(id + 1);
+                continue;
+            }
+            let found = find_box(boxes, &box_ids, &box_of, &used, block).ok_or("box")?;
+            mark_used(&mut used, found);
+            box_of[id as usize] = Some(found);
         }
         let mut rank = vec![0u32; boxes.len()];
         for (index, id) in BoxWalk::new(boxes).enumerate() {
@@ -138,6 +240,8 @@ impl LayoutEngine {
             return Err("atomic");
         }
         let mut frag_of: Vec<Option<FragmentId>> = vec![None; records.blocks.len() as usize];
+        let mut content_widths = vec![0.0f32; records.blocks.len() as usize];
+        let mut skip_until = 0u32;
         let paragraph_count = records.paragraphs.len() as usize;
         let mut paragraph_frags: Vec<Option<FragmentId>> = vec![None; paragraph_count];
         let mut paragraph_origins: Vec<(f32, f32)> = vec![(0.0, 0.0); paragraph_count];
@@ -149,17 +253,43 @@ impl LayoutEngine {
             ctx.cache_enabled = false;
             ctx.suppress_cache = true;
             for (id, block) in records.blocks.live() {
-                let box_id = box_of[id as usize].ok_or("box")?;
-                let node = boxes.get(box_id).ok_or("box")?;
-                let style = boxes.style_by_id(node.style_id);
+                if id < skip_until {
+                    continue;
+                }
                 let parent = (block.parent != NO_RECORD)
                     .then(|| frag_of.get(block.parent as usize).copied().flatten())
                     .flatten();
+                if let Some((leaf_box, space)) = leaf_space_at(records, id) {
+                    let frag = ctx.layout(leaf_box, space);
+                    ctx.oof_candidates.clear();
+                    if block.parent != NO_RECORD {
+                        if let Some(fragment) = ctx.fragments.get_mut(frag) {
+                            fragment.border_rect.x = block.x;
+                            fragment.border_rect.y = block.y;
+                        }
+                    } else {
+                        root.get_or_insert(frag);
+                    }
+                    if block.flags & RECORD_ATOMIC == 0 {
+                        if let Some(parent) = parent {
+                            ctx.fragments.append_child(parent, frag);
+                        } else if block.parent != NO_RECORD {
+                            return Err("parent");
+                        }
+                    }
+                    frag_of[id as usize] = Some(frag);
+                    skip_until = block.end.max(id + 1);
+                    continue;
+                }
+                let box_id = box_of[id as usize].ok_or("box")?;
+                let node = boxes.get(box_id).ok_or("box")?;
+                let style = boxes.style_by_id(node.style_id);
                 let cb_width = (block.parent != NO_RECORD)
-                    .then(|| records.blocks.get(block.parent))
+                    .then(|| content_widths.get(block.parent as usize).copied())
                     .flatten()
-                    .map_or(viewport.width, |parent| parent.width.max(0.0));
+                    .unwrap_or(viewport.width);
                 let edges = resolve_edges(style, cb_width, style.writing_mode, style.direction);
+                content_widths[id as usize] = content_width(&edges, block.width);
                 let margin = record_margin(style, block, cb_width);
                 let rect = block.rect();
                 let is_inline = ctx.has_only_inline_children(box_id);
@@ -211,11 +341,13 @@ impl LayoutEngine {
                 }
                 if is_inline {
                     if let (Some(&p_index), Some(para)) = (list.first(), para) {
-                        let width = content_width(&edges, block.width);
-                        let space = paragraph_space(doc, style, width, block.height);
+                        let space = paragraph_space(doc, style, block, &edges);
                         ctx.fragments
                             .keep_evicted_layout(frag, &space, para.y + para.height);
                         paragraph_frags[p_index as usize] = Some(frag);
+                        let (ink, scroll) = block_overflow(records, list, block, &edges, style);
+                        ctx.fragments.set_ink_overflow(frag, ink);
+                        ctx.fragments.set_scroll_overflow(frag, scroll);
                     }
                     continue;
                 }
@@ -226,28 +358,47 @@ impl LayoutEngine {
                     .children(box_id)
                     .filter(|&child| {
                         boxes.get(child).is_some_and(|node| {
-                            node.kind == BoxKind::AnonymousBlock
-                                && node.node_id.is_none()
-                                && boxes.pseudo_box(child).is_none()
+                            node.node_id.is_none() && boxes.pseudo_box(child).is_none()
                         })
                     })
                     .collect();
-                if anon_boxes.len() < list.len() {
-                    return Err("paragraph");
-                }
+                let mut used_anon = vec![false; anon_boxes.len()];
                 let x = edges.border[3] + edges.padding[3];
                 let width = content_width(&edges, block.width);
-                for (slot, &p_index) in list.iter().enumerate() {
+                for &p_index in list {
                     let para = records.paragraphs.get(p_index).ok_or("paragraph")?;
-                    let anon_box = anon_boxes[slot];
-                    let anon_node = boxes.get(anon_box).ok_or("box")?;
-                    let anon_style = boxes.style_by_id(anon_node.style_id);
-                    let anon_edges = resolve_edges(
-                        anon_style,
-                        cb_width,
-                        anon_style.writing_mode,
-                        anon_style.direction,
-                    );
+                    let picked = anon_boxes
+                        .iter()
+                        .enumerate()
+                        .find(|&(slot, &child)| {
+                            !used_anon[slot] && box_contains_node(boxes, child, para.first)
+                        })
+                        .or_else(|| {
+                            anon_boxes
+                                .iter()
+                                .enumerate()
+                                .find(|(slot, _)| !used_anon[*slot])
+                        })
+                        .map(|(slot, &child)| {
+                            used_anon[slot] = true;
+                            child
+                        });
+                    let (anon_box, anon_node, anon_style, padding, border) = match picked {
+                        Some(child) => {
+                            let node = boxes.get(child).ok_or("box")?;
+                            let style = boxes.style_by_id(node.style_id);
+                            let anon_edges =
+                                resolve_edges(style, cb_width, style.writing_mode, style.direction);
+                            (
+                                child,
+                                node.node_id,
+                                style,
+                                anon_edges.padding,
+                                anon_edges.border,
+                            )
+                        }
+                        None => (box_id, None, style, [0.0; 4], [0.0; 4]),
+                    };
                     let anon_rect = PhysicalRect {
                         x,
                         y: para.y,
@@ -256,10 +407,10 @@ impl LayoutEngine {
                     };
                     let init = finished_block_init(
                         anon_box,
-                        anon_node.node_id,
+                        anon_node,
                         anon_rect,
-                        anon_edges.padding,
-                        anon_edges.border,
+                        padding,
+                        border,
                         PhysicalEdges::default(),
                         anon_style,
                         false,
@@ -271,16 +422,21 @@ impl LayoutEngine {
                     });
                     let afrag = ctx.fragments.alloc_fragment(init);
                     ctx.apply_style_flags(anon_box, afrag);
-                    let space = paragraph_space(doc, style, width, para.height);
+                    let space = paragraph_space(doc, style, block, &edges);
                     ctx.fragments
                         .keep_evicted_layout(afrag, &space, para.height);
+                    let (ink, scroll) = anon_overflow(records, p_index, width, para);
+                    ctx.fragments.set_ink_overflow(afrag, ink);
+                    ctx.fragments.set_scroll_overflow(afrag, scroll);
                     ctx.fragments.append_child(frag, afrag);
                     parents.push(afrag);
                     paragraph_frags[p_index as usize] = Some(afrag);
                     paragraph_origins[p_index as usize] = (x, para.y);
                 }
+                let (ink, scroll) = block_overflow(records, list, block, &edges, style);
+                ctx.fragments.set_ink_overflow(frag, ink);
+                ctx.fragments.set_scroll_overflow(frag, scroll);
             }
-            write_leaves(&mut ctx, records, leaves, &frag_of)?;
             for p_index in 0..paragraph_count {
                 let at = records
                     .atomic_ranges
@@ -292,16 +448,18 @@ impl LayoutEngine {
                 else {
                     continue;
                 };
-                let paragraph_frag = paragraph_frags[p_index].ok_or("atomic")?;
+                let Some(paragraph_frag) = paragraph_frags[p_index] else {
+                    continue;
+                };
                 let (ox, oy) = paragraph_origins[p_index];
                 let specs = range.start as usize..range.start as usize + range.len as usize;
                 for spec in specs {
-                    let record = *atomic_records.get(spec).ok_or("atomic")?;
-                    let frag = frag_of
-                        .get(record as usize)
-                        .copied()
-                        .flatten()
-                        .ok_or("atomic")?;
+                    let Some(record) = atomic_records.get(spec).copied() else {
+                        continue;
+                    };
+                    let Some(frag) = frag_of.get(record as usize).copied().flatten() else {
+                        continue;
+                    };
                     if let Some(fragment) = ctx.fragments.get_mut(frag) {
                         fragment.border_rect.x -= ox;
                         fragment.border_rect.y -= oy;
@@ -355,34 +513,176 @@ fn record_margin(style: &BoxStyle, block: &BlockRecord, basis: f32) -> PhysicalE
     }
 }
 
-fn paragraph_space(doc: &Document, style: &BoxStyle, width: f32, height: f32) -> ConstraintSpace {
+fn paragraph_space(
+    doc: &Document,
+    style: &BoxStyle,
+    block: &BlockRecord,
+    edges: &ResolvedEdges,
+) -> ConstraintSpace {
     let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
-    ConstraintSpace::for_viewport(width, height, style.writing_mode, style.direction, quirks)
+    let width = content_width(edges, block.width);
+    let height =
+        (block.height - edges.border[0] - edges.border[2] - edges.padding[0] - edges.padding[2])
+            .max(0.0);
+    let mut space =
+        ConstraintSpace::for_viewport(width, height, style.writing_mode, style.direction, quirks);
+    space.available.inline = width;
+    space.available.block = height;
+    space.pct_inline = Some(width);
+    space.fixed_inline = Some(width);
+    space.pct_block = (!style.height.is_auto_sizing()).then_some(height);
+    space.fixed_block = None;
+    space.definite_block = false;
+    space.is_new_bfc = false;
+    space
 }
 
-fn write_leaves(
-    ctx: &mut LayoutCtx<'_>,
-    records: &Records,
-    leaves: &[(u32, BoxId, ConstraintSpace)],
-    frag_of: &[Option<FragmentId>],
-) -> Result<(), &'static str> {
-    for &(record, box_id, ref space) in leaves {
-        let block = records.blocks.get(record).ok_or("leaf")?;
-        let mut exclusions = ExclusionSpace::new();
-        let frag = ctx.layout_child(box_id, space, &mut exclusions);
-        ctx.oof_candidates.clear();
-        if let Some(fragment) = ctx.fragments.get_mut(frag) {
-            fragment.border_rect.x = block.x;
-            fragment.border_rect.y = block.y;
-        }
-        let parent = (block.parent != NO_RECORD)
-            .then(|| frag_of.get(block.parent as usize).copied().flatten())
-            .flatten();
-        if let Some(parent) = parent {
-            ctx.fragments.append_child(parent, frag);
-        }
+fn leaf_space_at(records: &Records, record: u32) -> Option<(BoxId, &ConstraintSpace)> {
+    let at = records
+        .leaf_spaces
+        .partition_point(|&(id, _, _)| id < record);
+    records
+        .leaf_spaces
+        .get(at)
+        .filter(|&&(id, _, _)| id == record)
+        .map(|&(_, box_id, ref space)| (box_id, space))
+}
+
+fn paragraph_overflow(records: &Records, paragraph: u32) -> Option<&ParagraphOverflow> {
+    let at = records
+        .paragraph_overflows
+        .partition_point(|overflow| overflow.paragraph < paragraph);
+    records
+        .paragraph_overflows
+        .get(at)
+        .filter(|overflow| overflow.paragraph == paragraph)
+}
+
+fn union(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = (a.x + a.width).max(b.x + b.width);
+    let bottom = (a.y + a.height).max(b.y + b.height);
+    PhysicalRect {
+        x,
+        y,
+        width: right - x,
+        height: bottom - y,
     }
-    Ok(())
+}
+
+fn block_overflow(
+    records: &Records,
+    list: &[u32],
+    block: &BlockRecord,
+    edges: &ResolvedEdges,
+    style: &BoxStyle,
+) -> (PhysicalRect, PhysicalSize) {
+    let mut ink = PhysicalRect {
+        x: 0.0,
+        y: 0.0,
+        width: block.width,
+        height: block.height,
+    };
+    let mut scroll = PhysicalSize {
+        width: block.width,
+        height: block.height,
+    };
+    let content_x = edges.border[3] + edges.padding[3];
+    let content_y = edges.border[0] + edges.padding[0];
+    let content_w = content_width(edges, block.width);
+    let left = style.text_indent.resolve_or_zero(Some(content_w)).min(0.0);
+    for &p_index in list {
+        let Some(para) = records.paragraphs.get(p_index) else {
+            continue;
+        };
+        ink = union(
+            ink,
+            PhysicalRect {
+                x: content_x + left,
+                y: para.y,
+                width: (content_w - left).max(0.0),
+                height: para.height,
+            },
+        );
+        let Some(overflow) = paragraph_overflow(records, p_index) else {
+            continue;
+        };
+        let delta = para.y - content_y;
+        for one in [overflow.scroll, overflow.ink] {
+            ink = union(
+                ink,
+                PhysicalRect {
+                    x: content_x + one.x,
+                    y: delta + one.y,
+                    width: one.width,
+                    height: one.height,
+                },
+            );
+        }
+        scroll.width = scroll
+            .width
+            .max(content_x + overflow.scroll.x + overflow.scroll.width);
+        scroll.height = scroll
+            .height
+            .max(delta + overflow.scroll.y + overflow.scroll.height);
+    }
+    (ink, scroll)
+}
+
+fn anon_overflow(
+    records: &Records,
+    paragraph: u32,
+    width: f32,
+    para: &ParagraphRecord,
+) -> (PhysicalRect, PhysicalSize) {
+    let mut ink = PhysicalRect {
+        x: 0.0,
+        y: 0.0,
+        width,
+        height: para.height,
+    };
+    let mut scroll = PhysicalSize {
+        width,
+        height: para.height,
+    };
+    let Some(overflow) = paragraph_overflow(records, paragraph) else {
+        return (ink, scroll);
+    };
+    for one in [overflow.scroll, overflow.ink] {
+        ink = union(ink, one);
+    }
+    scroll.width = scroll.width.max(overflow.scroll.x + overflow.scroll.width);
+    scroll.height = scroll
+        .height
+        .max(overflow.scroll.y + overflow.scroll.height);
+    (ink, scroll)
+}
+
+fn is_clean(doc: &Document) -> bool {
+    let damage = doc.damage();
+    (damage.is_empty() || damage == Damage::PAINT)
+        && doc.child_changes().is_none()
+        && doc.emptied_lists().is_some_and(|list| list.is_empty())
+        && !doc.has_unstyled_change()
+        && !doc.is_layout_dirty(doc.root())
+        && !doc.has_dirty_layout_descendants(doc.root())
+}
+
+fn escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn json_map(map: &std::collections::BTreeMap<String, usize>) -> String {
+    let mut out = String::from("{");
+    for (index, (key, value)) in map.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "\"{}\":{value}", escape(key));
+    }
+    out.push('}');
+    out
 }
 
 struct BoxWalk<'a> {
@@ -420,30 +720,77 @@ impl<'a> BoxWalk<'a> {
             next: boxes.root(),
         }
     }
+}
 
-    fn find_for(&mut self, block: &BlockRecord) -> Option<BoxId> {
-        while let Some(id) = self.next() {
-            let node = self.boxes.get(id)?;
-            let matches = if block.flags & (RECORD_BEFORE | RECORD_AFTER) != 0 {
-                let pseudo = if block.flags & RECORD_BEFORE != 0 {
-                    PseudoElement::Before
-                } else {
-                    PseudoElement::After
-                };
-                self.boxes
+fn box_contains_node(boxes: &BoxTree, root: BoxId, node: NodeId) -> bool {
+    let mut stack = vec![root];
+    let mut steps = 0usize;
+    while let Some(id) = stack.pop() {
+        steps += 1;
+        if steps > 4096 {
+            return false;
+        }
+        let Some(box_node) = boxes.get(id) else {
+            continue;
+        };
+        if box_node.node_id == Some(node) {
+            return true;
+        }
+        stack.extend(boxes.children(id));
+    }
+    false
+}
+
+fn mark_used(used: &mut [bool], id: BoxId) {
+    if let Some(slot) = used.get_mut(id.index() as usize) {
+        *slot = true;
+    }
+}
+
+fn find_box(
+    boxes: &BoxTree,
+    box_ids: &FxHashMap<NodeId, BoxId>,
+    box_of: &[Option<BoxId>],
+    used: &[bool],
+    block: &BlockRecord,
+) -> Option<BoxId> {
+    let parent = (block.parent != NO_RECORD)
+        .then(|| box_of.get(block.parent as usize).copied().flatten())
+        .flatten()
+        .or_else(|| boxes.root());
+    let free = |id: &BoxId| !used.get(id.index() as usize).copied().unwrap_or(false);
+    if block.flags & (RECORD_BEFORE | RECORD_AFTER) != 0 {
+        let pseudo = if block.flags & RECORD_BEFORE != 0 {
+            PseudoElement::Before
+        } else {
+            PseudoElement::After
+        };
+        let matches = |id: BoxId| {
+            free(&id)
+                && boxes
                     .pseudo_box(id)
                     .is_some_and(|source| source.origin == block.node && source.pseudo == pseudo)
-            } else if block.flags & RECORD_ANONYMOUS != 0 {
-                node.node_id.is_none()
-                    && node.kind == BoxKind::AnonymousBlock
-                    && self.boxes.pseudo_box(id).is_none()
-            } else {
-                node.node_id == Some(block.node)
-            };
-            if matches {
-                return Some(id);
-            }
-        }
-        None
+        };
+        return parent
+            .and_then(|parent| boxes.children(parent).find(|&id| matches(id)))
+            .or_else(|| BoxWalk::new(boxes).find(|&id| matches(id)));
     }
+    if block.flags & RECORD_ANONYMOUS != 0 {
+        let matches = |id: BoxId| {
+            free(&id)
+                && boxes
+                    .get(id)
+                    .is_some_and(|node| node.node_id.is_none() && boxes.pseudo_box(id).is_none())
+        };
+        return parent
+            .and_then(|parent| boxes.children(parent).find(|&id| matches(id)))
+            .or_else(|| BoxWalk::new(boxes).find(|&id| matches(id)));
+    }
+    if let Some(&id) = box_ids.get(&block.node) {
+        if free(&id) {
+            return Some(id);
+        }
+    }
+    BoxWalk::new(boxes)
+        .find(|&id| free(&id) && boxes.get(id).and_then(|node| node.node_id) == Some(block.node))
 }

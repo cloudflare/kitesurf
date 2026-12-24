@@ -126,7 +126,12 @@ impl Records {
         space: &ConstraintSpace,
     ) {
         let at = self.leaf_spaces.partition_point(|(r, _, _)| *r < record);
-        self.leaf_spaces.insert(at, (record, id, space.clone()));
+        let entry = (record, id, space.clone());
+        if self.leaf_spaces.get(at).is_some_and(|(r, _, _)| *r == record) {
+            self.leaf_spaces[at] = entry;
+        } else {
+            self.leaf_spaces.insert(at, entry);
+        }
     }
 
     pub(in crate::sweep) fn rollback(&mut self, mark: Mark) {

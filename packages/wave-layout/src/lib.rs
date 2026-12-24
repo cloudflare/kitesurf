@@ -164,7 +164,7 @@ pub struct LayoutEngine {
     /// Whether pages lay out with the old engine only. The sweep is on by default.
     record_layout_off: bool,
     /// Why the sweep refused the last page, when it did.
-    record_fallback: Option<&'static str>,
+    record_fallback: Option<String>,
 }
 
 /// What besides the fragments decides which text is near the screen. The size of the screen is not
