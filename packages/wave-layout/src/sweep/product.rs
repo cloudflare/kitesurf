@@ -4,21 +4,29 @@
 
 //! The product bridge: lay a page out with the sweep and write its fragments in record order.
 
+use std::sync::Arc;
+
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use style::selector_parser::PseudoElement;
+use wave_dom::element::ElementData;
+use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
 use super::dirty::{self, Marks};
+use super::flat;
 use super::island::{preorder, BoxIdentity, Islands, NodeBoxes, OldLayout};
 use super::kept::Kept;
 use super::probe::{marked_below, NodeLookup};
 use super::record::{
     BlockRecord, ParagraphOverflow, ParagraphRecord, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS,
-    RECORD_ATOMIC, RECORD_BEFORE, RECORD_ISLAND,
+    RECORD_ATOMIC, RECORD_BEFORE, RECORD_ISLAND, RECORD_POSITIONED,
 };
-use super::styles::{Styles, StylesCache};
+use super::styles::{
+    is_special, Role, Styles, StylesCache, STYLE_BFC, STYLE_BIDI, STYLE_FIRST, STYLE_MARKER,
+    STYLE_PLACES_ITEMS, STYLE_SCROLLS,
+};
 use super::update::{self, Outcome};
 use super::walk::{Records, State, Sweep};
 use super::width_store::WidthStore;
@@ -32,8 +40,11 @@ use crate::fragment::{Fragment, FragmentPayload, FragmentTree};
 use crate::geometry::{Direction, PhysicalEdges, PhysicalRect, PhysicalSize};
 use crate::restyle::LayoutInputs;
 use crate::round_grid::{self, LAYOUT_UNIT};
-use crate::style_extract::{BoxStyle, OverflowMode, PositionKind};
+use crate::style_extract::{extract_box_style, BoxStyle, DisplayMode, OverflowMode, PositionKind};
 use crate::{BoxId, FragmentId, LayoutEngine};
+
+/// Whether the sweep skips writing fragments, for readers that answer from the records.
+const SKIP_FRAGMENT_BRIDGE: bool = false;
 
 /// Buffers that `write_fragments` fills on each pass and keeps to avoid reallocating them.
 #[derive(Debug, Default)]
@@ -51,7 +62,7 @@ struct FragScratch {
     range_frags: Vec<Option<FragmentId>>,
     range_origins: Vec<(f32, f32)>,
     parents: Vec<FragmentId>,
-    rank: Vec<u32>,
+    has_child: Vec<bool>,
 }
 
 /// Clear `slots` and fill it with `len` copies of `value`, keeping its capacity.
@@ -77,6 +88,8 @@ pub(crate) struct RecordLayout {
     styles: Option<StylesCache>,
     /// Whether the document was in print media at the last layout.
     print_media: bool,
+    /// Whether the box tree holds only the leaves that the old engine lays out.
+    leaf_boxes: bool,
     scratch: FragScratch,
 }
 
@@ -138,6 +151,7 @@ impl LayoutEngine {
                 box_identity: layout.box_identity,
                 styles: None,
                 print_media: doc.is_print_media(),
+                leaf_boxes: layout.leaf_boxes,
                 scratch: FragScratch::default(),
             },
             None => RecordLayout {
@@ -151,9 +165,27 @@ impl LayoutEngine {
                 box_identity: None,
                 styles: None,
                 print_media: doc.is_print_media(),
+                leaf_boxes: false,
                 scratch: FragScratch::default(),
             },
         };
+        if self.boxes.root().is_none() {
+            // The sweep owns the block tree and needs boxes only for the leaves it hands out.
+            if !keep_box_ids || !layout.leaf_boxes || layout.box_ids.is_empty() {
+                self.boxes = BoxTree::new();
+                self.boxes.set_auto_skipped(self.auto_skipped.clone());
+                self.boxes.set_auto_sizes(self.auto_sizes.clone());
+                layout.box_ids.clear();
+                build_leaf_boxes(doc, text, &mut styles, &mut self.boxes, &mut layout.box_ids);
+            }
+            layout.leaf_boxes = true;
+        } else {
+            if !keep_box_ids {
+                layout.box_ids.refill(&self.boxes);
+            }
+            layout.leaf_boxes = false;
+        }
+        layout.box_identity = Some(BoxIdentity::of(&self.boxes, doc, generation));
         let mut since = since_for(
             doc,
             &mut styles,
@@ -164,10 +196,6 @@ impl LayoutEngine {
             layout.print_media,
         );
         layout.width_store.reset_stats();
-        if !keep_box_ids {
-            layout.box_ids.refill(&self.boxes);
-        }
-        layout.box_identity = Some(identity);
         let box_ids = &layout.box_ids;
         let old = OldLayout {
             boxes: &self.boxes,
@@ -213,17 +241,48 @@ impl LayoutEngine {
                 &mut layout.width_store,
             )?;
         }
-        let cache = if updated || !styles.has_stale() {
-            Some(styles.into_cache())
-        } else {
-            None
-        };
         layout.widths = finder.into_widths();
+        if SKIP_FRAGMENT_BRIDGE {
+            let cache = (updated || !styles.has_stale()).then(|| styles.into_cache());
+            if cache.is_none() {
+                layout.widths = WordWidths::default();
+            }
+            layout.styles = cache;
+            self.fragments.clear();
+            self.fragments.set_viewport(viewport);
+            self.first_line_sources.clear();
+            layout.scratch = scratch;
+            layout.print_media = doc.is_print_media();
+            layout.records = records;
+            self.records = Some(Box::new(layout));
+            return Ok(());
+        }
+        let boxes = &self.boxes;
+        map_blocks(boxes, &records, &layout.box_ids, &mut scratch)?;
+        prepare_paragraphs(&records, &mut scratch)?;
+        let mut missing: Vec<Option<Arc<BoxStyle>>> = vec![None; records.blocks.len() as usize];
+        fill_missing_styles(
+            doc,
+            &mut styles,
+            &records,
+            boxes,
+            &scratch.box_of,
+            &mut missing,
+        );
+        let cache = (updated || !styles.has_stale()).then(|| styles.into_cache());
         if cache.is_none() {
             layout.widths = WordWidths::default();
         }
         layout.styles = cache;
-        let root = self.write_fragments(doc, text, &records, viewport, box_ids, &mut scratch)?;
+        let root = self.write_fragments(
+            doc,
+            text,
+            &records,
+            viewport,
+            &layout.box_ids,
+            &mut scratch,
+            &missing,
+        )?;
         layout.scratch = scratch;
         layout.print_media = doc.is_print_media();
         layout.records = records;
@@ -281,10 +340,9 @@ impl LayoutEngine {
         viewport: PhysicalSize,
         box_ids: &NodeBoxes,
         scratch: &mut FragScratch,
+        missing: &[Option<Arc<BoxStyle>>],
     ) -> Result<FragmentId, String> {
         let boxes = &self.boxes;
-        map_blocks(boxes, records, box_ids, scratch)?;
-        prepare_paragraphs(records, scratch)?;
         let mut skip_until = 0u32;
         let mut root = None;
         {
@@ -349,22 +407,35 @@ impl LayoutEngine {
                     skip_until = block.end.max(id + 1);
                     continue;
                 }
-                let box_id = scratch.box_of[id as usize].ok_or_else(|| "box".to_string())?;
-                let node = boxes.get(box_id).ok_or_else(|| "box".to_string())?;
-                let style = boxes.style_by_id(node.style_id);
+                let box_id = scratch.box_of[id as usize];
+                let box_node = box_id.and_then(|id| boxes.get(id).map(|node| (id, node)));
+                let style: &BoxStyle = match box_node {
+                    Some((_, node)) => boxes.style_by_id(node.style_id),
+                    None => missing[id as usize]
+                        .as_deref()
+                        .ok_or_else(|| "style".to_string())?,
+                };
+                let node_id = box_node.and_then(|(_, node)| node.node_id).or_else(|| {
+                    (block.flags & (RECORD_ANONYMOUS | RECORD_BEFORE | RECORD_AFTER) == 0)
+                        .then_some(block.node)
+                });
+                let frag_box = box_id.unwrap_or(BoxId::NONE);
                 let parent_w = parent_width(block, &scratch.content_widths);
                 let cb_width = parent_w.unwrap_or(viewport.width);
                 let edges = resolve_edges(style, cb_width, style.writing_mode, style.direction);
                 scratch.content_widths[id as usize] = content_width(&edges, block.width);
                 let margin = record_margin(style, block, cb_width);
                 let mut rect = block.rect();
-                let split_node = boxes.split_block_node(box_id);
+                let split_node = box_id.and_then(|id| boxes.split_block_node(id));
                 if split_node.is_some() {
                     if let Some(width) = parent_w {
                         rect.width = width;
                     }
                 }
-                let is_inline = ctx.has_only_inline_children(box_id);
+                let is_inline = match box_node {
+                    Some((id, _)) => ctx.has_only_inline_children(id),
+                    None => !scratch.has_child[id as usize],
+                };
                 let list = paragraph_slice(&scratch.para_start, &scratch.para_list, id);
                 let para = list.first().and_then(|&p| records.paragraphs.get(p));
                 let payload = match para {
@@ -373,15 +444,19 @@ impl LayoutEngine {
                     },
                     _ => FragmentPayload::None,
                 };
+                let stacking = match box_node {
+                    Some((id, _)) => ctx.creates_stacking_context(id),
+                    None => style.creates_stacking_context(false),
+                };
                 let init = finished_block_init(
-                    box_id,
-                    node.node_id,
+                    frag_box,
+                    node_id,
                     rect,
                     edges.padding,
                     edges.border,
                     margin,
                     style,
-                    ctx.creates_stacking_context(box_id),
+                    stacking,
                     style.overflow_x != OverflowMode::Visible
                         || style.overflow_y != OverflowMode::Visible
                         || style.clips_paint_contain(),
@@ -392,18 +467,23 @@ impl LayoutEngine {
                 )
                 .payload(payload);
                 let frag = ctx.fragments.alloc_fragment(init);
-                ctx.apply_style_flags(box_id, frag);
+                match box_node {
+                    Some((id, _)) => ctx.apply_style_flags(id, frag),
+                    None => apply_block_style_flags(&mut ctx.fragments, doc, style, node_id, frag),
+                }
                 if let Some(inline_node) = split_node {
                     ctx.fragments.register_split_block(inline_node, frag);
                 }
                 scratch.frag_of[id as usize] = Some(frag);
                 scratch.parents.push(frag);
                 if style.position == PositionKind::Sticky {
-                    let content = PhysicalSize {
-                        width: content_width(&edges, block.width),
-                        height: block.height,
-                    };
-                    crate::fc::block::record_sticky(&mut ctx, box_id, frag, style, content);
+                    if let Some(id) = box_id {
+                        let content = PhysicalSize {
+                            width: content_width(&edges, block.width),
+                            height: block.height,
+                        };
+                        crate::fc::block::record_sticky(&mut ctx, id, frag, style, content);
+                    }
                 }
                 if block.flags & RECORD_ATOMIC != 0 {
                     // Attached to the paragraph fragment once it exists.
@@ -437,7 +517,7 @@ impl LayoutEngine {
                     continue;
                 }
                 emit_paragraph_fragments(
-                    &mut ctx, boxes, doc, records, scratch, id, box_id, style, block, &edges,
+                    &mut ctx, boxes, doc, records, scratch, id, frag_box, style, block, &edges,
                     cb_width, frag,
                 )?;
             }
@@ -465,7 +545,7 @@ impl LayoutEngine {
                 }
             }
             let root = root.ok_or_else(|| "root".to_string())?;
-            order_children(&mut ctx, boxes, scratch);
+            order_children(&mut ctx, scratch);
             return Ok(root);
         }
     }
@@ -479,7 +559,7 @@ fn map_blocks(
     scratch: &mut FragScratch,
 ) -> Result<(), String> {
     scratch.splits.clear();
-    for id in BoxWalk::new(boxes) {
+    for id in all_boxes(boxes) {
         if let Some(node) = boxes.split_block_node(id) {
             scratch.splits.entry(node).or_insert(id);
         }
@@ -521,7 +601,10 @@ fn map_blocks(
                     skip_boxes = block.end.max(id + 1);
                     continue;
                 }
-                return Err("box".to_string());
+                if block.flags & (RECORD_ISLAND | RECORD_ATOMIC) != 0 {
+                    return Err("box".to_string());
+                }
+                continue;
             }
         };
         mark_used(&mut scratch.used, found);
@@ -566,6 +649,19 @@ fn prepare_paragraphs(records: &Records, scratch: &mut FragScratch) -> Result<()
     );
     if scratch.atomic_records.len() != records.atomics.len() {
         return Err("atomic".to_string());
+    }
+    reset(&mut scratch.has_child, block_count, false);
+    let mut prev: Option<u32> = None;
+    for (id, block) in records.blocks.live() {
+        if let Some(parent) = prev {
+            if block.parent == parent {
+                if block.flags & (RECORD_ATOMIC | RECORD_POSITIONED) != 0 {
+                    continue;
+                }
+                scratch.has_child[parent as usize] = true;
+            }
+        }
+        prev = Some(id);
     }
     reset(&mut scratch.frag_of, block_count, None);
     reset(&mut scratch.content_widths, block_count, 0.0);
@@ -663,7 +759,11 @@ fn emit_paragraph_fragments(
             line_count: para.lines,
         });
         let afrag = ctx.fragments.alloc_fragment(init);
-        ctx.apply_style_flags(anon_box, afrag);
+        if boxes.get(anon_box).is_some() {
+            ctx.apply_style_flags(anon_box, afrag);
+        } else {
+            apply_block_style_flags(&mut ctx.fragments, doc, anon_style, anon_node, afrag);
+        }
         let space = paragraph_space(doc, style, block, cb_width, edges);
         ctx.fragments
             .keep_evicted_layout(afrag, &space, para.height);
@@ -688,13 +788,9 @@ fn emit_paragraph_fragments(
     Ok(())
 }
 
-/// Order each parent's fragments by positioning and box preorder.
+/// Order each parent's fragments by positioning and the order they were written.
 #[inline(never)]
-fn order_children(ctx: &mut LayoutCtx<'_>, boxes: &BoxTree, scratch: &mut FragScratch) {
-    reset(&mut scratch.rank, boxes.len(), 0);
-    for (index, id) in BoxWalk::new(boxes).enumerate() {
-        scratch.rank[id.index() as usize] = index as u32;
-    }
+fn order_children(ctx: &mut LayoutCtx<'_>, scratch: &mut FragScratch) {
     let mut children: SmallVec<[FragmentId; 8]> = SmallVec::new();
     for parent in scratch.parents.iter().copied() {
         children.clear();
@@ -702,14 +798,7 @@ fn order_children(ctx: &mut LayoutCtx<'_>, boxes: &BoxTree, scratch: &mut FragSc
         children.sort_by_key(|&child| {
             let fragment = ctx.fragments.get(child);
             let positioned = fragment.is_some_and(Fragment::is_positioned);
-            let rank = fragment.map_or(u32::MAX, |fragment| {
-                scratch
-                    .rank
-                    .get(fragment.box_id.index() as usize)
-                    .copied()
-                    .unwrap_or(u32::MAX)
-            });
-            (positioned, rank)
+            (positioned, child.index())
         });
         ctx.fragments.set_children(parent, &children);
     }
@@ -1067,41 +1156,8 @@ pub(super) fn push_number(out: &mut String, value: usize) {
     }
 }
 
-struct BoxWalk<'a> {
-    boxes: &'a BoxTree,
-    next: Option<BoxId>,
-}
-
-impl Iterator for BoxWalk<'_> {
-    type Item = BoxId;
-
-    fn next(&mut self) -> Option<BoxId> {
-        let id = self.next?;
-        let node = self.boxes.get(id)?;
-        self.next = match node.first_child {
-            Some(child) => Some(child),
-            None => {
-                let mut current = id;
-                loop {
-                    let node = self.boxes.get(current)?;
-                    if let Some(sibling) = node.next_sibling {
-                        break Some(sibling);
-                    }
-                    current = node.parent?;
-                }
-            }
-        };
-        Some(id)
-    }
-}
-
-impl<'a> BoxWalk<'a> {
-    fn new(boxes: &'a BoxTree) -> Self {
-        Self {
-            boxes,
-            next: boxes.root(),
-        }
-    }
+fn all_boxes(boxes: &BoxTree) -> impl Iterator<Item = BoxId> + '_ {
+    (0..boxes.len() as u32).filter_map(BoxId::from_index)
 }
 
 fn box_contains_node(boxes: &BoxTree, root: BoxId, node: NodeId) -> bool {
@@ -1195,7 +1251,7 @@ fn find_box(
         };
         return parent
             .and_then(|parent| boxes.children(parent).find(|&id| matches(id)))
-            .or_else(|| BoxWalk::new(boxes).find(|&id| matches(id)));
+            .or_else(|| all_boxes(boxes).find(|&id| matches(id)));
     }
     if block.flags & RECORD_ANONYMOUS != 0 {
         let matches = |id: BoxId| {
@@ -1206,7 +1262,7 @@ fn find_box(
         };
         return parent
             .and_then(|parent| boxes.children(parent).find(|&id| matches(id)))
-            .or_else(|| BoxWalk::new(boxes).find(|&id| matches(id)));
+            .or_else(|| all_boxes(boxes).find(|&id| matches(id)));
     }
     if let Some(id) = splits.get(&block.node).copied().filter(free) {
         return Some(id);
@@ -1216,6 +1272,169 @@ fn find_box(
             return Some(id);
         }
     }
-    BoxWalk::new(boxes)
+    all_boxes(boxes)
         .find(|&id| free(&id) && boxes.get(id).and_then(|node| node.node_id) == Some(block.node))
+}
+
+/// Build box subtrees only for the nodes that the sweep hands to the old engine.
+fn build_leaf_boxes(
+    doc: &Document,
+    text: &mut TextContext,
+    styles: &mut Styles<'_>,
+    boxes: &mut BoxTree,
+    box_ids: &mut NodeBoxes,
+) {
+    let mut candidates: Vec<(u32, NodeId)> = Vec::new();
+    for (node, _) in doc.iter_nodes() {
+        let Some(el) = doc.element(node) else {
+            continue;
+        };
+        if !leaf_candidate(doc, styles, el, node) {
+            continue;
+        }
+        let depth = std::iter::successors(flat_parent(doc, node), |&node| flat_parent(doc, node))
+            .count() as u32;
+        candidates.push((depth, node));
+    }
+    candidates.sort_unstable_by_key(|&(depth, _)| depth);
+    for (_, node) in candidates {
+        if box_ids.get(node).is_some() {
+            continue;
+        }
+        if let Some(root) = boxes.build_subtree(doc, node, text) {
+            box_ids.insert_subtree(boxes, root);
+        }
+    }
+}
+
+/// Whether the old engine lays out the box of this element as a leaf of the sweep.
+fn leaf_candidate(doc: &Document, styles: &mut Styles<'_>, el: &ElementData, node: NodeId) -> bool {
+    let Some(style_id) = styles.of(el) else {
+        return false;
+    };
+    let (role, flags, display) = {
+        let entry = styles.get(style_id);
+        (entry.role, entry.flags, entry.style.display)
+    };
+    match role {
+        Role::Island | Role::OutOfFlow | Role::Float => true,
+        Role::Inline => is_special(el) || display != DisplayMode::Inline,
+        Role::Block => {
+            flags
+                & (STYLE_PLACES_ITEMS
+                    | STYLE_MARKER
+                    | STYLE_BFC
+                    | STYLE_SCROLLS
+                    | STYLE_FIRST
+                    | STYLE_BIDI)
+                != 0
+                || flat::is_details_island(doc, node)
+                || flat::is_closed(doc, node)
+                || [PseudoElement::Before, PseudoElement::After]
+                    .into_iter()
+                    .any(|pseudo| {
+                        matches!(
+                            styles.pseudo_of(style_id, node, pseudo),
+                            Some(Role::Block | Role::Island)
+                        )
+                    })
+        }
+        _ => false,
+    }
+}
+
+/// Styles for the blocks whose records have no box in the leaf-only box tree.
+fn fill_missing_styles(
+    doc: &Document,
+    styles: &mut Styles<'_>,
+    records: &Records,
+    boxes: &BoxTree,
+    box_of: &[Option<BoxId>],
+    missing: &mut [Option<Arc<BoxStyle>>],
+) {
+    for (id, block) in records.blocks.live() {
+        if box_of.get(id as usize).copied().flatten().is_some() {
+            continue;
+        }
+        if block.flags & (RECORD_BEFORE | RECORD_AFTER) != 0 {
+            let pseudo = if block.flags & RECORD_BEFORE != 0 {
+                PseudoElement::Before
+            } else {
+                PseudoElement::After
+            };
+            if let Some(computed) = doc.probe_pseudo_style(block.node, pseudo) {
+                missing[id as usize] = Some(Arc::new(extract_box_style(&computed)));
+            }
+            continue;
+        }
+        let anonymous = block.flags & RECORD_ANONYMOUS != 0;
+        let text =
+            !anonymous && doc.element(block.node).is_none() && doc.text(block.node).is_some();
+        if anonymous || text {
+            let parent = block.parent;
+            let parent_style = match box_of.get(parent as usize).copied().flatten() {
+                Some(box_id) => boxes
+                    .get(box_id)
+                    .map(|node| Arc::new(boxes.style_by_id(node.style_id).clone())),
+                None => missing.get(parent as usize).and_then(|style| style.clone()),
+            };
+            let Some(parent) = parent_style else {
+                continue;
+            };
+            let style = if anonymous {
+                BoxStyle::inherited_for_anonymous(&parent, DisplayMode::Block)
+            } else {
+                super::generated::inline_text_style(&parent)
+            };
+            missing[id as usize] = Some(Arc::new(style));
+            continue;
+        }
+        if let Some(el) = doc.element(block.node) {
+            if let Some(style) = styles.of(el) {
+                missing[id as usize] = Some(styles.get(style).style.clone());
+            }
+        }
+    }
+}
+
+/// Style flags of a block fragment whose block has no box in the box tree.
+fn apply_block_style_flags(
+    fragments: &mut FragmentTree,
+    doc: &Document,
+    style: &BoxStyle,
+    node_id: Option<NodeId>,
+    frag: FragmentId,
+) {
+    if style.has_transform() {
+        if let Some(fragment) = fragments.get(frag) {
+            style.resolve_deferred_transform(
+                fragment.border_rect.width,
+                fragment.border_rect.height,
+            );
+        }
+        if !style.display.is_ruby_part() {
+            let origin = style.transform_origin_pct();
+            fragments.set_transform(frag, style.transform(), origin);
+            fragments.set_perspective_transform(frag, style.transform_perspective(), origin);
+        }
+    } else if !style.display.is_ruby_part() {
+        if fragments.has_transforms() {
+            fragments.set_transform(frag, None, [0.5, 0.5]);
+        }
+        if fragments.has_perspective() {
+            fragments.set_perspective_transform(frag, None, [0.5, 0.5]);
+        }
+    }
+    let el = node_id.and_then(|id| doc.element(id));
+    let is_root_element = el.is_some_and(|el| &*el.local_name == "html");
+    let is_body = el.is_some_and(|el| &*el.local_name == "body");
+    let fixed = style.position == PositionKind::Fixed;
+    if let Some(fragment) = fragments.get_mut(frag) {
+        fragment.set_visibility_hidden(style.visibility_hidden());
+        fragment.set_pointer_events_none(style.pointer_events_none());
+        fragment.set_skips_contents(style.skips_contents());
+        fragment.set_offset_root(fixed || is_root_element || is_body);
+        fragment.set_is_body(is_body);
+        fragment.set_fixed_position(fixed);
+    }
 }

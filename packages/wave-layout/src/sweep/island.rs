@@ -206,6 +206,23 @@ impl NodeBoxes {
         self.slots.get(node.index() as usize).copied().flatten()
     }
 
+    pub(super) fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Fill the map with the nodes of one subtree, which keeps the rest of the map as it is.
+    pub(super) fn insert_subtree(&mut self, boxes: &BoxTree, root: BoxId) {
+        for id in preorder(boxes, root) {
+            if let Some(node_id) = boxes.get(id).and_then(|node| node.node_id) {
+                self.insert_if_vacant(node_id, id);
+            }
+        }
+    }
+
     pub(super) fn insert_if_vacant(&mut self, node: NodeId, id: BoxId) {
         let slot = node.index() as usize;
         if let Some(entry) = self.slots.get_mut(slot) {

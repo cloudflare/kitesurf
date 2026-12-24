@@ -73,6 +73,9 @@ const _: () = assert!(size_of::<LayoutCacheEntry>() == 24);
 pub struct BoxId(NonZeroU32);
 
 impl BoxId {
+    /// The id of a fragment whose block has no box in the box tree.
+    pub(crate) const NONE: Self = Self(NonZeroU32::MAX);
+
     /// Build an id from a zero-based arena index.
     pub fn from_index(index: u32) -> Option<Self> {
         index.checked_add(1).and_then(NonZeroU32::new).map(Self)
@@ -786,22 +789,24 @@ impl LayoutEngine {
             needs_boxes = !self.restyle_boxes(doc, &dirty, &text.fonts, auto_changed);
         }
         let use_records = !self.record_layout_off && !auto_in_place;
-        if needs_boxes {
+        if needs_boxes && !use_records {
             reuse_allowed = self.rebuild_boxes(
                 doc,
                 text,
                 metadata_changed,
                 reuse_allowed,
                 &mut prev_fragments,
-                use_records,
+                false,
             );
         }
-        let uses_anchors = self.boxes.uses_anchors();
-        let mut anchors = uses_anchors.then(|| AnchorMap::build(Some(doc), &self.boxes));
-        let lacks_anchors = anchors.as_ref().is_some_and(AnchorMap::is_cut);
-        if lacks_anchors {
+        if use_records
+            && self.boxes.root().is_some()
+            && self.records.is_none()
+            && self.record_fallback.is_none()
+        {
+            // The sweep keeps boxes only for the leaves that the old engine lays out.
+            self.boxes = BoxTree::new();
             reuse_allowed = false;
-            self.cache.clear();
         }
         if reuse_allowed {
             prev_fragments.index_for_copies();
@@ -814,12 +819,6 @@ impl LayoutEngine {
         self.last_font_generation = font_generation;
         self.cache_hits = 0;
         self.cache_misses = 0;
-        let Some(root_box) = self.boxes.root() else {
-            self.has_laid_out = true;
-            self.last_viewport = viewport_key;
-            self.last_quirks = quirks;
-            return &self.fragments;
-        };
         // The sweep lays out the whole page from its records, so it cannot reuse the cached
         // subtrees that an in-place `auto` change just kept.
         if use_records {
@@ -849,11 +848,35 @@ impl LayoutEngine {
                     self.record_fallback = Some(reason);
                     self.records = None;
                     self.fragments.clear();
+                    // The old engine needs the full box tree that the sweep left out.
+                    if self.boxes.root().is_none() || needs_boxes {
+                        reuse_allowed = self.rebuild_boxes(
+                            doc,
+                            text,
+                            metadata_changed,
+                            false,
+                            &mut prev_fragments,
+                            false,
+                        );
+                    }
                 }
             }
         } else {
             self.records = None;
         }
+        let uses_anchors = self.boxes.uses_anchors();
+        let mut anchors = uses_anchors.then(|| AnchorMap::build(Some(doc), &self.boxes));
+        let lacks_anchors = anchors.as_ref().is_some_and(AnchorMap::is_cut);
+        if lacks_anchors {
+            reuse_allowed = false;
+            self.cache.clear();
+        }
+        let Some(root_box) = self.boxes.root() else {
+            self.has_laid_out = true;
+            self.last_viewport = viewport_key;
+            self.last_quirks = quirks;
+            return &self.fragments;
+        };
         self.layout_pass_old(OldPass {
             doc,
             text,
