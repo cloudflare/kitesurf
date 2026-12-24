@@ -693,6 +693,201 @@ fn chunked_text_builder_try_reserve_rejects_past_max() {
 }
 
 #[test]
+fn staging_text_builder_boundaries_ascii_and_latin1() {
+    let mut arena = StringArena::new();
+    for total in 0..=66 {
+        let mut builder = TextBuilder::default();
+        let mut expected = Vec::new();
+        let mut size = 1usize;
+        while expected.len() < total {
+            let take = size.min(total - expected.len());
+            let bytes = (0..take)
+                .map(|i| b'a' + ((expected.len() + i) % 26) as u8)
+                .collect::<Vec<u8>>();
+            builder.push_latin1(&bytes);
+            expected.extend_from_slice(&bytes);
+            size = size % 9 + 1;
+        }
+        assert_eq!(builder.len(), total);
+        let id = builder.finish(&mut arena);
+        assert!(arena.is_ascii(id));
+        if total == 0 {
+            assert_eq!(id, StringId::EMPTY);
+        }
+        if total == 1 {
+            assert_eq!(id, StringId(1 + u32::from(expected[0])));
+        }
+        if total == 29 {
+            assert!(matches!(
+                arena.get(id).map(|data| &data.kind),
+                Some(StringKind::Ascii(_))
+            ));
+        }
+        assert_eq!(arena.latin1_bytes(id).as_deref(), Some(expected.as_slice()));
+    }
+    let staged_bytes = (0..29).map(|i| b'a' + (i % 26) as u8).collect::<Vec<_>>();
+    let mut staged = TextBuilder::default();
+    staged.push_latin1(&staged_bytes);
+    match staged.as_text() {
+        Text::Latin1(bytes) => assert_eq!(bytes, staged_bytes.as_slice()),
+        Text::Utf16(_) => panic!("expected latin1"),
+    }
+
+    let mut short = TextBuilder::default();
+    short.push_latin1(b"ab\xc3\xa9");
+    let id = short.finish(&mut arena);
+    assert!(!arena.is_ascii(id));
+    assert_eq!(arena.code_units(id), vec![0x61, 0x62, 0xC3, 0xA9]);
+
+    let mut medium = TextBuilder::default();
+    medium.push_latin1(b"0123456789\xc3\xa9");
+    let id = medium.finish(&mut arena);
+    assert!(!arena.is_ascii(id));
+    let mut expected = b"0123456789".map(u16::from).to_vec();
+    expected.extend([0xC3, 0xA9]);
+    assert_eq!(arena.code_units(id), expected);
+
+    let mut block = [b'a'; 64];
+    block[63] = 0xE9;
+    let mut past_staging = TextBuilder::default();
+    past_staging.push_latin1(&[b'a'; 64]);
+    past_staging.push_latin1(&block);
+    let id = past_staging.finish(&mut arena);
+    assert!(!arena.is_ascii(id));
+    let mut expected = vec![u16::from(b'a'); 64];
+    expected.extend(block.iter().map(|&byte| u16::from(byte)));
+    assert_eq!(arena.code_units(id), expected);
+
+    let mut truncated = TextBuilder::default();
+    truncated.push_latin1(b"hello world 12345");
+    truncated.push_byte(0xE9);
+    truncated.truncate(17);
+    let id = truncated.finish(&mut arena);
+    assert!(arena.is_ascii(id));
+    assert_eq!(arena.to_rust_string_lossy(id), "hello world 12345");
+
+    let mut widened = TextBuilder::default();
+    widened.push_latin1(b"0123456789");
+    widened.push_text(Text::Utf16(&[0x20AC]));
+    widened.push_byte(b'!');
+    widened.push_latin1(b"ok");
+    let id = widened.finish(&mut arena);
+    assert!(arena.is_utf16(id));
+    let mut expected = b"0123456789".map(u16::from).to_vec();
+    expected.extend([0x20AC, u16::from(b'!'), u16::from(b'o'), u16::from(b'k')]);
+    assert_eq!(arena.code_units(id), expected);
+
+    let total = CHUNK_BYTES + 100;
+    let mut chunked = TextBuilder::default();
+    let mut expected = Vec::with_capacity(total);
+    while expected.len() < total {
+        let take = 13.min(total - expected.len());
+        let chunk = vec![b'q'; take];
+        chunked.push_latin1(&chunk);
+        expected.extend_from_slice(&chunk);
+    }
+    let id = chunked.finish(&mut arena);
+    assert!(!is_flat(&arena, id));
+    assert!(arena.is_ascii(id));
+    assert_eq!(arena.latin1_bytes(id).as_deref(), Some(expected.as_slice()));
+}
+
+#[test]
+fn join_add_fast_handles_medium_f64_and_shallow_ropes() {
+    let mut arena = StringArena::new();
+    let base = arena.intern_latin1(b"xxSLICEyy");
+    let slice = arena.slice(base, 2, 5);
+    let chunk = arena.adopt_latin1_chunk(vec![b'k'; 20], true);
+    let left = arena.intern_latin1(b"left-");
+    let right = arena.intern_latin1(b"right");
+    let rope = arena.rope(left, right);
+    let parts = [
+        Value::from_string(slice),
+        Value::from_string(chunk),
+        Value::from_string(rope),
+        Value::from_f64(12.5),
+        Value::from_f64(-0.0),
+        Value::from_f64(f64::NAN),
+        Value::from_i32(-42),
+    ];
+    let id = arena.join_add_fast(&parts).expect("joined");
+    assert_eq!(
+        arena.to_rust_string_lossy(id),
+        concat!(
+            "SLICE",
+            "kkkkkkkkkkkkkkkkkkkk",
+            "left-right",
+            "12.5",
+            "0",
+            "NaN",
+            "-42"
+        )
+    );
+    assert_eq!(arena.scratch.len(), SHORT_TEMPLATE);
+
+    let non_ascii = arena.intern_latin1(b"\xc3\xa9");
+    let id = arena
+        .join_add_fast(&[Value::from_string(non_ascii)])
+        .expect("non-ascii");
+    assert_eq!(arena.code_units(id), vec![0xC3, 0xA9]);
+    assert_eq!(arena.scratch.len(), SHORT_TEMPLATE);
+
+    let a = arena.intern_latin1(b"ab");
+    let b = arena.intern_latin1(b"cd");
+    let c = arena.intern_latin1(b"ef");
+    let shallow = arena.rope(a, b);
+    let deep = arena.rope(shallow, c);
+    let id = arena
+        .join_add_fast(&[Value::from_string(deep)])
+        .expect("deep rope");
+    assert_eq!(arena.to_rust_string_lossy(id), "abcdef");
+    assert_eq!(arena.scratch.len(), SHORT_TEMPLATE);
+
+    let x = arena.intern_latin1(&[b'x'; 140]);
+    let plus = arena.intern_latin1(b"+");
+    let y = arena.intern_latin1(&[b'y'; 140]);
+    let long_parts = [
+        Value::from_string(x),
+        Value::from_string(plus),
+        Value::from_string(y),
+    ];
+    let id = arena.join_add_fast(&long_parts).expect("over 256");
+    assert_eq!(
+        arena.to_rust_string_lossy(id),
+        format!("{}+{}", "x".repeat(140), "y".repeat(140))
+    );
+    assert_eq!(arena.scratch.len(), SHORT_TEMPLATE);
+
+    let source = r#"(function () {
+        const prefix = "http://example.com/tag/";
+        const slug = "long-tag-name-here";
+        const url = prefix + slug;
+        const pop = 12.5;
+        const row = ' <a href="' + url + '" style="font-size: ' + pop
+            + 'px; color: rgb(120, 0, 255)">' + slug + '</a> \n';
+        const edge = "a:" + (-0) + ":" + NaN + ":" + Infinity + ":" + (-Infinity)
+            + ":" + true + ":" + null + ":" + undefined;
+        const nonAscii = "caf\u00e9" + "-" + pop + "-" + url;
+        const over256 = "x".repeat(140) + "+" + "y".repeat(140);
+        let calls = 0;
+        const obj = { valueOf() { calls++; return "V"; } };
+        const withObj = "p" + obj + "q";
+        return [row.length, row, edge, nonAscii, over256.length, withObj, calls].join("|");
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).as_deref(),
+        Ok(concat!(
+            "128| <a href=\"http://example.com/tag/long-tag-name-here\" ",
+            "style=\"font-size: 12.5px; color: rgb(120, 0, 255)\">",
+            "long-tag-name-here</a> \n|",
+            "a:0:NaN:Infinity:-Infinity:true:null:undefined|",
+            "caf\u{e9}-12.5-http://example.com/tag/long-tag-name-here|",
+            "281|pVq|1"
+        ))
+    );
+}
+
+#[test]
 fn json_stringify_and_parse_round_trip_past_chunk_bytes() {
     let source = r#"
         (function () {

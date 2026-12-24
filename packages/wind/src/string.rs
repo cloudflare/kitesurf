@@ -195,6 +195,7 @@ pub struct StringArena {
     literals: FxHashMap<u32, StringId>,
     short_cache: short_cache::ShortCacheSlot,
     last_indexed_rope: (StringId, u32),
+    pub(super) scratch: Vec<u8>,
     /// See `Heap::call_limit`. It is here because strings are created without the heap, and some
     /// programs create nothing else.
     pub(crate) call_limit: usize,

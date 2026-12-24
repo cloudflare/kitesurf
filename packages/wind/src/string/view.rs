@@ -108,6 +108,7 @@ impl StringArena {
             buffers: Vec::new(),
             buffer_free: Vec::new(),
             last_indexed_rope: (StringId::EMPTY, 0),
+            scratch: Vec::new(),
             unswept: None,
         }
     }
@@ -223,11 +224,27 @@ impl StringArena {
                 .shared_text(*start)
                 .and_then(|text| text.get(range))
                 .map(Stored::Ascii),
-            StringKind::Latin1(bytes) => bytes.get(range).map(Stored::Latin1),
+            StringKind::Latin1(bytes) => bytes.get(range).map(|slice| {
+                if data.traits.is_ascii()
+                    && let Ok(text) = core::str::from_utf8(slice)
+                {
+                    Stored::Ascii(text)
+                } else {
+                    Stored::Latin1(slice)
+                }
+            }),
             StringKind::Slice { parent, start, .. } if *parent == super::BUFFER_PARENT => self
                 .buffer_bytes(*start)
                 .and_then(|bytes| bytes.get(range))
-                .map(Stored::Latin1),
+                .map(|slice| {
+                    if data.traits.is_ascii()
+                        && let Ok(text) = core::str::from_utf8(slice)
+                    {
+                        Stored::Ascii(text)
+                    } else {
+                        Stored::Latin1(slice)
+                    }
+                }),
             StringKind::Utf16(units) => units.get(range).map(Stored::Utf16),
             StringKind::Slice { .. } | StringKind::Rope { .. } => None,
         };
@@ -528,5 +545,40 @@ mod tests {
         assert_eq!(latin1(&mut arena, narrow), None);
         assert_eq!(arena.code_units(narrow), [0x61, 0x62]);
         assert_eq!(arena.as_latin1(narrow), Some(&b"ab"[..]));
+    }
+
+    #[test]
+    fn stored_keeps_ascii_latin1_and_buffer_without_widening() {
+        let mut arena = StringArena::new();
+        let chunk = arena.adopt_latin1_chunk(vec![b'a'; CACHED_LENGTH], true);
+        assert_eq!(
+            text(&mut arena, chunk, false),
+            (true, vec![u16::from(b'a'); CACHED_LENGTH])
+        );
+        assert!(arena.view.units.is_empty());
+
+        let mut buf = arena.intern_str("0123456789ab");
+        for _ in 0..120 {
+            buf = arena
+                .concat(buf, StringId(1 + u32::from(b'x')))
+                .expect("append");
+        }
+        assert_eq!(arena.len(buf), 132);
+        assert!(!arena.buffers.is_empty());
+        assert!(text(&mut arena, buf, false).0);
+        assert!(arena.view.units.is_empty());
+
+        let latin = arena.intern_latin1(&[0xE9]);
+        let non_ascii = arena.concat(buf, latin).expect("non-ascii append");
+        let (ascii, units) = text(&mut arena, non_ascii, false);
+        assert!(!ascii);
+        assert_eq!(units.last(), Some(&0xE9));
+        let units = text(&mut arena, buf, false).1;
+        assert_eq!(units.len(), 132);
+        assert_eq!(units.last(), Some(&u16::from(b'x')));
+
+        let encoded = arena.intern_latin1(b"\xc3\xa9");
+        assert!(!arena.is_ascii(encoded));
+        assert_eq!(text(&mut arena, encoded, false), (false, vec![0xC3, 0xA9]));
     }
 }
