@@ -70,11 +70,19 @@ impl Sweep<'_, '_> {
     }
 
     // The box tree gives identity and sibling order only, never geometry from the final page.
-    fn run_box(&mut self, parent: BoxId, first: Option<NodeId>) -> Option<BoxId> {
+    fn run_box(
+        &mut self,
+        parent: BoxId,
+        first: Option<NodeId>,
+        stop: Option<BoxId>,
+    ) -> Option<BoxId> {
         let boxes = self.islands.layout.boxes;
         let open = self.work.open.last_mut()?;
         let mut next = open.next_run.or(boxes.get(parent)?.first_child);
         while let Some(id) = next {
+            if Some(id) == stop {
+                break;
+            }
             let node = boxes.get(id)?;
             next = node.next_sibling;
             if node.kind != BoxKind::AnonymousBlock {
@@ -531,6 +539,7 @@ impl Sweep<'_, '_> {
         first: Option<NodeId>,
         all: bool,
         why: Reason,
+        stop: Option<BoxId>,
     ) -> Option<Island> {
         if matches!(why, Reason::Float | Reason::Floated) {
             return None;
@@ -549,7 +558,7 @@ impl Sweep<'_, '_> {
         } else if all {
             self.live_flow(index - 1, id, why, record)
         } else {
-            let run = self.run_box(id, first)?;
+            let run = self.run_box(id, first, stop)?;
             self.live_flow(index, run, why, record)
         }
     }

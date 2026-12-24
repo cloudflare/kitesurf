@@ -24,7 +24,7 @@ use super::kept::Kept;
 use super::lines::{AtomicRange, ExclusionRange};
 use super::record::{
     BlockRecord, Chunks, CounterPieces, ParagraphOverflow, ParagraphRecord, PositionedRecord,
-    RecordList, NO_BASELINE, NO_RECORD, RECORD_FLOATS_IN, RECORD_THROUGH,
+    RecordList, NO_BASELINE, NO_RECORD, RECORD_ANONYMOUS, RECORD_FLOATS_IN, RECORD_THROUGH,
 };
 use super::styles::{
     share_strut, Role, Styles, STYLE_BFC, STYLE_CLEARS, STYLE_MARKER, STYLE_PLACES_ITEMS,
@@ -162,6 +162,10 @@ pub(super) struct Sweep<'a, 'r> {
     pub(super) kept: Option<&'r mut Kept>,
     pub(super) marks: Option<&'r Marks>,
     pub(super) root_width: Option<f32>,
+    /// The host and record of the anonymous block that holds the blocks of a split inline.
+    pub(super) open_wrap: Option<(u32, u32)>,
+    /// The split wrapper of each open block, by its record.
+    split_wraps: Vec<(u32, u32)>,
 }
 
 impl<'a, 'r> Sweep<'a, 'r> {
@@ -199,6 +203,8 @@ impl<'a, 'r> Sweep<'a, 'r> {
             kept: None,
             marks: None,
             root_width: None,
+            open_wrap: None,
+            split_wraps: Vec::new(),
             state,
         }
     }
@@ -266,6 +272,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
             let entry = self.styles.get(style);
             (entry.role, entry.flat)
         });
+        if role != Role::Block {
+            self.open_wrap = None;
+        }
         if role == Role::Inline {
             self.lines(top, Some(node), false);
             return;
@@ -296,12 +305,38 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 self.cut_for(top, Reason::Marker);
             }
             (Role::Block, Some(style)) => {
-                let parent = self.styles.get(self.state.frames[top].style);
+                let places =
+                    self.styles.get(self.state.frames[top].style).flags & STYLE_PLACES_ITEMS != 0;
                 self.state.frames[top].flags |= FRAME_HAS_BLOCKS;
-                if parent.flags & STYLE_PLACES_ITEMS != 0 || is_details_island {
+                if places || is_details_island {
                     self.island(top, node, style);
                 } else {
+                    let frame_style = self.state.frames[top].style;
+                    let in_inline = matches!(
+                        self.split_chain(container, node, frame_style),
+                        Ok(chain) if !chain.is_empty()
+                    );
+                    let host = self.state.frames[top].record;
+                    let wrap = if in_inline {
+                        Some(match self.open_wrap {
+                            Some((h, w)) if h == host => w,
+                            _ => self.new_split_wrapper(host, node),
+                        })
+                    } else {
+                        self.open_wrap = None;
+                        None
+                    };
                     self.open(node, style, false);
+                    let index = self.state.frames.len() - 1;
+                    let record = self.state.frames[index].record;
+                    let len = self.records.blocks.len();
+                    self.split_wraps.retain(|&(r, _)| r < len && r != record);
+                    if let Some(w) = wrap {
+                        if let Some(root) = self.records.blocks.get_mut(record) {
+                            root.parent = w;
+                        }
+                        self.split_wraps.push((record, w));
+                    }
                 }
             }
             (Role::Island, Some(style)) => {
@@ -566,9 +601,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
             )
         });
         self.state.floats.push(floats);
-        if self.depth != 0 {
-            self.enter_leaf_scope();
-        }
+        self.enter_leaf_scope();
         depth as usize
     }
 
@@ -590,7 +623,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 let next = self.state.frames[index].next;
                 self.lines(index, next, true);
             }
-            Some(Role::Block | Role::Island) if self.depth != 0 => {
+            Some(Role::Block | Role::Island) => {
                 if self.generated_block(index, PseudoElement::Before).is_none() {
                     self.cut(index, "genBlock");
                 }
@@ -1224,17 +1257,21 @@ impl<'a, 'r> Sweep<'a, 'r> {
         // A closed `details` hides content that still has baselines in the old engine, so its own
         // baselines come from there. Nested layouts refuse it before they get here.
         if flat::is_closed(self.doc, node) {
-            let id = self.islands.layout.box_id(node);
-            let old = index
-                .checked_sub(1)
-                .zip(id)
-                .and_then(|(parent, id)| self.live_flow(parent, id, Reason::Cut("closed"), None));
+            let hidden = flat::has_hidden_box(self.doc, self.styles, node);
+            let old = if hidden {
+                let id = self.islands.layout.box_id(node);
+                index.checked_sub(1).zip(id).and_then(|(parent, id)| {
+                    self.live_flow(parent, id, Reason::Cut("closed"), None)
+                })
+            } else {
+                None
+            };
             let frame = &mut self.state.frames[index];
             if let Some(old) = old {
                 frame.first_baseline = old.first_baseline;
                 frame.last_baseline = old.last_baseline;
             }
-            if flat::has_hidden_box(self.doc, self.styles, node) {
+            if hidden {
                 frame.cursor += frame.pending.sum();
                 frame.pending = Strut::default();
                 frame.flags |= FRAME_SOLID;
@@ -1335,10 +1372,11 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let Some(frame) = self.state.frames.pop() else {
             return;
         };
-        self.state.floats.pop();
-        if self.depth != 0 {
-            self.exit_leaf_scope();
+        if self.open_wrap.is_some_and(|(host, _)| host == frame.record) {
+            self.open_wrap = None;
         }
+        self.state.floats.pop();
+        self.exit_leaf_scope();
         let shift = frame.used.shift.1;
         let mut y = None;
         if let Some(parent) = index.checked_sub(1) {
@@ -1395,5 +1433,61 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 ending.through.is_some() || (!frame.has(FRAME_BFC) && self.has_floats()),
             );
         }
+        if let Some(w) = self.take_split_wrap(frame.record) {
+            let host = self.state.frames.get(index.wrapping_sub(1));
+            let host_left = host.map_or(0.0, |parent| parent.used.edge_left);
+            let host_record = host.map_or(NO_RECORD, |parent| parent.record);
+            let shift = frame.used.shift.1;
+            let Some(record) = self.records.blocks.get_mut(frame.record) else {
+                return;
+            };
+            let (x, y, width, height, end) =
+                (record.x, record.y, record.width, record.height, record.end);
+            let Some(wrapper) = self.records.blocks.get_mut(w) else {
+                return;
+            };
+            if wrapper.end == u32::MAX {
+                wrapper.x = host_left;
+                wrapper.y = y - shift;
+            }
+            let (wx, wy) = (wrapper.x, wrapper.y);
+            let new_x = x - wx;
+            let new_y = y - wy;
+            wrapper.width = wrapper.width.max(new_x + width);
+            wrapper.height = wrapper.height.max(new_y + height);
+            wrapper.end = end;
+            if let Some(record) = self.records.blocks.get_mut(frame.record) {
+                record.x = new_x;
+                record.y = new_y;
+            }
+            self.open_wrap = Some((host_record, w));
+        }
+    }
+
+    fn new_split_wrapper(&mut self, host: u32, node: NodeId) -> u32 {
+        let record = self.records.blocks.len() as u32;
+        self.records.blocks.push(BlockRecord {
+            node,
+            parent: host,
+            end: u32::MAX,
+            flags: RECORD_ANONYMOUS,
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            first_baseline: NO_BASELINE,
+            last_baseline: NO_BASELINE,
+            margin_top: 0.0,
+            margin_bottom: 0.0,
+            reach_top: 0.0,
+            reach_bottom: 0.0,
+            key: [0; 2],
+        });
+        record
+    }
+
+    fn take_split_wrap(&mut self, record: u32) -> Option<u32> {
+        let at = self.split_wraps.iter().rposition(|&(r, _)| r == record)?;
+        Some(self.split_wraps.swap_remove(at).1)
     }
 }

@@ -5,7 +5,7 @@
 //! What is in a block besides blocks that the sweep lays out: lines, floats, and islands.
 
 use style::selector_parser::PseudoElement;
-use wave_dom::{NodeId, NodeKind};
+use wave_dom::{Document, NodeId, NodeKind};
 use wave_text::bidi_segment::WhiteSpaceMode;
 
 use super::flat;
@@ -19,9 +19,7 @@ use super::kept::Ask;
 use super::lines::{AtomicRange, ExclusionRange};
 use super::record::{BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_ISLAND};
 use super::replaced;
-use super::styles::{
-    block_key, inline_key, is_special, Role, STYLE_BIDI, STYLE_CLEARS, STYLE_FIRST,
-};
+use super::styles::{block_key, inline_key, is_special, Role, STYLE_BIDI, STYLE_CLEARS, STYLE_FIRST};
 use super::walk::{Sweep, Top};
 use crate::context::{overlaps_band, ConstraintSpace};
 use crate::fc::block::{bound_content, logical_inline_extent, resolve_edges};
@@ -41,6 +39,8 @@ struct Run {
     split: Option<NodeId>,
     /// A block in an inline element splits the lines.
     has_block: bool,
+    /// The block inside an inline element where the lines end.
+    split_at: Option<NodeId>,
     has_float: bool,
     /// Why the old engine has to lay out the lines.
     obstacle: Option<Reason>,
@@ -71,15 +71,31 @@ impl Sweep<'_, '_> {
         let container = self.state.frames[index].node;
         let run = self.scan(index, first, is_generated);
         self.state.frames[index].next = run.next;
+        if run.has_content {
+            self.open_wrap = None;
+        }
         if run.has_block {
             self.place_atomic_islands(&run.atomics);
             self.cut(index, "hasBlock");
             return;
         }
+        let frame_style = self.state.frames[index].style;
+        let split_first = match self.split_run(container, &run, frame_style) {
+            Ok(split) => split,
+            Err(()) => {
+                self.place_atomic_islands(&run.atomics);
+                self.cut(index, "splitInline");
+                return;
+            }
+        };
+        if split_first.is_some() && !self.split_allowed(&run) {
+            self.place_atomic_islands(&run.atomics);
+            self.cut(index, "splitInline");
+            return;
+        }
         if !run.has_content {
             return;
         }
-        let frame_style = self.state.frames[index].style;
         let is_all = run.next.is_none()
             && !self.state.frames[index].has(FRAME_HAS_BLOCKS)
             && !(self.depth != 0
@@ -88,7 +104,9 @@ impl Sweep<'_, '_> {
                         .pseudo_of(frame_style, container, PseudoElement::After),
                     Some(Role::Block | Role::Island)
                 ));
-        let mut why = if run.has_float {
+        let mut why = if split_first.is_some() {
+            Some(Reason::Split)
+        } else if run.has_float {
             Some(Reason::FloatInText)
         } else if !is_all && !run.positioned.is_empty() {
             // Beside blocks the old engine puts these boxes into the block flow, not into a line.
@@ -127,15 +145,28 @@ impl Sweep<'_, '_> {
             self.place_atomic_islands(&run.atomics);
         }
         let why = why.unwrap_or(Reason::Generated);
-        let Some(old) = self.live_lines(index, run.first, is_all, why) else {
-            if self.depth == 0 {
-                self.refusal = Some(why);
-            } else if run.has_float || why == Reason::Floated {
-                self.cut_float_context(index, why);
-            } else {
-                self.cut_for(index, why);
+        let old_first = split_first.or(run.first);
+        let old = if split_first.is_some() {
+            let stop = run
+                .split_at
+                .and_then(|block| self.split_block_box(container, block));
+            // A split piece without an old anonymous block has no line to lay out.
+            match self.live_lines(index, old_first, is_all, why, stop) {
+                Some(old) => old,
+                None => return,
             }
-            return;
+        } else {
+            let Some(old) = self.live_lines(index, old_first, is_all, why, None) else {
+                if self.depth == 0 {
+                    self.refusal = Some(why);
+                } else if run.has_float || why == Reason::Floated {
+                    self.cut_float_context(index, why);
+                } else {
+                    self.cut_for(index, why);
+                }
+                return;
+            };
+            old
         };
         let used = &self.state.frames[index].used;
         let edges = if is_all { used.edges_y } else { 0.0 };
@@ -170,6 +201,47 @@ impl Sweep<'_, '_> {
             widths: [frame.used.width; 2],
         });
         self.position_run(&run, paragraph, &[]);
+    }
+
+    /// The first node of the old anonymous block when the run is a piece of a split inline.
+    fn split_run(
+        &mut self,
+        container: NodeId,
+        run: &Run,
+        style: u32,
+    ) -> Result<Option<NodeId>, ()> {
+        let inside = |doc: &Document, node: NodeId| {
+            doc.links(node).and_then(|links| links.parent) != Some(container)
+        };
+        let split = if let Some(block) = run.split_at {
+            !self.split_chain(container, block, style)?.is_empty()
+        } else if let Some(first) = run.first.filter(|&node| inside(self.doc, node)) {
+            !self.split_chain(container, first, style)?.is_empty()
+        } else {
+            false
+        };
+        if !split {
+            return Ok(None);
+        }
+        let Some(first) = run.first else {
+            return Err(());
+        };
+        if !inside(self.doc, first) {
+            return Ok(Some(first));
+        }
+        let chain = self.split_chain(container, first, style)?;
+        chain.first().copied().map(Some).ok_or(())
+    }
+
+    /// What a split run may hold: nothing the old anonymous block cannot lay out on its own.
+    fn split_allowed(&self, run: &Run) -> bool {
+        run.split.is_none()
+            && !run.has_float
+            && run.positioned.is_empty()
+            && run.atomics.is_empty()
+            && run.pieces.is_empty()
+            && run.obstacle.is_none()
+            && !run.flat
     }
 
     /// Whether an inline-level box can be laid out as an atomic item of the lines.
@@ -328,6 +400,7 @@ impl Sweep<'_, '_> {
             joins: false,
             split: None,
             has_block: false,
+            split_at: None,
             has_float: false,
             obstacle: None,
             positioned: Vec::new(),
@@ -356,6 +429,7 @@ impl Sweep<'_, '_> {
             joins: false,
             split: None,
             has_block: false,
+            split_at: None,
             has_float: false,
             obstacle: None,
             positioned: Vec::new(),
@@ -591,8 +665,13 @@ impl Sweep<'_, '_> {
             last_ascent: lines.last.1,
             widths: lines.widths,
         });
-        self.records
-            .note_paragraph_overflow(paragraph, lines.scroll, lines.ink, width, lines.height);
+        self.records.note_paragraph_overflow(
+            paragraph,
+            lines.scroll,
+            lines.ink,
+            width,
+            lines.height,
+        );
         if !atomics.is_empty() {
             let start = self.records.atomics.len() as u32;
             self.records
@@ -728,6 +807,7 @@ impl Sweep<'_, '_> {
             joins: false,
             split: None,
             has_block: false,
+            split_at: None,
             has_float: false,
             obstacle: is_generated.then_some(Reason::Generated),
             positioned: Vec::new(),
@@ -788,6 +868,13 @@ impl Sweep<'_, '_> {
                             (run.first, is_found) = (Some(node), true);
                         }
                         self.scan_inline(node, style, &mut run);
+                        if run.split_at.is_some() {
+                            break;
+                        }
+                    }
+                    Role::Block => {
+                        run.split_at = Some(node);
+                        break;
                     }
                     Role::OutOfFlow if run.joins || run.has_content => {
                         if !run.joins && run.has_content {
@@ -869,7 +956,12 @@ impl Sweep<'_, '_> {
                         run.joins |= !goes_inside;
                     }
                     Role::Float => run.has_float = true,
-                    Role::Block | Role::Island => run.has_block = true,
+                    Role::Block => {
+                        run.split_at = Some(node);
+                        run.next = Some(node);
+                        return;
+                    }
+                    Role::Island => run.has_block = true,
                     Role::OutOfFlow => {
                         run.positioned.push(node);
                     }
