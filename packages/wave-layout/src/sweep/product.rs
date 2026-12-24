@@ -7,6 +7,7 @@
 use std::fmt::Write as _;
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use style::selector_parser::PseudoElement;
 use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
@@ -187,46 +188,46 @@ impl LayoutEngine {
         box_ids: &NodeBoxes,
     ) -> Result<FragmentId, String> {
         let boxes = &self.boxes;
-        let mut rank = vec![0u32; boxes.len()];
-        let mut splits = NodeBoxes::default();
-        for (index, id) in BoxWalk::new(boxes).enumerate() {
-            rank[id.index() as usize] = index as u32;
+        let mut splits: FxHashMap<NodeId, BoxId> = FxHashMap::default();
+        for id in BoxWalk::new(boxes) {
             if let Some(node) = boxes.split_block_node(id) {
-                splits.insert_if_vacant(node, id);
+                splits.entry(node).or_insert(id);
             }
-        }
-        let mut box_of: Vec<Option<BoxId>> = vec![None; records.blocks.len() as usize];
-        let mut skip_duplicate = vec![false; records.blocks.len() as usize];
-        let mut used = vec![false; boxes.len()];
-        let mut skip_boxes = 0u32;
-        for (id, block) in records.blocks.live() {
-            if id < skip_boxes {
-                continue;
-            }
-            if let Some((leaf_box, _)) = leaf_space_at(records, id) {
-                box_of[id as usize] = Some(leaf_box);
-                mark_used(&mut used, leaf_box);
-                skip_boxes = block.end.max(id + 1);
-                continue;
-            }
-            let found = match find_box(boxes, box_ids, &box_of, &used, &splits, block) {
-                Some(found) => found,
-                None => {
-                    let taken = box_ids
-                        .get(block.node)
-                        .is_some_and(|id| used.get(id.index() as usize).copied().unwrap_or(false));
-                    if taken {
-                        skip_duplicate[id as usize] = true;
-                        skip_boxes = block.end.max(id + 1);
-                        continue;
-                    }
-                    return Err("box".to_string());
-                }
-            };
-            mark_used(&mut used, found);
-            box_of[id as usize] = Some(found);
         }
         let block_count = records.blocks.len() as usize;
+        let mut box_of: Vec<Option<BoxId>> = vec![None; block_count];
+        let mut skip_duplicate = vec![false; block_count];
+        {
+            let mut used = vec![false; boxes.len()];
+            let mut skip_boxes = 0u32;
+            for (id, block) in records.blocks.live() {
+                if id < skip_boxes {
+                    continue;
+                }
+                if let Some((leaf_box, _)) = leaf_space_at(records, id) {
+                    box_of[id as usize] = Some(leaf_box);
+                    mark_used(&mut used, leaf_box);
+                    skip_boxes = block.end.max(id + 1);
+                    continue;
+                }
+                let found = match find_box(boxes, box_ids, &box_of, &used, &splits, block) {
+                    Some(found) => found,
+                    None => {
+                        let taken = box_ids.get(block.node).is_some_and(|id| {
+                            used.get(id.index() as usize).copied().unwrap_or(false)
+                        });
+                        if taken {
+                            skip_duplicate[id as usize] = true;
+                            skip_boxes = block.end.max(id + 1);
+                            continue;
+                        }
+                        return Err("box".to_string());
+                    }
+                };
+                mark_used(&mut used, found);
+                box_of[id as usize] = Some(found);
+            }
+        }
         let mut para_start = vec![0u32; block_count + 1];
         for paragraph in records.paragraphs.iter() {
             if let Some(slot) = para_start.get_mut(paragraph.block as usize + 1) {
@@ -236,13 +237,15 @@ impl LayoutEngine {
         for index in 1..para_start.len() {
             para_start[index] += para_start[index - 1];
         }
-        let mut cursor = para_start[..block_count].to_vec();
         let mut para_list = vec![0u32; para_start[block_count] as usize];
-        for (index, paragraph) in records.paragraphs.iter().enumerate() {
-            if let Some(slot) = cursor.get_mut(paragraph.block as usize) {
-                let at = *slot as usize;
-                *slot += 1;
-                para_list[at] = index as u32;
+        {
+            let mut cursor = para_start[..block_count].to_vec();
+            for (index, paragraph) in records.paragraphs.iter().enumerate() {
+                if let Some(slot) = cursor.get_mut(paragraph.block as usize) {
+                    let at = *slot as usize;
+                    *slot += 1;
+                    para_list[at] = index as u32;
+                }
             }
         }
         let atomic_records = if records.atomics.is_empty() {
@@ -266,12 +269,13 @@ impl LayoutEngine {
             }
             collected
         };
-        let mut frag_of: Vec<Option<FragmentId>> = vec![None; records.blocks.len() as usize];
-        let mut content_widths = vec![0.0f32; records.blocks.len() as usize];
+        let mut frag_of: Vec<Option<FragmentId>> = vec![None; block_count];
+        let mut content_widths = vec![0.0f32; block_count];
         let mut skip_until = 0u32;
-        let paragraph_count = records.paragraphs.len() as usize;
-        let mut paragraph_frags: Vec<Option<FragmentId>> = vec![None; paragraph_count];
-        let mut paragraph_origins: Vec<(f32, f32)> = vec![(0.0, 0.0); paragraph_count];
+        // Only paragraphs with an atomic range need a fragment and origin; key them by range.
+        let range_count = records.atomic_ranges.len();
+        let mut range_frags: Vec<Option<FragmentId>> = vec![None; range_count];
+        let mut range_origins: Vec<(f32, f32)> = vec![(0.0, 0.0); range_count];
         let mut parents: Vec<FragmentId> = Vec::new();
         let mut root = None;
         {
@@ -410,7 +414,9 @@ impl LayoutEngine {
                             ctx.fragments
                                 .shift_lines_and_items(frag, shift, style.writing_mode);
                         }
-                        paragraph_frags[p_index as usize] = Some(frag);
+                        if let Some(slot) = atomic_slot(records, p_index) {
+                            range_frags[slot] = Some(frag);
+                        }
                         let (ink, scroll) = block_overflow(records, list, block, &edges, style);
                         ctx.fragments.set_ink_overflow(frag, ink);
                         ctx.fragments.set_scroll_overflow(frag, scroll);
@@ -505,28 +511,29 @@ impl LayoutEngine {
                         ctx.fragments.register_inline_node_extra(para.first, afrag);
                     }
                     parents.push(afrag);
-                    paragraph_frags[p_index as usize] = Some(afrag);
-                    paragraph_origins[p_index as usize] = (x, para.y);
+                    if let Some(slot) = atomic_slot(records, p_index) {
+                        range_frags[slot] = Some(afrag);
+                        range_origins[slot] = (x, para.y);
+                    }
                 }
                 let (ink, scroll) = block_overflow(records, list, block, &edges, style);
                 ctx.fragments.set_ink_overflow(frag, ink);
                 ctx.fragments.set_scroll_overflow(frag, scroll);
             }
-            for p_index in 0..paragraph_count {
-                let at = records
-                    .atomic_ranges
-                    .partition_point(|range| range.paragraph < p_index as u32);
-                let Some(range) = records
-                    .atomic_ranges
-                    .get(at)
-                    .filter(|range| range.paragraph == p_index as u32)
-                else {
+            drop(box_of);
+            drop(skip_duplicate);
+            drop(splits);
+            drop(para_start);
+            drop(para_list);
+            drop(content_widths);
+            for (slot, range) in records.atomic_ranges.iter().enumerate() {
+                if slot > 0 && records.atomic_ranges[slot - 1].paragraph == range.paragraph {
+                    continue;
+                }
+                let Some(paragraph_frag) = range_frags[slot] else {
                     continue;
                 };
-                let Some(paragraph_frag) = paragraph_frags[p_index] else {
-                    continue;
-                };
-                let (ox, oy) = paragraph_origins[p_index];
+                let (ox, oy) = range_origins[slot];
                 let specs = range.start as usize..range.start as usize + range.len as usize;
                 for spec in specs {
                     let Some(record) = atomic_records.get(spec).copied() else {
@@ -542,9 +549,19 @@ impl LayoutEngine {
                     ctx.fragments.append_child(paragraph_frag, frag);
                 }
             }
+            drop(frag_of);
+            drop(atomic_records);
+            drop(range_frags);
+            drop(range_origins);
             let root = root.ok_or_else(|| "root".to_string())?;
+            let mut rank = vec![0u32; boxes.len()];
+            for (index, id) in BoxWalk::new(boxes).enumerate() {
+                rank[id.index() as usize] = index as u32;
+            }
+            let mut children: SmallVec<[FragmentId; 8]> = SmallVec::new();
             for parent in parents {
-                let mut children: Vec<FragmentId> = ctx.fragments.children(parent).collect();
+                children.clear();
+                children.extend(ctx.fragments.children(parent));
                 children.sort_by_key(|&child| {
                     let fragment = ctx.fragments.get(child);
                     let positioned = fragment.is_some_and(Fragment::is_positioned);
@@ -639,6 +656,13 @@ fn paragraph_slice<'a>(para_start: &[u32], para_list: &'a [u32], block: u32) -> 
     let start = para_start.get(block as usize).copied().unwrap_or(0) as usize;
     let end = para_start.get(block as usize + 1).copied().unwrap_or(0) as usize;
     para_list.get(start..end).unwrap_or(&[])
+}
+
+fn atomic_slot(records: &Records, paragraph: u32) -> Option<usize> {
+    let ranges = &records.atomic_ranges;
+    let at = ranges.partition_point(|range| range.paragraph < paragraph);
+    let range = ranges.get(at)?;
+    (range.paragraph == paragraph).then_some(at)
 }
 
 fn register_paragraph_nodes(
@@ -947,13 +971,13 @@ fn island_space(
     space
 }
 
-fn split_leaf_box(boxes: &BoxTree, splits: &NodeBoxes, id: BoxId) -> BoxId {
+fn split_leaf_box(boxes: &BoxTree, splits: &FxHashMap<NodeId, BoxId>, id: BoxId) -> BoxId {
     let node = boxes.get(id).and_then(|node| node.node_id);
     if boxes
         .get(id)
         .is_some_and(|node| node.kind == BoxKind::Inline)
     {
-        if let Some(found) = node.and_then(|node| splits.get(node)) {
+        if let Some(found) = node.and_then(|node| splits.get(&node).copied()) {
             return found;
         }
     }
@@ -971,7 +995,7 @@ fn find_box(
     box_ids: &NodeBoxes,
     box_of: &[Option<BoxId>],
     used: &[bool],
-    splits: &NodeBoxes,
+    splits: &FxHashMap<NodeId, BoxId>,
     block: &BlockRecord,
 ) -> Option<BoxId> {
     let parent = (block.parent != NO_RECORD)
@@ -1006,7 +1030,7 @@ fn find_box(
             .and_then(|parent| boxes.children(parent).find(|&id| matches(id)))
             .or_else(|| BoxWalk::new(boxes).find(|&id| matches(id)));
     }
-    if let Some(id) = splits.get(block.node).filter(free) {
+    if let Some(id) = splits.get(&block.node).copied().filter(free) {
         return Some(id);
     }
     if let Some(id) = box_ids.get(block.node) {
