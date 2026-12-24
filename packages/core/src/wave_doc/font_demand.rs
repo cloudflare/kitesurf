@@ -5,11 +5,14 @@
 //! Which declared font faces the rendered text of the document needs.
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use servo_arc::Arc as ServoArc;
 use style::properties::style_structs::Font;
+use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use wave_dom::{Document, NodeId, NodeKind, BOX_PSEUDOS};
 use wave_layout::marker_chars::MarkerChars;
-use wave_layout::style_extract::{extract_box_style, is_display_none, DisplayMode};
+use wave_layout::style_extract::{extract_box_style, is_display_none, BoxStyle, DisplayMode};
+use wave_text::fonts::FontStyle;
 
 use super::{font_demand, pseudo_content_text, FontDemand, WaveDoc};
 
@@ -21,13 +24,13 @@ const KNOWN: u8 = 1 << 7;
 
 /// What hides each node, found once per node however deep the tree is.
 #[derive(Default)]
-struct Hidden {
+pub(super) struct Hidden {
     by_node: Vec<u8>,
     path: Vec<NodeId>,
 }
 
 impl Hidden {
-    fn of(&mut self, dom: &Document, node: Option<NodeId>) -> u8 {
+    pub(super) fn of(&mut self, dom: &Document, node: Option<NodeId>) -> u8 {
         let mut current = node;
         let mut inherited = KNOWN;
         while let Some(id) = current {
@@ -57,7 +60,9 @@ fn hidden_by_itself(dom: &Document, id: NodeId) -> u8 {
     (if no_box { NO_BOX } else { 0 }) | (if no_text { NO_TEXT } else { 0 })
 }
 
-fn shows_text(dom: &Document, id: NodeId) -> bool {
+/// The look over the page skips the text in these, even where a page displays them. To count it as
+/// asked for would hide it when it shows up elsewhere.
+pub(super) fn shows_text(dom: &Document, id: NodeId) -> bool {
     let Some(el) = dom.element(id) else {
         return true;
     };
@@ -66,6 +71,38 @@ fn shows_text(dom: &Document, id: NodeId) -> bool {
             &*el.local_name,
             "script" | "style" | "noscript" | "template" | "title" | "head"
         ))
+}
+
+/// The box style and text of a pseudo-element that shows anything.
+pub(super) fn pseudo_style_text(
+    pseudo: &PseudoElement,
+    style: &ComputedValues,
+) -> Option<(BoxStyle, String)> {
+    let style = extract_box_style(style);
+    if style.display == DisplayMode::None || style.content_none() {
+        return None;
+    }
+    let text = pseudo_content_text(&style);
+    if text.is_empty() && !pseudo.is_first_letter() {
+        return None;
+    }
+    Some((style, text))
+}
+
+type MarkerStyle = (
+    ServoArc<ComputedValues>,
+    ServoArc<ComputedValues>,
+    BoxStyle,
+    FontDemand,
+);
+
+/// The marker style, its list item's style, and its font demand.
+pub(super) fn marker_demand(dom: &Document, id: NodeId) -> Option<MarkerStyle> {
+    let marker = dom.probe_pseudo_style(id, PseudoElement::Marker)?;
+    let item = dom.primary_styles(id)?;
+    let style = extract_box_style(&marker);
+    let demand = font_demand(&style)?;
+    Some((marker, item, style, demand))
 }
 
 /// The demands of the page in the order it first makes them, and how often it makes each.
@@ -78,13 +115,21 @@ struct Demands {
     found: Vec<(FontDemand, u32)>,
 }
 
-type FontKey = (Vec<String>, String, u16, bool);
+type FontKey = (Vec<String>, (u8, u32), u16, bool);
+
+fn style_key(style: FontStyle) -> (u8, u32) {
+    match style {
+        FontStyle::Normal => (0, 0),
+        FontStyle::Italic => (1, 0),
+        FontStyle::Oblique(angle) => (2, angle.to_bits()),
+    }
+}
 
 impl Demands {
     fn add(&mut self, demand: Option<FontDemand>) -> Option<usize> {
         let demand = demand?;
         let (families, style, weight, load_all) = &demand;
-        let key = (families.clone(), format!("{style:?}"), *weight, *load_all);
+        let key = (families.clone(), style_key(*style), *weight, *load_all);
         let found = &mut self.found;
         let index = *self.index.entry(key).or_insert_with(|| {
             found.push((demand, 0));
@@ -175,14 +220,9 @@ impl WaveDoc {
             let Some(cv) = data.styles.pseudos.get(&pseudo) else {
                 continue;
             };
-            let style = extract_box_style(cv);
-            if style.display == DisplayMode::None || style.content_none() {
+            let Some((style, text)) = pseudo_style_text(&pseudo, cv) else {
                 continue;
-            }
-            let text = pseudo_content_text(&style);
-            if text.is_empty() && !pseudo.is_first_letter() {
-                continue;
-            }
+            };
             active_text.extend(text.chars());
             out.add(font_demand(&style));
         }
@@ -196,14 +236,7 @@ impl WaveDoc {
         marker_chars: &mut MarkerChars<'_>,
         out: &mut Vec<(FontDemand, FxHashSet<char>)>,
     ) {
-        let Some(marker) = self.dom.probe_pseudo_style(id, PseudoElement::Marker) else {
-            return;
-        };
-        let Some(item) = self.dom.primary_styles(id) else {
-            return;
-        };
-        let style = extract_box_style(&marker);
-        let Some(demand) = font_demand(&style) else {
+        let Some((marker, item, style, demand)) = marker_demand(&self.dom, id) else {
             return;
         };
         let known = out.iter().position(|(other, _)| *other == demand);

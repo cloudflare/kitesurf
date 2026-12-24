@@ -482,6 +482,34 @@ fn build_text_page(paragraphs: usize) -> String {
     html
 }
 
+fn bench_pair(
+    name: &'static str,
+    iters: usize,
+    mut ks: impl FnMut(),
+    mut blitz: impl FnMut(),
+) -> (&'static str, f64, f64) {
+    (
+        name,
+        median_us(iters, &mut ks),
+        median_us(iters, &mut blitz),
+    )
+}
+
+fn layout_pair(name: &'static str, html: &str, iters: usize) -> (&'static str, f64, f64) {
+    bench_pair(
+        name,
+        iters,
+        || {
+            let mut ks = WaveEngineState::from_html(html, "https://b.test/", 800.0, 600.0);
+            ks.resolve_layout();
+        },
+        || {
+            let b = DomHandle::new(html, "https://b.test/");
+            b.resolve_layout();
+        },
+    )
+}
+
 #[test]
 #[ignore = "head-to-head release benchmark: run with --release --features engine-wave -- --ignored --nocapture"]
 fn ks_vs_blitz_bench() {
@@ -490,99 +518,42 @@ fn ks_vs_blitz_bench() {
     let grid_html = build_grid_page(100);
     let text_html = build_text_page(40);
 
-    let rows: Vec<(&str, f64, f64)> = vec![
-        (
+    let mut rows = vec![
+        bench_pair(
             "dom.parse (200 el)",
-            median_us(25, || {
+            25,
+            || {
                 let _ = WaveEngineState::from_html(&block_html, "https://b.test/", 800.0, 600.0);
-            }),
-            median_us(25, || {
+            },
+            || {
                 let _ = DomHandle::new(&block_html, "https://b.test/");
-            }),
+            },
         ),
-        (
-            "parse+style+layout block (200 el)",
-            median_us(20, || {
-                let mut ks =
-                    WaveEngineState::from_html(&block_html, "https://b.test/", 800.0, 600.0);
-                ks.resolve_layout();
-            }),
-            median_us(20, || {
-                let b = DomHandle::new(&block_html, "https://b.test/");
-                b.resolve_layout();
-            }),
-        ),
-        (
-            "parse+style+layout flex (100 items)",
-            median_us(20, || {
-                let mut ks =
-                    WaveEngineState::from_html(&flex_html, "https://b.test/", 800.0, 600.0);
-                ks.resolve_layout();
-            }),
-            median_us(20, || {
-                let b = DomHandle::new(&flex_html, "https://b.test/");
-                b.resolve_layout();
-            }),
-        ),
-        (
-            "parse+style+layout grid (100 cells)",
-            median_us(20, || {
-                let mut ks =
-                    WaveEngineState::from_html(&grid_html, "https://b.test/", 800.0, 600.0);
-                ks.resolve_layout();
-            }),
-            median_us(20, || {
-                let b = DomHandle::new(&grid_html, "https://b.test/");
-                b.resolve_layout();
-            }),
-        ),
-        (
-            "parse+style+layout text (40 paras)",
-            median_us(15, || {
-                let mut ks =
-                    WaveEngineState::from_html(&text_html, "https://b.test/", 800.0, 600.0);
-                ks.resolve_layout();
-            }),
-            median_us(15, || {
-                let b = DomHandle::new(&text_html, "https://b.test/");
-                b.resolve_layout();
-            }),
-        ),
-        {
-            let mut ks = WaveEngineState::from_html(&block_html, "https://b.test/", 800.0, 600.0);
-            ks.resolve_layout();
-            let blitz = DomHandle::new(&block_html, "https://b.test/");
-            blitz.resolve_layout();
-            (
-                "dom.query_selector_all (.card)",
-                median_us(50, || {
-                    let v = ks.query_selector_all(".card").unwrap();
-                    assert_eq!(v.len(), 200);
-                }),
-                median_us(50, || {
-                    let v = blitz.query_selector_all(".card").unwrap();
-                    assert_eq!(v.len(), 200);
-                }),
-            )
-        },
-        {
-            let mut ks = WaveEngineState::from_html(&block_html, "https://b.test/", 800.0, 600.0);
-            ks.resolve_layout();
-            let blitz = DomHandle::new(&block_html, "https://b.test/");
-            blitz.resolve_layout();
-            (
-                "paint.ksc0 (200 cards)",
-                median_us(50, || {
-                    let bytes = ks.render_ksc0_scene(false);
-                    assert!(bytes.len() > 40);
-                }),
-                median_us(50, || {
-                    let bytes = blitz.render_scene_raw(0, 0, 0, 0, false, false);
-                    assert!(bytes.len() > 40);
-                }),
-            )
-        },
+        layout_pair("parse+style+layout block (200 el)", &block_html, 20),
+        layout_pair("parse+style+layout flex (100 items)", &flex_html, 20),
+        layout_pair("parse+style+layout grid (100 cells)", &grid_html, 20),
+        layout_pair("parse+style+layout text (40 paras)", &text_html, 15),
     ];
+    let mut ks = WaveEngineState::from_html(&block_html, "https://b.test/", 800.0, 600.0);
+    ks.resolve_layout();
+    let blitz = DomHandle::new(&block_html, "https://b.test/");
+    blitz.resolve_layout();
+    rows.push(bench_pair(
+        "dom.query_selector_all (.card)",
+        50,
+        || assert_eq!(ks.query_selector_all(".card").unwrap().len(), 200),
+        || assert_eq!(blitz.query_selector_all(".card").unwrap().len(), 200),
+    ));
+    let mut ks = WaveEngineState::from_html(&block_html, "https://b.test/", 800.0, 600.0);
+    ks.resolve_layout();
+    let blitz = DomHandle::new(&block_html, "https://b.test/");
+    blitz.resolve_layout();
+    rows.push(bench_pair(
+        "paint.ksc0 (200 cards)",
+        50,
+        || assert!(ks.render_ksc0_scene(false).len() > 40),
+        || assert!(blitz.render_scene_raw(0, 0, 0, 0, false, false).len() > 40),
+    ));
 
     eprintln!(
         "\n{:<36} {:>10} {:>10} {:>10}",
@@ -599,38 +570,32 @@ fn ks_vs_blitz_bench() {
 #[ignore = "real-page comparison: run with --release --features engine-wave real_pages_compare -- --ignored --nocapture"]
 fn real_pages_compare() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let pages: Vec<(&str, std::path::PathBuf)> = vec![
-        (
-            "radar-page.html (243 KB)",
-            root.join("tests_data/radar-page.html"),
-        ),
+    let pages = [
+        ("radar-page.html (243 KB)", "tests_data/radar-page.html"),
         (
             "angular_snapshot.html (10 KB)",
-            root.join("tests_data/angular_snapshot.html"),
+            "tests_data/angular_snapshot.html",
         ),
         (
             "grid-abspos.html",
-            root.join("../engine/test/e2e/html/grid-abspos.html"),
+            "../engine/test/e2e/html/grid-abspos.html",
         ),
         (
             "grid-auto-row.html",
-            root.join("../engine/test/e2e/html/grid-auto-row.html"),
+            "../engine/test/e2e/html/grid-auto-row.html",
         ),
         (
             "fixed-position.html",
-            root.join("../engine/test/e2e/html/fixed-position.html"),
+            "../engine/test/e2e/html/fixed-position.html",
         ),
-        (
-            "sticky.html",
-            root.join("../engine/test/e2e/html/sticky.html"),
-        ),
+        ("sticky.html", "../engine/test/e2e/html/sticky.html"),
         (
             "offset-geometry.html",
-            root.join("../engine/test/e2e/html/offset-geometry.html"),
+            "../engine/test/e2e/html/offset-geometry.html",
         ),
         (
             "percent-margin.html",
-            root.join("../engine/test/e2e/html/percent-margin.html"),
+            "../engine/test/e2e/html/percent-margin.html",
         ),
     ];
 
@@ -639,7 +604,8 @@ fn real_pages_compare() {
         "Real page", "ks (ms)", "blitz(ms)", "speed", "ks KSC0", "decode", "rect parity"
     );
     eprintln!("{}", "-".repeat(96));
-    for (label, path) in pages {
+    for (label, rel) in pages {
+        let path = root.join(rel);
         let Ok(html) = std::fs::read_to_string(&path) else {
             eprintln!("{label:<32} MISSING ({})", path.display());
             continue;

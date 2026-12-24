@@ -12,12 +12,10 @@ use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use wave_dom::{Document, NodeId, BOX_PSEUDOS};
 use wave_layout::marker_chars::MarkerChars;
-use wave_layout::style_extract::{extract_box_style, is_display_none, DisplayMode};
+use wave_layout::style_extract::{extract_box_style, is_display_none};
 
-use super::{
-    count_visits, face_covers_text, font_demand, pseudo_content_text, FontDemand, PendingFontFace,
-    WaveDoc,
-};
+use super::font_demand::{marker_demand, pseudo_style_text, shows_text, Hidden};
+use super::{count_visits, face_covers_text, font_demand, FontDemand, PendingFontFace, WaveDoc};
 
 /// The fonts and characters that the page had since all of it was read. Some may be gone, so they
 /// do not tell which faces it needs, only when it can need none.
@@ -113,24 +111,6 @@ fn children(dom: &Document, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
     std::iter::successors(first, move |&id| dom.links(id)?.next_sibling)
 }
 
-/// The look over the page skips the text in these, even where a page displays them. To count it as
-/// asked for would hide it when it shows up elsewhere.
-fn shows_text(dom: &Document, node: NodeId) -> bool {
-    dom.element(node).is_none_or(|element| {
-        !element.ns.is_html()
-            || !matches!(
-                &*element.local_name,
-                "script" | "style" | "noscript" | "template" | "title" | "head"
-            )
-    })
-}
-
-fn is_text_shown(dom: &Document, text: NodeId) -> bool {
-    let parent = |&id: &NodeId| dom.links(id)?.parent;
-    std::iter::successors(parent(&text), parent)
-        .all(|id| shows_text(dom, id) && dom.with_computed_style(id, is_display_none) != Some(true))
-}
-
 /// Reads nodes between two restyles, so that a font style struct stays at its address. Elements
 /// that inherit their font share one.
 struct Reader<'a> {
@@ -139,6 +119,7 @@ struct Reader<'a> {
     needs: &'a mut FontNeeds,
     read_fonts: FxHashSet<*const Font>,
     marker_chars: Option<MarkerChars<'a>>,
+    hidden: Hidden,
 }
 
 impl<'a> Reader<'a> {
@@ -149,6 +130,7 @@ impl<'a> Reader<'a> {
             needs,
             read_fonts: FxHashSet::default(),
             marker_chars: None,
+            hidden: Hidden::default(),
         }
     }
 
@@ -211,15 +193,10 @@ impl<'a> Reader<'a> {
     }
 
     fn read_pseudo(&mut self, pseudo: &PseudoElement, style: &ComputedValues) {
-        let style = extract_box_style(style);
-        if style.display == DisplayMode::None || style.content_none() {
+        let Some((style, text)) = pseudo_style_text(pseudo, style) else {
             return;
-        }
-        let text = pseudo_content_text(&style);
-        if text.is_empty() && !pseudo.is_first_letter() {
-            return;
-        }
-        self.add_chars(text.chars());
+        };
+        self.add_chars(&text);
         if let Some(font) = font_demand(&style) {
             self.needs.add_font(font);
         }
@@ -227,11 +204,7 @@ impl<'a> Reader<'a> {
 
     fn read_marker(&mut self, id: NodeId) {
         let dom = self.dom;
-        let Some(marker) = dom.probe_pseudo_style(id, PseudoElement::Marker) else {
-            return;
-        };
-        let style = extract_box_style(&marker);
-        let (Some(font), Some(item)) = (font_demand(&style), dom.primary_styles(id)) else {
+        let Some((marker, item, style, font)) = marker_demand(dom, id) else {
             return;
         };
         let mut chars = FxHashSet::default();
@@ -258,17 +231,19 @@ impl<'a> Reader<'a> {
     fn read_text(&mut self, id: NodeId) {
         let dom = self.dom;
         let text = dom.text(id).unwrap_or_default();
-        let is_known = |ch: char| self.needs.chars.contains(&ch);
-        if !text.chars().all(is_known) && is_text_shown(dom, id) {
-            self.add_chars(text.chars());
+        let parent = dom.links(id).and_then(|links| links.parent);
+        if !text.chars().all(|ch| self.needs.chars.contains(&ch))
+            && self.hidden.of(dom, parent) == 0
+        {
+            self.add_chars(&text);
         }
     }
 
     /// Only a character that a face on hold has can start one. Most new ones are in none, such as
     /// a letter of an alphabet whose face is there already.
-    fn add_chars(&mut self, chars: impl Iterator<Item = char>) {
+    fn add_chars(&mut self, text: &str) {
         let mut is_on_hold = false;
-        for ch in chars {
+        for ch in text.chars() {
             if !self.needs.chars.insert(ch) {
                 continue;
             }
@@ -316,22 +291,27 @@ impl WaveDoc {
     }
 
     fn can_start_face(&self, needs: &FontNeeds) -> bool {
-        let starts = |(families, style, weight, load_all): &FontDemand, text: &str| {
-            let faces = self.wanted_faces(families, *style, *weight, text, *load_all);
-            !faces.is_empty()
-        };
-        let fonts = needs.fonts.iter().filter(|(_, is_checked)| !is_checked);
-        let mut fonts = fonts.peekable();
-        if fonts.peek().is_some() {
+        if needs.fonts.iter().any(|(_, is_checked)| !is_checked) {
             let text: String = needs.chars.iter().collect();
-            if fonts.any(|(font, _)| starts(font, &text)) {
+            let starts = needs
+                .fonts
+                .iter()
+                .any(|(font, is_checked)| !is_checked && self.starts_face(font, &text));
+            if starts {
                 return true;
             }
         }
-        let mut markers = needs.markers.iter();
-        markers.any(|(font, chars, is_checked)| {
-            let is_asking = !is_checked && !chars.is_empty();
-            is_asking && starts(font, &chars.iter().collect::<String>())
+        needs.markers.iter().any(|(font, chars, is_checked)| {
+            !is_checked
+                && !chars.is_empty()
+                && self.starts_face(font, &chars.iter().collect::<String>())
         })
+    }
+
+    fn starts_face(&self, demand: &FontDemand, text: &str) -> bool {
+        let (families, style, weight, load_all) = demand;
+        !self
+            .wanted_faces(families, *style, *weight, text, *load_all)
+            .is_empty()
     }
 }
