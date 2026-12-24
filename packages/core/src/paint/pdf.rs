@@ -239,12 +239,14 @@ pub(crate) fn record_doc_pdf_page(
 }
 
 /// Release text shaped only for recorded pages. A layout pass here would build a second
-/// fragment tree while the output envelope is still live.
+/// fragment tree while the output envelope is still live, and compacting the print tree's lines
+/// would copy them all while that envelope is live too, so let dead bytes pile up until the next
+/// eviction pass compacts.
 pub(crate) fn evict_recorded_page_layouts(doc: &mut WaveDoc) {
     if doc.layout.inline_keep_extent().is_some() {
         return;
     }
-    doc.layout.evict_far_text();
+    doc.layout.evict_far_text_for_print();
 }
 
 fn walk_fragments(view: LayoutView<'_>, visit: &mut impl FnMut(Piece, PhysicalRect)) {
@@ -471,7 +473,8 @@ pub(crate) fn collect_band_breaks_at(
     band: (f32, f32),
     clips: &BandClips,
 ) -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
-    let mut ranges = Vec::with_capacity(1024);
+    let tight = band.1 - band.0 <= 16.0;
+    let mut ranges = Vec::with_capacity(if tight { 8 } else { 1024 });
     let mut guards = Vec::new();
     let mut tops: Vec<f32> = Vec::new();
     let view = doc.layout.view();

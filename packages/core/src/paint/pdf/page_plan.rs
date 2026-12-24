@@ -4,6 +4,7 @@
 
 //! Decides which rows each printed page shows, and which table headers and footers repeat on it.
 
+use smallvec::SmallVec;
 use wave_dom::Damage;
 use wave_layout::box_tree::BoxKind;
 use wave_layout::geometry::PhysicalRect;
@@ -306,7 +307,7 @@ impl BandPlanner {
         let size = self.sizes.of_page(self.planned);
         let page_height = f64::from(size.height);
         let band = (self.y, (self.y + page_height).min(self.layout.total_height));
-        let table_guards: Vec<(f32, f32)> = self
+        let table_guards: SmallVec<[(f32, f32); 4]> = self
             .layout
             .tables
             .iter()
@@ -369,7 +370,7 @@ fn spans_around(
     guards: bool,
     clips: &BandClips,
     table_guards: &[(f32, f32)],
-    out: &mut Vec<(f32, f32)>,
+    out: &mut SmallVec<[(f32, f32); 8]>,
 ) {
     out.clear();
     let band = (p - SPAN_BAND, p + SPAN_BAND);
@@ -390,9 +391,9 @@ fn merged_span_containing(
     guards: bool,
     clips: &BandClips,
     table_guards: &[(f32, f32)],
+    spans: &mut SmallVec<[(f32, f32); 8]>,
 ) -> Option<(f32, f32)> {
-    let mut spans = Vec::new();
-    spans_around(doc, y, guards, clips, table_guards, &mut spans);
+    spans_around(doc, y, guards, clips, table_guards, spans);
     let holds = |t: f32, b: f32| {
         if guards {
             t < y && y <= b
@@ -401,7 +402,7 @@ fn merged_span_containing(
         }
     };
     let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-    for &(t, b) in &spans {
+    for &(t, b) in spans.iter() {
         if holds(t, b) {
             lo = lo.min(t);
             hi = hi.max(b);
@@ -413,8 +414,8 @@ fn merged_span_containing(
     loop {
         let before = (lo, hi);
         for p in [lo, hi] {
-            spans_around(doc, p, guards, clips, table_guards, &mut spans);
-            for &(t, b) in &spans {
+            spans_around(doc, p, guards, clips, table_guards, spans);
+            for &(t, b) in spans.iter() {
                 if !holds(t, b) && !(t < hi - MERGE_EPS && b > lo + MERGE_EPS) {
                     continue;
                 }
@@ -449,14 +450,15 @@ fn band_end_near(
         return layout.total_height;
     }
     let floor = (y_cur + 1.0) as f32;
+    let mut spans: SmallVec<[(f32, f32); 8]> = SmallVec::new();
     let y1 = safe_break_above(&layout.avoided, y_ideal as f32, floor);
-    let y2 = near_break(doc, clips, table_guards, y1, floor, false);
+    let y2 = near_break(doc, clips, table_guards, y1, floor, false, &mut spans);
     let y3 = if y2 < y1 {
         safe_break_above(&layout.avoided, y2, floor)
     } else {
         y2
     };
-    let y4 = near_break(doc, clips, table_guards, y3, floor, true);
+    let y4 = near_break(doc, clips, table_guards, y3, floor, true, &mut spans);
     (y4 as f64).max(y_cur + 1.0)
 }
 
@@ -467,8 +469,10 @@ fn near_break(
     ideal: f32,
     floor: f32,
     guards: bool,
+    spans: &mut SmallVec<[(f32, f32); 8]>,
 ) -> f32 {
-    let Some((t, _)) = merged_span_containing(doc, ideal, guards, clips, table_guards) else {
+    let Some((t, _)) = merged_span_containing(doc, ideal, guards, clips, table_guards, spans)
+    else {
         return ideal;
     };
     if t > floor && t.is_finite() {
