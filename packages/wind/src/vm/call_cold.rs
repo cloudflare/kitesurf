@@ -18,8 +18,10 @@ use super::call::{
 };
 use super::frame::{
     CallFrame, FRAME_IS_ASYNC, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE,
-    FRAME_IS_SAMPLED, FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, NO_RESULT, PendingCompletion,
+    FRAME_IS_SAMPLED, FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, METHOD_GET_DST, NO_RESULT,
+    PendingCompletion,
 };
+use super::indexed_ops::Ran;
 use super::Vm;
 use super::property_errors;
 use super::{CallOutcome, OpResult, ReturnOutcome, exception, property, upvalue};
@@ -31,6 +33,7 @@ pub(crate) const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 pub(crate) const PRIVATE_KEY_BIT: u32 = 0x2000_0000;
 pub(crate) const BOUND_CHUNK_FLAG: u16 = ChunkFlags::BOUND;
 const CTOR_FLAGS: u16 = ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR;
+type Hooks<'a> = &'a mut dyn HostHooks<Vm>;
 pub(super) fn fail<T>(message: &str) -> Result<T, JsError> {
     Err(property::type_error(message))
 }
@@ -133,21 +136,30 @@ fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> Retu
     }
     ReturnOutcome::Finished(Value::UNDEFINED)
 }
-fn finish_return(vm: &mut Vm, frame_index: usize, frame: CallFrame, value: Value) -> ReturnOutcome {
-    if !frame.is_entry() && !frame.is_invoke() {
-        let caller = vm.frames[frame_index.saturating_sub(1)];
-        if frame.ret_dst() != NO_RESULT {
-            vm.regs[caller.reg_base() as usize + usize::from(frame.ret_dst())] = value;
+fn finish_return(vm: &mut Vm, host: Hooks<'_>, i: usize, f: CallFrame, v: Value) -> ReturnOutcome {
+    if !f.is_entry() && !f.is_invoke() {
+        let caller = vm.frames[i.saturating_sub(1)];
+        if f.ret_dst() & METHOD_GET_DST != 0 {
+            let slot = caller.reg_base() as usize + usize::from(f.ret_dst() as u8);
+            vm.regs[slot] = v;
+            pop_frame_cleanup(vm, f);
+            return match super::call::finish_method_call(vm, host, f.ret_dst() as u8) {
+                Ran::Unhandled => ReturnOutcome::Finished(Value::UNDEFINED),
+                _ => ReturnOutcome::Resumed,
+            };
         }
-        if frame.has_flag(FRAME_IS_SUPER) {
-            vm.regs[caller.reg_base() as usize] = value;
+        if f.ret_dst() != NO_RESULT {
+            vm.regs[caller.reg_base() as usize + usize::from(f.ret_dst())] = v;
+        }
+        if f.has_flag(FRAME_IS_SUPER) {
+            vm.regs[caller.reg_base() as usize] = v;
         }
     }
-    pop_frame_cleanup(vm, frame);
-    if frame.is_entry() {
-        ReturnOutcome::Finished(value)
-    } else if frame.is_invoke() {
-        ReturnOutcome::Invoked(value)
+    pop_frame_cleanup(vm, f);
+    if f.is_entry() {
+        ReturnOutcome::Finished(v)
+    } else if f.is_invoke() {
+        ReturnOutcome::Invoked(v)
     } else {
         ReturnOutcome::Resumed
     }
@@ -155,25 +167,17 @@ fn finish_return(vm: &mut Vm, frame_index: usize, frame: CallFrame, value: Value
 /// Returns from frames that `fast_return` leaves alone. The interpreter loop is the only caller,
 /// so without the attribute the compiler could copy all of this into it.
 #[inline(never)]
-pub(crate) fn return_value(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-) -> ReturnOutcome {
+pub(crate) fn return_value(vm: &mut Vm, host: Hooks<'_>, value: Value) -> ReturnOutcome {
     if let Some(outcome) = super::call::finish_round(vm, host, value) {
         return outcome;
     }
     if let Some(outcome) = finish_inline_async(vm, host, value) {
         return outcome;
     }
-    return_unusual(vm, value)
+    return_unusual(vm, host, value)
 }
 #[inline(never)]
-fn finish_inline_async(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    mut value: Value,
-) -> Option<ReturnOutcome> {
+fn finish_inline_async(vm: &mut Vm, host: Hooks<'_>, mut value: Value) -> Option<ReturnOutcome> {
     let frame_index = vm.frames.len().checked_sub(1)?;
     let frame = vm.frames[frame_index];
     if frame.flags() & (FRAME_IS_ASYNC | FRAME_IS_INVOKE) != FRAME_IS_ASYNC {
@@ -203,7 +207,7 @@ fn finish_inline_async(
 /// Ends generators, traps and whatever else has something to do before it returns. Callbacks return
 /// all the time and must not pay for the registers that this needs.
 #[inline(never)]
-fn return_unusual(vm: &mut Vm, mut value: Value) -> ReturnOutcome {
+fn return_unusual(vm: &mut Vm, host: Hooks<'_>, mut value: Value) -> ReturnOutcome {
     if let Some(outcome) = super::iter::finish_generator(vm, value) {
         return outcome;
     }
@@ -251,7 +255,7 @@ fn return_unusual(vm: &mut Vm, mut value: Value) -> ReturnOutcome {
         };
     }
     upvalue::close_upvalues(vm, frame.reg_base());
-    finish_return(vm, frame_index, frame, value)
+    finish_return(vm, host, frame_index, frame, value)
 }
 pub(crate) fn construct_default_derived(
     vm: &mut Vm,

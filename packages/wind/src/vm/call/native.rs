@@ -19,16 +19,16 @@ use crate::heap::{
 use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 
-use super::super::fast_ops::{pop_array_element, push_array_element};
-use super::super::host_class::NativeFn;
+use super::super::fast_ops::{pop_array_element, push_array_element, push_array_many};
 use super::super::indexed_ops::Ran;
 use super::super::packed::Packed;
 use super::super::{CallOutcome, OpResult, Vm, exception, iter, ops, plain_object};
 use super::rounds::{self, Method};
-use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args, settle, store_pc};
+use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args, settle};
 
 #[cfg(test)]
 mod tests;
+#[macro_use]
 mod shortcut;
 use shortcut::Shortcut;
 pub(crate) use shortcut::is_string_replace;
@@ -52,7 +52,7 @@ enum Owner {
 }
 
 #[rustfmt::skip]
-const MARKS: [(Owner, &[(&str, Shortcut)]); 19] = [
+const MARKS: [(Owner, &[(&str, Shortcut)]); 20] = [
     (
         Owner::Global,
         &[
@@ -158,6 +158,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 19] = [
             ("set", Shortcut::WEAK_MAP_SET),
         ],
     ),
+    (Owner::Prototype("WeakSet"), &[("has", Shortcut::WEAK_SET_HAS)]),
     (
         Owner::Prototype("DataView"),
         &[
@@ -245,7 +246,6 @@ fn mark(vm: &mut Vm, method: Option<ObjectId>, shortcut: Shortcut) {
     header.payload = u64::from(shortcut.0) << 32;
     vm.heap.set_header(id, &header);
 }
-
 fn find_owner(vm: &mut Vm, owner: Owner) -> Option<ObjectId> {
     match owner {
         Owner::Global => None,
@@ -310,32 +310,27 @@ fn read_operands(vm: &Vm, window: usize, argc: u8) -> (Value, Value, Value) {
 }
 
 const FAST_ARGS: usize = 4;
+#[inline(always)]
+fn pack_native_site(a: u8, argc: u8, instr_pc: u32, resume_pc: u32, has_state: bool) -> u64 {
+    super::pack_call_site(a, argc, instr_pc, resume_pc) | (u64::from(has_state) << 24)
+}
 
-/// Calls a stateless built-in with three or four arguments on the stack instead of through
-/// `call_general`, without enlarging the frame of shorter calls.
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn call_four(
+/// Calls a built-in without running shortcuts, used by the cold non-slot VM path.
+/// Keeps shortcut helpers single-caller so `call_known_slot` retains full inlining.
+#[inline(always)]
+pub(super) fn call_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     native: Native,
-    site: CallSite,
-    this: Value,
-    first: Value,
-    second: Value,
-    entry: NativeFn,
-) -> CallOutcome {
-    let extra = site.window() + 4;
-    let get = |at: usize| vm.regs.get(at).copied().unwrap_or_default();
-    let third = get(extra);
-    let fourth = get(extra + 1);
-    let few = [first, second, third, fourth];
-    match entry.invoke(vm, host, this, &few[..usize::from(site.argc)]) {
-        Ok(value) => CallOutcome::Value(value),
-        Err(error) => failed(vm, host, native, site, error),
-    }
+    a: u8,
+    argc: u8,
+    instr_pc: u32,
+    resume_pc: u32,
+) -> Ran {
+    let callee_index = u64::from(native.callee.raw()) | (u64::from(native.index) << 32);
+    let site_bits = pack_native_site(a, argc, instr_pc, resume_pc, native.has_state);
+    call_native_slow(vm, host, callee_index, site_bits)
 }
-
 /// Calls `native` with the receiver and the arguments in the call window. The caller stores the
 /// result, and nothing before that may allocate an object.
 #[allow(clippy::too_many_arguments)]
@@ -371,7 +366,9 @@ pub(super) fn call(
         if packed != Value::EMPTY.to_bits() {
             let packed = Packed::from_bits(packed);
             if packed.is_value() {
-                vm.regs[window] = packed.value();
+                if let Some(dst) = vm.regs.get_mut(window) {
+                    *dst = packed.value();
+                }
                 return Ran::Done;
             }
             return if packed.is_caught() {
@@ -381,33 +378,25 @@ pub(super) fn call(
             };
         }
     }
-    let index_state = u64::from(native.index) | (u64::from(native.has_state) << 32);
-    let a_argc = u32::from(a) | (u32::from(argc) << 8);
-    call_native_slow(
-        vm,
-        host,
-        native.callee,
-        index_state,
-        caller_base,
-        a_argc,
-        instr_pc,
-        resume_pc,
-    )
+    call_slow(vm, host, native, a, argc, instr_pc, resume_pc)
 }
-
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn call_native_slow(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    callee: ObjectId,
-    index_state: u64,
+#[inline(always)]
+fn unpack_call_slow(
+    callee_index: u64,
+    site_bits: u64,
     caller_base: usize,
-    a_argc: u32,
-    instr_pc: u32,
-    resume_pc: u32,
-) -> Ran {
-    let (a, argc) = (a_argc as u8, (a_argc >> 8) as u8);
+) -> Option<(Native, CallSite)> {
+    let callee = ObjectId::from_raw(callee_index as u32)?;
+    let a = site_bits as u8;
+    let argc = (site_bits >> 8) as u8;
+    let resume_pc = (site_bits >> 32) as u32;
+    let instr_pc = resume_pc.wrapping_sub(u32::from((site_bits >> 16) as u8));
+    let native = Native {
+        callee,
+        index: (callee_index >> 32) as u32,
+        shortcut: Shortcut::NONE,
+        has_state: (site_bits & (1u64 << 24)) != 0,
+    };
     let site = CallSite {
         caller_base,
         a,
@@ -415,42 +404,105 @@ fn call_native_slow(
         instr_pc,
         resume_pc,
     };
-    let native = Native {
-        callee,
-        index: index_state as u32,
-        shortcut: Shortcut::NONE,
-        has_state: (index_state >> 32) != 0,
+    Some((native, site))
+}
+#[inline(never)]
+fn call_native_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee_index: u64,
+    site_bits: u64,
+) -> Ran {
+    let a = site_bits as u8;
+    let argc = (site_bits >> 8) as u8;
+    let has_state = (site_bits & (1u64 << 24)) != 0;
+    let resume_pc = (site_bits >> 32) as u32;
+    let Some(frame) = vm.frames.last_mut() else {
+        return Ran::Unhandled;
     };
-    let window = site.window();
+    frame.set_pc(resume_pc);
+    let caller_base = frame.reg_base() as usize;
+    let window = caller_base + usize::from(a);
     let (this, first, second) = read_operands(vm, window, argc);
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::BuiltinCall);
-    store_pc(vm, resume_pc);
+    let index = (callee_index >> 32) as u32;
     let few = [first, second];
+    if !has_state
+        && let Some(entry) = vm.natives.get(index as usize).copied()
+        && let Some(args) = few.get(..usize::from(argc))
+    {
+        return match entry.invoke(vm, host, this, args) {
+            Ok(value) => {
+                if let Some(dst) = vm.regs.get_mut(window) {
+                    *dst = value;
+                }
+                Ran::Done
+            }
+            Err(error) => failed_slow(vm, host, callee_index, site_bits, caller_base, error),
+        };
+    }
+    call_native_rest(
+        vm,
+        host,
+        callee_index,
+        site_bits,
+        caller_base,
+        this,
+        first,
+        second,
+    )
+}
+#[cold]
+#[inline(never)]
+fn failed_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee_index: u64,
+    site_bits: u64,
+    caller_base: usize,
+    error: JsError,
+) -> Ran {
+    let Some((native, site)) = unpack_call_slow(callee_index, site_bits, caller_base) else {
+        return Ran::Unhandled;
+    };
+    let outcome = failed(vm, host, native, site, error);
+    settle(vm, site.window(), outcome)
+}
+/// Handles stateful built-ins and stateless calls with three or more arguments.
+/// Kept out of `call_native_slow` so short calls build no `CallSite` on the stack.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn call_native_rest(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee_index: u64,
+    site_bits: u64,
+    caller_base: usize,
+    this: Value,
+    first: Value,
+    second: Value,
+) -> Ran {
+    let Some((native, site)) = unpack_call_slow(callee_index, site_bits, caller_base) else {
+        return Ran::Unhandled;
+    };
+    let window = site.window();
     if !native.has_state
+        && usize::from(site.argc) <= FAST_ARGS
         && let Some(entry) = vm.natives.get(native.index as usize).copied()
     {
-        if let Some(args) = few.get(..usize::from(argc)) {
-            return match entry.invoke(vm, host, this, args) {
-                Ok(value) => {
-                    vm.regs[window] = value;
-                    Ran::Done
-                }
-                Err(error) => {
-                    let outcome = failed(vm, host, native, site, error);
-                    settle(vm, window, outcome)
-                }
-            };
-        }
-        if usize::from(argc) <= FAST_ARGS {
-            let outcome = call_four(vm, host, native, site, this, first, second, entry);
-            return settle(vm, window, outcome);
-        }
+        let extra = window + 4;
+        let get = |at: usize| vm.regs.get(at).copied().unwrap_or_default();
+        let few = [first, second, get(extra), get(extra + 1)];
+        let outcome = match entry.invoke(vm, host, this, &few[..usize::from(site.argc)]) {
+            Ok(value) => CallOutcome::Value(value),
+            Err(error) => failed(vm, host, native, site, error),
+        };
+        return settle(vm, window, outcome);
     }
     let outcome = call_general(vm, host, native, site);
     settle(vm, window, outcome)
 }
-
 /// Calls functions that carry state, and those that get a longer list of arguments. Only these
 /// need the space for one, and it is a copy because the function can change the registers.
 #[inline(never)]
@@ -558,6 +610,9 @@ fn take_shortcut(
         return call_next_packed(vm, host, window, argc, resume_pc);
     }
     if shortcut.0 >= Shortcut::BIND.0 {
+        if shortcut == Shortcut::WEAK_SET_HAS {
+            return weak::weak_set_shortcut(vm, this, first).to_bits();
+        }
         if let Some(method) = Method::of(shortcut.0) {
             return rounds::start(vm, host, method, window, a, argc, instr_pc, resume_pc);
         }
@@ -578,12 +633,12 @@ fn take_shortcut(
             vm, host, shortcut, window, argc, this, first, second,
         );
     }
+    if shortcut == Shortcut::REFLECT_GET {
+        return super::accessor::reflect_get_packed(vm, window, a, argc, resume_pc, first, second);
+    }
     #[cfg(test)]
     let before = footprint(vm);
-    let reflect = matches!(
-        shortcut,
-        Shortcut::REFLECT_GET | Shortcut::REFLECT_HAS | Shortcut::REFLECT_SET
-    );
+    let reflect = matches!(shortcut, Shortcut::REFLECT_HAS | Shortcut::REFLECT_SET);
     let value = if reflect {
         reflect_shortcut(vm, shortcut, window, argc, first, second)
     } else {
@@ -700,14 +755,18 @@ fn answer(
             plain_object::has_own(vm, first, second).map_or(Value::EMPTY, bool_value)
         }
         Shortcut::IS_ARRAY => is_array(vm, first),
-        Shortcut::PUSH if count == 1 => {
+        Shortcut::PUSH => {
             let array = miss!(this.as_object());
-            push_array_element(vm, array, first)
+            if count == 1 {
+                push_array_element(vm, array, first)
+            } else {
+                push_array_many(vm, array, window, count)
+            }
         }
-        Shortcut::POP => this
-            .as_object()
-            .and_then(|array| pop_array_element(vm, array))
-            .unwrap_or(Value::EMPTY),
+        Shortcut::POP => {
+            let array = miss!(this.as_object());
+            pop_array_element(vm, array)
+        }
         Shortcut::INDEX_OF if count == 1 => {
             search_shortcut_fwd(vm, this, first, IndexEqMode::StrictEq)
         }
@@ -715,7 +774,7 @@ fn answer(
             search_shortcut_fwd(vm, this, first, IndexEqMode::SameValueZero)
         }
         Shortcut::LAST_INDEX_OF if count == 1 => search_shortcut_rev(vm, this, first),
-        Shortcut::JOIN => join::join_plain(vm, this, first).unwrap_or(Value::EMPTY),
+        Shortcut::JOIN => join::join_plain(vm, this, first),
         Shortcut::MAP_GET => {
             let map = miss!(payload_of(vm, this, ObjectKind::Map));
             keyed::map_get(vm, map, first)
@@ -778,10 +837,7 @@ fn answer(
             if first.is_string() {
                 first
             } else if first.is_i32() {
-                vm.heap
-                    .strings
-                    .primitive_text(first)
-                    .map_or(Value::EMPTY, Value::from_string)
+                i32_to_string(vm, first)
             } else {
                 Value::EMPTY
             }
@@ -796,6 +852,24 @@ fn answer(
     }
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn unit_at_slow(vm: &mut Vm, id: StringId, index: u32) -> i32 {
+    vm.heap.strings.unit_at(id, index).map_or(-1, i32::from)
+}
+#[inline(always)]
+pub(super) fn unit_at_fallback(vm: &mut Vm, id: StringId, index: u32) -> Option<u16> {
+    let unit = unit_at_slow(vm, id, index);
+    (unit >= 0).then_some(unit as u16)
+}
+
+#[inline(never)]
+fn i32_to_string(vm: &mut Vm, value: Value) -> Value {
+    vm.heap
+        .strings
+        .primitive_text(value)
+        .map_or(Value::EMPTY, Value::from_string)
+}
 fn bool_value(flag: bool) -> Value {
     if flag { Value::TRUE } else { Value::FALSE }
 }
@@ -884,10 +958,7 @@ fn reflect_shortcut(
     if shortcut == Shortcut::REFLECT_SET {
         return reflect_set(vm, window, argc, first, id, atom).unwrap_or(Value::EMPTY);
     }
-    if shortcut == Shortcut::REFLECT_HAS {
-        return plain_object::has_cached(vm, id, atom).map_or(Value::EMPTY, bool_value);
-    }
-    plain_object::read_cached(vm, id, atom).unwrap_or(Value::EMPTY)
+    plain_object::has_cached(vm, id, atom).map_or(Value::EMPTY, bool_value)
 }
 
 #[inline(always)]

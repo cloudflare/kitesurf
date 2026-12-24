@@ -595,3 +595,296 @@ fn non_ordinary_global_and_dict_inherited_accessor_edge_cases() {
         "31|2/50|60|true,true|10"
     );
 }
+
+#[test]
+fn call_method_ic_getters_and_proxy_traps_in_loop() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"var proto = {
+                get m() { return function(a, b) { return this.v + a + b } },
+                get nat() { return Math.max },
+                get bnd() { return function(x) { return this.v + x }.bind({ v: 100 }) },
+                get fin() {
+                    try { return 999 } finally {
+                        return function(x) { return this.v * x }
+                    }
+                },
+                get bad() { return 42 },
+                get boom() { throw new RangeError("get-boom") },
+                get rec() {
+                    return function(n) { return n <= 0 ? 0 : n + this.rec(n - 1) }
+                },
+            };
+            var o = Object.create(proto);
+            o.v = 10;
+            var own = { v: 20, get m() { return function(a) { return this.v + a } } };
+            var px = new Proxy({ v: 30 }, { get(t, k) {
+                return k === "m" ? function(a) { return t.v + a } : t[k]
+            } });
+            var badTarget = {};
+            Object.defineProperty(badTarget, "fixed", {
+                value: 1, writable: false, configurable: false,
+            });
+            var badPx = new Proxy(badTarget, { get(t, k) {
+                return k === "fixed" ? 2 : t[k]
+            } });
+            class Priv {
+                #v = 7;
+                get #m() { return (x) => this.#v + x }
+                run(x) { return this.#m(x) }
+            }
+            var priv = new Priv();
+            var wide = eval('(o) => { let ' + Array.from({ length: 270 },
+                (_, i) => 'v' + i + ' = ' + i).join()
+                + '; return o.m(v1, v269) + v268 }');
+            function runLoop(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += o.m(1, 2) + own.m(3) + px.m(4);
+                return s;
+            }
+            runLoop(4);"#,
+        )
+        .expect("setup");
+    let nested = total(Event::NestedRun);
+    let result = engine.eval_script("runLoop(10)").expect("loop");
+    assert_eq!(result, "700");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(total(Event::NestedRun) - nested, 1);
+    }
+    let result = engine
+        .eval_script(
+            r#"(() => {
+                const out = [];
+                out.push(String(o.m(2, 3)));
+                out.push(String(own.m(4)));
+                out.push(String(px.m(5)));
+                out.push(String(o.nat(4, 9)));
+                out.push(String(o.bnd(7)));
+                out.push(String(o.fin(3)));
+                out.push(String(o.rec(3)));
+                out.push(String(priv.run(2)));
+                try { o.bad() } catch (e) { out.push(e.name) }
+                try { o.boom() } catch (e) { out.push(e.name + ":" + e.message) }
+                try { badPx.fixed() } catch (e) { out.push("inv:" + e.name) }
+                out.push(String(wide(o)));
+                {
+                    const o = {};
+                    Object.defineProperty(o, "x", {
+                        configurable: true, get: async function() {},
+                    });
+                    try { o.x() } catch (e) { out.push(String(e)) }
+                }
+                {
+                    const o = {};
+                    Object.defineProperty(o, "x", {
+                        configurable: true, get: function*() {},
+                    });
+                    try { o.x() } catch (e) { out.push(String(e)) }
+                }
+                return out.join("|");
+            })()"#,
+        )
+        .expect("edge cases");
+    assert_eq!(
+        result,
+        "15|24|35|9|107|30|6|9|TypeError|RangeError:get-boom|\
+inv:TypeError|548|TypeError: o.x is not a function|\
+TypeError: o.x is not a function"
+    );
+}
+
+#[test]
+fn reflect_get_getters_in_loop_and_guards() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"const sym = Symbol("s");
+            const proto = {
+                get x() { return this.v + 1 },
+                get [sym]() { return this.v + 2 },
+                get sloppy() {
+                    return typeof this + ":" + (this === globalThis ? "G" : String(this))
+                },
+                get strict() { "use strict"; return typeof this + ":" + String(this) },
+                set onlySet(v) {},
+                get boom() { throw new TypeError("rg-boom") },
+            };
+            const o = Object.create(proto);
+            o.v = 10;
+            const own = { v: 20, get y() { return this.v + 5 } };
+            const recv = { v: 50 };
+            const map = new Map([[1, 2]]);
+            const pTarget = new Proxy({ get x() { return 77 } }, {});
+            const pProto = new Proxy({ get x() { return 88 } }, {});
+            const arr = [11, 22];
+            Object.defineProperty(arr, "g", { get() { return this[0] + this[1] + 69 } });
+            function runReflect(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s += Reflect.get(o, "x") + Reflect.get(o, sym)
+                        + Reflect.get(own, "y") + Reflect.get(o, "x", recv);
+                }
+                return s;
+            }
+            runReflect(4);"#,
+        )
+        .expect("setup");
+    let nested = total(Event::NestedRun);
+    let result = engine.eval_script("runReflect(10)").expect("loop");
+    assert_eq!(result, "990");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(total(Event::NestedRun) - nested, 1);
+    }
+    let result = engine
+        .eval_script(
+            r#"(() => {
+                const out = [];
+                out.push(String(Reflect.get(o, "x")));
+                out.push(String(Reflect.get(o, sym)));
+                out.push(String(Reflect.get(own, "y")));
+                out.push(String(Reflect.get(o, "x", recv)));
+                out.push(Reflect.get(o, "sloppy", 42));
+                out.push(Reflect.get(o, "sloppy", null));
+                out.push(Reflect.get(o, "strict", 42));
+                out.push(Reflect.get(o, "strict", null));
+                out.push(String(Reflect.get(o, "onlySet")));
+                out.push(String(Reflect.get(map, "size")));
+                out.push(String(Reflect.get(pTarget, "x")));
+                out.push(String(Reflect.get(Object.create(pProto), "x")));
+                out.push(String(Reflect.get(arr, "0")));
+                out.push(String(Reflect.get(arr, "g")));
+                try { Reflect.get(o, "boom") } catch (e) {
+                    out.push(e.name + ":" + e.message)
+                }
+                try { Reflect.get(map, "size", {}) } catch (e) {
+                    out.push("brand:" + e.name)
+                }
+                Object.defineProperty(proto, "x", { configurable: true, value: 999 });
+                out.push(String(Reflect.get(o, "x")));
+                delete proto.x;
+                out.push(String(Reflect.get(o, "x")));
+                return out.join("|");
+            })()"#,
+        )
+        .expect("guards");
+    assert_eq!(
+        result,
+        "11|12|25|51|object:42|object:G|number:42|object:null|undefined|1|77|88|\
+11|102|TypeError:rg-boom|brand:TypeError|999|undefined"
+    );
+}
+
+#[test]
+fn megamorphic_find_by_name_sentinel_and_invalidation() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"const proto = { get x() { return this.v * 2 } };
+            const objs = Array.from({ length: 12 }, (_, i) => {
+                const o = Object.create(proto);
+                o.v = i + 1;
+                for (let j = 0; j < i; j++) o["k" + j] = j;
+                return o;
+            });
+            function sum(all) {
+                let s = 0;
+                for (let i = 0; i < all.length; i++) s += all[i].x;
+                return s;
+            }
+            sum(objs); sum(objs);"#,
+        )
+        .expect("setup");
+    let nested = total(Event::NestedRun);
+    let result = engine.eval_script("sum(objs)").expect("sum");
+    assert_eq!(result, "156");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(total(Event::NestedRun) - nested, 1);
+    }
+    let result = engine
+        .eval_script(
+            r#"(() => {
+                const out = [];
+                out.push(String(sum(objs)));
+                objs[3].x = 500;
+                out.push(String(objs[3].x));
+                Object.defineProperty(objs[4], "x", {
+                    value: 600, writable: true, configurable: true,
+                });
+                out.push(String(objs[4].x));
+                Object.defineProperty(proto, "x", {
+                    configurable: true, value: 7, writable: true,
+                });
+                out.push(String(objs[3].x));
+                out.push(String(objs[4].x));
+                Object.defineProperty(proto, "x", {
+                    configurable: true, get() { return this.v + 100 },
+                });
+                out.push(String(objs[0].x));
+                out.push(String(objs[4].x));
+                delete proto.x;
+                out.push(String(objs[3].x));
+                const dict = {};
+                for (let i = 0; i < 40; i++) dict["d" + i] = i;
+                for (let i = 0; i < 40; i++) delete dict["d" + i];
+                dict.x = 33;
+                const nullProto = Object.create(null);
+                nullProto.x = 44;
+                const proxy = new Proxy({ x: 56 }, {});
+                const readX = (o) => o.x;
+                for (let i = 0; i < 12; i++) readX(objs[i]);
+                out.push(String(readX(dict)));
+                out.push(String(readX(nullProto)));
+                out.push(String(readX(proxy)));
+                function namedFn() {}
+                out.push(namedFn.name);
+                out.push(String(new String("hi")[0]));
+                return out.join("|");
+            })()"#,
+        )
+        .expect("invalidation");
+    assert_eq!(
+        result,
+        "156|8|600|7|600|101|600|undefined|33|44|56|namedFn|h"
+    );
+}
+
+#[test]
+fn push_closure_fast_natives_and_function_call_apply() {
+    let source = r#"(() => {
+        const obj = { v: 100, own: 1 };
+        function add(a, b = 0) { return this.v + a + b }
+        function strictThis(x) {
+            "use strict";
+            return typeof this + ":" + String(this) + ":" + x;
+        }
+        function sloppyThis(x) {
+            return typeof this + ":" + (this === globalThis ? "G" : String(this))
+                + ":" + x;
+        }
+        const bound = function(x) { return this.v + x }.bind({ v: 15 });
+        class C { constructor(x) { this.x = x } }
+        const out = [];
+        out.push(String(add.call(obj, 2, 3)));
+        out.push(String(add.call(obj, 2)));
+        out.push(String(add.call(obj)));
+        out.push(String(add.call(obj, 2, 3, 99)));
+        out.push(strictThis.call(42, 1));
+        out.push(strictThis.call(null, 2));
+        out.push(sloppyThis.call(42, 3));
+        out.push(sloppyThis.call(null, 4));
+        out.push(String(Object.prototype.hasOwnProperty.call(obj, "own")));
+        out.push(String(Object.prototype.hasOwnProperty.call(obj, "missing")));
+        out.push(String(add.apply(obj, [4, 5])));
+        out.push(String(bound(7)));
+        out.push(String(Math.max(3, 8)));
+        out.push(String(new C(9).x));
+        try { C(9) } catch (e) { out.push(e.name) }
+        return out.join("|");
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("call fast paths"),
+        "105|102|NaN|105|number:42:1|object:null:2|object:42:3|object:G:4|\
+true|false|109|22|8|9|TypeError"
+    );
+}

@@ -274,7 +274,7 @@ test("non-cold dispatch calls are not deferred", () => {
         "<wind[deadbeef]::heap::arena::Arena<wind[deadbeef]::heap::elements::ElementsKind>>::record_write_at",
       ],
       [7, "wind[deadbeef]::vm::ic::proto_cache::inherited"],
-      [8, "wind[deadbeef]::vm::call::call_known"],
+      [8, "wind[deadbeef]::vm::call::call_known_slot"],
       [9, "wind[deadbeef]::vm::dispatch_cold::backward_slow"],
       [10, RUN_U32],
     ],

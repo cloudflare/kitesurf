@@ -175,7 +175,7 @@ pub(crate) fn enter_get_direct(
     proxy: Value,
     payload: u32,
     atom: Atom,
-    dest: u8,
+    dest: u16,
     resume_pc: u32,
 ) -> Option<OpResult> {
     if is_private_atom(atom) {
@@ -191,10 +191,7 @@ pub(crate) fn enter_get_direct(
         return Some(OpResult::Value(found));
     };
     let key_value = atom_key_value(vm, atom);
-    let answer = Answer {
-        dest: u16::from(dest),
-        resume_pc,
-    };
+    let answer = Answer { dest, resume_pc };
     let args = [data.target, key_value, proxy];
     let note = [data.target, atom_note(atom), Value::UNDEFINED];
     push(vm, data, trap, args, note, answer)
@@ -207,7 +204,7 @@ pub(crate) fn enter_get(
     vm: &mut Vm,
     proxy: Value,
     atom: Atom,
-    dest: Option<u8>,
+    dest: Option<u16>,
     resume_pc: u32,
 ) -> Option<OpResult> {
     let (kind, payload) = vm.heap.kind_payload_of(proxy.as_object()?);
@@ -215,10 +212,7 @@ pub(crate) fn enter_get(
         return None;
     }
     let answer = match dest {
-        Some(dest) => TrapAnswer::Direct(Answer {
-            dest: u16::from(dest),
-            resume_pc,
-        }),
+        Some(dest) => TrapAnswer::Direct(Answer { dest, resume_pc }),
         None => TrapAnswer::None,
     };
     start_get(vm, proxy, payload, atom, None, answer)

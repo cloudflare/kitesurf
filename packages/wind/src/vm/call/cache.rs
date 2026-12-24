@@ -2,23 +2,73 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use crate::compiler::bytecode::Entry;
+use crate::compiler::bytecode::{ChunkArena, Entry};
 use crate::value::ChunkId;
-
-use super::super::Vm;
 
 const LEN: usize = 1024;
 const MASK: usize = LEN - 1;
+
+#[cfg(target_pointer_width = "32")]
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct BodyCode(u64);
+
+#[cfg(target_pointer_width = "32")]
+impl BodyCode {
+    const EMPTY: Self = Self(0);
+
+    #[inline(always)]
+    const fn new(body: usize, code: usize) -> Self {
+        Self((body as u64) | ((code as u64) << 32))
+    }
+
+    #[inline(always)]
+    const fn body(self) -> usize {
+        self.0 as u32 as usize
+    }
+
+    #[inline(always)]
+    const fn code(self) -> usize {
+        (self.0 >> 32) as u32 as usize
+    }
+}
+
+#[cfg(not(target_pointer_width = "32"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BodyCode {
+    body: usize,
+    code: usize,
+}
+
+#[cfg(not(target_pointer_width = "32"))]
+impl BodyCode {
+    const EMPTY: Self = Self { body: 0, code: 0 };
+
+    #[inline(always)]
+    const fn new(body: usize, code: usize) -> Self {
+        Self { body, code }
+    }
+
+    #[inline(always)]
+    const fn body(self) -> usize {
+        self.body
+    }
+
+    #[inline(always)]
+    const fn code(self) -> usize {
+        self.code
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct CallEntry {
     pub(super) key: u64,
     pub(super) entry: Entry,
-    pub(super) body: usize,
-    pub(super) code: usize,
+    body_code: BodyCode,
     #[cfg(target_pointer_width = "32")]
-    _pad: [u32; 2],
+    _pad: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<CallEntry>() == 32);
@@ -27,11 +77,20 @@ impl CallEntry {
     const EMPTY: Self = Self {
         key: 0,
         entry: Entry::from_raw(0),
-        body: 0,
-        code: 0,
+        body_code: BodyCode::EMPTY,
         #[cfg(target_pointer_width = "32")]
-        _pad: [0; 2],
+        _pad: 0,
     };
+
+    #[inline(always)]
+    pub(super) const fn body(self) -> usize {
+        self.body_code.body()
+    }
+
+    #[inline(always)]
+    pub(super) const fn code(self) -> usize {
+        self.body_code.code()
+    }
 }
 
 /// Direct-mapped cache of compiled plain chunks, skipping chunk-table indexing and body reads.
@@ -67,48 +126,64 @@ impl Clone for CallCache {
 }
 
 #[inline(always)]
-pub(super) fn lookup(vm: &mut Vm, chunk: ChunkId) -> Option<CallEntry> {
+pub(super) fn lookup(
+    chunks: &mut ChunkArena,
+    cache: &mut CallCache,
+    chunk: ChunkId,
+) -> Option<CallEntry> {
     let raw = chunk.0.get();
     let slot = (raw as usize) & MASK;
-    let key = (u64::from(vm.chunks.evictions()) << 32) | u64::from(raw);
-    if let Some(entries) = vm.call_cache.entries.as_deref() {
+    let key = (u64::from(chunks.evictions()) << 32) | u64::from(raw);
+    if let Some(entries) = cache.entries.as_deref() {
         let cached = entries[slot];
         if cached.key == key {
             return Some(cached);
         }
     }
-    fill(vm, chunk, slot, key)
+    if !fill(chunks, cache, chunk, slot, key) {
+        return None;
+    }
+    Some(cache.entries.as_deref()?[slot])
 }
 
 #[cold]
 #[inline(never)]
-fn fill(vm: &mut Vm, chunk: ChunkId, slot: usize, key: u64) -> Option<CallEntry> {
-    let evictions = vm.chunks.evictions();
-    let (entry, body) = vm
-        .chunks
+fn fill(
+    chunks: &mut ChunkArena,
+    cache: &mut CallCache,
+    chunk: ChunkId,
+    slot: usize,
+    key: u64,
+) -> bool {
+    let evictions = chunks.evictions();
+    let Some((entry, body)) = chunks
         .get_mut(chunk)
-        .and_then(|c| c.enter(Entry::CALLS | Entry::ASYNC_SYNC))?;
+        .and_then(|c| c.enter(Entry::CALLS | Entry::ASYNC_SYNC))
+    else {
+        return false;
+    };
     if body.lazy_id().is_some() {
-        return None;
+        return false;
     }
     let filled = CallEntry {
         key,
         entry,
-        body: core::ptr::from_ref(body).expose_provenance(),
-        code: body.code.as_ptr().expose_provenance(),
+        body_code: BodyCode::new(
+            core::ptr::from_ref(body).expose_provenance(),
+            body.code.as_ptr().expose_provenance(),
+        ),
         #[cfg(target_pointer_width = "32")]
-        _pad: [0; 2],
+        _pad: 0,
     };
-    let entries = vm
-        .call_cache
+    let entries = cache
         .entries
         .get_or_insert_with(|| Box::new([CallEntry::EMPTY; LEN]));
-    if vm.call_cache.code_epoch != evictions {
+    if cache.code_epoch != evictions {
         entries.fill(CallEntry::EMPTY);
-        vm.call_cache.code_epoch = evictions;
+        cache.code_epoch = evictions;
     }
     entries[slot] = filled;
-    Some(filled)
+    true
 }
 
 #[cfg(test)]
