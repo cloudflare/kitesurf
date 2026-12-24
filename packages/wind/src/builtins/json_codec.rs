@@ -11,6 +11,8 @@ use super::json_errors::{fault, unexpected_token};
 use crate::heap::{ElementsKind, FLAG_CALLABLE, Heap, ObjHeader, ObjectKind, SlabClass};
 use crate::shape::{DictObject, MAX_SHAPE_PROPS, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
+#[path = "json_buf.rs"]
+mod buf;
 #[path = "json_members.rs"]
 mod members;
 #[path = "json_shape_cache.rs"]
@@ -21,8 +23,9 @@ mod string_cache;
 mod stringify;
 #[path = "json_validator.rs"]
 mod validator;
-use shape_cache::{NO_HINT, ShapeCache, ShapeHint};
+use shape_cache::{CacheSlot, KeyMatch, NO_HINT, ShapeHint};
 use string_cache::StringCacheSlot;
+pub(crate) use shape_cache::ShapeCache as JsonShapeCache;
 pub(crate) use validator::validate_json_primitive;
 pub use stringify::json_stringify_value;
 pub(crate) use stringify::{DirectResult, json_stringify_direct};
@@ -172,29 +175,22 @@ enum ParsedStr<'a> {
     Plain(&'a str),
     Units(Vec<u16>),
 }
-struct Parser<'a> {
-    input: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-    heap: &'a mut Heap,
-    atoms: &'a mut AtomTable,
-    proto_obj: Option<ObjectId>,
-    proto_arr: Option<ObjectId>,
-    sources: Option<&'a mut JsonSources>,
-    reject_proto: Option<Atom>,
-    entries: SmallVec<[(Atom, Value); 8]>,
-    entry_sources: Vec<(usize, String)>,
-    array_values: SmallVec<[Value; 8]>,
-    shape_cache: Option<Box<ShapeCache>>,
-    string_cache: StringCacheSlot,
-    objects_seen: u32,
+#[rustfmt::skip]
+struct Parser<'a, 'b> {
+    input: &'a str, bytes: &'a [u8], pos: usize,
+    heap: &'a mut Heap, atoms: &'a mut AtomTable,
+    proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
+    sources: Option<&'a mut JsonSources>, reject_proto: Option<Atom>,
+    entries: SmallVec<[(Atom, Value); 8]>, entry_sources: Vec<(usize, String)>,
+    array_values: SmallVec<[Value; 8]>, shape_cache: CacheSlot<'b>,
+    string_cache: StringCacheSlot, objects_seen: u32,
 }
 enum CacheOutcome {
     Hit(ObjectId, ShapeHint),
     Continue { is_first: bool },
     Closed,
 }
-impl<'a> Parser<'a> {
+impl<'a, 'b> Parser<'a, 'b> {
     #[inline]
     fn record_array_source(&mut self, owner: ObjectId, index: u32, value: Value, start: usize) {
         if self.sources.is_none() || value.is_object() {
@@ -251,10 +247,15 @@ impl<'a> Parser<'a> {
         self.skip_ws();
         if self.pos >= self.bytes.len() { return Err(unexpected_token(self.input, self.pos)); }
         let start = self.pos;
-        let value = self.parse_value(0)?;
-        if !value.is_object()
-            && let Some(sources) = self.sources.as_deref_mut()
-        {
+        let value = if self.bytes.get(self.pos) == Some(&b'{') && self.sources.is_none() {
+            let root = self.shape_cache.as_deref().map_or(ShapeHint::NONE, |c| c.last_root);
+            let (value, hint) = self.parse_object_hint(1, root)?;
+            if hint.slot != NO_HINT && let Some(cache) = self.shape_cache.as_deref_mut() {
+                cache.last_root = hint;
+            }
+            value
+        } else { self.parse_value(0)? };
+        if !value.is_object() && let Some(sources) = self.sources.as_deref_mut() {
             let source = self.input[start..self.pos].to_owned();
             sources.root = Some((value, source));
         }
@@ -303,13 +304,9 @@ impl<'a> Parser<'a> {
         match self.bytes.get(at) {
             None => return Err(fault(self.input, "Unterminated string", at)),
             Some(b'"') => {
-                self.pos = at + 1;
-                return Ok(ParsedStr::Plain(&self.input[start..at]));
-            }
+                self.pos = at + 1; return Ok(ParsedStr::Plain(&self.input[start..at])); }
             Some(b'\\') => {}
-            Some(_) => {
-                return Err(fault(self.input, "Bad control character in string literal", at));
-            }
+            Some(_) => return Err(fault(self.input, "Bad control character in string literal", at)),
         }
         let mut units = Vec::new();
         push_utf8_units(&self.input[start..at], &mut units);
@@ -325,8 +322,7 @@ impl<'a> Parser<'a> {
                 _ => {
                     let run = scan_ascii_stop::<false>(&self.bytes[self.pos..]);
                     push_utf8_units(&self.input[self.pos..self.pos + run], &mut units);
-                    self.pos += run;
-                }
+                    self.pos += run; }
             }
         }
     }
@@ -352,9 +348,13 @@ impl<'a> Parser<'a> {
         units.push(value);
         Ok(())
     }
+    #[rustfmt::skip]
     fn parse_string_value(&mut self) -> Result<Value, JsError> {
         let id = match self.parse_string_parts()? {
-            ParsedStr::Ascii(text) => self.string_cache.intern_ascii(&mut self.heap.strings, text),
+            ParsedStr::Ascii(text) => if matches!(self.string_cache, StringCacheSlot::Off)
+                && (2..=7).contains(&text.len()) {
+                self.heap.strings.intern_short_ascii(text.as_bytes())
+            } else { self.string_cache.intern_ascii(&mut self.heap.strings, text) },
             ParsedStr::Plain(text) => self.heap.strings.intern_name(text),
             ParsedStr::Units(units) => self.heap.strings.intern_utf16(&units),
         };
@@ -413,7 +413,6 @@ impl<'a> Parser<'a> {
         }
         self.parse_float(start, pos)
     }
-
     #[inline(never)]
     #[rustfmt::skip]
     fn parse_float(&mut self, start: usize, mut pos: usize) -> Result<Value, JsError> {
@@ -488,9 +487,8 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_ws();
             if self.peek() != Some(b'"') {
-                let what = if is_first { "Expected property name or '}'" } else {
-                    "Expected double-quoted property name"
-                };
+                let what = if is_first { "Expected property name or '}'" }
+                    else { "Expected double-quoted property name" };
                 return Err(self.fault(what));
             }
             is_first = false;
@@ -502,8 +500,7 @@ impl<'a> Parser<'a> {
             if self.peek() != Some(b':') {
                 return Err(fault(self.input, "Expected ':' after property name", self.pos));
             }
-            self.pos += 1;
-            self.skip_ws();
+            self.pos += 1; self.skip_ws();
             let start = self.pos;
             let value = self.parse_value(depth)?;
             if self.sources.is_some() && !value.is_object() { self.push_entry_source(base, start); }
@@ -515,8 +512,7 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     if first_entry && self.sources.is_none()
                         && let Some(done) = self.try_after_first(depth, base, atom)? {
-                        return Ok(Some(done));
-                    }
+                        return Ok(Some(done)); }
                     first_entry = false;
                 }
                 Some(b'}') => { self.pos += 1; return Ok(None); }
@@ -538,10 +534,9 @@ impl<'a> Parser<'a> {
         &mut self, depth: usize, base: usize, first: Atom,
     ) -> Result<Option<(ObjectId, ShapeHint)>, JsError> {
         self.skip_ws();
+        let (bytes, pos) = (self.bytes, self.pos);
         let Some(cache) = self.shape_cache.as_deref() else { return Ok(None); };
-        let Some((slot_idx, shape)) =
-            cache.lookup_after_first(first, self.atoms, self.bytes, self.pos)
-        else {
+        let Some((slot_idx, shape)) = cache.lookup_after_first(first, bytes, pos) else {
             return Ok(None);
         };
         match self.try_cached_keys(depth, base, slot_idx, shape, 1)? {
@@ -558,50 +553,61 @@ impl<'a> Parser<'a> {
         &mut self, depth: usize, base: usize, slot_idx: u8, expected: ShapeId, start_idx: usize,
     ) -> Result<CacheOutcome, JsError> {
         let header = self.shape_cache.as_deref()
-            .and_then(|cache| cache.header_of(slot_idx, expected));
-        let Some((count, class)) = header else {
+            .and_then(|cache| cache.header_and_atoms(slot_idx, expected));
+        let Some((count, class, has_proto, atoms)) = header else {
             return Ok(CacheOutcome::Continue { is_first: start_idx == 0 });
         };
+        if has_proto && self.reject_proto.is_some() {
+            return Ok(CacheOutcome::Continue { is_first: start_idx == 0 });
+        }
+        let mut vals = [Value::UNDEFINED; shape_cache::MAX_CACHED_PROPS];
         for idx in start_idx..count {
             self.skip_ws();
-            let atom = self.shape_cache.as_deref()
-                .and_then(|cache| cache.atom_at(slot_idx, expected, idx));
-            let Some(atom) = atom else {
-                return Ok(CacheOutcome::Continue { is_first: idx == 0 });
-            };
-            let Some(after) = shape_cache::key_matches_at(self.atoms, atom, self.bytes, self.pos)
-            else {
-                return Ok(CacheOutcome::Continue { is_first: idx == 0 });
-            };
-            self.pos = after;
-            if self.reject_proto == Some(atom) {
-                return Err(fault(self.input, "__proto__ key", self.pos));
-            }
-            if self.peek() == Some(b':') {
-                self.pos += 1;
-            } else {
-                self.skip_ws();
-                if self.peek() != Some(b':') {
-                    return Err(fault(self.input, "Expected ':' after property name", self.pos));
+            let (bytes, pos) = (self.bytes, self.pos);
+            let matched = self.shape_cache.as_deref().map_or(KeyMatch::Miss, |cache| {
+                cache.match_key_at(slot_idx, expected, idx, bytes, pos)
+            });
+            match matched {
+                KeyMatch::Colon(after) => self.pos = after,
+                KeyMatch::KeyOnly(after) => {
+                    self.pos = after; self.skip_ws();
+                    if self.peek() != Some(b':') { return Err(fault(self.input,
+                        "Expected ':' after property name", self.pos)); }
+                    self.pos += 1;
                 }
-                self.pos += 1;
+                KeyMatch::Miss => {
+                    for i in start_idx..idx { self.entries.push((atoms[i], vals[i])); }
+                    return Ok(CacheOutcome::Continue { is_first: idx == 0 }); }
             }
             self.skip_ws();
-            let value = self.parse_value(depth)?;
+            let value = if self.peek() == Some(b'{') {
+                let child = self.shape_cache.as_deref()
+                    .map_or(ShapeHint::NONE, |c| c.child_hint(slot_idx, expected, idx));
+                let (value, next) = self.parse_object_hint(depth + 1, child)?;
+                if next.slot != NO_HINT && (next.slot != child.slot || next.shape != child.shape)
+                    && let Some(c) = self.shape_cache.as_deref_mut()
+                { c.set_child_hint(slot_idx, expected, idx, next); }
+                value
+            } else { self.parse_value(depth)? };
             self.root_value(value);
-            self.entries.push((atom, value));
+            vals[idx] = value;
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
                     self.pos += 1;
-                    if idx + 1 == count { return Ok(CacheOutcome::Continue { is_first: false }); }
+                    if idx + 1 == count {
+                        for i in start_idx..count { self.entries.push((atoms[i], vals[i])); }
+                        return Ok(CacheOutcome::Continue { is_first: false }); }
                 }
                 Some(b'}') => {
                     self.pos += 1;
                     if idx + 1 == count {
-                        let id = self.finish_cached_object(base, count, class, expected);
-                        return Ok(CacheOutcome::Hit(id, ShapeHint::new(expected, slot_idx)));
-                    }
+                        if start_idx == 1 {
+                            vals[0] = self.entries[base].1; self.entries.truncate(base);
+                        }
+                        let id = self.finish_cached_object(&vals[..count], class, expected);
+                        return Ok(CacheOutcome::Hit(id, ShapeHint::new(expected, slot_idx))); }
+                    for i in start_idx..=idx { self.entries.push((atoms[i], vals[i])); }
                     return Ok(CacheOutcome::Closed);
                 }
                 _ => return Err(fault(
@@ -612,18 +618,11 @@ impl<'a> Parser<'a> {
     }
     #[rustfmt::skip]
     fn finish_cached_object(
-        &mut self, base: usize, count: usize, class: SlabClass, shape: ShapeId,
-    ) -> ObjectId {
+        &mut self, values: &[Value], class: SlabClass, shape: ShapeId) -> ObjectId {
         let mut header = ObjHeader::new(ObjectKind::Ordinary);
-        header.shape = shape;
-        header.proto = self.proto_obj;
-        let id = self.heap.alloc_object(class, header);
+        header.shape = shape; header.proto = self.proto_obj;
+        let id = self.heap.alloc_object_inline(class, header, values);
         self.root_value(Value::from_object(id));
-        for index in 0..count {
-            let value = self.entries[base + index].1;
-            self.heap.set_inline_value(id, index as u8, value);
-        }
-        self.entries.truncate(base);
         id
     }
     #[rustfmt::skip]
@@ -632,8 +631,7 @@ impl<'a> Parser<'a> {
         if members > usize::from(MAX_SHAPE_PROPS) {
             let id = self.finish_dict_object(base, src_base);
             self.entries.truncate(base);
-            return (Value::from_object(id), ShapeHint::NONE);
-        }
+            return (Value::from_object(id), ShapeHint::NONE); }
         let class = SlabClass::for_prop_count(members as u16);
         let id = self.alloc_object(class, false);
         let (cap, mut shape, mut prop_count, mut outside_reserved) =
@@ -645,30 +643,26 @@ impl<'a> Parser<'a> {
                 let dict_raw = self.heap.convert_shaped_to_dict(id);
                 self.insert_dict_entries(dict_raw, index);
                 if src_base < self.entry_sources.len() {
-                    self.flush_object_sources(base, src_base, id);
-                }
+                    self.flush_object_sources(base, src_base, id); }
                 self.entries.truncate(base);
-                return (Value::from_object(id), ShapeHint::NONE);
-            };
+                return (Value::from_object(id), ShapeHint::NONE); };
             if usize::from(offset) < cap {
                 self.heap.set_inline_value(id, offset as u8, value);
             } else {
                 let slot = usize::from(offset) - cap;
                 if !outside_reserved {
                     let count = members.saturating_sub(cap).max(slot + 1);
-                    outside_reserved = self.heap.reserve_outside_exact(id, count).is_some();
-                }
+                    outside_reserved = self.heap.reserve_outside_exact(id, count).is_some(); }
                 if outside_reserved { self.heap.set_outside_value(id, slot as u32, value); }
             }
         }
         self.heap.set_shape(id, shape);
         if src_base < self.entry_sources.len() { self.flush_object_sources(base, src_base, id); }
-        let hint = if self.sources.is_none() && self.objects_seen >= 2
+        let persistent = self.shape_cache.is_persistent();
+        let hint = if self.sources.is_none() && (self.objects_seen >= 2 || persistent)
             && members <= shape_cache::MAX_CACHED_PROPS && usize::from(prop_count) == members {
             self.record_cached_shape(base, members, shape, class)
-        } else {
-            ShapeHint::NONE
-        };
+        } else { ShapeHint::NONE };
         self.entries.truncate(base);
         (Value::from_object(id), hint)
     }
@@ -679,8 +673,7 @@ impl<'a> Parser<'a> {
         let Self { shape_cache, entries, atoms, .. } = self;
         let entries_slice = &entries[base..base + members];
         let atoms_ref: &AtomTable = atoms;
-        let cache = shape_cache.get_or_insert_with(|| Box::new(ShapeCache::new()));
-        cache.record(shape, class, entries_slice, atoms_ref)
+        shape_cache.get_or_init().record(shape, class, entries_slice, atoms_ref)
     }
     #[inline]
     #[rustfmt::skip]
@@ -740,10 +733,15 @@ impl<'a> Parser<'a> {
     #[rustfmt::skip]
     fn parse_array(&mut self, depth: usize) -> Result<Value, JsError> {
         if depth > MAX_JSON_DEPTH { return Err(fault(self.input, "Too much nesting", self.pos)); }
-        self.pos += 1;
-        self.skip_ws();
-        let id = self.alloc_object(SlabClass::Class0, true);
-        if self.peek() == Some(b']') { self.pos += 1; return Ok(Value::from_object(id)); }
+        self.pos += 1; self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            let id = self.alloc_object(SlabClass::Class0, true);
+            return Ok(Value::from_object(id)); }
+        // gc_zeal collects inside alloc_object and would sweep an unattached ElementsId
+        // allocated beforehand, so keep the array object alive before packing elements.
+        let prealloc = self.sources.is_some() || cfg!(feature = "gc_zeal");
+        let id = prealloc.then(|| self.alloc_object(SlabClass::Class0, true));
         let (base, mut all_i32, mut all_number, mut hint) =
             (self.array_values.len(), true, true, ShapeHint::NONE);
         loop {
@@ -754,22 +752,17 @@ impl<'a> Parser<'a> {
                 let (object, next_hint) = self.parse_object_hint(depth + 1, hint)?;
                 if next_hint.slot != NO_HINT { hint = next_hint; }
                 object
-            } else {
-                self.parse_value(depth)?
-            };
-            self.record_array_source(id, index, value, start);
+            } else { self.parse_value(depth)? };
+            if let Some(id) = id { self.record_array_source(id, index, value, start); }
             self.root_value(value);
-            all_i32 &= value.is_i32();
-            all_number &= value.is_number();
+            all_i32 &= value.is_i32(); all_number &= value.is_number();
             self.array_values.push(value);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
-                    self.pos += 1;
-                    self.skip_ws();
+                    self.pos += 1; self.skip_ws();
                     if self.peek() == Some(b']') {
-                        return Err(unexpected_token(self.input, self.pos));
-                    }
+                        return Err(unexpected_token(self.input, self.pos)); }
                 }
                 Some(b']') => { self.pos += 1; break; }
                 _ => return Err(fault(
@@ -779,9 +772,16 @@ impl<'a> Parser<'a> {
         let packed = pack_array(&self.array_values[base..], all_i32, all_number);
         let elements = self.heap.alloc_elements(packed);
         self.array_values.truncate(base);
-        let mut header = self.heap.header(id);
+        if let Some(id) = id {
+            let mut header = self.heap.header(id);
+            header.elements = Some(elements); self.heap.set_header(id, &header);
+            return Ok(Value::from_object(id));
+        }
+        let mut header = ObjHeader::new(ObjectKind::Array);
+        header.shape = ShapeId::DENSE_ARRAY; header.proto = self.proto_arr;
         header.elements = Some(elements);
-        self.heap.set_header(id, &header);
+        let id = self.heap.alloc_object(SlabClass::Class0, header);
+        self.root_value(Value::from_object(id));
         Ok(Value::from_object(id))
     }
 }
@@ -796,36 +796,19 @@ pub fn json_parse_into_heap(
     input: &str, heap: &mut Heap, atoms: &mut AtomTable,
     proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
 ) -> Result<Value, JsError> {
-    parse_impl(input, heap, atoms, proto_obj, proto_arr, None, None)
+    parse_impl(input, heap, atoms, proto_obj, proto_arr, None, None, CacheSlot::Owned(None))
 }
 /// Parses a JSON-shaped JS literal directly into `heap`, failing on any decoded `__proto__`
 /// key so callers fall back to the JS compiler for prototype-mutation semantics.
-pub(crate) fn json_parse_js_literal(
-    input: &str,
-    heap: &mut Heap,
-    atoms: &mut AtomTable,
-    proto_obj: Option<ObjectId>,
-    proto_arr: Option<ObjectId>,
-) -> Result<Value, JsError> {
-    let proto_atom = atoms.intern("__proto__");
-    parse_impl(
-        input,
-        heap,
-        atoms,
-        proto_obj,
-        proto_arr,
-        None,
-        Some(proto_atom),
-    )
-}
 #[rustfmt::skip]
-pub(crate) fn json_parse_string(
-    id: StringId, heap: &mut Heap, atoms: &mut AtomTable,
+pub(crate) fn json_parse_js_literal(
+    input: &str, heap: &mut Heap, atoms: &mut AtomTable,
     proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
 ) -> Result<Value, JsError> {
-    parse_string_impl(id, heap, atoms, proto_obj, proto_arr, None)
+    let proto_atom = atoms.intern("__proto__");
+    parse_impl(input, heap, atoms, proto_obj, proto_arr, None, Some(proto_atom),
+        CacheSlot::Owned(None))
 }
-
 #[optimize(size)]
 #[rustfmt::skip]
 pub(crate) fn json_parse_string_with_sources(
@@ -836,7 +819,6 @@ pub(crate) fn json_parse_string_with_sources(
     let value = parse_string_impl(id, heap, atoms, proto_obj, proto_arr, Some(&mut sources))?;
     Ok((value, sources))
 }
-
 #[rustfmt::skip]
 fn parse_string_impl(
     id: StringId, heap: &mut Heap, atoms: &mut AtomTable,
@@ -846,47 +828,69 @@ fn parse_string_impl(
     let base = heap.roots.push_frame();
     heap.roots.push(Value::from_string(id));
     let taken = heap.strings.take_parse_text(id);
-    let result = parse_impl(taken.as_str(), heap, atoms, proto_obj, proto_arr, sources, None);
+    let result = parse_impl(taken.as_str(), heap, atoms, proto_obj, proto_arr, sources, None,
+        CacheSlot::Owned(None));
     heap.strings.restore_parse_text(taken);
     heap.roots.pop_frame(base);
     result
 }
 
+#[rustfmt::skip]
+pub(crate) fn json_parse_string_vm(
+    vm: &mut crate::vm::Vm, id: StringId,
+) -> Result<Value, JsError> {
+    let base = vm.enter_roots();
+    let (object_proto, array_proto) = (vm.intrinsics.object_proto, vm.intrinsics.array_proto);
+    let result = if let Some(text) = vm.heap.strings.ascii_text(id) && text.len() <= 128 {
+        let mut buf = [0u8; 128]; let len = text.len();
+        buf[..len].copy_from_slice(text.as_bytes());
+        let input = core::str::from_utf8(&buf[..len]).unwrap_or("");
+        let (heap, atoms, cache) = vm.json_parse_parts();
+        parse_impl(input, heap, atoms, object_proto, array_proto,
+            None, None, CacheSlot::Borrowed(cache))
+    } else {
+        vm.root_temp(Value::from_string(id)); let taken = vm.heap.strings.take_parse_text(id);
+        let (heap, atoms, cache) = vm.json_parse_parts();
+        let result = parse_impl(taken.as_str(), heap, atoms, object_proto,
+            array_proto, None, None, CacheSlot::Borrowed(cache));
+        heap.strings.restore_parse_text(taken); result
+    };
+    vm.exit_roots(base);
+    result
+}
+
 #[optimize(size)]
+#[rustfmt::skip]
 pub(crate) fn validate_json_primitive_impl(input: &str) -> Result<(), JsError> {
-    let trimmed = input.trim_matches(|character| matches!(character, ' ' | '\t' | '\n' | '\r'));
+    let trimmed = input.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'));
     if input.is_empty() || trimmed != input {
-        return Err(JsError::new(
-            ErrorKind::SyntaxError,
-            "invalid JSON.rawJSON text",
-        ));
+        return Err(JsError::new(ErrorKind::SyntaxError, "invalid JSON.rawJSON text"));
     }
-    let bytes = input.as_bytes();
-    if matches!(bytes[0], b'{' | b'[') {
-        return Err(JsError::new(
-            ErrorKind::SyntaxError,
-            "JSON.rawJSON requires a primitive value",
-        ));
+    if matches!(input.as_bytes()[0], b'{' | b'[') {
+        return Err(JsError::new(ErrorKind::SyntaxError,
+            "JSON.rawJSON requires a primitive value"));
     }
-    let mut heap = Heap::new();
-    let mut atoms = AtomTable::new();
-    let _ = parse_impl(input, &mut heap, &mut atoms, None, None, None, None)?;
+    let mut heap = Heap::new(); let mut atoms = AtomTable::new();
+    let _ = parse_impl(input, &mut heap, &mut atoms, None, None, None, None,
+        CacheSlot::Owned(None))?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[rustfmt::skip]
-fn parse_impl(
+fn parse_impl<'b>(
     input: &str, heap: &mut Heap, atoms: &mut AtomTable,
     proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
     sources: Option<&mut JsonSources>,
     reject_proto: Option<Atom>,
+    shape_cache: CacheSlot<'b>,
 ) -> Result<Value, JsError> {
     let base = heap.roots.push_frame();
     let mut parser = Parser {
         input, bytes: input.as_bytes(), pos: 0, heap, atoms, proto_obj, proto_arr, sources,
         reject_proto,
         entries: SmallVec::new(), entry_sources: Vec::new(), array_values: SmallVec::new(),
-        shape_cache: None, string_cache: StringCacheSlot::for_input(input.len()),
+        shape_cache, string_cache: StringCacheSlot::for_input(input.len()),
         objects_seen: 0,
     };
     let result = parser.parse_document();
@@ -944,7 +948,6 @@ fn push_f64(out: &mut String, value: f64) {
         out.push_str(buffer.format_finite(value));
     }
 }
-
 #[cfg(test)]
 mod tests {
     fn eval(source: &str) -> String {
@@ -985,7 +988,6 @@ mod tests {
         );
     }
 }
-
 #[cfg(test)]
 #[path = "json_parse_tests.rs"]
 mod parse_tests;

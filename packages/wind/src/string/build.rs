@@ -49,6 +49,7 @@ enum Units {
 pub(crate) struct TextBuilder {
     units: Units,
     chunks: Option<Box<chunks::Latin1Chunks>>,
+    ascii: bool,
 }
 
 impl Default for TextBuilder {
@@ -56,6 +57,7 @@ impl Default for TextBuilder {
         Self {
             units: Units::Latin1(SmallVec::new()),
             chunks: None,
+            ascii: true,
         }
     }
 }
@@ -65,6 +67,7 @@ impl TextBuilder {
         Self {
             units: Units::Latin1(SmallVec::with_capacity(bytes)),
             chunks: None,
+            ascii: true,
         }
     }
 
@@ -125,6 +128,9 @@ impl TextBuilder {
             // Separators, digits and most parts of a template are a few bytes, and a bulk copy in
             // Wasm leaves the compiled code even for one.
             (Units::Latin1(out), Text::Latin1(&[byte])) => {
+                if byte >= 0x80 {
+                    self.ascii = false;
+                }
                 if out.len() == out.capacity() {
                     chunks::push_byte_grow(&mut self.chunks, out, byte);
                     return;
@@ -159,7 +165,11 @@ impl TextBuilder {
     }
 
     #[inline(always)]
+    #[cfg(test)]
     pub(crate) fn push_byte(&mut self, byte: u8) {
+        if byte >= 0x80 {
+            self.ascii = false;
+        }
         match &mut self.units {
             Units::Latin1(out) => {
                 if out.len() == out.capacity() {
@@ -174,6 +184,29 @@ impl TextBuilder {
 
     #[inline(always)]
     pub(crate) fn push_latin1(&mut self, bytes: &[u8]) {
+        if self.ascii && !bytes.is_ascii() {
+            self.ascii = false;
+        }
+        let Units::Latin1(out) = &mut self.units else {
+            self.push_text(Text::Latin1(bytes));
+            return;
+        };
+        if bytes.len() > out.capacity() - out.len() {
+            chunks::push_latin1_grow(&mut self.chunks, out, bytes);
+            return;
+        }
+        if bytes.len() <= FEW {
+            for &byte in bytes {
+                out.push(byte);
+            }
+        } else {
+            out.extend_from_slice(bytes);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn push_ascii(&mut self, bytes: &[u8]) {
+        debug_assert!(bytes.is_ascii());
         let Units::Latin1(out) = &mut self.units else {
             self.push_text(Text::Latin1(bytes));
             return;
@@ -192,6 +225,11 @@ impl TextBuilder {
     }
 
     pub(crate) fn push_string(&mut self, strings: &StringArena, id: StringId) {
+        if let Some(data) = strings.get(id)
+            && let StringKind::Ascii(text) = &data.kind
+        {
+            return self.push_ascii(text.as_bytes());
+        }
         if let Some(text) = strings.text(id) {
             return self.push_text(text);
         }
@@ -220,7 +258,7 @@ impl TextBuilder {
             self.push_string(strings, id);
             return true;
         }
-        with_primitive_text(value, |text| self.push_text(Text::Latin1(text))).is_some()
+        with_primitive_text(value, |text| self.push_ascii(text)).is_some()
     }
 
     pub(crate) fn truncate(&mut self, len: usize) {
@@ -239,7 +277,14 @@ impl TextBuilder {
     pub(crate) fn finish(self, strings: &mut StringArena) -> StringId {
         match (self.units, self.chunks) {
             (Units::Latin1(bytes), Some(state)) => {
-                chunks::finish_latin1_chunks(strings, state, bytes)
+                chunks::finish_latin1_chunks(strings, state, bytes, self.ascii)
+            }
+            (Units::Latin1(bytes), None) if self.ascii => {
+                if bytes.spilled() && bytes.len() > SHORT {
+                    strings.adopt_ascii(bytes.into_vec())
+                } else {
+                    strings.intern_ascii(&bytes)
+                }
             }
             (Units::Latin1(bytes), None) if bytes.spilled() => {
                 strings.adopt_latin1(bytes.into_vec())

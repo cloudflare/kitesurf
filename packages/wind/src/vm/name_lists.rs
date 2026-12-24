@@ -159,6 +159,56 @@ impl DeleteEntry {
     };
 }
 
+pub(crate) const JSON_LAYOUTS: usize = 128;
+
+pub(crate) struct JsonPlainLayout {
+    pub(crate) bytes: Box<[u8]>,
+    pub(crate) entries: Box<[(u32, u32, u16)]>,
+    pub(crate) ascii: bool,
+}
+
+#[derive(Clone)]
+pub(crate) enum JsonShapePlan {
+    Empty,
+    Fallback,
+    Indexed,
+    Plain(Arc<JsonPlainLayout>),
+}
+
+#[derive(Clone)]
+pub(crate) struct JsonLayoutEntry {
+    pub(crate) shape: ShapeId,
+    pub(crate) plan: JsonShapePlan,
+}
+
+impl JsonLayoutEntry {
+    const EMPTY: Self = Self {
+        shape: ShapeId::DICT,
+        plan: JsonShapePlan::Empty,
+    };
+}
+
+// Prototype ids here are live intrinsics and the epoch rejects reuse after a sweep;
+// parse shapes hold only ShapeIds and atoms that the shape table keeps alive.
+#[derive(Clone)]
+struct JsonCaches {
+    layouts: [JsonLayoutEntry; JSON_LAYOUTS],
+    protos: Option<(Option<ObjectId>, Option<ObjectId>, u32)>,
+    buf: Vec<u8>,
+    parse_shapes: Option<Box<crate::builtins::json_codec::JsonShapeCache>>,
+}
+
+impl JsonCaches {
+    fn empty() -> Self {
+        Self {
+            layouts: core::array::from_fn(|_| JsonLayoutEntry::EMPTY),
+            protos: None,
+            buf: Vec::new(),
+            parse_shapes: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Tables {
     for_in: [Entry; FOR_IN_LISTS],
@@ -190,29 +240,43 @@ impl Tables {
     }
 }
 
-/// This does not keep a list alive. A collection that frees one, young or full, also starts a new
-/// prototype epoch. So whatever is found here is still there, with all of its names.
+/// Caches own-key lists and lazy JSON codec tables without keeping GC cells alive.
+/// Non-JSON realms leave `json` as `None` so bootstrap heap layout stays unchanged.
 #[derive(Clone)]
-pub(crate) struct NameLists(Option<Box<Tables>>);
+pub(crate) struct NameLists {
+    tables: Option<Box<Tables>>,
+    json: Option<Box<JsonCaches>>,
+}
 
 impl NameLists {
     pub(crate) fn new() -> Self {
-        Self(Some(Box::new(Tables::empty())))
+        Self {
+            tables: Some(Box::new(Tables::empty())),
+            json: None,
+        }
     }
 
     /// Builds a zero-allocation placeholder name-list cache for the static VM swap slot.
     /// Leaves the table box unallocated until a real VM writes a cached entry.
     #[cold]
     pub(crate) fn empty_placeholder() -> Self {
-        Self(None)
+        Self {
+            tables: None,
+            json: None,
+        }
     }
 
     fn tables(&self) -> Option<&Tables> {
-        self.0.as_deref()
+        self.tables.as_deref()
     }
 
     fn tables_mut(&mut self) -> &mut Tables {
-        self.0.get_or_insert_with(|| Box::new(Tables::empty()))
+        self.tables.get_or_insert_with(|| Box::new(Tables::empty()))
+    }
+
+    fn json_mut(&mut self) -> &mut JsonCaches {
+        self.json
+            .get_or_insert_with(|| Box::new(JsonCaches::empty()))
     }
 
     fn slot(shape: ShapeId, proto: Option<ObjectId>) -> usize {
@@ -311,6 +375,87 @@ impl NameLists {
         let matched = hint.shape == shape && hint.key == key && hint.gc_count == gc_count;
         matched.then_some(hint.offset)
     }
+
+    pub(crate) fn json_layout_slot(shape: ShapeId) -> usize {
+        (shape.0.wrapping_mul(0x9E37_79B1) >> (u32::BITS - 7)) as usize
+    }
+
+    pub(crate) fn json_stringify_parts(
+        &mut self,
+    ) -> (&mut [JsonLayoutEntry; JSON_LAYOUTS], Vec<u8>) {
+        let json = self.json_mut();
+        let buf = core::mem::take(&mut json.buf);
+        (&mut json.layouts, buf)
+    }
+
+    pub(crate) fn return_json_buf(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() > 0 && buf.capacity() <= 4096 {
+            buf.clear();
+            self.json_mut().buf = buf;
+        }
+    }
+
+    pub(crate) fn json_parse_shapes_mut(
+        &mut self,
+    ) -> &mut crate::builtins::json_codec::JsonShapeCache {
+        self.json_mut()
+            .parse_shapes
+            .get_or_insert_with(|| Box::new(crate::builtins::json_codec::JsonShapeCache::new()))
+    }
+}
+
+impl Vm {
+    pub(crate) fn json_parse_parts(
+        &mut self,
+    ) -> (
+        &mut crate::heap::Heap,
+        &mut crate::atom::AtomTable,
+        &mut crate::builtins::json_codec::JsonShapeCache,
+    ) {
+        let cache = self.name_lists.json_parse_shapes_mut();
+        (&mut self.heap, &mut self.atoms, cache)
+    }
+
+    pub(crate) fn json_stringify_parts(
+        &mut self,
+    ) -> (
+        &mut crate::heap::Heap,
+        &mut crate::atom::AtomTable,
+        &mut [JsonLayoutEntry; JSON_LAYOUTS],
+        Vec<u8>,
+    ) {
+        let (layouts, buf) = self.name_lists.json_stringify_parts();
+        (&mut self.heap, &mut self.atoms, layouts, buf)
+    }
+
+    pub(crate) fn return_json_buf(&mut self, buf: Vec<u8>) {
+        self.name_lists.return_json_buf(buf);
+    }
+}
+
+pub(crate) fn json_plain_protos(vm: &mut Vm) -> (bool, bool) {
+    let object_proto = vm.intrinsics.object_proto;
+    let array_proto = vm.intrinsics.array_proto;
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let cached = vm.name_lists.json.as_deref().and_then(|j| j.protos);
+    if cached == Some((object_proto, array_proto, epoch)) {
+        return (true, true);
+    }
+    let o_plain =
+        object_proto.is_none_or(|id| super::plain_object::lacks_inherited(vm, id, Atom::TO_JSON));
+    let a_plain =
+        array_proto.is_none_or(|id| super::plain_object::lacks_inherited(vm, id, Atom::TO_JSON));
+    if o_plain && a_plain {
+        if let Some(id) = object_proto {
+            watch(vm, id, None);
+        }
+        if let Some(id) = array_proto {
+            watch(vm, id, None);
+        }
+        let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+        vm.name_lists.json_mut().protos = Some((object_proto, array_proto, epoch));
+    }
+    (o_plain, a_plain)
 }
 
 pub(crate) fn is_known_empty_for_in_proto(vm: &Vm, proto: ObjectId) -> bool {

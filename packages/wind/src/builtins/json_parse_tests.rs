@@ -278,3 +278,99 @@ fn parse_large_json_shares_repeated_ascii_values_and_preserves_reviver_and_keys(
         r#"40,true,true,true,40,40,k:"EventDispatch"|e:"\u0045ventDispatch"|k:"EventDispatch""#
     );
 }
+
+#[test]
+fn parse_persistent_shape_cache_child_hints_mismatches_and_proto() {
+    let mut engine = crate::Engine::new().expect("engine");
+    assert_eq!(
+        engine
+            .eval_script(
+                r#"var r1 = JSON.parse('{"a":1,"b":[1,2,3],"c":"text"}'); var r2 = JSON.parse('{"a":4,"b":[5,6],"c":"text"}'); r1.a = 9; [r1.a, r2.a, r2.b.join(','), r1.c === r2.c].join('|')"#
+            )
+            .expect("warm root"),
+        "9|4|5,6|true"
+    );
+    assert_eq!(
+        engine
+            .eval_script(
+                r#"var n1 = JSON.parse('{"p":{"x":1,"y":2},"q":{"t":"ok"}}'); var n2 = JSON.parse('{"p":{"x":3,"y":4},"q":{"t":"yes"}}'); var n3 = JSON.parse('{"p":{"z":5},"q":{"u":6,"v":7}}'); [n1.p.x, n2.p.y, n2.q.t, n3.p.z, n3.q.v].join('|')"#
+            )
+            .expect("nested hints"),
+        "1|4|yes|5|7"
+    );
+    assert_eq!(
+        engine
+            .eval_script(r#"JSON.stringify(JSON.parse('{"a":1,"b":2}'))"#)
+            .expect("cached"),
+        r#"{"a":1,"b":2}"#
+    );
+    assert_eq!(
+        engine
+            .eval_script(r#"JSON.stringify(JSON.parse('{"a":1}'))"#)
+            .expect("prefix"),
+        r#"{"a":1}"#
+    );
+    assert_eq!(
+        engine
+            .eval_script(r#"JSON.stringify(JSON.parse('{"a":1,"b":2,"d":4}'))"#)
+            .expect("extra"),
+        r#"{"a":1,"b":2,"d":4}"#
+    );
+    assert_eq!(
+        engine
+            .eval_script(r#"JSON.stringify(JSON.parse('{"a":1,"b":2,"a":9}'))"#)
+            .expect("duplicate"),
+        r#"{"a":9,"b":2}"#
+    );
+    assert_eq!(
+        engine
+            .eval_script(r#"JSON.stringify(JSON.parse('{"a" : 1, "b" : 2}'))"#)
+            .expect("whitespace"),
+        r#"{"a":1,"b":2}"#
+    );
+    assert_eq!(
+        engine
+            .eval_script(r#"JSON.stringify(JSON.parse('{"a":1,"\\u0062":2}'))"#)
+            .expect("escaped"),
+        r#"{"a":1,"b":2}"#
+    );
+    assert_eq!(
+        engine
+            .eval_script(
+                r#"var jp = JSON.parse('{"__proto__":{"x":1}}'); var jp2 = JSON.parse('{"__proto__":{"x":2}}'); var ev = eval('({"__proto__":{"x":3}})'); [Object.getPrototypeOf(jp) === Object.prototype, jp2.__proto__.x, Object.getPrototypeOf(ev) !== Object.prototype, ev.x].join('|')"#
+            )
+            .expect("proto"),
+        "true|2|true|3"
+    );
+    assert_eq!(
+        engine
+            .eval_script(
+                r#"var warm = JSON.parse('{"k0":1,"k1":2}'); [warm.k0, warm.k1].join('|')"#
+            )
+            .expect("warm eviction"),
+        "1|2"
+    );
+    let mut items = Vec::new();
+    for i in 0..80 {
+        items.push(format!("{{\"s{i}\":{i},\"t{i}\":{}}}", i + 1));
+    }
+    let big = format!("{{\"k0\":[{}],\"k1\":99}}", items.join(","));
+    let source = format!(
+        "var parsed = JSON.parse('{big}'); [parsed.k0.length, parsed.k0[79].t79, parsed.k1].join('|')"
+    );
+    assert_eq!(engine.eval_script(&source).expect("eviction"), "80|80|99");
+    engine
+        .eval_script(r#"var first = JSON.parse('{"c":"text"}'); first.c"#)
+        .expect("first short");
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script(r#"var second = JSON.parse('{"c":"text"}'); second.c === "text""#)
+            .expect("second short"),
+        "true"
+    );
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}

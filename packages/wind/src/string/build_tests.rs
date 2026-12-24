@@ -708,3 +708,60 @@ fn json_stringify_and_parse_round_trip_past_chunk_bytes() {
         Ok("true|60000|item_0|item_59999|[\"item_0\",|\"item_59999\"]")
     );
 }
+
+#[test]
+fn intern_ascii_and_text_builder_ascii_flag_preserve_representation() {
+    let mut arena = StringArena::new();
+    let inputs: [&[u8]; 5] = [
+        b"",
+        b"a",
+        b"0123456789abcd",
+        b"0123456789abcde",
+        b"0123456789abcdef0123456789abcdef",
+    ];
+    for bytes in inputs {
+        let id = arena.intern_ascii(bytes);
+        assert_eq!(arena.to_rust_string_lossy(id).as_bytes(), bytes);
+        assert!(arena.is_ascii(id));
+        if bytes.len() >= 2 {
+            assert!(matches!(
+                arena.get(id).map(|data| &data.kind),
+                Some(StringKind::Ascii(_))
+            ));
+        }
+    }
+    let mut flat = TextBuilder::default();
+    flat.push_ascii(b"0123456789abcdefghij");
+    let flat_id = flat.finish(&mut arena);
+    assert!(arena.is_ascii(flat_id));
+    assert!(matches!(
+        arena.get(flat_id).map(|data| &data.kind),
+        Some(StringKind::Ascii(_))
+    ));
+    let mut spilled = TextBuilder::default();
+    spilled.push_ascii(&[b's'; 100]);
+    let spilled_id = spilled.finish(&mut arena);
+    assert!(arena.is_ascii(spilled_id));
+    assert!(matches!(
+        arena.get(spilled_id).map(|data| &data.kind),
+        Some(StringKind::Ascii(_))
+    ));
+    let mut chunked = TextBuilder::default();
+    chunked.push_ascii(&vec![b'c'; 600_000]);
+    let chunked_id = chunked.finish(&mut arena);
+    assert!(arena.is_ascii(chunked_id));
+    assert_eq!(arena.len(chunked_id), 600_000);
+    let mut mixed = TextBuilder::default();
+    mixed.push_ascii(b"hello");
+    mixed.push_byte(0xE9);
+    let mixed_id = mixed.finish(&mut arena);
+    assert!(!arena.is_ascii(mixed_id));
+    assert!(matches!(
+        arena.get(mixed_id).map(|data| &data.kind),
+        Some(StringKind::Latin1(_))
+    ));
+    assert_eq!(
+        arena.latin1_bytes(mixed_id).as_deref(),
+        Some(&b"hello\xe9"[..])
+    );
+}
