@@ -93,20 +93,26 @@ impl<T: BufferBytes> Arena<T> {
     #[optimize(size)]
     pub(crate) fn trim_preserving_young(&mut self, at_once: bool) {
         let capacity = self.slots.capacity();
-        if !self
-            .meta
-            .should_trim(self.slots.len(), capacity, Self::SLOT_BYTES, at_once)
-        {
+        let Some(needed) =
+            self.meta
+                .trim_needed(self.slots.len(), capacity, Self::SLOT_BYTES, at_once)
+        else {
+            self.meta.trim_meta();
             return;
-        }
+        };
         let mut young: Vec<u32> = self.meta.free.drain(self.meta.unused..).collect();
         young.extend(self.meta.swept_len as u32..self.slots.len() as u32);
         let last = self.slots.iter().rposition(Option::is_some);
         let len = last.unwrap_or(0) + 1;
         self.slots.truncate(len);
-        let shrink = capacity >= len.saturating_mul(4);
+        let shrink = capacity >= len.saturating_mul(2);
         if shrink {
-            self.slots.shrink_to_fit();
+            let target = if at_once {
+                len
+            } else {
+                len.max(needed + needed / 4 + 1)
+            };
+            self.slots.shrink_to(target);
         }
         self.meta.free.clear();
         for raw in (1..len as u32).rev() {
@@ -114,12 +120,14 @@ impl<T: BufferBytes> Arena<T> {
                 self.meta.free.push(raw);
             }
         }
-        if shrink {
-            self.meta.free.shrink_to_fit();
-            self.meta.scratch.shrink_to_fit();
-        }
         self.meta.finish_trim(len);
         young.retain(|&raw| (raw as usize) < len && self.slots[raw as usize].is_some());
         self.meta.free.extend(young);
+        if shrink {
+            self.meta.free.shrink_to_fit();
+            self.meta.scratch.shrink_to_fit();
+        } else {
+            self.meta.trim_meta();
+        }
     }
 }

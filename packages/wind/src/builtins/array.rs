@@ -613,6 +613,9 @@ fn dense_add(vm: &mut Vm, id: ObjectId, args: &[Value], prepend: bool) -> R<Opti
         return Ok(None);
     };
     let len = array_len(vm, id);
+    if count32 == 0 {
+        return Ok(Some(len));
+    }
     if prepend {
         vm.charge_work(u64::from(len) + u64::from(count32))?;
     }
@@ -708,9 +711,17 @@ fn array_pop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Va
                         .get(kind.len().saturating_sub(1))
                         .is_none_or(|item| !item.is_empty())
             })
-            && let Some(mut kind) = vm.heap.elements.get_mut_to_pop(elements)
         {
-            return Ok(array_ops::pop_dense(&mut kind).unwrap_or(Value::UNDEFINED));
+            let popped = vm.heap.elements.get_mut_to_pop(elements).map(|mut kind| {
+                let value = array_ops::pop_dense(&mut kind).unwrap_or(Value::UNDEFINED);
+                (value, matches!(*kind, ElementsKind::Empty))
+            });
+            if let Some((value, empty)) = popped {
+                if empty {
+                    vm.heap.release_empty_elements(id, elements);
+                }
+                return Ok(value);
+            }
         }
         let len = length_of(vm, host, this)?;
         if len == 0 {
@@ -738,9 +749,21 @@ fn array_shift(
         let len = length_of(vm, host, this)?;
         if let Some(id) = shiftable(vm, this, len)?
             && let Some(elements) = vm.heap.elements_of(id)
-            && let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements)
         {
-            return Ok(array_ops::shift_dense(&mut kind).unwrap_or(Value::UNDEFINED));
+            let shifted = vm
+                .heap
+                .elements
+                .get_mut_same_bytes(elements)
+                .map(|mut kind| {
+                    let value = array_ops::shift_dense(&mut kind).unwrap_or(Value::UNDEFINED);
+                    (value, matches!(*kind, ElementsKind::Empty))
+                });
+            if let Some((value, empty)) = shifted {
+                if empty {
+                    vm.heap.release_empty_elements(id, elements);
+                }
+                return Ok(value);
+            }
         }
         if len == 0 {
             write_length(vm, host, this, 0)?;

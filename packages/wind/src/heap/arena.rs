@@ -20,6 +20,9 @@ const UNNOTICED_BYTES: usize = 128 * 1024;
 /// Backing size at which `Arena::slots` switches from doubling to quarter steps.
 /// Keeps small arenas fast while avoiding huge unused tails and pinning moves in large heaps.
 const QUARTER_GROW_BYTES: usize = 512 * 1024;
+/// Minimum spare capacity in `ArenaMeta::free` before full-GC trimming shrinks it in place.
+/// Avoids churning tiny lists while reclaiming hundreds of KiB left after large sweeps.
+const MIN_META_TRIM_BYTES: usize = 16 * 1024;
 const ROOM_MIN_BYTES: usize = 256 * 1024;
 const ROOM_LOOKAHEAD_BYTES: usize = 256 * 1024;
 
@@ -199,10 +202,16 @@ impl ArenaMeta {
     }
 
     #[inline(never)]
-    fn prepare_sweep(&mut self, full: bool) {
+    fn prepare_sweep(&mut self, full: bool, slots_len: usize) {
         self.scratch.clear();
         if full {
             self.free.clear();
+            let absent = slots_len
+                .saturating_sub(1)
+                .saturating_sub(self.clean.count());
+            if absent > self.free.capacity() {
+                self.free.reserve_exact(absent);
+            }
             return;
         }
         self.scratch.extend_from_slice(&self.free[self.unused..]);
@@ -245,19 +254,31 @@ impl ArenaMeta {
     }
 
     #[inline(never)]
-    fn should_trim(
+    fn trim_needed(
         &mut self,
         slots_len: usize,
         slots_capacity: usize,
         slot_bytes: usize,
         at_once: bool,
-    ) -> bool {
-        let mut needed = core::mem::take(&mut self.needed);
-        if at_once {
-            needed = self.live_len(slots_len);
+    ) -> Option<usize> {
+        let needed = core::mem::take(&mut self.needed);
+        if slots_capacity * slot_bytes < MIN_TRIM_BYTES {
+            return None;
         }
-        let is_small = slots_capacity * slot_bytes < MIN_TRIM_BYTES;
-        !is_small && (needed + 1) * 4 <= slots_capacity
+        let live = self.live_len(slots_len);
+        let needed = if at_once { live } else { needed.max(live) };
+        ((needed + 1) * 2 <= slots_capacity).then_some(needed)
+    }
+
+    #[inline(never)]
+    fn trim_meta(&mut self) {
+        if self.scratch.is_empty() && self.scratch.capacity() > 256 {
+            self.scratch = Vec::new();
+        }
+        let spare = self.free.capacity().saturating_sub(self.free.len());
+        if spare * size_of::<u32>() >= MIN_META_TRIM_BYTES {
+            self.free.shrink_to_fit();
+        }
     }
 
     #[inline(never)]
@@ -674,7 +695,7 @@ impl<T: BufferBytes> Arena<T> {
         let Self { slots, meta } = self;
         let len = slots.len();
         let before = meta.live_len(len);
-        meta.prepare_sweep(full);
+        meta.prepare_sweep(full, len);
         let swept_len = meta.swept_len;
         {
             let ArenaMeta {
@@ -701,18 +722,24 @@ impl<T: BufferBytes> Arena<T> {
     /// the free ones in order, so that the next values fill the gaps at the front.
     pub(super) fn trim(&mut self, at_once: bool) {
         let capacity = self.slots.capacity();
-        if !self
-            .meta
-            .should_trim(self.slots.len(), capacity, Self::SLOT_BYTES, at_once)
-        {
+        let Some(needed) =
+            self.meta
+                .trim_needed(self.slots.len(), capacity, Self::SLOT_BYTES, at_once)
+        else {
+            self.meta.trim_meta();
             return;
-        }
+        };
         let last = self.slots.iter().rposition(Option::is_some);
         let len = last.unwrap_or(0) + 1;
         self.slots.truncate(len);
-        let shrink = capacity >= len.saturating_mul(4);
+        let shrink = capacity >= len.saturating_mul(2);
         if shrink {
-            self.slots.shrink_to_fit();
+            let target = if at_once {
+                len
+            } else {
+                len.max(needed + needed / 4 + 1)
+            };
+            self.slots.shrink_to(target);
         }
         self.meta.free.clear();
         for raw in (1..len as u32).rev() {
@@ -723,6 +750,8 @@ impl<T: BufferBytes> Arena<T> {
         if shrink {
             self.meta.free.shrink_to_fit();
             self.meta.scratch.shrink_to_fit();
+        } else {
+            self.meta.trim_meta();
         }
         self.meta.finish_trim(len);
     }

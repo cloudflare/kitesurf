@@ -173,27 +173,30 @@ pub(super) fn pop_array_element(vm: &mut Vm, id: ObjectId) -> Option<Value> {
         return Some(Value::UNDEFINED);
     };
     let mut kind = vm.heap.elements.get_mut_to_pop(elements)?;
-    match &mut *kind {
-        ElementsKind::PackedI32(data) => data.pop().map(Value::from_i32),
-        ElementsKind::PackedF64(data) => data.pop().map(Value::from_f64),
-        ElementsKind::PackedValues(data) if !data.last()?.is_empty() => data.pop(),
+    let out = match &mut *kind {
+        ElementsKind::PackedI32(data) => return data.pop().map(Value::from_i32),
+        ElementsKind::PackedF64(data) => return data.pop().map(Value::from_f64),
+        ElementsKind::PackedValues(data) if !data.last()?.is_empty() => return data.pop(),
         ElementsKind::InlineI32 { len, data } => {
             let count = usize::from(*len);
             let value = *data.get(count.checked_sub(1)?)?;
-            if count == 1 {
-                *kind = ElementsKind::Empty;
-            } else {
+            if count > 1 {
                 *len = (count - 1) as u8;
+                return Some(Value::from_i32(value));
             }
-            Some(Value::from_i32(value))
+            *kind = ElementsKind::Empty;
+            Value::from_i32(value)
         }
         ElementsKind::InlineValue(value) => {
             let value = *value;
             *kind = ElementsKind::Empty;
-            Some(value)
+            value
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    drop(kind);
+    vm.heap.release_empty_elements(id, elements);
+    Some(out)
 }
 
 /// Whether header `word3` marks an extensible non-prototype dense array.

@@ -143,4 +143,21 @@ impl super::Heap {
         header.elements = Some(elements);
         self.set_header(id, &header);
     }
+
+    /// Releases an exclusively owned empty elements slot back to `header.elements = None`.
+    /// Callers must only invoke this when the array is unshared and has length zero.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn release_empty_elements(
+        &mut self,
+        id: crate::value::ObjectId,
+        elements: ElementsId,
+    ) {
+        let mut header = self.header(id);
+        debug_assert_eq!(header.elements, Some(elements));
+        debug_assert_eq!(header.flags & super::FLAG_SHARED_ELEMENTS, 0);
+        header.elements = None;
+        self.set_header(id, &header);
+        self.elements.free_owner(elements);
+    }
 }

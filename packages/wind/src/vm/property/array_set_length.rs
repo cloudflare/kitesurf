@@ -109,6 +109,18 @@ pub(super) fn set_array_length(
         bump_proto_if_needed(vm, id);
         return Ok(!blocked);
     };
+    if final_len == 0
+        && matches!(
+            vm.heap.elements.get(elements_id),
+            Some(
+                ElementsKind::Empty | ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_)
+            )
+        )
+    {
+        vm.heap.release_empty_elements(id, elements_id);
+        bump_proto_if_needed(vm, id);
+        return Ok(!blocked);
+    }
     let Some(mut kind) = vm.heap.elements.get_mut(elements_id) else {
         return Ok(!blocked);
     };

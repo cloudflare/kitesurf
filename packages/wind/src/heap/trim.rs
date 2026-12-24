@@ -16,7 +16,7 @@ pub(super) const MIN_TRIM_BYTES: usize = 64 * 1024;
 
 #[optimize(size)]
 fn is_mostly_unused(len: usize, capacity: usize, entry_bytes: usize) -> bool {
-    capacity * entry_bytes >= MIN_TRIM_BYTES && len * 4 <= capacity
+    capacity * entry_bytes >= MIN_TRIM_BYTES && len * 2 <= capacity
 }
 
 #[optimize(size)]
