@@ -160,11 +160,18 @@ impl Heap {
     pub(super) fn reserve_granules(&mut self, additional: usize) {
         let len = self.cells.len();
         if len + additional > self.cells.capacity() {
-            let hint = self.cells.as_ptr() as usize;
-            CELL_TABLE.store(hint, core::sync::atomic::Ordering::Relaxed);
-            self.cells.reserve_exact(growth(len, additional));
-            let current = self.cells.as_ptr() as usize;
-            CELL_TABLE.store(current, core::sync::atomic::Ordering::Relaxed);
+            let add = growth(len, additional);
+            // Publish the hint only once `cells` reaches the 256 KiB top-block threshold so
+            // pre-promotion code sees `cell_table_hint() == 0` while `promote_top` still hits.
+            if (len + add) * GRANULE_BYTES >= 256 * 1024 {
+                let hint = self.cells.as_ptr() as usize;
+                CELL_TABLE.store(hint, core::sync::atomic::Ordering::Relaxed);
+            }
+            self.cells.reserve_exact(add);
+            if self.cells.capacity() * GRANULE_BYTES >= 256 * 1024 {
+                let current = self.cells.as_ptr() as usize;
+                CELL_TABLE.store(current, core::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 

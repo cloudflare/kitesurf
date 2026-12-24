@@ -15,6 +15,7 @@ const INDEXED_RUNS: usize = 256;
 /// Fits in the two low bits of the first number of a run.
 /// The real count follows then.
 const MANY_WORDS: u64 = 3;
+const LARGE_SPAN_RUNS: usize = 256 * 1024;
 
 /// The spans of all code words. Neighbours with the same span are one run, which is stored as
 /// the number of its words, the distance from the start of the run before, and its length.
@@ -39,6 +40,10 @@ pub(crate) struct Checkpoint {
 
 impl SpanTable {
     pub(crate) fn pack(spans: &[Span]) -> Self {
+        Self::pack_with_hint(spans, crate::heap::cell_table_hint())
+    }
+
+    fn pack_with_hint(spans: &[Span], hint: usize) -> Self {
         let origin = spans.first().map_or(0, |span| span.start);
         let mut runs: SmallVec<[u8; 256]> = SmallVec::new();
         let mut index = Vec::new();
@@ -61,10 +66,17 @@ impl SpanTable {
             state.start = start_here;
             state.word += count as u32;
         }
+        // Shrink large spilled runs in place once the cell table is promoted, avoiding a copy
+        // above the AST while leaving pre-promotion top-level compiles on their compact path.
+        let runs = if hint != 0 && runs.spilled() && runs.capacity() >= LARGE_SPAN_RUNS {
+            runs.into_vec().into_boxed_slice()
+        } else {
+            runs.as_slice().into()
+        };
         Self {
             words: spans.len() as u32,
             origin,
-            runs: runs.as_slice().into(),
+            runs,
             index: index.into(),
         }
     }
