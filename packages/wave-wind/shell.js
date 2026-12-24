@@ -1,0 +1,76 @@
+// Thin V8/workerd I/O shell for wave-wind (~100 lines, ~3 KB vs. 1.80 MB dom-shim + page-script + wasm-glue).
+// V8 NEVER executes page JS, NEVER holds DOM wrappers, and NEVER parses dom-shim.
+// It only instantiates `wave_wind.wasm`, bridges network I/O, and forwards the KSC0 frame / metrics.
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+export class WaveWindShell {
+  constructor(instance) {
+    this.exports = instance.exports;
+    this.memory = instance.exports.memory;
+  }
+
+  static async create(wasmModule, width = 1280, height = 800) {
+    // wave_wind.wasm is a pure zero-import Wasm module (no wasm-bindgen, no js-sys, no getrandom).
+    const instance = await WebAssembly.instantiate(wasmModule, {});
+    const shell = new WaveWindShell(instance);
+    if (shell.exports.ww_init(width, height) !== 0) {
+      throw new Error("ww_init failed");
+    }
+    return shell;
+  }
+
+  _writeBytes(bytes) {
+    const ptr = this.exports.ww_alloc(bytes.length);
+    new Uint8Array(this.memory.buffer, ptr, bytes.length).set(bytes);
+    return ptr;
+  }
+
+  _readResult(len) {
+    if (!len) return new Uint8Array(0);
+    const ptr = this.exports.ww_result_ptr();
+    return new Uint8Array(this.memory.buffer, ptr, len).slice();
+  }
+
+  preload(url, status, contentType, bodyBytes) {
+    const u = enc.encode(url);
+    const c = enc.encode(contentType);
+    const b = bodyBytes instanceof Uint8Array ? bodyBytes : enc.encode(String(bodyBytes));
+    const up = this._writeBytes(u);
+    const cp = this._writeBytes(c);
+    const bp = this._writeBytes(b);
+    this.exports.ww_preload(up, u.length, cp, c.length, bp, b.length, status);
+    this.exports.ww_dealloc(up, u.length);
+    this.exports.ww_dealloc(cp, c.length);
+    this.exports.ww_dealloc(bp, b.length);
+  }
+
+  loadPage(url, html, { runScripts = true, paint = true } = {}) {
+    const u = enc.encode(url);
+    const h = enc.encode(html);
+    const up = this._writeBytes(u);
+    const hp = this._writeBytes(h);
+    const len = this.exports.ww_load_page(up, u.length, hp, h.length, runScripts ? 1 : 0, paint ? 1 : 0);
+    this.exports.ww_dealloc(up, u.length);
+    this.exports.ww_dealloc(hp, h.length);
+    return JSON.parse(dec.decode(this._readResult(len)));
+  }
+
+  evalJs(source) {
+    const s = enc.encode(source);
+    const sp = this._writeBytes(s);
+    const len = this.exports.ww_eval(sp, s.length);
+    this.exports.ww_dealloc(sp, s.length);
+    return dec.decode(this._readResult(len));
+  }
+
+  renderKsc0() {
+    const len = this.exports.ww_render_ksc0();
+    return this._readResult(len);
+  }
+
+  wasmMemoryBytes() {
+    return this.memory.buffer.byteLength;
+  }
+}

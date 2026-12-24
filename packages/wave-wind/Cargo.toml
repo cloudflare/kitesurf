@@ -1,0 +1,33 @@
+[package]
+name = "wave-wind"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cssparser = "0.38"
+markup5ever = "0.40"
+rustc-hash = "2"
+style = { package = "stylo", version = "0.25", default-features = false, features = ["servo"] }
+style_traits = { package = "stylo_traits", version = "0.25" }
+url = "2"
+wave-dom = { path = "../wave-dom" }
+wave-layout = { path = "../wave-layout" }
+wave-paint = { path = "../wave-paint" }
+wave-text = { path = "../wave-text" }
+wind = { path = "../wind", default-features = false, features = [
+  "annex-b",
+  "local-unicode-normalize",
+  "local-date-parse",
+  "local-number-formatters",
+  "local-uri",
+  "local-base64-hex",
+  "local-math-cold",
+  "local-disposable",
+] }
+
+[lints]
+workspace = true

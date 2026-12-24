@@ -1,0 +1,154 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_shared_library", "rust_test")
+load("//bazel:executors.bzl", "RUST", "RUST_LTO")
+
+exports_files(
+    ["Cargo.toml", "shell.js"],
+    visibility = ["//:__pkg__"],
+)
+
+_DEPS = [
+    "//packages/wave-dom:wave_dom",
+    "//packages/wave-layout:wave_layout",
+    "//packages/wave-paint:wave_paint",
+    "//packages/wave-text:wave_text",
+    "//packages/wind:wind_standalone",
+    "@crates//:cssparser",
+    "@crates//:markup5ever",
+    "@crates//:rustc-hash",
+    "@crates//:stylo",
+    "@crates//:stylo_traits",
+    "@crates//:url",
+]
+
+rust_library(
+    name = "wave_wind",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "wave_wind",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = _DEPS,
+)
+
+rust_shared_library(
+    name = "wave_wind_wasm_raw",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "wave_wind",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    exec_properties = RUST_LTO,
+    platform = "//bazel/rust:wasm32_unwind",
+    rustc_flags = [
+        "-Copt-level=3",
+        "-Ctarget-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext",
+    ],
+    tags = ["manual"],
+    deps = _DEPS,
+)
+
+# The shared workspace's getrandom pulls in wasm-bindgen/js-sys descriptors as dead exports and a
+# 203 KB `__wasm_bindgen_unstable` section. Strip both before wasm-opt so it can drop unreachable
+# code, and drop metadata sections the runtime never reads.
+genrule(
+    name = "wave_wind_wasm",
+    srcs = [":wave_wind_wasm_raw"],
+    outs = ["wave_wind.wasm"],
+    cmd = """
+        $(execpath @python_3_11//:python3) - $(location :wave_wind_wasm_raw) $@.stripped <<'PY'
+import sys
+
+def uleb(data, i):
+    value = 0
+    shift = 0
+    while True:
+        byte = data[i]
+        i += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, i
+        shift += 7
+
+def encode_uleb(value):
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+src, dst = sys.argv[1], sys.argv[2]
+data = open(src, "rb").read()
+out = bytearray(data[:8])
+i = 8
+while i < len(data):
+    section_id = data[i]
+    i += 1
+    size, i = uleb(data, i)
+    payload = data[i:i + size]
+    i += size
+    if section_id == 0:
+        name_len, j = uleb(payload, 0)
+        name = payload[j:j + name_len].decode("utf-8", "replace")
+        if name == "__wasm_bindgen_unstable":
+            continue
+    if section_id == 7:
+        count, j = uleb(payload, 0)
+        entries = bytearray()
+        kept = 0
+        for _ in range(count):
+            name_len, j = uleb(payload, j)
+            name = payload[j:j + name_len].decode("utf-8", "replace")
+            j += name_len
+            kind = payload[j]
+            j += 1
+            index, j = uleb(payload, j)
+            if name == "memory" or name.startswith("ww_"):
+                entries += encode_uleb(name_len) + name.encode()
+                entries += bytes([kind]) + encode_uleb(index)
+                kept += 1
+        payload = encode_uleb(kept) + entries
+    out.append(section_id)
+    out += encode_uleb(len(payload))
+    out += payload
+open(dst, "wb").write(out)
+PY
+        $(execpath //bazel:wasm_opt) -O3 \\
+            --enable-simd \\
+            --enable-bulk-memory \\
+            --enable-nontrapping-float-to-int \\
+            --enable-sign-ext \\
+            --enable-exception-handling \\
+            --enable-multivalue \\
+            --enable-reference-types \\
+            --remove-unused-module-elements \\
+            --merge-similar-functions \\
+            --duplicate-function-elimination \\
+            --strip-debug \\
+            --strip-producers \\
+            --strip-target-features \\
+            $@.stripped -o $@
+        rm -f $@.stripped
+    """,
+    exec_properties = RUST,
+    tags = ["manual"],
+    tools = [
+        "//bazel:wasm_opt",
+        "//bazel:wasm_opt_runtime",
+        "@python_3_11//:python3",
+        "@python_3_11//:files",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "wave_wind_test",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "wave_wind",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    exec_properties = RUST,
+    deps = _DEPS,
+)

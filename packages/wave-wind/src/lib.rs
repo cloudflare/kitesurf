@@ -1,0 +1,1073 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! `wave-wind`: Drop-V8 page runtime — Wind JS engine + Rust DOM Traits directly over Wave
+//! (`wave-dom`, `wave-layout`, `wave-paint`, `wave-text`) inside one single Wasm module.
+//!
+//! Zero JS `dom-shim`. Zero `wasm-bindgen` per-DOM-call glue.
+//! Untouched Wave DOM nodes cost 0 bytes in Wind; touched nodes cost 32 B (`SlabClass::Class0`).
+
+pub mod cssom;
+pub mod dom_bindings;
+pub mod events;
+pub mod observers;
+pub mod state;
+pub mod strings;
+pub mod traits;
+pub mod web_apis;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use url::Url;
+use wave_dom::{NodeId, NodeKind};
+use wind::error::JsError;
+use wind::realm::Realm;
+use wind::value::Value;
+
+use crate::events::TargetKey;
+use crate::state::{FetchResponse, StateGuard, WaveWindHost, WaveWindState};
+use crate::traits::{WaveDocument, WaveElement, WaveNode};
+
+/// High-level page runtime combining one Wind `Realm` + one `WaveWindState`.
+pub struct WaveWindEngine {
+    pub realm: Realm,
+    pub state: Rc<RefCell<WaveWindState>>,
+}
+
+/// Telemetry snapshot for benchmarking & comparing against Wave + V8 + `dom-shim`.
+#[derive(Clone, Debug, Default)]
+pub struct PageMetrics {
+    pub title: String,
+    pub dom_nodes: usize,
+    pub reflectors_live: usize,
+    pub reflectors_allocated: u64,
+    pub reflectors_swept: u64,
+    pub listener_nodes: usize,
+    pub dom_ops: u64,
+    pub selector_cache_hits: u64,
+    pub selector_cache_misses: u64,
+    pub attr_cache_hits: u64,
+    pub attr_cache_misses: u64,
+    pub layout_runs: u64,
+    pub paint_runs: u64,
+    pub ksc0_bytes: usize,
+    pub ksc0_ops: u32,
+    pub wind_alloc_count: u64,
+    pub wind_gc_count: u64,
+    pub scripts_executed: usize,
+    pub console_logs: usize,
+    pub errors: Vec<String>,
+}
+
+impl WaveWindEngine {
+    /// Creates a fresh Wind realm with all Rust DOM Traits + Web APIs installed directly on Wind.
+    pub fn new(width: f32, height: f32) -> Result<Self, JsError> {
+        let mut realm = Realm::new()?;
+        let state = Rc::new(RefCell::new(WaveWindState::new(&mut realm.vm, width, height)));
+        let mut host = WaveWindHost::new(Rc::clone(&state));
+        {
+            let _guard = StateGuard::enter(&state);
+            dom_bindings::install(&mut realm.vm, &mut host);
+            cssom::install(&mut realm.vm, &mut host);
+            observers::install(&mut realm.vm, &mut host);
+            web_apis::install(&mut realm.vm, &mut host);
+        }
+        Ok(Self { realm, state })
+    }
+
+    /// Registers an offline/preloaded subresource (`url -> response`) for hermetic page runs.
+    pub fn preload_resource(&mut self, url: impl Into<String>, status: u16, content_type: impl Into<String>, body: Vec<u8>) {
+        self.state.borrow_mut().preloaded_resources.insert(
+            url.into(),
+            FetchResponse {
+                status,
+                content_type: content_type.into(),
+                body,
+            },
+        );
+    }
+
+    /// Navigates to `url_str` with `html`, loads external `<link rel="stylesheet">` and `<script>`
+    /// resources from preloaded resources or the fetch hook, runs scripts, dispatches
+    /// `DOMContentLoaded` + `load`, drains timers/microtasks, and runs Wave layout + KSC0 paint.
+    pub fn load_page(
+        &mut self,
+        url_str: &str,
+        html: &str,
+        extra_css: &[&str],
+        run_scripts: bool,
+        paint: bool,
+    ) -> PageMetrics {
+        let mut host = WaveWindHost::new(Rc::clone(&self.state));
+        let _guard = StateGuard::enter(&self.state);
+        let mut scripts_executed = 0usize;
+
+        {
+            let mut s = self.state.borrow_mut();
+            s.url = Url::parse(url_str)
+                .unwrap_or_else(|_| Url::parse("about:blank").expect("valid about:blank"));
+            s.ready_state = "loading";
+            s.reflectors.clear();
+            s.host_objs.clear_node_caches();
+            s.pending_scripts.clear();
+            s.pending_links.clear();
+            s.errors.clear();
+            s.history_stack = vec![(s.url.to_string(), Value::NULL)];
+            s.history_index = 0;
+            s.page.load_html(html, url_str);
+            for css in extra_css {
+                s.page.add_stylesheet(css);
+            }
+        }
+
+        // Load linked `<link rel="stylesheet" href="...">` stylesheets from preloaded/host resources.
+        let linked_styles = self.collect_linked_stylesheets();
+        for (node, href) in linked_styles {
+            let fetched = self.state.borrow_mut().fetch_resource("GET", &href);
+            if let Some(resp) = fetched
+                && resp.status < 400
+                && let Ok(css) = std::str::from_utf8(&resp.body)
+            {
+                let mut s = self.state.borrow_mut();
+                s.page.doc.add_linked_stylesheet(node, css, None);
+                s.page.mark_mutated();
+            }
+        }
+
+        // Collect and execute `<script>` tags in document order.
+        if run_scripts {
+            let script_nodes = self.collect_scripts();
+            for snode in script_nodes {
+                if self.execute_script_node(snode, &mut host) {
+                    scripts_executed += 1;
+                }
+            }
+
+            // Execute any scripts dynamically appended during initial execution (e.g., webpack chunks).
+            for _ in 0..64 {
+                let _ = self.dispatch_pending_links(&mut host);
+                let next_batch: Vec<NodeId> = {
+                    let mut s = self.state.borrow_mut();
+                    std::mem::take(&mut s.pending_scripts)
+                };
+                if next_batch.is_empty() {
+                    break;
+                }
+                for snode in next_batch {
+                    if self.execute_script_node(snode, &mut host) {
+                        scripts_executed += 1;
+                    }
+                }
+            }
+            let _ = self.dispatch_pending_links(&mut host);
+
+            // Transition readyState -> interactive -> dispatch DOMContentLoaded.
+            self.state.borrow_mut().ready_state = "interactive";
+            self.dispatch_doc_event("DOMContentLoaded", &mut host);
+            let _ = self.dispatch_pending_links(&mut host);
+            let _ = web_apis::drain_timers_and_microtasks(
+                &mut self.realm.vm,
+                &mut host,
+                256,
+                false,
+                web_apis::MAX_TIMER_ADVANCE_MS,
+            );
+
+            // Transition readyState -> complete -> dispatch window load.
+            self.state.borrow_mut().ready_state = "complete";
+            self.dispatch_window_event("load", &mut host);
+            let _ = self.dispatch_pending_links(&mut host);
+
+            // Drain scheduled tasks/rAF/MessageChannel (React scheduler, Vue nextTick, etc.).
+            for _ in 0..8 {
+                let mut ran_links = self.dispatch_pending_links(&mut host);
+                let ran = web_apis::drain_timers_and_microtasks(
+                    &mut self.realm.vm,
+                    &mut host,
+                    512,
+                    true,
+                    web_apis::MAX_TIMER_ADVANCE_MS,
+                )
+                .unwrap_or(0);
+                ran_links += self.dispatch_pending_links(&mut host);
+                // Execute any scripts dynamically appended by async tasks.
+                let dynamic_scripts: Vec<NodeId> = {
+                    let mut s = self.state.borrow_mut();
+                    std::mem::take(&mut s.pending_scripts)
+                };
+                let mut ran_scripts = 0;
+                for snode in dynamic_scripts {
+                    if self.execute_script_node(snode, &mut host) {
+                        scripts_executed += 1;
+                        ran_scripts += 1;
+                    }
+                }
+                let pending_scripts = !self.state.borrow().pending_scripts.is_empty();
+                if ran == 0 && ran_links == 0 && ran_scripts == 0 && !pending_scripts {
+                    break;
+                }
+            }
+        } else {
+            self.state.borrow_mut().ready_state = "complete";
+        }
+
+        if paint {
+            let _ksc0 = self.state.borrow_mut().page.render_ksc0();
+        }
+
+        self.snapshot_metrics(scripts_executed)
+    }
+
+    /// Evaluates an arbitrary JS script string in the page's Wind realm (like `Runtime.evaluate`).
+    pub fn eval_js(&mut self, source: &str) -> Result<String, String> {
+        let mut host = WaveWindHost::new(Rc::clone(&self.state));
+        let _guard = StateGuard::enter(&self.state);
+        let val = self
+            .realm
+            .vm
+            .eval_source(source, &mut host)
+            .map_err(|e| format!("{e:?}"))?;
+        let out = strings::with_js_str(&self.realm.vm, val, |s| s.to_owned());
+        // Execute dynamic scripts queued by the expression (e.g. webpack chunk loads triggered by
+        // a click handler). Each script drains its own microtasks; then flush timers once.
+        for _ in 0..16 {
+            let _ = self.dispatch_pending_links(&mut host);
+            let scripts: Vec<NodeId> = {
+                let mut s = self.state.borrow_mut();
+                std::mem::take(&mut s.pending_scripts)
+            };
+            if scripts.is_empty() {
+                break;
+            }
+            for snode in scripts {
+                let _ = self.execute_script_node(snode, &mut host);
+            }
+        }
+        let _ = web_apis::drain_timers_and_microtasks(
+            &mut self.realm.vm,
+            &mut host,
+            2048,
+            true,
+            1000.0,
+        );
+        for _ in 0..16 {
+            let _ = self.dispatch_pending_links(&mut host);
+            let scripts: Vec<NodeId> = {
+                let mut s = self.state.borrow_mut();
+                std::mem::take(&mut s.pending_scripts)
+            };
+            if scripts.is_empty() {
+                break;
+            }
+            for snode in scripts {
+                let _ = self.execute_script_node(snode, &mut host);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Runs Wave layout + KSC0 display-list paint and returns the raw KSC0 bytes.
+    pub fn render_ksc0(&mut self) -> Vec<u8> {
+        self.state.borrow_mut().page.render_ksc0()
+    }
+
+    /// Triggers a Wind GC cycle to verify wrapper preservation & sweeping.
+    pub fn force_gc(&mut self) {
+        let mut host = WaveWindHost::new(Rc::clone(&self.state));
+        let _guard = StateGuard::enter(&self.state);
+        let _ = self.realm.vm.collect_garbage(&mut host);
+    }
+
+    pub fn snapshot_metrics(&self, scripts_executed: usize) -> PageMetrics {
+        let s = self.state.borrow();
+        PageMetrics {
+            title: s.page.title(),
+            dom_nodes: s.page.doc.live_node_count(),
+            reflectors_live: s.reflectors.live_count,
+            reflectors_allocated: s.reflectors.total_allocated,
+            reflectors_swept: s.reflectors.total_swept,
+            listener_nodes: s.events.listener_node_count(),
+            dom_ops: s.page.dom_ops,
+            selector_cache_hits: s.page.selector_cache_hits,
+            selector_cache_misses: s.page.selector_cache_misses,
+            attr_cache_hits: s.strings.attr_cache_hits,
+            attr_cache_misses: s.strings.attr_cache_misses,
+            layout_runs: s.page.layout_runs,
+            paint_runs: s.page.paint_runs,
+            ksc0_bytes: s.page.last_ksc0_bytes,
+            ksc0_ops: s.page.last_ksc0_ops,
+            wind_alloc_count: self.realm.vm.heap.alloc_count(),
+            wind_gc_count: self.realm.vm.heap.gc_count(),
+            scripts_executed,
+            console_logs: s.console_logs.len(),
+            errors: s.errors.clone(),
+        }
+    }
+
+    fn collect_linked_stylesheets(&self) -> Vec<(NodeId, String)> {
+        let s = self.state.borrow();
+        let root = s.page.document_root();
+        let mut out = Vec::new();
+        for node in s.page.get_elements_by_tag_name(root, "link") {
+            let rel = s
+                .page
+                .get_attribute(node, &markup5ever::local_name!("rel"))
+                .map(|(_, v)| v.to_owned())
+                .unwrap_or_default();
+            if rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet"))
+                && let Some((_, href)) = s.page.get_attribute(node, &markup5ever::local_name!("href"))
+            {
+                out.push((node, href.to_owned()));
+            }
+        }
+        out
+    }
+
+    fn collect_scripts(&self) -> Vec<NodeId> {
+        let s = self.state.borrow();
+        let root = s.page.document_root();
+        s.page.get_elements_by_tag_name(root, "script")
+    }
+
+    fn execute_script_node(&mut self, node: NodeId, host: &mut WaveWindHost) -> bool {
+        let (script_type, src, inline_code) = {
+            let s = self.state.borrow();
+            if s.page.doc.links(node).map(|l| l.kind) != Some(NodeKind::Element) {
+                return false;
+            }
+            // Modern browser semantics: `<script nomodule>` is parsed but never fetched or
+            // executed (covers inline, external, module-type, and dynamically appended scripts).
+            if s.page
+                .has_attribute(node, &markup5ever::local_name!("nomodule"))
+            {
+                return false;
+            }
+            let stype = s
+                .page
+                .get_attribute(node, &markup5ever::local_name!("type"))
+                .map(|(_, v)| v.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let src = s
+                .page
+                .get_attribute(node, &markup5ever::local_name!("src"))
+                .map(|(_, v)| v.to_owned());
+            let inline = if src.is_none() {
+                s.page.text_content(node)
+            } else {
+                String::new()
+            };
+            (stype, src, inline)
+        };
+
+        // Ignore non-JS script types (e.g. application/json, application/ld+json, importmap).
+        if !script_type.is_empty()
+            && !matches!(
+                script_type.as_str(),
+                "text/javascript"
+                    | "application/javascript"
+                    | "application/ecmascript"
+                    | "text/ecmascript"
+                    | "module"
+            )
+        {
+            return false;
+        }
+
+        let (code, name) = if let Some(src_url) = src {
+            let resp = self.state.borrow_mut().fetch_resource("GET", &src_url);
+            match resp {
+                Some(r) if r.status < 400 => match String::from_utf8(r.body) {
+                    Ok(text) => (text, src_url),
+                    Err(_) => {
+                        self.dispatch_node_event(node, "error", host);
+                        return false;
+                    }
+                },
+                _ => {
+                    self.dispatch_node_event(node, "error", host);
+                    return false;
+                }
+            }
+        } else {
+            if inline_code.trim().is_empty() {
+                return false;
+            }
+            (inline_code, "<inline>".to_owned())
+        };
+
+        self.state.borrow_mut().current_script = Some(node);
+        let res = self.realm.vm.eval_source_named(host, &code, Some(&name));
+        self.state.borrow_mut().current_script = None;
+
+        if let Err(err) = res {
+            self.state
+                .borrow_mut()
+                .errors
+                .push(format!("{name}: {err:?}"));
+        }
+        let _ = self.dispatch_pending_links(host);
+        let _ = web_apis::drain_timers_and_microtasks(
+            &mut self.realm.vm,
+            host,
+            128,
+            false,
+            web_apis::MAX_TIMER_ADVANCE_MS,
+        );
+        let _ = self.dispatch_pending_links(host);
+
+        // Fire `load` event on external script elements (webpack chunk loader relies on this!).
+        if name != "<inline>" {
+            self.dispatch_node_event(node, "load", host);
+            let _ = web_apis::drain_timers_and_microtasks(
+                &mut self.realm.vm,
+                host,
+                128,
+                false,
+                web_apis::MAX_TIMER_ADVANCE_MS,
+            );
+        }
+        true
+    }
+
+    fn dispatch_node_event(&mut self, node: NodeId, event_type: &str, host: &mut WaveWindHost) {
+        let target_val = self.state.borrow_mut().wrap_node(&mut self.realm.vm, node);
+        let ev = web_apis::create_event_obj(
+            &mut self.realm.vm,
+            host,
+            "Event",
+            event_type,
+            false,
+            false,
+        );
+        let _ = dom_bindings::dispatch_event_on(
+            &mut self.realm.vm,
+            host,
+            TargetKey::Node(node),
+            target_val,
+            ev,
+        );
+    }
+
+    fn dispatch_pending_links(&mut self, host: &mut WaveWindHost) -> usize {
+        let links: Vec<NodeId> = {
+            let mut s = self.state.borrow_mut();
+            std::mem::take(&mut s.pending_links)
+        };
+        let count = links.len();
+        for node in links {
+            self.dispatch_node_event(node, "load", host);
+        }
+        count
+    }
+
+    fn dispatch_doc_event(&mut self, event_type: &str, host: &mut WaveWindHost) {
+        let doc_root = self.state.borrow().page.document_root();
+        let target_val = self.state.borrow_mut().wrap_node(&mut self.realm.vm, doc_root);
+        let ev = web_apis::create_event_obj(&mut self.realm.vm, host, "Event", event_type, true, false);
+        let _ = dom_bindings::dispatch_event_on(
+            &mut self.realm.vm,
+            host,
+            TargetKey::Node(doc_root),
+            target_val,
+            ev,
+        );
+    }
+
+    fn dispatch_window_event(&mut self, event_type: &str, host: &mut WaveWindHost) {
+        let win_val = Value::from_object(self.realm.vm.global_object.expect("global object"));
+        let ev = web_apis::create_event_obj(&mut self.realm.vm, host, "Event", event_type, false, false);
+        let _ = dom_bindings::dispatch_event_on(
+            &mut self.realm.vm,
+            host,
+            TargetKey::Window,
+            win_val,
+            ev,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal single-Wasm C-ABI for the thin V8/workerd I/O shell (8 exports total,
+// vs. 419 `#[wasm_bindgen]` exports + 337 KB glue JS in current Kitesurf!)
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static WASM_ENGINE: RefCell<Option<WaveWindEngine>> = const { RefCell::new(None) };
+    static WASM_LAST_RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_alloc(len: usize) -> *mut u8 {
+    let mut buf = Vec::<u8>::with_capacity(len);
+    let ptr = buf.as_mut_ptr();
+    std::mem::forget(buf);
+    ptr
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ww_dealloc(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() && len > 0 {
+        let _ = unsafe { Vec::from_raw_parts(ptr, 0, len) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_init(width: f32, height: f32) -> i32 {
+    // Drop the previous engine before constructing the new one so peak memory never holds
+    // two engines simultaneously.
+    WASM_ENGINE.with(|cell| *cell.borrow_mut() = None);
+    match WaveWindEngine::new(width, height) {
+        Ok(engine) => {
+            WASM_ENGINE.with(|cell| *cell.borrow_mut() = Some(engine));
+            0
+        }
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ww_preload(
+    url_ptr: *const u8,
+    url_len: usize,
+    ct_ptr: *const u8,
+    ct_len: usize,
+    body_ptr: *const u8,
+    body_len: usize,
+    status: u16,
+) -> i32 {
+    let url = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(url_ptr, url_len)) };
+    let ct = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ct_ptr, ct_len)) };
+    // wave-text uses fallback font metrics and never reads preloaded font bytes, so skip
+    // storing them to save ~1.46 MB on font-heavy pages.
+    if is_font_resource(url, ct) {
+        return 0;
+    }
+    let body = unsafe { std::slice::from_raw_parts(body_ptr, body_len) }.to_vec();
+    WASM_ENGINE.with(|cell| {
+        if let Some(engine) = cell.borrow_mut().as_mut() {
+            engine.preload_resource(url.to_owned(), status, ct.to_owned(), body);
+            0
+        } else {
+            -1
+        }
+    })
+}
+
+/// Returns true when a preloaded resource is a font that `wave-text` never reads.
+fn is_font_resource(url: &str, content_type: &str) -> bool {
+    let ct = content_type.split(';').next().unwrap_or("").trim();
+    if ct.eq_ignore_ascii_case("font/woff2")
+        || ct.eq_ignore_ascii_case("font/woff")
+        || ct.eq_ignore_ascii_case("font/ttf")
+        || ct.eq_ignore_ascii_case("font/otf")
+        || ct.eq_ignore_ascii_case("application/font-woff")
+        || ct.eq_ignore_ascii_case("application/font-woff2")
+        || ct.eq_ignore_ascii_case("application/vnd.ms-fontobject")
+        || ct.eq_ignore_ascii_case("application/x-font-ttf")
+        || ct.eq_ignore_ascii_case("application/x-font-opentype")
+    {
+        return true;
+    }
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .rsplit('/')
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    [".woff2", ".woff", ".ttf", ".otf", ".eot"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ww_load_page(
+    url_ptr: *const u8,
+    url_len: usize,
+    html_ptr: *const u8,
+    html_len: usize,
+    run_scripts: u32,
+    paint: u32,
+) -> usize {
+    let url = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(url_ptr, url_len)) };
+    let html = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(html_ptr, html_len)) };
+    WASM_ENGINE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(engine) = borrow.as_mut() else {
+            return 0;
+        };
+        let m = engine.load_page(url, html, &[], run_scripts != 0, paint != 0);
+        let error_list = m
+            .errors
+            .iter()
+            .take(10)
+            .map(|e| json_string(e))
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!(
+            "{{\"title\":{},\"domNodes\":{},\"reflectorsLive\":{},\"reflectorsAllocated\":{},\"reflectorsSwept\":{},\"listenerNodes\":{},\"domOps\":{},\"selectorHits\":{},\"selectorMisses\":{},\"attrHits\":{},\"attrMisses\":{},\"layoutRuns\":{},\"paintRuns\":{},\"ksc0Bytes\":{},\"ksc0Ops\":{},\"windAllocs\":{},\"windGcs\":{},\"scripts\":{},\"errors\":{},\"errorList\":[{}]}}",
+            json_string(&m.title),
+            m.dom_nodes,
+            m.reflectors_live,
+            m.reflectors_allocated,
+            m.reflectors_swept,
+            m.listener_nodes,
+            m.dom_ops,
+            m.selector_cache_hits,
+            m.selector_cache_misses,
+            m.attr_cache_hits,
+            m.attr_cache_misses,
+            m.layout_runs,
+            m.paint_runs,
+            m.ksc0_bytes,
+            m.ksc0_ops,
+            m.wind_alloc_count,
+            m.wind_gc_count,
+            m.scripts_executed,
+            m.errors.len(),
+            error_list,
+        );
+        let bytes = json.into_bytes();
+        let len = bytes.len();
+        WASM_LAST_RESULT.with(|r| *r.borrow_mut() = bytes);
+        len
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ww_eval(src_ptr: *const u8, src_len: usize) -> usize {
+    let src = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(src_ptr, src_len)) };
+    WASM_ENGINE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(engine) = borrow.as_mut() else {
+            return 0;
+        };
+        let out = engine.eval_js(src).unwrap_or_else(|e| format!("ERR: {e}"));
+        let bytes = out.into_bytes();
+        let len = bytes.len();
+        WASM_LAST_RESULT.with(|r| *r.borrow_mut() = bytes);
+        len
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_result_ptr() -> *const u8 {
+    WASM_LAST_RESULT.with(|r| r.borrow().as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_render_ksc0() -> usize {
+    WASM_ENGINE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(engine) = borrow.as_mut() else {
+            return 0;
+        };
+        let bytes = engine.render_ksc0();
+        let len = bytes.len();
+        WASM_LAST_RESULT.with(|r| *r.borrow_mut() = bytes);
+        len
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiny_page_runs_script_layout_and_computed_style() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><head><title>init</title></head><body><p id="p" style="color: rgb(255, 0, 0)">hello</p><script>document.title = "ran";</script></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], true, true);
+        assert_eq!(metrics.title, "ran");
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+
+        let rect = engine
+            .eval_js(
+                "(function(){var r=document.getElementById('p').getBoundingClientRect(); return r.width > 0 && r.height > 0 ? 'ok' : (r.width+','+r.height);})()",
+            )
+            .expect("rect");
+        assert_eq!(rect, "ok");
+
+        let color = engine
+            .eval_js("getComputedStyle(document.getElementById('p')).color")
+            .expect("computed color");
+        assert_eq!(color, "rgb(255, 0, 0)");
+    }
+
+    #[test]
+    fn gc_preserves_expando_and_listener_wrappers_and_sweeps_bare_ones() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body><div id="keep"></div><div id="sweep"></div></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+
+        let setup = engine
+            .eval_js(
+                r#"(function(){
+                    var keep = document.getElementById('keep');
+                    keep.__expando = 42;
+                    keep.addEventListener('click', function(){ this.__fired = 7; });
+                    var bare = document.createElement('div');
+                    bare.id = 'bare';
+                    document.body.appendChild(bare);
+                    bare.nodeType;
+                    var swept = document.getElementById('sweep');
+                    swept.nodeType;
+                    return 'ok';
+                })()"#,
+            )
+            .expect("setup");
+        assert_eq!(setup, "ok");
+
+        engine.force_gc();
+        let after = engine.snapshot_metrics(0);
+        assert!(
+            after.reflectors_swept > 0,
+            "expected bare reflectors to be swept, got {}",
+            after.reflectors_swept
+        );
+
+        let verify = engine
+            .eval_js(
+                r#"(function(){
+                    var keep = document.getElementById('keep');
+                    if (keep.__expando !== 42) return 'expando lost: ' + keep.__expando;
+                    keep.dispatchEvent(new Event('click'));
+                    if (keep.__fired !== 7) return 'listener lost: ' + keep.__fired;
+                    return 'ok';
+                })()"#,
+            )
+            .expect("verify");
+        assert_eq!(verify, "ok");
+    }
+
+    #[test]
+    fn css_style_declaration_supports_in_operator() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body><div id="d"></div></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var s = document.createElement('div').style;
+                    if (!('animation' in s)) return 'animation missing';
+                    if (!('transition' in s)) return 'transition missing';
+                    if (!('transform' in s)) return 'transform missing';
+                    if (!('display' in s)) return 'display missing';
+                    if (!('color' in s)) return 'color missing';
+                    if (!('cssText' in s)) return 'cssText missing';
+                    if ('WebkitAnimation' in s) return 'prefixed should be absent';
+                    return 'ok';
+                })()"#,
+            )
+            .expect("style in operator");
+        assert_eq!(result, "ok");
+    }
+
+    #[test]
+    fn svg_attribute_case_is_preserved() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body><svg id="s" viewBox="0 0 24 24"></svg></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var svg = document.getElementById('s');
+                    if (svg.getAttribute('viewBox') !== '0 0 24 24') return 'get parsed viewBox: ' + svg.getAttribute('viewBox');
+                    if (!svg.hasAttribute('viewBox')) return 'hasAttribute viewBox false';
+                    svg.setAttribute('viewBox', '0 0 10 10');
+                    if (svg.getAttribute('viewBox') !== '0 0 10 10') return 'set viewBox: ' + svg.getAttribute('viewBox');
+                    var names = svg.getAttributeNames();
+                    if (names.indexOf('viewBox') < 0) return 'names: ' + names.join(',');
+                    var created = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                    created.setAttribute('viewBox', '1 2 3 4');
+                    if (created.getAttribute('viewBox') !== '1 2 3 4') return 'created viewBox: ' + created.getAttribute('viewBox');
+                    if (created.getAttribute('viewbox') !== null) return 'created viewbox should be null';
+                    svg.removeAttribute('viewBox');
+                    if (svg.hasAttribute('viewBox')) return 'remove viewBox failed';
+                    return 'ok';
+                })()"#,
+            )
+            .expect("svg attrs");
+        assert_eq!(result, "ok");
+    }
+
+    #[test]
+    fn dom_parser_svg_returns_detached_svg_document_element() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body><div id="app">app</div></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var parsed = new DOMParser().parseFromString(
+                        '<svg id="__SVG_SPRITE_NODE__"><symbol id="icon-1"><path d="M0 0"/></symbol></svg>',
+                        'image/svg+xml'
+                    );
+                    var root = parsed.documentElement;
+                    if (!root) return 'no documentElement';
+                    if (root.localName !== 'svg') return 'root: ' + root.localName;
+                    if (root.getAttribute('id') !== '__SVG_SPRITE_NODE__') return 'id: ' + root.getAttribute('id');
+                    var symbol = root.querySelector('symbol');
+                    if (!symbol || symbol.getAttribute('id') !== 'icon-1') return 'symbol missing';
+                    if (!symbol.querySelector('path')) return 'path missing';
+                    var imported = document.importNode(root, true);
+                    if (imported.localName !== 'svg' || imported.getAttribute('id') !== '__SVG_SPRITE_NODE__') return 'import failed';
+                    document.body.appendChild(imported);
+                    if (document.querySelectorAll('body > html').length !== 0) return 'html nested in body';
+                    if (document.querySelectorAll('body > svg#__SVG_SPRITE_NODE__').length !== 1) return 'sprite not in body';
+                    return 'ok';
+                })()"#,
+            )
+            .expect("dom parser");
+        assert_eq!(result, "ok");
+    }
+
+    #[test]
+    fn repeated_geometry_reads_do_not_rerun_layout() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body><p id="p">hello</p></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, true);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let before = metrics.layout_runs;
+
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var p = document.getElementById('p');
+                    for (var i = 0; i < 20; i++) p.getBoundingClientRect();
+                    p.textContent = 'changed';
+                    for (var i = 0; i < 20; i++) p.getBoundingClientRect();
+                    return 'ok';
+                })()"#,
+            )
+            .expect("geometry");
+        assert_eq!(result, "ok");
+        let after = engine.snapshot_metrics(0).layout_runs;
+        assert_eq!(
+            after,
+            before + 1,
+            "expected one layout for one mutation, got {} before and {} after",
+            before,
+            after
+        );
+    }
+
+    #[test]
+    fn css_custom_property_roundtrip() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body><div id="d" style="--bg-opacity:.2"></div></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var d = document.getElementById('d');
+                    if (d.getAttribute('style') !== '--bg-opacity:.2') return 'parsed style=' + d.getAttribute('style');
+                    if (d.style.getPropertyValue('--bg-opacity') !== '.2') return 'get=' + d.style.getPropertyValue('--bg-opacity');
+                    d.style.setProperty('--bg-opacity', '.5');
+                    if (d.style.getPropertyValue('--bg-opacity') !== '.5') return 'after set=' + d.style.getPropertyValue('--bg-opacity') + ' attr=' + d.getAttribute('style');
+                    return 'ok';
+                })()"#,
+            )
+            .expect("custom prop");
+        assert_eq!(result, "ok");
+    }
+
+    #[test]
+    fn transition_computed_value() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><head><style>.x{transition:all .5s}</style></head><body><div id="d" class="x"></div></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var cs = getComputedStyle(document.getElementById('d'));
+                    window.__done = false;
+                    window.__raf = 0;
+                    window.__t = false;
+                    setTimeout(function(){ window.__t = true; }, 10);
+                    requestAnimationFrame(function(){ window.__raf = 1; requestAnimationFrame(function(){ window.__raf = 2; setTimeout(function(){ window.__done = true; }, 501); }); });
+                    return 'dur=' + cs.transitionDuration + ' delay=' + cs.transitionDelay + ' prop=' + cs.transitionProperty + ' done=' + window.__done + ' raf=' + window.__raf + ' t=' + window.__t;
+                })()"#,
+            )
+            .expect("computed transition");
+        let after = engine
+            .eval_js("window.__t + ',' + window.__raf + ',' + window.__done")
+            .expect("after");
+        assert!(result.starts_with("dur=0.5s delay=0s prop=all"), "{result}");
+        assert_eq!(after, "true,2,true");
+    }
+
+    #[test]
+    fn jquery_clone_checked_support() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let html = r#"<!doctype html><html><body><p>x</p></body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var fragment=document.createDocumentFragment();
+                    var div=fragment.appendChild(document.createElement("div"));
+                    var input=document.createElement("input");
+                    input.setAttribute("type","radio");
+                    input.setAttribute("checked","checked");
+                    input.setAttribute("name","t");
+                    div.appendChild(input);
+                    var c1=div.cloneNode(true).cloneNode(true);
+                    if (!c1.lastChild) return 'first clone lastChild null';
+                    div.innerHTML="<textarea>x</textarea>";
+                    var clone=div.cloneNode(true);
+                    if (!clone.lastChild) return 'clone lastChild null';
+                    if (clone.lastChild.defaultValue !== 'x') return 'defaultValue=' + clone.lastChild.defaultValue;
+                    return 'ok';
+                })()"#,
+            )
+            .expect("clone");
+        assert_eq!(result, "ok");
+    }
+
+    #[test]
+    fn dynamic_chunks_doc_write_and_timer_cap() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        engine.preload_resource(
+            "https://example.test/chunk.css",
+            200,
+            "text/css",
+            b"body { color: red; }".to_vec(),
+        );
+        engine.preload_resource(
+            "https://example.test/chunk.js",
+            200,
+            "text/javascript",
+            b"window.__chunkLoaded = true;".to_vec(),
+        );
+        let html = r#"<!doctype html><html><head></head><body>
+<script>
+window.__cssLoaded = false;
+var link = document.createElement('link');
+link.rel = 'stylesheet';
+link.href = '/chunk.css';
+link.onload = function(){ window.__cssLoaded = true; };
+document.head.appendChild(link);
+var s = document.createElement('script');
+s.src = '/chunk.js';
+document.head.appendChild(s);
+window.__longFired = false;
+setTimeout(function(){ window.__longFired = true; }, 120000);
+window.__shortFired = false;
+setTimeout(function(){ window.__shortFired = true; }, 10);
+</script>
+</body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], true, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    if (!window.__cssLoaded) return 'link load missing';
+                    if (!window.__chunkLoaded) return 'chunk script missing';
+                    if (!window.__shortFired) return 'short timer missing';
+                    if (window.__longFired) return 'long timer fired';
+                    return 'ok';
+                })()"#,
+            )
+            .expect("chunk check");
+        assert_eq!(result, "ok");
+
+        let written = engine
+            .eval_js(
+                r#"(function(){
+                    document.write('<!doctype html><html><head><title>x</title></head><body><div id="written">w</div></body></html>');
+                    var writtenHtml = document.body.innerHTML;
+                    if (writtenHtml.indexOf('<html') >= 0) return 'write html nested: ' + writtenHtml;
+                    if (writtenHtml.indexOf('<head') >= 0) return 'write head nested: ' + writtenHtml;
+                    if (!document.getElementById('written')) return 'written missing: ' + writtenHtml;
+                    document.body.innerHTML = '<html><head><title>y</title></head><body><span id="inner">i</span></body></html>';
+                    var html = document.body.innerHTML;
+                    if (html.indexOf('<html') >= 0) return 'html nested: ' + html;
+                    if (html.indexOf('<head') >= 0) return 'head nested: ' + html;
+                    if (!document.getElementById('inner')) return 'inner missing: ' + html;
+                    return 'ok';
+                })()"#,
+            )
+            .expect("doc write");
+        assert_eq!(written, "ok");
+    }
+
+    #[test]
+    fn nomodule_scripts_are_skipped() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        engine.preload_resource(
+            "https://example.test/nomodule.js",
+            200,
+            "text/javascript",
+            b"window.__externalNomodule = true;".to_vec(),
+        );
+        engine.preload_resource(
+            "https://example.test/normal.js",
+            200,
+            "text/javascript",
+            b"window.__externalNormal = true;".to_vec(),
+        );
+        let html = r#"<!doctype html><html><body>
+<script nomodule>window.__inlineNomodule = true;</script>
+<script>window.__inlineNormal = true;</script>
+<script nomodule src="/nomodule.js"></script>
+<script src="/normal.js"></script>
+<script type="module" nomodule>window.__moduleNomodule = true;</script>
+<script>
+  var s = document.createElement('script');
+  s.setAttribute('nomodule', '');
+  s.textContent = 'window.__dynamicNomodule = true;';
+  document.body.appendChild(s);
+</script>
+</body></html>"#;
+        let metrics = engine.load_page("https://example.test/", html, &[], true, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    return [
+                      window.__inlineNomodule,
+                      window.__inlineNormal,
+                      window.__externalNomodule,
+                      window.__externalNormal,
+                      window.__moduleNomodule,
+                      window.__dynamicNomodule
+                    ].map(function(v){ return v === undefined ? 'u' : String(v); }).join(',');
+                })()"#,
+            )
+            .expect("nomodule check");
+        assert_eq!(result, "u,true,u,true,u,u");
+    }
+}
