@@ -884,7 +884,8 @@ impl Vm {
     /// Returns the register base of the top frame.
     #[inline]
     pub(crate) fn top_reg_base(&self) -> usize {
-        self.top_frame().map_or(0, |frame| frame.reg_base as usize)
+        self.top_frame()
+            .map_or(0, |frame| frame.reg_base() as usize)
     }
 
     /// Clears pending exception state.

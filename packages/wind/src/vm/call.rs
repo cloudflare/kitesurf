@@ -361,7 +361,7 @@ fn iterated_value(vm: &mut Vm, instr_pc: u32) -> Option<Value> {
     let frame = vm.frames.last().copied()?;
     let word = *body_of(vm, frame.chunk).ok()?.code.get(instr_pc as usize)?;
     let creates = decode_op(word) == Opcode::Call && decode_c(word) == CALL_ITERATOR_METHOD;
-    let receiver = frame.reg_base as usize + usize::from(decode_a(word)) + 1;
+    let receiver = frame.reg_base() as usize + usize::from(decode_a(word)) + 1;
     creates.then(|| vm.regs.get(receiver).copied())?
 }
 fn fail_constructor(vm: &mut Vm, instr_pc: u32, callee: Value) -> CallOutcome {
@@ -388,7 +388,7 @@ fn current_site(
     resume_pc: u32,
 ) -> Option<(CallSite, CallFrame)> {
     let frame = vm.frames.last().copied()?;
-    let caller_base = frame.reg_base as usize;
+    let caller_base = frame.reg_base() as usize;
     Some((
         CallSite {
             caller_base,

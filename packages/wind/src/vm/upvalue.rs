@@ -313,7 +313,7 @@ pub(crate) fn create_closure(
     let mut upvalues = vm.heap.spare_lists.take(count);
     for index in 0..count {
         let descriptor = resident_body(vm, chunk)?.upvalues[index];
-        if let Some(upval) = resolve_upvalue(vm, frame_index, frame.reg_base, descriptor) {
+        if let Some(upval) = resolve_upvalue(vm, frame_index, frame.reg_base(), descriptor) {
             upvalues.push(upval);
         }
     }

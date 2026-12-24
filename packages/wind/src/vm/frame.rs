@@ -91,36 +91,152 @@ impl Default for CallFrameCold {
     }
 }
 
+/// Pointer pair (`upvals`, `body`) packed into one `u64` on 32-bit targets so `Resume::at`
+/// loads both with one `i64.load` and `push` writes both with one `i64.store`.
+#[cfg(target_pointer_width = "32")]
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FramePtrs(u64);
+
+#[cfg(target_pointer_width = "32")]
+impl FramePtrs {
+    #[inline(always)]
+    pub(crate) const fn new(upvals: usize, body: usize) -> Self {
+        Self((upvals as u64) | ((body as u64) << 32))
+    }
+
+    #[inline(always)]
+    pub(crate) const fn upvals(self) -> usize {
+        self.0 as u32 as usize
+    }
+
+    #[inline(always)]
+    pub(crate) const fn body(self) -> usize {
+        (self.0 >> 32) as u32 as usize
+    }
+}
+
+#[cfg(not(target_pointer_width = "32"))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FramePtrs {
+    upvals: usize,
+    body: usize,
+}
+
+#[cfg(not(target_pointer_width = "32"))]
+impl FramePtrs {
+    #[inline(always)]
+    pub(crate) const fn new(upvals: usize, body: usize) -> Self {
+        Self { upvals, body }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn upvals(self) -> usize {
+        self.upvals
+    }
+
+    #[inline(always)]
+    pub(crate) const fn body(self) -> usize {
+        self.body
+    }
+}
+
 /// A running function. The last fields repeat what its chunk and its closure say, so that a
 /// return to it needs neither of them. They hold addresses, as pointers would not be `Sync`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CallFrame {
+    /// Packed `(reg_base: u32) | ((ret_dst: u16) << 32) | ((flags: u16) << 48)` so
+    /// `fast_return` reads all three callee fields with one `i64.load` (one bounds check).
+    base_ret_flags: u64,
+    /// Packed `(upvals, body)` — one `u64` on wasm32 so `Resume::at` loads both in one `i64.load`.
+    ptrs: FramePtrs,
     pub chunk: ChunkId,
     pub closure: ObjectId,
     pub pc: u32,
-    pub reg_base: u32,
-    pub ret_dst: u16,
     pub argc: u16,
-    pub flags: u16,
     pub cold_idx: u16,
     /// The end of its registers. Calls from Rust and accessors start there, and the garbage
     /// collector looks no further, because old values stay above it.
     pub reg_end: u32,
     pub(crate) upvals_len: u32,
-    pub(crate) upvals: usize,
-    /// The address of the code, or zero for code that is not loaded or could run past its end.
-    /// Nothing evicts the code of a frame, and replacing a stub renews the frame that runs it.
-    pub(crate) body: usize,
 }
 
 const _: () = assert!(core::mem::size_of::<CallFrame>() == 32 + 2 * size_of::<usize>());
 
 impl CallFrame {
+    /// Creates a new frame with packed return metadata and pointer pair.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(crate) const fn new(
+        chunk: ChunkId,
+        closure: ObjectId,
+        pc: u32,
+        reg_base: u32,
+        ret_dst: u16,
+        argc: u16,
+        flags: u16,
+        cold_idx: u16,
+        reg_end: u32,
+        upvals_len: u32,
+        upvals: usize,
+        body: usize,
+    ) -> Self {
+        Self {
+            base_ret_flags: (reg_base as u64) | ((ret_dst as u64) << 32) | ((flags as u64) << 48),
+            ptrs: FramePtrs::new(upvals, body),
+            chunk,
+            closure,
+            pc,
+            argc,
+            cold_idx,
+            reg_end,
+            upvals_len,
+        }
+    }
+
+    /// Raw packed `(reg_base: u32) | ((ret_dst: u16) << 32) | ((flags: u16) << 48)`.
+    #[inline(always)]
+    pub(crate) const fn base_ret_flags(self) -> u64 {
+        self.base_ret_flags
+    }
+
+    /// Returns the packed pointer pair (`upvals`, `body`).
+    #[inline(always)]
+    pub(crate) const fn ptrs(self) -> FramePtrs {
+        self.ptrs
+    }
+
+    #[inline(always)]
+    pub const fn reg_base(self) -> u32 {
+        self.base_ret_flags as u32
+    }
+
+    #[inline(always)]
+    pub const fn ret_dst(self) -> u16 {
+        (self.base_ret_flags >> 32) as u16
+    }
+
+    #[inline(always)]
+    pub const fn flags(self) -> u16 {
+        (self.base_ret_flags >> 48) as u16
+    }
+
+    #[inline(always)]
+    pub fn add_flags(&mut self, mask: u16) {
+        self.base_ret_flags |= (mask as u64) << 48;
+    }
+
+    #[inline(always)]
+    pub(crate) const fn body(self) -> usize {
+        self.ptrs.body()
+    }
+
     /// Returns `true` when all bits of `flag` are set.
     #[inline]
     pub const fn has_flag(self, flag: u16) -> bool {
-        self.flags & flag != 0
+        self.flags() & flag != 0
     }
 
     /// Returns `true` when this frame owns a cold side-table entry.
@@ -145,7 +261,7 @@ impl CallFrame {
     /// it cannot start in that window.
     #[inline(always)]
     pub(super) const fn is_wide(&self) -> bool {
-        self.reg_end - self.reg_base > WIDE_SLOT_BASE as u32
+        self.reg_end - self.reg_base() > WIDE_SLOT_BASE as u32
     }
 
     /// How deep the stack may be for a call to stay in the fast path. `limit` is

@@ -37,10 +37,11 @@ impl Resume {
     /// reading it back from the stack of frames would only take longer.
     #[inline(always)]
     pub(super) fn at(vm: &mut Vm, frame: &CallFrame) -> Self {
+        let ptrs = frame.ptrs();
         let pin = Pin {
-            body: core::ptr::with_exposed_provenance(frame.body),
-            regs: vm.regs.as_mut_ptr().wrapping_add(frame.reg_base as usize),
-            upvals: core::ptr::with_exposed_provenance(frame.upvals),
+            body: core::ptr::with_exposed_provenance(ptrs.body()),
+            regs: vm.regs.as_mut_ptr().wrapping_add(frame.reg_base() as usize),
+            upvals: core::ptr::with_exposed_provenance(ptrs.upvals()),
             upvals_len: frame.upvals_len,
         };
         let pc = pin.address(frame.pc);
@@ -51,7 +52,7 @@ impl Resume {
     #[inline(always)]
     pub(super) fn top(vm: &mut Vm) -> Option<Self> {
         let frame = vm.frames.last().copied()?;
-        if frame.body == 0 {
+        if frame.body() == 0 {
             super::exception::fetch_error(vm, frame.chunk, frame.pc);
             return None;
         }

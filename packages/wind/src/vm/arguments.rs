@@ -126,7 +126,7 @@ pub(crate) fn for_legacy_frame(
     frame: CallFrame,
 ) -> Result<Value, JsError> {
     let argc = usize::from(frame.argc);
-    let start = (frame.reg_base as usize).saturating_add(1);
+    let start = (frame.reg_base() as usize).saturating_add(1);
     let end = start.saturating_add(argc).min(vm.regs.len());
     let mut values: Vec<Value> = vm.regs.get(start..end).unwrap_or(&[]).to_vec();
     let param_count = vm
@@ -155,7 +155,7 @@ pub(crate) fn keep(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kept: u8, instr_pc
     if frame.argc <= u16::from(kept) {
         return OpResult::Value(Value::UNDEFINED);
     }
-    match create(vm, host, frame.reg_base as usize, frame, 0) {
+    match create(vm, host, frame.reg_base() as usize, frame, 0) {
         Ok(object) => OpResult::Value(object),
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }

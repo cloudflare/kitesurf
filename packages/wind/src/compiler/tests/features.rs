@@ -781,20 +781,20 @@ fn swap_evict_restore_pin_guard_and_corruption_error() {
     let (mut chunks, _, id) =
         compile_source("function f(a) { let x = a + 1; return x * 2; } f(3);").expect("compile");
     let store = MemStore::new(1);
-    let running = CallFrame {
-        chunk: id,
-        closure: ObjectId::from_raw(1).expect("object"),
-        pc: 0,
-        reg_base: 0,
-        ret_dst: 0,
-        argc: 0,
-        flags: 0,
-        cold_idx: u16::MAX,
-        reg_end: 1,
-        upvals_len: 0,
-        upvals: 0,
-        body: 0,
-    };
+    let running = CallFrame::new(
+        id,
+        ObjectId::from_raw(1).expect("object"),
+        0,
+        0,
+        0,
+        0,
+        0,
+        u16::MAX,
+        1,
+        0,
+        0,
+        0,
+    );
     assert!(!evict_chunk(&mut chunks, &[running], id, &store).expect("pinned evict"));
     assert_eq!(*store.puts.borrow(), 0);
     assert!(evict_chunk(&mut chunks, &[], id, &store).expect("evict"));

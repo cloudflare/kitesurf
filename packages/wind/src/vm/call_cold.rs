@@ -117,7 +117,7 @@ pub(crate) fn value_is_constructor(vm: &Vm, value: Value) -> bool {
     }
 }
 fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> ReturnOutcome {
-    upvalue::close_upvalues(vm, frame.reg_base);
+    upvalue::close_upvalues(vm, frame.reg_base());
     pop_frame_cleanup(vm, frame);
     let boundary = frame.is_entry() || frame.is_invoke();
     if let Some(caller) = vm.frames.last().copied() {
@@ -136,11 +136,11 @@ fn construct_return_error(vm: &mut Vm, frame: CallFrame, error: JsError) -> Retu
 fn finish_return(vm: &mut Vm, frame_index: usize, frame: CallFrame, value: Value) -> ReturnOutcome {
     if !frame.is_entry() && !frame.is_invoke() {
         let caller = vm.frames[frame_index.saturating_sub(1)];
-        if frame.ret_dst != NO_RESULT {
-            vm.regs[caller.reg_base as usize + usize::from(frame.ret_dst)] = value;
+        if frame.ret_dst() != NO_RESULT {
+            vm.regs[caller.reg_base() as usize + usize::from(frame.ret_dst())] = value;
         }
         if frame.has_flag(FRAME_IS_SUPER) {
-            vm.regs[caller.reg_base as usize] = value;
+            vm.regs[caller.reg_base() as usize] = value;
         }
     }
     pop_frame_cleanup(vm, frame);
@@ -187,7 +187,7 @@ fn return_unusual(vm: &mut Vm, mut value: Value) -> ReturnOutcome {
     if frame.has_flag(FRAME_IS_CONSTRUCT) {
         let instance = vm
             .regs
-            .get(frame.reg_base as usize)
+            .get(frame.reg_base() as usize)
             .copied()
             .unwrap_or_default();
         if !value.is_object() {
@@ -215,7 +215,7 @@ fn return_unusual(vm: &mut Vm, mut value: Value) -> ReturnOutcome {
             Err(error) => return construct_return_error(vm, frame, error),
         };
     }
-    upvalue::close_upvalues(vm, frame.reg_base);
+    upvalue::close_upvalues(vm, frame.reg_base());
     finish_return(vm, frame_index, frame, value)
 }
 pub(crate) fn construct_default_derived(
@@ -723,8 +723,8 @@ pub(crate) fn pop_frame_for_unwind(vm: &mut Vm) {
     if frame.has_flag(FRAME_IS_TRAP) {
         super::call::drop_note(vm);
     }
-    if vm.open_upvals_top >= frame.reg_base {
-        upvalue::close_upvalues(vm, frame.reg_base);
+    if vm.open_upvals_top >= frame.reg_base() {
+        upvalue::close_upvalues(vm, frame.reg_base());
     }
     pop_frame_cleanup(vm, frame);
 }
@@ -733,8 +733,8 @@ pub(crate) fn pop_frame_after_panic(vm: &mut Vm) {
     let Some(frame) = vm.frames.last().copied() else {
         return;
     };
-    if vm.open_upvals_top >= frame.reg_base {
-        upvalue::close_upvalues(vm, frame.reg_base);
+    if vm.open_upvals_top >= frame.reg_base() {
+        upvalue::close_upvalues(vm, frame.reg_base());
     }
     pop_frame_cleanup(vm, frame);
 }

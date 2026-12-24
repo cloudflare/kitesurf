@@ -34,7 +34,7 @@ pub(crate) fn push_closure_fast(
         return None;
     }
     let site = CallSite {
-        caller_base: caller.reg_base as usize,
+        caller_base: caller.reg_base() as usize,
         a,
         argc,
         instr_pc: 0,

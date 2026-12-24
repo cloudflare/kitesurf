@@ -374,7 +374,8 @@ fn make_eval_closure(
 ) -> Result<Value, JsError> {
     let frame = vm.frames[frame_index];
     let descriptors = vm.chunk_body(chunk)?.upvalues.clone();
-    let env = with_env::source_node(vm, frame.reg_base as usize, source).and_then(Value::as_object);
+    let env =
+        with_env::source_node(vm, frame.reg_base() as usize, source).and_then(Value::as_object);
     let base = vm.enter_roots();
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = vm.intrinsics.function_proto;
@@ -382,7 +383,7 @@ fn make_eval_closure(
     let object = vm.heap.alloc_object(SlabClass::Class2, header);
     let value = Value::from_object(object);
     vm.heap.roots.push(value);
-    let upvalues = upvalue::resolve_upvalues(vm, frame_index, frame.reg_base, &descriptors);
+    let upvalues = upvalue::resolve_upvalues(vm, frame_index, frame.reg_base(), &descriptors);
     let home = upvalue::closure_home(vm, frame.closure);
     let index = vm.heap.alloc_closure(ClosureData {
         chunk: Some(chunk),
@@ -499,7 +500,7 @@ fn prepare_direct_eval(
     let closure = make_eval_closure(vm, chunk, frame_index, source_reg)?;
     let this = vm
         .regs
-        .get(frame.reg_base as usize)
+        .get(frame.reg_base() as usize)
         .copied()
         .unwrap_or(Value::UNDEFINED);
     Ok((closure, this))
@@ -559,7 +560,7 @@ pub(super) fn direct_eval(
     };
     let strict = frame.has_flag(FRAME_IS_STRICT);
     if !strict {
-        let slot = frame.reg_base as usize;
+        let slot = frame.reg_base() as usize;
         if vm
             .regs
             .get(slot)

@@ -61,7 +61,7 @@ pub(crate) fn push_super(
     let Some(frame) = vm.frames.last().copied() else {
         return SuperPush::Fallback;
     };
-    let base = frame.reg_base as usize;
+    let base = frame.reg_base() as usize;
     let started = vm.regs.get(base).is_none_or(|this| this.is_object());
     if started || !frame.has_flag(FRAME_IS_CONSTRUCT) {
         return SuperPush::Fallback;

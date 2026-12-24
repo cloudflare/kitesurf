@@ -26,7 +26,10 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> Option<Resume> {
     let [.., _, frame] = vm.frames.as_slice() else {
         return None;
     };
-    let (flags, reg_base, ret_dst) = (frame.flags, frame.reg_base, frame.ret_dst);
+    let packed = frame.base_ret_flags();
+    let reg_base = packed as u32;
+    let ret_dst = (packed >> 32) as u16;
+    let flags = (packed >> 48) as u16;
     let mut value = value;
     if flags & (LEAVES_LOOP | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_TRAP) != 0 {
         if flags & LEAVES_LOOP != 0 {
@@ -58,7 +61,7 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Option<Value> {
             return None;
         }
         let strict = caller.has_flag(FRAME_IS_STRICT);
-        return super::trap::finish_trap_fast(vm, strict, frame.reg_base, frame.argc, value);
+        return super::trap::finish_trap_fast(vm, strict, frame.reg_base(), frame.argc, value);
     }
     if frame.has_cold() {
         let cold = vm.cold_frames.get(frame.cold_idx as usize)?;
@@ -68,7 +71,7 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Option<Value> {
     }
     let mut value = value;
     if frame.has_flag(FRAME_IS_CONSTRUCT) {
-        let instance = *vm.regs.get(frame.reg_base as usize)?;
+        let instance = *vm.regs.get(frame.reg_base() as usize)?;
         if !value.is_object() {
             // A subclass may return nothing else than `undefined`, and only after `super()`.
             // The slow path throws the errors for that.
@@ -87,7 +90,7 @@ fn finish_unusual(vm: &mut Vm, value: Value) -> Option<Value> {
         exception::pop_cold_frame(vm, index, true, frame.cold_idx);
     }
     if frame.has_flag(FRAME_IS_SUPER)
-        && let Some(this) = vm.regs.get_mut(caller.reg_base as usize)
+        && let Some(this) = vm.regs.get_mut(caller.reg_base() as usize)
     {
         *this = value;
     }

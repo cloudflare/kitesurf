@@ -133,7 +133,7 @@ pub(super) fn ensure_cold_frame(vm: &mut Vm, frame_index: usize) -> u16 {
     let index = vm.cold_frames.len() as u16;
     vm.cold_frames.push(CallFrameCold::new());
     let frame = &mut vm.frames[frame_index];
-    frame.flags |= FRAME_HAS_COLD;
+    frame.add_flags(FRAME_HAS_COLD);
     frame.cold_idx = index;
     index
 }
@@ -279,7 +279,7 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
 
 fn bind_catch(vm: &mut Vm, frame_index: usize, catch_reg: u8, value: Value) {
     let frame = vm.frames[frame_index];
-    let index = frame.reg_base as usize + catch_reg as usize;
+    let index = frame.reg_base() as usize + catch_reg as usize;
     if index < vm.regs.len() {
         vm.regs[index] = value;
     }

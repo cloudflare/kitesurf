@@ -66,7 +66,7 @@ fn feed_value(vm: &mut Vm, dest: u16, value: Value) {
     if skip != 0 {
         if let Some(caller) = vm.frames.last_mut() {
             caller.pc = caller.pc.wrapping_add(u32::from(skip));
-            let slot = caller.reg_base as usize + usize::from(dest as u8);
+            let slot = caller.reg_base() as usize + usize::from(dest as u8);
             if let Some(reg) = vm.regs.get_mut(slot) {
                 *reg = value;
             }
@@ -98,17 +98,17 @@ struct Delegate {
 /// Frames of this file have their generator in the register below their own. Those of the
 /// general path have it in a cold entry, which costs more to create than most steps.
 pub(super) fn runs_in_loop(frame: CallFrame) -> bool {
-    frame.flags & (FRAME_IS_GENERATOR | FRAME_HAS_COLD) == FRAME_IS_GENERATOR
+    frame.flags() & (FRAME_IS_GENERATOR | FRAME_HAS_COLD) == FRAME_IS_GENERATOR
 }
 
 fn payload_of(vm: &Vm, frame: CallFrame) -> u32 {
-    let below = (frame.reg_base as usize).wrapping_sub(1);
+    let below = (frame.reg_base() as usize).wrapping_sub(1);
     let owner = vm.regs.get(below).and_then(|value| value.as_object());
     owner.map_or(0, |id| vm.heap.kind_payload_of(id).1)
 }
 
 fn set_register(vm: &mut Vm, frame: CallFrame, register: u16, value: Value) {
-    let slot = frame.reg_base as usize + usize::from(register);
+    let slot = frame.reg_base() as usize + usize::from(register);
     if let Some(slot) = vm.regs.get_mut(slot) {
         *slot = value;
     }
@@ -220,7 +220,7 @@ pub(crate) fn step_object_iter(vm: &mut Vm, word: u32, payload: u32, instr_pc: u
         return -1;
     };
     let arg0 = decode_bx(word);
-    let iter = frame.reg_base as usize + usize::from(arg0 >> 8);
+    let iter = frame.reg_base() as usize + usize::from(arg0 >> 8);
     let Some(&[iterator, next]) = vm.regs.get(iter..iter + 2) else {
         return -1;
     };
@@ -278,7 +278,7 @@ pub(crate) fn yield_plain(
     instr_pc: u32,
 ) -> Option<ExtOutcome> {
     let frame = vm.frames.last()?;
-    let (flags, dest, reg_base) = (frame.flags, frame.ret_dst, frame.reg_base);
+    let (flags, dest, reg_base) = (frame.flags(), frame.ret_dst(), frame.reg_base());
     if flags & (FRAME_IS_GENERATOR | FRAME_HAS_COLD) != FRAME_IS_GENERATOR {
         return None;
     }
@@ -471,7 +471,7 @@ pub(super) fn close_captured(vm: &mut Vm, payload: u32, first: usize, reg_base: 
 fn store(vm: &mut Vm, frame: CallFrame, pc: u32, reg: u16, delegate: Option<Delegate>) {
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::UnusualStep);
-    let base = frame.reg_base as usize;
+    let base = frame.reg_base() as usize;
     let size = chunk_max_regs(vm, frame.chunk).max(usize::from(frame.argc) + 1);
     let end = (base + size).min(vm.regs.len());
     let payload = payload_of(vm, frame);
@@ -505,8 +505,8 @@ fn store(vm: &mut Vm, frame: CallFrame, pc: u32, reg: u16, delegate: Option<Dele
 fn park(vm: &mut Vm, mut frame: CallFrame) -> CallFrame {
     loop {
         let payload = payload_of(vm, frame);
-        if vm.open_upvals_top > frame.reg_base {
-            close_captured(vm, payload, 0, frame.reg_base);
+        if vm.open_upvals_top > frame.reg_base() {
+            close_captured(vm, payload, 0, frame.reg_base());
         }
         if let Some(mut data) = vm
             .heap
@@ -539,12 +539,12 @@ fn deliver(vm: &mut Vm, frame: CallFrame, value: Value, done: bool) -> ExtOutcom
         if done {
             feed(vm, None);
         } else {
-            feed_value(vm, frame.ret_dst, value);
+            feed_value(vm, frame.ret_dst(), value);
         }
         return ExtOutcome::Caught;
     }
     let result = gen_result(vm, value, done);
-    settle(vm, frame.ret_dst, result)
+    settle(vm, frame.ret_dst(), result)
 }
 
 /// Completes the `IterStep` that the top frame waits in. The instruction itself names the
@@ -565,7 +565,7 @@ fn feed(vm: &mut Vm, item: Option<Value>) {
     };
     caller.pc = (i64::from(caller.pc) + sign_extend_24(payload)) as u32;
     let registers = decode_bx(header);
-    let base = caller.reg_base as usize;
+    let base = caller.reg_base() as usize;
     let regs = BuiltinIter {
         value: base + usize::from(registers as u8),
         iter: base + usize::from(registers >> 8),
@@ -664,10 +664,10 @@ fn hand_back(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, frame: CallFrame) -> Ext
     if frame.has_flag(FRAME_FEEDS_LOOP) {
         return ExtOutcome::Caught;
     }
-    let receiver = vm.top_reg_base() + usize::from(frame.ret_dst) + 1;
+    let receiver = vm.top_reg_base() + usize::from(frame.ret_dst()) + 1;
     let generator = vm.regs.get(receiver).copied().unwrap_or_default();
     let result = generator_method(vm, host, generator, &[], GenOp::Next);
-    settle(vm, frame.ret_dst, result)
+    settle(vm, frame.ret_dst(), result)
 }
 
 fn begin(
@@ -706,7 +706,7 @@ fn follow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, mut delegate: Delegate, sen
         let Some(frame) = vm.frames.last().copied() else {
             return Step::Unhandled;
         };
-        let collects = frame.flags & FRAME_COLLECTS;
+        let collects = frame.flags() & FRAME_COLLECTS;
         let consumer = Consumer {
             flags: FRAME_IS_DELEGATE | collects,
             dest: u16::from(delegate.dest),
@@ -837,7 +837,7 @@ pub(crate) fn call_next(
     let sent = argument.copied().unwrap_or_default();
     let caller = vm.frames.last_mut()?;
     caller.pc = resume_pc;
-    let dest = window.checked_sub(caller.reg_base as usize)? as u16;
+    let dest = window.checked_sub(caller.reg_base() as usize)? as u16;
     let consumer = Consumer { flags: 0, dest };
     if resume_plain(vm, generator, sent, consumer).is_some() {
         return Some(CallOutcome::Pushed);
@@ -860,15 +860,15 @@ pub(crate) fn call_next(
 pub(crate) fn finish_generator(vm: &mut Vm, value: Value) -> Option<ReturnOutcome> {
     let top = vm.frames.last().copied();
     let frame = top.filter(|frame| runs_in_loop(*frame))?;
-    if vm.open_upvals_top > frame.reg_base {
-        upvalue::close_upvalues(vm, frame.reg_base);
+    if vm.open_upvals_top > frame.reg_base() {
+        upvalue::close_upvalues(vm, frame.reg_base());
     }
     abandon_generator(vm, frame);
     pop_frame_cleanup(vm, frame);
     if frame.has_flag(FRAME_IS_DELEGATE)
         && let Some(waiting) = vm.frames.last().copied()
     {
-        set_register(vm, waiting, frame.ret_dst, value);
+        set_register(vm, waiting, frame.ret_dst(), value);
         return Some(ReturnOutcome::Resumed);
     }
     Some(match deliver(vm, frame, value, true) {

@@ -543,7 +543,7 @@ fn run_ext(
             let Some(frame) = frame else {
                 return ExtOutcome::Unhandled;
             };
-            upvalue::close_scope_upvalues(vm, frame.reg_base, args.reg0(), payload);
+            upvalue::close_scope_upvalues(vm, frame.reg_base(), args.reg0(), payload);
             ExtOutcome::Continue
         }
         ExtOp::GetIter | ExtOp::ForInStart => {
