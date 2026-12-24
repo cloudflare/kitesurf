@@ -1,4 +1,4 @@
-From 64517832d2a23a3ae26fb5e22ba1ae26d829b8ed Mon Sep 17 00:00:00 2001
+From 1a946bfa47575053399a12f51ad9f508f25a43b6 Mon Sep 17 00:00:00 2001
 From: Bernardo Pereira <bpereira@cloudflare.com>
 Date: Thu, 24 Dec 2026 06:40:17 +0000
 Subject: [PATCH] Read rule hash target state and names once per element
@@ -9,20 +9,27 @@ Also cut Stylo Wasm size and unwind bloat: outline the computed value serializat
 
 Outline the style-sharing candidate test and its slow basics fallback so the cache probe loop stays small, pass the target sharing flags from the probe into test_candidate, move its trace/debug logging into cold helpers, split the scope/container and no-bloom rule loops out of get_matching_rules, keep matches_selector_after_bloom out of line, share one traversal preorder copy across both frame paths, and keep recalc_style_at, process_animations and bloom rebuilds out of the traversal loop.
 
+Also wire the outlined style-node helper into both traversal frame paths,
+cache which eager pseudo-elements have document rules on the stylist, reject
+pseudo-elements whose rule buckets cannot match the element before building a
+matching context, skip reading rule hash target facts when no origin has
+revalidation selectors, and skip the selector match call for rules whose
+whole selector was covered by their rule hash bucket.
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
 ---
  bloom.rs                                      |   2 +
  matching.rs                                   |   1 +
- parallel.rs                                   |  24 ++
+ parallel.rs                                   |  66 +--
  .../helpers/animated_properties.mako.rs       |  15 +-
  properties/properties.mako.rs                 |  34 +-
  rule_collector.rs                             |  72 +++-
- selector_map.rs                               | 321 ++++++++++++++----
- sharing/mod.rs                                | 151 ++++----
- stylist.rs                                    |   7 +-
+ selector_map.rs                               | 385 ++++++++++++++----
+ sharing/mod.rs                                | 151 ++++---
+ style_resolver.rs                             | 107 +++--
+ stylist.rs                                    |  76 +++-
  traversal.rs                                  |   2 +-
  typed_om/mod.rs                               |   7 +
- 11 files changed, 477 insertions(+), 159 deletions(-)
+ 12 files changed, 696 insertions(+), 222 deletions(-)
 
 diff --git a/bloom.rs b/bloom.rs
 index 7652a0d..222868f 100644
@@ -50,10 +57,66 @@ index f9870c3..8e030b2 100644
          &self,
          context: &mut StyleContext<Self>,
 diff --git a/parallel.rs b/parallel.rs
-index 6cb08d6..23754e1 100644
+index 6cb08d6..f1a9ea4 100644
 --- a/parallel.rs
 +++ b/parallel.rs
-@@ -351,3 +351,27 @@ fn style_trees_single_threaded<E, D>(
+@@ -281,19 +281,14 @@ fn style_trees_single_threaded<E, D>(
+         // children straight onto `stack`, skipping the scratch child buffers.
+         if frame_end - start == 1 {
+             let node = stack.pop().unwrap();
+-            let mut children_to_process = 0isize;
+-            traversal.process_preorder(context, node, |n| {
+-                children_to_process += 1;
+-                stack.push(n);
+-            });
+-            if needs_postorder {
+-                traversal.handle_postorder_traversal(
+-                    context,
+-                    traversal_root,
+-                    node,
+-                    children_to_process,
+-                );
+-            }
++            style_node_single_threaded(
++                context,
++                traversal,
++                traversal_root,
++                needs_postorder,
++                node,
++                &mut stack,
++            );
+             if stack.len() > start {
+                 frames.push((start, depth + 1));
+             }
+@@ -306,19 +301,14 @@ fn style_trees_single_threaded<E, D>(
+         for i in start..frame_end {
+             let node = stack[i];
+             let group_start = child_buf.len();
+-            let mut children_to_process = 0isize;
+-            traversal.process_preorder(context, node, |n| {
+-                children_to_process += 1;
+-                child_buf.push(n);
+-            });
+-            if needs_postorder {
+-                traversal.handle_postorder_traversal(
+-                    context,
+-                    traversal_root,
+-                    node,
+-                    children_to_process,
+-                );
+-            }
++            style_node_single_threaded(
++                context,
++                traversal,
++                traversal_root,
++                needs_postorder,
++                node,
++                &mut child_buf,
++            );
+             if child_buf.len() > group_start {
+                 child_groups.push((group_start, child_buf.len()));
+             }
+@@ -351,3 +341,27 @@ fn style_trees_single_threaded<E, D>(
          }
      }
  }
@@ -368,7 +431,7 @@ index 59b0619..4b7ae8e 100644
          if may_have_shadow_context && self.rule_hash_target.has_part_attr() {
              self.collect_part_rules_from_outer_trees();
 diff --git a/selector_map.rs b/selector_map.rs
-index 3fab5c7..bcd1e64 100644
+index 3fab5c7..e56b18e 100644
 --- a/selector_map.rs
 +++ b/selector_map.rs
 @@ -16,6 +16,7 @@ use crate::stylist::{
@@ -559,7 +622,7 @@ index 3fab5c7..bcd1e64 100644
              }
          }
  
-@@ -399,39 +461,71 @@ impl SelectorMap<Rule> {
+@@ -399,39 +461,130 @@ impl SelectorMap<Rule> {
                      return;
                  }
                  if let Some(rules) = self.attribute_hash.get(name) {
@@ -604,6 +667,65 @@ index 3fab5c7..bcd1e64 100644
          }
      }
  
++    /// Whether any rule in this map can match an element with `facts`, without
++    /// running selector matching. Conservative: `true` may still fail to match.
++    pub(crate) fn may_match_facts<E: TElement>(
++        &self,
++        element: E,
++        facts: &RuleHashTargetFacts<'_, E>,
++        quirks_mode: QuirksMode,
++    ) -> bool {
++        let mask = self.non_empty_mask;
++        if mask == 0 {
++            return false;
++        }
++        if (mask & BUCKET_OTHER) != 0 {
++            return true;
++        }
++        if (mask & BUCKET_ROOT) != 0 && facts.is_root {
++            return true;
++        }
++        if (mask & BUCKET_ID) != 0
++            && self
++                .lookup_id_rules_for_facts(element, facts, quirks_mode)
++                .is_some()
++        {
++            return true;
++        }
++        if (mask & BUCKET_CLASS) != 0 {
++            let check_bloom = quirks_mode != QuirksMode::Quirks;
++            let Some(classes) = facts.class_slice else {
++                return true;
++            };
++            for class in classes {
++                if check_bloom && !self.class_bloom_may_match(class) {
++                    continue;
++                }
++                if self.class_hash.get(class, quirks_mode).is_some() {
++                    return true;
++                }
++            }
++        }
++        if (mask & BUCKET_ATTR) != 0 {
++            return true;
++        }
++        if (mask & BUCKET_LOCAL_NAME) != 0
++            && self.local_name_bloom_may_match(facts.local_name)
++            && self.local_name_hash.get(facts.local_name).is_some()
++        {
++            return true;
++        }
++        if (mask & BUCKET_RARE_PSEUDO) != 0
++            && facts.state.intersects(RARE_PSEUDO_CLASS_STATES)
++        {
++            return true;
++        }
++        if (mask & BUCKET_NAMESPACE) != 0 && self.namespace_hash.get(facts.namespace).is_some() {
++            return true;
++        }
++        false
++    }
++
 +    #[cold]
 +    #[inline(never)]
 +    fn match_class_rules_each<'a, E>(
@@ -641,7 +763,7 @@ index 3fab5c7..bcd1e64 100644
      /// Adds rules in `rules` that match `element` to the `matching_rules` list.
      pub(crate) fn get_matching_rules<'a, E>(
          element: E,
-@@ -450,16 +544,14 @@ impl SelectorMap<Rule> {
+@@ -450,23 +603,24 @@ impl SelectorMap<Rule> {
          if !cascade_data.has_scope_or_container_conditions() {
              // The filter is loop-invariant, so test it once instead of per rule.
              let Some(bloom) = matching_context.bloom_filter else {
@@ -666,7 +788,18 @@ index 3fab5c7..bcd1e64 100644
                  return;
              };
              for rule in rules {
-@@ -478,6 +570,54 @@ impl SelectorMap<Rule> {
+                 if !selector_may_match(&rule.hashes, bloom) {
+                     continue;
+                 }
+-                if !rule.matches_selector_after_bloom(element, matching_context) {
++                // A bucket-covered selector already matched through its rule hash.
++                if rule.bucket_match != 1
++                    && !rule.matches_selector_after_bloom(element, matching_context)
++                {
+                     continue;
+                 }
+                 matching_rules.push(rule.to_applicable_declaration_block(
+@@ -478,6 +632,54 @@ impl SelectorMap<Rule> {
              return;
          }
  
@@ -721,7 +854,7 @@ index 3fab5c7..bcd1e64 100644
          for rule in rules {
              if rule.scope_condition_id == ScopeConditionId::none()
                  && rule.container_condition_id == ContainerConditionId::none()
-@@ -921,10 +1061,12 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -921,10 +1123,12 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
          // The filter is loop-invariant: hoist it so the common path pays no
          // `Option` test per entry.
          let Some(filter) = matching_context.bloom_filter else {
@@ -738,7 +871,7 @@ index 3fab5c7..bcd1e64 100644
              return;
          };
          for entry in bucket {
-@@ -939,6 +1081,20 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -939,6 +1143,20 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
          }
      }
  
@@ -759,7 +892,7 @@ index 3fab5c7..bcd1e64 100644
      /// Matches the revalidation selectors in every bucket that can apply to
      /// `element`, appending one bit per selector to `selectors_matched`.
      ///
-@@ -948,6 +1104,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -948,6 +1166,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
      pub(crate) fn match_revalidation_buckets<E: TElement>(
          &self,
          element: E,
@@ -767,7 +900,7 @@ index 3fab5c7..bcd1e64 100644
          quirks_mode: QuirksMode,
          mut relevant_attributes: Option<&mut RelevantAttributes>,
          matching_context: &mut MatchingContext<E::Impl>,
-@@ -969,19 +1126,19 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -969,19 +1188,19 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
              };
          }
  
@@ -790,7 +923,7 @@ index 3fab5c7..bcd1e64 100644
                  for class in classes {
                      if check_bloom && !self.class_bloom_may_match(class) {
                          continue;
-@@ -991,14 +1148,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -991,14 +1210,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
                      }
                  }
              } else {
@@ -812,7 +945,7 @@ index 3fab5c7..bcd1e64 100644
              }
          }
  
-@@ -1017,7 +1173,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -1017,7 +1235,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
          }
  
          if (mask & BUCKET_LOCAL_NAME) != 0 {
@@ -821,7 +954,7 @@ index 3fab5c7..bcd1e64 100644
              if self.local_name_bloom_may_match(local_name)
                  && let Some(v) = self.local_name_hash.get(local_name)
              {
-@@ -1026,13 +1182,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -1026,13 +1244,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
          }
  
          if (mask & BUCKET_NAMESPACE) != 0
@@ -837,7 +970,7 @@ index 3fab5c7..bcd1e64 100644
          {
              visit!(&self.rare_pseudo_classes);
          }
-@@ -1041,6 +1197,26 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+@@ -1041,6 +1259,26 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
              visit!(&self.other);
          }
      }
@@ -864,7 +997,7 @@ index 3fab5c7..bcd1e64 100644
  }
  
  #[derive(PartialEq)]
-@@ -1446,7 +1622,16 @@ impl<V> MaybeCaseInsensitiveHashMap<Atom, V> {
+@@ -1446,7 +1684,16 @@ impl<V> MaybeCaseInsensitiveHashMap<Atom, V> {
          if self.0.is_empty() {
              return None;
          }
@@ -1199,8 +1332,152 @@ index 9aae533..027c17c 100644
      /// Cold checks for elements with shadow/slot context, style attributes, presentational hints,
      /// parts, `attr()` references, or element-dependent functions. Outlined so the probe loop in
      /// `test_candidate` does not inline them.
+diff --git a/style_resolver.rs b/style_resolver.rs
+index 9878ff9..d10bb68 100644
+--- a/style_resolver.rs
++++ b/style_resolver.rs
+@@ -15,9 +15,11 @@ use crate::properties::{
+     AnimationDeclarations, ComputedValues, FirstLineReparenting, LonghandId, PropertyDeclarationId,
+ };
+ use crate::rule_tree::{RuleCascadeFlags, RuleTree, StrongRuleNode};
++use crate::selector_map::RuleHashTargetFacts;
+ use crate::selector_parser::{PseudoElement, SelectorImpl};
+ use crate::shared_lock::StylesheetGuards;
+-use crate::stylist::RuleInclusion;
++use crate::stylesheets::Origin;
++use crate::stylist::{AuthorStylesEnabled, RuleInclusion};
+ use log::Level::Trace;
+ use selectors::matching::{
+     MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, VisitedHandlingMode,
+@@ -389,37 +391,35 @@ where
+                     || self.element.shadow_root().is_some()
+                     || self.element.assigned_slot().is_some()
+                     || self.element.has_part_attr());
+-            SelectorImpl::each_eagerly_cascaded_pseudo_element(|pseudo| {
+-                if !self
+-                    .element
+-                    .may_generate_pseudo(&pseudo, primary_style.style())
+-                {
+-                    return;
+-                }
+-                if !has_shadow_context
+-                    && !self
+-                        .context
+-                        .shared
+-                        .stylist
+-                        .has_any_document_rules_for_pseudo(&pseudo)
+-                {
+-                    return;
+-                }
+-                let pseudo_style = self.resolve_pseudo_style(
+-                    &pseudo,
+-                    &primary_style,
+-                    layout_parent_style_for_pseudo,
+-                );
+-
+-                if let Some(style) = pseudo_style {
+-                    if !matches!(self.pseudo_resolution, PseudoElementResolution::Force)
+-                        && eager_pseudo_is_definitely_not_generated(&pseudo, &style.0)
++            if has_shadow_context
++                || self.context.shared.stylist.has_any_eager_pseudo_rules()
++            {
++                SelectorImpl::each_eagerly_cascaded_pseudo_element(|pseudo| {
++                    if !has_shadow_context && !self.may_have_rules_for_eager_pseudo(&pseudo) {
++                        return;
++                    }
++                    if !self
++                        .element
++                        .may_generate_pseudo(&pseudo, primary_style.style())
+                     {
+                         return;
+                     }
+-                    pseudo_styles.set(&pseudo, style.0);
+-                }
+-            })
++                    let pseudo_style = self.resolve_pseudo_style(
++                        &pseudo,
++                        &primary_style,
++                        layout_parent_style_for_pseudo,
++                    );
++
++                    if let Some(style) = pseudo_style {
++                        if !matches!(self.pseudo_resolution, PseudoElementResolution::Force)
++                            && eager_pseudo_is_definitely_not_generated(&pseudo, &style.0)
++                        {
++                            return;
++                        }
++                        pseudo_styles.set(&pseudo, style.0);
++                    }
++                })
++            }
+         }
+ 
+         ResolvedElementStyles {
+@@ -720,6 +720,54 @@ where
+         }
+     }
+ 
++    /// Whether any document origin has a rule that could target `pseudo` on this element.
++    fn may_have_rules_for_eager_pseudo(&self, pseudo: &PseudoElement) -> bool {
++        #[cfg(feature = "servo")]
++        {
++            let mask = self.context.shared.stylist.eager_pseudo_rule_mask();
++            mask & (1 << pseudo.eager_index()) != 0
++        }
++        #[cfg(not(feature = "servo"))]
++        {
++            self.context
++                .shared
++                .stylist
++                .has_any_document_rules_for_pseudo(pseudo)
++        }
++    }
++
++    /// Cheap bucket check that rejects a pseudo-element before building a matching
++    /// context when no rule in any origin can target the element for it.
++    fn pseudo_may_have_matching_rules(&self, pseudo: &PseudoElement) -> bool {
++        let element = self.element;
++        if element.may_have_shadow_context() {
++            return true;
++        }
++        let stylist = &self.context.shared.stylist;
++        let facts = RuleHashTargetFacts::read(&element);
++        let quirks = self.context.shared.quirks_mode();
++        let pseudo_slice = std::slice::from_ref(pseudo);
++        let may_match = |origin: Origin| {
++            stylist
++                .cascade_data()
++                .borrow_for_origin(origin)
++                .normal_rules(pseudo_slice)
++                .is_some_and(|map| map.may_match_facts(element, &facts, quirks))
++        };
++        if may_match(Origin::UserAgent) {
++            return true;
++        }
++        if element.matches_user_and_content_rules() && may_match(Origin::User) {
++            return true;
++        }
++        if self.rule_inclusion == RuleInclusion::DefaultOnly
++            || stylist.author_styles_enabled() == AuthorStylesEnabled::No
++        {
++            return false;
++        }
++        may_match(Origin::Author)
++    }
++
+     #[inline(never)]
+     fn match_pseudo(
+         &mut self,
+@@ -741,6 +789,7 @@ where
+         if !self
+             .element
+             .may_generate_pseudo(pseudo_element, originating_element_style)
++            || !self.pseudo_may_have_matching_rules(pseudo_element)
+         {
+             return None;
+         }
 diff --git a/stylist.rs b/stylist.rs
-index 65bc7e1..89edb04 100644
+index 65bc7e1..7c49871 100644
 --- a/stylist.rs
 +++ b/stylist.rs
 @@ -48,7 +48,8 @@ use crate::rule_tree::{
@@ -1213,15 +1490,73 @@ index 65bc7e1..89edb04 100644
  };
  #[cfg(feature = "servo")]
  use crate::selector_map::id_masks;
-@@ -2005,6 +2006,7 @@ impl Stylist {
+@@ -689,6 +690,10 @@ pub struct Stylist {
+     /// Whether any stylesheet origin currently has `@property` registrations.
+     has_stylesheet_custom_property_registrations: bool,
  
++    /// Bitmask of eagerly-cascaded pseudo-elements with rules in a document origin.
++    #[cfg(feature = "servo")]
++    eager_pseudo_rule_mask: u8,
++
+     /// The total number of times the stylist has been rebuilt.
+     num_rebuilds: usize,
+ }
+@@ -915,6 +920,8 @@ impl Stylist {
+             initial_values_for_custom_properties: Default::default(),
+             initial_values_for_custom_properties_flags: Default::default(),
+             has_stylesheet_custom_property_registrations: false,
++            #[cfg(feature = "servo")]
++            eager_pseudo_rule_mask: 0,
+             num_rebuilds: 0,
+         }
+     }
+@@ -1143,6 +1150,10 @@ impl Stylist {
+             });
+ 
+         self.rebuild_initial_values_for_custom_properties();
++        #[cfg(feature = "servo")]
++        {
++            self.eager_pseudo_rule_mask = self.compute_eager_pseudo_rule_mask();
++        }
+         invalidations
+     }
+ 
+@@ -2003,20 +2014,35 @@ impl Stylist {
+             true
+         };
+ 
++        let cascade_data = &self.cascade_data;
++        let ua_data = &cascade_data.user_agent.cascade_data;
++        let user_data = &cascade_data.user;
++        let author_data = &cascade_data.author;
++        let check_author =
++            matches_document_rules && !author_data.selectors_for_cache_revalidation.is_empty();
++        let check_user = !user_data.selectors_for_cache_revalidation.is_empty();
++        let check_ua = !ua_data.selectors_for_cache_revalidation.is_empty();
++        if !check_ua && !check_user && !check_author {
++            return result;
++        }
++
          let mut relevant_attributes = &mut result.relevant_attributes;
          let selectors_matched = &mut result.selectors_matched;
+-
+-        for (data, origin) in self.cascade_data.iter_origins() {
+-            if origin == Origin::Author && !matches_document_rules {
+-                continue;
+-            }
+-            if data.selectors_for_cache_revalidation.is_empty() {
 +        let facts = RuleHashTargetFacts::read(&element);
- 
-         for (data, origin) in self.cascade_data.iter_origins() {
-             if origin == Origin::Author && !matches_document_rules {
-@@ -2017,6 +2019,7 @@ impl Stylist {
++
++        // Same order as `iter_origins`: author, user, then user agent.
++        for (data, check) in [
++            (author_data, check_author),
++            (user_data, check_user),
++            (ua_data, check_ua),
++        ] {
++            if !check {
+                 continue;
+             }
+-
              data.selectors_for_cache_revalidation
                  .match_revalidation_buckets(
                      element,
@@ -1229,7 +1564,46 @@ index 65bc7e1..89edb04 100644
                      self.quirks_mode,
                      Some(&mut relevant_attributes),
                      &mut matching_context,
-@@ -5372,7 +5375,7 @@ impl Rule {
+@@ -2067,6 +2093,38 @@ impl Stylist {
+         false
+     }
+ 
++    /// Bitmask of eagerly-cascaded pseudo-elements that have rules in a document origin.
++    #[cfg(feature = "servo")]
++    #[inline]
++    pub fn eager_pseudo_rule_mask(&self) -> u8 {
++        self.eager_pseudo_rule_mask
++    }
++
++    /// Whether any eagerly-cascaded pseudo-element has rules in a document origin.
++    #[inline]
++    pub fn has_any_eager_pseudo_rules(&self) -> bool {
++        #[cfg(feature = "servo")]
++        {
++            self.eager_pseudo_rule_mask != 0
++        }
++        #[cfg(not(feature = "servo"))]
++        {
++            true
++        }
++    }
++
++    #[cfg(feature = "servo")]
++    fn compute_eager_pseudo_rule_mask(&self) -> u8 {
++        let mut mask = 0u8;
++        for i in 0..crate::selector_parser::EAGER_PSEUDO_COUNT {
++            let pseudo = PseudoElement::from_eager_index(i);
++            if self.has_any_document_rules_for_pseudo(&pseudo) {
++                mask |= 1 << i;
++            }
++        }
++        mask
++    }
++
+     /// Computes currently active scopes for the given element for revalidation purposes.
+     pub fn revalidate_scopes<E: TElement>(
+         &self,
+@@ -5372,7 +5430,7 @@ impl Rule {
      ///
      /// Callers that hoist the bloom filter out of their loop (see
      /// `SelectorMap<Rule>::get_matching_rules`) avoid re-reading it per rule.
