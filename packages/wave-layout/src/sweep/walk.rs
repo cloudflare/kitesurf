@@ -32,7 +32,7 @@ use super::styles::{
 };
 use super::width_store::{self, WidthStore};
 
-use crate::fc::inline::{AtomicSpec, LineFinder};
+use crate::fc::inline::{AtomicPos, AtomicSpec, LineFinder, LineOof};
 use crate::context::{ConstraintSpace, FloatExclusion};
 use crate::fragment::{FragmentTree, LayoutCache};
 use crate::fc::LayoutCtx;
@@ -157,6 +157,9 @@ pub(super) struct Sweep<'a, 'r> {
     pub(super) records: &'r mut Records,
     /// The nodes of the lines at hand.
     pub(super) nodes: Vec<NodeId>,
+    /// Atomic places and out-of-flow lines of the paragraph at hand, reused for the next.
+    pub(super) line_positions: Vec<AtomicPos>,
+    pub(super) line_oofs: Vec<LineOof>,
     pub(super) state: &'r mut State,
     pub(super) depth: usize,
     pub(super) refusal: Option<Reason>,
@@ -213,6 +216,8 @@ impl<'a, 'r> Sweep<'a, 'r> {
             islands,
             records,
             nodes: Vec::new(),
+            line_positions: Vec::new(),
+            line_oofs: Vec::new(),
             depth: 0,
             refusal: None,
             pool: Vec::new(),

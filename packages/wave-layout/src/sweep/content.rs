@@ -610,6 +610,34 @@ impl Sweep<'_, '_> {
         first: Option<NodeId>,
         atomics: &[(u32, AtomicSpec)],
     ) -> bool {
+        let mut positions = std::mem::take(&mut self.line_positions);
+        positions.clear();
+        let mut oofs = std::mem::take(&mut self.line_oofs);
+        oofs.clear();
+        let ok = self.text_lines_scratch(
+            index,
+            run,
+            is_all,
+            first,
+            atomics,
+            &mut positions,
+            &mut oofs,
+        );
+        self.line_positions = positions;
+        self.line_oofs = oofs;
+        ok
+    }
+
+    fn text_lines_scratch(
+        &mut self,
+        index: usize,
+        run: &Run,
+        is_all: bool,
+        first: Option<NodeId>,
+        atomics: &[(u32, AtomicSpec)],
+        positions: &mut Vec<AtomicPos>,
+        oofs: &mut Vec<LineOof>,
+    ) -> bool {
         let (
             container,
             style,
@@ -698,8 +726,6 @@ impl Sweep<'_, '_> {
         if let Some(old) = kept {
             return self.kept_lines(index, run, first_node, &old, is_all);
         }
-        let mut positions: Vec<AtomicPos> = Vec::new();
-        let mut oofs: Vec<LineOof> = Vec::new();
         let inline_start = if direction == Direction::Ltr {
             edge_left
         } else {
@@ -764,8 +790,8 @@ impl Sweep<'_, '_> {
                 layout_origin,
                 border_inline,
                 block_basis,
-                &mut positions,
-                &mut oofs,
+                positions,
+                oofs,
             ) else {
                 return false;
             };
@@ -783,7 +809,7 @@ impl Sweep<'_, '_> {
                 None,
                 &[],
                 box_edges,
-                &mut oofs,
+                oofs,
                 None,
                 &[],
                 "",
@@ -801,7 +827,7 @@ impl Sweep<'_, '_> {
             if !positions.is_empty() {
                 let top = edge_top + placed_early.unwrap_or(0.0);
                 let (left, top) = if is_all { (0.0, 0.0) } else { (edge_left, top) };
-                self.place_atomics(atomics, &positions, left, top);
+                self.place_atomics(atomics, positions.as_slice(), left, top);
             }
             return true;
         }
@@ -809,7 +835,7 @@ impl Sweep<'_, '_> {
         let y = edge_top + placed;
         if !positions.is_empty() {
             let (left, top) = if is_all { (0.0, 0.0) } else { (edge_left, y) };
-            self.place_atomics(atomics, &positions, left, top);
+            self.place_atomics(atomics, positions.as_slice(), left, top);
         }
         let frame = &mut self.state.frames[index];
         // The old engine puts the lines between two blocks into a block of their own.
@@ -843,7 +869,7 @@ impl Sweep<'_, '_> {
             self.record_exclusions(paragraph, seen, lines.height);
         }
         if !run.positioned.is_empty() {
-            self.position_run(run, paragraph, &oofs);
+            self.position_run(run, paragraph, oofs.as_slice());
         }
         true
     }
