@@ -19,11 +19,10 @@ use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use wasm_bindgen::prelude::*;
 use wave_dom::element::ReplacedData;
 use wave_dom::{Document, NodeId, NodeKind};
-use wave_layout::fragment::{FragmentPayload, FragmentTree};
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
 use wave_layout::style_extract::{extract_box_style, LengthPctAuto};
-use wave_layout::view::{LayoutView, Line, Piece, Rounded, ViewItem};
+use wave_layout::view::{Edges, LayoutView, Line, Piece, Rounded, ViewItem};
 use wave_layout::FragmentId;
 
 use crate::layout::scroll::{
@@ -260,25 +259,29 @@ pub(super) fn is_br_element(doc: &Document, node: NodeId) -> bool {
         .is_some_and(|element| &*element.local_name == "br")
 }
 
-fn is_evicted_fragment(tree: &FragmentTree, fragment_id: FragmentId) -> bool {
-    tree.get(fragment_id)
-        .is_some_and(|fragment| matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }))
+/// The piece with the text of the box of `piece`. A sticky box keeps its lines in an unnamed
+/// child for the same box.
+fn text_piece(view: LayoutView<'_>, piece: Piece) -> Piece {
+    if !view.is_sticky(piece) {
+        return piece;
+    }
+    let box_id = view.box_id(piece);
+    view.children(piece)
+        .find(|&child| view.node(child).is_none() && view.box_id(child) == box_id)
+        .unwrap_or(piece)
 }
 
 /// The evicted text that `node` is in, or else the nearest element around it. An element can be in
 /// several, because blocks in an inline element split it.
-fn evicted_inline_fragments(doc: &Document, tree: &FragmentTree, node: NodeId) -> Vec<FragmentId> {
-    // The text of a sticky box is in a child that no node leads to.
-    // Without it a read would find no evicted text around `node`.
-    let holder = |id| tree.text_fragment(id).unwrap_or(id);
+fn evicted_inline_fragments(doc: &Document, view: LayoutView<'_>, node: NodeId) -> Vec<FragmentId> {
     let mut current = Some(node);
     let mut seen = HashSet::new();
     while let Some(id) = current.filter(|&id| seen.insert(id)) {
-        let own = tree.fragments_for_node(id).iter().copied();
+        let own = view.own_pieces(id).map(|piece| text_piece(view, piece));
         let evicted: Vec<FragmentId> = own
-            .map(holder)
-            .chain(tree.inline_fragments_for_node(id))
-            .filter(|&id| is_evicted_fragment(tree, id))
+            .chain(view.inline_pieces(id))
+            .filter(|&piece| view.is_evicted_inline(piece))
+            .map(FragmentId::from)
             .collect();
         if !evicted.is_empty() {
             return evicted;
@@ -290,7 +293,7 @@ fn evicted_inline_fragments(doc: &Document, tree: &FragmentTree, node: NodeId) -
 
 /// Whether `node` has a sized box of its own. What stands in for the lines of an inline element
 /// does not count, since only its text has all rects of a line and says which column it is in.
-fn has_sized_box(view: wave_layout::view::LayoutView<'_>, node: NodeId) -> bool {
+fn has_sized_box(view: LayoutView<'_>, node: NodeId) -> bool {
     let Some(piece) = view.own_pieces(node).next() else {
         return false;
     };
@@ -303,7 +306,7 @@ fn has_sized_box(view: wave_layout::view::LayoutView<'_>, node: NodeId) -> bool 
 /// Shape the evicted text that a rect read of `node` needs. A node with a sized box of its own
 /// needs none, so reading every paragraph of a page leaves the offscreen ones evicted.
 pub(super) fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
-    if !doc.layout.fragments().has_evicted() {
+    if !doc.layout.view().has_evicted() {
         return;
     }
     // A script can read all of a long page between two frames. Callers read one node at a time, so
@@ -319,7 +322,8 @@ pub(super) fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
     if has_sized_box(layout.view(), node) {
         return;
     }
-    for id in evicted_inline_fragments(dom, layout.fragments(), node) {
+    let evicted = evicted_inline_fragments(dom, layout.view(), node);
+    for id in evicted {
         layout.ensure_inline_shaped(dom, text, id);
     }
 }
@@ -426,7 +430,7 @@ fn phantom_inline_origin(doc: &WaveDoc, node: NodeId) -> Option<PhysicalPoint> {
     }
     let view = doc.layout.view();
     let piece = view.first_piece(parent)?;
-    let origin = layout_origin_untransformed(view, piece)?;
+    let origin = view.absolute_layout_rect(piece)?;
     for line in view.lines(piece) {
         if line.items().next().is_none() {
             let rect = line.rect();
@@ -444,23 +448,6 @@ fn phantom_inline_origin(doc: &WaveDoc, node: NodeId) -> Option<PhysicalPoint> {
         });
     }
     None
-}
-
-fn layout_origin_untransformed(view: LayoutView<'_>, piece: Piece) -> Option<PhysicalPoint> {
-    let mut x = 0.0f32;
-    let mut y = 0.0f32;
-    let mut current = Some(piece);
-    // A valid parent chain can't visit more fragments than the arena holds.
-    // Bound the walk without allocating a visited set for every offset read.
-    let mut remaining = view.len();
-    while let Some(piece) = current {
-        remaining = remaining.checked_sub(1)?;
-        let Rounded(rect) = view.border_box(piece)?;
-        x += rect.x;
-        y += rect.y;
-        current = view.parent(piece);
-    }
-    Some(PhysicalPoint { x, y })
 }
 
 fn inline_line_rect_local(
@@ -520,7 +507,7 @@ fn untransformed_inline_rects(doc: &WaveDoc, node: NodeId) -> Vec<PhysicalRect> 
     let scroll = doc.layout.scroll();
     let mut out = Vec::new();
     for piece in view.line_pieces(node) {
-        let Some(origin) = layout_origin_untransformed(view, piece) else {
+        let Some(origin) = view.absolute_layout_rect(piece) else {
             continue;
         };
         let shift = view.sticky_shift(piece, scroll);
@@ -779,18 +766,17 @@ fn svg_descendant_rect_for_node(
     Some(Rect::resolved(x0, y0, x1 - x0, y1 - y0))
 }
 
-fn node_padding(doc: &WaveDoc, node: NodeId) -> PhysicalEdges {
+fn node_edges(doc: &WaveDoc, node: NodeId) -> Option<Edges> {
     let view = doc.layout.view();
-    view.first_piece(node)
-        .and_then(|piece| view.edges(piece))
-        .map_or_else(PhysicalEdges::default, |edges| edges.padding)
+    view.first_piece(node).and_then(|piece| view.edges(piece))
+}
+
+fn node_padding(doc: &WaveDoc, node: NodeId) -> PhysicalEdges {
+    node_edges(doc, node).map_or_else(PhysicalEdges::default, |edges| edges.padding)
 }
 
 fn node_border(doc: &WaveDoc, node: NodeId) -> PhysicalEdges {
-    let view = doc.layout.view();
-    view.first_piece(node)
-        .and_then(|piece| view.edges(piece))
-        .map_or_else(PhysicalEdges::default, |edges| edges.border)
+    node_edges(doc, node).map_or_else(PhysicalEdges::default, |edges| edges.border)
 }
 
 fn rect_edges(rect: &Rect) -> [f32; 4] {
@@ -1025,13 +1011,11 @@ fn node_box_geometry(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32, f32, f32)
     let scroll = doc.layout.scroll();
     if let Some(piece) = view.own_pieces(node).next() {
         if let Some(Rounded(rect)) = view.border_box(piece) {
-            let mut origin = layout_origin_untransformed(view, piece).unwrap_or_default();
+            let origin = view.absolute_layout_rect(piece).unwrap_or_default();
             let shift = view.sticky_shift(piece, scroll);
-            origin.x += shift.x;
-            origin.y += shift.y;
             let width = rect.width;
             let height = rect.height;
-            return Some((origin.x, origin.y, width, height));
+            return Some((origin.x + shift.x, origin.y + shift.y, width, height));
         }
     }
     if doc

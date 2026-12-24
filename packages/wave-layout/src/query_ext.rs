@@ -11,8 +11,8 @@ use crate::fragment::{Fragment, FragmentPayload, FragmentTree, LineBox, LineItem
 use crate::geometry::{PhysicalPoint, PhysicalRect};
 use crate::query::{
     fragment_to_viewport, mat_apply, mat_invert, origin, point_in_clipping_ancestors,
-    raw_fragment_to_viewport, rect, rect_contains, scroll_metrics, sticky_offset,
-    transform_local_rect, union_rects, HitTestResult, Places, Run, RunText, ScrollState, IDENTITY,
+    raw_fragment_to_viewport, rect, rect_contains, sticky_offset, transform_local_rect,
+    union_rects, HitTestResult, Places, Run, RunText, ScrollState, IDENTITY,
 };
 use crate::sort::stable_by;
 use crate::FragmentId;
@@ -375,15 +375,6 @@ fn collect_hit_participants(
     }
 }
 
-/// Return every fragment under the point, topmost first in visual stacking order.
-pub fn hit_test_stack(
-    tree: &FragmentTree,
-    hit_point: PhysicalPoint,
-    scroll: &ScrollState,
-) -> Vec<HitTestResult> {
-    hit_candidates(tree, None, hit_point, scroll).collect()
-}
-
 pub(crate) fn hit_candidates<'a>(
     tree: &'a FragmentTree,
     boxes: Option<&'a crate::box_tree::BoxTree>,
@@ -617,14 +608,7 @@ pub fn text_node_rect(
 }
 
 fn union_optional(current: Option<PhysicalRect>, next: PhysicalRect) -> Option<PhysicalRect> {
-    let Some(bounds) = current else {
-        return Some(next);
-    };
-    let x0 = bounds.x.min(next.x);
-    let y0 = bounds.y.min(next.y);
-    let x1 = (bounds.x + bounds.width).max(next.x + next.width);
-    let y1 = (bounds.y + bounds.height).max(next.y + next.height);
-    Some(rect(x0, y0, x1 - x0, y1 - y0))
+    union_rects(current.into_iter().chain([next]))
 }
 
 fn inline_line_rect(tree: &FragmentTree, node: NodeId, line: &LineBox) -> Option<PhysicalRect> {
@@ -742,28 +726,6 @@ pub fn viewport_transform(
 /// Unscrolled document-space origin of a fragment.
 pub fn doc_position(tree: &FragmentTree, frag_id: FragmentId) -> Option<PhysicalPoint> {
     origin(tree, frag_id, None)
-}
-
-/// Clamped scroll bounds `(min_x, max_x, min_y, max_y)` for a node.
-pub fn scroll_range(
-    tree: &FragmentTree,
-    node: NodeId,
-    scroll: &ScrollState,
-) -> Option<(f32, f32, f32, f32)> {
-    let metrics = scroll_metrics(tree, node, scroll)?;
-    let max_x = (metrics.scroll_width - metrics.client_width).max(0.0);
-    let max_y = (metrics.scroll_height - metrics.client_height).max(0.0);
-    Some((0.0, max_x, 0.0, max_y))
-}
-
-/// Scrollable overflow excess beyond the padding box, as `(x, y)`.
-pub fn scroll_overflow_excess(
-    tree: &FragmentTree,
-    node: NodeId,
-    scroll: &ScrollState,
-) -> Option<(f32, f32)> {
-    let metrics = scroll_metrics(tree, node, scroll)?;
-    scroll_excess_from_metrics(tree, node, metrics)
 }
 
 pub fn scroll_excess_from_metrics(
@@ -928,7 +890,6 @@ pub fn node_y_ranges(tree: &FragmentTree) -> Vec<(NodeId, f32, f32)> {
 mod tests {
     use super::*;
     use crate::fragment::{Fragment, FragmentInit, FragmentTree, StickyConstraint};
-    use crate::geometry::{PhysicalEdges, PhysicalSize};
     use crate::query::{absolute_border_rect, bounding_client_rect};
     use crate::{BoxId, LayoutEngine};
     use wave_dom::Document;
@@ -1016,7 +977,7 @@ mod tests {
         }
         tree.set_root(root);
         let scroll = ScrollState::default();
-        let hits = hit_test_stack(&tree, point(5.0, 5.0), &scroll);
+        let hits: Vec<_> = hit_candidates(&tree, None, point(5.0, 5.0), &scroll).collect();
         let nodes: Vec<_> = hits.iter().map(|hit| hit.node_id).collect();
         assert_eq!(
             nodes,
@@ -1029,7 +990,7 @@ mod tests {
                 Some(node(0)),
             ]
         );
-        let partial = hit_test_stack(&tree, point(65.0, 65.0), &scroll);
+        let partial: Vec<_> = hit_candidates(&tree, None, point(65.0, 65.0), &scroll).collect();
         let partial_nodes: Vec<_> = partial.iter().map(|hit| hit.node_id).collect();
         assert_eq!(
             partial_nodes,
@@ -1051,7 +1012,7 @@ mod tests {
         }
         tree.set_root(root);
         let scroll = ScrollState::default();
-        let hits = hit_test_stack(&tree, point(10.0, 10.0), &scroll);
+        let hits: Vec<_> = hit_candidates(&tree, None, point(10.0, 10.0), &scroll).collect();
         let nodes: Vec<_> = hits.iter().map(|hit| hit.node_id).collect();
         assert_eq!(nodes, vec![Some(node(3)), Some(node(0))]);
     }
@@ -1223,41 +1184,6 @@ mod tests {
             doc_position(engine.fragments(), frag_id),
             Some(point(30.0, 35.0))
         );
-    }
-
-    #[test]
-    fn scroll_range_clamps_to_overflow_excess() {
-        let mut tree = FragmentTree::new();
-        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 800.0, 600.0));
-        let parent = add(&mut tree, Some(1), rect(20.0, 30.0, 200.0, 100.0));
-        tree.set_border(
-            parent,
-            PhysicalEdges {
-                top: 3.0,
-                right: 2.0,
-                bottom: 3.0,
-                left: 2.0,
-            },
-        );
-        tree.set_scroll_overflow(
-            parent,
-            PhysicalSize {
-                width: 500.0,
-                height: 400.0,
-            },
-        );
-        tree.append_child(root, parent);
-        tree.set_root(root);
-        let scroll = ScrollState::default();
-        assert_eq!(
-            scroll_range(&tree, node(1), &scroll),
-            Some((0.0, 304.0, 0.0, 306.0))
-        );
-        assert_eq!(
-            scroll_range(&tree, node(0), &scroll),
-            Some((0.0, 0.0, 0.0, 0.0))
-        );
-        assert_eq!(scroll_range(&tree, node(99), &scroll), None);
     }
 
     #[test]

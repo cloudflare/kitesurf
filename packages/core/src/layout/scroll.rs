@@ -97,9 +97,11 @@ pub(crate) fn flat_tree_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
 
 /// The fragment, current offset, and scrollable extents of a node.
 fn scroll_target(doc: &WaveDoc, node_id: NodeId) -> Option<(FragmentId, PhysicalPoint, f32, f32)> {
-    let tree = doc.layout.fragments();
+    let view = doc.layout.view();
     let scroll = doc.layout.scroll();
-    let (_, max_x, _, max_y) = query::scroll_range(tree, node_id, scroll)?;
+    let metrics = view.scroll_metrics(node_id, scroll)?;
+    let max_x = (metrics.scroll_width - metrics.client_width).max(0.0);
+    let max_y = (metrics.scroll_height - metrics.client_height).max(0.0);
     let frag_id = node_fragment(doc, node_id)?;
     Some((frag_id, scroll.get(frag_id), max_x, max_y))
 }
@@ -113,11 +115,8 @@ pub(crate) fn page_scroll(doc: &WaveDoc) -> PhysicalPoint {
 }
 
 pub(crate) fn node_fragment(doc: &WaveDoc, node: NodeId) -> Option<FragmentId> {
-    let tree = doc.layout.fragments();
-    tree.fragments_for_node(node)
-        .first()
-        .copied()
-        .or_else(|| tree.inline_fragment_for_node(node))
+    let piece = doc.layout.view().first_piece(node)?;
+    Some(FragmentId::from(piece))
 }
 
 pub(crate) fn overflow_clips(doc: &Document, node: NodeId) -> (bool, bool) {
@@ -385,9 +384,8 @@ fn is_non_replaced_inline(
     // Replaced elements have a padding box even when no bitmap has arrived.
     // The layout box, not the resource attached to the DOM element, decides this.
     piece
-        .and_then(|piece| view.box_id(piece))
-        .and_then(|box_id| doc.layout.boxes().get(box_id))
-        .is_none_or(|layout_box| layout_box.kind != BoxKind::Replaced)
+        .and_then(|piece| view.box_kind(piece))
+        .is_none_or(|kind| kind != BoxKind::Replaced)
 }
 
 fn scroll_info_for(doc: &WaveDoc, node: NodeId) -> Option<ScrollInfo> {
