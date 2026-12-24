@@ -600,3 +600,53 @@ fn mul_mod_emits_only_for_private_unchanged_local_modulus_and_verifies() {
     bad_dst.code[0] = encode_abx(Opcode::Ext, ExtOp::MulMod as u8, 1);
     assert!(verify_chunk(&bad_dst).is_err());
 }
+
+#[test]
+fn tail_append_emits_for_private_string_loops_and_verifies() {
+    let source = "function f() { let s = ''; for (let i = 0; i < 5; i++) s += 'a'; return s; } \
+                  function g() { let s = ''; let i = 0; while (i < 5) { s += 'a'; i++; } return s; } \
+                  function h() { let s = ''; let i = 0; do { s += 'a'; i++; } while (i < 5); return s; }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    for name in ["f", "g", "h"] {
+        let body = named_body(&chunks, &atoms, name);
+        verify_chunk(body).expect("verify");
+        assert!(has_ext_op(body, ExtOp::AppendLocal), "{name}");
+        assert!(has_ext_op(body, ExtOp::SealTail), "{name}");
+    }
+    let source = "function num(a) { var s = 0; for (let i = 0; i < 4; i++) s += a[i]; return s; } \
+                  function read() { let s = ''; for (let i = 0; i < 5; i++) { s += 'a'; if (s.length > 5) break; } return s; } \
+                  function cap() { let s = ''; for (let i = 0; i < 5; i++) s += 'a'; return () => s; } \
+                  function ret() { let s = ''; for (let i = 0; i < 5; i++) { s += 'a'; if (i === 2) return s; } return s; } \
+                  function args(s) { for (let i = 0; i < 5; i++) s += 'a'; return s.length + ':' + arguments[0].length; } \
+                  function self_add() { let s = 'x'; for (let i = 0; i < 5; i++) s += s; return s; }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    for name in ["num", "read", "cap", "ret", "args", "self_add"] {
+        let body = named_body(&chunks, &atoms, name);
+        verify_chunk(body).expect("verify");
+        assert!(!has_ext_op(body, ExtOp::AppendLocal), "{name}");
+    }
+    let valid = ChunkBody {
+        max_regs: 1,
+        code: Box::from([
+            encode_abx(Opcode::Ext, ExtOp::AppendLocal as u8, 0),
+            0,
+            encode_abx(Opcode::Ext, ExtOp::SealTail as u8, 0),
+            0,
+            encode_abx(Opcode::Return, 0, 0),
+        ]),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&valid).is_ok());
+    let mut bad_arg0 = valid.clone();
+    bad_arg0.code[0] = encode_abx(Opcode::Ext, ExtOp::AppendLocal as u8, 1);
+    assert!(verify_chunk(&bad_arg0).is_err());
+    let mut bad_wide_arg0 = valid.clone();
+    bad_wide_arg0.code[0] = encode_abx(Opcode::Ext, ExtOp::AppendLocal as u8, 256);
+    assert!(verify_chunk(&bad_wide_arg0).is_err());
+    let mut bad_payload = valid.clone();
+    bad_payload.code[1] = 1;
+    assert!(verify_chunk(&bad_payload).is_err());
+    let mut bad_wide_payload = valid;
+    bad_wide_payload.code[1] = 256;
+    assert!(verify_chunk(&bad_wide_payload).is_err());
+}

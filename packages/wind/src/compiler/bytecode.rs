@@ -330,6 +330,8 @@ impl ExtOp {
             87 => Self::GetArgument,
             88 => Self::NewConstArray,
             89 => Self::MulMod,
+            90 => Self::AppendLocal,
+            91 => Self::SealTail,
             _ => return None,
         })
     }
@@ -517,6 +519,8 @@ pub enum ExtOp {
     GetArgument = 87,
     NewConstArray = 88,
     MulMod = 89,
+    AppendLocal = 90,
+    SealTail = 91,
 }
 
 /// High byte of `ExtOp::RestParams` when the function only reads `rest.length`.

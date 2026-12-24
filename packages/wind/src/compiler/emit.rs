@@ -162,6 +162,8 @@ pub(crate) struct FuncCtx {
     /// Set when a counter is changed right before a jump. Few functions have such a loop, and
     /// the others need no search for instructions to fuse.
     pub steps_before_jump: bool,
+    pub tail_append_reg: Option<u8>,
+    pub string_inited_regs: [u64; 4],
 }
 
 const SMALL_MAP_LIMIT: usize = 8;
@@ -228,6 +230,8 @@ impl FuncCtx {
             this_initialized: false,
             prove_this_initialized: false,
             steps_before_jump: false,
+            tail_append_reg: None,
+            string_inited_regs: [0; 4],
         }
     }
 

@@ -140,6 +140,7 @@ impl<'a> Compiler<'a> {
             && let Some(reg) = self.writable_local(target)?
         {
             if op == AssignOp::Assign {
+                self.note_local_string_init(reg, value);
                 let name = (matches!(self.arena.expr(raw_target).kind, ExprKind::Identifier(_))
                     && self.is_anonymous_function_definition(value))
                 .then_some(atom);
@@ -156,6 +157,9 @@ impl<'a> Compiler<'a> {
                 if let Some(imm) = self.add_imm(binary, value) {
                     self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
                     return Ok(());
+                }
+                if binary == BinaryOp::Add && self.ctx().tail_append_reg == Some(reg) {
+                    return self.emit_tail_append(reg, value, span);
                 }
                 return self.compile_local_compound((target, reg), binary, value, span);
             }
@@ -192,5 +196,20 @@ impl<'a> Compiler<'a> {
         let result = self.emit_assign(dst, op, raw_target, value, span);
         self.free_temps(mark);
         result
+    }
+
+    fn emit_tail_append(&mut self, reg: u8, value: ExprId, span: Span) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let rhs = match self.try_direct_local(value)? {
+            Some(src) if src != reg => src,
+            _ => {
+                let tmp = self.alloc_temp(span)?;
+                self.compile_expr_to(value, tmp)?;
+                tmp
+            }
+        };
+        self.emit_ext(ExtOp::AppendLocal, u16::from(reg), u32::from(rhs), span);
+        self.free_temps(mark);
+        Ok(())
     }
 }

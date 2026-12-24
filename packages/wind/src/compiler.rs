@@ -30,6 +30,7 @@ mod segment;
 pub(crate) mod spill;
 mod stmt;
 mod swap;
+mod tail_loop;
 mod verify;
 #[cfg(test)]
 mod tests;
