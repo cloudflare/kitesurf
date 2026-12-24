@@ -541,6 +541,7 @@ pub struct ElementsArena {
     pub(super) slots: Arena<ElementsKind>,
     #[cfg(any(test, debug_assertions))]
     shared: rustc_hash::FxHashSet<u32>,
+    pub(super) has_values: super::bits::BitSet,
 }
 
 impl ElementsArena {
@@ -557,12 +558,13 @@ impl ElementsArena {
             slots: Arena::empty_placeholder(),
             #[cfg(any(test, debug_assertions))]
             shared: rustc_hash::FxHashSet::default(),
+            has_values: super::bits::BitSet::default(),
         }
     }
 
     #[cfg(any(test, debug_assertions))]
     #[inline(always)]
-    fn assert_mutable(&self, id: ElementsId) {
+    pub(super) fn assert_mutable(&self, id: ElementsId) {
         assert!(
             !self.shared.contains(&id.raw()),
             "mutating shared elements {id:?}"
@@ -571,7 +573,7 @@ impl ElementsArena {
 
     #[cfg(not(any(test, debug_assertions)))]
     #[inline(always)]
-    fn assert_mutable(&self, _id: ElementsId) {}
+    pub(super) fn assert_mutable(&self, _id: ElementsId) {}
 
     /// Marks an elements buffer as shared with the hidden owner array of a cached result.
     /// Cleared by the owner's free path; every other mutable access panics in checked builds.
@@ -589,7 +591,13 @@ impl ElementsArena {
     /// Allocates an elements buffer.
     #[inline]
     pub fn alloc(&mut self, kind: ElementsKind) -> ElementsId {
-        ElementsId::new(self.slots.alloc_id(kind))
+        let has_values = kind.may_hold_values();
+        let id = self.slots.alloc_id(kind);
+        let raw = id.get();
+        if self.has_values.contains(raw) != has_values {
+            self.note_has_values(raw, has_values);
+        }
+        ElementsId::new(id)
     }
 
     /// Borrows the elements buffer at `id`.
@@ -602,19 +610,9 @@ impl ElementsArena {
     #[inline(always)]
     pub fn get_mut(&mut self, id: ElementsId) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
         self.assert_mutable(id);
-        self.slots.get_raw_mut(id.raw())
-    }
-
-    /// As `get_mut`, for a change that stores nothing but the element at `index`, which may be
-    /// the one behind the last.
-    #[inline(always)]
-    pub(crate) fn get_mut_at(
-        &mut self,
-        id: ElementsId,
-        index: u32,
-    ) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
-        self.assert_mutable(id);
-        self.slots.get_raw_mut_at(id.raw(), index as usize)
+        let raw = id.raw();
+        self.mark_has_values(raw);
+        self.slots.get_raw_mut(raw)
     }
 
     /// As `get_mut_same_bytes`, for a change that stores nothing but `value` at `index`. It can
@@ -721,63 +719,63 @@ impl ElementsArena {
         if len >= MAX_DENSE_ARRAY_LEN {
             return Value::EMPTY;
         }
-        let Some(mut kind) = self.get_mut_at(id, len) else {
-            return Value::EMPTY;
-        };
-        match &mut *kind {
-            ElementsKind::Sparse(_) => return Value::EMPTY,
-            ElementsKind::Empty if value.is_i32() => {
-                *kind = ElementsKind::InlineI32 {
-                    len: 1,
-                    data: [value.as_i32_unchecked(), 0, 0],
-                };
+        self.with_mut_at(id, len, |kind| {
+            match kind {
+                ElementsKind::Sparse(_) => return Value::EMPTY,
+                ElementsKind::Empty if value.is_i32() => {
+                    *kind = ElementsKind::InlineI32 {
+                        len: 1,
+                        data: [value.as_i32_unchecked(), 0, 0],
+                    };
+                }
+                ElementsKind::Empty if !value.is_empty() => {
+                    *kind = ElementsKind::InlineValue(value);
+                }
+                ElementsKind::Empty => {
+                    let mut data = Vec::with_capacity(4);
+                    data.push(value);
+                    *kind = ElementsKind::PackedValues(data);
+                }
+                ElementsKind::InlineI32 { len: n, data } if value.is_i32() && *n < 3 => {
+                    data[usize::from(*n)] = value.as_i32_unchecked();
+                    *n += 1;
+                }
+                ElementsKind::InlineI32 { len: n, data } if value.is_i32() => {
+                    let mut converted = Vec::with_capacity(4);
+                    converted.extend_from_slice(ElementsKind::inline_i32_slice(*n, data));
+                    converted.push(value.as_i32_unchecked());
+                    *kind = ElementsKind::PackedI32(converted);
+                }
+                ElementsKind::InlineValue(first) if first.is_number() && value.is_number() => {
+                    let mut converted = Vec::with_capacity(4);
+                    converted.push(first.as_f64().unwrap_or(f64::NAN));
+                    converted.push(value.as_f64().unwrap_or(f64::NAN));
+                    *kind = ElementsKind::PackedF64(converted);
+                }
+                ElementsKind::InlineValue(first) if !value.is_empty() => {
+                    let mut converted = Vec::with_capacity(4);
+                    converted.push(*first);
+                    converted.push(value);
+                    *kind = ElementsKind::PackedValues(converted);
+                }
+                ElementsKind::PackedF64(data) if value.is_number() => {
+                    let cap = data.capacity();
+                    let next = if cap < 16 {
+                        16
+                    } else if cap < 64 {
+                        64
+                    } else {
+                        cap.saturating_mul(2)
+                    };
+                    let target = next.min(MAX_DENSE_ARRAY_LEN as usize);
+                    data.reserve_exact(target.saturating_sub(data.len()));
+                    data.push(value.as_f64().unwrap_or(f64::NAN));
+                }
+                other => other.set(len, value),
             }
-            ElementsKind::Empty if !value.is_empty() => {
-                *kind = ElementsKind::InlineValue(value);
-            }
-            ElementsKind::Empty => {
-                let mut data = Vec::with_capacity(4);
-                data.push(value);
-                *kind = ElementsKind::PackedValues(data);
-            }
-            ElementsKind::InlineI32 { len: n, data } if value.is_i32() && *n < 3 => {
-                data[usize::from(*n)] = value.as_i32_unchecked();
-                *n += 1;
-            }
-            ElementsKind::InlineI32 { len: n, data } if value.is_i32() => {
-                let mut converted = Vec::with_capacity(4);
-                converted.extend_from_slice(ElementsKind::inline_i32_slice(*n, data));
-                converted.push(value.as_i32_unchecked());
-                *kind = ElementsKind::PackedI32(converted);
-            }
-            ElementsKind::InlineValue(first) if first.is_number() && value.is_number() => {
-                let mut converted = Vec::with_capacity(4);
-                converted.push(first.as_f64().unwrap_or(f64::NAN));
-                converted.push(value.as_f64().unwrap_or(f64::NAN));
-                *kind = ElementsKind::PackedF64(converted);
-            }
-            ElementsKind::InlineValue(first) if !value.is_empty() => {
-                let mut converted = Vec::with_capacity(4);
-                converted.push(*first);
-                converted.push(value);
-                *kind = ElementsKind::PackedValues(converted);
-            }
-            ElementsKind::PackedF64(data) if value.is_number() => {
-                let cap = data.capacity();
-                let next = if cap < 16 {
-                    16
-                } else if cap < 64 {
-                    64
-                } else {
-                    cap.saturating_mul(2)
-                };
-                let target = next.min(MAX_DENSE_ARRAY_LEN as usize);
-                data.reserve_exact(target.saturating_sub(data.len()));
-                data.push(value.as_f64().unwrap_or(f64::NAN));
-            }
-            other => other.set(len, value),
-        }
-        Value::from_i32((len + 1) as i32)
+            Value::from_i32((len + 1) as i32)
+        })
+        .unwrap_or(Value::EMPTY)
     }
 
     /// Fills a slot below `len` or appends at `len` without `ArenaMut` when capacity and kind
@@ -866,11 +864,6 @@ impl ElementsArena {
         self.slots.free_raw(id.raw())
     }
 
-    #[inline(always)]
-    pub(crate) fn settle_raw(&mut self, raw: u32) -> Option<&ElementsKind> {
-        self.slots.settle(raw)
-    }
-
     /// Returns the number of live buffers.
     pub fn live_len(&self) -> usize {
         self.slots.live_len()
@@ -903,11 +896,8 @@ impl ElementsArena {
     /// Writes an element into the buffer at `id`.
     #[inline(always)]
     pub fn set_elem(&mut self, id: ElementsId, index: u32, value: Value) -> bool {
-        let Some(mut kind) = self.get_mut_at(id, index) else {
-            return false;
-        };
-        kind.set(index, value);
-        true
+        self.with_mut_at(id, index, |kind| kind.set(index, value))
+            .is_some()
     }
 
     /// Pushes an element at the current dense length.
@@ -926,15 +916,13 @@ impl ElementsArena {
 
     /// Promotes the buffer at `id` to `PackedF64` when possible.
     pub fn promote_to_f64(&mut self, id: ElementsId) -> bool {
-        self.get_mut(id)
-            .map(|mut kind| kind.promote_to_f64())
+        self.with_mut(id, ElementsKind::promote_to_f64)
             .unwrap_or(false)
     }
 
     /// Promotes the buffer at `id` to `PackedValues` when possible.
     pub fn promote_to_values(&mut self, id: ElementsId) -> bool {
-        self.get_mut(id)
-            .map(|mut kind| kind.promote_to_values())
+        self.with_mut(id, ElementsKind::promote_to_values)
             .unwrap_or(false)
     }
 }
