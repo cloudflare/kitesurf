@@ -672,6 +672,48 @@ mod tests {
     }
 
     #[test]
+    fn call_known_slot_and_slow_match() {
+        let script = r#"(() => {
+          const m = new Map([[1, 10]]);
+          m.set(2, 20);
+          const k = {};
+          const wm = new WeakMap([[k, 30]]);
+          const ws = new WeakSet([k]);
+          const arr = [];
+          arr.push(1);
+          arr.push(2, 3);
+          const popped = arr.pop();
+          const joined = arr.join("-");
+          const rope = "abcdef".repeat(4) + "xyz";
+          const cc = rope.charCodeAt(24);
+          const s42 = String(42);
+          function add(a, b, c, d) {
+            return (this ? this.base : 0) + (a || 0) + (b || 0) + (c || 0) + (d || 0);
+          }
+          const box = { base: 100 };
+          const c0 = add.call(box);
+          const c2 = add.call(box, 1, 2);
+          const c4 = add.call(box, 1, 2, 3, 4);
+          const ap = add.apply(box, [5, 6]);
+          const nc = Array.prototype.join.call([7, 8], "/");
+          function* gen() { yield 11; yield 22; }
+          const g = gen();
+          const gn = g.next().value + g.next().value;
+          const ao5 = Array.of(1, 2, 3, 4, 5).length;
+          let err = "";
+          try { WeakMap.prototype.get.call({}, k); } catch (e) { err = e.name; }
+          return [
+            m.get(1), m.get(2), wm.get(k), wm.has(k), ws.has(k),
+            popped, joined, cc, s42, c0, c2, c4, ap, nc, gn, ao5, err
+          ].join("|");
+        })()"#;
+        assert_both_slot_paths(
+            script,
+            "10|20|30|true|true|3|1-2|120|42|100|103|110|111|7/8|33|5|TypeError",
+        );
+    }
+
+    #[test]
     fn parallel_threads_use_independent_slots() {
         let handles: Vec<_> = (0..4)
             .map(|_| {
