@@ -19,7 +19,8 @@ use crate::computed::grid::{self, GridLine, GridStyle, GridTrackList, TrackListI
 use crate::computed::shadows_transforms::{parse_box_shadows, parse_text_shadows, parse_transform_list};
 use crate::computed::{
     BorderStyle, ComputedBox, CssomExtra, CustomPropsId, DisplayMode, EffectsStyle, FloatSide,
-    OverflowMode, PaintStyle, PositionKind, RareLayout, Rgba8, StyleId, StylePool,
+    GenericFamily, OverflowMode, PaintStyle, PositionKind, RareLayout, Rgba8, StyleId, StylePool,
+    FLAG_FONT_SIZE_DEFAULT,
 };
 use crate::cssom::PropertyRegistry;
 use crate::limits::StyleLimits;
@@ -116,6 +117,44 @@ impl ApplyState {
         let id = self.box_style.cssom_extra;
         self.cssom_extra
             .get_or_insert_with(|| pool.cssom_extra(id).clone())
+    }
+
+    fn rollback_target<'a>(
+        &self,
+        winners: &[WinnerDecl<'a>],
+        idx: usize,
+        wide: CssWideKeyword,
+        limits: &StyleLimits,
+        pool: &StylePool,
+        cache: &mut ShorthandCache<'a>,
+    ) -> Option<usize> {
+        let decl = winners.get(idx)?;
+        let physical = resolve_logical_property(
+            decl.property,
+            self.box_style.writing_mode,
+            self.box_style.direction,
+        );
+        let ceiling = rollback_ceiling(decl.key, wide);
+        let earlier = winners.get(..idx)?;
+        for (candidate_idx, candidate) in earlier.iter().enumerate().rev() {
+            let below = (candidate.key.origin_band, candidate.key.layer_key) < ceiling;
+            if !below {
+                continue;
+            }
+            let target = resolve_logical_property(
+                candidate.property,
+                self.box_style.writing_mode,
+                self.box_style.direction,
+            );
+            if target != physical {
+                continue;
+            }
+            if resolve_winner_value(candidate, self, limits, pool, cache).is_none() {
+                continue;
+            }
+            return Some(candidate_idx);
+        }
+        None
     }
 
     fn eval_ctx(&self, font_size: f32, env: ResolveEnv) -> EvalContext {
@@ -239,31 +278,17 @@ pub fn apply_declarations_with_registry<'a>(
     pool: &mut StylePool,
 ) -> StyleId {
     winners.sort_by_key(|w| w.key);
+    let winners: &[WinnerDecl<'a>] = winners;
     let mut state = ApplyState::new(parent, pool);
     apply_custom_pass(&mut state, winners, parent, limits, registry, pool);
     let mut cache: ShorthandCache<'a> = FxHashMap::default();
     apply_early_pass(&mut state, winners, env, limits, pool, &mut cache);
-    let ctx = state.eval_ctx(state.box_style.font_size, env);
-    for decl in winners.iter() {
-        if is_early_prop(decl.property) {
+    for idx in 0..winners.len() {
+        let prop = winners[idx].property;
+        if prop == PropertyId::Custom || is_early_prop(prop) {
             continue;
         }
-        if decl.pending_shorthand.is_some() {
-            apply_pending(&mut state, decl, &ctx, env, limits, pool, &mut cache);
-            continue;
-        }
-        let physical = resolve_logical_property(
-            decl.property,
-            state.box_style.writing_mode,
-            state.box_style.direction,
-        );
-        let Some(resolved) =
-            resolve_var_or_unset(decl.value, state.box_style.custom_props, limits, pool)
-        else {
-            apply_wide(&mut state, physical, CssWideKeyword::Unset, pool);
-            continue;
-        };
-        apply_resolved(&mut state, physical, &resolved, &ctx, env, limits, pool);
+        apply_winner(&mut state, winners, idx, env, limits, pool, &mut cache);
     }
     state.finish(pool)
 }
@@ -314,37 +339,84 @@ fn pending_expansion<'a, 'c>(
         .find(|entry| entry.property == decl.property)
 }
 
-fn apply_pending<'a>(
-    state: &mut ApplyState,
+fn resolve_winner_value<'a>(
     decl: &WinnerDecl<'a>,
-    ctx: &EvalContext,
+    state: &ApplyState,
+    limits: &StyleLimits,
+    pool: &StylePool,
+    cache: &mut ShorthandCache<'a>,
+) -> Option<Cow<'a, str>> {
+    let custom_id = state.box_style.custom_props;
+    if decl.pending_shorthand.is_some() {
+        let entry = pending_expansion(decl, custom_id, limits, pool, cache)?;
+        let raw = entry.value.clone();
+        let resolved = resolve_var_or_unset(&raw, custom_id, limits, pool)?;
+        return Some(Cow::Owned(resolved.into_owned()));
+    }
+    resolve_var_or_unset(decl.value, custom_id, limits, pool)
+}
+
+fn rollback_ceiling(key: CascadeKey, wide: CssWideKeyword) -> (u8, u16) {
+    if wide == CssWideKeyword::RevertLayer {
+        return (key.origin_band, key.layer_key);
+    }
+    let band = match key.origin_band {
+        3 => 2,
+        5 => 4,
+        other => other,
+    };
+    (band, 0)
+}
+
+fn apply_winner<'a>(
+    state: &mut ApplyState,
+    winners: &[WinnerDecl<'a>],
+    idx: usize,
     env: ResolveEnv,
     limits: &StyleLimits,
     pool: &mut StylePool,
     cache: &mut ShorthandCache<'a>,
 ) {
+    let decl = &winners[idx];
     let physical = resolve_logical_property(
         decl.property,
         state.box_style.writing_mode,
         state.box_style.direction,
     );
-    let custom_id = state.box_style.custom_props;
-    let Some(entry) = pending_expansion(decl, custom_id, limits, pool, cache) else {
+    let Some(resolved) = resolve_winner_value(decl, state, limits, pool, cache) else {
         apply_wide(state, physical, CssWideKeyword::Unset, pool);
         return;
     };
-    let target = resolve_logical_property(
-        entry.property,
-        state.box_style.writing_mode,
-        state.box_style.direction,
-    );
-    apply_resolved(state, target, &entry.value, ctx, env, limits, pool);
+    if let Some(wide) = parse_css_wide(&resolved) {
+        match wide {
+            CssWideKeyword::Revert | CssWideKeyword::RevertLayer => {
+                if let Some(target) = state.rollback_target(winners, idx, wide, limits, pool, cache)
+                {
+                    apply_winner(state, winners, target, env, limits, pool, cache);
+                } else {
+                    apply_wide(state, physical, CssWideKeyword::Unset, pool);
+                }
+            }
+            other => apply_wide(state, physical, other, pool),
+        }
+        return;
+    }
+    if is_early_prop(decl.property) {
+        let ctx = state.eval_ctx(state.parent_box.font_size, env);
+        apply_early_resolved(state, decl.property, &resolved, &ctx, limits, pool);
+        return;
+    }
+    let ctx = state.eval_ctx(state.box_style.font_size, env);
+    apply_resolved(state, physical, &resolved, &ctx, env, limits, pool);
 }
 
 fn is_early_prop(prop: PropertyId) -> bool {
     matches!(
         prop,
-        PropertyId::Custom | PropertyId::WritingMode | PropertyId::Direction | PropertyId::FontSize
+        PropertyId::WritingMode
+            | PropertyId::Direction
+            | PropertyId::FontSize
+            | PropertyId::FontFamily
     )
 }
 
@@ -469,40 +541,23 @@ fn apply_early_pass<'a>(
     winners: &[WinnerDecl<'a>],
     env: ResolveEnv,
     limits: &StyleLimits,
-    pool: &StylePool,
+    pool: &mut StylePool,
     cache: &mut ShorthandCache<'a>,
 ) {
-    let parent_ctx = state.eval_ctx(state.parent_box.font_size, env);
-    for decl in winners {
-        if !matches!(
-            decl.property,
-            PropertyId::WritingMode | PropertyId::Direction | PropertyId::FontSize
-        ) {
+    for idx in 0..winners.len() {
+        if !is_early_prop(winners[idx].property) {
             continue;
         }
-        if decl.pending_shorthand.is_some() {
-            let custom_id = state.box_style.custom_props;
-            let Some(entry) = pending_expansion(decl, custom_id, limits, pool, cache) else {
-                apply_wide(state, decl.property, CssWideKeyword::Unset, pool);
-                continue;
-            };
-            apply_early_resolved(
-                state,
-                decl.property,
-                &entry.value,
-                &parent_ctx,
-                limits,
-                pool,
-            );
-            continue;
+        apply_winner(state, winners, idx, env, limits, pool, cache);
+    }
+    if state.box_style.flags & FLAG_FONT_SIZE_DEFAULT != 0 {
+        let pure_monospace = state.box_style.generic_family == GenericFamily::Monospace
+            && pool.font_families(state.box_style.font_family).is_empty();
+        if pure_monospace {
+            state.box_style.font_size = 13.0;
+        } else if state.box_style.font_size == 13.0 {
+            state.box_style.font_size = 16.0;
         }
-        let Some(val) =
-            resolve_var_or_unset(decl.value, state.box_style.custom_props, limits, pool)
-        else {
-            apply_wide(state, decl.property, CssWideKeyword::Unset, pool);
-            continue;
-        };
-        apply_early_resolved(state, decl.property, &val, &parent_ctx, limits, pool);
     }
 }
 
@@ -512,7 +567,7 @@ fn apply_early_resolved(
     resolved: &str,
     ctx: &EvalContext,
     limits: &StyleLimits,
-    pool: &StylePool,
+    pool: &mut StylePool,
 ) {
     if let Some(wide) = parse_css_wide(resolved) {
         apply_wide(state, prop, wide, pool);
@@ -534,7 +589,18 @@ fn apply_early_resolved(
                 parse::parse_font_size(resolved, state.parent_box.font_size, ctx, limits)
             {
                 state.box_style.font_size = px;
+                let default = resolved.trim().eq_ignore_ascii_case("medium");
+                state.box_style.flags = if default {
+                    state.box_style.flags | FLAG_FONT_SIZE_DEFAULT
+                } else {
+                    state.box_style.flags & !FLAG_FONT_SIZE_DEFAULT
+                };
             }
+        }
+        PropertyId::FontFamily => {
+            let (names, generic) = parse::parse_font_family(resolved);
+            state.box_style.font_family = pool.intern_font_families(names);
+            state.box_style.generic_family = generic;
         }
         _ => {}
     }
@@ -620,7 +686,11 @@ fn copy_property(
         }
         OverflowX => s.box_style.overflow_x = b.overflow_x,
         OverflowY => s.box_style.overflow_y = b.overflow_y,
-        FontSize => s.box_style.font_size = b.font_size,
+        FontSize => {
+            s.box_style.font_size = b.font_size;
+            s.box_style.flags =
+                (s.box_style.flags & !FLAG_FONT_SIZE_DEFAULT) | (b.flags & FLAG_FONT_SIZE_DEFAULT);
+        }
         LineHeight => s.box_style.line_height = b.line_height,
         FontFamily => {
             s.box_style.font_family = b.font_family;

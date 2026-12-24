@@ -4,7 +4,9 @@
 
 use rustc_hash::FxHashMap;
 use sand::atom::AtomTable;
+use sand::conditional::eval_media_query_list;
 use sand::dom::{DomView, ElementState, MediaEnv, NamespaceId, NodeId};
+use sand::limits::StyleLimits;
 use stylo_dom::ElementState as StyloState;
 use wave_dom::element::ElementData;
 use wave_dom::{Document, NodeId as WaveNodeId, TreeLinks, Viewport};
@@ -105,10 +107,15 @@ impl MediaEnv for WaveMediaEnv {
 }
 
 pub fn collect_author_stylesheets(doc: &Document) -> Vec<String> {
+    let media = WaveMediaEnv::from_viewport(doc.viewport());
+    let limits = StyleLimits::default();
     let mut out = Vec::new();
     let mut stack = vec![doc.root()];
     while let Some(node) = stack.pop() {
-        if is_style_element(doc, node) {
+        if is_style_element(doc, node)
+            && doc.containing_shadow_root_id(node).is_none()
+            && style_media_matches(doc, node, &media, &limits)
+        {
             out.push(wave_dom::flat_tree::text_content(doc, node));
         }
         let mut children = doc.children(node);
@@ -116,6 +123,31 @@ pub fn collect_author_stylesheets(doc: &Document) -> Vec<String> {
         stack.extend(children);
     }
     out
+}
+
+fn style_media_matches(
+    doc: &Document,
+    node: WaveNodeId,
+    media: &WaveMediaEnv,
+    limits: &StyleLimits,
+) -> bool {
+    let Some(el) = doc.element(node) else {
+        return false;
+    };
+    match element_attr(doc, el, "media") {
+        Some(query) if !query.trim().is_empty() => eval_media_query_list(query, media, limits),
+        _ => true,
+    }
+}
+
+fn element_attr<'a>(doc: &'a Document, el: &ElementData, name: &str) -> Option<&'a str> {
+    el.attrs(doc.attr_pool()).iter().find_map(|attr| {
+        let local: &str = &attr.local;
+        if attr.ns != wave_dom::NamespaceId::None || !local.eq_ignore_ascii_case(name) {
+            return None;
+        }
+        Some(doc.strings().get(attr.value))
+    })
 }
 
 fn is_style_element(doc: &Document, node: WaveNodeId) -> bool {
@@ -249,14 +281,7 @@ impl<'a> DomView for WaveDomAdapter<'a> {
         }
     }
     fn attr_value(&self, node: NodeId, name: &str) -> Option<&str> {
-        let el = self.element(node)?;
-        for attr in el.attrs(self.doc.attr_pool()) {
-            let local: &str = &attr.local;
-            if attr.ns == wave_dom::NamespaceId::None && local.eq_ignore_ascii_case(name) {
-                return Some(self.doc.strings().get(attr.value));
-            }
-        }
-        None
+        element_attr(self.doc, self.element(node)?, name)
     }
     fn element_state(&self, node: NodeId) -> ElementState {
         let state = self

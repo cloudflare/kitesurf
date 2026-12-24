@@ -500,8 +500,12 @@ impl Hash for EffectsStyle {
     }
 }
 
+/// Marks a font-size that still tracks the default rather than an explicit declaration.
+pub const FLAG_FONT_SIZE_DEFAULT: u32 = 1 << 15;
+
 /// Bits copied from the parent box: the properties they encode inherit.
-pub(crate) const INHERITED_FLAGS: u32 = (1 << 12)
+pub(crate) const INHERITED_FLAGS: u32 = FLAG_FONT_SIZE_DEFAULT
+    | (1 << 12)
     | (1 << 13)
     | (1 << 17)
     | (1 << 18)
@@ -514,8 +518,9 @@ pub(crate) const INHERITED_FLAGS: u32 = (1 << 12)
     | (1 << 25)
     | (1 << 26);
 
-/// Initial flags: normal row/column gaps, font kerning and ligatures.
-pub(crate) const INITIAL_FLAGS: u32 = (1 << 17) | (1 << 18) | (1 << 28) | (1 << 29);
+/// Initial flags: default font-size, normal gaps, font kerning and ligatures.
+pub(crate) const INITIAL_FLAGS: u32 =
+    FLAG_FONT_SIZE_DEFAULT | (1 << 17) | (1 << 18) | (1 << 28) | (1 << 29);
 
 macro_rules! style_struct {
     (

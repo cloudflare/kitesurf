@@ -167,29 +167,59 @@ enum_parser!(
     [Row, RowReverse, Column, ColumnReverse,]
 );
 enum_parser!(parse_flex_wrap, FlexWrap, [NoWrap, Wrap, WrapReverse]);
-enum_parser!(
-    parse_align,
-    AlignValue,
-    [
-        Auto,
-        Normal,
-        Stretch,
-        Start,
-        End,
-        FlexStart,
-        FlexEnd,
-        SelfStart,
-        SelfEnd,
-        Left,
-        Right,
-        Center,
-        Baseline,
-        LastBaseline,
-        SpaceBetween,
-        SpaceAround,
-        SpaceEvenly,
-    ]
-);
+pub(super) fn parse_align(v: &str) -> Option<AlignValue> {
+    let lower = v.trim().to_ascii_lowercase();
+    let normalized = lower.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+    let table: &[AlignValue] = &[
+        AlignValue::Auto,
+        AlignValue::Normal,
+        AlignValue::Stretch,
+        AlignValue::Start,
+        AlignValue::End,
+        AlignValue::FlexStart,
+        AlignValue::FlexEnd,
+        AlignValue::SelfStart,
+        AlignValue::SelfEnd,
+        AlignValue::Left,
+        AlignValue::Right,
+        AlignValue::Center,
+        AlignValue::Baseline,
+        AlignValue::SpaceBetween,
+        AlignValue::SpaceAround,
+        AlignValue::SpaceEvenly,
+    ];
+    let found = table
+        .iter()
+        .copied()
+        .find(|value| value.as_str() == normalized.as_str());
+    if found.is_some() {
+        return found;
+    }
+    match normalized.as_str() {
+        "first baseline" => return Some(AlignValue::Baseline),
+        "last baseline" | "last-baseline" => return Some(AlignValue::LastBaseline),
+        _ => {}
+    }
+    let (prefix, rest) = normalized.split_once(' ')?;
+    if !matches!(prefix, "safe" | "unsafe") {
+        return None;
+    }
+    let positions: &[AlignValue] = &[
+        AlignValue::Start,
+        AlignValue::End,
+        AlignValue::FlexStart,
+        AlignValue::FlexEnd,
+        AlignValue::SelfStart,
+        AlignValue::SelfEnd,
+        AlignValue::Left,
+        AlignValue::Right,
+        AlignValue::Center,
+    ];
+    positions
+        .iter()
+        .copied()
+        .find(|value| value.as_str() == rest.trim())
+}
 enum_parser!(parse_table_layout, TableLayoutMode, [Auto, Fixed]);
 enum_parser!(parse_border_collapse, BorderCollapse, [Separate, Collapse]);
 enum_parser!(parse_caption_side, CaptionSide, [Top, Bottom]);

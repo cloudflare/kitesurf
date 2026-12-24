@@ -64,3 +64,15 @@ rust_comments_test(
 rust_lint_tests(
     targets = ["sand_oracle", "sand_oracle_cli", "sand_oracle_test"],
 )
+
+rust_binary(
+    name = "sand_fuzz_runner",
+    srcs = ["src/fuzz_runner.rs"],
+    crate_root = "src/fuzz_runner.rs",
+    edition = "2021",
+    tags = ["manual"],
+    deps = [
+        ":sand_oracle",
+        "//packages/sand",
+    ],
+)

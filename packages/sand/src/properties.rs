@@ -4,6 +4,8 @@
 
 //! Data-driven property table, shorthand expansion, and CSS-wide keywords.
 
+use std::sync::OnceLock;
+
 pub mod logical;
 pub mod shorthand;
 
@@ -250,6 +252,8 @@ pub enum ShorthandId {
     GridRow,
     GridArea,
     GridTemplate,
+    Grid,
+    All,
 }
 
 /// CSS-wide keywords accepted by every property.
@@ -337,7 +341,30 @@ static SHORTHANDS: &[(&str, ShorthandId)] = &[
     ("grid-row", ShorthandId::GridRow),
     ("grid-area", ShorthandId::GridArea),
     ("grid-template", ShorthandId::GridTemplate),
+    ("grid", ShorthandId::Grid),
+    ("all", ShorthandId::All),
 ];
+
+/// Physical longhands reset by the `all` shorthand, computed once from the table.
+static ALL_RESET_PROPS: OnceLock<Vec<PropertyId>> = OnceLock::new();
+
+fn is_excluded_from_all(name: &str) -> bool {
+    name.contains("block")
+        || name.contains("inline")
+        || name == "direction"
+        || name == "unicode-bidi"
+}
+
+/// Longhand properties reset by `all`, excluding logical properties and `direction`.
+pub(crate) fn all_reset_props() -> &'static [PropertyId] {
+    ALL_RESET_PROPS.get_or_init(|| {
+        PROPERTY_TABLE
+            .iter()
+            .filter(|meta| !is_excluded_from_all(meta.name))
+            .map(|meta| meta.id)
+            .collect()
+    })
+}
 
 /// Look up a longhand or custom property name.
 pub fn lookup_property(name: &str) -> Option<PropertyId> {

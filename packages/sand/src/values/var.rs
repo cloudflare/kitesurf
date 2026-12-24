@@ -28,6 +28,7 @@ where
         lookup,
         limits,
         stack: Vec::new(),
+        cycle_entry: None,
         depth: 0,
         produced: 0,
         _marker: PhantomData,
@@ -41,6 +42,7 @@ struct Expander<'l, 'a, F> {
     lookup: &'l F,
     limits: &'l StyleLimits,
     stack: Vec<String>,
+    cycle_entry: Option<usize>,
     depth: usize,
     produced: usize,
     _marker: PhantomData<&'a str>,
@@ -111,7 +113,8 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
 
     fn resolve_var(&mut self, inner: &str, out: &mut String) -> Result<(), VarError> {
         let (name, fallback) = split_var_args(inner)?;
-        if self.stack.iter().any(|entry| entry == name) {
+        if let Some(position) = self.stack.iter().position(|entry| entry == name) {
+            self.cycle_entry = Some(position);
             return Err(VarError::Cycle);
         }
         if self.depth >= usize::from(self.limits.max_var_depth) {
@@ -122,21 +125,42 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
             return Err(VarError::BudgetExceeded);
         }
         self.depth += 1;
-        let value = (self.lookup)(name);
-        let result = match value {
-            Some(value) => {
-                self.stack.push(name.to_owned());
-                let expanded = self.expand(value, out, true);
-                self.stack.pop();
-                expanded
-            }
-            None => match fallback {
-                Some(text) => self.expand(text, out, true),
-                None => Ok(()),
-            },
-        };
+        let result = self.expand_reference(name, fallback, out);
         self.depth -= 1;
         result
+    }
+
+    fn expand_reference(
+        &mut self,
+        name: &str,
+        fallback: Option<&str>,
+        out: &mut String,
+    ) -> Result<(), VarError> {
+        let Some(value) = (self.lookup)(name) else {
+            return match fallback {
+                Some(text) => self.expand(text, out, true),
+                None => Ok(()),
+            };
+        };
+        let position = self.stack.len();
+        self.stack.push(name.to_owned());
+        let start = out.len();
+        let expanded = self.expand(value, out, true);
+        self.stack.pop();
+        match expanded {
+            Err(VarError::Cycle) => {
+                let allowed = self.cycle_entry.is_some_and(|entry| position <= entry);
+                match fallback {
+                    Some(text) if allowed => {
+                        self.cycle_entry = None;
+                        out.truncate(start);
+                        self.expand(text, out, true)
+                    }
+                    _ => Err(VarError::Cycle),
+                }
+            }
+            other => other,
+        }
     }
 
     fn resolve_env(&mut self, inner: &str, out: &mut String) -> Result<(), VarError> {
@@ -338,6 +362,19 @@ mod tests {
         };
         let bomb = substitute_vars("var(--a9)", &laughs_lookup, &small);
         assert_eq!(bomb, Err(VarError::BudgetExceeded));
+    }
+
+    #[test]
+    fn cyclic_custom_property_uses_outer_fallback() {
+        let map = lookup_of(&[("--c", "var(--c, blue)")]);
+        let lookup = |name: &str| map.get(name).copied();
+        let limits = StyleLimits::default();
+        assert_eq!(lookup("--c"), Some("var(--c, blue)"));
+        assert_eq!(
+            substitute_vars("var(--c, red)", &lookup, &limits).ok(),
+            Some("red".to_owned())
+        );
+        assert_eq!(substitute_vars("var(--c)", &lookup, &limits).ok(), None);
     }
 
     #[test]

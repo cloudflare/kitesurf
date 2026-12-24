@@ -6,7 +6,10 @@
 
 use super::PropertyId::*;
 use super::ShorthandId::*;
-use super::{lookup_shorthand, parse_css_wide, CssWideKeyword, ExpandedDecl, PropertyId, ShorthandId};
+use super::{
+    all_reset_props, lookup_shorthand, parse_css_wide, CssWideKeyword, ExpandedDecl, PropertyId,
+    ShorthandId,
+};
 use crate::limits::StyleLimits;
 use crate::values::parse_color;
 
@@ -16,27 +19,32 @@ pub fn expand_shorthand(
     raw_value: &str,
     limits: &StyleLimits,
 ) -> Option<Vec<ExpandedDecl>> {
-    if shorthand == ShorthandId::GridTemplate {
-        return expand_grid_template(raw_value, limits);
+    match shorthand {
+        ShorthandId::GridTemplate => return expand_grid_template(raw_value, limits),
+        ShorthandId::Grid => return expand_grid(raw_value, limits),
+        ShorthandId::All => return parse_css_wide(raw_value).map(|k| css_wide_decls(All, k)),
+        _ => {}
     }
     let raw = raw_value.trim();
     if raw.is_empty() {
         return None;
     }
     if let Some(keyword) = parse_css_wide(raw) {
-        let text = css_wide_text(keyword);
-        return Some(
-            longhands_for(shorthand)
-                .iter()
-                .map(|&id| decl(id, text))
-                .collect(),
-        );
+        return Some(css_wide_decls(shorthand, keyword));
     }
     let tokens = split_components(raw, limits)?;
     if tokens.is_empty() {
         return None;
     }
     expand_tokens(shorthand, &tokens)
+}
+
+fn css_wide_decls(shorthand: ShorthandId, keyword: CssWideKeyword) -> Vec<ExpandedDecl> {
+    let text = css_wide_text(keyword);
+    longhands_for(shorthand)
+        .iter()
+        .map(|&id| decl(id, text))
+        .collect()
 }
 
 fn css_wide_text(keyword: CssWideKeyword) -> &'static str {
@@ -60,12 +68,14 @@ macro_rules! longhands {
     ($($shorthand:ident $name:literal => [$($longhand:ident),*];)*) => {
         fn longhands_for(shorthand: ShorthandId) -> &'static [PropertyId] {
             match shorthand {
+                All => all_reset_props(),
                 $(ShorthandId::$shorthand => &[$(PropertyId::$longhand),*],)*
             }
         }
 
         fn shorthand_name(shorthand: ShorthandId) -> &'static str {
             match shorthand {
+                All => "all",
                 $(ShorthandId::$shorthand => $name,)*
             }
         }
@@ -124,6 +134,8 @@ longhands! {
     GridRow "grid-row" => [GridRowStart, GridRowEnd];
     GridArea "grid-area" => [GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd];
     GridTemplate "grid-template" => [GridTemplateAreas, GridTemplateRows, GridTemplateColumns];
+    Grid "grid" => [GridTemplateAreas, GridTemplateRows, GridTemplateColumns, GridAutoFlow,
+        GridAutoRows, GridAutoColumns];
 }
 
 /// Canonical lowercase name and longhands for a shorthand property name.
@@ -188,9 +200,9 @@ fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<Expanded
         FlexFlow => expand_flex_flow(tokens),
         Gap | GridGap => expand_gap(tokens),
         Overflow => expand_overflow(tokens),
-        PlaceContent => expand_place(tokens, AlignContent, JustifyContent),
-        PlaceItems => expand_place(tokens, AlignItems, JustifyItems),
-        PlaceSelf => expand_place(tokens, AlignSelf, JustifySelf),
+        PlaceContent => expand_place_align(tokens, AlignContent, JustifyContent),
+        PlaceItems => expand_place_align(tokens, AlignItems, JustifyItems),
+        PlaceSelf => expand_place_align(tokens, AlignSelf, JustifySelf),
         TextDecoration => expand_text_decoration(tokens),
         ListStyle => expand_list_style(tokens),
         MarginBlock => expand_place(tokens, MarginBlockStart, MarginBlockEnd),
@@ -242,7 +254,7 @@ fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<Expanded
         GridColumn => expand_grid_line(tokens, [GridColumnStart, GridColumnEnd]),
         GridRow => expand_grid_line(tokens, [GridRowStart, GridRowEnd]),
         GridArea => expand_grid_area(tokens),
-        GridTemplate => None,
+        GridTemplate | Grid | All => None,
     }
 }
 
@@ -578,6 +590,106 @@ pub fn expand_grid_template(raw_value: &str, limits: &StyleLimits) -> Option<Vec
     Some(grid_template_decls(areas.as_deref(), &rows, &columns))
 }
 
+fn contains_auto_flow(tokens: &[&str]) -> bool {
+    tokens.iter().any(|t| t.eq_ignore_ascii_case("auto-flow"))
+}
+
+/// Expand `grid` into template and auto-flow declarations.
+fn expand_grid(raw_value: &str, limits: &StyleLimits) -> Option<Vec<ExpandedDecl>> {
+    let raw = raw_value.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(keyword) = parse_css_wide(raw) {
+        return Some(css_wide_decls(Grid, keyword));
+    }
+    let tokens = split_components(raw, limits)?;
+    if tokens.is_empty() {
+        return None;
+    }
+    if !contains_auto_flow(&tokens) {
+        let mut decls = expand_grid_template(raw, limits)?;
+        decls.push(decl(GridAutoFlow, "row"));
+        decls.push(decl(GridAutoRows, "auto"));
+        decls.push(decl(GridAutoColumns, "auto"));
+        return Some(decls);
+    }
+    expand_grid_auto_flow(&tokens)
+}
+
+fn grid_decls(
+    areas: &str,
+    rows: &str,
+    columns: &str,
+    auto_flow: &str,
+    auto_rows: &str,
+    auto_columns: &str,
+) -> Vec<ExpandedDecl> {
+    let pairs = [
+        (GridTemplateAreas, areas),
+        (GridTemplateRows, rows),
+        (GridTemplateColumns, columns),
+        (GridAutoFlow, auto_flow),
+        (GridAutoRows, auto_rows),
+        (GridAutoColumns, auto_columns),
+    ];
+    pairs.into_iter().map(|(p, v)| decl(p, v)).collect()
+}
+
+fn parse_auto_flow_side(tokens: &[&str], flow: &str) -> Option<(String, String)> {
+    let (first, rest) = tokens.split_first()?;
+    if !first.eq_ignore_ascii_case("auto-flow") {
+        return None;
+    }
+    let dense = rest
+        .first()
+        .is_some_and(|head| head.eq_ignore_ascii_case("dense"));
+    let tracks = if dense { rest.get(1..)? } else { rest };
+    let track_text = tracks.join(" ");
+    let track = if track_text.is_empty() {
+        "auto".to_owned()
+    } else {
+        track_text
+    };
+    let flow_value = if dense {
+        format!("{flow} dense")
+    } else {
+        flow.to_owned()
+    };
+    Some((flow_value, track))
+}
+
+fn expand_grid_auto_flow(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+    let slash = tokens.iter().position(|t| *t == "/")?;
+    let left = tokens.get(..slash)?;
+    let right = tokens.get(slash + 1..)?;
+    if left.is_empty() || right.is_empty() || right.contains(&"/") {
+        return None;
+    }
+    let left_flow = contains_auto_flow(left);
+    let right_flow = contains_auto_flow(right);
+    if left_flow == right_flow {
+        return None;
+    }
+    if left_flow {
+        let (flow, auto_rows) = parse_auto_flow_side(left, "row")?;
+        let columns = right.join(" ");
+        return Some(grid_decls(
+            "none", "none", &columns, &flow, &auto_rows, "auto",
+        ));
+    }
+    let (flow, auto_columns) = parse_auto_flow_side(right, "column")?;
+    let rows = left.join(" ");
+    Some(grid_decls(
+        "none",
+        &rows,
+        "none",
+        &flow,
+        "auto",
+        &auto_columns,
+    ))
+}
+
 fn grid_template_decls(areas: Option<&str>, rows: &str, columns: &str) -> Vec<ExpandedDecl> {
     let (props, values) = match areas {
         Some(areas) => (
@@ -804,6 +916,39 @@ fn expand_place(
     Some(vec![decl(align, a), decl(justify, j)])
 }
 
+fn is_alignment_prefix(tok: &str, next: &str) -> bool {
+    keyword_in(tok, &["safe", "unsafe"])
+        || (keyword_in(tok, &["first", "last"]) && next.eq_ignore_ascii_case("baseline"))
+}
+
+fn expand_place_align(
+    tokens: &[&str],
+    align: PropertyId,
+    justify: PropertyId,
+) -> Option<Vec<ExpandedDecl>> {
+    let mut groups: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = *tokens.get(i)?;
+        match tokens.get(i + 1).copied() {
+            Some(next) if is_alignment_prefix(tok, next) => {
+                groups.push(format!("{tok} {next}"));
+                i += 2;
+            }
+            _ => {
+                groups.push(tok.to_owned());
+                i += 1;
+            }
+        }
+    }
+    let (a, j) = match groups.as_slice() {
+        [only] => (only.as_str(), only.as_str()),
+        [first, second] => (first.as_str(), second.as_str()),
+        _ => return None,
+    };
+    Some(vec![decl(align, a), decl(justify, j)])
+}
+
 fn expand_text_decoration(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
     const LINES: &[&str] = &["none", "underline", "overline", "line-through"];
     const STYLES: &[&str] = &["solid", "double", "dotted", "dashed", "wavy"];
@@ -980,6 +1125,61 @@ mod tests {
                 (GridTemplateColumns, "1fr 2fr".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn grid_and_all_shorthands() {
+        let grid_props = [
+            GridTemplateRows,
+            GridTemplateColumns,
+            GridTemplateAreas,
+            GridAutoFlow,
+            GridAutoRows,
+            GridAutoColumns,
+        ];
+        assert_eq!(props(Grid, "10px 10px / minmax(auto, 0px)"), grid_props);
+        assert_eq!(
+            values(Grid, "10px 10px / minmax(auto, 0px)"),
+            [
+                "10px 10px",
+                "minmax(auto, 0px)",
+                "none",
+                "row",
+                "auto",
+                "auto"
+            ]
+        );
+        assert_eq!(
+            values(Grid, "auto-flow dense 20px / 1fr 1fr"),
+            ["none", "none", "1fr 1fr", "row dense", "20px", "auto"]
+        );
+        assert_eq!(
+            values(Grid, "1fr / auto-flow dense 20px"),
+            ["none", "1fr", "none", "column dense", "auto", "20px"]
+        );
+        let all_props = props(All, "initial");
+        assert!(!all_props.contains(&Direction));
+        assert!(!all_props.contains(&BlockSize));
+        assert!(all_props.contains(&Color));
+        assert!(expanded(All, "red").is_empty());
+        assert_eq!(values(All, "inherit")[0], "inherit");
+    }
+
+    #[test]
+    fn place_alignment_phrases() {
+        assert_eq!(
+            values(PlaceContent, "safe center"),
+            ["safe center", "safe center"]
+        );
+        assert_eq!(
+            values(PlaceItems, "first baseline end"),
+            ["first baseline", "end"]
+        );
+        assert_eq!(
+            values(PlaceSelf, "last baseline"),
+            ["last baseline", "last baseline"]
+        );
+        assert!(expanded(PlaceContent, "safe center end end").is_empty());
     }
 
     #[test]

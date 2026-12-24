@@ -146,8 +146,8 @@ fn split_top_level(input: &str, max_tokens: usize) -> Option<Vec<&str>> {
             has_start = false;
         } else if !boundary {
             depth = match byte {
-                b'(' => depth + 1,
-                b')' => depth.checked_sub(1)?,
+                b'(' | b'[' => depth + 1,
+                b')' | b']' => depth.checked_sub(1)?,
                 _ => depth,
             };
             if !has_start {
@@ -294,6 +294,31 @@ fn parse_repeat(inner: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<
     Some(TrackListItem::Repeat(count, tracks))
 }
 
+fn parse_line_name_list(token: &str) -> Option<()> {
+    let inner = token.strip_prefix('[')?.strip_suffix(']')?;
+    inner
+        .split_ascii_whitespace()
+        .all(is_grid_line_name)
+        .then_some(())
+}
+
+fn parse_subgrid_line_names(token: &str) -> Option<()> {
+    if token.starts_with('[') {
+        return parse_line_name_list(token);
+    }
+    let (name, inner) = split_function(token)?;
+    if !name.eq_ignore_ascii_case("repeat") {
+        return None;
+    }
+    let (count_raw, names_raw) = split_pair(inner)?;
+    let count = parse_repeat_count(count_raw)?;
+    (!matches!(count, TrackRepeatCount::AutoFit)).then_some(())?;
+    names_raw
+        .split_ascii_whitespace()
+        .all(|part| parse_line_name_list(part).is_some())
+        .then_some(())
+}
+
 pub fn parse_track_list(
     input: &str,
     ctx: &EvalContext,
@@ -307,6 +332,14 @@ pub fn parse_track_list(
     }
     let tokens = split_top_level(trimmed, limits.max_tokens)?;
     (!tokens.is_empty()).then_some(())?;
+    if tokens[0].eq_ignore_ascii_case("subgrid") {
+        let names = tokens.get(1..)?;
+        names
+            .iter()
+            .map(|token| parse_subgrid_line_names(token))
+            .collect::<Option<Vec<_>>>()?;
+        return Some(GridTrackList::Subgrid);
+    }
     let items = tokens
         .into_iter()
         .map(|token| match split_function(token) {
@@ -527,6 +560,17 @@ mod tests {
             TrackListItem::Track(TrackSize::Single(GridTrackBreadth::Pct(50.0))),
         ]);
         assert_eq!(fixed, Some(expected));
+    }
+
+    #[test]
+    fn parses_subgrid_with_line_names() {
+        let (c, l) = eval();
+        let named = parse_track_list("subgrid [a] [b]", &c, &l);
+        assert_eq!(named, Some(GridTrackList::Subgrid));
+        let repeated = parse_track_list("SUBGRID [a] [b] repeat(2, [c])", &c, &l);
+        assert_eq!(repeated, Some(GridTrackList::Subgrid));
+        assert_eq!(parse_track_list("subgrid 1fr", &c, &l), None);
+        assert_eq!(parse_track_list("subgrid repeat(2, 1fr)", &c, &l), None);
     }
 
     #[test]
