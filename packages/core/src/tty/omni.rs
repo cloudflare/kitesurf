@@ -7,11 +7,10 @@
 use wasm_bindgen::prelude::*;
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Paragraph, Widget};
-use tui_input::{Input, InputRequest};
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::tty::ansi::row_to_ansi;
 
@@ -29,15 +28,19 @@ struct Chrome {
 
 impl Chrome {
     fn of(area: Rect) -> Self {
-        let [_gap, back, fwd, reload, _gap2, url] = Layout::horizontal([
-            Constraint::Length(1),
-            Constraint::Length(2),
-            Constraint::Length(2),
-            Constraint::Length(2),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
-        .areas(area);
+        let mut x = area.left();
+        let mut take = |width: u16| {
+            let width = width.min(area.right().saturating_sub(x));
+            let rect = Rect::new(x, area.y, width, area.height);
+            x += width;
+            rect
+        };
+        let _gap = take(1);
+        let back = take(2);
+        let fwd = take(2);
+        let reload = take(2);
+        let _gap2 = take(1);
+        let url = Rect::new(x, area.y, area.right().saturating_sub(x), area.height);
         Chrome {
             back,
             fwd,
@@ -265,7 +268,7 @@ impl Omni {
     pub fn push_char(&mut self, c: char) {
         if let Some(b) = self.editing.as_mut() {
             if !c.is_control() && b.value().chars().count() < MAX_OMNIBOX_INPUT_CHARS {
-                b.handle(InputRequest::InsertChar(c));
+                let _ = b.handle(InputRequest::InsertChar(c));
             }
         }
     }
@@ -288,7 +291,7 @@ impl Omni {
             let scroll = input.visual_scroll(url.width.saturating_sub(1) as usize);
             let want = scroll + (col.saturating_sub(url.x as usize));
             let idx = char_index_at_col(input.value(), want);
-            input.handle(InputRequest::SetCursor(idx));
+            let _ = input.handle(InputRequest::SetCursor(idx));
         }
         PressOutcome {
             hit: "url".into(),
@@ -405,7 +408,7 @@ impl Omni {
             }
             st = st.add_modifier(if on { Modifier::BOLD } else { Modifier::DIM });
             buf.set_style(r, st);
-            buf.set_string(r.x, r.y, ch.to_string(), st);
+            buf.set_string(r.x, r.y, &ch.to_string(), st);
         };
         button(&mut buf, c.back, Hit::Back, self.can_back, '←');
         button(&mut buf, c.fwd, Hit::Forward, self.can_fwd, '→');
@@ -416,18 +419,221 @@ impl Omni {
         match &self.editing {
             Some(input) => {
                 let scroll = field_scroll(input, c.url.width);
-                Paragraph::new(input.value())
-                    .style(field)
-                    .scroll((0, scroll as u16))
-                    .render(c.url, &mut buf);
+                write_scrolled_row(&mut buf, c.url, input.value(), scroll);
             }
-            None => {
-                Paragraph::new(self.url.as_str())
-                    .style(field)
-                    .render(c.url, &mut buf);
-            }
+            None => write_scrolled_row(&mut buf, c.url, &self.url, 0),
         }
         row_to_ansi(&buf, 0)
+    }
+}
+
+fn write_scrolled_row(buf: &mut Buffer, area: Rect, text: &str, scroll: usize) {
+    if area.width == 0 {
+        return;
+    }
+    let mut x = 0u16;
+    let mut skip = scroll;
+    for symbol in UnicodeSegmentation::graphemes(text, true).filter(|symbol| *symbol != "\n") {
+        let width = UnicodeWidthStr::width(symbol) as u16;
+        if width == 0 || width > area.width {
+            continue;
+        }
+        if x + width > area.width {
+            break;
+        }
+        if skip > 0 {
+            if width as usize > skip {
+                skip = 0;
+            } else {
+                skip -= width as usize;
+                continue;
+            }
+        }
+        buf[(area.x + x, area.y)].set_symbol(symbol);
+        x += width;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InputRequest {
+    SetCursor(usize),
+    InsertChar(char),
+    GoToPrevChar,
+    GoToNextChar,
+    GoToPrevWord,
+    GoToNextWord,
+    GoToStart,
+    GoToEnd,
+    DeletePrevChar,
+    DeleteNextChar,
+    DeletePrevWord,
+    DeleteNextWord,
+    DeleteLine,
+    DeleteTillEnd,
+}
+
+struct Input {
+    value: String,
+    cursor: usize,
+}
+
+impl Input {
+    fn new(value: String) -> Self {
+        let cursor = value.chars().count();
+        Self { value, cursor }
+    }
+
+    fn value(&self) -> &str {
+        &self.value
+    }
+
+    fn visual_cursor(&self) -> usize {
+        let end = self
+            .value
+            .char_indices()
+            .nth(self.cursor)
+            .map_or(self.value.len(), |(index, _)| index);
+        UnicodeWidthStr::width(&self.value[..end])
+    }
+
+    fn visual_scroll(&self, width: usize) -> usize {
+        let scroll = self.visual_cursor().max(width) - width;
+        let mut uscroll = 0;
+        for c in self.value.chars() {
+            if uscroll >= scroll {
+                break;
+            }
+            uscroll += UnicodeWidthChar::width(c).unwrap_or(0);
+        }
+        uscroll
+    }
+
+    fn set(&mut self, chars: Vec<char>, cursor: usize) {
+        self.value = chars.into_iter().collect();
+        self.cursor = cursor;
+    }
+
+    fn handle(&mut self, req: InputRequest) -> Option<()> {
+        let mut chars: Vec<char> = self.value.chars().collect();
+        let count = chars.len();
+        match req {
+            InputRequest::SetCursor(pos) => {
+                let pos = pos.min(count);
+                if self.cursor == pos {
+                    return None;
+                }
+                self.cursor = pos;
+            }
+            InputRequest::InsertChar(c) => {
+                let at = self.cursor.min(count);
+                chars.insert(at, c);
+                self.set(chars, at + 1);
+            }
+            InputRequest::DeletePrevChar => {
+                if self.cursor == 0 {
+                    return None;
+                }
+                chars.remove(self.cursor - 1);
+                self.set(chars, self.cursor - 1);
+            }
+            InputRequest::DeleteNextChar => {
+                if self.cursor >= count {
+                    return None;
+                }
+                chars.remove(self.cursor);
+                self.set(chars, self.cursor);
+            }
+            InputRequest::GoToPrevChar => {
+                if self.cursor == 0 {
+                    return None;
+                }
+                self.cursor -= 1;
+            }
+            InputRequest::GoToNextChar => {
+                if self.cursor >= count {
+                    return None;
+                }
+                self.cursor += 1;
+            }
+            InputRequest::GoToPrevWord => {
+                if self.cursor == 0 {
+                    return None;
+                }
+                let mut at = self.cursor;
+                while at > 0 && !chars[at - 1].is_alphanumeric() {
+                    at -= 1;
+                }
+                while at > 0 && chars[at - 1].is_alphanumeric() {
+                    at -= 1;
+                }
+                self.cursor = at;
+            }
+            InputRequest::GoToNextWord => {
+                if self.cursor >= count {
+                    return None;
+                }
+                let mut at = self.cursor;
+                while at < count && chars[at].is_alphanumeric() {
+                    at += 1;
+                }
+                while at < count && !chars[at].is_alphanumeric() {
+                    at += 1;
+                }
+                self.cursor = at;
+            }
+            InputRequest::DeletePrevWord => {
+                if self.cursor == 0 {
+                    return None;
+                }
+                let mut at = self.cursor;
+                while at > 0 && !chars[at - 1].is_alphanumeric() {
+                    at -= 1;
+                }
+                while at > 0 && chars[at - 1].is_alphanumeric() {
+                    at -= 1;
+                }
+                chars.drain(at..self.cursor);
+                self.set(chars, at);
+            }
+            InputRequest::DeleteNextWord => {
+                if self.cursor >= count {
+                    return None;
+                }
+                let mut at = self.cursor;
+                while at < count && chars[at].is_alphanumeric() {
+                    at += 1;
+                }
+                while at < count && !chars[at].is_alphanumeric() {
+                    at += 1;
+                }
+                chars.drain(self.cursor..at);
+                self.set(chars, self.cursor);
+            }
+            InputRequest::GoToStart => {
+                if self.cursor == 0 {
+                    return None;
+                }
+                self.cursor = 0;
+            }
+            InputRequest::GoToEnd => {
+                if self.cursor >= count {
+                    return None;
+                }
+                self.cursor = count;
+            }
+            InputRequest::DeleteLine => {
+                if self.value.is_empty() {
+                    return None;
+                }
+                self.value.clear();
+                self.cursor = 0;
+            }
+            InputRequest::DeleteTillEnd => {
+                chars.truncate(self.cursor);
+                self.set(chars, self.cursor);
+            }
+        }
+        Some(())
     }
 }
 
@@ -506,7 +712,7 @@ struct ProgressRule {
     ratio: f32,
 }
 
-impl Widget for ProgressRule {
+impl ProgressRule {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let fill = if self.ratio <= 0.0 {
             0

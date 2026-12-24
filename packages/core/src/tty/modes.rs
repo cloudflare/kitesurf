@@ -6,12 +6,9 @@
 
 use wasm_bindgen::prelude::*;
 
-use ratatui::{
-    buffer::Buffer,
-    layout::Rect,
-    style::{Color, Modifier, Style},
-    widgets::{Block, Borders, Widget},
-};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
 
 use crate::tty::ansi::row_to_ansi;
 
@@ -236,10 +233,21 @@ impl ModePicker {
             return String::new();
         }
         let mut buf = Buffer::empty(a);
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" render mode ")
-            .render(a, &mut buf);
+        for x in a.left()..a.right() {
+            buf[(x, a.top())].set_symbol("─");
+            buf[(x, a.bottom() - 1)].set_symbol("─");
+        }
+        for y in a.top()..a.bottom() {
+            buf[(a.left(), y)].set_symbol("│");
+            buf[(a.right() - 1, y)].set_symbol("│");
+        }
+        buf[(a.left(), a.top())].set_symbol("┌");
+        buf[(a.right() - 1, a.top())].set_symbol("┐");
+        buf[(a.left(), a.bottom() - 1)].set_symbol("└");
+        buf[(a.right() - 1, a.bottom() - 1)].set_symbol("┘");
+        let max_title = a.width.saturating_sub(2) as usize;
+        let title: String = " render mode ".chars().take(max_title).collect();
+        buf.set_string(a.left() + 1, a.top(), &title, Style::default());
 
         let inner_w = a.width.saturating_sub(2) as usize;
         for (i, m) in TermMode::ALL.iter().enumerate() {
