@@ -112,7 +112,7 @@ impl Pin {
         unsafe { *self.regs.add(index) = value }
     }
     #[inline(always)]
-    fn body<'a>(self) -> &'a ChunkBody {
+    pub(super) fn body<'a>(self) -> &'a ChunkBody {
         let ptr: *const ChunkBody = core::ptr::with_exposed_provenance(super::slot::active_body());
         // SAFETY: the address comes from an active frame. evict_chunk spares those, and
         // lazy_op renews the frame of the stub it replaces, which is the only one of it.

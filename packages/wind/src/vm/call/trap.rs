@@ -104,14 +104,22 @@ fn trap_of_payload(
 /// and of some typed arrays, and another proxy has traps of its own.
 #[inline(always)]
 pub(super) fn answers_itself(vm: &Vm, target: Value) -> bool {
-    target.as_object().is_some_and(|id| {
-        let header = vm.heap.header(id);
-        header.shape != ShapeId::PROXY
-            && !matches!(
-                header.kind,
-                ObjectKind::Host | ObjectKind::Proxy | ObjectKind::TypedArray
-            )
-    })
+    let Some(id) = target.as_object() else {
+        return false;
+    };
+    let Some(&[g0, g1]) = vm
+        .heap
+        .cells
+        .get(id.raw() as usize..)
+        .and_then(|s| s.first_chunk::<2>())
+    else {
+        return false;
+    };
+    let kind = ((g1[1] >> 16) & 0xFF) as u8;
+    g0[0] as u32 != ShapeId::PROXY.0
+        && kind != ObjectKind::Host as u8
+        && kind != ObjectKind::Proxy as u8
+        && kind != ObjectKind::TypedArray as u8
 }
 
 /// Pushes the frame of a trap, above the registers of the note. `None` leaves everything as it was,
@@ -383,7 +391,7 @@ pub(super) fn defines_on(vm: &mut Vm, receiver: Value, target: ObjectId) -> bool
 
 /// Validates a trap return inside `fast_return` when the target imposes no invariant error.
 /// Returns `Value::EMPTY` without dropping the note so `finish_trap` can run the full checks.
-#[inline(never)]
+#[inline(always)]
 pub(super) fn finish_trap_fast(
     vm: &mut Vm,
     caller_strict: bool,
@@ -407,15 +415,19 @@ fn finish_trap_fast_inner(
     let answer = match argc {
         GET_ARGS => {
             let id = target.as_object()?;
-            let header = vm.heap.header(id);
-            let fast_ok = matches!(
-                header.kind,
-                ObjectKind::Ordinary | ObjectKind::Map | ObjectKind::Set
-            ) && header.elements.is_none()
-                && header.flags & (FLAG_FROZEN | FLAG_SEALED) == 0
-                && (header.shape == ShapeId::EMPTY
-                    || (header.shape.is_dynamic()
-                        && vm.heap.shapes.all_configurable(header.shape)));
+            let &[g0, g1] = vm.heap.cells.get(id.raw() as usize..)?.first_chunk::<2>()?;
+            let shape = ShapeId(g0[0] as u32);
+            let elements = g0[1] as u32;
+            let word3 = g1[1];
+            let flags = word3 as u16;
+            let kind = ((word3 >> 16) & 0xFF) as u8;
+            let fast_ok = (kind == ObjectKind::Ordinary as u8
+                || kind == ObjectKind::Map as u8
+                || kind == ObjectKind::Set as u8)
+                && elements == 0
+                && flags & (FLAG_FROZEN | FLAG_SEALED) == 0
+                && (shape == ShapeId::EMPTY
+                    || (shape.is_dynamic() && vm.heap.shapes.all_configurable(shape)));
             if !fast_ok {
                 let name = *vm.regs.get(base - 2)?;
                 let atom = Atom(name.as_i32().unwrap_or_default() as u32);

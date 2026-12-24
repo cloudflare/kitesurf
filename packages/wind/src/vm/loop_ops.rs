@@ -7,9 +7,13 @@
 
 use core::num::NonZeroI32;
 
+use super::dispatch_cold::Pin;
 use super::{Vm, iter, ops, upvalue};
-use crate::compiler::bytecode::{ExtOp, REST_LENGTH_ONLY, REST_MATERIALIZE, decode_a, decode_bx};
-use crate::value::Value;
+use crate::compiler::bytecode::{
+    ExceptionHandler, ExtOp, REST_LENGTH_ONLY, REST_MATERIALIZE, decode_a, decode_bx,
+};
+use crate::heap::{FLAG_CLEAN, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind};
+use crate::value::{ShapeId, Value};
 
 const STEP_TWO: NonZeroI32 = NonZeroI32::new(2).unwrap();
 
@@ -27,6 +31,8 @@ const IN_LOOP: u64 = set_of(&[
     ExtOp::ForInStart,
     ExtOp::ForInNext,
     ExtOp::FindScope,
+    ExtOp::DeleteProp,
+    ExtOp::Throw,
 ]);
 
 const fn set_of(ops: &[ExtOp]) -> u64 {
@@ -50,7 +56,13 @@ pub(super) fn runs_in_loop(op: u8) -> bool {
 /// Runs an instruction without the way through `exec_ext`, which does more than most of these.
 /// Returns `None` when it has to go there, and has changed nothing then.
 #[inline(never)]
-pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
+pub(super) fn run(
+    vm: &mut Vm,
+    pin: Pin,
+    word: u32,
+    payload: u32,
+    ipc: *const u32,
+) -> Option<NonZeroI32> {
     let op = decode_a(word);
     let base = vm.top_reg_base();
     if op == ExtOp::NewArray as u8 {
@@ -123,6 +135,10 @@ pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
         iter::short_template(vm, base, first, count)?
     } else if op == ExtOp::AddJoin as u8 {
         iter::short_add_join(vm, base, first, count)?
+    } else if op == ExtOp::Throw as u8 {
+        return throw_in_loop(vm, pin, word, payload, ipc);
+    } else if op == ExtOp::DeleteProp as u8 {
+        return delete_prop_in_loop(vm, pin, word, payload);
     } else {
         let source = vm.regs.get(base + usize::from(first)).copied();
         ops::typeof_value(vm, source.unwrap_or(Value::UNDEFINED))
@@ -130,6 +146,89 @@ pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
     if let Some(slot) = vm.regs.get_mut(base + usize::from(decode_bx(word) as u8)) {
         *slot = result;
     }
+    Some(STEP_TWO)
+}
+
+#[inline(never)]
+fn throw_in_loop(
+    vm: &mut Vm,
+    pin: Pin,
+    word: u32,
+    payload: u32,
+    ipc: *const u32,
+) -> Option<NonZeroI32> {
+    if payload != 0 {
+        return None;
+    }
+    let value = pin.reg(usize::from(decode_bx(word) as u8));
+    if value.is_undefined() {
+        return None;
+    }
+    let body = pin.body();
+    let instr_pc = pin.index(ipc);
+    let mut selected: Option<ExceptionHandler> = None;
+    for handler in &body.handlers {
+        if instr_pc < handler.try_start || instr_pc >= handler.try_end {
+            continue;
+        }
+        let better = selected.is_none_or(|current| {
+            handler.try_start > current.try_start
+                || (handler.try_start == current.try_start && handler.try_end < current.try_end)
+        });
+        if better {
+            selected = Some(*handler);
+        }
+    }
+    let handler = selected.filter(|h| !h.is_finally)?;
+    if vm.pending_throw.is_some() || vm.pending_error.is_some() || vm.pending_thrown_error.is_some()
+    {
+        vm.clear_pending();
+    }
+    pin.set_reg(usize::from(handler.catch_reg), value);
+    NonZeroI32::new(handler.handler_pc.wrapping_sub(instr_pc) as i32)
+}
+
+#[inline(never)]
+fn delete_prop_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Option<NonZeroI32> {
+    let target = pin.reg(usize::from(payload as u8));
+    let id = target.as_object()?;
+    if vm.global_object == Some(id) {
+        return None;
+    }
+    let g = id.raw() as usize;
+    let &[g0, g1] = vm.heap.cells.get(g..)?.first_chunk::<2>()?;
+    let word0 = g0[0];
+    let shape = ShapeId(word0 as u32);
+    let elements = g0[1] as u32;
+    let word3 = g1[1];
+    let flags = word3 as u16;
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    if kind != ObjectKind::Ordinary as u8
+        || elements != 0
+        || flags & (FLAG_IS_PROTO | FLAG_FROZEN | FLAG_SEALED) != 0
+        || !shape.is_dynamic()
+    {
+        return None;
+    }
+    let atom = *pin.body().atoms.get(usize::from((payload >> 8) as u16))?;
+    let entry = vm.name_lists.find_delete(shape, atom)?;
+    let inline_cap = ((word3 >> 24) & 0xFF) as u16;
+    if entry.last >= inline_cap {
+        return None;
+    }
+    if flags & FLAG_CLEAN != 0 {
+        vm.heap.record_write(id);
+    }
+    let cell_granules = 2 + usize::from(inline_cap).div_ceil(2);
+    let cell = vm.heap.cells.get_mut(g..g + cell_granules)?;
+    cell[0][0] = (word0 & !0xFFFF_FFFF) | u64::from(entry.next.0);
+    for s in usize::from(entry.offset)..usize::from(entry.last) {
+        let next_s = s + 1;
+        cell[2 + (s >> 1)][s & 1] = cell[2 + (next_s >> 1)][next_s & 1];
+    }
+    let last = usize::from(entry.last);
+    cell[2 + (last >> 1)][last & 1] = Value::UNDEFINED.to_bits();
+    pin.set_reg(usize::from(decode_bx(word) as u8), Value::TRUE);
     Some(STEP_TWO)
 }
 
@@ -257,5 +356,132 @@ mod tests {
             "0,0,false,0,false | ,d,g,i,m,s,u,v,y,dgimsuy | SyntaxError |  | \
              true:true,true:true,true:true,true:true,true:true"
         );
+    }
+
+    #[test]
+    fn throw_in_loop_and_fallbacks() {
+        let source = r#"(() => {
+            const out = [];
+            for (const v of [1, "a", true, null, NaN]) {
+                try { throw v; } catch (e) { out.push(Object.is(e, v)); }
+            }
+            try { throw undefined; } catch (e) { out.push(e === undefined); }
+            let sum = 0;
+            for (let i = 0; i < 10; i++) { try { throw i; } catch (e) { sum += e; } }
+            out.push(sum);
+            const fin = [];
+            try { try { throw 7; } finally { fin.push("f1"); } } catch (e) { fin.push(e); }
+            try { try { throw 1; } finally { throw 2; } } catch (e) { fin.push(e); }
+            try { try { throw 3; } catch (e) { throw e + 10; } } catch (e) { fin.push(e); }
+            const cross = () => { throw "out"; };
+            try { cross(); } catch (e) { fin.push(e); }
+            let known = "";
+            try { const c = 1; c = 2; } catch (e) { known += e.name; }
+            try { (() => { let x = y; let y = 1; return x; })(); }
+            catch (e) { known += ":" + e.name; }
+            const sentinel = { tag: 1 };
+            try { String({ toString() { throw sentinel; } }); } catch (e) {}
+            try { throw 42; } catch (e) {}
+            let after = "";
+            try { Object.keys(null); } catch (e) { after = e.name + ":" + (e !== sentinel); }
+            return [out.join(","), fin.join(","), known, after].join("|");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("throw_in_loop"),
+            "true,true,true,true,true,true,45|f1,7,2,13,out|TypeError:ReferenceError|TypeError:true"
+        );
+    }
+
+    #[test]
+    fn delete_prop_in_loop_and_fallbacks() {
+        let source = r#"(() => {
+            let firstSum = 0, midSum = 0, lastSum = 0, onlyOk = true, missOk = true;
+            for (let i = 0; i < 6; i++) {
+                const o1 = { a: 1, b: 2 + i };
+                const d1 = delete o1.a;
+                firstSum += (d1 ? o1.b : -1) + (Object.keys(o1).join("") === "b" ? 0 : 1000);
+                const o2 = { a: 1, b: 2, c: 3, d: 4 };
+                const d2 = delete o2.b;
+                midSum += (d2 ? o2.a + o2.c + o2.d : -1)
+                    + (Object.keys(o2).join("") === "acd" ? 0 : 1000);
+                const o3 = { a: 5, b: 6 };
+                const d3 = delete o3.b;
+                lastSum += (d3 ? o3.a : -1) + (Object.keys(o3).join("") === "a" ? 0 : 1000);
+                const o4 = { a: 9 };
+                onlyOk = onlyOk && delete o4.a && !("a" in o4) && Object.keys(o4).length === 0;
+                const o5 = { a: 1, b: 2 };
+                missOk = missOk && delete o5.z && o5.a === 1 && o5.b === 2;
+            }
+            const big = { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7, p8: 8, p9: 9 };
+            const bigRes = delete big.p0 && delete big.p9 && big.p1 === 1 && big.p8 === 8
+                && !("p0" in big);
+            const withElem = { a: 1, b: 2 };
+            withElem[0] = 99;
+            const elemRes = delete withElem.a && withElem.b === 2 && withElem[0] === 99;
+            const proto = { a: 10, b: 20 };
+            const child = Object.create(proto);
+            const readChild = (x) => x.a;
+            const beforeProto = readChild(child) + readChild(child);
+            delete proto.a;
+            const afterProto = readChild(child);
+            const nc = {};
+            Object.defineProperty(nc, "a", { value: 7, configurable: false, writable: true });
+            const sloppyNc = delete nc.a;
+            let strictNc = "";
+            try { (function() { "use strict"; delete nc.a; })(); } catch (e) { strictNc = e.name; }
+            const roProto = {};
+            Object.defineProperty(roProto, "a", { value: 3, writable: false, configurable: true });
+            const roChild = Object.create(roProto);
+            const roBefore = roChild.a;
+            const roDel = delete roProto.a;
+            const roAfter = roChild.a;
+            const acc = { get a() { return 5; }, b: 2 };
+            const accDel = delete acc.a && !("a" in acc) && acc.b === 2;
+            const sealed = Object.seal({ a: 1, b: 2 });
+            const frozen = Object.freeze({ a: 1, b: 2 });
+            const sf = [delete sealed.a, delete frozen.a, sealed.a, frozen.a].join(",");
+            globalThis.delGlob = 123;
+            const gDel = delete globalThis.delGlob && typeof delGlob === "undefined";
+            return [
+                firstSum, midSum, lastSum, onlyOk, missOk, bigRes, elemRes,
+                beforeProto + ":" + afterProto, sloppyNc + ":" + strictNc + ":" + nc.a,
+                roBefore + ":" + roDel + ":" + roAfter, accDel, sf, gDel
+            ].join("|");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("delete_prop_in_loop"),
+            "27|48|30|true|true|true|true|20:undefined|false:TypeError:7|3:true:undefined\
+             |true|false,false,1,1|true"
+        );
+    }
+
+    #[test]
+    fn delete_prop_in_loop_marks_old_object_before_young_gc() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var oldObj = { a: 1, b: { tag: 9 } };
+                 function dropA(o) { return delete o.a; }
+                 dropA({ a: 1, b: 2 });",
+            )
+            .expect("setup");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        let result = engine
+            .eval_script(
+                "String(dropA(oldObj)) + ':' + String('a' in oldObj) + ':' + String(oldObj.b.tag)",
+            )
+            .expect("delete old");
+        assert_eq!(result, "true:false:9");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        let after_gc = engine
+            .eval_script("String(oldObj.b.tag)")
+            .expect("after gc");
+        assert_eq!(after_gc, "9");
     }
 }
