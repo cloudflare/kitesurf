@@ -24,7 +24,7 @@ enum Stop {
 }
 
 fn queue(vm: &Vm, generator: ObjectId) -> Option<&AsyncQueue> {
-    let payload = vm.heap.header(generator).payload as u32;
+    let payload = vm.heap.kind_payload_of(generator).1;
     vm.heap
         .generators
         .get_raw(payload)?
@@ -35,7 +35,7 @@ fn queue(vm: &Vm, generator: ObjectId) -> Option<&AsyncQueue> {
 }
 
 fn set_state(vm: &mut Vm, generator: ObjectId, state: AsyncState) {
-    let payload = vm.heap.header(generator).payload as u32;
+    let payload = vm.heap.kind_payload_of(generator).1;
     if let Some(mut data) = vm
         .heap
         .generators
@@ -58,7 +58,7 @@ fn first_completion(vm: &Vm, generator: ObjectId) -> Option<Completion> {
 #[optimize(size)]
 pub(super) fn make_async(vm: &mut Vm, generator: Value) -> Value {
     if let Some(id) = generator.as_object() {
-        let payload = vm.heap.header(id).payload as u32;
+        let payload = vm.heap.kind_payload_of(id).1;
         if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
             data.flags |= GEN_FLAG_ASYNC;
             data.extra_mut().queue = Some(AsyncQueue::default());
@@ -90,7 +90,7 @@ fn advance(
         Ok(value) => value,
         Err(reason) => return Stop::Throw(reason),
     };
-    let payload = vm.heap.header(generator).payload as u32;
+    let payload = vm.heap.kind_payload_of(generator).1;
     match suspension(vm, payload) {
         None => Stop::Return(value),
         Some(Suspension::Await) => Stop::Await(take_yielded(vm, payload)),
@@ -109,7 +109,7 @@ fn settle_request(
     outcome: Result<Value, Value>,
     done: bool,
 ) {
-    let payload = vm.heap.header(generator).payload as u32;
+    let payload = vm.heap.kind_payload_of(generator).1;
     let request = vm
         .heap
         .generators
@@ -337,7 +337,7 @@ fn drain(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) {
         let base = vm.enter_roots();
         vm.root_temp(Value::from_object(generator));
         let Some(completion) = first_completion(vm, generator) else {
-            let payload = vm.heap.header(generator).payload as u32;
+            let payload = vm.heap.kind_payload_of(generator).1;
             if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
                 data.saved = Vec::new();
                 data.extra = None;
@@ -408,7 +408,7 @@ fn add_request(
     request: AsyncRequest,
 ) {
     let completion = request.completion;
-    let payload = vm.heap.header(generator).payload as u32;
+    let payload = vm.heap.kind_payload_of(generator).1;
     let state = vm.heap.generators.get_raw_mut(payload).map(|mut data| {
         let queue = data.extra_mut().queue.get_or_insert_with(|| {
             let mut queue = AsyncQueue::default();
@@ -428,7 +428,7 @@ fn add_request(
         }
         (AsyncState::SuspendedStart | AsyncState::Completed, _) => {
             if state != AsyncState::Completed {
-                let payload = vm.heap.header(generator).payload as u32;
+                let payload = vm.heap.kind_payload_of(generator).1;
                 complete_generator(vm, payload);
             }
             set_state(vm, generator, AsyncState::Draining);

@@ -7,11 +7,12 @@
 
 #[cfg(not(feature = "gc_zeal"))]
 use crate::builtins::promise::drain_microtasks;
+use crate::error::JsError;
 use crate::gc::RootStack;
+use crate::heap::PromiseState;
 use crate::host::HostHandle;
-#[cfg(not(feature = "gc_zeal"))]
 use crate::host::HostHooks;
-#[cfg(not(feature = "gc_zeal"))]
+use crate::value::Value;
 use crate::vm::Vm;
 use crate::{DefaultHost, Engine};
 
@@ -149,6 +150,82 @@ fn a_chain_of_jobs_without_a_loop_still_collects() {
     // collection would be due.
     assert!(vm.heap.live_bytes() < before.1 + 2 * 1024 * 1024);
     assert_eq!(eval(&mut engine, "left"), "0");
+}
+
+#[test]
+fn inline_fulfilled_promises_keep_young_payloads_alive_without_arena_slots() {
+    let mut engine = Engine::new().expect("engine");
+    let before = engine.realm().vm.heap.promises.live_len();
+    engine
+        .eval_value(
+            "var p1 = Promise.resolve({ tag: 'a' + 1 }); var p2 = Promise.resolve('s' + 2); p2.extra = { k: 9 };",
+        )
+        .expect("setup");
+    assert_eq!(engine.realm().vm.heap.promises.live_len(), before);
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    let (p1, p2) = {
+        let vm = &mut engine.realm_mut().vm;
+        let p1_atom = vm.intern("p1");
+        let p1 = vm.global_binding(p1_atom).expect("p1").value;
+        let p2_atom = vm.intern("p2");
+        let p2 = vm.global_binding(p2_atom).expect("p2").value;
+        (p1, p2)
+    };
+    let vm = &engine.realm().vm;
+    assert!(matches!(
+        vm.promise_state(p1),
+        Some((PromiseState::Fulfilled, _))
+    ));
+    assert!(matches!(
+        vm.promise_state(p2),
+        Some((PromiseState::Fulfilled, _))
+    ));
+    eval(
+        &mut engine,
+        "var seen = ''; Promise.all([p1, p2]).then(([a, b]) => { seen = a.tag + '|' + b + '|' + p2.extra.k; });",
+    );
+    assert_eq!(eval(&mut engine, "seen"), "a1|s2|9");
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+fn gc_now(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _: Value,
+    _: &[Value],
+) -> Result<Value, JsError> {
+    vm.collect_garbage(host);
+    Ok(Value::UNDEFINED)
+}
+
+#[test]
+fn active_job_roots_its_objects_across_collection_inside_job() {
+    let mut engine = Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.intern("gc");
+    let value = vm.register_native(atom, gc_now);
+    vm.declare_global(atom, value, true);
+    eval(
+        &mut engine,
+        "var out = []; \
+         (() => { \
+           Promise.resolve({ tag: 'a' + 1 }) \
+             .then(v => { gc(); return { tag: v.tag + ':b' }; }) \
+             .then(v => { out.push(v.tag); }); \
+           Promise.resolve({ \
+             tag: 't' + 2, \
+             then(resolve) { gc(); resolve({ tag: this.tag + ':c' }); } \
+           }).then(v => { out.push(v.tag); }); \
+           (async () => { \
+             const obj = await Promise.resolve({ tag: 'w' + 3 }); \
+             gc(); \
+             return { tag: obj.tag + ':d' }; \
+           })().then(v => { out.push(v.tag); }); \
+         })();",
+    );
+    assert_eq!(eval(&mut engine, "out.join('|')"), "a1:b|t2:c|w3:d");
+    assert!(engine.realm().vm.active_job.is_none());
 }
 
 #[test]
