@@ -10,7 +10,6 @@ use smallvec::{SmallVec, smallvec};
 use super::ascii::{AsciiText, SHORT};
 use super::text::Text;
 use super::{Pending, StringArena, StringKind};
-use crate::builtins::number_ops::{INT_DIGITS, int_digits};
 use crate::error::{ErrorKind, JsError};
 use crate::value::{StringId, Value};
 
@@ -39,35 +38,49 @@ use tail::TAIL_APPEND_MAX;
 /// Completed chunks become balanced rope leaves, avoiding doubling copies and multi-MiB holes.
 const CHUNK_BYTES: usize = 512 * 1024;
 
+const STAGING: usize = 64;
+const UTF16_SENTINEL: u8 = u8::MAX;
+
 enum Units {
-    Latin1(SmallVec<[u8; 64]>),
+    Latin1(Vec<u8>),
     Utf16(Vec<u16>),
 }
 
-/// Text in JS code units, one byte each until a unit above U+00FF arrives. Nothing goes through
-/// UTF-8, so lone surrogates survive.
+/// Text in JS code units, staging short writes inline before flushing 64-byte blocks.
+/// Nothing goes through UTF-8, so lone surrogates survive.
 pub(crate) struct TextBuilder {
+    buf: [u8; STAGING],
+    buf_len: u8,
+    ascii: bool,
     units: Units,
     chunks: Option<Box<chunks::Latin1Chunks>>,
-    ascii: bool,
 }
 
 impl Default for TextBuilder {
     fn default() -> Self {
         Self {
-            units: Units::Latin1(SmallVec::new()),
-            chunks: None,
+            buf: [0; STAGING],
+            buf_len: 0,
             ascii: true,
+            units: Units::Latin1(Vec::new()),
+            chunks: None,
         }
     }
 }
 
 impl TextBuilder {
     pub(crate) fn with_capacity(bytes: usize) -> Self {
+        let out = if bytes <= STAGING {
+            Vec::new()
+        } else {
+            Vec::with_capacity(bytes)
+        };
         Self {
-            units: Units::Latin1(SmallVec::with_capacity(bytes)),
-            chunks: None,
+            buf: [0; STAGING],
+            buf_len: 0,
             ascii: true,
+            units: Units::Latin1(out),
+            chunks: None,
         }
     }
 
@@ -77,13 +90,11 @@ impl TextBuilder {
         }
         match &mut self.units {
             Units::Latin1(bytes) => {
+                let cur = bytes.len() + usize::from(self.buf_len);
                 let limit = bytes.capacity().max(CHUNK_BYTES);
-                let needed = bytes.len().saturating_add(more).min(limit);
-                if needed <= bytes.capacity() {
+                let needed = cur.saturating_add(more).min(limit);
+                if needed <= STAGING || needed <= bytes.capacity() {
                     return true;
-                }
-                if !bytes.spilled() {
-                    return bytes.try_reserve(needed - bytes.len()).is_ok();
                 }
                 let target = needed
                     .max(bytes.capacity().saturating_mul(2))
@@ -103,16 +114,28 @@ impl TextBuilder {
 
     pub(crate) fn len(&self) -> usize {
         match &self.units {
-            Units::Latin1(bytes) => self.chunks.as_ref().map_or(0, |c| c.prefix) + bytes.len(),
+            Units::Latin1(bytes) => {
+                self.chunks.as_ref().map_or(0, |c| c.prefix)
+                    + bytes.len()
+                    + usize::from(self.buf_len)
+            }
             Units::Utf16(units) => units.len(),
         }
     }
 
     pub(crate) fn as_text(&mut self) -> Text<'_> {
-        if let Some(state) = self.chunks.take()
-            && let Units::Latin1(cur) = &mut self.units
-        {
-            chunks::flatten_latin1(state, cur);
+        if let Units::Latin1(out) = &mut self.units {
+            let tail = usize::from(self.buf_len);
+            if self.chunks.is_none() && out.is_empty() {
+                return Text::Latin1(&self.buf[..tail]);
+            }
+            if tail > 0 {
+                chunks::push_latin1_grow(&mut self.chunks, out, &self.buf[..tail]);
+                self.buf_len = 0;
+            }
+            if let Some(state) = self.chunks.take() {
+                chunks::flatten_latin1(state, out);
+            }
         }
         match &self.units {
             Units::Latin1(bytes) => Text::Latin1(bytes),
@@ -121,62 +144,68 @@ impl TextBuilder {
     }
 
     pub(crate) fn push_text(&mut self, text: Text<'_>) {
-        if let (Units::Latin1(_), Text::Utf16(units)) = (&self.units, text) {
+        if self.buf_len != UTF16_SENTINEL
+            && let Text::Utf16(units) = text
+        {
             self.widen_to_utf16(units.len());
         }
-        match (&mut self.units, text) {
-            // Separators, digits and most parts of a template are a few bytes, and a bulk copy in
-            // Wasm leaves the compiled code even for one.
-            (Units::Latin1(out), Text::Latin1(&[byte])) => {
-                if byte >= 0x80 {
-                    self.ascii = false;
+        match text {
+            Text::Latin1(&[byte]) => self.push_byte(byte),
+            Text::Latin1(bytes) => self.push_latin1(bytes),
+            Text::Utf16(units) => {
+                if let Units::Utf16(out) = &mut self.units {
+                    out.extend_from_slice(units);
                 }
-                if out.len() == out.capacity() {
-                    chunks::push_byte_grow(&mut self.chunks, out, byte);
-                    return;
-                }
-                out.push(byte);
             }
-            (Units::Latin1(_), Text::Latin1(bytes)) => self.push_latin1(bytes),
-            (Units::Utf16(out), Text::Latin1(bytes)) => {
-                out.extend(bytes.iter().map(|&byte| u16::from(byte)));
-            }
-            (Units::Utf16(out), Text::Utf16(units)) => out.extend_from_slice(units),
-            (Units::Latin1(_), Text::Utf16(_)) => {}
         }
     }
 
     #[cold]
     #[inline(never)]
     fn widen_to_utf16(&mut self, extra: usize) {
-        let prev = core::mem::replace(&mut self.units, Units::Latin1(SmallVec::new()));
+        let tail = if self.buf_len == UTF16_SENTINEL {
+            0
+        } else {
+            usize::from(self.buf_len)
+        };
+        let prev = core::mem::replace(&mut self.units, Units::Latin1(Vec::new()));
         let Units::Latin1(bytes) = prev else {
             self.units = prev;
             return;
         };
-        let wide = if let Some(state) = self.chunks.take() {
-            chunks::widen_latin1_chunks(state, bytes, extra)
+        let mut wide = if let Some(state) = self.chunks.take() {
+            chunks::widen_latin1_chunks(state, bytes, tail + extra)
         } else {
-            let mut wide = Vec::with_capacity(bytes.capacity().max(bytes.len() + extra));
+            let mut wide = Vec::with_capacity(bytes.capacity().max(bytes.len() + tail + extra));
             wide.extend(bytes.iter().map(|&byte| u16::from(byte)));
             wide
         };
+        wide.extend(self.buf[..tail].iter().map(|&byte| u16::from(byte)));
+        self.buf_len = UTF16_SENTINEL;
         self.units = Units::Utf16(wide);
     }
 
     #[inline(always)]
-    #[cfg(test)]
     pub(crate) fn push_byte(&mut self, byte: u8) {
         if byte >= 0x80 {
             self.ascii = false;
         }
+        let pos = usize::from(self.buf_len);
+        if pos < STAGING {
+            self.buf[pos] = byte;
+            self.buf_len = (pos + 1) as u8;
+            return;
+        }
+        self.push_byte_flush(byte);
+    }
+
+    #[inline(never)]
+    fn push_byte_flush(&mut self, byte: u8) {
         match &mut self.units {
             Units::Latin1(out) => {
-                if out.len() == out.capacity() {
-                    chunks::push_byte_grow(&mut self.chunks, out, byte);
-                    return;
-                }
-                out.push(byte);
+                chunks::flush_block_64(&mut self.chunks, out, &self.buf);
+                self.buf[0] = byte;
+                self.buf_len = 1;
             }
             Units::Utf16(out) => out.push(u16::from(byte)),
         }
@@ -184,44 +213,99 @@ impl TextBuilder {
 
     #[inline(always)]
     pub(crate) fn push_latin1(&mut self, bytes: &[u8]) {
-        if self.ascii && !bytes.is_ascii() {
-            self.ascii = false;
+        let start = usize::from(self.buf_len);
+        let end = start.saturating_add(bytes.len());
+        if end <= STAGING {
+            if bytes.len() <= FEW {
+                if !chunks::copy_up_to_8(&mut self.buf[start..end], bytes) {
+                    self.ascii = false;
+                }
+            } else if !chunks::copy_slice_no_bulk(&mut self.buf[start..end], bytes) {
+                self.ascii = false;
+            }
+            self.buf_len = end as u8;
+            return;
         }
+        self.push_latin1_flush(bytes);
+    }
+
+    #[inline(never)]
+    fn push_latin1_flush(&mut self, bytes: &[u8]) {
         let Units::Latin1(out) = &mut self.units else {
-            self.push_text(Text::Latin1(bytes));
+            if let Units::Utf16(out) = &mut self.units {
+                out.extend(bytes.iter().map(|&byte| u16::from(byte)));
+            }
             return;
         };
-        if bytes.len() > out.capacity() - out.len() {
-            chunks::push_latin1_grow(&mut self.chunks, out, bytes);
+        let start = usize::from(self.buf_len);
+        let room = STAGING - start;
+        if !chunks::copy_slice_no_bulk(&mut self.buf[start..STAGING], &bytes[..room]) {
+            self.ascii = false;
+        }
+        chunks::flush_block_64(&mut self.chunks, out, &self.buf);
+        let mut rest = &bytes[room..];
+        if rest.len() > 256 {
+            if self.ascii && !rest.is_ascii() {
+                self.ascii = false;
+            }
+            chunks::push_latin1_grow(&mut self.chunks, out, rest);
+            self.buf_len = 0;
             return;
         }
-        if bytes.len() <= FEW {
-            for &byte in bytes {
-                out.push(byte);
+        while let Some((block, tail)) = rest.split_first_chunk::<STAGING>() {
+            if !chunks::is_ascii_64(block) {
+                self.ascii = false;
             }
-        } else {
-            out.extend_from_slice(bytes);
+            chunks::flush_block_64(&mut self.chunks, out, block);
+            rest = tail;
         }
+        if !chunks::copy_slice_no_bulk(&mut self.buf[..rest.len()], rest) {
+            self.ascii = false;
+        }
+        self.buf_len = rest.len() as u8;
     }
 
     #[inline(always)]
     pub(crate) fn push_ascii(&mut self, bytes: &[u8]) {
         debug_assert!(bytes.is_ascii());
+        let start = usize::from(self.buf_len);
+        let end = start.saturating_add(bytes.len());
+        if end <= STAGING {
+            if bytes.len() <= FEW {
+                chunks::copy_up_to_8(&mut self.buf[start..end], bytes);
+            } else {
+                chunks::copy_slice_no_bulk(&mut self.buf[start..end], bytes);
+            }
+            self.buf_len = end as u8;
+            return;
+        }
+        self.push_ascii_flush(bytes);
+    }
+
+    #[inline(never)]
+    fn push_ascii_flush(&mut self, bytes: &[u8]) {
         let Units::Latin1(out) = &mut self.units else {
-            self.push_text(Text::Latin1(bytes));
+            if let Units::Utf16(out) = &mut self.units {
+                out.extend(bytes.iter().map(|&byte| u16::from(byte)));
+            }
             return;
         };
-        if bytes.len() > out.capacity() - out.len() {
-            chunks::push_latin1_grow(&mut self.chunks, out, bytes);
+        let start = usize::from(self.buf_len);
+        let room = STAGING - start;
+        chunks::copy_slice_no_bulk(&mut self.buf[start..STAGING], &bytes[..room]);
+        chunks::flush_block_64(&mut self.chunks, out, &self.buf);
+        let mut rest = &bytes[room..];
+        if rest.len() > 256 {
+            chunks::push_latin1_grow(&mut self.chunks, out, rest);
+            self.buf_len = 0;
             return;
         }
-        if bytes.len() <= FEW {
-            for &byte in bytes {
-                out.push(byte);
-            }
-        } else {
-            out.extend_from_slice(bytes);
+        while let Some((block, tail)) = rest.split_first_chunk::<STAGING>() {
+            chunks::flush_block_64(&mut self.chunks, out, block);
+            rest = tail;
         }
+        chunks::copy_slice_no_bulk(&mut self.buf[..rest.len()], rest);
+        self.buf_len = rest.len() as u8;
     }
 
     pub(crate) fn push_string(&mut self, strings: &StringArena, id: StringId) {
@@ -258,12 +342,19 @@ impl TextBuilder {
             self.push_string(strings, id);
             return true;
         }
-        with_primitive_text(value, |text| self.push_ascii(text)).is_some()
+        chunks::with_primitive_text(value, |text| self.push_ascii(text)).is_some()
     }
 
     pub(crate) fn truncate(&mut self, len: usize) {
         match &mut self.units {
             Units::Latin1(bytes) => {
+                let prefix = self.chunks.as_ref().map_or(0, |c| c.prefix) + bytes.len();
+                if len >= prefix {
+                    let keep = (len - prefix).min(usize::from(self.buf_len));
+                    self.buf_len = keep as u8;
+                    return;
+                }
+                self.buf_len = 0;
                 if self.chunks.is_some() {
                     chunks::truncate_chunks(&mut self.chunks, bytes, len);
                 } else {
@@ -274,171 +365,65 @@ impl TextBuilder {
         }
     }
 
-    pub(crate) fn finish(self, strings: &mut StringArena) -> StringId {
-        match (self.units, self.chunks) {
-            (Units::Latin1(bytes), Some(state)) => {
-                chunks::finish_latin1_chunks(strings, state, bytes, self.ascii)
+    pub(crate) fn finish(mut self, strings: &mut StringArena) -> StringId {
+        let mut out = match self.units {
+            Units::Latin1(out) => out,
+            Units::Utf16(units) => return strings.intern_utf16(&units),
+        };
+        let tail = usize::from(self.buf_len);
+        if self.chunks.is_none() && out.is_empty() {
+            let slice = &self.buf[..tail];
+            return if self.ascii {
+                strings.intern_ascii(slice)
+            } else {
+                strings.intern_latin1(slice)
+            };
+        }
+        if tail > 0 {
+            let slice = &self.buf[..tail];
+            if out.len() + tail <= out.capacity() {
+                out.extend_from_slice(slice);
+            } else {
+                chunks::push_latin1_grow(&mut self.chunks, &mut out, slice);
             }
-            (Units::Latin1(bytes), None) if self.ascii => {
-                if bytes.spilled() && bytes.len() > SHORT {
-                    strings.adopt_ascii(bytes.into_vec())
-                } else {
-                    strings.intern_ascii(&bytes)
-                }
-            }
-            (Units::Latin1(bytes), None) if bytes.spilled() => {
-                strings.adopt_latin1(bytes.into_vec())
-            }
-            (Units::Latin1(bytes), None) => strings.intern_latin1(&bytes),
-            (Units::Utf16(units), _) => strings.intern_utf16(&units),
+        }
+        if let Some(state) = self.chunks {
+            return chunks::finish_latin1_chunks(strings, state, out, self.ascii);
+        }
+        if !self.ascii {
+            return strings.adopt_latin1(out);
+        }
+        if out.len() <= SHORT {
+            strings.intern_ascii(&out)
+        } else {
+            strings.adopt_ascii(out)
         }
     }
 
     #[optimize(size)]
     pub(crate) fn into_lossy_string(self) -> String {
+        let tail = if self.buf_len == UTF16_SENTINEL {
+            0
+        } else {
+            usize::from(self.buf_len)
+        };
         match (self.units, self.chunks) {
-            (Units::Latin1(bytes), Some(state)) => chunks::chunks_to_lossy_string(state, bytes),
-            (Units::Latin1(bytes), None) => bytes.iter().map(|&byte| char::from(byte)).collect(),
+            (Units::Latin1(bytes), Some(state)) => {
+                let mut out = chunks::chunks_to_lossy_string(state, bytes);
+                out.extend(self.buf[..tail].iter().map(|&byte| char::from(byte)));
+                out
+            }
+            (Units::Latin1(bytes), None) => bytes
+                .iter()
+                .chain(&self.buf[..tail])
+                .map(|&byte| char::from(byte))
+                .collect(),
             (Units::Utf16(units), _) => String::from_utf16_lossy(&units),
         }
     }
 }
 
-/// Formats numbers, booleans, `undefined` and `null` on the stack. All of them are ASCII, and
-/// most of these texts become a part of something longer right away.
-fn with_primitive_text<T>(value: Value, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
-    if let Some(int) = value.as_i32() {
-        return Some(read(int_digits(int, 10, &mut [0; INT_DIGITS])));
-    }
-    if value.is_f64() {
-        let mut buffer = ryu_js::Buffer::new();
-        return Some(read(buffer.format(value.as_f64_unchecked()).as_bytes()));
-    }
-    let text: &[u8] = match value.as_bool() {
-        Some(true) => b"true",
-        Some(false) => b"false",
-        None if value.is_undefined() => b"undefined",
-        None if value.is_null() => b"null",
-        None => return None,
-    };
-    Some(read(text))
-}
-
-/// Bytes above 0x7F are characters of their own here, even where they look like UTF-8, so only
-/// ASCII may be stored as Rust text.
-pub(super) fn latin1_kind(bytes: Vec<u8>) -> StringKind {
-    if !bytes.is_ascii() {
-        return StringKind::Latin1(bytes.into_boxed_slice());
-    }
-    match String::from_utf8(bytes) {
-        Ok(text) if text.len() > SHORT => StringKind::Ascii(AsciiText::from_long_str(text)),
-        Ok(text) => StringKind::Ascii(AsciiText::from_ascii(&text)),
-        Err(error) => StringKind::Latin1(error.into_bytes().into_boxed_slice()),
-    }
-}
-
-#[inline(always)]
-fn push_tiny_bytes<const N: usize>(out: &mut [u8; N], len: &mut usize, src: &[u8]) -> bool {
-    let start = *len;
-    let end = start + src.len();
-    let Some(dst) = out.get_mut(start..end) else {
-        return false;
-    };
-    for (slot, &byte) in dst.iter_mut().zip(src) {
-        *slot = byte;
-    }
-    *len = end;
-    true
-}
-
-fn push_tiny_i32<const N: usize>(out: &mut [u8; N], len: &mut usize, value: i32) -> bool {
-    let mut rest = value.unsigned_abs();
-    let digits = match rest {
-        0..=9 => 1,
-        10..=99 => 2,
-        100..=999 => 3,
-        1_000..=9_999 => 4,
-        10_000..=99_999 => 5,
-        100_000..=999_999 => 6,
-        1_000_000..=9_999_999 => 7,
-        10_000_000..=99_999_999 => 8,
-        100_000_000..=999_999_999 => 9,
-        _ => 10,
-    };
-    let end = *len + usize::from(value < 0) + digits;
-    if end > N {
-        return false;
-    }
-    if value < 0 {
-        out[*len] = b'-';
-    }
-    let mut pos = end;
-    for _ in 0..digits {
-        pos -= 1;
-        out[pos] = b'0' + (rest % 10) as u8;
-        rest /= 10;
-    }
-    *len = end;
-    true
-}
-
-fn push_tiny_part<const N: usize>(
-    strings: &StringArena,
-    out: &mut [u8; N],
-    len: &mut usize,
-    part: Value,
-) -> bool {
-    if let Some(id) = part.as_string() {
-        if !id.is_gc_managed() {
-            if id.0 == 0 {
-                return true;
-            }
-            if *len >= N {
-                return false;
-            }
-            out[*len] = (id.0 - 1) as u8;
-            *len += 1;
-            return true;
-        }
-        let Some(StringKind::Ascii(text)) = strings.get(id).map(|data| &data.kind) else {
-            return false;
-        };
-        return push_tiny_bytes(out, len, text.as_bytes());
-    }
-    if let Some(int) = part.as_i32() {
-        return push_tiny_i32(out, len, int);
-    }
-    let text: &[u8] = match part.as_bool() {
-        Some(true) => b"true",
-        Some(false) => b"false",
-        None if part.is_undefined() => b"undefined",
-        None if part.is_null() => b"null",
-        None => return false,
-    };
-    push_tiny_bytes(out, len, text)
-}
-
-fn sep_ascii<'a>(
-    strings: &'a StringArena,
-    separator: Value,
-    byte: &'a mut [u8; 1],
-) -> Option<&'a [u8]> {
-    if separator.is_undefined() {
-        return Some(b",");
-    }
-    let id = separator.as_string()?;
-    if !id.is_gc_managed() {
-        if id.0 == 0 {
-            return Some(b"");
-        }
-        byte[0] = (id.0 - 1) as u8;
-        return Some(byte);
-    }
-    let StringKind::Ascii(text) = &strings.get(id)?.kind else {
-        return None;
-    };
-    Some(text.as_bytes())
-}
+pub(super) use chunks::latin1_kind;
 
 fn push_tiny_join_part(
     strings: &StringArena,
@@ -461,13 +446,13 @@ fn push_tiny_join_part(
         let Some(StringKind::Ascii(text)) = strings.get(id).map(|data| &data.kind) else {
             return false;
         };
-        return push_tiny_bytes(out, len, text.as_bytes());
+        return chunks::push_tiny_bytes(out, len, text.as_bytes());
     }
     if let Some(int) = value.as_i32() {
-        return push_tiny_i32(out, len, int);
+        return chunks::push_tiny_i32(out, len, int);
     }
     if let Some(flag) = value.as_bool() {
-        return push_tiny_bytes(out, len, if flag { b"true" } else { b"false" });
+        return chunks::push_tiny_bytes(out, len, if flag { b"true" } else { b"false" });
     }
     false
 }
@@ -480,7 +465,7 @@ fn fill_short_values(
     len: &mut usize,
 ) -> bool {
     for (index, &value) in items.iter().enumerate() {
-        if index > 0 && !push_tiny_bytes(bytes, len, sep) {
+        if index > 0 && !chunks::push_tiny_bytes(bytes, len, sep) {
             return false;
         }
         if !value.is_nullish() && !push_tiny_join_part(strings, bytes, len, value) {
@@ -493,10 +478,10 @@ fn fill_short_values(
 #[inline(always)]
 fn push_tiny_non_string_join(out: &mut [u8; SHORT], len: &mut usize, value: Value) -> bool {
     if let Some(int) = value.as_i32() {
-        return push_tiny_i32(out, len, int);
+        return chunks::push_tiny_i32(out, len, int);
     }
     if let Some(flag) = value.as_bool() {
-        return push_tiny_bytes(out, len, if flag { b"true" } else { b"false" });
+        return chunks::push_tiny_bytes(out, len, if flag { b"true" } else { b"false" });
     }
     false
 }
@@ -526,7 +511,7 @@ fn fill_short_values_byte_sep(
             let StringKind::Ascii(text) = &strings.get(id)?.kind else {
                 return None;
             };
-            if !push_tiny_bytes(bytes, &mut len, text.as_bytes()) {
+            if !chunks::push_tiny_bytes(bytes, &mut len, text.as_bytes()) {
                 return None;
             }
             continue;
@@ -542,10 +527,10 @@ fn fill_short_values_byte_sep(
 fn fill_short_i32(items: &[i32], sep: &[u8], bytes: &mut [u8; SHORT]) -> Option<usize> {
     let mut len = 0usize;
     for (index, &int) in items.iter().enumerate() {
-        if index > 0 && !push_tiny_bytes(bytes, &mut len, sep) {
+        if index > 0 && !chunks::push_tiny_bytes(bytes, &mut len, sep) {
             return None;
         }
-        if !push_tiny_i32(bytes, &mut len, int) {
+        if !chunks::push_tiny_i32(bytes, &mut len, int) {
             return None;
         }
     }
@@ -556,99 +541,11 @@ fn fill_short_i32(items: &[i32], sep: &[u8], bytes: &mut [u8; SHORT]) -> Option<
 /// Results above this length fall back to the general path.
 pub(super) const SHORT_JOIN_MAX: usize = 14;
 
-#[inline(always)]
-fn copy_short(buf: &mut [u8; SHORT_JOIN_MAX], pos: &mut usize, bytes: &[u8]) {
-    let end = *pos + bytes.len();
-    buf[*pos..end].copy_from_slice(bytes);
-    *pos = end;
-}
-
-fn write_ascii_i32(
-    strings: &StringArena,
-    str_id: StringId,
-    int: i32,
-    str_first: bool,
-    buf: &mut [u8; SHORT_JOIN_MAX],
-) -> Option<usize> {
-    let src = if !str_id.is_gc_managed() {
-        StringArena::static_latin1(str_id)?
-    } else {
-        let StringKind::Ascii(text) = &strings.get(str_id)?.kind else {
-            return None;
-        };
-        text.as_bytes()
-    };
-    if src.len() > SHORT_CONCAT as usize {
-        return None;
-    }
-    let mut digits_buf = [0u8; INT_DIGITS];
-    let digits = int_digits(int, 10, &mut digits_buf);
-    let total = src.len() + digits.len();
-    if total > SHORT_JOIN_MAX {
-        return None;
-    }
-    let mut pos = 0;
-    if str_first {
-        copy_short(buf, &mut pos, src);
-        copy_short(buf, &mut pos, digits);
-    } else {
-        copy_short(buf, &mut pos, digits);
-        copy_short(buf, &mut pos, src);
-    }
-    Some(total)
-}
-
 struct StringMeta<'a> {
     len: u32,
     ascii: bool,
     wide: bool,
     flat_ascii: Option<&'a [u8]>,
-}
-
-#[inline(always)]
-fn string_meta(strings: &StringArena, id: StringId) -> StringMeta<'_> {
-    if !id.is_gc_managed() {
-        let bytes = StringArena::static_latin1(id).unwrap_or(&[]);
-        return StringMeta {
-            len: bytes.len() as u32,
-            ascii: true,
-            wide: false,
-            flat_ascii: Some(bytes),
-        };
-    }
-    let Some(data) = strings.get(id) else {
-        return StringMeta {
-            len: 0,
-            ascii: true,
-            wide: false,
-            flat_ascii: None,
-        };
-    };
-    let wide = match &data.kind {
-        StringKind::Utf16(_) => true,
-        StringKind::Rope { .. } => data.traits.is_wide(),
-        StringKind::Slice { parent, .. } => parent.is_gc_managed() && strings.is_utf16(*parent),
-        StringKind::Ascii(_) | StringKind::Latin1(_) => false,
-    };
-    let flat_ascii = match &data.kind {
-        StringKind::Ascii(text) => Some(text.as_bytes()),
-        _ => None,
-    };
-    StringMeta {
-        len: data.kind.len(),
-        ascii: data.traits.is_ascii(),
-        wide,
-        flat_ascii,
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn concat_long(arena: &mut StringArena, left: StringId, right: StringId) -> StringId {
-    let mut out = TextBuilder::default();
-    out.push_string(arena, left);
-    out.push_string(arena, right);
-    out.finish(arena)
 }
 
 impl StringArena {
@@ -665,6 +562,20 @@ impl StringArena {
             return self.intern_latin1(&bytes);
         }
         self.alloc_latin1(bytes)
+    }
+
+    /// Stores a chunked rope leaf as `Latin1` with known ASCII traits, avoiding `from_utf8`.
+    /// Short chunks still intern inline so tiny tails keep the canonical representation.
+    pub(super) fn adopt_latin1_chunk(&mut self, bytes: Vec<u8>, ascii: bool) -> StringId {
+        debug_assert_eq!(bytes.is_ascii(), ascii);
+        if bytes.len() <= SHORT {
+            return if ascii {
+                self.intern_ascii(&bytes)
+            } else {
+                self.intern_latin1(&bytes)
+            };
+        }
+        self.alloc_with_ascii(StringKind::Latin1(bytes.into_boxed_slice()), ascii)
     }
 
     /// Stores an inline ASCII string without heap allocation or an `is_ascii` rescan.
@@ -712,7 +623,7 @@ impl StringArena {
             }
             let mut buf = [0u8; SHORT_JOIN_MAX];
             let mut len = 0;
-            if push_tiny_i32(&mut buf, &mut len, int) {
+            if chunks::push_tiny_i32(&mut buf, &mut len, int) {
                 if len <= super::short_cache::MAX_LEN {
                     return Some(self.intern_short_cached(&buf, len));
                 }
@@ -720,7 +631,7 @@ impl StringArena {
                 return Some(self.alloc_with_ascii(StringKind::Ascii(text), true));
             }
         }
-        with_primitive_text(value, |text| self.intern_latin1(text))
+        chunks::with_primitive_text(value, |text| self.intern_latin1(text))
     }
 
     pub(crate) fn concat(&mut self, left: StringId, right: StringId) -> Result<StringId, JsError> {
@@ -742,11 +653,11 @@ impl StringArena {
                 return Ok(id);
             }
         }
-        let a = string_meta(self, left);
+        let a = chunks::string_meta(self, left);
         if a.len == 0 {
             return Ok(right);
         }
-        let b = string_meta(self, right);
+        let b = chunks::string_meta(self, right);
         if b.len == 0 {
             return Ok(left);
         }
@@ -777,14 +688,14 @@ impl StringArena {
         if let (Some(ab), Some(bb)) = (a.flat_ascii, b.flat_ascii) {
             let mut buf = [0u8; SHORT_JOIN_MAX];
             let mut pos = 0;
-            copy_short(&mut buf, &mut pos, ab);
-            copy_short(&mut buf, &mut pos, bb);
+            chunks::copy_short(&mut buf, &mut pos, ab);
+            chunks::copy_short(&mut buf, &mut pos, bb);
             if total as usize <= super::short_cache::MAX_LEN {
                 return Ok(self.intern_short_cached(&buf, total as usize));
             }
             return Ok(self.alloc_short_ascii(buf, total as u8));
         }
-        Ok(concat_long(self, left, right))
+        Ok(chunks::concat_long(self, left, right))
     }
 
     fn add_ascii_i32(&mut self, left: Value, right: Value) -> Option<StringId> {
@@ -797,7 +708,7 @@ impl StringArena {
                 return None;
             };
         let mut buf = [0u8; SHORT_JOIN_MAX];
-        let len = write_ascii_i32(self, str_id, int, str_first, &mut buf)?;
+        let len = chunks::write_ascii_i32(self, str_id, int, str_first, &mut buf)?;
         if len == 1 {
             return Some(StringId(u32::from(buf[0]) + 1));
         }
@@ -834,13 +745,33 @@ impl StringArena {
     /// Joins the parts of an addition chain when all are short ASCII primitives.
     /// Falls back to `join_add_slow` for longer text or any other kind of value.
     pub(crate) fn join_add_fast(&mut self, parts: &[Value]) -> Option<StringId> {
-        let mut bytes = [0u8; 64];
-        let mut len = 0usize;
-        for &part in parts {
-            if !push_tiny_part(self, &mut bytes, &mut len, part) {
-                return self.join_add_slow(parts);
-            }
+        let mut scratch = core::mem::take(&mut self.scratch);
+        if scratch.len() < SHORT_TEMPLATE {
+            scratch.resize(SHORT_TEMPLATE, 0);
         }
+        let mut len = 0usize;
+        let mut ok = true;
+        if let Ok(bytes) = <&mut [u8; SHORT_TEMPLATE]>::try_from(scratch.as_mut_slice()) {
+            for &part in parts {
+                if !chunks::push_tiny_part(self, bytes, &mut len, part) {
+                    ok = false;
+                    break;
+                }
+            }
+        } else {
+            ok = false;
+        }
+        if !ok {
+            self.scratch = scratch;
+            return chunks::join_add_slow(self, parts);
+        }
+        let res = self.finish_ascii_join(&scratch[..len]);
+        self.scratch = scratch;
+        res
+    }
+
+    fn finish_ascii_join(&mut self, bytes: &[u8]) -> Option<StringId> {
+        let len = bytes.len();
         if len == 0 {
             return Some(StringId::EMPTY);
         }
@@ -849,51 +780,17 @@ impl StringArena {
         }
         if (2..=super::short_cache::MAX_LEN).contains(&len) {
             let mut buf = [0u8; SHORT_JOIN_MAX];
-            buf[..len].copy_from_slice(&bytes[..len]);
+            chunks::copy_slice_no_bulk(&mut buf[..len], bytes);
             return Some(self.intern_short_cached(&buf, len));
         }
         if len <= SHORT {
-            return AsciiText::short_ascii(&bytes[..len])
+            return AsciiText::short_ascii(bytes)
                 .map(|text| self.alloc_with_ascii(StringKind::Ascii(text), true));
         }
-        core::str::from_utf8(&bytes[..len]).ok().map(|text| {
+        core::str::from_utf8(bytes).ok().map(|text| {
             let ascii = AsciiText::from_ascii(text);
             self.alloc_with_ascii(StringKind::Ascii(ascii), true)
         })
-    }
-
-    #[inline(never)]
-    fn join_add_slow(&mut self, parts: &[Value]) -> Option<StringId> {
-        let mut out = TextBuilder::default();
-        let mut long = false;
-        for &part in parts {
-            if part
-                .as_string()
-                .is_some_and(|id| self.len(id) as usize > SHORT_TEMPLATE)
-            {
-                long = true;
-                break;
-            }
-            if !out.push_primitive(self, part) {
-                return None;
-            }
-            if out.len() > SHORT_TEMPLATE {
-                long = true;
-                break;
-            }
-        }
-        if !long {
-            return Some(out.finish(self));
-        }
-        let mut acc: Option<StringId> = None;
-        for &part in parts {
-            let id = self.primitive_text(part)?;
-            acc = Some(match acc {
-                Some(left) => self.concat(left, id).ok()?,
-                None => id,
-            });
-        }
-        Some(acc.unwrap_or(StringId::EMPTY))
     }
 
     /// Joins the parts of a template directly in an inline 14-byte buffer when all
@@ -902,7 +799,7 @@ impl StringArena {
         let mut bytes = [0u8; SHORT];
         let mut len = 0usize;
         for &part in parts {
-            if !push_tiny_part(self, &mut bytes, &mut len, part) {
+            if !chunks::push_tiny_part(self, &mut bytes, &mut len, part) {
                 return self.short_template_slow(parts);
             }
         }
@@ -952,7 +849,7 @@ impl StringArena {
             crate::heap::ElementsKind::InlineValue(item) => {
                 let mut sep_byte = [0u8; 1];
                 if sep_one.is_none() {
-                    sep_ascii(self, separator, &mut sep_byte)?;
+                    chunks::sep_ascii(self, separator, &mut sep_byte)?;
                 }
                 if item.is_nullish() {
                     return Some((StringId::EMPTY, 0));
@@ -970,7 +867,7 @@ impl StringArena {
                 if let [item] = items.as_slice() {
                     let mut sep_byte = [0u8; 1];
                     if sep_one.is_none() {
-                        sep_ascii(self, separator, &mut sep_byte)?;
+                        chunks::sep_ascii(self, separator, &mut sep_byte)?;
                     }
                     if item.is_nullish() {
                         return Some((StringId::EMPTY, 0));
@@ -990,7 +887,7 @@ impl StringArena {
                     fill_short_values_byte_sep(self, items, byte, &mut bytes)?
                 } else {
                     let mut sep_byte = [0u8; 1];
-                    let sep = sep_ascii(self, separator, &mut sep_byte)?;
+                    let sep = chunks::sep_ascii(self, separator, &mut sep_byte)?;
                     if items.is_empty() {
                         return Some((StringId::EMPTY, 0));
                     }
@@ -1003,7 +900,7 @@ impl StringArena {
             }
             crate::heap::ElementsKind::PackedI32(items) => {
                 let mut sep_byte = [0u8; 1];
-                let sep = sep_ascii(self, separator, &mut sep_byte)?;
+                let sep = chunks::sep_ascii(self, separator, &mut sep_byte)?;
                 if items.is_empty() {
                     return Some((StringId::EMPTY, 0));
                 }
@@ -1011,7 +908,7 @@ impl StringArena {
             }
             crate::heap::ElementsKind::InlineI32 { len: count, data } => {
                 let mut sep_byte = [0u8; 1];
-                let sep = sep_ascii(self, separator, &mut sep_byte)?;
+                let sep = chunks::sep_ascii(self, separator, &mut sep_byte)?;
                 let items = crate::heap::ElementsKind::inline_i32_slice(*count, data);
                 fill_short_i32(items, sep, &mut bytes)?
             }
