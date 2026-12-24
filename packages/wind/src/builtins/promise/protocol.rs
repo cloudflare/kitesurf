@@ -34,7 +34,7 @@ fn holds(vm: &Vm, owner: ObjectId, atom: Atom, expected: Option<ObjectId>) -> bo
 /// Whether `then`, `constructor` and the species getter are the ones the realm installed.
 /// Writes to both owners bump the prototype epoch, so one answer lasts until it changes.
 #[inline(always)]
-fn protocol_is_intact(vm: &mut Vm) -> bool {
+pub(crate) fn protocol_is_intact(vm: &mut Vm) -> bool {
     let Some(proto) = vm.intrinsics.promise.proto else {
         return false;
     };

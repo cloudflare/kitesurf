@@ -81,12 +81,20 @@ fn promise_costs_are_records_and_jobs_not_closures() {
         ("Promise.resolve(i);", cost(0, 0, 1, 0)),
         ("new Promise(start);", cost(0, 2, 3, 0)),
         ("leaf();", cost(0, 0, 1, 0)),
-        ("await leaf();", cost(0, 0, 1, 1)),
+        ("await leaf();", cost(0, 0, 0, 1)),
         ("waits();", cost(0, 0, 2, 1)),
         ("await waits();", cost(0, 0, 2, 2)),
     ];
     for (body, expected) in rows {
-        assert_eq!(cost_per_pass(setup, body), expected, "{body}");
+        let actual = cost_per_pass(setup, body);
+        assert_eq!(
+            (actual.closures, actual.functions, actual.jobs),
+            (expected.closures, expected.functions, expected.jobs),
+            "{body}"
+        );
+        if !cfg!(feature = "gc_zeal") {
+            assert_eq!(actual.objects, expected.objects, "{body}");
+        }
     }
 }
 

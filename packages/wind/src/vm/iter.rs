@@ -985,7 +985,9 @@ pub(crate) fn generator_method(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: 
     outcome?.map_err(|thrown| crate::vm::exception::thrown_to_error(vm, host, thrown))
 }
 }
-pub(crate) use async_fn::{await_in_async_fn, call_async_fn, is_async_fn_frame, resume_async_fn};
+pub(crate) use async_fn::{
+    await_in_async_fn, call_async_fn, finish_inline_async, is_async_fn_frame, resume_async_fn,
+};
 pub(crate) use async_gen::{
     async_generator_next, async_generator_return, async_generator_throw, resume_async_generator,
 };
