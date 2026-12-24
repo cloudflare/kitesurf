@@ -4,9 +4,14 @@
 
 //! What the sweep needs to know about an element, looked up once per computed style.
 
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+
 use markup5ever::LocalName;
 use rustc_hash::FxHashMap;
+use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
+use style::servo_arc::Arc as ServoArc;
 use wave_dom::element::ElementData;
 use wave_dom::{Document, NodeId};
 
@@ -51,22 +56,22 @@ pub(super) const STYLE_BIDI: u8 = 1 << 6;
 
 #[derive(Debug)]
 pub(super) struct SweepStyle {
-    /// The element name that `role` is for. Elements of other kinds can share a computed style.
-    tag: LocalName,
-    /// The element's `content-visibility` is `auto`, which the old engine lays out.
-    auto_visibility: bool,
-    pub(super) role: Role,
-    /// Its children need the flat tree: a `details`, a slot or a shadow host.
-    pub(super) flat: bool,
-    pub(super) flags: u8,
     pub(super) hash: u64,
     /// Where the computed style is.
     pub(super) address: usize,
-    /// Which eager pseudo styles the element has: `HAS_BEFORE` and `HAS_AFTER`.
-    pub(super) pseudos: u8,
+    /// The element name that `role` is for. Elements of other kinds can share a computed style.
+    tag: LocalName,
+    pub(super) style: Arc<BoxStyle>,
     /// The style of text in the block, once a paragraph asked for it.
     pub(super) text: Option<StyleId>,
-    pub(super) style: BoxStyle,
+    pub(super) role: Role,
+    pub(super) flags: u8,
+    /// Which eager pseudo styles the element has: `HAS_BEFORE` and `HAS_AFTER`.
+    pub(super) pseudos: u8,
+    /// The element's `content-visibility` is `auto`, which the old engine lays out.
+    auto_visibility: bool,
+    /// Its children need the flat tree: a `details`, a slot or a shadow host.
+    pub(super) flat: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -86,6 +91,44 @@ struct Slot {
 }
 
 const SLOTS: usize = 64;
+
+/// One extracted style kept across passes. The computed style is held so its address stays in
+/// use and cannot be handed to a restyled element while the entry lives.
+struct CachedStyle {
+    computed: ServoArc<ComputedValues>,
+    style: Arc<BoxStyle>,
+}
+
+struct StyleCache {
+    doc: usize,
+    epoch: u32,
+    entries: FxHashMap<(usize, u8), CachedStyle>,
+}
+
+/// The cache is dropped when the document or its style epoch changes, so no pointer outlives one.
+const STYLE_CACHE_MAX: usize = 2048;
+
+thread_local! {
+    static STYLE_CACHE: RefCell<StyleCache> = RefCell::new(StyleCache {
+        doc: 0,
+        epoch: u32::MAX,
+        entries: FxHashMap::default(),
+    });
+}
+
+/// The largest table lengths seen for a document, so the next pass allocates once.
+#[derive(Clone, Copy, Default)]
+struct Sizes {
+    doc: usize,
+    list: usize,
+    ids: usize,
+    pseudos: usize,
+    anonymous: usize,
+}
+
+thread_local! {
+    static SIZES: Cell<Sizes> = Cell::new(Sizes::default());
+}
 
 /// Styles by the address of their computed style. The document keeps those alive, and it cannot
 /// change while the table borrows it, so an address never gets another style.
@@ -108,15 +151,63 @@ impl<'a> Styles<'a> {
     }
 
     pub(super) fn new(doc: &'a Document) -> Self {
+        let doc_key = doc as *const Document as usize;
+        let sizes = SIZES.with(|cell| {
+            let sizes = cell.get();
+            if sizes.doc == doc_key {
+                sizes
+            } else {
+                Sizes {
+                    doc: doc_key,
+                    ..Sizes::default()
+                }
+            }
+        });
+        let room = |len: usize| len + (len >> 3);
         Self {
             doc,
-            ids: FxHashMap::default(),
+            ids: FxHashMap::with_capacity_and_hasher(room(sizes.ids), Default::default()),
             slots: [Slot::default(); SLOTS],
-            list: Vec::new(),
-            pseudo_infos: FxHashMap::default(),
+            list: Vec::with_capacity(room(sizes.list)),
+            pseudo_infos: FxHashMap::with_capacity_and_hasher(
+                room(sizes.pseudos),
+                Default::default(),
+            ),
             generated: None,
-            anonymous: FxHashMap::default(),
+            anonymous: FxHashMap::with_capacity_and_hasher(
+                room(sizes.anonymous),
+                Default::default(),
+            ),
         }
+    }
+
+    /// Remember the table lengths so the next pass of this document allocates once.
+    fn note_sizes(&self) {
+        let doc = self.doc as *const Document as usize;
+        let (list, ids, pseudos, anonymous) = (
+            self.list.len(),
+            self.ids.len(),
+            self.pseudo_infos.len(),
+            self.anonymous.len(),
+        );
+        let _ = SIZES.try_with(|cell| {
+            let prev = cell.get();
+            let base = if prev.doc == doc {
+                prev
+            } else {
+                Sizes {
+                    doc,
+                    ..Sizes::default()
+                }
+            };
+            cell.set(Sizes {
+                doc,
+                list: base.list.max(list),
+                ids: base.ids.max(ids),
+                pseudos: base.pseudos.max(pseudos),
+                anonymous: base.anonymous.max(anonymous),
+            });
+        });
     }
 
     /// The style of an anonymous box that inherits from `base` and has `style`.
@@ -125,21 +216,24 @@ impl<'a> Styles<'a> {
             return id;
         }
         let parent = &self.list[base as usize];
+        let (tag, address, parent_flags) = (parent.tag.clone(), parent.address, parent.flags);
+        let style = Arc::new(style.clone());
         let id = self.list.len() as u32;
         let entry = SweepStyle {
-            tag: parent.tag.clone(),
-            auto_visibility: false,
-            role: box_role(style),
-            flat: false,
-            flags: flags_of(style) | (parent.flags & STYLE_FIRST),
             hash: style.hash64(),
-            address: parent.address,
+            address,
+            tag,
+            role: box_role(&style),
+            flags: flags_of(&style) | (parent_flags & STYLE_FIRST),
             pseudos: 0,
+            auto_visibility: false,
+            flat: false,
             text: None,
-            style: style.clone(),
+            style,
         };
         self.list.push(entry);
         self.anonymous.insert((base, key), id);
+        self.note_sizes();
         id
     }
 
@@ -234,7 +328,50 @@ impl<'a> Styles<'a> {
             id
         };
         if id == next {
-            let mut style = extract_box_style(computed);
+            let doc_key = self.doc as *const Document as usize;
+            let epoch = self.doc.style_epoch();
+            let style_key = (address, bits);
+            let cached = STYLE_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                if cache.doc != doc_key || cache.epoch != epoch {
+                    cache.entries.clear();
+                    cache.doc = doc_key;
+                    cache.epoch = epoch;
+                }
+                cache
+                    .entries
+                    .get(&style_key)
+                    .filter(|entry| std::ptr::eq(&*entry.computed, &**computed))
+                    .map(|entry| Arc::clone(&entry.style))
+            });
+            let mut style = match cached {
+                Some(style) => style,
+                None => {
+                    let style = Arc::new(extract_box_style(computed));
+                    // A button can clear this flag through the rare Arc; caching it would share
+                    // that Arc and lose the deferred transform registered under it.
+                    let cacheable = !style
+                        .rare
+                        .as_ref()
+                        .is_some_and(|rare| rare.align_content_unsafe);
+                    if cacheable {
+                        STYLE_CACHE.with(|cell| {
+                            let mut cache = cell.borrow_mut();
+                            if cache.entries.len() >= STYLE_CACHE_MAX {
+                                cache.entries.clear();
+                            }
+                            cache.entries.insert(
+                                style_key,
+                                CachedStyle {
+                                    computed: ServoArc::clone(computed),
+                                    style: Arc::clone(&style),
+                                },
+                            );
+                        });
+                    }
+                    style
+                }
+            };
             let flows = !matches!(
                 style.display,
                 DisplayMode::Flex
@@ -243,9 +380,10 @@ impl<'a> Styles<'a> {
                     | DisplayMode::InlineGrid
             );
             if flows && el.ns.is_html() && &*el.local_name == "button" {
+                let style = Arc::make_mut(&mut style);
                 style.align_content = AlignValue::Center;
                 if let Some(rare) = style.rare.as_mut().filter(|rare| rare.align_content_unsafe) {
-                    std::sync::Arc::make_mut(rare).align_content_unsafe = false;
+                    Arc::make_mut(rare).align_content_unsafe = false;
                 }
             }
             let auto_visibility = *computed.get_content_visibility()
@@ -263,17 +401,18 @@ impl<'a> Styles<'a> {
                 flags |= STYLE_BIDI;
             }
             self.list.push(SweepStyle {
-                tag: el.local_name.clone(),
-                auto_visibility,
-                role,
-                flat: flat::needs_flat(el),
-                flags,
                 hash: style.hash64(),
-                address: key as usize,
-                pseudos: bits,
-                text: None,
+                address,
+                tag: el.local_name.clone(),
                 style,
+                text: None,
+                role,
+                flags,
+                pseudos: bits,
+                auto_visibility,
+                flat: flat::needs_flat(el),
             });
+            self.note_sizes();
         } else if self.list[id as usize].tag != el.local_name {
             let entry = &mut self.list[id as usize];
             entry.tag = el.local_name.clone();
@@ -360,6 +499,7 @@ impl<'a> Styles<'a> {
             image: content_image,
         });
         self.pseudo_infos.insert(key as usize, info);
+        self.note_sizes();
         info
     }
 }
