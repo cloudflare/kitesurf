@@ -157,6 +157,11 @@ impl TtyGrid {
         self.image_mode = m;
     }
 
+    fn mark_missing(&mut self, c0: usize, r0: usize, c1: usize, r1: usize) {
+        self.images_missing += 1;
+        self.mark_image(c0, r0, c1, r1);
+    }
+
     fn mark_image(&mut self, c0: usize, r0: usize, c1: usize, r1: usize) {
         for row in r0..r1.min(self.rows) {
             for col in c0..c1.min(self.cols) {
@@ -202,8 +207,7 @@ impl TtyGrid {
             .filter(|img| img.width > 0 && img.height > 0)
             .cloned()
         else {
-            self.images_missing += 1;
-            self.mark_image(c0, r0, c1, r1);
+            self.mark_missing(c0, r0, c1, r1);
             return;
         };
         let (sx, sw) = visible_span(img.width, bc0, bc1, c0 as f32, c1 as f32);
@@ -213,8 +217,7 @@ impl TtyGrid {
             let pw = ((c1 - c0) as f32 * self.cell_w).round().max(1.0) as u32;
             let ph = ((r1 - r0) as f32 * self.cell_h).round().max(1.0) as u32;
             if u64::from(pw) * u64::from(ph) > MAX_PLACEMENT_PX {
-                self.images_missing += 1;
-                self.mark_image(c0, r0, c1, r1);
+                self.mark_missing(c0, r0, c1, r1);
                 return;
             }
             for row in r0..r1 {
@@ -223,8 +226,7 @@ impl TtyGrid {
                 }
             }
             if image_view(&img).is_none() {
-                self.images_missing += 1;
-                self.mark_image(c0, r0, c1, r1);
+                self.mark_missing(c0, r0, c1, r1);
                 return;
             }
             self.placements.push(KittyPlacement {
@@ -247,8 +249,7 @@ impl TtyGrid {
             owned.copy_from(&*crop_view(&v, crop), 0, 0).ok()?;
             Some(owned)
         }) else {
-            self.images_missing += 1;
-            self.mark_image(c0, r0, c1, r1);
+            self.mark_missing(c0, r0, c1, r1);
             return;
         };
         #[cfg(feature = "native-host")]
@@ -288,8 +289,7 @@ impl TtyGrid {
             area,
             Resize::Fit(None),
         ) else {
-            self.images_missing += 1;
-            self.mark_image(c0, r0, c1, r1);
+            self.mark_missing(c0, r0, c1, r1);
             return;
         };
         #[cfg(not(feature = "native-host"))]
@@ -463,13 +463,12 @@ impl TtyGrid {
         self.apply_rules();
         let mut out = String::with_capacity(self.cols * self.rows * 2);
         let bg = self.page_bg.unwrap_or([255, 255, 255]);
-        let bg_seq = format!("\x1b[48;2;{};{};{}m", bg[0], bg[1], bg[2]);
+        let bg_seq = ansi_bg(bg);
         let mut last_fg: Option<[u8; 3]> = None;
         let mut last_attr: Option<(bool, bool, bool)> = None;
         for row in 0..self.rows {
-            let mut last_bg: Option<[u8; 3]>;
             out.push_str(&bg_seq);
-            last_bg = Some(bg);
+            let mut last_bg = Some(bg);
             let line = &self.cells[row * self.cols..(row + 1) * self.cols];
             let mut end = line.iter().rposition(|c| c.ch != ' ').map_or(0, |i| i + 1);
             if let Some(i) = line.iter().rposition(|c| c.bg.is_some() || c.underline) {
@@ -478,7 +477,7 @@ impl TtyGrid {
             for cell in &line[..end] {
                 let want = cell.bg.unwrap_or(bg);
                 if last_bg != Some(want) {
-                    out.push_str(&format!("\x1b[48;2;{};{};{}m", want[0], want[1], want[2]));
+                    out.push_str(&ansi_bg(want));
                     last_bg = Some(want);
                 }
                 {
@@ -515,6 +514,10 @@ impl TtyGrid {
         }
         out
     }
+}
+
+fn ansi_bg(rgb: [u8; 3]) -> String {
+    format!("\x1b[48;2;{};{};{}m", rgb[0], rgb[1], rgb[2])
 }
 
 fn path_bbox(t: &DecodedTransform, path: &[DecodedPathEl]) -> Option<(f32, f32, f32, f32)> {

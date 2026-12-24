@@ -109,9 +109,6 @@ impl RasterImage {
     }
 }
 
-/// `JSON.stringify` serializes `NaN`/`Infinity` arguments as `null`. Deserializing
-/// the whole batch used to fail on the first `null`, dropping every following op.
-/// Keep the value as `NaN` so the per-op finite guards ignore only that operation.
 fn rect_path(x: f64, y: f64, w: f64, h: f64) -> BezPath {
     let mut p = BezPath::new();
     p.move_to((x, y));
@@ -122,6 +119,9 @@ fn rect_path(x: f64, y: f64, w: f64, h: f64) -> BezPath {
     p
 }
 
+/// `JSON.stringify` serializes `NaN`/`Infinity` arguments as `null`. Deserializing
+/// the whole batch used to fail on the first `null`, dropping every following op.
+/// Keep the value as `NaN` so the per-op finite guards ignore only that operation.
 fn de_f64_vec<'de, D>(deserializer: D) -> Result<Vec<f64>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1317,16 +1317,10 @@ impl CanvasSurface {
             sweep_angle: sweep,
             x_rotation: rotation,
         };
-        let mut seg = BezPath::new();
         let start = Point::new(
             center.x + radii.x * a0.cos() * rotation.cos() - radii.y * a0.sin() * rotation.sin(),
             center.y + radii.x * a0.cos() * rotation.sin() + radii.y * a0.sin() * rotation.cos(),
         );
-        seg.move_to(start);
-        for el in arc.append_iter(0.1) {
-            seg.push(el);
-        }
-        seg.apply_affine(self.ctm());
         let dev_start = self.ctm() * start;
         if self.cur.is_some() {
             self.path.line_to(dev_start);
@@ -1334,7 +1328,19 @@ impl CanvasSurface {
             self.path.move_to(dev_start);
             self.subpath_start = Some(dev_start);
         }
-        let mut last = dev_start;
+        self.cur = Some(self.append_arc(arc, start));
+    }
+
+    /// Transforms `arc` from its start point into device space and appends it, returning the
+    /// path's new current point.
+    fn append_arc(&mut self, arc: KurboArc, start: Point) -> Point {
+        let mut seg = BezPath::new();
+        seg.move_to(start);
+        for el in arc.append_iter(0.1) {
+            seg.push(el);
+        }
+        seg.apply_affine(self.ctm());
+        let mut last = self.ctm() * start;
         for el in seg.elements().iter().skip(1) {
             self.path.push(*el);
             last = match el {
@@ -1344,7 +1350,7 @@ impl CanvasSurface {
                 PathEl::ClosePath => last,
             };
         }
-        self.cur = Some(last);
+        last
     }
 
     fn arc_to(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, r: f64) {
@@ -1403,23 +1409,7 @@ impl CanvasSurface {
             sweep_angle: sweep,
             x_rotation: 0.0,
         };
-        let mut seg = BezPath::new();
-        seg.move_to(t0);
-        for el in arc.append_iter(0.1) {
-            seg.push(el);
-        }
-        seg.apply_affine(self.ctm());
-        let mut last = self.ctm() * t0;
-        for el in seg.elements().iter().skip(1) {
-            self.path.push(*el);
-            last = match el {
-                PathEl::MoveTo(p) | PathEl::LineTo(p) => *p,
-                PathEl::QuadTo(_, p) => *p,
-                PathEl::CurveTo(_, _, p) => *p,
-                PathEl::ClosePath => last,
-            };
-        }
-        self.cur = Some(last);
+        self.cur = Some(self.append_arc(arc, t0));
     }
 
     fn clip(&mut self, rule: Fill) {
@@ -2543,55 +2533,56 @@ fn parse_composite(s: &str) -> Option<BlendMode> {
 /// CSS system color keywords resolve to UA-defined values; Canvas accepts them
 /// as `<color>`, but the `color` crate only knows the named colors.
 const SYSTEM_COLORS: &[(&str, &str)] = &[
-    ("AccentColor", "#0075ff"),
-    ("AccentColorText", "#ffffff"),
-    ("ActiveBorder", "#ffffff"),
-    ("ActiveCaption", "#cccccc"),
-    ("ActiveText", "#ff0000"),
-    ("AppWorkspace", "#ffffff"),
-    ("Background", "#6363ce"),
-    ("ButtonBorder", "#767676"),
-    ("ButtonFace", "#efefef"),
-    ("ButtonHighlight", "#ffffff"),
-    ("ButtonShadow", "#a0a0a0"),
-    ("ButtonText", "#000000"),
-    ("Canvas", "#ffffff"),
-    ("CanvasText", "#000000"),
-    ("CaptionText", "#000000"),
-    ("Field", "#ffffff"),
-    ("FieldText", "#000000"),
-    ("GrayText", "#808080"),
-    ("Highlight", "#b5d5ff"),
-    ("HighlightText", "#000000"),
-    ("InactiveBorder", "#ffffff"),
-    ("InactiveCaption", "#cccccc"),
-    ("InactiveCaptionText", "#7f7f7f"),
-    ("InfoBackground", "#ffffe1"),
-    ("InfoText", "#000000"),
-    ("LinkText", "#0000ee"),
-    ("Mark", "#ffff00"),
-    ("MarkText", "#000000"),
-    ("Menu", "#f7f7f7"),
-    ("MenuText", "#000000"),
-    ("Scrollbar", "#c8c8c8"),
-    ("SelectedItem", "#b5d5ff"),
-    ("SelectedItemText", "#000000"),
-    ("ThreeDDarkShadow", "#696969"),
-    ("ThreeDFace", "#efefef"),
-    ("ThreeDHighlight", "#ffffff"),
-    ("ThreeDLightShadow", "#e3e3e3"),
-    ("ThreeDShadow", "#a0a0a0"),
-    ("VisitedText", "#551a8b"),
-    ("Window", "#ffffff"),
-    ("WindowFrame", "#cccccc"),
-    ("WindowText", "#000000"),
+    ("accentcolor", "#0075ff"),
+    ("accentcolortext", "#ffffff"),
+    ("activeborder", "#ffffff"),
+    ("activecaption", "#cccccc"),
+    ("activetext", "#ff0000"),
+    ("appworkspace", "#ffffff"),
+    ("background", "#6363ce"),
+    ("buttonborder", "#767676"),
+    ("buttonface", "#efefef"),
+    ("buttonhighlight", "#ffffff"),
+    ("buttonshadow", "#a0a0a0"),
+    ("buttontext", "#000000"),
+    ("canvas", "#ffffff"),
+    ("canvastext", "#000000"),
+    ("captiontext", "#000000"),
+    ("field", "#ffffff"),
+    ("fieldtext", "#000000"),
+    ("graytext", "#808080"),
+    ("highlight", "#b5d5ff"),
+    ("highlighttext", "#000000"),
+    ("inactiveborder", "#ffffff"),
+    ("inactivecaption", "#cccccc"),
+    ("inactivecaptiontext", "#7f7f7f"),
+    ("infobackground", "#ffffe1"),
+    ("infotext", "#000000"),
+    ("linktext", "#0000ee"),
+    ("mark", "#ffff00"),
+    ("marktext", "#000000"),
+    ("menu", "#f7f7f7"),
+    ("menutext", "#000000"),
+    ("scrollbar", "#c8c8c8"),
+    ("selecteditem", "#b5d5ff"),
+    ("selecteditemtext", "#000000"),
+    ("threeddarkshadow", "#696969"),
+    ("threedface", "#efefef"),
+    ("threedhighlight", "#ffffff"),
+    ("threedlightshadow", "#e3e3e3"),
+    ("threedshadow", "#a0a0a0"),
+    ("visitedtext", "#551a8b"),
+    ("window", "#ffffff"),
+    ("windowframe", "#cccccc"),
+    ("windowtext", "#000000"),
 ];
 
-fn system_color(css: &str) -> Option<&'static str> {
+/// `lower` must already be ASCII-lowercased.
+fn system_color(lower: &str) -> Option<&'static str> {
     SYSTEM_COLORS
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(css))
-        .map(|(_, value)| *value)
+        .binary_search_by(|(name, _)| name.cmp(&lower))
+        .ok()
+        .map(|index| SYSTEM_COLORS[index].1)
 }
 
 /// Normalize inputs the `color` crate rejects but Canvas accepts: the SVG
@@ -2603,10 +2594,10 @@ fn normalize_css_color_input(css: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(value) = system_color(trimmed) {
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(value) = system_color(&lower) {
         return Some(value.to_string());
     }
-    let lower = trimmed.to_ascii_lowercase();
     if lower.chars().all(|c| c.is_ascii_alphabetic()) && lower.ends_with("grey") {
         return Some(format!("{}gray", &lower[..lower.len() - 4]));
     }
@@ -2834,12 +2825,7 @@ fn parse_font_shorthand(s: &str) -> Option<FontSpec> {
                     i += 1;
                     continue;
                 }
-                "bold" => {
-                    weight = 700.0;
-                    i += 1;
-                    continue;
-                }
-                "bolder" => {
+                "bold" | "bolder" => {
                     weight = 700.0;
                     i += 1;
                     continue;
@@ -3377,18 +3363,16 @@ fn text_clusters(
     // Letter spacing widens the run from its anchor: after every character in
     // LTR, and before every character in RTL, so accumulate in that direction.
     let rtl = clusters.first().is_some_and(|cluster| cluster.rtl);
-    if rtl {
-        let mut spacing_after = 0.0;
-        for cluster in clusters.iter_mut().rev() {
-            cluster.x -= spacing_after;
-            spacing_after += cluster.spacing;
-        }
-    } else {
-        let mut spacing_before = 0.0;
-        for cluster in &mut clusters {
-            cluster.x += spacing_before;
-            spacing_before += cluster.spacing;
-        }
+    let step = if rtl { -1.0 } else { 1.0 };
+    let mut spacing = 0.0;
+    for index in 0..clusters.len() {
+        let at = if rtl {
+            clusters.len() - 1 - index
+        } else {
+            index
+        };
+        clusters[at].x += step * spacing;
+        spacing += clusters[at].spacing;
     }
     // Callers and the JavaScript side index the text in logical order.
     stable_by(&mut clusters, &mut |a: &TextCluster, b: &TextCluster| {

@@ -277,7 +277,7 @@ pub(crate) fn js_parse_int(value: &str) -> f64 {
     }
 }
 
-pub(crate) fn write_number<S: JsonSink>(out: &mut S, value: f64) {
+pub(crate) fn write_number(out: &mut dyn JsonSink, value: f64) {
     if !value.is_finite() {
         out.push_str("null");
     } else if value == 0.0 {
@@ -287,7 +287,7 @@ pub(crate) fn write_number<S: JsonSink>(out: &mut S, value: f64) {
     }
 }
 
-pub(crate) fn write_string<S: JsonSink>(out: &mut S, value: &str) {
+pub(crate) fn write_string(out: &mut dyn JsonSink, value: &str) {
     out.push_str("\"");
     // Rust strings cannot contain lone surrogates.
     for ch in value.chars() {
@@ -306,7 +306,7 @@ pub(crate) fn write_string<S: JsonSink>(out: &mut S, value: &str) {
     out.push_str("\"");
 }
 
-fn write_utf16_string<S: JsonSink>(out: &mut S, value: &[u16]) {
+fn write_utf16_string(out: &mut dyn JsonSink, value: &[u16]) {
     out.push_str("\"");
     let mut index = 0;
     while let Some(&unit) = value.get(index) {
@@ -339,14 +339,14 @@ fn write_utf16_string<S: JsonSink>(out: &mut S, value: &[u16]) {
     out.push_str("\"");
 }
 
-fn write_surrogate_pair<S: JsonSink>(out: &mut S, high: u16, low: u16) {
+fn write_surrogate_pair(out: &mut dyn JsonSink, high: u16, low: u16) {
     let scalar = 0x1_0000 + ((u32::from(high) - 0xd800) << 10) + (u32::from(low) - 0xdc00);
     if let Some(character) = char::from_u32(scalar) {
         out.push_str(character.encode_utf8(&mut [0; 4]));
     }
 }
 
-fn write_utf16_escape<S: JsonSink>(out: &mut S, unit: u16) {
+fn write_utf16_escape(out: &mut dyn JsonSink, unit: u16) {
     let encoded = [
         b'\\',
         b'u',
@@ -1665,7 +1665,7 @@ fn bool_value(kind: &'static str, value: bool) -> Value {
     }
 }
 
-fn write_value<S: JsonSink>(out: &mut S, value: &Value) {
+fn write_value(out: &mut dyn JsonSink, value: &Value) {
     out.push_str("{\"type\":");
     write_string(out, value.kind);
     out.push_str(",\"value\":");
@@ -1678,7 +1678,7 @@ fn write_value<S: JsonSink>(out: &mut S, value: &Value) {
     out.push_str("}");
 }
 
-fn write_property<S: JsonSink>(out: &mut S, property: &Property) {
+fn write_property(out: &mut dyn JsonSink, property: &Property) {
     out.push_str("{\"name\":");
     write_string(out, property.name);
     out.push_str(",\"value\":");
@@ -2630,10 +2630,14 @@ impl<'a> Context<'a> {
         true
     }
 
-    fn write_root<S: JsonSink>(&self, out: &mut S) {
+    fn root_ax_id(&self) -> String {
+        format!("root-{}", self.req.frame_id)
+    }
+
+    fn write_root(&self, out: &mut dyn JsonSink) {
         out.node();
         out.push_str("{\"nodeId\":");
-        write_string(out, &format!("root-{}", self.req.frame_id));
+        write_string(out, &self.root_ax_id());
         out.push_str(",\"ignored\":false,\"role\":{\"type\":\"internalRole\",\"value\":\"RootWebArea\"},\"chromeRole\":{\"type\":\"internalRole\",\"value\":");
         out.push_str(&ROOT_WEB_AREA_ROLE_ID.to_string());
         out.push_str("},\"name\":");
@@ -2662,7 +2666,7 @@ impl<'a> Context<'a> {
     }
 
     #[inline(never)]
-    fn write_reply<S: JsonSink>(&self, out: &mut S) {
+    fn write_reply(&self, out: &mut dyn JsonSink) {
         match self.req.method {
             Method::Root => {
                 out.push_str("{\"node\":");
@@ -2674,7 +2678,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn write_full<S: JsonSink>(&self, out: &mut S) {
+    fn write_full(&self, out: &mut dyn JsonSink) {
         out.push_str("{\"nodes\":[");
         self.write_root(out);
         let depth_limit = self.req.depth_limit();
@@ -2804,7 +2808,7 @@ impl<'a> Context<'a> {
                 .is_none_or(|wanted| wanted == name)
     }
 
-    fn write_scoped<S: JsonSink>(&self, out: &mut S) {
+    fn write_scoped(&self, out: &mut dyn JsonSink) {
         out.push_str("{\"nodes\":[");
         let mut first = true;
         // Resolved even for Children, which does not use it, so handle numbering stays stable.
@@ -2819,9 +2823,9 @@ impl<'a> Context<'a> {
         out.push_str("]}");
     }
 
-    fn write_children_scope<S: JsonSink>(&self, out: &mut S, first: &mut bool) {
+    fn write_children_scope(&self, out: &mut dyn JsonSink, first: &mut bool) {
         let ax_id = self.req.ax_id.as_deref().unwrap_or("");
-        if ax_id == format!("root-{}", self.req.frame_id) {
+        if ax_id == self.root_ax_id() {
             let root_frame = self
                 .index
                 .root_ax
@@ -2845,9 +2849,9 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn write_ancestors_scope<S: JsonSink>(
+    fn write_ancestors_scope(
         &self,
-        out: &mut S,
+        out: &mut dyn JsonSink,
         first: &mut bool,
         frames: Option<&[BuildFrame]>,
     ) {
@@ -2862,9 +2866,9 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn write_query_scope<S: JsonSink>(
+    fn write_query_scope(
         &self,
-        out: &mut S,
+        out: &mut dyn JsonSink,
         first: &mut bool,
         frames: Option<&[BuildFrame]>,
     ) {
@@ -2876,9 +2880,9 @@ impl<'a> Context<'a> {
     }
 
     /// Queries below one node, walking its subtree depth first.
-    fn write_subtree_query<S: JsonSink>(
+    fn write_subtree_query(
         &self,
-        out: &mut S,
+        out: &mut dyn JsonSink,
         first: &mut bool,
         frames: Option<&[BuildFrame]>,
     ) {
@@ -2895,7 +2899,7 @@ impl<'a> Context<'a> {
     }
 
     /// Queries the whole document, visiting every node to find the matches.
-    fn write_document_query<S: JsonSink>(&self, out: &mut S, first: &mut bool) {
+    fn write_document_query(&self, out: &mut dyn JsonSink, first: &mut bool) {
         if self.root_matches_query() {
             self.emit_root(out, first);
         }
@@ -2915,7 +2919,7 @@ impl<'a> Context<'a> {
             .is_some_and(|frame| self.index.root_ax == Some(frame.node.owner()))
     }
 
-    fn emit_frame<S: JsonSink>(&self, out: &mut S, first: &mut bool, frame: BuildFrame) {
+    fn emit_frame(&self, out: &mut dyn JsonSink, first: &mut bool, frame: BuildFrame) {
         if self.doc.links(frame.node.owner()).is_some() {
             if !*first {
                 out.push_str(",");
@@ -2925,9 +2929,9 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn emit_partial<S: JsonSink>(
+    fn emit_partial(
         &self,
-        out: &mut S,
+        out: &mut dyn JsonSink,
         first: &mut bool,
         frames: Option<&[BuildFrame]>,
     ) {
@@ -2957,7 +2961,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn emit_root<S: JsonSink>(&self, out: &mut S, first: &mut bool) {
+    fn emit_root(&self, out: &mut dyn JsonSink, first: &mut bool) {
         if !*first {
             out.push_str(",");
         }
@@ -2975,9 +2979,9 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn write_node<S: JsonSink>(
+    fn write_node(
         &self,
-        out: &mut S,
+        out: &mut dyn JsonSink,
         ax: AxNode,
         parent: Option<NodeId>,
         inherited: Inherited,
@@ -3004,26 +3008,32 @@ impl<'a> Context<'a> {
         (has_children, status.next)
     }
 
-    fn write_text_node<S: JsonSink>(
+    /// The ignored flag, optional backend node id and frame id shared by node replies.
+    fn write_node_header(&self, out: &mut dyn JsonSink, ignored: bool, backend_id: Option<u32>) {
+        out.push_str(if ignored {
+            ",\"ignored\":true"
+        } else {
+            ",\"ignored\":false"
+        });
+        if let Some(id) = backend_id {
+            out.push_str(",\"backendDOMNodeId\":");
+            out.push_str(&id.to_string());
+        }
+        out.push_str(",\"frameId\":");
+        write_string(out, &self.req.frame_id);
+    }
+
+    fn write_text_node(
         &self,
-        out: &mut S,
+        out: &mut dyn JsonSink,
         node: AxNode,
         parent: Option<NodeId>,
         inherited: Inherited,
         id: u32,
     ) {
         let hidden = inherited.hidden || inherited.text_hidden;
-        out.push_str(if hidden {
-            ",\"ignored\":true"
-        } else {
-            ",\"ignored\":false"
-        });
-        if matches!(node, AxNode::Dom(_)) {
-            out.push_str(",\"backendDOMNodeId\":");
-            out.push_str(&id.to_string());
-        }
-        out.push_str(",\"frameId\":");
-        write_string(out, &self.req.frame_id);
+        let backend_id = matches!(node, AxNode::Dom(_)).then_some(id);
+        self.write_node_header(out, hidden, backend_id);
         if hidden {
             let reason = if inherited.aria_hidden {
                 "ariaHiddenSubtree"
@@ -3041,24 +3051,16 @@ impl<'a> Context<'a> {
         self.write_parent(out, node.owner(), parent);
     }
 
-    fn write_element_node<S: JsonSink>(
+    fn write_element_node(
         &self,
-        out: &mut S,
+        out: &mut dyn JsonSink,
         node: NodeId,
         parent: Option<NodeId>,
         id: u32,
         status: &ElementStatus<'_>,
         inherited: Inherited,
     ) {
-        out.push_str(if status.reason.is_some() {
-            ",\"ignored\":true"
-        } else {
-            ",\"ignored\":false"
-        });
-        out.push_str(",\"backendDOMNodeId\":");
-        out.push_str(&id.to_string());
-        out.push_str(",\"frameId\":");
-        write_string(out, &self.req.frame_id);
+        self.write_node_header(out, status.reason.is_some(), Some(id));
         match status.reason {
             Some(reason) => self.write_ignored(out, reason),
             None => self.write_element_ax(out, node, status, inherited),
@@ -3069,9 +3071,9 @@ impl<'a> Context<'a> {
     }
 
     /// The role, name, description, value and properties of a non-ignored element.
-    fn write_element_ax<S: JsonSink>(
+    fn write_element_ax(
         &self,
-        out: &mut S,
+        out: &mut dyn JsonSink,
         node: NodeId,
         status: &ElementStatus<'_>,
         inherited: Inherited,
@@ -3113,7 +3115,7 @@ impl<'a> Context<'a> {
     }
 
     /// Writes the child id list and reports whether the node has any.
-    fn write_child_ids<S: JsonSink>(&self, out: &mut S, node: NodeId, no_box: bool) -> bool {
+    fn write_child_ids(&self, out: &mut dyn JsonSink, node: NodeId, no_box: bool) -> bool {
         let mut walk = ChildWalk::new();
         let first_child = if no_box {
             None
@@ -3133,17 +3135,17 @@ impl<'a> Context<'a> {
         true
     }
 
-    fn write_parent<S: JsonSink>(&self, out: &mut S, id: NodeId, parent: Option<NodeId>) {
+    fn write_parent(&self, out: &mut dyn JsonSink, id: NodeId, parent: Option<NodeId>) {
         if let Some(parent) = parent {
             out.push_str(",\"parentId\":");
             write_string(out, &self.id(parent).to_string());
         } else if self.index.root_ax == Some(id) {
             out.push_str(",\"parentId\":");
-            write_string(out, &format!("root-{}", self.req.frame_id));
+            write_string(out, &self.root_ax_id());
         }
     }
 
-    fn write_ignored<S: JsonSink>(&self, out: &mut S, reason: &str) {
+    fn write_ignored(&self, out: &mut dyn JsonSink, reason: &str) {
         out.push_str(",\"ignoredReasons\":[{\"name\":");
         write_string(out, reason);
         out.push_str(",\"value\":{\"type\":\"boolean\",\"value\":true}}],\"role\":{\"type\":\"internalRole\",\"value\":\"none\"}");

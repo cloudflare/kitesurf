@@ -203,52 +203,53 @@ fn classify_fast_tag(name: &[u8]) -> FastTag {
 
 /// WHATWG foreign-content HTML breakout start tags (`html5ever` `rules.rs:1638-1642`).
 fn is_foreign_breakout_tag(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"b" | b"big"
-            | b"blockquote"
-            | b"body"
-            | b"br"
-            | b"center"
-            | b"code"
-            | b"dd"
-            | b"div"
-            | b"dl"
-            | b"dt"
-            | b"em"
-            | b"embed"
-            | b"h1"
-            | b"h2"
-            | b"h3"
-            | b"h4"
-            | b"h5"
-            | b"h6"
-            | b"head"
-            | b"hr"
-            | b"i"
-            | b"img"
-            | b"li"
-            | b"listing"
-            | b"menu"
-            | b"meta"
-            | b"nobr"
-            | b"ol"
-            | b"p"
-            | b"pre"
-            | b"ruby"
-            | b"s"
-            | b"small"
-            | b"span"
-            | b"strong"
-            | b"strike"
-            | b"sub"
-            | b"sup"
-            | b"table"
-            | b"tt"
-            | b"u"
-            | b"ul"
-            | b"var"
-    )
+    const BREAKOUT: &[&[u8]] = &[
+        b"b",
+        b"big",
+        b"blockquote",
+        b"body",
+        b"br",
+        b"center",
+        b"code",
+        b"dd",
+        b"div",
+        b"dl",
+        b"dt",
+        b"em",
+        b"embed",
+        b"h1",
+        b"h2",
+        b"h3",
+        b"h4",
+        b"h5",
+        b"h6",
+        b"head",
+        b"hr",
+        b"i",
+        b"img",
+        b"li",
+        b"listing",
+        b"menu",
+        b"meta",
+        b"nobr",
+        b"ol",
+        b"p",
+        b"pre",
+        b"ruby",
+        b"s",
+        b"small",
+        b"span",
+        b"strike",
+        b"strong",
+        b"sub",
+        b"sup",
+        b"table",
+        b"tt",
+        b"u",
+        b"ul",
+        b"var",
+    ];
+    BREAKOUT.binary_search(&name).is_ok()
 }
 
 fn is_foreign_breakout_start(tag: &Tag) -> bool {
@@ -521,29 +522,6 @@ impl ScanState {
         }
         top.foreign_templates -= 1;
         true
-    }
-
-    #[inline]
-    fn on_simple_start_tag(&mut self, name: &[u8], self_closing: bool, xml_closed: bool) {
-        match name {
-            b"canvas" => self.source.on_full_outline(),
-            b"ul" | b"ol" | b"li" => self.source.on_list_marker(),
-            b"code" | b"samp" | b"pre" | b"kbd" | b"tt" | b"listing" => self.source.mono = true,
-            b"svg" => {
-                if !self_closing {
-                    self.push_foreign_scope(ForeignScope::Svg);
-                }
-            }
-            b"math" => {
-                if !self_closing {
-                    self.push_foreign_scope(ForeignScope::Math);
-                }
-            }
-            b"template" if !xml_closed => {
-                self.open_html_template();
-            }
-            _ => {}
-        }
     }
 
     #[inline(always)]
@@ -849,11 +827,7 @@ impl ScanState {
             return;
         }
 
-        if name == b"p" && !self.is_xhtml && self.in_foreign_content() {
-            self.exit_foreign_content();
-            return;
-        }
-        if name == b"br" && !self.is_xhtml && self.in_foreign_content() {
+        if matches!(name, b"p" | b"br") && !self.is_xhtml && self.in_foreign_content() {
             self.exit_foreign_content();
             return;
         }
@@ -923,17 +897,13 @@ impl ScanState {
         if raw_type != "module" && attrs.nomodule {
             return;
         }
-        let src = attrs.src.as_deref().unwrap_or("");
-        let body = if src.is_empty() { body } else { String::new() };
-        if src.is_empty() && body.trim().is_empty() {
+        let src = attrs.src.filter(|src| !src.is_empty());
+        let body = if src.is_some() { String::new() } else { body };
+        if src.is_none() && body.trim().is_empty() {
             return;
         }
         self.scripts.push(ScanScript {
-            src: if src.is_empty() {
-                None
-            } else {
-                Some(src.to_string())
-            },
+            src,
             kind: if raw_type == "module" {
                 "module"
             } else {
@@ -1028,6 +998,14 @@ struct ScanSink {
     text_slow: Cell<bool>,
 }
 
+fn raw_result(disabled: bool, kind: RawKind) -> TokenSinkResult<()> {
+    if disabled {
+        TokenSinkResult::Continue
+    } else {
+        TokenSinkResult::RawData(kind)
+    }
+}
+
 impl TokenSink for ScanSink {
     type Handle = ();
 
@@ -1086,28 +1064,18 @@ impl TokenSink for ScanSink {
             if !s.in_foreign_content() {
                 return false;
             }
-            if matches!(
-                name_bytes,
-                b"svg"
-                    | b"math"
-                    | b"foreignobject"
-                    | b"desc"
-                    | b"title"
-                    | b"mi"
-                    | b"mo"
-                    | b"mn"
-                    | b"ms"
-                    | b"mtext"
-                    | b"mglyph"
-                    | b"malignmark"
-                    | b"annotation-xml"
-                    | b"style"
-                    | b"script"
-                    | b"text"
-                    | b"canvas"
-                    | b"iframe"
-                    | b"template"
-            ) || (!s.is_xhtml && (is_foreign_breakout_tag(name_bytes) || name_bytes == b"font"))
+            if foreign_scope_of(name_bytes).is_some()
+                || matches!(
+                    name_bytes,
+                    b"annotation-xml"
+                        | b"style"
+                        | b"script"
+                        | b"text"
+                        | b"canvas"
+                        | b"iframe"
+                        | b"template"
+                )
+                || (!s.is_xhtml && (is_foreign_breakout_tag(name_bytes) || name_bytes == b"font"))
             {
                 return false;
             }
@@ -1292,11 +1260,7 @@ impl TokenSink for ScanSink {
                     "script" => {
                         s.start_script(tag, false);
                         self.text_slow.set(s.in_style || s.capture.is_some());
-                        if xml_closed || s.is_xhtml {
-                            TokenSinkResult::Continue
-                        } else {
-                            TokenSinkResult::RawData(RawKind::ScriptData)
-                        }
+                        raw_result(xml_closed || s.is_xhtml, RawKind::ScriptData)
                     }
                     "title" => {
                         if xml_closed {
@@ -1310,11 +1274,7 @@ impl TokenSink for ScanSink {
                             s.in_html_title = true;
                         }
                         self.text_slow.set(s.in_style || s.capture.is_some());
-                        if s.is_xhtml {
-                            TokenSinkResult::Continue
-                        } else {
-                            TokenSinkResult::RawData(RawKind::Rcdata)
-                        }
+                        raw_result(s.is_xhtml, RawKind::Rcdata)
                     }
                     "style" => {
                         if xml_closed {
@@ -1322,34 +1282,18 @@ impl TokenSink for ScanSink {
                         }
                         s.in_style = true;
                         self.text_slow.set(s.in_style || s.capture.is_some());
-                        if s.is_xhtml {
-                            TokenSinkResult::Continue
-                        } else {
-                            TokenSinkResult::RawData(RawKind::Rawtext)
-                        }
+                        raw_result(s.is_xhtml, RawKind::Rawtext)
                     }
                     "textarea" if !xml_closed => {
                         s.source.mono = true;
-                        if s.is_xhtml {
-                            TokenSinkResult::Continue
-                        } else {
-                            TokenSinkResult::RawData(RawKind::Rcdata)
-                        }
+                        raw_result(s.is_xhtml, RawKind::Rcdata)
                     }
                     "xmp" => {
                         s.source.mono = true;
-                        if xml_closed || s.is_xhtml {
-                            TokenSinkResult::Continue
-                        } else {
-                            TokenSinkResult::RawData(RawKind::Rawtext)
-                        }
+                        raw_result(xml_closed || s.is_xhtml, RawKind::Rawtext)
                     }
                     "noembed" | "noframes" | "noscript" if !xml_closed => {
-                        if s.is_xhtml {
-                            TokenSinkResult::Continue
-                        } else {
-                            TokenSinkResult::RawData(RawKind::Rawtext)
-                        }
+                        raw_result(s.is_xhtml, RawKind::Rawtext)
                     }
                     "plaintext" => {
                         s.source.mono = true;
@@ -1375,15 +1319,12 @@ impl TokenSink for ScanSink {
                                 doc_order_index: idx,
                             });
                         }
-                        if xml_closed || s.is_xhtml {
-                            TokenSinkResult::Continue
-                        } else {
-                            TokenSinkResult::RawData(RawKind::Rawtext)
-                        }
+                        raw_result(xml_closed || s.is_xhtml, RawKind::Rawtext)
                     }
                     "template" | "svg" | "math" | "canvas" | "ul" | "ol" | "li" | "code"
                     | "samp" | "pre" | "kbd" | "tt" | "listing" => {
-                        s.on_simple_start_tag(name.as_bytes(), tag.self_closing, xml_closed);
+                        let fast = classify_fast_tag(name.as_bytes());
+                        s.apply_simple_start_tag(fast, tag.self_closing, xml_closed);
                         TokenSinkResult::Continue
                     }
                     "base" if s.base_href.is_none() && s.template_depth() == 0 => {
