@@ -20,16 +20,21 @@ use super::island::{Island, Reason};
 use super::kept::Ask;
 use super::walk::nested::Mark;
 use super::lines::{AtomicRange, ExclusionRange};
-use super::record::{BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_ISLAND};
+use super::record::{
+    BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_FLOATED, RECORD_FLOATS_IN, RECORD_ISLAND,
+    RECORD_THROUGH,
+};
 use super::replaced;
-use super::styles::{block_key, inline_key, is_special, Role, STYLE_CLEARS, STYLE_FIRST};
+use super::styles::{
+    block_key, fits_content_width, inline_key, is_special, Role, STYLE_CLEARS, STYLE_FIRST,
+};
 use super::walk::{Sweep, Top, FRAME_BIDI, FRAME_FIRST};
 use crate::context::{overlaps_band, ConstraintSpace};
-use crate::fc::block::{bound_content, logical_inline_extent, resolve_edges};
+use crate::fc::block::{align_inline_margins, bound_content, logical_inline_extent, resolve_edges};
 use crate::box_tree::StyleId;
 use crate::fc::inline::{AtomicLayout, AtomicPos, AtomicSpec, LineOof, Lines, Piece, Pieces};
-use crate::geometry::Direction;
-use crate::style_extract::{DisplayMode, FloatSide, LengthPctAuto, PositionKind};
+use crate::geometry::{Direction, WritingMode};
+use crate::style_extract::{AlignValue, DisplayMode, FloatSide, LengthPctAuto, PositionKind};
 
 /// Lines between two blocks, or all that a block holds.
 struct Run {
@@ -1682,6 +1687,112 @@ impl Sweep<'_, '_> {
         })
     }
 
+    /// Lay out a block whose width sizes from its content at that width, or `None` for the old
+    /// engine. A float context, out-of-flow descendants and margins collapsing through stay with
+    /// the old engine.
+    fn fits_content_block(
+        &mut self,
+        index: usize,
+        node: NodeId,
+        style: u32,
+    ) -> Option<(u32, Island)> {
+        if self.doc.is_quirks_mode() || self.doc.is_terminal_mode() {
+            return None;
+        }
+        let own = self.styles.get(style).style.clone();
+        if !fits_content_width(&own)
+            || self.doc.element(node).is_some_and(is_special)
+            || flat::is_details_island(self.doc, node)
+            || flat::is_closed(self.doc, node)
+        {
+            return None;
+        }
+        if self
+            .floats_of(index)
+            .is_some_and(|floats| !floats.is_empty() || floats.has_old())
+        {
+            return None;
+        }
+        let parent = &self.state.frames[index];
+        let (parent_record, parent_width, parent_height) =
+            (parent.record, parent.used.width, parent.used.pct_height);
+        let parent_style = &self.styles.get(parent.style).style;
+        let parent_dir = parent_style.direction;
+        let align = parent_style.rare.as_ref().and_then(|rare| rare.block_align);
+        let edges = resolve_edges(&own, parent_width, WritingMode::HorizontalTb, parent_dir);
+        let (start, end) = (
+            edges.logical.margin.inline_start,
+            edges.logical.margin.inline_end,
+        );
+        let pb_inline = logical_inline_extent(&edges);
+        let width = self.content_width(
+            node,
+            style,
+            parent_width,
+            parent_height,
+            parent_dir,
+            (pb_inline, start.unwrap_or(0.0), end.unwrap_or(0.0)),
+        );
+        let mut used =
+            super::flow::resolve_in(&own, parent_width, parent_height, parent_dir, align);
+        used.width = width;
+        let (ms, me) = align_inline_margins(
+            parent_width,
+            width,
+            used.edges_x,
+            start,
+            end,
+            align.unwrap_or(AlignValue::Auto),
+            true,
+            WritingMode::HorizontalTb,
+            parent_dir,
+        );
+        used.margin_left = match parent_dir {
+            Direction::Ltr => ms,
+            Direction::Rtl => me,
+        };
+        let edge_left = self.state.frames[index].used.edge_left;
+        let mark = self.records.mark();
+        let positioned = self.records.positioned.len();
+        let record = match self.subtree(node, style, used) {
+            Ok(record) => record,
+            Err(_) => return None,
+        };
+        let Some(root) = self.records.blocks.get(record).copied() else {
+            self.records.rollback(mark);
+            return None;
+        };
+        let floats = (record + 1..root.end).any(|at| {
+            self.records
+                .blocks
+                .get(at)
+                .is_some_and(|block| block.flags & RECORD_FLOATED != 0)
+        });
+        if root.flags & (RECORD_THROUGH | RECORD_CUT | RECORD_ISLAND | RECORD_FLOATS_IN) != 0
+            || floats
+            || self.records.positioned.len() != positioned
+        {
+            self.records.rollback(mark);
+            return None;
+        }
+        if let Some(root) = self.records.blocks.get_mut(record) {
+            root.parent = parent_record;
+            root.x = edge_left + used.margin_left + used.shift.0;
+        }
+        let root = self.records.blocks.get(record).copied()?;
+        Some((
+            record,
+            Island {
+                rect: root.rect(),
+                margin_top: root.margin_top,
+                margin_bottom: root.margin_bottom,
+                through: None,
+                first_baseline: root.first_baseline,
+                last_baseline: root.last_baseline,
+            },
+        ))
+    }
+
     /// A block in flow that the old engine lays out. Its place still comes from the sweep.
     pub(super) fn island(&mut self, index: usize, node: NodeId, style: u32) {
         if self.replaced_block(index, node, style) {
@@ -1697,7 +1808,10 @@ impl Sweep<'_, '_> {
         style: u32,
         reason: Option<Reason>,
     ) {
-        let flowed = self.flow_container(index, node, style);
+        let mut flowed = self.flow_container(index, node, style);
+        if flowed.is_none() && reason.is_none() {
+            flowed = self.fits_content_block(index, node, style);
+        }
         let is_flow_container = flowed.is_some();
         let (record, old) = if let Some(result) = flowed {
             result

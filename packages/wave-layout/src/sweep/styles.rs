@@ -604,27 +604,34 @@ fn box_role(style: &BoxStyle) -> Role {
     }
 }
 
+/// A size value that only the content or the room around it can settle.
+fn content_size_value(value: LengthPctAuto) -> bool {
+    matches!(
+        value,
+        LengthPctAuto::MinContent
+            | LengthPctAuto::MaxContent
+            | LengthPctAuto::FitContent
+            | LengthPctAuto::Stretch
+            | LengthPctAuto::CalcSize { .. }
+    )
+}
+
 /// The size property whose keyword value keeps a block from being a plain block.
 fn size_key(style: &BoxStyle) -> Option<&'static str> {
+    // `width: stretch` fills the containing block as `flow::resolve` gives it.
+    if content_size_value(style.width) && style.width != LengthPctAuto::Stretch {
+        return Some("size=width");
+    }
     let sizes = [
-        (style.width, "size=width"),
         (style.height, "size=height"),
         (style.min_width(), "size=min-width"),
         (style.min_height(), "size=min-height"),
         (style.max_width(), "size=max-width"),
         (style.max_height(), "size=max-height"),
     ];
-    sizes.into_iter().find_map(|(value, key)| {
-        matches!(
-            value,
-            LengthPctAuto::MinContent
-                | LengthPctAuto::MaxContent
-                | LengthPctAuto::FitContent
-                | LengthPctAuto::Stretch
-                | LengthPctAuto::CalcSize { .. }
-        )
-        .then_some(key)
-    })
+    sizes
+        .into_iter()
+        .find_map(|(value, key)| content_size_value(value).then_some(key))
 }
 
 /// Conditions that keep both a block and a nested block from being laid out here.
@@ -690,6 +697,32 @@ pub(super) fn late_key(style: &BoxStyle) -> Option<&'static str> {
         return Some("keyword-limit");
     }
     (style.text_box().trim_start() || style.text_box().trim_end()).then_some("text-box-trim")
+}
+
+/// A block whose only island condition is a width that sizes from its content.
+pub(super) fn fits_content_width(style: &BoxStyle) -> bool {
+    matches!(style.display, DisplayMode::Block | DisplayMode::FlowRoot)
+        && matches!(
+            style.width,
+            LengthPctAuto::MinContent | LengthPctAuto::MaxContent | LengthPctAuto::FitContent
+        )
+        && !content_size_value(style.height)
+        && ![
+            style.min_width(),
+            style.max_width(),
+            style.min_height(),
+            style.max_height(),
+        ]
+        .into_iter()
+        .any(content_size_value)
+        && matches!(style.justify_self(), AlignValue::Auto | AlignValue::Normal)
+        && matches!(
+            style.align_content(),
+            AlignValue::Normal | AlignValue::LastBaseline
+        )
+        && style_key(style).is_none()
+        && late_key(style).is_none()
+        && style.line_clamp().is_none()
 }
 
 /// Whether width and height follow from the containing block and the content in the usual way.
