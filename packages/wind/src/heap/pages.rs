@@ -147,21 +147,18 @@ impl Heap {
         }
         let last = self.marks.last().unwrap_or(0) >> PAGE_SHIFT;
         let len_for = |last: u32| (last as usize + 1) * PAGE_GRANULES as usize;
-        if self.cells.capacity() < len_for(last).saturating_mul(4) {
+        if len_for(last) * 2 > self.cells.capacity() {
             return;
         }
         // Only the objects have marks. Their other properties can be in a page behind them all.
         let last = last.max(self.last_page_with_a_buffer());
         let len = len_for(last);
-        let capacity = self.cells.capacity();
-        if capacity < len.saturating_mul(4) {
+        if len * 2 > self.cells.capacity() {
             return;
         }
         self.forget_buffers_from(len);
         self.cells.truncate(len);
-        if capacity >= 4096 {
-            self.cells.shrink_to_fit();
-        }
+        self.cells.shrink_to_fit();
         self.marks.truncate(len);
         self.page_class.truncate(last as usize + 1);
         for heads in &mut self.pages.free {
