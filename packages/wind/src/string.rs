@@ -181,6 +181,7 @@ enum Piece {
 #[derive(Clone, Debug, Default)]
 pub struct StringArena {
     pub(crate) dynamic: Arena<JsStringData>,
+    pub(super) compound: crate::heap::bits::BitSet,
     /// Shared `Arc<str>` buffers stay off `StringKind` so its drop glue stays trivial and hot
     /// sweep closures keep inlining; promoted strings address slots here via `Slice { EMPTY }`.
     pub(super) shared: Vec<Option<Arc<str>>>,
@@ -220,7 +221,7 @@ impl StringArena {
     }
 
     #[inline]
-    fn raw(id: StringId) -> Option<u32> {
+    pub(super) fn raw(id: StringId) -> Option<u32> {
         if id.is_gc_managed() {
             Some(id.0 - DYNAMIC_ID_OFFSET)
         } else {
@@ -255,6 +256,7 @@ impl StringArena {
     }
 
     fn alloc_with_traits(&mut self, kind: StringKind, traits: key::Traits) -> StringId {
+        let has_children = kind.has_children();
         let bytes = payload_bytes(&kind);
         let has_fallback = self.unswept.is_some();
         let unswept = &mut self.unswept;
@@ -272,6 +274,9 @@ impl StringArena {
                 }
             },
         );
+        if self.compound.contains(raw) != has_children {
+            self.note_compound(raw, has_children);
+        }
         if self.dynamic.has_grown() {
             self.call_limit = 0;
         }
@@ -673,10 +678,17 @@ impl StringArena {
 
     fn replace_kind(&mut self, id: StringId, kind: StringKind) {
         let ascii = self.kind_ascii(&kind);
+        let flat_has_children = kind.has_children();
         if let Some(mut data) = self.get_mut(id) {
             data.kind = kind;
             data.hash = 0;
             data.traits = data.traits.with_ascii(ascii);
+        }
+        if !self.compound.is_empty()
+            && !flat_has_children
+            && let Some(raw) = Self::raw(id)
+        {
+            self.compound.remove(raw);
         }
     }
 
@@ -850,6 +862,9 @@ impl StringArena {
     #[cfg(test)]
     pub(crate) fn free_dynamic(&mut self, id: StringId) {
         if let Some(raw) = Self::raw(id) {
+            if !self.compound.is_empty() {
+                self.compound.remove(raw);
+            }
             if let Some(StringKind::Slice { parent, start, .. }) =
                 self.dynamic.free_raw(raw).map(|data| data.kind)
             {

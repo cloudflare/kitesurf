@@ -69,6 +69,8 @@ impl Heap {
     pub(crate) fn trim(&mut self, at_once: bool) {
         self.strings.dynamic.trim_preserving_young(at_once);
         for_other_arenas!(self, |arena| arena.trim(at_once));
+        self.strings.trim_compound();
+        self.elements.trim_has_values();
         self.trim_pages(at_once);
         self.spare_lists.trim();
         self.external.trim();

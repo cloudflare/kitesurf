@@ -84,6 +84,14 @@ impl ViewCache {
 /// also stops short tokens from evicting the long subject they were cut from.
 const CACHED_LENGTH: usize = 128;
 
+impl super::StringKind {
+    #[inline(always)]
+    pub(crate) fn has_children(&self) -> bool {
+        matches!(self, Self::Rope { .. })
+            || matches!(self, Self::Slice { parent, .. } if parent.is_gc_managed())
+    }
+}
+
 impl StringArena {
     /// Builds a zero-allocation placeholder string arena for the static VM swap slot.
     /// Avoids allocating sentinel slots inside `dynamic` while the slot sits idle.
@@ -91,6 +99,7 @@ impl StringArena {
     pub(crate) fn empty_placeholder() -> Self {
         Self {
             dynamic: crate::heap::Arena::empty_placeholder(),
+            compound: crate::heap::bits::BitSet::default(),
             shared: Vec::new(),
             view: ViewCache::default(),
             literals: rustc_hash::FxHashMap::default(),
@@ -150,6 +159,52 @@ impl StringArena {
         }
         let sweep = self.unswept.take().expect("active sweep");
         (spent, Some(self.dynamic.finish_sweep(*sweep)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_compound(&mut self, raw: u32, has_children: bool) {
+        if has_children {
+            self.compound.set_bit(raw);
+        } else {
+            self.compound.remove(raw);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn raw_id(id: StringId) -> Option<u32> {
+        Self::raw(id)
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_parts(&mut self) -> (&mut [u64], &[u64]) {
+        (self.dynamic.clean_words_mut(), self.compound.words())
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_flat_if_simple(&mut self, id: StringId) -> bool {
+        let Some(slot) = Self::raw(id) else {
+            return true;
+        };
+        let Some(word) = self.dynamic.clean_words_mut().get_mut((slot >> 6) as usize) else {
+            return true;
+        };
+        let prev = *word;
+        let bit = 1u64 << (slot & 63);
+        if prev & bit != 0 {
+            return true;
+        }
+        if !self.compound.is_empty() && self.compound.contains(slot) {
+            return false;
+        }
+        *word = prev | bit;
+        true
+    }
+
+    pub(crate) fn trim_compound(&mut self) {
+        if !self.compound.is_empty() {
+            self.compound.truncate(self.dynamic.slots_len() as usize);
+        }
     }
 
     fn stored(&mut self, id: StringId) -> Stored<'_> {

@@ -101,6 +101,21 @@ impl Heap {
         OverflowId::from_raw((cell[1] >> 32) as u32)
     }
 
+    #[inline(always)]
+    pub(crate) fn overflow_granule_range(
+        page_class: &[u8],
+        aux: u32,
+    ) -> Option<core::ops::Range<usize>> {
+        if aux == 0 {
+            return None;
+        }
+        let start = (aux >> 4) as usize;
+        if page_class.get(start >> PAGE_SHIFT) != Some(&PAGE_OF_BUFFERS) {
+            return None;
+        }
+        Some(start..start + granules_of((aux & 15) as usize))
+    }
+
     /// Reads value number `index` of those that `id` has outside its cell. An object always has
     /// a buffer with room for every property of its shape, so this only checks it in tests.
     #[inline(always)]
