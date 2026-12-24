@@ -112,6 +112,20 @@ pub struct LayoutCtx<'a> {
     pub(crate) reads_room: bool,
 }
 
+/// Resolve a deferred transform and store the transform and perspective of a fragment.
+#[inline(never)]
+fn apply_transform_flags(fragments: &mut FragmentTree, style: &BoxStyle, frag_id: FragmentId) {
+    if let Some(fragment) = fragments.get(frag_id) {
+        style.resolve_deferred_transform(fragment.border_rect.width, fragment.border_rect.height);
+    }
+    if style.display.is_ruby_part() {
+        return;
+    }
+    let origin = style.transform_origin_pct();
+    fragments.set_transform(frag_id, style.transform(), origin);
+    fragments.set_perspective_transform(frag_id, style.transform_perspective(), origin);
+}
+
 impl<'a> LayoutCtx<'a> {
     /// Construct a layout context over an existing box tree and arenas.
     pub fn new(
@@ -700,54 +714,45 @@ impl<'a> LayoutCtx<'a> {
             return;
         };
         let style: &BoxStyle = self.boxes.style_by_id(node.style_id);
-        let fragment_size = self
-            .fragments
-            .get(frag_id)
-            .map(|fragment| (fragment.border_rect.width, fragment.border_rect.height));
-        if let Some((width, height)) = fragment_size {
-            style.resolve_deferred_transform(width, height);
-        }
-        self.fragments
-            .set_visibility_hidden(frag_id, style.visibility_hidden());
-        self.fragments
-            .set_pointer_events_none(frag_id, style.pointer_events_none());
-        self.fragments
-            .set_skips_contents(frag_id, style.skips_contents());
+        let node_id = node.node_id;
+        let kind = node.kind;
         // Transforms have no effect on an inline box, and the parts of a ruby are inline boxes.
-        if !style.display.is_ruby_part() {
-            self.fragments
-                .set_transform(frag_id, style.transform(), style.transform_origin_pct());
-            self.fragments.set_perspective_transform(
-                frag_id,
-                style.transform_perspective(),
-                style.transform_origin_pct(),
-            );
+        if style.has_transform() {
+            apply_transform_flags(self.fragments, style, frag_id);
+        } else if !style.display.is_ruby_part() {
+            if self.fragments.has_transforms() {
+                self.fragments.set_transform(frag_id, None, [0.5, 0.5]);
+            }
+            if self.fragments.has_perspective() {
+                self.fragments.set_perspective_transform(frag_id, None, [0.5, 0.5]);
+            }
         }
         let mut is_root_element = false;
         let mut is_body = false;
-        if let (Some(node_id), Some(doc)) = (node.node_id, self.doc) {
+        if let (Some(node_id), Some(doc)) = (node_id, self.doc) {
             if let Some(el) = doc.element(node_id) {
                 let name: &str = &el.local_name;
                 is_root_element = name == "html";
                 is_body = name == "body";
             }
         }
-        self.fragments.set_offset_root(
-            frag_id,
-            style.position == PositionKind::Fixed || is_root_element || is_body,
+        let fixed = style.position == PositionKind::Fixed;
+        let offset_root = fixed || is_root_element || is_body;
+        let table_part = matches!(
+            kind,
+            BoxKind::TableCell | BoxKind::Table | BoxKind::TableRow
         );
-        self.fragments.set_is_body(frag_id, is_body);
-        self.fragments.set_table_part(
-            frag_id,
-            matches!(
-                node.kind,
-                BoxKind::TableCell | BoxKind::Table | BoxKind::TableRow
-            ),
-        );
-        self.fragments
-            .set_fixed_position(frag_id, style.position == PositionKind::Fixed);
-        self.fragments
-            .set_inline_level(frag_id, is_inline_level_box(node.kind, style.display));
+        let inline_level = is_inline_level_box(kind, style.display);
+        if let Some(fragment) = self.fragments.get_mut(frag_id) {
+            fragment.set_visibility_hidden(style.visibility_hidden());
+            fragment.set_pointer_events_none(style.pointer_events_none());
+            fragment.set_skips_contents(style.skips_contents());
+            fragment.set_offset_root(offset_root);
+            fragment.set_is_body(is_body);
+            fragment.set_table_part(table_part);
+            fragment.set_fixed_position(fixed);
+            fragment.set_inline_level(inline_level);
+        }
     }
 
     /// What to check before the layout of `root` is reused. A float in it only matters if it grew
