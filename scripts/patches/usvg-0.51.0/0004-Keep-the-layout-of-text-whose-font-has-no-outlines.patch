@@ -8,27 +8,968 @@ something has to draw them. Converting text to paths failed until then
 and dropped the text, so a script that measures a label right after it
 adds it would have read zero. Such text keeps its layout and an empty
 group of paths, so it draws nothing, as before.
+Also shrink the usvg parser and text layout code: share the attribute lookup and
+template href resolution, keep large Clone impls out of line, and stop monomorphizing
+font variations and PNG decoding per caller.
 ---
- src/text/mod.rs | 7 +++++--
- 1 file changed, 5 insertions(+), 2 deletions(-)
-
+diff --git a/src/parser/converter.rs b/src/parser/converter.rs
+index 2cf5330..998cbdf 100644
+--- a/src/parser/converter.rs
++++ b/src/parser/converter.rs
+@@ -81,88 +81,72 @@ impl<'a> Cache<'a> {
+         }
+     }
+ 
+-    // TODO: macros?
+-    pub(crate) fn gen_linear_gradient_id(&mut self) -> NonEmptyString {
++    fn gen_id(&mut self, kind: GenId) -> NonEmptyString {
++        let doc = self.svg_doc;
++        let (index, prefix) = match kind {
++            GenId::LinearGradient => (&mut self.linear_gradient_index, "linearGradient"),
++            GenId::RadialGradient => (&mut self.radial_gradient_index, "radialGradient"),
++            GenId::Pattern => (&mut self.pattern_index, "pattern"),
++            GenId::ClipPath => (&mut self.clip_path_index, "clipPath"),
++            GenId::TextPath => (&mut self.text_path_index, "textPathPath"),
++            GenId::Mask => (&mut self.mask_index, "mask"),
++            GenId::Filter => (&mut self.filter_index, "filter"),
++            GenId::Image => (&mut self.image_index, "image"),
++        };
+         loop {
+-            self.linear_gradient_index += 1;
+-            let new_id = format!("linearGradient{}", self.linear_gradient_index);
+-            if self.svg_doc.element_by_id(&new_id).is_none() {
++            *index += 1;
++            let new_id = format!("{prefix}{}", *index);
++            if doc.element_by_id(&new_id).is_none() {
+                 return NonEmptyString::new(new_id).unwrap();
+             }
+         }
+     }
+ 
++    pub(crate) fn gen_linear_gradient_id(&mut self) -> NonEmptyString {
++        self.gen_id(GenId::LinearGradient)
++    }
++
+     pub(crate) fn gen_radial_gradient_id(&mut self) -> NonEmptyString {
+-        loop {
+-            self.radial_gradient_index += 1;
+-            let new_id = format!("radialGradient{}", self.radial_gradient_index);
+-            if self.svg_doc.element_by_id(&new_id).is_none() {
+-                return NonEmptyString::new(new_id).unwrap();
+-            }
+-        }
++        self.gen_id(GenId::RadialGradient)
+     }
+ 
+     pub(crate) fn gen_pattern_id(&mut self) -> NonEmptyString {
+-        loop {
+-            self.pattern_index += 1;
+-            let new_id = format!("pattern{}", self.pattern_index);
+-            if self.svg_doc.element_by_id(&new_id).is_none() {
+-                return NonEmptyString::new(new_id).unwrap();
+-            }
+-        }
++        self.gen_id(GenId::Pattern)
+     }
+ 
+     pub(crate) fn gen_clip_path_id(&mut self) -> NonEmptyString {
+-        loop {
+-            self.clip_path_index += 1;
+-            let new_id = format!("clipPath{}", self.clip_path_index);
+-            if self.svg_doc.element_by_id(&new_id).is_none() {
+-                return NonEmptyString::new(new_id).unwrap();
+-            }
+-        }
++        self.gen_id(GenId::ClipPath)
+     }
+ 
+     pub(crate) fn gen_text_path_id(&mut self) -> NonEmptyString {
+-        loop {
+-            self.text_path_index += 1;
+-            let new_id = format!("textPathPath{}", self.text_path_index);
+-            if self.svg_doc.element_by_id(&new_id).is_none() {
+-                return NonEmptyString::new(new_id).unwrap();
+-            }
+-        }
++        self.gen_id(GenId::TextPath)
+     }
+ 
+     pub(crate) fn gen_mask_id(&mut self) -> NonEmptyString {
+-        loop {
+-            self.mask_index += 1;
+-            let new_id = format!("mask{}", self.mask_index);
+-            if self.svg_doc.element_by_id(&new_id).is_none() {
+-                return NonEmptyString::new(new_id).unwrap();
+-            }
+-        }
++        self.gen_id(GenId::Mask)
+     }
+ 
+     pub(crate) fn gen_filter_id(&mut self) -> NonEmptyString {
+-        loop {
+-            self.filter_index += 1;
+-            let new_id = format!("filter{}", self.filter_index);
+-            if self.svg_doc.element_by_id(&new_id).is_none() {
+-                return NonEmptyString::new(new_id).unwrap();
+-            }
+-        }
++        self.gen_id(GenId::Filter)
+     }
+ 
+     pub(crate) fn gen_image_id(&mut self) -> NonEmptyString {
+-        loop {
+-            self.image_index += 1;
+-            let new_id = format!("image{}", self.image_index);
+-            if self.svg_doc.element_by_id(&new_id).is_none() {
+-                return NonEmptyString::new(new_id).unwrap();
+-            }
+-        }
++        self.gen_id(GenId::Image)
+     }
+ }
+ 
++#[derive(Clone, Copy)]
++enum GenId {
++    LinearGradient,
++    RadialGradient,
++    Pattern,
++    ClipPath,
++    TextPath,
++    Mask,
++    Filter,
++    Image,
++}
++
+ /// ASCII-case-insensitive "calc(" prefix test over bytes, immune to the
+ /// UTF-8 boundary panic a `&str[..5]` slice hits on multibyte input.
+ pub(crate) fn starts_with_calc(raw: &str) -> bool {
+diff --git a/src/parser/paint_server.rs b/src/parser/paint_server.rs
+index a515d8b..e4c02b2 100644
+--- a/src/parser/paint_server.rs
++++ b/src/parser/paint_server.rs
+@@ -430,100 +430,21 @@ fn resolve_attr<'a, 'input: 'a, T: FromValue<'a, 'input>>(
+         return node;
+     }
+ 
+-    match node.tag_name().unwrap() {
+-        EId::LinearGradient => resolve_lg_attr::<T>(node, name),
+-        EId::RadialGradient => resolve_rg_attr::<T>(node, name),
+-        EId::Pattern => resolve_pattern_attr::<T>(node, name),
+-        EId::Filter => resolve_filter_attr::<T>(node, name),
+-        _ => node,
+-    }
+-}
+-
+-fn resolve_lg_attr<'a, 'input: 'a, T: FromValue<'a, 'input>>(
+-    node: SvgNode<'a, 'input>,
+-    name: AId,
+-) -> SvgNode<'a, 'input> {
+-    for link in node.href_iter() {
+-        let tag_name = match link.tag_name() {
+-            Some(v) => v,
+-            None => return node,
+-        };
+-
+-        match (name, tag_name) {
+-            // Coordinates can be resolved only from
+-            // ref element with the same type.
+-              (AId::X1, EId::LinearGradient)
+-            | (AId::Y1, EId::LinearGradient)
+-            | (AId::X2, EId::LinearGradient)
+-            | (AId::Y2, EId::LinearGradient)
+-            // Other attributes can be resolved
+-            // from any kind of gradient.
+-            | (AId::GradientUnits, EId::LinearGradient)
+-            | (AId::GradientUnits, EId::RadialGradient)
+-            | (AId::SpreadMethod, EId::LinearGradient)
+-            | (AId::SpreadMethod, EId::RadialGradient)
+-            | (AId::GradientTransform, EId::LinearGradient)
+-            | (AId::GradientTransform, EId::RadialGradient) => {
+-                if link.try_attribute::<T>(name).is_some() {
+-                    return link;
+-                }
+-            }
+-            _ => break,
+-        }
+-    }
+-
+-    node
+-}
+-
+-fn resolve_rg_attr<'a, 'input: 'a, T: FromValue<'a, 'input>>(
+-    node: SvgNode<'a, 'input>,
+-    name: AId,
+-) -> SvgNode<'a, 'input> {
+-    for link in node.href_iter() {
+-        let tag_name = match link.tag_name() {
+-            Some(v) => v,
+-            None => return node,
+-        };
+-
+-        match (name, tag_name) {
+-            // Coordinates can be resolved only from
+-            // ref element with the same type.
+-              (AId::Cx, EId::RadialGradient)
+-            | (AId::Cy, EId::RadialGradient)
+-            | (AId::R,  EId::RadialGradient)
+-            | (AId::Fx, EId::RadialGradient)
+-            | (AId::Fy, EId::RadialGradient)
+-            | (AId::Fr, EId::RadialGradient)
+-            // Other attributes can be resolved
+-            // from any kind of gradient.
+-            | (AId::GradientUnits, EId::LinearGradient)
+-            | (AId::GradientUnits, EId::RadialGradient)
+-            | (AId::SpreadMethod, EId::LinearGradient)
+-            | (AId::SpreadMethod, EId::RadialGradient)
+-            | (AId::GradientTransform, EId::LinearGradient)
+-            | (AId::GradientTransform, EId::RadialGradient) => {
+-                if link.try_attribute::<T>(name).is_some() {
+-                    return link;
+-                }
+-            }
+-            _ => break,
+-        }
+-    }
+-
+-    node
+-}
++    let allowed: fn(AId, EId) -> bool = match node.tag_name().unwrap() {
++        EId::LinearGradient => linear_attr_allowed,
++        EId::RadialGradient => radial_attr_allowed,
++        EId::Pattern => pattern_attr_allowed,
++        EId::Filter => filter_attr_allowed,
++        _ => return node,
++    };
+ 
+-fn resolve_pattern_attr<'a, 'input: 'a, T: FromValue<'a, 'input>>(
+-    node: SvgNode<'a, 'input>,
+-    name: AId,
+-) -> SvgNode<'a, 'input> {
+     for link in node.href_iter() {
+         let tag_name = match link.tag_name() {
+             Some(v) => v,
+             None => return node,
+         };
+ 
+-        if tag_name != EId::Pattern {
++        if !allowed(name, tag_name) {
+             break;
+         }
+ 
+@@ -535,26 +456,38 @@ fn resolve_pattern_attr<'a, 'input: 'a, T: FromValue<'a, 'input>>(
+     node
+ }
+ 
+-fn resolve_filter_attr<'a, 'input: 'a, T: FromValue<'a, 'input>>(
+-    node: SvgNode<'a, 'input>,
+-    aid: AId,
+-) -> SvgNode<'a, 'input> {
+-    for link in node.href_iter() {
+-        let tag_name = match link.tag_name() {
+-            Some(v) => v,
+-            None => return node,
+-        };
++fn linear_attr_allowed(name: AId, tag: EId) -> bool {
++    matches!(
++        (name, tag),
++        // Coordinates can be resolved only from a reference of the same kind.
++        (AId::X1 | AId::Y1 | AId::X2 | AId::Y2, EId::LinearGradient)
++            // Other attributes can be resolved from any kind of gradient.
++            | (
++                AId::GradientUnits | AId::SpreadMethod | AId::GradientTransform,
++                EId::LinearGradient | EId::RadialGradient
++            )
++    )
++}
+ 
+-        if tag_name != EId::Filter {
+-            break;
+-        }
++fn radial_attr_allowed(name: AId, tag: EId) -> bool {
++    matches!(
++        (name, tag),
++        (
++            AId::Cx | AId::Cy | AId::R | AId::Fx | AId::Fy | AId::Fr,
++            EId::RadialGradient
++        ) | (
++            AId::GradientUnits | AId::SpreadMethod | AId::GradientTransform,
++            EId::LinearGradient | EId::RadialGradient
++        )
++    )
++}
+ 
+-        if link.try_attribute::<T>(aid).is_some() {
+-            return link;
+-        }
+-    }
++fn pattern_attr_allowed(_: AId, tag: EId) -> bool {
++    tag == EId::Pattern
++}
+ 
+-    node
++fn filter_attr_allowed(_: AId, tag: EId) -> bool {
++    tag == EId::Filter
+ }
+ 
+ fn stops_to_color(stops: &[Stop]) -> Option<ServerOrColor> {
+diff --git a/src/parser/svgtree/mod.rs b/src/parser/svgtree/mod.rs
+index a971a70..8f97958 100644
+--- a/src/parser/svgtree/mod.rs
++++ b/src/parser/svgtree/mod.rs
+@@ -280,36 +280,11 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
+ 
+     /// Returns an attribute value.
+     pub fn attribute<T: FromValue<'a, 'input>>(&self, aid: AId) -> Option<T> {
+-        if self.has_circular_reference(aid) {
+-            return None;
+-        }
+-
+-        self.attribute_impl(aid)
++        let value = self.attribute_str(aid, true)?;
++        self.parse_attribute(aid, value)
+     }
+ 
+-    fn attribute_impl<T: FromValue<'a, 'input>>(&self, aid: AId) -> Option<T> {
+-        let value = self
+-            .attributes()
+-            .iter()
+-            .find(|a| a.name == aid)
+-            .map(|a| a.value.as_str())?;
+-        // These AId have an initial value of none
+-        let is_possible_none = matches!(
+-            aid,
+-            AId::Mask
+-                | AId::MarkerStart
+-                | AId::MarkerMid
+-                | AId::MarkerEnd
+-                | AId::ClipPath
+-                | AId::Filter
+-                | AId::FontSizeAdjust
+-                | AId::TextDecoration
+-                | AId::Stroke
+-                | AId::StrokeDasharray
+-        );
+-        if is_possible_none && value == "none" {
+-            return None;
+-        }
++    fn parse_attribute<T: FromValue<'a, 'input>>(&self, aid: AId, value: &'a str) -> Option<T> {
+         match T::parse(*self, aid, value) {
+             Some(v) => Some(v),
+             None => {
+@@ -320,23 +295,41 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
+         }
+     }
+ 
+-    /// Returns an attribute value.
+-    ///
+-    /// Same as `SvgNode::attribute`, but doesn't show a warning.
+-    pub fn try_attribute<T: FromValue<'a, 'input>>(&self, aid: AId) -> Option<T> {
++    // Not inlined: keeps the lookup out of every generic attribute accessor.
++    #[inline(never)]
++    fn attribute_str(&self, aid: AId, skip_none: bool) -> Option<&'a str> {
+         if self.has_circular_reference(aid) {
+             return None;
+         }
+ 
++        self.lookup_attribute(aid, skip_none)
++    }
++
++    /// Looks up an attribute without parsing it. `skip_none` drops the AId values
++    /// whose initial value is `none`.
++    #[inline(never)]
++    fn lookup_attribute(&self, aid: AId, skip_none: bool) -> Option<&'a str> {
+         let value = self
+             .attributes()
+             .iter()
+             .find(|a| a.name == aid)
+             .map(|a| a.value.as_str())?;
++        if skip_none && is_possible_none(aid) && value == "none" {
++            return None;
++        }
++        Some(value)
++    }
++
++    /// Returns an attribute value.
++    ///
++    /// Same as `SvgNode::attribute`, but doesn't show a warning.
++    pub fn try_attribute<T: FromValue<'a, 'input>>(&self, aid: AId) -> Option<T> {
++        let value = self.attribute_str(aid, false)?;
+         T::parse(*self, aid, value)
+     }
+ 
+-    #[inline]
++    // Not inlined: keeps the hash lookup out of every generic attribute accessor.
++    #[inline(never)]
+     fn has_circular_reference(&self, aid: AId) -> bool {
+         self.doc.circular_references.contains(&(self.id, aid))
+     }
+@@ -382,7 +375,9 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
+ 
+         // A circular reference on the declaring element doesn't apply to the ones inheriting it,
+         // which are checked on their own.
+-        self.find_attribute_impl(aid)?.attribute_impl(aid)
++        let node = self.find_attribute_impl(aid)?;
++        let value = node.lookup_attribute(aid, true)?;
++        node.parse_attribute(aid, value)
+     }
+ 
+     fn find_attribute_impl(&self, aid: AId) -> Option<SvgNode<'a, 'input>> {
+@@ -923,6 +918,23 @@ fn is_non_inheritable(id: AId) -> bool {
+     )
+ }
+ 
++/// AId values that have an initial value of `none`, so an explicit `none` reads as absent.
++fn is_possible_none(aid: AId) -> bool {
++    matches!(
++        aid,
++        AId::Mask
++            | AId::MarkerStart
++            | AId::MarkerMid
++            | AId::MarkerEnd
++            | AId::ClipPath
++            | AId::Filter
++            | AId::FontSizeAdjust
++            | AId::TextDecoration
++            | AId::Stroke
++            | AId::StrokeDasharray
++    )
++}
++
+ // TODO: is there a way yo make it less ugly? Too many lifetimes.
+ /// A trait for parsing attribute values.
+ pub trait FromValue<'a, 'input: 'a>: Sized {
+diff --git a/src/parser/svgtree/parse.rs b/src/parser/svgtree/parse.rs
+index 0c9fba2..a7a6c07 100644
+--- a/src/parser/svgtree/parse.rs
++++ b/src/parser/svgtree/parse.rs
+@@ -3,7 +3,7 @@
+ 
+ use std::collections::{HashMap, HashSet};
+ 
+-use roxmltree::Error;
++use roxmltree::{Error, StringStorage};
+ use simplecss::Declaration;
+ use svgtypes::FontShorthand;
+ 
+@@ -305,7 +305,7 @@ pub(crate) fn parse_svg_element<'input>(
+         }
+     }
+ 
+-    let mut insert_attribute = |aid, value: roxmltree::StringStorage<'input>, important: bool| {
++    let mut insert_attribute = |aid: AId, value: StringStorage<'input>, important: bool| {
+         // Check that attribute already exists.
+         let idx = doc.attrs[attrs_start_idx..]
+             .iter_mut()
+@@ -394,17 +394,17 @@ pub(crate) fn parse_svg_element<'input>(
+ fn write_declarations<'a, 'input>(
+     text: &'a str,
+     storage: fn(&'a str) -> roxmltree::StringStorage<'input>,
+-    insert: &mut impl FnMut(AId, roxmltree::StringStorage<'input>, bool),
++    insert: &mut dyn FnMut(AId, roxmltree::StringStorage<'input>, bool),
+ ) {
+     for declaration in simplecss::DeclarationTokenizer::from(text) {
+-        write_declaration(&declaration, storage, insert);
++        write_declaration(&declaration, storage, &mut *insert);
+     }
+ }
+ 
+ fn write_declaration<'a, 'input>(
+     declaration: &Declaration<'a>,
+     storage: fn(&'a str) -> roxmltree::StringStorage<'input>,
+-    insert: &mut impl FnMut(AId, roxmltree::StringStorage<'input>, bool),
++    insert: &mut dyn FnMut(AId, roxmltree::StringStorage<'input>, bool),
+ ) {
+     // TODO: perform XML attribute normalization
+     let imp = declaration.important;
+@@ -907,7 +907,7 @@ fn references<'a, 'input: 'a>(node: SvgNode<'a, 'input>) -> Vec<Reference<'a, 'i
+ /// Those are only rendered where they are referenced, and resources are visited on their own.
+ fn for_each_content_descendant<'a, 'input: 'a>(
+     node: SvgNode<'a, 'input>,
+-    f: &mut impl FnMut(SvgNode<'a, 'input>),
++    f: &mut dyn FnMut(SvgNode<'a, 'input>),
+ ) {
+     for child in node.children() {
+         // A `use` stores a copy of the `symbol` it references as its child.
+@@ -916,7 +916,7 @@ fn for_each_content_descendant<'a, 'input: 'a>(
+             || (child.tag_name() == Some(EId::Symbol) && node.tag_name() != Some(EId::Use));
+         if !is_definition {
+             f(child);
+-            for_each_content_descendant(child, f);
++            for_each_content_descendant(child, &mut *f);
+         }
+     }
+ }
+diff --git a/src/parser/text.rs b/src/parser/text.rs
+index 1e96a6a..d7c5514 100644
+--- a/src/parser/text.rs
++++ b/src/parser/text.rs
+@@ -96,6 +96,18 @@ struct CharacterPosition {
+     dy: Option<f32>,
+ }
+ 
++impl CharacterPosition {
++    fn field_mut(&mut self, aid: AId) -> Option<&mut Option<f32>> {
++        match aid {
++            AId::X => Some(&mut self.x),
++            AId::Y => Some(&mut self.y),
++            AId::Dx => Some(&mut self.dx),
++            AId::Dy => Some(&mut self.dy),
++            _ => None,
++        }
++    }
++}
++
+ pub(crate) fn convert(
+     text_node: SvgNode,
+     state: &converter::State,
+@@ -306,14 +318,15 @@ fn collect_text_chunks_impl(
+         let mut is_new_span = true;
+         for c in child.text().chars() {
+             let char_len = c.len_utf8();
++            let pos = &pos_list[iter_state.chars_count];
+ 
+             // Create a new chunk if:
+             // - this is the first span (yes, position can be None)
+             // - text character has an absolute coordinate assigned to it (via x/y attribute)
+             // - `c` is the first char of the `textPath`
+             // - `c` is the first char after `textPath`
+-            let is_new_chunk = pos_list[iter_state.chars_count].x.is_some()
+-                || pos_list[iter_state.chars_count].y.is_some()
++            let is_new_chunk = pos.x.is_some()
++                || pos.y.is_some()
+                 || iter_state.split_chunk
+                 || iter_state.chunks.is_empty();
+ 
+@@ -327,8 +340,8 @@ fn collect_text_chunks_impl(
+                 span2.end = char_len;
+ 
+                 iter_state.chunks.push(TextChunk {
+-                    x: pos_list[iter_state.chars_count].x,
+-                    y: pos_list[iter_state.chars_count].y,
++                    x: pos.x,
++                    y: pos.y,
+                     anchor,
+                     spans: vec![span2],
+                     text_flow: iter_state.text_flow.clone(),
+@@ -731,23 +744,19 @@ fn resolve_positions_list(text_node: SvgNode, state: &converter::State) -> Vec<C
+             }
+ 
+             let child_chars = count_chars(child);
+-            macro_rules! push_list {
+-                ($aid:expr, $field:ident) => {
+-                    if let Some(num_list) = super::units::convert_list(child, $aid, state) {
+-                        // Note that we are using not the total count,
+-                        // but the amount of characters in the current `tspan` (with children).
+-                        let len = std::cmp::min(num_list.len(), child_chars);
+-                        for i in 0..len {
+-                            list[offset + i].$field = Some(num_list[i]);
+-                        }
+-                    }
++            for aid in [AId::X, AId::Y, AId::Dx, AId::Dy] {
++                let Some(num_list) = super::units::convert_list(child, aid, state) else {
++                    continue;
+                 };
++                // Note that we are using not the total count,
++                // but the amount of characters in the current `tspan` (with children).
++                let len = std::cmp::min(num_list.len(), child_chars);
++                for (i, num) in num_list[..len].iter().enumerate() {
++                    if let Some(field) = list[offset + i].field_mut(aid) {
++                        *field = Some(*num);
++                    }
++                }
+             }
+-
+-            push_list!(AId::X, x);
+-            push_list!(AId::Y, y);
+-            push_list!(AId::Dx, dx);
+-            push_list!(AId::Dy, dy);
+         } else if child.is_text() {
+             // Advance the offset.
+             offset += child.text().chars().count();
+@@ -844,11 +853,10 @@ fn resolve_decoration(
+ 
+ fn convert_baseline_shift(node: SvgNode, state: &converter::State) -> Vec<BaselineShift> {
+     let mut shift = Vec::new();
+-    let nodes: Vec<_> = node
++    for n in node
+         .ancestors()
+         .take_while(|n| n.tag_name() != Some(EId::Text))
+-        .collect();
+-    for n in nodes {
++    {
+         if let Some(len) = n.try_attribute::<Length>(AId::BaselineShift) {
+             if len.unit == LengthUnit::Percent {
+                 let n = super::units::resolve_font_size(n, state) * (len.number as f32 / 100.0);
+diff --git a/src/text/cache.rs b/src/text/cache.rs
+index c208dd2..5df90e8 100644
+--- a/src/text/cache.rs
++++ b/src/text/cache.rs
+@@ -88,7 +88,7 @@ impl FontCache {
+         &mut self,
+         key: FontKey,
+         glyph: GlyphId,
+-        variations: impl IntoIterator<Item = FontVariation>,
++        variations: FontVariations<'_>,
+     ) -> Option<tiny_skia_path::Path> {
+         let instance = self.get(key)?.instance(variations);
+         instance
+@@ -102,7 +102,7 @@ impl FontCache {
+         &mut self,
+         key: FontKey,
+         glyph: GlyphId,
+-        variations: impl IntoIterator<Item = FontVariation>,
++        variations: FontVariations<'_>,
+     ) -> Option<Tree> {
+         let loaded = self.get(key)?;
+         if loaded.font.color_glyphs().is_empty() {
+@@ -160,16 +160,13 @@ impl LoadedFont {
+         })
+     }
+ 
+-    pub(crate) fn instance(
+-        &mut self,
+-        variations: impl IntoIterator<Item = FontVariation>,
+-    ) -> &mut FontInstance {
++    pub(crate) fn instance(&mut self, variations: FontVariations<'_>) -> &mut FontInstance {
+         let key = &mut self.instance_key;
+         key.clear();
+         key.extend(
+             self.font
+                 .axes()
+-                .filter(variations.into_iter().map(to_skrifa_variation))
++                .filter(variations.iter().map(to_skrifa_variation))
+                 .map(|v| FontVariation::new(v.tag.to_be_bytes(), v.value)),
+         );
+ 
+@@ -200,17 +197,38 @@ fn to_skrifa_variation(v: FontVariation) -> Variation {
+     Variation::new(Tag::from_be_bytes(v.tag), v.value)
+ }
+ 
+-/// Adds the `opsz` value that `font-optical-sizing: auto` implies, like browsers do.
+-///
+-/// It comes first, so that an `opsz` in `variations` overrides it.
+-pub(crate) fn with_optical_sizing(
+-    variations: &[FontVariation],
+-    optical_sizing: FontOpticalSizing,
+-    font_size: f32,
+-) -> impl Iterator<Item = FontVariation> + Clone + '_ {
+-    let auto_opsz = (optical_sizing == FontOpticalSizing::Auto)
+-        .then(|| FontVariation::new(*b"opsz", font_size));
+-    auto_opsz.into_iter().chain(variations.iter().copied())
++/// The `opsz` value that `font-optical-sizing: auto` implies, followed by the
++/// element's own variations, so that an `opsz` in `variations` overrides it.
++#[derive(Clone, Copy)]
++pub(crate) struct FontVariations<'a> {
++    opsz: Option<FontVariation>,
++    rest: &'a [FontVariation],
++}
++
++impl<'a> FontVariations<'a> {
++    pub(crate) fn new(
++        variations: &'a [FontVariation],
++        optical_sizing: FontOpticalSizing,
++        font_size: f32,
++    ) -> Self {
++        let opsz = (optical_sizing == FontOpticalSizing::Auto)
++            .then(|| FontVariation::new(*b"opsz", font_size));
++        Self {
++            opsz,
++            rest: variations,
++        }
++    }
++
++    pub(crate) fn plain(variations: &'a [FontVariation]) -> Self {
++        Self {
++            opsz: None,
++            rest: variations,
++        }
++    }
++
++    fn iter(self) -> impl Iterator<Item = FontVariation> + Clone {
++        self.opsz.into_iter().chain(self.rest.iter().copied())
++    }
+ }
+ 
+ #[derive(Default)]
+diff --git a/src/text/flatten.rs b/src/text/flatten.rs
+index 1962f38..9c0c278 100644
+--- a/src/text/flatten.rs
++++ b/src/text/flatten.rs
+@@ -6,7 +6,7 @@ use std::sync::Arc;
+ 
+ use tiny_skia_path::{NonZeroRect, Transform};
+ 
+-use crate::text::cache::{FontCache, with_optical_sizing};
++use crate::text::cache::{FontCache, FontVariations};
+ use crate::*;
+ 
+ fn resolve_rendering_mode(text: &Text) -> ShapeRendering {
+@@ -48,13 +48,10 @@ pub(crate) fn flatten(text: &mut Text, fonts: &mut FontCache) -> Option<(Group,
+     let rendering_mode = resolve_rendering_mode(text);
+ 
+     for span in &text.layouted {
+-        if let Some(path) = span.overline.as_ref() {
+-            let mut path = path.clone();
+-            path.rendering_mode = rendering_mode;
+-            new_children.push(Node::Path(path));
+-        }
+-
+-        if let Some(path) = span.underline.as_ref() {
++        for path in [span.overline.as_ref(), span.underline.as_ref()]
++            .into_iter()
++            .flatten()
++        {
+             let mut path = path.clone();
+             path.rendering_mode = rendering_mode;
+             new_children.push(Node::Path(path));
+@@ -68,7 +65,7 @@ pub(crate) fn flatten(text: &mut Text, fonts: &mut FontCache) -> Option<(Group,
+         // with just outlines (which is the most common case).
+         let mut span_builder = tiny_skia_path::PathBuilder::new();
+ 
+-        let variations = with_optical_sizing(
++        let variations = FontVariations::new(
+             &span.variations,
+             span.font_optical_sizing,
+             span.font_size.get(),
+@@ -76,7 +73,7 @@ pub(crate) fn flatten(text: &mut Text, fonts: &mut FontCache) -> Option<(Group,
+ 
+         for glyph in &span.positioned_glyphs {
+             // A (best-effort conversion of a) COLR glyph.
+-            if let Some(tree) = fonts.colr(glyph.font, glyph.id, variations.clone()) {
++            if let Some(tree) = fonts.colr(glyph.font, glyph.id, variations) {
+                 let mut group = Group {
+                     transform: glyph.colr_transform(),
+                     ..Group::empty()
+@@ -136,7 +133,7 @@ pub(crate) fn flatten(text: &mut Text, fonts: &mut FontCache) -> Option<(Group,
+ 
+                 new_children.push(Node::Group(Box::new(group)));
+             } else {
+-                let outline = fonts.outline(glyph.font, glyph.id, variations.clone());
++                let outline = fonts.outline(glyph.font, glyph.id, variations);
+ 
+                 if let Some(outline) = outline.and_then(|p| p.transform(glyph.outline_transform()))
+                 {
+@@ -160,15 +157,12 @@ pub(crate) fn flatten(text: &mut Text, fonts: &mut FontCache) -> Option<(Group,
+         }
+     }
+ 
+-    let mut group = Group {
++    let group = Group {
+         id: text.id.clone(),
++        children: new_children,
+         ..Group::empty()
+     };
+ 
+-    for child in new_children {
+-        group.children.push(child);
+-    }
+-
+     let stroke_bbox = group.stroke_bounding_box()?.to_non_zero_rect()?;
+     Some((group, stroke_bbox))
+ }
+diff --git a/src/text/layout.rs b/src/text/layout.rs
+index 4b7cf97..e467685 100644
+--- a/src/text/layout.rs
++++ b/src/text/layout.rs
+@@ -11,7 +11,7 @@ use strict_num::NonZeroPositiveF32;
+ use tiny_skia_path::{NonZeroRect, Transform};
+ use unicode_script::UnicodeScript;
+ 
+-use super::cache::{FontCache, FontInstance, with_optical_sizing};
++use super::cache::{FontCache, FontInstance, FontVariations};
+ use crate::tree::{BBox, IsValidLength};
+ use crate::{
+     AlignmentBaseline, ApproxZeroUlps, BaselineShift, DominantBaseline, Fill, FillRule, Font,
+@@ -350,24 +350,22 @@ pub(crate) fn layout_text(
+             if let Some((span_fragments, span_bbox)) = convert_span(span, &clusters, span_ts) {
+                 bbox = bbox.expand(span_bbox);
+ 
+-                let positioned_glyphs = span_fragments
+-                    .into_iter()
+-                    .flat_map(|mut gc| {
+-                        let cluster_ts = gc.transform();
+-                        let cell = ClusterCell {
+-                            first_char: char_offset + gc.byte_idx.code_point_at(&chunk.text),
+-                            advance: gc.advance,
+-                            ascent: gc.ascent,
+-                            descent: gc.descent,
+-                        };
+-                        gc.glyphs.iter_mut().for_each(|pg| {
+-                            pg.cluster_ts = cluster_ts;
+-                            pg.span_ts = span_ts;
+-                            pg.cell = cell;
+-                        });
+-                        gc.glyphs
+-                    })
+-                    .collect();
++                let mut positioned_glyphs = Vec::new();
++                for mut gc in span_fragments {
++                    let cluster_ts = gc.transform();
++                    let cell = ClusterCell {
++                        first_char: char_offset + gc.byte_idx.code_point_at(&chunk.text),
++                        advance: gc.advance,
++                        ascent: gc.ascent,
++                        descent: gc.descent,
++                    };
++                    for pg in &mut gc.glyphs {
++                        pg.cluster_ts = cluster_ts;
++                        pg.span_ts = span_ts;
++                        pg.cell = cell;
++                    }
++                    positioned_glyphs.extend(gc.glyphs);
++                }
+ 
+                 spans.push(Span {
+                     fill,
+@@ -402,6 +400,7 @@ pub(crate) fn layout_text(
+     Some((spans, bbox))
+ }
+ 
++#[inline(never)]
+ fn convert_span(
+     span: &TextSpan,
+     clusters: &[GlyphCluster],
+@@ -439,6 +438,7 @@ fn convert_span(
+     Some((span_clusters, bbox))
+ }
+ 
++#[inline(never)]
+ fn collect_decoration_spans(span: &TextSpan, clusters: &[GlyphCluster]) -> Vec<DecorationSpan> {
+     let mut spans = Vec::new();
+ 
+@@ -536,6 +536,7 @@ pub(crate) struct DecorationSpan {
+ /// Mainly sets the `transform` property.
+ ///
+ /// Returns the last text position. The next text chunk should start from that position.
++#[inline(never)]
+ fn resolve_clusters_positions(
+     text: &Text,
+     chunk: &TextChunk,
+@@ -587,6 +588,7 @@ fn resolve_relative_shifts(
+     (shifts, logical_order)
+ }
+ 
++#[inline(never)]
+ fn resolve_clusters_positions_horizontal(
+     text: &Text,
+     chunk: &TextChunk,
+@@ -685,6 +687,7 @@ fn resolve_baseline_shift(baselines: &[BaselineShift], font: &ResolvedFont, font
+     shift
+ }
+ 
++#[inline(never)]
+ fn resolve_clusters_positions_path(
+     text: &Text,
+     chunk: &TextChunk,
+@@ -782,6 +785,7 @@ pub(crate) struct PathNormal {
+     pub(crate) angle: f32,
+ }
+ 
++#[inline(never)]
+ fn collect_normals(
+     text: &Text,
+     clusters: &[GlyphCluster],
+@@ -912,6 +916,7 @@ fn collect_normals(
+ ///
+ /// This function will do the BIDI reordering, text shaping and glyphs outlining,
+ /// but not the text layouting. So all clusters are in the 0x0 position.
++#[inline(never)]
+ fn process_chunk(
+     chunk: &TextChunk,
+     resolver: &dyn FontResolver,
+@@ -1033,6 +1038,7 @@ fn process_chunk(
+     clusters
+ }
+ 
++#[inline(never)]
+ fn apply_length_adjust(chunk: &TextChunk, clusters: &mut [GlyphCluster]) {
+     let is_horizontal = matches!(chunk.text_flow, TextFlow::Linear);
+ 
+@@ -1096,6 +1102,7 @@ fn apply_length_adjust(chunk: &TextChunk, clusters: &mut [GlyphCluster]) {
+ 
+ /// Rotates clusters according to
+ /// [Unicode Vertical_Orientation Property](https://www.unicode.org/reports/tr50/tr50-19.html).
++#[inline(never)]
+ fn apply_writing_mode(writing_mode: WritingMode, clusters: &mut [GlyphCluster]) {
+     if writing_mode != WritingMode::TopToBottom {
+         return;
+@@ -1133,6 +1140,7 @@ fn apply_writing_mode(writing_mode: WritingMode, clusters: &mut [GlyphCluster])
+ /// Applies the `letter-spacing` property to a text chunk clusters.
+ ///
+ /// [In the CSS spec](https://www.w3.org/TR/css-text-3/#letter-spacing-property).
++#[inline(never)]
+ fn apply_letter_spacing(chunk: &TextChunk, clusters: &mut [GlyphCluster]) {
+     // At least one span should have a non-zero spacing.
+     if !chunk
+@@ -1173,6 +1181,7 @@ fn apply_letter_spacing(chunk: &TextChunk, clusters: &mut [GlyphCluster]) {
+ /// Applies the `word-spacing` property to a text chunk clusters.
+ ///
+ /// [In the CSS spec](https://www.w3.org/TR/css-text-3/#propdef-word-spacing).
++#[inline(never)]
+ fn apply_word_spacing(chunk: &TextChunk, clusters: &mut [GlyphCluster]) {
+     // At least one span should have a non-zero spacing.
+     if !chunk
+@@ -1268,7 +1277,7 @@ fn resolve_font(
+ ) -> Option<ResolvedFont> {
+     let font = &fonts
+         .load(key, resolver)?
+-        .instance(variations.iter().copied())
++        .instance(FontVariations::plain(variations))
+         .font;
+     let metrics = font.metrics();
+ 
+@@ -1358,14 +1367,14 @@ pub(crate) fn shape_text(
+     fonts: &mut FontCache,
+ ) -> Vec<Glyph> {
+     let variations = &span_font.variations;
+-    let shaping_variations = with_optical_sizing(variations, font_optical_sizing, font_size);
++    let shaping_variations = FontVariations::new(variations, font_optical_sizing, font_size);
+ 
+     let mut glyphs = shape_text_with_font(
+         text,
+         font.clone(),
+         small_caps,
+         apply_kerning,
+-        shaping_variations.clone(),
++        shaping_variations,
+         fonts,
+     )
+     .unwrap_or_default();
+@@ -1399,7 +1408,7 @@ pub(crate) fn shape_text(
+                 fallback_font.clone(),
+                 small_caps,
+                 apply_kerning,
+-                shaping_variations.clone(),
++                shaping_variations,
+                 fonts,
+             )
+             .unwrap_or_default();
+@@ -1457,7 +1466,7 @@ fn shape_text_with_font(
+     font: Arc<ResolvedFont>,
+     small_caps: bool,
+     apply_kerning: bool,
+-    variations: impl IntoIterator<Item = crate::FontVariation>,
++    variations: FontVariations<'_>,
+     fonts: &mut FontCache,
+ ) -> Option<Vec<Glyph>> {
+     use harfrust::{Buffer, Feature, ShapePlan, ShapePlanKey, ShaperFont, Tag};
 diff --git a/src/text/mod.rs b/src/text/mod.rs
 index af90cf6..9853035 100644
 --- a/src/text/mod.rs
 +++ b/src/text/mod.rs
 @@ -3,7 +3,7 @@
-
+ 
  use std::sync::Arc;
-
+ 
 -use crate::{Cache, Font, Text};
 +use crate::{Cache, Font, Group, Text};
-
+ 
  pub(crate) mod cache;
  pub(crate) mod flatten;
 @@ -121,7 +121,10 @@ pub(crate) fn convert(
      text.bounding_box = bbox.to_rect();
      text.abs_bounding_box = bbox.transform(text.abs_transform)?.to_rect();
-
+ 
 -    let (group, stroke_bbox) = flatten::flatten(text, &mut cache.fonts)?;
 +    // A font can lack outlines, as one that was loaded for its metrics alone does. Its text shows
 +    // nothing, but it still has a size.
@@ -37,3 +978,113 @@ index af90cf6..9853035 100644
      text.flattened = Box::new(group);
      text.stroke_bounding_box = stroke_bbox.to_rect();
      text.abs_stroke_bounding_box = stroke_bbox.transform(text.abs_transform)?.to_rect();
+diff --git a/src/tree/mod.rs b/src/tree/mod.rs
+index b0ab590..ddb7b26 100644
+--- a/src/tree/mod.rs
++++ b/src/tree/mod.rs
+@@ -1065,7 +1065,7 @@ impl Node {
+ /// Those that left is just an indicator that a new canvas should be created.
+ ///
+ /// `g` element in SVG.
+-#[derive(Clone, Debug)]
++#[derive(Debug)]
+ pub struct Group {
+     pub(crate) id: String,
+     pub(crate) transform: Transform,
+@@ -1095,6 +1095,27 @@ pub(crate) struct GroupBoundingBoxes {
+     pub(crate) abs_layer_bounding_box: OnceLock<Option<NonZeroRect>>,
+ }
+ 
++// Not inlined: the derived impl was emitted again in every crate that cloned a tree.
++impl Clone for Group {
++    #[inline(never)]
++    fn clone(&self) -> Self {
++        Self {
++            id: self.id.clone(),
++            transform: self.transform,
++            abs_transform: self.abs_transform,
++            opacity: self.opacity,
++            blend_mode: self.blend_mode,
++            isolate: self.isolate,
++            clip_path: self.clip_path.clone(),
++            is_context_element: self.is_context_element,
++            mask: self.mask.clone(),
++            filters: self.filters.clone(),
++            bounding_boxes: self.bounding_boxes.clone(),
++            children: self.children.clone(),
++        }
++    }
++}
++
+ impl Group {
+     pub(crate) fn empty() -> Self {
+         Group {
+@@ -1338,7 +1359,7 @@ impl Default for PaintOrder {
+ }
+ 
+ /// A path element.
+-#[derive(Clone, Debug)]
++#[derive(Debug)]
+ pub struct Path {
+     pub(crate) id: Box<str>,
+     pub(crate) visible: bool,
+@@ -1360,6 +1381,24 @@ pub(crate) struct PathBoundingBoxes {
+     abs_stroke_bounding_box: OnceLock<Option<Rect>>,
+ }
+ 
++// Not inlined: `Box<Path>` cloned an inlined copy of this in each caller.
++impl Clone for Path {
++    #[inline(never)]
++    fn clone(&self) -> Self {
++        Self {
++            id: self.id.clone(),
++            visible: self.visible,
++            fill: self.fill.clone(),
++            stroke: self.stroke.clone(),
++            paint_order: self.paint_order,
++            rendering_mode: self.rendering_mode,
++            data: self.data.clone(),
++            abs_transform: self.abs_transform,
++            bounding_boxes: self.bounding_boxes.clone(),
++        }
++    }
++}
++
+ impl Path {
+     pub(crate) fn new_simple(data: Arc<tiny_skia_path::Path>) -> Self {
+         Self::new(
+@@ -1666,7 +1705,7 @@ impl Image {
+ 
+ /// A nodes tree container.
+ #[allow(missing_debug_implementations)]
+-#[derive(Clone, Debug)]
++#[derive(Debug)]
+ pub struct Tree {
+     pub(crate) size: Size,
+     pub(crate) root: Group,
+@@ -1680,6 +1719,25 @@ pub struct Tree {
+     pub(crate) fonts: std::collections::HashMap<crate::FontKey, crate::FontData>,
+ }
+ 
++// Not inlined: the derived impl was emitted again in every crate that cloned a tree.
++impl Clone for Tree {
++    #[inline(never)]
++    fn clone(&self) -> Self {
++        Self {
++            size: self.size,
++            root: self.root.clone(),
++            linear_gradients: self.linear_gradients.clone(),
++            radial_gradients: self.radial_gradients.clone(),
++            patterns: self.patterns.clone(),
++            clip_paths: self.clip_paths.clone(),
++            masks: self.masks.clone(),
++            filters: self.filters.clone(),
++            #[cfg(feature = "text")]
++            fonts: self.fonts.clone(),
++        }
++    }
++}
++
+ impl Tree {
+     /// Image size.
+     ///

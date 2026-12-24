@@ -8,10 +8,78 @@ around its own backdrop-filter. That layer is still empty when the backdrop is
 recorded, so it must not become the backdrop root; otherwise the backdrop
 samples the empty layer instead of the page behind it and the filter applies to
 the element alone.
+Also type-erase the reader in Pixmap::from_png so the PNG decoder monomorphizes once.
 ---
- src/record.rs | 10 +++-------
- 1 file changed, 3 insertions(+), 7 deletions(-)
-
+diff --git a/src/pixmap.rs b/src/pixmap.rs
+index 57da2ab..3918fab 100644
+--- a/src/pixmap.rs
++++ b/src/pixmap.rs
+@@ -6,7 +6,7 @@
+ use alloc::vec;
+ use alloc::vec::Vec;
+ #[cfg(feature = "png")]
+-use std::io::{BufRead, Seek};
++use std::io::{BufRead, Read, Seek, SeekFrom};
+ 
+ use crate::fearless_simd::{Level, dispatch, mask8x16, prelude::*, u8x16, u8x32, u8x64, u16x16};
+ use crate::peniko::{ImageAlphaType, color::PremulRgba8};
+@@ -91,6 +91,40 @@ impl<'a> From<&'a mut Pixmap> for PixmapMut<'a> {
+     }
+ }
+ 
++#[cfg(feature = "png")]
++trait PngReadSeek: BufRead + Seek {}
++#[cfg(feature = "png")]
++impl<T: BufRead + Seek + ?Sized> PngReadSeek for T {}
++
++/// A type-erased reader so the PNG decoder monomorphizes only once.
++#[cfg(feature = "png")]
++struct DynPngReader<'a>(&'a mut dyn PngReadSeek);
++
++#[cfg(feature = "png")]
++impl Read for DynPngReader<'_> {
++    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
++        Read::read(&mut *self.0, buf)
++    }
++}
++
++#[cfg(feature = "png")]
++impl BufRead for DynPngReader<'_> {
++    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
++        BufRead::fill_buf(&mut *self.0)
++    }
++
++    fn consume(&mut self, amt: usize) {
++        BufRead::consume(&mut *self.0, amt);
++    }
++}
++
++#[cfg(feature = "png")]
++impl Seek for DynPngReader<'_> {
++    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
++        Seek::seek(&mut *self.0, pos)
++    }
++}
++
+ impl Pixmap {
+     /// Create a new pixmap with the given width and height in pixels.
+     ///
+@@ -247,7 +281,14 @@ impl Pixmap {
+ 
+     /// Create a pixmap from a PNG file.
+     #[cfg(feature = "png")]
+-    pub fn from_png(data: impl BufRead + Seek) -> Result<Self, png::DecodingError> {
++    pub fn from_png(mut data: impl BufRead + Seek) -> Result<Self, png::DecodingError> {
++        // Erase the reader type so the PNG decoder is monomorphized only once, not in
++        // every crate that calls this.
++        Self::from_png_reader(DynPngReader(&mut data))
++    }
++
++    #[cfg(feature = "png")]
++    fn from_png_reader(data: DynPngReader<'_>) -> Result<Self, png::DecodingError> {
+         let mut decoder = png::Decoder::new(data);
+         decoder.set_transformations(
+             png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
 diff --git a/src/record.rs b/src/record.rs
 index 3a72dde..f301d4f 100644
 --- a/src/record.rs
@@ -42,5 +110,3 @@ index 3a72dde..f301d4f 100644
  }
  
  /// Whether `layer` forms a CSS Backdrop Root for `backdrop-filter` layers painted inside it.
--- 
-2.39.5

@@ -3,32 +3,13 @@ From: bpereira <bpereira@cloudflare.com>
 Date: Wed, 16 Dec 2026 18:32:51 +0000
 Subject: [PATCH] Optimize vello_cpu filters, fine kernels, and raster dispatch for 0.5.0
 
+Also move the glyph mask cache body, its miss population and its fallback run out of
+generic functions so each is compiled once instead of once per glyph iterator type.
+Also move the glyph mask cache body, its miss population and its fallback run out of
+generic functions so each is compiled once instead of once per glyph iterator type.
+Also move the glyph mask cache body, its miss population and its fallback run out of
+generic functions so each is compiled once instead of once per glyph iterator type.
 ---
- src/coarse/depth.rs                     |   10 
- src/dispatch/mod.rs                     |   21 
- src/dispatch/single_threaded.rs         |  288 +++++-
- src/filter/context.rs                   |  198 ++++
- src/filter/drop_shadow.rs               |  363 +++++++-
- src/filter/gaussian_blur.rs             |  802 +++++++++++++++---
- src/filter/mod.rs                       |  172 ++++
- src/filter/shift.rs                     |  138 +--
- src/fine/common/gradient/mod.rs         |   48 +
- src/fine/common/gradient/radial.rs      |  200 ++++-
- src/fine/common/gradient/sweep.rs       |   16 
- src/fine/common/rounded_blurred_rect.rs |  390 ++++++---
- src/fine/highp/blend.rs                 |   19 
- src/fine/lowp/blend.rs                  |   85 ++
- src/fine/lowp/compose.rs                |  344 +++++---
- src/fine/lowp/gradient.rs               |  331 +++++++
- src/fine/lowp/mod.rs                    |  869 +++++++++++++++++---
- src/fine/mod.rs                         |  534 ++++++++++--
- src/glyph_mask_cache.rs                 | 1377 +++++++++++++++++++++++++++++++
- src/lib.rs                              |    2 
- src/region.rs                           |  238 +++++
- src/render.rs                           |   55 +
- src/util.rs                             |   11 
- 23 files changed, 5582 insertions(+), 929 deletions(-)
-
 diff --git a/src/coarse/depth.rs b/src/coarse/depth.rs
 index 54da93c..09ce7d2 100644
 --- a/src/coarse/depth.rs
@@ -6284,10 +6265,10 @@ index 4969d1b..cbe9c07 100644
 +}
 diff --git a/src/glyph_mask_cache.rs b/src/glyph_mask_cache.rs
 new file mode 100644
-index 0000000..26220a2
+index 0000000..5aaa404
 --- /dev/null
 +++ b/src/glyph_mask_cache.rs
-@@ -0,0 +1,1377 @@
+@@ -0,0 +1,1393 @@
 +// Copyright 2026 Cloudflare, Inc.
 +// SPDX-License-Identifier: Apache-2.0 OR MIT
 +
@@ -6985,6 +6966,33 @@ index 0000000..26220a2
 +where
 +    Glyphs: Iterator<Item = Glyph> + Clone,
 +{
++    let mut glyphs = glyphs;
++    fill_glyphs_cached_iter(
++        ctx,
++        resources,
++        font,
++        font_size,
++        hint,
++        normalized_coords,
++        embolden,
++        glyph_transform,
++        &mut glyphs,
++    )
++}
++
++/// The cache body, not generic over the glyph iterator so it is compiled once.
++#[expect(clippy::too_many_arguments, reason = "mirrors glyph run parameters")]
++fn fill_glyphs_cached_iter(
++    ctx: &mut RenderContext,
++    resources: &mut crate::Resources,
++    font: &FontData,
++    font_size: f32,
++    hint: bool,
++    normalized_coords: &[NormalizedCoord],
++    embolden: FontEmbolden,
++    glyph_transform: Option<Affine>,
++    glyphs: &mut dyn Iterator<Item = Glyph>,
++) -> Result<(), GlyphRenderError> {
 +    let cfg = GlyphRunCfg {
 +        font,
 +        font_size,
@@ -7017,7 +7025,8 @@ index 0000000..26220a2
 +        && normalized_coords.len() <= 4;
 +
 +    if !can_use_cache {
-+        return fallback_run(ctx, resources, &cfg, glyphs);
++        let batch: Vec<Glyph> = (&mut *glyphs).collect();
++        return fallback_run(ctx, resources, &cfg, &batch);
 +    }
 +
 +    let Some(paint) = ctx.encode_current_paint() else {
@@ -7054,34 +7063,42 @@ index 0000000..26220a2
 +        flags,
 +        aliasing_threshold,
 +    };
-+    let make_key = |glyph: Glyph| key_ctx.make_key(glyph);
-+
 +    // Fast path: stream glyphs in paint order; if any glyph misses the cache,
-+    // populate all unique remaining misses in a single `glifo` pass so
-+    // `skrifa::FontRef` and `prepare_glyph_run` run at most once per run.
-+    let mut iter = glyphs.clone();
++    // drain the rest once and populate all unique remaining misses in a single
++    // `glifo` pass so `skrifa::FontRef` and `prepare_glyph_run` run at most once.
 +    let mut populated_misses = false;
++    let mut drained: Option<Vec<Glyph>> = None;
++    let mut drained_idx = 0usize;
 +    let mut fallback_batch: Vec<Glyph> = Vec::new();
 +    let mut first_error: Option<GlyphRenderError> = None;
-+    while let Some(glyph) = iter.next() {
-+        let Some((key, ix, iy)) = make_key(glyph) else {
++    loop {
++        let glyph = match &drained {
++            Some(rest) => match rest.get(drained_idx) {
++                Some(&glyph) => {
++                    drained_idx += 1;
++                    glyph
++                }
++                None => break,
++            },
++            None => match glyphs.next() {
++                Some(glyph) => glyph,
++                None => break,
++            },
++        };
++        let Some((key, ix, iy)) = key_ctx.make_key(glyph) else {
 +            fallback_batch.push(glyph);
 +            continue;
 +        };
 +
 +        if !resources.glyph_mask_cache.entries.contains_key(&key) && !populated_misses {
 +            populated_misses = true;
-+            if let Err(err) = populate_misses(
-+                ctx,
-+                resources,
-+                &cfg,
-+                transform,
-+                glyph,
-+                iter.clone(),
-+                &make_key,
-+            ) {
++            let rest: Vec<Glyph> = (&mut *glyphs).collect();
++            if let Err(err) =
++                populate_misses(ctx, resources, &cfg, transform, glyph, &rest, &key_ctx)
++            {
 +                first_error.get_or_insert(err);
 +            }
++            drained = Some(rest);
 +        }
 +
 +        match resources.glyph_mask_cache.entries.get(&key).copied() {
@@ -7157,36 +7174,28 @@ index 0000000..26220a2
 +    if batch.is_empty() {
 +        return;
 +    }
-+    let result = fallback_run(ctx, resources, cfg, batch.iter().copied());
++    let result = fallback_run(ctx, resources, cfg, batch.as_slice());
 +    batch.clear();
 +    if let Err(err) = result {
 +        first_error.get_or_insert(err);
 +    }
 +}
 +
-+#[expect(
-+    clippy::too_many_arguments,
-+    reason = "internal cache-miss batch helper"
-+)]
-+fn populate_misses<Glyphs, F>(
++fn populate_misses(
 +    ctx: &RenderContext,
 +    resources: &mut crate::Resources,
 +    cfg: &GlyphRunCfg<'_>,
 +    transform: Affine,
 +    first_glyph: Glyph,
-+    rest_glyphs: Glyphs,
-+    make_key: &F,
-+) -> Result<(), GlyphRenderError>
-+where
-+    Glyphs: Iterator<Item = Glyph>,
-+    F: Fn(Glyph) -> Option<(GlyphMaskKey, i32, i32)>,
-+{
++    rest_glyphs: &[Glyph],
++    key_ctx: &KeyContext,
++) -> Result<(), GlyphRenderError> {
 +    let cache = &mut resources.glyph_mask_cache;
 +    cache.maybe_evict();
 +    cache.miss_glyphs.clear();
 +    cache.miss_seen.clear();
 +
-+    collect_misses(cache, first_glyph, rest_glyphs, make_key);
++    collect_misses(cache, first_glyph, rest_glyphs, key_ctx);
 +    if cache.miss_glyphs.is_empty() {
 +        return Ok(());
 +    }
@@ -7242,25 +7251,22 @@ index 0000000..26220a2
 +    build_result
 +}
 +
-+fn collect_misses<Glyphs, F>(
++fn collect_misses(
 +    cache: &mut GlyphMaskCache,
 +    first_glyph: Glyph,
-+    rest_glyphs: Glyphs,
-+    make_key: &F,
-+) where
-+    Glyphs: Iterator<Item = Glyph>,
-+    F: Fn(Glyph) -> Option<(GlyphMaskKey, i32, i32)>,
-+{
++    rest_glyphs: &[Glyph],
++    key_ctx: &KeyContext,
++) {
 +    let max_misses = MAX_CACHE_ENTRIES.saturating_sub(cache.entries.len());
 +    if max_misses == 0 {
 +        return;
 +    }
 +    // Collect unique missing glyphs across this run, stopping at the cache cap.
-+    for g in core::iter::once(first_glyph).chain(rest_glyphs) {
++    for g in core::iter::once(first_glyph).chain(rest_glyphs.iter().copied()) {
 +        if cache.miss_glyphs.len() >= max_misses {
 +            break;
 +        }
-+        if let Some((key, ix, iy)) = make_key(g)
++        if let Some((key, ix, iy)) = key_ctx.make_key(g)
 +            && !cache.entries.contains_key(&key)
 +            && cache.miss_seen.insert(key)
 +        {
@@ -7302,15 +7308,12 @@ index 0000000..26220a2
 +    FALLBACK_RUN_CALLS.with(|c| c.get())
 +}
 +
-+fn fallback_run<Glyphs>(
++fn fallback_run(
 +    ctx: &mut RenderContext,
 +    resources: &mut crate::Resources,
 +    cfg: &GlyphRunCfg<'_>,
-+    glyphs: Glyphs,
-+) -> Result<(), GlyphRenderError>
-+where
-+    Glyphs: Iterator<Item = Glyph> + Clone,
-+{
++    glyphs: &[Glyph],
++) -> Result<(), GlyphRenderError> {
 +    #[cfg(all(test, feature = "std"))]
 +    FALLBACK_RUN_CALLS.with(|c| c.set(c.get() + 1));
 +    ctx.glyph_run(resources, cfg.font)
@@ -7320,7 +7323,7 @@ index 0000000..26220a2
 +        .normalized_coords(cfg.normalized_coords)
 +        .font_embolden(cfg.embolden)
 +        .glyph_transform(cfg.glyph_transform.unwrap_or_default())
-+        .fill_glyphs(glyphs)
++        .fill_glyphs(glyphs.iter().copied())
 +}
 +
 +#[cfg(all(test, feature = "std"))]
@@ -7412,7 +7415,6 @@ index 0000000..26220a2
 +            flags: 0,
 +            aliasing_threshold: 0,
 +        };
-+        let make_key = |g: Glyph| key_ctx.make_key(g);
 +        let existing = 7_u32;
 +        for id in 0..existing {
 +            let glyph = Glyph {
@@ -7428,12 +7430,7 @@ index 0000000..26220a2
 +            .collect();
 +        cache.miss_glyphs.clear();
 +        cache.miss_seen.clear();
-+        collect_misses(
-+            &mut cache,
-+            glyphs[0],
-+            glyphs[1..].iter().copied(),
-+            &make_key,
-+        );
++        collect_misses(&mut cache, glyphs[0], &glyphs[1..], &key_ctx);
 +        assert_eq!(
 +            cache.miss_glyphs.len(),
 +            MAX_CACHE_ENTRIES - existing as usize
