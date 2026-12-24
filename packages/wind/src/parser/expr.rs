@@ -374,9 +374,23 @@ impl Parser<'_> {
 
     pub(crate) fn parse_unary_expression(&mut self) -> Result<ExprId, JsError> {
         self.push_depth(self.cur.span)?;
-        let res = self.parse_unary_expression_inner();
+        let res = if self.prefix_op().is_some() {
+            self.parse_unary_expression_inner()
+        } else {
+            self.parse_update_expression()
+        };
         self.pop_depth();
         res
+    }
+
+    fn parse_update_expression(&mut self) -> Result<ExprId, JsError> {
+        let mut expr = self.parse_lhs_expression()?;
+        if !self.cur.line_terminator_before
+            && let Some(op) = self.update_op()
+        {
+            expr = self.finish_postfix_update(expr, op)?;
+        }
+        Ok(expr)
     }
 
     fn update_op(&self) -> Option<UpdateOp> {
@@ -387,25 +401,14 @@ impl Parser<'_> {
         }
     }
 
+    /// Parses an operand with one or more prefix operators, outermost first.
+    #[inline(never)]
     fn parse_unary_expression_inner(&mut self) -> Result<ExprId, JsError> {
         let mut ops: PrefixOps = smallvec::SmallVec::new();
-        self.parse_prefix_ops(&mut ops)?;
-        let mut expr = self.parse_lhs_expression()?;
-        if !self.cur.line_terminator_before
-            && let Some(op) = self.update_op()
-        {
-            expr = self.finish_postfix_update(expr, op)?;
-        }
-        self.apply_prefix_ops(&ops, expr)
-    }
-
-    /// Collects the prefix operators before an operand, outermost first.
-    #[inline(never)]
-    fn parse_prefix_ops(&mut self, ops: &mut PrefixOps) -> Result<(), JsError> {
         loop {
             let start = self.cur.span.start;
             let Some(op) = self.prefix_op() else {
-                return Ok(());
+                break;
             };
             self.bump()?;
             ops.push(op);
@@ -413,6 +416,8 @@ impl Parser<'_> {
                 return Err(self.depth_limit_error(Span::new(start, start)));
             }
         }
+        let expr = self.parse_update_expression()?;
+        self.apply_prefix_ops(&ops, expr)
     }
 
     fn prefix_op(&self) -> Option<PrefixOp> {

@@ -166,20 +166,45 @@ pub(crate) fn super_base(vm: &Vm) -> Value {
 }
 
 /// Closes every open upvalue at or above register `down_to`.
+#[inline]
 pub(crate) fn close_upvalues(vm: &mut Vm, down_to: u32) {
-    close_upvalues_where(vm, down_to, u32::MAX, 0, None);
+    if vm.open_upvals_top <= down_to {
+        return;
+    }
+    close_suffix(vm, down_to);
 }
 
 /// Closes a scope's fast slots from `start` and wide slots from `wide_start` (0: every slot).
 /// Wide slots below `wide_start` belong to enclosing scopes, so their captures stay open.
 pub(crate) fn close_scope_upvalues(vm: &mut Vm, reg_base: u32, start: u8, wide_start: u32) {
     let down_to = reg_base.saturating_add(u32::from(start));
+    if vm.open_upvals_top <= down_to {
+        return;
+    }
     let fast_end = reg_base.saturating_add(u32::from(WIDE_SLOT_BASE));
     let wide_from = match wide_start {
         0 => down_to,
         wide => reg_base.saturating_add(wide),
     };
+    // Only wide slots above the fast range can be skipped; otherwise every entry closes.
+    if wide_from <= fast_end {
+        close_suffix(vm, down_to);
+        return;
+    }
     close_upvalues_where(vm, down_to, fast_end, wide_from, None);
+}
+
+/// Closes the open upvalues at or above `down_to`. The list is sorted, so they form its end.
+fn close_suffix(vm: &mut Vm, down_to: u32) {
+    while let Some(entry) = vm.open_upvals.pop() {
+        if entry.slot < down_to {
+            vm.open_upvals.push(entry);
+            break;
+        }
+        close(vm, entry);
+    }
+    let last = vm.open_upvals.last();
+    vm.open_upvals_top = last.map_or(0, |entry| entry.slot.saturating_add(1));
 }
 
 fn close_upvalues_where(
@@ -211,6 +236,7 @@ fn close_upvalues_where(
     vm.open_upvals_top = last.map_or(0, |entry| entry.slot.saturating_add(1));
 }
 
+#[inline]
 fn close(vm: &mut Vm, entry: OpenUpvalue) {
     let value = vm
         .regs

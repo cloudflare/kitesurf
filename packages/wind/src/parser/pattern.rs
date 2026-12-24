@@ -74,6 +74,14 @@ fn is_strict_reserved_name(name: &str) -> bool {
     }
 }
 
+/// Builds an identifier early error off the hot path.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn syntax_error(message: &'static str, span: Span) -> JsError {
+    JsError::syntax(message, span)
+}
+
 /// A single bound identifier with its source span.
 pub(crate) type BoundName = (Atom, Span);
 
@@ -113,41 +121,78 @@ impl Parser<'_> {
         Ok(())
     }
 
-    #[optimize(size)]
+    /// Rejects an identifier reference that is reserved in the current context.
+    #[inline]
     pub(crate) fn check_identifier_reference(
         &mut self,
         atom: Atom,
         span: Span,
         has_escape: bool,
     ) -> Result<(), JsError> {
-        let mentions_arguments = self.token_identifier_text(atom, span, has_escape) == "arguments";
-        if mentions_arguments {
-            if self.ctx.class_init {
-                return Err(JsError::syntax(
-                    "'arguments' is not allowed in class field initializer or static initialization block",
-                    span,
-                ));
-            }
-            self.mentions_arguments = true;
+        if has_escape {
+            return self.check_escaped_identifier_reference(atom, span);
         }
-        if !has_escape && !self.strict && !self.ctx.await_reserved && !self.ctx.yield_reserved {
+        let Some(&first) = self.lexer.bytes.get(span.start as usize) else {
+            return Ok(());
+        };
+        // Only these leading bytes can start arguments, await or a strict reserved word.
+        if !matches!(first, b'a' | b'y' | b'l' | b'p' | b's' | b'i') {
             return Ok(());
         }
-        let name = self.token_identifier_text(atom, span, has_escape);
-        if has_escape && is_hard_keyword_name(name) {
-            return Err(JsError::syntax("Unexpected reserved word", span));
+        let name = self.slice(span);
+        if first == b'a' && name == "arguments" {
+            self.note_arguments_reference(span)?;
         }
-        self.check_reserved_word(name, span, self.ctx.await_reserved, self.ctx.yield_reserved)?;
+        if !self.strict && !self.ctx.await_reserved && !self.ctx.yield_reserved {
+            return Ok(());
+        }
+        if self.ctx.await_reserved && first == b'a' && name == "await" {
+            return Err(syntax_error("Unexpected reserved word 'await'", span));
+        }
+        if self.ctx.yield_reserved && first == b'y' && name == "yield" {
+            return Err(syntax_error("Unexpected reserved word 'yield'", span));
+        }
         if self.strict && is_strict_reserved_name(name) {
-            return Err(JsError::syntax(
-                "Unexpected strict mode reserved word",
-                span,
-            ));
+            return Err(syntax_error("Unexpected strict mode reserved word", span));
         }
         Ok(())
     }
 
+    /// Handles an identifier written with a unicode escape, which can hide any reserved name.
+    #[inline(never)]
     #[optimize(size)]
+    fn check_escaped_identifier_reference(
+        &mut self,
+        atom: Atom,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if self.atom_text(atom) == "arguments" {
+            self.note_arguments_reference(span)?;
+        }
+        let name = self.atom_text(atom);
+        if is_hard_keyword_name(name) {
+            return Err(syntax_error("Unexpected reserved word", span));
+        }
+        self.check_reserved_word(name, span, self.ctx.await_reserved, self.ctx.yield_reserved)?;
+        if self.strict && is_strict_reserved_name(name) {
+            return Err(syntax_error("Unexpected strict mode reserved word", span));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn note_arguments_reference(&mut self, span: Span) -> Result<(), JsError> {
+        if self.ctx.class_init {
+            return Err(syntax_error(
+                "'arguments' is not allowed in class field initializer or static initialization block",
+                span,
+            ));
+        }
+        self.mentions_arguments = true;
+        Ok(())
+    }
+
+    #[inline]
     pub(crate) fn check_binding_identifier(
         &mut self,
         atom: Atom,
@@ -156,15 +201,22 @@ impl Parser<'_> {
         has_escape: bool,
     ) -> Result<(), JsError> {
         self.check_identifier_reference(atom, span, has_escape)?;
+        let strict = self.strict;
+        if !is_lexical && !strict {
+            return Ok(());
+        }
         let name = self.token_identifier_text(atom, span, has_escape);
-        if is_lexical && name == "let" {
-            return Err(JsError::syntax(
+        let Some(&first) = name.as_bytes().first() else {
+            return Ok(());
+        };
+        if is_lexical && first == b'l' && name == "let" {
+            return Err(syntax_error(
                 "let is disallowed as a lexically bound name",
                 span,
             ));
         }
-        if self.strict && (name == "eval" || name == "arguments") {
-            return Err(JsError::syntax(
+        if strict && matches!(first, b'a' | b'e') && (name == "eval" || name == "arguments") {
+            return Err(syntax_error(
                 "Unexpected eval or arguments in strict mode",
                 span,
             ));

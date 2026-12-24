@@ -786,10 +786,15 @@ impl<'a> Parser<'a> {
             && self.at_contextual("async")
     }
 
+    #[inline(always)]
     pub(crate) fn slice(&self, span: Span) -> &'a str {
         let start = span.start as usize;
         let end = span.end as usize;
-        &self.source[start..end]
+        debug_assert!(start <= end && end <= self.source.len());
+        debug_assert!(self.source.is_char_boundary(start) && self.source.is_char_boundary(end));
+        // SAFETY: spans come from lexer tokens or ASCII delimiters inside them, so
+        // their bounds are in range and on UTF-8 character boundaries.
+        unsafe { self.source.get_unchecked(start..end) }
     }
 
     #[inline]
@@ -852,10 +857,18 @@ impl<'a> Parser<'a> {
         Err(self.unfinished_statement())
     }
 
+    #[inline]
     pub(crate) fn intern_ident_span(&mut self, span: Span, has_escape: bool) -> PResult<Atom> {
         if !has_escape {
             return Ok(self.atoms.intern(self.slice(span)));
         }
+        self.intern_ident_escaped(span)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn intern_ident_escaped(&mut self, span: Span) -> PResult<Atom> {
         let text = lexer::decode_identifier(self.source, span)?;
         Ok(self.atoms.intern(&text))
     }

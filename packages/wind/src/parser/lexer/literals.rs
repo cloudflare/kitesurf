@@ -107,6 +107,48 @@ pub(super) fn lex_number(lexer: &mut Lexer, start: usize) -> Result<TokenKind, J
             ));
         }
     }
+    if let Some((end, value)) = scan_plain_integer(bytes, start) {
+        check_numeric_follow(lexer.source, end, start)?;
+        lexer.pos = end as u32;
+        return Ok(TokenKind::Number {
+            value: value as f64,
+            legacy_octal: false,
+        });
+    }
+    lex_number_generic(lexer, start)
+}
+
+/// Scans 1..=19 ASCII digits and returns the end offset and exact value, or
+/// `None` when the literal continues with `.`, `e`/`E`, `_`, `n`, or a 20th
+/// digit. 19 digits fit in a `u64`, whose `as f64` rounds to nearest-even.
+#[inline]
+fn scan_plain_integer(bytes: &[u8], start: usize) -> Option<(usize, u64)> {
+    let mut i = start;
+    let mut value: u64 = 0;
+    while i < start + 19
+        && let Some(&b) = bytes.get(i)
+        && let d @ 0..=9 = b.wrapping_sub(b'0')
+    {
+        value = value * 10 + u64::from(d);
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    if let Some(&b) = bytes.get(i)
+        && (b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'_' | b'n'))
+    {
+        return None;
+    }
+    Some((i, value))
+}
+
+/// Floats, exponents, separators, BigInts, 20+ digit integers, and errors.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn lex_number_generic(lexer: &mut Lexer, start: usize) -> Result<TokenKind, JsError> {
+    let bytes = lexer.bytes;
     let end = lex_decimal(bytes, start)?;
     let is_bigint = bytes.get(end) == Some(&b'n')
         && !bytes[start..end]
@@ -343,12 +385,22 @@ fn lex_radix(lexer: &mut Lexer, start: usize, prefix: u8) -> Result<TokenKind, J
     })
 }
 
-#[optimize(size)]
+#[inline]
 fn check_numeric_follow(source: &str, end: usize, start: usize) -> Result<(), JsError> {
-    let bytes = source.as_bytes();
-    let Some(&b) = bytes.get(end) else {
+    let Some(&b) = source.as_bytes().get(end) else {
         return Ok(());
     };
+    if b < 0x80 && b != b'\\' && !is_ascii_ident_start(b) {
+        return Ok(());
+    }
+    reject_numeric_follow(source, end, start)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn reject_numeric_follow(source: &str, end: usize, start: usize) -> Result<(), JsError> {
+    let b = source.as_bytes()[end];
     let ident_start = if b >= 0x80 {
         let ch = source[end..].chars().next().unwrap_or('\0');
         is_ident_start_char(ch)
