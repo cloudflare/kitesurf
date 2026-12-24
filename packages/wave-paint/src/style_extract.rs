@@ -2218,7 +2218,7 @@ fn extract_image_layer(
             fixed_viewport,
         )
     };
-    image_layer(image, node, current, provider, geometry)
+    image_layer(image, node, current, provider, &geometry)
 }
 
 /// The image of a list marker, which fills `rect`. It is a background layer because both draw
@@ -2231,21 +2231,16 @@ pub fn extract_marker_image_layer(
     provider: Option<&dyn PaintResourceProvider>,
 ) -> Option<BackgroundLayer> {
     let image = &item.get_list().list_style_image;
-    image_layer(image, Some(node), current, provider, |_| LayerGeometry {
-        paint_rect: rect,
-        tile_size: [rect.width, rect.height],
-        tile_position: [rect.x, rect.y],
-        repeat: [false, false],
-        clip: ClipShape::Rect(rect),
-    })
+    image_layer_filling(image, Some(node), rect, current, provider)
 }
 
+#[inline(never)]
 fn image_layer(
     image: &Image,
     node: Option<NodeId>,
     current: &AbsoluteColor,
     provider: Option<&dyn PaintResourceProvider>,
-    geometry: impl Fn(IntrinsicSize) -> LayerGeometry,
+    geometry: &dyn Fn(IntrinsicSize) -> LayerGeometry,
 ) -> Option<BackgroundLayer> {
     match image {
         Image::None => None,
@@ -2404,7 +2399,7 @@ pub(crate) fn image_layer_filling(
     current: &AbsoluteColor,
     provider: Option<&dyn PaintResourceProvider>,
 ) -> Option<BackgroundLayer> {
-    image_layer(image, node, current, provider, |_| LayerGeometry {
+    image_layer(image, node, current, provider, &|_| LayerGeometry {
         paint_rect: rect,
         tile_size: [rect.width, rect.height],
         tile_position: [rect.x, rect.y],

@@ -1280,7 +1280,8 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                 decorations.push((decoration_depth(ctx, *node_id, *generated_by), index));
             }
         }
-        decorations.sort_unstable_by_key(|&(depth, index)| (depth, index));
+        // The tuple is already the sort key and `index` is unique.
+        decorations.sort_unstable();
         for &(_, index) in &decorations {
             if let LineItem::InlineBoxDecoration {
                 rect: local,
@@ -1321,7 +1322,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                 let ancestor_opacity =
                     inline_ancestor_opacity(ctx, parent, &mut line_cache.opacity);
                 let alpha = (*item_opacity * ancestor_opacity * opacity).clamp(0.0, 1.0);
-                paint_with_inline_effects(sink, &effects, layer_budget, |sink| {
+                paint_with_inline_effects(sink, &effects, layer_budget, &mut |sink| {
                     paint_inline_decoration(
                         sink, ctx, view, fragment, *node_id, target, alpha, piece,
                     );
@@ -1351,7 +1352,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
                     let (doc, selection) = (ctx.doc, ctx.selection);
                     let source = source_text(doc, selection, item, wants_text, &mut last_source);
                     let decorations = &line_cache.decorations;
-                    paint_with_inline_effects(sink, &effects, layer_budget, |sink| {
+                    paint_with_inline_effects(sink, &effects, layer_budget, &mut |sink| {
                         if let Some(text) = inline_pseudo {
                             sink.begin_pseudo(text.origin, None);
                         }
@@ -1687,7 +1688,7 @@ fn paint_with_inline_effects<S: PaintSink>(
     sink: &mut S,
     effects: &[EffectLayerSpec],
     layer_budget: &mut usize,
-    paint: impl FnOnce(&mut S),
+    paint: &mut dyn FnMut(&mut S),
 ) {
     let mut guards = Vec::with_capacity(effects.len());
     for spec in effects {
@@ -2017,7 +2018,7 @@ fn paint_pseudo_inline_box<S: PaintSink>(
         None => 1.0,
     };
     let alpha = cv.get_effects().opacity * ancestor_opacity * ctx.opacity;
-    let mask = extract_mask_spec(
+    let mut mask = extract_mask_spec(
         cv,
         Some(origin),
         target,
@@ -2028,8 +2029,8 @@ fn paint_pseudo_inline_box<S: PaintSink>(
         PhysicalEdges::default(),
         ctx.provider,
     );
-    paint_with_inline_effects(sink, &effects, layer_budget, |sink| {
-        sink.begin_pseudo(origin, mask);
+    paint_with_inline_effects(sink, &effects, layer_budget, &mut |sink| {
+        sink.begin_pseudo(origin, mask.take());
         paint_inline_box(
             sink,
             ctx,

@@ -570,11 +570,16 @@ impl DomHandle {
                         matched.push((specificity, page_rule.block.read_with(&guard)));
                     }
                 }
-                matched.sort_by_key(|&(specificity, _)| specificity);
+                let mut order: Vec<(usize, usize)> = matched
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (specificity, _))| (*specificity as usize, index))
+                    .collect();
+                order.sort_unstable();
                 for is_important in [false, true] {
-                    matched
+                    order
                         .iter()
-                        .flat_map(|(_, block)| block.declaration_importance_iter())
+                        .flat_map(|&(_, index)| matched[index].1.declaration_importance_iter())
                         .filter(|(_, importance)| importance.important() == is_important)
                         .for_each(|(decl, _)| apply_declaration(decl));
                 }

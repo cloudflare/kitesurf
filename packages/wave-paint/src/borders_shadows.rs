@@ -16,6 +16,7 @@ use style::values::computed::{
 use wave_dom::{Document, NodeId, NodeKind};
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
 use wave_layout::query::RunText;
+use wave_layout::sort::stable_by;
 use wave_layout::view::{LayoutView, Piece, Rounded, ViewItem};
 
 const CIRCLE_KAPPA: f64 = 0.552_284_75;
@@ -575,13 +576,13 @@ fn normalized_half_corner(k: f64) -> f64 {
 }
 
 fn flatten_contour_curve(
-    curve: &impl Fn(f64) -> Point,
+    curve: &dyn Fn(f64) -> Point,
     from: f64,
     to: f64,
     points: &mut Vec<Point>,
 ) {
     fn subdivide(
-        curve: &impl Fn(f64) -> Point,
+        curve: &dyn Fn(f64) -> Point,
         (t0, p0): (f64, Point),
         (t1, p1): (f64, Point),
         depth: u32,
@@ -668,7 +669,14 @@ fn clip_corner_to_rect(target: [f64; 4], points: &[Point]) -> Vec<Point> {
         .map(|(from, delta, edge)| (edge - from) / delta)
         .filter(|t| *t > 0.0 && *t < 1.0)
         .collect();
-        crossings.sort_by(f64::total_cmp);
+        // At most four edges cross, so insertion sort avoids a sort monomorph.
+        for index in 1..crossings.len() {
+            let mut at = index;
+            while at > 0 && crossings[at - 1].total_cmp(&crossings[at]).is_gt() {
+                crossings.swap(at - 1, at);
+                at -= 1;
+            }
+        }
         clipped.extend(crossings.into_iter().map(|t| clamp(p + d * t)));
     }
     clipped
@@ -2213,7 +2221,7 @@ fn collect_collapsed_columns(doc: &Document, table: NodeId) -> Vec<CollapsedColu
 }
 
 fn sorted_unique(values: &mut Vec<f32>) {
-    values.sort_by(|a, b| a.total_cmp(b));
+    stable_by(values, &mut |a: &f32, b: &f32| a.total_cmp(b));
     values.dedup_by(|a, b| (*a - *b).abs() <= 0.05);
 }
 

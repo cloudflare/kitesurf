@@ -323,7 +323,9 @@ fn build_line_facts(view: LayoutView<'_>, piece: Piece) -> LineFacts {
         }
         facts.lines.push((top, height));
     }
-    facts.lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    stable_by(&mut facts.lines, &mut |a: &(f32, f32), b: &(f32, f32)| {
+        a.0.total_cmp(&b.0)
+    });
     facts.sorted_tops = facts.lines.iter().map(|&(top, _)| top).collect();
     facts
 }
