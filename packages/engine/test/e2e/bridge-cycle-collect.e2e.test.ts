@@ -208,11 +208,7 @@ test("a Wind WeakRef target in a cycle stays intact after collection", async ({ 
     const fiber = ref.deref();
     if (typeof fiber !== "object" || fiber === null) return false;
     const el: unknown = Reflect.get(fiber, "stateNode");
-    return (
-      el instanceof HTMLDivElement &&
-      el.id === "weak-target" &&
-      Reflect.get(fiber, "i") === 7
-    );
+    return el instanceof HTMLDivElement && el.id === "weak-target" && Reflect.get(fiber, "i") === 7;
   });
   expect(ok).toBe(true);
   expect((await bridge(page)).ccDeadReads).toBe(0);

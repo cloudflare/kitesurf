@@ -264,6 +264,11 @@ impl FreeScanner<'_> {
                     self.expr(*right)?;
                     *left
                 }
+                ExprKind::Assign { target, value, .. } => {
+                    self.expr(*target)?;
+                    *value
+                }
+                ExprKind::Paren { inner } => *inner,
                 ExprKind::Member {
                     object, property, ..
                 } => {

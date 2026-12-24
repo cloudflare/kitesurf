@@ -135,6 +135,7 @@ fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, bool)> {
             let mut start_utf16 = 0usize;
             let mut current_kind: Option<WordKind> = None;
             let mut leading_combining = false;
+            let mut prev_zwj = false;
             let mut index = 0usize;
             while index < chars.len() {
                 let (at, ch) = chars[index];
@@ -144,7 +145,7 @@ fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, bool)> {
                         out.push((
                             start_utf16,
                             at,
-                            current_kind.map_or(false, WordKind::is_word_like),
+                            current_kind.is_some_and(WordKind::is_word_like),
                         ));
                     }
                     out.push((at, next_utf16, false));
@@ -152,10 +153,11 @@ fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, bool)> {
                     start_utf16 = next_utf16;
                     current_kind = None;
                     leading_combining = false;
+                    prev_zwj = false;
                     index += 1;
                     continue;
                 }
-                let combining = is_combining(ch);
+                let combining = is_combining(ch) || ch == '\u{200d}' || prev_zwj;
                 if leading_combining && !combining && index > start_index {
                     out.push((start_utf16, at, false));
                     start_index = index;
@@ -179,6 +181,7 @@ fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, bool)> {
                 } else if combining {
                     leading_combining = true;
                 }
+                prev_zwj = ch == '\u{200d}';
                 current_kind = Some(kind);
                 index += 1;
             }
@@ -186,7 +189,7 @@ fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, bool)> {
                 out.push((
                     start_utf16,
                     total,
-                    current_kind.map_or(false, WordKind::is_word_like),
+                    current_kind.is_some_and(WordKind::is_word_like),
                 ));
             }
         }

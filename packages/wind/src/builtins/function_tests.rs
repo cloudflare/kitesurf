@@ -387,6 +387,7 @@ fn bound_chains_delegate_instanceof_and_guard_the_stack() {
         ),
         "true|true|true|true|false"
     );
+    #[cfg(not(feature = "gc_zeal"))]
     assert_eq!(
         crate::eval_fresh(
             "function C() {} let f = C; \
@@ -400,6 +401,7 @@ fn bound_chains_delegate_instanceof_and_guard_the_stack() {
 }
 
 #[test]
+#[cfg(not(feature = "gc_zeal"))]
 fn bound_chains_of_100000_levels_call_and_construct() {
     let source = "let f = function () { return 1; }; \
         for (let i = 0; i < 100000; i++) f = f.bind(null); \

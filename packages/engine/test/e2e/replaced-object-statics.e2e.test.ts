@@ -85,7 +85,7 @@ const MARKUP = `
 <p id="namedEval" class="box" data-kind="demo" style="color: red">named</p>
 <div id="hostEval"><span>one</span><!--c--><b>two</b></div>`;
 
-function expected(which) {
+function expected(which: string) {
   return [
     "true",
     "P",

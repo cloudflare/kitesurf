@@ -236,8 +236,7 @@ async function run() {
         `on internal-state bundle; aborting`,
     );
   }
-  const internalStateBundled =
-    CAPTURED_BUILTINS + (await readFile(INTERNAL_STATE_OUT, "utf8"));
+  const internalStateBundled = CAPTURED_BUILTINS + (await readFile(INTERNAL_STATE_OUT, "utf8"));
   assertNoUncapturedBuiltins(internalStateBundled, "page-script internal-state");
   await writeFile(INTERNAL_STATE_OUT, internalStateBundled);
 

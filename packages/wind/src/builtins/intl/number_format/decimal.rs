@@ -86,7 +86,7 @@ fn zero_exponent_out_of_range(text: &str) -> bool {
         .split_once('.')
         .map_or(0, |(_, after)| after.len() as i64);
     let scale = exponent.saturating_sub(fraction);
-    scale > ICU_ZERO_MAX_SCALE || scale < ICU_ZERO_MIN_SCALE
+    !(ICU_ZERO_MIN_SCALE..=ICU_ZERO_MAX_SCALE).contains(&scale)
 }
 
 pub(super) fn icu_exponent_error(dec: &Decimal, text: &str) -> bool {

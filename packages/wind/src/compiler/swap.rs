@@ -572,11 +572,11 @@ pub fn evict_chunk_round(
     id: ChunkId,
     store: &dyn CodeStore,
 ) -> Result<bool, JsError> {
-    if let Some(chunk) = chunks.get_mut(id) {
-        if chunk.spare_rounds > 0 {
-            chunk.spare_rounds -= 1;
-            return Ok(false);
-        }
+    if let Some(chunk) = chunks.get_mut(id)
+        && chunk.spare_rounds > 0
+    {
+        chunk.spare_rounds -= 1;
+        return Ok(false);
     }
     evict_chunk(chunks, frames, id, store)
 }

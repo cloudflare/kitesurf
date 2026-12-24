@@ -16,10 +16,7 @@ import {
 } from "node:fs";
 import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  assertNoUncapturedBuiltins,
-  minifyBundle,
-} from "../packages/dom-shim/scripts/minify.mjs";
+import { assertNoUncapturedBuiltins, minifyBundle } from "../packages/dom-shim/scripts/minify.mjs";
 import { BRIDGE_GLUE } from "./bridge-glue.mjs";
 import { getPatchedVendorCrates } from "./get-patched-vendor-crates.mjs";
 import { WASM_BINDGEN_VERSION, getWasmBindgen } from "./get-wasm-bindgen.mjs";

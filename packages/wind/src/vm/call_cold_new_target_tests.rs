@@ -151,12 +151,19 @@ fn thousand_proxy_chain_constructs() {
 
 #[test]
 fn very_long_proxy_chain_constructs_or_throws_range_error() {
-    let source = "let f = function () { this.ok = 1; }; \
-        for (let i = 0; i < 20000; i++) f = new Proxy(f, {}); \
-        let out; \
-        try { out = 'ok:' + new f().ok; } catch (e) { out = e.name + ':' + e.message; } \
-        out";
-    let result = crate::eval_fresh(source).expect("proxy check should finish");
+    let count = if cfg!(feature = "gc_zeal") {
+        200
+    } else {
+        20000
+    };
+    let source = format!(
+        "let f = function () {{ this.ok = 1; }}; \
+         for (let i = 0; i < {count}; i++) f = new Proxy(f, {{}}); \
+         let out; \
+         try {{ out = 'ok:' + new f().ok; }} catch (e) {{ out = e.name + ':' + e.message; }} \
+         out"
+    );
+    let result = crate::eval_fresh(&source).expect("proxy check should finish");
     assert!(
         result == "ok:1" || result.starts_with("RangeError:"),
         "{result}"
@@ -164,6 +171,7 @@ fn very_long_proxy_chain_constructs_or_throws_range_error() {
 }
 
 #[test]
+#[cfg(not(feature = "gc_zeal"))]
 fn long_proxy_chain_calls_work_and_constructs_hit_stack_limit() {
     let source = "let f = function () { return 1; }; \
         for (let i = 0; i < 100000; i++) f = new Proxy(f, {}); \

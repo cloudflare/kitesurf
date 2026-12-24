@@ -170,6 +170,7 @@ fn symbol_keys_use_the_safe_side() {
     let (strong_map, strong_value, gray_map, gray_symbol, _gray_value) = {
         let mut scope = RootScope::new(&mut heap);
         let strong_symbol = scope.heap_mut().alloc_symbol(None, false);
+        scope.root_val(Value::from_symbol(strong_symbol));
         let strong_value = alloc_plain(&mut scope);
         let strong_map = alloc_map(
             &mut scope,
@@ -179,6 +180,7 @@ fn symbol_keys_use_the_safe_side() {
             )],
         );
         let gray_symbol = scope.heap_mut().alloc_symbol(None, false);
+        scope.root_val(Value::from_symbol(gray_symbol));
         let gray_value = alloc_plain(&mut scope);
         let gray_map = alloc_map(
             &mut scope,
