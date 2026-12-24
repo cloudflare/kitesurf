@@ -17,6 +17,7 @@ use super::record::{
 };
 use super::styles::Styles;
 use super::walk::Records;
+use crate::box_tree::{is_inline_level_box, BoxKind, PseudoSource};
 use crate::fc::block::resolve_edges;
 use crate::fragment::{inset_rect, FragmentTree};
 use crate::FragmentId;
@@ -42,6 +43,8 @@ pub(crate) struct RecordChildren<'a> {
     blocks: &'a Chunks<BlockRecord>,
     end: u32,
     next: u32,
+    /// Out-of-flow boxes are skipped by the flow readers and kept for paint.
+    skip_positioned: bool,
 }
 
 impl Iterator for RecordChildren<'_> {
@@ -52,7 +55,13 @@ impl Iterator for RecordChildren<'_> {
             let index = self.next;
             let block = self.blocks.get(index)?;
             self.next = block.end.max(index + 1);
-            if block.flags & (RECORD_DEAD | RECORD_POSITIONED) != 0 {
+            let skipped = RECORD_DEAD
+                | if self.skip_positioned {
+                    RECORD_POSITIONED
+                } else {
+                    0
+                };
+            if block.flags & skipped != 0 {
                 continue;
             }
             return Some(RecordPiece(index));
@@ -166,6 +175,18 @@ impl NodeIndex {
 
     pub(crate) fn len(&self) -> u32 {
         self.len
+    }
+}
+
+impl<'a> crate::view::RecordRead<'a> {
+    /// Build the style table and node index that read the records of `layout`.
+    pub(crate) fn of(layout: &'a super::RecordLayout, doc: &'a Document) -> Self {
+        let records = &layout.records;
+        Self {
+            records,
+            styles: ReadStyles::new(Styles::new(doc), doc, records),
+            index: NodeIndex::build(records),
+        }
     }
 }
 
@@ -366,12 +387,22 @@ impl<'a> RecordView<'a> {
     }
 
     pub(crate) fn children(&self, piece: RecordPiece) -> RecordChildren<'a> {
+        self.children_with(piece, true)
+    }
+
+    /// The live children of a record in document order, out-of-flow boxes included.
+    pub(crate) fn all_children(&self, piece: RecordPiece) -> RecordChildren<'a> {
+        self.children_with(piece, false)
+    }
+
+    fn children_with(&self, piece: RecordPiece, skip_positioned: bool) -> RecordChildren<'a> {
         let blocks: &'a Chunks<BlockRecord> = &self.records.blocks;
         let end = blocks.get(piece.0).map_or(0, |block| block.end);
         RecordChildren {
             blocks,
             end,
             next: piece.0.saturating_add(1),
+            skip_positioned,
         }
     }
 
@@ -380,9 +411,18 @@ impl<'a> RecordView<'a> {
     }
 
     pub(crate) fn next_sibling(&self, piece: RecordPiece) -> Option<RecordPiece> {
+        self.next_sibling_with(piece, true)
+    }
+
+    /// The next live sibling in document order, out-of-flow boxes included.
+    pub(crate) fn next_paint_sibling(&self, piece: RecordPiece) -> Option<RecordPiece> {
+        self.next_sibling_with(piece, false)
+    }
+
+    fn next_sibling_with(&self, piece: RecordPiece, skip_positioned: bool) -> Option<RecordPiece> {
         let parent = self.parent(piece)?;
         let mut after = false;
-        for child in self.children(parent) {
+        for child in self.children_with(parent, skip_positioned) {
             if after {
                 return Some(child);
             }
@@ -393,6 +433,98 @@ impl<'a> RecordView<'a> {
 
     pub(crate) fn len(&self) -> u32 {
         self.records.blocks.len()
+    }
+
+    /// Whether the box is out of flow, relatively offset or sticky.
+    pub(crate) fn is_positioned(&self, piece: RecordPiece) -> Option<bool> {
+        Some(self.style(piece.0)?.position != PositionKind::Static)
+    }
+
+    /// Whether the box is a float, which an out-of-flow box never is.
+    pub(crate) fn is_float(&self, piece: RecordPiece) -> Option<bool> {
+        let style = self.style(piece.0)?;
+        let out_of_flow = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
+        Some(matches!(style.float, FloatSide::Left | FloatSide::Right) && !out_of_flow)
+    }
+
+    fn is_flex_or_grid_item(&self, piece: RecordPiece) -> bool {
+        self.parent(piece)
+            .and_then(|parent| self.style(parent.0))
+            .is_some_and(|style| {
+                matches!(
+                    style.display,
+                    DisplayMode::Flex
+                        | DisplayMode::InlineFlex
+                        | DisplayMode::Grid
+                        | DisplayMode::InlineGrid
+                )
+            })
+    }
+
+    pub(crate) fn is_stacking_context(&self, piece: RecordPiece) -> Option<bool> {
+        let style = self.style(piece.0)?;
+        Some(style.creates_stacking_context(self.is_flex_or_grid_item(piece)))
+    }
+
+    /// Text and inline-level displays share a line with their siblings.
+    pub(crate) fn is_inline_level(&self, piece: RecordPiece) -> Option<bool> {
+        let style = self.style(piece.0)?;
+        let inline = BoxKind::from_display(style.display)
+            .is_some_and(|kind| is_inline_level_box(kind, style.display));
+        Some(self.doc.text(self.block(piece)?.node).is_some() || inline)
+    }
+
+    pub(crate) fn skips_contents(&self, piece: RecordPiece) -> Option<bool> {
+        Some(self.style(piece.0)?.skips_contents())
+    }
+
+    pub(crate) fn visibility_hidden(&self, piece: RecordPiece) -> Option<bool> {
+        Some(self.style(piece.0)?.visibility_hidden())
+    }
+
+    /// The z-index of a positioned box or a flex or grid item; other boxes paint at zero.
+    pub(crate) fn z_index(&self, piece: RecordPiece) -> Option<i32> {
+        let style = self.style(piece.0)?;
+        let applies = style.position != PositionKind::Static || self.is_flex_or_grid_item(piece);
+        applies.then(|| style.z_index()).flatten()
+    }
+
+    /// The pseudo-element whose generated box this record holds, from the record's flags.
+    pub(crate) fn pseudo_source(&self, piece: RecordPiece) -> Option<PseudoSource> {
+        let block = self.block(piece)?;
+        let pseudo = match block.flags & (RECORD_BEFORE | RECORD_AFTER) {
+            RECORD_BEFORE => PseudoElement::Before,
+            RECORD_AFTER => PseudoElement::After,
+            _ => return None,
+        };
+        Some(PseudoSource {
+            origin: block.node,
+            pseudo,
+            parent: None,
+        })
+    }
+
+    /// Whether the piece or an anonymous block of its node holds a paragraph's lines.
+    pub(crate) fn has_lines(&self, piece: RecordPiece) -> Option<bool> {
+        let block = self.block(piece)?;
+        let end = block.end.max(piece.0 + 1);
+        let paragraphs = &self.records.paragraphs;
+        for index in 0..paragraphs.len() {
+            let Some(paragraph) = paragraphs.get(index) else {
+                continue;
+            };
+            let inside = paragraph.block > piece.0 && paragraph.block < end;
+            let anonymous = inside
+                && self
+                    .records
+                    .blocks
+                    .get(paragraph.block)
+                    .is_some_and(|other| other.node == block.node);
+            if paragraph.block == piece.0 || anonymous {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     pub(crate) fn is_live(&self, piece: RecordPiece) -> bool {

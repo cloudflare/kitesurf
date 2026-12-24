@@ -17,13 +17,23 @@ use crate::fragment::{
 };
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::query::{self, RunText, ScrollState};
-use crate::sweep::read::RecordChildren;
-use crate::view_records::RecordSource;
+use crate::sweep::read::{NodeIndex, ReadStyles, RecordChildren, RecordPiece};
+use crate::sweep::read_lines::LinesRef;
+use crate::sweep::walk::Records;
 use crate::{BoxId, FragmentId, LayoutEngine};
+pub use crate::sweep::read_lines::LineCache;
+pub use crate::view_records::RecordSource;
 
 /// The high bit of a piece marks a record index; without it the low bits are a dense fragment
 /// index, shifted past the records.
 const RECORD_BIT: u32 = 1 << 31;
+
+/// The records of one page with the style table and node index that read them.
+pub struct RecordRead<'a> {
+    pub(crate) records: &'a Records,
+    pub(crate) styles: ReadStyles<'a>,
+    pub(crate) index: NodeIndex,
+}
 
 #[derive(Clone, Copy)]
 pub struct LayoutView<'a> {
@@ -59,6 +69,33 @@ pub struct PieceFacts {
     pub skips_contents: bool,
     pub is_sticky: bool,
     pub transform: Option<[f32; 6]>,
+}
+
+/// One line of a piece with its items, built from the records.
+pub struct ViewLine {
+    pub rect: PhysicalRect,
+    pub baseline: f32,
+    pub items: Vec<ViewItem>,
+}
+
+/// The lines of one record piece and the glyphs their text runs index.
+pub struct ViewLines {
+    pub lines: Vec<ViewLine>,
+    pub glyphs: Vec<FragmentGlyph>,
+}
+
+/// Answer a boolean question from the records first, else from the bridge fragments.
+macro_rules! record_flag {
+    ($name:ident) => {
+        #[inline]
+        pub fn $name(self, piece: Piece) -> bool {
+            if let Some(value) = self.record_answer(piece, |records, id| records.$name(id)) {
+                return value;
+            }
+            self.fragment(piece)
+                .is_some_and(|fragment| fragment.$name())
+        }
+    };
 }
 
 /// Children of a piece from records, fragments, or nothing.
@@ -230,6 +267,13 @@ impl<'a> Line<'a> {
 }
 
 impl LayoutEngine {
+    /// The records of the last layout, with the tables that read them. None when the old
+    /// layout owns the page.
+    pub fn record_read<'a>(&'a self, doc: &'a Document) -> Option<RecordRead<'a>> {
+        let layout = self.records.as_deref()?;
+        Some(RecordRead::of(layout, doc))
+    }
+
     pub fn view(&self) -> LayoutView<'_> {
         LayoutView {
             fragments: self.fragments(),
@@ -251,6 +295,18 @@ impl<'a> LayoutView<'a> {
             scroll: None,
             engine: None,
             records: None,
+        }
+    }
+
+    /// A view over one page's records, with the engine's fragments for the answers the records
+    /// do not give yet.
+    pub fn from_records(source: &'a RecordSource<'a>, engine: &'a LayoutEngine) -> Self {
+        Self {
+            fragments: engine.fragments(),
+            boxes: Some(engine.boxes()),
+            scroll: Some(engine.scroll()),
+            engine: Some(engine),
+            records: Some(source),
         }
     }
 
@@ -317,12 +373,21 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn own_pieces(self, node: NodeId) -> impl Iterator<Item = Piece> + Clone + 'a {
+        let record = self
+            .records
+            .and_then(|records| records.first_piece(node))
+            .map(Piece::of_record);
         let offset = self.record_offset();
-        self.fragments
-            .fragments_for_node(node)
-            .iter()
-            .copied()
-            .map(move |id| Piece::of_fragment(id.index(), offset))
+        // A node the records hold is one box; only the rest fall back to the bridge fragments.
+        let list: &'a [FragmentId] = match record {
+            Some(_) => &[],
+            None => self.fragments.fragments_for_node(node),
+        };
+        record.into_iter().chain(
+            list.iter()
+                .copied()
+                .map(move |id| Piece::of_fragment(id.index(), offset)),
+        )
     }
 
     #[inline]
@@ -345,6 +410,26 @@ impl<'a> LayoutView<'a> {
                 .inline_fragment_for_node(node)
                 .map(|id| self.fragment_piece(id))
         })
+    }
+
+    /// Whether the piece has a child to paint, from the records or the bridge fragments.
+    #[inline]
+    pub fn has_children(self, piece: Piece) -> bool {
+        if let Some((id, records)) = self.record_piece(piece) {
+            return records.children(id).next().is_some();
+        }
+        self.facts(piece)
+            .is_some_and(|facts| facts.first_child.is_some())
+    }
+
+    /// The band index of a piece's children when its fragments have one. Record children are
+    /// walked from the first child through its siblings.
+    #[inline]
+    pub fn child_spans(self, piece: Piece) -> Option<crate::child_index::ParentIndex<'a>> {
+        if self.record_piece(piece).is_some() {
+            return None;
+        }
+        self.fragments.child_index().get(self.fragment_id(piece)?)
     }
 
     #[inline]
@@ -403,8 +488,12 @@ impl<'a> LayoutView<'a> {
         self.fragment(piece).is_some()
     }
 
+    /// Whether the piece holds lines that are shaped on demand rather than kept shaped.
     #[inline]
     pub fn is_evicted_inline(self, piece: Piece) -> bool {
+        if let Some(lines) = self.record_answer(piece, |records, id| records.has_lines(id)) {
+            return lines;
+        }
         self.fragment(piece).is_some_and(|fragment| {
             matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
         })
@@ -412,7 +501,7 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn has_evicted(self) -> bool {
-        self.fragments.has_evicted()
+        self.records.is_some() || self.fragments.has_evicted()
     }
 
     #[inline]
@@ -425,18 +514,6 @@ impl<'a> LayoutView<'a> {
         self.fragments
             .field_text(self.fragment_id(piece)?)
             .map(|text| &**text)
-    }
-
-    #[inline]
-    pub fn visibility_hidden(self, piece: Piece) -> bool {
-        self.fragment(piece)
-            .is_some_and(|fragment| fragment.visibility_hidden())
-    }
-
-    #[inline]
-    pub fn skips_contents(self, piece: Piece) -> bool {
-        self.fragment(piece)
-            .is_some_and(|fragment| fragment.skips_contents())
     }
 
     #[inline]
@@ -462,6 +539,25 @@ impl<'a> LayoutView<'a> {
 
     #[inline]
     pub fn facts(self, piece: Piece) -> Option<PieceFacts> {
+        if let Some((id, records)) = self.record_piece(piece) {
+            let border = records.border_box(id)?.0;
+            let child = records.children(id).next();
+            return Some(PieceFacts {
+                border,
+                node: records.node(id),
+                first_child: child.map(|piece| Piece::of_record(piece.0)),
+                next_sibling: records.next_paint_sibling(id).map(Piece::of_record),
+                is_stacking_context: records.is_stacking_context(id).unwrap_or(false),
+                is_fixed_position: records.is_fixed_position(id).unwrap_or(false),
+                is_positioned: records.is_positioned(id).unwrap_or(false),
+                is_float: records.is_float(id).unwrap_or(false),
+                is_inline_level: records.is_inline_level(id).unwrap_or(false),
+                clips_overflow: records.clips_overflow(id).unwrap_or(false),
+                skips_contents: records.skips_contents(id).unwrap_or(false),
+                is_sticky: records.is_sticky(id).unwrap_or(false),
+                transform: records.transform(id),
+            });
+        }
         let id = self.fragment_id(piece)?;
         let fragment = self.fragments.get(id)?;
         Some(PieceFacts {
@@ -484,7 +580,7 @@ impl<'a> LayoutView<'a> {
     #[inline]
     pub fn next_sibling(self, piece: Piece) -> Option<Piece> {
         if let Some((id, records)) = self.record_piece(piece) {
-            return records.next_sibling(id).map(Piece::of_record);
+            return records.next_paint_sibling(id).map(Piece::of_record);
         }
         let next = self.fragment(piece)?.next_sibling?;
         Some(self.fragment_piece(next))
@@ -498,43 +594,104 @@ impl<'a> LayoutView<'a> {
         self.fragment(piece)?.node_id
     }
 
-    #[inline]
-    pub fn is_stacking_context(self, piece: Piece) -> bool {
-        self.fragment(piece)
-            .is_some_and(|fragment| fragment.is_stacking_context())
-    }
-
-    #[inline]
-    pub fn is_positioned(self, piece: Piece) -> bool {
-        self.fragment(piece)
-            .is_some_and(|fragment| fragment.is_positioned())
-    }
-
-    #[inline]
-    pub fn is_float(self, piece: Piece) -> bool {
-        self.fragment(piece)
-            .is_some_and(|fragment| fragment.is_float())
-    }
-
-    #[inline]
-    pub fn is_inline_level(self, piece: Piece) -> bool {
-        self.fragment(piece)
-            .is_some_and(|fragment| fragment.is_inline_level())
-    }
+    record_flag!(is_stacking_context);
+    record_flag!(is_positioned);
+    record_flag!(is_float);
+    record_flag!(is_inline_level);
+    record_flag!(skips_contents);
+    record_flag!(visibility_hidden);
+    record_flag!(is_fixed_position);
+    record_flag!(clips_overflow);
 
     #[inline]
     pub fn z_index(self, piece: Piece) -> Option<i32> {
+        if let Some((id, records)) = self.record_piece(piece) {
+            return records.z_index(id);
+        }
         let id = self.fragment_id(piece)?;
         self.fragments.get(id)?.z_index(self.fragments)
     }
 
     #[inline]
     pub fn has_lines(self, piece: Piece) -> bool {
+        if let Some(lines) = self.record_answer(piece, |records, id| records.has_lines(id)) {
+            return lines;
+        }
         let Some(fragment) = self.fragment(piece) else {
             return false;
         };
         !self.fragments.lines_for(fragment).is_empty()
             || matches!(fragment.payload(), FragmentPayload::LineRange { .. })
+    }
+
+    /// The lines of a record piece, shaped on demand. None for fragment pieces and for a page
+    /// that has no line cache.
+    pub fn record_lines(self, piece: Piece, cache: &LineCache<'_>) -> Option<ViewLines> {
+        let id = self.record_piece(piece)?.0;
+        cache.with_lines(RecordPiece(id), |lines| self.view_lines_of(lines))
+    }
+
+    fn view_lines_of(self, lines: LinesRef<'_>) -> ViewLines {
+        let mut out = ViewLines {
+            lines: Vec::with_capacity(lines.lines.len()),
+            glyphs: lines.glyphs.clone(),
+        };
+        for (index, line) in lines.lines.iter().enumerate() {
+            let start = line.item_start as usize;
+            let end = start.saturating_add(line.item_len as usize);
+            let items = lines.items.get(start..end).unwrap_or_default();
+            let mut items: Vec<ViewItem> = Line {
+                rect: line.rect,
+                baseline: line.baseline,
+                items,
+                offset: 0,
+            }
+            .items()
+            .collect();
+            let (from, len) = lines.line_atomics.get(index).copied().unwrap_or((0, 0));
+            let (from, to) = (from as usize, from as usize + len as usize);
+            for atomic in lines.atomics.get(from..to).unwrap_or_default() {
+                let Some(piece) = atomic.node.and_then(|node| self.first_piece(node)) else {
+                    continue;
+                };
+                items.push(ViewItem::Atomic {
+                    piece,
+                    x: atomic.x,
+                    y: atomic.y,
+                });
+            }
+            out.lines.push(ViewLine {
+                rect: line.rect,
+                baseline: line.baseline,
+                items,
+            });
+        }
+        out
+    }
+
+    /// The pseudo-element that generated `piece`'s box or wraps it, from records or boxes.
+    #[inline]
+    pub fn generating_pseudo(self, piece: Piece) -> Option<PseudoSource> {
+        if let Some(source) = self.record_answer(piece, |records, id| records.pseudo_source(id)) {
+            return Some(source);
+        }
+        self.boxes?.generating_pseudo(self.box_id(piece)?)
+    }
+
+    /// The pseudo-element whose principal box `piece` is.
+    #[inline]
+    pub fn pseudo_box(self, piece: Piece) -> Option<PseudoSource> {
+        if let Some(source) = self.record_answer(piece, |records, id| records.pseudo_source(id)) {
+            return Some(source);
+        }
+        self.boxes?.pseudo_box(self.box_id(piece)?)
+    }
+
+    /// The image URL of a generated replaced box, which has no DOM node to find it by.
+    #[inline]
+    pub fn content_image_url(self, piece: Piece) -> Option<&'a str> {
+        let boxes = self.boxes?;
+        boxes.content_image_url(self.box_id(piece)?)
     }
 
     #[inline]
@@ -805,25 +962,6 @@ impl<'a> LayoutView<'a> {
             },
         );
         scroll
-    }
-
-    #[inline]
-    pub fn is_fixed_position(self, piece: Piece) -> bool {
-        if let Some(fixed) = self.record_answer(piece, |records, id| records.is_fixed_position(id))
-        {
-            return fixed;
-        }
-        self.fragment(piece)
-            .is_some_and(|fragment| fragment.is_fixed_position())
-    }
-
-    #[inline]
-    pub fn clips_overflow(self, piece: Piece) -> bool {
-        if let Some(clips) = self.record_answer(piece, |records, id| records.clips_overflow(id)) {
-            return clips;
-        }
-        self.fragment(piece)
-            .is_some_and(|fragment| fragment.clips_overflow())
     }
 
     #[inline]

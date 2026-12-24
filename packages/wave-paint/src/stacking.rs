@@ -1465,8 +1465,7 @@ impl<'a> PlanBuilder<'a> {
             index.visit_rev(top, bottom, |id| push(id, pending));
             return;
         }
-        // Fragment child index is keyed by FragmentId; record views need a piece-keyed index.
-        if let Some(index) = self.view.child_index().get(FragmentId::from(parent_id)) {
+        if let Some(index) = self.view.child_spans(parent_id) {
             let view = self.view;
             index.visit_rev(top, bottom, |id| push(view.piece(id), pending));
             return;
@@ -1693,7 +1692,7 @@ impl<'a> PlanBuilder<'a> {
         scratch: &mut PlanScratch,
     ) {
         let skips_contents = self.view.skips_contents(id);
-        let has_children = !skips_contents && self.view.children(id).next().is_some();
+        let has_children = !skips_contents && self.view.has_children(id);
         let needs_group = has_children || (visible && !skips_contents && self.has_lines(id));
         let group_index = if needs_group {
             Some(scratch.alloc_group())

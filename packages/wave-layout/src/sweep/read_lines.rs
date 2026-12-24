@@ -426,7 +426,7 @@ struct CacheState {
 }
 
 /// Lines of the paragraphs near the screen, shaped on demand and kept in a bounded LRU cache.
-pub(crate) struct LineCache<'a> {
+pub struct LineCache<'a> {
     view: RecordView<'a>,
     styles: RefCell<Styles<'a>>,
     text: RefCell<TextContext>,

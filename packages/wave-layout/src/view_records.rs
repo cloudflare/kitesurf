@@ -6,14 +6,24 @@
 //! records. A method that returns None leaves the question to the fragment answer.
 
 use wave_dom::NodeId;
+use wave_text::fonts::FontRegistry;
 
+use crate::box_tree::PseudoSource;
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::query::ScrollState;
 use crate::sweep::read::{NodeIndex, ReadStyles, RecordChildren, RecordPiece, RecordView};
+use crate::sweep::read_lines::LineCache;
 use crate::sweep::read_scroll::ScrollView;
 use crate::sweep::read_transform::RecordTransform;
 use crate::sweep::walk::Records;
-use crate::view::{Edges, Rounded};
+use crate::view::{Edges, RecordRead, Rounded};
+
+impl<'a> RecordRead<'a> {
+    /// The readers over these records, borrowing the tables of `self`.
+    pub fn source<'s>(&'s self) -> RecordSource<'s> {
+        RecordSource::new(self.records, &self.styles, &self.index)
+    }
+}
 
 /// Forward a method whose first argument is a record piece to one of the record readers.
 macro_rules! forward_piece {
@@ -45,7 +55,11 @@ pub struct RecordSource<'a> {
 }
 
 impl<'a> RecordSource<'a> {
-    pub fn new(records: &'a Records, styles: &'a ReadStyles<'a>, index: &'a NodeIndex) -> Self {
+    pub(crate) fn new(
+        records: &'a Records,
+        styles: &'a ReadStyles<'a>,
+        index: &'a NodeIndex,
+    ) -> Self {
         let doc = styles.doc();
         let view = RecordView::new(doc, styles, records, index, None);
         let transform = RecordTransform::new(doc, view, records, index);
@@ -55,6 +69,11 @@ impl<'a> RecordSource<'a> {
             transform,
             scroll: scroll_view,
         }
+    }
+
+    /// The cache that shapes the lines of these records' paragraphs on demand.
+    pub fn line_cache(&self, fonts: &FontRegistry) -> LineCache<'_> {
+        LineCache::new(self.view, fonts)
     }
 
     pub(crate) fn len(&self) -> u32 {
@@ -78,7 +97,11 @@ impl<'a> RecordSource<'a> {
     }
 
     pub(crate) fn children(&self, id: u32) -> RecordChildren<'a> {
-        self.view.children(RecordPiece(id))
+        self.view.all_children(RecordPiece(id))
+    }
+
+    pub(crate) fn next_paint_sibling(&self, id: u32) -> Option<u32> {
+        self.view.next_paint_sibling(RecordPiece(id)).map(|p| p.0)
     }
 
     pub(crate) fn sticky_nodes(&self) -> Vec<(u32, Option<NodeId>)> {
@@ -99,6 +122,15 @@ impl<'a> RecordSource<'a> {
         margin() -> Option<PhysicalEdges>;
         absolute_layout_rect() -> Option<PhysicalRect>;
         doc_position() -> Option<PhysicalPoint>;
+        is_positioned() -> Option<bool>;
+        is_float() -> Option<bool>;
+        is_stacking_context() -> Option<bool>;
+        is_inline_level() -> Option<bool>;
+        skips_contents() -> Option<bool>;
+        visibility_hidden() -> Option<bool>;
+        z_index() -> Option<i32>;
+        pseudo_source() -> Option<PseudoSource>;
+        has_lines() -> Option<bool>;
     }
 
     forward_piece! { scroll:
