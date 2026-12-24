@@ -627,12 +627,22 @@ fn top_block_promotes_slides_shrinks_and_frees_preserving_bytes() {
     check(a3, six.size(), 201);
     check(b1, b1_layout.size(), 202);
     fill(a3, eight.size(), 201);
+    let end_at_eight = alloc.heap.0.oom_handler.0.end_addr();
     let one = layout(1024 * 1024, 8);
     let a4 = alloc.realloc(a3, eight, one.size());
-    assert!(!a4.is_null() && (a4 as usize) > (a3 as usize));
+    assert_eq!(a4, a3);
+    assert_eq!(
+        alloc.heap.0.oom_handler.4.end as usize,
+        (a4 as usize) + one.size()
+    );
     check(a4, one.size(), 201);
     check(b1, b1_layout.size(), 202);
-    alloc.dealloc(a4, one);
+    let a5 = alloc.realloc(a4, one, eight.size());
+    assert_eq!(a5, a4);
+    assert_eq!(alloc.heap.0.oom_handler.0.end_addr(), end_at_eight);
+    check(a5, one.size(), 201);
+    check(b1, b1_layout.size(), 202);
+    alloc.dealloc(a5, eight);
     alloc.dealloc(b1, b1_layout);
     assert_eq!(wind::heap::cell_table_hint(), 0);
 }
@@ -956,8 +966,8 @@ fn alloc_zeroed_skips_fresh_and_clears_reuse_shrink_slide_aligned_and_hi_span() 
     fill_byte(top4, four.size(), 0xEE);
     let two = layout(2 << 20, 8);
     let top2 = alloc.realloc(top4, four, two.size());
-    assert!(!top2.is_null());
-    let list_layout = layout((2 << 20) + 4096, 8);
+    assert_eq!(top2, top4);
+    let list_layout = layout(1 << 20, 8);
     let list = alloc.alloc(list_layout);
     assert!(!list.is_null());
     fill_byte(list, list_layout.size(), 0x42);
@@ -1142,4 +1152,39 @@ fn alloc_zeroed_dirty_page_source_clears_everything() {
     check_zero(p, two.size());
     alloc.dealloc(p, two);
     alloc.dealloc(init, init_layout);
+}
+#[test]
+fn shrink_top_tail_is_reused_by_hi_span_without_growing_memory() {
+    let mut alloc = TestAlloc::new(MockPages::new());
+    let one = layout(1 << 20, 8);
+    let top = alloc.alloc(one);
+    assert!(!top.is_null());
+    fill_byte(top, one.size(), 0xDD);
+    wind::heap::CELL_TABLE.store(top as usize, Relaxed);
+    let four = layout(4 << 20, 8);
+    let top4 = alloc.realloc(top, one, four.size());
+    assert!(!top4.is_null() && top4 != top);
+    fill_byte(top4, four.size(), 0xDD);
+    let end_at_four = alloc.heap.0.oom_handler.0.end_addr();
+    let top1 = alloc.realloc(top4, four, one.size());
+    assert_eq!(top1, top4);
+    assert_eq!(
+        alloc.heap.0.oom_handler.4.end as usize,
+        (top1 as usize) + one.size()
+    );
+    let skipped_before = alloc.heap.1;
+    let two = layout(2 << 20, 8);
+    let hi = alloc.alloc_zeroed(two);
+    assert!(!hi.is_null());
+    assert!((hi as usize) >= (top1 as usize) + one.size());
+    assert_eq!(alloc.heap.0.oom_handler.0.end_addr(), end_at_four);
+    assert_eq!(alloc.heap.1, skipped_before);
+    check_zero(hi, two.size());
+    alloc.dealloc(hi, two);
+    assert!(alloc.heap.0.oom_handler.4.at_end);
+    let top4_again = alloc.realloc(top1, one, four.size());
+    assert_eq!(top4_again, top1);
+    assert_eq!(alloc.heap.0.oom_handler.0.end_addr(), end_at_four);
+    alloc.dealloc(top4_again, four);
+    assert_eq!(wind::heap::cell_table_hint(), 0);
 }

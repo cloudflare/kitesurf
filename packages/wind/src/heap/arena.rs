@@ -353,8 +353,8 @@ impl<T: BufferBytes> Arena<T> {
         (self.slots.len() - 1) as u32
     }
 
-    /// Fires within 256 KiB of a growth >= 256 KiB for arenas written without `&mut Heap`,
-    /// so safe points and page refills make room before the list grows.
+    /// Fires when free room drops to at most an eighth of `old_bytes` (capped at 256 KiB),
+    /// so freshly grown arenas do not trigger redundant room requests or stale probes.
     #[inline]
     pub(crate) fn imminent_growth(&self) -> Option<(usize, usize, usize)> {
         let cap = self.slots.capacity();
@@ -363,7 +363,8 @@ impl<T: BufferBytes> Arena<T> {
             return None;
         }
         let free_slots = self.meta.unused + (cap - self.slots.len());
-        if free_slots.saturating_mul(Self::SLOT_BYTES) > ROOM_LOOKAHEAD_BYTES {
+        let lookahead = (old_bytes / 8).min(ROOM_LOOKAHEAD_BYTES);
+        if free_slots.saturating_mul(Self::SLOT_BYTES) > lookahead {
             return None;
         }
         let add = if old_bytes >= QUARTER_GROW_BYTES {
