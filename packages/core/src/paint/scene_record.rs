@@ -2550,13 +2550,30 @@ const MAX_CACHED_BLOB_HASHES: usize = 256;
 
 type BlobHashCache = HashMap<(usize, usize), (WeakBlob<u8>, u64)>;
 
+thread_local! {
+    static BLOB_HASH_CACHE: std::cell::RefCell<BlobHashCache> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn insert_blob_hash(cache: &mut BlobHashCache, key: (usize, usize), blob: &Blob<u8>, hash: u64) {
+    if cache.len() >= MAX_CACHED_BLOB_HASHES {
+        cache.retain(|_, (owner, _)| owner.upgrade().is_some());
+        if cache.len() >= MAX_CACHED_BLOB_HASHES {
+            cache.clear();
+        }
+    }
+    cache.insert(key, (blob.downgrade(), hash));
+}
+
+/// Remember `hash` for `blob` so the first paint does not hash its bytes again.
+pub(crate) fn remember_blob_hash(blob: &Blob<u8>, hash: u64) {
+    let key = (blob.data().as_ptr() as usize, blob.len());
+    BLOB_HASH_CACHE.with(|c| insert_blob_hash(&mut c.borrow_mut(), key, blob, hash));
+}
+
 /// Content hash of `blob`, remembered by address while its data is alive. A freed address can be
 /// reused by other data, so an entry whose blob is gone never counts.
 pub(crate) fn blob_content_hash(blob: &Blob<u8>) -> u64 {
-    thread_local! {
-        static BLOB_HASH_CACHE: std::cell::RefCell<BlobHashCache> =
-            std::cell::RefCell::new(HashMap::new());
-    }
     let key = (blob.data().as_ptr() as usize, blob.len());
     BLOB_HASH_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
@@ -2565,14 +2582,8 @@ pub(crate) fn blob_content_hash(blob: &Blob<u8>) -> u64 {
                 return *hash;
             }
         }
-        if cache.len() >= MAX_CACHED_BLOB_HASHES {
-            cache.retain(|_, (owner, _)| owner.upgrade().is_some());
-            if cache.len() >= MAX_CACHED_BLOB_HASHES {
-                cache.clear();
-            }
-        }
         let hash = fx_hash_u64(blob.data());
-        cache.insert(key, (blob.downgrade(), hash));
+        insert_blob_hash(&mut cache, key, blob, hash);
         hash
     })
 }

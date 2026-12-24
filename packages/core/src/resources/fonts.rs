@@ -11,7 +11,9 @@ use std::collections::{HashMap, HashSet};
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::paint::font_container::{inflate_font_container, FontContainer, MAX_DECOMPRESSED_FONT_BYTES};
-use crate::paint::scene_record::{font_data_key, fx_hash_u64};
+use crate::paint::scene_record::{
+    blob_content_hash, font_data_key, fx_hash_u64, remember_blob_hash,
+};
 use peniko::Blob;
 use wave_text::fonts::{
     decode_font_blob, FontFaceDescriptors as WaveFontFaceDescriptors, FontId as WaveFontId,
@@ -1291,11 +1293,37 @@ pub fn finish_font_upgrade() -> bool {
     false
 }
 
-fn note_font_asset(bytes: &[u8], path: &'static str) {
-    let h = font_data_key(fx_hash_u64(bytes), 0);
+fn note_font_asset_hash(hash: u64, face_index: u32, path: &'static str) {
+    let h = font_data_key(hash, face_index);
     FONT_ASSET_HASHES.with(|c| {
         c.borrow_mut().insert(h, path);
     });
+}
+
+fn note_font_asset(bytes: &[u8], path: &'static str) {
+    note_font_asset_hash(fx_hash_u64(bytes), 0, path);
+}
+
+/// Seed the scene's blob-hash cache with the registered UA faces so painting never rehashes
+/// their bytes. A face the registry copied or decompressed is hashed once here instead.
+fn seed_ua_blob_hashes(raw: Vec<(usize, usize, u64, &'static str)>) {
+    for (ptr, len, hash, path) in raw {
+        let entries = WAVE_PATH_IDS.with(|c| c.borrow().get(path).cloned());
+        let Some(entries) = entries else {
+            continue;
+        };
+        for (id, face_index) in entries {
+            let blob = with_wave_font_registry(|reg| reg.font_blob(id).map(|(b, _)| b.clone()));
+            let Some(blob) = blob else {
+                continue;
+            };
+            if blob.data().as_ptr() as usize == ptr && blob.len() == len {
+                remember_blob_hash(&blob, hash);
+            } else {
+                note_font_asset_hash(blob_content_hash(&blob), face_index, path);
+            }
+        }
+    }
 }
 
 pub(crate) fn font_asset_name_for_hash(hash: u64) -> Option<&'static str> {
@@ -1920,7 +1948,6 @@ pub fn register_ua_fonts(
         mono: strip(mono_bytes),
     };
 
-    // The hash covers the exact bytes the registry will carry.
     let face_bytes = faces
         .sans
         .iter()
@@ -1928,12 +1955,17 @@ pub fn register_ua_fonts(
         .chain(&faces.serif)
         .chain(&faces.georgia)
         .chain(std::iter::once(&faces.mono));
+    let mut raw_hashes: Vec<(usize, usize, u64, &'static str)> = Vec::new();
     for (bytes, path) in face_bytes.zip(profile.paths().into_iter().chain([MONO_PATH])) {
-        if !bytes.is_empty() && !path.is_empty() {
-            note_font_asset(bytes, path);
+        if bytes.is_empty() || path.is_empty() {
+            continue;
         }
+        let hash = fx_hash_u64(bytes);
+        note_font_asset_hash(hash, 0, path);
+        raw_hashes.push((bytes.as_ptr() as usize, bytes.len(), hash, path));
     }
     wave_populate_ua_fonts(faces, profile);
+    seed_ua_blob_hashes(raw_hashes);
 
     UA_FONT_PROFILE.with(|c| c.set(Some(profile)));
     UA_FONTS_REGISTERED.with(|c| c.set(true));
