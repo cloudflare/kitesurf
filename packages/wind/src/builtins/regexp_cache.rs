@@ -591,6 +591,7 @@ fn invalid_flags(text: &str) -> JsError {
     )
 }
 
+#[inline(never)]
 #[optimize(size)]
 fn invalid_pattern(pattern: &[u16], flags: RegExpFlags, reason: &str) -> JsError {
     let source = String::from_utf16_lossy(&escape_regexp_source_units(pattern));
@@ -637,6 +638,7 @@ fn parse_flag_units(units: impl IntoIterator<Item = u16>) -> Option<RegExpFlags>
     (!both).then_some(RegExpFlags(bits))
 }
 
+#[inline(never)]
 #[optimize(size)]
 fn validate_regexp_flags(flags: RegExpFlags) -> Result<RegExpFlags, JsError> {
     let both = flags.0 & RegExpFlags::UNICODE != 0 && flags.0 & RegExpFlags::UNICODE_SETS != 0;
@@ -709,7 +711,7 @@ pub fn validate_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<(), JsErro
     let (codepoints, regress_flags) = decode_and_flags(pattern, flags)?;
     regress::backends::try_parse(codepoints.iter().copied(), regress_flags)
         .map(|_| ())
-        .map_err(|err| invalid_pattern(pattern, flags, &err.to_string()))
+        .map_err(|error| invalid_regress_error(pattern, flags, &error))
 }
 
 fn regress_flags(flags: RegExpFlags, unicode: bool) -> regress::Flags {
@@ -724,6 +726,14 @@ fn regress_flags(flags: RegExpFlags, unicode: bool) -> regress::Flags {
     }
 }
 
+/// Converts a regress parse or compile error into a JS syntax error.
+#[inline(never)]
+#[optimize(size)]
+fn invalid_regress_error(pattern: &[u16], flags: RegExpFlags, error: &regress::Error) -> JsError {
+    invalid_pattern(pattern, flags, &error.to_string())
+}
+
+#[inline(never)]
 #[optimize(size)]
 fn decode_and_flags(
     pattern: &[u16],
@@ -736,15 +746,23 @@ fn decode_and_flags(
     Ok((codepoints, regress_flags))
 }
 
+/// Decodes the pattern and compiles it with regress, mapping syntax errors.
+#[inline(never)]
+#[optimize(size)]
+fn compile_regress(pattern: &[u16], flags: RegExpFlags) -> Result<regress::Regex, JsError> {
+    let (codepoints, regress_flags) = decode_and_flags(pattern, flags)?;
+    regress::Regex::from_unicode(codepoints.iter().copied(), regress_flags)
+        .map_err(|error| invalid_regress_error(pattern, flags, &error))
+}
+
+#[inline(never)]
 #[optimize(size)]
 fn compile_named(
     pattern: &[u16],
     flags: RegExpFlags,
     named: Vec<(Box<str>, u32)>,
 ) -> Result<CompiledRegExp, JsError> {
-    let (codepoints, regress_flags) = decode_and_flags(pattern, flags)?;
-    let regex = regress::Regex::from_unicode(codepoints.iter().copied(), regress_flags)
-        .map_err(|err| invalid_pattern(pattern, flags, &err.to_string()))?;
+    let regex = compile_regress(pattern, flags)?;
     #[cfg(test)]
     FULL_REGEX_COMPILES.with(|count| count.set(count.get() + 1));
     Ok(CompiledRegExp {

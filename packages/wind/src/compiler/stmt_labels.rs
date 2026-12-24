@@ -9,13 +9,14 @@ use smallvec::SmallVec;
 use crate::atom::Atom;
 use crate::compiler::emit::Compiler;
 use crate::error::Span;
-use crate::parser::ast::{StmtId, StmtKind};
+use crate::parser::ast::{ExprId, ForHead, StmtId, StmtKind};
 
 use super::for_await::IterKind;
 use super::{Ctx, R, is_iteration_stmt};
 
 impl<'a> Compiler<'a> {
     #[optimize(size)]
+    #[inline(never)]
     pub(super) fn compile_labeled(
         &mut self,
         label: Atom,
@@ -55,6 +56,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    #[inline(never)]
     fn compile_labeled_loop(
         &mut self,
         labels: &[Atom],
@@ -80,26 +82,11 @@ impl<'a> Compiler<'a> {
             StmtKind::While { test, body } => {
                 let (test, body) = (*test, *body);
                 let head = self.open_loop(test, false, span)?;
-                self.push_loop_targets(labels, head.end, head.test);
-                let result = self.compile_stmt_with(body, ctx);
-                self.pop_loop_targets(labels);
-                result?;
+                self.compile_loop_body(body, labels, head.end, head.test, ctx)?;
                 self.close_loop(&head, test, span)
             }
             StmtKind::DoWhile { body, test } => {
-                let (body, test) = (*body, *test);
-                let start = self.new_label();
-                let cont = self.new_label();
-                let end = self.new_label();
-                self.bind_label(start);
-                self.push_loop_targets(labels, end, cont);
-                let result = self.compile_stmt_with(body, ctx);
-                self.pop_loop_targets(labels);
-                result?;
-                self.bind_label(cont);
-                self.emit_loop_test(test, (start, end), span)?;
-                self.bind_label(end);
-                Ok(())
+                self.compile_do_while(*body, *test, labels, span, ctx)
             }
             StmtKind::For {
                 init,
@@ -115,15 +102,65 @@ impl<'a> Compiler<'a> {
                 right,
                 body,
                 is_await,
-            } => {
-                let kind = if *is_await {
-                    IterKind::Await
-                } else {
-                    IterKind::Sync
-                };
-                self.compile_for_head(kind, left, *right, *body, labels, span, ctx)
-            }
+            } => self.compile_for_of(left, *right, *body, *is_await, labels, span, ctx),
             _ => Ok(()),
         }
+    }
+
+    #[inline(always)]
+    fn compile_loop_body(
+        &mut self,
+        body: StmtId,
+        labels: &[Atom],
+        brk: usize,
+        cont: usize,
+        ctx: &mut Ctx,
+    ) -> R {
+        self.push_loop_targets(labels, brk, cont);
+        let result = self.compile_stmt_with(body, ctx);
+        self.pop_loop_targets(labels);
+        result
+    }
+
+    #[optimize(size)]
+    #[inline(never)]
+    fn compile_do_while(
+        &mut self,
+        body: StmtId,
+        test: ExprId,
+        labels: &[Atom],
+        span: Span,
+        ctx: &mut Ctx,
+    ) -> R {
+        let start = self.new_label();
+        let cont = self.new_label();
+        let end = self.new_label();
+        self.bind_label(start);
+        self.compile_loop_body(body, labels, end, cont, ctx)?;
+        self.bind_label(cont);
+        self.emit_loop_test(test, (start, end), span)?;
+        self.bind_label(end);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[optimize(size)]
+    #[inline(never)]
+    fn compile_for_of(
+        &mut self,
+        left: &ForHead,
+        right: ExprId,
+        body: StmtId,
+        is_await: bool,
+        labels: &[Atom],
+        span: Span,
+        ctx: &mut Ctx,
+    ) -> R {
+        let kind = if is_await {
+            IterKind::Await
+        } else {
+            IterKind::Sync
+        };
+        self.compile_for_head(kind, left, right, body, labels, span, ctx)
     }
 }

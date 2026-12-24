@@ -36,9 +36,18 @@ impl Vm {
         let Some(store) = self.code_store.clone() else {
             return Ok(false);
         };
-        restore_chunk(&mut self.chunks, id, store.as_ref())?;
-        self.name_restored_globals(id);
+        self.restore_swapped_chunk(id, store.as_ref())?;
         Ok(true)
+    }
+
+    /// Pulls a swapped chunk back from the store and renames its globals.
+    /// Stays out of line so the resident fast path keeps no decoding frame.
+    #[inline(never)]
+    #[optimize(size)]
+    fn restore_swapped_chunk(&mut self, id: ChunkId, store: &dyn CodeStore) -> Result<(), JsError> {
+        restore_chunk(&mut self.chunks, id, store)?;
+        self.name_restored_globals(id);
+        Ok(())
     }
 
     /// Makes sure that `id` is resident, restoring it from the store if needed.

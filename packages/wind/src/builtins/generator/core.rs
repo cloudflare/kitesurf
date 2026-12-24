@@ -10,12 +10,13 @@ use crate::heap::{FLAG_DYNAMIC_CTOR, GeneratorState, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::Vm;
+use crate::vm::{NativeFnPtr, Vm};
 
 use super::{ITERATOR_CTOR_HIDDEN, ITERATOR_PROTO_HIDDEN, helpers, slots};
 use super::super::{err, fresh_object, with_roots};
 
 /// Records the intrinsic Iterator constructor and prototype for fallback lookups.
+#[optimize(size)]
 pub(crate) fn record_intrinsic_iterator(vm: &mut Vm, ctor: Value, proto: Value) {
     let ctor_atom = vm.atoms.intern(ITERATOR_CTOR_HIDDEN);
     vm.declare_hidden(ctor_atom, ctor);
@@ -24,6 +25,7 @@ pub(crate) fn record_intrinsic_iterator(vm: &mut Vm, ctor: Value, proto: Value) 
 }
 
 /// Returns the intrinsic Iterator prototype when `callee` is the Iterator constructor.
+#[optimize(size)]
 pub(crate) fn iterator_proto(vm: &mut Vm, callee: ObjectId) -> Option<ObjectId> {
     let ctor_atom = vm.atoms.intern(ITERATOR_CTOR_HIDDEN);
     let ctor = vm.global_binding(ctor_atom)?.value;
@@ -111,6 +113,7 @@ impl GeneratorRecord {
     }
 }
 
+#[optimize(size)]
 fn native_set_function_source(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -126,6 +129,7 @@ fn native_set_function_source(
     Ok(Value::UNDEFINED)
 }
 
+#[optimize(size)]
 pub(crate) fn mark_dynamic_ctor(vm: &mut Vm, value: Value) {
     if let Some(id) = value.as_object() {
         let mut header = vm.heap.header(id);
@@ -134,6 +138,7 @@ pub(crate) fn mark_dynamic_ctor(vm: &mut Vm, value: Value) {
     }
 }
 
+#[optimize(size)]
 fn async_from_sync_create(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -179,6 +184,7 @@ fn async_from_sync_create(
     })
 }
 
+#[optimize(size)]
 pub(crate) fn capture_iterator_helpers(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -189,13 +195,31 @@ pub(crate) fn capture_iterator_helpers(
     Ok(())
 }
 
+/// Interns, registers, and declares one native on the global or hidden binding.
+#[inline(never)]
+#[optimize(size)]
+fn declare_native(vm: &mut Vm, name: &str, func: NativeFnPtr, global: bool) {
+    let atom = vm.atoms.intern(name);
+    let value = vm.register_native(atom, func);
+    if global {
+        vm.declare_global(atom, value, true);
+    } else {
+        vm.declare_hidden(atom, value);
+    }
+}
+
 /// Installs `Iterator`, `Iterator.from`, and ES2025 iterator helpers.
+#[inline(never)]
+#[optimize(size)]
 pub fn install_iterator_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
     let base = vm.enter_roots();
-    let source_atom = vm.atoms.intern("__ks_set_function_source");
-    let source_fn = vm.register_native(source_atom, native_set_function_source);
-    vm.declare_global(source_atom, source_fn, true);
+    declare_native(
+        vm,
+        "__ks_set_function_source",
+        native_set_function_source,
+        true,
+    );
     let proposals = if vm.proposals {
         Value::TRUE
     } else {
@@ -204,9 +228,12 @@ pub fn install_iterator_builtins(vm: &mut Vm) {
     let proto =
         helpers::build_iterator_objects(vm, &mut host, proposals).expect("iterator objects");
     vm.root_temp(proto);
-    let create_atom = vm.atoms.intern("\0ks_async_from_sync_create");
-    let create_fn = vm.register_native(create_atom, async_from_sync_create);
-    vm.declare_hidden(create_atom, create_fn);
+    declare_native(
+        vm,
+        "\0ks_async_from_sync_create",
+        async_from_sync_create,
+        false,
+    );
     helpers::install_iterator_natives(vm, &mut host, proto).expect("iterator native helpers");
     vm.exit_roots(base);
 }

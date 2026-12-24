@@ -12,7 +12,7 @@ use crate::compiler::dynamic_scope::DynamicScope;
 use crate::compiler::emit::{Compiler, MAX_FAST_LOCAL};
 use crate::compiler::module::ModulePart;
 use crate::compiler::scope::{
-    analyze_lexicals, collect_block_lexicals, collect_function_vars, BindingKind,
+    analyze_lexicals, collect_block_lexicals, collect_function_vars, BindingKind, LexDecls,
 };
 use crate::compiler::segment::{
     check_mergeable, finish_body_buf, merge_prologue_and_body, put_buf, split_inherited_scopes,
@@ -54,6 +54,12 @@ enum ParamKind {
 
 fn chunk_flag(flag: u16, on: bool) -> u16 {
     if on { flag } else { 0 }
+}
+
+#[inline(never)]
+#[optimize(size)]
+fn too_many_params_error() -> JsError {
+    JsError::new(ErrorKind::InternalError, "too many function parameters")
 }
 
 #[optimize(size)]
@@ -199,13 +205,7 @@ impl<'a> Compiler<'a> {
         let parent_strict = self.funcs[parent].strict;
         let strict = func.strict || parent_strict;
         let is_arrow = func.is_arrow;
-        let is_async = func.is_async;
-        let is_generator = func.is_generator;
         let span = func.span;
-        let func_mentions_arguments = func.mentions_arguments;
-        let func_has_direct_eval = func.has_direct_eval;
-        let stores_new_target = !is_arrow && (func.mentions_new_target || func_has_direct_eval);
-        let func_has_var = func.has_var;
         let param_pats = arena.pat_items(params_range);
         let body_stmts = arena.stmt_items(body_range);
         self.push_func(Some(parent), strict, is_arrow, name);
@@ -221,8 +221,8 @@ impl<'a> Compiler<'a> {
         let mut flags = extra_flags
             | chunk_flag(ChunkFlags::STRICT, strict)
             | chunk_flag(ChunkFlags::ARROW, is_arrow)
-            | chunk_flag(ChunkFlags::GENERATOR, is_generator)
-            | chunk_flag(ChunkFlags::ASYNC, is_async);
+            | chunk_flag(ChunkFlags::GENERATOR, func.is_generator)
+            | chunk_flag(ChunkFlags::ASYNC, func.is_async);
         let parent_checks = is_arrow && self.funcs[parent].checks_uninitialized_this;
         let checks_uninitialized_this = flags & ChunkFlags::DERIVED_CTOR != 0 || parent_checks;
         let inherited_initialized = parent_checks && self.funcs[parent].this_initialized;
@@ -234,6 +234,36 @@ impl<'a> Compiler<'a> {
         if !is_arrow {
             self.bind_local(self.atom_this, BindingKind::Param, 0, 0, false, false)?;
         }
+        flags = self.setup_function_params(fn_id, param_pats, body_stmts, flags, strict, span)?;
+        self.emit_hoisted_functions(fn_id, body_stmts, span)?;
+        self.setup_generator_label(fn_id);
+        self.setup_constructor_prelude(fn_id, flags, checks_uninitialized_this, body_stmts, span)?;
+        if !expr_body.is_none() {
+            return self.compile_expression_body(fn_id, expr_body, params_range, span);
+        }
+        self.compile_function_body(fn_id, body_stmts, params_range, span, flags)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn setup_function_params(
+        &mut self,
+        fn_id: FnId,
+        param_pats: &[PatId],
+        body_stmts: &[StmtId],
+        mut flags: u16,
+        strict: bool,
+        span: Span,
+    ) -> Result<u16, JsError> {
+        let arena = self.arena;
+        let func = &arena.functions[fn_id.0 as usize];
+        let is_arrow = func.is_arrow;
+        let is_async = func.is_async;
+        let is_generator = func.is_generator;
+        let func_mentions_arguments = func.mentions_arguments;
+        let func_has_direct_eval = func.has_direct_eval;
+        let stores_new_target = !is_arrow && (func.mentions_new_target || func_has_direct_eval);
+        let func_has_var = func.has_var;
         let param_count = param_pats.len() as u16;
         let simple_params = param_pats
             .iter()
@@ -241,53 +271,12 @@ impl<'a> Compiler<'a> {
         let spill_params =
             simple_params && param_count > 63 && !func_mentions_arguments && !func_has_direct_eval;
         if param_count > 254 && !spill_params {
-            return Err(JsError::new(
-                ErrorKind::InternalError,
-                "too many function parameters",
-            ));
+            return Err(too_many_params_error());
         }
         self.ctx_mut().param_count = param_count;
         let mut plans: SmallVec<[ParamPlan; 8]> = SmallVec::with_capacity(param_pats.len());
         if spill_params {
-            if param_count > 254 {
-                let start_slot = param_count + 1;
-                let f = self.ctx_mut();
-                f.wide_locals_next = f.wide_locals_next.max(start_slot);
-            }
-            let mut copies: Vec<(u8, u16)> = Vec::new();
-            for (index, &pat_id) in param_pats.iter().enumerate() {
-                let PatKind::Ident(atom) = self.arena.pat(pat_id).kind else {
-                    return Err(JsError::new(
-                        ErrorKind::InternalError,
-                        "too many function parameters",
-                    ));
-                };
-                if index >= 255 {
-                    let slot = (1 + index) as u16;
-                    let f = self.ctx_mut();
-                    f.max_regs = f.max_regs.max(slot + 1);
-                    self.bind_param_name_slot(atom, 0, Some(slot))?;
-                    plans.push(ParamPlan {
-                        slot: 0,
-                        pat: pat_id,
-                        kind: ParamKind::Simple,
-                    });
-                    continue;
-                }
-                let (reg, wide) = self.alloc_local_slot(span)?;
-                if let Some(slot) = wide {
-                    copies.push(((1 + index) as u8, slot));
-                }
-                self.bind_param_name_slot(atom, reg, wide)?;
-                plans.push(ParamPlan {
-                    slot: reg,
-                    pat: pat_id,
-                    kind: ParamKind::Simple,
-                });
-            }
-            for &(src, slot) in &copies {
-                self.emit_set_wide_local(src, slot, span);
-            }
+            self.build_spill_param_plans(param_pats, param_count, span, &mut plans)?;
         } else {
             for &pat_id in param_pats {
                 let slot = self.alloc_hidden_local(span)?;
@@ -298,31 +287,7 @@ impl<'a> Compiler<'a> {
                 });
             }
         }
-        for (index, plan) in plans.iter_mut().enumerate() {
-            let pat = plan.pat;
-            let node = self.arena.pat(pat);
-            if spill_params && matches!(node.kind, PatKind::Ident(_)) {
-                continue;
-            }
-            match &node.kind {
-                PatKind::Ident(atom) => {
-                    plan.kind = ParamKind::Simple;
-                    self.bind_param_name(*atom, plan.slot)?;
-                }
-                PatKind::Rest(inner) => {
-                    plan.kind = ParamKind::Rest(index as u16);
-                    self.bind_param_pat(*inner, plan.slot, span)?;
-                }
-                PatKind::Default { pat: inner, init } => {
-                    plan.kind = ParamKind::Default(*init);
-                    self.bind_param_pat(*inner, plan.slot, span)?;
-                }
-                _ => {
-                    plan.kind = ParamKind::Destructure;
-                    self.bind_pattern_names_param(pat, span)?;
-                }
-            }
-        }
+        self.bind_param_plan_names(&mut plans, spill_params, span)?;
         let uses_arguments = !is_arrow && (func_mentions_arguments || func_has_direct_eval);
         let arguments_use = match uses_arguments {
             true => self.arguments_use(fn_id, &plans)?,
@@ -362,167 +327,372 @@ impl<'a> Compiler<'a> {
         if tuning::MANY_LOCALS && variables > usize::from(MAX_FAST_LOCAL) {
             self.order_by_use(fn_id, &mut hoisted);
         }
-        // Extra arguments and old temporaries may still sit in the registers of these variables.
-        // Not a SmallVec: nested functions recurse here, so inline space lowers the nesting limit.
-        let mut undefined_vars: Vec<(Atom, u8, Option<u16>)> = Vec::new();
-        let mut resets: Vec<(u8, Option<u16>)> = Vec::new();
         let mut lexicals = collect_block_lexicals(arena, body_stmts);
         let eval_atom = self.atom_eval;
         analyze_lexicals(arena, body_stmts, &mut lexicals, eval_atom);
         if !is_arrow && func_has_direct_eval {
             flags |= ChunkFlags::HAS_DYNAMIC_ENV;
         }
+        let mut undefined_vars: Vec<(Atom, u8, Option<u16>)> = Vec::new();
         if separate {
-            let arguments_reg = self.bind_arguments_object(uses_arguments, span)?;
-            if arguments_reg.is_some() {
-                flags |= ChunkFlags::NEEDS_ARGUMENTS;
-            }
-            if arguments_reg.is_none() {
-                for plan in &plans {
-                    if let ParamKind::Rest(leading) = plan.kind {
-                        self.emit_rest_entry(plan.slot, leading, span);
-                    }
-                }
-            }
-            self.ctx_mut().flags = flags;
-            let restricted = arguments_reg.is_some() && !strict && !simple_params;
-            self.emit_call_objects(
-                arguments_reg,
+            flags = self.setup_separate_scope(
+                flags,
+                &plans,
+                hoisted,
+                lexicals,
+                uses_arguments,
                 new_target_reg,
                 variable_object_reg,
-                if restricted { RESTRICTED_CALLEE } else { 0 },
+                strict,
+                simple_params,
+                &mut undefined_vars,
                 span,
-            );
-            self.push_variable_object_scope(variable_object_reg);
-            self.emit_params_prologue(&plans, arguments_reg, span)?;
-            let param_values = self.param_binding_regs();
-            let body_scope = self.push_scope_frame(self.ctx().locals_next as u8);
-            self.ctx_mut().func_scope = body_scope;
-            for (atom, kind) in hoisted {
-                let (reg, wide) = self.alloc_local_slot(span)?;
-                self.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
-                if let Some(&(_, param_reg)) = param_values.iter().find(|(name, _)| *name == atom) {
-                    match wide {
-                        Some(slot) => self.emit_set_wide_local(param_reg, slot, span),
-                        None => self.emit_mov(reg, param_reg, span),
-                    }
-                } else if kind == BindingKind::Var {
-                    undefined_vars.push((atom, reg, wide));
-                }
-            }
-            for decl in lexicals {
-                if decl.kind == BindingKind::Function {
-                    continue;
-                }
-                let needs_tdz = decl.needs_tdz;
-                let (reg, wide) = self.alloc_local_slot(span)?;
-                self.bind_local_slot(
-                    decl.atom,
-                    decl.kind,
-                    reg,
-                    wide,
-                    decl.init_pos,
-                    needs_tdz,
-                    false,
-                )?;
-                if needs_tdz {
-                    resets.push((reg, wide));
-                }
-            }
-            for &(reg, wide) in resets.iter() {
-                self.emit_reset_local(reg, wide, span)?;
-            }
+            )?;
         } else {
-            for (atom, kind) in self.without_own_object(hoisted, uses_arguments) {
-                if self.local_binding(atom).is_some() {
-                    continue;
-                }
-                let (reg, wide) = self.alloc_local_slot(span)?;
-                self.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
-                if kind == BindingKind::Var {
-                    undefined_vars.push((atom, reg, wide));
-                }
-            }
-            for decl in lexicals {
-                if decl.kind == BindingKind::Function || self.local_binding(decl.atom).is_some() {
-                    continue;
-                }
-                let needs_tdz = decl.needs_tdz;
-                let (reg, wide) = self.alloc_local_slot(span)?;
-                self.bind_local_slot(
-                    decl.atom,
-                    decl.kind,
-                    reg,
-                    wide,
-                    decl.init_pos,
-                    needs_tdz,
-                    false,
-                )?;
-                if needs_tdz {
-                    resets.push((reg, wide));
-                }
-            }
-            let arguments_reg = if indexed_arguments {
-                let len_reg = self.alloc_hidden_local(span)?;
-                self.ctx_mut().arguments_length_reg = Some(len_reg);
-                self.bind_arguments_object(true, span)?
-            } else if virtual_arguments_length {
-                let reg = self.alloc_hidden_local(span)?;
-                self.ctx_mut().arguments_length_reg = Some(reg);
-                None
-            } else {
-                self.bind_arguments_object(uses_arguments, span)?
-            };
-            let mut arguments_payload = 0;
-            if arguments_reg.is_some() {
-                flags |= ChunkFlags::NEEDS_ARGUMENTS;
-                self.ctx_mut().kept_arguments = kept_arguments;
-                if !strict && !simple_params {
-                    arguments_payload = RESTRICTED_CALLEE;
-                } else if arguments_use == ArgumentsUse::Mapped && !strict {
-                    arguments_payload = self.arguments_map_payload(&plans)?;
-                }
-            }
-            self.ctx_mut().flags = flags;
-            self.emit_call_objects(
-                arguments_reg,
+            flags = self.setup_shared_scope(
+                flags,
+                &plans,
+                hoisted,
+                lexicals,
+                uses_arguments,
+                arguments_use,
+                indexed_arguments,
+                virtual_arguments_length,
+                kept_arguments,
                 new_target_reg,
                 variable_object_reg,
-                arguments_payload,
+                strict,
+                simple_params,
+                &mut undefined_vars,
                 span,
-            );
-            for &(reg, wide) in resets.iter() {
-                self.emit_reset_local(reg, wide, span)?;
-            }
-            self.push_variable_object_scope(variable_object_reg);
-            self.emit_params_prologue(&plans, arguments_reg, span)?;
+            )?;
         }
         drop(plans);
         self.emit_undefined_vars(&undefined_vars, func, span)?;
-        let mut func_decls: SmallVec<[(Atom, FnId); 4]> = SmallVec::new();
-        if func_has_var {
-            for &stmt in body_stmts {
-                if let StmtKind::FunctionDecl { func } = &arena.stmt(stmt).kind
-                    && let Some(atom) = arena.functions[func.0 as usize].name
-                {
-                    func_decls.push((atom, *func));
+        Ok(flags)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn build_spill_param_plans(
+        &mut self,
+        param_pats: &[PatId],
+        param_count: u16,
+        span: Span,
+        plans: &mut SmallVec<[ParamPlan; 8]>,
+    ) -> Result<(), JsError> {
+        let arena = self.arena;
+        if param_count > 254 {
+            let start_slot = param_count + 1;
+            let f = self.ctx_mut();
+            f.wide_locals_next = f.wide_locals_next.max(start_slot);
+        }
+        let mut copies: Vec<(u8, u16)> = Vec::new();
+        for (index, &pat_id) in param_pats.iter().enumerate() {
+            let PatKind::Ident(atom) = arena.pat(pat_id).kind else {
+                return Err(too_many_params_error());
+            };
+            if index >= 255 {
+                let slot = (1 + index) as u16;
+                let f = self.ctx_mut();
+                f.max_regs = f.max_regs.max(slot + 1);
+                self.bind_param_name_slot(atom, 0, Some(slot))?;
+                plans.push(ParamPlan {
+                    slot: 0,
+                    pat: pat_id,
+                    kind: ParamKind::Simple,
+                });
+                continue;
+            }
+            let (reg, wide) = self.alloc_local_slot(span)?;
+            if let Some(slot) = wide {
+                copies.push(((1 + index) as u8, slot));
+            }
+            self.bind_param_name_slot(atom, reg, wide)?;
+            plans.push(ParamPlan {
+                slot: reg,
+                pat: pat_id,
+                kind: ParamKind::Simple,
+            });
+        }
+        for &(src, slot) in &copies {
+            self.emit_set_wide_local(src, slot, span);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn bind_param_plan_names(
+        &mut self,
+        plans: &mut [ParamPlan],
+        spill_params: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let arena = self.arena;
+        for (index, plan) in plans.iter_mut().enumerate() {
+            let PatKind::Ident(atom) = arena.pat(plan.pat).kind else {
+                self.bind_complex_param(plan, index, span)?;
+                continue;
+            };
+            if !spill_params {
+                self.bind_param_name(atom, plan.slot)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn bind_complex_param(
+        &mut self,
+        plan: &mut ParamPlan,
+        index: usize,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let arena = self.arena;
+        let pat = plan.pat;
+        let node = arena.pat(pat);
+        match &node.kind {
+            PatKind::Rest(inner) => {
+                plan.kind = ParamKind::Rest(index as u16);
+                self.bind_param_pat(*inner, plan.slot, span)
+            }
+            PatKind::Default { pat: inner, init } => {
+                plan.kind = ParamKind::Default(*init);
+                self.bind_param_pat(*inner, plan.slot, span)
+            }
+            _ => {
+                plan.kind = ParamKind::Destructure;
+                self.bind_pattern_names_param(pat, span)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[optimize(size)]
+    fn setup_separate_scope(
+        &mut self,
+        mut flags: u16,
+        plans: &[ParamPlan],
+        hoisted: SmallVec<[(Atom, BindingKind); 8]>,
+        lexicals: LexDecls,
+        uses_arguments: bool,
+        new_target_reg: Option<u8>,
+        variable_object_reg: Option<u8>,
+        strict: bool,
+        simple_params: bool,
+        undefined_vars: &mut Vec<(Atom, u8, Option<u16>)>,
+        span: Span,
+    ) -> Result<u16, JsError> {
+        let mut resets: Vec<(u8, Option<u16>)> = Vec::new();
+        let arguments_reg = self.bind_arguments_object(uses_arguments, span)?;
+        if arguments_reg.is_some() {
+            flags |= ChunkFlags::NEEDS_ARGUMENTS;
+        }
+        if arguments_reg.is_none() {
+            for plan in plans {
+                if let ParamKind::Rest(leading) = plan.kind {
+                    self.emit_rest_entry(plan.slot, leading, span);
                 }
+            }
+        }
+        self.ctx_mut().flags = flags;
+        let restricted = arguments_reg.is_some() && !strict && !simple_params;
+        self.emit_call_objects(
+            arguments_reg,
+            new_target_reg,
+            variable_object_reg,
+            if restricted { RESTRICTED_CALLEE } else { 0 },
+            span,
+        );
+        self.push_variable_object_scope(variable_object_reg);
+        self.emit_params_prologue(plans, arguments_reg, span)?;
+        let param_values = self.param_binding_regs();
+        let body_scope = self.push_scope_frame(self.ctx().locals_next as u8);
+        self.ctx_mut().func_scope = body_scope;
+        for (atom, kind) in hoisted {
+            let (reg, wide) = self.alloc_local_slot(span)?;
+            self.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
+            if let Some(&(_, param_reg)) = param_values.iter().find(|(name, _)| *name == atom) {
+                match wide {
+                    Some(slot) => self.emit_set_wide_local(param_reg, slot, span),
+                    None => self.emit_mov(reg, param_reg, span),
+                }
+            } else if kind == BindingKind::Var {
+                undefined_vars.push((atom, reg, wide));
+            }
+        }
+        for decl in lexicals {
+            if decl.kind == BindingKind::Function {
+                continue;
+            }
+            let needs_tdz = decl.needs_tdz;
+            let (reg, wide) = self.alloc_local_slot(span)?;
+            self.bind_local_slot(
+                decl.atom,
+                decl.kind,
+                reg,
+                wide,
+                decl.init_pos,
+                needs_tdz,
+                false,
+            )?;
+            if needs_tdz {
+                resets.push((reg, wide));
+            }
+        }
+        for &(reg, wide) in resets.iter() {
+            self.emit_reset_local(reg, wide, span)?;
+        }
+        Ok(flags)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[optimize(size)]
+    fn setup_shared_scope(
+        &mut self,
+        mut flags: u16,
+        plans: &[ParamPlan],
+        hoisted: SmallVec<[(Atom, BindingKind); 8]>,
+        lexicals: LexDecls,
+        uses_arguments: bool,
+        arguments_use: ArgumentsUse,
+        indexed_arguments: bool,
+        virtual_arguments_length: bool,
+        kept_arguments: u8,
+        new_target_reg: Option<u8>,
+        variable_object_reg: Option<u8>,
+        strict: bool,
+        simple_params: bool,
+        undefined_vars: &mut Vec<(Atom, u8, Option<u16>)>,
+        span: Span,
+    ) -> Result<u16, JsError> {
+        let mut resets: Vec<(u8, Option<u16>)> = Vec::new();
+        for (atom, kind) in self.without_own_object(hoisted, uses_arguments) {
+            if self.local_binding(atom).is_some() {
+                continue;
+            }
+            let (reg, wide) = self.alloc_local_slot(span)?;
+            self.bind_local_slot(atom, kind, reg, wide, 0, false, false)?;
+            if kind == BindingKind::Var {
+                undefined_vars.push((atom, reg, wide));
+            }
+        }
+        for decl in lexicals {
+            if decl.kind == BindingKind::Function || self.local_binding(decl.atom).is_some() {
+                continue;
+            }
+            let needs_tdz = decl.needs_tdz;
+            let (reg, wide) = self.alloc_local_slot(span)?;
+            self.bind_local_slot(
+                decl.atom,
+                decl.kind,
+                reg,
+                wide,
+                decl.init_pos,
+                needs_tdz,
+                false,
+            )?;
+            if needs_tdz {
+                resets.push((reg, wide));
+            }
+        }
+        let arguments_reg = if indexed_arguments {
+            let len_reg = self.alloc_hidden_local(span)?;
+            self.ctx_mut().arguments_length_reg = Some(len_reg);
+            self.bind_arguments_object(true, span)?
+        } else if virtual_arguments_length {
+            let reg = self.alloc_hidden_local(span)?;
+            self.ctx_mut().arguments_length_reg = Some(reg);
+            None
+        } else {
+            self.bind_arguments_object(uses_arguments, span)?
+        };
+        let mut arguments_payload = 0;
+        if arguments_reg.is_some() {
+            flags |= ChunkFlags::NEEDS_ARGUMENTS;
+            self.ctx_mut().kept_arguments = kept_arguments;
+            if !strict && !simple_params {
+                arguments_payload = RESTRICTED_CALLEE;
+            } else if arguments_use == ArgumentsUse::Mapped && !strict {
+                arguments_payload = self.arguments_map_payload(plans)?;
+            }
+        }
+        self.ctx_mut().flags = flags;
+        self.emit_call_objects(
+            arguments_reg,
+            new_target_reg,
+            variable_object_reg,
+            arguments_payload,
+            span,
+        );
+        for &(reg, wide) in resets.iter() {
+            self.emit_reset_local(reg, wide, span)?;
+        }
+        self.push_variable_object_scope(variable_object_reg);
+        self.emit_params_prologue(plans, arguments_reg, span)?;
+        Ok(flags)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn emit_hoisted_functions(
+        &mut self,
+        fn_id: FnId,
+        body_stmts: &[StmtId],
+        span: Span,
+    ) -> Result<(), JsError> {
+        let arena = self.arena;
+        if !arena.functions[fn_id.0 as usize].has_var {
+            return Ok(());
+        }
+        let mut func_decls: SmallVec<[(Atom, FnId); 4]> = SmallVec::new();
+        for &stmt in body_stmts {
+            if let StmtKind::FunctionDecl { func } = &arena.stmt(stmt).kind
+                && let Some(atom) = arena.functions[func.0 as usize].name
+            {
+                func_decls.push((atom, *func));
             }
         }
         for (atom, func_id) in func_decls {
             self.emit_hoisted_function(atom, func_id, span)?;
         }
-        if is_generator {
-            let label = self.new_label();
-            self.bind_label(label);
-            self.ctx_mut().body_label = Some(label);
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn setup_generator_label(&mut self, fn_id: FnId) {
+        let arena = self.arena;
+        if !arena.functions[fn_id.0 as usize].is_generator {
+            return;
         }
+        let label = self.new_label();
+        self.bind_label(label);
+        self.ctx_mut().body_label = Some(label);
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn setup_constructor_prelude(
+        &mut self,
+        fn_id: FnId,
+        flags: u16,
+        checks_uninitialized_this: bool,
+        body_stmts: &[StmtId],
+        span: Span,
+    ) -> Result<(), JsError> {
         if self.ctx().flags & ChunkFlags::CONSTRUCTOR != 0
             && !self.pending_instance_fields.is_empty()
         {
             let fields = std::mem::take(&mut self.pending_instance_fields);
             self.emit_instance_fields(&fields, span)?;
         }
+        let arena = self.arena;
+        let expr_body = arena.functions[fn_id.0 as usize].expr_body;
         if checks_uninitialized_this
             && flags & ChunkFlags::DERIVED_CTOR != 0
             && expr_body.is_none()
@@ -532,24 +702,49 @@ impl<'a> Compiler<'a> {
         {
             self.ctx_mut().prove_this_initialized = true;
         }
-        if !expr_body.is_none() {
-            let mark = self.temp_mark();
-            if let Some(reg) = self.try_direct_local(expr_body)? {
-                self.emit_abx(Opcode::Return, reg, 0, span);
-            } else {
-                let dst = self.alloc_temp(span)?;
-                self.compile_expr_to(expr_body, dst)?;
-                self.emit_abx(Opcode::Return, dst, 0, span);
-            }
-            self.free_temps(mark);
-            let result = self.finalize_function(params_range);
-            self.facts.remove(&fn_id);
-            return result;
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn compile_expression_body(
+        &mut self,
+        fn_id: FnId,
+        expr_body: ExprId,
+        params_range: Range,
+        span: Span,
+    ) -> Result<ChunkId, JsError> {
+        let mark = self.temp_mark();
+        if let Some(reg) = self.try_direct_local(expr_body)? {
+            self.emit_abx(Opcode::Return, reg, 0, span);
+        } else {
+            let dst = self.alloc_temp(span)?;
+            self.compile_expr_to(expr_body, dst)?;
+            self.emit_abx(Opcode::Return, dst, 0, span);
         }
+        self.free_temps(mark);
+        let result = self.finalize_function(params_range);
+        self.facts.remove(&fn_id);
+        result
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn compile_function_body(
+        &mut self,
+        fn_id: FnId,
+        body_stmts: &[StmtId],
+        params_range: Range,
+        span: Span,
+        flags: u16,
+    ) -> Result<ChunkId, JsError> {
+        let arena = self.arena;
+        let func = &arena.functions[fn_id.0 as usize];
+        let is_generator = func.is_generator;
         let split = !is_generator
-            && !is_async
-            && !func_has_direct_eval
-            && !func_has_var
+            && !func.is_async
+            && !func.has_direct_eval
+            && !func.has_var
             && flags & (ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR) == 0;
         let result = self.compile_block_body(body_stmts, params_range, span, is_generator, split);
         self.facts.remove(&fn_id);

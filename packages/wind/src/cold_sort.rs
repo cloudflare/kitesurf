@@ -23,6 +23,13 @@ pub(crate) fn cold_sort_u32(slice: &mut [u32], cmp: &mut dyn FnMut(u32, u32) -> 
     heapsort(slice, cmp);
 }
 
+/// Sorts `u64` keys in place with the same heap sort.
+#[cold]
+#[optimize(size)]
+pub(crate) fn cold_sort_u64(slice: &mut [u64], cmp: &mut dyn FnMut(u64, u64) -> Ordering) {
+    heapsort(slice, cmp);
+}
+
 fn heapsort<T: Copy>(slice: &mut [T], cmp: &mut dyn FnMut(T, T) -> Ordering) {
     let len = slice.len();
     for root in (0..len / 2).rev() {

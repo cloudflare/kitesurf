@@ -8,6 +8,7 @@ use smallvec::SmallVec;
 
 use super::*;
 use crate::builtins::object::{element_value, own_entry, parse_index_string};
+use crate::cold_sort::{cold_sort_u32, cold_sort_u64};
 use crate::shape::PropertyFlags;
 use crate::value::ElementsId;
 use crate::vm::ELEMENT_ACCESS_WORK;
@@ -244,7 +245,7 @@ fn collect_names(vm: &Vm, id: ObjectId) -> Option<(Names, bool)> {
         current = vm.heap.proto_of(id);
     }
     let all_own = own == names.len();
-    indices.sort_unstable();
+    cold_sort_u64(&mut indices, &mut |left, right| left.cmp(&right));
     names.insert_many(0, indices.into_iter().map(|packed| Atom(packed as u32)));
     Some((names, all_own))
 }
@@ -276,7 +277,7 @@ fn with_elements(vm: &mut Vm, elements: ElementsId, names: Value) -> Option<Valu
         kind => (0..kind.len()).filter(present).collect(),
     };
     if matches!(stored, ElementsKind::Sparse(_)) {
-        indices.sort_unstable();
+        cold_sort_u32(&mut indices, &mut |left, right| left.cmp(&right));
     }
     let fast = *shape != NO_SHAPE;
     let mut items = Vec::with_capacity(1 + indices.len() * if fast { 2 } else { 1 } + names.len());

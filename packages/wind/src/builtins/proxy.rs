@@ -34,10 +34,14 @@ pub(crate) use checks::{
 };
 pub(crate) use array_like::stored_length;
 const CTOR_FLAGS: u16 = FLAG_CTOR | FLAG_NON_CONSTRUCTIBLE;
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn type_error(message: &str) -> JsError {
     err(ErrorKind::TypeError, message)
 }
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn key_text(vm: &Vm, atom: Atom) -> String {
     let text = match atom.symbol_id() {
@@ -46,6 +50,8 @@ fn key_text(vm: &Vm, atom: Atom) -> String {
     };
     format!("'{text}'")
 }
+#[cold]
+#[inline(never)]
 #[optimize(size)]
 fn quoted_value(vm: &Vm, value: Value) -> String {
     format!("'{}'", value_text(vm, value))
@@ -97,6 +103,7 @@ fn callable_target(vm: &Vm, value: Value, construct: bool) -> bool {
         };
     }
 }
+#[inline]
 pub(crate) fn is_callable_value(vm: &Vm, value: Value) -> bool {
     callable_target(vm, value, false)
 }
@@ -156,15 +163,55 @@ fn fresh_ordinary(vm: &mut Vm) -> ObjectId {
         vm.intrinsics.object_proto,
     )
 }
-fn active_proxy(vm: &Vm, id: ObjectId) -> R<ProxyData> {
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn invalid_proxy_error() -> JsError {
+    type_error("invalid proxy object")
+}
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn revoked_proxy_error() -> JsError {
+    type_error("Cannot perform operation on a revoked proxy")
+}
+#[inline]
+fn active_proxy(vm: &Vm, id: ObjectId) -> R<(ProxyData, u32)> {
     let header = vm.heap.header(id);
-    let Some(data) = vm.heap.proxies.get_raw(header.payload as u32).copied() else {
-        return Err(type_error("invalid proxy object"));
+    let payload = header.payload as u32;
+    let Some(data) = vm.heap.proxies.get_raw(payload).copied() else {
+        return Err(invalid_proxy_error());
     };
     if data.revoked || !data.target.is_object() || !data.handler.is_object() {
-        return Err(type_error("Cannot perform operation on a revoked proxy"));
+        return Err(revoked_proxy_error());
     }
-    Ok(data)
+    Ok((data, payload))
+}
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn trap_not_callable(vm: &Vm, atom: Atom) -> JsError {
+    let name = vm.atoms.resolve(atom).unwrap_or("");
+    error_parts(
+        ErrorKind::TypeError,
+        &["proxy handler trap ", name, " is not a function"],
+    )
+}
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn stack_overflow() -> JsError {
+    err(ErrorKind::RangeError, "Maximum call stack size exceeded")
+}
+#[inline]
+fn trap_value(vm: &Vm, atom: Atom, value: Value) -> R<Option<Value>> {
+    if value.is_nullish() {
+        return Ok(None);
+    }
+    if is_callable_value(vm, value) {
+        return Ok(Some(value));
+    }
+    Err(trap_not_callable(vm, atom))
 }
 fn get_trap(
     vm: &mut Vm,
@@ -172,25 +219,17 @@ fn get_trap(
     handler: Value,
     atom: Atom,
 ) -> R<Option<Value>> {
+    if let Some(handler_id) = handler.as_object()
+        && let Some(value) = plain_object::read_cached(vm, handler_id, atom)
+    {
+        return trap_value(vm, atom, value);
+    }
     let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
-        return Err(err(
-            ErrorKind::RangeError,
-            "Maximum call stack size exceeded",
-        ));
+        return Err(stack_overflow());
     };
     let vm = &mut *guard.vm;
     let value = object_get(vm, host, handler, atom, handler)?;
-    if value.is_nullish() {
-        return Ok(None);
-    }
-    if !is_callable_value(vm, value) {
-        let name = vm.atoms.resolve(atom).unwrap_or("");
-        return Err(error_parts(
-            ErrorKind::TypeError,
-            &["proxy handler trap ", name, " is not a function"],
-        ));
-    }
-    Ok(Some(value))
+    trap_value(vm, atom, value)
 }
 enum Hop {
     Trap { data: ProxyData, trap: Value },
@@ -202,11 +241,9 @@ fn hop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, trap: Atom) -> R
         let roots = vm.heap.roots.len();
         vm.root_temp(Value::from_object(current));
         vm.charge_work(1)?;
-        let data = active_proxy(vm, current)?;
-        vm.root_temp(data.target);
+        let (data, payload) = active_proxy(vm, current)?;
         vm.root_temp(data.handler);
         let trap = if trap == Atom::GET {
-            let payload = vm.heap.header(current).payload as u32;
             match plain_object::read_get_trap(vm, payload, data) {
                 Some(Some(trap)) if is_callable_value(vm, trap) => Some(trap),
                 Some(None) => None,
@@ -410,8 +447,7 @@ pub fn proxy_apply(
             let roots = vm.heap.roots.len();
             vm.root_temp(Value::from_object(current));
             vm.charge_work(1)?;
-            let data = active_proxy(vm, current)?;
-            vm.root_temp(data.target);
+            let (data, _) = active_proxy(vm, current)?;
             vm.root_temp(data.handler);
             if !target_has_call(vm, data.target) {
                 return Err(type_error("proxy target is not callable"));
@@ -455,8 +491,7 @@ pub fn proxy_construct(
             let roots = vm.heap.roots.len();
             vm.root_temp(Value::from_object(current));
             vm.charge_work(1)?;
-            let data = active_proxy(vm, current)?;
-            vm.root_temp(data.target);
+            let (data, _) = active_proxy(vm, current)?;
             vm.root_temp(data.handler);
             if first && !is_constructor_value(vm, data.target) {
                 return Err(not_constructible(vm, Value::from_object(current)));

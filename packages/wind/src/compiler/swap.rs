@@ -5,6 +5,7 @@
 //! Deterministic binary codec and eviction/restore for `ChunkBody` code swapping.
 
 use crate::atom::Atom;
+use crate::cold_sort::cold_sort_u64;
 use crate::compiler::bytecode::*;
 use crate::compiler::verify_chunk;
 use crate::error::{ErrorKind, JsError};
@@ -467,7 +468,7 @@ fn valid_constant(value: Value) -> bool {
 #[optimize(size)]
 fn verify_restored_constants(body: &ChunkBody, roots: &[Value]) -> Result<(), JsError> {
     let mut allowed: Vec<u64> = roots.iter().map(|value| value.to_bits()).collect();
-    allowed.sort_unstable();
+    cold_sort_u64(&mut allowed, &mut |left, right| left.cmp(&right));
     for &value in &body.consts {
         if value.is_gc_managed() {
             if allowed.binary_search(&value.to_bits()).is_err() {
