@@ -771,4 +771,55 @@ mod tests {
         );
         assert!(span.end > span.start);
     }
+
+    #[test]
+    fn eval_source_named_owned_preserves_span_over_64kib_without_functions() {
+        let mut realm = crate::realm::Realm::new().expect("realm");
+        let pad = "// filler line for lone-source threshold\n".repeat(1700);
+        let source = format!("{pad}null.x;");
+        let error = realm
+            .vm
+            .eval_source_named_owned(
+                &mut crate::DefaultHost,
+                source,
+                Some("https://example.test/large.js"),
+            )
+            .expect_err("type error");
+        assert_eq!(error.kind, ErrorKind::TypeError);
+        let span = error.span.expect("span");
+        assert_eq!(span.start, pad.len() as u32);
+        assert!(span.end > span.start);
+    }
+
+    #[test]
+    fn eval_source_named_owned_reuses_exact_string_buffer() {
+        let mut realm = crate::realm::Realm::new().expect("realm");
+        let mut source = String::from("function keep() { return 42; }\nkeep();");
+        source.shrink_to_fit();
+        let input_ptr = source.as_ptr();
+        let before = realm.vm.chunks.len();
+        let val = realm
+            .vm
+            .eval_source_named_owned(
+                &mut crate::DefaultHost,
+                source,
+                Some("https://example.test/reuse.js"),
+            )
+            .expect("eval");
+        assert_eq!(val.as_i32(), Some(42));
+        let mut reused = false;
+        for index in before..realm.vm.chunks.len() {
+            let id =
+                crate::value::ChunkId::new(std::num::NonZeroU32::new((index + 1) as u32).unwrap());
+            if realm.vm.chunks.get(id).is_some_and(|chunk| {
+                chunk
+                    .text
+                    .as_ref()
+                    .is_some_and(|(text, _)| text.as_ptr() == input_ptr)
+            }) {
+                reused = true;
+            }
+        }
+        assert!(reused);
+    }
 }

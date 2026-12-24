@@ -9,11 +9,45 @@ use std::fmt;
 
 use wind::DefaultHost;
 use wind::builtins::number_ops::number_to_string;
+use wind::compiler::bytecode::source_text_from_string;
 use wind::error::{ErrorKind, JsError};
 use wind::host::{HostHandle, HostHooks};
 use wind::realm::{Realm, RealmSnapshot};
 use wind::value::{ChunkId, Value};
-use wind::vm::{NativeFnPtr, Vm};
+use wind::vm::{NativeFnPtr, PreparedScript, Vm};
+
+/// Compiles and runs owned classic script `src` on one shared `SourceText` allocation.
+/// Keeps `text` alive across the call so both compile and spanned runtime errors can read it.
+pub(crate) fn eval_owned_script<H, E>(
+    vm: &mut Vm,
+    host: &mut H,
+    src: String,
+    url: Option<&str>,
+    drain: impl FnOnce(&mut Vm, &mut H, Value) -> Result<(), JsError>,
+    on_error: impl FnOnce(&JsError, Option<&str>) -> E,
+) -> Result<Value, E>
+where
+    H: HostHooks<Vm>,
+{
+    let text = source_text_from_string(src);
+    let prepared = match vm.prepare_script_shared(host, &text, url) {
+        Ok(prepared) => prepared,
+        Err(error) => return Err(on_error(&error, Some(&text))),
+    };
+    let chunk = match prepared {
+        PreparedScript::Value(value) => {
+            drop(text);
+            return drain(vm, host, value)
+                .map(|()| value)
+                .map_err(|error| on_error(&error, None));
+        }
+        PreparedScript::Chunk(chunk) => chunk,
+    };
+    let outcome = vm
+        .run_script_chunk(chunk, host)
+        .and_then(|value| drain(vm, host, value).map(|()| value));
+    outcome.map_err(|error| on_error(&error, Some(&text)))
+}
 
 /// Default maximum microtasks drained per evaluation.
 pub const DEFAULT_MICROTASK_STEPS: usize = 4096;
@@ -680,5 +714,69 @@ mod tests {
         assert_eq!(plain.kind, ErrorKind::Error);
         assert_eq!(format_js_error(&plain), "Error: plain");
         assert_eq!(ctx.eval_script("2 * 3").expect("control").as_i32(), Some(6));
+    }
+
+    #[test]
+    fn eval_owned_script_formats_spanned_runtime_errors_over_64kib_without_functions() {
+        let mut ctx = WindEvalContext::new().expect("context");
+        let pad = "// filler line for lone-source threshold\n".repeat(1700);
+        let url = "https://example.test/large.js";
+        let src = format!("{pad}null.x;");
+        let before = ctx.vm().chunks.len();
+        let formatted = eval_owned_script(
+            ctx.vm_mut(),
+            &mut DefaultHost,
+            src,
+            Some(url),
+            |_, _, _| Ok(()),
+            |error, source| {
+                assert!(error.span.is_some());
+                match source {
+                    Some(text) => FormattedError::at_source(error, text, url),
+                    None => FormattedError::from_js_error(error),
+                }
+            },
+        )
+        .expect_err("null dereference");
+        assert_eq!(formatted.name, "TypeError");
+        assert!(formatted.stack.ends_with(&format!("\n    at {url}:1701:1")));
+        assert!(ctx.vm().chunks.len() > before);
+        for index in before..ctx.vm().chunks.len() {
+            let id = ChunkId::new(std::num::NonZeroU32::new((index + 1) as u32).unwrap());
+            assert!(ctx
+                .vm()
+                .chunks
+                .get(id)
+                .is_none_or(|chunk| chunk.text.is_none()));
+        }
+        let mut src_fn = format!("function keep() {{ return 1; }}\n{pad}null.x;");
+        src_fn.shrink_to_fit();
+        let ptr = src_fn.as_ptr();
+        let before_fn = ctx.vm().chunks.len();
+        let formatted = eval_owned_script(
+            ctx.vm_mut(),
+            &mut DefaultHost,
+            src_fn,
+            Some(url),
+            |_, _, _| Ok(()),
+            |error, source| {
+                assert!(error.span.is_some());
+                match source {
+                    Some(text) => FormattedError::at_source(error, text, url),
+                    None => FormattedError::from_js_error(error),
+                }
+            },
+        )
+        .expect_err("null dereference with function");
+        assert_eq!(formatted.name, "TypeError");
+        assert!(formatted.stack.ends_with(&format!("\n    at {url}:1702:1")));
+        assert!(ctx.vm().chunks.len() > before_fn);
+        for index in before_fn..ctx.vm().chunks.len() {
+            let id = ChunkId::new(std::num::NonZeroU32::new((index + 1) as u32).unwrap());
+            assert!(ctx.vm().chunks.get(id).is_none_or(|chunk| chunk
+                .text
+                .as_ref()
+                .is_some_and(|(text, _)| text.as_ptr() == ptr)));
+        }
     }
 }

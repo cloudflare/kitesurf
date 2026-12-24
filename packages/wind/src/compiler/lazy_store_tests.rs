@@ -5,7 +5,6 @@
 //! Tests for deferred function stubs, snapshots, plans, and lazy-store reuse.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use super::*;
 use crate::atom::AtomTable;
@@ -145,7 +144,7 @@ fn compile_lazy(source: &str, policy: LazyPolicy) -> CompiledLazy {
         policy,
         ..LazyStore::default()
     };
-    let script = store.add_script(Arc::from(source));
+    let script = store.add_script(source_text_from_str(source));
     crate::compiler::compile_script_in_vm(
         &program,
         &mut heap,

@@ -22,11 +22,12 @@ use wind::vm::Vm;
 use super::backend::V8Host;
 use super::handles::{SharedRef, VmLease, VmSwap, discard_parked_vm};
 use super::realm::{
-    RealmHandle, V8Realm, build_realm, convert_in, convert_out, drain_in, eval_source_in,
-    eval_source_in_named, marshal_in, with_realm,
+    RealmHandle, V8Realm, build_realm, convert_in, convert_out, drain_in, eval_source_in_owned,
+    marshal_in, with_realm,
 };
 use super::store::{IsolateStore, StoreBridge, bridge, js_code_store_callbacks};
 use crate::js::wind_bridge::WindBridgeHost;
+use crate::js::wind_eval::eval_owned_script;
 
 pub(crate) use super::error::{RuntimeError, error_to_js};
 
@@ -256,12 +257,20 @@ pub(crate) fn fire_exception(vm: &mut Vm, shared: &SharedRef, error: JsValue) {
     let _ = function.call1(&JsValue::UNDEFINED, &error);
 }
 
-pub(crate) fn eval_page(src: &str, url: Option<&str>) -> Result<JsValue, RuntimeError> {
+pub(crate) fn eval_page(src: String, url: Option<&str>) -> Result<JsValue, RuntimeError> {
     let handle = with_runtime(|runtime| Ok(runtime.page.clone()))?;
     with_realm(&handle, |vm, host, shared| {
-        let value = eval_source_in_named(vm, host, src, false, url).map_err(|error| {
-            RuntimeError::from_js(&error, Some((src, url.unwrap_or(""))), Some(shared))
-        })?;
+        let value = eval_owned_script(
+            vm,
+            host,
+            src,
+            url,
+            |vm, host, value| drain_in(vm, host, value).map(|_| ()),
+            |error, source| {
+                let located = source.map(|text| (text, url.unwrap_or("")));
+                RuntimeError::from_js(error, located, Some(shared))
+            },
+        )?;
         let out = convert_out(vm, shared, value);
         let _ = vm.reclaim_atoms(eval_reclaim_threshold());
         Ok(out)
@@ -425,30 +434,37 @@ fn handle_and_key(
     }
 }
 
-fn prepare_eval(request: &EvalRequest) -> Result<Prepared, RuntimeError> {
-    let (handle, key) = handle_and_key(&request.frame)?;
+fn prepare_eval(request: EvalRequest) -> Result<Prepared, RuntimeError> {
+    let EvalRequest {
+        src,
+        frame,
+        await_promise,
+        by_value,
+    } = request;
+    let (handle, key) = handle_and_key(&frame)?;
     with_realm(&handle, |vm, host, shared| {
-        let value = eval_source_in(vm, host, &request.src, false)
+        let value = eval_source_in_owned(vm, host, src, None)
             .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
-        let prepared = prepare_result(
-            vm,
-            host,
-            shared,
-            key,
-            value,
-            request.await_promise,
-            request.by_value,
-        )?;
+        let prepared = prepare_result(vm, host, shared, key, value, await_promise, by_value)?;
         let _ = vm.reclaim_atoms(eval_reclaim_threshold());
         Ok(prepared)
     })
 }
 
-fn prepare_call(request: &CallRequest) -> Result<Prepared, RuntimeError> {
-    let (handle, key) = handle_and_key(&request.frame)?;
+fn prepare_call(request: CallRequest) -> Result<Prepared, RuntimeError> {
+    let CallRequest {
+        fn_src,
+        this_v8,
+        args_v8,
+        frame,
+        await_promise,
+        by_value,
+    } = request;
+    let (handle, key) = handle_and_key(&frame)?;
     with_realm(&handle, |vm, host, shared| {
-        let fn_src = format!("({})", request.fn_src);
-        let callee = eval_source_in(vm, host, &fn_src, false)
+        let wrapped = format!("({fn_src})");
+        drop(fn_src);
+        let callee = eval_source_in_owned(vm, host, wrapped, None)
             .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
         if !wind::vm::is_callable(vm, callee) {
             return Err(RuntimeError {
@@ -458,31 +474,23 @@ fn prepare_call(request: &CallRequest) -> Result<Prepared, RuntimeError> {
                 v8_error: None,
             });
         }
-        let use_global = request.frame.is_some() && request.this_v8.is_undefined();
+        let use_global = frame.is_some() && this_v8.is_undefined();
         let this_wind = if use_global {
             vm.global_object
                 .map_or(Value::UNDEFINED, Value::from_object)
         } else {
-            convert_in(vm, shared, &request.this_v8)
+            convert_in(vm, shared, &this_v8)
         };
-        let mut args = Vec::with_capacity(request.args_v8.length() as usize);
-        for index in 0..request.args_v8.length() {
-            args.push(convert_in(vm, shared, &request.args_v8.get(index)));
+        let mut args = Vec::with_capacity(args_v8.length() as usize);
+        for index in 0..args_v8.length() {
+            args.push(convert_in(vm, shared, &args_v8.get(index)));
         }
         let value = vm
             .call_value(callee, this_wind, &args, host)
             .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
         drain_in(vm, host, value)
             .map_err(|error| RuntimeError::from_js(&error, None, Some(shared)))?;
-        let prepared = prepare_result(
-            vm,
-            host,
-            shared,
-            key,
-            value,
-            request.await_promise,
-            request.by_value,
-        )?;
+        let prepared = prepare_result(vm, host, shared, key, value, await_promise, by_value)?;
         let _ = vm.reclaim_atoms(eval_reclaim_threshold());
         Ok(prepared)
     })
@@ -603,7 +611,7 @@ pub(crate) fn spawn_eval_cdp(
             await_promise,
             by_value,
         };
-        let prepared = prepare_eval(&request)?;
+        let prepared = prepare_eval(request)?;
         drive_prepared(prepared).await
     })
 }
@@ -625,7 +633,7 @@ pub(crate) fn spawn_call_cdp(
             await_promise,
             by_value,
         };
-        let prepared = prepare_call(&request)?;
+        let prepared = prepare_call(request)?;
         drive_prepared(prepared).await
     })
 }

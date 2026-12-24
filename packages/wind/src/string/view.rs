@@ -132,7 +132,7 @@ impl StringArena {
     pub(crate) fn begin_sweep(
         &mut self,
         min_work: usize,
-        mut outlived: impl FnMut(std::sync::Arc<str>),
+        mut outlived: impl FnMut(crate::compiler::bytecode::SourceText),
     ) {
         self.clear_dead_caches();
         if !self.shared.is_empty() || !self.buffers.is_empty() {

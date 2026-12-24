@@ -394,7 +394,7 @@ pub(crate) fn indirect_eval(
             (script, Some(Arc::clone(arc)))
         }
         EvalSource::Owned(text) => {
-            let arc = lazy.then(|| Arc::<str>::from(text.as_str()));
+            let arc = lazy.then(|| crate::compiler::bytecode::source_text_from_str(text.as_str()));
             let script = arc
                 .as_ref()
                 .map(|arc| vm.lazy_store.add_script(Arc::clone(arc)));

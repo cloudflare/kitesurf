@@ -4,11 +4,30 @@
 
 //! Source text recorded on chunks for `Function.prototype.toString` and stack traces.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::error::Span;
 
 use super::{Chunk, ChunkArena, ChunkMark};
+
+/// Shared immutable script source text. Wrapping `Box<str>` lets an owned `String` or
+/// promoted `Box<str>` move its buffer straight into the `Arc` without copying.
+pub type SourceText = Arc<Box<str>>;
+pub(crate) type WeakSourceText = Weak<Box<str>>;
+
+/// Wraps an owned `String` in `SourceText`, reusing its buffer in place when `len == cap`.
+/// Avoids allocating a second copy and leaving a freed hole behind when scripts run.
+#[inline]
+pub fn source_text_from_string(source: String) -> SourceText {
+    Arc::new(source.into_boxed_str())
+}
+
+/// Copies borrowed `source` once into `SourceText` for callers that only hold `&str`.
+/// Shared chunks and lazy entries reference this single allocation without a second copy.
+#[inline]
+pub fn source_text_from_str(source: &str) -> SourceText {
+    Arc::new(Box::<str>::from(source))
+}
 
 impl Chunk {
     /// Slices the recorded source text for this chunk's function span.
@@ -27,7 +46,7 @@ const MAX_LONE_SOURCE_BYTES: usize = 64 * 1024;
 
 impl ChunkArena {
     /// Records `source` and the function span for resident chunks added after `mark`.
-    pub fn set_source_text(&mut self, mark: ChunkMark, source: &Arc<str>) {
+    pub fn set_source_text(&mut self, mark: ChunkMark, source: &SourceText) {
         let has_functions = self
             .pending_text
             .get(mark.1..)

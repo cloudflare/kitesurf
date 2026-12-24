@@ -62,12 +62,12 @@ pub fn ks_import_scripts_literals(src: &str) -> Vec<String> {
 }
 
 #[wasm_bindgen]
-pub fn ks_eval_page(src: &str) -> Result<JsValue, JsValue> {
+pub fn ks_eval_page(src: String) -> Result<JsValue, JsValue> {
     wind_v8_host::eval_page(src, None).map_err(|error| error_to_js(&error))
 }
 
 #[wasm_bindgen]
-pub fn ks_eval_page_at(src: &str, url: &str) -> Result<JsValue, JsValue> {
+pub fn ks_eval_page_at(src: String, url: &str) -> Result<JsValue, JsValue> {
     wind_v8_host::eval_page(src, Some(url)).map_err(|error| error_to_js(&error))
 }
 

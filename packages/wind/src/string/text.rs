@@ -16,7 +16,7 @@ use crate::value::StringId;
 
 use super::ascii::SHORT;
 use super::view::STATIC_TEXT;
-use super::{BUFFER_PARENT, Pending, Piece, STATIC_LAST_ID, StringArena, StringKind};
+use super::{BUFFER_PARENT, Pending, Piece, STATIC_LAST_ID, SourceText, StringArena, StringKind};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Text<'a> {
@@ -67,10 +67,10 @@ impl<'a> Text<'a> {
     }
 }
 
-/// Source text prepared for `eval`: either an `Arc<str>` shared with a flat long ASCII JS
+/// Source text prepared for `eval`: either a `SourceText` shared with a flat long ASCII JS
 /// string, or an owned copy for ropes, short strings, partial slices, and non-ASCII inputs.
 pub(crate) enum EvalSource {
-    Shared(Arc<str>),
+    Shared(SourceText),
     Owned(String),
 }
 
@@ -99,7 +99,7 @@ pub(crate) enum TakenText {
         end: usize,
     },
     Shared {
-        text: Arc<str>,
+        text: SourceText,
         start: usize,
         end: usize,
     },
@@ -124,7 +124,7 @@ impl TakenText {
     }
 }
 
-fn alloc_shared_slot(shared: &mut Vec<Option<Arc<str>>>, text: Arc<str>) -> u32 {
+fn alloc_shared_slot(shared: &mut Vec<Option<SourceText>>, text: SourceText) -> u32 {
     if let Some(slot) = shared.iter().position(Option::is_none) {
         shared[slot] = Some(text);
         return slot as u32;
@@ -153,9 +153,9 @@ pub(super) fn alloc_buffer_slot(
 #[cold]
 #[inline(never)]
 pub(super) fn free_shared(
-    shared: &mut Vec<Option<Arc<str>>>,
+    shared: &mut Vec<Option<SourceText>>,
     slot: u32,
-    outlived: &mut dyn FnMut(Arc<str>),
+    outlived: &mut dyn FnMut(SourceText),
 ) {
     if let Some(entry) = shared.get_mut(slot as usize)
         && let Some(text) = entry.take()
@@ -188,7 +188,7 @@ pub(super) fn free_buffer(buffers: &mut Vec<Option<Vec<u8>>>, free: &mut Vec<u32
 impl StringArena {
     #[inline]
     pub(crate) fn shared_text(&self, slot: u32) -> Option<&str> {
-        self.shared.get(slot as usize)?.as_deref()
+        self.shared.get(slot as usize)?.as_deref().map(Box::as_ref)
     }
 
     fn shared_unit(&self, slot: u32, index: u32) -> Option<u16> {
@@ -271,7 +271,11 @@ impl StringArena {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn sweep_shared(&mut self, full: bool, outlived: &mut dyn FnMut(Arc<str>)) -> usize {
+    pub(super) fn sweep_shared(
+        &mut self,
+        full: bool,
+        outlived: &mut dyn FnMut(SourceText),
+    ) -> usize {
         let Self {
             dynamic,
             shared,
@@ -651,8 +655,7 @@ impl StringArena {
                 StringKind::Ascii(ascii) => {
                     let owned = ascii.take_long()?;
                     let len = owned.len() as u32;
-                    let arc: Arc<str> = Arc::from(&*owned);
-                    drop(owned);
+                    let arc: SourceText = Arc::new(owned);
                     let slot = alloc_shared_slot(shared, Arc::clone(&arc));
                     data.kind = StringKind::Slice {
                         parent: StringId::EMPTY,

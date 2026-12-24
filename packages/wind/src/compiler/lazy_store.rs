@@ -10,7 +10,8 @@ use rustc_hash::FxHashSet;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
-    ChunkArena, ChunkBody, ChunkFlags, Opcode, UpvalueDesc, encode_abx, trim_list,
+    ChunkArena, ChunkBody, ChunkFlags, Opcode, SourceText, UpvalueDesc, encode_abx,
+    source_text_from_str, trim_list,
 };
 use crate::compiler::emit::Compiler;
 use crate::compiler::lazy::{LazyCompilerSnapshot, find_function_id, shift_chunk_spans, wrapper_offset};
@@ -104,7 +105,7 @@ pub struct LazyPlan {
 /// One script's shared source text and its live deferred function count.
 #[derive(Clone, Debug)]
 pub struct LazyScript {
-    pub source: Arc<str>,
+    pub source: SourceText,
     pub len: usize,
     pub live: u32,
 }
@@ -147,7 +148,7 @@ pub struct LazyMemStats {
 
 impl LazyStore {
     /// Reserves a script slot for `source`.
-    pub fn add_script(&mut self, source: Arc<str>) -> u32 {
+    pub fn add_script(&mut self, source: SourceText) -> u32 {
         let len = source.len();
         self.push_script(LazyScript {
             source,
@@ -172,7 +173,7 @@ impl LazyStore {
     /// The source text is filled by `set_script_source` only after the AST is dropped.
     pub fn reserve_script(&mut self, len: usize) -> u32 {
         self.push_script(LazyScript {
-            source: Arc::from(""),
+            source: source_text_from_str(""),
             len,
             live: 0,
         })
@@ -180,7 +181,7 @@ impl LazyStore {
 
     /// Fills a reserved script slot with its source text once compilation succeeds.
     /// Both `source` and `len` stay in sync for any deferred function compiled later.
-    pub fn set_script_source(&mut self, script: u32, source: Arc<str>) {
+    pub fn set_script_source(&mut self, script: u32, source: SourceText) {
         if let Some(Some(slot)) = self.scripts.get_mut(script as usize) {
             slot.len = source.len();
             slot.source = source;
@@ -300,7 +301,7 @@ impl LazyStore {
         }
     }
 
-    pub fn script_source(&self, script: u32) -> Option<Arc<str>> {
+    pub fn script_source(&self, script: u32) -> Option<SourceText> {
         let script = self.scripts.get(script as usize)?.as_ref()?;
         Some(Arc::clone(&script.source))
     }
@@ -434,10 +435,27 @@ pub(crate) fn with_vm_store<R>(
     result
 }
 
-/// Parses and compiles a classic script with the VM lazy store attached.
+/// Parses and compiles a classic script from borrowed `&str` with the lazy store attached.
 pub(crate) fn compile_script_source(
     vm: &mut crate::vm::Vm,
     source: &str,
+) -> Result<ChunkId, JsError> {
+    compile_script_with(vm, source, || source_text_from_str(source))
+}
+
+/// Parses and compiles a classic script from shared `SourceText` without copying its bytes.
+/// Both `LazyStore` and `ChunkArena` retain clones of `source` on success.
+pub(crate) fn compile_script_source_shared(
+    vm: &mut crate::vm::Vm,
+    source: &SourceText,
+) -> Result<ChunkId, JsError> {
+    compile_script_with(vm, source, || Arc::clone(source))
+}
+
+fn compile_script_with(
+    vm: &mut crate::vm::Vm,
+    source: &str,
+    into_text: impl FnOnce() -> SourceText,
 ) -> Result<ChunkId, JsError> {
     let first = vm.chunks.mark();
     let program =
@@ -456,7 +474,7 @@ pub(crate) fn compile_script_source(
         );
         drop(program);
         if result.is_ok() {
-            let text: Arc<str> = Arc::from(source);
+            let text = into_text();
             store.set_script_source(script, Arc::clone(&text));
             vm.chunks.add_source(first, &text);
         } else {
@@ -476,7 +494,7 @@ pub(crate) fn compile_function_program(
     vm: &mut crate::vm::Vm,
     program: crate::parser::ast::Program,
     fn_id: crate::parser::ast::FnId,
-    source: &Arc<str>,
+    source: &SourceText,
 ) -> Result<ChunkId, JsError> {
     let first = vm.chunks.mark();
     let mut store = std::mem::take(&mut vm.lazy_store);

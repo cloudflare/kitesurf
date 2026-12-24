@@ -14,6 +14,8 @@ pub(crate) use constants::{CONST_ARRAY_MIN_LEN, pack_const_array};
 mod cold;
 pub(crate) use cold::ChunkCold;
 mod source_text;
+pub use source_text::{SourceText, source_text_from_str, source_text_from_string};
+pub(crate) use source_text::WeakSourceText;
 mod spans;
 pub use spans::SpanTable;
 pub(crate) use spans::Checkpoint;
@@ -825,7 +827,7 @@ pub struct Chunk {
     pub source_url: Option<std::sync::Arc<str>>,
     /// The script and where the text of the function is in it. It stays when the body is
     /// stored away.
-    pub text: Option<(std::sync::Arc<str>, Span)>,
+    pub text: Option<(SourceText, Span)>,
     pub(crate) prologue: Option<Box<Prologue>>,
     /// Whether this is engine code that was compiled after code of the page.
     is_late_builtin: bool,

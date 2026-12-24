@@ -6,9 +6,12 @@
 //! number of a chunk must be known to `gc::code`, or it would run other code later.
 
 use core::mem::{replace, size_of, size_of_val};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
-use super::{Chunk, ChunkBody, ChunkFlags, ChunkStorage, Entry, InlineCache, SwappedChunk, UpvalueDesc};
+use super::{
+    Chunk, ChunkBody, ChunkFlags, ChunkStorage, Entry, InlineCache, SourceText, SwappedChunk,
+    UpvalueDesc, WeakSourceText,
+};
 use super::source_text::is_function_text;
 use crate::atom::Atom;
 use crate::compiler::lazy_store::LazyStore;
@@ -57,7 +60,7 @@ pub struct ChunkArena {
     compiled: u64,
     /// Texts counted in `text_bytes`, kept weak so sweep subtracts each once. A living JS string
     /// counts the text it shares itself, so that one gets in here only when code outlives it.
-    counted_texts: Vec<(Weak<str>, usize)>,
+    counted_texts: Vec<(WeakSourceText, usize)>,
 }
 
 impl ChunkArena {
@@ -253,7 +256,7 @@ impl ChunkArena {
         self.chunks.capacity() * size_of::<Chunk>()
             + ids * size_of::<ChunkId>()
             + self.unwanted.capacity() * size_of::<(u64, u32)>()
-            + self.counted_texts.capacity() * size_of::<(Weak<str>, usize)>()
+            + self.counted_texts.capacity() * size_of::<(WeakSourceText, usize)>()
             + self.pending_text.capacity() * size_of::<(ChunkId, Span)>()
     }
 
@@ -300,7 +303,7 @@ impl ChunkArena {
 
     /// Records the text of a script that was just compiled. Without functions, nothing asks for
     /// it later, and then it is not kept.
-    pub(crate) fn add_source(&mut self, mark: ChunkMark, source: &Arc<str>) {
+    pub(crate) fn add_source(&mut self, mark: ChunkMark, source: &SourceText) {
         let holders = Arc::strong_count(source);
         self.set_source_text(mark, source);
         if Arc::strong_count(source) > holders {
@@ -312,7 +315,7 @@ impl ChunkArena {
 
     /// Counts texts whose strings are gone while code still refers to them.
     /// `ExternalBinary::keep_text` has found them.
-    pub(crate) fn adopt_texts(&mut self, texts: Vec<(Weak<str>, usize)>) {
+    pub(crate) fn adopt_texts(&mut self, texts: Vec<(WeakSourceText, usize)>) {
         self.text_bytes += texts.iter().map(|(_, len)| len).sum::<usize>();
         self.counted_texts.extend(texts);
     }

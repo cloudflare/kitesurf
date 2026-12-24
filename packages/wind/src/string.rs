@@ -6,8 +6,8 @@
 
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
-use std::sync::Arc;
 
+use crate::compiler::bytecode::SourceText;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::Arena;
 use crate::value::StringId;
@@ -182,9 +182,9 @@ enum Piece {
 pub struct StringArena {
     pub(crate) dynamic: Arena<JsStringData>,
     pub(super) compound: crate::heap::bits::BitSet,
-    /// Shared `Arc<str>` buffers stay off `StringKind` so its drop glue stays trivial and hot
+    /// Shared `SourceText` buffers stay off `StringKind` so its drop glue stays trivial and hot
     /// sweep closures keep inlining; promoted strings address slots here via `Slice { EMPTY }`.
-    pub(super) shared: Vec<Option<Arc<str>>>,
+    pub(super) shared: Vec<Option<SourceText>>,
     /// Growable tail-append buffers stay off `StringKind` so its drop glue stays trivial and
     /// sweeps keep inlining; roots address slots here via `Slice { BUFFER_PARENT }`.
     pub(super) buffers: Vec<Option<Vec<u8>>>,
@@ -907,7 +907,7 @@ impl StringArena {
         Self::raw(id).is_none_or(|raw| self.dynamic.is_old(raw))
     }
 
-    pub(crate) fn sweep(&mut self, full: bool, mut outlived: impl FnMut(Arc<str>)) -> usize {
+    pub(crate) fn sweep(&mut self, full: bool, mut outlived: impl FnMut(SourceText)) -> usize {
         let freed = if self.shared.is_empty() && self.buffers.is_empty() {
             self.dynamic.sweep(full, drop)
         } else {
