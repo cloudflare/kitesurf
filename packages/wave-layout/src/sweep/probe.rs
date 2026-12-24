@@ -241,7 +241,18 @@ impl SweepProbe {
         }
         self.complete = None;
         let mut width_store = std::mem::take(&mut self.width_store);
-        let last = std::mem::take(&mut self.records);
+        let mut last = std::mem::take(&mut self.records);
+        // The kept records only need the blocks, paragraphs and their links, so the buffers
+        // that the sweep fills again keep their capacity and grow no second copy.
+        std::mem::swap(&mut self.records.leaf_spaces, &mut last.leaf_spaces);
+        std::mem::swap(
+            &mut self.records.paragraph_overflows,
+            &mut last.paragraph_overflows,
+        );
+        std::mem::swap(&mut self.records.counter_pieces, &mut last.counter_pieces);
+        self.records.leaf_spaces.clear();
+        self.records.paragraph_overflows.clear();
+        self.records.counter_pieces.clear();
         if !can_keep && !width_keep {
             width_store.clear();
         } else if let Since::Marked(marks) = since {
@@ -258,6 +269,7 @@ impl SweepProbe {
             self.generation,
         );
         (self.stops, self.state_bytes) = (0, 0);
+        self.box_ids = FxHashMap::default();
         let box_ids = node_boxes(&engine.boxes);
         let old = OldLayout {
             boxes: &engine.boxes,

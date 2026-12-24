@@ -200,10 +200,7 @@ pub(crate) struct WordWidths {
     len: usize,
     rare: RareWidths,
     /// Segmented items of paragraphs already seen, keyed by everything that shapes them.
-    para_width: Vec<f32>,
-    para_trail: Vec<f32>,
-    para_variant: Vec<u8>,
-    para_meta: Vec<u8>,
+    para_items: ParaItems,
     para_variants: Vec<ParaVariant>,
     para_rare: Vec<RareItem>,
     para_atomics: Vec<AtomicItem>,
@@ -314,7 +311,7 @@ impl WordWidths {
     }
 
     fn para_bytes(&self) -> usize {
-        self.para_width.len() * 10
+        self.para_items.len() * 10
             + self.para_variants.len() * std::mem::size_of::<ParaVariant>()
             + self.para_rare.len() * std::mem::size_of::<RareItem>()
             + self.para_atomics.len() * std::mem::size_of::<AtomicItem>()
@@ -331,7 +328,7 @@ impl WordWidths {
             return;
         }
         let mark = (
-            self.para_width.len(),
+            self.para_items.len(),
             self.para_variants.len(),
             self.para_rare.len(),
             self.para_atomics.len(),
@@ -357,7 +354,7 @@ impl WordWidths {
                 }
             };
             if variant > 255 {
-                self.para_width.truncate(mark.0);
+                self.para_items.truncate(mark.0);
                 self.para_variants.truncate(mark.1);
                 return;
             }
@@ -366,17 +363,12 @@ impl WordWidths {
                 | (u8::from(item.break_after) << 4)
                 | ((item.flags & Q_OPAQUE) << 5)
                 | (u8::from(item.kept_space != 0.0) << 6);
-            self.para_width.push(item.width);
-            self.para_trail.push(item.trailing);
-            self.para_variant.push(variant as u8);
-            self.para_meta.push(meta);
+            self.para_items
+                .push(item.width, item.trailing, variant as u8, meta);
         }
         if self.para_bytes() > MAX_PARA_BYTES {
-            self.para_width.truncate(mark.0);
+            self.para_items.truncate(mark.0);
             self.para_variants.truncate(mark.1);
-            self.para_variant.truncate(mark.0);
-            self.para_trail.truncate(mark.0);
-            self.para_meta.truncate(mark.0);
             return;
         }
         let range = ParaRange {
@@ -562,6 +554,69 @@ pub(super) enum Event {
 
 /// Bytes of segmented items that a width change keeps for reuse.
 const MAX_PARA_BYTES: usize = 3 << 20;
+
+/// Items of one paragraph in a fixed chunk, so the store never doubles and copies nothing.
+const PARA_CHUNK: usize = 256;
+
+#[derive(Debug)]
+struct ParaChunk {
+    width: [f32; PARA_CHUNK],
+    trail: [f32; PARA_CHUNK],
+    variant: [u8; PARA_CHUNK],
+    meta: [u8; PARA_CHUNK],
+}
+
+const EMPTY_CHUNK: ParaChunk = ParaChunk {
+    width: [0.0; PARA_CHUNK],
+    trail: [0.0; PARA_CHUNK],
+    variant: [0; PARA_CHUNK],
+    meta: [0; PARA_CHUNK],
+};
+
+/// Paragraph items in chunks that never move, indexed by the item's place in the table.
+#[derive(Debug, Default)]
+struct ParaItems {
+    chunks: Vec<Box<ParaChunk>>,
+    len: usize,
+}
+
+impl ParaItems {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, width: f32, trailing: f32, variant: u8, meta: u8) {
+        let at = self.len % PARA_CHUNK;
+        if at == 0 {
+            self.chunks.push(Box::new(EMPTY_CHUNK));
+        }
+        let chunk = &mut self.chunks[self.len / PARA_CHUNK];
+        chunk.width[at] = width;
+        chunk.trail[at] = trailing;
+        chunk.variant[at] = variant;
+        chunk.meta[at] = meta;
+        self.len += 1;
+    }
+
+    fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            self.chunks.truncate(len.div_ceil(PARA_CHUNK));
+            self.len = len;
+        }
+    }
+
+    /// Whether the items at and after at, len of them, were pushed and not cut off again.
+    fn fits(&self, at: usize, len: usize) -> bool {
+        at.checked_add(len).is_some_and(|end| end <= self.len)
+    }
+
+    /// The chunk that holds at, the offset in it, and how many of len items it holds.
+    fn run(&self, at: usize, len: usize) -> Option<(&ParaChunk, usize, usize)> {
+        let chunk = self.chunks.get(at / PARA_CHUNK)?;
+        let from = at % PARA_CHUNK;
+        Some((chunk, from, (PARA_CHUNK - from).min(len)))
+    }
+}
 
 /// Baseline and extents shared by items of one paragraph, stored once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2364,22 +2419,6 @@ pub(super) fn segment_events(
         let (variants_start, variants_len) = (range.variants.0 as usize, range.variants.1 as usize);
         let (rare_start, rare_len) = (range.rare.0 as usize, range.rare.1 as usize);
         let (atomics_start, atomics_len) = (range.atomics.0 as usize, range.atomics.1 as usize);
-        let widths = quick
-            .table
-            .para_width
-            .get(items_start..items_start + items_len);
-        let trails = quick
-            .table
-            .para_trail
-            .get(items_start..items_start + items_len);
-        let variants = quick
-            .table
-            .para_variant
-            .get(items_start..items_start + items_len);
-        let metas = quick
-            .table
-            .para_meta
-            .get(items_start..items_start + items_len);
         let kinds = quick
             .table
             .para_variants
@@ -2389,35 +2428,38 @@ pub(super) fn segment_events(
             .table
             .para_atomics
             .get(atomics_start..atomics_start + atomics_len);
-        if let (
-            Some(widths),
-            Some(trails),
-            Some(variants),
-            Some(metas),
-            Some(kinds),
-            Some(rare),
-            Some(atomics),
-        ) = (widths, trails, variants, metas, kinds, rare, atomics)
-        {
+        let items_fit = quick.table.para_items.fits(items_start, items_len);
+        if let (true, Some(kinds), Some(rare), Some(atomics)) = (items_fit, kinds, rare, atomics) {
             quick.items.clear();
             quick.items.reserve(items_len);
-            for index in 0..items_len {
-                let meta = metas[index];
-                let variant = &kinds[variants[index] as usize];
-                let trailing = trails[index];
-                quick.items.push(QItem {
-                    kind: kind_from_code(meta & 7),
-                    width: widths[index],
-                    trailing,
-                    kept_space: if meta & 64 != 0 { trailing } else { 0.0 },
-                    visible: meta & 8 != 0,
-                    break_after: meta & 16 != 0,
-                    flags: (meta >> 5) & 1,
-                    base: BaselineShift::from_bits(variant.shift, variant.group),
-                    over: f32::from_bits(variant.over),
-                    under: f32::from_bits(variant.under),
-                    line_height: f32::from_bits(variant.line_height),
-                });
+            let mut done = 0usize;
+            while done < items_len {
+                let Some((chunk, from, count)) = quick
+                    .table
+                    .para_items
+                    .run(items_start + done, items_len - done)
+                else {
+                    break;
+                };
+                for at in from..from + count {
+                    let meta = chunk.meta[at];
+                    let variant = &kinds[chunk.variant[at] as usize];
+                    let trailing = chunk.trail[at];
+                    quick.items.push(QItem {
+                        kind: kind_from_code(meta & 7),
+                        width: chunk.width[at],
+                        trailing,
+                        kept_space: if meta & 64 != 0 { trailing } else { 0.0 },
+                        visible: meta & 8 != 0,
+                        break_after: meta & 16 != 0,
+                        flags: (meta >> 5) & 1,
+                        base: BaselineShift::from_bits(variant.shift, variant.group),
+                        over: f32::from_bits(variant.over),
+                        under: f32::from_bits(variant.under),
+                        line_height: f32::from_bits(variant.line_height),
+                    });
+                }
+                done += count;
             }
             quick.rare.clear();
             quick.rare.extend_from_slice(rare);
