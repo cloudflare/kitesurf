@@ -589,19 +589,29 @@ const MAX_PARA_BYTES: usize = 6 << 20;
 /// Items of one paragraph in a fixed chunk, so the store never doubles and copies nothing.
 const PARA_CHUNK: usize = 1024;
 
+/// One item of a cached paragraph, with its shared variant by index.
+#[derive(Clone, Copy, Debug)]
+struct ParaItem {
+    width: f32,
+    trail: f32,
+    variant: u16,
+    meta: u8,
+}
+
+const EMPTY_ITEM: ParaItem = ParaItem {
+    width: 0.0,
+    trail: 0.0,
+    variant: 0,
+    meta: 0,
+};
+
 #[derive(Debug)]
 struct ParaChunk {
-    width: [f32; PARA_CHUNK],
-    trail: [f32; PARA_CHUNK],
-    variant: [u16; PARA_CHUNK],
-    meta: [u8; PARA_CHUNK],
+    items: [ParaItem; PARA_CHUNK],
 }
 
 const EMPTY_CHUNK: ParaChunk = ParaChunk {
-    width: [0.0; PARA_CHUNK],
-    trail: [0.0; PARA_CHUNK],
-    variant: [0; PARA_CHUNK],
-    meta: [0; PARA_CHUNK],
+    items: [EMPTY_ITEM; PARA_CHUNK],
 };
 
 /// Paragraph items in chunks that never move, indexed by the item's place in the table.
@@ -622,10 +632,12 @@ impl ParaItems {
             self.chunks.push(Box::new(EMPTY_CHUNK));
         }
         let chunk = &mut self.chunks[self.len / PARA_CHUNK];
-        chunk.width[at] = width;
-        chunk.trail[at] = trailing;
-        chunk.variant[at] = variant;
-        chunk.meta[at] = meta;
+        chunk.items[at] = ParaItem {
+            width,
+            trail: trailing,
+            variant,
+            meta,
+        };
         self.len += 1;
     }
 
@@ -726,11 +738,104 @@ fn kind_from_code(code: u8) -> Kind {
 
 /// Items that the line breaker reads: working items or a cached paragraph's chunk store.
 trait QItemSource {
+    type Chunk<'a>
+    where
+        Self: 'a;
+    type Item<'a>: ItemView
+    where
+        Self: 'a;
     fn item_count(&self) -> usize;
     fn item_at(&self, at: usize) -> QItem;
+    /// The chunk of items that starts at `at`, and how many of `len` items it holds.
+    fn chunk(&self, at: usize, len: usize) -> (Self::Chunk<'_>, usize);
+    /// The item at `at` of a chunk, as a view that loads its fields on use.
+    fn item_in<'a>(&'a self, chunk: &Self::Chunk<'a>, at: usize) -> Self::Item<'a>;
+}
+
+/// The fields that the line breaker reads from one item, loaded where they are used.
+trait ItemView {
+    fn kind(&self) -> Kind;
+    fn width(&self) -> f32;
+    fn trailing(&self) -> f32;
+    fn kept_space(&self) -> f32;
+    fn visible(&self) -> bool;
+    fn break_after(&self) -> bool;
+    fn line_height(&self) -> f32;
+    fn extents(&self) -> (BaselineShift, f32, f32);
+}
+
+impl ItemView for QItem {
+    fn kind(&self) -> Kind {
+        self.kind
+    }
+    fn width(&self) -> f32 {
+        self.width
+    }
+    fn trailing(&self) -> f32 {
+        self.trailing
+    }
+    fn kept_space(&self) -> f32 {
+        self.kept_space
+    }
+    fn visible(&self) -> bool {
+        self.visible
+    }
+    fn break_after(&self) -> bool {
+        self.break_after
+    }
+    fn line_height(&self) -> f32 {
+        self.line_height
+    }
+    fn extents(&self) -> (BaselineShift, f32, f32) {
+        (self.base, self.over, self.under)
+    }
+}
+
+impl ItemView for (&ParaItem, &ParaVariant) {
+    fn kind(&self) -> Kind {
+        kind_from_code(self.0.meta & 7)
+    }
+    fn width(&self) -> f32 {
+        self.0.width
+    }
+    fn trailing(&self) -> f32 {
+        self.0.trail
+    }
+    fn kept_space(&self) -> f32 {
+        if self.0.meta & 64 != 0 {
+            self.0.trail
+        } else {
+            0.0
+        }
+    }
+    fn visible(&self) -> bool {
+        self.0.meta & 8 != 0
+    }
+    fn break_after(&self) -> bool {
+        self.0.meta & 16 != 0
+    }
+    fn line_height(&self) -> f32 {
+        f32::from_bits(self.1.line_height)
+    }
+    fn extents(&self) -> (BaselineShift, f32, f32) {
+        (
+            BaselineShift::from_bits(self.1.shift, self.1.group),
+            f32::from_bits(self.1.over),
+            f32::from_bits(self.1.under),
+        )
+    }
 }
 
 impl QItemSource for [QItem] {
+    type Chunk<'a>
+        = &'a [QItem]
+    where
+        Self: 'a;
+    type Item<'a>
+        = QItem
+    where
+        Self: 'a;
+
     fn item_count(&self) -> usize {
         self.len()
     }
@@ -739,9 +844,40 @@ impl QItemSource for [QItem] {
     fn item_at(&self, at: usize) -> QItem {
         self[at]
     }
+
+    #[inline(always)]
+    fn chunk(&self, at: usize, len: usize) -> (&[QItem], usize) {
+        let end = self.len().min(at + len);
+        (&self[at..end], end - at)
+    }
+
+    #[inline(always)]
+    fn item_in<'a>(&'a self, chunk: &&'a [QItem], at: usize) -> QItem {
+        let items = *chunk;
+        items[at]
+    }
 }
 
-/// A paragraph's stored items, decoded one at a time while line breaking.
+#[inline(always)]
+fn para_item(chunk: &ParaChunk, offset: usize, variants: &[ParaVariant]) -> QItem {
+    let item = &chunk.items[offset];
+    let variant = &variants[item.variant as usize];
+    QItem {
+        kind: kind_from_code(item.meta & 7),
+        width: item.width,
+        trailing: item.trail,
+        kept_space: if item.meta & 64 != 0 { item.trail } else { 0.0 },
+        visible: item.meta & 8 != 0,
+        break_after: item.meta & 16 != 0,
+        flags: (item.meta >> 5) & 1,
+        base: BaselineShift::from_bits(variant.shift, variant.group),
+        over: f32::from_bits(variant.over),
+        under: f32::from_bits(variant.under),
+        line_height: f32::from_bits(variant.line_height),
+    }
+}
+
+/// A paragraph's stored items, read through chunk cursors while line breaking.
 #[derive(Clone, Copy)]
 struct ParaView<'a> {
     items: &'a ParaItems,
@@ -770,6 +906,15 @@ impl ParaView<'_> {
 }
 
 impl QItemSource for ParaView<'_> {
+    type Chunk<'a>
+        = &'a [ParaItem]
+    where
+        Self: 'a;
+    type Item<'a>
+        = (&'a ParaItem, &'a ParaVariant)
+    where
+        Self: 'a;
+
     fn item_count(&self) -> usize {
         self.len
     }
@@ -778,23 +923,23 @@ impl QItemSource for ParaView<'_> {
     fn item_at(&self, at: usize) -> QItem {
         let index = self.start + at;
         let chunk = &self.items.chunks[index / PARA_CHUNK];
-        let offset = index % PARA_CHUNK;
-        let meta = chunk.meta[offset];
-        let variant = &self.variants[chunk.variant[offset] as usize];
-        let trailing = chunk.trail[offset];
-        QItem {
-            kind: kind_from_code(meta & 7),
-            width: chunk.width[offset],
-            trailing,
-            kept_space: if meta & 64 != 0 { trailing } else { 0.0 },
-            visible: meta & 8 != 0,
-            break_after: meta & 16 != 0,
-            flags: (meta >> 5) & 1,
-            base: BaselineShift::from_bits(variant.shift, variant.group),
-            over: f32::from_bits(variant.over),
-            under: f32::from_bits(variant.under),
-            line_height: f32::from_bits(variant.line_height),
-        }
+        para_item(chunk, index % PARA_CHUNK, self.variants)
+    }
+
+    #[inline(always)]
+    fn chunk(&self, at: usize, len: usize) -> (&[ParaItem], usize) {
+        let index = self.start + at;
+        let chunk = &self.items.chunks[index / PARA_CHUNK];
+        let from = index % PARA_CHUNK;
+        let count = (PARA_CHUNK - from).min(len.min(self.len - at));
+        (&chunk.items[from..from + count], count)
+    }
+
+    #[inline(always)]
+    fn item_in<'a>(&'a self, chunk: &&'a [ParaItem], at: usize) -> (&'a ParaItem, &'a ParaVariant) {
+        let items = *chunk;
+        let item = &items[at];
+        (item, &self.variants[item.variant as usize])
     }
 }
 
@@ -2738,12 +2883,13 @@ fn load_para_items(quick: &mut Quick, range: ParaRange) -> bool {
             break;
         };
         for at in from..from + count {
-            let meta = chunk.meta[at];
-            let variant = &kinds[chunk.variant[at] as usize];
-            let trailing = chunk.trail[at];
+            let item = &chunk.items[at];
+            let meta = item.meta;
+            let variant = &kinds[item.variant as usize];
+            let trailing = item.trail;
             quick.items.push(QItem {
                 kind: kind_from_code(meta & 7),
-                width: chunk.width[at],
+                width: item.width,
                 trailing,
                 kept_space: if meta & 64 != 0 { trailing } else { 0.0 },
                 visible: meta & 8 != 0,
@@ -3781,8 +3927,6 @@ fn wrap_here<I: QItemSource + ?Sized>(
     items: &I,
     index: usize,
     start: usize,
-    content_break: BreakPos,
-    last_break: BreakPos,
     closes_content: bool,
     breaks_at_prev: bool,
     plan_height: f32,
@@ -3791,9 +3935,9 @@ fn wrap_here<I: QItemSource + ?Sized>(
     state: &mut LineState,
 ) -> bool {
     let previous = if closes_content {
-        content_break
+        state.content_break
     } else {
-        last_break
+        state.last_break
     };
     let open_at = if state.open_at != 0 {
         state.open_at - 1
@@ -3855,6 +3999,8 @@ struct LineState {
     wrap_index: usize,
     wrap_plan: f32,
     wrap_shown: bool,
+    last_break: BreakPos,
+    content_break: BreakPos,
 }
 
 /// Finish one line of the quick breaker: its extents, the first and last line records, and its
@@ -3872,21 +4018,23 @@ fn finish_line<I: QItemSource + ?Sized>(
     let (start, index, block) = (run.start, run.index, run.block);
     let end = index.min(items.item_count());
     alignment.start_line(Some((cfg.base_ascent, cfg.base_descent)));
-    for at in start..end {
-        let item = items.item_at(at);
-        match item.kind {
-            Kind::Text => {
-                let fits = item.line_height <= cfg.base_line_height + FIT_SLACK
-                    && (cfg.has_line_height
-                        || (item.over <= cfg.base_ascent + FIT_SLACK
-                            && item.under <= cfg.base_descent + FIT_SLACK));
-                if item.base == BaselineShift::default() && fits {
-                    continue;
-                }
-                alignment.add(item.base, item.over, item.under);
+    let mut at = start;
+    while at < end {
+        let (chunk, count) = items.chunk(at, end - at);
+        for offset in 0..count {
+            let item = items.item_in(&chunk, offset);
+            let kind = item.kind();
+            let (base, over, under) = item.extents();
+            let plain = (kind == Kind::Text)
+                & (base == BaselineShift::default())
+                & (item.line_height() <= cfg.base_line_height + FIT_SLACK)
+                & (cfg.has_line_height
+                    | ((over <= cfg.base_ascent + FIT_SLACK)
+                        & (under <= cfg.base_descent + FIT_SLACK)));
+            if !plain && !matches!(kind, Kind::EdgeEnd | Kind::Break) {
+                alignment.add(base, over, under);
             }
-            Kind::EdgeStart | Kind::Atomic => alignment.add(item.base, item.over, item.under),
-            Kind::EdgeEnd | Kind::Break => {}
+            at += 1;
         }
     }
     let (ascent, descent) = alignment.finish_line();
@@ -4014,116 +4162,123 @@ fn break_line<I: QItemSource + ?Sized>(
     state.gap = (0, 0);
     state.open_at = 0;
     state.open_height = 0.0;
+    state.last_break = BreakPos::default();
+    state.content_break = BreakPos::default();
     let mut lo = state.lo;
     let mut index = start;
     let mut used = 0.0f32;
     let mut tail = 0.0f32;
     let mut flags = 0u32;
-    let mut last_break = BreakPos::default();
-    let mut content_break = BreakPos::default();
     let mut plan_height = strut;
-    while index < len {
-        let item = items.item_at(index);
-        let kind = item.kind;
-        let width = item.width;
-        let (hangs, eligible) = if matches!(kind, Kind::EdgeStart | Kind::EdgeEnd) {
-            edge_hangs(items, index, tail, len, wrap, &mut state.gap)
-        } else {
-            (false, wrap)
-        };
-        let trail = item.trail_after(width, tail);
-        let threshold = used + width
-            - (if hangs || kind == Kind::Break {
-                tail
+    'lines: while index < len {
+        let (chunk, count) = items.chunk(index, len - index);
+        for offset in 0..count {
+            let item = items.item_in(&chunk, offset);
+            let kind = item.kind();
+            let width = item.width();
+            let (hangs, eligible) = if matches!(kind, Kind::EdgeStart | Kind::EdgeEnd) {
+                edge_hangs(items, index, tail, len, wrap, &mut state.gap)
             } else {
-                trail
-            })
-            .max(item.kept_space)
-            + first_indent
-            - FIT_SLACK;
-        let over = eligible && threshold > band_width;
-        let closes_content = kind == Kind::EdgeEnd && flags & FLAG_HAS_OPENED == 0;
-        let breaks_at_prev = flags & FLAG_PREV_BREAK != 0 && !closes_content;
-        // An item below the known lower end that fits changes nothing here.
-        let matters =
-            eligible && flags & FLAG_SHOWN != 0 && index > start && (over || threshold > lo);
-        if over
-            && matters
-            && wrap_here(
-                items,
-                index,
-                start,
-                content_break,
-                last_break,
-                closes_content,
-                breaks_at_prev,
-                plan_height,
-                flags & FLAG_SHOWN != 0,
-                threshold,
-                state,
-            )
-        {
-            index = state.wrap_index;
-            plan_height = state.wrap_plan;
-            flags = (flags & !FLAG_SHOWN) | if state.wrap_shown { FLAG_SHOWN } else { 0 };
-            break;
-        }
-        if !over && matters {
-            let previous = if closes_content {
-                content_break
-            } else {
-                last_break
+                (false, wrap)
             };
-            if breaks_at_prev || (previous.index() > start && previous.index() <= index) {
-                lo = threshold;
-            }
-        }
-        if kind == Kind::EdgeStart {
-            flags |= FLAG_HAS_OPENED;
-        }
-        match kind {
-            Kind::EdgeStart if flags & FLAG_PREV_BREAK != 0 => {
-                if flags & FLAG_OPEN_EDGE == 0 {
-                    state.open_at = index + 1;
-                    state.open_height = plan_height;
-                    flags |= FLAG_OPEN_EDGE;
-                }
-            }
-            Kind::EdgeStart | Kind::EdgeEnd => {}
-            _ => {
-                if flags & FLAG_OPEN_EDGE != 0 {
-                    state.open_at = 0;
-                    flags &= !FLAG_OPEN_EDGE;
-                }
-            }
-        }
-        used += width;
-        if matches!(kind, Kind::Text | Kind::Break | Kind::Atomic) {
-            plan_height = plan_height.max(item.line_height);
-        }
-        if item.visible {
-            flags |= FLAG_SHOWN;
-        }
-        if matches!(kind, Kind::Text | Kind::Atomic) {
-            if !(kind == Kind::Text && item.trailing > 0.0 && item.trailing >= width) {
-                content_break = last_break;
-                flags &= !FLAG_HAS_OPENED;
-            }
-            tail = trail;
-            let break_after = (wrap || kind == Kind::Atomic)
-                && item.break_after
-                && !(tail > 0.0 && index + 1 < len && index + 1 >= closing_start);
-            flags = (flags & !FLAG_PREV_BREAK) | if break_after { FLAG_PREV_BREAK } else { 0 };
-            if break_after {
-                last_break = BreakPos {
-                    at: ((index + 1) << 1) | usize::from(flags & FLAG_SHOWN != 0),
-                    height: plan_height,
+            let trail = item.trailing()
+                + if width > 0.0 && item.kept_space() >= width {
+                    tail
+                } else {
+                    0.0
                 };
+            let threshold = used + width
+                - (if hangs || kind == Kind::Break {
+                    tail
+                } else {
+                    trail
+                })
+                .max(item.kept_space())
+                + first_indent
+                - FIT_SLACK;
+            let over = eligible & (threshold > band_width);
+            let closes_content = (kind == Kind::EdgeEnd) & ((flags & FLAG_HAS_OPENED) == 0);
+            let breaks_at_prev = ((flags & FLAG_PREV_BREAK) != 0) & !closes_content;
+            // An item below the known lower end that fits changes nothing here.
+            let matters = eligible
+                & ((flags & FLAG_SHOWN) != 0)
+                & (index > start)
+                & (over | (threshold > lo));
+            if matters {
+                if over {
+                    if wrap_here(
+                        items,
+                        index,
+                        start,
+                        closes_content,
+                        breaks_at_prev,
+                        plan_height,
+                        (flags & FLAG_SHOWN) != 0,
+                        threshold,
+                        state,
+                    ) {
+                        index = state.wrap_index;
+                        plan_height = state.wrap_plan;
+                        flags =
+                            (flags & !FLAG_SHOWN) | if state.wrap_shown { FLAG_SHOWN } else { 0 };
+                        break 'lines;
+                    }
+                } else {
+                    let previous = if closes_content {
+                        state.content_break
+                    } else {
+                        state.last_break
+                    };
+                    if breaks_at_prev || (previous.index() > start && previous.index() <= index) {
+                        lo = threshold;
+                    }
+                }
             }
-        }
-        index += 1;
-        if kind == Kind::Break {
-            break;
+            if kind == Kind::EdgeStart {
+                flags |= FLAG_HAS_OPENED;
+            }
+            match kind {
+                Kind::EdgeStart if flags & FLAG_PREV_BREAK != 0 => {
+                    if flags & FLAG_OPEN_EDGE == 0 {
+                        state.open_at = index + 1;
+                        state.open_height = plan_height;
+                        flags |= FLAG_OPEN_EDGE;
+                    }
+                }
+                Kind::EdgeStart | Kind::EdgeEnd => {}
+                _ => {
+                    if flags & FLAG_OPEN_EDGE != 0 {
+                        state.open_at = 0;
+                        flags &= !FLAG_OPEN_EDGE;
+                    }
+                }
+            }
+            used += width;
+            flags |= u32::from(item.visible());
+            if matches!(kind, Kind::Text | Kind::Atomic) {
+                plan_height = plan_height.max(item.line_height());
+                if !(kind == Kind::Text && item.trailing() > 0.0 && item.trailing() >= width) {
+                    state.content_break = state.last_break;
+                    flags &= !FLAG_HAS_OPENED;
+                }
+                tail = trail;
+                let break_after = (wrap || kind == Kind::Atomic)
+                    && item.break_after()
+                    && !(tail > 0.0 && index + 1 < len && index + 1 >= closing_start);
+                flags = (flags & !FLAG_PREV_BREAK) | (u32::from(break_after) << 1);
+                if break_after {
+                    state.last_break = BreakPos {
+                        at: ((index + 1) << 1) | usize::from((flags & FLAG_SHOWN) != 0),
+                        height: plan_height,
+                    };
+                }
+            } else if kind == Kind::Break {
+                plan_height = plan_height.max(item.line_height());
+            }
+            index += 1;
+            if kind == Kind::Break {
+                break 'lines;
+            }
         }
     }
     state.lo = lo;

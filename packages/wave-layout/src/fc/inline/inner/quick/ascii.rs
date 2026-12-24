@@ -10,7 +10,7 @@ const FIRST: u8 = 0x20;
 const LAST: u8 = 0x7E;
 const COUNT: usize = (LAST - FIRST + 1) as usize;
 const PAIR_WORDS: usize = (COUNT * COUNT).div_ceil(64);
-const MAX_LUTS: usize = 32;
+const MAX_LUTS: usize = 64;
 const PROBE_ALPHABET: &str =
     " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
 const PROBE_TEXT: &str =
@@ -138,7 +138,6 @@ fn usable(
         && features == &ShapeFeatures::default()
         && params.letter_spacing == 0.0
         && params.word_spacing == 0.0
-        && params.source_offset == 0
         && !params.is_rtl
         && !params.is_vertical
         && params.font_size_px.is_finite()
