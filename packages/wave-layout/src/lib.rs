@@ -2284,6 +2284,7 @@ impl LayoutEngine {
 
     /// Give back spare room in the layout tables and scratch maps after a pass.
     fn shrink_layout_scratch(&mut self) {
+        self.fragments.shrink_to_fit();
         self.boxes.shrink_to_fit();
         self.first_line_sources.shrink_to_fit();
         self.scroll_by_node.shrink_to_fit();
