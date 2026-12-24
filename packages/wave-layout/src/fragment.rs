@@ -994,6 +994,14 @@ impl FragmentTree {
         self.inline_node_fragment
             .reserve(other.inline_node_fragment.len());
     }
+    /// Make room for `count` fragments before a fresh layout writes them, so the tree's
+    /// vectors and per-fragment maps do not grow in steps.
+    pub(crate) fn reserve_fragments(&mut self, count: usize) {
+        self.rare.reserve(count);
+        self.alloc_order.reserve(count);
+        self.node_first_fragment.reserve(count);
+        self.evicted_layouts.reserve(count);
+    }
     /// The number of fragment ids given out so far, with those of dropped fragments. Every id is
     /// below it, so it is the length of a table by fragment.
     pub(crate) fn slot_count(&self) -> usize {

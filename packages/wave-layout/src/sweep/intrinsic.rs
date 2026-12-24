@@ -6,14 +6,13 @@
 
 use rustc_hash::FxHashMap;
 use style::selector_parser::PseudoElement;
-use style::values::computed::UnicodeBidi;
 use wave_dom::{Document, NodeId};
 
 use super::flat;
 use super::generated::PieceText;
 use super::island::OldLayout;
 use super::replaced;
-use super::styles::{is_special, nested_key, Role, Styles};
+use super::styles::{is_special, nested_key, Role, Styles, STYLE_BIDI};
 use super::width_store;
 use crate::box_builder::{is_replaced_tag, shows_alt_text};
 use crate::box_tree::BoxKind;
@@ -24,7 +23,7 @@ use crate::fc::block::{
     logical_block_extent, logical_inline_extent, ratio_border_box, ratio_inline_from_block,
     reproject_space, resolve_edges, style_uses_room, IntrinsicAccum,
 };
-use crate::fc::inline::{computed_unicode_bidi, LineFinder, Lines, Piece, WidthsRequest};
+use crate::fc::inline::{LineFinder, Lines, Piece, WidthsRequest};
 use crate::geometry::{Direction, IntrinsicSizes, WritingMode};
 use crate::style_extract::{
     AlignValue, BoxStyle, DisplayMode, FloatSide, LengthPct, LengthPctAuto, OverflowWrap,
@@ -333,6 +332,7 @@ pub(super) fn cell_widths<'a>(
                 let entry = styles.get(style_id);
                 let style = &entry.style;
                 !entry.flat
+                    && entry.flags & STYLE_BIDI == 0
                     && nested_key(style).is_none()
                     && matches!(
                         style.align_content(),
@@ -342,10 +342,6 @@ pub(super) fn cell_widths<'a>(
             }
             && !flat::is_details_island(doc, node)
             && !flat::is_closed(doc, node)
-            && matches!(
-                computed_unicode_bidi(Some(doc), Some(node)),
-                UnicodeBidi::Normal | UnicodeBidi::Isolate
-            )
     });
     let line = line.map(|_| (finder.save_cell_items(), only_text.unwrap_or(node)));
     Ok((sizes, line, read))

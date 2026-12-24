@@ -6,7 +6,6 @@
 //! inputs and stop when every output is equal.
 
 use style::selector_parser::PseudoElement;
-use style::values::computed::UnicodeBidi;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 
@@ -19,9 +18,9 @@ use super::record::{
     RECORD_THROUGH, NO_RECORD,
 };
 use super::shift;
-use super::styles::{is_special, Role, Styles, STYLE_PLACES_ITEMS};
+use super::styles::{is_special, Role, Styles, STYLE_BIDI, STYLE_PLACES_ITEMS};
 use super::walk::Records;
-use crate::fc::inline::{computed_unicode_bidi, AtomicLayout, AtomicSpec, LineFinder};
+use crate::fc::inline::{AtomicLayout, AtomicSpec, LineFinder};
 use crate::geometry::Direction;
 use crate::style_extract::{
     AlignValue, DisplayMode, FlexDirection, FloatSide, LengthPctAuto, PositionKind,
@@ -627,7 +626,11 @@ fn paragraph_is_all(records: &Records, root: u32) -> Result<bool, &'static str> 
         .iter()
         .filter(|paragraph| paragraph.block == root)
         .count();
-    if count == 1 { Ok(true) } else { Err("lines") }
+    if count == 1 {
+        Ok(true)
+    } else {
+        Err("lines")
+    }
 }
 
 fn check_marks(records: &Records, marks: &Marks) -> Result<(), &'static str> {
@@ -755,8 +758,7 @@ pub(super) fn check_style(
     if styles.has_first_styles(node) {
         return Err("firstLine");
     }
-    let bidi = computed_unicode_bidi(Some(doc), Some(node));
-    if !matches!(bidi, UnicodeBidi::Normal | UnicodeBidi::Isolate) {
+    if entry.flags & STYLE_BIDI != 0 {
         return Err("bidi");
     }
     Ok(())

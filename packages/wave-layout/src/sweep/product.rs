@@ -387,6 +387,8 @@ impl LayoutEngine {
         scratch: &mut FragScratch,
         missing: &[Option<Arc<BoxStyle>>],
     ) -> Result<FragmentId, String> {
+        self.fragments
+            .reserve_fragments(records.blocks.len() as usize);
         let boxes = &self.boxes;
         let mut skip_until = 0u32;
         let mut root = None;
