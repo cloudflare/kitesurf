@@ -21,6 +21,7 @@ import { BRIDGE_GLUE } from "./bridge-glue.mjs";
 import { getPatchedVendorCrates } from "./get-patched-vendor-crates.mjs";
 import { WASM_BINDGEN_VERSION, getWasmBindgen } from "./get-wasm-bindgen.mjs";
 import { OWN_COLLECTIONS } from "./own-collections.mjs";
+import { addRunU32BranchHints } from "./wasm-branch-hints.mjs";
 import { getWasmOpt } from "./wasm-opt.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -87,6 +88,7 @@ function shouldRebuild() {
     resolve(ROOT, "scripts/wasm-bindgen/Cargo.toml"),
     resolve(ROOT, "scripts/wasm-bindgen/src/main.rs"),
     resolve(dirname(SELF), "wasm-opt.mjs"),
+    resolve(dirname(SELF), "wasm-branch-hints.mjs"),
   ];
   function walkPatches(dir) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -248,6 +250,11 @@ if (memprof) {
   } else {
     console.log(`[build-wasm] wasm-opt not found at ${WASM_OPT} — skipping post-pass`);
   }
+  const hinted = addRunU32BranchHints(readFileSync(WASM_OUT));
+  writeFileSync(WASM_OUT, hinted.wasm);
+  console.log(
+    `[build-wasm] branch-hints: run_u32 (#${hinted.funcIndex}) ${hinted.hintCount} hints (+${hinted.addedBytes} B)`,
+  );
 }
 
 if (memprof) {

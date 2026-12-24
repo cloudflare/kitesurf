@@ -126,6 +126,7 @@ js_library(
         "get-patched-vendor-crates.mjs",
         "get-wasm-bindgen.mjs",
         "own-collections.mjs",
+        "wasm-branch-hints.mjs",
         "wasm-opt.mjs",
     ],
     visibility = [
@@ -153,6 +154,9 @@ js_library(
     visibility = ["//visibility:public"],
 )
 
+# Bazel's Node has the exception handling that the core Wasm uses behind this flag.
+_CORE_WASM_NODE_OPTIONS = ["--experimental-wasm-exnref"]
+
 js_binary(
     name = "build_wasm",
     data = [
@@ -161,11 +165,16 @@ js_binary(
         ":captured_builtins",
     ],
     entry_point = "build-wasm.mjs",
+    node_options = _CORE_WASM_NODE_OPTIONS,
     visibility = ["//packages/core/pkg:__pkg__"],
 )
 
-# Bazel's Node has the exception handling that the core Wasm uses behind this flag.
-_CORE_WASM_NODE_OPTIONS = ["--experimental-wasm-exnref"]
+js_binary(
+    name = "wasm_branch_hints",
+    entry_point = "wasm-branch-hints.mjs",
+    node_options = _CORE_WASM_NODE_OPTIONS,
+    visibility = ["//visibility:public"],
+)
 
 js_binary(
     name = "realm_image",
