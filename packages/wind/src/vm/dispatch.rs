@@ -19,7 +19,7 @@ use super::dispatch_cold::{
     fast_write_upval, mod_numbers, strict_eq_fast,
 };
 pub(super) use super::dispatch_cold::bool_value;
-use super::call::fast_return;
+use super::call::{FastReturn, fast_return};
 use super::compare_jumps::{
     PureEq, compare_slow, compare_values, equals_constant, find_clause, follow_get_prop, is_prim,
     load_prims, raise_fuel_error, second_word, strict_eq_slow, word_after,
@@ -745,10 +745,17 @@ impl Vm {
                     } else {
                         pin.reg(usize::from(a))
                     };
-                    if let Some(caller) = fast_return(self, value) {
-                        pin = caller.pin;
-                        pc = caller.pc;
-                        continue;
+                    match fast_return(self, value) {
+                        FastReturn::Resumed(caller) => {
+                            pin = caller.pin;
+                            pc = caller.pc;
+                            continue;
+                        }
+                        FastReturn::Rewound => {
+                            pc = pin.address(0);
+                            continue;
+                        }
+                        FastReturn::Slow => {}
                     }
                     if super::call::finish_invoked(self) {
                         return Some(RunStep::Return(value));
