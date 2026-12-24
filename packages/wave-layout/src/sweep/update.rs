@@ -320,8 +320,6 @@ pub(super) fn collect_children(
         if child.parent == id {
             let flags = child.flags;
             if flags & (RECORD_DEAD | RECORD_POSITIONED | RECORD_ATOMIC) != 0 {
-            } else if flags & RECORD_FLOATED != 0 {
-                return Err("floats");
             } else if flags & RECORD_THROUGH != 0 {
                 if flags != RECORD_THROUGH {
                     return Err("through");

@@ -10,7 +10,9 @@ use wave_dom::{Document, NodeId};
 
 use super::flat;
 use super::flow::{resolve_in, Strut, Used};
-use super::record::{BlockRecord, ParagraphRecord, NO_BASELINE, NO_RECORD, RECORD_THROUGH};
+use super::record::{
+    BlockRecord, ParagraphRecord, NO_BASELINE, NO_RECORD, RECORD_FLOATED, RECORD_THROUGH,
+};
 use super::styles::{Role, Styles, STYLE_BFC, STYLE_PLACES_ITEMS, STYLE_SCROLLS};
 use super::update::{
     chain_ids, check_block, check_island, check_positioned, collect_children, ending,
@@ -532,6 +534,13 @@ impl Replay<'_, '_> {
 
     fn block_item(&mut self, index: u32) -> Result<(), &'static str> {
         let old_rec = *self.records.blocks.get(index).ok_or("records")?;
+        // A float before an appended or removed last child keeps its place and the flow.
+        if old_rec.flags & RECORD_FLOATED != 0 {
+            if matches!(self.change, Change::List(..) | Change::Removed(_)) {
+                return Ok(());
+            }
+            return Err("floats");
+        }
         if let Change::List(start, end) = self.change {
             if index >= start && index < end {
                 if old_rec.flags & RECORD_THROUGH != 0 {

@@ -925,7 +925,8 @@ fn remove_last<'a>(
     while next < local.blocks.len() {
         let child = *local.blocks.get(next).ok_or("records")?;
         let after = child.end.max(next + 1);
-        if child.parent == 0 && child.flags & (RECORD_DEAD | RECORD_POSITIONED | RECORD_ATOMIC) == 0
+        if child.parent == 0
+            && child.flags & (RECORD_DEAD | RECORD_POSITIONED | RECORD_ATOMIC | RECORD_FLOATED) == 0
         {
             children.push((next, child));
         }
