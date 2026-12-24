@@ -21,7 +21,7 @@ use crate::paint::scene_record::{ImageInfo, RecordingScene};
 use crate::wave_doc::WaveDoc;
 
 use page_plan::lay_out_for_width;
-pub(crate) use page_plan::{plan_pages, PageSize, PageSizes, PlannedPage};
+pub(crate) use page_plan::{plan_pages, BandPlanner, PageSize, PageSizes, PlannedPage};
 
 const MAX_PAGES: u32 = 200;
 
@@ -43,46 +43,108 @@ pub(crate) fn record_doc_pdf_scenes(
         width: content_w,
         height: content_h,
     };
-    let pages = plan_pages(doc, &PageSizes { first, later: None });
-    let total_pages = pages.len();
-    let mut out: Vec<u8> = Vec::with_capacity(4);
-    out.extend_from_slice(&(total_pages as u32).to_le_bytes());
-    let mut scene = RecordingScene::for_pdf();
-    let mut style_cache = wave_paint::stacking::PlanStyleCache::default();
-    let (mut page_bytes, mut pages_done) = (0usize, 0usize);
-    for (index, page) in pages.iter().enumerate() {
-        if pages_done > 0 {
-            let remaining = total_pages - index;
-            let average = page_bytes.checked_div(pages_done).unwrap_or(0);
-            let estimate = average.saturating_mul(remaining);
-            let wanted = out.len().saturating_add(estimate);
-            // A little headroom keeps a page that runs past the average from copying the
-            // whole envelope again, without the doubling spike.
-            let target = wanted.saturating_add(wanted / 8);
-            if out.capacity() < wanted {
-                out.reserve_exact(target - out.len());
-            }
+    let sizes = PageSizes { first, later: None };
+    let mut writer = PageWriter {
+        fonts_ref,
+        images_ref,
+        seen_images,
+        scene: RecordingScene::for_pdf(),
+        style_cache: wave_paint::stacking::PlanStyleCache::default(),
+        // The page count is patched in once the stream knows how many pages there are.
+        out: vec![0u8; 4],
+        pages: 0,
+        max_page: 0,
+        presized: false,
+    };
+    // Auto content keeps all rows shaped and plans at once; others shape one band at a time.
+    if doc.layout.inline_keep_extent().is_some() {
+        let pages = plan_pages(doc, &sizes);
+        let total = pages.len() as f64;
+        for page in &pages {
+            writer.record(doc, page);
+            writer.grow(writer.pages as f64, total);
         }
-        let start = out.len();
-        out.extend_from_slice(&0u32.to_le_bytes());
+    } else {
+        let mut planner = BandPlanner::new(doc, sizes);
+        let total_height = planner.total_height().min(max_printed_height(content_h));
+        while let Some(page) = planner.next_page(doc) {
+            writer.record(doc, &page);
+            let end = page.main.rows.1;
+            if planner.has_next() {
+                writer.grow(end, total_height);
+            }
+            evict_outside_page(doc, Some((end, end + f64::from(content_h))));
+        }
+    }
+    writer.out[0..4].copy_from_slice(&(writer.pages as u32).to_le_bytes());
+    writer.out
+}
+
+/// Writes each recorded page into the output envelope and keeps its capacity near the
+/// document's projected size.
+struct PageWriter<'a> {
+    fonts_ref: &'a mut HashMap<u64, (peniko::Blob<u8>, u32)>,
+    images_ref: &'a mut HashMap<u64, ImageInfo>,
+    seen_images: &'a mut Vec<u64>,
+    scene: RecordingScene,
+    style_cache: wave_paint::stacking::PlanStyleCache,
+    out: Vec<u8>,
+    pages: usize,
+    max_page: usize,
+    presized: bool,
+}
+
+impl PageWriter<'_> {
+    fn record(&mut self, doc: &mut WaveDoc, page: &PlannedPage) {
+        let start = self.out.len();
+        self.out.extend_from_slice(&0u32.to_le_bytes());
         record_doc_pdf_page(
             doc,
             page,
-            fonts_ref,
-            images_ref,
-            seen_images,
+            self.fonts_ref,
+            self.images_ref,
+            self.seen_images,
             PdfPageBuffer {
-                scene: &mut scene,
-                out: &mut out,
-                cache: Some(&mut style_cache),
+                scene: &mut self.scene,
+                out: &mut self.out,
+                cache: Some(&mut self.style_cache),
             },
         );
-        let len = out.len() - start - 4;
-        out[start..start + 4].copy_from_slice(&(len as u32).to_le_bytes());
-        page_bytes += len;
-        pages_done += 1;
+        let len = self.out.len() - start - 4;
+        self.out[start..start + 4].copy_from_slice(&(len as u32).to_le_bytes());
+        self.pages += 1;
+        self.max_page = self.max_page.max(len);
     }
-    out
+
+    /// `done` and `total` are document rows, or pages.
+    fn grow(&mut self, done: f64, total: f64) {
+        if self.pages < 2 || total <= 0.0 || done >= total {
+            return;
+        }
+        let needed = self.out.len().saturating_add(self.max_page);
+        if self.presized {
+            if self.out.capacity() >= needed {
+                return;
+            }
+        } else if done < total * 0.05 {
+            // Let the buffer grow geometrically until a few pages show the document's size.
+            return;
+        } else {
+            self.presized = true;
+        }
+        let estimate = (self.out.len() as f64 * (total / done)) as usize;
+        let wanted = estimate.saturating_add(estimate / 16).max(needed);
+        if self.out.capacity() < wanted {
+            self.out.reserve_exact(wanted - self.out.len());
+        }
+    }
+}
+
+/// Drops shaped rows far from the next page; eviction only runs over the text budget.
+pub(crate) fn evict_outside_page(doc: &mut WaveDoc, rows: Option<(f64, f64)>) {
+    let extent = rows.map(|(top, bottom)| (top as f32, bottom as f32));
+    doc.layout.set_inline_keep_extent(extent);
+    doc.layout.evict_far_text();
 }
 
 pub(crate) struct PdfPageBuffer<'a> {
@@ -101,8 +163,7 @@ pub(crate) fn record_doc_pdf_page(
 ) {
     let stripe_h = page.height().ceil().max(1.0) as u32;
     let y_top = page.main.rows.0;
-    let shown_top = page.parts().map(|part| part.rows.0).fold(y_top, f64::min);
-    let shown_bottom = page.parts().map(|part| part.rows.1).fold(y_top, f64::max);
+    let (shown_top, shown_bottom) = page.shown_rows();
     // A page band moves the viewport scroll and the keep extent. Restore both before returning,
     // or the last band's scroll leaks into hit testing and geometry after the PDF stream ends.
     let entry_print = doc.dom.is_print_media();
@@ -162,24 +223,13 @@ pub(crate) fn record_doc_pdf_page(
     doc.dom.set_media_type(entry_print);
 }
 
-/// Release text shaped only for the pages already recorded. Wave evicts inline layouts during
-/// layout, so the sweep runs once the print keep extent has been cleared.
+/// Release text shaped only for recorded pages. A layout pass here would build a second
+/// fragment tree while the output envelope is still live.
 pub(crate) fn evict_recorded_page_layouts(doc: &mut WaveDoc) {
     if doc.layout.inline_keep_extent().is_some() {
         return;
     }
-    // A long print keeps every shaped row until the last page is written. Drop the rows
-    // far from the view directly; a full layout pass here would build a second tree
-    // while the envelope is still live.
-    let before = doc.layout.fragments().text_bytes();
     doc.layout.evict_far_text();
-    if doc.layout.fragments().text_bytes() < before {
-        return;
-    }
-    let WaveDoc {
-        dom, layout, text, ..
-    } = doc;
-    layout.layout_document_incremental(dom, text);
 }
 
 fn walk_fragments(view: LayoutView<'_>, visit: &mut impl FnMut(Piece)) {
@@ -331,8 +381,8 @@ fn node_y_span(view: LayoutView<'_>, node: NodeId) -> Option<(f32, f32)> {
 }
 
 /// Ranges a page break may not fall inside: line boxes and monolithic boxes
-/// (replaced elements and atomic inlines). Other boxes are sliced at the break.
-fn collect_node_y_ranges(doc: &WaveDoc, limit: f32) -> Vec<(f32, f32)> {
+/// (replaced elements and atomic inlines) whose rows meet `band`. Other boxes are sliced.
+fn collect_line_ranges(doc: &WaveDoc, band: (f32, f32)) -> Vec<(f32, f32)> {
     let mut out: Vec<(f32, f32)> = Vec::with_capacity(1024);
     let view = doc.layout.view();
     walk_fragments(view, &mut |piece| {
@@ -350,14 +400,15 @@ fn collect_node_y_ranges(doc: &WaveDoc, limit: f32) -> Vec<(f32, f32)> {
             view.box_style(piece).map(|style| style.display),
             Some(DisplayMode::InlineFlex | DisplayMode::InlineGrid | DisplayMode::InlineTable)
         );
-        if monolithic && h > 0.5 && top < limit {
+        if monolithic && h > 0.5 && top < band.1 && top + h > band.0 {
             out.push((top, top + h));
         }
         for line in view.lines(piece) {
             let line_rect = line.rect();
             let l_top = top + line_rect.y;
             let l_bot = l_top + line_rect.height;
-            if l_top.is_finite() && l_bot.is_finite() && l_bot > l_top && l_top < limit {
+            let valid = l_top.is_finite() && l_bot.is_finite() && l_bot > l_top;
+            if valid && l_top < band.1 && l_bot > band.0 {
                 out.push((l_top, l_bot));
             }
         }
@@ -366,8 +417,8 @@ fn collect_node_y_ranges(doc: &WaveDoc, limit: f32) -> Vec<(f32, f32)> {
 }
 
 /// Break positions a block's `orphans` count forbids: from the block's top to the
-/// top of the first allowed last line.
-fn collect_orphan_guards(doc: &WaveDoc) -> Vec<(f32, f32)> {
+/// top of the first allowed last line, for guards whose rows meet `band`.
+fn collect_orphan_guards(doc: &WaveDoc, band: (f32, f32)) -> Vec<(f32, f32)> {
     let mut out: Vec<(f32, f32)> = Vec::new();
     let view = doc.layout.view();
     walk_fragments(view, &mut |piece| {
@@ -396,7 +447,7 @@ fn collect_orphan_guards(doc: &WaveDoc) -> Vec<(f32, f32)> {
         }
         tops.sort_by(f32::total_cmp);
         let guard_end = tops[orphans - 1];
-        if guard_end > rect.y + 0.5 {
+        if guard_end > rect.y + 0.5 && rect.y < band.1 && guard_end > band.0 {
             out.push((rect.y, guard_end));
         }
     });

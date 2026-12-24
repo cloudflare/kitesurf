@@ -10,8 +10,8 @@ use wasm_bindgen::prelude::*;
 use wave_dom::Damage;
 
 use crate::paint::pdf::{
-    evict_recorded_page_layouts, max_printed_height, plan_pages, record_doc_pdf_page, PageSize,
-    PageSizes, PdfPageBuffer, PlannedPage,
+    evict_outside_page, evict_recorded_page_layouts, max_printed_height, plan_pages,
+    record_doc_pdf_page, BandPlanner, PageSize, PageSizes, PdfPageBuffer, PlannedPage,
 };
 use crate::paint::scene_record::RecordingScene;
 use crate::paint::scene_replay::{content_box, later_page_boxes};
@@ -23,6 +23,8 @@ pub struct PdfSceneStream {
     pages: Vec<PlannedPage>,
     next: usize,
     entry_print: bool,
+    /// Pages were planned a band at a time, so each page drops rows far from the next.
+    banded: bool,
     scene: std::panic::AssertUnwindSafe<RecordingScene>,
     cache: wave_paint::stacking::PlanStyleCache,
 }
@@ -43,6 +45,12 @@ impl PdfSceneStream {
         };
         let page = record_stream_page(dom, planned, &mut self.scene.0, &mut self.cache)?;
         self.next += 1;
+        if self.banded {
+            if let Ok(mut doc) = dom.doc.try_borrow_mut() {
+                let next = self.pages.get(self.next).map(PlannedPage::shown_rows);
+                evict_outside_page(&mut doc, next);
+            }
+        }
         if self.next >= self.pages.len() {
             dom.release_inline_keep_extent();
             dom.restore_print_media(self.entry_print);
@@ -95,35 +103,6 @@ fn record_stream_page(
     }
     recorded.map_err(|_| JsError::new("PDF page recording panicked"))?;
     Ok(out)
-}
-
-/// Shapes the rows the printed pages show before they are planned. Fast-path pages
-/// already laid out with eviction on, so the far rows are shaped here instead.
-fn shape_print_rows(doc: &mut WaveDoc, content_h: u32) {
-    let max_height = crate::paint::pdf::max_printed_height(content_h) as f32;
-    let has_auto = !doc.layout.boxes().auto_nodes().is_empty();
-    if doc.layout.inline_keep_extent().is_some() {
-        return;
-    }
-    doc.layout.set_inline_keep_extent(Some((0.0, max_height)));
-    if has_auto {
-        // A print style added auto content after the boxes were built: lay it out again
-        // with the extent in place so its contents are built.
-        doc.layout.set_inline_eviction_enabled(false);
-        let WaveDoc {
-            dom, layout, text, ..
-        } = doc;
-        layout.layout_document_incremental(dom, text);
-        return;
-    }
-    doc.layout.set_inline_eviction_enabled(false);
-    {
-        let WaveDoc {
-            dom, layout, text, ..
-        } = doc;
-        layout.ensure_visible_inline_shaped(dom, text);
-    }
-    doc.layout.set_inline_eviction_enabled(true);
 }
 
 // Keep cleanup separate for the same pinned-toolchain WebAssemblyCFGStackify SIGBUS workaround.
@@ -181,13 +160,27 @@ impl DomHandle {
             }),
         };
         // Set before the layout pass it protects: the settle below ends with an eviction scan.
-        let (entry_print, viewport_changed) = {
+        // Auto content and page widths that differ keep every row shaped and plan at once;
+        // other documents stream one shaped page band at a time.
+        let (entry_print, viewport_changed, banded) = {
             let mut doc = self.doc.try_borrow_mut().ok()?;
             let entry_print = doc.dom.is_print_media();
             doc.dom.set_media_type(true);
-            doc.layout
-                .set_inline_keep_extent(Some((0.0, max_printed_height(sizes.tallest()) as f32)));
-            doc.layout.set_inline_eviction_enabled(false);
+            let keep_all =
+                !doc.layout.boxes().auto_nodes().is_empty() || doc.layout.boxes().root().is_none();
+            let multi_width = sizes
+                .later
+                .is_some_and(|later| later.iter().any(|size| size.width != sizes.first.width));
+            if keep_all || multi_width {
+                doc.layout.set_inline_keep_extent(Some((
+                    0.0,
+                    max_printed_height(sizes.tallest()) as f32,
+                )));
+                doc.layout.set_inline_eviction_enabled(false);
+            } else {
+                doc.layout.set_inline_keep_extent(None);
+                doc.layout.set_inline_eviction_enabled(true);
+            }
             let viewport_changed = !viewport_matches(&doc, content_width, content_height);
             if viewport_changed {
                 doc.set_viewport_with_scale(
@@ -197,19 +190,31 @@ impl DomHandle {
                     emulated_color_scheme(),
                 );
             }
-            (entry_print, viewport_changed)
+            (entry_print, viewport_changed, !keep_all && !multi_width)
         };
         if !entry_print || viewport_changed {
             self.layout_dirty.set(true);
         }
         self.resolve_until_images_settle();
         let mut doc = self.doc.try_borrow_mut().ok()?;
-        let pages = plan_pages(&mut doc, &sizes);
+        let pages = if banded {
+            let mut planner = BandPlanner::new(&doc, sizes);
+            let mut pages = Vec::new();
+            while let Some(page) = planner.next_page(&mut doc) {
+                let end = page.main.rows.1;
+                pages.push(page);
+                evict_outside_page(&mut doc, Some((end, end + f64::from(sizes.tallest()))));
+            }
+            pages
+        } else {
+            plan_pages(&mut doc, &sizes)
+        };
         drop(doc);
         Some(PdfSceneStream {
             pages,
             next: 0,
             entry_print,
+            banded,
             scene: std::panic::AssertUnwindSafe(RecordingScene::for_pdf()),
             cache: wave_paint::stacking::PlanStyleCache::default(),
         })
@@ -279,7 +284,6 @@ impl DomHandle {
         self.resolve_until_images_settle();
 
         let mut doc = self.doc.try_borrow_mut().ok()?;
-        shape_print_rows(&mut doc, content_h);
         let (Ok(mut fonts), Ok(mut images)) = (
             self.rbi_font_bytes.try_borrow_mut(),
             self.rbi_image_cache.try_borrow_mut(),

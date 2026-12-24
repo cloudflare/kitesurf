@@ -11,7 +11,7 @@ use wave_layout::style_extract::{BorderCollapse, BreakValue};
 
 use super::page_cut::{collect_landmarks, same_place, shared_cut, Landmark};
 use super::{
-    collect_break_intents, collect_node_y_ranges, collect_orphan_guards, document_height,
+    collect_break_intents, collect_line_ranges, collect_orphan_guards, document_height,
     max_printed_height, merge_break_intervals, select_band_end, walk_fragments, MAX_PAGES,
 };
 use crate::wave_doc::WaveDoc;
@@ -96,6 +96,14 @@ impl PlannedPage {
     pub(crate) fn height(&self) -> f64 {
         self.parts().map(PagePart::bottom).fold(0.0, f64::max)
     }
+
+    /// Document rows the page shows, including repeated headers and footers.
+    pub(crate) fn shown_rows(&self) -> (f64, f64) {
+        let y_top = self.main.rows.0;
+        let top = self.parts().map(|part| part.rows.0).fold(y_top, f64::min);
+        let bottom = self.parts().map(|part| part.rows.1).fold(y_top, f64::max);
+        (top, bottom)
+    }
 }
 
 /// Rows of a header or footer group, with the spacing below it and the outer half of a collapsed
@@ -136,6 +144,7 @@ impl TableGroups {
 }
 
 /// The document laid out at the content width of some pages, and where those can end.
+#[derive(Default)]
 struct PageLayout {
     width: u32,
     total_height: f64,
@@ -151,52 +160,63 @@ struct PageLayout {
 
 impl PageLayout {
     fn collect(doc: &WaveDoc, width: u32, sizes: &PageSizes, has_other_widths: bool) -> Self {
-        let node_ranges = collect_node_y_ranges(doc, max_printed_height(sizes.tallest()) as f32);
-        let (forced, avoided) = collect_break_intents(doc);
-        let tables = collect_tables(doc);
-        let mut guards = collect_orphan_guards(doc);
+        let facts = Self::facts(doc, width, sizes);
+        let limit = max_printed_height(sizes.tallest()) as f32;
+        let node_ranges = collect_line_ranges(doc, (f32::NEG_INFINITY, limit));
+        let mut guards = collect_orphan_guards(doc, (f32::NEG_INFINITY, f32::INFINITY));
         // A page does not end with a header that has no row under it.
         guards.extend(
-            tables
+            facts
+                .tables
                 .iter()
                 .filter_map(|table| table.header.map(|header| (table.top, header.bottom))),
         );
+        let contents = if facts.tables.is_empty() {
+            Vec::new()
+        } else {
+            collect_contents(doc, None)
+        };
         Self {
-            width,
-            total_height: document_height(doc).max(f64::from(sizes.first.height)),
-            forced,
-            avoided: merge_break_intervals(&avoided),
             unbreakable: merge_break_intervals(&node_ranges),
             guards: merge_break_intervals(&guards),
-            contents: if tables.is_empty() {
-                Vec::new()
-            } else {
-                collect_contents(doc)
-            },
-            tables,
+            contents,
             landmarks: if has_other_widths {
                 collect_landmarks(doc)
             } else {
                 Vec::new()
             },
+            ..facts
         }
     }
 
-    fn band_end(&self, y: f64, room: f64) -> f64 {
+    /// The layout facts that do not depend on shaped lines.
+    fn facts(doc: &WaveDoc, width: u32, sizes: &PageSizes) -> Self {
+        let (forced, avoided) = collect_break_intents(doc);
+        Self {
+            width,
+            total_height: document_height(doc).max(f64::from(sizes.first.height)),
+            forced,
+            avoided: merge_break_intervals(&avoided),
+            tables: collect_tables(doc),
+            ..Self::default()
+        }
+    }
+
+    fn band_end(&self, y: f64, room: f64, ranges: &[(f32, f32)], guards: &[(f32, f32)]) -> f64 {
         select_band_end(
             y,
             self.total_height,
             room,
             &self.forced,
             &self.avoided,
-            &self.unbreakable,
-            &self.guards,
+            ranges,
+            guards,
         )
     }
 
     /// Show the backgrounds beside a repeated group too, unless other content stands there.
-    fn widen(&self, part: &mut PagePart) {
-        let has_neighbours = self.contents.iter().any(|rect| {
+    fn widen(&self, part: &mut PagePart, contents: &[PhysicalRect]) {
+        let has_neighbours = contents.iter().any(|rect| {
             f64::from(rect.y) < part.rows.1 - EPSILON
                 && f64::from(rect.y + rect.height) > part.rows.0 + EPSILON
                 && (rect.x < part.columns.0 - 0.5 || rect.x + rect.width > part.columns.1 + 0.5)
@@ -221,11 +241,13 @@ impl PageLayout {
         y: f64,
         page_height: f64,
         header_height: f64,
+        unbreakable: &[(f32, f32)],
+        guards: &[(f32, f32)],
     ) -> (f64, Vec<PagePart>) {
         const MAX_TRIES: usize = 4;
         let room = page_height - header_height;
         let mut footer_height = 0.0;
-        let mut end = self.band_end(y, room);
+        let mut end = self.band_end(y, room, unbreakable, guards);
         for _ in 0..MAX_TRIES {
             // Inner tables come later in the list, and their footers are nearer to the rows.
             let groups = self.tables.iter().rev().filter_map(|table| {
@@ -237,10 +259,111 @@ impl PageLayout {
                 return (end, footers);
             }
             footer_height = height;
-            end = self.band_end(y, room - footer_height);
+            end = self.band_end(y, room - footer_height, unbreakable, guards);
         }
         (end, Vec::new())
     }
+}
+
+/// Plans printed pages at one layout width while shaping only the rows each page needs.
+pub(crate) struct BandPlanner {
+    layout: PageLayout,
+    sizes: PageSizes,
+    y: f64,
+    planned: usize,
+}
+
+impl BandPlanner {
+    pub(crate) fn new(doc: &WaveDoc, sizes: PageSizes) -> Self {
+        Self {
+            layout: PageLayout::facts(doc, sizes.first.width, &sizes),
+            sizes,
+            y: 0.0,
+            planned: 0,
+        }
+    }
+
+    /// Document rows the planned pages cover, for estimating the output envelope.
+    pub(crate) fn total_height(&self) -> f64 {
+        self.layout.total_height
+    }
+
+    /// Whether another page follows the one just planned.
+    pub(crate) fn has_next(&self) -> bool {
+        (self.planned as u32) < MAX_PAGES && self.y < self.layout.total_height
+    }
+
+    /// Shapes the rows of the next page band, then plans that page. Returns none at the end.
+    pub(crate) fn next_page(&mut self, doc: &mut WaveDoc) -> Option<PlannedPage> {
+        if !self.has_next() {
+            return None;
+        }
+        let size = self.sizes.of_page(self.planned);
+        let page_height = f64::from(size.height);
+        let band = (self.y, (self.y + page_height).min(self.layout.total_height));
+        shape_rows(doc, band.0, band.1);
+        let (unbreakable, guards) = collect_band_breaks(doc, band, &self.layout.tables);
+        let (headers, header_height) = self.layout.headers_from(self.y, page_height);
+        let (end, mut footers) =
+            self.layout
+                .end_and_footers(self.y, page_height, header_height, &unbreakable, &guards);
+        let main = PagePart {
+            rows: (self.y, end),
+            columns: (0.0, size.width as f32),
+            place: header_height,
+        };
+        for footer in &mut footers {
+            footer.place += main.bottom();
+        }
+        let mut page = PlannedPage {
+            width: size.width,
+            main,
+            headers,
+            footers,
+        };
+        if page.repeats_groups() {
+            let rows = page.shown_rows();
+            shape_rows(doc, rows.0, rows.1);
+            let contents = collect_contents(doc, Some(rows));
+            for part in page.headers.iter_mut().chain(&mut page.footers) {
+                self.layout.widen(part, &contents);
+            }
+        }
+        self.planned += 1;
+        self.y = end;
+        Some(page)
+    }
+}
+
+/// Shapes the inline text whose rows meet `band` in place.
+fn shape_rows(doc: &mut WaveDoc, top: f64, bottom: f64) {
+    doc.layout
+        .set_inline_keep_extent(Some((top as f32, bottom as f32)));
+    let WaveDoc {
+        dom, layout, text, ..
+    } = doc;
+    layout.ensure_visible_inline_shaped(dom, text);
+}
+
+/// Break facts of one page band, collected from the rows shaped for it.
+fn collect_band_breaks(
+    doc: &WaveDoc,
+    band: (f64, f64),
+    tables: &[TableGroups],
+) -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
+    let band = (band.0 as f32, band.1 as f32);
+    let ranges = collect_line_ranges(doc, band);
+    let mut guards = collect_orphan_guards(doc, band);
+    guards.extend(
+        tables
+            .iter()
+            .filter_map(|table| table.header.map(|header| (table.top, header.bottom)))
+            .filter(|&(top, bottom)| top < band.1 && bottom > band.0),
+    );
+    (
+        merge_break_intervals(&ranges),
+        merge_break_intervals(&guards),
+    )
 }
 
 /// Put groups under each other, or side by side if they share no columns. Returns their height.
@@ -335,15 +458,22 @@ fn collect_tables(doc: &WaveDoc) -> Vec<TableGroups> {
     tables
 }
 
-fn collect_contents(doc: &WaveDoc) -> Vec<PhysicalRect> {
+fn collect_contents(doc: &WaveDoc, rows: Option<(f64, f64)>) -> Vec<PhysicalRect> {
     let mut contents = Vec::new();
     let view = doc.layout.view();
     walk_fragments(view, &mut |piece| {
         if view.children(piece).next().is_some() && !view.has_lines(piece) {
             return;
         }
-        let rect = view.absolute_layout_rect(piece);
-        contents.extend(rect.filter(|rect| rect.width > 0.0 && rect.height > 0.0));
+        let rect = view
+            .absolute_layout_rect(piece)
+            .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
+            .filter(|rect| {
+                !rows.is_some_and(|(top, bottom)| {
+                    f64::from(rect.y) >= bottom || f64::from(rect.y + rect.height) <= top
+                })
+            });
+        contents.extend(rect);
     });
     contents
 }
@@ -390,7 +520,13 @@ pub(crate) fn plan_pages(doc: &mut WaveDoc, sizes: &PageSizes) -> Vec<PlannedPag
         }
         let page_height = f64::from(size.height);
         let (mut headers, header_height) = layout.headers_from(y, page_height);
-        let (mut end, mut footers) = layout.end_and_footers(y, page_height, header_height);
+        let (mut end, mut footers) = layout.end_and_footers(
+            y,
+            page_height,
+            header_height,
+            &layout.unbreakable,
+            &layout.guards,
+        );
         let next = layout_of(sizes.of_page(pages.len() + 1));
         let is_last = end >= layout.total_height;
         let changes_width = !is_last && next.width != layout.width;
@@ -407,7 +543,7 @@ pub(crate) fn plan_pages(doc: &mut WaveDoc, sizes: &PageSizes) -> Vec<PlannedPag
             footer.place += main.bottom();
         }
         for part in headers.iter_mut().chain(&mut footers) {
-            layout.widen(part);
+            layout.widen(part, &layout.contents);
         }
         pages.push(PlannedPage {
             width: size.width,
