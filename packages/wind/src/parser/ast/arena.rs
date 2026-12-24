@@ -12,10 +12,10 @@ use std::{
 };
 
 use super::{
-    ArrayElem, ClassAst, ClassElementAst, ClassId, ExportSpecifier, Expr, ExprId, ExprKind, FnId,
-    FunctionAst, ImportAttrAst, ImportSpecifier, ModuleItem, ModuleItemId, Pat, PatId, PatKind,
-    PatProp, PropAst, PropId, Range, Stmt, StmtId, StmtKind, StrId, SwitchCase, TemplatePart,
-    VarDeclarator,
+    ArrayElem, AstF64, ClassAst, ClassElementAst, ClassId, ExportSpecifier, Expr, ExprId, ExprKind,
+    FnId, FunctionAst, ImportAttrAst, ImportSpecifier, ModuleItem, ModuleItemId, Pat, PatId,
+    PatKind, PatProp, PropAst, PropId, Range, Stmt, StmtId, StmtKind, StrId, SwitchCase,
+    TemplatePart, VarDeclarator,
 };
 use crate::atom::Atom;
 use crate::error::Span;
@@ -652,7 +652,7 @@ impl AstArena {
     }
 
     pub(crate) fn expr_number(&mut self, value: f64, span: Span) -> ExprId {
-        self.push_expr(ExprKind::Number(value), span)
+        self.push_expr(ExprKind::Number(AstF64::from_f64(value)), span)
     }
 
     pub(crate) fn stmt_expr(&mut self, expr: ExprId, span: Span) -> StmtId {

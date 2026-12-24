@@ -124,6 +124,23 @@ impl RegExpFlags {
     pub const STICKY: u16 = 1 << 7;
 }
 
+/// 4-byte-aligned `f64` bits so `ExprKind` and `PropKey` stay 4-byte aligned.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct AstF64([u32; 2]);
+
+impl AstF64 {
+    #[inline(always)]
+    pub const fn from_f64(value: f64) -> Self {
+        let bits = value.to_bits();
+        Self([bits as u32, (bits >> 32) as u32])
+    }
+
+    #[inline(always)]
+    pub const fn to_f64(self) -> f64 {
+        f64::from_bits((self.0[0] as u64) | ((self.0[1] as u64) << 32))
+    }
+}
+
 /// Expression node with source span.
 #[derive(Debug)]
 pub struct Expr {
@@ -134,7 +151,7 @@ pub struct Expr {
 /// Expression syntax kinds.
 #[derive(Debug)]
 pub enum ExprKind {
-    Number(f64),
+    Number(AstF64),
     BigInt(StrId),
     String(StrId),
     RegExp {
@@ -537,7 +554,7 @@ pub enum PatProp {
 pub enum PropKey {
     Ident(Atom),
     String(StrId),
-    Number(f64),
+    Number(AstF64),
     Computed(ExprId),
     Private(Atom),
 }
@@ -762,3 +779,6 @@ impl Program {
         &self.arena.module_item_list[start..end]
     }
 }
+
+const _: () = assert!(core::mem::size_of::<Expr>() == 24);
+const _: () = assert!(core::mem::size_of::<PropKey>() == 12);

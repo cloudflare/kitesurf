@@ -183,6 +183,7 @@ impl Printer<'_> {
             ExprKind::Null => self.out.push_str("null"),
             ExprKind::Boolean(value) => self.out.push_str(if value { "true" } else { "false" }),
             ExprKind::Number(value) => {
+                let value = value.to_f64();
                 self.out.push_str(&number_to_string(value, 10));
             }
             ExprKind::String(text) => {

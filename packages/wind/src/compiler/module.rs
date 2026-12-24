@@ -490,7 +490,7 @@ impl<'a> Compiler<'a> {
         }
         let node = self.arena.expr(expr);
         match &node.kind {
-            ExprKind::Number(n) => Some(Folded::Number(*n)),
+            ExprKind::Number(n) => Some(Folded::Number(n.to_f64())),
             ExprKind::Boolean(b) => Some(Folded::Bool(*b)),
             ExprKind::Null => Some(Folded::Null),
             ExprKind::String(id) => {
@@ -796,7 +796,7 @@ impl<'a> Compiler<'a> {
                 Some(self.atoms.intern(&text))
             }
             PropKey::Number(n) => {
-                let text = crate::builtins::number_ops::number_to_string(n, 10);
+                let text = crate::builtins::number_ops::number_to_string(n.to_f64(), 10);
                 Some(self.atoms.intern(&text))
             }
             PropKey::Computed(_) => None,

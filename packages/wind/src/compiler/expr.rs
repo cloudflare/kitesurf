@@ -270,7 +270,7 @@ impl<'a> Compiler<'a> {
                 }
                 self.compile_expr_to(inner, dst)
             }
-            ExprKind::Number(n) => self.emit_number(dst, *n, span),
+            ExprKind::Number(n) => self.emit_number(dst, n.to_f64(), span),
             ExprKind::Boolean(b) => {
                 self.emit_bool(*b, dst, span);
                 Ok(())
@@ -811,7 +811,7 @@ impl<'a> Compiler<'a> {
         let id = unwrap_paren(arena, expr);
         let at = arena.expr(id).span.start;
         match arena.expr(id).kind {
-            ExprKind::Number(number) => Some(Value::from_number(number)),
+            ExprKind::Number(number) => Some(Value::from_number(number.to_f64())),
             ExprKind::Boolean(value) => Some(crate::compiler::const_fold::bool_value(value)),
             ExprKind::Null => Some(Value::NULL),
             ExprKind::Identifier(atom) => self.const_binding_value(atom, at),

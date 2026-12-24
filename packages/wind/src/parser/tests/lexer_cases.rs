@@ -23,7 +23,7 @@ fn single_expr(source: &str, strict: bool) -> (Program, ExprId, AtomTable) {
 fn number_value(source: &str) -> f64 {
     let (program, expr, _) = single_expr(source, false);
     match program.arena.expr(expr).kind {
-        ExprKind::Number(value) => value,
+        ExprKind::Number(value) => value.to_f64(),
         ref other => panic!("expected number for {source:?}, got {other:?}"),
     }
 }

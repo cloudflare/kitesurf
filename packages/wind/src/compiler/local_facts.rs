@@ -442,8 +442,9 @@ fn kind_of(arena: &AstArena, expr: ExprId, read: &Read<'_, '_>, depth: u32) -> K
     let node = arena.expr(expr);
     match &node.kind {
         ExprKind::Number(number) => {
-            let int = f64::from(*number as i32) == *number;
-            if int && (*number != 0.0 || number.is_sign_positive()) {
+            let number = number.to_f64();
+            let int = f64::from(number as i32) == number;
+            if int && (number != 0.0 || number.is_sign_positive()) {
                 Kind::Int
             } else {
                 Kind::Number

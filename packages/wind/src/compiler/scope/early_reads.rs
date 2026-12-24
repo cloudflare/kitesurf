@@ -223,7 +223,7 @@ impl Flow<'_> {
                     }
                 }
                 ExprKind::Boolean(true) => (flow.written, UNREACHED),
-                ExprKind::Number(number) if number >= 1.0 => (flow.written, UNREACHED),
+                ExprKind::Number(number) if number.to_f64() >= 1.0 => (flow.written, UNREACHED),
                 _ => {
                     flow.expr(id);
                     (flow.written, flow.written)
