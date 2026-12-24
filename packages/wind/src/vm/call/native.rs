@@ -29,6 +29,8 @@ use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args, 
 
 #[cfg(test)]
 mod tests;
+mod shortcut;
+use shortcut::Shortcut;
 
 macro_rules! miss {
     ($value:expr) => {
@@ -37,93 +39,6 @@ macro_rules! miss {
             None => return Value::EMPTY,
         }
     };
-}
-
-/// Names a built-in that calls treat in a special way. Its function object holds the number, so
-/// a page that replaces the method also gets rid of the shortcut.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Shortcut(u32);
-
-impl Shortcut {
-    const NONE: Self = Self(0);
-    /// `call` and `apply`, which only rearrange the arguments of another call. That call can
-    /// then have a shortcut of its own.
-    const FORWARD: Self = Self(1);
-    const FLOOR: Self = Self(2);
-    const CEIL: Self = Self(3);
-    const TRUNC: Self = Self(4);
-    const ROUND: Self = Self(5);
-    const ABS: Self = Self(6);
-    const SQRT: Self = Self(7);
-    const MIN: Self = Self(8);
-    const MAX: Self = Self(9);
-    const IMUL: Self = Self(10);
-    const CHAR_CODE_AT: Self = Self(11);
-    const CHAR_AT: Self = Self(12);
-    const FROM_CHAR_CODE: Self = Self(13);
-    const HAS_OWN_PROPERTY: Self = Self(14);
-    const HAS_OWN: Self = Self(15);
-    const IS_ARRAY: Self = Self(16);
-    const PUSH: Self = Self(17);
-    const POP: Self = Self(18);
-    const INDEX_OF: Self = Self(19);
-    const INCLUDES: Self = Self(20);
-    const JOIN: Self = Self(21);
-    const MAP_GET: Self = Self(22);
-    const MAP_HAS: Self = Self(23);
-    const MAP_SET: Self = Self(24);
-    const SET_HAS: Self = Self(25);
-    const SET_ADD: Self = Self(26);
-    const WEAK_MAP_GET: Self = Self(27);
-    const WEAK_MAP_HAS: Self = Self(28);
-    const WEAK_MAP_SET: Self = Self(29);
-    const DATE_NOW: Self = Self(30);
-    /// The `next` of generators, which run in the current loop, so it can push a frame. It has no
-    /// name in `MARKS`, because scripts reach it only through a generator.
-    const NEXT: Self = Self(31);
-    const REFLECT_GET: Self = Self(32);
-    const REFLECT_HAS: Self = Self(33);
-    const REFLECT_SET: Self = Self(34);
-    const TO_FIXED: Self = Self(35);
-    const DV_GET_F64: Self = Self(36);
-    const DV_SET_F64: Self = Self(37);
-    const DATE_GET_TIME: Self = Self(38);
-    const DATE_SET_TIME: Self = Self(39);
-    const DATE_GET_FULL_YEAR: Self = Self(40);
-    const DATE_GET_MONTH: Self = Self(41);
-    const DATE_GET_DATE: Self = Self(42);
-    const DATE_GET_DAY: Self = Self(43);
-    const DATE_GET_HOURS: Self = Self(44);
-    const DATE_GET_MINUTES: Self = Self(45);
-    const DATE_GET_SECONDS: Self = Self(46);
-    const DATE_GET_MILLISECONDS: Self = Self(47);
-    const STRING_CALL: Self = Self(48);
-    const TO_LOWER_CASE: Self = Self(49);
-    const TO_UPPER_CASE: Self = Self(50);
-    const REPLACE: Self = Self(51);
-    const LAST_INDEX_OF: Self = Self(52);
-    const BIND: Self = Self(53);
-    const DV_BYTE_LENGTH: Self = Self(54);
-    const AB_BYTE_LENGTH: Self = Self(55);
-    const MAP_SIZE: Self = Self(56);
-    const SET_SIZE: Self = Self(57);
-    const CODE_POINT_AT: Self = Self(58);
-    const RANDOM: Self = Self(59);
-    const NUMBER_TO_STRING: Self = Self(60);
-    const PARSE_INT: Self = Self(61);
-    const STRING_SLICE: Self = Self(62);
-    const NUMBER_CALL: Self = Self(63);
-    const OBJ_TO_STRING: Self = Self(64);
-    const REGEXP_EXEC: Self = Self(65);
-    const REGEXP_TEST: Self = Self(66);
-    const OBJECT_KEYS: Self = Self(77);
-    const STRING_SPLIT: Self = Self(78);
-
-    /// Built-ins that call a function for each element. They push frames too, one after another,
-    /// and `call::rounds` numbers them after all others.
-    const fn round(method: Method) -> Self {
-        Self(method.number())
-    }
 }
 
 /// Where the realm keeps a built-in: on a global object, or on the prototype of a global
