@@ -1131,58 +1131,22 @@ impl RecordingScene {
                 return (true, Some([rx0, ry0, rx1, ry1]));
             }
         }
-        if fits_q3(min_x) && fits_q3(max_x) && fits_q3(min_y) && fits_q3(max_y) {
-            self.w_u8(PATH_PREC_Q3);
-            for (tag, c) in &els {
-                self.w_u8(*tag);
-                match *tag {
-                    PATH_MOVE | PATH_LINE => {
-                        self.w_q3(c[0]);
-                        self.w_q3(c[1]);
-                    }
-                    PATH_QUAD => {
-                        self.w_q3(c[0]);
-                        self.w_q3(c[1]);
-                        self.w_q3(c[2]);
-                        self.w_q3(c[3]);
-                    }
-                    PATH_CURVE => {
-                        self.w_q3(c[0]);
-                        self.w_q3(c[1]);
-                        self.w_q3(c[2]);
-                        self.w_q3(c[3]);
-                        self.w_q3(c[4]);
-                        self.w_q3(c[5]);
-                    }
-                    PATH_CLOSE => {}
-                    _ => unreachable!(),
-                }
-            }
-        } else {
-            self.w_u8(PATH_PREC_F32);
-            for (tag, c) in &els {
-                self.w_u8(*tag);
-                match *tag {
-                    PATH_MOVE | PATH_LINE => {
-                        self.w_f32(c[0]);
-                        self.w_f32(c[1]);
-                    }
-                    PATH_QUAD => {
-                        self.w_f32(c[0]);
-                        self.w_f32(c[1]);
-                        self.w_f32(c[2]);
-                        self.w_f32(c[3]);
-                    }
-                    PATH_CURVE => {
-                        self.w_f32(c[0]);
-                        self.w_f32(c[1]);
-                        self.w_f32(c[2]);
-                        self.w_f32(c[3]);
-                        self.w_f32(c[4]);
-                        self.w_f32(c[5]);
-                    }
-                    PATH_CLOSE => {}
-                    _ => unreachable!(),
+        let q3 = fits_q3(min_x) && fits_q3(max_x) && fits_q3(min_y) && fits_q3(max_y);
+        self.w_u8(if q3 { PATH_PREC_Q3 } else { PATH_PREC_F32 });
+        for (tag, c) in &els {
+            self.w_u8(*tag);
+            let count = match *tag {
+                PATH_MOVE | PATH_LINE => 2,
+                PATH_QUAD => 4,
+                PATH_CURVE => 6,
+                PATH_CLOSE => 0,
+                _ => unreachable!(),
+            };
+            for v in &c[..count] {
+                if q3 {
+                    self.w_q3(*v);
+                } else {
+                    self.w_f32(*v);
                 }
             }
         }

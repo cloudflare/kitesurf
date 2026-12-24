@@ -533,7 +533,7 @@ fn untransformed_inline_rects(doc: &WaveDoc, node: NodeId) -> Vec<PhysicalRect> 
         let Some(origin) = layout_origin_untransformed(view, piece) else {
             continue;
         };
-        let shift = sticky_shift_for(view, piece, scroll);
+        let shift = view.sticky_shift(piece, scroll);
         let (ox, oy) = (origin.x + shift.x, origin.y + shift.y);
         for line in view.lines(piece) {
             if let Some(local) = inline_line_rect_local(view, node, line) {
@@ -1033,17 +1033,13 @@ fn is_table_root(doc: &Document, node: NodeId) -> bool {
         .is_some_and(|styles| (*styles.get_display()).inside() == DisplayInside::Table)
 }
 
-fn sticky_shift_for(view: LayoutView<'_>, piece: Piece, scroll: &ScrollState) -> PhysicalPoint {
-    view.sticky_shift(piece, scroll)
-}
-
 fn node_box_geometry(doc: &WaveDoc, node: NodeId) -> Option<(f32, f32, f32, f32)> {
     let view = doc.layout.view();
     let scroll = doc.layout.scroll();
     if let Some(piece) = view.own_pieces(node).next() {
         if let Some(Rounded(rect)) = view.border_box(piece) {
             let mut origin = layout_origin_untransformed(view, piece).unwrap_or_default();
-            let shift = sticky_shift_for(view, piece, scroll);
+            let shift = view.sticky_shift(piece, scroll);
             origin.x += shift.x;
             origin.y += shift.y;
             let width = rect.width;
@@ -1134,11 +1130,6 @@ fn has_layout_box(doc: &Document, node: NodeId) -> bool {
     false
 }
 
-fn local_name_of(doc: &Document, node: NodeId) -> String {
-    doc.element(node)
-        .map_or_else(String::new, |element| element.local_name.to_string())
-}
-
 fn is_fixed_offset_parent(doc: &Document, node: NodeId) -> bool {
     if doc.element(node).is_none() || !generates_box(doc, node) {
         return false;
@@ -1180,10 +1171,11 @@ fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Opt
             break;
         };
         if p.kind == NodeKind::Element && generates_box(doc, pid) {
-            let p_position = doc
-                .primary_styles(pid)
+            let styles = doc.primary_styles(pid);
+            let p_position = styles
+                .as_deref()
                 .map_or(Position::Static, |styles| *styles.get_box().get_position());
-            let p_contained = doc.primary_styles(pid).is_some_and(|styles| {
+            let p_contained = styles.as_deref().is_some_and(|styles| {
                 let box_style = styles.get_box();
                 *styles.get_content_visibility() == style::values::computed::ContentVisibility::Auto
                     || box_style.contain.intersects(
@@ -1204,9 +1196,9 @@ fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Opt
                 }
                 need_fixed_cb = p_position == Position::Fixed;
             } else if p_is_ancestor {
-                let p_name = local_name_of(doc, pid);
-                let table_part = own_position == Position::Static
-                    && matches!(p_name.as_str(), "td" | "th" | "table");
+                let p_name = doc.element(pid).map_or("", |el| &*el.local_name);
+                let table_part =
+                    own_position == Position::Static && matches!(p_name, "td" | "th" | "table");
                 if p_position != Position::Static || p_name == "body" || table_part || p_contained {
                     return Some(pid);
                 }

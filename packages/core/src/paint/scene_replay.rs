@@ -24,15 +24,16 @@ use anyrender::{
 use kurbo::{Affine, BezPath, Point, Shape, Vec2};
 use peniko::{Blob, Color, FontData, ImageAlphaType, ImageData};
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-use peniko::{BlendMode, Fill, ImageBrush, ImageSampler};
+use peniko::{BlendMode, Fill, ImageBrush};
 #[cfg(feature = "scene-rasterizer-wasm")]
 use wasm_bindgen::prelude::*;
 
 use crate::paint::scene_decode::{self, DecodedResources, ResourceKind};
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use crate::paint::scene_decode::{
-    DecodedBoxShadow, DecodedBoxShadowKind, DecodedCap, DecodedFillRule, DecodedJoin,
-    DecodedMaskMode, DecodedPaint, DecodedPathEl, DecodedTransform, SceneVisitor,
+    affine, compose_from_u8, fill_bez_path, image_sampler, mix_from_u8, DecodedBoxShadow,
+    DecodedBoxShadowKind, DecodedCap, DecodedFillRule, DecodedJoin, DecodedMaskMode, DecodedPaint,
+    DecodedPathEl, DecodedTransform, SceneVisitor,
 };
 use crate::paint::scene_record::{
     font_data_key, FONT_DATA_REF_ASSET, FONT_DATA_REF_BLOB, IMAGE_REF_HINT_BYTES,
@@ -1222,46 +1223,6 @@ fn scan_layer_composition(
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn affine(t: DecodedTransform) -> Affine {
-    let c = t.0;
-    Affine::new([
-        c[0] as f64,
-        c[1] as f64,
-        c[2] as f64,
-        c[3] as f64,
-        c[4] as f64,
-        c[5] as f64,
-    ])
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn fill_bez_path(p: &mut BezPath, els: &[DecodedPathEl]) {
-    p.truncate(0);
-    for el in els {
-        match *el {
-            DecodedPathEl::Move { x, y } => p.move_to(Point::new(x as f64, y as f64)),
-            DecodedPathEl::Line { x, y } => p.line_to(Point::new(x as f64, y as f64)),
-            DecodedPathEl::Quad { cx, cy, x, y } => p.quad_to(
-                Point::new(cx as f64, cy as f64),
-                Point::new(x as f64, y as f64),
-            ),
-            DecodedPathEl::Curve {
-                c1x,
-                c1y,
-                c2x,
-                c2y,
-                x,
-                y,
-            } => p.curve_to(
-                Point::new(c1x as f64, c1y as f64),
-                Point::new(c2x as f64, c2y as f64),
-                Point::new(x as f64, y as f64),
-            ),
-            DecodedPathEl::Close => p.close_path(),
-        }
-    }
-}
-
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn bez_path(els: &[DecodedPathEl]) -> BezPath {
     let mut p = BezPath::with_capacity(els.len());
@@ -1269,62 +1230,8 @@ fn bez_path(els: &[DecodedPathEl]) -> BezPath {
     p
 }
 
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn mix_from_u8(v: u8) -> peniko::Mix {
-    use peniko::Mix::*;
-    match v {
-        1 => Multiply,
-        2 => Screen,
-        3 => Overlay,
-        4 => Darken,
-        5 => Lighten,
-        6 => ColorDodge,
-        7 => ColorBurn,
-        8 => HardLight,
-        9 => SoftLight,
-        10 => Difference,
-        11 => Exclusion,
-        12 => Hue,
-        13 => Saturation,
-        14 => Color,
-        15 => Luminosity,
-        _ => Normal,
-    }
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn compose_from_u8(v: u8) -> peniko::Compose {
-    use peniko::Compose::*;
-    match v {
-        0 => Clear,
-        1 => Copy,
-        2 => Dest,
-        4 => DestOver,
-        5 => SrcIn,
-        6 => DestIn,
-        7 => SrcOut,
-        8 => DestOut,
-        9 => SrcAtop,
-        10 => DestAtop,
-        11 => Xor,
-        12 => Plus,
-        13 => PlusLighter,
-        _ => SrcOver,
-    }
-}
-
 fn solid(r: u8, g: u8, b: u8, a: u8) -> Color {
     Color::from_rgba8(r, g, b, a)
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn image_sampler() -> ImageSampler {
-    ImageSampler {
-        x_extend: peniko::Extend::Repeat,
-        y_extend: peniko::Extend::Repeat,
-        quality: peniko::ImageQuality::Medium,
-        alpha: 1.0,
-    }
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]

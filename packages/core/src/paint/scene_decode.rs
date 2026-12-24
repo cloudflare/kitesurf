@@ -9,7 +9,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[cfg(any(
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    feature = "blitz",
+    test
+))]
 use kurbo::Point;
 
 use crate::paint::scene_record::{
@@ -227,7 +232,12 @@ pub enum DecodedPaint {
     },
 }
 
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[cfg(any(
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    feature = "blitz",
+    test
+))]
 impl DecodedGradient {
     pub fn to_peniko_gradient(&self) -> peniko::Gradient {
         use peniko::color::HueDirection;
@@ -310,7 +320,12 @@ impl DecodedGradient {
     }
 }
 
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[cfg(any(
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    feature = "blitz",
+    test
+))]
 fn color_space_tag_from_u8(v: u8) -> peniko::color::ColorSpaceTag {
     use peniko::color::ColorSpaceTag;
     match v {
@@ -331,6 +346,129 @@ fn color_space_tag_from_u8(v: u8) -> peniko::color::ColorSpaceTag {
         14 => ColorSpaceTag::XyzD65,
         15 => ColorSpaceTag::Aces2065_1,
         _ => ColorSpaceTag::Srgb,
+    }
+}
+
+/// Converts a wire transform to a kurbo affine.
+#[cfg(any(
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    feature = "blitz",
+    test
+))]
+pub(crate) fn affine(t: DecodedTransform) -> kurbo::Affine {
+    let c = t.0;
+    kurbo::Affine::new([
+        f64::from(c[0]),
+        f64::from(c[1]),
+        f64::from(c[2]),
+        f64::from(c[3]),
+        f64::from(c[4]),
+        f64::from(c[5]),
+    ])
+}
+
+/// Replaces the path with the decoded elements.
+#[cfg(any(
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    feature = "blitz",
+    test
+))]
+pub(crate) fn fill_bez_path(path: &mut kurbo::BezPath, els: &[DecodedPathEl]) {
+    use kurbo::Point;
+    path.truncate(0);
+    for el in els {
+        match *el {
+            DecodedPathEl::Move { x, y } => path.move_to(Point::new(f64::from(x), f64::from(y))),
+            DecodedPathEl::Line { x, y } => path.line_to(Point::new(f64::from(x), f64::from(y))),
+            DecodedPathEl::Quad { cx, cy, x, y } => path.quad_to(
+                Point::new(f64::from(cx), f64::from(cy)),
+                Point::new(f64::from(x), f64::from(y)),
+            ),
+            DecodedPathEl::Curve {
+                c1x,
+                c1y,
+                c2x,
+                c2y,
+                x,
+                y,
+            } => path.curve_to(
+                Point::new(f64::from(c1x), f64::from(c1y)),
+                Point::new(f64::from(c2x), f64::from(c2y)),
+                Point::new(f64::from(x), f64::from(y)),
+            ),
+            DecodedPathEl::Close => path.close_path(),
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    feature = "blitz",
+    test
+))]
+pub(crate) fn mix_from_u8(v: u8) -> peniko::Mix {
+    use peniko::Mix::*;
+    match v {
+        1 => Multiply,
+        2 => Screen,
+        3 => Overlay,
+        4 => Darken,
+        5 => Lighten,
+        6 => ColorDodge,
+        7 => ColorBurn,
+        8 => HardLight,
+        9 => SoftLight,
+        10 => Difference,
+        11 => Exclusion,
+        12 => Hue,
+        13 => Saturation,
+        14 => Color,
+        15 => Luminosity,
+        _ => Normal,
+    }
+}
+
+#[cfg(any(
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    feature = "blitz",
+    test
+))]
+pub(crate) fn compose_from_u8(v: u8) -> peniko::Compose {
+    use peniko::Compose::*;
+    match v {
+        0 => Clear,
+        1 => Copy,
+        2 => Dest,
+        4 => DestOver,
+        5 => SrcIn,
+        6 => DestIn,
+        7 => SrcOut,
+        8 => DestOut,
+        9 => SrcAtop,
+        10 => DestAtop,
+        11 => Xor,
+        12 => Plus,
+        13 => PlusLighter,
+        _ => SrcOver,
+    }
+}
+
+#[cfg(any(
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    feature = "blitz",
+    test
+))]
+pub(crate) fn image_sampler() -> peniko::ImageSampler {
+    peniko::ImageSampler {
+        x_extend: peniko::Extend::Repeat,
+        y_extend: peniko::Extend::Repeat,
+        quality: peniko::ImageQuality::Medium,
+        alpha: 1.0,
     }
 }
 
@@ -984,34 +1122,12 @@ fn decode_op_stream(
                     &path_scratch,
                 );
             }
-            TAG_GLYPH_RUN => {
+            TAG_GLYPH_RUN | TAG_GLYPH_RUN_COMPACT => {
+                let compact = tag == TAG_GLYPH_RUN_COMPACT;
                 let (font_id, size, t) = read_glyph_run_header(&mut cur, &mut coord_scratch)?;
                 let paint = cur.read_paint()?;
-                let n = cur.read_u32()? as usize;
-                cur.need(n.saturating_mul(12))?;
-                glyph_scratch.clear();
-                glyph_scratch.reserve(n);
-                for _ in 0..n {
-                    let id = cur.read_u32()?;
-                    let x = cur.read_f32()?;
-                    let y = cur.read_f32()?;
-                    glyph_scratch.push((id, x, y));
-                }
-                visitor.on_glyph_run(font_id, size, &coord_scratch, t, paint, &glyph_scratch);
-            }
-            TAG_GLYPH_RUN_COMPACT => {
-                let (font_id, size, t) = read_glyph_run_header(&mut cur, &mut coord_scratch)?;
-                let paint = cur.read_paint()?;
-                let y = cur.read_f32()?;
-                let n = cur.read_u32()? as usize;
-                cur.need(n.saturating_mul(6))?;
-                glyph_scratch.clear();
-                glyph_scratch.reserve(n);
-                for _ in 0..n {
-                    let id = cur.read_u16()? as u32;
-                    let x = cur.read_f32()?;
-                    glyph_scratch.push((id, x, y));
-                }
+                let shared_y = if compact { cur.read_f32()? } else { 0.0 };
+                read_glyphs(&mut cur, compact, shared_y, &mut glyph_scratch)?;
                 visitor.on_glyph_run(font_id, size, &coord_scratch, t, paint, &glyph_scratch);
             }
             TAG_BOX_SHADOW => {
@@ -1175,6 +1291,28 @@ fn decode_op_stream(
             tag
         };
         visitor.on_op_bytes(stat_tag, cur.pos - op_start);
+    }
+    Ok(())
+}
+
+/// Reads the glyph list of a full or compact glyph run into the scratch vector.
+fn read_glyphs(
+    cur: &mut Cursor<'_>,
+    compact: bool,
+    shared_y: f32,
+    glyphs: &mut Vec<(u32, f32, f32)>,
+) -> Result<(), DecodeError> {
+    let n = cur.read_u32()? as usize;
+    cur.need(n.saturating_mul(if compact { 6 } else { 12 }))?;
+    glyphs.clear();
+    glyphs.reserve(n);
+    for _ in 0..n {
+        let (id, x, y) = if compact {
+            (cur.read_u16()? as u32, cur.read_f32()?, shared_y)
+        } else {
+            (cur.read_u32()?, cur.read_f32()?, cur.read_f32()?)
+        };
+        glyphs.push((id, x, y));
     }
     Ok(())
 }
@@ -1504,27 +1642,20 @@ impl<'a> Cursor<'a> {
                 self.read_path_impl::<false>(out)?;
                 Ok(None)
             }
-            PATH_PREC_RECT_Q3 => {
-                self.need(8)?;
-                let s = &self.buf[self.pos..self.pos + 8];
-                self.pos += 8;
-                Ok(Some([
-                    q3_le(&s[0..2]),
-                    q3_le(&s[2..4]),
-                    q3_le(&s[4..6]),
-                    q3_le(&s[6..8]),
-                ]))
-            }
-            PATH_PREC_RECT_F32 => {
-                self.need(16)?;
-                let s = &self.buf[self.pos..self.pos + 16];
-                self.pos += 16;
-                Ok(Some([
-                    f32_le(&s[0..4]),
-                    f32_le(&s[4..8]),
-                    f32_le(&s[8..12]),
-                    f32_le(&s[12..16]),
-                ]))
+            PATH_PREC_RECT_Q3 | PATH_PREC_RECT_F32 => {
+                let q3 = prec == PATH_PREC_RECT_Q3;
+                let w = if q3 { 2 } else { 4 };
+                self.need(w * 4)?;
+                let s = &self.buf[self.pos..self.pos + w * 4];
+                self.pos += w * 4;
+                let coord = |i: usize| {
+                    if q3 {
+                        q3_le(&s[i * w..(i + 1) * w])
+                    } else {
+                        f32_le(&s[i * w..(i + 1) * w])
+                    }
+                };
+                Ok(Some([coord(0), coord(1), coord(2), coord(3)]))
             }
             _ => Err(DecodeError::UnknownPathTag {
                 offset: self.pos - 1,

@@ -112,6 +112,16 @@ impl RasterImage {
 /// `JSON.stringify` serializes `NaN`/`Infinity` arguments as `null`. Deserializing
 /// the whole batch used to fail on the first `null`, dropping every following op.
 /// Keep the value as `NaN` so the per-op finite guards ignore only that operation.
+fn rect_path(x: f64, y: f64, w: f64, h: f64) -> BezPath {
+    let mut p = BezPath::new();
+    p.move_to((x, y));
+    p.line_to((x + w, y));
+    p.line_to((x + w, y + h));
+    p.line_to((x, y + h));
+    p.close_path();
+    p
+}
+
 fn de_f64_vec<'de, D>(deserializer: D) -> Result<Vec<f64>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1568,14 +1578,14 @@ impl CanvasRegistry {
             }
             "save" => surf.save(),
             "restore" => surf.restore(),
-            "setTransform" => {
+            "setTransform" | "transform" => {
                 if a.len() >= 6 && a.iter().all(|v| v.is_finite()) {
-                    surf.state.transform = Affine::new([n(0), n(1), n(2), n(3), n(4), n(5)]);
-                }
-            }
-            "transform" => {
-                if a.len() >= 6 && a.iter().all(|v| v.is_finite()) {
-                    surf.state.transform *= Affine::new([n(0), n(1), n(2), n(3), n(4), n(5)]);
+                    let matrix = Affine::new([n(0), n(1), n(2), n(3), n(4), n(5)]);
+                    if op.o == "setTransform" {
+                        surf.state.transform = matrix;
+                    } else {
+                        surf.state.transform *= matrix;
+                    }
                 }
             }
             "resetTransform" => surf.state.transform = Affine::IDENTITY,
@@ -1704,12 +1714,7 @@ impl CanvasRegistry {
                 {
                     surf.reset_scene();
                 }
-                let mut p = BezPath::new();
-                p.move_to((x, y));
-                p.line_to((x + w, y));
-                p.line_to((x + w, y + h));
-                p.line_to((x, y + h));
-                p.close_path();
+                let mut p = rect_path(x, y, w, h);
                 p.apply_affine(surf.ctm());
                 surf.fill_shape(&p, Fill::NonZero);
             }
@@ -1718,12 +1723,7 @@ impl CanvasRegistry {
                 if ![x, y, w, h].iter().all(|v| v.is_finite()) {
                     return true;
                 }
-                let mut p = BezPath::new();
-                p.move_to((x, y));
-                p.line_to((x + w, y));
-                p.line_to((x + w, y + h));
-                p.line_to((x, y + h));
-                p.close_path();
+                let mut p = rect_path(x, y, w, h);
                 p.apply_affine(surf.ctm());
                 surf.stroke_shape(&p);
             }
@@ -1792,9 +1792,9 @@ impl CanvasRegistry {
             }
             "clip" => surf.clip(fill_rule(op.s.as_deref())),
             "fillText" | "strokeText" => {
-                let text = op.s.clone().unwrap_or_default();
+                let text = op.s.as_deref().unwrap_or_default();
                 let max_w = a.get(2).copied().filter(|v| v.is_finite());
-                surf.text(&text, n(0), n(1), max_w, op.o == "strokeText");
+                surf.text(text, n(0), n(1), max_w, op.o == "strokeText");
             }
             "drawImage" => {
                 if !matches!(a.len(), 2 | 4 | 8) {
@@ -3391,7 +3391,9 @@ fn text_clusters(
         }
     }
     // Callers and the JavaScript side index the text in logical order.
-    stable_by(&mut clusters, &mut |a: &TextCluster, b: &TextCluster| a.start.cmp(&b.start));
+    stable_by(&mut clusters, &mut |a: &TextCluster, b: &TextCluster| {
+        a.start.cmp(&b.start)
+    });
     clusters
 }
 

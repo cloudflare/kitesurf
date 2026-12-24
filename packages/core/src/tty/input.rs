@@ -856,9 +856,12 @@ mod tests {
 
 #[wasm_bindgen(js_name = "decodeTermInput")]
 pub fn decode_term_input_json(buf: &[u8]) -> String {
+    use std::fmt::Write as _;
     let (events, consumed) = decode(buf);
     let mut out = String::with_capacity(64 + events.len() * 96);
-    out.push_str(&format!("{{\"consumed\":{consumed},\"events\":["));
+    out.push_str("{\"consumed\":");
+    let _ = write!(out, "{consumed}");
+    out.push_str(",\"events\":[");
     for (i, e) in events.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -873,14 +876,15 @@ pub fn decode_term_input_json(buf: &[u8]) -> String {
                 phase,
                 ctrl_char,
             } => {
-                out.push_str(&format!(
-                    "{{\"t\":\"key\",\"key\":{},\"code\":{},\"keyCode\":{},\"text\":{},\
-                     \"mods\":{{\"shift\":{},\"alt\":{},\"ctrl\":{},\"meta\":{}}},\
-                     \"phase\":\"{}\",\"ctrlChar\":{}}}",
-                    json_str(key),
-                    json_str(code),
-                    key_code,
-                    json_str(text),
+                out.push_str("{\"t\":\"key\",\"key\":");
+                push_json_str(&mut out, key);
+                out.push_str(",\"code\":");
+                push_json_str(&mut out, code);
+                let _ = write!(out, ",\"keyCode\":{key_code},\"text\":");
+                push_json_str(&mut out, text);
+                let _ = write!(
+                    out,
+                    ",\"mods\":{{\"shift\":{},\"alt\":{},\"ctrl\":{},\"meta\":{}}},\"phase\":\"{}\",\"ctrlChar\":",
                     mods.shift,
                     mods.alt,
                     mods.ctrl,
@@ -889,24 +893,30 @@ pub fn decode_term_input_json(buf: &[u8]) -> String {
                         KeyPhase::Press => "press",
                         KeyPhase::Release => "release",
                     },
-                    match ctrl_char {
-                        Some(c) => json_str(&c.to_string()),
-                        None => "null".to_string(),
-                    },
-                ));
+                );
+                match ctrl_char {
+                    Some(c) => {
+                        let mut buf = [0u8; 4];
+                        push_json_str(&mut out, c.encode_utf8(&mut buf));
+                    }
+                    None => out.push_str("null"),
+                }
+                out.push('}');
             }
             Event::Mouse { x, y, phase } => {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "{{\"t\":\"mouse\",\"x\":{x},\"y\":{y},\"phase\":\"{}\"}}",
                     match phase {
                         MousePhase::Down => "down",
                         MousePhase::Up => "up",
                         MousePhase::Move => "move",
                     },
-                ));
+                );
             }
             Event::Wheel { x, y, dir } => {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "{{\"t\":\"wheel\",\"x\":{x},\"y\":{y},\"dir\":\"{}\"}}",
                     match dir {
                         WheelDir::Up => "up",
@@ -914,7 +924,7 @@ pub fn decode_term_input_json(buf: &[u8]) -> String {
                         WheelDir::Left => "left",
                         WheelDir::Right => "right",
                     },
-                ));
+                );
             }
         }
     }
@@ -922,8 +932,7 @@ pub fn decode_term_input_json(buf: &[u8]) -> String {
     out
 }
 
-fn json_str(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
+fn push_json_str(o: &mut String, s: &str) {
     o.push('"');
     for c in s.chars() {
         match c {
@@ -932,10 +941,15 @@ fn json_str(s: &str) -> String {
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
             '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let hex = b"0123456789abcdef";
+                let v = c as u32;
+                o.push_str("\\u00");
+                o.push(hex[(v >> 4) as usize & 15] as char);
+                o.push(hex[v as usize & 15] as char);
+            }
             c => o.push(c),
         }
     }
     o.push('"');
-    o
 }

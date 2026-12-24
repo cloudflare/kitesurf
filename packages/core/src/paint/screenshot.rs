@@ -13,6 +13,9 @@ use kurbo::Shape as _;
 #[cfg(feature = "blitz")]
 use wasm_bindgen::prelude::*;
 
+#[cfg(feature = "blitz")]
+use crate::paint::scene_decode::{affine, compose_from_u8, fill_bez_path, image_sampler, mix_from_u8};
+
 const JPEG_444_QUALITY_THRESHOLD: u8 = 90;
 const JPEG_420_MCU_EDGE_PIXELS: u32 = 16;
 const JPEG_444_MCU_EDGE_PIXELS: u32 = 8;
@@ -231,7 +234,7 @@ impl ScreenshotReplay<'_> {
                 );
             }
             DecodedPaint::Gradient(g) => {
-                let gradient = decoded_gradient(g);
+                let gradient = g.to_peniko_gradient();
                 self.scene
                     .fill(rule, t, &gradient, brush_transform, path, aa);
             }
@@ -384,7 +387,7 @@ impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
                 );
             }
             DecodedPaint::Gradient(g) => {
-                let gradient = decoded_gradient(g);
+                let gradient = g.to_peniko_gradient();
                 self.scene.stroke(&style, t, &gradient, bt, &self.path, aa);
             }
             DecodedPaint::Image { content_hash } => {
@@ -504,206 +507,6 @@ impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
     }
 
     fn on_glyph_text(&mut self, _text: &str, _glyph_ranges: &[core::ops::Range<usize>]) {}
-}
-
-#[cfg(feature = "blitz")]
-fn affine(t: crate::paint::scene_decode::DecodedTransform) -> kurbo::Affine {
-    let c = t.0;
-    kurbo::Affine::new([
-        f64::from(c[0]),
-        f64::from(c[1]),
-        f64::from(c[2]),
-        f64::from(c[3]),
-        f64::from(c[4]),
-        f64::from(c[5]),
-    ])
-}
-
-#[cfg(feature = "blitz")]
-fn fill_bez_path(path: &mut kurbo::BezPath, els: &[crate::paint::scene_decode::DecodedPathEl]) {
-    use crate::paint::scene_decode::DecodedPathEl;
-    path.truncate(0);
-    for el in els {
-        match *el {
-            DecodedPathEl::Move { x, y } => {
-                path.move_to(kurbo::Point::new(f64::from(x), f64::from(y)));
-            }
-            DecodedPathEl::Line { x, y } => {
-                path.line_to(kurbo::Point::new(f64::from(x), f64::from(y)));
-            }
-            DecodedPathEl::Quad { cx, cy, x, y } => {
-                path.quad_to(
-                    kurbo::Point::new(f64::from(cx), f64::from(cy)),
-                    kurbo::Point::new(f64::from(x), f64::from(y)),
-                );
-            }
-            DecodedPathEl::Curve {
-                c1x,
-                c1y,
-                c2x,
-                c2y,
-                x,
-                y,
-            } => {
-                path.curve_to(
-                    kurbo::Point::new(f64::from(c1x), f64::from(c1y)),
-                    kurbo::Point::new(f64::from(c2x), f64::from(c2y)),
-                    kurbo::Point::new(f64::from(x), f64::from(y)),
-                );
-            }
-            DecodedPathEl::Close => path.close_path(),
-        }
-    }
-}
-
-#[cfg(feature = "blitz")]
-fn mix_from_u8(v: u8) -> peniko::Mix {
-    use peniko::Mix::*;
-    match v {
-        1 => Multiply,
-        2 => Screen,
-        3 => Overlay,
-        4 => Darken,
-        5 => Lighten,
-        6 => ColorDodge,
-        7 => ColorBurn,
-        8 => HardLight,
-        9 => SoftLight,
-        10 => Difference,
-        11 => Exclusion,
-        12 => Hue,
-        13 => Saturation,
-        14 => Color,
-        15 => Luminosity,
-        _ => Normal,
-    }
-}
-
-#[cfg(feature = "blitz")]
-fn compose_from_u8(v: u8) -> peniko::Compose {
-    use peniko::Compose::*;
-    match v {
-        0 => Clear,
-        1 => Copy,
-        2 => Dest,
-        4 => DestOver,
-        5 => SrcIn,
-        6 => DestIn,
-        7 => SrcOut,
-        8 => DestOut,
-        9 => SrcAtop,
-        10 => DestAtop,
-        11 => Xor,
-        12 => Plus,
-        13 => PlusLighter,
-        _ => SrcOver,
-    }
-}
-
-#[cfg(feature = "blitz")]
-fn image_sampler() -> peniko::ImageSampler {
-    peniko::ImageSampler {
-        x_extend: peniko::Extend::Repeat,
-        y_extend: peniko::Extend::Repeat,
-        quality: peniko::ImageQuality::Medium,
-        alpha: 1.0,
-    }
-}
-
-#[cfg(feature = "blitz")]
-fn decoded_gradient(g: &crate::paint::scene_decode::DecodedGradient) -> peniko::Gradient {
-    use crate::paint::scene_decode::DecodedGradientKind;
-    use peniko::color::HueDirection;
-    use peniko::{
-        Extend, Gradient, GradientKind, InterpolationAlphaSpace, LinearGradientPosition,
-        RadialGradientPosition, SweepGradientPosition,
-    };
-    let kind = match g.kind {
-        DecodedGradientKind::Linear { start, end } => {
-            GradientKind::Linear(LinearGradientPosition {
-                start: kurbo::Point::new(f64::from(start.0), f64::from(start.1)),
-                end: kurbo::Point::new(f64::from(end.0), f64::from(end.1)),
-            })
-        }
-        DecodedGradientKind::Radial {
-            start_center,
-            start_radius,
-            end_center,
-            end_radius,
-        } => GradientKind::Radial(RadialGradientPosition {
-            start_center: kurbo::Point::new(f64::from(start_center.0), f64::from(start_center.1)),
-            start_radius,
-            end_center: kurbo::Point::new(f64::from(end_center.0), f64::from(end_center.1)),
-            end_radius,
-        }),
-        DecodedGradientKind::Sweep {
-            center,
-            start_angle,
-            end_angle,
-        } => GradientKind::Sweep(SweepGradientPosition {
-            center: kurbo::Point::new(f64::from(center.0), f64::from(center.1)),
-            start_angle,
-            end_angle,
-        }),
-    };
-    let extend = match g.extend {
-        1 => Extend::Repeat,
-        2 => Extend::Reflect,
-        _ => Extend::Pad,
-    };
-    let hue_direction = match g.hue_direction {
-        1 => HueDirection::Longer,
-        2 => HueDirection::Increasing,
-        3 => HueDirection::Decreasing,
-        _ => HueDirection::Shorter,
-    };
-    let interpolation_alpha_space = match g.interpolation_alpha_space {
-        1 => InterpolationAlphaSpace::Unpremultiplied,
-        _ => InterpolationAlphaSpace::Premultiplied,
-    };
-    let mut gradient = Gradient {
-        kind,
-        extend,
-        interpolation_cs: color_space_tag(g.interpolation_cs),
-        hue_direction,
-        interpolation_alpha_space,
-        stops: Default::default(),
-    };
-    gradient.stops.0.reserve(g.stops.len());
-    for stop in g.stops.iter() {
-        gradient.stops.0.push(peniko::ColorStop {
-            offset: stop.offset,
-            color: peniko::color::DynamicColor {
-                cs: color_space_tag(stop.cs),
-                flags: peniko::color::Flags::default(),
-                components: stop.components,
-            },
-        });
-    }
-    gradient
-}
-
-#[cfg(feature = "blitz")]
-fn color_space_tag(v: u8) -> peniko::color::ColorSpaceTag {
-    use peniko::color::ColorSpaceTag;
-    match v {
-        1 => ColorSpaceTag::LinearSrgb,
-        2 => ColorSpaceTag::Lab,
-        3 => ColorSpaceTag::Lch,
-        4 => ColorSpaceTag::Hsl,
-        5 => ColorSpaceTag::Hwb,
-        6 => ColorSpaceTag::Oklab,
-        7 => ColorSpaceTag::Oklch,
-        8 => ColorSpaceTag::DisplayP3,
-        9 => ColorSpaceTag::A98Rgb,
-        10 => ColorSpaceTag::ProphotoRgb,
-        11 => ColorSpaceTag::Rec2020,
-        12 => ColorSpaceTag::AcesCg,
-        13 => ColorSpaceTag::XyzD50,
-        14 => ColorSpaceTag::XyzD65,
-        15 => ColorSpaceTag::Aces2065_1,
-        _ => ColorSpaceTag::Srgb,
-    }
 }
 
 #[cfg(feature = "blitz")]
