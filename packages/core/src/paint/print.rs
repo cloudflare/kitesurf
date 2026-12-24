@@ -47,7 +47,7 @@ impl PdfSceneStream {
         self.next += 1;
         if self.banded && self.next % EVICT_PAGES == 0 {
             if let Ok(mut doc) = dom.doc.try_borrow_mut() {
-                let next = self.pages.get(self.next).map(PlannedPage::shown_rows);
+                let next = self.pages.get(self.next).map(|page| page.main.rows);
                 evict_outside_page(&mut doc, next);
             }
         }

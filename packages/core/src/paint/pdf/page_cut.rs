@@ -40,11 +40,10 @@ impl Landmark {
 pub(super) fn collect_landmarks(doc: &WaveDoc) -> Vec<Landmark> {
     let mut out = Vec::new();
     let view = doc.layout.view();
-    walk_fragments(view, &mut |piece| {
-        let rect = view.absolute_layout_rect(piece);
-        let Some(rect) = rect.filter(|rect| rect.y.is_finite()) else {
+    walk_fragments(view, &mut |piece, rect| {
+        if !rect.y.is_finite() {
             return;
-        };
+        }
         let Some(box_id) = view.box_id(piece) else {
             return;
         };

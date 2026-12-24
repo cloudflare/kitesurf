@@ -11,9 +11,9 @@ use wave_layout::style_extract::{BorderCollapse, BreakValue};
 
 use super::page_cut::{collect_landmarks, same_place, shared_cut, Landmark};
 use super::{
-    collect_band_breaks_at, collect_break_intents, collect_line_ranges, collect_orphan_guards,
-    document_height, evict_outside_page, max_printed_height, merge_break_intervals,
-    select_band_end, walk_fragments, BandClips, EVICT_PAGES, MAX_PAGES,
+    collect_band_breaks_at, collect_break_intents, document_height, evict_outside_page,
+    max_printed_height, merge_break_intervals, select_band_end, walk_band, walk_fragments,
+    BandClips, EVICT_PAGES, MAX_PAGES,
 };
 use crate::wave_doc::WaveDoc;
 
@@ -97,14 +97,6 @@ impl PlannedPage {
     pub(crate) fn height(&self) -> f64 {
         self.parts().map(PagePart::bottom).fold(0.0, f64::max)
     }
-
-    /// Document rows the page shows, including repeated headers and footers.
-    pub(crate) fn shown_rows(&self) -> (f64, f64) {
-        let y_top = self.main.rows.0;
-        let top = self.parts().map(|part| part.rows.0).fold(y_top, f64::min);
-        let bottom = self.parts().map(|part| part.rows.1).fold(y_top, f64::max);
-        (top, bottom)
-    }
 }
 
 /// Rows of a header or footer group, with the spacing below it and the outer half of a collapsed
@@ -163,8 +155,9 @@ impl PageLayout {
     fn collect(doc: &WaveDoc, width: u32, sizes: &PageSizes, has_other_widths: bool) -> Self {
         let facts = Self::facts(doc, width, sizes);
         let limit = max_printed_height(sizes.tallest()) as f32;
-        let node_ranges = collect_line_ranges(doc, (f32::NEG_INFINITY, limit));
-        let mut guards = collect_orphan_guards(doc, (f32::NEG_INFINITY, f32::INFINITY));
+        let clips = BandClips::collect(doc);
+        let (node_ranges, mut guards) =
+            collect_band_breaks_at(doc, (f32::NEG_INFINITY, limit), &clips);
         // A page does not end with a header that has no row under it.
         guards.extend(
             facts
@@ -175,11 +168,11 @@ impl PageLayout {
         let contents = if facts.tables.is_empty() {
             Vec::new()
         } else {
-            collect_contents(doc, None)
+            collect_contents(doc, None, &clips)
         };
         Self {
-            unbreakable: merge_break_intervals(&node_ranges),
-            guards: merge_break_intervals(&guards),
+            unbreakable: merge_break_intervals(node_ranges),
+            guards: merge_break_intervals(guards),
             contents,
             landmarks: if has_other_widths {
                 collect_landmarks(doc)
@@ -197,7 +190,7 @@ impl PageLayout {
             width,
             total_height: document_height(doc).max(f64::from(sizes.first.height)),
             forced,
-            avoided: merge_break_intervals(&avoided),
+            avoided: merge_break_intervals(avoided),
             tables: collect_tables(doc),
             ..Self::default()
         }
@@ -335,10 +328,9 @@ impl BandPlanner {
             footers,
         };
         if page.repeats_groups() {
-            let rows = page.shown_rows();
-            shape_rows(doc, rows.0, rows.1);
-            let contents = collect_contents(doc, Some(rows));
             for part in page.headers.iter_mut().chain(&mut page.footers) {
+                shape_rows(doc, part.rows.0, part.rows.1);
+                let contents = collect_contents(doc, Some(part.rows), &self.clips);
                 self.layout.widen(part, &contents);
             }
         }
@@ -349,7 +341,7 @@ impl BandPlanner {
 }
 
 /// Shapes the inline text whose rows meet `band` in place.
-fn shape_rows(doc: &mut WaveDoc, top: f64, bottom: f64) {
+pub(super) fn shape_rows(doc: &mut WaveDoc, top: f64, bottom: f64) {
     doc.layout
         .set_inline_keep_extent(Some((top as f32, bottom as f32)));
     let WaveDoc {
@@ -373,10 +365,7 @@ fn collect_band_breaks(
             .filter_map(|table| table.header.map(|header| (table.top, header.bottom)))
             .filter(|&(top, bottom)| top < band.1 && bottom > band.0),
     );
-    (
-        merge_break_intervals(&ranges),
-        merge_break_intervals(&guards),
-    )
+    (merge_break_intervals(ranges), merge_break_intervals(guards))
 }
 
 /// Put groups under each other, or side by side if they share no columns. Returns their height.
@@ -418,7 +407,7 @@ fn stack_groups(
 fn collect_tables(doc: &WaveDoc) -> Vec<TableGroups> {
     let mut tables = Vec::new();
     let view = doc.layout.view();
-    walk_fragments(view, &mut |piece| {
+    walk_fragments(view, &mut |piece, rect| {
         if view.box_kind(piece) != Some(BoxKind::Table) {
             return;
         }
@@ -438,10 +427,9 @@ fn collect_tables(doc: &WaveDoc) -> Vec<TableGroups> {
         if header.is_none() && footer.is_none() {
             return;
         }
-        let rect = view.absolute_layout_rect(piece);
-        let Some(rect) = rect.filter(|rect| rect.y.is_finite()) else {
+        if !rect.y.is_finite() {
             return;
-        };
+        }
         let (Some(style), Some(edges)) = (view.box_style(piece), view.edges(piece)) else {
             return;
         };
@@ -471,22 +459,29 @@ fn collect_tables(doc: &WaveDoc) -> Vec<TableGroups> {
     tables
 }
 
-fn collect_contents(doc: &WaveDoc, rows: Option<(f64, f64)>) -> Vec<PhysicalRect> {
+fn collect_contents(
+    doc: &WaveDoc,
+    rows: Option<(f64, f64)>,
+    clips: &BandClips,
+) -> Vec<PhysicalRect> {
     let mut contents = Vec::new();
     let view = doc.layout.view();
-    walk_fragments(view, &mut |piece| {
+    let band = rows.map_or((f32::NEG_INFINITY, f32::INFINITY), |(top, bottom)| {
+        (top as f32, bottom as f32)
+    });
+    walk_band(view, band, clips, &mut |piece, rect| {
         if view.children(piece).next().is_some() && !view.has_lines(piece) {
             return;
         }
-        let rect = view
-            .absolute_layout_rect(piece)
-            .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
-            .filter(|rect| {
-                !rows.is_some_and(|(top, bottom)| {
-                    f64::from(rect.y) >= bottom || f64::from(rect.y + rect.height) <= top
-                })
-            });
-        contents.extend(rect);
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        if rows.is_some_and(|(top, bottom)| {
+            f64::from(rect.y) >= bottom || f64::from(rect.y + rect.height) <= top
+        }) {
+            return;
+        }
+        contents.push(rect);
     });
     contents
 }

@@ -136,7 +136,8 @@ pub(crate) fn parse_preserve_aspect(raw: Option<&str>) -> PreserveAspect {
 
 /// Parse a four-number `viewBox` attribute value.
 pub(crate) fn parse_view_box(raw: &str) -> Option<[f32; 4]> {
-    let mut numbers = Vec::new();
+    let mut numbers = [0.0f32; 4];
+    let mut count = 0usize;
     let mut rest = raw.trim();
     while !rest.is_empty() {
         let end = rest
@@ -147,10 +148,11 @@ pub(crate) fn parse_view_box(raw: &str) -> Option<[f32; 4]> {
             return None;
         }
         let value: f32 = token.parse().ok()?;
-        if !value.is_finite() {
+        if !value.is_finite() || count == numbers.len() {
             return None;
         }
-        numbers.push(value);
+        numbers[count] = value;
+        count += 1;
         rest = &rest[end..];
         let mut saw_separator = false;
         while let Some(ch) = rest.chars().next() {
@@ -176,7 +178,7 @@ pub(crate) fn parse_view_box(raw: &str) -> Option<[f32; 4]> {
             return None;
         }
     }
-    (numbers.len() == 4).then(|| [numbers[0], numbers[1], numbers[2], numbers[3]])
+    (count == numbers.len()).then_some(numbers)
 }
 
 #[cfg(test)]

@@ -23,7 +23,7 @@ use crate::paint::render::root_scroll;
 use crate::paint::scene_record::{ImageInfo, RecordingScene};
 use crate::wave_doc::WaveDoc;
 
-use page_plan::lay_out_for_width;
+use page_plan::{lay_out_for_width, shape_rows};
 pub(crate) use page_plan::{plan_pages, BandPlanner, PageSize, PageSizes, PlannedPage};
 
 const MAX_PAGES: u32 = 200;
@@ -166,9 +166,10 @@ pub(crate) fn record_doc_pdf_page(
     seen_images: &mut Vec<u64>,
     mut buffer: PdfPageBuffer<'_>,
 ) {
-    let stripe_h = page.height().ceil().max(1.0) as u32;
+    let page_height = page.height();
+    let stripe_h = page_height.ceil().max(1.0) as u32;
+    let repeats = page.repeats_groups();
     let y_top = page.main.rows.0;
-    let (shown_top, shown_bottom) = page.shown_rows();
     // A page band moves the viewport scroll and the keep extent. Restore both before returning,
     // or the last band's scroll leaks into hit testing and geometry after the PDF stream ends.
     let entry_print = doc.dom.is_print_media();
@@ -176,18 +177,18 @@ pub(crate) fn record_doc_pdf_page(
     let entry_scroll = root_scroll(doc);
     doc.dom.set_media_type(true);
     doc.layout
-        .set_inline_keep_extent(Some((shown_top as f32, shown_bottom as f32)));
+        .set_inline_keep_extent(Some((page.main.rows.0 as f32, page.main.rows.1 as f32)));
     if lay_out_for_width(doc, page.width) {
         if let Some(cache) = buffer.cache.as_deref_mut() {
             *cache = wave_paint::stacking::PlanStyleCache::default();
         }
     }
     doc.layout.set_page_scroll(0.0, y_top as f32);
-    {
-        let WaveDoc {
-            dom, layout, text, ..
-        } = doc;
-        layout.ensure_visible_inline_shaped(dom, text);
+    shape_rows(doc, page.main.rows.0, page.main.rows.1);
+    if repeats {
+        for part in page.headers.iter().chain(&page.footers) {
+            shape_rows(doc, part.rows.0, part.rows.1);
+        }
     }
     let PdfPageBuffer {
         scene,
@@ -197,7 +198,7 @@ pub(crate) fn record_doc_pdf_page(
     scene.reset_page();
     scene.set_render_region(y_top as u32, stripe_h);
     // The replay paints the page's white background unless the caller omits it.
-    if page.repeats_groups() {
+    if repeats {
         for part in page.parts() {
             doc.layout
                 .set_page_scroll(0.0, (part.rows.0 - part.place) as f32);
@@ -214,7 +215,7 @@ pub(crate) fn record_doc_pdf_page(
             x: 0.0,
             y: 0.0,
             width: page.width as f32,
-            height: page.height() as f32,
+            height: page_height as f32,
         };
         doc.paint_page(scene, clip, cache);
     }
@@ -222,7 +223,6 @@ pub(crate) fn record_doc_pdf_page(
     seen_images.extend(scene.image_hashes());
     crate::paint::render::cache_recorded_resources(scene, fonts_ref, images_ref);
     scene.write_framed(out);
-    evict_recorded_page_layouts(doc);
     doc.layout.set_inline_keep_extent(entry_keep);
     doc.layout.set_page_scroll(entry_scroll.x, entry_scroll.y);
     doc.dom.set_media_type(entry_print);
@@ -237,22 +237,34 @@ pub(crate) fn evict_recorded_page_layouts(doc: &mut WaveDoc) {
     doc.layout.evict_far_text();
 }
 
-fn walk_fragments(view: LayoutView<'_>, visit: &mut impl FnMut(Piece)) {
+fn walk_fragments(view: LayoutView<'_>, visit: &mut impl FnMut(Piece, PhysicalRect)) {
     let Some(root) = view.root_piece() else {
         return;
     };
-    let mut stack = vec![root];
-    while let Some(piece) = stack.pop() {
-        if view.border_box(piece).is_none() {
+    let Some(Rounded(root_border)) = view.border_box(root) else {
+        return;
+    };
+    let mut stack = vec![(root, root_border.x, root_border.y)];
+    let mut children = Vec::new();
+    while let Some((piece, abs_x, abs_y)) = stack.pop() {
+        let Some(Rounded(border)) = view.border_box(piece) else {
             continue;
-        }
-        visit(piece);
-        let mut children = Vec::new();
-        for child in view.children(piece) {
-            children.push(child);
-        }
-        for child in children.into_iter().rev() {
-            stack.push(child);
+        };
+        visit(
+            piece,
+            PhysicalRect {
+                x: abs_x,
+                y: abs_y,
+                width: border.width,
+                height: border.height,
+            },
+        );
+        children.clear();
+        children.extend(view.children(piece));
+        for &child in children.iter().rev() {
+            if let Some(Rounded(child_border)) = view.border_box(child) {
+                stack.push((child, abs_x + child_border.x, abs_y + child_border.y));
+            }
         }
     }
 }
@@ -268,7 +280,7 @@ impl BandClips {
     pub(crate) fn collect(doc: &WaveDoc) -> Self {
         let view = doc.layout.view();
         let mut boxes: FxHashSet<BoxId> = FxHashSet::default();
-        walk_fragments(view, &mut |piece| {
+        walk_fragments(view, &mut |piece, _| {
             if !view.clips_overflow(piece) {
                 return;
             }
@@ -287,7 +299,7 @@ impl BandClips {
             }
         });
         let mut specials: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-        walk_fragments(view, &mut |piece| {
+        walk_fragments(view, &mut |piece, _| {
             if !view.box_id(piece).is_some_and(|id| boxes.contains(&id)) {
                 return;
             }
@@ -355,7 +367,7 @@ fn walk_band(
     view: LayoutView<'_>,
     band: (f32, f32),
     clips: &BandClips,
-    visit: &mut impl FnMut(Piece, f32, PhysicalRect),
+    visit: &mut impl FnMut(Piece, PhysicalRect),
 ) {
     let Some(root) = view.root_piece() else {
         return;
@@ -363,8 +375,9 @@ fn walk_band(
     let Some(Rounded(root_border)) = view.border_box(root) else {
         return;
     };
-    let mut stack = vec![(root, root_border.y)];
-    while let Some((piece, abs_y)) = stack.pop() {
+    let mut stack = vec![(root, root_border.x, root_border.y)];
+    let mut children = Vec::new();
+    while let Some((piece, abs_x, abs_y)) = stack.pop() {
         let Some(Rounded(border)) = view.border_box(piece) else {
             continue;
         };
@@ -372,7 +385,15 @@ fn walk_band(
         if !unbounded && !band_hits(view, piece, abs_y, border, band) {
             continue;
         }
-        visit(piece, abs_y, border);
+        visit(
+            piece,
+            PhysicalRect {
+                x: abs_x,
+                y: abs_y,
+                width: border.width,
+                height: border.height,
+            },
+        );
         let specials = clips.specials_for(piece);
         let current = specials.map_or(true, |list| clips.specials_current(view, piece, list));
         let mut used_index = false;
@@ -387,7 +408,7 @@ fn walk_band(
                             return;
                         }
                         if let Some(Rounded(child_border)) = view.border_box(child) {
-                            stack.push((child, abs_y + child_border.y));
+                            stack.push((child, abs_x + child_border.x, abs_y + child_border.y));
                         }
                     });
                     if let Some(list) = specials {
@@ -397,7 +418,7 @@ fn walk_band(
                             };
                             let child = view.piece(child_id);
                             if let Some(Rounded(child_border)) = view.border_box(child) {
-                                stack.push((child, abs_y + child_border.y));
+                                stack.push((child, abs_x + child_border.x, abs_y + child_border.y));
                             }
                         }
                     }
@@ -408,10 +429,11 @@ fn walk_band(
         if used_index {
             continue;
         }
-        let children: Vec<Piece> = view.children(piece).collect();
-        for child in children.into_iter().rev() {
+        children.clear();
+        children.extend(view.children(piece));
+        for &child in children.iter().rev() {
             if let Some(Rounded(child_border)) = view.border_box(child) {
-                stack.push((child, abs_y + child_border.y));
+                stack.push((child, abs_x + child_border.x, abs_y + child_border.y));
             }
         }
     }
@@ -425,8 +447,10 @@ pub(crate) fn collect_band_breaks_at(
 ) -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
     let mut ranges = Vec::with_capacity(1024);
     let mut guards = Vec::new();
+    let mut tops: Vec<f32> = Vec::new();
     let view = doc.layout.view();
-    walk_band(view, band, clips, &mut |piece, abs_y, border| {
+    walk_band(view, band, clips, &mut |piece, rect| {
+        let abs_y = rect.y;
         if !abs_y.is_finite() {
             return;
         }
@@ -438,12 +462,12 @@ pub(crate) fn collect_band_breaks_at(
             style.map(|style| style.display),
             Some(DisplayMode::InlineFlex | DisplayMode::InlineGrid | DisplayMode::InlineTable)
         );
-        let height = border.height;
+        let height = rect.height;
         if monolithic && height > 0.5 && abs_y < band.1 && abs_y + height > band.0 {
             ranges.push((abs_y, abs_y + height));
         }
         let orphans = style.map_or(0, |style| usize::from(style.orphans().max(1)));
-        let mut tops = Vec::new();
+        tops.clear();
         for line in view.lines(piece) {
             let line_rect = line.rect();
             let l_top = abs_y + line_rect.y;
@@ -470,10 +494,7 @@ pub(crate) fn collect_band_breaks_at(
 fn document_height(doc: &WaveDoc) -> f64 {
     let view = doc.layout.view();
     let mut max_bottom = doc.dom.viewport().height;
-    walk_fragments(view, &mut |piece| {
-        let Some(rect) = view.absolute_layout_rect(piece) else {
-            return;
-        };
+    walk_fragments(view, &mut |piece, rect| {
         let overflow = if view.clips_overflow(piece) {
             rect.height
         } else {
@@ -500,11 +521,11 @@ fn select_band_end(
     orphan_guards: &[(f32, f32)],
 ) -> f64 {
     let y_ideal = (y_cur + page_height).min(total_height);
-    if let Some(&f) = forced_breaks
-        .iter()
-        .find(|&&f| (f as f64) > y_cur + 1.0 && (f as f64) < y_ideal - 0.5)
-    {
-        return f as f64;
+    let first_forced = forced_breaks.partition_point(|&f| f as f64 <= y_cur + 1.0);
+    if let Some(&f) = forced_breaks.get(first_forced) {
+        if (f as f64) < y_ideal - 0.5 {
+            return f as f64;
+        }
     }
     if y_ideal >= total_height {
         return total_height;
@@ -527,9 +548,6 @@ fn collect_break_intents(doc: &WaveDoc) -> (Vec<f32>, Vec<(f32, f32)>) {
     let mut avoid: Vec<(f32, f32)> = Vec::new();
     let view = doc.layout.view();
     for (node, _) in doc.dom.iter_nodes() {
-        if doc.dom.element(node).is_none() {
-            continue;
-        }
         let Some((before, after, inside)) = doc.dom.with_computed_style(node, |styles| {
             let box_style = styles.get_box();
             (
@@ -595,101 +613,28 @@ fn node_y_span(view: LayoutView<'_>, node: NodeId) -> Option<(f32, f32)> {
     span
 }
 
-/// Ranges a page break may not fall inside: line boxes and monolithic boxes
-/// (replaced elements and atomic inlines) whose rows meet `band`. Other boxes are sliced.
-fn collect_line_ranges(doc: &WaveDoc, band: (f32, f32)) -> Vec<(f32, f32)> {
-    let mut out: Vec<(f32, f32)> = Vec::with_capacity(1024);
-    let view = doc.layout.view();
-    walk_fragments(view, &mut |piece| {
-        let Some(rect) = view.absolute_layout_rect(piece) else {
-            return;
-        };
-        let (top, h) = (rect.y, rect.height);
-        if !top.is_finite() {
-            return;
-        }
-        let monolithic = matches!(
-            view.box_kind(piece),
-            Some(BoxKind::Replaced | BoxKind::InlineBlock)
-        ) || matches!(
-            view.box_style(piece).map(|style| style.display),
-            Some(DisplayMode::InlineFlex | DisplayMode::InlineGrid | DisplayMode::InlineTable)
-        );
-        if monolithic && h > 0.5 && top < band.1 && top + h > band.0 {
-            out.push((top, top + h));
-        }
-        for line in view.lines(piece) {
-            let line_rect = line.rect();
-            let l_top = top + line_rect.y;
-            let l_bot = l_top + line_rect.height;
-            let valid = l_top.is_finite() && l_bot.is_finite() && l_bot > l_top;
-            if valid && l_top < band.1 && l_bot > band.0 {
-                out.push((l_top, l_bot));
-            }
-        }
-    });
-    out
-}
-
-/// Break positions a block's `orphans` count forbids: from the block's top to the
-/// top of the first allowed last line, for guards whose rows meet `band`.
-fn collect_orphan_guards(doc: &WaveDoc, band: (f32, f32)) -> Vec<(f32, f32)> {
-    let mut out: Vec<(f32, f32)> = Vec::new();
-    let view = doc.layout.view();
-    walk_fragments(view, &mut |piece| {
-        let Some(orphans) = view
-            .box_style(piece)
-            .map(|style| usize::from(style.orphans().max(1)))
-        else {
-            return;
-        };
-        if orphans < 2 {
-            return;
-        }
-        let Some(rect) = view.absolute_layout_rect(piece) else {
-            return;
-        };
-        if !rect.y.is_finite() {
-            return;
-        }
-        let mut tops: Vec<f32> = view
-            .lines(piece)
-            .map(|line| rect.y + line.rect().y)
-            .filter(|top| top.is_finite())
-            .collect();
-        if tops.len() < orphans {
-            return;
-        }
-        tops.sort_by(f32::total_cmp);
-        let guard_end = tops[orphans - 1];
-        if guard_end > rect.y + 0.5 && rect.y < band.1 && guard_end > band.0 {
-            out.push((rect.y, guard_end));
-        }
-    });
-    out
-}
-
 /// Merges overlapping ranges. Height is not capped: a tall unbreakable range still
 /// moves the break to its start, and the band loop's progress floor slices it.
-fn merge_break_intervals(ranges: &[(f32, f32)]) -> Vec<(f32, f32)> {
+fn merge_break_intervals(mut ranges: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
     const EPSILON: f32 = 0.25;
-    let mut filtered: Vec<(f32, f32)> = ranges.iter().copied().filter(|&(t, b)| b > t).collect();
-    stable_by(&mut filtered, &mut |a: &(f32, f32), b: &(f32, f32)| {
+    ranges.retain(|&(t, b)| b > t);
+    stable_by(&mut ranges, &mut |a: &(f32, f32), b: &(f32, f32)| {
         a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal)
     });
-    let mut out: Vec<(f32, f32)> = Vec::with_capacity(filtered.len());
-    for (t, b) in filtered {
-        if let Some(last) = out.last_mut() {
-            if t < last.1 - EPSILON {
-                if b > last.1 {
-                    last.1 = b;
-                }
-                continue;
+    let mut merged = 0;
+    for read in 0..ranges.len() {
+        let (t, b) = ranges[read];
+        if merged > 0 && t < ranges[merged - 1].1 - EPSILON {
+            if b > ranges[merged - 1].1 {
+                ranges[merged - 1].1 = b;
             }
+            continue;
         }
-        out.push((t, b));
+        ranges[merged] = (t, b);
+        merged += 1;
     }
-    out
+    ranges.truncate(merged);
+    ranges
 }
 
 fn safe_break_above(unbreakable: &[(f32, f32)], ideal: f32, lower_bound: f32) -> f32 {
@@ -732,13 +677,13 @@ mod band_tests {
 
     #[test]
     fn merge_break_intervals_joins_overlapping_ranges() {
-        let merged = merge_break_intervals(&[(0.0, 10.0), (9.5, 20.0), (30.0, 40.0)]);
+        let merged = merge_break_intervals(vec![(0.0, 10.0), (9.5, 20.0), (30.0, 40.0)]);
         assert_eq!(merged, vec![(0.0, 20.0), (30.0, 40.0)]);
     }
 
     #[test]
     fn merge_break_intervals_keeps_ranges_taller_than_a_page() {
-        let merged = merge_break_intervals(&[(300.0, 1900.0)]);
+        let merged = merge_break_intervals(vec![(300.0, 1900.0)]);
         assert_eq!(merged, vec![(300.0, 1900.0)]);
     }
 
