@@ -58,7 +58,9 @@ use crate::dirty_nodes::DirtyNodes;
 use crate::fc::anchor::AnchorMap;
 use crate::fc::inline::first_line::FirstLineSource;
 use crate::fc::LayoutCtx;
-use crate::fragment::{Fragment, FragmentInit, FragmentPayload, FragmentTree, LayoutCache, LineItem};
+use crate::fragment::{
+    Fragment, FragmentInit, FragmentPayload, FragmentTree, LayoutCache, LineItem, PartialLines,
+};
 use crate::geometry::{Direction, PhysicalPoint, PhysicalRect, PhysicalSize, WritingMode};
 use crate::query::{Places, ScrollState};
 use crate::sweep::read::{NodeIndex, ReadStyles};
@@ -244,14 +246,25 @@ impl EvictedInlines {
         is_complex: bool,
         fragments: &FragmentTree,
     ) {
-        if !is_complex {
-            self.simple_max_height = self.simple_max_height.max(height);
-            if self.simple.last().is_some_and(|last| y < last.y) {
-                self.simple_unsorted = true;
-            }
-            self.simple.push(SimpleEvicted { id, y, height });
+        let is_partial = matches!(
+            fragments.get(id).map(Fragment::payload),
+            Some(FragmentPayload::LineRange { .. })
+        ) && fragments
+            .evicted_layout(id)
+            .is_some_and(|layout| layout.partial.is_some());
+        if is_complex || is_partial {
+            self.insert_complex(id, fragments);
             return;
         }
+        self.simple_max_height = self.simple_max_height.max(height);
+        if self.simple.last().is_some_and(|last| y < last.y) {
+            self.simple_unsorted = true;
+        }
+        self.simple.push(SimpleEvicted { id, y, height });
+    }
+
+    /// Record a complex frame and the ancestors to walk to it.
+    fn insert_complex(&mut self, id: FragmentId, fragments: &FragmentTree) {
         self.complex_ids.insert(id);
         let mut current = Some(id);
         while let Some(step) = current {
@@ -554,14 +567,23 @@ impl LayoutEngine {
             return;
         }
         self.shaped_view = None;
+        let freed = self.compact_line_storage();
+        if let Some(cache) = self.evicted_inlines.as_mut() {
+            cache.remove_ids(&freed);
+        }
+    }
+
+    /// Compact line storage and return the fragment ids it freed.
+    fn compact_line_storage(&mut self) -> FxHashSet<FragmentId> {
         let before = self.fragments.text_bytes();
         self.places.take();
         self.fragments.invalidate_child_index();
         let freed = self.fragments.compact(&mut self.round_backup);
         self.cache.forget_fragments(&freed);
         self.scroll.forget(&freed);
-        let freed = before.saturating_sub(self.fragments.text_bytes());
-        self.text_left = self.text_left.saturating_sub(freed);
+        let freed_bytes = before.saturating_sub(self.fragments.text_bytes());
+        self.text_left = self.text_left.saturating_sub(freed_bytes);
+        freed
     }
 
     /// Fill `skipped` with the `content-visibility: auto` elements whose border boxes lie
@@ -1412,6 +1434,10 @@ impl LayoutEngine {
             let (reshaped, is_valid, pending) =
                 self.reshape_candidates(doc, text, candidates, &mut cache);
             if is_valid && !pending {
+                if self.fragments.has_dead_lines() {
+                    let freed = self.compact_line_storage();
+                    cache.remove_ids(&freed);
+                }
                 self.evicted_inlines = Some(cache);
                 self.shaped_view = Some(view);
                 return reshaped;
@@ -1432,6 +1458,10 @@ impl LayoutEngine {
         let (reshaped, is_valid, pending) =
             self.reshape_candidates(doc, text, candidates, &mut cache);
         if is_valid && !pending {
+            if self.fragments.has_dead_lines() {
+                let freed = self.compact_line_storage();
+                cache.remove_ids(&freed);
+            }
             self.evicted_inlines = Some(cache);
             self.shaped_view = Some(view);
         }
@@ -1452,6 +1482,7 @@ impl LayoutEngine {
         let mut is_valid = true;
         let mut pending = false;
         let mut old_ids: Vec<FragmentId> = Vec::new();
+        let mut partials: Vec<(FragmentId, BandFrame, bool)> = Vec::new();
         let mut stack: Vec<(FragmentId, BandFrame, bool)> = Vec::with_capacity(64);
         for candidate in candidates {
             // Reshaping a paragraph lays out the inline blocks in it again. Reshaping their old
@@ -1496,9 +1527,21 @@ impl LayoutEngine {
                 &mut stack,
                 &mut pending,
             );
+            if let Some(fragment) = self.fragments.get(old_id) {
+                if self.partial_lines(old_id, fragment).is_some() {
+                    partials.push((old_id, candidate.frame, candidate.is_complex));
+                }
+            }
         }
         if is_valid {
             cache.remove_ids(&removed);
+            for (id, frame, is_complex) in partials {
+                let Some(fragment) = self.fragments.get(id) else {
+                    continue;
+                };
+                let height = self.height_with_overflow(fragment);
+                cache.insert_entry(id, frame.y, height, is_complex, &self.fragments);
+            }
         }
         (reshaped, is_valid, pending)
     }
@@ -1531,16 +1574,17 @@ impl LayoutEngine {
             return;
         };
         let is_evicted = matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
+        let is_partial = self.partial_lines(old_id, fragment).is_some();
         let is_root = Some(old_id) == self.fragments.root();
         let inside = if is_complex || is_root {
             self.band_frame_inside(old_id, fragment, frame)
         } else {
             frame
         };
-        if is_evicted {
+        if is_evicted || is_partial {
             let height = self.height_with_overflow(fragment);
             cache.insert_entry(old_id, frame.y, height, is_complex, &self.fragments);
-            if self.is_near_at(frame.y, height, frame.scroll, frame.band) {
+            if self.is_near_candidate(old_id, fragment, frame) {
                 *pending = true;
             }
         }
@@ -1555,10 +1599,13 @@ impl LayoutEngine {
         self.visit_frames_with_stack(
             stack,
             |id, fragment, frame, complex| {
-                if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
+                let is_evicted =
+                    matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
+                let is_partial = self.partial_lines(id, fragment).is_some();
+                if is_evicted || is_partial {
                     let height = self.height_with_overflow(fragment);
                     cache.insert_entry(id, frame.y, height, complex, &self.fragments);
-                    if self.is_near(fragment, frame) {
+                    if self.is_near_candidate(id, fragment, frame) {
                         *pending = true;
                     }
                 }
@@ -1971,6 +2018,31 @@ impl LayoutEngine {
             || intersects_range(y - scroll, height, band)
     }
 
+    /// The kept rows of a partial text, when `fragment` has only some of its lines.
+    fn partial_lines(&self, id: FragmentId, fragment: &Fragment) -> Option<PartialLines> {
+        matches!(fragment.payload(), FragmentPayload::LineRange { .. })
+            .then(|| self.fragments.evicted_layout(id)?.partial)
+            .flatten()
+    }
+
+    /// Whether a partial text needs its lines laid out again for the current view.
+    fn partial_needs_reshape(&self, partial: PartialLines, frame: BandFrame) -> bool {
+        if self.inline_eviction_disabled || self.inline_keep_extent.is_some() {
+            return true;
+        }
+        let abs_y = frame.y - frame.scroll;
+        let needed = (frame.band.0 - abs_y, frame.band.1 - abs_y);
+        needed.0 < partial.keep_top || needed.1 > partial.keep_bottom
+    }
+
+    /// Whether a fragment of the current tree is an evicted or partial text to reshape now.
+    fn is_near_candidate(&self, id: FragmentId, fragment: &Fragment, frame: BandFrame) -> bool {
+        match self.partial_lines(id, fragment) {
+            Some(partial) => self.partial_needs_reshape(partial, frame),
+            None => self.is_near(fragment, frame),
+        }
+    }
+
     fn push_reshape_candidate(
         &self,
         id: FragmentId,
@@ -2016,10 +2088,13 @@ impl LayoutEngine {
         }
         self.visit_frames_where(
             |id, fragment, frame, is_complex| {
-                if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
+                let is_evicted =
+                    matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
+                let is_partial = self.partial_lines(id, fragment).is_some();
+                if is_evicted || is_partial {
                     let height = self.height_with_overflow(fragment);
                     cache.insert_entry(id, frame.y, height, is_complex, &self.fragments);
-                    if self.is_near_at(frame.y, height, frame.scroll, frame.band) {
+                    if self.is_near_candidate(id, fragment, frame) {
                         self.push_reshape_candidate(
                             id,
                             fragment,
@@ -2127,6 +2202,9 @@ impl LayoutEngine {
                         scroll: root_scroll,
                         band: root_band,
                     };
+                    if !self.is_near_candidate(entry.id, fragment, frame) {
+                        continue;
+                    }
                     self.push_reshape_candidate(
                         entry.id,
                         fragment,
@@ -2145,9 +2223,12 @@ impl LayoutEngine {
         let subtrees = &cache.complex_subtrees;
         self.visit_frames_where(
             |id, fragment, frame, _| {
-                if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
+                let is_evicted =
+                    matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
+                let is_partial = self.partial_lines(id, fragment).is_some();
+                if (is_evicted || is_partial)
                     && complex_ids.contains(id)
-                    && self.is_near(fragment, frame)
+                    && self.is_near_candidate(id, fragment, frame)
                 {
                     self.push_reshape_candidate(id, fragment, frame, true, cut_columns, candidates);
                 }
@@ -2236,6 +2317,7 @@ impl LayoutEngine {
         let Some(mut space) = space.or_else(|| self.space_of_cut_text(doc, old_id)) else {
             return false;
         };
+        let writing_mode = space.writing_mode;
         space.keep_inline_band = (
             band.0.min(abs_y - 1.0),
             band.1.max(abs_y + rect.height + 1.0),
@@ -2253,6 +2335,7 @@ impl LayoutEngine {
         self.fragments.shift_content(new_id, shift);
         self.fragments.replace_fragment_content(old_id, new_id);
         self.fragments.drop_stand_ins(&before);
+        self.trim_giant_inline(old_id, abs_y, band, rect.height, writing_mode);
         if let Some((border, padding)) = edges {
             self.fragments.set_border(old_id, border);
             self.fragments.set_padding(old_id, padding);
@@ -2270,6 +2353,46 @@ impl LayoutEngine {
         self.release_prepared_inlines();
         text.shaper.release_spare();
         true
+    }
+
+    /// Keep only the lines near the screen of a giant inline root whose box starts near it, so a
+    /// tall paragraph does not hold every line of its text.
+    fn trim_giant_inline(
+        &mut self,
+        id: FragmentId,
+        abs_y: f32,
+        band: (f32, f32),
+        height: f32,
+        mode: WritingMode,
+    ) {
+        const MIN_VIEWPORTS: f32 = 4.0;
+        const MIN_LINES: usize = 256;
+        if self.inline_eviction_disabled || self.inline_keep_extent.is_some() {
+            self.fragments.set_partial_lines(id, None);
+            return;
+        }
+        let vh = self.last_viewport.1.max(1.0);
+        let is_giant = !mode.is_vertical()
+            && height > MIN_VIEWPORTS * vh
+            && self.fragments.evicted_layout(id).is_some()
+            && self.outermost_columns(id).is_none();
+        let line_count = if is_giant {
+            self.fragments
+                .get(id)
+                .map_or(0, |fragment| self.fragments.lines_for(fragment).len())
+        } else {
+            0
+        };
+        if line_count <= MIN_LINES {
+            self.fragments.set_partial_lines(id, None);
+            return;
+        }
+        let margin = 0.5 * vh;
+        let keep_band = (band.0 - abs_y - margin, band.1 - abs_y + margin);
+        match self.fragments.trim_lines_to_band(id, keep_band) {
+            Some(partial) => self.fragments.set_partial_lines(id, Some(partial)),
+            None => self.fragments.set_partial_lines(id, None),
+        }
     }
 
     /// Drop shaped content that a layout outside a pass kept for reuse. The sweep never reads the
@@ -4627,11 +4750,9 @@ mod tests {
         assert!(a.height > 0.0);
         assert!(b.y - a.y > c.y - b.y);
         assert!(rect_of(&doc, &engine, "s").height >= 4.0 * a.height);
-        assert!(
-            engine
-                .bounding_client_rect(node_id(&doc, "hidden"))
-                .is_none()
-        );
+        assert!(engine
+            .bounding_client_rect(node_id(&doc, "hidden"))
+            .is_none());
     }
 
     #[test]

@@ -835,6 +835,15 @@ where
     }
 }
 
+/// The kept rows of a text whose other lines were dropped, in its own block axis.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PartialLines {
+    pub(crate) keep_top: f32,
+    pub(crate) keep_bottom: f32,
+    /// All lines of the text, including those that were dropped.
+    pub(crate) line_count: u32,
+}
+
 /// What a container cannot ask text without lines for, or give it again: the space it was laid out
 /// in, where its last line ends (only set without them), and how far the container moved them.
 #[derive(Clone, Debug)]
@@ -844,6 +853,7 @@ pub(crate) struct EvictedLayout {
     pub(crate) space: Rc<ConstraintSpace>,
     pub(crate) lines_end: f32,
     pub(crate) shift: (f32, f32),
+    pub(crate) partial: Option<PartialLines>,
 }
 
 /// A record of cold data that new fragments are compared with. Its owner may still change it, until
@@ -1381,12 +1391,20 @@ impl FragmentTree {
             space: self.spaces.share(space.without_position()),
             lines_end,
             shift: (0.0, 0.0),
+            partial: None,
         };
         self.evicted_layouts.insert(id, layout);
     }
 
     pub(crate) fn evicted_layout(&self, id: FragmentId) -> Option<&EvictedLayout> {
         self.evicted_layouts.get(&id)
+    }
+
+    /// Record or clear the kept rows of a text whose other lines were dropped.
+    pub(crate) fn set_partial_lines(&mut self, id: FragmentId, partial: Option<PartialLines>) {
+        if let Some(layout) = self.evicted_layouts.get_mut(&id) {
+            layout.partial = partial;
+        }
     }
 
     fn copy_evicted_layout(&mut self, src: &FragmentTree, src_id: FragmentId, id: FragmentId) {

@@ -11,7 +11,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use wave_dom::NodeId;
 
-use super::{follow, Fragment, FragmentInit, FragmentPayload, FragmentTree, LineBox, LineItem, NO_RARE};
+use super::{
+    follow, Fragment, FragmentGlyph, FragmentInit, FragmentPayload, FragmentTree, LineBox,
+    LineItem, PartialLines, NO_RARE,
+};
 use crate::geometry::PhysicalRect;
 use crate::round_grid::RoundBackup;
 use crate::{BoxId, FragmentId};
@@ -61,9 +64,15 @@ impl FragmentTree {
             return FragmentPayload::None;
         };
         let lines = self.lines_for(&text);
-        let payload = FragmentPayload::EvictedInline {
-            line_count: lines.len() as u32,
-        };
+        let partial = self
+            .evicted_layouts
+            .get(&id)
+            .and_then(|layout| layout.partial);
+        let line_count = partial.map_or_else(
+            || u32::try_from(lines.len()).unwrap_or(u32::MAX),
+            |partial| partial.line_count,
+        );
+        let payload = FragmentPayload::EvictedInline { line_count };
         let ends = lines.iter().map(|line| line.rect.y + line.rect.height);
         let lines_end = ends.fold(0.0, f32::max);
         let items = lines.iter().flat_map(|line| self.line_items(line));
@@ -71,7 +80,10 @@ impl FragmentTree {
         // A table cell places its content by this when only the rest of its row changes. It asks
         // before it moves the lines.
         if let Some(layout) = self.evicted_layouts.get_mut(&id) {
-            layout.lines_end = lines_end - layout.shift.1;
+            if layout.partial.is_none() {
+                layout.lines_end = lines_end - layout.shift.1;
+            }
+            layout.partial = None;
         }
         for (node, rect) in pieces {
             self.add_stand_in(id, text.box_id, node, rect);
@@ -88,6 +100,97 @@ impl FragmentTree {
         if let Some(piece) = self.get_mut(piece) {
             piece.parent = Some(text);
         }
+    }
+
+    /// Keep the lines of `id` that reach `band` and the first and last ones, so its first line
+    /// and its end stay. Returns the kept band and all lines, or None when every line stays.
+    pub(crate) fn trim_lines_to_band(
+        &mut self,
+        id: FragmentId,
+        band: (f32, f32),
+    ) -> Option<PartialLines> {
+        let fragment = *self.get(id)?;
+        let FragmentPayload::LineRange { start, len } = fragment.payload() else {
+            return None;
+        };
+        let range_start = start as usize;
+        let range_end = range_start.checked_add(len as usize)?;
+        let lines = self.lines.get(range_start..range_end)?.to_vec();
+        if lines.is_empty() {
+            return None;
+        }
+        let total = u32::try_from(lines.len()).ok()?;
+        let (mut max_index, mut max_bottom, mut kept) = (0usize, f32::NEG_INFINITY, 0usize);
+        for (index, line) in lines.iter().enumerate() {
+            let bottom = line.rect.y + line.rect.height;
+            if bottom > max_bottom {
+                (max_index, max_bottom) = (index, bottom);
+            }
+            if index == 0 || (bottom >= band.0 && line.rect.y <= band.1) {
+                kept += 1;
+            }
+        }
+        let max_in_band = max_bottom >= band.0 && lines[max_index].rect.y <= band.1;
+        if max_index != 0 && !max_in_band {
+            kept += 1;
+        }
+        if kept == lines.len() {
+            return None;
+        }
+        let base_item = u32::try_from(self.line_items.len()).ok()?;
+        let base_glyph = u32::try_from(self.shaped_glyphs.len()).ok()?;
+        let mut out_lines: Vec<LineBox> = Vec::with_capacity(kept);
+        let mut out_items: Vec<LineItem> = Vec::new();
+        let mut out_glyphs: Vec<FragmentGlyph> = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            let bottom = line.rect.y + line.rect.height;
+            let reaches = bottom >= band.0 && line.rect.y <= band.1;
+            if index != 0 && index != max_index && !reaches {
+                continue;
+            }
+            let before_items = out_items.len();
+            let item_start = base_item.checked_add(u32::try_from(before_items).ok()?)?;
+            for item in self.line_items(line) {
+                let mut item = item.clone();
+                if let LineItem::TextRun {
+                    glyph_start,
+                    glyph_len,
+                    ..
+                } = &mut item
+                {
+                    let glyphs_start = *glyph_start as usize;
+                    let glyphs_end = glyphs_start.saturating_add(*glyph_len as usize);
+                    let glyphs = self
+                        .shaped_glyphs
+                        .get(glyphs_start..glyphs_end)
+                        .unwrap_or(&[]);
+                    *glyph_start = base_glyph.checked_add(u32::try_from(out_glyphs.len()).ok()?)?;
+                    *glyph_len = u32::try_from(glyphs.len()).ok()?;
+                    out_glyphs.extend_from_slice(glyphs);
+                }
+                out_items.push(item);
+            }
+            let mut copied = *line;
+            copied.item_start = item_start;
+            copied.item_len = u32::try_from(out_items.len().checked_sub(before_items)?).ok()?;
+            out_lines.push(copied);
+        }
+        let new_start = u32::try_from(self.lines.len()).ok()?;
+        let new_len = u32::try_from(out_lines.len()).ok()?;
+        self.lines.extend_from_slice(&out_lines);
+        self.line_items.extend_from_slice(&out_items);
+        self.shaped_glyphs.extend_from_slice(&out_glyphs);
+        if let Some(fragment) = self.get_mut(id) {
+            fragment.set_payload(FragmentPayload::LineRange {
+                start: new_start,
+                len: new_len,
+            });
+        }
+        Some(PartialLines {
+            keep_top: band.0,
+            keep_bottom: band.1,
+            line_count: total,
+        })
     }
 
     /// Take over the space of text that was copied with its lines. If a container moved only one of
