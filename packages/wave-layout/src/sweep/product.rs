@@ -140,8 +140,8 @@ impl LayoutEngine {
                 )
         });
         let mut layout = match old {
-            Some(layout) if can_keep => *layout,
-            Some(mut layout) => RecordLayout {
+            Some(layout) if can_keep => layout,
+            Some(mut layout) => Box::new(RecordLayout {
                 records: Records::default(),
                 widths: WordWidths::default(),
                 width_store: WidthStore::default(),
@@ -154,8 +154,8 @@ impl LayoutEngine {
                 print_media: doc.is_print_media(),
                 leaf_boxes: layout.leaf_boxes,
                 scratch: FragScratch::default(),
-            },
-            None => RecordLayout {
+            }),
+            None => Box::new(RecordLayout {
                 records: Records::default(),
                 widths: WordWidths::default(),
                 width_store: WidthStore::default(),
@@ -168,7 +168,7 @@ impl LayoutEngine {
                 print_media: doc.is_print_media(),
                 leaf_boxes: false,
                 scratch: FragScratch::default(),
-            },
+            }),
         };
         if self.boxes.root().is_none() {
             // The sweep owns the block tree and needs boxes only for the leaves it hands out.
@@ -258,7 +258,7 @@ impl LayoutEngine {
             layout.scratch = scratch;
             layout.print_media = doc.is_print_media();
             layout.records = records;
-            self.records = Some(Box::new(layout));
+            self.records = Some(layout);
             return Ok(());
         }
         let boxes = &self.boxes;
@@ -291,7 +291,7 @@ impl LayoutEngine {
         layout.print_media = doc.is_print_media();
         layout.records = records;
         self.finish_tree(doc, viewport, root);
-        self.records = Some(Box::new(layout));
+        self.records = Some(layout);
         Ok(())
     }
 
@@ -813,6 +813,7 @@ fn order_children(ctx: &mut LayoutCtx<'_>, scratch: &mut FragScratch) {
 /// Above this many dirty nodes, marking the old records costs more than a full sweep.
 const MAX_DIRTY_MARKS: usize = 256;
 
+#[inline(never)]
 fn since_for<'a, 'b>(
     doc: &'a Document,
     styles: &mut Styles<'a>,
@@ -850,6 +851,7 @@ fn since_for<'a, 'b>(
     Since::Marked(marks)
 }
 
+#[inline(never)]
 fn run_sweep<'a>(
     doc: &'a Document,
     styles: &mut Styles<'a>,
@@ -1309,6 +1311,7 @@ fn find_box(
 }
 
 /// Build box subtrees only for the nodes that the sweep hands to the old engine.
+#[inline(never)]
 fn build_leaf_boxes(
     doc: &Document,
     text: &mut TextContext,
@@ -1376,6 +1379,7 @@ fn leaf_candidate(doc: &Document, styles: &mut Styles<'_>, el: &ElementData, nod
 }
 
 /// Styles for the blocks whose records have no box in the leaf-only box tree.
+#[inline(never)]
 fn fill_missing_styles(
     doc: &Document,
     styles: &mut Styles<'_>,
