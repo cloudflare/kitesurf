@@ -810,7 +810,14 @@ pub(super) fn run_generator_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, gen_
     let regs_slice = saved.as_mut_slice();
     let header = vm.heap.header(closure_id);
     let chunk = vm.heap.closures.get_raw(header.payload as u32).and_then(|d| d.chunk).ok_or_else(|| type_error("generator closure has no chunk"))?;
-    vm.ensure_resident(chunk)?;
+    if vm
+        .chunks
+        .get(chunk)
+        .and_then(crate::compiler::bytecode::Chunk::as_resident)
+        .is_none()
+    {
+        vm.ensure_resident(chunk)?;
+    }
     let base = vm.register_top();
     let regs_len = chunk_max_regs(vm, chunk).max(regs_slice.len()).max(1);
     let cold_idx = vm.cold_frames.len() as u16;

@@ -335,6 +335,8 @@ pub struct Vm {
     pub(crate) microtasks: std::collections::VecDeque<crate::builtins::promise::Job>,
     // Jobs accepted by the embedder's queue; its callback pops them in order.
     pub(crate) host_microtasks: std::collections::VecDeque<crate::builtins::promise::Job>,
+    pub(crate) active_job: Option<crate::builtins::promise::Job>,
+    pub(crate) await_suspend: u32,
     pub pending_error: Option<JsError>,
     pub pending_throw: Option<Value>,
     pub(crate) pending_rejection: Option<ObjectId>,
@@ -418,6 +420,8 @@ impl Vm {
             shared_natives: Vec::new(),
             microtasks: std::collections::VecDeque::new(),
             host_microtasks: std::collections::VecDeque::new(),
+            active_job: None,
+            await_suspend: 0,
             pending_error: None,
             pending_throw: None,
             pending_rejection: None,

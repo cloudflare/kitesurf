@@ -18,6 +18,7 @@ use super::{
     TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData, payload_index,
 };
 use crate::gc::{FilteredEdges, Work};
+use crate::heap::promise::PROMISE_INLINE_FULFILLED;
 use crate::shape::DictObject;
 use crate::string::JsStringData;
 use crate::value::{ChunkId, ObjectId, UpvalId, Value};
@@ -306,7 +307,10 @@ macro_rules! with_payload_arena {
             }
             ObjectKind::Proxy => { let $arena = $($borrow)+ $heap.proxies; $body }
             ObjectKind::RegExp => { let $arena = $($borrow)+ $heap.regexps; $body }
-            ObjectKind::Promise => { let $arena = $($borrow)+ $heap.promises; $body }
+            ObjectKind::Promise if $header.aux_u32 == 0 => {
+                let $arena = $($borrow)+ $heap.promises;
+                $body
+            }
             ObjectKind::NativeFn if $header.flags & FLAG_EXOTIC != 0 => {
                 let $arena = $($borrow)+ $heap.native_slots;
                 $body
@@ -418,12 +422,17 @@ impl Heap {
         {
             edges.value(Value::from_object(owner));
         }
+        if header.kind == ObjectKind::Promise && header.aux_u32 == PROMISE_INLINE_FULFILLED {
+            edges.value(Value::from_bits(header.payload));
+        }
     }
 
     /// True when `header` is an ordinary object with no elements, overflow/dict, or stack trace.
     #[inline(always)]
     pub(crate) fn is_plain_inline(header: &ObjHeader) -> bool {
-        header.kind == ObjectKind::Ordinary
+        let inline_kind = header.kind == ObjectKind::Ordinary
+            || (header.kind == ObjectKind::Promise && header.aux_u32 == PROMISE_INLINE_FULFILLED);
+        inline_kind
             && header.elements.is_none()
             && header.aux == 0
             && header.shape != crate::value::ShapeId::DICT

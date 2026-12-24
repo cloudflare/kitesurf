@@ -33,15 +33,25 @@ fn holds(vm: &Vm, owner: ObjectId, atom: Atom, expected: Option<ObjectId>) -> bo
 
 /// Whether `then`, `constructor` and the species getter are the ones the realm installed.
 /// Writes to both owners bump the prototype epoch, so one answer lasts until it changes.
+#[inline(always)]
 fn protocol_is_intact(vm: &mut Vm) -> bool {
-    let promise = vm.intrinsics.promise;
-    let (Some(ctor), Some(proto)) = (promise.ctor, promise.proto) else {
+    let Some(proto) = vm.intrinsics.promise.proto else {
         return false;
     };
     let checked = (vm.heap.shapes.global_proto_epoch(), proto);
     if vm.intact_promise_protocol == Some(checked) {
         return true;
     }
+    check_protocol_slow(vm, checked)
+}
+
+#[cold]
+#[inline(never)]
+fn check_protocol_slow(vm: &mut Vm, checked: (u64, ObjectId)) -> bool {
+    let promise = vm.intrinsics.promise;
+    let (Some(ctor), Some(proto)) = (promise.ctor, promise.proto) else {
+        return false;
+    };
     let species = Atom::from_symbol(SYMBOL_SPECIES);
     let intact = holds(vm, proto, vm.atom_constructor, Some(ctor))
         && holds(vm, proto, vm.atom_then, promise.then)
@@ -54,15 +64,21 @@ fn protocol_is_intact(vm: &mut Vm) -> bool {
 
 /// A promise without properties of its own on the original prototype. Looking up `then`,
 /// `constructor` or its species would run no page code and find the originals.
-#[inline]
-pub(super) fn is_plain(vm: &mut Vm, id: ObjectId) -> bool {
-    let header = vm.heap.header(id);
-    header.kind == ObjectKind::Promise
-        && header.shape == ShapeId::EMPTY
-        && header.proto == vm.intrinsics.promise.proto
-        && protocol_is_intact(vm)
+#[inline(always)]
+pub(crate) fn is_plain(vm: &mut Vm, id: ObjectId) -> bool {
+    let index = id.raw() as usize;
+    let Some([first, second]) = vm.heap.cells.get(index..index + 2) else {
+        return false;
+    };
+    let Some(proto) = vm.intrinsics.promise.proto else {
+        return false;
+    };
+    let matches = first[0] == u64::from(ShapeId::EMPTY.0) | (u64::from(proto.raw()) << 32)
+        && ((second[1] >> 16) & 0xFF) as u8 == ObjectKind::Promise.as_u8();
+    matches && protocol_is_intact(vm)
 }
 
+#[inline(always)]
 pub(super) fn plain_then(vm: &mut Vm, id: ObjectId) -> Option<Value> {
     is_plain(vm, id).then(|| object_value(vm.intrinsics.promise.then))
 }

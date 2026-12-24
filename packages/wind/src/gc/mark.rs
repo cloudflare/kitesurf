@@ -14,6 +14,7 @@ use crate::heap::{
     Arena, Edges, ElementsArena, ElementsKind, FLAG_CLEAN, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS,
     FLAG_TRACE, Heap, ObjHeader, ObjectKind, PromiseData, Trace, payload_index,
 };
+use crate::heap::promise::PROMISE_INLINE_FULFILLED;
 use crate::string::StringArena;
 use crate::value::{ChunkId, ObjectId, StringId, SymbolId, UpvalId, Value};
 
@@ -472,9 +473,9 @@ fn mark_object_fast(
         return None;
     }
     if word1 == 0 && (word3 & PLAIN_PROMISE_MASK) == PLAIN_PROMISE {
-        let payload = second[0] as u32;
+        let payload = second[0];
         *visited += 1;
-        scan_promise_fast(marks, promises, work, word0, payload);
+        scan_promise_fast(marks, strings, promises, work, word0, word3, payload);
         return None;
     }
     Some(Pending::Scan(id))
@@ -562,10 +563,12 @@ fn scan_array_fast(
 #[inline(always)]
 fn scan_promise_fast(
     marks: &[u64],
+    strings: &StringArena,
     promises: &mut Arena<PromiseData>,
     work: &mut Work,
     word0: u64,
-    payload: u32,
+    word3: u64,
+    payload: u64,
 ) {
     mark_proto_words(
         marks,
@@ -573,7 +576,9 @@ fn scan_promise_fast(
         &mut work.last_promise_proto,
         (word0 >> 32) as u32,
     );
-    if let Some(promise) = promises.settle(payload) {
+    if (word3 >> 32) as u32 == PROMISE_INLINE_FULFILLED {
+        push_slot_words(marks, strings, work, Value::from_bits(payload));
+    } else if let Some(promise) = promises.settle(payload as u32) {
         promise.trace(work);
     }
 }

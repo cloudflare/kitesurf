@@ -186,6 +186,8 @@ fn empty_placeholder() -> Vm {
         shared_natives: Vec::new(),
         microtasks: std::collections::VecDeque::new(),
         host_microtasks: std::collections::VecDeque::new(),
+        active_job: None,
+        await_suspend: 0,
         pending_error: None,
         pending_throw: None,
         pending_rejection: None,

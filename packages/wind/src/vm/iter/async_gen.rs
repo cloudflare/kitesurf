@@ -34,20 +34,19 @@ fn queue(vm: &Vm, generator: ObjectId) -> Option<&AsyncQueue> {
         .as_ref()
 }
 
-/// Changes the queue through a closure, because the arena counts the buffers of a record
-/// again when its borrow ends, and that has to happen before the VM is used for more.
-fn update_queue<T>(
-    vm: &mut Vm,
-    generator: ObjectId,
-    change: impl FnOnce(&mut AsyncQueue) -> T,
-) -> Option<T> {
-    let payload = vm.heap.header(generator).payload as u32;
-    let mut data = vm.heap.generators.get_raw_mut(payload)?;
-    data.extra.as_deref_mut()?.queue.as_mut().map(change)
-}
-
 fn set_state(vm: &mut Vm, generator: ObjectId, state: AsyncState) {
-    let _ = update_queue(vm, generator, |queue| queue.state = state);
+    let payload = vm.heap.header(generator).payload as u32;
+    if let Some(mut data) = vm
+        .heap
+        .generators
+        .get_raw_mut_storing(payload, Value::UNDEFINED)
+        && let Some(queue) = data
+            .extra
+            .as_deref_mut()
+            .and_then(|extra| extra.queue.as_mut())
+    {
+        queue.state = state;
+    }
 }
 
 fn first_completion(vm: &Vm, generator: ObjectId) -> Option<Completion> {
@@ -75,8 +74,13 @@ fn advance(
     generator: ObjectId,
     op: GenOp,
     sent: Value,
+    guarded: bool,
 ) -> Stop {
-    let outcome = VmRunGuard::run(vm, |vm| step_frame(vm, host, generator, op, sent, false));
+    let outcome = if guarded && vm.frames.len() < crate::vm::frame::MAX_CALL_DEPTH {
+        step_frame(vm, host, generator, op, sent, true)
+    } else {
+        VmRunGuard::run(vm, |vm| step_frame(vm, host, generator, op, sent, false))
+    };
     let returned = match outcome {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(reason)) => Err(reason),
@@ -105,7 +109,18 @@ fn settle_request(
     outcome: Result<Value, Value>,
     done: bool,
 ) {
-    let request = update_queue(vm, generator, AsyncQueue::pop).flatten();
+    let payload = vm.heap.header(generator).payload as u32;
+    let request = vm
+        .heap
+        .generators
+        .get_raw_mut_storing(payload, Value::UNDEFINED)
+        .and_then(|mut data| {
+            data.extra
+                .as_deref_mut()?
+                .queue
+                .as_mut()
+                .and_then(AsyncQueue::pop)
+        });
     let Some(AsyncRequest { promise, .. }) = request else {
         return;
     };
@@ -182,7 +197,13 @@ fn next_waiting(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) 
 /// Runs the body and the requests it answers in one loop, so a delegation that yields
 /// through many queued requests uses no stack for them. Each round has its own roots.
 #[optimize(size)]
-fn drive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, mut round: Round) {
+fn drive(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    generator: ObjectId,
+    mut round: Round,
+    guarded: bool,
+) {
     loop {
         let base = vm.enter_roots();
         vm.root_temp(Value::from_object(generator));
@@ -205,7 +226,7 @@ fn drive(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, mut rou
             }
             Round::Body(op, sent) => {
                 vm.root_temp(sent);
-                match advance(vm, host, generator, op, sent) {
+                match advance(vm, host, generator, op, sent, guarded) {
                     Stop::Await(value) => {
                         match wait_for(vm, host, generator, AsyncStage::Body, value) {
                             Ok(()) => None,
@@ -262,19 +283,20 @@ fn run_body(
     generator: ObjectId,
     op: GenOp,
     sent: Value,
+    guarded: bool,
 ) {
-    drive(vm, host, generator, Round::Body(op, sent));
+    drive(vm, host, generator, Round::Body(op, sent), guarded);
 }
 
 #[optimize(size)]
 fn resume(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, completion: Completion) {
     set_state(vm, generator, AsyncState::Executing);
     match completion {
-        Completion::Normal(value) => run_body(vm, host, generator, GenOp::Next, value),
-        Completion::Throw(reason) => run_body(vm, host, generator, GenOp::Throw, reason),
+        Completion::Normal(value) => run_body(vm, host, generator, GenOp::Next, value, false),
+        Completion::Throw(reason) => run_body(vm, host, generator, GenOp::Throw, reason, false),
         Completion::Return(value) => {
             if let Err(reason) = wait_for(vm, host, generator, AsyncStage::Return, value) {
-                run_body(vm, host, generator, GenOp::Throw, reason);
+                run_body(vm, host, generator, GenOp::Throw, reason, false);
             }
         }
     }
@@ -283,8 +305,14 @@ fn resume(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, comple
 /// Answers the request that led to a `yield`. If another one is waiting, the body goes on
 /// with it at once, before any other job runs.
 #[optimize(size)]
-fn finish_yield(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, value: Value) {
-    drive(vm, host, generator, Round::Yield(value));
+fn finish_yield(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    generator: ObjectId,
+    value: Value,
+    guarded: bool,
+) {
+    drive(vm, host, generator, Round::Yield(value), guarded);
 }
 
 #[optimize(size)]
@@ -349,22 +377,26 @@ fn drain(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) {
 /// Continues after an awaited promise settled. The job that calls this has opened a root
 /// frame that holds the generator and the value in `outcome`.
 #[optimize(size)]
+#[inline(never)]
 pub(crate) fn resume_async_generator(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     generator: ObjectId,
     stage: AsyncStage,
     outcome: Result<Value, Value>,
+    guarded: bool,
 ) {
     match (stage, outcome) {
         (AsyncStage::Drain, outcome) => {
             settle_request(vm, host, generator, outcome, true);
             drain(vm, host, generator);
         }
-        (_, Err(reason)) => run_body(vm, host, generator, GenOp::Throw, reason),
-        (AsyncStage::Body, Ok(value)) => run_body(vm, host, generator, GenOp::Next, value),
-        (AsyncStage::Return, Ok(value)) => run_body(vm, host, generator, GenOp::Return, value),
-        (AsyncStage::Yield, Ok(value)) => finish_yield(vm, host, generator, value),
+        (_, Err(reason)) => run_body(vm, host, generator, GenOp::Throw, reason, guarded),
+        (AsyncStage::Body, Ok(value)) => run_body(vm, host, generator, GenOp::Next, value, guarded),
+        (AsyncStage::Return, Ok(value)) => {
+            run_body(vm, host, generator, GenOp::Return, value, guarded)
+        }
+        (AsyncStage::Yield, Ok(value)) => finish_yield(vm, host, generator, value, guarded),
     }
 }
 

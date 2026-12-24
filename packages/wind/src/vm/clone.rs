@@ -57,6 +57,8 @@ impl Clone for Vm {
             shared_natives: self.shared_natives.clone(),
             microtasks: self.microtasks.clone(),
             host_microtasks: self.host_microtasks.clone(),
+            active_job: self.active_job,
+            await_suspend: 0,
             pending_error: self.pending_error.clone(),
             pending_throw: self.pending_throw,
             pending_rejection: self.pending_rejection,

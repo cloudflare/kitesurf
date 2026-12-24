@@ -160,6 +160,9 @@ impl Vm {
         for job in self.microtasks.iter().chain(&self.host_microtasks) {
             job.visit(visit);
         }
+        if let Some(job) = self.active_job {
+            job.visit(visit);
+        }
         for upvalue in &self.open_upvals {
             if let Some(&value) = self.regs.get(upvalue.slot as usize) {
                 visit(value);
