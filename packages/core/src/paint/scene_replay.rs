@@ -18,7 +18,7 @@ use std::sync::Arc;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use anyrender::{
     AntiAliasing, BoxShadowKind, Glyph as AnyGlyph, GlyphPixelSnap, ImageRenderer as _, MaskMode,
-    NonUniformRoundedRect, NonUniformRoundedRectRadii, PaintScene,
+    PaintScene,
 };
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use kurbo::{Affine, BezPath, Point, Shape, Vec2};
@@ -32,8 +32,8 @@ use crate::paint::scene_decode::{self, u32_le, u64_le, DecodedResources, Resourc
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use crate::paint::scene_decode::{
     affine, compose_from_u8, fill_bez_path, image_sampler, mix_from_u8, DecodedBoxShadow,
-    DecodedBoxShadowKind, DecodedCap, DecodedFillRule, DecodedJoin, DecodedMaskMode, DecodedPaint,
-    DecodedPathEl, DecodedTransform, SceneVisitor,
+    DecodedCap, DecodedFillRule, DecodedJoin, DecodedMaskMode, DecodedPaint, DecodedPathEl,
+    DecodedTransform, SceneVisitor,
 };
 use crate::paint::scene_record::{
     font_data_key, FONT_DATA_REF_ASSET, FONT_DATA_REF_BLOB, IMAGE_REF_HINT_BYTES,
@@ -1560,66 +1560,6 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn rebuild_filter(
-    effects: &[scene_decode::DecodedFilterEffect],
-    bounds: kurbo::Rect,
-) -> Option<anyrender::Filter> {
-    use anyrender::filters::{EdgeMode, FilterEffect};
-    if effects.is_empty() {
-        return None;
-    }
-    let decode_edge = |mode: u8| -> EdgeMode {
-        match mode {
-            1 => EdgeMode::Wrap,
-            2 => EdgeMode::Mirror,
-            3 => EdgeMode::None,
-            _ => EdgeMode::Duplicate,
-        }
-    };
-    Some(anyrender::Filter::linear_list(
-        effects.iter().map(|effect| match *effect {
-            scene_decode::DecodedFilterEffect::GaussianBlur {
-                std_deviation,
-                edge_mode,
-            } => {
-                let mut e = FilterEffect::blur(std_deviation);
-                if let FilterEffect::GaussianBlur(ref mut b) = e {
-                    b.edge_mode = decode_edge(edge_mode);
-                }
-                e
-            }
-            scene_decode::DecodedFilterEffect::ColorMatrix { matrix } => {
-                let mut e = FilterEffect::opacity(1.0);
-                if let FilterEffect::ColorMatrix(ref mut cm) = e {
-                    cm.0 = matrix;
-                }
-                e
-            }
-            scene_decode::DecodedFilterEffect::DropShadow {
-                dx,
-                dy,
-                std_deviation,
-                rgba,
-                edge_mode,
-            } => {
-                let color = peniko::Color::from_rgba8(
-                    (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8,
-                );
-                let mut e = FilterEffect::drop_shadow(dx, dy, std_deviation, color);
-                if let FilterEffect::DropShadow(ref mut s) = e {
-                    s.edge_mode = decode_edge(edge_mode);
-                }
-                e
-            }
-        }),
-        bounds,
-    ))
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
     fn on_layer_filter(&mut self, effects: &[scene_decode::DecodedFilterEffect]) {
         self.pending_filter = Some(effects.to_vec());
@@ -1645,12 +1585,12 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         let filter = self
             .pending_filter
             .take()
-            .and_then(|effects| rebuild_filter(&effects, filter_bounds))
+            .and_then(|effects| scene_decode::build_filter(&effects, filter_bounds))
             .map(Arc::new);
         let backdrop_filter = self
             .pending_backdrop_filter
             .take()
-            .and_then(|effects| rebuild_filter(&effects, filter_bounds))
+            .and_then(|effects| scene_decode::build_filter(&effects, filter_bounds))
             .map(Arc::new);
         // The wire carries no clip fill rule (see RecordingScene::push_layer).
         self.scene.push_layer(
@@ -1812,23 +1752,8 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         paint: DecodedPaint,
         path: &[DecodedPathEl],
     ) {
-        let kcap = match cap {
-            DecodedCap::Butt => kurbo::Cap::Butt,
-            DecodedCap::Round => kurbo::Cap::Round,
-            DecodedCap::Square => kurbo::Cap::Square,
-        };
-        let kjoin = match join {
-            DecodedJoin::Miter => kurbo::Join::Miter,
-            DecodedJoin::Round => kurbo::Join::Round,
-            DecodedJoin::Bevel => kurbo::Join::Bevel,
-        };
-        let mut style = kurbo::Stroke::new(width as f64)
-            .with_caps(kcap)
-            .with_join(kjoin)
-            .with_miter_limit(miter_limit as f64);
-        if !dashes.is_empty() {
-            style = style.with_dashes(dash_offset as f64, dashes.iter().map(|d| *d as f64));
-        }
+        let style =
+            scene_decode::decoded_stroke(width, miter_limit, cap, join, dash_offset, dashes);
         let t = affine(transform);
         let bt_wire = brush_transform.map(affine);
         fill_bez_path(&mut self.path_buf, path);
@@ -2063,17 +1988,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
     }
 
     fn on_box_shadow(&mut self, transform: DecodedTransform, shadow: &DecodedBoxShadow) {
-        let [x0, y0, x1, y1] = shadow.rect.map(f64::from);
-        let r = shadow.radii.map(f64::from);
-        let box_shape = NonUniformRoundedRect::new(
-            kurbo::Rect::new(x0, y0, x1, y1),
-            NonUniformRoundedRectRadii {
-                top_left: Vec2::new(r[0], r[1]),
-                top_right: Vec2::new(r[2], r[3]),
-                bottom_right: Vec2::new(r[4], r[5]),
-                bottom_left: Vec2::new(r[6], r[7]),
-            },
-        );
+        let (box_shape, kind) = scene_decode::box_shadow_geometry(shadow);
         let (cr, cg, cb, ca) = shadow.rgba;
         self.scene.draw_box_shadow(
             affine(transform),
@@ -2082,11 +1997,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             f64::from(shadow.spread),
             f64::from(shadow.std_dev),
             solid(cr, cg, cb, ca),
-            match shadow.kind {
-                DecodedBoxShadowKind::Outset => BoxShadowKind::Outset,
-                DecodedBoxShadowKind::OutsetUnclipped => BoxShadowKind::OutsetUnclipped,
-                DecodedBoxShadowKind::Inset => BoxShadowKind::Inset,
-            },
+            kind,
         );
     }
 

@@ -77,6 +77,16 @@ impl ResolvedClip {
     }
 }
 
+fn font_family_refs(entries: &[FontFamilyEntry]) -> Vec<FontFamilyRef<'_>> {
+    entries
+        .iter()
+        .map(|family| match family {
+            FontFamilyEntry::Named(name) => FontFamilyRef::Named(name.as_ref()),
+            FontFamilyEntry::Generic(generic) => FontFamilyRef::Generic(*generic),
+        })
+        .collect()
+}
+
 /// Host resource callbacks backed by a [`WaveDoc`].
 pub(crate) struct WaveResourceProvider<'a> {
     pub doc: &'a WaveDoc,
@@ -154,14 +164,7 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
         stretch: f32,
     ) -> bool {
         let box_style = extract_box_style(cv);
-        let families: Vec<FontFamilyRef<'_>> = box_style
-            .font_families
-            .iter()
-            .map(|family| match family {
-                FontFamilyEntry::Named(name) => FontFamilyRef::Named(name.as_ref()),
-                FontFamilyEntry::Generic(generic) => FontFamilyRef::Generic(*generic),
-            })
-            .collect();
+        let families = font_family_refs(&box_style.font_families);
         self.doc
             .text
             .fonts
@@ -247,14 +250,7 @@ fn resolve_form_font(doc: &WaveDoc, node: Option<NodeId>, sample: Option<char>) 
             .dom
             .with_computed_style(node_id, |cv| {
                 let box_style = extract_box_style(cv);
-                let mut families: Vec<FontFamilyRef<'_>> = box_style
-                    .font_families
-                    .iter()
-                    .map(|family| match family {
-                        FontFamilyEntry::Named(name) => FontFamilyRef::Named(name.as_ref()),
-                        FontFamilyEntry::Generic(generic) => FontFamilyRef::Generic(*generic),
-                    })
-                    .collect();
+                let mut families = font_family_refs(&box_style.font_families);
                 if !families
                     .iter()
                     .any(|family| matches!(family, FontFamilyRef::Generic(_)))

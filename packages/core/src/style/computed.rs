@@ -529,6 +529,7 @@ impl CdpComputedProp {
 /// Whether Typed OM may need the plain computed serialization in addition to
 /// CSSOM's resolved value. Most longhands are byte-for-byte identical, so
 /// serializing both for every bulk style fetch only doubles their work.
+#[inline(never)]
 fn needs_plain_computed_value(id: LonghandId) -> bool {
     matches!(
         id,
@@ -566,6 +567,7 @@ fn needs_plain_computed_value(id: LonghandId) -> bool {
     ) || computed_style_overrides(id)
 }
 
+#[inline(never)]
 fn computed_style_overrides(id: LonghandId) -> bool {
     matches!(
         id,
@@ -677,6 +679,15 @@ pub(crate) fn css_number_g6(v: f64) -> String {
     trim(format!("{v:.decimals$}"))
 }
 
+fn for_each_longhand(mut visit: impl FnMut(LonghandId)) {
+    let n = property_counts::LONGHANDS;
+    // SAFETY: LonghandId is repr(u16) with consecutive values from the
+    // generated property list that defines `LONGHANDS`.
+    for i in 0..(n as u16) {
+        visit(unsafe { std::mem::transmute::<u16, LonghandId>(i) });
+    }
+}
+
 #[wasm_bindgen]
 impl DomHandle {
     #[wasm_bindgen(js_name = "computedStylePseudo")]
@@ -754,19 +765,15 @@ impl DomHandle {
             let Some(styles) = styles else {
                 return Vec::new();
             };
-            let n = property_counts::LONGHANDS;
-            let mut out: Vec<CdpComputedProp> = Vec::with_capacity(n);
-            // SAFETY: LonghandId is repr(u16) with consecutive values from the
-            // generated property list that defines `LONGHANDS`.
-            for i in 0..(n as u16) {
-                let id: LonghandId = unsafe { std::mem::transmute::<u16, LonghandId>(i) };
+            let mut out: Vec<CdpComputedProp> = Vec::with_capacity(property_counts::LONGHANDS);
+            for_each_longhand(|id| {
                 let mut computed = needs_plain_computed_value(id).then(String::new);
                 if let Some(computed) = computed.as_mut() {
                     if styles
                         .computed_or_resolved_value(id, None, computed)
                         .is_err()
                     {
-                        continue;
+                        return;
                     }
                 }
                 let mut value = String::new();
@@ -779,7 +786,7 @@ impl DomHandle {
                     .computed_or_resolved_value(id, Some(&mut resolved_ctx), &mut value)
                     .is_err()
                 {
-                    continue;
+                    return;
                 }
                 let name = cssom_property_name(id);
                 out.push(CdpComputedProp {
@@ -788,7 +795,7 @@ impl DomHandle {
                     value,
                     unresolved: None,
                 });
-            }
+            });
             out
         }));
         Some(result.unwrap_or_default())
@@ -820,14 +827,10 @@ impl DomHandle {
                 return Vec::new();
             };
             let cx = LonghandContext::new(&doc, node, &styles);
-            let n = property_counts::LONGHANDS;
-            let mut out: Vec<CdpComputedProp> = Vec::with_capacity(n);
-            // SAFETY: LonghandId is repr(u16) with consecutive values from the
-            // generated property list that defines `LONGHANDS`.
-            for i in 0..(n as u16) {
-                let id: LonghandId = unsafe { std::mem::transmute::<u16, LonghandId>(i) };
+            let mut out: Vec<CdpComputedProp> = Vec::with_capacity(property_counts::LONGHANDS);
+            for_each_longhand(|id| {
                 out.extend(self.resolved_longhand(&doc, node, &styles, &cx, id));
-            }
+            });
             out
         }));
         Some(result.unwrap_or_default())

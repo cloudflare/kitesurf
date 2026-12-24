@@ -95,6 +95,15 @@ pub(crate) fn flat_tree_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
     Some(parent)
 }
 
+/// The fragment, current offset, and scrollable extents of a node.
+fn scroll_target(doc: &WaveDoc, node_id: NodeId) -> Option<(FragmentId, PhysicalPoint, f32, f32)> {
+    let tree = doc.layout.fragments();
+    let scroll = doc.layout.scroll();
+    let (_, max_x, _, max_y) = query::scroll_range(tree, node_id, scroll)?;
+    let frag_id = node_fragment(doc, node_id)?;
+    Some((frag_id, scroll.get(frag_id), max_x, max_y))
+}
+
 pub(crate) fn page_scroll(doc: &WaveDoc) -> PhysicalPoint {
     let view = doc.layout.view();
     let Some(root) = view.root_piece() else {
@@ -599,14 +608,7 @@ impl DomHandle {
         let node_id = self.resolve_node_id(node_id)?;
         let mut doc = self.doc.try_borrow_mut().ok()?;
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let (frag_id, current, max_x, max_y) = {
-                let tree = doc.layout.fragments();
-                let scroll = doc.layout.scroll();
-                let (_, max_x, _, max_y) = query::scroll_range(tree, node_id, scroll)?;
-                let frag_id = node_fragment(&doc, node_id)?;
-                let current = scroll.get(frag_id);
-                (frag_id, current, max_x, max_y)
-            };
+            let (frag_id, current, max_x, max_y) = scroll_target(&doc, node_id)?;
             let clamped_x = if x.is_finite() {
                 x.clamp(0.0, f64::from(max_x.max(0.0)))
             } else {
@@ -669,14 +671,7 @@ impl DomHandle {
             Err(_) => return false,
         };
         let res = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let (frag_id, current, max_x, max_y) = {
-                let tree = doc.layout.fragments();
-                let scroll = doc.layout.scroll();
-                let (_, max_x, _, max_y) = query::scroll_range(tree, node_id, scroll)?;
-                let frag_id = node_fragment(&doc, node_id)?;
-                let current = scroll.get(frag_id);
-                (frag_id, current, max_x, max_y)
-            };
+            let (frag_id, current, max_x, max_y) = scroll_target(&doc, node_id)?;
             let raw_x = if dx.is_finite() {
                 f64::from(current.x) + dx
             } else {

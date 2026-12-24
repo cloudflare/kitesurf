@@ -19,15 +19,16 @@ use kurbo::Point;
 
 use crate::paint::scene_record::{
     fx_hash_u64, FILTER_COLOR_MATRIX, FILTER_DROP_SHADOW, FILTER_GAUSSIAN_BLUR,
-    FONT_METADATA_BYTES, FONT_METADATA_HASH_BYTES, GLYPH_TEXT_RANGE_BYTES, HEADER_MAGIC, HEADER_SIZE, MAX_PATTERN_DEPTH,
-    PAINT_GRADIENT, PAINT_IMAGE, PAINT_PATTERN, PAINT_SAME_AS_PREV, PAINT_SOLID, PATH_CLOSE,
-    PATH_CURVE, PATH_END_TAG, PATH_LINE, PATH_MOVE, PATH_PREC_F32, PATH_PREC_Q3,
-    PATH_PREC_RECT_F32, PATH_PREC_RECT_Q3, PATH_QUAD, Q3_PIXELS_PER_UNIT, RES_KIND_FONT_METADATA,
-    RES_KIND_GLYPH_OUTLINE, RES_KIND_IMAGE, SCENE_RESOURCE_COUNT_BYTES, TAG_ALIASED,
-    TAG_BACKDROP_FILTER, TAG_BOX_SHADOW, TAG_FILL, TAG_GLYPH_RUN, TAG_GLYPH_RUN_COMPACT,
-    TAG_GLYPH_TEXT, TAG_LAYER_FILTER, TAG_PART, TAG_POP_LAYER, TAG_PUSH_CLIP_LAYER, TAG_PUSH_LAYER,
-    TAG_PUSH_MASK_LAYER, TAG_RECT_CLIP, TAG_SCENE_META, TAG_STROKE, TAG_TEXT_RUN, TXFORM_FULL,
-    TXFORM_IDENTITY, TXFORM_SAME_AS_PREV, TXFORM_TRANSLATE_F32, TXFORM_TRANSLATE_Q3, WIRE_VERSION,
+    FONT_METADATA_BYTES, FONT_METADATA_HASH_BYTES, GLYPH_TEXT_RANGE_BYTES, HEADER_MAGIC,
+    HEADER_SIZE, MAX_PATTERN_DEPTH, PAINT_GRADIENT, PAINT_IMAGE, PAINT_PATTERN, PAINT_SAME_AS_PREV,
+    PAINT_SOLID, PATH_CLOSE, PATH_CURVE, PATH_END_TAG, PATH_LINE, PATH_MOVE, PATH_PREC_F32,
+    PATH_PREC_Q3, PATH_PREC_RECT_F32, PATH_PREC_RECT_Q3, PATH_QUAD, Q3_PIXELS_PER_UNIT,
+    RES_KIND_FONT_METADATA, RES_KIND_GLYPH_OUTLINE, RES_KIND_IMAGE, SCENE_RESOURCE_COUNT_BYTES,
+    TAG_ALIASED, TAG_BACKDROP_FILTER, TAG_BOX_SHADOW, TAG_FILL, TAG_GLYPH_RUN,
+    TAG_GLYPH_RUN_COMPACT, TAG_GLYPH_TEXT, TAG_LAYER_FILTER, TAG_PART, TAG_POP_LAYER,
+    TAG_PUSH_CLIP_LAYER, TAG_PUSH_LAYER, TAG_PUSH_MASK_LAYER, TAG_RECT_CLIP, TAG_SCENE_META,
+    TAG_STROKE, TAG_TEXT_RUN, TXFORM_FULL, TXFORM_IDENTITY, TXFORM_SAME_AS_PREV,
+    TXFORM_TRANSLATE_F32, TXFORM_TRANSLATE_Q3, WIRE_VERSION,
 };
 
 /// Error returned when a KSC0 scene stream cannot be decoded.
@@ -355,6 +356,41 @@ pub(crate) fn affine(t: DecodedTransform) -> kurbo::Affine {
     ])
 }
 
+/// Converts decoded stroke properties to a kurbo stroke.
+#[cfg(any(
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    feature = "blitz",
+    test
+))]
+pub(crate) fn decoded_stroke(
+    width: f32,
+    miter_limit: f32,
+    cap: DecodedCap,
+    join: DecodedJoin,
+    dash_offset: f32,
+    dashes: &[f32],
+) -> kurbo::Stroke {
+    let kcap = match cap {
+        DecodedCap::Butt => kurbo::Cap::Butt,
+        DecodedCap::Round => kurbo::Cap::Round,
+        DecodedCap::Square => kurbo::Cap::Square,
+    };
+    let kjoin = match join {
+        DecodedJoin::Miter => kurbo::Join::Miter,
+        DecodedJoin::Round => kurbo::Join::Round,
+        DecodedJoin::Bevel => kurbo::Join::Bevel,
+    };
+    let mut style = kurbo::Stroke::new(f64::from(width))
+        .with_caps(kcap)
+        .with_join(kjoin)
+        .with_miter_limit(f64::from(miter_limit));
+    if !dashes.is_empty() {
+        style = style.with_dashes(f64::from(dash_offset), dashes.iter().map(|d| f64::from(*d)));
+    }
+    style
+}
+
 /// Replaces the path with the decoded elements.
 #[cfg(any(
     feature = "scene-rasterizer-wasm",
@@ -578,6 +614,36 @@ pub struct DecodedBoxShadow {
     pub kind: DecodedBoxShadowKind,
 }
 
+/// The rounded shape and kind anyrender draws for a decoded box shadow.
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
+pub(crate) fn box_shadow_geometry(
+    shadow: &DecodedBoxShadow,
+) -> (anyrender::NonUniformRoundedRect, anyrender::BoxShadowKind) {
+    use anyrender::{BoxShadowKind, NonUniformRoundedRect, NonUniformRoundedRectRadii};
+    let [x0, y0, x1, y1] = shadow.rect.map(f64::from);
+    let r = shadow.radii.map(f64::from);
+    let shape = NonUniformRoundedRect::new(
+        kurbo::Rect::new(x0, y0, x1, y1),
+        NonUniformRoundedRectRadii {
+            top_left: kurbo::Vec2::new(r[0], r[1]),
+            top_right: kurbo::Vec2::new(r[2], r[3]),
+            bottom_right: kurbo::Vec2::new(r[4], r[5]),
+            bottom_left: kurbo::Vec2::new(r[6], r[7]),
+        },
+    );
+    let kind = match shadow.kind {
+        DecodedBoxShadowKind::Outset => BoxShadowKind::Outset,
+        DecodedBoxShadowKind::OutsetUnclipped => BoxShadowKind::OutsetUnclipped,
+        DecodedBoxShadowKind::Inset => BoxShadowKind::Inset,
+    };
+    (shape, kind)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DecodedFilterEffect {
     GaussianBlur {
@@ -594,6 +660,72 @@ pub enum DecodedFilterEffect {
         rgba: [f32; 4],
         edge_mode: u8,
     },
+}
+
+/// Converts decoded filter effects into an anyrender filter chain.
+#[cfg(any(
+    feature = "blitz",
+    feature = "scene-rasterizer-wasm",
+    feature = "native-host",
+    test
+))]
+pub(crate) fn build_filter(
+    effects: &[DecodedFilterEffect],
+    bounds: kurbo::Rect,
+) -> Option<anyrender::Filter> {
+    use anyrender::filters::{EdgeMode, FilterEffect};
+    if effects.is_empty() {
+        return None;
+    }
+    let decode_edge = |mode: u8| -> EdgeMode {
+        match mode {
+            1 => EdgeMode::Wrap,
+            2 => EdgeMode::Mirror,
+            3 => EdgeMode::None,
+            _ => EdgeMode::Duplicate,
+        }
+    };
+    Some(anyrender::Filter::linear_list(
+        effects.iter().map(|effect| match *effect {
+            DecodedFilterEffect::GaussianBlur {
+                std_deviation,
+                edge_mode,
+            } => {
+                let mut e = FilterEffect::blur(std_deviation);
+                if let FilterEffect::GaussianBlur(ref mut b) = e {
+                    b.edge_mode = decode_edge(edge_mode);
+                }
+                e
+            }
+            DecodedFilterEffect::ColorMatrix { matrix } => {
+                let mut e = FilterEffect::opacity(1.0);
+                if let FilterEffect::ColorMatrix(ref mut cm) = e {
+                    cm.0 = matrix;
+                }
+                e
+            }
+            DecodedFilterEffect::DropShadow {
+                dx,
+                dy,
+                std_deviation,
+                rgba,
+                edge_mode,
+            } => {
+                let color = peniko::Color::from_rgba8(
+                    (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                );
+                let mut e = FilterEffect::drop_shadow(dx, dy, std_deviation, color);
+                if let FilterEffect::DropShadow(ref mut s) = e {
+                    s.edge_mode = decode_edge(edge_mode);
+                }
+                e
+            }
+        }),
+        bounds,
+    ))
 }
 
 pub trait SceneVisitor {
@@ -1180,12 +1312,7 @@ fn decode_op_stream(
             TAG_TEXT_RUN => {
                 let font_id = cur.read_u32()?;
                 let size = cur.read_f32()?;
-                let coord_len = cur.read_u16()? as usize;
-                coord_scratch.clear();
-                coord_scratch.reserve(coord_len);
-                for _ in 0..coord_len {
-                    coord_scratch.push(cur.read_i16()?);
-                }
+                read_coords(&mut cur, &mut coord_scratch)?;
                 let t = cur.read_transform()?;
                 let paint = cur.read_paint()?;
                 let rgba = match paint {
@@ -1272,14 +1399,19 @@ fn read_glyph_run_header(
 ) -> Result<(u32, f32, DecodedTransform), DecodeError> {
     let font_id = cur.read_u32()?;
     let size = cur.read_f32()?;
-    let coord_len = cur.read_u16()? as usize;
-    coord_scratch.clear();
-    coord_scratch.reserve(coord_len);
-    for _ in 0..coord_len {
-        coord_scratch.push(cur.read_i16()?);
-    }
+    read_coords(cur, coord_scratch)?;
     let t = cur.read_transform()?;
     Ok((font_id, size, t))
+}
+
+fn read_coords(cur: &mut Cursor<'_>, coords: &mut Vec<i16>) -> Result<(), DecodeError> {
+    let coord_len = cur.read_u16()? as usize;
+    coords.clear();
+    coords.reserve(coord_len);
+    for _ in 0..coord_len {
+        coords.push(cur.read_i16()?);
+    }
+    Ok(())
 }
 
 struct Cursor<'a> {
@@ -1315,9 +1447,14 @@ impl<'a> Cursor<'a> {
     }
     #[inline(always)]
     fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
-        self.need(n)?;
-        let s = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
+        let end = self.pos.checked_add(n).unwrap_or(usize::MAX);
+        let Some(s) = self.buf.get(self.pos..end) else {
+            return Err(DecodeError::UnexpectedEof {
+                offset: self.pos,
+                needed: n,
+            });
+        };
+        self.pos = end;
         Ok(s)
     }
     #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -1327,13 +1464,23 @@ impl<'a> Cursor<'a> {
     }
     #[inline(always)]
     fn read_le<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
-        let mut out = [0u8; N];
-        out.copy_from_slice(self.take(N)?);
-        Ok(out)
+        let Some(bytes) = self.take(N)?.first_chunk::<N>() else {
+            return Err(DecodeError::UnexpectedEof {
+                offset: self.pos,
+                needed: N,
+            });
+        };
+        Ok(*bytes)
     }
     #[inline(always)]
     fn read_u8(&mut self) -> Result<u8, DecodeError> {
-        Ok(self.take(1)?[0])
+        let Some(&byte) = self.take(1)?.first() else {
+            return Err(DecodeError::UnexpectedEof {
+                offset: self.pos,
+                needed: 1,
+            });
+        };
+        Ok(byte)
     }
     #[inline(always)]
     fn read_u16(&mut self) -> Result<u16, DecodeError> {
@@ -1938,21 +2085,20 @@ where
 
 #[inline(always)]
 fn f32_le(bytes: &[u8]) -> f32 {
-    f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    f32::from_le_bytes(bytes.first_chunk::<4>().copied().unwrap_or_default())
 }
 #[inline(always)]
 fn q3_le(bytes: &[u8]) -> f32 {
-    i16::from_le_bytes([bytes[0], bytes[1]]) as f32 * Q3_PIXELS_PER_UNIT
+    i16::from_le_bytes(bytes.first_chunk::<2>().copied().unwrap_or_default()) as f32
+        * Q3_PIXELS_PER_UNIT
 }
 #[inline(always)]
 pub(crate) fn u32_le(bytes: &[u8]) -> u32 {
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    u32::from_le_bytes(bytes.first_chunk::<4>().copied().unwrap_or_default())
 }
 #[inline(always)]
 pub(crate) fn u64_le(bytes: &[u8]) -> u64 {
-    let mut buf = [0u8; 8];
-    buf.copy_from_slice(&bytes[0..8]);
-    u64::from_le_bytes(buf)
+    u64::from_le_bytes(bytes.first_chunk::<8>().copied().unwrap_or_default())
 }
 
 type PatternMemo = (Arc<[u8]>, HashSet<u32>, HashSet<u64>);

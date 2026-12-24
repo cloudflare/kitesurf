@@ -161,7 +161,7 @@ fn apply_one(doc: &mut WaveDoc, node_handles: &NodeHandleMap, op: Op) -> Result<
             Ok(())
         }
         Op::SetTextContent { node, text } => {
-            let nid = node_handles.resolve(node).unwrap();
+            let nid = resolve_op_target(node_handles, node, "setTextContent")?;
             remove_all_children(doc, nid);
             if !text.is_empty() && can_have_children(doc, nid) {
                 let tid = doc.create_text(&text);
@@ -170,7 +170,7 @@ fn apply_one(doc: &mut WaveDoc, node_handles: &NodeHandleMap, op: Op) -> Result<
             Ok(())
         }
         Op::SetNodeText { node, text } => {
-            let nid = node_handles.resolve(node).unwrap();
+            let nid = resolve_op_target(node_handles, node, "setNodeText")?;
             doc.set_text(nid, &text);
             doc.dom.release_scratch();
             Ok(())
@@ -180,13 +180,13 @@ fn apply_one(doc: &mut WaveDoc, node_handles: &NodeHandleMap, op: Op) -> Result<
             html,
             scripting_off,
         } => {
-            let node_id = node_handles.resolve(node).unwrap();
+            let node_id = resolve_op_target(node_handles, node, "setInnerHtml")?;
             let scripting = !scripting_off && doc.scripting();
             set_inner_html_detaching(doc, node_id, &html, scripting)?;
             Ok(())
         }
         Op::AppendChildHtml { parent, html } => {
-            let parent_id = node_handles.resolve(parent).unwrap();
+            let parent_id = resolve_op_target(node_handles, parent, "appendChildHtml")?;
             let tmp = doc.create_element(local_name!("div"), NamespaceId::Html, None);
             doc.set_inner_html(tmp, &html);
             if can_have_children(doc, parent_id) {
@@ -556,6 +556,25 @@ fn is_inclusive_ancestor_node(doc: &Document, ancestor: NodeId, mut cur: NodeId)
     true
 }
 
+impl DomHandle {
+    /// Borrow the document, reject a node id whose links are gone, and mark layout dirty.
+    fn mutate_node(&self, node_id: u32, f: impl FnOnce(&mut WaveDoc, NodeId)) -> bool {
+        let Some(node_id) = self.resolve_node_id(node_id) else {
+            return false;
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(doc) => doc,
+            Err(_) => return false,
+        };
+        if doc.links(node_id).is_none() {
+            return false;
+        }
+        f(&mut doc, node_id);
+        self.layout_dirty.set(true);
+        true
+    }
+}
+
 #[wasm_bindgen]
 impl DomHandle {
     #[wasm_bindgen(js_name = "applyOps")]
@@ -608,23 +627,13 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "setAttribute")]
     pub fn set_attribute(&self, node_id: u32, name: &str, value: &str) -> bool {
-        let Some(node_id) = self.resolve_node_id(node_id) else {
-            return false;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
-        if doc.links(node_id).is_none() {
-            return false;
-        }
-        let qname = attr_name_for_key(&doc, node_id, name);
-        doc.note_svg_change(node_id);
-        doc.set_attribute_by_qname(node_id, &qname, value);
-        refresh_link_attr(&mut doc, node_id, name);
-        refresh_image_attr(&mut doc, node_id, name);
-        self.layout_dirty.set(true);
-        true
+        self.mutate_node(node_id, |doc, node_id| {
+            let qname = attr_name_for_key(doc, node_id, name);
+            doc.note_svg_change(node_id);
+            doc.set_attribute_by_qname(node_id, &qname, value);
+            refresh_link_attr(doc, node_id, name);
+            refresh_image_attr(doc, node_id, name);
+        })
     }
 
     /// Write an attribute with its real namespace. The shim calls this for
@@ -639,63 +648,33 @@ impl DomHandle {
         qualified_name: &str,
         value: &str,
     ) -> bool {
-        let Some(node_id) = self.resolve_node_id(node_id) else {
-            return false;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
-        if doc.links(node_id).is_none() {
-            return false;
-        }
-        let qname = qual_name_for(namespace_uri, qualified_name);
-        doc.note_svg_change(node_id);
-        doc.set_attribute_by_qname(node_id, &qname, value);
-        if namespace_uri.is_empty() {
-            refresh_link_attr(&mut doc, node_id, qualified_name);
-            refresh_image_attr(&mut doc, node_id, qualified_name);
-        }
-        self.layout_dirty.set(true);
-        true
+        self.mutate_node(node_id, |doc, node_id| {
+            let qname = qual_name_for(namespace_uri, qualified_name);
+            doc.note_svg_change(node_id);
+            doc.set_attribute_by_qname(node_id, &qname, value);
+            if namespace_uri.is_empty() {
+                refresh_link_attr(doc, node_id, qualified_name);
+                refresh_image_attr(doc, node_id, qualified_name);
+            }
+        })
     }
 
     #[wasm_bindgen(js_name = "removeAttribute")]
     pub fn remove_attribute(&self, node_id: u32, name: &str) -> bool {
-        let Some(node_id) = self.resolve_node_id(node_id) else {
-            return false;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
-        if doc.links(node_id).is_none() {
-            return false;
-        }
-        let qname = attr_name_for_key(&doc, node_id, name);
-        doc.note_svg_change(node_id);
-        remove_attribute_in_order(&mut doc, node_id, &qname);
-        refresh_link_attr(&mut doc, node_id, name);
-        refresh_image_attr(&mut doc, node_id, name);
-        self.layout_dirty.set(true);
-        true
+        self.mutate_node(node_id, |doc, node_id| {
+            let qname = attr_name_for_key(doc, node_id, name);
+            doc.note_svg_change(node_id);
+            remove_attribute_in_order(doc, node_id, &qname);
+            refresh_link_attr(doc, node_id, name);
+            refresh_image_attr(doc, node_id, name);
+        })
     }
 
     #[wasm_bindgen(js_name = "setSelectLabel")]
     pub fn set_select_label(&self, node_id: u32, text: Option<String>) -> bool {
-        let Some(node_id) = self.resolve_node_id(node_id) else {
-            return false;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
-        if doc.links(node_id).is_none() {
-            return false;
-        }
-        doc.set_select_label(node_id, text.as_deref());
-        self.layout_dirty.set(true);
-        true
+        self.mutate_node(node_id, |doc, node_id| {
+            doc.set_select_label(node_id, text.as_deref());
+        })
     }
 
     #[wasm_bindgen(js_name = "createElementVerbatim")]

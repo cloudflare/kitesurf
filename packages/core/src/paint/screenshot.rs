@@ -14,7 +14,10 @@ use kurbo::Shape as _;
 use wasm_bindgen::prelude::*;
 
 #[cfg(feature = "blitz")]
-use crate::paint::scene_decode::{affine, compose_from_u8, fill_bez_path, image_sampler, mix_from_u8};
+use crate::paint::scene_decode::{
+    affine, build_filter, compose_from_u8, decoded_stroke, fill_bez_path, image_sampler,
+    mix_from_u8,
+};
 
 const JPEG_444_QUALITY_THRESHOLD: u8 = 90;
 const JPEG_420_MCU_EDGE_PIXELS: u32 = 16;
@@ -372,24 +375,7 @@ impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
         paint: crate::paint::scene_decode::DecodedPaint,
         path: &[crate::paint::scene_decode::DecodedPathEl],
     ) {
-        use crate::paint::scene_decode::{DecodedCap, DecodedJoin};
-        let kcap = match cap {
-            DecodedCap::Butt => kurbo::Cap::Butt,
-            DecodedCap::Round => kurbo::Cap::Round,
-            DecodedCap::Square => kurbo::Cap::Square,
-        };
-        let kjoin = match join {
-            DecodedJoin::Miter => kurbo::Join::Miter,
-            DecodedJoin::Round => kurbo::Join::Round,
-            DecodedJoin::Bevel => kurbo::Join::Bevel,
-        };
-        let mut style = kurbo::Stroke::new(f64::from(width))
-            .with_caps(kcap)
-            .with_join(kjoin)
-            .with_miter_limit(f64::from(miter_limit));
-        if !dashes.is_empty() {
-            style = style.with_dashes(f64::from(dash_offset), dashes.iter().map(|d| f64::from(*d)));
-        }
+        let style = decoded_stroke(width, miter_limit, cap, join, dash_offset, dashes);
         fill_bez_path(&mut self.path, path);
         let t = affine(transform);
         let aa = self.take_aa();
@@ -453,19 +439,7 @@ impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
         transform: crate::paint::scene_decode::DecodedTransform,
         shadow: &crate::paint::scene_decode::DecodedBoxShadow,
     ) {
-        use crate::paint::scene_decode::DecodedBoxShadowKind;
-        use anyrender::{BoxShadowKind, NonUniformRoundedRect, NonUniformRoundedRectRadii};
-        let [x0, y0, x1, y1] = shadow.rect.map(f64::from);
-        let r = shadow.radii.map(f64::from);
-        let box_shape = NonUniformRoundedRect::new(
-            kurbo::Rect::new(x0, y0, x1, y1),
-            NonUniformRoundedRectRadii {
-                top_left: kurbo::Vec2::new(r[0], r[1]),
-                top_right: kurbo::Vec2::new(r[2], r[3]),
-                bottom_right: kurbo::Vec2::new(r[4], r[5]),
-                bottom_left: kurbo::Vec2::new(r[6], r[7]),
-            },
-        );
+        let (box_shape, kind) = crate::paint::scene_decode::box_shadow_geometry(shadow);
         let (cr, cg, cb, ca) = shadow.rgba;
         self.scene.draw_box_shadow(
             affine(transform),
@@ -474,11 +448,7 @@ impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
             f64::from(shadow.spread),
             f64::from(shadow.std_dev),
             peniko::Color::from_rgba8(cr, cg, cb, ca),
-            match shadow.kind {
-                DecodedBoxShadowKind::Outset => BoxShadowKind::Outset,
-                DecodedBoxShadowKind::OutsetUnclipped => BoxShadowKind::OutsetUnclipped,
-                DecodedBoxShadowKind::Inset => BoxShadowKind::Inset,
-            },
+            kind,
         );
     }
 
@@ -504,67 +474,6 @@ impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
     }
 
     fn on_glyph_text(&mut self, _text: &str, _glyph_ranges: &[core::ops::Range<usize>]) {}
-}
-
-#[cfg(feature = "blitz")]
-fn build_filter(
-    effects: &[crate::paint::scene_decode::DecodedFilterEffect],
-    bounds: kurbo::Rect,
-) -> Option<anyrender::Filter> {
-    use crate::paint::scene_decode::DecodedFilterEffect;
-    use anyrender::filters::{EdgeMode, FilterEffect};
-    if effects.is_empty() {
-        return None;
-    }
-    let decode_edge = |mode: u8| -> EdgeMode {
-        match mode {
-            1 => EdgeMode::Wrap,
-            2 => EdgeMode::Mirror,
-            3 => EdgeMode::None,
-            _ => EdgeMode::Duplicate,
-        }
-    };
-    Some(anyrender::Filter::linear_list(
-        effects.iter().map(|effect| match *effect {
-            DecodedFilterEffect::GaussianBlur {
-                std_deviation,
-                edge_mode,
-            } => {
-                let mut e = FilterEffect::blur(std_deviation);
-                if let FilterEffect::GaussianBlur(ref mut b) = e {
-                    b.edge_mode = decode_edge(edge_mode);
-                }
-                e
-            }
-            DecodedFilterEffect::ColorMatrix { matrix } => {
-                let mut e = FilterEffect::opacity(1.0);
-                if let FilterEffect::ColorMatrix(ref mut cm) = e {
-                    cm.0 = matrix;
-                }
-                e
-            }
-            DecodedFilterEffect::DropShadow {
-                dx,
-                dy,
-                std_deviation,
-                rgba,
-                edge_mode,
-            } => {
-                let color = peniko::Color::from_rgba8(
-                    (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8,
-                );
-                let mut e = FilterEffect::drop_shadow(dx, dy, std_deviation, color);
-                if let FilterEffect::DropShadow(ref mut s) = e {
-                    s.edge_mode = decode_edge(edge_mode);
-                }
-                e
-            }
-        }),
-        bounds,
-    ))
 }
 
 #[cfg(feature = "blitz")]

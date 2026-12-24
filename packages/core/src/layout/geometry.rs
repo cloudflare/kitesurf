@@ -223,16 +223,6 @@ pub(crate) fn doc_position(doc: &WaveDoc, node: NodeId) -> PhysicalPoint {
     }
 }
 
-pub(crate) fn layout_box_rect(doc: &WaveDoc, node: NodeId) -> Rect {
-    let pos = doc_position(doc, node);
-    let view = doc.layout.view();
-    let size = view
-        .first_piece(node)
-        .and_then(|piece| view.border_box(piece))
-        .map_or((0.0, 0.0), |rect| (rect.0.width, rect.0.height));
-    Rect::resolved(pos.x, pos.y, size.0, size.1)
-}
-
 pub(crate) fn text_node_rect(doc: &WaveDoc, node: NodeId) -> Option<Rect> {
     text_node_rect_with_scroll(doc, node, doc.layout.scroll())
 }

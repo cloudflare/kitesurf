@@ -179,16 +179,6 @@ impl TtyGrid {
     }
 
     fn draw_image(&mut self, content_hash: u64, t: &DecodedTransform, path: &[DecodedPathEl]) {
-        #[cfg(not(feature = "native-host"))]
-        use ratatui::{buffer::Buffer, layout::Rect, style::Color, widgets::Widget};
-        #[cfg(not(feature = "native-host"))]
-        use ratatui_image::Image;
-        #[cfg(not(feature = "native-host"))]
-        use ratatui_image::{
-            Resize,
-            picker::{Picker, ProtocolType},
-        };
-
         let Some((x0, y0, x1, y1)) = path_bbox(t, path) else {
             return;
         };
@@ -225,7 +215,7 @@ impl TtyGrid {
                     self.cells[row * self.cols + col].ch = ' ';
                 }
             }
-            if image_view(&img).is_none() {
+            if !image_size_ok(&img) {
                 self.mark_missing(c0, r0, c1, r1);
                 return;
             }
@@ -243,87 +233,73 @@ impl TtyGrid {
             self.images_placed += 1;
             return;
         }
-        let Some(buf_img) = image_view(&img).and_then(|v| {
-            use image::GenericImage as _;
-            let mut owned = image::RgbaImage::new(crop.2, crop.3);
-            owned.copy_from(&*crop_view(&v, crop), 0, 0).ok()?;
-            Some(owned)
-        }) else {
+        let Some(buf_img) = crop_rgba(&img, crop) else {
             self.mark_missing(c0, r0, c1, r1);
             return;
         };
-        #[cfg(feature = "native-host")]
         {
-            use image::imageops::{resize, FilterType};
-            let cols = (c1 - c0) as u32;
-            let rows = (r1 - r0) as u32;
-            let pixels = resize(&buf_img, cols, rows * 2, FilterType::Triangle);
+            let cell = (self.cell_w.max(1.0) as u16, self.cell_h.max(1.0) as u16);
+            let (cols, rows, resize) = halfblock_area(
+                buf_img.width(),
+                buf_img.height(),
+                ((c1 - c0) as u16, (r1 - r0) as u16),
+                cell,
+            );
+            let mut image = image::DynamicImage::ImageRgba8(buf_img);
+            if resize {
+                let width = u32::from(cols) * u32::from(cell.0);
+                let height = u32::from(rows) * u32::from(cell.1);
+                let fitted = image
+                    .resize(width, height, image::imageops::FilterType::Nearest)
+                    .into_rgba8();
+                let dst_stride = width as usize * 4;
+                let (src_w, src_h) = (fitted.width() as usize, fitted.height() as usize);
+                let src = fitted.as_raw();
+                let mut pixels = vec![0u8; dst_stride * height as usize];
+                for y in 0..src_h {
+                    let s = y * src_w * 4;
+                    let d = y * dst_stride;
+                    pixels[d..d + src_w * 4].copy_from_slice(&src[s..s + src_w * 4]);
+                }
+                let Some(canvas) = image::RgbaImage::from_raw(width, height, pixels) else {
+                    self.mark_missing(c0, r0, c1, r1);
+                    return;
+                };
+                image = image::DynamicImage::ImageRgba8(canvas);
+            }
+            let rgba = image
+                .resize_exact(
+                    u32::from(cols),
+                    u32::from(rows) * 2,
+                    image::imageops::FilterType::Triangle,
+                )
+                .into_rgba8();
+            let stride = cols as usize * 4;
+            let data = rgba.as_raw();
             for ry in 0..rows as usize {
                 for rx in 0..cols as usize {
-                    let upper = pixels.get_pixel(rx as u32, (ry * 2) as u32).0;
-                    let lower = pixels.get_pixel(rx as u32, (ry * 2 + 1) as u32).0;
-                    let dst = &mut self.cells[(r0 + ry) * self.cols + c0 + rx];
-                    dst.ch = if upper[..3] == lower[..3] {
+                    let top = (ry * 2) * stride + rx * 4;
+                    let Some(up) = data.get(top..top + 3) else {
+                        continue;
+                    };
+                    let Some(lo) = data.get(top + stride..top + stride + 3) else {
+                        continue;
+                    };
+                    let (mut upper, mut lower) = ([up[0], up[1], up[2]], [lo[0], lo[1], lo[2]]);
+                    let ch = if upper == lower {
                         ' '
+                    } else if luminance(lower) > luminance(upper) {
+                        std::mem::swap(&mut upper, &mut lower);
+                        '\u{2584}'
                     } else {
                         '\u{2580}'
                     };
-                    dst.fg = [upper[0], upper[1], upper[2]];
-                    dst.bg = Some([lower[0], lower[1], lower[2]]);
+                    let dst = &mut self.cells[(r0 + ry) * self.cols + c0 + rx];
+                    dst.ch = ch;
+                    dst.fg = upper;
+                    dst.bg = Some(lower);
                 }
             }
-            self.images_placed += 1;
-            #[cfg(not(feature = "native-host"))]
-            return;
-        }
-        #[cfg(not(feature = "native-host"))]
-        let area = Rect::new(0, 0, (c1 - c0) as u16, (r1 - r0) as u16);
-        #[cfg(not(feature = "native-host"))]
-        let mut picker =
-            Picker::from_fontsize((self.cell_w.max(1.0) as u16, self.cell_h.max(1.0) as u16));
-        #[cfg(not(feature = "native-host"))]
-        picker.set_protocol_type(ProtocolType::Halfblocks);
-        #[cfg(not(feature = "native-host"))]
-        let Ok(proto) = picker.new_protocol(
-            image::DynamicImage::ImageRgba8(buf_img),
-            area,
-            Resize::Fit(None),
-        ) else {
-            self.mark_missing(c0, r0, c1, r1);
-            return;
-        };
-        #[cfg(not(feature = "native-host"))]
-        let mut buf = Buffer::empty(area);
-        #[cfg(not(feature = "native-host"))]
-        Image::new(&proto).render(area, &mut buf);
-        #[cfg(not(feature = "native-host"))]
-        let rgb = |c: Color| match c {
-            Color::Rgb(r, g, b) => Some([r, g, b]),
-            _ => None,
-        };
-        #[cfg(not(feature = "native-host"))]
-        for ry in 0..area.height {
-            for rx in 0..area.width {
-                let cell = &buf[(rx, ry)];
-                let Some(ch) = cell.symbol().chars().next() else {
-                    continue;
-                };
-                let (fg, bg) = (rgb(cell.fg), rgb(cell.bg));
-                if ch == ' ' && bg.is_none() {
-                    continue;
-                }
-                let dst = &mut self.cells[(r0 + ry as usize) * self.cols + (c0 + rx as usize)];
-                dst.ch = ch;
-                if let Some(fg) = fg {
-                    dst.fg = fg;
-                }
-                if let Some(bg) = bg {
-                    dst.bg = Some(bg);
-                }
-            }
-        }
-        #[cfg(not(feature = "native-host"))]
-        {
             self.images_placed += 1;
         }
     }
@@ -1348,17 +1324,78 @@ impl TtyRenderer {
 
 type SrcRect = (u32, u32, u32, u32);
 
-type PixelView<'a> = image::ImageBuffer<image::Rgba<u8>, &'a [u8]>;
-
-fn image_view(img: &GridImage) -> Option<PixelView<'_>> {
-    image::ImageBuffer::from_raw(img.width, img.height, img.rgba.data())
+fn image_size_ok(img: &GridImage) -> bool {
+    (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        == Some(img.rgba.data().len())
 }
 
-fn crop_view<'a, 'b>(
-    view: &'a PixelView<'b>,
-    (x, y, w, h): SrcRect,
-) -> image::SubImage<&'a PixelView<'b>> {
-    image::imageops::crop_imm(view, x, y, w, h)
+fn crop_rgba(img: &GridImage, (x, y, w, h): SrcRect) -> Option<image::RgbaImage> {
+    let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+    if !image_size_ok(img) || x.checked_add(w)? > img.width as usize {
+        return None;
+    }
+    if y.checked_add(h)? > img.height as usize {
+        return None;
+    }
+    let src = img.rgba.data();
+    let src_stride = img.width as usize * 4;
+    let mut out = Vec::with_capacity(w.checked_mul(h)?.checked_mul(4)?);
+    for row in y..y + h {
+        let start = row * src_stride + x * 4;
+        out.extend_from_slice(src.get(start..start + w * 4)?);
+    }
+    image::RgbaImage::from_raw(w as u32, h as u32, out)
+}
+
+fn luminance(rgb: [u8; 3]) -> u32 {
+    2126 * u32::from(rgb[0]) + 7152 * u32::from(rgb[1]) + 722 * u32::from(rgb[2])
+}
+
+fn fit_area(width: u32, height: u32, nwidth: u32, nheight: u32) -> (u32, u32) {
+    let ratio = (nwidth as f64 / width as f64).min(nheight as f64 / height as f64);
+    let nw = ((width as f64 * ratio).round() as u64).max(1);
+    let nh = ((height as f64 * ratio).round() as u64).max(1);
+    if nw > u64::from(u16::MAX) {
+        let ratio = u16::MAX as f64 / width as f64;
+        (u32::MAX, ((height as f64 * ratio).round() as u32).max(1))
+    } else if nh > u64::from(u16::MAX) {
+        let ratio = u16::MAX as f64 / height as f64;
+        (((width as f64 * ratio).round() as u32).max(1), u32::MAX)
+    } else {
+        (nw as u32, nh as u32)
+    }
+}
+
+/// Fit cell dimensions and whether the source image needs the first resize pass.
+fn halfblock_area(iw: u32, ih: u32, area: (u16, u16), cell: (u16, u16)) -> (u16, u16, bool) {
+    let (aw, ah) = area;
+    let (fw, fh) = (f32::from(cell.0), f32::from(cell.1));
+    let desired = (
+        (iw as f32 / fw).ceil() as u16,
+        (ih as f32 / fh).ceil() as u16,
+    );
+    let exact = iw == u32::from(desired.0) * u32::from(cell.0)
+        || ih == u32::from(desired.1) * u32::from(cell.1);
+    if desired.0 <= aw && desired.1 <= ah && exact {
+        return (desired.0, desired.1, false);
+    }
+    let (pw, ph) = fit_area(
+        iw,
+        ih,
+        (u32::from(aw) * u32::from(cell.0)).min(iw),
+        (u32::from(ah) * u32::from(cell.1)).min(ih),
+    );
+    let fitted = (
+        (pw as f32 / fw).ceil() as u16,
+        (ph as f32 / fh).ceil() as u16,
+    );
+    if fitted == desired {
+        (desired.0, desired.1, false)
+    } else {
+        (fitted.0, fitted.1, true)
+    }
 }
 
 fn visible_span(len_px: u32, b0: f32, b1: f32, v0: f32, v1: f32) -> (u32, u32) {
@@ -1374,20 +1411,14 @@ fn visible_span(len_px: u32, b0: f32, b1: f32, v0: f32, v1: f32) -> (u32, u32) {
 }
 
 fn png_at(img: &GridImage, crop: SrcRect, w: u32, h: u32) -> Option<Vec<u8>> {
-    use image::GenericImageView as _;
-    let view = image_view(img)?;
-    let src = crop_view(&view, crop);
-    let filtered = u64::from(src.width()) * u64::from(h) * 16 + u64::from(w) * u64::from(h) * 4;
+    let cropped = crop_rgba(img, crop)?;
+    let filtered = u64::from(cropped.width()) * u64::from(h) * 16 + u64::from(w) * u64::from(h) * 4;
     let scaled = if filtered <= MAX_RESIZE_BYTES {
-        image::imageops::resize(&*src, w, h, image::imageops::FilterType::Triangle)
+        image::imageops::resize(&cropped, w, h, image::imageops::FilterType::Triangle)
     } else {
-        image::imageops::thumbnail(&*src, w, h)
+        image::imageops::thumbnail(&cropped, w, h)
     };
-    let mut out = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(scaled)
-        .write_to(&mut out, image::ImageFormat::Png)
-        .ok()?;
-    Some(out.into_inner())
+    crate::paint::png_fast::encode_png_rgba(scaled.as_raw(), w, h).ok()
 }
 
 fn decode_grid(scene: &[u8], cols: u32, rows: u32, cell_w: f32, cell_h: f32) -> Option<TtyGrid> {

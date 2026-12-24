@@ -853,6 +853,24 @@ fn store_iframe_image(
 
 #[wasm_bindgen]
 impl DomHandle {
+    /// Drain glyph outlines, cache resources, evict stale images, and frame the scene.
+    fn finish_recording_scene(
+        &self,
+        mut scene: RecordingScene,
+        cache: &mut HashMap<u64, Vec<u8>>,
+        fonts: &mut HashMap<u64, (peniko::Blob<u8>, u32)>,
+        images: &mut HashMap<u64, crate::paint::scene_record::ImageInfo>,
+    ) -> Vec<u8> {
+        for (hash, path_bytes) in scene.drain_glyph_outlines() {
+            cache.entry(hash).or_insert(path_bytes);
+        }
+        cache_recorded_resources(&mut scene, fonts, images);
+        if let Ok(mut recency) = self.rbi_image_recency.try_borrow_mut() {
+            recency.evict_stale(images, &scene);
+        }
+        scene.finish_framed()
+    }
+
     #[wasm_bindgen(js_name = "renderSceneClip")]
     #[allow(
         clippy::too_many_arguments,
@@ -989,14 +1007,7 @@ impl DomHandle {
             };
             doc.paint_into_recording_scene(&mut scene, clip_rect, omit_background);
             scene.set_viewport(w, h, sx, sy);
-            for (hash, path_bytes) in scene.drain_glyph_outlines() {
-                cache_ref.entry(hash).or_insert(path_bytes);
-            }
-            cache_recorded_resources(&mut scene, &mut fonts_ref, &mut images_ref);
-            if let Ok(mut recency) = self.rbi_image_recency.try_borrow_mut() {
-                recency.evict_stale(&mut images_ref, &scene);
-            }
-            scene.finish_framed()
+            self.finish_recording_scene(scene, &mut cache_ref, &mut fonts_ref, &mut images_ref)
         }));
         let auto_changed = doc.layout.set_page_scroll(entry_scroll.x, entry_scroll.y);
         if auto_changed {
@@ -1455,11 +1466,7 @@ impl DomHandle {
                 panic::resume_unwind(panic);
             }
             harvest_glyphs(&mut scene, &mut cache_ref, &mut seen_ref, &mut tables_ref);
-            cache_recorded_resources(&mut scene, &mut fonts_ref, &mut images_ref);
-            if let Ok(mut recency) = self.rbi_image_recency.try_borrow_mut() {
-                recency.evict_stale(&mut images_ref, &scene);
-            }
-            scene.finish_framed()
+            self.finish_recording_scene(scene, &mut cache_ref, &mut fonts_ref, &mut images_ref)
         }));
         let scene = result.unwrap_or_default();
         clear_full_frame_damage(&mut doc);
