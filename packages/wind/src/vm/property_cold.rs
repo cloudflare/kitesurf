@@ -462,11 +462,11 @@ pub(super) fn get_on_object(
     }
     if header.kind == ObjectKind::TypedArray
         && atom == Atom::LENGTH
-        && typed_view(vm, id).is_some_and(|view| view.kind != crate::realm::TYPED_DATA_VIEW)
+        && typed_view(vm, id).is_some_and(|view| view.kind() != crate::realm::TYPED_DATA_VIEW)
         && super::ic::typed_length_fill(vm, id)
     {
         crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
-        let length = typed_view(vm, id).map_or(0, |view| view.length);
+        let length = typed_view(vm, id).map_or(0, |view| view.length());
         return Ok(Some((Some(Value::from_number(f64::from(length))), None)));
     }
     Ok(Some((None, header.proto)))
@@ -808,7 +808,7 @@ pub fn own_enumerable_keys(
     // Typed array elements live outside the element storage walked below, and an index past
     // a shrunken or detached buffer no longer names a property.
     crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
-    let typed_length = typed_view(vm, id).map_or(0, |view| view.length);
+    let typed_length = typed_view(vm, id).map_or(0, |view| view.length());
     for index in 0..typed_length {
         if is_integer_indexed(vm, id) && typed_numeric_index_valid(vm, host, id, f64::from(index)) {
             let text = vm.heap.strings.intern_latin1(index.to_string().as_bytes());

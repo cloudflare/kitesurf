@@ -107,7 +107,7 @@ fn validate_target(
         .typed_arrays
         .get_raw(header.payload as u32)
         .ok_or_else(not_view)?;
-    let kind = TypedArrayKind::from_code(view.kind).ok_or_else(not_view)?;
+    let kind = TypedArrayKind::from_code(view.kind()).ok_or_else(not_view)?;
     if wait && !matches!(kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
         return Err(type_error(
             "Atomics wait requires Int32Array or BigInt64Array",
@@ -116,7 +116,7 @@ fn validate_target(
     if !wait && !view::atomic_integer_kind(kind) {
         return Err(not_view());
     }
-    let buffer = view.buffer.ok_or_else(not_view)?;
+    let buffer = view.buffer().ok_or_else(not_view)?;
     if vm.heap.kind_of(buffer) != ObjectKind::ArrayBuffer {
         return Err(type_error("Atomics requires an ArrayBuffer-backed view"));
     }
@@ -140,10 +140,10 @@ fn validate_target(
         return Err(type_error("cannot use Atomics on a detached buffer"));
     }
     let size = kind.elem_size() as usize;
-    let span = (view.length as usize)
+    let span = (view.length() as usize)
         .checked_mul(size)
         .ok_or_else(not_view)?;
-    let start = view.byte_offset as usize;
+    let start = view.byte_offset() as usize;
     let end = start.checked_add(span).ok_or_else(not_view)?;
     if end > view::buffer_byte_len(vm, buffer) {
         return Err(type_error("TypedArray view is out of bounds"));
@@ -155,7 +155,7 @@ fn validate_target(
         kind,
         buffer,
         offset: start,
-        length: view.length,
+        length: view.length(),
         shared: buffer_header.flags & AB_SHARED_FLAG != 0,
     })
 }

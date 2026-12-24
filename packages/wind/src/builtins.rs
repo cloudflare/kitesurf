@@ -353,10 +353,10 @@ pub(crate) fn dataview_buffer(vm: &Vm, this: Value) -> R<ObjectId> {
     let Some(view) = vm.heap.typed_arrays.get_raw(header.payload as u32).copied() else {
         return Err(err(ErrorKind::TypeError, "invalid DataView"));
     };
-    if view.kind != TYPED_DATA_VIEW {
+    if view.kind() != TYPED_DATA_VIEW {
         return Err(non_view());
     }
-    view.buffer
+    view.buffer()
         .ok_or_else(|| err(ErrorKind::TypeError, "DataView has no buffer"))
 }
 

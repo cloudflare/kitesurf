@@ -109,7 +109,7 @@ pub(crate) fn sync_view_buffer(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, view: 
         .heap
         .typed_arrays
         .get_raw(payload)
-        .and_then(|view| view.buffer)
+        .and_then(|view| view.buffer())
     {
         sync_external_buffer(vm, host, buffer);
     }
@@ -125,24 +125,24 @@ pub(super) fn sync_buffer_views(vm: &mut Vm, buf: ObjectId) {
     };
     let targets = buffer_view_targets(vm, buf);
     for (id, payload, declared, tracking, view) in targets {
-        let Some(kind) = Kind::from_code(view.kind) else {
+        let Some(kind) = Kind::from_code(view.kind()) else {
             continue;
         };
         let size = kind.elem_size();
         let oob = detached
             || if tracking {
-                view.byte_offset > buffer_len
+                view.byte_offset() > buffer_len
             } else {
-                u64::from(view.byte_offset) + u64::from(declared) * u64::from(size)
+                u64::from(view.byte_offset()) + u64::from(declared) * u64::from(size)
                     > u64::from(buffer_len)
             };
         let length = if detached {
             0
         } else if tracking {
-            if view.byte_offset > buffer_len {
+            if view.byte_offset() > buffer_len {
                 0
             } else {
-                (buffer_len - view.byte_offset) / size
+                (buffer_len - view.byte_offset()) / size
             }
         } else if oob {
             0
@@ -150,7 +150,7 @@ pub(super) fn sync_buffer_views(vm: &mut Vm, buf: ObjectId) {
             declared
         };
         if let Some(mut slot) = vm.heap.typed_arrays.get_raw_mut(payload) {
-            slot.length = length;
+            slot.set_length(length);
         }
         let mut header = vm.heap.header(id);
         if oob {
@@ -185,13 +185,13 @@ fn sync_external_views(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, buf: ObjectId)
         let Some(view) = vm.heap.typed_arrays.get_raw(payload).copied() else {
             continue;
         };
-        if view.buffer != Some(buf) {
+        if view.buffer() != Some(buf) {
             continue;
         }
         let Some(entry) = vm.heap.external.view(payload).copied() else {
             continue;
         };
-        targets.push((id, payload, entry.handle, view.kind == VIEW_KIND));
+        targets.push((id, payload, entry.handle, view.kind() == VIEW_KIND));
     }
     for (id, payload, handle, is_dv) in targets {
         let (length, oob) = match host.host_view_len(vm, handle, is_dv) {
@@ -200,14 +200,14 @@ fn sync_external_views(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, buf: ObjectId)
                     .heap
                     .typed_arrays
                     .get_raw(payload)
-                    .map_or(0, |view| view.byte_offset);
+                    .map_or(0, |view| view.byte_offset());
                 let oob = !is_dv && len == 0 && v8_offset == 0 && current_offset > 0;
                 (len, oob)
             }
             None => (0, true),
         };
         if let Some(mut slot) = vm.heap.typed_arrays.get_raw_mut(payload) {
-            slot.length = length;
+            slot.set_length(length);
         }
         let mut header = vm.heap.header(id);
         if oob {
@@ -297,10 +297,10 @@ pub fn view_parts(vm: &Vm, id: ObjectId) -> Option<ViewParts> {
     let payload = vm.heap.header(id).payload as u32;
     let view = vm.heap.typed_arrays.get_raw(payload)?;
     Some(ViewParts {
-        buffer: view.buffer?,
-        kind: view.kind,
-        byte_offset: view.byte_offset,
-        length: view.length,
+        buffer: view.buffer()?,
+        kind: view.kind(),
+        byte_offset: view.byte_offset(),
+        length: view.length(),
         tracking: view_tracking(vm, id),
     })
 }
@@ -318,7 +318,7 @@ pub fn view_info(vm: &Vm, id: ObjectId) -> Option<(u8, u32, u32)> {
     }
     let payload = vm.heap.header(id).payload as u32;
     let view = vm.heap.typed_arrays.get_raw(payload)?;
-    Some((view.kind, view.byte_offset, view.length))
+    Some((view.kind(), view.byte_offset(), view.length()))
 }
 
 /// Returns whether an external view tracks buffer length changes.
@@ -372,7 +372,7 @@ pub fn record_external_view(vm: &mut Vm, view: ObjectId, handle: HostHandle) {
         .heap
         .typed_arrays
         .get_raw(payload)
-        .and_then(|slot| slot.buffer)
+        .and_then(|slot| slot.buffer())
     else {
         return;
     };
@@ -420,9 +420,9 @@ pub(super) fn external_typed_call(
     }
     let parts = resolve_ta(vm, this).unwrap_or(parts);
     let spec = BufferViewSpec {
-        kind: parts.view.kind,
-        byte_offset: parts.view.byte_offset,
-        length: parts.view.length,
+        kind: parts.view.kind(),
+        byte_offset: parts.view.byte_offset(),
+        length: parts.view.length(),
         wind_id: id.raw(),
         tracking: parts.tracking,
     };
@@ -540,7 +540,7 @@ fn collect_heap_views(vm: &Vm, buf: ObjectId) -> Vec<ObjectId> {
                 .heap
                 .typed_arrays
                 .get_raw(payload)
-                .is_some_and(|view| view.buffer == Some(buf))
+                .is_some_and(|view| view.buffer() == Some(buf))
             {
                 views.push(id);
             }
@@ -599,7 +599,7 @@ fn collect_view_target(
     let Some(view) = vm.heap.typed_arrays.get_raw(payload).copied() else {
         return;
     };
-    if view.buffer != Some(buf) || view.kind == VIEW_KIND {
+    if view.buffer() != Some(buf) || view.kind() == VIEW_KIND {
         return;
     }
     if vm.heap.external.view(payload).is_some() {

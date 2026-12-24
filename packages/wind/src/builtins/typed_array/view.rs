@@ -211,13 +211,13 @@ pub(super) fn alloc_view_flags(
     extra_flags: u16,
 ) -> ObjectId {
     let data = vm.heap.header(buf).payload as u32;
-    let raw = vm.heap.typed_arrays.alloc_raw(TypedArrayData {
-        buffer: Some(buf),
+    let raw = vm.heap.typed_arrays.alloc_raw(TypedArrayData::new(
+        Some(buf),
         byte_offset,
         length,
         kind,
         data,
-    });
+    ));
     let mut header = ObjHeader::new(ObjectKind::TypedArray);
     header.proto = proto;
     header.payload = u64::from(raw);
@@ -345,8 +345,8 @@ fn typed_parts(vm: &Vm, this: Value) -> R<(TypedArrayData, Option<ObjectId>)> {
 pub(super) fn resolve_ta(vm: &Vm, this: Value) -> R<ResolvedView> {
     let bad = || te("TypedArray method receiver is invalid");
     let (view, proto) = typed_parts(vm, this)?;
-    let kind = Kind::from_code(view.kind).ok_or_else(bad)?;
-    let buf = view.buffer.ok_or_else(bad)?;
+    let kind = Kind::from_code(view.kind()).ok_or_else(bad)?;
+    let buf = view.buffer().ok_or_else(bad)?;
     let flags = this
         .as_object()
         .map(|id| vm.heap.header(id).flags)
@@ -420,10 +420,10 @@ pub(super) fn lock_ctor_prototype(vm: &mut Vm, ctor: Value, proto: ObjectId) {
 
 pub(super) fn resolve_dv(vm: &Vm, this: Value) -> R<(ObjectId, TypedArrayData, bool)> {
     let (view, _) = typed_parts(vm, this)?;
-    if view.kind != VIEW_KIND {
+    if view.kind() != VIEW_KIND {
         return Err(te("DataView method receiver is invalid"));
     }
-    let buf = view.buffer.ok_or_else(|| te("invalid DataView"))?;
+    let buf = view.buffer().ok_or_else(|| te("invalid DataView"))?;
     let tracking = this
         .as_object()
         .is_some_and(|id| vm.heap.header(id).flags & VIEW_TRACKING != 0);
@@ -441,15 +441,15 @@ pub(super) fn dv_bounds(
         return Err(te("detached ArrayBuffer"));
     }
     let total = buffer_byte_len(vm, buf);
-    let offset = view.byte_offset as usize;
+    let offset = view.byte_offset() as usize;
     if tracking {
         let Some(remaining) = total.checked_sub(offset) else {
             return Err(te("DataView is out of bounds"));
         };
-        view.length = u32::try_from(remaining).map_err(|_| re("DataView length is too large"))?;
+        view.set_length(u32::try_from(remaining).map_err(|_| re("DataView length is too large"))?);
         return Ok(view);
     }
-    if offset.saturating_add(view.length as usize) > total {
+    if offset.saturating_add(view.length() as usize) > total {
         return Err(te("DataView is out of bounds"));
     }
     Ok(view)
@@ -660,13 +660,13 @@ pub(super) fn alloc_ta_filled(
         let view = alloc_view(vm, buf, 0, length, kind.code(), proto);
         let value = Value::from_object(view);
         vm.root_temp(value);
-        let vd = TypedArrayData {
-            buffer: Some(buf),
-            byte_offset: 0,
+        let vd = TypedArrayData::new(
+            Some(buf),
+            0,
             length,
-            kind: kind.code(),
-            data: vm.heap.header(buf).payload as u32,
-        };
+            kind.code(),
+            vm.heap.header(buf).payload as u32,
+        );
         let mut data = buffer_mut(vm, buf)?;
         for (index, &element) in elements.iter().enumerate() {
             ops::set_elem(&mut data, &vd, index as u32, element)?;
@@ -680,9 +680,9 @@ pub(super) fn read_values(
     host: &mut dyn HostHooks<Vm>,
     parts: &ResolvedView,
 ) -> R<Vec<Value>> {
-    let mut values = reserved_vec(parts.view.length as usize)?;
+    let mut values = reserved_vec(parts.view.length() as usize)?;
     if external_buffer_handle(vm, parts.buf).is_some() {
-        for index in 0..parts.view.length {
+        for index in 0..parts.view.length() {
             let element = load_element(vm, host, parts, index)?;
             let value = element_to_value(vm, parts.kind, element)?;
             vm.root_temp(value);
@@ -690,7 +690,7 @@ pub(super) fn read_values(
         }
         return Ok(values);
     }
-    let elems = ta_elems(vm, parts, 0, parts.view.length)?;
+    let elems = ta_elems(vm, parts, 0, parts.view.length())?;
     for element in elems {
         let value = element_to_value(vm, parts.kind, element)?;
         vm.root_temp(value);
@@ -766,10 +766,10 @@ pub(crate) fn iteration_length(vm: &Vm, value: Value) -> R<Option<u64>> {
     let Some(view) = vm.heap.typed_arrays.get_raw(header.payload as u32) else {
         return Ok(None);
     };
-    if view.kind == VIEW_KIND {
+    if view.kind() == VIEW_KIND {
         return Ok(None);
     }
-    Ok(Some(u64::from(ta_checked(vm, value)?.view.length)))
+    Ok(Some(u64::from(ta_checked(vm, value)?.view.length())))
 }
 
 value_getter!(ta_buffer, |vm, _host, this| {
@@ -785,7 +785,7 @@ value_getter!(ta_byte_length, |vm, host, this| {
     let parts = resolve_ta(vm, this)?;
     let size = parts.kind.elem_size();
     let len = if ta_in_bounds(vm, &parts)? {
-        parts.view.length.saturating_mul(size)
+        parts.view.length().saturating_mul(size)
     } else {
         0
     };
@@ -796,7 +796,7 @@ value_getter!(ta_byte_offset, |vm, host, this| {
     sync_external_buffer(vm, host, parts.buf);
     let parts = resolve_ta(vm, this)?;
     let offset = if ta_in_bounds(vm, &parts)? {
-        parts.view.byte_offset
+        parts.view.byte_offset()
     } else {
         0
     };
@@ -807,7 +807,7 @@ value_getter!(ta_length, |vm, host, this| {
     sync_external_buffer(vm, host, parts.buf);
     let parts = resolve_ta(vm, this)?;
     let len = if ta_in_bounds(vm, &parts)? {
-        parts.view.length
+        parts.view.length()
     } else {
         0
     };
@@ -821,11 +821,11 @@ pub(super) fn ta_at(
     args: &[Value],
 ) -> R<Value> {
     let parts = ta_checked(vm, this)?;
-    let Some(index) = relative_index(vm, host, arg(args, 0), parts.view.length)? else {
+    let Some(index) = relative_index(vm, host, arg(args, 0), parts.view.length())? else {
         return Ok(Value::UNDEFINED);
     };
     let current = resolve_ta(vm, this)?;
-    if !ta_in_bounds(vm, &current)? || index >= current.view.length {
+    if !ta_in_bounds(vm, &current)? || index >= current.view.length() {
         return Ok(Value::UNDEFINED);
     }
     let data = buffer_ref(vm, current.buf)?;
@@ -841,7 +841,7 @@ pub(super) fn ta_slice(
     args: &[Value],
 ) -> R<Value> {
     let parts = ta_checked(vm, this)?;
-    let len = parts.view.length;
+    let len = parts.view.length();
     let start = norm_rel(vm, host, arg(args, 0), len, 0)?;
     let end = norm_rel(vm, host, arg(args, 1), len, len)?.max(start);
     let count = end - start;
@@ -861,15 +861,15 @@ pub(super) fn ta_slice(
         resolve_ta(vm, result).map_err(|_| te("species constructor returned a non-TypedArray"))?;
     let size = current.kind.elem_size() as usize;
     if current.kind == result_parts.kind
-        && current.view.length >= end
-        && result_parts.view.length >= count
+        && current.view.length() >= end
+        && result_parts.view.length() >= count
         && !buffer_ref(vm, current.buf)?.is_detached()
         && !buffer_ref(vm, result_parts.buf)?.is_detached()
     {
         let byte_len = count as usize * size;
-        let src_start = current.view.byte_offset as usize + start as usize * size;
+        let src_start = current.view.byte_offset() as usize + start as usize * size;
         let src_end = src_start + byte_len;
-        let dst_start = result_parts.view.byte_offset as usize;
+        let dst_start = result_parts.view.byte_offset() as usize;
         let copies_forward =
             current.buf == result_parts.buf && src_start < dst_start && dst_start < src_end;
         if copies_forward {
@@ -915,12 +915,12 @@ pub(super) fn ta_fill(
     if buffer_is_immutable(vm, parts.buf) {
         return Err(te("immutable ArrayBuffer"));
     }
-    let len = parts.view.length;
+    let len = parts.view.length();
     let element = value_to_element(vm, host, parts.kind, arg(args, 0))?;
     let start = norm_rel(vm, host, arg(args, 1), len, 0)?;
     let end = norm_rel(vm, host, arg(args, 2), len, len)?;
     let current = ta_checked_write(vm, this)?;
-    let end = end.min(current.view.length);
+    let end = end.min(current.view.length());
     if start >= end {
         return Ok(this);
     }
@@ -940,7 +940,7 @@ pub(super) fn ta_reverse(
     if buffer_is_immutable(vm, parts.buf) {
         return Err(te("immutable ArrayBuffer"));
     }
-    vm.charge_work(u64::from(parts.view.length))?;
+    vm.charge_work(u64::from(parts.view.length()))?;
     ops::reverse(&mut *buffer_mut(vm, parts.buf)?, &parts.view)?;
     Ok(this)
 }
@@ -963,14 +963,14 @@ pub(super) fn ta_reversed(
 ) -> R<Value> {
     let parts = ta_checked(vm, this)?;
     let size = parts.kind.elem_size() as usize;
-    let byte_len = (parts.view.length as usize)
+    let byte_len = (parts.view.length() as usize)
         .checked_mul(size)
         .ok_or_else(|| re("TypedArray length too large"))?;
     let mut bytes = copy_bytes(
         vm,
         host,
         parts.buf,
-        parts.view.byte_offset as usize,
+        parts.view.byte_offset() as usize,
         byte_len,
     )?;
     reverse_chunks(&mut bytes, size);

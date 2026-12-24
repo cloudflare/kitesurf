@@ -461,13 +461,13 @@ fn alloc_typed(
     proto: Option<ObjectId>,
 ) -> ObjectId {
     let data = vm.heap.header(buffer).payload as u32;
-    let raw = vm.heap.typed_arrays.alloc_raw(TypedArrayData {
-        buffer: Some(buffer),
+    let raw = vm.heap.typed_arrays.alloc_raw(TypedArrayData::new(
+        Some(buffer),
         byte_offset,
         length,
         kind,
         data,
-    });
+    ));
     let mut header = ObjHeader::new(ObjectKind::TypedArray);
     header.proto = proto;
     header.payload = u64::from(raw);

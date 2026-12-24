@@ -558,9 +558,9 @@ fn set_from_base64(
     let alphabet = read_alphabet(vm, host, options)?;
     let handling = read_last_chunk(vm, host, options)?;
     let parts = uint8_attached(vm, host, this)?;
-    let max_length = parts.view.length as usize;
+    let max_length = parts.view.length() as usize;
     let decoded = decode_base64(&units, alphabet, handling, max_length);
-    let start = parts.view.byte_offset as usize;
+    let start = parts.view.byte_offset() as usize;
     store_bytes(vm, host, parts.buf, start, &decoded.bytes)?;
     if decoded.failed {
         return Err(syntax_error());
@@ -576,9 +576,9 @@ fn set_from_hex(
 ) -> crate::builtins::R<Value> {
     let parts = uint8_writable(vm, host, this)?;
     let units = read_string(vm, arg(args, 0))?;
-    let max_length = parts.view.length as usize;
+    let max_length = parts.view.length() as usize;
     let decoded = decode_hex(&units, max_length);
-    let start = parts.view.byte_offset as usize;
+    let start = parts.view.byte_offset() as usize;
     store_bytes(vm, host, parts.buf, start, &decoded.bytes)?;
     if decoded.failed {
         return Err(syntax_error());

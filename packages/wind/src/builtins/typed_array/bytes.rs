@@ -77,9 +77,15 @@ pub(super) fn copy_view_as(
     kind: Kind,
 ) -> R<Vec<u8>> {
     let from = source.kind.elem_size() as usize;
-    let count = source.view.length as usize;
+    let count = source.view.length() as usize;
     let len = count.checked_mul(from).ok_or_else(|| te(OUT_OF_BOUNDS))?;
-    let bytes = copy_bytes(vm, host, source.buf, source.view.byte_offset as usize, len)?;
+    let bytes = copy_bytes(
+        vm,
+        host,
+        source.buf,
+        source.view.byte_offset() as usize,
+        len,
+    )?;
     if source.kind == kind {
         return Ok(bytes);
     }
@@ -136,7 +142,7 @@ pub(super) fn load_element(
     index: u32,
 ) -> R<TypedElement> {
     let size = view.kind.elem_size() as usize;
-    let start = view.view.byte_offset as usize + index as usize * size;
+    let start = view.view.byte_offset() as usize + index as usize * size;
     let bytes = copy_bytes(vm, host, view.buf, start, size)?;
     Ok(element_from_bits(view.kind, read_le(&bytes)))
 }
@@ -149,7 +155,7 @@ pub(super) fn store_element(
     element: TypedElement,
 ) -> R<()> {
     let size = view.kind.elem_size() as usize;
-    let start = view.view.byte_offset as usize + index as usize * size;
+    let start = view.view.byte_offset() as usize + index as usize * size;
     let mut bytes = [0u8; 8];
     write_le(&mut bytes[..size], element_to_bits(view.kind, element)?);
     store_bytes(vm, host, view.buf, start, &bytes[..size])

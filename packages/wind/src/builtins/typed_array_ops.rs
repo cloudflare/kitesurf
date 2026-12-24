@@ -115,11 +115,11 @@ pub(super) fn checked_view(buffer: &Buf, view: &View) -> Res<(TypedArrayKind, us
     if buffer.is_detached() {
         return Err(type_error(DETACHED));
     }
-    let kind = TypedArrayKind::from_code(view.kind).ok_or_else(|| type_error(INVALID_KIND))?;
+    let kind = TypedArrayKind::from_code(view.kind()).ok_or_else(|| type_error(INVALID_KIND))?;
     let size = kind.elem_size() as usize;
-    let length = view.length as usize;
+    let length = view.length() as usize;
     let byte_length = length.checked_mul(size).ok_or_else(|| type_error(OOB))?;
-    let start = view.byte_offset as usize;
+    let start = view.byte_offset() as usize;
     let end = start
         .checked_add(byte_length)
         .ok_or_else(|| type_error(OOB))?;
@@ -211,7 +211,7 @@ pub(crate) fn write_element_bytes(kind_code: u8, element: TypedElement, out: &mu
 /// Reads an in-bounds element from a view; out-of-range indices yield `None`.
 pub fn get_elem(buffer: &Buf, view: &View, index: u32) -> Res<Option<TypedElement>> {
     let (kind, offset, _) = checked_view(buffer, view)?;
-    if index >= view.length {
+    if index >= view.length() {
         return Ok(None);
     }
     let size = kind.elem_size() as usize;
@@ -224,7 +224,7 @@ pub fn get_elem(buffer: &Buf, view: &View, index: u32) -> Res<Option<TypedElemen
 /// Writes an in-bounds element; returns `false` when the index is out of range.
 pub fn set_elem(buffer: &mut Buf, view: &View, index: u32, value: TypedElement) -> Res<bool> {
     let (kind, offset, _) = checked_view(buffer, view)?;
-    if index >= view.length {
+    if index >= view.length() {
         return Ok(false);
     }
     let size = kind.elem_size() as usize;
@@ -238,8 +238,8 @@ pub fn set_elem(buffer: &mut Buf, view: &View, index: u32, value: TypedElement) 
 /// Fills elements in `[start, end)`, clamping both bounds to the view length.
 pub fn fill(buffer: &mut Buf, view: &View, start: u32, end: u32, value: TypedElement) -> Res<()> {
     let (kind, offset, _) = checked_view(buffer, view)?;
-    let start = start.min(view.length) as usize;
-    let end = end.min(view.length) as usize;
+    let start = start.min(view.length()) as usize;
+    let end = end.min(view.length()) as usize;
     if start >= end {
         return Ok(());
     }
@@ -269,7 +269,7 @@ pub fn copy_within(buffer: &mut Buf, view: &View, from: u32, to: u32, count: u32
     let to_end = to
         .checked_add(count)
         .ok_or_else(|| range_error("copyWithin overflow"))?;
-    if from_end > view.length || to_end > view.length {
+    if from_end > view.length() || to_end > view.length() {
         return Err(range_error("copyWithin range is out of bounds"));
     }
     let size = kind.elem_size() as usize;
@@ -288,7 +288,7 @@ pub fn set_from_slice(buffer: &mut Buf, view: &View, offset: u32, source: &[u8])
     if !source.len().is_multiple_of(size) {
         return Err(range_error("source length is misaligned"));
     }
-    let view_len = view.length as usize;
+    let view_len = view.length() as usize;
     let target_elem = offset as usize;
     if target_elem > view_len || source.len() / size > view_len - target_elem {
         return Err(range_error("source elements exceed the TypedArray bounds"));
@@ -303,7 +303,7 @@ pub fn set_from_slice(buffer: &mut Buf, view: &View, offset: u32, source: &[u8])
 pub fn reverse(buffer: &mut Buf, view: &View) -> Res<()> {
     let (kind, offset, _) = checked_view(buffer, view)?;
     let size = kind.elem_size() as usize;
-    let length = view.length as usize;
+    let length = view.length() as usize;
     let bytes = buffer.owned_mut().ok_or_else(|| type_error(OOB))?;
     for index in 0..length / 2 {
         let left = offset + index * size;
@@ -348,7 +348,7 @@ fn search(
     same_value_zero: bool,
 ) -> Res<Option<u32>> {
     let (kind, offset, _) = checked_view(buffer, view)?;
-    if from >= view.length {
+    if from >= view.length() {
         return Ok(None);
     }
     let bytes = buffer.owned().ok_or_else(|| type_error(OOB))?;
@@ -357,11 +357,11 @@ fn search(
             return Ok(None);
         };
         let start = offset + from as usize;
-        let end = offset + view.length as usize;
+        let end = offset + view.length() as usize;
         return Ok(memchr(byte, &bytes[start..end]).map(|rel| from + rel as u32));
     }
     let size = kind.elem_size() as usize;
-    for index in from as usize..view.length as usize {
+    for index in from as usize..view.length() as usize {
         let start = offset + index * size;
         let element = element_from_bits(kind, read_le(&bytes[start..start + size]));
         if element_equal(element, value, same_value_zero) {
@@ -379,10 +379,10 @@ fn reverse_search(
     same_value_zero: bool,
 ) -> Res<Option<u32>> {
     let (kind, offset, _) = checked_view(buffer, view)?;
-    if view.length == 0 {
+    if view.length() == 0 {
         return Ok(None);
     }
-    let last = from.min(view.length - 1);
+    let last = from.min(view.length() - 1);
     let bytes = buffer.owned().ok_or_else(|| type_error(OOB))?;
     if kind.elem_size() == 1 {
         let Some(byte) = search_byte(kind, value) else {
@@ -436,7 +436,7 @@ fn element_equal(left: TypedElement, right: TypedElement, same_value_zero: bool)
 pub fn sort_numeric(buffer: &mut Buf, view: &View) -> Res<()> {
     let (kind, offset, _) = checked_view(buffer, view)?;
     let size = kind.elem_size() as usize;
-    let length = view.length as usize;
+    let length = view.length() as usize;
     if length < 2 {
         return Ok(());
     }
@@ -598,12 +598,7 @@ mod tests {
     }
 
     fn mk(kind: K, offset: u32, length: u32) -> View {
-        View {
-            byte_offset: offset,
-            length,
-            kind: kind.code(),
-            ..View::default()
-        }
+        View::new(None, offset, length, kind.code(), 0)
     }
 
     fn n(value: f64) -> E {

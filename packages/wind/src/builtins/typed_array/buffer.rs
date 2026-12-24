@@ -116,7 +116,7 @@ pub(super) fn dv_byte_length(
     sync_external_buffer(vm, host, buf);
     let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
     let view = dv_bounds(vm, buf, view, tracking)?;
-    Ok(Value::from_number(f64::from(view.length)))
+    Ok(Value::from_number(f64::from(view.length())))
 }
 
 pub(super) fn dv_byte_offset(
@@ -129,7 +129,7 @@ pub(super) fn dv_byte_offset(
     sync_external_buffer(vm, host, buf);
     let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
     let view = dv_bounds(vm, buf, view, tracking)?;
-    Ok(Value::from_number(f64::from(view.byte_offset)))
+    Ok(Value::from_number(f64::from(view.byte_offset())))
 }
 
 const MAX_INDEX: f64 = 9_007_199_254_740_991.0;
@@ -158,7 +158,7 @@ fn dv_get(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kin
     }
     if let Some(handle) = external_buffer_handle(vm, buf) {
         let size = kind.elem_size() as usize;
-        let start = view.byte_offset as usize + offset as usize;
+        let start = view.byte_offset() as usize + offset as usize;
         if start
             .checked_add(size)
             .is_none_or(|end| end > buffer_byte_len(vm, buf))
@@ -193,7 +193,7 @@ fn dv_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], kind: Kin
     }
     if let Some(handle) = external_buffer_handle(vm, buf) {
         let size = kind.elem_size() as usize;
-        let start = view.byte_offset as usize + offset as usize;
+        let start = view.byte_offset() as usize + offset as usize;
         if start
             .checked_add(size)
             .is_none_or(|end| end > buffer_byte_len(vm, buf))
