@@ -5,7 +5,6 @@
 //! RegExp compilation with duplicate named capture group backreferences.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -634,13 +633,20 @@ fn rewrite_named_group_astral(
 
 #[optimize(size)]
 fn has_duplicate_backref(scan: &PatternScan) -> bool {
-    let mut names: HashMap<&str, usize> = HashMap::new();
+    let mut names: Vec<(&str, usize)> = Vec::new();
     for (name, _) in &scan.named {
-        *names.entry(name.as_ref()).or_default() += 1;
+        let name = name.as_ref();
+        if let Some((_, count)) = names.iter_mut().find(|(key, _)| *key == name) {
+            *count += 1;
+        } else {
+            names.push((name, 1));
+        }
     }
-    scan.backrefs
-        .iter()
-        .any(|name| names.get(name.as_str()).is_some_and(|&count| count > 1))
+    scan.backrefs.iter().any(|name| {
+        names
+            .iter()
+            .any(|(key, count)| *key == name.as_str() && *count > 1)
+    })
 }
 
 #[cfg(test)]

@@ -95,28 +95,19 @@ const DISPOSABLE_PATHS: [&[&str]; 5] = [
 
 #[cfg(feature = "local-disposable")]
 const DISPOSABLE_PRELUDE: &str = concat!(
-    r#"(function(syncKey,disposeSymbol,PromiseCtor,SuppressedErrorCtor,TypeErrorCtor){"use stri"#,
-    r#"ct";function dispose(){if(this==null)throw new TypeErrorCtor("DisposableStack.prototype."#,
-    r#"dispose called on incompatible receiver");var state=this[syncKey];if(!state){throw new T"#,
-    r#"ypeErrorCtor("DisposableStack.prototype.dispose called on incompatible receiver");}if(st"#,
-    r#"ate[0])return undefined;state[0]=true;var resources=state[1];var completion;var hasError"#,
-    r#"=false;for(var i=resources.length-1;i>=0;i--){var resource=resources[i];var method=resou"#,
-    r#"rce[1];if(method===undefined)continue;try{if(resource[2])method(resource[3]);else method"#,
-    r#".call(resource[0]);}catch(error){if(hasError)completion=new SuppressedErrorCtor(error,co"#,
-    r#"mpletion);else{hasError=true;completion=error;}}}if(hasError)throw completion;return und"#,
-    r#"efined;}function disposeAsync(resources){return new PromiseCtor(function(resolve,reject)"#,
-    r#"{var completion;var hasError=false;function record(error){if(hasError)completion=new Sup"#,
-    r#"pressedErrorCtor(error,completion);else{hasError=true;completion=error;}}function finish"#,
-    r#"(){if(hasError)reject(completion);else resolve(undefined);}function step(index){while(in"#,
-    r#"dex>=0){var resource=resources[index];var method=resource[1];index=index-1;var syncMetho"#,
-    r#"d=!resource[2]&&resource[4]===disposeSymbol;var result;if(method===undefined){result=und"#,
-    r#"efined;}else{try{if(resource[2])result=method(resource[3]);else result=method.call(resou"#,
-    r#"rce[0]);}catch(error){record(error);if(!syncMethod)continue;PromiseCtor.resolve(undefine"#,
-    r#"d).then(function(){step(index);});return;}if(syncMethod)result=undefined;}PromiseCtor.re"#,
-    r#"solve(result).then(function(){step(index);},function(error){record(error);step(index);})"#,
-    r#";return;}finish();}step(resources.length-1);});}function resolveUndefined(){return Promi"#,
-    r#"seCtor.resolve(undefined);}function rejectType(message){return PromiseCtor.reject(new Ty"#,
-    r#"peErrorCtor(message));}return[dispose,disposeAsync,resolveUndefined,rejectType];})"#
+    r#"(function(t,u,h,p,o){"use strict";var d;var x="DisposableStack.prototype.dispose called "#,
+    r#"on incompatible receiver";function dispose(){if(this==null)throw new o(x);var l=this[t];"#,
+    r#"if(!l){throw new o(x);}if(l[0])return d;l[0]=true;var j=l[1];var b;var e=false;for(var i"#,
+    r#"=j.length-1;i>=0;i--){var a=j[i];var f=a[1];if(f===d)continue;try{if(a[2])f(a[3]);else f"#,
+    r#".call(a[0]);}catch(c){if(e)b=new p(c,b);else{e=true;b=c;}}}if(e)throw b;return d;}functi"#,
+    r#"on disposeAsync(j){return new h(function(m,q){var b;var e=false;function r(c){if(e)b=new"#,
+    r#" p(c,b);else{e=true;b=c;}}function v(){if(e)q(b);else m(d);}function n(g){while(g>=0){va"#,
+    r#"r a=j[g];var f=a[1];g=g-1;var s=!a[2]&&a[4]===u;var k;if(f===d){k=d;}else{try{if(a[2])k="#,
+    r#"f(a[3]);else k=f.call(a[0]);}catch(c){r(c);if(!s)continue;h.resolve(d).then(function(){n"#,
+    r#"(g);});return;}if(s)k=d;}h.resolve(k).then(function(){n(g);},function(c){r(c);n(g);});re"#,
+    r#"turn;}v();}n(j.length-1);});}function resolveUndefined(){return h.resolve(d);}function r"#,
+    r#"ejectType(w){return h.reject(new o(w));}return[dispose,disposeAsync,resolveUndefined,rej"#,
+    r#"ectType];})"#
 );
 
 #[cfg(feature = "local-disposable")]

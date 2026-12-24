@@ -4,7 +4,6 @@
 
 //! Small backtracking engine used when duplicate named groups need dynamic backrefs.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::super::regexp_cache::{RegExpMatch, is_line_terminator_unit, make_match};
@@ -104,12 +103,14 @@ impl OwnRegex {
         if parser.pos != units.len() {
             return Ok(None);
         }
-        let mut lookup: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut lookup: Vec<(&str, Vec<usize>)> = Vec::new();
         for (name, index) in &parser.named {
-            lookup
-                .entry(name.as_ref())
-                .or_default()
-                .push(*index as usize);
+            let name = name.as_ref();
+            if let Some((_, groups)) = lookup.iter_mut().find(|(key, _)| *key == name) {
+                groups.push(*index as usize);
+            } else {
+                lookup.push((name, vec![*index as usize]));
+            }
         }
         let mut compiler = Compiler {
             insts: Vec::new(),
@@ -590,7 +591,7 @@ impl Compiler {
         Some(())
     }
 
-    fn emit(&mut self, node: &Node, lookup: &HashMap<&str, Vec<usize>>) -> Option<()> {
+    fn emit(&mut self, node: &Node, lookup: &[(&str, Vec<usize>)]) -> Option<()> {
         let Ok(_guard) = crate::nesting::guard() else {
             self.nesting_limit = true;
             return None;
@@ -674,8 +675,12 @@ impl Compiler {
                 }
             }
             Node::Backref(name) => {
-                let groups = lookup.get(name.as_str())?;
-                self.push(Inst::Backref(groups.clone()))?;
+                let groups = lookup
+                    .iter()
+                    .find(|(key, _)| *key == name.as_str())?
+                    .1
+                    .clone();
+                self.push(Inst::Backref(groups))?;
             }
         }
         Some(())

@@ -23,9 +23,11 @@ impl ChunkArena {
     #[cfg(test)]
     pub(crate) fn visit_marked_constants(&self, visit: &mut impl FnMut(Value)) {
         let new = self.recent.iter().chain(&self.renewed).copied();
-        let new: rustc_hash::FxHashSet<ChunkId> = new.collect();
+        let mut new: Vec<ChunkId> = new.collect();
+        new.sort_unstable();
+        new.dedup();
         for id in (0..self.len()).map(ChunkId::from_index) {
-            let chunk = self.get(id).filter(|_| !new.contains(&id));
+            let chunk = self.get(id).filter(|_| new.binary_search(&id).is_err());
             let constants = chunk.map_or(&[][..], |chunk| chunk.constants());
             constants.iter().for_each(|&value| visit(value));
         }

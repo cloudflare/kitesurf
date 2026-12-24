@@ -6,8 +6,6 @@
 
 use std::sync::Arc;
 
-use rustc_hash::FxHashSet;
-
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
     ChunkArena, ChunkBody, ChunkFlags, Opcode, UpvalueDesc, encode_abx, trim_list,
@@ -316,7 +314,14 @@ impl LazyStore {
     /// Returns approximate retained bytes and live counts for measurement.
     pub fn mem_stats(&self) -> LazyMemStats {
         let mut stats = LazyMemStats::default();
-        let mut seen: FxHashSet<usize> = FxHashSet::default();
+        let mut snapshots: Vec<&LazyCompilerSnapshot> = self
+            .entries
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.span.context.compiler.as_deref())
+            .collect();
+        snapshots.sort_unstable_by_key(|snapshot| *snapshot as *const LazyCompilerSnapshot);
+        snapshots.dedup_by_key(|snapshot| *snapshot as *const LazyCompilerSnapshot);
         for script in self.scripts.iter().flatten() {
             if script.live > 0 {
                 stats.script_bytes += script.source.len() as u64;
@@ -329,12 +334,10 @@ impl LazyStore {
                 + entry.plan.descs.capacity() * 4
                 + entry.span.context.privates.capacity() * 4)
                 as u64;
-            if let Some(snapshot) = &entry.span.context.compiler
-                && seen.insert(Arc::as_ptr(snapshot) as usize)
-            {
-                stats.snapshot_count += 1;
-                stats.snapshot_bytes += snapshot_bytes(snapshot);
-            }
+        }
+        for snapshot in snapshots {
+            stats.snapshot_count += 1;
+            stats.snapshot_bytes += snapshot_bytes(snapshot);
         }
         stats
     }
