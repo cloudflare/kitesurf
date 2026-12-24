@@ -16,6 +16,7 @@ use super::plain::{AtomicSpec, Lines, Piece};
 pub(super) use super::quick_boxes::{Boxes, FloatBand};
 use super::quick_boxes::{AtomicEvent, AtomicItem, AtomicOut};
 use super::spacing_trim::{punct_class, trimmed_mark, Punct, Trimmed};
+use super::super::baseline::AlignGroup;
 use super::*;
 use crate::style_extract::{LineBreakStrictnessMode, WordBreak};
 mod quick_rtl;
@@ -202,9 +203,12 @@ pub(crate) struct WordWidths {
     /// Segmented items of paragraphs already seen, keyed by everything that shapes them.
     para_items: ParaItems,
     para_variants: Vec<ParaVariant>,
+    para_align: Vec<AlignGroup>,
     para_rare: Vec<RareItem>,
     para_atomics: Vec<AtomicItem>,
     para_map: FxHashMap<u64, ParaRange>,
+    /// Paragraph items by the identity of inputs that do not depend on the width.
+    para_id: FxHashMap<u64, ParaEntry>,
     pub(super) evicted: u32,
 }
 
@@ -313,8 +317,10 @@ impl WordWidths {
     fn para_bytes(&self) -> usize {
         self.para_items.len() * 10
             + self.para_variants.len() * std::mem::size_of::<ParaVariant>()
+            + self.para_align.len() * std::mem::size_of::<AlignGroup>()
             + self.para_rare.len() * std::mem::size_of::<RareItem>()
             + self.para_atomics.len() * std::mem::size_of::<AtomicItem>()
+            + (self.para_map.len() + self.para_id.len()) * 32
     }
 
     /// The segmented items of the paragraph with this key, when they were kept.
@@ -323,13 +329,21 @@ impl WordWidths {
     }
 
     /// Keep the segmented items of a paragraph while the budget holds.
-    fn para_put(&mut self, key: u64, items: &[QItem], rare: &[RareItem], atomics: &[AtomicItem]) {
-        if self.para_map.contains_key(&key) {
-            return;
+    fn para_put(
+        &mut self,
+        key: u64,
+        items: &[QItem],
+        rare: &[RareItem],
+        atomics: &[AtomicItem],
+        groups: &[AlignGroup],
+    ) -> Option<ParaRange> {
+        if let Some(range) = self.para_map.get(&key) {
+            return Some(*range);
         }
         let mark = (
             self.para_items.len(),
             self.para_variants.len(),
+            self.para_align.len(),
             self.para_rare.len(),
             self.para_atomics.len(),
         );
@@ -356,7 +370,7 @@ impl WordWidths {
             if variant > 255 {
                 self.para_items.truncate(mark.0);
                 self.para_variants.truncate(mark.1);
-                return;
+                return None;
             }
             let meta = kind_code(item.kind)
                 | (u8::from(item.visible) << 3)
@@ -369,7 +383,7 @@ impl WordWidths {
         if self.para_bytes() > MAX_PARA_BYTES {
             self.para_items.truncate(mark.0);
             self.para_variants.truncate(mark.1);
-            return;
+            return None;
         }
         let range = ParaRange {
             items: (mark.0 as u32, items.len() as u32),
@@ -377,12 +391,15 @@ impl WordWidths {
                 variant_start as u32,
                 (self.para_variants.len() - variant_start) as u32,
             ),
-            rare: (mark.2 as u32, rare.len() as u32),
-            atomics: (mark.3 as u32, atomics.len() as u32),
+            align: (mark.2 as u32, groups.len() as u32),
+            rare: (mark.3 as u32, rare.len() as u32),
+            atomics: (mark.4 as u32, atomics.len() as u32),
         };
+        self.para_align.extend_from_slice(groups);
         self.para_rare.extend_from_slice(rare);
         self.para_atomics.extend_from_slice(atomics);
         self.para_map.insert(key, range);
+        Some(range)
     }
 }
 
@@ -406,6 +423,8 @@ pub(super) struct QuickStyle {
     pub(super) shape_key: u64,
     /// Hash of the style fields that `segment_events` reads, for the paragraph item cache.
     key: u64,
+    /// Hash of every field of the style that affects layout, for the width-change cache.
+    style_hash: u64,
     /// Rounded font metrics of the font that the style resolves with no text.
     ascent: f32,
     descent: f32,
@@ -553,7 +572,7 @@ pub(super) enum Event {
 }
 
 /// Bytes of segmented items that a width change keeps for reuse.
-const MAX_PARA_BYTES: usize = 3 << 20;
+const MAX_PARA_BYTES: usize = 6 << 20;
 
 /// Items of one paragraph in a fixed chunk, so the store never doubles and copies nothing.
 const PARA_CHUNK: usize = 1024;
@@ -633,8 +652,22 @@ struct ParaVariant {
 struct ParaRange {
     items: (u32, u32),
     variants: (u32, u32),
+    align: (u32, u32),
     rare: (u32, u32),
     atomics: (u32, u32),
+}
+
+/// Bits of the paragraph flags kept beside the items of a cached paragraph.
+const PARA_RARE: u8 = 1;
+const PARA_PUNCT: u8 = 2;
+const PARA_CJK: u8 = 4;
+const PARA_RTL: u8 = 8;
+
+/// Where a paragraph's cached items sit, with the quick flags of its events.
+#[derive(Clone, Copy, Debug)]
+struct ParaEntry {
+    range: ParaRange,
+    flags: u8,
 }
 
 fn kind_code(kind: Kind) -> u8 {
@@ -685,6 +718,8 @@ pub(super) struct Quick {
     has_punct: bool,
     saved: Vec<QItem>,
     saved_map: FxHashMap<(usize, u64), (u32, u32)>,
+    /// Where the items of the last segmented paragraph were stored.
+    last_para: Option<ParaRange>,
     shaped: ShapedBuffer,
     stack: Vec<Frame>,
     children: Vec<NodeId>,
@@ -730,6 +765,7 @@ impl Quick {
             atomic_events: Vec::new(),
             saved: Vec::new(),
             saved_map: FxHashMap::default(),
+            last_para: None,
             shaped: ShapedBuffer::default(),
             stack: Vec::new(),
             children: Vec::new(),
@@ -849,6 +885,7 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
             font_key: 0,
             shape_key: 0,
             key: 0,
+            style_hash: 0,
             ascent: 0.0,
             descent: 0.0,
             x_height: 0.0,
@@ -923,6 +960,7 @@ fn build_style(style: &BoxStyle, fonts: &FontRegistry, ok: bool) -> QuickStyle {
         font_key,
         shape_key,
         key,
+        style_hash: style.hash64(),
         ascent: metrics.ascent,
         descent: metrics.descent,
         x_height: metrics.x_height,
@@ -1395,6 +1433,24 @@ fn para_key(
             }
         }
     }
+    let key = hash.finish();
+    if key == 0 {
+        1
+    } else {
+        key
+    }
+}
+
+/// Identity of a paragraph's inputs that stay the same when only the width changes.
+fn para_ident(doc: &Document, style_hash: u64, nodes: &[NodeId], fonts: &FontRegistry) -> u64 {
+    use std::hash::Hasher;
+    let mut hash = rustc_hash::FxHasher::default();
+    hash.write_usize(doc as *const Document as usize);
+    hash.write_u32(doc.style_epoch());
+    hash.write_u32(doc.style_text_epoch());
+    hash.write_u32(fonts.generation());
+    hash.write_u64(style_hash);
+    hash.write_u64(nodes_key(nodes));
     let key = hash.finish();
     if key == 0 {
         1
@@ -2439,6 +2495,86 @@ pub(super) fn transform_segment<'a>(
     }
 }
 
+/// Copy the items of a cached paragraph range into the working buffers.
+fn load_para_items(quick: &mut Quick, range: ParaRange) -> bool {
+    let (items_start, items_len) = (range.items.0 as usize, range.items.1 as usize);
+    let (variants_start, variants_len) = (range.variants.0 as usize, range.variants.1 as usize);
+    let (rare_start, rare_len) = (range.rare.0 as usize, range.rare.1 as usize);
+    let (atomics_start, atomics_len) = (range.atomics.0 as usize, range.atomics.1 as usize);
+    let kinds = quick
+        .table
+        .para_variants
+        .get(variants_start..variants_start + variants_len);
+    let rare = quick.table.para_rare.get(rare_start..rare_start + rare_len);
+    let atomics = quick
+        .table
+        .para_atomics
+        .get(atomics_start..atomics_start + atomics_len);
+    let items_fit = quick.table.para_items.fits(items_start, items_len);
+    let (true, Some(kinds), Some(rare), Some(atomics)) = (items_fit, kinds, rare, atomics) else {
+        return false;
+    };
+    quick.items.clear();
+    quick.items.reserve(items_len);
+    let mut done = 0usize;
+    while done < items_len {
+        let Some((chunk, from, count)) = quick
+            .table
+            .para_items
+            .run(items_start + done, items_len - done)
+        else {
+            break;
+        };
+        for at in from..from + count {
+            let meta = chunk.meta[at];
+            let variant = &kinds[chunk.variant[at] as usize];
+            let trailing = chunk.trail[at];
+            quick.items.push(QItem {
+                kind: kind_from_code(meta & 7),
+                width: chunk.width[at],
+                trailing,
+                kept_space: if meta & 64 != 0 { trailing } else { 0.0 },
+                visible: meta & 8 != 0,
+                break_after: meta & 16 != 0,
+                flags: (meta >> 5) & 1,
+                base: BaselineShift::from_bits(variant.shift, variant.group),
+                over: f32::from_bits(variant.over),
+                under: f32::from_bits(variant.under),
+                line_height: f32::from_bits(variant.line_height),
+            });
+        }
+        done += count;
+    }
+    quick.rare.clear();
+    quick.rare.extend_from_slice(rare);
+    quick.atomics.clear();
+    quick.atomics.extend_from_slice(atomics);
+    true
+}
+
+/// Load a cached paragraph by identity: its items, alignment groups and event flags.
+fn load_para_entry(quick: &mut Quick, entry: ParaEntry) -> bool {
+    let (start, len) = (entry.range.align.0 as usize, entry.range.align.1 as usize);
+    let end = match start.checked_add(len) {
+        Some(end) if end <= quick.table.para_align.len() => end,
+        _ => return false,
+    };
+    if !load_para_items(quick, entry.range) {
+        return false;
+    }
+    let groups = &quick.table.para_align[start..end];
+    quick.alignment.clear();
+    quick.alignment.restore(groups);
+    quick.rare_para = entry.flags & PARA_RARE != 0;
+    quick.punct_para = entry.flags & PARA_PUNCT != 0;
+    quick.cjk_para = entry.flags & PARA_CJK != 0;
+    quick.text_rtl = entry.flags & PARA_RTL != 0;
+    if quick.cjk_para {
+        quick_cjk::trim_reset(quick);
+    }
+    true
+}
+
 pub(super) fn segment_events(
     quick: &mut Quick,
     text: &mut TextContext,
@@ -2449,57 +2585,10 @@ pub(super) fn segment_events(
     base_rtl: bool,
 ) -> Result<(), u8> {
     let key = para_key(quick, text, boxes, flow, events, base_rtl);
+    quick.last_para = None;
     if let Some(range) = quick.table.para_get(key) {
-        let (items_start, items_len) = (range.items.0 as usize, range.items.1 as usize);
-        let (variants_start, variants_len) = (range.variants.0 as usize, range.variants.1 as usize);
-        let (rare_start, rare_len) = (range.rare.0 as usize, range.rare.1 as usize);
-        let (atomics_start, atomics_len) = (range.atomics.0 as usize, range.atomics.1 as usize);
-        let kinds = quick
-            .table
-            .para_variants
-            .get(variants_start..variants_start + variants_len);
-        let rare = quick.table.para_rare.get(rare_start..rare_start + rare_len);
-        let atomics = quick
-            .table
-            .para_atomics
-            .get(atomics_start..atomics_start + atomics_len);
-        let items_fit = quick.table.para_items.fits(items_start, items_len);
-        if let (true, Some(kinds), Some(rare), Some(atomics)) = (items_fit, kinds, rare, atomics) {
-            quick.items.clear();
-            quick.items.reserve(items_len);
-            let mut done = 0usize;
-            while done < items_len {
-                let Some((chunk, from, count)) = quick
-                    .table
-                    .para_items
-                    .run(items_start + done, items_len - done)
-                else {
-                    break;
-                };
-                for at in from..from + count {
-                    let meta = chunk.meta[at];
-                    let variant = &kinds[chunk.variant[at] as usize];
-                    let trailing = chunk.trail[at];
-                    quick.items.push(QItem {
-                        kind: kind_from_code(meta & 7),
-                        width: chunk.width[at],
-                        trailing,
-                        kept_space: if meta & 64 != 0 { trailing } else { 0.0 },
-                        visible: meta & 8 != 0,
-                        break_after: meta & 16 != 0,
-                        flags: (meta >> 5) & 1,
-                        base: BaselineShift::from_bits(variant.shift, variant.group),
-                        over: f32::from_bits(variant.over),
-                        under: f32::from_bits(variant.under),
-                        line_height: f32::from_bits(variant.line_height),
-                    });
-                }
-                done += count;
-            }
-            quick.rare.clear();
-            quick.rare.extend_from_slice(rare);
-            quick.atomics.clear();
-            quick.atomics.extend_from_slice(atomics);
+        if load_para_items(quick, range) {
+            quick.last_para = Some(range);
             if quick.cjk_para {
                 quick_cjk::trim_reset(quick);
             }
@@ -2524,7 +2613,7 @@ pub(super) fn segment_events(
     quick.scratch = scratch;
     quick.bidi = bidi;
     if result.is_ok() {
-        store_para_items(quick, key);
+        quick.last_para = store_para_items(quick, key);
     }
     result
 }
@@ -2532,10 +2621,11 @@ pub(super) fn segment_events(
 /// Keep the segmented items of a paragraph in the table, out of the lookup path.
 #[cold]
 #[inline(never)]
-fn store_para_items(quick: &mut Quick, key: u64) {
+fn store_para_items(quick: &mut Quick, key: u64) -> Option<ParaRange> {
+    let groups = quick.alignment.groups();
     quick
         .table
-        .para_put(key, &quick.items, &quick.rare, &quick.atomics);
+        .para_put(key, &quick.items, &quick.rare, &quick.atomics, groups)
 }
 
 fn trim_segment(segment: &str, keep: bool, wrap: bool, break_spaces: bool) -> usize {
@@ -3709,10 +3799,23 @@ pub(super) fn line_from_items(
     block_qs: u32,
     inline: f32,
 ) -> Lines {
+    break_para(quick, style, block_qs, inline, None, None)
+}
+
+/// Break the current items into lines with the block style's metrics.
+fn break_para(
+    quick: &mut Quick,
+    style: &BoxStyle,
+    block_qs: u32,
+    inline: f32,
+    floats: Option<FloatBand<'_>>,
+    out: Option<Boxes<'_>>,
+) -> Lines {
     let Quick {
         items,
-        style_list,
+        atomics,
         alignment,
+        style_list,
         ..
     } = quick;
     let (extents, indent) = {
@@ -3726,9 +3829,14 @@ pub(super) fn line_from_items(
         )
     };
     let strut_height = extents.line_height.max(0.0);
+    let atoms = out.map(|out| AtomicOut {
+        items: atomics.as_slice(),
+        positions: out.positions,
+        origin: out.origin,
+    });
     break_lines(
         alignment,
-        items,
+        items.as_slice(),
         style,
         inline,
         indent,
@@ -3738,8 +3846,8 @@ pub(super) fn line_from_items(
         extents.over,
         extents.under,
         extents.line_height,
-        None,
-        None,
+        floats,
+        atoms,
         style.line_height.is_some(),
     )
 }
@@ -3912,20 +4020,6 @@ pub(super) fn find(
             return None;
         }
     };
-    let text_qs = match ensure_style(
-        quick,
-        boxes,
-        style_addr | 1,
-        |_| text_style,
-        &text.fonts,
-        R_INLINE_STYLE,
-    ) {
-        Ok(index) => index,
-        Err(reason) => {
-            quick.fail(doc, nodes, reason);
-            return None;
-        }
-    };
     let saved = (style.display == DisplayMode::TableCell && floats.is_none())
         .then(|| {
             quick
@@ -3969,6 +4063,44 @@ pub(super) fn find(
             style.line_height.is_some(),
         ));
     }
+    let cacheable = pieces.is_empty() && atomics.is_empty();
+    let dirty = cacheable
+        && nodes
+            .iter()
+            .any(|&node| doc.is_layout_dirty(node) || doc.has_dirty_layout_descendants(node));
+    let ident = para_ident(
+        doc,
+        quick.style_list[block_qs as usize].style_hash,
+        nodes,
+        &text.fonts,
+    );
+    if !cacheable || dirty {
+        quick.table.para_id.remove(&ident);
+    } else if let Some(entry) = quick.table.para_id.get(&ident).copied() {
+        if load_para_entry(quick, entry) {
+            if overflow_refused(quick, style, inline) {
+                quick.fail(doc, nodes, R_OVERFLOW);
+                return None;
+            }
+            quick.quick_paragraphs += 1;
+            return Some(break_para(quick, style, block_qs, inline, floats, None));
+        }
+        quick.table.para_id.remove(&ident);
+    }
+    let text_qs = match ensure_style(
+        quick,
+        boxes,
+        style_addr | 1,
+        |_| text_style,
+        &text.fonts,
+        R_INLINE_STYLE,
+    ) {
+        Ok(index) => index,
+        Err(reason) => {
+            quick.fail(doc, nodes, reason);
+            return None;
+        }
+    };
     let mut flow = std::mem::take(&mut quick.flow);
     let mut events = std::mem::take(&mut quick.events);
     let mut breaks = std::mem::take(&mut quick.breaks);
@@ -3991,6 +4123,7 @@ pub(super) fn find(
             quick.flow = flow;
             quick.events = events;
             quick.breaks = breaks;
+            quick.table.para_id.remove(&ident);
             quick.fail(doc, nodes, reason);
             return None;
         }
@@ -4007,6 +4140,7 @@ pub(super) fn find(
         quick.flow = flow;
         quick.events = events;
         quick.breaks = breaks;
+        quick.table.para_id.remove(&ident);
         quick.fail(doc, nodes, reason);
         return None;
     }
@@ -4019,39 +4153,24 @@ pub(super) fn find(
     }
     quick.quick_paragraphs += 1;
     quick.quick_bytes += bytes;
-    let (extents, indent) = {
-        let qs = &quick.style_list[block_qs as usize];
-        (
-            qs.extents,
-            match style.text_indent {
-                LengthPct::Px(px) => px,
-                _ => 0.0,
-            },
-        )
-    };
-    let strut_height = extents.line_height.max(0.0);
-    let atoms = out.map(|out| AtomicOut {
-        items: &quick.atomics,
-        positions: out.positions,
-        origin: out.origin,
-    });
-    let lines = break_lines(
-        &mut quick.alignment,
-        &quick.items,
-        style,
-        inline,
-        indent,
-        strut_height,
-        style.white_space.allows_wrap(),
-        style.overflow_wrap != OverflowWrap::Normal,
-        extents.over,
-        extents.under,
-        extents.line_height,
-        floats,
-        atoms,
-        style.line_height.is_some(),
-    );
-    Some(lines)
+    if cacheable {
+        match quick.last_para {
+            Some(range) => {
+                let flags = u8::from(quick.rare_para) * PARA_RARE
+                    | u8::from(quick.punct_para) * PARA_PUNCT
+                    | u8::from(quick.cjk_para) * PARA_CJK
+                    | u8::from(quick.text_rtl) * PARA_RTL;
+                quick
+                    .table
+                    .para_id
+                    .insert(ident, ParaEntry { range, flags });
+            }
+            None => {
+                quick.table.para_id.remove(&ident);
+            }
+        }
+    }
+    Some(break_para(quick, style, block_qs, inline, floats, out))
 }
 
 /// Shaping parameters for a pair check at a text edge, without glyphs.
