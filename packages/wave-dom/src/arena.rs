@@ -67,7 +67,6 @@ impl<T> ChunkStore<T> {
     fn push(&mut self, value: T) -> u32 {
         let index =
             u32::try_from(self.slots_allocated).expect("ChunkStore slot index space is exhausted");
-        let chunk_index = self.slots_allocated >> Self::CHUNK_SHIFT;
         let offset = self.slots_allocated & Self::CHUNK_MASK;
         if offset == 0 {
             let capacity = if self.chunks.is_empty() {
@@ -78,10 +77,12 @@ impl<T> ChunkStore<T> {
             };
             self.chunks.push(Vec::with_capacity(capacity));
         }
-        let chunk = &mut self.chunks[chunk_index];
+        let Some(chunk) = self.chunks.last_mut() else {
+            unreachable!("ChunkStore always has a chunk after the offset-0 push");
+        };
         debug_assert!(chunk.len() < Self::CHUNK_LEN);
-        if chunk_index == 0 && chunk.len() == chunk.capacity() && chunk.len() < Self::CHUNK_LEN {
-            // Grow fourfold so the first chunk reaches its full size in fewer moves and copies.
+        if chunk.len() == chunk.capacity() {
+            // Only the progressive first chunk is below full size when it fills up.
             let target = chunk.capacity().saturating_mul(4).min(Self::CHUNK_LEN);
             chunk.reserve_exact(target - chunk.len());
         }

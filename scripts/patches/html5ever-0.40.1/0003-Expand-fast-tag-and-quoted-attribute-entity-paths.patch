@@ -1,4 +1,4 @@
-From b8fa5ac347a30f56b6deb2a954aa2a6b2b7eb2e8 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: bpereira <bpereira@cloudflare.com>
 Date: Wed, 16 Dec 2026 18:25:04 +0000
 Subject: [PATCH] Expand fast-tag and quoted-attribute entity paths
@@ -20,7 +20,6 @@ sites to cut code size and register spills in the hot tag fast path.
 
 Signed-off-by: bpereira <bpereira@cloudflare.com>
 
-
 Extend the slice fast path to pre, listing, table, table sections, caption,
 input, hr, button, select, applet, marquee, object and head metadata without
 encoding attributes, add the matching table end-tag fast paths, keep the
@@ -28,11 +27,11 @@ tokenizer attribute scratch buffer on discard, and truncate the formatting
 attribute arena when a lazy entry is popped from its tail.
 ---
  src/tokenizer/interface.rs |   19 +
- src/tokenizer/mod.rs       | 1775 ++++++++++++++++++++++++------------
+ src/tokenizer/mod.rs       | 1778 +++++++++++++++++++++++-------------
  src/tree_builder/mod.rs    |  534 ++++++++---
  src/tree_builder/rules.rs  |  487 +++++-----
  src/tree_builder/types.rs  |   73 +-
- 5 files changed, 1897 insertions(+), 991 deletions(-)
+ 5 files changed, 1894 insertions(+), 997 deletions(-)
 
 diff --git a/src/tokenizer/interface.rs b/src/tokenizer/interface.rs
 index 7d6bf64..8c329c6 100644
@@ -61,17 +60,17 @@ index 7d6bf64..8c329c6 100644
 +        }
 +        return true;
 +    }
- 
+
      let mut a = a.to_vec();
      let mut b = b.to_vec();
 diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
-index 236569e..9c30b74 100644
+index 236569e..712764a 100644
 --- a/src/tokenizer/mod.rs
 +++ b/src/tokenizer/mod.rs
 @@ -56,6 +56,20 @@ enum FastTagOutcome {
      Tag(Tag, usize, u64),
  }
- 
+
 +#[cfg(any(
 +    target_arch = "x86",
 +    target_arch = "x86_64",
@@ -91,12 +90,12 @@ index 236569e..9c30b74 100644
      /// The tokenizer should be re-invoked immediately.
 @@ -201,7 +215,7 @@ pub struct Tokenizer<Sink> {
      fast_attr_spans: RefCell<Vec<(u32, u32, u32, u32, bool, bool)>>,
- 
+
      /// Reusable `(LocalName, val_start, val_end)` scratch buffer for zero-copy fast start tags.
 -    fast_attrs_buf: Cell<Vec<(LocalName, u32, u32)>>,
 +    fast_attrs_buf: RefCell<Vec<(LocalName, u32, u32)>>,
  }
- 
+
  impl<Sink: TokenSink> Tokenizer<Sink> {
 @@ -238,7 +252,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              time_in_sink: Cell::new(0),
@@ -106,7 +105,7 @@ index 236569e..9c30b74 100644
 +            fast_attrs_buf: RefCell::new(Vec::new()),
          }
      }
- 
+
 @@ -540,7 +554,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          self.current_tag_name.borrow_mut().clear();
          self.current_tag_self_closing.set(false);
@@ -114,12 +113,12 @@ index 236569e..9c30b74 100644
 -        *self.current_tag_attrs.borrow_mut() = vec![];
 +        self.current_tag_attrs.borrow_mut().clear();
      }
- 
+
      fn create_tag(&self, kind: TagKind, c: char) {
-@@ -740,6 +754,83 @@ macro_rules! eat_exact ( ($me:expr, $input:expr, $pat:expr) => (
+@@ -740,6 +754,70 @@ macro_rules! eat_exact ( ($me:expr, $input:expr, $pat:expr) => (
      unwrap_or_return!($me.eat($input, $pat, u8::eq), ProcessResult::Suspend)
  ));
- 
+
 +// Stop sets for tag and attribute names, with a 256-entry table (0 stop, 1 name, 2 uppercase).
 +const TAG_NAME_STOPS: &[u8] = b"\0\t\n\x0C\r />";
 +const ATTR_NAME_STOPS: &[u8] = b"\0\t\n\x0C\r />=\"'<";
@@ -166,17 +165,6 @@ index 236569e..9c30b74 100644
 +}
 +
 +#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-+const fn upper_lo_table() -> [u8; 16] {
-+    let mut t = [0u8; 16];
-+    let mut b = b'A';
-+    while b <= b'Z' {
-+        t[(b & 15) as usize] |= 1 << (b >> 4);
-+        b += 1;
-+    }
-+    t
-+}
-+
-+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 +const fn unquoted_lo_table() -> [u8; 16] {
 +    let mut t = [0u8; 16];
 +    let mut b = 0u16;
@@ -190,8 +178,6 @@ index 236569e..9c30b74 100644
 +    t
 +}
 +
-+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-+const UPPER_LO: [u8; 16] = upper_lo_table();
 +const TAG_STOP_LO: [u8; 16] = nibble_lo_table(TAG_NAME_STOPS);
 +const ATTR_STOP_LO: [u8; 16] = nibble_lo_table(ATTR_NAME_STOPS);
 +#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -200,7 +186,7 @@ index 236569e..9c30b74 100644
  impl<Sink: TokenSink> Tokenizer<Sink> {
      // Run the state machine for a while.
      // Return true if we should be immediately re-invoked
-@@ -761,234 +852,266 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -761,234 +839,266 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
      #[allow(clippy::never_loop)]
      fn step_data(&self, input: &BufferQueue) -> ProcessResult<Sink::Handle> {
          // https://html.spec.whatwg.org/#data-state
@@ -249,7 +235,7 @@ index 236569e..9c30b74 100644
 +                return ProcessResult::Suspend;
 +            };
 +            let mut cursor: usize = 0;
- 
+
 -                    let fallback = 'chunk: loop {
 -                        if cursor >= front_buffer.len() {
 -                            break 'chunk None;
@@ -363,7 +349,7 @@ index 236569e..9c30b74 100644
 +                    self.state.set(states::TagOpen);
 +                    return ProcessResult::Continue;
 +                }
- 
+
 -                        if matches!(first_byte, b'\r' | b'\0') {
 -                            if cursor > 0 {
 -                                front_buffer.pop_front(cursor as u32);
@@ -379,7 +365,7 @@ index 236569e..9c30b74 100644
 +                    input.push_front(front_buffer);
 +                    return self.step_data_slow(input, set);
 +                }
- 
+
 -                        // SAFETY:
 -                        // This CPU is guaranteed to support SIMD due to the
 -                        // is_supported_simd_feature_detected check above.
@@ -495,7 +481,7 @@ index 236569e..9c30b74 100644
 +            }
 +        }
 +    }
- 
+
 -                        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 -                        {
 -                            if cursor > 0 {
@@ -558,7 +544,7 @@ index 236569e..9c30b74 100644
 +            },
 +        }
 +    }
- 
+
 -                    match fallback {
 -                        Some(res) => Some(res),
 -                        None => continue,
@@ -587,7 +573,7 @@ index 236569e..9c30b74 100644
 +            .process_text_slice(&out, self.current_line.get(), all_ascii);
 +        true
 +    }
- 
+
 -                #[cfg(not(any(
 -                    target_arch = "x86",
 -                    target_arch = "x86_64",
@@ -620,7 +606,7 @@ index 236569e..9c30b74 100644
 +        );
 +        true
 +    }
- 
+
 -                let Some(set_result) = set_result else {
 -                    return ProcessResult::Suspend;
 -                };
@@ -660,21 +646,21 @@ index 236569e..9c30b74 100644
 +        }
 +        if tag.kind == StartTag {
 +            *self.last_start_tag_name.borrow_mut() = Some(tag.name.clone());
-+        }
+         }
 +        let res = self.emit_tag(tag);
 +        if matches!(res, ProcessResult::Continue)
 +            && self.state.get() == states::Data
 +            && !self.reconsume.get() && !self.ignore_lf.get()
 +        {
 +            return None;
-         }
++        }
 +        Some(res)
      }
- 
+
      #[inline(never)]
-@@ -1838,73 +1961,17 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -1838,73 +1948,17 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              },
- 
+
              // https://html.spec.whatwg.org/#attribute-value-(double-quoted)-state
 -            states::AttributeValue(DoubleQuoted) => loop {
 -                // Consume the next input character:
@@ -711,7 +697,7 @@ index 236569e..9c30b74 100644
 +            states::AttributeValue(DoubleQuoted) => {
 +                return self.step_quoted_attr(input, b'"', small_char_set!('\r' '"' '&' '\0' '\n'));
              },
- 
+
              // https://html.spec.whatwg.org/#attribute-value-(single-quoted)-state
 -            states::AttributeValue(SingleQuoted) => loop {
 -                // Consume the next input character:
@@ -752,10 +738,10 @@ index 236569e..9c30b74 100644
 +                    small_char_set!('\r' '\'' '&' '\0' '\n'),
 +                );
              },
- 
+
              // https://html.spec.whatwg.org/#attribute-value-(unquoted)-state
-@@ -2760,26 +2827,75 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
- 
+@@ -2760,29 +2814,78 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+
              // https://html.spec.whatwg.org/#cdata-section-state
              states::CdataSection => loop {
 -                // Consume the next input character:
@@ -788,6 +774,9 @@ index 236569e..9c30b74 100644
                  }
 -            },
 -
+-            // https://html.spec.whatwg.org/#cdata-section-bracket-state
+-            states::CdataSectionBracket => {
+-                // Consume the next input character:
 +                let Some(mut front_buffer) = input.pop_front() else {
 +                    return ProcessResult::Suspend;
 +                };
@@ -846,10 +835,13 @@ index 236569e..9c30b74 100644
 +                }
 +            },
 +
-             // https://html.spec.whatwg.org/#cdata-section-bracket-state
-             states::CdataSectionBracket => {
-                 // Consume the next input character:
-@@ -3126,25 +3242,22 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
++            // https://html.spec.whatwg.org/#cdata-section-bracket-state
++            states::CdataSectionBracket => {
++                // Consume the next input character:
+                 match get_char!(self, input) {
+                     // ↪ U+005D RIGHT SQUARE BRACKET (])
+                     ']' => {
+@@ -3126,25 +3229,22 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      continue;
                  }
                  if b == b'\r' {
@@ -890,10 +882,10 @@ index 236569e..9c30b74 100644
                      break;
                  }
                  let rest = &front_buffer.as_bytes()[cursor..];
-@@ -3163,6 +3276,126 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3163,6 +3263,133 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          }
      }
- 
+
 +    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 +    #[inline(always)]
 +    fn nibble_match(
@@ -909,16 +901,21 @@ index 236569e..9c30b74 100644
 +
 +    /// Scans a tag or attribute name, returning `(len, has_upper)`.
 +    #[inline(never)]
-+    fn scan_name_len(bytes: &[u8], table: &[u8; 256], stop_lo: &[u8; 16]) -> (usize, bool) {
++    fn scan_name_len<const ATTR: bool>(bytes: &[u8]) -> (usize, bool) {
++        let table = if ATTR { &ATTR_CHAR } else { &TAG_CHAR };
++        let stop_lo = if ATTR { &ATTR_STOP_LO } else { &TAG_STOP_LO };
 +        let mut has_upper = false;
 +        let i = {
 +            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 +            {
-+                use core::arch::wasm32::{i8x16_bitmask, i8x16_ne, u8x16_splat};
++                use core::arch::wasm32::{
++                    i8x16_bitmask, i8x16_ne, u8x16_ge, u8x16_le, u8x16_splat, v128_and,
++                };
 +                let zero = u8x16_splat(0);
 +                let stop_lo_v = Self::load16(stop_lo);
-+                let upper_lo_v = Self::load16(&UPPER_LO);
 +                let hi_v = Self::load16(&NIBBLE_HI);
++                let upper_a_v = u8x16_splat(b'A');
++                let upper_z_v = u8x16_splat(b'Z');
 +                let mut i = 0usize;
 +                for chunk in bytes.chunks_exact(16) {
 +                    let Ok(arr) = <&[u8; 16]>::try_from(chunk) else {
@@ -927,8 +924,10 @@ index 236569e..9c30b74 100644
 +                    let v = Self::load16(arr);
 +                    let stop_mask =
 +                        i8x16_bitmask(i8x16_ne(Self::nibble_match(v, stop_lo_v, hi_v), zero));
-+                    let upper_mask =
-+                        i8x16_bitmask(i8x16_ne(Self::nibble_match(v, upper_lo_v, hi_v), zero));
++                    let upper_mask = i8x16_bitmask(v128_and(
++                        u8x16_ge(v, upper_a_v),
++                        u8x16_le(v, upper_z_v),
++                    ));
 +                    if stop_mask != 0 {
 +                        let pos = stop_mask.trailing_zeros();
 +                        if (upper_mask & ((1u16 << pos) - 1)) != 0 {
@@ -1017,10 +1016,10 @@ index 236569e..9c30b74 100644
      #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
      #[inline(always)]
      fn load16(chunk: &[u8; 16]) -> core::arch::wasm32::v128 {
-@@ -3264,9 +3497,9 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3264,9 +3491,9 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          (i, n_newlines, simd_ascii && tail_or < 0x80, stop_byte)
      }
- 
+
 -    /// Scans a quoted attribute value for the first `quote`, `&`, or byte in `0x00..=0x0D`,
 +    /// Scans a quoted attribute value for the first `quote`, `&`, `\r`, or `\0`,
      /// returning `(len, n_newlines, all_ascii)`. `all_ascii` is only tracked when `TRACK_ASCII`.
@@ -1029,7 +1028,7 @@ index 236569e..9c30b74 100644
      fn scan_quoted_slice_len<const TRACK_ASCII: bool>(
          bytes: &[u8],
          quote: u8,
-@@ -3275,14 +3508,13 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3275,14 +3502,13 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          let (simd_ascii, mut i) = {
              #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
              {
@@ -1047,7 +1046,7 @@ index 236569e..9c30b74 100644
                  let mut any_high = i8x16_splat(0);
                  for chunk in bytes.chunks_exact(16) {
                      let Ok(arr) = <&[u8; 16]>::try_from(chunk) else {
-@@ -3291,26 +3523,34 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3291,26 +3517,34 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      let v = Self::load16(arr);
                      let stop = v128_or(
                          v128_or(i8x16_eq(v, q_mask), i8x16_eq(v, amp_mask)),
@@ -1091,7 +1090,7 @@ index 236569e..9c30b74 100644
              }
              #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
              {
-@@ -3342,6 +3582,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3342,6 +3576,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
      /// starting at a decoded first entity `(c1, c2, consumed)` and appending to `out`, then pops
      /// the total consumed prefix from `front_buffer` in a single `pop_front` call. Returns whether
      /// everything appended to `out` is ASCII.
@@ -1099,10 +1098,10 @@ index 236569e..9c30b74 100644
      fn coalesce_data_entities(
          &self,
          front_buffer: &mut StrTendril,
-@@ -3392,18 +3633,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3392,18 +3627,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          all_ascii
      }
- 
+
 -    #[cfg(any(
 -        target_arch = "x86",
 -        target_arch = "x86_64",
@@ -1119,7 +1118,7 @@ index 236569e..9c30b74 100644
      fn decode_fast_semi_entity(bytes: &[u8]) -> Option<(char, Option<char>, usize)> {
          if bytes.len() < 4 || bytes[0] != b'&' {
              return None;
-@@ -3511,7 +3746,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3511,7 +3740,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          target_arch = "aarch64",
          all(target_arch = "wasm32", target_feature = "simd128")
      ))]
@@ -1128,7 +1127,7 @@ index 236569e..9c30b74 100644
      fn intern_ascii_lower(
          front_buffer: &str,
          start: usize,
-@@ -3598,6 +3833,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3598,6 +3827,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      b"section" => Some(local_name!("section")),
                      b"article" => Some(local_name!("article")),
                      b"colspan" => Some(local_name!("colspan")),
@@ -1136,7 +1135,7 @@ index 236569e..9c30b74 100644
                      _ => None,
                  },
                  _ => None,
-@@ -3627,24 +3863,24 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3627,24 +3857,24 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
      #[cold]
      #[inline(never)]
      fn build_tag_from_spans(
@@ -1166,7 +1165,7 @@ index 236569e..9c30b74 100644
              };
              attrs.push(Attribute {
                  name: QualName::new(None, ns!(), attr_name),
-@@ -3669,7 +3905,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3669,7 +3899,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
      #[cold]
      #[inline(never)]
      fn build_tag_from_interned(
@@ -1175,7 +1174,7 @@ index 236569e..9c30b74 100644
          name: LocalName,
          fast_attrs: &mut [(LocalName, u32, u32)],
          self_closing: bool,
-@@ -3680,7 +3916,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3680,7 +3910,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              let value = if ve <= vs {
                  StrTendril::new()
              } else {
@@ -1184,10 +1183,10 @@ index 236569e..9c30b74 100644
              };
              attrs.push(Attribute {
                  name: QualName::new(None, ns!(), mem::take(attr_name)),
-@@ -3696,6 +3932,173 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3696,6 +3926,173 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          }
      }
- 
+
 +    /// Returns the number of ASCII bytes starting at `bytes[0] == b'&'` that are guaranteed to be
 +    /// literal attribute characters with zero parse errors under HTML5 §13.2.5.72-73:
 +    /// - `&` followed by any non-alphanumeric, non-`#` byte (e.g. `& `, `&&`, `&"`), or
@@ -1358,7 +1357,7 @@ index 236569e..9c30b74 100644
      #[cfg(any(
          target_arch = "x86",
          target_arch = "x86_64",
-@@ -3703,29 +4106,37 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3703,29 +4100,37 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          all(target_arch = "wasm32", target_feature = "simd128")
      ))]
      #[inline]
@@ -1403,7 +1402,7 @@ index 236569e..9c30b74 100644
          }
          Some(out)
      }
-@@ -3736,107 +4147,365 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3736,107 +4141,365 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          target_arch = "aarch64",
          all(target_arch = "wasm32", target_feature = "simd128")
      ))]
@@ -1447,7 +1446,7 @@ index 236569e..9c30b74 100644
 +        }
 +        let mut has_upper = b2.is_ascii_uppercase();
 +        let rest = bytes.get(start + 3..)?;
-+        let (k, rest_upper) = Self::scan_name_len(rest, &TAG_CHAR, &TAG_STOP_LO);
++        let (k, rest_upper) = Self::scan_name_len::<false>(rest);
 +        has_upper |= rest_upper;
 +        let end = start + 3 + k;
 +        if bytes.get(end) != Some(&b'>') {
@@ -1753,7 +1752,7 @@ index 236569e..9c30b74 100644
 +        Self::clear_fast_attrs(&mut *fast_attrs);
 +        Some(FastTagOutcome::Tag(tag, scan.tag_end, scan.extra_lines))
 +    }
- 
+
 -        let bytes = front_buffer.as_bytes();
 +    #[cfg(any(
 +        target_arch = "x86",
@@ -1772,7 +1771,7 @@ index 236569e..9c30b74 100644
          if bytes.len() - start < 3 {
              return None;
          }
- 
+
          // End tag fast path: `</[A-Za-z][A-Za-z0-9-]*>`
 -        if bytes[start + 1] == b'/' {
 -            let b2 = bytes[start + 2];
@@ -1815,7 +1814,7 @@ index 236569e..9c30b74 100644
 +        if bytes.get(start + 1) == Some(&b'/') {
 +            return self.try_fast_end_tag(buf, bytes, start);
          }
- 
+
          // Start tag fast path: `<[A-Za-z][A-Za-z0-9-]* ...>`
 -        let b1 = bytes[start + 1];
 +        let b1 = *bytes.get(start + 1)?;
@@ -1835,20 +1834,20 @@ index 236569e..9c30b74 100644
 -            }
 -        }
 +        let rest = bytes.get(start + 2..)?;
-+        let (k, rest_upper) = Self::scan_name_len(rest, &TAG_CHAR, &TAG_STOP_LO);
++        let (k, rest_upper) = Self::scan_name_len::<false>(rest);
 +        tag_has_upper |= rest_upper;
 +        let name_end = start + 2 + k;
          if name_end >= bytes.len() {
              return None;
          }
- 
+
          // Zero-attribute start tag (`<p>`, `<div>`, `<br/>`).
 -        let after_name = bytes[name_end];
 +        let after_name = *bytes.get(name_end)?;
          if after_name == b'>' || after_name == b'/' {
              let self_closing = after_name == b'/';
              let tag_end = if self_closing {
-@@ -3847,59 +4516,23 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3847,59 +4510,23 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              } else {
                  name_end + 1
              };
@@ -1902,7 +1901,7 @@ index 236569e..9c30b74 100644
          if !matches!(after_name, b' ' | b'\t' | b'\n' | b'\x0C') {
              return None;
          }
- 
+
 -        const MAX_FAST_ATTRS: usize = 16;
 -        // 0 = stop, 1 = lowercase/digit/`-`/`_`/`:`, 2 = uppercase ASCII letter.
 -        const ATTR_CHAR: [u8; 256] = {
@@ -1912,23 +1911,30 @@ index 236569e..9c30b74 100644
 -            t
 -        };
 +        const MAX_FAST_ATTRS: usize = 96;
- 
+
 -        // Pre-scan attributes into a reusable scratch Vec so any bailout leaves `front_buffer`
 +        // Pre-scan attributes into a reusable scratch Vec so any bailout leaves the input
          // untouched and avoids allocating `Vec<Attribute>`.
          // Tuple: `(name_start, name_end, val_start, val_end, name_has_upper, val_has_entity)`.
          let mut attr_spans = self.fast_attr_spans.borrow_mut();
-@@ -3908,6 +4541,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -3908,13 +4535,11 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
          let mut extra_lines = 0u64;
          let mut any_has_entity = false;
          let mut all_vals_ascii = true;
 +        let mut seen_sig = 0u64;
          let self_closing;
          let tag_end;
- 
-@@ -3948,17 +4582,9 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+
+         loop {
+-            if i < bytes.len() && bytes[i] == b' ' {
+-                i += 1;
+-            }
+             while i < bytes.len() {
+                 match bytes[i] {
+                     b' ' | b'\t' | b'\x0C' => i += 1,
+@@ -3948,17 +4573,9 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              }
- 
+
              let attr_start = i;
 -            let mut attr_has_upper = false;
 -            while i < bytes.len() {
@@ -1942,12 +1948,12 @@ index 236569e..9c30b74 100644
 -                }
 -            }
 +            let rest = bytes.get(i..)?;
-+            let (k, attr_has_upper) = Self::scan_name_len(rest, &ATTR_CHAR, &ATTR_STOP_LO);
++            let (k, attr_has_upper) = Self::scan_name_len::<true>(rest);
 +            i += k;
              let attr_end = i;
              if attr_end == attr_start || i >= bytes.len() {
                  return None;
-@@ -4011,8 +4637,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4011,8 +4628,12 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      i += 1;
                      let vs = i;
                      loop {
@@ -1962,7 +1968,7 @@ index 236569e..9c30b74 100644
                          i += run;
                          if Sink::TRACK_LINES {
                              extra_lines += n_lines;
-@@ -4020,25 +4650,27 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4020,25 +4641,27 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                          if !is_ascii {
                              all_vals_ascii = false;
                          }
@@ -2001,7 +2007,7 @@ index 236569e..9c30b74 100644
                          return None;
                      }
                      (vs, ve)
-@@ -4046,20 +4678,23 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4046,20 +4669,23 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
                      // Unquoted attribute value (`href=#foo`, `colspan=2`): bail on any HTML5
                      // parse-error char, entity `&`, `\r`, `\0`, or empty value (`>`).
                      let vs = i;
@@ -2036,8 +2042,8 @@ index 236569e..9c30b74 100644
                          return None;
                      }
                      (vs, i)
-@@ -4074,20 +4709,20 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
- 
+@@ -4074,20 +4700,20 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+
              // Reject duplicate attributes (fall back to state machine for error/flag parity).
              let new_len = attr_end - attr_start;
 -            let new_name = &bytes[attr_start..attr_end];
@@ -2070,10 +2076,10 @@ index 236569e..9c30b74 100644
              any_has_entity |= val_has_entity;
              attr_spans.push((
                  attr_start as u32,
-@@ -4099,96 +4734,22 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+@@ -4099,96 +4725,22 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
              ));
          }
- 
+
 -        let name_bytes = &bytes[start + 1..name_end];
 -        if !any_has_entity {
 -            if Sink::USE_RAW_START_TAG {
@@ -2179,7 +2185,7 @@ index 236569e..9c30b74 100644
 +            scan,
 +        )
      }
- 
+
      #[cfg(any(
 diff --git a/src/tree_builder/mod.rs b/src/tree_builder/mod.rs
 index 46fd3c7..1996610 100644
@@ -2188,7 +2194,7 @@ index 46fd3c7..1996610 100644
 @@ -196,9 +196,12 @@ pub struct TreeBuilder<Handle, Sink> {
      /// Track current line
      current_line: Cell<u64>,
- 
+
 -    /// Set whenever a `FormatEntry::DeferredElement` is pushed so `materialize_active_formatting`
 -    /// returns in O(1) when no deferred entries exist.
 +    /// Set whenever a deferred or lazy formatting entry is pushed so
@@ -2207,17 +2213,17 @@ index 46fd3c7..1996610 100644
 +            fmt_attr_arena: RefCell::new(FormatAttrArena::new()),
          }
      }
- 
+
 @@ -281,6 +285,7 @@ where
              context_elem: RefCell::new(Some(context_elem)),
              current_line: Cell::new(1),
              deferred_fmt: Cell::new(false),
 +            fmt_attr_arena: RefCell::new(FormatAttrArena::new()),
          };
- 
+
          // https://html.spec.whatwg.org/multipage/#parsing-html-fragments
 @@ -346,7 +351,9 @@ where
- 
+
          for e in &*self.active_formatting.borrow() {
              match e {
 -                FormatEntry::Element(handle, _) | FormatEntry::DeferredElement(handle, _) => {
@@ -2335,7 +2341,7 @@ index 46fd3c7..1996610 100644
 @@ -768,7 +805,7 @@ where
          }
      }
- 
+
 -    #[inline]
 +    #[inline(never)]
      fn try_process_fast_start_tag(
@@ -2545,7 +2551,7 @@ index 46fd3c7..1996610 100644
 @@ -1045,15 +1226,16 @@ where
          Some(())
      }
- 
+
 -    #[inline]
 +    #[inline(never)]
      fn create_formatting_element_slices(
@@ -2622,7 +2628,7 @@ index 46fd3c7..1996610 100644
  }
 @@ -1127,80 +1298,66 @@ enum FastEndTag {
  }
- 
+
  #[inline]
 -fn classify_fast_end_tag(name: &LocalName) -> Option<FastEndTag> {
 -    match *name {
@@ -2758,7 +2764,7 @@ index 46fd3c7..1996610 100644
 +        None => None,
      }
  }
- 
+
 @@ -1230,8 +1387,8 @@ impl<'a, Handle> Iterator for ActiveFormattingIter<'a, Handle> {
          match self.iter.next() {
              None | Some((_, &FormatEntry::Marker)) => None,
@@ -2843,7 +2849,7 @@ index 46fd3c7..1996610 100644
              if fast_ok {
 @@ -1433,6 +1602,7 @@ where
      }
- 
+
      #[cold]
 +    #[inline(never)]
      fn adoption_agency_slow(&self, subject: LocalName) {
@@ -2873,7 +2879,7 @@ index 46fd3c7..1996610 100644
                  .iter()
 @@ -1754,6 +1926,7 @@ where
      }
- 
+
      #[cold]
 +    #[inline(never)]
      fn reconstruct_active_formatting_elements_slow(&self) {
@@ -2891,7 +2897,7 @@ index 46fd3c7..1996610 100644
 @@ -2030,6 +2203,7 @@ where
          res
      }
- 
+
 +    #[inline(never)]
      fn process_chars_in_table(&self, token: Token) -> ProcessResult<Handle> {
          declare_tag_set!(table_outer = "table" "tbody" "tfoot" "thead" "tr");
@@ -2931,7 +2937,7 @@ index 46fd3c7..1996610 100644
 +            }
          }
      }
- 
+
 +    /// Noah's Ark clause for a lazy slice-path formatting element whose attributes are in the arena.
      #[inline]
 +    fn noahs_ark_remove_lazy(&self, name: &LocalName, start: u32, end: u32) {
@@ -3008,7 +3014,7 @@ index 6e0c02f..f423075 100644
 +++ b/src/tree_builder/rules.rs
 @@ -96,82 +96,6 @@ where
          self.debug_step(mode, &token);
- 
+
          match mode {
 -            // § The "initial" insertion mode
 -            // https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode
@@ -3092,7 +3098,7 @@ index 6e0c02f..f423075 100644
 @@ -313,102 +237,6 @@ where
                  }
              },
- 
+
 -            // § The "in head noscript" insertion mode
 -            // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inheadnoscript
 -            InsertionMode::InHeadNoscript => {
@@ -3195,7 +3201,7 @@ index 6e0c02f..f423075 100644
 @@ -1044,6 +872,91 @@ where
                  _ => unreachable!("impossible case in Text mode"),
              },
- 
+
 +            mode => self.step_cold(mode, token),
 +        }
 +    }
@@ -3287,7 +3293,7 @@ index 6e0c02f..f423075 100644
 @@ -1216,50 +1129,6 @@ where
                  token => self.step(InsertionMode::InBody, token),
              },
- 
+
 -            // § The "in column group" insertion mode
 -            // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-incolgroup
 -            InsertionMode::InColumnGroup => match token {
@@ -3338,7 +3344,7 @@ index 6e0c02f..f423075 100644
 @@ -1503,6 +1372,167 @@ where
                  },
              },
- 
+
 +            // § The "after after body" insertion mode
 +            // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-afterframeset
 +            InsertionMode::AfterAfterBody => match token {
@@ -3506,7 +3512,7 @@ index 6e0c02f..f423075 100644
 @@ -1572,27 +1602,6 @@ where
                  token => self.unexpected(&token),
              },
- 
+
 -            // § The "after after body" insertion mode
 -            // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-afterframeset
 -            InsertionMode::AfterAfterBody => match token {
@@ -3532,14 +3538,14 @@ index 6e0c02f..f423075 100644
              // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-afterframeset
              InsertionMode::AfterAfterFrameset => match token {
 @@ -1612,11 +1621,15 @@ where
- 
+
                  token => self.unexpected(&token),
              },
 +
 +            _ => unreachable!("step_cold called for non-cold mode"),
          }
      }
- 
+
      /// § The rules for parsing tokens in foreign content
      /// https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-afterframeset
 +    #[cold]
@@ -3552,15 +3558,15 @@ index 0bd2bee..3eb0649 100644
 --- a/src/tree_builder/types.rs
 +++ b/src/tree_builder/types.rs
 @@ -11,9 +11,10 @@
- 
+
  use crate::tokenizer::states::RawKind;
  use crate::tokenizer::Tag;
 -use crate::LocalName;
 +use crate::{Attribute, LocalName, QualName};
- 
+
  use crate::tendril::StrTendril;
 +use markup5ever::ns;
- 
+
  #[derive(PartialEq, Eq, Copy, Clone, Debug)]
  pub(crate) enum InsertionMode {
 @@ -99,9 +100,79 @@ pub(crate) enum FormatEntry<Handle> {
@@ -3572,7 +3578,7 @@ index 0bd2bee..3eb0649 100644
 +    LazyElement(Handle, LocalName, u32, u32),
      Marker,
  }
- 
+
 +/// One attribute of a lazy formatting element; `start..end` indexes the arena text.
 +struct FormatAttr {
 +    name: LocalName,
@@ -3643,6 +3649,3 @@ index 0bd2bee..3eb0649 100644
  pub(crate) enum InsertionPoint<Handle> {
      /// Insert as last child in this parent.
      LastChild(Handle),
--- 
-2.54.0 (Apple Git-157)
-
