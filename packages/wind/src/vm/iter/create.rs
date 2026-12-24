@@ -11,12 +11,15 @@ use crate::builtins::function::FLAG_BOUND;
 use crate::builtins::object::own_entry;
 use crate::compiler::bytecode::ChunkFlags;
 use crate::heap::FLAG_CTOR;
-use crate::heap::data::GEN_FLAG_INLINE_THIS;
+use crate::heap::data::{GEN_FLAG_ASYNC, GEN_FLAG_INLINE_THIS};
 
-pub(super) fn plain_proto(vm: &mut Vm, closure: ObjectId) -> Option<ObjectId> {
-    let shared = vm.intrinsics.generator.proto?;
+fn plain_proto_for(vm: &mut Vm, closure: ObjectId, shared: ObjectId) -> Option<ObjectId> {
     let proto = crate::vm::instance_of::constructor_prototype(vm, closure)??;
     (vm.heap.proto_of(proto) == Some(shared)).then_some(proto)
+}
+
+pub(super) fn plain_proto(vm: &mut Vm, closure: ObjectId) -> Option<ObjectId> {
+    plain_proto_for(vm, closure, vm.intrinsics.generator.proto?)
 }
 
 fn start_storage(this: Value, args: &[Value]) -> (u8, u32, Vec<Value>) {
@@ -40,14 +43,28 @@ pub(super) fn create_plain(
     argc: u16,
 ) -> Option<Value> {
     let chunk = crate::vm::upvalue::closure_chunk_of_id(vm, closure)?;
-    if chunk_is_async(vm, chunk) || iter_gen::prologue_of(vm, chunk)?.end != 0 {
+    if iter_gen::prologue_of(vm, chunk)?.end != 0 {
         return None;
     }
-    let proto = plain_proto(vm, closure)?;
-    Some(alloc_start(vm, closure, Some(proto), this, args, argc))
+    let is_async = chunk_is_async(vm, chunk);
+    let shared = if is_async {
+        vm.intrinsics.async_generator.proto?
+    } else {
+        vm.intrinsics.generator.proto?
+    };
+    let proto = plain_proto_for(vm, closure, shared)?;
+    Some(alloc_start(
+        vm,
+        closure,
+        Some(proto),
+        this,
+        args,
+        argc,
+        is_async,
+    ))
 }
 
-/// Allocates an unstarted sync generator using `start_storage`, so first-call and
+/// Allocates an unstarted sync or async generator using `start_storage`, so first-call and
 /// custom-prototype fallbacks avoid a `saved` buffer just like `try_call_generator`.
 pub(super) fn alloc_start(
     vm: &mut Vm,
@@ -56,8 +73,10 @@ pub(super) fn alloc_start(
     this: Value,
     args: &[Value],
     argc: u16,
+    is_async: bool,
 ) -> Value {
-    let (flags, pc, saved) = start_storage(this, args);
+    let (mut flags, pc, saved) = start_storage(this, args);
+    flags |= if is_async { GEN_FLAG_ASYNC } else { 0 };
     let mut header = ObjHeader::new(ObjectKind::Generator);
     header.proto = proto.or(vm.intrinsics.object_proto);
     let base = vm.enter_roots();
@@ -82,7 +101,7 @@ pub(super) fn alloc_start(
     value
 }
 
-/// Creates a plain sync generator directly from the caller's register window, skipping
+/// Creates a plain sync or async generator directly from the caller's register window, skipping
 /// `call_other`, the second `CallCache` miss, `push_js_frame`, and `SmallVec` arg copies.
 #[inline(never)]
 pub(crate) fn try_call_generator(vm: &mut Vm, callee: ObjectId, slot: usize, argc: u8) -> bool {
@@ -101,13 +120,10 @@ pub(crate) fn try_call_generator(vm: &mut Vm, callee: ObjectId, slot: usize, arg
         return false;
     };
     let flags = body.flags;
-    if !flags.has(ChunkFlags::GENERATOR)
-        || flags.has(ChunkFlags::ASYNC)
-        || body.body_start() != 0
-        || body.lazy_id().is_some()
-    {
+    if !flags.has(ChunkFlags::GENERATOR) || body.body_start() != 0 || body.lazy_id().is_some() {
         return false;
     }
+    let is_async = flags.has(ChunkFlags::ASYNC);
     let end = slot + 2 + usize::from(argc);
     if end > vm.regs.len() {
         return false;
@@ -122,13 +138,24 @@ pub(crate) fn try_call_generator(vm: &mut Vm, callee: ObjectId, slot: usize, arg
         };
         this = Value::from_object(global);
     }
-    let Some(proto) = plain_proto(vm, callee) else {
+    let shared = if is_async {
+        vm.intrinsics.async_generator.proto
+    } else {
+        vm.intrinsics.generator.proto
+    };
+    let Some(shared) = shared else {
+        return false;
+    };
+    let Some(proto) = plain_proto_for(vm, callee, shared) else {
         return false;
     };
     let mut header = ObjHeader::new(ObjectKind::Generator);
     header.proto = Some(proto);
     let id = vm.rooted_alloc_object(SlabClass::Class0, header);
-    let (gen_flags, pc, saved) = start_storage(this, &vm.regs[slot + 2..end]);
+    let (mut gen_flags, pc, saved) = start_storage(this, &vm.regs[slot + 2..end]);
+    if is_async {
+        gen_flags |= GEN_FLAG_ASYNC;
+    }
     let gen_raw = vm.heap.generators.alloc_raw(GeneratorData {
         flags: gen_flags,
         argc: u16::from(argc),
@@ -176,9 +203,17 @@ pub(super) fn take_start_or_saved(
 
 /// Remembers the original methods that generators have or inherit, for the steps and loops
 /// that would call them.
-pub(crate) fn remember_generators(vm: &mut Vm, proto: Value, iterator_proto: Value) {
+pub(crate) fn remember_generators(
+    vm: &mut Vm,
+    proto: Value,
+    async_proto: Value,
+    iterator_proto: Value,
+) {
     if let Some(proto) = proto.as_object() {
         vm.intrinsics.generator = iterator_ids(vm, proto);
+    }
+    if let Some(async_proto) = async_proto.as_object() {
+        vm.intrinsics.async_generator = iterator_ids(vm, async_proto);
     }
     let method = iterator_proto
         .as_object()
