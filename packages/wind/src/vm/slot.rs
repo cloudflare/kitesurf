@@ -718,16 +718,22 @@ mod tests {
           const g = gen();
           const gn = g.next().value + g.next().value;
           const ao5 = Array.of(1, 2, 3, 4, 5).length;
+          const ko = Object.keys({ a: 1, b: 2 }).length;
+          const ke = Object.keys({}).length;
+          const sp = "a,b,c".split(",").length;
+          const hc = Object.prototype.hasOwnProperty.call({ a: 1 }, "a");
+          const dn = Date.now() >= 0;
           let err = "";
           try { WeakMap.prototype.get.call({}, k); } catch (e) { err = e.name; }
           return [
             m.get(1), m.get(2), wm.get(k), wm.has(k), ws.has(k),
-            popped, joined, cc, s42, c0, c2, c4, ap, nc, gn, ao5, err
+            popped, joined, cc, s42, c0, c2, c4, ap, nc, gn, ao5, err,
+            ko, ke, sp, hc, dn
           ].join("|");
         })()"#;
         assert_both_slot_paths(
             script,
-            "10|20|30|true|true|3|1-2|120|42|100|103|110|111|7/8|33|5|TypeError",
+            "10|20|30|true|true|3|1-2|120|42|100|103|110|111|7/8|33|5|TypeError|2|0|3|true|true",
         );
     }
 

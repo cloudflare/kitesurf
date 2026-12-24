@@ -731,3 +731,77 @@ fn pop_join_and_call_native_slow_paths() {
          1,2,3,4,5,6|TypeError"
     );
 }
+
+#[test]
+fn shortcut_hint_dispatch_and_forward_call_fallbacks() {
+    let script = r#"(() => {
+      const o = { a: 1, b: 2 };
+      const empty = {};
+      const h = Object.prototype.hasOwnProperty;
+      const k = {};
+      const wm = new WeakMap([[k, 42]]);
+      const m = new Map();
+      let sum = 0;
+      for (let i = 0; i < 6; i++) {
+        m.set(i % 3, i);
+        sum += m.get(i % 3);
+        sum += wm.get(k);
+        sum += "hello".charCodeAt(i % 5);
+        sum += "a,b,c".split(",").length;
+        sum += Object.keys(o).length + Object.keys(empty).length;
+        if (h.call(o, "a")) sum += 1;
+        if (o.hasOwnProperty("b")) sum += 1;
+        if (Date.now() >= 0) sum += 1;
+      }
+      const zero = "a,b".split(",", 0).length;
+      const two = "a,b,c".split(",", 2).join("-");
+      const tag = Object.prototype.toString.call();
+      const each = Array.prototype.forEach.call([10, 20], (v) => { sum += v; }) === undefined;
+      let weakErr = "";
+      try { WeakMap.prototype.get.call({}, k); } catch (e) { weakErr = e.name; }
+      let nullErr = "";
+      try { h.call(null, "a"); } catch (e) { nullErr = e.name; }
+      let badErr = "";
+      const bad = { m: 7 };
+      try { bad.m(); } catch (e) { badErr = e.name; }
+      const override = { hasOwnProperty() { return 99; } }.hasOwnProperty("x");
+      const proxy = new Proxy(function (x) { return x + 1; }, {
+        apply(t, th, a) { return t(a[0]) * 2; }
+      });
+      return [sum, zero, two, tag, each, weakErr, nullErr, badErr, override, proxy(5)]
+        .join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("shortcut hint dispatch"),
+        "981|0|a-b|[object Undefined]|true|TypeError|TypeError|TypeError|99|12"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var o = { a: 1, b: 2 }, empty = {}, h = Object.prototype.hasOwnProperty,
+                 k = {}, wm = new WeakMap([[k, 42]]), m = new Map(),
+                 t = \"hello\", s = \"a,b,c\";
+                 function spin(n) {
+                   var sum = 0;
+                   for (var i = 0; i < n; i++) {
+                     m.set(i % 3, i);
+                     sum += m.get(i % 3);
+                     sum += wm.get(k);
+                     sum += t.charCodeAt(i % 5);
+                     sum += s.split(\",\").length;
+                     sum += Object.keys(o).length + Object.keys(empty).length;
+                     if (h.call(o, \"a\")) sum += 1;
+                     if (o.hasOwnProperty(\"b\")) sum += 1;
+                     if (Date.now() >= 0) sum += 1;
+                   }
+                   return sum;
+                 }",
+            )
+            .expect("setup");
+        engine.eval_script("spin(4)").expect("warm");
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("spin(8)").expect("spin"), "1273");
+        assert_eq!(total(Event::BuiltinCall), before);
+    }
+}

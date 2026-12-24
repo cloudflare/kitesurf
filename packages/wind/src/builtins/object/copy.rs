@@ -24,35 +24,48 @@ mod fast_tests;
 /// Copies the cached key array so callers can mutate their result without touching the cache,
 /// avoiding per-key atom resolution and hash lookups on every hit.
 pub(super) fn keys_fast(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
-    if let Some(id) = arg(args, 0).as_object()
-        && let Some(list) = copy_cached_keys(vm, id)
-    {
-        return Ok(list);
+    if let Some(id) = arg(args, 0).as_object() {
+        let list = copy_cached_keys(vm, id);
+        if !list.is_empty() {
+            return Ok(list);
+        }
     }
     collect_kinds(vm, host, args, 0)
 }
 
+/// Allocates an empty array out of line so inlining `copy_cached_keys` into `call_known_slot`
+/// does not create a Wasm shadow-stack slot for `ElementsKind`.
+#[cold]
+#[inline(never)]
+fn alloc_empty_keys_array(vm: &mut Vm) -> Value {
+    new_array(vm, ElementsKind::Empty)
+}
+
 #[inline]
-pub(crate) fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Option<Value> {
+pub(crate) fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Value {
     if vm.global_object == Some(id) {
-        return None;
+        return Value::EMPTY;
     }
-    let (word0, word1, word3) = vm.heap.array_header_words(id)?;
+    let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else {
+        return Value::EMPTY;
+    };
     if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 || word1 as u32 != 0 {
-        return None;
+        return Value::EMPTY;
     }
     let shape = ShapeId(word0 as u32);
     if shape == ShapeId::EMPTY {
-        return Some(new_array(vm, ElementsKind::Empty));
+        return alloc_empty_keys_array(vm);
     }
-    let (cached, elems) = find_own_keys(vm, shape)?;
+    let Some((cached, elems)) = find_own_keys(vm, shape) else {
+        return Value::EMPTY;
+    };
     #[cfg(not(feature = "gc_zeal"))]
     let list = vm
         .heap
         .alloc_shared_class0(cached, elems, vm.intrinsics.array_proto);
     #[cfg(feature = "gc_zeal")]
     let list = alloc_shared_array(vm, cached, elems);
-    Some(list)
+    list
 }
 
 #[cfg(feature = "gc_zeal")]

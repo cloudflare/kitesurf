@@ -30,7 +30,7 @@ use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args, 
 mod tests;
 #[macro_use]
 mod shortcut;
-use shortcut::Shortcut;
+pub(super) use shortcut::Shortcut;
 pub(crate) use shortcut::is_string_replace;
 
 macro_rules! miss {
@@ -300,6 +300,11 @@ impl Native {
     pub(super) fn forwards(self) -> bool {
         self.shortcut == Shortcut::FORWARD
     }
+
+    #[inline(always)]
+    pub(super) fn shortcut_id(self) -> u32 {
+        self.shortcut.0
+    }
 }
 
 #[inline(always)]
@@ -310,6 +315,26 @@ fn read_operands(vm: &Vm, window: usize, argc: u8) -> (Value, Value, Value) {
     let first = if argc >= 1 { get(1) } else { Value::UNDEFINED };
     let second = if argc >= 2 { get(2) } else { Value::UNDEFINED };
     (this, first, second)
+}
+
+#[inline(always)]
+fn read_operands_fast(vm: &Vm, window: usize, argc: u8) -> Option<(Value, Value, Value)> {
+    let base = window + 1;
+    match argc {
+        0 => Some((*vm.regs.get(base)?, Value::UNDEFINED, Value::UNDEFINED)),
+        1 => {
+            let &[this, first] = vm.regs.get(base..base + 2)? else {
+                return None;
+            };
+            Some((this, first, Value::UNDEFINED))
+        }
+        _ => {
+            let &[this, first, second] = vm.regs.get(base..base + 3)? else {
+                return None;
+            };
+            Some((this, first, second))
+        }
+    }
 }
 
 const FAST_ARGS: usize = 4;
@@ -333,55 +358,6 @@ pub(super) fn call_slow(
     let callee_index = u64::from(native.callee.raw()) | (u64::from(native.index) << 32);
     let site_bits = pack_native_site(a, argc, instr_pc, resume_pc, native.has_state);
     call_native_slow(vm, host, callee_index, site_bits)
-}
-/// Calls `native` with the receiver and the arguments in the call window. The caller stores the
-/// result, and nothing before that may allocate an object.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-pub(super) fn call(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    native: Native,
-    caller_base: usize,
-    a: u8,
-    argc: u8,
-    instr_pc: u32,
-    resume_pc: u32,
-) -> Ran {
-    let window = caller_base + usize::from(a);
-    // Most built-ins have no shortcut, and many of those are short as well. One comparison is
-    // all that they may pay for the others, and skipping CallSite avoids shadow-stack spills.
-    if native.shortcut != Shortcut::NONE {
-        let (this, first, second) = read_operands(vm, window, argc);
-        let packed = take_shortcut(
-            vm,
-            host,
-            native.shortcut,
-            window,
-            a,
-            argc,
-            instr_pc,
-            resume_pc,
-            this,
-            first,
-            second,
-        );
-        if packed != Value::EMPTY.to_bits() {
-            let packed = Packed::from_bits(packed);
-            if packed.is_value() {
-                if let Some(dst) = vm.regs.get_mut(window) {
-                    *dst = packed.value();
-                }
-                return Ran::Done;
-            }
-            return if packed.is_caught() {
-                Ran::Caught
-            } else {
-                Ran::Unhandled
-            };
-        }
-    }
-    call_slow(vm, host, native, a, argc, instr_pc, resume_pc)
 }
 #[inline(always)]
 fn unpack_call_slow(
@@ -594,32 +570,50 @@ fn getter_failed(
 
 /// Handles a call whose function has a number. `Value::EMPTY` has changed nothing, and leaves
 /// the call to the function itself.
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn take_shortcut(
+pub(super) fn run_shortcut(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     shortcut: Shortcut,
     window: usize,
-    a: u8,
-    argc: u8,
-    instr_pc: u32,
-    resume_pc: u32,
-    this: Value,
-    first: Value,
-    second: Value,
+    arg_window: usize,
+    site_bits: u64,
 ) -> u64 {
+    if shortcut == Shortcut::DATE_NOW {
+        return number(date_math::time_clip(host.now_ms())).to_bits();
+    }
+    let argc = (site_bits >> 8) as u8;
+    let Some((this, first, second)) = read_operands_fast(vm, arg_window, argc) else {
+        return Value::EMPTY.to_bits();
+    };
     if shortcut == Shortcut::NEXT {
+        let resume_pc = (site_bits >> 32) as u32;
         return call_next_packed(vm, host, window, argc, resume_pc);
     }
     if shortcut.0 >= Shortcut::BIND.0 {
+        if shortcut == Shortcut::OBJECT_KEYS {
+            return first
+                .as_object()
+                .map_or(Value::EMPTY, |id| {
+                    crate::builtins::object::copy::copy_cached_keys(vm, id)
+                })
+                .to_bits();
+        }
+        if shortcut == Shortcut::STRING_SPLIT {
+            return date_string::split_shortcut(vm, this, first, second).to_bits();
+        }
         if shortcut == Shortcut::WEAK_SET_HAS {
             return weak::weak_set_shortcut(vm, this, first).to_bits();
         }
         if let Some(method) = Method::of(shortcut.0) {
+            let a = site_bits as u8;
+            let resume_pc = (site_bits >> 32) as u32;
+            let instr_pc = resume_pc.wrapping_sub(u32::from((site_bits >> 16) as u8));
             return rounds::start(vm, host, method, window, a, argc, instr_pc, resume_pc);
         }
         if shortcut.0 >= Shortcut::REGEXP_EXEC.0 && shortcut.0 <= Shortcut::REGEXP_TEST.0 {
+            let resume_pc = (site_bits >> 32) as u32;
+            let instr_pc = resume_pc.wrapping_sub(u32::from((site_bits >> 16) as u8));
             return date_string::regexp_packed(vm, shortcut, this, first, instr_pc, resume_pc);
         }
         if shortcut.0 >= Shortcut::ARRAY_SLICE.0 && shortcut.0 <= Shortcut::ARRAY_CONCAT.0 {
@@ -633,17 +627,19 @@ fn take_shortcut(
             );
         }
         return date_string::extended_shortcut(
-            vm, host, shortcut, window, argc, this, first, second,
+            vm, host, shortcut, arg_window, argc, this, first, second,
         );
     }
     if shortcut == Shortcut::REFLECT_GET {
+        let a = site_bits as u8;
+        let resume_pc = (site_bits >> 32) as u32;
         return super::accessor::reflect_get_packed(vm, window, a, argc, resume_pc, first, second);
     }
     #[cfg(test)]
     let before = footprint(vm);
     let reflect = matches!(shortcut, Shortcut::REFLECT_HAS | Shortcut::REFLECT_SET);
     let value = if reflect {
-        reflect_shortcut(vm, shortcut, window, argc, first, second)
+        reflect_shortcut(vm, shortcut, arg_window, argc, first, second)
     } else {
         answer(
             vm,
@@ -653,7 +649,7 @@ fn take_shortcut(
             first,
             second,
             usize::from(argc),
-            window,
+            arg_window,
         )
     };
     if value.is_empty() {
