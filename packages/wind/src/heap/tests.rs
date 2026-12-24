@@ -879,3 +879,19 @@ fn ensure_arena_room_requests_room_for_all_imminent_arenas() {
     assert_eq!(heap.last_room_request, (expected_ptr, first.2 + second.2));
     assert_ne!(heap.cells.as_ptr(), before);
 }
+
+#[test]
+fn settle_handles_duplicate_free_and_unresized_slots() {
+    let mut arena: Arena<Vec<Value>> = Arena::new();
+    let kept = arena.alloc_raw(vec![Value::TRUE]);
+    let freed = arena.alloc_raw(vec![Value::FALSE]);
+    arena.free_raw(freed);
+    // Before `begin_collection`, `clean` has length 0, so `settle` must return `None` cleanly.
+    // After resizing, a live slot settles once and a freed or out-of-range slot returns `None`.
+    assert_eq!(arena.settle(kept), None);
+    arena.begin_collection(true, |_, _| {});
+    assert_eq!(arena.settle(kept).map(Vec::len), Some(1));
+    assert_eq!(arena.settle(kept), None);
+    assert_eq!(arena.settle(freed), None);
+    assert_eq!(arena.settle(999), None);
+}
