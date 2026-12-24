@@ -33,7 +33,9 @@ pub(super) fn promise_id(vm: &Vm, value: Value) -> Option<ObjectId> {
 /// this returns is dropped, so no caller may keep it while it queues a job.
 fn data_mut(vm: &mut Vm, promise: ObjectId) -> Option<ArenaMut<'_, PromiseData>> {
     let &[payload, word] = vm.heap.cells.get(promise.raw() as usize + 1)?;
-    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() || (word >> 32) as u32 != 0 {
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8()
+        || (word >> 32) as u32 != PROMISE_SPILLED
+    {
         return None;
     }
     vm.heap.promises.get_raw_mut(payload as u32)
@@ -236,21 +238,14 @@ fn settle_inline_reject(
 }
 
 #[inline(always)]
-fn settle_inline(
+fn settle_inline_fulfilled(
     vm: &mut Vm,
     host: Host<'_>,
     promise: ObjectId,
     payload: u64,
     word: u64,
-    outcome: Result<Value, Value>,
+    value: Value,
 ) {
-    let value = match outcome {
-        Ok(value) => value,
-        Err(reason) => {
-            settle_inline_reject(vm, host, promise, payload, word, reason);
-            return;
-        }
-    };
     let tag = (word >> 32) as u32;
     let reaction = decode_inline_reaction(tag, payload);
     let mut new_word = (word & 0xFFFF_FFFF) | (u64::from(PROMISE_INLINE_FULFILLED) << 32);
@@ -263,6 +258,21 @@ fn settle_inline(
     }
     if let Some(reaction) = reaction {
         enqueue(vm, host, Job::react(reaction, Ok(value)));
+    }
+}
+
+#[inline(always)]
+fn settle_inline(
+    vm: &mut Vm,
+    host: Host<'_>,
+    promise: ObjectId,
+    payload: u64,
+    word: u64,
+    outcome: Result<Value, Value>,
+) {
+    match outcome {
+        Ok(value) => settle_inline_fulfilled(vm, host, promise, payload, word, value),
+        Err(reason) => settle_inline_reject(vm, host, promise, payload, word, reason),
     }
 }
 
@@ -360,7 +370,15 @@ fn settle_fulfilled_body(vm: &mut Vm, host: Host<'_>, promise: ObjectId, value: 
     let Some(&[payload, word]) = vm.heap.cells.get(promise.raw() as usize + 1) else {
         return;
     };
-    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() || (word >> 32) as u32 != 0 {
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
+        return;
+    }
+    let tag = (word >> 32) as u32;
+    if tag == PROMISE_INLINE_FULFILLED {
+        return;
+    }
+    if tag != PROMISE_SPILLED {
+        settle_inline_fulfilled(vm, host, promise, payload, word, value);
         return;
     }
     let index = payload as u32;
@@ -559,10 +577,28 @@ fn react_to_slow(vm: &mut Vm, host: Host<'_>, promise: ObjectId, index: u32, rea
 /// Returns `false` when the promise is settled or already has reactions.
 #[inline(always)]
 pub(super) fn react_to_pending_fast(vm: &mut Vm, promise: ObjectId, reaction: Reaction) -> bool {
-    let Some(&[payload, word]) = vm.heap.cells.get(promise.raw() as usize + 1) else {
+    let idx = promise.raw() as usize + 1;
+    let Some(&[payload, word]) = vm.heap.cells.get(idx) else {
         return false;
     };
-    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() || (word >> 32) as u32 != 0 {
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
+        return false;
+    }
+    let tag = (word >> 32) as u32;
+    if tag == PROMISE_INLINE_PENDING {
+        let Some((new_tag, new_payload)) = encode_inline_reaction(reaction) else {
+            return false;
+        };
+        if word & u64::from(FLAG_CLEAN) != 0 {
+            vm.heap.record_write(promise);
+        }
+        let new_word = (word & 0xFFFF_FFFF & !u64::from(FLAG_CLEAN)) | (u64::from(new_tag) << 32);
+        if let Some(cell) = vm.heap.cells.get_mut(idx) {
+            *cell = [new_payload, new_word];
+        }
+        return true;
+    }
+    if tag != PROMISE_SPILLED {
         return false;
     }
     let index = payload as u32;

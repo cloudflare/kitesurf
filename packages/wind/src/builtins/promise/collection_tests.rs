@@ -273,6 +273,38 @@ fn inline_pending_promises_spill_cleanly_on_fanout_complex_reject_and_thenable()
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }
 
+#[test]
+fn shortcut_then_and_drain_slot_keep_inline_pending_promises_without_arena_slots() {
+    let mut engine = Engine::new().expect("engine");
+    eval(
+        &mut engine,
+        "function attach(p, fn) { return p.then(fn); } \
+         function attachCatch(p, fn) { return p.catch(fn); } \
+         attach(Promise.resolve(0), v => v); \
+         attachCatch(Promise.resolve(0), e => e); \
+         var go, out1 = '', out2 = 0; \
+         var gate = new Promise(r => { go = r; }); 0",
+    );
+    let before = engine.realm().vm.heap.promises.live_len();
+    eval(
+        &mut engine,
+        "var p1 = attach(gate, v => ({ tag: v.k + '!' })); \
+         var p2 = attachCatch(p1, e => e); 0",
+    );
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    eval(
+        &mut engine,
+        "var p3 = attach(p2, v => { out1 = v.tag; return 99; }); \
+         attach(p3, n => { out2 = n; }); 0",
+    );
+    assert_eq!(engine.realm().vm.heap.promises.live_len(), before);
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    eval(&mut engine, "go({ k: 'ok' }); 0");
+    assert_eq!(eval(&mut engine, "out1 + '|' + out2"), "ok!|99");
+    assert_eq!(engine.realm().vm.heap.promises.live_len(), before);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
 fn gc_now(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
