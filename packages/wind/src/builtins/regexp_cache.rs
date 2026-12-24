@@ -243,6 +243,13 @@ impl CompiledRegExp {
         if self.unicode_input() {
             start = text.character_start(start);
         }
+        let len = match text {
+            TextView::Ascii(text) => text.len(),
+            TextView::Wide(units) => units.len(),
+        };
+        if start > len {
+            return None;
+        }
         let re = &self.regex;
         steps.run(|budget| match text {
             TextView::Ascii(text) => re.find_from_ascii_with_scratch(text, start, budget, scratch),

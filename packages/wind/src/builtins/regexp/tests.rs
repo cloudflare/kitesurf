@@ -16,6 +16,7 @@ mod legacy_case;
 mod protocol;
 mod scratch;
 mod search;
+mod start_scan;
 
 #[rustfmt::skip]
 fn check(src: &str, expected: &str) { assert_eq!(crate::eval_fresh(src).expect(src), expected, "{src}"); }
