@@ -30,6 +30,8 @@ const _: () = assert!(super::STATIC_LAST_ID <= u8::MAX as u32);
 
 #[path = "chunks.rs"]
 mod chunks;
+#[path = "join.rs"]
+mod join;
 #[path = "tail.rs"]
 mod tail;
 use tail::TAIL_APPEND_MAX;
@@ -740,57 +742,6 @@ impl StringArena {
         let mut out = TextBuilder::default();
         let known = out.push_primitive(self, left) && out.push_primitive(self, right);
         known.then(|| Ok(out.finish(self)))
-    }
-
-    /// Joins the parts of an addition chain when all are short ASCII primitives.
-    /// Falls back to `join_add_slow` for longer text or any other kind of value.
-    pub(crate) fn join_add_fast(&mut self, parts: &[Value]) -> Option<StringId> {
-        let mut scratch = core::mem::take(&mut self.scratch);
-        if scratch.len() < SHORT_TEMPLATE {
-            scratch.resize(SHORT_TEMPLATE, 0);
-        }
-        let mut len = 0usize;
-        let mut ok = true;
-        if let Ok(bytes) = <&mut [u8; SHORT_TEMPLATE]>::try_from(scratch.as_mut_slice()) {
-            for &part in parts {
-                if !chunks::push_tiny_part(self, bytes, &mut len, part) {
-                    ok = false;
-                    break;
-                }
-            }
-        } else {
-            ok = false;
-        }
-        if !ok {
-            self.scratch = scratch;
-            return chunks::join_add_slow(self, parts);
-        }
-        let res = self.finish_ascii_join(&scratch[..len]);
-        self.scratch = scratch;
-        res
-    }
-
-    fn finish_ascii_join(&mut self, bytes: &[u8]) -> Option<StringId> {
-        let len = bytes.len();
-        if len == 0 {
-            return Some(StringId::EMPTY);
-        }
-        if len == 1 {
-            return Some(StringId(u32::from(bytes[0]) + 1));
-        }
-        if (2..=super::short_cache::MAX_LEN).contains(&len) {
-            let mut buf = [0u8; SHORT_JOIN_MAX];
-            chunks::copy_slice_no_bulk(&mut buf[..len], bytes);
-            return Some(self.intern_short_cached(&buf, len));
-        }
-        if len <= SHORT {
-            return AsciiText::short_ascii(bytes)
-                .map(|text| self.alloc_with_ascii(StringKind::Ascii(text), true));
-        }
-        core::str::from_utf8(bytes).ok().map(|text| {
-            let ascii = AsciiText::from_ascii(text);
-            self.alloc_with_ascii(StringKind::Ascii(ascii), true)
-        })
     }
 
     /// Joins the parts of a template directly in an inline 14-byte buffer when all
