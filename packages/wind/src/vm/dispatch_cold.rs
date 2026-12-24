@@ -938,13 +938,6 @@ pub(super) enum BackwardOutcome {
     Yield,
     Return,
 }
-/// Collects, and returns whether the registers have moved. An embedder first writes back what it
-/// has cached, which can call a setter of the page, and its frames need registers as well.
-fn collect_moves_registers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> bool {
-    let before = vm.regs.as_ptr();
-    let _ = vm.collect_due(host);
-    vm.regs.as_ptr() != before
-}
 #[cold]
 #[inline(never)]
 pub(super) fn backward_slow(
@@ -967,8 +960,9 @@ pub(super) fn backward_slow(
             };
         }
     }
-    let moved = if live >= gc_threshold {
-        let moved = collect_moves_registers(vm, host);
+    let due = live >= gc_threshold;
+    let moved = if due || vm.heap.should_collect_for_cells(live) {
+        let moved = vm.collect_back_edge(host, due);
         back_edges.note_live(vm.heap.live_bytes());
         moved
     } else {

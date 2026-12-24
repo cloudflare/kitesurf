@@ -315,6 +315,7 @@ impl Heap {
         assert!(end <= MAX_GRANULES, "the heap is too large for a buffer");
         self.reserve_granules(PAGE_GRANULES as usize);
         self.cells.resize(end, [0; 2]);
+        self.update_cells_near_growth();
         self.page_class.push(PAGE_OF_BUFFERS);
         for granule in (start..end).step_by(granules_of(LARGEST)).rev() {
             self.keep_buffer(granule, LARGEST);

@@ -32,6 +32,7 @@ const MAX_POOR_ROOM: usize = 32 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub(crate) struct Pace {
     full_at: usize,
+    full_kept: usize,
     kept: usize,
     kept_live: usize,
     kept_buffers: usize,
@@ -41,8 +42,8 @@ pub(crate) struct Pace {
     misses: u8,
     skips: u8,
     poor_fulls: u8,
+    young_mb: u8,
     compile_after: usize,
-    young_room: usize,
     peak_non_buffer: usize,
 }
 
@@ -50,6 +51,7 @@ impl Default for Pace {
     fn default() -> Self {
         Self {
             full_at: 0,
+            full_kept: 0,
             kept: 0,
             kept_live: 0,
             kept_buffers: 0,
@@ -59,18 +61,41 @@ impl Default for Pace {
             misses: 0,
             skips: 0,
             poor_fulls: 0,
+            young_mb: 1,
             compile_after: 0,
-            young_room: MIN_YOUNG_BYTES,
             peak_non_buffer: 0,
         }
     }
 }
 
 impl Pace {
+    fn young_step(&self) -> usize {
+        let room = usize::from(self.young_mb) * MIN_YOUNG_BYTES;
+        (self.kept / 4).max(room).min(MAX_YOUNG_BYTES)
+    }
+
+    fn near_margin(&self) -> usize {
+        let budget = self.full_at.saturating_sub(self.full_kept);
+        self.young_step().min(budget / 2)
+    }
+
     /// Old objects only die in a full collection, so one is due when they have grown enough.
     /// The same goes for programs that keep most of what they create.
     pub(crate) fn wants_full(&self) -> bool {
-        self.kept >= self.full_at || self.kept_buffers >= self.buffer_at || self.skips > 0
+        self.kept.saturating_add(self.near_margin()) >= self.full_at
+            || self.kept_buffers >= self.buffer_at
+            || self.skips > 0
+    }
+
+    /// Pulls a nearly-due full collection ahead of cell-table growth only when old objects have
+    /// grown and backoff is inactive, so young loops and Splay/doxbee never pay extra fulls.
+    pub(crate) fn near_full_for_cells(&self, non_buffer: usize) -> bool {
+        let budget = self.full_at.saturating_sub(self.full_kept);
+        self.full_at > 0
+            && self.misses == 0
+            && self.poor_fulls == 0
+            && self.kept > self.full_kept.saturating_add(budget / 4)
+            && non_buffer.saturating_add(MIN_YOUNG_BYTES.min(budget / 2)) >= self.full_at
     }
 
     pub(crate) fn buffer_at(&self) -> usize {
@@ -84,7 +109,7 @@ impl Pace {
         let goal = if self.wants_full() {
             self.full_at
         } else {
-            let young = (self.kept / 4).max(self.young_room).min(MAX_YOUNG_BYTES);
+            let young = self.young_step();
             self.full_at.min(self.kept.saturating_add(young))
         };
         goal.max(self.kept.saturating_add(MIN_YOUNG_BYTES))
@@ -112,7 +137,7 @@ impl Pace {
         let room = if self.wants_full() {
             self.full_at.saturating_sub(self.kept)
         } else {
-            let young = (self.kept / 4).max(self.young_room).min(MAX_YOUNG_BYTES);
+            let young = self.young_step();
             self.full_at.saturating_sub(self.kept).min(young)
         };
         self.kept_live.saturating_add(room.max(MIN_YOUNG_BYTES))
@@ -173,10 +198,11 @@ impl Pace {
             }
         }
         self.kept = non_buffer;
+        self.full_kept = non_buffer;
         self.kept_live = live;
         self.kept_buffers = buffers;
         self.full_buffers = buffers;
-        self.young_room = MIN_YOUNG_BYTES;
+        self.young_mb = 1;
         let mut room = (owned / 7 * 3).max(owned.min(MAX_DOUBLING_BYTES));
         if self.poor_fulls >= 2 {
             room = room.max(owned.min(MAX_POOR_ROOM));
@@ -211,10 +237,10 @@ impl Pace {
         if is_worth_it(freed, young) {
             self.misses = 0;
             self.poor_fulls = 0;
-            self.young_room = (self.young_room * 2).min(MAX_YOUNG_BYTES);
+            self.young_mb = (self.young_mb * 2).min(4);
             return;
         }
-        self.young_room = (self.young_room / 2).max(MIN_YOUNG_BYTES);
+        self.young_mb = (self.young_mb / 2).max(1);
         self.misses = (self.misses + 1).min(MAX_MISSES);
         self.skips = (1u8 << self.misses) - 1;
     }
@@ -258,11 +284,15 @@ mod tests {
     fn young_collections_go_on_until_the_old_part_has_grown() {
         let mut pace = Pace::default();
         pace.after_full(70 * MB, 70 * MB, 0, 0, 0, false);
-        for (before, kept, next) in [(74, 72, 76), (90, 80, 84), (100, 90, 94), (110, 97, 100)] {
+        for (before, kept, next) in [(74, 72, 76), (90, 80, 84), (100, 90, 94), (105, 95, 99)] {
             pace.after_young(before * MB, kept * MB, 0);
             assert!(!pace.wants_full(), "{kept}");
             assert_eq!(pace.next_at(), next * MB);
         }
+        pace.after_young(110 * MB, 97 * MB, 0);
+        assert_eq!(pace.misses, 0);
+        assert!(pace.wants_full());
+        assert_eq!(pace.next_at(), 100 * MB);
         pace.after_young(120 * MB, 101 * MB, 0);
         assert_eq!(pace.misses, 0);
         assert!(pace.wants_full());

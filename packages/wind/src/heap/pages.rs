@@ -133,6 +133,7 @@ pub(crate) struct Pages {
     used: Vec<u32>,
     /// The most bytes of cells there were at the start of a collection since the last full one.
     pub(super) needed: usize,
+    pub(super) cells_near_growth: bool,
 }
 
 /// What a sweep of one page looked at and freed.
@@ -418,6 +419,7 @@ impl Heap {
         self.reserve_granules(PAGE_GRANULES as usize);
         self.cells
             .resize(start as usize + PAGE_GRANULES as usize, [0u64; 2]);
+        self.update_cells_near_growth();
         self.page_class.push(class as u8);
         self.pages.used.push(start >> PAGE_SHIFT);
         let stride = class.granules_per_cell();
@@ -436,6 +438,7 @@ impl Heap {
         if !full {
             return used;
         }
+        self.pages.cells_near_growth = false;
         self.pages.free = Default::default();
         (1..self.page_class.len() as u32).collect()
     }
@@ -500,6 +503,7 @@ impl Heap {
         self.bump_end = [0; 4];
         self.pages.used.clear();
         self.pages.free = Default::default();
+        self.pages.cells_near_growth = false;
     }
     #[cold]
     #[inline(never)]

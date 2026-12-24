@@ -39,10 +39,24 @@ impl Vm {
     #[inline(never)]
     fn look_at_heap(&mut self, host: &mut dyn HostHooks<Vm>) {
         self.heap.strings.call_limit = MAX_CALL_DEPTH;
-        self.heap.ensure_arena_room();
         if self.heap.gc_due() {
             self.collect_due(host);
+        } else if self.heap.should_collect_for_cells(self.heap.live_bytes()) {
+            let _ = self.collect_all(host, false);
         }
+        self.heap.ensure_arena_room();
+    }
+
+    /// Collects at a loop back-edge and reports whether host hooks reallocated `self.regs`.
+    /// Runs a full collection directly when triggered ahead of imminent cell-table growth.
+    pub(super) fn collect_back_edge(&mut self, host: &mut dyn HostHooks<Vm>, due: bool) -> bool {
+        let before = self.regs.as_ptr();
+        if due {
+            let _ = self.collect_due(host);
+        } else {
+            let _ = self.collect_all(host, false);
+        }
+        self.regs.as_ptr() != before
     }
 
     /// Makes room for new objects. Usually it is enough to look at the young ones.

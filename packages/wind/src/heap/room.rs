@@ -157,6 +157,20 @@ pub(super) fn written_growth(written: &Vec<ObjectId>) -> Option<(usize, usize, u
 }
 
 impl Heap {
+    pub(super) fn update_cells_near_growth(&mut self) {
+        let cap = self.cells.capacity();
+        self.pages.cells_near_growth = cap * GRANULE_BYTES >= 256 * 1024
+            && cap.saturating_sub(self.cells.len()) <= 4 * PAGE_GRANULES as usize;
+    }
+
+    pub(crate) fn should_collect_for_cells(&self, live: usize) -> bool {
+        if self.unswept.is_some() || !self.pages.cells_near_growth {
+            return false;
+        }
+        self.pace
+            .near_full_for_cells(live.saturating_sub(self.buffer_bytes()))
+    }
+
     pub(super) fn reserve_granules(&mut self, additional: usize) {
         let len = self.cells.len();
         if len + additional > self.cells.capacity() {
