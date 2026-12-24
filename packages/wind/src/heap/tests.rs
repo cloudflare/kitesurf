@@ -920,3 +920,33 @@ fn try_alloc_zeroed_bytes_and_array_buffer_oom() {
 
 #[path = "empty_array_tests.rs"]
 mod empty_array_tests;
+
+#[test]
+fn packed_f64_push_steps_capacity_4_to_16_to_64_with_exact_bytes() {
+    let mut arena = ElementsArena::new();
+    let mut init_f64 = Vec::with_capacity(4);
+    init_f64.extend_from_slice(&[0.5, 1.5, 2.5, 3.5]);
+    let floats = arena.alloc(ElementsKind::PackedF64(init_f64));
+    let mut init_i32 = Vec::with_capacity(4);
+    init_i32.extend_from_slice(&[1, 2, 3, 4]);
+    let ints = arena.alloc(ElementsKind::PackedI32(init_i32));
+    for (target_len, want_cap) in [(5, 16), (16, 16), (17, 64), (64, 64), (65, 128)] {
+        while arena.len(floats) < target_len {
+            let n = arena.len(floats);
+            let next = arena.push_one(floats, Value::from_f64(f64::from(n) + 0.5));
+            assert_eq!(next, Value::from_i32((n + 1) as i32));
+        }
+        let Some(ElementsKind::PackedF64(data)) = arena.get(floats) else {
+            panic!("expected PackedF64");
+        };
+        assert_eq!(data.len(), target_len as usize);
+        assert_eq!(data.capacity(), want_cap);
+        assert_eq!(arena.buffer_bytes(), arena.recompute_bytes());
+    }
+    assert_eq!(arena.push_one(ints, Value::from_i32(5)), Value::from_i32(5));
+    let Some(ElementsKind::PackedI32(data)) = arena.get(ints) else {
+        panic!("expected PackedI32");
+    };
+    assert_eq!(data.capacity(), 8);
+    assert_eq!(arena.buffer_bytes(), arena.recompute_bytes());
+}
