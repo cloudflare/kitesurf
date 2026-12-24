@@ -6,6 +6,8 @@
 
 use std::ops::Range;
 
+use thin_vec::ThinVec;
+
 use super::walk::nested::Mark;
 use super::record::{
     BlockRecord, ParagraphOverflow, ParagraphRecord, PositionedRecord, RecordList, NO_RECORD,
@@ -219,7 +221,7 @@ fn splice_list<T: Copy>(
     span: Span,
     new: &RecordList<T>,
 ) -> Result<(), &'static str> {
-    let mut entries = Vec::with_capacity(list.entries().len() + new.entries().len());
+    let mut entries = ThinVec::with_capacity(list.entries().len() + new.entries().len());
     for &(id, value) in list.entries() {
         if id < span.start {
             entries.push((id, value));
@@ -617,7 +619,7 @@ impl Records {
         }
         self.leaf_spaces = spaces;
 
-        let mut saved = Vec::new();
+        let mut saved = ThinVec::new();
         for (id, entry) in self.reuse.saved.entries() {
             if *id < s {
                 if entry.end.block <= s {
@@ -637,7 +639,7 @@ impl Records {
             saved.push((spans.block.rebase(*id)?, copy));
         }
         *self.reuse.saved.entries_mut() = saved;
-        let mut hits = Vec::new();
+        let mut hits = ThinVec::new();
         let mut removed = 0u32;
         for (id, count) in self.reuse.hits.entries() {
             let end = id.checked_add(*count).ok_or("hits")?;

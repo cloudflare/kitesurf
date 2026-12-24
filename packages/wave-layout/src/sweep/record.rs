@@ -7,6 +7,7 @@
 use std::mem::size_of;
 
 use rustc_hash::FxHashMap;
+use thin_vec::ThinVec;
 use wave_dom::NodeId;
 
 use crate::geometry::PhysicalRect;
@@ -75,7 +76,7 @@ pub(super) struct CounterPiece {
 #[derive(Debug, Default)]
 pub(super) struct CounterPieces {
     buffer: String,
-    pieces: Vec<CounterPiece>,
+    pieces: ThinVec<CounterPiece>,
     seen: FxHashMap<(NodeId, bool), ()>,
 }
 
@@ -169,7 +170,9 @@ const _: () = assert!(size_of::<BlockRecord>() == 64);
 const _: () = assert!(size_of::<ParagraphRecord>() == 40);
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(size_of::<PositionedRecord>() <= 60);
+const _: () = assert!(size_of::<PositionedRecord>() == 60);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<RecordList<f32>>() <= 4);
 
 const CHUNK_BYTES: usize = 64 * 1024;
 
@@ -350,13 +353,13 @@ impl Chunks<BlockRecord> {
 /// Values keyed by record, kept in record order for binary search and truncation.
 #[derive(Debug)]
 pub(super) struct RecordList<T> {
-    entries: Vec<(u32, T)>,
+    entries: ThinVec<(u32, T)>,
 }
 
 impl<T> Default for RecordList<T> {
     fn default() -> Self {
         Self {
-            entries: Vec::new(),
+            entries: ThinVec::new(),
         }
     }
 }
@@ -416,7 +419,7 @@ impl<T> RecordList<T> {
         &self.entries
     }
 
-    pub(super) fn entries_mut(&mut self) -> &mut Vec<(u32, T)> {
+    pub(super) fn entries_mut(&mut self) -> &mut ThinVec<(u32, T)> {
         &mut self.entries
     }
 }

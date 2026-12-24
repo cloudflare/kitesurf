@@ -9,6 +9,7 @@ use std::mem::size_of;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use style::servo_arc::Arc as ServoArc;
+use thin_vec::ThinVec;
 use wave_dom::arena::ChunkedArena;
 use wave_dom::{Document, NodeId};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -46,11 +47,11 @@ const _: () = assert!(size_of::<StyleId>() == 4);
 const _: () = assert!(size_of::<BoxNode>() == 32);
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(size_of::<BoxMetadata>() <= 32);
+const _: () = assert!(size_of::<BoxMetadata>() == 32);
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(size_of::<PseudoSource>() <= 16);
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(size_of::<TextSlice>() <= 16);
+const _: () = assert!(size_of::<TextSlice>() == 16);
 
 /// Structural role of a box in the CSS box tree.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -303,9 +304,9 @@ pub struct BoxTree {
     boxes: ChunkedArena<BoxNode>,
     styles: StyleTable,
     computed_style_ids: FxHashMap<usize, StyleId>,
-    meta_table: Vec<BoxMetadata>,
-    synthetic_texts: Vec<String>,
-    text_slices: Vec<TextSlice>,
+    meta_table: ThinVec<BoxMetadata>,
+    synthetic_texts: ThinVec<String>,
+    text_slices: ThinVec<TextSlice>,
     pseudo_sources: FxHashMap<BoxId, PseudoSource>,
     content_images: FxHashMap<BoxId, String>,
     first_line_boxes: FxHashMap<NodeId, BoxId>,
@@ -318,7 +319,7 @@ pub struct BoxTree {
     has_ruby: bool,
     /// Boxes with a natural size that follows the state of their control. Every layout compares
     /// it, and most pages have few of them.
-    form_controls: Vec<BoxId>,
+    form_controls: ThinVec<BoxId>,
     /// Elements whose computed `content-visibility` is `auto`.
     auto_nodes: FxHashSet<NodeId>,
     /// The `auto` elements whose contents the current box styles skip.

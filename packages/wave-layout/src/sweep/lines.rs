@@ -6,7 +6,10 @@
 //! lines of the paragraphs near the screen, which are shaped and placed now into one buffer for a
 //! band and dropped as a whole. Nothing is kept between bands, so nothing can go stale.
 
+use std::mem::size_of;
+
 use smallvec::SmallVec;
+use thin_vec::ThinVec;
 use wave_dom::{Document, NodeId, NodeKind};
 
 use super::record::{ParagraphRecord, NO_RECORD};
@@ -203,13 +206,16 @@ pub(crate) struct Band {
     lines: Vec<LineOut>,
     runs: Vec<RunOut>,
     glyphs: Vec<GlyphOut>,
-    boxes: Vec<BoxOut>,
-    atomics: Vec<AtomicOut>,
+    boxes: ThinVec<BoxOut>,
+    atomics: ThinVec<AtomicOut>,
     /// One entry per paragraph from `first` on, in paragraph order.
     entries: Vec<Entry>,
     first: u32,
     counts: [u32; REFUSAL_NAMES.len() + 1],
 }
+
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<Band>() <= 88);
 
 /// The slot of a refusal in the counts. The enum order matches the slots.
 pub(super) fn refusal_slot(refusal: Refusal) -> usize {
