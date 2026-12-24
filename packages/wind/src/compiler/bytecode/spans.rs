@@ -47,23 +47,34 @@ impl SpanTable {
         let mut runs: SmallVec<[u8; 256]> = SmallVec::new();
         let mut index = Vec::new();
         let mut state = Checkpoint::default();
-        for (number, run) in spans.chunk_by(|left, right| left == right).enumerate() {
+        let mut buf = [0u8; 24];
+        let mut number = 0usize;
+        let mut at = 0usize;
+        while at < spans.len() {
             if number > 0 && number.is_multiple_of(INDEXED_RUNS) {
                 state.byte = runs.len() as u32;
                 index.push(state);
             }
-            let Span { start, end } = run[0];
+            let Span { start, end } = spans[at];
+            let first = at;
+            at += 1;
+            while at < spans.len() && spans[at] == spans[first] {
+                at += 1;
+            }
             let start_here = start.wrapping_sub(origin);
-            let count = run.len() as u64;
+            let count = (at - first) as u64;
             let moved = zigzag(start_here.wrapping_sub(state.start) as i32);
             let short_count = (count - 1).min(MANY_WORDS);
-            write_number(&mut runs, u64::from(moved) << 2 | short_count);
+            let mut used = 0usize;
+            write_number(&mut buf, &mut used, u64::from(moved) << 2 | short_count);
             if short_count == MANY_WORDS {
-                write_number(&mut runs, count);
+                write_number(&mut buf, &mut used, count);
             }
-            write_number(&mut runs, u64::from(end.wrapping_sub(start)));
+            write_number(&mut buf, &mut used, u64::from(end.wrapping_sub(start)));
+            runs.extend_from_slice(&buf[..used]);
             state.start = start_here;
             state.word += count as u32;
+            number += 1;
         }
         // Shrink large spilled runs in place once the cell table is promoted, avoiding a copy
         // above the AST while leaving pre-promotion top-level compiles on their compact path.
@@ -288,12 +299,20 @@ impl SpanReader<'_> {
 
 /// Seven bits per byte, the lowest first. Nearly all distances and lengths in a function are
 /// small, so a run takes two or three bytes.
-fn write_number(out: &mut SmallVec<[u8; 256]>, mut value: u64) {
+#[inline(always)]
+fn write_number(buf: &mut [u8; 24], used: &mut usize, mut value: u64) {
+    if value < 0x80 {
+        buf[*used] = value as u8;
+        *used += 1;
+        return;
+    }
     while value >= 0x80 {
-        out.push(value as u8 | 0x80);
+        buf[*used] = value as u8 | 0x80;
+        *used += 1;
         value >>= 7;
     }
-    out.push(value as u8);
+    buf[*used] = value as u8;
+    *used += 1;
 }
 
 /// Small numbers of either sign become small numbers without one. The start of a call comes

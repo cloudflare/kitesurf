@@ -285,7 +285,11 @@ impl<'a> Lexer<'a> {
             }
             let cur = bytes[pos];
             if cur == b' ' {
-                pos += 1;
+                if bytes.get(pos + 1) == Some(&b' ') {
+                    pos += swar::swar_skip_spaces(&bytes[pos..]);
+                } else {
+                    pos += 1;
+                }
                 continue;
             }
             if cur == b'\n' {
