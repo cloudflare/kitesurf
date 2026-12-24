@@ -668,6 +668,16 @@ impl<'a, 'r> Sweep<'a, 'r> {
         ) {
             return sizes;
         }
+        self.old_intrinsic_widths(node, space)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn old_intrinsic_widths(
+        &mut self,
+        node: NodeId,
+        space: &ConstraintSpace,
+    ) -> IntrinsicSizes {
         let old = self.islands.layout;
         let Some(box_id) = old.box_id(node) else {
             return IntrinsicSizes::default();
@@ -811,10 +821,11 @@ struct TopEdge {
     is_open: bool,
 }
 
+#[inline(never)]
 fn open_moves(
     parent: &Frame,
     space: &mut Option<&mut Floats>,
-    top: Top,
+    top: &Top,
     edge: &TopEdge,
     clears_open: bool,
 ) {
@@ -831,10 +842,12 @@ fn open_moves(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn clear_position(
     parent: &Frame,
     space: Option<&Floats>,
-    top: Top,
+    top: &Top,
     pre: f32,
     clears_open: bool,
     limit: usize,
@@ -857,10 +870,11 @@ fn clear_position(
     (placed, has_clearance)
 }
 
+#[inline(never)]
 fn settle_top_edge(
     parent: &Frame,
     space: &mut Option<&mut Floats>,
-    top: Top,
+    top: &Top,
     edge: &TopEdge,
     clears_open: bool,
     limit: usize,
@@ -881,7 +895,7 @@ fn settle_top_edge(
     }
 }
 
-fn band_inline(floats: &Floats, top: Top, at: f32) -> f32 {
+fn band_inline(floats: &Floats, top: &Top, at: f32) -> f32 {
     if top.auto_inline {
         let (_, start, end) = floats.band_for_block(at, 0.0, top.height, top.margins);
         (end - start).max(0.0)
@@ -890,10 +904,11 @@ fn band_inline(floats: &Floats, top: Top, at: f32) -> f32 {
     }
 }
 
+#[inline(never)]
 fn band_position(
     parent: &Frame,
     space: &mut Option<&mut Floats>,
-    top: Top,
+    top: &Top,
     search: f32,
     edge: &mut TopEdge,
     has_clearance: bool,
@@ -942,11 +957,12 @@ fn band_position(
     (placed, Some((ls, le)))
 }
 
+#[inline(never)]
 fn close_edge(
     parent: &mut Frame,
     space: &mut Option<&mut Floats>,
     edge: &TopEdge,
-    top: Top,
+    top: &Top,
     placed: f32,
     has_clearance: bool,
 ) -> f32 {
@@ -985,11 +1001,13 @@ fn close_edge(
     placed
 }
 
+#[cold]
+#[inline(never)]
 fn adjust_band_child(
     frames: &mut [Frame],
     styles: &Styles,
     records: &mut Records,
-    top: Top,
+    top: &Top,
     band: Option<(f32, f32)>,
     edge_left: f32,
     parent_width: f32,
@@ -1078,13 +1096,16 @@ impl<'a, 'r> Sweep<'a, 'r> {
         } else {
             before
         };
-        open_moves(parent, &mut space, top, &edge, clears_open);
+        open_moves(parent, &mut space, &top, &edge, clears_open);
         // A block with a top edge settles the floats its margins leave open, as fc/block.rs does.
         if settles_top {
-            settle_top_edge(parent, &mut space, top, &edge, clears_open, float_limit);
+            settle_top_edge(parent, &mut space, &top, &edge, clears_open, float_limit);
         }
-        let (mut placed, has_clearance) =
-            clear_position(parent, space.as_deref(), top, pre, clears_open, float_limit);
+        let (mut placed, has_clearance) = if top.clears {
+            clear_position(parent, space.as_deref(), &top, pre, clears_open, float_limit)
+        } else {
+            (pre, clears_open)
+        };
         let mut band_placed = None;
         if top.is_bfc {
             let search = if edge.is_open && !has_clearance {
@@ -1093,31 +1114,34 @@ impl<'a, 'r> Sweep<'a, 'r> {
                 placed
             };
             let (band_y, band) =
-                band_position(parent, &mut space, top, search, &mut edge, has_clearance);
+                band_position(parent, &mut space, &top, search, &mut edge, has_clearance);
             placed = band_y;
             band_placed = band;
         }
-        placed = close_edge(parent, &mut space, &edge, top, placed, has_clearance);
-        let (edge_left, parent_width, parent_height) =
-            (parent.used.edge_left, parent.used.width, parent.used.height);
-        adjust_band_child(
-            frames,
-            self.styles,
-            self.records,
-            top,
-            band_placed,
-            edge_left,
-            parent_width,
-            parent_height,
-            dir,
-        );
+        placed = close_edge(parent, &mut space, &edge, &top, placed, has_clearance);
+        if band_placed.is_some() {
+            let (edge_left, parent_width, parent_height) =
+                (parent.used.edge_left, parent.used.width, parent.used.height);
+            adjust_band_child(
+                frames,
+                self.styles,
+                self.records,
+                &top,
+                band_placed,
+                edge_left,
+                parent_width,
+                parent_height,
+                dir,
+            );
+        }
         self.settle(index, top.line);
-        placed + self.marker_push(index, top, placed)
+        placed + self.marker_push(index, &top, placed)
     }
 
     /// How far the marker of a list item moves the child with the first line down. The marker of
     /// most items has the font of that line, and then it fits.
-    fn marker_push(&mut self, index: usize, top: Top, placed: f32) -> f32 {
+    #[inline(never)]
+    fn marker_push(&mut self, index: usize, top: &Top, placed: f32) -> f32 {
         let parent = &mut self.state.frames[index];
         if !parent.has(FRAME_MARKER) {
             return 0.0;
@@ -1130,18 +1154,22 @@ impl<'a, 'r> Sweep<'a, 'r> {
         };
         let edge_top = parent.used.edge_top;
         if self.depth != 0 {
-            self.refusal = Some(Reason::Marker);
-            return 0.0;
+            return self.refuse_marker();
         }
         let Some(style) = self.doc.element(node).and_then(|el| self.styles.of(el)) else {
-            self.refusal = Some(Reason::Marker);
-            return 0.0;
+            return self.refuse_marker();
         };
         let Some(old) = self.live_block(index, node, style, "marker") else {
-            self.refusal = Some(Reason::Marker);
-            return 0.0;
+            return self.refuse_marker();
         };
         (old.rect.y - edge_top - placed).max(0.0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refuse_marker(&mut self) -> f32 {
+        self.refusal = Some(Reason::Marker);
+        0.0
     }
 
     /// Whether a block that collapses through has clearance below the parent's floats.
@@ -1184,6 +1212,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
     }
 
     /// Move the content of a block that aligns its content in the block axis.
+    #[inline(never)]
     fn shift_aligned_content(&mut self, index: usize) {
         let frame = &self.state.frames[index];
         if frame.old_height.is_some() {
@@ -1255,28 +1284,8 @@ impl<'a, 'r> Sweep<'a, 'r> {
     fn close(&mut self) {
         let index = self.state.frames.len() - 1;
         let node = self.state.frames[index].node;
-        // A closed `details` hides content that still has baselines in the old engine, so its own
-        // baselines come from there. Nested layouts refuse it before they get here.
         if flat::is_closed(self.doc, node) {
-            let hidden = flat::has_hidden_box(self.doc, self.styles, node);
-            let old = if hidden {
-                let id = self.islands.layout.box_id(node);
-                index.checked_sub(1).zip(id).and_then(|(parent, id)| {
-                    self.live_flow(parent, id, Reason::Cut("closed"), None)
-                })
-            } else {
-                None
-            };
-            let frame = &mut self.state.frames[index];
-            if let Some(old) = old {
-                frame.first_baseline = old.first_baseline;
-                frame.last_baseline = old.last_baseline;
-            }
-            if hidden {
-                frame.cursor += frame.pending.sum();
-                frame.pending = Strut::default();
-                frame.flags |= FRAME_SOLID;
-            }
+            self.close_closed(index, node);
         }
         let context = self.state.frames[index].context as usize;
         let floats_in = self
@@ -1344,6 +1353,32 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let ending = self.state.frames[index].ending(self.doc, floats_end, contain);
         let cleared_through = self.settle_ending(index, ending);
         self.finish(index, ending, hides_baselines, floats_in, cleared_through);
+    }
+
+    /// A closed `details` hides content that still has baselines in the old engine, so its own
+    /// baselines come from there. Nested layouts refuse it before they get here.
+    #[cold]
+    #[inline(never)]
+    fn close_closed(&mut self, index: usize, node: NodeId) {
+        let hidden = flat::has_hidden_box(self.doc, self.styles, node);
+        let old = if hidden {
+            let id = self.islands.layout.box_id(node);
+            index.checked_sub(1).zip(id).and_then(|(parent, id)| {
+                self.live_flow(parent, id, Reason::Cut("closed"), None)
+            })
+        } else {
+            None
+        };
+        let frame = &mut self.state.frames[index];
+        if let Some(old) = old {
+            frame.first_baseline = old.first_baseline;
+            frame.last_baseline = old.last_baseline;
+        }
+        if hidden {
+            frame.cursor += frame.pending.sum();
+            frame.pending = Strut::default();
+            frame.flags |= FRAME_SOLID;
+        }
     }
 
     /// Give an open block its place before it ends; a cleared through block needs its strut.

@@ -13,7 +13,7 @@ use style::properties::LonghandId;
 use style::selector_parser::PseudoElement;
 use style::values::computed::{Display as StyloDisplay, ListStylePosition, Quotes};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
-use wave_dom::element::NamespaceId;
+use wave_dom::element::{ElementData, NamespaceId};
 use wave_dom::flat_tree::{flat_parent, for_each_flat_child};
 use wave_dom::{Document, NaturalSize, NodeId};
 
@@ -196,6 +196,7 @@ impl<'a> Walker<'a> {
     }
 
     /// The style of a pseudo element, extracted once per computed style.
+    #[inline(never)]
     fn style_of(&mut self, computed: &style::properties::ComputedValues) -> Rc<BoxStyle> {
         let address = computed as *const style::properties::ComputedValues as usize;
         match self.pseudo_styles.get(&address) {
@@ -219,6 +220,48 @@ impl<'a> Walker<'a> {
         id
     }
 
+    #[inline(never)]
+    fn push_summary(&mut self) {
+        self.frames.push(SummaryFrame {
+            counters: Vec::new(),
+            lists: Vec::new(),
+            quotes: self.quote_depth,
+            budget: self.budget,
+        });
+    }
+
+    /// What the primary style of an element can generate, kept in the address-keyed cache.
+    #[inline(never)]
+    fn primary_bits_of(
+        &mut self,
+        cv: &style::properties::ComputedValues,
+        address: usize,
+        slot: usize,
+    ) -> u8 {
+        let display = *cv.get_box().get_display();
+        let counters = cv.get_counters();
+        let has_ops = !counters.counter_reset.is_empty()
+            || !counters.counter_increment.is_empty()
+            || !counters.counter_set.is_empty();
+        let mut bits = u8::from(has_ops);
+        if matches!(display, StyloDisplay::None) {
+            bits |= 2;
+        } else if display.is_list_item() {
+            bits |= 4;
+            if matches!(cv.get_list().list_style_position, ListStylePosition::Inside)
+                || (display.outside() == DisplayOutside::Inline
+                    && display.inside() != DisplayInside::FlowRoot)
+            {
+                bits |= MARKER_INSIDE_BIT;
+            }
+        } else if matches!(display, StyloDisplay::Contents) {
+            bits |= 8;
+        }
+        self.primary_bits[slot] = (address, bits);
+        bits
+    }
+
+    #[inline(never)]
     fn touch_counter(&mut self, name: &str) {
         let value = self.counters.value(name);
         for frame in &mut self.frames {
@@ -228,6 +271,7 @@ impl<'a> Walker<'a> {
         }
     }
 
+    #[inline(never)]
     fn touch_list(&mut self, owner: NodeId, value: i32) {
         for frame in &mut self.frames {
             if !frame.lists.iter().any(|(known, _)| *known == owner) {
@@ -236,6 +280,7 @@ impl<'a> Walker<'a> {
         }
     }
 
+    #[inline(never)]
     fn touch_ops(&mut self, ops: &[CounterOp]) {
         for op in ops {
             let name = op.name();
@@ -246,18 +291,14 @@ impl<'a> Walker<'a> {
     /// Enter an element in document order. The returned flags say what it can generate.
     pub(crate) fn enter(&mut self, node: NodeId) -> u8 {
         if self.summaries {
-            self.frames.push(SummaryFrame {
-                counters: Vec::new(),
-                lists: Vec::new(),
-                quotes: self.quote_depth,
-                budget: self.budget,
-            });
+            self.push_summary();
         }
-        let Some(el) = self.doc.element(node) else {
+        let doc = self.doc;
+        let Some(el) = doc.element(node) else {
             self.counters.enter_element(node, &[], false, false);
             return 0;
         };
-        let (mut flags, bits) = {
+        let (flags, bits) = {
             let data = el.stylo_data.borrow();
             let pseudos = &data.styles.pseudos;
             let mut flags = 0;
@@ -278,27 +319,7 @@ impl<'a> Walker<'a> {
                     let bits = if cached.0 == address {
                         cached.1
                     } else {
-                        let display = *cv.get_box().get_display();
-                        let c = cv.get_counters();
-                        let has_ops = !c.counter_reset.is_empty()
-                            || !c.counter_increment.is_empty()
-                            || !c.counter_set.is_empty();
-                        let mut bits = u8::from(has_ops);
-                        if matches!(display, StyloDisplay::None) {
-                            bits |= 2;
-                        } else if display.is_list_item() {
-                            bits |= 4;
-                            if matches!(cv.get_list().list_style_position, ListStylePosition::Inside)
-                                || (display.outside() == DisplayOutside::Inline
-                                    && display.inside() != DisplayInside::FlowRoot)
-                            {
-                                bits |= MARKER_INSIDE_BIT;
-                            }
-                        } else if matches!(display, StyloDisplay::Contents) {
-                            bits |= 8;
-                        }
-                        self.primary_bits[slot] = (address, bits);
-                        bits
+                        self.primary_bits_of(cv, address, slot)
                     };
                     (flags, Some(bits))
                 }
@@ -311,15 +332,21 @@ impl<'a> Walker<'a> {
         if bits & 2 != 0 {
             return HAS_NONE;
         }
+        let name: &str = &el.local_name;
+        if bits & (1 | 4 | 8) == 0 && flags == 0 && !is_implicit_list(name) {
+            self.counters.enter_element(node, &[], false, false);
+            return 0;
+        }
+        self.enter_ops(node, el, bits, flags)
+    }
+
+    /// Enter an element that has counters, a list or generated content of its own.
+    #[inline(never)]
+    fn enter_ops(&mut self, node: NodeId, el: &ElementData, bits: u8, mut flags: u8) -> u8 {
         let has_ops = bits & 1 != 0;
         let is_list_item = bits & 4 != 0;
         let is_contents = bits & 8 != 0;
         let name: &str = &el.local_name;
-        let is_implicit_list = matches!(name, "ol" | "ul" | "menu" | "dir");
-        if !has_ops && !is_implicit_list && !is_list_item && !is_contents && flags == 0 {
-            self.counters.enter_element(node, &[], false, false);
-            return 0;
-        }
         let ops = self.element_ops(node, name, has_ops);
         self.touch_ops(&ops);
         let ordinal = if is_list_item {
@@ -358,8 +385,9 @@ impl<'a> Walker<'a> {
         flags
     }
 
+    #[inline(never)]
     fn element_ops(&self, node: NodeId, name: &str, has_ops: bool) -> Vec<CounterOp> {
-        let implicit_list = matches!(name, "ol" | "ul" | "menu" | "dir");
+        let implicit_list = is_implicit_list(name);
         if !has_ops {
             if implicit_list {
                 return vec![implicit_list_op(self.doc, node, name)];
@@ -414,12 +442,19 @@ impl<'a> Walker<'a> {
 
     /// Leave an element after all of its children and its `::after`, and return what its
     /// subtree changed in the state after it.
+    #[inline(never)]
     pub(crate) fn leave(&mut self, node: NodeId) -> Summary {
         self.counters.exit_element(node);
         self.ordinals.exit(node);
         if !self.summaries {
             return Summary::default();
         }
+        self.leave_summary()
+    }
+
+    /// What the subtree that just closed changed in counters, quotes and prescan budget.
+    #[inline(never)]
+    fn leave_summary(&mut self) -> Summary {
         let Some(frame) = self.frames.pop() else {
             return Summary::default();
         };
@@ -449,6 +484,7 @@ impl<'a> Walker<'a> {
     }
 
     /// The text and style of `::before` or `::after` of `node`.
+    #[inline(never)]
     pub(crate) fn pseudo(
         &mut self,
         node: NodeId,
@@ -539,6 +575,7 @@ impl<'a> Walker<'a> {
         }
     }
 
+    #[inline(never)]
     fn pseudo_marker(
         &mut self,
         node: NodeId,
@@ -568,6 +605,7 @@ impl<'a> Walker<'a> {
         self.marker_box(style, inside, text, None, symbol, out)
     }
 
+    #[inline(never)]
     fn marker_box(
         &mut self,
         base: &BoxStyle,
@@ -612,6 +650,7 @@ impl<'a> Walker<'a> {
     }
 
     /// The marker of a list item element.
+    #[inline(never)]
     pub(crate) fn marker(&mut self, node: NodeId, out: &mut String) -> Marker {
         let Some(el) = self.doc.element(node) else {
             return Marker::Nothing;
@@ -678,6 +717,7 @@ impl<'a> Walker<'a> {
         self.marker_box(base, inside, text, image, symbol, out)
     }
 
+    #[inline(never)]
     fn eval_content(
         &mut self,
         style: &BoxStyle,
@@ -701,6 +741,8 @@ impl<'a> Walker<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn eval_piece(
         &mut self,
         piece: &ContentPiece,
@@ -1111,6 +1153,12 @@ fn sibling_after(doc: &Document, parent: NodeId, node: NodeId) -> Option<NodeId>
     next
 }
 
+fn is_implicit_list(name: &str) -> bool {
+    matches!(name, "ol" | "ul" | "menu" | "dir")
+}
+
+#[cold]
+#[inline(never)]
 fn push_quote(out: &mut String, open: bool, quotes: &Quotes, depth: &mut u32) {
     if !open {
         if *depth == 0 {
@@ -1139,6 +1187,7 @@ fn push_quote(out: &mut String, open: bool, quotes: &Quotes, depth: &mut u32) {
     out.push_str(quote);
 }
 
+#[inline(never)]
 fn marker_text_style(base: &BoxStyle, inside: bool, symbol: Option<ListStyleType>) -> BoxStyle {
     if inside {
         let mut style = base.clone();
@@ -1157,6 +1206,8 @@ fn marker_text_style(base: &BoxStyle, inside: bool, symbol: Option<ListStyleType
     style
 }
 
+#[cold]
+#[inline(never)]
 fn marker_image_style(base: &BoxStyle, inside: bool) -> BoxStyle {
     let (display, position) = if inside {
         (DisplayMode::InlineBlock, PositionKind::Static)
@@ -1210,6 +1261,8 @@ pub(super) fn inline_text_style(base: &BoxStyle) -> BoxStyle {
     cloned
 }
 
+#[cold]
+#[inline(never)]
 fn is_math_container(doc: &Document, node: NodeId) -> bool {
     let Some(el) = doc.element(node) else {
         return false;
