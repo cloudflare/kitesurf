@@ -811,3 +811,40 @@ impl super::Heap {
         self.set_header(id, &header);
     }
 }
+
+impl crate::vm::Vm {
+    /// Overwrites a dense array element, or fills a `PackedValues` hole when `id` inherits from
+    /// `Array.prototype` and the shape table still knows that chain to be free of index names.
+    #[inline(always)]
+    pub(crate) fn overwrite_or_fill_array_slot(
+        &mut self,
+        id: crate::value::ObjectId,
+        elements: ElementsId,
+        index: u32,
+        value: Value,
+    ) -> Option<()> {
+        self.heap.elements.assert_mutable(elements);
+        let position = index as usize;
+        match self.heap.elements.slots.slot_mut(elements.raw())? {
+            ElementsKind::PackedF64(data) => *data.get_mut(position)? = value.as_f64()?,
+            ElementsKind::PackedI32(data) => *data.get_mut(position)? = value.as_i32()?,
+            ElementsKind::PackedValues(data) => {
+                let slot = data.get_mut(position)?;
+                if slot.is_empty()
+                    && !Self::plain_array_hole_clear(&self.heap.cells, &self.heap.shapes, id)
+                {
+                    return None;
+                }
+                *slot = value;
+                if value.is_gc_managed() {
+                    self.heap
+                        .elements
+                        .slots
+                        .note_write_at(elements.raw(), position);
+                }
+            }
+            ElementsKind::Empty | ElementsKind::Sparse(_) => return None,
+        }
+        Some(())
+    }
+}

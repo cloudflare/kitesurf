@@ -33,6 +33,7 @@ const _: () = assert!(super::STATIC_LAST_ID <= u8::MAX as u32);
 mod chunks;
 #[path = "tail.rs"]
 mod tail;
+use tail::TAIL_APPEND_MAX;
 
 /// Chunk size for long Latin-1 builds; a power of two so `SmallVec` hits it without slack.
 /// Completed chunks become balanced rope leaves, avoiding doubling copies and multi-MiB holes.

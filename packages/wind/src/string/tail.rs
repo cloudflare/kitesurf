@@ -3,9 +3,10 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::super::{Pending, StringArena, StringKind};
-use crate::value::StringId;
+use super::super::text::Text;
+use crate::value::{StringId, Value};
 
-const TAIL_APPEND_MAX: u32 = 64;
+pub(super) const TAIL_APPEND_MAX: u32 = 64;
 const PROMOTE_ROPE_MAX: u32 = 256;
 
 impl StringArena {
