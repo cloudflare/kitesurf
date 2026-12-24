@@ -708,6 +708,8 @@ const PARA_RARE: u8 = 1;
 const PARA_PUNCT: u8 = 2;
 const PARA_CJK: u8 = 4;
 const PARA_RTL: u8 = 8;
+/// Plain paragraph: no break or atomic item and no item grows the line extents.
+const PARA_PLAIN: u8 = 16;
 
 /// Where a paragraph's cached items sit, with the quick flags of its events.
 #[derive(Clone, Copy, Debug)]
@@ -746,6 +748,10 @@ trait QItemSource {
         Self: 'a;
     fn item_count(&self) -> usize;
     fn item_at(&self, at: usize) -> QItem;
+    /// The kind at `at`, without loading the rest of the item.
+    fn kind_at(&self, at: usize) -> Kind {
+        self.item_at(at).kind
+    }
     /// The chunk of items that starts at `at`, and how many of `len` items it holds.
     fn chunk(&self, at: usize, len: usize) -> (Self::Chunk<'_>, usize);
     /// The item at `at` of a chunk, as a view that loads its fields on use.
@@ -924,6 +930,12 @@ impl QItemSource for ParaView<'_> {
         let index = self.start + at;
         let chunk = &self.items.chunks[index / PARA_CHUNK];
         para_item(chunk, index % PARA_CHUNK, self.variants)
+    }
+
+    #[inline(always)]
+    fn kind_at(&self, at: usize) -> Kind {
+        let index = self.start + at;
+        kind_from_code(self.items.chunks[index / PARA_CHUNK].items[index % PARA_CHUNK].meta & 7)
     }
 
     #[inline(always)]
@@ -2992,6 +3004,15 @@ fn cached_lines(
     alignment.clear();
     alignment.restore(groups);
     let cfg = line_cfg(style, &style_list[block_qs as usize], inline);
+    let plain = floats.is_none()
+        && range.atomics.len() == 0
+        && groups.is_empty()
+        && cfg.wrap
+        && !cfg.break_word
+        && entry.flags & PARA_PLAIN != 0;
+    if plain {
+        return Some(break_lines_para_plain(&view, &cfg, line_state));
+    }
     Some(break_lines(
         alignment,
         &view,
@@ -3806,7 +3827,7 @@ fn edge_scan<I: QItemSource + ?Sized>(items: &I, from: usize) -> (usize, usize) 
     let len = items.item_count();
     let mut last = from;
     for at in from..len {
-        match items.item_at(at).kind {
+        match items.kind_at(at) {
             Kind::EdgeStart => {}
             Kind::EdgeEnd => last = at + 1,
             _ => return (last, at),
@@ -3949,6 +3970,29 @@ fn line_cfg<'a>(style: &'a BoxStyle, qs: &QuickStyle, inline: f32) -> LineCfg<'a
         base_line_height: qs.extents.line_height,
         has_line_height: style.line_height.is_some(),
     }
+}
+
+/// Whether every item of the paragraph leaves the line extents at the block base, and none is a
+/// break or atomic item. Such paragraphs take the plain line breaker and finisher.
+fn plain_para(items: &[QItem], style: &BoxStyle, qs: &QuickStyle) -> bool {
+    let cfg = line_cfg(style, qs, 0.0);
+    items.iter().all(|item| {
+        if matches!(item.kind, Kind::Break | Kind::Atomic) {
+            return false;
+        }
+        let plain = item.kind == Kind::Text
+            && item.base == BaselineShift::default()
+            && item.line_height <= cfg.base_line_height + FIT_SLACK
+            && (cfg.has_line_height
+                || (item.over <= cfg.base_ascent + FIT_SLACK
+                    && item.under <= cfg.base_descent + FIT_SLACK));
+        if plain || item.kind == Kind::EdgeEnd {
+            return true;
+        }
+        item.base == BaselineShift::default()
+            && item.over <= cfg.base_ascent
+            && item.under <= cfg.base_descent
+    })
 }
 
 #[cold]
@@ -4133,6 +4177,52 @@ fn finish_line<I: QItemSource + ?Sized>(
     height
 }
 
+/// Finish a line of a plain paragraph: the line extents stay at the block base.
+#[inline(never)]
+fn finish_line_plain(cfg: &LineCfg<'_>, state: &mut LineState) -> f32 {
+    let run = state.run;
+    let (start, index, block) = (run.start, run.index, run.block);
+    let (ascent, descent) = (cfg.base_ascent, cfg.base_descent);
+    let extra = (run.plan_height - (ascent + descent)).max(0.0) * 0.5;
+    let (ascent, descent) = (ascent + extra, descent + extra);
+    let height = (ascent + descent).max(run.plan_height);
+    if run.count == 0 {
+        state.first = (block, ascent);
+    }
+    state.last = (block, ascent);
+    let plan = Plan {
+        start,
+        end: index,
+        block,
+        height,
+        ascent,
+        descent,
+        band: (0.0, cfg.inline),
+        indent: run.first_indent,
+        used: run.used,
+        trailing: run.tail,
+        tail_first_end: 0.0,
+        start_pad: 0.0,
+        visible: true,
+        wrapped: false,
+        truncated: false,
+        hidden: false,
+        tail_split: false,
+        base_rtl: false,
+        bottom_gap: 0.0,
+        own_extents: (ascent, descent),
+    };
+    let one = plan_overflow(cfg.style, cfg.inline, plan);
+    if run.count == 0 {
+        state.scroll = one.scroll;
+        state.ink = one.ink;
+    } else {
+        state.scroll = union_rect(state.scroll, one.scroll);
+        state.ink = union_rect(state.ink, one.ink);
+    }
+    height
+}
+
 /// Build the lines result from what the quick breaker recorded of its lines.
 #[inline(never)]
 fn finish_lines<I: QItemSource + ?Sized>(
@@ -4173,7 +4263,7 @@ fn finish_lines<I: QItemSource + ?Sized>(
 #[inline(never)]
 fn closing_start<I: QItemSource + ?Sized>(items: &I) -> usize {
     (0..items.item_count())
-        .rfind(|&at| items.item_at(at).kind != Kind::EdgeEnd)
+        .rfind(|&at| items.kind_at(at) != Kind::EdgeEnd)
         .map_or(0, |at| at + 1)
 }
 
@@ -4327,6 +4417,148 @@ fn break_line<I: QItemSource + ?Sized>(
     (index, flags & FLAG_SHOWN != 0)
 }
 
+/// The line breaker of a plain paragraph: text and edge items only, read straight from the chunk.
+#[inline(never)]
+fn break_line_plain_para(
+    items: &ParaView,
+    wrap: bool,
+    first_indent: f32,
+    start: usize,
+    len: usize,
+    closing_start: usize,
+    band_width: f32,
+    strut: f32,
+    state: &mut LineState,
+) -> (usize, bool) {
+    state.gap = (0, 0);
+    state.open_at = 0;
+    state.open_height = 0.0;
+    state.last_break = BreakPos::default();
+    state.content_break = BreakPos::default();
+    let mut lo = state.lo;
+    let mut index = start;
+    let mut used = 0.0f32;
+    let mut tail = 0.0f32;
+    let mut flags = 0u32;
+    let mut plan_height = strut;
+    'lines: while index < len {
+        let (chunk, count) = items.chunk(index, len - index);
+        for offset in 0..count {
+            let item = &chunk[offset];
+            let meta = item.meta;
+            let kind = kind_from_code(meta & 7);
+            let width = item.width;
+            let (hangs, eligible) = if kind == Kind::Text {
+                (false, wrap)
+            } else {
+                edge_hangs(items, index, tail, len, wrap, &mut state.gap)
+            };
+            let kept = if meta & 64 != 0 { item.trail } else { 0.0 };
+            let trail = item.trail
+                + if width > 0.0 && kept >= width {
+                    tail
+                } else {
+                    0.0
+                };
+            let threshold = used + width - (if hangs { tail } else { trail }).max(kept)
+                + first_indent
+                - FIT_SLACK;
+            let over = eligible & (threshold > band_width);
+            let closes_content = (kind == Kind::EdgeEnd) & ((flags & FLAG_HAS_OPENED) == 0);
+            let breaks_at_prev = ((flags & FLAG_PREV_BREAK) != 0) & !closes_content;
+            let matters = eligible
+                & ((flags & FLAG_SHOWN) != 0)
+                & (index > start)
+                & (over | (threshold > lo));
+            if matters {
+                if over {
+                    if wrap_here(
+                        items,
+                        index,
+                        start,
+                        closes_content,
+                        breaks_at_prev,
+                        plan_height,
+                        (flags & FLAG_SHOWN) != 0,
+                        threshold,
+                        state,
+                    ) {
+                        index = state.wrap_index;
+                        plan_height = state.wrap_plan;
+                        flags =
+                            (flags & !FLAG_SHOWN) | if state.wrap_shown { FLAG_SHOWN } else { 0 };
+                        break 'lines;
+                    }
+                } else {
+                    let previous = if closes_content {
+                        state.content_break
+                    } else {
+                        state.last_break
+                    };
+                    if breaks_at_prev || (previous.index() > start && previous.index() <= index) {
+                        lo = threshold;
+                    }
+                }
+            }
+            if kind == Kind::EdgeStart {
+                flags |= FLAG_HAS_OPENED;
+            }
+            match kind {
+                Kind::EdgeStart if flags & FLAG_PREV_BREAK != 0 => {
+                    if flags & FLAG_OPEN_EDGE == 0 {
+                        state.open_at = index + 1;
+                        state.open_height = plan_height;
+                        flags |= FLAG_OPEN_EDGE;
+                    }
+                }
+                Kind::EdgeStart | Kind::EdgeEnd => {}
+                _ => {
+                    if flags & FLAG_OPEN_EDGE != 0 {
+                        state.open_at = 0;
+                        flags &= !FLAG_OPEN_EDGE;
+                    }
+                }
+            }
+            used += width;
+            flags |= u32::from(meta & 8 != 0);
+            if kind == Kind::Text {
+                let lh = f32::from_bits(items.variants[item.variant as usize].line_height);
+                plan_height = plan_height.max(lh);
+                if !(item.trail > 0.0 && item.trail >= width) {
+                    state.content_break = state.last_break;
+                    flags &= !FLAG_HAS_OPENED;
+                }
+                tail = trail;
+                let break_after = wrap
+                    && (meta & 16 != 0)
+                    && !(tail > 0.0 && index + 1 < len && index + 1 >= closing_start);
+                flags = (flags & !FLAG_PREV_BREAK) | (u32::from(break_after) << 1);
+                if break_after {
+                    state.last_break = BreakPos {
+                        at: ((index + 1) << 1) | usize::from((flags & FLAG_SHOWN) != 0),
+                        height: plan_height,
+                    };
+                }
+            }
+            index += 1;
+        }
+    }
+    state.lo = lo;
+    if flags & FLAG_SHOWN != 0 {
+        state.run = LineRun {
+            start,
+            index,
+            block: state.block,
+            plan_height,
+            first_indent,
+            used,
+            tail,
+            count: state.count,
+        };
+    }
+    (index, flags & FLAG_SHOWN != 0)
+}
+
 /// Break the items into lines with the same additions, comparisons and tolerance as `make_plans`.
 #[inline(never)]
 fn break_lines<I: QItemSource + ?Sized>(
@@ -4387,6 +4619,48 @@ fn break_lines<I: QItemSource + ?Sized>(
         state.count,
         cfg,
         cfg.wrap && floats.is_none(),
+    )
+}
+
+/// Break and finish a plain paragraph without float bands, alignment groups or atomics.
+#[inline(never)]
+fn break_lines_para_plain(items: &ParaView, cfg: &LineCfg<'_>, state: &mut LineState) -> Lines {
+    *state = LineState::default();
+    state.first = (f32::NAN, f32::NAN);
+    state.last = (f32::NAN, f32::NAN);
+    state.hi = f32::INFINITY;
+    let len = items.len;
+    let closing_start = closing_start(items);
+    let strut = cfg.strut_height.max(0.0);
+    let mut index = 0usize;
+    while index < len {
+        let start = index;
+        let first_indent = if state.count == 0 { cfg.indent } else { 0.0 };
+        let (next, shown) = break_line_plain_para(
+            items,
+            cfg.wrap,
+            first_indent,
+            start,
+            len,
+            closing_start,
+            cfg.inline,
+            strut,
+            state,
+        );
+        index = next;
+        if shown {
+            let height = finish_line_plain(cfg, state);
+            state.count += 1;
+            state.block += height.max(FIT_SLACK);
+        }
+    }
+    finish_lines(
+        state,
+        items,
+        state.block.max(0.0),
+        state.count,
+        cfg,
+        cfg.wrap,
     )
 }
 
@@ -4703,10 +4977,12 @@ pub(super) fn find(
     if cacheable {
         match quick.last_para {
             Some(range) => {
+                let plain = plain_para(&quick.items, style, &quick.style_list[block_qs as usize]);
                 let flags = u8::from(quick.rare_para) * PARA_RARE
                     | u8::from(quick.punct_para) * PARA_PUNCT
                     | u8::from(quick.cjk_para) * PARA_CJK
-                    | u8::from(quick.text_rtl) * PARA_RTL;
+                    | u8::from(quick.text_rtl) * PARA_RTL
+                    | u8::from(plain) * PARA_PLAIN;
                 quick
                     .table
                     .para_id
