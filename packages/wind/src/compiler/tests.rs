@@ -4,6 +4,7 @@
 
 //! Compiler, verifier, and swap tests.
 
+mod add_join;
 mod applied_arguments;
 mod arguments_map;
 mod arrow_arguments;

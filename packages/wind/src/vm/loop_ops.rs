@@ -20,6 +20,8 @@ const IN_LOOP: u64 = set_of(&[
     ExtOp::NewArray,
     ExtOp::RestParams,
     ExtOp::TemplateConcat,
+    ExtOp::AddJoin,
+    ExtOp::ToAddPrim,
     ExtOp::ForInStart,
     ExtOp::ForInNext,
 ]);
@@ -70,11 +72,24 @@ pub(super) fn run(vm: &mut Vm, word: u32, payload: u32) -> Option<NonZeroI32> {
     if op == ExtOp::RestParams as u8 {
         return rest_in_loop(vm, word, payload).then_some(STEP_TWO);
     }
+    if op == ExtOp::ToAddPrim as u8 {
+        let val = vm
+            .regs
+            .get(base + usize::from(payload as u8))
+            .copied()
+            .unwrap_or(Value::UNDEFINED);
+        if !val.is_object() && !val.is_symbol() {
+            return Some(STEP_TWO);
+        }
+        return None;
+    }
     let (first, count) = (payload as u8, (payload >> 8) as u8);
     let result = if op == ExtOp::NewArray as u8 {
         iter::array_from_window(vm, base, first, count)
     } else if op == ExtOp::TemplateConcat as u8 {
         iter::short_template(vm, base, first, count)?
+    } else if op == ExtOp::AddJoin as u8 {
+        iter::short_add_join(vm, base, first, count)?
     } else {
         let source = vm.regs.get(base + usize::from(first)).copied();
         ops::typeof_value(vm, source.unwrap_or(Value::UNDEFINED))

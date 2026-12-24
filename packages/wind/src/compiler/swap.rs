@@ -13,7 +13,7 @@ use crate::value::{ChunkId, Value};
 use crate::vm::CallFrame;
 
 const MAGIC: &[u8; 4] = b"KSJB";
-pub(crate) const SWAP_VERSION: u16 = 6;
+pub(crate) const SWAP_VERSION: u16 = 8;
 
 fn corrupt(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)

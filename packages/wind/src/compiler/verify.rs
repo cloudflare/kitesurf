@@ -345,6 +345,7 @@ fn verify_ext(
         | ExtOp::TypeOf
         | ExtOp::ToObject
         | ExtOp::ToPropertyKey
+        | ExtOp::ToAddPrim
         | ExtOp::SetHomeObject
         | ExtOp::GetIter
         | ExtOp::ForInStart
@@ -487,9 +488,9 @@ fn verify_ext(
                 check_reg(b0, max)?;
             }
         }
-        ExtOp::RestParams | ExtOp::TemplateConcat => {
+        ExtOp::RestParams | ExtOp::TemplateConcat | ExtOp::AddJoin => {
             check_reg(arg0 as u8, max)?;
-            if op == ExtOp::TemplateConcat {
+            if matches!(op, ExtOp::TemplateConcat | ExtOp::AddJoin) {
                 check_window(b0, u16::from(b1), max)?;
             }
         }

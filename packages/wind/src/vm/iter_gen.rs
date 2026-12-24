@@ -321,6 +321,15 @@ pub(crate) fn short_template(vm: &mut Vm, base: usize, start: u8, count: u8) -> 
     Some(Value::from_string(text))
 }
 
+/// Joins the parts of an addition chain when all are short ASCII primitives.
+/// Returns `None` for anything that needs conversion through the host.
+pub(crate) fn short_add_join(vm: &mut Vm, base: usize, start: u8, count: u8) -> Option<Value> {
+    let first = base + usize::from(start);
+    let parts = vm.regs.get(first..first + usize::from(count))?;
+    let text = vm.heap.strings.join_add_fast(parts)?;
+    Some(Value::from_string(text))
+}
+
 /// Joins all other templates. The interpreter loop has tried `short_template` before this.
 pub(crate) fn template_concat_window(
     vm: &mut Vm,
@@ -338,6 +347,38 @@ pub(crate) fn template_concat_window(
             vm.root_temp(Value::from_string(left));
         }
         let converted = ops::to_string_value_with_host(vm, host, value);
+        vm.exit_roots(base);
+        let text = converted?;
+        let Some(id) = text.as_string() else {
+            return Err(type_error("string conversion failed"));
+        };
+        result = Some(match result {
+            Some(left) => vm.heap.strings.concat(left, id)?,
+            None => id,
+        });
+    }
+    let value = result.map_or(Value::from_string(StringId::EMPTY), Value::from_string);
+    Ok(value)
+}
+
+/// Joins an addition chain with `ToPrimitive(Default)` conversion in operand order.
+/// Objects and symbols convert through the host and may throw or run page code.
+pub(crate) fn add_join_window(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    start: u8,
+    count: u8,
+) -> Result<Value, JsError> {
+    let values = collect_window_values(vm, base, start, count);
+    let mut result: Option<StringId> = None;
+    for value in values {
+        let base = vm.enter_roots();
+        vm.root_temp(value);
+        if let Some(left) = result {
+            vm.root_temp(Value::from_string(left));
+        }
+        let converted = ops::to_add_string(vm, host, value);
         vm.exit_roots(base);
         let text = converted?;
         let Some(id) = text.as_string() else {

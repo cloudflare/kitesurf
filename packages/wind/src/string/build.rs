@@ -11,7 +11,7 @@ use super::ascii::{AsciiText, SHORT};
 use super::text::Text;
 use super::{Pending, Piece, StringArena, StringKind};
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};
-use crate::error::JsError;
+use crate::error::{ErrorKind, JsError};
 use crate::value::{StringId, Value};
 
 /// Longest result that `+` copies. Such short text is nearly always read, as a property name or in
@@ -24,6 +24,10 @@ const SHORT_TEMPLATE: usize = 256;
 
 /// Up to here, one byte after the other is faster than a bulk copy.
 const FEW: usize = 8;
+
+const _: () = assert!(super::STATIC_LAST_ID as usize == super::STATIC_LATIN1.len());
+const _: () = assert!(super::STATIC_STRING_COUNT == super::STATIC_LAST_ID + 1);
+const _: () = assert!(super::STATIC_LAST_ID <= u8::MAX as u32);
 
 enum Units {
     Latin1(SmallVec<[u8; 64]>),
@@ -226,9 +230,9 @@ pub(super) fn latin1_kind(bytes: Vec<u8>) -> StringKind {
 }
 
 #[inline(always)]
-fn push_tiny_bytes(out: &mut [u8; SHORT], len: &mut usize, src: &[u8]) -> bool {
+fn push_tiny_bytes<const N: usize>(out: &mut [u8; N], len: &mut usize, src: &[u8]) -> bool {
     let end = *len + src.len();
-    if end > SHORT {
+    if end > N {
         return false;
     }
     for &byte in src {
@@ -238,7 +242,7 @@ fn push_tiny_bytes(out: &mut [u8; SHORT], len: &mut usize, src: &[u8]) -> bool {
     true
 }
 
-fn push_tiny_i32(out: &mut [u8; SHORT], len: &mut usize, value: i32) -> bool {
+fn push_tiny_i32<const N: usize>(out: &mut [u8; N], len: &mut usize, value: i32) -> bool {
     let mut rest = value.unsigned_abs();
     let digits = match rest {
         0..=9 => 1,
@@ -253,7 +257,7 @@ fn push_tiny_i32(out: &mut [u8; SHORT], len: &mut usize, value: i32) -> bool {
         _ => 10,
     };
     let end = *len + usize::from(value < 0) + digits;
-    if end > SHORT {
+    if end > N {
         return false;
     }
     if value < 0 {
@@ -269,9 +273,9 @@ fn push_tiny_i32(out: &mut [u8; SHORT], len: &mut usize, value: i32) -> bool {
     true
 }
 
-fn push_tiny_part(
+fn push_tiny_part<const N: usize>(
     strings: &StringArena,
-    out: &mut [u8; SHORT],
+    out: &mut [u8; N],
     len: &mut usize,
     part: Value,
 ) -> bool {
@@ -280,7 +284,7 @@ fn push_tiny_part(
             if id.0 == 0 {
                 return true;
             }
-            if *len >= SHORT {
+            if *len >= N {
                 return false;
             }
             out[*len] = (id.0 - 1) as u8;
@@ -423,36 +427,48 @@ fn write_ascii_i32(
     Some(total)
 }
 
-#[inline]
-fn ascii_bytes(strings: &StringArena, id: StringId) -> Option<&[u8]> {
-    if !id.is_gc_managed() {
-        return StringArena::static_latin1(id);
-    }
-    let StringKind::Ascii(text) = &strings.get(id)?.kind else {
-        return None;
-    };
-    Some(text.as_bytes())
+struct StringMeta<'a> {
+    len: u32,
+    ascii: bool,
+    wide: bool,
+    flat_ascii: Option<&'a [u8]>,
 }
 
-fn concat_short_ascii(
-    strings: &mut StringArena,
-    left: StringId,
-    right: StringId,
-) -> Option<StringId> {
-    let a = ascii_bytes(strings, left)?;
-    let b = ascii_bytes(strings, right)?;
-    let total = a.len() + b.len();
-    if total > SHORT_JOIN_MAX {
-        return None;
+#[inline(always)]
+fn string_meta(strings: &StringArena, id: StringId) -> StringMeta<'_> {
+    if !id.is_gc_managed() {
+        let bytes = StringArena::static_latin1(id).unwrap_or(&[]);
+        return StringMeta {
+            len: bytes.len() as u32,
+            ascii: true,
+            wide: false,
+            flat_ascii: Some(bytes),
+        };
     }
-    let mut buf = [0u8; SHORT_JOIN_MAX];
-    let mut pos = 0;
-    copy_short(&mut buf, &mut pos, a);
-    copy_short(&mut buf, &mut pos, b);
-    if total <= super::short_cache::MAX_LEN {
-        return Some(strings.intern_short_cached(&buf, total));
+    let Some(data) = strings.get(id) else {
+        return StringMeta {
+            len: 0,
+            ascii: true,
+            wide: false,
+            flat_ascii: None,
+        };
+    };
+    let wide = match &data.kind {
+        StringKind::Utf16(_) => true,
+        StringKind::Rope { .. } => data.traits.is_wide(),
+        StringKind::Slice { parent, .. } => strings.is_utf16(*parent),
+        StringKind::Ascii(_) | StringKind::Latin1(_) => false,
+    };
+    let flat_ascii = match &data.kind {
+        StringKind::Ascii(text) => Some(text.as_bytes()),
+        _ => None,
+    };
+    StringMeta {
+        len: data.kind.len(),
+        ascii: data.traits.is_ascii(),
+        wide,
+        flat_ascii,
     }
-    Some(strings.alloc_short_ascii(buf, total as u8))
 }
 
 #[cold]
@@ -537,18 +553,59 @@ impl StringArena {
     }
 
     pub(crate) fn concat(&mut self, left: StringId, right: StringId) -> Result<StringId, JsError> {
-        let (left_len, right_len) = (self.len(left), self.len(right));
-        if left_len == 0 {
+        if left == StringId::EMPTY {
             return Ok(right);
         }
-        if right_len == 0 {
+        if right == StringId::EMPTY {
             return Ok(left);
         }
-        if left_len.saturating_add(right_len) > SHORT_CONCAT {
-            return self.try_rope(left, right);
+        if !left.is_gc_managed() && !right.is_gc_managed() {
+            debug_assert!(
+                StringArena::static_latin1(left)
+                    .is_some_and(|bytes| bytes.len() == 1 && bytes[0] == (left.0 - 1) as u8)
+            );
+            debug_assert!(
+                StringArena::static_latin1(right)
+                    .is_some_and(|bytes| bytes.len() == 1 && bytes[0] == (right.0 - 1) as u8)
+            );
+            let mut buf = [0u8; SHORT_JOIN_MAX];
+            buf[0] = (left.0 - 1) as u8;
+            buf[1] = (right.0 - 1) as u8;
+            return Ok(self.intern_short_cached(&buf, 2));
         }
-        if let Some(id) = concat_short_ascii(self, left, right) {
-            return Ok(id);
+        let a = string_meta(self, left);
+        if a.len == 0 {
+            return Ok(right);
+        }
+        let b = string_meta(self, right);
+        if b.len == 0 {
+            return Ok(left);
+        }
+        let Some(total) = a
+            .len
+            .checked_add(b.len)
+            .filter(|&len| len <= super::MAX_STRING_UNITS)
+        else {
+            return Err(JsError::new(ErrorKind::RangeError, "Invalid string length"));
+        };
+        if total > SHORT_CONCAT {
+            let traits = super::key::Traits::new(a.ascii && b.ascii).with_wide(a.wide || b.wide);
+            let kind = StringKind::Rope {
+                left,
+                right,
+                len: total,
+            };
+            return Ok(self.alloc_with_traits(kind, traits));
+        }
+        if let (Some(ab), Some(bb)) = (a.flat_ascii, b.flat_ascii) {
+            let mut buf = [0u8; SHORT_JOIN_MAX];
+            let mut pos = 0;
+            copy_short(&mut buf, &mut pos, ab);
+            copy_short(&mut buf, &mut pos, bb);
+            if total as usize <= super::short_cache::MAX_LEN {
+                return Ok(self.intern_short_cached(&buf, total as usize));
+            }
+            return Ok(self.alloc_short_ascii(buf, total as u8));
         }
         Ok(concat_long(self, left, right))
     }
@@ -580,11 +637,11 @@ impl StringArena {
         left: Value,
         right: Value,
     ) -> Option<Result<StringId, JsError>> {
-        if let Some(id) = self.add_ascii_i32(left, right) {
-            return Some(Ok(id));
-        }
         if let (Some(left), Some(right)) = (left.as_string(), right.as_string()) {
             return Some(self.concat(left, right));
+        }
+        if let Some(id) = self.add_ascii_i32(left, right) {
+            return Some(Ok(id));
         }
         let text = left.as_string().or(right.as_string())?;
         if self.len(text) > SHORT_CONCAT {
@@ -595,6 +652,71 @@ impl StringArena {
         let mut out = TextBuilder::default();
         let known = out.push_primitive(self, left) && out.push_primitive(self, right);
         known.then(|| Ok(out.finish(self)))
+    }
+
+    /// Joins the parts of an addition chain when all are short ASCII primitives.
+    /// Falls back to `join_add_slow` for longer text or any other kind of value.
+    pub(crate) fn join_add_fast(&mut self, parts: &[Value]) -> Option<StringId> {
+        let mut bytes = [0u8; 64];
+        let mut len = 0usize;
+        for &part in parts {
+            if !push_tiny_part(self, &mut bytes, &mut len, part) {
+                return self.join_add_slow(parts);
+            }
+        }
+        if len == 0 {
+            return Some(StringId::EMPTY);
+        }
+        if len == 1 {
+            return Some(StringId(u32::from(bytes[0]) + 1));
+        }
+        if (2..=super::short_cache::MAX_LEN).contains(&len) {
+            let mut buf = [0u8; SHORT_JOIN_MAX];
+            buf[..len].copy_from_slice(&bytes[..len]);
+            return Some(self.intern_short_cached(&buf, len));
+        }
+        if len <= SHORT {
+            return AsciiText::short_ascii(&bytes[..len])
+                .map(|text| self.alloc_with_ascii(StringKind::Ascii(text), true));
+        }
+        core::str::from_utf8(&bytes[..len]).ok().map(|text| {
+            let ascii = AsciiText::from_ascii(text);
+            self.alloc_with_ascii(StringKind::Ascii(ascii), true)
+        })
+    }
+
+    #[inline(never)]
+    fn join_add_slow(&mut self, parts: &[Value]) -> Option<StringId> {
+        let mut out = TextBuilder::default();
+        let mut long = false;
+        for &part in parts {
+            if part
+                .as_string()
+                .is_some_and(|id| self.len(id) as usize > SHORT_TEMPLATE)
+            {
+                long = true;
+                break;
+            }
+            if !out.push_primitive(self, part) {
+                return None;
+            }
+            if out.len() > SHORT_TEMPLATE {
+                long = true;
+                break;
+            }
+        }
+        if !long {
+            return Some(out.finish(self));
+        }
+        let mut acc: Option<StringId> = None;
+        for &part in parts {
+            let id = self.primitive_text(part)?;
+            acc = Some(match acc {
+                Some(left) => self.concat(left, id).ok()?,
+                None => id,
+            });
+        }
+        Some(acc.unwrap_or(StringId::EMPTY))
     }
 
     /// Joins the parts of a template directly in an inline 14-byte buffer when all
