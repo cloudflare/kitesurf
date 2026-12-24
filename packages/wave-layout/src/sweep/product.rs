@@ -69,64 +69,39 @@ impl LayoutEngine {
         let can_keep = old
             .as_ref()
             .is_some_and(|layout| layout.inputs == inputs && layout.generation == generation);
-        let clean = can_keep && is_clean(doc);
         let mut marks = Marks::default();
         let mut styles = Styles::new(doc);
-        let (mut widths, mut width_store, mut kept, mut last) = match old {
-            Some(layout) if can_keep => {
-                let RecordLayout {
-                    records,
-                    widths,
-                    width_store,
-                    lines,
-                    inputs: _,
-                    generation: _,
-                } = *layout;
-                (widths, width_store, lines, records)
-            }
-            _ => (
-                WordWidths::default(),
-                WidthStore::default(),
-                Kept::default(),
-                Records::default(),
-            ),
+        let mut layout = match old {
+            Some(layout) if can_keep => *layout,
+            _ => RecordLayout {
+                records: Records::default(),
+                widths: WordWidths::default(),
+                width_store: WidthStore::default(),
+                lines: Kept::default(),
+                inputs,
+                generation,
+            },
         };
-        let mut since = if !can_keep {
-            Since::Unknown
-        } else if clean {
-            Since::Unchanged
-        } else {
-            let mut index = FxHashMap::default();
-            for (id, block) in last.blocks.live() {
-                index.entry(block.node).or_insert(id);
-            }
-            let emptied = doc.emptied_lists();
-            dirty::build(
-                doc,
-                &mut styles,
-                &last,
-                |node| index.get(&node).copied(),
-                0,
-                emptied.as_deref(),
-                doc.raw_damage(),
-                &last.counter_pieces,
-                &mut marks,
-            );
-            width_store.retain(|node| !marked_below(doc, node, &marks, &index));
-            Since::Marked(&marks)
-        };
-        width_store.reset_stats();
+        let mut since = since_for(
+            doc,
+            &mut styles,
+            &layout.records,
+            &mut layout.width_store,
+            &mut marks,
+            can_keep,
+        );
+        layout.width_store.reset_stats();
         let box_ids = node_boxes(&self.boxes);
         let old = OldLayout {
             boxes: &self.boxes,
             box_ids: &box_ids,
         };
-        let mut finder = LineFinder::with_widths(text, std::mem::take(&mut widths));
+        let mut finder = LineFinder::with_widths(text, std::mem::take(&mut layout.widths));
         let mut records = Records::default();
         let mut updated = false;
         if let Since::Marked(marked) = since {
             if update::apply(
-                &mut last,
+                &mut layout.records,
                 doc,
                 &mut styles,
                 &mut finder,
@@ -135,49 +110,42 @@ impl LayoutEngine {
                 Some(old),
             ) == Outcome::Covered
             {
-                last.reuse = Default::default();
-                last.live_memo.clear();
-                records = last;
-                kept = Kept::default();
+                layout.records.reuse = Default::default();
+                layout.records.live_memo.clear();
+                records = std::mem::take(&mut layout.records);
+                layout.lines = Kept::default();
                 updated = true;
             } else {
-                last = Records::default();
-                kept = Kept::default();
+                layout.records = Records::default();
+                layout.lines = Kept::default();
                 since = Since::Unknown;
             }
         } else {
-            kept.start(last, generation);
+            let last = std::mem::take(&mut layout.records);
+            layout.lines.start(last, generation);
         }
         if !updated {
-            let mut islands = Islands::new(old);
-            let mut state = State::default();
-            let (done, refusal) = {
-                let mut sweep = Sweep::new(
-                    doc,
-                    &mut styles,
-                    &mut finder,
-                    &mut islands,
-                    &mut records,
-                    &mut state,
-                    &mut width_store,
-                );
-                sweep.kept = Some(&mut kept);
-                if let Since::Marked(marked) = since {
-                    sweep.marks = Some(marked);
-                }
-                let done = sweep.run(f32::INFINITY);
-                (done, sweep.refusal)
-            };
-            drop(islands);
-            if let Some(reason) = refusal {
-                return Err(reason.key());
-            }
-            if !done {
-                return Err("incomplete".to_string());
-            }
+            run_sweep(
+                doc,
+                &mut styles,
+                &mut finder,
+                old,
+                &mut records,
+                &mut layout.lines,
+                since,
+                &mut layout.width_store,
+            )?;
         }
-        let widths = finder.into_widths();
-        let root = self.write_fragments(doc, text, &records, viewport)?;
+        layout.widths = finder.into_widths();
+        let root = self.write_fragments(doc, text, &records, viewport, &box_ids)?;
+        layout.records = records;
+        self.finish_tree(doc, viewport, root);
+        self.records = Some(Box::new(layout));
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn finish_tree(&mut self, doc: &Document, viewport: PhysicalSize, root: FragmentId) {
         self.fragments.set_root(root);
         self.fragments.set_viewport(viewport);
         self.first_line_sources =
@@ -188,16 +156,7 @@ impl LayoutEngine {
             self.round_grid.unwrap_or(LAYOUT_UNIT),
             &mut self.round_backup,
         );
-        self.records = Some(Box::new(RecordLayout {
-            records,
-            widths,
-            width_store,
-            lines: kept,
-            inputs,
-            generation,
-        }));
         self.record_fallback = None;
-        Ok(())
     }
 
     /// The last layout's engine, reason, block count and leaf counts as JSON.
@@ -225,9 +184,9 @@ impl LayoutEngine {
         text: &mut TextContext,
         records: &Records,
         viewport: PhysicalSize,
+        box_ids: &FxHashMap<NodeId, BoxId>,
     ) -> Result<FragmentId, String> {
         let boxes = &self.boxes;
-        let box_ids = node_boxes(boxes);
         let mut rank = vec![0u32; boxes.len()];
         let mut splits: FxHashMap<NodeId, BoxId> = FxHashMap::default();
         for (index, id) in BoxWalk::new(boxes).enumerate() {
@@ -250,7 +209,7 @@ impl LayoutEngine {
                 skip_boxes = block.end.max(id + 1);
                 continue;
             }
-            let found = match find_box(boxes, &box_ids, &box_of, &used, &splits, block) {
+            let found = match find_box(boxes, box_ids, &box_of, &used, &splits, block) {
                 Some(found) => found,
                 None => {
                     let taken = box_ids
@@ -267,21 +226,46 @@ impl LayoutEngine {
             mark_used(&mut used, found);
             box_of[id as usize] = Some(found);
         }
-        let mut paragraphs: Vec<Vec<u32>> = vec![Vec::new(); records.blocks.len() as usize];
-        for (index, paragraph) in records.paragraphs.iter().enumerate() {
-            if let Some(list) = paragraphs.get_mut(paragraph.block as usize) {
-                list.push(index as u32);
+        let block_count = records.blocks.len() as usize;
+        let mut para_start = vec![0u32; block_count + 1];
+        for paragraph in records.paragraphs.iter() {
+            if let Some(slot) = para_start.get_mut(paragraph.block as usize + 1) {
+                *slot += 1;
             }
         }
-        let atomic_records: Vec<u32> = records
-            .blocks
-            .live()
-            .filter(|(_, block)| block.flags & RECORD_ATOMIC != 0)
-            .map(|(id, _)| id)
-            .collect();
-        if atomic_records.len() != records.atomics.len() {
-            return Err("atomic".to_string());
+        for index in 1..para_start.len() {
+            para_start[index] += para_start[index - 1];
         }
+        let mut cursor = para_start[..block_count].to_vec();
+        let mut para_list = vec![0u32; para_start[block_count] as usize];
+        for (index, paragraph) in records.paragraphs.iter().enumerate() {
+            if let Some(slot) = cursor.get_mut(paragraph.block as usize) {
+                let at = *slot as usize;
+                *slot += 1;
+                para_list[at] = index as u32;
+            }
+        }
+        let atomic_records = if records.atomics.is_empty() {
+            if records
+                .blocks
+                .live()
+                .any(|(_, block)| block.flags & RECORD_ATOMIC != 0)
+            {
+                return Err("atomic".to_string());
+            }
+            Vec::new()
+        } else {
+            let collected: Vec<u32> = records
+                .blocks
+                .live()
+                .filter(|(_, block)| block.flags & RECORD_ATOMIC != 0)
+                .map(|(id, _)| id)
+                .collect();
+            if collected.len() != records.atomics.len() {
+                return Err("atomic".to_string());
+            }
+            collected
+        };
         let mut frag_of: Vec<Option<FragmentId>> = vec![None; records.blocks.len() as usize];
         let mut content_widths = vec![0.0f32; records.blocks.len() as usize];
         let mut skip_until = 0u32;
@@ -367,7 +351,7 @@ impl LayoutEngine {
                     }
                 }
                 let is_inline = ctx.has_only_inline_children(box_id);
-                let list = &paragraphs[id as usize];
+                let list = paragraph_slice(&para_start, &para_list, id);
                 let para = list.first().and_then(|&p| records.paragraphs.get(p));
                 let payload = match para {
                     Some(para) if is_inline && para.lines > 0 => FragmentPayload::EvictedInline {
@@ -576,6 +560,85 @@ impl LayoutEngine {
             return Ok(root);
         }
     }
+}
+
+fn since_for<'a, 'b>(
+    doc: &'a Document,
+    styles: &mut Styles<'a>,
+    records: &Records,
+    width_store: &mut WidthStore,
+    marks: &'b mut Marks,
+    can_keep: bool,
+) -> Since<'b> {
+    if !can_keep {
+        return Since::Unknown;
+    }
+    if is_clean(doc) {
+        return Since::Unchanged;
+    }
+    let mut index = FxHashMap::default();
+    for (id, block) in records.blocks.live() {
+        index.entry(block.node).or_insert(id);
+    }
+    let emptied = doc.emptied_lists();
+    dirty::build(
+        doc,
+        styles,
+        records,
+        |node| index.get(&node).copied(),
+        0,
+        emptied.as_deref(),
+        doc.raw_damage(),
+        &records.counter_pieces,
+        marks,
+    );
+    width_store.retain(|node| !marked_below(doc, node, marks, &index));
+    Since::Marked(marks)
+}
+
+fn run_sweep<'a>(
+    doc: &'a Document,
+    styles: &mut Styles<'a>,
+    finder: &mut LineFinder<'a>,
+    old: OldLayout<'a>,
+    records: &mut Records,
+    kept: &mut Kept,
+    since: Since<'_>,
+    width_store: &mut WidthStore,
+) -> Result<(), String> {
+    let mut islands = Islands::new(old);
+    let mut state = State::default();
+    let (done, refusal) = {
+        let mut sweep = Sweep::new(
+            doc,
+            styles,
+            finder,
+            &mut islands,
+            records,
+            &mut state,
+            width_store,
+        );
+        sweep.kept = Some(kept);
+        if let Since::Marked(marked) = since {
+            sweep.marks = Some(marked);
+        }
+        let done = sweep.run(f32::INFINITY);
+        (done, sweep.refusal)
+    };
+    drop(islands);
+    if let Some(reason) = refusal {
+        return Err(reason.key());
+    }
+    if !done {
+        return Err("incomplete".to_string());
+    }
+    Ok(())
+}
+
+fn paragraph_slice<'a>(para_start: &[u32], para_list: &'a [u32], block: u32) -> &'a [u32] {
+    let start = para_start.get(block as usize).copied().unwrap_or(0) as usize;
+    let end = para_start.get(block as usize + 1).copied().unwrap_or(0) as usize;
+    para_list.get(start..end).unwrap_or(&[])
 }
 
 fn register_paragraph_nodes(
