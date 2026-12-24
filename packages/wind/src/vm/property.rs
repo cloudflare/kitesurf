@@ -11,7 +11,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
 use super::Vm;
 mod array_set_length;
-mod spread;
+pub(super) mod spread;
 mod store;
 pub(crate) use store::{add_computed, add_property, change_attributes, close_gap, store_in_shape};
 #[cfg(test)]

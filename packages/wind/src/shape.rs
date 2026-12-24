@@ -202,6 +202,7 @@ enum ShapeLookup {
 const SHAPE_ALL_CONFIGURABLE: u8 = 1 << 0;
 const SHAPE_HAS_TO_STRING_TAG: u8 = 1 << 1;
 const SHAPE_HAS_CALLEE: u8 = 1 << 2;
+const SHAPE_ALL_PLAIN_DATA: u8 = 1 << 3;
 
 /// One node of the hidden-class transition tree.
 #[derive(Debug)]
@@ -253,7 +254,7 @@ impl Shape {
                 offset: 0,
                 flags: PropertyFlags::NONE,
             },
-            flags: SHAPE_ALL_CONFIGURABLE,
+            flags: SHAPE_ALL_CONFIGURABLE | SHAPE_ALL_PLAIN_DATA,
             prop_count: 0,
             computed_branches: 0,
             transitions: Transitions::None,
@@ -364,6 +365,17 @@ impl ShapeTable {
         self.shapes
             .get(shape.0 as usize)
             .is_none_or(|s| s.flags & (SHAPE_HAS_TO_STRING_TAG | SHAPE_HAS_CALLEE) != 0)
+    }
+
+    /// Returns the property count when every property of dynamic `shape` has default
+    /// attributes and a non-symbol key, avoiding a parent-chain walk on object spread.
+    #[inline(always)]
+    pub fn plain_spread_count(&self, shape: ShapeId) -> Option<u16> {
+        if !shape.is_dynamic() {
+            return None;
+        }
+        let node = self.shapes.get(shape.0 as usize)?;
+        (node.flags & SHAPE_ALL_PLAIN_DATA != 0).then_some(node.prop_count)
     }
 
     /// Returns the number of shapes including reserved sentinels.
@@ -693,6 +705,12 @@ impl ShapeTable {
         }
         if parent_flags & SHAPE_HAS_CALLEE != 0 || atom == Atom::CALLEE {
             flags_byte |= SHAPE_HAS_CALLEE;
+        }
+        if parent_flags & SHAPE_ALL_PLAIN_DATA != 0
+            && flags == PropertyFlags::DEFAULT
+            && !atom.is_symbol()
+        {
+            flags_byte |= SHAPE_ALL_PLAIN_DATA;
         }
         let id = ShapeId(self.shapes.len() as u32);
         self.shapes.push(Shape {

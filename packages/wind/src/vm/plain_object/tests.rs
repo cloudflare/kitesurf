@@ -414,3 +414,131 @@ fn has_own_answers_for_shapes_dicts_elements_and_accessors() {
     })()";
     assert_eq!(engine.eval_script(check).expect("check"), "true");
 }
+
+#[test]
+fn has_own_handles_arrays_functions_regexps_builtins_indices_and_primitives() {
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(
+        engine
+            .eval_script(
+                "[Object.hasOwn(/a/, 'lastIndex'), (/a/).hasOwnProperty('lastIndex')].join(',')"
+            )
+            .expect("lastIndex"),
+        "true,true"
+    );
+    let source = r#"(() => {
+        let ok = true;
+        const both = (o, k) =>
+            Object.hasOwn(o, k) && Object.prototype.hasOwnProperty.call(o, k);
+        const neither = (o, k) =>
+            !Object.hasOwn(o, k) && !Object.prototype.hasOwnProperty.call(o, k);
+        const holey = [1, , 3];
+        ok = ok
+            && both(holey, 0) && both(holey, '0')
+            && both(holey, 'length')
+            && neither(holey, 1) && neither(holey, '1')
+            && neither(holey, -1) && neither(holey, 'foo');
+        const customArr = [10];
+        customArr.extra = 2;
+        ok = ok
+            && both(customArr, 0) && both(customArr, 'extra')
+            && both(customArr, 'length')
+            && neither(customArr, 'miss');
+        const dictArr = [10];
+        Object.defineProperty(dictArr, '0', {
+            get() { return 10; },
+            enumerable: true,
+        });
+        ok = ok
+            && both(dictArr, 0) && both(dictArr, '0')
+            && neither(dictArr, 1) && neither(dictArr, '1')
+            && neither(dictArr, 'miss');
+        function fn(a) {}
+        fn.tag = 1;
+        ok = ok
+            && both(fn, 'length') && both(fn, 'name')
+            && both(fn, 'prototype') && both(fn, 'tag')
+            && neither(fn, 'miss');
+        function named() {}
+        delete named.name;
+        ok = ok
+            && both(named, 'length') && both(named, 'prototype')
+            && neither(named, 'name') && neither(named, 'miss');
+        const arrow = (a) => a;
+        ok = ok
+            && both(arrow, 'length') && both(arrow, 'name')
+            && neither(arrow, 'prototype') && neither(arrow, 'miss');
+        const bound = fn.bind(null, 1);
+        ok = ok
+            && both(bound, 'length') && both(bound, 'name')
+            && neither(bound, 'prototype') && neither(bound, 'miss');
+        ok = ok
+            && both(Math.max, 'length') && both(Math.max, 'name')
+            && neither(Math.max, 'prototype') && neither(Math.max, 'miss');
+        const rx = /a/;
+        rx.custom = 1;
+        ok = ok
+            && both(rx, 'lastIndex') && both(rx, 'custom')
+            && neither(rx, 'source') && neither(rx, 'miss');
+        const date = new Date(0);
+        ok = ok && neither(date, 'getTime') && neither(date, 'miss');
+        const map = new Map();
+        ok = ok && neither(map, 'size') && neither(map, 'miss');
+        const set = new Set();
+        ok = ok && neither(set, 'size') && neither(set, 'miss');
+        const err = new Error('x');
+        ok = ok && both(err, 'stack') && neither(err, 'miss');
+        const typed = new Uint8Array(2);
+        ok = ok
+            && both(typed, 0) && both(typed, '0')
+            && neither(typed, 2) && neither(typed, 'miss');
+        const boxed = new String('ab');
+        ok = ok
+            && both(boxed, 0) && both(boxed, 1)
+            && both(boxed, 'length')
+            && neither(boxed, 2) && neither(boxed, 'miss');
+        const argsRes = (function () {
+            const args = arguments;
+            return [
+                both(args, 0), both(args, 1), both(args, 2), both(args, 'length'),
+            ].join(',');
+        })(1, 2);
+        ok = ok && argsRes === 'true,true,false,true';
+        let trapHits = 0;
+        const proxied = new Proxy({ a: 1 }, {
+            getOwnPropertyDescriptor(t, k) {
+                trapHits++;
+                return Reflect.getOwnPropertyDescriptor(t, k);
+            },
+        });
+        ok = ok && both(proxied, 'a');
+        ok = ok && trapHits === 2;
+        ok = ok
+            && neither(42, 'a') && neither(true, 'a')
+            && neither(Symbol('x'), 'a') && neither(1n, 'a')
+            && both('ab', '0') && both('ab', 'length') && neither('ab', '2');
+        const log = [];
+        const keyObj = { toString() { log.push('key'); return 'k'; } };
+        try {
+            Object.hasOwn(null, keyObj);
+            log.push('ho:ok');
+        } catch (e) {
+            log.push('ho:' + e.name);
+        }
+        try {
+            Object.prototype.hasOwnProperty.call(null, keyObj);
+            log.push('hop:ok');
+        } catch (e) {
+            log.push('hop:' + e.name);
+        }
+        const primKey = Object.hasOwn(42, keyObj);
+        ok = ok
+            && primKey === false
+            && log.join(',') === 'ho:TypeError,key,hop:TypeError,key';
+        return [ok, trapHits, primKey, argsRes, log.join(',')].join('|');
+    })()"#;
+    assert_eq!(
+        engine.eval_script(source).expect("has own"),
+        "true|2|false|true,true,false,true|ho:TypeError,key,hop:TypeError,key"
+    );
+}

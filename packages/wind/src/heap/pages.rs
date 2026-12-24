@@ -13,6 +13,11 @@ use super::{
 };
 use crate::value::{DEAD_POISON_BITS, ElementsId, ObjectId, ShapeId};
 
+#[cfg(not(feature = "gc_zeal"))]
+use super::{ElementsKind, FLAG_EXTENSIBLE};
+#[cfg(not(feature = "gc_zeal"))]
+use crate::value::Value;
+
 const PAGE_WORDS: usize = PAGE_GRANULES as usize / 64;
 const PLAIN_SWEEP_MASK: u64 = (0xFF << 16) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
 const PLAIN_ORDINARY: u64 = (ObjectKind::Ordinary as u64) << 16;
@@ -128,6 +133,98 @@ pub(crate) struct Swept {
 }
 
 impl Heap {
+    /// Copies `inline` inline property slots from `source` to `dest` and updates `dest`'s shape
+    /// with a single write-barrier check instead of one barrier per slot.
+    pub(crate) fn copy_inline_and_shape(
+        &mut self,
+        dest: ObjectId,
+        source: ObjectId,
+        inline: u16,
+        shape: ShapeId,
+    ) {
+        let granules = usize::from(inline).div_ceil(2);
+        debug_assert!(usize::from(self.inline_cap(dest)) >= granules * 2);
+        debug_assert!(usize::from(self.inline_cap(source)) >= granules * 2);
+        self.note_write(dest);
+        let src = source.raw() as usize;
+        let dst = dest.raw() as usize;
+        for index in 0..granules {
+            let pair = self.cells[src + 2 + index];
+            self.cells[dst + 2 + index] = pair;
+        }
+        let word0 = self.cells[dst][0];
+        self.cells[dst][0] = (word0 & 0xFFFF_FFFF_0000_0000) | u64::from(shape.0);
+    }
+
+    /// Allocates a `Class0` array sharing `elements` with `owner` without decoding `ObjHeader`.
+    /// Callers must ensure `elements` is already marked shared and `owner` stays live.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline]
+    pub(crate) fn alloc_shared_class0(
+        &mut self,
+        owner: ObjectId,
+        elements: ElementsId,
+        proto: Option<ObjectId>,
+    ) -> Value {
+        let granule = self.take_granule(SlabClass::Class0);
+        let proto_raw = proto.map_or(0, ObjectId::raw);
+        let word0 = u64::from(ShapeId::DENSE_ARRAY.0) | (u64::from(proto_raw) << 32);
+        let word3 = u64::from(FLAG_EXTENSIBLE | FLAG_SHARED_ELEMENTS)
+            | (u64::from(ObjectKind::Array.as_u8()) << 16);
+        let start = granule as usize;
+        self.cells[start] = [word0, u64::from(elements.raw())];
+        self.cells[start + 1] = [u64::from(owner.raw()), word3];
+        self.live_bytes += SlabClass::Class0.cell_bytes() as usize;
+        self.alloc_count += 1;
+        self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
+        Value::from_object(ObjectId::from_raw(granule).expect("granted slab granule is nonzero"))
+    }
+
+    /// Allocates `[key, val]` pair arrays and their outer array directly as `Class0` cells.
+    /// Updates heap counters once for the batch and skips per-array `ObjHeader` encoding.
+    #[cfg(not(feature = "gc_zeal"))]
+    pub(crate) fn alloc_entry_arrays(
+        &mut self,
+        keys: &[Value],
+        vals: &[Value],
+        proto: Option<ObjectId>,
+    ) -> Value {
+        let proto_raw = proto.map_or(0, ObjectId::raw);
+        let word0 = u64::from(ShapeId::DENSE_ARRAY.0) | (u64::from(proto_raw) << 32);
+        let word3 = u64::from(FLAG_EXTENSIBLE) | (u64::from(ObjectKind::Array.as_u8()) << 16);
+        let outer_elems = if keys.len() == 1 {
+            let pair_elems =
+                self.alloc_elements(ElementsKind::PackedValues(vec![keys[0], vals[0]]));
+            let granule = self.take_granule(SlabClass::Class0);
+            let start = granule as usize;
+            self.cells[start] = [word0, u64::from(pair_elems.raw())];
+            self.cells[start + 1] = [0, word3];
+            let pair = ObjectId::from_raw(granule).expect("granted slab granule is nonzero");
+            self.alloc_elements(ElementsKind::InlineValue(Value::from_object(pair)))
+        } else {
+            let mut outer = Vec::with_capacity(keys.len());
+            for (&key, &val) in keys.iter().zip(vals.iter()) {
+                let pair_elems = self.alloc_elements(ElementsKind::PackedValues(vec![key, val]));
+                let granule = self.take_granule(SlabClass::Class0);
+                let start = granule as usize;
+                self.cells[start] = [word0, u64::from(pair_elems.raw())];
+                self.cells[start + 1] = [0, word3];
+                let pair = ObjectId::from_raw(granule).expect("granted slab granule is nonzero");
+                outer.push(Value::from_object(pair));
+            }
+            self.alloc_elements(ElementsKind::PackedValues(outer))
+        };
+        let granule = self.take_granule(SlabClass::Class0);
+        let start = granule as usize;
+        self.cells[start] = [word0, u64::from(outer_elems.raw())];
+        self.cells[start + 1] = [0, word3];
+        let total = keys.len() + 1;
+        self.live_bytes += total * SlabClass::Class0.cell_bytes() as usize;
+        self.alloc_count += total as u64;
+        self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(total as u32);
+        Value::from_object(ObjectId::from_raw(granule).expect("granted slab granule is nonzero"))
+    }
+
     #[inline]
     pub(super) fn take_granule(&mut self, class: SlabClass) -> u32 {
         let index = class.index();
