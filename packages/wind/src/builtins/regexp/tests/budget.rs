@@ -81,6 +81,10 @@ fn fast_searches_are_charged() {
         "^(?:a|b)*c",
         "^(?:ab?)*?c",
         "(?:b|c)d",
+        ".b",
+        "(^|[^\\\\:])\\/\\/.*",
+        "[a-z][A-Z]|[A-Z]{2}[a-z]|[0-9][a-zA-Z]|[a-zA-Z][0-9]|[^a-zA-Z0-9 ]",
+        "\\u00a0",
     ] {
         for text in ["s", "wide"] {
             engine.realm_mut().vm.reset_fuel(2_000);

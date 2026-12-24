@@ -49,7 +49,9 @@ fn split_takes_linear_time() {
             assert!(long <= growth * short + 4, "{separator}: {short} {long}");
         }
     }
-    assert!(spent("'a'.repeat(1000).split(/.b/).length", "1") >= 1000);
+    assert!(spent("'a'.repeat(1000).split(/(a)\\1b/).length", "1") >= 1000);
+    let skipped = spent("'a'.repeat(1000).split(/.b/).length", "1");
+    assert!((120..400).contains(&skipped), "/.b/: {skipped}");
 }
 
 #[test]
@@ -134,6 +136,9 @@ fn loops_stop_only_where_the_rest_can_match() {
         "/b.*/",
         "/[b-z]a/",
         "/bcd/",
+        "/.b/",
+        "/(^|[^\\\\:])\\/\\/.*/",
+        "/[a-z][A-Z]|[A-Z]{2}[a-z]|[0-9][a-zA-Z]|[a-zA-Z][0-9]|[^a-zA-Z0-9 ]/",
     ] {
         let steps = spent(&format!("{pattern}.test('a'.repeat(8000))"), "false");
         assert!((1000..4000).contains(&steps), "{pattern}: {steps}");
