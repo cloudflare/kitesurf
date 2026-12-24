@@ -1026,6 +1026,7 @@ rare_style_fields! {
 }
 
 impl RareBoxStyle {
+    #[inline(never)]
     fn into_shared(self) -> Option<Arc<Self>> {
         if self == Self::default() {
             None
@@ -2703,31 +2704,12 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let display = display_mode(box_style.display);
     let pos = cv.get_position();
     let column = cv.get_column();
-    let column_count = match column.column_count {
-        ColumnCount::Integer(value) => value.0.clamp(1, 1024) as u16,
-        ColumnCount::Auto => 0,
-    };
-    let column_width = match column.column_width {
-        StyloLengthPercentageOrAuto::LengthPercentage(value) => Some(value.px().max(0.0)),
-        StyloLengthPercentageOrAuto::Auto => None,
-    };
-    let column_height = match column.column_height {
-        StyloLengthPercentageOrAuto::LengthPercentage(value) => Some(value.px().max(0.0)),
-        StyloLengthPercentageOrAuto::Auto => None,
-    };
-    let column_fill = match column.column_fill {
-        StyloColumnFill::Auto => ColumnFill::Auto,
-        StyloColumnFill::Balance | StyloColumnFill::BalanceAll => ColumnFill::Balance,
-    };
-    let column_wrap = match column.column_wrap {
-        StyloColumnWrap::Auto => ColumnWrap::Auto,
-        StyloColumnWrap::Nowrap => ColumnWrap::Nowrap,
-        StyloColumnWrap::Wrap => ColumnWrap::Wrap,
-    };
-    let column_span = match column.column_span {
-        StyloColumnSpan::All => ColumnSpan::All,
-        StyloColumnSpan::None => ColumnSpan::None,
-    };
+    let column_count = column_count_of(&column.column_count);
+    let column_width = column_length_of(&column.column_width);
+    let column_height = column_length_of(&column.column_height);
+    let column_fill = column_fill_of(&column.column_fill);
+    let column_wrap = column_wrap_of(&column.column_wrap);
+    let column_span = column_span_of(&column.column_span);
     let margin = cv.get_margin();
     let padding = cv.get_padding();
     let border = cv.get_border();
@@ -2836,11 +2818,11 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let content_visibility_contained =
         skips_contents || content_visibility == ContentVisibility::Auto;
     let container_type = box_style.get_container_type();
+    let clips_paint_contain = contain
+        .intersects(Contain::PAINT | Contain::STRICT | Contain::CONTENT)
+        || content_visibility_contained;
     let contain_cb = contain.contains(Contain::LAYOUT)
-        || contain.contains(Contain::PAINT)
-        || contain.contains(Contain::STRICT)
-        || contain.contains(Contain::CONTENT)
-        || content_visibility_contained
+        || clips_paint_contain
         || box_style
             .will_change
             .bits
@@ -2848,10 +2830,6 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     if contain_cb {
         flags |= FLAG_HAS_CONTAIN_CB;
     }
-    let clips_paint_contain = contain.contains(Contain::PAINT)
-        || contain.contains(Contain::STRICT)
-        || contain.contains(Contain::CONTENT)
-        || content_visibility_contained;
     let containment_applies = containment_applies_to_display(display);
     let block_size_containment = containment_applies
         && (contain.contains(Contain::BLOCK_SIZE)
@@ -2958,14 +2936,11 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     if matches!(&pos.row_gap, NonNegativeLengthPercentageOrNormal::Normal) {
         flags |= FLAG_ROW_GAP_NORMAL;
     }
-    let grid_rare = extract_grid_rare(cv);
-    let reference_size = transform_reference_size(
-        width,
-        height,
-        &padding_values,
-        &border_values,
-        box_sizing(*cv.get_box_sizing()),
-    );
+    let grid_rare = if grid_rare_is_plain(pos) {
+        None
+    } else {
+        extract_grid_rare(cv)
+    };
     let transform_origin = &box_style.transform_origin;
     let (origin_px_x, origin_pct_x) = origin_parts(&transform_origin.horizontal);
     let (origin_px_y, origin_pct_y) = origin_parts(&transform_origin.vertical);
@@ -2974,6 +2949,13 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let mut transform_state: Option<TransformState> = None;
     let mut transform_perspective: Option<Box<[f32; 16]>> = None;
     let transform = if transform_list_has {
+        let reference_size = transform_reference_size(
+            width,
+            height,
+            &padding_values,
+            &border_values,
+            box_sizing(*cv.get_box_sizing()),
+        );
         compose_transform_mat4(
             &box_style.transform,
             &box_style.translate,
@@ -2998,14 +2980,11 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
             )?;
             let mut coeff_w = [0.0f32; 16];
             let mut coeff_h = [0.0f32; 16];
-            let mut has_percent = false;
             for i in 0..16 {
                 coeff_w[i] = width_matrix[i] - base[i];
                 coeff_h[i] = height_matrix[i] - base[i];
-                if coeff_w[i] != 0.0 || coeff_h[i] != 0.0 {
-                    has_percent = true;
-                }
             }
+            let has_percent = coeff_w.iter().chain(&coeff_h).any(|&v| v != 0.0);
             if let (Some(width), Some(height)) = reference_size {
                 let mut matrix = base;
                 for i in 0..16 {
@@ -3074,12 +3053,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let align_content_unsafe = align_content_flags.contains(AlignFlags::UNSAFE);
     let align_self_unsafe = align_self_flags.contains(AlignFlags::UNSAFE);
     let justify_self_unsafe = justify_self_flags.contains(AlignFlags::UNSAFE);
-    let block_align = match *cv.get_text_align() {
-        StyloTextAlign::MozLeft => Some(AlignValue::Left),
-        StyloTextAlign::MozCenter => Some(AlignValue::Center),
-        StyloTextAlign::MozRight => Some(AlignValue::Right),
-        _ => None,
-    };
+    let block_align = block_align_of(cv.get_text_align());
     let hides_baselines = contain.contains(Contain::LAYOUT) || content_visibility_contained;
     let inset_values = [
         inset_value(&pos.top),
@@ -3124,17 +3098,8 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let word_spacing_value =
         clamp_used_length(text.word_spacing.resolve(Length::new(font_size)).px());
     let list_style_type_value = list_style_type(&list.list_style_type.0);
-    let ruby_overhang_value = match text.ruby_overhang {
-        style::values::computed::RubyOverhang::Auto => RubyOverhang::Auto,
-        style::values::computed::RubyOverhang::Spaces => RubyOverhang::Spaces,
-        style::values::computed::RubyOverhang::None => RubyOverhang::None,
-    };
-    let ruby_align_value = match text.ruby_align {
-        style::values::computed::RubyAlign::Start => RubyAlign::Start,
-        style::values::computed::RubyAlign::Center => RubyAlign::Center,
-        style::values::computed::RubyAlign::SpaceBetween => RubyAlign::SpaceBetween,
-        style::values::computed::RubyAlign::SpaceAround => RubyAlign::SpaceAround,
-    };
+    let ruby_overhang_value = ruby_overhang_of(&text.ruby_overhang);
+    let ruby_align_value = ruby_align_of(&text.ruby_align);
     // Other boxes than a vertical `-webkit-box` show all their lines.
     let line_clamp_value = line_clamp(&clamp).filter(|_| {
         cv.flags
@@ -3283,6 +3248,7 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     }
 }
 
+#[inline(never)]
 fn font_families(value: &FontFamily) -> (Vec<FontFamilyEntry>, GenericFamily) {
     let mut singles = value.families.iter();
     match (singles.next(), singles.next()) {
@@ -3433,6 +3399,7 @@ fn alignment_baseline(value: AlignmentBaseline) -> VerticalAlign {
     }
 }
 
+#[inline(never)]
 fn list_style_type(value: &CounterStyle) -> ListStyleType {
     match value {
         CounterStyle::None => ListStyleType::None,
@@ -3562,6 +3529,7 @@ fn origin_parts(lp: &LengthPercentage) -> (f32, f32) {
     }
 }
 
+#[inline(never)]
 fn conjugate_origin_px(matrix: [f32; 6], px: [f32; 2]) -> [f32; 6] {
     if px == [0.0, 0.0] {
         return matrix;
@@ -3585,6 +3553,7 @@ fn mul_matrix(lhs: [f32; 6], rhs: [f32; 6]) -> [f32; 6] {
     ]
 }
 
+#[inline(never)]
 fn transform_reference_size(
     width: LengthPctAuto,
     height: LengthPctAuto,
@@ -3639,6 +3608,7 @@ pub(crate) fn mul_mat4(lhs: &Mat4, rhs: &Mat4) -> Mat4 {
     out
 }
 
+#[inline(never)]
 fn project_mat4(matrix: &Mat4) -> Option<[f32; 6]> {
     if matrix[3] != 0.0 || matrix[7] != 0.0 {
         return None;
@@ -3668,6 +3638,7 @@ pub(crate) fn translate_mat4(x: f32, y: f32, z: f32) -> Mat4 {
     ]
 }
 
+#[inline(never)]
 fn conjugate_mat4_origin(matrix: &Mat4, ox: f32, oy: f32) -> Mat4 {
     mul_mat4(
         &translate_mat4(ox, oy, 0.0),
@@ -3878,6 +3849,7 @@ fn scale_op(value: &Scale) -> Option<(Mat4, bool)> {
     }
 }
 
+#[inline(never)]
 fn compose_transform_mat4(
     transform: &style::values::computed::Transform,
     translate: &Translate,
@@ -4295,6 +4267,8 @@ fn anchor_size_kind(size: AnchorSizeKeyword) -> AnchorSizeKind {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn inset_anchor_fn(value: &Inset) -> Option<AnchorFn> {
     match value {
         Inset::AnchorFunction(f) => Some(AnchorFn {
@@ -4311,6 +4285,8 @@ fn inset_anchor_fn(value: &Inset) -> Option<AnchorFn> {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn margin_anchor_fn(value: &Margin) -> Option<AnchorFn> {
     match value {
         Margin::AnchorSizeFunction(f) => Some(AnchorFn {
@@ -4322,6 +4298,8 @@ fn margin_anchor_fn(value: &Margin) -> Option<AnchorFn> {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn size_anchor_fn(value: &Size) -> Option<AnchorFn> {
     match value {
         Size::AnchorSizeFunction(f) => Some(AnchorFn {
@@ -4345,6 +4323,8 @@ fn area_track(track: PositionAreaTrack) -> AreaTrack {
 }
 
 /// `position-area` as one track per physical axis, for a horizontal-tb containing block.
+#[cold]
+#[inline(never)]
 fn anchor_area(value: &StyloPositionArea) -> Option<AnchorArea> {
     if value.is_none() {
         return None;
@@ -4417,6 +4397,44 @@ fn anchor_rare(
     justify_self: AlignFlags,
 ) -> Option<Box<AnchorRare>> {
     let margin = cv.get_margin();
+    let (scope, scope_all) = if cv.get_anchor_scope().is_none() {
+        (Vec::<Atom>::new().into_boxed_slice(), false)
+    } else {
+        anchor_scope_names(cv)
+    };
+    let plain_fns = [&pos.top, &pos.right, &pos.bottom, &pos.left]
+        .iter()
+        .all(|value| {
+            !matches!(
+                *value,
+                Inset::AnchorFunction(_) | Inset::AnchorSizeFunction(_)
+            )
+        })
+        && [
+            &margin.margin_top,
+            &margin.margin_right,
+            &margin.margin_bottom,
+            &margin.margin_left,
+        ]
+        .iter()
+        .all(|value| !matches!(*value, Margin::AnchorSizeFunction(_)))
+        && [&pos.width, &pos.height]
+            .iter()
+            .all(|value| !matches!(*value, Size::AnchorSizeFunction(_)));
+    let plain = plain_fns
+        && scope.is_empty()
+        && !scope_all
+        && cv.get_anchor_name().value.0.is_empty()
+        && !matches!(
+            &cv.get_position_anchor().value,
+            PositionAnchorKeyword::Ident(_)
+        )
+        && cv.get_position_area().is_none()
+        && !align_self.contains(AlignFlags::ANCHOR_CENTER)
+        && !justify_self.contains(AlignFlags::ANCHOR_CENTER);
+    if plain {
+        return None;
+    }
     let name = cv.get_anchor_name();
     let names: Box<[Atom]> = name
         .value
@@ -4425,18 +4443,13 @@ fn anchor_rare(
         .take(MAX_ANCHOR_NAMES)
         .map(|ident| ident.0.clone())
         .collect();
-    let (scope, scope_all) = if cv.get_anchor_scope().is_none() {
-        (Vec::<Atom>::new().into_boxed_slice(), false)
-    } else {
-        anchor_scope_names(cv)
-    };
     let default_anchor = match &cv.get_position_anchor().value {
         PositionAnchorKeyword::Ident(ident) => Some(ident.0.clone()),
         PositionAnchorKeyword::Normal
         | PositionAnchorKeyword::None
         | PositionAnchorKeyword::Auto => None,
     };
-    let anchor = AnchorRare {
+    Some(Box::new(AnchorRare {
         insets: [
             inset_anchor_fn(&pos.top),
             inset_anchor_fn(&pos.right),
@@ -4457,20 +4470,11 @@ fn anchor_rare(
         area: anchor_area(cv.get_position_area()),
         justify_anchor_center: justify_self.contains(AlignFlags::ANCHOR_CENTER),
         align_anchor_center: align_self.contains(AlignFlags::ANCHOR_CENTER),
-    };
-    let used = !anchor.names.is_empty()
-        || anchor.scope_all
-        || !anchor.scope.is_empty()
-        || anchor.default_anchor.is_some()
-        || anchor.area.is_some()
-        || anchor.justify_anchor_center
-        || anchor.align_anchor_center
-        || anchor.insets.iter().any(Option::is_some)
-        || anchor.margins.iter().any(Option::is_some)
-        || anchor.sizes.iter().any(Option::is_some);
-    used.then(|| Box::new(anchor))
+    }))
 }
 
+#[cold]
+#[inline(never)]
 fn anchor_scope_names(cv: &ComputedValues) -> (Box<[Atom]>, bool) {
     let mut text = String::new();
     if cv
@@ -4583,6 +4587,14 @@ fn contain_intrinsic_length(value: &ContainIntrinsicSize) -> (Option<f32>, bool)
     }
 }
 map_fn!(overflow_mode(value: StyloOverflow) -> OverflowMode; StyloOverflow::Visible => OverflowMode::Visible, StyloOverflow::Hidden => OverflowMode::Hidden, StyloOverflow::Clip => OverflowMode::Clip, StyloOverflow::Scroll => OverflowMode::Scroll, StyloOverflow::Auto => OverflowMode::Auto);
+map_fn!(column_count_of(value: &ColumnCount) -> u16; ColumnCount::Integer(value) => value.0.clamp(1, 1024) as u16, ColumnCount::Auto => 0);
+map_fn!(column_length_of(value: &StyloLengthPercentageOrAuto<style::values::generics::NonNegative<style::values::computed::CSSPixelLength>>) -> Option<f32>; StyloLengthPercentageOrAuto::LengthPercentage(value) => Some(value.px().max(0.0)), StyloLengthPercentageOrAuto::Auto => None);
+map_fn!(column_fill_of(value: &StyloColumnFill) -> ColumnFill; StyloColumnFill::Auto => ColumnFill::Auto, StyloColumnFill::Balance | StyloColumnFill::BalanceAll => ColumnFill::Balance);
+map_fn!(column_wrap_of(value: &StyloColumnWrap) -> ColumnWrap; StyloColumnWrap::Auto => ColumnWrap::Auto, StyloColumnWrap::Nowrap => ColumnWrap::Nowrap, StyloColumnWrap::Wrap => ColumnWrap::Wrap);
+map_fn!(column_span_of(value: &StyloColumnSpan) -> ColumnSpan; StyloColumnSpan::All => ColumnSpan::All, StyloColumnSpan::None => ColumnSpan::None);
+map_fn!(block_align_of(value: &StyloTextAlign) -> Option<AlignValue>; StyloTextAlign::MozLeft => Some(AlignValue::Left), StyloTextAlign::MozCenter => Some(AlignValue::Center), StyloTextAlign::MozRight => Some(AlignValue::Right), _ => None);
+map_fn!(ruby_overhang_of(value: &style::values::computed::RubyOverhang) -> RubyOverhang; style::values::computed::RubyOverhang::Auto => RubyOverhang::Auto, style::values::computed::RubyOverhang::Spaces => RubyOverhang::Spaces, style::values::computed::RubyOverhang::None => RubyOverhang::None);
+map_fn!(ruby_align_of(value: &style::values::computed::RubyAlign) -> RubyAlign; style::values::computed::RubyAlign::Start => RubyAlign::Start, style::values::computed::RubyAlign::Center => RubyAlign::Center, style::values::computed::RubyAlign::SpaceBetween => RubyAlign::SpaceBetween, style::values::computed::RubyAlign::SpaceAround => RubyAlign::SpaceAround);
 map_fn!(flex_direction(value: StyloFlexDirection) -> FlexDirection; StyloFlexDirection::Row => FlexDirection::Row, StyloFlexDirection::RowReverse => FlexDirection::RowReverse, StyloFlexDirection::Column => FlexDirection::Column, StyloFlexDirection::ColumnReverse => FlexDirection::ColumnReverse);
 map_fn!(flex_basis(value: &FlexBasis) -> LengthPctAuto; FlexBasis::Content => LengthPctAuto::Auto, FlexBasis::Size(size) => size_value(size));
 fn align_value(flags: AlignFlags) -> AlignValue {
@@ -4619,6 +4631,7 @@ map_fn!(table_layout(value: StyloTableLayout) -> TableLayoutMode; StyloTableLayo
 map_fn!(border_collapse(value: StyloBorderCollapse) -> BorderCollapse; StyloBorderCollapse::Separate => BorderCollapse::Separate, StyloBorderCollapse::Collapse => BorderCollapse::Collapse);
 map_fn!(caption_side(value: StyloCaptionSide) -> CaptionSide; StyloCaptionSide::Top => CaptionSide::Top, StyloCaptionSide::Bottom => CaptionSide::Bottom);
 /// The font size after `font-size-adjust` scales it by the first available font's metric ratio.
+#[inline(never)]
 fn adjusted_font_size(font: &style::properties::style_structs::Font, size: f32) -> f32 {
     use style::values::computed::font::FontSizeAdjust;
     use style::values::specified::font::QueryFontMetricsFlags;
@@ -4971,12 +4984,8 @@ fn named_line(value: &StyloGridLine) -> Option<NamedGridLine> {
     })
 }
 
-#[cold]
-#[inline(never)]
-fn extract_grid_rare(cv: &ComputedValues) -> Option<Box<GridRareStyle>> {
-    let box_style = cv.get_box();
-    let pos = cv.get_position();
-    let grid_plain = matches!(pos.grid_template_columns, GridTemplateComponent::None)
+fn grid_rare_is_plain(pos: &Position) -> bool {
+    matches!(pos.grid_template_columns, GridTemplateComponent::None)
         && matches!(pos.grid_template_rows, GridTemplateComponent::None)
         && matches!(pos.grid_template_areas, GridTemplateAreas::None)
         && pos.grid_auto_columns.0.len() <= 1
@@ -4984,9 +4993,10 @@ fn extract_grid_rare(cv: &ComputedValues) -> Option<Box<GridRareStyle>> {
         && [&pos.grid_auto_columns.0, &pos.grid_auto_rows.0]
             .iter()
             .all(|tracks| {
-                tracks
-                    .first()
-                    .map_or(true, |track| track_size(track) == TrackSize::Auto)
+                tracks.first().map_or(true, |track| {
+                    matches!(track, StyloTrackSize::Breadth(TrackBreadth::Auto))
+                        || track_size(track) == TrackSize::Auto
+                })
             })
         && [
             &pos.grid_column_start,
@@ -4995,8 +5005,15 @@ fn extract_grid_rare(cv: &ComputedValues) -> Option<Box<GridRareStyle>> {
             &pos.grid_row_end,
         ]
         .iter()
-        .all(|line| line.is_auto());
-    if grid_plain {
+        .all(|line| line.is_auto())
+}
+
+#[cold]
+#[inline(never)]
+fn extract_grid_rare(cv: &ComputedValues) -> Option<Box<GridRareStyle>> {
+    let box_style = cv.get_box();
+    let pos = cv.get_position();
+    if grid_rare_is_plain(pos) {
         return None;
     }
     let auto_columns = implicit_tracks(&pos.grid_auto_columns);
@@ -5004,10 +5021,9 @@ fn extract_grid_rare(cv: &ComputedValues) -> Option<Box<GridRareStyle>> {
     let subgrid_allowed = !matches!(
         position_kind(box_style.position),
         PositionKind::Absolute | PositionKind::Fixed
-    ) && !(box_style.contain.contains(Contain::LAYOUT)
-        || box_style.contain.contains(Contain::PAINT)
-        || box_style.contain.contains(Contain::STRICT)
-        || box_style.contain.contains(Contain::CONTENT))
+    ) && !box_style
+        .contain
+        .intersects(Contain::LAYOUT | Contain::PAINT | Contain::STRICT | Contain::CONTENT)
         && !box_style.get_container_type().is_size_container_type();
     let template_columns = track_list(&pos.grid_template_columns, subgrid_allowed);
     let template_rows = track_list(&pos.grid_template_rows, subgrid_allowed);
