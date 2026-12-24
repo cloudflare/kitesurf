@@ -315,7 +315,7 @@ export function engineE2EConfig(opts: EngineE2EOptions): ReturnType<typeof defin
         miniflare: {
           compatibilityDate: "2026-09-11",
           bindings: opts.bindings ?? {},
-          serviceBindings,
+          serviceBindings: serviceBindings as never,
           workers: workers as never[],
         },
       }),
