@@ -77,6 +77,20 @@ genrule(
     ],
 )
 
+# Timing builds only the optimized wasm; profile adds memory hooks; mem skips fat-LTO.
+_COMMON = [
+    "memory.mjs",
+    "plan.mjs",
+    "prelude.js",
+    "run.mjs",
+    "//scripts/hotpath:compare_source",
+]
+
+_JETSTREAM = [
+    "@jetstream//:JetStreamDriver.js",
+    "@jetstream//:files",
+]
+
 # One executor runs both sides of a comparison. Different workloads can run at the same time.
 [
     js_test(
@@ -85,35 +99,58 @@ genrule(
         args = [
             "$(rootpath @jetstream//:JetStreamDriver.js)",
             "$(rootpath pkg/wind_bench_bg.wasm)",
-            "$(rootpath memory_pkg/wind_bench_bg.wasm)",
+            "-",
             name,
         ],
-        data = [
-            "memory.mjs",
-            "plan.mjs",
-            "prelude.js",
-            "profile.mjs",
-            "run.mjs",
-            "memory_pkg/wind_bench.js",
-            "memory_pkg/wind_bench_bg.wasm",
-            "pkg/wind_bench.js",
-            "pkg/wind_bench_bg.wasm",
-            "//scripts/hotpath:compare_source",
-            "@jetstream//:JetStreamDriver.js",
-            "@jetstream//:files",
-        ] + glob(
+        data = _COMMON + ["pkg/wind_bench.js", "pkg/wind_bench_bg.wasm"] + _JETSTREAM + glob(
             ["baseline/*"],
             allow_empty = True,
         ),
         entry_point = "case.mjs",
-        no_copy_to_bin = [
-            "@jetstream//:JetStreamDriver.js",
-            "@jetstream//:files",
+        no_copy_to_bin = _JETSTREAM,
+        tags = ["manual", "no-cache"],
+    )
+    for name in WORKLOADS
+]
+
+[
+    js_test(
+        name = "profile-" + name,
+        size = "large",
+        args = [
+            "$(rootpath @jetstream//:JetStreamDriver.js)",
+            "$(rootpath pkg/wind_bench_bg.wasm)",
+            "$(rootpath memory_pkg/wind_bench_bg.wasm)",
+            name,
         ],
-        tags = [
-            "manual",
-            "no-cache",
+        data = _COMMON + [
+            "profile.mjs",
+            "pkg/wind_bench.js",
+            "pkg/wind_bench_bg.wasm",
+            "memory_pkg/wind_bench.js",
+            "memory_pkg/wind_bench_bg.wasm",
+        ] + _JETSTREAM,
+        entry_point = "case.mjs",
+        no_copy_to_bin = _JETSTREAM,
+        tags = ["manual", "no-cache"],
+    )
+    for name in WORKLOADS
+]
+
+[
+    js_test(
+        name = "mem-" + name,
+        size = "large",
+        args = [
+            "$(rootpath @jetstream//:JetStreamDriver.js)",
+            "-",
+            "$(rootpath memory_pkg/wind_bench_bg.wasm)",
+            name,
         ],
+        data = _COMMON + ["profile.mjs", "memory_pkg/wind_bench.js", "memory_pkg/wind_bench_bg.wasm"] + _JETSTREAM,
+        entry_point = "case.mjs",
+        no_copy_to_bin = _JETSTREAM,
+        tags = ["manual", "no-cache"],
     )
     for name in WORKLOADS
 ]

@@ -4,29 +4,53 @@
 
 // The Bazel test of one workload. Both sides of a comparison run on the same executor.
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { compare } from "../../scripts/hotpath/compare.mjs";
-import { cpuSamples, summarize } from "./profile.mjs";
 
 const [driver, candidateWasm, memoryWasm, workload, mode = "quick", against = "v8", invocation] =
   process.argv.slice(2);
 const root = dirname(resolve(driver));
-const candidate = dirname(resolve(candidateWasm));
+const candidate = candidateWasm === "-" ? null : dirname(resolve(candidateWasm));
+const memoryDirectory = memoryWasm === "-" ? null : dirname(resolve(memoryWasm));
 const baseline = against === "v8" ? "v8" : resolve(import.meta.dirname, "baseline");
 
-function run(engine, { flags = [], mode = "" } = {}) {
+function argsFor(engine, { flags = [], mode = "" } = {}) {
   // V8 runs without its JIT, which is how it compares to an interpreter in Wasm.
   const engineFlags = engine === "v8" ? ["--jitless"] : ["--experimental-wasm-exnref"];
   const script = resolve(import.meta.dirname, "run.mjs");
-  const args = [...engineFlags, ...flags, script, root, workload, engine, mode];
-  const child = spawnSync(process.execPath, args, { encoding: "utf8", maxBuffer: 1 << 28 });
+  return [...engineFlags, ...flags, script, root, workload, engine, mode];
+}
+
+function run(engine, options = {}) {
+  const child = spawnSync(process.execPath, argsFor(engine, options), {
+    encoding: "utf8",
+    maxBuffer: 1 << 28,
+  });
   if (child.status !== 0) {
     throw new Error(`${workload} on ${engine}: ${child.signal ?? ""} ${child.stderr.slice(-3000)}`);
   }
   return JSON.parse(child.stdout.trim().split("\n").at(-1));
+}
+
+function runAsync(engine, options = {}) {
+  const args = argsFor(engine, options);
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => (stdout += chunk));
+    child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+    child.on("error", reject);
+    child.on("close", (status, signal) => {
+      if (status !== 0) {
+        reject(new Error(`${workload} on ${engine}: ${signal ?? ""} ${stderr.slice(-3000)}`));
+        return;
+      }
+      resolvePromise(JSON.parse(stdout.trim().split("\n").at(-1)));
+    });
+  });
 }
 
 function measure() {
@@ -45,22 +69,44 @@ function measure() {
   return { ...report, memory, details };
 }
 
-function profile() {
-  const directory = mkdtempSync(join(process.env.TEST_TMPDIR ?? tmpdir(), "cpu-"));
-  const flags = ["--cpu-prof", "--cpu-prof-interval=500", "--cpu-prof-dir=" + directory];
-  const { times, cpuMs } = run(candidate, { flags });
-  const [file] = readdirSync(directory);
-  const cpu = summarize(cpuSamples(JSON.parse(readFileSync(join(directory, file), "utf8"))));
-  const hooked = run(dirname(resolve(memoryWasm)), { mode: "--memory" });
-  const { allocations, collections, memoryBytes } = hooked;
-  const memory = {
+function memorySummary(hooked, summarize) {
+  const { allocations, memoryBytes } = hooked;
+  return {
     peakBytes: allocations.peakBytes,
     memoryBytes,
     total: summarize(allocations.total),
     peak: summarize(allocations.peak),
+    endLive: summarize(allocations.endLive ?? []),
+    reallocs: summarize(allocations.reallocs ?? []),
+    shrinkMoves: summarize(allocations.shrinkMoves ?? []),
+    smallSites: allocations.smallSites ?? [],
+    lifetimeBuckets: allocations.lifetimeBuckets ?? [],
+    exact: allocations.exact ?? null,
   };
-  return { name: workload, times, cpuMs, collections, cpu, memory };
 }
 
-const result = mode === "profile" ? profile() : measure();
+async function profile() {
+  const { cpuSamples, summarize } = await import("./profile.mjs");
+  const directory = mkdtempSync(join(process.env.TEST_TMPDIR ?? tmpdir(), "cpu-"));
+  const flags = ["--cpu-prof", "--cpu-prof-interval=500", "--cpu-prof-dir=" + directory];
+  const [candidateRun, hooked] = await Promise.all([
+    runAsync(candidate, { flags }),
+    runAsync(memoryDirectory, { mode: "--memory" }),
+  ]);
+  const [file] = readdirSync(directory);
+  const cpu = summarize(cpuSamples(JSON.parse(readFileSync(join(directory, file), "utf8"))));
+  const { times, cpuMs } = candidateRun;
+  const memory = memorySummary(hooked, summarize);
+  return { name: workload, times, cpuMs, collections: hooked.collections, cpu, memory };
+}
+
+async function memory() {
+  const { summarize } = await import("./profile.mjs");
+  const hooked = await runAsync(memoryDirectory, { mode: "--memory" });
+  const summary = memorySummary(hooked, summarize);
+  return { name: workload, collections: hooked.collections, cpu: null, memory: summary };
+}
+
+const result =
+  mode === "profile" ? await profile() : mode === "memory" ? await memory() : measure();
 console.log(`WIND_RESULT:${invocation}:${JSON.stringify(result)}`);
