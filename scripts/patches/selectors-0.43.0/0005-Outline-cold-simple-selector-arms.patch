@@ -8,12 +8,12 @@ Move the Nth, NthOf, Has, Is, Where, Negation, Host, Part, Slotted and Attribute
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
 ---
  builder.rs  |   10 +-
- matching.rs |  462 ++++++++++++++----------
- parser.rs   | 1132 +++++++++++++++++++++++++++++----------------------
- 3 files changed, 926 insertions(+), 678 deletions(-)
+ matching.rs |  537 ++++++++++++++---------
+ parser.rs   | 1205 +++++++++++++++++++++++++++++----------------------
+ 3 files changed, 1014 insertions(+), 738 deletions(-)
 
 diff --git a/builder.rs b/builder.rs
-index bbcd0d2..ad532d6 100644
+index bbcd0d2..d29a8e1 100644
 --- a/builder.rs
 +++ b/builder.rs
 @@ -46,11 +46,9 @@ use to_shmem_derive::ToShmem;
@@ -27,7 +27,7 @@ index bbcd0d2..ad532d6 100644
 -    components: SmallVec<[Component<Impl>; 32]>,
 +    /// The entire sequence of components. Inline capacity stays modest so parsing does not
 +    /// reserve a large shadow-stack frame; longer selectors spill to the heap.
-+    components: SmallVec<[Component<Impl>; 16]>,
++    components: SmallVec<[Component<Impl>; 8]>,
      last_compound_start: Option<usize>,
  }
  
@@ -41,20 +41,86 @@ index bbcd0d2..ad532d6 100644
          // Compute the specificity and flags.
          let sf = specificity_and_flags(
 diff --git a/matching.rs b/matching.rs
-index ae15125..d2d9c8f 100644
+index ae15125..62a92a1 100644
 --- a/matching.rs
 +++ b/matching.rs
-@@ -484,7 +484,8 @@ where
-         debug_assert_eq!(next_sequence, Combinator::PseudoElement);
+@@ -454,37 +454,49 @@ where
+     if context.matching_mode() == MatchingMode::ForStatelessPseudoElement
+         && !context.is_nested()
+         && rightmost == SubjectOrPseudoElement::Yes
++        && !consume_stateless_pseudo_element(&mut iter, context)
+     {
+-        // Consume the pseudo.
+-        match *iter.next().unwrap() {
+-            Component::PseudoElement(ref pseudo) => {
+-                if let Some(ref f) = context.pseudo_element_matching_fn
+-                    && !f(pseudo)
+-                {
+-                    return KleeneValue::False;
+-                }
+-            },
+-            ref other => {
+-                debug_assert!(
+-                    false,
+-                    "Used MatchingMode::ForStatelessPseudoElement \
+-                     in a non-pseudo selector {:?}",
+-                    other
+-                );
+-                return KleeneValue::False;
+-            },
+-        }
++        return KleeneValue::False;
++    }
+ 
+-        if !iter.matches_for_stateless_pseudo_element() {
+-            return KleeneValue::False;
+-        }
++    let log_debug = log::log_enabled!(log::Level::Debug);
++    matches_complex_selector_internal(iter, element, context, rightmost, log_debug).into()
++}
+ 
+-        // Advance to the non-pseudo-element part of the selector.
+-        let next_sequence = iter.next_sequence().unwrap();
+-        debug_assert_eq!(next_sequence, Combinator::PseudoElement);
++/// Consumes the leading pseudo-element in stateless pseudo-element matching mode.
++#[cold]
++#[inline(never)]
++fn consume_stateless_pseudo_element<Impl: SelectorImpl>(
++    iter: &mut SelectorIter<Impl>,
++    context: &MatchingContext<Impl>,
++) -> bool {
++    match *iter.next().unwrap() {
++        Component::PseudoElement(ref pseudo) => {
++            if let Some(ref f) = context.pseudo_element_matching_fn
++                && !f(pseudo)
++            {
++                return false;
++            }
++        },
++        ref other => {
++            debug_assert!(
++                false,
++                "Used MatchingMode::ForStatelessPseudoElement \
++                 in a non-pseudo selector {:?}",
++                other
++            );
++            return false;
++        },
++    }
++
++    if !iter.matches_for_stateless_pseudo_element() {
++        return false;
      }
  
 -    matches_complex_selector_internal(iter, element, context, rightmost).into()
-+    let log_debug = log::log_enabled!(log::Level::Debug);
-+    matches_complex_selector_internal(iter, element, context, rightmost, log_debug).into()
++    // Advance to the non-pseudo-element part of the selector.
++    let next_sequence = iter.next_sequence().unwrap();
++    debug_assert_eq!(next_sequence, Combinator::PseudoElement);
++    true
  }
  
  /// Matches a complex selector starting at a combinator (the subject compound has
-@@ -877,9 +878,6 @@ where
+@@ -877,9 +889,6 @@ where
      E: Element,
  {
      match combinator {
@@ -64,7 +130,7 @@ index ae15125..d2d9c8f 100644
          Combinator::Child | Combinator::Descendant => {
              if let Some(parent) = element.parent_element() {
                  return NextElement::new(Some(parent), false);
-@@ -892,11 +890,32 @@ where
+@@ -892,11 +901,32 @@ where
              };
              NextElement::new(element, true)
          },
@@ -97,7 +163,7 @@ index ae15125..d2d9c8f 100644
      }
  }
  
-@@ -918,11 +937,12 @@ fn matches_complex_selector_internal<E>(
+@@ -918,11 +948,12 @@ fn matches_complex_selector_internal<E>(
      element: E,
      context: &mut MatchingContext<E::Impl>,
      rightmost: SubjectOrPseudoElement,
@@ -111,7 +177,7 @@ index ae15125..d2d9c8f 100644
          log_complex_selector_match(&selector_iter, &element);
      }
  
-@@ -983,20 +1003,6 @@ where
+@@ -983,20 +1014,6 @@ where
          rightmost = SubjectOrPseudoElement::No;
      }
  
@@ -132,7 +198,7 @@ index ae15125..d2d9c8f 100644
      let remaining = selector_iter.remaining_slice();
      let cs = context.classes_and_ids_case_sensitivity();
  
-@@ -1022,12 +1028,6 @@ where
+@@ -1022,12 +1039,6 @@ where
              [Component::ID(id)] => {
                  Some(match_single_leftmost(element, combinator, |el| el.has_id(id, cs)))
              },
@@ -145,7 +211,7 @@ index ae15125..d2d9c8f 100644
              slice if is_simple_leftmost_compound(slice) => {
                  Some(match_single_leftmost(element, combinator, |el| {
                      matches_simple_leftmost_compound(el, slice, cs)
-@@ -1045,17 +1045,56 @@ where
+@@ -1045,17 +1056,56 @@ where
          }
      }
  
@@ -209,7 +275,7 @@ index ae15125..d2d9c8f 100644
          )
          && (!context.needs_selector_flags() || !next_combinator_is_sibling(remaining))
      {
-@@ -1065,8 +1104,9 @@ where
+@@ -1065,8 +1115,9 @@ where
      };
  
      loop {
@@ -220,7 +286,7 @@ index ae15125..d2d9c8f 100644
          }
  
          let NextElement {
-@@ -1085,14 +1125,13 @@ where
+@@ -1085,14 +1136,13 @@ where
              continue;
          }
  
@@ -237,7 +303,7 @@ index ae15125..d2d9c8f 100644
              )
          } else {
              matches_complex_selector_with_context_override(
-@@ -1112,7 +1151,7 @@ where
+@@ -1112,7 +1162,7 @@ where
                      matches_compound_selector.to_bool(true),
                      "Compound didn't match?"
                  );
@@ -246,7 +312,7 @@ index ae15125..d2d9c8f 100644
                      return SelectorMatchingResult::Unknown;
                  }
                  return result;
-@@ -1135,27 +1174,11 @@ where
+@@ -1135,27 +1185,11 @@ where
                  // Upgrade the failure status to NotMatchedAndRestartFromClosestDescendant.
                  return SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant;
              },
@@ -276,7 +342,7 @@ index ae15125..d2d9c8f 100644
          }
  
          if featureless {
-@@ -1166,6 +1189,37 @@ where
+@@ -1166,6 +1200,37 @@ where
      }
  }
  
@@ -314,7 +380,7 @@ index ae15125..d2d9c8f 100644
  /// Visited links and featureless shadow hosts need the context overridden for one candidate:
  /// rare enough to keep the save/restore closures out of the ancestor/sibling loop.
  #[cold]
-@@ -1181,9 +1235,10 @@ fn matches_complex_selector_with_context_override<E>(
+@@ -1181,9 +1246,10 @@ fn matches_complex_selector_with_context_override<E>(
  where
      E: Element,
  {
@@ -326,7 +392,7 @@ index ae15125..d2d9c8f 100644
          })
      })
  }
-@@ -1415,24 +1470,33 @@ fn match_simple_ident<E: Element>(
+@@ -1415,24 +1481,33 @@ fn match_simple_ident<E: Element>(
          Component::Class(ref class) => Some(el.has_class(class, cs)),
          Component::LocalName(ref local_name) => Some(matches_local_name(*el, local_name)),
          Component::ID(ref id) => Some(el.has_id(id, cs)),
@@ -364,7 +430,7 @@ index ae15125..d2d9c8f 100644
      }
  }
  
-@@ -1443,15 +1507,41 @@ fn matches_simple_leftmost_compound<E: Element>(
+@@ -1443,15 +1518,41 @@ fn matches_simple_leftmost_compound<E: Element>(
      cs: CaseSensitivity,
  ) -> bool {
      for c in slice {
@@ -410,7 +476,7 @@ index ae15125..d2d9c8f 100644
  #[inline]
  fn match_single_leftmost<E, F>(
      element: E,
-@@ -1481,13 +1571,7 @@ where
+@@ -1481,13 +1582,7 @@ where
                      SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant
                  }
              },
@@ -425,7 +491,7 @@ index ae15125..d2d9c8f 100644
          },
          Combinator::LaterSibling => {
              let mut cur = element.prev_sibling_element();
-@@ -1509,15 +1593,22 @@ where
+@@ -1509,15 +1604,22 @@ where
              },
              None => SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant,
          },
@@ -453,7 +519,7 @@ index ae15125..d2d9c8f 100644
  /// Determines whether the given element matches the given compound selector.
  #[inline]
  pub fn matches_compound_selector<E>(
-@@ -1529,12 +1620,7 @@ pub fn matches_compound_selector<E>(
+@@ -1529,12 +1631,7 @@ pub fn matches_compound_selector<E>(
  where
      E: Element,
  {
@@ -467,7 +533,7 @@ index ae15125..d2d9c8f 100644
          return KleeneValue::False;
      }
      // Only quirks mode consults the iterator for the :hover/:active quirk, so the
-@@ -1553,16 +1639,28 @@ where
+@@ -1553,16 +1650,28 @@ where
      };
      let mut any_unknown = false;
      for simple in selector_iter {
@@ -498,7 +564,7 @@ index ae15125..d2d9c8f 100644
 +                }
 +            },
 +            Component::ExplicitUniversalType | Component::ExplicitAnyNamespace => {},
-+            _ => match matches_cold_simple_selector(simple, element, &mut local_context) {
++            _ => match matches_simple_selector(simple, element, &mut local_context) {
 +                KleeneValue::False => return KleeneValue::False,
 +                KleeneValue::Unknown => any_unknown = true,
 +                KleeneValue::True => {},
@@ -506,7 +572,7 @@ index ae15125..d2d9c8f 100644
          }
      }
      if any_unknown {
-@@ -1572,9 +1670,24 @@ where
+@@ -1572,9 +1681,24 @@ where
      }
  }
  
@@ -533,7 +599,7 @@ index ae15125..d2d9c8f 100644
  #[inline(never)]
  fn matches_simple_selector<E>(
      selector: &Component<E::Impl>,
-@@ -1585,74 +1698,66 @@ where
+@@ -1585,74 +1709,32 @@ where
      E: Element,
  {
      debug_assert!(context.shared.is_nested() || !context.shared.in_negation());
@@ -574,41 +640,19 @@ index ae15125..d2d9c8f 100644
 -        Component::Part(ref parts) => matches_part(element, parts, context.shared),
 -        Component::Slotted(ref selector) => {
 -            return matches_slotted(element, selector, context.shared, rightmost);
+-        },
+-        Component::PseudoElement(ref pseudo) => {
+-            element.match_pseudo_element(pseudo, context.shared)
+-        },
+-        Component::ExplicitUniversalType | Component::ExplicitAnyNamespace => true,
+-        Component::Namespace(_, ref url) | Component::DefaultNamespace(ref url) => {
+-            element.has_namespace(url.borrow())
+-        },
+-        Component::ExplicitNoNamespace => {
+-            let ns = crate::parser::namespace_empty_string::<E::Impl>();
+-            element.has_namespace(ns.borrow())
 +        Component::ID(ref id) => {
 +            KleeneValue::from(element.has_id(id, context.shared.classes_and_ids_case_sensitivity()))
-         },
-+        _ => matches_cold_simple_selector(selector, element, context),
-+    }
-+}
-+
-+/// Matches the component kinds that recurse into nested selectors or inspect siblings.
-+/// Outlined so the hot `matches_simple_selector` frame stays free of their large helper calls.
-+#[cold]
-+#[inline(never)]
-+fn matches_cold_simple_selector<E>(
-+    selector: &Component<E::Impl>,
-+    element: E,
-+    context: &mut LocalMatchingContext<E::Impl>,
-+) -> KleeneValue
-+where
-+    E: Element,
-+{
-+    let rightmost = context.rightmost;
-+    match *selector {
-         Component::PseudoElement(ref pseudo) => {
--            element.match_pseudo_element(pseudo, context.shared)
-+            KleeneValue::from(element.match_pseudo_element(pseudo, context.shared))
-         },
--        Component::ExplicitUniversalType | Component::ExplicitAnyNamespace => true,
-+        Component::ExplicitUniversalType | Component::ExplicitAnyNamespace => KleeneValue::True,
-         Component::Namespace(_, ref url) | Component::DefaultNamespace(ref url) => {
--            element.has_namespace(url.borrow())
-+            KleeneValue::from(element.has_namespace(url.borrow()))
-         },
-         Component::ExplicitNoNamespace => {
-             let ns = crate::parser::namespace_empty_string::<E::Impl>();
--            element.has_namespace(ns.borrow())
-+            KleeneValue::from(element.has_namespace(ns.borrow()))
          },
 -        Component::NonTSPseudoClass(ref pc) => {
 -            if let Some(ref iter) = context.quirks_data
@@ -619,12 +663,7 @@ index ae15125..d2d9c8f 100644
 -                return KleeneValue::False;
 -            }
 -            element.match_non_ts_pseudo_class(pc, context.shared)
-+        Component::RelativeSelectorAnchor => {
-+            let anchor = context.shared.relative_selector_anchor();
-+            // We may match inner relative selectors, in which case we want to always match.
-+            KleeneValue::from(anchor.is_none_or(|a| a == element.opaque()))
-+        },
-+        Component::Invalid(..) => KleeneValue::False,
++        Component::ExplicitUniversalType | Component::ExplicitAnyNamespace => KleeneValue::True,
 +        Component::AttributeInNoNamespaceExists { .. }
 +        | Component::AttributeInNoNamespace { .. } => {
 +            KleeneValue::from(match_attribute_ident(&element, selector))
@@ -636,11 +675,11 @@ index ae15125..d2d9c8f 100644
                  element.apply_selector_flags(ElementSelectorFlags::HAS_EMPTY_SELECTOR);
              }
 -            element.is_empty()
-+            KleeneValue::from(element.is_empty())
-         },
+-        },
 -        Component::Host(ref selector) => {
 -            return matches_host(element, selector.as_ref(), context.shared, rightmost);
--        },
++            KleeneValue::from(element.is_empty())
+         },
 -        Component::ParentSelector => match context.shared.scope_element {
 +        Component::ParentSelector => KleeneValue::from(match context.shared.scope_element {
              Some(ref scope_element) => element.opaque() == *scope_element,
@@ -650,7 +689,7 @@ index ae15125..d2d9c8f 100644
          Component::Scope | Component::ImplicitScope => {
              let matching_for_invalidation = context.shared.matching_for_invalidation_comparison();
              if context.shared.matching_for_revalidation() || matching_for_invalidation.is_some() {
-@@ -1663,53 +1768,56 @@ where
+@@ -1663,53 +1745,90 @@ where
                      KleeneValue::from(!context.shared.in_negation())
                  };
              }
@@ -669,8 +708,26 @@ index ae15125..d2d9c8f 100644
          },
 -        Component::Nth(ref nth_data) => {
 -            return matches_generic_nth_child(element, context.shared, nth_data, &[], rightmost);
-+        Component::AttributeOther(ref attr_sel) => {
-+            KleeneValue::from(matches_rare_attribute_selector(element, attr_sel))
++        _ => matches_cold_simple_selector(selector, element, context),
++    }
++}
++
++/// Matches the component kinds that recurse into nested selectors or inspect siblings.
++/// Outlined so the hot `matches_simple_selector` frame stays free of their large helper calls.
++#[cold]
++#[inline(never)]
++fn matches_cold_simple_selector<E>(
++    selector: &Component<E::Impl>,
++    element: E,
++    context: &mut LocalMatchingContext<E::Impl>,
++) -> KleeneValue
++where
++    E: Element,
++{
++    let rightmost = context.rightmost;
++    match *selector {
++        Component::PseudoElement(ref pseudo) => {
++            KleeneValue::from(element.match_pseudo_element(pseudo, context.shared))
          },
 -        Component::NthOf(ref nth_of_data) => {
 -            return context.shared.nest(|context| {
@@ -682,26 +739,42 @@ index ae15125..d2d9c8f 100644
 -                    rightmost,
 -                )
 -            });
-+        Component::Part(ref parts) => {
-+            KleeneValue::from(matches_part(element, parts, context.shared))
++        Component::Namespace(_, ref url) | Component::DefaultNamespace(ref url) => {
++            KleeneValue::from(element.has_namespace(url.borrow()))
          },
 -        Component::Is(ref list) | Component::Where(ref list) => {
 -            return context.shared.nest(|context| {
 -                matches_complex_selector_list(list.slice(), element, context, rightmost)
 -            });
-+        Component::Slotted(ref selector) => {
-+            matches_slotted(element, selector, context.shared, rightmost)
++        Component::ExplicitNoNamespace => {
++            let ns = crate::parser::namespace_empty_string::<E::Impl>();
++            KleeneValue::from(element.has_namespace(ns.borrow()))
          },
 -        Component::Negation(ref list) => {
 -            return context.shared.nest_for_negation(|context| {
 -                !matches_complex_selector_list(list.slice(), element, context, rightmost)
 -            });
-+        Component::Host(ref selector) => {
-+            matches_host(element, selector.as_ref(), context.shared, rightmost)
++        Component::RelativeSelectorAnchor => {
++            let anchor = context.shared.relative_selector_anchor();
++            // We may match inner relative selectors, in which case we want to always match.
++            KleeneValue::from(anchor.is_none_or(|a| a == element.opaque()))
          },
 -        Component::Has(ref relative_selectors) => {
 -            return match_relative_selectors(
 -                relative_selectors,
++        Component::Invalid(..) => KleeneValue::False,
++        Component::AttributeOther(ref attr_sel) => {
++            KleeneValue::from(matches_rare_attribute_selector(element, attr_sel))
++        },
++        Component::Part(ref parts) => {
++            KleeneValue::from(matches_part(element, parts, context.shared))
++        },
++        Component::Slotted(ref selector) => {
++            matches_slotted(element, selector, context.shared, rightmost)
++        },
++        Component::Host(ref selector) => {
++            matches_host(element, selector.as_ref(), context.shared, rightmost)
++        },
 +        Component::Nth(ref nth_data) => {
 +            matches_generic_nth_child(element, context.shared, nth_data, &[], rightmost)
 +        },
@@ -741,7 +814,7 @@ index ae15125..d2d9c8f 100644
  
  #[inline(always)]
 diff --git a/parser.rs b/parser.rs
-index 369e114..ea7bcc8 100644
+index 369e114..c1a127f 100644
 --- a/parser.rs
 +++ b/parser.rs
 @@ -24,7 +24,7 @@ use precomputed_hash::PrecomputedHash;
@@ -1646,7 +1719,15 @@ index 369e114..ea7bcc8 100644
  fn try_parse_combinator(input: &mut CssParser) -> Result<Combinator, ()> {
      if input.is_at_end_fast() {
          return Err(());
-@@ -3013,38 +3074,54 @@ type OptionalQName<'i, Impl> = Option<(QNamePrefix<Impl>, Option<CowRcStr<'i>>)>
+@@ -2914,6 +2975,7 @@ fn try_parse_combinator(input: &mut CssParser) -> Result<Combinator, ()> {
+ /// * `Err(())`: Invalid selector, abort
+ /// * `Ok(false)`: Not a type selector, could be something else. `input` was not consumed.
+ /// * `Ok(true)`: Length 0 (`*|*`), 1 (`*|E` or `ns|*`) or 2 (`|E` or `ns|E`)
++#[inline(never)]
+ fn parse_type_selector<'i, P, Impl, S>(
+     parser: &P,
+     input: &mut CssParser<'i>,
+@@ -3013,38 +3075,54 @@ type OptionalQName<'i, Impl> = Option<(QNamePrefix<Impl>, Option<CowRcStr<'i>>)>
  /// * `Err(())`: Invalid selector, abort
  /// * `Ok(None)`: Not a simple selector, could be something else. `input` was not consumed.
  /// * `Ok(Some((namespace, local_name)))`: `None` for the local name means a `*` universal selector
@@ -1724,7 +1805,7 @@ index 369e114..ea7bcc8 100644
      if !in_attr_selector {
          if let Some(b) = input.peek_byte() {
              if matches!(
-@@ -3076,7 +3153,7 @@ where
+@@ -3076,7 +3154,7 @@ where
                      return if in_attr_selector {
                          Ok(Some((QNamePrefix::ImplicitNoNamespace, Some(value))))
                      } else {
@@ -1733,7 +1814,7 @@ index 369e114..ea7bcc8 100644
                      };
                  }
                  input.reset(&start);
-@@ -3084,6 +3161,20 @@ where
+@@ -3084,6 +3162,20 @@ where
          }
      }
  
@@ -1754,7 +1835,7 @@ index 369e114..ea7bcc8 100644
      let start = input.state();
      match input.next_including_whitespace() {
          Ok(Token::Ident(value)) => {
-@@ -3092,7 +3183,7 @@ where
+@@ -3092,7 +3184,7 @@ where
                  return if in_attr_selector {
                      Ok(Some((QNamePrefix::ImplicitNoNamespace, Some(value))))
                  } else {
@@ -1763,7 +1844,7 @@ index 369e114..ea7bcc8 100644
                  };
              }
              let after_ident = input.state();
-@@ -3103,30 +3194,36 @@ where
+@@ -3103,30 +3195,36 @@ where
                      let url = result.ok_or(ParseError::custom(
                          SelectorParseErrorKind::ExpectedNamespace,
                      ))?;
@@ -1807,7 +1888,7 @@ index 369e114..ea7bcc8 100644
                  },
                  result => {
                      result?;
-@@ -3136,7 +3233,11 @@ where
+@@ -3136,7 +3234,11 @@ where
                  },
              }
          },
@@ -1820,7 +1901,7 @@ index 369e114..ea7bcc8 100644
          Ok(_) => {
              input.reset(&start);
              Ok(None)
-@@ -3418,6 +3519,7 @@ where
+@@ -3418,6 +3520,7 @@ where
  ///
  /// `Err(())` means invalid selector.
  /// `Ok(true)` is an empty selector
@@ -1828,7 +1909,91 @@ index 369e114..ea7bcc8 100644
  fn parse_compound_selector<'i, P, Impl>(
      parser: &P,
      state: &mut SelectorParsingState,
-@@ -3692,26 +3794,38 @@ where
+@@ -3485,39 +3588,55 @@ where
+             SimpleSelectorParseResult::SimpleSelector(s) => {
+                 builder.push_simple_selector(s);
+             },
+-            SimpleSelectorParseResult::PartPseudo(part_names) => {
+-                state.insert(SelectorParsingState::AFTER_PART_LIKE);
+-                builder.push_combinator(Combinator::Part);
+-                builder.push_simple_selector(Component::Part(part_names));
+-            },
+-            SimpleSelectorParseResult::SlottedPseudo(selector) => {
+-                state.insert(SelectorParsingState::AFTER_SLOTTED);
+-                builder.push_combinator(Combinator::SlotAssignment);
+-                builder.push_simple_selector(Component::Slotted(selector));
+-            },
+-            SimpleSelectorParseResult::PseudoElement(p) => {
+-                if p.parses_as_element_backed() {
+-                    state.insert(SelectorParsingState::AFTER_PART_LIKE);
+-                } else {
+-                    state.insert(SelectorParsingState::AFTER_NON_ELEMENT_BACKED_PSEUDO);
+-                    if p.is_before_or_after() {
+-                        state.insert(SelectorParsingState::AFTER_BEFORE_OR_AFTER_PSEUDO);
+-                    }
+-                }
+-                if !p.accepts_state_pseudo_classes() {
+-                    state.insert(SelectorParsingState::AFTER_NON_STATEFUL_PSEUDO_ELEMENT);
+-                }
+-                if p.is_in_pseudo_element_tree() {
+-                    state.insert(SelectorParsingState::IN_PSEUDO_ELEMENT_TREE);
+-                }
+-                builder.push_combinator(Combinator::PseudoElement);
+-                builder.push_simple_selector(Component::PseudoElement(p));
+-            },
++            other => apply_special_simple_selector(state, builder, other),
+         }
+     }
+     Ok(empty)
+ }
+ 
++/// Handles the rare compound-selector results that push a combinator plus component.
++#[cold]
++#[inline(never)]
++fn apply_special_simple_selector<Impl: SelectorImpl>(
++    state: &mut SelectorParsingState,
++    builder: &mut SelectorBuilder<Impl>,
++    result: SimpleSelectorParseResult<Impl>,
++) {
++    match result {
++        SimpleSelectorParseResult::PartPseudo(part_names) => {
++            state.insert(SelectorParsingState::AFTER_PART_LIKE);
++            builder.push_combinator(Combinator::Part);
++            builder.push_simple_selector(Component::Part(part_names));
++        },
++        SimpleSelectorParseResult::SlottedPseudo(selector) => {
++            state.insert(SelectorParsingState::AFTER_SLOTTED);
++            builder.push_combinator(Combinator::SlotAssignment);
++            builder.push_simple_selector(Component::Slotted(selector));
++        },
++        SimpleSelectorParseResult::PseudoElement(p) => {
++            if p.parses_as_element_backed() {
++                state.insert(SelectorParsingState::AFTER_PART_LIKE);
++            } else {
++                state.insert(SelectorParsingState::AFTER_NON_ELEMENT_BACKED_PSEUDO);
++                if p.is_before_or_after() {
++                    state.insert(SelectorParsingState::AFTER_BEFORE_OR_AFTER_PSEUDO);
++                }
++            }
++            if !p.accepts_state_pseudo_classes() {
++                state.insert(SelectorParsingState::AFTER_NON_STATEFUL_PSEUDO_ELEMENT);
++            }
++            if p.is_in_pseudo_element_tree() {
++                state.insert(SelectorParsingState::IN_PSEUDO_ELEMENT_TREE);
++            }
++            builder.push_combinator(Combinator::PseudoElement);
++            builder.push_simple_selector(Component::PseudoElement(p));
++        },
++        SimpleSelectorParseResult::SimpleSelector(_) => {
++            unreachable!("hot simple selector routed to the special helper")
++        },
++    }
++}
++
+ fn parse_is_where<'i, P, Impl>(
+     parser: &P,
+     input: &mut CssParser<'i>,
+@@ -3692,26 +3811,38 @@ where
      P: Parser<'i, Impl = Impl>,
      Impl: SelectorImpl,
  {
@@ -1885,7 +2050,7 @@ index 369e114..ea7bcc8 100644
      let start = input.state();
      let token = match input.next_including_whitespace() {
          Ok(t) => t,
-@@ -3749,93 +3863,10 @@ where
+@@ -3749,93 +3880,10 @@ where
              })
          },
          Token::SquareBracketBlock => {
@@ -1981,7 +2146,7 @@ index 369e114..ea7bcc8 100644
          },
          _ => {
              input.reset(&start);
-@@ -3844,6 +3875,117 @@ where
+@@ -3844,6 +3892,117 @@ where
      }))
  }
  
