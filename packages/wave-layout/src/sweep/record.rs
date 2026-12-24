@@ -6,7 +6,7 @@
 
 use std::mem::size_of;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 use thin_vec::ThinVec;
 use wave_dom::NodeId;
 
@@ -77,7 +77,7 @@ pub(super) struct CounterPiece {
 pub(super) struct CounterPieces {
     buffer: String,
     pieces: ThinVec<CounterPiece>,
-    seen: FxHashMap<(NodeId, bool), ()>,
+    seen: FxHashSet<(NodeId, bool)>,
 }
 
 impl CounterPieces {
@@ -96,10 +96,9 @@ impl CounterPieces {
     }
 
     pub(super) fn insert(&mut self, node: NodeId, before: bool, text: &str) {
-        if self.seen.contains_key(&(node, before)) {
+        if !self.seen.insert((node, before)) {
             return;
         }
-        self.seen.insert((node, before), ());
         let start = self.buffer.len() as u32;
         self.buffer.push_str(text);
         self.pieces.push(CounterPiece {
@@ -197,28 +196,20 @@ impl<T> Chunks<T> {
     const PER_CHUNK: usize = 1 << (CHUNK_BYTES / size_of::<T>()).ilog2();
     const SHIFT: u32 = Self::PER_CHUNK.trailing_zeros();
     const MASK: usize = Self::PER_CHUNK - 1;
-    /// Each chunk starts small and grows to `PER_CHUNK`, so the last chunk holds no extra room.
+    /// Each chunk starts small and doubles to `PER_CHUNK`, so small pages allocate little.
     const INITIAL: usize = 32;
 
-    fn push_chunk(&mut self) {
+    fn push_chunk(&mut self, capacity: usize) {
         self.chunks
-            .push(Vec::with_capacity(Self::PER_CHUNK.min(Self::INITIAL)));
+            .push(Vec::with_capacity(Self::PER_CHUNK.min(capacity)));
     }
 
     pub(super) fn push(&mut self, value: T) -> u32 {
         let index = self.len;
         if index & Self::MASK == 0 {
-            self.push_chunk();
+            self.push_chunk(Self::INITIAL);
         }
         if let Some(chunk) = self.chunks.last_mut() {
-            if chunk.len() == chunk.capacity() && chunk.len() < Self::PER_CHUNK {
-                let target = chunk
-                    .capacity()
-                    .saturating_mul(2)
-                    .max(1)
-                    .min(Self::PER_CHUNK);
-                chunk.reserve_exact(target - chunk.len());
-            }
             chunk.push(value);
         }
         self.len += 1;
@@ -257,11 +248,10 @@ impl<T> Chunks<T> {
         while self.len < end as usize {
             let index = self.len >> Self::SHIFT;
             let start = self.len & Self::MASK;
-            if start == 0 {
-                self.push_chunk();
-            }
             let count = (Self::PER_CHUNK - start).min(end as usize - self.len);
-            self.chunks[index].reserve_exact(count);
+            if start == 0 {
+                self.push_chunk(count);
+            }
             self.chunks[index].extend_from_slice(&old.chunks[index][start..start + count]);
             self.len += count;
         }
@@ -285,11 +275,8 @@ impl<T> Chunks<T> {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.chunks
-            .iter()
-            .map(|chunk| chunk.capacity() * size_of::<T>())
-            .sum::<usize>()
-            + self.chunks.capacity() * size_of::<Vec<T>>()
+        let entries: usize = self.chunks.iter().map(Vec::capacity).sum();
+        entries * size_of::<T>() + self.chunks.capacity() * size_of::<Vec<T>>()
     }
 
     pub(super) fn dense(&self) -> bool {
@@ -322,12 +309,10 @@ impl<T> Chunks<T> {
             return Err("range");
         }
         let mut tail = Vec::with_capacity(self.len - end as usize);
-        for index in end..self.len() as u32 {
-            tail.push(*self.get(index).ok_or("chunk hole")?);
-        }
+        tail.extend(self.iter().skip(end as usize));
         self.truncate(start);
-        for index in 0..new.len() {
-            self.push(*new.get(index).ok_or("chunk hole")?);
+        for value in new.iter() {
+            self.push(*value);
         }
         for value in tail {
             self.push(value);

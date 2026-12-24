@@ -71,16 +71,19 @@ fn home(node: u32, mask: usize) -> usize {
     ((key ^ (key >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & mask
 }
 
-fn decode(entry: &Entry) -> Result<IntrinsicSizes, Reason> {
-    let plus = entry.link >> 27;
+fn decode_parts(min: f32, max: f32, plus: u32) -> Result<IntrinsicSizes, Reason> {
     if plus == 0 {
         Ok(IntrinsicSizes {
-            min_content: entry.min,
-            max_content: entry.max,
+            min_content: min,
+            max_content: max,
         })
     } else {
         Err(Reason::from_index((plus - 1) as u8).unwrap_or(Reason::Unsupported))
     }
+}
+
+fn decode(entry: &Entry) -> Result<IntrinsicSizes, Reason> {
+    decode_parts(entry.min, entry.max, entry.link >> 27)
 }
 
 fn encode(result: Result<IntrinsicSizes, Reason>) -> (f32, f32, u32) {
@@ -185,15 +188,7 @@ impl WidthStore {
                 next = entry.link & PREV_MASK;
             }
             for &(key, min, max, plus) in chain[..count].iter().rev() {
-                let result = if plus == 0 {
-                    Ok(IntrinsicSizes {
-                        min_content: min,
-                        max_content: max,
-                    })
-                } else {
-                    Err(Reason::from_index((plus - 1) as u8).unwrap_or(Reason::Unsupported))
-                };
-                self.put(node, key, result);
+                self.put(node, key, decode_parts(min, max, plus));
             }
         }
     }
@@ -258,15 +253,15 @@ impl WidthStore {
                 continue;
             }
             if entry.key == key {
-                if let Some(slot_entry) = self.entries.get_mut(head_index) {
-                    *slot_entry = Entry {
-                        node: node.raw(),
-                        key,
-                        min,
-                        max,
-                        link: (plus << 27) | (entry.link & PREV_MASK),
-                    };
-                }
+                self.set_entry(
+                    head_index,
+                    node,
+                    key,
+                    min,
+                    max,
+                    plus,
+                    entry.link & PREV_MASK,
+                );
                 return;
             }
             let room = key >> 63 != 0;
@@ -276,9 +271,7 @@ impl WidthStore {
                 if !room && head_room {
                     // Keep the room-free head and put the full key behind it.
                     if let Some(index) = self.push(node, key, min, max, plus, 0) {
-                        if let Some(old_head) = self.entries.get_mut(head_index) {
-                            old_head.link = (entry.link >> 27 << 27) | (index + 1);
-                        }
+                        self.set_link(head_index, entry.link >> 27, index + 1);
                     }
                 } else if let Some(index) = self.push(node, key, min, max, plus, head) {
                     self.index[slot] = index + 1;
@@ -290,90 +283,81 @@ impl WidthStore {
                 return;
             };
             if older.key == key {
-                if let Some(slot_entry) = self.entries.get_mut(prev_index) {
-                    *slot_entry = Entry {
-                        node: node.raw(),
-                        key,
-                        min,
-                        max,
-                        link: (plus << 27) | (older.link & PREV_MASK),
-                    };
-                }
+                self.set_entry(
+                    prev_index,
+                    node,
+                    key,
+                    min,
+                    max,
+                    plus,
+                    older.link & PREV_MASK,
+                );
                 return;
             }
             let prev_room = older.key >> 63 != 0;
             if room {
                 if prev_room {
-                    if let Some(slot_entry) = self.entries.get_mut(prev_index) {
-                        *slot_entry = Entry {
-                            node: node.raw(),
-                            key,
-                            min,
-                            max,
-                            link: (plus << 27) | (older.link & PREV_MASK),
-                        };
-                    }
+                    self.set_entry(
+                        prev_index,
+                        node,
+                        key,
+                        min,
+                        max,
+                        plus,
+                        older.link & PREV_MASK,
+                    );
                 } else {
                     // Replace the older full entry and make the new room-free one the head.
                     let head_plus = entry.link >> 27;
-                    if let Some(slot_entry) = self.entries.get_mut(prev_index) {
-                        *slot_entry = Entry {
-                            node: node.raw(),
-                            key,
-                            min,
-                            max,
-                            link: (plus << 27) | head,
-                        };
-                    }
-                    if let Some(old_head) = self.entries.get_mut(head_index) {
-                        old_head.link = head_plus << 27;
-                    }
+                    self.set_entry(prev_index, node, key, min, max, plus, head);
+                    self.set_link(head_index, head_plus, 0);
                     self.index[slot] = prev_index + 1;
                 }
                 return;
             }
             if head_room {
                 // Keep the room-free head; replace the full entry behind it.
-                if let Some(slot_entry) = self.entries.get_mut(prev_index) {
-                    *slot_entry = Entry {
-                        node: node.raw(),
-                        key,
-                        min,
-                        max,
-                        link: plus << 27,
-                    };
-                }
+                self.set_entry(prev_index, node, key, min, max, plus, 0);
                 return;
             }
             if prev_room {
                 // Keep the room-free older entry; replace the full head.
-                if let Some(slot_entry) = self.entries.get_mut(head_index) {
-                    *slot_entry = Entry {
-                        node: node.raw(),
-                        key,
-                        min,
-                        max,
-                        link: (plus << 27) | prev,
-                    };
-                }
+                self.set_entry(head_index, node, key, min, max, plus, prev);
                 return;
             }
             // Two full entries are held: replace the older one and make it the head.
             let head_plus = entry.link >> 27;
-            if let Some(slot_entry) = self.entries.get_mut(prev_index) {
-                *slot_entry = Entry {
-                    node: node.raw(),
-                    key,
-                    min,
-                    max,
-                    link: (plus << 27) | head,
-                };
-            }
-            if let Some(old_head) = self.entries.get_mut(head_index) {
-                old_head.link = head_plus << 27;
-            }
+            self.set_entry(prev_index, node, key, min, max, plus, head);
+            self.set_link(head_index, head_plus, 0);
             self.index[slot] = prev_index + 1;
             return;
+        }
+    }
+
+    fn set_entry(
+        &mut self,
+        index: u32,
+        node: NodeId,
+        key: u64,
+        min: f32,
+        max: f32,
+        plus: u32,
+        prev: u32,
+    ) {
+        if let Some(slot) = self.entries.get_mut(index) {
+            *slot = Entry {
+                node: node.raw(),
+                key,
+                min,
+                max,
+                link: (plus << 27) | prev,
+            };
+        }
+    }
+
+    fn set_link(&mut self, index: u32, plus: u32, prev: u32) {
+        if let Some(slot) = self.entries.get_mut(index) {
+            slot.link = (plus << 27) | prev;
         }
     }
 
