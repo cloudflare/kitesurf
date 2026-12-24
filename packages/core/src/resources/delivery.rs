@@ -9,6 +9,15 @@ use wave_layout::geometry::PhysicalPoint;
 
 use crate::DomHandle;
 
+fn pairs_from_u32(values: &[u32]) -> Vec<(u32, u32)> {
+    values
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[start, end]| (*start, *end))
+        .collect()
+}
+
 #[wasm_bindgen]
 impl DomHandle {
     #[wasm_bindgen(js_name = "pendingAuthorFontUpgrades")]
@@ -61,12 +70,7 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "textUsesCodepoints")]
     pub fn text_uses_codepoints(&self, ranges: Vec<u32>) -> bool {
-        let pairs: Vec<(u32, u32)> = ranges
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|[start, end]| (*start, *end))
-            .collect();
+        let pairs = pairs_from_u32(&ranges);
         self.doc
             .try_borrow_mut()
             .is_ok_and(|mut d| d.text_uses_codepoints(&pairs))
@@ -78,28 +82,17 @@ impl DomHandle {
             return Vec::new();
         };
         let group_count = group_count as usize;
-        let mut cursor = 1usize;
-        let Some(sizes) = encoded.get(cursor..cursor.saturating_add(group_count)) else {
+        let Some(sizes) = encoded.get(1..1usize.saturating_add(group_count)) else {
             return Vec::new();
         };
+        let mut cursor = 1usize + group_count;
         let mut groups = Vec::with_capacity(group_count);
-        let mut pair_counts = Vec::with_capacity(group_count);
         for &pairs in sizes {
-            pair_counts.push(pairs as usize);
-        }
-        cursor += group_count;
-        for pairs in pair_counts {
-            let len = pairs.saturating_mul(2);
+            let len = (pairs as usize).saturating_mul(2);
             let Some(values) = encoded.get(cursor..cursor.saturating_add(len)) else {
                 return Vec::new();
             };
-            let group: Vec<(u32, u32)> = values
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|[start, end]| (*start, *end))
-                .collect();
-            groups.push(group);
+            groups.push(pairs_from_u32(values));
             cursor += len;
         }
         self.doc.try_borrow_mut().map_or_else(
