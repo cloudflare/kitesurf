@@ -17,7 +17,7 @@ use wave_text::TextContext;
 
 use super::dirty::Marks;
 use super::flow::Frame;
-use super::island::{node_boxes, preorder, stable_order, BoxIdentity, Islands, NodeBoxes, OldLayout};
+use super::island::{node_boxes, preorder, BoxIdentity, Islands, NodeBoxes, OldLayout};
 use super::kept::Kept;
 use super::record::{
     BlockRecord, Origin, ParagraphRecord, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_ISLAND,
@@ -295,13 +295,12 @@ impl SweepProbe {
         since: Since<'_>,
         counted: bool,
     ) {
-        let can_keep =
-            !matches!(since, Since::Unknown) && self.generation == text.fonts.generation();
+        let font_generation = text.fonts.generation();
+        let same_fonts = self.generation == font_generation;
+        let can_keep = !matches!(since, Since::Unknown) && same_fonts;
         let width = root_width.unwrap_or_else(|| doc.viewport().width).to_bits();
         let print = style_print(&engine.boxes);
-        let width_keep = self.generation == text.fonts.generation()
-            && print == self.styles
-            && width != self.width;
+        let width_keep = same_fonts && print == self.styles && width != self.width;
         // A completed page owns all containing blocks, generated text and live answers.
         // A shorter step can stop inside it. Zero stops explicitly discards the result.
         if can_keep
@@ -345,7 +344,6 @@ impl SweepProbe {
             self.generation,
         );
         (self.stops, self.state_bytes) = (0, 0);
-        let font_generation = text.fonts.generation();
         let identity = BoxIdentity::of(&engine.boxes, doc, font_generation);
         // A sweep of the same clean page at another width reads the same box tree.
         let keep_box_ids = self.box_identity == Some(identity)
@@ -474,10 +472,9 @@ impl SweepProbe {
         }
         let text = self.records.paragraphs.iter().filter(|text| text.lines > 0);
         let (own, lines) = text.fold((0, 0), |sum, text| (sum.0 + 1, sum.1 + text.lines));
-        let miss = format!("{:?}", self.kept.miss);
         format!(
             "{{\"hash\":\"{:016x}\",\"ownParagraphs\":{own},\"ownLines\":{lines},\"blocks\":{},\"paragraphs\":{},\"blockBytes\":{},\
-             \"paragraphBytes\":{},\"skipped\":{},\"equalInputs\":{},\"keptHits\":{},\"keptAsked\":{},\"keptMiss\":{miss},\
+             \"paragraphBytes\":{},\"skipped\":{},\"equalInputs\":{},\"keptHits\":{},\"keptAsked\":{},\"keptMiss\":{:?},\
              \"widthBytes\":{},\"widthHits\":{},\"widthMisses\":{},\"widthRefusals\":{},\"stops\":{},\"stateBytes\":{},\
              \"sizes\":[{},{},{}],\"work\":{}}}",
             hash,
@@ -489,6 +486,7 @@ impl SweepProbe {
             self.records.equal_inputs(&self.kept.records),
             self.kept.hits,
             self.kept.asked,
+            self.kept.miss,
             self.width_store.bytes(),
             self.width_store.hits,
             self.width_store.misses,
@@ -600,6 +598,26 @@ fn wrapper_pair(
     (wrapper != parent).then_some((wrapper, parent))
 }
 
+/// Offset of an atomic box's wrapper from its parent's fragment, rounded or exact.
+fn atomic_offset(
+    old: OldPage<'_>,
+    records: &Records,
+    block: &BlockRecord,
+    id: Option<FragmentId>,
+    exact: bool,
+) -> Option<(f32, f32)> {
+    if block.flags & RECORD_ATOMIC == 0 {
+        return None;
+    }
+    let (wrapper, parent) = wrapper_pair(old, records, block, id)?;
+    if exact {
+        old.exact_offset_within(wrapper, parent)
+    } else {
+        let offset = old.fragments.offset_within(wrapper, parent)?;
+        Some((offset.x, offset.y))
+    }
+}
+
 fn exact_of(
     old: OldPage<'_>,
     records: &Records,
@@ -607,16 +625,15 @@ fn exact_of(
     id: Option<FragmentId>,
 ) -> PhysicalRect {
     let mut exact = id.and_then(|id| old.exact_rect(id)).unwrap_or_default();
-    if block.flags & RECORD_ATOMIC == 0 {
-        return exact;
-    }
-    if let Some((wrapper, parent)) = wrapper_pair(old, records, block, id) {
-        if let Some(offset) = old.exact_offset_within(wrapper, parent) {
-            exact.x = offset.0 + exact.x;
-            exact.y = offset.1 + exact.y;
-        }
+    if let Some((dx, dy)) = atomic_offset(old, records, block, id, true) {
+        exact.x = dx + exact.x;
+        exact.y = dy + exact.y;
     }
     exact
+}
+
+fn bit(flag: u16, on: bool) -> u16 {
+    flag * u16::from(on)
 }
 
 fn parent_pos(pos: &[usize], parent: u32) -> Option<usize> {
@@ -655,13 +672,9 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
             .and_then(|id| old.fragments.get(id))
             .map(|fragment| fragment.border_rect)
             .unwrap_or_default();
-        if block.flags & RECORD_ATOMIC != 0 {
-            if let Some((wrapper, parent)) = wrapper_pair(old, records, block, id) {
-                if let Some(offset) = old.fragments.offset_within(wrapper, parent) {
-                    old_rounded.x = offset.x + old_rounded.x;
-                    old_rounded.y = offset.y + old_rounded.y;
-                }
-            }
+        if let Some((dx, dy)) = atomic_offset(old, records, block, id, false) {
+            old_rounded.x = dx + old_rounded.x;
+            old_rounded.y = dy + old_rounded.y;
         }
         let rounded_same = bits(rounded) == bits(old_rounded);
         let island = block.flags & RECORD_ISLAND != 0;
@@ -686,28 +699,13 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
             || (!base_exact
                 && close_baseline(block.first_baseline, first)
                 && close_baseline(block.last_baseline, last));
-        let mut flags = 0;
-        if !island {
-            flags |= RAW_OWN;
-        }
-        if rect_exact {
-            flags |= RAW_RECT_EXACT;
-        }
-        if base_exact {
-            flags |= RAW_BASE_EXACT;
-        }
-        if close_own {
-            flags |= RAW_CLOSE_OWN;
-        }
-        if eligible {
-            flags |= RAW_ELIGIBLE;
-        }
-        if rounded_same {
-            flags |= RAW_ROUNDED_SAME;
-        }
-        if id.is_some() {
-            flags |= RAW_HAS_ID;
-        }
+        let mut flags = bit(RAW_OWN, !island)
+            | bit(RAW_RECT_EXACT, rect_exact)
+            | bit(RAW_BASE_EXACT, base_exact)
+            | bit(RAW_CLOSE_OWN, close_own)
+            | bit(RAW_ELIGIBLE, eligible)
+            | bit(RAW_ROUNDED_SAME, rounded_same)
+            | bit(RAW_HAS_ID, id.is_some());
         if flags & RAW_TINY_SEED == RAW_TINY_SEED {
             flags |= RAW_TINY;
         }
@@ -849,10 +847,16 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
             ));
         }
     }
-    let order = stable_order(&hidden, &mut |a, b| b.cmp(a));
+    let mut order: Vec<usize> = Vec::with_capacity(MAX_LISTED);
+    for index in 0..hidden.len() {
+        let at = order.partition_point(|&other| hidden[other] >= hidden[index]);
+        if at < MAX_LISTED {
+            order.insert(at, index);
+            order.truncate(MAX_LISTED);
+        }
+    }
     let hidden: Vec<_> = order
         .iter()
-        .take(MAX_LISTED)
         .filter_map(|&index| hidden.get(index))
         .map(|(blocks, name)| format!("{blocks} {name}"))
         .collect();

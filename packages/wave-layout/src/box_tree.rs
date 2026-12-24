@@ -10,7 +10,6 @@ use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use style::servo_arc::Arc as ServoArc;
 use thin_vec::ThinVec;
-use wave_dom::arena::ChunkedArena;
 use wave_dom::{Document, NodeId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -285,10 +284,36 @@ impl BoxNode {
     }
 }
 
-/// Chunked arena owning the CSS box tree and its deduplicated style table.
+/// Boxes in allocation order. Nothing is freed before the tree is rebuilt, so a flat vector
+/// gives one lookup per access and no per-chunk allocation.
+#[derive(Debug, Default)]
+struct BoxArena(Vec<BoxNode>);
+
+impl BoxArena {
+    #[inline]
+    fn alloc(&mut self, node: BoxNode) -> u32 {
+        let index = u32::try_from(self.0.len()).expect("box arena index space is exhausted");
+        self.0.push(node);
+        index
+    }
+    #[inline]
+    fn get(&self, index: u32) -> Option<&BoxNode> {
+        self.0.get(index as usize)
+    }
+    #[inline]
+    fn get_mut(&mut self, index: u32) -> Option<&mut BoxNode> {
+        self.0.get_mut(index as usize)
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// Arena-allocated CSS box tree with deduplicated styles and zero-copy DOM text.
 #[derive(Debug, Default)]
 pub struct BoxTree {
-    boxes: ChunkedArena<BoxNode>,
+    boxes: BoxArena,
     styles: StyleTable,
     computed_style_ids: FxHashMap<usize, StyleId>,
     meta_table: ThinVec<BoxMetadata>,
@@ -326,26 +351,7 @@ impl BoxTree {
 
     /// Reset all boxes, styles, and side tables.
     pub fn clear(&mut self) {
-        self.boxes.clear();
-        self.styles = StyleTable::default();
-        self.computed_style_ids.clear();
-        self.meta_table.clear();
-        self.synthetic_texts.clear();
-        self.text_slices.clear();
-        self.pseudo_sources.clear();
-        self.content_images.clear();
-        self.first_line_boxes.clear();
-        self.synthetic_non_ascii.clear();
-        self.split_blocks.clear();
-        self.split_nodes.clear();
-        self.has_ruby = false;
-        self.form_controls.clear();
-        self.auto_nodes.clear();
-        self.auto_skipped.clear();
-        self.auto_sizes.clear();
-        self.counters = splice::CounterUse::default();
-        self.dropped = 0;
-        self.root = None;
+        *self = Self::default();
     }
 
     /// Record an element whose computed `content-visibility` is `auto`.
@@ -788,13 +794,12 @@ impl BoxTree {
     #[inline]
     pub fn synthetic_text_of(&self, node: &BoxNode) -> Option<&str> {
         let is_synthetic = node.kind == BoxKind::Text && node.flags & BOX_FLAG_TEXT_SLICE == 0;
-        (is_synthetic && node.extra_idx != NO_EXTRA)
-            .then(|| {
-                self.synthetic_texts
-                    .get(node.extra_idx as usize)
-                    .map(String::as_str)
-            })
-            .flatten()
+        if !is_synthetic || node.extra_idx == NO_EXTRA {
+            return None;
+        }
+        self.synthetic_texts
+            .get(node.extra_idx as usize)
+            .map(String::as_str)
     }
 
     /// Borrow text for `node`, reading directly from `doc` for DOM text nodes.
@@ -865,7 +870,7 @@ impl BoxTree {
     /// Number of live boxes.
     #[inline]
     pub fn len(&self) -> usize {
-        self.boxes.live_count()
+        self.boxes.len()
     }
 
     /// Whether the tree contains no boxes.

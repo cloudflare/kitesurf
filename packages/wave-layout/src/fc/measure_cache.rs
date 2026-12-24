@@ -24,8 +24,8 @@ pub(crate) struct MeasureCache {
     pass: u32,
     /// By box index: the first pass whose measurements of that box still hold.
     valid_from: Vec<u32>,
-    intrinsic: FxHashMap<(BoxId, u64), Stamped<IntrinsicSizes>>,
-    probed: FxHashMap<(BoxId, u64), Stamped<u32>>,
+    intrinsic: StampMap<IntrinsicSizes>,
+    probed: StampMap<u32>,
     probed_values: ProbedPool,
     requests: Requests,
     open_trials: Marks, // Boxes that were as high as their content in a trial layout.
@@ -41,6 +41,73 @@ struct Stamped<T> {
     value: T,
     measured: u32,
     used: u32,
+}
+
+/// Measurements of one kind, keyed by box and constraint hash.
+#[derive(Clone, Debug, Default)]
+struct StampMap<T> {
+    entries: FxHashMap<(BoxId, u64), Stamped<T>>,
+}
+
+impl<T: Copy> StampMap<T> {
+    fn get(&mut self, box_id: BoxId, hash: u64, pass: u32, valid_from: &[u32]) -> Option<T> {
+        let from = valid_from_at(valid_from, box_id);
+        let entry = self.entries.get_mut(&(box_id, hash))?;
+        if entry.measured < from {
+            return None;
+        }
+        entry.used = pass;
+        Some(entry.value)
+    }
+
+    fn insert(&mut self, box_id: BoxId, hash: u64, value: T, pass: u32) {
+        self.entries.insert(
+            (box_id, hash),
+            Stamped {
+                value,
+                measured: pass,
+                used: pass,
+            },
+        );
+    }
+
+    fn take(&mut self, box_id: BoxId, hash: u64, valid_from: &[u32]) -> Option<T> {
+        let entry = self.entries.remove(&(box_id, hash))?;
+        (entry.measured >= valid_from_at(valid_from, box_id)).then_some(entry.value)
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Stamped<T>> {
+        self.entries.values_mut()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn prune(&mut self, pass: u32, valid_from: &[u32]) {
+        self.entries.retain(|&(box_id, _), entry| {
+            entry.used + 1 >= pass && entry.measured >= valid_from_at(valid_from, box_id)
+        });
+    }
+
+    fn keep_boxes(&mut self, new_id: &impl Fn(BoxId) -> Option<BoxId>, valid_from: &[u32]) {
+        self.entries = std::mem::take(&mut self.entries)
+            .into_iter()
+            .filter_map(|((box_id, hash), entry)| {
+                let kept = new_id(box_id)
+                    .filter(|_| entry.measured >= valid_from_at(valid_from, box_id))?;
+                Some(((kept, hash), entry))
+            })
+            .collect();
+    }
+
+    fn shrink(&mut self) {
+        shrink_map(&mut self.entries);
+    }
 }
 
 /// One copy of each distinct probe result, so the map keeps only a slot index per box.
@@ -103,59 +170,30 @@ fn valid_from_at(valid_from: &[u32], box_id: BoxId) -> u32 {
 
 impl MeasureCache {
     pub(crate) fn get_intrinsic(&mut self, box_id: BoxId, hash: u64) -> Option<IntrinsicSizes> {
-        let from = valid_from_at(&self.valid_from, box_id);
-        let pass = self.pass;
-        let entry = self.intrinsic.get_mut(&(box_id, hash))?;
-        if entry.measured < from {
-            return None;
-        }
-        entry.used = pass;
-        Some(entry.value)
+        self.intrinsic
+            .get(box_id, hash, self.pass, &self.valid_from)
     }
 
     pub(crate) fn insert_intrinsic(&mut self, box_id: BoxId, hash: u64, value: IntrinsicSizes) {
-        let pass = self.pass;
-        self.intrinsic.insert(
-            (box_id, hash),
-            Stamped {
-                value,
-                measured: pass,
-                used: pass,
-            },
-        );
+        self.intrinsic.insert(box_id, hash, value, self.pass);
     }
 
     pub(crate) fn get_probed(&mut self, box_id: BoxId, hash: u64) -> Option<Probed> {
-        let from = valid_from_at(&self.valid_from, box_id);
         let pass = self.pass;
         self.probed_boxes.set(box_id, pass);
-        let entry = self.probed.get_mut(&(box_id, hash))?;
-        if entry.measured < from {
-            return None;
-        }
-        entry.used = pass;
-        let value = self.probed_values.get(entry.value);
-        Some(value)
+        let at = self.probed.get(box_id, hash, pass, &self.valid_from)?;
+        Some(self.probed_values.get(at))
     }
 
     pub(crate) fn insert_probed(&mut self, box_id: BoxId, hash: u64, value: Probed) {
-        let pass = self.pass;
         let at = self.probed_values.intern(value);
-        self.probed.insert(
-            (box_id, hash),
-            Stamped {
-                value: at,
-                measured: pass,
-                used: pass,
-            },
-        );
+        self.probed.insert(box_id, hash, at, self.pass);
     }
 
     /// Take out an answer, so that the next one is a new one. It can be gone, because answers that
     /// nobody asked for lately are dropped.
     pub(crate) fn take_intrinsic(&mut self, box_id: BoxId, hash: u64) -> Option<IntrinsicSizes> {
-        let entry = self.intrinsic.remove(&(box_id, hash))?;
-        self.holds(box_id, entry.measured).then_some(entry.value)
+        self.intrinsic.take(box_id, hash, &self.valid_from)
     }
 
     pub(crate) fn note(&mut self, box_id: BoxId, question: Question, space: ConstraintSpace) {
@@ -219,21 +257,12 @@ impl MeasureCache {
     /// Move the measurements of boxes to their new ids and drop the others.
     pub(crate) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
         let valid_from = std::mem::take(&mut self.valid_from);
-        let moved = |box_id: BoxId, measured: u32| {
-            new_id(box_id).filter(|_| measured >= valid_from_at(&valid_from, box_id))
-        };
         let from = |box_id: BoxId| valid_from_at(&valid_from, box_id);
         self.requests.keep_boxes(&new_id, from);
         self.open_trials.keep_boxes(&new_id, from);
         self.probed_boxes.keep_boxes(&new_id, from);
-        self.intrinsic = std::mem::take(&mut self.intrinsic)
-            .into_iter()
-            .filter_map(|((id, hash), entry)| Some(((moved(id, entry.measured)?, hash), entry)))
-            .collect();
-        self.probed = std::mem::take(&mut self.probed)
-            .into_iter()
-            .filter_map(|((id, hash), entry)| Some(((moved(id, entry.measured)?, hash), entry)))
-            .collect();
+        self.intrinsic.keep_boxes(&new_id, &valid_from);
+        self.probed.keep_boxes(&new_id, &valid_from);
     }
 
     pub(crate) fn pass(&self) -> u32 {
@@ -254,8 +283,8 @@ impl MeasureCache {
         let from = |id: BoxId| valid_from_at(&self.valid_from, id);
         self.requests.finish_pass(from);
         self.shrink_probed_values();
-        shrink_map(&mut self.intrinsic);
-        shrink_map(&mut self.probed);
+        self.intrinsic.shrink();
+        self.probed.shrink();
     }
 
     fn shrink_probed_values(&mut self) {
@@ -331,13 +360,8 @@ impl MeasureCache {
             return;
         }
         let pass = self.pass;
-        let valid_from = &self.valid_from;
-        self.intrinsic.retain(|&(box_id, _), entry| {
-            entry.used + 1 >= pass && entry.measured >= valid_from_at(valid_from, box_id)
-        });
-        self.probed.retain(|&(box_id, _), entry| {
-            entry.used + 1 >= pass && entry.measured >= valid_from_at(valid_from, box_id)
-        });
+        self.intrinsic.prune(pass, &self.valid_from);
+        self.probed.prune(pass, &self.valid_from);
         self.kept = self.intrinsic.len() + self.probed.len();
     }
 }
@@ -360,6 +384,14 @@ mod tests {
         doc.query_selector(doc.root(), &format!("#{id}"))
             .expect("selector")
             .expect("element")
+    }
+
+    fn set_style(doc: &mut Document, node: NodeId, style: &str) {
+        assert!(doc.set_attr(node, style_attr(), NamespaceId::None, None, style));
+    }
+
+    fn clear_style(doc: &mut Document, node: NodeId) {
+        assert!(doc.remove_attr(node, &style_attr(), NamespaceId::None));
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -385,60 +417,50 @@ mod tests {
         CaseKind::AnonymousFlex,
     ];
 
+    fn repeat(count: usize, mut item: impl FnMut(usize) -> String) -> String {
+        (0..count).map(|i| item(i)).collect()
+    }
+
+    fn div_items(count: usize, style: &str) -> String {
+        repeat(count, |i| format!("<div id='i{i}'{style}>item {i}</div>"))
+    }
+
     fn case_html(kind: CaseKind) -> String {
         let body = match kind {
             CaseKind::Grid => {
-                let mut items = String::new();
-                for i in 0..60 {
-                    items.push_str(&format!("<div id='i{i}'>item {i}</div>"));
-                }
+                let items = div_items(60, "");
                 format!(
                     "<div id='container' style='display:grid;\
                      grid-template-columns:repeat(4,1fr);width:400px'>{items}</div>"
                 )
             }
             CaseKind::FlexWrap => {
-                let mut items = String::new();
-                for i in 0..60 {
-                    items.push_str(&format!("<div id='i{i}'>item {i}</div>"));
-                }
+                let items = div_items(60, "");
                 format!(
                     "<div id='container' style='display:flex;flex-wrap:wrap;width:400px'>\
                      {items}</div>"
                 )
             }
             CaseKind::FlexColumn => {
-                let mut items = String::new();
-                for i in 0..60 {
-                    items.push_str(&format!("<div id='i{i}'>item {i}</div>"));
-                }
+                let items = div_items(60, "");
                 format!(
                     "<div id='container' style='display:flex;flex-direction:column;width:400px'>\
                      {items}</div>"
                 )
             }
             CaseKind::Table => {
-                let mut rows = String::new();
-                for i in 0..30 {
-                    rows.push_str(&format!("<tr id='i{i}'><td>item {i}</td></tr>"));
-                }
+                let rows = repeat(30, |i| format!("<tr id='i{i}'><td>item {i}</td></tr>"));
                 format!("<table id='container' style='width:400px'>{rows}</table>")
             }
             CaseKind::Floats => {
-                let mut items = String::new();
-                for i in 0..20 {
-                    items.push_str(&format!("<div id='i{i}' style='float:left'>item {i}</div>"));
-                }
+                let items = div_items(20, " style='float:left'");
                 format!(
                     "<div id='container' style='width:400px'>{items}\
                      <div style='clear:both'></div></div>"
                 )
             }
             CaseKind::NestedFlexInGrid => {
-                let mut items = String::new();
-                for i in 0..20 {
-                    items.push_str(&format!("<div id='i{i}'>item {i}</div>"));
-                }
+                let items = div_items(20, "");
                 format!(
                     "<div id='container' style='display:grid;\
                      grid-template-columns:1fr 1fr;width:400px'>\
@@ -447,22 +469,13 @@ mod tests {
                 )
             }
             CaseKind::InlineBlockList => {
-                let mut items = String::new();
-                for i in 0..20 {
-                    items.push_str(&format!(
-                        "<span id='i{i}' style='display:inline-block'>item {i}</span>"
-                    ));
-                }
+                let items = repeat(20, |i| {
+                    format!("<span id='i{i}' style='display:inline-block'>item {i}</span>")
+                });
                 format!("<div id='container' style='width:400px'>{items}</div>")
             }
             CaseKind::AnonymousFlex => {
-                let mut parts = String::new();
-                for i in 0..20 {
-                    if i > 0 {
-                        parts.push_str("<!-- -->");
-                    }
-                    parts.push_str(&format!("item {i}"));
-                }
+                let parts = repeat(20, |i| format!("item {i}")).join("<!-- -->");
                 format!(
                     "<div id='container' style='display:flex;flex-wrap:wrap;width:400px'>\
                      {parts}</div>"
@@ -547,53 +560,29 @@ mod tests {
         }
 
         fn set_item_font(&mut self) {
-            if self.kind == CaseKind::AnonymousFlex {
-                let style = format!("{};font-size:30px", self.original_container_style);
-                assert!(self.doc.set_attr(
-                    self.container,
-                    style_attr(),
-                    NamespaceId::None,
-                    None,
-                    &style
-                ));
+            let (node, base) = if self.kind == CaseKind::AnonymousFlex {
+                (self.container, &self.original_container_style)
             } else {
-                let style = if self.original_item_style.is_empty() {
-                    "font-size:30px".to_owned()
-                } else {
-                    format!("{};font-size:30px", self.original_item_style)
-                };
-                assert!(self.doc.set_attr(
-                    self.item,
-                    style_attr(),
-                    NamespaceId::None,
-                    None,
-                    &style
-                ));
-            }
+                (self.item, &self.original_item_style)
+            };
+            let style = if base.is_empty() {
+                "font-size:30px".to_owned()
+            } else {
+                format!("{base};font-size:30px")
+            };
+            set_style(&mut self.doc, node, &style);
             self.relayout();
         }
 
         fn remove_item_font(&mut self) {
             if self.kind == CaseKind::AnonymousFlex {
-                assert!(self.doc.set_attr(
-                    self.container,
-                    style_attr(),
-                    NamespaceId::None,
-                    None,
-                    &self.original_container_style
-                ));
+                let style = self.original_container_style.clone();
+                set_style(&mut self.doc, self.container, &style);
             } else if self.original_item_style.is_empty() {
-                assert!(self
-                    .doc
-                    .remove_attr(self.item, &style_attr(), NamespaceId::None));
+                clear_style(&mut self.doc, self.item);
             } else {
-                assert!(self.doc.set_attr(
-                    self.item,
-                    style_attr(),
-                    NamespaceId::None,
-                    None,
-                    &self.original_item_style
-                ));
+                let style = self.original_item_style.clone();
+                set_style(&mut self.doc, self.item, &style);
             }
             self.relayout();
         }
@@ -602,24 +591,13 @@ mod tests {
             let style = self
                 .original_container_style
                 .replace("width:400px", &format!("width:{width}px"));
-            assert!(self.doc.set_attr(
-                self.container,
-                style_attr(),
-                NamespaceId::None,
-                None,
-                &style
-            ));
+            set_style(&mut self.doc, self.container, &style);
             self.relayout();
         }
 
         fn restore_container_width(&mut self) {
-            assert!(self.doc.set_attr(
-                self.container,
-                style_attr(),
-                NamespaceId::None,
-                None,
-                &self.original_container_style
-            ));
+            let style = self.original_container_style.clone();
+            set_style(&mut self.doc, self.container, &style);
             self.relayout();
         }
 
@@ -673,10 +651,7 @@ mod tests {
             "display:flex;flex-wrap:wrap",
             "display:flex;flex-direction:column",
         ] {
-            let mut items = String::new();
-            for i in 0..60 {
-                items.push_str(&format!("<div id='i{i}'>item {i}</div>"));
-            }
+            let items = div_items(60, "");
             let html = format!(
                 "<!doctype html><html><head><style>body{{margin:0}}</style></head><body>\
                  <div id='container' style='{style};width:400px'>{items}</div></body></html>"
@@ -685,19 +660,13 @@ mod tests {
             let first = engine.cache.measures.misses;
             assert!(first >= 60, "{style}: first pass misses {first}");
             let item = by_id(&doc, "i30");
-            assert!(doc.set_attr(item, style_attr(), NamespaceId::None, None, "color:red"));
+            set_style(&mut doc, item, "color:red");
             doc.resolve_styles();
             engine.cache.measures.misses = 0;
             let _ = engine.layout_document_incremental(&mut doc, &mut text);
             let misses = engine.cache.measures.misses;
             assert!(misses <= 12, "{style}: restyle misses {misses}");
-            assert!(doc.set_attr(
-                item,
-                style_attr(),
-                NamespaceId::None,
-                None,
-                "color:red;font-size:30px"
-            ));
+            set_style(&mut doc, item, "color:red;font-size:30px");
             doc.resolve_styles();
             engine.cache.measures.misses = 0;
             let _ = engine.layout_document_incremental(&mut doc, &mut text);
@@ -740,8 +709,7 @@ mod tests {
                     <strong id='block' style='display:block'>a</strong></span></div></body></html>";
         let (mut doc, mut text, mut engine) = incremental_layout(html);
         let (outer, block) = (by_id(&doc, "outer"), by_id(&doc, "block"));
-        let style = "display:block;width:300px";
-        assert!(doc.set_attr(block, style_attr(), NamespaceId::None, None, style));
+        set_style(&mut doc, block, "display:block;width:300px");
         doc.resolve_styles();
         let fragments = engine.layout_document_incremental(&mut doc, &mut text);
         let outer = fragments.get(fragments.fragments_for_node(outer)[0]);
@@ -764,7 +732,7 @@ mod tests {
         }
         for color in ["red", "blue"] {
             let style = format!("width:90px;color:{color}");
-            doc.set_attr(node, style_attr(), NamespaceId::None, None, &style);
+            set_style(&mut doc, node, &style);
             doc.mark_layout_dirty(node);
             doc.resolve_styles();
             let _ = engine.layout_document_incremental(&mut doc, &mut text);
@@ -774,10 +742,7 @@ mod tests {
 
     #[test]
     fn measurements_do_not_pile_up() {
-        let mut items = String::new();
-        for i in 0..60 {
-            items.push_str(&format!("<div id='i{i}'>item {i}</div>"));
-        }
+        let items = div_items(60, "");
         let html = format!(
             "<!doctype html><html><head><style>body{{margin:0}}</style></head><body>\
              <div id='container' style='display:grid;grid-template-columns:repeat(4,1fr);\
@@ -793,7 +758,7 @@ mod tests {
         for pass in 0..200 {
             let width = 100.0 + pass as f32;
             let style = format!("display:grid;grid-template-columns:repeat(4,1fr);width:{width}px");
-            assert!(doc.set_attr(container, style_attr(), NamespaceId::None, None, &style));
+            set_style(&mut doc, container, &style);
             doc.resolve_styles();
             let _ = engine.layout_document_incremental(&mut doc, &mut text);
             let total = entries(&engine);

@@ -40,10 +40,7 @@ impl MarginStrut {
     }
     /// Fold another strut into this one.
     pub fn combine(&mut self, other: Self) {
-        self.positive = self.positive.max(other.positive);
-        self.negative = self.negative.min(other.negative);
-        self.quirky = self.quirky.max(other.quirky);
-        self.ignores_quirky |= other.ignores_quirky;
+        *self = self.with(other);
     }
     /// Return the collapsed margin value.
     pub fn sum(self) -> f32 {
@@ -448,7 +445,7 @@ pub enum OuterHeights {
 }
 
 /// Layout constraints, percentage basis, and propagation state for one box.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConstraintSpace {
     pub available: LogicalSize,
     pub pct_inline: Option<f32>,
@@ -543,40 +540,9 @@ impl ConstraintSpace {
             direction,
             is_new_bfc: true,
             quirks_mode,
-            fragmentainer_block_size: None,
-            fragmentainer_offset: 0.0,
-            span_inline: None,
-            top_strut: MarginStrut::default(),
-            abs_block_y: 0.0,
-            bfc_inline_offset: 0.0,
             bfc_container_inline: available.inline,
-            used_inline: None,
-            used_block: None,
-            border_override: None,
             keep_inline_band: (f32::NEG_INFINITY, f32::INFINITY),
-            keep_inline_extent: None,
-            definite_block: false,
-            stretch_collapses: (false, false),
-            quirk_pct_block: false,
-            grown_box: None,
-            pct_block_from_cell: false,
-            replaced_block: None,
-            empties_scrollers: false,
-            orthogonal: false,
-            ignore_preferred_inline: false,
-            content_sized: None,
-            annotation_space: 0.0,
-            trim_start: false,
-            trim_end: false,
-            tab_origin: 0.0,
-            ruby_keeps_space: false,
-            ruby_under: None,
-            ruby_ends_line: false,
-            ruby_extra: 0.0,
-            ruby_grows: (false, false),
-            subgrid_cols: None,
-            subgrid_rows: None,
-            subgrid_gaps: None,
+            ..Self::default()
         }
     }
     /// The style and constraints of `box_id` when it is the box to measure without its own
@@ -714,6 +680,20 @@ impl ConstraintSpace {
             hasher.write_f32(bottom);
         }
     }
+    fn write_keep_constraints(&self, hasher: &mut Fnv1a) {
+        hasher.write_f32(self.keep_inline_band.0);
+        hasher.write_f32(self.keep_inline_band.1);
+        self.write_keep_extent(hasher);
+        hasher.write_bool(self.definite_block);
+    }
+    fn write_size_constraints(&self, hasher: &mut Fnv1a) {
+        hasher.write_option_f32(self.used_inline);
+        hasher.write_option_f32(self.used_block);
+        self.write_border_override(hasher);
+        hasher.write_subgrid(self.subgrid_cols.as_ref());
+        hasher.write_subgrid(self.subgrid_rows.as_ref());
+        hasher.write_subgrid_gaps(self.subgrid_gaps.as_deref());
+    }
     /// Hash constraints that affect local fragment geometry for incremental reuse.
     pub fn constraint_hash(&self) -> u64 {
         let mut hasher = Fnv1a::new();
@@ -723,16 +703,8 @@ impl ConstraintSpace {
         hasher.write_f32(self.top_strut.negative);
         hasher.write_f32(self.top_strut.quirky);
         hasher.write_bool(self.top_strut.ignores_quirky);
-        hasher.write_f32(self.keep_inline_band.0);
-        hasher.write_f32(self.keep_inline_band.1);
-        self.write_keep_extent(&mut hasher);
-        hasher.write_bool(self.definite_block);
-        hasher.write_option_f32(self.used_inline);
-        hasher.write_option_f32(self.used_block);
-        self.write_border_override(&mut hasher);
-        hasher.write_subgrid(self.subgrid_cols.as_ref());
-        hasher.write_subgrid(self.subgrid_rows.as_ref());
-        hasher.write_subgrid_gaps(self.subgrid_gaps.as_deref());
+        self.write_keep_constraints(&mut hasher);
+        self.write_size_constraints(&mut hasher);
         hasher.finish()
     }
     /// Hash constraints for subtree cache lookup. Absolute block offsets only count for pagination,
@@ -746,17 +718,9 @@ impl ConstraintSpace {
             0.0
         };
         hasher.write_f32(offset);
-        hasher.write_f32(self.keep_inline_band.0);
-        hasher.write_f32(self.keep_inline_band.1);
-        self.write_keep_extent(&mut hasher);
-        hasher.write_bool(self.definite_block);
+        self.write_keep_constraints(&mut hasher);
         hasher.write_bool(self.top_strut.ignores_quirky);
-        hasher.write_option_f32(self.used_inline);
-        hasher.write_option_f32(self.used_block);
-        self.write_border_override(&mut hasher);
-        hasher.write_subgrid(self.subgrid_cols.as_ref());
-        hasher.write_subgrid(self.subgrid_rows.as_ref());
-        hasher.write_subgrid_gaps(self.subgrid_gaps.as_deref());
+        self.write_size_constraints(&mut hasher);
         hasher.finish()
     }
     /// Hash these constraints and an exclusion fingerprint for layout caching.
@@ -769,12 +733,7 @@ impl ConstraintSpace {
         hasher.write_f32(self.top_strut.negative);
         hasher.write_f32(self.top_strut.quirky);
         hasher.write_bool(self.top_strut.ignores_quirky);
-        hasher.write_option_f32(self.used_inline);
-        hasher.write_option_f32(self.used_block);
-        self.write_border_override(&mut hasher);
-        hasher.write_subgrid(self.subgrid_cols.as_ref());
-        hasher.write_subgrid(self.subgrid_rows.as_ref());
-        hasher.write_subgrid_gaps(self.subgrid_gaps.as_deref());
+        self.write_size_constraints(&mut hasher);
         hasher.write_u64(exclusion_fingerprint);
         hasher.finish()
     }
