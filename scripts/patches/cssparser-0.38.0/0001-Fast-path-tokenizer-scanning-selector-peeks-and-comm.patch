@@ -335,3 +335,140 @@ index a1bca2d..981a5ad 100644
          tokenizer.advance_while(|b| IS_SIMPLE_NAME_BYTE[b as usize]);
          if tokenizer.is_eof() {
              return tokenizer.slice_from(start_pos).into();
+diff --git a/src/parser.rs b/src/parser.rs
+index f5406f3..167cd7f 100644
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -459,6 +459,45 @@ impl<'i> Parser<'i> {
+         self.at_start_of.is_none() && self.next_byte().is_none()
+     }
+ 
++    /// Parses `.name` or `#name` for a plain ASCII name and returns the name. Returns
++    /// `None` without moving when the input needs full tokenization.
++    #[inline]
++    pub fn try_parse_ascii_name(&mut self, delim: u8) -> Option<&'i str> {
++        if self.at_start_of.is_some() {
++            return None;
++        }
++        self.tokenizer.take_plain_ascii_ident(Some(delim))
++    }
++
++    /// Parses a plain ASCII identifier at the current position and returns it. Returns
++    /// `None` without moving when the input needs full tokenization.
++    #[inline]
++    pub fn try_parse_ascii_ident(&mut self) -> Option<&'i str> {
++        if self.at_start_of.is_some() {
++            return None;
++        }
++        self.tokenizer.take_plain_ascii_ident(None)
++    }
++
++    /// Byte at `offset` from the current position, or `None` past the end of the input.
++    #[inline]
++    pub fn peek_byte_at(&self, offset: usize) -> Option<u8> {
++        self.tokenizer.byte_at_or_none(offset)
++    }
++
++    /// Advances past one ASCII byte at the current position.
++    #[inline]
++    pub fn advance_one(&mut self) {
++        self.tokenizer.advance(1);
++    }
++
++    /// Skips spaces and tabs before a compound selector and returns `true` when it moved.
++    /// Returns `false` without moving when the tokenizer must decide.
++    #[inline]
++    pub fn skip_spaces_before_compound(&mut self) -> bool {
++        self.at_start_of.is_none() && self.tokenizer.skip_spaces_before_compound()
++    }
++
+     /// Return the current position within the input.
+     ///
+     /// This can be used with the `Parser::slice` and `slice_from` methods.
+diff --git a/src/tokenizer.rs b/src/tokenizer.rs
+index a8822b1..21f4eea 100644
+--- a/src/tokenizer.rs
++++ b/src/tokenizer.rs
+@@ -352,6 +352,82 @@ impl<'a> Tokenizer<'a> {
+         }
+     }
+ 
++    /// Byte at `offset` from the current position, or `None` past the end of the input.
++    #[inline]
++    pub(crate) fn byte_at_or_none(&self, offset: usize) -> Option<u8> {
++        self.input.as_bytes().get(self.position + offset).copied()
++    }
++
++    /// Consumes a plain ASCII identifier (letters, digits, `_`, `-`) after an optional
++    /// `.name` / `#name` delimiter and returns its slice. Returns `None` without moving
++    /// when the tokenizer must read the token (escapes, non-ASCII, `(`, or a `-` start
++    /// that is not an identifier start).
++    #[inline]
++    pub(crate) fn take_plain_ascii_ident(&mut self, delim: Option<u8>) -> Option<&'a str> {
++        let input = self.input;
++        let bytes = input.as_bytes();
++        let start = match delim {
++            Some(d) if bytes.get(self.position) == Some(&d) => self.position + 1,
++            Some(_) => return None,
++            None => self.position,
++        };
++        let first = *bytes.get(start)?;
++        let starts = first.is_ascii_alphabetic()
++            || first == b'_'
++            || (first == b'-'
++                && matches!(bytes.get(start + 1), Some(&b)
++                    if b.is_ascii_alphabetic() || b == b'_' || b == b'-'));
++        if !starts {
++            return None;
++        }
++        let mut end = start + 1;
++        while let Some(&b) = bytes.get(end) {
++            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
++                end += 1;
++            } else {
++                break;
++            }
++        }
++        // An escape, non-ASCII byte, NUL or `(` would change the token (longer name,
++        // Hash, or Function), so leave those to the tokenizer.
++        if let Some(&b) = bytes.get(end) {
++            if b == b'\\' || b == b'(' || b == b'\0' || b >= 0x80 {
++                return None;
++            }
++        }
++        self.position = end;
++        Some(&input[start..end])
++    }
++
++    /// Advances past spaces and tabs when a compound selector can follow, returning
++    /// `true` after moving. Returns `false` without moving when the tokenizer must decide
++    /// (a combinator, a comment, more whitespace, or the end of the selector).
++    #[inline]
++    pub(crate) fn skip_spaces_before_compound(&mut self) -> bool {
++        let bytes = self.input.as_bytes();
++        let start = self.position;
++        let mut pos = start;
++        while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
++            pos += 1;
++        }
++        if pos == start {
++            return false;
++        }
++        let Some(&next) = bytes.get(pos) else {
++            return false;
++        };
++        let compound = matches!(next, b'.' | b'#' | b':' | b'[' | b'&' | b'*' | b'\\')
++            || next.is_ascii_alphabetic()
++            || next == b'_'
++            || next == b'-'
++            || next >= 0x80;
++        if !compound {
++            return false;
++        }
++        self.position = pos;
++        true
++    }
++
+     // If false, `tokenizer.next_char()` will not panic.
+     #[inline]
+     fn is_eof(&self) -> bool {
