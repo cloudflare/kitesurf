@@ -938,6 +938,10 @@ fn band_position(
         return ((parent.bfc_top + search) - parent.bfc_top, None);
     };
     let at = parent.bfc_top + search;
+    // An empty space returns the same band at `at` unless a negative offset meets a wide box.
+    if floats.is_empty() && at.is_sign_positive() {
+        return (at - parent.bfc_top, None);
+    }
     let inline = band_inline(floats, top, at);
     if floats.is_empty() {
         // A child wider than the band, from negative inline margins, starts no higher than 0.
@@ -1072,20 +1076,26 @@ fn adjust_band_child(
 
 impl<'a, 'r> Sweep<'a, 'r> {
     pub(super) fn place_top(&mut self, index: usize, top: Top) -> f32 {
-        if self.context_has_floats(index) {
+        let has_floats = self.context_has_floats(index);
+        if has_floats {
             self.set_band(index);
         }
         let State { frames, floats, .. } = &mut *self.state;
-        let settles_top = !top.is_bfc
+        let settles_top = has_floats
+            && !top.is_bfc
             && top
                 .child
                 .is_some_and(|child| frames[child].used.has_top_edge);
-        let float_limit = top
-            .child
-            .map_or(usize::MAX, |child| frames[child].float_start);
+        let float_limit = if top.clears || settles_top {
+            top.child
+                .map_or(usize::MAX, |child| frames[child].float_start)
+        } else {
+            usize::MAX
+        };
         let parent = &mut frames[index];
-        let mut pending = match top.margin_strut {
+        let pending = match top.margin_strut {
             Some(margin) => parent.pending.with(margin),
+            None if top.node.is_none() && top.margin == 0.0 => parent.pending,
             None => {
                 let mut pending = parent.pending;
                 pending.append_start(self.doc, top.node, top.margin);
@@ -1101,7 +1111,11 @@ impl<'a, 'r> Sweep<'a, 'r> {
             is_open: parent.has(FRAME_TOP_OPEN),
         };
         let context = parent.context as usize;
-        let mut space = floats.get_mut(context).and_then(|f| f.as_mut());
+        let mut space = if has_floats || top.is_bfc {
+            floats.get_mut(context).and_then(|f| f.as_mut())
+        } else {
+            None
+        };
         let clears_open = top.clears
             && space
                 .as_deref()
@@ -1112,7 +1126,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         } else {
             before
         };
-        if edge.is_open && (top.is_bfc || top.clears) {
+        if has_floats && edge.is_open && (top.is_bfc || top.clears) {
             open_moves(parent, &mut space, &top, &edge, clears_open);
         }
         // A block with a top edge settles the floats its margins leave open, as fc/block.rs does.

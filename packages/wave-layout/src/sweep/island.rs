@@ -103,12 +103,13 @@ impl OldLayout<'_> {
 pub(super) fn preorder<'a>(boxes: &'a BoxTree, root: BoxId) -> Preorder<'a> {
     let mut stack = SmallVec::new();
     stack.push(root);
-    Preorder { boxes, stack }
+    Preorder { boxes, stack, root }
 }
 
 pub(super) struct Preorder<'a> {
     boxes: &'a BoxTree,
     stack: SmallVec<[BoxId; 16]>,
+    root: BoxId,
 }
 
 impl Iterator for Preorder<'_> {
@@ -119,7 +120,7 @@ impl Iterator for Preorder<'_> {
         let Some(node) = self.boxes.get(id) else {
             return Some(id);
         };
-        if node.parent.is_some() {
+        if id != self.root && node.parent.is_some() {
             if let Some(sibling) = node.next_sibling {
                 self.stack.push(sibling);
             }

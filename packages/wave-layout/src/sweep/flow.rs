@@ -412,6 +412,25 @@ impl Frame {
     /// is the intrinsic block size of a size-contained box whose height is auto.
     pub(super) fn ending(&self, doc: &Document, floats_end: f32, contain: Option<f32>) -> Ending {
         let used = &self.used;
+        // A plain auto-height block with content ends at its cursor and its pending margins.
+        if self.cursor > 0.0
+            && self.old_height.is_none()
+            && self.flags & (FRAME_BFC | FRAME_CLEARED_END | FRAME_AUTO_HEIGHT) == FRAME_AUTO_HEIGHT
+            && !used.has_top_edge
+            && !used.has_bottom_edge
+            && used.height.is_none()
+            && used.fill.is_none()
+            && used.min_height <= 0.0
+            && used.max_height == f32::INFINITY
+            && contain.is_none()
+        {
+            let end = Strut::of(used.margin_bottom).with(self.pending);
+            return Ending {
+                height: self.cursor.max(floats_end),
+                margin_bottom: end.sum(),
+                through: None,
+            };
+        }
         let has_edges = used.has_top_edge || used.has_bottom_edge;
         let least = used.height.unwrap_or(0.0).max(used.min_height);
         let is_empty = self.cursor <= 0.0 && !self.has(FRAME_SOLID);

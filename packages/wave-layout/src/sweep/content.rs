@@ -82,12 +82,25 @@ fn is_blank(text: &str, white_space: WhiteSpaceMode) -> bool {
 impl Sweep<'_, '_> {
     /// The lines from `first` on, and `is_generated` if text of the block itself comes before it.
     pub(super) fn lines(&mut self, index: usize, first: Option<NodeId>, is_generated: bool) {
-        let container = self.state.frames[index].node;
-        let run = self.scan(index, first, is_generated);
-        let frame = &mut self.state.frames[index];
-        frame.next = run.next;
-        let frame_style = frame.style;
-        let has_blocks = frame.has(FRAME_HAS_BLOCKS);
+        let (container, frame_style, container_flat, has_blocks) = {
+            let frame = &self.state.frames[index];
+            (
+                frame.node,
+                frame.style,
+                frame.flags & FRAME_FLAT != 0,
+                frame.has(FRAME_HAS_BLOCKS),
+            )
+        };
+        let run = self.scan(
+            index,
+            container,
+            frame_style,
+            container_flat,
+            has_blocks,
+            first,
+            is_generated,
+        );
+        self.state.frames[index].next = run.next;
         if run.has_content {
             self.open_wrap = None;
         }
@@ -423,7 +436,10 @@ impl Sweep<'_, '_> {
         if frame.flags & (FRAME_FIRST | FRAME_BIDI) != 0 {
             return Some(Reason::Lines);
         }
-        self.floats_of(index)
+        self.state
+            .floats
+            .get(frame.context as usize)
+            .and_then(|floats| floats.as_ref())
             .is_some_and(|floats| floats.has_old())
             .then_some(Reason::Floated)
     }
@@ -532,6 +548,8 @@ impl Sweep<'_, '_> {
             container,
             style,
             width,
+            context,
+            bfc_inline,
             flat,
             edge_top,
             edge_left,
@@ -542,6 +560,7 @@ impl Sweep<'_, '_> {
         ) = {
             let frame = &self.state.frames[index];
             let (container, style, width) = (frame.node, frame.style, frame.used.width);
+            let (context, bfc_inline) = (frame.context as usize, frame.bfc_inline);
             let flat = frame.flags & FRAME_FLAT != 0;
             let (edge_top, edge_left, edges_x) = (
                 frame.used.edge_top,
@@ -559,6 +578,8 @@ impl Sweep<'_, '_> {
                 container,
                 style,
                 width,
+                context,
+                bfc_inline,
                 flat,
                 edge_top,
                 edge_left,
@@ -569,15 +590,16 @@ impl Sweep<'_, '_> {
             )
         };
         let first_node = run.first.unwrap_or(container);
-        let (clear_of_floats, floats_end) = match self.floats_of(index) {
-            None => (true, None),
-            Some(floats) if floats.has_old() => (false, None),
-            Some(floats) if floats.is_empty() => (true, None),
-            Some(floats) => {
-                let end = floats.end();
-                (end <= provisional, Some(end))
-            }
-        };
+        let (clear_of_floats, floats_end) =
+            match self.state.floats.get(context).and_then(|f| f.as_ref()) {
+                None => (true, None),
+                Some(floats) if floats.has_old() => (false, None),
+                Some(floats) if floats.is_empty() => (true, None),
+                Some(floats) => {
+                    let end = floats.end();
+                    (end <= provisional, Some(end))
+                }
+            };
         let reason = if !atomics.is_empty() || !run.atomics.is_empty() {
             1
         } else if !run.positioned.is_empty() {
@@ -700,10 +722,7 @@ impl Sweep<'_, '_> {
         };
         let find_pieces =
             !run.pieces.is_empty() && run.positioned.is_empty() && run.atomics.is_empty();
-        let seen = (needs && !find_pieces).then(|| {
-            let frame = &self.state.frames[index];
-            (frame.context as usize, frame.bfc_inline, block_origin)
-        });
+        let seen = (needs && !find_pieces).then(|| (context, bfc_inline, block_origin));
         // A shrink-to-fit float can wrap differently at the reconstructed content width.
         if self.depth != 0 && lines.count > 1 && role == Role::Float {
             self.refusal = Some(Reason::Lines);
@@ -877,15 +896,18 @@ impl Sweep<'_, '_> {
     #[inline(never)]
     fn record_exclusions(&mut self, paragraph: u32, seen: (usize, f32, f32), height: f32) {
         let (context, inline_origin, block_origin) = seen;
-        let block_end = block_origin + height;
-        let exclusions = self
+        let Some(floats) = self
             .state
             .floats
             .get(context)
             .and_then(|floats| floats.as_ref())
-            .map_or(&[][..], |floats| floats.exclusions());
+            .filter(|floats| !floats.is_empty())
+        else {
+            return;
+        };
+        let block_end = block_origin + height;
         let start = self.records.exclusions.len() as u32;
-        for exclusion in exclusions {
+        for exclusion in floats.exclusions() {
             if !overlaps_band(exclusion, block_origin, block_end) {
                 continue;
             }
@@ -990,11 +1012,16 @@ impl Sweep<'_, '_> {
 
     /// Find the end of the lines that start at `first`.
     #[inline(never)]
-    fn scan(&mut self, index: usize, first: Option<NodeId>, is_generated: bool) -> Run {
-        let frame = &self.state.frames[index];
-        let container = frame.node;
-        let container_style = frame.style;
-        let container_flat = frame.flags & FRAME_FLAT != 0;
+    fn scan(
+        &mut self,
+        index: usize,
+        container: NodeId,
+        container_style: u32,
+        container_flat: bool,
+        has_blocks_flag: bool,
+        first: Option<NodeId>,
+        is_generated: bool,
+    ) -> Run {
         let white_space = self.styles.get(container_style).style.white_space;
         let mut run = Run {
             first: None,
@@ -1073,7 +1100,7 @@ impl Sweep<'_, '_> {
         }
         // Behind generated text or an empty element, the old engine ends the line in front of an
         // out-of-flow box. That shows only if there are blocks, which put lines into boxes.
-        let has_blocks = run.next.is_some() || self.state.frames[index].has(FRAME_HAS_BLOCKS);
+        let has_blocks = run.next.is_some() || has_blocks_flag;
         if let Some(split) = run.split.filter(|_| has_blocks) {
             run.next = Some(split);
         }
