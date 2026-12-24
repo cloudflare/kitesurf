@@ -1130,7 +1130,8 @@ impl Parser<'_> {
             yield_reserved: true,
             ..FuncContext::default()
         };
-        let body_depth = self.push_lazy_scope();
+        let body_depth = self.lazy_depth;
+        self.push_lazy_body_scope();
         let var_start = pp.vars.len();
         self.expect_punct(Punct::LBrace)?;
         let mut lex: SmallVec<[BoundName; 8]> = SmallVec::new();
@@ -1247,7 +1248,8 @@ impl Parser<'_> {
             self.ctx.await_reserved = enter.is_async || self.is_module;
             self.ctx.yield_reserved = self.strict;
         }
-        let body_depth = self.push_lazy_scope();
+        let body_depth = self.lazy_depth;
+        self.push_lazy_body_scope();
         let var_start = pp.vars.len();
         let mut bok = ok;
         if bok {

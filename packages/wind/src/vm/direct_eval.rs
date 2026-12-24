@@ -578,7 +578,7 @@ fn prepare_direct_eval(
         await_reserved: false,
         yield_reserved: false,
         proposals: vm.proposals,
-        skip_lazy_blocks: true,
+        skip_lazy_blocks: !lazy,
         preparse_min_bytes,
     };
     let mut program =
