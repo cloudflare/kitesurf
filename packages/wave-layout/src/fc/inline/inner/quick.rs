@@ -224,18 +224,21 @@ impl WordWidths {
 
     #[inline]
     fn lookup(&self, key: u64) -> Option<(f32, f32)> {
-        let mask = (self.slots.len() / 2).checked_sub(1)?;
+        let pairs = self.slots.as_chunks::<2>().0;
+        let mask = pairs.len().checked_sub(1)?;
         let mut bucket = Self::home(key, mask);
         loop {
-            let low = *self.slots.get(bucket * 2)?;
-            let high = *self.slots.get(bucket * 2 + 1)?;
+            let [low, high] = *pairs.get(bucket)?;
             if low.key == key {
                 return Some((low.width, low.trailing));
+            }
+            if low.key == 0 {
+                return None;
             }
             if high.key == key {
                 return Some((high.width, high.trailing));
             }
-            if low.key == 0 || high.key == 0 {
+            if high.key == 0 {
                 return None;
             }
             bucket = (bucket + 1) & mask;
@@ -552,6 +555,16 @@ impl Default for RareFacts {
             trim_cap: 0.0,
             trimmed: 0.0,
         }
+    }
+}
+
+impl RareFacts {
+    /// Clear only the fields that `push_text_item` tests; the rest are set with them.
+    fn clear(&mut self) {
+        self.cluster_widest = -1.0;
+        self.punct_first = 0;
+        self.punct_last = 0;
+        self.trimmed = 0.0;
     }
 }
 
@@ -1818,7 +1831,7 @@ fn measure_segment<const RARE: bool>(
     let (style_id, qs_index) = style;
     let (level, face) = (quick.piece_level, quick.piece_face);
     if RARE {
-        quick.rare_facts = RareFacts::default();
+        quick.rare_facts.clear();
     }
     let (font, weight) = match face {
         Some(face) => face,
@@ -1898,9 +1911,7 @@ fn measure_segment<const RARE: bool>(
         key = fnv_segment(key, context.after.as_bytes());
         key = fnv_bytes(key, &[0xfe]);
     }
-    if key == 0 {
-        key = 1;
-    }
+    key |= u64::from(key == 0);
     let clusters_wanted = RARE && anywhere && multi_char(segment);
     let (punct_first, punct_last, punct_pair) = if RARE && spacing_trim {
         segment_punct(segment)
@@ -1909,7 +1920,7 @@ fn measure_segment<const RARE: bool>(
     };
     let needs_rare = clusters_wanted || punct_first != 0 || punct_last != 0 || punct_pair;
     if let Some((width, trailing)) = quick.table.lookup(key) {
-        if !needs_rare {
+        if !RARE || !needs_rare {
             quick.table_hits += 1;
             return Some((width, trailing, over, under, line_height));
         }
@@ -2280,59 +2291,44 @@ fn push_text_item(
     });
 }
 
-/// A byte that a word holds: ASCII alphanumerics, `_`, `'` and `"`.
-const WORD_BYTES: [bool; 256] = {
-    let mut table = [false; 256];
+/// Byte classes of the ASCII word scan: 0 bails, 1 is a word byte, 2 trailing punctuation,
+/// 3 space.
+const WORD_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
     let mut at = 0usize;
     while at < 256 {
         let byte = at as u8;
-        table[at] = (byte >= b'0' && byte <= b'9')
-            || (byte >= b'A' && byte <= b'Z')
-            || (byte >= b'a' && byte <= b'z')
-            || byte == b'_'
-            || byte == b'\''
-            || byte == b'"';
+        table[at] = match byte {
+            b' ' => 3,
+            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'\'' | b'"' => 1,
+            b'.' | b',' | b';' | b':' | b')' | b']' | b'!' | b'?' => 2,
+            _ => 0,
+        };
         at += 1;
     }
     table
 };
 
-/// Closing ASCII punctuation that cannot open a break before a space or the chunk end.
-const TRAILING_PUNCT: [bool; 256] = {
-    let mut table = [false; 256];
-    let mut at = 0usize;
-    while at < 256 {
-        let byte = at as u8;
-        table[at] = matches!(byte, b'.' | b',' | b';' | b':' | b')' | b']' | b'!' | b'?');
-        at += 1;
-    }
-    table
-};
-
-/// Where the word that starts at `from` ends, or `None` when a byte before the space is not a word
-/// byte or safe trailing punctuation.
+/// Where the word at the front of `bytes` ends, or `None` when a byte before the space is not a
+/// word byte or safe trailing punctuation.
 #[inline]
-fn word_scan(bytes: &[u8], from: usize, end: usize) -> Option<usize> {
+fn word_scan(bytes: &[u8]) -> Option<usize> {
     let mut alnum_before = false;
     let mut trailing = false;
-    for (offset, &byte) in bytes.get(from..end)?.iter().enumerate() {
-        if byte == b' ' {
-            return Some(from + offset);
-        }
-        if WORD_BYTES[byte as usize] {
-            if trailing {
-                return None;
+    for (offset, &byte) in bytes.iter().enumerate() {
+        match WORD_CLASS[byte as usize] {
+            3 => return Some(offset),
+            1 => {
+                if trailing {
+                    return None;
+                }
+                alnum_before = byte.is_ascii_alphanumeric();
             }
-            alnum_before = byte.is_ascii_alphanumeric();
-            continue;
+            2 if trailing || alnum_before => trailing = true,
+            _ => return None,
         }
-        if TRAILING_PUNCT[byte as usize] && (trailing || alnum_before) {
-            trailing = true;
-            continue;
-        }
-        return None;
     }
-    Some(end)
+    Some(bytes.len())
 }
 
 fn text_event<'a>(flow: &'a str, events: &[Event], from: usize) -> Option<&'a str> {
@@ -3503,7 +3499,7 @@ fn segment_text_breaker(
     })
 }
 
-/// Shape one plain ASCII piece of a text event, join it to its neighbours, and push its item.
+/// Shape one plain ASCII word piece of a text event, join it to its neighbours, and push its item.
 /// Returns false when the piece cannot take the quick path.
 #[inline(never)]
 fn shape_ascii_piece(
@@ -3516,34 +3512,15 @@ fn shape_ascii_piece(
     segment: &str,
     offset: usize,
     first_segment: bool,
-    space: bool,
     at_end: bool,
 ) -> bool {
-    let TextEvent {
-        flow,
-        events,
-        index,
-        source,
-        style,
-        style_id,
-        qs,
-        base,
-        before,
-        start,
-        transform,
-        keep,
-        wrap,
-        prewrap,
-        break_spaces,
-        rare,
-        ..
-    } = *event;
-    let shaped = if transform {
+    let (style_id, qs, rare) = (event.style_id, event.qs, event.rare);
+    let shaped = if event.transform {
         match transform_segment(
-            style,
+            event.style,
             true,
             segment,
-            word_start_before(source, offset),
+            word_start_before(event.source, offset),
             scratch,
         ) {
             Ok(shaped) => shaped,
@@ -3552,9 +3529,10 @@ fn shape_ascii_piece(
     } else {
         segment
     };
-    let after = if !space && at_end && source.chars().next_back().is_some_and(joins_across) {
+    let after = if at_end && event.source.chars().next_back().is_some_and(joins_across) {
         let first = segment.chars().next().unwrap_or(' ');
         let (font, weight) = resolve_pick(quick, text, boxes, style_id, qs, first);
+        let (flow, events, index) = (event.flow, event.events, event.index);
         join_after(quick, text, boxes, flow, events, index, (font, weight))
     } else {
         None
@@ -3564,13 +3542,13 @@ fn shape_ascii_piece(
     }
     let context = ShapeContext {
         before: if first_segment {
-            before.unwrap_or("")
+            event.before.unwrap_or("")
         } else {
             ""
         },
         after: after.unwrap_or(""),
     };
-    let trim = trim_segment(segment, keep, wrap, break_spaces);
+    let trim = trim_segment(segment, event.keep, event.wrap, event.break_spaces);
     let measured = if runs.is_empty() {
         if rare {
             measure_segment::<true>(quick, text, boxes, (style_id, qs), shaped, trim, context)
@@ -3588,7 +3566,7 @@ fn shape_ascii_piece(
                 text: shaped,
                 trim,
                 context,
-                base: start as u32 + offset as u32,
+                base: event.start as u32 + offset as u32,
                 runs,
             },
         )
@@ -3602,10 +3580,72 @@ fn shape_ascii_piece(
         measured,
         TextItem {
             trailing,
-            kept_space: if prewrap { trailing } else { 0.0 },
-            visible: !space || keep,
-            break_after: wrap,
-            base,
+            kept_space: if event.prewrap { trailing } else { 0.0 },
+            visible: true,
+            break_after: event.wrap,
+            base: event.base,
+        },
+        rare,
+    );
+    true
+}
+
+/// Shape one plain ASCII space piece, join it to its neighbours, and push its item.
+#[inline]
+fn shape_ascii_space(
+    quick: &mut Quick,
+    text: &mut TextContext,
+    boxes: &BoxTree,
+    event: &TextEvent<'_, '_>,
+    runs: &[BidiRun],
+    offset: usize,
+    first_segment: bool,
+) -> bool {
+    let (style_id, qs, rare) = (event.style_id, event.qs, event.rare);
+    let context = ShapeContext {
+        before: if first_segment {
+            event.before.unwrap_or("")
+        } else {
+            ""
+        },
+        after: "",
+    };
+    let trim = trim_segment(" ", event.keep, event.wrap, event.break_spaces);
+    let measured = if runs.is_empty() {
+        if rare {
+            measure_segment::<true>(quick, text, boxes, (style_id, qs), " ", trim, context)
+        } else {
+            measure_segment::<false>(quick, text, boxes, (style_id, qs), " ", trim, context)
+        }
+    } else {
+        quick_rtl::measure(
+            quick,
+            text,
+            boxes,
+            style_id,
+            qs,
+            &quick_rtl::Bidi {
+                text: " ",
+                trim,
+                context,
+                base: event.start as u32 + offset as u32,
+                runs,
+            },
+        )
+    };
+    let Some(measured) = measured else {
+        return false;
+    };
+    let trailing = measured.1;
+    push_text_item(
+        quick,
+        measured,
+        TextItem {
+            trailing,
+            kept_space: if event.prewrap { trailing } else { 0.0 },
+            visible: event.keep,
+            break_after: event.wrap,
+            base: event.base,
         },
         rare,
     );
@@ -3634,7 +3674,8 @@ fn fast_ascii_words(
     let mut chunk_ends_word = false;
     let mut first_segment = true;
     while pos < bytes.len() && quick_ok {
-        if keep && bytes[pos] == b'\n' {
+        let rest = &bytes[pos..];
+        if keep && rest.first() == Some(&b'\n') {
             // A word right before a kept newline is one item with it in the full path.
             if chunk_ends_word {
                 if let Some(item) = last_item {
@@ -3648,46 +3689,35 @@ fn fast_ascii_words(
             pos += 1;
             continue;
         }
-        let chunk_end = if keep {
-            bytes[pos..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(bytes.len(), |at| pos + at)
+        let chunk = if keep {
+            match rest.iter().position(|&b| b == b'\n') {
+                Some(at) => &rest[..at],
+                None => rest,
+            }
         } else {
-            bytes.len()
+            rest
         };
-        while pos < chunk_end {
-            if bytes[pos] == b' ' {
-                if !shape_ascii_piece(
-                    quick,
-                    text,
-                    boxes,
-                    event,
-                    scratch,
-                    runs,
-                    " ",
-                    pos,
-                    first_segment,
-                    true,
-                    false,
-                ) {
+        let mut at = 0usize;
+        while at < chunk.len() {
+            let tail = &chunk[at..];
+            if tail.first() == Some(&b' ') {
+                if !shape_ascii_space(quick, text, boxes, event, runs, pos + at, first_segment) {
                     return Err(R_WORD_NONASCII);
                 }
                 last_item = Some(quick.items.len() - 1);
                 last_char = ' ';
                 chunk_ends_word = false;
                 first_segment = false;
-                pos += 1;
+                at += 1;
                 continue;
             }
-            let word_start = pos;
-            let Some(word_end) = word_scan(bytes, word_start, chunk_end) else {
+            let word_start = pos + at;
+            let Some(len) = word_scan(tail) else {
                 quick_ok = false;
                 break;
             };
-            pos = word_end;
-            let has_space = pos < chunk_end;
-            let segment_end = if has_space { pos + 1 } else { pos };
+            let has_space = len < tail.len();
+            let segment_end = word_start + len + usize::from(has_space);
             let segment = &source[word_start..segment_end];
             if !shape_ascii_piece(
                 quick,
@@ -3699,7 +3729,6 @@ fn fast_ascii_words(
                 segment,
                 word_start,
                 first_segment,
-                false,
                 segment_end == bytes.len(),
             ) {
                 return Err(R_WORD_NONASCII);
@@ -3708,11 +3737,9 @@ fn fast_ascii_words(
             last_char = segment.chars().next().unwrap_or(' ');
             chunk_ends_word = !has_space;
             first_segment = false;
-            if has_space {
-                pos += 1;
-            }
+            at += len + usize::from(has_space);
         }
-        pos = chunk_end;
+        pos += chunk.len();
     }
     if !quick_ok {
         quick.items.truncate(items_start);
