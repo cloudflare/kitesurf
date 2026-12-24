@@ -1,28 +1,28 @@
-From 45fb5347b2ee49e5be4991f972f166997908d959 Mon Sep 17 00:00:00 2001
+From 64517832d2a23a3ae26fb5e22ba1ae26d829b8ed Mon Sep 17 00:00:00 2001
 From: Bernardo Pereira <bpereira@cloudflare.com>
-Date: Thu, 24 Dec 2026 01:01:04 +0000
+Date: Thu, 24 Dec 2026 06:40:17 +0000
 Subject: [PATCH] Read rule hash target state and names once per element
 
-Rule collection visits the same element's user-agent, user and author maps, and each get_all_matching_rules call re-read state, local_name and namespace. Read them once in RuleCollector::collect_all and pass the facts down.
+Rule collection visits the same element's user-agent, user and author maps, and each get_all_matching_rules call re-read state, local_name and namespace. Read them once in RuleCollector::collect_all and pass the facts down. Extend the same facts with class_slice, id_str and is_root so rule collection and revalidation reuse them across origins, and outline the cold each_class, quirks-lookup and no-bloom loops out of the hot paths.
 
 Also cut Stylo Wasm size and unwind bloat: outline the computed value serialization, typed value conversion and animated value cloning helpers, mark slow_clone out of line, and heap-allocate the style sharing cache slots so the thread-local array never lands on the Wasm shadow stack.
 
-Outline the style-sharing candidate test and its slow basics fallback so the cache probe loop stays small, split the scope/container and no-bloom rule loops out of get_matching_rules, keep matches_selector_after_bloom out of line, share one traversal preorder copy across both frame paths, and keep recalc_style_at, process_animations and bloom rebuilds out of the traversal loop.
+Outline the style-sharing candidate test and its slow basics fallback so the cache probe loop stays small, pass the target sharing flags from the probe into test_candidate, move its trace/debug logging into cold helpers, split the scope/container and no-bloom rule loops out of get_matching_rules, keep matches_selector_after_bloom out of line, share one traversal preorder copy across both frame paths, and keep recalc_style_at, process_animations and bloom rebuilds out of the traversal loop.
 
 Signed-off-by: Bernardo Pereira <bpereira@cloudflare.com>
 ---
  bloom.rs                                      |   2 +
  matching.rs                                   |   1 +
- parallel.rs                                   |  24 ++++
+ parallel.rs                                   |  24 ++
  .../helpers/animated_properties.mako.rs       |  15 +-
- properties/properties.mako.rs                 |  34 ++++-
- rule_collector.rs                             |  53 +++++--
- selector_map.rs                               | 134 +++++++++++++-----
- sharing/mod.rs                                |  71 ++++++----
- stylist.rs                                    |   2 +-
+ properties/properties.mako.rs                 |  34 +-
+ rule_collector.rs                             |  72 +++-
+ selector_map.rs                               | 321 ++++++++++++++----
+ sharing/mod.rs                                | 151 ++++----
+ stylist.rs                                    |   7 +-
  traversal.rs                                  |   2 +-
  typed_om/mod.rs                               |   7 +
- 11 files changed, 257 insertions(+), 88 deletions(-)
+ 11 files changed, 477 insertions(+), 159 deletions(-)
 
 diff --git a/bloom.rs b/bloom.rs
 index 7652a0d..222868f 100644
@@ -192,7 +192,7 @@ index 710bcf6..c92767f 100644
              % endfor
          }
 diff --git a/rule_collector.rs b/rule_collector.rs
-index 59b0619..9083b1a 100644
+index 59b0619..4b7ae8e 100644
 --- a/rule_collector.rs
 +++ b/rule_collector.rs
 @@ -8,7 +8,7 @@ use crate::applicable_declarations::{ApplicableDeclarationBlock, ApplicableDecla
@@ -204,11 +204,32 @@ index 59b0619..9083b1a 100644
  use crate::selector_parser::PseudoElement;
  use crate::shared_lock::Locked;
  use crate::stylesheets::{Origin, layer_rule::LayerOrder};
-@@ -144,7 +144,11 @@ where
+@@ -144,7 +144,32 @@ where
          self.in_tree(Some(host), f);
      }
  
 -    fn collect_stylist_rules(&mut self, origin: Origin) {
++    /// Cold path for element-backed pseudo-elements, which also collect UA rules for the
++    /// underlying element.
++    #[cold]
++    #[inline(never)]
++    fn collect_ua_elem_backed_rules(
++        &mut self,
++        map: &'a SelectorMap<Rule>,
++        cascade_level: CascadeLevel,
++        cascade_data: &'a CascadeData,
++    ) {
++        let target = self.element;
++        let element_facts = RuleHashTargetFacts::read(&target);
++        self.collect_rules_in_map_with_target(
++            map,
++            cascade_level,
++            cascade_data,
++            target,
++            &element_facts,
++        );
++    }
++
 +    fn collect_stylist_rules(
 +        &mut self,
 +        origin: Origin,
@@ -217,31 +238,25 @@ index 59b0619..9083b1a 100644
          let cascade_data = self.stylist.cascade_data().borrow_for_origin(origin);
          let ua_elem_backed_map = if origin == Origin::UserAgent
              && self.is_element_backed_pseudo_element()
-@@ -170,21 +174,30 @@ where
+@@ -170,21 +195,22 @@ where
              // Element-backed pseudo-elements (e.g. ::picker), also apply UA rules that target
              // underlying element directly (like [popover] rules).
              if let Some(map) = ua_elem_backed_map {
-+                let target = collector.element;
-+                let element_facts = RuleHashTargetFacts::read(&target);
++                collector.collect_ua_elem_backed_rules(map, cascade_level, cascade_data);
++            }
++            if let Some(map) = normal_map {
                  collector.collect_rules_in_map_with_target(
                      map,
                      cascade_level,
                      cascade_data,
 -                    collector.element,
-+                    target,
-+                    &element_facts,
-                 );
-             }
-             if let Some(map) = normal_map {
--                collector.collect_rules_in_map(map, cascade_level, cascade_data);
-+                collector.collect_rules_in_map_with_target(
-+                    map,
-+                    cascade_level,
-+                    cascade_data,
 +                    collector.rule_hash_target,
 +                    facts,
-+                );
+                 );
              }
+-            if let Some(map) = normal_map {
+-                collector.collect_rules_in_map(map, cascade_level, cascade_data);
+-            }
          });
      }
  
@@ -252,7 +267,7 @@ index 59b0619..9083b1a 100644
          #[cfg(feature = "gecko")]
          self.collect_view_transition_dynamic_rules();
      }
-@@ -208,12 +221,12 @@ where
+@@ -208,12 +234,12 @@ where
          }
      }
  
@@ -267,7 +282,7 @@ index 59b0619..9083b1a 100644
      }
  
      /// Presentational hints.
-@@ -275,11 +288,14 @@ where
+@@ -275,26 +301,31 @@ where
          cascade_level: CascadeLevel,
          cascade_data: &'a CascadeData,
      ) {
@@ -283,7 +298,11 @@ index 59b0619..9083b1a 100644
          );
      }
  
-@@ -290,11 +306,13 @@ where
+-    #[inline]
++    #[inline(never)]
+     fn collect_rules_in_map_with_target(
+         &mut self,
+         map: &'a SelectorMap<Rule>,
          cascade_level: CascadeLevel,
          cascade_data: &'a CascadeData,
          rule_hash_target: E,
@@ -297,7 +316,7 @@ index 59b0619..9083b1a 100644
              self.rules,
              self.context,
              cascade_level,
-@@ -425,22 +443,25 @@ where
+@@ -425,22 +456,25 @@ where
              if collector.is_element_backed_pseudo_element()
                  && let Some(map) = cascade_data.normal_rules(&[])
              {
@@ -326,7 +345,7 @@ index 59b0619..9083b1a 100644
      }
  
      #[cold]
-@@ -562,8 +583,10 @@ where
+@@ -562,8 +596,10 @@ where
      ///
      /// Note that `!important` rules are handled during rule tree insertion.
      pub fn collect_all(mut self) {
@@ -339,7 +358,7 @@ index 59b0619..9083b1a 100644
          if self.rule_inclusion == RuleInclusion::DefaultOnly {
              return;
          }
-@@ -586,7 +609,7 @@ where
+@@ -586,7 +622,7 @@ where
                  self.collect_rules_from_containing_shadow_tree();
              }
          }
@@ -349,10 +368,76 @@ index 59b0619..9083b1a 100644
          if may_have_shadow_context && self.rule_hash_target.has_part_attr() {
              self.collect_part_rules_from_outer_trees();
 diff --git a/selector_map.rs b/selector_map.rs
-index 3fab5c7..0ae18a8 100644
+index 3fab5c7..bcd1e64 100644
 --- a/selector_map.rs
 +++ b/selector_map.rs
-@@ -323,6 +323,23 @@ impl<T> SelectorMap<T> {
+@@ -16,6 +16,7 @@ use crate::stylist::{
+     CascadeData, ContainerConditionId, RevalidationSelectorAndHashes, Rule, ScopeConditionId,
+     Stylist,
+ };
++use crate::values::AtomIdent;
+ use crate::{Atom, LocalName, Namespace, ShrinkIfNeeded, WeakAtom};
+ use dom::ElementState;
+ use hashbrown::hash_map;
+@@ -268,6 +269,19 @@ impl<T> SelectorMap<T> {
+         self.non_empty_mask == 0
+     }
+ 
++    #[cfg(feature = "servo")]
++    #[inline(always)]
++    fn lookup_id_rules_by_str(
++        &self,
++        id: &str,
++        quirks_mode: QuirksMode,
++    ) -> Option<&SmallVec<[T; 1]>> {
++        if !self.id_str_may_match(id) {
++            return None;
++        }
++        self.id_hash.get_str(id, quirks_mode)
++    }
++
+     #[inline(always)]
+     fn lookup_id_rules<E: TElement>(
+         &self,
+@@ -277,10 +291,7 @@ impl<T> SelectorMap<T> {
+         #[cfg(feature = "servo")]
+         {
+             let id = element.id_str()?;
+-            if !self.id_str_may_match(id) {
+-                return None;
+-            }
+-            self.id_hash.get_str(id, quirks_mode)
++            self.lookup_id_rules_by_str(id, quirks_mode)
+         }
+         #[cfg(feature = "gecko")]
+         {
+@@ -288,6 +299,25 @@ impl<T> SelectorMap<T> {
+         }
+     }
+ 
++    #[inline(always)]
++    fn lookup_id_rules_for_facts<E: TElement>(
++        &self,
++        element: E,
++        facts: &RuleHashTargetFacts<'_, E>,
++        quirks_mode: QuirksMode,
++    ) -> Option<&SmallVec<[T; 1]>> {
++        #[cfg(feature = "servo")]
++        {
++            let _ = element;
++            let id = facts.id_str?;
++            self.lookup_id_rules_by_str(id, quirks_mode)
++        }
++        #[cfg(feature = "gecko")]
++        {
++            self.lookup_id_rules(element, quirks_mode)
++        }
++    }
++
+     #[inline(always)]
+     fn id_str_may_match(&self, id: &str) -> bool {
+         let (len_bit, first_bit) = id_masks(id);
+@@ -323,6 +353,31 @@ impl<T> SelectorMap<T> {
      }
  }
  
@@ -361,6 +446,10 @@ index 3fab5c7..0ae18a8 100644
 +    state: ElementState,
 +    local_name: &'a <E::Impl as selectors::parser::SelectorImpl>::BorrowedLocalName,
 +    namespace: &'a <E::Impl as selectors::parser::SelectorImpl>::BorrowedNamespaceUrl,
++    class_slice: Option<&'a [AtomIdent]>,
++    #[cfg(feature = "servo")]
++    id_str: Option<&'a str>,
++    is_root: bool,
 +}
 +
 +impl<'a, E: TElement> RuleHashTargetFacts<'a, E> {
@@ -369,6 +458,10 @@ index 3fab5c7..0ae18a8 100644
 +            state: target.state(),
 +            local_name: target.local_name(),
 +            namespace: target.namespace(),
++            class_slice: target.class_slice(),
++            #[cfg(feature = "servo")]
++            id_str: target.id_str(),
++            is_root: target.is_root(),
 +        }
 +    }
 +}
@@ -376,7 +469,7 @@ index 3fab5c7..0ae18a8 100644
  impl SelectorMap<Rule> {
      /// Append to `rule_list` all Rules in `self` that match element.
      ///
-@@ -332,6 +349,7 @@ impl SelectorMap<Rule> {
+@@ -332,6 +387,7 @@ impl SelectorMap<Rule> {
          &'a self,
          element: E,
          rule_hash_target: E,
@@ -384,7 +477,7 @@ index 3fab5c7..0ae18a8 100644
          matching_rules_list: &mut ApplicableDeclarationList<'a>,
          matching_context: &mut MatchingContext<E::Impl>,
          cascade_level: CascadeLevel,
-@@ -346,26 +364,28 @@ impl SelectorMap<Rule> {
+@@ -346,50 +402,56 @@ impl SelectorMap<Rule> {
          }
  
          let quirks_mode = matching_context.quirks_mode();
@@ -413,20 +506,29 @@ index 3fab5c7..0ae18a8 100644
 +            };
 +        }
  
-         if (mask & BUCKET_ROOT) != 0 && rule_hash_target.is_root() {
+-        if (mask & BUCKET_ROOT) != 0 && rule_hash_target.is_root() {
 -            add(&self.root);
++        if (mask & BUCKET_ROOT) != 0 && facts.is_root {
 +            add!(&self.root);
          }
  
          if (mask & BUCKET_ID) != 0
-             && let Some(rules) = self.lookup_id_rules(rule_hash_target, quirks_mode)
+-            && let Some(rules) = self.lookup_id_rules(rule_hash_target, quirks_mode)
++            && let Some(rules) =
++                self.lookup_id_rules_for_facts(rule_hash_target, facts, quirks_mode)
          {
 -            add(rules);
 +            add!(rules);
          }
  
          if (mask & BUCKET_CLASS) != 0 {
-@@ -378,7 +398,7 @@ impl SelectorMap<Rule> {
+             let check_bloom = quirks_mode != QuirksMode::Quirks;
+             // Elements that expose their class list as a slice skip the
+             // `each_class` callback and its per-class bounds checks.
+-            if let Some(classes) = rule_hash_target.class_slice() {
++            if let Some(classes) = facts.class_slice {
+                 for class in classes {
+                     if check_bloom && !self.class_bloom_may_match(class) {
                          continue;
                      }
                      if let Some(rules) = self.class_hash.get(class, quirks_mode) {
@@ -435,16 +537,29 @@ index 3fab5c7..0ae18a8 100644
                      }
                  }
              } else {
-@@ -387,7 +407,7 @@ impl SelectorMap<Rule> {
-                         return;
-                     }
-                     if let Some(rules) = self.class_hash.get(class, quirks_mode) {
+-                rule_hash_target.each_class(|class| {
+-                    if check_bloom && !self.class_bloom_may_match(class) {
+-                        return;
+-                    }
+-                    if let Some(rules) = self.class_hash.get(class, quirks_mode) {
 -                        add(rules);
-+                        add!(rules);
-                     }
-                 });
+-                    }
+-                });
++                Self::match_class_rules_each(
++                    self,
++                    element,
++                    rule_hash_target,
++                    quirks_mode,
++                    matching_rules_list,
++                    matching_context,
++                    cascade_level,
++                    cascade_data,
++                    stylist,
++                );
              }
-@@ -399,36 +419,34 @@ impl SelectorMap<Rule> {
+         }
+ 
+@@ -399,39 +461,71 @@ impl SelectorMap<Rule> {
                      return;
                  }
                  if let Some(rules) = self.attribute_hash.get(name) {
@@ -489,7 +604,44 @@ index 3fab5c7..0ae18a8 100644
          }
      }
  
-@@ -450,16 +468,14 @@ impl SelectorMap<Rule> {
++    #[cold]
++    #[inline(never)]
++    fn match_class_rules_each<'a, E>(
++        &'a self,
++        element: E,
++        rule_hash_target: E,
++        quirks_mode: QuirksMode,
++        matching_rules_list: &mut ApplicableDeclarationList<'a>,
++        matching_context: &mut MatchingContext<E::Impl>,
++        cascade_level: CascadeLevel,
++        cascade_data: &'a CascadeData,
++        stylist: &Stylist,
++    ) where
++        E: TElement,
++    {
++        let check_bloom = quirks_mode != QuirksMode::Quirks;
++        rule_hash_target.each_class(|class| {
++            if check_bloom && !self.class_bloom_may_match(class) {
++                return;
++            }
++            if let Some(rules) = self.class_hash.get(class, quirks_mode) {
++                Self::get_matching_rules(
++                    element,
++                    rules,
++                    matching_rules_list,
++                    matching_context,
++                    cascade_level,
++                    cascade_data,
++                    stylist,
++                );
++            }
++        });
++    }
++
+     /// Adds rules in `rules` that match `element` to the `matching_rules` list.
+     pub(crate) fn get_matching_rules<'a, E>(
+         element: E,
+@@ -450,16 +544,14 @@ impl SelectorMap<Rule> {
          if !cascade_data.has_scope_or_container_conditions() {
              // The filter is loop-invariant, so test it once instead of per rule.
              let Some(bloom) = matching_context.bloom_filter else {
@@ -514,7 +666,7 @@ index 3fab5c7..0ae18a8 100644
                  return;
              };
              for rule in rules {
-@@ -478,6 +494,54 @@ impl SelectorMap<Rule> {
+@@ -478,6 +570,54 @@ impl SelectorMap<Rule> {
              return;
          }
  
@@ -569,11 +721,189 @@ index 3fab5c7..0ae18a8 100644
          for rule in rules {
              if rule.scope_condition_id == ScopeConditionId::none()
                  && rule.container_condition_id == ContainerConditionId::none()
+@@ -921,10 +1061,12 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+         // The filter is loop-invariant: hoist it so the common path pays no
+         // `Option` test per entry.
+         let Some(filter) = matching_context.bloom_filter else {
+-            for entry in bucket {
+-                selectors_matched
+-                    .push(entry.matches_for_revalidation_after_bloom(element, matching_context));
+-            }
++            Self::match_revalidation_slice_without_bloom(
++                bucket,
++                element,
++                matching_context,
++                selectors_matched,
++            );
+             return;
+         };
+         for entry in bucket {
+@@ -939,6 +1081,20 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+         }
+     }
+ 
++    #[cold]
++    #[inline(never)]
++    fn match_revalidation_slice_without_bloom<E: TElement>(
++        bucket: &[RevalidationSelectorAndHashes],
++        element: E,
++        matching_context: &mut MatchingContext<E::Impl>,
++        selectors_matched: &mut SmallBitVec,
++    ) {
++        for entry in bucket {
++            selectors_matched
++                .push(entry.matches_for_revalidation_after_bloom(element, matching_context));
++        }
++    }
++
+     /// Matches the revalidation selectors in every bucket that can apply to
+     /// `element`, appending one bit per selector to `selectors_matched`.
+     ///
+@@ -948,6 +1104,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+     pub(crate) fn match_revalidation_buckets<E: TElement>(
+         &self,
+         element: E,
++        facts: &RuleHashTargetFacts<'_, E>,
+         quirks_mode: QuirksMode,
+         mut relevant_attributes: Option<&mut RelevantAttributes>,
+         matching_context: &mut MatchingContext<E::Impl>,
+@@ -969,19 +1126,19 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+             };
+         }
+ 
+-        if (mask & BUCKET_ROOT) != 0 && element.is_root() {
++        if (mask & BUCKET_ROOT) != 0 && facts.is_root {
+             visit!(&self.root);
+         }
+ 
+         if (mask & BUCKET_ID) != 0
+-            && let Some(v) = self.lookup_id_rules(element, quirks_mode)
++            && let Some(v) = self.lookup_id_rules_for_facts(element, facts, quirks_mode)
+         {
+             visit!(v);
+         }
+ 
+         if (mask & BUCKET_CLASS) != 0 {
+             let check_bloom = quirks_mode != QuirksMode::Quirks;
+-            if let Some(classes) = element.class_slice() {
++            if let Some(classes) = facts.class_slice {
+                 for class in classes {
+                     if check_bloom && !self.class_bloom_may_match(class) {
+                         continue;
+@@ -991,14 +1148,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+                     }
+                 }
+             } else {
+-                element.each_class(|class| {
+-                    if check_bloom && !self.class_bloom_may_match(class) {
+-                        return;
+-                    }
+-                    if let Some(v) = self.class_hash.get(class, quirks_mode) {
+-                        visit!(v);
+-                    }
+-                });
++                Self::match_revalidation_classes_each(
++                    self,
++                    element,
++                    quirks_mode,
++                    matching_context,
++                    selectors_matched,
++                );
+             }
+         }
+ 
+@@ -1017,7 +1173,7 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+         }
+ 
+         if (mask & BUCKET_LOCAL_NAME) != 0 {
+-            let local_name = element.local_name();
++            let local_name = facts.local_name;
+             if self.local_name_bloom_may_match(local_name)
+                 && let Some(v) = self.local_name_hash.get(local_name)
+             {
+@@ -1026,13 +1182,13 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+         }
+ 
+         if (mask & BUCKET_NAMESPACE) != 0
+-            && let Some(v) = self.namespace_hash.get(element.namespace())
++            && let Some(v) = self.namespace_hash.get(facts.namespace)
+         {
+             visit!(v);
+         }
+ 
+         if (mask & BUCKET_RARE_PSEUDO) != 0
+-            && element.state().intersects(RARE_PSEUDO_CLASS_STATES)
++            && facts.state.intersects(RARE_PSEUDO_CLASS_STATES)
+         {
+             visit!(&self.rare_pseudo_classes);
+         }
+@@ -1041,6 +1197,26 @@ impl SelectorMap<RevalidationSelectorAndHashes> {
+             visit!(&self.other);
+         }
+     }
++
++    #[cold]
++    #[inline(never)]
++    fn match_revalidation_classes_each<E: TElement>(
++        map: &SelectorMap<RevalidationSelectorAndHashes>,
++        element: E,
++        quirks_mode: QuirksMode,
++        matching_context: &mut MatchingContext<E::Impl>,
++        selectors_matched: &mut SmallBitVec,
++    ) {
++        let check_bloom = quirks_mode != QuirksMode::Quirks;
++        element.each_class(|class| {
++            if check_bloom && !map.class_bloom_may_match(class) {
++                return;
++            }
++            if let Some(v) = map.class_hash.get(class, quirks_mode) {
++                Self::match_revalidation_slice(v, element, matching_context, selectors_matched);
++            }
++        });
++    }
+ }
+ 
+ #[derive(PartialEq)]
+@@ -1446,7 +1622,16 @@ impl<V> MaybeCaseInsensitiveHashMap<Atom, V> {
+         if self.0.is_empty() {
+             return None;
+         }
+-        if quirks_mode == QuirksMode::Quirks && key.bytes().any(|b| b.is_ascii_uppercase()) {
++        if quirks_mode == QuirksMode::Quirks {
++            return self.get_str_quirks(key);
++        }
++        self.0.get(&StrAtomKey(key))
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn get_str_quirks(&self, key: &str) -> Option<&V> {
++        if key.bytes().any(|b| b.is_ascii_uppercase()) {
+             let mut stack = [0u8; 128];
+             if key.len() <= stack.len() {
+                 let buf = &mut stack[..key.len()];
 diff --git a/sharing/mod.rs b/sharing/mod.rs
-index 9aae533..12b1074 100644
+index 9aae533..027c17c 100644
 --- a/sharing/mod.rs
 +++ b/sharing/mod.rs
-@@ -809,7 +809,9 @@ struct KeyedLruCache<Candidate, const N: usize> {
+@@ -658,16 +658,6 @@ impl<E: TElement> StyleSharingTarget<E> {
+         }
+     }
+ 
+-    #[inline]
+-    fn sharing_flags(&mut self, shared: &SharedStyleContext) -> u16 {
+-        if let Some(flags) = self.cached_flags {
+-            return flags;
+-        }
+-        let flags = element_sharing_flags(self.element, shared);
+-        self.cached_flags = Some(flags);
+-        flags
+-    }
+-
+     fn class_list(&mut self) -> &[AtomIdent] {
+         self.validation_data.class_list(self.element)
+     }
+@@ -809,7 +799,9 @@ struct KeyedLruCache<Candidate, const N: usize> {
      referenced: u64,
      clock_hand: u8,
      len: u8,
@@ -584,7 +914,7 @@ index 9aae533..12b1074 100644
  }
  
  impl<Candidate, const N: usize> Default for KeyedLruCache<Candidate, N> {
-@@ -823,7 +825,7 @@ impl<Candidate, const N: usize> Default for KeyedLruCache<Candidate, N> {
+@@ -823,7 +815,7 @@ impl<Candidate, const N: usize> Default for KeyedLruCache<Candidate, N> {
              referenced: 0,
              clock_hand: 0,
              len: 0,
@@ -593,7 +923,7 @@ index 9aae533..12b1074 100644
          }
      }
  }
-@@ -1084,8 +1086,13 @@ type TypelessSharingCache = SharingCacheBase<StyleSharingCandidate<usize>>;
+@@ -1084,8 +1076,13 @@ type TypelessSharingCache = SharingCacheBase<StyleSharingCandidate<usize>>;
  
  thread_local! {
      // See the comment on bloom.rs about why do we leak this.
@@ -609,7 +939,7 @@ index 9aae533..12b1074 100644
  }
  
  /// A set of LRU caches of the last few nodes seen, one per DOM depth, so that we can try to
-@@ -1100,7 +1107,7 @@ thread_local! {
+@@ -1100,7 +1097,7 @@ thread_local! {
  pub struct StyleSharingCache<E: TElement> {
      /// The per-depth LRU caches, with the type cast away to allow persisting the allocation across
      /// traversals.
@@ -618,7 +948,7 @@ index 9aae533..12b1074 100644
      /// Last inheritance parent's `(opaque_node, primary_style_ptr, safe_for_cousin)` so
      /// consecutive sibling lookups skip `parent.borrow_data()`.
      last_parent: Option<(OpaqueNode, OpaqueComputedValues, bool)>,
-@@ -1133,7 +1140,7 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1133,7 +1130,7 @@ impl<E: TElement> StyleSharingCache<E> {
      }
  
      fn cache_slot_mut(
@@ -627,7 +957,7 @@ index 9aae533..12b1074 100644
          index: usize,
      ) -> &mut SharingCache<E> {
          let base: &mut TypelessSharingCache = &mut cache_typeless[index % SHARING_MAX_LEVELS];
-@@ -1270,7 +1277,7 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1270,7 +1267,7 @@ impl<E: TElement> StyleSharingCache<E> {
  
      /// Clear the style sharing candidate cache (all depths).
      pub fn clear(&mut self) {
@@ -636,7 +966,96 @@ index 9aae533..12b1074 100644
              c.clear();
          }
          self.last_parent = None;
-@@ -1428,6 +1435,7 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -1299,14 +1296,14 @@ impl<E: TElement> StyleSharingCache<E> {
+     }
+ 
+     /// Cold key computation for elements without a fast sharing key. Returns `None` when the
+-    /// element must not share; otherwise stores the probe flags and returns the key.
++    /// element must not share; otherwise returns the key and probe flags.
+     #[cold]
+     #[inline(never)]
+     fn fallback_sharing_key(
+         target: &mut StyleSharingTarget<E>,
+         parent_ptr: usize,
+         shared_context: &SharedStyleContext,
+-    ) -> Option<u32> {
++    ) -> Option<(u32, u16)> {
+         if target.element.has_unique_presentational_hints() {
+             debug!(
+                 "{:?} Cannot share style: unique presentational hints",
+@@ -1321,11 +1318,23 @@ impl<E: TElement> StyleSharingCache<E> {
+             return None;
+         }
+ 
+-        let (key, flags) = target
++        target
+             .element
+-            .fast_sharing_key_and_flags(parent_ptr, shared_context)?;
+-        target.cached_flags = Some(flags);
+-        Some(key)
++            .fast_sharing_key_and_flags(parent_ptr, shared_context)
++    }
++
++    /// Cold trace logging for a failed sharing probe, keeping format arguments out of the probe.
++    #[cold]
++    #[inline(never)]
++    fn log_trace_miss(reason: &str) {
++        trace!("{}", reason);
++    }
++
++    /// Cold debug logging for a successful sharing probe.
++    #[cold]
++    #[inline(never)]
++    fn log_sharing_allowed(target: E, candidate: E) {
++        debug!("Sharing allowed between {:?} and {:?}", target, candidate);
+     }
+ 
+     /// Attempts to share a style with another node.
+@@ -1386,15 +1395,12 @@ impl<E: TElement> StyleSharingCache<E> {
+             },
+         };
+         target.validation_data.parent_safe_for_cousin = safe_for_cousin;
+-        let target_key = match target
++        let (target_key, target_flags) = match target
+             .element
+             .fast_prepare_sharing(parent_ptr, shared_context)
+         {
+             FastSharingPrep::Unshareable => return None,
+-            FastSharingPrep::Shareable(key, flags) => {
+-                target.cached_flags = Some(flags);
+-                key
+-            },
++            FastSharingPrep::Shareable(key, flags) => (key, flags),
+             FastSharingPrep::Fallback => {
+                 let fallback = std::hint::black_box(
+                     Self::fallback_sharing_key
+@@ -1402,14 +1408,15 @@ impl<E: TElement> StyleSharingCache<E> {
+                             &mut StyleSharingTarget<E>,
+                             usize,
+                             &SharedStyleContext,
+-                        ) -> Option<u32>,
++                        ) -> Option<(u32, u16)>,
+                 );
+                 match fallback(target, parent_ptr, shared_context) {
+-                    Some(key) => key,
++                    Some(pair) => pair,
+                     None => return None,
+                 }
+             },
+         };
++        target.cached_flags = Some(target_flags);
+         target.checked_shareable = true;
+         target.cached_key = Some((target_key, parent_ptr));
+         cache
+@@ -1421,6 +1428,7 @@ impl<E: TElement> StyleSharingCache<E> {
+                     parent,
+                     parent_ptr,
+                     safe_for_cousin,
++                    target_flags,
+                     shared_context,
+                     bloom_filter,
+                     selector_caches,
+@@ -1428,12 +1436,14 @@ impl<E: TElement> StyleSharingCache<E> {
              })
      }
  
@@ -644,7 +1063,25 @@ index 9aae533..12b1074 100644
      fn test_candidate(
          target: &mut StyleSharingTarget<E>,
          candidate: &mut StyleSharingCandidate<E>,
-@@ -1461,28 +1469,9 @@ impl<E: TElement> StyleSharingCache<E> {
+         target_parent: E,
+         parent_ptr: usize,
+         safe_for_cousin: bool,
++        target_flags: u16,
+         shared: &SharedStyleContext,
+         bloom: &StyleBloom<E>,
+         selector_caches: &mut SelectorCaches,
+@@ -1450,7 +1460,9 @@ impl<E: TElement> StyleSharingCache<E> {
+         if !(safe_for_cousin && candidate.parent_safe_for_cousin())
+             && candidate.element.inheritance_parent() != Some(target_parent)
+         {
+-            trace!("Miss: Parent");
++            if log_enabled!(log::Level::Trace) {
++                Self::log_trace_miss("Miss: Parent");
++            }
+             return None;
+         }
+ 
+@@ -1461,36 +1473,17 @@ impl<E: TElement> StyleSharingCache<E> {
              Some(true) => true,
              Some(false) => return None,
              None => {
@@ -662,19 +1099,72 @@ index 9aae533..12b1074 100644
 -                // extra bits on visited styles, so these contexts cannot be shared.
 -                if target.element.state() != candidate.state() {
 -                    trace!("Miss: User and Author State");
+-                    return None;
+-                }
+-
+-                if !checks::have_same_class(target, candidate) {
+-                    trace!("Miss: Class");
 +                if !Self::slow_same_sharing_basics(target, candidate) {
                      return None;
                  }
 -
--                if !checks::have_same_class(target, candidate) {
--                    trace!("Miss: Class");
--                    return None;
--                }
--
                  false
              },
          };
-@@ -1531,6 +1520,34 @@ impl<E: TElement> StyleSharingCache<E> {
+ 
+-        // Misses above skip this per-element flag computation on the probe path.
+-        let target_flags = target.sharing_flags(shared);
+         if (target_flags ^ candidate.candidate_flags) & CANDIDATE_IS_LINK != 0 {
+-            trace!("Miss: Link");
++            if log_enabled!(log::Level::Trace) {
++                Self::log_trace_miss("Miss: Link");
++            }
+             return None;
+         }
+ 
+@@ -1498,7 +1491,9 @@ impl<E: TElement> StyleSharingCache<E> {
+         // after insertion, so a cached candidate can start an animation later in the traversal.
+         // `Some(true)` above already proved the candidate has no running animations.
+         if !animations_known_absent && candidate.element.has_animations(shared) {
+-            trace!("Miss: Has Animations");
++            if log_enabled!(log::Level::Trace) {
++                Self::log_trace_miss("Miss: Has Animations");
++            }
+             return None;
+         }
+ 
+@@ -1510,7 +1505,9 @@ impl<E: TElement> StyleSharingCache<E> {
+         }
+ 
+         if !checks::revalidate(target, candidate, shared, bloom, selector_caches) {
+-            trace!("Miss: Revalidation");
++            if log_enabled!(log::Level::Trace) {
++                Self::log_trace_miss("Miss: Revalidation");
++            }
+             return None;
+         }
+ 
+@@ -1520,17 +1517,49 @@ impl<E: TElement> StyleSharingCache<E> {
+         if (candidate.candidate_flags & CANDIDATE_NONTRIVIAL_SCOPED != 0)
+             && !checks::revalidate_scope(target, candidate, shared, selector_caches)
+         {
+-            trace!("Miss: Active Scopes");
++            if log_enabled!(log::Level::Trace) {
++                Self::log_trace_miss("Miss: Active Scopes");
++            }
+             return None;
+         }
+ 
+-        debug!(
+-            "Sharing allowed between {:?} and {:?}",
+-            target.element, candidate.element
+-        );
++        if log_enabled!(log::Level::Debug) {
++            std::hint::black_box(Self::log_sharing_allowed as fn(E, E))(
++                target.element,
++                candidate.element,
++            );
++        }
          Some(candidate.element.borrow_data().unwrap().share_styles())
      }
  
@@ -710,10 +1200,36 @@ index 9aae533..12b1074 100644
      /// parts, `attr()` references, or element-dependent functions. Outlined so the probe loop in
      /// `test_candidate` does not inline them.
 diff --git a/stylist.rs b/stylist.rs
-index 65bc7e1..2f87904 100644
+index 65bc7e1..89edb04 100644
 --- a/stylist.rs
 +++ b/stylist.rs
-@@ -5372,7 +5372,7 @@ impl Rule {
+@@ -48,7 +48,8 @@ use crate::rule_tree::{
+     StyleSourceBorrow,
+ };
+ use crate::selector_map::{
+-    BucketMatches, PrecomputedHashMap, PrecomputedHashSet, SelectorMap, SelectorMapEntry,
++    BucketMatches, PrecomputedHashMap, PrecomputedHashSet, RuleHashTargetFacts, SelectorMap,
++    SelectorMapEntry,
+ };
+ #[cfg(feature = "servo")]
+ use crate::selector_map::id_masks;
+@@ -2005,6 +2006,7 @@ impl Stylist {
+ 
+         let mut relevant_attributes = &mut result.relevant_attributes;
+         let selectors_matched = &mut result.selectors_matched;
++        let facts = RuleHashTargetFacts::read(&element);
+ 
+         for (data, origin) in self.cascade_data.iter_origins() {
+             if origin == Origin::Author && !matches_document_rules {
+@@ -2017,6 +2019,7 @@ impl Stylist {
+             data.selectors_for_cache_revalidation
+                 .match_revalidation_buckets(
+                     element,
++                    &facts,
+                     self.quirks_mode,
+                     Some(&mut relevant_attributes),
+                     &mut matching_context,
+@@ -5372,7 +5375,7 @@ impl Rule {
      ///
      /// Callers that hoist the bloom filter out of their loop (see
      /// `SelectorMap<Rule>::get_matching_rules`) avoid re-reading it per rule.
