@@ -385,21 +385,21 @@ impl Heap {
     ) {
         self.gc_count += 1;
         self.allocs_since_gc = [0; 4];
-        let live = self.live_bytes();
+        let (live, buffers) = (self.live_bytes(), self.buffer_bytes());
         if full {
             self.pace.after_full(
+                bytes_before,
                 live,
                 self.unmarked_bytes(),
                 buffers_before,
-                self.buffer_bytes(),
+                buffers,
                 young_died,
             );
             if bytes_before.saturating_sub(live).saturating_mul(8) >= bytes_before {
                 self.pace.clear_compile_backoff();
             }
         } else {
-            self.pace
-                .after_young(bytes_before, live, self.buffer_bytes());
+            self.pace.after_young(bytes_before, live, buffers);
         }
         self.gc_threshold = self.pace.next_at();
         self.expect_growth();
