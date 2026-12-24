@@ -50,7 +50,7 @@ impl Clone for Vm {
             global_cache: self.global_cache.clone(),
             open_upvals: self.open_upvals.clone(),
             open_upvals_top: self.open_upvals_top,
-            open_by_upval: self.open_by_upval.clone(),
+            open_for_slot: self.open_for_slot.clone(),
             natives: self.natives.clone(),
             native_objects: self.native_objects.clone(),
             host_roots: self.host_roots.clone(),

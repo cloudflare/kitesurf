@@ -75,17 +75,8 @@ pub(super) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, 
         return None;
     }
     let index = payload as u32;
-    let chunk = match NonZeroU32::new((payload >> 32) as u32) {
-        Some(raw) => ChunkId::new(raw),
-        None => unnamed_chunk(vm, index)?,
-    };
+    let chunk = NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new)?;
     Some((index, chunk, word as u16))
-}
-
-/// Built-ins that create a closure themselves do not all name its code.
-#[cold]
-pub(super) fn unnamed_chunk(vm: &Vm, index: u32) -> Option<ChunkId> {
-    vm.heap.closures.get_raw(index)?.chunk
 }
 
 /// Enters a bound plain closure with 1 or 2 bound arguments without leaving `run_u32`.

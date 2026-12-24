@@ -126,9 +126,6 @@ impl Trace for DictObject {
 
 impl Trace for ClosureData {
     fn trace(&self, edges: &mut impl Edges) {
-        if let Some(chunk) = self.chunk {
-            edges.code(chunk);
-        }
         for object in self.env.into_iter().chain(self.home) {
             edges.value(Value::from_object(object));
         }
@@ -282,7 +279,7 @@ impl Trace for StackTraceData {
 macro_rules! with_payload_arena {
     ([$($borrow:tt)+] $heap:ident, $header:expr, |$arena:ident| $body:expr, else $other:expr) => {
         match $header.kind {
-            ObjectKind::Closure => { let $arena = $($borrow)+ $heap.closures; $body }
+            ObjectKind::Closure if $header.payload as u32 != 0 => { let $arena = $($borrow)+ $heap.closures; $body }
             ObjectKind::TypedArray => { let $arena = $($borrow)+ $heap.typed_arrays; $body }
             ObjectKind::Map => { let $arena = $($borrow)+ $heap.maps; $body }
             ObjectKind::Set => { let $arena = $($borrow)+ $heap.sets; $body }
@@ -415,6 +412,11 @@ impl Heap {
         if header.kind == ObjectKind::RegExp {
             edges.value(Value::from_string(StringId(header.payload as u32)));
         }
+        if header.kind == ObjectKind::Closure
+            && let Some(raw) = core::num::NonZeroU32::new((header.payload >> 32) as u32)
+        {
+            edges.code(ChunkId::new(raw));
+        }
     }
 
     /// True when `header` is an ordinary object with no elements, overflow/dict, or stack trace.
@@ -422,7 +424,8 @@ impl Heap {
     pub(crate) fn is_plain_inline(header: &ObjHeader) -> bool {
         let inline_kind = header.kind == ObjectKind::Ordinary
             || header.kind == ObjectKind::RegExp
-            || (header.kind == ObjectKind::Promise && header.aux_u32 == PROMISE_INLINE_FULFILLED);
+            || (header.kind == ObjectKind::Promise && header.aux_u32 == PROMISE_INLINE_FULFILLED)
+            || (header.kind == ObjectKind::Closure && header.payload as u32 == 0);
         inline_kind
             && header.elements.is_none()
             && header.aux == 0

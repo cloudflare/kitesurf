@@ -134,7 +134,19 @@ pub(super) fn capture_closure_env(
         return;
     };
     let header = vm.heap.header(object);
-    if let Some(mut data) = vm.heap.closures.get_raw_mut(header.payload as u32) {
+    let index = header.payload as u32;
+    if index == 0 {
+        let new_index = vm.heap.alloc_closure(crate::heap::ClosureData {
+            env: Some(env),
+            upvalues: Vec::new(),
+            home: None,
+        });
+        let chunk = super::upvalue::closure_chunk(header);
+        vm.heap
+            .set_payload(object, crate::vm::closure_payload(new_index, chunk));
+        return;
+    }
+    if let Some(mut data) = vm.heap.closures.get_raw_mut(index) {
         data.env = Some(env);
     }
 }

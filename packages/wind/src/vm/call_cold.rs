@@ -291,11 +291,7 @@ pub(crate) fn create_class(
     vm.root_temp(ctor_value);
     // A constructor that the class does not have itself was compiled with the span of the class,
     // and that is also the span of this instruction.
-    let ctor_chunk = vm
-        .heap
-        .closures
-        .get_raw(vm.heap.header(ctor).payload as u32)
-        .and_then(|d| d.chunk);
+    let ctor_chunk = upvalue::closure_chunk(vm.heap.header(ctor));
     let ctor_span =
         ctor_chunk.and_then(|chunk| vm.chunk_body(chunk).ok().map(|body| body.source_span));
     let implicit = ctor_span.is_some_and(|span| {
@@ -691,11 +687,7 @@ fn apply_new_target_prototype(
     outcome
 }
 fn closure_chunk_of(vm: &Vm, callee: ObjectId) -> Result<ChunkId, JsError> {
-    let header = vm.heap.header(callee);
-    vm.heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)
+    upvalue::closure_chunk(vm.heap.header(callee))
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "closure has no chunk"))
 }
 fn construct_closure(

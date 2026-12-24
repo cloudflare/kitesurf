@@ -239,12 +239,7 @@ fn is_sloppy_closure(vm: &Vm, value: Value) -> bool {
     if header.kind != ObjectKind::Closure {
         return false;
     }
-    let Some(chunk) = vm
-        .heap
-        .closures
-        .get_raw(header.payload as u32)
-        .and_then(|data| data.chunk)
-    else {
+    let Some(chunk) = crate::vm::upvalue::closure_chunk(header) else {
         return false;
     };
     !vm.chunks

@@ -568,7 +568,6 @@ fn plain_closure_upvalue_batch_and_overflow_object_fast_paths() {
             open: false,
         });
         let closure_index = scope.heap_mut().alloc_closure(ClosureData {
-            chunk: None,
             env: Some(env_obj),
             upvalues: vec![u0, u1, u2, u3],
             home: Some(home_obj),
