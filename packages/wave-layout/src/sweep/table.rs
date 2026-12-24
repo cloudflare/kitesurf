@@ -338,9 +338,10 @@ pub(super) fn layout(
 
     // The captions, top ones and bottom ones, each from their own edge of the table.
     caption_rects.clear();
+    caption_rects.resize(input.captions.len(), PhysicalRect::default());
     let mut top_total = 0.0f32;
     let mut bottom_total = 0.0f32;
-    for cap in input.captions {
+    for (cap, rect) in input.captions.iter().zip(caption_rects.iter_mut()) {
         let cs = sizes.style(cap.item);
         let p = padding_edges(cs, border_box_width);
         let b = edges(cs.border);
@@ -363,12 +364,12 @@ pub(super) fn layout(
         *cursor += m[0];
         let y = *cursor;
         *cursor += height + m[2];
-        caption_rects.push(PhysicalRect {
+        *rect = PhysicalRect {
             x: m[3] + offset.0,
             y: y + offset.1,
             width,
             height,
-        });
+        };
     }
 
     let definite_width = width_is_definite(style.width);
@@ -412,14 +413,18 @@ pub(super) fn layout(
             };
             if cell.col_span == 1 {
                 // CSS 2.1 §17.5.2.1: a column element width wins over a first-row cell width.
-                if slots[cell.col].is_none() {
-                    apply_fixed_single_cell(cs, &mut slots[cell.col], target, inset);
+                if let Some(slot) = slots.get_mut(cell.col) {
+                    if slot.is_none() {
+                        apply_fixed_single_cell(cs, slot, target, inset);
+                    }
                 }
                 continue;
             }
             let span = end - cell.col;
             let available = (target - sx * (span.saturating_sub(1) as f32)).max(0.0);
-            distribute_fixed_span(&mut slots[cell.col..end], available, span);
+            if let Some(span_slots) = slots.get_mut(cell.col..end) {
+                distribute_fixed_span(span_slots, available, span);
+            }
         }
         widths.clear();
         widths.extend(resolve_fixed_columns(slots, grid_avail));
@@ -432,9 +437,12 @@ pub(super) fn layout(
     };
 
     cell_width.clear();
-    for cell in input.cells {
-        cell_width.push(spanned_size(widths, &[], cell.col, cell.col_span, sx));
-    }
+    cell_width.extend(
+        input
+            .cells
+            .iter()
+            .map(|cell| spanned_size(widths, &[], cell.col, cell.col_span, sx)),
+    );
 
     // The heights of the rows, in the order of `layout_table`.
     rows.clear();
@@ -443,13 +451,19 @@ pub(super) fn layout(
     definite.resize(nrows, false);
     row_percent.clear();
     row_percent.resize(nrows, 0.0);
-    for (i, row) in input.rows.iter().enumerate() {
+    for (((row, percent), row_h), def) in input
+        .rows
+        .iter()
+        .zip(row_percent.iter_mut())
+        .zip(rows.iter_mut())
+        .zip(definite.iter_mut())
+    {
         let height = sizes.style(row.item).height;
-        if let LengthPctAuto::Percent(percent) = height {
-            row_percent[i] = percent.max(0.0);
+        if let LengthPctAuto::Percent(value) = height {
+            *percent = value.max(0.0);
         } else if let Some(h) = height.resolve(block_basis).filter(|v| v.is_finite()) {
-            rows[i] = rows[i].max(h.max(0.0));
-            definite[i] = true;
+            *row_h = row_h.max(h.max(0.0));
+            *def = true;
         }
     }
     natural.clear();
@@ -461,32 +475,55 @@ pub(super) fn layout(
     row_start.resize(nrows + 1, 0);
     for cell in input.cells {
         if cell.row < nrows {
-            row_start[cell.row + 1] += 1;
+            if let Some(slot) = row_start.get_mut(cell.row + 1) {
+                *slot += 1;
+            }
         }
     }
-    for r in 0..nrows {
-        row_start[r + 1] += row_start[r];
+    let mut running = 0usize;
+    for slot in row_start.iter_mut() {
+        running += *slot;
+        *slot = running;
     }
+    let total_cells = row_start.get(nrows).copied().unwrap_or(0);
     row_order.clear();
-    row_order.resize(row_start[nrows], 0);
+    row_order.resize(total_cells, 0);
     row_fill.clear();
-    row_fill.extend_from_slice(&row_start[..nrows]);
+    row_fill.extend(row_start.iter().take(nrows).copied());
     for (idx, cell) in input.cells.iter().enumerate() {
-        if cell.row < nrows {
-            row_order[row_fill[cell.row]] = idx;
-            row_fill[cell.row] += 1;
+        if let Some(fill) = row_fill.get_mut(cell.row) {
+            if let Some(order) = row_order.get_mut(*fill) {
+                *order = idx;
+                *fill += 1;
+            }
         }
     }
     for row_idx in 0..nrows {
-        for &idx in &row_order[row_start[row_idx]..row_start[row_idx + 1]] {
-            let cell = input.cells[idx];
-            let size = sizes.at(cell.item, cell_width[idx], None);
+        let (Some(&start), Some(&end)) = (row_start.get(row_idx), row_start.get(row_idx + 1))
+        else {
+            continue;
+        };
+        let Some(order) = row_order.get(start..end) else {
+            continue;
+        };
+        for &idx in order {
+            let Some(&cell) = input.cells.get(idx) else {
+                continue;
+            };
+            let width = cell_width.get(idx).copied().unwrap_or(0.0);
+            let size = sizes.at(cell.item, width, None);
             out.questions[1] += 1;
             let height = size.block.max(0.0);
-            natural[idx] = height;
-            first[idx] = size.first_baseline;
+            if let Some(slot) = natural.get_mut(idx) {
+                *slot = height;
+            }
+            if let Some(slot) = first.get_mut(idx) {
+                *slot = size.first_baseline;
+            }
             if cell.row_span == 1 {
-                rows[row_idx] = rows[row_idx].max(height);
+                if let Some(slot) = rows.get_mut(row_idx) {
+                    *slot = slot.max(height);
+                }
             }
         }
     }
@@ -496,8 +533,9 @@ pub(super) fn layout(
         }
         let cs = sizes.style(cell.item);
         if let LengthPctAuto::Percent(percent) = cs.height {
-            let slot = &mut row_percent[cell.row];
-            *slot = slot.max(percent);
+            if let Some(slot) = row_percent.get_mut(cell.row) {
+                *slot = slot.max(percent);
+            }
             continue;
         }
         let Some(h) = cs.height.resolve(block_basis).filter(|v| v.is_finite()) else {
@@ -512,8 +550,12 @@ pub(super) fn layout(
         } else {
             box_border_size(cs, h.max(0.0), inset)
         };
-        rows[cell.row] = rows[cell.row].max(border_box);
-        definite[cell.row] = true;
+        if let Some(slot) = rows.get_mut(cell.row) {
+            *slot = slot.max(border_box);
+        }
+        if let Some(slot) = definite.get_mut(cell.row) {
+            *slot = true;
+        }
     }
     for (idx, cell) in input.cells.iter().enumerate() {
         if cell.row_span <= 1 {
@@ -523,22 +565,28 @@ pub(super) fn layout(
         if row >= end {
             continue;
         }
-        let spanned = rows[row..end].iter().sum::<f32>() + sy * (end - row - 1) as f32;
-        if natural[idx] <= spanned {
+        let Some(natural_at) = natural.get(idx).copied() else {
+            continue;
+        };
+        let spanned = rows
+            .get(row..end)
+            .map_or(0.0, |span| span.iter().sum::<f32>())
+            + sy * (end - row - 1) as f32;
+        if natural_at <= spanned {
             continue;
         }
-        distribute_row_extra(
-            &mut rows[row..end],
-            &definite[row..end],
-            natural[idx] - spanned,
-        );
+        if let (Some(rows_span), Some(def_span)) =
+            (rows.get_mut(row..end), definite.get_mut(row..end))
+        {
+            distribute_row_extra(rows_span, def_span, natural_at - spanned);
+        }
     }
     // A row group with a height of its own shares the extra height out among its rows.
     let mut start = 0;
     while start < nrows {
-        let group = input.rows[start].group;
+        let group = input.rows.get(start).and_then(|row| row.group);
         let mut end = start + 1;
-        while end < nrows && input.rows[end].group == group {
+        while end < nrows && input.rows.get(end).and_then(|row| row.group) == group {
             end += 1;
         }
         if let Some(gid) = group {
@@ -548,13 +596,21 @@ pub(super) fn layout(
                 .resolve(block_basis)
                 .filter(|v| v.is_finite());
             if let Some(h) = h {
-                let spanned = rows[start..end].iter().sum::<f32>()
+                let spanned = rows
+                    .get(start..end)
+                    .map_or(0.0, |span| span.iter().sum::<f32>())
                     + sy * (end - start).saturating_sub(1) as f32;
                 if h > spanned + 1e-4 {
-                    distribute_row_extra(&mut rows[start..end], &definite[start..end], h - spanned);
+                    if let (Some(rows_span), Some(def_span)) =
+                        (rows.get_mut(start..end), definite.get_mut(start..end))
+                    {
+                        distribute_row_extra(rows_span, def_span, h - spanned);
+                    }
                 }
-                for slot in &mut definite[start..end] {
-                    *slot = true;
+                if let Some(def_span) = definite.get_mut(start..end) {
+                    for slot in def_span {
+                        *slot = true;
+                    }
                 }
             }
         }
@@ -615,7 +671,7 @@ pub(super) fn layout(
 
     let table_inline = specified_px(style.width);
     offsets.clear();
-    for row in input.rows {
+    offsets.extend(input.rows.iter().map(|row| {
         let group = row.group.map(|g| sizes.style(g));
         let (gx, gy) = group.map_or((0.0, 0.0), |s| {
             relative_offset_dir(s, table_inline, table_block, style.direction)
@@ -627,11 +683,11 @@ pub(super) fn layout(
             group_block,
             style.direction,
         );
-        offsets.push((gx + rx, gy + ry));
-    }
+        (gx + rx, gy + ry)
+    }));
 
     cell_rect.clear();
-    for (idx, cell) in input.cells.iter().enumerate() {
+    cell_rect.extend(input.cells.iter().enumerate().map(|(idx, cell)| {
         let (ox, oy) = offsets.get(cell.row).copied().unwrap_or((0.0, 0.0));
         let x = col_x.get(cell.col).copied().unwrap_or(grid_x) + ox;
         let y = row_y.get(cell.row).copied().unwrap_or(grid_top + sy) + oy;
@@ -639,34 +695,36 @@ pub(super) fn layout(
         let row_def = definite.get(cell.row).copied().unwrap_or(false);
         let explicit_h = !cs.height.is_auto();
         let spanned = spanned_size(rows, &[], cell.row, cell.row_span, sy);
+        let natural_at = natural.get(idx).copied().unwrap_or(0.0);
         let h = if row_def || !explicit_h || definite_width {
-            spanned.max(natural[idx])
+            spanned.max(natural_at)
         } else {
-            natural[idx]
+            natural_at
         };
         let row_block = input
             .rows
             .get(cell.row)
             .and_then(|row| specified_px(sizes.style(row.item).height));
-        let (rel_x, rel_y) = relative_offset_table(cs, Some(cell_width[idx]), row_block);
+        let width = cell_width.get(idx).copied().unwrap_or(0.0);
+        let (rel_x, rel_y) = relative_offset_table(cs, Some(width), row_block);
         let logical = LogicalRect {
             origin: LogicalPoint {
                 inline: x + rel_x,
                 block: y + rel_y,
             },
             size: LogicalSize {
-                inline: cell_width[idx],
+                inline: width,
                 block: h,
             },
         };
-        cell_rect.push(logical.to_physical(phys_table_size, style.writing_mode, style.direction));
-    }
+        logical.to_physical(phys_table_size, style.writing_mode, style.direction)
+    }));
 
     out.rects.clear();
     out.rects.resize(input.items, PhysicalRect::default());
     for (idx, cell) in input.cells.iter().enumerate() {
-        if cell.item < out.rects.len() {
-            out.rects[cell.item] = cell_rect[idx];
+        if let (Some(slot), Some(&rect)) = (out.rects.get_mut(cell.item), cell_rect.get(idx)) {
+            *slot = rect;
         }
     }
     let inline_end = col_x
@@ -677,13 +735,18 @@ pub(super) fn layout(
     let inline_width = (inline_end - grid_x).max(0.0);
     let mut i = 0;
     while i < nrows {
-        let group = input.rows[i].group;
+        let group = input.rows.get(i).and_then(|row| row.group);
         let mut end = i + 1;
-        while end < nrows && input.rows[end].group == group {
+        while end < nrows && input.rows.get(end).and_then(|row| row.group) == group {
             end += 1;
         }
-        let top = row_y[i];
-        let bottom = row_y[end - 1] + rows[end - 1];
+        let (Some(&top), Some(&last_y), Some(&last_h)) =
+            (row_y.get(i), row_y.get(end - 1), rows.get(end - 1))
+        else {
+            i = end;
+            continue;
+        };
+        let bottom = last_y + last_h;
         let offset = group.map_or((0.0, 0.0), |g| {
             relative_offset_dir(sizes.style(g), table_inline, table_block, style.direction)
         });
@@ -702,70 +765,92 @@ pub(super) fn layout(
         } else {
             PhysicalRect::default()
         };
-        for r in i..end {
-            let item = input.rows[r].item;
-            if item < out.rects.len() {
-                // `part_rects` takes the height of a row as the difference of its edges.
-                out.rects[item] = LogicalRect {
-                    origin: LogicalPoint {
-                        inline: grid_x + offsets[r].0,
-                        block: row_y[r] + offsets[r].1,
-                    },
-                    size: LogicalSize {
-                        inline: inline_width,
-                        block: ((row_y[r] + rows[r]) - row_y[r]).max(0.0),
-                    },
-                }
-                .to_physical(phys_table_size, style.writing_mode, style.direction);
+        if let Some(g) = group {
+            if let Some(slot) = out.rects.get_mut(g) {
+                *slot = group_rect;
             }
-            if let Some(g) = group {
-                if g < out.rects.len() {
-                    out.rects[g] = group_rect;
-                }
+        }
+        let Some(range_rows) = input.rows.get(i..end) else {
+            i = end;
+            continue;
+        };
+        for (r, row) in (i..end).zip(range_rows) {
+            let Some(slot) = out.rects.get_mut(row.item) else {
+                continue;
+            };
+            let (ox, oy) = offsets.get(r).copied().unwrap_or((0.0, 0.0));
+            let ry = row_y.get(r).copied().unwrap_or(0.0);
+            let rh = rows.get(r).copied().unwrap_or(0.0);
+            // `part_rects` takes the height of a row as the difference of its edges.
+            *slot = LogicalRect {
+                origin: LogicalPoint {
+                    inline: grid_x + ox,
+                    block: ry + oy,
+                },
+                size: LogicalSize {
+                    inline: inline_width,
+                    block: ((ry + rh) - ry).max(0.0),
+                },
             }
+            .to_physical(phys_table_size, style.writing_mode, style.direction);
         }
         i = end;
     }
     let grid_border_bottom = grid_border_top + grid_border_h;
     for (cap, rect) in input.captions.iter().zip(caption_rects.iter()) {
-        if cap.item < out.rects.len() {
+        if let Some(slot) = out.rects.get_mut(cap.item) {
             let mut rect = *rect;
             if cap.bottom {
                 rect.y += grid_border_bottom;
             }
-            out.rects[cap.item] = rect;
+            *slot = rect;
         }
     }
 
     // The baseline of the table comes from the first row that holds a cell.
     let mut table_baseline: Option<f32> = None;
     for r in 0..nrows {
-        if row_start[r] == row_start[r + 1] {
+        let (Some(&start), Some(&end)) = (row_start.get(r), row_start.get(r + 1)) else {
+            continue;
+        };
+        if start == end {
             continue;
         }
         let (mut row_baseline, mut has_baseline) = (0.0f32, false);
         let mut first_block: Option<f32> = None;
         let mut content_end: Option<f32> = None;
-        for &idx in &row_order[row_start[r]..row_start[r + 1]] {
-            let cell = input.cells[idx];
-            let block = cell_rect[idx].y;
+        let Some(order) = row_order.get(start..end) else {
+            continue;
+        };
+        for &idx in order {
+            let Some(&cell) = input.cells.get(idx) else {
+                continue;
+            };
+            let (Some(rect), Some(&natural_at), Some(&first_at)) =
+                (cell_rect.get(idx), natural.get(idx), first.get(idx))
+            else {
+                continue;
+            };
+            let block = rect.y;
             first_block = Some(first_block.map_or(block, |old| old.min(block)));
             let cs = sizes.style(cell.item);
             let p = padding_edges(cs, content_width);
             let b = cell_border(cs, collapsed, &cell_of(&cell));
             let cell_pb = cell_block_edges(p, b, style.writing_mode, style.direction);
-            let end = block + cell_rect[idx].height - p[2] - b[2];
+            let end = block + rect.height - p[2] - b[2];
             content_end = Some(content_end.map_or(end, |old: f32| old.max(end)));
             if baseline_aligned(cs.vertical_align) {
                 let baseline =
-                    first[idx].unwrap_or_else(|| (natural[idx] - (b[2] + p[2])).max(b[0] + p[0]));
+                    first_at.unwrap_or_else(|| (natural_at - (b[2] + p[2])).max(b[0] + p[0]));
                 row_baseline = row_baseline.max(baseline);
-                has_baseline |= first[idx].is_some() || natural[idx] > cell_pb + 1e-4;
+                has_baseline |= first_at.is_some() || natural_at > cell_pb + 1e-4;
             }
         }
         table_baseline = Some(match first_block {
             Some(first_block) if has_baseline => first_block + row_baseline,
-            _ => content_end.unwrap_or(row_y[r] + rows[r]),
+            _ => content_end.unwrap_or(
+                row_y.get(r).copied().unwrap_or(0.0) + rows.get(r).copied().unwrap_or(0.0),
+            ),
         });
         break;
     }
@@ -829,9 +914,15 @@ fn measure_columns(
             .unwrap_or(LengthPctAuto::Auto)
         {
             LengthPctAuto::Px(width) => {
-                columns.min[i] = width.max(0.0);
-                columns.max[i] = width.max(0.0);
-                columns.fixed[i] = true;
+                if let Some(min) = columns.min.get_mut(i) {
+                    *min = width.max(0.0);
+                }
+                if let Some(max) = columns.max.get_mut(i) {
+                    *max = width.max(0.0);
+                }
+                if let Some(fixed) = columns.fixed.get_mut(i) {
+                    *fixed = true;
+                }
             }
             LengthPctAuto::Percent(percent) => columns.ask_percent(i, percent),
             _ => {}
@@ -850,7 +941,9 @@ fn measure_columns(
         input.cells[*a].col_span.cmp(&input.cells[*b].col_span)
     });
     for &idx in singles.iter().chain(spanning.iter()) {
-        let cell = &input.cells[idx];
+        let Some(cell) = input.cells.get(idx) else {
+            continue;
+        };
         let cs = sizes.style(cell.item);
         let p = padding_edges(cs, 0.0);
         let b = cell_border(cs, collapsed, &cell_of(cell));
@@ -892,10 +985,16 @@ fn measure_columns(
         max = max.max(min);
         if cell.col_span == 1 {
             if cell.col < columns.min.len() {
-                columns.min[cell.col] = columns.min[cell.col].max(min);
-                columns.max[cell.col] = columns.max[cell.col].max(max);
+                if let (Some(min_slot), Some(max_slot)) =
+                    (columns.min.get_mut(cell.col), columns.max.get_mut(cell.col))
+                {
+                    *min_slot = min_slot.max(min);
+                    *max_slot = max_slot.max(max);
+                }
                 if width.is_some() {
-                    columns.fixed[cell.col] = true;
+                    if let Some(fixed) = columns.fixed.get_mut(cell.col) {
+                        *fixed = true;
+                    }
                 }
                 if let Some(percent) = percent {
                     columns.ask_percent(cell.col, percent);
@@ -1046,81 +1145,110 @@ impl TableParts {
         let structure = collect_structure(boxes, doc, table, false);
         let collapsed = (style.border_collapse() == BorderCollapse::Collapse)
             .then(|| Collapsed::build(boxes, doc, table, &structure));
-        let mut col_auto = Vec::with_capacity(structure.cols);
-        let mut col_fixed = Vec::with_capacity(structure.cols);
-        for i in 0..structure.cols {
-            col_auto.push(column_width(boxes, &structure, i, false));
-            let fixed = structure
-                .col_specs
-                .iter()
-                .filter(|(col, _)| *col == i)
-                .filter_map(|(_, id)| boxes.style(*id))
-                .map(|s| s.width)
-                .find(|w| {
-                    matches!(
-                        w,
-                        LengthPctAuto::Px(_)
-                            | LengthPctAuto::Percent(_)
-                            | LengthPctAuto::Calc { .. }
-                    )
+        let col_auto: Vec<LengthPctAuto> = (0..structure.cols)
+            .map(|i| column_width(boxes, &structure, i, false))
+            .collect();
+        let col_fixed: Vec<LengthPctAuto> = (0..structure.cols)
+            .map(|i| {
+                structure
+                    .col_specs
+                    .iter()
+                    .filter(|(col, _)| *col == i)
+                    .filter_map(|(_, id)| boxes.style(*id))
+                    .map(|s| s.width)
+                    .find(|w| {
+                        matches!(
+                            w,
+                            LengthPctAuto::Px(_)
+                                | LengthPctAuto::Percent(_)
+                                | LengthPctAuto::Calc { .. }
+                        )
+                    })
+                    .unwrap_or(LengthPctAuto::Auto)
+            })
+            .collect();
+        let cells: Vec<CellPart> = structure
+            .cells
+            .iter()
+            .enumerate()
+            .map(|(item, cell)| {
+                boxes.style(cell.box_id)?;
+                Some(CellPart {
+                    item,
+                    row: cell.row,
+                    col: cell.col,
+                    row_span: cell.row_span,
+                    col_span: cell.col_span,
                 })
-                .unwrap_or(LengthPctAuto::Auto);
-            col_fixed.push(fixed);
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut items: Vec<BoxId> = structure.cells.iter().map(|cell| cell.box_id).collect();
+        let mut kinds: Vec<Kind> = vec![Kind::Cell; items.len()];
+        if structure
+            .rows
+            .iter()
+            .any(|&(rid, _)| !rid.is_some_and(|id| boxes.style(id).is_some()))
+        {
+            return None;
         }
-        let mut items: Vec<BoxId> = Vec::new();
-        let mut kinds: Vec<Kind> = Vec::new();
-        let mut cells = Vec::with_capacity(structure.cells.len());
-        for cell in &structure.cells {
-            boxes.style(cell.box_id)?;
-            cells.push(CellPart {
-                item: items.len(),
-                row: cell.row,
-                col: cell.col,
-                row_span: cell.row_span,
-                col_span: cell.col_span,
-            });
-            items.push(cell.box_id);
-            kinds.push(Kind::Cell);
-        }
-        let mut rows = Vec::with_capacity(structure.rows.len());
+        let row_ids: Vec<BoxId> = structure.rows.iter().filter_map(|&(rid, _)| rid).collect();
         let mut groups: rustc_hash::FxHashMap<BoxId, usize> = rustc_hash::FxHashMap::default();
-        for &(rid, gid) in &structure.rows {
-            let rid = rid.filter(|id| boxes.style(*id).is_some())?;
-            let row_item = items.len();
-            items.push(rid);
-            kinds.push(Kind::Row);
-            let group = match gid.filter(|id| boxes.style(*id).is_some()) {
-                Some(gid) => {
-                    let next = items.len();
-                    let item = *groups.entry(gid).or_insert(next);
-                    if item == next {
-                        items.push(gid);
-                        kinds.push(Kind::Group);
+        let mut next = items.len();
+        let row_meta: Vec<(usize, Option<usize>, Option<BoxId>)> = structure
+            .rows
+            .iter()
+            .map(|&(_, gid)| {
+                let row_item = next;
+                next += 1;
+                let fresh = next;
+                let group = gid.filter(|id| boxes.style(*id).is_some()).and_then(|gid| {
+                    let item = *groups.entry(gid).or_insert(fresh);
+                    if item == fresh {
+                        next += 1;
+                        return Some((item, Some(gid)));
                     }
-                    Some(item)
+                    Some((item, None))
+                });
+                match group {
+                    Some((item, new)) => (row_item, Some(item), new),
+                    None => (row_item, None, None),
                 }
-                None => None,
-            };
-            rows.push(RowPart {
-                item: row_item,
-                group,
-            });
-        }
-        let mut captions = Vec::new();
+            })
+            .collect();
+        items.extend(
+            row_ids
+                .iter()
+                .zip(row_meta.iter())
+                .flat_map(|(&rid, &(_, _, new))| std::iter::once(rid).chain(new)),
+        );
+        kinds.extend(
+            row_meta.iter().flat_map(|&(_, _, new)| {
+                std::iter::once(Kind::Row).chain(new.map(|_| Kind::Group))
+            }),
+        );
+        let rows: Vec<RowPart> = row_meta
+            .iter()
+            .map(|&(item, group, _)| RowPart { item, group })
+            .collect();
         let sides = structure
             .top_caps
             .iter()
             .map(|id| (*id, false))
             .chain(structure.bottom_caps.iter().map(|id| (*id, true)));
-        for (id, bottom) in sides {
-            boxes.style(id)?;
-            captions.push(CaptionPart {
-                item: items.len(),
+        let caps: Vec<(BoxId, bool)> = sides
+            .map(|(id, bottom)| boxes.style(id).map(|_| (id, bottom)))
+            .collect::<Option<Vec<_>>>()?;
+        let base = items.len();
+        let captions: Vec<CaptionPart> = caps
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, bottom))| CaptionPart {
+                item: base + i,
                 bottom,
-            });
-            items.push(id);
-            kinds.push(Kind::Caption);
-        }
+            })
+            .collect();
+        items.extend(caps.iter().map(|&(id, _)| id));
+        kinds.extend(std::iter::repeat(Kind::Caption).take(caps.len()));
         let mut seen = rustc_hash::FxHashMap::default();
         for (counter, id) in preorder(boxes, table).enumerate() {
             seen.insert(id, counter);
@@ -1128,10 +1256,14 @@ impl TableParts {
         let mut cell_of = vec![usize::MAX; items.len()];
         let mut row_of = vec![usize::MAX; items.len()];
         for (index, cell) in cells.iter().enumerate() {
-            cell_of[cell.item] = index;
+            if let Some(slot) = cell_of.get_mut(cell.item) {
+                *slot = index;
+            }
         }
         for (index, row) in rows.iter().enumerate() {
-            row_of[row.item] = index;
+            if let Some(slot) = row_of.get_mut(row.item) {
+                *slot = index;
+            }
         }
         let order = items
             .iter()

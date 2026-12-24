@@ -455,8 +455,18 @@ impl Adapter for Scratch {
                 generation,
                 ..
             } = flex;
-            for (i, (&rect, slot)) in rects.iter().zip(spaces.iter_mut()).enumerate() {
-                let (inline, block) = self.constraint(&container, i);
+            let items_of = &self.items;
+            let stretches = &self.stretches;
+            let measured = &self.measured;
+            let placed = rects
+                .iter()
+                .zip(spaces.iter_mut())
+                .zip(items_of.iter())
+                .zip(stretches.iter())
+                .zip(measured.iter())
+                .enumerate();
+            for (i, ((((&rect, slot), item), &stretches), &measured)) in placed {
+                let (inline, block) = self.constraint(&container, item, stretches, measured);
                 let margins = self.margins.get(i).copied();
                 if !place_item(
                     items, cfg, slot, generation, i, inline, block, rect, margins,

@@ -86,11 +86,11 @@ pub(super) struct Space {
 
 #[derive(Default)]
 pub(super) struct Scratch {
-    items: Vec<Item>,
+    pub(super) items: Vec<Item>,
     lines: Vec<Line>,
-    measured: Vec<Option<ItemSize>>,
+    pub(super) measured: Vec<Option<ItemSize>>,
     tables: Vec<bool>,
-    stretches: Vec<bool>,
+    pub(super) stretches: Vec<bool>,
     aligns: Vec<AlignValue>,
     pub rects: Vec<PhysicalRect>,
     pub margins: Vec<PhysicalEdges>,
@@ -101,16 +101,21 @@ pub(super) struct Scratch {
 
 impl Scratch {
     /// Keep the exact content sizes. Subtracting edges from the rect can lose a bit.
-    pub(super) fn constraint(&self, container: &Container<'_>, i: usize) -> (f32, Option<f32>) {
-        let item = &self.items[i];
+    pub(super) fn constraint(
+        &self,
+        container: &Container<'_>,
+        item: &Item,
+        stretches: bool,
+        measured: Option<ItemSize>,
+    ) -> (f32, Option<f32>) {
         let (inline, height) = container.axes(item.target, item.cross);
         // A non-stretched row item keeps its natural layout. Giving it that same height
         // again would make percentages inside it definite for the first time.
         if container.row()
-            && !self.stretches[i]
+            && !stretches
             && item.cross_prop.is_none()
             && item.ratio.is_none()
-            && self.measured[i].is_some_and(|m| m.block == item.border_cross)
+            && measured.is_some_and(|m| m.block == item.border_cross)
         {
             return (inline, None);
         }
@@ -178,6 +183,7 @@ impl Container<'_> {
         }
     }
 
+    #[inline(never)]
     fn item(
         &self,
         i: usize,
@@ -569,23 +575,31 @@ impl Container<'_> {
             generation: _,
         } = scratch;
         positioned.clear();
-        items.clear();
         lines.clear();
-        measured.clear();
-        tables.clear();
-        stretches.clear();
-        aligns.clear();
         rects.clear();
+        rects.resize(count, PhysicalRect::default());
         margins.clear();
+        margins.resize(count, PhysicalEdges::default());
+        measured.clear();
         measured.resize(count, None);
-        for (i, size) in measured.iter_mut().enumerate() {
-            let info = sizes.info(i);
-            tables.push(info.table);
-            let item = self.item(i, sizes, info, size)?;
-            stretches.push(stretch(&item, style));
-            aligns.push(effective_align(item.align_self, style.align_items()));
-            items.push(item);
-        }
+        let built: Vec<(Item, bool, bool, AlignValue)> = (0..count)
+            .zip(measured.iter_mut())
+            .map(|(i, size)| {
+                let info = sizes.info(i);
+                let item = self.item(i, &mut *sizes, info, size)?;
+                let stretches = stretch(&item, style);
+                let aligns = effective_align(item.align_self, style.align_items());
+                Ok((item, info.table, stretches, aligns))
+            })
+            .collect::<Result<Vec<_>, Refusal>>()?;
+        tables.clear();
+        tables.extend(built.iter().map(|(_, table, _, _)| *table));
+        stretches.clear();
+        stretches.extend(built.iter().map(|(_, _, stretches, _)| *stretches));
+        aligns.clear();
+        aligns.extend(built.iter().map(|(_, _, _, aligns)| *aligns));
+        items.clear();
+        items.extend(built.into_iter().map(|(item, _, _, _)| item));
         let (gap, cross_gap) = self.axes(
             style.column_gap().resolve(self.inline).max(0.0),
             style.row_gap().resolve(self.block.unwrap_or(0.0)).max(0.0),
@@ -686,27 +700,42 @@ impl Container<'_> {
         };
         let mut fallback = None;
         for line in lines {
-            let gaps = gap * (line.end - line.start).saturating_sub(1) as f32;
-            let used_main = (line.start..line.end)
-                .map(|i| items[i].border_main + margin_sum(items[i].main_margin))
+            let range = line.start..line.end;
+            let (Some(line_items), Some(line_aligns), Some(line_stretches), Some(line_measured)) = (
+                items.get_mut(range.clone()),
+                aligns.get(range.clone()),
+                stretches.get(range.clone()),
+                measured.get_mut(range.clone()),
+            ) else {
+                continue;
+            };
+            let gaps = gap * range.len().saturating_sub(1) as f32;
+            let used_main = line_items
+                .iter()
+                .map(|item| item.border_main + margin_sum(item.main_margin))
                 .sum::<f32>()
                 + gaps;
             let free_main = line.main_size - used_main;
-            let auto_main: usize = (line.start..line.end)
-                .map(|i| items[i].main_margin.iter().filter(|m| m.is_none()).count())
+            let auto_main: usize = line_items
+                .iter()
+                .map(|item| item.main_margin.iter().filter(|m| m.is_none()).count())
                 .sum();
             let share_main = if auto_main > 0 && free_main > 0.0 {
                 free_main / auto_main as f32
             } else {
                 0.0
             };
-            for i in line.start..line.end {
-                let item = &mut items[i];
-                let align = aligns[i];
-                if stretches[i] {
+            let zipped = line_items
+                .iter_mut()
+                .zip(line_aligns)
+                .zip(line_stretches)
+                .zip(line_measured.iter_mut());
+            for (offset, (((item, &align), &stretches), measured)) in zipped.enumerate() {
+                let i = line.start + offset;
+                if stretches {
                     let row = self.row();
                     let keeps =
-                        row && measured[i].is_some_and(|m| {
+                        row && (*measured).is_some_and(|m| {
                             m.block == item.border_cross
                                 && m.block + margin_sum(item.cross_margin) == line.cross
                         }) && !sizes.notices_height(i, true);
@@ -716,7 +745,7 @@ impl Container<'_> {
                         item.cross = clamp_size(content, item.min_cross, item.max_cross);
                         item.border_cross = item.cross + item.cross_pb;
                         if row {
-                            measured[i] = None;
+                            *measured = None;
                         }
                     }
                 }
@@ -738,7 +767,9 @@ impl Container<'_> {
                     auto_cross,
                     cross_start,
                 );
-                rects.push(rect);
+                if let Some(slot) = rects.get_mut(i) {
+                    *slot = rect;
+                }
                 let main_start = item.main_margin[0].unwrap_or(share_main);
                 let main_end = item.main_margin[1].unwrap_or(share_main);
                 let cross_end = item.cross_margin[1].unwrap_or(share_cross);
@@ -757,15 +788,15 @@ impl Container<'_> {
                 } else {
                     (cross_l, main_l)
                 };
-                margins.push(
-                    LogicalEdges {
+                if let Some(slot) = margins.get_mut(i) {
+                    *slot = LogicalEdges {
                         inline_start: inline_m[0],
                         inline_end: inline_m[1],
                         block_start: block_m[0],
                         block_end: block_m[1],
                     }
-                    .to_physical(self.style.writing_mode, self.style.direction),
-                );
+                    .to_physical(self.style.writing_mode, self.style.direction);
+                }
                 let first = self.row()
                     && line.start == 0
                     && align == AlignValue::Baseline
@@ -778,7 +809,7 @@ impl Container<'_> {
                         || item.main_definite
                         || (item.target - item.base).abs() > EPS;
                     let m =
-                        measured[i].unwrap_or_else(|| sizes.at(i, inline, given.then_some(height)));
+                        (*measured).unwrap_or_else(|| sizes.at(i, inline, given.then_some(height)));
                     let base = rect.y + m.first.unwrap_or(rect.height);
                     fallback.get_or_insert(base);
                     if first {
@@ -788,9 +819,7 @@ impl Container<'_> {
                 }
             }
         }
-        for i in count..total {
-            positioned.push(self.static_position(i, block, sizes));
-        }
+        positioned.extend((count..total).map(|i| self.static_position(i, block, &mut *sizes)));
         result.first = result.first.or(fallback);
         Ok(result)
     }
@@ -803,8 +832,14 @@ impl Container<'_> {
         measured: &mut [Option<ItemSize>],
         sizes: &mut impl ItemSizes,
     ) {
-        for i in line.start..line.end {
-            let item = &mut items[i];
+        let range = line.start..line.end;
+        let (Some(items), Some(measured)) = (
+            items.get_mut(range.clone()),
+            measured.get_mut(range.clone()),
+        ) else {
+            return;
+        };
+        for (i, (item, measured)) in range.zip(items.iter_mut().zip(measured.iter_mut())) {
             let width = match (item.cross_prop, item.ratio) {
                 (Some(width), _) => width,
                 (_, Some(ratio)) => item.target * ratio,
@@ -815,7 +850,7 @@ impl Container<'_> {
             line.cross = line
                 .cross
                 .max(item.border_cross + margin_sum(item.cross_margin));
-            let Some(m) = measured[i] else {
+            let Some(m) = *measured else {
                 continue;
             };
             let given =
@@ -830,7 +865,7 @@ impl Container<'_> {
                 || self.style.flex_wrap() != FlexWrap::NoWrap
                 || item.cross != item.cross_pre
             {
-                measured[i] = None;
+                *measured = None;
             }
         }
     }
@@ -847,14 +882,27 @@ impl Container<'_> {
         aligns: &[AlignValue],
     ) {
         let mut descent = [f32::NEG_INFINITY; 2];
-        for i in line.start..line.end {
-            let item = &mut items[i];
-            let align = aligns[i];
-            let stretches = stretches[i];
+        let range = line.start..line.end;
+        let (Some(items), Some(measured), Some(tables), Some(stretches), Some(aligns)) = (
+            items.get_mut(range.clone()),
+            measured.get_mut(range.clone()),
+            tables.get(range.clone()),
+            stretches.get(range.clone()),
+            aligns.get(range.clone()),
+        ) else {
+            return;
+        };
+        let zipped = items
+            .iter_mut()
+            .zip(measured.iter_mut())
+            .zip(tables)
+            .zip(stretches)
+            .zip(aligns);
+        for (i, ((((item, measured), &table), &stretches), &align)) in range.zip(zipped) {
             let known = self
                 .block
                 .filter(|_| stretches && self.style.flex_wrap() == FlexWrap::NoWrap);
-            let floor = tables[i]
+            let floor = table
                 && item.ratio.is_none()
                 && (stretches || {
                     let own = sizes.style(i);
@@ -864,7 +912,7 @@ impl Container<'_> {
                 let size = sizes.at(i, item.target, None);
                 item.min_cross = item.min_cross.max(size.block - item.cross_pb);
                 if item.cross_prop.is_none() && known.is_none() {
-                    measured[i] = Some(size);
+                    *measured = Some(size);
                 }
             }
             let cross = if let Some(value) = item.cross_prop {
@@ -874,13 +922,13 @@ impl Container<'_> {
             } else if let Some(height) = known {
                 (height - item.cross_pb - margin_sum(item.cross_margin)).max(0.0)
             } else {
-                let size = measured[i].get_or_insert_with(|| sizes.at(i, item.target, None));
+                let size = measured.get_or_insert_with(|| sizes.at(i, item.target, None));
                 (size.block - item.cross_pb).max(0.0)
             };
             item.cross = clamp_size(cross, item.min_cross, item.max_cross);
             item.border_cross = item.cross + item.cross_pb;
             if stretches && item.cross == cross {
-                if let Some(m) = measured[i] {
+                if let Some(m) = *measured {
                     item.border_cross = m.block;
                 }
             }
@@ -889,7 +937,7 @@ impl Container<'_> {
             if !aligns_by_baseline(item, align) {
                 continue;
             }
-            let m = measured[i].get_or_insert_with(|| sizes.at(i, item.target, Some(item.cross)));
+            let m = measured.get_or_insert_with(|| sizes.at(i, item.target, Some(item.cross)));
             let last = align == AlignValue::LastBaseline;
             let (raw, base, maximum, has) = if last {
                 (
@@ -925,6 +973,7 @@ impl Container<'_> {
             .max(line.last_baseline + descent[1]);
     }
 
+    #[inline(never)]
     fn place(
         &self,
         line: &Line,

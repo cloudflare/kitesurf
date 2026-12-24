@@ -56,7 +56,10 @@ pub(super) trait ItemSizes {
         self.kind(item) == BoxKind::Replaced
     }
     fn is_table(&self, item: usize) -> bool {
-        matches!(self.kind(item), BoxKind::Table | BoxKind::AnonymousTableWrapper)
+        matches!(
+            self.kind(item),
+            BoxKind::Table | BoxKind::AnonymousTableWrapper
+        )
     }
     fn is_grid(&self, item: usize) -> bool {
         self.kind(item) == BoxKind::Grid
@@ -68,7 +71,11 @@ pub(super) trait ItemSizes {
     fn intrinsic(&mut self, item: usize, block: Option<f32>) -> (f32, f32);
     /// Widest content max-content of a table item, when the caller can measure it.
     fn table_widest(&mut self, item: usize, block: Option<f32>) -> Option<f32> {
-        if self.is_table(item) { Some(self.intrinsic(item, block).1) } else { None }
+        if self.is_table(item) {
+            Some(self.intrinsic(item, block).1)
+        } else {
+            None
+        }
     }
     /// Layout at a content inline size, grid area, content block size and whether it is definite.
     fn at(
@@ -384,10 +391,17 @@ fn fill_group(table: &mut Vec<[f32; 4]>, line: usize, side: usize, a: f32, b: f3
     if table.len() <= line {
         table.resize(line + 1, [NO_BASE; 4]);
     }
-    let slot = &mut table[line];
+    let Some(slot) = table.get_mut(line) else {
+        return;
+    };
     let off = side * 2;
-    slot[off] = slot[off].max(a);
-    slot[off + 1] = slot[off + 1].max(b);
+    if let Some(pair) = slot
+        .get_mut(off..)
+        .and_then(|rest| rest.first_chunk_mut::<2>())
+    {
+        pair[0] = pair[0].max(a);
+        pair[1] = pair[1].max(b);
+    }
 }
 
 fn merge_base(table: &mut [[f32; 2]], line: usize, side: usize, value: f32) {
@@ -1044,7 +1058,12 @@ impl Grid {
         ctracks: &[Track],
     ) {
         let (mode, dir) = (st.mode, st.dir);
-        for n in 0..self.items.len() {
+        for (n, (item, base)) in self
+            .items
+            .iter_mut()
+            .zip(self.bases.iter().copied())
+            .enumerate()
+        {
             let c = q.style(n);
             let inline_value = axis_value(c, mode, Axis::Columns);
             let preferred = inline_value
@@ -1052,11 +1071,12 @@ impl Grid {
                 .filter(|v| v.is_finite())
                 .is_some();
             let fixed_tracks = {
-                let i = &self.items[n];
-                let columns = covered(ctracks, i.x, i.x.saturating_add(i.col.span));
+                let columns = covered(ctracks, item.x, item.x.saturating_add(item.col.span));
                 !columns.is_empty()
-                    && ctracks[columns].iter().all(|t| {
-                        matches!(t.min, Sizing::Fixed(_)) && matches!(t.max, Sizing::Fixed(_))
+                    && ctracks.get(columns).is_some_and(|tracks| {
+                        tracks.iter().all(|t| {
+                            matches!(t.min, Sizing::Fixed(_)) && matches!(t.max, Sizing::Fixed(_))
+                        })
                     })
             };
             let (ja, _, _, _) = align_of(c, s);
@@ -1066,7 +1086,6 @@ impl Grid {
             let uses_fit = c.width.is_auto() && !stretch_fills;
             let needs = !preferred && (!fixed_tracks || uses_fit);
             let table = q.is_table(n);
-            let base = self.bases[n];
             let (min_content, max_content) = if table || needs {
                 q.intrinsic(n, base)
             } else {
@@ -1074,7 +1093,7 @@ impl Grid {
             };
             let widest = if table { q.table_widest(n, base) } else { None };
             let c = q.style(n);
-            self.items[n].contribution =
+            item.contribution =
                 contribution(c, min_content, max_content, base, mode, dir, table, widest);
         }
     }
@@ -1110,10 +1129,8 @@ impl Grid {
         dir: Direction,
     ) {
         let mut used = false;
-        for n in 0..self.items.len() {
-            let Some((line, end, base, rest)) =
-                inline_group(&self.items[n], q.style(n), s, mode, dir)
-            else {
+        for (n, item) in self.items.iter().enumerate() {
+            let Some((line, end, base, rest)) = inline_group(item, q.style(n), s, mode, dir) else {
                 continue;
             };
             if !used {
@@ -1125,14 +1142,17 @@ impl Grid {
         if !used {
             return;
         }
-        for n in 0..self.items.len() {
-            let Some((line, end, _, _)) = inline_group(&self.items[n], q.style(n), s, mode, dir)
-            else {
+        for (n, item) in self.items.iter_mut().enumerate() {
+            let Some((line, end, _, _)) = inline_group(item, q.style(n), s, mode, dir) else {
                 continue;
             };
-            let slot = self.col_groups[line];
+            let Some(slot) = self.col_groups.get(line) else {
+                continue;
+            };
             let off = usize::from(end) * 2;
-            self.items[n].contribution.baseline_i = slot[off] + slot[off + 1];
+            if let Some(pair) = slot.get(off..).and_then(|rest| rest.first_chunk::<2>()) {
+                item.contribution.baseline_i = pair[0] + pair[1];
+            }
         }
     }
 
@@ -1252,12 +1272,18 @@ impl Grid {
     ) -> Result<bool, Refusal> {
         let (mode, dir) = (st.mode, st.dir);
         let mut row_used = false;
-        for n in 0..self.items.len() {
-            let aw = span_size(&st.cols, self.items[n].x, self.items[n].col.span, st.cg);
+        let Grid {
+            items,
+            trials,
+            row_groups,
+            ..
+        } = self;
+        for (n, (item, trial)) in items.iter_mut().zip(trials.iter_mut()).enumerate() {
+            let aw = span_size(&st.cols, item.x, item.col.span, st.cg);
             let prepared = {
                 let c = q.style(n);
                 let (_, _, aa, _) = align_of(c, s);
-                let row_fixed = rows_are_fixed(&self.items[n], rtracks);
+                let row_fixed = rows_are_fixed(item, rtracks);
                 let is_cyclic = axis_value(c, mode, Axis::Rows).has_percentage() && !row_fixed;
                 let aligned =
                     !is_cyclic && matches!(aa, AlignValue::Baseline | AlignValue::LastBaseline);
@@ -1273,7 +1299,7 @@ impl Grid {
                 } else {
                     let m = logical_margins(c.margin, Some(aw), mode, dir);
                     let (ii, ib, _ml, _mr, mt, mb) = item_edges(c, Some(aw), mode, dir);
-                    let content_inline = item_inline_width(c, &self.items[n], s, aw, ii, &m, mode);
+                    let content_inline = item_inline_width(c, item, s, aw, ii, &m, mode);
                     let min_b = resolve_non_pct(axis_min(c, mode, Axis::Rows))
                         .map(|v| content_size(c, v.max(0.0), ib))
                         .unwrap_or(0.0)
@@ -1293,13 +1319,13 @@ impl Grid {
                 .ok_or(Refusal::Missing)?;
             let content_h = (size.block - ib).max(0.0);
             let outer = content_h.max(min_b).min(max_b) + ib + mt + mb;
-            self.trials[n] = Some(TrialInfo {
+            *trial = Some(TrialInfo {
                 inline: content_inline,
                 area_inline: aw,
                 outer,
                 size,
             });
-            let contrib = &mut self.items[n].contribution;
+            let contrib = &mut item.contribution;
             contrib.min_b = contrib.min_b.max(outer);
             contrib.max_b = contrib.max_b.max(outer);
             contrib.natural_b = Some(outer);
@@ -1307,24 +1333,18 @@ impl Grid {
                 let last = aa == AlignValue::LastBaseline;
                 let base = if last { size.last } else { size.first };
                 let from_margin = m.block_start.unwrap_or(0.0) + base;
-                let own_outer = outer - self.items[n].frame_b;
+                let own_outer = outer - item.frame_b;
                 let descent = (own_outer - from_margin).max(0.0);
                 let row = if last {
-                    self.items[n].y + self.items[n].row.span.max(1) - 1
+                    item.y + item.row.span.max(1) - 1
                 } else {
-                    self.items[n].y
+                    item.y
                 };
                 if !row_used {
-                    self.row_groups.clear();
+                    row_groups.clear();
                     row_used = true;
                 }
-                fill_group(
-                    &mut self.row_groups,
-                    row,
-                    usize::from(last),
-                    from_margin,
-                    descent,
-                );
+                fill_group(row_groups, row, usize::from(last), from_margin, descent);
             }
         }
         Ok(row_used)
@@ -1338,8 +1358,8 @@ impl Grid {
         q: &mut impl ItemSizes,
         rtracks: &[Track],
     ) {
-        for n in 0..self.items.len() {
-            if self.trials[n].is_none() {
+        for (n, (item, trial)) in self.items.iter_mut().zip(self.trials.iter()).enumerate() {
+            if trial.is_none() {
                 continue;
             }
             let c = q.style(n);
@@ -1348,20 +1368,25 @@ impl Grid {
                 continue;
             }
             let is_cyclic = axis_value(c, st.mode, Axis::Rows).has_percentage()
-                && !rows_are_fixed(&self.items[n], rtracks);
+                && !rows_are_fixed(item, rtracks);
             if is_cyclic {
                 continue;
             }
             let last = aa == AlignValue::LastBaseline;
             let row = if last {
-                self.items[n].y + self.items[n].row.span.max(1) - 1
+                item.y + item.row.span.max(1) - 1
             } else {
-                self.items[n].y
+                item.y
             };
-            let slot = self.row_groups[row];
+            let Some(slot) = self.row_groups.get(row) else {
+                continue;
+            };
             let off = usize::from(last) * 2;
-            let required = slot[off] + slot[off + 1];
-            let contrib = &mut self.items[n].contribution;
+            let Some(pair) = slot.get(off..).and_then(|rest| rest.first_chunk::<2>()) else {
+                continue;
+            };
+            let required = pair[0] + pair[1];
+            let contrib = &mut item.contribution;
             contrib.min_b = contrib.min_b.max(required);
             contrib.max_b = contrib.max_b.max(required);
         }
@@ -1397,10 +1422,14 @@ impl Grid {
             st.mode,
             st.dir,
         );
-        for n in 0..self.items.len() {
-            let laid = self.align_item(st, s, &mut *q, n)?;
-            self.laid.push(laid);
-        }
+        let laid: Vec<Laid> = self
+            .items
+            .iter()
+            .zip(self.trials.iter())
+            .enumerate()
+            .map(|(n, (item, trial))| self.align_item(st, s, &mut *q, n, item, *trial))
+            .collect::<Result<Vec<_>, Refusal>>()?;
+        self.laid.extend(laid);
         Ok(())
     }
 
@@ -1410,8 +1439,9 @@ impl Grid {
         s: &BoxStyle,
         q: &mut impl ItemSizes,
         n: usize,
+        item: &Item,
+        trial: Option<TrialInfo>,
     ) -> Result<Laid, Refusal> {
-        let item = &self.items[n];
         let (ix, ispan, iy, rspan) = (item.x, item.col.span, item.y, item.row.span);
         let (ax, aw) = area_span(&st.cols, &st.xs, ix, ispan, st.cg);
         let (ay, ah) = area_span(&st.rows, &st.ys, iy, rspan, st.final_gap_r);
@@ -1441,7 +1471,7 @@ impl Grid {
         let stretched_block = b.bh.is_none() && aa == AlignValue::Stretch && b.bc == 0 && b.auto_b;
         let height_definite = b.bh.is_some() || stretched_block;
         let kept = if b.auto_b && !q.reads_height(n) {
-            self.trials[n]
+            trial
                 .filter(|t| {
                     t.inline == wi && t.area_inline == aw && (!stretched_block || t.outer == ah)
                 })

@@ -697,11 +697,10 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             }
             if matches!(display, DisplayMode::Inline | DisplayMode::Contents) {
                 let flat = self.styles.get(style_id).flat;
-                let mut child = flat::first_child(self.doc, node, flat);
-                while let Some(c) = child {
-                    child = flat::after(self.doc, node, c, flat);
-                    stack.push(c);
-                }
+                stack.extend(std::iter::successors(
+                    flat::first_child(self.doc, node, flat),
+                    |&child| flat::after(self.doc, node, child, flat),
+                ));
             }
         }
         Ok(())
@@ -745,24 +744,14 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 if matches!(display, DisplayMode::InlineBlock | DisplayMode::InlineFlex) {
                     continue;
                 }
-                if display == DisplayMode::Contents {
-                    let flat = self.styles.get(style_id).flat;
-                    let mut next = flat::first_child(self.doc, current, flat);
-                    while let Some(child) = next {
-                        next = flat::after(self.doc, current, child, flat);
-                        stack.push(child);
-                    }
-                    continue;
-                }
-                if display != DisplayMode::Inline {
+                if !matches!(display, DisplayMode::Contents | DisplayMode::Inline) {
                     return Err(Reason::Unsupported);
                 }
                 let flat = self.styles.get(style_id).flat;
-                let mut next = flat::first_child(self.doc, current, flat);
-                while let Some(child) = next {
-                    next = flat::after(self.doc, current, child, flat);
-                    stack.push(child);
-                }
+                stack.extend(std::iter::successors(
+                    flat::first_child(self.doc, current, flat),
+                    |&child| flat::after(self.doc, current, child, flat),
+                ));
             }
             Ok(())
         })();
@@ -1314,12 +1303,13 @@ fn special_reason(el: &wave_dom::element::ElementData) -> Reason {
 
 fn push_flat_children(doc: &Document, node: NodeId, flat: bool, out: &mut Vec<NodeId>) {
     let start = out.len();
-    let mut next = flat::first_child(doc, node, flat);
-    while let Some(child) = next {
-        next = flat::after(doc, node, child, flat);
-        out.push(child);
+    out.extend(std::iter::successors(
+        flat::first_child(doc, node, flat),
+        |&child| flat::after(doc, node, child, flat),
+    ));
+    if let Some(tail) = out.get_mut(start..) {
+        tail.reverse();
     }
-    out[start..].reverse();
 }
 
 fn is_collapsible_ws(text: &str, style: &BoxStyle) -> bool {
