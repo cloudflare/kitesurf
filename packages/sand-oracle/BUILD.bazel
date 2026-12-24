@@ -12,6 +12,7 @@ _DEPS = [
     "//packages/wave-dom:wave_dom",
     "//packages/wave-layout:wave_layout",
     "//packages/wave-paint:wave_paint",
+    "@crates//:flate2",
     "@crates//:rustc-hash",
     "@crates//:stylo",
     "@crates//:stylo_dom",

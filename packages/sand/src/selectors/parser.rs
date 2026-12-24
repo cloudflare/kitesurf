@@ -85,6 +85,11 @@ fn split_commas(src: &str) -> Vec<&str> {
                     parts.push(&src[start..index]);
                     start = index + 1;
                 }
+                b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                    let rest = &src[index + 2..];
+                    index += 2 + rest.find("*/").map_or(rest.len(), |at| at + 2);
+                    continue;
+                }
                 _ => {}
             },
         }
@@ -120,10 +125,22 @@ impl<'a> Parser<'a> {
 
     fn skip_ws(&mut self) -> bool {
         let start = self.pos;
-        while self.peek().is_some_and(|byte| byte.is_ascii_whitespace()) {
-            self.pos += 1;
+        loop {
+            while self.peek().is_some_and(|byte| byte.is_ascii_whitespace()) {
+                self.pos += 1;
+            }
+            if self.peek() != Some(b'/') || self.peek_at(1) != Some(b'*') {
+                break;
+            }
+            self.skip_comment();
         }
         self.pos != start
+    }
+
+    fn skip_comment(&mut self) {
+        self.pos += 2;
+        let rest = self.src.get(self.pos..).unwrap_or("");
+        self.pos += rest.find("*/").map_or(rest.len(), |at| at + 2);
     }
 
     fn take_paren(&mut self) -> R<&'a str> {
@@ -160,21 +177,47 @@ impl<'a> Parser<'a> {
         if !is_ident_start(first) {
             return Err(UnexpectedToken);
         }
-        let mut out = String::new();
+        let start = self.pos;
+        self.scan_ident();
+        let raw = self.src.get(start..self.pos).ok_or(UnexpectedEnd)?;
+        Ok(crate::syntax::unescape_css(raw).into_owned())
+    }
+
+    fn scan_ident(&mut self) {
         while let Some(ch) = self.peek_char() {
-            if ch != '\\' && !is_ident_continue(ch) {
+            if ch == '\\' {
+                self.pos += 1;
+                self.scan_escape();
+            } else if is_ident_continue(ch) {
+                self.pos += ch.len_utf8();
+            } else {
                 break;
             }
-            let next = if ch == '\\' {
-                self.pos += 1;
-                self.peek_char().ok_or(UnexpectedEnd)?
-            } else {
-                ch
-            };
-            out.push(next);
-            self.pos += next.len_utf8();
         }
-        Ok(out)
+    }
+
+    fn scan_escape(&mut self) {
+        let Some(next) = self.peek_char() else {
+            return;
+        };
+        if !next.is_ascii_hexdigit() {
+            self.pos += next.len_utf8();
+            if next == '\r' && self.peek() == Some(b'\n') {
+                self.pos += 1;
+            }
+            return;
+        }
+        let mut digits = 0;
+        while digits < 6 && self.peek().is_some_and(|byte| byte.is_ascii_hexdigit()) {
+            self.pos += 1;
+            digits += 1;
+        }
+        if self.peek().is_some_and(|byte| byte.is_ascii_whitespace()) {
+            self.pos += 1;
+            if self.src.as_bytes().get(self.pos - 1) == Some(&b'\r') && self.peek() == Some(b'\n') {
+                self.pos += 1;
+            }
+        }
     }
 
     fn parse_string(&mut self) -> R<String> {

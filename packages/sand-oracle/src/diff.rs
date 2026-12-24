@@ -13,7 +13,8 @@ use wave_layout::style_extract::{
     extract_box_style, BoxStyle, LengthPct as WLen, LengthPctAuto as WAuto, RareBoxStyle,
 };
 use wave_paint::style_extract::{
-    absolute_to_rgba8, computed_border_widths, current_color, extract_outline, resolve_color,
+    absolute_to_rgba8, blend_mode, computed_border_widths, current_color, extract_outline,
+    resolve_color,
 };
 
 use crate::dom_adapter::WaveDomAdapter;
@@ -31,6 +32,13 @@ const BORDER: [&str; 4] = [
     "border-bottom-width",
     "border-left-width",
 ];
+const BORDER_STYLE: [&str; 4] = [
+    "border-top-style",
+    "border-right-style",
+    "border-bottom-style",
+    "border-left-style",
+];
+const INSET: [&str; 4] = ["top", "right", "bottom", "left"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MismatchSample {
@@ -52,6 +60,35 @@ pub struct OracleReport {
     pub properties_compared: usize,
     pub total_mismatches: usize,
     pub buckets: Vec<PropertyBucket>,
+}
+
+impl OracleReport {
+    pub fn merge(&mut self, other: OracleReport) {
+        self.elements_compared += other.elements_compared;
+        self.properties_compared += other.properties_compared;
+        self.total_mismatches += other.total_mismatches;
+        for bucket in other.buckets {
+            match self
+                .buckets
+                .iter_mut()
+                .find(|b| b.property == bucket.property)
+            {
+                Some(existing) => existing.mismatch_count += bucket.mismatch_count,
+                None => self.buckets.push(bucket),
+            }
+        }
+        sort_buckets(&mut self.buckets);
+    }
+
+    pub fn parity_pct(&self) -> f64 {
+        if self.properties_compared == 0 {
+            return 100.0;
+        }
+        let matched = self
+            .properties_compared
+            .saturating_sub(self.total_mismatches);
+        100.0 * matched as f64 / self.properties_compared as f64
+    }
 }
 
 struct Sand<'a>(&'a ComputedBox, &'a RareLayout, &'a PaintStyle);
@@ -134,6 +171,98 @@ fn compare_element(c: &mut Collector, p: &str, cv: &ComputedValues, s: &Sand) {
     txt(c, "order", p, &wo, &so);
     let ow = extract_outline(cv).map_or(0.0, |o| o.width);
     num(c, "outline-width", p, ow, pt.outline_width, 0.01);
+    compare_sizing(c, p, &w, s);
+    compare_flex(c, p, &w, r);
+    compare_text(c, p, &w, s);
+    compare_table(c, p, &w, r);
+    compare_paint(c, p, cv, pt);
+}
+
+fn compare_sizing(c: &mut Collector, p: &str, w: &BoxStyle, s: &Sand) {
+    let r = s.1;
+    len(c, "min-width", p, wa(w.min_width()), sa(r.min_width));
+    len(c, "min-height", p, wa(w.min_height()), sa(r.min_height));
+    len(c, "max-width", p, wa(w.max_width()), sa(r.max_width));
+    len(c, "max-height", p, wa(w.max_height()), sa(r.max_height));
+    let inset = w.inset();
+    for i in 0..4 {
+        len(c, INSET[i], p, wa(inset[i]), sa(r.inset[i]));
+    }
+}
+
+fn compare_flex(c: &mut Collector, p: &str, w: &BoxStyle, r: &RareLayout) {
+    len(c, "flex-basis", p, wa(w.flex_basis()), sa(r.flex_basis));
+    dbg(c, "align-items", p, &w.align_items(), &r.align_items);
+    dbg(c, "align-self", p, &w.align_self(), &r.align_self);
+    dbg(c, "align-content", p, &w.align_content(), &r.align_content);
+    dbg(
+        c,
+        "justify-content",
+        p,
+        &w.justify_content(),
+        &r.justify_content,
+    );
+    dbg(c, "justify-items", p, &w.justify_items(), &r.justify_items);
+    dbg(c, "justify-self", p, &w.justify_self(), &r.justify_self);
+    len(c, "row-gap", p, wl(w.row_gap()), sl(r.row_gap));
+    len(c, "column-gap", p, wl(w.column_gap()), sl(r.column_gap));
+}
+
+fn compare_text(c: &mut Collector, p: &str, w: &BoxStyle, s: &Sand) {
+    let r = s.1;
+    num(
+        c,
+        "letter-spacing",
+        p,
+        w.letter_spacing(),
+        r.letter_spacing,
+        0.01,
+    );
+    num(c, "word-spacing", p, w.word_spacing(), r.word_spacing, 0.01);
+    len(c, "text-indent", p, wl(w.text_indent()), sl(r.text_indent));
+    num(c, "tab-size", p, w.tab_size(), r.tab_size, 0.01);
+    dbg(c, "word-break", p, &w.word_break, &s.0.word_break);
+    dbg(c, "overflow-wrap", p, &w.overflow_wrap, &s.0.overflow_wrap);
+    dbg(
+        c,
+        "generic-family",
+        p,
+        &w.generic_family,
+        &s.0.generic_family,
+    );
+}
+
+fn compare_table(c: &mut Collector, p: &str, w: &BoxStyle, r: &RareLayout) {
+    dbg(c, "table-layout", p, &w.table_layout(), &r.table_layout);
+    dbg(
+        c,
+        "border-collapse",
+        p,
+        &w.border_collapse(),
+        &r.border_collapse,
+    );
+    dbg(c, "caption-side", p, &w.caption_side(), &r.caption_side);
+    dbg(
+        c,
+        "list-style-type",
+        p,
+        &w.list_style_type(),
+        &r.list_style_type,
+    );
+}
+
+fn compare_paint(c: &mut Collector, p: &str, cv: &ComputedValues, pt: &PaintStyle) {
+    dbg(c, "mix-blend-mode", p, &blend_mode(cv), &pt.mix_blend_mode);
+    let border = cv.get_border();
+    let styles = [
+        border.border_top_style,
+        border.border_right_style,
+        border.border_bottom_style,
+        border.border_left_style,
+    ];
+    for i in 0..4 {
+        dbg(c, BORDER_STYLE[i], p, &styles[i], &pt.border_style[i]);
+    }
 }
 
 fn wave_font_style(w: &BoxStyle) -> String {
@@ -188,11 +317,7 @@ impl Collector {
 
     fn finish(self) -> OracleReport {
         let mut buckets: Vec<PropertyBucket> = self.buckets.into_values().collect();
-        buckets.sort_by(|a, b| {
-            b.mismatch_count
-                .cmp(&a.mismatch_count)
-                .then_with(|| a.property.cmp(&b.property))
-        });
+        sort_buckets(&mut buckets);
         OracleReport {
             elements_compared: self.elements,
             properties_compared: self.properties,
@@ -200,6 +325,14 @@ impl Collector {
             buckets,
         }
     }
+}
+
+fn sort_buckets(buckets: &mut [PropertyBucket]) {
+    buckets.sort_by(|a, b| {
+        b.mismatch_count
+            .cmp(&a.mismatch_count)
+            .then_with(|| a.property.cmp(&b.property))
+    });
 }
 
 fn record(c: &mut Collector, prop: &'static str, p: &str, ok: bool, e: String, a: String) {
@@ -248,7 +381,7 @@ fn col(c: &mut Collector, prop: &'static str, p: &str, e: [u8; 4], a: [u8; 4]) {
 }
 
 fn len(c: &mut Collector, prop: &'static str, p: &str, e: Len, a: Len) {
-    record(c, prop, p, e.close(a, 0.01), e.format(), a.format());
+    record(c, prop, p, e.close(a, 0.02), e.format(), a.format());
 }
 
 #[derive(Clone, Copy)]

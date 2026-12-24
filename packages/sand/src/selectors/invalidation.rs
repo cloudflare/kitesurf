@@ -1,0 +1,219 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use std::collections::HashMap;
+
+use crate::dom::ElementState;
+
+use super::{Combinator, CompiledSelector, PseudoClass, SelectorOp};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct InvalidationScope {
+    pub self_dirty: bool,
+    pub descendants: bool,
+    pub siblings: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct InvalidationSet {
+    pub scope: InvalidationScope,
+    pub classes: Vec<String>,
+    pub ids: Vec<String>,
+    pub tags: Vec<String>,
+    pub attrs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RuleFeatureSet {
+    pub classes: HashMap<String, InvalidationSet>,
+    pub ids: HashMap<String, InvalidationSet>,
+    pub attrs: HashMap<String, InvalidationSet>,
+    pub state_mask: ElementState,
+    pub has_structural: bool,
+    pub has_has: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Relation {
+    SelfNode,
+    Descendant,
+    Sibling,
+}
+
+impl Relation {
+    fn from_combinator(comb: Combinator) -> Self {
+        match comb {
+            Combinator::Descendant | Combinator::Child => Self::Descendant,
+            Combinator::NextSibling | Combinator::SubsequentSibling => Self::Sibling,
+        }
+    }
+
+    fn scope(self) -> InvalidationScope {
+        match self {
+            Self::SelfNode => InvalidationScope {
+                self_dirty: true,
+                ..InvalidationScope::default()
+            },
+            Self::Descendant => InvalidationScope {
+                descendants: true,
+                ..InvalidationScope::default()
+            },
+            Self::Sibling => InvalidationScope {
+                siblings: true,
+                ..InvalidationScope::default()
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum KeyKind {
+    Class,
+    Id,
+    Attr,
+}
+
+#[derive(Default)]
+struct FeatureNames {
+    classes: Vec<String>,
+    ids: Vec<String>,
+    tags: Vec<String>,
+    attrs: Vec<String>,
+}
+
+impl RuleFeatureSet {
+    pub fn collect_selector(&mut self, sel: &CompiledSelector) {
+        let mut names = FeatureNames {
+            classes: sel.features.classes.clone(),
+            ids: sel.features.ids.clone(),
+            attrs: sel.features.attrs.clone(),
+            tags: Vec::new(),
+        };
+        collect_tag_names(&sel.ops, &mut names.tags);
+        self.state_mask = self.state_mask.union(sel.features.states);
+        self.has_structural |= sel.features.uses_structural;
+        self.has_has |= sel.features.uses_has;
+        self.collect_ops(&sel.ops, Relation::SelfNode, &names);
+    }
+
+    pub fn invalidation_for_class(&self, class: &str) -> Option<&InvalidationSet> {
+        self.classes.get(class)
+    }
+
+    pub fn invalidation_for_id(&self, id: &str) -> Option<&InvalidationSet> {
+        self.ids.get(id)
+    }
+
+    pub fn invalidation_for_attr(&self, attr: &str) -> Option<&InvalidationSet> {
+        self.attrs.get(attr)
+    }
+
+    pub fn depends_on_state(&self, state: ElementState) -> bool {
+        (self.state_mask.0 & state.0) != 0
+    }
+
+    fn collect_ops(&mut self, ops: &[SelectorOp], outer: Relation, names: &FeatureNames) {
+        let mut relation = outer;
+        for op in ops {
+            match op {
+                SelectorOp::Combinator(comb) => relation = Relation::from_combinator(*comb),
+                SelectorOp::Class(name) => self.record_class(name, relation, names),
+                SelectorOp::Id(name) => self.record_id(name, relation, names),
+                SelectorOp::Attr(attr) => self.record_attr(&attr.name, relation, names),
+                SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
+                    self.collect_list(list, relation, names);
+                }
+                SelectorOp::Pseudo(PseudoClass::Nth { of: Some(list), .. }) => {
+                    self.collect_list(list, relation, names);
+                }
+                SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
+                | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
+                    self.collect_list(list, relation, names);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_list(&mut self, list: &[CompiledSelector], outer: Relation, names: &FeatureNames) {
+        for selector in list {
+            self.collect_ops(&selector.ops, outer, names);
+        }
+    }
+
+    fn record_class(&mut self, name: &str, relation: Relation, names: &FeatureNames) {
+        let map = &mut self.classes;
+        record_key(map, name, KeyKind::Class, relation.scope(), names);
+    }
+
+    fn record_id(&mut self, name: &str, relation: Relation, names: &FeatureNames) {
+        let map = &mut self.ids;
+        record_key(map, name, KeyKind::Id, relation.scope(), names);
+    }
+
+    fn record_attr(&mut self, name: &str, relation: Relation, names: &FeatureNames) {
+        let map = &mut self.attrs;
+        record_key(map, name, KeyKind::Attr, relation.scope(), names);
+    }
+}
+
+fn merge_scope(left: InvalidationScope, right: InvalidationScope) -> InvalidationScope {
+    InvalidationScope {
+        self_dirty: left.self_dirty || right.self_dirty,
+        descendants: left.descendants || right.descendants,
+        siblings: left.siblings || right.siblings,
+    }
+}
+
+fn record_key(
+    map: &mut HashMap<String, InvalidationSet>,
+    key: &str,
+    kind: KeyKind,
+    scope: InvalidationScope,
+    names: &FeatureNames,
+) {
+    let set = map.entry(key.to_owned()).or_default();
+    set.scope = merge_scope(set.scope, scope);
+    let skip_class = (kind == KeyKind::Class).then_some(key);
+    extend_unique(&mut set.classes, &names.classes, skip_class);
+    let skip_id = (kind == KeyKind::Id).then_some(key);
+    extend_unique(&mut set.ids, &names.ids, skip_id);
+    let skip_attr = (kind == KeyKind::Attr).then_some(key);
+    extend_unique(&mut set.attrs, &names.attrs, skip_attr);
+    extend_unique(&mut set.tags, &names.tags, None);
+}
+
+fn extend_unique(target: &mut Vec<String>, source: &[String], skip: Option<&str>) {
+    for name in source {
+        if skip == Some(name.as_str()) || target.contains(name) {
+            continue;
+        }
+        target.push(name.clone());
+    }
+}
+
+fn collect_tag_names(ops: &[SelectorOp], out: &mut Vec<String>) {
+    for op in ops {
+        match op {
+            SelectorOp::Tag { name, .. } if !name.is_empty() => out.push(name.clone()),
+            SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
+                collect_list_tags(list, out);
+            }
+            SelectorOp::Pseudo(PseudoClass::Nth { of: Some(list), .. }) => {
+                collect_list_tags(list, out);
+            }
+            SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
+            | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
+                collect_list_tags(list, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_list_tags(list: &[CompiledSelector], out: &mut Vec<String>) {
+    for selector in list {
+        collect_tag_names(&selector.ops, out);
+    }
+}

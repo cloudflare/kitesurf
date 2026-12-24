@@ -1,0 +1,213 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! @property typed custom property registration and syntax validation.
+
+use crate::limits::StyleLimits;
+use crate::properties::parse_css_wide;
+use crate::syntax::{parse_stylesheet, tokenize, AtRule, Rule, Stylesheet};
+use crate::values::{parse_color, parse_length_or_pct, EvalContext, ResolvedLengthPct};
+
+/// Supported @property syntax families.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PropertySyntax {
+    Universal,
+    Length,
+    Number,
+    Percentage,
+    LengthPercentage,
+    Color,
+    Integer,
+    Angle,
+    CustomIdent,
+}
+
+/// One registered typed custom property.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PropertyRegistration {
+    pub name: String,
+    pub syntax: PropertySyntax,
+    pub inherits: bool,
+    pub initial_value: Option<String>,
+}
+
+/// Registry of parsed @property rules.
+#[derive(Clone, Debug, Default)]
+pub struct PropertyRegistry {
+    regs: Vec<PropertyRegistration>,
+}
+
+impl PropertyRegistry {
+    pub fn parse_at_property_rules(src: &str, limits: &StyleLimits) -> Self {
+        let sheet = parse_stylesheet(src, limits);
+        let mut registry = Self::default();
+        let rules = sheet.rules.iter().filter_map(|rule| match rule {
+            Rule::At(at) if at.name_span.slice(src).eq_ignore_ascii_case("@property") => {
+                parse_one_property(src, &sheet, at)
+            }
+            _ => None,
+        });
+        rules.for_each(|reg| registry.register(reg));
+        registry
+    }
+
+    pub fn register(&mut self, reg: PropertyRegistration) {
+        match self.regs.iter_mut().find(|r| r.name == reg.name) {
+            Some(existing) => *existing = reg,
+            None => self.regs.push(reg),
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&PropertyRegistration> {
+        let trimmed = name.trim();
+        self.regs.iter().find(|r| r.name == trimmed)
+    }
+
+    pub fn validate_value(syntax: PropertySyntax, value: &str, limits: &StyleLimits) -> bool {
+        let value = value.trim();
+        let (tokens, truncated) = tokenize(value, limits);
+        if truncated || tokens.len() <= 1 {
+            return false;
+        }
+        match syntax {
+            PropertySyntax::Universal => true,
+            PropertySyntax::Length => valid_length(value, limits, false),
+            PropertySyntax::Number => parse_number(value).is_some(),
+            PropertySyntax::Percentage => value
+                .strip_suffix('%')
+                .is_some_and(|number| parse_number(number.trim()).is_some()),
+            PropertySyntax::LengthPercentage => valid_length(value, limits, true),
+            PropertySyntax::Color => parse_color(value, false).is_some(),
+            PropertySyntax::Integer => value.parse::<i64>().is_ok(),
+            PropertySyntax::Angle => valid_angle(value),
+            PropertySyntax::CustomIdent => valid_custom_ident(value),
+        }
+    }
+}
+
+fn parse_one_property(src: &str, sheet: &Stylesheet, at: &AtRule) -> Option<PropertyRegistration> {
+    let full = at.prelude_span.slice(src).trim();
+    let name = full.strip_prefix("--").filter(|s| !s.is_empty())?;
+    let start = at.decl_start as usize;
+    let end = start.saturating_add(at.decl_len as usize);
+    let end = end.min(sheet.decls.len());
+    let decls = sheet.decls.get(start..end)?;
+    let find = |key: &str| {
+        decls
+            .iter()
+            .find(|d| d.name_span.slice(src).trim().eq_ignore_ascii_case(key))
+    };
+    let syntax = parse_syntax_value(find("syntax")?.value_span.slice(src))?;
+    let inherits = parse_inherits(find("inherits")?.value_span.slice(src))?;
+    let initial = find("initial-value").map(|d| d.value_span.slice(src).trim().to_owned());
+    Some(PropertyRegistration {
+        name: format!("--{name}"),
+        syntax,
+        inherits,
+        initial_value: initial,
+    })
+}
+
+fn parse_syntax_value(raw: &str) -> Option<PropertySyntax> {
+    let trimmed = raw.trim();
+    let unquoted = trimmed.trim_matches(|c| c == '"' || c == '\'');
+    let lower = unquoted.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "*" => Some(PropertySyntax::Universal),
+        "<length>" => Some(PropertySyntax::Length),
+        "<number>" => Some(PropertySyntax::Number),
+        "<percentage>" => Some(PropertySyntax::Percentage),
+        "<length-percentage>" => Some(PropertySyntax::LengthPercentage),
+        "<color>" => Some(PropertySyntax::Color),
+        "<integer>" => Some(PropertySyntax::Integer),
+        "<angle>" => Some(PropertySyntax::Angle),
+        "<custom-ident>" => Some(PropertySyntax::CustomIdent),
+        _ => None,
+    }
+}
+
+fn parse_inherits(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_number(value: &str) -> Option<f32> {
+    let number: f32 = value.parse().ok()?;
+    number.is_finite().then_some(number)
+}
+
+fn valid_length(value: &str, limits: &StyleLimits, allow_pct: bool) -> bool {
+    let ctx = EvalContext::default();
+    match parse_length_or_pct(value, &ctx, limits) {
+        Some(ResolvedLengthPct::Px(_)) => true,
+        Some(ResolvedLengthPct::Pct(_)) => allow_pct,
+        Some(ResolvedLengthPct::Calc { pct, .. }) => allow_pct || pct == 0.0,
+        None => false,
+    }
+}
+
+fn valid_angle(value: &str) -> bool {
+    let end = value
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E')))
+        .unwrap_or(value.len());
+    let (Some(number), Some(unit)) = (value.get(..end), value.get(end..)) else {
+        return false;
+    };
+    let unit = unit.to_ascii_lowercase();
+    let valid_unit = ["deg", "rad", "grad", "turn", ""].contains(&unit.as_str());
+    parse_number(number).is_some_and(|n| valid_unit && (!unit.is_empty() || n == 0.0))
+}
+
+fn valid_custom_ident(value: &str) -> bool {
+    let Some(first) = value.chars().next() else {
+        return false;
+    };
+    let banned = matches!(value, "-" | "--") || parse_css_wide(value).is_some();
+    let starts_ok = first.is_ascii_alphabetic() || first == '_' || first == '-';
+    let body_ok = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    !banned && starts_ok && body_ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_validates_property_registrations() {
+        let limits = StyleLimits::default();
+        let src = "@property --gap { syntax: \"<length>\"; inherits: true; initial-value: 0px; } \
+                   @property --op { syntax: \"*\"; inherits: false; }";
+        let registry = PropertyRegistry::parse_at_property_rules(src, &limits);
+        let gap = registry.get("--gap").unwrap();
+        assert_eq!(gap.syntax, PropertySyntax::Length);
+        assert!(gap.inherits);
+        assert_eq!(gap.initial_value.as_deref(), Some("0px"));
+        let op = registry.get("--op").unwrap();
+        assert_eq!(op.syntax, PropertySyntax::Universal);
+        assert!(!op.inherits);
+        let ok = |syntax, value| PropertyRegistry::validate_value(syntax, value, &limits);
+        assert!(ok(PropertySyntax::Length, "12px"));
+        assert!(!ok(PropertySyntax::Length, "50%"));
+        assert!(ok(PropertySyntax::Color, "#fff"));
+        assert!(ok(PropertySyntax::Angle, "45deg"));
+        assert!(ok(PropertySyntax::CustomIdent, "ease-in"));
+        assert!(!ok(PropertySyntax::Integer, "1.5"));
+        assert!(ok(PropertySyntax::Number, "-2.5"));
+        assert!(ok(PropertySyntax::Percentage, "25%"));
+        assert!(ok(PropertySyntax::LengthPercentage, "calc(10px + 5%)"));
+        let mut custom = PropertyRegistry::default();
+        custom.register(PropertyRegistration {
+            name: "--x".into(),
+            syntax: PropertySyntax::Universal,
+            inherits: false,
+            initial_value: None,
+        });
+        assert!(custom.get("--x").is_some());
+    }
+}

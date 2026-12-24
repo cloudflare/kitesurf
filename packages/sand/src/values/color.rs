@@ -47,6 +47,7 @@ fn parse_color_depth(input: &str, dark_mode: bool, depth: u8) -> Option<ColorVal
         "lch" => parse_lab_family(args, LabSpace::Lch),
         "oklab" => parse_lab_family(args, LabSpace::Oklab),
         "oklch" => parse_lab_family(args, LabSpace::Oklch),
+        "color" => parse_color_function(args),
         "color-mix" => parse_color_mix(args, depth),
         "light-dark" => parse_light_dark(args, dark_mode, depth),
         _ => None,
@@ -272,43 +273,38 @@ fn parse_lab_family(inner: &str, space: LabSpace) -> Option<ColorValue> {
     Some(rgba8(r, g, bl, alpha))
 }
 
+#[rustfmt::skip]
+fn parse_mix_space(part: &str) -> Option<(&'static str, &'static str)> {
+    let mut words = part.split_ascii_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("in") { return None; }
+    let space = match words.next()?.to_ascii_lowercase().as_str() {
+        "srgb" => "srgb", "srgb-linear" => "srgb-linear", "oklab" => "oklab", "oklch" => "oklch",
+        "lab" => "lab", "lch" => "lch", "hsl" => "hsl", "hwb" => "hwb", _ => return None,
+    };
+    let method = match words.next() {
+        None => "shorter",
+        Some(kind) => {
+            if !words.next()?.eq_ignore_ascii_case("hue") || words.next().is_some() { return None; }
+            match kind.to_ascii_lowercase().as_str() {
+                "shorter" => "shorter", "longer" => "longer", "increasing" => "increasing",
+                "decreasing" => "decreasing", _ => return None,
+            }
+        }
+    };
+    Some((space, method))
+}
+
 fn parse_color_mix(inner: &str, depth: u8) -> Option<ColorValue> {
     let parts = split_top_level(inner, b',');
     if parts.len() != 3 {
         return None;
     }
-    let space_part = parts.first()?.trim();
-    let rest = space_part.get(2..)?;
-    if !space_part.get(..2)?.eq_ignore_ascii_case("in") || !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    if !is_color_space(rest.trim()) {
-        return None;
-    }
+    let (space, method) = parse_mix_space(parts.first()?.trim())?;
     let (color_a, pct_a) = split_color_pct(parts.get(1)?)?;
     let (color_b, pct_b) = split_color_pct(parts.get(2)?)?;
     let a = resolve_rgba(color_a, depth + 1)?;
     let b = resolve_rgba(color_b, depth + 1)?;
-    mix_rgba(a, pct_a, b, pct_b)
-}
-
-fn is_color_space(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n == "srgb"
-        || n == "srgb-linear"
-        || n == "display-p3"
-        || n == "a98-rgb"
-        || n == "prophoto-rgb"
-        || n == "rec2020"
-        || n == "lab"
-        || n == "lch"
-        || n == "oklab"
-        || n == "oklch"
-        || n == "hsl"
-        || n == "hwb"
-        || n == "xyz"
-        || n == "xyz-d50"
-        || n == "xyz-d65"
+    mix_colors(space, method, a, pct_a, b, pct_b)
 }
 
 fn split_color_pct(part: &str) -> Option<(&str, Option<f64>)> {
@@ -333,30 +329,98 @@ fn resolve_rgba(input: &str, depth: u8) -> Option<[u8; 4]> {
     }
 }
 
-fn mix_rgba(a: [u8; 4], pct_a: Option<f64>, b: [u8; 4], pct_b: Option<f64>) -> Option<ColorValue> {
-    let (p1, p2) = match (pct_a, pct_b) {
-        (None, None) => (50.0, 50.0),
-        (Some(x), None) => (x, 100.0 - x),
-        (None, Some(y)) => (100.0 - y, y),
-        (Some(x), Some(y)) => (x, y),
+#[rustfmt::skip]
+fn interpolate_hue(h1: f64, h2: f64, w2: f64, method: &str) -> f64 {
+    let h1 = h1.rem_euclid(360.0);
+    let raw = h2.rem_euclid(360.0) - h1;
+    let short = raw - 360.0 * (raw > 180.0) as u8 as f64 + 360.0 * (raw < -180.0) as u8 as f64;
+    let dh = match method {
+        "longer" => short + 360.0 * ((short <= 0.0) as u8 as f64 - (short > 0.0 && short < 180.0) as u8 as f64),
+        "increasing" => raw.rem_euclid(360.0), "decreasing" => -((-raw).rem_euclid(360.0)), _ => short,
     };
+    (h1 + dh * w2).rem_euclid(360.0)
+}
+
+#[rustfmt::skip]
+fn mix_colors(space: &str, method: &str, a: [u8; 4], pct_a: Option<f64>, b: [u8; 4], pct_b: Option<f64>) -> Option<ColorValue> {
+    let p1 = pct_a.unwrap_or(100.0 - pct_b.unwrap_or(50.0));
+    let p2 = pct_b.unwrap_or(100.0 - p1);
     let sum = p1 + p2;
-    if sum <= 0.0 {
-        return None;
-    }
+    if sum <= 0.0 { return None; }
     let (w1, w2) = (p1 / sum, p2 / sum);
     let (a1, a2) = (f64::from(a[3]) / 255.0, f64::from(b[3]) / 255.0);
     let alpha = a1 * w1 + a2 * w2;
-    let mut rgb = [0u8; 3];
-    if alpha > 0.0 {
-        for ((slot, &ca), &cb) in rgb.iter_mut().zip(&a).zip(&b) {
-            let value = (f64::from(ca) * a1 * w1 + f64::from(cb) * a2 * w2) / alpha;
-            *slot = to_u8(value / 255.0);
-        }
+    if alpha <= 0.0 { return Some(ColorValue::Rgba([0, 0, 0, 0])); }
+    let ca = srgb_to_space(space, [a[0], a[1], a[2]].map(|v| f64::from(v) / 255.0));
+    let cb = srgb_to_space(space, [b[0], b[1], b[2]].map(|v| f64::from(v) / 255.0));
+    let hue = match space { "lch" | "oklch" => Some(2), "hsl" | "hwb" => Some(0), _ => None };
+    let mut out = [0.0; 3];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = if Some(i) == hue { interpolate_hue(ca[i], cb[i], w2, method) } else { (ca[i] * a1 * w1 + cb[i] * a2 * w2) / alpha };
     }
-    let out_alpha = to_u8(alpha * (sum / 100.0).min(1.0));
-    Some(ColorValue::Rgba([rgb[0], rgb[1], rgb[2], out_alpha]))
+    let rgb = space_to_srgb(space, out);
+    let out_alpha = alpha * (sum / 100.0).min(1.0);
+    Some(rgba8(rgb[0], rgb[1], rgb[2], out_alpha))
 }
+
+#[rustfmt::skip]
+fn parse_color_function(inner: &str) -> Option<ColorValue> {
+    let parts = split_top_level(inner, b'/');
+    let (head, alpha) = match parts.as_slice() { [h] => (*h, None), [h, a] => (*h, Some(*a)), _ => return None };
+    let mut toks = head.split_ascii_whitespace();
+    let space = toks.next()?.to_ascii_lowercase();
+    let rgb = [scaled(toks.next()?, 1.0)?, scaled(toks.next()?, 1.0)?, scaled(toks.next()?, 1.0)?];
+    if toks.next().is_some() { return None; }
+    let out = color_to_srgb(&space, rgb)?;
+    Some(rgba8(out[0], out[1], out[2], optional_alpha(alpha)?))
+}
+
+#[rustfmt::skip]
+fn color_to_srgb(space: &str, rgb: [f64; 3]) -> Option<[f64; 3]> {
+    let xyz = match space {
+        "srgb" => return Some(rgb), "srgb-linear" => return Some(rgb.map(srgb_encode)),
+        "xyz" | "xyz-d65" => rgb, "xyz-d50" => mul3(D50_TO_D65, rgb),
+        "display-p3" => mul3(LIN_P3_TO_XYZ, rgb.map(srgb_decode)),
+        "a98-rgb" => mul3(LIN_A98_TO_XYZ, rgb.map(|v| signed_pow(v, 563.0 / 256.0))),
+        "prophoto-rgb" => mul3(D50_TO_D65, mul3(PROPHOTO, rgb.map(prophoto_decode))),
+        "rec2020" => mul3(LIN_REC2020_TO_XYZ, rgb.map(rec2020_decode)), _ => return None,
+    };
+    Some(mul3(XYZ_TO_LIN_SRGB, xyz).map(srgb_encode))
+}
+
+fn mul3(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    m.map(|row| row[0] * v[0] + row[1] * v[1] + row[2] * v[2])
+}
+
+fn signed_pow(v: f64, exp: f64) -> f64 {
+    v.signum() * v.abs().powf(exp)
+}
+
+#[rustfmt::skip]
+fn prophoto_decode(v: f64) -> f64 {
+    if v.abs() <= 16.0 / 512.0 { v / 16.0 } else { signed_pow(v, 1.8) }
+}
+
+#[rustfmt::skip]
+fn rec2020_decode(v: f64) -> f64 {
+    const ALPHA: f64 = 1.09929682680944;
+    let a = v.abs();
+    if a < 0.018053968510807 * 4.5 { v / 4.5 } else { v.signum() * ((a + ALPHA - 1.0) / ALPHA).powf(1.0 / 0.45) }
+}
+
+#[rustfmt::skip]
+mod matrices {
+    pub(super) const LIN_P3_TO_XYZ: [[f64; 3]; 3] = [[608311.0 / 1250200.0, 189793.0 / 714400.0, 198249.0 / 1000160.0], [35783.0 / 156275.0, 247089.0 / 357200.0, 198249.0 / 2500400.0], [0.0, 32229.0 / 714400.0, 5220557.0 / 5000800.0]];
+    pub(super) const LIN_A98_TO_XYZ: [[f64; 3]; 3] = [[573536.0 / 994567.0, 263643.0 / 1420810.0, 187206.0 / 994567.0], [591459.0 / 1989134.0, 6239551.0 / 9945670.0, 374412.0 / 4972835.0], [53769.0 / 1989134.0, 351524.0 / 4972835.0, 4929758.0 / 4972835.0]];
+    pub(super) const PROPHOTO: [[f64; 3]; 3] = [[0.7977604896723027, 0.13518583717574031, 0.0313493495815248], [0.2880711282292934, 0.7118432178101014, 0.00008565396060525902], [0.0, 0.0, 0.8251046025104601]];
+    pub(super) const LIN_REC2020_TO_XYZ: [[f64; 3]; 3] = [[63426534.0 / 99577255.0, 20160776.0 / 139408157.0, 47086771.0 / 278816314.0], [26158966.0 / 99577255.0, 472592308.0 / 697040785.0, 8267143.0 / 139408157.0], [0.0, 19567812.0 / 697040785.0, 295819943.0 / 278816314.0]];
+    pub(super) const LIN_SRGB_TO_XYZ: [[f64; 3]; 3] = [[0.4123907992659595, 0.357584339383878, 0.1804807884018343], [0.21263900587151036, 0.715168678767756, 0.07219231536073371], [0.01933081871559185, 0.11919477979462599, 0.9505321522496607]];
+    pub(super) const XYZ_TO_LIN_SRGB: [[f64; 3]; 3] = [[3.2409699419045226, -1.537383177570094, -0.4986107602930034], [-0.9692436362808796, 1.8759675015077202, 0.04155505740717559], [0.05563007969699366, -0.20397695888897652, 1.0569715142428786]];
+    pub(super) const D50_TO_D65: [[f64; 3]; 3] = [[0.9554734527042182, -0.023098536874261423, 0.0632593086610217], [-0.028369706963208136, 1.0099954580058226, 0.021041398966943008], [0.012314001688319899, -0.020507696433477912, 1.3303659366080753]];
+    pub(super) const D65_TO_D50: [[f64; 3]; 3] = [[1.0479298208405488, 0.022946793341019088, -0.05019222954313557], [0.029627815688159344, 0.990434484573249, -0.01707382502938514], [-0.009243058152591178, 0.015055144896577895, 0.7518742899580008]];
+}
+
+use matrices::*;
 
 fn parse_light_dark(inner: &str, dark_mode: bool, depth: u8) -> Option<ColorValue> {
     let parts = split_top_level(inner, b',');
@@ -450,6 +514,83 @@ fn oklab_to_srgb(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
     (srgb_encode(r), srgb_encode(g), srgb_encode(bl))
 }
 
+#[rustfmt::skip]
+fn srgb_decode(c: f64) -> f64 {
+    let a = c.abs();
+    if a <= 0.04045 { c / 12.92 } else { c.signum() * ((a + 0.055) / 1.055).powf(2.4) }
+}
+
+#[rustfmt::skip]
+fn lin_to_oklab(lin: [f64; 3]) -> [f64; 3] {
+    let [r, g, b] = lin;
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+    [0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s]
+}
+
+#[rustfmt::skip]
+fn lab_f(t: f64) -> f64 {
+    if t > 0.008856451679 { t.cbrt() } else { (903.296296296 * t + 16.0) / 116.0 }
+}
+
+#[rustfmt::skip]
+fn xyz_to_lab(xyz: [f64; 3]) -> [f64; 3] {
+    let d50 = mul3(D65_TO_D50, xyz);
+    let (fx, fy, fz) = (lab_f(d50[0] / 0.96422), lab_f(d50[1]), lab_f(d50[2] / 0.82521));
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+#[rustfmt::skip]
+fn rgb_to_hsl([r, g, b]: [f64; 3]) -> [f64; 3] {
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d == 0.0 { return [0.0, 0.0, l]; }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs());
+    let h = if max == r { (g - b) / d + 6.0 * (g < b) as u8 as f64 } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
+    [(h * 60.0).rem_euclid(360.0), s, l]
+}
+
+#[rustfmt::skip]
+fn rgb_to_hwb(rgb: [f64; 3]) -> [f64; 3] {
+    let (w, b) = (rgb[0].min(rgb[1]).min(rgb[2]), 1.0 - rgb[0].max(rgb[1]).max(rgb[2]));
+    [rgb_to_hsl(rgb)[0], w, b]
+}
+
+#[rustfmt::skip]
+fn polar_ab(chroma: f64, hue_deg: f64) -> (f64, f64) {
+    let radians = hue_deg.to_radians();
+    (chroma * radians.cos(), chroma * radians.sin())
+}
+
+#[rustfmt::skip]
+fn to_polar([l, a, b]: [f64; 3]) -> [f64; 3] { [l, a.hypot(b), b.atan2(a).to_degrees().rem_euclid(360.0)] }
+
+#[rustfmt::skip]
+fn srgb_to_space(space: &str, rgb: [f64; 3]) -> [f64; 3] {
+    let lin = rgb.map(srgb_decode);
+    match space {
+        "srgb" => rgb, "srgb-linear" => lin, "hsl" => rgb_to_hsl(rgb), "hwb" => rgb_to_hwb(rgb),
+        "oklab" => lin_to_oklab(lin), "oklch" => to_polar(lin_to_oklab(lin)),
+        "lab" => xyz_to_lab(mul3(LIN_SRGB_TO_XYZ, lin)), _ => to_polar(xyz_to_lab(mul3(LIN_SRGB_TO_XYZ, lin))),
+    }
+}
+
+#[rustfmt::skip]
+fn to_arr((r, g, b): (f64, f64, f64)) -> [f64; 3] { [r, g, b] }
+
+#[rustfmt::skip]
+fn space_to_srgb(space: &str, c: [f64; 3]) -> [f64; 3] {
+    let (a, b) = if matches!(space, "oklch" | "lch") { polar_ab(c[1], c[2]) } else { (c[1], c[2]) };
+    match space {
+        "srgb" => c, "srgb-linear" => c.map(srgb_encode),
+        "oklab" | "oklch" => to_arr(oklab_to_srgb(c[0], a, b)),
+        "lab" | "lch" => to_arr(lab_to_srgb(c[0], a, b)),
+        "hsl" => to_arr(hsl_to_rgb(c[0], c[1], c[2])), _ => to_arr(hwb_to_rgb(c[0], c[1], c[2])),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,5 +653,37 @@ mod tests {
         assert_eq!(light, Some(ColorValue::Rgba([255, 255, 255, 255])));
         let dark = parse_color("light-dark(white, black)", true);
         assert_eq!(dark, Some(ColorValue::Rgba([0, 0, 0, 255])));
+    }
+
+    #[test]
+    fn color_function_and_color_mix_spaces() {
+        assert_eq!(rgba("color(srgb 1 0 0 / 50%)"), Some([255, 0, 0, 128]));
+        assert_eq!(
+            rgba("color(srgb-linear 0.5 0.5 0.5)"),
+            Some([188, 188, 188, 255])
+        );
+        assert_eq!(rgba("color(display-p3 1 0 0)"), Some([255, 0, 0, 255]));
+        assert_eq!(
+            rgba("color(display-p3 0.5 0.5 0.5)"),
+            Some([128, 128, 128, 255])
+        );
+        assert_eq!(rgba("color(xyz 0 0 0)"), Some([0, 0, 0, 255]));
+        assert_eq!(rgba("color(unknown 1 0 0)"), None);
+        assert_eq!(
+            rgba("color-mix(in oklch, red, blue)"),
+            Some([186, 0, 194, 255])
+        );
+        assert_eq!(
+            rgba("color-mix(in oklch, white, black)"),
+            Some([99, 99, 99, 255])
+        );
+        assert_eq!(
+            rgba("color-mix(in hsl, red, blue)"),
+            Some([255, 0, 255, 255])
+        );
+        assert_eq!(
+            rgba("color-mix(in hsl longer hue, red, blue)"),
+            Some([0, 255, 0, 255])
+        );
     }
 }

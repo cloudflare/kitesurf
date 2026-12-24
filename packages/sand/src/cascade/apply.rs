@@ -1202,7 +1202,7 @@ fn apply_paint(
             }
         }
         OutlineStyle => {
-            if let Some(x) = parse::parse_border_style(v) {
+            if let Some(x) = parse::parse_border_style(v).filter(|s| *s != BorderStyle::Hidden) {
                 s.paint.outline_style = x;
                 s.paint_dirty = true;
             }

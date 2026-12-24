@@ -6,6 +6,7 @@ license = "Apache-2.0"
 description = "Differential correctness oracle comparing Sand against Stylo and Wave."
 
 [dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 rustc-hash = "2"
 sand = { path = "../sand" }
 stylo = { version = "0.25", default-features = false, features = ["servo"] }

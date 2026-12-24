@@ -157,20 +157,19 @@ impl<'a> Parser<'a> {
             match self.kind() {
                 TokenKind::Eof => return,
                 TokenKind::RBrace if in_block => return,
-                TokenKind::RBrace => self.pos += 1,
                 TokenKind::AtKeyword => self.parse_at_rule(out, depth),
                 _ if own_decls.is_some() && !self.looks_like_nested_rule() => {
                     if let Some(target) = own_decls.as_deref_mut() {
                         self.parse_decl_item_into(target);
                     }
                 }
-                _ => self.parse_style_into(out, depth),
+                _ => self.parse_style_into(out, depth, in_block),
             }
         }
     }
 
-    fn parse_style_into(&mut self, out: &mut Vec<Rule>, depth: u16) {
-        if let Some(rule) = self.parse_style_rule(depth) {
+    fn parse_style_into(&mut self, out: &mut Vec<Rule>, depth: u16, in_block: bool) {
+        if let Some(rule) = self.parse_style_rule(depth, in_block) {
             out.push(rule);
         }
     }
@@ -233,7 +232,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_style_rule(&mut self, depth: u16) -> Option<Rule> {
+    fn parse_style_rule(&mut self, depth: u16, in_block: bool) -> Option<Rule> {
         let start = self.span_at(self.pos).start;
         let mut end = start;
         let (mut paren, mut bracket, mut brace) = (0u32, 0u32, 0u32);
@@ -241,7 +240,8 @@ impl<'a> Parser<'a> {
             let kind = self.kind();
             let flat = paren == 0 && bracket == 0;
             match kind {
-                TokenKind::Eof | TokenKind::RBrace => return None,
+                TokenKind::Eof => return None,
+                TokenKind::RBrace if in_block => return None,
                 TokenKind::LBrace if flat => break,
                 TokenKind::Semicolon if flat => {
                     self.pos += 1;

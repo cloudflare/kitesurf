@@ -4,7 +4,9 @@
 
 //! Compact single-threaded string interner shared across CSS parsing and DOM traits.
 
-use rustc_hash::FxHashMap;
+use std::hash::{Hash, Hasher};
+
+use rustc_hash::FxHasher;
 
 /// Interned identifier index into an AtomTable. Zero is the empty string.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -24,11 +26,26 @@ impl AtomId {
     }
 }
 
-/// Per-document single-threaded string interner.
+fn hash_str(value: &str) -> u32 {
+    let mut hasher = FxHasher::default();
+    value.hash(&mut hasher);
+    hasher.finish() as u32
+}
+
+fn table_capacity(count: usize) -> usize {
+    let mut cap = 4usize;
+    while cap * 7 < count * 10 {
+        cap *= 2;
+    }
+    cap
+}
+
+/// Per-document single-threaded string interner backed by one UTF-8 slab.
 #[derive(Clone, Debug)]
 pub struct AtomTable {
-    strings: Vec<String>,
-    lookup: FxHashMap<String, AtomId>,
+    buf: String,
+    offsets: Vec<u32>,
+    slots: Vec<(u32, u32)>,
 }
 
 impl Default for AtomTable {
@@ -40,23 +57,32 @@ impl Default for AtomTable {
 impl AtomTable {
     /// Create a table with AtomId::EMPTY reserved at index 0.
     pub fn new() -> Self {
-        let mut lookup = FxHashMap::default();
-        lookup.insert(String::new(), AtomId::EMPTY);
-        Self {
-            strings: vec![String::new()],
-            lookup,
-        }
+        let mut table = Self {
+            buf: String::new(),
+            offsets: vec![0, 0],
+            slots: Vec::new(),
+        };
+        table.fill_slots(4);
+        table
     }
 
     /// Intern an exact string, returning its stable AtomId.
     pub fn intern(&mut self, value: &str) -> AtomId {
-        if let Some(&id) = self.lookup.get(value) {
-            return id;
+        if self.slots.is_empty() {
+            self.fill_slots(table_capacity(self.count()));
         }
-        let id = AtomId(self.strings.len() as u32);
-        let owned = value.to_owned();
-        self.lookup.insert(owned.clone(), id);
-        self.strings.push(owned);
+        let hash = hash_str(value);
+        if let Some(pos) = self.find_slot(hash, value) {
+            return AtomId(self.slots[pos].1.saturating_sub(1));
+        }
+        let id = AtomId(self.count() as u32);
+        self.buf.push_str(value);
+        self.offsets.push(self.buf.len() as u32);
+        if self.count() * 10 > self.slots.len() * 7 {
+            self.fill_slots(self.slots.len() * 2);
+        } else {
+            Self::place(&mut self.slots, hash, id.0 + 1);
+        }
         id
     }
 
@@ -72,24 +98,86 @@ impl AtomTable {
     /// Look up an already-interned string without mutating the table.
     #[inline]
     pub fn get(&self, value: &str) -> Option<AtomId> {
-        self.lookup.get(value).copied()
+        if self.slots.is_empty() {
+            return (0..self.count())
+                .find(|&index| self.entry(index) == value)
+                .map(|index| AtomId(index as u32));
+        }
+        let hash = hash_str(value);
+        let pos = self.find_slot(hash, value)?;
+        Some(AtomId(self.slots[pos].1.saturating_sub(1)))
     }
 
     /// Resolve an AtomId back to its string slice.
     #[inline]
     pub fn resolve(&self, id: AtomId) -> &str {
-        self.strings.get(id.0 as usize).map_or("", String::as_str)
+        let index = id.0 as usize;
+        if index >= self.count() {
+            return "";
+        }
+        self.entry(index)
     }
 
     /// Number of interned entries including the empty atom at 0.
     #[inline]
     pub fn len(&self) -> usize {
-        self.strings.len()
+        self.count()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.strings.len() <= 1
+        self.count() <= 1
+    }
+
+    /// Drop the hash index; get scans linearly and intern rebuilds it lazily.
+    pub fn release_lookup(&mut self) {
+        self.slots = Vec::new();
+    }
+
+    fn count(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    fn entry(&self, index: usize) -> &str {
+        let start = self.offsets[index] as usize;
+        let end = self.offsets[index + 1] as usize;
+        &self.buf[start..end]
+    }
+
+    fn place(slots: &mut [(u32, u32)], hash: u32, stored: u32) {
+        if slots.is_empty() {
+            return;
+        }
+        let mask = slots.len() - 1;
+        let mut pos = hash as usize & mask;
+        while slots[pos].1 != 0 {
+            pos = (pos + 1) & mask;
+        }
+        slots[pos] = (hash, stored);
+    }
+
+    fn find_slot(&self, hash: u32, value: &str) -> Option<usize> {
+        let mask = self.slots.len().checked_sub(1)?;
+        let mut pos = hash as usize & mask;
+        loop {
+            let (slot_hash, stored) = self.slots[pos];
+            if stored == 0 {
+                return None;
+            }
+            if slot_hash == hash && self.resolve(AtomId(stored - 1)) == value {
+                return Some(pos);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn fill_slots(&mut self, cap: usize) {
+        let mut slots = vec![(0u32, 0u32); cap];
+        for index in 0..self.count() {
+            let hash = hash_str(self.entry(index));
+            Self::place(&mut slots, hash, index as u32 + 1);
+        }
+        self.slots = slots;
     }
 }
 
@@ -107,5 +195,56 @@ mod tests {
         assert_eq!(table.resolve(a), "div");
         assert_eq!(table.get("div"), Some(a));
         assert_eq!(table.get("span"), None);
+    }
+
+    #[test]
+    fn slab_stores_entries_contiguously() {
+        let mut table = AtomTable::new();
+        let values = ["div", "héllo", "世界", ""];
+        for value in values {
+            let id = table.intern(value);
+            assert_eq!(table.resolve(id), value);
+        }
+        assert_eq!(table.offsets.len(), table.len() + 1);
+        assert_eq!(table.offsets[0], 0);
+        let total: usize = values.iter().map(|v| v.len()).sum();
+        assert_eq!(table.buf.len(), total);
+        assert_eq!(table.offsets[table.len()], total as u32);
+    }
+
+    #[test]
+    fn grows_across_many_atoms() {
+        let mut table = AtomTable::new();
+        let mut ids = Vec::new();
+        for i in 0..200 {
+            let text = format!("atom-{i}");
+            let id = table.intern(&text);
+            assert_eq!(table.resolve(id), text);
+            assert_eq!(table.get(&text), Some(id));
+            ids.push(id);
+        }
+        assert_eq!(table.len(), 201);
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(*id, AtomId(i as u32 + 1));
+            assert_eq!(table.intern(&format!("atom-{i}")), *id);
+        }
+    }
+
+    #[test]
+    fn release_lookup_keeps_gets_and_rebuilds_on_intern() {
+        let mut table = AtomTable::new();
+        let ids: Vec<AtomId> = (0..50).map(|i| table.intern(&format!("k{i}"))).collect();
+        table.release_lookup();
+        assert!(table.slots.is_empty());
+        assert_eq!(table.get("k7"), Some(ids[7]));
+        assert_eq!(table.get("missing"), None);
+        assert_eq!(table.intern("k7"), ids[7]);
+        assert!(!table.slots.is_empty());
+        let fresh = table.intern("fresh");
+        assert_eq!(table.resolve(fresh), "fresh");
+        assert_eq!(table.get("fresh"), Some(fresh));
+        assert_eq!(table.len(), 52);
+        table.release_lookup();
+        assert_eq!(table.intern_ascii_lowercase("FRESH"), fresh);
     }
 }

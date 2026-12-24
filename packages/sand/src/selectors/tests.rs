@@ -250,3 +250,82 @@ fn features_and_limits() {
         SelectorParseError::UnknownPseudoClass
     );
 }
+
+#[test]
+fn hex_escapes_in_identifiers() {
+    assert_eq!(
+        compile(".\\31 a").rightmost,
+        RightmostKey::Class("1a".to_owned())
+    );
+    assert_eq!(
+        compile("#a\\:b").rightmost,
+        RightmostKey::Id("a:b".to_owned())
+    );
+    assert_eq!(
+        compile("[data\\:x]").features.attrs,
+        vec!["data:x".to_owned()]
+    );
+    let mut dom = TestDom::new();
+    let node = dom.create_element("div");
+    dom.set_attr(node, "id", "a:b");
+    dom.set_attr(node, "class", "1a");
+    dom.set_attr(node, "data:x", "yes");
+    dom.append_child(dom.root(), node);
+    assert!(matches(&dom, node, ".\\31 a"));
+    assert!(matches(&dom, node, "#a\\:b"));
+    assert!(matches(&dom, node, "[data\\:x=yes]"));
+}
+
+#[test]
+fn comments_inside_selectors() {
+    let f = fixture();
+    assert!(matches(&f.dom, f.p1, "div /* c */ > .first"));
+    assert!(matches(&f.dom, f.p1, "div /* , */ > .first"));
+    assert!(matches(&f.dom, f.div, "/* lead */ div"));
+    assert!(matches(&f.dom, f.div, "div /* trailing"));
+    assert!(matches(&f.dom, f.div, "[data-x /* c */ = abc i]"));
+    assert_eq!(compile("div /* c */ .first").ops.len(), 3);
+}
+
+#[test]
+fn rule_feature_set_invalidation_scopes() {
+    let scope = |self_dirty, descendants, siblings| InvalidationScope {
+        self_dirty,
+        descendants,
+        siblings,
+    };
+    let mut features = RuleFeatureSet::default();
+    features.collect_selector(&compile(".self"));
+    let set = features.invalidation_for_class("self").unwrap();
+    assert_eq!(set.scope, scope(true, false, false));
+    features.collect_selector(&compile(".anc .child"));
+    let anc = features.invalidation_for_class("anc").unwrap();
+    assert_eq!(anc.scope, scope(false, true, false));
+    assert!(anc.classes.contains(&"child".to_owned()));
+    assert!(!anc.classes.contains(&"anc".to_owned()));
+    let child = features.invalidation_for_class("child").unwrap();
+    assert_eq!(child.scope, scope(true, false, false));
+    features.collect_selector(&compile("#prev + .next"));
+    let prev = features.invalidation_for_id("prev").unwrap();
+    assert_eq!(prev.scope, scope(false, false, true));
+    let next = features.invalidation_for_class("next").unwrap();
+    assert_eq!(next.scope, scope(true, false, false));
+    features.collect_selector(&compile(".a + .b .c"));
+    let scope_of = |features: &RuleFeatureSet, class: &str| {
+        features.invalidation_for_class(class).unwrap().scope
+    };
+    assert_eq!(scope_of(&features, "a"), scope(false, false, true));
+    assert_eq!(scope_of(&features, "b"), scope(false, true, false));
+    assert_eq!(scope_of(&features, "c"), scope(true, false, false));
+    features.collect_selector(&compile("[data-x] .y:hover"));
+    let attr = features.invalidation_for_attr("data-x").unwrap();
+    assert_eq!(attr.scope, scope(false, true, false));
+    assert!(features.depends_on_state(ElementState::HOVER));
+    assert!(!features.depends_on_state(ElementState::ACTIVE));
+    features.collect_selector(&compile("div:has(.z)"));
+    assert!(features.has_has);
+    assert!(!features.has_structural);
+    features.collect_selector(&compile("p:first-child"));
+    assert!(features.has_structural);
+    assert!(features.invalidation_for_class("missing").is_none());
+}

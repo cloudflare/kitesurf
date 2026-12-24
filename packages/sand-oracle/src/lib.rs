@@ -6,9 +6,16 @@
 
 #[cfg(test)]
 mod corpus_tests;
+#[cfg(test)]
+mod style_regression_tests;
 pub mod diff;
 pub mod dom_adapter;
 
+use std::io::Read;
+use std::path::Path;
+use std::time::Instant;
+
+use flate2::read::GzDecoder;
 use sand::cascade::resolve_document;
 use sand::dom::DefaultFontMetrics;
 use sand::limits::SandConfig;
@@ -19,9 +26,22 @@ use crate::diff::diff_document;
 pub use crate::diff::{format_report, MismatchSample, OracleReport, PropertyBucket};
 use crate::dom_adapter::{WaveDomAdapter, WaveMediaEnv};
 
+pub struct TimedComparison {
+    pub report: OracleReport,
+    pub stylo_us: u64,
+    pub sand_us: u64,
+}
+
 pub fn compare_html(html: &str) -> OracleReport {
+    compare_html_timed(html).report
+}
+
+pub fn compare_html_timed(html: &str) -> TimedComparison {
+    let stylo_started = Instant::now();
     let mut doc = Document::from_html(html);
     doc.resolve_styles();
+    let stylo_us = elapsed_us(stylo_started);
+    let sand_started = Instant::now();
     let adapter = WaveDomAdapter::new(&doc);
     let media = WaveMediaEnv::from_viewport(doc.viewport());
     let fonts = DefaultFontMetrics;
@@ -33,7 +53,35 @@ pub fn compare_html(html: &str) -> OracleReport {
     let sheets = adapter.author_stylesheets();
     let author_refs: Vec<&str> = sheets.iter().map(String::as_str).collect();
     let styles = resolve_document(&adapter, &media, &fonts, &config, &author_refs);
-    diff_document(&doc, &adapter, &styles)
+    let report = diff_document(&doc, &adapter, &styles);
+    let sand_us = elapsed_us(sand_started);
+    TimedComparison {
+        report,
+        stylo_us,
+        sand_us,
+    }
+}
+
+fn elapsed_us(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+pub fn read_html_file(path: &Path) -> Result<String, String> {
+    let bytes =
+        std::fs::read(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    let gzipped = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"));
+    if !gzipped {
+        return String::from_utf8(bytes)
+            .map_err(|err| format!("invalid utf-8 in {}: {err}", path.display()));
+    }
+    let mut text = String::new();
+    GzDecoder::new(&bytes[..])
+        .read_to_string(&mut text)
+        .map_err(|err| format!("cannot gunzip {}: {err}", path.display()))?;
+    Ok(text)
 }
 
 #[cfg(test)]

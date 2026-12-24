@@ -82,7 +82,8 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
                 };
                 continue;
             }
-            if !is_var_at(bytes, i) {
+            let is_env = is_func_at(bytes, i, b"env(");
+            if !is_env && !is_func_at(bytes, i, b"var(") {
                 i += 1;
                 continue;
             }
@@ -93,7 +94,11 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
             )?;
             let close = find_close(bytes, i + 4).ok_or(VarError::Malformed)?;
             let inner = input.get(i + 4..close).ok_or(VarError::Malformed)?;
-            self.resolve_var(inner, out)?;
+            if is_env {
+                self.resolve_env(inner, out)?;
+            } else {
+                self.resolve_var(inner, out)?;
+            }
             i = close + 1;
             chunk = i;
         }
@@ -133,18 +138,49 @@ impl<'l, 'a, F: Fn(&str) -> Option<&'a str>> Expander<'l, 'a, F> {
         self.depth -= 1;
         result
     }
+
+    fn resolve_env(&mut self, inner: &str, out: &mut String) -> Result<(), VarError> {
+        let (name, fallback) = split_args(inner)?;
+        validate_env_name(name)?;
+        let next = self.produced.saturating_add(1);
+        if self.depth >= usize::from(self.limits.max_var_depth) || next > self.limits.max_var_tokens
+        {
+            return Err(VarError::BudgetExceeded);
+        }
+        self.produced = next;
+        self.depth += 1;
+        let result = match env_value(name) {
+            Some(value) => self.push_str(out, value, true),
+            None => match fallback {
+                Some(text) => self.expand(text, out, true),
+                None => Ok(()),
+            },
+        };
+        self.depth -= 1;
+        result
+    }
 }
 
-fn is_var_at(bytes: &[u8], i: usize) -> bool {
+#[rustfmt::skip]
+fn is_func_at(bytes: &[u8], i: usize, name: &[u8]) -> bool {
     let prev = if i == 0 { 0 } else { bytes[i - 1] };
     let ident = prev.is_ascii_alphanumeric() || matches!(prev, b'-' | b'_') || prev >= 0x80;
-    !ident
-        && bytes
-            .get(i..i + 4)
-            .is_some_and(|s| s.eq_ignore_ascii_case(b"var("))
+    !ident && bytes.get(i..i + 4).is_some_and(|s| s.eq_ignore_ascii_case(name))
 }
 
-fn split_var_args(inner: &str) -> Result<(&str, Option<&str>), VarError> {
+#[rustfmt::skip]
+fn env_value(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    matches!(lower.as_str(), "safe-area-inset-top" | "safe-area-inset-right" | "safe-area-inset-bottom" | "safe-area-inset-left").then_some("0px")
+}
+
+#[rustfmt::skip]
+fn validate_env_name(name: &str) -> Result<(), VarError> {
+    let bad = name.is_empty() || name.bytes().any(|b| !b.is_ascii_alphanumeric() && b != b'-' && b != b'_');
+    if bad { Err(VarError::Malformed) } else { Ok(()) }
+}
+
+fn split_args(inner: &str) -> Result<(&str, Option<&str>), VarError> {
     let bytes = inner.as_bytes();
     let mut depth = 0i32;
     let mut i = 0;
@@ -166,15 +202,18 @@ fn split_var_args(inner: &str) -> Result<(&str, Option<&str>), VarError> {
         }
         if c == b',' && depth == 0 {
             let name = inner.get(..i).ok_or(VarError::Malformed)?.trim();
-            validate_name(name)?;
             let fallback = inner.get(i + 1..).ok_or(VarError::Malformed)?.trim();
             return Ok((name, Some(fallback)));
         }
         i += 1;
     }
-    let name = inner.trim();
+    Ok((inner.trim(), None))
+}
+
+fn split_var_args(inner: &str) -> Result<(&str, Option<&str>), VarError> {
+    let (name, fallback) = split_args(inner)?;
     validate_name(name)?;
-    Ok((name, None))
+    Ok((name, fallback))
 }
 
 fn validate_name(name: &str) -> Result<(), VarError> {
@@ -313,5 +352,38 @@ mod tests {
         assert_eq!(deep, Err(VarError::BudgetExceeded));
         let bad = substitute_vars("var(nope)", &lookup, &StyleLimits::default());
         assert_eq!(bad, Err(VarError::Malformed));
+    }
+
+    #[test]
+    fn substitutes_env_with_fallback() {
+        let map = lookup_of(&[("--x", "10px")]);
+        let lookup = |name: &str| map.get(name).copied();
+        let limits = StyleLimits::default();
+        let out = substitute_vars(
+            "env(safe-area-inset-top) env(safe-area-inset-left)",
+            &lookup,
+            &limits,
+        );
+        assert_eq!(out, Ok("0px 0px".to_owned()));
+        let fb = substitute_vars("env(unknown-env, var(--x))", &lookup, &limits);
+        assert_eq!(fb, Ok("10px".to_owned()));
+        let missing = substitute_vars("env(unknown-env)", &lookup, &limits);
+        assert_eq!(missing, Ok(String::new()));
+        let small = StyleLimits {
+            max_var_tokens: 3,
+            ..StyleLimits::default()
+        };
+        assert_eq!(
+            substitute_vars("env(safe-area-inset-top)", &lookup, &small),
+            Err(VarError::BudgetExceeded)
+        );
+        let shallow = StyleLimits {
+            max_var_depth: 1,
+            ..StyleLimits::default()
+        };
+        assert_eq!(
+            substitute_vars("env(a, env(b, 1px))", &lookup, &shallow),
+            Err(VarError::BudgetExceeded)
+        );
     }
 }

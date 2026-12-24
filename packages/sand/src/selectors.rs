@@ -4,11 +4,13 @@
 
 use crate::dom::{ElementState, NamespaceId, NodeId};
 
+pub mod invalidation;
 mod matcher;
 mod parser;
 #[cfg(test)]
 mod tests;
 
+pub use invalidation::{InvalidationScope, InvalidationSet, RuleFeatureSet};
 pub use matcher::{matches_selector, matches_selector_list};
 pub use parser::parse_selector_list;
 

@@ -101,6 +101,7 @@ pub fn eval_calc(
         max_nodes: limits.max_calc_nodes,
         max_depth,
         ctx,
+        size_basis: None,
     };
     let value = parser.parse_bp(0, 0)?;
     (parser.pos == toks.len()).then_some(())?;
@@ -168,19 +169,16 @@ fn unit_px(unit: LengthUnit, ctx: &EvalContext) -> f64 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[rustfmt::skip]
 enum FuncKind {
-    Calc,
-    Min,
-    Max,
-    Clamp,
+    Calc, Min, Max, Clamp, Round, Mod, Rem, Hypot, Log, Abs, Sign, CalcSize,
+    Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Pow, Sqrt, Exp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[rustfmt::skip]
 enum Tok {
-    Num(f64, Option<LengthUnit>),
-    Pct(f64),
-    Func(FuncKind),
-    Sym(u8),
+    Num(f64, Option<LengthUnit>), Pct(f64), Func(FuncKind), Kw(&'static str), Sym(u8),
 }
 
 fn split_number_unit(s: &str) -> Option<(f64, &str)> {
@@ -222,6 +220,7 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
     num.is_finite().then_some((num, s.get(i..)?))
 }
 
+#[rustfmt::skip]
 fn lex(input: &str, limits: &StyleLimits) -> Option<Vec<Tok>> {
     let bytes = input.as_bytes();
     let mut toks = Vec::new();
@@ -250,9 +249,20 @@ fn lex(input: &str, limits: &StyleLimits) -> Option<Vec<Tok>> {
                 continue;
             }
             let unit_len = after.bytes().take_while(u8::is_ascii_alphabetic).count();
+            let unit_text = after.get(..unit_len)?;
+            let angle = match unit_text.to_ascii_lowercase().as_str() {
+                "deg" => Some(std::f64::consts::PI / 180.0), "rad" => Some(1.0),
+                "grad" => Some(std::f64::consts::PI / 200.0), "turn" => Some(std::f64::consts::TAU),
+                _ => None,
+            };
+            if let Some(factor) = angle {
+                toks.push(Tok::Num(num * factor, None));
+                i += unit_len;
+                continue;
+            }
             let unit = match unit_len {
                 0 => None,
-                n => Some(parse_unit(after.get(..n)?)?),
+                _ => Some(parse_unit(unit_text)?),
             };
             toks.push(Tok::Num(num, unit));
             i += unit_len;
@@ -265,15 +275,27 @@ fn lex(input: &str, limits: &StyleLimits) -> Option<Vec<Tok>> {
             }
             let name = input.get(start..i)?.to_ascii_lowercase();
             if bytes.get(i) != Some(&b'(') {
-                return None;
+                let tok = match name.as_str() {
+                    "pi" => Tok::Num(std::f64::consts::PI, None), "e" => Tok::Num(std::f64::consts::E, None),
+                    "nearest" => Tok::Kw("nearest"), "up" => Tok::Kw("up"), "down" => Tok::Kw("down"),
+                    "to-zero" => Tok::Kw("to-zero"), "auto" => Tok::Kw("auto"), "fit-content" => Tok::Kw("fit-content"),
+                    "min-content" => Tok::Kw("min-content"), "max-content" => Tok::Kw("max-content"),
+                    "size" => Tok::Kw("size"),
+                    _ => return None,
+                };
+                toks.push(tok);
+                continue;
             }
             i += 1;
             let kind = match name.as_str() {
-                "calc" => FuncKind::Calc,
-                "min" => FuncKind::Min,
-                "max" => FuncKind::Max,
-                "clamp" => FuncKind::Clamp,
-                _ => return None,
+                "calc" => FuncKind::Calc, "min" => FuncKind::Min, "max" => FuncKind::Max,
+                "clamp" => FuncKind::Clamp, "round" => FuncKind::Round, "mod" => FuncKind::Mod,
+                "rem" => FuncKind::Rem, "sin" => FuncKind::Sin, "cos" => FuncKind::Cos,
+                "tan" => FuncKind::Tan, "asin" => FuncKind::Asin, "acos" => FuncKind::Acos,
+                "atan" => FuncKind::Atan, "atan2" => FuncKind::Atan2, "pow" => FuncKind::Pow,
+                "sqrt" => FuncKind::Sqrt, "hypot" => FuncKind::Hypot, "log" => FuncKind::Log,
+                "exp" => FuncKind::Exp, "abs" => FuncKind::Abs, "sign" => FuncKind::Sign,
+                "calc-size" => FuncKind::CalcSize, _ => return None,
             };
             toks.push(Tok::Func(kind));
             continue;
@@ -377,6 +399,75 @@ fn clamp_args(args: &[Quantity]) -> Option<Quantity> {
     compare_pick(*args.first()?, upper, false)
 }
 
+#[rustfmt::skip]
+fn num_arg(q: Quantity) -> Option<f64> { match q { Quantity::Num(v) => Some(v), _ => None } }
+
+#[rustfmt::skip]
+fn unary_num(args: &[Quantity], f: impl Fn(f64) -> f64) -> Option<Quantity> {
+    let &[q] = args else { return None; };
+    finite_num(f(num_arg(q)?))
+}
+
+#[rustfmt::skip]
+fn binary_map(a: Quantity, b: Quantity, f: impl Fn(f64, f64) -> Option<f64>) -> Option<Quantity> {
+    match (a, b) {
+        (Quantity::Num(x), Quantity::Num(y)) => finite_num(f(x, y)?),
+        (Quantity::Len { px: x, pct: p }, Quantity::Len { px: y, pct: q }) if p == 0.0 && q == 0.0 => finite_len(f(x, y)?, 0.0),
+        _ => None,
+    }
+}
+
+#[rustfmt::skip]
+fn binary_quantity(args: &[Quantity], f: impl Fn(f64, f64) -> Option<f64>) -> Option<Quantity> {
+    let &[a, b] = args else { return None; };
+    binary_map(a, b, f)
+}
+
+#[rustfmt::skip]
+fn eval_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
+    match kind {
+        FuncKind::Calc => match args { [q] => Some(*q), _ => None },
+        FuncKind::Min => minmax(args, true),
+        FuncKind::Max => minmax(args, false),
+        FuncKind::Clamp => clamp_args(args),
+        FuncKind::Round | FuncKind::CalcSize => None,
+        FuncKind::Mod | FuncKind::Rem => binary_quantity(args, |x, y| {
+            if y == 0.0 { return None; }
+            let v = if kind == FuncKind::Mod { x - y * (x / y).floor() } else { x % y };
+            v.is_finite().then_some(v)
+        }),
+        FuncKind::Sin => unary_num(args, f64::sin), FuncKind::Cos => unary_num(args, f64::cos), FuncKind::Tan => unary_num(args, f64::tan),
+        FuncKind::Asin => unary_num(args, f64::asin), FuncKind::Acos => unary_num(args, f64::acos), FuncKind::Atan => unary_num(args, f64::atan),
+        FuncKind::Atan2 => binary_quantity(args, |y, x| Some(y.atan2(x))),
+        FuncKind::Pow => binary_quantity(args, |x, y| Some(x.powf(y))),
+        FuncKind::Sqrt => unary_num(args, f64::sqrt), FuncKind::Exp => unary_num(args, f64::exp),
+        FuncKind::Hypot => {
+            let sum = args.iter().try_fold(0.0, |acc, q| Some(acc + num_arg(*q)?.powi(2)))?;
+            finite_num(sum.sqrt())
+        }
+        FuncKind::Log => match args {
+            [Quantity::Num(x)] => finite_num(x.ln()),
+            [Quantity::Num(x), Quantity::Num(b)] if *x > 0.0 && *b > 0.0 && *b != 1.0 => finite_num(x.log(*b)),
+            _ => None,
+        },
+        FuncKind::Abs => match args {
+            [Quantity::Num(v)] => finite_num(v.abs()),
+            [Quantity::Len { px, pct }] => finite_len(px.abs(), pct.abs()),
+            _ => None,
+        },
+        FuncKind::Sign => {
+            let &[q] = args else { return None; };
+            let v = match q {
+                Quantity::Num(v) => v,
+                Quantity::Len { px, pct: 0.0 } => px,
+                Quantity::Len { px: 0.0, pct } => pct,
+                _ => return None,
+            };
+            finite_num((v > 0.0) as u8 as f64 - (v < 0.0) as u8 as f64)
+        }
+    }
+}
+
 fn into_resolved(value: Quantity) -> Option<ResolvedLengthPct> {
     match value {
         Quantity::Num(n) => (n == 0.0).then_some(ResolvedLengthPct::Px(0.0)),
@@ -405,6 +496,7 @@ struct Parser<'a> {
     max_nodes: usize,
     max_depth: usize,
     ctx: &'a EvalContext,
+    size_basis: Option<Quantity>,
 }
 
 impl Parser<'_> {
@@ -484,11 +576,16 @@ impl Parser<'_> {
                 self.count()?;
                 Some(Quantity::Len { px: 0.0, pct: n })
             }
+            Tok::Kw("size") => {
+                self.pos += 1;
+                self.count()?;
+                self.size_basis
+            }
             _ => None,
         }
     }
 
-    fn call(&mut self, kind: FuncKind, depth: usize) -> Option<Quantity> {
+    fn parse_args(&mut self, depth: usize) -> Option<Vec<Quantity>> {
         let mut args = Vec::new();
         loop {
             args.push(self.parse_bp(0, depth + 1)?);
@@ -497,20 +594,50 @@ impl Parser<'_> {
                 continue;
             }
             self.eat(b')')?;
-            break;
+            return Some(args);
         }
-        match kind {
-            FuncKind::Calc => {
-                if args.len() == 1 {
-                    args.pop()
-                } else {
-                    None
-                }
-            }
-            FuncKind::Min => minmax(&args, true),
-            FuncKind::Max => minmax(&args, false),
-            FuncKind::Clamp => clamp_args(&args),
+    }
+
+    fn call(&mut self, kind: FuncKind, depth: usize) -> Option<Quantity> {
+        if kind == FuncKind::CalcSize {
+            return self.call_calc_size(depth);
         }
+        if kind == FuncKind::Round {
+            return self.call_round(depth);
+        }
+        let args = self.parse_args(depth)?;
+        eval_call(kind, &args)
+    }
+
+    #[rustfmt::skip]
+    fn call_round(&mut self, depth: usize) -> Option<Quantity> {
+        let kw = match self.peek()? {
+            Tok::Kw(k @ ("nearest" | "up" | "down" | "to-zero")) => { self.pos += 1; self.count()?; self.eat(b',')?; k }
+            _ => "nearest",
+        };
+        let args = self.parse_args(depth)?;
+        if args.len() != 2 { return None; }
+        binary_map(*args.first()?, *args.get(1)?, |x, y| {
+            if y == 0.0 { return None; }
+            let q = x / y;
+            let r = match kw { "up" => q.ceil(), "down" => q.floor(), "to-zero" => q.trunc(), _ => q.round() };
+            (r * y).is_finite().then_some(r * y)
+        })
+    }
+
+    #[rustfmt::skip]
+    fn call_calc_size(&mut self, depth: usize) -> Option<Quantity> {
+        let basis = match self.peek()? {
+            Tok::Kw("auto" | "fit-content" | "min-content" | "max-content") => { self.pos += 1; self.count()?; finite_num(0.0)? }
+            _ => self.parse_bp(0, depth + 1)?,
+        };
+        self.eat(b',')?;
+        let previous = self.size_basis.replace(basis);
+        let args = self.parse_args(depth);
+        self.size_basis = previous;
+        let args = args?;
+        let &[value] = args.as_slice() else { return None; };
+        Some(value)
     }
 }
 
@@ -565,5 +692,44 @@ mod tests {
         assert_eq!(eval_calc("calc((((((((((1px))))))))))", &c, &small), None);
         let deep = format!("calc({}1px{})", "(".repeat(500), ")".repeat(501));
         assert_eq!(eval_calc(&deep, &c, &l), None);
+    }
+
+    #[test]
+    fn math_functions_and_constants() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        assert_eq!(eval_calc("calc(100px * sin(30deg))", &c, &l), px(50.0));
+        assert_eq!(eval_calc("calc(100px * cos(60deg))", &c, &l), px(50.0));
+        assert_eq!(eval_calc("calc(100px * tan(45deg))", &c, &l), px(100.0));
+        assert_eq!(eval_calc("calc(100px * sin(pi / 2))", &c, &l), px(100.0));
+        assert_eq!(eval_calc("calc(100px * cos(acos(0.5)))", &c, &l), px(50.0));
+        assert_eq!(eval_calc("calc(100px * tan(atan(1)))", &c, &l), px(100.0));
+        assert_eq!(eval_calc("atan2(0, 1)", &c, &l), px(0.0));
+        assert_eq!(eval_calc("calc(100px * pow(2, 3))", &c, &l), px(800.0));
+        assert_eq!(eval_calc("calc(10px * sqrt(9))", &c, &l), px(30.0));
+        assert_eq!(eval_calc("calc(10px * hypot(3, 4))", &c, &l), px(50.0));
+        assert_eq!(eval_calc("calc(10px * log(100, 10))", &c, &l), px(20.0));
+        assert_eq!(eval_calc("calc(10px * exp(0))", &c, &l), px(10.0));
+        assert_eq!(eval_calc("calc(100px * sin(0.25turn))", &c, &l), px(100.0));
+        assert_eq!(eval_calc("calc(10px * sqrt(-1))", &c, &l), None);
+        assert_eq!(eval_calc("calc(10px * log(0))", &c, &l), None);
+    }
+
+    #[test]
+    fn round_mod_rem_abs_sign_and_calc_size() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        assert_eq!(eval_calc("round(10px, 3px)", &c, &l), px(9.0));
+        assert_eq!(eval_calc("round(up, 10px, 3px)", &c, &l), px(12.0));
+        assert_eq!(eval_calc("round(down, 10px, 3px)", &c, &l), px(9.0));
+        assert_eq!(eval_calc("round(to-zero, -10px, 3px)", &c, &l), px(-9.0));
+        assert_eq!(eval_calc("mod(10px, 3px)", &c, &l), px(1.0));
+        assert_eq!(eval_calc("mod(-1px, 3px)", &c, &l), px(2.0));
+        assert_eq!(eval_calc("rem(-1px, 3px)", &c, &l), px(-1.0));
+        assert_eq!(eval_calc("calc(10px + abs(-5px))", &c, &l), px(15.0));
+        assert_eq!(eval_calc("calc(100px * sign(-0.25))", &c, &l), px(-100.0));
+        assert_eq!(eval_calc("calc(10px * sign(0))", &c, &l), px(0.0));
+        assert_eq!(eval_calc("calc-size(auto, 10px + 5px)", &c, &l), px(15.0));
+        assert_eq!(eval_calc("calc-size(10px, size * 2)", &c, &l), px(20.0));
+        assert_eq!(eval_calc("calc-size(fit-content, size)", &c, &l), px(0.0));
+        assert_eq!(eval_calc("round(10px, 0px)", &c, &l), None);
     }
 }

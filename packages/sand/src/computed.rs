@@ -4,13 +4,16 @@
 
 //! Arena-backed computed style pool with structural dedup and copy-on-write chains.
 
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::FxHasher;
 
 use crate::atom::{AtomId, AtomTable};
 
+pub mod bg_filters;
+pub mod grid;
 mod serialize;
+pub mod shadows_transforms;
 mod types;
 
 pub use types::*;
@@ -47,34 +50,113 @@ pool_index!(
     FontFamilyId
 );
 
+fn hash_item<T: Hash>(value: &T) -> u32 {
+    let mut hasher = FxHasher::default();
+    value.hash(&mut hasher);
+    hasher.finish() as u32
+}
+
+fn table_capacity(count: usize) -> usize {
+    let mut cap = 4usize;
+    while cap * 7 < count * 10 {
+        cap *= 2;
+    }
+    cap
+}
+
 #[derive(Clone, Debug)]
 struct Interner<T, Id> {
     items: Vec<T>,
-    lookup: FxHashMap<T, Id>,
+    slots: Vec<(u32, u32)>,
+    _id: std::marker::PhantomData<Id>,
 }
 
-impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
+impl<T: Eq + Hash, Id: PoolIndex> Interner<T, Id> {
     fn with_initial(initial: T) -> Self {
-        let mut lookup = FxHashMap::default();
-        lookup.insert(initial.clone(), Id::from_index(0));
-        Self {
+        let mut interner = Self {
             items: vec![initial],
-            lookup,
-        }
+            slots: Vec::new(),
+            _id: std::marker::PhantomData,
+        };
+        interner.ensure_slots();
+        interner
     }
 
     fn intern(&mut self, value: T) -> Id {
-        if let Some(&id) = self.lookup.get(&value) {
+        self.ensure_slots();
+        let hash = hash_item(&value);
+        if let Some(id) = self.lookup_id(hash, &value) {
             return id;
         }
-        let id = Id::from_index(self.items.len());
-        self.lookup.insert(value.clone(), id);
-        self.items.push(value);
-        id
+        self.push_new(value, hash)
     }
 
     fn get(&self, id: Id) -> &T {
         self.items.get(id.index()).unwrap_or(&self.items[0])
+    }
+
+    fn release_lookup(&mut self) {
+        self.slots = Vec::new();
+        self.items.shrink_to_fit();
+    }
+
+    fn ensure_slots(&mut self) {
+        if self.slots.is_empty() {
+            self.fill_slots(table_capacity(self.items.len()));
+        }
+    }
+
+    fn lookup_id(&self, hash: u32, value: &T) -> Option<Id> {
+        let pos = self.find_slot(hash, value)?;
+        Some(Id::from_index(self.slots[pos].1.saturating_sub(1) as usize))
+    }
+
+    fn push_new(&mut self, value: T, hash: u32) -> Id {
+        let id = Id::from_index(self.items.len());
+        self.items.push(value);
+        if self.items.len() * 10 > self.slots.len() * 7 {
+            self.fill_slots(self.slots.len() * 2);
+        } else {
+            Self::place(&mut self.slots, hash, id.index() as u32 + 1);
+        }
+        id
+    }
+
+    fn place(slots: &mut [(u32, u32)], hash: u32, stored: u32) {
+        if slots.is_empty() {
+            return;
+        }
+        let mask = slots.len() - 1;
+        let mut pos = hash as usize & mask;
+        while slots[pos].1 != 0 {
+            pos = (pos + 1) & mask;
+        }
+        slots[pos] = (hash, stored);
+    }
+
+    fn find_slot(&self, hash: u32, value: &T) -> Option<usize> {
+        let mask = self.slots.len().checked_sub(1)?;
+        let mut pos = hash as usize & mask;
+        loop {
+            let (slot_hash, stored) = self.slots[pos];
+            if stored == 0 {
+                return None;
+            }
+            let index = stored.saturating_sub(1) as usize;
+            if slot_hash == hash && self.items.get(index) == Some(value) {
+                return Some(pos);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn fill_slots(&mut self, cap: usize) {
+        let mut slots = vec![(0u32, 0u32); cap];
+        for (index, item) in self.items.iter().enumerate() {
+            let hash = hash_item(item);
+            Self::place(&mut slots, hash, index as u32 + 1);
+        }
+        self.slots = slots;
     }
 }
 
@@ -93,7 +175,9 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
     }
 
     fn intern<F: Fn(T) -> T>(&mut self, value: T, project: F) -> Id {
-        if let Some(&id) = self.inner.lookup.get(&value) {
+        self.inner.ensure_slots();
+        let hash = hash_item(&value);
+        if let Some(id) = self.inner.lookup_id(hash, &value) {
             return id;
         }
         let projection = project(value.clone());
@@ -102,9 +186,7 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
         } else {
             Some(self.intern(projection, project))
         };
-        let id = Id::from_index(self.inner.items.len());
-        self.inner.lookup.insert(value.clone(), id);
-        self.inner.items.push(value);
+        let id = self.inner.push_new(value, hash);
         self.inherited.push(inherited.unwrap_or(id));
         id
     }
@@ -118,6 +200,11 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
             .get(id.index())
             .copied()
             .unwrap_or(Id::from_index(0))
+    }
+
+    fn release_lookup(&mut self) {
+        self.inner.release_lookup();
+        self.inherited.shrink_to_fit();
     }
 }
 
@@ -210,6 +297,17 @@ impl StylePool {
 
     pub fn intern_atom(&mut self, name: &str) -> AtomId {
         self.atoms.intern(name)
+    }
+
+    /// Drop lookup indexes and spare capacity for read-only use after styling.
+    pub fn release_lookup_tables(&mut self) {
+        self.boxes.release_lookup();
+        self.rares.release_lookup();
+        self.paints.release_lookup();
+        self.custom_props.release_lookup();
+        self.cssom_extras.release_lookup();
+        self.font_families.release_lookup();
+        self.atoms.release_lookup();
     }
 
     pub fn set_custom_prop(
@@ -503,5 +601,61 @@ mod tests {
             pool.serialize_property(id, "DISPLAY").as_deref(),
             Some("flex")
         );
+    }
+
+    #[test]
+    fn release_lookup_tables_preserves_and_reinterns() {
+        let mut pool = StylePool::new();
+        let accent = pool.intern_atom("--accent");
+        let custom = pool.set_custom_prop(CustomPropsId(0), accent, "red".to_owned());
+        let rare = RareLayout {
+            padding: [LengthPct::Px(3.0); 4],
+            ..RareLayout::default()
+        };
+        let rare_id = pool.intern_rare_layout(rare);
+        let paint = PaintStyle {
+            color: Rgba8::rgba(1, 2, 3, 255),
+            ..PaintStyle::default()
+        };
+        let paint_id = pool.intern_paint(paint);
+        let extra = CssomExtra {
+            cursor: Some("pointer".to_owned()),
+            ..CssomExtra::default()
+        };
+        let extra_id = pool.intern_cssom_extra(extra.clone());
+        let fonts = vec!["Arial".to_owned()];
+        let fonts_id = pool.intern_font_families(fonts.clone());
+        let mut boxed = pool.inherit_from(StyleId::INITIAL);
+        boxed.display = DisplayMode::Block;
+        boxed.custom_props = custom;
+        boxed.rare_layout = rare_id;
+        boxed.paint = paint_id;
+        boxed.cssom_extra = extra_id;
+        let box_id = pool.intern_box(boxed);
+        pool.release_lookup_tables();
+        assert_eq!(pool.get(box_id).display, DisplayMode::Block);
+        assert_eq!(pool.rare_layout(rare_id).padding, [LengthPct::Px(3.0); 4]);
+        assert_eq!(pool.paint(paint_id).color, Rgba8::rgba(1, 2, 3, 255));
+        assert_eq!(pool.cssom_extra(extra_id), &extra);
+        assert_eq!(pool.font_families(fonts_id), &fonts[..]);
+        assert_eq!(pool.get_custom_prop(custom, accent), Some("red"));
+        assert_eq!(
+            pool.serialize_property(box_id, "--accent").as_deref(),
+            Some("red")
+        );
+        assert_eq!(pool.lookup_atom("--accent"), Some(accent));
+        assert_eq!(pool.intern_atom("--accent"), accent);
+        assert_eq!(pool.intern_box(boxed), box_id);
+        assert_eq!(pool.intern_rare_layout(rare), rare_id);
+        assert_eq!(pool.intern_paint(paint), paint_id);
+        assert_eq!(pool.intern_cssom_extra(extra), extra_id);
+        assert_eq!(pool.intern_font_families(fonts), fonts_id);
+        assert_eq!(
+            pool.set_custom_prop(CustomPropsId(0), accent, "red".to_owned()),
+            custom
+        );
+        let custom2 = pool.set_custom_prop(CustomPropsId(0), accent, "blue".to_owned());
+        assert_ne!(custom2, custom);
+        assert_eq!(pool.get_custom_prop(custom2, accent), Some("blue"));
     }
 }

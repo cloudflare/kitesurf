@@ -38,6 +38,11 @@ impl DocumentStyles {
             .copied()
             .unwrap_or(StyleId::INITIAL)
     }
+
+    /// Drop interning lookup tables once the document enters read-only layout/paint.
+    pub fn release_intern_tables(&mut self) {
+        self.pool.release_lookup_tables();
+    }
 }
 
 pub fn resolve_document<D: DomView, M: MediaEnv, F: FontMetrics>(
@@ -76,10 +81,11 @@ pub fn restyle_subtree<D: DomView, M: MediaEnv, F: FontMetrics>(
         .parent(root)
         .map_or(StyleId::INITIAL, |p| styles.style_for(p.as_usize()));
     let mut filter = AncestorFilter::new();
+    let mut lower = String::new();
     let mut current = dom.parent(root);
     while let Some(node) = current {
         if dom.is_element(node) {
-            push_ancestor_keys(dom, node, &mut filter);
+            push_ancestor_keys(dom, node, &mut filter, &mut lower);
         }
         current = dom.parent(node);
     }
@@ -132,6 +138,9 @@ struct Resolver<'a, D: DomView> {
     env: ResolveEnv,
     filters_safe: bool,
     classes: Vec<String>,
+    candidates: Candidates,
+    expanded: Vec<IndexedDecl>,
+    tag_buf: String,
 }
 
 impl<'a, D: DomView> Resolver<'a, D> {
@@ -148,6 +157,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             env,
             filters_safe,
             classes: Vec::new(),
+            candidates: Candidates::new(),
+            expanded: Vec::new(),
+            tag_buf: String::new(),
         }
     }
 
@@ -182,12 +194,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
             && hints.is_empty()
             && self.dom.id_str(node).is_none()
             && self.dom.inline_style(node).is_none();
-        let shared = prev.filter(|p| {
-            shareable
-                && p.fingerprint == fingerprint
-                && self.dom.tag_name(p.node) == self.dom.tag_name(node)
-                && same_classes(self.dom, p.node, node, &mut self.classes)
-        });
+        let shared = if shareable {
+            prev.filter(|p| {
+                p.fingerprint == fingerprint
+                    && self.dom.tag_name(p.node) == self.dom.tag_name(node)
+                    && same_classes(self.dom, p.node, node, &mut self.classes)
+            })
+        } else {
+            None
+        };
         let style = match shared {
             Some(p) => p.style,
             None => self.resolve_uncached(node, parent_style, filter, &hints, &mut styles.pool),
@@ -202,25 +217,28 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         if let Some(child) = self.dom.first_child(node) {
             let mut child_filter = filter;
-            push_ancestor_keys(self.dom, node, &mut child_filter);
+            let dom = self.dom;
+            push_ancestor_keys(dom, node, &mut child_filter, &mut self.tag_buf);
             stack.push(Frame::new(style, child_filter, child));
         }
     }
 
     fn resolve_uncached(
-        &self,
+        &mut self,
         node: NodeId,
         parent_style: StyleId,
         filter: AncestorFilter,
         hints: &[(PropertyId, String)],
         pool: &mut StylePool,
     ) -> StyleId {
-        let mut candidates: Candidates = SmallVec::new();
-        self.gather_candidates(node, &mut candidates);
-        let mut expanded: Vec<IndexedDecl> = Vec::new();
+        let dom = self.dom;
+        let index = self.index;
+        let candidates = &mut self.candidates;
+        candidates.clear();
+        gather_candidates(dom, index, node, candidates, &mut self.tag_buf);
         let mut winners: Winners<'_> = SmallVec::new();
-        for &idx in &candidates {
-            let Some(rule) = self.index.rules.get(idx as usize) else {
+        for &idx in &self.candidates {
+            let Some(rule) = index.rules.get(idx as usize) else {
                 continue;
             };
             let Some(hops) = self.match_rule(node, rule, filter) else {
@@ -228,7 +246,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             };
             let start = rule.decl_start as usize;
             let end = start.saturating_add(rule.decl_len as usize);
-            for decl in self.index.decls.get(start..end).unwrap_or(&[]) {
+            for decl in index.decls.get(start..end).unwrap_or(&[]) {
                 push_winner(&mut winners, rule_key(rule, decl, hops), decl);
             }
         }
@@ -243,39 +261,25 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 value: text,
             });
         }
-        if let Some(style_text) = self.dom.inline_style(node) {
+        if let Some(style_text) = dom.inline_style(node) {
+            self.expanded.clear();
             let raw = parse_declaration_list(style_text, self.limits);
             for decl in &raw {
                 let name = decl.name_span.slice(style_text);
                 let value = decl.value_span.slice(style_text);
-                expand_raw_decl(name, value, decl.important, self.limits, &mut expanded);
+                expand_raw_decl(name, value, decl.important, self.limits, &mut self.expanded);
             }
-            for (order, decl) in expanded.iter().enumerate() {
+            for (order, decl) in self.expanded.iter().enumerate() {
                 let key = simple_key(Origin::Inline, decl.important, order as u32);
                 push_winner(&mut winners, key, decl);
             }
         }
-        apply_declarations(parent_style, &mut winners, self.env, self.limits, pool)
-    }
-
-    fn gather_candidates(&self, node: NodeId, out: &mut Candidates) {
-        if let Some(tag) = self.dom.tag_name(node) {
-            extend_from_map(out, &self.index.by_tag, tag);
-            if tag.bytes().any(|b| b.is_ascii_uppercase()) {
-                extend_from_map(out, &self.index.by_tag, &tag.to_ascii_lowercase());
-            }
+        let resolved = apply_declarations(parent_style, &mut winners, self.env, self.limits, pool);
+        drop(winners);
+        if self.expanded.capacity() > 256 {
+            self.expanded = Vec::new();
         }
-        if let Some(id) = self.dom.id_str(node) {
-            extend_from_map(out, &self.index.by_id, id);
-        }
-        let by_class = &self.index.by_class;
-        self.dom.for_each_class(node, &mut |class| {
-            out.extend_from_slice(by_class.get(class).map_or(&[], Vec::as_slice));
-        });
-        out.extend_from_slice(&self.index.by_attr);
-        out.extend_from_slice(&self.index.universal);
-        out.sort_unstable();
-        out.dedup();
+        resolved
     }
 
     fn match_rule(&self, node: NodeId, rule: &IndexedRule, filter: AncestorFilter) -> Option<u16> {
@@ -348,10 +352,47 @@ fn extend_from_map(out: &mut Candidates, map: &FxHashMap<String, Vec<u32>>, key:
     }
 }
 
-fn push_ancestor_keys<D: DomView>(dom: &D, node: NodeId, filter: &mut AncestorFilter) {
+fn gather_candidates<D: DomView>(
+    dom: &D,
+    index: &RuleIndex,
+    node: NodeId,
+    out: &mut Candidates,
+    tag_buf: &mut String,
+) {
+    if let Some(tag) = dom.tag_name(node) {
+        extend_from_map(out, &index.by_tag, tag);
+        if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+            tag_buf.clear();
+            tag_buf.push_str(tag);
+            tag_buf.make_ascii_lowercase();
+            extend_from_map(out, &index.by_tag, tag_buf);
+        }
+    }
+    if let Some(id) = dom.id_str(node) {
+        extend_from_map(out, &index.by_id, id);
+    }
+    let by_class = &index.by_class;
+    dom.for_each_class(node, &mut |class| {
+        out.extend_from_slice(by_class.get(class).map_or(&[], Vec::as_slice));
+    });
+    out.extend_from_slice(&index.by_attr);
+    out.extend_from_slice(&index.universal);
+    out.sort_unstable();
+    out.dedup();
+}
+
+fn push_ancestor_keys<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    filter: &mut AncestorFilter,
+    lower: &mut String,
+) {
     if let Some(tag) = dom.tag_name(node) {
         if tag.bytes().any(|b| b.is_ascii_uppercase()) {
-            filter.push_str(&tag.to_ascii_lowercase());
+            lower.clear();
+            lower.push_str(tag);
+            lower.make_ascii_lowercase();
+            filter.push_str(lower);
         } else {
             filter.push_str(tag);
         }
@@ -362,16 +403,31 @@ fn push_ancestor_keys<D: DomView>(dom: &D, node: NodeId, filter: &mut AncestorFi
     dom.for_each_class(node, &mut |class| filter.push_str(class));
 }
 
+fn fill_classes<D: DomView>(dom: &D, node: NodeId, scratch: &mut Vec<String>) -> usize {
+    let mut count = 0usize;
+    dom.for_each_class(node, &mut |class| {
+        match scratch.get_mut(count) {
+            Some(slot) => {
+                slot.clear();
+                slot.push_str(class);
+            }
+            None => scratch.push(class.to_owned()),
+        }
+        count += 1;
+    });
+    count
+}
+
 fn same_classes<D: DomView>(dom: &D, a: NodeId, b: NodeId, scratch: &mut Vec<String>) -> bool {
-    scratch.clear();
-    dom.for_each_class(a, &mut |class| scratch.push(class.to_owned()));
+    let count = fill_classes(dom, a, scratch);
     let mut index = 0usize;
     let mut same = true;
     dom.for_each_class(b, &mut |class| {
-        same &= scratch.get(index).map(String::as_str) == Some(class);
+        let matches = index < count && scratch.get(index).map(String::as_str) == Some(class);
+        same &= matches;
         index += 1;
     });
-    same && index == scratch.len()
+    same && index == count
 }
 
 #[cfg(test)]
