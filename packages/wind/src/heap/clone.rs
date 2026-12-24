@@ -43,7 +43,7 @@ impl Heap {
             closures: super::Arena::empty_placeholder(),
             upvalues: super::Arena::empty_placeholder(),
             spare_lists: super::data::SpareLists::default(),
-            array_buffers: super::Arena::empty_placeholder(),
+            array_buffers: super::buffer_arena::BufferArena::empty_placeholder(),
             typed_arrays: super::Arena::empty_placeholder(),
             maps: super::Arena::empty_placeholder(),
             sets: super::Arena::empty_placeholder(),

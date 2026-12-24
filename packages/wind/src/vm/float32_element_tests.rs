@@ -394,3 +394,132 @@ fn externalizing_a_buffer_clears_its_views_fast_payload_tag() {
     assert_eq!(fixture.realm.vm.heap.header(words).payload >> 32, 0);
     assert_eq!(fixture.fast_get(0), None);
 }
+
+#[test]
+fn packed_full_buffer_views_guard_partial_zero_oob_detach_and_dataview() {
+    let mut realm = Realm::new().expect("realm");
+    let (full, part, zero, dv) = {
+        let mut eval = |source: &str| {
+            realm
+                .vm
+                .eval_source(source, &mut DefaultHost)
+                .expect("eval")
+                .as_object()
+                .expect("object")
+        };
+        eval("var buf = new ArrayBuffer(16); buf");
+        let full = eval("var full = new Uint32Array(buf); full");
+        let part = eval("var part = new Uint32Array(buf, 0, 2); part");
+        let zero = eval("var zero = new Uint8Array(0); zero");
+        let dv = eval("var dv = new DataView(buf); dv");
+        (full, part, zero, dv)
+    };
+    let vm = &mut realm.vm;
+    assert_ne!(vm.heap.header(full).payload >> 32, 0);
+    assert_eq!(vm.heap.header(part).payload >> 32, 0);
+    assert_ne!(vm.heap.header(zero).payload >> 32, 0);
+    assert_eq!(
+        ((vm.heap.header(dv).payload >> 32) as u32 & 0xF),
+        crate::builtins::typed_array::view::FAST_DATA_VIEW
+    );
+    assert_eq!(
+        fast_get_elem(vm, Value::from_object(dv), Value::from_i32(0)),
+        None
+    );
+    assert_eq!(
+        fast_set_elem(
+            vm,
+            Value::from_object(dv),
+            Value::from_i32(0),
+            Value::from_i32(42),
+        ),
+        None
+    );
+
+    check(
+        r#"(() => {
+          const buf = new ArrayBuffer(16);
+          const full = new Uint32Array(buf);
+          full.set([10, 20, 30, 40]);
+          const part = new Uint32Array(buf, 0, 2);
+          let sum = 0;
+          for (let i = 0; i < 4; i++) {
+            const v = part[i];
+            if (v !== undefined) sum += v;
+            part[i] = 99 + i;
+          }
+          return [sum, part[0], part[1], String(part[2]), full[2], full[3]].join(",");
+        })()"#,
+        "30,99,100,undefined,30,40",
+    );
+    check(
+        r#"(() => {
+          "use strict";
+          const z = new Uint8Array(0);
+          z[0] = 7;
+          return [String(z[0]), z.length].join(",");
+        })()"#,
+        "undefined,0",
+    );
+    check(
+        r#"(() => {
+          const i8 = new Int8Array(2);
+          const u8 = new Uint8Array(2);
+          const u8c = new Uint8ClampedArray(3);
+          const i16 = new Int16Array(2);
+          const u16 = new Uint16Array(2);
+          const i32 = new Int32Array(2);
+          const u32 = new Uint32Array(2);
+          const f32 = new Float32Array(2);
+          const f64 = new Float64Array(2);
+          for (let i = 0; i < 3; i++) {
+            i8[i] = -5 + i;
+            u8[i] = 250 + i;
+            u8c[i] = i === 0 ? -10 : i === 1 ? 300 : 42;
+            i16[i] = -1000 + i;
+            u16[i] = 65000 + i;
+            i32[i] = -100000 + i;
+            u32[i] = -1 + i;
+            f32[i] = 1.5 + i;
+            f64[i] = 2.25 + i;
+          }
+          u8c[2] = 1.7;
+          i32[1] = 1.9;
+          const buf = new ArrayBuffer(8);
+          const det = new Int32Array(buf);
+          det[0] = 11;
+          det[0] = { valueOf() { buf.transfer(); return 99; } };
+          return [
+            i8[0], String(i8[2]),
+            u8[0], String(u8[2]),
+            u8c[0], u8c[1], u8c[2], String(u8c[3]),
+            i16[0], String(i16[2]),
+            u16[0], String(u16[2]),
+            i32[0], i32[1], String(i32[2]),
+            u32[0], String(u32[2]),
+            f32[0], String(f32[2]),
+            f64[0], String(f64[2]),
+            String(det[0]), det.length
+          ].join(",");
+        })()"#,
+        concat!(
+            "-5,undefined,250,undefined,0,255,2,undefined,-1000,undefined,65000,undefined,",
+            "-100000,1,undefined,4294967295,undefined,1.5,undefined,2.25,undefined,",
+            "undefined,0"
+        ),
+    );
+    check(
+        r#"(() => {
+          const buf = new ArrayBuffer(16);
+          const dv = new DataView(buf);
+          const before = String(dv[0]);
+          dv[0] = 42;
+          const prop = dv[0];
+          const byte0 = new Uint8Array(buf)[0];
+          dv.setFloat64(0, 3.5, true);
+          const got = dv.getFloat64(0, true);
+          return [before, prop, byte0, got].join(",");
+        })()"#,
+        "undefined,42,0,3.5",
+    );
+}

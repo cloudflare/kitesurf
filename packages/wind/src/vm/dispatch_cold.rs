@@ -176,7 +176,7 @@ pub(super) fn fast_get_elem_index(vm: &Vm, obj: Value, index: u32) -> Option<Val
     if kind == ObjectKind::TypedArray as u64 {
         // SAFETY: same object cell as above; payload word lies in the header.
         let payload = unsafe { *cells.add((base + 2) as usize) };
-        return typed_get_fast(vm, payload, (word3 >> 32) as u32, index);
+        return typed_get_fast(vm, payload, index);
     }
     let elements_raw = word1 as u32;
     if elements_raw == 0 || kind == ObjectKind::Host as u64 {
@@ -222,7 +222,7 @@ pub(super) fn fast_set_elem_index(
     if kind == ObjectKind::TypedArray as u64 {
         // SAFETY: same object cell as above; payload word lies in the header.
         let payload = unsafe { *cells.add((base + 2) as usize) };
-        return typed_set_fast(vm, payload, (word3 >> 32) as u32, index, value);
+        return typed_set_fast(vm, payload, index, value);
     }
     let elements_raw = word1 as u32;
     if kind == ObjectKind::Array as u64 {
@@ -270,54 +270,54 @@ fn load_chunk<const N: usize>(bytes: &[u8], index: u32) -> Option<[u8; N]> {
 }
 
 #[inline(always)]
-fn store_chunk<const N: usize>(bytes: &mut [u8], index: u32, element: [u8; N]) -> Option<()> {
-    *bytes.as_chunks_mut::<N>().0.get_mut(index as usize)? = element;
-    Some(())
+fn store_chunk<const N: usize>(bytes: &mut [u8], index: u32, element: [u8; N]) {
+    if let Some(slot) = bytes.as_chunks_mut::<N>().0.get_mut(index as usize) {
+        *slot = element;
+    }
+}
+
+macro_rules! chunk_or_undef {
+    ($bytes:expr, $index:expr) => {
+        match load_chunk($bytes, $index) {
+            Some(raw) => raw,
+            None => return Some(Value::UNDEFINED),
+        }
+    };
 }
 
 #[inline(always)]
-fn typed_get_fast(vm: &Vm, payload_word: u64, length: u32, index: u32) -> Option<Value> {
+fn typed_get_fast(vm: &Vm, payload_word: u64, index: u32) -> Option<Value> {
     let fast = (payload_word >> 32) as u32;
     if fast == 0 {
         let value = typed_get_view(vm, payload_word as u32, index);
         return (!value.is_empty()).then_some(value);
     }
-    if index >= length {
-        return ((fast & 0xF) as u8 <= realm::TYPED_FLOAT64).then_some(Value::UNDEFINED);
-    }
-    let bytes = vm.heap.array_buffers.get_raw(fast >> 4)?.owned()?;
+    let bytes = vm.heap.array_buffers.bytes_raw(fast >> 4)?;
     Some(match (fast & 0xF) as u8 {
         realm::TYPED_INT8 => {
-            Value::from_i32(i32::from(i8::from_le_bytes(load_chunk(bytes, index)?)))
+            Value::from_i32(i32::from(i8::from_le_bytes(chunk_or_undef!(bytes, index))))
         }
         realm::TYPED_UINT8 | realm::TYPED_UINT8_CLAMPED => {
-            Value::from_i32(i32::from(u8::from_le_bytes(load_chunk(bytes, index)?)))
+            Value::from_i32(i32::from(u8::from_le_bytes(chunk_or_undef!(bytes, index))))
         }
         realm::TYPED_INT16 => {
-            Value::from_i32(i32::from(i16::from_le_bytes(load_chunk(bytes, index)?)))
+            Value::from_i32(i32::from(i16::from_le_bytes(chunk_or_undef!(bytes, index))))
         }
         realm::TYPED_UINT16 => {
-            Value::from_i32(i32::from(u16::from_le_bytes(load_chunk(bytes, index)?)))
+            Value::from_i32(i32::from(u16::from_le_bytes(chunk_or_undef!(bytes, index))))
         }
-        realm::TYPED_INT32 => Value::from_i32(i32::from_le_bytes(load_chunk(bytes, index)?)),
-        realm::TYPED_UINT32 => Value::from_u32(u32::from_le_bytes(load_chunk(bytes, index)?)),
+        realm::TYPED_INT32 => Value::from_i32(i32::from_le_bytes(chunk_or_undef!(bytes, index))),
+        realm::TYPED_UINT32 => Value::from_u32(u32::from_le_bytes(chunk_or_undef!(bytes, index))),
         realm::TYPED_FLOAT32 => {
-            let raw = f32::from_le_bytes(load_chunk(bytes, index)?);
-            Value::from_number(f64::from(raw))
+            Value::from_number(f64::from(f32::from_le_bytes(chunk_or_undef!(bytes, index))))
         }
-        realm::TYPED_FLOAT64 => Value::from_f64(f64::from_le_bytes(load_chunk(bytes, index)?)),
+        realm::TYPED_FLOAT64 => Value::from_f64(f64::from_le_bytes(chunk_or_undef!(bytes, index))),
         _ => return None,
     })
 }
 
 #[inline(always)]
-fn typed_set_fast(
-    vm: &mut Vm,
-    payload_word: u64,
-    length: u32,
-    index: u32,
-    value: Value,
-) -> Option<bool> {
+fn typed_set_fast(vm: &mut Vm, payload_word: u64, index: u32, value: Value) -> Option<bool> {
     let fast = (payload_word >> 32) as u32;
     if fast == 0 {
         return match typed_set_view(vm, payload_word as u32, index, value) {
@@ -331,32 +331,31 @@ fn typed_set_fast(
     if !(value.is_i32() || (is_float && value.is_f64())) {
         return None;
     }
-    if index >= length {
-        return (kind <= realm::TYPED_FLOAT64).then_some(true);
-    }
-    let mut data = vm.heap.array_buffers.get_raw_mut_same_bytes(fast >> 4)?;
-    let bytes = data.owned_mut()?.as_mut_slice();
-    let int = value.as_i32().unwrap_or(0);
+    let bytes = vm.heap.array_buffers.bytes_raw_mut(fast >> 4)?;
     match kind {
         realm::TYPED_INT8 | realm::TYPED_UINT8 => {
-            store_chunk(bytes, index, (int as u8).to_le_bytes())?;
+            store_chunk(bytes, index, (value.as_i32_unchecked() as u8).to_le_bytes());
         }
         realm::TYPED_UINT8_CLAMPED => {
-            store_chunk(bytes, index, (int.clamp(0, 255) as u8).to_le_bytes())?;
+            let clamped = value.as_i32_unchecked().clamp(0, 255) as u8;
+            store_chunk(bytes, index, clamped.to_le_bytes());
         }
         realm::TYPED_INT16 | realm::TYPED_UINT16 => {
-            store_chunk(bytes, index, (int as u16).to_le_bytes())?;
+            let raw = (value.as_i32_unchecked() as u16).to_le_bytes();
+            store_chunk(bytes, index, raw);
         }
         realm::TYPED_INT32 | realm::TYPED_UINT32 => {
-            store_chunk(bytes, index, int.to_le_bytes())?;
+            store_chunk(bytes, index, value.as_i32_unchecked().to_le_bytes());
         }
         realm::TYPED_FLOAT32 => {
-            let number = value.as_number_unchecked();
-            store_chunk(bytes, index, (number as f32).to_le_bytes())?;
+            store_chunk(
+                bytes,
+                index,
+                (value.as_number_unchecked() as f32).to_le_bytes(),
+            );
         }
         realm::TYPED_FLOAT64 => {
-            let number = value.as_number_unchecked();
-            store_chunk(bytes, index, number.to_le_bytes())?;
+            store_chunk(bytes, index, value.as_number_unchecked().to_le_bytes());
         }
         _ => return None,
     }
@@ -423,7 +422,7 @@ fn typed_set_view_inner(vm: &mut Vm, payload: u32, index: u32, value: Value) -> 
         return Some(true);
     }
     let mut data = vm.heap.array_buffers.get_raw_mut_same_bytes(view.data)?;
-    let bytes = data.owned_mut()?.as_mut_slice();
+    let bytes = data.owned_mut()?;
     let int = value.as_i32().unwrap_or(0);
     match view.kind {
         realm::TYPED_INT8 | realm::TYPED_UINT8 => {

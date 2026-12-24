@@ -172,11 +172,10 @@ pub(super) fn dv_get_f64(
     if end > length {
         return Value::EMPTY;
     }
-    let Some(data) = vm.heap.array_buffers.get_raw(data_slot) else {
-        return Value::EMPTY;
-    };
-    let Some(bytes) = data
-        .owned()
+    let Some(bytes) = vm
+        .heap
+        .array_buffers
+        .bytes_raw(data_slot)
         .and_then(|bytes| bytes.get(offset..end))
         .and_then(|bytes| bytes.try_into().ok())
     else {
@@ -232,11 +231,10 @@ pub(super) fn dv_set_f64(
     } else {
         raw.to_be_bytes()
     };
-    let Some(mut data) = vm.heap.array_buffers.get_raw_mut_same_bytes(data_slot) else {
-        return Value::EMPTY;
-    };
-    let Some(slot) = data
-        .owned_mut()
+    let Some(slot) = vm
+        .heap
+        .array_buffers
+        .bytes_raw_mut(data_slot)
         .and_then(|bytes| bytes.get_mut(offset..end))
     else {
         return Value::EMPTY;

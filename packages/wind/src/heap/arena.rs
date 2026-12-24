@@ -15,7 +15,7 @@ mod pieces;
 pub(crate) use pieces::{ArenaSweep, PIECE};
 /// How much the buffers of an arena may gain before anything looks at the size of the heap. It is
 /// a fraction of what a small heap may gain between two collections.
-const UNNOTICED_BYTES: usize = 128 * 1024;
+pub(super) const UNNOTICED_BYTES: usize = 128 * 1024;
 
 /// Backing size at which `Arena::slots` switches from doubling to quarter steps.
 /// Keeps small arenas fast while avoiding huge unused tails and pinning moves in large heaps.
@@ -47,6 +47,18 @@ pub struct ArenaMut<'a, T: BufferBytes> {
     slot: &'a mut T,
     bytes: &'a mut usize,
     before: usize,
+}
+
+impl<'a, T: BufferBytes> ArenaMut<'a, T> {
+    #[inline(always)]
+    pub(super) fn new(slot: &'a mut T, bytes: &'a mut usize) -> Self {
+        let before = slot.buffer_bytes();
+        Self {
+            slot,
+            bytes,
+            before,
+        }
+    }
 }
 
 impl<T: BufferBytes> Deref for ArenaMut<'_, T> {
@@ -84,7 +96,7 @@ pub struct ArenaMutFixed<'a, T: BufferBytes> {
 
 impl<'a, T: BufferBytes> ArenaMutFixed<'a, T> {
     #[inline(always)]
-    fn new(slot: &'a mut T) -> Self {
+    pub(super) fn new(slot: &'a mut T) -> Self {
         Self {
             #[cfg(debug_assertions)]
             before: slot.buffer_bytes(),
