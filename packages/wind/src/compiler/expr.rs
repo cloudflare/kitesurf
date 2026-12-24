@@ -765,6 +765,13 @@ impl<'a> Compiler<'a> {
             self.free_temps(mark);
             return result;
         }
+        if matches!(
+            op,
+            BinaryOp::Eq | BinaryOp::Neq | BinaryOp::StrictEq | BinaryOp::StrictNeq
+        ) && self.emit_typeof_eq(dst, op, left, right, span)?
+        {
+            return Ok(());
+        }
         if self.emit_cut(dst, (op, left, right), span)? {
             return Ok(());
         }

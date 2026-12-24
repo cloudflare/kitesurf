@@ -153,7 +153,7 @@ impl Compiler<'_> {
 
     /// Returns what `typeof` is asked about in `test`, and the operand for the type that
     /// `constant` names. A global stays out, because it may be missing.
-    fn tested_type(
+    pub(crate) fn tested_type(
         &mut self,
         test: ExprId,
         constant: ExprId,
@@ -181,6 +181,42 @@ impl Compiler<'_> {
             return Ok(None);
         }
         Ok(Some((arg, prim)))
+    }
+
+    pub(crate) fn emit_typeof_eq(
+        &mut self,
+        dst: u8,
+        op: BinaryOp,
+        left: ExprId,
+        right: ExprId,
+        span: Span,
+    ) -> Result<bool, JsError> {
+        let found = match self.tested_type(left, right)? {
+            Some(pair) => Some(pair),
+            None => self.tested_type(right, left)?,
+        };
+        let Some((value, prim)) = found else {
+            return Ok(false);
+        };
+        let equal = matches!(op, BinaryOp::Eq | BinaryOp::StrictEq);
+        let mark = self.temp_mark();
+        let reg = self.operand_reg(value)?.0;
+        let src = if reg == dst {
+            let tmp = self.alloc_temp(span)?;
+            self.emit_mov(tmp, reg, span);
+            tmp
+        } else {
+            reg
+        };
+        let end = self.new_label();
+        self.emit_bool(equal, dst, span);
+        let header = encode_abx(Opcode::CmpPrimJmp, src, prim);
+        self.ctx_mut()
+            .emit_test(header, CompareTest::StrictEq, end, true, span);
+        self.emit_bool(!equal, dst, span);
+        self.bind_label(end);
+        self.free_temps(mark);
+        Ok(true)
     }
 
     /// Tests an equality with a constant on either side, or returns false if there is none. A

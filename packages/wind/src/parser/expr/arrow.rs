@@ -289,6 +289,7 @@ impl Parser<'_> {
         self.validate_params(&params, final_strict, true, had_use_strict)?;
         let mentions_arguments = self.mentions_arguments;
         let mentions_new_target = self.mentions_new_target;
+        let mentions_super = self.mentions_super;
         let has_direct_eval = self.has_direct_eval;
         let has_var = self.has_var;
         let lazy = self.function_lazy_bits(true);
@@ -307,6 +308,7 @@ impl Parser<'_> {
             span,
             mentions_arguments,
             mentions_new_target,
+            mentions_super,
             has_direct_eval,
             has_var,
             lazy,

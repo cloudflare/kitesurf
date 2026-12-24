@@ -39,6 +39,8 @@ mod global_declarations;
 #[path = "with_env.rs"]
 mod with_env;
 
+pub(super) use with_env::skip_empty_scope_step;
+
 use define::{define_accessor_prop, define_computed_prop, define_data_prop};
 
 pub(super) use direct_eval::{
@@ -148,9 +150,6 @@ fn step_ext(
         }
         super::call::store_pc(vm, *pc);
         return yield_op(vm, host, ExtOp::Yield, args, instr_pc, base);
-    }
-    if op_byte == ExtOp::FindScope as u8 && with_env::skip_empty_scope(vm, base, args) {
-        return ExtOutcome::Continue;
     }
     super::call::store_pc(vm, *pc);
     if op_byte == ExtOp::IterStep as u8 {
@@ -696,7 +695,7 @@ fn run_ext(
         | ExtOp::ScopeThis
         | ExtOp::ScopeDelete
         | ExtOp::GlobalDelete
-        | ExtOp::VariableScope => with_env::scope_op(vm, host, base, op, args, instr_pc),
+        | ExtOp::VariableScope => with_env::scope_op(vm, host, base, op, args, instr_pc, pc),
         ExtOp::GetNewTarget => {
             let frame = vm.frames.last().copied();
             let value = frame.map_or(Value::UNDEFINED, |frame| vm.new_target_of(frame));

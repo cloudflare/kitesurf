@@ -10,6 +10,7 @@ use crate::host::HostHooks;
 use crate::value::{ChunkId, Value};
 
 use super::super::{OpResult, Vm, exception, property};
+use super::super::dispatch_cold::Resume;
 use super::super::frame::{MAX_CALL_DEPTH, NO_RESULT};
 use super::super::ic::{
     Entered, GETTER_SLOTS, accessor_target_at, cached_getter, cached_setter, note_getter_miss,
@@ -135,14 +136,31 @@ pub(crate) fn enter_private(
 /// Starts the function that sets the fields of `object`. It gets registers above all others, so
 /// the arguments of the constructor stay where they are, however many there are.
 pub(crate) fn enter_field_init(vm: &mut Vm, init: Value, object: Value, instr_pc: u32) -> bool {
-    let call = Call {
-        function: init,
-        this: object,
-        argument: None,
-        dest: NO_RESULT,
-        resume_pc: instr_pc + 2,
+    enter_field_init_resume(vm, init, object, instr_pc).is_some()
+}
+
+pub(crate) fn enter_field_init_resume(
+    vm: &mut Vm,
+    init: Value,
+    object: Value,
+    instr_pc: u32,
+) -> Option<Resume> {
+    let callee = init.as_object()?;
+    if vm.frames.len() >= MAX_CALL_DEPTH {
+        return None;
+    }
+    let target = find_plain(vm, callee)?;
+    let base = vm.register_top();
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.pc = instr_pc + 2;
+    }
+    let place = Place {
+        ret_dst: NO_RESULT,
+        ..Place::new(base, 0)
     };
-    enter(vm, call).is_some()
+    let frame = push(vm, &target, place);
+    vm.regs[base] = object;
+    Some(Resume::at_code(vm, &frame, target.code))
 }
 
 /// Checks frame depth and pushes a pre-resolved getter or setter frame in one place so

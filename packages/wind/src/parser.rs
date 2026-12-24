@@ -216,6 +216,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) label_names: FxHashSet<Atom>,
     pub(crate) mentions_arguments: bool,
     pub(crate) mentions_new_target: bool,
+    pub(crate) mentions_super: bool,
     pub(crate) has_direct_eval: bool,
     pub(crate) has_var: bool,
     pub(crate) eval_privates: Vec<Atom>,
@@ -448,6 +449,7 @@ impl<'a> Parser<'a> {
             label_names: FxHashSet::default(),
             mentions_arguments: false,
             mentions_new_target: false,
+            mentions_super: false,
             has_direct_eval: false,
             has_var: false,
             eval_privates: Vec::new(),
@@ -540,6 +542,7 @@ impl<'a> Parser<'a> {
             span: fn_span,
             mentions_arguments,
             mentions_new_target,
+            mentions_super: false,
             has_direct_eval,
             has_var,
             lazy,
@@ -598,6 +601,7 @@ impl<'a> Parser<'a> {
         };
         self.mentions_arguments = false;
         self.mentions_new_target = false;
+        self.mentions_super = false;
         self.has_direct_eval = false;
         self.has_var = false;
         self.enter_lazy_scope();
@@ -669,13 +673,6 @@ impl<'a> Parser<'a> {
         // the arrow; the enclosing function must store both so the arrow can capture them.
         let inner_mentions_arguments = self.mentions_arguments || self.has_direct_eval;
         let inner_mentions_new_target = self.mentions_new_target || self.has_direct_eval;
-        let inner_dynamic =
-            self.has_dynamic || self.has_direct_eval || self.has_with || self.has_private;
-        let inner_with = self.has_with;
-        let inner_private = self.has_private;
-        let saved_dynamic = saved.lazy_flags & 1 != 0;
-        let saved_with = saved.lazy_flags & 2 != 0;
-        let saved_private = saved.lazy_flags & 4 != 0;
         let saved_depth = u32::from(saved.lazy_depth);
         let saved_refs_len = saved.lazy_refs_len as usize;
         self.strict = saved.strict;
@@ -688,11 +685,9 @@ impl<'a> Parser<'a> {
             saved.mentions_arguments || (saved.inner_is_arrow && inner_mentions_arguments);
         self.mentions_new_target =
             saved.mentions_new_target || (saved.inner_is_arrow && inner_mentions_new_target);
+        self.restore_scope_flags(saved.lazy_flags, saved.inner_is_arrow);
         self.has_direct_eval = saved.has_direct_eval;
         self.has_var = saved.has_var;
-        self.has_dynamic = saved_dynamic || inner_dynamic;
-        self.has_with = saved_with || inner_with;
-        self.has_private = saved_private || inner_private;
         self.finish_lazy_scope(saved_depth, saved_refs_len, saved.inner_is_arrow)
     }
     pub(crate) fn checkpoint(&mut self) -> Checkpoint {
@@ -736,9 +731,7 @@ impl<'a> Parser<'a> {
         let cp_depth = u32::from(cp.lazy_depth);
         let cp_refs_len = cp.lazy_refs_len as usize;
         self.restore_lazy_checkpoint(cp_depth, cp_refs_len);
-        self.has_dynamic = cp.lazy_flags & 1 != 0;
-        self.has_with = cp.lazy_flags & 2 != 0;
-        self.has_private = cp.lazy_flags & 4 != 0;
+        self.restore_checkpoint_flags(cp.lazy_flags);
     }
 
     #[inline]

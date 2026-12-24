@@ -1029,6 +1029,10 @@ impl Vm {
                             pc = ipc.wrapping_add(2);
                             continue;
                         }
+                    } else if op_byte == ExtOp::FindScope as u8 && !self.has_dynamic_binding {
+                        pin.set_reg(usize::from(decode_bx(word) as u8), Value::UNDEFINED);
+                        pc = ipc.wrapping_add(2 + (payload >> 24) as usize);
+                        continue;
                     } else if super::loop_ops::runs_in_loop(op_byte)
                         && let Some(step) = super::loop_ops::run(self, word, payload)
                     {
@@ -1049,6 +1053,7 @@ impl Vm {
                             let left = pin.reg(usize::from(payload as u8));
                             let right = pin.reg(usize::from((payload >> 8) as u8));
                             loose_eq_fast(self, left, right)
+                                .or_else(|| super::fast_ops::loose_eq_prim(self, left, right))
                                 .map(|equal| equal == (op == ExtOp::Eq as u8))
                         }
                         op if op == ExtOp::InstanceOf as u8 => {
@@ -1101,6 +1106,13 @@ impl Vm {
                             super::iter::builtin::step_array_iter(self, word, payload)
                     {
                         pc = ipc.wrapping_offset(step.get() as isize);
+                        continue;
+                    } else if op_byte == ExtOp::InitFields as u8
+                        && let Some(next) =
+                            super::super_construct::push_field_init_resume(self, pin.index(ipc))
+                    {
+                        pin = next.pin;
+                        pc = next.pc;
                         continue;
                     }
                     let at = pin.index(ipc);

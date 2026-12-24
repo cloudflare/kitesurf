@@ -459,10 +459,13 @@ impl<'a> Compiler<'a> {
         self.add_fixup(pc, label, kind);
     }
 
-    /// Emits an `Ext` conditional nullish jump to `label`.
+    /// Emits a `CmpPrimJmp` branching on strict `null` or `undefined` to `label`.
+    /// `PRIM_STRICT_NULLISH` keeps undetectable objects non-nullish, matching `??` and `?.`.
     pub(crate) fn emit_ext_nullish_jump(&mut self, op: ExtOp, reg: u8, label: usize, span: Span) {
         let pc = self.ctx().code.len();
-        self.emit_ext(op, reg as u16, 0, span);
+        let when = op == ExtOp::JmpIfNullish;
+        self.emit_abx(Opcode::CmpPrimJmp, reg, PRIM_STRICT_NULLISH, span);
+        self.emit(if when { JUMP_WHEN_TRUE } else { 0 }, span);
         self.add_fixup(pc, label, FixupKind::ExtRel24);
     }
 

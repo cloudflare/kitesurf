@@ -122,7 +122,9 @@ impl<'a> SinglePass<'a> {
 
     pub(super) fn emit_ext_nullish_jump(&mut self, op: ExtOp, reg: u8, label: usize, span: Span) {
         let pc = self.ctx().code.len();
-        self.emit_ext(op, u16::from(reg), 0, span);
+        let when = op == ExtOp::JmpIfNullish;
+        self.emit_abx(Opcode::CmpPrimJmp, reg, PRIM_STRICT_NULLISH, span);
+        self.emit(if when { JUMP_WHEN_TRUE } else { 0 }, span);
         self.add_fixup(pc, label, FixupKind::ExtRel24);
     }
 

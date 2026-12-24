@@ -125,6 +125,7 @@ impl Parser<'_> {
         let span = self.bump()?;
         let atom = self.atoms.intern("this");
         self.note_lazy_ref(atom);
+        self.mentions_super = true;
         Ok(self.arena.push_expr(ExprKind::Super, span))
     }
 

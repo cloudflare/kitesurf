@@ -9,9 +9,10 @@ use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
 
-use super::call::enter_field_init;
+use super::call::{enter_field_init, enter_field_init_resume};
 use super::call_cold::{fail, rooted_construct};
 use super::cold_ops::error_outcome;
+use super::dispatch_cold::Resume;
 use super::frame::{FRAME_HAS_COLD, FRAME_IS_CONSTRUCT};
 use super::{ExtOutcome, Vm, property, upvalue};
 
@@ -142,6 +143,14 @@ pub(super) fn push_field_init(vm: &mut Vm, instr_pc: u32) -> bool {
     };
     let object = vm.regs[frame.reg_base as usize];
     enter_field_init(vm, init, object, instr_pc)
+}
+
+#[inline(never)]
+pub(super) fn push_field_init_resume(vm: &mut Vm, instr_pc: u32) -> Option<Resume> {
+    let frame = vm.frames.last().copied()?;
+    let init = field_init(vm, frame.closure)?;
+    let object = *vm.regs.get(frame.reg_base as usize)?;
+    enter_field_init_resume(vm, init, object, instr_pc)
 }
 
 /// Sets the fields of the object that the running constructor works on.
@@ -326,5 +335,27 @@ mod tests {
                 "ReferenceError,0",
             ),
         ]);
+    }
+
+    #[test]
+    fn init_fields_direct_resume_and_depth_fallback() {
+        check(&[(
+            r#"class Base {
+                 a = 10;
+                 #b = this.a + 5;
+                 get sum() { return this.a + this.#b; }
+               }
+               class Sub extends Base {
+                 c = this.sum + 1;
+                 #d = this.c * 2;
+                 total() { return this.c + this.#d; }
+               }
+               class Boom {
+                 x = new Boom();
+               }
+               const s = new Sub();
+               return [s.sum, s.total(), attempt(() => new Boom())].join('|')"#,
+            "25|78|RangeError",
+        )]);
     }
 }

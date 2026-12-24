@@ -73,7 +73,7 @@ fn counted_loops_have_nothing_but_their_body_and_two_instructions() {
         (
             "{ const { a, b, c } = o; s += a + b + c }",
             &[
-                Mov, Ext, Ext, GetPropIc, Mov, GetPropIc, Mov, GetPropIc, Mov, Add, Add, Add,
+                Mov, CmpPrimJmp, Ext, GetPropIc, Mov, GetPropIc, Mov, GetPropIc, Mov, Add, Add, Add,
             ],
         ),
     ];

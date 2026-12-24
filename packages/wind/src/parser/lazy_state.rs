@@ -92,6 +92,24 @@ impl Parser<'_> {
         u8::from(self.has_dynamic)
             | (u8::from(self.has_with) << 1)
             | (u8::from(self.has_private) << 2)
+            | (u8::from(self.mentions_super) << 3)
+    }
+
+    pub(crate) fn restore_scope_flags(&mut self, saved: u8, inner_is_arrow: bool) {
+        let inner_dynamic =
+            self.has_dynamic || self.has_direct_eval || self.has_with || self.has_private;
+        let inner_super = self.mentions_super || self.has_direct_eval;
+        self.has_dynamic = (saved & 1 != 0) || inner_dynamic;
+        self.has_with = (saved & 2 != 0) || self.has_with;
+        self.has_private = (saved & 4 != 0) || self.has_private;
+        self.mentions_super = (saved & 8 != 0) || (inner_is_arrow && inner_super);
+    }
+
+    pub(crate) fn restore_checkpoint_flags(&mut self, saved: u8) {
+        self.has_dynamic = saved & 1 != 0;
+        self.has_with = saved & 2 != 0;
+        self.has_private = saved & 4 != 0;
+        self.mentions_super = saved & 8 != 0;
     }
 
     pub(crate) fn checkpoint_lazy_len(&self) -> u32 {

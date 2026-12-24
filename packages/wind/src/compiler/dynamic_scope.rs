@@ -144,6 +144,29 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    pub(crate) fn emit_find_scope_branch(
+        &mut self,
+        atom: Atom,
+        depth: u8,
+        scope: u8,
+        span: Span,
+        found: impl FnOnce(&mut Self) -> Result<(), JsError>,
+        missing: impl FnOnce(&mut Self) -> Result<(), JsError>,
+    ) -> Result<(), JsError> {
+        let find_pc = self.ctx().code.len();
+        self.emit_find_scope(atom, depth, scope, span)?;
+        let end_label = self.new_label();
+        let found_start = self.ctx().code.len();
+        found(self)?;
+        self.emit_jmp_label(end_label, span);
+        let skip = self.ctx().code.len() - found_start;
+        debug_assert!(skip > 0 && skip <= u8::MAX as usize);
+        self.ctx_mut().code[find_pc + 1] |= (skip as u32) << 24;
+        missing(self)?;
+        self.bind_label(end_label);
+        Ok(())
+    }
+
     pub(crate) fn emit_scope_get(
         &mut self,
         dst: u8,
@@ -203,8 +226,9 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let scope = self.alloc_temp(span)?;
-        self.emit_find_scope(atom, depth, scope, span)?;
-        let result = self.emit_scope_branch(
+        let result = self.emit_find_scope_branch(
+            atom,
+            depth,
             scope,
             span,
             |this| this.emit_scope_get(dst, scope, atom, span),
@@ -224,8 +248,9 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let scope = self.alloc_temp(span)?;
-        self.emit_find_scope(atom, depth, scope, span)?;
-        let result = self.emit_scope_branch(
+        let result = self.emit_find_scope_branch(
+            atom,
+            depth,
             scope,
             span,
             |this| {
@@ -276,8 +301,9 @@ impl<'a> Compiler<'a> {
             let atom_span = node.span;
             if let Resolved::Dynamic { depth } = self.resolve_name(atom)? {
                 let mark = self.temp_mark();
-                self.emit_find_scope(atom, depth, base + 1, atom_span)?;
-                let result = self.emit_scope_branch(
+                let result = self.emit_find_scope_branch(
+                    atom,
+                    depth,
                     base + 1,
                     atom_span,
                     |this| {
@@ -306,8 +332,9 @@ impl<'a> Compiler<'a> {
             Resolved::Dynamic { depth } => {
                 let mark = self.temp_mark();
                 let scope = self.alloc_temp(span)?;
-                self.emit_find_scope(atom, depth, scope, span)?;
-                let result = self.emit_scope_branch(
+                let result = self.emit_find_scope_branch(
+                    atom,
+                    depth,
                     scope,
                     span,
                     |this| this.emit_scope_delete(dst, scope, atom, span),
@@ -336,11 +363,21 @@ impl<'a> Compiler<'a> {
         value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        let scope = self.find_target_scope(atom, span)?;
-        let result = self.store_in_scope(atom, scope, value_reg, span);
-        self.free_temps(mark);
-        result
+        if let Resolved::Dynamic { depth } = self.resolve_name(atom)? {
+            let mark = self.temp_mark();
+            let scope = self.alloc_temp(span)?;
+            let result = self.emit_find_scope_branch(
+                atom,
+                depth,
+                scope,
+                span,
+                |this| this.emit_scope_set(value_reg, scope, atom, span),
+                |this| this.store_static_name(atom, value_reg, span),
+            );
+            self.free_temps(mark);
+            return result;
+        }
+        self.store_static_name(atom, value_reg, span)
     }
 
     /// Loads the scope that holds `atom` now, because evaluating a value for it can delete or
