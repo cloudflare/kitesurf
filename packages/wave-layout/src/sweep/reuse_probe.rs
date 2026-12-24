@@ -5,17 +5,14 @@
 //! Checks that the dirty marks of an edit explain every difference between the old sweep and a
 //! fresh one.
 
-use std::cell::RefCell;
-
 use rustc_hash::FxHashSet;
-use smallvec::SmallVec;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Damage, Document, NodeId};
 use wave_text::TextContext;
 
 use super::dirty::{self, Marks};
 use super::island::{node_boxes, Islands, OldLayout};
-use super::probe::SweepProbe;
+use super::probe::{NodeLookup, SweepProbe};
 use super::record::{RECORD_DEAD, NO_RECORD};
 use super::styles::Styles;
 use super::product::{escape, push_number};
@@ -33,37 +30,6 @@ pub struct ReuseMarks {
 impl ReuseMarks {
     pub(super) fn marks(&self) -> &Marks {
         &self.marks
-    }
-}
-
-/// Node to record index for the few nodes an edit names. A lookup scans the live records once
-/// and keeps the answer, so an edit that names one node builds no full map.
-struct NodeLookup<'a> {
-    records: &'a Records,
-    found: RefCell<SmallVec<[(NodeId, Option<u32>); 8]>>,
-}
-
-impl<'a> NodeLookup<'a> {
-    fn new(records: &'a Records) -> Self {
-        Self {
-            records,
-            found: RefCell::new(SmallVec::new()),
-        }
-    }
-
-    fn get(&self, node: NodeId) -> Option<u32> {
-        let found = self.found.borrow();
-        if let Some(&(_, index)) = found.iter().find(|&&(seen, _)| seen == node) {
-            return index;
-        }
-        drop(found);
-        let index = self
-            .records
-            .blocks
-            .live()
-            .find_map(|(index, block)| (block.node == node).then_some(index));
-        self.found.borrow_mut().push((node, index));
-        index
     }
 }
 

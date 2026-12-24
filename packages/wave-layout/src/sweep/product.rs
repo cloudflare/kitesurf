@@ -71,6 +71,8 @@ pub(crate) struct RecordLayout {
     pub(super) generation: u32,
     /// The style table of the last layout, kept while the document style epoch stays the same.
     styles: Option<StylesCache>,
+    /// Whether the document was in print media at the last layout.
+    print_media: bool,
     scratch: FragScratch,
 }
 
@@ -116,6 +118,7 @@ impl LayoutEngine {
                 inputs,
                 generation,
                 styles: None,
+                print_media: doc.is_print_media(),
                 scratch: FragScratch::default(),
             },
         };
@@ -126,6 +129,7 @@ impl LayoutEngine {
             &mut layout.width_store,
             &mut marks,
             can_keep,
+            layout.print_media,
         );
         layout.width_store.reset_stats();
         let box_ids = node_boxes(&self.boxes);
@@ -185,6 +189,7 @@ impl LayoutEngine {
         layout.styles = cache;
         let root = self.write_fragments(doc, text, &records, viewport, &box_ids, &mut scratch)?;
         layout.scratch = scratch;
+        layout.print_media = doc.is_print_media();
         layout.records = records;
         self.finish_tree(doc, viewport, root);
         self.records = Some(Box::new(layout));
@@ -628,6 +633,9 @@ impl LayoutEngine {
     }
 }
 
+/// Above this many dirty nodes, marking the old records costs more than a full sweep.
+const MAX_DIRTY_MARKS: usize = 256;
+
 fn since_for<'a, 'b>(
     doc: &'a Document,
     styles: &mut Styles<'a>,
@@ -635,12 +643,16 @@ fn since_for<'a, 'b>(
     width_store: &mut WidthStore,
     marks: &'b mut Marks,
     can_keep: bool,
+    print_media: bool,
 ) -> Since<'b> {
-    if !can_keep {
+    if !can_keep || doc.is_print_media() != print_media {
         return Since::Unknown;
     }
     if is_clean(doc) {
         return Since::Unchanged;
+    }
+    if doc.layout_dirty_nodes().len() > MAX_DIRTY_MARKS {
+        return Since::Unknown;
     }
     let lookup = NodeLookup::new(records);
     let emptied = doc.emptied_lists();

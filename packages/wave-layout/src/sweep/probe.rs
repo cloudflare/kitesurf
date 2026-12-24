@@ -4,10 +4,11 @@
 
 //! Runs the sweep beside the finished layout of a page and compares the two. Read only.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::fmt::Write as _;
 use std::mem::size_of;
 
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
@@ -105,24 +106,40 @@ fn bits(rect: PhysicalRect) -> [u32; 4] {
 }
 
 /// Node to record index for the few nodes an edit names. A lookup scans the live records once
-/// and keeps the answer, so an edit that names one node builds no full map.
+/// and keeps the answer, so an edit that names one node builds no full map. After 16 distinct
+/// lookups it builds one map instead, so a bulk restyle stays linear.
 pub(super) struct NodeLookup<'a> {
     records: &'a Records,
-    found: RefCell<SmallVec<[(NodeId, Option<u32>); 8]>>,
+    found: RefCell<SmallVec<[(NodeId, Option<u32>); 16]>>,
+    map: OnceCell<FxHashMap<NodeId, u32>>,
 }
+
+const PROMOTE_AFTER: usize = 16;
 
 impl<'a> NodeLookup<'a> {
     pub(super) fn new(records: &'a Records) -> Self {
         Self {
             records,
             found: RefCell::new(SmallVec::new()),
+            map: OnceCell::new(),
         }
     }
 
     pub(super) fn get(&self, node: NodeId) -> Option<u32> {
+        if let Some(map) = self.map.get() {
+            return map.get(&node).copied();
+        }
         let found = self.found.borrow();
         if let Some(&(_, index)) = found.iter().find(|&&(seen, _)| seen == node) {
             return index;
+        }
+        if found.len() >= PROMOTE_AFTER {
+            drop(found);
+            return self
+                .map
+                .get_or_init(|| self.build_map())
+                .get(&node)
+                .copied();
         }
         drop(found);
         let index = self
@@ -132,6 +149,15 @@ impl<'a> NodeLookup<'a> {
             .find_map(|(index, block)| (block.node == node).then_some(index));
         self.found.borrow_mut().push((node, index));
         index
+    }
+
+    fn build_map(&self) -> FxHashMap<NodeId, u32> {
+        let mut map = FxHashMap::default();
+        map.reserve(self.records.blocks.len() as usize);
+        for (index, block) in self.records.blocks.live() {
+            map.entry(block.node).or_insert(index);
+        }
+        map
     }
 }
 
