@@ -13,15 +13,7 @@ use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
 use wave_layout::geometry::PhysicalRect;
 use wave_layout::query;
 use wave_layout::style_extract::{BoxStyle, OverflowMode, PositionKind};
-use wave_layout::sweep::FloatsProbe;
-use wave_layout::sweep::GeneratedProbe;
-use wave_layout::sweep::IntrinsicProbe;
-use wave_layout::sweep::LinesProbe;
-use wave_layout::sweep::ReadProbe;
-use wave_layout::sweep::ReadScrollProbe;
-use wave_layout::sweep::ReadTransformProbe;
 use wave_layout::sweep::{Since, SweepProbe};
-use wave_layout::sweep::TableProbe;
 use wave_layout::{BoxId, LayoutEngine};
 
 use crate::layout::geometry::{bounding_rect_for_node, bounding_rect_for_node_with_scroll};
@@ -80,12 +72,6 @@ impl SweepHandle {
         self.0.result()
     }
 
-    /// Field counts, round trip and timings of frozen record chunks, for the bench.
-    #[wasm_bindgen(js_name = "debugFreeze")]
-    pub fn debug_freeze(&self, mode: u32, reps: u32) -> String {
-        wave_layout::sweep::freeze_probe::probe(&self.0, mode, reps)
-    }
-
     /// Build the marks of an edit, sweep fresh and check that the marks explain every difference.
     #[wasm_bindgen(js_name = "debugReuse")]
     pub fn debug_reuse(&mut self, handle: &DomHandle, edit: &str, flags: u32) -> String {
@@ -118,23 +104,6 @@ impl SweepHandle {
             edit,
         )
     }
-
-    /// Update the records and compare them with a fresh sweep.
-    #[wasm_bindgen(js_name = "debugUpdateCheck")]
-    pub fn debug_update_check(&mut self, handle: &DomHandle, edit: &str) -> String {
-        let marks = style_and_mark(&self.0, handle, 0);
-        handle.ensure_layout();
-        let mut doc = handle.doc.borrow_mut();
-        let doc = &mut *doc;
-        wave_layout::sweep::reuse_probe::debug_update_check(
-            &mut self.0,
-            &doc.layout,
-            &doc.dom,
-            &mut doc.text,
-            &marks,
-            edit,
-        )
-    }
 }
 
 /// Style the edited page and mark the records of the last sweep that the edit touched.
@@ -155,17 +124,6 @@ fn style_and_mark(
         emptied.as_deref(),
         raw_damage,
     )
-}
-
-/// The lines of a page on demand, for the bench.
-#[wasm_bindgen]
-pub struct LinesHandle(LinesProbe);
-
-#[wasm_bindgen]
-impl LinesHandle {
-    pub fn report(&self) -> String {
-        self.0.report().to_owned()
-    }
 }
 
 fn debug_write_pseudo_child(
@@ -541,42 +499,6 @@ impl DomHandle {
         engine.layout_document(&doc.dom, &mut doc.text).len()
     }
 
-    /// Compare flex geometry with the unrounded layout of this page.
-    #[wasm_bindgen(js_name = "debugFlexKernel")]
-    pub fn debug_flex_kernel(&self) -> String {
-        self.ensure_layout();
-        let mut doc = self.doc.borrow_mut();
-        let doc = &mut *doc;
-        wave_layout::sweep::flex_probe(&doc.layout, &doc.dom, &mut doc.text)
-    }
-
-    /// Compare grid geometry with the unrounded layout of this page.
-    #[wasm_bindgen(js_name = "debugGridKernel")]
-    pub fn debug_grid_kernel(&self) -> String {
-        self.ensure_layout();
-        let mut doc = self.doc.borrow_mut();
-        let doc = &mut *doc;
-        wave_layout::sweep::grid_report(&doc.layout, &doc.dom, &mut doc.text)
-    }
-
-    /// Compare replaced element sizes and baselines with the layout of this page.
-    #[wasm_bindgen(js_name = "debugReplacedProbe")]
-    pub fn debug_replaced_probe(&self) -> String {
-        self.ensure_layout();
-        let mut doc = self.doc.borrow_mut();
-        let doc = &mut *doc;
-        wave_layout::sweep::replaced_probe(&doc.layout, &doc.dom, &mut doc.text)
-    }
-
-    /// Compare out-of-flow box geometry with the unrounded layout of this page.
-    #[wasm_bindgen(js_name = "debugPositioned")]
-    pub fn debug_positioned(&self) -> String {
-        self.ensure_layout();
-        let mut doc = self.doc.borrow_mut();
-        let doc = &mut *doc;
-        wave_layout::sweep::positioned_probe(&doc.layout, &doc.dom, &mut doc.text)
-    }
-
     /// The layout engine of the last layout: records or old, its reason and its leaves.
     #[wasm_bindgen(js_name = "layoutEngineReport")]
     pub fn layout_engine_report(&self) -> String {
@@ -636,85 +558,6 @@ impl DomHandle {
         );
         sweep.1 = owner;
         sweep.2 = stamp;
-    }
-
-    /// Compare the float arithmetic of `wave_layout::sweep` with the layout of the page.
-    #[wasm_bindgen(js_name = "debugFloatsProbe")]
-    pub fn debug_floats_probe(&self) -> String {
-        self.ensure_layout();
-        let mut doc = self.doc.borrow_mut();
-        let doc = &mut *doc;
-        FloatsProbe::new(&doc.layout, &doc.dom).into_report()
-    }
-
-    /// Compare the table kernel of `wave_layout::sweep` with the layout of the page.
-    #[wasm_bindgen(js_name = "debugTableKernel")]
-    pub fn debug_table_kernel(&self) -> String {
-        self.ensure_layout();
-        let mut doc = self.doc.borrow_mut();
-        let doc = &mut *doc;
-        TableProbe::new(&mut doc.layout, &doc.dom, &mut doc.text).into_report()
-    }
-
-    /// Compare DOM intrinsic widths with the old engine's measurement.
-    #[wasm_bindgen(js_name = "debugIntrinsicKernel")]
-    pub fn debug_intrinsic_kernel(&self) -> String {
-        self.ensure_layout();
-        let mut doc = self.doc.borrow_mut();
-        let doc = &mut *doc;
-        IntrinsicProbe::new(&mut doc.layout, &doc.dom, &mut doc.text).into_report()
-    }
-
-    /// Compare the lines that `wave_layout::sweep::lines` shapes with the old line items.
-    #[wasm_bindgen(js_name = "debugLines")]
-    pub fn debug_lines(&self) -> LinesHandle {
-        self.ensure_layout();
-        let mut doc = self.doc.borrow_mut();
-        let doc = &mut *doc;
-        LinesHandle(LinesProbe::new(&mut doc.layout, &doc.dom, &mut doc.text))
-    }
-
-    /// Shape the band of one screen again, into the same buffer. Only for timing.
-    #[wasm_bindgen(js_name = "debugLinesRun")]
-    pub fn debug_lines_run(&self, lines: &mut LinesHandle) {
-        let mut doc = self.doc.borrow_mut();
-        let doc = &mut *doc;
-        lines.0.run(&doc.dom, &mut doc.text);
-    }
-
-    /// Compare the geometry read from the sweep's records with LayoutView on the old fragments.
-    #[wasm_bindgen(js_name = "debugRead")]
-    pub fn debug_read(&self) -> String {
-        self.ensure_layout();
-        let mut doc = self.doc.borrow_mut();
-        let doc = &mut *doc;
-        ReadProbe::new(&mut doc.layout, &doc.dom, &mut doc.text).into_report()
-    }
-
-    /// Compare transforms and sticky offsets read from the sweep's records.
-    #[wasm_bindgen(js_name = "debugReadTransform")]
-    pub fn debug_read_transform(&self) -> String {
-        self.ensure_layout();
-        let mut doc = self.doc.borrow_mut();
-        let doc = &mut *doc;
-        ReadTransformProbe::new(&mut doc.layout, &doc.dom, &mut doc.text).into_report()
-    }
-
-    /// Compare the overflow and scroll answers of the sweep's records with LayoutView.
-    #[wasm_bindgen(js_name = "debugReadScroll")]
-    pub fn debug_read_scroll(&self) -> String {
-        self.ensure_layout();
-        let mut doc = self.doc.borrow_mut();
-        let doc = &mut *doc;
-        ReadScrollProbe::new(&mut doc.layout, &doc.dom, &mut doc.text).into_report()
-    }
-
-    /// Compare the generated text walker of `wave_layout::sweep` with the layout of the page.
-    #[wasm_bindgen(js_name = "debugGenerated")]
-    pub fn debug_generated(&self) -> String {
-        self.ensure_layout();
-        let doc = self.doc.borrow();
-        GeneratedProbe::new(&doc.layout, &doc.dom).into_report()
     }
 
     #[wasm_bindgen(js_name = "debugDumpInlineLayouts")]
