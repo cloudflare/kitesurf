@@ -838,7 +838,12 @@ ${debugExitSnippet()}
     emit("    __ks_step_resolve = resolve;\n");
     emit("    __ks_step_reject = reject;\n");
     emit("    if (expected === 0) {\n");
-    emit("      __ks_driver().catch(function (err) {\n");
+    // Settle on fulfilment too: a stray top-level `return` in a classic body ends the driver
+    // early, and the pending step must still resolve.
+    emit("      __ks_driver().then(function () {\n");
+    emit("        __ks_finished = true;\n");
+    emit("        __ks_settle_phase(true);\n");
+    emit("      }, function (err) {\n");
     emit("        __ks_finished = true;\n");
     emit("        __ks_settle_phase(false, err);\n");
     emit("      });\n");

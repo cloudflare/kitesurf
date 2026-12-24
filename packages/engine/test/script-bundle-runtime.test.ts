@@ -652,6 +652,23 @@ describe("interleaved defer and module runtime order", () => {
     });
   });
 
+  it("settles run() and later steps when a classic body returns early", async () => {
+    const globals = await bootBundleAndCollectGlobals(
+      [
+        classic('globalThis.__log = ["classic"]; return; globalThis.__log.push("unreached");'),
+        module_('globalThis.__log.push("m1");'),
+        classic("", {
+          src: "/d.js",
+          defer: true,
+          prefetchedSource: 'globalThis.__log.push("defer");',
+        }),
+        module_('globalThis.__log.push("m2");'),
+      ],
+      ["__log"],
+    );
+    expect(globals.__log).toEqual({ kind: "object", value: ["classic", "m1", "m2"] });
+  });
+
   it("isolates a throwing interleaved defer script from later modules and defers", async () => {
     const globals = await bootBundleAndCollectGlobals(
       [
