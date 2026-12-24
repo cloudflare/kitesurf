@@ -88,12 +88,7 @@ import { recordAttributeMutation } from "./mutations/observer.js";
 import { scrollOffset } from "./layout/scroll.js";
 import { cheapHit, layoutMode } from "./layout/cheap.js";
 import { Element, getHTMLOf, HTMLInputElement } from "./element/index.js";
-import type {
-  HTMLOptGroupElement,
-  HTMLOptionElement,
-  HTMLSelectElement,
-} from "./element/forms/select.js";
-import type { HTMLElement } from "./element/html-element.js";
+import type { HTMLOptionElement, HTMLSelectElement } from "./element/forms/select.js";
 import type { NodeBase, WrapperInfo } from "./node-base.js";
 import type { ParsedElement } from "./parser.js";
 import {
@@ -281,7 +276,7 @@ class NodeListCls<T extends Idl.Node = Idl.Node> implements Idl.NodeList {
     if (!list) return null;
     const arr = list();
     const idx = Number(index) >>> 0;
-    return idx >= 0 && idx < arr.length ? arr[idx] : null;
+    return idx >= 0 && idx < arr.length ? (arr[idx] ?? null) : null;
   }
 }
 NodeListCls.prototype[Symbol.iterator] = Array.prototype[Symbol.iterator];
@@ -433,13 +428,13 @@ class DocumentFragmentImpl extends Element implements Idl.DocumentFragment {
       super(id, created);
     }
   }
-  get nodeType() {
+  override get nodeType() {
     return DOCUMENT_FRAGMENT_NODE;
   }
-  get nodeName() {
+  override get nodeName() {
     return "#document-fragment";
   }
-  cloneNode(deep?: boolean) {
+  override cloneNode(deep?: boolean) {
     const clone = createDocumentFragmentInternal();
     if (deep) {
       for (const child of Array.from(this.childNodes)) {
@@ -568,7 +563,8 @@ export function elementsFromPointForRoot(x: number, y: number, contextRoot: Node
       const ids = hitTestElementsViaPaint(px, py);
       if (ids !== null) {
         for (let i = 0; i < ids.length; i++) {
-          pushRetargeted(elementFor(ids[i]));
+          const id = ids[i];
+          pushRetargeted(id === undefined ? null : elementFor(id));
         }
         return out;
       }
@@ -578,7 +574,8 @@ export function elementsFromPointForRoot(x: number, y: number, contextRoot: Node
     try {
       const ids = dom.elementsFromPoint(dx, dy);
       for (let i = 0; i < ids.length; i++) {
-        const el = elementFor(ids[i]);
+        const id = ids[i];
+        const el = id === undefined ? null : elementFor(id);
         if (el) pushRetargeted(el);
       }
       return out;
@@ -708,7 +705,7 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
     super.textContent = value;
     shadowAdoptedStyleSheets.get(this)?.reattach();
   }
-  override replaceChildren(...nodes: Array<NodeBase | string>): void {
+  override replaceChildren(...nodes: Array<Idl.Node | string>): void {
     super.replaceChildren(...nodes);
     shadowAdoptedStyleSheets.get(this)?.reattach();
   }
@@ -762,7 +759,7 @@ class HtmlCollectionCls implements Idl.HTMLCollection {
     const list = htmlCollectionList(this, "item");
     // WebIDL unsigned long: NaN and other non-numbers become 0.
     const idx = Number(index) >>> 0;
-    return idx >= 0 && idx < list.length ? list[idx] : null;
+    return idx >= 0 && idx < list.length ? (list[idx] ?? null) : null;
   }
   // The first element whose id is name, else the first exposing that name.
   // The empty string is never a supported name.
@@ -868,7 +865,10 @@ class HTMLOptionsCollectionCls extends HtmlCollectionCls implements Idl.HTMLOpti
     if (select) select.selectedIndex = v;
   }
   // Keep the WebIDL signature; runtime compatibility is based on tagName, not a brand check.
-  add(item: HTMLOptionElement | HTMLOptGroupElement, before?: HTMLElement | number | null): void {
+  add(
+    item: Idl.HTMLOptionElement | Idl.HTMLOptGroupElement,
+    before?: Idl.HTMLElement | number | null,
+  ): void {
     const select = this[OPTIONS_OWNER_SYM];
     if (!select) {
       throw new TypeError("HTMLOptionsCollection.add: missing owner select");
@@ -1160,7 +1160,8 @@ function elementChildrenList(parentId: number): Element[] {
   const ids = dom.elementChildIds(parentId);
   const out: Element[] = [];
   for (let i = 0; i < ids.length; i++) {
-    const n = elementFor(ids[i]);
+    const id = ids[i];
+    const n = id === undefined ? null : elementFor(id);
     if (n) out.push(n);
   }
   return out;
@@ -1367,10 +1368,10 @@ const ASCII_WHITESPACE = /[\u0009\u000a\u000c\u000d\u0020]/;
 class DOMTokenListCls implements Idl.DOMTokenList {
   readonly [index: number]: string;
   declare [Symbol.iterator]: () => ArrayIterator<string>;
-  item(index: number) {
+  item(index: number): string | null {
     const tokens = tokensOf(this);
     const idx = Number(index) >>> 0;
-    return idx >= 0 && idx < tokens.length ? tokens[idx] : null;
+    return idx >= 0 && idx < tokens.length ? (tokens[idx] ?? null) : null;
   }
   contains(token: string) {
     return tokensOf(this).includes(String(token));
@@ -4642,11 +4643,11 @@ function hidesUppercaseNames(list: AttrCls[]): boolean {
 // The proxy in makeNamedNodeMap serves the indexed and named reads.
 class NamedNodeMapCls implements Idl.NamedNodeMap {
   readonly [index: number]: AttrCls | null;
-  item(index: number) {
+  item(index: number): AttrCls | null {
     const list = syncedNamedNodeMap(this)?.list;
     if (!list) return null;
     const idx = Number(index) >>> 0;
-    return idx >= 0 && idx < list.length ? list[idx] : null;
+    return idx >= 0 && idx < list.length ? (list[idx] ?? null) : null;
   }
   getNamedItem(name: string) {
     const byName = syncedNamedNodeMap(this)?.byName;
@@ -4717,9 +4718,8 @@ function makeNamedNodeMap(
 ): NamedNodeMapCls {
   const target: NamedNodeMapCls = Object.create(NamedNodeMapCls.prototype);
   // Without an explicit owner, take the first attribute's owner element.
-  if (!owner && list.length > 0 && list[0]._ownerElement) {
-    owner = list[0]._ownerElement;
-  }
+  const firstOwner = list[0]?._ownerElement;
+  if (!owner && firstOwner) owner = firstOwner;
   const state: NamedNodeMapState = { list, byName, owner, refresh };
   const sync = () => {
     refresh?.();
@@ -4814,7 +4814,7 @@ function filterByQualifiedName(candidates: Element[], qname: string): Element[] 
 
 function scopedQuerySelector(rootId: number, selector: unknown): Element | null {
   const all = scopedQuerySelectorAll(rootId, selector);
-  return all.length > 0 ? all[0] : null;
+  return all[0] ?? null;
 }
 
 const pseudoElementRegex =
@@ -4953,7 +4953,7 @@ function makeStaticNodeList<T extends NodeBase>(items: ArrayLike<T>): NodeListCl
   const writable = Object.create(NodeListCls.prototype) as WritableNodeList;
   const snapshot = Array.from(items);
   const n = snapshot.length;
-  for (let i = 0; i < n; i++) writable[i] = snapshot[i];
+  for (const [i, item] of snapshot.entries()) writable[i] = item;
   writable[nodeListLenSym] = n;
   // item() reads the list through this getter, so give the static list one.
   nodeListGetters.set(writable, () => snapshot);

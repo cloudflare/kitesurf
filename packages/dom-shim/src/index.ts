@@ -182,7 +182,15 @@ import {
   SelectionImpl,
   getSelection,
 } from "./range.js";
-import { DocumentImpl, DOMImplementationCls, DetachedDocument, XMLDocument } from "./document.js";
+import {
+  DocumentImpl,
+  DOMImplementationCls,
+  DetachedDocument,
+  XMLDocument,
+  readDocumentCookie,
+  writeDocumentCookie,
+  setCookieWriteObserver,
+} from "./document.js";
 import { DOMParser, ParsedDocument, ParsedElement, ParsedFragment } from "./parser.js";
 import { XMLSerializer } from "./xml-serializer.js";
 import { NodeFilter, TreeWalker, NodeIterator } from "./traversal.js";
@@ -1054,6 +1062,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     setCookieString: (s: string) => {
       setCookieString(s);
     },
+    readDocumentCookie,
+    writeDocumentCookie,
+    setCookieWriteObserver,
     nodeFor: (id: number) => nodeFor(id),
     notifyImageResults: (nodeIds: Iterable<unknown> | null | undefined, ok: boolean) =>
       notifyImageResults(nodeIds, ok),

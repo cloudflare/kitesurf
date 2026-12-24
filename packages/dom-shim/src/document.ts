@@ -37,7 +37,12 @@ import {
   opts,
   customElementIsValue,
 } from "./state.js";
-import { applyDeclarativeShadowRoots } from "./element/shadow.js";
+import { applyDeclarativeShadowRoots, resolveCurrentScriptForDocument } from "./element/shadow.js";
+import { coerceWriteMarkup } from "./dom-parsing-compat.js";
+import { documentHasFocus } from "./focus-management.js";
+import { handleDocumentOpenForSelection } from "./range.js";
+import { getSelection as selectionSingleton } from "./range.js";
+import { wrapCDATASection, wrapProcessingInstruction } from "./xml-dom-nodes.js";
 import {
   elemNs,
   xmlOwned,
@@ -81,10 +86,9 @@ import {
 import type { ParsedDocument } from "./parser.js";
 import { Element } from "./element/element.js";
 import type * as Idl from "./idl/types.generated.js";
+import { toDOMString } from "./webidl-binding.js";
 import { cssEscape, cssString } from "./util/strings.js";
 import { isHtmlTag } from "./element/html-tag.js";
-import { toDOMString } from "./webidl-binding.js";
-import { documentHasFocus } from "./focus-management.js";
 import {
   validateAttrName,
   isValidXmlName,
@@ -131,13 +135,7 @@ import {
   retargetToRoot,
   elementsFromPointForRoot,
 } from "./collections.js";
-import {
-  RangeImpl,
-  getSelection,
-  handleDocumentOpenForSelection,
-  rangeAfterInsert,
-  rangeBeforeRemove,
-} from "./range.js";
+import { RangeImpl, getSelection, rangeAfterInsert, rangeBeforeRemove } from "./range.js";
 import { NodeIterator, TreeWalker } from "./traversal.js";
 import { createExpression, evaluateXPath } from "./xpath.js";
 import { documentCharacterSet } from "./text-encoding.js";
@@ -155,6 +153,10 @@ import {
   assertDocumentInsertAllowed,
   compareDocumentPosition,
   documentBaseURI,
+  copyTemplateContent,
+  isTemplateElement,
+  nodesToBase,
+  asNodeBase,
 } from "./node-base.js";
 import { __ks_documentImpl_location_get, __ks_documentImpl_location_set } from "./window.js";
 import { ksInternals } from "./internals.js";
@@ -472,6 +474,25 @@ function parseFontLoadRequest(
   };
 }
 
+let cookieWriteObserver: ((before: string, after: string) => void) | null = null;
+
+/** Registers the one observer the script write path calls; null removes it. */
+export function setCookieWriteObserver(observer: typeof cookieWriteObserver): void {
+  cookieWriteObserver = observer;
+}
+
+export function readDocumentCookie(): string {
+  return cookieString;
+}
+
+/** Applies a script cookie write locally, queues it for the jar, and tells the observer. */
+export function writeDocumentCookie(raw: string): void {
+  const before = cookieWriteObserver === null ? "" : cookieString;
+  applyLocalCookieWrite(raw);
+  cookieWrites.push(raw);
+  cookieWriteObserver?.(before, cookieString);
+}
+
 class DocumentImpl extends NodeBase implements Idl.Document {
   // Storage behind the childNodes, doctype and implementation accessors.
   declare _doctype: DocumentTypeNode | undefined;
@@ -523,13 +544,13 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       configurable: false,
     });
   }
-  get nodeName() {
+  override get nodeName() {
     return "#document";
   }
   // A clone of the live document is a DetachedDocument holding a deep clone
   // of <html>, or an empty one when there is no <html> to clone.
   // Limitation: the clone is always deep.
-  cloneNode(_deep?: boolean) {
+  override cloneNode(_deep?: boolean) {
     const doc = new DetachedDocument();
     Object.defineProperty(doc, "_isHtml", {
       value: true,
@@ -583,7 +604,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   }
   // A Document's ownerDocument is null. NodeBase's default would return
   // the live document itself.
-  get ownerDocument() {
+  override get ownerDocument() {
     return null;
   }
   // Reads return the local cookie string, seeded at navigate. Writes apply
@@ -611,8 +632,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     }
     const raw = String(value ?? "");
     if (!raw) return;
-    applyLocalCookieWrite(raw);
-    cookieWrites.push(raw);
+    writeDocumentCookie(raw);
   }
   // Blitz drops doctypes during parse, so keep a synthetic node for this document.
   get doctype(): DocumentTypeNode | null {
@@ -661,7 +681,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     return this._doctype;
   }
   // Keep the synthetic doctype at its source position without changing Blitz's XHTML sniff.
-  get childNodes(): NodeListCls<NodeBase> {
+  override get childNodes(): NodeListCls<NodeBase> {
     if (!this._docChildNodes) {
       const self = this;
       const id = this._id;
@@ -695,7 +715,11 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   }
 
   // Reject document roots before changing node ownership.
-  adoptNode(node: NodeBase) {
+  adoptNode(node: Idl.Node): NodeBase {
+    // SAFETY: page-visible nodes are created by this DOM shim as NodeBase subclasses.
+    return this._adoptNode(node as NodeBase);
+  }
+  _adoptNode(node: NodeBase) {
     if (node == null || typeof node !== "object") {
       throw new TypeError("adoptNode: argument must be a Node");
     }
@@ -744,9 +768,12 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       try {
         copyImportedAttributes(el, clone);
       } catch {}
-      if (deep && node.childNodes) {
+      if (deep && isTemplateElement(el._id)) {
+        copyTemplateContent(el._id, clone._id, (child) => this.importNode(child, true));
+      } else if (deep && node.childNodes) {
         for (let i = 0; i < node.childNodes.length; i++) {
           const child = node.childNodes[i];
+          if (child === undefined) continue;
           const childClone = this.importNode(child, true);
           // A child is never a document, so its import is a wrapper (with an _id).
           if (childClone && "_id" in childClone) clone.appendChild(childClone);
@@ -778,7 +805,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       const frag = this.createDocumentFragment();
       if (deep && node.childNodes) {
         for (let i = 0; i < node.childNodes.length; i++) {
-          const childClone = this.importNode(node.childNodes[i], true);
+          const child = node.childNodes[i];
+          if (child === undefined) continue;
+          const childClone = this.importNode(child, true);
           // A child is never a document, so its import is a wrapper (with an _id).
           if (childClone && "_id" in childClone) frag.appendChild(childClone);
         }
@@ -1238,6 +1267,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // Element.textContent skips stamped PI ids. The id stays live because
     // setting textContent detaches nodes without dropping them.
     if (t && t._id != null && t._id >= 0) stampedPiIds.add(t._id);
+    wrapProcessingInstruction(t, String(target ?? ""));
     // The stamps above make the text node a processing instruction.
     return t as TextNode & Idl.ProcessingInstruction;
   }
@@ -1263,6 +1293,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       value: "#cdata-section",
       enumerable: false,
     });
+    wrapCDATASection(t);
     return t as Idl.CDATASection;
   }
   // The wasm node is a <div>; fragmentIds makes nodeFor wrap it as a
@@ -1337,8 +1368,8 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   // parent (or body). It must not throw: a throw stops the rest of the
   // classic-script bucket.
   write(...args: Array<Idl.TrustedHTML | string>) {
+    const markup = coerceWriteMarkup(args, false);
     try {
-      const markup = args.join("");
       if (!markup) return;
       if (this._awaitingDoctype) this._applyWrittenDoctype(markup);
       const target = this._resolveWriteInsertionPoint();
@@ -1380,7 +1411,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     } catch {}
   }
   writeln(...args: Array<Idl.TrustedHTML | string>) {
-    this.write(args.join("") + "\n");
+    this.write(coerceWriteMarkup(args, true));
   }
   open() {
     this._reopened = true;
@@ -1404,7 +1435,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     this._doctypeMarker = null;
     this._writeAnchors.clear();
     try {
-      handleDocumentOpenForSelection(getSelection(), this);
+      handleDocumentOpenForSelection(selectionSingleton(), this);
     } catch {}
     return this;
   }
@@ -1603,7 +1634,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     if (typeof src !== "string") return null;
     if (typeof st.currentScriptNodeId === "number" && st.currentScriptNodeId >= 0) {
       const exact = elementFor(st.currentScriptNodeId);
-      if (exact) return exact;
+      if (exact) return resolveCurrentScriptForDocument(exact);
     }
     const bodyKey = st.currentScriptBodyKey;
     if (
@@ -1728,7 +1759,12 @@ class DOMImplementationCls implements Idl.DOMImplementation {
       nodeOwnerDoc.set(node, doc);
       try {
         const kids = node.childNodes;
-        if (kids) for (let i = 0; i < kids.length; i++) stamp(kids[i]);
+        if (kids) {
+          for (let i = 0; i < kids.length; i++) {
+            const kid = kids[i];
+            if (kid !== undefined) stamp(kid);
+          }
+        }
       } catch {}
     }
     stamp(html);
@@ -1870,7 +1906,7 @@ class DetachedDocument implements Idl.Document {
   declare _hostId: number;
   declare _host: Element;
   declare _topChildren: NodeBase[];
-  declare _cnList: NodeListCls<NodeBase> | undefined;
+  declare _cnList: NodeListCls | undefined;
   declare _baseUrl: string;
   declare _contentType: string;
   declare _characterSet?: string;
@@ -1974,6 +2010,7 @@ class DetachedDocument implements Idl.Document {
     });
   }
   get contentType() {
+    if (this._contentType) return this._contentType;
     if (this._isHtml) return "text/html";
     const ns = this._createElementNs;
     if (ns === HTML_NS) return "application/xhtml+xml";
@@ -1981,7 +2018,9 @@ class DetachedDocument implements Idl.Document {
     return "application/xml";
   }
   // Memoized: childNodes must return the same live NodeList every time.
-  get childNodes(): NodeListCls<NodeBase> {
+  // The list is typed as the Idl.NodeList view: a NodeListCls<NodeBase> here would
+  // re-expand NodeBase inside DetachedDocument's Idl.Node comparison.
+  get childNodes(): NodeListCls {
     if (!this._cnList) {
       const self = this;
       const list = makeNodeList(() => self._topChildren.slice());
@@ -1994,12 +2033,11 @@ class DetachedDocument implements Idl.Document {
     }
     return this._cnList;
   }
-  get firstChild() {
-    return this._topChildren.length > 0 ? this._topChildren[0] : null;
+  get firstChild(): NodeBase | null {
+    return this._topChildren[0] ?? null;
   }
-  get lastChild() {
-    const n = this._topChildren.length;
-    return n > 0 ? this._topChildren[n - 1] : null;
+  get lastChild(): NodeBase | null {
+    return this._topChildren[this._topChildren.length - 1] ?? null;
   }
   get documentElement(): Element | null {
     for (let i = 0; i < this._topChildren.length; i++) {
@@ -2064,6 +2102,7 @@ class DetachedDocument implements Idl.Document {
     let doctypeChild: NodeBase | null = null;
     for (let i = 0; i < top.length; i++) {
       const c = top[i];
+      if (c === undefined) continue;
       if (isReplace && c === child) continue;
       if (c.nodeType === ELEMENT_NODE && !elementChild) elementChild = c;
       if (c.nodeType === DOCTYPE_NODE && !doctypeChild) doctypeChild = c;
@@ -2073,6 +2112,7 @@ class DetachedDocument implements Idl.Document {
     function elementBeforeChildPosition() {
       for (let i = 0; i < childIdx; i++) {
         const c = top[i];
+        if (c === undefined) continue;
         if (isReplace && c === child) continue;
         if (c.nodeType === ELEMENT_NODE) return true;
       }
@@ -2081,6 +2121,7 @@ class DetachedDocument implements Idl.Document {
     function doctypeAfterChildPosition() {
       for (let i = childIdx + 1; i < top.length; i++) {
         const c = top[i];
+        if (c === undefined) continue;
         if (isReplace && c === child) continue;
         if (c.nodeType === DOCTYPE_NODE) return true;
       }
@@ -2091,6 +2132,7 @@ class DetachedDocument implements Idl.Document {
       let hasText = false;
       for (let i = 0; i < node.childNodes.length; i++) {
         const c = node.childNodes[i];
+        if (c === undefined) continue;
         if (c.nodeType === ELEMENT_NODE) elemCount++;
         else if (c.nodeType === TEXT_NODE) hasText = true;
       }
@@ -2181,7 +2223,12 @@ class DetachedDocument implements Idl.Document {
     }
     return null;
   }
-  appendChild(node: NodeBase) {
+  appendChild<T extends Idl.Node>(node: T): T {
+    // SAFETY: page-visible nodes are created by this DOM shim as NodeBase subclasses.
+    this._appendChild(asNodeBase(node));
+    return node;
+  }
+  _appendChild(node: NodeBase) {
     if (node && node.nodeType === DOCUMENT_FRAGMENT_NODE) {
       // Validate the fragment as a whole, then move each child.
       this._validateDocumentPreInsertion(node, null, "appendChild", false);
@@ -2219,7 +2266,11 @@ class DetachedDocument implements Idl.Document {
       this._topChildren.push(node);
     }
   }
-  insertBefore(node: NodeBase, ref: NodeBase | null) {
+  insertBefore(node: Idl.Node, ref: Idl.Node | null): NodeBase {
+    // SAFETY: page-visible nodes are created by this DOM shim as NodeBase subclasses.
+    return this._insertBefore(node as NodeBase, ref as NodeBase | null);
+  }
+  _insertBefore(node: NodeBase, ref: NodeBase | null) {
     // WebIDL: insertBefore(Node, Node?). Two args required.
     if (arguments.length < 2) {
       throw new TypeError(
@@ -2288,7 +2339,12 @@ class DetachedDocument implements Idl.Document {
     // Live range boundaries after idx shift right by one.
     rangeAfterInsert(this, idx, 1);
   }
-  removeChild(node: NodeBase) {
+  removeChild<T extends Idl.Node>(node: T): T {
+    // SAFETY: page-visible nodes are created by this DOM shim as NodeBase subclasses.
+    this._removeChild(asNodeBase(node));
+    return node;
+  }
+  _removeChild(node: NodeBase) {
     if (node == null) {
       throw new TypeError("removeChild: argument is not a Node");
     }
@@ -2309,7 +2365,12 @@ class DetachedDocument implements Idl.Document {
     }
     return node;
   }
-  replaceChild(newNode: NodeBase, oldNode: NodeBase) {
+  replaceChild<T extends Idl.Node>(newNode: Idl.Node, oldNode: T): T {
+    // SAFETY: page-visible nodes are created by this DOM shim as NodeBase subclasses.
+    this._replaceChild(asNodeBase(newNode), asNodeBase(oldNode));
+    return oldNode;
+  }
+  _replaceChild(newNode: NodeBase, oldNode: NodeBase) {
     if (oldNode == null || this._topChildren.indexOf(oldNode) < 0) {
       throw new DOMException(
         "replaceChild: old child is not a child of this document",
@@ -2346,33 +2407,37 @@ class DetachedDocument implements Idl.Document {
   // the Element first; Text children are forbidden. Validate before the
   // host converts string arguments, then mirror accepted nodes into
   // _topChildren because childNodes reads that list.
-  append(...nodes: Array<NodeBase | string>) {
-    assertDocumentInsertAllowed(this, nodes, "append", /*atFront*/ false);
-    this._host.append(...nodes);
+  append(...nodes: Array<Idl.Node | string>) {
+    const args = nodesToBase(nodes);
+    assertDocumentInsertAllowed(this, args, "append", /*atFront*/ false);
+    this._host.append(...args);
     // assertDocumentInsertAllowed rejected any string (a Text child).
-    for (const n of nodes) if (typeof n !== "string") this._topChildren.push(n);
+    for (const n of args) if (typeof n !== "string") this._topChildren.push(n);
   }
-  prepend(...nodes: Array<NodeBase | string>) {
-    assertDocumentInsertAllowed(this, nodes, "prepend", /*atFront*/ true);
-    this._host.prepend(...nodes);
-    for (let i = nodes.length - 1; i >= 0; i--) {
-      const n = nodes[i];
-      if (typeof n !== "string") this._topChildren.unshift(n);
+  prepend(...nodes: Array<Idl.Node | string>) {
+    const args = nodesToBase(nodes);
+    assertDocumentInsertAllowed(this, args, "prepend", /*atFront*/ true);
+    this._host.prepend(...args);
+    for (let i = args.length - 1; i >= 0; i--) {
+      const n = args[i];
+      if (n === undefined || typeof n === "string") continue;
+      this._topChildren.unshift(n);
     }
   }
-  replaceChildren(...nodes: Array<NodeBase | string>) {
+  replaceChildren(...nodes: Array<Idl.Node | string>) {
+    const args = nodesToBase(nodes);
     // Validate against the current children before removing them, as
     // required by the ensure-pre-insertion-validity steps.
     assertDocumentInsertAllowed(
       this,
-      nodes,
+      args,
       "replaceChildren",
       /*atFront*/ false,
       /*ignoreExisting*/ false,
     );
-    this._host.replaceChildren(...nodes);
+    this._host.replaceChildren(...args);
     this._topChildren.length = 0;
-    for (const n of nodes) if (typeof n !== "string") this._topChildren.push(n);
+    for (const n of args) if (typeof n !== "string") this._topChildren.push(n);
   }
   // DetachedDocument does not extend NodeBase, so it defines the Node
   // identity, comparison and namespace methods itself.
@@ -2384,7 +2449,11 @@ class DetachedDocument implements Idl.Document {
     return compareDocumentPosition(this, other);
   }
   // Adoption targets this detached document rather than the live page Document.
-  adoptNode(node: NodeBase) {
+  adoptNode(node: Idl.Node): NodeBase {
+    // SAFETY: page-visible nodes are created by this DOM shim as NodeBase subclasses.
+    return this._adoptNode(node as NodeBase);
+  }
+  private _adoptNode(node: NodeBase) {
     if (node == null || typeof node !== "object") {
       throw new TypeError("adoptNode: argument must be a Node");
     }
@@ -2483,8 +2552,8 @@ class DetachedDocument implements Idl.Document {
       });
     }
     if (deep) {
-      for (const child of this.childNodes) {
-        if (child && typeof child.cloneNode === "function") {
+      for (const child of this.childNodes as NodeListCls<NodeBase>) {
+        if (child && typeof Reflect.get(child, "cloneNode") === "function") {
           c.append(cloneWrapper(child, true));
         }
       }
@@ -2650,6 +2719,7 @@ class DetachedDocument implements Idl.Document {
       value: "#cdata-section",
       enumerable: false,
     });
+    wrapCDATASection(t);
     nodeOwnerDoc.set(t, this);
     return t;
   }
@@ -2667,6 +2737,7 @@ class DetachedDocument implements Idl.Document {
     });
     // Mark id as a PI so Element.textContent skips its data.
     if (t && t._id != null && t._id >= 0) stampedPiIds.add(t._id);
+    wrapProcessingInstruction(t, String(target ?? ""));
     nodeOwnerDoc.set(t, this);
     // The stamps above make the text node a processing instruction.
     return t as TextNode & Idl.ProcessingInstruction;
@@ -3273,7 +3344,7 @@ for (const proto of [DocumentImpl.prototype, DetachedDocument.prototype]) {
 
 // Keep XMLDocument's interface identity separate from other Document nodes.
 class XMLDocument extends DetachedDocument implements Idl.XMLDocument {
-  static [Symbol.hasInstance](v: unknown): boolean {
+  static override [Symbol.hasInstance](v: unknown): boolean {
     return v != null && XMLDocument.prototype.isPrototypeOf(v);
   }
 }
