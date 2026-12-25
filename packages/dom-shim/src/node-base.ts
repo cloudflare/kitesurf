@@ -23,6 +23,7 @@ import {
   runCloneStepsDeep,
   nextSyntheticId,
   shadowRootModes,
+  fastpathEvictNode,
   fastpathMarkSpecial,
   createElementInternal,
   createElementNSInternal,
@@ -459,6 +460,7 @@ export function adoptIntoDom(
   registerParsedHandle(wrapper, destDom);
   if (cache.get(sourceId) === wrapper) cache.delete(sourceId);
   wrapper._id = newId;
+  fastpathEvictNode(sourceId);
   nodeListCache.delete(wrapper);
   if (destDom === dom) {
     if (exactNames && !NodeBase.prototype.isPrototypeOf(wrapper)) {
