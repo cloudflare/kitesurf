@@ -25,6 +25,7 @@ pub(super) fn install_document_proto(
     protos: &DomProtos,
 ) {
     // ---- Document ----
+    super::xpath::install_xpath(vm, host);
     install_ctor(vm, host, "Document", protos.document, document_ctor);
     install_ctor(vm, host, "HTMLDocument", protos.html_document, ctor_illegal);
     install_ctor(vm, host, "XMLDocument", protos.xml_document, ctor_illegal);
@@ -340,6 +341,13 @@ pub(super) fn install_document_proto(
         protos.document,
         "querySelectorAll",
         doc_query_selector_all,
+    );
+    install_method(
+        vm,
+        host,
+        protos.document,
+        "evaluate",
+        super::xpath::document_evaluate,
     );
     install_method(
         vm,

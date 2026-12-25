@@ -4,6 +4,7 @@
 
 //! Element selectors, DOM mutation, adjacent insertion, geometry and scrolling.
 
+use markup5ever::LocalName;
 use style::properties::{PropertyDeclarationId, PropertyId};
 use wave_dom::{NodeId, NodeKind};
 use wave_layout::geometry::PhysicalRect;
@@ -12,6 +13,7 @@ use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
 use crate::state::{WaveWindState, make_dom_rect, make_js_array, with_state, with_state_mut};
+use crate::traits::WaveNode;
 use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WavePage};
 
 use super::collections::{collection_by_class_name, collection_by_tag_name, collection_by_tag_name_ns};
@@ -33,8 +35,154 @@ pub(super) fn element_scroll_metrics(
     with_state_mut(|s| s.page.scroll_metrics(node))
 }
 
+fn node_local_name(page: &WavePage, node: NodeId) -> String {
+    page.local_name(node)
+        .map(|name| {
+            let text: &str = name.as_ref();
+            text.to_owned()
+        })
+        .unwrap_or_default()
+}
+
+fn attr_f64(page: &WavePage, node: NodeId, name: &str) -> Option<f64> {
+    page.get_attribute(node, &LocalName::from(name))
+        .and_then(|(_, value)| value.trim().parse::<f64>().ok())
+}
+
+fn svg_root_ancestor(page: &WavePage, node: NodeId) -> Option<NodeId> {
+    let mut current = Some(node);
+    while let Some(candidate) = current {
+        if page.node_type(candidate) == 1
+            && page.namespace(candidate).is_some_and(|ns| ns.is_svg())
+            && node_local_name(page, candidate) == "svg"
+        {
+            return Some(candidate);
+        }
+        current = page.parent_node(candidate);
+    }
+    None
+}
+
+fn svg_view_box(page: &WavePage, svg: NodeId) -> Option<(f64, f64, f64, f64)> {
+    let raw = page
+        .get_attribute(svg, &LocalName::from("viewBox"))
+        .map(|(_, value)| value.to_owned())?;
+    let nums: Vec<f64> = raw
+        .split(|ch: char| ch == ',' || ch.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<f64>().ok())
+        .collect();
+    if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+        Some((nums[0], nums[1], nums[2], nums[3]))
+    } else {
+        None
+    }
+}
+
+fn svg_shape_rect(page: &WavePage, node: NodeId) -> Option<PhysicalRect> {
+    let tag = node_local_name(page, node);
+    let num = |name: &str| attr_f64(page, node, name).unwrap_or(0.0);
+    let rect = match tag.as_str() {
+        "rect" | "image" | "use" => PhysicalRect {
+            x: num("x") as f32,
+            y: num("y") as f32,
+            width: num("width") as f32,
+            height: num("height") as f32,
+        },
+        "circle" => {
+            let r = num("r");
+            PhysicalRect {
+                x: (num("cx") - r) as f32,
+                y: (num("cy") - r) as f32,
+                width: (r * 2.0) as f32,
+                height: (r * 2.0) as f32,
+            }
+        }
+        "ellipse" => {
+            let rx = num("rx");
+            let ry = num("ry");
+            PhysicalRect {
+                x: (num("cx") - rx) as f32,
+                y: (num("cy") - ry) as f32,
+                width: (rx * 2.0) as f32,
+                height: (ry * 2.0) as f32,
+            }
+        }
+        "line" => {
+            let (x1, y1) = (num("x1"), num("y1"));
+            let (x2, y2) = (num("x2"), num("y2"));
+            PhysicalRect {
+                x: x1.min(x2) as f32,
+                y: y1.min(y2) as f32,
+                width: (x1 - x2).abs() as f32,
+                height: (y1 - y2).abs() as f32,
+            }
+        }
+        _ => return None,
+    };
+    (rect.width > 0.0 || rect.height > 0.0).then_some(rect)
+}
+
+fn svg_child_rect(page: &mut WavePage, node: NodeId) -> Option<PhysicalRect> {
+    let svg = svg_root_ancestor(page, node)?;
+    if svg == node {
+        return None;
+    }
+    let root = page.bounding_client_rect(svg);
+    if root.width <= 0.0 && root.height <= 0.0 {
+        return None;
+    }
+    let Some(local) = svg_shape_rect(page, node) else {
+        return Some(root);
+    };
+    let (vx, vy, vw, vh) = svg_view_box(page, svg).unwrap_or((
+        0.0,
+        0.0,
+        f64::from(root.width).max(1.0),
+        f64::from(root.height).max(1.0),
+    ));
+    let sx = f64::from(root.width) / vw;
+    let sy = f64::from(root.height) / vh;
+    Some(PhysicalRect {
+        x: root.x + ((f64::from(local.x) - vx) * sx) as f32,
+        y: root.y + ((f64::from(local.y) - vy) * sy) as f32,
+        width: (f64::from(local.width) * sx) as f32,
+        height: (f64::from(local.height) * sy) as f32,
+    })
+}
+
+fn node_client_rect(page: &mut WavePage, node: NodeId) -> PhysicalRect {
+    let rect = page.bounding_client_rect(node);
+    if rect.width > 0.0 || rect.height > 0.0 {
+        return rect;
+    }
+    svg_child_rect(page, node).unwrap_or(rect)
+}
+
+fn node_client_rects(page: &mut WavePage, node: NodeId) -> Vec<PhysicalRect> {
+    let rects = page.client_rects(node);
+    if !rects.is_empty() {
+        return rects;
+    }
+    let rect = node_client_rect(page, node);
+    if rect.width > 0.0 || rect.height > 0.0 {
+        vec![rect]
+    } else {
+        Vec::new()
+    }
+}
+
+fn sync_page_scroll(state: &mut WaveWindState) {
+    let x = state.scroll_x as f32;
+    let y = state.scroll_y as f32;
+    state.page.layout.set_page_scroll(x, y);
+}
+
 pub(super) fn element_bounding_rect(_vm: &mut Vm, node: NodeId) -> (f32, f32, f32, f32) {
-    let rect = with_state_mut(|s| s.page.bounding_client_rect(node));
+    let rect = with_state_mut(|s| {
+        sync_page_scroll(s);
+        node_client_rect(&mut s.page, node)
+    });
     (rect.x, rect.y, rect.width, rect.height)
 }
 
@@ -45,6 +193,10 @@ pub(super) fn element_client_width(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
+    if with_state(|s| s.page.document_element() == Some(node)) {
+        let width = with_state(|s| s.page.doc.viewport().width);
+        return Ok(Value::from_number(f64::from(width)));
+    }
     let value = if let Some(m) = element_scroll_metrics(vm, node) {
         m.client_width
     } else {
@@ -60,6 +212,10 @@ pub(super) fn element_client_height(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
+    if with_state(|s| s.page.document_element() == Some(node)) {
+        let height = with_state(|s| s.page.doc.viewport().height);
+        return Ok(Value::from_number(f64::from(height)));
+    }
     let value = if let Some(m) = element_scroll_metrics(vm, node) {
         m.client_height
     } else {
@@ -500,7 +656,10 @@ pub(super) fn element_get_client_rects(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let rects = with_state_mut(|s| s.page.client_rects(node));
+    let rects = with_state_mut(|s| {
+        sync_page_scroll(s);
+        node_client_rects(&mut s.page, node)
+    });
     let mut items = Vec::with_capacity(rects.len());
     for rect in rects {
         items.push(make_dom_rect(
@@ -664,16 +823,7 @@ fn is_document_root(s: &WaveWindState, node: NodeId) -> bool {
 }
 
 fn layout_rects(s: &mut WaveWindState, node: NodeId) -> Vec<PhysicalRect> {
-    let rects = s.page.client_rects(node);
-    if !rects.is_empty() {
-        return rects;
-    }
-    let bounds = s.page.bounding_client_rect(node);
-    if bounds.width > 0.0 || bounds.height > 0.0 {
-        vec![bounds]
-    } else {
-        Vec::new()
-    }
+    node_client_rects(&mut s.page, node)
 }
 
 fn document_rect(s: &mut WaveWindState) -> PhysicalRect {
@@ -1159,6 +1309,28 @@ pub(super) fn element_scroll_by(
     Ok(Value::UNDEFINED)
 }
 
+fn scroll_limits(page: &mut WavePage, viewport_w: f64, viewport_h: f64) -> (f64, f64) {
+    let element = page.document_element();
+    let metrics = element.and_then(|element| page.scroll_metrics(element));
+    match metrics {
+        Some(metrics) => (
+            (f64::from(metrics.scroll_width) - viewport_w).max(0.0),
+            (f64::from(metrics.scroll_height) - viewport_h).max(0.0),
+        ),
+        None => (0.0, 0.0),
+    }
+}
+
+fn scroll_axis(current: f64, start: f64, size: f64, viewport: f64, max: f64) -> f64 {
+    let mut target = current;
+    if start < target {
+        target = start;
+    } else if start + size > target + viewport {
+        target = start + size - viewport;
+    }
+    target.clamp(0.0, max)
+}
+
 pub(super) fn element_scroll_into_view(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -1166,25 +1338,26 @@ pub(super) fn element_scroll_into_view(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let (_x, y, _w, h) = element_bounding_rect(vm, node);
-    let (scroll_y, viewport_h) =
-        with_state(|s| (s.scroll_y, f64::from(s.page.doc.viewport().height)));
-    let mut target = scroll_y;
-    if f64::from(y) < scroll_y {
-        target = f64::from(y).max(0.0);
-    } else if f64::from(y + h) > scroll_y + viewport_h {
-        target = (f64::from(y + h) - viewport_h).max(0.0);
-    }
-    if (target - scroll_y).abs() > 0.01 {
-        let scroll_x = with_state(|s| s.scroll_x);
-        with_state_mut(|s| {
-            s.scroll_y = target;
+    with_state_mut(|s| {
+        sync_page_scroll(s);
+        let rect = node_client_rect(&mut s.page, node);
+        let viewport = s.page.doc.viewport();
+        let viewport_w = f64::from(viewport.width);
+        let viewport_h = f64::from(viewport.height);
+        let (max_x, max_y) = scroll_limits(&mut s.page, viewport_w, viewport_h);
+        let doc_x = f64::from(rect.x) + s.scroll_x;
+        let doc_y = f64::from(rect.y) + s.scroll_y;
+        let target_x = scroll_axis(s.scroll_x, doc_x, f64::from(rect.width), viewport_w, max_x);
+        let target_y = scroll_axis(s.scroll_y, doc_y, f64::from(rect.height), viewport_h, max_y);
+        if (target_x - s.scroll_x).abs() > 0.01 || (target_y - s.scroll_y).abs() > 0.01 {
+            s.scroll_x = target_x;
+            s.scroll_y = target_y;
             s.page
                 .layout
-                .set_page_scroll(scroll_x as f32, target as f32);
+                .set_page_scroll(target_x as f32, target_y as f32);
             s.page.mark_mutated();
-        });
-    }
+        }
+    });
     Ok(Value::UNDEFINED)
 }
 

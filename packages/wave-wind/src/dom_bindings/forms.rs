@@ -5,7 +5,7 @@
 //! Shared form-control helpers plus input, textarea, select and option bindings.
 
 use wave_dom::element::FormControlState;
-use wave_dom::NodeId;
+use wave_dom::{Damage, NodeId};
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::Value;
@@ -534,6 +534,80 @@ fn parse_input_value_for_type(ty: &str, raw: &str) -> Option<f64> {
     }
 }
 
+fn is_valid_floating_point_number(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    if bytes[i] == b'-' {
+        i += 1;
+    }
+    let mut digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+        digits += i - frac_start;
+    }
+    if digits == 0 {
+        return false;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == bytes.len() && raw.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn sanitize_color(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let valid =
+        bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit);
+    if valid {
+        raw.to_ascii_lowercase()
+    } else {
+        "#000000".to_owned()
+    }
+}
+
+fn sanitize_input_value(ty: &str, raw: &str) -> Option<String> {
+    match ty {
+        "color" => Some(sanitize_color(raw)),
+        "number" => Some(if is_valid_floating_point_number(raw) {
+            raw.to_owned()
+        } else {
+            String::new()
+        }),
+        "date" | "month" | "week" | "time" | "datetime-local" => {
+            Some(if parse_input_value_for_type(ty, raw).is_some() {
+                raw.to_owned()
+            } else {
+                String::new()
+            })
+        }
+        _ => None,
+    }
+}
+
 fn default_step_for_type(ty: &str) -> f64 {
     match ty {
         "time" | "datetime-local" => 60.0,
@@ -1043,7 +1117,9 @@ pub(super) fn input_value_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
+    let ty = input_type_of(vm, node);
     let value = control_value(vm, node);
+    let value = sanitize_input_value(&ty, &value).unwrap_or(value);
     Ok(str_value(vm, &value))
 }
 
@@ -1055,14 +1131,38 @@ pub(super) fn input_value_set(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let value = str_of(vm, host, arg(args, 0));
-    if input_type_of(vm, node) == "range" {
+    let ty = input_type_of(vm, node);
+    if ty == "range" {
         if let Ok(n) = value.trim().parse::<f64>() {
             with_state_mut(|s| {
                 s.page.doc.set_range_input_value(node, n);
             });
         }
     } else {
-        with_state_mut(|s| s.page.set_input_value(node, &value));
+        let value = sanitize_input_value(&ty, &value).unwrap_or(value);
+        with_state_mut(|s| {
+            s.page.set_input_value(node, &value);
+            if ty != "color" {
+                return;
+            }
+            if let Some(FormControlState::TextInput {
+                value: live,
+                selection,
+                value_dirty,
+                ..
+            }) = s.page.doc.ensure_form_control_state(node)
+            {
+                *live = value.clone();
+                let len = live.len();
+                *selection = (len, len);
+                *value_dirty = true;
+            }
+            s.page.doc.mark_node_dirty(node, true, true);
+            s.page.doc.mark_damage(
+                Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT,
+            );
+            s.page.mark_mutated();
+        });
     }
     with_state_mut(|s| s.page.doc.refresh_form_validity());
     Ok(Value::UNDEFINED)

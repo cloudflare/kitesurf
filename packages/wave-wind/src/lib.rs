@@ -232,6 +232,7 @@ impl WaveWindEngine {
 
             // Transition readyState -> complete -> dispatch window load.
             self.state.borrow_mut().ready_state = "complete";
+            self.install_body_window_handlers(&mut host);
             self.dispatch_window_event("load", &mut host);
             let _ = self.dispatch_pending_links(&mut host);
 
@@ -609,6 +610,48 @@ impl WaveWindEngine {
             win_val,
             ev,
         );
+    }
+
+    fn install_body_window_handlers(&mut self, host: &mut WaveWindHost) {
+        let Some(body) = self.state.borrow().page.body_element() else {
+            return;
+        };
+        let attrs = [
+            ("onload", "load"),
+            ("onerror", "error"),
+            ("onfocus", "focus"),
+            ("onblur", "blur"),
+            ("onscroll", "scroll"),
+            ("onresize", "resize"),
+        ];
+        for (attr, event) in attrs {
+            let body_text = {
+                let s = self.state.borrow();
+                s.page
+                    .get_attribute(body, &markup5ever::LocalName::from(attr))
+                    .map(|(_, value)| value.to_owned())
+            };
+            let Some(body_text) = body_text else {
+                continue;
+            };
+            let atom = self.realm.vm.intern(event);
+            if !self
+                .state
+                .borrow()
+                .events
+                .get_inline_handler(TargetKey::Window, atom)
+                .is_nullish()
+            {
+                continue;
+            }
+            let source = format!("(function(event){{{body_text}}})");
+            if let Ok(func) = self.realm.vm.eval_source(&source, host) {
+                self.state
+                    .borrow_mut()
+                    .events
+                    .set_inline_handler(TargetKey::Window, atom, func);
+            }
+        }
     }
 }
 

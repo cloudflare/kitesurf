@@ -196,6 +196,13 @@ fn hit_test_node(page: &mut WavePage, x: f64, y: f64) -> NodeId {
     if let Some(mut node) = page.element_from_point(x as f32, y as f32) {
         loop {
             if page.node_type(node) == 1 {
+                if local_name_string(page, node) == "svg"
+                    && page.namespace(node).is_some_and(|ns| ns.is_svg())
+                    && let Some(child) =
+                        super::dom::svg_descendant_at_point(page, node, x as f32, y as f32)
+                {
+                    return child;
+                }
                 return node;
             }
             match page.parent_node(node) {
@@ -237,16 +244,19 @@ fn is_editable(page: &WavePage, node: NodeId) -> bool {
     false
 }
 
-fn dispatch_mouse_event_on(
+fn dispatch_mouse_event_custom(
     vm: &mut Vm,
     host: &mut WaveWindHost,
     target: NodeId,
     event_type: &str,
     data: &MouseEventData,
+    bubbles: bool,
+    cancelable: bool,
 ) -> bool {
     ensure_inline_handlers_for_event(vm, host, target, event_type);
     let target_val = crate::state::with_state_mut(|state| state.wrap_node(vm, target));
-    let event = crate::web_apis::create_event_obj(vm, host, "MouseEvent", event_type, true, true);
+    let event =
+        crate::web_apis::create_event_obj(vm, host, "MouseEvent", event_type, bubbles, cancelable);
     set_event_num(vm, host, event, "clientX", data.x);
     set_event_num(vm, host, event, "clientY", data.y);
     set_event_num(vm, host, event, "pageX", data.x);
@@ -263,6 +273,16 @@ fn dispatch_mouse_event_on(
     set_modifier_keys(vm, host, event, data.modifiers);
     crate::dom_bindings::dispatch_event_on(vm, host, TargetKey::Node(target), target_val, event)
         .unwrap_or(true)
+}
+
+fn dispatch_mouse_event_on(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    target: NodeId,
+    event_type: &str,
+    data: &MouseEventData,
+) -> bool {
+    dispatch_mouse_event_custom(vm, host, target, event_type, data, true, true)
 }
 
 fn dispatch_keyboard_event_on(
@@ -438,32 +458,94 @@ fn input_type_of(page: &WavePage, target: NodeId) -> String {
 }
 
 fn activate_click_default(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) -> NavOutcome {
-    if activate_checkable_click(vm, host, target) {
-        return NavOutcome::default();
-    }
     if let Some(outcome) = activate_submit_click(vm, host, target) {
         return outcome;
     }
     activate_anchor_click(vm, host, target).unwrap_or_default()
 }
 
-fn activate_checkable_click(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) -> bool {
-    let (is_checkbox, is_radio, was_checked) = {
-        let state = host.state.borrow();
-        let page = &state.page;
-        let input_type = input_type_of(page, target);
-        let is_checkbox = input_type == "checkbox";
-        let is_radio = input_type == "radio";
-        let was_checked = (is_checkbox || is_radio) && page.input_checked(target);
-        (is_checkbox, is_radio, was_checked)
-    };
-    if !is_checkbox && !is_radio {
+fn checkable_click_state(host: &WaveWindHost, target: NodeId) -> Option<(bool, bool)> {
+    let state = host.state.borrow();
+    let page = &state.page;
+    let input_type = input_type_of(page, target);
+    let is_checkbox = input_type == "checkbox";
+    let is_radio = input_type == "radio";
+    if (!is_checkbox && !is_radio) || is_disabled(page, target) {
+        return None;
+    }
+    Some((is_checkbox, page.input_checked(target)))
+}
+
+fn is_disabled(page: &WavePage, node: NodeId) -> bool {
+    page.has_attribute(node, &LocalName::from("disabled"))
+}
+
+fn is_interactive_control(page: &WavePage, node: NodeId) -> bool {
+    matches!(
+        local_name_string(page, node).as_str(),
+        "input"
+            | "button"
+            | "select"
+            | "textarea"
+            | "a"
+            | "option"
+            | "meter"
+            | "output"
+            | "progress"
+    )
+}
+
+fn is_labelable_control(page: &WavePage, node: NodeId) -> bool {
+    if page.node_type(node) != 1 {
         return false;
     }
-    toggle_click_target(host, target, is_checkbox, was_checked);
-    let _ = dispatch_simple_event(vm, host, target, "input", true, false);
-    let _ = dispatch_simple_event(vm, host, target, "change", true, false);
-    true
+    match local_name_string(page, node).as_str() {
+        "input" => input_type_of(page, node) != "hidden",
+        "button" | "select" | "textarea" | "meter" | "output" | "progress" => true,
+        _ => false,
+    }
+}
+
+fn label_control(page: &WavePage, label: NodeId) -> Option<NodeId> {
+    if let Some((_, id)) = page.get_attribute(label, &LocalName::from("for")) {
+        let id = id.trim();
+        if !id.is_empty() {
+            return page
+                .get_element_by_id(id)
+                .filter(|&node| is_labelable_control(page, node));
+        }
+    }
+    for tag in [
+        "input", "button", "select", "textarea", "meter", "output", "progress",
+    ] {
+        if let Some(control) = page
+            .get_elements_by_tag_name(label, tag)
+            .into_iter()
+            .find(|&node| is_labelable_control(page, node))
+        {
+            return Some(control);
+        }
+    }
+    None
+}
+
+fn label_ancestor(page: &WavePage, target: NodeId) -> Option<NodeId> {
+    let mut current = Some(target);
+    while let Some(node) = current {
+        if page.node_type(node) == 1 && local_name_string(page, node) == "label" {
+            return Some(node);
+        }
+        current = page.parent_node(node);
+    }
+    None
+}
+
+fn label_activation_target(page: &WavePage, target: NodeId) -> Option<NodeId> {
+    if is_interactive_control(page, target) {
+        return None;
+    }
+    let control = label_control(page, label_ancestor(page, target)?)?;
+    (!is_disabled(page, control)).then_some(control)
 }
 
 fn is_submit_control(page: &WavePage, node: NodeId) -> bool {
@@ -892,9 +974,17 @@ fn toggle_click_target(
     let page = &mut state.page;
     if is_checkbox {
         page.set_input_checked(target, !was_checked);
+    } else {
+        page.set_input_checked(target, true);
+    }
+}
+
+fn uncheck_radio_group(host: &mut WaveWindHost, target: NodeId) {
+    let mut state = host.state.borrow_mut();
+    let page = &mut state.page;
+    if input_type_of(page, target) != "radio" {
         return;
     }
-    page.set_input_checked(target, true);
     let name = page
         .get_attribute(target, &LocalName::from("name"))
         .map(|(_, value)| value.to_owned());
@@ -960,9 +1050,12 @@ fn resolve_mouse_target(
     y: f64,
 ) -> (NodeId, f64, f64, bool) {
     let mut state = engine.state.borrow_mut();
+    let scroll_x = state.scroll_x as f32;
+    let scroll_y = state.scroll_y as f32;
     let page = &mut state.page;
+    page.layout.set_page_scroll(scroll_x, scroll_y);
     let target = hit_test_node(page, x, y);
-    let rect = page.bounding_client_rect(target);
+    let rect = super::dom::client_rect_for_node(page, target);
     let offset_x = x - f64::from(rect.x);
     let offset_y = y - f64::from(rect.y);
     let focus_changed = event_type == "mousePressed"
@@ -977,6 +1070,43 @@ fn dispatch_focus_events(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) {
     let _ = dispatch_simple_event(vm, host, target, "focusin", true, false);
 }
 
+fn select_all_on_triple_click(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    target: NodeId,
+    click_count: i32,
+) {
+    if click_count < 3 {
+        return;
+    }
+    let (tag, input_type) = {
+        let state = host.state.borrow();
+        let page = &state.page;
+        (local_name_string(page, target), input_type_of(page, target))
+    };
+    if tag == "textarea" || (tag == "input" && is_text_input_type(&input_type)) {
+        let mut state = host.state.borrow_mut();
+        let page = &mut state.page;
+        let len = page.input_value(target).chars().count();
+        page.doc.set_text_input_selection(target, 0, len);
+        return;
+    }
+    let has_text = {
+        let state = host.state.borrow();
+        !state.page.text_content(target).trim().is_empty()
+    };
+    if !has_text {
+        return;
+    }
+    let selection = crate::web_apis::get_selection(vm, host);
+    let atom = vm.intern("selectAllChildren");
+    let Ok(func) = wind::vm::get_property(vm, host, selection, atom) else {
+        return;
+    };
+    let target_val = crate::state::with_state_mut(|state| state.wrap_node(vm, target));
+    let _ = vm.call_value(func, selection, &[target_val], host);
+}
+
 fn click_target(
     vm: &mut Vm,
     host: &mut WaveWindHost,
@@ -987,12 +1117,36 @@ fn click_target(
         buttons: 0,
         ..*data
     };
+    let checkable = checkable_click_state(host, target);
+    if let Some((is_checkbox, was_checked)) = checkable {
+        toggle_click_target(host, target, is_checkbox, was_checked);
+    }
     let not_canceled = dispatch_mouse_event_on(vm, host, target, "click", &click_data);
     if !not_canceled {
+        if let Some((_, was_checked)) = checkable {
+            let mut state = host.state.borrow_mut();
+            state.page.set_input_checked(target, was_checked);
+        }
         return NavOutcome {
             default_prevented: true,
             ..Default::default()
         };
+    }
+    if let Some((is_checkbox, _)) = checkable {
+        if !is_checkbox {
+            uncheck_radio_group(host, target);
+        }
+        let _ = dispatch_simple_event(vm, host, target, "input", true, false);
+        let _ = dispatch_simple_event(vm, host, target, "change", true, false);
+        return NavOutcome::default();
+    }
+    select_all_on_triple_click(vm, host, target, data.click_count);
+    let control = {
+        let state = host.state.borrow();
+        label_activation_target(&state.page, target)
+    };
+    if let Some(control) = control {
+        return click_target(vm, host, control, data);
     }
     activate_click_default(vm, host, target)
 }
@@ -1089,6 +1243,43 @@ fn dispatch_mouse_action(
     Ok(outcome)
 }
 
+fn update_hover_target(
+    engine: &mut crate::WaveWindEngine,
+    event_type: &str,
+    target: NodeId,
+) -> Option<Option<NodeId>> {
+    if event_type != "mouseMoved" {
+        return None;
+    }
+    let mut state = engine.state.borrow_mut();
+    let page = &mut state.page;
+    let old = page.doc.get_hover_node_id();
+    if old == Some(target) {
+        return None;
+    }
+    let style_changed = page.doc.set_hover_node(Some(target));
+    page.layout_dirty |= style_changed;
+    page.mark_mutated();
+    Some(old)
+}
+
+fn dispatch_hover_events(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    old: Option<NodeId>,
+    target: NodeId,
+    data: &MouseEventData,
+) {
+    if let Some(old) = old
+        && crate::state::with_state(|state| state.page.doc.links(old).is_some())
+    {
+        let _ = dispatch_mouse_event_custom(vm, host, old, "mouseout", data, true, true);
+        let _ = dispatch_mouse_event_custom(vm, host, old, "mouseleave", data, false, false);
+    }
+    let _ = dispatch_mouse_event_custom(vm, host, target, "mouseover", data, true, true);
+    let _ = dispatch_mouse_event_custom(vm, host, target, "mouseenter", data, false, false);
+}
+
 pub(super) fn cdp_input_dispatch_mouse_event(
     engine: &mut crate::WaveWindEngine,
     params: &Json,
@@ -1105,12 +1296,9 @@ pub(super) fn cdp_input_dispatch_mouse_event(
     let suppress_click = opt_bool(params, "suppressClick").unwrap_or(false);
     let (target, offset_x, offset_y, focus_changed) =
         resolve_mouse_target(engine, event_type, x, y);
+    let hover_transition = update_hover_target(engine, event_type, target);
     let mut host = WaveWindHost::new(Rc::clone(&engine.state));
     let _guard = StateGuard::enter(&engine.state);
-    if focus_changed {
-        dispatch_focus_events(&mut engine.realm.vm, &mut host, target);
-    }
-    let vm = &mut engine.realm.vm;
     let data = MouseEventData {
         x,
         y,
@@ -1121,6 +1309,13 @@ pub(super) fn cdp_input_dispatch_mouse_event(
         click_count,
         modifiers,
     };
+    if let Some(old) = hover_transition {
+        dispatch_hover_events(&mut engine.realm.vm, &mut host, old, target, &data);
+    }
+    if focus_changed {
+        dispatch_focus_events(&mut engine.realm.vm, &mut host, target);
+    }
+    let vm = &mut engine.realm.vm;
     let outcome = if event_type == "mouseWheel" {
         dispatch_wheel(vm, &mut host, target, &data, params)
     } else {

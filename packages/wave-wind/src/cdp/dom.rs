@@ -91,6 +91,180 @@ pub(super) fn local_name_string(page: &WavePage, node: NodeId) -> String {
     }
 }
 
+fn attr_f64(page: &WavePage, node: NodeId, name: &str) -> Option<f64> {
+    page.get_attribute(node, &LocalName::from(name))
+        .and_then(|(_, value)| value.trim().parse::<f64>().ok())
+}
+
+fn svg_root_ancestor(page: &WavePage, node: NodeId) -> Option<NodeId> {
+    let mut current = Some(node);
+    while let Some(candidate) = current {
+        if page.node_type(candidate) == 1
+            && page.namespace(candidate).is_some_and(|ns| ns.is_svg())
+            && local_name_string(page, candidate) == "svg"
+        {
+            return Some(candidate);
+        }
+        current = page.parent_node(candidate);
+    }
+    None
+}
+
+fn svg_view_box(page: &WavePage, svg: NodeId) -> Option<(f64, f64, f64, f64)> {
+    let raw = page
+        .get_attribute(svg, &LocalName::from("viewBox"))
+        .map(|(_, value)| value.to_owned())?;
+    let nums: Vec<f64> = raw
+        .split(|ch: char| ch == ',' || ch.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<f64>().ok())
+        .collect();
+    if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+        Some((nums[0], nums[1], nums[2], nums[3]))
+    } else {
+        None
+    }
+}
+
+fn svg_shape_rect(page: &WavePage, node: NodeId) -> Option<PhysicalRect> {
+    let tag = local_name_string(page, node);
+    let num = |name: &str| attr_f64(page, node, name).unwrap_or(0.0);
+    let rect = match tag.as_str() {
+        "rect" | "image" | "use" => PhysicalRect {
+            x: num("x") as f32,
+            y: num("y") as f32,
+            width: num("width") as f32,
+            height: num("height") as f32,
+        },
+        "circle" => {
+            let r = num("r");
+            PhysicalRect {
+                x: (num("cx") - r) as f32,
+                y: (num("cy") - r) as f32,
+                width: (r * 2.0) as f32,
+                height: (r * 2.0) as f32,
+            }
+        }
+        "ellipse" => {
+            let rx = num("rx");
+            let ry = num("ry");
+            PhysicalRect {
+                x: (num("cx") - rx) as f32,
+                y: (num("cy") - ry) as f32,
+                width: (rx * 2.0) as f32,
+                height: (ry * 2.0) as f32,
+            }
+        }
+        "line" => {
+            let (x1, y1) = (num("x1"), num("y1"));
+            let (x2, y2) = (num("x2"), num("y2"));
+            PhysicalRect {
+                x: x1.min(x2) as f32,
+                y: y1.min(y2) as f32,
+                width: (x1 - x2).abs() as f32,
+                height: (y1 - y2).abs() as f32,
+            }
+        }
+        _ => return None,
+    };
+    (rect.width > 0.0 || rect.height > 0.0).then_some(rect)
+}
+
+fn svg_child_rect(page: &mut WavePage, node: NodeId) -> Option<PhysicalRect> {
+    let svg = svg_root_ancestor(page, node)?;
+    if svg == node {
+        return None;
+    }
+    let root = page.bounding_client_rect(svg);
+    if root.width <= 0.0 && root.height <= 0.0 {
+        return None;
+    }
+    let Some(local) = svg_shape_rect(page, node) else {
+        return Some(root);
+    };
+    let (vx, vy, vw, vh) = svg_view_box(page, svg).unwrap_or((
+        0.0,
+        0.0,
+        f64::from(root.width).max(1.0),
+        f64::from(root.height).max(1.0),
+    ));
+    let sx = f64::from(root.width) / vw;
+    let sy = f64::from(root.height) / vh;
+    Some(PhysicalRect {
+        x: root.x + ((f64::from(local.x) - vx) * sx) as f32,
+        y: root.y + ((f64::from(local.y) - vy) * sy) as f32,
+        width: (f64::from(local.width) * sx) as f32,
+        height: (f64::from(local.height) * sy) as f32,
+    })
+}
+
+pub(super) fn client_rect_for_node(page: &mut WavePage, node: NodeId) -> PhysicalRect {
+    let rect = page.bounding_client_rect(node);
+    if rect.width > 0.0 || rect.height > 0.0 {
+        return rect;
+    }
+    svg_child_rect(page, node).unwrap_or(rect)
+}
+
+fn client_rects_for_node(page: &mut WavePage, node: NodeId) -> Vec<PhysicalRect> {
+    let rects = page.client_rects(node);
+    if !rects.is_empty() {
+        return rects;
+    }
+    let rect = client_rect_for_node(page, node);
+    if rect.width > 0.0 || rect.height > 0.0 {
+        vec![rect]
+    } else {
+        Vec::new()
+    }
+}
+
+pub(super) fn svg_descendant_at_point(
+    page: &mut WavePage,
+    svg: NodeId,
+    x: f32,
+    y: f32,
+) -> Option<NodeId> {
+    let root = page.bounding_client_rect(svg);
+    let inside = |rect: PhysicalRect| {
+        x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height
+    };
+    if !inside(root) {
+        return None;
+    }
+    let nodes = page.get_elements_by_tag_name(svg, "*");
+    for node in nodes.into_iter().rev() {
+        if !page.namespace(node).is_some_and(|ns| ns.is_svg()) {
+            continue;
+        }
+        let tag = local_name_string(page, node);
+        if !matches!(
+            tag.as_str(),
+            "circle"
+                | "rect"
+                | "ellipse"
+                | "line"
+                | "polygon"
+                | "polyline"
+                | "path"
+                | "image"
+                | "use"
+                | "text"
+                | "tspan"
+        ) {
+            continue;
+        }
+        let rect = match svg_child_rect(page, node) {
+            Some(rect) => rect,
+            None => page.bounding_client_rect(node),
+        };
+        if (rect.width > 0.0 || rect.height > 0.0) && inside(rect) {
+            return Some(node);
+        }
+    }
+    None
+}
+
 fn node_attributes_json(page: &WavePage, node: NodeId) -> Json {
     let mut attrs = Vec::new();
     for name in page.attribute_names(node) {
@@ -520,8 +694,9 @@ pub(super) fn cdp_dom_get_box_model(
 ) -> CdpResult {
     let node = resolve_target_node(engine, params)?;
     let mut state = engine.state.borrow_mut();
+    sync_page_scroll(&mut state);
     let page = &mut state.page;
-    let rect = page.bounding_client_rect(node);
+    let rect = client_rect_for_node(page, node);
     let quad = rect_quad(rect);
     let model = json_obj(vec![
         ("content", quad.clone()),
@@ -652,14 +827,9 @@ pub(super) fn cdp_dom_get_content_quads(
 ) -> CdpResult {
     let node = resolve_target_node(engine, params)?;
     let mut state = engine.state.borrow_mut();
+    sync_page_scroll(&mut state);
     let page = &mut state.page;
-    let mut rects = page.client_rects(node);
-    if rects.is_empty() {
-        let rect = page.bounding_client_rect(node);
-        if rect.width > 0.0 || rect.height > 0.0 {
-            rects.push(rect);
-        }
-    }
+    let rects = client_rects_for_node(page, node);
     let quads = rects.into_iter().map(rect_quad).collect::<Vec<_>>();
     Ok(json_obj(vec![("quads", Json::Array(quads))]))
 }
@@ -696,33 +866,75 @@ pub(super) fn cdp_dom_focus(engine: &mut crate::WaveWindEngine, params: &Json) -
     Ok(json_obj(Vec::new()))
 }
 
+fn sync_page_scroll(state: &mut WaveWindState) {
+    let x = state.scroll_x as f32;
+    let y = state.scroll_y as f32;
+    state.page.layout.set_page_scroll(x, y);
+}
+
+fn scroll_limits(page: &mut WavePage, viewport_w: f64, viewport_h: f64) -> (f64, f64) {
+    let element = page.document_element();
+    let metrics = element.and_then(|element| page.scroll_metrics(element));
+    match metrics {
+        Some(metrics) => (
+            (f64::from(metrics.scroll_width) - viewport_w).max(0.0),
+            (f64::from(metrics.scroll_height) - viewport_h).max(0.0),
+        ),
+        None => (0.0, 0.0),
+    }
+}
+
+fn scroll_axis(current: f64, start: f64, size: f64, viewport: f64, max: f64) -> f64 {
+    let mut target = current;
+    if start < target {
+        target = start;
+    } else if start + size > target + viewport {
+        target = start + size - viewport;
+    }
+    target.clamp(0.0, max)
+}
+
 pub(super) fn cdp_dom_scroll_into_view_if_needed(
     engine: &mut crate::WaveWindEngine,
     params: &Json,
 ) -> CdpResult {
     let node = resolve_target_node(engine, params)?;
     let mut state = engine.state.borrow_mut();
-    let rect = state.page.bounding_client_rect(node);
-    let scroll_y = state.scroll_y;
-    let viewport_h = f64::from(state.page.doc.viewport().height);
-    let top = f64::from(rect.y);
-    let bottom = f64::from(rect.y + rect.height);
-    let mut target = scroll_y;
-    if top < scroll_y {
-        target = top.max(0.0);
-    } else if bottom > scroll_y + viewport_h {
-        target = (bottom - viewport_h).max(0.0);
-    }
-    if (target - scroll_y).abs() > 0.01 {
-        let scroll_x = state.scroll_x;
-        state.scroll_y = target;
+    sync_page_scroll(&mut state);
+    let page = &mut state.page;
+    let rect = client_rect_for_node(page, node);
+    let viewport = page.doc.viewport();
+    let viewport_w = f64::from(viewport.width);
+    let viewport_h = f64::from(viewport.height);
+    let (max_x, max_y) = scroll_limits(page, viewport_w, viewport_h);
+    let doc_x = f64::from(rect.x) + state.scroll_x;
+    let doc_y = f64::from(rect.y) + state.scroll_y;
+    let target_x = scroll_axis(
+        state.scroll_x,
+        doc_x,
+        f64::from(rect.width),
+        viewport_w,
+        max_x,
+    );
+    let target_y = scroll_axis(
+        state.scroll_y,
+        doc_y,
+        f64::from(rect.height),
+        viewport_h,
+        max_y,
+    );
+    let scrolled =
+        (target_x - state.scroll_x).abs() > 0.01 || (target_y - state.scroll_y).abs() > 0.01;
+    if scrolled {
+        state.scroll_x = target_x;
+        state.scroll_y = target_y;
         state
             .page
             .layout
-            .set_page_scroll(scroll_x as f32, target as f32);
+            .set_page_scroll(target_x as f32, target_y as f32);
         state.page.mark_mutated();
     }
-    Ok(json_obj(Vec::new()))
+    Ok(json_obj(vec![("scrolled", Json::Bool(scrolled))]))
 }
 
 fn computed_value_for_cv(cv: &style::properties::ComputedValues, prop: &str) -> String {

@@ -327,6 +327,44 @@ fn object_remote(vm: &mut Vm, host: &mut WaveWindHost, val: Value, return_by_val
     json_obj(fields)
 }
 
+const SAFE_REPLACER_FACTORY: &str = r#"(function () {
+  return function () {
+    var seen = new WeakSet();
+    return function (_key, val) {
+      if (typeof val === "bigint") return { __bigint: val.toString() };
+      if (typeof val === "function") return { __fn: val.name || "anonymous" };
+      if (typeof val === "symbol") {
+        return { __sym: val.description === undefined ? "" : val.description };
+      }
+      if (val instanceof Error) {
+        return { __err: { name: val.name, message: val.message, stack: val.stack } };
+      }
+      if (val !== null && typeof val === "object") {
+        if (seen.has(val)) return { __circular: true };
+        seen.add(val);
+      }
+      return val;
+    };
+  };
+})()"#;
+
+fn safe_replacer_factory(vm: &mut Vm, host: &mut WaveWindHost) -> Result<Value, String> {
+    let store = ensure_store(vm);
+    vm.root_temp(store);
+    let atom = vm.intern("__ks_safe_replacer");
+    if let Ok(existing) = get_property(vm, &mut *host, store, atom)
+        && is_callable(&*vm, existing)
+    {
+        return Ok(existing);
+    }
+    let factory = vm
+        .eval_source(SAFE_REPLACER_FACTORY, &mut *host)
+        .map_err(|err| format!("{err}"))?;
+    vm.root_temp(factory);
+    let _ = set_property(vm, &mut *host, store, atom, factory, false);
+    Ok(factory)
+}
+
 fn json_stringify(
     vm: &mut Vm,
     host: &mut WaveWindHost,
@@ -341,8 +379,14 @@ fn json_stringify(
     if !is_callable(&*vm, stringify) {
         return Err("JSON.stringify is unavailable".to_owned());
     }
+    let factory = safe_replacer_factory(vm, &mut *host)?;
+    vm.root_temp(factory);
+    let replacer = vm
+        .call_value(factory, Value::UNDEFINED, &[], &mut *host)
+        .map_err(|err| format!("{err}"))?;
+    vm.root_temp(replacer);
     let result = vm
-        .call_value(stringify, json, &[val], &mut *host)
+        .call_value(stringify, json, &[val, replacer], &mut *host)
         .map_err(|err| format!("{err}"))?;
     if result.is_string() {
         return Ok(Some(with_js_str(vm, result, |text| text.to_owned())));
@@ -618,6 +662,44 @@ fn unserializable_value(
     Ok(value)
 }
 
+fn ensure_node_global(vm: &mut Vm, host: &mut WaveWindHost) {
+    vm.with_rooted(std::iter::empty::<Value>(), |vm| {
+        ensure_node_global_rooted(vm, host)
+    });
+}
+
+fn ensure_node_global_rooted(vm: &mut Vm, host: &mut WaveWindHost) {
+    let Some(global) = vm.global_object else {
+        return;
+    };
+    let node_atom = vm.intern("Node");
+    let current = get_property(vm, &mut *host, Value::from_object(global), node_atom)
+        .unwrap_or(Value::UNDEFINED);
+    vm.root_temp(current);
+    let store = ensure_store(vm);
+    vm.root_temp(store);
+    let saved_atom = vm.intern("__ks_node_ctor");
+    let saved = get_property(vm, &mut *host, store, saved_atom).unwrap_or(Value::UNDEFINED);
+    vm.root_temp(saved);
+    if current.is_undefined() && saved.is_undefined() {
+        return;
+    }
+    if current.is_undefined() {
+        let _ = set_property(
+            vm,
+            &mut *host,
+            Value::from_object(global),
+            node_atom,
+            saved,
+            false,
+        );
+        return;
+    }
+    if saved.is_undefined() {
+        let _ = set_property(vm, &mut *host, store, saved_atom, current, false);
+    }
+}
+
 pub(super) fn cdp_runtime_evaluate(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
     let expression = require_str(params, "expression")?;
     let return_by_value = opt_bool(params, "returnByValue").unwrap_or(false);
@@ -625,6 +707,7 @@ pub(super) fn cdp_runtime_evaluate(engine: &mut crate::WaveWindEngine, params: &
     let mut host = WaveWindHost::new(Rc::clone(&engine.state));
     let _guard = StateGuard::enter(&engine.state);
     let vm = &mut engine.realm.vm;
+    ensure_node_global(vm, &mut host);
     let value = match vm.eval_source(expression, &mut host) {
         Ok(value) => value,
         Err(err) => return Ok(exception_from_error(&err)),
@@ -656,6 +739,7 @@ pub(super) fn cdp_runtime_call_function_on(
     let mut host = WaveWindHost::new(Rc::clone(&engine.state));
     let _guard = StateGuard::enter(&engine.state);
     let vm = &mut engine.realm.vm;
+    ensure_node_global(vm, &mut host);
     let wrapped = format!("({function_declaration})");
     let func = match vm.eval_source(&wrapped, &mut host) {
         Ok(value) => value,

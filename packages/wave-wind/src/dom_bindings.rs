@@ -38,6 +38,7 @@ mod mutation;
 mod named_props;
 mod node;
 mod select;
+mod xpath;
 
 pub use event_target::dispatch_event_on;
 pub use install::install;

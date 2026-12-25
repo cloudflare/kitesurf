@@ -9,6 +9,7 @@ import wasmModule from "./wave_wind.wasm";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+const RELOAD_HOOK_BINDING = "__kitesurf_internal_reload__";
 
 function dupStub(raw) {
   return raw && typeof raw.dup === "function" ? raw.dup() : raw;
@@ -264,17 +265,27 @@ class RetainedPageScriptSession extends RpcTarget {
     this.scripts = new Map();
     this.scriptSeq = 0;
     this.cookies = "";
+    this.reloadSerial = 0;
     this.closed = false;
   }
 
-  call(method, params) {
-    if (this.closed) return Promise.reject(new Error("drop-v8: session closed"));
-    const run = this.queue.then(() => this.dispatch(method, params || {}));
+  withLock(fn) {
+    const run = this.queue.then(fn);
     this.queue = run.then(
       () => {},
       () => {},
     );
     return run;
+  }
+
+  call(method, params) {
+    if (this.closed) return Promise.reject(new Error("drop-v8: session closed"));
+    return this.withLock(() => this.dispatch(method, params || {})).then((result) => {
+      if (result && typeof result.__ksDeferred === "function") {
+        return result.__ksDeferred();
+      }
+      return result;
+    });
   }
 
   dispatch(method, params) {
@@ -404,6 +415,77 @@ class RetainedPageScriptSession extends RpcTarget {
     this.wasm.init(vw, vh);
     this.inited = true;
     this.ksCall("__ks.enableAsyncFetch", { enabled: true });
+    this.installReloadHook();
+    this.installPerformanceClock();
+  }
+
+  installReloadHook() {
+    this.ksCall("__ks.installBindings", { names: [RELOAD_HOOK_BINDING] });
+    this.wasm.cdp("Runtime.evaluate", {
+      expression:
+        `(function(){try{var loc=globalThis.location;` +
+        `if(!loc||typeof loc.reload!=="function")return;` +
+        `var hook=globalThis[${JSON.stringify(RELOAD_HOOK_BINDING)}];` +
+        `if(typeof hook!=="function")return;var orig=loc.reload;` +
+        `loc.reload=function(){try{hook();}catch(e){}` +
+        `try{return orig.apply(loc,arguments);}catch(e){}};` +
+        `}catch(e){}})()`,
+      returnByValue: true,
+      awaitPromise: false,
+    });
+  }
+
+  calibratePerfBurn() {
+    const probe = (iters) =>
+      `(function(){var x=0;for(var i=0;i<${iters};i++){x=(x*31+i)|0;}return x;})()`;
+    let iters = 50000;
+    let ms = 0;
+    for (let round = 0; round < 4; round++) {
+      const t0 = Date.now();
+      this.wasm.cdp("Runtime.evaluate", {
+        expression: probe(iters),
+        returnByValue: true,
+        awaitPromise: false,
+      });
+      ms = Date.now() - t0;
+      if (ms >= 4) break;
+      iters *= 4;
+    }
+    const perMs = iters / Math.max(ms, 1);
+    return Math.max(500, Math.round(perMs * 2));
+  }
+
+  installPerformanceClock() {
+    const burn = this.calibratePerfBurn();
+    const expression =
+      `(function(){var perf=globalThis.performance;` +
+      `if(!perf||typeof perf.now!=="function")return;` +
+      `var nativeNow=perf.now.bind(perf);var lastBase=nativeNow();` +
+      `var ticks=0;var streak=0;var burn=${burn};` +
+      `var now=function(){var cur=nativeNow();` +
+      `if(cur!==lastBase){lastBase=cur;ticks=0;streak=0;}` +
+      `streak+=1;if(streak>32){var x=streak|0;` +
+      `for(var i=0;i<burn;i++){x=(x*31+i)|0;}ticks+=1;}` +
+      `return cur+ticks;};` +
+      `now.__ksReset=function(){ticks=0;streak=0;lastBase=nativeNow();};` +
+      `try{Object.defineProperty(perf,"now",{value:now,writable:true,configurable:true});}` +
+      `catch(e){perf.now=now;}})()`;
+    this.wasm.cdp("Runtime.evaluate", {
+      expression,
+      returnByValue: true,
+      awaitPromise: false,
+    });
+  }
+
+  resetPerformanceClock() {
+    this.wasm.cdp("Runtime.evaluate", {
+      expression:
+        `(function(){var p=globalThis.performance;` +
+        `if(p&&typeof p.now==="function"&&typeof p.now.__ksReset==="function"){` +
+        `p.now.__ksReset();}})()`,
+      returnByValue: true,
+      awaitPromise: false,
+    });
   }
 
   emitUpstream(event, params) {
@@ -449,8 +531,18 @@ class RetainedPageScriptSession extends RpcTarget {
       this.pendingCookieWrites.push(write);
       count += 1;
     }
-    const bindings = Array.isArray(events.bindings) ? events.bindings : [];
-    count += bindings.length;
+    const rawBindings = Array.isArray(events.bindings) ? events.bindings : [];
+    const bindings = [];
+    let reload = false;
+    for (const item of rawBindings) {
+      if (item?.name === RELOAD_HOOK_BINDING) {
+        reload = true;
+        count += 1;
+        continue;
+      }
+      bindings.push(item);
+      count += 1;
+    }
     const navs = Array.isArray(events.sameDocumentNavigations)
       ? events.sameDocumentNavigations
       : [];
@@ -486,7 +578,7 @@ class RetainedPageScriptSession extends RpcTarget {
     if (exceptions.length > 0 && !this.bufferingNavs) {
       this.emitUpstream("kitesurf.exceptionsPending", {});
     }
-    return { bindings, count };
+    return { bindings, count, reload };
   }
 
   async deliverPendingFetch(item) {
@@ -675,8 +767,21 @@ class RetainedPageScriptSession extends RpcTarget {
         const payload =
           typeof item?.payload === "string" ? item.payload : String(item?.payload ?? "");
         try {
-          await this.upstream?.({ event: "kitesurf.bindingCalled", params: { name, payload } });
+          void Promise.resolve(
+            this.upstream?.({ event: "kitesurf.bindingCalled", params: { name, payload } }),
+          ).catch(() => {});
         } catch {}
+      }
+      if (absorbed.reload) {
+        this.reloadSerial += 1;
+        this.emitUpstream("kitesurf.navigatedWithinDocument", {
+          url: this.url,
+          previousUrl: this.url,
+          navigationType: "other",
+          kind: "navigate",
+          historyHandling: "reload",
+        });
+        await this.sendUpstreamQueue();
       }
       const pending = Array.isArray(events.pendingFetches) ? events.pendingFetches : [];
       if (pending.length > 0) {
@@ -871,6 +976,7 @@ class RetainedPageScriptSession extends RpcTarget {
     this.bufferedSameDocNavs = [];
     const metrics = this.wasm.loadPage(docUrl, htmlText, !this.scriptExecutionDisabled, true);
     await this.flushHostEvents({ pumpAsync: false });
+    this.resetPerformanceClock();
     this.bufferingNavs = false;
     const sameDocumentNavigations = this.bufferedSameDocNavs.splice(0);
     this.url = docUrl;
@@ -1040,6 +1146,7 @@ class RetainedPageScriptSession extends RpcTarget {
   async runRuntimeCall(method, baseParams, opts) {
     const o = opts || {};
     const wantValue = o.returnByValue === true;
+    const reloadMark = this.reloadSerial;
     if (o.awaitPromise !== true) {
       const response = this.wasm.cdp(method, {
         ...baseParams,
@@ -1060,7 +1167,8 @@ class RetainedPageScriptSession extends RpcTarget {
     }
     const remote = response.result?.result || {};
     if (remote.subtype === "promise" && typeof remote.objectId === "string") {
-      return this.settlePromise(remote.objectId, wantValue);
+      const objectId = remote.objectId;
+      return { __ksDeferred: () => this.settlePromise(objectId, wantValue, reloadMark) };
     }
     if (!wantValue || !remote.objectId) return this.adaptEval(response);
     const converted = this.wasm.cdp("Runtime.callFunctionOn", {
@@ -1073,7 +1181,7 @@ class RetainedPageScriptSession extends RpcTarget {
     return this.adaptEval(converted);
   }
 
-  async settlePromise(rawObjectId, wantValue) {
+  async settlePromise(rawObjectId, wantValue, reloadMark) {
     const attach = `function () {
       var state = { state: "pending" };
       globalThis.__ksAwaitSettled = state;
@@ -1082,61 +1190,89 @@ class RetainedPageScriptSession extends RpcTarget {
         function (reason) { state.state = "rejected"; state.reason = reason; }
       );
     }`;
-    this.wasm.cdp("Runtime.callFunctionOn", {
-      functionDeclaration: attach,
-      objectId: rawObjectId,
-      returnByValue: true,
-      awaitPromise: false,
+    const reloaded = () => {
+      if (this.reloadSerial === reloadMark) return null;
+      return {
+        ...this.drainReply(),
+        ok: false,
+        exception: {
+          text: "Uncaught",
+          message: "Execution context was destroyed.",
+          stack: null,
+          className: "Error",
+        },
+      };
+    };
+    if (this.reloadSerial !== reloadMark) return reloaded();
+    await this.withLock(() => {
+      this.wasm.cdp("Runtime.callFunctionOn", {
+        functionDeclaration: attach,
+        objectId: rawObjectId,
+        returnByValue: true,
+        awaitPromise: false,
+      });
     });
     const readState =
       "(function () { var s = globalThis.__ksAwaitSettled; return s ? s.state : 'pending'; })()";
     const deadline = Date.now() + 2000;
     let state = "pending";
     while (true) {
-      const resp = this.wasm.cdp("Runtime.evaluate", {
-        expression: readState,
-        returnByValue: true,
-        awaitPromise: false,
-      });
+      if (this.reloadSerial !== reloadMark) return reloaded();
+      const resp = await this.withLock(() =>
+        this.wasm.cdp("Runtime.evaluate", {
+          expression: readState,
+          returnByValue: true,
+          awaitPromise: false,
+        }),
+      );
       state = resp?.result?.result?.value;
       if (state === "fulfilled" || state === "rejected") break;
       const now = Date.now();
       if (now >= deadline) break;
-      const flushed = await this.flushHostEvents({
-        pumpAsync: true,
-        maxTimerWaitMs: Math.max(0, deadline - now),
-      });
+      const flushed = await this.withLock(() =>
+        this.flushHostEvents({
+          pumpAsync: true,
+          maxTimerWaitMs: Math.max(0, deadline - now),
+        }),
+      );
+      if (this.reloadSerial !== reloadMark) return reloaded();
       if (flushed.busy) continue;
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       await new Promise((resolve) => setTimeout(resolve, Math.min(10, remaining)));
     }
     if (state === "fulfilled") {
-      const response = this.wasm.cdp("Runtime.evaluate", {
-        expression:
-          "(function () { var s = globalThis.__ksAwaitSettled; globalThis.__ksAwaitSettled = null; return s ? s.value : undefined; })()",
-        returnByValue: wantValue,
-        awaitPromise: false,
-      });
-      await this.flushHostEvents({ pumpAsync: false });
+      const response = await this.withLock(() =>
+        this.wasm.cdp("Runtime.evaluate", {
+          expression:
+            "(function () { var s = globalThis.__ksAwaitSettled; globalThis.__ksAwaitSettled = null; return s ? s.value : undefined; })()",
+          returnByValue: wantValue,
+          awaitPromise: false,
+        }),
+      );
+      await this.withLock(() => this.flushHostEvents({ pumpAsync: false }));
       return this.adaptEval(response);
     }
     if (state === "rejected") {
-      const response = this.wasm.cdp("Runtime.evaluate", {
-        expression:
-          "(function () { var s = globalThis.__ksAwaitSettled; globalThis.__ksAwaitSettled = null; throw s ? s.reason : new Error('rejected'); })()",
-        returnByValue: false,
-        awaitPromise: false,
-      });
-      await this.flushHostEvents({ pumpAsync: false });
+      const response = await this.withLock(() =>
+        this.wasm.cdp("Runtime.evaluate", {
+          expression:
+            "(function () { var s = globalThis.__ksAwaitSettled; globalThis.__ksAwaitSettled = null; throw s ? s.reason : new Error('rejected'); })()",
+          returnByValue: false,
+          awaitPromise: false,
+        }),
+      );
+      await this.withLock(() => this.flushHostEvents({ pumpAsync: false }));
       return this.adaptEval(response);
     }
-    this.wasm.cdp("Runtime.evaluate", {
-      expression: "globalThis.__ksAwaitSettled = null;",
-      returnByValue: true,
-      awaitPromise: false,
+    await this.withLock(() => {
+      this.wasm.cdp("Runtime.evaluate", {
+        expression: "globalThis.__ksAwaitSettled = null;",
+        returnByValue: true,
+        awaitPromise: false,
+      });
     });
-    await this.flushHostEvents({ pumpAsync: false });
+    await this.withLock(() => this.flushHostEvents({ pumpAsync: false }));
     return {
       ...this.drainReply(),
       ok: false,
@@ -1533,8 +1669,8 @@ class RetainedPageScriptSession extends RpcTarget {
         const params = this.targetParams(a);
         if (a.rect) params.rect = a.rect;
         try {
-          this.cdpResult("DOM.scrollIntoViewIfNeeded", params);
-          return { found: true, scrolled: false };
+          const result = this.cdpResult("DOM.scrollIntoViewIfNeeded", params);
+          return { found: true, scrolled: Boolean(result?.scrolled) };
         } catch {
           return { found: false };
         }
