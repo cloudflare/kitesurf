@@ -1556,7 +1556,7 @@ impl DoctypeBodyParser {
                     name: self.name,
                     public_id: String::new(),
                     system_id: String::new(),
-                    markup: format!("<!DOCTYPE {name_lower}>"),
+                    markup: doctype_markup(&name_lower, None, &[]),
                 })
             }
             DoctypeBodyStage::AfterFirstId => {
@@ -1567,13 +1567,13 @@ impl DoctypeBodyParser {
                         name: self.name,
                         public_id: self.first_id,
                         system_id: String::new(),
-                        markup: format!("<!DOCTYPE {name_lower} PUBLIC {first}>"),
+                        markup: doctype_markup(&name_lower, Some("PUBLIC"), &[first.as_str()]),
                     }),
                     DoctypeKeyword::System => Some(ParsedDoctype {
                         name: self.name,
                         public_id: String::new(),
                         system_id: self.first_id,
-                        markup: format!("<!DOCTYPE {name_lower} SYSTEM {first}>"),
+                        markup: doctype_markup(&name_lower, Some("SYSTEM"), &[first.as_str()]),
                     }),
                 }
             }
@@ -1586,13 +1586,17 @@ impl DoctypeBodyParser {
                         name: self.name,
                         public_id: self.first_id,
                         system_id: self.second_id,
-                        markup: format!("<!DOCTYPE {name_lower} PUBLIC {first} {second}>"),
+                        markup: doctype_markup(
+                            &name_lower,
+                            Some("PUBLIC"),
+                            &[first.as_str(), second.as_str()],
+                        ),
                     }),
                     DoctypeKeyword::System => Some(ParsedDoctype {
                         name: self.name,
                         public_id: String::new(),
                         system_id: self.first_id,
-                        markup: format!("<!DOCTYPE {name_lower} SYSTEM {first}>"),
+                        markup: doctype_markup(&name_lower, Some("SYSTEM"), &[first.as_str()]),
                     }),
                 }
             }
@@ -1909,7 +1913,7 @@ fn normalize_doctype(raw: &str) -> ParsedDoctype {
             name: name_owned,
             public_id: String::new(),
             system_id: String::new(),
-            markup: format!("<!DOCTYPE {name_lower}>"),
+            markup: doctype_markup(&name_lower, None, &[]),
         };
     }
     let (kw_upper, after_kw) = match keyword_prefix(rest) {
@@ -1942,21 +1946,24 @@ fn normalize_doctype(raw: &str) -> ParsedDoctype {
     };
     let after_first = trim_start_js_whitespace(after_first);
     if after_first.is_empty() {
+        let quoted = quote_id(first_id);
         return ParsedDoctype {
             name: name_owned,
             public_id,
             system_id,
-            markup: format!("<!DOCTYPE {name_lower} {kw_upper} {}>", quote_id(first_id)),
+            markup: doctype_markup(&name_lower, Some(kw_upper), &[quoted.as_str()]),
         };
     }
     if let Some((second_id, tail)) = take_quoted(after_first) {
         let tail_empty = trim_js_whitespace(tail).is_empty();
         let (public_id, system_id, markup) = if kw_upper == "PUBLIC" {
             let markup = if tail_empty {
-                format!(
-                    "<!DOCTYPE {name_lower} PUBLIC {} {}>",
-                    quote_id(first_id),
-                    quote_id(second_id)
+                let first = quote_id(first_id);
+                let second = quote_id(second_id);
+                doctype_markup(
+                    &name_lower,
+                    Some("PUBLIC"),
+                    &[first.as_str(), second.as_str()],
                 )
             } else {
                 raw.to_string()
@@ -1964,7 +1971,8 @@ fn normalize_doctype(raw: &str) -> ParsedDoctype {
             (first_id.to_string(), second_id.to_string(), markup)
         } else {
             let markup = if tail_empty {
-                format!("<!DOCTYPE {name_lower} SYSTEM {}>", quote_id(first_id))
+                let first = quote_id(first_id);
+                doctype_markup(&name_lower, Some("SYSTEM"), &[first.as_str()])
             } else {
                 raw.to_string()
             };
@@ -2020,11 +2028,32 @@ fn take_quoted(s: &str) -> Option<(&str, &str)> {
 }
 
 fn quote_id(value: &str) -> String {
-    if value.contains('"') {
-        format!("'{value}'")
-    } else {
-        format!("\"{value}\"")
+    let quote = if value.contains('"') { '\'' } else { '"' };
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push(quote);
+    quoted.push_str(value);
+    quoted.push(quote);
+    quoted
+}
+
+/// `<!DOCTYPE name>` with an optional keyword and its quoted ids, built without the format
+/// machinery so the cold doctype path carries no format strings.
+fn doctype_markup(name: &str, keyword: Option<&str>, ids: &[&str]) -> String {
+    let extra = keyword.map_or(0, |keyword| 1 + keyword.len());
+    let ids_len: usize = ids.iter().map(|id| 1 + id.len()).sum();
+    let mut markup = String::with_capacity(12 + name.len() + extra + ids_len);
+    markup.push_str("<!DOCTYPE ");
+    markup.push_str(name);
+    if let Some(keyword) = keyword {
+        markup.push(' ');
+        markup.push_str(keyword);
+        for id in ids {
+            markup.push(' ');
+            markup.push_str(id);
+        }
     }
+    markup.push('>');
+    markup
 }
 
 const PLAIN_NAMED_REFS: &[&[u8]] = &[
