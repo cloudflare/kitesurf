@@ -1,13 +1,28 @@
 load("@aspect_rules_js//js:defs.bzl", "js_test")
-load("@rules_rust//rust:defs.bzl", "rust_shared_library")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_shared_library")
 load("//bazel:executors.bzl", "RUST", "RUST_LTO")
 load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
-load(":workloads.bzl", "PAGES", "WORKLOADS")
+load(":workloads.bzl", "MICRO", "PAGES", "WORKLOADS")
+
+rust_library(
+    name = "allocator",
+    srcs = ["allocator.rs"],
+    compile_data = ["//packages/core:wind_bench_alloc_srcs"],
+    crate_name = "wind_bench_allocator",
+    crate_root = "allocator.rs",
+    edition = "2021",
+    tags = ["manual"],
+    deps = [
+        "//packages/wind:wind_standalone",
+        "@crates//:talc",
+    ],
+)
 
 [
     rust_shared_library(
         name = name,
         srcs = ["lib.rs"],
+        crate_features = ["allocator"] if allocator else [],
         crate_name = "wind_bench",
         crate_root = "lib.rs",
         edition = "2024",
@@ -18,11 +33,11 @@ load(":workloads.bzl", "PAGES", "WORKLOADS")
         deps = [
             "//packages/wind:wind_standalone",
             "@crates//:wasm-bindgen",
-        ],
+        ] + ([":allocator"] if allocator else []),
     )
-    for name, platform, rustc_flags, exec_properties in [
-        ("wind_bench", "//bazel/rust:wasm32_unwind", ["-Clto=fat"], RUST_LTO),
-        ("wind_bench_memory", "//bazel/rust:wasm32_memprof", [], {}),
+    for name, platform, rustc_flags, exec_properties, allocator in [
+        ("wind_bench", "//bazel/rust:wasm32_unwind", ["-Clto=fat"], RUST_LTO, True),
+        ("wind_bench_memory", "//bazel/rust:wasm32_memprof", [], {}, False),
     ]
 ]
 
@@ -86,7 +101,7 @@ _COMMON = [
     "prelude.js",
     "run.mjs",
     "//scripts/hotpath:compare_source",
-]
+] + glob(["micro/*.js"])
 
 _JETSTREAM = [
     "@jetstream//:JetStreamDriver.js",
@@ -112,7 +127,7 @@ _JETSTREAM = [
         no_copy_to_bin = _JETSTREAM,
         tags = ["manual", "no-cache"],
     )
-    for name in WORKLOADS
+    for name in WORKLOADS + MICRO
 ]
 
 [
@@ -136,7 +151,7 @@ _JETSTREAM = [
         no_copy_to_bin = _JETSTREAM,
         tags = ["manual", "no-cache"],
     )
-    for name in WORKLOADS
+    for name in WORKLOADS + MICRO
 ]
 
 [
@@ -154,7 +169,7 @@ _JETSTREAM = [
         no_copy_to_bin = _JETSTREAM,
         tags = ["manual", "no-cache"],
     )
-    for name in WORKLOADS
+    for name in WORKLOADS + MICRO
 ]
 
 # The engine on workerd with real pages. A test compares two builds of the whole engine.
@@ -208,12 +223,18 @@ js_test(
 
 rust_nesting_test(
     name = "nesting_test",
-    srcs = ["lib.rs"],
+    srcs = [
+        "allocator.rs",
+        "lib.rs",
+    ],
 )
 
 rust_comments_test(
     name = "comments_test",
-    srcs = ["lib.rs"],
+    srcs = [
+        "allocator.rs",
+        "lib.rs",
+    ],
 )
 
 rust_lint_tests(

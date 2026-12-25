@@ -13,6 +13,10 @@ use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::{NativeFnPtr, Vm};
 
+#[cfg(feature = "allocator")]
+#[global_allocator]
+static ALLOCATOR: wind_bench_allocator::SwapAlloc = wind_bench_allocator::SwapAlloc;
+
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_namespace = performance, js_name = now)]
@@ -91,6 +95,8 @@ impl Session {
     #[allow(clippy::new_without_default)]
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
+        #[cfg(feature = "allocator")]
+        wind_bench_allocator::init();
         let mut engine = wind::Engine::new().expect("engine");
         let vm = &mut engine.realm_mut().vm;
         let natives: [(&str, NativeFnPtr); 4] = [
@@ -107,6 +113,8 @@ impl Session {
         // Pages run with a finite budget, which adds work to every loop back edge. Without
         // one the benchmark would report a speed that no page gets.
         vm.reset_fuel(1 << 60);
+        // Pages defer functions from this size (`LAZY_MIN_BYTES` in `wind_v8_host/realm.rs`).
+        vm.enable_lazy_compilation(256);
         Self {
             engine: AssertUnwindSafe(engine),
         }

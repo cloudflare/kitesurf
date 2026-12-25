@@ -2,10 +2,11 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// node packages/wind-bench/bench.mjs [name ...] [--pages] [--all] [--quick] [--profile]
-//   [--memory] [--exact-mem] [--local] [--against v8|baseline] [--save-baseline]
-//   [--json file] [--analyze] [--bazel flag]. Builds and measures on Bazelflare; --pages loads
-//   real pages, --local runs case.mjs directly. Without names it runs a subset in workloads.bzl.
+// node packages/wind-bench/bench.mjs [name ...] [--pages] [--micro] [--all] [--quick] [--profile]
+//   [--memory] [--exact-mem] [--local] [--against v8|v8-single-gc|baseline]
+//   [--save-baseline] [--json file] [--analyze] [--bazel flag]. Measures on Bazelflare; --pages
+//   loads real pages, --bazel=--test_env=WIND_BENCH_OP=<name> runs one operation alone,
+//   --local runs case.mjs directly. No names: the subset in workloads.bzl.
 
 import { execFile, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -22,6 +23,7 @@ const { values, positionals } = parseArgs({
   options: {
     all: { type: "boolean" },
     pages: { type: "boolean" },
+    micro: { type: "boolean" },
     quick: { type: "boolean" },
     profile: { type: "boolean" },
     memory: { type: "boolean" },
@@ -34,6 +36,12 @@ const { values, positionals } = parseArgs({
     bazel: { type: "string", multiple: true, default: [] },
   },
 });
+if (!["v8", "v8-single-gc", "baseline"].includes(values.against)) {
+  throw new Error("--against must be v8, v8-single-gc or baseline, not " + values.against);
+}
+if (values.pages && values.against === "v8-single-gc") {
+  throw new Error("--against v8-single-gc does not support --pages");
+}
 const here = import.meta.dirname;
 const root = resolve(here, "../..");
 const extraFlags = (process.env.WIND_BENCH_FLAGS ?? "").split(" ").filter(Boolean);
@@ -126,9 +134,12 @@ if (values.pages && (values.profile || values.memory)) {
   throw new Error("--profile/--memory do not work with --pages yet");
 }
 if (values.pages && values.local) throw new Error("--local does not work with --pages yet");
-const known = names(values.pages ? "PAGES" : "WORKLOADS");
-const subset = values.pages ? "PAGE_SUBSET" : "SUBSET";
-const selected = positionals.length ? positionals : values.all ? known : names(subset);
+const known = values.pages ? names("PAGES") : [...names("WORKLOADS"), ...names("MICRO")];
+const all = values.pages ? "PAGES" : "WORKLOADS";
+let list = values.pages ? "PAGE_SUBSET" : "SUBSET";
+if (values.all) list = all;
+if (values.micro) list = "MICRO";
+const selected = positionals.length ? positionals : names(list);
 const kind = values.memory ? "mem-" : values.profile ? "profile-" : values.pages ? "page-" : "";
 const target = (name) => kind + name;
 const unknown = selected.filter((name) => !known.includes(name));
