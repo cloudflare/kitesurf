@@ -185,7 +185,7 @@ impl StyleTable {
 
     /// Add a slot at the end of the arena, in a new chunk when the last one is full.
     fn append_new(&mut self, entry: StyleEntry) -> StyleId {
-        let index = u32::try_from(self.slots).expect("style table exceeded u32");
+        let index = self.slots;
         if index & CHUNK_MASK == 0 {
             self.chunks.push(vec![StyleEntry::vacant(); CHUNK_LEN]);
         }
@@ -197,7 +197,7 @@ impl StyleTable {
             *slot = entry;
         }
         self.slots = index + 1;
-        StyleId(index)
+        StyleId(u32::try_from(index).unwrap_or(u32::MAX))
     }
 
     #[inline]
