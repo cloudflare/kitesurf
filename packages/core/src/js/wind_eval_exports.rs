@@ -276,6 +276,11 @@ impl DomHandle {
         wind_v8_host::fastpath_mark_special(node_id);
     }
 
+    #[wasm_bindgen(js_name = "fastpathEvictNode")]
+    pub fn fastpath_evict_node(&self, node_id: u32) {
+        wind_v8_host::fastpath_evict_node(node_id);
+    }
+
     #[wasm_bindgen(js_name = "fastpathStats")]
     pub fn fastpath_stats(&self) -> String {
         wind_v8_host::fastpath_stats()

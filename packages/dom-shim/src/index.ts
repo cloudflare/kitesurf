@@ -20,7 +20,7 @@ import {
 import { dispatchTrustedEvent } from "./events/dispatch.js";
 import { installCurrentScriptHook } from "./current-script.js";
 import { initState } from "./state.js";
-import { installFastpath } from "./fastpath.js";
+import { fastpathPeek, installFastpath } from "./fastpath.js";
 import { fileInputFiles, fileInputLists } from "./file-input.js";
 import { markPageProxy } from "./page-proxy-hooks.js";
 
@@ -215,9 +215,20 @@ import {
 } from "./animations.js";
 
 // nodePeek bypasses fastpath revalidation, so capture its intrinsics before page scripts run.
-const peekMapGet = Map.prototype.get;
-const peekHasOwn = Object.prototype.hasOwnProperty;
-const peekApply = Reflect.apply;
+const nativeCall = Function.prototype.call;
+const nativeBind = Function.prototype.bind;
+const uncurriedBinder = Reflect.apply(nativeBind, nativeBind, [nativeCall]) as (
+  fn: unknown,
+) => unknown;
+function bindPeekCall<T>(fn: unknown): T {
+  return uncurriedBinder(fn) as T;
+}
+const peekMapGet = bindPeekCall<<K, V>(map: Map<K, V>, key: K) => V | undefined>(
+  Map.prototype.get,
+);
+const peekHasOwn = bindPeekCall<(obj: object, key: PropertyKey) => boolean>(
+  Object.prototype.hasOwnProperty,
+);
 const peekGopd = Object.getOwnPropertyDescriptor;
 
 // Members a form's named controls never override, though HTML lets them: the engine walks trees
@@ -498,13 +509,14 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   setNodeFor(nodeFor);
   // nodeFor's first branch only. The stamp is read as an own data property so a
   // page-defined _typeCheckSeq accessor (or Object.prototype.value) never runs.
-  setNodePeek((nodeId) => {
+  setNodePeek((nodeId, epoch) => {
     // Map.prototype.get on the wrapper cache.
-    const cached: NodeBase | undefined = peekApply(peekMapGet, cache, [nodeId]);
+    const cached: NodeBase | undefined = peekMapGet(cache, nodeId);
     if (!cached) return null;
     const stamp = peekGopd(cached, "_typeCheckSeq");
-    if (!stamp || !peekApply(peekHasOwn, stamp, ["value"])) return null;
-    return stamp.value === (ksState().mutationSeq | 0) ? cached : null;
+    if (!stamp || !peekHasOwn(stamp, "value")) return null;
+    if (stamp.value !== (ksState().mutationSeq | 0)) return null;
+    return fastpathPeek(cached, nodeId, epoch);
   });
 
   const DOCUMENT_ID = dom.documentNodeId();

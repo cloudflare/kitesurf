@@ -15,13 +15,35 @@ import {
 } from "./state.js";
 import { ELEMENT_NODE } from "./constants.js";
 import { Element } from "./element/index.js";
-import { makeStaticNodeList } from "./collections.js";
+import { DocumentFragmentImpl, makeStaticNodeList } from "./collections.js";
+import { fragmentIds, nodeOwnerDoc } from "./registries.js";
 import { isPageProxy } from "./page-proxy-hooks.js";
 
 const gopd = Object.getOwnPropertyDescriptor;
 const getProto = Object.getPrototypeOf;
+const getOwnNames = Object.getOwnPropertyNames;
+const nativeCall = Function.prototype.call;
+const nativeBind = Function.prototype.bind;
+const uncurriedBinder = Reflect.apply(nativeBind, nativeBind, [nativeCall]) as (
+  fn: unknown,
+) => unknown;
+function bindCall<T>(fn: unknown): T {
+  return uncurriedBinder(fn) as T;
+}
+const mapGet = bindCall<<K, V>(map: Map<K, V>, key: K) => V | undefined>(Map.prototype.get);
+const mapSet = bindCall<<K, V>(map: Map<K, V>, key: K, value: V) => void>(Map.prototype.set);
+const mapClear = bindCall<<K, V>(map: Map<K, V>) => void>(Map.prototype.clear);
+const weakMapGet = bindCall<<K extends object, V>(map: WeakMap<K, V>, key: K) => V | undefined>(
+  WeakMap.prototype.get,
+);
+const setHas = bindCall<<T>(set: Set<T>, value: T) => boolean>(Set.prototype.has);
+const hasOwn = bindCall<(obj: object, key: PropertyKey) => boolean>(
+  Object.prototype.hasOwnProperty,
+);
 const MAX_DEPENDENCY_CLOSURE_PASSES = 4;
 const MAX_PROTOTYPE_CHAIN_HOPS = 16;
+const NODE_SHADOW_ALL = 0xffffffff;
+const TAMPER_BIT = 1 << 27;
 
 const WATCHED: Array<[number, string]> = [
   [0, "getAttribute"],
@@ -66,13 +88,19 @@ const DEPS: Array<[number, number[]]> = [
   [16, [10, 11, 12, 13, 14, 15]],
 ];
 
+// Node keys only: document ops are never asked about on a node wrapper.
+const WATCHED_BITS = new Map<string, number>();
+for (let i = 0; i < WATCHED.length; i++) WATCHED_BITS.set(WATCHED[i][1], WATCHED[i][0]);
+
 function closeOverDeps(mask: number): number {
   let out = mask;
   for (let pass = 0; pass < MAX_DEPENDENCY_CLOSURE_PASSES; pass++) {
     let next = out;
-    for (const [dep, dependents] of DEPS) {
+    for (let i = 0; i < DEPS.length; i++) {
+      const dep = DEPS[i][0];
+      const dependents = DEPS[i][1];
       if (next & (1 << dep)) {
-        for (const d of dependents) next |= 1 << d;
+        for (let j = 0; j < dependents.length; j++) next |= 1 << dependents[j];
       }
     }
     if (next === out) break;
@@ -81,10 +109,111 @@ function closeOverDeps(mask: number): number {
   return out >>> 0;
 }
 
+let protoEpoch = -1;
+let protoCount = 0;
+const protoMasks = new Map<object, number>();
+const peekOut: [unknown, number, number] = [null, -1, 0];
+
+function ownShadowBits(obj: object, isWrapper: boolean): number {
+  let mask = 0;
+  const names = getOwnNames(obj);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    if (name === "ownerDocument" || name === "nodeType" || (!isWrapper && name === "_id")) {
+      mask |= TAMPER_BIT;
+    }
+    const bit = mapGet(WATCHED_BITS, name);
+    if (bit !== undefined) mask |= 1 << bit;
+  }
+  return mask;
+}
+
+function protoShadowBits(obj: object): number {
+  const found = mapGet(protoMasks, obj);
+  if (found !== undefined) return found;
+  const mask = ownShadowBits(obj, false);
+  if (protoCount < 256) {
+    mapSet(protoMasks, obj, mask);
+    protoCount++;
+  }
+  return mask;
+}
+
+function pureElementBrand(cached: object, nid: number): boolean {
+  if (isPageProxy(cached)) return false;
+  if (weakMapGet(nodeOwnerDoc, cached) !== undefined) return false;
+  if (setHas(fragmentIds, nid)) return false;
+  const idDesc = gopd(cached, "_id");
+  if (!idDesc || !hasOwn(idDesc, "value")) return false;
+  const idValue: unknown = idDesc.value;
+  if (idValue !== nid) return false;
+  if (gopd(cached, "nodeType") !== undefined) return false;
+  if (gopd(cached, "ownerDocument") !== undefined) return false;
+  const infoDesc = gopd(cached, "_info");
+  if (!infoDesc || !hasOwn(infoDesc, "value")) return false;
+  const info: unknown = infoDesc.value;
+  if (info === null || typeof info !== "object") return false;
+  const typeDesc = gopd(info, "nodeType");
+  if (!typeDesc || !hasOwn(typeDesc, "value")) return false;
+  const typeValue: unknown = typeDesc.value;
+  return typeValue === ELEMENT_NODE;
+}
+
+// Pure peek info for `cached`: [wrapper, element nid or -1, shadowed node-key mask].
+export function fastpathPeek(cached: object, nid: number, epoch: number): unknown {
+  if (epoch !== protoEpoch) {
+    protoEpoch = epoch;
+    protoCount = 0;
+    mapClear(protoMasks);
+  }
+  let mask = 0;
+  let reached = false;
+  let fragment = false;
+  let current: object | null = cached;
+  for (let hops = 0; hops <= MAX_PROTOTYPE_CHAIN_HOPS; hops++) {
+    if (current === null) break;
+    if (current === Element.prototype) {
+      reached = true;
+      break;
+    }
+    if (isPageProxy(current)) {
+      mask = NODE_SHADOW_ALL;
+      break;
+    }
+    mask |= hops === 0 ? ownShadowBits(current, true) : protoShadowBits(current);
+    if (current === DocumentFragmentImpl.prototype) fragment = true;
+    let next: object | null = null;
+    try {
+      next = getProto(current);
+    } catch {
+      break;
+    }
+    current = next;
+  }
+  const tampered = (mask & TAMPER_BIT) !== 0;
+  if (!reached || tampered) mask = NODE_SHADOW_ALL;
+  const verdict = reached && !fragment && !tampered && pureElementBrand(cached, nid) ? nid : -1;
+  peekOut[0] = cached;
+  peekOut[1] = verdict;
+  peekOut[2] = mask;
+  return peekOut;
+}
+
 interface Baseline {
   holder: object;
   kind: "data" | "accessor";
   fn: unknown;
+}
+
+// Own descriptor fields only: a page Object.prototype.get getter must not run.
+function descGetter(desc: PropertyDescriptor): unknown {
+  const found = gopd(desc, "get");
+  return found ? found.value : undefined;
+}
+
+function descValue(desc: PropertyDescriptor): unknown {
+  const found = gopd(desc, "value");
+  return found ? found.value : undefined;
 }
 
 function findHolder(
@@ -108,20 +237,26 @@ export function installFastpath(document: object): void {
 
   const base = new Map<number, Baseline>();
   let installMask = 0;
-  const watched: Array<[number, string, object]> = [
-    ...WATCHED.map(([bit, prop]): [number, string, object] => [bit, prop, Element.prototype]),
-    ...WATCHED_DOC.map(([bit, prop]): [number, string, object] => [bit, prop, document]),
-  ];
-  for (const [bit, prop, root] of watched) {
-    const found = findHolder(prop, root);
+  const watched: Array<[number, string, object]> = [];
+  for (let i = 0; i < WATCHED.length; i++) {
+    watched.push([WATCHED[i][0], WATCHED[i][1], Element.prototype]);
+  }
+  for (let i = 0; i < WATCHED_DOC.length; i++) {
+    watched.push([WATCHED_DOC[i][0], WATCHED_DOC[i][1], document]);
+  }
+  for (let i = 0; i < watched.length; i++) {
+    const bit = watched[i][0];
+    const found = findHolder(watched[i][1], watched[i][2]);
     if (!found) {
       installMask |= 1 << bit;
       continue;
     }
-    base.set(bit, {
+    const getter = descGetter(found.desc);
+    const kind = getter !== undefined ? "accessor" : "data";
+    mapSet(base, bit, {
       holder: found.holder,
-      kind: found.desc.get ? "accessor" : "data",
-      fn: found.desc.get ?? found.desc.value,
+      kind,
+      fn: getter !== undefined ? getter : descValue(found.desc),
     });
   }
 
@@ -146,24 +281,32 @@ export function installFastpath(document: object): void {
   // dependency closure reaches it (firstChild needs childNodes). Built at install.
   const needs: Array<Array<[number, string, object]>> = [];
   for (let op = 0; op < 32; op++) {
-    needs.push(watched.filter(([bit]) => (closeOverDeps(1 << bit) & (1 << op)) !== 0));
+    const list: Array<[number, string, object]> = [];
+    for (let i = 0; i < watched.length; i++) {
+      const entry = watched[i];
+      if ((closeOverDeps(1 << entry[0]) & (1 << op)) !== 0) list.push(entry);
+    }
+    needs.push(list);
   }
 
-  // SAFETY: with_v8_quiet cannot re-arm the V8 boundary; use captured intrinsics
-  // and never invoke page code from this callback.
+  // Pure: captured intrinsics and indexed loops only, so no page code runs.
   const revalidate = (op?: number): number => {
     let mask = installMask;
     try {
-      for (const [bit, prop, root] of op === undefined ? watched : (needs[op] ?? watched)) {
-        const b = base.get(bit);
+      const list = op === undefined ? watched : (needs[op] ?? watched);
+      for (let i = 0; i < list.length; i++) {
+        const bit = list[i][0];
+        const b = mapGet(base, bit);
         if (!b) continue; // already in installMask
-        const found = findHolder(prop, root);
-        if (
-          !found ||
-          found.holder !== b.holder ||
-          (found.desc.get ? "accessor" : "data") !== b.kind ||
-          (found.desc.get ?? found.desc.value) !== b.fn
-        ) {
+        const found = findHolder(list[i][1], list[i][2]);
+        if (!found) {
+          mask |= 1 << bit;
+          continue;
+        }
+        const getter = descGetter(found.desc);
+        const kind = getter !== undefined ? "accessor" : "data";
+        const fn = getter !== undefined ? getter : descValue(found.desc);
+        if (found.holder !== b.holder || kind !== b.kind || fn !== b.fn) {
           mask |= 1 << bit;
         }
       }
@@ -183,9 +326,9 @@ export function installFastpath(document: object): void {
 
   // Pure (see nodePeek), so wasm calls it without re-arming revalidation; a
   // miss falls back to wrapperForNodeId, which can run page code.
-  const peek = (nid: number): unknown => {
+  const peek = (nid: number, epoch: number): unknown => {
     try {
-      return nodePeek(nid) ?? null;
+      return nodePeek(nid, epoch) ?? null;
     } catch {
       return null;
     }

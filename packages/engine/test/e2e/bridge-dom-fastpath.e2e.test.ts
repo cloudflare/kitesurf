@@ -14,6 +14,10 @@ interface FastpathStats {
   fallbacks: number;
   deoptMask: number;
   hitsByOp: number[];
+  peeks: number;
+  shadowChecks: number;
+  wrappers: number;
+  v8ToWind: number;
 }
 
 async function fastpathStats(page: Page): Promise<FastpathStats> {
@@ -429,3 +433,184 @@ test("fast-path fallbacks still reach the real method after a GC releases the fi
     objectClosest: ["value", "a"],
   });
 }, 60_000);
+
+test("one element read twice per iteration stays inside the crossing budget", async ({ page }) => {
+  await setContent(page, `<div id="box" class="a b" data-x="1"></div>`);
+  await page.evaluate(`window.__box = document.getElementById("box");`);
+  const before = await fastpathStats(page);
+  const out = (await page.evaluate(`(() => {
+    const el = window.__box;
+    let out = "";
+    for (let i = 0; i < 1000; i++) out = el.tagName + ":" + el.id;
+    return out;
+  })()`)) as string;
+  expect(out).toBe("DIV:box");
+  const after = await fastpathStats(page);
+  expect(after.revalidations - before.revalidations).toBeLessThanOrEqual(2);
+  expect(after.brandChecks - before.brandChecks).toBeLessThanOrEqual(1);
+  expect(after.shadowChecks - before.shadowChecks).toBeLessThanOrEqual(2);
+});
+
+test("a warmed sibling walk pays no brand or shadow crossings per minted wrapper", async ({
+  page,
+}) => {
+  const items = Array.from({ length: 1000 }, (_, i) => `<div id="i${i}"></div>`).join("");
+  await setContent(page, `<body>${items}</body>`);
+  await page.evaluate(`(() => {
+    const all = document.querySelectorAll("div");
+    for (let i = 0; i < all.length; i++) all[i];
+    window.__body = document.body;
+    window.__body.tagName;
+  })()`);
+  const before = await fastpathStats(page);
+  const out = (await page.evaluate(`(() => {
+    const body = window.__body;
+    let el = body.firstChild;
+    let count = 0;
+    while (el) {
+      if (el.tagName === "DIV" && el.id.length > 0) count++;
+      el = el.nextElementSibling;
+    }
+    return count;
+  })()`)) as number;
+  expect(out).toBe(1000);
+  const after = await fastpathStats(page);
+  expect(after.peeks - before.peeks).toBeGreaterThanOrEqual(999);
+  expect(after.wrappers - before.wrappers).toBe(0);
+  expect(after.brandChecks - before.brandChecks).toBeLessThanOrEqual(1);
+  expect(after.shadowChecks - before.shadowChecks).toBeLessThanOrEqual(2);
+});
+
+test("patched nodeType, _id and ownerDocument getters keep slow-path semantics", async ({
+  page,
+}) => {
+  await setContent(
+    page,
+    `<div id="box"></div>
+     <script>
+       window.__patchGetters = (a, b) => {
+         Object.defineProperty(a, "nodeType", { get() { return 3; }, configurable: true });
+         Object.defineProperty(a, "ownerDocument", {
+           get() { return { contentType: "text/xml" }; }, configurable: true,
+         });
+         Object.defineProperty(a, "_id", { get() { return b._id; }, configurable: true });
+       };
+     </script>`
+  );
+  const out = (await page.evaluate(`(() => {
+    const box = document.getElementById("box");
+    const a = document.createElement("div");
+    a.setAttribute("id", "a");
+    const b = document.createElement("div");
+    b.setAttribute("id", "b");
+    box.appendChild(a);
+    box.appendChild(b);
+    window.__patchGetters(a, b);
+    const minted = box.firstChild;
+    const nodeType = a.nodeType;
+    const tagName = a.tagName;
+    const id = a.getAttribute("id");
+    return JSON.stringify([nodeType, tagName, id, minted === a]);
+  })()`)) as string;
+  expect(out).toBe(JSON.stringify([3, "div", "b", true]));
+});
+
+test("a patched V8 array iterator never runs in revalidate or peek", async ({ page }) => {
+  await setContent(
+    page,
+    `<div id="box" class="a"></div>
+     <script>
+       window.__patchIter = () => {
+         window.__iterRan = 0;
+         window.__origIter = Array.prototype[Symbol.iterator];
+         Array.prototype[Symbol.iterator] = function () {
+           window.__iterRan++;
+           return window.__origIter.call(this);
+         };
+       };
+       window.__iterStop = () => {
+         Array.prototype[Symbol.iterator] = window.__origIter;
+         return window.__iterRan;
+       };
+     </script>`
+  );
+  const out = (await page.evaluate(`(() => {
+    const box = document.getElementById("box");
+    box.tagName;
+    window.__patchIter();
+    const values = [
+      box.tagName, box.id, box.className, box.getAttribute("id"),
+      box.contains(box), document.getElementById("box") === box,
+    ];
+    const ran = window.__iterStop();
+    return values.join(",") + "|" + ran;
+  })()`)) as string;
+  expect(out).toBe("DIV,box,a,box,true,true|0");
+});
+
+test("mid-loop prototype and own-property patches take effect", async ({ page }) => {
+  await setContent(
+    page,
+    `<div id="box" class="a"></div>
+     <script>
+       window.__patchOwnId = (el) => {
+         Object.defineProperty(el, "id", { get() { return "own"; }, configurable: true });
+       };
+       window.__patchTagName = () => {
+         Object.defineProperty(Element.prototype, "tagName", {
+           get() { return "PATCHED"; }, configurable: true,
+         });
+       };
+     </script>`
+  );
+  const out = (await page.evaluate(`(() => {
+    const box = document.getElementById("box");
+    const seen = [];
+    for (let i = 0; i < 4; i++) {
+      if (i === 1) window.__patchOwnId(box);
+      if (i === 3) window.__patchTagName();
+      seen.push(box.id + "/" + box.tagName);
+    }
+    return seen.join(",");
+  })()`)) as string;
+  expect(out).toBe("box/DIV,own/DIV,own/DIV,own/PATCHED");
+});
+
+test("CDATA, PI and DocumentFragment wrappers never take the element brand", async ({
+  page,
+}) => {
+  await setContent(page, `<p id="p">x</p>`);
+  const out = (await page.evaluate(`(() => {
+    const frag = document.createDocumentFragment();
+    const xml = document.implementation.createDocument(null, "root", null);
+    const cdata = xml.createCDATASection("hi");
+    const pi = xml.createProcessingInstruction("pi", "data");
+    return JSON.stringify([
+      frag.nodeType, String(frag.tagName),
+      cdata.nodeType, cdata.data,
+      pi.nodeType, pi.target, pi.data,
+    ]);
+  })()`)) as string;
+  expect(out).toBe(JSON.stringify([11, "undefined", 4, "hi", 7, "pi", "data"]));
+});
+
+test("cross-document adoption evicts the cached brand of a moved node", async ({ page }) => {
+  await setContent(page, `<p id="keep">keep</p>`);
+  await page.evaluate(`(() => {
+    const parsed = new DOMParser().parseFromString('<body><div id="p">x</div></body>', "text/html");
+    const node = parsed.body.firstElementChild;
+    document.body.appendChild(node);
+    window.__parsedNode = node;
+    window.__liveNode = document.getElementById("p");
+    window.__liveNode.tagName;
+  })()`);
+  await page.evaluate(`(() => {
+    const parsed2 = new DOMParser().parseFromString("<body></body>", "text/html");
+    parsed2.body.appendChild(window.__parsedNode);
+  })()`);
+  const before = await fastpathStats(page);
+  const out = (await page.evaluate(`window.__liveNode.tagName`)) as string;
+  expect(out).toBe("DIV");
+  const after = await fastpathStats(page);
+  expect(after.brandChecks - before.brandChecks).toBeGreaterThanOrEqual(1);
+});

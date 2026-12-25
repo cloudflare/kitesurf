@@ -21,8 +21,10 @@ use super::convert::{
 };
 use super::glue::{self, V8Kind};
 use super::handles::{Shared, SharedRef, VmSwap, crossing_error};
-use super::prng;
 use crate::js::wind_bridge::{HostOwnDesc, HostOwnKeys, HostPropInfo, V8HostCallbacks};
+
+#[path = "backend/hooks.rs"]
+mod hooks;
 
 pub(super) fn enter_crossing<'a>(
     vm: &'a mut Vm,
@@ -158,21 +160,24 @@ fn dom_key_shadowed(
     realm: usize,
     slot: u32,
     key_id: u32,
+    bit: u8,
     target: &JsValue,
 ) -> bool {
-    if crate::js::wind_dom_fastpath::shadow_cleared(realm, slot, key_id) {
+    if crate::js::wind_dom_fastpath::shadow_cleared(realm, slot, bit) {
         return false;
     }
     let key_js = shared.borrow_mut().key_string(key_id);
+    let epoch = crate::js::wind_dom_fastpath::fastpath_epoch();
     let shadowed = match key_js {
         Some(key_js) => {
+            crate::js::wind_dom_fastpath::count_shadow_check();
             let _swap = VmSwap::enter_unchecked(vm, shared.clone());
             glue::is_shadowed(target, &key_js)
         }
         None => true,
     };
-    if !shadowed {
-        crate::js::wind_dom_fastpath::record_shadow_cleared(realm, slot, key_id);
+    if !shadowed && crate::js::wind_dom_fastpath::fastpath_epoch() == epoch {
+        crate::js::wind_dom_fastpath::record_shadow_cleared(realm, slot, bit);
     }
     shadowed
 }
@@ -878,34 +883,29 @@ impl V8HostCallbacks for V8Host {
         self.shared.borrow_mut().release_v8_handle(slot);
         crate::js::wind_dom_fastpath::evict_handle(self.realm_id(), slot);
     }
-
-    fn host_buffer_len(&mut self, _vm: &mut Vm, h: HostHandle) -> Option<(u32, bool)> {
-        super::buffers::host_buffer_len(&self.shared, h.raw())
+    fn host_buffer_len(&mut self, vm: &mut Vm, h: HostHandle) -> Option<(u32, bool)> {
+        self.hook_host_buffer_len(vm, h)
     }
-
     fn host_view_len(
         &mut self,
-        _vm: &mut Vm,
+        vm: &mut Vm,
         h: HostHandle,
         is_data_view: bool,
     ) -> Option<(u32, u32)> {
-        super::buffers::host_view_len(&self.shared, h, is_data_view)
+        self.hook_host_view_len(vm, h, is_data_view)
     }
-
     fn host_buffer_read(
         &mut self,
-        _vm: &mut Vm,
+        vm: &mut Vm,
         h: HostHandle,
         offset: u32,
         out: &mut [u8],
     ) -> bool {
-        super::buffers::host_buffer_read(&self.shared, h.raw(), offset, out)
+        self.hook_host_buffer_read(vm, h, offset, out)
     }
-
-    fn host_buffer_write(&mut self, _vm: &mut Vm, h: HostHandle, offset: u32, src: &[u8]) -> bool {
-        super::buffers::host_buffer_write(&self.shared, h.raw(), offset, src)
+    fn host_buffer_write(&mut self, vm: &mut Vm, h: HostHandle, offset: u32, src: &[u8]) -> bool {
+        self.hook_host_buffer_write(vm, h, offset, src)
     }
-
     fn host_buffer_op(
         &mut self,
         vm: &mut Vm,
@@ -914,41 +914,20 @@ impl V8HostCallbacks for V8Host {
         method: &str,
         args: &[Value],
     ) -> Option<Result<Value, JsError>> {
-        let shared = self.shared.clone();
-        super::buffer_calls::host_buffer_op(vm, &shared, h, view, method, args)
+        self.hook_host_buffer_op(vm, h, view, method, args)
     }
-
     fn on_external_swept(&mut self, h: HostHandle) {
-        let shared = self.shared.clone();
-        shared.borrow_mut().release_v8_handle(h.raw());
-        crate::js::wind_dom_fastpath::evict_handle(self.realm_id(), h.raw());
+        self.hook_on_external_swept(h)
     }
-
     fn buffer_entry(&mut self) {
-        let shared = self.shared.clone();
-        super::buffers::after_v8_call(&shared);
+        self.hook_buffer_entry()
     }
-
     fn buffer_exit(&mut self) {
-        let shared = self.shared.clone();
-        super::buffers::before_v8_entry(&shared);
+        self.hook_buffer_exit()
     }
-
     fn dom_fast_get(&mut self, vm: &mut Vm, slot: u32, key_id: u32) -> Option<Value> {
-        let key = self.shared.borrow().fast_key(key_id)?;
-        let target = self.value(slot)?;
-        let shared = self.shared.clone();
-        let realm = self.realm_id();
-        super::dom::with_shared(shared.clone(), || {
-            let handle = HostHandle::new(slot);
-            let ready = crate::js::wind_dom_fastpath::prepare_fast_get(vm, handle, &key);
-            if ready && dom_key_shadowed(vm, &shared, realm, slot, key_id, &target) {
-                return None;
-            }
-            crate::js::wind_dom_fastpath::try_fast_get(vm, handle, &key)
-        })
+        self.hook_dom_fast_get(vm, slot, key_id)
     }
-
     fn dom_fast_call(
         &mut self,
         vm: &mut Vm,
@@ -956,63 +935,28 @@ impl V8HostCallbacks for V8Host {
         recv: Value,
         args: &[Value],
     ) -> Option<Value> {
-        let key = self.shared.borrow().fast_key(key_id)?;
-        let id = recv.as_object()?;
-        if !vm.heap.is_live(id) {
-            return None;
-        }
-        let header = vm.heap.header(id);
-        if header.kind != wind::heap::ObjectKind::Host {
-            return None;
-        }
-        let slot = header.host_handle().raw();
-        let target = self.value(slot)?;
-        let shared = self.shared.clone();
-        let realm = self.realm_id();
-        super::dom::with_shared(shared.clone(), || {
-            let handle = HostHandle::new(slot);
-            let ready = crate::js::wind_dom_fastpath::prepare_fast_call(vm, handle, &key);
-            if ready && dom_key_shadowed(vm, &shared, realm, slot, key_id, &target) {
-                return None;
-            }
-            crate::js::wind_dom_fastpath::try_fast_call(vm, handle, &key, args)
-        })
+        self.hook_dom_fast_call(vm, key_id, recv, args)
     }
-
     fn on_promise_rejection(&mut self, vm: &mut Vm, promise: ObjectId, op: RejectionOp) {
-        let unhandled = op == RejectionOp::Reject;
-        let promise = Value::from_object(promise);
-        let state = vm.promise_state(promise);
-        let reason = state.map_or(Value::UNDEFINED, |(_, reason)| reason);
-        let reason_v8 = wind_to_v8(vm, &self.shared, reason);
-        let promise_v8 = wind_to_v8(vm, &self.shared, promise);
-        let kind = if unhandled { "unhandled" } else { "handled" };
-        let shared = self.shared.clone();
-        super::runtime::fire_rejection(vm, &shared, kind, promise_v8, reason_v8);
+        self.hook_on_promise_rejection(vm, promise, op)
     }
-
     fn now_ms(&self) -> f64 {
-        js_sys::Date::now()
+        self.hook_now_ms()
     }
-
     fn local_tz_offset_ms(&self, utc_ms: f64) -> i32 {
-        let date = js_sys::Date::new(&JsValue::from_f64(utc_ms));
-        (-date.get_timezone_offset() * 60_000.0) as i32
+        self.hook_local_tz_offset_ms(utc_ms)
     }
-
     fn random_f64(&mut self) -> f64 {
-        prng::random_f64()
+        self.hook_random_f64()
     }
-
     fn resolve_module(
         &mut self,
         spec: &str,
         referrer: Option<&str>,
         mod_type: Option<&str>,
     ) -> Result<String, String> {
-        super::modules::resolve_module(spec, referrer, mod_type)
+        self.hook_resolve_module(spec, referrer, mod_type)
     }
-
     fn host_import_dynamic(
         &mut self,
         vm: &mut Vm,
@@ -1020,41 +964,10 @@ impl V8HostCallbacks for V8Host {
         referrer: Option<&str>,
         opts: Value,
     ) -> Result<ObjectId, JsError> {
-        let spec = wind_to_v8(vm, &self.shared, spec);
-        let opts = wind_to_v8(vm, &self.shared, opts);
-        let referrer = referrer.map_or(JsValue::UNDEFINED, JsValue::from_str);
-        let result = super::modules::call_v8_import(vm, &self.shared, &spec, &referrer, &opts)?;
-        let value = v8_to_wind(vm, &self.shared, &result);
-        value
-            .as_object()
-            .ok_or_else(|| type_error("import() did not return a promise"))
+        self.hook_host_import_dynamic(vm, spec, referrer, opts)
     }
-
     fn queue_microtask(&mut self, vm: &mut Vm, job: Job) -> bool {
-        let (queue, callback) = {
-            let shared = self.shared.borrow();
-            (
-                shared.v8_queue_microtask.clone(),
-                shared.job_callback.clone(),
-            )
-        };
-        let Ok(queue) = queue.dyn_into::<Function>() else {
-            return false;
-        };
-        if callback.is_undefined() {
-            return false;
-        }
-        vm.push_host_microtask(job);
-        let _arm = ArmV8Ran;
-        let result = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
-            queue.call1(&JsValue::UNDEFINED, &callback)
-        };
-        if result.is_err() {
-            vm.drop_last_host_microtask(job);
-            return false;
-        }
-        true
+        self.hook_queue_microtask(vm, job)
     }
 }
 

@@ -44,7 +44,10 @@ mod buffers;
 #[path = "wind_v8_host/buffer_calls.rs"]
 mod buffer_calls;
 
-pub(crate) use dom::{bind as fastpath_bind, mark_special as fastpath_mark_special};
+pub(crate) use dom::{
+    bind as fastpath_bind, evict_node_verdict as fastpath_evict_node,
+    mark_special as fastpath_mark_special,
+};
 pub(crate) use dom::stats_json as fastpath_stats;
 pub(crate) use handles::snapshot_v8_intrinsics;
 pub(crate) use modules::spawn_import as import_module;
