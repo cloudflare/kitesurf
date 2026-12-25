@@ -61,6 +61,8 @@ fn ext_jumps(raw: u8) -> bool {
                 | ExtOp::IterStep
                 | ExtOp::IterSkipClose
                 | ExtOp::IterStepPair
+                | ExtOp::AsyncIterOpen
+                | ExtOp::AsyncIterStep
         )
     )
 }
@@ -353,7 +355,11 @@ fn verify_ext(
             let delta = sign_extend_24(payload);
             jumps.push((pc, (pc as i64) + 2 + delta));
         }
-        ExtOp::IterOpen | ExtOp::IterStep | ExtOp::IterSkipClose => {
+        ExtOp::IterOpen
+        | ExtOp::IterStep
+        | ExtOp::IterSkipClose
+        | ExtOp::AsyncIterOpen
+        | ExtOp::AsyncIterStep => {
             check_reg(arg0 as u8, max)?;
             if (arg0 >> 8) + 2 >= max {
                 return Err(invalid("iterator registers out of range"));

@@ -47,6 +47,7 @@ const fn set_of(ops: &[ExtOp]) -> u64 {
 }
 
 const IN_LOOP_HI: u64 = (1 << (ExtOp::IterOpen as u32 - 64))
+    | (1 << (ExtOp::AsyncIterOpen as u32 - 64))
     | (1 << (ExtOp::IterSkipClose as u32 - 64))
     | (1 << (ExtOp::NewConstArray as u32 - 64))
     | (1 << (ExtOp::AppendLocal as u32 - 64))
@@ -95,6 +96,9 @@ pub(super) fn run(
     }
     if op == ExtOp::IterOpen as u8 {
         return iter::builtin::open_array_fast(vm, base, word, payload);
+    }
+    if op == ExtOp::AsyncIterOpen as u8 {
+        return Some(iter::builtin::open_async_iter_fast(vm, base, word, payload));
     }
     if op == ExtOp::IterSkipClose as u8 {
         return iter::builtin::skip_close_array_fast(vm, base, word, payload);

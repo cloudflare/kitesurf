@@ -407,6 +407,7 @@ pub enum GeneratorState {
 pub const GEN_FLAG_YIELDSTAR: u8 = 1 << 0;
 pub const GEN_FLAG_INITIAL: u8 = 1 << 1;
 pub const GEN_FLAG_AWAITING: u8 = 1 << 2;
+pub const GEN_FLAG_FOR_AWAIT: u8 = 1 << 3;
 pub const GEN_PHASE_SHIFT: u8 = 3;
 pub const GEN_PHASE_MASK: u8 = 0x7;
 pub const GEN_FLAG_ASYNC: u8 = 1 << 6;

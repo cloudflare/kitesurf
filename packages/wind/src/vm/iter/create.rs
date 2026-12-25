@@ -214,6 +214,10 @@ pub(crate) fn remember_generators(
     }
     if let Some(async_proto) = async_proto.as_object() {
         vm.intrinsics.async_generator = iterator_ids(vm, async_proto);
+        vm.intrinsics.async_iterator_self = vm.heap.proto_of(async_proto).and_then(|id| {
+            own_entry(vm, id, Atom::from_symbol(SYMBOL_ASYNC_ITERATOR))
+                .and_then(|entry| entry.value.as_object())
+        });
     }
     let method = iterator_proto
         .as_object()

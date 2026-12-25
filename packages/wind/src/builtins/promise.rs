@@ -16,7 +16,7 @@ mod statics;
 pub(crate) use functions::{call as call_stateful_function, module_url_resolver};
 pub use jobs::{Job, MicrotaskQueue, drain_microtasks, run_job};
 pub(crate) use protocol::{is_plain as is_plain_promise, protocol_is_intact};
-pub(crate) use reactions::{await_value, resolve_intrinsic, wait_for};
+pub(crate) use reactions::{await_value, enqueue_reaction, resolve_intrinsic, wait_for};
 pub(crate) use state::{
     new_promise, new_rejected_promise_deferred, new_resolved_promise, reject_promise,
     report_deferred_rejection, resolve_promise,

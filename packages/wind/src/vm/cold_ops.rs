@@ -198,6 +198,9 @@ fn step_ext(
     if op_byte == ExtOp::IterStep as u8 {
         return iterator_op(vm, host, ExtOp::IterStep, args, instr_pc, pc, base);
     }
+    if op_byte == ExtOp::AsyncIterStep as u8 {
+        return iter::async_iter_step_op(vm, args.arg0, payload, instr_pc);
+    }
     // With a payload it makes the error itself, and the register only holds what that is about.
     if op_byte == ExtOp::Throw as u8
         && payload == 0
@@ -311,6 +314,8 @@ fn run_ext_step(
         | ExtOp::IterStep
         | ExtOp::IterSkipClose
         | ExtOp::IterStepPair
+        | ExtOp::AsyncIterOpen
+        | ExtOp::AsyncIterStep
         | ExtOp::IterClose
         | ExtOp::Yield
         | ExtOp::YieldStar
@@ -782,6 +787,7 @@ fn run_iter(
         ExtOp::IterOpen | ExtOp::IterStep | ExtOp::IterSkipClose | ExtOp::IterStepPair => {
             Ok(iterator_op(vm, host, op, args, instr_pc, pc, base))
         }
+        ExtOp::AsyncIterOpen | ExtOp::AsyncIterStep => Ok(ExtOutcome::Continue),
         ExtOp::IterClose => {
             let token = read_reg(vm, base, reg);
             iter::iter_close(vm, token);

@@ -117,3 +117,41 @@ fn return_iter_result_operand_is_verified() {
     };
     assert!(verify_chunk(&bad_bx).is_err());
 }
+
+#[test]
+fn async_iter_ext_opcodes_are_verified() {
+    use crate::compiler::bytecode::ExtOp;
+
+    for op in [ExtOp::AsyncIterOpen, ExtOp::AsyncIterStep] {
+        let valid = ChunkBody {
+            max_regs: 4,
+            code: Box::from([
+                encode_abx(Opcode::Ext, op as u8, 1 << 8),
+                0,
+                encode_abx(Opcode::Return, 0, 0),
+            ]),
+            ..ChunkBody::default()
+        };
+        assert!(verify_chunk(&valid).is_ok(), "{op:?}");
+        let bad_regs = ChunkBody {
+            max_regs: 3,
+            code: Box::from([
+                encode_abx(Opcode::Ext, op as u8, 1 << 8),
+                0,
+                encode_abx(Opcode::Return, 0, 0),
+            ]),
+            ..ChunkBody::default()
+        };
+        assert!(verify_chunk(&bad_regs).is_err(), "{op:?}");
+        let bad_jump = ChunkBody {
+            max_regs: 4,
+            code: Box::from([
+                encode_abx(Opcode::Ext, op as u8, 1 << 8),
+                10,
+                encode_abx(Opcode::Return, 0, 0),
+            ]),
+            ..ChunkBody::default()
+        };
+        assert!(verify_chunk(&bad_jump).is_err(), "{op:?}");
+    }
+}

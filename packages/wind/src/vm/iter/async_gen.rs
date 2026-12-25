@@ -8,15 +8,17 @@
 use super::gen_impl::*;
 use super::*;
 use crate::builtins::promise::{
-    await_value, is_plain_promise, new_promise, reject_promise, resolve_promise,
+    await_value, enqueue_reaction, is_plain_promise, new_promise, reject_promise, resolve_promise,
     wait_for as promise_wait_for,
 };
 use crate::builtins::with_roots;
 use crate::heap::data::{
-    GEN_FLAG_ASYNC, GEN_FLAG_AWAITING, GEN_FLAG_INITIAL, GEN_FLAG_INLINE_THIS, GEN_FLAG_YIELDSTAR,
-    GEN_PHASE_MASK, GEN_PHASE_SHIFT,
+    GEN_FLAG_ASYNC, GEN_FLAG_AWAITING, GEN_FLAG_FOR_AWAIT, GEN_FLAG_INITIAL, GEN_FLAG_INLINE_THIS,
+    GEN_FLAG_YIELDSTAR,
 };
+use crate::heap::promise::AsyncTarget;
 use crate::heap::{AsyncQueue, AsyncRequest, AsyncStage, AsyncState, Completion, Reaction};
+use crate::vm::frame::{FRAME_HAS_PARKED, FRAME_IS_ASYNC};
 use crate::vm::{NATIVE_WORK_PER_STEP, VmRunGuard, caught_value};
 
 /// Why the body stopped. Values that `yield*` passes on are kept apart, because only an
@@ -25,6 +27,7 @@ enum Stop {
     Await(Value),
     Yield(Value),
     Delegated(Value),
+    ForAwait(ObjectId),
     Return(Value),
     Throw(Value),
 }
@@ -96,7 +99,7 @@ fn try_step_plain(
         ) {
             return None;
         }
-        let reject = GEN_FLAG_YIELDSTAR | GEN_FLAG_INITIAL | (GEN_PHASE_MASK << GEN_PHASE_SHIFT);
+        let reject = GEN_FLAG_YIELDSTAR | GEN_FLAG_INITIAL;
         if data.flags & reject != 0 {
             return None;
         }
@@ -140,9 +143,14 @@ fn try_step_plain(
         super::resume::reopen_captured(vm, payload, base);
     }
     if started {
-        let slot = base + usize::from(reg as u8);
+        let (offset, value) = if sent.is_empty() {
+            (usize::from(reg >> 8), Value::TRUE)
+        } else {
+            (usize::from(reg as u8), sent)
+        };
+        let slot = base + offset;
         if slot < frame.reg_end() as usize {
-            vm.regs[slot] = sent;
+            vm.regs[slot] = value;
         }
     }
     let ran = if guarded {
@@ -169,6 +177,9 @@ fn try_step_plain(
                 });
             match suspended {
                 Some((flags, yielded)) => {
+                    if flags & GEN_FLAG_FOR_AWAIT != 0 {
+                        return Some(Stop::ForAwait(yielded.as_object()?));
+                    }
                     if flags & GEN_FLAG_AWAITING != 0 {
                         Stop::Await(yielded)
                     } else if flags & GEN_FLAG_YIELDSTAR != 0 {
@@ -228,6 +239,95 @@ fn advance(
     }
 }
 
+/// Steps an async generator iterator straight into the awaiting async function or generator.
+/// Returns `Continue` for any changed protocol or busy queue so the bytecode fallback runs.
+#[inline(never)]
+pub(crate) fn async_iter_step_op(
+    vm: &mut Vm,
+    arg0: u16,
+    payload: u32,
+    instr_pc: u32,
+) -> ExtOutcome {
+    let Some(frame) = vm.frames.last().copied() else {
+        return ExtOutcome::Continue;
+    };
+    let flags = frame.flags();
+    if flags & FRAME_HAS_PARKED != 0 {
+        return ExtOutcome::Continue;
+    }
+    let is_async_fn = flags & (FRAME_IS_ASYNC | FRAME_IS_INVOKE)
+        == (FRAME_IS_ASYNC | FRAME_IS_INVOKE)
+        && flags & FRAME_IS_GENERATOR == 0;
+    let is_async_gen = flags & (FRAME_IS_INVOKE | FRAME_IS_GENERATOR)
+        == (FRAME_IS_INVOKE | FRAME_IS_GENERATOR)
+        && !frame.has_cold()
+        && frame.cold_idx() == 0;
+    if !is_async_fn && !is_async_gen {
+        return ExtOutcome::Continue;
+    }
+    let val_reg = arg0 as u8;
+    let iter_reg = (arg0 >> 8) as u8;
+    let Some(exhausted_reg) = iter_reg.checked_add(2) else {
+        return ExtOutcome::Continue;
+    };
+    let base = frame.reg_base() as usize;
+    let iter_slot = base + usize::from(iter_reg);
+    let Some(iter) = vm.regs.get(iter_slot).copied() else {
+        return ExtOutcome::Continue;
+    };
+    let Some(iter_id) = iter.as_object() else {
+        return ExtOutcome::Continue;
+    };
+    let Some(next) = vm.regs.get(iter_slot + 1).copied() else {
+        return ExtOutcome::Continue;
+    };
+    if vm.intrinsics.async_generator.next.is_none()
+        || next.as_object() != vm.intrinsics.async_generator.next
+    {
+        return ExtOutcome::Continue;
+    }
+    let (kind, payload_index) = vm.heap.kind_payload_of(iter_id);
+    if kind != ObjectKind::Generator {
+        return ExtOutcome::Continue;
+    }
+    let async_queue = vm
+        .heap
+        .generators
+        .get_raw(payload_index)
+        .is_some_and(GeneratorData::is_async_queue);
+    if !async_queue || !crate::builtins::promise::protocol_is_intact(vm) {
+        return ExtOutcome::Continue;
+    }
+    let idle = queue(vm, iter_id).is_none_or(|queue| {
+        queue.first().is_none()
+            && !matches!(queue.state, AsyncState::Executing | AsyncState::Draining)
+    });
+    if !idle {
+        return ExtOutcome::Continue;
+    }
+    let stepped_pc = (i64::from(instr_pc) + 2 + super::super::sign_extend_24(payload)) as u32;
+    let packed_reg = u16::from(val_reg) | (u16::from(exhausted_reg) << 8);
+    if is_async_gen {
+        suspend_invoke_fast_at(
+            vm,
+            frame,
+            Value::from_object(iter_id),
+            packed_reg,
+            GEN_FLAG_AWAITING | GEN_FLAG_FOR_AWAIT,
+            stepped_pc,
+        );
+        return ExtOutcome::Unhandled;
+    }
+    if let Some(top) = vm.frames.last_mut() {
+        top.set_pc(stepped_pc);
+    }
+    vm.await_suspend = super::async_fn::FOR_AWAIT_SUSPEND
+        | (u32::from(exhausted_reg) << 16)
+        | (u32::from(val_reg) << 8)
+        | u32::from(iter_reg);
+    ExtOutcome::Unhandled
+}
+
 /// Settles the oldest request. The caller has opened a root frame that holds `generator`
 /// and the value in `outcome`.
 fn settle_request(
@@ -249,18 +349,30 @@ fn settle_request(
                 .as_mut()
                 .and_then(AsyncQueue::pop)
         });
-    let Some(AsyncRequest { promise, .. }) = request else {
+    let Some(AsyncRequest { target, .. }) = request else {
         return;
     };
-    vm.root_temp(Value::from_object(promise));
-    match outcome
-        .and_then(|value| gen_result(vm, value, done).map_err(|error| caught_value(vm, &error)))
-    {
-        Ok(result) => {
-            vm.root_temp(result);
-            resolve_promise(vm, host, promise, result);
+    match target {
+        AsyncTarget::Promise(promise) => {
+            vm.root_temp(Value::from_object(promise));
+            match outcome.and_then(|value| {
+                gen_result(vm, value, done).map_err(|error| caught_value(vm, &error))
+            }) {
+                Ok(result) => {
+                    vm.root_temp(result);
+                    resolve_promise(vm, host, promise, result);
+                }
+                Err(reason) => reject_promise(vm, host, promise, reason),
+            }
         }
-        Err(reason) => reject_promise(vm, host, promise, reason),
+        AsyncTarget::Reaction(reaction) => {
+            let outcome = match outcome {
+                Ok(_) if done => Ok(Value::EMPTY),
+                Ok(value) => Ok(value),
+                Err(reason) => Err(reason),
+            };
+            enqueue_reaction(vm, host, reaction, outcome);
+        }
     }
 }
 
@@ -302,14 +414,14 @@ fn store_suspend(
     frame: CallFrame,
     value: Value,
     dest_reg: u16,
-    awaiting: bool,
-    instr_pc: u32,
+    extra_flags: u8,
+    resume_pc: u32,
     saved_upvalues: Vec<(u16, crate::value::UpvalId)>,
 ) {
     data.state = GeneratorState::SuspendedYield;
-    data.flags = (data.flags & GEN_FLAG_ASYNC) | if awaiting { GEN_FLAG_AWAITING } else { 0 };
+    data.flags = (data.flags & GEN_FLAG_ASYNC) | extra_flags;
     data.argc = frame.argc();
-    data.pc = instr_pc + 2;
+    data.pc = resume_pc;
     data.reg = dest_reg;
     data.closure = Some(frame.closure());
     data.saved.clear();
@@ -333,6 +445,18 @@ pub(super) fn suspend_invoke_fast(
     dest_reg: u16,
     awaiting: bool,
     instr_pc: u32,
+) -> ExtOutcome {
+    let extra_flags = if awaiting { GEN_FLAG_AWAITING } else { 0 };
+    suspend_invoke_fast_at(vm, frame, value, dest_reg, extra_flags, instr_pc + 2)
+}
+
+fn suspend_invoke_fast_at(
+    vm: &mut Vm,
+    frame: CallFrame,
+    value: Value,
+    dest_reg: u16,
+    extra_flags: u8,
+    resume_pc: u32,
 ) -> ExtOutcome {
     let base = frame.reg_base() as usize;
     let Some(gen_id) = vm
@@ -366,8 +490,8 @@ pub(super) fn suspend_invoke_fast(
                     frame,
                     value,
                     dest_reg,
-                    awaiting,
-                    instr_pc,
+                    extra_flags,
+                    resume_pc,
                     saved_upvalues,
                 );
             }
@@ -381,8 +505,8 @@ pub(super) fn suspend_invoke_fast(
                 frame,
                 value,
                 dest_reg,
-                awaiting,
-                instr_pc,
+                extra_flags,
+                resume_pc,
                 saved_upvalues,
             );
         }
@@ -434,10 +558,11 @@ fn next_waiting(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) 
 fn drive(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    generator: ObjectId,
+    mut generator: ObjectId,
     mut round: Round,
     guarded: bool,
 ) {
+    let mut hops = 0usize;
     loop {
         let base = vm.enter_roots();
         vm.root_temp(Value::from_object(generator));
@@ -489,6 +614,13 @@ fn drive(
                             }
                         }
                     }
+                    Stop::ForAwait(inner) => {
+                        vm.root_temp(Value::from_object(inner));
+                        follow_for_await(vm, host, generator, inner, &mut hops).map(|next_gen| {
+                            generator = next_gen;
+                            Round::Body(GenOp::Next, Value::UNDEFINED)
+                        })
+                    }
                     Stop::Return(value) => {
                         vm.root_temp(value);
                         finish_body(vm, host, generator, Ok(value));
@@ -507,6 +639,87 @@ fn drive(
             Some(next_round) => round = next_round,
             None => return,
         }
+    }
+}
+
+/// Advances `inner` for a waiting `for await` without allocating a promise or result object.
+/// A completed generator answers with `Value::EMPTY` so the caller marks its loop exhausted.
+pub(super) fn step_for_await(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    inner: ObjectId,
+    reaction: Reaction,
+    guarded: bool,
+) {
+    let payload = vm.heap.kind_payload_of(inner).1;
+    let Some(state) = vm.heap.generators.get_raw(payload).map(|data| data.state) else {
+        enqueue_reaction(vm, host, reaction, Ok(Value::EMPTY));
+        return;
+    };
+    if state == GeneratorState::Completed {
+        enqueue_reaction(vm, host, reaction, Ok(Value::EMPTY));
+        return;
+    }
+    push_for_await_request(vm, inner, reaction);
+    drive(
+        vm,
+        host,
+        inner,
+        Round::Body(GenOp::Next, Value::UNDEFINED),
+        guarded,
+    );
+}
+
+fn follow_for_await(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    generator: ObjectId,
+    inner: ObjectId,
+    hops: &mut usize,
+) -> Option<ObjectId> {
+    let reaction = Reaction::AsyncGenerator {
+        generator,
+        stage: AsyncStage::Body,
+    };
+    let charged = if vm.frames.len() + *hops >= crate::vm::frame::MAX_CALL_DEPTH {
+        Err(stack_error())
+    } else {
+        vm.charge_work(NATIVE_WORK_PER_STEP)
+    };
+    if let Err(error) = charged {
+        let reason = caught_value(vm, &error);
+        vm.root_temp(reason);
+        enqueue_reaction(vm, host, reaction, Err(reason));
+        return None;
+    }
+    *hops += 1;
+    let payload = vm.heap.kind_payload_of(inner).1;
+    let completed = vm
+        .heap
+        .generators
+        .get_raw(payload)
+        .is_some_and(|data| data.state == GeneratorState::Completed);
+    if completed {
+        enqueue_reaction(vm, host, reaction, Ok(Value::EMPTY));
+        return None;
+    }
+    push_for_await_request(vm, inner, reaction);
+    Some(inner)
+}
+
+fn push_for_await_request(vm: &mut Vm, inner: ObjectId, reaction: Reaction) {
+    let payload = vm.heap.kind_payload_of(inner).1;
+    let request = AsyncRequest {
+        completion: Completion::Normal(Value::UNDEFINED),
+        target: AsyncTarget::Reaction(reaction),
+    };
+    if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
+        let queue = data
+            .extra_mut()
+            .queue
+            .get_or_insert_with(AsyncQueue::default);
+        queue.push(request);
+        queue.state = AsyncState::Executing;
     }
 }
 
@@ -695,7 +908,7 @@ fn call(
                     generator,
                     AsyncRequest {
                         completion,
-                        promise,
+                        target: AsyncTarget::Promise(promise),
                     },
                 );
             }
