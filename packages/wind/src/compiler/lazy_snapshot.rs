@@ -11,6 +11,14 @@ use crate::compiler::emit::{Compiler, FuncCtx};
 use crate::compiler::lazy::{LazyCompilerSnapshot, LazyParentSnapshot};
 use crate::compiler::scope::{BindingKind, ScopeFrame};
 
+fn retains_binding(binding: &crate::compiler::scope::Binding) -> bool {
+    !binding.global
+        || matches!(
+            binding.kind,
+            BindingKind::Let | BindingKind::Const | BindingKind::Class
+        )
+}
+
 impl<'a> Compiler<'a> {
     /// Saves what a function that mentions only `refs` can see of the functions around it. A copy
     /// of all their names for each function would grow with the square of the script.
@@ -40,17 +48,7 @@ impl<'a> Compiler<'a> {
             let mut scopes = Vec::with_capacity(ctx.scopes.len());
             for frame in &ctx.scopes {
                 let mut snapshot = frame.snapshot(refs);
-                snapshot.bindings.retain(|binding| {
-                    !binding.global
-                        || matches!(
-                            binding.kind,
-                            BindingKind::Let
-                                | BindingKind::Const
-                                | BindingKind::FunctionName
-                                | BindingKind::Class
-                                | BindingKind::Function
-                        )
-                });
+                snapshot.bindings.retain(retains_binding);
                 snapshot.bindings.shrink_to_fit();
                 for binding in &mut snapshot.bindings {
                     binding.owner = new_index;
@@ -86,6 +84,103 @@ impl<'a> Compiler<'a> {
                 .collect(),
             next_binding_id: self.next_binding_id,
         }
+    }
+
+    pub(crate) fn lazy_stub_refs(
+        &self,
+        free_refs: crate::parser::ast::Range,
+        parent: usize,
+        is_arrow: bool,
+        no_refs: bool,
+    ) -> Vec<Atom> {
+        if !no_refs {
+            return self.arena.names(free_refs).to_vec();
+        }
+        let mut out = Vec::new();
+        let mut cursor = Some(parent);
+        while let Some(index) = cursor {
+            let ctx = &self.funcs[index];
+            for frame in &ctx.scopes {
+                for binding in &frame.bindings {
+                    let keep =
+                        retains_binding(binding) && (is_arrow || binding.atom != self.atom_this);
+                    if keep && !out.contains(&binding.atom) {
+                        out.push(binding.atom);
+                    }
+                }
+            }
+            cursor = ctx.parent;
+        }
+        out
+    }
+
+    fn can_omit_snapshot(&self, parent: usize, refs: &[Atom], is_arrow: bool) -> bool {
+        if !self.private_scopes.is_empty()
+            || refs.iter().any(|atom| self.const_atoms.contains(atom))
+        {
+            return false;
+        }
+        let mut cursor = Some(parent);
+        while let Some(index) = cursor {
+            let ctx = &self.funcs[index];
+            if !ctx.dynamic_scopes.is_empty() {
+                return false;
+            }
+            if is_arrow
+                && (ctx.class_init
+                    || ctx.super_call
+                    || ctx.checks_uninitialized_this
+                    || ctx.this_initialized)
+            {
+                return false;
+            }
+            for frame in &ctx.scopes {
+                for &atom in refs {
+                    if frame.find(atom).is_some_and(|b| retains_binding(&b)) {
+                        return false;
+                    }
+                }
+            }
+            cursor = ctx.parent;
+        }
+        true
+    }
+
+    pub(crate) fn lazy_stub_snapshot(
+        &mut self,
+        parent: usize,
+        refs: &[Atom],
+        is_arrow: bool,
+        no_refs: bool,
+        no_captures: bool,
+    ) -> Option<std::sync::Arc<LazyCompilerSnapshot>> {
+        if no_captures && self.can_omit_snapshot(parent, refs, is_arrow) {
+            return None;
+        }
+        let shareable = no_refs
+            && no_captures
+            && self.lazy_origin == 0
+            && self.private_scopes.is_empty()
+            && self.funcs[parent].scopes.len() == 1
+            && self.funcs[parent].dynamic_scopes.is_empty();
+        if shareable {
+            let key = (
+                parent,
+                self.funcs[parent].scopes[0].bindings.len(),
+                self.const_atoms.len(),
+            );
+            if let Some((p, b, c, cached)) = &self.top_level_snapshot
+                && (*p, *b, *c) == key
+            {
+                return Some(std::sync::Arc::clone(cached));
+            }
+            let snapshot = std::sync::Arc::new(self.capture_lazy_snapshot(parent, refs));
+            self.top_level_snapshot = Some((key.0, key.1, key.2, std::sync::Arc::clone(&snapshot)));
+            return Some(snapshot);
+        }
+        let mut snapshot = self.capture_lazy_snapshot(parent, refs);
+        snapshot.shift(self.lazy_origin);
+        Some(std::sync::Arc::new(snapshot))
     }
 
     pub(crate) fn restore_lazy_snapshot(&mut self, snapshot: &LazyCompilerSnapshot, origin: i64) {

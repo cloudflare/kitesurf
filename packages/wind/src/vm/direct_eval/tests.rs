@@ -697,6 +697,7 @@ fn lazy_indirect_eval_source_is_preparsed() {
         .expect("preparsed eval source");
     let read = &program.arena.functions[0];
     assert!(read.lazy.has(crate::parser::ast::LazyBits::PREPARSED));
+    assert!(read.lazy.has(crate::parser::ast::LazyBits::NO_REFS));
     assert!(read.body.is_empty());
     let names: Vec<&str> = program
         .arena
@@ -704,7 +705,7 @@ fn lazy_indirect_eval_source_is_preparsed() {
         .iter()
         .filter_map(|&atom| atoms.resolve(atom))
         .collect();
-    assert!(names.contains(&"captured"));
+    assert!(names.is_empty());
 }
 
 #[test]

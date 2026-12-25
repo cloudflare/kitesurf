@@ -248,6 +248,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) proposals: bool,
     pub(crate) skip_lazy_blocks: bool,
     pub(crate) preparse_min_bytes: u32,
+    pub(crate) in_direct_eval: bool,
     pub(crate) lazy_refs: Option<Box<LazyRefs>>,
     pub(crate) lazy_depth: u32,
     pub(crate) has_dynamic: bool,
@@ -313,6 +314,7 @@ pub(crate) struct EvalRules {
     pub(crate) proposals: bool,
     pub(crate) skip_lazy_blocks: bool,
     pub(crate) preparse_min_bytes: u32,
+    pub(crate) in_direct_eval: bool,
 }
 
 pub(crate) fn parse_script_rules(
@@ -349,6 +351,7 @@ fn parse_script_inner(
     } else {
         preparse::effective_min_bytes(rules.preparse_min_bytes, source.len())
     };
+    parser.in_direct_eval = rules.in_direct_eval;
     parser.parse_script_program()
 }
 
@@ -455,6 +458,7 @@ impl<'a> Parser<'a> {
             proposals: false,
             skip_lazy_blocks: false,
             preparse_min_bytes: 0,
+            in_direct_eval: false,
             lazy_refs: None,
             lazy_depth: 0,
             has_dynamic: false,
@@ -634,7 +638,6 @@ impl<'a> Parser<'a> {
         };
         saved
     }
-
     pub(crate) fn enter_arrow_body_context(&mut self, is_async: bool) {
         self.ctx.in_generator = false;
         self.ctx.allow_await = is_async;
@@ -644,7 +647,6 @@ impl<'a> Parser<'a> {
         self.ctx.in_loop = 0;
         self.ctx.in_switch = 0;
     }
-
     fn snapshot(
         &self,
         labels: SmallVec<[(Atom, bool); 4]>,
@@ -671,7 +673,6 @@ impl<'a> Parser<'a> {
             lazy_flags: self.lazy_flags(),
         }
     }
-
     /// Restores the fields a function scope and a checkpoint share, returning the lazy state.
     fn restore_common(&mut self, saved: SavedContext) -> (u32, (usize, usize, usize), u8) {
         self.strict = saved.strict;
@@ -691,7 +692,6 @@ impl<'a> Parser<'a> {
         );
         (u32::from(saved.lazy_depth), lazy_lens, saved.lazy_flags)
     }
-
     pub(crate) fn restore_scope(
         &mut self,
         saved: SavedContext,
@@ -710,7 +710,6 @@ impl<'a> Parser<'a> {
         self.mentions_new_target |= is_arrow && inner_mentions_new_target;
         self.finish_lazy_function_scope(depth, body, sloppy, own_name, is_arrow)
     }
-
     pub(crate) fn checkpoint(&mut self) -> Checkpoint {
         let labels = self.labels.clone();
         let label_names = self.label_names.clone();
@@ -726,7 +725,6 @@ impl<'a> Parser<'a> {
             var_scopes_len: self.var_scopes.depth() as u32,
         }
     }
-
     pub(crate) fn restore_checkpoint(&mut self, cp: Checkpoint) {
         self.lexer.restore(cp.lexer);
         self.cur = cp.cur;
@@ -741,7 +739,6 @@ impl<'a> Parser<'a> {
         self.restore_lazy_checkpoint(depth, refs_len, declared_len, vars_len);
         self.restore_checkpoint_flags(flags);
     }
-
     #[inline]
     pub(crate) fn bump(&mut self) -> PResult<Span> {
         let prev = self.cur;
@@ -749,34 +746,28 @@ impl<'a> Parser<'a> {
         self.lexer.next_token_into(&mut self.cur)?;
         Ok(prev.span)
     }
-
     #[inline]
     pub(crate) fn at_eof(&self) -> bool {
         matches!(self.cur.kind, TokenKind::Eof)
     }
-
     #[inline]
     pub(crate) fn at_punct(&self, p: Punct) -> bool {
         matches!(self.cur.kind, TokenKind::Punct(q) if q == p)
     }
-
     #[inline]
     pub(crate) fn at_kw(&self, k: Kw) -> bool {
         matches!(self.cur.kind, TokenKind::Keyword(q) if q == k)
     }
-
     #[inline]
     pub(crate) fn at_ident(&self) -> bool {
         matches!(self.cur.kind, TokenKind::Ident { .. })
     }
-
     pub(crate) fn at_contextual(&self, name: &str) -> bool {
         if !matches!(self.cur.kind, TokenKind::Ident { has_escape: false }) {
             return false;
         }
         self.slice(self.cur.span) == name
     }
-
     /// Whether the current token is the contextual keyword `async`, checked without a compare.
     #[inline]
     pub(crate) fn at_async_keyword(&self) -> bool {
@@ -785,7 +776,6 @@ impl<'a> Parser<'a> {
             && self.lexer.bytes.get(span.start as usize) == Some(&b'a')
             && self.at_contextual("async")
     }
-
     #[inline(always)]
     pub(crate) fn slice(&self, span: Span) -> &'a str {
         let start = span.start as usize;
@@ -796,7 +786,6 @@ impl<'a> Parser<'a> {
         // their bounds are in range and on UTF-8 character boundaries.
         unsafe { self.source.get_unchecked(start..end) }
     }
-
     #[inline]
     pub(crate) fn eat_punct(&mut self, p: Punct) -> PResult<bool> {
         if self.at_punct(p) {
@@ -805,7 +794,6 @@ impl<'a> Parser<'a> {
         }
         Ok(false)
     }
-
     #[inline]
     pub(crate) fn expect_punct(&mut self, p: Punct) -> PResult<Span> {
         if self.at_punct(p) {
@@ -813,7 +801,6 @@ impl<'a> Parser<'a> {
         }
         Err(self.unexpected())
     }
-
     #[inline]
     pub(crate) fn eat_kw(&mut self, k: Kw) -> PResult<bool> {
         if self.at_kw(k) {
@@ -822,7 +809,6 @@ impl<'a> Parser<'a> {
         }
         Ok(false)
     }
-
     #[inline]
     pub(crate) fn expect_kw(&mut self, k: Kw) -> PResult<Span> {
         if self.at_kw(k) {
@@ -830,7 +816,6 @@ impl<'a> Parser<'a> {
         }
         Err(self.unexpected())
     }
-
     pub(crate) fn eat_contextual(&mut self, name: &str) -> PResult<bool> {
         if self.at_contextual(name) {
             self.bump()?;
@@ -838,14 +823,12 @@ impl<'a> Parser<'a> {
         }
         Ok(false)
     }
-
     pub(crate) fn peek(&mut self) -> PResult<Token> {
         let state = self.lexer.state();
         let token = self.lexer.next_token();
         self.lexer.restore(state);
         token
     }
-
     pub(crate) fn expect_semicolon(&mut self) -> PResult<()> {
         if self.at_punct(Punct::Semicolon) {
             self.bump()?;
@@ -856,7 +839,6 @@ impl<'a> Parser<'a> {
         }
         Err(self.unfinished_statement())
     }
-
     #[inline]
     pub(crate) fn intern_ident_span(&mut self, span: Span, has_escape: bool) -> PResult<Atom> {
         if !has_escape {
@@ -864,7 +846,6 @@ impl<'a> Parser<'a> {
         }
         self.intern_ident_escaped(span)
     }
-
     #[cold]
     #[inline(never)]
     #[optimize(size)]
@@ -872,7 +853,6 @@ impl<'a> Parser<'a> {
         let text = lexer::decode_identifier(self.source, span)?;
         Ok(self.atoms.intern(&text))
     }
-
     /// Interns the name of a private identifier token, without its leading `#`.
     pub(crate) fn intern_private_name(&mut self, token: Token, has_escape: bool) -> PResult<Atom> {
         let inner = Span::new(token.span.start + 1, token.span.end);
@@ -881,15 +861,12 @@ impl<'a> Parser<'a> {
         }
         Ok(self.atoms.intern(self.slice(inner)))
     }
-
     pub(crate) fn atom_text(&self, atom: Atom) -> &str {
         self.atoms.resolve(atom).unwrap_or("")
     }
-
     pub(crate) fn atom_is(&self, atom: Atom, text: &str) -> bool {
         self.atom_text(atom) == text
     }
-
     /// Builds a `MetaProperty` expression from the names of its two halves.
     pub(crate) fn push_meta(&mut self, meta: &str, property: &str, span: Span) -> ExprId {
         let meta = self.atoms.intern(meta);
@@ -897,7 +874,6 @@ impl<'a> Parser<'a> {
         self.arena
             .push_expr(ExprKind::MetaProperty { meta, property }, span)
     }
-
     #[inline]
     pub(crate) fn push_depth(&mut self, span: Span) -> PResult<()> {
         self.depth += 1;
@@ -907,7 +883,6 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-
     #[cold]
     #[inline(never)]
     pub(crate) fn depth_limit_error(&self, span: Span) -> PError {
@@ -918,12 +893,10 @@ impl<'a> Parser<'a> {
     pub(crate) fn pop_depth(&mut self) {
         self.depth -= 1;
     }
-
     pub(crate) fn current_is_string_token(&self) -> bool {
         matches!(self.cur.kind, TokenKind::String)
     }
 }
-
 fn kw_name(k: Kw) -> &'static str {
     match k {
         Kw::Break => "break",
@@ -964,7 +937,6 @@ fn kw_name(k: Kw) -> &'static str {
         Kw::With => "with",
     }
 }
-
 fn punct_name(p: Punct) -> &'static str {
     match p {
         Punct::LBrace => "{",

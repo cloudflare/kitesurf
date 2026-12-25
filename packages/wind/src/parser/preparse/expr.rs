@@ -11,6 +11,7 @@ use super::{
     Lhs, PpState, ident_is_arrow, is_assignable_lhs, is_binary_op, is_destruct_elem,
     paren_is_arrow, valid_escapes,
 };
+use crate::atom::Atom;
 
 impl Parser<'_> {
     #[inline]
@@ -449,8 +450,10 @@ impl Parser<'_> {
             TokenKind::Punct(Punct::Slash | Punct::SlashAssign) => self.pp_regexp(),
             TokenKind::Keyword(Kw::This) => {
                 self.bump()?;
-                let a = self.atoms.intern("this");
-                self.note_lazy_ref(a);
+                if self.lazy_depth != 0 {
+                    let a = self.atoms.intern("this");
+                    self.note_lazy_ref(a);
+                }
                 Ok(Some(Lhs::Other))
             }
             TokenKind::Keyword(Kw::Super) => self.pp_super(),
@@ -468,17 +471,24 @@ impl Parser<'_> {
                     }
                 }
                 let sp = self.bump()?;
-                let atom = self.intern_ident_span(sp, has_escape)?;
-                self.check_identifier_reference(atom, sp, has_escape)?;
-                self.note_lazy_ref(atom);
-                let t = self.token_identifier_text(atom, sp, has_escape);
-                Ok(Some(if t == "eval" {
-                    Lhs::Eval
-                } else if t == "arguments" {
-                    Lhs::Arguments
+                let lhs = if !has_escape && self.lazy_depth == 0 {
+                    self.check_identifier_reference(Atom::INVALID, sp, false)?;
+                    match self.slice(sp) {
+                        "eval" => Lhs::Eval,
+                        "arguments" => Lhs::Arguments,
+                        _ => Lhs::Ident,
+                    }
                 } else {
-                    Lhs::Ident
-                }))
+                    let atom = self.intern_ident_span(sp, has_escape)?;
+                    self.check_identifier_reference(atom, sp, has_escape)?;
+                    self.note_lazy_ref(atom);
+                    match self.token_identifier_text(atom, sp, has_escape) {
+                        "eval" => Lhs::Eval,
+                        "arguments" => Lhs::Arguments,
+                        _ => Lhs::Ident,
+                    }
+                };
+                Ok(Some(lhs))
             }
             TokenKind::Punct(Punct::LParen) => {
                 self.bump()?;
@@ -518,11 +528,13 @@ impl Parser<'_> {
         }
         self.bump()?;
         self.mentions_super = true;
-        let a = self.atoms.intern("this");
-        self.note_lazy_ref(a);
-        if self.ctx.allow_super_call {
-            let nt = self.atoms.intern("new.target");
-            self.note_lazy_ref(nt);
+        if self.lazy_depth != 0 {
+            let a = self.atoms.intern("this");
+            self.note_lazy_ref(a);
+            if self.ctx.allow_super_call {
+                let nt = self.atoms.intern("new.target");
+                self.note_lazy_ref(nt);
+            }
         }
         let ok = if self.at_punct(Punct::LParen) {
             self.ctx.allow_super_call
@@ -542,8 +554,10 @@ impl Parser<'_> {
             }
             self.bump()?;
             self.mentions_new_target = true;
-            let a = self.atoms.intern("new.target");
-            self.note_lazy_ref(a);
+            if self.lazy_depth != 0 {
+                let a = self.atoms.intern("new.target");
+                self.note_lazy_ref(a);
+            }
             return Ok(Some(Lhs::Other));
         }
         Ok(self.pp_postfix(pp, true)?.map(|_| Lhs::Other))
@@ -653,15 +667,19 @@ impl Parser<'_> {
                     )
                 {
                     let sp = self.bump()?;
-                    let atom = self.intern_ident_span(sp, has_escape)?;
-                    self.check_identifier_reference(atom, sp, has_escape)?;
-                    self.note_lazy_ref(atom);
-                    if self.strict
-                        && matches!(
+                    let eval_or_args = if !has_escape && self.lazy_depth == 0 {
+                        self.check_identifier_reference(Atom::INVALID, sp, false)?;
+                        matches!(self.slice(sp), "eval" | "arguments")
+                    } else {
+                        let atom = self.intern_ident_span(sp, has_escape)?;
+                        self.check_identifier_reference(atom, sp, has_escape)?;
+                        self.note_lazy_ref(atom);
+                        matches!(
                             self.token_identifier_text(atom, sp, has_escape),
                             "eval" | "arguments"
                         )
-                    {
+                    };
+                    if self.strict && eval_or_args {
                         assignable = false;
                     }
                 } else {

@@ -330,10 +330,10 @@ impl Parser<'_> {
                 self.parse_or_preparse_body(start, is_async, false, params, None, true)
             } else {
                 self.parse_function_body_block()
-                    .map(|(range, strict, span)| (range, strict, span, false))
+                    .map(|(range, strict, span)| (range, strict, span, false, false))
             };
             self.allow_in = saved_allow_in;
-            let (range, had_use_strict, span, preparsed) = parsed?;
+            let (range, had_use_strict, span, preparsed, _) = parsed?;
             return Ok((range, ExprId::NONE, span.end, had_use_strict, preparsed));
         }
         let expr = self.parse_assignment_expression()?;

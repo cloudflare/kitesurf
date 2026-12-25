@@ -644,19 +644,20 @@ impl Parser<'_> {
         };
         let params = self.parse_formal_parameters()?;
         self.push_lazy_body_scope();
-        let (body_range, had_use_strict, body_span, preparsed) = if self.preparse_min_bytes != 0 {
-            self.parse_or_preparse_body(
-                start,
-                is_async,
-                is_generator,
-                &params,
-                name,
-                mode == FunctionMode::Expression,
-            )?
-        } else {
-            let (body, strict, span) = self.parse_function_body_block()?;
-            (body, strict, span, false)
-        };
+        let (body_range, had_use_strict, body_span, preparsed, no_refs) =
+            if self.preparse_min_bytes != 0 {
+                self.parse_or_preparse_body(
+                    start,
+                    is_async,
+                    is_generator,
+                    &params,
+                    name,
+                    mode == FunctionMode::Expression,
+                )?
+            } else {
+                let (body, strict, span) = self.parse_function_body_block()?;
+                (body, strict, span, false, false)
+            };
         let final_strict = self.strict;
         self.validate_params(&params, final_strict, false, had_use_strict)?;
         if final_strict && let Some((atom, span)) = name {
@@ -683,9 +684,11 @@ impl Parser<'_> {
             saved,
         )?;
         if preparsed {
-            self.arena.functions[func.0 as usize]
-                .lazy
-                .set(LazyBits::PREPARSED);
+            let lazy = &mut self.arena.functions[func.0 as usize].lazy;
+            lazy.set(LazyBits::PREPARSED);
+            if no_refs {
+                lazy.set(LazyBits::NO_REFS);
+            }
         }
         Ok((func, span))
     }
@@ -743,7 +746,7 @@ impl Parser<'_> {
             .get(opts.start as usize..self.cur.span.start as usize)
             .and_then(crate::compiler::lazy::method_params_offset)
             .is_some_and(|offset| offset > 0);
-        let (body_range, had_use_strict, body_span, preparsed) =
+        let (body_range, had_use_strict, body_span, preparsed, no_refs) =
             if self.preparse_min_bytes != 0 && opts.lazy_preparse && header_ok {
                 self.parse_or_preparse_body(
                     opts.start,
@@ -755,7 +758,7 @@ impl Parser<'_> {
                 )?
             } else {
                 let (body, strict, span) = self.parse_function_body_block()?;
-                (body, strict, span, false)
+                (body, strict, span, false, false)
             };
         let final_strict = self.strict;
         self.validate_params(&params, final_strict, true, had_use_strict)?;
@@ -776,9 +779,11 @@ impl Parser<'_> {
             saved,
         )?;
         if preparsed {
-            self.arena.functions[func.0 as usize]
-                .lazy
-                .set(LazyBits::PREPARSED);
+            let lazy = &mut self.arena.functions[func.0 as usize].lazy;
+            lazy.set(LazyBits::PREPARSED);
+            if no_refs {
+                lazy.set(LazyBits::NO_REFS);
+            }
         }
         Ok(func)
     }

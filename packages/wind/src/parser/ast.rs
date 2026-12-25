@@ -562,6 +562,9 @@ impl LazyBits {
     pub const IS_MODULE: u16 = 1 << 10;
     /// Body was zero-AST preparsed and must be compiled lazily from source.
     pub const PREPARSED: u16 = 1 << 11;
+    /// Top-level preparsed function whose body skipped free-reference collection.
+    /// `make_lazy_stub` derives any visible script/eval bindings directly from parent scopes.
+    pub const NO_REFS: u16 = 1 << 12;
 
     /// Returns `true` when `flag` is set.
     pub const fn has(self, flag: u16) -> bool {

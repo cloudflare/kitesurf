@@ -98,12 +98,14 @@ impl Parser<'_> {
         let save = self.save_fn();
         let saved_labels = std::mem::take(&mut pp.labels);
         let fn_depth = self.lazy_depth;
-        self.enter_lazy_scope();
-        if !is_arrow {
-            self.declare_lazy_specials(true);
-        }
-        if let Some((a, _)) = own {
-            self.declare_lazy_name(a);
+        if fn_depth != 0 {
+            self.enter_lazy_scope();
+            if !is_arrow {
+                self.declare_lazy_specials(true);
+            }
+            if let Some((a, _)) = own {
+                self.declare_lazy_name(a);
+            }
         }
         self.mentions_arguments = false;
         self.mentions_new_target = false;
