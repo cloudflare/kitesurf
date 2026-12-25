@@ -225,3 +225,66 @@ fn numeric_predicates_string_search_trim_and_inline_array_match_v8() {
         assert_eq!(total(Event::BuiltinCall), before);
     }
 }
+
+#[test]
+fn search_shortcuts_spend_and_exhaust_fuel() {
+    let mut engine = Engine::new().expect("engine");
+    let fwd_text = format!("{}z", "a".repeat(95));
+    let rev_text = format!("z{}", "a".repeat(95));
+    let short_text = format!("{}z", "a".repeat(15));
+    run(
+        &mut engine,
+        &format!(
+            r#"var arr = []; for (var i = 0; i < 96; i++) arr.push(i);
+               var fwd = "{fwd_text}";
+               var rev = "{rev_text}";
+               var shortText = "{short_text}";
+               function arrIdx(x) {{ return arr.indexOf(x); }}
+               function arrInc(x) {{ return arr.includes(x); }}
+               function arrLast(x) {{ return arr.lastIndexOf(x); }}
+               function strIdx(s, p) {{ return s.indexOf(p); }}
+               function strInc(s, p) {{ return s.includes(p); }}
+               function strLast(s, p) {{ return s.lastIndexOf(p); }}
+               for (var w = 0; w < 2; w++) {{
+                   arrIdx(31); arrInc(31); arrLast(64);
+                   strIdx(fwd, "z"); strInc(fwd, "z"); strLast(rev, "z");
+               }}"#
+        ),
+    );
+    let cases = [
+        ("arrIdx(95)", "95"),
+        ("arrInc(95)", "true"),
+        ("arrLast(0)", "0"),
+        (r#"strIdx(fwd, "z")"#, "95"),
+        (r#"strInc(fwd, "z")"#, "true"),
+        (r#"strLast(rev, "z")"#, "0"),
+    ];
+    for (expr, expected) in cases {
+        engine.realm_mut().vm.reset_fuel(4);
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script(expr).expect(expr), expected, "{expr}");
+        assert_eq!(engine.realm().vm.fuel, 1, "{expr}");
+        if !cfg!(feature = "gc_zeal") {
+            assert_eq!(total(Event::BuiltinCall) - before, 0, "{expr}");
+        }
+        engine.realm_mut().vm.reset_fuel(3);
+        let err = engine.eval_script(expr).expect_err(expr);
+        assert_eq!(err.kind, crate::error::ErrorKind::InternalError, "{expr}");
+        assert_eq!(err.message, crate::vm::FUEL_EXHAUSTED_MESSAGE, "{expr}");
+        assert_eq!(engine.realm().vm.fuel, 0, "{expr}");
+    }
+    for expr in ["arrIdx(0)", r#"strIdx(rev, "z")"#] {
+        engine.realm_mut().vm.reset_fuel(0);
+        let err = engine.eval_script(expr).expect_err(expr);
+        assert_eq!(err.kind, crate::error::ErrorKind::InternalError, "{expr}");
+        assert_eq!(err.message, crate::vm::FUEL_EXHAUSTED_MESSAGE, "{expr}");
+        assert_eq!(engine.realm().vm.fuel, 0, "{expr}");
+    }
+    for expr in ["arrIdx(15)", r#"strIdx(shortText, "z")"#] {
+        engine.realm_mut().vm.reset_fuel(10);
+        assert_eq!(engine.eval_script(expr).expect(expr), "15", "{expr}");
+        assert_eq!(engine.realm().vm.fuel, 10, "{expr}");
+        assert_eq!(engine.eval_script(expr).expect(expr), "15", "{expr}");
+        assert_eq!(engine.realm().vm.fuel, 9, "{expr}");
+    }
+}
