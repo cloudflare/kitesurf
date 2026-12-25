@@ -14,6 +14,7 @@ _DEPS = [
     "//packages/wave-paint:wave_paint",
     "@crates//:flate2",
     "@crates//:rustc-hash",
+    "@crates//:serde_json",
     "@crates//:stylo",
     "@crates//:stylo_dom",
 ]
@@ -22,7 +23,10 @@ rust_library(
     name = "sand_oracle",
     srcs = glob(
         ["src/**/*.rs"],
-        exclude = ["src/main.rs"],
+        exclude = [
+            "src/main.rs",
+            "src/coverage_main.rs",
+        ],
     ),
     crate_name = "sand_oracle",
     crate_root = "src/lib.rs",
@@ -42,7 +46,10 @@ rust_test(
     name = "sand_oracle_test",
     srcs = glob(
         ["src/**/*.rs"],
-        exclude = ["src/main.rs"],
+        exclude = [
+            "src/main.rs",
+            "src/coverage_main.rs",
+        ],
     ),
     crate_name = "sand_oracle",
     crate_root = "src/lib.rs",
@@ -62,7 +69,19 @@ rust_comments_test(
 )
 
 rust_lint_tests(
-    targets = ["sand_oracle", "sand_oracle_cli", "sand_oracle_test"],
+    targets = [
+        "sand_oracle",
+        "sand_oracle_cli",
+        "sand_oracle_test",
+        "sand_css_coverage",
+    ],
+)
+
+rust_binary(
+    name = "sand_css_coverage",
+    srcs = ["src/coverage_main.rs"],
+    edition = "2021",
+    deps = [":sand_oracle"] + _DEPS,
 )
 
 rust_binary(

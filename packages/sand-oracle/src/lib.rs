@@ -10,6 +10,7 @@ mod corpus_tests;
 mod css_case_tests;
 #[cfg(test)]
 mod style_regression_tests;
+pub mod coverage;
 pub mod diff;
 pub mod dom_adapter;
 pub mod wave_bridge;
