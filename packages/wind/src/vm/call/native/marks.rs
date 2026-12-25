@@ -86,6 +86,7 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
         &[
             ("hasOwnProperty", Shortcut::HAS_OWN_PROPERTY),
             ("toString", Shortcut::OBJ_TO_STRING),
+            ("valueOf", Shortcut::OBJECT_VALUE_OF),
         ],
     ),
     (
@@ -93,6 +94,7 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
         &[
             ("hasOwn", Shortcut::HAS_OWN),
             ("keys", Shortcut::OBJECT_KEYS),
+            ("getPrototypeOf", Shortcut::OBJECT_GET_PROTOTYPE_OF),
             ("entries", Shortcut::OBJECT_ENTRIES),
             ("assign", Shortcut::OBJECT_ASSIGN),
             ("defineProperty", Shortcut::OBJECT_DEFINE_PROPERTY),
@@ -191,6 +193,7 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
             ("get", Shortcut::REFLECT_GET),
             ("has", Shortcut::REFLECT_HAS),
             ("set", Shortcut::REFLECT_SET),
+            ("getPrototypeOf", Shortcut::OBJECT_GET_PROTOTYPE_OF),
         ],
     ),
     (

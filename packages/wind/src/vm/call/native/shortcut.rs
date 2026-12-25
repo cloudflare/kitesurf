@@ -113,6 +113,8 @@ impl Shortcut {
     pub(in crate::vm::call) const STRING_ENDS_WITH: Self = Self(100);
     pub(in crate::vm::call) const STRING_LAST_INDEX_OF: Self = Self(101);
     pub(in crate::vm::call) const STRING_TRIM: Self = Self(102);
+    pub(in crate::vm::call) const OBJECT_GET_PROTOTYPE_OF: Self = Self(103);
+    pub(in crate::vm::call) const OBJECT_VALUE_OF: Self = Self(104);
     pub(in crate::vm::call) const DECODE_URI_COMPONENT: Self = Self(111);
     pub(in crate::vm::call) const DECODE_URI: Self = Self(112);
 

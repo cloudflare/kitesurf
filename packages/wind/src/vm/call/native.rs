@@ -24,6 +24,8 @@ use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args, 
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod object_string_tests;
 #[macro_use]
 mod shortcut;
 pub(super) use shortcut::Shortcut;
@@ -381,6 +383,16 @@ pub(super) fn run_shortcut(
                 })
                 .to_bits();
         }
+        if shortcut == Shortcut::OBJECT_GET_PROTOTYPE_OF {
+            return get_prototype_of_shortcut(vm, first).to_bits();
+        }
+        if shortcut == Shortcut::OBJECT_VALUE_OF {
+            return if this.is_object() {
+                this.to_bits()
+            } else {
+                Value::EMPTY.to_bits()
+            };
+        }
         if shortcut == Shortcut::STRING_SPLIT {
             return date_string::split_shortcut(vm, this, first, second).to_bits();
         }
@@ -533,6 +545,24 @@ fn clz32_shortcut(first: Value) -> Value {
         None if first.is_undefined() || first.is_null() => Value::from_u32(32),
         None => Value::EMPTY,
     }
+}
+
+#[inline(always)]
+fn get_prototype_of_shortcut(vm: &Vm, first: Value) -> Value {
+    let Some(id) = first.as_object() else {
+        return Value::EMPTY;
+    };
+    let Some((word0, _, word3)) = vm.heap.array_header_words(id) else {
+        return Value::EMPTY;
+    };
+    let kind = (word3 >> 16) & 0xFF;
+    if kind == ObjectKind::Proxy as u64
+        || kind == ObjectKind::Host as u64
+        || word0 as u32 == ShapeId::PROXY.0
+    {
+        return Value::EMPTY;
+    }
+    ObjectId::from_raw((word0 >> 32) as u32).map_or(Value::NULL, Value::from_object)
 }
 
 #[inline(never)]
@@ -707,15 +737,7 @@ fn answer(
             };
             date_string::date_part(vm, host, field, this)
         }
-        Shortcut::STRING_CALL if count == 1 => {
-            if first.is_string() {
-                first
-            } else if first.is_i32() {
-                i32_to_string(vm, first)
-            } else {
-                Value::EMPTY
-            }
-        }
+        Shortcut::STRING_CALL => string_call_shortcut(vm, count, first),
         Shortcut::TO_FIXED => date_string::to_fixed_short(vm, this, first),
         Shortcut::DV_GET_F64 => data_view::dv_get_f64(vm, this, first, second, count),
         Shortcut::DV_SET_F64 => data_view::dv_set_f64(vm, window, this, first, second, count),
@@ -737,11 +759,29 @@ pub(super) fn unit_at_fallback(vm: &mut Vm, id: StringId, index: u32) -> Option<
     (unit >= 0).then_some(unit as u16)
 }
 
+/// Converts primitive values, clean plain objects, and dense arrays for `String(x)`.
+/// Symbols, BigInts, and customized objects return `Value::EMPTY` for `string_ctor`.
 #[inline(never)]
-fn i32_to_string(vm: &mut Vm, value: Value) -> Value {
+fn string_call_shortcut(vm: &mut Vm, count: usize, first: Value) -> Value {
+    if count == 0 {
+        return Value::from_string(StringId::EMPTY);
+    }
+    if first.is_string() {
+        return first;
+    }
+    if first.is_undefined() {
+        return vm.type_names[0].unwrap_or_else(|| {
+            let val = Value::from_string(vm.heap.strings.literal_ascii(b"undefined"));
+            vm.type_names[0] = Some(val);
+            val
+        });
+    }
+    if first.is_object() {
+        return ops::to_primitive_object_fast(vm, first).unwrap_or(Value::EMPTY);
+    }
     vm.heap
         .strings
-        .primitive_text(value)
+        .primitive_text(first)
         .map_or(Value::EMPTY, Value::from_string)
 }
 fn bool_value(flag: bool) -> Value {
