@@ -920,13 +920,14 @@ const PROTO_METHODS: &[MethodSpec] = &[
 /// Installs the full `Object` constructor, static methods, and prototype API.
 #[optimize(size)]
 pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
-    let intrinsics = if intrinsics.object_proto.is_some() { *intrinsics } else { vm.intrinsics };
     let Some(object_proto) = intrinsics.object_proto.or(vm.intrinsics.object_proto) else { return };
     let _ = with_roots(vm, |vm| -> R<()> {
         let mut host = crate::DefaultHost;
         let proto_value = Value::from_object(object_proto);
         let object_value = ctor(vm, &mut host, "Object", object_ctor, Some(object_proto));
         let Some(object_id) = object_value.as_object() else { return Ok(()) };
+        intrinsics.object_ctor = Some(object_id);
+        vm.intrinsics.object_ctor = Some(object_id);
         let prototype_atom = Atom::PROTOTYPE;
         let _ = define_data(vm, object_id, prototype_atom, proto_value, PropertyFlags::NONE);
         set_function_meta(vm, object_value, "Object", 1);

@@ -808,6 +808,7 @@ impl Vm {
                     if let Some(callee_id) = callee.as_object()
                         && let Some(callee) =
                             super::call::push_construct_fast(self, callee_id, a, argc, next)
+                                .into_option()
                     {
                         pin = callee.pin;
                         pc = callee.pc;
@@ -1175,6 +1176,7 @@ impl Vm {
                             payload,
                             pin.index(ipc),
                         )
+                        .into_option()
                     {
                         pin = next.pin;
                         pc = next.pc;

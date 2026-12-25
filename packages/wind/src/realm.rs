@@ -52,6 +52,7 @@ pub struct IteratorIds {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Intrinsics {
     pub object_proto: Option<ObjectId>,
+    pub object_ctor: Option<ObjectId>,
     pub function_proto: Option<ObjectId>,
     pub function_call: Option<ObjectId>,
     pub function_apply: Option<ObjectId>,
@@ -160,6 +161,7 @@ impl Intrinsics {
     pub fn visit_roots(&self, visit: &mut impl FnMut(ObjectId)) {
         let Intrinsics {
             object_proto,
+            object_ctor,
             function_proto,
             function_call,
             function_apply,
@@ -215,6 +217,7 @@ impl Intrinsics {
         } = *self;
         for id in [
             object_proto,
+            object_ctor,
             function_proto,
             function_call,
             function_apply,

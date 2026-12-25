@@ -566,6 +566,27 @@ impl Vm {
         }
     }
 
+    /// Allocates an empty ordinary instance, rooting `proto` under `gc_zeal` and inlining
+    /// the slab write on normal builds so hot constructor paths avoid `ObjHeader` stack frames.
+    #[inline(always)]
+    pub(crate) fn alloc_ordinary_empty(
+        &mut self,
+        class: SlabClass,
+        proto: Option<ObjectId>,
+    ) -> ObjectId {
+        #[cfg(feature = "gc_zeal")]
+        {
+            let mut header = ObjHeader::new(ObjectKind::Ordinary);
+            header.shape = ShapeId::EMPTY;
+            header.proto = proto;
+            self.rooted_alloc_object(class, header)
+        }
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            self.heap.alloc_ordinary_empty(class, proto)
+        }
+    }
+
     /// Opens a root frame holding a snapshot of all live VM roots.
     pub fn enter_roots(&mut self) -> usize {
         let base = self.heap.roots.push_frame();
