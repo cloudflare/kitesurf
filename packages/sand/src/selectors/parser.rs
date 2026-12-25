@@ -42,10 +42,38 @@ const SIMPLE_MAX_BYTES: usize = 256;
 const SIMPLE_MAX_COMPOUNDS: usize = 8;
 const SIMPLE_MAX_SELECTORS: usize = 8;
 
+const fn simple_byte_table() -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut index = 0usize;
+    while index < 256 {
+        let byte = index as u8;
+        let punct = matches!(byte, b'-' | b'_' | b'.' | b'#' | b'>' | b',' | b':');
+        table[index] = byte.is_ascii_alphanumeric() || punct || byte.is_ascii_whitespace();
+        index += 1;
+    }
+    table
+}
+
+static SIMPLE_BYTE: [bool; 256] = simple_byte_table();
+
 fn is_simple_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(byte, b'-' | b'_' | b'.' | b'#' | b'>' | b',' | b':')
-        || byte.is_ascii_whitespace()
+    SIMPLE_BYTE[byte as usize]
+}
+
+fn trim_ascii_ws(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let start = match bytes.iter().position(|byte| !byte.is_ascii_whitespace()) {
+        Some(at) => at,
+        None => return "",
+    };
+    let end = match bytes[start..]
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())
+    {
+        Some(at) => start + at + 1,
+        None => start,
+    };
+    text.get(start..end).unwrap_or(text)
 }
 
 fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
@@ -179,14 +207,14 @@ fn try_parse_simple_selector(input: &str) -> Option<SelectorList> {
     }
     let mut selectors = Vec::with_capacity(commas + 1);
     for part in input.split(',') {
-        selectors.push(try_parse_simple_complex(part.trim())?);
+        selectors.push(try_parse_simple_complex(trim_ascii_ws(part))?);
     }
     Some(SelectorList { selectors })
 }
 
 #[inline(never)]
 fn build_ops(
-    compounds: SmallVec<[ParsedCompound; 4]>,
+    compounds: &mut SmallVec<[ParsedCompound; 4]>,
     combs: &[Combinator],
     leading: Option<Combinator>,
 ) -> (Vec<SelectorOp>, Specificity, Option<PseudoElement>) {
@@ -195,7 +223,12 @@ fn build_ops(
     let mut ops = Vec::with_capacity(total);
     let mut specificity = Specificity::ZERO;
     let pseudo_element = compounds.last().and_then(|c| c.pseudo_element);
-    for (index, compound) in compounds.into_iter().enumerate().rev() {
+    let mut index = compounds.len();
+    while index > 0 {
+        index -= 1;
+        let Some(compound) = compounds.pop() else {
+            break;
+        };
         ops.extend(compound.ops);
         specificity = specificity.add(compound.specificity);
         if let Some(comb) = index.checked_sub(1).and_then(|at| combs.get(at).copied()) {
@@ -242,7 +275,7 @@ fn try_parse_simple_complex(input: &str) -> Option<CompiledSelector> {
     if compounds.is_empty() {
         return None;
     }
-    let (ops, specificity, pseudo_element) = build_ops(compounds, combs.as_slice(), None);
+    let (ops, specificity, pseudo_element) = build_ops(&mut compounds, combs.as_slice(), None);
     let mut features = InvalidationFeatures::default();
     collect_features(&ops, &mut features);
     let (required_states, doc_bloom_mask) = selector_requirements(&ops);
@@ -271,9 +304,9 @@ fn parse_list(
     forgiving: bool,
     relative: bool,
 ) -> R<Vec<CompiledSelector>> {
-    let parts = split_commas(src);
-    let mut out = Vec::with_capacity(parts.len());
-    for part in parts {
+    let commas = src.as_bytes().iter().filter(|byte| **byte == b',').count();
+    let mut out = Vec::with_capacity(commas + 1);
+    for part in CommaSplitter::new(src) {
         let trimmed = part.trim();
         match (trimmed.is_empty(), forgiving) {
             (true, true) => continue,
@@ -303,37 +336,65 @@ fn parse_list(
     Ok(out)
 }
 
-#[cold]
-#[inline(never)]
-fn split_commas(src: &str) -> SmallVec<[&str; 8]> {
-    let bytes = src.as_bytes();
-    let (mut parts, mut start, mut index, mut depth) = (SmallVec::new(), 0, 0, 0i32);
-    let mut quote = None::<u8>;
-    while let Some(&byte) = bytes.get(index) {
-        match quote {
-            Some(_) if byte == b'\\' => index += 1,
-            Some(q) if byte == q => quote = None,
-            Some(_) => {}
-            None => match byte {
-                b'"' | b'\'' => quote = Some(byte),
-                b'(' | b'[' => depth += 1,
-                b')' | b']' => depth -= 1,
-                b',' if depth == 0 => {
-                    parts.push(src.get(start..index).unwrap_or(""));
-                    start = index + 1;
-                }
-                b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                    let rest = src.get(index + 2..).unwrap_or("");
-                    index += 2 + rest.find("*/").map_or(rest.len(), |at| at + 2);
-                    continue;
-                }
-                _ => {}
-            },
+struct CommaSplitter<'a> {
+    src: &'a str,
+    start: usize,
+    index: usize,
+    depth: i32,
+    quote: Option<u8>,
+    done: bool,
+}
+
+impl<'a> CommaSplitter<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            start: 0,
+            index: 0,
+            depth: 0,
+            quote: None,
+            done: false,
         }
-        index += 1;
     }
-    parts.push(src.get(start..).unwrap_or(""));
-    parts
+}
+
+impl<'a> Iterator for CommaSplitter<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.done {
+            return None;
+        }
+        let src: &'a str = self.src;
+        let bytes = src.as_bytes();
+        while let Some(&byte) = bytes.get(self.index) {
+            match self.quote {
+                Some(_) if byte == b'\\' => self.index += 1,
+                Some(q) if byte == q => self.quote = None,
+                Some(_) => {}
+                None => match byte {
+                    b'"' | b'\'' => self.quote = Some(byte),
+                    b'(' | b'[' => self.depth += 1,
+                    b')' | b']' => self.depth -= 1,
+                    b',' if self.depth == 0 => {
+                        let part = src.get(self.start..self.index).unwrap_or("");
+                        self.start = self.index + 1;
+                        self.index += 1;
+                        return Some(part);
+                    }
+                    b'/' if bytes.get(self.index + 1) == Some(&b'*') => {
+                        let rest = src.get(self.index + 2..).unwrap_or("");
+                        self.index += 2 + rest.find("*/").map_or(rest.len(), |at| at + 2);
+                        continue;
+                    }
+                    _ => {}
+                },
+            }
+            self.index += 1;
+        }
+        self.done = true;
+        Some(src.get(self.start..).unwrap_or(""))
+    }
 }
 
 fn push(out: &mut ParsedCompound, op: SelectorOp, spec: Specificity) {
@@ -798,6 +859,7 @@ impl<'a> Parser<'a> {
         comb
     }
 
+    #[inline(never)]
     fn parse_complex(&mut self, relative: bool) -> R<CompiledSelector> {
         if self.depth > self.limits.max_selector_depth {
             return Err(TooDeep);
@@ -837,7 +899,7 @@ impl<'a> Parser<'a> {
             return Err(UnexpectedToken);
         }
         let (ops, specificity, pseudo_element) =
-            build_ops(compounds, combinators.as_slice(), leading);
+            build_ops(&mut compounds, combinators.as_slice(), leading);
         self.ops = self.ops.saturating_add(ops.len());
         if self.ops > self.limits.max_selector_ops {
             return Err(TooManyOps);

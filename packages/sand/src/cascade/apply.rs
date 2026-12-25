@@ -252,6 +252,7 @@ impl<'s> ApplyState<'s> {
         }
     }
 
+    #[inline(never)]
     fn intern_cold_prefix(&mut self, pool: &mut StylePool) {
         let grid = self.cold.grid.take();
         if let Some(grid) = grid {
@@ -269,6 +270,7 @@ impl<'s> ApplyState<'s> {
         }
     }
 
+    #[inline(never)]
     fn intern_cold_tail(&mut self, pool: &mut StylePool) {
         let rare = self.cold.rare.take();
         if let Some(rare) = rare {
@@ -281,26 +283,30 @@ impl<'s> ApplyState<'s> {
         self.cold.touched = false;
     }
 
-    fn finish(mut self, pool: &mut StylePool) -> StyleId {
+    fn finish(&mut self, pool: &mut StylePool) -> StyleId {
         self.pair_overflow_axes();
-        if self.cold.is_touched() {
+        let touched = self.cold.is_touched();
+        if touched {
             self.intern_cold_prefix(pool);
         }
-        let flex_or_grid_parent = matches!(
-            self.parent_box(pool).display,
-            DisplayMode::Flex
-                | DisplayMode::InlineFlex
-                | DisplayMode::Grid
-                | DisplayMode::InlineGrid
-        );
         let abs_or_float = matches!(
             self.box_style.position,
             PositionKind::Absolute | PositionKind::Fixed
         ) || self.box_style.float != FloatSide::None;
-        if flex_or_grid_parent || abs_or_float {
-            self.box_style.display = blockify_display(self.box_style.display);
+        let blockified = blockify_display(self.box_style.display);
+        if blockified != self.box_style.display
+            && (abs_or_float
+                || matches!(
+                    self.parent_box(pool).display,
+                    DisplayMode::Flex
+                        | DisplayMode::InlineFlex
+                        | DisplayMode::Grid
+                        | DisplayMode::InlineGrid
+                ))
+        {
+            self.box_style.display = blockified;
         }
-        if self.box_style.paint.0 != 0 || self.cold.is_touched() {
+        if self.box_style.paint.0 != 0 || touched {
             let (border_none, outline_none, outline_width) = {
                 let paint = self.paint_ref(pool);
                 let border_none = [
@@ -334,8 +340,7 @@ impl<'s> ApplyState<'s> {
             }
             // Inherited projections carry outline_width = 0.0, so untouched elements skip
             // cloning and interning PaintStyle here.
-            let outline_needs_zero =
-                self.cold.paint.is_some() || pool.paint(self.box_style.paint).outline_width != 0.0;
+            let outline_needs_zero = self.cold.paint.is_some() || outline_width != 0.0;
             if outline_needs_zero {
                 let new_outline = if outline_none {
                     0.0
@@ -358,7 +363,7 @@ impl<'s> ApplyState<'s> {
         if self.cold.is_touched() {
             self.intern_cold_tail(pool);
         }
-        pool.intern_box(self.box_style)
+        pool.intern_box_ref(&self.box_style)
     }
 }
 
@@ -406,7 +411,7 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
     {
         return state.finish(pool);
     }
-    let sorted = winners.len() <= 1 || winners.windows(2).all(|w| w[0].key <= w[1].key);
+    let sorted = winners.len() <= 1 || winners.is_sorted_by_key(|w| w.key);
     if !sorted {
         winners.sort_by_key(|w| w.key);
     }
@@ -444,6 +449,7 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
     state.finish(pool)
 }
 
+#[inline(never)]
 fn apply_resolved(
     state: &mut ApplyState,
     physical: PropertyId,
@@ -598,13 +604,7 @@ fn apply_winner<'a>(
             state.box_style.writing_mode,
             state.box_style.direction,
         );
-        let font_size = if is_early_prop(decl.property) {
-            state.parent_font_size(pool)
-        } else {
-            state.box_style.font_size
-        };
-        let ctx = state.eval_ctx(font_size, env);
-        if apply_compiled(state, physical, compiled, &ctx, env, pool) {
+        if apply_compiled(state, physical, compiled, env, pool) {
             return;
         }
     }
@@ -916,6 +916,7 @@ fn apply_early_font_size(
     true
 }
 
+#[inline(never)]
 fn apply_early_resolved(
     state: &mut ApplyState,
     prop: PropertyId,
@@ -970,12 +971,26 @@ fn scaled(value: f32, factor: f64) -> LengthPct {
     LengthPct::Px((f64::from(value) * factor) as f32)
 }
 
+fn compiled_ctx(
+    s: &ApplyState,
+    prop: PropertyId,
+    env: ResolveEnv,
+    pool: &StylePool,
+) -> EvalContext {
+    let font_size = if is_early_prop(prop) {
+        s.parent_font_size(pool)
+    } else {
+        s.box_style.font_size
+    };
+    s.eval_ctx(font_size, env)
+}
+
+#[inline(never)]
 fn apply_compiled(
     s: &mut ApplyState,
     prop: PropertyId,
     value: CompiledValue,
-    ctx: &EvalContext,
-    _env: ResolveEnv,
+    env: ResolveEnv,
     pool: &StylePool,
 ) -> bool {
     use CompiledValue::*;
@@ -985,26 +1000,19 @@ fn apply_compiled(
         EmptyContent => prop == PropertyId::Content && apply_compiled_content(s, "\"\"", pool),
         Color(rgba) => apply_compiled_color(s, prop, Some(rgba), pool),
         CurrentColor => apply_compiled_color(s, prop, Option::None, pool),
-        Px(v) => apply_compiled_length(s, prop, LengthPct::Px(v), ctx, pool),
-        Pct(v) => apply_compiled_length(s, prop, LengthPct::Pct(v), ctx, pool),
-        Em(v) => apply_compiled_length(s, prop, scaled(v, f64::from(ctx.font_size)), ctx, pool),
-        Rem(v) => {
-            apply_compiled_length(s, prop, scaled(v, f64::from(ctx.root_font_size)), ctx, pool)
+        Px(_) | Pct(_) | Em(_) | Rem(_) | Vw(_) | Vh(_) => {
+            let ctx = compiled_ctx(s, prop, env, pool);
+            let length = match value {
+                Px(v) => LengthPct::Px(v),
+                Pct(v) => LengthPct::Pct(v),
+                Em(v) => scaled(v, f64::from(ctx.font_size)),
+                Rem(v) => scaled(v, f64::from(ctx.root_font_size)),
+                Vw(v) => scaled(v, f64::from(ctx.viewport_width) / 100.0),
+                Vh(v) => scaled(v, f64::from(ctx.viewport_height) / 100.0),
+                _ => return false,
+            };
+            apply_compiled_length(s, prop, length, &ctx, pool)
         }
-        Vw(v) => apply_compiled_length(
-            s,
-            prop,
-            scaled(v, f64::from(ctx.viewport_width) / 100.0),
-            ctx,
-            pool,
-        ),
-        Vh(v) => apply_compiled_length(
-            s,
-            prop,
-            scaled(v, f64::from(ctx.viewport_height) / 100.0),
-            ctx,
-            pool,
-        ),
         Num(v) => apply_compiled_num(s, prop, v, pool),
         Int(v) => apply_compiled_int(s, prop, v, pool),
         Auto | Normal | MinContent | MaxContent | FitContent => {
@@ -1030,24 +1038,37 @@ fn apply_compiled(
         OverflowWrap(x) => set(&mut s.box_style.overflow_wrap, x),
         LineBreak(x) => set(&mut s.box_style.line_break, x),
         BorderStyle(x) => apply_compiled_border_style(s, prop, x, pool),
-        Visibility(x) => set(&mut s.paint_mut(pool).visibility, x),
-        BlendMode(x) => set(&mut s.paint_mut(pool).mix_blend_mode, x),
-        FlexDirection(x) => set(&mut s.rare_mut(pool).flex_direction, x),
-        FlexWrap(x) => set(&mut s.rare_mut(pool).flex_wrap, x),
+        Visibility(_) | BlendMode(_) | FlexDirection(_) | FlexWrap(_) | TableLayout(_)
+        | BorderCollapse(_) | CaptionSide(_) | ListStyle(_) | GridAutoFlow(_) => {
+            apply_compiled_rare(s, value, pool)
+        }
         Align(x) => apply_compiled_align(s, prop, x, pool),
-        TableLayout(x) => set(&mut s.rare_mut(pool).table_layout, x),
-        BorderCollapse(x) => set(&mut s.rare_mut(pool).border_collapse, x),
-        CaptionSide(x) => set(&mut s.rare_mut(pool).caption_side, x),
-        ListStyle(x) => set(&mut s.rare_mut(pool).list_style_type, x),
         FontStyle(x) => set(&mut s.box_style.font_style, x),
         FontFamily(x) => {
             s.box_style.font_family = FontFamilyId(0);
             set(&mut s.box_style.generic_family, x)
         }
-        GridAutoFlow(x) => set(&mut s.grid_mut(pool).auto_flow, x),
     }
 }
 
+#[inline(never)]
+fn apply_compiled_rare(s: &mut ApplyState, value: CompiledValue, pool: &StylePool) -> bool {
+    use CompiledValue::*;
+    match value {
+        Visibility(x) => set(&mut s.paint_mut(pool).visibility, x),
+        BlendMode(x) => set(&mut s.paint_mut(pool).mix_blend_mode, x),
+        FlexDirection(x) => set(&mut s.rare_mut(pool).flex_direction, x),
+        FlexWrap(x) => set(&mut s.rare_mut(pool).flex_wrap, x),
+        TableLayout(x) => set(&mut s.rare_mut(pool).table_layout, x),
+        BorderCollapse(x) => set(&mut s.rare_mut(pool).border_collapse, x),
+        CaptionSide(x) => set(&mut s.rare_mut(pool).caption_side, x),
+        ListStyle(x) => set(&mut s.rare_mut(pool).list_style_type, x),
+        GridAutoFlow(x) => set(&mut s.grid_mut(pool).auto_flow, x),
+        _ => false,
+    }
+}
+
+#[inline(never)]
 fn apply_compiled_none(s: &mut ApplyState, prop: PropertyId, pool: &StylePool) -> bool {
     use PropertyId::*;
     match prop {
@@ -1093,6 +1114,8 @@ fn apply_compiled_none(s: &mut ApplyState, prop: PropertyId, pool: &StylePool) -
     }
 }
 
+#[cold]
+#[inline(never)]
 fn clear_effects(
     s: &mut ApplyState,
     pool: &StylePool,
@@ -1106,11 +1129,13 @@ fn clear_effects(
     true
 }
 
+#[inline(never)]
 fn apply_compiled_content(s: &mut ApplyState, text: &str, pool: &StylePool) -> bool {
     s.cssom_extra_mut(pool).content = Some(text.to_owned());
     true
 }
 
+#[inline(never)]
 fn apply_compiled_color(
     s: &mut ApplyState,
     prop: PropertyId,
@@ -1143,6 +1168,7 @@ fn apply_compiled_color(
     }
 }
 
+#[inline(never)]
 fn apply_compiled_border_style(
     s: &mut ApplyState,
     prop: PropertyId,
@@ -1162,6 +1188,8 @@ fn apply_compiled_border_style(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn apply_compiled_align(
     s: &mut ApplyState,
     prop: PropertyId,
@@ -1180,6 +1208,7 @@ fn apply_compiled_align(
     }
 }
 
+#[inline(never)]
 fn apply_compiled_num(s: &mut ApplyState, prop: PropertyId, value: f32, pool: &StylePool) -> bool {
     use PropertyId::*;
     match prop {
@@ -1193,6 +1222,7 @@ fn apply_compiled_num(s: &mut ApplyState, prop: PropertyId, value: f32, pool: &S
     }
 }
 
+#[inline(never)]
 fn apply_compiled_int(s: &mut ApplyState, prop: PropertyId, value: i32, pool: &StylePool) -> bool {
     use PropertyId::*;
     match prop {
@@ -1222,6 +1252,7 @@ fn apply_compiled_int(s: &mut ApplyState, prop: PropertyId, value: i32, pool: &S
     }
 }
 
+#[inline(never)]
 fn apply_compiled_keyword(
     s: &mut ApplyState,
     prop: PropertyId,
@@ -1251,6 +1282,7 @@ fn apply_compiled_keyword(
     }
 }
 
+#[inline(never)]
 fn apply_compiled_length(
     s: &mut ApplyState,
     prop: PropertyId,
@@ -1297,6 +1329,7 @@ fn length_auto(length: LengthPct) -> LengthPctAuto {
     }
 }
 
+#[inline(never)]
 fn set_length_auto(
     s: &mut ApplyState,
     prop: PropertyId,
@@ -1325,6 +1358,7 @@ fn set_length_auto(
     }
 }
 
+#[inline(never)]
 fn set_length_pct(
     s: &mut ApplyState,
     prop: PropertyId,

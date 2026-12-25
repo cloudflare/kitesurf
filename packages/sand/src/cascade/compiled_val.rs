@@ -74,12 +74,14 @@ pub enum CompiledValue {
 macro_rules! keyword_props {
     ($(($($prop:pat_param)|+) $ty:ident, $variant:ident, $table:ident : $($kw:ident)* ;)*) => {
         $(
-            const $table: &[$ty] = &[$(crate::computed::$ty::$kw),*];
+            const $table: &[(&str, $ty)] = &[$(
+                (crate::computed::$ty::$kw.as_str(), crate::computed::$ty::$kw)
+            ),*];
         )*
         fn compile_keyword_table(prop: PropertyId, lower: &str) -> CompiledValue {
             use PropertyId::*;
             let found = match prop {
-                $($($prop)|+ => lookup_keyword(lower, $table, crate::computed::$ty::as_str)
+                $($($prop)|+ => lookup_keyword(lower, $table)
                     .map(CompiledValue::$variant),)*
                 _ => None,
             };
@@ -136,16 +138,6 @@ keyword_props! {
     (FontFamily) GenericFamily, FontFamily, FONT_FAMILY_KEYWORDS: Serif SansSerif Monospace
         Cursive Fantasy SystemUi;
 }
-
-type LengthCtor = fn(f32) -> CompiledValue;
-const LENGTH_UNITS: [(&str, LengthCtor); 6] = [
-    ("px", CompiledValue::Px),
-    ("%", CompiledValue::Pct),
-    ("rem", CompiledValue::Rem),
-    ("em", CompiledValue::Em),
-    ("vw", CompiledValue::Vw),
-    ("vh", CompiledValue::Vh),
-];
 
 /// Compile with an ASCII-lowercased view: already-lowercase values pass
 /// straight through, otherwise a 64-byte stack buffer avoids allocation and
@@ -322,6 +314,21 @@ fn compile_positive_int(text: &str, max: u32) -> CompiledValue {
 }
 
 fn parse_finite_f32(text: &str) -> Option<f32> {
+    let bytes = text.as_bytes();
+    if !bytes.is_empty() && bytes.len() <= 9 {
+        let mut value = 0u32;
+        let mut digits = true;
+        for &byte in bytes {
+            if !byte.is_ascii_digit() {
+                digits = false;
+                break;
+            }
+            value = value * 10 + u32::from(byte - b'0');
+        }
+        if digits {
+            return Some(value as f32);
+        }
+    }
     let value = text.parse::<f32>().ok()?;
     value.is_finite().then_some(value)
 }
@@ -373,22 +380,58 @@ fn parse_simple_length(text: &str) -> Option<CompiledValue> {
     if text == "0" {
         return Some(CompiledValue::Px(0.0));
     }
-    let (suffix, make) = LENGTH_UNITS.iter().find(|(suffix, _)| {
-        text.len() > suffix.len()
-            && text
-                .as_bytes()
-                .get(text.len() - suffix.len()..)
-                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix.as_bytes()))
-    })?;
-    let number = text.get(..text.len() - suffix.len())?.parse::<f32>().ok()?;
+    let bytes = text.as_bytes();
+    let last = *bytes.last()?;
+    let suffix: &str = match last {
+        b'x' | b'X' => "px",
+        b'%' => "%",
+        b'm' | b'M' => {
+            let len = bytes.len();
+            let rem = len > 3
+                && bytes
+                    .get(len - 3..)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(b"rem"));
+            if rem {
+                "rem"
+            } else {
+                "em"
+            }
+        }
+        b'w' | b'W' => "vw",
+        b'h' | b'H' => "vh",
+        _ => return None,
+    };
+    let split = text.len().checked_sub(suffix.len())?;
+    if !bytes
+        .get(split..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix.as_bytes()))
+    {
+        return None;
+    }
+    let number = text.get(..split)?.parse::<f32>().ok()?;
     if !number.is_finite() {
         return None;
     }
-    Some(make(number))
+    Some(match suffix {
+        "px" => CompiledValue::Px(number),
+        "%" => CompiledValue::Pct(number),
+        "rem" => CompiledValue::Rem(number),
+        "em" => CompiledValue::Em(number),
+        "vw" => CompiledValue::Vw(number),
+        _ => CompiledValue::Vh(number),
+    })
 }
 
-fn lookup_keyword<T: Copy>(text: &str, table: &[T], as_str: fn(T) -> &'static str) -> Option<T> {
-    table.iter().copied().find(|value| as_str(*value) == text)
+fn lookup_keyword<T: Copy>(text: &str, table: &[(&str, T)]) -> Option<T> {
+    let bytes = text.as_bytes();
+    let first = *bytes.first()?;
+    table
+        .iter()
+        .find(|(name, _)| {
+            let name = name.as_bytes();
+            name.len() == bytes.len() && name.first() == Some(&first) && name == bytes
+        })
+        .map(|(_, value)| *value)
 }
 
 fn compile_keyword(prop: PropertyId, lower: &str) -> CompiledValue {

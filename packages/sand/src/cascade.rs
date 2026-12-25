@@ -66,7 +66,7 @@ impl DocumentStyles {
         env: ResolveEnv,
         limits: &StyleLimits,
     ) -> usize {
-        let scope = index.feature_set.scope_for_class(class_name);
+        let scope = index.feature_set().scope_for_class(class_name);
         self.restyle_by_scope(dom, index, changed, env, limits, scope)
     }
 
@@ -79,7 +79,7 @@ impl DocumentStyles {
         env: ResolveEnv,
         limits: &StyleLimits,
     ) -> usize {
-        let scope = index.feature_set.scope_for_id(id_name);
+        let scope = index.feature_set().scope_for_id(id_name);
         self.restyle_by_scope(dom, index, changed, env, limits, scope)
     }
 
@@ -92,7 +92,7 @@ impl DocumentStyles {
         env: ResolveEnv,
         limits: &StyleLimits,
     ) -> usize {
-        let scope = index.feature_set.scope_for_attr(attr_name);
+        let scope = index.feature_set().scope_for_attr(attr_name);
         self.restyle_by_scope(dom, index, changed, env, limits, scope)
     }
 
@@ -106,11 +106,12 @@ impl DocumentStyles {
         scope: InvalidationScope,
     ) -> usize {
         let no_match = !scope.self_dirty && !scope.descendants && !scope.siblings;
-        if no_match && !index.feature_set.has_has {
+        let has_has = index.feature_set().has_has;
+        if no_match && !has_has {
             return 0;
         }
         let mut resolver = Resolver::new(dom, index, limits, env, dom.is_quirks_mode());
-        if index.feature_set.has_has {
+        if has_has {
             let root = dom.parent(changed).unwrap_or_else(|| dom.root());
             return resolver.restyle_from(root, self);
         }
@@ -392,6 +393,7 @@ struct Resolver<'a, D: DomView> {
     post_mask: usize,
     post_arena: Vec<(u32, u16)>,
     pseudo_cache: Box<[Option<PseudoMatchEntry>]>,
+    pseudo_mask: usize,
     pseudo_arena: Vec<(u32, u16)>,
     has_cache: FxHashMap<(u32, usize), bool>,
     inline_cache: FxHashMap<String, Vec<IndexedDecl>>,
@@ -425,27 +427,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         quirks: bool,
         presence: DocPresence,
     ) -> Self {
-        let node_count = dom.node_count();
-        let share_cap = if node_count < 512 {
-            64
-        } else if node_count >= 4096 {
-            2048
-        } else {
-            1024
-        };
-        let equiv_cap = if node_count >= 4096 {
-            2048
-        } else if node_count >= 1024 {
-            1024
-        } else {
-            256
-        };
-        let post_cap = match node_count {
-            0..512 => 128,
-            512..2048 => 512,
-            2048..8192 => 1024,
-            _ => 2048,
-        };
+        let caps = cache_caps(dom.node_count(), index.has_pseudo_rules);
         Self {
             dom,
             index,
@@ -462,14 +444,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
             scratch_shorthand: Vec::new(),
             tag_buf: String::new(),
             hints: Vec::new(),
-            equiv_cache: vec![None; equiv_cap].into_boxed_slice(),
+            equiv_cache: vec![None; caps.equiv].into_boxed_slice(),
             cold_apply: Box::default(),
-            share_cache: vec![None; share_cap].into_boxed_slice(),
-            share_mask: share_cap - 1,
-            post_cache: vec![None; post_cap].into_boxed_slice(),
-            post_mask: post_cap - 1,
+            share_cache: vec![None; caps.share].into_boxed_slice(),
+            share_mask: caps.share - 1,
+            post_cache: vec![None; caps.post].into_boxed_slice(),
+            post_mask: caps.post - 1,
             post_arena: Vec::new(),
-            pseudo_cache: vec![None; PSEUDO_CACHE_SLOTS].into_boxed_slice(),
+            pseudo_cache: vec![None; caps.pseudo].into_boxed_slice(),
+            pseudo_mask: caps.pseudo.saturating_sub(1),
             pseudo_arena: Vec::new(),
             has_cache: FxHashMap::default(),
             inline_cache: FxHashMap::default(),
@@ -767,7 +750,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
     ) -> (StyleId, u32) {
         self.hints.clear();
         if flags.has_hints {
-            collect_presentational_hints_into(self.dom, node, &mut self.hints);
+            self.collect_hints(node);
         }
         let style = self.resolve_uncached(
             node,
@@ -778,11 +761,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
             &mut styles.pool,
         );
         if flags.is_document_root {
-            self.env.root_font_size = styles.pool.get(style).font_size;
-            self.post_cache.fill(None);
-            self.pseudo_cache.fill(None);
+            self.reset_root_caches(styles, style);
         }
-        self.resolve_pseudo_styles(node, filter, style, styles, key.state);
+        if self.index.has_pseudo_rules {
+            self.resolve_pseudo_styles(node, filter, style, styles, key.state);
+        }
         let my_equiv = if !flags.has_children {
             0
         } else if flags.equiv_shareable {
@@ -798,25 +781,61 @@ impl<'a, D: DomView> Resolver<'a, D> {
             self.alloc_equiv()
         };
         if flags.shareable {
-            let entry = ShareEntry {
-                parent_equiv: key.parent_equiv,
-                parent_style: key.parent_style,
-                state: key.state,
-                fingerprint: key.fingerprint,
-                inline_hash: key.inline_hash,
-                attr_hash: key.attr_hash,
-                pos_bits: key.pos_bits,
-                node,
-                style,
-                equiv_id: my_equiv,
-                before: styles.pseudo_style_for(node.as_usize(), PseudoElement::Before),
-                after: styles.pseudo_style_for(node.as_usize(), PseudoElement::After),
-                marker: styles.pseudo_style_for(node.as_usize(), PseudoElement::Marker),
-            };
-            let slot = share_slot(key) & self.share_mask;
-            self.store_share(slot, entry);
+            self.store_miss_share(node, &key, styles, style, my_equiv);
         }
         (style, my_equiv)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_hints(&mut self, node: NodeId) {
+        collect_presentational_hints_into(self.dom, node, &mut self.hints);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reset_root_caches(&mut self, styles: &DocumentStyles, style: StyleId) {
+        self.env.root_font_size = styles.pool.get(style).font_size;
+        self.post_cache.fill(None);
+        self.pseudo_cache.fill(None);
+    }
+
+    #[inline(never)]
+    fn store_miss_share(
+        &mut self,
+        node: NodeId,
+        key: &ShareKey,
+        styles: &DocumentStyles,
+        style: StyleId,
+        equiv_id: u32,
+    ) {
+        let pseudos = if styles.pseudo_styles.is_empty() {
+            (None, None, None)
+        } else {
+            let idx = node.as_usize();
+            (
+                styles.pseudo_style_for(idx, PseudoElement::Before),
+                styles.pseudo_style_for(idx, PseudoElement::After),
+                styles.pseudo_style_for(idx, PseudoElement::Marker),
+            )
+        };
+        let entry = ShareEntry {
+            parent_equiv: key.parent_equiv,
+            parent_style: key.parent_style,
+            state: key.state,
+            fingerprint: key.fingerprint,
+            inline_hash: key.inline_hash,
+            attr_hash: key.attr_hash,
+            pos_bits: key.pos_bits,
+            node,
+            style,
+            equiv_id,
+            before: pseudos.0,
+            after: pseudos.1,
+            marker: pseudos.2,
+        };
+        let slot = share_slot(*key) & self.share_mask;
+        self.store_share(slot, entry);
     }
 
     fn sib_structural(&self, sib_bloom: AncestorFilter) -> bool {
@@ -919,6 +938,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         u8::from(first) | (u8::from(last) << 1) | (u8::from(empty) << 2)
     }
 
+    #[inline(never)]
     fn lookup_share(&mut self, slot: usize, key: ShareKey, node: NodeId) -> Option<ShareEntry> {
         for candidate in [slot, slot ^ 1] {
             let Some(entry) = self.share_cache.get(candidate).copied().flatten() else {
@@ -973,6 +993,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         id
     }
 
+    #[inline(never)]
     fn equiv_for(
         &mut self,
         node: NodeId,
@@ -1141,6 +1162,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             .is_none_or(|bloom| bloom.matches_mask(rule.selector.doc_bloom_mask))
     }
 
+    #[inline(never)]
     fn resolve_uncached(
         &mut self,
         node: NodeId,
@@ -1166,7 +1188,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let candidate_count = self.candidates.len();
         let mut pos = 0;
         while pos < candidate_count {
-            let idx = self.candidates[pos];
+            let Some(&idx) = self.candidates.get(pos) else {
+                break;
+            };
             pos += 1;
             let Some(rule) = index.rules.get(idx as usize) else {
                 continue;
@@ -1196,7 +1220,36 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 return style;
             }
         }
-        for &(idx, _) in &matched {
+        let resolved = self.resolve_matched(node, parent_style, &matched, pool);
+        if post_cacheable && self.post_arena.len() + matched.len() <= ARENA_CAP {
+            let match_start = self.post_arena.len() as u32;
+            self.post_arena.extend_from_slice(&matched);
+            if let Some(slot) = self.post_cache.get_mut(post_slot) {
+                *slot = Some(PostMatchEntry {
+                    hash: post_hash,
+                    parent_style,
+                    inline_hash,
+                    node,
+                    match_start,
+                    match_len: matched.len() as u16,
+                    style: resolved,
+                });
+            }
+        }
+        resolved
+    }
+
+    #[inline(never)]
+    fn resolve_matched(
+        &mut self,
+        node: NodeId,
+        parent_style: StyleId,
+        matched: &[(u32, u16)],
+        pool: &mut StylePool,
+    ) -> StyleId {
+        let index = self.index;
+        let dom = self.dom;
+        for &(idx, _) in matched {
             self.ensure_rule_decls(idx as usize);
         }
         let (env, limits) = (self.env, self.limits);
@@ -1211,7 +1264,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let mut winners: Winners<'_> = SmallVec::new();
         let lazy_decls: &[IndexedDecl] = &self.lazy_decls;
         let lazy_ranges: &[(u32, u32)] = &self.lazy_ranges;
-        for &(idx, hops) in &matched {
+        for &(idx, hops) in matched {
             let Some(rule) = index.rules.get(idx as usize) else {
                 continue;
             };
@@ -1249,24 +1302,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if self.expanded.capacity() > 256 {
             self.expanded = Vec::new();
         }
-        if post_cacheable && self.post_arena.len() + matched.len() <= ARENA_CAP {
-            let match_start = self.post_arena.len() as u32;
-            self.post_arena.extend_from_slice(&matched);
-            if let Some(slot) = self.post_cache.get_mut(post_slot) {
-                *slot = Some(PostMatchEntry {
-                    hash: post_hash,
-                    parent_style,
-                    inline_hash,
-                    node,
-                    match_start,
-                    match_len: matched.len() as u16,
-                    style: resolved,
-                });
-            }
-        }
         resolved
     }
 
+    #[inline(never)]
     fn lookup_post_match(
         &self,
         hash: u32,
@@ -1300,6 +1339,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         self.match_rule_selector(node, rule, filter)
     }
 
+    #[inline(never)]
     fn match_rule_selector(
         &mut self,
         node: NodeId,
@@ -1365,6 +1405,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         eval_compiled_container_query(query, &[metrics], &lookup, self.limits)
     }
 
+    #[inline(never)]
     fn resolve_pseudo_styles(
         &mut self,
         node: NodeId,
@@ -1403,6 +1444,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
     }
 
+    #[inline(never)]
     fn gather_pseudo_candidates(
         &mut self,
         slot: usize,
@@ -1435,6 +1477,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         })
     }
 
+    #[inline(never)]
     fn resolve_pseudo_style(
         &mut self,
         node: NodeId,
@@ -1450,7 +1493,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let candidate_count = self.pseudo_candidates.len();
         let mut pos = 0;
         while pos < candidate_count {
-            let idx = self.pseudo_candidates[pos];
+            let Some(&idx) = self.pseudo_candidates.get(pos) else {
+                break;
+            };
             pos += 1;
             let Some(rule) = index.rules.get(idx as usize) else {
                 continue;
@@ -1528,7 +1573,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         styles
             .pseudo_styles
             .insert((node.as_usize() as u32, pseudo), pseudo_id);
-        let cache_slot = (pseudo_hash as usize) & (PSEUDO_CACHE_SLOTS - 1);
+        let cache_slot = (pseudo_hash as usize) & self.pseudo_mask;
         if let Ok(match_len) = u16::try_from(matched.len()) {
             if self.pseudo_arena.len() + matched.len() <= ARENA_CAP {
                 let match_start = self.pseudo_arena.len() as u32;
@@ -1554,7 +1599,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         pseudo: u8,
         matched: &[(u32, u16)],
     ) -> Option<StyleId> {
-        let slot = (hash as usize) & (PSEUDO_CACHE_SLOTS - 1);
+        let slot = (hash as usize) & self.pseudo_mask;
         let entry = self.pseudo_cache.get(slot)?.as_ref()?;
         let start = entry.match_start as usize;
         let end = start + usize::from(entry.match_len);
@@ -1571,6 +1616,51 @@ type Winners<'a> = SmallVec<[WinnerDecl<'a>; 16]>;
 
 const PSEUDO_CACHE_SLOTS: usize = 128;
 const ARENA_CAP: usize = 32_768;
+
+struct CacheCaps {
+    share: usize,
+    equiv: usize,
+    post: usize,
+    pseudo: usize,
+}
+
+fn cache_caps(node_count: usize, has_pseudo_rules: bool) -> CacheCaps {
+    let share = match node_count {
+        0..64 => 16,
+        64..256 => 32,
+        256..512 => 64,
+        512..4096 => 1024,
+        _ => 2048,
+    };
+    let equiv = match node_count {
+        0..64 => 32,
+        64..256 => 128,
+        256..1024 => 256,
+        1024..4096 => 1024,
+        _ => 2048,
+    };
+    let post = match node_count {
+        0..64 => 32,
+        64..256 => 64,
+        256..512 => 128,
+        512..2048 => 512,
+        2048..8192 => 1024,
+        _ => 2048,
+    };
+    let pseudo = if !has_pseudo_rules {
+        0
+    } else if node_count < 256 {
+        32
+    } else {
+        PSEUDO_CACHE_SLOTS
+    };
+    CacheCaps {
+        share,
+        equiv,
+        post,
+        pseudo,
+    }
+}
 
 fn matched_hash(seed: u64, matched: &[(u32, u16)]) -> u64 {
     let mut hash = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -1642,6 +1732,7 @@ fn inline_decls<'c>(
     cache.get(style_text).map_or(&[], Vec::as_slice)
 }
 
+#[inline(never)]
 fn apply_shared_pseudos(
     styles: &mut DocumentStyles,
     node: NodeId,
@@ -1919,6 +2010,7 @@ fn is_table_element<D: DomView>(dom: &D, node: NodeId) -> bool {
         .is_some_and(|tag| tag.eq_ignore_ascii_case("table"))
 }
 
+#[inline(never)]
 fn scan_node_attrs<D: DomView>(
     dom: &D,
     index: &RuleIndex,

@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -258,7 +259,8 @@ pub struct RuleIndex {
     pub scopes: Vec<ScopeDef>,
     pub has_structural_rules: bool,
     pub has_attr_rules: bool,
-    pub feature_set: RuleFeatureSet,
+    feature_set: OnceCell<RuleFeatureSet>,
+    feature_set_enabled: bool,
     pub properties: PropertyRegistry,
     pub referenced_attrs: FxHashSet<String>,
     pub value_referenced_attrs: FxHashSet<AtomId>,
@@ -470,8 +472,21 @@ impl RuleIndex {
         matches_selector_list(dom, node, &matcher.complex, &ctx).is_some()
     }
 
+    /// Invalidation feature set, collected lazily on the first post-load mutation.
+    pub fn feature_set(&self) -> &RuleFeatureSet {
+        self.feature_set.get_or_init(|| self.collect_feature_set())
+    }
+
+    fn collect_feature_set(&self) -> RuleFeatureSet {
+        let mut set = RuleFeatureSet::default();
+        if self.feature_set_enabled {
+            set.collect_selectors(self.rules.iter().map(|rule| &rule.selector));
+        }
+        set
+    }
+
     pub fn release_invalidation(&mut self) {
-        self.feature_set = RuleFeatureSet::default();
+        self.feature_set = OnceCell::from(RuleFeatureSet::default());
     }
 
     /// Whether any registered `@property` opts out of inheritance.
@@ -563,7 +578,7 @@ pub fn build_rule_index_with_presence<M: MediaEnv>(
     limits: &StyleLimits,
     presence: Option<&DocPresence>,
 ) -> RuleIndex {
-    let mut builder = Box::new(Builder {
+    let mut builder = Builder {
         media,
         limits,
         presence,
@@ -575,7 +590,7 @@ pub fn build_rule_index_with_presence<M: MediaEnv>(
         source_order: 0,
         scratch_shorthand: Vec::new(),
         sel_scratch: String::new(),
-    });
+    };
     builder.add_sheet(ua_css, Origin::UserAgent);
     builder.layers.clear();
     for sheet in author_sheets {
@@ -890,20 +905,25 @@ impl<M: MediaEnv> Builder<'_, M> {
         src: &str,
         ctx: &RuleCtx<'_>,
     ) {
-        let name = lower_at_name(name.slice(src));
+        let name = name.slice(src).trim_ascii().trim_start_matches('@');
         let prelude = prelude.slice(src).trim_ascii();
-        let child = match name.as_str() {
-            "media" | "supports" => return self.add_fast_children(nested, src, ctx),
-            "layer" => self.enter_layer(prelude, block.is_some(), ctx),
-            "container" => match self.container_ctx(prelude, ctx) {
+        if name.eq_ignore_ascii_case("media") || name.eq_ignore_ascii_case("supports") {
+            return self.add_fast_children(nested, src, ctx);
+        }
+        let child = if name.eq_ignore_ascii_case("layer") {
+            self.enter_layer(prelude, block.is_some(), ctx)
+        } else if name.eq_ignore_ascii_case("container") {
+            match self.container_ctx(prelude, ctx) {
                 Some(child) => Some(child),
                 None => return,
-            },
-            "scope" => match self.scope_ctx(prelude, ctx) {
+            }
+        } else if name.eq_ignore_ascii_case("scope") {
+            match self.scope_ctx(prelude, ctx) {
                 Some(child) => Some(child),
                 None => return,
-            },
-            _ => return,
+            }
+        } else {
+            return;
         };
         match child {
             Some(child) => self.add_fast_children(nested, src, &child),
@@ -976,6 +996,7 @@ impl<M: MediaEnv> Builder<'_, M> {
         };
         let mut selectors = list.selectors;
         selectors.retain(keep_supported_pseudo);
+        self.retain_present(&mut selectors);
         if !selectors.is_empty() && rule.decl_len > 0 {
             let start = self.index.decls.len() as u32;
             let lo = rule.decl_start as usize;
@@ -1257,12 +1278,11 @@ impl<M: MediaEnv> Builder<'_, M> {
     fn push_rules(
         &mut self,
         ctx: &RuleCtx<'_>,
-        mut list: Vec<CompiledSelector>,
+        list: Vec<CompiledSelector>,
         range: (u32, u32),
         has_content_decl: bool,
         raw_decl: Option<(u16, u32, u32)>,
     ) {
-        self.retain_present(&mut list);
         if list.is_empty() {
             return;
         }
@@ -1296,9 +1316,6 @@ impl<M: MediaEnv> Builder<'_, M> {
 
     fn bucket(&mut self, rule: IndexedRule) {
         let idx = self.index.rules.len() as u32;
-        if self.presence.is_none() {
-            self.index.feature_set.collect_selector(&rule.selector);
-        }
         let features = &rule.selector.features;
         let has_attrs = !features.attrs.is_empty();
         self.index.has_structural_rules |= features.uses_structural || features.uses_has;
@@ -1745,6 +1762,7 @@ impl<M: MediaEnv> Builder<'_, M> {
         index.pseudo_buckets = [before.finish(), after.finish(), marker.finish()];
         index.has_pseudo_rules = index.pseudo_buckets.iter().any(|bucket| !bucket.is_empty());
         index.has_unscoped_structural = index.has_unscoped_nth_or_sib;
+        index.feature_set_enabled = self.presence.is_none();
         index
     }
 }
@@ -2206,17 +2224,17 @@ mod tests {
             &DefaultMediaEnv::default(),
             &StyleLimits::default(),
         );
-        let open = index.feature_set.scope_for_class("open");
+        let open = index.feature_set().scope_for_class("open");
         assert!(open.descendants);
         assert_eq!(
-            index.feature_set.scope_for_class("missing"),
+            index.feature_set().scope_for_class("missing"),
             crate::selectors::InvalidationScope::default()
         );
         let accent = index.properties.get("--accent");
         assert!(accent.is_some());
         assert!(!index.properties.is_empty());
         index.release_invalidation();
-        assert!(!index.feature_set.scope_for_class("open").descendants);
+        assert!(!index.feature_set().scope_for_class("open").descendants);
     }
 
     #[test]

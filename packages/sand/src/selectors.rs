@@ -271,7 +271,22 @@ fn doc_bloom_hash64(s: &str) -> u64 {
 fn insert_presence(bloom: &mut AncestorFilter, doc_bloom: &mut DocBloom, s: &str) {
     let mut hash32 = FNV_OFFSET_BASIS;
     let mut hash64 = DOC_BLOOM_OFFSET_BASIS;
-    for &byte in s.as_bytes() {
+    // One bounds-checked 4-byte load per word replaces a check per byte.
+    let bytes = s.as_bytes();
+    let mut chunks = bytes.chunks_exact(4);
+    for chunk in &mut chunks {
+        let Ok(word) = <[u8; 4]>::try_from(chunk) else {
+            break;
+        };
+        let mut word = u32::from_le_bytes(word);
+        for _ in 0..4 {
+            let lower = (word as u8).to_ascii_lowercase();
+            hash32 = (hash32 ^ u32::from(lower)).wrapping_mul(FNV_PRIME);
+            hash64 = (hash64 ^ u64::from(lower)).wrapping_mul(DOC_BLOOM_PRIME);
+            word >>= 8;
+        }
+    }
+    for &byte in chunks.remainder() {
         let lower = byte.to_ascii_lowercase();
         hash32 = (hash32 ^ u32::from(lower)).wrapping_mul(FNV_PRIME);
         hash64 = (hash64 ^ u64::from(lower)).wrapping_mul(DOC_BLOOM_PRIME);

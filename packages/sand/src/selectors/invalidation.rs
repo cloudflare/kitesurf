@@ -84,14 +84,39 @@ struct FeatureNames<'a> {
     attrs: Vec<&'a str>,
 }
 
+impl FeatureNames<'_> {
+    fn clear(&mut self) {
+        self.classes.clear();
+        self.ids.clear();
+        self.tags.clear();
+        self.attrs.clear();
+    }
+}
+
 impl RuleFeatureSet {
     pub fn collect_selector(&mut self, sel: &CompiledSelector) {
         let mut names = FeatureNames::default();
-        collect_selector_names(&sel.ops, &mut names);
+        self.collect_one(sel, &mut names);
+    }
+
+    /// Collect many selectors while reusing one name scratch across all of them.
+    pub fn collect_selectors<'a, I>(&mut self, selectors: I)
+    where
+        I: IntoIterator<Item = &'a CompiledSelector>,
+    {
+        let mut names = FeatureNames::default();
+        for sel in selectors {
+            names.clear();
+            self.collect_one(sel, &mut names);
+        }
+    }
+
+    fn collect_one<'a>(&mut self, sel: &'a CompiledSelector, names: &mut FeatureNames<'a>) {
+        collect_selector_names(&sel.ops, names);
         self.state_mask = self.state_mask.union(sel.features.states);
         self.has_structural |= sel.features.uses_structural;
         self.has_has |= sel.features.uses_has;
-        self.collect_ops(&sel.ops, Relation::SelfNode, &names);
+        self.collect_ops(&sel.ops, Relation::SelfNode, names);
     }
 
     pub fn invalidation_for_class(&self, class: &str) -> Option<&InvalidationSet> {

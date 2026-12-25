@@ -447,9 +447,14 @@ fn box4<'a>(tokens: &[&'a str]) -> Option<[&'a str; 4]> {
     Some(values)
 }
 
+#[inline(never)]
 fn box_sides(tokens: &[&str], props: [PropertyId; 4], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let values = box4(tokens)?;
-    out.extend(props.into_iter().zip(values).map(|(p, v)| decl(p, v)));
+    out.reserve(4);
+    out.push(decl(props[0], values[0]));
+    out.push(decl(props[1], values[1]));
+    out.push(decl(props[2], values[2]));
+    out.push(decl(props[3], values[3]));
     Some(())
 }
 
@@ -1048,6 +1053,7 @@ fn expand_flex_flow(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> 
     Some(())
 }
 
+#[inline(never)]
 fn expand_gap(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let (row, column) = match tokens {
         [a] => (*a, *a),
@@ -1058,6 +1064,7 @@ fn expand_gap(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     Some(())
 }
 
+#[inline(never)]
 fn expand_overflow(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     const KEYWORDS: &[&str] = &["visible", "hidden", "clip", "scroll", "auto"];
     let (x, y) = match tokens {
@@ -1094,7 +1101,24 @@ fn is_alignment_prefix(tok: &str, next: &str) -> bool {
         || (keyword_in(tok, &["first", "last"]) && next.eq_ignore_ascii_case("baseline"))
 }
 
+#[inline(never)]
 fn expand_place_align(
+    tokens: &[&str],
+    align: PropertyId,
+    justify: PropertyId,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let (a, j) = match tokens {
+        [only] => (*only, *only),
+        [first, second] if !is_alignment_prefix(first, second) => (*first, *second),
+        _ => return expand_place_align_pairs(tokens, align, justify, out),
+    };
+    out.extend([decl(align, a), decl(justify, j)]);
+    Some(())
+}
+
+#[inline(never)]
+fn expand_place_align_pairs(
     tokens: &[&str],
     align: PropertyId,
     justify: PropertyId,
