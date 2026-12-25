@@ -18,7 +18,6 @@ use crate::compiler::bytecode::*;
 use crate::compiler::bytecode::entry;
 use crate::compiler::scope::analysis::Facts;
 use crate::compiler::scope::{Binding, BindingKind, ScopeFrame, UpvalueCache};
-use crate::compiler::verify::verify_chunk_inner;
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
 use crate::heap::Heap;
@@ -930,83 +929,5 @@ impl<'a> Compiler<'a> {
             frame.push_binding(binding);
         }
         Ok(())
-    }
-
-    /// Compiles a script body starting from a global/root chunk.
-    #[optimize(size)]
-    pub(crate) fn finalize_current(&mut self) -> Result<ChunkId, JsError> {
-        let mut f = self.funcs.pop().ok_or_else(|| {
-            JsError::new(ErrorKind::InternalError, "missing active compiler frame")
-        })?;
-        self.snapshot_cache.truncate(self.funcs.len());
-        crate::compiler::resolve_jumps(&mut f)?;
-        let max_regs = f.max_regs.max(1);
-        let mut handlers = Vec::with_capacity(f.handlers_pending.len());
-        for pending in &f.handlers_pending {
-            let try_start = crate::compiler::label_pos(&f, pending.try_start)? as u32;
-            let try_end = crate::compiler::label_pos(&f, pending.try_end)? as u32;
-            let handler_pc = crate::compiler::label_pos(&f, pending.handler)? as u32;
-            handlers.push(ExceptionHandler {
-                try_start,
-                try_end,
-                handler_pc,
-                catch_reg: pending.catch_reg,
-                is_finally: pending.is_finally,
-            });
-        }
-        let body_start = match f.body_label {
-            Some(label) => crate::compiler::label_pos(&f, label)? as u32,
-            None => 0,
-        };
-        let finished = self.buffers.finish(&mut f);
-        let consts = core::mem::take(&mut f.consts);
-        let chunk_atoms = core::mem::take(&mut f.chunk_atoms);
-        let upvalues = core::mem::take(&mut f.upvalues);
-        let child_chunks = core::mem::take(&mut f.child_chunks);
-        let const_arrays = core::mem::take(&mut f.const_arrays);
-        let cold = ChunkBody::pack_cold(
-            chunk_atoms,
-            handlers.into_boxed_slice(),
-            child_chunks,
-            const_arrays.into_boxed_slice(),
-            finished.span_index,
-            body_start,
-        );
-        let mut body = ChunkBody {
-            name: f.name,
-            inferred_name: Atom::INVALID,
-            flags: ChunkFlags(f.flags),
-            param_count: f.param_count,
-            length: f.param_count,
-            max_regs,
-            code: finished.code,
-            consts,
-            ics: Box::default(),
-            ic_atoms: finished.ic_atoms,
-            pics: Box::default(),
-            upvalues,
-            spans: finished.spans,
-            source_span: f.source_span,
-            cold,
-            expected_slots: f.expected_slots,
-            ctor_samples: f.ctor_samples,
-        };
-        if f.steps_before_jump {
-            crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
-        }
-        verify_chunk_inner(&body)?;
-        debug_assert_eq!(entry::scan_code(&body.code), Some(f.scan_bits));
-        body.flags.0 |= entry::flags_from_scan(f.scan_bits);
-        let parent = f.parent;
-        let text_span = f.text_span;
-        if self.spare_funcs.len() < 2 && f.is_worth_keeping() {
-            f.clear_for_reuse();
-            if self.spare_funcs.capacity() == 0 {
-                self.spare_funcs.reserve_exact(2);
-            }
-            self.spare_funcs.push(f);
-        }
-        self.cur = parent.unwrap_or(0);
-        Ok(self.chunks.push_with_text(body, text_span))
     }
 }
