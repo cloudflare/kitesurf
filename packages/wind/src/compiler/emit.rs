@@ -284,6 +284,12 @@ pub(crate) struct Compiler<'a> {
     pub(crate) proposals: bool,
     pub(crate) lazy_plan: Option<Box<(usize, crate::compiler::lazy_store::LazyPlan)>>,
     pub(crate) pending_lazy_plan: Option<Box<crate::compiler::lazy_store::LazyPlan>>,
+    pub(crate) top_level_snapshot: Option<(
+        usize,
+        usize,
+        usize,
+        std::sync::Arc<crate::compiler::lazy::LazyCompilerSnapshot>,
+    )>,
     /// Facts about each function, computed at most once per source.
     pub(crate) facts: FxHashMap<FnId, Rc<Facts>>,
 }
@@ -332,6 +338,7 @@ impl<'a> Compiler<'a> {
             proposals: false,
             lazy_plan: None,
             pending_lazy_plan: None,
+            top_level_snapshot: None,
             facts: FxHashMap::default(),
         }
     }
