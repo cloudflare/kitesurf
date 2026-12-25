@@ -89,7 +89,7 @@ fn grid_intrinsic_in<'a, 's, 'f, 'c, 'd>(
     let boxes = layout.boxes;
     let id = layout.box_id(node)?;
     let style = boxes.style(id)?;
-    let mut kids = Vec::new();
+    let mut kids = Vec::with_capacity(boxes.children(id).count());
     let count = children(boxes, id, &mut kids)?;
     let mut grid = grids.pop().unwrap_or_default();
     let (result, failed) = {
@@ -264,7 +264,7 @@ fn grid_intrinsic<'a, 'r>(
     widths: &mut Widths,
 ) -> Option<(f32, f32)> {
     let boxes = sweep.islands.layout.boxes;
-    let mut kids = Vec::new();
+    let mut kids = Vec::with_capacity(boxes.children(child.id).count());
     let count = children(boxes, child.id, &mut kids)?;
     let mut grid = widths.grids.pop().unwrap_or_default();
     let result = {
