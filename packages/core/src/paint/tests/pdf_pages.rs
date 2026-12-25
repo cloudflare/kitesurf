@@ -141,6 +141,7 @@ fn drawn_on(html: &str, sizes: PageSizes) -> Vec<(u64, u32)> {
         let buffer = PdfPageBuffer {
             scene: &mut scene,
             out: &mut Vec::new(),
+            cache: None,
         };
         record_doc_pdf_page(&mut doc, page, &mut fonts, &mut images, &mut Vec::new(), buffer);
         (scene.glyph_count(), scene.fill_count())
