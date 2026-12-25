@@ -1501,6 +1501,8 @@ pub(super) struct Quick {
     piece_level: u8,
     piece_face: Option<(i32, f32)>,
     probe_breaks: Vec<BreakOpportunity>,
+    /// Results of non-ASCII boundary probes, so repeated ones skip ICU.
+    boundary_cache: FxHashMap<BoundaryKey, bool>,
     pub(super) items: Vec<QItem>,
     pub(super) rare: Vec<RareItem>,
     rare_para: bool,
@@ -1552,6 +1554,7 @@ impl Quick {
             piece_level: 0,
             piece_face: None,
             probe_breaks: Vec::new(),
+            boundary_cache: FxHashMap::default(),
             items: Vec::new(),
             rare: Vec::new(),
             rare_para: false,
@@ -3039,6 +3042,18 @@ fn prev_text_event<'a>(flow: &'a str, events: &[Event], before: usize) -> Option
     None
 }
 
+/// The most non-ASCII boundary probes kept in `Quick`, each one skipping an ICU call.
+const MAX_BOUNDARY_CACHE: usize = 256;
+
+/// A boundary probe and its line-breaking config, as the key of the boundary cache.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BoundaryKey {
+    probe: [u8; 16],
+    len: u8,
+    boundary: u8,
+    cfg: u32,
+}
+
 /// Whether a break is allowed at the end of `source`, as `boundary_break_after` finds it.
 pub(super) fn boundary_break(
     quick: &mut Quick,
@@ -3061,14 +3076,56 @@ pub(super) fn boundary_break(
     if next.is_empty() {
         return source.ends_with(' ');
     }
-    let prev = prev_text_event(flow, events, index);
+    let default_cfg = cfg.word_break != WordBreak::BreakAll
+        && cfg.line_break != LineBreakStrictnessMode::Anywhere
+        && cfg.white_space != WhiteSpaceMode::BreakSpaces;
+    let last = source.as_bytes()[source.len() - 1];
+    let next_bytes = next.as_bytes();
+    let first = next_bytes[0];
+    let second = next_bytes.get(1).copied();
+    if default_cfg
+        && last.is_ascii()
+        && first.is_ascii()
+        && second.is_none_or(|byte| byte.is_ascii())
+    {
+        let before = if source.len() >= 2 {
+            let byte = source.as_bytes()[source.len() - 2];
+            if !byte.is_ascii() {
+                return fallback_boundary_break(quick, flow, events, index, source, next, cfg);
+            }
+            byte
+        } else {
+            match prev_text_event(flow, events, index).and_then(|prev| prev.as_bytes().last()) {
+                Some(&byte) if byte.is_ascii() => byte,
+                Some(_) => {
+                    return fallback_boundary_break(quick, flow, events, index, source, next, cfg);
+                }
+                None => 0,
+            }
+        };
+        return ascii_break_between(before, last, first);
+    }
+    fallback_boundary_break(quick, flow, events, index, source, next, cfg)
+}
+
+/// A boundary break for a probe that holds non-ASCII text or a non-default config, cached.
+#[inline(never)]
+fn fallback_boundary_break(
+    quick: &mut Quick,
+    flow: &str,
+    events: &[Event],
+    index: usize,
+    source: &str,
+    next: &str,
+    cfg: LineBreakConfig,
+) -> bool {
     let mut buf = [0u8; 16];
     let mut len = 0usize;
     let mut tail = source.chars().rev();
     let last = tail.next();
     let previous = tail
         .next()
-        .or_else(|| prev.and_then(|p| p.chars().next_back()));
+        .or_else(|| prev_text_event(flow, events, index).and_then(|prev| prev.chars().next_back()));
     for ch in [previous, last].into_iter().flatten() {
         len += ch.encode_utf8(&mut buf[len..]).len();
     }
@@ -3078,32 +3135,39 @@ pub(super) fn boundary_break(
             len += ch.encode_utf8(&mut buf[len..]).len();
         }
     }
-    let probe = std::str::from_utf8(&buf[..len]).unwrap_or("");
-    if cfg.word_break != WordBreak::BreakAll
-        && cfg.line_break != LineBreakStrictnessMode::Anywhere
-        && cfg.white_space != WhiteSpaceMode::BreakSpaces
-        && probe.is_ascii()
-    {
-        return ascii_break_between(probe.as_bytes(), boundary);
+    let cfg_key = (cfg.word_break as u32)
+        | ((cfg.line_break as u32) << 8)
+        | ((cfg.white_space as u32) << 16)
+        | (u32::from(cfg.ja_zh_locale) << 24);
+    let key = BoundaryKey {
+        probe: buf,
+        len: len as u8,
+        boundary: boundary as u8,
+        cfg: cfg_key,
+    };
+    if let Some(&result) = quick.boundary_cache.get(&key) {
+        return result;
     }
+    let probe = std::str::from_utf8(&buf[..len]).unwrap_or("");
     quick.probe_breaks.clear();
     line_break_opportunities_configured(probe, probe.is_ascii(), cfg, &mut quick.probe_breaks);
-    quick
+    let result = quick
         .probe_breaks
         .iter()
-        .any(|item| item.byte_offset as usize == boundary && !item.mandatory && !item.soft_hyphen)
+        .any(|item| item.byte_offset as usize == boundary && !item.mandatory && !item.soft_hyphen);
+    if quick.boundary_cache.len() < MAX_BOUNDARY_CACHE {
+        quick.boundary_cache.insert(key, result);
+    }
+    result
 }
 
 /// Bytes that may break before an opening bracket, from `bidi_segment`'s ASCII table.
 const ASCII_BEFORE_OPEN: [u8; 19] = *b"!\"#%&)*+,.:;=>\\]|}~";
 
-/// Whether the ASCII line-break table allows a non-mandatory break between bytes[at - 1] and
-/// bytes[at]. Mirrors the ASCII rule of `bidi_segment` for the default line-breaking config.
-fn ascii_break_between(bytes: &[u8], at: usize) -> bool {
-    if at == 0 || at >= bytes.len() {
-        return false;
-    }
-    let (prev, next) = (bytes[at - 1], bytes[at]);
+/// Whether the ASCII line-break table allows a non-mandatory break between `prev` and `next`,
+/// with `before` the byte in front of `prev` (zero when there is none). Mirrors
+/// `bidi_segment`'s ASCII rule for the default line-breaking config.
+fn ascii_break_between(before: u8, prev: u8, next: u8) -> bool {
     if matches!(next, b' ' | b'\t' | b'\n' | b'\r') {
         return false;
     }
@@ -3111,7 +3175,6 @@ fn ascii_break_between(bytes: &[u8], at: usize) -> bool {
         return true;
     }
     if matches!(prev, b'-' | b'?') {
-        let before = if at >= 2 { bytes[at - 2] } else { 0 };
         if prev == b'-' {
             if next.is_ascii_digit() {
                 return before.is_ascii_alphanumeric();
@@ -4321,7 +4384,10 @@ fn segment_text_breaker(
     let rare = event.rare;
     breaks.clear();
     let ascii = text_is_ascii(source);
-    line_break_opportunities_configured(source, ascii, event.cfg, breaks);
+    // A single character has no internal break opportunity, so the ICU segmenter can skip it.
+    if source.chars().nth(1).is_some() {
+        line_break_opportunities_configured(source, ascii, event.cfg, breaks);
+    }
     breaks.push(BreakOpportunity::new(
         u32::try_from(source_len).unwrap_or(u32::MAX),
         event.keep && source.ends_with('\n'),
@@ -5935,7 +6001,7 @@ pub(super) fn line_from_items(
     block_qs: u32,
     inline: f32,
 ) -> Lines {
-    break_para(quick, style, block_qs, inline, None, None)
+    break_para(quick, style, block_qs, inline, None, None, false)
 }
 
 /// Break the current items into lines with the block style's metrics.
@@ -5946,16 +6012,34 @@ fn break_para(
     inline: f32,
     floats: Option<FloatBand<'_>>,
     out: Option<Boxes<'_>>,
+    plain: bool,
 ) -> Lines {
+    let cfg = line_cfg(style, &quick.style_list[block_qs as usize], inline);
+    if plain
+        && floats.is_none()
+        && out.is_none()
+        && quick.atomics.is_empty()
+        && quick.alignment.groups().is_empty()
+        && cfg.wrap
+        && !cfg.break_word
+    {
+        if let Some(packed) = quick.last_para {
+            if let Some(range) = quick.table.para_range(packed) {
+                if let Some(view) =
+                    ParaView::new(&quick.table.para_items, &quick.table.para_variants, range)
+                {
+                    return break_lines_para_plain(&view, &cfg, &mut quick.line_state);
+                }
+            }
+        }
+    }
     let Quick {
         items,
         atomics,
         alignment,
-        style_list,
         line_state,
         ..
     } = quick;
-    let cfg = line_cfg(style, &style_list[block_qs as usize], inline);
     let atoms = out.map(|out| AtomicOut {
         items: atomics.as_slice(),
         positions: out.positions,
@@ -6180,7 +6264,9 @@ pub(super) fn find(
                     return None;
                 }
                 quick.quick_paragraphs += 1;
-                return Some(break_para(quick, style, block_qs, inline, floats, None));
+                return Some(break_para(
+                    quick, style, block_qs, inline, floats, None, false,
+                ));
             } else {
                 quick.table.para_id.remove(&ident);
             }
@@ -6261,10 +6347,11 @@ pub(super) fn find(
     }
     quick.quick_paragraphs += 1;
     quick.quick_bytes += bytes;
+    let mut plain = false;
     if cacheable {
         match quick.last_para {
             Some(range) => {
-                let plain = plain_para(&quick.items, style, &quick.style_list[block_qs as usize]);
+                plain = plain_para(&quick.items, style, &quick.style_list[block_qs as usize]);
                 let flags = u8::from(quick.rare_para) * PARA_RARE
                     | u8::from(quick.punct_para) * PARA_PUNCT
                     | u8::from(quick.cjk_para) * PARA_CJK
@@ -6277,7 +6364,9 @@ pub(super) fn find(
             }
         }
     }
-    Some(break_para(quick, style, block_qs, inline, floats, out))
+    Some(break_para(
+        quick, style, block_qs, inline, floats, out, plain,
+    ))
 }
 
 /// Shaping parameters for a pair check at a text edge, without glyphs.
