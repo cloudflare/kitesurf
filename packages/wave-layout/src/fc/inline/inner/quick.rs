@@ -2321,7 +2321,8 @@ fn fnv_segment(mut key: u64, bytes: &[u8]) -> u64 {
         key = mix_key(key, u64::from_le_bytes(*word));
     }
     // The tail has at most seven bytes, so the length fits above it and tells trailing NULs apart.
-    mix_key(key, tail_word(chunks.remainder()) | (bytes.len() as u64) << 56)
+    let tail = tail_word(chunks.remainder());
+    mix_key(key, tail | (bytes.len() as u64) << 56)
 }
 
 /// The little-endian word of the bytes of `tail`, which holds fewer than eight bytes. Building
