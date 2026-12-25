@@ -139,6 +139,10 @@ pub(super) struct Walk<'a, 's, 'f, 'c, 'd> {
     run: Vec<NodeId>,
     pending: Vec<NodeId>,
     inline_stack: Vec<NodeId>,
+    /// Scratch of `flush`: the run's pieces, its atomics, and the atomic walk's stack.
+    pieces: Vec<Piece>,
+    atomics: Vec<(NodeId, f32, f32)>,
+    atomics_stack: Vec<NodeId>,
     depth: u32,
     reads_room: bool,
     cell_line: Option<Lines>,
@@ -197,6 +201,9 @@ fn widths_line<'a>(
         run: Vec::new(),
         pending: Vec::new(),
         inline_stack: Vec::new(),
+        pieces: Vec::new(),
+        atomics: Vec::new(),
+        atomics_stack: Vec::new(),
         depth: 0,
         reads_room: false,
         cell_line: None,
@@ -229,7 +236,8 @@ pub(super) fn cell_widths<'a>(
     }
     let style_id = styles.of(el).ok_or(Reason::Missing)?;
     let (display, mode, width, bounds, flat, aspect, contain) = {
-        let style = &styles.get(style_id).style;
+        let entry = styles.get(style_id);
+        let style = &entry.style;
         (
             style.display,
             style.writing_mode,
@@ -241,7 +249,7 @@ pub(super) fn cell_widths<'a>(
                 style.max_width(),
                 LengthPctAuto::Auto | LengthPctAuto::Px(_)
             ),
-            styles.get(style_id).flat,
+            entry.flat,
             style.aspect_ratio().is_some(),
             style.has_inline_size_containment(),
         )
@@ -282,24 +290,23 @@ pub(super) fn cell_widths<'a>(
             return Err(Reason::Replaced);
         }
         let child_id = styles.of(child_el).ok_or(Reason::Missing)?;
-        if styles.get(child_id).flat {
+        let entry = styles.get(child_id);
+        if entry.flat {
             return Err(Reason::Unsupported);
         }
-        let (child_display, child_float, child_vertical, child_block_bad) = {
-            let style = &styles.get(child_id).style;
-            (
-                style.display,
-                style.float,
-                style.writing_mode.is_vertical(),
-                style.margin.iter().any(|value| value.has_percentage())
-                    || style
-                        .padding()
-                        .iter()
-                        .any(|value| !matches!(value, LengthPct::Px(_)))
-                    || style.aspect_ratio().is_some(),
-            )
-        };
-        if child_display == DisplayMode::None || is_oof(&styles.get(child_id).style) {
+        let style = &entry.style;
+        let (child_display, child_float, child_vertical, child_block_bad) = (
+            style.display,
+            style.float,
+            style.writing_mode.is_vertical(),
+            style.margin.iter().any(|value| value.has_percentage())
+                || style
+                    .padding()
+                    .iter()
+                    .any(|value| !matches!(value, LengthPct::Px(_)))
+                || style.aspect_ratio().is_some(),
+        );
+        if child_display == DisplayMode::None || is_oof(style) {
             continue;
         }
         if child_float != FloatSide::None {
@@ -407,7 +414,9 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         if self.depth >= MAX_DEPTH {
             return Err(Reason::Depth);
         }
-        let style_id = self.doc.element(node).and_then(|el| self.styles.of(el));
+        let doc = self.doc;
+        let el = doc.element(node);
+        let style_id = el.and_then(|el| self.styles.of(el));
         let style_hash = style_id.map(|id| self.styles.get(id).hash);
         if let Some(style_hash) = style_hash {
             let free = width_store::own_key(node, space, style_hash, false);
@@ -425,7 +434,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         self.cache.misses += 1;
         let saved = self.reads_room;
         self.reads_room = false;
-        let result = self.compute(node, space);
+        let result = self.compute(node, el, style_id, space);
         if let (Err(reason), Some(id)) = (&result, style_id) {
             let kind = refusal_kind(self.doc, self.styles, node, id);
             self.cache.note_refusal(kind, *reason);
@@ -658,7 +667,6 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         Ok((min, max))
     }
 
-    #[inline(never)]
     fn collect_atomics(
         &mut self,
         nodes: &[NodeId],
@@ -667,7 +675,23 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         dir: Direction,
         out: &mut Vec<(NodeId, f32, f32)>,
     ) -> Result<(), Reason> {
-        let mut stack: Vec<NodeId> = nodes.to_vec();
+        let mut stack = std::mem::take(&mut self.atomics_stack);
+        stack.clear();
+        stack.extend_from_slice(nodes);
+        let result = self.collect_atomics_work(&mut stack, space, mode, dir, out);
+        self.atomics_stack = stack;
+        result
+    }
+
+    #[inline(never)]
+    fn collect_atomics_work(
+        &mut self,
+        stack: &mut Vec<NodeId>,
+        space: &ConstraintSpace,
+        mode: WritingMode,
+        dir: Direction,
+        out: &mut Vec<(NodeId, f32, f32)>,
+    ) -> Result<(), Reason> {
         while let Some(node) = stack.pop() {
             let Some(el) = self.doc.element(node) else {
                 continue;
@@ -758,6 +782,40 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         end: &[Piece],
     ) -> Result<(), Reason> {
         let mut nodes = std::mem::take(&mut self.run);
+        let mut pieces = std::mem::take(&mut self.pieces);
+        let mut atomics = std::mem::take(&mut self.atomics);
+        pieces.clear();
+        atomics.clear();
+        let result = self.flush_run(
+            block,
+            has_block,
+            accum,
+            start,
+            end,
+            &mut nodes,
+            &mut pieces,
+            &mut atomics,
+        );
+        nodes.clear();
+        self.run = nodes;
+        self.pieces = pieces;
+        self.atomics = atomics;
+        result
+    }
+
+    /// Measure the run in `nodes` and fold its widths into `accum`. The scratch buffers belong
+    /// to the caller and come back empty.
+    fn flush_run(
+        &mut self,
+        block: &BlockInfo<'_>,
+        has_block: bool,
+        accum: &mut IntrinsicAccum,
+        start: &[Piece],
+        end: &[Piece],
+        nodes: &mut Vec<NodeId>,
+        pieces: &mut Vec<Piece>,
+        atomics: &mut Vec<(NodeId, f32, f32)>,
+    ) -> Result<(), Reason> {
         if nodes.is_empty() && start.is_empty() && end.is_empty() {
             return Ok(());
         }
@@ -772,14 +830,13 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         if has_block && only_ws {
             return Ok(());
         }
-        let mut pieces = Vec::with_capacity(start.len() + end.len());
         pieces.extend_from_slice(start);
-        for &node in &nodes {
+        for &node in nodes.iter() {
             let Some(el) = self.doc.element(node) else {
                 continue;
             };
             let style_id = self.styles.of(el).ok_or(Reason::Missing)?;
-            self.collect_inline_element(node, style_id, &mut pieces)?;
+            self.collect_inline_element(node, style_id, pieces)?;
         }
         pieces.extend_from_slice(end);
         let breaks_word =
@@ -792,8 +849,13 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         atomic_space.available.inline = f32::INFINITY;
         atomic_space.ignore_preferred_inline = false;
         atomic_space.definite_block = false;
-        let mut atomics = Vec::new();
-        self.collect_atomics(&nodes, &atomic_space, block.mode, block.dir, &mut atomics)?;
+        self.collect_atomics(
+            nodes.as_slice(),
+            &atomic_space,
+            block.mode,
+            block.dir,
+            atomics,
+        )?;
         let mut answer = |node: NodeId, _space: &ConstraintSpace| {
             atomics
                 .iter()
@@ -827,9 +889,9 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             style,
             style_addr: block.address,
             text_style,
-            nodes: &nodes,
+            nodes: nodes.as_slice(),
             container: Some(block.node),
-            pieces: &pieces,
+            pieces: pieces.as_slice(),
             buffer,
             space: block.child_space,
             answer: &mut answer,
@@ -839,7 +901,6 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         if line.is_some() {
             *cell_line = line;
         }
-        nodes.clear();
         let min = sizes.min_content.max(0.0);
         let max = sizes.max_content.max(sizes.min_content).max(0.0);
         accum.min = accum.min.max(min);
@@ -919,10 +980,20 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         })
     }
 
-    fn compute(&mut self, node: NodeId, space: &ConstraintSpace) -> Result<IntrinsicSizes, Reason> {
-        let el = self.doc.element(node).ok_or(Reason::Unsupported)?;
-        let style_id = self.styles.of(el).ok_or(Reason::Missing)?;
-        if style_uses_room(&self.styles.get(style_id).style) {
+    fn compute(
+        &mut self,
+        node: NodeId,
+        el: Option<&'a wave_dom::element::ElementData>,
+        style_id: Option<u32>,
+        space: &ConstraintSpace,
+    ) -> Result<IntrinsicSizes, Reason> {
+        let el = el.ok_or(Reason::Unsupported)?;
+        let style_id = style_id.ok_or(Reason::Missing)?;
+        let (display, uses_room) = {
+            let entry = self.styles.get(style_id);
+            (entry.style.display, style_uses_room(&entry.style))
+        };
+        if uses_room {
             self.reads_room = true;
         }
         if self.styles.has_first_styles(node) {
@@ -937,7 +1008,6 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             }
             return self.replaced(node, style_id, space);
         }
-        let display = self.styles.get(style_id).style.display;
         if matches!(display, DisplayMode::Flex | DisplayMode::InlineFlex) {
             if self.has_shown_pseudo(node, style_id) {
                 return Err(Reason::Generated);
@@ -974,8 +1044,9 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 },
             );
         }
-        let (mode, dir, address) = {
-            let style = &self.styles.get(style_id).style;
+        let (mode, dir, address, kind, edges_room) = {
+            let entry = self.styles.get(style_id);
+            let style = &entry.style;
             if style.writing_mode.is_vertical() {
                 return Err(Reason::Vertical);
             }
@@ -988,11 +1059,17 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             {
                 return Err(Reason::Width);
             }
-            kind_of(style)?;
+            let edges_room = style
+                .padding()
+                .iter()
+                .any(|value| !matches!(value, LengthPct::Px(_)))
+                || style.margin.iter().any(|value| value.has_percentage());
             (
                 style.writing_mode,
                 style.direction,
-                self.styles.get(style_id).address,
+                entry.address,
+                kind_of(style)?,
+                edges_room,
             )
         };
         let local_space;
@@ -1002,38 +1079,23 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         } else {
             space
         };
-        let edges_room = {
-            let style = &self.styles.get(style_id).style;
-            style
-                .padding()
-                .iter()
-                .any(|value| !matches!(value, LengthPct::Px(_)))
-                || style.margin.iter().any(|value| value.has_percentage())
-        };
         let basis = if edges_room { self.basis(space) } else { 0.0 };
-        let (kind, pb_inline, pb_block, explicit_block, containment) = {
+        let (pb_inline, pb_block, explicit_block, containment, pct_block) = {
             let style = &self.styles.get(style_id).style;
-            let kind = kind_of(style)?;
             let edges = resolve_edges(style, basis, mode, dir);
             let pb_block = logical_block_extent(&edges);
             (
-                kind,
                 logical_inline_extent(&edges),
                 pb_block,
                 explicit_block_size(style, space, pb_block, mode),
                 style
                     .has_inline_size_containment()
                     .then(|| style.contain_intrinsic_inline(mode)),
+                intrinsic_block_basis(kind, style, space, pb_block, mode),
             )
         };
         let mut child_space = space.clone();
-        child_space.pct_block = intrinsic_block_basis(
-            kind,
-            &self.styles.get(style_id).style,
-            space,
-            pb_block,
-            mode,
-        );
+        child_space.pct_block = pct_block;
         child_space.definite_block = false;
         child_space.orthogonal = false;
         child_space.ignore_preferred_inline = false;

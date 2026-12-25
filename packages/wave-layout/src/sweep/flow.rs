@@ -24,26 +24,26 @@ pub(super) struct Used {
     pub(super) width: f32,
     pub(super) edge_top: f32,
     pub(super) edge_left: f32,
-    /// The parts of `edge_top`, for sums that add them one by one.
-    pub(super) top_parts: (f32, f32),
     /// Padding and border on both sides.
     pub(super) edges_x: f32,
     pub(super) edges_y: f32,
-    pub(super) has_top_edge: bool,
-    pub(super) has_bottom_edge: bool,
     /// The distance from the inline start edge of the content box to the border box.
     pub(super) margin_left: f32,
     pub(super) margin_top: f32,
     pub(super) margin_bottom: f32,
-    pub(super) min_height: f32,
-    pub(super) max_height: f32,
+    /// What relative positioning adds.
+    pub(super) shift: (f32, f32),
+    /// The parts of `edge_top`, for sums that add them one by one.
+    pub(super) top_parts: (f32, f32),
     pub(super) height: Option<f32>,
     /// What percentage heights in this box's children refer to.
     pub(super) pct_height: Option<f32>,
+    pub(super) min_height: f32,
+    pub(super) max_height: f32,
     /// The available block size that quirks mode fills an auto-height html or body box to.
     pub(super) fill: Option<f32>,
-    /// What relative positioning adds.
-    pub(super) shift: (f32, f32),
+    pub(super) has_top_edge: bool,
+    pub(super) has_bottom_edge: bool,
 }
 
 impl Used {
@@ -348,11 +348,6 @@ pub(super) const FRAME_CLEARED_END: u16 = 1 << 11;
 /// A block that is not finished: all that is needed to go on in it, together with its record.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Frame {
-    pub(super) node: NodeId,
-    /// The child to go on with. `None` when only the end of the block is left.
-    pub(super) next: Option<NodeId>,
-    pub(super) record: u32,
-    pub(super) style: u32,
     pub(super) used: Used,
     /// The bottom of the content so far, from the top of the content box.
     pub(super) cursor: f32,
@@ -361,22 +356,27 @@ pub(super) struct Frame {
     /// Margins that collapse with the top of the block: with its own, and those outside of it.
     pub(super) collapsed_top: Strut,
     pub(super) open: Strut,
+    pub(super) flags: u16,
+    pub(super) node: NodeId,
+    /// The child to go on with. `None` when only the end of the block is left.
+    pub(super) next: Option<NodeId>,
+    pub(super) record: u32,
+    pub(super) style: u32,
     /// The top of the content box in the formatting context, as the old engine adds it up.
     pub(super) bfc_top: f32,
     /// The inline start of the content box in the formatting context.
     pub(super) bfc_inline: f32,
     pub(super) context: u32,
-    /// The floats of the context when this box began; its clearance ignores the ones after.
-    pub(super) float_start: usize,
-    /// The place of the border box in the content box of the parent, and on the page.
-    pub(super) placed_top: f32,
-    pub(super) page_top: f32,
     pub(super) first_baseline: f32,
     pub(super) last_baseline: f32,
     pub(super) reach: (f32, f32),
     /// The height of a block that the old engine finished.
     pub(super) old_height: Option<f32>,
-    pub(super) flags: u16,
+    /// The place of the border box in the content box of the parent, and on the page.
+    pub(super) placed_top: f32,
+    pub(super) page_top: f32,
+    /// The floats of the context when this box began; its clearance ignores the ones after.
+    pub(super) float_start: usize,
 }
 
 impl Frame {

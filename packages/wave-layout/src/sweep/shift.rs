@@ -149,7 +149,7 @@ fn replay_root<'d>(
         hides: entry.style.hides_baselines(),
         style_flags: entry.flags,
     }];
-    let paragraphs: Vec<u32> = (0..records.paragraphs.len())
+    let paragraphs: SmallVec<[u32; 4]> = (0..records.paragraphs.len())
         .filter(|&at| records.paragraphs.get(at).is_some_and(|p| p.block == 0))
         .collect();
     let mut patches = Patches::default();

@@ -37,23 +37,26 @@ impl Sweep<'_, '_> {
             }
             let el = doc.element(parent).ok_or(())?;
             let id = self.styles.of(el).ok_or(())?;
-            match self.styles.get(id).role {
+            let (role, bad) = {
+                let entry = self.styles.get(id);
+                let own = &entry.style;
+                let bad = entry.role == Role::Inline
+                    && (own.position != PositionKind::Static
+                        || own.z_index().is_some()
+                        || own.opacity() != 1.0
+                        || own.has_transform()
+                        || own.has_will_change_stacking()
+                        || own.is_multicol()
+                        || own.writing_mode != mode
+                        || own.direction != dir);
+                (entry.role, bad)
+            };
+            match role {
                 Role::Contents => {}
                 Role::Inline => {
                     if chain.len() >= MAX_SPLIT_DEPTH {
                         return Err(());
                     }
-                    let bad = {
-                        let own = &self.styles.get(id).style;
-                        own.position != PositionKind::Static
-                            || own.z_index().is_some()
-                            || own.opacity() != 1.0
-                            || own.has_transform()
-                            || own.has_will_change_stacking()
-                            || own.is_multicol()
-                            || own.writing_mode != mode
-                            || own.direction != dir
-                    };
                     if bad
                         || self.styles.has_first_styles(parent)
                         || self
