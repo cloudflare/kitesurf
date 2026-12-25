@@ -6,7 +6,7 @@
 //! can tell that they were gone.
 
 use super::containers::{cases, describe_lines, evicted, first_difference, fragments, STYLE};
-use super::{Page, PARAGRAPH};
+use super::{Page, HEAD, PARAGRAPH};
 use crate::far_text::TEXT_BUDGET;
 use crate::fragment::{Fragment, FragmentPayload};
 use crate::geometry::{PhysicalPoint, PhysicalRect};
@@ -119,6 +119,52 @@ fn scrolling_400_screens_down_and_up_keeps_few_lines() {
             assert_eq!(rects, kept.engine.client_rects(node), "{node:?}");
         }
     }
+}
+
+/// A wheel through a long page and back to the top leaves no more text than the budget, and no
+/// more room for lines than the text it holds.
+#[test]
+fn a_round_trip_drops_far_text_and_gives_back_its_room() {
+    let words = "some words that fill a line ".repeat(3);
+    let paragraph = format!("<p>{words}<i>it</i> <a>a link</a> {words}</p>");
+    let paragraphs = paragraph.repeat(3000);
+    let body = format!(
+        "<div style='margin:0 10%;text-align:justify'>{paragraphs}</div><pre>pre text</pre>\
+         <table><tr><td>cell text</td></tr></table>"
+    );
+    let mut doc = wave_dom::Document::from_html(&format!("{HEAD}{body}</body></html>"));
+    let viewport = wave_dom::Viewport {
+        width: 1280.0,
+        height: 720.0,
+        ..doc.viewport()
+    };
+    doc.set_viewport(viewport);
+    doc.resolve_styles();
+    let (mut text, mut engine) = (crate::TextContext::new(), crate::LayoutEngine::new());
+    engine.set_inline_eviction_enabled(true);
+    let _ = engine.layout_document_incremental(&mut doc, &mut text);
+    let mut page = Page { doc, text, engine };
+    let (start_bytes, start_room) = page.engine.fragments().text_capacity();
+    let end: f32 = 3000.0 * 60.0;
+    let mut y: f32 = 0.0;
+    for _ in 0..60 {
+        y += 100.0;
+        page.frame_at(y.min(end));
+    }
+    for _ in 0..60 {
+        y -= 100.0;
+        page.frame_at(y.max(0.0));
+    }
+    let counts = page.engine.far_text_counts();
+    let (bytes, room) = page.engine.fragments().text_capacity();
+    let left = page.engine.text_left;
+    let budget = TEXT_BUDGET;
+    let allowed = 2 * bytes.max(start_room);
+    println!(
+        "counts {counts:?} bytes {bytes} room {room} start {start_bytes} {start_room} left {left}"
+    );
+    assert!(bytes <= budget, "{bytes} bytes of text stay, over {budget}");
+    assert!(room <= allowed, "{room} bytes of room for {bytes} of text");
 }
 
 #[test]

@@ -5,15 +5,15 @@
 //! Taking the lines from text again, and winning back the space of what no fragment needs any more.
 //! Fragments keep their ids, so everything that refers to one stays right.
 
-use std::mem::size_of_val;
+use std::mem::{size_of, size_of_val};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use wave_dom::NodeId;
 
 use super::{
-    follow, u32_len, Fragment, FragmentInit, FragmentPayload, FragmentTree, LineBox, LineItem,
-    PartialLines, NO_RARE,
+    follow, u32_len, Fragment, FragmentGlyph, FragmentInit, FragmentPayload, FragmentTree, LineBox,
+    LineItem, PartialLines, NO_RARE,
 };
 use crate::geometry::PhysicalRect;
 use crate::round_grid::RoundBackup;
@@ -63,6 +63,21 @@ impl FragmentTree {
         size_of_val(self.lines.as_slice())
             + size_of_val(self.line_items.as_slice())
             + size_of_val(self.shaped_glyphs.as_slice())
+    }
+
+    /// Give back the room the line vectors grew for. A drop compacts and shrinks on its own.
+    pub fn shrink_text(&mut self) {
+        self.lines.shrink_to_fit();
+        self.line_items.shrink_to_fit();
+        self.shaped_glyphs.shrink_to_fit();
+    }
+
+    /// The bytes the lines, their items and glyphs hold, and the room their vectors take.
+    pub fn text_capacity(&self) -> (usize, usize) {
+        let cap = self.lines.capacity() * size_of::<LineBox>()
+            + self.line_items.capacity() * size_of::<LineItem>()
+            + self.shaped_glyphs.capacity() * size_of::<FragmentGlyph>();
+        (self.text_bytes(), cap)
     }
 
     /// Take the lines from the text of `id`, which leaves what a layout makes of text far from the
