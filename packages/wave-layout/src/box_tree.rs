@@ -291,10 +291,11 @@ struct BoxArena(Vec<BoxNode>);
 
 impl BoxArena {
     #[inline]
-    fn alloc(&mut self, node: BoxNode) -> u32 {
+    fn alloc(&mut self, node: BoxNode) -> BoxId {
         let index = u32::try_from(self.0.len()).expect("box arena index space is exhausted");
+        let id = BoxId::from_index(index).expect("box arena index must fit in BoxId");
         self.0.push(node);
-        index
+        id
     }
     #[inline]
     fn get(&self, index: u32) -> Option<&BoxNode> {
@@ -315,6 +316,9 @@ impl BoxArena {
 pub struct BoxTree {
     boxes: BoxArena,
     styles: StyleTable,
+    /// Whether each style slot's display is ruby, by index. A box reads one byte here instead of
+    /// chasing the boxed style entry it shares with many other boxes.
+    style_is_ruby: Vec<u8>,
     computed_style_ids: FxHashMap<usize, StyleId>,
     meta_table: ThinVec<BoxMetadata>,
     synthetic_texts: ThinVec<String>,
@@ -357,6 +361,7 @@ impl BoxTree {
     /// Give back spare room that the tree's vectors and maps grew for a larger page.
     pub fn shrink_to_fit(&mut self) {
         self.boxes.0.shrink_to_fit();
+        self.style_is_ruby.shrink_to_fit();
         self.computed_style_ids.shrink_to_fit();
         self.meta_table.shrink_to_fit();
         self.synthetic_texts.shrink_to_fit();
@@ -469,7 +474,14 @@ impl BoxTree {
     /// Append a [`BoxStyle`] with a precomputed layout hash.
     #[inline]
     pub fn push_style_hashed(&mut self, style: BoxStyle, hash: u64) -> StyleId {
-        self.styles.push(style, hash)
+        let ruby = style.display.is_ruby_part() || style.display == DisplayMode::BlockRuby;
+        let id = self.styles.push(style, hash);
+        let index = id.0 as usize;
+        if index >= self.style_is_ruby.len() {
+            self.style_is_ruby.resize(index + 1, 0);
+        }
+        self.style_is_ruby[index] = u8::from(ruby);
+        id
     }
 
     /// Find a style with this hash and value. A new hash costs no search, and an old one looks at
@@ -588,14 +600,15 @@ impl BoxTree {
     }
 
     /// Allocate a detached box and return its id.
-    #[inline]
+    #[inline(always)]
     pub fn alloc_box(&mut self, node: BoxNode) -> BoxId {
-        let display = self.styles.get(node.style_id).map(|style| style.display);
-        self.has_ruby |= display
-            .is_some_and(|display| display.is_ruby_part() || display == DisplayMode::BlockRuby);
+        let is_ruby = self
+            .style_is_ruby
+            .get(node.style_id.0 as usize)
+            .is_some_and(|&ruby| ruby != 0);
+        self.has_ruby |= is_ruby;
         let is_control = node.kind == BoxKind::Replaced && self.meta_of(&node).is_form_control;
-        let idx = self.boxes.alloc(node);
-        let id = BoxId::from_index(idx).expect("box arena index must fit in BoxId");
+        let id = self.boxes.alloc(node);
         if is_control {
             self.form_controls.push(id);
         }
