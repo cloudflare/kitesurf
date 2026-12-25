@@ -47,13 +47,19 @@ fn main() -> ExitCode {
         let timed = compare_html_timed(&html);
         let report = timed.report;
         println!(
-            "{} | {} | {:.2}% | {} | {:.2} | {:.2}",
+            "{} | {} | {:.2}% | {} | {:.2} | {:.2} ({:.2}+{:.2}) | r={} u={} a={} {}",
             path,
             report.elements_compared,
             report.parity_pct(),
             report.total_mismatches,
             ms(timed.stylo_us),
             ms(timed.sand_us),
+            ms(timed.sand_index_us),
+            ms(timed.sand_resolve_us),
+            timed.rules,
+            timed.universal,
+            timed.by_attr,
+            timed.flags,
         );
         mismatched |= report.total_mismatches > 0;
         merged.merge(report);

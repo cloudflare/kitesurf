@@ -7,7 +7,7 @@
 pub mod parser;
 pub mod tokenizer;
 
-pub use parser::{parse_declaration_list, parse_stylesheet};
+pub use parser::{parse_declaration_list, parse_stylesheet, parse_stylesheet_filtered};
 pub use tokenizer::{tokenize, unescape_css};
 
 /// Byte-offset span into the stylesheet source string.

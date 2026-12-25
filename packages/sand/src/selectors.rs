@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use crate::dom::{ElementState, NamespaceId, NodeId};
+use smallvec::{smallvec, SmallVec};
 
 pub mod invalidation;
 mod matcher;
@@ -140,16 +141,38 @@ impl AncestorFilter {
     }
 }
 
-pub fn hash_str(s: &str) -> u32 {
-    let mut hash: u32 = 0x811c_9dc5;
-    for byte in s.bytes() {
+const FNV_OFFSET_BASIS: u32 = 0x811c_9dc5;
+const FNV_PRIME: u32 = 0x0100_0193;
+
+fn hash_step(mut hash: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
         hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(0x0100_0193);
+        hash = hash.wrapping_mul(FNV_PRIME);
     }
     hash
 }
 
-fn set_mask_bit(mask: &mut [u64; 2], hash: u32) {
+pub fn hash_str(s: &str) -> u32 {
+    hash_step(FNV_OFFSET_BASIS, s.as_bytes())
+}
+
+pub(crate) fn doc_bloom_hash(s: &str) -> u32 {
+    let mut buf = [0u8; 64];
+    let mut hash = FNV_OFFSET_BASIS;
+    for chunk in s.as_bytes().chunks(buf.len()) {
+        for (slot, &byte) in buf.iter_mut().zip(chunk) {
+            *slot = byte.to_ascii_lowercase();
+        }
+        hash = hash_step(hash, &buf[..chunk.len()]);
+    }
+    hash
+}
+
+pub fn push_doc_bloom_str(filter: &mut AncestorFilter, s: &str) {
+    set_mask_bit(&mut filter.0, doc_bloom_hash(s));
+}
+
+pub(crate) fn set_mask_bit(mask: &mut [u64; 2], hash: u32) {
     let word = ((hash >> 6) & 1) as usize;
     mask[word] |= 1u64 << (hash & 63);
 }
@@ -239,6 +262,8 @@ pub struct CompiledSelector {
     pub rightmost: RightmostKey,
     pub pseudo_element: Option<PseudoElement>,
     pub ancestor_hash_mask: [u64; 2],
+    pub required_states: ElementState,
+    pub doc_bloom_mask: [u64; 2],
     pub features: InvalidationFeatures,
 }
 
@@ -252,6 +277,44 @@ pub struct MatchContext {
     pub scope_root: Option<NodeId>,
     pub scope_limit_matches: Option<bool>,
     pub ancestor_filter: Option<AncestorFilter>,
+    pub doc_state_mask: Option<ElementState>,
+    pub doc_bloom: Option<AncestorFilter>,
+}
+
+fn collect_is_keys(branches: &[CompiledSelector]) -> Option<SmallVec<[RightmostKey; 4]>> {
+    let mut keys = SmallVec::new();
+    for branch in branches {
+        let branch_keys = extract_rightmost_keys(branch);
+        if branch_keys.contains(&RightmostKey::Universal) {
+            return None;
+        }
+        if keys.len() + branch_keys.len() > 8 {
+            return None;
+        }
+        keys.extend(branch_keys);
+    }
+    Some(keys)
+}
+
+pub fn extract_rightmost_keys(sel: &CompiledSelector) -> SmallVec<[RightmostKey; 4]> {
+    if sel.rightmost != RightmostKey::Universal {
+        return smallvec![sel.rightmost.clone()];
+    }
+    for op in &sel.ops {
+        if matches!(op, SelectorOp::Combinator(_)) {
+            break;
+        }
+        let SelectorOp::Is(branches) = op else {
+            continue;
+        };
+        if branches.is_empty() {
+            continue;
+        }
+        if let Some(keys) = collect_is_keys(branches) {
+            return keys;
+        }
+    }
+    smallvec![RightmostKey::Universal]
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

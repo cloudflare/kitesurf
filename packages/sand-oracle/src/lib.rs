@@ -17,7 +17,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use flate2::read::GzDecoder;
-use sand::cascade::resolve_document;
+use sand::cascade::{build_rule_index, resolve_document_with_index};
 use sand::dom::FontMetrics;
 use sand::limits::SandConfig;
 use wave_dom::ua_css::HTML_UA_CSS;
@@ -40,6 +40,12 @@ pub struct TimedComparison {
     pub report: OracleReport,
     pub stylo_us: u64,
     pub sand_us: u64,
+    pub sand_index_us: u64,
+    pub sand_resolve_us: u64,
+    pub rules: usize,
+    pub universal: usize,
+    pub by_attr: usize,
+    pub flags: String,
 }
 
 pub fn compare_html(html: &str) -> OracleReport {
@@ -47,11 +53,10 @@ pub fn compare_html(html: &str) -> OracleReport {
 }
 
 pub fn compare_html_timed(html: &str) -> TimedComparison {
-    let stylo_started = Instant::now();
     let mut doc = Document::from_html(html);
+    let stylo_started = Instant::now();
     doc.resolve_styles();
     let stylo_us = elapsed_us(stylo_started);
-    let sand_started = Instant::now();
     let adapter = WaveDomAdapter::new(&doc);
     let media = WaveMediaEnv::from_viewport(doc.viewport());
     let fonts = OracleFontMetrics;
@@ -62,13 +67,38 @@ pub fn compare_html_timed(html: &str) -> TimedComparison {
     };
     let sheets = adapter.author_stylesheets();
     let author_refs: Vec<&str> = sheets.iter().map(String::as_str).collect();
-    let styles = resolve_document(&adapter, &media, &fonts, &config, &author_refs);
+    let idx_started = Instant::now();
+    let index = build_rule_index(&config.ua_stylesheet, &author_refs, &media, &config.limits);
+    let sand_index_us = elapsed_us(idx_started);
+    let res_started = Instant::now();
+    let styles = resolve_document_with_index(&adapter, &index, &media, &fonts, &config);
+    let sand_resolve_us = elapsed_us(res_started);
+    let sand_us = sand_index_us.saturating_add(sand_resolve_us);
+    let flags = format!(
+        "{}{}{}{}",
+        if index.has_unscoped_structural {
+            "U"
+        } else {
+            "-"
+        },
+        if index.has_scope_rules { "S" } else { "-" },
+        if index.has_container_rules { "C" } else { "-" },
+        if index.has_pseudo_rules { "P" } else { "-" },
+    );
+    let rules = index.rules.len();
+    let universal = index.universal_rules().len();
+    let by_attr = index.referenced_attrs.len();
     let report = diff_document(&doc, &adapter, &styles);
-    let sand_us = elapsed_us(sand_started);
     TimedComparison {
         report,
         stylo_us,
         sand_us,
+        sand_index_us,
+        sand_resolve_us,
+        rules,
+        universal,
+        by_attr,
+        flags,
     }
 }
 

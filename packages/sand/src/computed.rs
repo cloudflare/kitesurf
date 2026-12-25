@@ -6,7 +6,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use rustc_hash::FxHasher;
+use rustc_hash::{FxHashMap, FxHasher};
 
 use crate::atom::{AtomId, AtomTable};
 
@@ -20,6 +20,9 @@ pub use types::*;
 
 /// Maximum number of chain links walked when resolving a custom property.
 const MAX_CUSTOM_PROP_WALK: usize = 4096;
+
+/// Chain depth interval at which custom property lookups store a checkpoint.
+const CHECKPOINT_DEPTH: u16 = 16;
 
 trait PoolIndex: Copy {
     fn from_index(index: usize) -> Self;
@@ -91,6 +94,18 @@ impl<T: Eq + Hash, Id: PoolIndex> Interner<T, Id> {
             return id;
         }
         self.push_new(value, hash)
+    }
+
+    fn intern_ref(&mut self, value: &T) -> Id
+    where
+        T: Clone,
+    {
+        self.ensure_slots();
+        let hash = hash_item(value);
+        if let Some(id) = self.lookup_id(hash, value) {
+            return id;
+        }
+        self.push_new(value.clone(), hash)
     }
 
     fn get(&self, id: Id) -> &T {
@@ -182,6 +197,19 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
         if let Some(id) = self.inner.lookup_id(hash, &value) {
             return id;
         }
+        self.intern_new(value, hash, project)
+    }
+
+    fn intern_ref<F: Fn(T) -> T>(&mut self, value: &T, project: F) -> Id {
+        self.inner.ensure_slots();
+        let hash = hash_item(value);
+        if let Some(id) = self.inner.lookup_id(hash, value) {
+            return id;
+        }
+        self.intern_new(value.clone(), hash, project)
+    }
+
+    fn intern_new<F: Fn(T) -> T>(&mut self, value: T, hash: u32, project: F) -> Id {
         let projection = project(value.clone());
         let inherited = if projection == value {
             None
@@ -217,6 +245,8 @@ pub struct StylePool {
     rares: InheritedInterner<RareLayout, RareLayoutId>,
     paints: InheritedInterner<PaintStyle, PaintStyleId>,
     custom_props: Interner<CustomPropsEntry, CustomPropsId>,
+    prop_depths: Vec<u16>,
+    prop_checkpoints: FxHashMap<CustomPropsId, FxHashMap<AtomId, CustomPropsId>>,
     cssom_extras: Interner<CssomExtra, CssomExtraId>,
     font_families: Interner<Vec<String>, FontFamilyId>,
     grids: Interner<grid::GridStyle, GridStyleId>,
@@ -241,6 +271,8 @@ impl StylePool {
                 name: AtomId::EMPTY,
                 value: None,
             }),
+            prop_depths: vec![0],
+            prop_checkpoints: FxHashMap::default(),
             cssom_extras: Interner::with_initial(CssomExtra::default()),
             font_families: Interner::with_initial(Vec::new()),
             grids: Interner::with_initial(grid::GridStyle::default()),
@@ -283,17 +315,30 @@ impl StylePool {
     }
 
     pub fn intern_box(&mut self, style: ComputedBox) -> StyleId {
+        self.intern_box_ref(&style)
+    }
+
+    pub fn intern_box_ref(&mut self, style: &ComputedBox) -> StyleId {
+        if style.is_canonical() {
+            return self.boxes.intern_ref(style);
+        }
         self.boxes.intern(style.canonical())
     }
 
     pub fn intern_rare_layout(&mut self, rare: RareLayout) -> RareLayoutId {
-        self.rares
-            .intern(rare.canonical(), RareLayout::inherited_projection)
+        let project = RareLayout::inherited_projection;
+        if rare.is_canonical() {
+            return self.rares.intern_ref(&rare, project);
+        }
+        self.rares.intern(rare.canonical(), project)
     }
 
     pub fn intern_paint(&mut self, paint: PaintStyle) -> PaintStyleId {
-        self.paints
-            .intern(paint.canonical(), PaintStyle::inherited_projection)
+        let project = PaintStyle::inherited_projection;
+        if paint.is_canonical() {
+            return self.paints.intern_ref(&paint, project);
+        }
+        self.paints.intern(paint.canonical(), project)
     }
 
     pub fn intern_cssom_extra(&mut self, extra: CssomExtra) -> CssomExtraId {
@@ -327,6 +372,7 @@ impl StylePool {
         self.rares.release_lookup();
         self.paints.release_lookup();
         self.custom_props.release_lookup();
+        self.prop_checkpoints.clear();
         self.cssom_extras.release_lookup();
         self.font_families.release_lookup();
         self.grids.release_lookup();
@@ -343,11 +389,13 @@ impl StylePool {
         if self.get_custom_prop(parent, name) == Some(value.as_str()) {
             return parent;
         }
-        self.custom_props.intern(CustomPropsEntry {
+        let id = self.custom_props.intern(CustomPropsEntry {
             parent,
             name,
             value: Some(value),
-        })
+        });
+        self.track_custom_prop(parent, id);
+        id
     }
 
     /// Shadow an inherited custom property with a tombstone that stops the walk.
@@ -355,17 +403,24 @@ impl StylePool {
         if self.get_custom_prop(parent, name).is_none() {
             return parent;
         }
-        self.custom_props.intern(CustomPropsEntry {
+        let id = self.custom_props.intern(CustomPropsEntry {
             parent,
             name,
             value: None,
-        })
+        });
+        self.track_custom_prop(parent, id);
+        id
     }
 
     pub fn get_custom_prop(&self, id: CustomPropsId, name: AtomId) -> Option<&str> {
         let mut current = id;
         let mut steps = 0usize;
         while current.0 != 0 && steps < MAX_CUSTOM_PROP_WALK {
+            if let Some(checkpoint) = self.prop_checkpoints.get(&current) {
+                let entry_id = checkpoint.get(&name)?;
+                let entry = self.custom_props.items.get(entry_id.index())?;
+                return entry.value.as_deref();
+            }
             let entry = self.custom_props.items.get(current.index())?;
             if entry.name == name {
                 return entry.value.as_deref();
@@ -374,6 +429,33 @@ impl StylePool {
             steps += 1;
         }
         None
+    }
+
+    fn track_custom_prop(&mut self, parent: CustomPropsId, id: CustomPropsId) {
+        if self.prop_depths.len() >= self.custom_props.items.len() {
+            return;
+        }
+        let parent_depth = self.prop_depths.get(parent.index()).copied().unwrap_or(0);
+        let depth = parent_depth.saturating_add(1);
+        self.prop_depths.push(depth);
+        if depth >= CHECKPOINT_DEPTH && depth % CHECKPOINT_DEPTH == 0 {
+            self.build_prop_checkpoint(id);
+        }
+    }
+
+    fn build_prop_checkpoint(&mut self, id: CustomPropsId) {
+        let mut trail = Vec::new();
+        let mut current = id;
+        while current.0 != 0 && !self.prop_checkpoints.contains_key(&current) {
+            trail.push(current);
+            current = self.custom_props.get(current).parent;
+        }
+        let checkpoint = self.prop_checkpoints.get(&current).cloned();
+        let mut map = checkpoint.unwrap_or_default();
+        for &link in trail.iter().rev() {
+            map.insert(self.custom_props.get(link).name, link);
+        }
+        self.prop_checkpoints.insert(id, map);
     }
 
     pub fn inherit_from(&self, parent: StyleId) -> ComputedBox {

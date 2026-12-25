@@ -219,6 +219,10 @@ pub trait DomView {
     fn has_any_attr_matching(&self, _node: NodeId, _pred: impl FnMut(&str) -> bool) -> bool {
         true
     }
+    /// Invoke `visit` for every attribute name on `node`. Returns `false` if unsupported.
+    fn for_each_attr_name(&self, _node: NodeId, _visit: impl FnMut(&str)) -> bool {
+        false
+    }
     fn element_state(&self, node: NodeId) -> ElementState;
     fn inline_style(&self, node: NodeId) -> Option<&str>;
     fn is_html_document(&self) -> bool {
@@ -512,6 +516,16 @@ impl DomView for TestDom {
             return false;
         };
         attrs.iter().any(|(name, _)| pred(name))
+    }
+    fn for_each_attr_name(&self, node: NodeId, mut visit: impl FnMut(&str)) -> bool {
+        if let Some(TestNodeKind::Element { attrs, .. }) =
+            self.nodes.get(node.as_usize()).map(|n| &n.kind)
+        {
+            for (name, _) in attrs {
+                visit(name.as_str());
+            }
+        }
+        true
     }
     fn attr_value(&self, node: NodeId, name: &str) -> Option<&str> {
         let Some(TestNodeKind::Element { attrs, .. }) =

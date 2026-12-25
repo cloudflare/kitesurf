@@ -20,6 +20,10 @@ pub(crate) fn canon_f32(value: f32) -> f32 {
     }
 }
 
+fn is_canonical_f32(value: f32) -> bool {
+    canon_f32(value).to_bits() == value.to_bits()
+}
+
 /// Packed non-premultiplied sRGB color with 8-bit channels.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Rgba8(pub [u8; 4]);
@@ -39,6 +43,9 @@ impl Rgba8 {
 trait FieldOps: Clone + Sized {
     fn canon_field(&self) -> Self {
         self.clone()
+    }
+    fn is_canonical(&self) -> bool {
+        true
     }
     fn hash_field<H: Hasher>(&self, state: &mut H);
 }
@@ -61,6 +68,9 @@ impl FieldOps for f32 {
     fn canon_field(&self) -> Self {
         canon_f32(*self)
     }
+    fn is_canonical(&self) -> bool {
+        is_canonical_f32(*self)
+    }
     fn hash_field<H: Hasher>(&self, state: &mut H) {
         state.write_u32(canon_f32(*self).to_bits());
     }
@@ -69,6 +79,9 @@ impl FieldOps for f32 {
 impl<T: FieldOps> FieldOps for Option<T> {
     fn canon_field(&self) -> Self {
         self.as_ref().map(|value| value.canon_field())
+    }
+    fn is_canonical(&self) -> bool {
+        self.as_ref().is_none_or(|value| value.is_canonical())
     }
     fn hash_field<H: Hasher>(&self, state: &mut H) {
         state.write_u8(u8::from(self.is_some()));
@@ -82,6 +95,9 @@ impl<T: FieldOps, const N: usize> FieldOps for [T; N] {
     fn canon_field(&self) -> Self {
         std::array::from_fn(|index| self[index].canon_field())
     }
+    fn is_canonical(&self) -> bool {
+        self.iter().all(|item| item.is_canonical())
+    }
     fn hash_field<H: Hasher>(&self, state: &mut H) {
         for item in self {
             item.hash_field(state);
@@ -92,6 +108,9 @@ impl<T: FieldOps, const N: usize> FieldOps for [T; N] {
 impl<A: FieldOps, B: FieldOps> FieldOps for (A, B) {
     fn canon_field(&self) -> Self {
         (self.0.canon_field(), self.1.canon_field())
+    }
+    fn is_canonical(&self) -> bool {
+        self.0.is_canonical() && self.1.is_canonical()
     }
     fn hash_field<H: Hasher>(&self, state: &mut H) {
         self.0.hash_field(state);
@@ -154,6 +173,12 @@ impl FieldOps for LengthPct {
             },
         }
     }
+    fn is_canonical(&self) -> bool {
+        match *self {
+            Self::Px(px) | Self::Pct(px) => is_canonical_f32(px),
+            Self::Calc { px, pct } => is_canonical_f32(px) && is_canonical_f32(pct),
+        }
+    }
     fn hash_field<H: Hasher>(&self, state: &mut H) {
         let (tag, px, pct) = match self.canon_field() {
             Self::Px(px) => (0, px, 0.0),
@@ -190,6 +215,13 @@ impl FieldOps for LengthPctAuto {
                 pct: canon_f32(pct),
             },
             other => other,
+        }
+    }
+    fn is_canonical(&self) -> bool {
+        match *self {
+            Self::Px(px) | Self::Pct(px) => is_canonical_f32(px),
+            Self::Calc { px, pct } => is_canonical_f32(px) && is_canonical_f32(pct),
+            Self::Auto | Self::MinContent | Self::MaxContent | Self::FitContent => true,
         }
     }
     fn hash_field<H: Hasher>(&self, state: &mut H) {
@@ -256,6 +288,12 @@ impl FieldOps for LineHeightValue {
             Self::Normal => Self::Normal,
             Self::Number(n) => Self::Number(canon_f32(n)),
             Self::Px(px) => Self::Px(canon_f32(px)),
+        }
+    }
+    fn is_canonical(&self) -> bool {
+        match *self {
+            Self::Normal => true,
+            Self::Number(n) | Self::Px(n) => is_canonical_f32(n),
         }
     }
     fn hash_field<H: Hasher>(&self, state: &mut H) {
@@ -545,6 +583,10 @@ macro_rules! style_struct {
             pub(crate) fn canonical(self) -> Self {
                 Self { $($field: self.$field.canon_field(),)* }
             }
+
+            pub(crate) fn is_canonical(&self) -> bool {
+                true $(&& self.$field.is_canonical())*
+            }
         }
 
         impl Eq for $name {}
@@ -660,6 +702,7 @@ impl PaintStyle {
         Self {
             color: self.color,
             visibility: self.visibility,
+            outline_width: 0.0,
             ..Self::default()
         }
     }

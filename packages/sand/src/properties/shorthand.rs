@@ -19,32 +19,56 @@ pub fn expand_shorthand(
     raw_value: &str,
     limits: &StyleLimits,
 ) -> Option<Vec<ExpandedDecl>> {
+    let mut out = Vec::with_capacity(4);
+    expand_shorthand_into(shorthand, raw_value, limits, &mut out);
+    (!out.is_empty()).then_some(out)
+}
+
+/// Clear `out` and append the shorthand's longhand declarations into it.
+pub fn expand_shorthand_into(
+    shorthand: ShorthandId,
+    raw_value: &str,
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) {
+    out.clear();
     match shorthand {
-        ShorthandId::GridTemplate => return expand_grid_template(raw_value, limits),
-        ShorthandId::Grid => return expand_grid(raw_value, limits),
-        ShorthandId::All => return parse_css_wide(raw_value).map(|k| css_wide_decls(All, k)),
+        ShorthandId::GridTemplate => {
+            let _ = expand_grid_template_into(raw_value, limits, out);
+            return;
+        }
+        ShorthandId::Grid => {
+            let _ = expand_grid(raw_value, limits, out);
+            return;
+        }
+        ShorthandId::All => {
+            if let Some(keyword) = parse_css_wide(raw_value) {
+                css_wide_decls(All, keyword, out);
+            }
+            return;
+        }
         _ => {}
     }
     let raw = raw_value.trim();
     if raw.is_empty() {
-        return None;
+        return;
     }
     if let Some(keyword) = parse_css_wide(raw) {
-        return Some(css_wide_decls(shorthand, keyword));
+        css_wide_decls(shorthand, keyword, out);
+        return;
     }
-    let tokens = split_components(raw, limits)?;
+    let Some(tokens) = split_components(raw, limits) else {
+        return;
+    };
     if tokens.is_empty() {
-        return None;
+        return;
     }
-    expand_tokens(shorthand, &tokens)
+    let _ = expand_tokens(shorthand, &tokens, out);
 }
 
-fn css_wide_decls(shorthand: ShorthandId, keyword: CssWideKeyword) -> Vec<ExpandedDecl> {
+fn css_wide_decls(shorthand: ShorthandId, keyword: CssWideKeyword, out: &mut Vec<ExpandedDecl>) {
     let text = css_wide_text(keyword);
-    longhands_for(shorthand)
-        .iter()
-        .map(|&id| decl(id, text))
-        .collect()
+    out.extend(longhands_for(shorthand).iter().map(|&id| decl(id, text)));
 }
 
 fn css_wide_text(keyword: CssWideKeyword) -> &'static str {
@@ -144,14 +168,23 @@ pub fn shorthand_longhands(name: &str) -> Option<(&'static str, &'static [Proper
     Some((shorthand_name(shorthand), longhands_for(shorthand)))
 }
 
-fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+fn expand_tokens(
+    shorthand: ShorthandId,
+    tokens: &[&str],
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
     match shorthand {
-        Margin => box_sides(tokens, [MarginTop, MarginRight, MarginBottom, MarginLeft]),
+        Margin => box_sides(
+            tokens,
+            [MarginTop, MarginRight, MarginBottom, MarginLeft],
+            out,
+        ),
         Padding => box_sides(
             tokens,
             [PaddingTop, PaddingRight, PaddingBottom, PaddingLeft],
+            out,
         ),
-        Inset => box_sides(tokens, [Top, Right, Bottom, Left]),
+        Inset => box_sides(tokens, [Top, Right, Bottom, Left], out),
         BorderWidth => box_sides(
             tokens,
             [
@@ -160,6 +193,7 @@ fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<Expanded
                 BorderBottomWidth,
                 BorderLeftWidth,
             ],
+            out,
         ),
         BorderStyle => box_sides(
             tokens,
@@ -169,6 +203,7 @@ fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<Expanded
                 BorderBottomStyle,
                 BorderLeftStyle,
             ],
+            out,
         ),
         BorderColor => box_sides(
             tokens,
@@ -178,47 +213,62 @@ fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<Expanded
                 BorderBottomColor,
                 BorderLeftColor,
             ],
+            out,
         ),
-        BorderRadius => expand_radius(tokens),
-        Border => expand_border_all(tokens),
-        BorderTop => expand_border_side(tokens, [BorderTopWidth, BorderTopStyle, BorderTopColor]),
+        BorderRadius => expand_radius(tokens, out),
+        Border => expand_border_all(tokens, out),
+        BorderTop => expand_border_side(
+            tokens,
+            [BorderTopWidth, BorderTopStyle, BorderTopColor],
+            out,
+        ),
         BorderRight => expand_border_side(
             tokens,
             [BorderRightWidth, BorderRightStyle, BorderRightColor],
+            out,
         ),
         BorderBottom => expand_border_side(
             tokens,
             [BorderBottomWidth, BorderBottomStyle, BorderBottomColor],
+            out,
         ),
-        BorderLeft => {
-            expand_border_side(tokens, [BorderLeftWidth, BorderLeftStyle, BorderLeftColor])
+        BorderLeft => expand_border_side(
+            tokens,
+            [BorderLeftWidth, BorderLeftStyle, BorderLeftColor],
+            out,
+        ),
+        Outline => expand_border_side(tokens, [OutlineWidth, OutlineStyle, OutlineColor], out),
+        Background => expand_background(tokens, out),
+        Font => expand_font(tokens, out),
+        Flex => expand_flex(tokens, out),
+        FlexFlow => expand_flex_flow(tokens, out),
+        Gap | GridGap => expand_gap(tokens, out),
+        Overflow => expand_overflow(tokens, out),
+        PlaceContent => expand_place_align(tokens, AlignContent, JustifyContent, out),
+        PlaceItems => expand_place_align(tokens, AlignItems, JustifyItems, out),
+        PlaceSelf => expand_place_align(tokens, AlignSelf, JustifySelf, out),
+        TextDecoration => expand_text_decoration(tokens, out),
+        ListStyle => expand_list_style(tokens, out),
+        MarginBlock => expand_place(tokens, MarginBlockStart, MarginBlockEnd, out),
+        MarginInline => expand_place(tokens, MarginInlineStart, MarginInlineEnd, out),
+        PaddingBlock => expand_place(tokens, PaddingBlockStart, PaddingBlockEnd, out),
+        PaddingInline => expand_place(tokens, PaddingInlineStart, PaddingInlineEnd, out),
+        InsetBlock => expand_place(tokens, InsetBlockStart, InsetBlockEnd, out),
+        InsetInline => expand_place(tokens, InsetInlineStart, InsetInlineEnd, out),
+        BorderBlock => expand_border_sides(tokens, &BLOCK_BORDER_SIDES, out),
+        BorderInline => expand_border_sides(tokens, &INLINE_BORDER_SIDES, out),
+        BorderBlockWidth => expand_place(tokens, BorderBlockStartWidth, BorderBlockEndWidth, out),
+        BorderInlineWidth => {
+            expand_place(tokens, BorderInlineStartWidth, BorderInlineEndWidth, out)
         }
-        Outline => expand_border_side(tokens, [OutlineWidth, OutlineStyle, OutlineColor]),
-        Background => expand_background(tokens),
-        Font => expand_font(tokens),
-        Flex => expand_flex(tokens),
-        FlexFlow => expand_flex_flow(tokens),
-        Gap | GridGap => expand_gap(tokens),
-        Overflow => expand_overflow(tokens),
-        PlaceContent => expand_place_align(tokens, AlignContent, JustifyContent),
-        PlaceItems => expand_place_align(tokens, AlignItems, JustifyItems),
-        PlaceSelf => expand_place_align(tokens, AlignSelf, JustifySelf),
-        TextDecoration => expand_text_decoration(tokens),
-        ListStyle => expand_list_style(tokens),
-        MarginBlock => expand_place(tokens, MarginBlockStart, MarginBlockEnd),
-        MarginInline => expand_place(tokens, MarginInlineStart, MarginInlineEnd),
-        PaddingBlock => expand_place(tokens, PaddingBlockStart, PaddingBlockEnd),
-        PaddingInline => expand_place(tokens, PaddingInlineStart, PaddingInlineEnd),
-        InsetBlock => expand_place(tokens, InsetBlockStart, InsetBlockEnd),
-        InsetInline => expand_place(tokens, InsetInlineStart, InsetInlineEnd),
-        BorderBlock => expand_border_sides(tokens, &BLOCK_BORDER_SIDES),
-        BorderInline => expand_border_sides(tokens, &INLINE_BORDER_SIDES),
-        BorderBlockWidth => expand_place(tokens, BorderBlockStartWidth, BorderBlockEndWidth),
-        BorderInlineWidth => expand_place(tokens, BorderInlineStartWidth, BorderInlineEndWidth),
-        BorderBlockStyle => expand_place(tokens, BorderBlockStartStyle, BorderBlockEndStyle),
-        BorderInlineStyle => expand_place(tokens, BorderInlineStartStyle, BorderInlineEndStyle),
-        BorderBlockColor => expand_place(tokens, BorderBlockStartColor, BorderBlockEndColor),
-        BorderInlineColor => expand_place(tokens, BorderInlineStartColor, BorderInlineEndColor),
+        BorderBlockStyle => expand_place(tokens, BorderBlockStartStyle, BorderBlockEndStyle, out),
+        BorderInlineStyle => {
+            expand_place(tokens, BorderInlineStartStyle, BorderInlineEndStyle, out)
+        }
+        BorderBlockColor => expand_place(tokens, BorderBlockStartColor, BorderBlockEndColor, out),
+        BorderInlineColor => {
+            expand_place(tokens, BorderInlineStartColor, BorderInlineEndColor, out)
+        }
         BorderBlockStart => expand_border_side(
             tokens,
             [
@@ -226,6 +276,7 @@ fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<Expanded
                 BorderBlockStartStyle,
                 BorderBlockStartColor,
             ],
+            out,
         ),
         BorderBlockEnd => expand_border_side(
             tokens,
@@ -234,6 +285,7 @@ fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<Expanded
                 BorderBlockEndStyle,
                 BorderBlockEndColor,
             ],
+            out,
         ),
         BorderInlineStart => expand_border_side(
             tokens,
@@ -242,6 +294,7 @@ fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<Expanded
                 BorderInlineStartStyle,
                 BorderInlineStartColor,
             ],
+            out,
         ),
         BorderInlineEnd => expand_border_side(
             tokens,
@@ -250,10 +303,11 @@ fn expand_tokens(shorthand: ShorthandId, tokens: &[&str]) -> Option<Vec<Expanded
                 BorderInlineEndStyle,
                 BorderInlineEndColor,
             ],
+            out,
         ),
-        GridColumn => expand_grid_line(tokens, [GridColumnStart, GridColumnEnd]),
-        GridRow => expand_grid_line(tokens, [GridRowStart, GridRowEnd]),
-        GridArea => expand_grid_area(tokens),
+        GridColumn => expand_grid_line(tokens, [GridColumnStart, GridColumnEnd], out),
+        GridRow => expand_grid_line(tokens, [GridRowStart, GridRowEnd], out),
+        GridArea => expand_grid_area(tokens, out),
         GridTemplate | Grid | All => None,
     }
 }
@@ -352,17 +406,13 @@ fn box4<'a>(tokens: &[&'a str]) -> Option<[&'a str; 4]> {
     Some(values)
 }
 
-fn box_sides(tokens: &[&str], props: [PropertyId; 4]) -> Option<Vec<ExpandedDecl>> {
+fn box_sides(tokens: &[&str], props: [PropertyId; 4], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let values = box4(tokens)?;
-    let out = props
-        .into_iter()
-        .zip(values)
-        .map(|(p, v)| decl(p, v))
-        .collect();
-    Some(out)
+    out.extend(props.into_iter().zip(values).map(|(p, v)| decl(p, v)));
+    Some(())
 }
 
-fn expand_radius(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+fn expand_radius(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     const CORNERS: [PropertyId; 4] = [
         BorderTopLeftRadius,
         BorderTopRightRadius,
@@ -370,7 +420,7 @@ fn expand_radius(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
         BorderBottomLeftRadius,
     ];
     let Some(idx) = tokens.iter().position(|t| *t == "/") else {
-        return box_sides(tokens, CORNERS);
+        return box_sides(tokens, CORNERS, out);
     };
     let horizontal = box4(tokens.get(..idx)?)?;
     let rest = tokens.get(idx + 1..)?;
@@ -378,12 +428,13 @@ fn expand_radius(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
         return None;
     }
     let vertical = box4(rest)?;
-    let out = CORNERS
-        .into_iter()
-        .zip(horizontal.into_iter().zip(vertical))
-        .map(|(corner, (h, v))| decl(corner, &format!("{h} {v}")))
-        .collect();
-    Some(out)
+    out.extend(
+        CORNERS
+            .into_iter()
+            .zip(horizontal.into_iter().zip(vertical))
+            .map(|(corner, (h, v))| decl(corner, &format!("{h} {v}"))),
+    );
+    Some(())
 }
 
 fn keyword_in(tok: &str, words: &[&str]) -> bool {
@@ -433,7 +484,7 @@ fn classify_border<'a>(
     Some((width, style, color))
 }
 
-fn expand_border_all(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+fn expand_border_all(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let (width, style, color) = classify_border(tokens)?;
     let (width, style, color) = (
         width.unwrap_or("initial"),
@@ -446,44 +497,46 @@ fn expand_border_all(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
         (BorderBottomWidth, BorderBottomStyle, BorderBottomColor),
         (BorderLeftWidth, BorderLeftStyle, BorderLeftColor),
     ];
-    let mut out = Vec::with_capacity(12);
     for (w, s, c) in sides {
         out.push(decl(w, width));
         out.push(decl(s, style));
         out.push(decl(c, color));
     }
-    Some(out)
+    Some(())
 }
 
-fn expand_border_sides(tokens: &[&str], sides: &[PropertyId]) -> Option<Vec<ExpandedDecl>> {
+fn expand_border_sides(
+    tokens: &[&str],
+    sides: &[PropertyId],
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
     let (width, style, color) = classify_border(tokens)?;
     let values = [
         width.unwrap_or("initial"),
         style.unwrap_or("initial"),
         color.unwrap_or("initial"),
     ];
-    let mut out = Vec::with_capacity(sides.len());
     for chunk in sides.chunks_exact(3) {
         out.push(decl(chunk[0], values[0]));
         out.push(decl(chunk[1], values[1]));
         out.push(decl(chunk[2], values[2]));
     }
-    Some(out)
+    Some(())
 }
 
-fn expand_border_side(tokens: &[&str], props: [PropertyId; 3]) -> Option<Vec<ExpandedDecl>> {
+fn expand_border_side(
+    tokens: &[&str],
+    props: [PropertyId; 3],
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
     let (width, style, color) = classify_border(tokens)?;
     let values = [
         width.unwrap_or("initial"),
         style.unwrap_or("initial"),
         color.unwrap_or("initial"),
     ];
-    let out = props
-        .into_iter()
-        .zip(values)
-        .map(|(p, v)| decl(p, v))
-        .collect();
-    Some(out)
+    out.extend(props.into_iter().zip(values).map(|(p, v)| decl(p, v)));
+    Some(())
 }
 
 fn is_image_token(tok: &str) -> bool {
@@ -491,13 +544,14 @@ fn is_image_token(tok: &str) -> bool {
     lower.starts_with("url(") || lower.starts_with("image") || lower.contains("gradient(")
 }
 
-fn expand_background(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+fn expand_background(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let color = tokens.iter().find(|t| is_color_token(t)).copied();
     let image = tokens.iter().find(|t| is_image_token(t)).copied();
-    Some(vec![
+    out.extend([
         decl(BackgroundColor, color.unwrap_or("initial")),
         decl(BackgroundImage, image.unwrap_or("none")),
-    ])
+    ]);
+    Some(())
 }
 
 fn split_slash_parts(tokens: &[&str]) -> Option<Vec<String>> {
@@ -535,7 +589,11 @@ fn fill_or_auto(part: Option<&String>, fallback: &str) -> String {
     value.to_owned()
 }
 
-fn expand_grid_line(tokens: &[&str], props: [PropertyId; 2]) -> Option<Vec<ExpandedDecl>> {
+fn expand_grid_line(
+    tokens: &[&str],
+    props: [PropertyId; 2],
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
     let parts = split_slash_parts(tokens)?;
     if parts.len() > 2 {
         return None;
@@ -543,10 +601,11 @@ fn expand_grid_line(tokens: &[&str], props: [PropertyId; 2]) -> Option<Vec<Expan
     let [start, end] = props;
     let first = parts.first()?;
     let second = fill_or_auto(parts.get(1), first);
-    Some(vec![decl(start, first), decl(end, &second)])
+    out.extend([decl(start, first), decl(end, &second)]);
+    Some(())
 }
 
-fn expand_grid_area(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+fn expand_grid_area(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let parts = split_slash_parts(tokens)?;
     if parts.len() > 4 {
         return None;
@@ -557,20 +616,32 @@ fn expand_grid_area(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
     let col_end = fill_or_auto(parts.get(3), &col_start);
     let values = [row_start, col_start, row_end, col_end];
     let props = [GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd];
-    let mut out = Vec::with_capacity(4);
     for (prop, value) in props.into_iter().zip(values) {
         out.push(decl(prop, &value));
     }
-    Some(out)
+    Some(())
 }
 
 /// Expand `grid-template` into area, row, and column declarations.
 pub fn expand_grid_template(raw_value: &str, limits: &StyleLimits) -> Option<Vec<ExpandedDecl>> {
+    let mut out = Vec::with_capacity(3);
+    expand_grid_template_into(raw_value, limits, &mut out)?;
+    Some(out)
+}
+
+fn expand_grid_template_into(
+    raw_value: &str,
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
     let raw = raw_value.trim();
-    (!raw.is_empty()).then_some(())?;
+    if raw.is_empty() {
+        return None;
+    }
     if let Some(keyword) = parse_css_wide(raw) {
         let text = css_wide_text(keyword);
-        return Some(grid_template_decls(None, text, text));
+        grid_template_decls(None, text, text, out);
+        return Some(());
     }
     let tokens = split_components(raw, limits)?;
     let slash = tokens.iter().position(|t| *t == "/");
@@ -587,7 +658,8 @@ pub fn expand_grid_template(raw_value: &str, limits: &StyleLimits) -> Option<Vec
     } else {
         col_tokens.join(" ")
     };
-    Some(grid_template_decls(areas.as_deref(), &rows, &columns))
+    grid_template_decls(areas.as_deref(), &rows, &columns, out);
+    Some(())
 }
 
 fn contains_auto_flow(tokens: &[&str]) -> bool {
@@ -595,26 +667,27 @@ fn contains_auto_flow(tokens: &[&str]) -> bool {
 }
 
 /// Expand `grid` into template and auto-flow declarations.
-fn expand_grid(raw_value: &str, limits: &StyleLimits) -> Option<Vec<ExpandedDecl>> {
+fn expand_grid(raw_value: &str, limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let raw = raw_value.trim();
     if raw.is_empty() {
         return None;
     }
     if let Some(keyword) = parse_css_wide(raw) {
-        return Some(css_wide_decls(Grid, keyword));
+        css_wide_decls(Grid, keyword, out);
+        return Some(());
     }
     let tokens = split_components(raw, limits)?;
     if tokens.is_empty() {
         return None;
     }
     if !contains_auto_flow(&tokens) {
-        let mut decls = expand_grid_template(raw, limits)?;
-        decls.push(decl(GridAutoFlow, "row"));
-        decls.push(decl(GridAutoRows, "auto"));
-        decls.push(decl(GridAutoColumns, "auto"));
-        return Some(decls);
+        expand_grid_template_into(raw, limits, out)?;
+        out.push(decl(GridAutoFlow, "row"));
+        out.push(decl(GridAutoRows, "auto"));
+        out.push(decl(GridAutoColumns, "auto"));
+        return Some(());
     }
-    expand_grid_auto_flow(&tokens)
+    expand_grid_auto_flow(&tokens, out)
 }
 
 fn grid_decls(
@@ -624,7 +697,8 @@ fn grid_decls(
     auto_flow: &str,
     auto_rows: &str,
     auto_columns: &str,
-) -> Vec<ExpandedDecl> {
+    out: &mut Vec<ExpandedDecl>,
+) {
     let pairs = [
         (GridTemplateAreas, areas),
         (GridTemplateRows, rows),
@@ -633,7 +707,7 @@ fn grid_decls(
         (GridAutoRows, auto_rows),
         (GridAutoColumns, auto_columns),
     ];
-    pairs.into_iter().map(|(p, v)| decl(p, v)).collect()
+    out.extend(pairs.into_iter().map(|(p, v)| decl(p, v)));
 }
 
 fn parse_auto_flow_side(tokens: &[&str], flow: &str) -> Option<(String, String)> {
@@ -659,7 +733,7 @@ fn parse_auto_flow_side(tokens: &[&str], flow: &str) -> Option<(String, String)>
     Some((flow_value, track))
 }
 
-fn expand_grid_auto_flow(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+fn expand_grid_auto_flow(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let slash = tokens.iter().position(|t| *t == "/")?;
     let left = tokens.get(..slash)?;
     let right = tokens.get(slash + 1..)?;
@@ -674,23 +748,21 @@ fn expand_grid_auto_flow(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
     if left_flow {
         let (flow, auto_rows) = parse_auto_flow_side(left, "row")?;
         let columns = right.join(" ");
-        return Some(grid_decls(
-            "none", "none", &columns, &flow, &auto_rows, "auto",
-        ));
+        grid_decls("none", "none", &columns, &flow, &auto_rows, "auto", out);
+        return Some(());
     }
     let (flow, auto_columns) = parse_auto_flow_side(right, "column")?;
     let rows = left.join(" ");
-    Some(grid_decls(
-        "none",
-        &rows,
-        "none",
-        &flow,
-        "auto",
-        &auto_columns,
-    ))
+    grid_decls("none", &rows, "none", &flow, "auto", &auto_columns, out);
+    Some(())
 }
 
-fn grid_template_decls(areas: Option<&str>, rows: &str, columns: &str) -> Vec<ExpandedDecl> {
+fn grid_template_decls(
+    areas: Option<&str>,
+    rows: &str,
+    columns: &str,
+    out: &mut Vec<ExpandedDecl>,
+) {
     let (props, values) = match areas {
         Some(areas) => (
             [GridTemplateAreas, GridTemplateRows, GridTemplateColumns],
@@ -701,11 +773,7 @@ fn grid_template_decls(areas: Option<&str>, rows: &str, columns: &str) -> Vec<Ex
             [rows, columns, "none"],
         ),
     };
-    props
-        .into_iter()
-        .zip(values)
-        .map(|(p, v)| decl(p, v))
-        .collect()
+    out.extend(props.into_iter().zip(values).map(|(p, v)| decl(p, v)));
 }
 
 fn grid_template_rows(tokens: &[&str]) -> Option<(Option<String>, String)> {
@@ -777,7 +845,7 @@ fn is_font_size(tok: &str) -> bool {
     keyword_in(tok, SIZES) || is_length_like(tok)
 }
 
-fn expand_font(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+fn expand_font(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let mut style = "normal";
     let mut weight = "normal";
     let mut i = 0;
@@ -808,30 +876,33 @@ fn expand_font(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
         return None;
     }
     let family_text = family.join(" ");
-    Some(vec![
+    out.extend([
         decl(FontStyle, style),
         decl(FontWeight, weight),
         decl(FontSize, size),
         decl(LineHeight, line_height),
         decl(FontFamily, &family_text),
-    ])
+    ]);
+    Some(())
 }
 
-fn flex_decls(grow: &str, shrink: &str, basis: &str) -> Vec<ExpandedDecl> {
-    vec![
+fn flex_decls(grow: &str, shrink: &str, basis: &str, out: &mut Vec<ExpandedDecl>) {
+    out.extend([
         decl(FlexGrow, grow),
         decl(FlexShrink, shrink),
         decl(FlexBasis, basis),
-    ]
+    ]);
 }
 
-fn expand_flex(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+fn expand_flex(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     if let [only] = tokens {
         if only.eq_ignore_ascii_case("none") {
-            return Some(flex_decls("0", "0", "auto"));
+            flex_decls("0", "0", "auto", out);
+            return Some(());
         }
         if only.eq_ignore_ascii_case("auto") {
-            return Some(flex_decls("1", "1", "auto"));
+            flex_decls("1", "1", "auto", out);
+            return Some(());
         }
     }
     let mut grow = None;
@@ -849,14 +920,16 @@ fn expand_flex(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
             return None;
         }
     }
-    Some(flex_decls(
+    flex_decls(
         grow.unwrap_or("1"),
         shrink.unwrap_or("1"),
         basis.unwrap_or("0%"),
-    ))
+        out,
+    );
+    Some(())
 }
 
-fn expand_flex_flow(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+fn expand_flex_flow(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let mut direction = None;
     let mut wrap = None;
     for &tok in tokens {
@@ -875,22 +948,21 @@ fn expand_flex_flow(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
         }
     }
     let values = [direction.unwrap_or("initial"), wrap.unwrap_or("initial")];
-    Some(vec![
-        decl(FlexDirection, values[0]),
-        decl(FlexWrap, values[1]),
-    ])
+    out.extend([decl(FlexDirection, values[0]), decl(FlexWrap, values[1])]);
+    Some(())
 }
 
-fn expand_gap(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+fn expand_gap(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let (row, column) = match tokens {
         [a] => (*a, *a),
         [a, b] => (*a, *b),
         _ => return None,
     };
-    Some(vec![decl(RowGap, row), decl(ColumnGap, column)])
+    out.extend([decl(RowGap, row), decl(ColumnGap, column)]);
+    Some(())
 }
 
-fn expand_overflow(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+fn expand_overflow(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     const KEYWORDS: &[&str] = &["visible", "hidden", "clip", "scroll", "auto"];
     let (x, y) = match tokens {
         [a] => (*a, *a),
@@ -900,20 +972,23 @@ fn expand_overflow(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
     if !keyword_in(x, KEYWORDS) || !keyword_in(y, KEYWORDS) {
         return None;
     }
-    Some(vec![decl(OverflowX, x), decl(OverflowY, y)])
+    out.extend([decl(OverflowX, x), decl(OverflowY, y)]);
+    Some(())
 }
 
 fn expand_place(
     tokens: &[&str],
     align: PropertyId,
     justify: PropertyId,
-) -> Option<Vec<ExpandedDecl>> {
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
     let (a, j) = match tokens {
         [only] => (*only, *only),
         [first, second] => (*first, *second),
         _ => return None,
     };
-    Some(vec![decl(align, a), decl(justify, j)])
+    out.extend([decl(align, a), decl(justify, j)]);
+    Some(())
 }
 
 fn is_alignment_prefix(tok: &str, next: &str) -> bool {
@@ -925,7 +1000,8 @@ fn expand_place_align(
     tokens: &[&str],
     align: PropertyId,
     justify: PropertyId,
-) -> Option<Vec<ExpandedDecl>> {
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
     let mut groups: Vec<String> = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
@@ -946,10 +1022,11 @@ fn expand_place_align(
         [first, second] => (first.as_str(), second.as_str()),
         _ => return None,
     };
-    Some(vec![decl(align, a), decl(justify, j)])
+    out.extend([decl(align, a), decl(justify, j)]);
+    Some(())
 }
 
-fn expand_text_decoration(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+fn expand_text_decoration(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     const LINES: &[&str] = &["none", "underline", "overline", "line-through"];
     const STYLES: &[&str] = &["solid", "double", "dotted", "dashed", "wavy"];
     let mut lines: Vec<&str> = Vec::new();
@@ -976,15 +1053,16 @@ fn expand_text_decoration(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
     } else {
         lines.join(" ")
     };
-    Some(vec![
+    out.extend([
         decl(TextDecorationLine, &line_text),
         decl(TextDecorationStyle, style.unwrap_or("initial")),
         decl(TextDecorationColor, color.unwrap_or("initial")),
         decl(TextDecorationThickness, thickness.unwrap_or("initial")),
-    ])
+    ]);
+    Some(())
 }
 
-fn expand_list_style(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
+fn expand_list_style(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let mut style_type = None;
     let mut position = None;
     let mut image = None;
@@ -1001,11 +1079,12 @@ fn expand_list_style(tokens: &[&str]) -> Option<Vec<ExpandedDecl>> {
             return None;
         }
     }
-    Some(vec![
+    out.extend([
         decl(ListStyleType, style_type.unwrap_or("initial")),
         decl(ListStylePosition, position.unwrap_or("initial")),
         decl(ListStyleImage, image.unwrap_or("initial")),
-    ])
+    ]);
+    Some(())
 }
 
 #[cfg(test)]

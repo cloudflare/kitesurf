@@ -30,8 +30,14 @@ fn parse_color_depth(input: &str, dark_mode: bool, depth: u8) -> Option<ColorVal
     if s.is_empty() {
         return None;
     }
-    if let Some(hex) = s.strip_prefix('#') {
-        return parse_hex(hex);
+    if s.as_bytes()[0] == b'#' {
+        return parse_hex(&s[1..]);
+    }
+    if s.eq_ignore_ascii_case("transparent") {
+        return Some(ColorValue::Rgba([0, 0, 0, 0]));
+    }
+    if s.eq_ignore_ascii_case("currentcolor") {
+        return Some(ColorValue::CurrentColor);
     }
     let Some(open) = s.find('(') else {
         return parse_keyword(s);
@@ -54,6 +60,15 @@ fn parse_color_depth(input: &str, dark_mode: bool, depth: u8) -> Option<ColorVal
     }
 }
 
+const fn hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0xFF,
+    }
+}
+
 fn parse_hex(hex: &str) -> Option<ColorValue> {
     let bytes = hex.as_bytes();
     if !matches!(bytes.len(), 3 | 4 | 6 | 8) {
@@ -61,15 +76,22 @@ fn parse_hex(hex: &str) -> Option<ColorValue> {
     }
     let mut out = [0u8, 0, 0, 255];
     if bytes.len() <= 4 {
-        for (slot, &ch) in out.iter_mut().zip(bytes) {
-            *slot = (ch as char).to_digit(16)? as u8 * 17;
+        for (slot, &b) in out.iter_mut().zip(bytes) {
+            let n = hex_nibble(b);
+            if n == 0xFF {
+                return None;
+            }
+            *slot = n * 17;
         }
         return Some(ColorValue::Rgba(out));
     }
     for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-        let hi = (pair[0] as char).to_digit(16)? as u8;
-        let lo = (pair[1] as char).to_digit(16)? as u8;
-        *slot = hi * 16 + lo;
+        let hi = hex_nibble(pair[0]);
+        let lo = hex_nibble(pair[1]);
+        if hi == 0xFF || lo == 0xFF {
+            return None;
+        }
+        *slot = (hi << 4) | lo;
     }
     Some(ColorValue::Rgba(out))
 }
@@ -247,6 +269,8 @@ enum LabSpace {
     Oklch,
 }
 
+#[cold]
+#[inline(never)]
 fn parse_lab_family(inner: &str, space: LabSpace) -> Option<ColorValue> {
     let (parts, alpha_part) = color_args(inner)?;
     let (max_l, max_c, polar, oklab) = match space {
@@ -294,6 +318,8 @@ fn parse_mix_space(part: &str) -> Option<(&'static str, &'static str)> {
     Some((space, method))
 }
 
+#[cold]
+#[inline(never)]
 fn parse_color_mix(inner: &str, depth: u8) -> Option<ColorValue> {
     let parts = split_top_level(inner, b',');
     if parts.len() != 3 {
@@ -363,6 +389,8 @@ fn mix_colors(space: &str, method: &str, a: [u8; 4], pct_a: Option<f64>, b: [u8;
     Some(rgba8(rgb[0], rgb[1], rgb[2], out_alpha))
 }
 
+#[cold]
+#[inline(never)]
 #[rustfmt::skip]
 fn parse_color_function(inner: &str) -> Option<ColorValue> {
     let parts = split_top_level(inner, b'/');

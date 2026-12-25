@@ -36,7 +36,7 @@ fn parse_list(
     forgiving: bool,
     relative: bool,
 ) -> R<Vec<CompiledSelector>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(2);
     for part in split_commas(src) {
         let trimmed = part.trim();
         match (trimmed.is_empty(), forgiving) {
@@ -566,7 +566,7 @@ impl<'a> Parser<'a> {
         if self.pos < self.src.len() {
             return Err(UnexpectedToken);
         }
-        let mut ops = Vec::new();
+        let mut ops = Vec::with_capacity(4);
         let mut specificity = Specificity::ZERO;
         for (index, compound) in compounds.iter().enumerate().rev() {
             ops.extend(compound.ops.iter().cloned());
@@ -592,12 +592,15 @@ impl<'a> Parser<'a> {
         collect_features(&ops, &mut features);
         let rightmost = rightmost_key(&ops[..end]);
         let mask = ancestor_hash_mask(&ops);
+        let (required_states, doc_bloom_mask) = selector_requirements(&ops);
         Ok(CompiledSelector {
             ops,
             specificity,
             rightmost,
             pseudo_element,
             ancestor_hash_mask: mask,
+            required_states,
+            doc_bloom_mask,
             features,
         })
     }
@@ -760,6 +763,44 @@ fn ancestor_hash_mask(ops: &[SelectorOp]) -> [u64; 2] {
         }
     }
     mask
+}
+
+fn list_requirements_intersection(list: &[CompiledSelector]) -> (ElementState, [u64; 2]) {
+    let Some(first) = list.first() else {
+        return (ElementState::EMPTY, [0; 2]);
+    };
+    let mut states = first.required_states;
+    let mut bloom = first.doc_bloom_mask;
+    for selector in &list[1..] {
+        states = ElementState(states.0 & selector.required_states.0);
+        bloom[0] &= selector.doc_bloom_mask[0];
+        bloom[1] &= selector.doc_bloom_mask[1];
+    }
+    (states, bloom)
+}
+
+fn selector_requirements(ops: &[SelectorOp]) -> (ElementState, [u64; 2]) {
+    let mut states = ElementState::EMPTY;
+    let mut bloom = [0u64; 2];
+    for op in ops {
+        match op {
+            SelectorOp::Pseudo(PseudoClass::State(bits)) => states = states.union(*bits),
+            SelectorOp::Id(id) => set_mask_bit(&mut bloom, doc_bloom_hash(id)),
+            SelectorOp::Class(class) => set_mask_bit(&mut bloom, doc_bloom_hash(class)),
+            SelectorOp::Attr(attr) => set_mask_bit(&mut bloom, doc_bloom_hash(&attr.name)),
+            SelectorOp::Tag { name, .. } if !name.is_empty() => {
+                set_mask_bit(&mut bloom, doc_bloom_hash(name));
+            }
+            SelectorOp::Is(list) | SelectorOp::Has(list) => {
+                let (inner_states, inner_bloom) = list_requirements_intersection(list);
+                states = states.union(inner_states);
+                bloom[0] |= inner_bloom[0];
+                bloom[1] |= inner_bloom[1];
+            }
+            _ => {}
+        }
+    }
+    (states, bloom)
 }
 
 fn collect_features(ops: &[SelectorOp], features: &mut InvalidationFeatures) {

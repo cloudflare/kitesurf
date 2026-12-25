@@ -144,6 +144,8 @@ impl ApplyState {
             .get_or_insert_with(|| pool.cssom_extra(id).clone())
     }
 
+    #[cold]
+    #[inline(never)]
     fn rollback_target<'a>(
         &self,
         winners: &[WinnerDecl<'a>],
@@ -272,13 +274,19 @@ impl ApplyState {
                 self.specified_border_w[side]
             };
         }
-        let new_outline = if outline_none {
-            0.0
-        } else {
-            self.specified_outline_w
-        };
-        if (outline_width - new_outline).abs() > f32::EPSILON {
-            self.paint_mut(pool).outline_width = new_outline;
+        // Inherited projections carry outline_width = 0.0, so untouched elements skip
+        // cloning and interning PaintStyle here.
+        let outline_needs_zero =
+            self.paint.is_some() || pool.paint(self.box_style.paint).outline_width != 0.0;
+        if outline_needs_zero {
+            let new_outline = if outline_none {
+                0.0
+            } else {
+                self.specified_outline_w
+            };
+            if (outline_width - new_outline).abs() > f32::EPSILON {
+                self.paint_mut(pool).outline_width = new_outline;
+            }
         }
         if self.bg_is_current {
             let color = self.paint_ref(pool).color;
@@ -428,11 +436,6 @@ fn apply_winner<'a>(
     cache: &mut ShorthandCache<'a>,
 ) {
     let decl = &winners[idx];
-    let physical = resolve_logical_property(
-        decl.property,
-        state.box_style.writing_mode,
-        state.box_style.direction,
-    );
     let compiled = decl.compiled;
     if decl.pending_shorthand.is_none() && compiled != CompiledValue::Raw {
         if let CompiledValue::Wide(wide) = compiled {
@@ -443,6 +446,11 @@ fn apply_winner<'a>(
             }
             return;
         }
+        let physical = resolve_logical_property(
+            decl.property,
+            state.box_style.writing_mode,
+            state.box_style.direction,
+        );
         let font_size = if is_early_prop(decl.property) {
             state.parent_font_size(pool)
         } else {
@@ -453,6 +461,26 @@ fn apply_winner<'a>(
             return;
         }
     }
+    apply_winner_slow(state, winners, idx, env, limits, pool, cache);
+}
+
+#[cold]
+#[inline(never)]
+fn apply_winner_slow<'a>(
+    state: &mut ApplyState,
+    winners: &[WinnerDecl<'a>],
+    idx: usize,
+    env: ResolveEnv,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+    cache: &mut ShorthandCache<'a>,
+) {
+    let decl = &winners[idx];
+    let physical = resolve_logical_property(
+        decl.property,
+        state.box_style.writing_mode,
+        state.box_style.direction,
+    );
     let Some(resolved) = resolve_winner_value(decl, state, limits, pool, cache) else {
         apply_wide(state, physical, CssWideKeyword::Unset, pool);
         return;
@@ -473,6 +501,8 @@ fn apply_winner<'a>(
     apply_resolved(state, physical, &resolved, &ctx, env, limits, pool);
 }
 
+#[cold]
+#[inline(never)]
 fn apply_wide_or_rollback<'a>(
     state: &mut ApplyState,
     winners: &[WinnerDecl<'a>],
@@ -1709,6 +1739,23 @@ fn apply_rare_or_paint(
                 s.rare_mut(pool).column_gap = x;
             }
         }
+        _ => apply_cold_rare_or_paint(s, prop, v, ctx, env, limits, pool),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn apply_cold_rare_or_paint(
+    s: &mut ApplyState,
+    prop: PropertyId,
+    v: &str,
+    ctx: &EvalContext,
+    env: ResolveEnv,
+    limits: &StyleLimits,
+    pool: &StylePool,
+) {
+    use PropertyId::*;
+    match prop {
         TableLayout => {
             if let Some(x) = parse::parse_table_layout(v) {
                 s.rare_mut(pool).table_layout = x;
@@ -1772,6 +1819,8 @@ fn apply_rare_or_paint(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn apply_paint(
     s: &mut ApplyState,
     prop: PropertyId,
@@ -1897,6 +1946,8 @@ fn apply_paint(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn apply_extras(
     s: &mut ApplyState,
     prop: PropertyId,

@@ -13,13 +13,15 @@ use crate::cssom::PropertyRegistry;
 use crate::dom::{ElementState, MediaEnv};
 use crate::limits::StyleLimits;
 use crate::properties::{
-    expand_shorthand, lookup_property, lookup_shorthand, shorthand_longhands, PropertyId,
+    expand_shorthand_into, lookup_property, lookup_shorthand, shorthand_longhands, ExpandedDecl,
+    PropertyId,
 };
 use crate::selectors::{
-    parse_selector_list, CompiledSelector, NamespaceMatch, PseudoClass, RightmostKey,
-    RuleFeatureSet, SelectorList, SelectorOp, Specificity,
+    extract_rightmost_keys, parse_selector_list, Combinator, CompiledSelector, NamespaceMatch,
+    PseudoClass, PseudoElement, RightmostKey, RuleFeatureSet, SelectorList, SelectorOp,
+    Specificity,
 };
-use crate::syntax::{parse_stylesheet, AtRule, RawDecl, Rule, StyleRule};
+use crate::syntax::{parse_stylesheet_filtered, AtRule, RawDecl, Rule, StyleRule};
 
 #[path = "compiled_val.rs"]
 pub mod compiled_val;
@@ -85,6 +87,12 @@ pub struct IndexedDecl {
 }
 
 #[derive(Clone, Debug)]
+pub struct ScopeDef {
+    pub root: SelectorList,
+    pub limit: Option<SelectorList>,
+}
+
+#[derive(Clone, Debug)]
 pub struct IndexedRule {
     pub selector: CompiledSelector,
     pub origin: Origin,
@@ -92,8 +100,7 @@ pub struct IndexedRule {
     pub source_order: u32,
     pub decl_start: u32,
     pub decl_len: u32,
-    pub scope_root: Option<SelectorList>,
-    pub scope_limit: Option<SelectorList>,
+    pub scope_id: Option<u32>,
     pub bloom_safe: bool,
     pub has_content_decl: bool,
     pub container_query: Option<CompiledContainerQuery>,
@@ -110,15 +117,21 @@ pub struct RuleIndex {
     pub id_ranges: FxHashMap<AtomId, (u32, u32)>,
     pub class_ranges: FxHashMap<AtomId, (u32, u32)>,
     pub tag_ranges: FxHashMap<AtomId, (u32, u32)>,
+    pub attr_ranges: FxHashMap<AtomId, (u32, u32)>,
     pub by_attr: Vec<u32>,
     pub universal: Vec<u32>,
+    pub pseudo_rules: [Vec<u32>; 3],
+    pub scopes: Vec<ScopeDef>,
     pub has_structural_rules: bool,
     pub has_attr_rules: bool,
     pub feature_set: RuleFeatureSet,
     pub properties: PropertyRegistry,
     pub referenced_attrs: FxHashSet<String>,
     pub structural_tags: FxHashSet<AtomId>,
+    pub structural_classes: FxHashSet<AtomId>,
     pub has_unscoped_structural: bool,
+    pub has_unscoped_nth_or_sib: bool,
+    pub has_universal_pos_pseudo: bool,
     pub has_scope_rules: bool,
     pub has_container_rules: bool,
     pub has_pseudo_rules: bool,
@@ -135,6 +148,10 @@ impl RuleIndex {
 
     pub fn rules_for_tag(&self, tag_lower: &str) -> &[u32] {
         self.rules_for(&self.tag_ranges, tag_lower)
+    }
+
+    pub fn rules_for_attr(&self, attr_lower: &str) -> &[u32] {
+        self.rules_for(&self.attr_ranges, attr_lower)
     }
 
     pub fn universal_rules(&self) -> &[u32] {
@@ -176,6 +193,7 @@ pub fn build_rule_index<M: MediaEnv>(
         buckets: BucketBuilder::default(),
         layers: Vec::new(),
         source_order: 0,
+        scratch_shorthand: Vec::new(),
     };
     builder.add_sheet(ua_css, Origin::UserAgent);
     builder.layers.clear();
@@ -192,28 +210,51 @@ pub fn expand_raw_decl(
     limits: &StyleLimits,
     out: &mut Vec<IndexedDecl>,
 ) {
-    let (name, value) = (name.trim(), value.trim());
-    let mut push = |property: PropertyId,
-                    custom_name: Option<String>,
-                    value: String,
-                    pending_shorthand: Option<&'static str>| {
-        let compiled = if pending_shorthand.is_none() {
-            compile_value(property, &value)
-        } else {
-            CompiledValue::Raw
-        };
-        out.push(IndexedDecl {
-            property,
-            custom_name,
-            value,
-            important,
-            pending_shorthand,
-            compiled,
-        });
+    let mut scratch = Vec::new();
+    expand_raw_decl_into(name, value, important, limits, &mut scratch, out);
+}
+
+fn push_decl(
+    out: &mut Vec<IndexedDecl>,
+    property: PropertyId,
+    custom_name: Option<String>,
+    value: String,
+    important: bool,
+    pending_shorthand: Option<&'static str>,
+) {
+    let compiled = if pending_shorthand.is_none() {
+        compile_value(property, &value)
+    } else {
+        CompiledValue::Raw
     };
+    out.push(IndexedDecl {
+        property,
+        custom_name,
+        value,
+        important,
+        pending_shorthand,
+        compiled,
+    });
+}
+
+fn expand_raw_decl_into(
+    name: &str,
+    value: &str,
+    important: bool,
+    limits: &StyleLimits,
+    scratch: &mut Vec<ExpandedDecl>,
+    out: &mut Vec<IndexedDecl>,
+) {
+    let (name, value) = (name.trim(), value.trim());
     if name.starts_with("--") {
-        let custom_name = Some(name.to_owned());
-        push(PropertyId::Custom, custom_name, value.to_owned(), None);
+        push_decl(
+            out,
+            PropertyId::Custom,
+            Some(name.to_owned()),
+            value.to_owned(),
+            important,
+            None,
+        );
         return;
     }
     if name.is_empty() || value.is_empty() {
@@ -222,21 +263,36 @@ pub fn expand_raw_decl(
     if let Some((canonical, longhands)) = shorthand_longhands(name) {
         if contains_substitution(value) {
             for &property in longhands {
-                push(property, None, value.to_owned(), Some(canonical));
+                push_decl(
+                    out,
+                    property,
+                    None,
+                    value.to_owned(),
+                    important,
+                    Some(canonical),
+                );
             }
             return;
         }
     }
     if let Some(shorthand) = lookup_shorthand(name) {
-        if let Some(expanded) = expand_shorthand(shorthand, value, limits) {
-            for decl in expanded {
-                push(decl.property, None, decl.value, None);
-            }
+        scratch.clear();
+        expand_shorthand_into(shorthand, value, limits, scratch);
+        for item in scratch.drain(..) {
+            let compiled = compile_value(item.property, &item.value);
+            out.push(IndexedDecl {
+                property: item.property,
+                custom_name: None,
+                value: item.value,
+                important,
+                pending_shorthand: None,
+                compiled,
+            });
         }
         return;
     }
     if let Some(property) = lookup_property(name) {
-        push(property, None, value.to_owned(), None);
+        push_decl(out, property, None, value.to_owned(), important, None);
     }
 }
 
@@ -257,9 +313,6 @@ fn layer_rank(layers: &mut Vec<String>, name: &str) -> u16 {
     rank
 }
 
-type Scope = (SelectorList, Option<SelectorList>);
-type ScopeRef<'a> = Option<&'a Scope>;
-
 #[derive(Clone)]
 struct ContainerQuery {
     prelude: String,
@@ -270,7 +323,7 @@ struct RuleCtx<'a> {
     origin: Origin,
     layer_rank: u16,
     parent: Option<&'a str>,
-    scope: ScopeRef<'a>,
+    scope_id: Option<u32>,
     container_query: Option<ContainerQuery>,
 }
 
@@ -279,14 +332,14 @@ impl<'a> RuleCtx<'a> {
         origin: Origin,
         layer_rank: u16,
         parent: Option<&'a str>,
-        scope: ScopeRef<'a>,
+        scope_id: Option<u32>,
         container_query: Option<ContainerQuery>,
     ) -> Self {
         Self {
             origin,
             layer_rank,
             parent,
-            scope,
+            scope_id,
             container_query,
         }
     }
@@ -299,6 +352,7 @@ struct Builder<'a, M: MediaEnv> {
     buckets: BucketBuilder,
     layers: Vec<String>,
     source_order: u32,
+    scratch_shorthand: Vec<ExpandedDecl>,
 }
 
 #[derive(Default)]
@@ -307,6 +361,7 @@ struct BucketBuilder {
     ids: FxHashMap<AtomId, Vec<u32>>,
     classes: FxHashMap<AtomId, Vec<u32>>,
     tags: FxHashMap<AtomId, Vec<u32>>,
+    attrs: FxHashMap<AtomId, Vec<u32>>,
 }
 
 impl BucketBuilder {
@@ -315,7 +370,8 @@ impl BucketBuilder {
             RightmostKey::Id(id) => (self.atoms.intern(id), &mut self.ids),
             RightmostKey::Class(class) => (self.atoms.intern(class), &mut self.classes),
             RightmostKey::Tag(tag) => (self.atoms.intern_ascii_lowercase(tag), &mut self.tags),
-            RightmostKey::Attr(_) | RightmostKey::Universal => return,
+            RightmostKey::Attr(attr) => (self.atoms.intern_ascii_lowercase(attr), &mut self.attrs),
+            RightmostKey::Universal => return,
         };
         map.entry(atom).or_default().push(idx);
     }
@@ -323,7 +379,22 @@ impl BucketBuilder {
 
 impl<M: MediaEnv> Builder<'_, M> {
     fn add_sheet(&mut self, src: &str, origin: Origin) {
-        let sheet = parse_stylesheet(src, self.limits);
+        let media = self.media;
+        let limits = self.limits;
+        let mut keep_at = |name: &str, prelude: &str| {
+            let name = name.trim().trim_start_matches('@');
+            let prelude = prelude.trim();
+            if name.eq_ignore_ascii_case("media") {
+                return eval_media_query_list(prelude, media, limits);
+            }
+            if name.eq_ignore_ascii_case("supports") {
+                return eval_supports_condition(prelude, limits);
+            }
+            true
+        };
+        let sheet = parse_stylesheet_filtered(src, limits, &mut keep_at);
+        self.index.rules.reserve(sheet.rules.len());
+        self.index.decls.reserve(sheet.decls.len());
         self.index.properties.register_from_stylesheet(src, &sheet);
         let ctx = RuleCtx::new(origin, u16::MAX, None, None, None);
         self.add_rules(&sheet.rules, src, &sheet.decls, &ctx);
@@ -351,11 +422,7 @@ impl<M: MediaEnv> Builder<'_, M> {
         selectors.retain(|selector| {
             matches!(
                 selector.pseudo_element,
-                None | Some(
-                    crate::selectors::PseudoElement::Before
-                        | crate::selectors::PseudoElement::After
-                        | crate::selectors::PseudoElement::Marker
-                )
+                None | Some(PseudoElement::Before | PseudoElement::After | PseudoElement::Marker)
             )
         });
         if !selectors.is_empty() && rule.decl_len > 0 {
@@ -363,11 +430,12 @@ impl<M: MediaEnv> Builder<'_, M> {
             let lo = rule.decl_start as usize;
             let hi = rule.decl_start.saturating_add(rule.decl_len) as usize;
             let limits = self.limits;
+            let scratch = &mut self.scratch_shorthand;
             let out = &mut self.index.decls;
             for raw in decls.get(lo..hi).unwrap_or(&[]) {
                 let name = raw.name_span.slice(src);
                 let value = raw.value_span.slice(src);
-                expand_raw_decl(name, value, raw.important, limits, out);
+                expand_raw_decl_into(name, value, raw.important, limits, scratch, out);
             }
             let len = (self.index.decls.len() as u32).saturating_sub(start);
             if len > 0 {
@@ -380,7 +448,7 @@ impl<M: MediaEnv> Builder<'_, M> {
             ctx.origin,
             ctx.layer_rank,
             Some(&selector_text),
-            ctx.scope,
+            ctx.scope_id,
             ctx.container_query.clone(),
         );
         self.add_rules(&rule.nested_rules, src, decls, &child);
@@ -400,14 +468,14 @@ impl<M: MediaEnv> Builder<'_, M> {
             "layer" => return self.add_layer(at, src, decls, ctx),
             "container" => return self.add_container(at, src, decls, ctx),
             "scope" => {
-                let Some(scope) = self.resolve_scope(prelude, ctx.scope) else {
+                let Some(scope_id) = self.resolve_scope(prelude, ctx.scope_id) else {
                     return;
                 };
                 let child = RuleCtx::new(
                     ctx.origin,
                     ctx.layer_rank,
                     ctx.parent,
-                    Some(&scope),
+                    Some(scope_id),
                     ctx.container_query.clone(),
                 );
                 self.add_rules(&at.nested_rules, src, decls, &child);
@@ -432,7 +500,7 @@ impl<M: MediaEnv> Builder<'_, M> {
             ctx.origin,
             ctx.layer_rank,
             ctx.parent,
-            ctx.scope,
+            ctx.scope_id,
             Some(ContainerQuery {
                 prelude: text,
                 compiled,
@@ -465,7 +533,7 @@ impl<M: MediaEnv> Builder<'_, M> {
             ctx.origin,
             rank,
             ctx.parent,
-            ctx.scope,
+            ctx.scope_id,
             ctx.container_query.clone(),
         );
         self.add_rules(&at.nested_rules, src, decls, &child);
@@ -475,10 +543,9 @@ impl<M: MediaEnv> Builder<'_, M> {
         self.layers.get(rank as usize).map_or("", String::as_str)
     }
 
-    fn resolve_scope(&self, prelude: &str, inherited: Option<&Scope>) -> Option<Scope> {
+    fn resolve_scope(&mut self, prelude: &str, inherited: Option<u32>) -> Option<u32> {
         if prelude.is_empty() {
-            let (root, limit) = inherited?;
-            return Some((root.clone(), limit.clone()));
+            return inherited;
         }
         let (root_text, rest) = take_paren_group(prelude)?;
         let root = parse_selector_list(root_text, self.limits).ok()?;
@@ -495,7 +562,9 @@ impl<M: MediaEnv> Builder<'_, M> {
             }
             limit = Some(parse_selector_list(limit_text, self.limits).ok()?);
         }
-        Some((root, limit))
+        let id = self.index.scopes.len() as u32;
+        self.index.scopes.push(ScopeDef { root, limit });
+        Some(id)
     }
 
     fn push_rules(
@@ -507,10 +576,8 @@ impl<M: MediaEnv> Builder<'_, M> {
     ) {
         let source_order = self.source_order;
         self.source_order = self.source_order.wrapping_add(1);
-        let scope_root = ctx.scope.map(|scope| scope.0.clone());
-        let scope_limit = ctx.scope.and_then(|scope| scope.1.clone());
         for selector in list {
-            let bloom_safe = selector.features.attrs.is_empty() && ctx.scope.is_none();
+            let bloom_safe = selector.features.attrs.is_empty() && ctx.scope_id.is_none();
             let is_trivial_single = selector_is_trivial_single(&selector, ctx);
             let requires_state = rightmost_compound_state(&selector.ops);
             let rule = IndexedRule {
@@ -520,8 +587,7 @@ impl<M: MediaEnv> Builder<'_, M> {
                 source_order,
                 decl_start: range.0,
                 decl_len: range.1,
-                scope_root: scope_root.clone(),
-                scope_limit: scope_limit.clone(),
+                scope_id: ctx.scope_id,
                 bloom_safe,
                 has_content_decl,
                 container_query: ctx
@@ -539,37 +605,115 @@ impl<M: MediaEnv> Builder<'_, M> {
         let idx = self.index.rules.len() as u32;
         self.index.feature_set.collect_selector(&rule.selector);
         let features = &rule.selector.features;
-        let structural = features.uses_structural || features.uses_has;
-        self.index.has_structural_rules |= structural;
-        self.index.has_scope_rules |= rule.scope_root.is_some();
+        self.index.has_structural_rules |= features.uses_structural || features.uses_has;
+        self.index.has_scope_rules |= rule.scope_id.is_some();
         self.index.has_container_rules |= rule.container_query.is_some();
-        self.index.has_pseudo_rules |= rule.selector.pseudo_element.is_some()
-            || rule
-                .selector
-                .ops
-                .iter()
-                .any(|op| matches!(op, SelectorOp::Pseudo(_)));
+        self.index.has_pseudo_rules |= rule.selector.pseudo_element.is_some();
         for attr in &features.attrs {
             self.index
                 .referenced_attrs
                 .insert(attr.to_ascii_lowercase());
         }
-        if structural {
-            match &rule.selector.rightmost {
-                RightmostKey::Tag(tag) => {
-                    let atom = self.buckets.atoms.intern_ascii_lowercase(tag);
-                    self.index.structural_tags.insert(atom);
+        self.classify_structural(&rule.selector);
+        let pseudo_slot = match rule.selector.pseudo_element {
+            Some(PseudoElement::Before) => Some(0),
+            Some(PseudoElement::After) => Some(1),
+            Some(PseudoElement::Marker) => Some(2),
+            _ => None,
+        };
+        if let Some(slot) = pseudo_slot {
+            self.index.pseudo_rules[slot].push(idx);
+        } else {
+            let keys = extract_rightmost_keys(&rule.selector);
+            let mut universal = keys.is_empty();
+            for key in keys {
+                match &key {
+                    RightmostKey::Universal => universal = true,
+                    RightmostKey::Attr(_) => {
+                        self.index.by_attr.push(idx);
+                        self.buckets.push(&key, idx);
+                    }
+                    _ => self.buckets.push(&key, idx),
                 }
-                _ => self.index.has_unscoped_structural = true,
             }
-        }
-        match &rule.selector.rightmost {
-            RightmostKey::Attr(_) => self.index.by_attr.push(idx),
-            RightmostKey::Universal => self.index.universal.push(idx),
-            key => self.buckets.push(key, idx),
+            if universal {
+                self.index.universal.push(idx);
+            }
         }
         self.index.has_attr_rules |= !features.attrs.is_empty() || !self.index.by_attr.is_empty();
         self.index.rules.push(rule);
+    }
+
+    fn classify_structural(&mut self, sel: &CompiledSelector) {
+        let ops = &sel.ops;
+        let mut index = 0;
+        let mut prev_sib = false;
+        while index < ops.len() {
+            let start = index;
+            while index < ops.len() && !matches!(ops[index], SelectorOp::Combinator(_)) {
+                index += 1;
+            }
+            let next_sib = matches!(
+                ops.get(index),
+                Some(SelectorOp::Combinator(
+                    Combinator::NextSibling | Combinator::SubsequentSibling
+                ))
+            );
+            self.classify_compound(&ops[start..index], prev_sib || next_sib);
+            prev_sib = next_sib;
+            if index < ops.len() {
+                index += 1;
+            }
+        }
+    }
+
+    fn classify_compound(&mut self, compound: &[SelectorOp], touches_sib: bool) {
+        let mut pos_only = false;
+        let mut hard = touches_sib;
+        let mut scoped = false;
+        for op in compound {
+            match op {
+                SelectorOp::Class(_)
+                | SelectorOp::Tag { .. }
+                | SelectorOp::Id(_)
+                | SelectorOp::Attr(_) => scoped = true,
+                SelectorOp::Pseudo(pseudo) => {
+                    pos_only |= is_pos_only_pseudo(pseudo);
+                    hard |= is_hard_pseudo(pseudo);
+                }
+                SelectorOp::Has(_) => hard = true,
+                SelectorOp::Is(list) | SelectorOp::Not(list) => hard |= list_has_hard(list),
+                _ => {}
+            }
+        }
+        if !pos_only && !hard {
+            return;
+        }
+        if scoped {
+            self.record_compound_scope(compound);
+            return;
+        }
+        if hard {
+            self.index.has_unscoped_nth_or_sib = true;
+        } else {
+            self.index.has_universal_pos_pseudo = true;
+        }
+    }
+
+    fn record_compound_scope(&mut self, compound: &[SelectorOp]) {
+        for op in compound {
+            match op {
+                SelectorOp::Class(class) => {
+                    let atom = self.buckets.atoms.intern(class);
+                    self.index.structural_classes.insert(atom);
+                }
+                SelectorOp::Tag { name, .. } if !name.is_empty() => {
+                    let atom = self.buckets.atoms.intern_ascii_lowercase(name);
+                    self.index.structural_tags.insert(atom);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn finish(self) -> RuleIndex {
@@ -580,9 +724,58 @@ impl<M: MediaEnv> Builder<'_, M> {
         index.id_ranges = pack_buckets(buckets.ids, &mut bucket_rules);
         index.class_ranges = pack_buckets(buckets.classes, &mut bucket_rules);
         index.tag_ranges = pack_buckets(buckets.tags, &mut bucket_rules);
+        index.attr_ranges = pack_buckets(buckets.attrs, &mut bucket_rules);
         index.bucket_rules = bucket_rules;
+        index.has_unscoped_structural = index.has_unscoped_nth_or_sib;
         index
     }
+}
+
+fn is_pos_only_pseudo(pseudo: &PseudoClass) -> bool {
+    matches!(
+        pseudo,
+        PseudoClass::FirstChild
+            | PseudoClass::LastChild
+            | PseudoClass::OnlyChild
+            | PseudoClass::Empty
+            | PseudoClass::Root
+    )
+}
+
+fn is_hard_pseudo(pseudo: &PseudoClass) -> bool {
+    matches!(
+        pseudo,
+        PseudoClass::FirstOfType
+            | PseudoClass::LastOfType
+            | PseudoClass::OnlyOfType
+            | PseudoClass::Nth { .. }
+    )
+}
+
+fn list_has_hard(list: &[CompiledSelector]) -> bool {
+    list.iter().any(selector_has_hard)
+}
+
+fn selector_has_hard(selector: &CompiledSelector) -> bool {
+    let mut has_sib = false;
+    for op in &selector.ops {
+        match op {
+            SelectorOp::Combinator(Combinator::NextSibling | Combinator::SubsequentSibling) => {
+                has_sib = true;
+            }
+            SelectorOp::Pseudo(pseudo) => {
+                if is_pos_only_pseudo(pseudo) || is_hard_pseudo(pseudo) {
+                    return true;
+                }
+            }
+            SelectorOp::Has(_) => return true,
+            SelectorOp::Is(list) | SelectorOp::Not(list) if list_has_hard(list) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    has_sib
 }
 
 fn pack_buckets(
@@ -620,8 +813,9 @@ pub(crate) fn with_ascii_lower<R>(text: &str, f: impl FnOnce(&str) -> R) -> R {
 }
 
 fn selector_is_trivial_single(selector: &CompiledSelector, ctx: &RuleCtx<'_>) -> bool {
-    let plain =
-        selector.pseudo_element.is_none() && ctx.scope.is_none() && ctx.container_query.is_none();
+    let plain = selector.pseudo_element.is_none()
+        && ctx.scope_id.is_none()
+        && ctx.container_query.is_none();
     plain
         && matches!(
             selector.ops.as_slice(),

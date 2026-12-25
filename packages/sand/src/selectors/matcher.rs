@@ -4,11 +4,35 @@
 
 use super::*;
 use crate::dom::DomView;
+use smallvec::SmallVec;
 
 type Ctx = MatchContext;
 type Sel = CompiledSelector;
+type NodeStack = SmallVec<[NodeId; 16]>;
+
+#[inline]
+fn passes_doc_presence(sel: &Sel, ctx: &Ctx) -> bool {
+    let states_missing = sel.required_states.0 != 0
+        && ctx
+            .doc_state_mask
+            .is_some_and(|mask| (mask.0 & sel.required_states.0) != sel.required_states.0);
+    if states_missing {
+        return false;
+    }
+    let bloom_missing = (sel.doc_bloom_mask[0] | sel.doc_bloom_mask[1]) != 0
+        && ctx
+            .doc_bloom
+            .is_some_and(|bloom| !bloom.matches_mask(sel.doc_bloom_mask));
+    if bloom_missing {
+        return false;
+    }
+    true
+}
 
 pub fn matches_selector<D: DomView>(dom: &D, node: NodeId, sel: &Sel, ctx: &Ctx) -> bool {
+    if !passes_doc_presence(sel, ctx) {
+        return false;
+    }
     let allowed = ctx
         .ancestor_filter
         .as_ref()
@@ -99,6 +123,7 @@ fn match_prev_siblings<D: DomView>(dom: &D, node: NodeId, rest: &[SelectorOp], c
     false
 }
 
+#[inline]
 fn match_compound<D: DomView>(dom: &D, node: NodeId, ops: &[SelectorOp], ctx: &Ctx) -> bool {
     dom.is_element(node) && ops.iter().all(|op| match_op(dom, node, op, ctx))
 }
@@ -152,7 +177,7 @@ fn relative_combinator(rel: &Sel) -> Combinator {
     }
 }
 
-fn push_element_children<D: DomView>(dom: &D, parent: NodeId, stack: &mut Vec<NodeId>) {
+fn push_element_children<D: DomView>(dom: &D, parent: NodeId, stack: &mut NodeStack) {
     let mut child = dom.first_child(parent);
     while let Some(current) = child {
         if dom.is_element(current) {
@@ -163,11 +188,32 @@ fn push_element_children<D: DomView>(dom: &D, parent: NodeId, stack: &mut Vec<No
 }
 
 fn match_relative<D: DomView>(dom: &D, anchor: NodeId, rel: &Sel, ctx: &Ctx) -> bool {
+    if !passes_doc_presence(rel, ctx) {
+        return false;
+    }
     let mut sub = ctx.clone();
     sub.scope_root = Some(anchor);
     sub.ancestor_filter = None;
     let comb = relative_combinator(rel);
-    let mut stack = Vec::new();
+    let inner_end = rel.ops.len().saturating_sub(2);
+    let inner = rel.ops[..inner_end]
+        .iter()
+        .any(|op| matches!(op, SelectorOp::Combinator(_)));
+    if comb == Combinator::Child && !inner {
+        let mut child = dom.first_child(anchor);
+        while let Some(current) = child {
+            if dom.is_element(current) && matches_selector(dom, current, rel, &sub) {
+                return true;
+            }
+            child = dom.next_sibling(current);
+        }
+        return false;
+    }
+    if comb == Combinator::NextSibling && !inner {
+        return element_sibling(dom, anchor, true)
+            .is_some_and(|sibling| matches_selector(dom, sibling, rel, &sub));
+    }
+    let mut stack = NodeStack::new();
     match comb {
         Combinator::Child | Combinator::Descendant => {
             push_element_children(dom, anchor, &mut stack);
@@ -183,10 +229,6 @@ fn match_relative<D: DomView>(dom: &D, anchor: NodeId, rel: &Sel, ctx: &Ctx) -> 
             }
         }
     }
-    let inner_end = rel.ops.len().saturating_sub(2);
-    let inner = rel.ops[..inner_end]
-        .iter()
-        .any(|op| matches!(op, SelectorOp::Combinator(_)));
     let descend = !matches!(comb, Combinator::Child) || inner;
     while let Some(node) = stack.pop() {
         if matches_selector(dom, node, rel, &sub) {
@@ -258,6 +300,7 @@ fn element_sibling<D: DomView>(dom: &D, node: NodeId, forward: bool) -> Option<N
     None
 }
 
+#[cold]
 fn has_sibling_of_type<D: DomView>(dom: &D, node: NodeId, forward: bool) -> bool {
     let Some(tag) = dom.tag_name(node) else {
         return false;
@@ -298,6 +341,7 @@ fn match_lang<D: DomView>(dom: &D, node: NodeId, lang: &str) -> bool {
     false
 }
 
+#[cold]
 fn match_nth<D: DomView>(
     dom: &D,
     node: NodeId,
@@ -346,9 +390,16 @@ fn match_attr<D: DomView>(dom: &D, node: NodeId, attr: &AttrSelector) -> bool {
     let Some(actual) = dom.attr_value(node, attr.name.as_str()) else {
         return false;
     };
-    if attr.op == AttrOp::Exists {
-        return true;
+    match attr.op {
+        AttrOp::Exists => true,
+        AttrOp::Exact if !attr.case_insensitive => actual == attr.value.as_str(),
+        AttrOp::Exact => actual.eq_ignore_ascii_case(attr.value.as_str()),
+        _ => match_attr_slow(actual, attr),
     }
+}
+
+#[cold]
+fn match_attr_slow(actual: &str, attr: &AttrSelector) -> bool {
     let ci = attr.case_insensitive;
     let actual = fold(actual, ci);
     let expected = fold(attr.value.as_str(), ci);

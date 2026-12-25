@@ -33,15 +33,24 @@ fn update_delims(kind: TokenKind, paren: &mut u32, bracket: &mut u32, brace: &mu
 }
 
 pub fn parse_stylesheet(src: &str, limits: &StyleLimits) -> Stylesheet {
+    parse_stylesheet_filtered(src, limits, &mut |_: &str, _: &str| true)
+}
+
+pub fn parse_stylesheet_filtered(
+    src: &str,
+    limits: &StyleLimits,
+    keep_at: &mut dyn FnMut(&str, &str) -> bool,
+) -> Stylesheet {
     let (tokens, truncated) = tokenize(src, limits);
     let mut parser = Parser {
         src,
         tokens: &tokens,
         limits,
-        decls: Vec::new(),
+        keep_at,
+        decls: Vec::with_capacity((tokens.len() / 8).min(4096)),
         pos: 0,
     };
-    let mut rules = Vec::new();
+    let mut rules = Vec::with_capacity((tokens.len() / 16).min(1024));
     parser.parse_rule_list(&mut rules, 0, None, false);
     Stylesheet {
         rules,
@@ -52,11 +61,13 @@ pub fn parse_stylesheet(src: &str, limits: &StyleLimits) -> Stylesheet {
 
 pub fn parse_declaration_list(src: &str, limits: &StyleLimits) -> Vec<RawDecl> {
     let (tokens, _) = tokenize(src, limits);
+    let mut keep_all = |_: &str, _: &str| true;
     let mut parser = Parser {
         src,
         tokens: &tokens,
         limits,
-        decls: Vec::new(),
+        keep_at: &mut keep_all,
+        decls: Vec::with_capacity((tokens.len() / 8).min(4096)),
         pos: 0,
     };
     parser.parse_decl_block(false);
@@ -67,6 +78,7 @@ struct Parser<'a> {
     src: &'a str,
     tokens: &'a [Token],
     limits: &'a StyleLimits,
+    keep_at: &'a mut dyn FnMut(&str, &str) -> bool,
     decls: Vec<RawDecl>,
     pos: usize,
 }
@@ -137,6 +149,21 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[cold]
+    fn skip_at_depth_limit(&mut self, in_block: bool) {
+        if in_block {
+            self.skip_block_body();
+        } else {
+            self.pos = self.tokens.len();
+        }
+    }
+
+    #[cold]
+    fn skip_empty_style_block(&mut self) {
+        self.skip_block_body();
+        self.consume_rbrace();
+    }
+
     fn parse_rule_list(
         &mut self,
         out: &mut Vec<Rule>,
@@ -145,11 +172,7 @@ impl<'a> Parser<'a> {
         in_block: bool,
     ) {
         if depth >= self.limits.max_nesting_depth {
-            if in_block {
-                self.skip_block_body();
-            } else {
-                self.pos = self.tokens.len();
-            }
+            self.skip_at_depth_limit(in_block);
             return;
         }
         loop {
@@ -256,8 +279,7 @@ impl<'a> Parser<'a> {
         }
         let _ = self.bump();
         if end <= start {
-            self.skip_block_body();
-            self.consume_rbrace();
+            self.skip_empty_style_block();
             return None;
         }
         let mut own_decls = Vec::new();
@@ -317,26 +339,30 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
         }
+        let prelude = Span::new(prelude_start, prelude_end);
         if !has_block {
-            let prelude = Span::new(prelude_start, prelude_end);
             out.push(self.statement_at_rule(name_span, prelude));
             return;
         }
         let lbrace = self.bump();
+        let name = name_span.slice(self.src);
         let decl_start = self.decls.len() as u32;
         let mut nested = Vec::new();
-        let child_depth = depth.saturating_add(1);
-        let name = name_span.slice(self.src);
-        if is_decl_at_rule(name) {
-            self.parse_at_decl_block(child_depth);
+        if (self.keep_at)(name, prelude.slice(self.src)) {
+            let child_depth = depth.saturating_add(1);
+            if is_decl_at_rule(name) {
+                self.parse_at_decl_block(child_depth);
+            } else {
+                self.parse_rule_list(&mut nested, child_depth, None, true);
+            }
         } else {
-            self.parse_rule_list(&mut nested, child_depth, None, true);
+            self.skip_block_body();
         }
         let close_end = self.consume_rbrace().unwrap_or(lbrace.span.end);
         let decl_len = (self.decls.len() as u32).saturating_sub(decl_start);
         out.push(Rule::At(AtRule {
             name_span,
-            prelude_span: Span::new(prelude_start, prelude_end),
+            prelude_span: prelude,
             block_span: Some(Span::new(lbrace.span.start, close_end)),
             nested_rules: nested,
             decl_start,
@@ -346,7 +372,8 @@ impl<'a> Parser<'a> {
 
     fn parse_at_decl_block(&mut self, depth: u16) {
         if depth >= self.limits.max_nesting_depth {
-            return self.skip_block_body();
+            self.skip_at_depth_limit(true);
+            return;
         }
         self.parse_decl_block(true);
     }
@@ -512,6 +539,28 @@ mod tests {
         assert!(decls[0].important);
         assert_eq!(decls[1].value_span.slice(src), "calc(1px + (2px))");
         assert_eq!(decls[2].name_span.slice(src), "--x");
+    }
+
+    #[test]
+    fn filters_at_rule_blocks_without_parsing_interior() {
+        let src = "@media print { .a { color: red; } } @media screen { .b { color: blue; } }";
+        let mut keep = |name: &str, prelude: &str| {
+            !name.eq_ignore_ascii_case("@media") || !prelude.contains("print")
+        };
+        let sheet = parse_stylesheet_filtered(src, &limits(), &mut keep);
+        assert_eq!(sheet.rules.len(), 2);
+        let Rule::At(skipped) = &sheet.rules[0] else {
+            panic!("expected at-rule")
+        };
+        assert!(skipped.nested_rules.is_empty());
+        assert!(skipped.block_span.is_some());
+        let Rule::At(kept) = &sheet.rules[1] else {
+            panic!("expected at-rule")
+        };
+        assert_eq!(kept.nested_rules.len(), 1);
+        assert_eq!(sheet.decls.len(), 1);
+        let full = parse_stylesheet(src, &limits());
+        assert_eq!(full.decls.len(), 2);
     }
 
     #[test]

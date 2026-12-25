@@ -15,6 +15,15 @@ pub enum VarError {
     Malformed,
 }
 
+/// Zero-alloc ASCII byte scan for a `var(` or `env(` call window. Inputs without one
+/// pass through unchanged, so the tokenizer and Expander are skipped entirely.
+fn contains_var_call(s: &str) -> bool {
+    s.as_bytes().windows(4).any(|w| {
+        let kind = (w[0] | 0x20, w[1] | 0x20, w[2] | 0x20);
+        matches!(kind, (b'v', b'a', b'r') | (b'e', b'n', b'v')) && w[3] == b'('
+    })
+}
+
 /// Substitute every var() call in input using lookup for custom property values.
 pub fn substitute_vars<'a, F>(
     input: &str,
@@ -24,6 +33,9 @@ pub fn substitute_vars<'a, F>(
 where
     F: Fn(&str) -> Option<&'a str>,
 {
+    if !contains_var_call(input) {
+        return Ok(input.to_owned());
+    }
     let mut expander = Expander {
         lookup,
         limits,

@@ -289,6 +289,16 @@ impl<'a> DomView for WaveDomAdapter<'a> {
             pred(local)
         })
     }
+    fn for_each_attr_name(&self, node: NodeId, mut visit: impl FnMut(&str)) -> bool {
+        let Some(el) = self.element(node) else {
+            return true;
+        };
+        for attr in el.attrs(self.doc.attr_pool()) {
+            let local: &str = &attr.local;
+            visit(local);
+        }
+        true
+    }
     fn attr_value(&self, node: NodeId, name: &str) -> Option<&str> {
         element_attr(self.doc, self.element(node)?, name)
     }
