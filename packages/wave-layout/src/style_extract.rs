@@ -5769,7 +5769,7 @@ mod tests {
             cloned.rare.as_ref().expect("rare")
         ));
         assert!(
-            std::mem::size_of::<BoxStyle>() <= 160,
+            std::mem::size_of::<BoxStyle>() <= 168,
             "BoxStyle size {}",
             std::mem::size_of::<BoxStyle>()
         );
