@@ -12,6 +12,8 @@ pub mod diff;
 pub mod dom_adapter;
 pub mod wave_bridge;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
@@ -191,6 +193,51 @@ pub fn read_html_file(path: &Path) -> Result<String, String> {
     Ok(text)
 }
 
+pub type BaselineCounts = BTreeMap<(String, String), usize>;
+
+/// Parses sorted `<stem>\t<property>\t<count>` baseline lines.
+pub fn parse_baseline(text: &str) -> Result<BaselineCounts, String> {
+    let mut counts = BaselineCounts::new();
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [stem, property, raw] = fields.as_slice() else {
+            return Err(format!("error: malformed baseline line {}", index + 1));
+        };
+        let count: usize = raw
+            .parse()
+            .map_err(|_| format!("error: invalid baseline count on line {}", index + 1))?;
+        counts.insert((stem.to_string(), property.to_string()), count);
+    }
+    Ok(counts)
+}
+
+/// Renders counts as sorted baseline lines, sorted by stem then property.
+pub fn format_baseline(counts: &BaselineCounts) -> String {
+    let mut out = String::new();
+    for ((stem, property), count) in counts {
+        let _ = writeln!(out, "{stem}\t{property}\t{count}");
+    }
+    out
+}
+
+/// Compares counts against a baseline (missing = 0) as ((stem, property), before, after).
+pub fn compare_baseline(
+    current: &BaselineCounts,
+    baseline: &BaselineCounts,
+) -> Vec<((String, String), usize, usize)> {
+    let keys: BTreeSet<&(String, String)> = current.keys().chain(baseline.keys()).collect();
+    keys.into_iter()
+        .filter_map(|key| {
+            let before = baseline.get(key).copied().unwrap_or(0);
+            let after = current.get(key).copied().unwrap_or(0);
+            (before != after).then_some((key.clone(), before, after))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +303,39 @@ body { margin: 8px; color: rgb(10, 20, 30); }
             buckets: Vec::new(),
         };
         assert!(format_report(&empty).contains("property"));
+    }
+
+    #[test]
+    fn baseline_parse_and_format_round_trip() {
+        let text = "page-a\tdisplay\t2\npage-b\twidth\t1\n";
+        let parsed = parse_baseline(text).expect("parse baseline");
+        let key = ("page-a".to_owned(), "display".to_owned());
+        assert_eq!(parsed.get(&key), Some(&2));
+        assert_eq!(format_baseline(&parsed), text);
+        assert!(parse_baseline("page-a\tdisplay\n").is_err());
+        assert!(parse_baseline("page-a\tdisplay\tmany\n").is_err());
+    }
+
+    #[test]
+    fn baseline_compare_flags_regressions_and_improvements() {
+        let baseline = parse_baseline("a\tdisplay\t2\na\twidth\t3\nb\theight\t1\n").expect("parse");
+        let current = parse_baseline("a\tdisplay\t4\na\twidth\t1\nc\tcolor\t1\n").expect("parse");
+        let deltas = compare_baseline(&current, &baseline);
+        let labels: Vec<(&str, &str, bool)> = deltas
+            .iter()
+            .map(|((stem, property), before, after)| {
+                (stem.as_str(), property.as_str(), after > before)
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                ("a", "display", true),
+                ("a", "width", false),
+                ("b", "height", false),
+                ("c", "color", true),
+            ]
+        );
+        assert!(compare_baseline(&baseline, &baseline).is_empty());
     }
 }

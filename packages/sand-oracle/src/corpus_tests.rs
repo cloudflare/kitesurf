@@ -277,3 +277,48 @@ fn shadows_transforms_filters_and_clip_path() {
     let body = r#"<div class="fx">effects</div>"#;
     check(css, body);
 }
+
+#[test]
+fn outline_width_uses_computed_width_for_transparent_and_none() {
+    let css = r#"
+.a { outline: 2px solid transparent; }
+.b { outline: 3px solid rgb(10, 20, 30); }
+.c { outline-width: 8px; outline-style: none; }
+.d { outline: 1px solid red; outline-style: none; }
+"#;
+    let body = r#"
+<div class="a">a</div>
+<div class="b">b</div>
+<div class="c">c</div>
+<div class="d">d</div>
+"#;
+    check(css, body);
+}
+
+#[test]
+fn font_size_reports_computed_size_with_size_adjust() {
+    let css = r#"
+.a { font-size: 16px; font-size-adjust: 0.52; }
+.b { font-size: 20px; font-size-adjust: 0.52; }
+.c { font-size: 16px; }
+"#;
+    let body = r#"
+<div class="a">a</div>
+<div class="b">b</div>
+<div class="c">c</div>
+"#;
+    check(css, body);
+}
+
+#[test]
+fn translate_calc_matches_linear_px_percent() {
+    let css = r#"
+.a { transform: translateX(calc(-16px + -100%)); }
+.b { transform: translate(calc(10px + 50%), 4px); }
+"#;
+    let body = r#"
+<div class="a">a</div>
+<div class="b">b</div>
+"#;
+    check(css, body);
+}

@@ -7,7 +7,10 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use sand_oracle::{compare_html_timed_with_mem, read_html_file, MemHooks, MemStats, OracleReport};
+use sand_oracle::{
+    compare_baseline, compare_html_timed_with_mem, format_baseline, parse_baseline, read_html_file,
+    BaselineCounts, MemHooks, MemStats, OracleReport,
+};
 
 const DEFAULT_TOP: usize = 30;
 
@@ -98,6 +101,8 @@ impl MemHooks for GlobalMemHooks {
 struct Options {
     dual_check: bool,
     top: usize,
+    baseline: Option<String>,
+    write_baseline: Option<String>,
     paths: Vec<String>,
 }
 
@@ -125,6 +130,14 @@ fn main() -> ExitCode {
     if options.paths.is_empty() {
         return usage();
     }
+    let baseline = match options.baseline.as_deref().map(read_baseline).transpose() {
+        Ok(counts) => counts,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut counts = BaselineCounts::new();
     let mut merged = OracleReport {
         elements_compared: 0,
         properties_compared: 0,
@@ -173,6 +186,10 @@ fn main() -> ExitCode {
         totals.sand_live += timed.sand_mem.retained_bytes;
         totals.stylo_allocs += timed.stylo_mem.allocs;
         totals.sand_allocs += timed.sand_mem.allocs;
+        for bucket in &report.buckets {
+            let key = (page_stem(path), bucket.property.clone());
+            *counts.entry(key).or_insert(0) += bucket.mismatch_count;
+        }
         mismatched |= report.total_mismatches > 0;
         merged.merge(report);
     }
@@ -194,14 +211,44 @@ fn main() -> ExitCode {
     merged.buckets.truncate(options.top);
     println!("== merged ==");
     print!("{}", sand_oracle::diff::format_report(&merged));
-    if options.dual_check && mismatched {
+    let mut regressed = false;
+    if let Some(baseline) = &baseline {
+        println!("== baseline ==");
+        for ((stem, property), before, after) in compare_baseline(&counts, baseline) {
+            let label = if after > before {
+                "REGRESSION"
+            } else {
+                "IMPROVED"
+            };
+            println!("{label}\t{stem}\t{property}\t{before} -> {after}");
+            regressed |= after > before;
+        }
+    }
+    if let Some(path) = &options.write_baseline {
+        if let Err(err) = std::fs::write(path, format_baseline(&counts)) {
+            eprintln!("cannot write baseline {path}: {err}");
+            return ExitCode::from(1);
+        }
+    }
+    if regressed || (options.dual_check && mismatched) {
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
 }
 
+fn read_baseline(path: &str) -> Result<BaselineCounts, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| format!("cannot read baseline {path}: {err}"))?;
+    parse_baseline(&text)
+}
+
+fn page_stem(path: &str) -> String {
+    let stem = Path::new(path).file_stem().and_then(|stem| stem.to_str());
+    stem.unwrap_or(path).to_owned()
+}
+
 fn usage() -> ExitCode {
-    eprintln!("usage: sand_oracle_cli [--dual-check] [--top <N>] <file>...");
+    eprintln!("usage: sand_oracle_cli [--dual-check] [--top <N>] [--baseline <file>] [--write-baseline <file>] <file>...");
     ExitCode::from(2)
 }
 
@@ -209,6 +256,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         dual_check: false,
         top: DEFAULT_TOP,
+        baseline: None,
+        write_baseline: None,
         paths: Vec::new(),
     };
     let mut iter = args.iter();
@@ -216,12 +265,14 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         match arg.as_str() {
             "--dual-check" => options.dual_check = true,
             "--top" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "error: --top requires a value".to_owned())?;
+                let raw = flag_value(&mut iter, "--top")?;
                 options.top = raw
                     .parse()
                     .map_err(|_| format!("error: invalid --top value {raw}"))?;
+            }
+            "--baseline" => options.baseline = Some(flag_value(&mut iter, "--baseline")?),
+            "--write-baseline" => {
+                options.write_baseline = Some(flag_value(&mut iter, "--write-baseline")?);
             }
             other if other.starts_with("--") => {
                 return Err(format!("error: unknown option {other}"));
@@ -230,6 +281,12 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         }
     }
     Ok(options)
+}
+
+fn flag_value(iter: &mut std::slice::Iter<'_, String>, flag: &str) -> Result<String, String> {
+    iter.next()
+        .cloned()
+        .ok_or_else(|| format!("error: {flag} requires a value"))
 }
 
 fn ms(micros: u64) -> f64 {

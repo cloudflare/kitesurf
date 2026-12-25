@@ -14,8 +14,8 @@ use sand::computed::grid::{
 use sand::computed::shadows_transforms::TransformOp;
 use sand::computed::{ComputedBox, EffectsStyle, LengthPct, LengthPctAuto, PaintStyle, RareLayout};
 use style::properties::ComputedValues;
+use style::typed_om::{MathValue, NumericValue, ToTyped, TypedValue};
 use style::values::computed::basic_shape::{BasicShape, ClipPath};
-use style::values::computed::length_percentage::Unpacked;
 use style::values::computed::{Filter, LengthPercentage, TransformOperation};
 use wave_dom::Document;
 use wave_layout::style_extract::{
@@ -23,8 +23,7 @@ use wave_layout::style_extract::{
     LengthPct as WLen, LengthPctAuto as WAuto, RareBoxStyle, TrackSize as WTrack,
 };
 use wave_paint::style_extract::{
-    absolute_to_rgba8, blend_mode, computed_border_widths, current_color, extract_outline,
-    resolve_color,
+    absolute_to_rgba8, blend_mode, computed_border_widths, current_color, resolve_color,
 };
 
 use crate::dom_adapter::WaveDomAdapter;
@@ -157,7 +156,7 @@ fn compare_element(c: &mut Collector, p: &str, cv: &ComputedValues, s: &Sand) {
     }
     dbg(c, "overflow-x", p, &w.overflow_x, &b.overflow_x);
     dbg(c, "overflow-y", p, &w.overflow_y, &b.overflow_y);
-    num(c, "font-size", p, w.font_size, b.font_size, 0.01);
+    num(c, "font-size", p, stylo_font_size(cv), b.font_size, 0.01);
     num(c, "font-weight", p, w.font_weight, b.font_weight, 0.01);
     let wave_fs = wave_font_style(&w);
     let sand_fs = format!("{:?}", b.font_style);
@@ -187,7 +186,7 @@ fn compare_element(c: &mut Collector, p: &str, cv: &ComputedValues, s: &Sand) {
     let wo = wr.order.to_string();
     let so = r.order.to_string();
     txt(c, "order", p, &wo, &so);
-    let ow = extract_outline(cv).map_or(0.0, |o| o.width);
+    let ow = stylo_outline_width(cv);
     num(c, "outline-width", p, ow, pt.outline_width, 0.01);
     compare_sizing(c, p, &w, s);
     compare_flex(c, p, &w, r);
@@ -622,11 +621,51 @@ fn compare_lp(c: &mut Collector, prop: &'static str, p: &str, e: &LengthPercenta
     len(c, prop, p, stylo_lp(e), sl(a));
 }
 
+/// Stylo's computed font size before the font-size-adjust step.
+fn stylo_font_size(cv: &ComputedValues) -> f32 {
+    cv.get_font().font_size.computed_size().px()
+}
+
+/// Stylo's computed outline width; zero when outline-style is none or hidden.
+fn stylo_outline_width(cv: &ComputedValues) -> f32 {
+    let outline = cv.get_outline();
+    if outline.outline_style.none_or_hidden() {
+        return 0.0;
+    }
+    outline.outline_width.0.to_f32_px()
+}
+
+/// Reads the typed calc tree as a px + percent linear expression; min/max stay unsupported.
 fn stylo_lp(value: &LengthPercentage) -> Len {
-    match value.unpack() {
-        Unpacked::Length(length) => Len(1, length.px(), 0.0),
-        Unpacked::Percentage(pct) => Len(2, pct.0 * 100.0, 0.0),
-        Unpacked::Calc(_) => Len::BAD,
+    let Some(TypedValue::Numeric(numeric)) = value.to_typed_value() else {
+        return Len::BAD;
+    };
+    match calc_numeric(&numeric) {
+        Some((px, 0.0)) => Len(1, px, 0.0),
+        Some((0.0, pct)) => Len(2, pct, 0.0),
+        Some((px, pct)) => Len(3, px, pct),
+        None => Len::BAD,
+    }
+}
+
+fn calc_numeric(value: &NumericValue) -> Option<(f32, f32)> {
+    match value {
+        NumericValue::Unit(unit) => match unit.unit_str() {
+            "px" => Some((unit.value, 0.0)),
+            "percent" => Some((0.0, unit.value)),
+            _ => None,
+        },
+        NumericValue::Math(MathValue::Sum(sum)) => {
+            sum.values.iter().try_fold((0.0, 0.0), |(px, pct), child| {
+                let (add_px, add_pct) = calc_numeric(child)?;
+                Some((px + add_px, pct + add_pct))
+            })
+        }
+        NumericValue::Math(MathValue::Negate(negate)) => {
+            let (px, pct) = calc_numeric(&negate.value)?;
+            Some((-px, -pct))
+        }
+        NumericValue::Math(_) => None,
     }
 }
 
@@ -985,4 +1024,80 @@ fn push_row<S: AsRef<str>>(out: &mut String, cells: &[S; 5], w: &[usize; 5]) {
         .collect();
     out.push_str(&padded.join(" | "));
     out.push('\n');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_div_style(html: &str, check: impl FnOnce(&ComputedValues)) {
+        let mut doc = Document::from_html(html);
+        doc.resolve_styles();
+        for (node, _) in doc.iter_nodes() {
+            let Some(cv) = doc.primary_styles(node) else {
+                continue;
+            };
+            let Some(el) = doc.element(node) else {
+                continue;
+            };
+            let name: &str = &el.local_name;
+            if name == "div" {
+                check(&cv);
+                return;
+            }
+        }
+        panic!("no styled div");
+    }
+
+    fn translate_x(cv: &ComputedValues) -> &LengthPercentage {
+        let ops = &cv.get_box().transform.0;
+        match ops.first() {
+            Some(TransformOperation::TranslateX(lp)) => lp,
+            other => panic!("expected translateX, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn outline_width_reads_computed_width() {
+        with_div_style(
+            "<!doctype html><div style='outline: 2px solid transparent'></div>",
+            |cv| assert_eq!(stylo_outline_width(cv), 2.0),
+        );
+        with_div_style(
+            "<!doctype html><div style='outline-width: 8px; outline-style: none'></div>",
+            |cv| assert_eq!(stylo_outline_width(cv), 0.0),
+        );
+    }
+
+    #[test]
+    fn font_size_reads_computed_size_before_adjust() {
+        with_div_style(
+            "<!doctype html><div style='font-size: 16px; font-size-adjust: 0.52'></div>",
+            |cv| {
+                assert_eq!(cv.get_font().font_size.computed_size().px(), 16.0);
+                let adjusted = wave_layout::style_extract::extract_box_style(cv).font_size;
+                assert!(adjusted > 16.0, "adjusted {adjusted}");
+            },
+        );
+        with_div_style("<!doctype html><div style='font-size: 20px'></div>", |cv| {
+            assert_eq!(cv.get_font().font_size.computed_size().px(), 20.0)
+        });
+    }
+
+    #[test]
+    fn translate_calc_is_linear_and_min_with_percent_is_unsupported() {
+        with_div_style(
+            "<!doctype html><div style='transform: translateX(calc(-16px + -100%))'></div>",
+            |cv| {
+                assert_eq!(
+                    stylo_lp(translate_x(cv)).format(),
+                    "calc(-16.00px + -100.00%)"
+                )
+            },
+        );
+        with_div_style(
+            "<!doctype html><div style='transform: translateX(min(100px, 50%))'></div>",
+            |cv| assert_eq!(stylo_lp(translate_x(cv)).format(), "unsupported"),
+        );
+    }
 }
