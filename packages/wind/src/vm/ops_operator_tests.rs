@@ -263,3 +263,72 @@ fn strict_eq_and_not_eq_across_all_value_kinds() {
 })()"#;
     eval_cases(&[(source, "0|33|100101010101010101011001")]);
 }
+
+#[test]
+fn string_equality_and_switch_fuel_boundaries() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let lit288 = "a".repeat(288);
+    let case64 = "c".repeat(64);
+    engine
+        .eval_script(&format!(
+            "var s1 = 'gam' + 'ma', s2 = 'ga' + 'mma'; \
+             var a256 = 'a'.repeat(256), b256 = 'a'.repeat(256); \
+             var a257 = 'a'.repeat(257), b257 = 'a'.repeat(257); \
+             var a288 = 'a'.repeat(288), b288 = 'a'.repeat(288); \
+             var k64 = 'c'.repeat(64); \
+             function eqStrict(x, y) {{ return x === y; }} \
+             function eqLoose(x, y) {{ return x == y; }} \
+             function eqConst(x) {{ return x === '{lit288}' ? 1 : 0; }} \
+             function sw64(x) {{ \
+                 switch (x) {{ \
+                     case '{}': return 1; \
+                     case '{}': return 2; \
+                     case '{case64}': return 3; \
+                     case '{}': return 4; \
+                     default: return 0; \
+                 }} \
+             }} 0",
+            "a".repeat(64),
+            "b".repeat(64),
+            "d".repeat(64),
+        ))
+        .expect("setup");
+
+    for (expr, expected) in [
+        ("eqStrict(s1, s2)", "true"),
+        ("eqLoose(s1, s2)", "true"),
+        ("eqStrict(a256, b256)", "true"),
+        ("eqLoose(a256, b256)", "true"),
+        ("'a' === 'b'", "false"),
+    ] {
+        engine.realm_mut().vm.reset_fuel(1);
+        assert_eq!(engine.eval_script(expr).expect(expr), expected, "{expr}");
+        assert_eq!(engine.realm().vm.fuel, 1, "{expr}");
+    }
+
+    for (expr, ok_fuel, fail_fuel, expected) in [
+        ("eqStrict(a257, b257)", 9, 8, "true"),
+        ("eqLoose(a257, b257)", 9, 8, "true"),
+        ("eqStrict(a288, b288)", 10, 9, "true"),
+        ("eqLoose(a288, b288)", 10, 9, "true"),
+        ("eqConst(a288)", 10, 9, "1"),
+    ] {
+        engine.realm_mut().vm.reset_fuel(ok_fuel);
+        assert_eq!(engine.eval_script(expr).expect(expr), expected, "{expr}");
+        assert_eq!(engine.realm().vm.fuel, 1, "{expr}");
+        engine.realm_mut().vm.reset_fuel(fail_fuel);
+        let err = engine.eval_script(expr).expect_err(expr);
+        assert_eq!(err.kind, crate::error::ErrorKind::InternalError, "{expr}");
+        assert_eq!(err.message, crate::vm::FUEL_EXHAUSTED_MESSAGE, "{expr}");
+        assert_eq!(engine.realm().vm.fuel, 0, "{expr}");
+    }
+
+    engine.realm_mut().vm.reset_fuel(20);
+    assert_eq!(engine.eval_script("sw64(k64)").expect("sw64"), "3");
+    assert!(engine.realm().vm.fuel <= 18);
+    engine.realm_mut().vm.reset_fuel(1);
+    let err = engine.eval_script("sw64(k64)").expect_err("sw64 fuel");
+    assert_eq!(err.kind, crate::error::ErrorKind::InternalError);
+    assert_eq!(err.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    assert_eq!(engine.realm().vm.fuel, 0);
+}
