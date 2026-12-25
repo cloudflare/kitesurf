@@ -692,6 +692,9 @@ impl StringArena {
         if right == StringId::EMPTY {
             return Ok(left);
         }
+        if let Some(id) = self.concat_short_ascii(left, right) {
+            return Ok(id);
+        }
         if !right.is_gc_managed() {
             if !left.is_gc_managed() {
                 let mut buf = [0u8; SHORT_JOIN_MAX];

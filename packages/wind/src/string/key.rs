@@ -62,6 +62,64 @@ impl StringArena {
         (ab.len().min(bb.len()) <= 256).then(|| ab.cmp(bb))
     }
 
+    /// Concatenates two `AsciiShort` strings via a branchless `u128` shift-OR or fast rope.
+    /// Returns `None` for non-inline or static pairs so `concat` handles general cases.
+    #[inline(always)]
+    pub(crate) fn concat_short_ascii(
+        &mut self,
+        left: StringId,
+        right: StringId,
+    ) -> Option<StringId> {
+        if left == StringId::EMPTY {
+            return Some(right);
+        }
+        if right == StringId::EMPTY {
+            return Some(left);
+        }
+        let (
+            Some(JsStringData::AsciiShort {
+                hi: ah, bytes: ab, ..
+            }),
+            Some(JsStringData::AsciiShort {
+                hi: bh, bytes: bb, ..
+            }),
+        ) = (self.get(left), self.get(right))
+        else {
+            return None;
+        };
+        let la = usize::from(*ah >> 4);
+        let lb = usize::from(*bh >> 4);
+        let total = la + lb;
+        if total > super::ascii::SHORT {
+            return Some(self.alloc_data(JsStringData::rope(
+                left,
+                right,
+                total as u32,
+                true,
+                false,
+            )));
+        }
+        let a128 = u128::from_le_bytes([
+            ab[0], ab[1], ab[2], ab[3], ab[4], ab[5], ab[6], ab[7], ab[8], ab[9], ab[10], ab[11],
+            0, 0, 0, 0,
+        ]);
+        let b128 = u128::from_le_bytes([
+            bb[0], bb[1], bb[2], bb[3], bb[4], bb[5], bb[6], bb[7], bb[8], bb[9], bb[10], bb[11],
+            0, 0, 0, 0,
+        ]);
+        let combined = a128 | (b128 << (la * 8));
+        if (2..=super::short_cache::MAX_LEN).contains(&total) {
+            let key = ((combined as u64) << 8) | (total as u64);
+            return Some(self.intern_short_key(key));
+        }
+        let raw = combined.to_le_bytes();
+        let out = [
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8], raw[9],
+            raw[10], raw[11],
+        ];
+        Some(self.alloc_data(JsStringData::ascii_short(out, total as u8)))
+    }
+
     /// Notes the atom that the text of `id` has in the table of this VM.
     pub(crate) fn remember_key(&mut self, id: StringId, atom: Atom) {
         if let Some(raw) = Self::raw(id)
