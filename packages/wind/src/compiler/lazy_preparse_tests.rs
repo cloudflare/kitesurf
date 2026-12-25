@@ -12,7 +12,7 @@ use crate::atom::{Atom, AtomTable};
 use crate::compiler::bytecode::ChunkStorage;
 use crate::compiler::lazy::{LazyCompilerSnapshot, find_function_id};
 use crate::host::CodeStore as SwapStore;
-use crate::parser::ast::LazyBits;
+use crate::parser::ast::{FunctionBody, LazyBits};
 use crate::value::ChunkId;
 use crate::vm::upvalue::closure_chunk_of_id;
 use crate::vm::{SharedCodeStore, Vm};
@@ -109,6 +109,10 @@ fn lazy_engine(threshold: u32) -> (Engine, Arc<MemStore>) {
     (engine, store)
 }
 
+fn is_read(body: FunctionBody<'_>) -> bool {
+    matches!(body, FunctionBody::Stmts { stmts, .. } if !stmts.is_empty())
+}
+
 #[test]
 fn parse_lazy_entry_rules_preparses_only_nested_functions_above_min_bytes() {
     let small_body = "x += 1; ".repeat(16);
@@ -131,7 +135,7 @@ fn parse_lazy_entry_rules_preparses_only_nested_functions_above_min_bytes() {
     let root_id = find_function_id(&program).expect("outer fn");
     let root = &program.arena.functions[root_id.0 as usize];
     assert!(!root.lazy.has(LazyBits::PREPARSED));
-    assert!(!root.body.is_empty());
+    assert!(is_read(root.body(&program.arena)));
     let mut saw_small = false;
     let mut saw_big = false;
     for (idx, func) in program.arena.functions.iter().enumerate() {
@@ -143,13 +147,13 @@ fn parse_lazy_entry_rules_preparses_only_nested_functions_above_min_bytes() {
             Some("small") => {
                 saw_small = true;
                 assert!(!func.lazy.has(LazyBits::PREPARSED));
-                assert!(!func.body.is_empty());
+                assert!(is_read(func.body(&program.arena)));
             }
             Some("big") => {
                 saw_big = true;
                 assert!(func.lazy.has(LazyBits::PREPARSED));
                 assert!(!func.lazy.has(LazyBits::NO_REFS));
-                assert!(func.body.is_empty());
+                assert!(!is_read(func.body(&program.arena)));
                 let refs = canon_atoms(&atoms, program.arena.names(func.free_refs));
                 assert!(
                     refs.iter().any(|r| r == "x"),

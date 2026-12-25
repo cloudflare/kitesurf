@@ -698,7 +698,13 @@ fn lazy_indirect_eval_source_is_preparsed() {
     let read = &program.arena.functions[0];
     assert!(read.lazy.has(crate::parser::ast::LazyBits::PREPARSED));
     assert!(read.lazy.has(crate::parser::ast::LazyBits::NO_REFS));
-    assert!(read.body.is_empty());
+    assert!(matches!(
+        read.body(&program.arena),
+        crate::parser::ast::FunctionBody::Preparsed {
+            free_refs,
+            no_refs: true,
+        } if free_refs.is_empty()
+    ));
     let names: Vec<&str> = program
         .arena
         .names(read.free_refs)

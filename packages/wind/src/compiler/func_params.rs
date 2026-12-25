@@ -16,7 +16,9 @@ use crate::compiler::scope::{
 };
 use crate::error::Span;
 use crate::parser::PError as JsError;
-use crate::parser::ast::{ExprId, ExprKind, FnId, FunctionAst, LazyBits, MemberProp, PatId, PatKind};
+use crate::parser::ast::{
+    ExprId, ExprKind, FnId, FunctionAst, FunctionBody, LazyBits, MemberProp, PatId, PatKind,
+};
 
 /// Every call of the function clears these registers, so there should not be many of them.
 /// Longer argument lists are rare, and still work with an object.
@@ -39,9 +41,12 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let mut early = u64::MAX;
-        if !vars.is_empty() && !func.lazy.has(LazyBits::DYNAMIC) {
+        if !vars.is_empty()
+            && !func.lazy.has(LazyBits::DYNAMIC)
+            && let FunctionBody::Stmts { stmts, .. } = func.body(self.arena)
+        {
             let names: SmallVec<[Atom; 8]> = vars.iter().map(|&(atom, ..)| atom).collect();
-            early = early_reads(self.arena, self.arena.stmt_items(func.body), &names);
+            early = early_reads(self.arena, stmts, &names);
         }
         let needed = |index: usize| index >= TRACKED || early & (1 << index) != 0;
         let last = (0..vars.len()).rfind(|&index| needed(index));

@@ -111,24 +111,22 @@ impl RestScan<'_> {
         for &pat in arena.pat_items(func.params) {
             self.pattern_defaults(pat);
         }
-        if func.lazy.has(LazyBits::PREPARSED) {
-            // A skipped function has no statements to look at, only the names it takes from
-            // outside. If the rest list is among them, it must exist as an ordinary array.
-            if func.lazy.has(LazyBits::NO_REFS)
-                || arena.names(func.free_refs).contains(&self.rest_atom)
-            {
-                self.disqualified = true;
+        match func.body(arena) {
+            FunctionBody::Preparsed { free_refs, no_refs } => {
+                // A skipped function has no statements to look at, only the names it takes from
+                // outside. If the rest list is among them, it must exist as an ordinary array.
+                if no_refs || free_refs.contains(&self.rest_atom) {
+                    self.disqualified = true;
+                }
             }
-            return;
-        }
-        if !func.body.is_empty() {
-            for &stmt in arena.stmt_items(func.body) {
-                self.stmt(stmt);
+            FunctionBody::Stmts { stmts, .. } => {
+                for &stmt in stmts {
+                    self.stmt(stmt);
+                }
             }
-        }
-        if !func.expr_body.is_none() {
-            let expr_body = func.expr_body;
-            self.expr(expr_body, false);
+            FunctionBody::Expr(expr_body) => {
+                self.expr(expr_body, false);
+            }
         }
     }
 
