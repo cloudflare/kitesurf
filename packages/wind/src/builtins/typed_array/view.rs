@@ -229,7 +229,7 @@ pub(crate) fn pack_typed_payload(
         && data != 0
         && data < (1 << 28)
         && buf_header.flags & blocked == 0
-        && vm.heap.external.buffer(data).is_none()
+        && (!vm.heap.external.has_host_objects() || vm.heap.external.buffer(data).is_none())
         && vm.heap.array_buffers.get_raw(data).is_some_and(|buffer| {
             !buffer.is_detached()
                 && expected_bytes.is_none_or(|expected| buffer.len() as u64 == expected)
@@ -309,6 +309,9 @@ pub(super) fn ctor_id(vm: &Vm, this: Value, expected: u64) -> R<ObjectId> {
 /// Reads the `prototype` property of a constructor.
 pub(super) fn ctor_proto(vm: &mut Vm, host: HostRef<'_>, ctor: ObjectId) -> R<ObjectId> {
     let atom = crate::atom::Atom::PROTOTYPE;
+    if let Some(own) = crate::vm::fast_prototype(vm, ctor, atom) {
+        return own.ok_or(te("bad constructor prototype"));
+    }
     let value = get_property(vm, host, Value::from_object(ctor), atom)?;
     value.as_object().ok_or(te("bad constructor prototype"))
 }
@@ -483,6 +486,11 @@ pub(super) fn to_index(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u32> {
 }
 /// Converts a TypedArray constructor length argument, reporting V8's message on failure.
 pub(super) fn to_typed_array_length(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u32> {
+    if let Some(length) = value.as_i32()
+        && length >= 0
+    {
+        return Ok(length as u32);
+    }
     let trunc = to_trunc(vm, host, value)?;
     if trunc < 0.0 || trunc > f64::from(u32::MAX) {
         return Err(invalid_ta_length(vm, value));

@@ -69,6 +69,17 @@ fn default_species_constructors_use_realm_intrinsics() {
 }
 
 #[test]
+fn subarray_fast_path_and_custom_species() {
+    assert_eq!(eval("var b = new Uint8Array(16); var s = b.subarray(4, 12); [s.buffer === b.buffer, s.byteOffset, s.length, Object.getPrototypeOf(s) === Uint8Array.prototype].join('|')"), "true|4|8|true");
+    assert_eq!(eval("var b = new Uint8Array(16); var reads = 0; Object.defineProperty(b, 'constructor', { get: function () { reads++; return Uint8Array; } }); var s = b.subarray(2, 6); [reads, s.byteOffset, s.length].join('|')"), "1|2|4");
+}
+#[test]
+fn length_construction_fast_path_and_subclass() {
+    assert_eq!(eval("var a = new Uint8Array(4); [a.length, a.byteLength, a[0], Object.getPrototypeOf(a) === Uint8Array.prototype].join('|')"), "4|4|0|true");
+    assert_eq!(eval("class T extends Uint8Array {} var a = new T(3); var bad = ''; try { new Uint8Array(-1); } catch (e) { bad = e.name; } [a instanceof T, a.length, bad].join('|')"), "true|3|RangeError");
+}
+
+#[test]
 fn array_like_construction_charges_fuel_per_element() {
     let mut engine = crate::Engine::new().expect("engine");
     engine.realm_mut().vm.reset_fuel(1_000);
