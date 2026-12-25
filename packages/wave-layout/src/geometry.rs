@@ -181,13 +181,28 @@ pub struct PhysicalRect {
     pub height: f32,
 }
 
-/// Round a paint coordinate to a whole pixel, absorbing float noise below 1/64 px.
-pub fn snap_to_pixel(value: f32) -> f32 {
-    ((value * 64.0).round() / 64.0 + 0.5).floor()
+/// Round half away from zero, as `f32::round` does, without the `roundf` libcall wasm lacks.
+#[inline]
+pub(crate) fn round_away(value: f32) -> f32 {
+    let whole = value.trunc();
+    let part = value - whole;
+    if part >= 0.5 {
+        whole + 1.0
+    } else if part <= -0.5 {
+        whole - 1.0
+    } else {
+        whole
+    }
 }
 
-fn snap_extent(start: f32, extent: f32) -> f32 {
-    let snapped = snap_to_pixel(start + extent) - snap_to_pixel(start);
+/// Round a paint coordinate to a whole pixel, absorbing float noise below 1/64 px.
+pub fn snap_to_pixel(value: f32) -> f32 {
+    (round_away(value * 64.0) / 64.0 + 0.5).floor()
+}
+
+/// Width between an edge already snapped to `snapped_start` and the snapped far edge.
+fn snap_extent(start: f32, snapped_start: f32, extent: f32) -> f32 {
+    let snapped = snap_to_pixel(start + extent) - snapped_start;
     if snapped == 0.0 && extent > 4.0 / 64.0 {
         1.0
     } else {
@@ -199,11 +214,13 @@ impl PhysicalRect {
     /// Round both edges of each axis to whole pixels, to paint a box.
     /// Layout geometry stays fractional, and a visible box keeps at least one pixel.
     pub fn pixel_snapped(self) -> Self {
+        let x = snap_to_pixel(self.x);
+        let y = snap_to_pixel(self.y);
         Self {
-            x: snap_to_pixel(self.x),
-            y: snap_to_pixel(self.y),
-            width: snap_extent(self.x, self.width),
-            height: snap_extent(self.y, self.height),
+            x,
+            y,
+            width: snap_extent(self.x, x, self.width),
+            height: snap_extent(self.y, y, self.height),
         }
     }
 

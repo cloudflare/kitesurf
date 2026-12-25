@@ -6,7 +6,7 @@
 
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::fragment::{FragmentPayload, FragmentTree, LineBox, LineItem};
-use crate::geometry::{PhysicalEdges, PhysicalRect};
+use crate::geometry::{round_away, PhysicalEdges, PhysicalRect};
 use crate::style_extract::BorderCollapse;
 use crate::FragmentId;
 
@@ -206,11 +206,16 @@ impl RoundBackup {
     /// Record the unrounded rect of `id`, comparing with what rounding left in the tree. A rect
     /// that is the same in both directions takes no space.
     pub(crate) fn save_rect(&mut self, tree: &FragmentTree, id: FragmentId, rect: PhysicalRect) {
-        let index = id.index();
         let Some(rounded) = tree.get(id).map(|fragment| fragment.border_rect) else {
             self.forget(id);
             return;
         };
+        self.save_rounded(id, rect, rounded);
+    }
+
+    /// Record `rect` against the `rounded` rect a caller already holds, so the tree is read once.
+    fn save_rounded(&mut self, id: FragmentId, rect: PhysicalRect, rounded: PhysicalRect) {
+        let index = id.index();
         self.present.set(index);
         let slot = self.slots.get(index as usize).copied().unwrap_or(0);
         if !same_bits(rounded, rect) {
@@ -265,7 +270,7 @@ pub(crate) fn snap(value: f32, step: f32) -> f32 {
     if !value.is_finite() {
         return value;
     }
-    (value / step).round() * step
+    round_away(value / step) * step
 }
 
 fn pixel_edge(value: f32) -> f32 {
@@ -424,7 +429,17 @@ fn apply_cell_grid(
     shift_fragment_lines(tree, id, dx, dy);
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Where a rounded fragment sits, and the head of the children that come next.
+struct Rounded {
+    origins: (f32, f32, f32, f32),
+    first_child: Option<FragmentId>,
+}
+
+/// The grid is a character cell grid only when it is coarser than the layout unit on an axis.
+fn uses_cell_grid(grid: (f32, f32)) -> bool {
+    grid.0 > 1.0 || grid.1 > 1.0
+}
+
 fn round_fragment(
     tree: &mut FragmentTree,
     boxes: &BoxTree,
@@ -433,8 +448,7 @@ fn round_fragment(
     id: FragmentId,
     rect_override: Option<PhysicalRect>,
     parent: (f32, f32, f32, f32),
-    use_cell_grid: bool,
-) -> Option<(f32, f32, f32, f32)> {
+) -> Option<Rounded> {
     #[cfg(test)]
     crate::fragment_visits::visit();
     let fragment = tree.get(id).copied()?;
@@ -442,7 +456,13 @@ fn round_fragment(
     let (parent_x, parent_y, rounded_parent_x, rounded_parent_y) = parent;
     let pos = (parent_x + rect.x, parent_y + rect.y);
     let far = (pos.0 + rect.width, pos.1 + rect.height);
-    let steps = cell_steps(&fragment, boxes, grid);
+    let use_cell_grid = uses_cell_grid(grid);
+    // cell_steps gives the grid back for every fragment when no axis is a cell grid.
+    let steps = if use_cell_grid {
+        cell_steps(&fragment, boxes, grid)
+    } else {
+        grid
+    };
     let rounded_pos = (snap(pos.0, steps.0), snap(pos.1, steps.1));
     let rounded_far = (snap(far.0, steps.0), snap(far.1, steps.1));
     let new_rect = PhysicalRect {
@@ -465,24 +485,50 @@ fn round_fragment(
     }
     if let Some(target) = tree.get_mut(id) {
         target.border_rect = new_rect;
+        backup.save_rounded(id, rect, new_rect);
+    } else {
+        backup.forget(id);
     }
-    backup.save_rect(tree, id, rect);
-    Some((pos.0, pos.1, rounded_pos.0, rounded_pos.1))
+    Some(Rounded {
+        origins: (pos.0, pos.1, rounded_pos.0, rounded_pos.1),
+        first_child: fragment.first_child,
+    })
 }
 
 fn push_children(
     tree: &FragmentTree,
-    parent: FragmentId,
+    first_child: Option<FragmentId>,
     origins: (f32, f32, f32, f32),
-    stack: &mut Vec<(FragmentId, (f32, f32, f32, f32), Option<PhysicalRect>)>,
+    stack: &mut Vec<(FragmentId, (f32, f32, f32, f32))>,
 ) {
-    let Some(fragment) = tree.get(parent) else {
+    let mut child = first_child;
+    while let Some(child_id) = child {
+        stack.push((child_id, origins));
+        child = tree.get(child_id).and_then(|f| f.next_sibling);
+    }
+}
+
+/// Snap `root` and everything in it, each child from its parent's cumulative origins.
+fn round_walk(
+    tree: &mut FragmentTree,
+    boxes: &BoxTree,
+    grid: (f32, f32),
+    backup: &mut RoundBackup,
+    root: FragmentId,
+    rect_override: Option<PhysicalRect>,
+    parent: (f32, f32, f32, f32),
+) {
+    let Some(rounded) = round_fragment(tree, boxes, grid, backup, root, rect_override, parent)
+    else {
         return;
     };
-    let mut child = fragment.first_child;
-    while let Some(child_id) = child {
-        stack.push((child_id, origins, None));
-        child = tree.get(child_id).and_then(|f| f.next_sibling);
+    let mut stack = Vec::new();
+    push_children(tree, rounded.first_child, rounded.origins, &mut stack);
+    while let Some((id, parent)) = stack.pop() {
+        let Some(rounded) = round_fragment(tree, boxes, grid, backup, id, None, parent) else {
+            continue;
+        };
+        push_children(tree, rounded.first_child, rounded.origins, &mut stack);
     }
 }
 
@@ -497,23 +543,15 @@ pub(crate) fn round_tree(
         return;
     };
     backup.prepare(tree.slot_count());
-    let use_cell_grid = grid.0 > 1.0 || grid.1 > 1.0;
-    let mut stack = vec![(root, (0.0f32, 0.0f32, 0.0f32, 0.0f32), None)];
-    while let Some((id, parent, rect_override)) = stack.pop() {
-        let Some((pos_x, pos_y, rounded_x, rounded_y)) = round_fragment(
-            tree,
-            boxes,
-            grid,
-            backup,
-            id,
-            rect_override,
-            parent,
-            use_cell_grid,
-        ) else {
-            continue;
-        };
-        push_children(tree, id, (pos_x, pos_y, rounded_x, rounded_y), &mut stack);
-    }
+    round_walk(
+        tree,
+        boxes,
+        grid,
+        backup,
+        root,
+        None,
+        (0.0f32, 0.0f32, 0.0f32, 0.0f32),
+    );
     backup.trim();
 }
 
@@ -527,16 +565,8 @@ pub(crate) fn round_box(
     rect: PhysicalRect,
     parent: (f32, f32, f32, f32),
 ) -> Option<(f32, f32, f32, f32)> {
-    round_fragment(
-        tree,
-        boxes,
-        LAYOUT_UNIT,
-        backup,
-        id,
-        Some(rect),
-        parent,
-        false,
-    )
+    round_fragment(tree, boxes, LAYOUT_UNIT, backup, id, Some(rect), parent)
+        .map(|rounded| rounded.origins)
 }
 
 /// Snap a subtree that is new, or that moved to `rect`. What was snapped before starts from the
@@ -574,21 +604,5 @@ pub(crate) fn round_subtree(
     root_rect: PhysicalRect,
     parent: (f32, f32, f32, f32),
 ) {
-    let use_cell_grid = grid.0 > 1.0 || grid.1 > 1.0;
-    let mut stack = vec![(root, parent, Some(root_rect))];
-    while let Some((id, parent, rect_override)) = stack.pop() {
-        let Some((pos_x, pos_y, rounded_x, rounded_y)) = round_fragment(
-            tree,
-            boxes,
-            grid,
-            backup,
-            id,
-            rect_override,
-            parent,
-            use_cell_grid,
-        ) else {
-            continue;
-        };
-        push_children(tree, id, (pos_x, pos_y, rounded_x, rounded_y), &mut stack);
-    }
+    round_walk(tree, boxes, grid, backup, root, Some(root_rect), parent);
 }
