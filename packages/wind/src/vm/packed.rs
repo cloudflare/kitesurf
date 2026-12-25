@@ -92,7 +92,6 @@ packed! {
     neg_slow(value: Value, pc: u32) in ops;
     add_imm_slow(op: Opcode, source: Value, imm: i32, pc: u32) in ops;
     bitwise_slow(op: Opcode, left: Value, right: Value, pc: u32) in ops;
-    cold_compare(op: Opcode, left: Value, right: Value, pc: u32) in dispatch_cold;
     binary_const_slow(op: BinaryConstOp, left: Value, right: Value, pc: u32) in dispatch_cold;
     read_prop_ic(word: u32, object: Value, pc: u32) in ic;
     set_prop_ic(word: u32, target: Value, value: Value, pc: u32) in ic;
@@ -101,6 +100,34 @@ packed! {
     read_global(word: u32, pc: u32) in cold_ops;
     write_global(reg: u8, name: u16, pc: u32) in cold_ops;
     keep(kept: u8, pc: u32) in arguments;
+}
+
+/// Fast-paths short flat ASCII string `<` and `<=` without rooting or operand conversion.
+/// Delegates longer strings and all non-string pairs to `dispatch_cold::cold_compare`.
+#[inline(never)]
+pub(super) fn cold_compare(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    op: Opcode,
+    left: Value,
+    right: Value,
+    pc: u32,
+) -> Packed {
+    if let (Some(a), Some(b)) = (left.as_string(), right.as_string())
+        && let Some(order) = vm.heap.strings.compare_inline(a, b)
+    {
+        let result = if op == Opcode::Lt {
+            order.is_lt()
+        } else {
+            order.is_le()
+        };
+        return Packed::from_bits(if result {
+            Value::TRUE.to_bits()
+        } else {
+            Value::FALSE.to_bits()
+        });
+    }
+    dispatch_cold::cold_compare(vm, host, op, left, right, pc).into()
 }
 
 #[inline(never)]

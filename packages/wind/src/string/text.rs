@@ -789,6 +789,9 @@ impl StringArena {
 
     /// Orders two strings by UTF-16 code units, as the relational operators do.
     pub(crate) fn compare(&self, left: StringId, right: StringId) -> Ordering {
+        if let Some(order) = self.compare_inline(left, right) {
+            return order;
+        }
         match (self.text(left), self.text(right)) {
             (Some(a), Some(b)) => a.compare(b),
             _ => self.code_units(left).cmp(&self.code_units(right)),

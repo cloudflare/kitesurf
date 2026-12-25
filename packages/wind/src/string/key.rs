@@ -5,7 +5,9 @@
 //! Strings remember the atom they had as a property key. Scripts look up the same few strings
 //! again and again, and finding an atom means reading the whole text twice.
 
-use super::ascii::NO_ATOM;
+use core::cmp::Ordering;
+
+use super::ascii::{JsStringData, NO_ATOM};
 use super::StringArena;
 use crate::atom::Atom;
 use crate::value::{StringId, Value};
@@ -18,6 +20,46 @@ impl StringArena {
             None => self.get(id)?.atom(),
             known => known,
         }
+    }
+
+    /// Compares two strings without charging work when both are static or short flat ASCII.
+    /// Returns `None` for longer or non-ASCII strings so callers can account fuel and decode.
+    #[inline(always)]
+    pub(crate) fn compare_inline(&self, left: StringId, right: StringId) -> Option<Ordering> {
+        if left == right {
+            return Some(Ordering::Equal);
+        }
+        if !left.is_gc_managed() && !right.is_gc_managed() {
+            return Some(left.0.cmp(&right.0));
+        }
+        let (Some(a), Some(b)) = (self.get(left), self.get(right)) else {
+            return None;
+        };
+        if let (
+            JsStringData::AsciiShort {
+                hi: ah, bytes: ab, ..
+            },
+            JsStringData::AsciiShort {
+                hi: bh, bytes: bb, ..
+            },
+        ) = (a, b)
+        {
+            let a0 = u64::from_be_bytes([ab[0], ab[1], ab[2], ab[3], ab[4], ab[5], ab[6], ab[7]]);
+            let b0 = u64::from_be_bytes([bb[0], bb[1], bb[2], bb[3], bb[4], bb[5], bb[6], bb[7]]);
+            if a0 != b0 {
+                return Some(a0.cmp(&b0));
+            }
+            let a1 = u32::from_be_bytes([ab[8], ab[9], ab[10], ab[11]]);
+            let b1 = u32::from_be_bytes([bb[8], bb[9], bb[10], bb[11]]);
+            if a1 != b1 {
+                return Some(a1.cmp(&b1));
+            }
+            return Some((ah >> 4).cmp(&(bh >> 4)));
+        }
+        let (Some(ab), Some(bb)) = (a.ascii_bytes(), b.ascii_bytes()) else {
+            return None;
+        };
+        (ab.len().min(bb.len()) <= 256).then(|| ab.cmp(bb))
     }
 
     /// Notes the atom that the text of `id` has in the table of this VM.

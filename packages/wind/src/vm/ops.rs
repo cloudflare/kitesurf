@@ -442,16 +442,13 @@ fn compare_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value, inclusi
     if let Some(order) = super::bigint_fast::cmp_fast(&vm.heap, left, right) {
         return Ok(Some(order.is_lt() || (inclusive && order.is_eq())));
     }
-    let (left, right) = convert_operands(vm, host, left, right, PrimitiveHint::Number, false)?;
+    let (left, right) = if left.is_string() && right.is_string() {
+        (left, right)
+    } else {
+        convert_operands(vm, host, left, right, PrimitiveHint::Number, false)?
+    };
     if let (Some(a), Some(b)) = (left.as_string(), right.as_string()) {
-        let order = if a == b {
-            Ordering::Equal
-        } else {
-            let len = vm.heap.strings.len(a);
-            let rlen = vm.heap.strings.len(b);
-            vm.charge_work(string_compare_work(len, rlen))?;
-            vm.heap.strings.compare(a, b)
-        };
+        let order = super::compare_jumps::compare_strings_checked(vm, a, b)?;
         return Ok(Some(if inclusive {
             order.is_le()
         } else {
