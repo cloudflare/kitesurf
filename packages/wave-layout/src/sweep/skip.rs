@@ -4,6 +4,8 @@
 
 //! Completed flow ranges. A miss uses the normal walk, including for shifted indices.
 
+use smallvec::SmallVec;
+
 use super::{Mark, Records, Sweep, Used};
 use crate::context::ConstraintSpace;
 use crate::sweep::record::BlockRecord;
@@ -12,6 +14,13 @@ use wave_dom::NodeId;
 use crate::sweep::dirty::Marks;
 use crate::sweep::flow::{Ending, Strut, FRAME_BFC, FRAME_MARKER};
 use crate::sweep::record::{RecordList, RECORD_FLOATS_IN};
+
+/// Bits of `Inputs::flags`: a bool and an `Option` fit in the padding byte.
+const INPUT_QUIRKS: u8 = 1 << 0;
+const INPUT_OPEN_END: u8 = 1 << 1;
+const INPUT_HAS_HEIGHT: u8 = 1 << 2;
+/// A finite f32 never has every bit set, so it marks a missing viewport width.
+const NO_VIEWPORT: u32 = u32::MAX;
 
 /// Changes since the records were produced, before layout cleared the damage lists.
 #[derive(Clone, Copy)]
@@ -25,12 +34,48 @@ pub enum Since<'a> {
 pub(in crate::sweep) struct Inputs {
     pub(in crate::sweep) start: Mark,
     address: usize,
-    depth: usize,
     basis: u32,
-    height: Option<u32>,
-    quirks: bool,
-    open: ([u32; 3], bool),
+    height: u32,
+    open: [u32; 3],
     islands: usize,
+    depth: u16,
+    flags: u8,
+}
+
+impl Inputs {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        start: Mark,
+        address: usize,
+        depth: usize,
+        basis: f32,
+        height: Option<f32>,
+        quirks: bool,
+        open: ([u32; 3], bool),
+        islands: usize,
+    ) -> Self {
+        let mut flags = 0;
+        if quirks {
+            flags |= INPUT_QUIRKS;
+        }
+        if open.1 {
+            flags |= INPUT_OPEN_END;
+        }
+        let height = height.map_or(0, |height| {
+            flags |= INPUT_HAS_HEIGHT;
+            height.to_bits()
+        });
+        Self {
+            start,
+            address,
+            basis: basis.to_bits(),
+            height,
+            open: open.0,
+            islands,
+            depth: u16::try_from(depth).unwrap_or(u16::MAX),
+            flags,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,14 +83,20 @@ pub(in crate::sweep) struct Saved {
     pub(in crate::sweep) inputs: Inputs,
     pub(in crate::sweep) end: Mark,
     islands: usize,
-    viewport: Option<u32>,
+    viewport: u32,
+}
+
+impl Saved {
+    fn viewport(&self) -> Option<u32> {
+        (self.viewport != NO_VIEWPORT).then_some(self.viewport)
+    }
 }
 
 #[derive(Debug, Default)]
 pub(in crate::sweep) struct Ranges {
     pub(in crate::sweep) saved: RecordList<Saved>,
     pub(in crate::sweep) hits: RecordList<u32>,
-    open: Vec<(Inputs, usize, u32)>,
+    open: SmallVec<[(Inputs, usize, u32); 4]>,
 }
 
 impl Sweep<'_, '_> {
@@ -63,16 +114,16 @@ impl Sweep<'_, '_> {
             }
         }
         let style = self.styles.get(frame.style);
-        let inputs = Inputs {
-            start: self.records.mark(),
-            address: style.address,
-            depth: self.depth,
-            basis: basis.to_bits(),
-            height: height.map(f32::to_bits),
-            quirks: self.doc.is_quirks_mode(),
-            open: frame.open.bits(),
-            islands: self.islands.used,
-        };
+        let inputs = Inputs::new(
+            self.records.mark(),
+            style.address,
+            self.depth,
+            basis,
+            height,
+            self.doc.is_quirks_mode(),
+            frame.open.bits(),
+            self.islands.used,
+        );
         let node = frame.node;
         let hides = style.style.hides_baselines();
         let parent = self.state.frames[index - 1].record;
@@ -114,16 +165,16 @@ impl Sweep<'_, '_> {
         let mut start = self.records.mark();
         let record = start.block;
         start.block += 1;
-        let inputs = Inputs {
+        let inputs = Inputs::new(
             start,
-            address: self.styles.get(style).address,
-            depth: self.depth,
-            basis: space.pct_inline.unwrap_or_default().to_bits(),
-            height: space.pct_block.map(f32::to_bits),
-            quirks: space.quirks_mode,
-            open: Strut::default().bits(),
-            islands: self.islands.used,
-        };
+            self.styles.get(style).address,
+            self.depth,
+            space.pct_inline.unwrap_or_default(),
+            space.pct_block,
+            space.quirks_mode,
+            Strut::default().bits(),
+            self.islands.used,
+        );
         let result = if self.replay(inputs, node, parent).is_some() {
             Ok(record)
         } else {
@@ -151,7 +202,7 @@ impl Sweep<'_, '_> {
                 .marks
                 .is_some_and(|m| m.bytes.get(id as usize) != Some(&0) || m.counters)
             || saved
-                .viewport
+                .viewport()
                 .is_some_and(|width| width != self.viewport_width().to_bits())
         {
             return None;
@@ -184,8 +235,9 @@ impl Sweep<'_, '_> {
         if blocked || self.records.counter_pieces.len() != counters {
             return;
         }
-        let viewport =
-            (reads != self.state.viewport_reads.get()).then(|| self.viewport_width().to_bits());
+        let viewport = (reads != self.state.viewport_reads.get())
+            .then(|| self.viewport_width().to_bits())
+            .unwrap_or(NO_VIEWPORT);
         self.records.reuse.saved.insert(
             id,
             Saved {
@@ -241,7 +293,7 @@ impl Records {
                 start: last.inputs.start,
                 ..saved.inputs
             };
-            if inputs == last.inputs && saved.viewport == last.viewport {
+            if inputs == last.inputs && saved.viewport() == last.viewport() {
                 equal += saved.end.block - id;
                 next = saved.end.block;
             }

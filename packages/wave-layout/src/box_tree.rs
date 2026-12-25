@@ -360,9 +360,15 @@ impl BoxTree {
         self.computed_style_ids.shrink_to_fit();
         self.meta_table.shrink_to_fit();
         self.synthetic_texts.shrink_to_fit();
+        for text in self.synthetic_texts.as_mut_slice() {
+            text.shrink_to_fit();
+        }
         self.text_slices.shrink_to_fit();
         self.pseudo_sources.shrink_to_fit();
         self.content_images.shrink_to_fit();
+        for url in self.content_images.values_mut() {
+            url.shrink_to_fit();
+        }
         self.first_line_boxes.shrink_to_fit();
         self.synthetic_non_ascii.shrink_to_fit();
         self.split_blocks.shrink_to_fit();

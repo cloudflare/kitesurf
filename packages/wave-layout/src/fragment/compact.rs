@@ -207,6 +207,7 @@ impl FragmentTree {
         self.drop_undo_log();
         self.move_rare_together();
         self.move_lines_together(backup);
+        self.shrink_to_fit();
         replaced.into_keys().collect()
     }
 
