@@ -16,7 +16,7 @@ mod known;
 mod spread;
 mod super_call;
 mod trap;
-pub(crate) use cache::CallCache;
+pub(crate) use cache::{CallCache, PairPtr};
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{

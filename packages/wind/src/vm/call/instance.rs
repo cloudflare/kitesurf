@@ -115,9 +115,23 @@ pub(crate) fn create(vm: &mut Vm, proto: Option<ObjectId>) -> (Value, u16) {
 /// avoid an out-of-line `alloc_object` call and 32-byte shadow-stack `ObjHeader` frame.
 #[inline(always)]
 pub(crate) fn create_inline(vm: &mut Vm, proto: Option<ObjectId>) -> (Value, u16) {
+    let (value, sampled, _) = create_inline_with_class(vm, proto);
+    (value, sampled)
+}
+
+/// Always-inlined instance allocation that also returns the slab class for the constructor
+/// cache, using the inline free-list pop when the collector is not tracing every allocation.
+#[inline(always)]
+pub(super) fn create_inline_with_class(
+    vm: &mut Vm,
+    proto: Option<ObjectId>,
+) -> (Value, u16, SlabClass) {
     let (class, sampled) = class_for(vm, proto);
+    #[cfg(not(feature = "gc_zeal"))]
+    let id = vm.heap.alloc_ordinary_empty_fast(class, proto);
+    #[cfg(feature = "gc_zeal")]
     let id = vm.alloc_ordinary_empty(class, proto);
-    (Value::from_object(id), sampled)
+    (Value::from_object(id), sampled, class)
 }
 
 fn alloc_plain_id(vm: &mut Vm, class: SlabClass) -> ObjectId {
@@ -219,6 +233,7 @@ pub(crate) fn outgrown(vm: &mut Vm, id: ObjectId, count: u16) -> (u16, bool) {
     let known = if first { count.max(need) } else { count };
     if first {
         keep_need(vm, proto, header, u32::from(count));
+        crate::vm::instance_of::clear_ctor_cache(vm);
     } else {
         header.aux_u32 = (word & !0xFF) | u32::from(late.max(count.min(0xFF))) | RECORD;
         vm.heap.set_header(proto, &header);
