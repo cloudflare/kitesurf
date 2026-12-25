@@ -177,7 +177,7 @@ pub use heap::{
 };
 pub use host::{CodeStore, HostHandle, HostHooks, NoopHostHooks, PropDesc, RejectionOp};
 pub use shape::{DictEntry, DictObject, PropSlot, PropertyFlags, Shape, ShapeTable};
-pub use string::{JsStringData, StringArena, StringKind};
+pub use string::{JsStringData, StringArena};
 pub use value::{
     BigIntId, ChunkId, DictId, ElementsId, ObjectId, OverflowId, ShapeId, StringId, SymbolId,
     UpvalId, Value,
