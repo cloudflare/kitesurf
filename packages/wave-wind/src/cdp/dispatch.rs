@@ -102,6 +102,8 @@ pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_jso
         "__ks.drainMutations" => mutations::cdp_drain_mutations(engine, &params),
         "__ks.deliverWorkerEvent" => super::host_bridge::cdp_deliver_worker_event(engine, &params),
         "__ks.deliverXhr" => super::host_bridge::cdp_deliver_xhr(engine, &params),
+        "__ks.deliverScriptLoad" => super::host_bridge::cdp_deliver_script_load(engine, &params),
+        "__ks.deliverStyleLoad" => super::host_bridge::cdp_deliver_style_load(engine, &params),
         "__ks.enableAsyncFetch"
         | "__ks.deliverFetch"
         | "__ks.drainHostEvents"

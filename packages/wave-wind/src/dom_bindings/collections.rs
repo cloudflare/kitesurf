@@ -108,7 +108,7 @@ thread_local! {
 }
 
 #[inline]
-pub(super) fn bump_dom_epoch() {
+pub(crate) fn bump_dom_epoch() {
     DOM_MUTATION_EPOCH.with(|c| c.set(c.get().wrapping_add(1)));
 }
 

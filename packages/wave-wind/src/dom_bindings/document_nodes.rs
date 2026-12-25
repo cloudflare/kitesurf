@@ -449,6 +449,10 @@ pub(super) fn doc_open(
         s.page.paint = wave_paint::DisplayListBuilder::new();
         s.ready_state = "loading";
         s.pending_scripts.clear();
+        s.pending_links.clear();
+        s.pending_style_hrefs.clear();
+        s.pending_style_loads.clear();
+        s.handled_style_nodes.clear();
         s.document_reopened = true;
     });
     bump_dom_epoch();
@@ -500,7 +504,12 @@ pub(super) fn doc_write_impl(
             s.page.paint = wave_paint::DisplayListBuilder::new();
             s.ready_state = "loading";
             s.pending_scripts.clear();
+            s.pending_links.clear();
+            s.pending_style_hrefs.clear();
+            s.pending_style_loads.clear();
+            s.handled_style_nodes.clear();
         });
+        settle_document_stylesheets();
         bump_dom_epoch();
         let new_doc_val = current_doc_value(vm);
         let buf_val = str_value(vm, &buf);
@@ -594,6 +603,51 @@ fn collect_inline_scripts() -> Vec<(NodeId, String)> {
     })
 }
 
+/// Applies preloaded `<link rel=stylesheet>` sheets in a freshly parsed document and queues
+/// the rest for the host to fetch over `pending_style_loads`.
+fn settle_document_stylesheets() {
+    let links = with_state(|s| {
+        let root = s.page.document_root();
+        s.page
+            .get_elements_by_tag_name(root, "link")
+            .into_iter()
+            .filter_map(|node| {
+                let (_, rel) = s
+                    .page
+                    .get_attribute(node, &markup5ever::local_name!("rel"))?;
+                if !rel
+                    .split_ascii_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+                {
+                    return None;
+                }
+                let (_, href) = s
+                    .page
+                    .get_attribute(node, &markup5ever::local_name!("href"))?;
+                if href.trim().is_empty() {
+                    return None;
+                }
+                Some((node, href.to_owned()))
+            })
+            .collect::<Vec<_>>()
+    });
+    for (node, href) in links {
+        let fetched = with_state_mut(|s| s.fetch_resource("GET", &href));
+        if let Some(resp) = fetched
+            && resp.status < 400
+            && let Ok(css) = std::str::from_utf8(&resp.body)
+        {
+            with_state_mut(|s| {
+                s.page.doc.add_linked_stylesheet(node, css, None);
+                s.page.mark_mutated();
+                if !s.pending_links.contains(&node) {
+                    s.pending_links.push(node);
+                }
+            });
+        }
+    }
+}
+
 /// Runs inline scripts written via `document.write`/`document.close` in tree order.
 fn execute_inline_scripts(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     for (node, code) in collect_inline_scripts() {
@@ -636,7 +690,12 @@ pub(super) fn doc_close(
                 s.page.text = wave_text::TextContext::new();
                 s.page.paint = wave_paint::DisplayListBuilder::new();
                 s.pending_scripts.clear();
+                s.pending_links.clear();
+                s.pending_style_hrefs.clear();
+                s.pending_style_loads.clear();
+                s.handled_style_nodes.clear();
             });
+            settle_document_stylesheets();
             bump_dom_epoch();
         }
         let doc_val = current_doc_value(vm);

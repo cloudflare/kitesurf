@@ -17,7 +17,7 @@ use super::helpers::{
     get_prop_named, global_object_id, global_object_value, registry_set, setup_iterator_proto,
     wrap_node_value,
 };
-use super::event_types::install_events;
+use super::event_types::{install_data_transfer, install_events};
 use super::timers::idle_deadline_time_remaining;
 use super::url::install_url;
 use super::url_search_params::install_url_search_params;
@@ -153,6 +153,7 @@ pub(super) fn install_network(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_xhr(vm, host);
     install_form_data(vm, host);
     install_blob(vm, host);
+    install_data_transfer(vm, host);
     install_file_reader(vm, host);
     let global = global_object_id(vm);
     install_method(vm, host, global, "fetch", fetch_native);

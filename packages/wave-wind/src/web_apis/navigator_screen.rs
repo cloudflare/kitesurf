@@ -62,13 +62,25 @@ macro_rules! const_num_getter {
     };
 }
 
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
+
+fn effective_user_agent() -> String {
+    with_state(|s| {
+        if s.user_agent.is_empty() || s.user_agent == "Kitesurf/0.0.1" {
+            DEFAULT_USER_AGENT.to_owned()
+        } else {
+            s.user_agent.clone()
+        }
+    })
+}
+
 pub(super) fn nav_user_agent_getter(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let text = with_state(|s| s.user_agent.clone());
+    let text = effective_user_agent();
     Ok(str_value(vm, &text))
 }
 
@@ -78,7 +90,7 @@ pub(super) fn nav_app_version_getter(
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let text = with_state(|s| s.user_agent.clone());
+    let text = effective_user_agent();
     Ok(str_value(vm, &text))
 }
 
@@ -114,7 +126,7 @@ const_str_getter!(nav_vendor_getter, "Google Inc.");
 const_str_getter!(nav_app_name_getter, "Kitesurf");
 const_bool_getter!(nav_online_getter, true);
 const_bool_getter!(nav_cookie_enabled_getter, true);
-const_bool_getter!(nav_webdriver_getter, false);
+const_bool_getter!(nav_webdriver_getter, true);
 const_num_getter!(nav_hardware_concurrency_getter, 8.0);
 const_num_getter!(nav_device_memory_getter, 8.0);
 const_num_getter!(nav_max_touch_points_getter, 0.0);

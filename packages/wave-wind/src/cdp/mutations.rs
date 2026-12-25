@@ -4,7 +4,7 @@
 
 //! Live CDP DOM mutation stream recorded from the wave-wind DOM traits.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use super::json::{CdpResult, Json, json_obj};
 
@@ -44,12 +44,14 @@ struct MutationState {
 }
 
 thread_local! {
-    static MUTATION_STATE: RefCell<MutationState> = RefCell::new(MutationState::default());
+    static MUTATION_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static MUTATION_STATE: RefCell<MutationState> = const { RefCell::new(MutationState { active: false, queue: Vec::new() }) };
 }
 
 /// True while `DOM.enable` has asked for live mutation events.
+#[inline]
 pub(crate) fn is_active() -> bool {
-    MUTATION_STATE.with(|cell| cell.borrow().active)
+    MUTATION_ACTIVE.get()
 }
 
 fn push(mutation: CdpMutation) {
@@ -163,6 +165,7 @@ pub(super) fn cdp_set_cdp_dom_active(
         .get("active")
         .and_then(Json::as_bool)
         .unwrap_or(false);
+    MUTATION_ACTIVE.set(active);
     MUTATION_STATE.with(|cell| {
         let mut state = cell.borrow_mut();
         state.active = active;

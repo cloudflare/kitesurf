@@ -61,12 +61,23 @@ pub(super) fn labels_for(vm: &mut Vm, node: NodeId) -> Vec<NodeId> {
     out
 }
 
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
 pub(super) fn input_selection(_vm: &Vm, node: NodeId) -> Option<(usize, usize)> {
     with_state(|s| match s.page.doc.form_control_state(node) {
         Some(
-            FormControlState::TextInput { selection, .. }
-            | FormControlState::TextArea { selection, .. },
-        ) => Some(*selection),
+            FormControlState::TextInput {
+                value, selection, ..
+            }
+            | FormControlState::TextArea {
+                value, selection, ..
+            },
+        ) => {
+            let len = utf16_len(value);
+            Some((selection.0.min(len), selection.1.min(len)))
+        }
         _ => None,
     })
 }
@@ -75,7 +86,16 @@ pub(super) fn input_set_selection(_vm: &mut Vm, node: NodeId, start: i32, end: i
     let start = start.max(0) as usize;
     let end = end.max(0) as usize;
     with_state_mut(|s| {
-        s.page.doc.set_text_input_selection(node, start, end);
+        let len = match s.page.doc.form_control_state(node) {
+            Some(
+                FormControlState::TextInput { value, .. }
+                | FormControlState::TextArea { value, .. },
+            ) => utf16_len(value),
+            _ => 0,
+        };
+        s.page
+            .doc
+            .set_text_input_selection(node, start.min(len), end.min(len));
     });
 }
 
@@ -1207,7 +1227,7 @@ pub(super) fn input_value_set(
             }) = s.page.doc.ensure_form_control_state(node)
             {
                 *live = value.clone();
-                let len = live.len();
+                let len = utf16_len(live.as_str());
                 *selection = (len, len);
                 *value_dirty = true;
             }
@@ -1217,6 +1237,8 @@ pub(super) fn input_value_set(
             );
             s.page.mark_mutated();
         });
+        let len = utf16_len(&value) as i32;
+        input_set_selection(vm, node, len, len);
     }
     with_state_mut(|s| s.page.doc.refresh_form_validity());
     Ok(Value::UNDEFINED)
@@ -1436,7 +1458,7 @@ pub(super) fn input_select(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let len = control_value(vm, node).len() as i32;
+    let len = utf16_len(&control_value(vm, node)) as i32;
     input_set_selection(vm, node, 0, len);
     Ok(Value::UNDEFINED)
 }
@@ -1487,6 +1509,8 @@ pub(super) fn textarea_value_set(
     let node = this_node(vm, this)?;
     let value = str_of(vm, host, arg(args, 0));
     with_state_mut(|s| s.page.set_input_value(node, &value));
+    let len = utf16_len(&value) as i32;
+    input_set_selection(vm, node, len, len);
     with_state_mut(|s| s.page.doc.refresh_form_validity());
     Ok(Value::UNDEFINED)
 }

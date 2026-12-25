@@ -229,6 +229,20 @@ pub(super) fn location_hash_setter(
     Ok(Value::UNDEFINED)
 }
 
+fn record_location_navigation(old_url: &str, new_url: &Url) {
+    with_state_mut(|s| {
+        s.url = new_url.clone();
+        s.same_doc_navigations.push(SameDocNavRecord {
+            url: new_url.to_string(),
+            previous_url: old_url.to_owned(),
+            navigation_type: "other",
+            kind: "navigate",
+            history_handling: None,
+            history_delta: None,
+        });
+    });
+}
+
 pub(super) fn location_pathname_setter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -236,7 +250,12 @@ pub(super) fn location_pathname_setter(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let input = arg_string(vm, host, args, 0)?;
-    with_state_mut(|s| s.url.set_path(&input));
+    let old_url = with_state(|s| s.url.clone());
+    let mut new_url = old_url.clone();
+    new_url.set_path(&input);
+    if new_url != old_url {
+        record_location_navigation(old_url.as_str(), &new_url);
+    }
     Ok(Value::UNDEFINED)
 }
 
@@ -247,14 +266,17 @@ pub(super) fn location_search_setter(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let input = arg_string(vm, host, args, 0)?;
+    let old_url = with_state(|s| s.url.clone());
+    let mut new_url = old_url.clone();
     let query = input.strip_prefix('?').unwrap_or(&input);
-    with_state_mut(|s| {
-        if query.is_empty() {
-            s.url.set_query(None);
-        } else {
-            s.url.set_query(Some(query));
-        }
-    });
+    if query.is_empty() {
+        new_url.set_query(None);
+    } else {
+        new_url.set_query(Some(query));
+    }
+    if new_url != old_url {
+        record_location_navigation(old_url.as_str(), &new_url);
+    }
     Ok(Value::UNDEFINED)
 }
 

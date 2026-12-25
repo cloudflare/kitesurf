@@ -12,6 +12,7 @@ mod aria;
 mod canvas_media;
 mod character_data;
 mod collections;
+pub(crate) use collections::bump_dom_epoch;
 mod document;
 mod document_fragments;
 mod document_impl;

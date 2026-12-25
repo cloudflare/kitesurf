@@ -19,6 +19,7 @@ use crate::state::{
     install_data, make_js_array, with_state, with_state_mut,
 };
 use crate::strings::{intern_js_str, with_js_str};
+use crate::traits::{WaveDocument, WaveElement};
 
 use super::dispatch::{opt_bool, opt_f64, opt_str, require_str};
 use super::json::{CdpError, CdpResult, Json, json_obj};
@@ -42,6 +43,8 @@ pub(super) fn dispatch_host_bridge(
         "__ks.setInitScripts" => cdp_set_init_scripts(engine, params),
         "__ks.deliverWorkerEvent" => cdp_deliver_worker_event(engine, params),
         "__ks.deliverXhr" => cdp_deliver_xhr(engine, params),
+        "__ks.deliverScriptLoad" => cdp_deliver_script_load(engine, params),
+        "__ks.deliverStyleLoad" => cdp_deliver_style_load(engine, params),
         _ => Err(CdpError::new(-32601, format!("Method not found: {method}"))),
     }
 }
@@ -667,7 +670,107 @@ fn exception_entry_json(url: &str, message: String) -> Json {
     ])
 }
 
+fn register_document_iframes(engine: &mut crate::WaveWindEngine) {
+    let _ = crate::cdp::frames::cdp_page_get_frame_tree(engine, &Json::Object(Vec::new()));
+    let state = Rc::clone(&engine.state);
+    let s = state.borrow();
+    let root = s.page.document_root();
+    let base = s.page.doc.base_url().clone();
+    for node in s.page.get_elements_by_tag_name(root, "iframe") {
+        crate::cdp::frames::on_iframe_inserted(&s.page, node, &base);
+    }
+}
+
+pub(super) fn cdp_deliver_script_load(
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
+) -> CdpResult {
+    let id = params
+        .get("id")
+        .and_then(Json::as_u32)
+        .ok_or_else(|| CdpError::new(-32602, "Missing or invalid parameter: id"))?;
+    let ok = opt_bool(params, "ok").unwrap_or(false);
+    let source = opt_str(params, "source").unwrap_or("").to_owned();
+    let pending = {
+        let mut s = engine.state.borrow_mut();
+        let index = s.pending_script_loads.iter().position(|load| load.id == id);
+        index.map(|i| s.pending_script_loads.remove(i))
+    };
+    let Some(pending) = pending else {
+        return ok_true();
+    };
+    let Some(node) = wave_dom::NodeId::from_raw(pending.node_raw) else {
+        return ok_true();
+    };
+    let state = Rc::clone(&engine.state);
+    let mut host = WaveWindHost::new(Rc::clone(&state));
+    let _guard = StateGuard::enter(&state);
+    let node_live = state.borrow().page.doc.links(node).is_some();
+    if !node_live {
+        return ok_true();
+    }
+    if ok {
+        super::runtime::execute_dynamic_script(engine, &mut host, node, &source, &pending.url);
+        super::runtime::dispatch_node_event(engine, &mut host, node, "load");
+    } else {
+        super::runtime::dispatch_node_event(engine, &mut host, node, "error");
+    }
+    super::runtime::drain_script_jobs(engine, &mut host);
+    super::runtime::flush_pending_resources(engine, &mut host);
+    ok_true()
+}
+
+pub(super) fn cdp_deliver_style_load(
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
+) -> CdpResult {
+    let id = params
+        .get("id")
+        .and_then(Json::as_u32)
+        .ok_or_else(|| CdpError::new(-32602, "Missing or invalid parameter: id"))?;
+    let ok = opt_bool(params, "ok").unwrap_or(false);
+    let css = opt_str(params, "css").unwrap_or("").to_owned();
+    let pending = {
+        let mut s = engine.state.borrow_mut();
+        let index = s.pending_style_loads.iter().position(|load| load.id == id);
+        index.map(|i| s.pending_style_loads.remove(i))
+    };
+    let Some(pending) = pending else {
+        return ok_true();
+    };
+    let Some(node) = wave_dom::NodeId::from_raw(pending.node_raw) else {
+        return ok_true();
+    };
+    let state = Rc::clone(&engine.state);
+    let mut host = WaveWindHost::new(Rc::clone(&state));
+    let _guard = StateGuard::enter(&state);
+    let node_live = state.borrow().page.doc.links(node).is_some();
+    if !node_live {
+        return ok_true();
+    }
+    if ok {
+        {
+            let mut s = engine.state.borrow_mut();
+            s.page.doc.add_linked_stylesheet(node, &css, None);
+            s.page.mark_mutated();
+        }
+        super::runtime::dispatch_node_event(engine, &mut host, node, "load");
+    } else {
+        super::runtime::dispatch_node_event(engine, &mut host, node, "error");
+    }
+    super::runtime::drain_script_jobs(engine, &mut host);
+    super::runtime::flush_pending_resources(engine, &mut host);
+    ok_true()
+}
+
 fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> CdpResult {
+    {
+        let state = Rc::clone(&engine.state);
+        let mut host = WaveWindHost::new(Rc::clone(&state));
+        let _guard = StateGuard::enter(&state);
+        super::runtime::flush_pending_resources(engine, &mut host);
+    }
+    register_document_iframes(engine);
     let mut s = engine.state.borrow_mut();
     let console = std::mem::take(&mut s.console_entries);
     let cookie_writes = std::mem::take(&mut s.cookie_writes);
@@ -706,6 +809,27 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
             ("bodyBase64", Json::String(base64_encode(&pending.body))),
         ]));
     }
+    let script_load_json: Vec<Json> = s
+        .pending_script_loads
+        .iter()
+        .map(|load| {
+            json_obj(vec![
+                ("id", Json::Number(f64::from(load.id))),
+                ("url", Json::String(load.url.clone())),
+                ("isModule", Json::Bool(load.is_module)),
+            ])
+        })
+        .collect();
+    let style_load_json: Vec<Json> = s
+        .pending_style_loads
+        .iter()
+        .map(|load| {
+            json_obj(vec![
+                ("id", Json::Number(f64::from(load.id))),
+                ("url", Json::String(load.url.clone())),
+            ])
+        })
+        .collect();
     let worker_json: Vec<Json> = worker_events
         .into_iter()
         .map(|event| match event {
@@ -767,6 +891,8 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
         ("bindings", Json::Array(binding_json)),
         ("pendingFetches", Json::Array(pending_json)),
         ("pendingXhrs", Json::Array(xhr_json)),
+        ("pendingScriptLoads", Json::Array(script_load_json)),
+        ("pendingStyleLoads", Json::Array(style_load_json)),
         ("workerEvents", Json::Array(worker_json)),
         ("frameEvents", Json::Array(frame_json)),
         ("nextTimerMs", next_timer),
@@ -903,6 +1029,12 @@ fn cdp_set_init_scripts(engine: &mut crate::WaveWindEngine, params: &Json) -> Cd
     s.history_length_override = None;
     s.same_doc_navigations.clear();
     s.pending_history_traversals.clear();
+    s.pending_script_loads.clear();
+    s.pending_style_loads.clear();
+    s.pending_style_hrefs.clear();
+    s.handled_style_nodes.clear();
+    s.pending_scripts.clear();
+    s.pending_links.clear();
     if let Some(history) = history {
         s.init_scripts.push(history_seed_script(history));
     }

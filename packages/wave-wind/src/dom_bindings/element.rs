@@ -316,8 +316,6 @@ attr_string_getter!(element_id_get, "id");
 attr_string_setter!(element_id_set, "id");
 attr_string_getter!(element_class_name_get, "class");
 attr_string_setter!(element_class_name_set, "class");
-attr_string_getter!(element_slot_get, "slot");
-attr_string_setter!(element_slot_set, "slot");
 
 pub(super) fn element_assigned_slot(
     vm: &mut Vm,

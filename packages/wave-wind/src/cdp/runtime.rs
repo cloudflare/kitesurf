@@ -6,6 +6,9 @@
 
 use std::rc::Rc;
 
+use markup5ever::LocalName;
+use url::Url;
+use wave_dom::{NodeId, NodeKind};
 use wind::heap::{FLAG_ERROR, ObjHeader, ObjectKind, PromiseState, SlabClass};
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
@@ -15,9 +18,9 @@ use wind::vm::{
 };
 use wind::{ErrorKind, JsError, PropDesc};
 
-use crate::state::{StateGuard, WaveWindHost, WaveWindState, make_js_array};
+use crate::state::{PendingResourceLoad, StateGuard, WaveWindHost, WaveWindState, make_js_array};
 use crate::strings::{intern_js_str, with_js_str};
-use crate::traits::{WaveElement, WaveNode};
+use crate::traits::{WaveDocument, WaveElement, WaveNode, WavePage};
 
 use super::dispatch::{opt_bool, opt_str, require_str};
 use super::json::{CdpError, CdpResult, Json, json_obj};
@@ -785,6 +788,465 @@ fn unserializable_value(
     Ok(value)
 }
 
+const LARGE_DYNAMIC_SCRIPT_BYTES: usize = 64 * 1024;
+const MAX_RESOURCE_FLUSH_ROUNDS: usize = 16;
+
+struct ScriptNodeInfo {
+    nomodule: bool,
+    script_type: String,
+    src: Option<String>,
+    inline: String,
+    nonce: Option<String>,
+}
+
+struct ScriptDirective {
+    sources: Vec<String>,
+    text: String,
+}
+
+pub(super) fn dispatch_node_event(
+    engine: &mut crate::WaveWindEngine,
+    host: &mut WaveWindHost,
+    node: NodeId,
+    event_type: &str,
+) {
+    let target_val = engine
+        .state
+        .borrow_mut()
+        .wrap_node(&mut engine.realm.vm, node);
+    let event = crate::web_apis::create_event_obj(
+        &mut engine.realm.vm,
+        host,
+        "Event",
+        event_type,
+        false,
+        false,
+    );
+    let _ = crate::dom_bindings::dispatch_event_on(
+        &mut engine.realm.vm,
+        host,
+        crate::events::TargetKey::Node(node),
+        target_val,
+        event,
+    );
+}
+
+pub(super) fn drain_script_jobs(engine: &mut crate::WaveWindEngine, host: &mut WaveWindHost) {
+    let _ = crate::web_apis::drain_timers_and_microtasks(
+        &mut engine.realm.vm,
+        host,
+        128,
+        false,
+        crate::web_apis::MAX_TIMER_ADVANCE_MS,
+    );
+}
+
+fn push_console_error(engine: &mut crate::WaveWindEngine, message: String) {
+    let mut s = engine.state.borrow_mut();
+    s.console_logs.push(message.clone());
+    s.console_entries.push(("error".to_owned(), message));
+}
+
+pub(super) fn execute_dynamic_script(
+    engine: &mut crate::WaveWindEngine,
+    host: &mut WaveWindHost,
+    node: NodeId,
+    code: &str,
+    name: &str,
+) {
+    let large = code.len() >= LARGE_DYNAMIC_SCRIPT_BYTES;
+    engine.state.borrow_mut().current_script = Some(node);
+    if large {
+        let _ = engine.realm.vm.collect_garbage(host);
+    }
+    let result = engine.realm.vm.eval_source_named(host, code, Some(name));
+    engine.state.borrow_mut().current_script = None;
+    if let Err(err) = result {
+        engine
+            .state
+            .borrow_mut()
+            .errors
+            .push(format!("{name}: {err:?}"));
+    }
+    drain_script_jobs(engine, host);
+    if large {
+        let _ = engine.realm.vm.collect_garbage(host);
+    }
+}
+
+fn dispatch_script_event(
+    engine: &mut crate::WaveWindEngine,
+    host: &mut WaveWindHost,
+    node: NodeId,
+    event_type: &str,
+) {
+    dispatch_node_event(engine, host, node, event_type);
+    drain_script_jobs(engine, host);
+}
+
+fn document_csp_policies(page: &WavePage) -> Vec<String> {
+    let root = page.document_root();
+    let mut policies = Vec::new();
+    for node in page.get_elements_by_tag_name(root, "meta") {
+        let equiv = page
+            .get_attribute(node, &LocalName::from("http-equiv"))
+            .map(|(_, value)| value.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if equiv != "content-security-policy" {
+            continue;
+        }
+        if let Some((_, content)) = page.get_attribute(node, &LocalName::from("content")) {
+            policies.push(content.to_owned());
+        }
+    }
+    policies
+}
+
+fn script_directive(policy: &str) -> Option<ScriptDirective> {
+    let mut best: Option<(u8, ScriptDirective)> = None;
+    for part in policy.split(';') {
+        let mut tokens = part.split_ascii_whitespace();
+        let Some(name) = tokens.next() else {
+            continue;
+        };
+        let rank = match name.to_ascii_lowercase().as_str() {
+            "script-src-elem" => 3,
+            "script-src" => 2,
+            "default-src" => 1,
+            _ => continue,
+        };
+        let sources = tokens.map(|token| token.to_ascii_lowercase()).collect();
+        let directive = ScriptDirective {
+            sources,
+            text: part.trim().to_owned(),
+        };
+        if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
+            best = Some((rank, directive));
+        }
+    }
+    best.map(|(_, directive)| directive)
+}
+
+fn csp_source_allows_url(source: &str, url: &Url, doc_origin: &str) -> bool {
+    if source == "'self'" {
+        return url.origin().ascii_serialization() == doc_origin;
+    }
+    if source == "*" {
+        return matches!(url.scheme(), "http" | "https");
+    }
+    if source == "'none'" {
+        return false;
+    }
+    if let Some(scheme) = source.strip_suffix(':') {
+        return url.scheme().eq_ignore_ascii_case(scheme);
+    }
+    if let Ok(parsed) = Url::parse(source) {
+        return url.origin() == parsed.origin();
+    }
+    let host = source.trim_start_matches("*.");
+    url.host_str()
+        .is_some_and(|value| value.eq_ignore_ascii_case(host))
+}
+
+fn csp_allows_inline(directive: &ScriptDirective, nonce: Option<&str>) -> bool {
+    for source in &directive.sources {
+        if source == "'unsafe-inline'" {
+            return true;
+        }
+        if let Some(nonce) = nonce
+            && source.eq_ignore_ascii_case(&format!("'nonce-{nonce}'"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn script_csp_violation(
+    engine: &crate::WaveWindEngine,
+    _node: NodeId,
+    nonce: Option<&str>,
+    url: Option<&str>,
+) -> Option<String> {
+    let s = engine.state.borrow();
+    let policies = document_csp_policies(&s.page);
+    if policies.is_empty() {
+        return None;
+    }
+    let doc_origin = s.url.origin().ascii_serialization();
+    let parsed_url = url.and_then(|raw| Url::parse(raw).ok());
+    for policy in policies {
+        let Some(directive) = script_directive(&policy) else {
+            continue;
+        };
+        let allowed = match url {
+            None => csp_allows_inline(&directive, nonce),
+            Some(_) => parsed_url.as_ref().is_some_and(|parsed| {
+                directive
+                    .sources
+                    .iter()
+                    .any(|source| csp_source_allows_url(source, parsed, &doc_origin))
+            }),
+        };
+        if allowed {
+            continue;
+        }
+        return Some(match url {
+            None => format!(
+                "Refused to execute inline script because it violates the following Content Security Policy directive: \"{}\". Either the 'unsafe-inline' keyword, a hash, or a nonce is required to enable inline execution.",
+                directive.text
+            ),
+            Some(raw) => format!(
+                "Refused to load the script '{raw}' because it violates the following Content Security Policy directive: \"{}\".",
+                directive.text
+            ),
+        });
+    }
+    None
+}
+
+fn script_node_info(page: &WavePage, node: NodeId) -> Option<ScriptNodeInfo> {
+    if page.doc.links(node).map(|link| link.kind) != Some(NodeKind::Element) {
+        return None;
+    }
+    if page.local_name(node).map(|name| name.as_ref()) != Some("script") {
+        return None;
+    }
+    let nomodule = page.has_attribute(node, &LocalName::from("nomodule"));
+    let script_type = page
+        .get_attribute(node, &LocalName::from("type"))
+        .map(|(_, value)| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let src = page
+        .get_attribute(node, &LocalName::from("src"))
+        .map(|(_, value)| value.to_owned());
+    let inline = if src.is_none() {
+        page.text_content(node)
+    } else {
+        String::new()
+    };
+    let nonce = page
+        .get_attribute(node, &LocalName::from("nonce"))
+        .map(|(_, value)| value.to_owned());
+    Some(ScriptNodeInfo {
+        nomodule,
+        script_type,
+        src,
+        inline,
+        nonce,
+    })
+}
+
+fn is_js_script_type(script_type: &str) -> bool {
+    script_type.is_empty()
+        || matches!(
+            script_type,
+            "text/javascript"
+                | "application/javascript"
+                | "application/ecmascript"
+                | "text/ecmascript"
+                | "module"
+        )
+}
+
+fn process_external_script(
+    engine: &mut crate::WaveWindEngine,
+    host: &mut WaveWindHost,
+    node: NodeId,
+    src: &str,
+    info: &ScriptNodeInfo,
+) {
+    let resolved = {
+        let s = engine.state.borrow();
+        s.resolve_url(src)
+            .map(|url| url.to_string())
+            .unwrap_or_else(|| src.to_owned())
+    };
+    if let Some(message) =
+        script_csp_violation(engine, node, info.nonce.as_deref(), Some(&resolved))
+    {
+        push_console_error(engine, message);
+        dispatch_script_event(engine, host, node, "error");
+        return;
+    }
+    let fetched = engine
+        .state
+        .borrow_mut()
+        .take_script_or_stylesheet("GET", src);
+    if let Some(response) = fetched {
+        let status = response.status;
+        let code = match String::from_utf8(response.body) {
+            Ok(code) if status < 400 => code,
+            _ => {
+                dispatch_script_event(engine, host, node, "error");
+                return;
+            }
+        };
+        execute_dynamic_script(engine, host, node, &code, &resolved);
+        dispatch_script_event(engine, host, node, "load");
+        return;
+    }
+    if !engine.state.borrow().async_fetch_enabled {
+        dispatch_script_event(engine, host, node, "error");
+        return;
+    }
+    let mut s = engine.state.borrow_mut();
+    if s.pending_script_loads
+        .iter()
+        .any(|load| load.node_raw == node.raw())
+    {
+        return;
+    }
+    let id = s.next_resource_load_id + 1;
+    s.next_resource_load_id = id;
+    s.pending_script_loads.push(PendingResourceLoad {
+        id,
+        node_raw: node.raw(),
+        url: resolved,
+        is_module: info.script_type == "module",
+    });
+}
+
+fn process_inline_script(
+    engine: &mut crate::WaveWindEngine,
+    host: &mut WaveWindHost,
+    node: NodeId,
+    info: &ScriptNodeInfo,
+) {
+    if let Some(message) = script_csp_violation(engine, node, info.nonce.as_deref(), None) {
+        push_console_error(engine, message);
+        dispatch_script_event(engine, host, node, "error");
+        return;
+    }
+    if !info.inline.trim().is_empty() {
+        let name = engine.state.borrow().url.to_string();
+        execute_dynamic_script(engine, host, node, &info.inline, &name);
+    }
+    dispatch_script_event(engine, host, node, "load");
+}
+
+fn process_pending_script(
+    engine: &mut crate::WaveWindEngine,
+    host: &mut WaveWindHost,
+    node: NodeId,
+) {
+    let info = {
+        let s = engine.state.borrow();
+        match script_node_info(&s.page, node) {
+            Some(info) => info,
+            None => return,
+        }
+    };
+    if info.nomodule || !is_js_script_type(&info.script_type) {
+        return;
+    }
+    if let Some(ref src) = info.src {
+        process_external_script(engine, host, node, src, &info);
+    } else {
+        process_inline_script(engine, host, node, &info);
+    }
+}
+
+fn link_stylesheet_target(page: &WavePage, base: &Url, node: NodeId) -> Option<String> {
+    let (_, rel) = page.get_attribute(node, &LocalName::from("rel"))?;
+    if !rel
+        .split_ascii_whitespace()
+        .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+    {
+        return None;
+    }
+    let (_, href) = page.get_attribute(node, &LocalName::from("href"))?;
+    Some(
+        base.join(href)
+            .ok()
+            .or_else(|| Url::parse(href).ok())
+            .map(|url| url.to_string())
+            .unwrap_or_else(|| href.to_owned()),
+    )
+}
+
+fn queue_unloaded_styles(engine: &mut crate::WaveWindEngine) {
+    let hrefs = {
+        let mut s = engine.state.borrow_mut();
+        std::mem::take(&mut s.pending_style_hrefs)
+    };
+    if hrefs.is_empty() {
+        return;
+    }
+    let candidates = {
+        let s = engine.state.borrow();
+        let root = s.page.document_root();
+        let mut out = Vec::new();
+        for node in s.page.get_elements_by_tag_name(root, "link") {
+            if s.handled_style_nodes.contains(&node.raw()) {
+                continue;
+            }
+            let Some(resolved) = link_stylesheet_target(&s.page, &s.url, node) else {
+                continue;
+            };
+            if hrefs.contains(&resolved) {
+                out.push((node.raw(), resolved));
+            }
+        }
+        out
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let mut s = engine.state.borrow_mut();
+    for (node_raw, url) in candidates {
+        if !s.handled_style_nodes.insert(node_raw) {
+            continue;
+        }
+        let id = s.next_resource_load_id + 1;
+        s.next_resource_load_id = id;
+        s.pending_style_loads.push(PendingResourceLoad {
+            id,
+            node_raw,
+            url,
+            is_module: false,
+        });
+    }
+}
+
+fn drain_pending_links(engine: &mut crate::WaveWindEngine, host: &mut WaveWindHost) -> bool {
+    let links: Vec<NodeId> = {
+        let mut s = engine.state.borrow_mut();
+        std::mem::take(&mut s.pending_links)
+    };
+    let had_links = !links.is_empty();
+    for node in links {
+        engine
+            .state
+            .borrow_mut()
+            .handled_style_nodes
+            .insert(node.raw());
+        dispatch_node_event(engine, host, node, "load");
+        drain_script_jobs(engine, host);
+    }
+    had_links
+}
+
+pub(super) fn flush_pending_resources(engine: &mut crate::WaveWindEngine, host: &mut WaveWindHost) {
+    for _ in 0..MAX_RESOURCE_FLUSH_ROUNDS {
+        let had_links = drain_pending_links(engine, host);
+        queue_unloaded_styles(engine);
+        let scripts: Vec<NodeId> = {
+            let mut s = engine.state.borrow_mut();
+            std::mem::take(&mut s.pending_scripts)
+        };
+        if scripts.is_empty() {
+            if !had_links {
+                break;
+            }
+            continue;
+        }
+        for node in scripts {
+            process_pending_script(engine, host, node);
+        }
+    }
+}
+
 const SAVED_GLOBALS: [&str; 7] = [
     "Document",
     "Node",
@@ -892,9 +1354,12 @@ pub(super) fn cdp_runtime_evaluate(engine: &mut crate::WaveWindEngine, params: &
     ensure_node_global(vm, &mut host);
     let value = match vm.eval_source(expression, &mut host) {
         Ok(value) => value,
-        Err(err) => return Ok(exception_from_error(&err)),
+        Err(err) => {
+            flush_pending_resources(engine, &mut host);
+            return Ok(exception_from_error(&err));
+        }
     };
-    vm.with_rooted([value], |vm| -> CdpResult {
+    let outcome = vm.with_rooted([value], |vm| -> CdpResult {
         let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 2048, true, 1000.0);
         match settle_await(vm, &mut host, value, await_promise) {
             Ok(result) => {
@@ -903,7 +1368,9 @@ pub(super) fn cdp_runtime_evaluate(engine: &mut crate::WaveWindEngine, params: &
             }
             Err(failure) => Ok(await_exception(vm, &mut host, failure)),
         }
-    })
+    });
+    flush_pending_resources(engine, &mut host);
+    outcome
 }
 
 pub(super) fn cdp_runtime_call_function_on(
@@ -932,7 +1399,7 @@ pub(super) fn cdp_runtime_call_function_on(
             "Function declaration did not evaluate to a function",
         ));
     }
-    vm.with_rooted([func], |vm| -> CdpResult {
+    let outcome = vm.with_rooted([func], |vm| -> CdpResult {
         let this_val = match object_id {
             Some(id) => match lookup_remote_object(vm, &mut host, id) {
                 Some(value) => value,
@@ -968,7 +1435,9 @@ pub(super) fn cdp_runtime_call_function_on(
             }
             Err(failure) => Ok(await_exception(vm, &mut host, failure)),
         }
-    })
+    });
+    flush_pending_resources(engine, &mut host);
+    outcome
 }
 
 pub(super) fn cdp_runtime_release_object(

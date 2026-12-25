@@ -9,10 +9,9 @@ use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
-use crate::state::{
-    install_accessor, install_ctor, install_method, type_error, with_state, with_state_mut,
-};
+use crate::state::{install_ctor, type_error, with_state, with_state_mut};
 use crate::traits::{WaveCharacterData, WaveDocument};
+use crate::wind_interface;
 
 use super::document_nodes::pi_target;
 use super::helpers::{
@@ -398,77 +397,6 @@ pub(super) fn char_data_replace_with(
     Ok(Value::UNDEFINED)
 }
 
-pub(super) fn char_data_next_element_sibling(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let node = this_node(vm, this)?;
-    Ok(wrap_opt(vm, next_element_sibling_of(vm, node)))
-}
-
-pub(super) fn char_data_prev_element_sibling(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let node = this_node(vm, this)?;
-    Ok(wrap_opt(vm, prev_element_sibling_of(vm, node)))
-}
-
-pub(super) fn doctype_name(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let node = this_node(vm, this)?;
-    let name = with_state(|s| {
-        s.page
-            .doc
-            .doctype_info(node)
-            .map(|d| d.name.clone())
-            .unwrap_or_default()
-    });
-    Ok(str_value(vm, &name))
-}
-
-pub(super) fn doctype_public_id(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let node = this_node(vm, this)?;
-    let id = with_state(|s| {
-        s.page
-            .doc
-            .doctype_info(node)
-            .map(|d| d.public_id.clone())
-            .unwrap_or_default()
-    });
-    Ok(str_value(vm, &id))
-}
-
-pub(super) fn doctype_system_id(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let node = this_node(vm, this)?;
-    let id = with_state(|s| {
-        s.page
-            .doc
-            .doctype_info(node)
-            .map(|d| d.system_id.clone())
-            .unwrap_or_default()
-    });
-    Ok(str_value(vm, &id))
-}
-
 pub(super) fn text_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -502,158 +430,76 @@ pub(super) fn install_character_data_proto(
     host: &mut dyn HostHooks<Vm>,
     protos: &DomProtos,
 ) {
-    // ---- CharacterData / Text / Comment / DocumentType ----
-    install_ctor(
-        vm,
-        host,
-        "CharacterData",
-        protos.character_data,
-        ctor_illegal,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.character_data,
-        "data",
-        Some(char_data_get),
-        Some(char_data_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.character_data,
-        "length",
-        Some(char_data_length),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.character_data,
-        "wholeText",
-        Some(char_data_whole_text),
-        None,
-    );
-    install_method(
-        vm,
-        host,
-        protos.character_data,
-        "substringData",
-        char_data_substring_data,
-    );
-    install_method(
-        vm,
-        host,
-        protos.character_data,
-        "appendData",
-        char_data_append_data,
-    );
-    install_method(
-        vm,
-        host,
-        protos.character_data,
-        "insertData",
-        char_data_insert_data,
-    );
-    install_method(
-        vm,
-        host,
-        protos.character_data,
-        "deleteData",
-        char_data_delete_data,
-    );
-    install_method(
-        vm,
-        host,
-        protos.character_data,
-        "replaceData",
-        char_data_replace_data,
-    );
-    install_method(
-        vm,
-        host,
-        protos.character_data,
-        "splitText",
-        char_data_split_text,
-    );
-    install_method(vm, host, protos.character_data, "remove", char_data_remove);
-    install_method(vm, host, protos.character_data, "before", char_data_before);
-    install_method(vm, host, protos.character_data, "after", char_data_after);
-    install_method(
-        vm,
-        host,
-        protos.character_data,
-        "replaceWith",
-        char_data_replace_with,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.character_data,
-        "nextElementSibling",
-        Some(char_data_next_element_sibling),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.character_data,
-        "previousElementSibling",
-        Some(char_data_prev_element_sibling),
-        None,
-    );
-
+    install_character_data_members(vm, host, protos.character_data);
     install_ctor(vm, host, "Text", protos.text, text_ctor);
     install_ctor(vm, host, "CDATASection", protos.cdata_section, ctor_illegal);
     install_ctor(vm, host, "Comment", protos.comment, comment_ctor);
-    install_ctor(
-        vm,
-        host,
-        "ProcessingInstruction",
-        protos.processing_instruction,
-        ctor_illegal,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.processing_instruction,
-        "target",
-        Some(pi_target),
-        None,
-    );
-    install_ctor(vm, host, "DocumentType", protos.document_type, ctor_illegal);
-    install_accessor(
-        vm,
-        host,
-        protos.document_type,
-        "name",
-        Some(doctype_name),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.document_type,
-        "publicId",
-        Some(doctype_public_id),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.document_type,
-        "systemId",
-        Some(doctype_system_id),
-        None,
-    );
-    install_method(vm, host, protos.document_type, "remove", char_data_remove);
-    install_method(vm, host, protos.document_type, "before", char_data_before);
-    install_method(vm, host, protos.document_type, "after", char_data_after);
-    install_method(
-        vm,
-        host,
-        protos.document_type,
-        "replaceWith",
-        char_data_replace_with,
-    );
+    install_processing_instruction_members(vm, host, protos.processing_instruction);
+    install_document_type_members(vm, host, protos.document_type);
+}
+
+wind_interface! {
+    fn install_character_data_members(vm, host, proto) {
+        ctor "CharacterData" => ctor_illegal;
+        prop "data" => (char_data_get, char_data_set);
+        readonly "length" => char_data_length;
+        readonly "wholeText" => char_data_whole_text;
+        method "substringData" => char_data_substring_data;
+        method "appendData" => char_data_append_data;
+        method "insertData" => char_data_insert_data;
+        method "deleteData" => char_data_delete_data;
+        method "replaceData" => char_data_replace_data;
+        method "splitText" => char_data_split_text;
+        method "remove" => char_data_remove;
+        method "before" => char_data_before;
+        method "after" => char_data_after;
+        method "replaceWith" => char_data_replace_with;
+        get "nextElementSibling" (|vm, _host, node| {
+            let sibling = next_element_sibling_of(vm, node);
+            wrap_opt(vm, sibling)
+        });
+        get "previousElementSibling" (|vm, _host, node| {
+            let sibling = prev_element_sibling_of(vm, node);
+            wrap_opt(vm, sibling)
+        });
+    }
+}
+
+wind_interface! {
+    fn install_processing_instruction_members(vm, host, proto) {
+        ctor "ProcessingInstruction" => ctor_illegal;
+        readonly "target" => pi_target;
+    }
+}
+
+wind_interface! {
+    fn install_document_type_members(vm, host, proto) {
+        ctor "DocumentType" => ctor_illegal;
+        get "name" (|_vm, _host, node| {
+            let name = with_state(|s| s.page.doc.doctype_info(node).map(|d| d.name.clone()));
+            name.unwrap_or_default()
+        });
+        get "publicId" (|_vm, _host, node| {
+            let id = with_state(|s| {
+                s.page
+                    .doc
+                    .doctype_info(node)
+                    .map(|d| d.public_id.clone())
+            });
+            id.unwrap_or_default()
+        });
+        get "systemId" (|_vm, _host, node| {
+            let id = with_state(|s| {
+                s.page
+                    .doc
+                    .doctype_info(node)
+                    .map(|d| d.system_id.clone())
+            });
+            id.unwrap_or_default()
+        });
+        method "remove" => char_data_remove;
+        method "before" => char_data_before;
+        method "after" => char_data_after;
+        method "replaceWith" => char_data_replace_with;
+    }
 }

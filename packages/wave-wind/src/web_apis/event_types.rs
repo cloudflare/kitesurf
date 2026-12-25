@@ -7,25 +7,31 @@
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
-use wind::vm::{NativeFnPtr, Vm};
+use wind::vm::{NativeFnPtr, Vm, get_element};
 
 use crate::state::{
-    install_accessor, install_ctor, install_data, install_method, make_proto, with_state_mut,
+    install_accessor, install_ctor, install_data, install_method, make_js_array, make_proto,
+    type_error, with_state_mut,
 };
 
 use super::helpers::{
-    arg, bool_val, define_prop, install_symbol_data, proto_of_global, str_value, value_to_string,
+    arg, arg_string, array_len, bool_val, define_hidden, define_prop, define_str_prop, get_hidden,
+    illegal_constructor, install_symbol_data, install_symbol_method, make_iterator,
+    new_object_with_proto, proto_of_global, str_value, this_obj, to_bool, value_to_number,
+    value_to_string,
 };
 use super::event_init::{
-    init_bool, init_number, init_string, init_ui_event_fields, init_value, new_event_base,
+    init_arg_num, init_bool, init_number, init_string, init_ui_event_fields, init_value,
+    new_event_base,
 };
 use super::event_core::{
-    custom_event_init_custom_event, event_cancel_bubble_getter, event_cancel_bubble_setter,
-    event_composed_path, event_init_event, event_prevent_default, event_return_value_getter,
-    event_return_value_setter, event_stop_immediate_propagation, event_stop_propagation,
-    keyboard_event_init_keyboard_event, keyboard_get_modifier_state, mouse_event_init_mouse_event,
-    mouse_get_modifier_state, ui_event_init_ui_event,
+    apply_init_event, custom_event_init_custom_event, event_cancel_bubble_getter,
+    event_cancel_bubble_setter, event_composed_path, event_init_event, event_prevent_default,
+    event_return_value_getter, event_return_value_setter, event_stop_immediate_propagation,
+    event_stop_propagation, keyboard_event_init_keyboard_event, keyboard_get_modifier_state,
+    mouse_event_init_mouse_event, mouse_get_modifier_state, ui_event_init_ui_event,
 };
+use super::event_dispatch::event_hidden_flag;
 use super::node_overrides::install_platform_event_overrides;
 
 macro_rules! field_bool {
@@ -72,7 +78,11 @@ macro_rules! event_ctor_fn {
             let $init = arg(args, 1);
             let bubbles = init_bool($vm, $host, $init, "bubbles", false)?;
             let cancelable = init_bool($vm, $host, $init, "cancelable", false)?;
+            let composed = init_bool($vm, $host, $init, "composed", false)?;
             let $obj = new_event_base($vm, $host, $kind, &event_type, bubbles, cancelable)?;
+            if composed {
+                define_prop($vm, $host, $obj, "composed", Value::TRUE);
+            }
             $($body)*
             Ok(Value::from_object($obj))
         }
@@ -144,6 +154,33 @@ event_ctor_fn!(drag_event_ctor, "DragEvent", |vm, host, init, obj| {
     field_bool!(vm, host, init, obj, "metaKey", false);
     field_val!(vm, host, init, obj, "dataTransfer", Value::NULL);
 });
+event_ctor_fn!(
+    device_orientation_event_ctor,
+    "DeviceOrientationEvent",
+    |vm, host, init, obj| {
+        field_val!(vm, host, init, obj, "alpha", Value::NULL);
+        field_val!(vm, host, init, obj, "beta", Value::NULL);
+        field_val!(vm, host, init, obj, "gamma", Value::NULL);
+        field_bool!(vm, host, init, obj, "absolute", false);
+    }
+);
+event_ctor_fn!(
+    device_motion_event_ctor,
+    "DeviceMotionEvent",
+    |vm, host, init, obj| {
+        field_val!(vm, host, init, obj, "acceleration", Value::NULL);
+        field_val!(
+            vm,
+            host,
+            init,
+            obj,
+            "accelerationIncludingGravity",
+            Value::NULL
+        );
+        field_val!(vm, host, init, obj, "rotationRate", Value::NULL);
+        field_num!(vm, host, init, obj, "interval", 0.0);
+    }
+);
 event_ctor_fn!(pointer_event_ctor, "PointerEvent", |vm, host, init, obj| {
     init_ui_event_fields(vm, host, init, obj)?;
     field_num!(vm, host, init, obj, "screenX", 0.0);
@@ -325,6 +362,485 @@ event_ctor_fn!(
 event_ctor_fn!(submit_event_ctor, "SubmitEvent", |vm, host, init, obj| {
     field_val!(vm, host, init, obj, "submitter", Value::NULL);
 });
+
+fn arg_nullable_num(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+) -> Result<Value, JsError> {
+    let value = arg(args, index);
+    if value.is_undefined() || value.is_null() {
+        return Ok(Value::NULL);
+    }
+    Ok(Value::from_number(value_to_number(vm, host, value)?))
+}
+
+fn init_device_event_header(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    name: &str,
+) -> Result<ObjectId, JsError> {
+    if args.is_empty() {
+        return Err(type_error(&format!(
+            "Failed to execute '{name}': 1 argument required, but only 0 present."
+        )));
+    }
+    let obj = this_obj(this)?;
+    if event_hidden_flag(vm, host, this, "__ks_dispatching") {
+        return Ok(obj);
+    }
+    let event_type = arg_string(vm, host, args, 0)?;
+    let bubbles = to_bool(vm, arg(args, 1));
+    let cancelable = to_bool(vm, arg(args, 2));
+    apply_init_event(vm, host, this, obj, &event_type, bubbles, cancelable)?;
+    Ok(obj)
+}
+
+pub(super) fn device_orientation_init(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = init_device_event_header(vm, host, this, args, "initDeviceOrientationEvent")?;
+    if event_hidden_flag(vm, host, this, "__ks_dispatching") {
+        return Ok(Value::UNDEFINED);
+    }
+    for (name, index) in [("alpha", 3usize), ("beta", 4), ("gamma", 5)] {
+        let value = arg_nullable_num(vm, host, args, index)?;
+        define_prop(vm, host, obj, name, value);
+    }
+    let absolute = bool_val(to_bool(vm, arg(args, 6)));
+    define_prop(vm, host, obj, "absolute", absolute);
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn device_motion_init(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = init_device_event_header(vm, host, this, args, "initDeviceMotionEvent")?;
+    if event_hidden_flag(vm, host, this, "__ks_dispatching") {
+        return Ok(Value::UNDEFINED);
+    }
+    for (name, index) in [
+        ("acceleration", 3usize),
+        ("accelerationIncludingGravity", 4),
+        ("rotationRate", 5),
+    ] {
+        let value = arg(args, index);
+        let value = if value.is_undefined() {
+            Value::NULL
+        } else {
+            value
+        };
+        define_prop(vm, host, obj, name, value);
+    }
+    let interval = Value::from_number(init_arg_num(vm, host, args, 6)?);
+    define_prop(vm, host, obj, "interval", interval);
+    Ok(Value::UNDEFINED)
+}
+
+// DataTransfer, DataTransferItemList and FileList
+
+fn normalize_dt_format(format: &str) -> String {
+    match format.to_ascii_lowercase().as_str() {
+        "text" => "text/plain".to_owned(),
+        "url" => "text/uri-list".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn sync_filelist(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: ObjectId) -> Result<(), JsError> {
+    let files = get_hidden(vm, host, list, "__ks_files")?;
+    let len = array_len(vm, host, files);
+    define_prop(vm, host, list, "length", Value::from_u32(len as u32));
+    for index in 0..len {
+        let item = get_element(vm, host, files, Value::from_i32(index as i32))?;
+        define_prop(vm, host, list, &index.to_string(), item);
+    }
+    Ok(())
+}
+
+fn new_filelist(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    files: Value,
+) -> Result<ObjectId, JsError> {
+    let proto = proto_of_global(vm, host, "FileList")?;
+    let obj = new_object_with_proto(vm, proto);
+    define_hidden(vm, host, obj, "__ks_files", files);
+    sync_filelist(vm, host, obj)?;
+    Ok(obj)
+}
+
+fn file_list_item(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let files = get_hidden(vm, host, obj, "__ks_files")?;
+    let len = array_len(vm, host, files);
+    let index = value_to_number(vm, host, arg(args, 0)).unwrap_or(-1.0) as i64;
+    if index < 0 || index as usize >= len {
+        return Ok(Value::NULL);
+    }
+    get_element(vm, host, files, Value::from_i32(index as i32))
+}
+
+fn file_list_iter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let files = get_hidden(vm, host, obj, "__ks_files")?;
+    let len = array_len(vm, host, files);
+    let mut items = Vec::with_capacity(len);
+    for index in 0..len {
+        items.push(get_element(vm, host, files, Value::from_i32(index as i32))?);
+    }
+    make_iterator(vm, host, items)
+}
+
+fn dt_data_entries(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+) -> Result<Vec<(String, String)>, JsError> {
+    let data = get_hidden(vm, host, obj, "__ks_dt_data")?;
+    let len = array_len(vm, host, data);
+    let mut out = Vec::with_capacity(len);
+    for index in 0..len {
+        let pair = get_element(vm, host, data, Value::from_i32(index as i32))?;
+        let fmt_val = get_element(vm, host, pair, Value::from_i32(0))?;
+        let data_val = get_element(vm, host, pair, Value::from_i32(1))?;
+        let fmt = value_to_string(vm, host, fmt_val)?;
+        let text = value_to_string(vm, host, data_val)?;
+        out.push((fmt, text));
+    }
+    Ok(out)
+}
+
+fn dt_store_data(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    entries: &[(String, String)],
+) -> Result<(), JsError> {
+    let mut pairs = Vec::with_capacity(entries.len());
+    for (fmt, text) in entries {
+        let fmt_val = str_value(vm, fmt);
+        let text_val = str_value(vm, text);
+        pairs.push(make_js_array(vm, host, &[fmt_val, text_val], None));
+    }
+    let array = make_js_array(vm, host, &pairs, None);
+    define_hidden(vm, host, obj, "__ks_dt_data", array);
+    Ok(())
+}
+
+fn dt_files_vec(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+) -> Result<Vec<Value>, JsError> {
+    let files = get_hidden(vm, host, obj, "__ks_dt_files")?;
+    let len = array_len(vm, host, files);
+    let mut out = Vec::with_capacity(len);
+    for index in 0..len {
+        out.push(get_element(vm, host, files, Value::from_i32(index as i32))?);
+    }
+    Ok(out)
+}
+
+fn dt_store_files(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    files: &[Value],
+) -> Result<(), JsError> {
+    let array = make_js_array(vm, host, files, None);
+    define_hidden(vm, host, obj, "__ks_dt_files", array);
+    let list_val = get_hidden(vm, host, obj, "__ks_dt_filelist")?;
+    if let Some(list) = list_val.as_object() {
+        define_hidden(vm, host, list, "__ks_files", array);
+        sync_filelist(vm, host, list)?;
+    }
+    Ok(())
+}
+
+fn dt_owner_of(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<ObjectId, JsError> {
+    let items = this_obj(this)?;
+    let owner = get_hidden(vm, host, items, "__ks_dt_owner")?;
+    owner
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))
+}
+
+pub(super) fn data_transfer_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let proto = proto_of_global(vm, host, "DataTransfer")?;
+    let obj = new_object_with_proto(vm, proto);
+    define_str_prop(vm, host, obj, "dropEffect", "none");
+    define_str_prop(vm, host, obj, "effectAllowed", "all");
+    let data = make_js_array(vm, host, &[], None);
+    define_hidden(vm, host, obj, "__ks_dt_data", data);
+    let files = make_js_array(vm, host, &[], None);
+    define_hidden(vm, host, obj, "__ks_dt_files", files);
+    let filelist = new_filelist(vm, host, files)?;
+    define_hidden(
+        vm,
+        host,
+        obj,
+        "__ks_dt_filelist",
+        Value::from_object(filelist),
+    );
+    let items_proto = proto_of_global(vm, host, "DataTransferItemList")?;
+    let items = new_object_with_proto(vm, items_proto);
+    define_hidden(vm, host, items, "__ks_dt_owner", Value::from_object(obj));
+    define_hidden(vm, host, obj, "__ks_dt_items", Value::from_object(items));
+    Ok(Value::from_object(obj))
+}
+
+fn dt_items_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    get_hidden(vm, host, obj, "__ks_dt_items")
+}
+
+fn dt_files_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    get_hidden(vm, host, obj, "__ks_dt_filelist")
+}
+
+fn dt_types_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let files = get_hidden(vm, host, obj, "__ks_dt_files")?;
+    let entries = dt_data_entries(vm, host, obj)?;
+    let mut seen: Vec<String> = Vec::new();
+    let mut items: Vec<Value> = Vec::new();
+    if array_len(vm, host, files) > 0 {
+        seen.push("Files".to_owned());
+        items.push(str_value(vm, "Files"));
+    }
+    for (fmt, _) in entries {
+        if seen.contains(&fmt) {
+            continue;
+        }
+        seen.push(fmt.clone());
+        items.push(str_value(vm, &fmt));
+    }
+    Ok(make_js_array(vm, host, &items, None))
+}
+
+fn dt_set_data(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let format = normalize_dt_format(&arg_string(vm, host, args, 0)?);
+    let data = arg_string(vm, host, args, 1)?;
+    let mut entries = dt_data_entries(vm, host, obj)?;
+    if let Some(entry) = entries.iter_mut().find(|(f, _)| *f == format) {
+        entry.1 = data;
+    } else {
+        entries.push((format, data));
+    }
+    dt_store_data(vm, host, obj, &entries)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn dt_get_data(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let format = normalize_dt_format(&arg_string(vm, host, args, 0)?);
+    let entries = dt_data_entries(vm, host, obj)?;
+    let text = entries
+        .iter()
+        .find(|(f, _)| *f == format)
+        .map(|(_, text)| text.clone())
+        .unwrap_or_default();
+    Ok(str_value(vm, &text))
+}
+
+fn dt_clear_data(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let mut entries = dt_data_entries(vm, host, obj)?;
+    let format = arg(args, 0);
+    if format.is_undefined() || format.is_null() {
+        entries.clear();
+    } else {
+        let normalized = normalize_dt_format(&arg_string(vm, host, args, 0)?);
+        entries.retain(|(f, _)| *f != normalized);
+    }
+    dt_store_data(vm, host, obj, &entries)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn dt_set_drag_image(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::UNDEFINED)
+}
+
+fn dt_items_length_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let owner = dt_owner_of(vm, host, this)?;
+    let files = dt_files_vec(vm, host, owner)?;
+    let entries = dt_data_entries(vm, host, owner)?;
+    Ok(Value::from_u32((files.len() + entries.len()) as u32))
+}
+
+fn dt_items_add(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let owner = dt_owner_of(vm, host, this)?;
+    let first = arg(args, 0);
+    if first.is_object() && arg(args, 1).is_undefined() {
+        let mut files = dt_files_vec(vm, host, owner)?;
+        files.push(first);
+        dt_store_files(vm, host, owner, &files)?;
+        return Ok(Value::NULL);
+    }
+    let text = arg_string(vm, host, args, 0)?;
+    let raw_type = if arg(args, 1).is_undefined() {
+        "text/plain".to_owned()
+    } else {
+        arg_string(vm, host, args, 1)?
+    };
+    let format = normalize_dt_format(&raw_type);
+    let mut entries = dt_data_entries(vm, host, owner)?;
+    entries.push((format, text));
+    dt_store_data(vm, host, owner, &entries)?;
+    Ok(Value::NULL)
+}
+
+fn dt_items_remove(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let owner = dt_owner_of(vm, host, this)?;
+    let index = value_to_number(vm, host, arg(args, 0)).unwrap_or(-1.0) as i64;
+    if index < 0 {
+        return Ok(Value::UNDEFINED);
+    }
+    let mut files = dt_files_vec(vm, host, owner)?;
+    let index = index as usize;
+    if index < files.len() {
+        files.remove(index);
+        dt_store_files(vm, host, owner, &files)?;
+        return Ok(Value::UNDEFINED);
+    }
+    let mut entries = dt_data_entries(vm, host, owner)?;
+    let data_index = index - files.len();
+    if data_index < entries.len() {
+        entries.remove(data_index);
+        dt_store_data(vm, host, owner, &entries)?;
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn dt_items_clear(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let owner = dt_owner_of(vm, host, this)?;
+    dt_store_files(vm, host, owner, &[])?;
+    dt_store_data(vm, host, owner, &[])?;
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn install_data_transfer(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let file_list_proto = make_proto(vm, None);
+    install_ctor(vm, host, "FileList", file_list_proto, illegal_constructor);
+    install_method(vm, host, file_list_proto, "item", file_list_item);
+    install_symbol_method(vm, host, file_list_proto, "iterator", file_list_iter);
+
+    let items_proto = make_proto(vm, None);
+    install_ctor(
+        vm,
+        host,
+        "DataTransferItemList",
+        items_proto,
+        illegal_constructor,
+    );
+    install_accessor(
+        vm,
+        host,
+        items_proto,
+        "length",
+        Some(dt_items_length_get),
+        None,
+    );
+    install_method(vm, host, items_proto, "add", dt_items_add);
+    install_method(vm, host, items_proto, "remove", dt_items_remove);
+    install_method(vm, host, items_proto, "clear", dt_items_clear);
+
+    let proto = make_proto(vm, None);
+    install_ctor(vm, host, "DataTransfer", proto, data_transfer_ctor);
+    install_accessor(vm, host, proto, "items", Some(dt_items_get), None);
+    install_accessor(vm, host, proto, "files", Some(dt_files_get), None);
+    install_accessor(vm, host, proto, "types", Some(dt_types_get), None);
+    install_method(vm, host, proto, "setData", dt_set_data);
+    install_method(vm, host, proto, "getData", dt_get_data);
+    install_method(vm, host, proto, "clearData", dt_clear_data);
+    install_method(vm, host, proto, "setDragImage", dt_set_drag_image);
+}
 
 pub(super) fn event_ctor(
     vm: &mut Vm,
@@ -515,6 +1031,34 @@ pub(super) fn install_events(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
 
     install_event_class(vm, host, "WheelEvent", Some(mouse_proto), wheel_event_ctor);
     install_event_class(vm, host, "DragEvent", Some(mouse_proto), drag_event_ctor);
+    let orientation_proto = install_event_class(
+        vm,
+        host,
+        "DeviceOrientationEvent",
+        Some(event_proto),
+        device_orientation_event_ctor,
+    );
+    install_method(
+        vm,
+        host,
+        orientation_proto,
+        "initDeviceOrientationEvent",
+        device_orientation_init,
+    );
+    let motion_proto = install_event_class(
+        vm,
+        host,
+        "DeviceMotionEvent",
+        Some(event_proto),
+        device_motion_event_ctor,
+    );
+    install_method(
+        vm,
+        host,
+        motion_proto,
+        "initDeviceMotionEvent",
+        device_motion_init,
+    );
     install_event_class(vm, host, "TouchEvent", Some(ui_proto), touch_event_ctor);
     install_event_class(
         vm,
@@ -657,6 +1201,8 @@ pub(super) fn install_events(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         ("MediaQueryListEvent", "MediaQueryListEvent"),
         ("SubmitEvent", "SubmitEvent"),
         ("GamepadEvent", "GamepadEvent"),
+        ("DeviceOrientationEvent", "DeviceOrientationEvent"),
+        ("DeviceMotionEvent", "DeviceMotionEvent"),
     ] {
         if let Some(proto) = proto_of_global(vm, host, ctor_name).ok().flatten() {
             let tag_val = str_value(vm, tag);

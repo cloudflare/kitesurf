@@ -120,17 +120,6 @@ pub(super) fn node_parent_node(
     Ok(wrap_opt(vm, parent_of(vm, node)))
 }
 
-pub(super) fn node_parent_element(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let node = this_node(vm, this)?;
-    let parent = with_state(|s| s.page.parent_element(node));
-    Ok(wrap_opt(vm, parent))
-}
-
 pub(super) fn node_first_child(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -195,16 +184,6 @@ pub(super) fn node_is_connected(
     } else {
         Value::FALSE
     })
-}
-
-pub(super) fn node_base_uri(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let url = with_state(|s| s.url.to_string());
-    Ok(str_value(vm, &url))
 }
 
 pub(super) fn node_text_content(

@@ -797,6 +797,92 @@ class RetainedPageScriptSession extends RpcTarget {
     }
   }
 
+  async deliverPendingScriptLoad(item) {
+    const id = item?.id;
+    const url = typeof item?.url === "string" ? item.url : "";
+    const headers = [
+      ["x-kitesurf-resource-type", "Script"],
+      ["x-kitesurf-allow-cross-origin", "1"],
+      ["x-kitesurf-script-cors", "no-cors"],
+    ];
+    try {
+      const response = this.outbound
+        ? await this.outbound({ url, method: "GET", headers, body: null })
+        : await fetch(url, { headers });
+      if (!response || response.ok === false) {
+        try {
+          await response?.body?.cancel?.();
+        } catch {}
+        this.ksCall("__ks.deliverScriptLoad", {
+          id,
+          ok: false,
+          source: "",
+          error: `Failed to load script at ${url}`,
+        });
+        return;
+      }
+      const text = await response.text();
+      this.ksCall("__ks.deliverScriptLoad", {
+        id,
+        ok: true,
+        source: typeof text === "string" ? text : "",
+        error: null,
+      });
+    } catch (err) {
+      this.ksCall("__ks.deliverScriptLoad", {
+        id,
+        ok: false,
+        source: "",
+        error: errorMessage(err),
+      });
+    }
+  }
+
+  async deliverPendingStyleLoad(item) {
+    const id = item?.id;
+    const url = typeof item?.url === "string" ? item.url : "";
+    const headers = [
+      ["x-kitesurf-resource-type", "Stylesheet"],
+      ["x-kitesurf-allow-cross-origin", "1"],
+      ["x-kitesurf-stylesheet-cors", "no-cors"],
+      ["x-kitesurf-credentials", "same-origin"],
+    ];
+    try {
+      const response = this.outbound
+        ? await this.outbound({ url, method: "GET", headers, body: null })
+        : await fetch(url, { headers });
+      if (!response || response.ok === false) {
+        try {
+          await response?.body?.cancel?.();
+        } catch {}
+        this.ksCall("__ks.deliverStyleLoad", {
+          id,
+          ok: false,
+          css: "",
+          url,
+          error: `Failed to load style at ${url}`,
+        });
+        return;
+      }
+      const text = await response.text();
+      this.ksCall("__ks.deliverStyleLoad", {
+        id,
+        ok: true,
+        css: typeof text === "string" ? text : "",
+        url,
+        error: null,
+      });
+    } catch (err) {
+      this.ksCall("__ks.deliverStyleLoad", {
+        id,
+        ok: false,
+        css: "",
+        url,
+        error: errorMessage(err),
+      });
+    }
+  }
+
   async deliverWorkerEvents(events) {
     for (const ev of events) {
       if (!ev || typeof ev !== "object") continue;
@@ -907,6 +993,20 @@ class RetainedPageScriptSession extends RpcTarget {
       if (pendingXhrs.length > 0) {
         busy = true;
         await Promise.all(pendingXhrs.map((item) => this.deliverPendingXhr(item)));
+        continue;
+      }
+      const pendingScriptLoads = Array.isArray(events.pendingScriptLoads)
+        ? events.pendingScriptLoads
+        : [];
+      const pendingStyleLoads = Array.isArray(events.pendingStyleLoads)
+        ? events.pendingStyleLoads
+        : [];
+      if (pendingScriptLoads.length > 0 || pendingStyleLoads.length > 0) {
+        busy = true;
+        await Promise.all([
+          ...pendingScriptLoads.map((item) => this.deliverPendingScriptLoad(item)),
+          ...pendingStyleLoads.map((item) => this.deliverPendingStyleLoad(item)),
+        ]);
         continue;
       }
       const workerEvents = Array.isArray(events.workerEvents) ? events.workerEvents : [];

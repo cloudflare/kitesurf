@@ -6,754 +6,181 @@
 
 use wind::host::HostHooks;
 use wind::vm::Vm;
-use crate::state::{install_accessor, install_ctor, install_method};
+use crate::wind_interface;
 
+use super::aria::install_aria_reflections;
 use super::collections::{element_attributes_collection, element_dataset_proxy};
 use super::dom_rect::install_geometry_proto;
-use super::install::DomProtos;
-use super::aria::*;
 use super::element::*;
 use super::element_attrs::*;
 use super::element_ops::*;
 use super::helpers::*;
 use super::html_element::*;
+use super::install::DomProtos;
 use super::select::*;
+
+wind_interface! {
+    fn install_element_early(vm, host, proto) {
+        ctor "Element" => ctor_illegal;
+        readonly "tagName" => element_tag_name;
+        readonly "localName" => element_local_name;
+        readonly "namespaceURI" => element_namespace_uri;
+        readonly "prefix" => element_prefix;
+        readonly "attributes" => element_attributes_collection;
+        prop "innerHTML" => (element_inner_html, element_inner_html_set);
+        readonly "outerHTML" => element_outer_html;
+        readonly "classList" => element_class_list;
+        readonly "children" => element_children;
+        readonly "childElementCount" => element_child_element_count;
+        readonly "firstElementChild" => element_first_element_child;
+        readonly "lastElementChild" => element_last_element_child;
+        readonly "nextElementSibling" => element_next_element_sibling;
+        readonly "previousElementSibling" => element_prev_element_sibling;
+        prop "id" => (element_id_get, element_id_set);
+        prop "className" => (element_class_name_get, element_class_name_set);
+        reflect {
+            string "slot" => "slot";
+        }
+        readonly "assignedSlot" => element_assigned_slot;
+    }
+}
+
+wind_interface! {
+    fn install_assigned_slot(vm, host, proto) {
+        readonly "assignedSlot" => element_assigned_slot;
+    }
+}
+
+wind_interface! {
+    fn install_element_late(vm, host, proto) {
+        readonly "clientWidth" => element_client_width;
+        readonly "clientHeight" => element_client_height;
+        readonly "clientTop" => element_client_top;
+        readonly "clientLeft" => element_client_left;
+        readonly "scrollWidth" => element_scroll_width;
+        readonly "scrollHeight" => element_scroll_height;
+        prop "scrollTop" => (element_scroll_top_get, element_scroll_top_set);
+        prop "scrollLeft" => (element_scroll_left_get, element_scroll_left_set);
+        method "getAttribute" => element_get_attribute;
+        method "setAttribute" => element_set_attribute;
+        method "removeAttribute" => element_remove_attribute;
+        method "hasAttribute" => element_has_attribute;
+        method "toggleAttribute" => element_toggle_attribute;
+        method "getAttributeNames" => element_get_attribute_names;
+        method "hasAttributes" => element_has_attributes;
+        method "getAttributeNode" => element_get_attribute_node;
+        method "getAttributeNodeNS" => element_get_attribute_node_ns;
+        method "setAttributeNS" => element_set_attribute_ns;
+        method "getAttributeNS" => element_get_attribute_ns;
+        method "removeAttributeNS" => element_remove_attribute_ns;
+        method "hasAttributeNS" => element_has_attribute_ns;
+        method "matches" => element_matches;
+        method "closest" => element_closest;
+        method "querySelector" => element_query_selector;
+        method "querySelectorAll" => element_query_selector_all;
+        method "getElementsByTagName" => element_get_elements_by_tag_name;
+        method "getElementsByTagNameNS" => element_get_elements_by_tag_name_ns;
+        method "getElementsByClassName" => element_get_elements_by_class_name;
+        method "append" => element_append;
+        method "prepend" => element_prepend;
+        method "before" => element_before;
+        method "after" => element_after;
+        method "replaceWith" => element_replace_with;
+        method "replaceChildren" => element_replace_children;
+        method "remove" => element_remove;
+        method "insertAdjacentHTML" => element_insert_adjacent_html;
+        method "insertAdjacentElement" => element_insert_adjacent_element;
+        method "insertAdjacentText" => element_insert_adjacent_text;
+        method "getBoundingClientRect" => element_get_bounding_client_rect;
+        method "getClientRects" => element_get_client_rects;
+        method "scroll" => element_scroll;
+        method "scrollTo" => element_scroll_to;
+        method "scrollBy" => element_scroll_by;
+        method "scrollIntoView" => element_scroll_into_view;
+        method "setPointerCapture" => element_set_pointer_capture;
+        method "releasePointerCapture" => element_release_pointer_capture;
+        method "hasPointerCapture" => element_has_pointer_capture;
+        method "requestFullscreen" => element_request_fullscreen;
+        method "checkVisibility" => element_check_visibility;
+        method "animate" => element_animate;
+        method "getAnimations" => element_get_animations;
+        method "attachShadow" => element_attach_shadow;
+    }
+}
+
+wind_interface! {
+    fn install_box_quads(vm, host, proto) {
+        method "getBoxQuads" => element_get_box_quads;
+        method "convertQuadFromNode" => element_convert_quad_from_node;
+        method "convertRectFromNode" => element_convert_rect_from_node;
+        method "convertPointFromNode" => element_convert_point_from_node;
+    }
+}
+
+wind_interface! {
+    fn install_html_element(vm, host, proto) {
+        ctor "HTMLElement" => ctor_illegal;
+        prop "style" => (html_style_get, html_style_set);
+        readonly "dataset" => element_dataset_proxy;
+        readonly "relList" => html_rel_list_get;
+        prop "title" => (html_title_get, html_title_set);
+        prop "lang" => (html_lang_get, html_lang_set);
+        prop "dir" => (html_dir_get, html_dir_set);
+        prop "hidden" => (html_hidden_get, html_hidden_set);
+        prop "tabIndex" => (html_tab_index_get, html_tab_index_set);
+        prop "contentEditable" => (html_content_editable_get, html_content_editable_set);
+        readonly "isContentEditable" => html_is_content_editable;
+        prop "innerText" => (html_inner_text_get, html_inner_text_set);
+        prop "autofocus" => (html_autofocus_get, html_autofocus_set);
+        prop "inert" => (html_inert_get, html_inert_set);
+        prop "nonce" => (html_nonce_get, html_nonce_set);
+        prop "accessKey" => (html_access_key_get, html_access_key_set);
+        readonly "accessKeyLabel" => html_access_key_label_get;
+        readonly "offsetWidth" => html_offset_width;
+        readonly "offsetHeight" => html_offset_height;
+        readonly "offsetTop" => html_offset_top;
+        readonly "offsetLeft" => html_offset_left;
+        readonly "offsetParent" => html_offset_parent;
+        method "focus" => html_focus;
+        method "blur" => html_blur;
+        method "click" => html_click;
+    }
+}
+
+wind_interface! {
+    fn install_mathml_element(vm, host, proto) {
+        ctor "MathMLElement" => ctor_illegal;
+        readonly "relList" => html_rel_list_get;
+    }
+}
+
+wind_interface! {
+    fn install_svg_element(vm, host, proto) {
+        ctor "SVGElement" => ctor_illegal;
+        prop "style" => (html_style_get, html_style_set);
+        readonly "dataset" => element_dataset_proxy;
+        readonly "relList" => html_rel_list_get;
+        prop "title" => (html_title_get, html_title_set);
+        prop "lang" => (html_lang_get, html_lang_set);
+        prop "dir" => (html_dir_get, html_dir_set);
+        method "focus" => html_focus;
+        method "blur" => html_blur;
+        method "createSVGRect" => svg_create_svg_rect;
+    }
+}
 
 pub(super) fn install_element_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, protos: &DomProtos) {
     install_geometry_proto(vm, host, protos);
-    // ---- Element ----
-    install_ctor(vm, host, "Element", protos.element, ctor_illegal);
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "tagName",
-        Some(element_tag_name),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "localName",
-        Some(element_local_name),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "namespaceURI",
-        Some(element_namespace_uri),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "prefix",
-        Some(element_prefix),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "attributes",
-        Some(element_attributes_collection),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "innerHTML",
-        Some(element_inner_html),
-        Some(element_inner_html_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "outerHTML",
-        Some(element_outer_html),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "classList",
-        Some(element_class_list),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "children",
-        Some(element_children),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "childElementCount",
-        Some(element_child_element_count),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "firstElementChild",
-        Some(element_first_element_child),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "lastElementChild",
-        Some(element_last_element_child),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "nextElementSibling",
-        Some(element_next_element_sibling),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "previousElementSibling",
-        Some(element_prev_element_sibling),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "id",
-        Some(element_id_get),
-        Some(element_id_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "className",
-        Some(element_class_name_get),
-        Some(element_class_name_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "slot",
-        Some(element_slot_get),
-        Some(element_slot_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "assignedSlot",
-        Some(element_assigned_slot),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.text,
-        "assignedSlot",
-        Some(element_assigned_slot),
-        None,
-    );
+    install_element_early(vm, host, protos.element);
+    install_assigned_slot(vm, host, protos.text);
     install_aria_reflections(vm, host, protos.element);
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "clientWidth",
-        Some(element_client_width),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "clientHeight",
-        Some(element_client_height),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "clientTop",
-        Some(element_client_top),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "clientLeft",
-        Some(element_client_left),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "scrollWidth",
-        Some(element_scroll_width),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "scrollHeight",
-        Some(element_scroll_height),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "scrollTop",
-        Some(element_scroll_top_get),
-        Some(element_scroll_top_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.element,
-        "scrollLeft",
-        Some(element_scroll_left_get),
-        Some(element_scroll_left_set),
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "getAttribute",
-        element_get_attribute,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "setAttribute",
-        element_set_attribute,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "removeAttribute",
-        element_remove_attribute,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "hasAttribute",
-        element_has_attribute,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "toggleAttribute",
-        element_toggle_attribute,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "getAttributeNames",
-        element_get_attribute_names,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "hasAttributes",
-        element_has_attributes,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "getAttributeNode",
-        element_get_attribute_node,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "getAttributeNodeNS",
-        element_get_attribute_node_ns,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "setAttributeNS",
-        element_set_attribute_ns,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "getAttributeNS",
-        element_get_attribute_ns,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "removeAttributeNS",
-        element_remove_attribute_ns,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "hasAttributeNS",
-        element_has_attribute_ns,
-    );
-    install_method(vm, host, protos.element, "matches", element_matches);
-    install_method(vm, host, protos.element, "closest", element_closest);
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "querySelector",
-        element_query_selector,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "querySelectorAll",
-        element_query_selector_all,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "getElementsByTagName",
-        element_get_elements_by_tag_name,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "getElementsByTagNameNS",
-        element_get_elements_by_tag_name_ns,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "getElementsByClassName",
-        element_get_elements_by_class_name,
-    );
-    install_method(vm, host, protos.element, "append", element_append);
-    install_method(vm, host, protos.element, "prepend", element_prepend);
-    install_method(vm, host, protos.element, "before", element_before);
-    install_method(vm, host, protos.element, "after", element_after);
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "replaceWith",
-        element_replace_with,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "replaceChildren",
-        element_replace_children,
-    );
-    install_method(vm, host, protos.element, "remove", element_remove);
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "insertAdjacentHTML",
-        element_insert_adjacent_html,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "insertAdjacentElement",
-        element_insert_adjacent_element,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "insertAdjacentText",
-        element_insert_adjacent_text,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "getBoundingClientRect",
-        element_get_bounding_client_rect,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "getClientRects",
-        element_get_client_rects,
-    );
-    install_method(vm, host, protos.element, "scroll", element_scroll);
-    install_method(vm, host, protos.element, "scrollTo", element_scroll_to);
-    install_method(vm, host, protos.element, "scrollBy", element_scroll_by);
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "scrollIntoView",
-        element_scroll_into_view,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "setPointerCapture",
-        element_set_pointer_capture,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "releasePointerCapture",
-        element_release_pointer_capture,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "hasPointerCapture",
-        element_has_pointer_capture,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "requestFullscreen",
-        element_request_fullscreen,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "checkVisibility",
-        element_check_visibility,
-    );
-    install_method(vm, host, protos.element, "animate", element_animate);
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "getAnimations",
-        element_get_animations,
-    );
-    install_method(
-        vm,
-        host,
-        protos.element,
-        "attachShadow",
-        element_attach_shadow,
-    );
+    install_element_late(vm, host, protos.element);
     for proto in [protos.element, protos.text, protos.document] {
-        install_method(vm, host, proto, "getBoxQuads", element_get_box_quads);
-        install_method(
-            vm,
-            host,
-            proto,
-            "convertQuadFromNode",
-            element_convert_quad_from_node,
-        );
-        install_method(
-            vm,
-            host,
-            proto,
-            "convertRectFromNode",
-            element_convert_rect_from_node,
-        );
-        install_method(
-            vm,
-            host,
-            proto,
-            "convertPointFromNode",
-            element_convert_point_from_node,
-        );
+        install_box_quads(vm, host, proto);
     }
-
-    // ---- HTMLElement / SVGElement ----
-    install_ctor(vm, host, "HTMLElement", protos.html_element, ctor_illegal);
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "style",
-        Some(html_style_get),
-        Some(html_style_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "dataset",
-        Some(element_dataset_proxy),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "relList",
-        Some(html_rel_list_get),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "title",
-        Some(html_title_get),
-        Some(html_title_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "lang",
-        Some(html_lang_get),
-        Some(html_lang_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "dir",
-        Some(html_dir_get),
-        Some(html_dir_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "hidden",
-        Some(html_hidden_get),
-        Some(html_hidden_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "tabIndex",
-        Some(html_tab_index_get),
-        Some(html_tab_index_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "contentEditable",
-        Some(html_content_editable_get),
-        Some(html_content_editable_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "isContentEditable",
-        Some(html_is_content_editable),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "innerText",
-        Some(html_inner_text_get),
-        Some(html_inner_text_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "autofocus",
-        Some(html_autofocus_get),
-        Some(html_autofocus_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "inert",
-        Some(html_inert_get),
-        Some(html_inert_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "nonce",
-        Some(html_nonce_get),
-        Some(html_nonce_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "accessKey",
-        Some(html_access_key_get),
-        Some(html_access_key_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "accessKeyLabel",
-        Some(html_access_key_label_get),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "offsetWidth",
-        Some(html_offset_width),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "offsetHeight",
-        Some(html_offset_height),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "offsetTop",
-        Some(html_offset_top),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "offsetLeft",
-        Some(html_offset_left),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_element,
-        "offsetParent",
-        Some(html_offset_parent),
-        None,
-    );
-    install_method(vm, host, protos.html_element, "focus", html_focus);
-    install_method(vm, host, protos.html_element, "blur", html_blur);
-    install_method(vm, host, protos.html_element, "click", html_click);
+    install_html_element(vm, host, protos.html_element);
     install_event_handler_props(vm, host, protos.html_element);
-
-    install_ctor(
-        vm,
-        host,
-        "MathMLElement",
-        protos.mathml_element,
-        ctor_illegal,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.mathml_element,
-        "relList",
-        Some(html_rel_list_get),
-        None,
-    );
-    install_ctor(vm, host, "SVGElement", protos.svg_element, ctor_illegal);
-    install_accessor(
-        vm,
-        host,
-        protos.svg_element,
-        "style",
-        Some(html_style_get),
-        Some(html_style_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.svg_element,
-        "dataset",
-        Some(element_dataset_proxy),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.svg_element,
-        "relList",
-        Some(html_rel_list_get),
-        None,
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.svg_element,
-        "title",
-        Some(html_title_get),
-        Some(html_title_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.svg_element,
-        "lang",
-        Some(html_lang_get),
-        Some(html_lang_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.svg_element,
-        "dir",
-        Some(html_dir_get),
-        Some(html_dir_set),
-    );
-    install_method(vm, host, protos.svg_element, "focus", html_focus);
-    install_method(vm, host, protos.svg_element, "blur", html_blur);
-    install_method(
-        vm,
-        host,
-        protos.svg_element,
-        "createSVGRect",
-        svg_create_svg_rect,
-    );
+    install_mathml_element(vm, host, protos.mathml_element);
+    install_svg_element(vm, host, protos.svg_element);
     install_event_handler_props(vm, host, protos.svg_element);
 }

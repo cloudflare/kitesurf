@@ -233,24 +233,6 @@ pub(super) fn doc_base_uri(
     let url = with_state(|s| s.page.doc.base_url().to_string());
     Ok(str_value(vm, &url))
 }
-pub(super) fn doc_domain_get(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let host = with_state(|s| s.url.host_str().unwrap_or("").to_owned());
-    Ok(str_value(vm, &host))
-}
-pub(super) fn doc_referrer_get(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let referrer = with_state(|s| s.referrer.clone());
-    Ok(str_value(vm, &referrer))
-}
 pub(super) fn doc_cookie_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -278,24 +260,6 @@ pub(super) fn doc_cookie_set(
     });
     Ok(Value::UNDEFINED)
 }
-pub(super) fn doc_ready_state(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let state = with_state(|s| s.ready_state);
-    Ok(str_value(vm, state))
-}
-pub(super) fn doc_current_script(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let script = with_state(|s| s.current_script);
-    Ok(wrap_opt(vm, script))
-}
 pub(super) fn doc_default_view(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -318,24 +282,6 @@ pub(super) fn doc_location(
     }
     let loc = with_state(|s| s.location_obj);
     Ok(loc.map_or(Value::NULL, Value::from_object))
-}
-pub(super) fn doc_active_element(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let active = with_state(|s| s.page.active_element());
-    Ok(wrap_opt(vm, active))
-}
-pub(super) fn doc_scrolling_element(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let node = with_state(|s| s.page.document_element());
-    Ok(wrap_opt(vm, node))
 }
 pub(super) fn doc_style_sheets(
     vm: &mut Vm,

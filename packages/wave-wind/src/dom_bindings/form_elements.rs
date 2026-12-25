@@ -17,12 +17,12 @@ use crate::traits::{WaveElement, WaveNode};
 use super::event_target::dispatch_event_on;
 use super::forms::{control_check_validity, form_controls, form_validate, nearest_form};
 use super::helpers::{
-    arg, arg_bool, arg_str, attr_bool, attr_exists, attr_reflect_get, attr_string, element_tag,
-    node_list_value, remove_attr_raw, resolve_url_attr, set_attr_raw, set_bool_attr, set_prop,
-    str_of, str_value, this_node, wrap_node, wrap_opt,
+    arg, arg_str, attr_exists, attr_reflect_get, attr_string, element_tag, node_list_value,
+    remove_attr_raw, resolve_url_attr, set_attr_raw, set_prop, str_of, str_value, this_node,
+    wrap_node, wrap_opt,
 };
 use super::html_element::input_type_of;
-use super::macros::{attr_string_getter, attr_string_setter, bool_attr_getter, bool_attr_setter};
+use super::macros::{attr_string_getter, attr_string_setter};
 use super::named_props::sync_named_after_attr;
 use super::select::{select_apply_selected_index, select_options};
 
@@ -49,12 +49,8 @@ pub(super) fn button_type_set(
     set_attr_raw(vm, node, "type", &ty);
     Ok(Value::UNDEFINED)
 }
-attr_string_getter!(button_value_get, "value");
-attr_string_setter!(button_value_set, "value");
 attr_string_getter!(button_name_get, "name");
 attr_string_setter!(button_name_set, "name");
-bool_attr_getter!(button_disabled_get, "disabled");
-bool_attr_setter!(button_disabled_set, "disabled");
 attr_string_setter!(button_form_action_set, "formaction");
 pub(super) fn button_form_action_get(
     vm: &mut Vm,
@@ -147,8 +143,6 @@ pub(super) fn form_method_set(
 }
 attr_string_getter!(form_name_get, "name");
 attr_string_setter!(form_name_set, "name");
-attr_string_getter!(form_target_get, "target");
-attr_string_setter!(form_target_set, "target");
 
 pub(super) fn form_elements_get(
     vm: &mut Vm,

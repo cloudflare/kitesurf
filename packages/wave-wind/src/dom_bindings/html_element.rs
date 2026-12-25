@@ -737,6 +737,33 @@ pub(super) fn html_click(
     Ok(Value::UNDEFINED)
 }
 
+pub(super) fn html_show_popover(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn html_hide_popover(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn html_toggle_popover(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::FALSE)
+}
+
 // Inline `on*` event handler properties. Each pair is a pair of bare fn pointers so Wind's
 // prototype NativeFn getter/setter IC hits directly.
 macro_rules! on_handler_pair {

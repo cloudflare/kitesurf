@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use url::Url;
 use wave_dom::{NodeId, NodeKind};
 use wind::atom::Atom;
@@ -641,6 +641,15 @@ pub struct PendingFetch {
     pub emitted: bool,
 }
 
+/// One dynamic `<script src>` or `<link rel=stylesheet>` awaiting host delivery.
+#[derive(Clone, Debug)]
+pub struct PendingResourceLoad {
+    pub id: u32,
+    pub node_raw: u32,
+    pub url: String,
+    pub is_module: bool,
+}
+
 /// One in-flight async `XMLHttpRequest` waiting for the host to call `__ks.deliverXhr`.
 pub struct PendingXhr {
     pub id: u32,
@@ -837,6 +846,16 @@ pub struct WaveWindState {
     pub pending_scripts: Vec<NodeId>,
     /// `<link rel="stylesheet">` elements dynamically inserted that need a `load` event.
     pub pending_links: Vec<NodeId>,
+    /// Dynamic external scripts awaiting host fetch and delivery.
+    pub pending_script_loads: Vec<PendingResourceLoad>,
+    /// Dynamic stylesheets awaiting host fetch and delivery.
+    pub pending_style_loads: Vec<PendingResourceLoad>,
+    /// Monotonic id source for pending script and style loads.
+    pub next_resource_load_id: u32,
+    /// Dynamic stylesheet hrefs whose local resource lookup missed.
+    pub pending_style_hrefs: Vec<String>,
+    /// Stylesheet link nodes already queued for load or already loaded.
+    pub handled_style_nodes: FxHashSet<u32>,
     /// Set when `document.open`/`document.close` replaces the document, so the host replays load.
     pub document_reopened: bool,
 }
@@ -898,6 +917,11 @@ impl WaveWindState {
             selection_obj: None,
             pending_scripts: Vec::new(),
             pending_links: Vec::new(),
+            pending_script_loads: Vec::new(),
+            pending_style_loads: Vec::new(),
+            next_resource_load_id: 0,
+            pending_style_hrefs: Vec::new(),
+            handled_style_nodes: FxHashSet::default(),
             document_reopened: false,
         }
     }
@@ -965,8 +989,16 @@ impl WaveWindState {
                 body: r.body.clone(),
             });
         }
-        if let Some(ref mut hook) = self.fetch_hook {
-            return hook(method, &resolved);
+        if let Some(ref mut hook) = self.fetch_hook
+            && let Some(response) = hook(method, &resolved)
+        {
+            return Some(response);
+        }
+        if self.async_fetch_enabled
+            && method == "GET"
+            && !self.pending_style_hrefs.contains(&resolved)
+        {
+            self.pending_style_hrefs.push(resolved);
         }
         None
     }

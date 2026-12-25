@@ -13,13 +13,15 @@ use wind::value::Value;
 use wind::vm::Vm;
 use crate::state::{HostObjData, alloc_host_with_proto, make_js_array, with_state, with_state_mut};
 use crate::traits::{WaveDocument, WaveNode};
+use crate::wind_interface;
 
+use super::document::script_supports;
 use super::helpers::{
-    arg, arg_bool, arg_i32, arg_str, arg_u32, attr_bool, attr_reflect_get, attr_string,
+    arg, arg_bool, arg_i32, arg_str, arg_u32, attr_reflect_get, attr_string, ctor_illegal,
     element_tag, get_internal, get_prop_bool, node_children, resolve_url_attr, resolved_promise,
-    set_attr_raw, set_bool_attr, set_internal, str_of, str_value, this_node, wrap_node,
+    set_attr_raw, set_internal, str_of, str_value, this_node, wrap_node,
 };
-use super::macros::{attr_string_getter, attr_string_setter, bool_attr_getter, bool_attr_setter};
+use super::iframe::{link_sizes_get, link_sizes_set, output_html_for_get, output_html_for_set};
 use super::named_props::sync_named_after_attr;
 
 pub(super) fn split_css_rules(css: &str) -> Vec<String> {
@@ -133,19 +135,6 @@ pub(super) fn link_href_set(
     set_attr_raw(vm, node, "href", &value);
     Ok(Value::UNDEFINED)
 }
-attr_string_getter!(link_rel_get, "rel");
-attr_string_setter!(link_rel_set, "rel");
-attr_string_getter!(link_as_get, "as");
-attr_string_setter!(link_as_set, "as");
-attr_string_getter!(link_media_get, "media");
-attr_string_setter!(link_media_set, "media");
-attr_string_getter!(link_type_get, "type");
-attr_string_setter!(link_type_set, "type");
-attr_string_getter!(link_cross_origin_get, "crossorigin");
-attr_string_setter!(link_cross_origin_set, "crossorigin");
-attr_string_getter!(link_integrity_get, "integrity");
-attr_string_setter!(link_integrity_set, "integrity");
-
 pub(super) fn link_disabled_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -201,20 +190,6 @@ pub(super) fn script_src_set(
     set_attr_raw(vm, node, "src", &value);
     Ok(Value::UNDEFINED)
 }
-attr_string_getter!(script_type_get, "type");
-attr_string_setter!(script_type_set, "type");
-bool_attr_getter!(script_async_get, "async");
-bool_attr_setter!(script_async_set, "async");
-bool_attr_getter!(script_defer_get, "defer");
-bool_attr_setter!(script_defer_set, "defer");
-bool_attr_getter!(script_no_module_get, "nomodule");
-bool_attr_setter!(script_no_module_set, "nomodule");
-attr_string_getter!(script_cross_origin_get, "crossorigin");
-attr_string_setter!(script_cross_origin_set, "crossorigin");
-attr_string_getter!(script_integrity_get, "integrity");
-attr_string_setter!(script_integrity_set, "integrity");
-attr_string_getter!(script_charset_get, "charset");
-attr_string_setter!(script_charset_set, "charset");
 pub(super) fn script_text_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -237,10 +212,6 @@ pub(super) fn script_text_set(
     Ok(Value::UNDEFINED)
 }
 
-attr_string_getter!(style_media_get, "media");
-attr_string_setter!(style_media_set, "media");
-attr_string_getter!(style_type_get, "type");
-attr_string_setter!(style_type_set, "type");
 pub(super) fn style_disabled_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -318,23 +289,6 @@ pub(super) fn image_src_set(
     set_attr_raw(vm, node, "src", &value);
     Ok(Value::UNDEFINED)
 }
-attr_string_getter!(image_alt_get, "alt");
-attr_string_setter!(image_alt_set, "alt");
-attr_string_getter!(image_srcset_get, "srcset");
-attr_string_setter!(image_srcset_set, "srcset");
-attr_string_getter!(image_sizes_get, "sizes");
-attr_string_setter!(image_sizes_set, "sizes");
-attr_string_getter!(image_name_get, "name");
-attr_string_setter!(image_name_set, "name");
-attr_string_getter!(object_name_get, "name");
-attr_string_setter!(object_name_set, "name");
-attr_string_getter!(embed_name_get, "name");
-attr_string_setter!(embed_name_set, "name");
-attr_string_getter!(image_loading_get, "loading");
-attr_string_setter!(image_loading_set, "loading");
-attr_string_getter!(image_decoding_get, "decoding");
-attr_string_setter!(image_decoding_set, "decoding");
-
 pub(super) fn image_width_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -573,9 +527,6 @@ pub(super) fn slot_assigned_elements(
     Ok(make_js_array(vm, host, &items, None))
 }
 
-attr_string_getter!(slot_name_get, "name");
-attr_string_setter!(slot_name_set, "name");
-
 pub(super) fn slot_ctor(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -584,4 +535,131 @@ pub(super) fn slot_ctor(
 ) -> Result<Value, JsError> {
     let node = with_state_mut(|s| s.page.create_element(LocalName::from("slot")));
     Ok(wrap_node(vm, node))
+}
+
+pub(super) fn name_attr_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    Ok(attr_reflect_get(vm, node, "name"))
+}
+
+pub(super) fn name_attr_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = str_of(vm, host, arg(args, 0));
+    set_attr_raw(vm, node, "name", &value);
+    sync_named_after_attr(vm, host, node);
+    Ok(Value::UNDEFINED)
+}
+
+wind_interface! {
+    pub(super) fn install_link_proto(vm, host, proto) {
+        ctor "HTMLLinkElement" => ctor_illegal;
+        prop "href" => (link_href_get, link_href_set);
+        reflect {
+            string "rel" => "rel";
+            string "as" => "as";
+            string "media" => "media";
+            string "type" => "type";
+            string "crossOrigin" => "crossorigin";
+            string "integrity" => "integrity";
+        }
+        prop "disabled" => (link_disabled_get, link_disabled_set);
+        prop "sizes" => (link_sizes_get, link_sizes_set);
+        readonly "sheet" => link_sheet_get;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_output_proto(vm, host, proto) {
+        ctor "HTMLOutputElement" => ctor_illegal;
+        prop "htmlFor" => (output_html_for_get, output_html_for_set);
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_script_proto(vm, host, proto) {
+        prop "src" => (script_src_get, script_src_set);
+        reflect {
+            string "type" => "type";
+            bool "async" => "async";
+            bool "defer" => "defer";
+            bool "noModule" => "nomodule";
+            string "crossOrigin" => "crossorigin";
+            string "integrity" => "integrity";
+            string "charset" => "charset";
+        }
+        prop "text" => (script_text_get, script_text_set);
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_script_ctor(vm, host, proto) {
+        method "supports" => script_supports;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_style_proto(vm, host, proto) {
+        ctor "HTMLStyleElement" => ctor_illegal;
+        reflect {
+            string "media" => "media";
+            string "type" => "type";
+        }
+        prop "disabled" => (style_disabled_get, style_disabled_set);
+        readonly "sheet" => style_sheet_get;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_image_proto(vm, host, proto) {
+        ctor "HTMLImageElement" => image_ctor;
+        prop "name" => (name_attr_get, name_attr_set);
+        prop "src" => (image_src_get, image_src_set);
+        reflect {
+            string "alt" => "alt";
+            string "srcset" => "srcset";
+            string "sizes" => "sizes";
+            string "loading" => "loading";
+            string "decoding" => "decoding";
+        }
+        prop "width" => (image_width_get, image_width_set);
+        prop "height" => (image_height_get, image_height_set);
+        readonly "complete" => image_complete_get;
+        readonly "naturalWidth" => image_natural_width_get;
+        readonly "naturalHeight" => image_natural_height_get;
+        readonly "currentSrc" => image_current_src_get;
+        method "decode" => image_decode;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_object_proto(vm, host, proto) {
+        ctor "HTMLObjectElement" => ctor_illegal;
+        prop "name" => (name_attr_get, name_attr_set);
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_embed_proto(vm, host, proto) {
+        ctor "HTMLEmbedElement" => ctor_illegal;
+        prop "name" => (name_attr_get, name_attr_set);
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_slot_proto(vm, host, proto) {
+        ctor "HTMLSlotElement" => slot_ctor;
+        prop "name" => (name_attr_get, name_attr_set);
+        method "assignedNodes" => slot_assigned_nodes;
+        method "assignedElements" => slot_assigned_elements;
+    }
 }

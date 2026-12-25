@@ -9,13 +9,15 @@ use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
 use crate::state::{WaveWindState, install_method, make_js_array};
+use crate::wind_interface;
 
 use super::event_target::dispatch_simple_event;
 use super::helpers::{
-    arg_bool, arg_f64, arg_str, arg_u32, attr_bool, attr_string, bool_of, f64_of, get_internal,
-    make_plain_object, noop_method, remove_attr_raw, resolve_url_attr, resolved_promise,
-    set_attr_raw, set_bool_attr, set_internal, str_value, this_node,
+    arg_bool, arg_f64, arg_str, arg_u32, attr_bool, attr_string, bool_of, ctor_illegal, f64_of,
+    get_internal, make_plain_object, noop_method, remove_attr_raw, resolve_url_attr,
+    resolved_promise, set_attr_raw, set_bool_attr, set_internal, str_value, this_node,
 };
+use super::html_elements::audio_ctor;
 use super::macros::{bool_attr_getter, bool_attr_setter};
 
 pub(super) fn canvas_width_get(
@@ -254,8 +256,6 @@ pub(super) fn media_paused_get(
         .unwrap_or(true);
     Ok(if paused { Value::TRUE } else { Value::FALSE })
 }
-bool_attr_getter!(media_muted_get, "muted");
-bool_attr_setter!(media_muted_set, "muted");
 pub(super) fn media_current_time_get(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -406,3 +406,60 @@ pub(super) fn dialog_close(
 
 bool_attr_getter!(details_open_get, "open");
 bool_attr_setter!(details_open_set, "open");
+
+wind_interface! {
+    pub(super) fn install_canvas_proto(vm, host, proto) {
+        ctor "HTMLCanvasElement" => ctor_illegal;
+        prop "width" => (canvas_width_get, canvas_width_set);
+        prop "height" => (canvas_height_get, canvas_height_set);
+        method "getContext" => canvas_get_context;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_media_proto(vm, host, proto) {
+        ctor "HTMLMediaElement" => ctor_illegal;
+        prop "src" => (media_src_get, media_src_set);
+        readonly "paused" => media_paused_get;
+        reflect {
+            bool "muted" => "muted";
+        }
+        prop "currentTime" => (media_current_time_get, media_current_time_set);
+        readonly "duration" => media_duration_get;
+        prop "volume" => (media_volume_get, media_volume_set);
+        readonly "readyState" => media_ready_state_get;
+        method "play" => media_play;
+        method "pause" => media_pause;
+        method "load" => media_load;
+        method "canPlayType" => media_can_play_type;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_video_proto(vm, host, proto) {
+        ctor "HTMLVideoElement" => ctor_illegal;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_audio_proto(vm, host, proto) {
+        ctor "HTMLAudioElement" => audio_ctor;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_dialog_proto(vm, host, proto) {
+        ctor "HTMLDialogElement" => ctor_illegal;
+        prop "open" => (dialog_open_get, dialog_open_set);
+        method "show" => dialog_show;
+        method "showModal" => dialog_show_modal;
+        method "close" => dialog_close;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_details_proto(vm, host, proto) {
+        ctor "HTMLDetailsElement" => ctor_illegal;
+        prop "open" => (details_open_get, details_open_set);
+    }
+}

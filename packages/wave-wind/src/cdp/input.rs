@@ -4,9 +4,12 @@
 
 //! CDP input event dispatch (mouse, keyboard and text editing).
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use markup5ever::LocalName;
+use style::properties::{PropertyDeclarationId, PropertyId};
 use wave_dom::NodeId;
 use wave_dom::element::FormControlState;
 use wind::value::Value;
@@ -91,6 +94,58 @@ struct KeyboardEventData<'a> {
     key_code: i32,
     char_code: i32,
     modifiers: i32,
+    location: i32,
+    repeat: bool,
+}
+
+thread_local! {
+    static PRESSED_KEYS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+fn key_identity(code: &str, key: &str) -> String {
+    if code.is_empty() {
+        key.to_owned()
+    } else {
+        code.to_owned()
+    }
+}
+
+fn note_key_down(identity: &str) -> bool {
+    if identity.is_empty() {
+        return false;
+    }
+    PRESSED_KEYS.with(|pressed| {
+        let mut pressed = pressed.borrow_mut();
+        !pressed.insert(identity.to_owned())
+    })
+}
+
+fn note_key_up(identity: &str) {
+    if identity.is_empty() {
+        return;
+    }
+    PRESSED_KEYS.with(|pressed| {
+        pressed.borrow_mut().remove(identity);
+    });
+}
+
+fn keyboard_location(code: &str, requested: i32) -> i32 {
+    if matches!(requested, 1..=3) {
+        return requested;
+    }
+    if matches!(code, "ShiftLeft" | "ControlLeft" | "AltLeft" | "MetaLeft") {
+        return 1;
+    }
+    if matches!(
+        code,
+        "ShiftRight" | "ControlRight" | "AltRight" | "MetaRight"
+    ) {
+        return 2;
+    }
+    if code.starts_with("Numpad") {
+        return 3;
+    }
+    0
 }
 
 fn js_bool(value: bool) -> Value {
@@ -219,21 +274,53 @@ fn hit_test_node(page: &mut WavePage, x: f64, y: f64) -> NodeId {
         .unwrap_or_else(|| page.document_root())
 }
 
+fn parse_tabindex(page: &WavePage, node: NodeId) -> Option<i32> {
+    let (_, value) = page.get_attribute(node, &LocalName::from("tabindex"))?;
+    value.trim().parse::<i32>().ok()
+}
+
+fn computed_style_string(page: &WavePage, node: NodeId, prop: &str) -> Option<String> {
+    let id = PropertyId::parse_enabled_for_all_content(prop).ok()?;
+    let longhand = id.longhand_id()?;
+    page.doc.with_computed_style(node, |cv| {
+        cv.computed_value_to_string(PropertyDeclarationId::Longhand(longhand))
+    })
+}
+
+fn is_visible_for_focus(page: &WavePage, node: NodeId) -> bool {
+    let hidden_display = computed_style_string(page, node, "display")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("none"));
+    if hidden_display {
+        return false;
+    }
+    let hidden_visibility = computed_style_string(page, node, "visibility").is_some_and(|value| {
+        let value = value.trim();
+        value.eq_ignore_ascii_case("hidden") || value.eq_ignore_ascii_case("collapse")
+    });
+    !hidden_visibility
+}
+
 fn is_focusable(page: &WavePage, node: NodeId) -> bool {
+    if page.node_type(node) != 1 || !is_visible_for_focus(page, node) {
+        return false;
+    }
     let tag = local_name_string(page, node);
-    if matches!(
-        tag.as_str(),
-        "input" | "textarea" | "select" | "button" | "a" | "summary" | "iframe"
-    ) {
+    let natural = match tag.as_str() {
+        "input" => input_type_of(page, node) != "hidden" && !is_disabled(page, node),
+        "textarea" | "select" | "button" => !is_disabled(page, node),
+        "a" | "area" => page.has_attribute(node, &LocalName::from("href")),
+        "iframe" => true,
+        _ => false,
+    };
+    if natural {
         return true;
     }
-    if page.has_attribute(node, &LocalName::from("tabindex")) {
+    if let Some((_, value)) = page.get_attribute(node, &LocalName::from("contenteditable"))
+        && !value.eq_ignore_ascii_case("false")
+    {
         return true;
     }
-    if let Some((_, value)) = page.get_attribute(node, &LocalName::from("contenteditable")) {
-        return !value.eq_ignore_ascii_case("false");
-    }
-    false
+    parse_tabindex(page, node).is_some()
 }
 
 fn is_editable(page: &WavePage, node: NodeId) -> bool {
@@ -351,6 +438,8 @@ fn dispatch_keyboard_event_on(
     set_event_int(vm, host, event, "keyCode", data.key_code);
     set_event_int(vm, host, event, "which", data.key_code);
     set_event_int(vm, host, event, "charCode", data.char_code);
+    set_event_int(vm, host, event, "location", data.location);
+    set_event_bool(vm, host, event, "repeat", data.repeat);
     if let Some(text) = data.text {
         set_event_str(vm, host, event, "text", text);
     }
@@ -381,17 +470,51 @@ fn dispatch_input_event(
     );
 }
 
-fn selection_for_target(page: &WavePage, node: NodeId, len: usize) -> (usize, usize) {
-    let selection = match page.doc.form_control_state(node) {
-        Some(
-            FormControlState::TextInput { selection, .. }
-            | FormControlState::TextArea { selection, .. },
-        ) => *selection,
-        _ => (len, len),
+struct TextControlState {
+    units: Vec<u16>,
+    anchor: usize,
+    caret: usize,
+}
+
+fn read_text_control(page: &mut WavePage, node: NodeId) -> Option<TextControlState> {
+    let _ = page.doc.ensure_form_control_state(node);
+    let (value, selection) = match page.doc.form_control_state(node)? {
+        FormControlState::TextInput {
+            value, selection, ..
+        }
+        | FormControlState::TextArea {
+            value, selection, ..
+        } => (value, *selection),
+        _ => return None,
     };
-    let start = selection.0.min(len);
-    let end = selection.1.min(len);
-    (start.min(end), start.max(end))
+    let units: Vec<u16> = value.encode_utf16().collect();
+    let len = units.len();
+    Some(TextControlState {
+        units,
+        anchor: selection.0.min(len),
+        caret: selection.1.min(len),
+    })
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+fn line_boundary(units: &[u16], caret: usize, forward: bool) -> usize {
+    if forward {
+        units
+            .iter()
+            .skip(caret)
+            .position(|&unit| unit == u16::from(b'\n'))
+            .map(|offset| caret + offset)
+            .unwrap_or(units.len())
+    } else {
+        units[..caret]
+            .iter()
+            .rposition(|&unit| unit == u16::from(b'\n'))
+            .map(|index| index + 1)
+            .unwrap_or(0)
+    }
 }
 
 fn js_prop(vm: &mut Vm, host: &mut WaveWindHost, obj: Value, name: &str) -> Option<Value> {
@@ -463,6 +586,20 @@ fn insert_text_in_contenteditable(
     call_js_method(vm, host, range, "insertNode", &[node_val]).is_some()
 }
 
+fn dispatch_text_input_event(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    target: NodeId,
+    data: &str,
+) -> bool {
+    ensure_inline_handlers_for_event(vm, host, target, "textInput");
+    let target_val = crate::state::with_state_mut(|state| state.wrap_node(vm, target));
+    let event = crate::web_apis::create_event_obj(vm, host, "TextEvent", "textInput", true, true);
+    set_event_str(vm, host, event, "data", data);
+    crate::dom_bindings::dispatch_event_on(vm, host, TargetKey::Node(target), target_val, event)
+        .unwrap_or(true)
+}
+
 fn insert_text_at_target(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId, text: &str) -> bool {
     let changed = if contenteditable_target(host, target) {
         insert_text_in_contenteditable(vm, host, target, text)
@@ -473,6 +610,15 @@ fn insert_text_at_target(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId, t
         dispatch_input_event(vm, host, target, text, "insertText");
     }
     changed
+}
+
+fn normalize_insert_text(tag: &str, text: &str) -> String {
+    if tag == "textarea" {
+        return text.replace("\r\n", "\n").replace('\r', "\n");
+    }
+    text.chars()
+        .filter(|&ch| ch != '\r' && ch != '\n')
+        .collect()
 }
 
 fn insert_text_in_target(host: &mut WaveWindHost, target: NodeId, text: &str) -> bool {
@@ -487,20 +633,117 @@ fn insert_text_in_target(host: &mut WaveWindHost, target: NodeId, text: &str) ->
         page.set_text_content(target, &format!("{current}{text}"));
         return true;
     }
-    let current = page.input_value(target);
-    let mut chars: Vec<char> = current.chars().collect();
-    let (start, end) = selection_for_target(page, target, chars.len());
-    let inserted: Vec<char> = text.chars().collect();
+    let text = normalize_insert_text(&tag, text);
+    let Some(mut control) = read_text_control(page, target) else {
+        return false;
+    };
+    let start = control.anchor.min(control.caret);
+    let end = control.anchor.max(control.caret);
+    let inserted: Vec<u16> = text.encode_utf16().collect();
     if start == end && inserted.is_empty() {
         return false;
     }
     let inserted_len = inserted.len();
-    chars.splice(start..end, inserted);
-    let next: String = chars.into_iter().collect();
+    control.units.splice(start..end, inserted);
+    let next = String::from_utf16_lossy(&control.units);
     page.set_input_value(target, &next);
     let caret = start + inserted_len;
     page.doc.set_text_input_selection(target, caret, caret);
     true
+}
+
+enum CaretMove {
+    Left,
+    Right,
+    Home,
+    End,
+}
+
+fn caret_destination(
+    control: &TextControlState,
+    movement: CaretMove,
+    multiline: bool,
+    extend: bool,
+) -> (usize, usize) {
+    let len = control.units.len();
+    let (anchor, caret) = (control.anchor, control.caret);
+    match movement {
+        CaretMove::Left if extend => (anchor, caret.saturating_sub(1)),
+        CaretMove::Left => {
+            let next = if anchor != caret {
+                anchor.min(caret)
+            } else {
+                caret.saturating_sub(1)
+            };
+            (next, next)
+        }
+        CaretMove::Right if extend => (anchor, (caret + 1).min(len)),
+        CaretMove::Right => {
+            let next = if anchor != caret {
+                anchor.max(caret)
+            } else {
+                (caret + 1).min(len)
+            };
+            (next, next)
+        }
+        CaretMove::Home => {
+            let target = if multiline {
+                line_boundary(&control.units, caret, false)
+            } else {
+                0
+            };
+            if extend {
+                (anchor, target)
+            } else {
+                (target, target)
+            }
+        }
+        CaretMove::End => {
+            let target = if multiline {
+                line_boundary(&control.units, caret, true)
+            } else {
+                len
+            };
+            if extend {
+                (anchor, target)
+            } else {
+                (target, target)
+            }
+        }
+    }
+}
+
+fn move_text_caret(
+    host: &mut WaveWindHost,
+    target: NodeId,
+    movement: CaretMove,
+    extend: bool,
+) -> bool {
+    let mut state = host.state.borrow_mut();
+    let page = &mut state.page;
+    let tag = local_name_string(page, target);
+    if tag != "input" && tag != "textarea" {
+        return false;
+    }
+    let Some(control) = read_text_control(page, target) else {
+        return false;
+    };
+    let (anchor, caret) = caret_destination(&control, movement, tag == "textarea", extend);
+    page.doc.set_text_input_selection(target, anchor, caret)
+}
+
+fn select_all_text_control(host: &mut WaveWindHost, target: NodeId) -> bool {
+    let mut state = host.state.borrow_mut();
+    let page = &mut state.page;
+    let tag = local_name_string(page, target);
+    if tag != "input" && tag != "textarea" {
+        return false;
+    }
+    let Some(control) = read_text_control(page, target) else {
+        return false;
+    };
+    let len = control.units.len();
+    page.doc.set_text_input_selection(target, 0, len)
 }
 
 fn delete_text_at_target(
@@ -545,27 +788,29 @@ fn delete_text_in_target(host: &mut WaveWindHost, target: NodeId, backward: bool
 }
 
 fn delete_in_text_control(page: &mut WavePage, target: NodeId, backward: bool) -> bool {
-    let current = page.input_value(target);
-    let mut chars: Vec<char> = current.chars().collect();
-    let len = chars.len();
-    let (start, end) = selection_for_target(page, target, len);
+    let Some(mut control) = read_text_control(page, target) else {
+        return false;
+    };
+    let len = control.units.len();
+    let start = control.anchor.min(control.caret);
+    let end = control.anchor.max(control.caret);
     let caret = if start < end {
-        chars.drain(start..end);
+        control.units.drain(start..end);
         start
     } else if backward {
         if start == 0 {
             return false;
         }
-        chars.remove(start - 1);
+        control.units.remove(start - 1);
         start - 1
     } else {
         if start >= len {
             return false;
         }
-        chars.remove(start);
+        control.units.remove(start);
         start
     };
-    let next: String = chars.into_iter().collect();
+    let next = String::from_utf16_lossy(&control.units);
     page.set_input_value(target, &next);
     page.doc.set_text_input_selection(target, caret, caret);
     true
@@ -1167,12 +1412,7 @@ fn resolve_mouse_buttons(event_type: &str, button: i32, params: &Json) -> i32 {
     }
 }
 
-fn resolve_mouse_target(
-    engine: &mut crate::WaveWindEngine,
-    event_type: &str,
-    x: f64,
-    y: f64,
-) -> (NodeId, f64, f64, bool) {
+fn resolve_mouse_target(engine: &mut crate::WaveWindEngine, x: f64, y: f64) -> (NodeId, f64, f64) {
     let mut state = engine.state.borrow_mut();
     let scroll_x = state.scroll_x as f32;
     let scroll_y = state.scroll_y as f32;
@@ -1182,16 +1422,92 @@ fn resolve_mouse_target(
     let rect = super::dom::client_rect_for_node(page, target);
     let offset_x = x - f64::from(rect.x);
     let offset_y = y - f64::from(rect.y);
-    let focus_changed = event_type == "mousePressed"
-        && is_focusable(page, target)
-        && page.doc.get_focussed_node_id() != Some(target)
-        && page.doc.set_focus_to(target);
-    (target, offset_x, offset_y, focus_changed)
+    (target, offset_x, offset_y)
 }
 
-fn dispatch_focus_events(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) {
-    let _ = dispatch_simple_event(vm, host, target, "focus", false, false);
-    let _ = dispatch_simple_event(vm, host, target, "focusin", true, false);
+fn dispatch_focus_event(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    node: NodeId,
+    event_type: &str,
+    bubbles: bool,
+    related: Option<NodeId>,
+) {
+    ensure_inline_handlers_for_event(vm, host, node, event_type);
+    let target_val = crate::state::with_state_mut(|state| state.wrap_node(vm, node));
+    let event =
+        crate::web_apis::create_event_obj(vm, host, "FocusEvent", event_type, bubbles, false);
+    let related_val = match related {
+        Some(other) => crate::state::with_state_mut(|state| state.wrap_node(vm, other)),
+        None => Value::NULL,
+    };
+    set_event_prop(vm, host, event, "relatedTarget", related_val);
+    let _ =
+        crate::dom_bindings::dispatch_event_on(vm, host, TargetKey::Node(node), target_val, event);
+}
+
+fn focus_element(vm: &mut Vm, host: &mut WaveWindHost, target: NodeId) -> bool {
+    let (old, focusable) = {
+        let state = host.state.borrow();
+        let page = &state.page;
+        (page.doc.get_focussed_node_id(), is_focusable(page, target))
+    };
+    if !focusable || old == Some(target) {
+        return false;
+    }
+    if let Some(old) = old {
+        dispatch_focus_event(vm, host, old, "blur", false, Some(target));
+        dispatch_focus_event(vm, host, old, "focusout", true, Some(target));
+    }
+    let changed = {
+        let mut state = host.state.borrow_mut();
+        state.page.doc.set_focus_to(target)
+    };
+    if changed {
+        dispatch_focus_event(vm, host, target, "focus", false, old);
+        dispatch_focus_event(vm, host, target, "focusin", true, old);
+    }
+    changed
+}
+
+fn tabbable_nodes(page: &WavePage) -> Vec<NodeId> {
+    let root = page.document_root();
+    let nodes = page.get_elements_by_tag_name(root, "*");
+    let mut entries = Vec::new();
+    for (index, node) in nodes.into_iter().enumerate() {
+        if !is_focusable(page, node) {
+            continue;
+        }
+        let tabindex = parse_tabindex(page, node).unwrap_or(0);
+        if tabindex < 0 {
+            continue;
+        }
+        entries.push((tabindex, index, node));
+    }
+    entries.sort_by_key(|&(tabindex, index, _)| {
+        let group = if tabindex > 0 { 0 } else { 1 };
+        (group, if tabindex > 0 { tabindex } else { 0 }, index)
+    });
+    entries.into_iter().map(|(_, _, node)| node).collect()
+}
+
+fn traverse_focus(vm: &mut Vm, host: &mut WaveWindHost, backward: bool) -> bool {
+    let (list, current) = {
+        let state = host.state.borrow();
+        let page = &state.page;
+        (tabbable_nodes(page), page.doc.get_focussed_node_id())
+    };
+    if list.is_empty() {
+        return false;
+    }
+    let position = current.and_then(|node| list.iter().position(|&candidate| candidate == node));
+    let next_index = match (position, backward) {
+        (Some(index), true) => (index + list.len() - 1) % list.len(),
+        (Some(index), false) => (index + 1) % list.len(),
+        (None, true) => list.len() - 1,
+        (None, false) => 0,
+    };
+    focus_element(vm, host, list[next_index])
 }
 
 fn select_all_on_triple_click(
@@ -1211,7 +1527,7 @@ fn select_all_on_triple_click(
     if tag == "textarea" || (tag == "input" && is_text_input_type(&input_type)) {
         let mut state = host.state.borrow_mut();
         let page = &mut state.page;
-        let len = page.input_value(target).chars().count();
+        let len = utf16_len(&page.input_value(target));
         page.doc.set_text_input_selection(target, 0, len);
         return;
     }
@@ -1421,8 +1737,7 @@ pub(super) fn cdp_input_dispatch_mouse_event(
     let modifiers = opt_i64(params, "modifiers").unwrap_or(0) as i32;
     let buttons = resolve_mouse_buttons(event_type, button, params);
     let suppress_click = opt_bool(params, "suppressClick").unwrap_or(false);
-    let (target, offset_x, offset_y, focus_changed) =
-        resolve_mouse_target(engine, event_type, x, y);
+    let (target, offset_x, offset_y) = resolve_mouse_target(engine, x, y);
     let hover_transition = update_hover_target(engine, event_type, target);
     let mut host = WaveWindHost::new(Rc::clone(&engine.state));
     let _guard = StateGuard::enter(&engine.state);
@@ -1439,8 +1754,8 @@ pub(super) fn cdp_input_dispatch_mouse_event(
     if let Some(old) = hover_transition {
         dispatch_hover_events(&mut engine.realm.vm, &mut host, old, target, &data);
     }
-    if focus_changed {
-        dispatch_focus_events(&mut engine.realm.vm, &mut host, target);
+    if event_type == "mousePressed" {
+        let _ = focus_element(&mut engine.realm.vm, &mut host, target);
     }
     let vm = &mut engine.realm.vm;
     let outcome = if event_type == "mouseWheel" {
@@ -1452,31 +1767,143 @@ pub(super) fn cdp_input_dispatch_mouse_event(
     Ok(outcome.to_json())
 }
 
+fn is_textarea_target(host: &WaveWindHost, target: NodeId) -> bool {
+    let state = host.state.borrow();
+    local_name_string(&state.page, target) == "textarea"
+}
+
+fn is_button_target(host: &WaveWindHost, target: NodeId) -> bool {
+    let state = host.state.borrow();
+    let page = &state.page;
+    local_name_string(page, target) == "button" && !is_disabled(page, target)
+}
+
+fn activate_button_click(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    target: NodeId,
+    modifiers: i32,
+) -> bool {
+    if !is_button_target(host, target) {
+        return false;
+    }
+    let data = MouseEventData {
+        x: 0.0,
+        y: 0.0,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        button: 0,
+        buttons: 0,
+        click_count: 1,
+        modifiers,
+    };
+    let _ = click_target(vm, host, target, &data);
+    true
+}
+
+fn type_character(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    target: NodeId,
+    data: &KeyboardEventData<'_>,
+    text: &str,
+) -> bool {
+    let char_code = text.chars().next().map(|ch| ch as i32).unwrap_or(0);
+    let press = KeyboardEventData {
+        text: Some(text),
+        char_code,
+        ..*data
+    };
+    if !dispatch_keyboard_event_on(vm, host, target, "keypress", &press) {
+        return false;
+    }
+    if !dispatch_text_input_event(vm, host, target, text) {
+        return false;
+    }
+    insert_text_at_target(vm, host, target, text)
+}
+
+fn handle_enter_key(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    target: NodeId,
+    data: &KeyboardEventData<'_>,
+) -> NavOutcome {
+    let textarea = is_textarea_target(host, target);
+    let text = data.text.filter(|text| !text.is_empty()).unwrap_or("\r");
+    let press = KeyboardEventData {
+        text: Some(text),
+        char_code: text.chars().next().map(|ch| ch as i32).unwrap_or(13),
+        ..*data
+    };
+    if !dispatch_keyboard_event_on(vm, host, target, "keypress", &press) {
+        return NavOutcome::default();
+    }
+    if textarea {
+        if dispatch_text_input_event(vm, host, target, text) {
+            let _ = insert_text_at_target(vm, host, target, text);
+        }
+        return NavOutcome::default();
+    }
+    if is_text_input_target(host, target) {
+        return submit_form_on_enter(vm, host, target);
+    }
+    NavOutcome::default()
+}
+
 fn dispatch_key_down_default(
     vm: &mut Vm,
     host: &mut WaveWindHost,
     target: NodeId,
     data: &KeyboardEventData<'_>,
 ) -> NavOutcome {
-    let text = data.text.unwrap_or("");
-    if (data.key == "Enter" || data.code == "Enter") && is_text_input_target(host, target) {
-        return submit_form_on_enter(vm, host, target);
-    }
-    if data.key == "Delete" || data.code == "Delete" {
-        let _ = delete_text_at_target(vm, host, target, false);
+    let key = data.key;
+    let code = data.code;
+    let shift = data.modifiers & 8 != 0;
+    if key == "Tab" || code == "Tab" {
+        let _ = traverse_focus(vm, host, shift);
         return NavOutcome::default();
     }
-    if data.key == "Backspace" {
+    if key == "Backspace" || code == "Backspace" {
         let _ = delete_text_at_target(vm, host, target, true);
         return NavOutcome::default();
     }
+    if key == "Delete" || code == "Delete" {
+        let _ = delete_text_at_target(vm, host, target, false);
+        return NavOutcome::default();
+    }
+    let movement = match (key, code) {
+        ("ArrowLeft", _) | (_, "ArrowLeft") => Some(CaretMove::Left),
+        ("ArrowRight", _) | (_, "ArrowRight") => Some(CaretMove::Right),
+        ("Home", _) | (_, "Home") => Some(CaretMove::Home),
+        ("End", _) | (_, "End") => Some(CaretMove::End),
+        _ => None,
+    };
+    if let Some(movement) = movement {
+        let _ = move_text_caret(host, target, movement, shift);
+        return NavOutcome::default();
+    }
+    let select_all =
+        (data.modifiers & (2 | 4)) != 0 && (key.eq_ignore_ascii_case("a") || code == "KeyA");
+    if select_all {
+        let _ = select_all_text_control(host, target);
+        return NavOutcome::default();
+    }
+    let is_enter = key == "Enter" || code == "Enter" || key == "\n" || key == "\r";
+    if is_enter {
+        if activate_button_click(vm, host, target, data.modifiers) {
+            return NavOutcome::default();
+        }
+        return handle_enter_key(vm, host, target, data);
+    }
+    if (key == " " || code == "Space") && activate_button_click(vm, host, target, data.modifiers) {
+        return NavOutcome::default();
+    }
+    let text = data.text.unwrap_or("");
     if text.is_empty() {
         return NavOutcome::default();
     }
-    let press_ok = dispatch_keyboard_event_on(vm, host, target, "keypress", data);
-    if press_ok {
-        let _ = insert_text_at_target(vm, host, target, text);
-    }
+    let _ = type_character(vm, host, target, data, text);
     NavOutcome::default()
 }
 
@@ -1488,18 +1915,14 @@ fn dispatch_char_event(
 ) {
     let text = data.text.unwrap_or("");
     let effective_text = if text.is_empty() { data.key } else { text };
+    if effective_text.is_empty() {
+        return;
+    }
     let is_line_break = effective_text == "\r" || effective_text == "\n";
     if is_line_break && is_text_input_target(host, target) {
         return;
     }
-    let press = KeyboardEventData {
-        text: Some(effective_text),
-        ..*data
-    };
-    let press_ok = dispatch_keyboard_event_on(vm, host, target, "keypress", &press);
-    if press_ok && !effective_text.is_empty() {
-        let _ = insert_text_at_target(vm, host, target, effective_text);
-    }
+    let _ = type_character(vm, host, target, data, effective_text);
 }
 
 pub(super) fn cdp_input_dispatch_key_event(
@@ -1513,11 +1936,19 @@ pub(super) fn cdp_input_dispatch_key_event(
         .or_else(|| opt_str(params, "unmodifiedText"))
         .unwrap_or("");
     let modifiers = opt_i64(params, "modifiers").unwrap_or(0) as i32;
+    let requested_location = opt_i64(params, "location").unwrap_or(0) as i32;
+    let location = keyboard_location(code, requested_location);
     let key_code = opt_i64(params, "windowsVirtualKeyCode")
         .or_else(|| opt_i64(params, "nativeVirtualKeyCode"))
         .map(|value| value as i32)
         .unwrap_or_else(|| key.chars().next().map(|ch| ch as i32).unwrap_or(0));
     let char_code = text.chars().next().map(|ch| ch as i32).unwrap_or(0);
+    let identity = key_identity(code, key);
+    let repeat = if matches!(event_type, "keyDown" | "rawKeyDown") {
+        note_key_down(&identity)
+    } else {
+        false
+    };
     let target = {
         let mut state = engine.state.borrow_mut();
         let page = &mut state.page;
@@ -1536,6 +1967,8 @@ pub(super) fn cdp_input_dispatch_key_event(
         key_code,
         char_code,
         modifiers,
+        location,
+        repeat,
     };
     let mut outcome = NavOutcome::default();
     match event_type {
@@ -1553,9 +1986,11 @@ pub(super) fn cdp_input_dispatch_key_event(
         }
         "char" => dispatch_char_event(vm, &mut host, target, &data),
         "keyUp" => {
+            note_key_up(&identity);
             let up = KeyboardEventData {
                 text: None,
                 char_code: 0,
+                repeat: false,
                 ..data
             };
             let _ = dispatch_keyboard_event_on(vm, &mut host, target, "keyup", &up);

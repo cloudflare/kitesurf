@@ -7,6 +7,7 @@
 //! Zero JS `dom-shim`, zero `wasm-bindgen` glue. Untouched Wave DOM nodes cost 0 B in Wind;
 //! touched nodes cost 32 B (`SlabClass::Class0`).
 
+pub mod binding_macros;
 pub mod cdp;
 pub mod cssom;
 pub mod dom_bindings;

@@ -10,16 +10,11 @@ use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
-use crate::state::{install_accessor, install_ctor, install_method};
+use crate::wind_interface;
 
 use super::anchor_url::{AnchorResolved, parse_anchor_href};
-use super::helpers::{
-    arg, arg_str, attr_reflect_get, attr_string, ctor_illegal, set_attr_raw, str_of, str_value,
-    this_node,
-};
+use super::helpers::{arg_str, attr_string, ctor_illegal, set_attr_raw, str_value, this_node};
 use super::install::DomProtos;
-use super::macros::{attr_string_getter, attr_string_setter};
-use super::named_props::sync_named_after_attr;
 
 pub(super) fn anchor_resolved(vm: &Vm, node: NodeId) -> Option<AnchorResolved> {
     let raw = attr_string(vm, node, "href")?;
@@ -56,15 +51,6 @@ pub(super) fn anchor_href_set(
     set_attr_raw(vm, node, "href", &value);
     Ok(Value::UNDEFINED)
 }
-
-attr_string_getter!(anchor_target_get, "target");
-attr_string_setter!(anchor_target_set, "target");
-attr_string_getter!(anchor_rel_get, "rel");
-attr_string_setter!(anchor_rel_set, "rel");
-attr_string_getter!(anchor_download_get, "download");
-attr_string_setter!(anchor_download_set, "download");
-attr_string_getter!(anchor_type_get, "type");
-attr_string_setter!(anchor_type_set, "type");
 
 pub(super) fn anchor_component_get(
     vm: &mut Vm,
@@ -353,280 +339,49 @@ pub(super) fn anchor_to_string(
     anchor_href_get(vm, host, this, args)
 }
 
-// HTMLBaseElement href/target reflect content attributes.
-attr_string_getter!(base_href_get, "href");
-attr_string_setter!(base_href_set, "href");
-attr_string_getter!(base_target_get, "target");
-attr_string_setter!(base_target_set, "target");
+wind_interface! {
+    fn install_anchor_shared(vm, host, proto) {
+        prop "href" => (anchor_href_get, anchor_href_set);
+        reflect {
+            string "target" => "target";
+            string "rel" => "rel";
+            string "download" => "download";
+            string "type" => "type";
+        }
+        prop "protocol" => (anchor_protocol_get, anchor_protocol_set);
+        prop "username" => (anchor_username_get, anchor_username_set);
+        prop "password" => (anchor_password_get, anchor_password_set);
+        prop "host" => (anchor_host_get, anchor_host_set);
+        prop "hostname" => (anchor_hostname_get, anchor_hostname_set);
+        prop "port" => (anchor_port_get, anchor_port_set);
+        prop "pathname" => (anchor_pathname_get, anchor_pathname_set);
+        prop "search" => (anchor_search_get, anchor_search_set);
+        prop "hash" => (anchor_hash_get, anchor_hash_set);
+        readonly "origin" => anchor_origin_get;
+        method "toString" => anchor_to_string;
+    }
+}
+
+wind_interface! {
+    fn install_base_proto(vm, host, proto) {
+        ctor "HTMLBaseElement" => ctor_illegal;
+        reflect {
+            string "href" => "href";
+            string "target" => "target";
+        }
+    }
+}
 
 pub(super) fn install_anchor_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, protos: &DomProtos) {
-    install_ctor(
+    crate::state::install_ctor(
         vm,
         host,
         "HTMLAnchorElement",
         protos.html_anchor,
         ctor_illegal,
     );
-    install_accessor(
-        vm,
-        host,
-        protos.html_anchor,
-        "href",
-        Some(anchor_href_get),
-        Some(anchor_href_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_anchor,
-        "target",
-        Some(anchor_target_get),
-        Some(anchor_target_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_anchor,
-        "rel",
-        Some(anchor_rel_get),
-        Some(anchor_rel_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_anchor,
-        "download",
-        Some(anchor_download_get),
-        Some(anchor_download_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_anchor,
-        "type",
-        Some(anchor_type_get),
-        Some(anchor_type_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_anchor,
-        "protocol",
-        Some(anchor_protocol_get),
-        Some(anchor_protocol_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_anchor,
-        "username",
-        Some(anchor_username_get),
-        Some(anchor_username_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_anchor,
-        "password",
-        Some(anchor_password_get),
-        Some(anchor_password_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_anchor,
-        "host",
-        Some(anchor_host_get),
-        Some(anchor_host_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_anchor,
-        "hostname",
-        Some(anchor_hostname_get),
-        Some(anchor_hostname_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_anchor,
-        "port",
-        Some(anchor_port_get),
-        Some(anchor_port_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_anchor,
-        "pathname",
-        Some(anchor_pathname_get),
-        Some(anchor_pathname_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_anchor,
-        "search",
-        Some(anchor_search_get),
-        Some(anchor_search_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_anchor,
-        "hash",
-        Some(anchor_hash_get),
-        Some(anchor_hash_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_anchor,
-        "origin",
-        Some(anchor_origin_get),
-        None,
-    );
-    install_method(vm, host, protos.html_anchor, "toString", anchor_to_string);
-
-    install_ctor(vm, host, "HTMLAreaElement", protos.html_area, ctor_illegal);
-    install_accessor(
-        vm,
-        host,
-        protos.html_area,
-        "href",
-        Some(anchor_href_get),
-        Some(anchor_href_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_area,
-        "target",
-        Some(anchor_target_get),
-        Some(anchor_target_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_area,
-        "rel",
-        Some(anchor_rel_get),
-        Some(anchor_rel_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_area,
-        "download",
-        Some(anchor_download_get),
-        Some(anchor_download_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_area,
-        "type",
-        Some(anchor_type_get),
-        Some(anchor_type_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_area,
-        "protocol",
-        Some(anchor_protocol_get),
-        Some(anchor_protocol_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_area,
-        "username",
-        Some(anchor_username_get),
-        Some(anchor_username_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_area,
-        "password",
-        Some(anchor_password_get),
-        Some(anchor_password_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_area,
-        "host",
-        Some(anchor_host_get),
-        Some(anchor_host_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_area,
-        "hostname",
-        Some(anchor_hostname_get),
-        Some(anchor_hostname_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_area,
-        "port",
-        Some(anchor_port_get),
-        Some(anchor_port_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_area,
-        "pathname",
-        Some(anchor_pathname_get),
-        Some(anchor_pathname_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_area,
-        "search",
-        Some(anchor_search_get),
-        Some(anchor_search_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_area,
-        "hash",
-        Some(anchor_hash_get),
-        Some(anchor_hash_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_area,
-        "origin",
-        Some(anchor_origin_get),
-        None,
-    );
-    install_method(vm, host, protos.html_area, "toString", anchor_to_string);
-
-    install_ctor(vm, host, "HTMLBaseElement", protos.html_base, ctor_illegal);
-    install_accessor(
-        vm,
-        host,
-        protos.html_base,
-        "href",
-        Some(base_href_get),
-        Some(base_href_set),
-    );
-    install_accessor(
-        vm,
-        host,
-        protos.html_base,
-        "target",
-        Some(base_target_get),
-        Some(base_target_set),
-    );
+    install_anchor_shared(vm, host, protos.html_anchor);
+    crate::state::install_ctor(vm, host, "HTMLAreaElement", protos.html_area, ctor_illegal);
+    install_anchor_shared(vm, host, protos.html_area);
+    install_base_proto(vm, host, protos.html_base);
 }

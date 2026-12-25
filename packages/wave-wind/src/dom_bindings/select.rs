@@ -17,11 +17,11 @@ use crate::traits::{WaveElement, WaveNode};
 use super::forms::{control_check_validity, nearest_form};
 use super::mutation::dom_insert_before;
 use super::helpers::{
-    arg, arg_bool, arg_i32, arg_str, attr_bool, attr_exists, attr_reflect_get, attr_string,
-    element_tag, node_list_value, parent_of, remove_attr_raw, set_attr_raw, set_bool_attr, str_of,
-    str_value, this_node, wrap_opt,
+    arg, arg_bool, arg_i32, arg_str, attr_exists, attr_reflect_get, attr_string, element_tag,
+    node_list_value, parent_of, remove_attr_raw, set_attr_raw, set_bool_attr, str_of, str_value,
+    this_node, wrap_opt,
 };
-use super::macros::{attr_string_getter, attr_string_setter, bool_attr_getter, bool_attr_setter};
+use super::macros::{attr_string_getter, attr_string_setter};
 use super::named_props::sync_named_after_attr;
 
 // Select / Option helpers
@@ -167,12 +167,6 @@ pub(super) fn select_value_set(
     Ok(Value::UNDEFINED)
 }
 
-bool_attr_getter!(select_disabled_get, "disabled");
-bool_attr_setter!(select_disabled_set, "disabled");
-bool_attr_getter!(select_required_get, "required");
-bool_attr_setter!(select_required_set, "required");
-bool_attr_getter!(select_multiple_get, "multiple");
-bool_attr_setter!(select_multiple_set, "multiple");
 attr_string_getter!(select_name_get, "name");
 attr_string_setter!(select_name_set, "name");
 
@@ -348,10 +342,6 @@ pub(super) fn option_text_set(
     with_state_mut(|s| s.page.set_text_content(node, &text));
     Ok(Value::UNDEFINED)
 }
-bool_attr_getter!(option_disabled_get, "disabled");
-bool_attr_setter!(option_disabled_set, "disabled");
-bool_attr_getter!(option_default_selected_get, "selected");
-bool_attr_setter!(option_default_selected_set, "selected");
 attr_string_setter!(option_label_set, "label");
 
 fn collapse_ascii_whitespace(text: &str) -> String {

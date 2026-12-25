@@ -11,14 +11,14 @@ use wind::vm::Vm;
 use crate::state::{HostObjData, WaveWindState, alloc_host_with_proto, with_state, with_state_mut};
 use crate::strings::{intern_js_str, with_js_str};
 use crate::traits::{WaveDocument, WaveElement};
+use crate::wind_interface;
 
 use super::helpers::{
-    arg, arg_str, attr_reflect_get, attr_string, element_tag, get_internal, get_prop, global_value,
+    arg, arg_str, attr_string, ctor_illegal, element_tag, get_internal, get_prop, global_value,
     hidden_proto, is_connected, resolve_url_attr, set_attr_raw, set_internal, str_of, str_value,
     this_node, throw_dom_exception, wrap_node,
 };
-use super::macros::{attr_string_getter, attr_string_setter};
-use super::named_props::sync_named_after_attr;
+use super::html_elements::{name_attr_get, name_attr_set};
 
 pub(super) fn iframe_src_get(
     vm: &mut Vm,
@@ -41,14 +41,6 @@ pub(super) fn iframe_src_set(
     set_attr_raw(vm, node, "src", &value);
     Ok(Value::UNDEFINED)
 }
-attr_string_getter!(iframe_name_get, "name");
-attr_string_setter!(iframe_name_set, "name");
-attr_string_getter!(iframe_allow_get, "allow");
-attr_string_setter!(iframe_allow_set, "allow");
-attr_string_getter!(iframe_width_get, "width");
-attr_string_setter!(iframe_width_set, "width");
-attr_string_getter!(iframe_height_get, "height");
-attr_string_setter!(iframe_height_set, "height");
 pub(super) fn attr_token_list_get(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -440,26 +432,6 @@ pub(super) fn link_sizes_set(
     attr_token_list_set(vm, host, this, args, "sizes")
 }
 
-pub(super) fn label_html_for_get(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let node = this_node(vm, this)?;
-    Ok(attr_reflect_get(vm, node, "for"))
-}
-pub(super) fn label_html_for_set(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let node = this_node(vm, this)?;
-    let value = arg_str(vm, host, args, 0);
-    set_attr_raw(vm, node, "for", &value);
-    Ok(Value::UNDEFINED)
-}
 pub(super) fn label_control_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -487,9 +459,83 @@ pub(super) fn label_control_get(
     Ok(Value::NULL)
 }
 
-attr_string_getter!(meta_name_get, "name");
-attr_string_setter!(meta_name_set, "name");
-attr_string_getter!(meta_content_get, "content");
-attr_string_setter!(meta_content_set, "content");
-attr_string_getter!(meta_http_equiv_get, "http-equiv");
-attr_string_setter!(meta_http_equiv_set, "http-equiv");
+wind_interface! {
+    pub(super) fn install_iframe_proto(vm, host, proto) {
+        ctor "HTMLIFrameElement" => ctor_illegal;
+        prop "src" => (iframe_src_get, iframe_src_set);
+        prop "name" => (name_attr_get, name_attr_set);
+        reflect {
+            string "allow" => "allow";
+            string "width" => "width";
+            string "height" => "height";
+        }
+        prop "sandbox" => (iframe_sandbox_get, iframe_sandbox_set);
+        readonly "contentWindow" => iframe_content_window;
+        readonly "contentDocument" => iframe_content_document;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_iframe_location_proto(vm, host, proto) {
+        prop "href" => (iframe_location_href_get, iframe_location_href_set);
+        method "assign" => iframe_location_assign;
+        method "replace" => iframe_location_assign;
+        method "reload" => iframe_location_reload;
+        method "toString" => iframe_location_to_string;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_iframe_window_proto(vm, host, proto) {
+        readonly "document" => iframe_window_document_get;
+        readonly "DOMException" => iframe_window_dom_exception_get;
+        prop "location" => (iframe_window_location_get, iframe_window_location_set);
+        readonly "Object" => iframe_win_object;
+        readonly "TypeError" => iframe_win_type_error;
+        readonly "Proxy" => iframe_win_proxy;
+        readonly "EventTarget" => iframe_win_event_target;
+        readonly "Event" => iframe_win_event;
+        readonly "Node" => iframe_win_node;
+        readonly "Element" => iframe_win_element;
+        readonly "Document" => iframe_win_document_ctor;
+        readonly "NodeFilter" => iframe_win_node_filter;
+        readonly "window" => iframe_win_window;
+        readonly "self" => iframe_win_window;
+        readonly "globalThis" => iframe_win_window;
+        readonly "addEventListener" => iframe_win_add_event_listener;
+        readonly "removeEventListener" => iframe_win_remove_event_listener;
+        readonly "dispatchEvent" => iframe_win_dispatch_event;
+        readonly "postMessage" => iframe_win_post_message;
+        readonly "reportError" => iframe_win_report_error;
+        readonly "setTimeout" => iframe_win_set_timeout;
+        readonly "clearTimeout" => iframe_win_clear_timeout;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_template_proto(vm, host, proto) {
+        ctor "HTMLTemplateElement" => ctor_illegal;
+        readonly "content" => template_content_get;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_label_proto(vm, host, proto) {
+        ctor "HTMLLabelElement" => ctor_illegal;
+        reflect {
+            string "htmlFor" => "for";
+        }
+        readonly "control" => label_control_get;
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_meta_proto(vm, host, proto) {
+        ctor "HTMLMetaElement" => ctor_illegal;
+        prop "name" => (name_attr_get, name_attr_set);
+        reflect {
+            string "content" => "content";
+            string "httpEquiv" => "http-equiv";
+        }
+    }
+}

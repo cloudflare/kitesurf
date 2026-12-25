@@ -55,6 +55,14 @@ pub struct WavePage {
     pub last_ksc0_bytes: usize,
     pub last_ksc0_ops: u32,
     pub dom_ops: u64,
+    /// True once the current page has parsed or created any `<iframe>` element.
+    pub has_any_iframe: bool,
+}
+
+fn contains_iframe_tag(html: &str) -> bool {
+    html.as_bytes()
+        .windows(7)
+        .any(|w| w.eq_ignore_ascii_case(b"<iframe"))
 }
 
 impl WavePage {
@@ -81,6 +89,7 @@ impl WavePage {
             last_ksc0_bytes: 0,
             last_ksc0_ops: 0,
             dom_ops: 0,
+            has_any_iframe: false,
         }
     }
 
@@ -94,6 +103,7 @@ impl WavePage {
         self.selector_cache.clear();
         self.layout = LayoutEngine::new();
         self.layout_dirty = true;
+        self.has_any_iframe = contains_iframe_tag(html);
     }
 
     pub fn add_stylesheet(&mut self, css: &str) {
@@ -420,9 +430,13 @@ impl WaveNode for WavePage {
                     crate::cdp::mutations::record_child_removed(child.raw(), k.raw());
                 }
                 self.doc.detach_node(k);
-                let prev = match reference {
-                    Some(r) => self.prev_sibling(r),
-                    None => self.last_child(parent),
+                let prev = if watch {
+                    match reference {
+                        Some(r) => self.prev_sibling(r),
+                        None => self.last_child(parent),
+                    }
+                } else {
+                    None
                 };
                 match reference {
                     Some(r) => {
@@ -436,18 +450,25 @@ impl WaveNode for WavePage {
                     let prev_raw = prev.map_or(0, |n| n.raw());
                     crate::cdp::mutations::record_child_inserted(parent.raw(), prev_raw, k.raw());
                 }
-                let base = self.doc.base_url().clone();
-                crate::cdp::frames::on_iframe_inserted(self, k, &base);
+                if self.has_any_iframe {
+                    let base = self.doc.base_url().clone();
+                    crate::cdp::frames::on_iframe_inserted(self, k, &base);
+                }
             }
             return true;
         }
-        let mut prev = match reference {
-            Some(r) => self.prev_sibling(r),
-            None => self.last_child(parent),
+        let prev = if watch {
+            let mut p = match reference {
+                Some(r) => self.prev_sibling(r),
+                None => self.last_child(parent),
+            };
+            if p == Some(child) {
+                p = self.prev_sibling(child);
+            }
+            p
+        } else {
+            None
         };
-        if prev == Some(child) {
-            prev = self.prev_sibling(child);
-        }
         if let Some(old) = self.parent_node(child) {
             self.doc.detach_node(child);
             if watch {
@@ -462,8 +483,10 @@ impl WaveNode for WavePage {
             let prev_raw = prev.map_or(0, |n| n.raw());
             crate::cdp::mutations::record_child_inserted(parent.raw(), prev_raw, child.raw());
         }
-        let base = self.doc.base_url().clone();
-        crate::cdp::frames::on_iframe_inserted(self, child, &base);
+        if self.has_any_iframe {
+            let base = self.doc.base_url().clone();
+            crate::cdp::frames::on_iframe_inserted(self, child, &base);
+        }
         true
     }
 
@@ -477,7 +500,9 @@ impl WaveNode for WavePage {
         if crate::cdp::mutations::is_active() {
             crate::cdp::mutations::record_child_removed(parent.raw(), child.raw());
         }
-        crate::cdp::frames::on_iframe_removed(self, child);
+        if self.has_any_iframe {
+            crate::cdp::frames::on_iframe_removed(self, child);
+        }
         true
     }
 
@@ -797,6 +822,9 @@ impl WaveElement for WavePage {
     fn set_inner_html(&mut self, node: NodeId, html: &str) -> bool {
         self.dom_ops += 1;
         self.mark_mutated();
+        if !self.has_any_iframe && contains_iframe_tag(html) {
+            self.has_any_iframe = true;
+        }
         self.doc.set_inner_html(node, html)
     }
 
@@ -1050,6 +1078,9 @@ impl WaveDocument for WavePage {
     #[inline]
     fn create_element(&mut self, local: LocalName) -> NodeId {
         self.dom_ops += 1;
+        if !self.has_any_iframe && str::eq_ignore_ascii_case(&local, "iframe") {
+            self.has_any_iframe = true;
+        }
         self.doc.create_element(local, NamespaceId::Html, None)
     }
 
@@ -1068,6 +1099,9 @@ impl WaveDocument for WavePage {
         } else {
             LocalName::from(qualified)
         };
+        if !self.has_any_iframe && ns_id.is_html() && str::eq_ignore_ascii_case(&local, "iframe") {
+            self.has_any_iframe = true;
+        }
         self.doc.create_element(local, ns_id, None)
     }
 
