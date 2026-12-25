@@ -10,9 +10,9 @@ use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, HAS_THROUGH_CACHE, IcKind,
     InlineCache, JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH, PRIM_TYPE,
     PRIM_TYPE_LAST, PicEntry, PrimKind, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT, RETURN_ITER_RESULT,
-    RETURN_UNDEFINED, SCOPE_FROM_CLOSURE, SPREAD_REST_MODE, SPREAD_TAIL_MODE, WIDE_SLOT_BASE,
-    YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx,
-    decode_sjx, entry::ends_safely_code,
+    RETURN_UNDEFINED, SCOPE_FROM_CLOSURE, SPREAD_REST_MODE, SPREAD_TAIL_MODE, TYPEOF_SWITCH_TABLE,
+    WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c, decode_imm8,
+    decode_op, decode_sbx, decode_sjx, entry::ends_safely_code,
 };
 use crate::compiler::case_table::strict_key;
 use crate::error::{ErrorKind, JsError as CoreError, push_u64};
@@ -666,7 +666,9 @@ fn verify_instruction(
                     decode_bx(word),
                     0..=3 | PRIM_NULLISH | PRIM_STRICT_NULLISH | PRIM_TYPE..=PRIM_TYPE_LAST
                 );
-                CompareTest::from_payload(payload).is_some() && (op != Opcode::CmpPrimJmp || prim)
+                let test = CompareTest::from_payload(payload);
+                test.is_some_and(|kind| kind != CompareTest::SameType || op == Opcode::CmpJmp)
+                    && (op != Opcode::CmpPrimJmp || prim)
             };
             if !valid {
                 return Err(invalid("invalid comparison"));
@@ -736,17 +738,24 @@ fn verify_switch(
     slots: usize,
     jumps_list: &mut SmallVec<[(usize, i64); 8]>,
 ) -> Result<(), JsError> {
-    let cases = body.code.get(pc + 1).and_then(|&first| {
-        let first = first as usize;
-        body.consts.get(first..first.checked_add(slots)?)
-    });
-    let table = body.code.get(pc + 2..pc + 3 + slots);
-    let Some(table) = table else {
+    let first = body.code.get(pc + 1).copied();
+    let is_typeof = first == Some(TYPEOF_SWITCH_TABLE);
+    let table_end = pc + 2 + slots + usize::from(!is_typeof);
+    let Some(table) = body.code.get(pc + 2..table_end) else {
         return Err(switch_table_error(pc));
     };
-    let valid = slots.is_power_of_two()
-        && cases.is_some_and(|cases| cases.iter().all(|&case| is_strict_key(case)))
-        && table.iter().all(|&word| decode_op(word) == Opcode::Jmp);
+    let jumps_ok = table.iter().all(|&word| decode_op(word) == Opcode::Jmp);
+    let valid = if is_typeof {
+        slots == 8 && jumps_ok
+    } else {
+        let cases = first.and_then(|start| {
+            let start = start as usize;
+            body.consts.get(start..start.checked_add(slots)?)
+        });
+        slots.is_power_of_two()
+            && cases.is_some_and(|cases| cases.iter().all(|&case| is_strict_key(case)))
+            && jumps_ok
+    };
     if !valid {
         return Err(switch_table_error(pc));
     }

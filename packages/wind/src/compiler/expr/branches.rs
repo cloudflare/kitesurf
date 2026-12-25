@@ -116,6 +116,24 @@ impl Compiler<'_> {
                     BinaryOp::Ge => (CompareTest::Ge, when),
                     _ => return self.emit_truth_jump(id, label, when, span),
                 };
+                if tuning::COMPARISONS
+                    && matches!(test, CompareTest::StrictEq | CompareTest::LooseEq)
+                    && let (Some(l_arg), Some(r_arg)) =
+                        (self.typeof_value_arg(left)?, self.typeof_value_arg(right)?)
+                {
+                    let mark = self.temp_mark();
+                    let lreg = self.prepare_binary_left(l_arg, r_arg, node.span)?;
+                    let rreg = self.operand_reg(r_arg)?.0;
+                    self.emit_register_test(
+                        CompareTest::SameType,
+                        (lreg, rreg),
+                        label,
+                        when,
+                        node.span,
+                    );
+                    self.free_temps(mark);
+                    return Ok(());
+                }
                 if test == CompareTest::LooseEq
                     && self.is_typeof_expr(left)
                     && self.is_typeof_expr(right)
@@ -169,26 +187,14 @@ impl Compiler<'_> {
         )
     }
 
-    /// Returns what `typeof` is asked about in `test`, and the operand for the type that
-    /// `constant` names. A global stays out, because it may be missing.
-    #[optimize(size)]
-    pub(crate) fn tested_type(
-        &mut self,
-        test: ExprId,
-        constant: ExprId,
-    ) -> Result<Option<(ExprId, u16)>, JsError> {
+    /// Returns the operand of a `typeof` expression when evaluating it directly is safe.
+    /// Global and dynamic identifiers stay out because `typeof missing` must not throw.
+    fn typeof_value_arg(&mut self, expr: ExprId) -> Result<Option<ExprId>, JsError> {
         let ExprKind::Unary {
             op: UnaryOp::Typeof,
             arg,
-        } = self.arena.expr(unwrap_paren(self.arena, test)).kind
+        } = self.arena.expr(unwrap_paren(self.arena, expr)).kind
         else {
-            return Ok(None);
-        };
-        let ExprKind::String(name) = self.arena.expr(unwrap_paren(self.arena, constant)).kind
-        else {
-            return Ok(None);
-        };
-        let Some(prim) = type_operand(self.strings.units(name)) else {
             return Ok(None);
         };
         if let ExprKind::Identifier(atom) = self.arena.expr(unwrap_paren(self.arena, arg)).kind
@@ -199,6 +205,27 @@ impl Compiler<'_> {
         {
             return Ok(None);
         }
+        Ok(Some(arg))
+    }
+
+    /// Returns what `typeof` is asked about in `test`, and the operand for the type that
+    /// `constant` names. A global stays out, because it may be missing.
+    #[optimize(size)]
+    pub(crate) fn tested_type(
+        &mut self,
+        test: ExprId,
+        constant: ExprId,
+    ) -> Result<Option<(ExprId, u16)>, JsError> {
+        let ExprKind::String(name) = self.arena.expr(unwrap_paren(self.arena, constant)).kind
+        else {
+            return Ok(None);
+        };
+        let Some(prim) = type_operand(self.strings.units(name)) else {
+            return Ok(None);
+        };
+        let Some(arg) = self.typeof_value_arg(test)? else {
+            return Ok(None);
+        };
         Ok(Some((arg, prim)))
     }
 

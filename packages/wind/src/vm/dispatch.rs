@@ -6,8 +6,8 @@
 
 use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, CompareTest, ExtOp, JUMP_WHEN_TRUE, NO_RECEIVER, Opcode,
-    PrimKind, RETURN_UNDEFINED, decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op,
-    decode_sbx, decode_sjx, number,
+    PrimKind, RETURN_UNDEFINED, TYPEOF_SWITCH_TABLE, decode_a, decode_b, decode_bx, decode_c,
+    decode_imm8, decode_op, decode_sbx, decode_sjx, number,
 };
 use crate::compiler::case_table::case_hash;
 use crate::host::HostHooks;
@@ -1059,8 +1059,14 @@ impl Vm {
                     let value = pin.reg(usize::from(decode_a(word)));
                     let mask = u32::from(decode_bx(word));
                     let first = second_word(ipc);
-                    let mut slot = case_hash(&self.heap.strings, value) & mask;
-                    if pin.const_at((first + slot) as usize).to_bits() != value.to_bits() {
+                    let mut slot = if first == TYPEOF_SWITCH_TABLE {
+                        super::ops::type_of_value(self, value) as u32
+                    } else {
+                        case_hash(&self.heap.strings, value) & mask
+                    };
+                    if first != TYPEOF_SWITCH_TABLE
+                        && pin.const_at((first + slot) as usize).to_bits() != value.to_bits()
+                    {
                         slot = find_clause(self, first, mask, value);
                         if slot == u32::MAX {
                             bail_fuel!(self, pin, ipc);
