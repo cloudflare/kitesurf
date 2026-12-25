@@ -439,7 +439,7 @@ fn chunk_closure_meta<'a>(
         }
         crate::compiler::bytecode::ChunkStorage::Lazy(id) => {
             let entry = lazy.entry(*id)?;
-            Some((ChunkFlags(entry.chunk_flags), entry.plan.descs.as_slice()))
+            Some((ChunkFlags(entry.chunk_flags), lazy.plan_descs_of(entry)))
         }
         crate::compiler::bytecode::ChunkStorage::Swapped(_)
         | crate::compiler::bytecode::ChunkStorage::Freed(_) => None,

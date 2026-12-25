@@ -235,7 +235,7 @@ fn prologue_owner(prologue: &FuncBuf) -> Option<usize> {
     let mut bindings = prologue
         .scopes
         .iter()
-        .flat_map(|frame| frame.bindings.iter());
+        .flat_map(|frame| frame.owned_bindings().iter());
     bindings.next().map(|binding| binding.owner)
 }
 
@@ -283,9 +283,7 @@ pub(crate) fn merge_prologue_and_body(mut prologue: FuncBuf, mut body: FuncBuf) 
     body.scopes.drain(..body.base_depth);
     if let Some(owner) = owner {
         for frame in &mut body.scopes {
-            for binding in &mut frame.bindings {
-                binding.owner = owner;
-            }
+            frame.set_owner(owner);
         }
     }
     let last = prologue.code.last().copied().map(decode_op);

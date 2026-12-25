@@ -8,7 +8,6 @@ use std::cell::RefCell;
 
 use super::*;
 use crate::compiler::bytecode::{ChunkFlags, ChunkStorage, Entry};
-use crate::compiler::lazy_store::LazyPlan;
 use crate::compiler::{evict_chunk, restore_chunk};
 use crate::error::ErrorKind;
 use crate::heap::SlabClass;
@@ -86,15 +85,11 @@ fn stub_chunk(vm: &Vm) -> ChunkId {
 /// The deferred function that captures a variable. Tests give it a wrong plan, which is the
 /// only way to make the compilation of parsed code fail.
 fn capturing_entry(vm: &Vm) -> u32 {
-    let entries = vm.lazy_store.entries.iter().enumerate();
-    entries
-        .filter(|(_, slot)| {
-            let entry = slot.as_ref();
-            entry.is_some_and(|entry| !entry.plan.pairs.is_empty())
-        })
-        .map(|(index, _)| index as u32)
-        .next()
-        .expect("holder entry")
+    vm.lazy_store
+        .entries
+        .iter()
+        .position(|entry| entry.is_live() && entry.plan_len > 0)
+        .expect("holder entry") as u32
 }
 
 fn declare_native(engine: &mut Engine, name: &str, function: NativeFnPtr) {
@@ -124,11 +119,13 @@ fn check(natives: &[(&str, NativeFnPtr)], cases: &[(&str, &str)]) {
 /// Makes the first call of the function that captures a variable fail, and returns its script.
 /// The chunks that this call has added until then are dropped.
 fn break_plan(vm: &mut Vm) -> u32 {
-    let mut entries = vm.lazy_store.entries.iter_mut().flatten();
-    let entry = entries
-        .find(|entry| !entry.plan.pairs.is_empty())
+    let entry = vm
+        .lazy_store
+        .entries
+        .iter_mut()
+        .find(|entry| entry.is_live() && entry.plan_len > 0)
         .expect("entry");
-    entry.plan = LazyPlan::default();
+    entry.plan_len = 0;
     entry.script
 }
 
@@ -942,7 +939,7 @@ fn a_stub_promises_what_the_function_keeps() {
             vm.chunk_flags(chunk_id),
             vm.chunk_length(chunk_id),
             vm.chunk_property_name(chunk_id),
-            lazy.plan.descs.len(),
+            lazy.plan_len as usize,
         );
         engine.eval_script("f({}, []); 0").expect(function);
         let vm = &mut engine.realm_mut().vm;
@@ -971,8 +968,9 @@ fn a_failed_first_call_leaves_nothing_behind_and_can_be_repeated() {
     engine.eval_script(setup).expect("setup");
     let vm = &mut engine.realm_mut().vm;
     let id = capturing_entry(vm) as usize;
-    let entry = vm.lazy_store.entries[id].as_mut().expect("entry");
-    let plan = std::mem::take(&mut entry.plan);
+    let entry = &mut vm.lazy_store.entries[id];
+    let saved = entry.plan_len;
+    entry.plan_len = 0;
     let compiled = vm.lazy_run_stats().1;
     for call in [
         "holder(1, 2, 3)",
@@ -994,7 +992,7 @@ fn a_failed_first_call_leaves_nothing_behind_and_can_be_repeated() {
     }
     let vm = &mut engine.realm_mut().vm;
     assert_eq!(vm.lazy_run_stats().1, compiled);
-    vm.lazy_store.entries[id].as_mut().expect("entry").plan = plan;
+    vm.lazy_store.entries[id].plan_len = saved;
     let first = engine.eval_script("holder(1, 2, 3)").expect("compiles");
     assert_eq!(first, "41,true,3");
 }
