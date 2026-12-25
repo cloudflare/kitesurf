@@ -485,6 +485,14 @@ pub(super) fn own_lookup(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKin
         });
     };
     let header = vm.heap.header(id);
+    if let KeyKind::Atom(atom) = key
+        && header.kind == ObjectKind::Ordinary
+        && !is_proxy_header(header)
+        && vm.global_object != Some(id)
+        && (header.elements.is_none() || crate::vm::property_cold::atom_index(vm, atom).is_none())
+    {
+        return Ok(own_entry(vm, id, atom));
+    }
     if !is_proxy_header(header) && header.kind != ObjectKind::Host && header.kind != ObjectKind::TypedArray && matches!(key, KeyKind::Index(_)) && vm.global_object != Some(id) {
         if matches!(header.kind, ObjectKind::Closure | ObjectKind::BoxedString) { complete(vm, id); }
         return Ok(own_key_entry(vm, id, key));
@@ -591,7 +599,7 @@ fn define_props(vm: &mut Vm, host: Host<'_>, target: ObjectId, props: Value) -> 
         vm.root_temp(Value::from_object(target));
         let pending = collect_props(vm, host, props)?;
         for (key, desc) in pending {
-            if !define_own(vm, host, target, key, &desc)? {
+            if !define_fast(vm, host, target, key, &desc)? {
                 return Err(define_error(vm, host, target, key)?);
             }
         }
@@ -605,14 +613,18 @@ fn create_class_for_props(
 ) -> SlabClass {
     let mut named: u16 = 0;
     for (key, desc) in pending {
-        if desc.accessor() { return SlabClass::Class0; }
+        if desc.accessor() {
+            return SlabClass::Class0;
+        }
         match key {
             KeyKind::Atom(_) => named = named.saturating_add(1),
             KeyKind::Index(_) => {
                 let plain = desc.writable == Some(true)
                     && desc.enumerable == Some(true)
                     && desc.configurable == Some(true);
-                if !plain { return SlabClass::Class0; }
+                if !plain {
+                    return SlabClass::Class0;
+                }
             }
         }
     }
@@ -635,7 +647,7 @@ fn create_with_props(
         let value = Value::from_object(id);
         vm.root_temp(value);
         for (key, desc) in pending {
-            if !define_own(vm, host, id, key, &desc)? {
+            if !define_fast(vm, host, id, key, &desc)? {
                 return Err(define_error(vm, host, id, key)?);
             }
         }
@@ -742,7 +754,10 @@ fn object_get_own_property_descriptors(vm: &mut Vm, host: Host<'_>, _this: Value
             let Some(entry) = own_lookup(vm, host, target, key)? else { continue };
             let desc_obj = entry_object(vm, entry);
             vm.root_temp(desc_obj);
-            define_own(vm, host, result_id, key, &Desc::data(desc_obj, DATA_DEFAULT))?;
+            match key {
+                KeyKind::Atom(atom) => crate::vm::property::add_property(vm, result_id, atom, DATA_DEFAULT, desc_obj)?,
+                KeyKind::Index(_) => { define_own(vm, host, result_id, key, &Desc::data(desc_obj, DATA_DEFAULT))?; }
+            }
         }
         Ok(result)
     })
