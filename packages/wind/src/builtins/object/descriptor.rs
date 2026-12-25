@@ -250,7 +250,10 @@ fn define_plain_new(vm: &mut Vm, id: ObjectId, key: KeyKind, desc: &Desc) -> Opt
         flags = flags.union(PropertyFlags::CONFIGURABLE);
     }
     if desc.accessor() {
-        return None;
+        let getter = desc.get.unwrap_or(Value::UNDEFINED);
+        let setter = desc.set.unwrap_or(Value::UNDEFINED);
+        let flags = flags.union(PropertyFlags::ACCESSOR);
+        return store_accessor_in_shape(vm, id, atom, flags, getter, setter).then_some(Ok(true));
     }
     if desc.writable == Some(true) {
         flags = flags.union(PropertyFlags::WRITABLE);
@@ -276,6 +279,64 @@ fn define_plain_new(vm: &mut Vm, id: ObjectId, key: KeyKind, desc: &Desc) -> Opt
         vm.heap.shapes.bump_proto_for_object(id);
     }
     Some(Ok(true))
+}
+
+/// Stores a new getter-only accessor in a shape slot. A setter needs dictionary storage,
+/// where writes are cached; everything a shape cannot describe returns false for a dictionary.
+#[optimize(size)]
+pub(super) fn store_accessor_in_shape(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: Atom,
+    flags: PropertyFlags,
+    getter: Value,
+    setter: Value,
+) -> bool {
+    let header = vm.heap.header(id);
+    // Prototypes keep accessors in dictionaries so ProtoCache::getters hits enter_prop_get_fast.
+    let suited = header.kind == ObjectKind::Ordinary && header.flags & FLAG_IS_PROTO == 0;
+    if !suited
+        || !setter.is_undefined()
+        || matches!(header.shape, ShapeId::DICT | ShapeId::PROXY)
+        || vm.global_object == Some(id)
+        || header.flags & FLAG_EXTENSIBLE == 0
+        || crate::vm::property_cold::atom_index(vm, atom).is_some()
+        || vm.heap.shapes.lookup(header.shape, atom).is_some()
+    {
+        return false;
+    }
+    let stored = flags.without_accessor_pair();
+    let next = vm
+        .heap
+        .shapes
+        .transition_bounded(header.shape, atom, stored);
+    if next == ShapeId::DICT {
+        return false;
+    }
+    let Some(offset) = vm.heap.shapes.shape(next).map(|s| s.last_slot().offset) else {
+        return false;
+    };
+    let base = vm.enter_roots();
+    vm.root_temp(Value::from_object(id));
+    vm.root_temp(getter);
+    vm.heap.set_shape(id, next);
+    let ok = if offset < u16::from(header.inline_cap) {
+        vm.heap.set_inline_value(id, offset as u8, getter);
+        true
+    } else {
+        write_own_slot(vm, id, offset, getter).is_ok()
+    };
+    if !ok {
+        vm.heap.set_shape(id, header.shape);
+    }
+    vm.exit_roots(base);
+    if ok {
+        vm.heap.shapes.bump_own_accessor_epoch();
+        if header.flags & FLAG_IS_PROTO != 0 {
+            vm.heap.shapes.bump_proto_for_object(id);
+        }
+    }
+    ok
 }
 
 #[inline(always)]
@@ -387,37 +448,45 @@ pub(crate) fn define_property_shortcut(
     {
         return Value::EMPTY;
     }
-    let Some((value, flags)) = read_plain_data_desc(vm, desc_id) else {
-        return Value::EMPTY;
-    };
+    let data = read_plain_data_desc(vm, desc_id);
     let Some(atom) = plain_prop_atom(vm, prop) else {
         return Value::EMPTY;
     };
-    if target_hdr.shape != ShapeId::EMPTY && vm.heap.shapes.lookup(target_hdr.shape, atom).is_some()
-    {
-        return Value::EMPTY;
+    if let Some((value, flags)) = data {
+        if target_hdr.shape != ShapeId::EMPTY
+            && vm.heap.shapes.lookup(target_hdr.shape, atom).is_some()
+        {
+            return Value::EMPTY;
+        }
+        let next = vm
+            .heap
+            .shapes
+            .transition_bounded(target_hdr.shape, atom, flags);
+        if next == ShapeId::DICT {
+            return Value::EMPTY;
+        }
+        let Some(offset) = vm.heap.shapes.shape(next).map(|s| s.last_slot().offset) else {
+            return Value::EMPTY;
+        };
+        vm.heap.set_shape(target_id, next);
+        if offset < u16::from(target_hdr.inline_cap) {
+            vm.heap.set_inline_value(target_id, offset as u8, value);
+        } else if write_own_slot(vm, target_id, offset, value).is_err() {
+            vm.heap.set_shape(target_id, target_hdr.shape);
+            return Value::EMPTY;
+        }
+        if target_hdr.flags & FLAG_IS_PROTO != 0 {
+            vm.heap.shapes.bump_proto_for_object(target_id);
+        }
+        return target;
     }
-    let next = vm
-        .heap
-        .shapes
-        .transition_bounded(target_hdr.shape, atom, flags);
-    if next == ShapeId::DICT {
-        return Value::EMPTY;
-    }
-    let Some(offset) = vm.heap.shapes.shape(next).map(|s| s.last_slot().offset) else {
+    let Some(Ok(desc)) = read_plain_desc(vm, desc_id, false) else {
         return Value::EMPTY;
     };
-    vm.heap.set_shape(target_id, next);
-    if offset < u16::from(target_hdr.inline_cap) {
-        vm.heap.set_inline_value(target_id, offset as u8, value);
-    } else if write_own_slot(vm, target_id, offset, value).is_err() {
-        vm.heap.set_shape(target_id, target_hdr.shape);
-        return Value::EMPTY;
+    match define_plain_new(vm, target_id, KeyKind::Atom(atom), &desc) {
+        Some(Ok(true)) => target,
+        _ => Value::EMPTY,
     }
-    if target_hdr.flags & FLAG_IS_PROTO != 0 {
-        vm.heap.shapes.bump_proto_for_object(target_id);
-    }
-    target
 }
 
 /// Converts an object to a descriptor, which holds only the fields that the object has or

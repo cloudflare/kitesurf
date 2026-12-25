@@ -555,12 +555,13 @@ mod tests {
             ),
             8,
         );
+        // A getter-only accessor stays in the shape, so both named properties have room.
         assert_eq!(
             room(
                 &mut engine,
                 "Object.create(null, { a: { get() { return 1; } }, b: { value: 2 } })",
             ),
-            0,
+            2,
         );
         assert_eq!(
             engine
