@@ -235,6 +235,26 @@ fn push_construct_miss_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
         if Some(callee) == vm.intrinsics.array_ctor && argc <= 1 && vm.fuel == u64::MAX {
             return construct_array_fast(vm, a, argc, resume_pc);
         }
+        if argc == 0 && vm.fuel > 1 && vm.heap.call_limit() != 0 {
+            if Some(callee) == vm.intrinsics.map_ctor {
+                return construct_collection_fast(
+                    vm,
+                    a,
+                    resume_pc,
+                    ObjectKind::Map,
+                    vm.intrinsics.map_proto,
+                );
+            }
+            if Some(callee) == vm.intrinsics.set_ctor {
+                return construct_collection_fast(
+                    vm,
+                    a,
+                    resume_pc,
+                    ObjectKind::Set,
+                    vm.intrinsics.set_proto,
+                );
+            }
+        }
         return PackedResume::NONE;
     }
     let marks = word3 as u16;
@@ -327,6 +347,29 @@ fn construct_array_fast(vm: &mut Vm, a: u8, argc: u8, resume_pc: u32) -> PackedR
     };
     let value = crate::builtins::array_with_len_proto(vm, len, vm.intrinsics.array_proto);
     store_reg(vm, slot, value);
+    PackedResume::same_frame(vm, caller_base, resume_pc)
+}
+
+#[inline(never)]
+fn construct_collection_fast(
+    vm: &mut Vm,
+    a: u8,
+    resume_pc: u32,
+    kind: ObjectKind,
+    proto: Option<ObjectId>,
+) -> PackedResume {
+    let Some(proto) = proto else {
+        return PackedResume::NONE;
+    };
+    let Some(caller) = vm.frames.last() else {
+        return PackedResume::NONE;
+    };
+    let caller_base = caller.reg_base() as usize;
+    let slot = caller_base + usize::from(a);
+    let mut header = crate::heap::ObjHeader::new(kind);
+    header.proto = Some(proto);
+    let id = vm.rooted_alloc_object(SlabClass::Class0, header);
+    store_reg(vm, slot, Value::from_object(id));
     PackedResume::same_frame(vm, caller_base, resume_pc)
 }
 

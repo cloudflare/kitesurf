@@ -139,6 +139,8 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
             ("get", Shortcut::MAP_GET),
             ("has", Shortcut::MAP_HAS),
             ("set", Shortcut::MAP_SET),
+            ("delete", Shortcut::MAP_DELETE),
+            ("clear", Shortcut::MAP_CLEAR),
             ("size", Shortcut::MAP_SIZE),
             ("forEach", Shortcut::round(Method::FOR_EACH_ENTRY)),
         ],
@@ -148,6 +150,8 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
         &[
             ("has", Shortcut::SET_HAS),
             ("add", Shortcut::SET_ADD),
+            ("delete", Shortcut::SET_DELETE),
+            ("clear", Shortcut::SET_CLEAR),
             ("size", Shortcut::SET_SIZE),
             ("forEach", Shortcut::round(Method::FOR_EACH_MEMBER)),
         ],
@@ -160,7 +164,13 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
             ("set", Shortcut::WEAK_MAP_SET),
         ],
     ),
-    (Owner::Prototype("WeakSet"), &[("has", Shortcut::WEAK_SET_HAS)]),
+    (
+        Owner::Prototype("WeakSet"),
+        &[
+            ("has", Shortcut::WEAK_SET_HAS),
+            ("add", Shortcut::WEAK_SET_ADD),
+        ],
+    ),
     (
         Owner::Prototype("DataView"),
         &[
