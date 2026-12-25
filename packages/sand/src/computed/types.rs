@@ -7,6 +7,8 @@
 use std::hash::{Hash, Hasher};
 
 use crate::atom::AtomId;
+use crate::properties::ext::ExtValue;
+use crate::properties::PropertyId;
 
 use super::bg_filters::{BgImage, ClipPathSpec, FilterOp, GradientStop};
 use super::shadows_transforms::{BoxShadow, TextShadow, TransformOp};
@@ -40,7 +42,7 @@ impl Rgba8 {
 }
 
 /// Canonicalization and hashing for every field stored in an interned style struct.
-trait FieldOps: Clone + Sized {
+pub(crate) trait FieldOps: Clone + Sized {
     fn canon_field(&self) -> Self {
         self.clone()
     }
@@ -132,7 +134,7 @@ id_type!(
     RareLayoutId,
     PaintStyleId,
     CustomPropsId,
-    CssomExtraId,
+    ExtId,
     FontFamilyId,
     GridStyleId,
     EffectsStyleId
@@ -466,11 +468,12 @@ css_enums! {
 }
 
 identity_ops!(
+    AtomId,
     StyleId,
     RareLayoutId,
     PaintStyleId,
     CustomPropsId,
-    CssomExtraId,
+    ExtId,
     FontFamilyId,
     GridStyleId,
     EffectsStyleId,
@@ -535,17 +538,9 @@ pub struct CustomPropsEntry {
     pub value: Option<AtomId>,
 }
 
-/// Layout-unused CSSOM properties stored in a shared side table.
+/// Sorted rows of Ext longhands that differ from their initial value.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
-pub struct CssomExtra {
-    pub cursor: Option<String>,
-    pub pointer_events: Option<String>,
-    pub user_select: Option<String>,
-    pub text_transform: Option<String>,
-    pub object_fit: Option<String>,
-    pub resize: Option<String>,
-    pub content: Option<String>,
-}
+pub struct ExtStyle(pub Box<[(PropertyId, ExtValue)]>);
 
 /// Visual effects stored in the pool's effects table.
 #[derive(Clone, Debug, Default)]
@@ -687,7 +682,7 @@ style_struct! {
         line_break: LineBreakMode = LineBreakMode::Auto,
         rare_layout: RareLayoutId = RareLayoutId(0), paint: PaintStyleId = PaintStyleId(0),
         custom_props: CustomPropsId = CustomPropsId(0),
-        cssom_extra: CssomExtraId = CssomExtraId(0),
+        ext: ExtId = ExtId(0),
     }
 }
 
@@ -726,6 +721,7 @@ style_struct! {
         orphans: u8 = 2, widows: u8 = 2, grid: GridStyleId = GridStyleId(0),
         container_type: u8 = 0, container_name: FontFamilyId = FontFamilyId(0),
         box_orient_vertical: bool = false, line_clamp: u32 = 0,
+        content: AtomId = AtomId::EMPTY,
     }
 }
 

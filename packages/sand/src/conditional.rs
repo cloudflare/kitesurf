@@ -637,10 +637,10 @@ fn eval_supports(s: &str, limits: &StyleLimits, depth: u16) -> bool {
             return result;
         }
     }
-    eval_supports_decl(inner)
+    eval_supports_decl(inner, limits)
 }
 
-fn eval_supports_decl(inner: &str) -> bool {
+fn eval_supports_decl(inner: &str, limits: &StyleLimits) -> bool {
     let Some((name, value)) = inner.split_once(':') else {
         return false;
     };
@@ -648,14 +648,24 @@ fn eval_supports_decl(inner: &str) -> bool {
     if name.is_empty() || value.is_empty() {
         return false;
     }
-    match name.strip_prefix("--") {
-        Some(rest) => !rest.is_empty(),
-        None => {
-            lookup_property(name).is_some()
-                || lookup_shorthand(name).is_some()
-                || is_uncomputed_supported_property(name)
-        }
+    if name.starts_with("--") {
+        return name.len() > 2;
     }
+    if let Some(id) = lookup_property(name) {
+        return crate::cascade::apply::longhand_accepts(id, value, limits);
+    }
+    if let Some(shorthand) = lookup_shorthand(name) {
+        if crate::cascade::rule_index::contains_substitution(value) {
+            return true;
+        }
+        let Some(decls) = crate::properties::expand_shorthand(shorthand, value, limits) else {
+            return false;
+        };
+        return decls.iter().all(|decl| {
+            crate::cascade::apply::longhand_accepts(decl.property, &decl.value, limits)
+        });
+    }
+    is_uncomputed_supported_property(name)
 }
 
 // Properties Stylo supports that Sand accepts in @supports but does not compute.

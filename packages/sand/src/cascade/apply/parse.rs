@@ -838,7 +838,7 @@ pub(super) fn parse_text_decoration_line(v: &str) -> Option<u8> {
     any.then_some(flags)
 }
 
-pub(super) fn resolve_color_value(
+pub(crate) fn resolve_color_value(
     v: &str,
     dark_mode: bool,
     fallback_current: Rgba8,

@@ -6,6 +6,7 @@
 
 use crate::computed::types::*;
 use crate::computed::StylePool;
+use crate::properties::{lookup_property, property_meta, ValueGrammar};
 use crate::values::calc::CalcNode;
 
 impl StylePool {
@@ -25,9 +26,19 @@ impl StylePool {
 
     fn serialize_standard(&self, id: StyleId, prop: &str) -> Option<String> {
         let style = self.get(id);
+        if let Some(prop_id) = lookup_property(prop) {
+            if property_meta(prop_id).grammar == ValueGrammar::Ext {
+                let value = self
+                    .ext_value(style.ext, prop_id)
+                    .cloned()
+                    .or_else(|| crate::properties::ext::initial_value(self, prop_id))?;
+                let mut out = String::new();
+                value.write(self, &mut out);
+                return Some(out);
+            }
+        }
         let rare = self.rare_layout(style.rare_layout);
         let paint = self.paint(style.paint);
-        let extra = self.cssom_extra(style.cssom_extra);
         let value = match prop {
             "display" => style.display.as_str().to_owned(),
             "position" => style.position.as_str().to_owned(),
@@ -108,25 +119,21 @@ impl StylePool {
             "outline-style" => paint.outline_style.as_str().to_owned(),
             "outline-color" => fmt_opt_color(paint.outline_color),
             "outline-offset" => fmt_px(paint.outline_offset),
-            "cursor" => fmt_extra(extra.cursor.as_deref(), "auto"),
-            "pointer-events" => fmt_extra(extra.pointer_events.as_deref(), "auto"),
-            "user-select" => fmt_extra(extra.user_select.as_deref(), "auto"),
-            "text-transform" => fmt_extra(extra.text_transform.as_deref(), "none"),
             _ => return None,
         };
         Some(value)
     }
 }
 
-fn fmt_num(value: f32) -> String {
+pub(crate) fn fmt_num(value: f32) -> String {
     format!("{}", canon_f32(value))
 }
 
-fn fmt_px(value: f32) -> String {
+pub(crate) fn fmt_px(value: f32) -> String {
     format!("{}px", fmt_num(value))
 }
 
-fn fmt_lp(pool: &StylePool, value: LengthPct) -> String {
+pub(crate) fn fmt_lp(pool: &StylePool, value: LengthPct) -> String {
     match value {
         LengthPct::Px(px) => fmt_px(px),
         LengthPct::Pct(pct) => format!("{}%", fmt_num(pct)),
@@ -137,7 +144,7 @@ fn fmt_lp(pool: &StylePool, value: LengthPct) -> String {
     }
 }
 
-fn fmt_lpa(pool: &StylePool, value: LengthPctAuto) -> String {
+pub(crate) fn fmt_lpa(pool: &StylePool, value: LengthPctAuto) -> String {
     match value {
         LengthPctAuto::Auto => "auto".to_owned(),
         LengthPctAuto::Px(px) => fmt_px(px),
@@ -152,7 +159,7 @@ fn fmt_lpa(pool: &StylePool, value: LengthPctAuto) -> String {
     }
 }
 
-fn fmt_calc(node: &CalcNode) -> String {
+pub(crate) fn fmt_calc(node: &CalcNode) -> String {
     match node {
         CalcNode::Linear { px, pct } => {
             if *pct == 0.0 {
@@ -172,15 +179,15 @@ fn fmt_calc(node: &CalcNode) -> String {
     }
 }
 
-fn fmt_calc_list(items: &[CalcNode]) -> String {
+pub(crate) fn fmt_calc_list(items: &[CalcNode]) -> String {
     fmt_calc_list_sep(items, ", ")
 }
 
-fn fmt_calc_list_sep(items: &[CalcNode], sep: &str) -> String {
+pub(crate) fn fmt_calc_list_sep(items: &[CalcNode], sep: &str) -> String {
     items.iter().map(fmt_calc).collect::<Vec<_>>().join(sep)
 }
 
-fn fmt_color(color: Rgba8) -> String {
+pub(crate) fn fmt_color(color: Rgba8) -> String {
     let [r, g, b, a] = color.0;
     if a == 255 {
         return format!("rgb({r}, {g}, {b})");
@@ -189,11 +196,11 @@ fn fmt_color(color: Rgba8) -> String {
     format!("rgba({r}, {g}, {b}, {})", fmt_num(alpha))
 }
 
-fn fmt_opt_color(color: Option<Rgba8>) -> String {
+pub(crate) fn fmt_opt_color(color: Option<Rgba8>) -> String {
     color.map_or_else(|| "currentcolor".to_owned(), fmt_color)
 }
 
-fn fmt_text_wrap(style: &ComputedBox) -> String {
+pub(crate) fn fmt_text_wrap(style: &ComputedBox) -> String {
     let mode = TextWrapMode::from_flags(style.flags);
     let style_word = style.text_wrap.as_str();
     match (mode, style.text_wrap) {
@@ -204,14 +211,10 @@ fn fmt_text_wrap(style: &ComputedBox) -> String {
     }
 }
 
-fn fmt_line_height(value: Option<f32>) -> String {
+pub(crate) fn fmt_line_height(value: Option<f32>) -> String {
     value.map_or_else(|| "normal".to_owned(), fmt_px)
 }
 
-fn fmt_z_index(value: Option<i32>) -> String {
+pub(crate) fn fmt_z_index(value: Option<i32>) -> String {
     value.map_or_else(|| "auto".to_owned(), |z| z.to_string())
-}
-
-fn fmt_extra(value: Option<&str>, default: &str) -> String {
-    value.unwrap_or(default).to_owned()
 }

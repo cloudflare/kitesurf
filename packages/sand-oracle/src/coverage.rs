@@ -10,10 +10,11 @@ use sand::cascade::{
     build_rule_index_with_presence as build_index, resolve_document_with_index as resolve_styles,
 };
 use sand::computed::{
-    CalcExprId, CssomExtraId, CustomPropsId, EffectsStyleId, FontFamilyId, GridStyleId,
-    PaintStyleId, RareLayoutId, StyleId, StylePool,
+    CalcExprId, CustomPropsId, EffectsStyleId, ExtId, FontFamilyId, GridStyleId, PaintStyleId,
+    RareLayoutId, StyleId, StylePool,
 };
 use sand::limits::SandConfig;
+use sand::properties::{lookup_property, property_meta, ValueGrammar};
 use sand::selectors::scan_doc_presence;
 use serde_json::Value;
 use style::custom_properties::Name;
@@ -124,7 +125,7 @@ fn stylo_longhands(cv: &ComputedValues) -> Vec<String> {
     out
 }
 
-fn stylo_property_value(cv: &ComputedValues, property: &str) -> Option<String> {
+pub(crate) fn stylo_property_value(cv: &ComputedValues, property: &str) -> Option<String> {
     if let Some(stripped) = property.strip_prefix("--") {
         let name = Name::from(stripped);
         return Some(cv.computed_value_to_string(PropertyDeclarationId::Custom(&name)));
@@ -173,20 +174,20 @@ fn sand_snapshot(pool: &StylePool, sid: StyleId) -> String {
     let mut paint = *pool.paint(box_style.paint);
     let grid = pool.grid(rare.grid);
     let effects = pool.effects(paint.effects);
-    let extra = pool.cssom_extra(box_style.cssom_extra);
+    let ext = pool.ext_style(box_style.ext);
     let fonts = pool.font_families(box_style.font_family);
     let container_fonts = pool.font_families(rare.container_name);
     let mut view = box_style;
     view.rare_layout = RareLayoutId(0);
     view.paint = PaintStyleId(0);
     view.custom_props = CustomPropsId(0);
-    view.cssom_extra = CssomExtraId(0);
+    view.ext = ExtId(0);
     view.font_family = FontFamilyId(0);
     rare.grid = GridStyleId(0);
     rare.container_name = FontFamilyId(0);
     paint.effects = EffectsStyleId(0);
     let raw = format!(
-        "{view:?}|{rare:?}|{paint:?}|{grid:?}|{effects:?}|{extra:?}|{fonts:?}|{container_fonts:?}"
+        "{view:?}|{rare:?}|{paint:?}|{grid:?}|{effects:?}|{ext:?}|{fonts:?}|{container_fonts:?}"
     );
     resolve_calc_ids(pool, &raw)
 }
@@ -305,7 +306,13 @@ pub fn evaluate_case(case: &Case) -> CaseResult {
     let stylo_changed = bl != cl || (custom && bv != cv);
     let sand_changed = bs != cs || (custom && bsv != csv);
     let mismatch = has_new_mismatch(&br, &cr);
-    let status = property_status(mismatch, stylo_changed, sand_changed);
+    let ext_row =
+        lookup_property(property).is_some_and(|id| property_meta(id).grammar == ValueGrammar::Ext);
+    let status = if ext_row && stylo_changed && sand_changed && cv != csv {
+        Status::Wrong
+    } else {
+        property_status(mismatch, stylo_changed, sand_changed)
+    };
     CaseResult {
         case: case.clone(),
         status,
@@ -427,7 +434,7 @@ mod tests {
     fn classifies_each_property_status() {
         assert_eq!(
             run(
-                r#"{"file":"a","kind":"valid","property":"caret-color","value":"red","body":"<div>x</div>"}"#
+                r#"{"file":"a","kind":"valid","property":"cursor","value":"pointer","body":"<div>x</div>"}"#
             ),
             Status::Missing
         );

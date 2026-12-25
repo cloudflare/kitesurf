@@ -6,6 +6,7 @@
 
 use std::sync::OnceLock;
 
+pub mod ext;
 pub mod logical;
 pub mod shorthand;
 
@@ -61,7 +62,7 @@ properties! {
     Appearance "appearance" false Pending;
     AspectRatio "aspect-ratio" false AspectRatio;
     BackdropFilter "backdrop-filter" false Pending;
-    BackfaceVisibility "backface-visibility" false Pending;
+    BackfaceVisibility "backface-visibility" false Ext;
     BackgroundAttachment "background-attachment" false Pending;
     BackgroundBlendMode "background-blend-mode" false Pending;
     BackgroundClip "background-clip" false Pending;
@@ -141,12 +142,12 @@ properties! {
     ColorInterpolationFilters "color-interpolation-filters" true Pending;
     ColorScheme "color-scheme" true Keyword;
     ColumnCount "column-count" false Integer;
-    ColumnFill "column-fill" false Pending;
+    ColumnFill "column-fill" false Ext;
     ColumnGap "column-gap" false LengthPct;
     ColumnRuleColor "column-rule-color" false Pending;
     ColumnRuleStyle "column-rule-style" false Pending;
     ColumnRuleWidth "column-rule-width" false Pending;
-    ColumnSpan "column-span" false Pending;
+    ColumnSpan "column-span" false Ext;
     ColumnWidth "column-width" false LengthPct;
     Contain "contain" false Pending;
     ContainIntrinsicBlockSize "contain-intrinsic-block-size" false Pending;
@@ -174,7 +175,7 @@ properties! {
     Direction "direction" true Keyword;
     Display "display" false Keyword;
     DominantBaseline "dominant-baseline" true Pending;
-    EmptyCells "empty-cells" true Pending;
+    EmptyCells "empty-cells" true Ext;
     FieldSizing "field-sizing" false Pending;
     Fill "fill" true Pending;
     FillOpacity "fill-opacity" true Pending;
@@ -227,9 +228,9 @@ properties! {
     Height "height" false LengthPctAuto;
     HyphenateCharacter "hyphenate-character" true Pending;
     HyphenateLimitChars "hyphenate-limit-chars" true Pending;
-    Hyphens "hyphens" true Pending;
+    Hyphens "hyphens" true Ext;
     ImageOrientation "image-orientation" true Pending;
-    ImageRendering "image-rendering" true Pending;
+    ImageRendering "image-rendering" true Ext;
     InitialLetter "initial-letter" false Pending;
     InlineSize "inline-size" false LengthPctAuto;
     InsetBlockEnd "inset-block-end" false LengthPctAuto;
@@ -237,7 +238,7 @@ properties! {
     InsetInlineEnd "inset-inline-end" false LengthPctAuto;
     InsetInlineStart "inset-inline-start" false LengthPctAuto;
     Interactivity "interactivity" true Pending;
-    Isolation "isolation" false Pending;
+    Isolation "isolation" false Ext;
     JustifyContent "justify-content" false Keyword;
     JustifyItems "justify-items" false Keyword;
     JustifySelf "justify-self" false Keyword;
@@ -325,7 +326,7 @@ properties! {
     R "r" false Pending;
     ReadingFlow "reading-flow" false Pending;
     ReadingOrder "reading-order" false Pending;
-    Resize "resize" false Pending;
+    Resize "resize" false Ext;
     Right "right" false LengthPctAuto;
     Rotate "rotate" false Pending;
     RowGap "row-gap" false LengthPct;
@@ -334,7 +335,7 @@ properties! {
     Rx "rx" false Pending;
     Ry "ry" false Pending;
     Scale "scale" false Pending;
-    ScrollBehavior "scroll-behavior" false Pending;
+    ScrollBehavior "scroll-behavior" false Ext;
     ScrollbarColor "scrollbar-color" true Pending;
     ScrollbarGutter "scrollbar-gutter" false Pending;
     ScrollbarWidth "scrollbar-width" false Pending;
@@ -357,7 +358,7 @@ properties! {
     TableLayout "table-layout" false Keyword;
     TextAlign "text-align" true Keyword;
     TextAlignAll "text-align-all" true Pending;
-    TextAlignLast "text-align-last" true Pending;
+    TextAlignLast "text-align-last" true Ext;
     TextAnchor "text-anchor" true Pending;
     TextAutospace "text-autospace" true Pending;
     TextBoxEdge "text-box-edge" true Pending;
@@ -387,9 +388,9 @@ properties! {
     Top "top" false LengthPctAuto;
     TouchAction "touch-action" false Pending;
     Transform "transform" false Raw;
-    TransformBox "transform-box" false Pending;
+    TransformBox "transform-box" false Ext;
     TransformOrigin "transform-origin" false Pending;
-    TransformStyle "transform-style" false Pending;
+    TransformStyle "transform-style" false Ext;
     TransitionBehavior "transition-behavior" false Pending;
     TransitionDelay "transition-delay" false Pending;
     TransitionDuration "transition-duration" false Pending;
@@ -397,7 +398,7 @@ properties! {
     TransitionTimingFunction "transition-timing-function" false Pending;
     Translate "translate" false Pending;
     UnicodeBidi "unicode-bidi" false Pending;
-    UserSelect "user-select" false Pending;
+    UserSelect "user-select" false Ext;
     VectorEffect "vector-effect" false Pending;
     VerticalAlign "vertical-align" false LengthPctAuto;
     ViewTransitionClass "view-transition-class" false Pending;
@@ -776,6 +777,12 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
         .iter()
         .find(|(key, _)| trimmed.eq_ignore_ascii_case(key))
         .map(|(_, id)| *id)
+}
+
+/// All longhand metadata rows, in property id order.
+#[cfg(test)]
+pub(crate) fn property_table() -> &'static [PropertyMeta] {
+    PROPERTY_TABLE
 }
 
 /// Metadata for a longhand property id.

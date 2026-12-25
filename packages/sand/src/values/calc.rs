@@ -249,6 +249,7 @@ pub fn eval_calc_tree(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> O
 }
 
 /// Evaluate a math expression to a finite number, accepting plain numeric input.
+/// Refuses any expression that carries a unit.
 pub fn eval_number(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f64> {
     let trimmed = input.trim_ascii();
     if let Ok(num) = trimmed.parse::<f64>() {
@@ -258,6 +259,28 @@ pub fn eval_number(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Opti
     }
     match eval_quantity(trimmed, ctx, limits)? {
         Quantity::Num(n) if n.is_finite() => Some(n),
+        _ => None,
+    }
+}
+
+/// Evaluate an <angle> expression to degrees; refuses numbers and other units.
+pub fn eval_angle(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
+    match eval_quantity(input.trim_ascii(), ctx, limits)? {
+        Quantity::Angle(degrees) if degrees.is_finite() => {
+            let value = degrees as f32;
+            value.is_finite().then_some(value)
+        }
+        _ => None,
+    }
+}
+
+/// Evaluate a <time> expression to seconds; refuses numbers and other units.
+pub fn eval_time(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
+    match eval_quantity(input.trim_ascii(), ctx, limits)? {
+        Quantity::Time(seconds) if seconds.is_finite() => {
+            let value = seconds as f32;
+            value.is_finite().then_some(value)
+        }
         _ => None,
     }
 }
@@ -373,19 +396,30 @@ enum FuncKind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[rustfmt::skip]
 enum Tok {
-    Num(f64, Option<LengthUnit>), Pct(f64), Func(FuncKind), Kw(&'static str), Sym(u8),
+    Num(f64, Option<LengthUnit>), Angle(f64), Time(f64), Pct(f64),
+    Func(FuncKind), Kw(&'static str), Sym(u8),
 }
 
 #[rustfmt::skip]
 const ANGLE_UNITS: [(&str, f64); 4] = [
-    ("deg", std::f64::consts::PI / 180.0), ("rad", 1.0),
-    ("grad", std::f64::consts::PI / 200.0), ("turn", std::f64::consts::TAU),
+    ("deg", 1.0), ("rad", 180.0 / std::f64::consts::PI),
+    ("grad", 0.9), ("turn", 360.0),
 ];
 
 fn parse_angle(unit: &str) -> Option<f64> {
     ANGLE_UNITS
         .iter()
         .find_map(|&(name, f)| unit.eq_ignore_ascii_case(name).then_some(f))
+}
+
+fn parse_time(unit: &str) -> Option<f64> {
+    if unit.eq_ignore_ascii_case("s") {
+        Some(1.0)
+    } else if unit.eq_ignore_ascii_case("ms") {
+        Some(0.001)
+    } else {
+        None
+    }
 }
 
 #[rustfmt::skip]
@@ -488,7 +522,12 @@ fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
             let unit_len = after.bytes().take_while(u8::is_ascii_alphabetic).count();
             let unit_text = after.get(..unit_len)?;
             if let Some(factor) = parse_angle(unit_text) {
-                toks.push(Tok::Num(num * factor, None));
+                toks.push(Tok::Angle(num * factor));
+                i += unit_len;
+                continue;
+            }
+            if let Some(factor) = parse_time(unit_text) {
+                toks.push(Tok::Time(num * factor));
                 i += unit_len;
                 continue;
             }
@@ -522,6 +561,8 @@ fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
 #[derive(Clone, Debug)]
 enum Quantity {
     Num(f64),
+    Angle(f64),
+    Time(f64),
     Len { px: f64, pct: f64 },
     Expr(Box<CalcNode>),
 }
@@ -530,13 +571,21 @@ impl Quantity {
     fn calc_node_count(&self) -> usize {
         match self {
             Self::Expr(node) => node.node_count(),
-            Self::Num(_) | Self::Len { .. } => 0,
+            Self::Num(_) | Self::Angle(_) | Self::Time(_) | Self::Len { .. } => 0,
         }
     }
 }
 
 fn finite_num(v: f64) -> Option<Quantity> {
     v.is_finite().then_some(Quantity::Num(v))
+}
+
+fn finite_angle(v: f64) -> Option<Quantity> {
+    v.is_finite().then_some(Quantity::Angle(v))
+}
+
+fn finite_time(v: f64) -> Option<Quantity> {
+    v.is_finite().then_some(Quantity::Time(v))
 }
 
 fn finite_len(px: f64, pct: f64) -> Option<Quantity> {
@@ -563,7 +612,7 @@ fn to_node(q: Quantity) -> Option<CalcNode> {
     match q {
         Quantity::Len { px, pct } => linear_node(px, pct),
         Quantity::Expr(node) => Some(*node),
-        Quantity::Num(_) => None,
+        Quantity::Num(_) | Quantity::Angle(_) | Quantity::Time(_) => None,
     }
 }
 
@@ -680,6 +729,8 @@ fn scale_node(node: CalcNode, factor: f64) -> Option<Quantity> {
 fn neg(q: Quantity) -> Option<Quantity> {
     match q {
         Quantity::Num(v) => finite_num(-v),
+        Quantity::Angle(v) => finite_angle(-v),
+        Quantity::Time(v) => finite_time(-v),
         Quantity::Len { px, pct } => finite_len(-px, -pct),
         Quantity::Expr(node) => quantity_from_node(neg_node(*node)?),
     }
@@ -688,17 +739,27 @@ fn neg(q: Quantity) -> Option<Quantity> {
 fn apply(op: u8, a: Quantity, b: Quantity) -> Option<Quantity> {
     match (op, a, b) {
         (b'+', Quantity::Num(x), Quantity::Num(y)) => finite_num(x + y),
+        (b'+', Quantity::Angle(x), Quantity::Angle(y)) => finite_angle(x + y),
+        (b'+', Quantity::Time(x), Quantity::Time(y)) => finite_time(x + y),
         (b'+', Quantity::Len { px: p1, pct: q1 }, Quantity::Len { px: p2, pct: q2 }) => {
             finite_len(p1 + p2, q1 + q2)
         }
         (b'-', Quantity::Num(x), Quantity::Num(y)) => finite_num(x - y),
+        (b'-', Quantity::Angle(x), Quantity::Angle(y)) => finite_angle(x - y),
+        (b'-', Quantity::Time(x), Quantity::Time(y)) => finite_time(x - y),
         (b'-', Quantity::Len { px: p1, pct: q1 }, Quantity::Len { px: p2, pct: q2 }) => {
             finite_len(p1 - p2, q1 - q2)
         }
         (b'*', Quantity::Num(x), Quantity::Num(y)) => finite_num(x * y),
+        (b'*', Quantity::Angle(x), Quantity::Num(n))
+        | (b'*', Quantity::Num(n), Quantity::Angle(x)) => finite_angle(x * n),
+        (b'*', Quantity::Time(x), Quantity::Num(n))
+        | (b'*', Quantity::Num(n), Quantity::Time(x)) => finite_time(x * n),
         (b'*', Quantity::Len { px, pct }, Quantity::Num(n))
         | (b'*', Quantity::Num(n), Quantity::Len { px, pct }) => finite_len(px * n, pct * n),
         (b'/', Quantity::Num(x), Quantity::Num(y)) if y != 0.0 => finite_num(x / y),
+        (b'/', Quantity::Angle(x), Quantity::Num(y)) if y != 0.0 => finite_angle(x / y),
+        (b'/', Quantity::Time(x), Quantity::Num(y)) if y != 0.0 => finite_time(x / y),
         (b'/', Quantity::Len { px, pct }, Quantity::Num(y)) if y != 0.0 => {
             finite_len(px / y, pct / y)
         }
@@ -730,7 +791,11 @@ fn pick(a: f64, b: f64, want_min: bool) -> f64 {
 fn compare_pick(a: Quantity, b: Quantity, want_min: bool) -> Option<Quantity> {
     match (a, b) {
         (Quantity::Num(x), Quantity::Num(y)) => finite_num(pick(x, y, want_min)),
+        (Quantity::Angle(x), Quantity::Angle(y)) => finite_angle(pick(x, y, want_min)),
+        (Quantity::Time(x), Quantity::Time(y)) => finite_time(pick(x, y, want_min)),
         (Quantity::Num(_), _) | (_, Quantity::Num(_)) => None,
+        (Quantity::Angle(_), _) | (_, Quantity::Angle(_)) => None,
+        (Quantity::Time(_), _) | (_, Quantity::Time(_)) => None,
         (Quantity::Len { px: p1, pct: q1 }, Quantity::Len { px: p2, pct: q2 }) => {
             if q1 == 0.0 && q2 == 0.0 {
                 return finite_len(pick(p1, p2, want_min), 0.0);
@@ -797,9 +862,22 @@ fn unary_num(args: &[Quantity], f: impl Fn(f64) -> f64) -> Option<Quantity> {
 }
 
 #[rustfmt::skip]
+fn unary_angle_num(args: &[Quantity], f: impl Fn(f64) -> f64) -> Option<Quantity> {
+    let [q] = args else { return None; };
+    let radians = match q {
+        Quantity::Num(v) => *v,
+        Quantity::Angle(degrees) => degrees.to_radians(),
+        _ => return None,
+    };
+    finite_num(f(radians))
+}
+
+#[rustfmt::skip]
 fn binary_map(a: &Quantity, b: &Quantity, f: impl Fn(f64, f64) -> Option<f64>) -> Option<Quantity> {
     match (a, b) {
         (Quantity::Num(x), Quantity::Num(y)) => finite_num(f(*x, *y)?),
+        (Quantity::Angle(x), Quantity::Angle(y)) => finite_angle(f(*x, *y)?),
+        (Quantity::Time(x), Quantity::Time(y)) => finite_time(f(*x, *y)?),
         (Quantity::Len { px: x, pct: p }, Quantity::Len { px: y, pct: q }) if *p == 0.0 && *q == 0.0 => finite_len(f(*x, *y)?, 0.0),
         _ => None,
     }
@@ -829,6 +907,8 @@ fn eval_call(
         FuncKind::Round | FuncKind::CalcSize => None,
         FuncKind::Abs => match args {
             [Quantity::Num(v)] => finite_num(v.abs()),
+            [Quantity::Angle(v)] => finite_angle(v.abs()),
+            [Quantity::Time(v)] => finite_time(v.abs()),
             [Quantity::Len { px, pct }] if *pct == 0.0 => finite_len(px.abs(), 0.0),
             [Quantity::Len { px, pct }] if *px == 0.0 => finite_len(0.0, pct.abs()),
             [Quantity::Len { px, pct }] => {
@@ -850,6 +930,7 @@ fn eval_call(
             let [q] = args else { return None; };
             let v = match q {
                 Quantity::Num(v) => *v,
+                Quantity::Angle(v) | Quantity::Time(v) => *v,
                 Quantity::Len { px, pct } if *pct == 0.0 => *px,
                 Quantity::Len { px, pct } if *px == 0.0 => *pct,
                 _ => return None,
@@ -870,7 +951,7 @@ fn eval_rare_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
             let v = if kind == FuncKind::Mod { x - y * (x / y).floor() } else { x % y };
             v.is_finite().then_some(v)
         }),
-        FuncKind::Sin => unary_num(args, f64::sin), FuncKind::Cos => unary_num(args, f64::cos), FuncKind::Tan => unary_num(args, f64::tan),
+        FuncKind::Sin => unary_angle_num(args, f64::sin), FuncKind::Cos => unary_angle_num(args, f64::cos), FuncKind::Tan => unary_angle_num(args, f64::tan),
         FuncKind::Asin => unary_num(args, f64::asin), FuncKind::Acos => unary_num(args, f64::acos), FuncKind::Atan => unary_num(args, f64::atan),
         FuncKind::Atan2 => binary_quantity(args, |y, x| Some(y.atan2(x))),
         FuncKind::Pow => binary_quantity(args, |x, y| Some(x.powf(y))),
@@ -891,6 +972,7 @@ fn eval_rare_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
 fn into_calc_length(value: Quantity) -> Option<CalcLength> {
     match value {
         Quantity::Num(n) => (n == 0.0).then_some(CalcLength::Px(0.0)),
+        Quantity::Angle(_) | Quantity::Time(_) => None,
         Quantity::Len { px, pct } => {
             if !px.is_finite() || !pct.is_finite() {
                 return None;
@@ -995,6 +1077,16 @@ impl Parser<'_> {
                     Some(u) => finite_len(n * unit_px(u, self.ctx), 0.0),
                     None => finite_num(n),
                 }
+            }
+            Tok::Angle(v) => {
+                self.pos += 1;
+                self.count()?;
+                finite_angle(v)
+            }
+            Tok::Time(v) => {
+                self.pos += 1;
+                self.count()?;
+                finite_time(v)
             }
             Tok::Pct(n) => {
                 self.pos += 1;
@@ -1263,5 +1355,13 @@ mod tests {
         let (c, l) = (EvalContext::default(), StyleLimits::default());
         assert_eq!(eval_number("calc(2 + 23)", &c, &l), Some(25.0));
         assert_eq!(eval_number("calc(10px + 2)", &c, &l), None);
+        // Stylo typed calc: values/specified/angle.rs and time.rs.
+        assert_eq!(eval_number("calc(10deg)", &c, &l), None);
+        assert_eq!(eval_angle("calc(5)", &c, &l), None);
+        assert_eq!(eval_angle("calc(45deg + 45deg)", &c, &l), Some(90.0));
+        assert_eq!(eval_angle("min(10deg, 20deg)", &c, &l), Some(10.0));
+        assert_eq!(eval_time("calc(500ms + 1s)", &c, &l), Some(1.5));
+        assert_eq!(eval_time("calc(1s * 2)", &c, &l), Some(2.0));
+        assert_eq!(eval_time("5", &c, &l), None);
     }
 }

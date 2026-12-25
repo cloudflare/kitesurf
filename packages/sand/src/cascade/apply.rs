@@ -18,8 +18,8 @@ use crate::computed::bg_filters::{
 use crate::computed::grid::{self, GridLine, GridStyle, GridTrackList, TrackListItem, TrackSize};
 use crate::computed::shadows_transforms::{parse_box_shadows, parse_text_shadows, parse_transform_list};
 use crate::computed::{
-    AlignValue, BorderStyle, ComputedBox, CssomExtra, CustomPropsId, DisplayMode, EffectsStyle,
-    EffectsStyleId, FlexDirection, FloatSide, FontFamilyId, GenericFamily, GridStyleId, LengthPct,
+    AlignValue, BorderStyle, ComputedBox, CustomPropsId, DisplayMode, EffectsStyle, EffectsStyleId,
+    ExtStyle, FlexDirection, FloatSide, FontFamilyId, GenericFamily, GridStyleId, LengthPct,
     LengthPctAuto, LineHeightValue, OverflowMode, PaintStyle, PositionKind, RareLayout, Rgba8,
     StyleId, StylePool, TextAlign as TextAlignValue, TextWrapMode as TextWrapModeValue,
     WhiteSpaceCollapse as WhiteSpaceCollapseValue, WhiteSpaceMode, COLOR_SCHEME_DARK,
@@ -28,9 +28,10 @@ use crate::computed::{
 };
 use crate::cssom::{PropertyRegistration, PropertyRegistry};
 use crate::limits::{StyleLimits, MAX_CUSTOM_PROP_ELEMENT_VAR_BYTES};
+use crate::properties::ext;
 use crate::properties::{
     expand_shorthand, parse_css_wide, property_meta, resolve_logical_property, CssWideKeyword,
-    ExpandedDecl, PropertyId, ShorthandId, PROPERTY_ID_COUNT,
+    ExpandedDecl, PropertyId, ShorthandId, ValueGrammar, PROPERTY_ID_COUNT,
 };
 use crate::values::var::{
     collect_var_references, substitute_vars_into_with_budget, substitute_vars_with_limit,
@@ -152,7 +153,7 @@ pub(crate) struct ColdApplyState {
     paint: Option<PaintStyle>,
     grid: Option<GridStyle>,
     effects: Option<EffectsStyle>,
-    cssom_extra: Option<CssomExtra>,
+    ext: Option<Vec<(PropertyId, ext::ExtValue)>>,
     touched: bool,
     var_buf: String,
     font_families: FxHashMap<String, (FontFamilyId, GenericFamily)>,
@@ -169,7 +170,7 @@ impl ColdApplyState {
         self.paint = None;
         self.grid = None;
         self.effects = None;
-        self.cssom_extra = None;
+        self.ext = None;
         self.touched = false;
     }
 
@@ -316,11 +317,38 @@ impl<'s> ApplyState<'s> {
             .get_or_insert_with(|| pool.effects(id).clone())
     }
 
-    fn cssom_extra_mut(&mut self, pool: &StylePool) -> &mut CssomExtra {
-        let id = self.box_style.cssom_extra;
+    fn ext_mut(&mut self, pool: &StylePool) -> &mut Vec<(PropertyId, ext::ExtValue)> {
+        let id = self.box_style.ext;
         self.cold_mut()
-            .cssom_extra
-            .get_or_insert_with(|| pool.cssom_extra(id).clone())
+            .ext
+            .get_or_insert_with(|| pool.ext_style(id).0.to_vec())
+    }
+
+    fn set_ext(&mut self, prop: PropertyId, value: ext::ExtValue, pool: &mut StylePool) {
+        let remove = ext::initial_value(pool, prop).is_some_and(|initial| initial == value);
+        let rows = self.ext_mut(pool);
+        let found = rows.binary_search_by_key(&prop, |(id, _)| *id);
+        match (remove, found) {
+            (true, Ok(index)) => {
+                rows.remove(index);
+            }
+            (true, Err(_)) => {}
+            (false, Ok(index)) => rows[index].1 = value,
+            (false, Err(index)) => rows.insert(index, (prop, value)),
+        }
+    }
+
+    fn copy_ext(&mut self, prop: PropertyId, value: Option<ext::ExtValue>, pool: &StylePool) {
+        let rows = self.ext_mut(pool);
+        let found = rows.binary_search_by_key(&prop, |(id, _)| *id);
+        match (value, found) {
+            (Some(value), Ok(index)) => rows[index].1 = value,
+            (Some(value), Err(index)) => rows.insert(index, (prop, value)),
+            (None, Ok(index)) => {
+                rows.remove(index);
+            }
+            (None, Err(_)) => {}
+        }
     }
 
     fn adjust_webkit_box(&mut self, pool: &StylePool) {
@@ -425,9 +453,9 @@ impl<'s> ApplyState<'s> {
                 self.paint_mut(pool).effects = id;
             }
         }
-        let extra = self.cold.cssom_extra.take();
-        if let Some(extra) = extra {
-            self.box_style.cssom_extra = pool.intern_cssom_extra(extra);
+        let ext = self.cold.ext.take();
+        if let Some(rows) = ext {
+            self.box_style.ext = pool.intern_ext(ExtStyle(rows.into_boxed_slice()));
         }
     }
 
@@ -1833,7 +1861,7 @@ fn apply_early_compiled(
     state: &mut ApplyState,
     entry: &WinnerEntry,
     env: ResolveEnv,
-    pool: &StylePool,
+    pool: &mut StylePool,
 ) -> bool {
     match (entry.property, entry.compiled) {
         (PropertyId::WritingMode, CompiledValue::WritingMode(wm)) => {
@@ -2003,7 +2031,7 @@ fn apply_compiled(
     prop: PropertyId,
     value: CompiledValue,
     env: ResolveEnv,
-    pool: &StylePool,
+    pool: &mut StylePool,
 ) -> bool {
     use CompiledValue::*;
     match value {
@@ -2085,7 +2113,7 @@ fn apply_compiled_rare(s: &mut ApplyState, value: CompiledValue, pool: &StylePoo
 }
 
 #[inline(never)]
-fn apply_compiled_none(s: &mut ApplyState, prop: PropertyId, pool: &StylePool) -> bool {
+fn apply_compiled_none(s: &mut ApplyState, prop: PropertyId, pool: &mut StylePool) -> bool {
     use PropertyId::*;
     match prop {
         Content => apply_compiled_content(s, "none", pool),
@@ -2146,8 +2174,9 @@ fn clear_effects(
 }
 
 #[inline(never)]
-fn apply_compiled_content(s: &mut ApplyState, text: &str, pool: &StylePool) -> bool {
-    s.cssom_extra_mut(pool).content = Some(text.to_owned());
+fn apply_compiled_content(s: &mut ApplyState, text: &str, pool: &mut StylePool) -> bool {
+    let atom = pool.intern_atom(text);
+    s.rare_mut(pool).content = atom;
     true
 }
 
@@ -2277,7 +2306,7 @@ fn apply_compiled_keyword(
     s: &mut ApplyState,
     prop: PropertyId,
     value: CompiledValue,
-    pool: &StylePool,
+    pool: &mut StylePool,
 ) -> bool {
     use CompiledValue::*;
     use PropertyId::*;
@@ -2496,6 +2525,11 @@ fn copy_property(
     use_parent: bool,
 ) {
     use PropertyId::*;
+    if property_meta(prop).grammar == ValueGrammar::Ext {
+        let value = pool.ext_value(b.ext, prop).cloned();
+        s.copy_ext(prop, value, pool);
+        return;
+    }
     match prop {
         Display => {
             s.box_style.display = b.display;
@@ -2558,14 +2592,13 @@ fn copy_property(
         WordBreak => s.box_style.word_break = b.word_break,
         OverflowWrap => s.box_style.overflow_wrap = b.overflow_wrap,
         LineBreak => s.box_style.line_break = b.line_break,
-        _ => copy_rare_or_paint(s, prop, b, r, p, pool, use_parent),
+        _ => copy_rare_or_paint(s, prop, r, p, pool, use_parent),
     }
 }
 
 fn copy_rare_or_paint(
     s: &mut ApplyState,
     prop: PropertyId,
-    b: &ComputedBox,
     r: &RareLayout,
     p: &PaintStyle,
     pool: &StylePool,
@@ -2778,14 +2811,16 @@ fn copy_rare_or_paint(
         TextDecorationColor => {
             s.paint_mut(pool).text_decoration_color = p.text_decoration_color;
         }
-        _ => copy_extras(s, prop, b, r, p, pool),
+        Content => {
+            s.rare_mut(pool).content = r.content;
+        }
+        _ => copy_extras(s, prop, r, p, pool),
     }
 }
 
 fn copy_extras(
     s: &mut ApplyState,
     prop: PropertyId,
-    b: &ComputedBox,
     r: &RareLayout,
     p: &PaintStyle,
     pool: &StylePool,
@@ -2793,7 +2828,6 @@ fn copy_extras(
     use PropertyId::*;
     let grid = pool.grid(r.grid);
     let fx = pool.effects(p.effects);
-    let extra = pool.cssom_extra(b.cssom_extra);
     match prop {
         GridTemplateColumns => s.grid_mut(pool).template_columns = grid.template_columns.clone(),
         GridTemplateRows => s.grid_mut(pool).template_rows = grid.template_rows.clone(),
@@ -2811,7 +2845,6 @@ fn copy_extras(
         Filter => s.effects_mut(pool).filters = fx.filters.clone(),
         BackgroundImage => s.effects_mut(pool).background_images = fx.background_images.clone(),
         ClipPath => s.effects_mut(pool).clip_path = fx.clip_path.clone(),
-        Content => s.cssom_extra_mut(pool).content = extra.content.clone(),
         _ => {}
     }
 }
@@ -2826,6 +2859,21 @@ fn apply_one(
     pool: &mut StylePool,
 ) -> bool {
     use PropertyId::*;
+    if property_meta(prop).grammar == ValueGrammar::Ext {
+        let Some(row) = ext::row(prop) else {
+            return false;
+        };
+        let ext_ctx = ext::ExtCtx {
+            eval: ctx,
+            dark_mode: env.dark_mode,
+            limits,
+        };
+        let Some(value) = ext::parse(row.syntax, v, pool, &ext_ctx) else {
+            return false;
+        };
+        s.set_ext(prop, value, pool);
+        return true;
+    }
     match prop {
         Display => match parse::parse_display(v) {
             Some((x, webkit_box)) => {
@@ -3262,7 +3310,8 @@ fn apply_extras(
     use PropertyId::*;
     match prop {
         Content => {
-            s.cssom_extra_mut(pool).content = Some(v.trim_ascii().to_owned());
+            let atom = pool.intern_atom(v.trim_ascii());
+            s.rare_mut(pool).content = atom;
             true
         }
         GridTemplateColumns => assign_some!(
@@ -3459,6 +3508,50 @@ fn apply_column_width(
     } else {
         false
     }
+}
+
+/// Answer whether a longhand accepts a value through its real parser.
+pub(crate) fn longhand_accepts(prop: PropertyId, value: &str, limits: &StyleLimits) -> bool {
+    let trimmed = value.trim_ascii();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if parse_css_wide(trimmed).is_some() || contains_substitution(trimmed) {
+        return true;
+    }
+    let physical = resolve_logical_property(
+        prop,
+        crate::computed::WritingMode::HorizontalTb,
+        crate::computed::Direction::Ltr,
+    );
+    let env = ResolveEnv {
+        viewport_width: 1280.0,
+        viewport_height: 720.0,
+        dark_mode: false,
+        root_font_size: 16.0,
+        ch_ratio: 0.5,
+        ex_ratio: 0.5,
+        ic_ratio: 1.0,
+        cap_ratio: 0.7,
+    };
+    let compiled = crate::cascade::rule_index::compile_value(physical, trimmed);
+    let mut pool = StylePool::new();
+    let mut cold = ColdApplyState::default();
+    let mut state = ApplyState::new(StyleId::INITIAL, false, &pool, &mut cold);
+    if !matches!(
+        compiled,
+        CompiledValue::Raw | CompiledValue::RawNoVar | CompiledValue::Wide(_)
+    ) && apply_compiled(&mut state, physical, compiled, env, &mut pool)
+    {
+        return true;
+    }
+    let ctx = state.eval_ctx(state.box_style.font_size, env);
+    if is_early_prop(physical)
+        && apply_early_resolved(&mut state, physical, trimmed, &ctx, limits, &mut pool)
+    {
+        return true;
+    }
+    apply_one(&mut state, physical, trimmed, &ctx, env, limits, &mut pool)
 }
 
 #[cfg(test)]

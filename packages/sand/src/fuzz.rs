@@ -7,9 +7,7 @@
 use crate::cascade::apply::ResolveEnv;
 use crate::cascade::rule_index::build_rule_index;
 use crate::cascade::{resolve_document, restyle_subtree, DocumentStyles};
-use crate::computed::{
-    ComputedBox, CssomExtraId, CustomPropsId, FontFamilyId, PaintStyleId, RareLayoutId,
-};
+use crate::computed::{ComputedBox, CustomPropsId, ExtId, FontFamilyId, PaintStyleId, RareLayoutId};
 use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, ElementState, NodeId, TestDom};
 use crate::limits::{SandConfig, StyleLimits};
 use crate::selectors::{matches_selector, parse_selector_list, AncestorFilter, MatchContext};
@@ -396,7 +394,7 @@ fn strip_pool_ids(mut boxed: ComputedBox) -> ComputedBox {
     boxed.rare_layout = RareLayoutId(0);
     boxed.paint = PaintStyleId(0);
     boxed.custom_props = CustomPropsId(0);
-    boxed.cssom_extra = CssomExtraId(0);
+    boxed.ext = ExtId(0);
     boxed.font_family = FontFamilyId(0);
     boxed
 }

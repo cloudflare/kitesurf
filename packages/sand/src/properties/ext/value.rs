@@ -1,0 +1,307 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Typed computed values produced by the static syntax engine.
+
+use std::hash::{Hash, Hasher};
+
+use crate::computed::bg_filters::{BgImage, GradientStop};
+use crate::computed::serialize::{fmt_lp, fmt_num, fmt_opt_color, fmt_px};
+use crate::computed::types::{FieldOps, LengthPct, Rgba8};
+use crate::computed::StylePool;
+
+/// Separator between items of a list value.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Sep {
+    Space,
+    Comma,
+    Slash,
+}
+
+/// One computed value of an `Ext` longhand property.
+#[derive(Clone, Debug)]
+pub enum ExtValue {
+    Keyword(&'static str),
+    Ident(Box<str>),
+    Str(Box<str>),
+    Url(Box<str>),
+    Integer(i32),
+    Number(f32),
+    Percent(f32),
+    Px(f32),
+    LengthPct(LengthPct),
+    Angle(f32),
+    Time(f32),
+    Color(Option<Rgba8>),
+    Image(Box<BgImage>),
+    List {
+        sep: Sep,
+        items: Box<[ExtValue]>,
+    },
+    Func {
+        name: &'static str,
+        args: Box<ExtValue>,
+    },
+}
+
+impl PartialEq for ExtValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Keyword(a), Self::Keyword(b)) => a == b,
+            (Self::Ident(a), Self::Ident(b)) | (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::Url(a), Self::Url(b)) => a == b,
+            (Self::Integer(a), Self::Integer(b)) => a == b,
+            (Self::Number(a), Self::Number(b))
+            | (Self::Percent(a), Self::Percent(b))
+            | (Self::Px(a), Self::Px(b))
+            | (Self::Angle(a), Self::Angle(b))
+            | (Self::Time(a), Self::Time(b)) => a == b,
+            (Self::LengthPct(a), Self::LengthPct(b)) => a == b,
+            (Self::Color(a), Self::Color(b)) => a == b,
+            (Self::Image(a), Self::Image(b)) => a == b,
+            (
+                Self::List {
+                    sep: asep,
+                    items: a,
+                },
+                Self::List {
+                    sep: bsep,
+                    items: b,
+                },
+            ) => asep == bsep && a == b,
+            (Self::Func { name: an, args: aa }, Self::Func { name: bn, args: ba }) => {
+                an == bn && aa == ba
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ExtValue {}
+
+impl Hash for ExtValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Keyword(value) => value.hash(state),
+            Self::Ident(value) | Self::Str(value) | Self::Url(value) => value.hash(state),
+            Self::Integer(value) => value.hash(state),
+            Self::Number(value)
+            | Self::Percent(value)
+            | Self::Px(value)
+            | Self::Angle(value)
+            | Self::Time(value) => value.hash_field(state),
+            Self::LengthPct(value) => value.hash_field(state),
+            Self::Color(value) => value.hash(state),
+            Self::Image(value) => value.as_ref().hash_field(state),
+            Self::List { sep, items } => {
+                sep.hash(state);
+                items.hash(state);
+            }
+            Self::Func { name, args } => {
+                name.hash(state);
+                args.hash(state);
+            }
+        }
+    }
+}
+
+fn hex_escape(byte: u8, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('\\');
+    if byte > 0x0F {
+        out.push(HEX[(byte >> 4) as usize] as char);
+    }
+    out.push(HEX[(byte & 0x0F) as usize] as char);
+    out.push(' ');
+}
+
+fn serialize_name(value: &str, out: &mut String) {
+    let mut chunk_start = 0;
+    for (index, byte) in value.bytes().enumerate() {
+        let escaped = match byte {
+            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'-' => continue,
+            0 => Some("\u{FFFD}"),
+            b if !b.is_ascii() => continue,
+            _ => None,
+        };
+        out.push_str(&value[chunk_start..index]);
+        if let Some(text) = escaped {
+            out.push_str(text);
+        } else if (0x01..=0x1F).contains(&byte) || byte == 0x7F {
+            hex_escape(byte, out);
+        } else {
+            out.push('\\');
+            out.push(byte as char);
+        }
+        chunk_start = index + 1;
+    }
+    out.push_str(&value[chunk_start..]);
+}
+
+/// Write a CSS identifier, matching cssparser's `serialize_identifier`.
+fn serialize_identifier(value: &str, out: &mut String) {
+    if value.is_empty() {
+        return;
+    }
+    if let Some(rest) = value.strip_prefix("--") {
+        out.push_str("--");
+        serialize_name(rest, out);
+        return;
+    }
+    if value == "-" {
+        out.push_str("\\-");
+        return;
+    }
+    let mut rest = value;
+    if let Some(after) = rest.strip_prefix('-') {
+        out.push('-');
+        rest = after;
+    }
+    if let Some(digit @ b'0'..=b'9') = rest.as_bytes().first().copied() {
+        hex_escape(digit, out);
+        rest = &rest[1..];
+    }
+    serialize_name(rest, out);
+}
+
+/// Write a double-quoted CSS string, matching cssparser's `serialize_string`.
+fn serialize_string(value: &str, out: &mut String) {
+    out.push('"');
+    let mut chunk_start = 0;
+    for (index, byte) in value.bytes().enumerate() {
+        let escaped = match byte {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0 => Some("\u{FFFD}"),
+            0x01..=0x1F | 0x7F => None,
+            _ => continue,
+        };
+        out.push_str(&value[chunk_start..index]);
+        match escaped {
+            Some(text) => out.push_str(text),
+            None => hex_escape(byte, out),
+        }
+        chunk_start = index + 1;
+    }
+    out.push_str(&value[chunk_start..]);
+    out.push('"');
+}
+
+fn write_gradient_prefix(kind: &str, repeating: bool, out: &mut String) {
+    if repeating {
+        out.push_str("repeating-");
+    }
+    out.push_str(kind);
+    out.push_str("-gradient(");
+}
+
+fn write_stops(stops: &[GradientStop], pool: &StylePool, out: &mut String) {
+    for (index, stop) in stops.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&fmt_opt_color(stop.color));
+        if let Some(position) = stop.position {
+            out.push(' ');
+            out.push_str(&fmt_lp(pool, position));
+        }
+    }
+}
+
+fn write_image(image: &BgImage, pool: &StylePool, out: &mut String) {
+    match image {
+        BgImage::None => out.push_str("none"),
+        BgImage::Url(url) => {
+            out.push_str("url(");
+            serialize_string(url, out);
+            out.push(')');
+        }
+        BgImage::LinearGradient {
+            angle_deg,
+            stops,
+            repeating,
+        } => {
+            write_gradient_prefix("linear", *repeating, out);
+            if *angle_deg != 180.0 {
+                out.push_str(&fmt_num(*angle_deg));
+                out.push_str("deg, ");
+            }
+            write_stops(stops, pool, out);
+            out.push(')');
+        }
+        BgImage::RadialGradient { stops, repeating } => {
+            write_gradient_prefix("radial", *repeating, out);
+            write_stops(stops, pool, out);
+            out.push(')');
+        }
+        BgImage::ConicGradient {
+            from_deg,
+            stops,
+            repeating,
+        } => {
+            write_gradient_prefix("conic", *repeating, out);
+            if *from_deg != 0.0 {
+                out.push_str("from ");
+                out.push_str(&fmt_num(*from_deg));
+                out.push_str("deg, ");
+            }
+            write_stops(stops, pool, out);
+            out.push(')');
+        }
+    }
+}
+
+impl ExtValue {
+    /// Write the computed text, matching Stylo's `ToCss` output.
+    pub fn write(&self, pool: &StylePool, out: &mut String) {
+        match self {
+            Self::Keyword(value) => out.push_str(value),
+            Self::Ident(value) => serialize_identifier(value, out),
+            Self::Str(value) => serialize_string(value, out),
+            Self::Url(value) => {
+                out.push_str("url(");
+                serialize_string(value, out);
+                out.push(')');
+            }
+            Self::Integer(value) => out.push_str(&value.to_string()),
+            Self::Number(value) => out.push_str(&fmt_num(*value)),
+            Self::Percent(value) => {
+                out.push_str(&fmt_num(*value));
+                out.push('%');
+            }
+            Self::Px(value) => out.push_str(&fmt_px(*value)),
+            Self::LengthPct(value) => out.push_str(&fmt_lp(pool, *value)),
+            Self::Angle(value) => {
+                out.push_str(&fmt_num(*value));
+                out.push_str("deg");
+            }
+            Self::Time(value) => {
+                out.push_str(&fmt_num(*value));
+                out.push('s');
+            }
+            Self::Color(value) => out.push_str(&fmt_opt_color(*value)),
+            Self::Image(image) => write_image(image, pool, out),
+            Self::List { sep, items } => {
+                let sep = match sep {
+                    Sep::Space => " ",
+                    Sep::Comma => ", ",
+                    Sep::Slash => " / ",
+                };
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(sep);
+                    }
+                    item.write(pool, out);
+                }
+            }
+            Self::Func { name, args } => {
+                out.push_str(name);
+                out.push('(');
+                args.write(pool, out);
+                out.push(')');
+            }
+        }
+    }
+}

@@ -12,13 +12,15 @@ use rustc_hash::{FxHashMap, FxHasher};
 
 use crate::atom::{AtomId, AtomTable};
 use crate::limits::{MAX_EXPANDED_TEXT_PER_PASS, MAX_VAR_PRODUCED_PER_PASS};
+use crate::properties::ext::ExtValue;
+use crate::properties::{property_meta, PropertyId};
 use crate::values::calc::CalcNode;
 
 pub mod bg_filters;
 pub mod grid;
-mod serialize;
+pub(crate) mod serialize;
 pub mod shadows_transforms;
-mod types;
+pub(crate) mod types;
 
 pub use types::*;
 
@@ -56,7 +58,7 @@ pool_index!(
     RareLayoutId,
     PaintStyleId,
     CustomPropsId,
-    CssomExtraId,
+    ExtId,
     FontFamilyId,
     GridStyleId,
     EffectsStyleId,
@@ -292,6 +294,13 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
         }
     }
 
+    fn with_initial_lazy(initial: T) -> Self {
+        Self {
+            inner: Interner::with_initial_lazy(initial),
+            inherited: vec![Id::from_index(0)],
+        }
+    }
+
     fn intern<F: Fn(T) -> T>(&mut self, value: T, project: F) -> Id {
         self.inner.ensure_slots();
         let hash = hash_item(&value);
@@ -341,13 +350,24 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
     }
 }
 
-static INITIAL_CSSOM_EXTRA: OnceLock<CssomExtra> = OnceLock::new();
+static INITIAL_EXT: OnceLock<ExtStyle> = OnceLock::new();
 static INITIAL_GRID: OnceLock<grid::GridStyle> = OnceLock::new();
 static INITIAL_EFFECTS: OnceLock<EffectsStyle> = OnceLock::new();
 const INITIAL_FONT_FAMILY: &[String] = &[];
 
-fn initial_cssom_extra() -> &'static CssomExtra {
-    INITIAL_CSSOM_EXTRA.get_or_init(CssomExtra::default)
+fn initial_ext() -> &'static ExtStyle {
+    INITIAL_EXT.get_or_init(ExtStyle::default)
+}
+
+fn ext_inherited_projection(style: ExtStyle) -> ExtStyle {
+    if style.0.iter().all(|(id, _)| property_meta(*id).inherited) {
+        return style;
+    }
+    let rows: Vec<_> = Vec::from(style.0)
+        .into_iter()
+        .filter(|(id, _)| property_meta(*id).inherited)
+        .collect();
+    ExtStyle(rows.into_boxed_slice())
 }
 
 fn initial_grid() -> &'static grid::GridStyle {
@@ -361,7 +381,7 @@ fn initial_effects() -> &'static EffectsStyle {
 /// Rarely used interners, allocated on first non-initial value.
 #[derive(Clone, Debug)]
 struct ColdPools {
-    cssom_extras: Interner<CssomExtra, CssomExtraId>,
+    exts: InheritedInterner<ExtStyle, ExtId>,
     font_families: Interner<Vec<String>, FontFamilyId>,
     grids: Interner<grid::GridStyle, GridStyleId>,
     effects: Interner<EffectsStyle, EffectsStyleId>,
@@ -371,7 +391,7 @@ struct ColdPools {
 impl ColdPools {
     fn new() -> Self {
         Self {
-            cssom_extras: Interner::with_initial_lazy(initial_cssom_extra().clone()),
+            exts: InheritedInterner::with_initial_lazy(initial_ext().clone()),
             font_families: Interner::with_initial_lazy(Vec::new()),
             grids: Interner::with_initial_lazy(initial_grid().clone()),
             effects: Interner::with_initial_lazy(initial_effects().clone()),
@@ -414,6 +434,7 @@ pub struct StylePool {
     var_produced_limit: usize,
     pub(crate) root_line_height: f32,
     inherited_custom_cache: FxHashMap<CustomPropsId, CustomPropsId>,
+    ext_initials: RefCell<FxHashMap<PropertyId, ExtValue>>,
     cold: Option<Box<ColdPools>>,
     atoms: AtomTable,
 }
@@ -445,6 +466,7 @@ impl StylePool {
             var_produced_limit: MAX_VAR_PRODUCED_PER_PASS,
             root_line_height: 19.2,
             inherited_custom_cache: FxHashMap::default(),
+            ext_initials: RefCell::new(FxHashMap::default()),
             cold: None,
             atoms: AtomTable::new(),
         }
@@ -467,11 +489,28 @@ impl StylePool {
         self.paints.get(id)
     }
 
-    pub fn cssom_extra(&self, id: CssomExtraId) -> &CssomExtra {
+    pub fn ext_style(&self, id: ExtId) -> &ExtStyle {
         match &self.cold {
-            Some(cold) => cold.cssom_extras.get(id),
-            None => initial_cssom_extra(),
+            Some(cold) => cold.exts.get(id),
+            None => initial_ext(),
         }
+    }
+
+    pub fn ext_value(&self, id: ExtId, prop: PropertyId) -> Option<&ExtValue> {
+        let style = self.ext_style(id);
+        style
+            .0
+            .binary_search_by_key(&prop, |(id, _)| *id)
+            .ok()
+            .map(|index| &style.0[index].1)
+    }
+
+    pub(crate) fn ext_initial_cached(&self, id: PropertyId) -> Option<ExtValue> {
+        self.ext_initials.borrow().get(&id).cloned()
+    }
+
+    pub(crate) fn cache_ext_initial(&self, id: PropertyId, value: ExtValue) {
+        self.ext_initials.borrow_mut().insert(id, value);
     }
 
     pub fn font_families(&self, id: FontFamilyId) -> &[String] {
@@ -522,11 +561,13 @@ impl StylePool {
         self.paints.intern(paint.canonical(), project)
     }
 
-    pub fn intern_cssom_extra(&mut self, extra: CssomExtra) -> CssomExtraId {
-        if self.cold.is_none() && extra == *initial_cssom_extra() {
-            return CssomExtraId(0);
+    pub fn intern_ext(&mut self, style: ExtStyle) -> ExtId {
+        if style.0.is_empty() {
+            return ExtId(0);
         }
-        self.cold_pools().cssom_extras.intern(extra)
+        self.cold_pools()
+            .exts
+            .intern(style, ext_inherited_projection)
     }
 
     pub fn intern_font_families(&mut self, names: Vec<String>) -> FontFamilyId {
@@ -580,6 +621,10 @@ impl StylePool {
         self.atoms.get(name)
     }
 
+    pub fn atom_text(&self, id: AtomId) -> &str {
+        self.atoms.resolve(id)
+    }
+
     pub fn intern_atom(&mut self, name: &str) -> AtomId {
         self.atoms.intern(name)
     }
@@ -599,7 +644,7 @@ impl StylePool {
         self.custom_prop_cache.shrink_to_fit();
         self.inherited_custom_cache.clear();
         if let Some(cold) = &mut self.cold {
-            cold.cssom_extras.release_lookup();
+            cold.exts.release_lookup();
             cold.font_families.release_lookup();
             cold.grids.release_lookup();
             cold.effects.release_lookup();
@@ -900,7 +945,10 @@ impl StylePool {
         out.flags = kept | (types::INITIAL_FLAGS & !types::INHERITED_FLAGS);
         out.rare_layout = self.rares.inherited_id(out.rare_layout);
         out.paint = self.paints.inherited_id(out.paint);
-        out.cssom_extra = CssomExtraId(0);
+        out.ext = match &self.cold {
+            Some(cold) if out.ext.0 != 0 => cold.exts.inherited_id(out.ext),
+            _ => ExtId(0),
+        };
         out
     }
 }
@@ -933,7 +981,7 @@ mod tests {
         assert_eq!(paint.background_color, Rgba8::TRANSPARENT);
         assert_eq!(paint.opacity, 1.0);
         assert_eq!(paint.visibility, Visibility::Visible);
-        assert_eq!(pool.cssom_extra(CssomExtraId(0)), &CssomExtra::default());
+        assert_eq!(pool.ext_style(ExtId(0)), &ExtStyle::default());
         assert!(pool.font_families(FontFamilyId(0)).is_empty());
     }
 
@@ -1007,14 +1055,11 @@ mod tests {
             pool.intern_font_families(fonts.clone()),
             pool.intern_font_families(fonts)
         );
-        let extra = CssomExtra {
-            cursor: Some("pointer".to_owned()),
-            ..CssomExtra::default()
-        };
-        assert_eq!(
-            pool.intern_cssom_extra(extra.clone()),
-            pool.intern_cssom_extra(extra)
-        );
+        let ext = ExtStyle(Box::new([(
+            PropertyId::Isolation,
+            ExtValue::Keyword("isolate"),
+        )]));
+        assert_eq!(pool.intern_ext(ext.clone()), pool.intern_ext(ext));
         let grid = grid::GridStyle::default();
         assert_eq!(pool.intern_grid(grid.clone()), pool.intern_grid(grid));
         let effects_id = pool.intern_effects(effects_with_blur(-0.0));
@@ -1379,10 +1424,7 @@ mod tests {
     #[test]
     fn cold_pools_defer_hash_tables_until_non_initial_values() {
         let mut pool = StylePool::new();
-        assert_eq!(
-            pool.intern_cssom_extra(CssomExtra::default()),
-            CssomExtraId(0)
-        );
+        assert_eq!(pool.intern_ext(ExtStyle::default()), ExtId(0));
         assert!(pool.cold.is_none());
         let fonts = pool.intern_font_families(vec!["Arial".to_owned()]);
         assert_ne!(fonts, FontFamilyId(0));
@@ -1391,7 +1433,7 @@ mod tests {
         };
         assert!(cold.grids.slots.is_empty());
         assert!(cold.effects.slots.is_empty());
-        assert!(cold.cssom_extras.slots.is_empty());
+        assert!(cold.exts.inner.slots.is_empty());
         assert!(!cold.font_families.slots.is_empty());
         assert_eq!(pool.font_families(fonts), ["Arial".to_owned()].as_slice());
     }
@@ -1411,11 +1453,11 @@ mod tests {
             ..PaintStyle::default()
         };
         let paint_id = pool.intern_paint(paint);
-        let extra = CssomExtra {
-            cursor: Some("pointer".to_owned()),
-            ..CssomExtra::default()
-        };
-        let extra_id = pool.intern_cssom_extra(extra.clone());
+        let ext = ExtStyle(Box::new([(
+            PropertyId::Isolation,
+            ExtValue::Keyword("isolate"),
+        )]));
+        let ext_id = pool.intern_ext(ext.clone());
         let fonts = vec!["Arial".to_owned()];
         let fonts_id = pool.intern_font_families(fonts.clone());
         let grid = grid::GridStyle::default();
@@ -1427,14 +1469,14 @@ mod tests {
         boxed.custom_props = custom;
         boxed.rare_layout = rare_id;
         boxed.paint = paint_id;
-        boxed.cssom_extra = extra_id;
+        boxed.ext = ext_id;
         let box_id = pool.intern_box(boxed);
         pool.release_lookup_tables();
         assert!(pool.custom_prop_cache.is_empty());
         assert_eq!(pool.get(box_id).display, DisplayMode::Block);
         assert_eq!(pool.rare_layout(rare_id).padding, [LengthPct::Px(3.0); 4]);
         assert_eq!(pool.paint(paint_id).color, Rgba8::rgba(1, 2, 3, 255));
-        assert_eq!(pool.cssom_extra(extra_id), &extra);
+        assert_eq!(pool.ext_style(ext_id), &ext);
         assert_eq!(pool.font_families(fonts_id), &fonts[..]);
         assert_eq!(pool.grid(grid_id), &grid);
         assert_eq!(pool.effects(effects_id), &effects);
@@ -1448,7 +1490,7 @@ mod tests {
         assert_eq!(pool.intern_box(boxed), box_id);
         assert_eq!(pool.intern_rare_layout(rare), rare_id);
         assert_eq!(pool.intern_paint(paint), paint_id);
-        assert_eq!(pool.intern_cssom_extra(extra), extra_id);
+        assert_eq!(pool.intern_ext(ext), ext_id);
         assert_eq!(pool.intern_font_families(fonts), fonts_id);
         assert_eq!(pool.intern_grid(grid.clone()), grid_id);
         assert_eq!(pool.intern_effects(effects.clone()), effects_id);

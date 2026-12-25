@@ -128,12 +128,18 @@ pub fn diff_document(doc: &Document, ad: &WaveDomAdapter, st: &DocumentStyles) -
         let e = st.pool.effects(p.effects);
         let path = element_path(doc, node);
         c.elements += 1;
-        compare_element(&mut c, &path, &cv, &Sand(b, r, p, g, e, &st.pool));
+        compare_element(&mut c, &path, &cv, &Sand(b, r, p, g, e, &st.pool), sid);
     }
     c.finish()
 }
 
-fn compare_element(c: &mut Collector, p: &str, cv: &ComputedValues, s: &Sand) {
+fn compare_element(
+    c: &mut Collector,
+    p: &str,
+    cv: &ComputedValues,
+    s: &Sand,
+    sid: sand::computed::StyleId,
+) {
     let w = extract_box_style(cv);
     let default_rare = RareBoxStyle::default();
     let wr = w.rare.as_deref().unwrap_or(&default_rare);
@@ -199,6 +205,14 @@ fn compare_element(c: &mut Collector, p: &str, cv: &ComputedValues, s: &Sand) {
     compare_paint(c, p, cv, pt);
     compare_grid(c, p, &w, s);
     compare_effects(c, p, cv, s);
+    for family in sand::properties::ext::FAMILIES {
+        for row in *family {
+            let name = sand::properties::property_meta(row.id).name;
+            let expected = crate::coverage::stylo_property_value(cv, name).unwrap_or_default();
+            let actual = s.5.serialize_property(sid, name).unwrap_or_default();
+            txt(c, name, p, &expected, &actual);
+        }
+    }
 }
 
 fn compare_sizing(c: &mut Collector, p: &str, w: &BoxStyle, s: &Sand) {

@@ -187,10 +187,14 @@ fn compare_one(
         let (left, right) = (lp.effects(lpt.effects), rp.effects(rpt.effects));
         return Err(format!("effects: {left:?} != {right:?}"));
     }
-    let left = lp.cssom_extra(lb.cssom_extra);
-    let right = rp.cssom_extra(rb.cssom_extra);
+    let (left, right) = (lp.ext_style(lb.ext), rp.ext_style(rb.ext));
     if left != right {
-        return Err(format!("cssom_extra: {left:?} != {right:?}"));
+        return Err(format!("ext: {left:?} != {right:?}"));
+    }
+    let left = lp.serialize_property(ls, "content");
+    let right = rp.serialize_property(rs, "content");
+    if left != right {
+        return Err(format!("content: {left:?} != {right:?}"));
     }
     let left = lp.font_families(lb.font_family);
     let right = rp.font_families(rb.font_family);

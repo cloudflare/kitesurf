@@ -3558,8 +3558,8 @@ mod tests {
         assert_eq!(color_of(&styles, btn), Rgba8::BLACK);
         let color = styles.pool.paint(boxed.paint).color;
         assert_eq!(color, Rgba8::rgba(255, 0, 0, 255));
-        let extra = styles.pool.cssom_extra(boxed.cssom_extra);
-        assert_eq!(extra.content.as_deref(), Some("\"hi\""));
+        let rare = styles.pool.rare_layout(boxed.rare_layout);
+        assert_eq!(styles.pool.atom_text(rare.content), "\"hi\"");
         assert_ne!(styles.style_for(btn.as_usize()), before);
         assert!(styles
             .pseudo_style_for(btn.as_usize(), PseudoElement::After)
@@ -3962,8 +3962,8 @@ mod tests {
         let boxed = *styles.pool.get(before);
         let color = styles.pool.paint(boxed.paint).color;
         assert_eq!(color, Rgba8::rgba(0, 255, 0, 255));
-        let extra = styles.pool.cssom_extra(boxed.cssom_extra);
-        assert_eq!(extra.content.as_deref(), Some("\"b\""));
+        let rare = styles.pool.rare_layout(boxed.rare_layout);
+        assert_eq!(styles.pool.atom_text(rare.content), "\"b\"");
     }
 
     #[test]
