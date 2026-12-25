@@ -1259,17 +1259,17 @@
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
           "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock b1710e535e67bf886fd643b7ea6a895530b74ffe2e621761eee4ff5ebbcf26ed",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml 6400c4ded582dcf11b1b38e8e815757cd7b6cdb8c2cf1d21c8ca5434714336c7",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 3724c3a70d4742db46385e6bd1c1e13946d555111bd511a29466fcd1569c9a07",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml bbaaa35402f65ebc5a8c6af77a3eedb246030f762042e113a03eddb191cf14bb",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 88729d43ad93c5ca292bacc11d8ef87eddc53b8c37552bacfabac474f49d760b",
           "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock 6770d66d6c8bf90b5a795825810b0dead7e7b1cb015d83e1cf015b0fb666e663",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 32f41670c89c40c7607beb8fcf274cbb729b1126b5c6c2447b161763ffb7f34f",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 3724c3a70d4742db46385e6bd1c1e13946d555111bd511a29466fcd1569c9a07",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml f129abdb15483c2871fbc4b8868756c0406e11a9d21992f81e86910dd8373fbf",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 88729d43ad93c5ca292bacc11d8ef87eddc53b8c37552bacfabac474f49d760b",
           "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock 43383a4f96176ff53fb001409714432f0c9135b2b882c6a5828fb1c1d8cea56e",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml e3f0b91d1c0d95244b4047c018174671a7b8c548bd71cfe57f60190037d7ef96",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 3724c3a70d4742db46385e6bd1c1e13946d555111bd511a29466fcd1569c9a07",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml a269d98e8ee9d65f866480fc0ca13e4c3211292977186d9ef1bf7261f19f2694",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 88729d43ad93c5ca292bacc11d8ef87eddc53b8c37552bacfabac474f49d760b",
           "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.lock 5a4e36fa078bf5950b11540e62e6e73e58706156ba23b1442e8d9513eb3a9d78",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.toml 14d8b33d63c65b849b96664f4362210158294e6b80137ec8a57f1a5d755c6e41",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//patched.json 3724c3a70d4742db46385e6bd1c1e13946d555111bd511a29466fcd1569c9a07",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.toml 6b0198083196b1b96b331b0681eef4c131ad6b77a5c4fdc11efae07ed93d131b",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//patched.json 88729d43ad93c5ca292bacc11d8ef87eddc53b8c37552bacfabac474f49d760b",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.lock 700ce60a085805e81be18248290fa55c12fd753835006ab68256b8f397261384",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.toml 6982e34060f201166856e8294a4c4a42cd957eb79df82f72f536b5318e6244b8",
           "FILE:@@//packages/kitesurf-cli/Cargo.lock 152fed308b4920eadd2828ba02d0dda6109d0a733cba973a78a25394334fd143",
@@ -3086,7 +3086,8 @@
               "patches": [
                 "@@//scripts:patches/html5ever-0.40.1/0001-Add-wasm32-SIMD128-data-state-scan-and-fast-path-tag.patch",
                 "@@//scripts:patches/html5ever-0.40.1/0002-Add-wasm32-SIMD128-fast-path-for-Rawtext-and-ScriptD.patch",
-                "@@//scripts:patches/html5ever-0.40.1/0003-Expand-fast-tag-and-quoted-attribute-entity-paths.patch"
+                "@@//scripts:patches/html5ever-0.40.1/0003-Expand-fast-tag-and-quoted-attribute-entity-paths.patch",
+                "@@//scripts:patches/html5ever-0.40.1/0004-Trim-per-tag-dispatch-and-short-scan-cost-in-the-fas.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130",
@@ -4683,7 +4684,8 @@
                 "@@//scripts:patches/selectors-0.43.0/0002-Fast-path-simple-selector-qualified-name-and-combina.patch",
                 "@@//scripts:patches/selectors-0.43.0/0003-Optimize-leftmost-selector-matching-and-has-anchor-r.patch",
                 "@@//scripts:patches/selectors-0.43.0/0004-Outline-complex-selector-debug-logging.patch",
-                "@@//scripts:patches/selectors-0.43.0/0005-Outline-cold-simple-selector-arms.patch"
+                "@@//scripts:patches/selectors-0.43.0/0005-Outline-cold-simple-selector-arms.patch",
+                "@@//scripts:patches/selectors-0.43.0/0006-Build-the-compound-matching-context-only-in-the-slow.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3",
@@ -4976,7 +4978,8 @@
               ],
               "patches": [
                 "@@//scripts:patches/string_cache-0.11.0/0001-Add-Atom-hash_str-and-precomputed_hash_str-without-d.patch",
-                "@@//scripts:patches/string_cache-0.11.0/0002-Use-single-threaded-dynamic-bucket-table-and-word-si.patch"
+                "@@//scripts:patches/string_cache-0.11.0/0002-Use-single-threaded-dynamic-bucket-table-and-word-si.patch",
+                "@@//scripts:patches/string_cache-0.11.0/0003-Inline-the-static-atom-tag-check-in-Atom-drop.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6",
@@ -5152,7 +5155,8 @@
                 "@@//scripts:patches/stylo-0.25.0/0077-Keep-style-sharing-miss-logging-out-of-the-probe.patch",
                 "@@//scripts:patches/stylo-0.25.0/0078-Inline-Rule-to_applicable_declaration_block.patch",
                 "@@//scripts:patches/stylo-0.25.0/0079-Let-revalidation-selector-matching-inline-after-bloo.patch",
-                "@@//scripts:patches/stylo-0.25.0/0080-Read-rule-hash-target-state-and-names-once-per-eleme.patch"
+                "@@//scripts:patches/stylo-0.25.0/0080-Read-rule-hash-target-state-and-names-once-per-eleme.patch",
+                "@@//scripts:patches/stylo-0.25.0/0081-Keep-up-to-three-relevant-attributes-inline-and-shar.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "3b42955722cdfe8a394830450cb4087403e9e2fa00ec6148f8de599d56499fb3",
@@ -5968,7 +5972,8 @@
                 "@@//scripts:patches/vello_cpu-0.5.0/0006-Rasterize-layer-clip_path-in-parent-viewport-before-.patch",
                 "@@//scripts:patches/vello_cpu-0.5.0/0007-Rasterize-backdrop-filters-before-their-enclosing-fi.patch",
                 "@@//scripts:patches/vello_cpu-0.5.0/0008-Clamp-a-backdrop-filter-pixmap-to-the-element-s-bord.patch",
-                "@@//scripts:patches/vello_cpu-0.5.0/0009-Optimize-vello_cpu-filters-fine-kernels-image-painters-and-raster-dispatch.patch"
+                "@@//scripts:patches/vello_cpu-0.5.0/0009-Optimize-vello_cpu-filters-fine-kernels-image-painters-and-raster-dispatch.patch",
+                "@@//scripts:patches/vello_cpu-0.5.0/0010-Probe-the-glyph-mask-cache-once-per-cached-glyph.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
@@ -8269,7 +8274,8 @@
                 "@@//scripts:patches/vello_cpu-0.5.0/0006-Rasterize-layer-clip_path-in-parent-viewport-before-.patch",
                 "@@//scripts:patches/vello_cpu-0.5.0/0007-Rasterize-backdrop-filters-before-their-enclosing-fi.patch",
                 "@@//scripts:patches/vello_cpu-0.5.0/0008-Clamp-a-backdrop-filter-pixmap-to-the-element-s-bord.patch",
-                "@@//scripts:patches/vello_cpu-0.5.0/0009-Optimize-vello_cpu-filters-fine-kernels-image-painters-and-raster-dispatch.patch"
+                "@@//scripts:patches/vello_cpu-0.5.0/0009-Optimize-vello_cpu-filters-fine-kernels-image-painters-and-raster-dispatch.patch",
+                "@@//scripts:patches/vello_cpu-0.5.0/0010-Probe-the-glyph-mask-cache-once-per-cached-glyph.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
@@ -9605,7 +9611,8 @@
                 "@@//scripts:patches/vello_cpu-0.5.0/0006-Rasterize-layer-clip_path-in-parent-viewport-before-.patch",
                 "@@//scripts:patches/vello_cpu-0.5.0/0007-Rasterize-backdrop-filters-before-their-enclosing-fi.patch",
                 "@@//scripts:patches/vello_cpu-0.5.0/0008-Clamp-a-backdrop-filter-pixmap-to-the-element-s-bord.patch",
-                "@@//scripts:patches/vello_cpu-0.5.0/0009-Optimize-vello_cpu-filters-fine-kernels-image-painters-and-raster-dispatch.patch"
+                "@@//scripts:patches/vello_cpu-0.5.0/0009-Optimize-vello_cpu-filters-fine-kernels-image-painters-and-raster-dispatch.patch",
+                "@@//scripts:patches/vello_cpu-0.5.0/0010-Probe-the-glyph-mask-cache-once-per-cached-glyph.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "4ae9fbd409e3130cedb84ba0ffbd473e41d2031698520faa053bcafd2bfe4fe5",
