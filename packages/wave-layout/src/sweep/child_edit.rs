@@ -4,6 +4,7 @@
 
 //! Relayout of a block whose child list or style changed, then one splice into the records.
 
+use smallvec::SmallVec;
 use style::selector_parser::PseudoElement;
 use wave_dom::child_changes::ChildPlace;
 use wave_dom::flat_tree::flat_parent;
@@ -101,7 +102,7 @@ fn float_reaches(records: &Records, root: u32, child_top: f32) -> bool {
 const MAX_LIFT_SPAN: u32 = 4096;
 
 fn common_root(records: &Records, roots: &[u32]) -> Result<u32, &'static str> {
-    let mut chain = Vec::new();
+    let mut chain: SmallVec<[u32; 32]> = SmallVec::new();
     let mut current = *roots.first().ok_or("multi")?;
     loop {
         chain.push(current);
@@ -144,7 +145,7 @@ fn run<'a>(
     marks: &Marks,
     layout: OldLayout<'a>,
 ) -> Result<(), &'static str> {
-    let mut layout_roots = Vec::new();
+    let mut layout_roots: SmallVec<[u32; 8]> = SmallVec::new();
     let mut detached = false;
     for &candidate in &marks.roots {
         let byte = marks.bytes.get(candidate as usize).copied().unwrap_or(0);
@@ -202,30 +203,48 @@ fn run<'a>(
     Err("levels")
 }
 
+/// Check one marked record. `seen` counts the marks on the root, so more than one refuses.
+fn check_mark(
+    records: &Records,
+    root: u32,
+    end: u32,
+    at: u32,
+    byte: u8,
+    seen: &mut u32,
+) -> Result<(), &'static str> {
+    if byte & !(DIRTY | TEXT | CHILDREN | BELOW) != 0 {
+        return Err("marksBits");
+    }
+    if byte & (DIRTY | TEXT | CHILDREN) == 0 {
+        return Ok(());
+    }
+    if at == root {
+        *seen += 1;
+    } else if at < root || at >= end {
+        let leaf = records
+            .blocks
+            .get(at)
+            .is_some_and(|b| b.flags & RECORD_POSITIONED != 0 && b.end == at + 1);
+        if byte != DIRTY || !leaf {
+            return Err("marksNonRoot");
+        }
+    }
+    Ok(())
+}
+
 fn check(records: &Records, marks: &Marks, root: u32) -> Result<(), &'static str> {
     if marks.counters {
         return Err("counters");
     }
     let end = records.blocks.get(root).ok_or("records")?.end;
     let mut seen = 0u32;
-    for (index, &byte) in marks.bytes.iter().enumerate() {
-        if byte & !(DIRTY | TEXT | CHILDREN | BELOW) != 0 {
-            return Err("marksBits");
+    if marks.spread() {
+        for (index, &byte) in marks.bytes.iter().enumerate() {
+            check_mark(records, root, end, index as u32, byte, &mut seen)?;
         }
-        if byte & (DIRTY | TEXT | CHILDREN) == 0 {
-            continue;
-        }
-        let at = index as u32;
-        if at == root {
-            seen += 1;
-        } else if at < root || at >= end {
-            let leaf = records
-                .blocks
-                .get(at)
-                .is_some_and(|b| b.flags & RECORD_POSITIONED != 0 && b.end == at + 1);
-            if byte != DIRTY || !leaf {
-                return Err("marksNonRoot");
-            }
+    } else {
+        for (at, byte) in marks.marked_records() {
+            check_mark(records, root, end, at, byte, &mut seen)?;
         }
     }
     if seen > 1 {
@@ -725,6 +744,14 @@ fn strip_outside_positioned(local: &mut Records, outside: &[NodeId]) -> Result<(
     Ok(())
 }
 
+/// Whether a mark outside the root's own child list leaves the root's runs alone.
+fn mark_is_quiet(root: u32, end: u32, index: u32, byte: u8) -> bool {
+    if index == root {
+        return byte & DIRTY == 0;
+    }
+    index <= root || index >= end || byte & (DIRTY | TEXT | CHILDREN) == 0
+}
+
 fn list_place(
     doc: &Document,
     styles: &mut Styles<'_>,
@@ -732,15 +759,21 @@ fn list_place(
     root: u32,
     block: &BlockRecord,
 ) -> Result<ChildPlace, &'static str> {
-    let bytes = marks
-        .bytes
-        .get(root as usize..block.end as usize)
-        .unwrap_or(&[]);
-    let rest = bytes.get(1..).unwrap_or(&[]);
-    let quiet = bytes.first().is_none_or(|&byte| byte & DIRTY == 0)
-        && rest
-            .iter()
-            .all(|&byte| byte & (DIRTY | TEXT | CHILDREN) == 0);
+    let quiet = if marks.spread() {
+        let bytes = marks
+            .bytes
+            .get(root as usize..block.end as usize)
+            .unwrap_or(&[]);
+        let rest = bytes.get(1..).unwrap_or(&[]);
+        bytes.first().is_none_or(|&byte| byte & DIRTY == 0)
+            && rest
+                .iter()
+                .all(|&byte| byte & (DIRTY | TEXT | CHILDREN) == 0)
+    } else {
+        marks
+            .marked_records()
+            .all(|(index, byte)| mark_is_quiet(root, block.end, index, byte))
+    };
     if !quiet {
         return Err("marks");
     }

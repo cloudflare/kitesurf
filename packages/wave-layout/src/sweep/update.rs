@@ -5,6 +5,7 @@
 //! Rule 2 of reuse after an edit, for paragraphs: lay out the changed runs with the stored
 //! inputs and stop when every output is equal.
 
+use smallvec::SmallVec;
 use style::selector_parser::PseudoElement;
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
@@ -100,8 +101,8 @@ pub(super) const KNOWN: u32 = RECORD_ISLAND
     | RECORD_BEFORE
     | RECORD_AFTER;
 
-pub(super) fn chain_ids(records: &Records, root: u32) -> Result<Vec<u32>, &'static str> {
-    let mut chain = Vec::new();
+pub(super) fn chain_ids(records: &Records, root: u32) -> Result<SmallVec<[u32; 32]>, &'static str> {
+    let mut chain = SmallVec::new();
     let mut current = root;
     loop {
         chain.push(current);
@@ -661,41 +662,59 @@ fn paragraph_is_all(records: &Records, root: u32) -> Result<bool, &'static str> 
     }
 }
 
+/// Check one marked record. `roots_seen` counts the roots whose marks the update handles.
+fn check_mark(
+    records: &Records,
+    marks: &Marks,
+    index: u32,
+    byte: u8,
+    roots_seen: &mut u32,
+) -> Result<(), &'static str> {
+    if byte & !(DIRTY | TEXT | CHILDREN | BELOW) != 0 {
+        return Err("marksBits");
+    }
+    if byte & (DIRTY | TEXT | CHILDREN) == 0 {
+        return Ok(());
+    }
+    if !marks.roots.contains(&index) {
+        return Err("marksNonRoot");
+    }
+    if byte == TEXT {
+        *roots_seen += 1;
+        return Ok(());
+    }
+    let live = records
+        .blocks
+        .get(index)
+        .is_some_and(|block| block.flags & (RECORD_ISLAND | RECORD_CUT) != 0);
+    if byte == (TEXT | DIRTY) && live {
+        *roots_seen += 1;
+        return Ok(());
+    }
+    if byte & DIRTY != 0 {
+        return Err("marksRootDirty");
+    }
+    if byte & CHILDREN != 0 {
+        return Err("marksRootChildren");
+    }
+    if byte & BELOW != 0 {
+        return Err("marksRootBelow");
+    }
+    Err("marksRootByte")
+}
+
 fn check_marks(records: &Records, marks: &Marks) -> Result<(), &'static str> {
     if marks.counters {
         return Err("counters");
     }
     let mut roots_seen = 0u32;
-    for (index, &byte) in marks.bytes.iter().enumerate() {
-        if byte & !(DIRTY | TEXT | CHILDREN | BELOW) != 0 {
-            return Err("marksBits");
+    if marks.spread() {
+        for (index, &byte) in marks.bytes.iter().enumerate() {
+            check_mark(records, marks, index as u32, byte, &mut roots_seen)?;
         }
-        let is_root = marks.roots.contains(&(index as u32));
-        if byte & (DIRTY | TEXT | CHILDREN) != 0 {
-            if !is_root {
-                return Err("marksNonRoot");
-            }
-            if byte != TEXT {
-                let live = records
-                    .blocks
-                    .get(index as u32)
-                    .is_some_and(|block| block.flags & (RECORD_ISLAND | RECORD_CUT) != 0);
-                if byte == (TEXT | DIRTY) && live {
-                    roots_seen += 1;
-                    continue;
-                }
-                if byte & DIRTY != 0 {
-                    return Err("marksRootDirty");
-                }
-                if byte & CHILDREN != 0 {
-                    return Err("marksRootChildren");
-                }
-                if byte & BELOW != 0 {
-                    return Err("marksRootBelow");
-                }
-                return Err("marksRootByte");
-            }
-            roots_seen += 1;
+    } else {
+        for (index, byte) in marks.marked_records() {
+            check_mark(records, marks, index, byte, &mut roots_seen)?;
         }
     }
     if roots_seen as usize != marks.roots.len() {
@@ -843,7 +862,7 @@ pub(super) fn content_width(
     index: u32,
     block: &super::record::BlockRecord,
 ) -> Result<(f32, Used, bool), &'static str> {
-    let mut chain = Vec::new();
+    let mut chain: SmallVec<[u32; 32]> = SmallVec::new();
     let mut current = index;
     loop {
         chain.push(current);

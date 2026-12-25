@@ -4,7 +4,9 @@
 
 //! Turns the DOM lists that a layout pass gets into dirty marks per block record.
 
-use wave_dom::child_changes::ChildPlace;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use wave_dom::child_changes::{ChildChange, ChildPlace};
 use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Damage, Document, NodeId};
 
@@ -42,9 +44,10 @@ pub struct Marks {
     pub(super) bytes: Vec<u8>,
     pub(super) roots: Vec<u32>,
     pub(super) counters: bool,
+    /// Every record is marked, as a restyle of the whole page marks them. `candidates` is empty.
+    spread: bool,
+    /// The records with a mark, each once, deepest first. A mark never moves off this list.
     candidates: Vec<(u32, NodeId, u32)>,
-    /// Sort keys of (depth, index) that keep the deepest roots first.
-    levels: Vec<u64>,
     chain: Vec<(u32, NodeId)>,
     list_parents: Vec<NodeId>,
 }
@@ -54,10 +57,23 @@ impl Marks {
         self.bytes.clear();
         self.roots.clear();
         self.counters = false;
+        self.spread = false;
         self.candidates.clear();
-        self.levels.clear();
         self.chain.clear();
         self.list_parents.clear();
+    }
+
+    /// Whether the marks cover every record, so `bytes` holds them all.
+    pub(super) fn spread(&self) -> bool {
+        self.spread
+    }
+
+    /// The records that carry a mark, each once. Empty on a local slice of marks, which holds
+    /// only `bytes`, and when `spread` is set.
+    pub(super) fn marked_records(&self) -> impl Iterator<Item = (u32, u8)> + '_ {
+        self.candidates
+            .iter()
+            .filter_map(|&(index, _, _)| self.bytes.get(index as usize).map(|&byte| (index, byte)))
     }
 
     /// The marks of one record range, with local indices and no roots.
@@ -144,15 +160,15 @@ impl Marks {
 
     fn finish(&mut self, doc: &Document, index_of: &impl Fn(NodeId) -> Option<u32>) {
         self.roots.clear();
-        self.levels.clear();
-        for &(index, node, depth) in &self.candidates {
+        // Deepest first, then by record, so a root always comes before the roots below it.
+        self.candidates
+            .sort_unstable_by_key(|&(index, _, depth)| (u32::MAX - depth, index));
+        for at in 0..self.candidates.len() {
+            let (index, node, _) = self.candidates[at];
             if !self.has_marked_ancestor(doc, node, index, index_of) {
-                self.levels
-                    .push((u64::from(u32::MAX - depth) << 32) | u64::from(index));
+                self.roots.push(index);
             }
         }
-        self.levels.sort_unstable();
-        self.roots.extend(self.levels.iter().map(|&key| key as u32));
     }
 }
 
@@ -199,12 +215,75 @@ fn under_added(doc: &Document, node: NodeId, added: &[NodeId]) -> bool {
     false
 }
 
-/// Build the marks for the changes in `doc`, using the old records through `index_of`.
+/// Add `node` and every ancestor the marks walk up through to the nodes an edit names.
+fn add_chain(doc: &Document, node: NodeId, found: &mut FxHashMap<NodeId, Option<u32>>) {
+    let mut current = Some(node);
+    for _ in 0..4096 {
+        let Some(id) = current else {
+            return;
+        };
+        if found.contains_key(&id) {
+            return;
+        }
+        found.insert(id, None);
+        current = flat_parent(doc, id);
+    }
+}
+
+/// The record of every node this edit can name, found in one pass over the live records, so a
+/// deep element does not scan them once per ancestor. A node without a record stays `None`.
+fn resolve_nodes(
+    doc: &Document,
+    records: &Records,
+    dirty: &DirtyNodes<'_>,
+    changes: Option<&[ChildChange]>,
+    emptied: &[NodeId],
+    counters: bool,
+    pieces: &CounterPieces,
+) -> FxHashMap<NodeId, Option<u32>> {
+    let mut found: FxHashMap<NodeId, Option<u32>> = FxHashMap::default();
+    for &node in dirty.nodes() {
+        add_chain(doc, node, &mut found);
+    }
+    for change in changes.into_iter().flatten() {
+        add_chain(doc, change.parent, &mut found);
+    }
+    for &node in emptied {
+        add_chain(doc, node, &mut found);
+    }
+    if counters {
+        for (node, _, _) in pieces.iter() {
+            add_chain(doc, node, &mut found);
+        }
+    }
+    for (index, block) in records.blocks.live() {
+        if let Some(slot) = found.get_mut(&block.node) {
+            if slot.is_none() {
+                *slot = Some(index);
+            }
+        }
+    }
+    found
+}
+
+/// The record of `node`, from the resolved nodes or the caller's lookup.
+fn record_of(
+    found: &FxHashMap<NodeId, Option<u32>>,
+    lookup: &impl Fn(NodeId) -> Option<u32>,
+    node: NodeId,
+) -> Option<u32> {
+    match found.get(&node) {
+        Some(&index) => index,
+        None => lookup(node),
+    }
+}
+
+/// Build the marks for the changes in `doc`, using the old records through `lookup`.
 pub(super) fn build(
     doc: &Document,
     styles: &mut Styles<'_>,
     records: &Records,
-    index_of: impl Fn(NodeId) -> Option<u32>,
+    lookup: impl Fn(NodeId) -> Option<u32>,
     options: u8,
     emptied: Option<&[NodeId]>,
     raw_damage: Damage,
@@ -226,6 +305,7 @@ pub(super) fn build(
     out.counters = changes.is_none() && !is_unknown && damage.contains(Damage::COUNTERS);
     if is_unknown {
         out.bytes.resize(record_count as usize, DIRTY);
+        out.spread = true;
         if record_count > 0 {
             out.roots.push(0);
         }
@@ -245,14 +325,30 @@ pub(super) fn build(
             _ => None,
         })
         .collect();
+    let bulk = dirty.nodes().len() > 4 || changes.is_some() || !emptied.is_empty() || out.counters;
+    let mut found = if bulk {
+        resolve_nodes(
+            doc,
+            records,
+            &dirty,
+            changes,
+            emptied,
+            out.counters,
+            counter_pieces,
+        )
+    } else {
+        FxHashMap::default()
+    };
+    // Decide what to mark first, so an edit that changes nothing scans the records once.
+    let mut pending: SmallVec<[(NodeId, u8); 8]> = SmallVec::new();
     for &node in dirty.nodes() {
         if dirty.is_text(node) {
             if !under_added(doc, node, &added) {
-                out.mark_node(doc, node, TEXT, &index_of);
+                pending.push((node, TEXT));
             }
         } else {
             let style = doc.element(node).and_then(|element| styles.of(element));
-            let changed = match (index_of(node), style) {
+            let changed = match (record_of(&found, &lookup, node), style) {
                 (Some(index), Some(style_id)) => {
                     let hash = styles.get(style_id).hash;
                     let old = records
@@ -265,9 +361,24 @@ pub(super) fn build(
                 (None, _) => !is_child_edit,
             };
             if changed {
-                out.mark_node(doc, node, DIRTY, &index_of);
+                pending.push((node, DIRTY));
             }
         }
+    }
+    if !pending.is_empty() && found.is_empty() {
+        found = resolve_nodes(
+            doc,
+            records,
+            &dirty,
+            changes,
+            emptied,
+            out.counters,
+            counter_pieces,
+        );
+    }
+    let index_of = |node: NodeId| -> Option<u32> { record_of(&found, &lookup, node) };
+    for &(node, mark) in &pending {
+        out.mark_node(doc, node, mark, &index_of);
     }
     if let Some(changes) = changes {
         for change in changes {
