@@ -322,15 +322,9 @@ pub(crate) fn create_class(
     vm.heap.set_header(ctor, &ctor_header);
     let proto_value = Value::from_object(proto_id);
     upvalue::set_closure_home(vm, ctor_value, proto_value);
-    property::define_data_property(
-        vm,
-        host,
-        ctor,
-        proto_atom,
-        proto_value,
-        PropertyFlags::WRITABLE,
-    )?;
-    let ctor_atom = vm.atoms.intern("constructor");
+    property::define_data_property(vm, host, ctor, proto_atom, proto_value, PropertyFlags::NONE)?;
+    upvalue::materialize_closure_meta(vm, ctor);
+    let ctor_atom = Atom::CONSTRUCTOR;
     let ctor_flags = PropertyFlags::WRITABLE | PropertyFlags::CONFIGURABLE;
     property::define_data_property(vm, host, proto_id, ctor_atom, ctor_value, ctor_flags)?;
     if let Some(slot) = vm.regs.get_mut(base + usize::from(dest_reg)) {

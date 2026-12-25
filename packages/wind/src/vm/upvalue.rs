@@ -474,6 +474,44 @@ fn resolve_upvalue(
     closure_upvalue(vm, frame_index, descriptor.index as usize)
 }
 
+/// Records an anonymous closure's name on its shared chunk, so the closure needs no properties
+/// until something reads `name` or `length`. A chunk already naming another function keeps the
+/// general path, because a computed key can differ between evaluations.
+pub(super) fn record_closure_name(vm: &mut Vm, id: ObjectId, name: Atom) -> bool {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Closure
+        || header.flags & CLOSURE_META_FLAG != 0
+        || header.shape != ShapeId::EMPTY
+        || name.is_invalid()
+    {
+        return false;
+    }
+    let Some(chunk) = closure_chunk(header) else {
+        return false;
+    };
+    let Some(current) = vm.chunks.get(chunk).map(|entry| entry.property_name()) else {
+        return false;
+    };
+    if current == name {
+        return true;
+    }
+    if !current.is_invalid() {
+        return false;
+    }
+    let Some(body) = vm
+        .chunks
+        .get_mut(chunk)
+        .and_then(|entry| entry.as_resident_mut())
+    else {
+        return false;
+    };
+    if !body.property_name().is_invalid() {
+        return false;
+    }
+    body.inferred_name = name;
+    true
+}
+
 /// Creates a closure's own `length`, `name` and `prototype` once something observes one of them,
 /// or the characters of a boxed string. Most of these objects are never asked for any.
 pub(crate) fn materialize_closure_meta(vm: &mut Vm, id: ObjectId) {
