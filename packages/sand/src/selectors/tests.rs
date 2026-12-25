@@ -551,3 +551,43 @@ fn cached_ancestor_search_matches_plain_search() {
         "the tree should produce many matches, got {hits}"
     );
 }
+
+#[test]
+fn attribute_contains_agrees_with_str_contains() {
+    let long = "ab".repeat(20);
+    let values = [
+        "",
+        "a",
+        "ab",
+        "aab",
+        "abab-x",
+        "xx é ab",
+        "aaaaab",
+        long.as_str(),
+    ];
+    let needles = [
+        "a",
+        "ab",
+        "b",
+        "aab",
+        "é",
+        "x é",
+        "abab-xy",
+        "zz",
+        long.as_str(),
+    ];
+    for value in values {
+        let mut dom = TestDom::new();
+        let node = dom.create_element("i");
+        dom.set_attr(node, "data-v", value);
+        dom.append_child(dom.root(), node);
+        for needle in needles {
+            let selector = format!("[data-v*=\"{needle}\"]");
+            assert_eq!(
+                matches(&dom, node, &selector),
+                value.contains(needle),
+                "{selector} on {value:?}"
+            );
+        }
+    }
+}

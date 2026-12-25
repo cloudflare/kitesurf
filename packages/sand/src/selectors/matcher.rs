@@ -712,10 +712,31 @@ fn attr_ends(actual: &str, expected: &str, ci: bool) -> bool {
 }
 
 fn attr_contains(actual: &str, expected: &str, ci: bool) -> bool {
-    if !ci {
+    if ci {
+        return contains_ignore_ascii_case(actual.as_bytes(), expected.as_bytes());
+    }
+    if expected.len() > SHORT_NEEDLE_MAX {
         return actual.contains(expected);
     }
-    contains_ignore_ascii_case(actual.as_bytes(), expected.as_bytes())
+    contains_short(actual.as_bytes(), expected.as_bytes())
+}
+
+/// Longest text that is searched for directly. `str::contains` sets up a searcher on every call,
+/// which costs more than the search, but it stays linear for long needles.
+const SHORT_NEEDLE_MAX: usize = 32;
+
+fn contains_short(actual: &[u8], needle: &[u8]) -> bool {
+    let Some((first, rest)) = needle.split_first() else {
+        return true;
+    };
+    let mut tail = actual;
+    while let Some((byte, after)) = tail.split_first() {
+        if byte == first && after.starts_with(rest) {
+            return true;
+        }
+        tail = after;
+    }
+    false
 }
 
 #[cold]
