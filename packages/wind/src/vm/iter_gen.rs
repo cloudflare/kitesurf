@@ -169,6 +169,87 @@ fn flatten_values(
     outcome
 }
 
+/// Whether nothing has changed how `id` iterates as a `Set`.
+/// Requires untouched `Set.prototype[Symbol.iterator]`, `SetIterator.next`, and no `return`.
+pub(crate) fn is_plain_set(vm: &mut Vm, id: ObjectId) -> bool {
+    let header = vm.heap.header(id);
+    header.kind == ObjectKind::Set
+        && header.proto == vm.intrinsics.set_proto
+        && (header.shape == ShapeId::EMPTY
+            || crate::builtins::object::own_entry(vm, id, iterator_atom()).is_none())
+        && builtin::set_is_intact(vm)
+}
+
+fn flatten_plain_set(
+    vm: &mut Vm,
+    id: ObjectId,
+    root_items: bool,
+    out: &mut Vec<Value>,
+) -> Result<(), JsError> {
+    let payload = vm.heap.header(id).payload as u32;
+    let Some(table) = vm.heap.sets.get_raw(payload) else {
+        return Ok(());
+    };
+    let added = table.len();
+    if added == 0 {
+        return Ok(());
+    }
+    let start = out.len();
+    reserve_spread(out, added)?;
+    let entries = table.entries();
+    if added == entries.len() {
+        out.extend_from_slice(entries);
+    } else {
+        out.extend(entries.iter().copied().filter(|value| !value.is_empty()));
+    }
+    charge_dense_spread(vm, added)?;
+    for &item in out[start..].iter().filter(|_| root_items) {
+        if item.is_gc_managed() {
+            vm.root_temp(item);
+        }
+    }
+    Ok(())
+}
+
+/// Copies a plain `Set` into a fresh dense array when its length fits dense storage.
+/// Caller must keep `id` rooted so its entries stay alive across the array allocation.
+pub(crate) fn clone_plain_set_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+) -> Result<Option<Value>, JsError> {
+    let mut payload = vm.heap.header(id).payload as u32;
+    let len = vm.heap.sets.get_raw(payload).map_or(0, |table| table.len());
+    if len == 0 {
+        return Ok(Some(new_array(vm, ElementsKind::Empty)));
+    }
+    if len > crate::builtins::MAX_DENSE_ARRAY_LEN as usize {
+        return Ok(None);
+    }
+    charge_dense_spread(vm, len)?;
+    if len >= LARGE_SPREAD_ELEMENTS as usize {
+        vm.safe_point(host);
+        if !is_plain_set(vm, id) {
+            return Ok(None);
+        }
+        payload = vm.heap.header(id).payload as u32;
+    }
+    let kind = {
+        let Some(table) = vm.heap.sets.get_raw(payload) else {
+            return Ok(Some(new_array(vm, ElementsKind::Empty)));
+        };
+        let entries = table.entries();
+        if table.len() == entries.len() {
+            kind_from_values(entries)
+        } else {
+            let mut live: SmallVec<[Value; 8]> = SmallVec::with_capacity(table.len());
+            live.extend(entries.iter().copied().filter(|value| !value.is_empty()));
+            kind_from_values(&live)
+        }
+    };
+    Ok(Some(new_array(vm, kind)))
+}
+
 fn flatten_values_inner(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -198,6 +279,8 @@ fn flatten_values_inner(
             }
         } else if builtin::is_plain_array(vm, id) {
             flatten_array(vm, host, value, id, &mut out)?;
+        } else if is_plain_set(vm, id) {
+            flatten_plain_set(vm, id, values.len() > 1, &mut out)?;
         } else {
             let (iterator, next) = get_iterator(vm, host, value)?;
             flatten_iterator(vm, host, iterator, next, &mut out)?;
@@ -259,6 +342,12 @@ pub(crate) fn array_from_spread(
             let kind = kind.clone();
             return Ok(new_array(vm, kind));
         }
+    }
+    if let Some(id) = source
+        && is_plain_set(vm, id)
+        && let Some(array) = clone_plain_set_array(vm, host, id)?
+    {
+        return Ok(array);
     }
     let values = spread_arguments(vm, host, base, start, count)?;
     Ok(array_from_values(vm, &values))
