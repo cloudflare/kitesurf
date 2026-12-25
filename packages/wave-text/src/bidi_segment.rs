@@ -312,7 +312,8 @@ fn find_next_collapse_point(bytes: &[u8], start: usize) -> usize {
                 return at - 1;
             }
             if matches!(bytes[at], b'\t' | b'\n' | b'\r') {
-                return at;
+                // A space in front of it belongs to the same run of white space.
+                return at - usize::from(at > start && bytes[at - 1] == b' ');
             }
             let scan_start = offset.saturating_sub(usize::from(prev_was_space));
             return scan_collapse_point(bytes, start + scan_start);
