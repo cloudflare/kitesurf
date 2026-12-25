@@ -626,4 +626,36 @@ mod tests {
         );
         assert_eq!(engine.realm().vm.heap.miscounted(), []);
     }
+
+    #[test]
+    fn in_loop_sort_fuel_matches_bound_comparator_at_every_budget() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var calls = 0;
+                 var src = [15, 4, 11, 2, 14, 7, 9, 0, 12, 5, 8, 1, 13, 3, 10, 6];
+                 var plain = (a, b) => { calls++; return a - b };
+                 var bound = plain.bind(); 0",
+            )
+            .expect("setup");
+        for fuel in 8..=22 {
+            let mut run_one = |cmp: &str| {
+                engine.realm_mut().vm.reset_fuel(u64::MAX);
+                engine
+                    .eval_script("calls = 0; var copy = src.slice(); 0")
+                    .expect("prep");
+                engine.realm_mut().vm.reset_fuel(fuel);
+                let result = engine
+                    .eval_script(&format!("copy.sort({cmp}); 0"))
+                    .map_err(|error| error.into_message());
+                let left = engine.realm().vm.fuel;
+                engine.realm_mut().vm.reset_fuel(u64::MAX);
+                let state = engine
+                    .eval_script("copy.join() + '|' + calls")
+                    .expect("state");
+                (result, left, state)
+            };
+            assert_eq!(run_one("plain"), run_one("bound"), "fuel {fuel}");
+        }
+    }
 }
