@@ -13,7 +13,9 @@ use super::Vm;
 mod array_set_length;
 pub(super) mod spread;
 mod store;
-pub(crate) use store::{add_computed, add_property, change_attributes, close_gap, store_in_shape};
+pub(crate) use store::{
+    add_computed, add_property, change_attributes, close_gap, read_shaped_accessor, store_in_shape,
+};
 #[cfg(test)]
 mod assignment_tests;
 #[cfg(test)]
@@ -55,6 +57,10 @@ pub(super) fn own_private(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Entry> {
     }
     let s = vm.heap.shapes.lookup(h.shape, atom)?;
     let v = read_own_slot(vm, id, h, s.offset);
+    if s.flags.is_accessor() {
+        let (get, set) = read_shaped_accessor(vm, s.flags, v);
+        return Some((s.flags.without_accessor_pair(), get, set));
+    }
     Some((s.flags, v, Value::UNDEFINED))
 }
 pub(super) fn find_private(vm: &Vm, id: ObjectId, atom: Atom) -> Option<ObjectId> {
@@ -182,7 +188,7 @@ fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     vm.heap
         .shapes
         .lookup(header.shape, atom)
-        .is_some_and(|slot| slot.flags.is_accessor() || !slot.flags.is_writable())
+        .is_some_and(|slot| !slot.flags.is_accessor_pair() && !slot.flags.is_writable())
 }
 /// Writes an own data property at `offset` and makes room for it if there is none yet. That can
 /// move the cells, so whoever points at them has to look again.

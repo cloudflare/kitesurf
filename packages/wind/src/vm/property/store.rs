@@ -126,6 +126,59 @@ pub(crate) fn close_gap(
     Ok(())
 }
 
+/// Unpacks `(getter, setter)` from a shaped accessor slot.
+/// Getter-only accessors hold the getter directly; pair accessors hold a 2-slot cell.
+#[inline(always)]
+pub(crate) fn read_shaped_accessor(vm: &Vm, flags: PropertyFlags, raw: Value) -> (Value, Value) {
+    if flags.is_accessor_pair()
+        && let Some(pair) = raw.as_object()
+    {
+        return (vm.heap.inline_value(pair, 0), vm.heap.inline_value(pair, 1));
+    }
+    (raw, Value::UNDEFINED)
+}
+
+#[cold]
+#[inline(never)]
+fn store_accessor_in_shape(
+    vm: &mut Vm,
+    id: ObjectId,
+    shape: ShapeId,
+    atom: Atom,
+    flags: PropertyFlags,
+    getter: Value,
+    setter: Value,
+) -> bool {
+    if !vm.installing_builtins || vm.heap.shapes.lookup(shape, atom).is_some() {
+        return false;
+    }
+    let base = vm.enter_roots();
+    vm.root_temp(Value::from_object(id));
+    vm.root_temp(getter);
+    vm.root_temp(setter);
+    let (stored_flags, slot_val) = if setter.is_undefined() {
+        (flags.without_accessor_pair(), getter)
+    } else {
+        let pair = vm.rooted_alloc_object(
+            crate::heap::SlabClass::Class1,
+            ObjHeader::new(ObjectKind::Ordinary),
+        );
+        vm.heap.set_inline_value(pair, 0, getter);
+        vm.heap.set_inline_value(pair, 1, setter);
+        let pair_val = Value::from_object(pair);
+        vm.root_temp(pair_val);
+        (flags.union(PropertyFlags::ACCESSOR_PAIR), pair_val)
+    };
+    let cur_shape = vm.heap.shape_of(id);
+    let next = vm.heap.shapes.transition(cur_shape, atom, stored_flags);
+    let stored = next != ShapeId::DICT && enter_shape(vm, id, next, slot_val).is_ok();
+    vm.exit_roots(base);
+    if stored {
+        vm.heap.shapes.bump_own_accessor_epoch();
+    }
+    stored
+}
+
 /// Stores a data property whose definition was already accepted, new or not. Returns false for
 /// everything that needs a dictionary, and then nothing has changed.
 pub(crate) fn store_in_shape(
@@ -134,6 +187,7 @@ pub(crate) fn store_in_shape(
     atom: Atom,
     flags: PropertyFlags,
     value: Value,
+    setter: Value,
 ) -> bool {
     let header = vm.heap.header(id);
     // The other kinds look for some of their properties in a dictionary only, as do arrays
@@ -144,12 +198,14 @@ pub(crate) fn store_in_shape(
         _ => false,
     };
     if !suited
-        || flags.is_accessor()
         || matches!(header.shape, ShapeId::DICT | ShapeId::PROXY)
         || vm.global_object == Some(id)
         || atom_index(vm, atom).is_some()
     {
         return false;
+    }
+    if flags.is_accessor() {
+        return store_accessor_in_shape(vm, id, header.shape, atom, flags, value, setter);
     }
     let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) else {
         return add_property(vm, id, atom, flags, value).is_ok();
