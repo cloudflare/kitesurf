@@ -138,6 +138,7 @@ impl WaveWindEngine {
     ) -> PageMetrics {
         let mut host = WaveWindHost::new(Rc::clone(&self.state));
         let _guard = StateGuard::enter(&self.state);
+        let _anim_guard = web_apis::LoadPageAnimGuard::enter();
         let mut scripts_executed = 0usize;
 
         // Drop stale per-page state from a previous navigation before collecting old garbage.

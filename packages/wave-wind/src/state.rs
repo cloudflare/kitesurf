@@ -251,10 +251,17 @@ impl Protos {
                     if el.ns.is_svg() {
                         return self.svg_element.or(self.element);
                     }
+                    if !el.ns.is_html() {
+                        return self.element;
+                    }
                     let tag: &str = el.local_name.as_ref();
                     if let Some(&p) = self.tag_protos.get(tag) {
                         return Some(p);
                     }
+                    if tag.contains('-') {
+                        return self.html_element.or(self.element);
+                    }
+                    return self.html_unknown.or(self.html_element).or(self.element);
                 }
                 self.html_element.or(self.element)
             }

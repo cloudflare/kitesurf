@@ -8,13 +8,14 @@ use markup5ever::LocalName;
 use style::values::computed::{ContentVisibility, Display, Visibility, WhiteSpaceCollapse};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use wave_dom::NodeId;
+use wave_layout::query::absolute_layout_rect;
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 use crate::events::TargetKey;
 use crate::state::{install_accessor, with_state, with_state_mut};
-use crate::traits::{WaveElement, WaveGeometry, WaveNode, WavePage};
+use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WaveNode, WavePage};
 
 use super::event_target::{dispatch_event_on, dispatch_simple_event, target_key_for};
 use super::helpers::{
@@ -543,18 +544,42 @@ pub(super) fn html_inner_text_set(
     Ok(Value::UNDEFINED)
 }
 
+// Body and root offsets are measured from the initial containing block origin.
+fn offset_parent_origin(page: &WavePage, parent: NodeId) -> (f32, f32) {
+    let is_root = page.body_element() == Some(parent) || page.document_element() == Some(parent);
+    if !is_root {
+        return (0.0, 0.0);
+    }
+    let tree = page.layout.fragments();
+    let Some(frag_id) = tree.fragments_for_node(parent).first().copied() else {
+        return (0.0, 0.0);
+    };
+    let Some(rect) = absolute_layout_rect(tree, frag_id) else {
+        return (0.0, 0.0);
+    };
+    let Some(fragment) = tree.get(frag_id) else {
+        return (0.0, 0.0);
+    };
+    let border = fragment.border(tree);
+    (rect.x + border.left, rect.y + border.top)
+}
+
 pub(super) fn html_offset_metrics(
     _vm: &mut Vm,
     node: NodeId,
 ) -> Option<(f32, f32, f32, f32, Option<NodeId>)> {
-    with_state_mut(|s| s.page.offset_metrics(node)).map(|m| {
-        (
-            m.offset_left,
-            m.offset_top,
-            m.offset_width,
-            m.offset_height,
+    with_state_mut(|s| {
+        let m = s.page.offset_metrics(node)?;
+        let (shift_x, shift_y) = m
+            .offset_parent
+            .map_or((0.0, 0.0), |parent| offset_parent_origin(&s.page, parent));
+        Some((
+            (m.offset_left + shift_x).round(),
+            (m.offset_top + shift_y).round(),
+            m.offset_width.round(),
+            m.offset_height.round(),
             m.offset_parent,
-        )
+        ))
     })
 }
 

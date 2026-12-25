@@ -8,6 +8,7 @@
 
 mod anchor;
 mod anchor_url;
+mod animations;
 mod aria;
 mod canvas_media;
 mod character_data;

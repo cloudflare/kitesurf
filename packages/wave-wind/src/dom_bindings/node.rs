@@ -4,22 +4,24 @@
 
 //! Node prototype getters, methods, tree operations and Node prototype install block.
 
-use markup5ever::LocalName;
+use markup5ever::{LocalName, Namespace, Prefix};
 use wave_dom::element::NamespaceId;
 use wave_dom::{NodeId, NodeKind};
 use wind::error::{ErrorKind, JsError};
-use wind::host::HostHooks;
+use wind::host::{HostHooks, PropDesc};
 use wind::value::Value;
 use wind::vm::Vm;
 use crate::state::{WaveWindState, type_error, with_state, with_state_mut};
 use crate::traits::{WaveCharacterData, WaveDocument, WaveElement, WaveNode};
 
 use super::character_data::{is_char_data_node, pi_data_value, value_to_utf16, write_char_data_units};
+use super::collections::{bump_dom_epoch, node_child_nodes_live};
 use super::document_nodes::stamp_cdata;
 use super::helpers::{
     arg, arg_bool, ext_notify_character_data, ext_notify_child_list, first_child_of, get_internal,
-    is_connected, is_fragment, local_name_string, next_sibling_of, node_children, node_kind,
-    node_list_value, parent_of, prev_sibling_of, str_of, str_value, this_node, wrap_node, wrap_opt,
+    get_prop, is_connected, is_fragment, local_name_string, next_sibling_of, node_children,
+    node_kind, parent_of, prev_sibling_of, set_internal, set_reflector_proto, str_of, str_value,
+    this_node, wrap_node, wrap_opt,
 };
 use super::mutation::{dom_insert_before, dom_remove_child, on_subtree_connected};
 
@@ -173,8 +175,7 @@ pub(super) fn node_child_nodes(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let children = node_children(vm, node);
-    Ok(node_list_value(vm, host, children, false))
+    node_child_nodes_live(vm, host, this, node)
 }
 
 pub(super) fn node_is_connected(
@@ -258,6 +259,7 @@ pub(super) fn node_text_content_set(
     with_state_mut(|s| {
         s.page.set_text_content(node, &text);
     });
+    bump_dom_epoch();
     if let Some(old) = old_text {
         ext_notify_character_data(node, Some(old));
     } else {
@@ -618,6 +620,7 @@ pub(super) fn node_normalize(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     normalize_subtree(vm, node);
+    bump_dom_epoch();
     Ok(Value::UNDEFINED)
 }
 
@@ -652,7 +655,12 @@ pub(super) fn node_compare_document_position(
     let root_a = with_state(|s| s.page.get_root_node(node));
     let root_b = with_state(|s| s.page.get_root_node(other));
     if root_a != root_b {
-        return Ok(Value::from_i32(DISCONNECTED | IMPLEMENTATION_SPECIFIC));
+        let key_a = (root_a.raw(), node.raw());
+        let key_b = (root_b.raw(), other.raw());
+        let side = if key_a < key_b { FOLLOWING } else { PRECEDING };
+        return Ok(Value::from_i32(
+            DISCONNECTED | IMPLEMENTATION_SPECIFIC | side,
+        ));
     }
     // Compare tree order by walking ancestors of both and finding first differing child.
     let mut path_a = Vec::new();
@@ -698,16 +706,155 @@ pub(super) fn node_compare_document_position(
     ))
 }
 
+struct ClonedAttr {
+    local: LocalName,
+    ns: NamespaceId,
+    prefix: Option<Prefix>,
+    custom_ns: Option<Namespace>,
+    value: String,
+}
+
+fn clone_element_shallow(node: NodeId) -> NodeId {
+    with_state_mut(|s| {
+        let data = {
+            let Some(el) = s.page.doc.element(node) else {
+                return s.page.clone_node(node, false);
+            };
+            let pool = s.page.doc.attr_pool();
+            let strings = s.page.doc.strings();
+            let start = el.attr_start;
+            let attrs = el
+                .attrs(pool)
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    let slot = start + i as u32;
+                    ClonedAttr {
+                        local: a.local.clone(),
+                        ns: a.ns,
+                        prefix: pool.prefix(slot).cloned(),
+                        custom_ns: pool.custom_attr_ns(slot).cloned(),
+                        value: strings.get(a.value).to_owned(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            (
+                el.local_name.clone(),
+                el.ns,
+                el.prefix().cloned(),
+                el.custom_namespace().cloned(),
+                attrs,
+            )
+        };
+        let (local, ns, prefix, custom_ns, attrs) = data;
+        let cloned = s.page.doc.create_element(local, ns, prefix);
+        if ns == NamespaceId::Custom
+            && let Some(custom) = custom_ns
+        {
+            s.page.doc.set_element_custom_namespace(cloned, custom);
+        }
+        for attr in attrs {
+            if attr.ns == NamespaceId::Custom {
+                s.page.doc.set_attr_with_custom_ns_public(
+                    cloned,
+                    attr.local,
+                    attr.ns,
+                    attr.prefix,
+                    attr.custom_ns.as_ref(),
+                    &attr.value,
+                );
+            } else {
+                s.page
+                    .doc
+                    .set_attr(cloned, attr.local, attr.ns, attr.prefix, &attr.value);
+            }
+        }
+        cloned
+    })
+}
+
+fn copy_document_state(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, from: Value, to: Value) {
+    if let Some(obj) = from.as_object()
+        && let Some(proto) = vm.heap.header(obj).proto
+    {
+        set_reflector_proto(vm, to, Some(proto));
+    }
+    for key in [
+        "__ks_content_type",
+        "__ks_xml_document",
+        "__ks_detached_document",
+    ] {
+        if let Some(value) = get_internal(vm, host, from, key) {
+            set_internal(vm, host, to, key, value);
+        }
+    }
+}
+
+fn clone_attr_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<Value, JsError> {
+    let Some(obj) = this.as_object() else {
+        return Err(type_error("Illegal invocation"));
+    };
+    let is_attr = get_prop(vm, host, this, "nodeType")
+        .ok()
+        .and_then(|v| v.as_i32())
+        == Some(2);
+    if !is_attr {
+        return Err(type_error("Illegal invocation"));
+    }
+    let mut header = wind::heap::ObjHeader::new(wind::heap::ObjectKind::Ordinary);
+    header.proto = vm.heap.header(obj).proto.or(vm.intrinsics.object_proto);
+    let id = vm.heap.alloc_object(wind::heap::SlabClass::Class0, header);
+    let clone = Value::from_object(id);
+    let keys = wind::vm::own_property_keys(vm, host, this)?;
+    for key in keys {
+        let Some(desc) = wind::vm::get_own_property_desc(vm, host, this, key)? else {
+            continue;
+        };
+        let Some(value) = desc.value else {
+            continue;
+        };
+        let new_desc = PropDesc::data(
+            value,
+            desc.writable.unwrap_or(false),
+            desc.enumerable.unwrap_or(true),
+            desc.configurable.unwrap_or(true),
+        );
+        let _ = wind::vm::define_own_property(vm, host, clone, key, &new_desc)?;
+    }
+    Ok(clone)
+}
+
 pub(super) fn node_clone_node(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let node = this_node(vm, this)?;
     let deep = arg_bool(vm, args, 0);
-    let cloned = with_state_mut(|s| s.page.clone_node(node, deep));
+    let Some(node) = WaveWindState::unwrap_node(vm, this) else {
+        return clone_attr_object(vm, host, this);
+    };
+    let kind = node_kind(vm, node);
+    let is_doc = kind == Some(NodeKind::Document) && !is_fragment(vm, node);
+    let cloned = if is_doc {
+        if deep {
+            with_state_mut(|s| s.page.clone_node(node, true))
+        } else {
+            with_state_mut(|s| s.page.doc.create_node(NodeKind::Document))
+        }
+    } else if kind == Some(NodeKind::Element) && !deep {
+        clone_element_shallow(node)
+    } else {
+        with_state_mut(|s| s.page.clone_node(node, deep))
+    };
     let val = wrap_node(vm, cloned);
+    if is_doc {
+        copy_document_state(vm, host, this, val);
+    }
     if get_internal(vm, host, this, "__ks_cdata").is_some() {
         stamp_cdata(vm, host, val);
     }

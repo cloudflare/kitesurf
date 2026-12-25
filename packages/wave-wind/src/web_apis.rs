@@ -46,6 +46,7 @@ pub use event_init::create_event_obj;
 pub use install::install;
 pub use range::create_range;
 pub use selection::get_selection;
+pub(crate) use timers::LoadPageAnimGuard;
 pub use timers::{MAX_TIMER_ADVANCE_MS, drain_timers_and_microtasks, tick_animations};
 pub use tree_walker::create_tree_walker;
 pub(crate) use worker::{WorkerEventDelivery, worker_deliver_event};

@@ -911,6 +911,23 @@ fn new_proxy_collection(
     Ok(proxy)
 }
 
+pub(super) fn node_child_nodes_live(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    node: NodeId,
+) -> Result<Value, JsError> {
+    if let Some(value) = get_internal(vm, host, this, "__ks_child_nodes")
+        && value.is_object()
+    {
+        return Ok(value);
+    }
+    let proto = with_state(|s| s.protos.node_list);
+    let value = new_proxy_collection(vm, host, proto, node, "child_nodes", false, &[])?;
+    set_internal(vm, host, this, "__ks_child_nodes", value);
+    Ok(value)
+}
+
 pub(super) fn collection_by_tag_name(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -1047,6 +1064,7 @@ fn collection_nodes_for(
             with_state(|s| s.page.get_elements_by_class_name(root, &names))
         }
         "children" => element_children_of(vm, root),
+        "child_nodes" => with_state(|s| s.page.child_nodes(root)),
         _ => collection_nodes(vm, root, kind),
     }
 }

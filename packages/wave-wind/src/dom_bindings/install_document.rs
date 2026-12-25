@@ -4,7 +4,9 @@
 
 //! Document, DocumentFragment, ShadowRoot and SVG alias prototype installation.
 
+use wind::error::JsError;
 use wind::host::HostHooks;
+use wind::value::Value;
 use wind::vm::Vm;
 use crate::state::{install_ctor, with_state};
 use crate::traits::WaveDocument;
@@ -59,6 +61,69 @@ pub(super) fn install_document_proto(
         ctor_illegal,
     );
     install_ctor_shared(vm, host, "SVGRectElement", protos.svg_element, ctor_illegal);
+}
+
+fn doc_create_attribute_ns(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let ns_uri = opt_str(vm, host, args, 0);
+    let qualified = arg_str(vm, host, args, 1);
+    if qualified.is_empty() {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidCharacterError",
+            "The name provided is empty.",
+        ));
+    }
+    let (prefix, local) = match qualified.find(':') {
+        Some(idx) if idx > 0 => (&qualified[..idx], &qualified[idx + 1..]),
+        _ => ("", qualified.as_str()),
+    };
+    let is_html = ns_uri.as_deref() == Some("http://www.w3.org/1999/xhtml");
+    let local_name = if is_html {
+        local.to_ascii_lowercase()
+    } else {
+        local.to_owned()
+    };
+    let name = if prefix.is_empty() {
+        local_name.clone()
+    } else {
+        format!("{prefix}:{local_name}")
+    };
+    let ns_value = match ns_uri.as_deref() {
+        Some(uri) => str_value(vm, uri),
+        None => Value::NULL,
+    };
+    let prefix_value = if prefix.is_empty() {
+        Value::NULL
+    } else {
+        str_value(vm, prefix)
+    };
+    let name_v = str_value(vm, &name);
+    let local_v = str_value(vm, &local_name);
+    let empty = str_value(vm, "");
+    let attr_proto = global_proto(vm, host, "Attr");
+    Ok(make_plain_object_with_proto(
+        vm,
+        host,
+        attr_proto,
+        &[
+            ("name", name_v),
+            ("localName", local_v),
+            ("namespaceURI", ns_value),
+            ("prefix", prefix_value),
+            ("value", empty),
+            ("specified", Value::TRUE),
+            ("ownerElement", Value::NULL),
+            ("ownerDocument", this),
+            ("nodeType", Value::from_i32(2)),
+            ("nodeName", name_v),
+        ],
+    ))
 }
 
 wind_interface! {
@@ -158,6 +223,7 @@ wind_interface! {
         method "createTreeWalker" => doc_create_tree_walker;
         method "createNodeIterator" => doc_create_node_iterator;
         method "createAttribute" => doc_create_attribute;
+        method "createAttributeNS" => doc_create_attribute_ns;
         method "createCDATASection" => doc_create_cdata_section;
         method "getAnimations" => doc_get_animations;
         method "exitFullscreen" => doc_exit_fullscreen;

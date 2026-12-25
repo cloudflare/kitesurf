@@ -4,6 +4,8 @@
 
 //! Timer, animation frame, idle callback and microtask scheduling.
 
+use std::cell::Cell;
+
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::Value;
@@ -193,7 +195,31 @@ pub(super) fn queue_microtask_native(
 /// 120 s chunk timeout) do not fire during page load.
 pub const MAX_TIMER_ADVANCE_MS: f64 = 2000.0;
 
+thread_local! {
+    static IN_LOAD_PAGE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) struct LoadPageAnimGuard {
+    previous: bool,
+}
+
+impl LoadPageAnimGuard {
+    pub(crate) fn enter() -> Self {
+        let previous = IN_LOAD_PAGE.with(|flag| flag.replace(true));
+        Self { previous }
+    }
+}
+
+impl Drop for LoadPageAnimGuard {
+    fn drop(&mut self) {
+        IN_LOAD_PAGE.with(|flag| flag.set(self.previous));
+    }
+}
+
 pub fn tick_animations() {
+    if IN_LOAD_PAGE.with(Cell::get) {
+        return;
+    }
     with_state_mut(|s| {
         if s.ready_state != "complete" {
             return;

@@ -27,11 +27,14 @@ const NODE_CONSTANTS: &[(&str, i32)] = &[
     ("ATTRIBUTE_NODE", 2),
     ("TEXT_NODE", 3),
     ("CDATA_SECTION_NODE", 4),
+    ("ENTITY_REFERENCE_NODE", 5),
+    ("ENTITY_NODE", 6),
     ("PROCESSING_INSTRUCTION_NODE", 7),
     ("COMMENT_NODE", 8),
     ("DOCUMENT_NODE", 9),
     ("DOCUMENT_TYPE_NODE", 10),
     ("DOCUMENT_FRAGMENT_NODE", 11),
+    ("NOTATION_NODE", 12),
     ("DOCUMENT_POSITION_DISCONNECTED", 1),
     ("DOCUMENT_POSITION_PRECEDING", 2),
     ("DOCUMENT_POSITION_FOLLOWING", 4),
@@ -54,11 +57,14 @@ wind_interface! {
         const "ATTRIBUTE_NODE" = 2;
         const "TEXT_NODE" = 3;
         const "CDATA_SECTION_NODE" = 4;
+        const "ENTITY_REFERENCE_NODE" = 5;
+        const "ENTITY_NODE" = 6;
         const "PROCESSING_INSTRUCTION_NODE" = 7;
         const "COMMENT_NODE" = 8;
         const "DOCUMENT_NODE" = 9;
         const "DOCUMENT_TYPE_NODE" = 10;
         const "DOCUMENT_FRAGMENT_NODE" = 11;
+        const "NOTATION_NODE" = 12;
         const "DOCUMENT_POSITION_DISCONNECTED" = 1;
         const "DOCUMENT_POSITION_PRECEDING" = 2;
         const "DOCUMENT_POSITION_FOLLOWING" = 4;

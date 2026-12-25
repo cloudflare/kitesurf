@@ -5,6 +5,7 @@
 //! HTML element subclass prototype and constructor installation.
 
 use wind::host::HostHooks;
+use wind::value::ObjectId;
 use wind::vm::Vm;
 use crate::state::{install_ctor, make_proto, with_state_mut};
 use crate::wind_interface;
@@ -22,6 +23,23 @@ wind_interface! {
         method "hidePopover" => html_hide_popover;
         method "togglePopover" => html_toggle_popover;
     }
+}
+
+fn install_element_proto(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    parent: ObjectId,
+    tags: &[&str],
+    ctor_name: &str,
+) {
+    let proto = child_proto(vm, parent);
+    for &tag in tags {
+        with_state_mut(|s| {
+            s.protos.tag_protos.insert(tag.to_owned(), proto);
+        });
+    }
+    install_to_string_tag(vm, host, proto, ctor_name);
+    install_ctor(vm, host, ctor_name, proto, ctor_illegal);
 }
 
 pub(super) fn install_html_elements_proto(
@@ -139,4 +157,41 @@ pub(super) fn install_html_elements_proto(
         protos.title_proto,
         ctor_illegal,
     );
+
+    let html_element = protos.html_element;
+    install_element_proto(vm, host, html_element, &["br"], "HTMLBRElement");
+    install_element_proto(
+        vm,
+        host,
+        html_element,
+        &["caption"],
+        "HTMLTableCaptionElement",
+    );
+    install_element_proto(
+        vm,
+        host,
+        html_element,
+        &["col", "colgroup"],
+        "HTMLTableColElement",
+    );
+    install_element_proto(vm, host, html_element, &["data"], "HTMLDataElement");
+    install_element_proto(vm, host, html_element, &["datalist"], "HTMLDataListElement");
+    install_element_proto(vm, host, html_element, &["del", "ins"], "HTMLModElement");
+    install_element_proto(vm, host, html_element, &["dir"], "HTMLDirectoryElement");
+    install_element_proto(vm, host, html_element, &["dl"], "HTMLDListElement");
+    install_element_proto(vm, host, html_element, &["fieldset"], "HTMLFieldSetElement");
+    install_element_proto(vm, host, html_element, &["font"], "HTMLFontElement");
+    install_element_proto(vm, host, html_element, &["frame"], "HTMLFrameElement");
+    install_element_proto(vm, host, html_element, &["hr"], "HTMLHRElement");
+    install_element_proto(vm, host, html_element, &["legend"], "HTMLLegendElement");
+    install_element_proto(vm, host, html_element, &["map"], "HTMLMapElement");
+    install_element_proto(vm, host, html_element, &["meter"], "HTMLMeterElement");
+    install_element_proto(vm, host, html_element, &["optgroup"], "HTMLOptGroupElement");
+    install_element_proto(vm, host, html_element, &["param"], "HTMLParamElement");
+    install_element_proto(vm, host, html_element, &["pre"], "HTMLPreElement");
+    install_element_proto(vm, host, html_element, &["progress"], "HTMLProgressElement");
+    install_element_proto(vm, host, html_element, &["q"], "HTMLQuoteElement");
+    install_element_proto(vm, host, html_element, &["source"], "HTMLSourceElement");
+    install_element_proto(vm, host, html_element, &["time"], "HTMLTimeElement");
+    install_element_proto(vm, host, html_element, &["track"], "HTMLTrackElement");
 }

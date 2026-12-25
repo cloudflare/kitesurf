@@ -1,0 +1,1429 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Web Animations API (WAAPI) and CSS animation bindings.
+
+use std::cell::RefCell;
+
+use cssparser::{Parser, SourceLocation};
+use style::animation::{
+    Animation, AnimationSetKey, AnimationState, ElementAnimationSet, KeyframesIterationState,
+    ScriptAnimation,
+};
+use style::context::QuirksMode;
+use style::dom::OpaqueNode;
+use style::invalidation::element::restyle_hints::RestyleHint;
+use style::parser::{Parse, ParserContext};
+use style::properties::declaration_block::{Importance, parse_one_declaration_into};
+use style::properties::longhands::animation_direction::computed_value::single_value::T as AnimationDirection;
+use style::properties::{PropertyDeclarationBlock, PropertyId, SourcePropertyDeclaration};
+use style::servo_arc::Arc;
+use style::stylesheets::keyframes_rule::{
+    Keyframe, KeyframePercentage, KeyframeSelectors, KeyframesAnimation,
+};
+use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
+use style::values::computed::TimingFunction as ComputedTimingFunction;
+use style::values::generics::easing::BeforeFlag;
+use style::values::specified::TimingFunction;
+use style_traits::ParsingMode;
+use wave_dom::{Document, NodeId};
+use wind::error::{ErrorKind, JsError};
+use wind::host::HostHooks;
+use wind::value::Value;
+use wind::vm::{Vm, get_element, own_enumerable_keys};
+use crate::state::{install_method, make_js_array, with_state, with_state_mut};
+use crate::strings::with_js_str;
+
+use super::helpers::{
+    get_internal, get_prop, make_plain_object, noop_method, resolved_promise, set_internal,
+    set_prop, str_of, str_value,
+};
+
+pub(super) fn doc_get_animations(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    animations_array(vm, host, None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Normal,
+    Reverse,
+    Alternate,
+    AlternateReverse,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    None,
+    Forwards,
+    Backwards,
+    Both,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Before,
+    Active,
+    After,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CssAction {
+    Cancel,
+    Play,
+    Pause,
+    Finish,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaapiAction {
+    Cancel,
+    Play,
+    Pause,
+    Finish,
+}
+
+struct Timing {
+    delay: f64,
+    end_delay: f64,
+    duration: f64,
+    iterations: f64,
+    iteration_start: f64,
+    direction: Direction,
+    fill: Fill,
+    easing: ComputedTimingFunction,
+}
+
+struct ComputedTiming {
+    end_time: f64,
+    progress: Option<f64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Playback {
+    start_ms: Option<f64>,
+    hold_ms: Option<f64>,
+    rate: f64,
+}
+
+struct ScriptEffect {
+    id: u32,
+    target: NodeId,
+    keyframes: Arc<KeyframesAnimation>,
+    timing: Timing,
+    playback: Playback,
+    canceled: bool,
+}
+
+struct CssRun {
+    node_raw: i32,
+    pseudo: i32,
+    name: String,
+    playing: bool,
+    start_ms: f64,
+    progress: f64,
+}
+
+#[derive(Default)]
+struct AnimRuntime {
+    timer_id: Option<u32>,
+    next_effect_id: u32,
+    effects: Vec<ScriptEffect>,
+    css: Vec<CssRun>,
+}
+
+thread_local! {
+    static ANIM: RefCell<AnimRuntime> = RefCell::new(AnimRuntime::default());
+}
+
+struct KeyframeInput {
+    offset: Option<f32>,
+    easing: Option<String>,
+    props: Vec<(String, String)>,
+}
+
+struct CssAnimData {
+    node_raw: i32,
+    pseudo: i32,
+    name: String,
+    end_time: f64,
+    play_state: &'static str,
+}
+
+struct WaapiAnimData {
+    id: i32,
+    node_raw: i32,
+    end_time: f64,
+    play_state: &'static str,
+}
+
+struct AnimSpec<'a> {
+    kind: i32,
+    node_raw: i32,
+    pseudo: i32,
+    name: &'a str,
+    id: i32,
+    end_time: f64,
+    play_state: &'a str,
+}
+
+pub(super) fn animate_element(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    keyframes: Value,
+    options: Value,
+) -> Result<Value, JsError> {
+    let timing = parse_timing(vm, host, options)?;
+    let frames = read_keyframes(vm, host, keyframes);
+    let now_ms = with_state(|s| s.timers.now_ms);
+    let end_time = computed_timing(&timing, None, 1.0).end_time;
+    let id = ANIM.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        rt.next_effect_id = rt.next_effect_id.wrapping_add(1).max(1);
+        rt.next_effect_id
+    });
+    let keyframes = with_state_mut(|s| {
+        let doc = &mut s.page.doc;
+        prune_stale_effects(doc);
+        build_keyframes(doc, &frames)
+    })
+    .map_err(|msg| JsError::new(ErrorKind::TypeError, msg))?;
+    let effect = ScriptEffect {
+        id,
+        target: node,
+        keyframes,
+        timing,
+        playback: Playback {
+            start_ms: Some(now_ms),
+            hold_ms: None,
+            rate: 1.0,
+        },
+        canceled: false,
+    };
+    ANIM.with(|cell| cell.borrow_mut().effects.push(effect));
+    with_state_mut(|s| {
+        let _ = tick_waapi(&mut s.page.doc, now_ms);
+        s.page.layout_dirty = true;
+    });
+    let spec = AnimSpec {
+        kind: 1,
+        node_raw: node.raw() as i32,
+        pseudo: -1,
+        name: "",
+        id: id as i32,
+        end_time,
+        play_state: "running",
+    };
+    make_animation_object(vm, host, &spec)
+}
+
+pub(super) fn element_animations(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    subtree: bool,
+) -> Result<Value, JsError> {
+    animations_array(vm, host, Some((node, subtree)))
+}
+
+fn animations_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    root: Option<(NodeId, bool)>,
+) -> Result<Value, JsError> {
+    let (css, waapi) = with_state_mut(|s| {
+        let now_ms = s.timers.now_ms;
+        prune_stale_effects(&s.page.doc);
+        let _ = sync_css(&mut s.page.doc, now_ms);
+        (
+            collect_css_animations(&s.page.doc, root),
+            collect_waapi_animations(&s.page.doc, root),
+        )
+    });
+    ensure_anim_timer(vm, host);
+    let mut items = Vec::with_capacity(css.len() + waapi.len());
+    for data in css {
+        let spec = AnimSpec {
+            kind: 0,
+            node_raw: data.node_raw,
+            pseudo: data.pseudo,
+            name: &data.name,
+            id: 0,
+            end_time: data.end_time,
+            play_state: data.play_state,
+        };
+        items.push(make_animation_object(vm, host, &spec)?);
+    }
+    for data in waapi {
+        let spec = AnimSpec {
+            kind: 1,
+            node_raw: data.node_raw,
+            pseudo: -1,
+            name: "",
+            id: data.id,
+            end_time: data.end_time,
+            play_state: data.play_state,
+        };
+        items.push(make_animation_object(vm, host, &spec)?);
+    }
+    Ok(make_js_array(vm, host, &items, None))
+}
+
+fn make_animation_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    spec: &AnimSpec<'_>,
+) -> Result<Value, JsError> {
+    let finished = resolved_promise(vm, host, Value::UNDEFINED);
+    let ready = resolved_promise(vm, host, Value::UNDEFINED);
+    let effect = make_plain_object(vm, host, &[]);
+    if let Some(effect_id) = effect.as_object() {
+        set_internal(
+            vm,
+            host,
+            effect,
+            "__ks_anim_end",
+            Value::from_number(spec.end_time),
+        );
+        install_method(
+            vm,
+            host,
+            effect_id,
+            "getComputedTiming",
+            anim_get_computed_timing,
+        );
+    }
+    let play_state_val = str_value(vm, spec.play_state);
+    let obj = make_plain_object(
+        vm,
+        host,
+        &[
+            ("playState", play_state_val),
+            ("currentTime", Value::from_i32(0)),
+            ("playbackRate", Value::from_i32(1)),
+            ("effect", effect),
+            ("finished", finished),
+            ("ready", ready),
+        ],
+    );
+    if let Some(obj_id) = obj.as_object() {
+        set_internal(vm, host, obj, "__ks_anim_kind", Value::from_i32(spec.kind));
+        set_internal(
+            vm,
+            host,
+            obj,
+            "__ks_anim_node",
+            Value::from_i32(spec.node_raw),
+        );
+        set_internal(
+            vm,
+            host,
+            obj,
+            "__ks_anim_pseudo",
+            Value::from_i32(spec.pseudo),
+        );
+        let name_val = str_value(vm, spec.name);
+        set_internal(vm, host, obj, "__ks_anim_name", name_val);
+        set_internal(vm, host, obj, "__ks_anim_id", Value::from_i32(spec.id));
+        install_method(vm, host, obj_id, "cancel", anim_cancel);
+        install_method(vm, host, obj_id, "play", anim_play);
+        install_method(vm, host, obj_id, "pause", anim_pause);
+        install_method(vm, host, obj_id, "finish", anim_finish);
+        for method in [
+            "commitStyles",
+            "persist",
+            "addEventListener",
+            "removeEventListener",
+            "dispatchEvent",
+        ] {
+            install_method(vm, host, obj_id, method, noop_method);
+        }
+    }
+    Ok(obj)
+}
+
+fn anim_get_computed_timing(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let end = get_internal(vm, host, this, "__ks_anim_end")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    Ok(make_plain_object(
+        vm,
+        host,
+        &[("endTime", Value::from_number(end))],
+    ))
+}
+
+fn anim_internal_i32(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    name: &str,
+) -> Option<i32> {
+    get_internal(vm, host, this, name).and_then(|v| v.as_i32())
+}
+
+fn anim_internal_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> String {
+    let Some(v) = get_internal(vm, host, this, "__ks_anim_name") else {
+        return String::new();
+    };
+    str_of(vm, host, v)
+}
+
+fn anim_cancel(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let kind = anim_internal_i32(vm, host, this, "__ks_anim_kind").unwrap_or(-1);
+    let now = with_state(|s| s.timers.now_ms);
+    if kind == 0 {
+        let node = anim_internal_i32(vm, host, this, "__ks_anim_node").unwrap_or(0);
+        let pseudo = anim_internal_i32(vm, host, this, "__ks_anim_pseudo").unwrap_or(-1);
+        let name = anim_internal_name(vm, host, this);
+        with_state_mut(|s| {
+            if css_apply_action(&mut s.page.doc, node, pseudo, &name, CssAction::Cancel, now) {
+                s.page.layout_dirty = true;
+            }
+        });
+    } else if kind == 1 {
+        let id = anim_internal_i32(vm, host, this, "__ks_anim_id").unwrap_or(0);
+        let _ = waapi_apply_action(id, WaapiAction::Cancel, now);
+    }
+    let state_val = str_value(vm, "idle");
+    let _ = set_prop(vm, host, this, "playState", state_val);
+    Ok(Value::UNDEFINED)
+}
+
+fn anim_play(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let kind = anim_internal_i32(vm, host, this, "__ks_anim_kind").unwrap_or(-1);
+    let now = with_state(|s| s.timers.now_ms);
+    if kind == 0 {
+        let node = anim_internal_i32(vm, host, this, "__ks_anim_node").unwrap_or(0);
+        let pseudo = anim_internal_i32(vm, host, this, "__ks_anim_pseudo").unwrap_or(-1);
+        let name = anim_internal_name(vm, host, this);
+        with_state_mut(|s| {
+            if css_apply_action(&mut s.page.doc, node, pseudo, &name, CssAction::Play, now) {
+                s.page.layout_dirty = true;
+            }
+        });
+    } else if kind == 1 {
+        let id = anim_internal_i32(vm, host, this, "__ks_anim_id").unwrap_or(0);
+        let _ = waapi_apply_action(id, WaapiAction::Play, now);
+    }
+    ensure_anim_timer(vm, host);
+    let state_val = str_value(vm, "running");
+    let _ = set_prop(vm, host, this, "playState", state_val);
+    Ok(Value::UNDEFINED)
+}
+
+fn anim_pause(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let kind = anim_internal_i32(vm, host, this, "__ks_anim_kind").unwrap_or(-1);
+    let now = with_state(|s| s.timers.now_ms);
+    if kind == 0 {
+        let node = anim_internal_i32(vm, host, this, "__ks_anim_node").unwrap_or(0);
+        let pseudo = anim_internal_i32(vm, host, this, "__ks_anim_pseudo").unwrap_or(-1);
+        let name = anim_internal_name(vm, host, this);
+        with_state_mut(|s| {
+            if css_apply_action(&mut s.page.doc, node, pseudo, &name, CssAction::Pause, now) {
+                s.page.layout_dirty = true;
+            }
+        });
+    } else if kind == 1 {
+        let id = anim_internal_i32(vm, host, this, "__ks_anim_id").unwrap_or(0);
+        let _ = waapi_apply_action(id, WaapiAction::Pause, now);
+    }
+    let state_val = str_value(vm, "paused");
+    let _ = set_prop(vm, host, this, "playState", state_val);
+    Ok(Value::UNDEFINED)
+}
+
+fn anim_finish(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let kind = anim_internal_i32(vm, host, this, "__ks_anim_kind").unwrap_or(-1);
+    let now = with_state(|s| s.timers.now_ms);
+    if kind == 0 {
+        let node = anim_internal_i32(vm, host, this, "__ks_anim_node").unwrap_or(0);
+        let pseudo = anim_internal_i32(vm, host, this, "__ks_anim_pseudo").unwrap_or(-1);
+        let name = anim_internal_name(vm, host, this);
+        with_state_mut(|s| {
+            if css_apply_action(&mut s.page.doc, node, pseudo, &name, CssAction::Finish, now) {
+                s.page.layout_dirty = true;
+            }
+        });
+    } else if kind == 1 {
+        let id = anim_internal_i32(vm, host, this, "__ks_anim_id").unwrap_or(0);
+        let _ = waapi_apply_action(id, WaapiAction::Finish, now);
+    }
+    let state_val = str_value(vm, "finished");
+    let _ = set_prop(vm, host, this, "playState", state_val);
+    Ok(Value::UNDEFINED)
+}
+
+fn waapi_apply_action(id: i32, action: WaapiAction, now_ms: f64) -> bool {
+    let changed = ANIM.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let Some(effect) = rt.effects.iter_mut().find(|e| e.id == id as u32) else {
+            return false;
+        };
+        match action {
+            WaapiAction::Cancel => {
+                effect.canceled = true;
+                effect.playback.start_ms = None;
+                effect.playback.hold_ms = Some(0.0);
+            }
+            WaapiAction::Play => {
+                let already_running = !effect.canceled
+                    && effect.playback.hold_ms.is_none()
+                    && effect.playback.start_ms.is_some();
+                if !already_running {
+                    let rate = if effect.playback.rate == 0.0 {
+                        1.0
+                    } else {
+                        effect.playback.rate
+                    };
+                    let offset = if effect.canceled {
+                        0.0
+                    } else {
+                        effect.playback.hold_ms.unwrap_or(0.0)
+                    };
+                    effect.canceled = false;
+                    effect.playback.rate = rate;
+                    effect.playback.hold_ms = None;
+                    effect.playback.start_ms = Some(now_ms - offset / rate);
+                }
+            }
+            WaapiAction::Pause => {
+                if !effect.canceled {
+                    let local = effect.playback.local_time(now_ms).unwrap_or(0.0);
+                    effect.playback.hold_ms = Some(local);
+                    effect.playback.start_ms = None;
+                }
+            }
+            WaapiAction::Finish => {
+                let end = computed_timing(&effect.timing, None, effect.playback.rate).end_time;
+                if end.is_finite() {
+                    effect.canceled = false;
+                    effect.playback.start_ms = None;
+                    effect.playback.hold_ms = Some(end);
+                }
+            }
+        }
+        true
+    });
+    if !changed {
+        return false;
+    }
+    with_state_mut(|s| {
+        let _ = tick_waapi(&mut s.page.doc, now_ms);
+        s.page.layout_dirty = true;
+    });
+    true
+}
+
+fn css_apply_action(
+    doc: &mut Document,
+    node_raw: i32,
+    pseudo: i32,
+    name: &str,
+    action: CssAction,
+    now_ms: f64,
+) -> bool {
+    let Some(node) = u32::try_from(node_raw).ok().and_then(NodeId::from_raw) else {
+        return false;
+    };
+    let sets = doc.animations().sets.clone();
+    let changed = ANIM.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let mut sets = sets.write();
+        let found = sets
+            .iter_mut()
+            .find(|(key, _)| key.node.id() == node.raw() as usize && pseudo_index(key) == pseudo);
+        let Some((_, set)) = found else {
+            return false;
+        };
+        let Some(anim) = set
+            .animations
+            .iter_mut()
+            .find(|a| a.name.to_string().as_str() == name)
+        else {
+            return false;
+        };
+        let duration_ms = anim.duration * 1000.0;
+        let index =
+            match rt.css.iter().position(|r| {
+                r.node_raw == node_raw && r.pseudo == pseudo && r.name.as_str() == name
+            }) {
+                Some(index) => index,
+                None => {
+                    let progress = initial_css_progress(anim);
+                    let playing = matches!(
+                        &anim.state,
+                        AnimationState::Running | AnimationState::Pending
+                    );
+                    rt.css.push(CssRun {
+                        node_raw,
+                        pseudo,
+                        name: name.to_owned(),
+                        playing,
+                        start_ms: now_ms - progress * duration_ms,
+                        progress,
+                    });
+                    rt.css.len() - 1
+                }
+            };
+        let entry = &mut rt.css[index];
+        match action {
+            CssAction::Cancel => {
+                entry.playing = false;
+                entry.progress = 0.0;
+            }
+            CssAction::Play => {
+                if entry.playing {
+                    let (progress, direction) = css_progress_at(anim, entry.start_ms, now_ms);
+                    entry.progress = progress;
+                    anim.current_direction = direction;
+                } else {
+                    entry.start_ms = now_ms - entry.progress * duration_ms;
+                    entry.playing = true;
+                }
+            }
+            CssAction::Pause => {
+                if entry.playing {
+                    let (progress, direction) = css_progress_at(anim, entry.start_ms, now_ms);
+                    entry.progress = progress;
+                    entry.playing = false;
+                    anim.current_direction = direction;
+                }
+            }
+            CssAction::Finish => {
+                if !matches!(&anim.iteration_state, KeyframesIterationState::Infinite(_)) {
+                    entry.playing = false;
+                    entry.progress = 1.0;
+                }
+            }
+        }
+        anim.state = AnimationState::Paused(entry.progress);
+        true
+    });
+    if changed {
+        if let Some(el) = doc.element_mut(node) {
+            el.set_may_have_animations();
+        }
+        doc.set_restyle_hint(node, RestyleHint::RESTYLE_SELF);
+    }
+    changed
+}
+
+fn ensure_anim_timer(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>) {
+    ANIM.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        if let Some(id) = rt.timer_id {
+            let alive = with_state(|s| s.timers.entries.iter().any(|e| e.id == id && !e.cancelled));
+            if !alive {
+                rt.timer_id = None;
+            }
+        }
+    });
+    if !has_running_animations() {
+        return;
+    }
+    let already = ANIM.with(|cell| cell.borrow().timer_id.is_some());
+    if already {
+        return;
+    }
+    let atom = vm.intern("__ks_anim_tick");
+    let callback = vm.register_native(atom, anim_timer_tick);
+    let id = with_state_mut(|s| {
+        s.timers
+            .schedule(16.0, Some(16.0), callback, Vec::new(), false)
+    });
+    ANIM.with(|cell| cell.borrow_mut().timer_id = Some(id));
+}
+
+fn has_running_animations() -> bool {
+    ANIM.with(|cell| {
+        let rt = cell.borrow();
+        if rt.css.iter().any(|run| run.playing) {
+            return true;
+        }
+        rt.effects.iter().any(|effect| {
+            !effect.canceled
+                && effect.playback.hold_ms.is_none()
+                && effect.playback.start_ms.is_some()
+                && effect.playback.rate != 0.0
+        })
+    })
+}
+
+fn anim_timer_tick(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let now_ms = with_state(|s| s.timers.now_ms);
+    let running = with_state_mut(|s| {
+        let doc = &mut s.page.doc;
+        let css_running = sync_css(doc, now_ms);
+        let waapi_running = tick_waapi(doc, now_ms);
+        let running = css_running || waapi_running;
+        if running {
+            s.page.layout_dirty = true;
+        }
+        running
+    });
+    if !running {
+        let id = ANIM.with(|cell| cell.borrow_mut().timer_id.take());
+        if let Some(id) = id {
+            with_state_mut(|s| s.timers.cancel(id));
+        }
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn initial_css_progress(anim: &Animation) -> f64 {
+    match &anim.state {
+        AnimationState::Paused(progress) => *progress,
+        AnimationState::Running => {
+            if anim.duration > 0.0 {
+                ((0.0 - anim.started_at) / anim.duration).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+        AnimationState::Finished => 1.0,
+        AnimationState::Pending | AnimationState::Canceled => 0.0,
+    }
+}
+
+fn css_progress_at(anim: &Animation, start_ms: f64, now_ms: f64) -> (f64, AnimationDirection) {
+    let duration_ms = anim.duration * 1000.0;
+    if duration_ms <= 0.0 {
+        return (0.0, anim.current_direction);
+    }
+    let local_ms = now_ms - start_ms - anim.delay * 1000.0;
+    if local_ms < 0.0 {
+        return (0.0, anim.current_direction);
+    }
+    let max_iterations = match &anim.iteration_state {
+        KeyframesIterationState::Infinite(_) => f64::INFINITY,
+        KeyframesIterationState::Finite(_, max) => *max,
+    };
+    let total = (local_ms / duration_ms).min(max_iterations);
+    let iteration = if total.is_finite() {
+        total.floor()
+    } else {
+        0.0
+    };
+    let mut fraction = total - iteration;
+    if max_iterations.is_finite() && total == max_iterations {
+        fraction = 1.0;
+    }
+    let forwards = match anim.direction {
+        AnimationDirection::Normal => true,
+        AnimationDirection::Reverse => false,
+        AnimationDirection::Alternate | AnimationDirection::AlternateReverse => {
+            let d = iteration + f64::from(anim.direction == AnimationDirection::AlternateReverse);
+            d % 2.0 == 0.0
+        }
+    };
+    let progress = if forwards { fraction } else { 1.0 - fraction };
+    let direction = if forwards {
+        AnimationDirection::Normal
+    } else {
+        AnimationDirection::Reverse
+    };
+    (progress.clamp(0.0, 1.0), direction)
+}
+
+fn sync_css(doc: &mut Document, now_ms: f64) -> bool {
+    let animations = doc.animations().clone();
+    let mut restyle: Vec<NodeId> = Vec::new();
+    let mut running = false;
+    let mut seen: Vec<(i32, i32, String)> = Vec::new();
+    ANIM.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let mut sets = animations.sets.write();
+        for (key, set) in sets.iter_mut() {
+            let Some(node) = key_node(key) else {
+                continue;
+            };
+            let pseudo = pseudo_index(key);
+            for anim in set.animations.iter_mut() {
+                let name = anim.name.to_string();
+                let node_raw = node.raw() as i32;
+                let index = match rt.css.iter().position(|r| {
+                    r.node_raw == node_raw && r.pseudo == pseudo && r.name.as_str() == name.as_str()
+                }) {
+                    Some(index) => index,
+                    None => {
+                        let progress = initial_css_progress(anim);
+                        let playing = matches!(
+                            &anim.state,
+                            AnimationState::Running | AnimationState::Pending
+                        );
+                        let duration_ms = anim.duration * 1000.0;
+                        rt.css.push(CssRun {
+                            node_raw,
+                            pseudo,
+                            name: name.clone(),
+                            playing,
+                            start_ms: now_ms - progress * duration_ms,
+                            progress,
+                        });
+                        rt.css.len() - 1
+                    }
+                };
+                let entry = &mut rt.css[index];
+                if entry.playing {
+                    let (progress, direction) = css_progress_at(anim, entry.start_ms, now_ms);
+                    entry.progress = progress;
+                    anim.current_direction = direction;
+                    running = true;
+                }
+                anim.state = AnimationState::Paused(entry.progress);
+                seen.push((node_raw, pseudo, name));
+                if !restyle.contains(&node) {
+                    restyle.push(node);
+                }
+            }
+        }
+        rt.css.retain(|run| {
+            seen.iter().any(|(node_raw, pseudo, name)| {
+                *node_raw == run.node_raw && *pseudo == run.pseudo && name == &run.name
+            })
+        });
+    });
+    for node in restyle {
+        if let Some(el) = doc.element_mut(node) {
+            el.set_may_have_animations();
+        }
+        doc.set_restyle_hint(node, RestyleHint::RESTYLE_SELF);
+    }
+    running
+}
+
+fn tick_waapi(doc: &mut Document, now_ms: f64) -> bool {
+    let animations = doc.animations().clone();
+    let mut restyle: Vec<NodeId> = Vec::new();
+    let mut running = false;
+    ANIM.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let mut sets = animations.sets.write();
+        for effect in rt.effects.iter_mut() {
+            if !doc.is_in_document(effect.target) {
+                continue;
+            }
+            let local = if effect.canceled {
+                None
+            } else {
+                effect.playback.local_time(now_ms)
+            };
+            let timing = computed_timing(&effect.timing, local, effect.playback.rate);
+            let set = sets.entry(set_key(effect.target)).or_default();
+            let fresh = ensure_script_animation(set, effect);
+            let Some(entry) = set
+                .script_animations
+                .iter_mut()
+                .find(|a| a.id() == u64::from(effect.id))
+            else {
+                continue;
+            };
+            if entry.set_progress(timing.progress) || fresh {
+                restyle.push(effect.target);
+            }
+            running |= effect.is_running(now_ms, &timing);
+        }
+    });
+    for node in restyle {
+        if let Some(el) = doc.element_mut(node) {
+            el.set_may_have_animations();
+        }
+        doc.set_restyle_hint(node, RestyleHint::RESTYLE_SELF);
+    }
+    running
+}
+
+fn ensure_script_animation(set: &mut ElementAnimationSet, effect: &ScriptEffect) -> bool {
+    let id = u64::from(effect.id);
+    if set.script_animations.iter().any(|a| a.id() == id) {
+        return false;
+    }
+    let at = set.script_animations.partition_point(|a| a.id() < id);
+    set.script_animations
+        .insert(at, ScriptAnimation::new(id, effect.keyframes.clone()));
+    true
+}
+
+fn prune_stale_effects(doc: &Document) {
+    let animations = doc.animations().clone();
+    ANIM.with(|cell| {
+        let mut rt = cell.borrow_mut();
+        let sets = animations.sets.read();
+        rt.effects.retain(|effect| {
+            let key = set_key(effect.target);
+            sets.get(&key).is_some_and(|set| {
+                set.script_animations
+                    .iter()
+                    .any(|a| a.id() == u64::from(effect.id))
+            })
+        });
+    });
+}
+
+fn collect_css_animations(doc: &Document, root: Option<(NodeId, bool)>) -> Vec<CssAnimData> {
+    let runs: Vec<(i32, i32, String, bool)> = ANIM.with(|cell| {
+        cell.borrow()
+            .css
+            .iter()
+            .map(|run| (run.node_raw, run.pseudo, run.name.clone(), run.playing))
+            .collect()
+    });
+    let sets = doc.animations().sets.read();
+    let mut out = Vec::new();
+    for (key, set) in sets.iter() {
+        let Some(node) = key_node(key) else {
+            continue;
+        };
+        if !doc.is_in_document(node) {
+            continue;
+        }
+        if let Some((root_node, subtree)) = root {
+            let included =
+                node == root_node || (subtree && doc.is_descendant_of(node, root_node, false));
+            if !included {
+                continue;
+            }
+        }
+        let pseudo = pseudo_index(key);
+        for anim in &set.animations {
+            if anim.state == AnimationState::Canceled {
+                continue;
+            }
+            let end_time = match &anim.iteration_state {
+                KeyframesIterationState::Infinite(_) => f64::INFINITY,
+                KeyframesIterationState::Finite(_, max) => {
+                    (anim.delay + anim.duration * *max) * 1000.0
+                }
+            };
+            let name = anim.name.to_string();
+            let node_raw = node.raw() as i32;
+            let playing = runs
+                .iter()
+                .find(|(run_node, run_pseudo, run_name, _)| {
+                    *run_node == node_raw && *run_pseudo == pseudo && run_name == &name
+                })
+                .map(|(_, _, _, playing)| *playing);
+            let play_state = match playing {
+                Some(true) => "running",
+                Some(false) => "paused",
+                None => match &anim.state {
+                    AnimationState::Running | AnimationState::Pending => "running",
+                    AnimationState::Paused(_) => "paused",
+                    AnimationState::Finished => "finished",
+                    AnimationState::Canceled => "idle",
+                },
+            };
+            out.push(CssAnimData {
+                node_raw,
+                pseudo,
+                name,
+                end_time,
+                play_state,
+            });
+        }
+    }
+    out
+}
+
+fn collect_waapi_animations(doc: &Document, root: Option<(NodeId, bool)>) -> Vec<WaapiAnimData> {
+    let mut out = Vec::new();
+    ANIM.with(|cell| {
+        let rt = cell.borrow();
+        for effect in &rt.effects {
+            if effect.canceled || !doc.is_in_document(effect.target) {
+                continue;
+            }
+            if let Some((root_node, subtree)) = root {
+                let included = effect.target == root_node
+                    || (subtree && doc.is_descendant_of(effect.target, root_node, false));
+                if !included {
+                    continue;
+                }
+            }
+            let timing = computed_timing(&effect.timing, None, effect.playback.rate);
+            let play_state = if effect.playback.hold_ms.is_some() {
+                "paused"
+            } else {
+                "running"
+            };
+            out.push(WaapiAnimData {
+                id: effect.id as i32,
+                node_raw: effect.target.raw() as i32,
+                end_time: timing.end_time,
+                play_state,
+            });
+        }
+    });
+    out
+}
+
+fn key_node(key: &AnimationSetKey) -> Option<NodeId> {
+    u32::try_from(key.node.id()).ok().and_then(NodeId::from_raw)
+}
+
+fn pseudo_index(key: &AnimationSetKey) -> i32 {
+    key.pseudo_element.map(|p| p.index() as i32).unwrap_or(-1)
+}
+
+fn set_key(node: NodeId) -> AnimationSetKey {
+    AnimationSetKey::new_for_non_pseudo(OpaqueNode(node.raw() as usize))
+}
+
+impl Playback {
+    fn local_time(&self, now_ms: f64) -> Option<f64> {
+        self.hold_ms
+            .or_else(|| self.start_ms.map(|start| (now_ms - start) * self.rate))
+    }
+}
+
+impl ScriptEffect {
+    fn is_running(&self, now_ms: f64, timing: &ComputedTiming) -> bool {
+        if self.canceled
+            || self.playback.hold_ms.is_some()
+            || self.playback.start_ms.is_none()
+            || self.playback.rate == 0.0
+        {
+            return false;
+        }
+        let Some(local) = self.playback.local_time(now_ms) else {
+            return false;
+        };
+        if self.playback.rate > 0.0 {
+            local < timing.end_time
+        } else {
+            local > 0.0
+        }
+    }
+}
+
+fn parse_easing(text: &str) -> Result<ComputedTimingFunction, String> {
+    let url = UrlExtraData::from(url::Url::parse("about:kitesurf-easing").expect("static url"));
+    let context = ParserContext::new(
+        Origin::Author,
+        &url,
+        None,
+        ParsingMode::DEFAULT,
+        QuirksMode::NoQuirks,
+        Default::default(),
+        None,
+        None,
+        Default::default(),
+    );
+    let mut parser = Parser::new(text);
+    parser
+        .parse_entirely(|p| TimingFunction::parse(&context, p))
+        .map(|t| t.to_computed_value_without_context())
+        .map_err(|_| format!("'{text}' is not a valid value for easing"))
+}
+
+fn computed_timing(t: &Timing, local_time: Option<f64>, rate: f64) -> ComputedTiming {
+    let active_duration = if t.duration == 0.0 || t.iterations == 0.0 {
+        0.0
+    } else {
+        t.duration * t.iterations
+    };
+    let end_time = (t.delay + active_duration + t.end_delay).max(0.0);
+    let Some(local) = local_time else {
+        return ComputedTiming {
+            end_time,
+            progress: None,
+        };
+    };
+    let before_active = t.delay.min(end_time).max(0.0);
+    let active_after = (t.delay + active_duration).min(end_time).max(0.0);
+    let backwards = rate < 0.0;
+    let phase = if local < before_active || (backwards && local == before_active) {
+        Phase::Before
+    } else if local > active_after || (!backwards && local >= active_after) {
+        Phase::After
+    } else {
+        Phase::Active
+    };
+    let active_time = match phase {
+        Phase::Before => {
+            matches!(t.fill, Fill::Backwards | Fill::Both).then(|| (local - t.delay).max(0.0))
+        }
+        Phase::Active => Some(local - t.delay),
+        Phase::After => matches!(t.fill, Fill::Forwards | Fill::Both)
+            .then(|| (local - t.delay).min(active_duration).max(0.0)),
+    };
+    let Some(active_time) = active_time else {
+        return ComputedTiming {
+            end_time,
+            progress: None,
+        };
+    };
+    let overall = if t.duration == 0.0 {
+        if phase == Phase::Before {
+            0.0
+        } else {
+            t.iterations
+        }
+    } else {
+        active_time / t.duration
+    } + t.iteration_start;
+    let mut simple = if overall.is_infinite() {
+        t.iteration_start % 1.0
+    } else {
+        overall % 1.0
+    };
+    if simple == 0.0
+        && matches!(phase, Phase::Active | Phase::After)
+        && active_time == active_duration
+        && t.iterations != 0.0
+    {
+        simple = 1.0;
+    }
+    let current_iteration = if phase == Phase::After && t.iterations.is_infinite() {
+        f64::INFINITY
+    } else if simple == 1.0 {
+        overall.floor() - 1.0
+    } else {
+        overall.floor()
+    };
+    let forwards = match t.direction {
+        Direction::Normal => true,
+        Direction::Reverse => false,
+        Direction::Alternate | Direction::AlternateReverse => {
+            let d = current_iteration + f64::from(t.direction == Direction::AlternateReverse);
+            d.is_infinite() || d % 2.0 == 0.0
+        }
+    };
+    let directed = if forwards { simple } else { 1.0 - simple };
+    let before_flag =
+        if (phase == Phase::Before && forwards) || (phase == Phase::After && !forwards) {
+            BeforeFlag::Set
+        } else {
+            BeforeFlag::Unset
+        };
+    let progress = t.easing.calculate_output(directed, before_flag, 1e-7);
+    ComputedTiming {
+        end_time,
+        progress: Some(progress),
+    }
+}
+
+fn parse_timing(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    options: Value,
+) -> Result<Timing, JsError> {
+    let easing = parse_easing("linear").expect("linear easing parses");
+    let mut timing = Timing {
+        delay: 0.0,
+        end_delay: 0.0,
+        duration: 0.0,
+        iterations: 1.0,
+        iteration_start: 0.0,
+        direction: Direction::Normal,
+        fill: Fill::None,
+        easing,
+    };
+    if let Some(duration) = options.as_f64() {
+        timing.duration = duration.max(0.0);
+        return Ok(timing);
+    }
+    if !options.is_object() {
+        return Ok(timing);
+    }
+    timing.delay = prop_number(vm, host, options, "delay", 0.0);
+    timing.end_delay = prop_number(vm, host, options, "endDelay", 0.0);
+    timing.iterations = prop_number(vm, host, options, "iterations", 1.0);
+    timing.iteration_start = prop_number(vm, host, options, "iterationStart", 0.0);
+    if let Ok(v) = get_prop(vm, host, options, "duration")
+        && !v.is_string()
+    {
+        timing.duration = v.as_f64().unwrap_or(0.0).max(0.0);
+    }
+    if let Ok(v) = get_prop(vm, host, options, "direction")
+        && !v.is_undefined()
+    {
+        timing.direction = parse_direction(&str_of(vm, host, v));
+    }
+    if let Ok(v) = get_prop(vm, host, options, "fill")
+        && !v.is_undefined()
+    {
+        timing.fill = parse_fill(&str_of(vm, host, v));
+    }
+    if let Ok(v) = get_prop(vm, host, options, "easing")
+        && !v.is_undefined()
+    {
+        let text = str_of(vm, host, v);
+        timing.easing =
+            parse_easing(&text).map_err(|msg| JsError::new(ErrorKind::TypeError, msg))?;
+    }
+    Ok(timing)
+}
+
+fn prop_number(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: Value,
+    name: &str,
+    default: f64,
+) -> f64 {
+    match get_prop(vm, host, obj, name) {
+        Ok(v) if !v.is_undefined() && !v.is_null() => v.as_f64().unwrap_or(default),
+        _ => default,
+    }
+}
+
+fn parse_direction(value: &str) -> Direction {
+    match value {
+        "reverse" => Direction::Reverse,
+        "alternate" => Direction::Alternate,
+        "alternate-reverse" => Direction::AlternateReverse,
+        _ => Direction::Normal,
+    }
+}
+
+fn parse_fill(value: &str) -> Fill {
+    match value {
+        "forwards" => Fill::Forwards,
+        "backwards" => Fill::Backwards,
+        "both" => Fill::Both,
+        _ => Fill::None,
+    }
+}
+
+fn read_keyframes(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Vec<KeyframeInput> {
+    if !value.is_object() {
+        return Vec::new();
+    }
+    let length = get_prop(vm, host, value, "length")
+        .ok()
+        .and_then(|v| v.as_f64());
+    match length {
+        Some(len) if len.is_finite() && len >= 0.0 => {
+            read_array_keyframes(vm, host, value, len as usize)
+        }
+        _ => read_object_keyframes(vm, host, value),
+    }
+}
+
+fn read_array_keyframes(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    len: usize,
+) -> Vec<KeyframeInput> {
+    let len = len.min(1024);
+    let mut frames = Vec::with_capacity(len);
+    for index in 0..len {
+        let frame =
+            get_element(vm, host, value, Value::from_i32(index as i32)).unwrap_or(Value::UNDEFINED);
+        if frame.is_object() {
+            frames.push(read_frame(vm, host, frame));
+        }
+    }
+    assign_offsets(&mut frames);
+    frames
+}
+
+fn read_frame(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, frame: Value) -> KeyframeInput {
+    let offset = get_prop(vm, host, frame, "offset")
+        .ok()
+        .and_then(|v| v.as_f64())
+        .map(|n| n.clamp(0.0, 1.0) as f32);
+    let easing = get_prop(vm, host, frame, "easing")
+        .ok()
+        .filter(|v| !v.is_undefined())
+        .map(|v| str_of(vm, host, v))
+        .filter(|s| !s.is_empty());
+    let mut props = Vec::new();
+    let keys = own_enumerable_keys(vm, host, frame).unwrap_or_default();
+    let names: Vec<String> = keys
+        .into_iter()
+        .filter(|k| k.is_string())
+        .map(|k| with_js_str(vm, k, |s| s.to_owned()))
+        .collect();
+    for name in names {
+        if matches!(name.as_str(), "offset" | "easing" | "composite") {
+            continue;
+        }
+        let Ok(v) = get_prop(vm, host, frame, &name) else {
+            continue;
+        };
+        if v.is_undefined() || v.is_null() || v.is_object() {
+            continue;
+        }
+        props.push((css_property_name(&name), str_of(vm, host, v)));
+    }
+    KeyframeInput {
+        offset,
+        easing,
+        props,
+    }
+}
+
+fn read_object_keyframes(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Vec<KeyframeInput> {
+    let keys = own_enumerable_keys(vm, host, value).unwrap_or_default();
+    let names: Vec<String> = keys
+        .into_iter()
+        .filter(|k| k.is_string())
+        .map(|k| with_js_str(vm, k, |s| s.to_owned()))
+        .collect();
+    let mut frames: Vec<KeyframeInput> = Vec::new();
+    for name in names {
+        if matches!(name.as_str(), "offset" | "easing" | "composite") {
+            continue;
+        }
+        let Ok(list) = get_prop(vm, host, value, &name) else {
+            continue;
+        };
+        let Some(len) = get_prop(vm, host, list, "length")
+            .ok()
+            .and_then(|v| v.as_f64())
+        else {
+            continue;
+        };
+        let len = (len.max(0.0) as usize).min(1024);
+        if frames.len() < len {
+            frames.resize_with(len, || KeyframeInput {
+                offset: None,
+                easing: None,
+                props: Vec::new(),
+            });
+        }
+        let prop = css_property_name(&name);
+        for (index, frame) in frames.iter_mut().enumerate().take(len) {
+            let Ok(item) = get_element(vm, host, list, Value::from_i32(index as i32)) else {
+                continue;
+            };
+            if item.is_undefined() || item.is_null() || item.is_object() {
+                continue;
+            }
+            frame.props.push((prop.clone(), str_of(vm, host, item)));
+        }
+    }
+    assign_offsets(&mut frames);
+    frames
+}
+
+fn assign_offsets(frames: &mut [KeyframeInput]) {
+    let count = frames.len();
+    for (index, frame) in frames.iter_mut().enumerate() {
+        if frame.offset.is_none() {
+            frame.offset = Some(if count <= 1 {
+                0.0
+            } else {
+                index as f32 / (count - 1) as f32
+            });
+        }
+    }
+}
+
+fn css_property_name(name: &str) -> String {
+    if name.starts_with("--") || name.contains('-') {
+        return name.to_owned();
+    }
+    let mut out = String::with_capacity(name.len() + 4);
+    for ch in name.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('-');
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn build_keyframes(
+    doc: &Document,
+    frames: &[KeyframeInput],
+) -> Result<Arc<KeyframesAnimation>, String> {
+    let url = UrlExtraData::from(doc.base_url().clone());
+    let lock = doc.shared_lock();
+    let mut keyframes = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let offset = frame.offset.unwrap_or(0.0).clamp(0.0, 1.0);
+        let mut block = PropertyDeclarationBlock::new();
+        for (name, value) in &frame.props {
+            add_keyframe_decl(&mut block, name, value, &url);
+        }
+        if let Some(easing) = &frame.easing {
+            parse_easing(easing)?;
+            add_keyframe_decl(&mut block, "animation-timing-function", easing, &url);
+        }
+        let keyframe = Keyframe {
+            selector: KeyframeSelectors::new_for_unit_testing(vec![KeyframePercentage::new(
+                offset,
+            )]),
+            block: Arc::new(lock.wrap(block)),
+            source_location: SourceLocation { line: 0, column: 0 },
+        };
+        keyframes.push(Arc::new(lock.wrap(keyframe)));
+    }
+    let guard = lock.read();
+    Ok(Arc::new(KeyframesAnimation::from_keyframes(
+        &keyframes, None, &guard,
+    )))
+}
+
+fn add_keyframe_decl(
+    block: &mut PropertyDeclarationBlock,
+    name: &str,
+    value: &str,
+    url: &UrlExtraData,
+) {
+    let Ok(id) = PropertyId::parse_enabled_for_all_content(name) else {
+        return;
+    };
+    let mut declarations = SourcePropertyDeclaration::default();
+    let parsed = parse_one_declaration_into(
+        &mut declarations,
+        id,
+        value,
+        Origin::Author,
+        url,
+        None,
+        ParsingMode::DEFAULT,
+        QuirksMode::NoQuirks,
+        CssRuleType::Keyframe,
+    );
+    if parsed.is_ok() {
+        block.extend(declarations.drain(), Importance::Normal);
+    }
+}
