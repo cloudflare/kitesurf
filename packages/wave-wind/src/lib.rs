@@ -182,8 +182,10 @@ impl WaveWindEngine {
         let allocs_before = self.realm.vm.heap.alloc_count();
         {
             let mut s = self.state.borrow_mut();
+            let s = &mut *s;
             s.page.load_html(html, url_str);
             s.page.text = wave_text::TextContext::new();
+            s.resources.apply_ua_fonts(&mut s.page.text.fonts);
             s.page.paint = wave_paint::DisplayListBuilder::new();
             for css in extra_css {
                 s.page.add_stylesheet(css);

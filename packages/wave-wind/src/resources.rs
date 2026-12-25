@@ -43,6 +43,8 @@ pub struct FontFaceEntry {
     pub face_index: u32,
     pub sfnt: Vec<u8>,
 }
+pub const UA_FONT_PREFIX: &str = "https://kitesurf-fonts";
+
 #[derive(Default)]
 pub struct ResourceStore {
     pub images: FxHashMap<u64, ImageAsset>,
@@ -51,6 +53,9 @@ pub struct ResourceStore {
     pub font_faces: FxHashMap<u64, FontFaceEntry>,
     pub font_bytes: FxHashMap<String, Vec<u8>>,
     pub image_failed: FxHashSet<String>,
+    pub ua_fonts: wave_text::fonts::FontRegistry,
+    pub ua_font_faces: FxHashMap<u64, FontFaceEntry>,
+    pub ua_families: Vec<String>,
 }
 
 fn be_u16(bytes: &[u8], at: usize) -> Option<u16> {
@@ -324,6 +329,51 @@ impl ResourceStore {
         Some((hash, width, height))
     }
 
+    /// Registers a persistent UA system font (shaping bytes mapped to its raster asset path).
+    pub fn register_ua_font(
+        &mut self,
+        page_fonts: &mut wave_text::fonts::FontRegistry,
+        asset_path: &str,
+        bytes: Vec<u8>,
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        let Ok(ids) = self.ua_fonts.register_font_bytes(bytes, None, Vec::new()) else {
+            return;
+        };
+        if let Some(family) = ua_family_for_path(asset_path)
+            && !self
+                .ua_families
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(family))
+        {
+            self.ua_families.push(family.to_owned());
+        }
+        for id in ids {
+            if let Some((sfnt, face_index)) = self.ua_fonts.font_data(id) {
+                let key = font_data_key(fx_hash_u64(sfnt), face_index);
+                self.ua_font_faces.insert(
+                    key,
+                    FontFaceEntry {
+                        url: asset_path.to_owned(),
+                        face_index,
+                        sfnt: Vec::new(),
+                    },
+                );
+            }
+        }
+        configure_ua_font_fallbacks(&mut self.ua_fonts, &self.ua_families);
+        *page_fonts = self.ua_fonts.clone();
+    }
+
+    /// Copies persistent UA system fonts into a fresh page `FontRegistry`.
+    pub fn apply_ua_fonts(&self, page_fonts: &mut wave_text::fonts::FontRegistry) {
+        if !self.ua_font_faces.is_empty() {
+            *page_fonts = self.ua_fonts.clone();
+        }
+    }
+
     pub fn register_preloaded_font(&mut self, url: &str, content_type: &str, body: Vec<u8>) {
         if body.is_empty() {
             return;
@@ -433,6 +483,73 @@ fn register_used_resources(
             upem,
         );
     }
+}
+
+fn ua_family_for_path(asset_path: &str) -> Option<&'static str> {
+    if asset_path.contains("NotoSansMono") {
+        Some("Noto Sans Mono")
+    } else if asset_path.contains("NotoSansSymbols2") {
+        Some("Noto Sans Symbols 2")
+    } else if asset_path.contains("NotoSansSymbols") {
+        Some("Noto Sans Symbols")
+    } else if asset_path.contains("NotoSerif") {
+        Some("Noto Serif")
+    } else if asset_path.contains("NotoSans") {
+        Some("Noto Sans")
+    } else {
+        None
+    }
+}
+
+fn configure_ua_font_fallbacks(reg: &mut wave_text::fonts::FontRegistry, families: &[String]) {
+    use wave_text::fonts::GenericFamily;
+    let find = |needle: &str| {
+        families
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(needle))
+            .map(String::as_str)
+    };
+    let sans = find("Noto Sans").or_else(|| families.first().map(String::as_str));
+    let Some(sans) = sans else { return };
+    let serif = find("Noto Serif").unwrap_or(sans);
+    let mono = find("Noto Sans Mono").unwrap_or(sans);
+    for (generic, family) in [
+        (GenericFamily::SansSerif, sans),
+        (GenericFamily::SystemUi, sans),
+        (GenericFamily::Serif, serif),
+        (GenericFamily::Monospace, mono),
+        (GenericFamily::Cursive, sans),
+        (GenericFamily::Fantasy, sans),
+        (GenericFamily::Emoji, sans),
+    ] {
+        reg.set_generic_family(generic, family);
+    }
+    for alias in [
+        "Arial",
+        "Helvetica",
+        "Helvetica Neue",
+        "Liberation Sans",
+        "Segoe UI",
+        "Roboto",
+        "-apple-system",
+        "BlinkMacSystemFont",
+    ] {
+        reg.register_family_alias(alias, sans);
+    }
+    for alias in [
+        "Times",
+        "Times New Roman",
+        "Georgia",
+        "Liberation Serif",
+        "Linux Libertine",
+    ] {
+        reg.register_family_alias(alias, serif);
+    }
+    for alias in ["Courier", "Courier New", "Liberation Mono"] {
+        reg.register_family_alias(alias, mono);
+    }
+    let refs: Vec<&str> = families.iter().map(String::as_str).collect();
+    reg.set_fallback_families(&refs);
 }
 
 /// Paints `page` into `sink` with image/font resources and registers KSC0 resource entries.

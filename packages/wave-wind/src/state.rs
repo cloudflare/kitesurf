@@ -1153,6 +1153,13 @@ impl WaveWindState {
     }
 
     fn insert_preload(&mut self, url: String, status: u16, content_type: String, body: Vec<u8>) {
+        if let Some(asset_path) = url.strip_prefix(crate::resources::UA_FONT_PREFIX)
+            && asset_path.starts_with("/fonts/")
+        {
+            self.resources
+                .register_ua_font(&mut self.page.text.fonts, asset_path, body);
+            return;
+        }
         if crate::resources::is_image_resource(&url, &content_type) {
             if !body.is_empty() {
                 self.resources

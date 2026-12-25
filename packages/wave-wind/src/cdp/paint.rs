@@ -250,7 +250,13 @@ fn encode_paint_resources(
     images.dedup_by_key(|asset| asset.hash);
     let mut fonts: Vec<(u64, &FontFaceEntry)> = font_keys
         .iter()
-        .filter_map(|key| resources.font_faces.get(key).map(|face| (*key, face)))
+        .filter_map(|key| {
+            resources
+                .font_faces
+                .get(key)
+                .or_else(|| resources.ua_font_faces.get(key))
+                .map(|face| (*key, face))
+        })
         .collect();
     fonts.sort_unstable_by_key(|(key, _)| *key);
     fonts.dedup_by_key(|(key, _)| *key);
@@ -270,8 +276,10 @@ fn encode_paint_resources(
         out.extend_from_slice(&asset.bytes);
     }
     for (key, face) in fonts {
-        let http = face.url.starts_with("http://") || face.url.starts_with("https://");
-        let is_asset = face.face_index == 0 && http;
+        let is_asset = face.face_index == 0
+            && (face.url.starts_with("/fonts/")
+                || face.url.starts_with("http://")
+                || face.url.starts_with("https://"));
         let body: &[u8] = if is_asset {
             face.url.as_bytes()
         } else {

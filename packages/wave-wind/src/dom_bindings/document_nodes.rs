@@ -477,6 +477,7 @@ pub(super) fn doc_open(
             s.reflectors.insert(root, obj);
         }
         s.page.text = wave_text::TextContext::new();
+        s.resources.apply_ua_fonts(&mut s.page.text.fonts);
         s.page.paint = wave_paint::DisplayListBuilder::new();
         s.ready_state = "loading";
         s.pending_scripts.clear();
@@ -539,6 +540,7 @@ pub(super) fn doc_write_impl(
                 s.reflectors.insert(root, obj);
             }
             s.page.text = wave_text::TextContext::new();
+            s.resources.apply_ua_fonts(&mut s.page.text.fonts);
             s.page.paint = wave_paint::DisplayListBuilder::new();
             s.ready_state = "loading";
             s.pending_scripts.clear();
@@ -733,6 +735,7 @@ pub(super) fn doc_close(
                     s.reflectors.insert(root, obj);
                 }
                 s.page.text = wave_text::TextContext::new();
+                s.resources.apply_ua_fonts(&mut s.page.text.fonts);
                 s.page.paint = wave_paint::DisplayListBuilder::new();
                 s.pending_scripts.clear();
                 s.pending_links.clear();

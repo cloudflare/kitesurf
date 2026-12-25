@@ -122,3 +122,29 @@ test("KITESURF_DROP_V8 streams live CDP DOM mutation events", async ({ browserFa
     await page.close();
   }
 }, 120_000);
+
+test("KITESURF_DROP_V8 renders visible UA system-font text glyphs into PNG screenshots", async ({
+  browserFactory,
+}) => {
+  const browser = await browserFactory({ engine: env.ENGINE_DROP_V8 });
+  const page = await browser.newPage();
+  const cdp = await page.createCDPSession();
+  try {
+    await page.setViewport({ width: 320, height: 120 });
+    await setContent(
+      page,
+      `<!doctype html><html><body style="margin:0;background:#fff;color:#000;font:bold 48px sans-serif">HELLO</body></html>`,
+    );
+    const png = await capturePng(cdp);
+    expect(png.width).toBe(320);
+    expect(png.height).toBe(120);
+    let darkPixels = 0;
+    for (let i = 0; i < png.data.length; i += 4) {
+      if (png.data[i]! < 80 && png.data[i + 1]! < 80 && png.data[i + 2]! < 80) darkPixels++;
+    }
+    expect(darkPixels).toBeGreaterThan(200);
+  } finally {
+    await cdp.detach().catch(() => {});
+    await page.close();
+  }
+}, 120_000);

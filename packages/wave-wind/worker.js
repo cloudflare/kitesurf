@@ -239,6 +239,27 @@ function modifiersFromInit(init) {
   );
 }
 
+function decodeHtmlAttr(raw) {
+  if (!raw || !raw.includes("&")) return raw;
+  return raw.replace(/&(#x[0-9a-f]+|#[0-9]+|amp|lt|gt|quot|apos);/gi, (match, ent) => {
+    const lower = ent.toLowerCase();
+    if (lower === "amp") return "&";
+    if (lower === "lt") return "<";
+    if (lower === "gt") return ">";
+    if (lower === "quot") return "\"";
+    if (lower === "apos") return "'";
+    if (lower.startsWith("#x")) {
+      const code = Number.parseInt(lower.slice(2), 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : match;
+    }
+    if (lower.startsWith("#")) {
+      const code = Number.parseInt(lower.slice(1), 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : match;
+    }
+    return match;
+  });
+}
+
 function tagAttrs(tag) {
   const attrs = new Map();
   const body = tag.replace(/^<\s*[a-z0-9-]+/i, "").replace(/\/?>$/, "");
@@ -246,7 +267,7 @@ function tagAttrs(tag) {
   let m;
   while ((m = re.exec(body)) !== null) {
     const name = m[1].toLowerCase();
-    if (!attrs.has(name)) attrs.set(name, m[2] ?? m[3] ?? m[4] ?? "");
+    if (!attrs.has(name)) attrs.set(name, decodeHtmlAttr(m[2] ?? m[3] ?? m[4] ?? ""));
   }
   return attrs;
 }
@@ -677,6 +698,7 @@ class RetainedPageScriptSession extends RpcTarget {
     this.scriptExecutionDisabled = false;
     this.layoutMode = "full";
     this.preloaded = new Set();
+    this.uaFontsLoaded = false;
     this.detachedFrames = new Set();
     this.scripts = new Map();
     this.scriptSeq = 0;
@@ -1808,6 +1830,36 @@ class RetainedPageScriptSession extends RpcTarget {
     return changed;
   }
 
+  async ensureUaFonts() {
+    if (this.uaFontsLoaded) return;
+    this.uaFontsLoaded = true;
+    const faces = [
+      ["/fonts/NotoSans.shaping.otf", "/fonts/NotoSans.ttf"],
+      ["/fonts/NotoSans-Italic.shaping.otf", "/fonts/NotoSans-Italic.ttf"],
+      ["/fonts/NotoSerif.shaping.otf", "/fonts/NotoSerif.ttf"],
+      ["/fonts/NotoSansMono.shaping.otf", "/fonts/NotoSansMono.ttf"],
+      ["/fonts/NotoSansSymbols.shaping.otf", "/fonts/NotoSansSymbols.ttf"],
+      ["/fonts/NotoSansSymbols2.shaping.otf", "/fonts/NotoSansSymbols2.ttf"],
+    ];
+    await Promise.all(
+      faces.map(async ([shapingPath, rasterPath]) => {
+        try {
+          const resp = await fetch(`http://kitesurf-fonts${shapingPath}`);
+          if (!resp || resp.ok === false) {
+            try {
+              await resp?.body?.cancel?.();
+            } catch {}
+            return;
+          }
+          const bytes = new Uint8Array(await resp.arrayBuffer());
+          if (bytes.byteLength > 0) {
+            this.wasm.preload(`https://kitesurf-fonts${rasterPath}`, 200, "font/otf", bytes);
+          }
+        } catch {}
+      }),
+    );
+  }
+
   async navigate(html, url, opts) {
     const o = opts || {};
     const htmlText = typeof html === "string" ? html : dec.decode(html?.utf8 ?? new Uint8Array(0));
@@ -1827,6 +1879,7 @@ class RetainedPageScriptSession extends RpcTarget {
         mobile: o.viewportMobile === true,
       });
     }
+    await this.ensureUaFonts();
     this.viewportWidth = vw;
     this.viewportHeight = vh;
     this.scriptExecutionDisabled = o.scriptExecutionDisabled === true || this.scriptExecutionDisabled;
