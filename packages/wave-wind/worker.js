@@ -857,6 +857,16 @@ class RetainedPageScriptSession extends RpcTarget {
       this.pendingCookieWrites.push(write);
       count += 1;
     }
+    const storageEvents = Array.isArray(events.storageEvents) ? events.storageEvents : [];
+    for (const storageEvent of storageEvents) {
+      if (!storageEvent || typeof storageEvent !== "object") continue;
+      const ops = Array.isArray(storageEvent.ops) ? storageEvent.ops : [];
+      const seq = typeof storageEvent.seq === "number" ? storageEvent.seq : 0;
+      const event =
+        storageEvent.area === "session" ? "kitesurf.sessionStorage" : "kitesurf.localStorage";
+      this.emitUpstream(event, { ops, seq });
+      count += 1;
+    }
     const rawBindings = Array.isArray(events.bindings) ? events.bindings : [];
     const bindings = [];
     let reload = false;
@@ -1711,8 +1721,11 @@ class RetainedPageScriptSession extends RpcTarget {
     return { ok: true };
   }
 
-  webStorage(params) {
+  async webStorage(params) {
     const p = params || {};
+    if (p.op === "flush") {
+      await this.flushHostEvents({ pumpAsync: false });
+    }
     const out = this.ksCall("__ks.webStorage", p);
     if (!out || typeof out !== "object") {
       if (p.op === "entries") return { seq: 0, entries: [] };

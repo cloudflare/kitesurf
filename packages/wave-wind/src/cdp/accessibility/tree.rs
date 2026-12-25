@@ -192,7 +192,9 @@ impl Builder<'_> {
             ax.name = self.name(node, &tag);
             ax.description = self.description(node);
             ax.value = self.value(node, &tag);
-            ax.properties = self.properties(node, &tag, &status.role, inherited);
+            let mut properties = self.properties(node, &tag, &status.role, inherited);
+            push_invalid_property(self.page, node, &mut properties);
+            ax.properties = properties;
         }
         self.nodes.push(ax);
         let descend = !status.no_box;
@@ -522,6 +524,20 @@ pub(super) fn render_query(tree: &AxTree, params: &Json) -> Json {
         }
     }
     json_obj(vec![("nodes", Json::Array(nodes))])
+}
+
+fn push_invalid_property(page: &WavePage, node: NodeId, properties: &mut Vec<Json>) {
+    let Some(raw) = attr(page, node, "aria-invalid") else {
+        return;
+    };
+    let token = match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "false" => "false",
+        "true" => "true",
+        "grammar" => "grammar",
+        "spelling" => "spelling",
+        _ => "true",
+    };
+    properties.push(ax_property("invalid", string_value("token", token)));
 }
 
 fn is_display_none(doc: &Document, node: NodeId) -> bool {

@@ -232,6 +232,29 @@ fn client_rects_for_node(page: &mut WavePage, node: NodeId) -> Vec<PhysicalRect>
     }
 }
 
+fn first_summary_child(page: &WavePage, details: NodeId) -> Option<NodeId> {
+    page.child_nodes(details)
+        .into_iter()
+        .find(|&child| page.node_type(child) == 1 && local_name_string(page, child) == "summary")
+}
+
+fn hidden_by_closed_details(page: &WavePage, node: NodeId) -> bool {
+    let mut child = node;
+    let mut current = page.parent_node(node);
+    while let Some(parent) = current {
+        if page.node_type(parent) == 1
+            && local_name_string(page, parent) == "details"
+            && !page.has_attribute(parent, &LocalName::from("open"))
+            && first_summary_child(page, parent) != Some(child)
+        {
+            return true;
+        }
+        child = parent;
+        current = page.parent_node(parent);
+    }
+    false
+}
+
 pub(super) fn svg_descendant_at_point(
     page: &mut WavePage,
     svg: NodeId,
@@ -709,6 +732,9 @@ pub(super) fn cdp_dom_get_box_model(
     let mut state = engine.state.borrow_mut();
     sync_page_scroll(&mut state);
     let page = &mut state.page;
+    if hidden_by_closed_details(page, node) {
+        return Err(CdpError::new(-32000, "Could not compute box model."));
+    }
     let rect = client_rect_for_node(page, node);
     let quad = rect_quad(rect);
     let model = json_obj(vec![
@@ -842,6 +868,9 @@ pub(super) fn cdp_dom_get_content_quads(
     let mut state = engine.state.borrow_mut();
     sync_page_scroll(&mut state);
     let page = &mut state.page;
+    if hidden_by_closed_details(page, node) {
+        return Ok(json_obj(vec![("quads", Json::Array(Vec::new()))]));
+    }
     let rects = client_rects_for_node(page, node);
     let quads = rects.into_iter().map(rect_quad).collect::<Vec<_>>();
     Ok(json_obj(vec![("quads", Json::Array(quads))]))

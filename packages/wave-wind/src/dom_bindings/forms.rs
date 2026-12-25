@@ -10,16 +10,16 @@ use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
-use crate::state::{with_state, with_state_mut};
+use crate::state::{make_js_array, with_state, with_state_mut};
 use crate::traits::{WaveDocument, WaveElement, WaveNode};
 
 use super::event_target::dispatch_simple_event;
 use super::helpers::{
     arg, arg_bool, arg_i32, arg_str, arg_u32, attr_bool, attr_exists, attr_reflect_get,
-    attr_string, bool_of, element_tag, first_child_of, get_internal, get_prop, global_value,
-    hidden_proto, make_plain_object_with_proto, next_sibling_of, node_list_value, parent_of,
-    resolve_url_attr, set_attr_raw, set_bool_attr, set_internal, str_of, str_value, this_node,
-    wrap_node, wrap_opt,
+    attr_string, bool_of, element_tag, first_child_of, get_internal, get_prop, global_proto,
+    global_value, hidden_proto, make_plain_object_with_proto, next_sibling_of, node_list_value,
+    parent_of, resolve_url_attr, set_attr_raw, set_bool_attr, set_internal, str_of, str_value,
+    this_node, wrap_node, wrap_opt,
 };
 use super::html_element::{input_type_kind, uncheck_other_radios};
 use super::macros::{attr_string_getter, attr_string_setter, bool_attr_getter, bool_attr_setter};
@@ -1180,14 +1180,89 @@ pub(super) fn form_controls(vm: &mut Vm, form: NodeId) -> Vec<NodeId> {
 // HTMLInputElement / HTMLTextAreaElement / HTMLSelectElement / HTMLOptionElement
 // ---------------------------------------------------------------------------
 
+fn file_input_first_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> String {
+    let Some(list) = get_internal(vm, host, this, "__ks_input_files") else {
+        return String::new();
+    };
+    let Ok(first) = get_prop(vm, host, list, "0") else {
+        return String::new();
+    };
+    if !first.is_object() {
+        return String::new();
+    }
+    match get_prop(vm, host, first, "name") {
+        Ok(name) if !name.is_undefined() => str_of(vm, host, name),
+        _ => String::new(),
+    }
+}
+
+fn empty_filelist_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Value {
+    let proto = global_proto(vm, host, "FileList");
+    let files = make_js_array(vm, host, &[], None);
+    let obj = make_plain_object_with_proto(vm, host, proto, &[("length", Value::from_u32(0))]);
+    set_internal(vm, host, obj, "__ks_files", files);
+    obj
+}
+
+fn set_empty_input_files(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) {
+    let empty = empty_filelist_value(vm, host);
+    set_internal(vm, host, this, "__ks_input_files", empty);
+}
+
+pub(super) fn input_files_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    if input_type_kind(vm, node) != "file" {
+        return Ok(Value::NULL);
+    }
+    if let Some(existing) = get_internal(vm, host, this, "__ks_input_files") {
+        return Ok(existing);
+    }
+    let empty = empty_filelist_value(vm, host);
+    set_internal(vm, host, this, "__ks_input_files", empty);
+    Ok(empty)
+}
+
+pub(super) fn input_files_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    if input_type_kind(vm, node) != "file" {
+        return Ok(Value::UNDEFINED);
+    }
+    let value = arg(args, 0);
+    if value.is_nullish() {
+        set_empty_input_files(vm, host, this);
+    } else {
+        set_internal(vm, host, this, "__ks_input_files", value);
+    }
+    Ok(Value::UNDEFINED)
+}
+
 pub(super) fn input_value_get(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let ty = input_type_kind(vm, node);
+    if ty == "file" {
+        let name = file_input_first_name(vm, host, this);
+        let value = if name.is_empty() {
+            String::new()
+        } else {
+            format!("C:\\fakepath\\{name}")
+        };
+        return Ok(str_value(vm, &value));
+    }
     let value = control_value(vm, node);
     let value = sanitize_value_for_type(ty, value);
     Ok(str_value(vm, &value))
@@ -1202,6 +1277,12 @@ pub(super) fn input_value_set(
     let node = this_node(vm, this)?;
     let value = str_of(vm, host, arg(args, 0));
     let ty = input_type_kind(vm, node);
+    if ty == "file" {
+        if value.is_empty() {
+            set_empty_input_files(vm, host, this);
+        }
+        return Ok(Value::UNDEFINED);
+    }
     if ty == "range" {
         let n = sanitize_range_number(vm, node, &value);
         with_state_mut(|s| {

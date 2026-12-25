@@ -691,6 +691,244 @@ pub(super) fn response_static_redirect(
     Ok(Value::from_object(obj))
 }
 
+struct MultipartPart {
+    name: String,
+    filename: Option<String>,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn content_type_param(content_type: &str, key: &str) -> Option<String> {
+    for segment in content_type.split(';').skip(1) {
+        let Some((name, value)) = segment.split_once('=') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case(key) {
+            let value = value.trim();
+            let unquoted = value
+                .strip_prefix('"')
+                .and_then(|inner| inner.strip_suffix('"'))
+                .unwrap_or(value);
+            return Some(unquoted.replace("\\\"", "\""));
+        }
+    }
+    None
+}
+
+fn disposition_param(value: &str, key: &str) -> Option<String> {
+    for segment in value.split(';') {
+        let Some((name, raw)) = segment.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case(key) {
+            continue;
+        }
+        let raw = raw.trim();
+        let text = raw
+            .strip_prefix('"')
+            .and_then(|inner| inner.strip_suffix('"'))
+            .unwrap_or(raw);
+        return Some(text.replace("\\\"", "\""));
+    }
+    None
+}
+
+fn parse_multipart_part(part: &[u8]) -> Option<MultipartPart> {
+    let (header_end, sep_len) = find_subslice(part, b"\r\n\r\n")
+        .map(|i| (i, 4))
+        .or_else(|| find_subslice(part, b"\n\n").map(|i| (i, 2)))?;
+    let headers = String::from_utf8_lossy(&part[..header_end]);
+    let body = part[header_end + sep_len..].to_vec();
+    let mut name = None;
+    let mut filename = None;
+    let mut content_type = String::new();
+    for line in headers.split(['\r', '\n']).filter(|line| !line.is_empty()) {
+        let Some((raw_name, raw_value)) = line.split_once(':') else {
+            continue;
+        };
+        let header_name = raw_name.trim().to_ascii_lowercase();
+        let value = raw_value.trim();
+        if header_name == "content-disposition" {
+            name = disposition_param(value, "name");
+            filename = disposition_param(value, "filename");
+        } else if header_name == "content-type" {
+            content_type = value.to_ascii_lowercase();
+        }
+    }
+    let name = name?;
+    Some(MultipartPart {
+        name,
+        filename,
+        content_type,
+        body,
+    })
+}
+
+fn parse_multipart_parts(body: &[u8], boundary: &str) -> Vec<MultipartPart> {
+    let mut parts = Vec::new();
+    if boundary.is_empty() {
+        return parts;
+    }
+    let delimiter = format!("--{boundary}").into_bytes();
+    let mut marker = b"\r\n".to_vec();
+    marker.extend_from_slice(&delimiter);
+    let Some(first) = find_subslice(body, &delimiter) else {
+        return parts;
+    };
+    let mut pos = first + delimiter.len();
+    loop {
+        if pos >= body.len() {
+            break;
+        }
+        let rest = &body[pos..];
+        if rest.starts_with(b"--") {
+            break;
+        }
+        if rest.starts_with(b"\r\n") {
+            pos += 2;
+        } else if rest.starts_with(b"\n") {
+            pos += 1;
+        } else {
+            break;
+        }
+        let Some(rel) = find_subslice(&body[pos..], &marker) else {
+            break;
+        };
+        if let Some(part) = parse_multipart_part(&body[pos..pos + rel]) {
+            parts.push(part);
+        }
+        pos += rel + marker.len();
+    }
+    parts
+}
+
+fn new_form_file(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    name: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<Value, JsError> {
+    let proto = proto_of_global(vm, host, "File")?;
+    let obj = new_object_with_proto(vm, proto);
+    define_str_prop(vm, host, obj, "name", name);
+    define_prop(vm, host, obj, "lastModified", Value::from_number(0.0));
+    define_str_prop(vm, host, obj, "type", &content_type.to_ascii_lowercase());
+    define_prop(vm, host, obj, "size", Value::from_u32(body.len() as u32));
+    let data = bytes_to_js_array(vm, host, body);
+    define_hidden(vm, host, obj, "__ks_blob_bytes", data);
+    Ok(Value::from_object(obj))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(hi), Some(lo)) = (hi, lo) {
+                    out.push((hi * 16 + lo) as u8);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn urlencoded_entries(vm: &mut Vm, body: &[u8]) -> Vec<(String, Value)> {
+    let text = String::from_utf8_lossy(body);
+    let mut entries = Vec::new();
+    for pair in text.split('&').filter(|pair| !pair.is_empty()) {
+        let (raw_name, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let name = percent_decode(raw_name);
+        let value = str_value(vm, &percent_decode(raw_value));
+        entries.push((name, value));
+    }
+    entries
+}
+
+fn multipart_entries(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    body: &[u8],
+    boundary: &str,
+) -> Result<Vec<(String, Value)>, JsError> {
+    let mut entries = Vec::new();
+    for part in parse_multipart_parts(body, boundary) {
+        let value = match part.filename {
+            Some(filename) => new_form_file(vm, host, &filename, &part.content_type, &part.body)?,
+            None => {
+                let text = String::from_utf8_lossy(&part.body);
+                str_value(vm, &text)
+            }
+        };
+        entries.push((part.name, value));
+    }
+    Ok(entries)
+}
+
+pub(super) fn response_formdata(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let bytes = response_body_bytes(vm, host, this)?;
+    let headers_val = get_prop_named(vm, host, this, "headers")?;
+    let pairs = match headers_val.as_object() {
+        Some(id) => headers_entries(vm, host, id)?,
+        None => Vec::new(),
+    };
+    let content_type = pairs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let entries = if essence == "multipart/form-data" {
+        let boundary = content_type_param(content_type, "boundary").unwrap_or_default();
+        multipart_entries(vm, host, &bytes, &boundary)?
+    } else if essence == "application/x-www-form-urlencoded" {
+        urlencoded_entries(vm, &bytes)
+    } else {
+        let reason = str_value(vm, "TypeError: Unsupported content type for formData()");
+        return promise_reject(vm, host, reason);
+    };
+    let proto = proto_of_global(vm, host, "FormData")?;
+    let form = new_object_with_proto(vm, proto);
+    super::form_data::form_store(vm, host, form, &entries)?;
+    promise_resolve(vm, host, Value::from_object(form))
+}
+
 pub(super) fn install_response(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
     with_state_mut(|s| s.protos.response = Some(proto));
@@ -699,6 +937,7 @@ pub(super) fn install_response(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, proto, "json", response_json);
     install_method(vm, host, proto, "arrayBuffer", response_array_buffer);
     install_method(vm, host, proto, "blob", response_blob);
+    install_method(vm, host, proto, "formData", response_formdata);
     install_method(vm, host, proto, "clone", response_clone);
     install_method(vm, host, proto, "bytes", response_bytes);
     install_method(vm, host, ctor, "json", response_static_json);

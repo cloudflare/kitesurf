@@ -31,6 +31,7 @@ wind_interface! {
     fn install_input_proto(vm, host, proto) {
         ctor "HTMLInputElement" => ctor_illegal;
         prop "value" => (input_value_get, input_value_set);
+        prop "files" => (input_files_get, input_files_set);
         prop "defaultValue" => (input_default_value_get, input_default_value_set);
         prop "checked" => (input_checked_get, input_checked_set);
         prop "defaultChecked" => (input_default_checked_get, input_default_checked_set);

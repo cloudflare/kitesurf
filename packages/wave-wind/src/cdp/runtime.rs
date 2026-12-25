@@ -18,7 +18,10 @@ use wind::vm::{
 };
 use wind::{ErrorKind, JsError, PropDesc};
 
-use crate::state::{PendingResourceLoad, StateGuard, WaveWindHost, WaveWindState, make_js_array};
+use crate::state::{
+    PendingResourceLoad, StateGuard, WaveWindHost, WaveWindState, install_accessor, install_method,
+    make_js_array, with_state, with_state_mut,
+};
 use crate::strings::{intern_js_str, with_js_str};
 use crate::traits::{WaveDocument, WaveElement, WaveNode, WavePage};
 
@@ -219,7 +222,17 @@ fn kind_meta(subtype: Option<&'static str>, name: &str) -> ObjectMeta {
 
 fn object_meta(vm: &mut Vm, host: &mut WaveWindHost, val: Value, callable: bool) -> ObjectMeta {
     if callable {
-        return kind_meta(None, "Function");
+        let name = function_name(vm, host, val);
+        let description = if name == "anonymous" {
+            "function () {}".to_owned()
+        } else {
+            format!("function {name}() {{}}")
+        };
+        return ObjectMeta {
+            subtype: None,
+            class_name: "Function".to_owned(),
+            description,
+        };
     }
     if let Some(node) = WaveWindState::unwrap_node(&*vm, val) {
         let (class_name, description) = node_meta(host, node);
@@ -229,17 +242,132 @@ fn object_meta(vm: &mut Vm, host: &mut WaveWindHost, val: Value, callable: bool)
             description,
         };
     }
+    if vm.global_object == val.as_object() {
+        return kind_meta(None, "Window");
+    }
     let Some(id) = val.as_object() else {
         return kind_meta(None, "Object");
     };
+    if is_error_value(vm, id) {
+        return error_meta(vm, host, val);
+    }
     match vm.heap.kind_of(id) {
         ObjectKind::Array => array_meta(vm, host, val),
-        ObjectKind::Date => kind_meta(Some("date"), "Date"),
-        ObjectKind::RegExp => kind_meta(Some("regexp"), "RegExp"),
-        ObjectKind::Map => kind_meta(Some("map"), "Map"),
-        ObjectKind::Set => kind_meta(Some("set"), "Set"),
+        ObjectKind::Date => {
+            let description = js_to_string(vm, host, val);
+            ObjectMeta {
+                subtype: Some("date"),
+                class_name: "Date".to_owned(),
+                description,
+            }
+        }
+        ObjectKind::RegExp => {
+            let description = js_to_string(vm, host, val);
+            ObjectMeta {
+                subtype: Some("regexp"),
+                class_name: "RegExp".to_owned(),
+                description,
+            }
+        }
+        ObjectKind::Map => collection_meta(vm, host, val, "Map", "map"),
+        ObjectKind::Set => collection_meta(vm, host, val, "Set", "set"),
+        ObjectKind::WeakMap => kind_meta(Some("weakmap"), "WeakMap"),
+        ObjectKind::WeakSet => kind_meta(Some("weakset"), "WeakSet"),
+        ObjectKind::WeakRef => kind_meta(None, "WeakRef"),
+        ObjectKind::FinalizationRegistry => kind_meta(None, "FinalizationRegistry"),
         ObjectKind::Promise => kind_meta(Some("promise"), "Promise"),
+        ObjectKind::Proxy => ObjectMeta {
+            subtype: Some("proxy"),
+            class_name: "Object".to_owned(),
+            description: "Proxy(Object)".to_owned(),
+        },
+        ObjectKind::TypedArray => typed_array_meta(vm, host, val),
+        ObjectKind::ArrayBuffer => kind_meta(None, "ArrayBuffer"),
+        ObjectKind::Generator => kind_meta(None, "Generator"),
+        ObjectKind::Arguments => kind_meta(None, "Arguments"),
+        ObjectKind::BoxedString => kind_meta(None, "String"),
         _ => kind_meta(None, "Object"),
+    }
+}
+
+fn error_meta(vm: &mut Vm, host: &mut WaveWindHost, val: Value) -> ObjectMeta {
+    let name = string_property(vm, host, val, "name").unwrap_or_else(|| "Error".to_owned());
+    let message = string_property(vm, host, val, "message").unwrap_or_default();
+    let description = if message.is_empty() {
+        name.clone()
+    } else {
+        format!("{name}: {message}")
+    };
+    ObjectMeta {
+        subtype: Some("error"),
+        class_name: name,
+        description,
+    }
+}
+
+fn string_property(vm: &mut Vm, host: &mut WaveWindHost, val: Value, name: &str) -> Option<String> {
+    let atom = vm.intern(name);
+    let prop = get_property(vm, host, val, atom).ok()?;
+    if !prop.is_string() {
+        return None;
+    }
+    vm.root_temp(prop);
+    let text = with_js_str(vm, prop, |s| s.to_owned());
+    (!text.is_empty()).then_some(text)
+}
+
+fn collection_meta(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    val: Value,
+    name: &str,
+    subtype: &'static str,
+) -> ObjectMeta {
+    let atom = vm.intern("size");
+    let size = get_property(vm, host, val, atom)
+        .ok()
+        .and_then(|value| value.as_f64())
+        .map(|value| value.trunc() as i64);
+    let description = match size {
+        Some(size) => format!("{name}({size})"),
+        None => name.to_owned(),
+    };
+    ObjectMeta {
+        subtype: Some(subtype),
+        class_name: name.to_owned(),
+        description,
+    }
+}
+
+fn constructor_name(vm: &mut Vm, host: &mut WaveWindHost, val: Value) -> Option<String> {
+    let ctor_atom = vm.intern("constructor");
+    let ctor = get_property(vm, host, val, ctor_atom).ok()?;
+    if !is_callable(&*vm, ctor) {
+        return None;
+    }
+    vm.root_temp(ctor);
+    let name_atom = vm.intern("name");
+    let name = get_property(vm, host, ctor, name_atom).ok()?;
+    if !name.is_string() {
+        return None;
+    }
+    vm.root_temp(name);
+    let text = with_js_str(vm, name, |s| s.to_owned());
+    (!text.is_empty()).then_some(text)
+}
+
+fn typed_array_meta(vm: &mut Vm, host: &mut WaveWindHost, val: Value) -> ObjectMeta {
+    let name = constructor_name(vm, host, val).unwrap_or_else(|| "TypedArray".to_owned());
+    let atom = vm.intern("length");
+    let length = get_property(vm, host, val, atom)
+        .ok()
+        .and_then(|value| value.as_f64())
+        .map(|value| value.trunc() as i64)
+        .unwrap_or(0);
+    ObjectMeta {
+        subtype: Some("typedarray"),
+        class_name: name.clone(),
+        description: format!("{name}({length})"),
     }
 }
 
@@ -557,12 +685,15 @@ fn exception_result(text: &str) -> Json {
     exception_response(text.to_owned(), remote)
 }
 
-fn exception_from_error(err: &JsError) -> Json {
+fn exception_from_error(vm: &mut Vm, err: &JsError) -> Json {
+    let thrown = wind::module::runtime::take_thrown_value(vm, err);
     let message = err.message.as_str();
     if let Some((text, remote)) = primitive_exception(message) {
         return exception_response(text, remote);
     }
-    if err.kind == ErrorKind::Error && err.stack.is_none() {
+    let is_thrown_string = thrown.is_some_and(Value::is_string);
+    if is_thrown_string || (thrown.is_none() && err.kind == ErrorKind::Error && err.stack.is_none())
+    {
         let remote = json_obj(vec![
             ("type", Json::String("string".to_owned())),
             ("value", Json::String(message.to_owned())),
@@ -1276,12 +1407,230 @@ fn ensure_node_global_rooted(vm: &mut Vm, host: &mut WaveWindHost) {
     let Some(global) = vm.global_object else {
         return;
     };
+    host.state.borrow_mut().strings.clear_interned_cache();
     let store = ensure_store(vm);
     vm.root_temp(store);
     ensure_window_global(vm, host, global, store);
+    ensure_dom_compat_globals(vm, host, store);
     for name in SAVED_GLOBALS {
         ensure_saved_global(vm, host, global, store, name);
     }
+}
+
+fn proto_of_global(vm: &mut Vm, host: &mut WaveWindHost, name: &str) -> Option<ObjectId> {
+    let global = Value::from_object(vm.global_object?);
+    let ctor_atom = vm.intern(name);
+    let ctor = get_property(vm, host, global, ctor_atom).ok()?;
+    if !ctor.is_object() {
+        return None;
+    }
+    vm.root_temp(ctor);
+    let proto_atom = vm.intern("prototype");
+    get_property(vm, host, ctor, proto_atom).ok()?.as_object()
+}
+
+fn has_own_property(vm: &mut Vm, host: &mut WaveWindHost, obj: ObjectId, name: &str) -> bool {
+    let key = intern_js_str(vm, name);
+    get_own_property_desc(vm, host, Value::from_object(obj), key)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn ensure_dom_compat_globals(vm: &mut Vm, host: &mut WaveWindHost, store: Value) {
+    let marker = vm.intern("__ks_dom_compat");
+    let installed = get_property(vm, host, store, marker)
+        .ok()
+        .is_some_and(|value| value.as_bool().unwrap_or(false));
+    if installed {
+        return;
+    }
+    if let Some(proto) = proto_of_global(vm, host, "HTMLOutputElement")
+        && !has_own_property(vm, host, proto, "labels")
+    {
+        install_accessor(vm, host, proto, "labels", Some(output_labels_get), None);
+    }
+    if let Some(proto) = proto_of_global(vm, host, "Element") {
+        install_method(
+            vm,
+            host,
+            proto,
+            "checkVisibility",
+            element_check_visibility_fixed,
+        );
+    }
+    let _ = set_property(vm, host, store, marker, Value::TRUE, false);
+}
+
+fn output_labels_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(node) = WaveWindState::unwrap_node(vm, this) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let labels = with_state(|state| {
+        let page = &state.page;
+        let root = page.document_root();
+        let id = page
+            .get_attribute(node, &LocalName::from("id"))
+            .map(|(_, value)| value.to_owned())
+            .unwrap_or_default();
+        let mut labels = Vec::new();
+        for label in page.get_elements_by_tag_name(root, "label") {
+            let is_for = !id.is_empty()
+                && page
+                    .get_attribute(label, &LocalName::from("for"))
+                    .is_some_and(|(_, value)| value == id.as_str());
+            if is_for || page.contains(label, node) {
+                labels.push(label);
+            }
+        }
+        labels
+    });
+    let items: Vec<Value> = labels
+        .into_iter()
+        .map(|label| with_state_mut(|state| state.wrap_node(vm, label)))
+        .collect();
+    Ok(make_js_array(vm, host, &items, None))
+}
+
+fn element_check_visibility_fixed(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(node) = WaveWindState::unwrap_node(vm, this) else {
+        return Ok(Value::FALSE);
+    };
+    let options = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let check_opacity = option_bool(vm, host, options, "opacityProperty")
+        .or_else(|| option_bool(vm, host, options, "checkOpacity"))
+        .unwrap_or(false);
+    let check_visibility = option_bool(vm, host, options, "visibilityProperty")
+        .or_else(|| option_bool(vm, host, options, "checkVisibilityCSS"))
+        .unwrap_or(false);
+    let visible = with_state_mut(|state| {
+        state.page.ensure_layout();
+        node_visible_for_check(&state.page, node, check_opacity, check_visibility)
+    });
+    Ok(if visible { Value::TRUE } else { Value::FALSE })
+}
+
+fn option_bool(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    options: Value,
+    name: &str,
+) -> Option<bool> {
+    if !options.is_object() {
+        return None;
+    }
+    let atom = vm.intern(name);
+    get_property(vm, host, options, atom)
+        .ok()
+        .and_then(|value| value.as_bool())
+}
+
+fn parent_or_shadow_host(page: &WavePage, id: NodeId) -> Option<NodeId> {
+    if let Some(parent) = page.parent_node(id) {
+        return Some(parent);
+    }
+    page.doc.shadow_root_data(id).map(|data| data.host)
+}
+
+fn node_is_connected_flat(page: &WavePage, node: NodeId) -> bool {
+    let root = page.document_root();
+    let mut cur = Some(node);
+    while let Some(id) = cur {
+        if id == root {
+            return true;
+        }
+        cur = parent_or_shadow_host(page, id);
+    }
+    false
+}
+
+fn node_visible_for_check(
+    page: &WavePage,
+    node: NodeId,
+    check_opacity: bool,
+    check_visibility: bool,
+) -> bool {
+    if page.has_attribute(node, &LocalName::from("hidden")) {
+        return false;
+    }
+    if !node_is_connected_flat(page, node) {
+        return false;
+    }
+    let mut opacity = 1.0_f32;
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if !page.doc.is_element(id) {
+            current = parent_or_shadow_host(page, id);
+            continue;
+        }
+        if id != node && closed_details_hides(page, id, node) {
+            return false;
+        }
+        let Some((hidden, value)) = computed_hidden_for_check(page, id, node, check_visibility)
+        else {
+            return false;
+        };
+        if hidden {
+            return false;
+        }
+        if check_opacity {
+            opacity *= value;
+            if opacity <= 0.0 {
+                return false;
+            }
+        }
+        current = parent_or_shadow_host(page, id);
+    }
+    true
+}
+
+fn computed_hidden_for_check(
+    page: &WavePage,
+    id: NodeId,
+    node: NodeId,
+    check_visibility: bool,
+) -> Option<(bool, f32)> {
+    page.doc.with_computed_style(id, |cv| {
+        use style::values::computed::{ContentVisibility, Visibility};
+        let display = *cv.get_box().get_display();
+        let hidden = display.is_none()
+            || *cv.get_box().get_content_visibility() == ContentVisibility::Hidden
+            || (id == node && display.is_contents())
+            || (id == node
+                && check_visibility
+                && cv.get_inherited_box().visibility != Visibility::Visible);
+        (hidden, cv.get_effects().opacity)
+    })
+}
+
+fn closed_details_hides(page: &WavePage, ancestor: NodeId, node: NodeId) -> bool {
+    let is_details = page.local_name(ancestor).is_some_and(|name| {
+        let text: &str = name.as_ref();
+        text.eq_ignore_ascii_case("details")
+    });
+    if !is_details {
+        return false;
+    }
+    if page.has_attribute(ancestor, &LocalName::from("open")) {
+        return false;
+    }
+    let summary = page.child_nodes(ancestor).into_iter().find(|&child| {
+        page.local_name(child).is_some_and(|name| {
+            let text: &str = name.as_ref();
+            text.eq_ignore_ascii_case("summary")
+        })
+    });
+    !summary.is_some_and(|summary| page.contains(summary, node))
 }
 
 fn ensure_window_global(vm: &mut Vm, host: &mut WaveWindHost, global: ObjectId, store: Value) {
@@ -1355,8 +1704,9 @@ pub(super) fn cdp_runtime_evaluate(engine: &mut crate::WaveWindEngine, params: &
     let value = match vm.eval_source(expression, &mut host) {
         Ok(value) => value,
         Err(err) => {
+            let response = exception_from_error(vm, &err);
             flush_pending_resources(engine, &mut host);
-            return Ok(exception_from_error(&err));
+            return Ok(response);
         }
     };
     let outcome = vm.with_rooted([value], |vm| -> CdpResult {
@@ -1392,7 +1742,7 @@ pub(super) fn cdp_runtime_call_function_on(
     let wrapped = format!("({function_declaration})");
     let func = match vm.eval_source(&wrapped, &mut host) {
         Ok(value) => value,
-        Err(err) => return Ok(exception_from_error(&err)),
+        Err(err) => return Ok(exception_from_error(vm, &err)),
     };
     if !is_callable(&*vm, func) {
         return Ok(exception_result(
@@ -1424,7 +1774,7 @@ pub(super) fn cdp_runtime_call_function_on(
         }
         let result = match vm.call_value(func, this_val, &args, &mut host) {
             Ok(value) => value,
-            Err(err) => return Ok(exception_from_error(&err)),
+            Err(err) => return Ok(exception_from_error(vm, &err)),
         };
         vm.root_temp(result);
         let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 2048, true, 1000.0);

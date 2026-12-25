@@ -6,9 +6,10 @@
 //! frame-scoped evaluation.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use url::Url;
-use std::rc::Rc;
 
 use markup5ever::LocalName;
 use wave_dom::element::NamespaceId;
@@ -109,6 +110,7 @@ struct FrameRegistry {
 thread_local! {
     static FRAME_REGISTRY: RefCell<FrameRegistry> = RefCell::new(FrameRegistry::default());
     static FRAME_EVENTS: RefCell<Vec<FrameLifecycleEvent>> = const { RefCell::new(Vec::new()) };
+    static FRAME_SRC_URLS: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new());
 }
 
 fn sync_main_url(url: &str) {
@@ -117,6 +119,7 @@ fn sync_main_url(url: &str) {
         if reg.main_url != url {
             reg.main_url = url.to_owned();
             reg.frames.clear();
+            FRAME_SRC_URLS.with(|urls| urls.borrow_mut().clear());
         }
     });
 }
@@ -140,6 +143,7 @@ fn frame_is_live(page: &WavePage, record: &FrameRecord) -> bool {
 }
 
 pub(crate) fn register_frame(record: FrameRecord) {
+    let _ = note_src_url(record.owner_node_raw, &record.url);
     FRAME_REGISTRY.with(|cell| {
         let mut reg = cell.borrow_mut();
         reg.frames.retain(|existing| {
@@ -176,43 +180,40 @@ fn iframe_resolved_url(page: &WavePage, base_url: &Url, node: NodeId) -> String 
 }
 
 fn push_children(page: &WavePage, node: NodeId, stack: &mut Vec<NodeId>) {
-    let mut child = page.first_child(node);
-    while let Some(current) = child {
-        stack.push(current);
-        child = page.next_sibling(current);
+    if let Some(shadow) = page.doc.attached_shadow_root_id(node) {
+        stack.push(shadow);
+    }
+    for child in page.child_nodes(node).into_iter().rev() {
+        stack.push(child);
     }
 }
 
-fn register_attached_iframe(page: &WavePage, node: NodeId, base_url: &Url) {
-    let raw = node.raw();
-    let already = FRAME_REGISTRY.with(|cell| {
-        cell.borrow()
-            .frames
-            .iter()
-            .any(|record| record.owner_node_raw == raw)
-    });
-    if already {
-        return;
+fn collect_iframes(page: &WavePage, root: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(current) = stack.pop() {
+        if is_html_iframe(page, current) {
+            out.push(current);
+            continue;
+        }
+        push_children(page, current, &mut stack);
     }
-    let frame_id = FRAME_REGISTRY.with(|cell| {
-        let mut reg = cell.borrow_mut();
-        reg.next_frame_id += 1;
-        format!("iframe:{raw}:{}", reg.next_frame_id)
-    });
-    let url = iframe_resolved_url(page, base_url, node);
+    out
+}
+
+fn emit_frame_attached(
+    page: &WavePage,
+    node: NodeId,
+    base_url: &Url,
+    frame_id: String,
+    url: String,
+) {
+    let raw = node.raw();
     let name = attr_string(page, node, "name").unwrap_or_default();
     let id = attr_string(page, node, "id").unwrap_or_default();
     let loading = attr_string(page, node, "loading");
     let sandbox = attr_string(page, node, "sandbox");
     let srcdoc = attr_string(page, node, "srcdoc");
-    register_frame(FrameRecord {
-        frame_id: frame_id.clone(),
-        owner_node_raw: raw,
-        url: url.clone(),
-        html: String::new(),
-        cross_origin: false,
-        content_doc_root: None,
-    });
     let event = FrameLifecycleEvent::Attached(Box::new(AttachedFrameEvent {
         frame_id,
         parent_frame_id: "main".to_owned(),
@@ -228,7 +229,55 @@ fn register_attached_iframe(page: &WavePage, node: NodeId, base_url: &Url) {
     FRAME_EVENTS.with(|cell| cell.borrow_mut().push(event));
 }
 
+fn note_src_url(raw: u32, url: &str) -> bool {
+    FRAME_SRC_URLS.with(|cell| {
+        let mut urls = cell.borrow_mut();
+        let previous = urls.insert(raw, url.to_owned());
+        previous.is_some_and(|previous| previous != url)
+    })
+}
+
+fn register_attached_iframe(page: &WavePage, node: NodeId, base_url: &Url) {
+    let raw = node.raw();
+    let url = iframe_resolved_url(page, base_url, node);
+    let frame_id = FRAME_REGISTRY.with(|cell| {
+        let mut reg = cell.borrow_mut();
+        if let Some(record) = reg
+            .frames
+            .iter_mut()
+            .find(|record| record.owner_node_raw == raw)
+        {
+            if !note_src_url(raw, &url) {
+                return None;
+            }
+            record.url = url.clone();
+            record.cross_origin = false;
+            record.content_doc_root = None;
+            return Some(record.frame_id.clone());
+        }
+        let _ = note_src_url(raw, &url);
+        reg.next_frame_id += 1;
+        let frame_id = format!("iframe:{raw}:{}", reg.next_frame_id);
+        reg.frames.push(FrameRecord {
+            frame_id: frame_id.clone(),
+            owner_node_raw: raw,
+            url: url.clone(),
+            html: String::new(),
+            cross_origin: false,
+            content_doc_root: None,
+        });
+        Some(frame_id)
+    });
+    let Some(frame_id) = frame_id else {
+        return;
+    };
+    emit_frame_attached(page, node, base_url, frame_id, url);
+}
+
 fn detach_iframe_record(owner_raw: u32) {
+    FRAME_SRC_URLS.with(|cell| {
+        cell.borrow_mut().remove(&owner_raw);
+    });
     let frame_id = FRAME_REGISTRY.with(|cell| {
         let mut reg = cell.borrow_mut();
         let frame_id = reg
@@ -251,13 +300,8 @@ pub(crate) fn on_iframe_inserted(page: &WavePage, node: NodeId, base_url: &Url) 
     if page.node_type(node) != 1 || !page.doc.is_in_document(node) {
         return;
     }
-    let mut stack = vec![node];
-    while let Some(current) = stack.pop() {
-        if is_html_iframe(page, current) {
-            register_attached_iframe(page, current, base_url);
-            continue;
-        }
-        push_children(page, current, &mut stack);
+    for iframe in collect_iframes(page, node) {
+        register_attached_iframe(page, iframe, base_url);
     }
 }
 
@@ -265,13 +309,8 @@ pub(crate) fn on_iframe_removed(page: &WavePage, node: NodeId) {
     if page.node_type(node) != 1 {
         return;
     }
-    let mut stack = vec![node];
-    while let Some(current) = stack.pop() {
-        if is_html_iframe(page, current) {
-            detach_iframe_record(current.raw());
-            continue;
-        }
-        push_children(page, current, &mut stack);
+    for iframe in collect_iframes(page, node) {
+        detach_iframe_record(iframe.raw());
     }
 }
 
@@ -452,6 +491,10 @@ fn frame_tree_child(page: &WavePage, main_url: &str, node: NodeId) -> Json {
     json_obj(fields)
 }
 
+fn is_in_shadow_root(page: &WavePage, node: NodeId) -> bool {
+    page.doc.containing_shadow_root_id(node).is_some()
+}
+
 pub(super) fn cdp_page_get_frame_tree(
     engine: &mut crate::WaveWindEngine,
     _params: &Json,
@@ -466,10 +509,15 @@ pub(super) fn cdp_page_get_frame_tree(
         ("mimeType", Json::String("text/html".to_owned())),
     ]);
     let root = page.document_root();
-    let children: Vec<Json> = page
-        .get_elements_by_tag_name(root, "iframe")
+    let base_url = page.doc.base_url().clone();
+    let children: Vec<Json> = collect_iframes(page, root)
         .into_iter()
-        .map(|node| frame_tree_child(page, &main_url, node))
+        .map(|node| {
+            if is_in_shadow_root(page, node) {
+                register_attached_iframe(page, node, &base_url);
+            }
+            frame_tree_child(page, &main_url, node)
+        })
         .collect();
     let mut tree_fields = vec![("frame", main_frame)];
     if !children.is_empty() {

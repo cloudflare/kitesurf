@@ -15,8 +15,8 @@ use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_property, is_callable};
 
 use crate::state::{
-    SameDocNavRecord, StateGuard, TimerEntry, WaveWindHost, WaveWindState, WorkerOutboundEvent,
-    install_data, make_js_array, with_state, with_state_mut,
+    SameDocNavRecord, StateGuard, StorageEventOp, TimerEntry, WaveWindHost, WaveWindState,
+    WorkerOutboundEvent, install_data, make_js_array, with_state, with_state_mut,
 };
 use crate::strings::{intern_js_str, with_js_str};
 use crate::traits::{WaveDocument, WaveElement};
@@ -763,6 +763,111 @@ pub(super) fn cdp_deliver_style_load(
     ok_true()
 }
 
+fn mark_unloaded_images_failed(state: &mut WaveWindState) {
+    let root = state.page.document_root();
+    let images = state.page.get_elements_by_tag_name(root, "img");
+    let mut changed = false;
+    for node in images {
+        let needs_fix = match state.page.doc.element(node).and_then(|el| el.replaced()) {
+            None => true,
+            Some(wave_dom::element::ReplacedData::Image(image)) => {
+                !image.loaded && !image.failed && image.natural_width <= 0.0
+            }
+            Some(_) => false,
+        };
+        if !needs_fix {
+            continue;
+        }
+        let src = state
+            .page
+            .get_attribute(node, &markup5ever::LocalName::from("src"))
+            .map(|(_, value)| value.to_owned())
+            .filter(|value| !value.trim().is_empty());
+        let Some(src) = src else { continue };
+        let lazy = state
+            .page
+            .get_attribute(node, &markup5ever::LocalName::from("loading"))
+            .is_some_and(|(_, value)| value.eq_ignore_ascii_case("lazy"));
+        if lazy {
+            continue;
+        }
+        let Some(slot) = state.page.doc.replaced_mut(node) else {
+            continue;
+        };
+        *slot = Some(Box::new(wave_dom::element::ReplacedData::Image(
+            wave_dom::element::ImageResourceState {
+                src: std::sync::Arc::from(src.as_str()),
+                natural_width: 16.0,
+                natural_height: 16.0,
+                loaded: false,
+                dims_only: false,
+                request_id: 0,
+                failed: true,
+            },
+        )));
+        state.page.doc.mark_node_dirty(node, false, true);
+        state.page.doc.mark_damage(
+            wave_dom::Damage::CONSTRUCT_BOX | wave_dom::Damage::LAYOUT | wave_dom::Damage::PAINT,
+        );
+        changed = true;
+    }
+    if changed {
+        state.page.layout_dirty = true;
+    }
+}
+
+fn storage_ops_json(ops: &[StorageEventOp]) -> Json {
+    let items = ops
+        .iter()
+        .map(|op| match op {
+            StorageEventOp::Set { key, value } => json_obj(vec![
+                ("op", Json::String("set".to_owned())),
+                ("key", Json::String(key.clone())),
+                ("value", Json::String(value.clone())),
+            ]),
+            StorageEventOp::Remove { key } => json_obj(vec![
+                ("op", Json::String("remove".to_owned())),
+                ("key", Json::String(key.clone())),
+            ]),
+            StorageEventOp::Clear => json_obj(vec![("op", Json::String("clear".to_owned()))]),
+        })
+        .collect::<Vec<_>>();
+    Json::Array(items)
+}
+
+fn drain_storage_events_json(state: &mut WaveWindState) -> Vec<Json> {
+    let records = std::mem::take(&mut state.storage_events);
+    let mut local_ops = Vec::new();
+    let mut session_ops = Vec::new();
+    for record in records {
+        if record.is_session {
+            session_ops.push(record.op);
+        } else {
+            local_ops.push(record.op);
+        }
+    }
+    let mut out = Vec::new();
+    if !local_ops.is_empty() {
+        state.local_storage_seq += 1;
+        let seq = state.local_storage_seq;
+        out.push(json_obj(vec![
+            ("area", Json::String("local".to_owned())),
+            ("ops", storage_ops_json(&local_ops)),
+            ("seq", Json::Number(seq as f64)),
+        ]));
+    }
+    if !session_ops.is_empty() {
+        state.session_storage_seq += 1;
+        let seq = state.session_storage_seq;
+        out.push(json_obj(vec![
+            ("area", Json::String("session".to_owned())),
+            ("ops", storage_ops_json(&session_ops)),
+            ("seq", Json::Number(seq as f64)),
+        ]));
+    }
+    out
+}
+
 fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> CdpResult {
     {
         let state = Rc::clone(&engine.state);
@@ -772,6 +877,8 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
     }
     register_document_iframes(engine);
     let mut s = engine.state.borrow_mut();
+    mark_unloaded_images_failed(&mut s);
+    let storage_json = drain_storage_events_json(&mut s);
     let console = std::mem::take(&mut s.console_entries);
     let cookie_writes = std::mem::take(&mut s.cookie_writes);
     let bindings = std::mem::take(&mut s.binding_calls);
@@ -888,6 +995,7 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
     Ok(json_obj(vec![
         ("console", Json::Array(console_json)),
         ("cookieWrites", Json::Array(cookie_json)),
+        ("storageEvents", Json::Array(storage_json)),
         ("bindings", Json::Array(binding_json)),
         ("pendingFetches", Json::Array(pending_json)),
         ("pendingXhrs", Json::Array(xhr_json)),
@@ -927,25 +1035,69 @@ fn cdp_sync_cookies(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpRes
     ok_true()
 }
 
+fn apply_storage_ops(map: &mut rustc_hash::FxHashMap<String, String>, ops: Option<&Json>) {
+    let Some(Json::Array(items)) = ops else {
+        return;
+    };
+    for item in items {
+        let Some(kind) = item.get("op").and_then(Json::as_str) else {
+            continue;
+        };
+        match kind {
+            "set" => {
+                let Some(key) = item.get("key").and_then(Json::as_str) else {
+                    continue;
+                };
+                let value = item.get("value").and_then(Json::as_str).unwrap_or("");
+                map.insert(key.to_owned(), value.to_owned());
+            }
+            "remove" => {
+                if let Some(key) = item.get("key").and_then(Json::as_str) {
+                    map.remove(key);
+                }
+            }
+            "clear" => map.clear(),
+            _ => {}
+        }
+    }
+}
+
 fn cdp_web_storage(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
     let area = opt_str(params, "area").unwrap_or("local");
     let op = require_str(params, "op")?.to_owned();
     let is_session = area == "session";
     let entries = parse_pairs_param(params.get("entries"));
     let mut s = engine.state.borrow_mut();
-    let map = if is_session {
-        &mut s.session_storage
-    } else {
-        &mut s.local_storage
-    };
     match op.as_str() {
         "seed" => {
+            let map = if is_session {
+                &mut s.session_storage
+            } else {
+                &mut s.local_storage
+            };
             map.clear();
             for (key, value) in entries {
                 map.insert(key, value);
             }
+            s.storage_events
+                .retain(|record| record.is_session != is_session);
+            if is_session {
+                s.session_storage_seq = 0;
+            } else {
+                s.local_storage_seq = 0;
+            }
         }
         "entries" => {
+            let seq = if is_session {
+                s.session_storage_seq
+            } else {
+                s.local_storage_seq
+            };
+            let map = if is_session {
+                &s.session_storage
+            } else {
+                &s.local_storage
+            };
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
             let pairs: Vec<(String, String)> = keys
@@ -953,20 +1105,45 @@ fn cdp_web_storage(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResu
                 .map(|key| (key.clone(), map[key].clone()))
                 .collect();
             return Ok(json_obj(vec![
-                ("seq", Json::Number(0.0)),
+                ("seq", Json::Number(seq as f64)),
                 ("entries", json_pairs(&pairs)),
             ]));
         }
         "set" => {
             let key = require_str(params, "key")?.to_owned();
             let value = opt_str(params, "value").unwrap_or("").to_owned();
+            let map = if is_session {
+                &mut s.session_storage
+            } else {
+                &mut s.local_storage
+            };
             map.insert(key, value);
         }
         "remove" => {
             let key = require_str(params, "key")?;
+            let map = if is_session {
+                &mut s.session_storage
+            } else {
+                &mut s.local_storage
+            };
             map.remove(key);
         }
-        "clear" => map.clear(),
+        "clear" => {
+            let map = if is_session {
+                &mut s.session_storage
+            } else {
+                &mut s.local_storage
+            };
+            map.clear();
+        }
+        "apply" => {
+            let map = if is_session {
+                &mut s.session_storage
+            } else {
+                &mut s.local_storage
+            };
+            apply_storage_ops(map, params.get("ops"));
+        }
         "flush" => {}
         _ => {
             return Err(CdpError::new(
@@ -975,7 +1152,12 @@ fn cdp_web_storage(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResu
             ));
         }
     }
-    Ok(json_obj(vec![("seq", Json::Number(0.0))]))
+    let seq = if is_session {
+        s.session_storage_seq
+    } else {
+        s.local_storage_seq
+    };
+    Ok(json_obj(vec![("seq", Json::Number(seq as f64))]))
 }
 
 fn cdp_install_bindings(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {

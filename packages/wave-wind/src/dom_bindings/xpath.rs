@@ -227,7 +227,18 @@ fn parse_head(h: &str) -> Result<(&'static str, Test), String> {
 }
 
 fn loc_path(p: &WavePage, ctx: NodeId, expr: &str) -> Result<Vec<NodeId>, String> {
-    let (abs, steps) = parse_path(expr)?;
+    let t = expr.trim();
+    if t.starts_with('(') {
+        let close = close_at(t, '(', ')')?;
+        let mut cur = match eval_xpath(p, ctx, &t[1..close])? {
+            Val::Nodes(nodes) => nodes,
+            _ => return Err("Parenthesized XPath must be a node-set".into()),
+        };
+        cur = apply_suffix(p, cur, &t[close + 1..])?;
+        sort_doc(p, ctx, &mut cur);
+        return Ok(cur);
+    }
+    let (abs, steps) = parse_path(t)?;
     let mut cur = if abs { vec![p.document_root()] } else { vec![ctx] };
     for step in steps {
         let mut next = Vec::new();
@@ -235,6 +246,30 @@ fn loc_path(p: &WavePage, ctx: NodeId, expr: &str) -> Result<Vec<NodeId>, String
         cur = dedup(next);
     }
     sort_doc(p, ctx, &mut cur);
+    Ok(cur)
+}
+
+fn apply_suffix(p: &WavePage, mut cur: Vec<NodeId>, suffix: &str) -> Result<Vec<NodeId>, String> {
+    let mut rest = suffix.trim();
+    while !rest.is_empty() {
+        if rest.starts_with('[') {
+            let close = close_at(rest, '[', ']')?;
+            cur = pred(p, &cur, rest[1..close].trim())?;
+            rest = rest[close + 1..].trim();
+            continue;
+        }
+        if !rest.starts_with('/') { return Err(format!("Unsupported XPath suffix: {rest}")); }
+        let double = rest.starts_with("//");
+        let body = if double { &rest[2..] } else { &rest[1..] };
+        for (desc, seg) in split_path(body, double)? {
+            let mut step = parse_step(seg.trim())?;
+            step.descendant_before = desc;
+            let mut next = Vec::new();
+            for &node in &cur { eval_step(p, node, &step, &mut next)?; }
+            cur = dedup(next);
+        }
+        rest = "";
+    }
     Ok(cur)
 }
 
@@ -610,5 +645,20 @@ mod tests {
         assert_eq!(e.eval_js(r#"(function(){ try { document.evaluate("//div[", document, null, 0); return "no-throw"; } catch (e) { return e.name + ":" + e.code; } })()"#).expect("syntax error"), "SyntaxError:12");
         assert!(e.eval_js("document.evaluate('//div/', document, null, 0)").is_err());
         assert!(e.eval_js("document.evaluate('bogus::div', document, null, 0)").is_err());
+    }
+    #[test]
+    fn xpath_parenthesized_paths() {
+        let mut e = engine();
+        let js = r#"(function(){
+  var out = [];
+  function all(expr, ctx) { var r = document.evaluate(expr, ctx, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE), a = []; for (var i = 0; i < r.snapshotLength; i++) a.push(r.snapshotItem(i).textContent); return a.join(","); }
+  out.push(all("(//div)[1]", document));
+  out.push(all("(//div)[2]/span", document));
+  out.push(all("(//div | //span)[3]", document));
+  out.push(all("(.//span)", document.body));
+  out.push(all("((//div)[1])", document));
+  return out.join("|");
+})()"#;
+        assert_eq!(e.eval_js(js).expect("parenthesized xpath"), "one|two|two|one,two,three|one");
     }
 }

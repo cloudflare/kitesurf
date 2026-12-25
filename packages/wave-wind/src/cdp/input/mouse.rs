@@ -12,7 +12,7 @@ use wind::value::Value;
 use wind::vm::Vm;
 
 use crate::events::TargetKey;
-use crate::state::{StateGuard, WaveWindHost};
+use crate::state::{StateGuard, TextDragSelection, WaveWindHost};
 use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WaveNode, WavePage};
 
 use super::super::dispatch::{opt_bool, opt_f64, opt_i64, opt_str, require_str};
@@ -63,16 +63,18 @@ fn dispatch_mouse_event_custom(
     let target_val = crate::state::with_state_mut(|state| state.wrap_node(vm, target));
     let event =
         crate::web_apis::create_event_obj(vm, host, "MouseEvent", event_type, bubbles, cancelable);
-    set_event_num(vm, host, event, "clientX", data.x);
-    set_event_num(vm, host, event, "clientY", data.y);
-    set_event_num(vm, host, event, "pageX", data.x);
-    set_event_num(vm, host, event, "pageY", data.y);
-    set_event_num(vm, host, event, "screenX", data.x);
-    set_event_num(vm, host, event, "screenY", data.y);
-    set_event_num(vm, host, event, "offsetX", data.offset_x);
-    set_event_num(vm, host, event, "offsetY", data.offset_y);
-    set_event_num(vm, host, event, "x", data.x);
-    set_event_num(vm, host, event, "y", data.y);
+    let cx = data.x.floor();
+    let cy = data.y.floor();
+    set_event_num(vm, host, event, "clientX", cx);
+    set_event_num(vm, host, event, "clientY", cy);
+    set_event_num(vm, host, event, "pageX", cx);
+    set_event_num(vm, host, event, "pageY", cy);
+    set_event_num(vm, host, event, "screenX", cx);
+    set_event_num(vm, host, event, "screenY", cy);
+    set_event_num(vm, host, event, "offsetX", data.offset_x.floor());
+    set_event_num(vm, host, event, "offsetY", data.offset_y.floor());
+    set_event_num(vm, host, event, "x", cx);
+    set_event_num(vm, host, event, "y", cy);
     set_event_int(vm, host, event, "button", data.button);
     set_event_int(vm, host, event, "buttons", data.buttons);
     set_event_int(vm, host, event, "detail", data.click_count);
@@ -110,16 +112,18 @@ fn dispatch_pointer_event_on(
     let target_val = crate::state::with_state_mut(|state| state.wrap_node(vm, target));
     let event =
         crate::web_apis::create_event_obj(vm, host, "PointerEvent", pointer_type, true, true);
-    set_event_num(vm, host, event, "clientX", data.x);
-    set_event_num(vm, host, event, "clientY", data.y);
-    set_event_num(vm, host, event, "pageX", data.x);
-    set_event_num(vm, host, event, "pageY", data.y);
-    set_event_num(vm, host, event, "screenX", data.x);
-    set_event_num(vm, host, event, "screenY", data.y);
-    set_event_num(vm, host, event, "offsetX", data.offset_x);
-    set_event_num(vm, host, event, "offsetY", data.offset_y);
-    set_event_num(vm, host, event, "x", data.x);
-    set_event_num(vm, host, event, "y", data.y);
+    let cx = data.x.floor();
+    let cy = data.y.floor();
+    set_event_num(vm, host, event, "clientX", cx);
+    set_event_num(vm, host, event, "clientY", cy);
+    set_event_num(vm, host, event, "pageX", cx);
+    set_event_num(vm, host, event, "pageY", cy);
+    set_event_num(vm, host, event, "screenX", cx);
+    set_event_num(vm, host, event, "screenY", cy);
+    set_event_num(vm, host, event, "offsetX", data.offset_x.floor());
+    set_event_num(vm, host, event, "offsetY", data.offset_y.floor());
+    set_event_num(vm, host, event, "x", cx);
+    set_event_num(vm, host, event, "y", cy);
     let buttons = if pointer_type == "pointerup" {
         0
     } else {
@@ -343,6 +347,101 @@ fn resolve_mouse_target(engine: &mut crate::WaveWindEngine, x: f64, y: f64) -> (
     (target, offset_x, offset_y)
 }
 
+fn text_control_len(page: &mut WavePage, node: NodeId) -> Option<usize> {
+    let tag = local_name_string(page, node);
+    let is_text =
+        tag == "textarea" || (tag == "input" && is_text_input_type(&input_type_of(page, node)));
+    if !is_text {
+        return None;
+    }
+    let _ = page.doc.ensure_form_control_state(node);
+    Some(utf16_len(&page.input_value(node)))
+}
+
+fn text_control_offset_at(page: &mut WavePage, node: NodeId, x: f64, y: f64) -> Option<usize> {
+    let len = text_control_len(page, node)?;
+    let rect = client_rect_for_node(page, node);
+    let left = f64::from(rect.x);
+    let top = f64::from(rect.y);
+    let right = left + f64::from(rect.width);
+    let bottom = top + f64::from(rect.height);
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return Some(if x < left || y < top { 0 } else { len });
+    }
+    if y <= top {
+        return Some(0);
+    }
+    if y >= bottom {
+        return Some(len);
+    }
+    let tag = local_name_string(page, node);
+    let value = page.input_value(node);
+    let row = if tag == "textarea" {
+        ((y - top - 2.0) / 16.0).floor().max(0.0) as usize
+    } else {
+        0
+    };
+    let mut line_start = 0usize;
+    let mut line_end = utf16_len(&value);
+    if tag == "textarea" {
+        let mut seen = 0usize;
+        for (index, line) in value.split('\n').enumerate() {
+            let line_len = utf16_len(line);
+            if index == row {
+                line_start = seen;
+                line_end = seen + line_len;
+                break;
+            }
+            seen += line_len + 1;
+        }
+        if row > 0 && line_start == 0 && line_end == utf16_len(&value) {
+            line_start = len;
+            line_end = len;
+        }
+    }
+    if x <= left {
+        return Some(line_start);
+    }
+    if x >= right {
+        return Some(line_end);
+    }
+    let col = ((x - left - 2.0) / 8.0).floor().max(0.0) as usize;
+    Some((line_start + col).min(line_end))
+}
+
+fn begin_text_drag(host: &mut WaveWindHost, target: NodeId, x: f64, y: f64) {
+    let mut state = host.state.borrow_mut();
+    let page = &mut state.page;
+    let Some(offset) = text_control_offset_at(page, target, x, y) else {
+        state.text_drag_selection = None;
+        return;
+    };
+    page.doc.set_text_input_selection(target, offset, offset);
+    state.text_drag_selection = Some(TextDragSelection {
+        node: target,
+        anchor: offset,
+    });
+}
+
+fn update_text_drag(host: &mut WaveWindHost, x: f64, y: f64) {
+    let mut state = host.state.borrow_mut();
+    let Some(drag) = state.text_drag_selection else {
+        return;
+    };
+    let page = &mut state.page;
+    let Some(caret) = text_control_offset_at(page, drag.node, x, y) else {
+        state.text_drag_selection = None;
+        return;
+    };
+    page.doc
+        .set_text_input_selection(drag.node, drag.anchor, caret);
+}
+
+fn end_text_drag(host: &mut WaveWindHost, x: f64, y: f64) {
+    update_text_drag(host, x, y);
+    host.state.borrow_mut().text_drag_selection = None;
+}
+
 fn select_all_on_triple_click(
     vm: &mut Vm,
     host: &mut WaveWindHost,
@@ -549,9 +648,13 @@ fn dispatch_hover_events(
     if let Some(old) = old
         && crate::state::with_state(|state| state.page.doc.links(old).is_some())
     {
+        let _ = dispatch_mouse_event_custom(vm, host, old, "pointerout", data, true, true);
+        let _ = dispatch_mouse_event_custom(vm, host, old, "pointerleave", data, false, false);
         let _ = dispatch_mouse_event_custom(vm, host, old, "mouseout", data, true, true);
         let _ = dispatch_mouse_event_custom(vm, host, old, "mouseleave", data, false, false);
     }
+    let _ = dispatch_mouse_event_custom(vm, host, target, "pointerover", data, true, true);
+    let _ = dispatch_mouse_event_custom(vm, host, target, "pointerenter", data, false, false);
     let _ = dispatch_mouse_event_custom(vm, host, target, "mouseover", data, true, true);
     let _ = dispatch_mouse_event_custom(vm, host, target, "mouseenter", data, false, false);
 }
@@ -589,6 +692,13 @@ pub(crate) fn cdp_input_dispatch_mouse_event(
     }
     if event_type == "mousePressed" {
         let _ = focus_element(&mut engine.realm.vm, &mut host, target);
+        if button == 0 {
+            begin_text_drag(&mut host, target, x, y);
+        }
+    } else if event_type == "mouseMoved" {
+        update_text_drag(&mut host, x, y);
+    } else if event_type == "mouseReleased" && button == 0 {
+        end_text_drag(&mut host, x, y);
     }
     let vm = &mut engine.realm.vm;
     let outcome = if event_type == "mouseWheel" {

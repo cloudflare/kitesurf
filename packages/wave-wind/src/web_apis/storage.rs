@@ -14,8 +14,8 @@ use wind::vm::{
 };
 
 use crate::state::{
-    install_accessor, install_ctor, install_data, make_js_array, make_proto, type_error,
-    with_state, with_state_mut,
+    StorageEventOp, StorageEventRecord, install_accessor, install_ctor, install_data,
+    make_js_array, make_proto, type_error, with_state, with_state_mut,
 };
 
 use super::dom_exception::throw_dom_exception;
@@ -160,6 +160,15 @@ fn storage_map_insert(
     if previous.as_deref() == Some(value.as_str()) {
         return Ok(());
     }
+    with_state_mut(|s| {
+        s.storage_events.push(StorageEventRecord {
+            is_session,
+            op: StorageEventOp::Set {
+                key: key.clone(),
+                value: value.clone(),
+            },
+        });
+    });
     queue_storage_event(
         vm,
         host,
@@ -181,6 +190,14 @@ fn storage_map_remove(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, is_session: boo
         map.remove(key)
     });
     if let Some(old) = old {
+        with_state_mut(|s| {
+            s.storage_events.push(StorageEventRecord {
+                is_session,
+                op: StorageEventOp::Remove {
+                    key: key.to_owned(),
+                },
+            });
+        });
         queue_storage_event(vm, host, is_session, Some(key), Some(&old), None);
     }
 }
@@ -204,6 +221,10 @@ fn storage_map_clear(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, is_session: bool
             &mut s.local_storage
         };
         map.clear();
+        s.storage_events.push(StorageEventRecord {
+            is_session,
+            op: StorageEventOp::Clear,
+        });
     });
     queue_storage_event(vm, host, is_session, None, None, None);
 }

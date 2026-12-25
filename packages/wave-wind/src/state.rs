@@ -771,6 +771,28 @@ pub struct SameDocNavRecord {
     pub history_delta: Option<i32>,
 }
 
+/// One Web Storage mutation recorded for upstream host sync.
+#[derive(Clone, Debug)]
+pub enum StorageEventOp {
+    Set { key: String, value: String },
+    Remove { key: String },
+    Clear,
+}
+
+/// A recorded storage change tagged with its area.
+#[derive(Clone, Debug)]
+pub struct StorageEventRecord {
+    pub is_session: bool,
+    pub op: StorageEventOp,
+}
+
+/// Active text-control drag selection.
+#[derive(Clone, Copy, Debug)]
+pub struct TextDragSelection {
+    pub node: NodeId,
+    pub anchor: usize,
+}
+
 /// Complete per-page Drop-V8 runtime state.
 pub type FetchHook = Box<dyn FnMut(&str, &str) -> Option<FetchResponse>>;
 
@@ -792,6 +814,12 @@ pub struct WaveWindState {
     pub current_script: Option<NodeId>,
     pub local_storage: FxHashMap<String, String>,
     pub session_storage: FxHashMap<String, String>,
+    /// Web Storage mutations awaiting upstream host drain.
+    pub storage_events: Vec<StorageEventRecord>,
+    pub local_storage_seq: u64,
+    pub session_storage_seq: u64,
+    /// Text-control selection drag in progress, if any.
+    pub text_drag_selection: Option<TextDragSelection>,
     pub history_stack: Vec<(String, Value)>,
     pub history_index: usize,
     pub history_before: usize,
@@ -954,6 +982,10 @@ impl WaveWindState {
             current_script: None,
             local_storage: FxHashMap::default(),
             session_storage: FxHashMap::default(),
+            storage_events: Vec::new(),
+            local_storage_seq: 0,
+            session_storage_seq: 0,
+            text_drag_selection: None,
             history_stack: vec![("about:blank".to_owned(), Value::NULL)],
             history_index: 0,
             history_before: 0,

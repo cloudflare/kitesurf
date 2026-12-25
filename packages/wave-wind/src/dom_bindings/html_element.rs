@@ -387,7 +387,7 @@ fn inner_text_summary_child(page: &WavePage, details: NodeId) -> Option<NodeId> 
         .find(|&child| page.node_type(child) == 1 && inner_text_tag(page, child) == "summary")
 }
 
-fn hidden_by_closed_details(page: &WavePage, node: NodeId) -> bool {
+pub(super) fn hidden_by_closed_details(page: &WavePage, node: NodeId) -> bool {
     let mut current = node;
     while let Some(parent) = page.parent_node(current) {
         if inner_text_is_closed_details(page, parent)

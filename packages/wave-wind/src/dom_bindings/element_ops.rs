@@ -152,6 +152,14 @@ fn svg_child_rect(page: &mut WavePage, node: NodeId) -> Option<PhysicalRect> {
 }
 
 fn node_client_rect(page: &mut WavePage, node: NodeId) -> PhysicalRect {
+    if super::html_element::hidden_by_closed_details(page, node) {
+        return PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        };
+    }
     let svg = svg_child_rect(page, node);
     if let Some(rect) = svg
         && rect.width > 0.0
@@ -167,6 +175,9 @@ fn node_client_rect(page: &mut WavePage, node: NodeId) -> PhysicalRect {
 }
 
 fn node_client_rects(page: &mut WavePage, node: NodeId) -> Vec<PhysicalRect> {
+    if super::html_element::hidden_by_closed_details(page, node) {
+        return Vec::new();
+    }
     if let Some(rect) = svg_child_rect(page, node)
         && rect.width > 0.0
         && rect.height > 0.0

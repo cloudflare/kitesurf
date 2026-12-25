@@ -406,10 +406,15 @@ pub(super) fn doc_elements_from_point(
         s.page.ensure_layout();
         let mut out = Vec::new();
         for hit in s.page.layout.hit_test_stack(PhysicalPoint { x, y }) {
-            if let Some(node) = hit.node_id
-                && !out.contains(&node)
-            {
-                out.push(node);
+            let mut cur = hit.node_id;
+            while let Some(node) = cur {
+                if s.page.doc.is_element(node) {
+                    if !out.contains(&node) {
+                        out.push(node);
+                    }
+                    break;
+                }
+                cur = s.page.parent_node(node);
             }
         }
         out
@@ -453,6 +458,13 @@ pub(super) fn doc_open(
     let url = with_state(|s| s.url.to_string());
     with_state_mut(|s| {
         s.page.load_html("", &url);
+        s.strings.clear_interned_cache();
+        let root = s.page.document_root();
+        let saved_doc = s.reflectors.get(root);
+        s.reflectors.clear();
+        if let Some(obj) = saved_doc {
+            s.reflectors.insert(root, obj);
+        }
         s.page.text = wave_text::TextContext::new();
         s.page.paint = wave_paint::DisplayListBuilder::new();
         s.ready_state = "loading";
@@ -508,6 +520,13 @@ pub(super) fn doc_write_impl(
         let url = with_state(|s| s.url.to_string());
         with_state_mut(|s| {
             s.page.load_html(&buf, &url);
+            s.strings.clear_interned_cache();
+            let root = s.page.document_root();
+            let saved_doc = s.reflectors.get(root);
+            s.reflectors.clear();
+            if let Some(obj) = saved_doc {
+                s.reflectors.insert(root, obj);
+            }
             s.page.text = wave_text::TextContext::new();
             s.page.paint = wave_paint::DisplayListBuilder::new();
             s.ready_state = "loading";
@@ -695,6 +714,13 @@ pub(super) fn doc_close(
             let url = with_state(|s| s.url.to_string());
             with_state_mut(|s| {
                 s.page.load_html(&buf, &url);
+                s.strings.clear_interned_cache();
+                let root = s.page.document_root();
+                let saved_doc = s.reflectors.get(root);
+                s.reflectors.clear();
+                if let Some(obj) = saved_doc {
+                    s.reflectors.insert(root, obj);
+                }
                 s.page.text = wave_text::TextContext::new();
                 s.page.paint = wave_paint::DisplayListBuilder::new();
                 s.pending_scripts.clear();

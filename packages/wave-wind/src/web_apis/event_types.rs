@@ -10,19 +10,20 @@ use wind::value::{ObjectId, Value};
 use wind::vm::{NativeFnPtr, Vm, get_element};
 
 use crate::state::{
-    install_accessor, install_ctor, install_data, install_method, make_js_array, make_proto,
-    type_error, with_state_mut,
+    PendingFetch, install_accessor, install_ctor, install_data, install_method, make_js_array,
+    make_proto, type_error, with_state, with_state_mut,
 };
 
 use super::helpers::{
-    arg, arg_string, array_len, bool_val, define_hidden, define_prop, define_str_prop, get_hidden,
+    arg, arg_string, array_len, bool_val, define_hidden, define_hidden_str, define_prop,
+    define_str_prop, get_hidden, get_hidden_string, get_prop_bool, get_prop_named,
     illegal_constructor, install_symbol_data, install_symbol_method, make_iterator,
-    new_object_with_proto, proto_of_global, str_value, this_obj, to_bool, value_to_number,
-    value_to_string,
+    new_object_with_proto, proto_of_global, registry_get, registry_set, set_hidden, set_prop_named,
+    str_value, this_obj, to_bool, value_to_number, value_to_string,
 };
 use super::event_init::{
-    init_arg_num, init_bool, init_number, init_string, init_ui_event_fields, init_value,
-    new_event_base,
+    create_event_obj, init_arg_num, init_bool, init_number, init_string, init_ui_event_fields,
+    init_value, new_event_base,
 };
 use super::event_core::{
     apply_init_event, custom_event_init_custom_event, event_cancel_bubble_getter,
@@ -31,7 +32,9 @@ use super::event_core::{
     event_stop_propagation, keyboard_event_init_keyboard_event, keyboard_get_modifier_state,
     mouse_event_init_mouse_event, mouse_get_modifier_state, ui_event_init_ui_event,
 };
-use super::event_dispatch::event_hidden_flag;
+use super::event_dispatch::{dispatch_object_event, event_hidden_flag};
+use super::dom_exception::throw_dom_exception;
+use super::headers::{headers_entries, js_array_to_bytes};
 use super::node_overrides::install_platform_event_overrides;
 
 macro_rules! field_bool {
@@ -840,6 +843,302 @@ pub(super) fn install_data_transfer(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, proto, "getData", dt_get_data);
     install_method(vm, host, proto, "clearData", dt_clear_data);
     install_method(vm, host, proto, "setDragImage", dt_set_drag_image);
+}
+
+// EventSource
+
+fn event_source_noop(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::UNDEFINED)
+}
+
+fn sse_block_event(block: &str) -> Option<(String, String, String)> {
+    let mut data = Vec::new();
+    let mut event_type = String::new();
+    let mut last_id = String::new();
+    for line in block.split('\n') {
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        let (field, raw_value) = line.split_once(':').unwrap_or((line, ""));
+        let value = raw_value.strip_prefix(' ').unwrap_or(raw_value);
+        match field {
+            "data" => data.push(value),
+            "event" => event_type = value.to_owned(),
+            "id" => last_id = value.to_owned(),
+            _ => {}
+        }
+    }
+    if data.is_empty() {
+        return None;
+    }
+    let kind = if event_type.is_empty() {
+        "message".to_owned()
+    } else {
+        event_type
+    };
+    Some((kind, data.join("\n"), last_id))
+}
+
+fn sse_take_events(buffer: &mut String) -> Vec<(String, String, String)> {
+    let normalized = buffer.replace("\r\n", "\n").replace('\r', "\n");
+    let mut events = Vec::new();
+    let mut rest = normalized.as_str();
+    while let Some(index) = rest.find("\n\n") {
+        if let Some(event) = sse_block_event(&rest[..index]) {
+            events.push(event);
+        }
+        rest = &rest[index + 2..];
+    }
+    *buffer = rest.to_owned();
+    events
+}
+
+fn dispatch_event_source_message(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    es_obj: ObjectId,
+    kind: &str,
+    data: &str,
+    origin: &str,
+    last_id: &str,
+) {
+    let event = create_event_obj(vm, host, "MessageEvent", kind, false, false);
+    if let Some(event_id) = event.as_object() {
+        let data_val = str_value(vm, data);
+        let origin_val = str_value(vm, origin);
+        let last_val = str_value(vm, last_id);
+        let event_val = Value::from_object(event_id);
+        let _ = set_prop_named(vm, host, event_val, "data", data_val);
+        let _ = set_prop_named(vm, host, event_val, "origin", origin_val);
+        let _ = set_prop_named(vm, host, event_val, "lastEventId", last_val);
+    }
+    let _ = dispatch_object_event(vm, host, es_obj, event);
+}
+
+fn event_source_response_content_type(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    response: Value,
+) -> String {
+    let Ok(headers_val) = get_prop_named(vm, host, response, "headers") else {
+        return String::new();
+    };
+    let Some(headers_id) = headers_val.as_object() else {
+        return String::new();
+    };
+    headers_entries(vm, host, headers_id)
+        .ok()
+        .and_then(|pairs| {
+            pairs
+                .into_iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v)
+        })
+        .unwrap_or_default()
+}
+
+fn event_source_deliver(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let key = format!("__ks_es_{magic}");
+    let Ok(es_val) = registry_get(vm, host, &key) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let Some(es_obj) = es_val.as_object() else {
+        return Ok(Value::UNDEFINED);
+    };
+    let closed = get_hidden(vm, host, es_obj, "__ks_closed")
+        .map(|value| to_bool(vm, value))
+        .unwrap_or(false);
+    if closed {
+        return Ok(Value::UNDEFINED);
+    }
+    let response = arg(args, 0);
+    let status = get_prop_named(vm, host, response, "status")
+        .ok()
+        .and_then(|value| value_to_number(vm, host, value).ok())
+        .unwrap_or(0.0) as u16;
+    let content_type = event_source_response_content_type(vm, host, response).to_ascii_lowercase();
+    let valid = status == 200 && content_type.trim().starts_with("text/event-stream");
+    if !valid {
+        let _ = set_prop_named(
+            vm,
+            host,
+            Value::from_object(es_obj),
+            "readyState",
+            Value::from_i32(2),
+        );
+        let error = create_event_obj(vm, host, "Event", "error", false, false);
+        let _ = dispatch_object_event(vm, host, es_obj, error);
+        return Ok(Value::UNDEFINED);
+    }
+    let opened = get_hidden(vm, host, es_obj, "__ks_es_open")
+        .map(|value| to_bool(vm, value))
+        .unwrap_or(false);
+    if !opened {
+        let _ = set_hidden(vm, host, es_obj, "__ks_es_open", Value::TRUE);
+        let _ = set_prop_named(
+            vm,
+            host,
+            Value::from_object(es_obj),
+            "readyState",
+            Value::from_i32(1),
+        );
+        let open = create_event_obj(vm, host, "Event", "open", false, false);
+        let _ = dispatch_object_event(vm, host, es_obj, open);
+    }
+    let bytes = response
+        .as_object()
+        .and_then(|id| get_hidden(vm, host, id, "__ks_body_bytes").ok())
+        .and_then(|value| js_array_to_bytes(vm, host, value).ok())
+        .unwrap_or_default();
+    let mut buffer = get_hidden_string(vm, host, es_obj, "__ks_sse_buffer")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    buffer.push_str(&String::from_utf8_lossy(&bytes));
+    let events = sse_take_events(&mut buffer);
+    let buffer_val = str_value(vm, &buffer);
+    let _ = set_hidden(vm, host, es_obj, "__ks_sse_buffer", buffer_val);
+    let origin = get_hidden_string(vm, host, es_obj, "__ks_es_origin")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    for (kind, data, last_id) in events {
+        dispatch_event_source_message(vm, host, es_obj, &kind, &data, &origin, &last_id);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn event_source_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let raw = arg_string(vm, host, args, 0)?;
+    let Some((url, origin)) = with_state(|s| {
+        s.resolve_url(&raw)
+            .map(|parsed| (parsed.to_string(), parsed.origin().ascii_serialization()))
+    }) else {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "SyntaxError",
+            &format!("EventSource constructor: '{raw}' is not a valid URL."),
+        ));
+    };
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "SyntaxError",
+            "EventSource constructor: scheme must be http or https",
+        ));
+    }
+    let init = arg(args, 1);
+    let with_credentials = get_prop_bool(vm, host, init, "withCredentials");
+    let proto = proto_of_global(vm, host, "EventSource")?;
+    let obj = new_object_with_proto(vm, proto);
+    define_str_prop(vm, host, obj, "url", &url);
+    define_prop(vm, host, obj, "withCredentials", bool_val(with_credentials));
+    define_prop(vm, host, obj, "readyState", Value::from_i32(0));
+    for name in ["onopen", "onmessage", "onerror"] {
+        define_prop(vm, host, obj, name, Value::NULL);
+    }
+    define_hidden(vm, host, obj, "__ks_closed", Value::FALSE);
+    define_hidden(vm, host, obj, "__ks_es_open", Value::FALSE);
+    define_hidden_str(vm, host, obj, "__ks_sse_buffer", "");
+    define_hidden_str(vm, host, obj, "__ks_es_origin", &origin);
+    let id = with_state_mut(|s| {
+        s.next_fetch_id = s.next_fetch_id.wrapping_add(1).max(1);
+        s.next_fetch_id
+    });
+    let key = format!("__ks_es_{}", id & 0xffff);
+    registry_set(vm, host, &key, Value::from_object(obj))?;
+    let resolver_atom = vm.intern("__ks_eventSourceDeliver");
+    let resolve_fn =
+        vm.register_magic_native(resolver_atom, event_source_deliver, (id & 0xffff) as u16);
+    let reject_atom = vm.intern("__ks_eventSourceReject");
+    let reject_fn = vm.register_native(reject_atom, event_source_noop);
+    let credentials = if with_credentials {
+        "include"
+    } else {
+        "same-origin"
+    };
+    let headers = vec![
+        ("accept".to_owned(), "text/event-stream".to_owned()),
+        (
+            "x-kitesurf-resource-type".to_owned(),
+            "EventSource".to_owned(),
+        ),
+        ("x-kitesurf-credentials".to_owned(), credentials.to_owned()),
+        ("x-kitesurf-mode".to_owned(), "cors".to_owned()),
+        ("x-kitesurf-redirect".to_owned(), "follow".to_owned()),
+    ];
+    with_state_mut(|s| {
+        s.pending_fetches.push(PendingFetch {
+            id,
+            url,
+            method: "GET".to_owned(),
+            headers,
+            body: Vec::new(),
+            resolve_fn,
+            reject_fn,
+            emitted: false,
+        });
+    });
+    Ok(Value::from_object(obj))
+}
+
+fn event_source_close(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let _ = set_hidden(vm, host, obj, "__ks_closed", Value::TRUE);
+    let _ = set_prop_named(vm, host, this, "readyState", Value::from_i32(2));
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn install_event_source(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let parent = with_state(|s| s.protos.event_target);
+    let proto = make_proto(vm, parent);
+    let ctor = install_ctor(vm, host, "EventSource", proto, event_source_ctor);
+    install_method(vm, host, proto, "close", event_source_close);
+    for (name, value) in [("CONNECTING", 0), ("OPEN", 1), ("CLOSED", 2)] {
+        install_data(
+            vm,
+            host,
+            ctor,
+            name,
+            Value::from_i32(value),
+            false,
+            true,
+            false,
+        );
+        install_data(
+            vm,
+            host,
+            proto,
+            name,
+            Value::from_i32(value),
+            false,
+            true,
+            false,
+        );
+    }
 }
 
 pub(super) fn event_ctor(

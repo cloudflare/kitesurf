@@ -147,7 +147,10 @@ impl Builder<'_> {
     }
 
     fn control_label(&self, node: NodeId, tag: &str) -> Option<String> {
-        if !matches!(tag, "input" | "textarea" | "select") {
+        if !matches!(
+            tag,
+            "button" | "input" | "meter" | "output" | "progress" | "select" | "textarea"
+        ) {
             return None;
         }
         if let Some(label) =
@@ -162,7 +165,7 @@ impl Builder<'_> {
         if !wrapped.is_empty() {
             return Some(wrapped);
         }
-        if tag == "select" {
+        if !matches!(tag, "input" | "textarea") {
             return None;
         }
         attr(self.page, node, "placeholder").filter(|value| !value.is_empty())
