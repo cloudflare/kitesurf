@@ -6,6 +6,7 @@ use super::*;
 use crate::limits::StyleLimits;
 use SelectorParseError::*;
 use smallvec::SmallVec;
+use std::borrow::Cow;
 
 type R<T> = Result<T, SelectorParseError>;
 
@@ -461,7 +462,7 @@ impl<'a> Parser<'a> {
         Err(UnexpectedEnd)
     }
 
-    fn parse_ident_cow(&mut self) -> R<std::borrow::Cow<'a, str>> {
+    fn parse_ident_cow(&mut self) -> R<Cow<'a, str>> {
         let Some(first) = self.peek_char() else {
             return Err(UnexpectedEnd);
         };
@@ -469,9 +470,13 @@ impl<'a> Parser<'a> {
             return Err(UnexpectedToken);
         }
         let start = self.pos;
-        self.scan_ident();
+        let escaped = self.scan_ident();
         let src: &'a str = self.src;
         let raw = src.get(start..self.pos).ok_or(UnexpectedEnd)?;
+        if !escaped {
+            // scan_ident takes only ident chars, which exclude NUL.
+            return Ok(Cow::Borrowed(raw));
+        }
         Ok(crate::syntax::unescape_css(raw))
     }
 
@@ -481,23 +486,32 @@ impl<'a> Parser<'a> {
 
     fn parse_ident_lower(&mut self) -> R<String> {
         let ident = self.parse_ident_cow()?;
-        if ident.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            return Ok(ident.to_ascii_lowercase());
+        if !ident.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return Ok(ident.into_owned());
         }
-        Ok(ident.into_owned())
+        match ident {
+            Cow::Owned(mut owned) => {
+                owned.make_ascii_lowercase();
+                Ok(owned)
+            }
+            Cow::Borrowed(text) => Ok(text.to_ascii_lowercase()),
+        }
     }
 
-    fn scan_ident(&mut self) {
+    fn scan_ident(&mut self) -> bool {
+        let mut escaped = false;
         while let Some(ch) = self.peek_char() {
             if ch == '\\' {
                 self.pos += 1;
                 self.scan_escape();
+                escaped = true;
             } else if is_ident_continue(ch) {
                 self.pos += ch.len_utf8();
             } else {
                 break;
             }
         }
+        escaped
     }
 
     #[cold]
@@ -676,16 +690,13 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let double = self.peek() == Some(b':');
         self.pos += usize::from(double);
-        let name = self.parse_ident_lower()?;
-        if double
-            || matches!(
-                name.as_str(),
-                "before" | "after" | "first-line" | "first-letter"
-            )
-        {
-            return self.parse_pseudo_element(&name, out);
+        let ident = self.parse_ident_cow()?;
+        let mut buffer = [0u8; PSEUDO_NAME_MAX];
+        let name = lower_pseudo_name(&ident, &mut buffer);
+        if double || matches!(name, "before" | "after" | "first-line" | "first-letter") {
+            return self.parse_pseudo_element(name, out);
         }
-        let (op, spec) = self.parse_pseudo_class(&name)?;
+        let (op, spec) = self.parse_pseudo_class(name)?;
         push(out, op, spec);
         Ok(())
     }
@@ -912,6 +923,20 @@ impl<'a> Parser<'a> {
             flags,
         })
     }
+}
+
+// The longest pseudo name in the tables below is "view-transition-image-pair".
+const PSEUDO_NAME_MAX: usize = 26;
+
+fn lower_pseudo_name<'b>(ident: &str, buffer: &'b mut [u8; PSEUDO_NAME_MAX]) -> &'b str {
+    let bytes = ident.as_bytes();
+    let Some(slot) = buffer.get_mut(..bytes.len()) else {
+        return "";
+    };
+    for (out, &byte) in slot.iter_mut().zip(bytes) {
+        *out = byte.to_ascii_lowercase();
+    }
+    std::str::from_utf8(slot).unwrap_or("")
 }
 
 const ATTR_OPS: &[(u8, AttrOp)] = &[
@@ -1329,5 +1354,58 @@ mod tests {
         for input in [".a > .b::after", ".a::after", "div::before"] {
             assert!(fast_selector_list(input).is_some(), "{input}");
         }
+    }
+
+    #[test]
+    fn pseudo_names_match_case_insensitively_and_unescaped() {
+        let pairs = [
+            (":HOVER", ":hover"),
+            (":First-Child", ":first-child"),
+            ("::BEFORE", "::before"),
+            (":ho\\76 er", ":hover"),
+            ("::FILE-SELECTOR-BUTTON", "::file-selector-button"),
+            (
+                "::VIEW-TRANSITION-IMAGE-PAIR(div)",
+                "::view-transition-image-pair(div)",
+            ),
+        ];
+        for (upper, lower) in pairs {
+            assert_eq!(parse_one(upper), parse_one(lower), "{upper}");
+        }
+    }
+
+    #[test]
+    fn pseudo_names_over_the_buffer_stay_unknown() {
+        let limits = StyleLimits::default();
+        let cases = [
+            ("::view-transition-image-pairx(div)", UnknownPseudoElement),
+            (":view-transition-image-pairx", UnknownPseudoClass),
+        ];
+        for (input, expected) in cases {
+            let mut ops = 0;
+            let parsed = parse_list(input, &limits, 0, &mut ops, false, false);
+            assert_eq!(parsed.unwrap_err(), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn escaped_idents_and_attr_names_keep_their_values() {
+        assert_eq!(
+            parse_one(".a\\:b").ops,
+            vec![SelectorOp::Class("a:b".to_owned())]
+        );
+        assert_eq!(
+            parse_one("#\\31 23").ops,
+            vec![SelectorOp::Id("123".to_owned())]
+        );
+        assert_eq!(
+            parse_one("[DATA-X]").ops,
+            vec![SelectorOp::Attr(AttrSelector {
+                name: "data-x".to_owned(),
+                op: AttrOp::Exists,
+                value: String::new(),
+                case_insensitive: false,
+            })]
+        );
     }
 }
