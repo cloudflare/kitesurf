@@ -587,6 +587,7 @@ struct ShapeInput<'a> {
     font_choices: &'a mut FontChoices,
     font_generation: u32,
     is_vertical: bool,
+    metrics_memo: &'a mut FontMetricsMemo,
     shaper: &'a mut wave_text::shape::Shaper,
     out: &'a mut ShapedBuffer,
     parts_pool: &'a mut Vec<Part>,
@@ -3106,6 +3107,7 @@ fn shape_text(
     let is_vertical = style.writing_mode.is_vertical();
     let continues_word = s.text_piece(text.node_id, text.start).is_some_and(|piece| piece.continues_word);
     let source_offset = s.source_offset(text.start);
+    let mut metrics_memo: FontMetricsMemo = None;
     let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, items, dom_styles, size_use, breakable, .. } = s;
     let source = &collapsed_buf[source_start..source_end];
     clip_bidi_runs(para_bidi.as_slice(), source_start, source_end, bidi);
@@ -3183,6 +3185,7 @@ fn shape_text(
                     font_choices: &mut *choices,
                     font_generation,
                     is_vertical,
+                    metrics_memo: &mut metrics_memo,
                     shaper: &mut *shaper,
                     out: &mut *shaped,
                     parts_pool: &mut *parts_pool,
@@ -3379,7 +3382,7 @@ fn shape_text(
                 };
                 let features = shape_features_for(style);
                 let run = shaper.shape_hyphen_with_features(params, &features, shaped);
-                let (ascent, descent, line_height) = part_metrics(fonts, Some(font), style);
+                let (ascent, descent, line_height) = part_metrics_memo(fonts, Some(font), style, &mut metrics_memo);
                 parts_pool.push(Part {
                     run,
                     node_id: text.node_id,
@@ -3449,6 +3452,36 @@ fn part_metrics(
     style: &BoxStyle,
 ) -> (f32, f32, f32) {
     let BoxExtents { over, under, line_height } = leading_extents(&rounded_metrics(fonts, font, style.font_size), style);
+    (over, under, line_height)
+}
+/// The font and size of the last metrics asked for in one call of `shape_text`.
+type FontMetricsMemo = Option<(u32, u32, wave_text::fonts::FontMetrics)>;
+/// Rounded metrics of `font` at `font_size`, remembered from the last lookup of the call.
+fn rounded_metrics_memo(
+    fonts: &wave_text::fonts::FontRegistry,
+    font: Option<FontId>,
+    font_size: f32,
+    memo: &mut FontMetricsMemo,
+) -> wave_text::fonts::FontMetrics {
+    let key = (font.map_or(u32::MAX, FontId::index), font_size.to_bits());
+    if let Some((id, size, metrics)) = *memo {
+        if (id, size) == key {
+            return metrics;
+        }
+    }
+    let metrics = rounded_metrics(fonts, font, font_size);
+    *memo = Some((key.0, key.1, metrics));
+    metrics
+}
+/// `part_metrics` of a word, with the font metrics remembered for the rest of the call.
+fn part_metrics_memo(
+    fonts: &wave_text::fonts::FontRegistry,
+    font: Option<FontId>,
+    style: &BoxStyle,
+    memo: &mut FontMetricsMemo,
+) -> (f32, f32, f32) {
+    let metrics = rounded_metrics_memo(fonts, font, style.font_size, memo);
+    let BoxExtents { over, under, line_height } = leading_extents(&metrics, style);
     (over, under, line_height)
 }
 pub(crate) fn leading_extents(metrics: &wave_text::fonts::FontMetrics, style: &BoxStyle) -> BoxExtents {
@@ -3740,7 +3773,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
         Some(joins) => piece_context(input, joins, params, font),
         None => ShapeContext::default(),
     };
-    let (ascent, descent, line_height) = part_metrics(input.fonts, font, style);
+    let (ascent, descent, line_height) = part_metrics_memo(input.fonts, font, style, &mut *input.metrics_memo);
     let features = shape_features_for(style);
     if input.advance_only {
         let trim_local = if tab.is_none() && input.trim < end {
