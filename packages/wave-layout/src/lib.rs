@@ -73,7 +73,7 @@ const _: () = assert!(size_of::<Option<FragmentId>>() == 4);
 const _: () = assert!(size_of::<LayoutCacheEntry>() == 24);
 
 /// Pages with more boxes than this drop the shaped inline content they keep for the next pass.
-pub(crate) const PREPARED_CACHE_BOXES: usize = 2048;
+const PREPARED_CACHE_BOXES: usize = 2048;
 
 /// Identifier of a layout box.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
