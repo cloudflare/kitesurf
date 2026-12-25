@@ -883,6 +883,23 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let text = self.atoms.resolve(atom).unwrap_or("");
+        if text.is_ascii() {
+            let id = self.heap.strings.literal_ascii(text.as_bytes());
+            return self.emit_const_value(dst, crate::value::Value::from_string(id), span);
+        }
+        self.emit_atom_key_const_non_ascii(atom, dst, span)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn emit_atom_key_const_non_ascii(
+        &mut self,
+        atom: Atom,
+        dst: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let text = self.atoms.resolve(atom).unwrap_or("");
         let mut units: SmallVec<[u16; 32]> = SmallVec::new();
         units.extend(crate::names::to_units(text));
         self.emit_string_units(dst, &units, span)

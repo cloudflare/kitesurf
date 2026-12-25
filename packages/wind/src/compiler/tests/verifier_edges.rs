@@ -5,7 +5,8 @@
 //! Verifier and swap edge cases that reject malformed chunks without panicking.
 
 use crate::compiler::bytecode::{
-    ChunkBody, ExtOp, Opcode, RETURN_ITER_RESULT, encode_abc, encode_abci, encode_abx,
+    ChunkBody, ExtOp, InlineCache, Opcode, PrimKind, RETURN_ITER_RESULT, encode_abc, encode_abci,
+    encode_abx, encode_sjx,
 };
 use crate::compiler::{deserialize_chunk, serialize_chunk, verify_chunk};
 
@@ -249,6 +250,60 @@ fn new_object_verifies_five_slab_classes_and_rejects_higher() {
         };
         assert_eq!(verify_chunk(&chunk).is_ok(), ok, "class {class}");
     }
+}
+
+#[test]
+fn inlined_one_word_verifier_checks_and_heap_boundary_spill() {
+    let body = |max_regs: u16, code: Vec<u32>| ChunkBody {
+        max_regs,
+        code: code.into_boxed_slice(),
+        ..ChunkBody::default()
+    };
+    let ret = encode_abx(Opcode::Return, 0, 0);
+    let reject = |chunk: ChunkBody| assert!(verify_chunk(&chunk).is_err());
+    reject(body(2, vec![encode_abx(Opcode::Mov, 2, 0), ret]));
+    reject(body(2, vec![encode_abx(Opcode::Mov, 0, 2), ret]));
+    reject(body(2, vec![encode_abc(Opcode::Add, 0, 1, 2), ret]));
+    reject(body(2, vec![encode_abc(Opcode::AddIntImm, 0, 2, 1), ret]));
+    let mut load_const = body(2, vec![encode_abx(Opcode::LoadConst, 2, 0), ret]);
+    load_const.consts = vec![crate::value::Value::from_i32(1)];
+    reject(load_const);
+    reject(body(
+        2,
+        vec![
+            encode_abx(Opcode::LoadPrim, 0, PrimKind::This as u16 + 1),
+            ret,
+        ],
+    ));
+    reject(body(
+        2,
+        vec![encode_abc(Opcode::Return, 0, 2, RETURN_ITER_RESULT)],
+    ));
+    reject(body(2, vec![encode_abc(Opcode::Call, 1, 1, 0), ret]));
+    reject(body(2, vec![encode_abc(Opcode::Construct, 1, 1, 0), ret]));
+    reject(body(2, vec![encode_abx(Opcode::JmpIfFalse, 2, 0), ret]));
+    reject(body(2, vec![encode_abci(Opcode::LtJmpFalse, 0, 2, 0), ret]));
+
+    reject(body(2, vec![encode_abx(Opcode::LoadConst, 0, 0), ret]));
+    reject(body(2, vec![encode_abc(Opcode::GetPropIc, 0, 0, 0), ret]));
+    reject(body(2, vec![encode_abx(Opcode::GetGlobalIc, 0, 0), ret]));
+    reject(body(2, vec![encode_abx(Opcode::GetUpval, 0, 0), ret]));
+    reject(body(
+        2,
+        vec![encode_abc(Opcode::CallMethodIc, 0, 0, 0), ret],
+    ));
+    let mut private = body(2, vec![ret]);
+    private.ic_atoms = Box::from([InlineCache::private(0).atom]);
+    reject(private);
+
+    let mut code = vec![encode_abx(Opcode::LoadSmi, 0, 0); 520];
+    code.push(encode_abx(Opcode::Ext, ExtOp::Nop as u8, 0));
+    code.push(0);
+    code.push(encode_sjx(Opcode::Jmp, 0));
+    code.push(ret);
+    assert!(verify_chunk(&body(1, code.clone())).is_ok());
+    code[522] = encode_sjx(Opcode::Jmp, -2);
+    assert!(verify_chunk(&body(1, code)).is_err());
 }
 
 #[test]

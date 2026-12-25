@@ -216,6 +216,35 @@ fn generators_find_the_end_of_their_parameters() {
 }
 
 #[test]
+fn pack_indexed_covers_empty_single_byte_multibyte_and_stack_spill() {
+    let (empty, idx) = SpanTable::pack_indexed(&[]);
+    assert!(empty.is_empty() && empty.runs.is_empty() && idx.is_empty());
+    assert_eq!(empty.verify_indexed(&idx), Ok(()));
+
+    let stack_spans: Vec<Span> = [
+        (Span::new(10, 12), 1),
+        (Span::new(50_000, 50_200), 2),
+        (Span::new(20, 21), 3),
+        (Span::new(10, 12), 5),
+    ]
+    .into_iter()
+    .flat_map(|(span, count)| core::iter::repeat_n(span, count))
+    .collect();
+    let (table, index) = SpanTable::pack_indexed(&stack_spans);
+    assert!(table.runs.len() < 256);
+    assert_eq!(table.verify_indexed(&index), Ok(()));
+    assert_eq!(table.unpack(), stack_spans);
+
+    let spans: Vec<Span> = (0..300u32).map(|i| Span::new(i * 10, i * 10 + 4)).collect();
+    let (table, index) = SpanTable::pack_indexed(&spans);
+    assert!(table.runs.len() > 256);
+    assert_eq!(index.len(), 1);
+    assert_eq!(table.verify_indexed(&index), Ok(()));
+    assert_eq!(table.unpack(), spans);
+    assert_eq!(table.get_indexed(&index, 299), Some(spans[299]));
+}
+
+#[test]
 fn large_span_table_roundtrips_with_in_place_runs_shrink() {
     let spans: Vec<Span> = (0..100_000u32)
         .map(|i| Span::new(i * 100, i * 100 + 3))
