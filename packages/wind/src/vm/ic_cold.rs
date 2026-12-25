@@ -799,6 +799,14 @@ pub(crate) fn set_prop_ic(
             return set_elsewhere(vm, host, (chunk, ic_index), cache, target, value, instr_pc);
         }
         if !defines
+            && cache.atom == Atom::PROTOTYPE
+            && header.kind == ObjectKind::Closure
+            && header.flags & crate::builtins::object::CLOSURE_META_FLAG == 0
+            && super::upvalue::assign_unmaterialized_prototype(vm, id, header, value)
+        {
+            return OpResult::Value(Value::TRUE);
+        }
+        if !defines
             && let Entered::Failed(setter) = entered
             && property::is_callable(vm, setter)
         {

@@ -123,6 +123,7 @@ pub(crate) struct ConstructorShapes {
     field_init_targets: Option<Box<[FieldInitEntry; FIELD_INIT_TARGETS]>>,
     ctor_cache: Option<Box<[CtorEntry; CTOR_CACHE_ENTRIES]>>,
     native_proto_shape: Option<ShapeId>,
+    closure_proto_shape: Option<ShapeId>,
     instance_of: [InstanceOfEntry; INSTANCE_OF_ENTRIES],
     dict_prototypes: [u16; DICT_PROTO_SLOTS],
 }
@@ -135,6 +136,7 @@ impl Clone for ConstructorShapes {
             field_init_targets: None,
             ctor_cache: None,
             native_proto_shape: self.native_proto_shape,
+            closure_proto_shape: self.closure_proto_shape,
             instance_of: [InstanceOfEntry::EMPTY; INSTANCE_OF_ENTRIES],
             dict_prototypes: [0; DICT_PROTO_SLOTS],
         }
@@ -153,6 +155,7 @@ impl Default for ConstructorShapes {
             field_init_targets: None,
             ctor_cache: None,
             native_proto_shape: None,
+            closure_proto_shape: None,
             instance_of: [InstanceOfEntry::EMPTY; INSTANCE_OF_ENTRIES],
             dict_prototypes: [0; DICT_PROTO_SLOTS],
         }
@@ -182,6 +185,25 @@ pub(super) fn native_proto_shape(vm: &mut Vm) -> ShapeId {
     );
     vm.constructor_shapes.native_proto_shape = Some(shape);
     shape
+}
+
+/// Returns the immortal `(length, name, prototype)` shape for plain JS functions.
+/// Caching it lets `fn.prototype = v` skip three shape lookups and a throwaway object.
+pub(super) fn closure_proto_shape(vm: &mut Vm) -> ShapeId {
+    if let Some(shape) = vm.constructor_shapes.closure_proto_shape {
+        return shape;
+    }
+    let cfg = crate::shape::PropertyFlags::CONFIGURABLE;
+    let s1 = vm.heap.shapes.transition(ShapeId::EMPTY, Atom::LENGTH, cfg);
+    let s2 = vm.heap.shapes.transition(s1, Atom::NAME, cfg);
+    let s3 = vm
+        .heap
+        .shapes
+        .transition(s2, Atom::PROTOTYPE, crate::shape::PropertyFlags::WRITABLE);
+    if s3.is_dynamic() {
+        vm.constructor_shapes.closure_proto_shape = Some(s3);
+    }
+    s3
 }
 
 #[inline(always)]

@@ -215,6 +215,7 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
             ("has", Shortcut::REFLECT_HAS),
             ("set", Shortcut::REFLECT_SET),
             ("getPrototypeOf", Shortcut::OBJECT_GET_PROTOTYPE_OF),
+            ("construct", Shortcut::REFLECT_CONSTRUCT),
         ],
     ),
     (

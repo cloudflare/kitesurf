@@ -504,3 +504,131 @@ var g2 = o.m();
     assert_eq!(actual, "30");
     assert!(realm.vm.heap.miscounted().is_empty());
 }
+
+#[test]
+fn for_in_closure_and_function_proto_fast_path_and_invalidations() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let source = r#"
+        function keysOf(x) {
+            const out = [];
+            for (var k in x) out.push(k);
+            return out.join(",");
+        }
+        function Fresh() {}
+        const freshArrow = () => {};
+        var Mat = function Mat() {};
+        Mat.prototype.m = function () {};
+        function WithStatic() {}
+        WithStatic.prototype.m = function () {};
+        WithStatic.a = 1;
+        WithStatic.b = 2;
+        class Base { static s = 1; }
+        class Sub extends Base {}
+        const nullProtoFn = function () {};
+        Object.setPrototypeOf(nullProtoFn, null);
+        nullProtoFn.z = 9;
+        const proxyProtoFn = function () {};
+        Object.setPrototypeOf(proxyProtoFn, new Proxy({ px: 1 }, {}));
+
+        let warm = [];
+        for (let i = 0; i < 4; i++) {
+            warm = [
+                keysOf(Fresh),
+                keysOf(freshArrow),
+                keysOf(Mat),
+                keysOf(WithStatic),
+                keysOf(Function.prototype),
+                keysOf(Sub),
+                keysOf(nullProtoFn),
+                keysOf(proxyProtoFn),
+            ];
+        }
+
+        const origName = Object.getOwnPropertyDescriptor(Function.prototype, "name");
+        const origLen = Object.getOwnPropertyDescriptor(Function.prototype, "length");
+        let fpMut, shadowFn, shadowArrow;
+        Function.prototype.fp = 1;
+        Function.prototype.prototype = 4;
+        Object.defineProperty(Function.prototype, "name", {
+            value: 2, enumerable: true, configurable: true,
+        });
+        Object.defineProperty(Function.prototype, "length", {
+            value: 3, enumerable: true, configurable: true,
+        });
+        try {
+            fpMut = keysOf(Mat);
+            shadowFn = keysOf(function () {});
+            shadowArrow = keysOf(() => {});
+        } finally {
+            delete Function.prototype.fp;
+            delete Function.prototype.prototype;
+            Object.defineProperty(Function.prototype, "name", origName);
+            Object.defineProperty(Function.prototype, "length", origLen);
+        }
+
+        const afterRestore = keysOf(Mat);
+        let fpElem, opElem;
+        Function.prototype[0] = "f0";
+        try {
+            fpElem = keysOf(Mat);
+        } finally {
+            delete Function.prototype[0];
+        }
+        const afterFpElem = keysOf(Mat);
+        Object.prototype[0] = "o0";
+        try {
+            opElem = keysOf(Mat);
+        } finally {
+            delete Object.prototype[0];
+        }
+        const afterOpElem = keysOf(Mat);
+
+        var __extends = function (d, b) {
+            for (var p in b) if (Object.prototype.hasOwnProperty.call(b, p)) d[p] = b[p];
+            function T() { this.constructor = d; }
+            T.prototype = b.prototype;
+            d.prototype = new T();
+        };
+        function D1() {}
+        __extends(D1, Mat);
+        function D2() {}
+        __extends(D2, WithStatic);
+        const ext = [
+            new D1() instanceof Mat,
+            new D1().constructor === D1,
+            D2.a,
+            D2.b,
+            new D2() instanceof WithStatic,
+            new D2().constructor === D2,
+        ].join(",");
+
+        [
+            warm.join("/"),
+            fpMut,
+            shadowFn,
+            shadowArrow,
+            afterRestore,
+            fpElem,
+            afterFpElem,
+            opElem,
+            afterOpElem,
+            ext,
+        ].join("|");
+    "#;
+    let actual = engine.eval_script(source).expect("for-in closure");
+    assert_eq!(
+        actual,
+        "///a,b//s/z/px|fp|fp|fp,prototype||0||0||true,true,1,2,true,true"
+    );
+    let mat_atom = engine.realm_mut().vm.intern("Mat");
+    let mat_id = engine
+        .realm()
+        .vm
+        .global_binding(mat_atom)
+        .and_then(|binding| binding.value.as_object())
+        .expect("Mat global");
+    assert_eq!(
+        engine.realm().vm.heap.header(mat_id).flags & crate::heap::FLAG_IS_PROTO,
+        0
+    );
+}

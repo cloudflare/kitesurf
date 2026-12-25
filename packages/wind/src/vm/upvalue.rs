@@ -744,6 +744,54 @@ fn create_function_prototype(vm: &mut Vm, closure: ObjectId) {
     define_closure_meta(vm, closure, atom, value, PropertyFlags::WRITABLE);
 }
 
+/// Materializes `length`, `name`, and `prototype = value` on an empty closure in one step.
+/// Avoids allocating a throwaway `{ constructor }` object that `fn.prototype = v` overwrites.
+pub(super) fn assign_unmaterialized_prototype(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    value: Value,
+) -> bool {
+    const BLOCKED: u16 = CLOSURE_META_FLAG
+        | crate::heap::FLAG_IS_PROTO
+        | crate::heap::FLAG_FROZEN
+        | crate::heap::FLAG_SEALED;
+    if header.kind != ObjectKind::Closure
+        || header.shape != ShapeId::EMPTY
+        || header.inline_cap < 3
+        || header.flags & BLOCKED != 0
+        || !header.is_extensible()
+        || !closure_has_prototype(vm, header)
+    {
+        return false;
+    }
+    let Some(flags) = super::call::closure_flags(vm, header) else {
+        return false;
+    };
+    if flags.has(ChunkFlags::CONSTRUCTOR) || flags.has(ChunkFlags::DERIVED_CTOR) {
+        return false;
+    }
+    let shape = super::instance_of::closure_proto_shape(vm);
+    if !shape.is_dynamic() {
+        return false;
+    }
+    let initial = InitialMeta::of(vm, header);
+    let base = vm.enter_roots();
+    vm.root_temp(Value::from_object(id));
+    vm.root_temp(value);
+    let text = vm.atoms.resolve(initial.name).unwrap_or("");
+    let name = Value::from_string(vm.heap.strings.intern_name(text));
+    let mut updated = vm.heap.header(id);
+    updated.flags |= CLOSURE_META_FLAG;
+    updated.shape = shape;
+    vm.heap.set_header(id, &updated);
+    let _ = super::property::write_own_slot(vm, id, 0, Value::from_i32(initial.length));
+    let _ = super::property::write_own_slot(vm, id, 1, name);
+    let _ = super::property::write_own_slot(vm, id, 2, value);
+    vm.exit_roots(base);
+    true
+}
+
 #[cfg(test)]
 #[path = "upvalue_tests.rs"]
 mod tests;

@@ -445,6 +445,11 @@ pub(super) fn run_shortcut(
         if (Shortcut::STRING_SUBSTRING.0..=Shortcut::ARRAY_AT.0).contains(&shortcut.0) {
             return text_methods::run(vm, shortcut, argc, this, first, second).to_bits();
         }
+        if shortcut == Shortcut::REFLECT_CONSTRUCT {
+            return super::super_call::reflect_construct_packed(
+                vm, window, site_bits, first, second,
+            );
+        }
         return date_string::extended_shortcut(
             vm, host, shortcut, arg_window, argc, this, first, second,
         );

@@ -297,7 +297,7 @@ fn bound_this(vm: &Vm, entry: Entry, this: Value) -> Option<Value> {
 const MAX_APPLY_ARGS: usize = 8;
 
 #[derive(Clone, Copy)]
-enum ApplyArgs {
+pub(super) enum ApplyArgs {
     Zero,
     One(Value),
     Two(Value, Value),
@@ -306,7 +306,7 @@ enum ApplyArgs {
 
 impl ApplyArgs {
     #[inline(always)]
-    const fn len(self) -> usize {
+    pub(super) const fn len(self) -> usize {
         match self {
             Self::Zero => 0,
             Self::One(_) => 1,
@@ -456,7 +456,7 @@ fn push_apply_fast_body(vm: &mut Vm, target_raw: u32, payload: u64, site: u64) -
 }
 
 #[inline(always)]
-fn read_apply_args(vm: &Vm, list: Value) -> Option<ApplyArgs> {
+pub(super) fn read_apply_args(vm: &Vm, list: Value) -> Option<ApplyArgs> {
     let id = list.as_object()?;
     let (word0, word1, word3) = vm.heap.array_header_words(id)?;
     if ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 || word0 as u32 != ShapeId::DENSE_ARRAY.0
@@ -506,7 +506,7 @@ fn read_apply_args(vm: &Vm, list: Value) -> Option<ApplyArgs> {
 }
 
 #[inline(always)]
-fn write_apply_args(vm: &mut Vm, first: usize, args: ApplyArgs) {
+pub(super) fn write_apply_args(vm: &mut Vm, first: usize, args: ApplyArgs) {
     match args {
         ApplyArgs::Zero => {}
         ApplyArgs::One(v0) => vm.regs[first] = v0,

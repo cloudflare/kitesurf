@@ -330,6 +330,135 @@ fn push_construct_miss_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
     PackedResume::some(Resume::at_code(vm, &frame, target.code))
 }
 
+/// Enters a plain non-derived JS constructor for `Reflect.construct` inside the current loop.
+/// Bails out unchanged for custom `newTarget`, non-dense argument lists, or derived classes.
+#[inline(never)]
+pub(super) fn reflect_construct_packed(
+    vm: &mut Vm,
+    window: usize,
+    site_bits: u64,
+    first: Value,
+    second: Value,
+) -> u64 {
+    let a = site_bits as u8;
+    let argc = (site_bits >> 8) as u8;
+    let resume_pc = (site_bits >> 32) as u32;
+    if argc < 2 {
+        return Value::EMPTY.to_bits();
+    }
+    if argc >= 3 && vm.regs.get(window + 4).copied() != Some(first) {
+        return Value::EMPTY.to_bits();
+    }
+    let Some(callee) = first.as_object() else {
+        return Value::EMPTY.to_bits();
+    };
+    let Some(args) = super::enter::read_apply_args(vm, second) else {
+        return Value::EMPTY.to_bits();
+    };
+    let depth = vm.frames.len();
+    let Some(caller) = vm.frames.last() else {
+        return Value::EMPTY.to_bits();
+    };
+    if depth >= caller.call_depth(vm.heap.call_limit()) {
+        return Value::EMPTY.to_bits();
+    }
+    let (target, this, sampled) =
+        if let Some((cache_slot, proto_bits, slot_class)) = cached_ctor_slot(vm, callee) {
+            let tag = ((slot_class >> 24) & 0x7F) as u8;
+            if tag >= CTOR_KIND_NATIVE_BASE {
+                return Value::EMPTY.to_bits();
+            }
+            let class = SlabClass::from_u8(tag).unwrap_or(SlabClass::Class4);
+            let proto = Value(proto_bits).as_object();
+            #[cfg(not(feature = "gc_zeal"))]
+            let inst = vm.heap.alloc_ordinary_empty_fast(class, proto);
+            #[cfg(feature = "gc_zeal")]
+            let inst = vm.alloc_ordinary_empty(class, proto);
+            let Some((chunk, entry, body, code, upvals, upvals_len)) =
+                ctor_cache_target(vm, cache_slot)
+            else {
+                return Value::EMPTY.to_bits();
+            };
+            let target = Target {
+                chunk,
+                closure: callee,
+                entry,
+                body,
+                code,
+                upvals,
+                upvals_len,
+            };
+            (target, Value::from_object(inst), 0)
+        } else if let Some(resolved) = reflect_construct_miss(vm, callee) {
+            resolved
+        } else {
+            return Value::EMPTY.to_bits();
+        };
+    let base = window + 1;
+    let count = args.len();
+    if let Some(caller) = vm.frames.get_mut(depth - 1) {
+        caller.set_pc(resume_pc);
+    }
+    let place = Place {
+        ret_dst: u16::from(a),
+        flags: FRAME_IS_CONSTRUCT | sampled,
+        ..Place::new(base, count)
+    };
+    push(vm, &target, place);
+    vm.regs[base] = this;
+    super::enter::write_apply_args(vm, base + 1, args);
+    super::super::packed::Packed::from_call(super::super::CallOutcome::Pushed).to_bits()
+}
+
+#[cold]
+#[inline(never)]
+fn reflect_construct_miss(vm: &mut Vm, callee: ObjectId) -> Option<(Target, Value, u16)> {
+    let raw = callee.raw() as usize;
+    let &[g0, g1] = vm.heap.cells.get(raw..raw + 2)? else {
+        return None;
+    };
+    let word3 = g1[1];
+    if (word3 >> 16) & 0xFF != ObjectKind::Closure as u64 {
+        return None;
+    }
+    let marks = word3 as u16;
+    if marks & (FLAG_NON_CONSTRUCTIBLE | FLAG_BOUND) != 0 {
+        return None;
+    }
+    let payload = g1[0];
+    let index = payload as u32;
+    let chunk = core::num::NonZeroU32::new((payload >> 32) as u32).map(ChunkId::new)?;
+    let ways = if marks & FLAG_CTOR != 0 {
+        Entry::CONSTRUCTS | Entry::CONSTRUCTS_CLASS
+    } else {
+        Entry::CONSTRUCTS
+    };
+    let target = target_cached(vm, callee, index, chunk)?;
+    if !target.entry.has(ways) || target.entry.has(Entry::ASYNC_SYNC) {
+        return None;
+    }
+    let proto = constructor_prototype_with_header(vm, callee, g0, g1)?;
+    let (this, sampled, class) =
+        instance::create_inline_with_class(vm, proto.or(vm.intrinsics.object_proto));
+    if sampled == 0
+        && let Some(proto_id) = proto
+    {
+        cache_ctor_entry(
+            vm,
+            callee,
+            proto_id,
+            class,
+            target.chunk,
+            target.entry,
+            target.body,
+            target.code,
+            target.upvals,
+            target.upvals_len,
+        );
+    }
+    Some((target, this, sampled))
+}
+
 #[inline(never)]
 fn construct_array_fast(vm: &mut Vm, a: u8, argc: u8, resume_pc: u32) -> PackedResume {
     if vm.heap.call_limit() == 0 {
