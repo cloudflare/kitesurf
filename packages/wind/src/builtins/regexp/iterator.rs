@@ -62,6 +62,17 @@ pub(super) fn create_iterator(vm: &mut Vm, ctor: Oid, state: V) -> R<V> {
     Ok(V::from_object(id))
 }
 
+pub(super) fn iterator_state(vm: &mut Vm, this: V) -> R<V> {
+    let id = this
+        .as_object()
+        .ok_or_else(|| type_err("RegExp String Iterator next called on non-object"))?;
+    if vm.heap.header(id).shape != ShapeId::DICT {
+        return Err(type_err("incompatible RegExp String Iterator receiver"));
+    }
+    legacy::hidden_get(vm, id, STATE_KEY)
+        .ok_or_else(|| type_err("incompatible RegExp String Iterator receiver"))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -96,15 +107,4 @@ mod tests {
             )
         );
     }
-}
-
-pub(super) fn iterator_state(vm: &mut Vm, this: V) -> R<V> {
-    let id = this
-        .as_object()
-        .ok_or_else(|| type_err("RegExp String Iterator next called on non-object"))?;
-    if vm.heap.header(id).shape != ShapeId::DICT {
-        return Err(type_err("incompatible RegExp String Iterator receiver"));
-    }
-    legacy::hidden_get(vm, id, STATE_KEY)
-        .ok_or_else(|| type_err("incompatible RegExp String Iterator receiver"))
 }
