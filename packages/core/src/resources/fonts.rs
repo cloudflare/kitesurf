@@ -2930,6 +2930,55 @@ mod tests {
     }
 
     #[test]
+    fn an_author_face_outlives_its_page_and_the_next_page_reads_it() {
+        reset_shared_wave_fonts();
+        set_font_mode(FontMode::Full);
+        let bytes = read_asset("NotoSans.ttf");
+        assert!(register_author_face(
+            "LeakProbeFont",
+            400.0,
+            "normal",
+            bytes
+        ));
+        let next_page = clone_wave_font_registry();
+        assert!(
+            next_page
+                .families_summary()
+                .iter()
+                .any(|family| family.name == "LeakProbeFont"),
+            "the next page sees the old page's author family"
+        );
+        assert!(next_page
+            .resolve(
+                &["LeakProbeFont"],
+                WaveGenericFamily::SansSerif,
+                400.0,
+                WaveFontStyle::Normal,
+                Some('A')
+            )
+            .is_some());
+        reset_shared_wave_fonts();
+
+        set_font_mode(FontMode::Lazy);
+        let stripped = strip_outline_tables(&read_asset("NotoSans.ttf")).expect("strips");
+        assert!(register_author_face(
+            "LeakLazyFont",
+            400.0,
+            "normal",
+            stripped
+        ));
+        let url = "https://fonts.test/old-page.ttf";
+        note_delivered_author_face(url, "LeakLazyFont", 400.0, "normal");
+        assert_eq!(
+            take_pending_author_upgrades(),
+            vec![url.to_string()],
+            "the next page reads the old page's pending upgrade URL"
+        );
+        set_font_mode(FontMode::Full);
+        reset_shared_wave_fonts();
+    }
+
+    #[test]
     fn author_font_upgrade_swaps_family_in_place() {
         reset_shared_wave_fonts();
         set_font_mode(FontMode::Lazy);
