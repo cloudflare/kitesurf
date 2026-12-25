@@ -19,8 +19,8 @@ const BLOCK_KIND = new Map([
 const NON_COLD_CALL_PATTERNS = [
   "vm::loop_ops::run$",
   "vm::cold_ops::helpers::exec_ext$",
-  "vm::iter::builtin::step_array_iter$",
-  "vm::iter::resume::step_object_iter$",
+  "vm::iter::builtin::fast::step_array_iter$",
+  "vm::iter::resume::object::step_object_iter$",
   "vm::ic_cold::elements::get_elem_by_name$",
   "vm::ic_cold::elements::set_elem_by_name$",
   "vm::packed::get_elem_slow$",
