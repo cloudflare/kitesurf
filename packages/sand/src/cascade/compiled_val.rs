@@ -139,11 +139,35 @@ keyword_props! {
         Cursive Fantasy SystemUi;
 }
 
+fn has_ascii_upper(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .any(|&byte| u32::from(byte).wrapping_sub(u32::from(b'A')) < 26)
+}
+
+/// True when a trimmed value has the length and first byte of a CSS-wide keyword.
+fn css_wide_candidate(first: u8, len: usize) -> bool {
+    matches!(
+        (first | 0x20, len),
+        (b'i', 7) | (b'u', 5) | (b'r', 6) | (b'r', 12)
+    )
+}
+
+fn trim_ascii_fast(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    if let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) {
+        if first > b' ' && last > b' ' {
+            return raw;
+        }
+    }
+    raw.trim_ascii()
+}
+
 /// Compile with an ASCII-lowercased view: already-lowercase values pass
 /// straight through, otherwise a 64-byte stack buffer avoids allocation and
 /// only longer inputs fall back to a heap string.
 fn with_lower_val(prop: PropertyId, trimmed: &str, grammar: ValueGrammar) -> CompiledValue {
-    if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+    if !has_ascii_upper(trimmed.as_bytes()) {
         return compile_grammar(prop, trimmed, trimmed, grammar);
     }
     if trimmed.len() <= 64 {
@@ -152,7 +176,9 @@ fn with_lower_val(prop: PropertyId, trimmed: &str, grammar: ValueGrammar) -> Com
         let len = bytes.len();
         buf[..len].copy_from_slice(bytes);
         for byte in &mut buf[..len] {
-            *byte = byte.to_ascii_lowercase();
+            if u32::from(*byte).wrapping_sub(u32::from(b'A')) < 26 {
+                *byte |= 0x20;
+            }
         }
         if let Ok(lower) = std::str::from_utf8(&buf[..len]) {
             return compile_grammar(prop, trimmed, lower, grammar);
@@ -188,15 +214,14 @@ fn compile_grammar(
 
 /// Compile one longhand declaration value into a compact pre-parsed form.
 pub fn compile_value(prop: PropertyId, raw: &str) -> CompiledValue {
-    let trimmed = raw.trim_ascii();
+    let trimmed = trim_ascii_fast(raw);
     if crate::cascade::rule_index::contains_substitution(trimmed) {
         return CompiledValue::Raw;
     }
-    if trimmed.is_empty() {
+    let Some(&first) = trimmed.as_bytes().first() else {
         return CompiledValue::RawNoVar;
-    }
-    let first = trimmed.bytes().next().unwrap_or(b'\0');
-    let wide = if matches!(first, b'i' | b'I' | b'u' | b'U' | b'r' | b'R') {
+    };
+    let wide = if css_wide_candidate(first, trimmed.len()) {
         parse_css_wide(trimmed)
     } else {
         None
@@ -319,11 +344,12 @@ fn parse_finite_f32(text: &str) -> Option<f32> {
         let mut value = 0u32;
         let mut digits = true;
         for &byte in bytes {
-            if !byte.is_ascii_digit() {
+            let digit = u32::from(byte).wrapping_sub(u32::from(b'0'));
+            if digit > 9 {
                 digits = false;
                 break;
             }
-            value = value * 10 + u32::from(byte - b'0');
+            value = value * 10 + digit;
         }
         if digits {
             return Some(value as f32);
@@ -381,44 +407,37 @@ fn parse_simple_length(text: &str) -> Option<CompiledValue> {
         return Some(CompiledValue::Px(0.0));
     }
     let bytes = text.as_bytes();
+    let len = bytes.len();
     let last = *bytes.last()?;
-    let suffix: &str = match last {
-        b'x' | b'X' => "px",
-        b'%' => "%",
+    let suffix_len = match last {
+        b'x' | b'X' if len >= 2 && (bytes[len - 2] | 0x20) == b'p' => 2,
+        b'%' => 1,
         b'm' | b'M' => {
-            let len = bytes.len();
-            let rem = len > 3
-                && bytes
-                    .get(len - 3..)
-                    .is_some_and(|tail| tail.eq_ignore_ascii_case(b"rem"));
+            let rem = len > 3 && (bytes[len - 3] | 0x20) == b'r' && (bytes[len - 2] | 0x20) == b'e';
             if rem {
-                "rem"
+                3
+            } else if len >= 2 && (bytes[len - 2] | 0x20) == b'e' {
+                2
             } else {
-                "em"
+                return None;
             }
         }
-        b'w' | b'W' => "vw",
-        b'h' | b'H' => "vh",
+        b'w' | b'W' if len >= 2 && (bytes[len - 2] | 0x20) == b'v' => 2,
+        b'h' | b'H' if len >= 2 && (bytes[len - 2] | 0x20) == b'v' => 2,
         _ => return None,
     };
-    let split = text.len().checked_sub(suffix.len())?;
-    if !bytes
-        .get(split..)
-        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix.as_bytes()))
-    {
-        return None;
-    }
+    let split = len.checked_sub(suffix_len)?;
     let number = text.get(..split)?.parse::<f32>().ok()?;
     if !number.is_finite() {
         return None;
     }
-    Some(match suffix {
-        "px" => CompiledValue::Px(number),
-        "%" => CompiledValue::Pct(number),
-        "rem" => CompiledValue::Rem(number),
-        "em" => CompiledValue::Em(number),
-        "vw" => CompiledValue::Vw(number),
-        _ => CompiledValue::Vh(number),
+    Some(match last {
+        b'x' | b'X' => CompiledValue::Px(number),
+        b'%' => CompiledValue::Pct(number),
+        b'w' | b'W' => CompiledValue::Vw(number),
+        b'h' | b'H' => CompiledValue::Vh(number),
+        b'm' | b'M' if suffix_len == 3 => CompiledValue::Rem(number),
+        _ => CompiledValue::Em(number),
     })
 }
 

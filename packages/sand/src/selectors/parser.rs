@@ -15,6 +15,16 @@ struct ParsedCompound {
     pseudo_element: Option<PseudoElement>,
 }
 
+impl ParsedCompound {
+    fn new() -> Self {
+        Self {
+            ops: SmallVec::new(),
+            specificity: Specificity::ZERO,
+            pseudo_element: None,
+        }
+    }
+}
+
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
@@ -24,14 +34,8 @@ struct Parser<'a> {
 }
 
 pub fn parse_selector_list(input: &str, limits: &StyleLimits) -> R<SelectorList> {
-    if let Some(list) = try_parse_simple_selector(input) {
-        if list
-            .selectors
-            .iter()
-            .all(|s| s.ops.len() <= limits.max_selector_ops)
-        {
-            return Ok(list);
-        }
+    if let Some(list) = try_parse_simple_selector(input, limits.max_selector_ops) {
+        return Ok(list);
     }
     let mut ops = 0;
     let selectors = parse_list(input, limits, 0, &mut ops, false, false)?;
@@ -42,38 +46,26 @@ const SIMPLE_MAX_BYTES: usize = 256;
 const SIMPLE_MAX_COMPOUNDS: usize = 8;
 const SIMPLE_MAX_SELECTORS: usize = 8;
 
-const fn simple_byte_table() -> [bool; 256] {
-    let mut table = [false; 256];
-    let mut index = 0usize;
-    while index < 256 {
+// Bits 0..127 mark the bytes the fast path accepts, so the scan needs no
+// bounds-checked table load in workerd.
+const fn simple_mask() -> u128 {
+    let mut mask = 0u128;
+    let mut index = 0u32;
+    while index < 128 {
         let byte = index as u8;
         let punct = matches!(byte, b'-' | b'_' | b'.' | b'#' | b'>' | b',' | b':');
-        table[index] = byte.is_ascii_alphanumeric() || punct || byte.is_ascii_whitespace();
+        if byte.is_ascii_alphanumeric() || punct || byte.is_ascii_whitespace() {
+            mask |= 1u128 << index;
+        }
         index += 1;
     }
-    table
+    mask
 }
 
-static SIMPLE_BYTE: [bool; 256] = simple_byte_table();
+const SIMPLE_MASK: u128 = simple_mask();
 
 fn is_simple_byte(byte: u8) -> bool {
-    SIMPLE_BYTE[byte as usize]
-}
-
-fn trim_ascii_ws(text: &str) -> &str {
-    let bytes = text.as_bytes();
-    let start = match bytes.iter().position(|byte| !byte.is_ascii_whitespace()) {
-        Some(at) => at,
-        None => return "",
-    };
-    let end = match bytes[start..]
-        .iter()
-        .rposition(|byte| !byte.is_ascii_whitespace())
-    {
-        Some(at) => start + at + 1,
-        None => start,
-    };
-    text.get(start..end).unwrap_or(text)
+    byte < 128 && (SIMPLE_MASK >> byte) & 1 != 0
 }
 
 fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
@@ -112,7 +104,7 @@ const SIMPLE_PSEUDO_CLASSES: &[&str] = &[
     "focus-visible",
 ];
 
-fn parse_simple_compound(src: &str, pos: &mut usize) -> Option<ParsedCompound> {
+fn parse_simple_compound(src: &str, pos: &mut usize, out: &mut ParsedCompound) -> Option<()> {
     let bytes = src.as_bytes();
     let start = *pos;
     while bytes
@@ -126,11 +118,6 @@ fn parse_simple_compound(src: &str, pos: &mut usize) -> Option<ParsedCompound> {
     }
     let compound = src.get(start..*pos)?;
     let mut local = 0usize;
-    let mut out = ParsedCompound {
-        ops: SmallVec::new(),
-        specificity: Specificity::ZERO,
-        pseudo_element: None,
-    };
     if !matches!(compound.as_bytes().first().copied(), Some(b'.' | b'#')) {
         let name = scan_simple_ident(compound, &mut local)?.to_owned();
         out.specificity = out.specificity.add(Specificity::new(0, 0, 1));
@@ -142,8 +129,8 @@ fn parse_simple_compound(src: &str, pos: &mut usize) -> Option<ParsedCompound> {
     while local < compound.len() {
         let byte = *compound.as_bytes().get(local)?;
         if byte == b':' {
-            parse_simple_pseudo(compound, &mut local, &mut out)?;
-            return (local == compound.len()).then_some(out);
+            parse_simple_pseudo(compound, &mut local, out)?;
+            return (local == compound.len()).then_some(());
         }
         if !matches!(byte, b'.' | b'#') {
             return None;
@@ -158,7 +145,7 @@ fn parse_simple_compound(src: &str, pos: &mut usize) -> Option<ParsedCompound> {
         out.specificity = out.specificity.add(spec);
         out.ops.push(op);
     }
-    Some(out)
+    Some(())
 }
 
 fn parse_simple_pseudo(compound: &str, local: &mut usize, out: &mut ParsedCompound) -> Option<()> {
@@ -191,7 +178,7 @@ fn parse_simple_pseudo(compound: &str, local: &mut usize, out: &mut ParsedCompou
 }
 
 #[inline(never)]
-fn try_parse_simple_selector(input: &str) -> Option<SelectorList> {
+fn try_parse_simple_selector(input: &str, max_ops: usize) -> Option<SelectorList> {
     if input.is_empty() || input.len() > SIMPLE_MAX_BYTES {
         return None;
     }
@@ -207,7 +194,11 @@ fn try_parse_simple_selector(input: &str) -> Option<SelectorList> {
     }
     let mut selectors = Vec::with_capacity(commas + 1);
     for part in input.split(',') {
-        selectors.push(try_parse_simple_complex(trim_ascii_ws(part))?);
+        let selector = try_parse_simple_complex(part.trim_ascii())?;
+        if selector.ops.len() > max_ops {
+            return None;
+        }
+        selectors.push(selector);
     }
     Some(SelectorList { selectors })
 }
@@ -223,13 +214,8 @@ fn build_ops(
     let mut ops = Vec::with_capacity(total);
     let mut specificity = Specificity::ZERO;
     let pseudo_element = compounds.last().and_then(|c| c.pseudo_element);
-    let mut index = compounds.len();
-    while index > 0 {
-        index -= 1;
-        let Some(compound) = compounds.pop() else {
-            break;
-        };
-        ops.extend(compound.ops);
+    for (index, compound) in compounds.iter_mut().enumerate().rev() {
+        ops.extend(compound.ops.drain(..));
         specificity = specificity.add(compound.specificity);
         if let Some(comb) = index.checked_sub(1).and_then(|at| combs.get(at).copied()) {
             ops.push(SelectorOp::Combinator(comb));
@@ -254,7 +240,8 @@ fn try_parse_simple_complex(input: &str) -> Option<CompiledSelector> {
         if compounds.len() == SIMPLE_MAX_COMPOUNDS {
             return None;
         }
-        compounds.push(parse_simple_compound(input, &mut pos)?);
+        compounds.push(ParsedCompound::new());
+        parse_simple_compound(input, &mut pos, compounds.last_mut()?)?;
         let ws_start = pos;
         pos = skip_ascii_ws(bytes, pos);
         if pos == bytes.len() {
@@ -656,12 +643,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_compound(&mut self) -> R<ParsedCompound> {
-        let mut out = ParsedCompound {
-            ops: SmallVec::new(),
-            specificity: Specificity::ZERO,
-            pseudo_element: None,
-        };
+    fn parse_compound(&mut self, out: &mut ParsedCompound) -> R<()> {
         while let Some(byte) = self.peek() {
             match byte {
                 b'#' | b'.' => {
@@ -671,19 +653,19 @@ impl<'a> Parser<'a> {
                         b'#' => (SelectorOp::Id(name), Specificity::new(1, 0, 0)),
                         _ => (SelectorOp::Class(name), Specificity::new(0, 1, 0)),
                     };
-                    push(&mut out, op, spec);
+                    push(out, op, spec);
                 }
                 b'[' => {
                     let attr = self.parse_attr()?;
-                    push(&mut out, SelectorOp::Attr(attr), Specificity::new(0, 1, 0));
+                    push(out, SelectorOp::Attr(attr), Specificity::new(0, 1, 0));
                 }
-                b':' => self.parse_pseudo(&mut out)?,
-                b'*' | b'|' => self.parse_type(&mut out)?,
-                _ if is_ident_start_byte(byte) => self.parse_type(&mut out)?,
+                b':' => self.parse_pseudo(out)?,
+                b'*' | b'|' => self.parse_type(out)?,
+                _ if is_ident_start_byte(byte) => self.parse_type(out)?,
                 _ => break,
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     fn parse_pseudo(&mut self, out: &mut ParsedCompound) -> R<()> {
@@ -874,11 +856,14 @@ impl<'a> Parser<'a> {
         let mut compounds: SmallVec<[ParsedCompound; 4]> = SmallVec::new();
         let mut combinators: SmallVec<[Combinator; 8]> = SmallVec::new();
         loop {
-            let compound = self.parse_compound()?;
+            compounds.push(ParsedCompound::new());
+            let Some(compound) = compounds.last_mut() else {
+                return Err(UnexpectedToken);
+            };
+            self.parse_compound(compound)?;
             if compound.ops.is_empty() && compound.pseudo_element.is_none() {
                 return Err(UnexpectedToken);
             }
-            compounds.push(compound);
             let had_ws = self.skip_ws();
             let Some(byte) = self.peek() else {
                 break;
@@ -1199,6 +1184,10 @@ fn collect_list_features(list: &[CompiledSelector], features: &mut InvalidationF
 mod tests {
     use super::*;
 
+    fn fast_selector_list(input: &str) -> Option<SelectorList> {
+        try_parse_simple_selector(input, StyleLimits::default().max_selector_ops)
+    }
+
     #[test]
     fn simple_selector_fast_path_matches_general_parser() {
         for input in [
@@ -1213,7 +1202,7 @@ mod tests {
             let general = parse_list(input, &StyleLimits::default(), 0, &mut ops, false, false)
                 .unwrap()
                 .remove(0);
-            let fast = try_parse_simple_selector(input).unwrap().selectors;
+            let fast = fast_selector_list(input).unwrap().selectors;
             assert_eq!(fast, vec![general], "{input}");
         }
     }
@@ -1230,7 +1219,7 @@ mod tests {
             ",.a",
             "h1,h2,h3,h4,h5,h6,div,span,p",
         ] {
-            assert!(try_parse_simple_selector(input).is_none(), "{input}");
+            assert!(fast_selector_list(input).is_none(), "{input}");
         }
     }
 
@@ -1240,7 +1229,7 @@ mod tests {
             let mut ops = 0;
             let general =
                 parse_list(input, &StyleLimits::default(), 0, &mut ops, false, false).unwrap();
-            let fast = try_parse_simple_selector(input).unwrap().selectors;
+            let fast = fast_selector_list(input).unwrap().selectors;
             assert_eq!(fast, general, "{input}");
         }
     }
@@ -1322,7 +1311,7 @@ mod tests {
             ".x:last-child",
         ] {
             let general = parse_one(input);
-            let fast = try_parse_simple_selector(input).unwrap().selectors;
+            let fast = fast_selector_list(input).unwrap().selectors;
             assert_eq!(fast, vec![general], "{input}");
         }
         for input in [
@@ -1331,7 +1320,7 @@ mod tests {
             ".a:focus-within",
             ".a:disabled:checked",
         ] {
-            assert!(try_parse_simple_selector(input).is_none(), "{input}");
+            assert!(fast_selector_list(input).is_none(), "{input}");
         }
     }
 }

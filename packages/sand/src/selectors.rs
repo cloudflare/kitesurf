@@ -268,19 +268,29 @@ fn doc_bloom_hash64(s: &str) -> u64 {
     hash
 }
 
+#[inline]
+const fn swar_lower_u32(word: u32) -> u32 {
+    let high = word & 0x8080_8080;
+    let low7 = word & 0x7f7f_7f7f;
+    let ge_a = low7 + 0x3f3f_3f3f;
+    let gt_z = low7 + 0x2525_2525;
+    let upper = (ge_a & !gt_z & !high) & 0x8080_8080;
+    word | (upper >> 2)
+}
+
 fn insert_presence(bloom: &mut AncestorFilter, doc_bloom: &mut DocBloom, s: &str) {
     let mut hash32 = FNV_OFFSET_BASIS;
     let mut hash64 = DOC_BLOOM_OFFSET_BASIS;
-    // One bounds-checked 4-byte load per word replaces a check per byte.
+    // One bounds-checked 4-byte load + SWAR lowercase per word.
     let bytes = s.as_bytes();
     let mut chunks = bytes.chunks_exact(4);
     for chunk in &mut chunks {
         let Ok(word) = <[u8; 4]>::try_from(chunk) else {
             break;
         };
-        let mut word = u32::from_le_bytes(word);
+        let mut word = swar_lower_u32(u32::from_le_bytes(word));
         for _ in 0..4 {
-            let lower = (word as u8).to_ascii_lowercase();
+            let lower = word as u8;
             hash32 = (hash32 ^ u32::from(lower)).wrapping_mul(FNV_PRIME);
             hash64 = (hash64 ^ u64::from(lower)).wrapping_mul(DOC_BLOOM_PRIME);
             word >>= 8;

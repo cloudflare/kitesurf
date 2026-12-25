@@ -53,8 +53,7 @@ pub fn expand_shorthand_into(
     if raw.is_empty() {
         return;
     }
-    let first = raw.bytes().next().unwrap_or(b'\0');
-    let wide = if matches!(first, b'i' | b'I' | b'u' | b'U' | b'r' | b'R') {
+    let wide = if css_wide_candidate(raw) {
         parse_css_wide(raw)
     } else {
         None
@@ -99,6 +98,17 @@ fn decl(property: PropertyId, value: &str) -> ExpandedDecl {
         property,
         value: value.to_owned(),
     }
+}
+
+/// True when a trimmed value has the length and first byte of a CSS-wide keyword.
+fn css_wide_candidate(trimmed: &str) -> bool {
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return false;
+    };
+    matches!(
+        (first | 0x20, trimmed.len()),
+        (b'i', 7) | (b'u', 5) | (b'r', 6) | (b'r', 12)
+    )
 }
 
 macro_rules! longhands {
@@ -181,145 +191,120 @@ pub fn shorthand_longhands(name: &str) -> Option<(&'static str, &'static [Proper
     Some((shorthand_name(shorthand), longhands_for(shorthand)))
 }
 
+fn box_sides_props(shorthand: ShorthandId) -> [PropertyId; 4] {
+    match shorthand {
+        Margin => [MarginTop, MarginRight, MarginBottom, MarginLeft],
+        Padding => [PaddingTop, PaddingRight, PaddingBottom, PaddingLeft],
+        Inset => [Top, Right, Bottom, Left],
+        BorderWidth => [
+            BorderTopWidth,
+            BorderRightWidth,
+            BorderBottomWidth,
+            BorderLeftWidth,
+        ],
+        BorderStyle => [
+            BorderTopStyle,
+            BorderRightStyle,
+            BorderBottomStyle,
+            BorderLeftStyle,
+        ],
+        _ => [
+            BorderTopColor,
+            BorderRightColor,
+            BorderBottomColor,
+            BorderLeftColor,
+        ],
+    }
+}
+
+fn border_side_props(shorthand: ShorthandId) -> [PropertyId; 3] {
+    match shorthand {
+        BorderTop => [BorderTopWidth, BorderTopStyle, BorderTopColor],
+        BorderRight => [BorderRightWidth, BorderRightStyle, BorderRightColor],
+        BorderBottom => [BorderBottomWidth, BorderBottomStyle, BorderBottomColor],
+        BorderLeft => [BorderLeftWidth, BorderLeftStyle, BorderLeftColor],
+        Outline => [OutlineWidth, OutlineStyle, OutlineColor],
+        BorderBlockStart => [
+            BorderBlockStartWidth,
+            BorderBlockStartStyle,
+            BorderBlockStartColor,
+        ],
+        BorderBlockEnd => [
+            BorderBlockEndWidth,
+            BorderBlockEndStyle,
+            BorderBlockEndColor,
+        ],
+        BorderInlineStart => [
+            BorderInlineStartWidth,
+            BorderInlineStartStyle,
+            BorderInlineStartColor,
+        ],
+        _ => [
+            BorderInlineEndWidth,
+            BorderInlineEndStyle,
+            BorderInlineEndColor,
+        ],
+    }
+}
+
+fn place_props(shorthand: ShorthandId) -> (PropertyId, PropertyId) {
+    match shorthand {
+        MarginBlock => (MarginBlockStart, MarginBlockEnd),
+        MarginInline => (MarginInlineStart, MarginInlineEnd),
+        PaddingBlock => (PaddingBlockStart, PaddingBlockEnd),
+        PaddingInline => (PaddingInlineStart, PaddingInlineEnd),
+        InsetBlock => (InsetBlockStart, InsetBlockEnd),
+        InsetInline => (InsetInlineStart, InsetInlineEnd),
+        BorderBlockWidth => (BorderBlockStartWidth, BorderBlockEndWidth),
+        BorderInlineWidth => (BorderInlineStartWidth, BorderInlineEndWidth),
+        BorderBlockStyle => (BorderBlockStartStyle, BorderBlockEndStyle),
+        BorderInlineStyle => (BorderInlineStartStyle, BorderInlineEndStyle),
+        BorderBlockColor => (BorderBlockStartColor, BorderBlockEndColor),
+        _ => (BorderInlineStartColor, BorderInlineEndColor),
+    }
+}
+
 fn expand_tokens(
     shorthand: ShorthandId,
     tokens: &[&str],
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
     match shorthand {
-        Margin => box_sides(
-            tokens,
-            [MarginTop, MarginRight, MarginBottom, MarginLeft],
-            out,
-        ),
-        Padding => box_sides(
-            tokens,
-            [PaddingTop, PaddingRight, PaddingBottom, PaddingLeft],
-            out,
-        ),
-        Inset => box_sides(tokens, [Top, Right, Bottom, Left], out),
-        BorderWidth => box_sides(
-            tokens,
-            [
-                BorderTopWidth,
-                BorderRightWidth,
-                BorderBottomWidth,
-                BorderLeftWidth,
-            ],
-            out,
-        ),
-        BorderStyle => box_sides(
-            tokens,
-            [
-                BorderTopStyle,
-                BorderRightStyle,
-                BorderBottomStyle,
-                BorderLeftStyle,
-            ],
-            out,
-        ),
-        BorderColor => box_sides(
-            tokens,
-            [
-                BorderTopColor,
-                BorderRightColor,
-                BorderBottomColor,
-                BorderLeftColor,
-            ],
-            out,
-        ),
+        Margin | Padding | Inset | BorderWidth | BorderStyle | BorderColor => {
+            box_sides(tokens, box_sides_props(shorthand), out)
+        }
+        BorderTop | BorderRight | BorderBottom | BorderLeft | Outline | BorderBlockStart
+        | BorderBlockEnd | BorderInlineStart | BorderInlineEnd => {
+            expand_border_side(tokens, border_side_props(shorthand), out)
+        }
+        PlaceContent | PlaceItems | PlaceSelf => {
+            let (align, justify) = match shorthand {
+                PlaceContent => (AlignContent, JustifyContent),
+                PlaceItems => (AlignItems, JustifyItems),
+                _ => (AlignSelf, JustifySelf),
+            };
+            expand_place_align(tokens, align, justify, out)
+        }
+        MarginBlock | MarginInline | PaddingBlock | PaddingInline | InsetBlock | InsetInline
+        | BorderBlockWidth | BorderInlineWidth | BorderBlockStyle | BorderInlineStyle
+        | BorderBlockColor | BorderInlineColor => {
+            let (start, end) = place_props(shorthand);
+            expand_place(tokens, start, end, out)
+        }
+        BorderBlock => expand_border_sides(tokens, &BLOCK_BORDER_SIDES, out),
+        BorderInline => expand_border_sides(tokens, &INLINE_BORDER_SIDES, out),
+        GridColumn => expand_grid_line(tokens, [GridColumnStart, GridColumnEnd], out),
+        GridRow => expand_grid_line(tokens, [GridRowStart, GridRowEnd], out),
         BorderRadius => expand_radius(tokens, out),
         Border => expand_border_all(tokens, out),
-        BorderTop => expand_border_side(
-            tokens,
-            [BorderTopWidth, BorderTopStyle, BorderTopColor],
-            out,
-        ),
-        BorderRight => expand_border_side(
-            tokens,
-            [BorderRightWidth, BorderRightStyle, BorderRightColor],
-            out,
-        ),
-        BorderBottom => expand_border_side(
-            tokens,
-            [BorderBottomWidth, BorderBottomStyle, BorderBottomColor],
-            out,
-        ),
-        BorderLeft => expand_border_side(
-            tokens,
-            [BorderLeftWidth, BorderLeftStyle, BorderLeftColor],
-            out,
-        ),
-        Outline => expand_border_side(tokens, [OutlineWidth, OutlineStyle, OutlineColor], out),
         Background => expand_background(tokens, out),
         Font => expand_font(tokens, out),
         Flex => expand_flex(tokens, out),
         FlexFlow => expand_flex_flow(tokens, out),
         Gap | GridGap => expand_gap(tokens, out),
         Overflow => expand_overflow(tokens, out),
-        PlaceContent => expand_place_align(tokens, AlignContent, JustifyContent, out),
-        PlaceItems => expand_place_align(tokens, AlignItems, JustifyItems, out),
-        PlaceSelf => expand_place_align(tokens, AlignSelf, JustifySelf, out),
         TextDecoration => expand_text_decoration(tokens, out),
         ListStyle => expand_list_style(tokens, out),
-        MarginBlock => expand_place(tokens, MarginBlockStart, MarginBlockEnd, out),
-        MarginInline => expand_place(tokens, MarginInlineStart, MarginInlineEnd, out),
-        PaddingBlock => expand_place(tokens, PaddingBlockStart, PaddingBlockEnd, out),
-        PaddingInline => expand_place(tokens, PaddingInlineStart, PaddingInlineEnd, out),
-        InsetBlock => expand_place(tokens, InsetBlockStart, InsetBlockEnd, out),
-        InsetInline => expand_place(tokens, InsetInlineStart, InsetInlineEnd, out),
-        BorderBlock => expand_border_sides(tokens, &BLOCK_BORDER_SIDES, out),
-        BorderInline => expand_border_sides(tokens, &INLINE_BORDER_SIDES, out),
-        BorderBlockWidth => expand_place(tokens, BorderBlockStartWidth, BorderBlockEndWidth, out),
-        BorderInlineWidth => {
-            expand_place(tokens, BorderInlineStartWidth, BorderInlineEndWidth, out)
-        }
-        BorderBlockStyle => expand_place(tokens, BorderBlockStartStyle, BorderBlockEndStyle, out),
-        BorderInlineStyle => {
-            expand_place(tokens, BorderInlineStartStyle, BorderInlineEndStyle, out)
-        }
-        BorderBlockColor => expand_place(tokens, BorderBlockStartColor, BorderBlockEndColor, out),
-        BorderInlineColor => {
-            expand_place(tokens, BorderInlineStartColor, BorderInlineEndColor, out)
-        }
-        BorderBlockStart => expand_border_side(
-            tokens,
-            [
-                BorderBlockStartWidth,
-                BorderBlockStartStyle,
-                BorderBlockStartColor,
-            ],
-            out,
-        ),
-        BorderBlockEnd => expand_border_side(
-            tokens,
-            [
-                BorderBlockEndWidth,
-                BorderBlockEndStyle,
-                BorderBlockEndColor,
-            ],
-            out,
-        ),
-        BorderInlineStart => expand_border_side(
-            tokens,
-            [
-                BorderInlineStartWidth,
-                BorderInlineStartStyle,
-                BorderInlineStartColor,
-            ],
-            out,
-        ),
-        BorderInlineEnd => expand_border_side(
-            tokens,
-            [
-                BorderInlineEndWidth,
-                BorderInlineEndStyle,
-                BorderInlineEndColor,
-            ],
-            out,
-        ),
-        GridColumn => expand_grid_line(tokens, [GridColumnStart, GridColumnEnd], out),
-        GridRow => expand_grid_line(tokens, [GridRowStart, GridRowEnd], out),
         GridArea => expand_grid_area(tokens, out),
         GridTemplate | Grid | All => None,
     }

@@ -246,12 +246,44 @@ struct ShareKey {
 }
 
 #[derive(Clone, Copy)]
-struct MissFlags {
-    is_document_root: bool,
-    equiv_shareable: bool,
-    shareable: bool,
-    has_hints: bool,
-    has_children: bool,
+struct MissFlags(u8);
+
+impl MissFlags {
+    const IS_DOCUMENT_ROOT: u8 = 1 << 0;
+    const EQUIV_SHAREABLE: u8 = 1 << 1;
+    const SHAREABLE: u8 = 1 << 2;
+    const HAS_HINTS: u8 = 1 << 3;
+    const HAS_CHILDREN: u8 = 1 << 4;
+
+    fn new(
+        is_document_root: bool,
+        equiv_shareable: bool,
+        shareable: bool,
+        has_hints: bool,
+        has_children: bool,
+    ) -> Self {
+        let mut bits = 0u8;
+        if is_document_root {
+            bits |= Self::IS_DOCUMENT_ROOT;
+        }
+        if equiv_shareable {
+            bits |= Self::EQUIV_SHAREABLE;
+        }
+        if shareable {
+            bits |= Self::SHAREABLE;
+        }
+        if has_hints {
+            bits |= Self::HAS_HINTS;
+        }
+        if has_children {
+            bits |= Self::HAS_CHILDREN;
+        }
+        Self(bits)
+    }
+
+    fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -357,16 +389,34 @@ impl Frame {
             table_has_cellpadding: false,
         }
     }
+}
 
-    fn with_cellpadding(mut self, table_has_cellpadding: bool) -> Self {
-        self.table_has_cellpadding = table_has_cellpadding;
-        self
-    }
-
-    fn with_parent_structural(mut self, parent_structural: bool) -> Self {
-        self.parent_structural = parent_structural;
-        self
-    }
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn push_frame(
+    stack: &mut Vec<Frame>,
+    parent_style: StyleId,
+    parent_equiv: u32,
+    filter: AncestorFilter,
+    node: NodeId,
+    depth: u32,
+    scope_undo_len: usize,
+    anc_structural: bool,
+    table_has_cellpadding: bool,
+    parent_structural: bool,
+) {
+    stack.push(Frame {
+        parent_style,
+        parent_equiv,
+        filter,
+        sibling_bloom: AncestorFilter::new(),
+        next: Some(node),
+        depth,
+        scope_undo_len,
+        anc_structural,
+        parent_structural,
+        table_has_cellpadding,
+    });
 }
 
 struct Resolver<'a, D: DomView> {
@@ -614,17 +664,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
             styles.node_styles[node.as_usize()] = StyleId::INITIAL;
             if let Some(child) = self.dom.first_child(node) {
                 let undo_len = self.scope_undo.len();
-                stack.push(
-                    Frame::new(
-                        parent_style,
-                        parent_equiv,
-                        filter,
-                        child,
-                        depth + 1,
-                        undo_len,
-                        anc_structural,
-                    )
-                    .with_cellpadding(table_has_cellpadding),
+                push_frame(
+                    stack,
+                    parent_style,
+                    parent_equiv,
+                    filter,
+                    child,
+                    depth + 1,
+                    undo_len,
+                    anc_structural,
+                    table_has_cellpadding,
+                    false,
                 );
             }
             return AncestorFilter::new();
@@ -676,36 +726,38 @@ impl<'a, D: DomView> Resolver<'a, D> {
             attr_hash: attr_scan.attr_key.unwrap_or(0),
             pos_bits,
         };
-        let slot = share_slot(key) & self.share_mask;
+        let slot = share_slot(&key) & self.share_mask;
         let hit = if shareable {
-            self.lookup_share(slot, key, node)
+            self.lookup_share(slot, &key, node, styles)
         } else {
-            None
+            u64::MAX
         };
-        let (style, child_equiv) = if let Some(entry) = hit {
-            apply_shared_pseudos(styles, node, &entry, self.is_restyle);
-            let equiv = if first_child.is_some() && entry.equiv_id == 0 {
+        let (style, child_equiv) = if hit != u64::MAX {
+            let entry_style = StyleId(hit as u32);
+            let entry_equiv = (hit >> 32) as u32;
+            let equiv = if first_child.is_some() && entry_equiv == 0 {
                 self.equiv_for(
                     node,
                     key.parent_equiv,
-                    entry.style,
+                    entry_style,
                     key.state,
                     key.attr_hash,
                     key.pos_bits,
                 )
             } else {
-                entry.equiv_id
+                entry_equiv
             };
-            (entry.style, equiv)
+            (entry_style, equiv)
         } else {
-            let flags = MissFlags {
+            let flags = MissFlags::new(
                 is_document_root,
                 equiv_shareable,
                 shareable,
-                has_hints: attr_scan.has_hints,
-                has_children: first_child.is_some(),
-            };
-            self.resolve_node_miss(node, styles, key, filter, flags)
+                attr_scan.has_hints,
+                first_child.is_some(),
+            );
+            let packed = self.resolve_node_miss(node, styles, &key, filter, flags);
+            (StyleId(packed as u32), (packed >> 32) as u32)
         };
         if let Some(slot) = styles.node_styles.get_mut(node.as_usize()) {
             *slot = style;
@@ -722,18 +774,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 table_has_cellpadding
             };
             let undo_len = self.scope_undo.len();
-            stack.push(
-                Frame::new(
-                    style,
-                    child_equiv,
-                    child_filter,
-                    child,
-                    depth + 1,
-                    undo_len,
-                    child_anc_structural,
-                )
-                .with_cellpadding(child_table_has_cellpadding)
-                .with_parent_structural(class_scan.triggers_parent_structural),
+            push_frame(
+                stack,
+                style,
+                child_equiv,
+                child_filter,
+                child,
+                depth + 1,
+                undo_len,
+                child_anc_structural,
+                child_table_has_cellpadding,
+                class_scan.triggers_parent_structural,
             );
         }
         class_scan.bloom
@@ -744,12 +795,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
         &mut self,
         node: NodeId,
         styles: &mut DocumentStyles,
-        key: ShareKey,
+        key: &ShareKey,
         filter: AncestorFilter,
         flags: MissFlags,
-    ) -> (StyleId, u32) {
+    ) -> u64 {
         self.hints.clear();
-        if flags.has_hints {
+        if flags.has(MissFlags::HAS_HINTS) {
             self.collect_hints(node);
         }
         let style = self.resolve_uncached(
@@ -760,15 +811,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
             key.inline_hash,
             &mut styles.pool,
         );
-        if flags.is_document_root {
+        if flags.has(MissFlags::IS_DOCUMENT_ROOT) {
             self.reset_root_caches(styles, style);
         }
         if self.index.has_pseudo_rules {
             self.resolve_pseudo_styles(node, filter, style, styles, key.state);
         }
-        let my_equiv = if !flags.has_children {
+        let my_equiv = if !flags.has(MissFlags::HAS_CHILDREN) {
             0
-        } else if flags.equiv_shareable {
+        } else if flags.has(MissFlags::EQUIV_SHAREABLE) {
             self.equiv_for(
                 node,
                 key.parent_equiv,
@@ -780,10 +831,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
         } else {
             self.alloc_equiv()
         };
-        if flags.shareable {
-            self.store_miss_share(node, &key, styles, style, my_equiv);
+        if flags.has(MissFlags::SHAREABLE) {
+            self.store_miss_share(node, key, styles, style, my_equiv);
         }
-        (style, my_equiv)
+        u64::from(style.0) | (u64::from(my_equiv) << 32)
     }
 
     #[cold]
@@ -834,7 +885,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             after: pseudos.1,
             marker: pseudos.2,
         };
-        let slot = share_slot(*key) & self.share_mask;
+        let slot = share_slot(key) & self.share_mask;
         self.store_share(slot, entry);
     }
 
@@ -938,10 +989,16 @@ impl<'a, D: DomView> Resolver<'a, D> {
         u8::from(first) | (u8::from(last) << 1) | (u8::from(empty) << 2)
     }
 
-    #[inline(never)]
-    fn lookup_share(&mut self, slot: usize, key: ShareKey, node: NodeId) -> Option<ShareEntry> {
+    #[inline]
+    fn lookup_share(
+        &mut self,
+        slot: usize,
+        key: &ShareKey,
+        node: NodeId,
+        styles: &mut DocumentStyles,
+    ) -> u64 {
         for candidate in [slot, slot ^ 1] {
-            let Some(entry) = self.share_cache.get(candidate).copied().flatten() else {
+            let Some(entry) = self.share_cache.get(candidate).and_then(|e| e.as_ref()) else {
                 continue;
             };
             if entry.inline_hash != key.inline_hash {
@@ -971,10 +1028,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     || key.attr_hash == 0
                     || same_referenced_attrs(self.dom, self.index, entry.node, node));
             if same {
-                return Some(entry);
+                apply_shared_pseudos(styles, node, entry, self.is_restyle);
+                return u64::from(entry.style.0) | (u64::from(entry.equiv_id) << 32);
             }
         }
-        None
+        u64::MAX
     }
 
     fn store_share(&mut self, slot: usize, entry: ShareEntry) {
@@ -1146,20 +1204,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
         node_state: ElementState,
         require_content: bool,
     ) -> bool {
-        if require_content && !rule.has_content_decl {
-            return false;
-        }
-        if rule.requires_state.0 != 0
-            && (node_state.0 & rule.requires_state.0) != rule.requires_state.0
-        {
-            return false;
-        }
-        let required = rule.selector.required_states;
-        if required.0 != 0 && (self.doc_state_mask.0 & required.0) != required.0 {
-            return false;
-        }
-        self.doc_bloom
-            .is_none_or(|bloom| bloom.matches_mask(rule.selector.doc_bloom_mask))
+        rule_passes_presence_with(
+            rule,
+            node_state,
+            require_content,
+            self.doc_state_mask,
+            self.doc_bloom,
+        )
     }
 
     #[inline(never)]
@@ -1174,6 +1225,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
     ) -> StyleId {
         let dom = self.dom;
         let index = self.index;
+        let rules = index.rules.as_slice();
+        let doc_state_mask = self.doc_state_mask;
+        let doc_bloom = self.doc_bloom;
+        let quirks = self.quirks;
         self.candidates.clear();
         let query = BucketQuery {
             dom,
@@ -1192,16 +1247,16 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 break;
             };
             pos += 1;
-            let Some(rule) = index.rules.get(idx as usize) else {
+            let Some(rule) = rules.get(idx as usize) else {
                 continue;
             };
-            if !self.rule_passes_presence(rule, node_state, false) {
+            if !rule_passes_presence_with(rule, node_state, false, doc_state_mask, doc_bloom) {
                 continue;
             }
             if rule.container_query.is_some() && !self.container_matches(rule, parent_style, pool) {
                 continue;
             }
-            let hops = if rule.is_trivial_single && !self.quirks {
+            let hops = if rule.is_trivial_single && !quirks {
                 0
             } else {
                 match self.match_rule(node, rule, filter) {
@@ -1264,12 +1319,25 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let mut winners: Winners<'_> = SmallVec::new();
         let lazy_decls: &[IndexedDecl] = &self.lazy_decls;
         let lazy_ranges: &[(u32, u32)] = &self.lazy_ranges;
+        let rules = index.rules.as_slice();
         for &(idx, hops) in matched {
-            let Some(rule) = index.rules.get(idx as usize) else {
+            let Some(rule) = rules.get(idx as usize) else {
                 continue;
             };
-            for decl in rule_decl_slice(index, lazy_decls, lazy_ranges, idx as usize) {
-                push_winner(&mut winners, rule_key(rule, decl, hops), decl);
+            let origin = rule.origin;
+            let layer_rank = rule.layer_rank;
+            let specificity = rule.selector.specificity;
+            let source_order = rule.source_order;
+            for decl in rule_decl_slice_for(index, rule, lazy_decls, lazy_ranges, idx as usize) {
+                let key = CascadeKey::new(
+                    origin,
+                    decl.important,
+                    layer_rank,
+                    hops,
+                    specificity,
+                    source_order,
+                );
+                push_winner(&mut winners, key, decl);
             }
         }
         for (order, (property, value)) in self.hints.iter().enumerate() {
@@ -1676,7 +1744,7 @@ fn post_match_hash(parent_style: StyleId, inline_hash: u64, matched: &[(u32, u16
     matched_hash(seed, matched)
 }
 
-fn share_slot(key: ShareKey) -> usize {
+fn share_slot(key: &ShareKey) -> usize {
     let mut hash = u64::from(key.parent_equiv).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     hash ^= u64::from(key.parent_style.0).rotate_left(32);
     hash = hash.rotate_left(27) ^ u64::from(key.state.0);
@@ -1794,6 +1862,27 @@ fn push_winner<'w>(out: &mut Winners<'w>, key: CascadeKey, decl: &'w IndexedDecl
     });
 }
 
+fn rule_passes_presence_with(
+    rule: &IndexedRule,
+    node_state: ElementState,
+    require_content: bool,
+    doc_state_mask: ElementState,
+    doc_bloom: Option<AncestorFilter>,
+) -> bool {
+    if require_content && !rule.has_content_decl {
+        return false;
+    }
+    if rule.requires_state.0 != 0 && (node_state.0 & rule.requires_state.0) != rule.requires_state.0
+    {
+        return false;
+    }
+    let required = rule.selector.required_states;
+    if required.0 != 0 && (doc_state_mask.0 & required.0) != required.0 {
+        return false;
+    }
+    doc_bloom.is_none_or(|bloom| bloom.matches_mask(rule.selector.doc_bloom_mask))
+}
+
 fn rule_decl_slice<'a>(
     index: &'a RuleIndex,
     lazy_decls: &'a [IndexedDecl],
@@ -1803,6 +1892,16 @@ fn rule_decl_slice<'a>(
     let Some(rule) = index.rules.get(rule_idx) else {
         return &[];
     };
+    rule_decl_slice_for(index, rule, lazy_decls, lazy_ranges, rule_idx)
+}
+
+fn rule_decl_slice_for<'a>(
+    index: &'a RuleIndex,
+    rule: &IndexedRule,
+    lazy_decls: &'a [IndexedDecl],
+    lazy_ranges: &[(u32, u32)],
+    rule_idx: usize,
+) -> &'a [IndexedDecl] {
     let lazy_range = lazy_ranges
         .get(rule_idx)
         .filter(|range| range.0 != u32::MAX);

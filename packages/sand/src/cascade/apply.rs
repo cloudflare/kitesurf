@@ -19,8 +19,8 @@ use crate::computed::grid::{self, GridLine, GridStyle, GridTrackList, TrackListI
 use crate::computed::shadows_transforms::{parse_box_shadows, parse_text_shadows, parse_transform_list};
 use crate::computed::{
     AlignValue, BorderStyle, ComputedBox, CssomExtra, CustomPropsId, DisplayMode, EffectsStyle,
-    FloatSide, FontFamilyId, GenericFamily, LengthPct, LengthPctAuto, LineHeightValue,
-    OverflowMode, PaintStyle, PositionKind, RareLayout, Rgba8, StyleId, StylePool,
+    EffectsStyleId, FloatSide, FontFamilyId, GenericFamily, GridStyleId, LengthPct, LengthPctAuto,
+    LineHeightValue, OverflowMode, PaintStyle, PositionKind, RareLayout, Rgba8, StyleId, StylePool,
     FLAG_FONT_SIZE_DEFAULT,
 };
 use crate::cssom::PropertyRegistry;
@@ -161,15 +161,29 @@ impl<'s> ApplyState<'s> {
         self.cold_mut().paint.get_or_insert_with(|| *pool.paint(id))
     }
 
+    fn rare_grid_id(&self, pool: &StylePool) -> GridStyleId {
+        match self.cold.rare.as_ref() {
+            Some(rare) => rare.grid,
+            None => pool.rare_layout(self.box_style.rare_layout).grid,
+        }
+    }
+
+    fn paint_effects_id(&self, pool: &StylePool) -> EffectsStyleId {
+        match self.cold.paint.as_ref() {
+            Some(paint) => paint.effects,
+            None => pool.paint(self.box_style.paint).effects,
+        }
+    }
+
     fn grid_mut(&mut self, pool: &StylePool) -> &mut GridStyle {
-        let id = self.rare_mut(pool).grid;
+        let id = self.rare_grid_id(pool);
         self.cold_mut()
             .grid
             .get_or_insert_with(|| pool.grid(id).clone())
     }
 
     fn effects_mut(&mut self, pool: &StylePool) -> &mut EffectsStyle {
-        let id = self.paint_mut(pool).effects;
+        let id = self.paint_effects_id(pool);
         self.cold_mut()
             .effects
             .get_or_insert_with(|| pool.effects(id).clone())
@@ -257,12 +271,16 @@ impl<'s> ApplyState<'s> {
         let grid = self.cold.grid.take();
         if let Some(grid) = grid {
             let id = pool.intern_grid(grid);
-            self.rare_mut(pool).grid = id;
+            if self.rare_grid_id(pool) != id {
+                self.rare_mut(pool).grid = id;
+            }
         }
         let effects = self.cold.effects.take();
         if let Some(effects) = effects {
             let id = pool.intern_effects(effects);
-            self.paint_mut(pool).effects = id;
+            if self.paint_effects_id(pool) != id {
+                self.paint_mut(pool).effects = id;
+            }
         }
         let extra = self.cold.cssom_extra.take();
         if let Some(extra) = extra {
@@ -459,10 +477,6 @@ fn apply_resolved(
     limits: &StyleLimits,
     pool: &mut StylePool,
 ) {
-    if let Some(wide) = parse_css_wide(resolved) {
-        apply_wide(state, physical, wide, pool);
-        return;
-    }
     apply_one(state, physical, resolved, ctx, env, limits, pool);
 }
 
@@ -631,7 +645,13 @@ fn apply_winner_slow<'a>(
         apply_wide(state, physical, CssWideKeyword::Unset, pool);
         return;
     };
-    if let Some(wide) = parse_css_wide(&resolved) {
+    let trimmed = resolved.trim_ascii();
+    let wide = if css_wide_candidate(trimmed) {
+        parse_css_wide(trimmed)
+    } else {
+        None
+    };
+    if let Some(wide) = wide {
         if let Some((target, prefix)) =
             apply_wide_or_rollback(state, decl, earlier, wide, limits, pool, cache)
         {
@@ -925,10 +945,6 @@ fn apply_early_resolved(
     limits: &StyleLimits,
     pool: &mut StylePool,
 ) {
-    if let Some(wide) = parse_css_wide(resolved) {
-        apply_wide(state, prop, wide, pool);
-        return;
-    }
     match prop {
         PropertyId::WritingMode => {
             if let Some(wm) = parse::parse_writing_mode(resolved) {
@@ -1417,6 +1433,17 @@ fn set_border_width(slot: &mut f32, length: LengthPct) -> bool {
     set(slot, px)
 }
 
+/// True when a trimmed value has the length and first byte of a CSS-wide keyword.
+fn css_wide_candidate(trimmed: &str) -> bool {
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return false;
+    };
+    matches!(
+        (first | 0x20, trimmed.len()),
+        (b'i', 7) | (b'u', 5) | (b'r', 6) | (b'r', 12)
+    )
+}
+
 fn apply_wide(state: &mut ApplyState, prop: PropertyId, wide: CssWideKeyword, pool: &StylePool) {
     let use_parent = match wide {
         CssWideKeyword::Initial => false,
@@ -1425,22 +1452,15 @@ fn apply_wide(state: &mut ApplyState, prop: PropertyId, wide: CssWideKeyword, po
             property_meta(prop).inherited
         }
     };
-    if use_parent {
-        let parent = state.parent;
-        let b = pool.get(parent);
-        let r = pool.rare_layout(b.rare_layout);
-        let p = pool.paint(b.paint);
-        copy_property(state, prop, b, r, p, pool);
+    let source = if use_parent {
+        state.parent
     } else {
-        copy_property(
-            state,
-            prop,
-            &ComputedBox::default(),
-            &RareLayout::default(),
-            &PaintStyle::default(),
-            pool,
-        );
-    }
+        StyleId::INITIAL
+    };
+    let b = pool.get(source);
+    let r = pool.rare_layout(b.rare_layout);
+    let p = pool.paint(b.paint);
+    copy_property(state, prop, b, r, p, pool);
 }
 
 fn copy_property(
