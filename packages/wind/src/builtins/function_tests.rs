@@ -920,3 +920,20 @@ fn function_constructor_direct_closure_semantics() {
         "true"
     );
 }
+
+#[test]
+fn function_ctor_single_buffer_handles_params_coercion_surrogates_and_syntax_errors() {
+    let source = r#"
+      var out = [];
+      out.push(new Function("a", "b", "return a + b")(2, 3));
+      out.push(new Function("a, b", "c", "return a + b + c")(1, 2, 3));
+      out.push(new Function("return 7")());
+      out.push(String(new Function()()));
+      out.push(new Function({ toString() { return "x"; } }, { toString() { return "return x * 2"; } })(4));
+      out.push(new Function("return \"" + String.fromCharCode(0xD800) + "\".charCodeAt(0)")());
+      try { new Function("a) { return 1; } (", "return 2"); out.push("no"); }
+      catch (e) { out.push(e.name); }
+      out.join("|")
+    "#;
+    assert_eq!(eval(source), "5|6|7|undefined|8|55296|SyntaxError");
+}

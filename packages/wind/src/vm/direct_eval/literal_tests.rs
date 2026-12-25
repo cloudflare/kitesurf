@@ -96,6 +96,12 @@ fn literal_eval_fast_path_skips_compilation_for_direct_indirect_and_script() {
             "JSON.stringify(runIndirect('({ a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9 })'))",
             "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9}",
         ),
+        (
+            "var c1 = \"({ name: 'app', routes: [{ path: '/' }, { path: '/b', ok: true }], n: 1 })\";\
+             JSON.stringify(runIndirect(c1 + '/*1*/')) + '|' +\
+             JSON.stringify(runIndirect(c1 + '/*2*/'))",
+            "{\"name\":\"app\",\"routes\":[{\"path\":\"/\"},{\"path\":\"/b\",\"ok\":true}],\"n\":1}|{\"name\":\"app\",\"routes\":[{\"path\":\"/\"},{\"path\":\"/b\",\"ok\":true}],\"n\":1}",
+        ),
     ];
     for (script, expected) in cases {
         let before = engine.realm().vm.chunks.compiled_count();
@@ -163,6 +169,8 @@ fn literal_eval_bailouts_preserve_js_semantics_and_errors() {
             "function runDirect(s) { return eval(s); }\
              function runStrict(s) { 'use strict'; return eval(s); }\
              JSON.parse('[{\"__proto__\":1,\"a\":2},{\"__proto__\":3,\"a\":4}]');\
+             JSON.parse('{\"foo-bar\":1,\"b\":2}');\
+             JSON.parse('{\"foo-bar\":1,\"b\":2}');\
              runDirect('1'); runStrict('1');",
         )
         .expect("setup");
@@ -246,6 +254,7 @@ fn literal_eval_bailouts_preserve_js_semantics_and_errors() {
         "runStrict('(010)')",
         "runDirect('({\"__proto__\":null,\"__proto__\":{}})')",
         "runDirect('({\"a\":1};)')",
+        "runDirect('({ foo-bar: 1, b: 2 })')",
     ];
     for script in err_cases {
         let err = engine.eval_script(script).expect_err(script);

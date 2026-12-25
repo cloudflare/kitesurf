@@ -375,3 +375,44 @@ fn iterating_appended_text_flattens_it_once() {
                   for (let c of s) n += c.length; [n, s.length, [...s].length].join()";
     assert_eq!(crate::eval_fresh(source).unwrap(), "22858,22858,20000");
 }
+
+#[test]
+fn shared_eval_slots_reuse_freed_indices() {
+    let mut arena = StringArena::new();
+    let texts = [
+        "function first() { return 1111111111; }",
+        "function second() { return 2222222222; }",
+        "function third() { return 3333333333; }",
+    ];
+    let ids: Vec<_> = texts.iter().map(|text| arena.intern_str(text)).collect();
+    for (id, text) in ids.iter().zip(texts) {
+        let (source, decode) = arena.share_eval_source(*id);
+        assert!(!decode);
+        assert!(matches!(source, EvalSource::Shared(_)));
+        assert_eq!(source.as_str(), text);
+    }
+    assert_eq!(arena.shared.len(), 3);
+    arena.free_dynamic(ids[0]);
+    arena.free_dynamic(ids[2]);
+    assert!(arena.shared.len() <= 3);
+    let more = [
+        "function fourth() { return 4444444444; }",
+        "function fifth() { return 5555555555; }",
+    ];
+    let more_ids: Vec<_> = more.iter().map(|text| arena.intern_str(text)).collect();
+    for (id, text) in more_ids.iter().zip(more) {
+        let (source, decode) = arena.share_eval_source(*id);
+        assert!(!decode);
+        assert_eq!(source.as_str(), text);
+    }
+    assert!(arena.shared.len() <= 3);
+    let (live, decode) = arena.share_eval_source(ids[1]);
+    assert!(!decode);
+    assert_eq!(live.as_str(), texts[1]);
+    for (id, text) in more_ids.iter().zip(more) {
+        assert_eq!(arena.ascii_text(*id), Some(text));
+        let (source, decode) = arena.share_eval_source(*id);
+        assert!(!decode);
+        assert_eq!(source.as_str(), text);
+    }
+}

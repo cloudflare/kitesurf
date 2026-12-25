@@ -15,7 +15,7 @@ mod buf;
 #[path = "json_members.rs"]
 mod members;
 #[path = "json_shape_cache.rs"]
-mod shape_cache;
+pub(crate) mod shape_cache;
 #[path = "json_string_cache.rs"]
 mod string_cache;
 #[path = "json_stringify.rs"]

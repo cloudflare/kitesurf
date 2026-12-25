@@ -430,4 +430,38 @@ mod tests {
             "5"
         );
     }
+
+    #[test]
+    fn paren_arrow_rejects_reserved_and_literal_starts_only() {
+        let rejected: &[&[u8]] = &[
+            b"(function () {})()",
+            b"(class {})",
+            b"(new Foo())",
+            b"(this.x)",
+            b"(1 + 2)",
+            b"('a')",
+            b"(!x)",
+            b"(true)",
+            b"(null)",
+        ];
+        for source in rejected {
+            let mut no_arrow = (0, 0);
+            assert!(
+                !paren_arrow_possible(source, 0, &mut no_arrow),
+                "{source:?}"
+            );
+        }
+        let accepted: &[&[u8]] = &[
+            b"(functionName) => 1",
+            b"(new_) => 1",
+            b"(true$) => 1",
+            b"(function\\u0061) => 1",
+            b"(/*c*/ a) => 1",
+            b"((x)) => 1",
+        ];
+        for source in accepted {
+            let mut no_arrow = (0, 0);
+            assert!(paren_arrow_possible(source, 0, &mut no_arrow), "{source:?}");
+        }
+    }
 }

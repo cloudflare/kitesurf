@@ -440,6 +440,17 @@ pub(super) fn try_eval_literal_str(vm: &mut Vm, text: &str) -> Option<Result<Val
     try_parse_literal(vm, text, false)
 }
 
+fn try_eval_short_ascii_rope(vm: &mut Vm, source_id: StringId) -> Option<Result<Value, JsError>> {
+    let len = vm.heap.strings.len(source_id) as usize;
+    if len == 0 || len > 512 {
+        return None;
+    }
+    let mut buf = [0u8; 512];
+    vm.heap.strings.copy_ascii(source_id, &mut buf[..len])?;
+    let text = core::str::from_utf8(&buf[..len]).ok()?;
+    is_literal_candidate(text).then(|| try_parse_literal(vm, text, true))?
+}
+
 /// Evaluates a direct-eval string as a JSON literal without promoting it to a shared source,
 /// or returns the source to compile without copying ropes a second time.
 #[inline(never)]
@@ -457,6 +468,9 @@ fn direct_source(
             }
         }
         return ControlFlow::Continue(vm.heap.strings.share_eval_source(source_id));
+    }
+    if let Some(result) = try_eval_short_ascii_rope(vm, source_id) {
+        return ControlFlow::Break(result);
     }
     let known_ascii = vm.heap.strings.is_ascii(source_id);
     let (text, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, source_id);
@@ -497,6 +511,9 @@ fn indirect_source(
             }
             _ => vm.heap.strings.share_eval_source(source_id),
         });
+    }
+    if let Some(result) = try_eval_short_ascii_rope(vm, source_id) {
+        return ControlFlow::Break(result);
     }
     let known_ascii = vm.heap.strings.is_ascii(source_id);
     let (text, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, source_id);

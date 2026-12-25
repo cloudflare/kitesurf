@@ -5,6 +5,9 @@
 use smallvec::SmallVec;
 
 use crate::atom::{Atom, AtomTable};
+use crate::builtins::json_codec::shape_cache::{
+    KeyMatch, MAX_CACHED_PROPS, NO_HINT, ShapeCache, ShapeHint,
+};
 use crate::heap::{ElementsKind, Heap, ObjHeader, ObjectKind, SlabClass};
 use crate::shape::{MAX_SHAPE_PROPS, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
@@ -129,6 +132,7 @@ struct JsLitParser<'a> {
     pos: usize,
     heap: &'a mut Heap,
     atoms: &'a mut AtomTable,
+    shape_cache: &'a mut ShapeCache,
     proto_obj: Option<ObjectId>,
     proto_arr: Option<ObjectId>,
     entries: SmallVec<[(Atom, Value); 16]>,
@@ -141,11 +145,13 @@ pub(crate) fn parse_js_literal(vm: &mut Vm, text: &str) -> Option<Value> {
     let proto_obj = vm.intrinsics.object_proto;
     let proto_arr = vm.intrinsics.array_proto;
     let result = {
+        let (heap, atoms, shape_cache) = vm.json_parse_parts();
         let mut parser = JsLitParser {
             bytes: text.as_bytes(),
             pos: 0,
-            heap: &mut vm.heap,
-            atoms: &mut vm.atoms,
+            heap,
+            atoms,
+            shape_cache,
             proto_obj,
             proto_arr,
             entries: SmallVec::new(),
@@ -164,8 +170,21 @@ impl<'a> JsLitParser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
-    #[inline]
+    #[inline(always)]
     fn skip(&mut self) -> Option<()> {
+        if self
+            .bytes
+            .get(self.pos)
+            .is_none_or(|&b| b > b' ' && b != b'/')
+        {
+            return Some(());
+        }
+        self.skip_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_slow(&mut self) -> Option<()> {
         self.pos = skip_ws_and_comments(self.bytes, self.pos)?;
         Some(())
     }
@@ -199,7 +218,14 @@ impl<'a> JsLitParser<'a> {
             self.skip()?;
         }
         let value = match self.peek()? {
-            b'{' if parens > 0 => self.parse_object(1)?,
+            b'{' if parens > 0 => {
+                let root = self.shape_cache.last_root;
+                let (value, hint) = self.parse_object_hint(1, root)?;
+                if hint.slot != NO_HINT {
+                    self.shape_cache.last_root = hint;
+                }
+                value
+            }
             b'[' => self.parse_array(1)?,
             _ => return None,
         };
@@ -220,7 +246,9 @@ impl<'a> JsLitParser<'a> {
 
     fn parse_value(&mut self, depth: usize) -> Option<Value> {
         match self.peek()? {
-            b'{' => self.parse_object(depth + 1),
+            b'{' => self
+                .parse_object_hint(depth + 1, ShapeHint::NONE)
+                .map(|(value, _)| value),
             b'[' => self.parse_array(depth + 1),
             b'\'' | b'"' => self.parse_string(),
             b't' => self.parse_kw(b"true", Value::TRUE),
@@ -382,7 +410,106 @@ impl<'a> JsLitParser<'a> {
         Some(())
     }
 
-    fn parse_object(&mut self, depth: usize) -> Option<Value> {
+    fn parse_object_hint(&mut self, depth: usize, hint: ShapeHint) -> Option<(Value, ShapeHint)> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        if hint.slot != NO_HINT {
+            match self.try_cached_object(depth, hint.slot, hint.shape) {
+                Ok(Some(hit)) => return Some(hit),
+                Ok(None) => {}
+                Err(()) => return None,
+            }
+        }
+        self.parse_object(depth)
+    }
+
+    fn try_cached_object(
+        &mut self,
+        depth: usize,
+        slot_idx: u8,
+        expected: ShapeId,
+    ) -> Result<Option<(Value, ShapeHint)>, ()> {
+        let saved_pos = self.pos;
+        let Some((count, class, has_proto)) = self.shape_cache.header_meta(slot_idx, expected)
+        else {
+            return Ok(None);
+        };
+        if has_proto || self.peek() != Some(b'{') {
+            return Ok(None);
+        }
+        self.pos += 1;
+        let mut vals = [Value::UNDEFINED; MAX_CACHED_PROPS];
+        for (idx, val_slot) in vals.iter_mut().enumerate().take(count) {
+            self.skip().ok_or(())?;
+            let matched = self
+                .shape_cache
+                .match_js_key_at(slot_idx, expected, idx, self.bytes, self.pos);
+            match matched {
+                KeyMatch::Colon(after) => self.pos = after,
+                KeyMatch::KeyOnly(after) => {
+                    self.pos = after;
+                    self.skip().ok_or(())?;
+                    if self.peek() != Some(b':') {
+                        self.pos = saved_pos;
+                        return Ok(None);
+                    }
+                    self.pos += 1;
+                }
+                KeyMatch::Miss => {
+                    self.pos = saved_pos;
+                    return Ok(None);
+                }
+            }
+            self.skip().ok_or(())?;
+            let value = if self.peek() == Some(b'{') {
+                let child = self.shape_cache.child_hint(slot_idx, expected, idx);
+                let (value, next) = self.parse_object_hint(depth + 1, child).ok_or(())?;
+                if next.slot != NO_HINT && (next.slot != child.slot || next.shape != child.shape) {
+                    self.shape_cache
+                        .set_child_hint(slot_idx, expected, idx, next);
+                }
+                value
+            } else {
+                self.parse_value(depth).ok_or(())?
+            };
+            self.root_value(value);
+            *val_slot = value;
+            self.skip().ok_or(())?;
+            match self.peek().ok_or(())? {
+                b',' => {
+                    self.pos += 1;
+                    self.skip().ok_or(())?;
+                    if idx + 1 == count {
+                        if self.peek() != Some(b'}') {
+                            self.pos = saved_pos;
+                            return Ok(None);
+                        }
+                        self.pos += 1;
+                    }
+                }
+                b'}' => {
+                    self.pos += 1;
+                    if idx + 1 != count {
+                        self.pos = saved_pos;
+                        return Ok(None);
+                    }
+                }
+                _ => return Err(()),
+            }
+        }
+        let mut header = ObjHeader::new(ObjectKind::Ordinary);
+        header.shape = expected;
+        header.proto = self.proto_obj;
+        let id = self.heap.alloc_object_inline_array(class, header, &vals);
+        self.root_value(Value::from_object(id));
+        Ok(Some((
+            Value::from_object(id),
+            ShapeHint::new(expected, slot_idx),
+        )))
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<(Value, ShapeHint)> {
         if depth > MAX_DEPTH {
             return None;
         }
@@ -391,7 +518,7 @@ impl<'a> JsLitParser<'a> {
         if self.peek() == Some(b'}') {
             self.pos += 1;
             let id = self.alloc_object(SlabClass::Class0, false);
-            return Some(Value::from_object(id));
+            return Some((Value::from_object(id), ShapeHint::NONE));
         }
         let base = self.entries.len();
         loop {
@@ -429,7 +556,7 @@ impl<'a> JsLitParser<'a> {
         self.finish_object(base)
     }
 
-    fn finish_object(&mut self, base: usize) -> Option<Value> {
+    fn finish_object(&mut self, base: usize) -> Option<(Value, ShapeHint)> {
         let members = self.entries.len() - base;
         let class = SlabClass::for_prop_count(members as u16);
         let id = self.alloc_object(class, false);
@@ -460,8 +587,19 @@ impl<'a> JsLitParser<'a> {
             self.heap.set_outside_admitted(id, slot as u32, value);
         }
         self.heap.set_shape_admitted(id, shape);
+        let hint = if members <= MAX_CACHED_PROPS {
+            let Self {
+                shape_cache,
+                entries,
+                atoms,
+                ..
+            } = self;
+            shape_cache.record(shape, class, &entries[base..base + members], atoms)
+        } else {
+            ShapeHint::NONE
+        };
         self.entries.truncate(base);
-        Some(Value::from_object(id))
+        Some((Value::from_object(id), hint))
     }
 
     fn parse_array(&mut self, depth: usize) -> Option<Value> {
@@ -479,8 +617,17 @@ impl<'a> JsLitParser<'a> {
         let base = self.array_values.len();
         let mut all_i32 = true;
         let mut all_number = true;
+        let mut hint = ShapeHint::NONE;
         loop {
-            let val = self.parse_value(depth)?;
+            let val = if self.peek() == Some(b'{') {
+                let (value, next) = self.parse_object_hint(depth + 1, hint)?;
+                if next.slot != NO_HINT {
+                    hint = next;
+                }
+                value
+            } else {
+                self.parse_value(depth)?
+            };
             self.root_value(val);
             all_i32 &= val.is_i32();
             all_number &= val.is_number();

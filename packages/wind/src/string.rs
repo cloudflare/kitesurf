@@ -191,7 +191,7 @@ pub struct StringArena {
     pub(super) compound: crate::heap::bits::BitSet,
     /// Shared `SourceText` buffers stay off `StringKind` so its drop glue stays trivial and hot
     /// sweep closures keep inlining; promoted strings address slots here via `Slice { EMPTY }`.
-    pub(super) shared: Vec<Option<SourceText>>,
+    pub(super) shared: view::SharedSlots,
     /// Growable tail-append buffers stay off `StringKind` so its drop glue stays trivial and
     /// sweeps keep inlining; roots address slots here via `Slice { BUFFER_PARENT }`.
     pub(super) buffers: Vec<Option<Vec<u8>>>,

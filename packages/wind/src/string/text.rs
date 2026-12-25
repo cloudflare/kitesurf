@@ -693,7 +693,7 @@ impl StringArena {
     /// Fills `out`, which has the length of the string. A rope has no empty parts, so this
     /// cannot call itself more often than there are characters.
     #[optimize(size)]
-    fn copy_ascii(&self, id: StringId, out: &mut [u8]) -> Option<()> {
+    pub(crate) fn copy_ascii(&self, id: StringId, out: &mut [u8]) -> Option<()> {
         if let Some(text) = self.flat_ascii(id) {
             if text.len() != out.len() {
                 return None;

@@ -9,26 +9,26 @@ use crate::atom::{Atom, AtomTable};
 use crate::heap::SlabClass;
 use crate::value::{ShapeId, Value};
 
-pub(super) const MAX_CACHED_PROPS: usize = 8;
+pub(crate) const MAX_CACHED_PROPS: usize = 8;
 const BUCKETS: usize = 32;
 const SLOTS: usize = BUCKETS * 2;
-pub(super) const NO_HINT: u8 = u8::MAX;
+pub(crate) const NO_HINT: u8 = u8::MAX;
 const MAX_KEY_BYTES: usize = 128;
 
 #[derive(Clone, Copy)]
-pub(super) struct ShapeHint {
-    pub(super) shape: ShapeId,
-    pub(super) slot: u8,
+pub(crate) struct ShapeHint {
+    pub(crate) shape: ShapeId,
+    pub(crate) slot: u8,
 }
 
 impl ShapeHint {
-    pub(super) const NONE: Self = Self {
+    pub(crate) const NONE: Self = Self {
         shape: ShapeId::EMPTY,
         slot: NO_HINT,
     };
 
     #[inline]
-    pub(super) const fn new(shape: ShapeId, slot: u8) -> Self {
+    pub(crate) const fn new(shape: ShapeId, slot: u8) -> Self {
         Self { shape, slot }
     }
 }
@@ -39,6 +39,7 @@ pub(super) struct CachedShape {
     pub(super) class: SlabClass,
     pub(super) count: u8,
     pub(super) has_proto: bool,
+    ident_mask: u8,
     pub(super) first_atom: Atom,
     offsets: [(u8, u8); MAX_CACHED_PROPS],
     pub(super) child_hints: [ShapeHint; MAX_CACHED_PROPS],
@@ -48,7 +49,7 @@ pub(super) struct CachedShape {
 #[derive(Clone)]
 pub(crate) struct ShapeCache {
     slots: [Option<CachedShape>; SLOTS],
-    pub(super) last_root: ShapeHint,
+    pub(crate) last_root: ShapeHint,
 }
 
 impl ShapeCache {
@@ -60,7 +61,7 @@ impl ShapeCache {
     }
 
     #[inline]
-    pub(super) fn header_meta(
+    pub(crate) fn header_meta(
         &self,
         slot_idx: u8,
         expected: ShapeId,
@@ -74,7 +75,7 @@ impl ShapeCache {
     }
 
     #[inline]
-    pub(super) fn child_hint(&self, slot_idx: u8, expected: ShapeId, index: usize) -> ShapeHint {
+    pub(crate) fn child_hint(&self, slot_idx: u8, expected: ShapeId, index: usize) -> ShapeHint {
         self.slots
             .get(usize::from(slot_idx))
             .and_then(|slot| slot.as_ref())
@@ -86,7 +87,7 @@ impl ShapeCache {
             .map_or(ShapeHint::NONE, |entry| entry.child_hints[index])
     }
 
-    pub(super) fn set_child_hint(
+    pub(crate) fn set_child_hint(
         &mut self,
         slot_idx: u8,
         expected: ShapeId,
@@ -136,6 +137,84 @@ impl ShapeCache {
         KeyMatch::Miss
     }
 
+    pub(crate) fn match_js_key_at(
+        &self,
+        slot_idx: u8,
+        expected: ShapeId,
+        index: usize,
+        bytes: &[u8],
+        pos: usize,
+    ) -> KeyMatch {
+        let Some(entry) = self
+            .slots
+            .get(usize::from(slot_idx))
+            .and_then(|slot| slot.as_ref())
+        else {
+            return KeyMatch::Miss;
+        };
+        if entry.shape != expected || index >= usize::from(entry.count) {
+            return KeyMatch::Miss;
+        }
+        let key_colon = key_colon(entry, index);
+        let len = key_colon.len();
+        let raw = &key_colon[1..len - 2];
+        match bytes.get(pos) {
+            Some(&b'"') => {
+                if let Some(slice) = bytes.get(pos..pos + len)
+                    && fast_bytes_eq(slice, key_colon)
+                {
+                    return KeyMatch::Colon(pos + len);
+                }
+                if let Some(slice) = bytes.get(pos..pos + len - 1)
+                    && fast_bytes_eq(slice, &key_colon[..len - 1])
+                {
+                    return KeyMatch::KeyOnly(pos + len - 1);
+                }
+                KeyMatch::Miss
+            }
+            Some(&b'\'') => {
+                let start = pos + 1;
+                if bytes.get(start..start + raw.len()) != Some(raw) {
+                    return KeyMatch::Miss;
+                }
+                let after_raw = start + raw.len();
+                if bytes.get(after_raw) != Some(&b'\'') {
+                    return KeyMatch::Miss;
+                }
+                let after = after_raw + 1;
+                if bytes.get(after) == Some(&b':') {
+                    return KeyMatch::Colon(after + 1);
+                }
+                KeyMatch::KeyOnly(after)
+            }
+            _ => {
+                if (entry.ident_mask & (1u8 << index)) == 0 {
+                    return KeyMatch::Miss;
+                }
+                let Some(slice) = bytes.get(pos..pos + raw.len()) else {
+                    return KeyMatch::Miss;
+                };
+                if !fast_bytes_eq(slice, raw) {
+                    return KeyMatch::Miss;
+                }
+                let after = pos + raw.len();
+                match bytes.get(after) {
+                    Some(&b':') => KeyMatch::Colon(after + 1),
+                    Some(&n)
+                        if n < 0x80
+                            && !(n.is_ascii_alphanumeric()
+                                || n == b'_'
+                                || n == b'$'
+                                || n == b'\\') =>
+                    {
+                        KeyMatch::KeyOnly(after)
+                    }
+                    _ => KeyMatch::Miss,
+                }
+            }
+        }
+    }
+
     pub(super) fn lookup_after_first(
         &self,
         first: Atom,
@@ -163,7 +242,7 @@ impl ShapeCache {
         None
     }
 
-    pub(super) fn record(
+    pub(crate) fn record(
         &mut self,
         shape: ShapeId,
         class: SlabClass,
@@ -190,6 +269,7 @@ impl ShapeCache {
             class,
             count: count as u8,
             has_proto: false,
+            ident_mask: 0,
             first_atom: first,
             offsets: [(0, 0); MAX_CACHED_PROPS],
             child_hints: [ShapeHint::NONE; MAX_CACHED_PROPS],
@@ -214,6 +294,7 @@ impl ShapeCache {
             cached.key_bytes[text_end + 1] = b':';
             cached.offsets[index] = (used as u8, len as u8);
             cached.has_proto |= text == "__proto__";
+            cached.ident_mask |= (is_ascii_ident(text.as_bytes()) as u8) << index;
             used += len;
         }
         let slot_idx = if self.slots[bucket].is_none() {
@@ -229,7 +310,7 @@ impl ShapeCache {
     }
 }
 
-pub(super) enum KeyMatch {
+pub(crate) enum KeyMatch {
     Colon(usize),
     KeyOnly(usize),
     Miss,
@@ -301,4 +382,12 @@ fn fast_bytes_eq(a: &[u8], b: &[u8]) -> bool {
 fn is_plain_ascii_key(text: &str) -> bool {
     text.bytes()
         .all(|byte| (0x20..0x80).contains(&byte) && byte != b'"' && byte != b'\\')
+}
+
+fn is_ascii_ident(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_' || bytes[0] == b'$')
+        && bytes[1..]
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$')
 }
