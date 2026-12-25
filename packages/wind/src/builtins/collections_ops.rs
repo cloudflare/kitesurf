@@ -10,7 +10,7 @@ use core::hash::{Hash, Hasher};
 use rustc_hash::FxHasher;
 
 use crate::heap::Heap;
-use crate::string::StringKind;
+use crate::string::JsStringData;
 use crate::value::{BigIntId, CANON_NAN, StringId, Value};
 
 const DOMAIN_NUMBER: u8 = 1;
@@ -185,17 +185,31 @@ fn string_eq_in(strings: &crate::string::StringArena, left: StringId, right: Str
     let Some(right_data) = strings.get(right) else {
         return false;
     };
-    match (&left_data.kind, &right_data.kind) {
-        (StringKind::Ascii(a), StringKind::Ascii(b)) => a == b,
-        (StringKind::Ascii(a), StringKind::Latin1(b)) => a.as_bytes() == b.as_ref(),
-        (StringKind::Latin1(a), StringKind::Ascii(b)) => a.as_ref() == b.as_bytes(),
-        (StringKind::Latin1(a), StringKind::Latin1(b)) => a == b,
-        (StringKind::Utf16(a), StringKind::Utf16(b)) => a == b,
-        (StringKind::Ascii(a), StringKind::Utf16(b)) => latin1_eq_utf16(a.as_bytes(), b),
-        (StringKind::Utf16(a), StringKind::Ascii(b)) => latin1_eq_utf16(b.as_bytes(), a),
-        (StringKind::Latin1(a), StringKind::Utf16(b)) => latin1_eq_utf16(a, b),
-        (StringKind::Utf16(a), StringKind::Latin1(b)) => latin1_eq_utf16(b, a),
-        _ => strings.same_text(left, right),
+    match (left_data.ascii_bytes(), right_data.ascii_bytes()) {
+        (Some(a), Some(b)) => a == b,
+        (Some(a), None) => match right_data {
+            JsStringData::Latin1 { bytes, .. } => a == &**bytes,
+            JsStringData::Utf16 { units, .. } => latin1_eq_utf16(a, units),
+            _ => strings.same_text(left, right),
+        },
+        (None, Some(b)) => match left_data {
+            JsStringData::Latin1 { bytes, .. } => &**bytes == b,
+            JsStringData::Utf16 { units, .. } => latin1_eq_utf16(b, units),
+            _ => strings.same_text(left, right),
+        },
+        (None, None) => match (left_data, right_data) {
+            (JsStringData::Latin1 { bytes: a, .. }, JsStringData::Latin1 { bytes: b, .. }) => {
+                a == b
+            }
+            (JsStringData::Utf16 { units: a, .. }, JsStringData::Utf16 { units: b, .. }) => a == b,
+            (JsStringData::Latin1 { bytes, .. }, JsStringData::Utf16 { units, .. }) => {
+                latin1_eq_utf16(bytes, units)
+            }
+            (JsStringData::Utf16 { units, .. }, JsStringData::Latin1 { bytes, .. }) => {
+                latin1_eq_utf16(bytes, units)
+            }
+            _ => strings.same_text(left, right),
+        },
     }
 }
 

@@ -5,7 +5,7 @@
 //! Fixed-size per-parse cache for repeated ASCII string values during `JSON.parse`.
 //! Avoids duplicate string cells and buffers without retaining entries across parses.
 
-use crate::string::{StringArena, StringKind};
+use crate::string::{JsStringData, StringArena};
 use crate::value::StringId;
 
 const MIN_INPUT_BYTES: usize = 1024;
@@ -101,11 +101,13 @@ fn alloc_cache() -> Option<Box<StringCache>> {
 
 #[inline]
 fn ascii_bytes_eq(strings: &StringArena, id: StringId, bytes: &[u8]) -> bool {
-    match strings.get(id).map(|data| &data.kind) {
-        Some(StringKind::Ascii(stored)) => stored.as_bytes() == bytes,
-        Some(StringKind::Latin1(stored)) => stored.as_ref() == bytes,
-        _ => false,
+    let Some(data) = strings.get(id) else {
+        return false;
+    };
+    if let Some(stored) = data.ascii_bytes() {
+        return stored == bytes;
     }
+    matches!(data, JsStringData::Latin1 { bytes: stored, .. } if stored.as_ref() == bytes)
 }
 
 #[inline]

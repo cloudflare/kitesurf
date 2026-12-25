@@ -13,7 +13,7 @@ use super::{Ctx, is_callable};
 use crate::atom::{Atom, AtomTable};
 use crate::error::JsError;
 use crate::heap::{ElementsKind, FLAG_CALLABLE, Heap, ObjHeader, ObjectKind};
-use crate::string::{StringKind, Text};
+use crate::string::{JsStringData, Text};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::name_lists::{JSON_LAYOUTS, JsonLayoutEntry};
 use crate::vm::Vm;
@@ -602,16 +602,18 @@ pub(super) fn write_string(out: &mut JsonBuf, id: StringId, heap: &Heap) {
     let Some(data) = heap.strings.get(id) else {
         return write_string_slow(out, id, heap);
     };
-    match &data.kind {
-        StringKind::Ascii(text) => write_ascii_json(out, text.as_bytes()),
-        StringKind::Latin1(bytes) => {
+    match data {
+        data @ (JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. }) => {
+            write_ascii_json(out, data.ascii_bytes().unwrap_or(&[]))
+        }
+        JsStringData::Latin1 { bytes, .. } => {
             if data.is_ascii() {
                 write_ascii_json(out, bytes);
             } else {
                 write_latin1_json(out, bytes);
             }
         }
-        StringKind::Utf16(units) => write_utf16_json(out, units),
+        JsStringData::Utf16 { units, .. } => write_utf16_json(out, units),
         _ => write_string_slow(out, id, heap),
     }
 }

@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::super::{Pending, StringArena, StringKind};
+use super::super::{JsStringData, Pending, StringArena};
 use super::super::text::Text;
 use crate::value::{StringId, Value};
 
@@ -11,10 +11,10 @@ const PROMOTE_ROPE_MAX: u32 = 256;
 
 impl StringArena {
     fn buffer_slot_of(&self, parent: StringId) -> Option<u32> {
-        match self.get(parent).map(|data| &data.kind) {
-            Some(&StringKind::Slice {
+        match self.get(parent) {
+            Some(JsStringData::Slice {
                 parent: tag, start, ..
-            }) if tag == super::super::BUFFER_PARENT => Some(start),
+            }) if *tag == super::super::BUFFER_PARENT => Some(*start),
             _ => None,
         }
     }
@@ -77,24 +77,22 @@ impl StringArena {
             buf.pop();
             return false;
         };
-        let StringKind::Slice {
+        let JsStringData::Slice {
             parent,
             start: 0,
             len: cur,
-        } = data.kind
+            ..
+        } = &mut *data
         else {
             buf.pop();
             return false;
         };
-        if cur != len || data.hash != 0 {
+        if *cur != len {
             buf.pop();
             return false;
         }
-        data.kind = StringKind::Slice {
-            parent,
-            start: 0,
-            len: len + 1,
-        };
+        *cur = len + 1;
+        let parent = *parent;
         drop(data);
         if after != before {
             self.update_buffer_cap(parent, slot, after as u32);
@@ -144,26 +142,24 @@ impl StringArena {
             buf.truncate(len as usize);
             return false;
         };
-        let StringKind::Slice {
+        let JsStringData::Slice {
             parent,
             start: 0,
             len: cur,
-        } = data.kind
+            ..
+        } = &mut *data
         else {
             buf.truncate(len as usize);
             return false;
         };
-        if cur != len || data.hash != 0 {
+        if *cur != len {
             buf.truncate(len as usize);
             return false;
         }
-        data.kind = StringKind::Slice {
-            parent,
-            start: 0,
-            len: new_len,
-        };
+        *cur = new_len;
+        let parent = *parent;
         if !right_ascii {
-            data.traits = data.traits.with_ascii(false);
+            data.set_ascii(false);
         }
         drop(data);
         if after != before {
@@ -173,7 +169,7 @@ impl StringArena {
             && let Some(praw) = Self::raw(parent)
             && let Some(mut pdata) = self.dynamic.get_raw_mut_storing(praw, Value::UNDEFINED)
         {
-            pdata.traits = pdata.traits.with_ascii(false);
+            pdata.set_ascii(false);
         }
         true
     }
@@ -182,25 +178,23 @@ impl StringArena {
         let Some(data) = self.get(id) else {
             return;
         };
-        if data.hash != 0 {
-            return;
-        }
-        let StringKind::Slice {
+        let JsStringData::Slice {
             parent,
             start: 0,
             len,
-        } = data.kind
+            ..
+        } = data
         else {
             return;
         };
-        let Some(slot) = self.buffer_slot_of(parent) else {
+        let Some(slot) = self.buffer_slot_of(*parent) else {
             return;
         };
         if self
             .buffers
             .get(slot as usize)
             .and_then(Option::as_ref)
-            .is_some_and(|buf| buf.len() as u32 == len)
+            .is_some_and(|buf| buf.len() as u32 == *len)
         {
             self.tail_unique = (id, slot);
         }
@@ -208,15 +202,13 @@ impl StringArena {
 
     #[cold]
     #[inline(never)]
-    fn update_buffer_cap(&mut self, parent: StringId, slot: u32, cap: u32) {
+    fn update_buffer_cap(&mut self, parent: StringId, _slot: u32, cap: u32) {
         if let Some(raw) = Self::raw(parent) {
             self.dynamic.mutate_bytes(raw, |pdata| {
-                let before = super::super::payload_bytes(&pdata.kind);
-                pdata.kind = StringKind::Slice {
-                    parent: super::super::BUFFER_PARENT,
-                    start: slot,
-                    len: cap,
-                };
+                let before = pdata.payload_bytes();
+                if let JsStringData::Slice { len, .. } = pdata {
+                    *len = cap;
+                }
                 ((), Some((before, cap as usize)))
             });
         }
@@ -227,21 +219,23 @@ impl StringArena {
         let Some(data) = self.get(left) else {
             return StringId::EMPTY;
         };
-        let left_ascii = data.traits.is_ascii();
-        let (parent, len) = match data.kind {
-            StringKind::Slice {
+        let left_ascii = data.is_ascii();
+        let left_wide = data.is_wide_flag();
+        let (parent, len) = match data {
+            JsStringData::Slice {
                 parent,
                 start: 0,
                 len,
-            } if parent.is_gc_managed() && len < super::super::MAX_STRING_UNITS => (parent, len),
-            StringKind::Rope {
+                ..
+            } if parent.is_gc_managed() && *len < super::super::MAX_STRING_UNITS => (*parent, *len),
+            JsStringData::Rope {
                 left: inner, len, ..
-            } if !data.traits.is_wide()
-                && len <= PROMOTE_ROPE_MAX
-                && len < super::super::MAX_STRING_UNITS
-                && matches!(self.pending_of(inner), Pending::Rope(..)) =>
+            } if !data.is_wide_flag()
+                && *len <= PROMOTE_ROPE_MAX
+                && *len < super::super::MAX_STRING_UNITS
+                && matches!(self.pending_of(*inner), Pending::Rope(..)) =>
             {
-                return self.promote_rope_to_buffer(left, len, &[byte], left_ascii);
+                return self.promote_rope_to_buffer(left, *len, &[byte], left_ascii);
             }
             _ => return StringId::EMPTY,
         };
@@ -263,12 +257,8 @@ impl StringArena {
         if after != before {
             self.update_buffer_cap(parent, slot, after as u32);
         }
-        let slice = StringKind::Slice {
-            parent,
-            start: 0,
-            len: len + 1,
-        };
-        self.alloc_with_ascii(slice, left_ascii)
+        let slice = JsStringData::slice(parent, 0, len + 1, left_ascii, left_wide);
+        self.alloc_data(slice)
     }
 
     pub(super) fn append_tail_short(
@@ -290,20 +280,22 @@ impl StringArena {
         let Some(data) = self.get(left) else {
             return StringId::EMPTY;
         };
-        let left_ascii = data.traits.is_ascii();
-        let (parent, len) = match data.kind {
-            StringKind::Slice {
+        let left_ascii = data.is_ascii();
+        let left_wide = data.is_wide_flag();
+        let (parent, len) = match data {
+            JsStringData::Slice {
                 parent,
                 start: 0,
                 len,
-            } if parent.is_gc_managed() => (parent, len),
-            StringKind::Rope {
+                ..
+            } if parent.is_gc_managed() => (*parent, *len),
+            JsStringData::Rope {
                 left: inner, len, ..
-            } if !data.traits.is_wide()
-                && len <= PROMOTE_ROPE_MAX
-                && matches!(self.pending_of(inner), Pending::Rope(..)) =>
+            } if !data.is_wide_flag()
+                && *len <= PROMOTE_ROPE_MAX
+                && matches!(self.pending_of(*inner), Pending::Rope(..)) =>
             {
-                return self.promote_rope_to_buffer(left, len, bytes, left_ascii && ascii);
+                return self.promote_rope_to_buffer(left, *len, bytes, left_ascii && ascii);
             }
             _ => return StringId::EMPTY,
         };
@@ -329,14 +321,10 @@ impl StringArena {
             && let Some(raw) = Self::raw(parent)
             && let Some(mut pdata) = self.dynamic.get_raw_mut_storing(raw, Value::UNDEFINED)
         {
-            pdata.traits = pdata.traits.with_ascii(false);
+            pdata.set_ascii(false);
         }
-        let slice = StringKind::Slice {
-            parent,
-            start: 0,
-            len: len + n as u32,
-        };
-        self.alloc_with_ascii(slice, left_ascii && ascii)
+        let slice = JsStringData::slice(parent, 0, len + n as u32, left_ascii && ascii, left_wide);
+        self.alloc_data(slice)
     }
 
     #[cold]
@@ -361,18 +349,10 @@ impl StringArena {
         let alloc_cap = buf.capacity() as u32;
         let slot =
             super::super::text::alloc_buffer_slot(&mut self.buffers, &mut self.buffer_free, buf);
-        let root = StringKind::Slice {
-            parent: super::super::BUFFER_PARENT,
-            start: slot,
-            len: alloc_cap,
-        };
-        let parent = self.alloc_with_ascii(root, ascii);
-        let slice = StringKind::Slice {
-            parent,
-            start: 0,
-            len: total,
-        };
-        self.alloc_with_ascii(slice, ascii)
+        let root = JsStringData::slice(super::super::BUFFER_PARENT, slot, alloc_cap, ascii, false);
+        let parent = self.alloc_data(root);
+        let slice = JsStringData::slice(parent, 0, total, ascii, false);
+        self.alloc_data(slice)
     }
 }
 

@@ -7,9 +7,9 @@
 
 use smallvec::SmallVec;
 
-use super::super::StringKind;
+use super::super::JsStringData;
 use super::super::Text;
-use super::super::ascii::{AsciiText, SHORT};
+use super::super::ascii::SHORT;
 use super::CHUNK_BYTES;
 use super::{FEW, SHORT_CONCAT, SHORT_JOIN_MAX, SHORT_TEMPLATE, StringMeta, TextBuilder};
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};
@@ -176,22 +176,25 @@ pub(super) fn push_tiny_string<const N: usize>(
     let Some(data) = strings.get(id) else {
         return false;
     };
-    if !data.traits.is_ascii() {
+    if !data.is_ascii() {
         return false;
     }
-    match &data.kind {
-        StringKind::Ascii(text) => push_tiny_bytes(out, len, text.as_bytes()),
-        StringKind::Latin1(raw) => push_tiny_bytes(out, len, raw),
-        StringKind::Slice { .. } => {
+    match data {
+        data @ (JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. }) => {
+            push_tiny_bytes(out, len, data.ascii_bytes().unwrap_or(&[]))
+        }
+        JsStringData::Latin1 { bytes, .. } => push_tiny_bytes(out, len, bytes),
+        JsStringData::Slice { .. } => {
             let Some(Text::Latin1(raw)) = strings.text(id) else {
                 return false;
             };
             push_tiny_bytes(out, len, raw)
         }
-        StringKind::Rope {
+        JsStringData::Rope {
             left,
             right,
             len: rope_len,
+            ..
         } => {
             if *len + *rope_len as usize > N {
                 return false;
@@ -203,7 +206,7 @@ pub(super) fn push_tiny_string<const N: usize>(
             };
             push_tiny_bytes(out, len, a) && push_tiny_bytes(out, len, b)
         }
-        StringKind::Utf16(_) => false,
+        JsStringData::Utf16 { .. } => false,
     }
 }
 
@@ -249,10 +252,7 @@ pub(super) fn sep_ascii<'a>(
         byte[0] = (id.0 - 1) as u8;
         return Some(byte);
     }
-    let StringKind::Ascii(text) = &strings.get(id)?.kind else {
-        return None;
-    };
-    Some(text.as_bytes())
+    strings.get(id).and_then(JsStringData::ascii_bytes)
 }
 
 #[inline(always)]
@@ -272,10 +272,7 @@ pub(super) fn write_ascii_i32(
     let src = if !str_id.is_gc_managed() {
         StringArena::static_latin1(str_id)?
     } else {
-        let StringKind::Ascii(text) = &strings.get(str_id)?.kind else {
-            return None;
-        };
-        text.as_bytes()
+        strings.get(str_id).and_then(JsStringData::ascii_bytes)?
     };
     if src.len() > SHORT_CONCAT as usize {
         return None;
@@ -316,22 +313,21 @@ pub(super) fn string_meta(strings: &StringArena, id: StringId) -> StringMeta<'_>
             flat_ascii: None,
         };
     };
-    let wide = match &data.kind {
-        StringKind::Utf16(_) => true,
-        StringKind::Rope { .. } => data.traits.is_wide(),
-        StringKind::Slice { parent, .. } => {
+    let wide = match data {
+        JsStringData::Utf16 { .. } => true,
+        JsStringData::Rope { .. } => data.is_wide_flag(),
+        JsStringData::Slice { parent, .. } => {
             *parent == super::super::WIDE_PARENT
                 || (parent.is_gc_managed() && strings.is_utf16(*parent))
         }
-        StringKind::Ascii(_) | StringKind::Latin1(_) => false,
+        JsStringData::AsciiShort { .. }
+        | JsStringData::AsciiLong { .. }
+        | JsStringData::Latin1 { .. } => false,
     };
-    let flat_ascii = match &data.kind {
-        StringKind::Ascii(text) => Some(text.as_bytes()),
-        _ => None,
-    };
+    let flat_ascii = data.ascii_bytes();
     StringMeta {
-        len: data.kind.len(),
-        ascii: data.traits.is_ascii(),
+        len: data.len(),
+        ascii: data.is_ascii(),
         wide,
         flat_ascii,
     }
@@ -394,19 +390,19 @@ pub(super) fn with_primitive_text<T>(value: Value, read: impl FnOnce(&[u8]) -> T
 
 /// Bytes above 0x7F are characters of their own here, even where they look like UTF-8, so only
 /// ASCII may be stored as Rust text.
-pub(crate) fn latin1_kind(bytes: Vec<u8>) -> StringKind {
+pub(crate) fn latin1_kind(bytes: Vec<u8>) -> JsStringData {
     if bytes.len() <= SHORT {
-        return match AsciiText::short(&bytes) {
-            Some(text) => StringKind::Ascii(text),
-            None => StringKind::Latin1(bytes.into_boxed_slice()),
+        return match JsStringData::short(&bytes) {
+            Some(data) => data,
+            None => JsStringData::latin1(bytes.into_boxed_slice(), false),
         };
     }
     if !bytes.is_ascii() {
-        return StringKind::Latin1(bytes.into_boxed_slice());
+        return JsStringData::latin1(bytes.into_boxed_slice(), false);
     }
     match String::from_utf8(bytes) {
-        Ok(text) => StringKind::Ascii(AsciiText::from_long_str(text)),
-        Err(error) => StringKind::Latin1(error.into_bytes().into_boxed_slice()),
+        Ok(text) => JsStringData::from_long_str(text),
+        Err(error) => JsStringData::latin1(error.into_bytes().into_boxed_slice(), false),
     }
 }
 

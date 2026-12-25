@@ -7,9 +7,9 @@
 
 use smallvec::{SmallVec, smallvec};
 
-use super::ascii::{AsciiText, SHORT};
+use super::ascii::{JsStringData, SHORT};
 use super::text::Text;
-use super::{Pending, StringArena, StringKind};
+use super::{Pending, StringArena};
 use crate::error::{ErrorKind, JsError};
 use crate::value::{StringId, Value};
 
@@ -317,9 +317,9 @@ impl TextBuilder {
 
     pub(crate) fn push_string(&mut self, strings: &StringArena, id: StringId) {
         if let Some(data) = strings.get(id)
-            && let StringKind::Ascii(text) = &data.kind
+            && let Some(bytes) = data.ascii_bytes()
         {
-            return self.push_ascii(text.as_bytes());
+            return self.push_ascii(bytes);
         }
         if let Some(text) = strings.text(id) {
             return self.push_text(text);
@@ -451,10 +451,10 @@ fn push_tiny_join_part(
             *len += 1;
             return true;
         }
-        let Some(StringKind::Ascii(text)) = strings.get(id).map(|data| &data.kind) else {
+        let Some(text) = strings.get(id).and_then(JsStringData::ascii_bytes) else {
             return false;
         };
-        return chunks::push_tiny_bytes(out, len, text.as_bytes());
+        return chunks::push_tiny_bytes(out, len, text);
     }
     if let Some(int) = value.as_i32() {
         return chunks::push_tiny_i32(out, len, int);
@@ -516,10 +516,8 @@ fn fill_short_values_byte_sep(
             if !id.is_gc_managed() {
                 continue;
             }
-            let StringKind::Ascii(text) = &strings.get(id)?.kind else {
-                return None;
-            };
-            if !chunks::push_tiny_bytes(bytes, &mut len, text.as_bytes()) {
+            let text = strings.get(id).and_then(JsStringData::ascii_bytes)?;
+            if !chunks::push_tiny_bytes(bytes, &mut len, text) {
                 return None;
             }
             continue;
@@ -547,7 +545,7 @@ fn fill_short_i32(items: &[i32], sep: &[u8], bytes: &mut [u8; SHORT]) -> Option<
 
 /// Matches inline ASCII storage so short string-integer joins skip heap buffers.
 /// Results above this length fall back to the general path.
-pub(super) const SHORT_JOIN_MAX: usize = 14;
+pub(super) const SHORT_JOIN_MAX: usize = SHORT;
 
 struct StringMeta<'a> {
     len: u32,
@@ -558,9 +556,8 @@ struct StringMeta<'a> {
 
 impl StringArena {
     pub(super) fn alloc_latin1(&mut self, bytes: Vec<u8>) -> StringId {
-        let kind = latin1_kind(bytes);
-        let ascii = matches!(kind, StringKind::Ascii(_));
-        self.alloc_with_ascii(kind, ascii)
+        let data = latin1_kind(bytes);
+        self.alloc_data(data)
     }
 
     /// Like `intern_latin1`, but the string takes over the buffer.
@@ -583,7 +580,7 @@ impl StringArena {
                 self.intern_latin1(&bytes)
             };
         }
-        self.alloc_with_ascii(StringKind::Latin1(bytes.into_boxed_slice()), ascii)
+        self.alloc_data(JsStringData::latin1(bytes.into_boxed_slice(), ascii))
     }
 
     /// Stores an inline ASCII string without heap allocation or an `is_ascii` rescan.
@@ -596,8 +593,8 @@ impl StringArena {
         if len == 1 {
             return StringId(u32::from(bytes[0]) + 1);
         }
-        let text = AsciiText::from_short_ascii(bytes, len);
-        self.alloc_with_ascii(StringKind::Ascii(text), true)
+        let data = JsStringData::ascii_short(bytes, len);
+        self.alloc_data(data)
     }
 
     /// Allocates an inline ASCII string from two SWAR `u64` words without a stack buffer copy.
@@ -614,25 +611,17 @@ impl StringArena {
         let r1 = w1.to_le_bytes();
         let bytes = [
             r0[0], r0[1], r0[2], r0[3], r0[4], r0[5], r0[6], r0[7], r1[0], r1[1], r1[2], r1[3],
-            r1[4], r1[5],
         ];
-        let kind = StringKind::Ascii(AsciiText::from_short_ascii(bytes, len));
+        let data = JsStringData::ascii_short(bytes, len);
         let has_fallback = self.unswept.is_some();
         let unswept = &mut self.unswept;
-        let raw = self.dynamic.alloc_with_fallback(
-            super::JsStringData {
-                hash: 0,
-                kind,
-                traits: super::key::Traits::new(true),
-            },
-            usize::from(len),
-            has_fallback,
-            |dynamic| {
-                if let Some(sweep) = unswept.as_deref_mut() {
-                    dynamic.make_room(sweep, drop);
-                }
-            },
-        );
+        let raw =
+            self.dynamic
+                .alloc_with_fallback(data, usize::from(len), has_fallback, |dynamic| {
+                    if let Some(sweep) = unswept.as_deref_mut() {
+                        dynamic.make_room(sweep, drop);
+                    }
+                });
         if self.compound.contains(raw) {
             self.note_compound(raw, false);
         }
@@ -643,15 +632,14 @@ impl StringArena {
     }
 
     /// Takes ownership of an ASCII `Vec<u8>` longer than `SHORT` without rescanning `is_ascii`.
-    /// Converts directly to `Storage::Long` so longer case-map and replace results avoid copies.
+    /// Converts directly to `AsciiLong` so longer case-map and replace results avoid copies.
     pub(crate) fn adopt_ascii(&mut self, bytes: Vec<u8>) -> StringId {
         debug_assert!(bytes.len() > SHORT && bytes.is_ascii());
-        let kind = match String::from_utf8(bytes) {
-            Ok(text) => StringKind::Ascii(AsciiText::from_long_str(text)),
-            Err(error) => StringKind::Latin1(error.into_bytes().into_boxed_slice()),
+        let data = match String::from_utf8(bytes) {
+            Ok(text) => JsStringData::from_long_str(text),
+            Err(error) => JsStringData::latin1(error.into_bytes().into_boxed_slice(), false),
         };
-        let ascii = matches!(kind, StringKind::Ascii(_));
-        self.alloc_with_ascii(kind, ascii)
+        self.alloc_data(data)
     }
 
     pub(crate) fn unit_text(&mut self, unit: u16) -> StringId {
@@ -677,8 +665,8 @@ impl StringArena {
                 if len <= super::short_cache::MAX_LEN {
                     return Some(self.intern_short_cached(&buf, len));
                 }
-                let text = AsciiText::from_short_ascii(buf, len as u8);
-                return Some(self.alloc_with_ascii(StringKind::Ascii(text), true));
+                let data = JsStringData::ascii_short(buf, len as u8);
+                return Some(self.alloc_data(data));
             }
         }
         chunks::with_primitive_text(value, |text| self.intern_latin1(text))
@@ -727,13 +715,8 @@ impl StringArena {
                     return Ok(id);
                 }
             }
-            let traits = super::key::Traits::new(a_ascii && b_ascii).with_wide(a_wide || b_wide);
-            let kind = StringKind::Rope {
-                left,
-                right,
-                len: total,
-            };
-            return Ok(self.alloc_with_traits(kind, traits));
+            let data = JsStringData::rope(left, right, total, a_ascii && b_ascii, a_wide || b_wide);
+            return Ok(self.alloc_data(data));
         }
         if let (Some(ab), Some(bb)) = (a.flat_ascii, b.flat_ascii) {
             let mut buf = [0u8; SHORT_JOIN_MAX];
@@ -834,16 +817,15 @@ impl StringArena {
             return Some(self.intern_short_cached(&buf, len));
         }
         if len <= SHORT {
-            return AsciiText::short_ascii(bytes)
-                .map(|text| self.alloc_with_ascii(StringKind::Ascii(text), true));
+            return JsStringData::short_ascii(bytes).map(|data| self.alloc_data(data));
         }
         core::str::from_utf8(bytes).ok().map(|text| {
-            let ascii = AsciiText::from_ascii(text);
-            self.alloc_with_ascii(StringKind::Ascii(ascii), true)
+            let data = JsStringData::from_ascii(text);
+            self.alloc_data(data)
         })
     }
 
-    /// Joins the parts of a template directly in an inline 14-byte buffer when all
+    /// Joins the parts of a template directly in an inline 12-byte buffer when all
     /// parts are short ASCII or integers, falling back to `TextBuilder` otherwise.
     pub(crate) fn short_template(&mut self, parts: &[Value]) -> Option<StringId> {
         let mut bytes = [0u8; SHORT];
@@ -859,8 +841,8 @@ impl StringArena {
         if len == 1 {
             return Some(StringId(u32::from(bytes[0]) + 1));
         }
-        let text = AsciiText::from_short_ascii(bytes, len as u8);
-        Some(self.alloc_with_ascii(StringKind::Ascii(text), true))
+        let data = JsStringData::ascii_short(bytes, len as u8);
+        Some(self.alloc_data(data))
     }
 
     #[optimize(size)]
@@ -879,7 +861,7 @@ impl StringArena {
         Some(out.finish(self))
     }
 
-    /// Joins short ASCII or integer elements directly in an inline 14-byte buffer, returning the
+    /// Joins short ASCII or integer elements directly in an inline 12-byte buffer, returning the
     /// string id and written unit count. Returns `None` on overflow, holes, non-ASCII, or objects.
     #[inline(always)]
     pub(crate) fn join_short_ascii(
@@ -970,8 +952,8 @@ impl StringArena {
         if len == 1 {
             return Some((StringId(u32::from(bytes[0]) + 1), 1));
         }
-        let text = AsciiText::from_short_ascii(bytes, len as u8);
-        Some((self.alloc_with_ascii(StringKind::Ascii(text), true), len))
+        let data = JsStringData::ascii_short(bytes, len as u8);
+        Some((self.alloc_data(data), len))
     }
 }
 
