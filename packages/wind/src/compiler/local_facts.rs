@@ -139,7 +139,9 @@ impl Compiler<'_> {
                     }
                 }
                 let func = &arena.functions[id.0 as usize];
-                mark_ready(arena, arena.stmt_items(func.body), &mut table);
+                if let FunctionBody::Stmts { stmts, .. } = func.body(arena) {
+                    mark_ready(arena, stmts, &mut table);
+                }
                 settle(arena, table, &collector.writes)
             };
             facts.kinds = Some(kinds);
