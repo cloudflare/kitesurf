@@ -29,8 +29,8 @@ use crate::computed::{
 use crate::cssom::PropertyRegistry;
 use crate::limits::StyleLimits;
 use crate::properties::{
-    expand_shorthand, lookup_shorthand, parse_css_wide, property_meta, resolve_logical_property,
-    CssWideKeyword, ExpandedDecl, PropertyId,
+    expand_shorthand, parse_css_wide, property_meta, resolve_logical_property, CssWideKeyword,
+    ExpandedDecl, PropertyId, ShorthandId,
 };
 use crate::values::var::{substitute_vars_into, try_borrow_simple_var};
 use crate::values::{parse_length_or_pct, EvalContext, ResolvedLengthPct};
@@ -57,7 +57,7 @@ pub struct WinnerDecl<'a> {
     /// Custom property name id, used when `custom_name` is `None`.
     pub custom_id: u32,
     pub value: &'a str,
-    pub pending_shorthand: Option<&'static str>,
+    pub pending_shorthand: Option<ShorthandId>,
     pub compiled: CompiledValue,
 }
 
@@ -88,6 +88,9 @@ pub struct WinnerSources<'a> {
     pub lazy: &'a [IndexedDecl],
     pub hints: &'a [(PropertyId, String)],
     pub inline: &'a [IndexedDecl],
+    pub eager_arena: &'a str,
+    pub lazy_arena: &'a str,
+    pub inline_arena: &'a str,
 }
 
 impl<'a> WinnerSources<'a> {
@@ -97,12 +100,13 @@ impl<'a> WinnerSources<'a> {
         let (custom_id, value, pending_shorthand) = match entry.src & !SRC_INDEX_MASK {
             SRC_HINT => (0, self.hints.get(index)?.1.as_str(), None),
             kind => {
-                let decl = match kind {
-                    SRC_LAZY => self.lazy.get(index)?,
-                    SRC_INLINE => self.inline.get(index)?,
-                    _ => self.eager.get(index)?,
+                let (decl, arena) = match kind {
+                    SRC_LAZY => (self.lazy.get(index)?, self.lazy_arena),
+                    SRC_INLINE => (self.inline.get(index)?, self.inline_arena),
+                    _ => (self.eager.get(index)?, self.eager_arena),
                 };
-                (decl.custom_id, decl.value.as_str(), decl.pending_shorthand)
+                let value = decl.value.get(arena)?;
+                (decl.custom_id, value, decl.pending_shorthand)
             }
         };
         Some(WinnerDecl {
@@ -514,7 +518,7 @@ impl<'s> ApplyState<'s> {
     }
 }
 
-type ShorthandCache<'a> = FxHashMap<(&'static str, &'a str), Option<Vec<ExpandedDecl>>>;
+type ShorthandCache<'a> = FxHashMap<(ShorthandId, &'a str), Option<Vec<ExpandedDecl>>>;
 
 struct ApplyScratch<'a> {
     cache: Option<ShorthandCache<'a>>,
@@ -657,14 +661,13 @@ fn apply_resolved(
 
 fn expand_pending(
     raw: &str,
-    sh_name: &'static str,
+    shorthand: ShorthandId,
     custom_id: CustomPropsId,
     limits: &StyleLimits,
     pool: &StylePool,
     scratch: &mut String,
 ) -> Option<Vec<ExpandedDecl>> {
     let substituted = resolve_var_or_unset(raw, custom_id, limits, pool, scratch)?;
-    let shorthand = lookup_shorthand(sh_name)?;
     expand_shorthand(shorthand, substituted, limits)
 }
 
@@ -2908,7 +2911,7 @@ fn apply_column_width(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cascade::rule_index::Origin;
+    use crate::cascade::rule_index::{Origin, push_text};
     use crate::cascade::{resolve_document, DocumentStyles};
     use crate::computed::{ClearSide, Direction, TextWrapStyle};
     use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, TestDom};
@@ -3240,11 +3243,11 @@ mod tests {
         assert_eq!(last, ["Font39".to_owned()].as_slice());
     }
 
-    fn indexed(property: PropertyId, value: &str) -> IndexedDecl {
+    fn indexed(arena: &mut String, property: PropertyId, value: &str) -> IndexedDecl {
         IndexedDecl {
             property,
             custom_id: 7,
-            value: value.to_owned(),
+            value: push_text(arena, value).expect("arena has room"),
             important: false,
             pending_shorthand: None,
             compiled: CompiledValue::Raw,
@@ -3263,15 +3266,20 @@ mod tests {
     #[test]
     fn winner_entry_stays_compact_and_resolves_every_arena() {
         assert!(std::mem::size_of::<WinnerEntry>() <= 32);
-        let eager = [indexed(PropertyId::Color, "red")];
-        let lazy = [indexed(PropertyId::Width, "10px")];
-        let inline = [indexed(PropertyId::MarginTop, "1px")];
+        let (mut eager_arena, mut lazy_arena, mut inline_arena) =
+            (String::new(), String::new(), String::new());
+        let eager = [indexed(&mut eager_arena, PropertyId::Color, "red")];
+        let lazy = [indexed(&mut lazy_arena, PropertyId::Width, "10px")];
+        let inline = [indexed(&mut inline_arena, PropertyId::MarginTop, "1px")];
         let hints = [(PropertyId::Width, "50%".to_owned())];
         let sources = WinnerSources {
             eager: &eager,
             lazy: &lazy,
             hints: &hints,
             inline: &inline,
+            eager_arena: &eager_arena,
+            lazy_arena: &lazy_arena,
+            inline_arena: &inline_arena,
         };
         let cases = [
             (src_handle(SRC_EAGER, 0), PropertyId::Color, "red", 7),
@@ -3295,6 +3303,20 @@ mod tests {
         ];
         for src in out_of_range {
             assert!(sources.decl(winner(src, PropertyId::Color)).is_none());
+        }
+        // A span the arena cannot cover resolves to no declaration, not wrong text.
+        let short = WinnerSources {
+            eager: &eager,
+            lazy: &lazy,
+            hints: &hints,
+            inline: &inline,
+            eager_arena: "",
+            lazy_arena: "",
+            inline_arena: "",
+        };
+        for kind in [SRC_EAGER, SRC_LAZY, SRC_INLINE] {
+            let entry = winner(src_handle(kind, 0), PropertyId::Color);
+            assert!(short.decl(entry).is_none());
         }
     }
 }

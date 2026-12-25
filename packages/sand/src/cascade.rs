@@ -20,7 +20,7 @@ use crate::cascade::apply::{
 pub use crate::cascade::rule_index::{build_rule_index, build_rule_index_with_presence};
 use crate::cascade::rule_index::{
     expand_raw_decl, with_ascii_lower, AttrShareKind, CascadeKey, CompiledValue, CustomNameSink,
-    CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleIndex,
+    CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleIndex, TextSpan,
 };
 use crate::computed::{DisplayMode, FontFamilyId, StyleId, StylePool};
 use crate::cssom::container::{
@@ -480,7 +480,9 @@ struct Resolver<'a, D: DomView> {
     expanded: Vec<IndexedDecl>,
     lazy_decls: Vec<IndexedDecl>,
     lazy_ranges: Vec<(u32, u32)>,
-    lazy_custom_names: Vec<String>,
+    lazy_custom_names: Vec<TextSpan>,
+    /// Shared text arena for lazy and inline declaration values and custom names.
+    decl_arena: String,
     winners: Vec<WinnerEntry>,
     custom_atoms: CustomAtoms,
     scratch_shorthand: Vec<ExpandedDecl>,
@@ -550,6 +552,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             lazy_decls: Vec::new(),
             lazy_ranges: Vec::new(),
             lazy_custom_names: Vec::new(),
+            decl_arena: String::new(),
             winners: Vec::new(),
             custom_atoms: CustomAtoms::default(),
             scratch_shorthand: Vec::new(),
@@ -626,7 +629,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let new_start = self.lazy_decls.len() as u32;
         let index = self.index;
         let base = index.custom_names.len() as u32;
-        let mut custom = CustomNameSink::new(&mut self.lazy_custom_names, base);
+        let mut custom =
+            CustomNameSink::new(&mut self.lazy_custom_names, base, &mut self.decl_arena);
         index.compile_lazy_decls(
             raw,
             self.limits,
@@ -1554,6 +1558,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 &mut self.inline_cache,
                 &mut self.expanded,
                 &mut self.lazy_custom_names,
+                &mut self.decl_arena,
                 index.custom_names.len() as u32,
             )
         });
@@ -1604,6 +1609,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             lazy: lazy_decls,
             hints: &self.hints,
             inline: inline.unwrap_or(&[]),
+            eager_arena: &index.decl_arena,
+            lazy_arena: &self.decl_arena,
+            inline_arena: &self.decl_arena,
         };
         let resolved = apply_declarations_with_scratch(
             parent_style,
@@ -1618,6 +1626,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             CustomNames {
                 eager: &index.custom_names,
                 lazy: &self.lazy_custom_names,
+                eager_arena: &index.decl_arena,
+                lazy_arena: &self.decl_arena,
             },
             &mut self.custom_atoms,
         );
@@ -1961,6 +1971,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             lazy: lazy_decls,
             hints: &[],
             inline: &[],
+            eager_arena: &index.decl_arena,
+            lazy_arena: &self.decl_arena,
+            inline_arena: "",
         };
         let pseudo_id = apply_declarations_with_scratch(
             parent_style,
@@ -1975,6 +1988,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             CustomNames {
                 eager: &index.custom_names,
                 lazy: &self.lazy_custom_names,
+                eager_arena: &index.decl_arena,
+                lazy_arena: &self.decl_arena,
             },
             &mut self.custom_atoms,
         );
@@ -2212,11 +2227,12 @@ fn inline_decls<'c>(
     limits: &StyleLimits,
     cache: &'c mut FxHashMap<String, Vec<IndexedDecl>>,
     overflow: &'c mut Vec<IndexedDecl>,
-    names: &mut Vec<String>,
+    names: &mut Vec<TextSpan>,
+    arena: &mut String,
     base: u32,
 ) -> &'c [IndexedDecl] {
     if !cache.contains_key(style_text) {
-        let mut custom = CustomNameSink::new(names, base);
+        let mut custom = CustomNameSink::new(names, base, arena);
         let decls = parse_inline_decls(style_text, limits, &mut custom);
         if cache.len() >= 128 {
             *overflow = decls;
