@@ -8,13 +8,14 @@
 use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, Host, R, arg, err, sval, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::{
-    ArenaMutFixed, FLAG_CALLABLE, FLAG_EXOTIC, NativeSlots, ObjHeader, ObjectKind, SlabClass,
-    payload_index,
+    ArenaMutFixed, FLAG_CALLABLE, FLAG_EXOTIC, NativeSlots, ObjHeader, ObjectKind, Reaction,
+    ReactionTarget, SlabClass, payload_index,
 };
 use crate::value::{ObjectId, StringId, Value};
 use crate::vm::ops::to_string_value_with_host;
 use crate::vm::{Vm, is_callable, thrown_error};
 
+use super::jobs::{Job, enqueue};
 use super::{combinators, protocol, state};
 
 /// All of these functions have the same two properties, so a shape that already has them
@@ -22,19 +23,22 @@ use super::{combinators, protocol, state};
 pub(super) fn alloc(vm: &mut Vm, slots: NativeSlots, length: i32) -> Value {
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::StatefulFunction);
-    let promise = vm.intrinsics.promise;
+    let index = vm.heap.native_slots.alloc_raw(slots);
     let mut header = ObjHeader::new(ObjectKind::NativeFn);
-    header.payload = u64::from(vm.heap.native_slots.alloc_raw(slots));
+    header.payload = u64::from(index);
     header.proto = vm.intrinsics.function_proto;
-    header.aux_u32 = promise.function_index;
+    header.aux_u32 = vm.intrinsics.promise.function_index;
     header.flags |= FLAG_CALLABLE | FLAG_NON_CONSTRUCTIBLE | FLAG_EXOTIC;
-    if let Some(shape) = promise.function_shape {
+    if let Some(shape) = vm.intrinsics.promise.function_shape {
         header.shape = shape;
     }
     let id = vm.rooted_alloc_object(SlabClass::Class1, header);
-    vm.heap.set_inline(id, 0, Value::from_i32(length));
+    // Both slots are in the slab class this allocated, and the object is new, so the
+    // capacity check and the write barrier of `set_inline` have nothing to do.
     vm.heap
-        .set_inline(id, 1, Value::from_string(StringId::EMPTY));
+        .set_inline_primitive(id, 0, Value::from_i32(length));
+    vm.heap
+        .set_inline_value(id, 1, Value::from_string(StringId::EMPTY));
     Value::from_object(id)
 }
 
@@ -49,6 +53,21 @@ pub(super) fn slots(vm: &Vm, function: ObjectId) -> Option<NativeSlots> {
     vm.heap.native_slots.get_raw(index).copied()
 }
 
+/// What a resolving function holds, read without copying the whole record, which the
+/// other variants make much larger than these three fields.
+#[inline(always)]
+fn resolving_slots(vm: &Vm, function: ObjectId) -> Option<(ObjectId, u32, bool)> {
+    let index = slots_index(vm, function)?;
+    match vm.heap.native_slots.get_raw(index)? {
+        NativeSlots::Resolving {
+            promise,
+            uses,
+            rejects,
+        } => Some((*promise, *uses, *rejects)),
+        _ => None,
+    }
+}
+
 pub(super) fn slots_mut(vm: &mut Vm, function: ObjectId) -> Option<ArenaMutFixed<'_, NativeSlots>> {
     let index = slots_index(vm, function)?;
     vm.heap.native_slots.get_raw_mut_same_bytes(index)
@@ -60,32 +79,48 @@ pub(super) fn without_object(_vm: &mut Vm, _host: Host<'_>, _: Value, _: &[Value
     Err(err(ErrorKind::InternalError, "function has no state"))
 }
 
+/// Settles the promise of a resolving function, unless its pair was already used up.
+#[inline(always)]
+fn call_resolving(
+    vm: &mut Vm,
+    host: Host<'_>,
+    promise: ObjectId,
+    uses: u32,
+    rejects: bool,
+    value: Value,
+) -> R<Value> {
+    if !state::use_resolving_functions(vm, promise, uses) {
+        return Ok(Value::UNDEFINED);
+    }
+    if rejects {
+        state::reject_promise(vm, host, promise, value);
+    } else {
+        state::resolve_promise(vm, host, promise, value);
+    }
+    Ok(Value::UNDEFINED)
+}
+
 pub(crate) fn call(vm: &mut Vm, host: Host<'_>, function: ObjectId, args: &[Value]) -> R<Value> {
-    let Some(slots) = slots(vm, function) else {
-        return Err(err(ErrorKind::InternalError, "function has no state"));
-    };
+    let resolving = resolving_slots(vm, function);
     let value = arg(args, 0);
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(function));
         for &value in args {
             vm.root_temp(value);
         }
+        if let Some((promise, uses, rejects)) = resolving {
+            return call_resolving(vm, host, promise, uses, rejects, value);
+        }
+        let Some(slots) = slots(vm, function) else {
+            return Err(err(ErrorKind::InternalError, "function has no state"));
+        };
         match slots {
+            // A resolving function returned above, so this arm is only here for the match.
             NativeSlots::Resolving {
                 promise,
                 uses,
                 rejects,
-            } => {
-                if !state::use_resolving_functions(vm, promise, uses) {
-                    return Ok(Value::UNDEFINED);
-                }
-                if rejects {
-                    state::reject_promise(vm, host, promise, value);
-                } else {
-                    state::resolve_promise(vm, host, promise, value);
-                }
-                Ok(Value::UNDEFINED)
-            }
+            } => call_resolving(vm, host, promise, uses, rejects, value),
             NativeSlots::Executor { resolve, reject } => {
                 if !resolve.is_undefined() || !reject.is_undefined() {
                     let message = "Promise capability executor called twice";
@@ -106,8 +141,6 @@ pub(crate) fn call(vm: &mut Vm, host: Host<'_>, function: ObjectId, args: &[Valu
             } => {
                 let result = vm.call_value(on_finally, Value::UNDEFINED, &[], host)?;
                 vm.root_temp(result);
-                let promise = protocol::promise_resolve(vm, host, ctor, result)?;
-                vm.root_temp(promise);
                 let pass_on = alloc(
                     vm,
                     NativeSlots::Outcome {
@@ -117,6 +150,26 @@ pub(crate) fn call(vm: &mut Vm, host: Host<'_>, function: ObjectId, args: &[Valu
                     0,
                 );
                 vm.root_temp(pass_on);
+                // A result that is no object makes `PromiseResolve(C, result)` a fresh
+                // promise that is fulfilled at once, so subscribing to it is one job and
+                // nothing else has to be allocated.
+                if let Some(handler) = pass_on.as_object()
+                    && protocol::is_intrinsic_ctor(vm, ctor)
+                    && !result.is_object()
+                {
+                    let derived = state::new_promise(vm);
+                    let derived_value = Value::from_object(derived);
+                    vm.root_temp(derived_value);
+                    let reaction = Reaction::Handlers {
+                        on_fulfilled: Some(handler),
+                        on_rejected: None,
+                        target: ReactionTarget::Promise(derived),
+                    };
+                    enqueue(vm, host, Job::react(reaction, Ok(result)));
+                    return Ok(derived_value);
+                }
+                let promise = protocol::promise_resolve(vm, host, ctor, result)?;
+                vm.root_temp(promise);
                 protocol::invoke_then(vm, host, promise, &[pass_on])
             }
             NativeSlots::Outcome { value, throws } => {
