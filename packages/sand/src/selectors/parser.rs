@@ -1080,7 +1080,6 @@ fn collect_features(ops: &[SelectorOp], features: &mut InvalidationFeatures) {
     for op in ops {
         match op {
             SelectorOp::Id(id) => features.ids.push(id.clone()),
-            SelectorOp::Class(class) => features.classes.push(class.clone()),
             SelectorOp::Attr(attr) => features.attrs.push(attr.name.clone()),
             SelectorOp::Pseudo(PseudoClass::State(state)) => {
                 features.states = features.states.union(*state);

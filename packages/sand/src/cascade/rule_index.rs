@@ -214,6 +214,13 @@ pub struct AttrPredicate {
 
 const MAX_STRUCTURAL_PAIRS: usize = 8;
 
+#[derive(Clone, Copy)]
+enum StructuralKey {
+    Id(AtomId),
+    Class(AtomId),
+    Tag(AtomId),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StructuralCond {
     pub unconditional: bool,
@@ -266,6 +273,11 @@ pub struct RuleIndex {
     pub ancestor_classes: FxHashSet<AtomId>,
     pub ancestor_tags: FxHashSet<AtomId>,
     pub has_ancestor_attr_or_state: bool,
+    pub structural_parent_classes: FxHashSet<AtomId>,
+    pub structural_parent_ids: FxHashSet<AtomId>,
+    pub structural_parent_tags: FxHashSet<AtomId>,
+    pub has_structural_parent_exact: bool,
+    pub has_non_rightmost_structural: bool,
     pub structural_ancestor_classes: FxHashSet<AtomId>,
     pub structural_ancestor_ids: FxHashSet<AtomId>,
     pub structural_ancestor_tags: FxHashSet<AtomId>,
@@ -279,6 +291,7 @@ pub struct RuleIndex {
     pub has_scope_rules: bool,
     pub has_container_rules: bool,
     pub has_pseudo_rules: bool,
+    pub pseudo_has_content: [bool; 3],
 }
 
 impl RuleIndex {
@@ -399,6 +412,24 @@ impl RuleIndex {
         self.atoms
             .get(class)
             .is_some_and(|atom| self.structural_ancestor_classes.contains(&atom))
+    }
+
+    pub fn is_structural_parent_tag(&self, tag: &str) -> bool {
+        self.atoms
+            .get_ascii_lower(tag)
+            .is_some_and(|atom| self.structural_parent_tags.contains(&atom))
+    }
+
+    pub fn is_structural_parent_id(&self, id: &str) -> bool {
+        self.atoms
+            .get(id)
+            .is_some_and(|atom| self.structural_parent_ids.contains(&atom))
+    }
+
+    pub fn is_structural_parent_class(&self, cls: &str) -> bool {
+        self.atoms
+            .get(cls)
+            .is_some_and(|atom| self.structural_parent_classes.contains(&atom))
     }
 
     /// Whether any indexed selector references the id `id`.
@@ -1265,7 +1296,9 @@ impl<M: MediaEnv> Builder<'_, M> {
 
     fn bucket(&mut self, rule: IndexedRule) {
         let idx = self.index.rules.len() as u32;
-        self.index.feature_set.collect_selector(&rule.selector);
+        if self.presence.is_none() {
+            self.index.feature_set.collect_selector(&rule.selector);
+        }
         let features = &rule.selector.features;
         let has_attrs = !features.attrs.is_empty();
         self.index.has_structural_rules |= features.uses_structural || features.uses_has;
@@ -1294,6 +1327,9 @@ impl<M: MediaEnv> Builder<'_, M> {
             Some(PseudoElement::Marker) => Some(2),
             _ => None,
         };
+        if let Some(slot) = pseudo_slot.filter(|_| rule.has_content_decl) {
+            self.index.pseudo_has_content[slot] = true;
+        }
         let ancestor_mask = rule.selector.ancestor_hash_mask;
         let presence = self.presence;
         let root_only =
@@ -1347,7 +1383,15 @@ impl<M: MediaEnv> Builder<'_, M> {
             };
             let ancestors = ops.get(index..).unwrap_or(&[]);
             let mask = compound_ancestor_mask(ancestors);
-            self.classify_compound(&ops[start..index], next_sib, mask, sibling_mask, ancestors);
+            let is_non_rightmost = start > 0;
+            self.classify_compound(
+                &ops[start..index],
+                next_sib,
+                is_non_rightmost,
+                mask,
+                sibling_mask,
+                ancestors,
+            );
             if index < ops.len() {
                 index += 1;
             }
@@ -1358,6 +1402,7 @@ impl<M: MediaEnv> Builder<'_, M> {
         &mut self,
         compound: &[SelectorOp],
         touches_sib: bool,
+        is_non_rightmost: bool,
         ancestor_hash_mask: [u64; 2],
         sibling_mask: [u64; 2],
         ancestors: &[SelectorOp],
@@ -1380,6 +1425,9 @@ impl<M: MediaEnv> Builder<'_, M> {
                 _ => {}
             }
             scoped |= has_direct_scope(op);
+        }
+        if is_non_rightmost && hard {
+            self.index.has_non_rightmost_structural = true;
         }
         if !pos_only && !hard {
             return;
@@ -1492,41 +1540,92 @@ impl<M: MediaEnv> Builder<'_, M> {
     }
 
     fn record_ancestor_key(&mut self, ops: &[SelectorOp]) -> bool {
-        let mut in_ancestors = false;
+        let Some(pos) = ops.iter().position(|op| {
+            matches!(
+                op,
+                SelectorOp::Combinator(Combinator::Child | Combinator::Descendant)
+            )
+        }) else {
+            return false;
+        };
+        let is_child = matches!(
+            ops.get(pos),
+            Some(SelectorOp::Combinator(Combinator::Child))
+        );
+        let parent = rightmost_compound(ops.get(pos + 1..).unwrap_or(&[]));
+        let parent_key = if is_child {
+            self.pick_structural_key(parent.iter())
+        } else {
+            None
+        };
+        if let Some(key) = parent_key {
+            self.insert_parent_key(key);
+            return true;
+        }
+        self.record_descendant_key(ops)
+    }
+
+    fn pick_structural_key<'a>(
+        &mut self,
+        ops: impl Iterator<Item = &'a SelectorOp>,
+    ) -> Option<StructuralKey> {
         let mut id = None;
-        let mut best_class: Option<(&str, u16)> = None;
+        let mut best_class: Option<(&'a str, u16)> = None;
         let mut tag = None;
         for op in ops {
             match op {
-                SelectorOp::Combinator(Combinator::Child | Combinator::Descendant) => {
-                    in_ancestors = true;
-                }
-                SelectorOp::Combinator(_) => in_ancestors = false,
-                SelectorOp::Id(value) if in_ancestors => id = id.or(Some(value.as_str())),
-                SelectorOp::Class(value) if in_ancestors => {
+                SelectorOp::Id(value) => id = id.or(Some(value.as_str())),
+                SelectorOp::Class(value) => {
                     let freq = self.presence.map_or(0, |p| p.class_frequency(value));
                     if best_class.is_none_or(|(_, best)| freq < best) {
                         best_class = Some((value.as_str(), freq));
                     }
                 }
-                SelectorOp::Tag { name, .. } if in_ancestors && !name.is_empty() => {
+                SelectorOp::Tag { name, .. } if !name.is_empty() => {
                     tag = tag.or(Some(name.as_str()));
                 }
                 _ => {}
             }
         }
         if let Some(id) = id {
-            let atom = self.atoms.intern(id);
-            self.index.structural_ancestor_ids.insert(atom);
-        } else if let Some((class, _)) = best_class {
-            let atom = self.atoms.intern(class);
-            self.index.structural_ancestor_classes.insert(atom);
-        } else if let Some(tag) = tag {
-            let atom = self.atoms.intern_ascii_lowercase(tag);
-            self.index.structural_ancestor_tags.insert(atom);
-        } else {
-            return false;
+            return Some(StructuralKey::Id(self.atoms.intern(id)));
         }
+        if let Some((class, _)) = best_class {
+            return Some(StructuralKey::Class(self.atoms.intern(class)));
+        }
+        tag.map(|tag| StructuralKey::Tag(self.atoms.intern_ascii_lowercase(tag)))
+    }
+
+    fn insert_parent_key(&mut self, key: StructuralKey) {
+        match key {
+            StructuralKey::Id(atom) => self.index.structural_parent_ids.insert(atom),
+            StructuralKey::Class(atom) => self.index.structural_parent_classes.insert(atom),
+            StructuralKey::Tag(atom) => self.index.structural_parent_tags.insert(atom),
+        };
+        self.index.has_structural_parent_exact = true;
+    }
+
+    fn record_descendant_key(&mut self, ops: &[SelectorOp]) -> bool {
+        let mut in_ancestors = false;
+        let iter = ops.iter().filter(|op| match op {
+            SelectorOp::Combinator(Combinator::Child | Combinator::Descendant) => {
+                in_ancestors = true;
+                false
+            }
+            SelectorOp::Combinator(_) => {
+                in_ancestors = false;
+                false
+            }
+            _ => in_ancestors,
+        });
+        let Some(key) = self.pick_structural_key(iter) else {
+            return false;
+        };
+        match key {
+            StructuralKey::Id(atom) => self.index.structural_ancestor_ids.insert(atom),
+            StructuralKey::Class(atom) => self.index.structural_ancestor_classes.insert(atom),
+            StructuralKey::Tag(atom) => self.index.structural_ancestor_tags.insert(atom),
+        };
         self.index.has_structural_ancestor_exact = true;
         true
     }
@@ -2139,6 +2238,28 @@ mod tests {
         assert!(!index.is_structural_ancestor_class("missing"));
         assert!(index.is_structural_ancestor_id("wrap"));
         assert!(index.structural_ancestor_masks.is_empty());
+    }
+
+    #[test]
+    fn structural_parent_keys_are_direct_child_only() {
+        let css = ".space-y-4 > :not([hidden]) ~ :not([hidden]) { color: red } \
+                   .anc :nth-child(2) { color: blue }";
+        let index = index_for(css);
+        assert!(index.has_structural_parent_exact);
+        assert!(index.is_structural_parent_class("space-y-4"));
+        assert!(!index.is_structural_parent_class("anc"));
+        assert!(!index.is_structural_parent_class("missing"));
+        assert!(index.has_structural_ancestor_exact);
+        assert!(index.is_structural_ancestor_class("anc"));
+        assert!(!index.is_structural_ancestor_class("space-y-4"));
+    }
+
+    #[test]
+    fn non_rightmost_structural_is_tracked() {
+        let rightmost = index_for(".anc :nth-child(2) { color: red }");
+        assert!(!rightmost.has_non_rightmost_structural);
+        let nested = index_for(".anc:nth-child(2) ~ .panel { color: red }");
+        assert!(nested.has_non_rightmost_structural);
     }
 
     #[test]

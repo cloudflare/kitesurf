@@ -24,6 +24,38 @@ fn contains_var_call(s: &str) -> bool {
     })
 }
 
+/// Borrow the value of a lone `var(--name)` with no fallback or nested call.
+/// Returns `None` for anything the full expander must handle.
+pub fn try_borrow_simple_var<'a, F>(input: &str, lookup: F) -> Option<&'a str>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    let trimmed = input.trim_ascii();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 5 || bytes[bytes.len() - 1] != b')' {
+        return None;
+    }
+    if !bytes.get(..4)?.eq_ignore_ascii_case(b"var(") {
+        return None;
+    }
+    let inner = trimmed.get(4..trimmed.len() - 1)?;
+    if inner.bytes().any(|b| matches!(b, b'(' | b')' | b',')) {
+        return None;
+    }
+    let name = inner.trim_ascii();
+    if name.len() <= 2 || !name.starts_with("--") {
+        return None;
+    }
+    if name.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let val = lookup(name)?;
+    if contains_var_call(val) {
+        return None;
+    }
+    Some(val)
+}
+
 /// Substitute every var() call in input using lookup for custom property values.
 pub fn substitute_vars<'a, F>(
     input: &str,
@@ -405,6 +437,29 @@ mod tests {
         assert_eq!(deep, Err(VarError::BudgetExceeded));
         let bad = substitute_vars("var(nope)", &lookup, &StyleLimits::default());
         assert_eq!(bad, Err(VarError::Malformed));
+    }
+
+    #[test]
+    fn borrows_simple_var_without_allocation() {
+        let expected: &'static str = "10px";
+        let map = lookup_of(&[
+            ("--x", expected),
+            ("--nested", "var(--x)"),
+            ("--env", "env(safe-area-inset-top)"),
+        ]);
+        let lookup = |name: &str| map.get(name).copied();
+        let borrowed = try_borrow_simple_var("var(--x)", lookup);
+        assert!(borrowed.is_some_and(|value| std::ptr::eq(value, expected)));
+        assert_eq!(try_borrow_simple_var("  VAR( --x ) ", lookup), Some("10px"));
+        assert_eq!(try_borrow_simple_var("var(--missing)", lookup), None);
+        assert_eq!(try_borrow_simple_var("var(--x, red)", lookup), None);
+        assert_eq!(try_borrow_simple_var("var(--nested)", lookup), None);
+        assert_eq!(try_borrow_simple_var("var(--env)", lookup), None);
+        assert_eq!(try_borrow_simple_var("var()", lookup), None);
+        assert_eq!(try_borrow_simple_var("var(--)", lookup), None);
+        assert_eq!(try_borrow_simple_var("var(-- x)", lookup), None);
+        assert_eq!(try_borrow_simple_var("var(--x) solid", lookup), None);
+        assert_eq!(try_borrow_simple_var("1px", lookup), None);
     }
 
     #[test]

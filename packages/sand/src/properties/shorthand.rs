@@ -453,6 +453,8 @@ fn box_sides(tokens: &[&str], props: [PropertyId; 4], out: &mut Vec<ExpandedDecl
     Some(())
 }
 
+#[cold]
+#[inline(never)]
 fn expand_radius(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     const CORNERS: [PropertyId; 4] = [
         BorderTopLeftRadius,
@@ -544,6 +546,8 @@ fn classify_border<'a>(
     Some((width, style, color))
 }
 
+#[cold]
+#[inline(never)]
 fn expand_border_all(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let (width, style, color) = classify_border(tokens)?;
     let (width, style, color) = (
@@ -565,6 +569,8 @@ fn expand_border_all(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()>
     Some(())
 }
 
+#[cold]
+#[inline(never)]
 fn expand_border_sides(
     tokens: &[&str],
     sides: &[PropertyId],
@@ -584,6 +590,8 @@ fn expand_border_sides(
     Some(())
 }
 
+#[cold]
+#[inline(never)]
 fn expand_border_side(
     tokens: &[&str],
     props: [PropertyId; 3],
@@ -605,6 +613,8 @@ fn is_image_token(tok: &str) -> bool {
         || contains_ignore_ascii_case(tok, b"gradient(")
 }
 
+#[cold]
+#[inline(never)]
 fn expand_background(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let color = tokens.iter().find(|t| is_color_token(t)).copied();
     let image = tokens.iter().find(|t| is_image_token(t)).copied();
@@ -615,6 +625,8 @@ fn expand_background(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()>
     Some(())
 }
 
+#[cold]
+#[inline(never)]
 fn split_slash_parts(tokens: &[&str]) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     for group in tokens.split(|tok| *tok == "/") {
@@ -651,6 +663,8 @@ fn fill_or_auto(part: Option<&String>, fallback: &str) -> String {
     value.to_owned()
 }
 
+#[cold]
+#[inline(never)]
 fn expand_grid_line(
     tokens: &[&str],
     props: [PropertyId; 2],
@@ -667,6 +681,8 @@ fn expand_grid_line(
     Some(())
 }
 
+#[cold]
+#[inline(never)]
 fn expand_grid_area(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let parts = split_slash_parts(tokens)?;
     if parts.len() > 4 {
@@ -685,12 +701,16 @@ fn expand_grid_area(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> 
 }
 
 /// Expand `grid-template` into area, row, and column declarations.
+#[cold]
+#[inline(never)]
 pub fn expand_grid_template(raw_value: &str, limits: &StyleLimits) -> Option<Vec<ExpandedDecl>> {
     let mut out = Vec::with_capacity(3);
     expand_grid_template_into(raw_value, limits, &mut out)?;
     Some(out)
 }
 
+#[cold]
+#[inline(never)]
 fn expand_grid_template_into(
     raw_value: &str,
     limits: &StyleLimits,
@@ -729,6 +749,8 @@ fn contains_auto_flow(tokens: &[&str]) -> bool {
 }
 
 /// Expand `grid` into template and auto-flow declarations.
+#[cold]
+#[inline(never)]
 fn expand_grid(raw_value: &str, limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let raw = raw_value.trim_ascii();
     if raw.is_empty() {
@@ -752,6 +774,8 @@ fn expand_grid(raw_value: &str, limits: &StyleLimits, out: &mut Vec<ExpandedDecl
     expand_grid_auto_flow(&tokens, out)
 }
 
+#[cold]
+#[inline(never)]
 fn grid_decls(
     areas: &str,
     rows: &str,
@@ -772,6 +796,8 @@ fn grid_decls(
     out.extend(pairs.into_iter().map(|(p, v)| decl(p, v)));
 }
 
+#[cold]
+#[inline(never)]
 fn parse_auto_flow_side(tokens: &[&str], flow: &str) -> Option<(String, String)> {
     let (first, rest) = tokens.split_first()?;
     if !first.eq_ignore_ascii_case("auto-flow") {
@@ -819,6 +845,8 @@ fn expand_grid_auto_flow(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option
     Some(())
 }
 
+#[cold]
+#[inline(never)]
 fn grid_template_decls(
     areas: Option<&str>,
     rows: &str,
@@ -838,6 +866,8 @@ fn grid_template_decls(
     out.extend(props.into_iter().zip(values).map(|(p, v)| decl(p, v)));
 }
 
+#[cold]
+#[inline(never)]
 fn grid_template_rows(tokens: &[&str]) -> Option<(Option<String>, String)> {
     if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("none") {
         return Some((None, "none".to_owned()));
@@ -907,6 +937,8 @@ fn is_font_size(tok: &str) -> bool {
     keyword_in(tok, SIZES) || is_length_like(tok)
 }
 
+#[cold]
+#[inline(never)]
 fn expand_font(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let mut style = "normal";
     let mut weight = "normal";
@@ -956,6 +988,8 @@ fn flex_decls(grow: &str, shrink: &str, basis: &str, out: &mut Vec<ExpandedDecl>
     ]);
 }
 
+#[cold]
+#[inline(never)]
 fn expand_flex(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     if let [only] = tokens {
         if only.eq_ignore_ascii_case("none") {
@@ -991,6 +1025,8 @@ fn expand_flex(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     Some(())
 }
 
+#[cold]
+#[inline(never)]
 fn expand_flex_flow(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     const DIRECTIONS: &[&str] = &["row", "row-reverse", "column", "column-reverse"];
     const WRAPS: &[&str] = &["nowrap", "wrap", "wrap-reverse"];
@@ -1036,6 +1072,8 @@ fn expand_overflow(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     Some(())
 }
 
+#[cold]
+#[inline(never)]
 fn expand_place(
     tokens: &[&str],
     align: PropertyId,
@@ -1086,6 +1124,8 @@ fn expand_place_align(
     Some(())
 }
 
+#[cold]
+#[inline(never)]
 fn expand_text_decoration(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     const LINES: &[&str] = &["none", "underline", "overline", "line-through"];
     const STYLES: &[&str] = &["solid", "double", "dotted", "dashed", "wavy"];
@@ -1122,6 +1162,8 @@ fn expand_text_decoration(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Optio
     Some(())
 }
 
+#[cold]
+#[inline(never)]
 fn expand_list_style(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let mut style_type = None;
     let mut position = None;

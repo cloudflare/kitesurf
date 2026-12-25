@@ -250,6 +250,7 @@ struct MissFlags {
     equiv_shareable: bool,
     shareable: bool,
     has_hints: bool,
+    has_children: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -266,6 +267,7 @@ struct NodeClassScan {
     structural: bool,
     bloom: AncestorFilter,
     triggers_anc_structural: bool,
+    triggers_parent_structural: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -327,6 +329,7 @@ struct Frame {
     depth: u32,
     scope_undo_len: usize,
     anc_structural: bool,
+    parent_structural: bool,
     table_has_cellpadding: bool,
 }
 
@@ -349,12 +352,18 @@ impl Frame {
             depth,
             scope_undo_len,
             anc_structural,
+            parent_structural: false,
             table_has_cellpadding: false,
         }
     }
 
     fn with_cellpadding(mut self, table_has_cellpadding: bool) -> Self {
         self.table_has_cellpadding = table_has_cellpadding;
+        self
+    }
+
+    fn with_parent_structural(mut self, parent_structural: bool) -> Self {
+        self.parent_structural = parent_structural;
         self
     }
 }
@@ -424,7 +433,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
         } else {
             1024
         };
-        let equiv_cap = if node_count < 512 { 64 } else { 512 };
+        let equiv_cap = if node_count >= 4096 {
+            2048
+        } else if node_count >= 1024 {
+            1024
+        } else {
+            256
+        };
         let post_cap = match node_count {
             0..512 => 128,
             512..2048 => 512,
@@ -552,6 +567,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let mut lower = String::new();
         let mut table_has_cellpadding = false;
         let mut chain_structural = false;
+        let mut parent_structural = false;
         for (index, &node) in chain.iter().rev().enumerate() {
             let depth = index as u32 + 1;
             if dom.is_element(node) {
@@ -561,6 +577,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 }
                 let scan = self.scan_node_classes(node, filter, AncestorFilter::new(), false);
                 chain_structural |= scan.triggers_anc_structural;
+                if index + 1 == chain.len() {
+                    parent_structural = scan.triggers_parent_structural;
+                }
                 push_ancestor_keys(dom, node, &mut filter, &mut lower);
                 if is_table_element(dom, node) {
                     table_has_cellpadding = dom.attr_value(node, "cellpadding").is_some();
@@ -581,6 +600,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             depth: root_depth,
             scope_undo_len: 0,
             anc_structural,
+            parent_structural,
             table_has_cellpadding,
         }];
         self.visit_node(root, &mut stack, styles, root_pushed, AncestorFilter::new());
@@ -598,6 +618,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let Some(frame) = stack.last() else {
             return AncestorFilter::new();
         };
+        let parent_structural = frame.parent_structural;
         let (parent_style, parent_equiv, filter, depth, anc_structural, table_has_cellpadding) = (
             frame.parent_style,
             frame.parent_equiv,
@@ -643,15 +664,26 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 .is_some_and(|p| self.dom.is_element(p));
         let pos_bits = self.position_bits(node);
         let scoped = is_document_root || node_pushed_scope;
-        let equiv_shareable = self.is_shareable_inner(
-            node,
-            scoped,
-            anc_structural,
-            sib_bloom,
-            attr_scan.attr_key,
-            class_scan.structural,
-        );
-        let shareable = equiv_shareable && !attr_scan.has_hints;
+        let has_referenced_id = self
+            .dom
+            .id_str(node)
+            .is_some_and(|id| self.index.is_referenced_id(id, self.quirks));
+        let base_shareable = !scoped
+            && !self.index.has_unscoped_nth_or_sib
+            && !anc_structural
+            && !parent_structural
+            && !self.sib_structural(sib_bloom)
+            && attr_scan.attr_key.is_some()
+            && !has_referenced_id
+            && !class_scan.structural;
+        let shareable = base_shareable && !attr_scan.has_hints;
+        let equiv_shareable = base_shareable
+            || (!scoped
+                && !self.index.has_non_rightmost_structural
+                && attr_scan.attr_key.is_some()
+                && !has_referenced_id
+                && !class_scan.triggers_anc_structural
+                && !class_scan.triggers_parent_structural);
         let key = ShareKey {
             parent_equiv,
             parent_style,
@@ -669,13 +701,26 @@ impl<'a, D: DomView> Resolver<'a, D> {
         };
         let (style, child_equiv) = if let Some(entry) = hit {
             apply_shared_pseudos(styles, node, &entry, self.is_restyle);
-            (entry.style, entry.equiv_id)
+            let equiv = if first_child.is_some() && entry.equiv_id == 0 {
+                self.equiv_for(
+                    node,
+                    key.parent_equiv,
+                    entry.style,
+                    key.state,
+                    key.attr_hash,
+                    key.pos_bits,
+                )
+            } else {
+                entry.equiv_id
+            };
+            (entry.style, equiv)
         } else {
             let flags = MissFlags {
                 is_document_root,
                 equiv_shareable,
                 shareable,
                 has_hints: attr_scan.has_hints,
+                has_children: first_child.is_some(),
             };
             self.resolve_node_miss(node, styles, key, filter, flags)
         };
@@ -704,7 +749,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     undo_len,
                     child_anc_structural,
                 )
-                .with_cellpadding(child_table_has_cellpadding),
+                .with_cellpadding(child_table_has_cellpadding)
+                .with_parent_structural(class_scan.triggers_parent_structural),
             );
         }
         class_scan.bloom
@@ -737,7 +783,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             self.pseudo_cache.fill(None);
         }
         self.resolve_pseudo_styles(node, filter, style, styles, key.state);
-        let my_equiv = if flags.equiv_shareable {
+        let my_equiv = if !flags.has_children {
+            0
+        } else if flags.equiv_shareable {
             self.equiv_for(
                 node,
                 key.parent_equiv,
@@ -771,31 +819,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
         (style, my_equiv)
     }
 
-    fn is_shareable_inner(
-        &self,
-        node: NodeId,
-        scoped: bool,
-        anc_structural: bool,
-        sib_bloom: AncestorFilter,
-        attr_hash: Option<u64>,
-        structural: bool,
-    ) -> bool {
-        let sib_structural = !self.index.structural_sibling_masks.is_empty()
+    fn sib_structural(&self, sib_bloom: AncestorFilter) -> bool {
+        !self.index.structural_sibling_masks.is_empty()
             && self
                 .index
                 .structural_sibling_masks
                 .iter()
-                .any(|&mask| sib_bloom.matches_mask(mask));
-        !(scoped
-            || self.index.has_unscoped_nth_or_sib
-            || anc_structural
-            || sib_structural
-            || attr_hash.is_none()
-            || structural
-            || self
-                .dom
-                .id_str(node)
-                .is_some_and(|id| self.index.is_referenced_id(id, self.quirks)))
+                .any(|&mask| sib_bloom.matches_mask(mask))
     }
 
     fn ancestor_triggers_structural(&self, filter: AncestorFilter) -> bool {
@@ -818,7 +848,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let mut bloom = AncestorFilter::new();
         let mut structural = false;
         let mut triggers_anc_structural = false;
+        let mut triggers_parent_structural = false;
         let exact_anc = index.has_structural_ancestor_exact;
+        let exact_parent = index.has_structural_parent_exact;
         if let Some(tag) = dom.tag_name(node) {
             with_ascii_lower(tag, |lower| {
                 fingerprint = fnv_str_lower(lower);
@@ -831,12 +863,18 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 if exact_anc {
                     triggers_anc_structural = index.is_structural_ancestor_tag(lower);
                 }
+                if exact_parent {
+                    triggers_parent_structural = index.is_structural_parent_tag(lower);
+                }
             });
         }
         let id = dom.id_str(node);
         fingerprint = (fingerprint ^ u64::from(id.is_some())).wrapping_mul(0x0000_0100_0000_01B3);
         if exact_anc {
             triggers_anc_structural |= id.is_some_and(|id| index.is_structural_ancestor_id(id));
+        }
+        if exact_parent {
+            triggers_parent_structural |= id.is_some_and(|id| index.is_structural_parent_id(id));
         }
         if let Some(id) = id.filter(|_| build_bloom) {
             bloom.push_str(id);
@@ -855,6 +893,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             if exact_anc {
                 triggers_anc_structural |= index.is_structural_ancestor_class(class);
             }
+            if exact_parent {
+                triggers_parent_structural |= index.is_structural_parent_class(class);
+            }
             if build_bloom {
                 bloom.push_str(class);
             }
@@ -864,6 +905,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             structural,
             bloom,
             triggers_anc_structural,
+            triggers_parent_structural,
         }
     }
 
@@ -1342,8 +1384,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
         ];
         for (slot, pseudo) in pseudos.into_iter().enumerate() {
             let require_content = slot != 2 || !list_item;
-            let present =
-                self.gather_pseudo_candidates(slot, node, node_state, require_content, filter);
+            let present = (slot == 2 || self.index.pseudo_has_content[slot])
+                && self.gather_pseudo_candidates(slot, node, node_state, require_content, filter);
             if present {
                 self.resolve_pseudo_style(
                     node,

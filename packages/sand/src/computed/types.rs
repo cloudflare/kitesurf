@@ -515,6 +515,8 @@ pub struct EffectsStyle {
 // Inner effects lack Eq/Hash; compare fields and hash canonical float bits.
 #[allow(clippy::derivable_impls)]
 impl PartialEq for EffectsStyle {
+    #[cold]
+    #[inline(never)]
     fn eq(&self, other: &Self) -> bool {
         self.box_shadows == other.box_shadows
             && self.text_shadows == other.text_shadows
@@ -528,6 +530,8 @@ impl PartialEq for EffectsStyle {
 impl Eq for EffectsStyle {}
 
 impl Hash for EffectsStyle {
+    #[cold]
+    #[inline(never)]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.box_shadows.hash_field(state);
         self.text_shadows.hash_field(state);
@@ -680,6 +684,8 @@ style_struct! {
 }
 
 impl RareLayout {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn inherited_projection(self) -> Self {
         Self {
             letter_spacing: self.letter_spacing,

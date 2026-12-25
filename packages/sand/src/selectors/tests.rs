@@ -222,7 +222,7 @@ fn bloom_filter_rejects_missing_ancestor_keys() {
 fn features_and_limits() {
     let selector = compile("#main.box[data-x] p:hover:first-child");
     assert_eq!(selector.features.ids, vec!["main".to_owned()]);
-    assert_eq!(selector.features.classes, vec!["box".to_owned()]);
+    assert!(selector.features.classes.is_empty());
     assert_eq!(selector.features.attrs, vec!["data-x".to_owned()]);
     assert!(selector.features.states.contains(ElementState::HOVER));
     assert!(selector.features.uses_structural);

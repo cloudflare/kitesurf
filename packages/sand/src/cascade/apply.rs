@@ -29,6 +29,7 @@ use crate::properties::{
     expand_shorthand, lookup_shorthand, parse_css_wide, property_meta, resolve_logical_property,
     CssWideKeyword, ExpandedDecl, PropertyId,
 };
+use crate::values::var::try_borrow_simple_var;
 use crate::values::{substitute_vars, EvalContext};
 
 /// Concrete media and font metrics extracted once per cascade pass.
@@ -490,23 +491,74 @@ fn pending_expansion<'a, 'c>(
         .find(|entry| entry.property == decl.property)
 }
 
+enum ResolvedValue<'a> {
+    Borrowed(&'a str),
+    Inline([u8; 64], u8),
+    Owned(String),
+}
+
+impl ResolvedValue<'_> {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Inline(buf, len) => {
+                let slice = buf.get(..usize::from(*len)).unwrap_or(&[]);
+                std::str::from_utf8(slice).unwrap_or("")
+            }
+            Self::Owned(s) => s.as_str(),
+        }
+    }
+}
+
+impl std::ops::Deref for ResolvedValue<'_> {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+fn copy_or_own_str<'a>(value: &str) -> ResolvedValue<'a> {
+    let bytes = value.as_bytes();
+    if bytes.len() <= 64 {
+        let mut buf = [0u8; 64];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        return ResolvedValue::Inline(buf, bytes.len() as u8);
+    }
+    ResolvedValue::Owned(value.to_owned())
+}
+
 fn resolve_winner_value<'a>(
     decl: &WinnerDecl<'a>,
     state: &ApplyState,
     limits: &StyleLimits,
     pool: &StylePool,
     cache: &mut Option<ShorthandCache<'a>>,
-) -> Option<Cow<'a, str>> {
+) -> Option<ResolvedValue<'a>> {
     if decl.pending_shorthand.is_none() && matches!(decl.compiled, CompiledValue::RawNoVar) {
-        return Some(Cow::Borrowed(decl.value));
+        return Some(ResolvedValue::Borrowed(decl.value));
     }
     let custom_id = state.box_style.custom_props;
+    if decl.pending_shorthand.is_none() {
+        let lookup = |name: &str| {
+            let atom = pool.lookup_atom(name)?;
+            pool.get_custom_prop(custom_id, atom)
+        };
+        if let Some(borrowed) = try_borrow_simple_var(decl.value, lookup) {
+            return Some(copy_or_own_str(borrowed));
+        }
+    }
     if decl.pending_shorthand.is_some() {
         let entry = pending_expansion(decl, custom_id, limits, pool, cache)?;
         let resolved = resolve_var_or_unset(&entry.value, custom_id, limits, pool)?;
-        return Some(Cow::Owned(resolved.into_owned()));
+        return Some(ResolvedValue::Owned(resolved.into_owned()));
     }
-    resolve_var_or_unset(decl.value, custom_id, limits, pool)
+    let resolved = resolve_var_or_unset(decl.value, custom_id, limits, pool)?;
+    Some(match resolved {
+        Cow::Borrowed(s) => ResolvedValue::Borrowed(s),
+        Cow::Owned(s) => ResolvedValue::Owned(s),
+    })
 }
 
 fn rollback_ceiling(key: CascadeKey, wide: CssWideKeyword) -> (u8, u16) {

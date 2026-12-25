@@ -76,22 +76,18 @@ enum KeyKind {
     Attr,
 }
 
+#[derive(Default)]
 struct FeatureNames<'a> {
-    classes: &'a [String],
-    ids: &'a [String],
-    tags: Vec<String>,
-    attrs: &'a [String],
+    classes: Vec<&'a str>,
+    ids: Vec<&'a str>,
+    tags: Vec<&'a str>,
+    attrs: Vec<&'a str>,
 }
 
 impl RuleFeatureSet {
     pub fn collect_selector(&mut self, sel: &CompiledSelector) {
-        let mut names = FeatureNames {
-            classes: &sel.features.classes,
-            ids: &sel.features.ids,
-            attrs: &sel.features.attrs,
-            tags: Vec::new(),
-        };
-        collect_tag_names(&sel.ops, &mut names.tags);
+        let mut names = FeatureNames::default();
+        collect_selector_names(&sel.ops, &mut names);
         self.state_mask = self.state_mask.union(sel.features.states);
         self.has_structural |= sel.features.uses_structural;
         self.has_has |= sel.features.uses_has;
@@ -201,50 +197,55 @@ fn record_key(
     };
     set.scope = merge_scope(set.scope, scope);
     let skip_class = (kind == KeyKind::Class).then_some(key);
-    extend_unique(&mut set.classes, names.classes, skip_class);
+    extend_unique(&mut set.classes, &names.classes, skip_class);
     let skip_id = (kind == KeyKind::Id).then_some(key);
-    extend_unique(&mut set.ids, names.ids, skip_id);
+    extend_unique(&mut set.ids, &names.ids, skip_id);
     let skip_attr = (kind == KeyKind::Attr).then_some(key);
-    extend_unique(&mut set.attrs, names.attrs, skip_attr);
+    extend_unique(&mut set.attrs, &names.attrs, skip_attr);
     extend_unique(&mut set.tags, &names.tags, None);
 }
 
-fn extend_unique(target: &mut Vec<String>, source: &[String], skip: Option<&str>) {
-    for name in source {
-        if skip == Some(name.as_str()) || target.contains(name) {
+fn extend_unique(target: &mut Vec<String>, source: &[&str], skip: Option<&str>) {
+    for &name in source {
+        if skip == Some(name) || target.iter().any(|existing| existing.as_str() == name) {
             continue;
         }
-        target.push(name.clone());
+        target.push(name.to_owned());
     }
 }
 
-fn push_unique(out: &mut Vec<String>, name: &str) {
-    if !out.iter().any(|existing| existing.as_str() == name) {
-        out.push(name.to_owned());
+fn push_unique<'a>(out: &mut Vec<&'a str>, name: &'a str) {
+    if !out.contains(&name) {
+        out.push(name);
     }
 }
 
-fn collect_tag_names(ops: &[SelectorOp], out: &mut Vec<String>) {
+fn collect_selector_names<'a>(ops: &'a [SelectorOp], names: &mut FeatureNames<'a>) {
     for op in ops {
         match op {
-            SelectorOp::Tag { name, .. } if !name.is_empty() => push_unique(out, name),
+            SelectorOp::Class(name) => push_unique(&mut names.classes, name),
+            SelectorOp::Id(name) => push_unique(&mut names.ids, name),
+            SelectorOp::Attr(attr) => push_unique(&mut names.attrs, &attr.name),
+            SelectorOp::Tag { name, .. } if !name.is_empty() => {
+                push_unique(&mut names.tags, name);
+            }
             SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
-                collect_list_tags(list, out);
+                collect_list_names(list, names);
             }
             SelectorOp::Pseudo(PseudoClass::Nth { of: Some(list), .. }) => {
-                collect_list_tags(list, out);
+                collect_list_names(list, names);
             }
             SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
             | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
-                collect_list_tags(list, out);
+                collect_list_names(list, names);
             }
             _ => {}
         }
     }
 }
 
-fn collect_list_tags(list: &[CompiledSelector], out: &mut Vec<String>) {
+fn collect_list_names<'a>(list: &'a [CompiledSelector], names: &mut FeatureNames<'a>) {
     for selector in list {
-        collect_tag_names(&selector.ops, out);
+        collect_selector_names(&selector.ops, names);
     }
 }

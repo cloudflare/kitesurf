@@ -213,16 +213,30 @@ fn any_branch_may_match(raw: &str, presence: &DocPresence, depth: u8) -> bool {
     alive
 }
 
+fn is_supported_pseudo_element(name: &str) -> bool {
+    ["before", "after", "marker"]
+        .iter()
+        .any(|entry| name.eq_ignore_ascii_case(entry))
+}
+
 fn check_pseudo(raw: &str, start: usize, presence: &DocPresence, depth: u8) -> (bool, usize) {
     let bytes = raw.as_bytes();
     let double = bytes.get(start + 1) == Some(&b':');
     let ident_start = start + 1 + usize::from(double);
     let (ident_end, escaped) = scan_ident(bytes, ident_start);
+    let name = raw.get(ident_start..ident_end).unwrap_or("");
+    let element_alive = !double
+        || depth > 0
+        || escaped
+        || ident_end == ident_start
+        || is_supported_pseudo_element(name);
     if bytes.get(ident_end) == Some(&b'(') {
         let Some(end) = group_end(bytes, ident_end, b'(', b')') else {
-            return (true, bytes.len().max(start + 2));
+            return (element_alive, bytes.len().max(start + 2));
         };
-        let name = raw.get(ident_start..ident_end).unwrap_or("");
+        if !element_alive {
+            return (false, end.max(start + 2));
+        }
         let is_any = name.eq_ignore_ascii_case("is")
             || name.eq_ignore_ascii_case("where")
             || name.eq_ignore_ascii_case("has");
@@ -234,10 +248,12 @@ fn check_pseudo(raw: &str, start: usize, presence: &DocPresence, depth: u8) -> (
         }
         return (true, end.max(start + 2));
     }
+    if !element_alive {
+        return (false, ident_end.max(start + 1));
+    }
     if double || escaped || ident_end == ident_start {
         return (true, ident_end.max(start + 1));
     }
-    let name = raw.get(start + 1..ident_end).unwrap_or("");
     let ok = STATE_PSEUDOS
         .iter()
         .find(|(entry, _)| name.eq_ignore_ascii_case(entry))
@@ -434,5 +450,21 @@ mod tests {
         assert_eq!(status, FilteredSelector::Filtered);
         assert_eq!(out, r#"[data-role="a,b"]"#);
         assert!(!selector_text_may_match("svg|missing", &p));
+    }
+
+    #[test]
+    fn drops_unsupported_pseudo_elements() {
+        let p = presence_with_class("li", "foo", ElementState::HOVER);
+        let status = |raw: &str| {
+            let mut out = String::new();
+            filter_selector_list_text(raw, &p, &mut out)
+        };
+        let dead = ["input::placeholder", "::-webkit-scrollbar", "::selection"];
+        assert!(dead.iter().all(|raw| status(raw) == FilteredSelector::Dead));
+        let alive = [".foo::before", ".foo::after", "li::marker"];
+        assert!(alive
+            .iter()
+            .all(|raw| status(raw) == FilteredSelector::AllAlive));
+        assert!(selector_text_may_match(":not(::placeholder)", &p));
     }
 }
