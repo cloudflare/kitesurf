@@ -143,15 +143,16 @@ fn next_special(slice: &[u8]) -> Option<(usize, u8)> {
     None
 }
 
+/// Finds the `{` or `;` that ends a prelude. `in_block` also stops at the `}` of the parent block.
 #[inline(never)]
-fn scan_statement(bytes: &[u8], mut i: usize, hi: usize) -> (usize, u8) {
+fn scan_statement(bytes: &[u8], mut i: usize, hi: usize, in_block: bool) -> (usize, u8) {
     while i < hi {
         let slice = bytes.get(i..hi).unwrap_or(&[]);
         let Some((off, b)) = next_special(slice) else {
             break;
         };
         let pos = i + off;
-        if matches!(SPECIAL[b as usize], 1 | 3) {
+        if matches!(SPECIAL[b as usize], 1 | 3) || (in_block && b == b'}') {
             return (pos, b);
         }
         i = skip_nested(bytes, pos, hi).unwrap_or(pos + 1);
@@ -160,8 +161,7 @@ fn scan_statement(bytes: &[u8], mut i: usize, hi: usize) -> (usize, u8) {
 }
 
 #[inline(never)]
-fn scan_block_has_nested_brace(bytes: &[u8], open: usize, hi: usize) -> (usize, bool) {
-    let mut i = open + 1;
+fn scan_block_has_nested_brace(bytes: &[u8], mut i: usize, hi: usize) -> (usize, bool) {
     let mut depth = 1u32;
     let mut has_inner = false;
     while i < hi {
@@ -246,22 +246,22 @@ struct Scanner<'a> {
 }
 
 impl Scanner<'_> {
-    fn scan_list(&mut self, lo: usize, hi: usize, out: &mut Vec<FastRule>) {
+    /// Scans the rules of a sheet or block and returns the block's closing brace, or `hi`.
+    fn scan_list(&mut self, lo: usize, hi: usize, out: &mut Vec<FastRule>) -> usize {
+        let in_block = self.depth > 0;
         if self.depth >= self.limits.max_nesting_depth {
-            return;
+            return scan_block_has_nested_brace(self.bytes, lo, hi).0;
         }
-        let capacity = if self.depth == 0 {
-            (hi.saturating_sub(lo) / 64).min(4096)
-        } else {
-            (hi.saturating_sub(lo) / 64).min(512)
-        };
-        out.reserve(capacity);
+        if !in_block {
+            out.reserve((hi.saturating_sub(lo) / 64).min(4096));
+        }
         self.depth += 1;
         let mut pos = lo;
         while pos < hi && self.emitted < self.limits.max_tokens {
             pos = skip_trivia(self.bytes, pos, hi);
-            if pos >= hi {
-                break;
+            if pos >= hi || (in_block && self.bytes.get(pos) == Some(&b'}')) {
+                self.depth -= 1;
+                return pos;
             }
             pos = if self.bytes.get(pos) == Some(&b'@') && starts_ident(self.bytes, pos + 1, hi) {
                 self.scan_at_rule(pos, hi, out)
@@ -270,16 +270,17 @@ impl Scanner<'_> {
             };
         }
         self.depth -= 1;
+        scan_block_has_nested_brace(self.bytes, pos, hi).0
     }
 
     #[inline(never)]
     fn scan_style_rule(&mut self, start: usize, hi: usize, out: &mut Vec<FastRule>) -> usize {
-        let (term, kind) = scan_statement(self.bytes, start, hi);
+        let (term, kind) = scan_statement(self.bytes, start, hi, self.depth > 1);
         if kind != b'{' {
-            return if kind == 0 { hi } else { term + 1 };
+            return if kind == b';' { term + 1 } else { term };
         }
         let selector = trim_span(self.bytes, start, term);
-        let (close, has_inner) = scan_block_has_nested_brace(self.bytes, term, hi);
+        let (close, has_inner) = scan_block_has_nested_brace(self.bytes, term + 1, hi);
         let next = (close + 1).min(hi);
         let full = Span::new(start as u32, next as u32);
         let decls = Span::new((term + 1) as u32, close as u32);
@@ -299,25 +300,26 @@ impl Scanner<'_> {
     fn scan_at_rule(&mut self, start: usize, hi: usize, out: &mut Vec<FastRule>) -> usize {
         let name_end = scan_ident(self.bytes, start + 1, hi);
         let name = Span::new((start + 1) as u32, name_end as u32);
-        let (term, kind) = scan_statement(self.bytes, name_end, hi);
+        let (term, kind) = scan_statement(self.bytes, name_end, hi, self.depth > 1);
         let prelude = trim_span(self.bytes, name_end, term);
         if kind != b'{' {
             self.emitted += 1;
             out.push(at_rule(name, prelude, None, Vec::new()));
-            return if kind == 0 { hi } else { term + 1 };
+            return if kind == b';' { term + 1 } else { term };
         }
         let name_str = name.slice(self.src);
         if !(self.keep_at)(name_str, prelude.slice(self.src)) {
-            let close = scan_block_has_nested_brace(self.bytes, term, hi).0;
+            let close = scan_block_has_nested_brace(self.bytes, term + 1, hi).0;
             return (close + 1).min(hi);
         }
-        let close = scan_block_has_nested_brace(self.bytes, term, hi).0;
-        let next = (close + 1).min(hi);
         let decl_body = DECL_AT.iter().any(|r| name_str.eq_ignore_ascii_case(r));
         let mut nested = Vec::new();
-        if !decl_body {
-            self.scan_list(term + 1, close, &mut nested);
-        }
+        let close = if decl_body {
+            scan_block_has_nested_brace(self.bytes, term + 1, hi).0
+        } else {
+            self.scan_list(term + 1, hi, &mut nested)
+        };
+        let next = (close + 1).min(hi);
         let block = Some(Span::new((term + 1) as u32, close as u32));
         self.emitted += 1;
         out.push(at_rule(name, prelude, block, nested));
