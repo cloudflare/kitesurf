@@ -207,12 +207,16 @@ impl LayoutEngine {
     ) {
         if self.boxes.root().is_none() {
             // The sweep owns the block tree and needs boxes only for the leaves it hands out.
-            if !keep_box_ids || !layout.leaf_boxes || layout.box_ids.is_empty() {
+            // A flipped auto set needs new leaf boxes so their styles skip the new contents.
+            if !keep_box_ids || !layout.leaf_boxes || layout.box_ids.is_empty() || self.auto_pending
+            {
                 self.boxes = BoxTree::new();
                 self.boxes.set_auto_skipped(self.auto_skipped.clone());
                 self.boxes.set_auto_sizes(self.auto_sizes.clone());
                 layout.box_ids.clear();
                 build_leaf_boxes(doc, text, styles, &mut self.boxes, &mut layout.box_ids);
+                self.auto_skipped_applied = self.auto_skipped.clone();
+                self.auto_pending = false;
             }
             layout.leaf_boxes = true;
         } else {
