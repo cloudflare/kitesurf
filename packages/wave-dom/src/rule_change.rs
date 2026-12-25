@@ -310,26 +310,28 @@ impl Document {
         let mut entries = self.author_stylesheets.iter();
         let index = entries.position(|entry| entry.owner == Some(node))?;
         let entry = &self.author_stylesheets[index];
-        let guard = self.shared_lock.read();
-        let contents = entry.sheet.contents.read_with(&guard);
         let base = source.base.as_ref();
-        let is_current = !entry.disabled && entry.media == source.media;
-        if !is_current || !self.parses_like(contents, base) {
-            return None;
-        }
-        let old = self.rule_texts(entry, &guard)?;
+        let (old_hashes, old_rules) = {
+            let guard = self.shared_lock.read();
+            let contents = entry.sheet.contents.read_with(&guard);
+            let is_current = !entry.disabled && entry.media == source.media;
+            if !is_current || !self.parses_like(contents, base) {
+                return None;
+            }
+            let old = self.rule_texts(entry, &guard)?;
+            (old.0.clone(), contents.rules(&guard).to_vec())
+        };
         let texts = split_rules(&source.css);
         let hashes: Vec<u64> = texts.iter().map(RuleText::hash).collect();
-        let kept = align(&old.0, &hashes);
+        let kept = align(&old_hashes, &hashes);
         let unknown = texts.iter().zip(&kept).filter(|(_, kept)| kept.is_none());
         let unknown: Vec<&str> = unknown.map(|(text, _)| text.css).collect();
         let new_css = unknown.join("\n");
         let (made, added_features, attr_references) =
-            self.parse_rules(&new_css, unknown.len(), base, &guard)?;
+            self.parse_rules(&new_css, unknown.len(), base)?;
 
-        let old_rules = contents.rules(&guard);
         let added = made.iter().flatten().cloned().collect();
-        let removed = removed_rules(old_rules, &kept);
+        let removed = removed_rules(&old_rules, &kept);
         let mut made = made.into_iter();
         let rules = kept.iter().map(|kept| match kept {
             Some(at) => Some(old_rules[*at].clone()),
@@ -356,13 +358,13 @@ impl Document {
         css: &str,
         count: usize,
         base: Option<&Url>,
-        guard: &SharedRwLockReadGuard,
     ) -> Option<(Vec<Option<CssRule>>, SelectorFeatures, AttrReferences)> {
         let (sheet, attr_references) = self.build_stylesheet(css, None, base);
-        let contents = sheet.contents.read_with(guard);
-        let made = rules_by_text(&split_rules(css), contents.rules(guard), guard)?;
+        let guard = self.shared_lock.read();
+        let contents = sheet.contents.read_with(&guard);
+        let made = rules_by_text(&split_rules(css), contents.rules(&guard), &guard)?;
         let is_usable = made.len() == count && self.parses_like(contents, base);
-        let rules = contents.rules(guard);
+        let rules = contents.rules(&guard);
         let made = made.iter().map(|at| at.map(|at| rules[at].clone()));
         is_usable.then(|| {
             (
