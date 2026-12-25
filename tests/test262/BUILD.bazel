@@ -1,3 +1,4 @@
+load("@aspect_rules_js//js:defs.bzl", "js_test")
 load("@rules_python//python:defs.bzl", "py_test")
 load(":defs.bzl", "test262_results")
 
@@ -24,6 +25,25 @@ py_test(
     args = ["--sample", "$(rootpath expectations.txt)", "$(rootpaths :quick_results)"],
     data = ["expectations.txt", ":quick_results"],
     main = "gate.py",
+    tags = ["manual"],
+)
+
+# Runs the 14 deep-source shapes in the built Wasm, where recursive frames match production.
+# Tagged manual like quick_gate so wildcard test runs do not trigger a fat-LTO Wasm build.
+js_test(
+    name = "nesting",
+    size = "small",
+    args = [
+        "$(rootpath //packages/wind-bench:pkg/wind_bench.js)",
+        "$(rootpath //packages/wind-bench:pkg/wind_bench_bg.wasm)",
+    ],
+    data = [
+        "//packages/engine/test/e2e:deep_source_shapes",
+        "//packages/wind-bench:pkg/wind_bench.js",
+        "//packages/wind-bench:pkg/wind_bench_bg.wasm",
+    ],
+    entry_point = "nesting.mjs",
+    node_options = ["--experimental-wasm-exnref"],
     tags = ["manual"],
 )
 
