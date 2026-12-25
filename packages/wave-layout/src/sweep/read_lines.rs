@@ -453,7 +453,7 @@ pub struct LineCache<'a> {
     text: RefCell<Option<TextContext>>,
     state: RefCell<CacheState>,
     maps: OnceCell<ParagraphMaps>,
-    transform: OnceCell<RecordTransform<'a>>,
+    transform: RecordTransform<'a>,
 }
 
 impl<'a> LineCache<'a> {
@@ -474,7 +474,7 @@ impl<'a> LineCache<'a> {
             text: RefCell::new(None),
             state: RefCell::new(CacheState::default()),
             maps: OnceCell::new(),
-            transform: OnceCell::new(),
+            transform: RecordTransform::new(view.doc, view, view.records, view.index),
         }
     }
 
@@ -737,9 +737,7 @@ impl<'a> LineCache<'a> {
     }
 
     fn transform(&self) -> &RecordTransform<'a> {
-        self.transform.get_or_init(|| {
-            RecordTransform::new(self.view.doc, self.view, self.view.records, self.view.index)
-        })
+        &self.transform
     }
 
     /// The record piece whose lines hold the node, when its paragraph has lines.

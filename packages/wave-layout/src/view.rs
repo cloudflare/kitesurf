@@ -21,7 +21,7 @@ use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::query::{self, RunText, ScrollState};
 use crate::sweep::read::{NodeIndex, ReadStyles, RecordChildren, RecordPiece, RecordView};
 use crate::sweep::read_lines::LinesRef;
-use crate::sweep::read_transform::RecordTransform;
+
 use crate::sweep::walk::Records;
 use crate::{BoxId, FragmentId, LayoutEngine};
 pub use crate::sweep::read_lines::LineCache;
@@ -39,7 +39,6 @@ pub struct RecordRead<'a> {
     pub(crate) index: &'a NodeIndex,
     pub(crate) line_cache: Option<LineCache<'a>>,
     pub(crate) borrowed_lines: OnceCell<Vec<OnceCell<Option<LinesRef>>>>,
-    pub(crate) transform: OnceCell<RecordTransform<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -458,7 +457,6 @@ impl LayoutEngine {
             index,
             line_cache,
             borrowed_lines: OnceCell::new(),
-            transform: OnceCell::new(),
         })
     }
 
