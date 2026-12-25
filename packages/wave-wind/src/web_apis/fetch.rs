@@ -7,9 +7,9 @@
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
-use wind::vm::Vm;
+use wind::vm::{Vm, get_element};
 
-use crate::state::{install_ctor, install_method, make_proto, with_state, with_state_mut};
+use crate::state::{PendingFetch, install_ctor, install_method, make_proto, with_state, with_state_mut};
 
 use super::helpers::{
     arg, arg_string, bool_val, define_hidden, define_hidden_str, define_prop, define_str_prop,
@@ -219,7 +219,7 @@ pub(super) fn status_text_for(status: u16) -> &'static str {
     }
 }
 
-pub(super) fn new_response_object(
+pub(crate) fn new_response_object(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     url: &str,
@@ -491,6 +491,91 @@ pub(super) fn install_response(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, ctor, "redirect", response_static_redirect);
 }
 
+const PENDING_PROMISE_JS: &str = "(function(){var resolve, reject; var promise = new Promise(function(res, rej){ resolve = res; reject = rej; }); return [promise, resolve, reject];})()";
+
+fn fetch_request_headers(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    input: Value,
+    init: Value,
+) -> Result<Vec<(String, String)>, JsError> {
+    let mut headers = Vec::new();
+    if let Some(input_id) = input.as_object() {
+        let is_req = get_hidden(vm, host, input_id, "__ks_req")
+            .map(|v| to_bool(vm, v))
+            .unwrap_or(false);
+        if is_req
+            && let Ok(h) = get_prop_named(vm, host, input, "headers")
+            && let Some(hid) = h.as_object()
+        {
+            headers = headers_entries(vm, host, hid)?;
+        }
+    }
+    if init.is_object()
+        && let Ok(h) = get_prop_named(vm, host, init, "headers")
+        && !h.is_undefined()
+    {
+        let headers_obj = headers_from_init(vm, host, h)?;
+        headers = headers_entries(vm, host, headers_obj)?;
+    }
+    Ok(headers)
+}
+
+fn fetch_request_body(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    input: Value,
+    init: Value,
+) -> Result<Vec<u8>, JsError> {
+    let mut body = Vec::new();
+    if let Some(input_id) = input.as_object() {
+        let is_req = get_hidden(vm, host, input_id, "__ks_req")
+            .map(|v| to_bool(vm, v))
+            .unwrap_or(false);
+        if is_req && let Ok(bytes_val) = get_hidden(vm, host, input_id, "__ks_body_bytes") {
+            body = js_array_to_bytes(vm, host, bytes_val)?;
+        }
+    }
+    if init.is_object()
+        && let Ok(b) = get_prop_named(vm, host, init, "body")
+        && !b.is_nullish()
+    {
+        body = body_to_bytes(vm, host, b)?;
+    }
+    Ok(body)
+}
+
+fn start_async_fetch(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    method: &str,
+    resolved: &str,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+) -> Result<Value, JsError> {
+    let triple = vm.eval_source(PENDING_PROMISE_JS, host)?;
+    vm.with_rooted([triple], |vm| {
+        let promise = get_element(vm, &mut *host, triple, Value::from_i32(0))?;
+        let resolve_fn = get_element(vm, &mut *host, triple, Value::from_i32(1))?;
+        let reject_fn = get_element(vm, &mut *host, triple, Value::from_i32(2))?;
+        with_state_mut(|s| {
+            s.next_fetch_id = s.next_fetch_id.wrapping_add(1).max(1);
+            let id = s.next_fetch_id;
+            s.pending_fetches.push(PendingFetch {
+                id,
+                url: resolved.to_owned(),
+                method: method.to_owned(),
+                headers,
+                body,
+                resolve_fn,
+                reject_fn,
+                emitted: false,
+            });
+        });
+        Ok(promise)
+    })
+}
+
 pub(super) fn fetch_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -537,6 +622,11 @@ pub(super) fn fetch_native(
             .unwrap_or_else(|| raw_url.clone())
     });
     let response = with_state_mut(|s| s.fetch_resource(&method, &resolved));
+    if response.is_none() && with_state(|s| s.async_fetch_enabled) {
+        let headers = fetch_request_headers(vm, host, input, init)?;
+        let body = fetch_request_body(vm, host, input, init)?;
+        return start_async_fetch(vm, host, &method, &resolved, headers, body);
+    }
     let (status, status_text, header_pairs, body) = match response {
         Some(resp) => {
             let mut headers = Vec::new();

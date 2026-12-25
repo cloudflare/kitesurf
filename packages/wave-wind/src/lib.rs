@@ -145,6 +145,10 @@ impl WaveWindEngine {
             s.timers = TimerQueue::default();
             s.strings.clear_interned_cache();
             s.console_logs.clear();
+            s.console_entries.clear();
+            s.cookie_writes.clear();
+            s.binding_calls.clear();
+            s.pending_fetches.clear();
             s.custom_elements.clear();
             s.pending_scripts.clear();
             s.pending_links.clear();
@@ -183,6 +187,8 @@ impl WaveWindEngine {
 
         // Collect and execute `<script>` tags in document order.
         if run_scripts {
+            self.install_bindings(&mut host);
+            self.run_init_scripts(&mut host);
             let script_nodes = self.collect_scripts();
             if !script_nodes.is_empty() {
                 dom_bindings::sync_named_properties(&mut self.realm.vm, &mut host);
@@ -383,6 +389,29 @@ impl WaveWindEngine {
             scripts_executed,
             console_logs: s.console_logs.len(),
             errors: s.errors.clone(),
+        }
+    }
+
+    fn install_bindings(&mut self, host: &mut WaveWindHost) {
+        let names = self.state.borrow().binding_names.clone();
+        if !names.is_empty() {
+            crate::cdp::install_binding_functions(&mut self.realm.vm, host, &self.state, &names);
+        }
+    }
+
+    fn run_init_scripts(&mut self, host: &mut WaveWindHost) {
+        let scripts = self.state.borrow().init_scripts.clone();
+        for (index, script) in scripts.iter().enumerate() {
+            let name = format!("<init-{index}>");
+            if let Err(err) = self.realm.vm.eval_source_named(host, script, Some(&name)) {
+                self.state
+                    .borrow_mut()
+                    .errors
+                    .push(format!("{name}: {err:?}"));
+            }
+        }
+        if !scripts.is_empty() {
+            let _ = web_apis::drain_timers_and_microtasks(&mut self.realm.vm, host, 64, false, 0.0);
         }
     }
 

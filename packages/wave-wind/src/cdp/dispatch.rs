@@ -72,6 +72,16 @@ pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_jso
         "Input.dispatchMouseEvent" => cdp_input_dispatch_mouse_event(engine, &params),
         "Input.dispatchKeyEvent" => cdp_input_dispatch_key_event(engine, &params),
         "Input.insertText" => input_insert_text(engine, &params),
+        "__ks.enableAsyncFetch"
+        | "__ks.deliverFetch"
+        | "__ks.drainHostEvents"
+        | "__ks.pumpTimers"
+        | "__ks.syncCookies"
+        | "__ks.webStorage"
+        | "__ks.installBindings"
+        | "__ks.setInitScripts" => {
+            super::host_bridge::dispatch_host_bridge(engine, method, &params)
+        }
         _ => return error_response(-32601, &format!("Method not found: {method}")),
     };
     match result {

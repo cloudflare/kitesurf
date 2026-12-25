@@ -7,6 +7,7 @@
 
 mod dispatch;
 mod dom;
+mod host_bridge;
 mod input;
 mod json;
 mod runtime;
@@ -14,3 +15,4 @@ mod runtime;
 mod tests;
 
 pub use dispatch::dispatch_cdp;
+pub(crate) use host_bridge::install_binding_functions;

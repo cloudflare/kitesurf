@@ -735,6 +735,11 @@ function getOrCreateWaveWindPageScript(args: {
   const startupInput = args.startupInput ?? {};
   const url = typeof startupInput.url === "string" ? startupInput.url : null;
   const pixelFree = startupInput.pixelFree === true;
+  const initScripts = (
+    Array.isArray(startupInput.scriptDescriptors) ? startupInput.scriptDescriptors : []
+  )
+    .filter((d) => d.injected && typeof d.body === "string")
+    .map((d) => d.body);
   const outboundProps = {
     ...localTraceParentProps(),
     pageOrigin: args.pageOrigin,
@@ -757,7 +762,12 @@ function getOrCreateWaveWindPageScript(args: {
       "worker.js": waveWindWorkerSource,
       "wave_wind.wasm": { wasm: waveWindWasmModule },
     },
-    env: { KS_ISOLATE_STAMP: args.isolateStamp },
+    env: {
+      KS_ISOLATE_STAMP: args.isolateStamp,
+      KS_INIT_SCRIPTS: initScripts.length > 0 ? JSON.stringify(initScripts) : "",
+      KS_USER_AGENT: typeof startupInput.userAgent === "string" ? startupInput.userAgent : "",
+      KS_REFERRER: typeof startupInput.referrer === "string" ? startupInput.referrer : "",
+    },
     globalOutbound: args.sandboxOutbound.loaded(outboundProps),
     tails: [
       cx.exports.PageScriptTail({

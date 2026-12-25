@@ -5,6 +5,7 @@
 //! CDP handler unit tests.
 
 use super::dispatch_cdp;
+use super::host_bridge::base64_encode;
 use super::json::{Json, json_obj, json_quote, parse_json};
 use crate::WaveWindEngine;
 
@@ -464,4 +465,309 @@ fn emulation_set_emulated_media_updates_document() {
         assert!(!state.page.doc.is_print_media());
         assert!(!state.page.doc.is_dark_color_scheme());
     }
+}
+
+#[test]
+fn async_fetch_drains_and_delivers_response() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    engine.load_page(
+        "https://example.test/",
+        "<!doctype html><html><body></body></html>",
+        &[],
+        false,
+        false,
+    );
+    let response = call(&mut engine, "__ks.enableAsyncFetch", r#"{"enabled":true}"#);
+    assert!(response.get("error").is_none());
+
+    let response = call(
+        &mut engine,
+        "Runtime.evaluate",
+        r#"{"expression":"window.__fetchResult='pending'; fetch('https://example.test/api/data', {method:'POST', headers:{'X-Test':'1'}, body:'hello'}).then(function(r){ return r.json(); }).then(function(d){ window.__fetchResult = d.value + ':' + d.n; }); 'started'"}"#,
+    );
+    assert!(response.get("error").is_none(), "evaluate failed");
+
+    let response = call(&mut engine, "__ks.drainHostEvents", "{}");
+    let result = result_of(&response);
+    let pending = match result.get("pendingFetches") {
+        Some(Json::Array(items)) => items.clone(),
+        other => panic!("unexpected pendingFetches: {other:?}"),
+    };
+    assert_eq!(pending.len(), 1);
+    let fetch = &pending[0];
+    let id = node_num(fetch, "id");
+    assert!(id >= 1.0);
+    assert_eq!(node_str(fetch, "url"), "https://example.test/api/data");
+    assert_eq!(node_str(fetch, "method"), "POST");
+    assert_eq!(node_str(fetch, "bodyBase64"), "aGVsbG8=");
+    let headers = match fetch.get("headers") {
+        Some(Json::Array(items)) => items.clone(),
+        other => panic!("unexpected headers: {other:?}"),
+    };
+    assert_eq!(
+        headers,
+        vec![Json::Array(vec![
+            Json::String("x-test".to_owned()),
+            Json::String("1".to_owned()),
+        ])]
+    );
+    assert_eq!(result.get("nextTimerMs"), Some(&Json::Null));
+
+    let response = call(&mut engine, "__ks.drainHostEvents", "{}");
+    match result_of(&response).get("pendingFetches") {
+        Some(Json::Array(items)) => assert!(items.is_empty(), "fetch re-emitted"),
+        other => panic!("unexpected pendingFetches: {other:?}"),
+    }
+
+    let body = base64_encode(br#"{"value":"ok","n":7}"#);
+    let deliver = json_obj(vec![
+        ("id", Json::Number(id)),
+        ("ok", Json::Bool(true)),
+        ("status", Json::Number(200.0)),
+        ("statusText", Json::String("OK".to_owned())),
+        (
+            "url",
+            Json::String("https://example.test/api/data".to_owned()),
+        ),
+        (
+            "headers",
+            Json::Array(vec![Json::Array(vec![
+                Json::String("content-type".to_owned()),
+                Json::String("application/json".to_owned()),
+            ])]),
+        ),
+        ("bodyBase64", Json::String(body)),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "__ks.deliverFetch", &deliver);
+    assert!(response.get("error").is_none());
+
+    let response = call(
+        &mut engine,
+        "Runtime.evaluate",
+        r#"{"expression":"window.__fetchResult","returnByValue":true}"#,
+    );
+    let remote = result_of(&response).get("result").expect("remote object");
+    assert_eq!(node_str(remote, "value"), "ok:7");
+}
+
+#[test]
+fn host_events_drain_console_cookie_and_bindings() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let response = call(
+        &mut engine,
+        "__ks.installBindings",
+        r#"{"names":["__hostBind"]}"#,
+    );
+    assert!(response.get("error").is_none());
+    engine.load_page(
+        "https://example.test/",
+        "<!doctype html><html><body></body></html>",
+        &[],
+        true,
+        false,
+    );
+    let response = call(
+        &mut engine,
+        "Runtime.evaluate",
+        r#"{"expression":"console.warn('careful', 42); console.log('plain'); document.cookie = 'a=1'; if (typeof __hostBind !== 'function') throw new Error('missing binding'); __hostBind('payload-1'); 'ok'","returnByValue":true}"#,
+    );
+    assert!(response.get("error").is_none(), "evaluate failed");
+
+    let response = call(&mut engine, "__ks.drainHostEvents", "{}");
+    let result = result_of(&response);
+    let console = match result.get("console") {
+        Some(Json::Array(items)) => items.clone(),
+        other => panic!("unexpected console: {other:?}"),
+    };
+    assert_eq!(console.len(), 2);
+    assert_eq!(node_str(&console[0], "level"), "warn");
+    assert_eq!(node_str(&console[0], "text"), "careful 42");
+    assert_eq!(node_str(&console[1], "level"), "log");
+    assert_eq!(node_str(&console[1], "text"), "plain");
+    assert_eq!(
+        result.get("cookieWrites"),
+        Some(&Json::Array(vec![Json::String("a=1".to_owned())]))
+    );
+    let bindings = match result.get("bindings") {
+        Some(Json::Array(items)) => items.clone(),
+        other => panic!("unexpected bindings: {other:?}"),
+    };
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(node_str(&bindings[0], "name"), "__hostBind");
+    assert_eq!(node_str(&bindings[0], "payload"), "payload-1");
+    assert!(
+        engine
+            .state
+            .borrow()
+            .console_logs
+            .contains(&"careful 42".to_owned())
+    );
+}
+
+#[test]
+fn host_web_storage_syncs_local_and_session_maps() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let seed = json_obj(vec![
+        ("area", Json::String("local".to_owned())),
+        ("op", Json::String("seed".to_owned())),
+        (
+            "entries",
+            Json::Array(vec![
+                Json::Array(vec![
+                    Json::String("a".to_owned()),
+                    Json::String("1".to_owned()),
+                ]),
+                Json::Array(vec![
+                    Json::String("b".to_owned()),
+                    Json::String("2".to_owned()),
+                ]),
+            ]),
+        ),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "__ks.webStorage", &seed);
+    assert_eq!(
+        result_of(&response).get("seq").and_then(Json::as_f64),
+        Some(0.0)
+    );
+    let response = call(
+        &mut engine,
+        "Runtime.evaluate",
+        r#"{"expression":"localStorage.getItem('a') + ',' + localStorage.getItem('b')","returnByValue":true}"#,
+    );
+    let remote = result_of(&response).get("result").expect("remote");
+    assert_eq!(node_str(remote, "value"), "1,2");
+
+    let set = json_obj(vec![
+        ("op", Json::String("set".to_owned())),
+        ("key", Json::String("c".to_owned())),
+        ("value", Json::String("3".to_owned())),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "__ks.webStorage", &set);
+    assert!(response.get("error").is_none());
+
+    let response = call(&mut engine, "__ks.webStorage", r#"{"op":"entries"}"#);
+    let entries = match result_of(&response).get("entries") {
+        Some(Json::Array(items)) => items.clone(),
+        other => panic!("unexpected entries: {other:?}"),
+    };
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        entries[2],
+        Json::Array(vec![
+            Json::String("c".to_owned()),
+            Json::String("3".to_owned()),
+        ])
+    );
+
+    let response = call(
+        &mut engine,
+        "__ks.webStorage",
+        r#"{"op":"remove","key":"b"}"#,
+    );
+    assert!(response.get("error").is_none());
+    let response = call(&mut engine, "__ks.webStorage", r#"{"op":"entries"}"#);
+    let entries = match result_of(&response).get("entries") {
+        Some(Json::Array(items)) => items.clone(),
+        other => panic!("unexpected entries: {other:?}"),
+    };
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries[0],
+        Json::Array(vec![
+            Json::String("a".to_owned()),
+            Json::String("1".to_owned()),
+        ])
+    );
+    assert_eq!(
+        entries[1],
+        Json::Array(vec![
+            Json::String("c".to_owned()),
+            Json::String("3".to_owned()),
+        ])
+    );
+
+    let response = call(&mut engine, "__ks.webStorage", r#"{"op":"clear"}"#);
+    assert!(response.get("error").is_none());
+    let response = call(&mut engine, "__ks.webStorage", r#"{"op":"entries"}"#);
+    match result_of(&response).get("entries") {
+        Some(Json::Array(items)) => assert!(items.is_empty()),
+        other => panic!("unexpected entries: {other:?}"),
+    }
+
+    let session = json_obj(vec![
+        ("area", Json::String("session".to_owned())),
+        ("op", Json::String("set".to_owned())),
+        ("key", Json::String("s".to_owned())),
+        ("value", Json::String("v".to_owned())),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "__ks.webStorage", &session);
+    assert!(response.get("error").is_none());
+    assert_eq!(
+        engine
+            .state
+            .borrow()
+            .session_storage
+            .get("s")
+            .map(String::as_str),
+        Some("v")
+    );
+    assert!(engine.state.borrow().local_storage.is_empty());
+}
+
+#[test]
+fn init_scripts_run_before_inline_scripts_on_load_page() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let params = json_obj(vec![
+        (
+            "scripts",
+            Json::Array(vec![Json::String(
+                "window.__order = (window.__order || '') + 'init;';".to_owned(),
+            )]),
+        ),
+        ("userAgent", Json::String("TestUA/1.0".to_owned())),
+        ("referrer", Json::String("https://ref.test/".to_owned())),
+    ])
+    .to_json_string();
+    let response = call(&mut engine, "__ks.setInitScripts", &params);
+    assert!(response.get("error").is_none());
+
+    let html = "<!doctype html><html><body><script>window.__order = (window.__order || '') + 'page;';</script></body></html>";
+    let metrics = engine.load_page("https://example.test/", html, &[], true, false);
+    assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+
+    let result = engine
+        .eval_js("window.__order + '|' + navigator.userAgent + '|' + document.referrer")
+        .expect("eval");
+    assert_eq!(result, "init;page;|TestUA/1.0|https://ref.test/");
+}
+
+#[test]
+fn pump_timers_fires_due_timeouts_without_advancing_far() {
+    let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+    let html = "<!doctype html><html><body><script>window.__fired = false; setTimeout(function(){ window.__fired = true; }, 5000);</script></body></html>";
+    let metrics = engine.load_page("https://example.test/", html, &[], true, false);
+    assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+
+    let response = call(&mut engine, "__ks.drainHostEvents", "{}");
+    let next = result_of(&response)
+        .get("nextTimerMs")
+        .and_then(Json::as_f64);
+    assert_eq!(next, Some(5000.0));
+
+    let response = call(&mut engine, "__ks.pumpTimers", r#"{"advanceMs":4999}"#);
+    let result = result_of(&response);
+    assert_eq!(result.get("fired").and_then(Json::as_f64), Some(0.0));
+    assert_eq!(result.get("nextTimerMs").and_then(Json::as_f64), Some(1.0));
+
+    let response = call(&mut engine, "__ks.pumpTimers", r#"{"advanceMs":1}"#);
+    let result = result_of(&response);
+    assert_eq!(result.get("fired").and_then(Json::as_f64), Some(1.0));
+    assert_eq!(result.get("nextTimerMs"), Some(&Json::Null));
+
+    let fired = engine.eval_js("window.__fired").expect("eval fired");
+    assert_eq!(fired, "true");
 }

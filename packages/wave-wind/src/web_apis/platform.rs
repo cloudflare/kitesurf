@@ -10,8 +10,8 @@ use wind::value::Value;
 use wind::vm::{Vm, get_element, get_property, set_element, set_property};
 
 use crate::state::{
-    install_ctor, install_data, install_method, make_js_array, make_proto, type_error, with_state,
-    with_state_mut,
+    WaveWindState, install_ctor, install_data, install_method, make_js_array, make_proto,
+    type_error, with_state, with_state_mut,
 };
 use crate::strings::with_js_str;
 
@@ -448,14 +448,35 @@ pub(super) fn format_console_args(
     out
 }
 
+const CONSOLE_LEVELS: [&str; 11] = [
+    "log",
+    "info",
+    "debug",
+    "warn",
+    "error",
+    "trace",
+    "group",
+    "groupCollapsed",
+    "table",
+    "dir",
+    "dirxml",
+];
+
+fn push_console(state: &mut WaveWindState, level: &str, line: String) {
+    state.console_logs.push(line.clone());
+    state.console_entries.push((level.to_owned(), line));
+}
+
 pub(super) fn console_record(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
+    magic: u16,
 ) -> Result<Value, JsError> {
+    let level = CONSOLE_LEVELS.get(magic as usize).copied().unwrap_or("log");
     let line = format_console_args(vm, host, args);
-    with_state_mut(|s| s.console_logs.push(line));
+    with_state_mut(|s| push_console(s, level, line));
     Ok(Value::UNDEFINED)
 }
 
@@ -483,7 +504,7 @@ pub(super) fn console_assert(
         } else {
             format!("Assertion failed: {detail}")
         };
-        with_state_mut(|s| s.console_logs.push(line));
+        with_state_mut(|s| push_console(s, "assert", line));
     }
     Ok(Value::UNDEFINED)
 }
@@ -517,7 +538,7 @@ pub(super) fn console_count(
         Value::from_i32(next),
         false,
     )?;
-    with_state_mut(|s| s.console_logs.push(format!("{label}: {next}")));
+    with_state_mut(|s| push_console(s, "count", format!("{label}: {next}")));
     Ok(Value::UNDEFINED)
 }
 
@@ -568,7 +589,7 @@ pub(super) fn console_time_end(
     };
     let now = with_state(|s| s.timers.now_ms);
     let elapsed = (now - start).max(0.0);
-    with_state_mut(|s| s.console_logs.push(format!("{label}: {elapsed:.3}ms")));
+    with_state_mut(|s| push_console(s, "timeEnd", format!("{label}: {elapsed:.3}ms")));
     Ok(Value::UNDEFINED)
 }
 
@@ -578,26 +599,19 @@ pub(super) fn console_clear(
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    with_state_mut(|s| s.console_logs.clear());
+    with_state_mut(|s| {
+        s.console_logs.clear();
+        s.console_entries.clear();
+    });
     Ok(Value::UNDEFINED)
 }
 
 pub(super) fn install_console_override(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let console = new_object_with_proto(vm, None);
-    for name in [
-        "log",
-        "info",
-        "debug",
-        "warn",
-        "error",
-        "trace",
-        "group",
-        "groupCollapsed",
-        "table",
-        "dir",
-        "dirxml",
-    ] {
-        install_method(vm, host, console, name, console_record);
+    for (index, name) in CONSOLE_LEVELS.iter().copied().enumerate() {
+        let atom = vm.intern(name);
+        let func = vm.register_magic_native(atom, console_record, index as u16);
+        install_data(vm, host, console, name, func, true, false, true);
     }
     install_method(vm, host, console, "groupEnd", console_group_end);
     install_method(vm, host, console, "assert", console_assert);

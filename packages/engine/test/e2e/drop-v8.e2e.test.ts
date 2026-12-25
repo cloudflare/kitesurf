@@ -135,3 +135,76 @@ test("KITESURF_DROP_V8 runs navigate, evaluate, DOM, input and screenshot", asyn
     await page.close();
   }
 }, 120_000);
+
+test("KITESURF_DROP_V8 supports console, bindings, initScripts, async fetch/timers, cookies and storage", async ({
+  browserFactory,
+}) => {
+  const browser = await browserFactory({ engine: env.ENGINE_DROP_V8 });
+  const page = await browser.newPage();
+  const cdp = await page.createCDPSession();
+  try {
+    const consoleEvents: Array<{ type: string; text: string }> = [];
+    page.on("console", (msg) => {
+      consoleEvents.push({ type: msg.type(), text: msg.text() });
+    });
+    const bindingEvents: Array<{ name: string; payload: string }> = [];
+    cdp.on("Runtime.bindingCalled", (e) => {
+      const ev = e as { name: string; payload: string };
+      bindingEvents.push({ name: ev.name, payload: ev.payload });
+    });
+    await cdp.send("Runtime.addBinding", { name: "ksBind" });
+    await page.evaluateOnNewDocument("window.__fromInit = 123;");
+
+    const body = "<script>window.__seenInit = window.__fromInit; ksBind('from-parse');</script>";
+    await page.goto(
+      `https://ks.invalid/__fixtures/policy-doc.html?body=${encodeURIComponent(body)}`,
+      { waitUntil: "load", timeout: 30_000 },
+    );
+    expect(await evaluate(cdp, "window.__seenInit")).toBe(123);
+    await expect
+      .poll(
+        () => bindingEvents.find((e) => e.name === "ksBind" && e.payload === "from-parse"),
+        { timeout: 5_000 },
+      )
+      .toBeTruthy();
+
+    await page.evaluate(`console.log("hello-drop-v8"); console.warn("warn-drop-v8"); null`);
+    await expect
+      .poll(
+        () => consoleEvents.find((e) => e.type === "log" && e.text === "hello-drop-v8"),
+        { timeout: 5_000 },
+      )
+      .toBeTruthy();
+    await expect
+      .poll(
+        () => consoleEvents.find((e) => e.type === "warn" && e.text === "warn-drop-v8"),
+        { timeout: 5_000 },
+      )
+      .toBeTruthy();
+
+    const fetchReply = await cdp.send("Runtime.evaluate", {
+      expression:
+        `(async () => { const res = await fetch("/__fixtures/echo-request.json");` +
+        ` const body = await res.json(); return res.status + ":" + body.method; })()`,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    expect(fetchReply.exceptionDetails).toBeFalsy();
+    expect(fetchReply.result.value).toBe("200:GET");
+
+    const timerReply = await cdp.send("Runtime.evaluate", {
+      expression: `new Promise((r) => setTimeout(() => r("tick"), 25))`,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    expect(timerReply.exceptionDetails).toBeFalsy();
+    expect(timerReply.result.value).toBe("tick");
+
+    await page.evaluate(`document.cookie = "k=v"; localStorage.setItem("ls", "42"); null`);
+    expect(await evaluate(cdp, "document.cookie")).toContain("k=v");
+    expect(await evaluate(cdp, 'localStorage.getItem("ls")')).toBe("42");
+  } finally {
+    await cdp.detach().catch(() => {});
+    await page.close();
+  }
+}, 120_000);

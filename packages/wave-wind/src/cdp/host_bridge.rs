@@ -1,0 +1,693 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Host bridge `__ks.*` commands: async fetch delivery, console/cookie/binding draining,
+//! virtual timer pumping, cookie sync, web storage sync, host bindings and init scripts.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use wind::error::JsError;
+use wind::heap::{ObjHeader, ObjectKind, SlabClass};
+use wind::host::HostHooks;
+use wind::value::{ObjectId, Value};
+use wind::vm::{Vm, get_property, is_callable};
+
+use crate::state::{
+    StateGuard, TimerEntry, WaveWindHost, WaveWindState, install_data, make_js_array, with_state,
+    with_state_mut,
+};
+use crate::strings::{intern_js_str, with_js_str};
+
+use super::dispatch::{opt_bool, opt_f64, opt_str, require_str};
+use super::json::{CdpError, CdpResult, Json, json_obj};
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(super) fn dispatch_host_bridge(
+    engine: &mut crate::WaveWindEngine,
+    method: &str,
+    params: &Json,
+) -> CdpResult {
+    match method {
+        "__ks.enableAsyncFetch" => cdp_enable_async_fetch(engine, params),
+        "__ks.deliverFetch" => cdp_deliver_fetch(engine, params),
+        "__ks.drainHostEvents" => cdp_drain_host_events(engine, params),
+        "__ks.pumpTimers" => cdp_pump_timers(engine, params),
+        "__ks.syncCookies" => cdp_sync_cookies(engine, params),
+        "__ks.webStorage" => cdp_web_storage(engine, params),
+        "__ks.installBindings" => cdp_install_bindings(engine, params),
+        "__ks.setInitScripts" => cdp_set_init_scripts(engine, params),
+        _ => Err(CdpError::new(-32601, format!("Method not found: {method}"))),
+    }
+}
+
+fn ok_true() -> CdpResult {
+    Ok(json_obj(vec![("ok", Json::Bool(true))]))
+}
+
+// ---------------------------------------------------------------------------
+// Base64
+// ---------------------------------------------------------------------------
+
+pub(super) fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(BASE64_ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(BASE64_ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64_ALPHABET[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64_ALPHABET[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn b64_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64_decode(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        if byte == b'=' || byte.is_ascii_whitespace() {
+            continue;
+        }
+        let Some(val) = b64_val(byte) else {
+            continue;
+        };
+        buffer = (buffer << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+fn json_pair(item: &Json) -> Option<(String, String)> {
+    let Json::Array(pair) = item else {
+        return None;
+    };
+    let key = pair.first()?.as_str()?.to_owned();
+    let value = pair.get(1)?.as_str()?.to_owned();
+    Some((key, value))
+}
+
+fn parse_pairs_param(value: Option<&Json>) -> Vec<(String, String)> {
+    match value {
+        Some(Json::Array(items)) => items.iter().filter_map(json_pair).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn json_pairs(pairs: &[(String, String)]) -> Json {
+    Json::Array(
+        pairs
+            .iter()
+            .map(|(key, value)| {
+                Json::Array(vec![Json::String(key.clone()), Json::String(value.clone())])
+            })
+            .collect(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Wind object helpers
+// ---------------------------------------------------------------------------
+
+fn global_value(vm: &mut Vm, name: &str) -> Value {
+    let atom = vm.intern(name);
+    vm.global_binding(atom)
+        .map(|binding| binding.value)
+        .unwrap_or(Value::UNDEFINED)
+}
+
+fn proto_of_global(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    ctor_name: &str,
+) -> Result<Option<ObjectId>, JsError> {
+    let ctor = global_value(vm, ctor_name);
+    if !ctor.is_object() {
+        return Ok(None);
+    }
+    let atom = vm.intern("prototype");
+    let proto = get_property(vm, host, ctor, atom)?;
+    Ok(proto.as_object())
+}
+
+fn new_object_with_proto(vm: &mut Vm, proto: Option<ObjectId>) -> ObjectId {
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.proto = proto.or(vm.intrinsics.object_proto);
+    vm.heap.alloc_object(SlabClass::Class2, header)
+}
+
+fn new_headers_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    pairs: &[(String, String)],
+) -> Result<ObjectId, JsError> {
+    let proto = proto_of_global(vm, host, "Headers")?;
+    let obj = new_object_with_proto(vm, proto);
+    let mut flat = Vec::with_capacity(pairs.len() * 2);
+    for (key, value) in pairs {
+        flat.push(intern_js_str(vm, key));
+        flat.push(intern_js_str(vm, value));
+    }
+    let array = make_js_array(vm, host, &flat, None);
+    install_data(vm, host, obj, "__ks_entries", array, true, false, true);
+    Ok(obj)
+}
+
+fn status_text_for(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "",
+    }
+}
+
+fn new_response_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    url: &str,
+    status: u16,
+    status_text: &str,
+    header_pairs: &[(String, String)],
+    body: &[u8],
+) -> Result<ObjectId, JsError> {
+    let proto = proto_of_global(vm, host, "Response")?;
+    let obj = new_object_with_proto(vm, proto);
+    let headers = new_headers_object(vm, host, header_pairs)?;
+    let ok = if (200..300).contains(&status) {
+        Value::TRUE
+    } else {
+        Value::FALSE
+    };
+    install_data(
+        vm,
+        host,
+        obj,
+        "status",
+        Value::from_u32(u32::from(status)),
+        true,
+        false,
+        true,
+    );
+    let status_text_val = intern_js_str(vm, status_text);
+    install_data(
+        vm,
+        host,
+        obj,
+        "statusText",
+        status_text_val,
+        true,
+        false,
+        true,
+    );
+    install_data(vm, host, obj, "ok", ok, true, false, true);
+    let url_val = intern_js_str(vm, url);
+    install_data(vm, host, obj, "url", url_val, true, false, true);
+    install_data(
+        vm,
+        host,
+        obj,
+        "headers",
+        Value::from_object(headers),
+        true,
+        false,
+        true,
+    );
+    install_data(vm, host, obj, "redirected", Value::FALSE, true, false, true);
+    let default_val = intern_js_str(vm, "default");
+    install_data(vm, host, obj, "type", default_val, true, false, true);
+    install_data(vm, host, obj, "bodyUsed", Value::FALSE, true, false, true);
+    let mut values = Vec::with_capacity(body.len());
+    for &byte in body {
+        values.push(Value::from_i32(i32::from(byte)));
+    }
+    let body_array = make_js_array(vm, host, &values, None);
+    install_data(
+        vm,
+        host,
+        obj,
+        "__ks_body_bytes",
+        body_array,
+        true,
+        false,
+        true,
+    );
+    Ok(obj)
+}
+
+fn make_type_error(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    message: &str,
+) -> Result<Value, JsError> {
+    let ctor = global_value(vm, "TypeError");
+    let msg = intern_js_str(vm, message);
+    if ctor.is_object() {
+        return vm.construct_value_with_target(host, ctor, &[msg], ctor);
+    }
+    Ok(msg)
+}
+
+// ---------------------------------------------------------------------------
+// Host bindings
+// ---------------------------------------------------------------------------
+
+pub(crate) fn install_binding_functions(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    state: &Rc<RefCell<WaveWindState>>,
+    names: &[String],
+) {
+    let Some(global) = vm.global_object else {
+        return;
+    };
+    for name in names {
+        let index = binding_index(state, name);
+        let Ok(magic) = u16::try_from(index) else {
+            continue;
+        };
+        let atom = vm.intern(name);
+        let func = vm.register_magic_native(atom, binding_invoke, magic);
+        install_data(vm, host, global, name, func, true, false, true);
+    }
+}
+
+fn binding_index(state: &Rc<RefCell<WaveWindState>>, name: &str) -> usize {
+    let mut s = state.borrow_mut();
+    if let Some(index) = s.binding_names.iter().position(|existing| existing == name) {
+        return index;
+    }
+    s.binding_names.push(name.to_owned());
+    s.binding_names.len() - 1
+}
+
+fn binding_invoke(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let Some(name) = with_state(|s| s.binding_names.get(magic as usize).cloned()) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let payload = stringify_value(vm, host, arg);
+    with_state_mut(|s| s.binding_calls.push((name, payload)));
+    Ok(Value::UNDEFINED)
+}
+
+fn stringify_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> String {
+    if value.is_string() || value.is_number() || value.is_bool() || value.is_nullish() {
+        return with_js_str(vm, value, |text| text.to_owned());
+    }
+    if value.is_object() {
+        let atom = vm.intern("toString");
+        if let Ok(func) = get_property(vm, host, value, atom)
+            && is_callable(vm, func)
+            && let Ok(result) = vm.call_value(func, value, &[], host)
+            && !result.is_object()
+        {
+            return with_js_str(vm, result, |text| text.to_owned());
+        }
+    }
+    let string_ctor = global_value(vm, "String");
+    if is_callable(vm, string_ctor)
+        && let Ok(result) = vm.call_value(string_ctor, Value::UNDEFINED, &[value], host)
+    {
+        return with_js_str(vm, result, |text| text.to_owned());
+    }
+    with_js_str(vm, value, |text| text.to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Timers and microtasks
+// ---------------------------------------------------------------------------
+
+fn next_timer_ms(state: &WaveWindState) -> Option<f64> {
+    let mut min_due: Option<f64> = None;
+    for entry in &state.timers.entries {
+        if entry.cancelled {
+            continue;
+        }
+        min_due = Some(match min_due {
+            Some(current) => current.min(entry.due_ms),
+            None => entry.due_ms,
+        });
+    }
+    min_due.map(|due| (due - state.timers.now_ms).max(0.0))
+}
+
+fn next_timer_json(state: &WaveWindState) -> Json {
+    match next_timer_ms(state) {
+        Some(ms) => Json::Number(ms),
+        None => Json::Null,
+    }
+}
+
+fn settle_host_jobs(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    if let Err(err) = wind::builtins::promise::drain_microtasks(vm, &mut *host, 256) {
+        with_state_mut(|s| s.errors.push(format!("{err:?}")));
+    }
+    crate::observers::flush_mutation_observers(vm, &mut *host);
+    crate::observers::flush_layout_observers(vm, &mut *host);
+}
+
+fn make_idle_deadline(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Value {
+    let obj = new_object_with_proto(vm, None);
+    install_data(vm, host, obj, "didTimeout", Value::FALSE, true, false, true);
+    Value::from_object(obj)
+}
+
+fn timer_call_args(entry: &TimerEntry, vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Vec<Value> {
+    if entry.interval_ms == Some(-1.0) {
+        return vec![make_idle_deadline(vm, host)];
+    }
+    let mut args = entry.args.clone();
+    if entry.is_raf && args.is_empty() {
+        let now = with_state(|s| s.timers.now_ms);
+        args.push(Value::from_number(now));
+    }
+    args
+}
+
+fn invoke_timer_callback(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    entry: &TimerEntry,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if is_callable(vm, entry.callback) {
+        let global = vm
+            .global_object
+            .map_or(Value::UNDEFINED, Value::from_object);
+        return vm.call_value(entry.callback, global, args, host);
+    }
+    if let Some(sid) = entry.callback.as_string() {
+        let source = vm.heap.strings.to_rust_string_lossy(sid);
+        return vm.eval_source(&source, host);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn fire_due_timers(vm: &mut Vm, host: &mut WaveWindHost, limit: usize) -> usize {
+    let mut fired = 0usize;
+    while fired < limit {
+        let _ = wind::builtins::promise::drain_microtasks(vm, &mut *host, 64);
+        crate::observers::flush_mutation_observers(vm, &mut *host);
+        let next = with_state_mut(|s| s.timers.pop_next(false, 0.0));
+        let Some(entry) = next else {
+            break;
+        };
+        if let Some(interval) = entry.interval_ms
+            && interval > 0.0
+        {
+            let due = with_state(|s| s.timers.now_ms) + interval;
+            with_state_mut(|s| {
+                s.timers.entries.push(TimerEntry {
+                    id: entry.id,
+                    due_ms: due,
+                    interval_ms: Some(interval),
+                    callback: entry.callback,
+                    args: entry.args.clone(),
+                    is_raf: false,
+                    cancelled: false,
+                });
+            });
+        }
+        let call_args = timer_call_args(&entry, vm, &mut *host);
+        let result = invoke_timer_callback(vm, &mut *host, &entry, &call_args);
+        if let Err(err) = result {
+            with_state_mut(|s| s.errors.push(format!("{err:?}")));
+        }
+        fired += 1;
+    }
+    settle_host_jobs(vm, &mut *host);
+    fired
+}
+
+// ---------------------------------------------------------------------------
+// `__ks.*` command handlers
+// ---------------------------------------------------------------------------
+
+fn cdp_enable_async_fetch(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
+    let enabled = params
+        .get("enabled")
+        .and_then(Json::as_bool)
+        .ok_or_else(|| CdpError::new(-32602, "Missing or invalid parameter: enabled"))?;
+    engine.state.borrow_mut().async_fetch_enabled = enabled;
+    ok_true()
+}
+
+fn cdp_deliver_fetch(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
+    let id = params
+        .get("id")
+        .and_then(Json::as_u32)
+        .ok_or_else(|| CdpError::new(-32602, "Missing or invalid parameter: id"))?;
+    let ok = opt_bool(params, "ok").unwrap_or(false);
+    let status = opt_f64(params, "status").unwrap_or(200.0).max(0.0) as u16;
+    let status_text = opt_str(params, "statusText")
+        .map(str::to_owned)
+        .unwrap_or_else(|| status_text_for(status).to_owned());
+    let url = opt_str(params, "url").unwrap_or("").to_owned();
+    let headers = parse_pairs_param(params.get("headers"));
+    let body = base64_decode(opt_str(params, "bodyBase64").unwrap_or(""));
+    let error_message = opt_str(params, "error")
+        .unwrap_or("TypeError: Failed to fetch")
+        .to_owned();
+    let pending = {
+        let mut s = engine.state.borrow_mut();
+        let index = s.pending_fetches.iter().position(|pf| pf.id == id);
+        index.map(|i| s.pending_fetches.remove(i))
+    };
+    let Some(pending) = pending else {
+        return ok_true();
+    };
+    let state = Rc::clone(&engine.state);
+    let mut host = WaveWindHost::new(Rc::clone(&state));
+    let _guard = StateGuard::enter(&state);
+    let vm = &mut engine.realm.vm;
+    let call_result = vm.with_rooted([pending.resolve_fn, pending.reject_fn], |vm| {
+        if ok {
+            let resp =
+                new_response_object(vm, &mut host, &url, status, &status_text, &headers, &body)?;
+            vm.call_value(
+                pending.resolve_fn,
+                Value::UNDEFINED,
+                &[Value::from_object(resp)],
+                &mut host,
+            )
+        } else {
+            let err = make_type_error(vm, &mut host, &error_message)?;
+            vm.call_value(pending.reject_fn, Value::UNDEFINED, &[err], &mut host)
+        }
+    });
+    if let Err(err) = call_result {
+        state.borrow_mut().errors.push(format!("{err:?}"));
+    }
+    settle_host_jobs(vm, &mut host);
+    ok_true()
+}
+
+fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> CdpResult {
+    let mut s = engine.state.borrow_mut();
+    let console = std::mem::take(&mut s.console_entries);
+    let cookie_writes = std::mem::take(&mut s.cookie_writes);
+    let bindings = std::mem::take(&mut s.binding_calls);
+    let mut pending_json = Vec::new();
+    for pending in &mut s.pending_fetches {
+        if pending.emitted {
+            continue;
+        }
+        pending.emitted = true;
+        pending_json.push(json_obj(vec![
+            ("id", Json::Number(f64::from(pending.id))),
+            ("url", Json::String(pending.url.clone())),
+            ("method", Json::String(pending.method.clone())),
+            ("headers", json_pairs(&pending.headers)),
+            ("bodyBase64", Json::String(base64_encode(&pending.body))),
+        ]));
+    }
+    let next_timer = next_timer_json(&s);
+    let console_json: Vec<Json> = console
+        .into_iter()
+        .map(|(level, text)| {
+            json_obj(vec![
+                ("level", Json::String(level)),
+                ("text", Json::String(text)),
+            ])
+        })
+        .collect();
+    let cookie_json: Vec<Json> = cookie_writes.into_iter().map(Json::String).collect();
+    let binding_json: Vec<Json> = bindings
+        .into_iter()
+        .map(|(name, payload)| {
+            json_obj(vec![
+                ("name", Json::String(name)),
+                ("payload", Json::String(payload)),
+            ])
+        })
+        .collect();
+    Ok(json_obj(vec![
+        ("console", Json::Array(console_json)),
+        ("cookieWrites", Json::Array(cookie_json)),
+        ("bindings", Json::Array(binding_json)),
+        ("pendingFetches", Json::Array(pending_json)),
+        ("nextTimerMs", next_timer),
+    ]))
+}
+
+fn cdp_pump_timers(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
+    let advance_ms = opt_f64(params, "advanceMs").unwrap_or(0.0);
+    {
+        let mut s = engine.state.borrow_mut();
+        s.timers.now_ms += advance_ms.max(0.0);
+    }
+    let state = Rc::clone(&engine.state);
+    let mut host = WaveWindHost::new(Rc::clone(&state));
+    let _guard = StateGuard::enter(&state);
+    let vm = &mut engine.realm.vm;
+    let fired = fire_due_timers(vm, &mut host, 64);
+    let next_timer = next_timer_json(&state.borrow());
+    Ok(json_obj(vec![
+        ("fired", Json::Number(fired as f64)),
+        ("nextTimerMs", next_timer),
+    ]))
+}
+
+fn cdp_sync_cookies(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
+    let cookies = require_str(params, "cookies")?.to_owned();
+    engine.state.borrow_mut().cookie = cookies;
+    ok_true()
+}
+
+fn cdp_web_storage(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
+    let area = opt_str(params, "area").unwrap_or("local");
+    let op = require_str(params, "op")?.to_owned();
+    let is_session = area == "session";
+    let entries = parse_pairs_param(params.get("entries"));
+    let mut s = engine.state.borrow_mut();
+    let map = if is_session {
+        &mut s.session_storage
+    } else {
+        &mut s.local_storage
+    };
+    match op.as_str() {
+        "seed" => {
+            map.clear();
+            for (key, value) in entries {
+                map.insert(key, value);
+            }
+        }
+        "entries" => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let pairs: Vec<(String, String)> = keys
+                .into_iter()
+                .map(|key| (key.clone(), map[key].clone()))
+                .collect();
+            return Ok(json_obj(vec![
+                ("seq", Json::Number(0.0)),
+                ("entries", json_pairs(&pairs)),
+            ]));
+        }
+        "set" => {
+            let key = require_str(params, "key")?.to_owned();
+            let value = opt_str(params, "value").unwrap_or("").to_owned();
+            map.insert(key, value);
+        }
+        "remove" => {
+            let key = require_str(params, "key")?;
+            map.remove(key);
+        }
+        "clear" => map.clear(),
+        "flush" => {}
+        _ => {
+            return Err(CdpError::new(
+                -32602,
+                format!("Unknown webStorage op: {op}"),
+            ));
+        }
+    }
+    Ok(json_obj(vec![("seq", Json::Number(0.0))]))
+}
+
+fn cdp_install_bindings(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
+    let names: Vec<String> = match params.get("names") {
+        Some(Json::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let state = Rc::clone(&engine.state);
+    let mut host = WaveWindHost::new(Rc::clone(&state));
+    let _guard = StateGuard::enter(&state);
+    let vm = &mut engine.realm.vm;
+    install_binding_functions(vm, &mut host, &state, &names);
+    ok_true()
+}
+
+fn cdp_set_init_scripts(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
+    let scripts: Vec<String> = match params.get("scripts") {
+        Some(Json::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let user_agent = opt_str(params, "userAgent").map(str::to_owned);
+    let referrer = opt_str(params, "referrer").map(str::to_owned);
+    let mut s = engine.state.borrow_mut();
+    s.init_scripts = scripts;
+    if let Some(ua) = user_agent {
+        s.user_agent = ua;
+    }
+    if let Some(refer) = referrer {
+        s.referrer = refer;
+    }
+    ok_true()
+}

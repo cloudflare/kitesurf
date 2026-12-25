@@ -627,6 +627,18 @@ pub struct FetchResponse {
     pub body: Vec<u8>,
 }
 
+/// One in-flight async `fetch()` waiting for the host to call `__ks.deliverFetch`.
+pub struct PendingFetch {
+    pub id: u32,
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub resolve_fn: Value,
+    pub reject_fn: Value,
+    pub emitted: bool,
+}
+
 /// Dynamic observer state owned by `observers.rs` (Mutation/Resize/IntersectionObserver).
 #[derive(Default)]
 pub struct ObserverRegistry {
@@ -740,6 +752,22 @@ pub struct WaveWindState {
     pub history_stack: Vec<(String, Value)>,
     pub history_index: usize,
     pub console_logs: Vec<String>,
+    /// Console messages with their level (`log`, `warn`, ...) for host event draining.
+    pub console_entries: Vec<(String, String)>,
+    /// `document.cookie = ...` writes recorded for host sync.
+    pub cookie_writes: Vec<String>,
+    /// Host binding calls `(name, payload)` recorded for host dispatch.
+    pub binding_calls: Vec<(String, String)>,
+    /// Names installed via `__ks.installBindings`, re-installed on each page load.
+    pub binding_names: Vec<String>,
+    /// Init scripts evaluated before page `<script>` tags on each load.
+    pub init_scripts: Vec<String>,
+    /// Enables async host-bridged `fetch()` when no local resource matches.
+    pub async_fetch_enabled: bool,
+    /// Pending async fetches awaiting `__ks.deliverFetch`.
+    pub pending_fetches: Vec<PendingFetch>,
+    /// Monotonic id source for `PendingFetch`.
+    pub next_fetch_id: u32,
     pub errors: Vec<String>,
     pub custom_elements: FxHashMap<String, Value>,
     pub scroll_x: f64,
@@ -787,6 +815,14 @@ impl WaveWindState {
             history_stack: vec![("about:blank".to_owned(), Value::NULL)],
             history_index: 0,
             console_logs: Vec::new(),
+            console_entries: Vec::new(),
+            cookie_writes: Vec::new(),
+            binding_calls: Vec::new(),
+            binding_names: Vec::new(),
+            init_scripts: Vec::new(),
+            async_fetch_enabled: false,
+            pending_fetches: Vec::new(),
+            next_fetch_id: 0,
             errors: Vec::new(),
             custom_elements: FxHashMap::default(),
             scroll_x: 0.0,
@@ -930,6 +966,10 @@ impl WaveWindState {
             if v.is_object() {
                 visit(v);
             }
+        }
+        for pending in &self.pending_fetches {
+            visit(pending.resolve_fn);
+            visit(pending.reject_fn);
         }
         for id in [
             self.window_obj,

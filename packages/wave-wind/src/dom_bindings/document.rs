@@ -268,6 +268,7 @@ pub(super) fn doc_cookie_set(
 ) -> Result<Value, JsError> {
     let value = arg_str(vm, host, args, 0);
     with_state_mut(|s| {
+        s.cookie_writes.push(value.clone());
         if s.cookie.is_empty() {
             s.cookie = value;
         } else if !value.is_empty() {
