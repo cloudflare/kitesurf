@@ -5,8 +5,9 @@
 //! The part of `Array.prototype.join` that appends runs of primitive dense elements without
 //! the property protocol or temporary heap strings.
 
-use crate::heap::{Heap, ObjectKind};
-use crate::string::{Text, TextBuilder};
+use crate::builtins::number_ops::{INT_DIGITS, int_digits};
+use crate::heap::{ElementsKind, Heap, ObjectKind, SparseElements};
+use crate::string::{StringArena, Text, TextBuilder};
 use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
 use crate::vm::{ELEMENT_ACCESS_WORK, Vm};
 
@@ -15,6 +16,180 @@ use crate::vm::{ELEMENT_ACCESS_WORK, Vm};
 const RUN_WORK: u64 = 4096;
 
 pub(super) const COMMA: Text<'static> = Text::Latin1(b",");
+
+/// A separator classified once so the dense loop skips empty text and single bytes.
+#[derive(Clone, Copy)]
+struct Separator<'a> {
+    text: Text<'a>,
+    byte: Option<u8>,
+    empty: bool,
+}
+
+impl<'a> Separator<'a> {
+    fn new(text: Text<'a>) -> Self {
+        let byte = match text {
+            Text::Latin1(&[byte]) => Some(byte),
+            _ => None,
+        };
+        Self {
+            text,
+            byte,
+            empty: text.len() == 0,
+        }
+    }
+
+    #[inline(always)]
+    fn push(self, out: &mut TextBuilder) {
+        if let Some(byte) = self.byte {
+            out.push_byte(byte);
+        } else {
+            out.push_text(self.text);
+        }
+    }
+}
+
+fn push_values_run(
+    strings: &StringArena,
+    items: &[Value],
+    start: u64,
+    end: u64,
+    sep: Separator<'_>,
+    out: &mut TextBuilder,
+) -> (u64, u64) {
+    let end = end.min(items.len() as u64);
+    if start >= end {
+        return (start, 0);
+    }
+    let mut index = start;
+    let mut work = 0;
+    let mut written = out.len();
+    for &value in &items[start as usize..end as usize] {
+        if work >= RUN_WORK {
+            break;
+        }
+        if !sep.empty && index > 0 {
+            sep.push(out);
+        }
+        if value.is_empty() {
+            out.truncate(written);
+            break;
+        }
+        if let Some(id) = value.as_string() {
+            out.push_string(strings, id);
+        } else if !value.is_nullish() && !out.push_primitive(strings, value) {
+            out.truncate(written);
+            break;
+        }
+        let now = out.len();
+        work += ELEMENT_ACCESS_WORK + (now - written) as u64;
+        written = now;
+        index += 1;
+    }
+    (index, work)
+}
+
+fn push_i32_run(
+    items: &[i32],
+    start: u64,
+    end: u64,
+    sep: Separator<'_>,
+    out: &mut TextBuilder,
+) -> (u64, u64) {
+    let end = end.min(items.len() as u64);
+    if start >= end {
+        return (start, 0);
+    }
+    let mut index = start;
+    let mut work = 0;
+    let mut written = out.len();
+    let mut buffer = [0u8; INT_DIGITS];
+    for &value in &items[start as usize..end as usize] {
+        if work >= RUN_WORK {
+            break;
+        }
+        if !sep.empty && index > 0 {
+            sep.push(out);
+        }
+        out.push_ascii(int_digits(value, 10, &mut buffer));
+        let now = out.len();
+        work += ELEMENT_ACCESS_WORK + (now - written) as u64;
+        written = now;
+        index += 1;
+    }
+    (index, work)
+}
+
+fn push_f64_run(
+    strings: &StringArena,
+    items: &[f64],
+    start: u64,
+    end: u64,
+    sep: Separator<'_>,
+    out: &mut TextBuilder,
+) -> (u64, u64) {
+    let end = end.min(items.len() as u64);
+    if start >= end {
+        return (start, 0);
+    }
+    let mut index = start;
+    let mut work = 0;
+    let mut written = out.len();
+    for &value in &items[start as usize..end as usize] {
+        if work >= RUN_WORK {
+            break;
+        }
+        if !sep.empty && index > 0 {
+            sep.push(out);
+        }
+        out.push_primitive(strings, Value::from_f64(value));
+        let now = out.len();
+        work += ELEMENT_ACCESS_WORK + (now - written) as u64;
+        written = now;
+        index += 1;
+    }
+    (index, work)
+}
+
+fn push_sparse_run(
+    strings: &StringArena,
+    map: &SparseElements,
+    start: u64,
+    end: u64,
+    sep: Separator<'_>,
+    out: &mut TextBuilder,
+) -> (u64, u64) {
+    let end = end.min(u64::from(map.length()));
+    if start >= end {
+        return (start, 0);
+    }
+    let mut index = start;
+    let mut work = 0;
+    let mut written = out.len();
+    while index < end && work < RUN_WORK {
+        if !sep.empty && index > 0 {
+            sep.push(out);
+        }
+        let Some(value) = map.get(&(index as u32)).copied() else {
+            out.truncate(written);
+            break;
+        };
+        if value.is_empty() {
+            out.truncate(written);
+            break;
+        }
+        if let Some(id) = value.as_string() {
+            out.push_string(strings, id);
+        } else if !value.is_nullish() && !out.push_primitive(strings, value) {
+            out.truncate(written);
+            break;
+        }
+        let now = out.len();
+        work += ELEMENT_ACCESS_WORK + (now - written) as u64;
+        written = now;
+        index += 1;
+    }
+    (index, work)
+}
 
 /// Appends array `id`'s stored primitives from `start`, where no user code can run, and returns
 /// the next index and the work done; a hole or an object stops it for the `[[Get]]` path.
@@ -30,22 +205,29 @@ pub(super) fn push_dense_run(
         return (start, 0);
     };
     let end = len.min(u64::from(kind.len()));
-    let mut index = start;
-    let mut work = 0;
-    while index < end && work < RUN_WORK {
-        let before = out.len();
-        if index > 0 {
-            out.push_text(sep);
-        }
-        let value = kind.get(index as u32).unwrap_or(Value::EMPTY);
-        if !value.is_nullish() && !out.push_primitive(&heap.strings, value) {
-            out.truncate(before);
-            break;
-        }
-        work += ELEMENT_ACCESS_WORK + (out.len() - before) as u64;
-        index += 1;
+    if start >= end {
+        return (start, 0);
     }
-    (index, work)
+    let sep = Separator::new(sep);
+    match kind {
+        ElementsKind::PackedValues(items) => {
+            push_values_run(&heap.strings, items, start, end, sep, out)
+        }
+        ElementsKind::PackedI32(items) => push_i32_run(items, start, end, sep, out),
+        ElementsKind::PackedF64(items) => {
+            push_f64_run(&heap.strings, items, start, end, sep, out)
+        }
+        ElementsKind::InlineI32 { len: count, data } => {
+            let items = ElementsKind::inline_i32_slice(*count, data);
+            push_i32_run(items, start, end, sep, out)
+        }
+        ElementsKind::InlineValue(value) => {
+            let items = core::slice::from_ref(value);
+            push_values_run(&heap.strings, items, start, end, sep, out)
+        }
+        ElementsKind::Sparse(map) => push_sparse_run(&heap.strings, map, start, end, sep, out),
+        ElementsKind::Empty => (start, 0),
+    }
 }
 
 /// Longer arrays take so long to join that the call makes no difference, and starting over at an
