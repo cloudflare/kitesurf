@@ -334,6 +334,14 @@ fn classify_units(units: &[u16]) -> UnitsBuild {
     UnitsBuild::Utf16(units.to_vec().into_boxed_slice())
 }
 impl WideBlocks {
+    pub(super) fn heap_bytes(&self) -> (usize, usize, usize) {
+        (
+            size_of_val(&*self.narrow),
+            size_of_val(&*self.wide),
+            size_of_val(&*self.blocks),
+        )
+    }
+
     #[cold]
     #[inline(never)]
     #[optimize(size)]
@@ -457,6 +465,25 @@ fn slice_chunk<'a>(
         blocks.narrow.get(base..base + len).map(WideChunk::Latin1)
     }
 }
+impl WideStore {
+    pub(super) fn memory_bytes(&self) -> (usize, usize, usize, usize, usize) {
+        use crate::vm::memory::list;
+        let mut count = 0usize;
+        let mut narrow = 0usize;
+        let mut wide = 0usize;
+        let mut index = 0usize;
+        for slot in self.blocks.iter().flatten() {
+            let (n, w, i) = slot.heap_bytes();
+            count += 1;
+            narrow += n;
+            wide += w;
+            index += i;
+        }
+        let vec_b = size_of::<Self>() + list(&self.blocks) + list(&self.free);
+        (count, narrow, wide, index, vec_b)
+    }
+}
+
 struct WideChunks<'a> {
     blocks: &'a WideBlocks,
     pos: u32,

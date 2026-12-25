@@ -42,7 +42,6 @@ impl Parts {
         noted.into_iter().map(|(raw, part)| (raw, range_of(part)))
     }
 
-    #[cfg(test)]
     pub(super) fn capacity_bytes(&self) -> usize {
         self.0.capacity() * size_of::<(u32, u32)>()
     }

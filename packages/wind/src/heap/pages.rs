@@ -139,6 +139,13 @@ pub(crate) struct Pages {
     pub(super) needed: usize,
 }
 
+impl Pages {
+    pub(super) fn capacity_bytes(&self) -> usize {
+        (self.free.iter().map(Vec::capacity).sum::<usize>() + self.used.capacity())
+            * size_of::<u32>()
+    }
+}
+
 /// What a sweep of one page looked at and freed.
 /// Cells that stay alive are not looked at, so they are not counted either.
 #[derive(Clone, Copy, Debug, Default)]

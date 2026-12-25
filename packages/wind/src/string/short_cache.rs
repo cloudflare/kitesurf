@@ -92,6 +92,12 @@ fn alloc_table() -> Option<Box<[u64; TABLE_WORDS]>> {
     vec![0u64; TABLE_WORDS].into_boxed_slice().try_into().ok()
 }
 
+impl ShortCacheSlot {
+    pub(super) fn memory_bytes(&self) -> usize {
+        self.0.as_deref().map_or(0, size_of_val)
+    }
+}
+
 impl StringArena {
     #[inline]
     pub(crate) fn intern_short_ascii(&mut self, bytes: &[u8]) -> StringId {

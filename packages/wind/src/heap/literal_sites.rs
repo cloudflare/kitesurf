@@ -53,6 +53,14 @@ pub(crate) enum SiteOutcome {
 }
 
 impl LiteralSites {
+    pub(crate) fn memory_bytes(&self) -> usize {
+        size_of::<Self>()
+            + crate::vm::memory::table(
+                self.sites.capacity(),
+                size_of::<((ChunkId, u32), LiteralSite)>(),
+            )
+    }
+
     fn remove(&mut self, key: (ChunkId, u32)) {
         self.sites.remove(&key);
     }

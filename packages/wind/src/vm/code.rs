@@ -25,6 +25,7 @@ impl Vm {
     /// Does so because an embedder `asked`, or because it is due. The builtins are not complete
     /// while they are installed, so nothing is known about their code until then.
     pub(super) fn collect_all(&mut self, host: &mut dyn HostHooks<Vm>, asked: bool) -> GcStats {
+        self.note_memory();
         host.before_gc(self);
         self.source_tables.drop_unused();
         crate::builtins::regexp_cache::sweep_parsed_literals();

@@ -134,6 +134,20 @@ impl Work {
         }
     }
 
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        use crate::vm::memory::{list, table};
+        list(&self.values)
+            + list(&self.gray)
+            + list(&self.upvalues)
+            + list(&self.weak_maps)
+            + list(&self.weak_sets)
+            + list(&self.weak_refs)
+            + list(&self.registries)
+            + self.waiting.as_ref().map_or(0, |m| {
+                table(m.capacity(), size_of::<(Value, SmallVec<[Value; 1]>)>())
+            })
+    }
+
     /// Empties the lists for the next collection, keeping their room.
     pub(super) fn clear(&mut self) {
         self.values.clear();

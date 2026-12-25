@@ -595,6 +595,24 @@ impl PatternCache {
     }
 }
 
+pub(crate) fn pattern_cache_bytes() -> usize {
+    use crate::vm::memory::{list, table};
+    PATTERN_CACHE.with_borrow(|c| {
+        let mut bytes = list(&c.entries)
+            + table(c.slots.capacity(), size_of::<(PatternKey, u32)>())
+            + c.id_hits.as_ref().map_or(0, |b| size_of_val(&**b))
+            + size_of_val(c.scratch.captures());
+        for entry in c.entries.iter().flatten() {
+            bytes += size_of::<CompiledPattern>() + 2 * size_of::<usize>();
+            bytes += match &entry.pattern {
+                PatternText::Latin1(b) => b.len(),
+                PatternText::Utf16(u) => u.len() * 2,
+            };
+        }
+        bytes
+    })
+}
+
 fn same_units(heap: &mut Heap, id: StringId, pattern: &PatternText) -> bool {
     match pattern {
         PatternText::Latin1(stored) => match heap.strings.as_latin1(id) {

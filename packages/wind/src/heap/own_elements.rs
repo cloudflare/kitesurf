@@ -333,7 +333,6 @@ impl SpareElements {
         self.i32s.shrink_to_fit();
     }
 
-    #[cfg(test)]
     pub(super) fn capacity_bytes(&self) -> usize {
         self.pairs.capacity() * size_of::<Vec<Value>>()
             + self.pairs.len() * SPARE_PAIR_CAP * size_of::<Value>()
@@ -445,7 +444,6 @@ impl ElementsArena {
         self.spares.trim();
     }
 
-    #[cfg(test)]
     pub(crate) fn spares_capacity_bytes(&self) -> usize {
         self.spares.capacity_bytes()
     }

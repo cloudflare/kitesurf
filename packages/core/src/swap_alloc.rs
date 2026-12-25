@@ -60,6 +60,8 @@ impl PageSource for WasmPages {
         if core::arch::wasm32::memory_grow(0, pages) == usize::MAX {
             return std::ptr::null_mut();
         }
+        #[cfg(target_arch = "wasm32")]
+        notes::set_base(old * WASM_PAGE);
         (old * WASM_PAGE) as *mut u8
     }
 }
@@ -123,6 +125,8 @@ unsafe fn raw_alloc(layout: Layout, zeroed: bool) -> *mut u8 {
             // SAFETY: single-threaded and not reentrant (see `SlabCell`).
             // Slab chunks come from the heap through `alloc_slab_chunk`.
             let slot = unsafe { (*SLABS.0.get()).alloc_with(class, alloc_slab_chunk) };
+            #[cfg(target_arch = "wasm32")]
+            notes::small(if slot.is_null() { 0 } else { layout.size() }, 0);
             if zeroed && !slot.is_null() {
                 // SAFETY: the slot holds at least `layout.size()` bytes.
                 // Zeroing the freshly allocated slot does not overlap any other slot.
@@ -143,6 +147,8 @@ unsafe fn raw_alloc(layout: Layout, zeroed: bool) -> *mut u8 {
 #[inline(always)]
 unsafe fn raw_dealloc(ptr: *mut u8, layout: Layout) {
     if is_small(layout) {
+        #[cfg(target_arch = "wasm32")]
+        notes::small(0, layout.size());
         // SAFETY: the same layout picked the same class when `ptr` was allocated.
         // The slab is exclusively borrowed on this single thread.
         unsafe {
@@ -162,7 +168,11 @@ unsafe fn raw_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 
     // SAFETY: the caller guarantees `new_size` rounded to `layout.align()` does not overflow.
     let new_layout = Layout::from_size_align_unchecked(new_size, layout.align());
     match (class_of(layout), class_of(new_layout)) {
-        (Some(old), Some(new)) if old == new => ptr,
+        (Some(old), Some(new)) if old == new => {
+            #[cfg(target_arch = "wasm32")]
+            notes::small(new_size, layout.size());
+            ptr
+        }
         // SAFETY: both layouts are the heap's, so this is the heap's realloc contract.
         // `HEAP` is the single allocator instance and is not borrowed elsewhere.
         (None, None) => unsafe { system_realloc(ptr, layout, new_size) },
@@ -247,6 +257,10 @@ unsafe impl GlobalAlloc for SwapAlloc {
             // SAFETY: a failed realloc leaves `ptr` allocated as it was.
             // The retry runs after a swap round and uses the same contract.
             moved = unsafe { realloc_retry(ptr, layout, new_size, grows) };
+        }
+        #[cfg(target_arch = "wasm32")]
+        if !moved.is_null() && grows > 0 {
+            notes::grown([layout.size(), new_size, 0, usize::from(moved != ptr)]);
         }
         if moved.is_null() {
             NULLS.fetch_add(1, Relaxed);
@@ -515,6 +529,8 @@ pub fn stats_json() -> String {
         out.push_str(",\"hotpath\":");
         out.push_str(&hotpath::drain());
     }
+    #[cfg(target_arch = "wasm32")]
+    notes::emit_report();
     out.push('}');
     out
 }
@@ -532,4 +548,109 @@ pub(crate) fn try_alloc_zeroed_vec(len: usize) -> Option<Vec<u8>> {
     // SAFETY: `ptr` came from the global allocator with `Layout::from_size_align(len, 1)`
     // and every byte in `0..len` is initialized to zero.
     Some(unsafe { Vec::from_raw_parts(ptr, len, len) })
+}
+
+/// What only the allocator can tell about the memory of Wind. The harness copies this file into
+/// its own crate, so the line gets printed without a change of the scripts that run it.
+#[cfg(target_arch = "wasm32")]
+mod notes {
+    use super::*;
+    use wasm_bindgen::prelude::*;
+    use wind::vm::memory::{Block, Gauges, install, report};
+
+    static BASE: AtomicUsize = AtomicUsize::new(0);
+    static SMALL: AtomicUsize = AtomicUsize::new(0);
+    static BLOCK: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+    static LARGEST: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = console)]
+        fn log(text: &str);
+    }
+
+    /// The heap begins where the memory ended before it grew for the first time. Below that are the
+    /// constants and the stack.
+    pub(super) fn set_base(end: usize) {
+        let _ = BASE.compare_exchange(0, end, Relaxed, Relaxed);
+    }
+
+    pub(super) fn small(added: usize, removed: usize) {
+        let bytes = SMALL.load(Relaxed).wrapping_add(added);
+        SMALL.store(bytes.wrapping_sub(removed), Relaxed);
+    }
+
+    /// Old size, new size, reserved size and if it moved. Only `realloc` leads here, so a hash
+    /// table that grows is missing: it asks for a new block and frees the old one.
+    pub(super) fn grown(block: [usize; 4]) {
+        for largest in [&BLOCK, &LARGEST] {
+            if block[1] > largest[1].load(Relaxed) {
+                largest
+                    .iter()
+                    .zip(block)
+                    .for_each(|(cell, value)| cell.store(value, Relaxed));
+            }
+        }
+    }
+
+    fn read(block: &[AtomicUsize; 4]) -> Block {
+        let [old, new, reserved, moved] = block.each_ref().map(|cell| cell.load(Relaxed));
+        Block {
+            old,
+            new,
+            reserved,
+            moved: moved != 0,
+        }
+    }
+
+    fn gauges(start_over: bool) -> Gauges {
+        // SAFETY: a read between allocator calls on the one thread.
+        // Nothing keeps a reference to the slabs or heap across calls.
+        let (slab_pages, slab_unused_chunk, slab_active_pages, layout) = unsafe {
+            (
+                (*SLABS.0.get()).page_bytes(),
+                (*SLABS.0.get()).unused_chunk_bytes(),
+                (*SLABS.0.get()).active_pages(),
+                (*HEAP.0.get()).layout_stats(),
+            )
+        };
+        let slab_live = SMALL.load(Relaxed);
+        let (top_size, top_gap, hi_span, top_at_end) = layout;
+        let gauges = Gauges {
+            wasm: wasm_memory_bytes(),
+            fixed: BASE.load(Relaxed),
+            live: LIVE.load(Relaxed),
+            slab_pages,
+            slab_live,
+            slab_free: slab_pages.saturating_sub(slab_live),
+            slab_unused_chunk,
+            slab_active_pages,
+            top_size,
+            top_gap,
+            hi_span,
+            top_at_end,
+            block: read(&BLOCK),
+            largest: read(&LARGEST),
+        };
+        if start_over {
+            BLOCK.iter().for_each(|cell| cell.store(0, Relaxed));
+        }
+        gauges
+    }
+
+    #[wasm_bindgen(start)]
+    pub fn install_memory_notes() {
+        install(gauges);
+    }
+
+    pub(super) fn emit_report() {
+        if !REPORTED.swap(true, Relaxed) {
+            for line in report().lines() {
+                if !line.is_empty() {
+                    log(line);
+                }
+            }
+        }
+    }
 }

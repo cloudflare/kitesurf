@@ -197,11 +197,40 @@ impl BufferArena {
             .collect();
     }
 
-    #[cfg(test)]
     pub(crate) fn capacity_bytes(&self) -> usize {
         self.slots.capacity() * Self::SLOT_BYTES
             + self.free.capacity() * size_of::<u32>()
             + self.occupied.capacity_bytes()
+    }
+
+    pub(crate) fn slots_capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    pub(crate) fn meta_bytes(&self) -> usize {
+        self.free.capacity() * size_of::<u32>() + self.occupied.capacity_bytes()
+    }
+
+    pub(crate) fn size_buckets(&self) -> [(usize, usize); 7] {
+        let mut out = [(0usize, 0usize); 7];
+        for (i, slot) in self.slots.iter().enumerate().skip(1) {
+            if !self.occupied.contains(i as u32) {
+                continue;
+            }
+            let len = slot.buffer_bytes();
+            let bucket = match len {
+                0 => 0,
+                1..=64 => 1,
+                65..=256 => 2,
+                257..=1024 => 3,
+                1025..=4096 => 4,
+                4097..=65536 => 5,
+                _ => 6,
+            };
+            out[bucket].0 += 1;
+            out[bucket].1 += len;
+        }
+        out
     }
 
     #[inline]

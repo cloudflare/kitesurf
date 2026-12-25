@@ -49,6 +49,17 @@ pub(crate) struct ExternalBinary {
 }
 
 impl ExternalBinary {
+    pub(crate) fn metadata_bytes(&self) -> usize {
+        self.buffers.memory_bytes()
+            + self.views.memory_bytes()
+            + self
+                .buffers
+                .iter()
+                .map(|(_, b)| crate::vm::memory::table(b.views.capacity(), size_of::<ObjectId>()))
+                .sum::<usize>()
+            + crate::vm::memory::list(&self.texts)
+    }
+
     #[inline(always)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes

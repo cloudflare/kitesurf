@@ -39,6 +39,15 @@ pub(crate) struct DivisionScratch {
 }
 
 impl DivisionScratch {
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        use crate::vm::memory::list;
+        list(&self.dividend)
+            + list(&self.divisor)
+            + list(&self.divisor_raw)
+            + list(&self.quotient)
+            + list(&self.product)
+    }
+
     fn release_large_buffers(&mut self) {
         for buffer in [&mut self.dividend, &mut self.quotient, &mut self.product] {
             if buffer.capacity() > MAX_CACHED_LIMBS {

@@ -14,6 +14,13 @@ pub(crate) struct ArenaSweep {
     pub(crate) free_pending: usize,
     pub(crate) bytes_swept: usize,
 }
+
+impl ArenaSweep {
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        size_of::<Self>() + self.kept.capacity_bytes() + self.recent.capacity() * size_of::<u32>()
+    }
+}
+
 impl<T: BufferBytes> Arena<T> {
     #[optimize(size)]
     pub(crate) fn start_sweep(&mut self) -> ArenaSweep {

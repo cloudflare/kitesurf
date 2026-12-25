@@ -505,8 +505,15 @@ pub(crate) fn indirect_eval(
     let found = indirect_source(vm, host, source_id);
     vm.exit_roots(base);
     let (source, decode_surrogates) = match found {
-        ControlFlow::Break(result) => return result,
+        ControlFlow::Break(result) => {
+            vm.note_memory();
+            return result;
+        }
         ControlFlow::Continue(source) => source,
+    };
+    let _text = match &source {
+        EvalSource::Owned(t) => Some(crate::vm::memory::Held::text(t.capacity())),
+        EvalSource::Shared(arc) => Some(crate::vm::memory::Held::source_text(arc)),
     };
     let lazy = vm.lazy_enabled
         && !vm.installing_builtins
@@ -528,6 +535,7 @@ pub(crate) fn indirect_eval(
     };
     let mut program =
         crate::parser::parse_direct_eval(source.as_str(), &mut vm.atoms, false, rules)?;
+    let _ast = crate::vm::memory::Held::ast(&program);
     declare_eval_functions(vm, host, &program)?;
     let first = vm.chunks.mark();
     let scope = EvalScope {
@@ -548,6 +556,8 @@ pub(crate) fn indirect_eval(
         }
     };
     let chunk = compile_eval_program(&mut program, vm, &scope, false, script)?;
+    vm.note_memory();
+    drop(_ast);
     drop(program);
     if !decode_surrogates {
         match (&source, arc) {
@@ -561,6 +571,8 @@ pub(crate) fn indirect_eval(
         }
     }
     drop(source);
+    drop(_text);
+    vm.note_memory();
     let base = vm.enter_roots();
     let closure = crate::builtins::install::alloc_script_closure(vm, chunk);
     vm.root_temp(closure);
@@ -683,6 +695,10 @@ fn prepare_direct_eval(
     args: ExtArgs,
     source_reg: u8,
 ) -> Result<(Value, Value), JsError> {
+    let mut _text = match &source {
+        EvalSource::Owned(t) => Some(crate::vm::memory::Held::text(t.capacity())),
+        EvalSource::Shared(arc) => Some(crate::vm::memory::Held::source_text(arc)),
+    };
     let mut eval_scope = parse_eval_scope(vm, frame.chunk(), args.atom_hi16());
     let new_target = vm.atoms.intern("new.target");
     let private_names: Vec<String> = eval_scope
@@ -731,6 +747,7 @@ fn prepare_direct_eval(
     };
     let mut program =
         crate::parser::parse_direct_eval(source.as_str(), &mut vm.atoms, strict, rules)?;
+    let _ast = crate::vm::memory::Held::ast(&program);
     if eval_scope.script {
         declare_eval_functions(vm, host, &program)?;
     }
@@ -742,12 +759,15 @@ fn prepare_direct_eval(
         }
         EvalSource::Owned(text) if lazy => {
             let arc = crate::compiler::bytecode::source_text_from_string(text);
+            _text = Some(crate::vm::memory::Held::source_text(&arc));
             let script = vm.lazy_store.add_script(Arc::clone(&arc));
             (Some(script), true, EvalSource::Shared(arc))
         }
         EvalSource::Owned(text) => (None, true, EvalSource::Owned(text)),
     };
     let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init, script)?;
+    vm.note_memory();
+    drop(_ast);
     drop(program);
     if !decode_surrogates {
         match (owned_source, source) {
@@ -755,11 +775,14 @@ fn prepare_direct_eval(
             (true, EvalSource::Shared(arc)) => vm.attach_source_shared(first, &arc),
             (true, EvalSource::Owned(text)) => {
                 let arc = crate::compiler::bytecode::source_text_from_string(text);
+                _text = None;
                 vm.attach_source_shared(first, &arc);
             }
             (false, EvalSource::Owned(_)) => {}
         }
     }
+    drop(_text);
+    vm.note_memory();
     let closure = make_eval_closure(vm, chunk, frame_index, source_reg)?;
     Ok((closure, read_reg(vm, frame.reg_base() as usize, 0)))
 }
@@ -821,6 +844,7 @@ pub(super) fn direct_eval(
     vm.exit_roots(root_base);
     let (source, decode_surrogates) = match found {
         ControlFlow::Break(result) => {
+            vm.note_memory();
             set_dest(vm, base + window, result?);
             return Ok(ExtOutcome::Continue);
         }

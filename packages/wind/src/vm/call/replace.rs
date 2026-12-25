@@ -36,6 +36,11 @@ pub(crate) struct ActiveReplace {
 }
 
 impl ActiveReplace {
+    pub(crate) fn memory_bytes(&self) -> usize {
+        use crate::vm::memory::list;
+        size_of::<Self>() + list(&self.ranges) + list(&self.in_ascii) + list(&self.ascii_buf)
+    }
+
     #[inline(always)]
     fn refresh_ascii_limit(&mut self) {
         self.ascii_limit = (MAX_STRING_UNITS as usize)

@@ -177,6 +177,7 @@ fn compile_script_eager(
             ..Default::default()
         },
     )?;
+    let _ast = crate::vm::memory::Held::ast(&program);
     let chunk = crate::compiler::compile_script(
         &program,
         &mut vm.heap,
@@ -184,9 +185,12 @@ fn compile_script_eager(
         &mut vm.chunks,
         false,
     )?;
+    vm.note_memory();
+    drop(_ast);
     drop(program);
     if !vm.installing_builtins {
         vm.attach_source_shared(first, &into_text());
+        vm.note_memory();
     }
     Ok(chunk)
 }

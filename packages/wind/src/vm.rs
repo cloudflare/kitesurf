@@ -49,6 +49,7 @@ mod ic_cold;
 mod inherited_set;
 mod iter;
 pub(crate) mod known_error;
+pub mod memory;
 pub(crate) mod name_lists;
 pub(crate) mod property_errors;
 mod keyed;
@@ -532,6 +533,7 @@ impl Vm {
     }
 
     pub(crate) fn end_job(&mut self) {
+        self.note_memory();
         self.kept_targets.clear();
         self.job_epoch = self.job_epoch.wrapping_add(1);
     }

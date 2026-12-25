@@ -340,6 +340,60 @@ impl Default for ShapeTable {
 }
 
 impl ShapeTable {
+    pub(crate) fn memory_parts(&self) -> crate::vm::memory::ShapeStats {
+        use crate::vm::memory::{ShapeStats, list, table};
+        let shapes_b = list(&self.shapes);
+        let names_vec_b = list(&self.names);
+        let names_inner_b = self
+            .names
+            .iter()
+            .map(|names| table(names.capacity(), size_of::<(Atom, PropSlot)>()))
+            .sum();
+        let symbols_b = table(self.symbols.capacity(), size_of::<SymbolId>());
+        let mut trans_tables_count = 0;
+        let mut trans_tables_b = 0;
+        let mut lookups_count = 0;
+        let mut lookups_b = 0;
+        for shape in &self.shapes {
+            if let Transitions::Table(next) = &shape.transitions {
+                trans_tables_count += 1;
+                trans_tables_b += size_of_val(&**next)
+                    + table(next.capacity(), size_of::<((Atom, u8), ShapeId)>());
+            }
+            if let Some(lookup) = shape.lookup.as_deref() {
+                lookups_count += 1;
+                lookups_b += size_of_val(lookup);
+                if let ShapeLookup::Flat(slots) = lookup {
+                    lookups_b += size_of_val(&**slots);
+                }
+            }
+        }
+        let total_bytes =
+            shapes_b + names_vec_b + names_inner_b + symbols_b + trans_tables_b + lookups_b;
+        ShapeStats {
+            shapes_len: self.shapes.len(),
+            shapes_cap: self.shapes.capacity(),
+            shapes_b,
+            names_len: self.names.len(),
+            names_cap: self.names.capacity(),
+            names_vec_b,
+            names_inner_b,
+            symbols_len: self.symbols.len(),
+            symbols_cap: self.symbols.capacity(),
+            symbols_b,
+            trans_tables_count,
+            trans_tables_b,
+            lookups_count,
+            lookups_b,
+            total_bytes,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.memory_parts().total_bytes
+    }
+
     /// Creates a shape table preloaded with the six reserved sentinel shapes.
     pub fn new() -> Self {
         let mut shapes = Vec::with_capacity(64);

@@ -152,6 +152,16 @@ impl Slabs {
         self.chunk_bytes
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn unused_chunk_bytes(&self) -> usize {
+        (self.chunk_end as usize).saturating_sub(self.chunk_next as usize)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn active_pages(&self) -> usize {
+        self.pages
+    }
+
     #[cfg(test)]
     // SAFETY: `self` must not be used concurrently.
     // Returns a slot of `class`, or null when no page can be had.

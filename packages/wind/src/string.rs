@@ -150,6 +150,118 @@ impl crate::heap::arena::BufferBytes for JsStringData {
     }
 }
 impl StringArena {
+    pub(crate) fn cache_bytes(&self) -> (usize, usize) {
+        (self.short_cache.memory_bytes(), self.view.memory_bytes())
+    }
+
+    pub(crate) fn memory_parts(
+        &self,
+        text: &mut impl FnMut(&SourceText),
+    ) -> crate::vm::memory::StringStats {
+        use crate::vm::memory::{StringStats, list, table};
+        let mut stats = StringStats::default();
+        for arc in self.shared.iter().flatten() {
+            text(arc);
+        }
+        stats.shared_slots_n = self.shared.iter().flatten().count();
+        let shared_vec_bytes = list(&self.shared);
+        stats.shared_slots_cap_b = shared_vec_bytes;
+        for bytes in self.buffers.iter().flatten() {
+            stats.buffers_n += 1;
+            stats.buffers_len += bytes.len();
+            stats.buffers_cap += bytes.capacity();
+        }
+        stats.buffers_vec_b = list(&self.buffers) + list(&self.buffer_free);
+        for (_, data) in self.dynamic.iter_live() {
+            match data {
+                JsStringData::AsciiShort { hi, .. } => {
+                    stats.ascii_inline_n += 1;
+                    stats.ascii_inline_units += usize::from(hi >> 4);
+                }
+                JsStringData::AsciiLong { text, .. } => {
+                    stats.ascii_heap_n += 1;
+                    stats.ascii_heap_units += text.len();
+                    stats.ascii_heap_b += text.len();
+                }
+                JsStringData::Latin1 { bytes, .. } => {
+                    stats.latin1_n += 1;
+                    stats.latin1_units += bytes.len();
+                    stats.latin1_b += bytes.len();
+                    if bytes.len() >= 512 * 1024 {
+                        stats.chunk512k_n += 1;
+                        stats.chunk512k_b += bytes.len();
+                    }
+                }
+                JsStringData::Utf16 { units, .. } => {
+                    stats.utf16_n += 1;
+                    stats.utf16_units += units.len();
+                    stats.utf16_b += units.len() * 2;
+                }
+                JsStringData::Slice { parent, len, .. } if *parent == StringId::EMPTY => {
+                    stats.slice_shared_n += 1;
+                    stats.slice_shared_units += *len as usize;
+                }
+                JsStringData::Slice { parent, len, .. } if *parent == BUFFER_PARENT => {
+                    stats.slice_buf_n += 1;
+                    stats.slice_buf_units += *len as usize;
+                }
+                JsStringData::Slice { parent, len, .. } if *parent == WIDE_PARENT => {
+                    stats.slice_wide_n += 1;
+                    stats.slice_wide_units += *len as usize;
+                }
+                JsStringData::Slice { len, .. } => {
+                    stats.slice_gc_n += 1;
+                    stats.slice_gc_units += *len as usize;
+                }
+                JsStringData::Rope { len, .. } => {
+                    stats.rope_n += 1;
+                    stats.rope_units += *len as usize;
+                }
+            }
+        }
+        let slots_cap = self.dynamic.slots_capacity();
+        let slots_len = self.dynamic.slots_len() as usize;
+        let live = self.dynamic.live_len();
+        let slot_bytes = size_of::<Option<JsStringData>>();
+        stats.slots_cap = slots_cap;
+        stats.slots_len = slots_len;
+        stats.live = live;
+        stats.free_slots = slots_cap.saturating_sub(live);
+        stats.slots_cap_b = slots_cap * slot_bytes;
+        stats.slots_free_b = stats.free_slots * slot_bytes;
+        let (wide_n, wide_narrow_b, wide_wide_b, wide_index_b, wide_vec_b) = self
+            .wide
+            .as_deref()
+            .map_or((0, 0, 0, 0, 0), wide::WideStore::memory_bytes);
+        stats.wide_n = wide_n;
+        stats.wide_narrow_b = wide_narrow_b;
+        stats.wide_wide_b = wide_wide_b;
+        stats.wide_index_b = wide_index_b;
+        stats.wide_vec_b = wide_vec_b;
+        let extra_meta = self.compound.capacity_bytes()
+            + list(&self.scratch)
+            + self
+                .unswept
+                .as_deref()
+                .map_or(0, crate::heap::arena::ArenaSweep::capacity_bytes);
+        stats.meta_b = self.dynamic.meta_bytes() + extra_meta;
+        stats.lit_b = table(self.literals.capacity(), size_of::<(u32, StringId)>());
+        stats.total_bytes = self.dynamic.capacity_bytes()
+            + stats.ascii_heap_b
+            + stats.latin1_b
+            + stats.utf16_b
+            + stats.buffers_cap
+            + stats.buffers_vec_b
+            + shared_vec_bytes
+            + stats.lit_b
+            + extra_meta
+            + wide_narrow_b
+            + wide_wide_b
+            + wide_index_b
+            + wide_vec_b;
+        stats
+    }
+
     /// Creates an empty string arena.
     pub fn new() -> Self {
         Self::default()

@@ -281,6 +281,62 @@ fn grow_arena_list<T>(list: &mut Vec<T>) {
 }
 
 impl AstArena {
+    pub(crate) fn memory_parts(&self) -> crate::vm::memory::AstStats {
+        use crate::vm::memory::{AstPart, AstStats};
+        fn part<T>(list: &Vec<T>) -> AstPart {
+            AstPart {
+                len: list.len(),
+                cap: list.capacity(),
+                bytes: list.capacity() * size_of::<T>(),
+            }
+        }
+        let const_arrays_bytes = self.const_arrays.capacity() * size_of::<ConstArray>()
+            + self
+                .const_arrays
+                .iter()
+                .map(ConstArray::heap_bytes)
+                .sum::<usize>();
+        let const_arrays = AstPart {
+            len: self.const_arrays.len(),
+            cap: self.const_arrays.capacity(),
+            bytes: const_arrays_bytes,
+        };
+        let lists = [
+            part(&self.exprs),
+            part(&self.expr_list),
+            part(&self.stmts),
+            part(&self.stmt_list),
+            part(&self.pats),
+            part(&self.pat_list),
+            part(&self.functions),
+            part(&self.classes),
+            part(&self.class_elem_list),
+            part(&self.props),
+            part(&self.prop_list),
+            part(&self.module_items),
+            part(&self.module_item_list),
+            part(&self.declarator_list),
+            part(&self.case_list),
+            part(&self.template_list),
+            part(&self.array_elem_list),
+            const_arrays,
+            part(&self.pat_prop_list),
+            part(&self.import_spec_list),
+            part(&self.export_spec_list),
+            part(&self.import_attr_list),
+            part(&self.name_list),
+            part(&self.strings.strs),
+            part(&self.strings.utf16),
+        ];
+        let total_bytes = lists.iter().map(|part| part.bytes).sum();
+        AstStats { lists, total_bytes }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.memory_parts().total_bytes
+    }
+
     /// Creates an empty arena with a reserved empty string id.
     pub fn new() -> Self {
         let inner = AstArenaInner {

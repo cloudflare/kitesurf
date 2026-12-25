@@ -164,6 +164,17 @@ fn clear_table<T: Copy>(slot: &mut Option<Box<[T]>>, empty: T) {
     }
 }
 impl ProtoCache {
+    pub(crate) fn memory_parts(&self) -> [usize; 6] {
+        [
+            self.entries.as_deref().map_or(0, size_of_val),
+            self.accessors.as_deref().map_or(0, size_of_val),
+            self.additions.as_deref().map_or(0, size_of_val),
+            self.places.as_deref().map_or(0, size_of_val),
+            self.getters.as_deref().map_or(0, size_of_val),
+            self.typed_lengths.as_deref().map_or(0, size_of_val),
+        ]
+    }
+
     pub(crate) fn empty() -> Self {
         Self {
             entries: None,

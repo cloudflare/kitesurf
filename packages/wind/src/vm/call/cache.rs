@@ -101,6 +101,10 @@ pub(crate) struct CallCache {
 }
 
 impl CallCache {
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.entries.as_deref().map_or(0, size_of_val)
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             code_epoch: 0,

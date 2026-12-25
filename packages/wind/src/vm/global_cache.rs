@@ -61,6 +61,15 @@ pub(crate) struct GlobalCache {
     by_name: bool,
 }
 
+impl GlobalCache {
+    pub(super) fn memory_bytes(&self) -> usize {
+        use crate::vm::memory::{list, table};
+        table(self.shadowed.capacity(), size_of::<Atom>())
+            + table(self.vacated.capacity(), size_of::<(Atom, u32)>())
+            + list(&self.free)
+    }
+}
+
 impl Vm {
     /// Creates or updates a global binding.
     pub fn declare_global(&mut self, atom: Atom, value: Value, defined: bool) {

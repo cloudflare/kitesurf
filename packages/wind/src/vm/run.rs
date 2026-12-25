@@ -49,6 +49,7 @@ impl Vm {
     ) -> Result<PreparedScript, JsError> {
         self.collect_if_due(host, source.len());
         if let Some(result) = cold_ops::data_script::try_eval_data_script(self, host, source) {
+            self.note_memory();
             return result.map(PreparedScript::Value);
         }
         let first = self.chunks.mark();
@@ -69,6 +70,7 @@ impl Vm {
     ) -> Result<PreparedScript, JsError> {
         self.collect_if_due(host, source.len());
         if let Some(result) = cold_ops::data_script::try_eval_data_script(self, host, source) {
+            self.note_memory();
             return result.map(PreparedScript::Value);
         }
         let first = self.chunks.mark();
@@ -99,6 +101,7 @@ impl Vm {
         source: &str,
         url: Option<&str>,
     ) -> Result<Value, JsError> {
+        let _input = super::memory::Held::input(source.len());
         match self.prepare_script_named(host, source, url)? {
             PreparedScript::Value(value) => Ok(value),
             PreparedScript::Chunk(chunk) => self.run_script_chunk(chunk, host),
@@ -114,7 +117,9 @@ impl Vm {
         url: Option<&str>,
     ) -> Result<Value, JsError> {
         let text = source_text_from_string(source);
+        let _held = super::memory::Held::source_text(&text);
         let prepared = self.prepare_script_shared(host, &text, url)?;
+        drop(_held);
         drop(text);
         match prepared {
             PreparedScript::Value(value) => Ok(value),

@@ -117,6 +117,12 @@ impl RootStack {
         self.values.truncate(len);
     }
 
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        crate::vm::memory::list(&self.values)
+            + crate::vm::memory::list(&self.frames)
+            + self.mark_work.capacity_bytes()
+    }
+
     /// A built-in can root every element of a large array for a moment.
     /// That is no reason to keep the room for them.
     pub(crate) fn trim(&mut self) {

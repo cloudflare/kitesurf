@@ -99,6 +99,10 @@ impl ViewCache {
     pub(super) fn id(&self) -> StringId {
         self.id
     }
+
+    pub(super) fn memory_bytes(&self) -> usize {
+        self.units.len() * size_of::<u16>()
+    }
 }
 
 /// Shorter text is widened on the stack, which costs less than keeping a copy of it. Skipping it

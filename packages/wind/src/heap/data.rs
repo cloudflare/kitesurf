@@ -102,10 +102,13 @@ impl SpareLists {
         self.0.shrink_to_fit();
     }
 
-    #[cfg(test)]
     pub(super) fn capacity_bytes(&self) -> usize {
         let lists = self.0.len() * LIST_ROOM * size_of::<UpvalId>();
         self.0.capacity() * size_of::<Vec<UpvalId>>() + lists
+    }
+
+    pub(super) fn list_count(&self) -> usize {
+        self.0.len()
     }
 }
 

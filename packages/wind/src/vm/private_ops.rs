@@ -75,6 +75,11 @@ pub(crate) struct PrivateNames {
 }
 
 impl PrivateNames {
+    pub(super) fn memory_bytes(&self) -> usize {
+        self.declared.memory_bytes()
+            + crate::vm::memory::table(self.repeated.capacity(), size_of::<u32>())
+    }
+
     /// Has to follow every collection that freed code. The next class with the same number would
     /// count as another evaluation of the old one, and no cache could rely on it.
     #[optimize(size)]

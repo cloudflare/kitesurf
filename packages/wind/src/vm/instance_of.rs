@@ -141,6 +141,13 @@ impl Clone for ConstructorShapes {
     }
 }
 
+impl ConstructorShapes {
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.field_init_targets.as_deref().map_or(0, size_of_val)
+            + self.ctor_cache.as_deref().map_or(0, size_of_val)
+    }
+}
+
 impl Default for ConstructorShapes {
     fn default() -> Self {
         let empty = [Known {

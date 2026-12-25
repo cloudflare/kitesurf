@@ -13,12 +13,12 @@ use crate::value::{DEAD_POISON_BITS, ObjectId, OverflowId, ShapeId, Value};
 
 /// Stands in `page_class` for a page of buffers. No size of object has this number, so a sweep
 /// passes over the page, and each buffer is freed together with the object that owns it.
-const PAGE_OF_BUFFERS: u8 = 0xFE;
+pub(super) const PAGE_OF_BUFFERS: u8 = 0xFE;
 /// Sixteen granule-aligned slot counts fit in the low four bits of `OverflowId`.
 /// All nine powers of two from 2 to 512 are included so binary halving never leaves slivers.
-const SIZES: usize = 16;
+pub(super) const SIZES: usize = 16;
 const LARGEST: usize = SIZES - 1;
-const ROOMS: [u16; SIZES] = [
+pub(super) const ROOMS: [u16; SIZES] = [
     2, 4, 6, 8, 10, 12, 16, 24, 28, 32, 40, 50, 64, 128, 256, 512,
 ];
 /// Maps `granules.trailing_zeros()` for power-of-two granule counts `1..=256` into `ROOMS`.
@@ -37,7 +37,7 @@ const _: () = {
 };
 
 #[inline(always)]
-const fn granules_of(size: usize) -> usize {
+pub(super) const fn granules_of(size: usize) -> usize {
     (ROOMS[size] as usize) / 2
 }
 
@@ -76,7 +76,7 @@ impl OverflowId {
     }
 
     #[inline(always)]
-    fn size(self) -> usize {
+    pub(super) fn size(self) -> usize {
         (self.raw() & 15) as usize
     }
 
@@ -90,7 +90,7 @@ impl OverflowId {
 /// free buffers need no memory of their own.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Buffers {
-    free: [u32; SIZES],
+    pub(super) free: [u32; SIZES],
     pub(crate) bytes: usize,
 }
 

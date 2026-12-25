@@ -51,6 +51,15 @@ pub(crate) struct Unswept {
     interval: usize,
 }
 impl Unswept {
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self
+                .pages
+                .iter()
+                .map(|q| q.capacity() * size_of::<u32>())
+                .sum::<usize>()
+    }
+
     fn highest_page(&mut self) -> Option<u32> {
         let pages = self.pages.iter_mut();
         pages.max_by_key(|p| p.back().copied())?.pop_back()

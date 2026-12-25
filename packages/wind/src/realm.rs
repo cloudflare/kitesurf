@@ -458,6 +458,16 @@ pub struct RealmSnapshot {
 static SHARED_SNAPSHOT: OnceLock<Result<RealmSnapshot, JsError>> = OnceLock::new();
 static SHARED_PROPOSALS_SNAPSHOT: OnceLock<Result<RealmSnapshot, JsError>> = OnceLock::new();
 static DEFAULT_REALM_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Every realm is a copy of one of these, and they stay for good.
+/// They count as a part of the memory of their own.
+pub(crate) fn snapshot_vms() -> impl Iterator<Item = &'static Vm> {
+    let cells = [&SHARED_SNAPSHOT, &SHARED_PROPOSALS_SNAPSHOT];
+    let built = cells
+        .into_iter()
+        .filter_map(|cell| cell.get()?.as_ref().ok());
+    built.map(|snapshot| &snapshot.vm)
+}
 static PROPOSALS_REALM_SEEN: AtomicBool = AtomicBool::new(false);
 
 fn snapshot_cell(proposals: bool) -> &'static OnceLock<Result<RealmSnapshot, JsError>> {

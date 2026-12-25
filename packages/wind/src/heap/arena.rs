@@ -852,11 +852,21 @@ impl<T: BufferBytes> Arena<T> {
 
     /// The memory of the arena itself, whether anything is in it or not.
     /// The buffers of its values are not part of it.
-    #[cfg(test)]
     pub(crate) fn capacity_bytes(&self) -> usize {
         self.slots.capacity() * Self::SLOT_BYTES
             + (self.meta.free.capacity() + self.meta.written.capacity()) * size_of::<u32>()
             + self.meta.scratch.capacity() * size_of::<u32>()
+            + self.meta.clean.capacity_bytes()
+            + self.meta.parts.capacity_bytes()
+    }
+
+    pub(crate) fn slots_capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    pub(crate) fn meta_bytes(&self) -> usize {
+        (self.meta.free.capacity() + self.meta.written.capacity() + self.meta.scratch.capacity())
+            * size_of::<u32>()
             + self.meta.clean.capacity_bytes()
             + self.meta.parts.capacity_bytes()
     }

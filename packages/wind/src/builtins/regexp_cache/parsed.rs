@@ -100,6 +100,19 @@ pub(super) fn remember(
     });
 }
 
+pub(super) fn memory_bytes() -> usize {
+    PARSED_LITERALS.with_borrow(|cache| {
+        crate::vm::memory::table(
+            cache.map.capacity(),
+            size_of::<((u64, u16), ParsedLiteral)>(),
+        ) + cache
+            .map
+            .values()
+            .map(|entry| size_of_val(&*entry.pattern))
+            .sum::<usize>()
+    })
+}
+
 /// Drops literals that survived a previous full collection without compiling, and frees
 /// the map table once empty so unused parse trees cannot pin pages across runs.
 pub(crate) fn sweep_stale() {

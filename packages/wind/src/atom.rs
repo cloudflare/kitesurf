@@ -337,6 +337,15 @@ pub struct AtomTable {
 }
 
 impl AtomTable {
+    pub(crate) fn memory_bytes(&self) -> usize {
+        use crate::vm::memory::{list, table};
+        self.buf.capacity()
+            + list(&self.offsets)
+            + table(self.table.capacity(), size_of::<u32>())
+            + list(&self.free)
+            + list(&self.last_users)
+    }
+
     /// Creates an empty interning table.
     pub fn new() -> Self {
         Self::default()

@@ -47,7 +47,6 @@ impl BitSet {
         Some(at as u32 * 64 + self.word(at).ilog2())
     }
 
-    #[cfg(test)]
     pub(crate) fn capacity_bytes(&self) -> usize {
         self.words.capacity() * size_of::<u64>()
     }

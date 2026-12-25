@@ -64,6 +64,23 @@ pub(super) struct SourceTable {
 }
 
 impl SourceTables {
+    pub(crate) fn memory_bytes(
+        &self,
+        url: &mut impl FnMut(&Arc<str>),
+        source: &mut impl FnMut(&SourceText),
+    ) -> usize {
+        use crate::vm::memory::list;
+        let mut bytes = list(&self.0);
+        for table in &self.0 {
+            source(&table.source);
+            if let Some(own_url) = &table.own_url {
+                url(own_url);
+            }
+            bytes += list(&table.starts) + list(&table.units);
+        }
+        bytes
+    }
+
     #[optimize(size)]
     pub(super) fn of(&mut self, source: &SourceText) -> &SourceTable {
         let known = self

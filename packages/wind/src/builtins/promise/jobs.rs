@@ -555,6 +555,7 @@ fn drain_slot(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
 /// Drains queued promise and `queueMicrotask` jobs in FIFO order. An error ends the drain
 /// and leaves the rest queued, so that the embedder can report it before it goes on.
 pub fn drain_microtasks(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usize> {
+    vm.note_memory();
     if max_steps == 0 || vm.microtasks.is_empty() {
         return Ok(0);
     }

@@ -77,6 +77,13 @@ impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for SmallMap<K, V> {
 }
 
 impl<K, V> SmallMap<K, V> {
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<(K, V)>()
+            + self.index.as_deref().map_or(0, |idx| {
+                size_of::<Index>() + idx.buckets.capacity() * size_of::<Bucket>()
+            })
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }

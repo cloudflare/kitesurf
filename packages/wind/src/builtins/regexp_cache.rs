@@ -660,6 +660,28 @@ thread_local! {
 const MAX_VALID_LITERALS: usize = 1024;
 const MAX_REMEMBERED_BYTES: usize = 4096;
 
+pub(crate) fn valid_literals_bytes() -> usize {
+    VALID_LITERALS.with_borrow(|m| {
+        crate::vm::memory::table(m.capacity(), size_of::<(Box<str>, SmallVec<[u16; 4]>)>())
+            + m.iter()
+                .map(|(k, v)| k.len() + if v.spilled() { v.capacity() * 2 } else { 0 })
+                .sum::<usize>()
+    })
+}
+
+pub(crate) fn match_scratch_bytes() -> usize {
+    let scratch = MATCH_SCRATCH.with(std::cell::Cell::take);
+    let bytes = scratch.as_ref().map_or(0, |s| {
+        size_of::<regress::MatchScratch>() + size_of_val(s.captures())
+    });
+    MATCH_SCRATCH.with(|cell| cell.set(scratch));
+    bytes
+}
+
+pub(crate) fn parsed_literals_bytes() -> usize {
+    parsed::memory_bytes()
+}
+
 #[inline(never)]
 pub(crate) fn validate_literal(pattern: &str, flags: RegExpFlags) -> Result<(), JsError> {
     if pattern.len() > MAX_REMEMBERED_BYTES {

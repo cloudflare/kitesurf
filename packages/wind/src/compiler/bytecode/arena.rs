@@ -72,6 +72,188 @@ pub struct ChunkArena {
 }
 
 impl ChunkArena {
+    pub(crate) fn memory_bytes(
+        &self,
+        url: &mut impl FnMut(&Arc<str>),
+        source: &mut impl FnMut(&SourceText),
+    ) -> usize {
+        use crate::vm::memory::list;
+        let mut bytes = list(&self.chunks)
+            + list(&self.free)
+            + list(&self.recent)
+            + list(&self.pending_text)
+            + list(&self.renewed)
+            + list(&self.held)
+            + list(&self.unwanted)
+            + list(&self.counted_texts);
+        for chunk in &self.chunks {
+            bytes += chunk.bytes() + chunk.prologue.as_deref().map_or(0, size_of_val);
+            if let Some(source_url) = &chunk.source_url {
+                url(source_url);
+            }
+            if let Some((text, _)) = &chunk.text {
+                source(text);
+            }
+        }
+        bytes
+    }
+
+    fn scan_words(code: &[u32], stats: &mut crate::vm::memory::CodeStats) -> (usize, usize) {
+        use super::{ExtOp, Opcode, WIDE_SLOT_BASE, decode_a, decode_bx, decode_op};
+        use crate::compiler::instruction_words;
+        let mut switch_slots = 0usize;
+        let mut switch_tables = 0usize;
+        let mut pc = 0usize;
+        while pc < code.len() {
+            let word = code[pc];
+            let op = decode_op(word);
+            if matches!(
+                op,
+                Opcode::GetPropIc | Opcode::SetPropIc | Opcode::DefinePropIc | Opcode::CallMethodIc
+            ) {
+                stats.ic_words += 1;
+            }
+            if op == Opcode::Ext {
+                let sub = decode_a(word);
+                if sub == ExtOp::GetWideLocal as u8
+                    || sub == ExtOp::SetWideLocal as u8
+                    || sub == ExtOp::LoadConstWide as u8
+                {
+                    stats.wide_words += 1;
+                }
+            } else if op == Opcode::Mov && decode_bx(word) >= WIDE_SLOT_BASE {
+                stats.wide_words += 1;
+            }
+            if op == Opcode::Switch && code.get(pc + 1) != Some(&super::TYPEOF_SWITCH_TABLE) {
+                switch_slots += usize::from(decode_bx(word)) + 1;
+                switch_tables += 1;
+            }
+            pc += instruction_words(word);
+        }
+        (switch_slots, switch_tables)
+    }
+
+    pub(crate) fn code_parts(&self, stats: &mut crate::vm::memory::CodeStats) {
+        stats.chunks = self.chunks.len();
+        let chunk_size = size_of::<Chunk>();
+        stats.chunk_table.add(
+            self.chunks.len() * chunk_size,
+            self.chunks.capacity() * chunk_size,
+            self.chunks.len(),
+            usize::from(self.chunks.capacity() > 0),
+        );
+        stats.free.add_vec(&self.free);
+        stats.recent.add_vec(&self.recent);
+        stats.pending_text.add_vec(&self.pending_text);
+        stats.renewed.add_vec(&self.renewed);
+        stats.held.add_vec(&self.held);
+        stats.unwanted.add_vec(&self.unwanted);
+        stats.counted_texts.add_vec(&self.counted_texts);
+        for chunk in &self.chunks {
+            chunk.source_url.iter().for_each(|u| stats.add_url(u));
+            chunk.text.iter().for_each(|(s, _)| stats.add_source(s));
+            match &chunk.storage {
+                ChunkStorage::Resident(body) => {
+                    if body.lazy_id().is_some() {
+                        stats.stubs += 1;
+                    } else if body.flags.has(ChunkFlags::HAS_RUN) {
+                        stats.run += 1;
+                    } else {
+                        stats.unrun += 1;
+                        stats.unrun_code += body.code.len() * size_of::<u32>();
+                    }
+                    let body_size = size_of::<ChunkBody>();
+                    stats.bodies.add(body_size, body_size, 1, 1);
+                    stats.words.add_slice(&body.code);
+                    stats.consts.add_vec(&body.consts);
+                    stats.ics.add_slice(&body.ics);
+                    stats.ic_atoms.add_slice(&body.ic_atoms);
+                    stats.pics.add_slice(&body.pics);
+                    stats.upvalues.add_vec(&body.upvalues);
+                    let mut cold_used = 0usize;
+                    if let Some(cold) = body.cold.as_deref() {
+                        stats.cold.add(
+                            size_of::<super::ChunkCold>(),
+                            size_of::<super::ChunkCold>(),
+                            1,
+                            1,
+                        );
+                        stats.atoms.add_vec(&cold.atoms);
+                        stats.handlers.add_slice(&cold.handlers);
+                        stats.children.add_vec(&cold.child_chunks);
+                        if !cold.const_arrays.is_empty() {
+                            let heap = cold
+                                .const_arrays
+                                .iter()
+                                .map(super::ConstArray::heap_bytes)
+                                .sum::<usize>();
+                            let bytes = size_of_val(&*cold.const_arrays) + heap;
+                            let allocs = 1 + cold
+                                .const_arrays
+                                .iter()
+                                .filter(|a| a.heap_bytes() > 0)
+                                .count();
+                            stats
+                                .const_arrays
+                                .add(bytes, bytes, cold.const_arrays.len(), allocs);
+                        }
+                        cold_used = size_of::<super::ChunkCold>()
+                            + cold.atoms.len() * size_of::<Atom>()
+                            + size_of_val(&*cold.handlers)
+                            + cold.child_chunks.len() * size_of::<ChunkId>()
+                            + size_of_val(&*cold.const_arrays)
+                            + cold
+                                .const_arrays
+                                .iter()
+                                .map(super::ConstArray::heap_bytes)
+                                .sum::<usize>();
+                    }
+                    let runs = size_of_val(&*body.spans.runs);
+                    let index = size_of_val(body.span_index());
+                    let span_bytes = runs + index;
+                    let span_allocs = usize::from(!body.spans.runs.is_empty())
+                        + usize::from(!body.span_index().is_empty());
+                    stats.spans.add(
+                        span_bytes,
+                        span_bytes,
+                        body.spans.words as usize,
+                        span_allocs,
+                    );
+                    let (switch_slots, switch_tables) = Self::scan_words(&body.code, stats);
+                    if switch_slots > 0 {
+                        let bytes = switch_slots.min(body.consts.len()) * size_of::<Value>();
+                        stats.consts.used = stats.consts.used.saturating_sub(bytes);
+                        stats.consts.reserved = stats.consts.reserved.saturating_sub(bytes);
+                        stats.switches.add(bytes, bytes, switch_tables, 0);
+                    }
+                    let fixed = size_of::<Chunk>() + size_of::<ChunkBody>();
+                    let used = fixed
+                        + body.code.len() * size_of::<u32>()
+                        + body.consts.len() * size_of::<Value>()
+                        + body.ics.len() * size_of::<InlineCache>()
+                        + body.ic_atoms.len() * size_of::<Atom>()
+                        + body.pics.len() * size_of::<super::PicTable>()
+                        + body.upvalues.len() * size_of::<UpvalueDesc>()
+                        + cold_used
+                        + span_bytes;
+                    let reserved = size_of::<Chunk>() + body.bytes();
+                    stats.add_function(body.code.len(), used, reserved);
+                }
+                ChunkStorage::Swapped(meta) => {
+                    stats.evicted += 1;
+                    let bytes = meta.bytes();
+                    let allocs = 1
+                        + usize::from(!meta.roots.is_empty())
+                        + usize::from(!meta.atoms.is_empty())
+                        + usize::from(!meta.children.is_empty());
+                    stats.swapped.add(bytes, bytes, 1, allocs);
+                }
+                ChunkStorage::Freed(_) => stats.freed += 1,
+                ChunkStorage::Lazy(_) => stats.stubs += 1,
+            }
+        }
+    }
+
     /// Creates an empty chunk arena.
     pub fn new() -> Self {
         Self::default()

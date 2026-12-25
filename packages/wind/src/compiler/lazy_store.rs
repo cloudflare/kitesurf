@@ -321,7 +321,7 @@ impl LazyStore {
         cut(&mut self.scripts, &mut self.script_free);
     }
 
-    #[cfg(all(test, not(feature = "gc_zeal")))]
+    #[allow(dead_code)]
     pub(crate) fn capacity_bytes(&self) -> usize {
         let ids =
             (self.entry_free.capacity() + self.script_free.capacity() + self.pending.capacity())
@@ -329,6 +329,48 @@ impl LazyStore {
         self.entries.capacity() * size_of::<Option<Box<LazyEntry>>>()
             + self.scripts.capacity() * size_of::<Option<LazyScript>>()
             + ids
+    }
+
+    pub(crate) fn memory_parts(
+        &self,
+        text: &mut impl FnMut(&SourceText),
+    ) -> crate::vm::memory::LazyStats {
+        use crate::vm::memory::{LazyStats, list};
+        let mut stats = LazyStats::default();
+        let mut seen: FxHashSet<usize> = FxHashSet::default();
+        stats.scripts_cap = self.scripts.capacity();
+        stats.scripts_vec_b = list(&self.scripts);
+        for script in self.scripts.iter().flatten() {
+            text(&script.source);
+            if script.live > 0 {
+                stats.scripts_live += 1;
+            }
+        }
+        stats.entries_cap = self.entries.capacity();
+        stats.entries_vec_b = list(&self.entries);
+        stats.meta_b = list(&self.entry_free) + list(&self.script_free) + list(&self.pending);
+        for entry in self.entries.iter().flatten() {
+            stats.entries_live += 1;
+            stats.entries_box_b += size_of::<LazyEntry>();
+            stats.plan_pairs_b += list(&entry.plan.pairs);
+            stats.plan_descs_b += list(&entry.plan.descs);
+            stats.privates_b += list(&entry.span.context.privates);
+            if let Some(snapshot) = &entry.span.context.compiler
+                && seen.insert(Arc::as_ptr(snapshot) as usize)
+            {
+                stats.snapshots_n += 1;
+                stats.snapshots_b += exact_snapshot_bytes(snapshot);
+            }
+        }
+        stats.total_bytes = stats.entries_vec_b
+            + stats.entries_box_b
+            + stats.plan_pairs_b
+            + stats.plan_descs_b
+            + stats.privates_b
+            + stats.snapshots_b
+            + stats.scripts_vec_b
+            + stats.meta_b;
+        stats
     }
 
     /// Restores a taken entry so a failed first call can retry.
@@ -408,6 +450,31 @@ fn cut<T>(slots: &mut Vec<Option<T>>, free: &mut Vec<u32>) {
         trim_list(slots);
         trim_list(free);
     }
+}
+
+fn exact_snapshot_bytes(snapshot: &LazyCompilerSnapshot) -> usize {
+    use crate::vm::memory::{list, table};
+    let mut bytes = 2 * size_of::<usize>()
+        + size_of::<LazyCompilerSnapshot>()
+        + list(&snapshot.parents)
+        + list(&snapshot.private_scopes)
+        + table(snapshot.const_atoms.capacity(), size_of::<Atom>());
+    for parent in &snapshot.parents {
+        bytes += list(&parent.scopes)
+            + list(&parent.dynamic_scopes)
+            + list(&parent.eval.eval_vars)
+            + table(
+                parent.const_regs.capacity(),
+                size_of::<(u8, crate::value::Value)>(),
+            );
+        for frame in &parent.scopes {
+            bytes += list(&frame.bindings);
+        }
+    }
+    for frame in &snapshot.private_scopes {
+        bytes += list(frame);
+    }
+    bytes
 }
 
 fn snapshot_bytes(snapshot: &LazyCompilerSnapshot) -> u64 {
@@ -505,7 +572,8 @@ fn compile_script_with(
         vm.proposals,
         preparse_min_bytes,
     )?;
-    with_vm_store(vm, |vm, store| {
+    let _ast = crate::vm::memory::Held::ast(&program);
+    let result = with_vm_store(vm, |vm, store| {
         store.proposals = vm.proposals;
         let script = store.reserve_script(source.len());
         let result = crate::compiler::compile_script_in_vm(
@@ -517,6 +585,8 @@ fn compile_script_with(
             store,
             script,
         );
+        vm.note_memory_with_store(store);
+        drop(_ast);
         drop(program);
         if result.is_ok() {
             let text = into_text();
@@ -530,7 +600,9 @@ fn compile_script_with(
         }
         store.drop_empty_script(script);
         result
-    })
+    });
+    vm.note_memory();
+    result
 }
 
 /// Compiles a parsed dynamic function with the VM lazy store attached.
@@ -579,6 +651,18 @@ pub(crate) fn compile_lazy_entry(
     atoms: &mut crate::atom::AtomTable,
     chunks: &mut ChunkArena,
 ) -> Result<ChunkId, JsError> {
+    compile_lazy_entry_keep_ast(store, entry, source_all, heap, atoms, chunks).map(|(id, _)| id)
+}
+
+#[optimize(size)]
+fn compile_lazy_entry_keep_ast(
+    store: &mut LazyStore,
+    entry: &LazyEntry,
+    source_all: &str,
+    heap: &mut Heap,
+    atoms: &mut crate::atom::AtomTable,
+    chunks: &mut ChunkArena,
+) -> Result<(ChunkId, crate::parser::ast::Program), JsError> {
     let _nesting = crate::nesting::start();
     store.begin();
     let span = &entry.span;
@@ -690,7 +774,7 @@ pub(crate) fn compile_lazy_entry(
     if span.kind == FunctionKind::Method {
         chunks.set_text_span(chunk_id, Span::new(span.source_start, span.source_end));
     }
-    Ok(chunk_id)
+    Ok((chunk_id, parsed))
 }
 
 /// Compiles the deferred function behind `lazy_id` into its stub chunk slot in place. A frame
@@ -709,26 +793,33 @@ pub(crate) fn compile_lazy_at(
             store.restore_entry(lazy_id, entry);
             return Err(internal("missing lazy script source"));
         };
+        let _src = crate::vm::memory::Held::source_text(&source);
         let url = vm
             .chunks
             .get(chunk_id)
             .and_then(|chunk| chunk.source_url.clone());
         let first_new = vm.chunks.mark();
-        let outcome = compile_lazy_entry(
+        let outcome = match compile_lazy_entry_keep_ast(
             store,
             entry.as_ref(),
             &source,
             &mut vm.heap,
             &mut vm.atoms,
             &mut vm.chunks,
-        )
-        .and_then(|root| {
-            if vm.chunks.replace_lazy_chunk(chunk_id, root) {
-                Ok(())
-            } else {
-                Err(internal("lazy chunk replacement failed"))
+        ) {
+            Ok((root, parsed)) => {
+                let _ast = crate::vm::memory::Held::ast(&parsed);
+                vm.note_memory_with_store(store);
+                drop(_ast);
+                drop(parsed);
+                if vm.chunks.replace_lazy_chunk(chunk_id, root) {
+                    Ok(())
+                } else {
+                    Err(internal("lazy chunk replacement failed"))
+                }
             }
-        });
+            Err(error) => Err(error),
+        };
         if let Err(error) = outcome {
             // A page can call a function that does not compile again and again.
             vm.chunks.body_bytes = vm.chunks.body_bytes.saturating_sub(store.undo_pending());
@@ -747,6 +838,7 @@ pub(crate) fn compile_lazy_at(
         vm.chunks.body_bytes = vm.chunks.body_bytes.saturating_sub(entry.bytes());
         store.free_entry(lazy_id);
         store.release_script(entry.script);
+        vm.note_memory_with_store(store);
         Ok(())
     })
 }

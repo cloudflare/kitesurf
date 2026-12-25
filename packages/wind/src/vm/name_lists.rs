@@ -269,6 +269,41 @@ pub(crate) struct NameLists {
 }
 
 impl NameLists {
+    pub(crate) fn memory_bytes(&self) -> usize {
+        let mut bytes = 0usize;
+        if let Some(tables) = self.tables() {
+            bytes += size_of::<Tables>();
+            let mut seen = rustc_hash::FxHashSet::default();
+            for entry in &tables.shape_keys {
+                if let ShapeKeys::Plain(keys) = &entry.keys {
+                    let ptr = keys.as_ptr() as usize;
+                    if seen.insert(ptr) {
+                        bytes += keys.len() * size_of::<ShapeKey>() + 2 * size_of::<usize>();
+                    }
+                }
+            }
+        }
+        if let Some(json) = self.json.as_deref() {
+            bytes += size_of::<JsonCaches>() + json.buf.capacity();
+            if let Some(parse_shapes) = json.parse_shapes.as_deref() {
+                bytes += size_of_val(parse_shapes);
+            }
+            let mut seen = rustc_hash::FxHashSet::default();
+            for entry in &json.layouts {
+                if let JsonShapePlan::Plain(layout) = &entry.plan {
+                    let ptr = Arc::as_ptr(layout) as usize;
+                    if seen.insert(ptr) {
+                        bytes += size_of::<JsonPlainLayout>()
+                            + 2 * size_of::<usize>()
+                            + size_of_val(&*layout.bytes)
+                            + size_of_val(&*layout.entries);
+                    }
+                }
+            }
+        }
+        bytes
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             tables: Some(Box::new(Tables::empty())),

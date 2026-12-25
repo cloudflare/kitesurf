@@ -369,6 +369,30 @@ unsafe fn zero_allocated(ptr: *mut u8, size: usize, fresh: usize, zero_pages: bo
 }
 pub(crate) struct TalcHeap<P: PageSource>(Talc<HeapOom<P>>, #[cfg(test)] usize);
 impl<P: PageSource> TalcHeap<P> {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn layout_stats(&self) -> (usize, usize, usize, bool) {
+        let oom = &self.0.oom_handler;
+        let top = oom.4;
+        if top.base.is_null() {
+            return (0, 0, 0, false);
+        }
+        let (gap, hi_span) = if top.at_end {
+            let acme = oom.1.get_base_acme().map_or(0, |(_, end)| end as usize);
+            ((top.base as usize).saturating_sub(acme), 0)
+        } else {
+            let acme = top
+                .low_heap
+                .get_base_acme()
+                .map_or(0, |(_, end)| end as usize);
+            let hi = oom
+                .1
+                .get_base_acme()
+                .map_or(0, |(b, e)| (e as usize).saturating_sub(b as usize));
+            ((top.base as usize).saturating_sub(acme), hi)
+        };
+        (top.size, gap, hi_span, top.at_end)
+    }
+
     #[rustfmt::skip]
     pub(crate) const fn new(pages: P) -> Self {
         Self(Talc::new(HeapOom::new(pages)), #[cfg(test)] 0)
