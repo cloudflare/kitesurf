@@ -223,9 +223,7 @@ const uncurriedBinder = Reflect.apply(nativeBind, nativeBind, [nativeCall]) as (
 function bindPeekCall<T>(fn: unknown): T {
   return uncurriedBinder(fn) as T;
 }
-const peekMapGet = bindPeekCall<<K, V>(map: Map<K, V>, key: K) => V | undefined>(
-  Map.prototype.get,
-);
+const peekMapGet = bindPeekCall<<K, V>(map: Map<K, V>, key: K) => V | undefined>(Map.prototype.get);
 const peekHasOwn = bindPeekCall<(obj: object, key: PropertyKey) => boolean>(
   Object.prototype.hasOwnProperty,
 );

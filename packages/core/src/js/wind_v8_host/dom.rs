@@ -13,7 +13,6 @@ use blitz_traits::NodeId;
 use js_sys::Function;
 use wasm_bindgen::{JsCast, JsValue};
 use wind::host::HostHandle;
-use wind::value::Value;
 use wind::vm::Vm;
 
 use super::convert::v8_to_wind;
