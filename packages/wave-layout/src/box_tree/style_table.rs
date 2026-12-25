@@ -13,6 +13,16 @@ use crate::style_extract::{AnchorRare, BoxStyle, StyleInterner};
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(std::mem::size_of::<StyleEntry>() == 168);
 
+/// Slots per chunk of the style arena. A chunk never moves, so growing the arena leaves every id
+/// where it is, and the room a page does not use stays under one chunk.
+const CHUNK_SHIFT: u32 = 5;
+const CHUNK_LEN: usize = 1 << CHUNK_SHIFT;
+const CHUNK_MASK: usize = CHUNK_LEN - 1;
+
+/// Holder count of a slot whose style is gone. No style has this many holders, so a vacant slot
+/// needs no byte of its own.
+const VACANT: u32 = u32::MAX;
+
 fn refers_to_anchor(style: &BoxStyle) -> bool {
     style
         .anchor_rare()
@@ -21,25 +31,81 @@ fn refers_to_anchor(style: &BoxStyle) -> bool {
 
 /// The hash comes first, so the eight bytes it aligns to are not padding: the entry is 168
 /// bytes, where the order before left eight bytes of padding after the style.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct StyleEntry {
     hash: u64,
     style: BoxStyle,
-    /// Boxes with this style, plus the style whose inline text override it is. Boxes only count
-    /// from the first restyle on, so nothing may be freed before that.
+    /// Boxes with this style, plus the style whose inline text override it is, or `VACANT`. Boxes
+    /// only count from the first restyle on, so nothing may be freed before that.
     holders: u32,
 }
 
-/// Entries are boxed so that a freed style gives its memory back and leaves one pointer behind.
-/// The number of boxes bounds those pointers, and new boxes come with a new table.
+impl StyleEntry {
+    /// A slot with nothing in it, ready to be filled by the next style.
+    fn vacant() -> Self {
+        Self {
+            hash: 0,
+            style: BoxStyle::default(),
+            holders: VACANT,
+        }
+    }
+
+    #[inline]
+    fn is_live(&self) -> bool {
+        self.holders != VACANT
+    }
+
+    /// Let go of the style this slot held, so the shared fields and fonts it points at are not kept
+    /// alive by a slot that nothing can reach.
+    fn vacate(&mut self) {
+        self.hash = 0;
+        self.style = BoxStyle::default();
+        self.holders = VACANT;
+    }
+}
+
+/// Slot numbers plus one by style hash, zero for an empty bucket. The hash itself stays in the
+/// entry, so a bucket costs four bytes where a `u64` key would cost sixteen.
+#[derive(Debug, Default)]
+struct HashIndex {
+    buckets: Vec<u32>,
+    len: usize,
+}
+
+impl HashIndex {
+    /// The bucket `hash` probes first, in a table of `mask + 1` buckets. The multiply spreads the
+    /// low bits a 32-bit hasher returns over the top of the word, which the mask then reads.
+    #[inline]
+    fn home(hash: u64, mask: usize) -> usize {
+        let mixed = (hash ^ (hash >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((mixed >> 32) as usize) & mask
+    }
+
+    #[inline]
+    fn mask(&self) -> Option<usize> {
+        self.buckets.len().checked_sub(1)
+    }
+
+    /// Whether one more style fits without more than seven eighths of the buckets being taken.
+    #[inline]
+    fn fits_one_more(&self) -> bool {
+        let capacity = self.buckets.len();
+        capacity > 0 && self.len + 1 <= capacity - capacity / 8
+    }
+}
+
+/// Styles live in fixed-size chunks, so growing the table never copies a style and the room a page
+/// does not use stays under one chunk.
 #[derive(Debug, Default)]
 pub(super) struct StyleTable {
-    entries: Vec<Option<Box<StyleEntry>>>,
+    chunks: Vec<Vec<StyleEntry>>,
+    /// Slots that exist, live or vacant: one past the highest id this table hands out.
+    slots: usize,
     vacant: Vec<StyleId>,
     /// Styles that had no holder at some point of the restyle. They can still get one before it
     /// ends, so they are only freed then.
     unheld: Vec<StyleId>,
-    by_hash: FxHashMap<u64, StyleId>,
+    by_hash: HashIndex,
     inline_text: FxHashMap<StyleId, StyleId>,
     /// Shares the rare fields and fonts of the styles this table takes in.
     interner: StyleInterner,
@@ -52,58 +118,114 @@ impl StyleTable {
     /// Add a style, or return the equal one that is there. Most boxes that no element has, and
     /// elements whose computed styles differ in what layout does not read, come to a known style.
     pub(super) fn push(&mut self, mut style: BoxStyle, hash: u64) -> StyleId {
-        if let Some(known) = self.find(&style, hash) {
+        if let Some(known) = self.probe(&style, hash) {
             return known;
         }
         self.interner.adopt(&mut style);
         self.with_anchors += usize::from(refers_to_anchor(&style));
         self.with_vertical_text += usize::from(style.writing_mode.is_vertical());
-        let entry = Some(Box::new(StyleEntry {
-            style,
+        let entry = StyleEntry {
             hash,
+            style,
             holders: 0,
-        }));
-        let id = if let Some(id) = self.vacant.pop() {
-            self.entries[id.0 as usize] = entry;
-            id
-        } else {
-            let index = u32::try_from(self.entries.len()).expect("style table exceeded u32");
-            self.entries.push(entry);
-            StyleId(index)
         };
-        self.by_hash.entry(hash).or_insert(id);
+        let id = self.place(entry, hash);
         if self.counts_boxes {
             self.unheld.push(id);
         }
         id
     }
 
-    /// The index holds one style of every hash, and only a collision looks at the slots after it.
-    /// A style in an earlier slot is missed then, which does no more than store it twice.
+    /// The slot of an equal style, or none. The hash leads to a cluster of buckets and the entry
+    /// confirms the style, so two styles that share a hash only cost one more bucket.
+    fn probe(&self, style: &BoxStyle, hash: u64) -> Option<StyleId> {
+        let mask = self.by_hash.mask()?;
+        let mut bucket = HashIndex::home(hash, mask);
+        loop {
+            let raw = *self.by_hash.buckets.get(bucket)?;
+            if raw == 0 {
+                return None;
+            }
+            let id = StyleId(raw - 1);
+            if let Some(entry) = self.slot_at(id.0 as usize) {
+                if entry.hash == hash && entry.style == *style {
+                    return Some(id);
+                }
+            }
+            bucket = (bucket + 1) & mask;
+        }
+    }
+
+    /// The index holds one style of every hash, and only a collision walks past its first bucket.
     pub(super) fn find(&self, style: &BoxStyle, hash: u64) -> Option<StyleId> {
-        let first = self.by_hash.get(&hash)?.0 as usize;
-        let mut rest = self.entries.get(first..)?.iter();
-        let head = rest.next()?;
+        let found = self.probe(style, hash);
         #[cfg(test)]
-        crate::lookup_steps::record();
-        if let Some(entry) = head.as_ref() {
-            if entry.hash == hash && entry.style == *style {
-                return Some(StyleId(first as u32));
+        {
+            if found.is_some() {
+                crate::lookup_steps::record();
             }
         }
-        rest.position(|entry| {
-            #[cfg(test)]
-            crate::lookup_steps::record();
-            entry
-                .as_ref()
-                .is_some_and(|entry| entry.hash == hash && entry.style == *style)
-        })
-        .map(|offset| StyleId((first + 1 + offset) as u32))
+        found
+    }
+
+    /// Put a style in the first free slot, or in a new one at the end.
+    fn place(&mut self, entry: StyleEntry, hash: u64) -> StyleId {
+        self.reserve_bucket();
+        if let Some(id) = self.vacant.pop().filter(|&id| (id.0 as usize) < self.slots) {
+            if let Some(slot) = self.slot_at_mut(id.0 as usize) {
+                *slot = entry;
+                self.index_write(id, hash);
+                return id;
+            }
+        }
+        let id = self.append_new(entry);
+        self.index_write(id, hash);
+        id
+    }
+
+    /// Add a slot at the end of the arena, in a new chunk when the last one is full.
+    fn append_new(&mut self, entry: StyleEntry) -> StyleId {
+        let index = u32::try_from(self.slots).expect("style table exceeded u32");
+        if index & CHUNK_MASK == 0 {
+            self.chunks.push(vec![StyleEntry::vacant(); CHUNK_LEN]);
+        }
+        let slot = self
+            .chunks
+            .get_mut(index >> CHUNK_SHIFT)
+            .and_then(|chunk| chunk.get_mut(index & CHUNK_MASK));
+        if let Some(slot) = slot {
+            *slot = entry;
+        }
+        self.slots = index + 1;
+        StyleId(index)
+    }
+
+    #[inline]
+    fn slot_at(&self, index: usize) -> Option<&StyleEntry> {
+        if index >= self.slots {
+            return None;
+        }
+        self.chunks
+            .get(index >> CHUNK_SHIFT)?
+            .get(index & CHUNK_MASK)
+            .filter(|entry| entry.is_live())
+    }
+
+    /// The slot at `index`, live or vacant: a caller that must leave a freed style alone checks
+    /// `is_live` itself.
+    #[inline]
+    fn slot_at_mut(&mut self, index: usize) -> Option<&mut StyleEntry> {
+        if index >= self.slots {
+            return None;
+        }
+        self.chunks
+            .get_mut(index >> CHUNK_SHIFT)?
+            .get_mut(index & CHUNK_MASK)
     }
 
     #[inline]
     fn entry(&self, id: StyleId) -> Option<&StyleEntry> {
-        self.entries.get(id.0 as usize)?.as_deref()
+        self.slot_at(id.0 as usize)
     }
 
     #[inline]
@@ -118,24 +240,123 @@ impl StyleTable {
 
     #[inline]
     pub(super) fn slot_count(&self) -> usize {
-        self.entries.len()
+        self.slots
     }
 
     /// Give back the room the tables grew for a larger page, or for styles that a restyle freed.
     /// The interner only shares fields between the styles one build pushes, and each style holds
     /// its own reference, so its map is dead weight once that build is done.
     pub(super) fn shrink(&mut self) {
-        self.entries.shrink_to_fit();
+        self.chunks.shrink_to_fit();
         self.vacant.shrink_to_fit();
         self.unheld.shrink_to_fit();
-        self.by_hash.shrink_to_fit();
+        self.compact_index();
         self.inline_text.shrink_to_fit();
         self.interner.clear();
     }
 
+    /// Give the index the room that its live styles need, and none that freed ones left behind.
+    fn compact_index(&mut self) {
+        let live = self.by_hash.len;
+        let mut capacity = 0usize;
+        if live > 0 {
+            capacity = 8;
+            while live > capacity - capacity / 8 {
+                capacity *= 2;
+            }
+        }
+        if capacity == self.by_hash.buckets.len() {
+            self.by_hash.buckets.shrink_to_fit();
+            return;
+        }
+        self.rehash(capacity);
+    }
+
+    /// Make room for one more bucket, doubling the index when more than seven eighths are taken.
+    fn reserve_bucket(&mut self) {
+        if self.by_hash.fits_one_more() {
+            return;
+        }
+        let capacity = if self.by_hash.buckets.is_empty() {
+            8
+        } else {
+            self.by_hash.buckets.len() * 2
+        };
+        self.rehash(capacity);
+    }
+
+    /// Lay the index out again with room for `capacity` buckets, one for every live style.
+    fn rehash(&mut self, capacity: usize) {
+        let mut buckets = vec![0u32; capacity];
+        if capacity > 0 {
+            let mask = capacity - 1;
+            for index in 0..self.slots {
+                let Some(entry) = self.slot_at(index) else {
+                    continue;
+                };
+                let mut bucket = HashIndex::home(entry.hash, mask);
+                while buckets[bucket] != 0 {
+                    bucket = (bucket + 1) & mask;
+                }
+                buckets[bucket] = index as u32 + 1;
+            }
+        }
+        self.by_hash.buckets = buckets;
+    }
+
+    /// Point `hash` at `id`, which is live and holds that hash.
+    fn index_write(&mut self, id: StyleId, hash: u64) {
+        let Some(mask) = self.by_hash.mask() else {
+            return;
+        };
+        let mut bucket = HashIndex::home(hash, mask);
+        while self.by_hash.buckets[bucket] != 0 {
+            bucket = (bucket + 1) & mask;
+        }
+        self.by_hash.buckets[bucket] = id.0 + 1;
+        self.by_hash.len += 1;
+    }
+
+    /// Take `id` out of the index and shift the rest of its cluster back, so no bucket needs a
+    /// tombstone and a lookup never walks through freed styles.
+    fn index_remove(&mut self, id: StyleId, hash: u64) {
+        let Some(mask) = self.by_hash.mask() else {
+            return;
+        };
+        let raw = id.0 + 1;
+        let mut hole = HashIndex::home(hash, mask);
+        loop {
+            let found = self.by_hash.buckets[hole];
+            if found == raw {
+                break;
+            }
+            if found == 0 {
+                return;
+            }
+            hole = (hole + 1) & mask;
+        }
+        self.by_hash.len -= 1;
+        let mut next = (hole + 1) & mask;
+        loop {
+            let moved = self.by_hash.buckets[next];
+            if moved == 0 {
+                break;
+            }
+            let home = self
+                .slot_at(moved as usize - 1)
+                .map_or(next, |entry| HashIndex::home(entry.hash, mask));
+            if (hole.wrapping_sub(home) & mask) < (next.wrapping_sub(home) & mask) {
+                self.by_hash.buckets[hole] = moved;
+                hole = next;
+            }
+            next = (next + 1) & mask;
+        }
+        self.by_hash.buckets[hole] = 0;
+    }
+
     #[cfg(test)]
     pub(super) fn live_count(&self) -> usize {
-        self.entries.len() - self.vacant.len()
+        self.slots - self.vacant.len()
     }
 
     #[inline]
@@ -177,7 +398,7 @@ impl StyleTable {
             crate::lookup_steps::record();
             self.hold(id);
         }
-        self.unheld = (0..self.entries.len() as u32).map(StyleId).collect();
+        self.unheld = (0..self.slots as u32).map(StyleId).collect();
     }
 
     /// Take in the boxes that were added to a tree, with these styles. Of the ones from `start` on,
@@ -194,28 +415,48 @@ impl StyleTable {
         // Nobody knows yet which of the older styles are in use, and their slots are all taken. So
         // the new ones are at the end.
         let ends = used.iter().map(|id| id.0 as usize + 1);
-        let end = ends.max().unwrap_or(0).max(start);
-        for (index, entry) in (0u32..).zip(&self.entries).skip(end) {
-            let Some(entry) = entry else {
+        let end = ends.max().unwrap_or(0).max(start).min(self.slots);
+        for index in end..self.slots {
+            let id = StyleId(index as u32);
+            let Some(entry) = self.slot_at(index) else {
                 continue;
             };
-            if self.by_hash.get(&entry.hash) == Some(&StyleId(index)) {
-                self.by_hash.remove(&entry.hash);
+            let (hash, anchor, vertical) = (
+                entry.hash,
+                refers_to_anchor(&entry.style),
+                entry.style.writing_mode.is_vertical(),
+            );
+            if let Some(slot) = self.slot_at_mut(index) {
+                slot.vacate();
             }
-            self.with_anchors -= usize::from(refers_to_anchor(&entry.style));
-            self.with_vertical_text -= usize::from(entry.style.writing_mode.is_vertical());
+            self.index_remove(id, hash);
+            self.with_anchors -= usize::from(anchor);
+            self.with_vertical_text -= usize::from(vertical);
         }
-        self.entries.truncate(end);
+        self.slots = end;
+        self.trim_chunks();
+    }
+
+    /// Drop the chunks that hold no slot any more, and the ids that named them.
+    fn trim_chunks(&mut self) {
+        self.chunks.truncate(self.slots.div_ceil(CHUNK_LEN));
+        self.vacant.retain(|id| (id.0 as usize) < self.slots);
     }
 
     pub(super) fn hold(&mut self, id: StyleId) {
-        if let Some(entry) = self.entry_mut(id) {
+        if let Some(entry) = self
+            .slot_at_mut(id.0 as usize)
+            .filter(|entry| entry.is_live())
+        {
             entry.holders += 1;
         }
     }
 
     pub(super) fn release(&mut self, id: StyleId) {
-        let Some(entry) = self.entry_mut(id) else {
+        let Some(entry) = self
+            .slot_at_mut(id.0 as usize)
+            .filter(|entry| entry.is_live())
+        else {
             return;
         };
         entry.holders -= 1;
@@ -227,24 +468,28 @@ impl StyleTable {
     pub(super) fn free_unheld(&mut self) {
         self.interner.clear();
         while let Some(id) = self.unheld.pop() {
-            let slot = &mut self.entries[id.0 as usize];
-            let Some(entry) = slot.take_if(|entry| entry.holders == 0) else {
+            let Some(entry) = self.entry(id) else {
                 continue;
             };
-            if self.by_hash.get(&entry.hash) == Some(&id) {
-                self.by_hash.remove(&entry.hash);
+            if entry.holders != 0 {
+                continue;
             }
-            self.with_anchors -= usize::from(refers_to_anchor(&entry.style));
-            self.with_vertical_text -= usize::from(entry.style.writing_mode.is_vertical());
+            let (hash, anchor, vertical) = (
+                entry.hash,
+                refers_to_anchor(&entry.style),
+                entry.style.writing_mode.is_vertical(),
+            );
+            if let Some(slot) = self.slot_at_mut(id.0 as usize) {
+                slot.vacate();
+            }
+            self.index_remove(id, hash);
+            self.with_anchors -= usize::from(anchor);
+            self.with_vertical_text -= usize::from(vertical);
             self.vacant.push(id);
             let text = self.inline_text.remove(&id);
             if let Some(text) = text.filter(|&text| text != id) {
                 self.release(text);
             }
         }
-    }
-
-    fn entry_mut(&mut self, id: StyleId) -> Option<&mut StyleEntry> {
-        self.entries.get_mut(id.0 as usize)?.as_deref_mut()
     }
 }

@@ -16,13 +16,17 @@ use crate::BoxId;
 #[derive(Debug)]
 pub(crate) struct KeptBoxes(Vec<Option<BoxId>>);
 
+/// A box that pairs up with one in the new tree. The parent index carries the one bit that says
+/// whether the pair is intact, so a pair costs twelve bytes where a flag of its own cost sixteen.
 #[derive(Clone, Copy)]
 struct Pair {
     old: BoxId,
     new: BoxId,
     parent: u32,
-    is_intact: bool, // No box in it changed, came or went.
 }
+
+/// Set on `Pair::parent` when a box in the pair changed, came or went.
+const NOT_INTACT: u32 = 1 << 31;
 
 impl KeptBoxes {
     pub(crate) fn between(old: &BoxTree, new: &BoxTree) -> Self {
@@ -43,10 +47,10 @@ impl KeptBoxes {
         }
         for index in (0..pairs.len()).rev() {
             let pair = pairs[index];
-            if pair.is_intact {
+            if pair.is_intact() {
                 kept.0[pair.old.index() as usize] = Some(pair.new);
             } else {
-                pairs[pair.parent as usize].is_intact = false;
+                pairs[pair.parent()].mark_changed();
             }
         }
         kept
@@ -65,12 +69,21 @@ impl KeptBoxes {
 
 impl Pair {
     fn new(old: BoxId, new: BoxId, parent: u32) -> Self {
-        Self {
-            old,
-            new,
-            parent,
-            is_intact: true,
-        }
+        Self { old, new, parent }
+    }
+
+    /// Whether no box in it changed, came or went.
+    fn is_intact(self) -> bool {
+        self.parent & NOT_INTACT == 0
+    }
+
+    fn parent(self) -> usize {
+        (self.parent & !NOT_INTACT) as usize
+    }
+
+    /// Record that a box in it changed, came or went.
+    fn mark_changed(&mut self) {
+        self.parent |= NOT_INTACT;
     }
 }
 
@@ -87,7 +100,7 @@ fn affects_all_layouts(old: &BoxTree, new: &BoxTree) -> bool {
 fn pair_children(old: &BoxTree, new: &BoxTree, pairs: &mut Vec<Pair>, parent: u32) {
     let pair = pairs[parent as usize];
     if !looks_same(old, pair.old, new, pair.new) {
-        pairs[parent as usize].is_intact = false;
+        pairs[parent as usize].mark_changed();
         return;
     }
     let (mut before, mut after) = (old.children(pair.old), new.children(pair.new));
@@ -97,10 +110,11 @@ fn pair_children(old: &BoxTree, new: &BoxTree, pairs: &mut Vec<Pair>, parent: u3
                 pairs.push(Pair::new(a, b, parent));
             }
             (old_tail, new_tail) => {
-                pairs[parent as usize].is_intact = old_tail.is_none() && new_tail.is_none();
-                if pairs[parent as usize].is_intact {
+                let intact = old_tail.is_none() && new_tail.is_none();
+                if intact {
                     return;
                 }
+                pairs[parent as usize].mark_changed();
                 let mut unpaired: FxHashMap<NodeId, BoxId> = new_tail
                     .into_iter()
                     .chain(after)

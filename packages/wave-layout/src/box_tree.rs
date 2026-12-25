@@ -292,9 +292,11 @@ fn shrink_string(string: &mut String) {
 }
 
 /// Room a fresh arena starts with, and the size below which it doubles. A larger arena adds a
-/// quarter of what it holds instead, so its spare room stays a small share of the page.
+/// quarter of what it holds instead, so its spare room stays a small share of the page, and an
+/// eighth past `ARENA_FRACTION_UNDER` boxes, where a quarter is already a megabyte of slack.
 const ARENA_MIN_ROOM: usize = 64;
 const ARENA_DOUBLE_UNDER: usize = 8 * 1024;
+const ARENA_FRACTION_UNDER: usize = 32 * 1024;
 
 /// Boxes in allocation order. Nothing is freed before the tree is rebuilt, so a flat vector
 /// gives one lookup per access and no per-chunk allocation.
@@ -313,16 +315,18 @@ impl BoxArena {
         id
     }
 
-    /// Double the room while the arena is small, then add a quarter of its capacity. A doubled
-    /// arena holds as much spare room as boxes, and that room stays live through the layout.
+    /// Double the room while the arena is small, then add a quarter of its capacity, or an eighth
+    /// once it is large: the room a grow adds stays live through the layout.
     #[cold]
     #[inline(never)]
     fn grow(&mut self) {
         let capacity = self.0.capacity();
         let room = if capacity < ARENA_DOUBLE_UNDER {
             capacity.max(ARENA_MIN_ROOM)
-        } else {
+        } else if capacity < ARENA_FRACTION_UNDER {
             capacity / 4
+        } else {
+            capacity / 8
         };
         self.0.reserve_exact(room);
     }
