@@ -104,6 +104,45 @@ impl super::Heap {
         Some(elements)
     }
 
+    /// Reports whether storing `value` over `current` leaves the slot observably unchanged,
+    /// matching `Object.is` across `i32`/`f64` forms while keeping `+0` and `-0.0` distinct.
+    #[inline]
+    pub(crate) fn same_element_value(current: Value, value: Value) -> bool {
+        if current.to_bits() == value.to_bits() {
+            return true;
+        }
+        if current.is_i32() && value.is_f64() {
+            return f64::from(current.as_i32_unchecked()).to_bits() == value.to_bits();
+        }
+        if current.is_f64() && value.is_i32() {
+            return current.to_bits() == f64::from(value.as_i32_unchecked()).to_bits();
+        }
+        false
+    }
+
+    /// Overwrites an existing element of a plain `FLAG_SHARED_ELEMENTS` array, skipping cloning
+    /// when `value` matches the stored element; holes and appends return `None` for the full path.
+    #[inline(never)]
+    pub(crate) fn overwrite_shared_element(
+        &mut self,
+        id: crate::value::ObjectId,
+        elements: ElementsId,
+        index: u32,
+        value: Value,
+    ) -> Option<bool> {
+        let current = self.elements.get_elem(elements, index)?;
+        if current.is_empty() {
+            return None;
+        }
+        if Self::same_element_value(current, value) {
+            return Some(true);
+        }
+        let header = self.header(id);
+        let owned = self.unshare_elements(id, header, elements);
+        self.elements.set_elem(owned, index, value);
+        Some(true)
+    }
+
     #[cold]
     #[inline(never)]
     fn unshare_elements(

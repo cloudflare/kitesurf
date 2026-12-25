@@ -765,11 +765,11 @@ fn set_ordinary_index(
         return Ok(true);
     }
     if let Some(elements_id) = header.elements
-        && vm
+        && let Some(current) = vm
             .heap
             .elements
             .get_elem(elements_id, index)
-            .is_some_and(|current| !current.is_empty())
+            .filter(|current| !current.is_empty())
     {
         if header.flags & crate::heap::FLAG_FROZEN != 0 {
             if strict {
@@ -777,6 +777,11 @@ fn set_ordinary_index(
                 return Err(property_errors::read_only(vm, recv, atom));
             }
             return Ok(false);
+        }
+        if header.flags & crate::heap::FLAG_SHARED_ELEMENTS != 0
+            && crate::heap::Heap::same_element_value(current, value)
+        {
+            return Ok(true);
         }
         if let Some(owned) = vm.heap.own_elements(id) {
             vm.heap.elements.set_elem(owned, index, value);
