@@ -195,7 +195,7 @@ fn scope_frame_id_index_marks_only_matching_bindings() {
     assert!(frame.mark_captured(103));
     assert!(frame.mark_captured(117));
     assert!(!frame.mark_captured(999));
-    for (index, binding) in frame.bindings.iter().enumerate() {
+    for (index, binding) in frame.owned_bindings().iter().enumerate() {
         let expected = index == 3 || index == 17;
         assert_eq!(binding.captured, expected, "binding {index}");
     }
@@ -204,8 +204,8 @@ fn scope_frame_id_index_marks_only_matching_bindings() {
     small.push_binding(test_binding(1, 7));
     small.push_binding(test_binding(2, 7));
     assert!(small.mark_captured(7));
-    assert!(small.bindings[0].captured);
-    assert!(!small.bindings[1].captured);
+    assert!(small.owned_bindings()[0].captured);
+    assert!(!small.owned_bindings()[1].captured);
 }
 
 #[test]

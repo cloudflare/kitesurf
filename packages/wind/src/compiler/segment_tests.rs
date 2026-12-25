@@ -96,7 +96,7 @@ fn finally_parts(cleanup: &YieldCleanup) -> (u8, u8, usize) {
 fn assert_same_scopes(left: &[ScopeFrame], right: &[ScopeFrame]) {
     assert_eq!(left.len(), right.len());
     for (left, right) in left.iter().zip(right) {
-        assert_eq!(left.bindings, right.bindings);
+        assert_eq!(left.owned_bindings(), right.owned_bindings());
         assert_eq!(
             (
                 left.start_reg,
@@ -302,9 +302,7 @@ fn merge_relocates_scope_depth_and_rewrites_owner() {
         let mut prologue = take_buf(c.ctx_mut());
         prologue.base_depth = 1;
         for frame in &mut prologue.scopes {
-            for b in &mut frame.bindings {
-                b.owner = 7;
-            }
+            frame.set_owner(7);
         }
         let base = c.push_scope_frame(0);
         c.ctx_mut().func_scope = base;
@@ -320,16 +318,14 @@ fn merge_relocates_scope_depth_and_rewrites_owner() {
         let mut body = take_buf(c.ctx_mut());
         body.base_depth = 1;
         for frame in &mut body.scopes[1..] {
-            for b in &mut frame.bindings {
-                b.owner = 99;
-            }
+            frame.set_owner(99);
         }
         let merged = merge_prologue_and_body(prologue, body);
         assert!(merged.steps_before_jump);
         assert_eq!(merged.scopes.len(), 3);
         assert_eq!(merged.break_depths.as_slice(), &[3]);
         assert_eq!(merged.func_scope, 2);
-        assert_eq!(merged.scopes[2].bindings[0].owner, 7);
+        assert_eq!(merged.scopes[2].owned_bindings()[0].owner, 7);
         assert_eq!(merged.break_stack[0].2, usize::MAX);
     });
 }
