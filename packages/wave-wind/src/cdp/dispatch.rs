@@ -22,8 +22,11 @@ use super::dom::{
     cdp_dom_remove_attribute, cdp_dom_remove_node, cdp_dom_request_node, cdp_dom_resolve_node,
     cdp_dom_scroll_into_view_if_needed, cdp_dom_set_attribute_value,
     cdp_emulation_set_device_metrics_override, cdp_emulation_set_emulated_media,
-    cdp_node_ancestors, cdp_page_get_frame_tree, cdp_page_get_layout_metrics,
-    cdp_page_set_document_content,
+    cdp_node_ancestors, cdp_page_get_layout_metrics, cdp_page_set_document_content,
+};
+use super::frames::{
+    cdp_call_function_on_in_frame, cdp_evaluate_in_frame, cdp_install_iframe_content,
+    cdp_page_get_frame_tree,
 };
 use super::input::{cdp_input_dispatch_key_event, cdp_input_dispatch_mouse_event, input_insert_text};
 use super::json::{CdpError, Json, error_response, ok_response, parse_json};
@@ -31,6 +34,7 @@ use super::runtime::{
     cdp_runtime_call_function_on, cdp_runtime_evaluate, cdp_runtime_get_properties,
     cdp_runtime_release_object,
 };
+use super::{mutations, paint};
 
 /// Dispatches one CDP method call and returns a JSON envelope (`result` or `error`).
 pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_json: &str) -> String {
@@ -47,12 +51,12 @@ pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_jso
         return error_response(-32602, "Invalid params: expected object");
     }
     let result = match method {
-        "Runtime.evaluate" => cdp_runtime_evaluate(engine, &params),
-        "Runtime.callFunctionOn" => cdp_runtime_call_function_on(engine, &params),
+        "Runtime.evaluate" => dispatch_runtime_evaluate(engine, &params),
+        "Runtime.callFunctionOn" => dispatch_runtime_call_function_on(engine, &params),
         "Runtime.releaseObject" => cdp_runtime_release_object(engine, &params),
         "Runtime.getProperties" => cdp_runtime_get_properties(engine, &params),
         "Page.setDocumentContent" => cdp_page_set_document_content(engine, &params),
-        "Page.getFrameTree" => cdp_page_get_frame_tree(engine),
+        "Page.getFrameTree" => cdp_page_get_frame_tree(engine, &params),
         "Page.getLayoutMetrics" => cdp_page_get_layout_metrics(engine),
         "Emulation.setDeviceMetricsOverride" => {
             cdp_emulation_set_device_metrics_override(engine, &params)
@@ -89,6 +93,15 @@ pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_jso
         "__ks.formStateSnapshot" => cdp_form_state_snapshot(engine, &params),
         "__ks.setControlValueAsUser" => cdp_set_control_value_as_user(engine, &params),
         "__ks.accessibilityTree" => cdp_accessibility_tree(engine, &params),
+        "__ks.installIframeContent" => cdp_install_iframe_content(engine, &params),
+        "__ks.evaluateInFrame" => cdp_evaluate_in_frame(engine, &params),
+        "__ks.recordScene" => paint::cdp_record_scene(engine, &params),
+        "__ks.getPaintResources" => paint::cdp_get_paint_resources(engine, &params),
+        "__ks.setSuppressBackgrounds" => paint::cdp_set_suppress_backgrounds(engine, &params),
+        "__ks.setCdpDomActive" => mutations::cdp_set_cdp_dom_active(engine, &params),
+        "__ks.drainMutations" => mutations::cdp_drain_mutations(engine, &params),
+        "__ks.deliverWorkerEvent" => super::host_bridge::cdp_deliver_worker_event(engine, &params),
+        "__ks.deliverXhr" => super::host_bridge::cdp_deliver_xhr(engine, &params),
         "__ks.enableAsyncFetch"
         | "__ks.deliverFetch"
         | "__ks.drainHostEvents"
@@ -105,6 +118,30 @@ pub fn dispatch_cdp(engine: &mut crate::WaveWindEngine, method: &str, params_jso
         Ok(value) => ok_response(value),
         Err(err) => error_response(err.code, &err.message),
     }
+}
+
+fn frame_id_param(params: &Json) -> Option<&str> {
+    opt_str(params, "frameId").filter(|frame_id| !frame_id.is_empty() && *frame_id != "main")
+}
+
+fn dispatch_runtime_evaluate(
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
+) -> Result<Json, CdpError> {
+    if frame_id_param(params).is_some() {
+        return cdp_evaluate_in_frame(engine, params);
+    }
+    cdp_runtime_evaluate(engine, params)
+}
+
+fn dispatch_runtime_call_function_on(
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
+) -> Result<Json, CdpError> {
+    if frame_id_param(params).is_some() {
+        return cdp_call_function_on_in_frame(engine, params);
+    }
+    cdp_runtime_call_function_on(engine, params)
 }
 
 pub(super) fn require_str<'a>(params: &'a Json, key: &str) -> Result<&'a str, CdpError> {

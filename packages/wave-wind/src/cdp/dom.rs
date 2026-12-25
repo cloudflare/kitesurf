@@ -17,8 +17,8 @@ use crate::state::{StateGuard, WaveWindHost, WaveWindState};
 use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WaveNode, WavePage};
 
 use super::dispatch::{
-    node_id_list, opt_f64, opt_i64, opt_str, optional_scope_node, raw_node_id_param, require_node,
-    require_str,
+    node_id_list, opt_bool, opt_f64, opt_i64, opt_str, optional_scope_node, raw_node_id_param,
+    require_node, require_str,
 };
 use super::json::{CdpError, CdpResult, Json, json_obj};
 use super::runtime::{format_remote_object, lookup_remote_object};
@@ -104,7 +104,13 @@ fn node_attributes_json(page: &WavePage, node: NodeId) -> Json {
     Json::Array(attrs)
 }
 
-fn serialize_node(page: &WavePage, node: NodeId, depth: i64, document_url: Option<&str>) -> Json {
+fn serialize_node(
+    page: &WavePage,
+    node: NodeId,
+    depth: i64,
+    document_url: Option<&str>,
+    pierce: bool,
+) -> Json {
     let node_type = page.node_type(node);
     let children = page.child_nodes(node);
     let raw = f64::from(node.raw());
@@ -114,7 +120,7 @@ fn serialize_node(page: &WavePage, node: NodeId, depth: i64, document_url: Optio
         ("backendNodeId", Json::Number(raw)),
         ("nodeType", Json::Number(f64::from(node_type))),
         ("nodeName", Json::String(node_name)),
-        ("localName", Json::String(local_name)),
+        ("localName", Json::String(local_name.clone())),
         ("nodeValue", Json::String(node_value)),
     ];
     if let Some(url) = document_url
@@ -125,9 +131,42 @@ fn serialize_node(page: &WavePage, node: NodeId, depth: i64, document_url: Optio
     if node_type == 1 {
         fields.push(("attributes", node_attributes_json(page, node)));
     }
+    if node_type == 1
+        && local_name == "iframe"
+        && page.namespace(node).is_some_and(|ns| ns.is_html())
+    {
+        append_iframe_fields(&mut fields, page, node, depth, pierce);
+    }
     fields.push(("childNodeCount", Json::Number(children.len() as f64)));
-    append_children(&mut fields, page, children, depth);
+    append_children(&mut fields, page, children, depth, pierce);
     json_obj(fields)
+}
+
+fn append_iframe_fields(
+    fields: &mut Vec<(&str, Json)>,
+    page: &WavePage,
+    node: NodeId,
+    depth: i64,
+    pierce: bool,
+) {
+    let record = super::frames::lookup_owner_in(page, node.raw());
+    let frame_id = match &record {
+        Some(record) => record.frame_id.clone(),
+        None => format!("iframe:{}", node.raw()),
+    };
+    fields.push(("frameId", Json::String(frame_id)));
+    let Some(record) = record else {
+        return;
+    };
+    if record.cross_origin || (depth == 0 && !pierce) {
+        return;
+    }
+    let Some(doc_root) = record.content_doc_root else {
+        return;
+    };
+    let child_depth = if depth < 0 { -1 } else { depth - 1 };
+    let content_doc = serialize_node(page, doc_root, child_depth, Some(&record.url), pierce);
+    fields.push(("contentDocument", content_doc));
 }
 
 fn node_identity(page: &WavePage, node: NodeId, node_type: u16) -> (String, String, String) {
@@ -173,6 +212,7 @@ fn append_children(
     page: &WavePage,
     children: Vec<NodeId>,
     depth: i64,
+    pierce: bool,
 ) {
     if depth == 0 || children.is_empty() {
         return;
@@ -180,7 +220,7 @@ fn append_children(
     let child_depth = if depth < 0 { -1 } else { depth - 1 };
     let child_json = children
         .into_iter()
-        .map(|child| serialize_node(page, child, child_depth, None))
+        .map(|child| serialize_node(page, child, child_depth, None, pierce))
         .collect();
     fields.push(("children", Json::Array(child_json)));
 }
@@ -193,19 +233,6 @@ pub(super) fn cdp_page_set_document_content(
     let url = engine.state.borrow().url.to_string();
     let _metrics = engine.load_page(&url, html, &[], true, true);
     Ok(json_obj(Vec::new()))
-}
-
-pub(super) fn cdp_page_get_frame_tree(engine: &crate::WaveWindEngine) -> CdpResult {
-    let url = engine.state.borrow().url.to_string();
-    let frame = json_obj(vec![
-        ("id", Json::String("main".to_owned())),
-        ("url", Json::String(url)),
-        ("mimeType", Json::String("text/html".to_owned())),
-    ]);
-    Ok(json_obj(vec![(
-        "frameTree",
-        json_obj(vec![("frame", frame)]),
-    )]))
 }
 
 fn layout_viewport_json(page_x: f64, page_y: f64, width: f64, height: f64) -> Json {
@@ -359,10 +386,11 @@ pub(super) fn cdp_emulation_set_device_metrics_override(
 
 pub(super) fn cdp_dom_get_document(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
     let depth = opt_i64(params, "depth").unwrap_or(1);
+    let pierce = opt_bool(params, "pierce").unwrap_or(false);
     let state = engine.state.borrow();
     let root = state.page.document_root();
     let url = state.url.to_string();
-    let node = serialize_node(&state.page, root, depth, Some(&url));
+    let node = serialize_node(&state.page, root, depth, Some(&url), pierce);
     Ok(json_obj(vec![("root", node)]))
 }
 
@@ -586,7 +614,9 @@ pub(super) fn cdp_dom_get_node_for_location(
 fn add_frame_id(node: Json) -> Json {
     match node {
         Json::Object(mut entries) => {
-            entries.push(("frameId".to_owned(), Json::String("main".to_owned())));
+            if !entries.iter().any(|(key, _)| key == "frameId") {
+                entries.push(("frameId".to_owned(), Json::String("main".to_owned())));
+            }
             Json::Object(entries)
         }
         other => other,
@@ -600,7 +630,7 @@ pub(super) fn cdp_dom_describe_node(
     let depth = opt_i64(params, "depth").unwrap_or(0);
     let node = resolve_target_node(engine, params)?;
     let state = engine.state.borrow();
-    let serialized = serialize_node(&state.page, node, depth, None);
+    let serialized = serialize_node(&state.page, node, depth, None, false);
     Ok(json_obj(vec![("node", add_frame_id(serialized))]))
 }
 
@@ -829,7 +859,7 @@ fn child_list_json(page: &WavePage, node: NodeId, depth: i64) -> Option<Json> {
         let child_depth = if depth < 0 { -1 } else { depth - 1 };
         page.child_nodes(node)
             .into_iter()
-            .map(|child| serialize_node(page, child, child_depth, None))
+            .map(|child| serialize_node(page, child, child_depth, None, false))
             .collect()
     };
     Some(json_obj(vec![

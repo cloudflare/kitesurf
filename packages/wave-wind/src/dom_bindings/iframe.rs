@@ -4,12 +4,11 @@
 
 //! Iframe, template, label and meta element bindings including iframe window objects.
 
-use wave_dom::NodeKind;
 use wind::error::JsError;
 use wind::host::{HostHooks, PropDesc};
 use wind::value::Value;
 use wind::vm::Vm;
-use crate::state::{HostObjData, alloc_host_with_proto, with_state, with_state_mut};
+use crate::state::{HostObjData, WaveWindState, alloc_host_with_proto, with_state, with_state_mut};
 use crate::strings::{intern_js_str, with_js_str};
 use crate::traits::{WaveDocument, WaveElement};
 
@@ -105,16 +104,65 @@ pub(super) fn iframe_content_document(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    if let Some(doc) = get_internal(vm, host, this, "__ks_iframe_document") {
-        return Ok(doc);
+    let node = this_node(vm, this)?;
+    let owner_raw = node.raw();
+    let doc_node = match crate::cdp::frames::lookup_owner_dom(owner_raw) {
+        Some(record) if record.cross_origin => return Ok(Value::NULL),
+        Some(record) => match record.content_doc_root {
+            Some(doc) => doc,
+            None => return Ok(Value::NULL),
+        },
+        None => iframe_owner_doc_node(vm, node, owner_raw),
+    };
+    if let Some(cached) = get_internal(vm, host, this, "__ks_iframe_document")
+        && WaveWindState::unwrap_node(vm, cached) == Some(doc_node)
+    {
+        return Ok(cached);
     }
-    let doc_node = with_state_mut(|s| s.page.doc.create_node(NodeKind::Document));
     let doc_val = wrap_node(vm, doc_node);
     set_internal(vm, host, doc_val, "__ks_detached_document", Value::TRUE);
     let ct = str_value(vm, "text/html");
     set_internal(vm, host, doc_val, "__ks_content_type", ct);
     set_internal(vm, host, this, "__ks_iframe_document", doc_val);
     Ok(doc_val)
+}
+
+fn iframe_owner_doc_node(vm: &mut Vm, node: wave_dom::NodeId, owner_raw: u32) -> wave_dom::NodeId {
+    let base_url = with_state(|s| s.url.to_string());
+    let frame_id = format!("iframe:{owner_raw}");
+    if let Some(html) = attr_string(vm, node, "srcdoc") {
+        let doc_node = with_state_mut(|s| {
+            crate::cdp::frames::parse_html_into_detached_doc(&mut s.page, &html, &base_url)
+        });
+        crate::cdp::frames::register_frame(crate::cdp::frames::FrameRecord {
+            frame_id,
+            owner_node_raw: owner_raw,
+            url: "about:srcdoc".to_owned(),
+            html,
+            cross_origin: false,
+            content_doc_root: Some(doc_node),
+        });
+        return doc_node;
+    }
+    let resolved = attr_string(vm, node, "src")
+        .and_then(|raw| with_state(|s| s.resolve_url(&raw).map(|url| url.to_string())))
+        .unwrap_or_else(|| "about:blank".to_owned());
+    let doc_node = with_state_mut(|s| {
+        crate::cdp::frames::parse_html_into_detached_doc(
+            &mut s.page,
+            "<html><head></head><body></body></html>",
+            &base_url,
+        )
+    });
+    crate::cdp::frames::register_frame(crate::cdp::frames::FrameRecord {
+        frame_id,
+        owner_node_raw: owner_raw,
+        url: resolved,
+        html: String::new(),
+        cross_origin: false,
+        content_doc_root: Some(doc_node),
+    });
+    doc_node
 }
 
 pub(super) fn validate_iframe_url(

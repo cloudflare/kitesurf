@@ -15,8 +15,8 @@ use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_property, is_callable};
 
 use crate::state::{
-    SameDocNavRecord, StateGuard, TimerEntry, WaveWindHost, WaveWindState, install_data,
-    make_js_array, with_state, with_state_mut,
+    SameDocNavRecord, StateGuard, TimerEntry, WaveWindHost, WaveWindState, WorkerOutboundEvent,
+    install_data, make_js_array, with_state, with_state_mut,
 };
 use crate::strings::{intern_js_str, with_js_str};
 
@@ -40,6 +40,8 @@ pub(super) fn dispatch_host_bridge(
         "__ks.webStorage" => cdp_web_storage(engine, params),
         "__ks.installBindings" => cdp_install_bindings(engine, params),
         "__ks.setInitScripts" => cdp_set_init_scripts(engine, params),
+        "__ks.deliverWorkerEvent" => cdp_deliver_worker_event(engine, params),
+        "__ks.deliverXhr" => cdp_deliver_xhr(engine, params),
         _ => Err(CdpError::new(-32601, format!("Method not found: {method}"))),
     }
 }
@@ -532,6 +534,108 @@ fn cdp_deliver_fetch(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpRe
     ok_true()
 }
 
+fn worker_id_param(params: &Json) -> Option<u32> {
+    match params.get("workerId") {
+        Some(Json::Number(value)) if *value > 0.0 => Some(*value as u32),
+        Some(Json::String(text)) => text.trim_start_matches('w').parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+/// Delivers one incoming worker message or error event onto the page's `Worker` object.
+pub(super) fn cdp_deliver_worker_event(
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
+) -> CdpResult {
+    let Some(worker_id) = worker_id_param(params) else {
+        return ok_true();
+    };
+    let key = format!("w{worker_id}");
+    let worker_obj = {
+        let s = engine.state.borrow();
+        s.workers.get(&key).and_then(|value| value.as_object())
+    };
+    let Some(worker_obj) = worker_obj else {
+        return ok_true();
+    };
+    let kind = opt_str(params, "kind")
+        .or_else(|| opt_str(params, "type"))
+        .unwrap_or("")
+        .to_owned();
+    let data_json = opt_str(params, "dataJson")
+        .map(str::to_owned)
+        .or_else(|| params.get("data").map(Json::to_json_string));
+    let message = opt_str(params, "message").unwrap_or("").to_owned();
+    let filename = opt_str(params, "filename").unwrap_or("").to_owned();
+    let lineno = opt_f64(params, "lineno").unwrap_or(0.0);
+    let colno = opt_f64(params, "colno").unwrap_or(0.0);
+    let state = Rc::clone(&engine.state);
+    let mut host = WaveWindHost::new(Rc::clone(&state));
+    let _guard = StateGuard::enter(&state);
+    let vm = &mut engine.realm.vm;
+    let delivery = crate::web_apis::WorkerEventDelivery {
+        kind: &kind,
+        data_json: data_json.as_deref(),
+        message: &message,
+        filename: &filename,
+        lineno,
+        colno,
+    };
+    let result = crate::web_apis::worker_deliver_event(vm, &mut host, worker_obj, &delivery);
+    if let Err(err) = result {
+        state.borrow_mut().errors.push(format!("{err:?}"));
+    }
+    if kind == "closed" || kind == "loadError" {
+        state.borrow_mut().workers.remove(&key);
+    }
+    settle_host_jobs(vm, &mut host);
+    ok_true()
+}
+
+/// Delivers one async XHR reply onto its `XMLHttpRequest` object and fires its events.
+pub(super) fn cdp_deliver_xhr(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
+    let id = params
+        .get("id")
+        .and_then(Json::as_u32)
+        .ok_or_else(|| CdpError::new(-32602, "Missing or invalid parameter: id"))?;
+    let ok = opt_bool(params, "ok").unwrap_or(false);
+    let status = opt_f64(params, "status").unwrap_or(0.0).max(0.0) as u16;
+    let status_text = opt_str(params, "statusText")
+        .map(str::to_owned)
+        .unwrap_or_else(|| status_text_for(status).to_owned());
+    let headers = parse_pairs_param(params.get("headers"));
+    let body = base64_decode(opt_str(params, "bodyBase64").unwrap_or(""));
+    let pending = {
+        let mut s = engine.state.borrow_mut();
+        let index = s.pending_xhrs.iter().position(|pending| pending.id == id);
+        index.map(|i| s.pending_xhrs.remove(i))
+    };
+    let Some(pending) = pending else {
+        return ok_true();
+    };
+    let Some(obj) = pending.xhr_obj.as_object() else {
+        return ok_true();
+    };
+    let state = Rc::clone(&engine.state);
+    let mut host = WaveWindHost::new(Rc::clone(&state));
+    let _guard = StateGuard::enter(&state);
+    let vm = &mut engine.realm.vm;
+    let reply = crate::web_apis::XhrReply {
+        ok,
+        status,
+        status_text: &status_text,
+        headers: &headers,
+        body: &body,
+        url: &pending.url,
+    };
+    let result = crate::web_apis::xhr_deliver_async(vm, &mut host, obj, &reply);
+    if let Err(err) = result {
+        state.borrow_mut().errors.push(format!("{err:?}"));
+    }
+    settle_host_jobs(vm, &mut host);
+    ok_true()
+}
+
 fn same_doc_nav_json(nav: SameDocNavRecord) -> Json {
     let mut pairs = vec![
         ("url", Json::String(nav.url)),
@@ -571,6 +675,7 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
     let navs = std::mem::take(&mut s.same_doc_navigations);
     let traversals = std::mem::take(&mut s.pending_history_traversals);
     let errors = std::mem::take(&mut s.errors);
+    let worker_events = std::mem::take(&mut s.worker_events);
     let current_url = s.url.to_string();
     let mut pending_json = Vec::new();
     for pending in &mut s.pending_fetches {
@@ -586,6 +691,42 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
             ("bodyBase64", Json::String(base64_encode(&pending.body))),
         ]));
     }
+    let mut xhr_json = Vec::new();
+    for pending in &mut s.pending_xhrs {
+        if pending.emitted {
+            continue;
+        }
+        pending.emitted = true;
+        xhr_json.push(json_obj(vec![
+            ("id", Json::Number(f64::from(pending.id))),
+            ("url", Json::String(pending.url.clone())),
+            ("method", Json::String(pending.method.clone())),
+            ("headers", json_pairs(&pending.headers)),
+            ("bodyBase64", Json::String(base64_encode(&pending.body))),
+        ]));
+    }
+    let worker_json: Vec<Json> = worker_events
+        .into_iter()
+        .map(|event| match event {
+            WorkerOutboundEvent::Create { worker_id, url } => json_obj(vec![
+                ("kind", Json::String("create".to_owned())),
+                ("workerId", Json::Number(f64::from(worker_id))),
+                ("url", Json::String(url)),
+            ]),
+            WorkerOutboundEvent::PostMessage {
+                worker_id,
+                data_json,
+            } => json_obj(vec![
+                ("kind", Json::String("postMessage".to_owned())),
+                ("workerId", Json::Number(f64::from(worker_id))),
+                ("dataJson", Json::String(data_json)),
+            ]),
+            WorkerOutboundEvent::Terminate { worker_id } => json_obj(vec![
+                ("kind", Json::String("terminate".to_owned())),
+                ("workerId", Json::Number(f64::from(worker_id))),
+            ]),
+        })
+        .collect();
     let next_timer = next_timer_json(&s);
     let console_json: Vec<Json> = console
         .into_iter()
@@ -620,6 +761,8 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
         ("cookieWrites", Json::Array(cookie_json)),
         ("bindings", Json::Array(binding_json)),
         ("pendingFetches", Json::Array(pending_json)),
+        ("pendingXhrs", Json::Array(xhr_json)),
+        ("workerEvents", Json::Array(worker_json)),
         ("nextTimerMs", next_timer),
         ("sameDocumentNavigations", Json::Array(nav_json)),
         ("historyTraversals", Json::Array(traversal_json)),

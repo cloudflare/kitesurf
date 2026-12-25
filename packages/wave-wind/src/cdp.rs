@@ -9,9 +9,12 @@ mod accessibility;
 mod css_query;
 mod dispatch;
 mod dom;
+pub(crate) mod frames;
 mod host_bridge;
 mod input;
 mod json;
+pub(crate) mod mutations;
+pub(crate) mod paint;
 mod runtime;
 #[cfg(test)]
 mod tests;

@@ -37,6 +37,7 @@ use super::encoding::install_text_codecs;
 use super::headers::install_headers;
 use super::fetch::{fetch_native, install_request, install_response};
 use super::xhr::install_xhr;
+use super::worker::install_worker;
 use super::form_data::install_form_data;
 use super::blob::{install_blob, install_file_reader};
 use super::navigator_screen::{install_navigator, install_screen};
@@ -200,6 +201,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_navigator(vm, host);
     install_screen(vm, host);
     install_network(vm, host);
+    install_worker(vm, host);
     install_window(vm, host);
     install_window_frames(vm, host);
     install_iframe_window_methods(vm, host);

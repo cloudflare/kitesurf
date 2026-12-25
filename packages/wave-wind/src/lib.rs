@@ -156,6 +156,7 @@ impl WaveWindEngine {
             s.history_stack = vec![(s.url.to_string(), Value::NULL)];
             s.history_index = 0;
         }
+        crate::cdp::mutations::clear_mutations();
         // Free the previous page's wrappers and script garbage before parsing the new document.
         let _ = self.realm.vm.collect_garbage(&mut host);
         {

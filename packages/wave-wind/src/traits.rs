@@ -357,9 +357,12 @@ impl WaveNode for WavePage {
     fn set_text_content(&mut self, node: NodeId, text: &str) {
         self.dom_ops += 1;
         self.mark_mutated();
+        let watch = crate::cdp::mutations::is_active();
         if let Some(kind) = self.doc.links(node).map(|l| l.kind) {
             if matches!(kind, NodeKind::Text | NodeKind::Comment) {
-                self.doc.set_text(node, text);
+                if self.doc.set_text(node, text) && watch {
+                    crate::cdp::mutations::record_char_data(node.raw(), text);
+                }
                 return;
             }
             if kind == NodeKind::Document && !self.is_fragment(node) {
@@ -372,15 +375,26 @@ impl WaveNode for WavePage {
             && self.doc.is_text_node(first)
         {
             if text.is_empty() {
+                if watch {
+                    crate::cdp::mutations::record_child_removed(node.raw(), first.raw());
+                }
                 self.doc.detach_node(first);
-            } else {
-                self.doc.set_text(first, text);
+            } else if self.doc.set_text(first, text) && watch {
+                crate::cdp::mutations::record_char_data(first.raw(), text);
             }
             return;
+        }
+        if watch {
+            for child in self.doc.children(node) {
+                crate::cdp::mutations::record_child_removed(node.raw(), child.raw());
+            }
         }
         let _ = self.doc.detach_all_children(node);
         if !text.is_empty() {
             let t = self.doc.create_text(text);
+            if watch {
+                crate::cdp::mutations::record_child_inserted(node.raw(), 0, t.raw());
+            }
             self.doc.append_child(node, t);
         }
     }
@@ -397,11 +411,19 @@ impl WaveNode for WavePage {
             return false;
         }
         self.mark_mutated();
+        let watch = crate::cdp::mutations::is_active();
         // DocumentFragment splicing: move all children of the fragment into parent.
         if self.is_fragment(child) {
             let kids = self.doc.children(child);
             for k in kids {
+                if watch {
+                    crate::cdp::mutations::record_child_removed(child.raw(), k.raw());
+                }
                 self.doc.detach_node(k);
+                let prev = match reference {
+                    Some(r) => self.prev_sibling(r),
+                    None => self.last_child(parent),
+                };
                 match reference {
                     Some(r) => {
                         self.doc.insert_before(r, k);
@@ -410,16 +432,35 @@ impl WaveNode for WavePage {
                         self.doc.append_child(parent, k);
                     }
                 }
+                if watch {
+                    let prev_raw = prev.map_or(0, |n| n.raw());
+                    crate::cdp::mutations::record_child_inserted(parent.raw(), prev_raw, k.raw());
+                }
             }
             return true;
         }
-        if self.parent_node(child).is_some() {
+        let mut prev = match reference {
+            Some(r) => self.prev_sibling(r),
+            None => self.last_child(parent),
+        };
+        if prev == Some(child) {
+            prev = self.prev_sibling(child);
+        }
+        if let Some(old) = self.parent_node(child) {
             self.doc.detach_node(child);
+            if watch {
+                crate::cdp::mutations::record_child_removed(old.raw(), child.raw());
+            }
         }
         match reference {
             Some(r) => self.doc.insert_before(r, child),
             None => self.doc.append_child(parent, child),
+        };
+        if watch {
+            let prev_raw = prev.map_or(0, |n| n.raw());
+            crate::cdp::mutations::record_child_inserted(parent.raw(), prev_raw, child.raw());
         }
+        true
     }
 
     fn remove_child(&mut self, parent: NodeId, child: NodeId) -> bool {
@@ -429,6 +470,9 @@ impl WaveNode for WavePage {
         }
         self.mark_mutated();
         self.doc.detach_node(child);
+        if crate::cdp::mutations::is_active() {
+            crate::cdp::mutations::record_child_removed(parent.raw(), child.raw());
+        }
         true
     }
 
@@ -480,14 +524,25 @@ impl WaveCharacterData for WavePage {
     fn set_data(&mut self, node: NodeId, text: &str) -> bool {
         self.dom_ops += 1;
         self.mark_mutated();
-        self.doc.set_text(node, text)
+        let ok = self.doc.set_text(node, text);
+        if ok && crate::cdp::mutations::is_active() {
+            crate::cdp::mutations::record_char_data(node.raw(), text);
+        }
+        ok
     }
 
     #[inline]
     fn append_data(&mut self, node: NodeId, extra: &str) -> bool {
         self.dom_ops += 1;
         self.mark_mutated();
-        self.doc.append_text_in_place(node, extra)
+        let ok = self.doc.append_text_in_place(node, extra);
+        if ok
+            && crate::cdp::mutations::is_active()
+            && let Some(text) = self.doc.text(node)
+        {
+            crate::cdp::mutations::record_char_data(node.raw(), text);
+        }
+        ok
     }
 }
 
@@ -558,8 +613,18 @@ impl WaveElement for WavePage {
     fn set_attribute(&mut self, node: NodeId, local: LocalName, value: &str) -> bool {
         self.dom_ops += 1;
         self.mark_mutated();
-        self.doc
-            .set_attr(node, local, NamespaceId::None, None, value)
+        let watch = crate::cdp::mutations::is_active();
+        let name = watch.then(|| {
+            let text: &str = local.as_ref();
+            text.to_owned()
+        });
+        let ok = self
+            .doc
+            .set_attr(node, local, NamespaceId::None, None, value);
+        if ok && let Some(name) = name {
+            crate::cdp::mutations::record_attr_modified(node.raw(), &name, value);
+        }
+        ok
     }
 
     #[inline]
@@ -573,7 +638,22 @@ impl WaveElement for WavePage {
     ) -> bool {
         self.dom_ops += 1;
         self.mark_mutated();
-        self.doc.set_attr(node, local, ns, prefix, value)
+        let watch = crate::cdp::mutations::is_active();
+        let name = watch.then(|| {
+            let local_str: &str = local.as_ref();
+            match &prefix {
+                Some(p) if !p.is_empty() => {
+                    let prefix_str: &str = p.as_ref();
+                    format!("{prefix_str}:{local_str}")
+                }
+                _ => local_str.to_owned(),
+            }
+        });
+        let ok = self.doc.set_attr(node, local, ns, prefix, value);
+        if ok && let Some(name) = name {
+            crate::cdp::mutations::record_attr_modified(node.raw(), &name, value);
+        }
+        ok
     }
 
     #[inline]
@@ -630,7 +710,12 @@ impl WaveElement for WavePage {
             return false;
         };
         self.mark_mutated();
-        self.doc.remove_attr(node, &actual, ns)
+        let ok = self.doc.remove_attr(node, &actual, ns);
+        if ok && crate::cdp::mutations::is_active() {
+            let name: &str = actual.as_ref();
+            crate::cdp::mutations::record_attr_removed(node.raw(), name);
+        }
+        ok
     }
 
     #[inline]

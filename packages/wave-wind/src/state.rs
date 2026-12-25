@@ -151,6 +151,7 @@ pub struct Protos {
     pub dom_exception: Option<ObjectId>,
     pub message_port: Option<ObjectId>,
     pub xhr: Option<ObjectId>,
+    pub worker: Option<ObjectId>,
     /// Tag-specific prototype lookup table (`local_name -> ObjectId`).
     pub tag_protos: FxHashMap<String, ObjectId>,
 }
@@ -225,6 +226,7 @@ impl Protos {
             self.dom_exception,
             self.message_port,
             self.xhr,
+            self.worker,
         ];
         for id in all.into_iter().flatten() {
             visit(Value::from_object(id));
@@ -639,6 +641,24 @@ pub struct PendingFetch {
     pub emitted: bool,
 }
 
+/// One in-flight async `XMLHttpRequest` waiting for the host to call `__ks.deliverXhr`.
+pub struct PendingXhr {
+    pub id: u32,
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub xhr_obj: Value,
+    pub emitted: bool,
+}
+
+/// Outbound dedicated-worker event awaiting the host bridge.
+pub enum WorkerOutboundEvent {
+    Create { worker_id: u32, url: String },
+    PostMessage { worker_id: u32, data_json: String },
+    Terminate { worker_id: u32 },
+}
+
 /// Dynamic observer state owned by `observers.rs` (Mutation/Resize/IntersectionObserver).
 #[derive(Default)]
 pub struct ObserverRegistry {
@@ -786,6 +806,16 @@ pub struct WaveWindState {
     pub pending_fetches: Vec<PendingFetch>,
     /// Monotonic id source for `PendingFetch`.
     pub next_fetch_id: u32,
+    /// Pending async XHRs awaiting `__ks.deliverXhr`.
+    pub pending_xhrs: Vec<PendingXhr>,
+    /// Monotonic id source for `PendingXhr`.
+    pub next_xhr_id: u32,
+    /// Live dedicated Worker objects keyed by `w{id}`.
+    pub workers: FxHashMap<String, Value>,
+    /// Monotonic id source for dedicated workers.
+    pub next_worker_id: u32,
+    /// Outbound worker events awaiting host drain.
+    pub worker_events: Vec<WorkerOutboundEvent>,
     pub errors: Vec<String>,
     pub custom_elements: FxHashMap<String, Value>,
     pub scroll_x: f64,
@@ -846,6 +876,11 @@ impl WaveWindState {
             async_fetch_enabled: false,
             pending_fetches: Vec::new(),
             next_fetch_id: 0,
+            pending_xhrs: Vec::new(),
+            next_xhr_id: 0,
+            workers: FxHashMap::default(),
+            next_worker_id: 0,
+            worker_events: Vec::new(),
             errors: Vec::new(),
             custom_elements: FxHashMap::default(),
             scroll_x: 0.0,
@@ -993,6 +1028,14 @@ impl WaveWindState {
         for pending in &self.pending_fetches {
             visit(pending.resolve_fn);
             visit(pending.reject_fn);
+        }
+        for pending in &self.pending_xhrs {
+            visit(pending.xhr_obj);
+        }
+        for value in self.workers.values() {
+            if value.is_object() {
+                visit(*value);
+            }
         }
         for id in [
             self.window_obj,

@@ -1,0 +1,124 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+// KITESURF_DROP_V8=1: clipped/transparent screenshots and live CDP DOM mutation events.
+import { env } from "cloudflare:test";
+import type { CDPSession } from "@cloudflare/puppeteer";
+
+import { expect, test } from "./harness";
+import { decodePng } from "./png";
+import { setContent } from "./set-content";
+
+const PAGE = `<!doctype html>
+<html><head><title>drop-v8-paint</title>
+<style>html,body{margin:0;padding:0;background:#fff}#box{position:absolute;left:0;top:0;width:120px;height:40px;background:#c00}</style>
+</head><body><div id="box"></div></body></html>`;
+
+const TRANSPARENT_PAGE = `<!doctype html>
+<html><head><title>drop-v8-transparent</title>
+<style>html,body{margin:0;padding:0}#box{position:absolute;left:0;top:0;width:40px;height:40px;background:#c00}</style>
+</head><body><div id="box"></div></body></html>`;
+
+async function evaluate(cdp: CDPSession, expression: string): Promise<unknown> {
+  const reply = await cdp.send("Runtime.evaluate", {
+    expression,
+    returnByValue: true,
+  });
+  expect(reply.exceptionDetails).toBeFalsy();
+  return reply.result.value;
+}
+
+async function capturePng(cdp: CDPSession, params: Record<string, unknown> = {}) {
+  const shot = await cdp.send("Page.captureScreenshot", { format: "png", ...params });
+  expect(typeof shot.data).toBe("string");
+  const bytes = Uint8Array.from(atob(shot.data), (c) => c.charCodeAt(0));
+  return decodePng(bytes);
+}
+
+test("KITESURF_DROP_V8 captureScreenshot honors clip", async ({ browserFactory }) => {
+  const browser = await browserFactory({ engine: env.ENGINE_DROP_V8 });
+  const page = await browser.newPage();
+  const cdp = await page.createCDPSession();
+  try {
+    await setContent(page, PAGE);
+    const png = await capturePng(cdp, {
+      clip: { x: 10, y: 10, width: 60, height: 30, scale: 1 },
+    });
+    expect(png.width).toBe(60);
+    expect(png.height).toBe(30);
+    const off = (5 * png.width + 5) * 4;
+    expect(png.data[off]).toBeGreaterThan(180);
+    expect(png.data[off + 1]).toBeLessThan(40);
+    expect(png.data[off + 2]).toBeLessThan(40);
+  } finally {
+    await cdp.detach().catch(() => {});
+    await page.close();
+  }
+}, 120_000);
+
+test("KITESURF_DROP_V8 captureScreenshot honors omitBackground", async ({ browserFactory }) => {
+  const browser = await browserFactory({ engine: env.ENGINE_DROP_V8 });
+  const page = await browser.newPage();
+  const cdp = await page.createCDPSession();
+  try {
+    await setContent(page, TRANSPARENT_PAGE);
+    const png = await capturePng(cdp, { omitBackground: true });
+    const boxOff = (10 * png.width + 10) * 4;
+    expect(png.data[boxOff]).toBeGreaterThan(180);
+    expect(png.data[boxOff + 1]).toBeLessThan(40);
+    expect(png.data[boxOff + 2]).toBeLessThan(40);
+    expect(png.data[boxOff + 3]).toBe(255);
+    const emptyOff = (100 * png.width + 100) * 4;
+    expect(png.data[emptyOff + 3]).toBe(0);
+  } finally {
+    await cdp.detach().catch(() => {});
+    await page.close();
+  }
+}, 120_000);
+
+test("KITESURF_DROP_V8 streams live CDP DOM mutation events", async ({ browserFactory }) => {
+  const browser = await browserFactory({ engine: env.ENGINE_DROP_V8 });
+  const page = await browser.newPage();
+  const cdp = await page.createCDPSession();
+  try {
+    await setContent(page, PAGE);
+    const events: Array<{ method: string; params: { name?: string; value?: string } }> = [];
+    const methods = [
+      "DOM.attributeModified",
+      "DOM.childNodeInserted",
+      "DOM.childNodeRemoved",
+    ];
+    for (const method of methods) {
+      cdp.on(method, (params) => {
+        events.push({ method, params: params as { name?: string; value?: string } });
+      });
+    }
+    await cdp.send("DOM.enable", {});
+    const doc = await cdp.send("DOM.getDocument", { depth: -1 });
+    expect(doc.root.nodeId).toBeGreaterThan(0);
+
+    await evaluate(cdp, "document.getElementById('box').setAttribute('data-x', '1'); null");
+    await evaluate(cdp, "document.body.appendChild(document.createElement('div')); null");
+    await evaluate(
+      cdp,
+      "var b = document.getElementById('box'); b.parentNode.removeChild(b); null",
+    );
+
+    await expect
+      .poll(() => events.find((e) => e.method === "DOM.attributeModified"), { timeout: 5_000 })
+      .toBeTruthy();
+    const attr = events.find((e) => e.method === "DOM.attributeModified")!;
+    expect(attr.params.name).toBe("data-x");
+    expect(attr.params.value).toBe("1");
+    await expect
+      .poll(() => events.find((e) => e.method === "DOM.childNodeInserted"), { timeout: 5_000 })
+      .toBeTruthy();
+    await expect
+      .poll(() => events.find((e) => e.method === "DOM.childNodeRemoved"), { timeout: 5_000 })
+      .toBeTruthy();
+  } finally {
+    await cdp.detach().catch(() => {});
+    await page.close();
+  }
+}, 120_000);
