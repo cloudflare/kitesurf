@@ -40,7 +40,13 @@ pub(crate) fn try_eval_data_script(
     host: &mut dyn HostHooks<Vm>,
     source: &str,
 ) -> Option<Result<Value, JsError>> {
-    if vm.installing_builtins || !vm.frames.is_empty() || source.len() < MIN_DATA_SCRIPT_BYTES {
+    if vm.installing_builtins || !vm.frames.is_empty() {
+        return None;
+    }
+    if let Some(result) = direct_eval::try_eval_literal_str(vm, source) {
+        return Some(result);
+    }
+    if source.len() < MIN_DATA_SCRIPT_BYTES {
         return None;
     }
     let (target, rhs) = parse_header(source)?;
@@ -86,12 +92,9 @@ fn eval_target(
     if crate::names::has_stand_in(rhs) {
         return None;
     }
-    let proto_obj = vm.intrinsics.object_proto;
-    let proto_arr = vm.intrinsics.array_proto;
     let base = vm.enter_roots();
     let result = (|| {
-        let value =
-            json_parse_js_literal(rhs, &mut vm.heap, &mut vm.atoms, proto_obj, proto_arr).ok()?;
+        let value = json_parse_js_literal(vm, rhs).ok()?;
         vm.clear_pending_thrown();
         vm.root_temp(value);
         Some(apply_target(vm, host, target, value))

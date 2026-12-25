@@ -335,26 +335,160 @@ fn declare_eval_functions(
     Ok(())
 }
 
-/// Runs an indirect eval that only stores data, or returns the source to compile. Data leaves
-/// no code behind that could share the text, so its string stays as it is.
+const MAX_OUTER_PARENS: usize = 8;
+const MAX_LITERAL_NATIVE_DEPTH: u32 = 64;
+
+fn trim_json_ws(bytes: &[u8], mut start: usize, mut end: usize) -> (usize, usize) {
+    while start < end && matches!(bytes[start], b' ' | b'\t' | b'\n' | b'\r') {
+        start += 1;
+    }
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t' | b'\n' | b'\r') {
+        end -= 1;
+    }
+    (start, end)
+}
+
+/// Strips outer JSON whitespace, trailing semicolons, and balanced `(...)` pairs so bare
+/// `{...}` blocks and non-literal scripts bail out in O(1) before invoking `json_codec`.
+fn peel_json_literal(text: &str) -> Option<core::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let (mut start, mut end) = trim_json_ws(bytes, 0, bytes.len());
+    while end > start && bytes[end - 1] == b';' {
+        (_, end) = trim_json_ws(bytes, start, end - 1);
+    }
+    let mut parens = 0usize;
+    while parens < MAX_OUTER_PARENS
+        && end - start >= 2
+        && bytes[start] == b'('
+        && bytes[end - 1] == b')'
+    {
+        parens += 1;
+        (start, end) = trim_json_ws(bytes, start + 1, end - 1);
+    }
+    if start >= end {
+        return None;
+    }
+    let slice = &bytes[start..end];
+    let first = slice[0];
+    let last = slice[slice.len() - 1];
+    let ok = match first {
+        b'[' => last == b']',
+        b'{' => parens > 0 && last == b'}',
+        b'"' => parens > 0 && last == b'"' && slice.len() >= 2,
+        b't' => parens > 0 && slice == b"true",
+        b'f' => parens > 0 && slice == b"false",
+        b'n' => parens > 0 && slice == b"null",
+        b'-' | b'0'..=b'9' => parens > 0 && last.is_ascii_digit(),
+        _ => false,
+    };
+    ok.then_some(start..end)
+}
+
+/// Evaluates a JSON-shaped literal directly into `vm.heap`, returning `None` on any syntax
+/// or limit outside the fast path so the JS parser and compiler run unchanged.
+fn try_parse_literal(vm: &mut Vm, text: &str, known_ascii: bool) -> Option<Result<Value, JsError>> {
+    if vm.installing_builtins
+        || vm.frames.len() >= crate::vm::frame::MAX_CALL_DEPTH
+        || vm.native_depth >= MAX_LITERAL_NATIVE_DEPTH
+    {
+        return None;
+    }
+    let range = peel_json_literal(text)?;
+    let inner = &text[range];
+    if !known_ascii && crate::names::has_stand_in(inner) {
+        return None;
+    }
+    let value = crate::builtins::json_codec::json_parse_js_literal(vm, inner).ok()?;
+    vm.clear_pending_thrown();
+    if vm.fuel != u64::MAX
+        && let Err(err) = vm.charge_work(inner.len() as u64)
+    {
+        return Some(Err(err));
+    }
+    Some(Ok(value))
+}
+
+/// Entry point for top-level scripts and `ks_eval_page` when source is already a `&str`.
+/// Roots VM state under `gc_zeal` when `peel_json_literal` matches and parsing may allocate.
+pub(super) fn try_eval_literal_str(vm: &mut Vm, text: &str) -> Option<Result<Value, JsError>> {
+    if cfg!(feature = "gc_zeal") && peel_json_literal(text).is_some() {
+        let base = vm.enter_roots();
+        let result = try_parse_literal(vm, text, false);
+        vm.exit_roots(base);
+        return result;
+    }
+    try_parse_literal(vm, text, false)
+}
+
+/// Evaluates a direct-eval string as a JSON literal without promoting it to a shared source,
+/// or returns the source to compile without copying ropes a second time.
+#[inline(never)]
+fn direct_source(
+    vm: &mut Vm,
+    source_id: StringId,
+) -> ControlFlow<Result<Value, JsError>, (EvalSource, bool)> {
+    if let Some(text) = vm.heap.strings.ascii_text(source_id) {
+        if peel_json_literal(text).is_some() {
+            let taken = vm.heap.strings.take_parse_text(source_id);
+            let result = try_parse_literal(vm, taken.as_str(), true);
+            vm.heap.strings.restore_parse_text(taken);
+            if let Some(result) = result {
+                return ControlFlow::Break(result);
+            }
+        }
+        return ControlFlow::Continue(vm.heap.strings.share_eval_source(source_id));
+    }
+    let known_ascii = vm.heap.strings.is_ascii(source_id);
+    let (text, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, source_id);
+    if !decode_surrogates && let Some(result) = try_parse_literal(vm, &text, known_ascii) {
+        return ControlFlow::Break(result);
+    }
+    ControlFlow::Continue((EvalSource::Owned(text), decode_surrogates))
+}
+
+/// Runs an indirect eval that is a JSON literal or data script, or returns the source to
+/// compile. Data leaves no code behind that could share the text, so its string stays flat.
 #[inline(never)]
 fn indirect_source(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     source_id: StringId,
 ) -> ControlFlow<Result<Value, JsError>, (EvalSource, bool)> {
-    let copy = data_script::candidate_text(vm, source_id);
-    if let Some((text, false)) = &copy
-        && let Some(result) = data_script::try_eval_indirect_data_script(vm, host, text)
-    {
-        return ControlFlow::Break(result);
-    }
-    ControlFlow::Continue(match copy {
-        Some((text, decode_surrogates)) if !vm.heap.strings.can_share_eval_source(source_id) => {
-            (EvalSource::Owned(text), decode_surrogates)
+    if let Some(text) = vm.heap.strings.ascii_text(source_id) {
+        if peel_json_literal(text).is_some() {
+            let taken = vm.heap.strings.take_parse_text(source_id);
+            let result = try_parse_literal(vm, taken.as_str(), true);
+            vm.heap.strings.restore_parse_text(taken);
+            if let Some(result) = result {
+                return ControlFlow::Break(result);
+            }
         }
-        _ => vm.heap.strings.share_eval_source(source_id),
-    })
+        let copy = data_script::candidate_text(vm, source_id);
+        if let Some((text, false)) = &copy
+            && let Some(result) = data_script::try_eval_indirect_data_script(vm, host, text)
+        {
+            return ControlFlow::Break(result);
+        }
+        return ControlFlow::Continue(match copy {
+            Some((text, decode_surrogates))
+                if !vm.heap.strings.can_share_eval_source(source_id) =>
+            {
+                (EvalSource::Owned(text), decode_surrogates)
+            }
+            _ => vm.heap.strings.share_eval_source(source_id),
+        });
+    }
+    let known_ascii = vm.heap.strings.is_ascii(source_id);
+    let (text, decode_surrogates) = crate::parser::string_source(&vm.heap.strings, source_id);
+    if !decode_surrogates {
+        if let Some(result) = try_parse_literal(vm, &text, known_ascii) {
+            return ControlFlow::Break(result);
+        }
+        if let Some(result) = data_script::try_eval_indirect_data_script(vm, host, &text) {
+            return ControlFlow::Break(result);
+        }
+    }
+    ControlFlow::Continue((EvalSource::Owned(text), decode_surrogates))
 }
 
 /// Runs code passed to `eval` under another name. Its `let`, `const` and strict `var` bindings
@@ -677,9 +811,20 @@ pub(super) fn direct_eval(
     let Some(source_id) = arg.as_string() else {
         return Ok(put(vm, base, args.reg0(), arg));
     };
-    let (source, decode_surrogates) = vm.heap.strings.share_eval_source(source_id);
     let Some(frame) = vm.frames.last().copied() else {
         return unhandled();
+    };
+    let root_base = vm.enter_roots();
+    vm.root_temp(Value::from_string(source_id));
+    vm.collect_if_due(host, vm.heap.strings.len(source_id) as usize);
+    let found = direct_source(vm, source_id);
+    vm.exit_roots(root_base);
+    let (source, decode_surrogates) = match found {
+        ControlFlow::Break(result) => {
+            set_dest(vm, base + window, result?);
+            return Ok(ExtOutcome::Continue);
+        }
+        ControlFlow::Continue(source) => source,
     };
     let strict = frame.has_flag(FRAME_IS_STRICT);
     if !strict {
@@ -694,7 +839,6 @@ pub(super) fn direct_eval(
             *entry = Value::from_object(global);
         }
     }
-    vm.collect_if_due(host, source.as_str().len());
     let frame_index = vm.frames.len() - 1;
     let (closure, this) = prepare_direct_eval(
         vm,
@@ -712,6 +856,9 @@ pub(super) fn direct_eval(
     Ok(ExtOutcome::Continue)
 }
 
+#[cfg(test)]
+#[path = "direct_eval/literal_tests.rs"]
+mod literal_tests;
 #[cfg(test)]
 #[path = "direct_eval/tests.rs"]
 mod tests;

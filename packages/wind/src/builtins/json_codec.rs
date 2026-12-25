@@ -803,16 +803,15 @@ pub fn json_parse_into_heap(
 ) -> Result<Value, JsError> {
     parse_impl(input, heap, atoms, proto_obj, proto_arr, None, None, CacheSlot::Owned(None))
 }
-/// Parses a JSON-shaped JS literal directly into `heap`, failing on any decoded `__proto__`
-/// key so callers fall back to the JS compiler for prototype-mutation semantics.
+/// Parses a JSON-shaped JS literal into `vm` using its shape cache, failing on any decoded
+/// `__proto__` key so callers fall back to the JS compiler for prototype-mutation semantics.
 #[rustfmt::skip]
-pub(crate) fn json_parse_js_literal(
-    input: &str, heap: &mut Heap, atoms: &mut AtomTable,
-    proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
-) -> Result<Value, JsError> {
+pub(crate) fn json_parse_js_literal(vm: &mut crate::vm::Vm, input: &str) -> Result<Value, JsError> {
+    let (proto_obj, proto_arr) = (vm.intrinsics.object_proto, vm.intrinsics.array_proto);
+    let (heap, atoms, cache) = vm.json_parse_parts();
     let proto_atom = atoms.intern("__proto__");
     parse_impl(input, heap, atoms, proto_obj, proto_arr, None, Some(proto_atom),
-        CacheSlot::Owned(None))
+        CacheSlot::Borrowed(cache))
 }
 #[optimize(size)]
 #[rustfmt::skip]
