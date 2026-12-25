@@ -210,10 +210,9 @@ pub(crate) fn shift_chunk_spans(
     delta: i64,
 ) -> Result<(), CError> {
     for id in chunks.since(mark).to_vec() {
-        let body = chunks
-            .get_mut(id)
-            .and_then(|chunk| chunk.as_resident_mut())
-            .ok_or_else(|| CError::new(ErrorKind::InternalError, "missing lazy chunk"))?;
+        let Some(body) = chunks.get_mut(id).and_then(|chunk| chunk.as_resident_mut()) else {
+            continue;
+        };
         body.source_span = shift_span(body.source_span, delta)?;
         if !body.spans.shift(delta) {
             return Err(shift_overflow());

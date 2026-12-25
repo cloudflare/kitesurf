@@ -242,9 +242,7 @@ fn is_sloppy_closure(vm: &Vm, value: Value) -> bool {
     let Some(chunk) = crate::vm::upvalue::closure_chunk(header) else {
         return false;
     };
-    !vm.chunks
-        .get(chunk)
-        .and_then(|entry| entry.flags())
+    !vm.chunk_flags(chunk)
         .is_some_and(|flags| flags.has(crate::compiler::bytecode::ChunkFlags::STRICT))
 }
 

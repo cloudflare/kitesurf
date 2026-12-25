@@ -708,24 +708,18 @@ impl<'a> Compiler<'a> {
         let parent = self.cur;
         let child = self.compile_child_function(func, parent, extra_flags)?;
         if let Some(atom) = name
-            && let Some(body) = self
-                .chunks
-                .get_mut(child)
-                .and_then(|entry| entry.as_resident_mut())
+            && let Some(chunk) = self.chunks.get_mut(child)
         {
-            body.name = atom;
-            if body
-                .code
-                .first()
-                .is_some_and(|word| decode_op(*word) == Opcode::CompileLazy)
-                && let Some(&lazy_id) = body.code.get(1)
-                && let Some(store) = self.lazy_store.as_mut()
-                && let Some(entry) = store
-                    .entries
-                    .get_mut(lazy_id as usize)
-                    .and_then(|slot| slot.as_mut())
-            {
-                entry.name = atom;
+            match &mut chunk.storage {
+                ChunkStorage::Resident(body) => body.name = atom,
+                ChunkStorage::Lazy(id) => {
+                    if let Some(store) = self.lazy_store.as_mut()
+                        && let Some(entry) = store.entry_mut(*id)
+                    {
+                        entry.name = atom;
+                    }
+                }
+                ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => {}
             }
         }
         let idx = self.push_child_chunk(child)?;

@@ -169,12 +169,15 @@ pub(super) fn find(
     let (entry, code, body) = match found {
         Some(found) => found,
         None => {
-            let swapped = vm
-                .chunks
-                .get(chunk)
-                .is_some_and(|entry| matches!(entry.storage, ChunkStorage::Swapped(_)));
-            if swapped {
-                // A store failure is reported when the slow path asks for the body.
+            let needs_load = vm.chunks.get(chunk).is_some_and(|entry| {
+                matches!(
+                    entry.storage,
+                    ChunkStorage::Swapped(_) | ChunkStorage::Lazy(_)
+                )
+            });
+            if needs_load {
+                // A store or compile failure is reported when the slow path asks for the body.
+                // Compiling lazy chunks here keeps first calls on the in-loop fast paths.
                 let _ = vm.load_chunk(chunk);
             }
             parts(vm.chunks.get_mut(chunk)?.enter(flags)?)

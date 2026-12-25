@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::atom::AtomTable;
-use crate::compiler::bytecode::{ChunkBody, Opcode, decode_op};
+use crate::compiler::bytecode::ChunkBody;
 use crate::compiler::lazy::{find_function_id, method_params_offset};
 use crate::compiler::{compile_script, verify_chunk};
 use crate::heap::Heap;
@@ -612,12 +612,20 @@ fn lazy_compiled_chunks_verify_and_stubs_are_untouched() {
         .filter_map(|index| {
             let raw = core::num::NonZeroU32::new(index as u32)?;
             let id = ChunkId::new(raw);
-            let body = compiled.chunks.get(id)?.as_resident()?;
-            (decode_op(body.code[0]) == Opcode::CompileLazy).then_some(body)
+            let chunk = compiled.chunks.get(id)?;
+            (chunk.as_resident().is_none()
+                && matches!(
+                    chunk.storage,
+                    crate::compiler::bytecode::ChunkStorage::Lazy(_)
+                ))
+            .then_some(id)
         })
         .next()
         .expect("stub chunk");
-    assert_eq!(stub.code.len(), 3);
+    assert!(matches!(
+        compiled.chunks.get(stub).expect("chunk").storage,
+        crate::compiler::bytecode::ChunkStorage::Lazy(_)
+    ));
     for &(start, end, chunk) in compiled.compiled.values() {
         let body = body_of(&compiled.chunks, chunk);
         verify_chunk(body).expect("verified");
@@ -678,4 +686,40 @@ fn reserved_script_defers_and_preserves_to_string() {
     assert_eq!(result, "42|function deferred(x) { return x + 1 }");
     let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
     assert!(created >= 1 && compiled >= 1);
+}
+
+#[test]
+fn lazy_chunk_metadata_and_binding_work_without_compiling() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation_forced();
+    let pad = "/* pad */ ".repeat(600);
+    let setup = format!(
+        "const named = function(a, b) {{ return a + b; }};
+const arrow = (x, y = 1) => x + y;
+function plain(a, b, c) {{ return a + b + c; }}
+const bound = plain.bind(null, 10);
+const dyn = new Function('p', '{pad} return p + 1');
+[
+  named.name, named.length, typeof named.prototype,
+  arrow.name, arrow.length, typeof arrow.prototype,
+  plain.name, plain.length, bound.name, bound.length,
+  dyn.name, dyn.length,
+  named.toString().includes('a + b'),
+  dyn.toString().includes('function anonymous(p'),
+].join('|')"
+    );
+    assert_eq!(
+        engine.eval_script(&setup).expect("meta"),
+        "named|2|object|arrow|1|undefined|plain|3|bound plain|2|anonymous|1|true|true"
+    );
+    let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
+    assert!(created >= 4, "created {created}");
+    assert_eq!(compiled, 0, "metadata queries must not compile stubs");
+    assert_eq!(
+        engine
+            .eval_script("[named(2, 3), arrow(4), bound(20, 30), dyn(6)].join(',')")
+            .expect("call"),
+        "5,5,60,7"
+    );
+    assert!(engine.realm().vm.lazy_run_stats().1 >= 4);
 }

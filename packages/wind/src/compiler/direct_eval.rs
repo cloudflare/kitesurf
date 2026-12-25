@@ -155,7 +155,7 @@ impl Program {
             chunks,
             |heap, atoms, chunks, spill| {
                 if let Some(lazy) = lazy.as_deref_mut() {
-                    lazy.store.undo_pending();
+                    chunks.body_bytes = chunks.body_bytes.saturating_sub(lazy.store.undo_pending());
                 }
                 let mut compiler =
                     Compiler::new(&self.arena, &self.arena.strings, heap, atoms, chunks, spill);
@@ -176,7 +176,7 @@ impl Program {
         if result.is_err()
             && let Some(lazy) = lazy
         {
-            lazy.store.undo_pending();
+            chunks.body_bytes = chunks.body_bytes.saturating_sub(lazy.store.undo_pending());
         }
         result
     }
