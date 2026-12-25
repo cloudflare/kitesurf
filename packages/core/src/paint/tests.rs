@@ -50,6 +50,7 @@ mod repeated_svg_background_budget;
 mod restyle_without_layout;
 mod rule_restyle;
 mod scene_determinism;
+mod scroll_frames;
 mod picture_costs;
 mod pixel_snapping;
 mod select_label_paint;
