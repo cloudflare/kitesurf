@@ -24,6 +24,9 @@ struct Fact {
     value: i32,
 }
 
+/// Normal selectors finish within this many attempts and never allocate the table.
+const FREE_ATTEMPTS: u32 = 64;
+
 #[derive(Clone, Copy, Default)]
 struct Attempt {
     node: u32,
@@ -40,12 +43,15 @@ pub struct MatchCache {
     facts: Vec<Fact>,
     attempts: Vec<Attempt>,
     attempt_epoch: u32,
+    /// Attempts of the current match. The table is used only after `FREE_ATTEMPTS` of them.
+    attempt_count: u32,
     memo_enabled: bool,
 }
 
 impl MatchCache {
     fn begin_match(&mut self, needs_memo: bool) {
         self.memo_enabled = needs_memo;
+        self.attempt_count = 0;
         self.attempt_epoch = self.attempt_epoch.wrapping_add(1);
         if self.attempt_epoch == 0 {
             self.attempts.fill(Attempt::default());
@@ -61,7 +67,7 @@ impl MatchCache {
     }
 
     fn attempt(&self, node: NodeId, key: usize, scope: u32) -> Option<bool> {
-        if !self.memo_enabled {
+        if self.attempt_count <= FREE_ATTEMPTS {
             return None;
         }
         let slot = self.attempts.get(Self::attempt_slot(node, key, scope))?;
@@ -74,6 +80,10 @@ impl MatchCache {
 
     fn remember(&mut self, node: NodeId, key: usize, scope: u32, matched: bool) {
         if !self.memo_enabled {
+            return;
+        }
+        self.attempt_count = self.attempt_count.saturating_add(1);
+        if self.attempt_count <= FREE_ATTEMPTS {
             return;
         }
         if self.attempts.is_empty() {
@@ -1219,6 +1229,38 @@ mod tests {
         assert!(matches_selector(&dom, node, &parse("#foo"), &ctx));
         assert!(matches_selector(&dom, node, &parse(".bar"), &ctx));
         assert!(!matches_selector(&dom, node, &parse(".baz"), &ctx));
+    }
+
+    #[test]
+    fn short_searches_do_not_allocate_the_attempt_table() {
+        let mut dom = TestDom::new();
+        let mut node = dom.root();
+        for _ in 0..40 {
+            let div = dom.create_element("div");
+            dom.append_child(node, div);
+            node = div;
+        }
+        let ctx = Ctx::default();
+        let mut cache = MatchCache::default();
+        let short = parse("p div div");
+        assert!(short.flags.needs_memo);
+        assert!(!matches_selector_with_has_cache(
+            &dom,
+            dom.root(),
+            &short,
+            &ctx,
+            &mut cache
+        ));
+        assert!(cache.attempts.is_empty());
+        let long = parse(&format!("p{}", " div".repeat(12)));
+        cache.begin_match(true);
+        let scoped = Ctx {
+            scope_root: Some(dom.root()),
+            ..Ctx::default()
+        };
+        assert!(!match_ops(&dom, node, &long.ops, &scoped, Some(&mut cache)));
+        assert_eq!(cache.attempts.len(), ATTEMPT_SLOTS);
+        assert!(cache.attempt_count < 2_000, "{}", cache.attempt_count);
     }
 
     #[test]
