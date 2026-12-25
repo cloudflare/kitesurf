@@ -21,7 +21,8 @@ fn slab_classes_sizes_and_inline_caps_match_the_contract() {
         (SlabClass::Class0, 2, 32, 0),
         (SlabClass::Class1, 3, 48, 2),
         (SlabClass::Class2, 4, 64, 4),
-        (SlabClass::Class3, 6, 96, 8),
+        (SlabClass::Class3, 5, 80, 6),
+        (SlabClass::Class4, 6, 96, 8),
     ];
     for (class, granules, bytes, slots) in expected {
         assert_eq!(class.granules_per_cell(), granules);
@@ -32,8 +33,12 @@ fn slab_classes_sizes_and_inline_caps_match_the_contract() {
     assert_eq!(SlabClass::for_prop_count(0), SlabClass::Class0);
     assert_eq!(SlabClass::for_prop_count(2), SlabClass::Class1);
     assert_eq!(SlabClass::for_prop_count(3), SlabClass::Class2);
-    assert_eq!(SlabClass::for_prop_count(8), SlabClass::Class3);
-    assert_eq!(SlabClass::for_prop_count(64), SlabClass::Class3);
+    assert_eq!(SlabClass::for_prop_count(5), SlabClass::Class3);
+    assert_eq!(SlabClass::for_prop_count(6), SlabClass::Class3);
+    assert_eq!(SlabClass::for_prop_count(7), SlabClass::Class4);
+    assert_eq!(SlabClass::for_prop_count(8), SlabClass::Class4);
+    assert_eq!(SlabClass::for_prop_count(64), SlabClass::Class4);
+    assert_eq!(SlabClass::from_u8(5), None);
     assert_eq!(SlabClass::from_u8(9), None);
 }
 
@@ -88,7 +93,8 @@ fn all_four_classes_allocate_fixed_stride_cells() {
         (SlabClass::Class0, 0u8),
         (SlabClass::Class1, 2),
         (SlabClass::Class2, 4),
-        (SlabClass::Class3, 8),
+        (SlabClass::Class3, 6),
+        (SlabClass::Class4, 8),
     ];
     let mut ids = Vec::new();
     for (class, slots) in classes {
@@ -109,18 +115,21 @@ fn all_four_classes_allocate_fixed_stride_cells() {
             0
         );
     }
-    for index in 0..8u8 {
+    for index in 0..6u8 {
         let id = ids[3].0;
-        assert!(
-            scope
-                .heap_mut()
-                .set_inline(id, index, Value::from_i32(i32::from(index)))
-        );
-        assert_eq!(
-            scope.heap().get_inline(id, index),
-            Some(Value::from_i32(i32::from(index)))
-        );
+        let value = Value::from_i32(i32::from(index));
+        assert!(scope.heap_mut().set_inline(id, index, value));
+        assert_eq!(scope.heap().get_inline(id, index), Some(value));
     }
+    assert!(!scope.heap_mut().set_inline(ids[3].0, 6, Value::TRUE));
+    assert_eq!(scope.heap().get_inline(ids[3].0, 6), None);
+    for index in 0..8u8 {
+        let id = ids[4].0;
+        let value = Value::from_i32(i32::from(index));
+        assert!(scope.heap_mut().set_inline(id, index, value));
+        assert_eq!(scope.heap().get_inline(id, index), Some(value));
+    }
+    assert_eq!(scope.heap().get_inline(ids[4].0, 8), None);
     assert!(!scope.heap_mut().set_inline(ids[0].0, 0, Value::TRUE));
     assert_eq!(scope.heap().get_inline(ids[0].0, 0), None);
     assert_eq!(scope.heap().get_inline(ids[1].0, 2), None);

@@ -175,24 +175,26 @@ pub struct PropSlot {
 
 const _: () = assert!(core::mem::size_of::<PropSlot>() == 4);
 
-/// Returns the slab class `0..=3` for an object holding `prop_count` properties.
+/// Returns the slab class `0..=4` for an object holding `prop_count` properties.
 #[inline]
 pub const fn pool_for_prop_count(prop_count: u16) -> u8 {
     match prop_count {
         0 => 0,
         1..=2 => 1,
         3..=4 => 2,
-        _ => 3,
+        5..=6 => 3,
+        _ => 4,
     }
 }
 
-/// Returns the inline slot capacity `0`, `2`, `4`, or `8` for `prop_count`.
+/// Returns the inline slot capacity `0`, `2`, `4`, `6`, or `8` for `prop_count`.
 #[inline]
 pub const fn inline_slot_count(prop_count: u16) -> u8 {
     match pool_for_prop_count(prop_count) {
         0 => 0,
         1 => 2,
         2 => 4,
+        3 => 6,
         _ => 8,
     }
 }
@@ -967,7 +969,10 @@ mod tests {
         assert_eq!(pool_for_prop_count(4), 2);
         assert_eq!(inline_slot_count(4), 4);
         assert_eq!(pool_for_prop_count(5), 3);
-        assert_eq!(pool_for_prop_count(64), 3);
+        assert_eq!(pool_for_prop_count(6), 3);
+        assert_eq!(inline_slot_count(6), 6);
+        assert_eq!(pool_for_prop_count(7), 4);
+        assert_eq!(pool_for_prop_count(64), 4);
         assert_eq!(inline_slot_count(64), 8);
     }
 

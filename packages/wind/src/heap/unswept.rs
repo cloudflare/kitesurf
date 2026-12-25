@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use super::arena::PIECE;
 use super::pages::Swept;
-use super::{Heap, PAGE_SHIFT, SlabClass};
+use super::{Heap, PAGE_SHIFT, SLAB_CLASSES, SlabClass};
 use crate::value::ObjectId;
 const MIN_OBJECTS: usize = if cfg!(feature = "lazy_sweep_zeal") {
     1
@@ -40,7 +40,7 @@ const MIN_INTERVAL: usize = if cfg!(feature = "lazy_sweep_zeal") {
 const MAX_STEP_MULT: usize = 4;
 #[derive(Clone, Debug)]
 pub(crate) struct Unswept {
-    pages: [VecDeque<u32>; 4],
+    pages: [VecDeque<u32>; SLAB_CLASSES],
     finish: (usize, usize, bool, usize, usize),
     size: usize,
     freed: usize,
@@ -113,7 +113,7 @@ impl Heap {
         if 2 * dead + string_work + self.page_class.len() <= MIN_WORK {
             return false;
         }
-        let mut pages: [Vec<u32>; 4] = Default::default();
+        let mut pages: [Vec<u32>; SLAB_CLASSES] = Default::default();
         self.reset_active_pages_for_full_sweep();
         for (page, &byte) in self.page_class.iter().enumerate().skip(1) {
             if let Some(class) = SlabClass::from_u8(byte) {
@@ -134,7 +134,7 @@ impl Heap {
         // Invalidates own_keys, split_cache, for_in hints, and prototype caches at once.
         self.shapes.bump_all_proto_epochs();
         self.gc_count += 1;
-        self.allocs_since_gc = [0; 4];
+        self.allocs_since_gc = [0; SLAB_CLASSES];
         if !pages.iter().any(|p| !p.is_empty()) && self.strings.unswept.is_none() {
             self.trim(false);
             let (live, unmarked, buffers) = (

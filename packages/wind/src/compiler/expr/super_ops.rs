@@ -320,7 +320,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<u8, JsError> {
         // The second largest size, since most patterns leave only a few properties.
         // Both objects would otherwise need a second allocation for the first one.
-        const ROOM: u16 = 2 << 14;
+        const ROOM: u16 = 2 << 13;
         let rest = self.alloc_temp(span)?;
         self.emit_abx(Opcode::NewObject, rest, ROOM, span);
         let mark = self.temp_mark();

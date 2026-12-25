@@ -223,3 +223,30 @@ fn for_in_unpack_array_and_skip_done_are_verified() {
     };
     assert!(verify_chunk(&skip_done_mid_ext).is_err());
 }
+
+#[test]
+fn new_object_verifies_five_slab_classes_and_rejects_higher() {
+    for class in 0..=7u16 {
+        let chunk = ChunkBody {
+            max_regs: 1,
+            code: Box::from([
+                encode_abx(Opcode::NewObject, 0, class << 13),
+                encode_abx(Opcode::Return, 0, 0),
+            ]),
+            ..ChunkBody::default()
+        };
+        assert_eq!(verify_chunk(&chunk).is_ok(), class <= 4, "class {class}");
+    }
+    for (class, ok) in [(2u16, true), (5, false)] {
+        let bx = (class << 13) | crate::heap::NEW_OBJECT_LEARN;
+        let chunk = ChunkBody {
+            max_regs: 1,
+            code: Box::from([
+                encode_abx(Opcode::NewObject, 0, bx),
+                encode_abx(Opcode::Return, 0, 0),
+            ]),
+            ..ChunkBody::default()
+        };
+        assert_eq!(verify_chunk(&chunk).is_ok(), ok, "class {class}");
+    }
+}

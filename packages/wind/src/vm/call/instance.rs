@@ -64,8 +64,8 @@ fn class_for(vm: &Vm, proto: Option<ObjectId>) -> (SlabClass, u16) {
             let need = (word >> NEED_SHIFT) & 0xFF;
             (SlabClass::for_prop_count(need.max(1) as u16), 0)
         }
-        Some(_) => (SlabClass::Class3, FRAME_IS_SAMPLED),
-        None => (SlabClass::Class3, 0),
+        Some(_) => (SlabClass::Class4, FRAME_IS_SAMPLED),
+        None => (SlabClass::Class4, 0),
     }
 }
 
@@ -95,7 +95,7 @@ pub(crate) fn class_for_create(
             let count = passed_props.map_or(need.max(1), |props| props.max(need));
             SlabClass::for_prop_count(count)
         }
-        None => passed_props.map_or(SlabClass::Class3, SlabClass::for_prop_count),
+        None => passed_props.map_or(SlabClass::Class4, SlabClass::for_prop_count),
     }
 }
 
@@ -139,7 +139,7 @@ fn patch_new_object(vm: &mut Vm, chunk: ChunkId, ipc: u32, reg: u8, class: SlabC
         return;
     };
     if decode_op(*word) == Opcode::NewObject && decode_a(*word) == reg {
-        *word = encode_abx(Opcode::NewObject, reg, (class as u16) << 14);
+        *word = encode_abx(Opcode::NewObject, reg, (class as u16) << 13);
     }
 }
 
@@ -149,22 +149,22 @@ fn patch_new_object(vm: &mut Vm, chunk: ChunkId, ipc: u32, reg: u8, class: SlabC
 #[inline(never)]
 pub(crate) fn new_object_learn(vm: &mut Vm, word: u32, ipc: u32) -> Value {
     let bx = decode_bx(word);
-    let init_class = SlabClass::from_u8((bx >> 14) as u8).unwrap_or(SlabClass::Class0);
+    let init_class = SlabClass::from_u8((bx >> 13) as u8).unwrap_or(SlabClass::Class0);
     let reg = decode_a(word);
     let Some(frame) = vm.frames.last().copied() else {
-        return Value::from_object(alloc_plain_id(vm, init_class));
+        return crate::vm::new_object(vm, (init_class as u16) << 13);
     };
     let chunk = frame.chunk();
     let depth = vm.frames.len().min(usize::from(u16::MAX)) as u16;
     let key = (chunk, ipc);
     let outcome = literal_sites::observe_site(&mut vm.heap, &vm.frames, key, init_class, depth);
     if let literal_sites::SiteOutcome::Nested = outcome {
-        return Value::from_object(alloc_plain_id(vm, init_class));
+        return crate::vm::new_object(vm, (init_class as u16) << 13);
     }
     if let literal_sites::SiteOutcome::Settled(best) = outcome {
         literal_sites::remove_site(&mut vm.heap, key);
         patch_new_object(vm, chunk, ipc, reg, best);
-        return Value::from_object(alloc_plain_id(vm, best));
+        return crate::vm::new_object(vm, (best as u16) << 13);
     }
     let id = alloc_plain_id(vm, init_class);
     literal_sites::record_site_last(&mut vm.heap, key, id, depth, frame.reg_base());
@@ -192,7 +192,7 @@ fn sample(vm: &mut Vm, proto: ObjectId, mut header: ObjHeader, instance: Value) 
         ShapeId::EMPTY => 0,
         shape => match vm.heap.shapes.shape(shape) {
             Some(data) if shape.is_dynamic() => u32::from(data.prop_count()),
-            _ => u32::from(SlabClass::Class3.inline_slots()),
+            _ => u32::from(SlabClass::Class4.inline_slots()),
         },
     };
     header.aux_u32 += SAMPLE;
@@ -267,6 +267,12 @@ mod tests {
             ),
             (
                 "class extends P { constructor() { super(); this.c = this.d = this.e = 1 } }",
+                "",
+                6,
+            ),
+            (
+                "class extends P { constructor() { super(); this.c = this.d = this.e = \
+                 this.f = this.g = 1 } }",
                 "",
                 8,
             ),
@@ -450,6 +456,13 @@ mod tests {
         engine
             .eval_script("var w2 = Object.create(proto); w2.a = w2.b = w2.c = w2.d = w2.e = 1; 0")
             .expect("grow to 5");
+        assert_eq!(room(&mut engine, "Object.create(proto)"), 6);
+        engine
+            .eval_script(
+                "var w3 = Object.create(proto);
+                 w3.a = w3.b = w3.c = w3.d = w3.e = w3.f = w3.g = 1; 0",
+            )
+            .expect("grow to 7");
         assert_eq!(room(&mut engine, "Object.create(proto)"), 8);
 
         engine
@@ -459,11 +472,18 @@ mod tests {
                      this.a = 1; this.b = 2; this.c = 3;
                      this.d = 4; this.e = 5; this.f = 6;
                  }
-                 for (var i = 0; i < 10; i++) { new Four(); new Six(); } 0",
+                 function Seven() {
+                     this.a = 1; this.b = 2; this.c = 3; this.d = 4;
+                     this.e = 5; this.f = 6; this.g = 7;
+                 }
+                 for (var i = 0; i < 10; i++) {
+                     new Four(); new Six(); new Seven();
+                 } 0",
             )
             .expect("warm ctors");
         assert_eq!(room(&mut engine, "Object.create(Four.prototype)"), 4);
-        assert_eq!(room(&mut engine, "Object.create(Six.prototype)"), 8);
+        assert_eq!(room(&mut engine, "Object.create(Six.prototype)"), 6);
+        assert_eq!(room(&mut engine, "Object.create(Seven.prototype)"), 8);
 
         assert_eq!(room(&mut engine, "Object.create(Object.prototype)"), 8);
         assert_eq!(room(&mut engine, "Object.create(Array.prototype)"), 8);
@@ -506,6 +526,16 @@ mod tests {
                 "Object.create(null, {
                     a: { value: 1 }, b: { value: 2 }, c: { value: 3 },
                     d: { value: 4 }, e: { value: 5 },
+                })",
+            ),
+            6,
+        );
+        assert_eq!(
+            room(
+                &mut engine,
+                "Object.create(null, {
+                    a: { value: 1 }, b: { value: 2 }, c: { value: 3 },
+                    d: { value: 4 }, e: { value: 5 }, f: { value: 6 }, g: { value: 7 },
                 })",
             ),
             8,
@@ -567,7 +597,7 @@ mod tests {
                 &mut engine,
                 "Object.create(Six.prototype, { extra: { value: 1 } })",
             ),
-            8,
+            6,
         );
     }
 
@@ -608,7 +638,7 @@ mod tests {
                  }); 0",
             )
             .expect("setup props");
-        assert_eq!(room(&mut engine, "Object.create(C.prototype, props)"), 8);
+        assert_eq!(room(&mut engine, "Object.create(C.prototype, props)"), 6);
         let created = engine
             .eval_script(
                 "probe.x.label + ',' + probe.y.label + ',' +

@@ -671,7 +671,7 @@ fn verify_instruction(
         }
         Opcode::NewObject => {
             check_reg(a, max)?;
-            if decode_bx(word) >> 14 > 3 {
+            if decode_bx(word) >> 13 > 4 {
                 return Err(invalid("invalid NewObject slab class"));
             }
         }

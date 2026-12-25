@@ -947,7 +947,7 @@ fn collect_uses_batched_full_mark_above_prefetch_threshold() {
     header.proto = Some(proto);
     let mut nodes = Vec::with_capacity(count);
     for _ in 0..count {
-        nodes.push(heap.alloc_object(SlabClass::Class3, header));
+        nodes.push(heap.alloc_object(SlabClass::Class4, header));
     }
     for i in 0..count {
         let left = 2 * i + 1;

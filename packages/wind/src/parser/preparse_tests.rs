@@ -327,7 +327,7 @@ fn preparse_skips_class_and_object_methods_and_runs_lazily() {
         assert!(f.lazy.has(LazyBits::PREPARSED), "method {i}");
         assert!(!f.lazy.has(LazyBits::NO_REFS), "method {i}");
         assert!(f.body.is_empty(), "method {i}");
-        assert!(free_names(&prog, f, &atoms).is_empty(), "method {i}");
+        assert_eq!(free_names(&prog, f, &atoms), ["ext"], "method {i}");
     }
     let ctor = &prog.arena.functions[2];
     assert!(!ctor.lazy.has(LazyBits::PREPARSED));

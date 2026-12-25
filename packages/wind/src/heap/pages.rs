@@ -9,7 +9,7 @@ use super::bits::take_highest;
 use super::trim::MIN_TRIM_BYTES;
 use super::{
     ElementsArena, FLAG_CLEAN, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS, FLAG_TRACE, GRANULE_BYTES, Heap,
-    ObjHeader, ObjectKind, PAGE_GRANULES, PAGE_SHIFT, SlabClass,
+    ObjHeader, ObjectKind, PAGE_GRANULES, PAGE_SHIFT, SLAB_CLASSES, SlabClass,
 };
 use crate::value::{DEAD_POISON_BITS, ElementsId, ObjectId, ShapeId, Value};
 
@@ -25,11 +25,12 @@ const PLAIN_PROMISE: u64 = (ObjectKind::Promise as u64) << 16;
 
 /// The granules of a page that a cell starts at, one bit each, for every size class. With these
 /// a sweep finds the cells without a mark and never reads any of the others.
-static CELL_STARTS: [[u64; PAGE_WORDS]; 4] = [
+static CELL_STARTS: [[u64; PAGE_WORDS]; SLAB_CLASSES] = [
     cell_starts(SlabClass::Class0),
     cell_starts(SlabClass::Class1),
     cell_starts(SlabClass::Class2),
     cell_starts(SlabClass::Class3),
+    cell_starts(SlabClass::Class4),
 ];
 
 const fn cell_starts(class: SlabClass) -> [u64; PAGE_WORDS] {
@@ -132,7 +133,7 @@ fn sweep_word_fast(
 /// or in use, unless it is full.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Pages {
-    free: [Vec<u32>; 4],
+    free: [Vec<u32>; SLAB_CLASSES],
     used: Vec<u32>,
     /// The most bytes of cells there were at the start of a collection since the last full one.
     pub(super) needed: usize,
@@ -325,6 +326,11 @@ impl Heap {
                 cells[2] = [vals[0].0, vals[1].0];
                 cells[3] = [vals[2].0, vals[3].0];
                 cells[4] = [vals[4].0, vals[5].0];
+            }
+            SlabClass::Class4 => {
+                cells[2] = [vals[0].0, vals[1].0];
+                cells[3] = [vals[2].0, vals[3].0];
+                cells[4] = [vals[4].0, vals[5].0];
                 cells[5] = [vals[6].0, vals[7].0];
             }
         }
@@ -502,9 +508,9 @@ impl Heap {
     /// Takes all pages out of use that have to be swept, which puts them back into the lists.
     /// The rest of a page that was never handed out joins its free cells there.
     pub(crate) fn pages_to_sweep(&mut self, full: bool) -> Vec<u32> {
-        self.free_heads = [0; 4];
-        self.bump_next = [0; 4];
-        self.bump_end = [0; 4];
+        self.free_heads = [0; SLAB_CLASSES];
+        self.bump_next = [0; SLAB_CLASSES];
+        self.bump_end = [0; SLAB_CLASSES];
         let used = core::mem::take(&mut self.pages.used);
         if !full {
             return used;
@@ -568,9 +574,9 @@ impl Heap {
     #[cold]
     #[inline(never)]
     pub(super) fn reset_active_pages_for_full_sweep(&mut self) {
-        self.free_heads = [0; 4];
-        self.bump_next = [0; 4];
-        self.bump_end = [0; 4];
+        self.free_heads = [0; SLAB_CLASSES];
+        self.bump_next = [0; SLAB_CLASSES];
+        self.bump_end = [0; SLAB_CLASSES];
         self.pages.used.clear();
         self.pages.free = Default::default();
     }
@@ -627,7 +633,7 @@ mod tests {
 
     #[test]
     fn cell_starts_agree_with_the_layout_of_a_page() {
-        for raw in 0..4 {
+        for raw in 0..SLAB_CLASSES as u8 {
             let class = SlabClass::from_u8(raw).expect("class");
             let stride = class.granules_per_cell();
             for granule in 0..PAGE_GRANULES {
@@ -640,6 +646,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn class3_page_packing_traces_sixth_slot_and_reuses_swept_cells() {
+        let mut heap = Heap::new();
+        let mut kept = Vec::new();
+        for i in 0..110 {
+            let id = heap.alloc_object(SlabClass::Class3, ObjHeader::new(ObjectKind::Ordinary));
+            heap.roots.push(Value::from_object(id));
+            let tag = heap.alloc_latin1(format!("s{i}").as_bytes());
+            assert!(heap.set_inline(id, 5, Value::from_string(tag)));
+            assert_eq!(heap.inline_cap(id), 6);
+            kept.push((id, tag));
+        }
+        let drop_frame = heap.roots.push_frame();
+        let mut dropped = Vec::new();
+        for _ in 0..110 {
+            let id = heap.alloc_object(SlabClass::Class3, ObjHeader::new(ObjectKind::Ordinary));
+            heap.roots.push(Value::from_object(id));
+            dropped.push(id);
+        }
+        let class3 = SlabClass::Class3 as u8;
+        assert_eq!(heap.page_class.iter().filter(|&&c| c == class3).count(), 2);
+        let pages_before = heap.page_class.len();
+        let anchor = heap.alloc_object(SlabClass::Class3, ObjHeader::new(ObjectKind::Ordinary));
+        heap.roots.pop_frame(drop_frame);
+        heap.roots.push(Value::from_object(anchor));
+        let mut hooks = crate::host::NoopHostHooks;
+        let stats = crate::gc::collect(&mut heap, &[], &mut hooks);
+        heap.complete_sweep();
+        if !cfg!(feature = "lazy_sweep_zeal") {
+            assert_eq!(stats.objects_freed, 110);
+        }
+        assert_eq!(heap.object_count(), 111);
+        for (i, &(id, tag)) in kept.iter().enumerate() {
+            assert!(heap.is_live(id));
+            assert_eq!(heap.get_inline(id, 5), Some(Value::from_string(tag)));
+            assert!(heap.strings.eq_str(tag, &format!("s{i}")));
+        }
+        for &id in &dropped {
+            assert!(!heap.is_live(id));
+            assert_eq!(heap.kind_of(id), ObjectKind::Free);
+            assert_eq!(heap.inline_cap(id), 6);
+        }
+        let reuse_frame = heap.roots.push_frame();
+        for _ in 0..110 {
+            let id = heap.alloc_object(SlabClass::Class3, ObjHeader::new(ObjectKind::Ordinary));
+            heap.roots.push(Value::from_object(id));
+        }
+        assert_eq!(heap.page_class.len(), pages_before);
+        assert!(heap.miscounted().is_empty());
+        heap.roots.pop_frame(reuse_frame);
     }
 
     #[test]

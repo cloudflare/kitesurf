@@ -680,3 +680,65 @@ fn parse_scalar_arrays_key_lengths_duplicates_proto_and_eviction() {
         "80|80|99|7|true"
     );
 }
+
+#[test]
+fn json_parse_uses_six_slot_class_for_five_and_six_properties() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let parse = r#"
+        globalThis.j5 = JSON.parse('[{"a":100,"b":1,"c":2,"d":3,"e":500},' +
+            '{"a":100,"b":1,"c":2,"d":3,"e":500},' +
+            '{"a":100,"b":1,"c":2,"d":3,"e":500}]');
+        globalThis.j6 = JSON.parse('[{"a":100,"b":1,"c":2,"d":3,"e":500,"f":600},' +
+            '{"a":100,"b":1,"c":2,"d":3,"e":500,"f":600},' +
+            '{"a":100,"b":1,"c":2,"d":3,"e":500,"f":600}]');
+        globalThis.j7 = JSON.parse('[{"a":10,"b":1,"c":2,"d":3,"e":50,"f":60,"g":70},' +
+            '{"a":10,"b":1,"c":2,"d":3,"e":50,"f":60,"g":70}]');
+        [j5[2].a + j5[2].e, j6[2].a + j6[2].f, j7[1].a + j7[1].g,
+            j5[2].f === undefined].join('|')
+    "#;
+    assert_eq!(engine.eval_script(parse).expect("parse"), "600|700|80|true");
+    engine
+        .eval_script(
+            "globalThis.j5_0 = j5[0]; globalThis.j5_2 = j5[2];
+             globalThis.j6_0 = j6[0]; globalThis.j6_2 = j6[2];
+             globalThis.j7_0 = j7[0]; globalThis.j7_1 = j7[1]; 0",
+        )
+        .expect("bind");
+    for name in ["j5_0", "j5_2", "j6_0", "j6_2"] {
+        let value = engine
+            .eval_value(&format!("globalThis.{name}"))
+            .expect("object");
+        let id = value.as_object().expect("object id");
+        let heap = &engine.realm().vm.heap;
+        assert_eq!(heap.inline_cap(id), 6, "{name}");
+        assert_eq!(heap.outside_room(id), 0, "{name}");
+    }
+    for name in ["j7_0", "j7_1"] {
+        let value = engine
+            .eval_value(&format!("globalThis.{name}"))
+            .expect("object");
+        let id = value.as_object().expect("object id");
+        let heap = &engine.realm().vm.heap;
+        assert_eq!(heap.inline_cap(id), 8, "{name}");
+        assert_eq!(heap.outside_room(id), 0, "{name}");
+    }
+    engine
+        .eval_script("j6_2.g = 700")
+        .expect("overflow six slots");
+    assert_eq!(
+        engine
+            .eval_script("j6_2.a + j6_2.f + j6_2.g")
+            .expect("overflow sum"),
+        "1400"
+    );
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(
+        engine
+            .eval_script("[j5_2.e, j6_2.f, j6_2.g, j7_1.g].join('|')")
+            .expect("after gc"),
+        "500|600|700|70"
+    );
+}

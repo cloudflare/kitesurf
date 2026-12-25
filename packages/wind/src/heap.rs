@@ -80,6 +80,8 @@ pub const PAGE_SHIFT: u32 = 10;
 const PAGE_RESERVED: u8 = 0xFF;
 /// Minimum GC trigger threshold.
 pub const MIN_GC_THRESHOLD: usize = 512 * 1024;
+/// Number of object slab classes.
+pub(crate) const SLAB_CLASSES: usize = 5;
 
 /// Object size class selecting a homogeneous slab page layout.
 #[repr(u8)]
@@ -91,12 +93,14 @@ pub enum SlabClass {
     Class1 = 1,
     /// 64 B cell, four inline slots.
     Class2 = 2,
-    /// 96 B cell, eight inline slots.
+    /// 80 B cell, six inline slots.
     Class3 = 3,
+    /// 96 B cell, eight inline slots.
+    Class4 = 4,
 }
 
 impl SlabClass {
-    /// Returns the class index `0..=3`.
+    /// Returns the class index `0..=4`.
     #[inline(always)]
     pub const fn index(self) -> usize {
         self as usize
@@ -105,12 +109,7 @@ impl SlabClass {
     /// Returns the granule stride of one cell.
     #[inline(always)]
     pub const fn granules_per_cell(self) -> u32 {
-        match self {
-            Self::Class0 => 2,
-            Self::Class1 => 3,
-            Self::Class2 => 4,
-            Self::Class3 => 6,
-        }
+        self as u32 + 2
     }
 
     /// Returns the cell size in bytes.
@@ -122,12 +121,7 @@ impl SlabClass {
     /// Returns the number of inline `Value` slots in the cell.
     #[inline(always)]
     pub const fn inline_slots(self) -> u8 {
-        match self {
-            Self::Class0 => 0,
-            Self::Class1 => 2,
-            Self::Class2 => 4,
-            Self::Class3 => 8,
-        }
+        (self as u8) * 2
     }
 
     /// Selects the smallest class that holds `prop_count` inline properties.
@@ -137,7 +131,8 @@ impl SlabClass {
             0 => Self::Class0,
             1..=2 => Self::Class1,
             3..=4 => Self::Class2,
-            _ => Self::Class3,
+            5..=6 => Self::Class3,
+            _ => Self::Class4,
         }
     }
 
@@ -149,6 +144,7 @@ impl SlabClass {
             1 => Some(Self::Class1),
             2 => Some(Self::Class2),
             3 => Some(Self::Class3),
+            4 => Some(Self::Class4),
             _ => None,
         }
     }
@@ -166,11 +162,11 @@ pub struct Heap {
     /// so the marks alone would not tell how many of the young ones survived.
     pub(crate) became_old: i64,
     pub(crate) page_class: Vec<u8>,
-    pub(crate) free_heads: [u32; 4],
-    pub(crate) bump_next: [u32; 4],
-    pub(crate) bump_end: [u32; 4],
+    pub(crate) free_heads: [u32; SLAB_CLASSES],
+    pub(crate) bump_next: [u32; SLAB_CLASSES],
+    pub(crate) bump_end: [u32; SLAB_CLASSES],
     pages: pages::Pages,
-    pub(crate) allocs_since_gc: [u32; 4],
+    pub(crate) allocs_since_gc: [u32; SLAB_CLASSES],
     pub(crate) strings: StringArena,
     /// Strings made from property names. This does not keep them alive, so a collection drops
     /// the ones that nothing else refers to.
@@ -231,11 +227,11 @@ impl Heap {
             written: Vec::new(),
             became_old: 0,
             page_class: vec![PAGE_RESERVED],
-            free_heads: [0; 4],
-            bump_next: [0; 4],
-            bump_end: [0; 4],
+            free_heads: [0; SLAB_CLASSES],
+            bump_next: [0; SLAB_CLASSES],
+            bump_end: [0; SLAB_CLASSES],
             pages: pages::Pages::default(),
-            allocs_since_gc: [0; 4],
+            allocs_since_gc: [0; SLAB_CLASSES],
             strings: StringArena::new(),
             key_strings: FxHashMap::default(),
             shapes: ShapeTable::new(),
@@ -382,7 +378,7 @@ impl Heap {
         young_died: bool,
     ) {
         self.gc_count += 1;
-        self.allocs_since_gc = [0; 4];
+        self.allocs_since_gc = [0; SLAB_CLASSES];
         let (live, buffers) = (self.live_bytes(), self.buffer_bytes());
         if full {
             self.pace.after_full(
@@ -449,7 +445,7 @@ impl Heap {
 
     /// Returns per-class allocation counts since the last collection.
     #[inline]
-    pub fn allocs_since_gc(&self) -> [u32; 4] {
+    pub fn allocs_since_gc(&self) -> [u32; SLAB_CLASSES] {
         self.allocs_since_gc
     }
 
@@ -719,6 +715,11 @@ impl Heap {
                 cells[2] = undef;
                 cells[3] = undef;
                 cells[4] = undef;
+            }
+            SlabClass::Class4 => {
+                cells[2] = undef;
+                cells[3] = undef;
+                cells[4] = undef;
                 cells[5] = undef;
             }
         }
@@ -764,6 +765,11 @@ impl Heap {
                     cells[3] = undef;
                 }
                 SlabClass::Class3 => {
+                    cells[2] = undef;
+                    cells[3] = undef;
+                    cells[4] = undef;
+                }
+                SlabClass::Class4 => {
                     cells[2] = undef;
                     cells[3] = undef;
                     cells[4] = undef;
