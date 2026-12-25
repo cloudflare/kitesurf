@@ -82,6 +82,47 @@ fn parse_int_shortcut_matches_v8_and_builtin() {
 }
 
 #[test]
+fn parse_int_u32_fast_path_and_radices_match_v8() {
+    let script = r#"(() => {
+        const rads = [];
+        for (let r = 2; r <= 36; r++) rads.push(parseInt("10", r) === r);
+        return [
+            rads.every(Boolean),
+            parseInt("zz", 36),
+            parseInt("101", 2),
+            parseInt("0", 0),
+            parseInt("9", 10),
+            String(parseInt("a", 10)),
+            String(parseInt(" ", 10)),
+            parseInt("09", 0),
+            parseInt("999999999", 10),
+            parseInt("1000000000", 10),
+            parseInt("2147483647", 10),
+            parseInt("2147483648", 10),
+        ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("parseInt radices"),
+        "true|1295|5|0|9|NaN|NaN|9|999999999|1000000000|2147483647|2147483648",
+    );
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        let before = total(Event::BuiltinCall);
+        let out = engine
+            .eval_script(
+                "(function() { let s = 0; \
+                 for (let i = 0; i < 16; i++) { \
+                   s += parseInt('42', 10) + parseInt('999999999') \
+                        + parseInt('7', 10) + parseInt('0x1f') + parseInt('zz', 36); \
+                 } return s; })()",
+            )
+            .expect("shortcut loop");
+        assert_eq!(out, "16000021984");
+        assert_eq!(total(Event::BuiltinCall) - before, 0);
+    }
+}
+
+#[test]
 fn number_call_shortcut_matches_v8_and_builtin() {
     let script = r#"(() => {
         const tag = (v) => (Object.is(v, -0) ? "-0" : String(v));
