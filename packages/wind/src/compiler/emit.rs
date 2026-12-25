@@ -884,9 +884,9 @@ impl<'a> Compiler<'a> {
         };
         let finished = self.buffers.finish(&mut f);
         let cold = ChunkBody::pack_cold(
-            f.chunk_atoms,
+            finished.chunk_atoms,
             handlers.into_boxed_slice(),
-            f.child_chunks,
+            finished.child_chunks,
             f.const_arrays.into_boxed_slice(),
             finished.span_index,
             body_start,
@@ -899,11 +899,11 @@ impl<'a> Compiler<'a> {
             length: f.param_count,
             max_regs,
             code: finished.code,
-            consts: f.consts,
+            consts: finished.consts,
             ics: Box::default(),
             ic_atoms: finished.ic_atoms,
             pics: Box::default(),
-            upvalues: f.upvalues,
+            upvalues: finished.upvalues,
             spans: finished.spans,
             source_span: f.source_span,
             cold,
