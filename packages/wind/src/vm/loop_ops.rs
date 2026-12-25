@@ -51,7 +51,9 @@ const IN_LOOP_HI: u64 = (1 << (ExtOp::IterOpen as u32 - 64))
     | (1 << (ExtOp::IterSkipClose as u32 - 64))
     | (1 << (ExtOp::NewConstArray as u32 - 64))
     | (1 << (ExtOp::AppendLocal as u32 - 64))
-    | (1 << (ExtOp::SealTail as u32 - 64));
+    | (1 << (ExtOp::SealTail as u32 - 64))
+    | (1 << (ExtOp::IterStepPair as u32 - 64))
+    | (1 << (ExtOp::UnpackArray as u32 - 64));
 
 /// Whether `run` knows this instruction. The loop asks for every one behind `Ext`, and a set
 /// takes the same code there however many it has.
@@ -75,6 +77,26 @@ pub(super) fn run(
     ipc: *const u32,
 ) -> Option<NonZeroI32> {
     let op = decode_a(word);
+    if op == ExtOp::ForInNext as u8 {
+        let arg0 = decode_bx(word);
+        return iter::for_in_next_fast(vm, pin, arg0 as u8, (arg0 >> 8) as u8, payload);
+    }
+    if op == ExtOp::ForInStart as u8 {
+        return iter::for_in_start_fast(vm, pin, decode_bx(word) as u8, payload as u8)
+            .then_some(STEP_TWO);
+    }
+    if op == ExtOp::IterStepPair as u8 {
+        return Some(iter::builtin::step_pair_fast(vm, pin, word, payload));
+    }
+    if op == ExtOp::UnpackArray as u8 {
+        return Some(iter::builtin::unpack_array_fast(vm, pin, word, payload));
+    }
+    if op == ExtOp::IterOpen as u8 {
+        return iter::builtin::open_array_fast(vm, pin, word, payload);
+    }
+    if op == ExtOp::IterSkipClose as u8 {
+        return iter::builtin::skip_close_array_fast(vm, pin, word, payload);
+    }
     let base = vm.top_reg_base();
     if op == ExtOp::AppendLocal as u8 {
         return append_local_in_loop(vm, base, decode_bx(word) as u8, payload as u8);
@@ -94,24 +116,8 @@ pub(super) fn run(
     if op == ExtOp::NewConstArray as u8 {
         return new_const_array_in_loop(vm, pin, base, word, payload);
     }
-    if op == ExtOp::IterOpen as u8 {
-        return iter::builtin::open_array_fast(vm, base, word, payload);
-    }
     if op == ExtOp::AsyncIterOpen as u8 {
         return Some(iter::builtin::open_async_iter_fast(vm, base, word, payload));
-    }
-    if op == ExtOp::IterSkipClose as u8 {
-        return iter::builtin::skip_close_array_fast(vm, base, word, payload);
-    }
-    if op == ExtOp::ForInStart as u8 {
-        let dst = decode_bx(word) as u8;
-        return iter::for_in_start_fast(vm, base, dst, payload as u8).then_some(STEP_TWO);
-    }
-    if op == ExtOp::ForInNext as u8 {
-        let arg0 = decode_bx(word);
-        let val = arg0 as u8;
-        let iter_reg = (arg0 >> 8) as u8;
-        return iter::for_in_next_fast(vm, base, val, iter_reg, payload);
     }
     if op == ExtOp::CopyDataProps as u8 {
         return copy_data_props_in_loop(vm, base, word, payload).then_some(STEP_TWO);

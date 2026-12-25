@@ -896,14 +896,19 @@ impl<'a> Compiler<'a> {
                 reg
             }
         };
-        let iter = self.alloc_hidden_local(span)?;
+        let iter = self.alloc_hidden_locals(4, span)?;
         self.emit_ext(ExtOp::ForInStart, iter as u16, obj as u32, span);
         let loop_label = self.new_label();
         let cont_label = self.new_label();
         let done = self.new_label();
+        let break_label = self.new_label();
+        let ident_target = self.simple_ident_target(left);
         self.bind_label(loop_label);
         let iter_mark = self.temp_mark();
-        let val = self.alloc_temp(span)?;
+        let val = match ident_target {
+            Some(reg) => reg,
+            None => self.alloc_temp(span)?,
+        };
         let pc = self.ctx().code.len();
         self.emit_ext(
             ExtOp::ForInNext,
@@ -912,25 +917,29 @@ impl<'a> Compiler<'a> {
             span,
         );
         self.add_fixup(pc, done, FixupKind::ExtRel24);
-        for &(reg, wide) in resets {
-            self.emit_reset_local(reg, wide, span)?;
-        }
-        let assigned = match left {
-            ForHead::Var(kind, decls) => {
-                if let Some(decl) = self.arena.declarators(*decls).first() {
-                    if kind.is_using() {
-                        self.emit_using_head_binding(ctx, decl.pat, val, span)
-                    } else {
-                        self.bind_pattern_from_reg(decl.pat, val, span)
-                    }
-                } else {
-                    Ok(())
-                }
+        let assigned = if ident_target.is_some() {
+            Ok(())
+        } else {
+            for &(reg, wide) in resets {
+                self.emit_reset_local(reg, wide, span)?;
             }
-            ForHead::Expr(expr) => self.assign_destructure_expr(*expr, val, span),
+            match left {
+                ForHead::Var(kind, decls) => {
+                    if let Some(decl) = self.arena.declarators(*decls).first() {
+                        if kind.is_using() {
+                            self.emit_using_head_binding(ctx, decl.pat, val, span)
+                        } else {
+                            self.bind_pattern_from_reg(decl.pat, val, span)
+                        }
+                    } else {
+                        Ok(())
+                    }
+                }
+                ForHead::Expr(expr) => self.assign_destructure_expr(*expr, val, span),
+            }
         };
         if assigned.is_ok() {
-            self.push_loop_targets(labels, done, cont_label);
+            self.push_loop_targets(labels, break_label, cont_label);
             let body_result = self.compile_stmt_with(body, ctx);
             self.pop_loop_targets(labels);
             if let Err(err) = body_result {
@@ -946,8 +955,10 @@ impl<'a> Compiler<'a> {
             self.emit_scope_close_if_captured(scope_idx, start_reg, span);
         }
         self.emit_jmp_label(loop_label, span);
-        self.bind_label(done);
+        self.bind_label(break_label);
         self.emit_load_prim(PrimKind::Null, iter, span);
+        self.emit_load_prim(PrimKind::Null, iter + 2, span);
+        self.bind_label(done);
         self.free_temps(mark);
         Ok(())
     }

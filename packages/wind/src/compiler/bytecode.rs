@@ -334,6 +334,7 @@ impl ExtOp {
             91 => Self::SealTail,
             92 => Self::AsyncIterOpen,
             93 => Self::AsyncIterStep,
+            94 => Self::UnpackArray,
             _ => return None,
         })
     }
@@ -525,8 +526,12 @@ pub enum ExtOp {
     SealTail = 91,
     AsyncIterOpen = 92,
     AsyncIterStep = 93,
+    UnpackArray = 94,
 }
 
+/// High-byte flag on `ExtOp::IterStep` when `target` is a 1-word `JmpIfTrue` on `exhausted`.
+/// Producing an item jumps one word further, skipping the redundant done check in `for-of`.
+pub(crate) const ITER_STEP_SKIP_DONE: u32 = 1 << 24;
 /// High byte of `ExtOp::RestParams` when the function only reads `rest.length`.
 /// `loop_ops::run` writes `argc - leading` without reserving extra slots.
 pub(crate) const REST_LENGTH_ONLY: u8 = 0xFF;

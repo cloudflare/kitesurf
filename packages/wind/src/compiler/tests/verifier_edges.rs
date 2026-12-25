@@ -155,3 +155,71 @@ fn async_iter_ext_opcodes_are_verified() {
         assert!(verify_chunk(&bad_jump).is_err(), "{op:?}");
     }
 }
+
+#[test]
+fn for_in_unpack_array_and_skip_done_are_verified() {
+    use crate::compiler::bytecode::{ExtOp, ITER_STEP_SKIP_DONE};
+
+    let for_in_start = |max_regs| ChunkBody {
+        max_regs,
+        code: Box::from([
+            encode_abx(Opcode::Ext, ExtOp::ForInStart as u8, 1),
+            0,
+            encode_abx(Opcode::Return, 0, 0),
+        ]),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&for_in_start(5)).is_ok());
+    assert!(verify_chunk(&for_in_start(4)).is_err());
+
+    let for_in_next = |max_regs| ChunkBody {
+        max_regs,
+        code: Box::from([
+            encode_abx(Opcode::Ext, ExtOp::ForInNext as u8, 1 << 8),
+            0,
+            encode_abx(Opcode::Return, 0, 0),
+        ]),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&for_in_next(5)).is_ok());
+    assert!(verify_chunk(&for_in_next(4)).is_err());
+
+    let unpack = |max_regs, payload| ChunkBody {
+        max_regs,
+        code: Box::from([
+            encode_abx(Opcode::Ext, ExtOp::UnpackArray as u8, 1 << 8),
+            payload,
+            encode_abx(Opcode::Return, 0, 0),
+        ]),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&unpack(3, 2 << 24)).is_ok());
+    assert!(verify_chunk(&unpack(3, 0)).is_err());
+    assert!(verify_chunk(&unpack(2, 2 << 24)).is_err());
+    assert!(verify_chunk(&unpack(3, (2 << 24) | 10)).is_err());
+
+    let skip_done_ok = ChunkBody {
+        max_regs: 4,
+        code: Box::from([
+            encode_abx(Opcode::Ext, ExtOp::IterStep as u8, 1 << 8),
+            ITER_STEP_SKIP_DONE,
+            encode_abx(Opcode::JmpIfTrue, 3, 0),
+            encode_abx(Opcode::Return, 0, 0),
+        ]),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&skip_done_ok).is_ok());
+
+    let skip_done_mid_ext = ChunkBody {
+        max_regs: 4,
+        code: Box::from([
+            encode_abx(Opcode::Ext, ExtOp::IterStep as u8, 1 << 8),
+            ITER_STEP_SKIP_DONE,
+            encode_abx(Opcode::Ext, ExtOp::Nop as u8, 0),
+            0,
+            encode_abx(Opcode::Return, 0, 0),
+        ]),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&skip_done_mid_ext).is_err());
+}

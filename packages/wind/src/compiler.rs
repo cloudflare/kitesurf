@@ -268,6 +268,25 @@ fn expand_unfit_pass(f: &mut emit::FuncCtx, fused: bool) -> CResult<bool> {
     Ok(true)
 }
 
+fn iter_step_skip_done(code: &[u32], pc: usize, target: usize) -> u32 {
+    let hdr = code[pc];
+    if bytecode::decode_op(hdr) != bytecode::Opcode::Ext
+        || bytecode::decode_a(hdr) != bytecode::ExtOp::IterStep as u8
+        || target + 1 >= code.len()
+    {
+        return 0;
+    }
+    let next = code[target];
+    let exhausted = ((bytecode::decode_bx(hdr) >> 8) as u8).wrapping_add(2);
+    if bytecode::decode_op(next) == bytecode::Opcode::JmpIfTrue
+        && bytecode::decode_a(next) == exhausted
+    {
+        bytecode::ITER_STEP_SKIP_DONE
+    } else {
+        0
+    }
+}
+
 pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> CResult<()> {
     thread_jumps(f);
     while expand_unfit_pass(f, true)? {}
@@ -312,8 +331,9 @@ pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> CResult<()> {
                         "ext jump delta out of 24-bit range",
                     ));
                 }
+                let flag = iter_step_skip_done(&f.code, fixup.pc, target as usize);
                 if let Some(word) = f.code.get_mut(fixup.pc + 1) {
-                    *word = (*word & 0xFF00_0000) | ((delta as i32 as u32) & 0x00FF_FFFF);
+                    *word = (*word & 0xFF00_0000) | flag | ((delta as i32 as u32) & 0x00FF_FFFF);
                 }
             }
         }

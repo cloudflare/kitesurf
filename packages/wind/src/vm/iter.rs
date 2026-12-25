@@ -26,6 +26,7 @@ use super::{
     property_cold,
 };
 use super::call::Place;
+use super::dispatch_cold::Pin;
 
 /// One live iterator record identified by an internal integer token.
 #[derive(Clone)]
@@ -84,13 +85,13 @@ pub(crate) use builtin::{
     ARRAY_CONCAT_INTACT, ARRAY_SPECIES_INTACT, advance_builtin, array_concat_intact,
     array_species_intact, is_intact as arrays_are_intact, iterator_ids,
 };
-pub(super) use builtin::{Advanced, BuiltinIter, KnownIteration, run_builtin, step_pair};
+pub(super) use builtin::{Advanced, BuiltinIter, KnownIteration, run_builtin};
 mod create;
 pub(crate) use create::remember_generators;
 pub(crate) use create::try_call_generator;
 mod delegate;
 mod for_in;
-pub(crate) use for_in::{for_in_next_fast, for_in_start, for_in_start_fast};
+pub(crate) use for_in::{for_in_next_fast, for_in_next_register, for_in_start, for_in_start_fast};
 use for_in::for_in_next;
 mod protocol;
 use delegate::DelegatePhase;
@@ -288,6 +289,28 @@ fn finish_state(vm: &mut Vm, token: Value) {
 /// Marks an iterator token closed.
 pub(crate) fn iter_close(vm: &mut Vm, token: Value) {
     finish_state(vm, token);
+}
+
+#[inline(always)]
+pub(crate) fn step_iter_fast(
+    vm: &mut Vm,
+    pin: Pin,
+    word: u32,
+    payload: u32,
+    instr_pc: u32,
+    iter_val: Value,
+) -> i32 {
+    if iter_val.is_object() {
+        return match step_object_iter(vm, word, payload, instr_pc) {
+            0 => i32::MIN,
+            2 => 2,
+            _ => 0,
+        };
+    }
+    match builtin::step_array_iter(vm, pin, word, payload, iter_val) {
+        Some(step) => step.get(),
+        None => 0,
+    }
 }
 
 #[derive(Clone, Copy)]
