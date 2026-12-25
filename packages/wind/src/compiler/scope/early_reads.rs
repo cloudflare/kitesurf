@@ -342,6 +342,12 @@ impl Flow<'_> {
     fn closure(&mut self, func: FnId) {
         let arena = self.arena;
         let node = &arena.functions[func.0 as usize];
+        if node.lazy.has(LazyBits::NO_REFS) {
+            // A `NO_REFS` preparse skipped collecting free names, so every tracked `var`
+            // not yet definitely written counts as potentially read before initialization.
+            self.early |= !self.written;
+            return;
+        }
         for &name in arena.names(node.free_refs) {
             self.read(name);
         }

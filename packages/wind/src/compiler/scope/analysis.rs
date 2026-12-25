@@ -255,6 +255,12 @@ impl<V: Visit> AstVisitor for BodyScanner<'_, V> {
             walk_function(self, arena, id);
             return;
         }
+        if func.lazy.has(LazyBits::NO_REFS) {
+            // A `NO_REFS` preparse skipped collecting free names, so treat the function as
+            // potentially reading every tracked binding at its position.
+            self.tracker.eval_call(func.span.start);
+            return;
+        }
         for &atom in arena.names(func.free_refs) {
             self.tracker.identifier(atom, func.span.start);
         }
