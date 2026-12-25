@@ -234,12 +234,129 @@ pub struct IndexedRule {
     pub requires_state: ElementState,
 }
 
+/// Compact per-rule presence data tested before touching the larger rule record.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RuleFilter {
+    pub ancestor_mask: [u64; 2],
+    pub requires_state: ElementState,
+    pub flags: u8,
+}
+
+impl RuleFilter {
+    pub const TRIVIAL: u8 = 1 << 0;
+    pub const CONTAINER: u8 = 1 << 1;
+    pub const ANCESTOR: u8 = 1 << 2;
+    pub const SCOPED: u8 = 1 << 3;
+
+    fn from_rule(rule: &IndexedRule) -> Self {
+        let ancestor_mask = rule.selector.ancestor_hash_mask;
+        let mut flags = 0u8;
+        if rule.is_trivial_single {
+            flags |= Self::TRIVIAL;
+        }
+        if rule.container_query.is_some() {
+            flags |= Self::CONTAINER;
+        }
+        if ancestor_mask != [0, 0] {
+            flags |= Self::ANCESTOR;
+        }
+        if rule.scope_id.is_some() {
+            flags |= Self::SCOPED;
+        }
+        Self {
+            ancestor_mask,
+            requires_state: rule.requires_state,
+            flags,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BucketEntry {
+    hash: u32,
+    atom: AtomId,
+    start: u32,
+}
+
+/// String-keyed ranges into `RuleBuckets::bucket_rules`, one hash probe per lookup.
+#[derive(Clone, Debug, Default)]
+pub struct BucketRanges {
+    entries: Vec<BucketEntry>,
+    slots: Vec<u32>,
+    end: u32,
+}
+
+impl BucketRanges {
+    fn new(entries: Vec<BucketEntry>, end: u32) -> Self {
+        let mut slots = Vec::new();
+        if !entries.is_empty() {
+            let mut cap = 4usize;
+            while cap < entries.len().saturating_mul(2) {
+                cap *= 2;
+            }
+            slots = vec![0u32; cap];
+            let mask = cap - 1;
+            for (index, entry) in entries.iter().enumerate() {
+                let mut pos = entry.hash as usize & mask;
+                while let Some(&existing) = slots.get(pos) {
+                    if existing == 0 {
+                        break;
+                    }
+                    pos = (pos + 1) & mask;
+                }
+                if let Some(slot) = slots.get_mut(pos) {
+                    *slot = index as u32 + 1;
+                }
+            }
+        }
+        Self {
+            entries,
+            slots,
+            end,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn lookup<'a>(&self, atoms: &AtomTable, key: &str, bucket_rules: &'a [u32]) -> &'a [u32] {
+        if self.slots.is_empty() {
+            return &[];
+        }
+        let hash = hash_str(key);
+        let mask = self.slots.len() - 1;
+        let mut pos = hash as usize & mask;
+        loop {
+            let Some(&slot) = self.slots.get(pos) else {
+                return &[];
+            };
+            if slot == 0 {
+                return &[];
+            }
+            let index = (slot - 1) as usize;
+            let Some(entry) = self.entries.get(index) else {
+                return &[];
+            };
+            if entry.hash == hash && atoms.resolve(entry.atom) == key {
+                let start = entry.start as usize;
+                let end = match self.entries.get(index + 1) {
+                    Some(next) => next.start as usize,
+                    None => self.end as usize,
+                };
+                return bucket_rules.get(start..end).unwrap_or(&[]);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RuleBuckets {
-    pub id_ranges: FxHashMap<AtomId, (u32, u32)>,
-    pub class_ranges: FxHashMap<AtomId, (u32, u32)>,
-    pub tag_ranges: FxHashMap<AtomId, (u32, u32)>,
-    pub attr_ranges: FxHashMap<AtomId, (u32, u32)>,
+    pub id_ranges: BucketRanges,
+    pub class_ranges: BucketRanges,
+    pub tag_ranges: BucketRanges,
+    pub attr_ranges: BucketRanges,
     pub universal: Vec<u32>,
     pub universal_unconditional: Vec<u32>,
     pub universal_anc: Vec<(u32, [u64; 2])>,
@@ -249,18 +366,22 @@ pub struct RuleBuckets {
 }
 
 impl RuleBuckets {
+    #[inline]
     pub fn rules_for_id(&self, atoms: &AtomTable, id: &str) -> &[u32] {
         self.rules_for(atoms, &self.id_ranges, id)
     }
 
+    #[inline]
     pub fn rules_for_class(&self, atoms: &AtomTable, class: &str) -> &[u32] {
         self.rules_for(atoms, &self.class_ranges, class)
     }
 
+    #[inline]
     pub fn rules_for_tag(&self, atoms: &AtomTable, tag_lower: &str) -> &[u32] {
         self.rules_for(atoms, &self.tag_ranges, tag_lower)
     }
 
+    #[inline]
     pub fn rules_for_attr(&self, atoms: &AtomTable, attr_lower: &str) -> &[u32] {
         self.rules_for(atoms, &self.attr_ranges, attr_lower)
     }
@@ -287,21 +408,8 @@ impl RuleBuckets {
             && self.root_rules.is_empty()
     }
 
-    fn rules_for(
-        &self,
-        atoms: &AtomTable,
-        ranges: &FxHashMap<AtomId, (u32, u32)>,
-        key: &str,
-    ) -> &[u32] {
-        let Some(atom) = atoms.get(key) else {
-            return &[];
-        };
-        let Some(&(start, len)) = ranges.get(&atom) else {
-            return &[];
-        };
-        let start = start as usize;
-        let end = start.saturating_add(len as usize);
-        self.bucket_rules.get(start..end).unwrap_or(&[])
+    fn rules_for<'a>(&'a self, atoms: &AtomTable, ranges: &BucketRanges, key: &str) -> &'a [u32] {
+        ranges.lookup(atoms, key, &self.bucket_rules)
     }
 }
 
@@ -358,6 +466,8 @@ impl StructuralCond {
 #[derive(Clone, Debug, Default)]
 pub struct RuleIndex {
     pub rules: Vec<IndexedRule>,
+    pub(crate) rule_filters: Vec<RuleFilter>,
+    pub(crate) doc_presence_filtered: bool,
     pub decls: Vec<IndexedDecl>,
     /// Shared text arena for eager declaration values and custom names.
     pub decl_arena: String,
@@ -1078,11 +1188,19 @@ impl BucketBuilder {
         }
     }
 
-    fn finish_into(&mut self, out: &mut RuleBuckets) {
-        out.id_ranges = pack_buckets(std::mem::take(&mut self.ids), &mut out.bucket_rules);
-        out.class_ranges = pack_buckets(std::mem::take(&mut self.classes), &mut out.bucket_rules);
-        out.tag_ranges = pack_buckets(std::mem::take(&mut self.tags), &mut out.bucket_rules);
-        out.attr_ranges = pack_buckets(std::mem::take(&mut self.attrs), &mut out.bucket_rules);
+    fn finish_into(&mut self, atoms: &AtomTable, out: &mut RuleBuckets) {
+        out.id_ranges = pack_buckets(std::mem::take(&mut self.ids), atoms, &mut out.bucket_rules);
+        out.class_ranges = pack_buckets(
+            std::mem::take(&mut self.classes),
+            atoms,
+            &mut out.bucket_rules,
+        );
+        out.tag_ranges = pack_buckets(std::mem::take(&mut self.tags), atoms, &mut out.bucket_rules);
+        out.attr_ranges = pack_buckets(
+            std::mem::take(&mut self.attrs),
+            atoms,
+            &mut out.bucket_rules,
+        );
         out.universal = std::mem::take(&mut self.universal);
         out.universal_unconditional = std::mem::take(&mut self.universal_unconditional);
         out.universal_anc = std::mem::take(&mut self.universal_anc);
@@ -2098,15 +2216,21 @@ impl<M: MediaEnv> Builder<'_, M> {
             ..
         } = self;
         index.atoms = atoms;
-        normal_buckets.finish_into(&mut index.normal);
-        for (builder, out) in pseudo_buckets
-            .iter_mut()
-            .zip(index.pseudo_buckets.iter_mut())
         {
-            builder.finish_into(out);
+            let atoms = &index.atoms;
+            normal_buckets.finish_into(atoms, &mut index.normal);
+            for (builder, out) in pseudo_buckets
+                .iter_mut()
+                .zip(index.pseudo_buckets.iter_mut())
+            {
+                builder.finish_into(atoms, out);
+            }
         }
         index.has_pseudo_rules = index.pseudo_buckets.iter().any(|bucket| !bucket.is_empty());
         index.has_unscoped_structural = index.has_unscoped_nth_or_sib;
+        let filters: Vec<RuleFilter> = index.rules.iter().map(RuleFilter::from_rule).collect();
+        index.rule_filters = filters;
+        index.doc_presence_filtered = presence.is_some();
         index.feature_set_enabled = presence.is_none();
     }
 }
@@ -2267,19 +2391,22 @@ fn selector_hard_flags(selector: &CompiledSelector) -> (bool, bool) {
 
 fn pack_buckets(
     pending: FxHashMap<AtomId, Vec<u32>>,
+    atoms: &AtomTable,
     bucket_rules: &mut Vec<u32>,
-) -> FxHashMap<AtomId, (u32, u32)> {
+) -> BucketRanges {
     let total: usize = pending.values().map(Vec::len).sum();
     bucket_rules.reserve(total);
-    let mut ranges = FxHashMap::default();
-    ranges.reserve(pending.len());
+    let mut entries = Vec::with_capacity(pending.len());
     for (atom, list) in pending {
         let start = bucket_rules.len() as u32;
-        let len = list.len() as u32;
         bucket_rules.extend(list);
-        ranges.insert(atom, (start, len));
+        entries.push(BucketEntry {
+            hash: hash_str(atoms.resolve(atom)),
+            atom,
+            start,
+        });
     }
-    ranges
+    BucketRanges::new(entries, bucket_rules.len() as u32)
 }
 
 fn keep_supported_pseudo(selector: &CompiledSelector) -> bool {
@@ -2904,6 +3031,34 @@ mod tests {
             index.rules[first].selector.rightmost_key(),
             RightmostKeyRef::Class("box")
         );
+    }
+
+    #[test]
+    fn bucket_ranges_lookups_verify_case_and_attrs() {
+        let css = ".Box { color: red } .box { color: blue } [data-x] { width: 1px }";
+        let index = index_for(css);
+        assert_eq!(index.rules_for_class("Box").len(), 1);
+        assert_eq!(index.rules_for_class("box").len(), 1);
+        assert!(index.rules_for_class("BOX").is_empty());
+        assert_eq!(index.rules_for_attr("data-x").len(), 1);
+        assert!(index.rules_for_attr("DATA-X").is_empty());
+        assert!(index.rules_for_attr("missing").is_empty());
+        assert_eq!(index.rule_filters.len(), index.rules.len());
+    }
+
+    #[test]
+    fn rule_filters_flag_trivial_ancestor_container_and_scope() {
+        let css = ".a { color: red } .a .b { color: blue } \
+                   @container (width > 1px) { .c { color: green } } \
+                   @scope (.s) { .d { color: black } }";
+        let index = index_for(css);
+        let filters = &index.rule_filters;
+        assert_eq!(filters.len(), 4);
+        assert_ne!(filters[0].flags & RuleFilter::TRIVIAL, 0);
+        assert_eq!(filters[0].flags & RuleFilter::ANCESTOR, 0);
+        assert_ne!(filters[1].flags & RuleFilter::ANCESTOR, 0);
+        assert_ne!(filters[2].flags & RuleFilter::CONTAINER, 0);
+        assert_ne!(filters[3].flags & RuleFilter::SCOPED, 0);
     }
 
     #[test]

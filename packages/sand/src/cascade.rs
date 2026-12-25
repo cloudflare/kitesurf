@@ -20,7 +20,7 @@ use crate::cascade::apply::{
 pub use crate::cascade::rule_index::{build_rule_index, build_rule_index_with_presence};
 use crate::cascade::rule_index::{
     expand_raw_decl, with_ascii_lower, AttrShareKind, CascadeKey, CompiledValue, CustomNameSink,
-    CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleIndex, TextSpan,
+    CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, TextSpan,
 };
 use crate::computed::{DisplayMode, FontFamilyId, StyleId, StylePool};
 use crate::cssom::container::{
@@ -1441,6 +1441,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let dom = self.dom;
         let index = self.index;
         let rules = index.rules.as_slice();
+        let rule_filters = index.rule_filters.as_slice();
+        let doc_filtered = index.doc_presence_filtered;
         let doc_state_mask = self.doc_state_mask;
         let doc_bloom = self.doc_bloom;
         let quirks = self.quirks;
@@ -1469,22 +1471,53 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 break;
             };
             pos += 1;
+            let Some(rule_filter) = rule_filters.get(idx as usize) else {
+                continue;
+            };
+            if (node_state.0 & rule_filter.requires_state.0) != rule_filter.requires_state.0 {
+                continue;
+            }
+            if rule_filter.flags & RuleFilter::ANCESTOR != 0
+                && !filter.matches_mask(rule_filter.ancestor_mask)
+            {
+                continue;
+            }
+            if !doc_filtered {
+                let Some(rule) = rules.get(idx as usize) else {
+                    continue;
+                };
+                if !rule_passes_presence_with(rule, node_state, false, doc_state_mask, doc_bloom) {
+                    continue;
+                }
+            }
+            if rule_filter.flags & RuleFilter::TRIVIAL != 0 && !quirks {
+                matched.push((idx, 0));
+                continue;
+            }
             let Some(rule) = rules.get(idx as usize) else {
                 continue;
             };
-            if !rule_passes_presence_with(rule, node_state, false, doc_state_mask, doc_bloom) {
+            if rule_filter.flags & RuleFilter::CONTAINER != 0
+                && !self.container_matches(rule, parent_style, pool)
+            {
                 continue;
             }
-            if rule.container_query.is_some() && !self.container_matches(rule, parent_style, pool) {
-                continue;
-            }
-            let hops = if rule.is_trivial_single && !quirks {
-                0
-            } else {
+            let hops = if rule_filter.flags & RuleFilter::SCOPED != 0 {
                 match self.match_rule(node, rule, &ctx) {
                     Some(hops) => hops,
                     None => continue,
                 }
+            } else {
+                if !matches_selector_presence_checked(
+                    self.dom,
+                    node,
+                    &rule.selector,
+                    &ctx,
+                    &mut self.match_cache,
+                ) {
+                    continue;
+                }
+                0
             };
             matched.push((idx, hops));
         }
@@ -1668,9 +1701,6 @@ impl<'a, D: DomView> Resolver<'a, D> {
     }
 
     fn match_rule(&mut self, node: NodeId, rule: &IndexedRule, ctx: &MatchContext) -> Option<u16> {
-        if rule.selector.pseudo_element.is_some() {
-            return None;
-        }
         self.match_rule_selector(node, rule, ctx)
     }
 
@@ -2320,12 +2350,11 @@ fn rule_passes_presence_with(
     if require_content && !rule.has_content_decl {
         return false;
     }
-    if rule.requires_state.0 != 0 && (node_state.0 & rule.requires_state.0) != rule.requires_state.0
-    {
+    if (node_state.0 & rule.requires_state.0) != rule.requires_state.0 {
         return false;
     }
     let required = rule.selector.required_states;
-    if required.0 != 0 && (doc_state_mask.0 & required.0) != required.0 {
+    if (doc_state_mask.0 & required.0) != required.0 {
         return false;
     }
     doc_bloom.is_none_or(|bloom| bloom.matches_mask(rule.selector.doc_bloom_mask))
@@ -3575,5 +3604,39 @@ mod tests {
         let boxed = *styles.pool.get(before);
         let before_color = styles.pool.paint(boxed.paint).color;
         assert_eq!(before_color, Rgba8::rgba(2, 2, 2, 255));
+    }
+
+    #[test]
+    fn early_presence_and_ancestor_filters_match_selector_semantics() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = element(&mut dom, root, "div", &[("class", "a")]);
+        let inner = element(&mut dom, outer, "div", &[("class", "b")]);
+        let lone = element(&mut dom, root, "div", &[("class", "b")]);
+        let hover = element(&mut dom, outer, "span", &[("class", "h")]);
+        let css = ".a .b { color: rgb(1, 2, 3); } \
+                   .h:hover { color: rgb(4, 5, 6); } \
+                   .b { display: flex; }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, inner), Rgba8::rgba(1, 2, 3, 255));
+        assert_eq!(color_of(&styles, lone), Rgba8::BLACK);
+        assert_eq!(computed(&styles, inner).display, DisplayMode::Flex);
+        assert_eq!(computed(&styles, lone).display, DisplayMode::Flex);
+        assert_eq!(color_of(&styles, hover), Rgba8::BLACK);
+        dom.set_state(hover, ElementState::HOVER);
+        let hovered = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&hovered, hover), Rgba8::rgba(4, 5, 6, 255));
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let config = SandConfig::default();
+        let index = build_rule_index(&config.ua_stylesheet, &[css], &media, &config.limits);
+        let via_index = resolve_document_with_index(&dom, &index, &media, &fonts, &config);
+        for node in [inner, lone, hover] {
+            assert_eq!(
+                computed(&via_index, node).display,
+                computed(&hovered, node).display
+            );
+            assert_eq!(color_of(&via_index, node), color_of(&hovered, node));
+        }
     }
 }
