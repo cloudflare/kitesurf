@@ -39,6 +39,29 @@ impl AsciiText {
         Self(Storage::Short { len, bytes })
     }
 
+    /// Loads an inline ASCII string into two masked `u64` words and its byte length.
+    /// Returns `None` for heap-backed (`Long`) strings so callers take the general path.
+    #[inline(always)]
+    pub(crate) fn short_words(&self) -> Option<(u64, u64, u8)> {
+        let Storage::Short { len, bytes } = self.0 else {
+            return None;
+        };
+        let n = usize::from(len);
+        let mut w0 = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let mut w1 = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], 0, 0,
+        ]);
+        if n < 8 {
+            w0 &= (1u64 << (n * 8)) - 1;
+            w1 = 0;
+        } else if n < SHORT {
+            w1 &= (1u64 << ((n - 8) * 8)) - 1;
+        }
+        Some((w0, w1, len))
+    }
+
     /// Wraps a heap `String` already known to exceed `SHORT`, skipping the inline-short copy.
     /// Callers must pass ASCII text longer than `SHORT` so short strings stay inline.
     #[inline]
@@ -238,5 +261,84 @@ mod tests {
         let nested = arena.rope(mixed, plain);
         assert!(arena.is_utf16(nested));
         assert_eq!(arena.key_atom(nested), None);
+    }
+
+    #[test]
+    fn short_ascii_case_swar_and_unicode_fallbacks_match_v8() {
+        let dirty = AsciiText::from_short_ascii(*b"abCDEFGHIJKLMN", 2);
+        assert_eq!(
+            dirty.short_words(),
+            Some((u64::from(u16::from_le_bytes(*b"ab")), 0, 2)),
+        );
+        let dirty10 = AsciiText::from_short_ascii(*b"abcdefghijKLMN", 10);
+        let (w0, w1, len) = dirty10.short_words().expect("short");
+        assert_eq!(len, 10);
+        assert_eq!(w0, u64::from_le_bytes(*b"abcdefgh"));
+        assert_eq!(w1, u64::from(u16::from_le_bytes(*b"ij")));
+        assert_eq!(AsciiText::from("0123456789abcde").short_words(), None);
+
+        let script = r#"(() => {
+            const dotted = "\u0130".toLowerCase();
+            const dottedCodes = [dotted.charCodeAt(0), dotted.charCodeAt(1)].join(",");
+            let errNull = "ok";
+            try { String.prototype.toLowerCase.call(null); } catch (e) { errNull = e.name; }
+            return [
+                "".toLowerCase(),
+                "".toUpperCase(),
+                "A".toLowerCase(),
+                "z".toUpperCase(),
+                "@AZ[`az{".toLowerCase(),
+                "@AZ[`az{".toUpperCase(),
+                "AbCdEfG".toLowerCase(),
+                "AbCdEfGh".toUpperCase(),
+                "Hello World".toLowerCase(),
+                "Hello World".toUpperCase(),
+                "AbCdEfGhIjKlMn".toLowerCase(),
+                "AbCdEfGhIjKlMn".toUpperCase(),
+                "AbCdEfGhIjKlMnO".toLowerCase(),
+                "AbCdEfGhIjKlMnO".toUpperCase(),
+                "hello".toLowerCase(),
+                "HELLO".toUpperCase(),
+                "caf\u00e9".toUpperCase(),
+                "CAF\u00c9".toLowerCase(),
+                "stra\u00dfe".toUpperCase(),
+                "\u00df".toUpperCase(),
+                dotted.length + ":" + dottedCodes,
+                "\u039f\u0394\u03a5\u03a3\u03a3\u0395\u03a5\u03a3".toLowerCase(),
+                "\u03a3".toLowerCase(),
+                "\u0391\u03a3".toLowerCase(),
+                String.prototype.toUpperCase.call(42),
+                errNull,
+            ].join("|");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(script).expect("string case"),
+            "||a|Z|@az[`az{|@AZ[`AZ{|abcdefg|ABCDEFGH|hello world|HELLO WORLD|\
+             abcdefghijklmn|ABCDEFGHIJKLMN|abcdefghijklmno|ABCDEFGHIJKLMNO|hello|HELLO|\
+             CAF\u{00c9}|caf\u{00e9}|STRASSE|SS|2:105,775|\
+             \u{03bf}\u{03b4}\u{03c5}\u{03c3}\u{03c3}\u{03b5}\u{03c5}\u{03c2}|\
+             \u{03c3}|\u{03b1}\u{03c2}|42|TypeError",
+        );
+        if !cfg!(feature = "gc_zeal") {
+            let mut engine = crate::Engine::new().expect("engine");
+            let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+            let out = engine
+                .eval_script(
+                    "(function() { let n = 0; \
+                     for (let i = 0; i < 16; i++) { \
+                       n += 'Hello World'.toLowerCase().length \
+                          + 'Hello World'.toUpperCase().length \
+                          + 'hello'.toLowerCase().length \
+                          + 'A'.toLowerCase().length \
+                          + 'AbCdEfGhIjKlMn'.toUpperCase().length; \
+                     } return n; })()",
+                )
+                .expect("case shortcut loop");
+            assert_eq!(out, "672");
+            assert_eq!(
+                crate::counters::total(crate::counters::Event::BuiltinCall) - before,
+                0,
+            );
+        }
     }
 }
