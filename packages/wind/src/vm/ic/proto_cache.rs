@@ -980,20 +980,3 @@ pub(crate) fn describe(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<(IcKi
     };
     Some((kind, NO_HOLDER, 0))
 }
-
-/// The main loop does this itself for a site that has met one shape. It contains the code for
-/// sites with several shapes twice, and this would make both copies too large.
-#[inline(never)]
-pub(crate) fn from_prototype(
-    vm: &mut Vm,
-    start: ObjectId,
-    atom: Atom,
-    holder: ShapeId,
-    offset: u32,
-) -> Value {
-    let header = vm.heap.header(start);
-    if header.shape == holder {
-        return read_own_slot(vm, start, header, offset as u16);
-    }
-    probe_or_search(vm, start, atom)
-}

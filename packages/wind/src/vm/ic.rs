@@ -612,6 +612,24 @@ fn view_pic_get(
     view_pic_rest(vm, view.cells, table, cache.atom, id)
 }
 
+/// Checks the cached holder shape on `proto` in place before falling back to the shared table.
+/// Keeping this inline inside `view_pic_rest` avoids a second call and `ObjHeader` unpack.
+#[inline(always)]
+fn view_pic_proto(
+    vm: &mut Vm,
+    cells: *mut u64,
+    proto: ObjectId,
+    atom: Atom,
+    holder: u32,
+    offset: u32,
+) -> Value {
+    if header_word(cells, proto, 0) as u32 == holder {
+        let word3 = header_word(cells, proto, 3);
+        return own_value(vm, cells, proto, word3, offset);
+    }
+    proto_cache::inherited(vm, proto, atom)
+}
+
 /// Scans all PIC slots for entries beyond the first two or non-own cache kinds.
 /// Keeping the loop out of line avoids V8 loop stack checks and spills in `run_u32`.
 #[inline(never)]
@@ -622,9 +640,8 @@ fn view_pic_rest(
     atom: Atom,
     id: ObjectId,
 ) -> Value {
-    let (shape_word, word3) = (header_word(cells, id, 0), header_word(cells, id, 3));
+    let shape_word = header_word(cells, id, 0);
     let shape = shape_word as u32;
-    let proto = ObjectId::from_raw((shape_word >> 32) as u32);
     for (index, &shape_aux) in table.shape_aux.iter().enumerate() {
         if shape_aux as u32 != shape {
             if shape_aux == PicEntry::EMPTY_SHAPE_AUX {
@@ -635,20 +652,22 @@ fn view_pic_rest(
         let aux = (shape_aux >> 32) as u32;
         match aux & 0xFF {
             kind if is_own(kind) => {
+                let word3 = header_word(cells, id, 3);
                 let value = own_value(vm, cells, id, word3, table.slot_or_target[index] & 0x7FFF);
                 if !value.is_empty() {
                     return value;
                 }
             }
             kind if kind == IcKind::ProtoConst as u32 => {
-                let Some(proto) = proto else {
+                let Some(proto) = ObjectId::from_raw((shape_word >> 32) as u32) else {
                     return Value::EMPTY;
                 };
-                return proto_cache::from_prototype(
+                return view_pic_proto(
                     vm,
+                    cells,
                     proto,
                     atom,
-                    ShapeId(table.slot_or_target[index]),
+                    table.slot_or_target[index],
                     aux >> 8,
                 );
             }
@@ -656,6 +675,7 @@ fn view_pic_rest(
                 return view_dictionary(vm, cells, atom, id);
             }
             kind if kind == IcKind::ArrayLength as u32 => {
+                let word3 = header_word(cells, id, 3);
                 if shape == ShapeId::DICT.0 || ((word3 >> 16) & 0xFF) != ObjectKind::Array as u64 {
                     continue;
                 }
