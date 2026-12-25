@@ -63,11 +63,62 @@ const fn paren_scan_lut() -> [u8; 256] {
 
 static PAREN_SCAN: [u8; 256] = paren_scan_lut();
 
+const PAREN_ARROW_RESERVED: [&[u8]; 11] = [
+    b"function",
+    b"class",
+    b"new",
+    b"this",
+    b"typeof",
+    b"void",
+    b"delete",
+    b"true",
+    b"false",
+    b"null",
+    b"super",
+];
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'\\'
+}
+
+#[optimize(size)]
+fn cannot_start_paren_arrow(bytes: &[u8], open: usize) -> bool {
+    let mut pos = open + 1;
+    while matches!(
+        bytes.get(pos),
+        Some(b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+    ) {
+        pos += 1;
+    }
+    let Some(&first) = bytes.get(pos) else {
+        return false;
+    };
+    if matches!(
+        first,
+        b'0'..=b'9' | b'"' | b'\'' | b'`' | b'!' | b'~' | b'+' | b'-'
+    ) {
+        return true;
+    }
+    let rest = &bytes[pos..];
+    for word in PAREN_ARROW_RESERVED {
+        if rest.starts_with(word) {
+            return match rest.get(word.len()) {
+                None => true,
+                Some(&next) => next < 0x80 && !is_ident_continue(next),
+            };
+        }
+    }
+    false
+}
+
 // A clean scan to the matching `)` with no `=>` inside proves nested opens are not arrows,
 // so record the range and answer later opens inside it in O(1).
 #[optimize(size)]
 fn paren_arrow_possible(bytes: &[u8], open: u32, no_arrow: &mut (u32, u32)) -> bool {
     if no_arrow.0 <= open && open < no_arrow.1 {
+        return false;
+    }
+    if cannot_start_paren_arrow(bytes, open as usize) {
         return false;
     }
     let mut depth = 0u32;

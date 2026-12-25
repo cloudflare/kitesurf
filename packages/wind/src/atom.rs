@@ -15,7 +15,7 @@ pub struct Atom(pub u32);
 
 /// Names the engine looks up while a page runs. A VM interns them first and in this order,
 /// so each one has a fixed atom and needs no lookup by text.
-const KNOWN_NAMES: [&str; 44] = [
+const KNOWN_NAMES: [&str; 50] = [
     "prototype",
     "length",
     "name",
@@ -60,6 +60,12 @@ const KNOWN_NAMES: [&str; 44] = [
     "stackTraceLimit",
     "cause",
     "add",
+    "this",
+    "arguments",
+    "new.target",
+    "eval",
+    "push",
+    "anonymous",
 ];
 /// Marks a symbol that no script can reach, whose text is the atom in the lower bits.
 /// Built-ins keep their state in properties with such names.
@@ -115,6 +121,12 @@ impl Atom {
     pub(crate) const STACK_TRACE_LIMIT: Self = Self(41);
     pub(crate) const CAUSE: Self = Self(42);
     pub(crate) const ADD: Self = Self(43);
+    pub(crate) const THIS: Self = Self(44);
+    pub(crate) const ARGUMENTS: Self = Self(45);
+    pub(crate) const NEW_TARGET: Self = Self(46);
+    pub(crate) const EVAL: Self = Self(47);
+    pub(crate) const PUSH: Self = Self(48);
+    pub(crate) const ANONYMOUS: Self = Self(49);
 
     /// Sentinel for an absent atom.
     pub const INVALID: Self = Self(u32::MAX);
@@ -400,6 +412,17 @@ impl AtomTable {
         }
     }
 
+    /// Returns `known` in O(1) when the table was initialized with `KNOWN_NAMES`,
+    /// falling back to `intern` for standalone tables created with `AtomTable::new`.
+    #[inline(always)]
+    pub(crate) fn known_or_intern(&mut self, known: Atom, name: &str) -> Atom {
+        if self.has_known_names {
+            known
+        } else {
+            self.intern(name)
+        }
+    }
+
     /// Interns the decimal text of `n` without allocating a `String`.
     #[inline]
     pub(crate) fn intern_u32(&mut self, n: u32) -> Atom {
@@ -669,6 +692,12 @@ mod tests {
             (Atom::STACK_TRACE_LIMIT, "stackTraceLimit"),
             (Atom::CAUSE, "cause"),
             (Atom::ADD, "add"),
+            (Atom::THIS, "this"),
+            (Atom::ARGUMENTS, "arguments"),
+            (Atom::NEW_TARGET, "new.target"),
+            (Atom::EVAL, "eval"),
+            (Atom::PUSH, "push"),
+            (Atom::ANONYMOUS, "anonymous"),
         ];
         let mut table = AtomTable::with_known_names();
         assert_eq!(known.len(), KNOWN_NAMES.len());

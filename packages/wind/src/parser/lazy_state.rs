@@ -9,11 +9,13 @@ use smallvec::SmallVec;
 
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::scope::{NameList, collect_block_lexicals, collect_function_vars, pattern_names};
-use crate::parser::Parser;
+use crate::error::{JsError, Span};
 use crate::parser::ast::{
-    AstArena, ExprId, ExprKind, ForHead, ForInit, LazyBits, MemberProp, PatId, Range, StmtId,
-    StmtKind, SwitchCase, VarKind,
+    AstArena, ExprId, ExprKind, FnId, ForHead, ForInit, LazyBits, MemberProp, PatId, Program,
+    Range, StmtId, StmtKind, SwitchCase, VarKind,
 };
+use crate::parser::lexer::Lexer;
+use crate::parser::{EvalRules, FuncContext, PError, PResult, Parser, decl_scope, preparse};
 
 /// One open scope of the free-reference stack. `start`, `declared_start` and `var_start` are
 /// offsets into the pools on `LazyRefs`.
@@ -38,7 +40,153 @@ pub(crate) struct LazyRefs {
     own_names: [Atom; 3],
 }
 
-impl Parser<'_> {
+impl LazyRefs {
+    pub(crate) fn clear_for_reuse(&mut self) {
+        fn clear_bounded<T>(v: &mut Vec<T>) {
+            let bytes = v.capacity().saturating_mul(core::mem::size_of::<T>());
+            if bytes > 32 * 1024 {
+                *v = Vec::new();
+            } else {
+                v.clear();
+            }
+        }
+        clear_bounded(&mut self.refs);
+        clear_bounded(&mut self.declared_pool);
+        clear_bounded(&mut self.var_pool);
+        clear_bounded(&mut self.scopes);
+        clear_bounded(&mut self.scratch_free);
+    }
+}
+
+pub(crate) fn parse_script_rules_with_scratch(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
+    rules: EvalRules,
+    arena: Option<AstArena>,
+    lazy_refs: &mut Option<Box<LazyRefs>>,
+) -> Result<Program, JsError> {
+    let _nesting = crate::nesting::start();
+    let mut parser = Parser::new_with_scratch(
+        source,
+        atoms,
+        strict,
+        rules.is_module,
+        arena,
+        lazy_refs.take(),
+    )
+    .map_err(PError::into_inner)?;
+    parser.ctx.allow_super = rules.allow_super;
+    parser.ctx.allow_super_call = rules.allow_super_call;
+    parser.ctx.in_function = rules.allow_new_target || rules.class_init;
+    parser.ctx.class_init = rules.class_init;
+    parser.ctx.await_reserved |= rules.await_reserved;
+    parser.ctx.yield_reserved |= rules.yield_reserved;
+    parser.preparse_min_bytes = preparse::rules_min_bytes(&rules, source.len());
+    parser.eval_privates = rules.privates;
+    parser.decode_surrogates = rules.decode_surrogates;
+    parser.proposals = rules.proposals;
+    parser.skip_lazy_blocks = rules.skip_lazy_blocks;
+    parser.in_direct_eval = rules.in_direct_eval;
+    let result = parser.parse_script_program();
+    *lazy_refs = parser.lazy_refs.take();
+    result.map_err(PError::into_inner)
+}
+
+pub(crate) fn parse_dynamic_function_with_scratch(
+    source: &str,
+    atoms: &mut AtomTable,
+    proposals: bool,
+    expected_body_open: u32,
+    arena: Option<AstArena>,
+    lazy_refs: &mut Option<Box<LazyRefs>>,
+) -> Result<(Program, FnId), JsError> {
+    let _nesting = crate::nesting::start();
+    let mut parser = Parser::new_with_scratch(source, atoms, false, false, arena, lazy_refs.take())
+        .map_err(PError::into_inner)?;
+    parser.proposals = proposals;
+    let result = parser.parse_dynamic_function_program(expected_body_open);
+    *lazy_refs = parser.lazy_refs.take();
+    result.map_err(PError::into_inner)
+}
+
+impl<'a> Parser<'a> {
+    pub(crate) fn new_with_scratch(
+        source: &'a str,
+        atoms: &'a mut AtomTable,
+        strict: bool,
+        is_module: bool,
+        arena: Option<AstArena>,
+        lazy_refs: Option<Box<LazyRefs>>,
+    ) -> PResult<Self> {
+        if source.len() > u32::MAX as usize {
+            let span = Span::new(0, 0);
+            return Err(PError::syntax(
+                "Source exceeds maximum parser input size",
+                span,
+            ));
+        }
+        atoms.reserve(source.len() / 256);
+        let mut lexer = if is_module {
+            Lexer::new_module(source)
+        } else {
+            Lexer::new(source)
+        };
+        let cur = lexer.next_token()?;
+        let ctx = FuncContext {
+            allow_await: is_module,
+            await_reserved: is_module,
+            yield_reserved: strict || is_module,
+            ..FuncContext::default()
+        };
+        let mut lazy_refs = lazy_refs;
+        if let Some(state) = lazy_refs.as_deref_mut() {
+            state.own_names = [
+                atoms.known_or_intern(Atom::THIS, "this"),
+                atoms.known_or_intern(Atom::ARGUMENTS, "arguments"),
+                atoms.known_or_intern(Atom::NEW_TARGET, "new.target"),
+            ];
+        }
+        Ok(Self {
+            source,
+            atoms,
+            lexer,
+            cur,
+            prev_end: 0,
+            arena: arena.unwrap_or_else(|| AstArena::with_source_hint(source.len())),
+            strict: strict || is_module,
+            is_module,
+            module_top_level: true,
+            ctx,
+            allow_in: true,
+            depth: 0,
+            labels: SmallVec::new(),
+            label_names: FxHashSet::default(),
+            mentions_arguments: false,
+            mentions_new_target: false,
+            mentions_super: false,
+            has_direct_eval: false,
+            has_var: false,
+            eval_privates: Vec::new(),
+            failed_arrows: FxHashSet::default(),
+            no_arrow_range: (0, 0),
+            decode_surrogates: false,
+            proposals: false,
+            skip_lazy_blocks: false,
+            preparse_min_bytes: 0,
+            in_direct_eval: false,
+            lazy_refs,
+            lazy_depth: 0,
+            has_dynamic: false,
+            has_with: false,
+            has_private: false,
+            private_uses: Vec::new(),
+            pending_obj_errors: Vec::new(),
+            pending_scope_error: None,
+            var_scopes: decl_scope::VarScopeTracker::default(),
+        })
+    }
+
     pub(crate) fn enter_lazy_scope(&mut self) {
         self.lazy_depth = self.lazy_depth.saturating_add(1);
         let atoms = &mut *self.atoms;
@@ -49,7 +197,11 @@ impl Parser<'_> {
                 var_pool: Vec::new(),
                 scopes: Vec::new(),
                 scratch_free: Vec::new(),
-                own_names: ["this", "arguments", "new.target"].map(|name| atoms.intern(name)),
+                own_names: [
+                    atoms.known_or_intern(Atom::THIS, "this"),
+                    atoms.known_or_intern(Atom::ARGUMENTS, "arguments"),
+                    atoms.known_or_intern(Atom::NEW_TARGET, "new.target"),
+                ],
             })
         });
         let user = atoms.new_user();

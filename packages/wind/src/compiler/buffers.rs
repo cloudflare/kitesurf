@@ -113,6 +113,13 @@ impl BufferPool {
         }
     }
 
+    pub(crate) fn trim_for_reuse(&mut self) {
+        self.0.retain(|b| {
+            b.code.capacity() <= 1024 && b.spans.capacity() <= 1024 && b.ic_atoms.capacity() <= 256
+        });
+        self.0.truncate(3);
+    }
+
     pub(crate) fn take_back(&mut self, f: &mut FuncCtx) {
         let mut buffers = Buffers {
             code: core::mem::take(&mut f.code),

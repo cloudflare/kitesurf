@@ -29,6 +29,7 @@ use crate::value::{ChunkId, Value};
 mod scope_ops;
 mod shared;
 mod tables;
+pub(crate) use tables::{CompilerScratch, ScratchSlot, Tables};
 
 /// Registers that an instruction can name. The last index stays free, because some operands use
 /// it to say that there is no register.
@@ -286,9 +287,9 @@ pub(crate) struct Compiler<'a> {
     pub atom_eval: Atom,
     pub atom_push: Atom,
     pub const_atoms: FxHashSet<Atom>,
-    scratch_jump: Vec<bool>,
+    pub(super) scratch_jump: Vec<bool>,
     pub(crate) buffers: BufferPool,
-    spare_tables: Vec<tables::Tables>,
+    pub(super) spare_tables: Vec<Tables>,
     pub(crate) pending_instance_fields: Vec<(PropKey, ExprId)>,
     pub(crate) private_scopes: Vec<Vec<(Atom, Atom)>>,
     /// Set when this source needs more registers than exist. See `spill.rs`.
@@ -320,19 +321,20 @@ impl<'a> Compiler<'a> {
         chunks: &'a mut ChunkArena,
         spill: bool,
     ) -> Self {
-        let atom_this = atoms.intern("this");
-        let atom_arguments = atoms.intern("arguments");
+        let atom_this = atoms.known_or_intern(Atom::THIS, "this");
+        let atom_arguments = atoms.known_or_intern(Atom::ARGUMENTS, "arguments");
         // The dot keeps the hidden binding apart from every identifier.
-        let atom_new_target = atoms.intern("new.target");
-        let atom_eval = atoms.intern("eval");
-        let atom_push = atoms.intern("push");
+        let atom_new_target = atoms.known_or_intern(Atom::NEW_TARGET, "new.target");
+        let atom_eval = atoms.known_or_intern(Atom::EVAL, "eval");
+        let atom_push = atoms.known_or_intern(Atom::PUSH, "push");
+        let (funcs, buffers, spare_tables, scratch_jump) = chunks.take_compiler_scratch();
         Self {
             arena,
             strings,
             heap,
             atoms,
             chunks,
-            funcs: Vec::new(),
+            funcs,
             cur: 0,
             next_binding_id: 1,
             atom_this,
@@ -341,9 +343,9 @@ impl<'a> Compiler<'a> {
             atom_eval,
             atom_push,
             const_atoms: FxHashSet::default(),
-            scratch_jump: Vec::new(),
-            buffers: BufferPool::default(),
-            spare_tables: Vec::new(),
+            scratch_jump,
+            buffers,
+            spare_tables,
             pending_instance_fields: Vec::new(),
             private_scopes: Vec::new(),
             spill,
@@ -937,16 +939,21 @@ impl<'a> Compiler<'a> {
             crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
         }
         verify_chunk_inner(&body)?;
-        let tables = tables::Tables {
-            const_map: f.const_map,
-            atom_map: f.atom_map,
-            upvalue_cache: f.upvalue_cache,
-            labels: f.labels,
-            fixups: f.fixups,
-            scopes: f.scopes,
-        };
-        if tables.is_worth_keeping() {
-            self.spare_tables.push(tables);
+        if self.spare_tables.len() < 2 {
+            let tables = Tables {
+                const_map: f.const_map,
+                atom_map: f.atom_map,
+                upvalue_cache: f.upvalue_cache,
+                labels: f.labels,
+                fixups: f.fixups,
+                scopes: f.scopes,
+            };
+            if tables.is_worth_keeping() {
+                if self.spare_tables.capacity() == 0 {
+                    self.spare_tables.reserve_exact(2);
+                }
+                self.spare_tables.push(tables);
+            }
         }
         self.cur = f.parent.unwrap_or(0);
         Ok(self.chunks.push_with_text(body, f.text_span))

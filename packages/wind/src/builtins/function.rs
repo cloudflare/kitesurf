@@ -170,7 +170,7 @@ fn compile_dynamic_function(
         &mut vm.atoms,
         &mut vm.chunks,
     )?;
-    drop(program);
+    vm.chunks.return_ast_arena(program.arena);
     vm.chunks.add_source(first, source);
     let bytes = vm.chunks.page_bytes();
     vm.heap.external.set_code_bytes(bytes);
@@ -213,10 +213,19 @@ fn function_ctor(
                     "Source exceeds maximum parser input size",
                 )
             })?;
-        let (program, fn_id) =
-            crate::parser::parse_dynamic_function(&source, &mut vm.atoms, vm.proposals, body_open)?;
+        let (arena, mut lazy_refs) = vm.chunks.take_parser_scratch(source.len());
+        let parsed = crate::parser::parse_dynamic_function_with_scratch(
+            &source,
+            &mut vm.atoms,
+            vm.proposals,
+            body_open,
+            arena,
+            &mut lazy_refs,
+        );
+        vm.chunks.return_lazy_refs(lazy_refs);
+        let (program, fn_id) = parsed?;
         let chunk = compile_dynamic_function(vm, program, fn_id, &source)?;
-        let anonymous = vm.atoms.intern("anonymous");
+        let anonymous = vm.atoms.known_or_intern(Atom::ANONYMOUS, "anonymous");
         if let Some(entry) = vm.chunks.get_mut(chunk) {
             entry.anonymous_source = true;
             if let Some(body) = entry.as_resident_mut() {

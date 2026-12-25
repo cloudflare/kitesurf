@@ -526,8 +526,17 @@ pub(crate) fn indirect_eval(
         in_indirect_eval: true,
         ..Default::default()
     };
-    let mut program =
-        crate::parser::parse_direct_eval(source.as_str(), &mut vm.atoms, false, rules)?;
+    let (arena, mut lazy_refs) = vm.chunks.take_parser_scratch(source.as_str().len());
+    let parsed = crate::parser::parse_script_rules_with_scratch(
+        source.as_str(),
+        &mut vm.atoms,
+        false,
+        rules,
+        arena,
+        &mut lazy_refs,
+    );
+    vm.chunks.return_lazy_refs(lazy_refs);
+    let mut program = parsed?;
     declare_eval_functions(vm, host, &program)?;
     let first = vm.chunks.mark();
     let scope = EvalScope {
@@ -548,7 +557,7 @@ pub(crate) fn indirect_eval(
         }
     };
     let chunk = compile_eval_program(&mut program, vm, &scope, false, script)?;
-    drop(program);
+    vm.chunks.return_ast_arena(program.arena);
     if !decode_surrogates {
         match (&source, arc) {
             (EvalSource::Shared(arc), _) => vm.chunks.set_source_text(first, arc),
@@ -684,7 +693,7 @@ fn prepare_direct_eval(
     source_reg: u8,
 ) -> Result<(Value, Value), JsError> {
     let mut eval_scope = parse_eval_scope(vm, frame.chunk(), args.atom_hi16());
-    let new_target = vm.atoms.intern("new.target");
+    let new_target = vm.atoms.known_or_intern(Atom::NEW_TARGET, "new.target");
     let private_names: Vec<String> = eval_scope
         .bindings
         .iter()
@@ -729,8 +738,17 @@ fn prepare_direct_eval(
         in_direct_eval: true,
         in_indirect_eval: false,
     };
-    let mut program =
-        crate::parser::parse_direct_eval(source.as_str(), &mut vm.atoms, strict, rules)?;
+    let (arena, mut lazy_refs) = vm.chunks.take_parser_scratch(source.as_str().len());
+    let parsed = crate::parser::parse_script_rules_with_scratch(
+        source.as_str(),
+        &mut vm.atoms,
+        strict,
+        rules,
+        arena,
+        &mut lazy_refs,
+    );
+    vm.chunks.return_lazy_refs(lazy_refs);
+    let mut program = parsed?;
     if eval_scope.script {
         declare_eval_functions(vm, host, &program)?;
     }
@@ -748,7 +766,7 @@ fn prepare_direct_eval(
         EvalSource::Owned(text) => (None, true, EvalSource::Owned(text)),
     };
     let chunk = compile_eval_program(&mut program, vm, &eval_scope, class_init, script)?;
-    drop(program);
+    vm.chunks.return_ast_arena(program.arena);
     if !decode_surrogates {
         match (owned_source, source) {
             (false, EvalSource::Shared(arc)) => vm.chunks.set_source_text(first, &arc),

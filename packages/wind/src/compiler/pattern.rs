@@ -15,6 +15,7 @@ use crate::compiler::scope::{BindingKind, Resolved};
 use crate::parser::PError as JsError;
 use crate::error::Span;
 use crate::parser::ast::*;
+use crate::value::Value;
 
 mod assign;
 
@@ -344,7 +345,7 @@ impl<'a> Compiler<'a> {
         let step = self.alloc_temp(span)?;
         self.emit_call_zero(step, iter.next, iter.iter, span)?;
         self.emit_check_object(step, CHECK_STEP_RESULT, span);
-        let done_atom = self.atoms.intern("done");
+        let done_atom = self.atoms.known_or_intern(Atom::DONE, "done");
         let done_val = self.alloc_temp(span)?;
         self.emit_get_prop_atom(done_val, step, done_atom, span)?;
         let not_done = self.new_label();
@@ -353,7 +354,7 @@ impl<'a> Compiler<'a> {
         self.emit_bool(true, iter.done, span);
         self.emit_jmp_label(finished, span);
         self.bind_label(not_done);
-        let value_atom = self.atoms.intern("value");
+        let value_atom = self.atoms.known_or_intern(Atom::VALUE, "value");
         self.emit_get_prop_atom(val_reg, step, value_atom, span)?;
         self.bind_label(finished);
         self.bind_label(try_end);
@@ -883,6 +884,10 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let text = self.atoms.resolve(atom).unwrap_or("");
+        if text.is_ascii() {
+            let value = Value::from_string(self.heap.strings.literal_ascii(text.as_bytes()));
+            return self.emit_const_value(dst, value, span);
+        }
         let mut units: SmallVec<[u16; 32]> = SmallVec::new();
         units.extend(crate::names::to_units(text));
         self.emit_string_units(dst, &units, span)

@@ -123,6 +123,36 @@ impl StringPool {
         String::from_utf16_lossy(self.units(id))
     }
 
+    pub(crate) fn clear_for_reuse(&mut self) -> usize {
+        if self
+            .strs
+            .capacity()
+            .saturating_mul(core::mem::size_of::<StrSpan>())
+            > 32 * 1024
+        {
+            self.strs = vec![StrSpan { start: 0, len: 0 }];
+        } else {
+            self.strs.truncate(1);
+            if let Some(first) = self.strs.first_mut() {
+                *first = StrSpan { start: 0, len: 0 };
+            } else {
+                self.strs.push(StrSpan { start: 0, len: 0 });
+            }
+        }
+        if self
+            .utf16
+            .capacity()
+            .saturating_mul(core::mem::size_of::<u16>())
+            > 32 * 1024
+        {
+            self.utf16 = Vec::new();
+        } else {
+            self.utf16.clear();
+        }
+        self.strs.capacity() * core::mem::size_of::<StrSpan>()
+            + self.utf16.capacity() * core::mem::size_of::<u16>()
+    }
+
     /// Compares `id` against an ASCII byte string.
     pub fn eq_ascii(&self, id: StrId, text: &str) -> bool {
         let units = self.units(id);
@@ -280,6 +310,17 @@ fn grow_arena_list<T>(list: &mut Vec<T>) {
     }
 }
 
+fn reset_vec<T>(v: &mut Vec<T>, max_bytes: usize) -> usize {
+    let bytes = v.capacity().saturating_mul(core::mem::size_of::<T>());
+    if bytes > max_bytes {
+        *v = Vec::new();
+        0
+    } else {
+        v.clear();
+        bytes
+    }
+}
+
 impl AstArena {
     /// Creates an empty arena with a reserved empty string id.
     pub fn new() -> Self {
@@ -319,12 +360,17 @@ impl AstArena {
     /// is too large, but memory that nothing writes to costs little until it is freed again.
     pub(crate) fn with_source_hint(source_len: usize) -> Self {
         let mut arena = Self::new();
+        arena.reserve_for_source(source_len);
+        arena
+    }
+
+    pub(crate) fn reserve_for_source(&mut self, source_len: usize) {
         if source_len < 256 {
-            return arena;
+            return;
         }
         let small = source_len.min(256 * 1024);
         let (expr_list, stmts, stmt_list, exprs) = if source_len >= ADAPTIVE_SOURCE_MIN {
-            arena.source_hint = source_len.min(u32::MAX as usize) as u32;
+            self.source_hint = source_len.min(u32::MAX as usize) as u32;
             (
                 (source_len / 32).min(ADAPTIVE_INIT_LISTS),
                 (source_len / 32).min(ADAPTIVE_INIT_STMTS),
@@ -339,23 +385,51 @@ impl AstArena {
                 source_len / 5,
             )
         };
-        arena.expr_list.reserve(expr_list);
-        arena.stmts.reserve(stmts);
-        arena.stmt_list.reserve(stmt_list);
-        arena.pats.reserve(small / 48);
-        arena.pat_list.reserve(small / 96);
-        arena.functions.reserve(small / 192);
-        arena.classes.reserve(small / 1024);
-        arena.class_elem_list.reserve(small / 384);
-        arena.props.reserve(small / 224);
-        arena.prop_list.reserve(small / 224);
-        arena.declarator_list.reserve(small / 96);
-        arena.array_elem_list.reserve(small / 512);
-        arena.strings.reserve(small / 96, small / 8);
+        self.expr_list.reserve(expr_list);
+        self.stmts.reserve(stmts);
+        self.stmt_list.reserve(stmt_list);
+        self.pats.reserve(small / 48);
+        self.pat_list.reserve(small / 96);
+        self.functions.reserve(small / 192);
+        self.classes.reserve(small / 1024);
+        self.class_elem_list.reserve(small / 384);
+        self.props.reserve(small / 224);
+        self.prop_list.reserve(small / 224);
+        self.declarator_list.reserve(small / 96);
+        self.array_elem_list.reserve(small / 512);
+        self.strings.reserve(small / 96, small / 8);
         // Reserve `exprs` last so it sits at the heap tail and can grow in place
         // without being pinned by smaller AST lists allocated alongside it.
-        arena.exprs.reserve(exprs);
-        arena
+        self.exprs.reserve(exprs);
+    }
+
+    pub(crate) fn clear_for_reuse(&mut self) -> bool {
+        let mut total = reset_vec(&mut self.exprs, 64 * 1024);
+        total += reset_vec(&mut self.expr_list, 32 * 1024);
+        total += reset_vec(&mut self.stmts, 32 * 1024);
+        total += reset_vec(&mut self.stmt_list, 32 * 1024);
+        total += reset_vec(&mut self.pats, 32 * 1024);
+        total += reset_vec(&mut self.pat_list, 32 * 1024);
+        total += reset_vec(&mut self.functions, 32 * 1024);
+        total += reset_vec(&mut self.classes, 32 * 1024);
+        total += reset_vec(&mut self.class_elem_list, 32 * 1024);
+        total += reset_vec(&mut self.props, 32 * 1024);
+        total += reset_vec(&mut self.prop_list, 32 * 1024);
+        total += reset_vec(&mut self.module_items, 32 * 1024);
+        total += reset_vec(&mut self.module_item_list, 32 * 1024);
+        total += reset_vec(&mut self.declarator_list, 32 * 1024);
+        total += reset_vec(&mut self.case_list, 32 * 1024);
+        total += reset_vec(&mut self.template_list, 32 * 1024);
+        total += reset_vec(&mut self.array_elem_list, 32 * 1024);
+        total += reset_vec(&mut self.const_arrays, 32 * 1024);
+        total += reset_vec(&mut self.pat_prop_list, 32 * 1024);
+        total += reset_vec(&mut self.import_spec_list, 32 * 1024);
+        total += reset_vec(&mut self.export_spec_list, 32 * 1024);
+        total += reset_vec(&mut self.import_attr_list, 32 * 1024);
+        total += reset_vec(&mut self.name_list, 32 * 1024);
+        total += self.strings.clear_for_reuse();
+        self.source_hint = 0;
+        total <= 128 * 1024
     }
 
     /// Captures current arena lengths for rollback.
