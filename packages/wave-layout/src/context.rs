@@ -925,13 +925,12 @@ impl Fnv1a {
     }
 }
 
-/// Fold one word into a 64-bit key. A product never moves a bit down, so without the two shifts a
+/// Fold one word into a 64-bit key. A product never moves a bit down, so without the shift a
 /// difference in the top byte of one word stays there and the next word can cancel it.
 #[inline]
 pub(crate) fn mix_key(key: u64, word: u64) -> u64 {
     let mixed = key ^ word;
-    let mixed = (mixed ^ (mixed >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    mixed ^ (mixed >> 29)
+    (mixed ^ (mixed >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 /// Hasher for keys that are trusted without a comparison. `FxHasher` keeps a `usize`, which is

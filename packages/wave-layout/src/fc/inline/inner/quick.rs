@@ -2313,7 +2313,6 @@ fn fnv_bytes(mut key: u64, bytes: &[u8]) -> u64 {
 /// segment has no per-byte loop branch that mispredicts on its length.
 #[inline]
 fn fnv_segment(mut key: u64, bytes: &[u8]) -> u64 {
-    key = mix_key(key, bytes.len() as u64);
     let mut chunks = bytes.chunks_exact(8);
     for chunk in &mut chunks {
         let Ok(word) = <&[u8; 8]>::try_from(chunk) else {
@@ -2321,7 +2320,8 @@ fn fnv_segment(mut key: u64, bytes: &[u8]) -> u64 {
         };
         key = mix_key(key, u64::from_le_bytes(*word));
     }
-    mix_key(key, tail_word(chunks.remainder()))
+    // The tail has at most seven bytes, so the length fits above it and tells trailing NULs apart.
+    mix_key(key, tail_word(chunks.remainder()) | (bytes.len() as u64) << 56)
 }
 
 /// The little-endian word of the bytes of `tail`, which holds fewer than eight bytes. Building
