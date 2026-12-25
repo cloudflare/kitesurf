@@ -3327,6 +3327,9 @@ impl WaveDoc {
     fn discover_css_images(&mut self, restyled: &[(NodeId, ElementStyles)]) -> bool {
         let mut urls = Vec::new();
         let mut content_urls = Vec::new();
+        // Elements that share a style share its images, and most styles name none. One look per
+        // style says so, instead of walking the images of every element that has it.
+        let mut bare: FxHashSet<*const ComputedValues> = FxHashSet::default();
         for (id, old_all) in restyled {
             let Some(el) = self.dom.element(*id) else {
                 continue;
@@ -3351,17 +3354,36 @@ impl WaveDoc {
                 drop(data);
                 continue;
             }
-            collect_css_image_urls(styles, &mut urls);
-            collect_element_content_urls(styles, &mut content_urls);
-            let marker = styles
-                .get_primary()
-                .and_then(|primary| marker_image_url(primary));
-            if let Some(url) = marker.filter(|&url| !self.marker_image_urls.contains(url)) {
-                self.marker_image_urls.insert(url.to_string());
+            if let Some(primary) = styles.get_primary() {
+                let key: *const ComputedValues = &**primary;
+                if !bare.contains(&key) {
+                    let before = urls.len() + content_urls.len();
+                    collect_background_urls(primary, &mut urls);
+                    collect_content_urls(primary, &mut content_urls);
+                    if let Some(url) = marker_image_url(primary) {
+                        if !self.marker_image_urls.contains(url) {
+                            self.marker_image_urls.insert(url.to_string());
+                        }
+                        urls.push(url.to_string());
+                    }
+                    if urls.len() + content_urls.len() == before {
+                        bare.insert(key);
+                    }
+                }
+            }
+            if !no_pseudos {
+                for pseudo in BOX_PSEUDOS {
+                    let Some(style) = styles.pseudos.get(&pseudo) else {
+                        continue;
+                    };
+                    collect_background_urls(style, &mut urls);
+                    collect_content_urls(style, &mut content_urls);
+                }
             }
             drop(data);
         }
         for url in content_urls {
+            self.request_image_url(&url);
             self.content_image_urls.insert(url);
         }
         for url in urls {
@@ -3728,11 +3750,15 @@ thread_local! {
 fn collect_css_image_urls(styles: &ElementStyles, urls: &mut Vec<String>) {
     if let Some(primary) = styles.get_primary() {
         collect_background_urls(primary, urls);
-        urls.extend(marker_image_url(primary).map(str::to_string));
+        if let Some(url) = marker_image_url(primary) {
+            urls.push(url.to_string());
+        }
     }
-    for pseudo in BOX_PSEUDOS {
-        if let Some(styles) = styles.pseudos.get(&pseudo) {
-            collect_background_urls(styles, urls);
+    if !styles.pseudos.is_empty() {
+        for pseudo in BOX_PSEUDOS {
+            if let Some(style) = styles.pseudos.get(&pseudo) {
+                collect_background_urls(style, urls);
+            }
         }
     }
     collect_element_content_urls(styles, urls);
@@ -3743,9 +3769,12 @@ fn collect_element_content_urls(styles: &ElementStyles, urls: &mut Vec<String>) 
     if let Some(primary) = styles.get_primary() {
         collect_content_urls(primary, urls);
     }
+    if styles.pseudos.is_empty() {
+        return;
+    }
     for pseudo in BOX_PSEUDOS {
-        if let Some(styles) = styles.pseudos.get(&pseudo) {
-            collect_content_urls(styles, urls);
+        if let Some(style) = styles.pseudos.get(&pseudo) {
+            collect_content_urls(style, urls);
         }
     }
 }

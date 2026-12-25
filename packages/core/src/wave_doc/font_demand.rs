@@ -6,6 +6,7 @@
 
 use std::hash::{Hash, Hasher};
 
+use html5ever::local_name;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use servo_arc::Arc as ServoArc;
 use style::properties::style_structs::Font;
@@ -46,6 +47,14 @@ impl CharSet {
         } else {
             self.other.insert(ch)
         }
+    }
+
+    /// Adds the ASCII characters set in these bitmaps, and returns those that were not in it.
+    pub(super) fn add_ascii_bits(&mut self, bits: [u64; 2]) -> [u64; 2] {
+        let fresh = [bits[0] & !self.ascii[0], bits[1] & !self.ascii[1]];
+        self.ascii[0] |= bits[0];
+        self.ascii[1] |= bits[1];
+        fresh
     }
 
     fn contains(&self, ch: char) -> bool {
@@ -158,12 +167,17 @@ fn hidden_by_itself(dom: &Document, id: NodeId) -> u8 {
 
 /// The look over the page skips the text in these, even where a page displays them. To count it as
 /// asked for would hide it when it shows up elsewhere.
+#[inline]
 pub(super) fn shows_text_element(el: &ElementData) -> bool {
-    !(el.ns.is_html()
-        && matches!(
-            &*el.local_name,
-            "script" | "style" | "noscript" | "template" | "title" | "head"
-        ))
+    if !el.ns.is_html() {
+        return true;
+    }
+    !(el.local_name == local_name!("script")
+        || el.local_name == local_name!("style")
+        || el.local_name == local_name!("noscript")
+        || el.local_name == local_name!("template")
+        || el.local_name == local_name!("title")
+        || el.local_name == local_name!("head"))
 }
 
 fn font_style_of(value: StyloFontStyle) -> FontStyle {

@@ -11,7 +11,7 @@ use style::properties::style_structs::Font;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use wave_dom::element::ElementData;
-use wave_dom::{Document, NodeId, BOX_PSEUDOS};
+use wave_dom::{Document, NodeId, NodeKind, BOX_PSEUDOS};
 use wave_layout::marker_chars::MarkerChars;
 use wave_layout::style_extract::is_display_none;
 
@@ -70,7 +70,8 @@ impl FontNeeds {
             if dom.is_text_node(id) {
                 reader.read_text(id);
             } else {
-                reader.read_texts_in(id);
+                let shadow = dom.element(id).and_then(|element| element.shadow_root());
+                reader.read_texts_in(id, shadow);
             }
         }
     }
@@ -144,15 +145,18 @@ impl<'a> Reader<'a> {
         let mut stack = vec![(dom.root(), false, false)];
         while let Some((id, reads_text, no_text)) = stack.pop() {
             count_visits(1);
-            let Some(element) = dom.element(id) else {
-                if dom.is_text_node(id) {
-                    if reads_text && !no_text {
-                        if let Some(text) = dom.text(id) {
-                            self.add_chars(text);
-                        }
+            let Some(links) = dom.links(id) else {
+                continue;
+            };
+            if links.kind == NodeKind::Text {
+                if reads_text && !no_text {
+                    if let Some(text) = dom.text(id) {
+                        self.add_chars(text);
                     }
-                    continue;
                 }
+                continue;
+            }
+            let Some(element) = dom.element(id) else {
                 for child in children(dom, id) {
                     stack.push((child, reads_text, no_text));
                 }
@@ -167,8 +171,9 @@ impl<'a> Reader<'a> {
             if is_hidden {
                 continue;
             }
-            let reads = self.read_element_of(id, element, None, false);
-            let child_no_text = no_text || !shows_text_element(element);
+            let shows = shows_text_element(element);
+            let reads = shows && self.read_element_of(id, element, None, false);
+            let child_no_text = no_text || !shows;
             if let Some(shadow) = element.shadow_root() {
                 stack.push((shadow, reads, false));
             }
@@ -205,16 +210,18 @@ impl<'a> Reader<'a> {
         };
         let old = old.and_then(|old| Some((old, old.get_primary()?)));
         let old = old.filter(|(_, style)| is_shown(style));
-        if old.is_none_or(|(_, style)| style.get_font() != new.get_font()) {
+        if old.is_none_or(|(_, style)| !std::ptr::eq(style.get_font(), new.get_font())) {
             self.read_font(new);
         }
-        for pseudo in &BOX_PSEUDOS {
-            let Some(style) = data.styles.pseudos.get(pseudo) else {
-                continue;
-            };
-            let known = old.and_then(|(old, _)| old.pseudos.get(pseudo));
-            if known.is_none_or(|known| !std::ptr::eq(&**known, &**style)) {
-                self.read_pseudo(pseudo, style);
+        if !data.styles.pseudos.is_empty() {
+            for pseudo in &BOX_PSEUDOS {
+                let Some(style) = data.styles.pseudos.get(pseudo) else {
+                    continue;
+                };
+                let known = old.and_then(|(old, _)| old.pseudos.get(pseudo));
+                if known.is_none_or(|known| !std::ptr::eq(&**known, &**style)) {
+                    self.read_pseudo(pseudo, style);
+                }
             }
         }
         if old.is_none_or(|(_, style)| style.get_list() != new.get_list())
@@ -223,7 +230,7 @@ impl<'a> Reader<'a> {
             self.read_marker(id);
         }
         if read_new_texts && old.is_none() {
-            self.read_texts_in(id);
+            self.read_texts_in(id, element.shadow_root());
         }
         true
     }
@@ -270,9 +277,8 @@ impl<'a> Reader<'a> {
         self.needs.add_marker(font, chars);
     }
 
-    fn read_texts_in(&mut self, node: NodeId) {
+    fn read_texts_in(&mut self, node: NodeId, shadow: Option<NodeId>) {
         let dom = self.dom;
-        let shadow = dom.element(node).and_then(|element| element.shadow_root());
         for parent in std::iter::once(node).chain(shadow) {
             for child in children(dom, parent) {
                 count_visits(1);
@@ -299,33 +305,63 @@ impl<'a> Reader<'a> {
     fn add_chars(&mut self, text: &str) {
         let has_pending = !self.pending.is_empty();
         let mut is_on_hold = false;
-        let bytes = text.as_bytes();
-        let mut at = 0;
-        while at < bytes.len() {
-            let byte = bytes[at];
-            let ch;
-            if byte < 128 {
-                ch = char::from(byte);
-                at += 1;
-            } else {
-                let Some(next) = text[at..].chars().next() else {
-                    break;
-                };
-                ch = next;
-                at += ch.len_utf8();
+        if text.is_ascii() {
+            // A page is nearly all ASCII: one pass builds the bits, then only new ones are checked.
+            let mut bits = [0u64; 2];
+            for &byte in text.as_bytes() {
+                bits[(byte >> 6) as usize] |= 1u64 << (byte & 63);
             }
-            if self.needs.chars.insert(ch) && has_pending {
-                let mut buffer = [0; 4];
-                let piece = &*ch.encode_utf8(&mut buffer);
-                is_on_hold |= self
-                    .pending
-                    .iter()
-                    .any(|face| face_covers_text(face.unicode_ranges.as_deref(), piece));
+            let fresh = self.needs.chars.add_ascii_bits(bits);
+            if has_pending {
+                is_on_hold = self.holds_any(fresh);
+            }
+        } else {
+            let bytes = text.as_bytes();
+            let mut at = 0;
+            while at < bytes.len() {
+                let byte = bytes[at];
+                let ch;
+                if byte < 128 {
+                    ch = char::from(byte);
+                    at += 1;
+                } else {
+                    let Some(next) = text[at..].chars().next() else {
+                        break;
+                    };
+                    ch = next;
+                    at += ch.len_utf8();
+                }
+                if self.needs.chars.insert(ch) && has_pending && self.holds(ch) {
+                    is_on_hold = true;
+                }
             }
         }
         if is_on_hold {
             self.needs.set_fonts_checked(false);
         }
+    }
+
+    /// Whether any character set in these ASCII bitmaps is one that a face on hold covers.
+    fn holds_any(&self, mut fresh: [u64; 2]) -> bool {
+        for (word, bits) in fresh.iter_mut().enumerate() {
+            while *bits != 0 {
+                let bit = bits.trailing_zeros();
+                *bits &= *bits - 1;
+                let ch = char::from((word * 64 + bit as usize) as u8);
+                if self.holds(ch) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn holds(&self, ch: char) -> bool {
+        let mut buffer = [0; 4];
+        let piece = &*ch.encode_utf8(&mut buffer);
+        self.pending
+            .iter()
+            .any(|face| face_covers_text(face.unicode_ranges.as_deref(), piece))
     }
 }
 
