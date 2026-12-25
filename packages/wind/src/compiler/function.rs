@@ -210,6 +210,36 @@ impl<'a> Compiler<'a> {
         parent: usize,
         extra_flags: u16,
     ) -> Result<ChunkId, JsError> {
+        let func = &self.arena.functions[fn_id.0 as usize];
+        let params_range = func.params;
+        let body_range = func.body;
+        let expr_body = func.expr_body;
+        let is_generator = func.is_generator;
+        let span = func.span;
+        let split = match self.setup_function_body(fn_id, parent, extra_flags) {
+            Ok(split) => split,
+            Err(err) => {
+                self.facts.remove(&fn_id);
+                return Err(err);
+            }
+        };
+        let result = if !expr_body.is_none() {
+            self.compile_expr_body(expr_body, params_range, span)
+        } else {
+            let body_stmts = self.arena.stmt_items(body_range);
+            self.compile_block_body(body_stmts, params_range, span, is_generator, split)
+        };
+        self.facts.remove(&fn_id);
+        result
+    }
+
+    #[inline(never)]
+    fn setup_function_body(
+        &mut self,
+        fn_id: FnId,
+        parent: usize,
+        extra_flags: u16,
+    ) -> Result<bool, JsError> {
         let arena = self.arena;
         let func = &arena.functions[fn_id.0 as usize];
         let name = func.name.unwrap_or(Atom::INVALID);
@@ -567,32 +597,57 @@ impl<'a> Compiler<'a> {
         {
             self.ctx_mut().prove_this_initialized = true;
         }
-        if !expr_body.is_none() {
-            let mark = self.temp_mark();
-            if !self.try_compile_return_iter_result(expr_body, span)? {
-                if let Some(reg) = self.try_direct_local(expr_body)? {
-                    self.emit_abx(Opcode::Return, reg, 0, span);
-                } else {
-                    let dst = self.alloc_temp(span)?;
-                    self.compile_expr_to(expr_body, dst)?;
-                    self.emit_abx(Opcode::Return, dst, 0, span);
-                }
-            }
-            self.free_temps(mark);
-            let result = self.finalize_function(params_range);
-            self.facts.remove(&fn_id);
-            return result;
-        }
         let split = !is_generator
             && !is_async
             && !func_has_direct_eval
             && !func_has_var
             && flags & (ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR) == 0;
-        let result = self.compile_block_body(body_stmts, params_range, span, is_generator, split);
-        self.facts.remove(&fn_id);
-        result
+        Ok(split)
     }
 
+    #[inline(never)]
+    #[optimize(size)]
+    fn compile_expr_body(
+        &mut self,
+        expr_body: ExprId,
+        params_range: Range,
+        span: Span,
+    ) -> Result<ChunkId, JsError> {
+        let mark = self.temp_mark();
+        if !self.try_compile_return_iter_result(expr_body, span)? {
+            if let Some(reg) = self.try_direct_local(expr_body)? {
+                self.emit_abx(Opcode::Return, reg, 0, span);
+            } else {
+                let dst = self.alloc_temp(span)?;
+                self.compile_expr_to(expr_body, dst)?;
+                self.emit_abx(Opcode::Return, dst, 0, span);
+            }
+        }
+        self.free_temps(mark);
+        self.finalize_function(params_range)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn push_split_prologue(&mut self) {
+        let prologue = take_prologue_buf(self.ctx_mut());
+        self.split_prologues.push(prologue);
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    fn pop_and_merge_split_body(&mut self, base_depth: usize) {
+        let Some(mut prologue) = self.split_prologues.pop() else {
+            return;
+        };
+        let mut body = finish_body_buf(self.ctx_mut(), base_depth);
+        split_inherited_scopes(&mut prologue, &mut body);
+        debug_assert!(check_mergeable(&prologue, &body).is_ok());
+        let merged = merge_prologue_and_body(prologue, body);
+        put_buf(self.ctx_mut(), merged);
+    }
+
+    #[inline(never)]
     #[optimize(size)]
     fn compile_block_body(
         &mut self,
@@ -602,26 +657,28 @@ impl<'a> Compiler<'a> {
         is_generator: bool,
         split: bool,
     ) -> Result<ChunkId, JsError> {
-        let mut prologue = if split {
-            Some(take_prologue_buf(self.ctx_mut()))
-        } else {
-            None
-        };
+        if split {
+            self.push_split_prologue();
+        }
         let base_depth = self.ctx().scopes.len();
-        self.compile_statements(body_stmts)?;
-        if !body_stmts
+        if let Err(err) = self.compile_statements(body_stmts) {
+            if split {
+                self.split_prologues.pop();
+            }
+            return Err(err);
+        }
+        let needs_return = !body_stmts
             .last()
             .is_some_and(|&stmt| stmt_terminates(self.arena, stmt))
-            || !self.ctx().ends_safely()
-        {
-            self.emit_implicit_return(is_generator, span)?;
+            || !self.ctx().ends_safely();
+        if needs_return && let Err(err) = self.emit_implicit_return(is_generator, span) {
+            if split {
+                self.split_prologues.pop();
+            }
+            return Err(err);
         }
-        if let Some(mut prologue) = prologue.take() {
-            let mut body = finish_body_buf(self.ctx_mut(), base_depth);
-            split_inherited_scopes(&mut prologue, &mut body);
-            debug_assert!(check_mergeable(&prologue, &body).is_ok());
-            let merged = merge_prologue_and_body(prologue, body);
-            put_buf(self.ctx_mut(), merged);
+        if split {
+            self.pop_and_merge_split_body(base_depth);
         }
         self.finalize_function(params_range)
     }

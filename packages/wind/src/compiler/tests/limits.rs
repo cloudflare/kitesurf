@@ -755,6 +755,109 @@ fn deep_code_around_a_rest_parameter_compiles_and_runs() {
 }
 
 #[test]
+fn deep_source_working_depths_compile_and_run() {
+    let shapes: [(&str, String, &str); 14] = [
+        (
+            "parens",
+            format!("{}1{}", "(".repeat(509), ")".repeat(509)),
+            "1",
+        ),
+        (
+            "arrays",
+            format!("{}1{}.length", "[".repeat(252), "]".repeat(252)),
+            "1",
+        ),
+        (
+            "objects",
+            format!(
+                "{}1{}.a.a !== undefined",
+                "({a:".repeat(251),
+                "})".repeat(251)
+            ),
+            "true",
+        ),
+        (
+            "blocks",
+            format!("{}1{}", "{".repeat(659), "}".repeat(659)),
+            "1",
+        ),
+        (
+            "functions",
+            format!(
+                "{}1{}",
+                "(function(){return ".repeat(158),
+                "})()".repeat(158)
+            ),
+            "1",
+        ),
+        (
+            "arrows",
+            format!("{}1{}", "(()=>".repeat(221), ")()".repeat(221)),
+            "1",
+        ),
+        (
+            "classes",
+            format!(
+                "typeof ({}Object{})",
+                "(class extends ".repeat(250),
+                " {})".repeat(250)
+            ),
+            "function",
+        ),
+        ("unary", format!("{}1", "!".repeat(1024)), "true"),
+        (
+            "new",
+            format!(
+                "function C(){{return C;}} typeof ({}C())",
+                "new ".repeat(253)
+            ),
+            "function",
+        ),
+        (
+            "templates",
+            format!("{}1{}", "`${".repeat(107), "}`".repeat(107)),
+            "1",
+        ),
+        (
+            "ifs",
+            format!("{}1;{}", "if (1) {".repeat(406), "}".repeat(406)),
+            "1",
+        ),
+        (
+            "loops",
+            format!("{}1;{}", "for (;;) {".repeat(356), "break;}".repeat(356)),
+            "1",
+        ),
+        (
+            "destr",
+            format!(
+                "function g({}x{}) {{ return x; }} g({}7{})",
+                "[".repeat(9),
+                "]".repeat(9),
+                "[".repeat(9),
+                "]".repeat(9)
+            ),
+            "7",
+        ),
+        (
+            "calls",
+            format!(
+                "function f(x){{return x;}} {}1{}",
+                "f(".repeat(126),
+                ")".repeat(126)
+            ),
+            "1",
+        ),
+    ];
+    for (name, source, expected) in shapes {
+        let result = run_on_stack(NESTING_TEST_STACK, move || {
+            super::run_with(&source, false).expect("deep script result")
+        });
+        assert_eq!(result, expected, "{name}");
+    }
+}
+
+#[test]
 fn impossible_24_bit_jump_reports_the_existing_error() {
     with_test_ctx(|compiler| {
         let f = compiler.ctx_mut();
