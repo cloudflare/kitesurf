@@ -89,7 +89,7 @@ pub(super) fn run(
         return Some(iter::builtin::step_pair_fast(vm, pin, word, payload));
     }
     if op == ExtOp::UnpackArray as u8 {
-        return Some(iter::builtin::unpack_array_fast(vm, pin, word, payload));
+        return iter::builtin::unpack_array_fast(vm, pin, word, payload);
     }
     if op == ExtOp::IterOpen as u8 {
         return iter::builtin::open_array_fast(vm, pin, word, payload);
