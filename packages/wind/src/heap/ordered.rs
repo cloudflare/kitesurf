@@ -162,6 +162,10 @@ impl<E: Entry> OrderedTable<E> {
         self.live as usize
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+
     #[optimize(size)]
     pub(crate) fn with_first(entry: E) -> Self {
         let entries = vec![entry];
@@ -333,10 +337,37 @@ impl<E: Entry> OrderedTable<E> {
             return self.next_live_cold(cursor);
         }
         let start = (*cursor as usize).max(self.first as usize);
+        if let Some(&entry) = self.entries.get(start)
+            && !entry.key().is_empty()
+        {
+            *cursor = (start + 1) as u64;
+            return Some(entry);
+        }
+        self.next_live_scan(start, cursor)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn next_live_scan(&self, start: usize, cursor: &mut u64) -> Option<E> {
         let rest = self.entries.get(start..)?;
         let skipped = rest.iter().position(|entry| !entry.key().is_empty())?;
         *cursor = (start + skipped + 1) as u64;
         Some(rest[skipped])
+    }
+
+    /// Returns the live entry at `cursor` when no compaction state is active and the slot is
+    /// occupied. Tombstones, compacted tables, and the end return `None` for the slow path.
+    #[inline(always)]
+    pub(crate) fn fast_live_at(&self, cursor: u64) -> Option<(E, u64)> {
+        if self.iter.is_some() {
+            return None;
+        }
+        let start = (cursor as usize).max(self.first as usize);
+        let &entry = self.entries.get(start)?;
+        if entry.key().is_empty() {
+            return None;
+        }
+        Some((entry, (start + 1) as u64))
     }
 
     #[cold]
