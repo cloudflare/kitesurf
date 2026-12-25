@@ -251,6 +251,151 @@ function tagAttrs(tag) {
   return attrs;
 }
 
+const MODULE_IMPORT_SOURCE =
+  "\\bimport\\s+(?:(?:([A-Za-z_$][\\w$]*)\\s*,?\\s*)?" +
+  "(?:\\*\\s*as\\s*([A-Za-z_$][\\w$]*))?" +
+  "(?:\\{([^}]*)\\})?\\s*from\\s*)?" +
+  "(['\"])([^'\"]+)\\4\\s*;?";
+
+function resolveModuleSpecifier(spec, base) {
+  try {
+    return new URL(spec, base).href;
+  } catch {
+    return spec;
+  }
+}
+
+function extractModuleScripts(html) {
+  const scripts = [];
+  const re = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
+  let out = "";
+  let last = 0;
+  let match;
+  while ((match = re.exec(html)) !== null) {
+    const attrs = tagAttrs("<script" + match[1] + ">");
+    const type = (attrs.get("type") || "").trim().toLowerCase();
+    if (type !== "module") continue;
+    out += html.slice(last, match.index);
+    last = match.index + match[0].length;
+    scripts.push({ src: attrs.get("src") || "", inline: match[2] || "" });
+  }
+  if (scripts.length === 0) return null;
+  out += html.slice(last);
+  return { html: out, scripts };
+}
+
+function transformModuleSource(source, moduleUrl) {
+  let code = String(source || "");
+  const exportedDecls = [];
+  code = code.replace(
+    /export\s*\{([^}]*)\}\s*from\s*(['"])([^'"]+)\2\s*;?/g,
+    (full, list, quote, spec) => {
+      const resolved = resolveModuleSpecifier(spec, moduleUrl);
+      const req = `__ksReq(${JSON.stringify(resolved)})`;
+      let out = "";
+      for (const part of String(list).split(",").map((s) => s.trim()).filter(Boolean)) {
+        const m = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(part);
+        if (!m) continue;
+        const imported = m[1];
+        const exported = m[2] || m[1];
+        out += `__exports[${JSON.stringify(exported)}] = ${req}[${JSON.stringify(imported)}];\n`;
+      }
+      return out;
+    },
+  );
+  code = code.replace(/export\s*\*\s*from\s*(['"])([^'"]+)\1\s*;?/g, (full, quote, spec) => {
+    const resolved = resolveModuleSpecifier(spec, moduleUrl);
+    const req = `__ksReq(${JSON.stringify(resolved)})`;
+    return (
+      `(function(){var m=${req};Object.keys(m).forEach(function(k){` +
+      `if(k!=="default")__exports[k]=m[k];});})();\n`
+    );
+  });
+  code = code.replace(/export\s+default\s+/g, "__exports.default = ");
+  code = code.replace(/export\s*\{([^}]*)\}\s*;?/g, (full, list) => {
+    let out = "";
+    for (const part of String(list).split(",").map((s) => s.trim()).filter(Boolean)) {
+      const m = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(part);
+      if (!m) continue;
+      const local = m[1];
+      const exported = m[2] || m[1];
+      out += `__exports[${JSON.stringify(exported)}] = ${local};\n`;
+    }
+    return out;
+  });
+  code = code.replace(
+    /\bexport\s+((?:async\s+)?function\s+([A-Za-z_$][\w$]*)|class\s+([A-Za-z_$][\w$]*)|(?:const|let|var)\s+([A-Za-z_$][\w$]*))/g,
+    (full, decl, fnName, className, varName) => {
+      const name = fnName || className || varName;
+      if (name) exportedDecls.push(name);
+      return decl;
+    },
+  );
+  const importRe = new RegExp(MODULE_IMPORT_SOURCE, "g");
+  code = code.replace(importRe, (full, def, ns, named, quote, spec) => {
+    if (!spec) return full;
+    const resolved = resolveModuleSpecifier(spec, moduleUrl);
+    const req = `__ksReq(${JSON.stringify(resolved)})`;
+    let out = "";
+    if (def) out += `var ${def} = ${req}.default;\n`;
+    if (ns) out += `var ${ns} = ${req};\n`;
+    if (named !== undefined) {
+      for (const part of String(named).split(",").map((s) => s.trim()).filter(Boolean)) {
+        const m = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(part);
+        if (!m) continue;
+        const imported = m[1];
+        const local = m[2] || m[1];
+        out += `var ${local} = ${req}[${JSON.stringify(imported)}];\n`;
+      }
+    }
+    if (!out) out = `${req};\n`;
+    return out;
+  });
+  for (const name of exportedDecls) {
+    code += `\n__exports[${JSON.stringify(name)}] = ${name};`;
+  }
+  return code;
+}
+
+function moduleImportSpecifiers(source) {
+  const specs = [];
+  const re = new RegExp(MODULE_IMPORT_SOURCE, "g");
+  let m;
+  while ((m = re.exec(source)) !== null) {
+    if (m[5]) specs.push(m[5]);
+  }
+  return specs;
+}
+
+function buildModuleBundle(entries, defs) {
+  const lines = ["(function(){", "var __ksM = {};", "var __ksDefs = {};"];
+  lines.push(
+    "function __ksReq(u){if(__ksM[u])return __ksM[u];var e={};__ksM[u]=e;" +
+      "var d=__ksDefs[u];if(d){try{d(e,__ksReq);}catch(err){setTimeout(function(){throw err;},0);}}" +
+      "return e;}",
+  );
+  for (const [url, source] of defs) {
+    const body = transformModuleSource(source, url);
+    lines.push(
+      `__ksDefs[${JSON.stringify(url)}] = function(__exports, __ksReq) {\n${body}\n};`,
+    );
+  }
+  for (const entry of entries) {
+    lines.push(`__ksReq(${JSON.stringify(entry.url)});`);
+  }
+  lines.push("})();");
+  return lines.join("\n");
+}
+
+function insertScriptBeforeBodyClose(html, scriptTag) {
+  const lower = html.toLowerCase();
+  const bodyAt = lower.lastIndexOf("</body");
+  if (bodyAt >= 0) return html.slice(0, bodyAt) + scriptTag + html.slice(bodyAt);
+  const htmlAt = lower.lastIndexOf("</html");
+  if (htmlAt >= 0) return html.slice(0, htmlAt) + scriptTag + html.slice(htmlAt);
+  return html + scriptTag;
+}
+
 const CSS_URL_RE = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)/gi;
 const CSS_IMPORT_RE =
   /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]+))\s*\)|"([^"]*)"|'([^']*)')/gi;
@@ -348,6 +493,8 @@ function scanSubresources(html, baseUrl) {
   for (const m of html.matchAll(/<script\b[^>]*>/gi)) {
     const attrs = tagAttrs(m[0]);
     if (!attrs.has("src")) continue;
+    const type = (attrs.get("type") || "").trim().toLowerCase();
+    if (type === "module") continue;
     push(attrs.get("src"), "Script", attrs.has("crossorigin") ? "cors" : "no-cors");
   }
   for (const m of html.matchAll(/<link\b[^>]*>/gi)) {
@@ -508,6 +655,9 @@ class RetainedPageScriptSession extends RpcTarget {
     this.pendingMutations = [];
     this.pendingUpstream = [];
     this.pendingDocumentReopened = false;
+    this.pendingPreloads = [];
+    this.initialNavigateFlush = false;
+    this.imageStates = new Map();
     this.awaitSeq = 0;
     this.settleWaiters = 0;
     this.timerClockAt = Date.now();
@@ -800,6 +950,7 @@ class RetainedPageScriptSession extends RpcTarget {
     const attachedFrames = [];
     if (events.documentReopened === true) {
       this.pendingDocumentReopened = true;
+      this.imageStates.clear();
       count += 1;
     }
     const frameEvents = Array.isArray(events.frameEvents) ? events.frameEvents : [];
@@ -814,6 +965,10 @@ class RetainedPageScriptSession extends RpcTarget {
         continue;
       }
       if (frameEvent.kind !== "attached") continue;
+      if (this.initialNavigateFlush && frameEvent.fromDocument === true) {
+        count += 1;
+        continue;
+      }
       const url =
         typeof frameEvent.url === "string" && frameEvent.url ? frameEvent.url : "about:blank";
       const ownerBackendNodeId =
@@ -1405,12 +1560,39 @@ class RetainedPageScriptSession extends RpcTarget {
       };
       const fallbackType = fallbackTypes[sub.kind] || "application/octet-stream";
       const contentType = response.headers?.get?.("content-type") || fallbackType;
-      const body = new Uint8Array(await response.arrayBuffer());
+      let body = new Uint8Array(await response.arrayBuffer());
+      if (
+        sub.kind === "Stylesheet" &&
+        body.byteLength >= 2 &&
+        body[0] === 0x1f &&
+        body[1] === 0x8b &&
+        typeof DecompressionStream === "function"
+      ) {
+        try {
+          const ds = new DecompressionStream("gzip");
+          const stream = new Blob([body]).stream().pipeThrough(ds);
+          body = new Uint8Array(await new Response(stream).arrayBuffer());
+        } catch {}
+      }
       this.wasm.preload(sub.url, response.status || 200, contentType, body);
       if (sub.kind === "Stylesheet" && body.byteLength > 0) {
+        const cssText = dec.decode(body);
+        if (this.pageLoaded) {
+          try {
+            this.ksCall("__ks.addStyleSheet", { css: cssText, href: sub.url });
+          } catch {
+            try {
+              this.wasm.cdp("Runtime.evaluate", {
+                expression: `(function(c){var s=document.createElement('style');s.textContent=c;(document.head||document.documentElement).appendChild(s);})(${JSON.stringify(cssText)})`,
+                returnByValue: true,
+                awaitPromise: false,
+              });
+            } catch {}
+          }
+        }
         const extra = [];
         const seenExtra = new Set();
-        scanCssUrls(dec.decode(body), (raw, kind, cors) => {
+        scanCssUrls(cssText, (raw, kind, cors) => {
           const value = String(raw ?? "").trim();
           if (!value) return;
           let url;
@@ -1460,6 +1642,170 @@ class RetainedPageScriptSession extends RpcTarget {
     } catch {
       return null;
     }
+  }
+
+  async fetchModuleSource(url) {
+    try {
+      const headers = [
+        ["x-kitesurf-resource-type", "Script"],
+        ["x-kitesurf-initiator", "parser"],
+        ["x-kitesurf-allow-cross-origin", "1"],
+        ["x-kitesurf-script-cors", "no-cors"],
+      ];
+      const response = this.outbound
+        ? await this.outbound({ url, method: "GET", headers, body: null })
+        : await fetch(url, { headers });
+      if (!response || response.ok === false) {
+        try {
+          await response?.body?.cancel?.();
+        } catch {}
+        return null;
+      }
+      const text = await response.text();
+      return typeof text === "string" ? text : "";
+    } catch {
+      return null;
+    }
+  }
+
+  async prepareModuleScripts(html, docUrl) {
+    const extracted = extractModuleScripts(html);
+    if (!extracted || extracted.scripts.length === 0) return html;
+    const entries = [];
+    for (let i = 0; i < extracted.scripts.length; i++) {
+      const script = extracted.scripts[i];
+      let url;
+      let source;
+      if (script.src) {
+        try {
+          url = new URL(script.src, docUrl).href;
+        } catch {
+          continue;
+        }
+        source = await this.fetchModuleSource(url);
+        if (source === null) continue;
+      } else {
+        url = String(docUrl).split("#")[0] + "#ks-module-" + i;
+        source = script.inline;
+      }
+      entries.push({ url, source });
+    }
+    if (entries.length === 0) return extracted.html;
+    const defs = new Map();
+    const collect = async (url, source) => {
+      if (defs.has(url)) return;
+      defs.set(url, source);
+      for (const spec of moduleImportSpecifiers(source)) {
+        const dep = resolveModuleSpecifier(spec, url);
+        if (defs.has(dep)) continue;
+        const depSource = await this.fetchModuleSource(dep);
+        if (depSource === null) {
+          defs.set(dep, "");
+          continue;
+        }
+        await collect(dep, depSource);
+      }
+    };
+    for (const entry of entries) await collect(entry.url, entry.source);
+    const bundle = buildModuleBundle(entries, defs);
+    const safe = bundle.replace(/<\/script/gi, "<\\/script");
+    return insertScriptBeforeBodyClose(extracted.html, `<script>${safe}</script>`);
+  }
+
+  async loadPendingImages() {
+    let rootId = 0;
+    try {
+      const doc = this.wasm.cdp("DOM.getDocument", { depth: 0 });
+      rootId = doc?.result?.root?.nodeId ?? 0;
+    } catch {}
+    if (!rootId) return false;
+    let ids = [];
+    try {
+      const found = this.wasm.cdp("DOM.querySelectorAll", {
+        nodeId: rootId,
+        selector: "img",
+      });
+      ids = Array.isArray(found?.result?.nodeIds) ? found.result.nodeIds : [];
+    } catch {
+      return false;
+    }
+    let changed = false;
+    const loaded = [];
+    for (const nodeId of ids) {
+      let attrs = [];
+      try {
+        const result = this.wasm.cdp("DOM.getAttributes", { nodeId });
+        attrs = Array.isArray(result?.result?.attributes) ? result.result.attributes : [];
+      } catch {
+        continue;
+      }
+      let src = "";
+      let loading = "";
+      for (let i = 0; i + 1 < attrs.length; i += 2) {
+        const name = String(attrs[i]).toLowerCase();
+        if (name === "src") src = String(attrs[i + 1]);
+        else if (name === "loading") loading = String(attrs[i + 1]);
+      }
+      if (!src.trim()) continue;
+      if (loading.trim().toLowerCase() === "lazy") continue;
+      let url;
+      try {
+        url = new URL(src.trim(), this.url).href;
+      } catch {
+        continue;
+      }
+      if (!/^(https?|data):/i.test(url)) continue;
+      if (this.imageStates.get(nodeId) === url) continue;
+      this.imageStates.set(nodeId, url);
+      if (this.preloaded.has(url)) {
+        loaded.push(nodeId);
+        changed = true;
+        continue;
+      }
+      if (/^data:/i.test(url)) {
+        const decoded = decodeDataUrl(url);
+        if (decoded) this.wasm.preload(url, 200, decoded.contentType, decoded.bytes);
+        this.preloaded.add(url);
+        loaded.push(nodeId);
+        changed = true;
+        continue;
+      }
+      try {
+        const headers = [
+          ["x-kitesurf-resource-type", "Image"],
+          ["x-kitesurf-initiator", "parser"],
+          ["x-kitesurf-allow-cross-origin", "1"],
+          ["x-kitesurf-image-cors", "no-cors"],
+        ];
+        const response = this.outbound
+          ? await this.outbound({ url, method: "GET", headers, body: null })
+          : await fetch(url, { headers });
+        if (!response || response.ok === false) {
+          try {
+            await response?.body?.cancel?.();
+          } catch {}
+          this.dispatchLoadEventForNode(nodeId, "error");
+          changed = true;
+          continue;
+        }
+        const contentType = response.headers?.get?.("content-type") || "application/octet-stream";
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        this.wasm.preload(url, response.status || 200, contentType, bytes);
+        this.preloaded.add(url);
+        loaded.push(nodeId);
+        changed = true;
+      } catch {
+        this.dispatchLoadEventForNode(nodeId, "error");
+        changed = true;
+      }
+    }
+    if (changed) {
+      try {
+        this.ksCall("__ks.recordScene", {});
+      } catch {}
+      for (const nodeId of loaded) this.dispatchLoadEventForNode(nodeId, "load");
+    }
+    return changed;
   }
 
   async navigate(html, url, opts) {
@@ -1512,17 +1858,53 @@ class RetainedPageScriptSession extends RpcTarget {
       } catch {}
     }
     this.preloaded.clear();
+    this.pendingPreloads = [];
+    this.imageStates.clear();
+    this.pageLoaded = false;
     if (/^https?:/i.test(docUrl)) {
       this.wasm.preload(docUrl, 200, "text/html; charset=utf-8", enc.encode(htmlText));
     }
-    const subs = scanSubresources(htmlText, docUrl);
-    await Promise.all(subs.map((sub) => this.preloadSubresource(sub)));
+    const effectiveHtml = await this.prepareModuleScripts(htmlText, docUrl);
+    const subs = scanSubresources(effectiveHtml, docUrl);
+    const critical = [];
+    const deferred = [];
+    for (const sub of subs) {
+      const task = this.preloadSubresource(sub);
+      if (sub.kind === "Script") critical.push(task);
+      else deferred.push(task);
+    }
+    await Promise.all(critical);
+    if (deferred.length > 0) {
+      await Promise.race([
+        Promise.allSettled(deferred),
+        new Promise((resolve) => setTimeout(resolve, 500)),
+      ]);
+    }
+    this.pendingPreloads = deferred;
     this.bufferingNavs = true;
     this.bufferedSameDocNavs = [];
     this.detachedFrames.clear();
     this.pendingDocumentReopened = false;
-    const metrics = this.wasm.loadPage(docUrl, htmlText, !this.scriptExecutionDisabled, true);
-    await this.flushHostEvents({ pumpAsync: false });
+    const metrics = this.wasm.loadPage(
+      docUrl,
+      effectiveHtml,
+      !this.scriptExecutionDisabled,
+      true,
+    );
+    this.pageLoaded = true;
+    this.wasm.cdp("Runtime.evaluate", {
+      expression:
+        `(function(){try{var ev;try{ev=new PageTransitionEvent("pageshow",{persisted:false});}` +
+        `catch(e){ev=new Event("pageshow");}window.dispatchEvent(ev);}catch(e){}})()`,
+      returnByValue: true,
+      awaitPromise: false,
+    });
+    this.initialNavigateFlush = true;
+    try {
+      await this.flushHostEvents({ pumpAsync: false });
+    } finally {
+      this.initialNavigateFlush = false;
+    }
     this.resetDateClock();
     this.resetPerformanceClock();
     this.bufferingNavs = false;
@@ -1563,6 +1945,18 @@ class RetainedPageScriptSession extends RpcTarget {
   }
 
   async awaitLoad() {
+    const pending = this.pendingPreloads || [];
+    if (pending.length > 0) {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise((resolve) => setTimeout(resolve, 10_000)),
+      ]);
+      this.pendingPreloads = [];
+      try {
+        this.ksCall("__ks.recordScene", {});
+      } catch {}
+    }
+    await this.loadPendingImages();
     await this.flushHostEvents({ pumpAsync: false });
     return { ...this.drainReply(), exceptions: this.pendingExceptions.splice(0), phases: {} };
   }
@@ -1596,14 +1990,15 @@ class RetainedPageScriptSession extends RpcTarget {
     return { ok: true };
   }
 
-  dispatchLoadEventForNode(nodeId) {
+  dispatchLoadEventForNode(nodeId, eventType = "load") {
     if (typeof nodeId !== "number" || nodeId <= 0) return;
     try {
       const resolved = this.wasm.cdp("DOM.resolveNode", { nodeId });
       const objectId = resolved?.result?.object?.objectId;
       if (typeof objectId !== "string" || !objectId) return;
+      const type = eventType === "error" ? "error" : "load";
       this.wasm.cdp("Runtime.callFunctionOn", {
-        functionDeclaration: "function () { this.dispatchEvent(new Event('load')); }",
+        functionDeclaration: `function () { this.dispatchEvent(new Event('${type}')); }`,
         objectId,
         returnByValue: true,
         awaitPromise: false,
@@ -1887,15 +2282,16 @@ class RetainedPageScriptSession extends RpcTarget {
       if (attached.resp?.error) {
         return destroyed(attached.resp.error.message || CONTEXT_DESTROYED_MESSAGE);
       }
-      const deadline = Date.now() + 15_000;
+      const deadline = Date.now() + 25_000;
       let state = "pending";
       while (true) {
-        const tick = await this.withLock(() => {
+        const tick = await this.withLock(async () => {
           const gone = checkGone();
           if (gone) return { gone };
           if (!this.frameAlive(frameId)) {
             return { gone: destroyed(CONTEXT_DESTROYED_MESSAGE) };
           }
+          await this.loadPendingImages();
           const resp = this.wasm.cdp("Runtime.evaluate", {
             expression: readState,
             returnByValue: true,

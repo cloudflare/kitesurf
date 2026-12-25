@@ -57,6 +57,10 @@ pub struct WavePage {
     pub dom_ops: u64,
     /// True once the current page has parsed or created any `<iframe>` element.
     pub has_any_iframe: bool,
+    /// Iframe element ids parsed with the current document's initial HTML.
+    pub(crate) initial_iframes: rustc_hash::FxHashSet<u32>,
+    /// Last timeline time in seconds passed to Stylo `resolve_styles_at`.
+    pub animation_time_s: f64,
 }
 
 fn contains_iframe_tag(html: &str) -> bool {
@@ -90,6 +94,8 @@ impl WavePage {
             last_ksc0_ops: 0,
             dom_ops: 0,
             has_any_iframe: false,
+            initial_iframes: rustc_hash::FxHashSet::default(),
+            animation_time_s: 0.0,
         }
     }
 
@@ -103,7 +109,18 @@ impl WavePage {
         self.selector_cache.clear();
         self.layout = LayoutEngine::new();
         self.layout_dirty = true;
+        self.animation_time_s = 0.0;
         self.has_any_iframe = contains_iframe_tag(html);
+        let root = self.doc.root();
+        self.initial_iframes = self
+            .get_elements_by_tag_name(root, "iframe")
+            .into_iter()
+            .map(|node| node.raw())
+            .collect();
+    }
+
+    pub(crate) fn is_initial_iframe(&self, raw: u32) -> bool {
+        self.initial_iframes.contains(&raw)
     }
 
     pub fn add_stylesheet(&mut self, css: &str) {
@@ -119,7 +136,7 @@ impl WavePage {
         {
             return;
         }
-        self.doc.resolve_styles();
+        self.doc.resolve_styles_at(self.animation_time_s);
         self.layout
             .layout_document_incremental(&mut self.doc, &mut self.text);
         self.layout_dirty = false;
@@ -1179,9 +1196,18 @@ impl WaveGeometry for WavePage {
 
     fn element_from_point(&mut self, x: f32, y: f32) -> Option<NodeId> {
         self.ensure_layout();
-        self.layout
-            .hit_test(PhysicalPoint { x, y })
-            .and_then(|h| h.node_id)
+        let hit = self.layout.hit_test(PhysicalPoint { x, y })?;
+        let mut cur = hit.node_id;
+        while let Some(node) = cur {
+            if self.doc.is_element(node) {
+                return Some(node);
+            }
+            cur = match self.parent_node(node) {
+                Some(parent) => Some(parent),
+                None => self.doc.shadow_root_data(node).map(|data| data.host),
+            };
+        }
+        None
     }
 }
 

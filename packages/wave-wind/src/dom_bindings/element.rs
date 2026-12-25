@@ -10,7 +10,7 @@ use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
-use crate::state::{install_method, make_js_array, with_state, with_state_mut};
+use crate::state::{make_js_array, with_state, with_state_mut};
 use crate::traits::{WaveDocument, WaveElement};
 
 use super::collections::{bump_dom_epoch, is_in_main_document};
@@ -18,10 +18,10 @@ use super::element_attrs::namespace_uri_for;
 use super::element_ops::element_bounding_rect;
 use super::helpers::{
     arg, attr_bool, attr_reflect_get, attr_string, element_children_of, ext_class_list,
-    ext_notify_child_list, get_prop_str, global_proto, make_plain_object,
-    make_plain_object_with_proto, next_element_sibling_of, node_children, node_list_value,
-    noop_method, prev_element_sibling_of, resolved_promise, set_attr_raw, set_internal, str_of,
-    str_value, this_node, wrap_node, wrap_opt,
+    ext_notify_child_list, get_prop_bool, get_prop_str, global_proto, make_plain_object_with_proto,
+    next_element_sibling_of, node_children, node_list_value, prev_element_sibling_of,
+    resolved_promise, set_attr_raw, set_internal, str_of, str_value, this_node, wrap_node,
+    wrap_opt,
 };
 use super::macros::{attr_string_getter, attr_string_setter};
 use super::mutation::on_subtree_connected;
@@ -387,47 +387,22 @@ pub(super) fn element_check_visibility(
 pub(super) fn element_animate(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
+    this: Value,
+    args: &[Value],
 ) -> Result<Value, JsError> {
-    let finished = resolved_promise(vm, host, Value::UNDEFINED);
-    let ready = resolved_promise(vm, host, Value::UNDEFINED);
-    let play_state = str_value(vm, "running");
-    let obj = make_plain_object(
-        vm,
-        host,
-        &[
-            ("playState", play_state),
-            ("currentTime", Value::from_i32(0)),
-            ("finished", finished),
-            ("ready", ready),
-        ],
-    );
-    if let Some(id) = obj.as_object() {
-        for method in [
-            "cancel",
-            "play",
-            "pause",
-            "finish",
-            "commitStyles",
-            "persist",
-            "addEventListener",
-            "removeEventListener",
-            "dispatchEvent",
-        ] {
-            install_method(vm, host, id, method, noop_method);
-        }
-    }
-    Ok(obj)
+    let node = this_node(vm, this)?;
+    super::document_nodes::animate_element(vm, host, node, arg(args, 0), arg(args, 1))
 }
 
 pub(super) fn element_get_animations(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
+    this: Value,
+    args: &[Value],
 ) -> Result<Value, JsError> {
-    Ok(make_js_array(vm, host, &[], None))
+    let node = this_node(vm, this)?;
+    let subtree = arg(args, 0).is_object() && get_prop_bool(vm, host, arg(args, 0), "subtree");
+    super::document_nodes::element_animations(vm, host, node, subtree)
 }
 
 pub(super) fn element_attach_shadow(

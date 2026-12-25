@@ -28,6 +28,9 @@ pub(super) fn timer_schedule(
     args: Vec<Value>,
     is_raf: bool,
 ) -> Value {
+    if is_raf {
+        tick_animations();
+    }
     let id = with_state_mut(|s| s.timers.schedule(delay, interval, callback, args, is_raf));
     Value::from_u32(id)
 }
@@ -190,6 +193,48 @@ pub(super) fn queue_microtask_native(
 /// 120 s chunk timeout) do not fire during page load.
 pub const MAX_TIMER_ADVANCE_MS: f64 = 2000.0;
 
+pub fn tick_animations() {
+    with_state_mut(|s| {
+        if s.ready_state != "complete" {
+            return;
+        }
+        let now_s = s.timers.now_ms / 1000.0;
+        if (now_s - s.page.animation_time_s).abs() < 1e-9 {
+            return;
+        }
+        s.page.animation_time_s = now_s;
+        if !s.page.doc.has_active_animations() {
+            return;
+        }
+        s.page.doc.resolve_styles_at(now_s);
+        s.page
+            .layout
+            .layout_document_incremental(&mut s.page.doc, &mut s.page.text);
+        s.page.layout_dirty = false;
+        s.page.layout_runs += 1;
+        s.page.mark_mutated();
+    });
+}
+
+fn advance_idle_clock(base_now: f64, max_advance_ms: f64) {
+    with_state_mut(|s| {
+        if s.page.doc.has_active_animations() {
+            return;
+        }
+        let horizon = base_now + MAX_TIMER_ADVANCE_MS.max(max_advance_ms);
+        let pending = s.timers.entries.iter().any(|e| {
+            !e.cancelled && !e.is_raf && e.interval_ms != Some(-1.0) && e.due_ms <= horizon
+        });
+        if !pending {
+            return;
+        }
+        let limit = base_now + max_advance_ms.max(0.0);
+        if s.timers.now_ms < limit {
+            s.timers.now_ms = limit;
+        }
+    });
+}
+
 /// Drains microtasks, flushes mutation observers, runs due timers, and reschedules intervals.
 pub fn drain_timers_and_microtasks(
     vm: &mut Vm,
@@ -198,6 +243,7 @@ pub fn drain_timers_and_microtasks(
     advance_clock: bool,
     max_advance_ms: f64,
 ) -> Result<usize, JsError> {
+    tick_animations();
     let base_now = with_state(|s| s.timers.now_ms);
     let mut steps = 0usize;
     while steps < max_steps {
@@ -224,6 +270,9 @@ pub fn drain_timers_and_microtasks(
             break;
         };
         steps += 1;
+        if entry.is_raf {
+            tick_animations();
+        }
         let is_idle = entry.interval_ms == Some(-1.0);
         if let Some(interval) = entry.interval_ms
             && interval > 0.0
@@ -263,9 +312,12 @@ pub fn drain_timers_and_microtasks(
         }
     }
     if advance_clock {
+        tick_animations();
         crate::observers::flush_layout_observers(vm, host);
         let _ = wind::builtins::promise::drain_microtasks(vm, host, 64);
         crate::observers::flush_mutation_observers(vm, host);
+        advance_idle_clock(base_now, max_advance_ms);
+        tick_animations();
     }
     Ok(steps)
 }

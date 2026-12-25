@@ -7,7 +7,7 @@
 use markup5ever::LocalName;
 use style::properties::{PropertyDeclarationId, PropertyId};
 use wave_dom::{Damage, ImageResourceState, NodeId, NodeKind, ReplacedData};
-use wave_layout::geometry::PhysicalRect;
+use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
 use wind::value::Value;
@@ -18,10 +18,11 @@ use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WavePage};
 
 use super::collections::{collection_by_class_name, collection_by_tag_name, collection_by_tag_name_ns};
 use super::dom_rect::{dict_f64, make_dom_point, make_dom_quad, point_init};
+use super::event_target::{dispatch_event_on, dispatch_simple_event};
 use super::helpers::{
-    arg, arg_f64, arg_i32, arg_str, f64_of, first_child_of, get_internal, get_prop, is_fragment,
-    node_kind, node_list_value, opt_str, parent_of, set_internal, str_of, this_node,
-    throw_dom_exception, wrap_opt,
+    arg, arg_f64, arg_i32, arg_str, f64_of, first_child_of, get_internal, get_prop, get_prop_str,
+    is_fragment, node_kind, node_list_value, opt_str, parent_of, set_internal, str_of, this_node,
+    throw_dom_exception, wrap_node, wrap_opt,
 };
 use super::mutation::{
     RelativeInsert, args_to_nodes, dom_insert_before, dom_remove_child, insert_relative,
@@ -247,6 +248,99 @@ fn sync_page_scroll(state: &mut WaveWindState) {
     state.page.layout.set_page_scroll(x, y);
 }
 
+fn computed_text(page: &mut WavePage, node: NodeId, prop: &str) -> String {
+    let Ok(id) = PropertyId::parse_enabled_for_all_content(prop) else {
+        return String::new();
+    };
+    let Some(longhand) = id.longhand_id() else {
+        return String::new();
+    };
+    page.doc
+        .with_computed_style(node, |cv| {
+            cv.computed_value_to_string(PropertyDeclarationId::Longhand(longhand))
+        })
+        .unwrap_or_default()
+}
+
+fn node_scrollable_axis(page: &mut WavePage, node: NodeId, prop: &str, hidden: bool) -> bool {
+    let value = computed_text(page, node, prop);
+    let value = value.trim();
+    matches!(value, "auto" | "scroll" | "overlay") || (hidden && value == "hidden")
+}
+
+fn node_layout_scroll(page: &mut WavePage, node: NodeId) -> Option<(f64, f64)> {
+    page.ensure_layout();
+    let frag = page
+        .layout
+        .fragments()
+        .fragments_for_node(node)
+        .first()
+        .copied()?;
+    let offset = page.layout.scroll().get(frag);
+    Some((f64::from(offset.x), f64::from(offset.y)))
+}
+
+fn set_node_layout_scroll(page: &mut WavePage, node: NodeId, x: f64, y: f64) -> bool {
+    page.ensure_layout();
+    let Some(frag) = page
+        .layout
+        .fragments()
+        .fragments_for_node(node)
+        .first()
+        .copied()
+    else {
+        return false;
+    };
+    page.layout.scroll_mut().set(
+        frag,
+        PhysicalPoint {
+            x: x as f32,
+            y: y as f32,
+        },
+    );
+    true
+}
+
+fn dispatch_document_scroll(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let doc_root = with_state(|s| s.page.document_root());
+    let target = wrap_node(vm, doc_root);
+    let event = crate::web_apis::create_event_obj(vm, host, "Event", "scroll", true, false);
+    let _ = dispatch_event_on(
+        vm,
+        host,
+        crate::events::TargetKey::Node(doc_root),
+        target,
+        event,
+    );
+}
+
+fn dispatch_element_scroll(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) {
+    let _ = dispatch_simple_event(vm, host, node, "scroll", false, false);
+}
+
+fn element_scroll_offsets(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    node: NodeId,
+) -> (f64, f64) {
+    let x = get_internal(vm, host, this, "__ks_scroll_left")
+        .map(|v| f64_of(vm, host, v))
+        .unwrap_or_else(|| {
+            with_state_mut(|s| s.page.scroll_metrics(node))
+                .map(|m| f64::from(m.scroll_left))
+                .unwrap_or(0.0)
+        });
+    let y = get_internal(vm, host, this, "__ks_scroll_top")
+        .map(|v| f64_of(vm, host, v))
+        .unwrap_or_else(|| {
+            with_state_mut(|s| s.page.scroll_metrics(node))
+                .map(|m| f64::from(m.scroll_top))
+                .unwrap_or(0.0)
+        });
+    (x, y)
+}
+
 pub(super) fn element_bounding_rect(_vm: &mut Vm, node: NodeId) -> (f32, f32, f32, f32) {
     let rect = with_state_mut(|s| {
         sync_page_scroll(s);
@@ -369,16 +463,7 @@ pub(super) fn element_scroll_top_set(
 ) -> Result<Value, JsError> {
     let value = arg_f64(vm, host, args, 0).max(0.0);
     let node = this_node(vm, this)?;
-    if matches!(node_kind(vm, node), Some(NodeKind::Document)) && !is_fragment(vm, node) {
-        let x = with_state(|s| s.scroll_x);
-        with_state_mut(|s| {
-            s.scroll_y = value;
-            s.page.layout.set_page_scroll(x as f32, value as f32);
-            s.page.mark_mutated();
-        });
-    } else {
-        set_internal(vm, host, this, "__ks_scroll_top", Value::from_number(value));
-    }
+    apply_element_scroll(vm, host, this, node, None, Some(value));
     Ok(Value::UNDEFINED)
 }
 
@@ -410,22 +495,7 @@ pub(super) fn element_scroll_left_set(
 ) -> Result<Value, JsError> {
     let value = arg_f64(vm, host, args, 0).max(0.0);
     let node = this_node(vm, this)?;
-    if matches!(node_kind(vm, node), Some(NodeKind::Document)) && !is_fragment(vm, node) {
-        let y = with_state(|s| s.scroll_y);
-        with_state_mut(|s| {
-            s.scroll_x = value;
-            s.page.layout.set_page_scroll(value as f32, y as f32);
-            s.page.mark_mutated();
-        });
-    } else {
-        set_internal(
-            vm,
-            host,
-            this,
-            "__ks_scroll_left",
-            Value::from_number(value),
-        );
-    }
+    apply_element_scroll(vm, host, this, node, Some(value), None);
     Ok(Value::UNDEFINED)
 }
 
@@ -1270,35 +1340,59 @@ pub(super) fn apply_element_scroll(
     let is_document =
         matches!(node_kind(vm, node), Some(NodeKind::Document)) && !is_fragment(vm, node);
     if is_document {
-        let (cur_x, cur_y) = with_state(|s| (s.scroll_x, s.scroll_y));
-        let x = left.unwrap_or(cur_x).max(0.0);
-        let y = top.unwrap_or(cur_y).max(0.0);
-        with_state_mut(|s| {
-            s.scroll_x = x;
-            s.scroll_y = y;
-            s.page.layout.set_page_scroll(x as f32, y as f32);
-            s.page.mark_mutated();
-        });
-    } else {
-        if let Some(x) = left {
-            set_internal(
-                vm,
-                host,
-                this,
-                "__ks_scroll_left",
-                Value::from_number(x.max(0.0)),
-            );
-        }
-        if let Some(y) = top {
-            set_internal(
-                vm,
-                host,
-                this,
-                "__ks_scroll_top",
-                Value::from_number(y.max(0.0)),
-            );
-        }
+        apply_document_scroll(vm, host, left, top);
+        return;
     }
+    let (cur_x, cur_y) = element_scroll_offsets(vm, host, this, node);
+    let x = left.map(|v| v.max(0.0));
+    let y = top.map(|v| v.max(0.0));
+    let new_x = x.unwrap_or(cur_x);
+    let new_y = y.unwrap_or(cur_y);
+    if let Some(v) = x {
+        set_internal(vm, host, this, "__ks_scroll_left", Value::from_number(v));
+    }
+    if let Some(v) = y {
+        set_internal(vm, host, this, "__ks_scroll_top", Value::from_number(v));
+    }
+    if (new_x - cur_x).abs() <= 0.001 && (new_y - cur_y).abs() <= 0.001 {
+        return;
+    }
+    let applied = with_state_mut(|s| {
+        s.page.ensure_layout();
+        let x_ok = node_scrollable_axis(&mut s.page, node, "overflow-x", true);
+        let y_ok = node_scrollable_axis(&mut s.page, node, "overflow-y", true);
+        if !x_ok && !y_ok {
+            return false;
+        }
+        let (old_x, old_y) = node_layout_scroll(&mut s.page, node).unwrap_or((0.0, 0.0));
+        let target_x = if x_ok { new_x } else { old_x };
+        let target_y = if y_ok { new_y } else { old_y };
+        set_node_layout_scroll(&mut s.page, node, target_x, target_y)
+    });
+    if applied {
+        dispatch_element_scroll(vm, host, node);
+    }
+}
+
+fn apply_document_scroll(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    left: Option<f64>,
+    top: Option<f64>,
+) {
+    let (cur_x, cur_y) = with_state(|s| (s.scroll_x, s.scroll_y));
+    let x = left.unwrap_or(cur_x).max(0.0);
+    let y = top.unwrap_or(cur_y).max(0.0);
+    if (x - cur_x).abs() <= 0.001 && (y - cur_y).abs() <= 0.001 {
+        return;
+    }
+    with_state_mut(|s| {
+        s.scroll_x = x;
+        s.scroll_y = y;
+        s.page.layout.set_page_scroll(x as f32, y as f32);
+        s.page.mark_mutated();
+    });
+    dispatch_document_scroll(vm, host);
 }
 
 pub(super) fn scroll_coords_from_args(
@@ -1364,13 +1458,7 @@ pub(super) fn element_scroll_by(
     let (cur_x, cur_y) = if is_document {
         with_state(|s| (s.scroll_x, s.scroll_y))
     } else {
-        let x = get_internal(vm, host, this, "__ks_scroll_left")
-            .map(|v| f64_of(vm, host, v))
-            .unwrap_or(0.0);
-        let y = get_internal(vm, host, this, "__ks_scroll_top")
-            .map(|v| f64_of(vm, host, v))
-            .unwrap_or(0.0);
-        (x, y)
+        element_scroll_offsets(vm, host, this, node)
     };
     let left = dx.map(|d| (cur_x + d).max(0.0));
     let top = dy.map(|d| (cur_y + d).max(0.0));
@@ -1390,25 +1478,126 @@ fn scroll_limits(page: &mut WavePage, viewport_w: f64, viewport_h: f64) -> (f64,
     }
 }
 
-fn scroll_axis(current: f64, start: f64, size: f64, viewport: f64, max: f64) -> f64 {
-    let mut target = current;
-    if start < target {
-        target = start;
-    } else if start + size > target + viewport {
-        target = start + size - viewport;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollAlign {
+    Start,
+    End,
+    Center,
+    Nearest,
+}
+
+impl ScrollAlign {
+    fn parse(value: &str, default: Self) -> Self {
+        match value.trim() {
+            "start" => Self::Start,
+            "end" => Self::End,
+            "center" => Self::Center,
+            "nearest" => Self::Nearest,
+            _ => default,
+        }
     }
-    target.clamp(0.0, max)
+}
+
+fn align_scroll(
+    current: f64,
+    start: f64,
+    size: f64,
+    viewport: f64,
+    max: f64,
+    align: ScrollAlign,
+) -> f64 {
+    let target = match align {
+        ScrollAlign::Start => start,
+        ScrollAlign::End => start + size - viewport,
+        ScrollAlign::Center => start + size / 2.0 - viewport / 2.0,
+        ScrollAlign::Nearest => {
+            if start >= current && start + size <= current + viewport {
+                current
+            } else if start < current {
+                start
+            } else {
+                start + size - viewport
+            }
+        }
+    };
+    target.clamp(0.0, max.max(0.0))
+}
+
+fn scroll_ancestor_into_view(
+    page: &mut WavePage,
+    target: NodeId,
+    ancestor: NodeId,
+    block: ScrollAlign,
+    inline: ScrollAlign,
+) -> Option<(f64, f64)> {
+    let x_ok = node_scrollable_axis(page, ancestor, "overflow-x", false);
+    let y_ok = node_scrollable_axis(page, ancestor, "overflow-y", false);
+    if !x_ok && !y_ok {
+        return None;
+    }
+    let metrics = page.scroll_metrics(ancestor)?;
+    let container = node_client_rect(page, ancestor);
+    let rect = node_client_rect(page, target);
+    let cur_x = f64::from(metrics.scroll_left);
+    let cur_y = f64::from(metrics.scroll_top);
+    let client_w = f64::from(metrics.client_width);
+    let client_h = f64::from(metrics.client_height);
+    let max_x = (f64::from(metrics.scroll_width) - client_w).max(0.0);
+    let max_y = (f64::from(metrics.scroll_height) - client_h).max(0.0);
+    let el_x = f64::from(rect.x) - f64::from(container.x) + cur_x;
+    let el_y = f64::from(rect.y) - f64::from(container.y) + cur_y;
+    let new_x = if x_ok {
+        align_scroll(cur_x, el_x, f64::from(rect.width), client_w, max_x, inline)
+    } else {
+        cur_x
+    };
+    let new_y = if y_ok {
+        align_scroll(cur_y, el_y, f64::from(rect.height), client_h, max_y, block)
+    } else {
+        cur_y
+    };
+    if (new_x - cur_x).abs() <= 0.01 && (new_y - cur_y).abs() <= 0.01 {
+        return None;
+    }
+    set_node_layout_scroll(page, ancestor, new_x, new_y);
+    Some((new_x, new_y))
 }
 
 pub(super) fn element_scroll_into_view(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
-    _args: &[Value],
+    args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    with_state_mut(|s| {
+    let options = arg(args, 0);
+    let (block, inline) = if options.is_object() {
+        let block_text = get_prop_str(vm, host, options, "block");
+        let inline_text = get_prop_str(vm, host, options, "inline");
+        (
+            ScrollAlign::parse(&block_text, ScrollAlign::Start),
+            ScrollAlign::parse(&inline_text, ScrollAlign::Nearest),
+        )
+    } else if options == Value::FALSE {
+        (ScrollAlign::End, ScrollAlign::Nearest)
+    } else {
+        (ScrollAlign::Start, ScrollAlign::Nearest)
+    };
+    let (changed, viewport_changed) = with_state_mut(|s| {
         sync_page_scroll(s);
+        s.page.ensure_layout();
+        let mut changed: Vec<(NodeId, f64, f64)> = Vec::new();
+        let html = s.page.document_element();
+        let mut ancestor = s.page.parent_node(node);
+        while let Some(cur) = ancestor {
+            if Some(cur) == html {
+                break;
+            }
+            if let Some((x, y)) = scroll_ancestor_into_view(&mut s.page, node, cur, block, inline) {
+                changed.push((cur, x, y));
+            }
+            ancestor = s.page.parent_node(cur);
+        }
         let rect = node_client_rect(&mut s.page, node);
         let viewport = s.page.doc.viewport();
         let viewport_w = f64::from(viewport.width);
@@ -1416,9 +1605,25 @@ pub(super) fn element_scroll_into_view(
         let (max_x, max_y) = scroll_limits(&mut s.page, viewport_w, viewport_h);
         let doc_x = f64::from(rect.x) + s.scroll_x;
         let doc_y = f64::from(rect.y) + s.scroll_y;
-        let target_x = scroll_axis(s.scroll_x, doc_x, f64::from(rect.width), viewport_w, max_x);
-        let target_y = scroll_axis(s.scroll_y, doc_y, f64::from(rect.height), viewport_h, max_y);
-        if (target_x - s.scroll_x).abs() > 0.01 || (target_y - s.scroll_y).abs() > 0.01 {
+        let target_x = align_scroll(
+            s.scroll_x,
+            doc_x,
+            f64::from(rect.width),
+            viewport_w,
+            max_x,
+            inline,
+        );
+        let target_y = align_scroll(
+            s.scroll_y,
+            doc_y,
+            f64::from(rect.height),
+            viewport_h,
+            max_y,
+            block,
+        );
+        let viewport_changed =
+            (target_x - s.scroll_x).abs() > 0.01 || (target_y - s.scroll_y).abs() > 0.01;
+        if viewport_changed {
             s.scroll_x = target_x;
             s.scroll_y = target_y;
             s.page
@@ -1426,7 +1631,17 @@ pub(super) fn element_scroll_into_view(
                 .set_page_scroll(target_x as f32, target_y as f32);
             s.page.mark_mutated();
         }
+        (changed, viewport_changed)
     });
+    for (node_id, x, y) in changed {
+        let target = wrap_node(vm, node_id);
+        set_internal(vm, host, target, "__ks_scroll_left", Value::from_number(x));
+        set_internal(vm, host, target, "__ks_scroll_top", Value::from_number(y));
+        dispatch_element_scroll(vm, host, node_id);
+    }
+    if viewport_changed {
+        dispatch_document_scroll(vm, host);
+    }
     Ok(Value::UNDEFINED)
 }
 

@@ -1710,7 +1710,18 @@ pub(super) fn cdp_runtime_evaluate(engine: &mut crate::WaveWindEngine, params: &
         }
     };
     let outcome = vm.with_rooted([value], |vm| -> CdpResult {
-        let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 2048, true, 1000.0);
+        let has_anim = crate::state::with_state_mut(|s| {
+            if !s.timers.entries.is_empty() && s.page.layout_dirty {
+                s.page.ensure_layout();
+            }
+            s.page.doc.has_active_animations()
+        });
+        let (advance, budget) = if has_anim {
+            (false, 0.0)
+        } else {
+            (true, 1000.0)
+        };
+        let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 2048, advance, budget);
         match settle_await(vm, &mut host, value, await_promise) {
             Ok(result) => {
                 let remote = format_remote_object(vm, &mut host, result, return_by_value);
@@ -1777,7 +1788,18 @@ pub(super) fn cdp_runtime_call_function_on(
             Err(err) => return Ok(exception_from_error(vm, &err)),
         };
         vm.root_temp(result);
-        let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 2048, true, 1000.0);
+        let has_anim = crate::state::with_state_mut(|s| {
+            if !s.timers.entries.is_empty() && s.page.layout_dirty {
+                s.page.ensure_layout();
+            }
+            s.page.doc.has_active_animations()
+        });
+        let (advance, budget) = if has_anim {
+            (false, 0.0)
+        } else {
+            (true, 1000.0)
+        };
+        let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 2048, advance, budget);
         match settle_await(vm, &mut host, result, await_promise) {
             Ok(value) => {
                 let remote = format_remote_object(vm, &mut host, value, return_by_value);

@@ -15,8 +15,8 @@ use crate::traits::WaveDocument;
 
 use super::helpers::{
     arg, arg_string, get_global_prop, get_prop_bool, get_prop_named, global_object_id,
-    global_object_value, registry_get, set_prop_named, str_value, to_bool, value_to_number,
-    value_to_string, viewport_size,
+    global_object_value, new_object_with_proto, registry_get, set_prop_named, str_value, to_bool,
+    value_to_number, value_to_string, viewport_size,
 };
 use super::event_init::create_event_obj;
 use super::event_dispatch::{dispatch_event_override, dispatch_window_event_value};
@@ -364,6 +364,18 @@ pub(super) fn window_prompt(
     Ok(Value::NULL)
 }
 
+fn popup_close(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if this.is_object() {
+        let _ = set_prop_named(vm, host, this, "closed", Value::TRUE);
+    }
+    Ok(Value::UNDEFINED)
+}
+
 pub(super) fn window_open(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -375,10 +387,23 @@ pub(super) fn window_open(
     } else {
         arg_string(vm, host, args, 0)?
     };
-    if with_state(|s| s.resolve_url(&url)).is_none() {
+    let Some(resolved) = with_state(|s| s.resolve_url(&url)).map(|u| u.to_string()) else {
         return Err(throw_dom_exception(vm, host, "SyntaxError", "Invalid URL"));
-    }
-    Ok(Value::NULL)
+    };
+    let popup = new_object_with_proto(vm, None);
+    install_data(vm, host, popup, "closed", Value::FALSE, true, true, true);
+    let opener = global_object_value(vm);
+    install_data(vm, host, popup, "opener", opener, true, true, true);
+    let location = new_object_with_proto(vm, None);
+    let href = str_value(vm, &resolved);
+    install_data(vm, host, location, "href", href, true, true, true);
+    let location_val = Value::from_object(location);
+    install_data(vm, host, popup, "location", location_val, true, true, true);
+    install_method(vm, host, popup, "close", popup_close);
+    install_method(vm, host, popup, "focus", window_noop);
+    install_method(vm, host, popup, "blur", window_noop);
+    install_method(vm, host, popup, "postMessage", window_noop);
+    Ok(Value::from_object(popup))
 }
 
 macro_rules! window_on_handler_pair {

@@ -1020,8 +1020,10 @@ fn cdp_pump_timers(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResu
     let state = Rc::clone(&engine.state);
     let mut host = WaveWindHost::new(Rc::clone(&state));
     let _guard = StateGuard::enter(&state);
+    crate::web_apis::tick_animations();
     let vm = &mut engine.realm.vm;
     let fired = fire_due_timers(vm, &mut host, 64);
+    crate::web_apis::tick_animations();
     let next_timer = next_timer_json(&state.borrow());
     Ok(json_obj(vec![
         ("fired", Json::Number(fired as f64)),

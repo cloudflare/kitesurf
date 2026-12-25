@@ -23,11 +23,9 @@ use crate::state::{StateGuard, WaveWindHost};
 use crate::traits::{WaveDocument, WaveElement, WaveNode, WavePage};
 
 use super::dispatch::{opt_bool, opt_str, require_str};
-use super::json::{CdpError, CdpResult, Json, json_obj, json_quote};
+use super::json::{CdpError, CdpResult, Json, json_obj};
 use super::runtime::{cdp_runtime_call_function_on, cdp_runtime_evaluate};
 
-const FRAME_DOC_GLOBAL: &str = "_ksFrameDocument";
-const FRAME_WIN_GLOBAL: &str = "_ksFrameWindow";
 const EMPTY_DOC_QUIRKS: &str = "<html><head></head><body></body></html>";
 const EMPTY_DOC_STANDARDS: &str = "<!doctype html><html><head></head><body></body></html>";
 
@@ -54,6 +52,7 @@ pub(crate) struct AttachedFrameEvent {
     pub(crate) sandbox: Option<String>,
     pub(crate) srcdoc: Option<String>,
     pub(crate) document_url: String,
+    pub(crate) from_document: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +77,7 @@ impl FrameLifecycleEvent {
                     ("name", Json::String(event.name.clone())),
                     ("id", Json::String(event.id.clone())),
                     ("documentUrl", Json::String(event.document_url.clone())),
+                    ("fromDocument", Json::Bool(event.from_document)),
                 ];
                 if let Some(loading) = &event.loading {
                     fields.push(("loading", Json::String(loading.clone())));
@@ -214,6 +214,8 @@ fn emit_frame_attached(
     let loading = attr_string(page, node, "loading");
     let sandbox = attr_string(page, node, "sandbox");
     let srcdoc = attr_string(page, node, "srcdoc");
+    let from_document =
+        page.is_initial_iframe(raw) && page.doc.containing_shadow_root_id(node).is_none();
     let event = FrameLifecycleEvent::Attached(Box::new(AttachedFrameEvent {
         frame_id,
         parent_frame_id: "main".to_owned(),
@@ -225,6 +227,7 @@ fn emit_frame_attached(
         sandbox,
         srcdoc,
         document_url: base_url.to_string(),
+        from_document,
     }));
     FRAME_EVENTS.with(|cell| cell.borrow_mut().push(event));
 }
@@ -619,22 +622,6 @@ fn make_frame_window(vm: &mut Vm, host: &mut WaveWindHost, doc_val: Value) -> Va
     window
 }
 
-fn set_frame_globals(engine: &mut crate::WaveWindEngine, doc_val: Value, win_val: Value) {
-    let vm = &mut engine.realm.vm;
-    let doc_atom = vm.intern(FRAME_DOC_GLOBAL);
-    let win_atom = vm.intern(FRAME_WIN_GLOBAL);
-    vm.declare_global(doc_atom, doc_val, true);
-    vm.declare_global(win_atom, win_val, true);
-}
-
-fn clear_frame_globals(engine: &mut crate::WaveWindEngine) {
-    let vm = &mut engine.realm.vm;
-    let doc_atom = vm.intern(FRAME_DOC_GLOBAL);
-    let win_atom = vm.intern(FRAME_WIN_GLOBAL);
-    vm.remove_binding(doc_atom);
-    vm.remove_binding(win_atom);
-}
-
 fn save_page_globals(
     engine: &mut crate::WaveWindEngine,
 ) -> (Option<GlobalBinding>, Option<GlobalBinding>) {
@@ -670,18 +657,19 @@ pub(super) fn cdp_evaluate_in_frame(
     let await_promise = opt_bool(params, "awaitPromise").unwrap_or(false);
     let doc_node = resolve_frame_doc(engine, &frame_id)?;
     let (doc_val, win_val) = frame_values(engine, doc_node)?;
-    set_frame_globals(engine, doc_val, win_val);
-    let wrapper = format!(
-        "(function(){{ with ({{ document: {FRAME_DOC_GLOBAL}, window: {FRAME_WIN_GLOBAL} }}) {{ return eval({}); }} }})()",
-        json_quote(expression)
-    );
+    let saved = save_page_globals(engine);
+    let vm = &mut engine.realm.vm;
+    let doc_atom = vm.intern("document");
+    let win_atom = vm.intern("window");
+    vm.declare_global(doc_atom, doc_val, true);
+    vm.declare_global(win_atom, win_val, true);
     let inner = json_obj(vec![
-        ("expression", Json::String(wrapper)),
+        ("expression", Json::String(expression.to_owned())),
         ("returnByValue", Json::Bool(return_by_value)),
         ("awaitPromise", Json::Bool(await_promise)),
     ]);
     let result = cdp_runtime_evaluate(engine, &inner);
-    clear_frame_globals(engine);
+    restore_page_globals(engine, saved);
     result
 }
 

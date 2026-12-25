@@ -9,7 +9,7 @@ use std::rc::Rc;
 use markup5ever::LocalName;
 use style::properties::{PropertyDeclarationId, PropertyId};
 use wave_dom::{NodeId, Viewport};
-use wave_layout::geometry::PhysicalRect;
+use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wind::vm::Vm;
 
 use crate::events::TargetKey;
@@ -1001,13 +1001,102 @@ fn scroll_limits(page: &mut WavePage, viewport_w: f64, viewport_h: f64) -> (f64,
 }
 
 fn scroll_axis(current: f64, start: f64, size: f64, viewport: f64, max: f64) -> f64 {
-    let mut target = current;
-    if start < target {
-        target = start;
-    } else if start + size > target + viewport {
-        target = start + size - viewport;
+    let target = if start >= current && start + size <= current + viewport {
+        current
+    } else if start < current {
+        start
+    } else {
+        start + size - viewport
+    };
+    target.clamp(0.0, max.max(0.0))
+}
+
+fn node_scrollable_axis(page: &mut WavePage, node: NodeId, prop: &str) -> bool {
+    page.doc
+        .with_computed_style(node, |cv| {
+            let value = computed_value_for_cv(cv, prop);
+            matches!(value.trim(), "auto" | "scroll" | "overlay")
+        })
+        .unwrap_or(false)
+}
+
+fn set_node_layout_scroll(page: &mut WavePage, node: NodeId, x: f64, y: f64) -> bool {
+    page.ensure_layout();
+    let Some(frag) = page
+        .layout
+        .fragments()
+        .fragments_for_node(node)
+        .first()
+        .copied()
+    else {
+        return false;
+    };
+    page.layout.scroll_mut().set(
+        frag,
+        PhysicalPoint {
+            x: x as f32,
+            y: y as f32,
+        },
+    );
+    true
+}
+
+fn cdp_scroll_ancestor(
+    page: &mut WavePage,
+    target: NodeId,
+    ancestor: NodeId,
+) -> Option<(f64, f64)> {
+    let x_ok = node_scrollable_axis(page, ancestor, "overflow-x");
+    let y_ok = node_scrollable_axis(page, ancestor, "overflow-y");
+    if !x_ok && !y_ok {
+        return None;
     }
-    target.clamp(0.0, max)
+    let metrics = page.scroll_metrics(ancestor)?;
+    let container = client_rect_for_node(page, ancestor);
+    let rect = client_rect_for_node(page, target);
+    let cur_x = f64::from(metrics.scroll_left);
+    let cur_y = f64::from(metrics.scroll_top);
+    let client_w = f64::from(metrics.client_width);
+    let client_h = f64::from(metrics.client_height);
+    let max_x = (f64::from(metrics.scroll_width) - client_w).max(0.0);
+    let max_y = (f64::from(metrics.scroll_height) - client_h).max(0.0);
+    let el_x = f64::from(rect.x) - f64::from(container.x) + cur_x;
+    let el_y = f64::from(rect.y) - f64::from(container.y) + cur_y;
+    let new_x = if x_ok {
+        scroll_axis(cur_x, el_x, f64::from(rect.width), client_w, max_x)
+    } else {
+        cur_x
+    };
+    let new_y = if y_ok {
+        scroll_axis(cur_y, el_y, f64::from(rect.height), client_h, max_y)
+    } else {
+        cur_y
+    };
+    if (new_x - cur_x).abs() <= 0.01 && (new_y - cur_y).abs() <= 0.01 {
+        return None;
+    }
+    set_node_layout_scroll(page, ancestor, new_x, new_y);
+    Some((new_x, new_y))
+}
+
+fn dispatch_doc_scroll(vm: &mut Vm, host: &mut WaveWindHost) {
+    let doc_root = host.state.borrow().page.document_root();
+    let target = host.state.borrow_mut().wrap_node(vm, doc_root);
+    let event = crate::web_apis::create_event_obj(vm, host, "Event", "scroll", true, false);
+    let _ =
+        crate::dom_bindings::dispatch_event_on(vm, host, TargetKey::Node(doc_root), target, event);
+}
+
+fn dispatch_node_scroll(vm: &mut Vm, host: &mut WaveWindHost, node: NodeId, x: f64, y: f64) {
+    let target = host.state.borrow_mut().wrap_node(vm, node);
+    let left = vm.intern("__ks_scroll_left");
+    let left_value = wind::value::Value::from_number(x);
+    let _ = wind::vm::set_property(vm, host, target, left, left_value, false);
+    let top = vm.intern("__ks_scroll_top");
+    let top_value = wind::value::Value::from_number(y);
+    let _ = wind::vm::set_property(vm, host, target, top, top_value, false);
+    let event = crate::web_apis::create_event_obj(vm, host, "Event", "scroll", false, false);
+    let _ = crate::dom_bindings::dispatch_event_on(vm, host, TargetKey::Node(node), target, event);
 }
 
 pub(super) fn cdp_dom_scroll_into_view_if_needed(
@@ -1015,40 +1104,67 @@ pub(super) fn cdp_dom_scroll_into_view_if_needed(
     params: &Json,
 ) -> CdpResult {
     let node = resolve_target_node(engine, params)?;
-    let mut state = engine.state.borrow_mut();
-    sync_page_scroll(&mut state);
-    let page = &mut state.page;
-    let rect = client_rect_for_node(page, node);
-    let viewport = page.doc.viewport();
-    let viewport_w = f64::from(viewport.width);
-    let viewport_h = f64::from(viewport.height);
-    let (max_x, max_y) = scroll_limits(page, viewport_w, viewport_h);
-    let doc_x = f64::from(rect.x) + state.scroll_x;
-    let doc_y = f64::from(rect.y) + state.scroll_y;
-    let target_x = scroll_axis(
-        state.scroll_x,
-        doc_x,
-        f64::from(rect.width),
-        viewport_w,
-        max_x,
-    );
-    let target_y = scroll_axis(
-        state.scroll_y,
-        doc_y,
-        f64::from(rect.height),
-        viewport_h,
-        max_y,
-    );
-    let scrolled =
-        (target_x - state.scroll_x).abs() > 0.01 || (target_y - state.scroll_y).abs() > 0.01;
+    let (changed, viewport_changed) = {
+        let mut state = engine.state.borrow_mut();
+        sync_page_scroll(&mut state);
+        state.page.ensure_layout();
+        let mut changed: Vec<(NodeId, f64, f64)> = Vec::new();
+        let html = state.page.document_element();
+        let mut ancestor = state.page.parent_node(node);
+        while let Some(cur) = ancestor {
+            if Some(cur) == html {
+                break;
+            }
+            if let Some((x, y)) = cdp_scroll_ancestor(&mut state.page, node, cur) {
+                changed.push((cur, x, y));
+            }
+            ancestor = state.page.parent_node(cur);
+        }
+        let rect = client_rect_for_node(&mut state.page, node);
+        let viewport = state.page.doc.viewport();
+        let viewport_w = f64::from(viewport.width);
+        let viewport_h = f64::from(viewport.height);
+        let (max_x, max_y) = scroll_limits(&mut state.page, viewport_w, viewport_h);
+        let doc_x = f64::from(rect.x) + state.scroll_x;
+        let doc_y = f64::from(rect.y) + state.scroll_y;
+        let target_x = scroll_axis(
+            state.scroll_x,
+            doc_x,
+            f64::from(rect.width),
+            viewport_w,
+            max_x,
+        );
+        let target_y = scroll_axis(
+            state.scroll_y,
+            doc_y,
+            f64::from(rect.height),
+            viewport_h,
+            max_y,
+        );
+        let viewport_changed =
+            (target_x - state.scroll_x).abs() > 0.01 || (target_y - state.scroll_y).abs() > 0.01;
+        if viewport_changed {
+            state.scroll_x = target_x;
+            state.scroll_y = target_y;
+            state
+                .page
+                .layout
+                .set_page_scroll(target_x as f32, target_y as f32);
+            state.page.mark_mutated();
+        }
+        (changed, viewport_changed)
+    };
+    let scrolled = viewport_changed || !changed.is_empty();
     if scrolled {
-        state.scroll_x = target_x;
-        state.scroll_y = target_y;
-        state
-            .page
-            .layout
-            .set_page_scroll(target_x as f32, target_y as f32);
-        state.page.mark_mutated();
+        let mut host = WaveWindHost::new(Rc::clone(&engine.state));
+        let _guard = StateGuard::enter(&engine.state);
+        let vm = &mut engine.realm.vm;
+        if viewport_changed {
+            dispatch_doc_scroll(vm, &mut host);
+        }
+        for (node_id, x, y) in changed {
+            dispatch_node_scroll(vm, &mut host, node_id, x, y);
+        }
     }
     Ok(json_obj(vec![("scrolled", Json::Bool(scrolled))]))
 }
