@@ -401,15 +401,32 @@ impl AtomTable {
     pub fn intern(&mut self, s: &str) -> Atom {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::Intern);
-        let bytes = s.as_bytes();
-        if let Some(atom) = self.static_atom(bytes) {
+        if let Some(atom) = self.static_atom(s.as_bytes()) {
             return atom;
         }
+        self.intern_slow(s)
+    }
+
+    #[inline(never)]
+    fn intern_slow(&mut self, s: &str) -> Atom {
+        let bytes = s.as_bytes();
         let hash = hash_bytes(bytes);
         match self.find_hashed(hash, bytes) {
             Some(atom) => atom,
             None => self.add(hash, s),
         }
+    }
+
+    /// Fast-paths 0- and 1-byte ASCII identifiers inline at hot parser sites,
+    /// delegating multi-byte names to out-of-line `intern_slow`.
+    #[inline(always)]
+    pub(crate) fn intern_ident(&mut self, s: &str) -> Atom {
+        #[cfg(test)]
+        crate::counters::count(crate::counters::Event::Intern);
+        if let Some(atom) = self.static_atom(s.as_bytes()) {
+            return atom;
+        }
+        self.intern_slow(s)
     }
 
     /// Returns `known` in O(1) when the table was initialized with `KNOWN_NAMES`,

@@ -146,6 +146,7 @@ enum CachedOutcome {
     Hit(Value, ShapeHint),
     Closed,
     Continue,
+    ContinueExtended(u8, ShapeId, usize),
     Rewind,
 }
 
@@ -453,6 +454,14 @@ impl<'a> JsLitParser<'a> {
                 Ok(CachedOutcome::Hit(value, hint)) => return Some((value, hint)),
                 Ok(CachedOutcome::Closed) => return self.finish_object(base),
                 Ok(CachedOutcome::Continue) => return self.parse_object_rest(depth, base),
+                Ok(CachedOutcome::ContinueExtended(parent_slot, parent_shape, _prefix_len)) => {
+                    let (value, next, had_dup) = self.parse_object_rest_tracked(depth, base)?;
+                    if !had_dup && next.slot != NO_HINT && next.shape != parent_shape {
+                        self.shape_cache
+                            .set_extended_hint(parent_slot, parent_shape, next);
+                    }
+                    return Some((value, next));
+                }
                 Ok(CachedOutcome::Rewind) => {}
                 Err(()) => return None,
             }
@@ -481,6 +490,115 @@ impl<'a> JsLitParser<'a> {
         for (atom, value) in atoms.iter().zip(vals).take(end_idx) {
             self.entries.push((*atom, *value));
         }
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn try_cached_tail(
+        &mut self,
+        depth: usize,
+        ext_slot: u8,
+        ext_shape: ShapeId,
+        start_idx: usize,
+        vals: &mut [Value; MAX_CACHED_PROPS],
+    ) -> Result<Option<Value>, ()> {
+        let Some((ext_count, ext_class, has_proto)) =
+            self.shape_cache.header_meta(ext_slot, ext_shape)
+        else {
+            return Ok(None);
+        };
+        if has_proto || ext_count <= start_idx {
+            return Ok(None);
+        }
+        for idx in start_idx..ext_count {
+            self.skip().ok_or(())?;
+            let matched = self
+                .shape_cache
+                .match_js_key_at(ext_slot, ext_shape, idx, self.bytes, self.pos);
+            match matched {
+                KeyMatch::Colon(after) => self.pos = after,
+                KeyMatch::KeyOnly(after) => {
+                    self.pos = after;
+                    self.skip().ok_or(())?;
+                    if self.peek() != Some(b':') {
+                        return Ok(None);
+                    }
+                    self.pos += 1;
+                }
+                KeyMatch::Miss => return Ok(None),
+            }
+            self.skip().ok_or(())?;
+            let value = if self.peek() == Some(b'{') {
+                let child = self.shape_cache.child_hint(ext_slot, ext_shape, idx);
+                let (value, next) = self.parse_object_hint(depth + 1, child).ok_or(())?;
+                if next.slot != NO_HINT && (next.slot != child.slot || next.shape != child.shape) {
+                    self.shape_cache
+                        .set_child_hint(ext_slot, ext_shape, idx, next);
+                }
+                value
+            } else if self.peek() == Some(b'[') {
+                let child = self.shape_cache.child_hint(ext_slot, ext_shape, idx);
+                let (value, next) = self.parse_array_hint(depth + 1, child).ok_or(())?;
+                if next.slot != NO_HINT && (next.slot != child.slot || next.shape != child.shape) {
+                    self.shape_cache
+                        .set_child_hint(ext_slot, ext_shape, idx, next);
+                }
+                value
+            } else {
+                self.parse_value(depth).ok_or(())?
+            };
+            self.root_value(value);
+            vals[idx] = value;
+            self.skip().ok_or(())?;
+            match self.peek().ok_or(())? {
+                b',' => {
+                    self.pos += 1;
+                    self.skip().ok_or(())?;
+                    if idx + 1 == ext_count {
+                        if self.peek() == Some(b'}') {
+                            self.pos += 1;
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                }
+                b'}' => {
+                    self.pos += 1;
+                    if idx + 1 != ext_count {
+                        return Ok(None);
+                    }
+                }
+                _ => return Err(()),
+            }
+        }
+        let mut header = ObjHeader::new(ObjectKind::Ordinary);
+        header.shape = ext_shape;
+        header.proto = self.proto_obj;
+        let id = self.heap.alloc_object_inline_array(ext_class, header, vals);
+        self.root_value(Value::from_object(id));
+        Ok(Some(Value::from_object(id)))
+    }
+
+    fn handle_extra_keys(
+        &mut self,
+        depth: usize,
+        slot_idx: u8,
+        expected: ShapeId,
+        count: usize,
+        vals: &mut [Value; MAX_CACHED_PROPS],
+    ) -> Result<CachedOutcome, ()> {
+        let ext_pos = self.pos;
+        let ext = self.shape_cache.extended_hint(slot_idx, expected);
+        if ext.slot != NO_HINT {
+            if let Some(value) = self.try_cached_tail(depth, ext.slot, ext.shape, count, vals)? {
+                return Ok(CachedOutcome::Hit(
+                    value,
+                    ShapeHint::new(ext.shape, ext.slot),
+                ));
+            }
+            self.pos = ext_pos;
+        }
+        self.flush_cached_prefix(expected, count, count, vals);
+        Ok(CachedOutcome::ContinueExtended(slot_idx, expected, count))
     }
 
     #[allow(clippy::needless_range_loop)]
@@ -555,8 +673,8 @@ impl<'a> JsLitParser<'a> {
                         if self.peek() == Some(b'}') {
                             self.pos += 1;
                         } else {
-                            self.flush_cached_prefix(expected, count, count, &vals);
-                            return Ok(CachedOutcome::Continue);
+                            return self
+                                .handle_extra_keys(depth, slot_idx, expected, count, &mut vals);
                         }
                     }
                 }
@@ -597,6 +715,16 @@ impl<'a> JsLitParser<'a> {
     }
 
     fn parse_object_rest(&mut self, depth: usize, base: usize) -> Option<(Value, ShapeHint)> {
+        self.parse_object_rest_tracked(depth, base)
+            .map(|(value, hint, _)| (value, hint))
+    }
+
+    fn parse_object_rest_tracked(
+        &mut self,
+        depth: usize,
+        base: usize,
+    ) -> Option<(Value, ShapeHint, bool)> {
+        let mut had_dup = false;
         loop {
             let key = self.parse_key()?;
             if key == b"__proto__" {
@@ -611,7 +739,11 @@ impl<'a> JsLitParser<'a> {
             let val = self.parse_value(depth)?;
             self.root_value(val);
             let atom = self.atoms.enter(key).0;
+            let before = self.entries.len();
             self.insert_entry(base, atom, val)?;
+            if self.entries.len() == before {
+                had_dup = true;
+            }
             self.skip()?;
             match self.peek()? {
                 b',' => {
@@ -629,7 +761,8 @@ impl<'a> JsLitParser<'a> {
                 _ => return None,
             }
         }
-        self.finish_object(base)
+        let (value, hint) = self.finish_object(base)?;
+        Some((value, hint, had_dup))
     }
 
     fn finish_object(&mut self, base: usize) -> Option<(Value, ShapeHint)> {

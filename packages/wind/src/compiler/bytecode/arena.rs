@@ -15,7 +15,7 @@ use super::{
 use super::source_text::is_function_text;
 use crate::atom::Atom;
 use crate::compiler::buffers::BufferPool;
-use crate::compiler::emit::{CompilerScratch, FuncCtx, ScratchSlot, Tables};
+use crate::compiler::emit::{CompilerScratch, FuncCtx, ScratchSlot};
 use crate::compiler::lazy_store::LazyStore;
 use crate::error::Span;
 use crate::gc::ReachedCode;
@@ -76,12 +76,12 @@ impl ChunkArena {
 
     pub(crate) fn take_compiler_scratch(
         &mut self,
-    ) -> (Vec<FuncCtx>, BufferPool, Vec<Tables>, Vec<bool>) {
+    ) -> (Vec<FuncCtx>, BufferPool, Vec<FuncCtx>, Vec<bool>) {
         if let Some(scratch) = self.scratch.0.as_deref_mut() {
             return (
                 core::mem::take(&mut scratch.funcs),
                 core::mem::take(&mut scratch.buffers),
-                core::mem::take(&mut scratch.spare_tables),
+                core::mem::take(&mut scratch.spare_funcs),
                 core::mem::take(&mut scratch.scratch_jump),
             );
         }
@@ -92,16 +92,16 @@ impl ChunkArena {
         &mut self,
         mut funcs: Vec<FuncCtx>,
         mut buffers: BufferPool,
-        mut spare_tables: Vec<Tables>,
+        mut spare_funcs: Vec<FuncCtx>,
         mut scratch_jump: Vec<bool>,
     ) {
         if funcs.capacity() > 8 {
             funcs = Vec::new();
         }
         buffers.trim_for_reuse();
-        spare_tables.truncate(2);
-        if spare_tables.capacity() > 4 {
-            spare_tables = Vec::new();
+        spare_funcs.truncate(2);
+        if spare_funcs.capacity() > 4 {
+            spare_funcs = Vec::new();
         }
         scratch_jump.clear();
         if scratch_jump.capacity() > 4096 {
@@ -110,7 +110,7 @@ impl ChunkArena {
         let scratch: &mut CompilerScratch = self.scratch.0.get_or_insert_with(Default::default);
         scratch.funcs = funcs;
         scratch.buffers = buffers;
-        scratch.spare_tables = spare_tables;
+        scratch.spare_funcs = spare_funcs;
         scratch.scratch_jump = scratch_jump;
     }
 

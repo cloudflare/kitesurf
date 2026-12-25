@@ -106,6 +106,10 @@ fn literal_eval_fast_path_skips_compilation_for_direct_indirect_and_script() {
             "var s = \"[{ path: '/', view: 'a' }, { path: '/b', view: 'b', exact: true }, { path: '/c' }, { path: '/d', other: 9 }]\"; JSON.stringify(runIndirect(s)) + '|' + JSON.stringify(runIndirect(s))",
             "[{\"path\":\"/\",\"view\":\"a\"},{\"path\":\"/b\",\"view\":\"b\",\"exact\":true},{\"path\":\"/c\"},{\"path\":\"/d\",\"other\":9}]|[{\"path\":\"/\",\"view\":\"a\"},{\"path\":\"/b\",\"view\":\"b\",\"exact\":true},{\"path\":\"/c\"},{\"path\":\"/d\",\"other\":9}]",
         ),
+        (
+            "var s = \"[{ path: '/', view: 'a' }, { path: '/b', view: 'b', exact: true }, { path: '/c', view: 'c', other: 1 }, { path: '/d', view: 'd', path: '/e' }]\"; JSON.stringify(runIndirect(s)) + '|' + JSON.stringify(runIndirect(s)) + '|' + JSON.stringify(runIndirect(s))",
+            "[{\"path\":\"/\",\"view\":\"a\"},{\"path\":\"/b\",\"view\":\"b\",\"exact\":true},{\"path\":\"/c\",\"view\":\"c\",\"other\":1},{\"path\":\"/e\",\"view\":\"d\"}]|[{\"path\":\"/\",\"view\":\"a\"},{\"path\":\"/b\",\"view\":\"b\",\"exact\":true},{\"path\":\"/c\",\"view\":\"c\",\"other\":1},{\"path\":\"/e\",\"view\":\"d\"}]|[{\"path\":\"/\",\"view\":\"a\"},{\"path\":\"/b\",\"view\":\"b\",\"exact\":true},{\"path\":\"/c\",\"view\":\"c\",\"other\":1},{\"path\":\"/e\",\"view\":\"d\"}]",
+        ),
     ];
     for (script, expected) in cases {
         let before = engine.realm().vm.chunks.compiled_count();

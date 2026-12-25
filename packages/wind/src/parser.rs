@@ -786,7 +786,7 @@ impl<'a> Parser<'a> {
     #[inline]
     pub(crate) fn intern_ident_span(&mut self, span: Span, has_escape: bool) -> PResult<Atom> {
         if !has_escape {
-            return Ok(self.atoms.intern(self.slice(span)));
+            return Ok(self.atoms.intern_ident(self.slice(span)));
         }
         self.intern_ident_escaped(span)
     }

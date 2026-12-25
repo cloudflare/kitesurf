@@ -30,7 +30,7 @@ use crate::value::{ChunkId, Value};
 mod scope_ops;
 mod shared;
 mod tables;
-pub(crate) use tables::{CompilerScratch, ScratchSlot, Tables};
+pub(crate) use tables::{CompilerScratch, ScratchSlot};
 
 /// Registers that an instruction can name. The last index stays free, because some operands use
 /// it to say that there is no register.
@@ -292,7 +292,7 @@ pub(crate) struct Compiler<'a> {
     pub const_atoms: FxHashSet<Atom>,
     pub(super) scratch_jump: Vec<bool>,
     pub(crate) buffers: BufferPool,
-    pub(super) spare_tables: Vec<Tables>,
+    pub(super) spare_funcs: Vec<FuncCtx>,
     pub(crate) pending_instance_fields: Vec<(PropKey, ExprId)>,
     pub(crate) private_scopes: Vec<Vec<(Atom, Atom)>>,
     /// Set when this source needs more registers than exist. See `spill.rs`.
@@ -330,7 +330,7 @@ impl<'a> Compiler<'a> {
         let atom_new_target = atoms.known_or_intern(Atom::NEW_TARGET, "new.target");
         let atom_eval = atoms.known_or_intern(Atom::EVAL, "eval");
         let atom_push = atoms.known_or_intern(Atom::PUSH, "push");
-        let (funcs, buffers, spare_tables, scratch_jump) = chunks.take_compiler_scratch();
+        let (funcs, buffers, spare_funcs, scratch_jump) = chunks.take_compiler_scratch();
         Self {
             arena,
             strings,
@@ -348,7 +348,7 @@ impl<'a> Compiler<'a> {
             const_atoms: FxHashSet::default(),
             scratch_jump,
             buffers,
-            spare_tables,
+            spare_funcs,
             pending_instance_fields: Vec::new(),
             private_scopes: Vec::new(),
             spill,
@@ -385,11 +385,13 @@ impl<'a> Compiler<'a> {
         name: Atom,
     ) {
         let index = self.funcs.len();
-        let mut ctx = FuncCtx::new(parent, strict, arrow, name);
+        let mut ctx = if let Some(mut ctx) = self.spare_funcs.pop() {
+            ctx.reset_for_reuse(parent, strict, name);
+            ctx
+        } else {
+            FuncCtx::new(parent, strict, arrow, name)
+        };
         self.buffers.lend(&mut ctx);
-        if let Some(tables) = self.spare_tables.pop() {
-            tables.lend(&mut ctx);
-        }
         if let Some(outer) = parent.filter(|_| arrow).map(|parent| &self.funcs[parent]) {
             ctx.class_init = outer.class_init;
             ctx.super_call = outer.super_call;
@@ -932,11 +934,16 @@ impl<'a> Compiler<'a> {
             None => 0,
         };
         let finished = self.buffers.finish(&mut f);
+        let consts = core::mem::take(&mut f.consts);
+        let chunk_atoms = core::mem::take(&mut f.chunk_atoms);
+        let upvalues = core::mem::take(&mut f.upvalues);
+        let child_chunks = core::mem::take(&mut f.child_chunks);
+        let const_arrays = core::mem::take(&mut f.const_arrays);
         let cold = ChunkBody::pack_cold(
-            f.chunk_atoms,
+            chunk_atoms,
             handlers.into_boxed_slice(),
-            f.child_chunks,
-            f.const_arrays.into_boxed_slice(),
+            child_chunks,
+            const_arrays.into_boxed_slice(),
             finished.span_index,
             body_start,
         );
@@ -948,11 +955,11 @@ impl<'a> Compiler<'a> {
             length: f.param_count,
             max_regs,
             code: finished.code,
-            consts: f.consts,
+            consts,
             ics: Box::default(),
             ic_atoms: finished.ic_atoms,
             pics: Box::default(),
-            upvalues: f.upvalues,
+            upvalues,
             spans: finished.spans,
             source_span: f.source_span,
             cold,
@@ -965,23 +972,16 @@ impl<'a> Compiler<'a> {
         verify_chunk_inner(&body)?;
         debug_assert_eq!(entry::scan_code(&body.code), Some(f.scan_bits));
         body.flags.0 |= entry::flags_from_scan(f.scan_bits);
-        if self.spare_tables.len() < 2 {
-            let tables = Tables {
-                const_map: f.const_map,
-                atom_map: f.atom_map,
-                upvalue_cache: f.upvalue_cache,
-                labels: f.labels,
-                fixups: f.fixups,
-                scopes: f.scopes,
-            };
-            if tables.is_worth_keeping() {
-                if self.spare_tables.capacity() == 0 {
-                    self.spare_tables.reserve_exact(2);
-                }
-                self.spare_tables.push(tables);
+        let parent = f.parent;
+        let text_span = f.text_span;
+        if self.spare_funcs.len() < 2 && f.is_worth_keeping() {
+            f.clear_for_reuse();
+            if self.spare_funcs.capacity() == 0 {
+                self.spare_funcs.reserve_exact(2);
             }
+            self.spare_funcs.push(f);
         }
-        self.cur = f.parent.unwrap_or(0);
-        Ok(self.chunks.push_with_text(body, f.text_span))
+        self.cur = parent.unwrap_or(0);
+        Ok(self.chunks.push_with_text(body, text_span))
     }
 }

@@ -39,6 +39,7 @@ pub(super) struct CachedShape {
     pub(super) class: SlabClass,
     pub(super) count: u8,
     pub(super) has_proto: bool,
+    extended: ShapeHint,
     ident_mask: u8,
     pub(super) first_atom: Atom,
     offsets: [(u8, u8); MAX_CACHED_PROPS],
@@ -72,6 +73,24 @@ impl ShapeCache {
             entry.class,
             entry.has_proto,
         ))
+    }
+
+    #[inline]
+    pub(crate) fn extended_hint(&self, slot_idx: u8, expected: ShapeId) -> ShapeHint {
+        self.slots
+            .get(usize::from(slot_idx))
+            .and_then(|slot| slot.as_ref())
+            .filter(|entry| entry.shape == expected && entry.shape.is_dynamic())
+            .map_or(ShapeHint::NONE, |entry| entry.extended)
+    }
+
+    pub(crate) fn set_extended_hint(&mut self, slot_idx: u8, expected: ShapeId, hint: ShapeHint) {
+        if let Some(Some(entry)) = self.slots.get_mut(usize::from(slot_idx))
+            && entry.shape == expected
+            && entry.shape.is_dynamic()
+        {
+            entry.extended = hint;
+        }
     }
 
     #[inline]
@@ -269,6 +288,7 @@ impl ShapeCache {
             class,
             count: count as u8,
             has_proto: false,
+            extended: ShapeHint::NONE,
             ident_mask: 0,
             first_atom: first,
             offsets: [(0, 0); MAX_CACHED_PROPS],
