@@ -475,7 +475,7 @@ mod tests {
                 format!("<div id='container' style='width:400px'>{items}</div>")
             }
             CaseKind::AnonymousFlex => {
-                let parts = repeat(20, |i| format!("item {i}")).join("<!-- -->");
+                let parts = (0..20).map(|i| format!("item {i}")).collect::<Vec<_>>().join("<!-- -->");
                 format!(
                     "<div id='container' style='display:flex;flex-wrap:wrap;width:400px'>\
                      {parts}</div>"

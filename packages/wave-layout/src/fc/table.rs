@@ -3532,35 +3532,9 @@ mod tests {
     fn table_row_and_group_fragments_carry_style_effects() {
         let mut tree = BoxTree::new();
         let table = add(&mut tree, None, BoxKind::Table, BoxStyle { width: LengthPctAuto::Px(100.0), ..BoxStyle::default() });
-        let rare = std::sync::Arc::new(crate::style_extract::RareBoxStyle {
-            transform: Some([1.0, 0.0, 0.0, 1.0, 4.0, 0.0]),
-            transform_perspective: None,
-            block_align: None,
-            transform_origin_pct: [0.5, 0.5],
-            content_text: None,
-            content_pieces: Box::new([]),
-            content_none: false,
-            content_image: false,
-            align_content_unsafe: false,
-            align_self_unsafe: false,
-            justify_self_unsafe: false,
-            grid: None,
-            column_count: 0,
-            column_width: None,
-            column_height: None,
-            column_fill: Default::default(),
-            column_wrap: Default::default(),
-            column_span: Default::default(),
-            text_overflow_ellipsis: false,
-            clone_decoration: false,
-            contain_intrinsic_width: None,
-            contain_intrinsic_height: None,
-            contain_intrinsic_width_auto: false,
-            contain_intrinsic_height_auto: false,
-            keeps_auto_min: [false; 2],
-            hides_baselines: false,
-            anchor: None,
-        });
+        let mut rare_style = crate::style_extract::RareBoxStyle::default();
+        rare_style.transform = Some([1.0, 0.0, 0.0, 1.0, 4.0, 0.0]);
+        let rare = std::sync::Arc::new(rare_style);
         let group = add(&mut tree, Some(table), BoxKind::TableRowGroup, BoxStyle {
                 ..BoxStyle::default()
             }.with_rare_field(|rare| {

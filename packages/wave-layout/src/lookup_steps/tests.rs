@@ -370,7 +370,7 @@ fn sticky_boxes_far_from_the_screen_cost_a_frame_no_offset() {
         assert!(tree.has_evicted(), "{name}: there is nothing to look for");
         let fragments = count_fragments(tree);
         let steps = during(|| {
-            page.engine.collect_reshape_candidates();
+            page.engine.visit_frames(|_, _, _| true);
         });
         assert_eq!(steps, fragments, "{name}: one step for each fragment");
     }
