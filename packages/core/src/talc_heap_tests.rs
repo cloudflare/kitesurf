@@ -703,13 +703,13 @@ fn top_block_gap_overflow_claims_above_and_reclaims_old_top() {
     fill(reuse, reuse_layout.size(), 214);
     let eight = layout(8 * 1024 * 1024, 8);
     let a3 = alloc.realloc(a2, six, eight.size());
-    assert!(!a3.is_null() && a3 != a2 && (a3 as usize) > (a2 as usize));
+    assert!(!a3.is_null() && (a3 as usize) >= (a2 as usize));
     check(a3, six.size(), 211);
     check(big, big_layout.size(), 213);
     check(reuse, reuse_layout.size(), 214);
     fill(a3, eight.size(), 211);
     let fallbacks = memory_stats().3;
-    let after_layout = layout(768 * 1024, 8);
+    let after_layout = layout(512 * 1024, 8);
     let after = alloc.alloc(after_layout);
     assert!(
         !after.is_null()
@@ -1235,7 +1235,7 @@ fn low_gap_tripwire_signals_and_refills_without_pinning() {
 }
 
 #[test]
-fn low_gap_unpins_small_top_above_small_hi_span() {
+fn small_top_stays_put_when_idle_and_unpins_when_growing_above_small_hi_span() {
     let mut alloc = TestAlloc::new(MockPages::new());
     let one = layout(1024 * 1024, 8);
     let a = alloc.alloc(one);
@@ -1253,16 +1253,22 @@ fn low_gap_unpins_small_top_above_small_hi_span() {
     let fill_hole = alloc.alloc(one);
     assert!(!fill_hole.is_null() && (fill_hole as usize) < (anchor as usize));
     fill(fill_hole, one.size(), 249);
-    let _ = wind::heap::take_low_gap();
+    let temp_layout = layout(512 * 1024, 8);
+    let temp = alloc.alloc(temp_layout);
+    assert!(!temp.is_null() && !alloc.heap.0.oom_handler.4.at_end);
     let pin_layout = layout(512 * 1024, 8);
     let pin = alloc.alloc(pin_layout);
     assert!(!pin.is_null());
-    assert!(!alloc.heap.0.oom_handler.4.at_end);
-    assert!(wind::heap::take_low_gap());
     fill(pin, pin_layout.size(), 254);
+    alloc.dealloc(temp, temp_layout);
+    assert!(!alloc.heap.0.oom_handler.4.at_end);
     wind::heap::set_room_request(0, 0, 1);
     let two_m16 = layout(two.size() - 16, 8);
-    let a1 = alloc.realloc(a_top, two, two_m16.size());
+    let a_idle = alloc.realloc(a_top, two, two_m16.size());
+    assert_eq!(a_idle, a_top);
+    assert!(!alloc.heap.0.oom_handler.4.at_end);
+    let grown = layout(two.size() + 256 * 1024, 8);
+    let a1 = alloc.realloc(a_idle, two_m16, grown.size());
     assert!(!a1.is_null());
     assert!((a1 as usize) >= (pin as usize) + pin_layout.size());
     assert!(alloc.heap.0.oom_handler.4.at_end);
@@ -1273,7 +1279,7 @@ fn low_gap_unpins_small_top_above_small_hi_span() {
     check(anchor, anchor_layout.size(), 250);
     check(fill_hole, one.size(), 249);
     alloc.dealloc(pin, pin_layout);
-    alloc.dealloc(a1, two_m16);
+    alloc.dealloc(a1, grown);
     alloc.dealloc(fill_hole, one);
     alloc.dealloc(anchor, anchor_layout);
     wind::heap::clear_cell_table_hint();

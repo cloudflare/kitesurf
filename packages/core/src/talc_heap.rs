@@ -254,9 +254,6 @@ impl<P: PageSource> HeapOom<P> {
         };
         let oom = &mut talc.oom_handler;
         oom.1 = next_heap;
-        if !top.base.is_null() && !top.at_end && !large {
-            wind::heap::note_low_gap();
-        }
         oom.3 |= large;
         Ok(())
     }
@@ -306,9 +303,6 @@ impl<P: PageSource> HeapOom<P> {
         oom.1 = hi_span;
         oom.4.at_end = false;
         oom.3 |= large;
-        if !large {
-            wind::heap::note_low_gap();
-        }
         Ok(())
     }
 }
@@ -807,16 +801,12 @@ impl<P: PageSource> TalcHeap<P> {
         // Reclaiming or trimming it is safe while the top block stays in place.
         let low_gap = req_ptr == 0 && req_old == 0 && req_new == 1;
         if !self.0.oom_handler.4.at_end && !unsafe { self.try_reclaim_hi_span() } {
-            let hi = self.0.oom_handler.1.get_base_acme();
-            let hi_small = hi.is_some_and(|(b, e)| (e as usize) - (b as usize) <= UNPIN_MAX_HI);
-            let unpin = low_gap && hi_small && old_layout.size() <= UNPIN_MAX_TOP;
-            if unpin || new_size > old_layout.size() {
-                // SAFETY: the top block is live below a non-empty secondary span.
-                // Moving it above the span restores `at_end` and avoids a larger move later.
-                return unsafe { self.grow_top_fallback(old_layout, new_size, unpin) };
-            }
             if new_size < old_layout.size() {
                 self.0.oom_handler.4.size = new_size;
+            } else if new_size > old_layout.size() {
+                // SAFETY: the top block is live below a secondary span and `new_size` is larger.
+                // Growing it above that span keeps the table on top of linear memory.
+                return unsafe { self.grow_top_fallback(old_layout, new_size) };
             }
             return ptr;
         }
@@ -894,7 +884,7 @@ impl<P: PageSource> TalcHeap<P> {
         } else {
             // SAFETY: the top block lies below a secondary span and `new_size` is larger.
             // Moving it above that span keeps the table on top of linear memory.
-            unsafe { self.grow_top_fallback(old_layout, new_size, false) }
+            unsafe { self.grow_top_fallback(old_layout, new_size) }
         }
     }
     // SAFETY: `ptr` is the live top block base and `new_size` is smaller than its size.
@@ -933,12 +923,7 @@ impl<P: PageSource> TalcHeap<P> {
     }
     // SAFETY: the top block is live below a secondary span and `new_size` is larger.
     // On success the block's bytes are copied before the old region returns to talc.
-    unsafe fn grow_top_fallback(
-        &mut self,
-        old_layout: Layout,
-        new_size: usize,
-        force_move: bool,
-    ) -> *mut u8 {
+    unsafe fn grow_top_fallback(&mut self, old_layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: the secondary span is live and its bottom allocations may have been freed.
         // Trimming or reclaiming it lets the table grow in place again when possible.
         if unsafe { self.try_reclaim_hi_span() } {
@@ -948,8 +933,11 @@ impl<P: PageSource> TalcHeap<P> {
         }
         let old_top = self.0.oom_handler.4;
         let heap = self.0.oom_handler.1;
-        let hi_base = heap.get_base_acme().map(|(base, _)| base as usize);
-        let fits = !force_move
+        let hi_bounds = heap.get_base_acme();
+        let hi_base = hi_bounds.map(|(base, _)| base as usize);
+        let unpin = old_layout.size() <= UNPIN_MAX_TOP
+            && hi_bounds.is_some_and(|(b, e)| (e as usize) - (b as usize) <= UNPIN_MAX_HI);
+        let fits = !unpin
             && (old_top.base as usize)
                 .checked_add(new_size)
                 .zip(hi_base)
@@ -967,9 +955,9 @@ impl<P: PageSource> TalcHeap<P> {
             return null_mut();
         };
         let align = old_layout.align().max(WORD_SIZE);
+        let gap = if unpin { gap_target(new_size) } else { 0 };
         // SAFETY: `hi_acme` is the end of the truncated secondary span and `new_size` is valid.
-        // Early un-pins keep `gap_target` below `new_base`; late fallbacks add no gap.
-        let gap = if force_move { gap_target(new_size) } else { 0 };
+        // Small-table fallbacks keep `gap_target` below `new_base`; large ones add no gap.
         let Some((new_base, new_end)) =
             (unsafe { self.reserve_top_above(hi_acme as usize, align, new_size, gap) })
         else {
