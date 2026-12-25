@@ -706,3 +706,46 @@ fn lazy_indirect_eval_source_is_preparsed() {
         .collect();
     assert!(names.contains(&"captured"));
 }
+
+#[test]
+fn top_level_with_direct_eval_vars_and_functions_search_with_scope() {
+    let pad = "/* pad */ ".repeat(600);
+    let shadowed = format!(
+        "var obj = {{ x: 2, y: 20 }};\n\
+         var f1;\n\
+         with (obj) {{\n\
+         f1 = eval('var x = 1; function y() {{ {pad} return 99; }} \
+         function read() {{ {pad} \
+         return [x, typeof y, obj.x].join(\",\"); }} read');\n\
+         }}\n\
+         obj.x = 5;\n\
+         [f1(), typeof x, typeof y, y()].join('|')"
+    );
+    let unshadowed = format!(
+        "var obj2 = {{ other: 1 }};\n\
+         var f2;\n\
+         with (obj2) {{\n\
+         f2 = eval('var z = 7; function readZ() {{ {pad} return z; }} readZ');\n\
+         }}\n\
+         [f2(), z, 'z' in obj2].join('|')"
+    );
+    for lazy in [false, true] {
+        let mut engine = if lazy {
+            lazy_engine()
+        } else {
+            let mut engine = crate::Engine::new().expect("engine");
+            engine.realm_mut().vm.lazy_enabled = false;
+            engine
+        };
+        assert_eq!(
+            engine.eval_script(&shadowed).expect("shadowed with eval"),
+            "5,number,5|undefined|function|99"
+        );
+        assert_eq!(
+            engine
+                .eval_script(&unshadowed)
+                .expect("unshadowed with eval"),
+            "7|7|false"
+        );
+    }
+}
