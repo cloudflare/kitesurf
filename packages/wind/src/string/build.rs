@@ -600,6 +600,48 @@ impl StringArena {
         self.alloc_with_ascii(StringKind::Ascii(text), true)
     }
 
+    /// Allocates an inline ASCII string from two SWAR `u64` words without a stack buffer copy.
+    /// Short ASCII strings hold no child refs, skipping `has_children` and `payload_bytes`.
+    #[inline(never)]
+    pub(crate) fn alloc_short_words(&mut self, w0: u64, w1: u64, len: u8) -> StringId {
+        if len == 0 {
+            return StringId::EMPTY;
+        }
+        if len == 1 {
+            return StringId(u32::from(w0 as u8) + 1);
+        }
+        let r0 = w0.to_le_bytes();
+        let r1 = w1.to_le_bytes();
+        let bytes = [
+            r0[0], r0[1], r0[2], r0[3], r0[4], r0[5], r0[6], r0[7], r1[0], r1[1], r1[2], r1[3],
+            r1[4], r1[5],
+        ];
+        let kind = StringKind::Ascii(AsciiText::from_short_ascii(bytes, len));
+        let has_fallback = self.unswept.is_some();
+        let unswept = &mut self.unswept;
+        let raw = self.dynamic.alloc_with_fallback(
+            super::JsStringData {
+                hash: 0,
+                kind,
+                traits: super::key::Traits::new(true),
+            },
+            usize::from(len),
+            has_fallback,
+            |dynamic| {
+                if let Some(sweep) = unswept.as_deref_mut() {
+                    dynamic.make_room(sweep, drop);
+                }
+            },
+        );
+        if self.compound.contains(raw) {
+            self.note_compound(raw, false);
+        }
+        if self.dynamic.has_grown() {
+            self.call_limit = 0;
+        }
+        Self::id_from_raw(raw)
+    }
+
     /// Takes ownership of an ASCII `Vec<u8>` longer than `SHORT` without rescanning `is_ascii`.
     /// Converts directly to `Storage::Long` so longer case-map and replace results avoid copies.
     pub(crate) fn adopt_ascii(&mut self, bytes: Vec<u8>) -> StringId {

@@ -6,7 +6,7 @@ use crate::atom::Atom;
 use crate::builtins::date::cache as date_cache;
 use crate::builtins::regexp;
 use crate::builtins::symbol::SYMBOL_TO_STRING_TAG;
-use crate::builtins::{date_math, math_ops, number_ops, string_ops};
+use crate::builtins::{date_math, math_ops, number_ops};
 use crate::heap::{FLAG_ERROR, FLAG_TRACE, ObjHeader, ObjectKind};
 use crate::host::HostHooks;
 use crate::string::{BUFFER_PARENT, StringArena, StringKind, Text};
@@ -17,25 +17,64 @@ use crate::vm::Vm;
 
 use super::{Native, Shortcut, number};
 
+#[inline(always)]
+fn case_swar_mask(word: u64, lo: u8, hi_plus_one: u8) -> u64 {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let ge_lo = (word | HIGH).wrapping_sub(u64::from(lo) * ONES);
+    let ge_hi = (word | HIGH).wrapping_sub(u64::from(hi_plus_one) * ONES);
+    ge_lo & !ge_hi & HIGH
+}
+
+/// Maps short inline ASCII strings in two SWAR `u64` words without `StringArena::text`,
+/// byte loops, or stack-buffer copies; all other kinds fall back to full Unicode casing.
 #[inline(never)]
 pub(super) fn string_case(vm: &mut Vm, this: Value, to_upper: bool) -> Value {
     let Some(id) = this.as_string() else {
         return Value::EMPTY;
     };
-    let Some(Text::Latin1(bytes)) = vm.heap.strings.text(id) else {
+    if !id.is_gc_managed() {
+        if id.0 == 0 {
+            return this;
+        }
+        if !vm.try_charge_work(1) {
+            return Value::EMPTY;
+        }
+        let b = (id.0 - 1) as u8;
+        let mapped = if to_upper {
+            b.to_ascii_uppercase()
+        } else {
+            b.to_ascii_lowercase()
+        };
+        return Value::from_string(StringId(u32::from(mapped) + 1));
+    }
+    let Some(data) = vm.heap.strings.get(id) else {
         return Value::EMPTY;
     };
-    let Some(mapped) = string_ops::case_ascii_short(bytes, to_upper) else {
+    let StringKind::Ascii(text) = &data.kind else {
         return Value::EMPTY;
     };
-    if vm.charge_work(bytes.len() as u64).is_err() {
+    let Some((w0, w1, len)) = text.short_words() else {
+        return Value::EMPTY;
+    };
+    if !vm.try_charge_work(u32::from(len)) {
         return Value::EMPTY;
     }
-    let result = match mapped {
-        None => id,
-        Some((buf, len)) => vm.heap.strings.alloc_short_ascii(buf, len),
+    let (lo, hi_plus_one) = if to_upper {
+        (b'a', b'z' + 1)
+    } else {
+        (b'A', b'Z' + 1)
     };
-    Value::from_string(result)
+    let m0 = case_swar_mask(w0, lo, hi_plus_one);
+    let m1 = case_swar_mask(w1, lo, hi_plus_one);
+    if (m0 | m1) == 0 {
+        return this;
+    }
+    let out = vm
+        .heap
+        .strings
+        .alloc_short_words(w0 ^ (m0 >> 2), w1 ^ (m1 >> 2), len);
+    Value::from_string(out)
 }
 /// Flat text is read in place. Everything else, such as a rope that has to be joined first,
 /// takes the way that knows all kinds of strings.

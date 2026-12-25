@@ -676,6 +676,27 @@ impl Vm {
         Ok(())
     }
 
+    /// Charges `units` of native work inline without building a `JsError`.
+    /// Returns `false` on fuel exhaustion without mutating `fuel` or `work_remainder`.
+    #[inline(always)]
+    pub(crate) fn try_charge_work(&mut self, units: u32) -> bool {
+        if units == 0 || self.fuel == u64::MAX {
+            return true;
+        }
+        let total = self.work_remainder.wrapping_add(u64::from(units));
+        let steps = total / NATIVE_WORK_PER_STEP;
+        if steps != 0 {
+            if self.fuel <= steps {
+                return false;
+            }
+            self.fuel -= steps;
+        } else if self.fuel == 0 {
+            return false;
+        }
+        self.work_remainder = total & (NATIVE_WORK_PER_STEP - 1);
+        true
+    }
+
     /// Spends one full step of back-edge fuel without touching `work_remainder`.
     /// Promise jobs always pay `NATIVE_WORK_PER_STEP`, which leaves the remainder invariant.
     #[inline(always)]
