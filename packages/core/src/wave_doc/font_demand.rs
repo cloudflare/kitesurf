@@ -4,23 +4,111 @@
 
 //! Which declared font faces the rendered text of the document needs.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use std::hash::{Hash, Hasher};
+
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use servo_arc::Arc as ServoArc;
 use style::properties::style_structs::Font;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
+use style::values::computed::font::SingleFontFamily;
+use style::values::computed::{Content, ContentItem, FontStyle as StyloFontStyle};
+use wave_dom::element::ElementData;
 use wave_dom::{Document, NodeId, NodeKind, BOX_PSEUDOS};
 use wave_layout::marker_chars::MarkerChars;
-use wave_layout::style_extract::{extract_box_style, is_display_none, BoxStyle, DisplayMode};
+use wave_layout::style_extract::{extract_box_style, is_display_none, BoxStyle};
 use wave_text::fonts::FontStyle;
 
-use super::{font_demand, pseudo_content_text, FontDemand, WaveDoc};
+use super::{font_demand, FontDemand, WaveDoc};
 
 /// The node or one of its ancestors has `display: none`.
 const NO_BOX: u8 = 1;
 /// The node or one of its ancestors is an element whose text is never shown, such as `<script>`.
 const NO_TEXT: u8 = 1 << 1;
 const KNOWN: u8 = 1 << 7;
+
+/// A set of characters with a byte fast path for ASCII, which is nearly all of a page.
+#[derive(Default)]
+pub(super) struct CharSet {
+    ascii: [u64; 2],
+    other: FxHashSet<char>,
+}
+
+impl CharSet {
+    pub(super) fn insert(&mut self, ch: char) -> bool {
+        let code = ch as u32;
+        if code < 128 {
+            let word = (code >> 6) as usize;
+            let bit = 1u64 << (code & 63);
+            let is_new = self.ascii[word] & bit == 0;
+            self.ascii[word] |= bit;
+            is_new
+        } else {
+            self.other.insert(ch)
+        }
+    }
+
+    fn contains(&self, ch: char) -> bool {
+        let code = ch as u32;
+        if code < 128 {
+            self.ascii[(code >> 6) as usize] & (1u64 << (code & 63)) != 0
+        } else {
+            self.other.contains(&ch)
+        }
+    }
+
+    pub(super) fn extend_str(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            let byte = bytes[at];
+            if byte < 128 {
+                let word = (byte >> 6) as usize;
+                self.ascii[word] |= 1u64 << (byte & 63);
+                at += 1;
+            } else {
+                let Some(ch) = text[at..].chars().next() else {
+                    break;
+                };
+                self.other.insert(ch);
+                at += ch.len_utf8();
+            }
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.ascii == [0, 0] && self.other.is_empty()
+    }
+
+    pub(super) fn is_subset(&self, other: &Self) -> bool {
+        (self.ascii[0] & !other.ascii[0]) == 0
+            && (self.ascii[1] & !other.ascii[1]) == 0
+            && self.other.iter().all(|ch| other.contains(*ch))
+    }
+
+    pub(super) fn extend(&mut self, other: Self) {
+        self.ascii[0] |= other.ascii[0];
+        self.ascii[1] |= other.ascii[1];
+        self.other.extend(other.other);
+    }
+
+    pub(super) fn to_text(&self) -> String {
+        let mut text = String::new();
+        for (word, &bits) in self.ascii.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let bit = bits.trailing_zeros();
+                bits &= bits - 1;
+                let code = (word * 64 + bit as usize) as u8;
+                text.push(char::from(code));
+            }
+        }
+        for &ch in &self.other {
+            text.push(ch);
+        }
+        text
+    }
+}
 
 /// What hides each node, found once per node however deep the tree is.
 #[derive(Default)]
@@ -55,17 +143,22 @@ impl Hidden {
 }
 
 fn hidden_by_itself(dom: &Document, id: NodeId) -> u8 {
-    let no_box = dom.with_computed_style(id, is_display_none) == Some(true);
-    let no_text = !shows_text(dom, id);
+    let Some(el) = dom.element(id) else {
+        return 0;
+    };
+    let no_box = el
+        .stylo_data
+        .borrow()
+        .styles
+        .get_primary()
+        .is_some_and(|style| is_display_none(style));
+    let no_text = !shows_text_element(el);
     (if no_box { NO_BOX } else { 0 }) | (if no_text { NO_TEXT } else { 0 })
 }
 
 /// The look over the page skips the text in these, even where a page displays them. To count it as
 /// asked for would hide it when it shows up elsewhere.
-pub(super) fn shows_text(dom: &Document, id: NodeId) -> bool {
-    let Some(el) = dom.element(id) else {
-        return true;
-    };
+pub(super) fn shows_text_element(el: &ElementData) -> bool {
     !(el.ns.is_html()
         && matches!(
             &*el.local_name,
@@ -73,20 +166,63 @@ pub(super) fn shows_text(dom: &Document, id: NodeId) -> bool {
         ))
 }
 
-/// The box style and text of a pseudo-element that shows anything.
-pub(super) fn pseudo_style_text(
+fn font_style_of(value: StyloFontStyle) -> FontStyle {
+    if value == StyloFontStyle::ITALIC {
+        return FontStyle::Italic;
+    }
+    let degrees = value.oblique_degrees();
+    if degrees == 0.0 {
+        FontStyle::Normal
+    } else {
+        FontStyle::Oblique(degrees)
+    }
+}
+
+/// The font demand of a computed style, without extracting its whole layout style.
+pub(super) fn font_demand_of(cv: &ComputedValues) -> Option<FontDemand> {
+    let font = cv.get_font();
+    let mut families = Vec::new();
+    let mut load_all = false;
+    for single in font.font_family.families.iter() {
+        match single {
+            SingleFontFamily::FamilyName(name) => {
+                families.push(String::from(&*name.name));
+            }
+            SingleFontFamily::Generic(_) => load_all = true,
+        }
+    }
+    if families.is_empty() {
+        return None;
+    }
+    let weight = font.font_weight.value().round().clamp(1.0, 1000.0) as u16;
+    let style = font_style_of(font.font_style);
+    Some((families, style, weight, load_all))
+}
+
+/// Add the characters a pseudo-element shows. Returns whether it shows anything.
+pub(super) fn for_pseudo_text(
     pseudo: &PseudoElement,
     style: &ComputedValues,
-) -> Option<(BoxStyle, String)> {
-    let style = extract_box_style(style);
-    if style.display == DisplayMode::None || style.content_none() {
-        return None;
+    mut on_text: impl FnMut(&str),
+) -> bool {
+    if is_display_none(style) {
+        return false;
     }
-    let text = pseudo_content_text(&style);
-    if text.is_empty() && !pseudo.is_first_letter() {
-        return None;
+    let content = style.get_content();
+    if matches!(content, Content::None) {
+        return false;
     }
-    Some((style, text))
+    let mut has_text = false;
+    if let Content::Items(items) = content {
+        let end = items.alt_start.min(items.items.len());
+        for item in &items.items[..end] {
+            if let ContentItem::String(value) = item {
+                has_text |= !value.is_empty();
+                on_text(value);
+            }
+        }
+    }
+    has_text || pseudo.is_first_letter()
 }
 
 type MarkerStyle = (
@@ -98,11 +234,24 @@ type MarkerStyle = (
 
 /// The marker style, its list item's style, and its font demand.
 pub(super) fn marker_demand(dom: &Document, id: NodeId) -> Option<MarkerStyle> {
-    let marker = dom.probe_pseudo_style(id, PseudoElement::Marker)?;
     let item = dom.primary_styles(id)?;
+    let (marker, style, demand) = marker_demand_for_item(dom, id, &item)?;
+    Some((marker, item, style, demand))
+}
+
+/// The marker style, box style and font demand of a list item that already has `item` style.
+pub(super) fn marker_demand_for_item(
+    dom: &Document,
+    id: NodeId,
+    item: &ComputedValues,
+) -> Option<(ServoArc<ComputedValues>, BoxStyle, FontDemand)> {
+    if !item.get_box().display.is_list_item() {
+        return None;
+    }
+    let marker = dom.probe_pseudo_style(id, PseudoElement::Marker)?;
     let style = extract_box_style(&marker);
     let demand = font_demand(&style)?;
-    Some((marker, item, style, demand))
+    Some((marker, style, demand))
 }
 
 /// The demands of the page in the order it first makes them, and how often it makes each.
@@ -111,11 +260,9 @@ struct Demands {
     /// By font style struct, which elements that inherit their font share. The pointers stay
     /// valid because styles do not change while demands are collected.
     by_font: FxHashMap<*const Font, Option<usize>>,
-    index: FxHashMap<FontKey, usize>,
+    by_key: FxHashMap<u64, Vec<usize>>,
     found: Vec<(FontDemand, u32)>,
 }
-
-type FontKey = (Vec<String>, (u8, u32), u16, bool);
 
 fn style_key(style: FontStyle) -> (u8, u32) {
     match style {
@@ -125,32 +272,44 @@ fn style_key(style: FontStyle) -> (u8, u32) {
     }
 }
 
+fn demand_hash(demand: &FontDemand) -> u64 {
+    let (families, style, weight, load_all) = demand;
+    let mut hasher = FxHasher::default();
+    families.hash(&mut hasher);
+    style_key(*style).hash(&mut hasher);
+    weight.hash(&mut hasher);
+    load_all.hash(&mut hasher);
+    hasher.finish()
+}
+
 impl Demands {
     fn add(&mut self, demand: Option<FontDemand>) -> Option<usize> {
         let demand = demand?;
-        let (families, style, weight, load_all) = &demand;
-        let key = (families.clone(), style_key(*style), *weight, *load_all);
-        let found = &mut self.found;
-        let index = *self.index.entry(key).or_insert_with(|| {
-            found.push((demand, 0));
-            found.len() - 1
-        });
-        self.found[index].1 += 1;
+        let hash = demand_hash(&demand);
+        if let Some(indices) = self.by_key.get(&hash) {
+            for &index in indices {
+                if self.found[index].0 == demand {
+                    self.found[index].1 += 1;
+                    return Some(index);
+                }
+            }
+        }
+        let index = self.found.len();
+        self.found.push((demand, 1));
+        self.by_key.entry(hash).or_default().push(index);
         Some(index)
     }
 
-    fn add_element(&mut self, dom: &Document, id: NodeId) {
-        dom.with_computed_style(id, |cv| {
-            let font: *const Font = cv.get_font();
-            match self.by_font.get(&font) {
-                Some(Some(index)) => self.found[*index].1 += 1,
-                Some(None) => {}
-                None => {
-                    let index = self.add(font_demand(&extract_box_style(cv)));
-                    self.by_font.insert(font, index);
-                }
+    fn add_cv(&mut self, cv: &ComputedValues) {
+        let font: *const Font = cv.get_font();
+        match self.by_font.get(&font) {
+            Some(Some(index)) => self.found[*index].1 += 1,
+            Some(None) => {}
+            None => {
+                let index = self.add(font_demand_of(cv));
+                self.by_font.insert(font, index);
             }
-        });
+        }
     }
 }
 
@@ -161,31 +320,96 @@ impl WaveDoc {
             return;
         }
         // Only which characters occur matters, not how often or where.
-        let mut active_text = FxHashSet::default();
+        let mut active_text = CharSet::default();
         let mut demands = Demands::default();
-        let mut marker_chars = MarkerChars::new(&self.dom);
-        let mut marker_demands = Vec::new();
-        let mut hidden = Hidden::default();
-        for (id, links) in self.dom.iter_nodes() {
-            if !self.dom.is_in_document(id) {
-                continue;
-            }
-            match links.kind {
-                NodeKind::Text if hidden.of(&self.dom, links.parent) == 0 => {
-                    active_text.extend(self.dom.text(id).unwrap_or_default().chars());
+        let mut marker_demands: Vec<(FontDemand, CharSet)> = Vec::new();
+        {
+            let dom = &self.dom;
+            let mut marker_chars = MarkerChars::new(dom);
+            let mut marker_scratch = FxHashSet::default();
+            let mut stack = vec![(dom.root(), 0u8)];
+            while let Some((id, inherited)) = stack.pop() {
+                let Some(links) = dom.links(id) else {
+                    continue;
+                };
+                let mut child_inherited = inherited;
+                let mut shadow = None;
+                if links.kind == NodeKind::Text {
+                    if inherited == 0 {
+                        if let Some(text) = dom.text(id) {
+                            active_text.extend_str(text);
+                        }
+                    }
+                } else if links.kind == NodeKind::Element {
+                    if let Some(element) = dom.element(id) {
+                        shadow = element.shadow_root();
+                        let data = element.stylo_data.borrow();
+                        let primary = data.styles.get_primary();
+                        let no_box = primary.is_some_and(|style| is_display_none(style));
+                        let no_text = !shows_text_element(element);
+                        let flags = inherited
+                            | (if no_box { NO_BOX } else { 0 })
+                            | (if no_text { NO_TEXT } else { 0 });
+                        child_inherited = flags;
+                        if !no_text && flags & NO_BOX == 0 {
+                            if let Some(cv) = primary {
+                                demands.add_cv(cv);
+                            }
+                            for pseudo in BOX_PSEUDOS {
+                                let Some(pseudo_style) = data.styles.pseudos.get(&pseudo) else {
+                                    continue;
+                                };
+                                if for_pseudo_text(&pseudo, pseudo_style, |value| {
+                                    active_text.extend_str(value);
+                                }) {
+                                    demands.add_cv(pseudo_style);
+                                }
+                            }
+                            if let Some(cv) = primary {
+                                if cv.get_box().display.is_list_item() {
+                                    if let Some((marker, style, demand)) =
+                                        marker_demand_for_item(dom, id, cv)
+                                    {
+                                        let index = match marker_demands
+                                            .iter()
+                                            .position(|(other, _)| *other == demand)
+                                        {
+                                            Some(index) => index,
+                                            None => {
+                                                marker_demands.push((demand, CharSet::default()));
+                                                marker_demands.len() - 1
+                                            }
+                                        };
+                                        marker_scratch.clear();
+                                        marker_chars.add(
+                                            id,
+                                            cv,
+                                            &marker,
+                                            &style,
+                                            &mut marker_scratch,
+                                        );
+                                        let chars = &mut marker_demands[index].1;
+                                        for &ch in &marker_scratch {
+                                            chars.insert(ch);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                NodeKind::Element
-                    if shows_text(&self.dom, id)
-                        && hidden.of(&self.dom, Some(id)) & NO_BOX == 0 =>
-                {
-                    demands.add_element(&self.dom, id);
-                    self.collect_pseudo_font_demands(id, &mut active_text, &mut demands);
-                    self.collect_marker_font_demand(id, &mut marker_chars, &mut marker_demands);
+                if let Some(shadow) = shadow {
+                    stack.push((shadow, 0));
                 }
-                _ => {}
+                if let Some(next) = links.next_sibling {
+                    stack.push((next, inherited));
+                }
+                if let Some(first) = links.first_child() {
+                    stack.push((first, child_inherited));
+                }
             }
         }
-        let active_text: String = active_text.into_iter().collect();
+        let active_text = active_text.to_text();
         for ((families, style, weight, load_all), count) in demands.found {
             // Asking again can reach the next family once a face of the first one is on its way,
             // so ask until nothing changes, but at most as often as the page does.
@@ -201,49 +425,8 @@ impl WaveDoc {
             if chars.is_empty() {
                 continue;
             }
-            let text: String = chars.into_iter().collect();
+            let text = chars.to_text();
             self.demand_families_in_order(&families, style, weight, &text, load_all);
         }
-    }
-
-    fn collect_pseudo_font_demands(
-        &self,
-        id: NodeId,
-        active_text: &mut FxHashSet<char>,
-        out: &mut Demands,
-    ) {
-        let Some(el) = self.dom.element(id) else {
-            return;
-        };
-        let data = el.stylo_data.borrow();
-        for pseudo in BOX_PSEUDOS {
-            let Some(cv) = data.styles.pseudos.get(&pseudo) else {
-                continue;
-            };
-            let Some((style, text)) = pseudo_style_text(&pseudo, cv) else {
-                continue;
-            };
-            active_text.extend(text.chars());
-            out.add(font_demand(&style));
-        }
-    }
-
-    /// A marker asks with its own characters, because the page's text would pick other subsets.
-    /// Markers in one font share an entry, so a long list asks once instead of once per item.
-    fn collect_marker_font_demand(
-        &self,
-        id: NodeId,
-        marker_chars: &mut MarkerChars<'_>,
-        out: &mut Vec<(FontDemand, FxHashSet<char>)>,
-    ) {
-        let Some((marker, item, style, demand)) = marker_demand(&self.dom, id) else {
-            return;
-        };
-        let known = out.iter().position(|(other, _)| *other == demand);
-        let index = known.unwrap_or_else(|| {
-            out.push((demand, FxHashSet::default()));
-            out.len() - 1
-        });
-        marker_chars.add(id, &item, &marker, &style, &mut out[index].1);
     }
 }

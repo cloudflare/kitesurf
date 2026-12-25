@@ -10,12 +10,15 @@ use style::data::ElementStyles;
 use style::properties::style_structs::Font;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
+use wave_dom::element::ElementData;
 use wave_dom::{Document, NodeId, BOX_PSEUDOS};
 use wave_layout::marker_chars::MarkerChars;
-use wave_layout::style_extract::{extract_box_style, is_display_none};
+use wave_layout::style_extract::is_display_none;
 
-use super::font_demand::{marker_demand, pseudo_style_text, shows_text, Hidden};
-use super::{count_visits, face_covers_text, font_demand, FontDemand, PendingFontFace, WaveDoc};
+use super::font_demand::{
+    for_pseudo_text, font_demand_of, marker_demand, shows_text_element, CharSet, Hidden,
+};
+use super::{count_visits, face_covers_text, FontDemand, PendingFontFace, WaveDoc};
 
 /// The fonts and characters that the page had since all of it was read. Some may be gone, so they
 /// do not tell which faces it needs, only when it can need none.
@@ -24,10 +27,10 @@ pub(super) struct FontNeeds {
     /// All of these ask for all of `chars`, as a page does not tell which text has which font.
     /// The flag is set once no face is left to start for them.
     fonts: Vec<(FontDemand, bool)>,
-    chars: FxHashSet<char>,
+    chars: CharSet,
     /// A marker only asks for its own characters.
     /// They follow from its style and the counter styles, not from its place in the list.
-    markers: Vec<(FontDemand, FxHashSet<char>, bool)>,
+    markers: Vec<(FontDemand, CharSet, bool)>,
     sheets: (u32, u32),
 }
 
@@ -91,7 +94,7 @@ impl FontNeeds {
         }
     }
 
-    fn add_marker(&mut self, font: FontDemand, chars: FxHashSet<char>) {
+    fn add_marker(&mut self, font: FontDemand, chars: CharSet) {
         let known = self.markers.iter_mut().find(|(known, ..)| *known == font);
         let Some((_, known, is_checked)) = known else {
             self.markers.push((font, chars, false));
@@ -119,6 +122,7 @@ struct Reader<'a> {
     needs: &'a mut FontNeeds,
     read_fonts: FxHashSet<*const Font>,
     marker_chars: Option<MarkerChars<'a>>,
+    marker_scratch: FxHashSet<char>,
     hidden: Hidden,
 }
 
@@ -130,35 +134,74 @@ impl<'a> Reader<'a> {
             needs,
             read_fonts: FxHashSet::default(),
             marker_chars: None,
+            marker_scratch: FxHashSet::default(),
             hidden: Hidden::default(),
         }
     }
 
     fn read_page(mut self) {
         let dom = self.dom;
-        let mut stack = vec![dom.root()];
-        while let Some(id) = stack.pop() {
+        let mut stack = vec![(dom.root(), false, false)];
+        while let Some((id, reads_text, no_text)) = stack.pop() {
             count_visits(1);
-            if dom.with_computed_style(id, is_display_none) == Some(true) {
+            let Some(element) = dom.element(id) else {
+                if dom.is_text_node(id) {
+                    if reads_text && !no_text {
+                        if let Some(text) = dom.text(id) {
+                            self.add_chars(text);
+                        }
+                    }
+                    continue;
+                }
+                for child in children(dom, id) {
+                    stack.push((child, reads_text, no_text));
+                }
+                continue;
+            };
+            let is_hidden = element
+                .stylo_data
+                .borrow()
+                .styles
+                .get_primary()
+                .is_some_and(|style| is_display_none(style));
+            if is_hidden {
                 continue;
             }
-            self.read_element(id, None);
-            stack.extend(dom.element(id).and_then(|element| element.shadow_root()));
-            stack.extend(children(dom, id));
+            let reads = self.read_element_of(id, element, None, false);
+            let child_no_text = no_text || !shows_text_element(element);
+            if let Some(shadow) = element.shadow_root() {
+                stack.push((shadow, reads, false));
+            }
+            for child in children(dom, id) {
+                stack.push((child, reads, child_no_text));
+            }
         }
+    }
+
+    fn read_element(&mut self, id: NodeId, old: Option<&ElementStyles>) {
+        let dom = self.dom;
+        let Some(element) = dom.element(id) else {
+            return;
+        };
+        self.read_element_of(id, element, old, true);
     }
 
     /// Read what the element shows now and did not show with its `old` styles. An element that had
     /// no box can hold text that was never read, because nothing in it had a style.
-    fn read_element(&mut self, id: NodeId, old: Option<&ElementStyles>) {
-        let dom = self.dom;
-        let Some(element) = dom.element(id).filter(|_| shows_text(dom, id)) else {
-            return;
-        };
+    fn read_element_of(
+        &mut self,
+        id: NodeId,
+        element: &ElementData,
+        old: Option<&ElementStyles>,
+        read_new_texts: bool,
+    ) -> bool {
+        if !shows_text_element(element) {
+            return false;
+        }
         let data = element.stylo_data.borrow();
         let is_shown = |style: &ComputedValues| !is_display_none(style);
         let Some(new) = data.styles.get_primary().filter(|style| is_shown(style)) else {
-            return;
+            return false;
         };
         let old = old.and_then(|old| Some((old, old.get_primary()?)));
         let old = old.filter(|(_, style)| is_shown(style));
@@ -174,12 +217,15 @@ impl<'a> Reader<'a> {
                 self.read_pseudo(pseudo, style);
             }
         }
-        if old.is_none_or(|(_, style)| style.get_list() != new.get_list()) {
+        if old.is_none_or(|(_, style)| style.get_list() != new.get_list())
+            && new.get_box().display.is_list_item()
+        {
             self.read_marker(id);
         }
-        if old.is_none() {
+        if read_new_texts && old.is_none() {
             self.read_texts_in(id);
         }
+        true
     }
 
     fn read_font(&mut self, style: &ComputedValues) {
@@ -187,17 +233,20 @@ impl<'a> Reader<'a> {
         if !self.read_fonts.insert(font) {
             return;
         }
-        if let Some(font) = font_demand(&extract_box_style(style)) {
+        if let Some(font) = font_demand_of(style) {
             self.needs.add_font(font);
         }
     }
 
     fn read_pseudo(&mut self, pseudo: &PseudoElement, style: &ComputedValues) {
-        let Some((style, text)) = pseudo_style_text(pseudo, style) else {
+        if !for_pseudo_text(pseudo, style, |value| self.add_chars(value)) {
             return;
-        };
-        self.add_chars(&text);
-        if let Some(font) = font_demand(&style) {
+        }
+        let font: *const Font = style.get_font();
+        if !self.read_fonts.insert(font) {
+            return;
+        }
+        if let Some(font) = font_demand_of(style) {
             self.needs.add_font(font);
         }
     }
@@ -207,11 +256,17 @@ impl<'a> Reader<'a> {
         let Some((marker, item, style, font)) = marker_demand(dom, id) else {
             return;
         };
-        let mut chars = FxHashSet::default();
+        let mut scratch = std::mem::take(&mut self.marker_scratch);
+        scratch.clear();
         let marker_chars = self
             .marker_chars
             .get_or_insert_with(|| MarkerChars::new(dom));
-        marker_chars.add(id, &item, &marker, &style, &mut chars);
+        marker_chars.add(id, &item, &marker, &style, &mut scratch);
+        let mut chars = CharSet::default();
+        for &ch in &scratch {
+            chars.insert(ch);
+        }
+        self.marker_scratch = scratch;
         self.needs.add_marker(font, chars);
     }
 
@@ -230,27 +285,43 @@ impl<'a> Reader<'a> {
 
     fn read_text(&mut self, id: NodeId) {
         let dom = self.dom;
-        let text = dom.text(id).unwrap_or_default();
+        let Some(text) = dom.text(id) else {
+            return;
+        };
         let parent = dom.links(id).and_then(|links| links.parent);
-        if !text.chars().all(|ch| self.needs.chars.contains(&ch))
-            && self.hidden.of(dom, parent) == 0
-        {
-            self.add_chars(&text);
+        if self.hidden.of(dom, parent) == 0 {
+            self.add_chars(text);
         }
     }
 
     /// Only a character that a face on hold has can start one. Most new ones are in none, such as
     /// a letter of an alphabet whose face is there already.
     fn add_chars(&mut self, text: &str) {
+        let has_pending = !self.pending.is_empty();
         let mut is_on_hold = false;
-        for ch in text.chars() {
-            if !self.needs.chars.insert(ch) {
-                continue;
+        let bytes = text.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            let byte = bytes[at];
+            let ch;
+            if byte < 128 {
+                ch = char::from(byte);
+                at += 1;
+            } else {
+                let Some(next) = text[at..].chars().next() else {
+                    break;
+                };
+                ch = next;
+                at += ch.len_utf8();
             }
-            let mut buffer = [0; 4];
-            let text = &*ch.encode_utf8(&mut buffer);
-            let mut faces = self.pending.iter();
-            is_on_hold |= faces.any(|face| face_covers_text(face.unicode_ranges.as_deref(), text));
+            if self.needs.chars.insert(ch) && has_pending {
+                let mut buffer = [0; 4];
+                let piece = &*ch.encode_utf8(&mut buffer);
+                is_on_hold |= self
+                    .pending
+                    .iter()
+                    .any(|face| face_covers_text(face.unicode_ranges.as_deref(), piece));
+            }
         }
         if is_on_hold {
             self.needs.set_fonts_checked(false);
@@ -266,12 +337,13 @@ impl WaveDoc {
         if self.pending_font_faces.is_empty() {
             return;
         }
+        let had_known = known.is_some();
         let mut needs = known.unwrap_or_else(|| FontNeeds::of_page(&self.dom));
         let on_hold = self.pending_font_faces.len();
         if self.can_start_face(&needs) {
             count_visits(self.dom.node_count());
             self.flush_needed_font_faces();
-            if self.pending_font_faces.len() == on_hold {
+            if had_known && self.pending_font_faces.len() == on_hold {
                 // What asked for the face is gone, and would ask again on every flush.
                 // The page as it is now does not.
                 needs = FontNeeds::of_page(&self.dom);
@@ -292,7 +364,7 @@ impl WaveDoc {
 
     fn can_start_face(&self, needs: &FontNeeds) -> bool {
         if needs.fonts.iter().any(|(_, is_checked)| !is_checked) {
-            let text: String = needs.chars.iter().collect();
+            let text = needs.chars.to_text();
             let starts = needs
                 .fonts
                 .iter()
@@ -302,9 +374,7 @@ impl WaveDoc {
             }
         }
         needs.markers.iter().any(|(font, chars, is_checked)| {
-            !is_checked
-                && !chars.is_empty()
-                && self.starts_face(font, &chars.iter().collect::<String>())
+            !is_checked && !chars.is_empty() && self.starts_face(font, &chars.to_text())
         })
     }
 
