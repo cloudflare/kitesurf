@@ -219,3 +219,228 @@ fn reciprocal_and_division_match_u128() {
         );
     }
 }
+
+fn limbs_with_top(rng: &mut XorShift, count: usize) -> Vec<u64> {
+    let mut limbs = random_limbs(rng, count);
+    limbs[count - 1] |= 1u64 << 63;
+    limbs
+}
+
+#[test]
+fn mul_mod_and_div_rem_1_to_80_limbs_dirty_scratch_and_gc_cache() {
+    let mut scratch = DivisionScratch::default();
+    let mut next_id = 1u32;
+    let dirty_x = BigInt::from_u64_slice(Sign::Plus, &[u64::MAX; 16]);
+    let dirty_y = BigInt::from_u64_slice(Sign::Plus, &[u64::MAX; 16]);
+    let dirty_m = BigInt::from_u64_slice(Sign::Plus, &[u64::MAX; 32]);
+    let dirty = mul_mod_fast(&mut scratch, &dirty_x, &dirty_y, &dirty_m, 0, 0, false)
+        .expect("dirty product");
+    assert_eq!(dirty, &dirty_x * &dirty_y % &dirty_m);
+    let sizes = [1usize, 2, 4, 6, 8, 9, 16, 32, 64, 80];
+    for &n in &sizes {
+        let mut rng = XorShift(0x9e37_79b9_7f4a_7c15 ^ n as u64);
+        let m_limbs = limbs_with_top(&mut rng, n);
+        let x_limbs = limbs_with_top(&mut rng, n);
+        let y_limbs = limbs_with_top(&mut rng, n);
+        let m = BigInt::from_u64_slice(Sign::Plus, &m_limbs);
+        let (m_id, y_id) = (next_id, next_id + 1);
+        next_id += 2;
+        for (xs, ys) in [
+            (Sign::Plus, Sign::Plus),
+            (Sign::Plus, Sign::Minus),
+            (Sign::Minus, Sign::Plus),
+            (Sign::Minus, Sign::Minus),
+        ] {
+            let x = BigInt::from_u64_slice(xs, &x_limbs);
+            let y = BigInt::from_u64_slice(ys, &y_limbs);
+            let prod = &x * &y % &m;
+            let sq = &x * &x % &m;
+            let got = mul_mod_fast(&mut scratch, &x, &y, &m, m_id, 1, false);
+            let got_sq = mul_mod_fast(&mut scratch, &x, &x, &m, m_id, 1, true);
+            if n <= MAX_DIVISOR_LIMBS && n > 1 {
+                assert_eq!(got.expect("mul_mod"), prod, "mul_mod {n} {xs:?} {ys:?}");
+                assert_eq!(got_sq.expect("sqr mod"), sq, "sqr_mod {n} {xs:?}");
+            } else {
+                assert!(got.is_none(), "mul_mod fallback {n}");
+                assert!(got_sq.is_none(), "sqr_mod fallback {n}");
+            }
+            let rem = rem_fast(&mut scratch, &x, &y, y_id, 1).unwrap_or_else(|| x.clone());
+            assert_eq!(rem, &x % &y, "rem {n} {xs:?} {ys:?}");
+            assert_eq!(div_fast(&mut scratch, &x, &y, y_id, 1), &x / &y, "div {n}");
+        }
+        let q_limbs = limbs_with_top(&mut rng, n);
+        let q = BigInt::from_u64_slice(Sign::Plus, &q_limbs);
+        let base = &q * &m;
+        for delta in [-1i32, 0, 1] {
+            let x = &base + &BigInt::from(delta);
+            for ys in [Sign::Plus, Sign::Minus] {
+                let y = BigInt::from_u64_slice(ys, &m_limbs);
+                let rem = rem_fast(&mut scratch, &x, &y, m_id, 1).unwrap_or_else(|| x.clone());
+                assert_eq!(rem, &x % &y, "rem exact {n} {delta}");
+                assert_eq!(
+                    div_fast(&mut scratch, &x, &y, m_id, 1),
+                    &x / &y,
+                    "div exact {n}"
+                );
+            }
+        }
+    }
+    for &n in &[4usize, 6, 9, 16, 64] {
+        let mut m_limbs = vec![0u64; n];
+        m_limbs[n - 1] = 0x8000_0000_0000_0001;
+        m_limbs[n / 2] = u64::MAX;
+        let mut x_limbs = vec![0u64; n];
+        x_limbs[n - 1] = 0x8000_0000_0000_0003;
+        x_limbs[1] = 1;
+        let mut y_limbs = vec![0u64; n];
+        y_limbs[n - 1] = 0x4000_0000_0000_0001;
+        y_limbs[n / 2] = 2;
+        let m = BigInt::from_u64_slice(Sign::Plus, &m_limbs);
+        let x = BigInt::from_u64_slice(Sign::Plus, &x_limbs);
+        let y = BigInt::from_u64_slice(Sign::Plus, &y_limbs);
+        let (m_id, y_id) = (next_id, next_id + 1);
+        next_id += 2;
+        for same in [false, true] {
+            let rhs = if same { &x } else { &y };
+            let expected = if same { &x * &x % &m } else { &x * &y % &m };
+            let got =
+                mul_mod_fast(&mut scratch, &x, rhs, &m, m_id, 1, same).expect("zero limbs mul_mod");
+            assert_eq!(got, expected, "zero limbs mul_mod {n} {same}");
+        }
+        let mut xd_limbs = vec![0u64; n + 2];
+        xd_limbs[n + 1] = 3;
+        xd_limbs[1] = 1;
+        let xd = BigInt::from_u64_slice(Sign::Plus, &xd_limbs);
+        let rem = rem_fast(&mut scratch, &xd, &y, y_id, 1).unwrap_or_else(|| xd.clone());
+        assert_eq!(rem, &xd % &y, "zero limbs rem {n}");
+        assert_eq!(
+            div_fast(&mut scratch, &xd, &y, y_id, 1),
+            &xd / &y,
+            "zero limbs div {n}"
+        );
+    }
+    let m1_limbs = limbs_with_top(&mut XorShift(0x1111_2222_3333_4444), 8);
+    let m2_limbs = limbs_with_top(&mut XorShift(0x5555_6666_7777_8888), 8);
+    let m1 = BigInt::from_u64_slice(Sign::Plus, &m1_limbs);
+    let m2 = BigInt::from_u64_slice(Sign::Plus, &m2_limbs);
+    let x = BigInt::from_u64_slice(Sign::Plus, &limbs_with_top(&mut XorShift(0xabcd), 20));
+    assert_ne!(&x % &m1, &x % &m2);
+    let cache_id = next_id;
+    for (id, gc, m, expected) in [
+        (cache_id, 1u64, &m1, &x % &m1),
+        (cache_id, 1, &m1, &x % &m1),
+        (cache_id, 2, &m1, &x % &m1),
+        (cache_id, 3, &m2, &x % &m2),
+        (0, 0, &m1, &x % &m1),
+    ] {
+        let got = rem_fast(&mut scratch, &x, m, id, gc).unwrap_or_else(|| x.clone());
+        assert_eq!(got, expected, "cache {id} {gc}");
+    }
+}
+
+#[test]
+fn js_bigint_1_to_80_limbs_matches_v8() {
+    let (zeal, expected) = if cfg!(feature = "gc_zeal") {
+        ("true", "41d07f24978db572")
+    } else {
+        ("false", "5fbc5881ce99e18d")
+    };
+    let script = format!(
+        r#"(function(zeal) {{
+          let s = 0x123456789abcdef1n;
+          const M64 = (1n << 64n) - 1n;
+          function next64() {{
+            s = (s ^ ((s << 13n) & M64)) & M64;
+            s = (s ^ (s >> 7n)) & M64;
+            s = (s ^ ((s << 17n) & M64)) & M64;
+            return s;
+          }}
+          function limb() {{
+            const k = Number(next64() % 10n);
+            if (k < 4) return next64();
+            if (k === 4) return 0n;
+            if (k === 5) return 1n;
+            if (k === 6) return 0xffffffffn;
+            if (k === 7) return 1n << 32n;
+            if (k === 8) return 1n << 63n;
+            return M64;
+          }}
+          function randLimbs(n) {{
+            let v = 0n;
+            for (let i = 0; i < n; i++) {{
+              let w = limb();
+              if (i === n - 1 && w === 0n) w = 1n;
+              v |= w << (64n * BigInt(i));
+            }}
+            return v;
+          }}
+          function mix(h, x) {{
+            const neg = x < 0n ? 1n : 0n;
+            const mag = x < 0n ? -x : x;
+            const str = (neg ? "-" : "") + mag.toString(16);
+            for (let i = 0; i < str.length; i++) {{
+              h = (h * 1315423911n + BigInt(str.charCodeAt(i))) & M64;
+            }}
+            return h;
+          }}
+          const sizes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 20, 24, 32, 48, 64, 65, 80];
+          let h = 0xcbf29ce484222325n;
+          const rounds = zeal ? 19 : 300;
+          for (let t = 0; t < rounds; t++) {{
+            const ms = sizes[t % sizes.length];
+            const as = sizes[(t * 7 + 3) % sizes.length];
+            const bs = sizes[(t * 11 + 5) % sizes.length];
+            const m = ((t & 1) ? -1n : 1n) * randLimbs(ms);
+            const a = ((t & 2) ? -1n : 1n) * randLimbs(as);
+            const b = ((t & 4) ? -1n : 1n) * randLimbs(bs);
+            h = mix(h, a * b % m);
+            h = mix(h, a ** 2n % m);
+            h = mix(h, a % m);
+            h = mix(h, a / m);
+          }}
+          const exactSizes = zeal
+            ? [1, 4, 9, 32, 65]
+            : [1, 2, 4, 6, 8, 9, 16, 32, 64, 80];
+          for (const ms of exactSizes) {{
+            const m0 = randLimbs(ms);
+            const q0 = randLimbs(ms);
+            for (const msgn of [1n, -1n]) {{
+              const m = msgn * m0;
+              for (const delta of [-1n, 0n, 1n]) {{
+                for (const asgn of [1n, -1n]) {{
+                  const x = asgn * (q0 * m0 + delta);
+                  h = mix(h, x % m);
+                  h = mix(h, x / m);
+                }}
+              }}
+              const a0 = (randLimbs(ms) << 64n);
+              const b0 = randLimbs(ms) | 1n;
+              h = mix(h, a0 * b0 % m);
+              h = mix(h, a0 ** 2n % m);
+              h = mix(h, (-a0) * b0 % m);
+              h = mix(h, (-a0) ** 2n % m);
+            }}
+          }}
+          const special = [
+            (1n << 128n) - 1n,
+            (1n << 255n) - 19n,
+            (1n << 256n) - (1n << 32n) - 977n,
+            (1n << 512n) + (randLimbs(8) | 1n),
+            (1n << 2047n) + (randLimbs(31) | 1n),
+          ];
+          const steps = zeal ? 2 : 8;
+          for (const m of special) {{
+            let acc = randLimbs(8) % m;
+            let base = randLimbs(8) % m;
+            for (let i = 0; i < steps; i++) {{
+              acc = acc * base % m;
+              base = base ** 2n % m;
+              h = mix(h, acc);
+              h = mix(h, base);
+            }}
+          }}
+          return h.toString(16);
+        }})({zeal})"#
+    );
+    assert_eq!(crate::eval_fresh(&script).expect("bigint v8"), expected);
+}

@@ -13,13 +13,13 @@ use super::*;
 use crate::compiler::bytecode::decode_bx;
 use crate::heap::data::{GEN_FLAG_ASYNC, GEN_FLAG_INITIAL, GEN_FLAG_INLINE_THIS, GEN_FLAG_YIELDSTAR};
 use crate::vm::call::{pop_frame_cleanup, push_generator, push_suspended};
-use crate::vm::frame::{FRAME_COLLECTS, FRAME_FEEDS_LOOP, FRAME_IS_DELEGATE};
-use crate::vm::frame::MAX_CALL_DEPTH;
+use crate::vm::frame::{FRAME_COLLECTS, FRAME_FEEDS_LOOP, FRAME_IS_DELEGATE, MAX_CALL_DEPTH};
 use crate::vm::{
     CallOutcome, NativeCallGuard, ReturnOutcome, VmRunGuard, exception, ic, sign_extend_24, upvalue,
 };
 
 mod parked;
+mod typed_array;
 use parked::loop_consumer;
 pub(crate) use parked::{
     ParkedSlot, park_first_yield, resume_parked_fast, spill_parked, yield_parked_running,
@@ -235,6 +235,9 @@ pub(crate) fn step_object_iter(vm: &mut Vm, word: u32, payload: u32, instr_pc: u
                 return 0;
             }
             return -1;
+        }
+        if next_id.is_some() && next_id == vm.intrinsics.array_iterator.next {
+            return typed_array::step(vm, base, id, arg0 as u8, payload);
         }
         return if !is_builtin_next(vm, next_id) { 2 } else { -1 };
     }

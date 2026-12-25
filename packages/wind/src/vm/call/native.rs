@@ -56,6 +56,7 @@ const MARKS: [(Owner, &[(&str, Shortcut)]); 23] = [
             ("String", Shortcut::STRING_CALL),
             ("parseInt", Shortcut::PARSE_INT),
             ("Number", Shortcut::NUMBER_CALL),
+            ("BigInt", Shortcut::BIGINT_CALL),
         ],
     ),
     (

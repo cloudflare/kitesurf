@@ -943,3 +943,48 @@ fn fn_call_multi_arg_apply_and_bound_methods_in_loop() {
         assert_eq!(total(Event::SlowCall), before);
     }
 }
+
+#[test]
+fn bigint_call_shortcut_matches_v8_and_skips_builtin_call() {
+    let script = r#"(() => {
+        const err = (f) => {
+            try { const v = f(); return typeof v + ":" + String(v); }
+            catch (e) { return e.name; }
+        };
+        return [
+            err(() => BigInt(0)), err(() => BigInt(-0)),
+            err(() => BigInt(1)), err(() => BigInt(-1)),
+            err(() => BigInt(255)), err(() => BigInt(2147483647)),
+            err(() => BigInt(-2147483648)), err(() => BigInt(2147483648)),
+            err(() => BigInt(42n)), err(() => BigInt(-99999999999999999999n)),
+            err(() => BigInt(true)), err(() => BigInt(false)),
+            err(() => BigInt("123")), err(() => BigInt("0xff")),
+            err(() => BigInt({ valueOf() { return 7; } })), err(() => BigInt(1, 2)),
+            err(() => BigInt()), err(() => BigInt(undefined)),
+            err(() => BigInt(null)), err(() => BigInt(1.5)),
+            err(() => BigInt(NaN)), err(() => BigInt(Infinity)),
+            err(() => BigInt(Symbol())), err(() => new BigInt(1)),
+            err(() => BigInt.call(null, 42)),
+        ].join("|");
+    })()"#;
+    assert_eq!(
+        eval_fresh(script).expect("BigInt"),
+        "bigint:0|bigint:0|bigint:1|bigint:-1|bigint:255|bigint:2147483647|\
+         bigint:-2147483648|bigint:2147483648|bigint:42|bigint:-99999999999999999999|\
+         bigint:1|bigint:0|bigint:123|bigint:255|bigint:7|bigint:1|TypeError|TypeError|\
+         TypeError|RangeError|RangeError|RangeError|TypeError|TypeError|bigint:42"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "function spin(n) { let s = 0n; for (let i = 0; i < n; i++) \
+                 s += BigInt(i) + BigInt(true) + BigInt(1n); return s === 44n; }",
+            )
+            .expect("setup");
+        assert_eq!(engine.eval_script("spin(4)").expect("warm"), "false");
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("spin(8)").expect("spin"), "true");
+        assert_eq!(total(Event::BuiltinCall), before);
+    }
+}

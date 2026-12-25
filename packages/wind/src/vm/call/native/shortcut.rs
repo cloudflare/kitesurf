@@ -102,6 +102,7 @@ impl Shortcut {
     pub(in crate::vm::call) const OBJECT_DEFINE_PROPERTY: Self = Self(89);
     pub(in crate::vm::call) const CLZ32: Self = Self(90);
     pub(in crate::vm::call) const STRING_INDEX_OF: Self = Self(91);
+    pub(in crate::vm::call) const BIGINT_CALL: Self = Self(92);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.
@@ -120,4 +121,26 @@ pub(crate) fn is_string_replace(vm: &Vm, callee: Value) -> bool {
     };
     (cell[1] >> 16) & 0xFF == ObjectKind::NativeFn as u64
         && (cell[0] >> 32) as u32 == Shortcut::REPLACE.0
+}
+
+/// Fast path for `BigInt(x)` calls on i32, BigInt, and boolean values without `bigint_ctor`.
+/// Non-constructible checks happen in `Construct`, never in `run_shortcut`.
+#[inline(never)]
+pub(super) fn bigint_call(vm: &mut Vm, count: usize, first: Value) -> Value {
+    if count == 0 {
+        return Value::EMPTY;
+    }
+    if let Some(int) = first.as_i32() {
+        return Value::from_bigint(vm.heap.alloc_bigint(crate::bigint::BigInt::from(int)));
+    }
+    if first.is_bigint() {
+        return first;
+    }
+    if let Some(flag) = first.as_bool() {
+        return Value::from_bigint(
+            vm.heap
+                .alloc_bigint(crate::bigint::BigInt::from(i32::from(flag))),
+        );
+    }
+    Value::EMPTY
 }
