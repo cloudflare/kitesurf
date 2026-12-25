@@ -865,6 +865,17 @@ struct RecentRare {
 /// enough to find nearly all that are the same.
 const RECENT_RARE: usize = 8;
 
+/// Grow a vector of lines, items or glyphs in quarter steps of its length, so that a long page
+/// does not hold twice the room of the text it has.
+fn grow_text<T>(buf: &mut Vec<T>, extra: usize) {
+    let need = buf.len() + extra;
+    if need <= buf.capacity() {
+        return;
+    }
+    let step = (buf.len() / 4).max(1024);
+    buf.reserve_exact((buf.capacity() + step).max(need) - buf.len());
+}
+
 #[derive(Debug, Default)]
 pub struct FragmentTree {
     fragments: ChunkedArena<Fragment>,
@@ -2377,6 +2388,7 @@ impl FragmentTree {
     pub fn push_line_items(&mut self, items: &[LineItem]) -> (u32, u32) {
         let start_index = self.line_items.len();
         let start = u32_len(start_index);
+        grow_text(&mut self.line_items, items.len());
         self.line_items.extend_from_slice(items);
         (start, u32_len(self.line_items.len() - start_index))
     }
@@ -2390,7 +2402,9 @@ impl FragmentTree {
     pub fn push_lines(&mut self, lines: impl IntoIterator<Item = LineBox>) -> (u32, u32) {
         let start_index = self.lines.len();
         let start = u32_len(start_index);
-        self.lines.extend(lines);
+        let mut lines = lines.into_iter();
+        grow_text(&mut self.lines, lines.size_hint().0);
+        self.lines.extend(&mut lines);
         (start, u32_len(self.lines.len() - start_index))
     }
     pub fn lines_for(&self, frag: &Fragment) -> &[LineBox] {
@@ -2408,12 +2422,14 @@ impl FragmentTree {
     pub fn push_glyphs(&mut self, glyphs: &[FragmentGlyph]) -> (u32, u32) {
         let start_index = self.shaped_glyphs.len();
         let start = u32_len(start_index);
+        grow_text(&mut self.shaped_glyphs, glyphs.len());
         self.shaped_glyphs.extend_from_slice(glyphs);
         (start, u32_len(self.shaped_glyphs.len() - start_index))
     }
     pub fn push_shaped_glyphs(&mut self, glyphs: &[ShapedGlyph], is_vertical: bool) -> (u32, u32) {
         let start_index = self.shaped_glyphs.len();
         let start = u32_len(start_index);
+        grow_text(&mut self.shaped_glyphs, glyphs.len());
         self.shaped_glyphs
             .extend(glyphs.iter().map(|glyph| FragmentGlyph {
                 glyph_id: glyph.glyph_id,
