@@ -86,14 +86,27 @@ impl Document {
         self.is_html_tag(node, &local_name!("slot"))
     }
 
+    /// Push the children of `node` for `holds_slot`. A leaf pushes nothing, so its stack stays
+    /// unallocated.
+    fn push_children(&self, node: NodeId, stack: &mut Vec<NodeId>) {
+        let mut child = self.links(node).and_then(|links| links.first_child());
+        while let Some(id) = child {
+            stack.push(id);
+            child = self.links(id).and_then(|item| item.next_sibling);
+        }
+    }
+
     fn holds_slot(&self, root: NodeId) -> bool {
-        let mut stack = vec![root];
+        if self.is_slot(root) {
+            return true;
+        }
+        let mut stack = Vec::new();
+        self.push_children(root, &mut stack);
         while let Some(node) = stack.pop() {
             if self.is_slot(node) {
                 return true;
             }
-            let first = self.links(node).and_then(|links| links.first_child());
-            stack.extend(successors(first, |&id| self.links(id)?.next_sibling));
+            self.push_children(node, &mut stack);
         }
         false
     }

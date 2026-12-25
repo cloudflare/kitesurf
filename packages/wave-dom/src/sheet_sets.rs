@@ -20,8 +20,8 @@ impl Document {
     /// Whether a new sheet of `node` waits for a script to enable it.
     /// https://drafts.csswg.org/cssom/#add-a-css-style-sheet
     pub fn starts_disabled(&mut self, node: NodeId) -> bool {
-        let title = self.sheet_title(node).map(str::to_owned);
-        if title.is_none() && !self.is_alternate_link(node) {
+        let has_title = self.sheet_title(node).is_some();
+        if !has_title && !self.is_alternate_link(node) {
             return false;
         }
         // Titles mean nothing in a shadow tree, and a script that enabled a link wants its sheet
@@ -29,7 +29,13 @@ impl Document {
         if self.containing_shadow_root_for(node).is_some() || self.is_enabled_link(node) {
             return false;
         }
-        title.is_none() || self.preferred_sheet_set() != title.as_deref()
+        if !has_title {
+            return true;
+        }
+        let Some(title) = self.sheet_title(node).map(str::to_owned) else {
+            return true;
+        };
+        self.preferred_sheet_set() != Some(title.as_str())
     }
 
     /// Note that a link lost its `disabled` attribute. Only that tells a link which a script
@@ -106,10 +112,12 @@ impl Document {
     }
 
     fn is_alternate_link(&self, node: NodeId) -> bool {
+        if !self.is_html_tag(node, &local_name!("link")) {
+            return false;
+        }
         let rel = self.attr(node, &local_name!("rel")).unwrap_or("");
-        let mut tokens = rel.split_ascii_whitespace();
-        self.is_html_tag(node, &local_name!("link"))
-            && tokens.any(|token| token.eq_ignore_ascii_case("alternate"))
+        rel.split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("alternate"))
     }
 
     /// The name of the preferred set. An explicit `<meta http-equiv="default-style">` or

@@ -4,7 +4,6 @@
 
 //! Element snapshots for precise style invalidation.
 
-use std::iter::once;
 use std::sync::OnceLock;
 
 use markup5ever::{local_name, ns, LocalName, Namespace};
@@ -64,7 +63,7 @@ impl Document {
             return Some("auto-dir scope above node");
         }
         let Some(local) = changed else {
-            if self.has_any_nth_of_state_dependency() {
+            if self.may_have_nth_of_selector() && self.has_any_nth_of_state_dependency() {
                 return Some("nth-of state dependency");
             }
             return None;
@@ -114,12 +113,46 @@ impl Document {
             .is_some_and(|el| el.stylo_data.borrow().styles.get_primary().is_some())
     }
 
+    /// Whether a sheet anywhere can have a `:nth-child(… of …)`. A sibling combinator sets the
+    /// same flag, so only a false answer saves the lookups. A terminal UA sheet is caller CSS.
+    fn may_have_nth_of_selector(&self) -> bool {
+        let rare = self.rare_doc.as_deref();
+        rare.is_some_and(|rare| {
+            rare.has_sibling_selector || rare.has_far_shadow_rules || rare.terminal_ua
+        })
+    }
+
+    /// The same answer as `is_auto_dir_scope` in `lib`, with one element lookup.
+    fn is_auto_dir_element(&self, node: NodeId) -> bool {
+        let Some(el) = self.element(node) else {
+            return false;
+        };
+        if !el.ns.is_html() {
+            return false;
+        }
+        if el.local_name == local_name!("bdi") {
+            return true;
+        }
+        let dir = local_name!("dir");
+        el.attrs(&self.attr_pool).iter().any(|attr| {
+            attr.ns == NamespaceId::None
+                && attr.local == dir
+                && self.strings.get(attr.value).eq_ignore_ascii_case("auto")
+        })
+    }
+
     pub(crate) fn has_auto_dir_scope_above(&self, node: NodeId) -> bool {
         let mut current = Some(node);
         while let Some(id) = current {
-            let mut nodes = once(id).chain(self.slots_around(id));
-            if nodes.any(|node| self.is_auto_dir_scope(node)) {
+            if self.is_auto_dir_element(id) {
                 return true;
+            }
+            if !self.assigned_slot.is_empty() {
+                for slot in self.slots_around(id) {
+                    if self.is_auto_dir_element(slot) {
+                        return true;
+                    }
+                }
             }
             current = self.links(id).and_then(|links| links.parent);
         }
@@ -131,8 +164,8 @@ impl Document {
     }
 
     fn has_nth_of_attribute_dependency(&self, local: &LocalName) -> bool {
-        let local = style::LocalName::from(&**local);
-        self.any_origin(|data| data.might_have_nth_of_attribute_dependency(&local))
+        let local = style::LocalName::cast(local);
+        self.any_origin(|data| data.might_have_nth_of_attribute_dependency(local))
     }
 
     fn has_nth_of_class_dependency(&self, class: &str) -> bool {
@@ -160,6 +193,9 @@ impl Document {
         old: Option<&str>,
         new: Option<&str>,
     ) -> bool {
+        if !self.may_have_nth_of_selector() {
+            return false;
+        }
         if self.has_nth_of_attribute_dependency(local) {
             return true;
         }
@@ -239,8 +275,8 @@ impl Document {
         let opaque = OpaqueNode(node.raw() as usize);
         let existing_attrs = self
             .style_snapshots
-            .as_mut()
-            .and_then(|map| map.get_mut(&opaque))
+            .as_ref()
+            .and_then(|map| map.get(&opaque))
             .map(|snap| snap.attrs.is_some());
         let needs_attrs = changed.is_some() && existing_attrs != Some(true);
         let attrs = needs_attrs.then(|| self.capture_attrs(node));
@@ -402,9 +438,11 @@ impl Document {
         if self.style_snapshots.is_none() {
             return;
         }
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
+        let mut stack = Vec::new();
+        let mut next = Some(root);
+        while let Some(node) = next {
             let Some(links) = self.links(node).copied() else {
+                next = stack.pop();
                 continue;
             };
             self.drop_style_snapshot(node);
@@ -423,6 +461,7 @@ impl Document {
                     }
                 }
             }
+            next = stack.pop();
         }
     }
 

@@ -66,12 +66,19 @@ pub(crate) struct SelectorFeatures {
     pub(crate) end: EndReach,
 }
 
+impl SelectorFeatures {
+    /// Whether every flag is already set as far as it can go, so no rule can change them.
+    fn is_saturated(&self) -> bool {
+        self.has_relative && self.has_sibling && self.counts_some && self.end.is_unbounded()
+    }
+}
+
 impl SelectorVisitor for SelectorFeatures {
     type Impl = SelectorImpl;
 
     fn visit_complex_selector(&mut self, combinator_to_right: Option<Combinator>) -> bool {
         self.has_sibling |= combinator_to_right.is_some_and(|combinator| combinator.is_sibling());
-        true
+        !self.is_saturated()
     }
 
     fn visit_simple_selector(&mut self, component: &Component<SelectorImpl>) -> bool {
@@ -87,18 +94,21 @@ impl SelectorVisitor for SelectorFeatures {
             _ => EndReach::default(),
         };
         self.end = self.end.max(end);
-        true
+        !self.is_saturated()
     }
 
     /// Only the positions matter in a `:has()`. Its combinators do not lead to the elements that
     /// the rule is for, and all of the page matches again for them anyway.
     fn visit_relative_selector_list(&mut self, list: &[RelativeSelector<SelectorImpl>]) -> bool {
+        if self.is_saturated() {
+            return false;
+        }
         let mut inner = Self::default();
         for relative in list {
             relative.selector.visit(&mut inner);
         }
         self.end = self.end.max(inner.end);
-        true
+        !self.is_saturated()
     }
 }
 
@@ -106,6 +116,9 @@ impl SelectorFeatures {
     fn add(&mut self, selectors: &SelectorList) {
         for selector in selectors.slice() {
             selector.visit(self);
+            if self.is_saturated() {
+                break;
+            }
         }
     }
 }
@@ -130,6 +143,9 @@ impl Document {
                         .for_each(|list| found.add(list));
                 }
                 _ => {}
+            }
+            if found.is_saturated() {
+                break;
             }
         }
         found

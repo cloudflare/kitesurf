@@ -6,10 +6,10 @@
 //! a component first appears, and restyling the whole page for each costs a first layout.
 
 use std::borrow::Cow;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::Hasher;
 
 use cssparser::{Delimiter, ParseError, Parser, SourceLocation, Token};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use selectors::parser::Selector;
 use servo_arc::Arc as ServoArc;
 use style::invalidation::stylesheets::RuleChangeKind;
@@ -56,10 +56,25 @@ impl RuleTexts {
         contents: &StylesheetContents,
         guard: &SharedRwLockReadGuard,
     ) -> Option<Self> {
-        let texts = split_rules(css);
-        let made = rules_by_text(&texts, contents.rules(guard), guard)?;
-        let valid = texts.iter().zip(&made).filter(|(_, rule)| rule.is_some());
-        Some(Self(valid.map(|(text, _)| text.hash()).collect()))
+        let rules = contents.rules(guard);
+        let mut rest = rules.iter().peekable();
+        let mut hashes = Vec::new();
+        for_each_rule_text(css, |text, at| {
+            if rest
+                .peek()
+                .is_some_and(|rule| location(rule, guard) == Some(at))
+            {
+                rest.next();
+                hashes.push(
+                    RuleText {
+                        css: text,
+                        location: at,
+                    }
+                    .hash(),
+                );
+            }
+        });
+        rest.peek().is_none().then_some(Self(hashes))
     }
 }
 
@@ -71,7 +86,6 @@ pub(crate) struct RuleChange {
     rules: Vec<CssRule>,
     added: Vec<CssRule>,
     removed: Vec<CssRule>,
-    new_css: String,
     added_features: SelectorFeatures,
     attr_references: AttrReferences,
 }
@@ -82,22 +96,33 @@ struct RuleText<'a> {
 }
 
 impl RuleText<'_> {
-    /// `FxHasher` has only 32 bits on wasm. Two rules of a large sheet would share a hash often
-    /// enough for some page to keep the wrong one.
+    /// `FxHasher` has only 32 bits on wasm, so two seeds are combined there. Two rules of a large
+    /// sheet would share a 32-bit hash often enough for some page to keep the wrong one.
     fn hash(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.css.hash(&mut hasher);
-        hasher.finish()
+        let bytes = self.css.as_bytes();
+        let mut low = FxHasher::default();
+        low.write(bytes);
+        #[cfg(target_pointer_width = "32")]
+        {
+            let mut high = FxHasher::with_seed(0x9e37_79b9);
+            high.write(bytes);
+            let low = low.finish() as u32 as u64;
+            let high = high.finish() as u32 as u64;
+            (high << 32) | low
+        }
+        #[cfg(not(target_pointer_width = "32"))]
+        {
+            low.finish()
+        }
     }
 }
 
 /// Split a sheet where Stylo's parser does, including the rules that Stylo then rejects. The
-/// locations let `rules_by_text` check that both agree.
-fn split_rules(css: &str) -> Vec<RuleText<'_>> {
+/// locations let callers check that both agree.
+fn for_each_rule_text(css: &str, mut f: impl FnMut(&str, SourceLocation)) {
     #[cfg(test)]
     crate::RULE_SPLITS.set(crate::RULE_SPLITS.get() + 1);
     let mut input = Parser::new(css);
-    let mut texts = Vec::new();
     loop {
         input.skip_whitespace();
         let start = input.state();
@@ -105,15 +130,35 @@ fn split_rules(css: &str) -> Vec<RuleText<'_>> {
             Ok(Token::CDO | Token::CDC) => continue,
             Ok(Token::AtKeyword(_)) => Delimiter::Semicolon | Delimiter::CurlyBracketBlock,
             Ok(_) => Delimiter::CurlyBracketBlock,
-            Err(_) => return texts,
+            Err(_) => return,
         };
         input.reset(&start);
         let _: Result<(), ParseError<()>> = input.parse_until_after(end, |_| Ok(()));
-        texts.push(RuleText {
-            css: input.slice_from(start.position()),
-            location: start.source_location(),
-        });
+        f(input.slice_from(start.position()), start.source_location());
     }
+}
+
+fn split_rules(css: &str) -> Vec<RuleText<'_>> {
+    let mut texts = Vec::new();
+    for_each_rule_text(css, |css, location| {
+        texts.push(RuleText { css, location });
+    });
+    texts
+}
+
+/// Whether the rules of `contents` line up with the texts of `css`, as `RuleTexts::of` needs.
+fn rules_line_up(css: &str, contents: &StylesheetContents, guard: &SharedRwLockReadGuard) -> bool {
+    let rules = contents.rules(guard);
+    let mut rest = rules.iter().peekable();
+    for_each_rule_text(css, |_, at| {
+        if rest
+            .peek()
+            .is_some_and(|rule| location(rule, guard) == Some(at))
+        {
+            rest.next();
+        }
+    });
+    rest.peek().is_none()
 }
 
 /// The index in `rules` of the rule that Stylo made of each text, `None` for a text it rejected.
@@ -154,6 +199,15 @@ fn location(rule: &CssRule, guard: &SharedRwLockReadGuard) -> Option<SourceLocat
 /// For each new text the old rule with that text, as long as both keep their order. A rule that
 /// moved counts as removed and added, since its place in the cascade changed.
 fn align(old: &[u64], new: &[u64]) -> Vec<Option<usize>> {
+    if old.is_empty() {
+        return vec![None; new.len()];
+    }
+    if new.is_empty() {
+        return Vec::new();
+    }
+    if old == new {
+        return (0..new.len()).map(Some).collect();
+    }
     let known: FxHashSet<u64> = old.iter().copied().collect();
     let mut next = 0;
     let mut kept = Vec::with_capacity(new.len());
@@ -204,6 +258,21 @@ pub(crate) fn has_tracked_pseudo(selector: &Selector<SelectorImpl>) -> bool {
 }
 
 impl Document {
+    /// The text of a sheet's spans, borrowed when it is a single span.
+    fn spans_css<'a>(&'a self, spans: &[TextSpan]) -> Cow<'a, str> {
+        match spans {
+            [] => Cow::Borrowed(""),
+            [span] => Cow::Borrowed(self.text_buf.get(*span)),
+            spans => {
+                let mut css = String::new();
+                for &span in spans {
+                    css.push_str(self.text_buf.get(span));
+                }
+                Cow::Owned(css)
+            }
+        }
+    }
+
     fn rule_texts<'a>(
         &self,
         entry: &'a AuthorSheetEntry,
@@ -213,7 +282,7 @@ impl Document {
             KnownRules::Hashed(texts) => return Some(Cow::Borrowed(texts)),
             KnownRules::Written(spans) => spans,
         };
-        let css: String = spans.iter().map(|&span| self.text_buf.get(span)).collect();
+        let css = self.spans_css(spans);
         RuleTexts::of(&css, entry.sheet.contents.read_with(guard), guard).map(Cow::Owned)
     }
 
@@ -285,7 +354,6 @@ impl Document {
             rules,
             added,
             removed,
-            new_css,
             added_features,
             attr_references,
         })
@@ -408,8 +476,18 @@ impl Document {
     /// finds for its rules.
     pub(crate) fn is_local_sheet(&self, entry: &AuthorSheetEntry) -> bool {
         let guard = self.shared_lock.read();
-        let rules = entry.sheet.contents.read_with(&guard).rules(&guard);
-        self.are_local(rules.iter(), &guard) && self.rule_texts(entry, &guard).is_some()
+        let contents = entry.sheet.contents.read_with(&guard);
+        if !self.are_local(contents.rules(&guard).iter(), &guard) {
+            return false;
+        }
+        match entry.rule_texts.as_ref() {
+            Some(KnownRules::Hashed(_)) => true,
+            Some(KnownRules::Written(spans)) => {
+                let css = self.spans_css(spans);
+                rules_line_up(&css, contents, &guard)
+            }
+            None => false,
+        }
     }
 
     /// Whether these rules change nothing but the styles of elements that Stylo finds for them.
