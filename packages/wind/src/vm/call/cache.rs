@@ -11,24 +11,24 @@ const MASK: usize = LEN - 1;
 #[cfg(target_pointer_width = "32")]
 #[repr(transparent)]
 #[derive(Clone, Copy)]
-struct BodyCode(u64);
+pub(crate) struct PairPtr(u64);
 
 #[cfg(target_pointer_width = "32")]
-impl BodyCode {
-    const EMPTY: Self = Self(0);
+impl PairPtr {
+    pub(crate) const EMPTY: Self = Self(0);
 
     #[inline(always)]
-    const fn new(body: usize, code: usize) -> Self {
-        Self((body as u64) | ((code as u64) << 32))
+    pub(crate) const fn new(lo: usize, hi: usize) -> Self {
+        Self((lo as u64) | ((hi as u64) << 32))
     }
 
     #[inline(always)]
-    const fn body(self) -> usize {
+    pub(crate) const fn lo(self) -> usize {
         self.0 as u32 as usize
     }
 
     #[inline(always)]
-    const fn code(self) -> usize {
+    pub(crate) const fn hi(self) -> usize {
         (self.0 >> 32) as u32 as usize
     }
 }
@@ -36,28 +36,28 @@ impl BodyCode {
 #[cfg(not(target_pointer_width = "32"))]
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct BodyCode {
-    body: usize,
-    code: usize,
+pub(crate) struct PairPtr {
+    lo: usize,
+    hi: usize,
 }
 
 #[cfg(not(target_pointer_width = "32"))]
-impl BodyCode {
-    const EMPTY: Self = Self { body: 0, code: 0 };
+impl PairPtr {
+    pub(crate) const EMPTY: Self = Self { lo: 0, hi: 0 };
 
     #[inline(always)]
-    const fn new(body: usize, code: usize) -> Self {
-        Self { body, code }
+    pub(crate) const fn new(lo: usize, hi: usize) -> Self {
+        Self { lo, hi }
     }
 
     #[inline(always)]
-    const fn body(self) -> usize {
-        self.body
+    pub(crate) const fn lo(self) -> usize {
+        self.lo
     }
 
     #[inline(always)]
-    const fn code(self) -> usize {
-        self.code
+    pub(crate) const fn hi(self) -> usize {
+        self.hi
     }
 }
 
@@ -66,7 +66,7 @@ impl BodyCode {
 pub(super) struct CallEntry {
     pub(super) key: u64,
     pub(super) entry: Entry,
-    body_code: BodyCode,
+    body_code: PairPtr,
     #[cfg(target_pointer_width = "32")]
     _pad: u64,
 }
@@ -77,19 +77,19 @@ impl CallEntry {
     const EMPTY: Self = Self {
         key: 0,
         entry: Entry::from_raw(0),
-        body_code: BodyCode::EMPTY,
+        body_code: PairPtr::EMPTY,
         #[cfg(target_pointer_width = "32")]
         _pad: 0,
     };
 
     #[inline(always)]
     pub(super) const fn body(self) -> usize {
-        self.body_code.body()
+        self.body_code.lo()
     }
 
     #[inline(always)]
     pub(super) const fn code(self) -> usize {
-        self.body_code.code()
+        self.body_code.hi()
     }
 }
 
@@ -168,7 +168,7 @@ fn fill(
     let filled = CallEntry {
         key,
         entry,
-        body_code: BodyCode::new(
+        body_code: PairPtr::new(
             core::ptr::from_ref(body).expose_provenance(),
             body.code.as_ptr().expose_provenance(),
         ),

@@ -667,3 +667,193 @@ fn direct_new_array_fast_path_and_fuel() {
         "3"
     );
 }
+
+#[test]
+fn ctor_cache_prototype_mutation_and_dict_constructor() {
+    check(
+        r#"
+        const P = Object.getPrototypeOf; let ok = true;
+        function Foo(x) { this.x = x; } Foo.prototype.tag = 'p1';
+        for (let i = 0; i < 15; i++) {
+            const o = new Foo(i);
+            ok = ok && o.x === i && o.tag === 'p1' && P(o) === Foo.prototype;
+        }
+        Foo.prototype = { tag: 'p2' }; const p2 = new Foo(20);
+        ok = ok && p2.tag === 'p2' && P(p2) === Foo.prototype;
+        Foo.prototype = null; const n = new Foo(21);
+        ok = ok && n.x === 21 && P(n) === Object.prototype;
+        Foo.prototype = 42; const q = new Foo(22);
+        ok = ok && q.x === 22 && P(q) === Object.prototype;
+        const p3 = { tag: 'p3' }; Object.defineProperty(Foo,'prototype',{value:p3,writable:true});
+        const d = new Foo(23); ok = ok && d.tag === 'p3' && P(d) === p3;
+        function DictCtor(x) { this.x = x; }
+        for (let i = 0; i < 30; i++) DictCtor['k' + i] = i;
+        delete DictCtor.k0; DictCtor.prototype.tag = 'd1';
+        for (let i = 0; i < 15; i++) {
+            const o = new DictCtor(i);
+            ok = ok && o.x === i && o.tag === 'd1' && P(o) === DictCtor.prototype;
+        }
+        const d2Proto = { tag: 'd2' }; DictCtor.prototype = d2Proto;
+        const d2 = new DictCtor(31);
+        ok = ok && d2.x === 31 && d2.tag === 'd2' && P(d2) === d2Proto;
+        DictCtor.prototype = null; const dn = new DictCtor(32);
+        ok = ok && dn.x === 32 && P(dn) === Object.prototype;
+        return ok;
+    "#,
+    );
+}
+
+#[test]
+fn ctor_cache_new_target_and_reflect_construct() {
+    check(
+        r#"
+        const P = Object.getPrototypeOf; let ok = true;
+        function Base(x) { this.x = x; this.nt = new.target; }
+        class CBase { constructor(x) { this.x = x; this.nt = new.target; } }
+        for (let i = 0; i < 15; i++) {
+            const b = new Base(i), c = new CBase(i);
+            ok = ok && b.x === i && b.nt === Base && P(b) === Base.prototype;
+            ok = ok && c.x === i && c.nt === CBase && P(c) === CBase.prototype;
+        }
+        function Other() {} Other.prototype.mark = 'other';
+        const rb = Reflect.construct(Base, [7], Other);
+        ok = ok && rb.x === 7 && rb.nt === Other && rb.mark === 'other' &&
+            P(rb) === Other.prototype;
+        const rc = Reflect.construct(CBase, [8], Other);
+        ok = ok && rc.x === 8 && rc.nt === Other && rc.mark === 'other' &&
+            P(rc) === Other.prototype;
+        const b2 = new Base(9), c2 = new CBase(10);
+        ok = ok && b2.x === 9 && b2.nt === Base && P(b2) === Base.prototype;
+        ok = ok && c2.x === 10 && c2.nt === CBase && P(c2) === CBase.prototype;
+        return ok;
+    "#,
+    );
+}
+
+#[test]
+fn ctor_cache_derived_classes_and_bound_functions() {
+    check(
+        r#"
+        const P = Object.getPrototypeOf; let ok = true;
+        function Base(x, y) { this.x = x; this.y = y; this.nt = new.target; }
+        class Sub extends Base {}
+        const BoundBase = Base.bind(null, 7), BoundSub = Sub.bind(null, 5);
+        for (let i = 0; i < 15; i++) {
+            const b = new Base(i), s = new Sub(i);
+            ok = ok && b.x === i && b.y === undefined && b.nt === Base &&
+                b instanceof Base && P(b) === Base.prototype;
+            ok = ok && s.x === i && s.y === undefined && s.nt === Sub &&
+                s instanceof Sub && s instanceof Base && P(s) === Sub.prototype;
+            const bb = new BoundBase(i), bs = new BoundSub(i);
+            ok = ok && bb.x === 7 && bb.y === i && bb.nt === Base &&
+                bb instanceof BoundBase && bb instanceof Base && P(bb) === Base.prototype;
+            ok = ok && bs.x === 5 && bs.y === i && bs.nt === Sub &&
+                bs instanceof BoundSub && bs instanceof Sub && bs instanceof Base &&
+                P(bs) === Sub.prototype;
+        }
+        return ok;
+    "#,
+    );
+}
+
+#[test]
+fn ctor_cache_class_fields_public_and_private() {
+    check(
+        r#"
+        const P = Object.getPrototypeOf; let ok = true;
+        class Vec { x = 1; y = 2; constructor(a, b) { this.z = a + b; } }
+        class Priv { #k = 10; getK() { return this.#k; } }
+        class SubVec extends Vec {
+            w = 3; #m = 4;
+            constructor(a, b) { super(a, b); }
+            getM() { return this.#m; }
+        }
+        class Boom { bad = (() => { throw new TypeError('boom'); })(); }
+        for (let i = 0; i < 20; i++) {
+            const v = new Vec(i, i + 1), p = new Priv(), s = new SubVec(i, i + 1);
+            ok = ok && Object.keys(v).join() === 'x,y,z' && v.x === 1 &&
+                v.y === 2 && v.z === i * 2 + 1;
+            ok = ok && Object.keys(p).join() === '' && p.getK() === 10;
+            ok = ok && Object.keys(s).join() === 'x,y,z,w' && s.x === 1 &&
+                s.y === 2 && s.z === i * 2 + 1 && s.w === 3 && s.getM() === 4;
+            let seen = 'none'; try { new Boom(); } catch (e) { seen = e.name + ':' + e.message; }
+            ok = ok && seen === 'TypeError:boom';
+        }
+        return ok;
+    "#,
+    );
+}
+
+#[test]
+fn ctor_cache_does_not_mark_ctor_as_proto_or_bump_epoch() {
+    let mut engine = Engine::new().expect("engine");
+    let setup =
+        "function F(x) { this.x = x; } F.n = 0; class C{static n=0;constructor(x){this.x=x}}
+        for (let i = 0; i < 20; i++) { new F(i); new C(i); } 0";
+    engine.eval_script(setup).expect("setup");
+    let (f_id, c_id, epoch) = {
+        let vm = &mut engine.realm_mut().vm;
+        let f = vm.eval_source("F", &mut crate::DefaultHost).expect("F");
+        let c = vm.eval_source("C", &mut crate::DefaultHost).expect("C");
+        let (f_id, c_id) = (f.as_object().expect("F"), c.as_object().expect("C"));
+        assert_eq!(vm.heap.header(f_id).flags & crate::heap::FLAG_IS_PROTO, 0);
+        assert_eq!(vm.heap.header(c_id).flags & crate::heap::FLAG_IS_PROTO, 0);
+        (f_id, c_id, vm.heap.shapes.global_proto_epoch())
+    };
+    let loop_src = "(() => { for (let i = 0; i < 50; i++) {
+        F.n++; C.n++; new F(i); new C(i); } return [F.n, C.n].join(','); })()";
+    assert_eq!(engine.eval_script(loop_src).expect("loop"), "50,50");
+    let vm = &mut engine.realm_mut().vm;
+    assert_eq!(vm.heap.header(f_id).flags & crate::heap::FLAG_IS_PROTO, 0);
+    assert_eq!(vm.heap.header(c_id).flags & crate::heap::FLAG_IS_PROTO, 0);
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(vm.heap.shapes.global_proto_epoch(), epoch);
+    }
+}
+
+#[test]
+fn ctor_cache_gc_reused_id_and_outgrown_class() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "function Grow(a){this.a=a} for(let i=0;i<20;i++) new Grow(i);
+        for(let r=0;r<2;r++){ const g=new Grow(r); g.b=2;g.c=3;g.d=4;g.e=5;g.f=6; } 0";
+    engine.eval_script(setup).expect("Grow");
+    let after_src = "globalThis.after = new Grow(99); after.a === 99";
+    assert_eq!(engine.eval_script(after_src).expect("after"), "true");
+    {
+        let vm = &mut engine.realm_mut().vm;
+        let after = vm
+            .eval_source("after", &mut crate::DefaultHost)
+            .expect("after");
+        let id = after.as_object().expect("after object");
+        if !cfg!(feature = "gc_zeal") {
+            assert!(vm.heap.header(id).inline_cap >= 6);
+        }
+    }
+    for r in 0..6 {
+        let script = format!(
+            "(() => {{ function Temp(x) {{ this.x = x; }} Temp.prototype.r = {r};
+                 let ok = true;
+                 for (let i = 0; i < 15; i++) {{
+                     const t = new Temp({r}); ok = ok && t.x === {r} && t.r === {r};
+                 }} return ok; }})()"
+        );
+        assert_eq!(engine.eval_script(&script).expect("round"), "true");
+        let vm = &mut engine.realm_mut().vm;
+        vm.collect_young(&mut crate::DefaultHost);
+        vm.collect_garbage(&mut crate::DefaultHost);
+    }
+}
+
+#[test]
+fn ctor_cache_survives_chunk_eviction() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = "function EvictCtor(x){this.x=x;this.y=x*2} EvictCtor.prototype.tag='evict';
+        for (let i = 0; i < 20; i++) new EvictCtor(i);
+        globalThis.evictCheck = () => { const o = new EvictCtor(7);
+            return o.x === 7 && o.y === 14 && o.tag === 'evict' &&
+                Object.getPrototypeOf(o) === EvictCtor.prototype; }; 0";
+    engine.eval_script(setup).expect("setup");
+    assert_eq!(engine.eval_script("evictCheck()").expect("warm"), "true");
+    engine.realm_mut().vm.chunks.note_eviction();
+    assert_eq!(engine.eval_script("evictCheck()").expect("after"), "true");
+}
