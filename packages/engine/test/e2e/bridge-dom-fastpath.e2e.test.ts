@@ -495,7 +495,7 @@ test("patched nodeType, _id and ownerDocument getters keep slow-path semantics",
          });
          Object.defineProperty(a, "_id", { get() { return b._id; }, configurable: true });
        };
-     </script>`
+     </script>`,
   );
   const out = (await page.evaluate(`(() => {
     const box = document.getElementById("box");
@@ -532,7 +532,7 @@ test("a patched V8 array iterator never runs in revalidate or peek", async ({ pa
          Array.prototype[Symbol.iterator] = window.__origIter;
          return window.__iterRan;
        };
-     </script>`
+     </script>`,
   );
   const out = (await page.evaluate(`(() => {
     const box = document.getElementById("box");
@@ -561,7 +561,7 @@ test("mid-loop prototype and own-property patches take effect", async ({ page })
            get() { return "PATCHED"; }, configurable: true,
          });
        };
-     </script>`
+     </script>`,
   );
   const out = (await page.evaluate(`(() => {
     const box = document.getElementById("box");
@@ -576,9 +576,7 @@ test("mid-loop prototype and own-property patches take effect", async ({ page })
   expect(out).toBe("box/DIV,own/DIV,own/DIV,own/PATCHED");
 });
 
-test("CDATA, PI and DocumentFragment wrappers never take the element brand", async ({
-  page,
-}) => {
+test("CDATA, PI and DocumentFragment wrappers never take the element brand", async ({ page }) => {
   await setContent(page, `<p id="p">x</p>`);
   const out = (await page.evaluate(`(() => {
     const frag = document.createDocumentFragment();
