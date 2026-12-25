@@ -96,7 +96,8 @@ impl Parser<'_> {
         acc: u8,
     ) -> PResult<bool> {
         let save = self.save_fn();
-        let saved_labels = std::mem::take(&mut pp.labels);
+        let saved_label_base = pp.label_base;
+        pp.label_base = pp.labels.len();
         let fn_depth = self.lazy_depth;
         if fn_depth != 0 {
             self.enter_lazy_scope();
@@ -202,7 +203,8 @@ impl Parser<'_> {
             self.declare_lazy_name(a);
         }
         pp.vars.truncate(var_start);
-        pp.labels = saved_labels;
+        pp.labels.truncate(pp.label_base);
+        pp.label_base = saved_label_base;
         self.pop_lazy_scope(body_depth);
         self.pop_lazy_scope(fn_depth);
         self.restore_fn(save, is_arrow);

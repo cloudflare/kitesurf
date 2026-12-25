@@ -61,9 +61,44 @@ impl Parser<'_> {
         Err(self.depth_limit_error(span))
     }
 
+    /// Lowers `safe_depth` and `nesting::SAFE` after deep unwinding or a checkpoint rewind.
+    /// Up to `floor` levels fit at 8 KiB each inside `BUDGET`; above it at most 8 stay unprobed.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn clamp_safe_depth(&mut self) {
+        let cap = self.floor.max(self.depth.saturating_add(self.initial_safe));
+        if self.safe_depth > cap {
+            self.safe_depth = cap;
+        }
+        crate::nesting::clamp_safe(self.safe_depth);
+    }
+
     #[inline]
-    pub(crate) fn try_push_depth(&mut self) -> bool {
+    pub(crate) fn push_depth(&mut self, span: Span) -> PResult<()> {
         let next = self.depth + 1;
+        self.depth = next;
+        if next <= self.safe_depth {
+            return Ok(());
+        }
+        self.push_depth_slow(next, span)
+    }
+
+    #[inline]
+    pub(crate) fn pop_depth(&mut self) {
+        self.pop_depth_by(1);
+    }
+
+    #[inline]
+    pub(crate) fn pop_depth_by(&mut self, step: u32) {
+        self.depth -= step;
+        if self.safe_depth > self.floor {
+            self.clamp_safe_depth();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_push_depth_by(&mut self, step: u32) -> bool {
+        let next = self.depth + step;
         if next <= self.safe_depth {
             self.depth = next;
             return true;

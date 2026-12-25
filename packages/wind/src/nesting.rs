@@ -38,12 +38,16 @@ struct Stage {
     base: usize,
     incoming: usize,
     depth: u32,
+    floor: u32,
+    initial_safe: u32,
 }
 
 const NO_STAGE: Stage = Stage {
     base: 0,
     incoming: 0,
     depth: 0,
+    floor: u32::MAX,
+    initial_safe: u32::MAX,
 };
 
 #[derive(Clone, Copy)]
@@ -75,6 +79,13 @@ fn safe_depth(estimate: usize, level: u32) -> u32 {
     // so dividing (BUDGET - estimate) guarantees estimate + (room + 1) * 8 KiB <= STACK_BUDGET.
     let room = (BUDGET - estimate) / UNPROBED_LEVEL_BYTES;
     level.saturating_add(room.min(PROBE_INTERVAL as usize) as u32)
+}
+
+fn stage_floor(incoming: usize) -> u32 {
+    if incoming > BUDGET {
+        return 0;
+    }
+    ((BUDGET - incoming) / UNPROBED_LEVEL_BYTES) as u32
 }
 
 /// Restores the previous stage state when the parse or compile returns.
@@ -120,12 +131,16 @@ pub(crate) fn start() -> StageGuard {
         }
     });
     let incoming = anchor.saturating_sub(probe).saturating_add(weight);
+    let floor = stage_floor(incoming);
+    let initial_safe = floor.min(PROBE_INTERVAL);
     let stage = Stage {
         base: probe,
         incoming,
         depth: 0,
+        floor,
+        initial_safe,
     };
-    let previous_safe = SAFE.with(|cell| cell.replace(safe_depth(incoming, 0)));
+    let previous_safe = SAFE.with(|cell| cell.replace(floor));
     let previous_stage = STAGE.with(|cell| cell.replace(stage));
     StageGuard {
         previous_safe,
@@ -136,6 +151,25 @@ pub(crate) fn start() -> StageGuard {
 #[inline]
 pub(crate) fn safe_limit() -> u32 {
     SAFE.get()
+}
+
+#[inline]
+pub(crate) fn stage_floor_limit() -> u32 {
+    STAGE.get().floor
+}
+
+#[inline]
+pub(crate) fn stage_initial_safe() -> u32 {
+    STAGE.get().initial_safe
+}
+
+/// Lowers the cached safe depth so unwinding from a light path cannot skip probes on a heavy one.
+/// Up to `floor` levels fit at 8 KiB each inside `BUDGET`; above it at most 8 stay unprobed.
+#[inline]
+pub(crate) fn clamp_safe(limit: u32) {
+    if SAFE.get() > limit {
+        SAFE.set(limit);
+    }
 }
 
 /// Checks one parser depth level without changing the module depth counter.
@@ -183,13 +217,23 @@ fn enter_depth() -> bool {
     true
 }
 
+#[cold]
+#[inline(never)]
+fn clamp_leave_safe(depth: u32, stage: Stage) {
+    let cap = stage.floor.max(depth.saturating_add(stage.initial_safe));
+    if SAFE.get() > cap {
+        SAFE.set(cap);
+    }
+}
+
 fn leave_depth() {
     let stage = STAGE.get();
     if stage.depth > 0 {
-        STAGE.set(Stage {
-            depth: stage.depth - 1,
-            ..stage
-        });
+        let depth = stage.depth - 1;
+        STAGE.set(Stage { depth, ..stage });
+        if SAFE.get() > stage.floor {
+            clamp_leave_safe(depth, stage);
+        }
     }
 }
 
@@ -294,11 +338,41 @@ mod tests {
     }
 
     #[test]
+    fn leave_depth_clamps_safe_after_unwinding() {
+        let _stage = start();
+        let base_safe = safe_limit();
+        let mut guards = Vec::new();
+        for _ in 0..base_safe as usize + 32 {
+            guards.push(guard().expect("within budget"));
+        }
+        assert!(safe_limit() > base_safe);
+        drop(guards);
+        assert_eq!(safe_limit(), base_safe);
+    }
+
+    #[test]
+    fn stage_floor_stays_within_stack_budget() {
+        let incomings = (0..=BUDGET).step_by(1024).chain(std::iter::once(BUDGET));
+        for incoming in incomings {
+            let floor = stage_floor(incoming) as usize;
+            let total = incoming + (floor + 1) * UNPROBED_LEVEL_BYTES;
+            assert!(total <= STACK_BUDGET, "incoming {incoming}: {total}");
+        }
+        let over = (BUDGET + 1..=STACK_BUDGET)
+            .step_by(1024)
+            .chain(std::iter::once(STACK_BUDGET));
+        for incoming in over {
+            assert_eq!(stage_floor(incoming), 0, "incoming {incoming}");
+        }
+        assert_eq!(stage_floor(STACK_BUDGET + 1), 0);
+    }
+
+    #[test]
     fn nested_stage_restores_outer_safe_depth() {
         let outer = start();
         let outer_safe = SAFE.get();
         let nested = start();
-        assert_eq!(SAFE.get(), outer_safe);
+        assert!(SAFE.get() <= outer_safe);
         let mut inner = Vec::new();
         while let Ok(guard) = guard() {
             inner.push(guard);
