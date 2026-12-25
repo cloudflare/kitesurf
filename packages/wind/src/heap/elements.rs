@@ -487,6 +487,11 @@ impl ElementsKind {
                     .collect(),
             );
         }
+        if let [value] = values
+            && !value.is_empty()
+        {
+            return Self::InlineValue(*value);
+        }
         if all_number {
             return Self::PackedF64(
                 values
@@ -494,11 +499,6 @@ impl ElementsKind {
                     .map(|value| value.as_f64().unwrap_or(f64::NAN))
                     .collect(),
             );
-        }
-        if let [value] = values
-            && !value.is_empty()
-        {
-            return Self::InlineValue(*value);
         }
         Self::PackedValues(values.to_vec())
     }
