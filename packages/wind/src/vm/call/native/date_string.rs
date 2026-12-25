@@ -478,6 +478,13 @@ fn extra_shortcut(
         Shortcut::NUMBER_CALL => number_call(vm, first, count),
         Shortcut::BIGINT_CALL => super::shortcut::bigint_call(vm, count, first),
         Shortcut::OBJ_TO_STRING => object_to_string(vm, this),
+        Shortcut::MAP_DELETE
+        | Shortcut::SET_DELETE
+        | Shortcut::MAP_CLEAR
+        | Shortcut::SET_CLEAR
+        | Shortcut::WEAK_SET_ADD => {
+            super::shortcut::collection_extra_shortcut(vm, shortcut, this, first)
+        }
         _ => Value::EMPTY,
     }
 }

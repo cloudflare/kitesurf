@@ -184,7 +184,9 @@ pub fn install_all(
     intrinsics.iter_result_shape = Some(crate::vm::iter_result_shape(vm));
     super::collections::install_collections_builtins(vm);
     intrinsics.map_proto = vm.intrinsics.map_proto;
+    intrinsics.map_ctor = vm.intrinsics.map_ctor;
     intrinsics.set_proto = vm.intrinsics.set_proto;
+    intrinsics.set_ctor = vm.intrinsics.set_ctor;
     intrinsics.weak_map_proto = vm.intrinsics.weak_map_proto;
     intrinsics.weak_set_proto = vm.intrinsics.weak_set_proto;
     intrinsics.map_entries = vm.intrinsics.map_entries;
