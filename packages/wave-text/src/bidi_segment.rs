@@ -892,6 +892,9 @@ fn breaks_after_hebrew_hyphens(
     text: &str,
     segmenter: LineSegmenterBorrowed<'static>,
 ) -> Vec<BreakOpportunity> {
+    if !text.as_bytes().iter().any(|&b| b == 0xD7 || b == 0xEF) {
+        return Vec::new();
+    }
     let mut found = Vec::new();
     let mut follows_hebrew = false;
     let mut chars = text.char_indices().peekable();
@@ -951,6 +954,9 @@ fn is_soft_hyphen_boundary(text: &str, offset: usize) -> bool {
             .is_some_and(|bytes| bytes == b"\xC2\xAD")
 }
 
+// The LSTM model costs about 30k instructions per Thai character. The dictionary model is
+// ICU4X's faster complex-script segmenter, matches browser Thai breaking, and adds about
+// 0.7 MB of baked data over the LSTM tables it replaces.
 fn line_segmenter_for(cfg: LineBreakConfig) -> LineSegmenterBorrowed<'static> {
     static SEGMENTERS: OnceLock<Vec<LineSegmenterBorrowed<'static>>> = OnceLock::new();
     let strictness = match cfg.line_break {
@@ -1004,7 +1010,7 @@ fn line_segmenter_for(cfg: LineBreakConfig) -> LineSegmenterBorrowed<'static> {
                 let mut options = LineBreakOptions::default();
                 options.strictness = Some(strictness);
                 options.word_option = Some(word_option);
-                built.push(LineSegmenter::new_auto(options));
+                built.push(LineSegmenter::new_dictionary(options));
             }
         }
         built
@@ -1025,7 +1031,7 @@ fn ja_zh_segmenter(strictness: LineBreakStrictness) -> LineSegmenterBorrowed<'st
         options.word_option = Some(LineBreakWordOption::Normal);
         let locale = icu_locale_core::langid!("ja");
         options.content_locale = Some(&locale);
-        LineSegmenter::new_auto(options)
+        LineSegmenter::new_dictionary(options)
     })
 }
 
