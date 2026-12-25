@@ -4116,6 +4116,16 @@ static INTERNED_CALCS: OnceLock<RwLock<Vec<InternedCalc>>> = OnceLock::new();
 
 static INTERNED_CALC_SIZES: OnceLock<RwLock<Vec<CalcSizeData>>> = OnceLock::new();
 
+/// Drop every interned expression. Only safe once no live document holds an index.
+pub fn clear_interned_calcs() {
+    if let Some(table) = INTERNED_CALCS.get() {
+        table.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(table) = INTERNED_CALC_SIZES.get() {
+        table.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 fn intern_calc_size(data: CalcSizeData) -> Option<u32> {
     let table = INTERNED_CALC_SIZES.get_or_init(|| RwLock::new(Vec::new()));
     let mut entries = table
@@ -5733,6 +5743,50 @@ mod tests {
         );
         assert_eq!(intern_calc_in(&mut entries, &calc_for(5), 0.0, 0.0), None);
         assert_eq!(entries.len(), MAX_INTERNED_CALCS);
+    }
+
+    #[test]
+    fn interned_calcs_outlive_a_page_and_the_next_page_reads_them() {
+        let calc = {
+            let mut doc = Document::new();
+            let div = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+            let attr = LocalName::from("style");
+            doc.set_attr(
+                div,
+                attr,
+                NamespaceId::None,
+                None,
+                "margin-left: clamp(1234px, 10% + 5px, 9999px)",
+            );
+            doc.append_child(doc.root(), div);
+            doc.resolve_styles();
+            let computed = doc.computed_style(div).expect("computed style");
+            match &computed.get_margin().margin_left {
+                Margin::LengthPercentage(lp) => match lp.unpack() {
+                    Unpacked::Calc(calc) => calc.clone(),
+                    _ => panic!("expected a calc"),
+                },
+                _ => panic!("expected a length-percentage"),
+            }
+        };
+        let index = intern_calc(&calc, 12.0, 0.1).expect("interned");
+        let table = INTERNED_CALCS.get().expect("table");
+        let before = table.read().unwrap_or_else(|e| e.into_inner()).len();
+        let again = intern_calc(&calc, 12.0, 0.1).expect("interned");
+        assert_eq!(again, index, "later page reuses old page's calc entry");
+        let after = table.read().unwrap_or_else(|e| e.into_inner()).len();
+        assert_eq!(after, before, "later page added no calc entry");
+        assert_eq!(calc_expr_parts(again), (12.0, 0.1));
+        let data = CalcSizeData {
+            basis: CalcSizeBasis::Auto,
+            size_coeff: 1.0,
+            px: 7.0,
+            pct: 0.25,
+        };
+        let size_index = intern_calc_size(data).expect("interned size");
+        let size_again = intern_calc_size(data).expect("reused size");
+        assert_eq!(size_again, size_index);
+        assert_eq!(calc_size_data(size_again), Some(data));
     }
 
     #[test]

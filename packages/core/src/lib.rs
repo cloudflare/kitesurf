@@ -523,6 +523,16 @@ fn tty_ua_sheet() -> Option<String> {
     TTY_UA_SHEET.with(|c| c.borrow().clone())
 }
 
+// A page owns its provider, but its pending handlers hold an Arc back to the provider.
+// Dropping the last document drops those handlers so the provider itself can go.
+impl Drop for crate::wave_doc::WaveDoc {
+    fn drop(&mut self) {
+        if let Some(provider) = self.net_provider.as_ref() {
+            provider.clear_pending();
+        }
+    }
+}
+
 /// Parse `html` into a wave document with the requested scripting flag and viewport.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub(crate) fn parse_html_document(

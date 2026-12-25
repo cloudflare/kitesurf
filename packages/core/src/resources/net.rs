@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use url::Url;
@@ -174,8 +174,20 @@ pub struct KitesurfNetProvider {
     deliveries: Mutex<Vec<Delivery>>,
 }
 
+static LIVE_PROVIDERS: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for KitesurfNetProvider {
+    fn drop(&mut self) {
+        if LIVE_PROVIDERS.fetch_sub(1, Ordering::Relaxed) == 1 {
+            #[cfg(target_arch = "wasm32")]
+            wave_layout::style_extract::clear_interned_calcs();
+        }
+    }
+}
+
 impl Default for KitesurfNetProvider {
     fn default() -> Self {
+        LIVE_PROVIDERS.fetch_add(1, Ordering::Relaxed);
         Self {
             next_id: Mutex::new(1),
             pending: Mutex::new(HashMap::new()),
@@ -219,6 +231,21 @@ impl KitesurfNetProvider {
 
     pub fn pending_request_count(&self) -> usize {
         self.pending.lock().map_or(0, |pending| pending.len())
+    }
+
+    /// Drops every queued request and delivery with the document that owns this provider.
+    pub(crate) fn clear_pending(&self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.clear();
+        }
+        if let Ok(mut deliveries) = self.deliveries.lock() {
+            deliveries.clear();
+        }
+        if let Ok(mut urls) = self.sync_image_urls.lock() {
+            urls.clear();
+        }
+        self.sync_layout_resource_delivered
+            .store(false, Ordering::Relaxed);
     }
 
     pub fn has_pending_critical_resources(&self) -> bool {
