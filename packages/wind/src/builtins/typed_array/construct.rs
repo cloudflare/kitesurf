@@ -35,9 +35,17 @@ enum ProtoSource {
 
 impl ProtoSource {
     #[optimize(size)]
-    fn resolve(self, vm: &mut Vm, host: HostRef<'_>) -> R<ObjectId> {
+    fn resolve(self, vm: &mut Vm, host: HostRef<'_>, kind: Kind) -> R<ObjectId> {
         match self {
-            Self::Ctor(ctor) => ctor_proto(vm, host, ctor),
+            Self::Ctor(ctor) => {
+                let i = usize::from(kind.code());
+                if vm.intrinsics.typed_array_ctors[i] == Some(ctor)
+                    && let Some(proto) = vm.intrinsics.typed_array_protos[i]
+                {
+                    return Ok(proto);
+                }
+                ctor_proto(vm, host, ctor)
+            }
             Self::Proto(proto) => Ok(proto),
         }
     }
@@ -229,7 +237,7 @@ fn make_from_iterable(
     }
     if let Some(bytes) = plain_numeric_array_bytes(vm, id, kind) {
         let bytes = bytes?;
-        let proto = proto_source.resolve(vm, host)?;
+        let proto = proto_source.resolve(vm, host, kind)?;
         vm.root_temp(Value::from_object(proto));
         return alloc_ta_from_bytes(vm, kind, Some(proto), bytes);
     }
@@ -242,7 +250,7 @@ fn make_from_iterable(
     for &value in &values {
         vm.root_temp(value);
     }
-    let proto = proto_source.resolve(vm, host)?;
+    let proto = proto_source.resolve(vm, host, kind)?;
     vm.root_temp(Value::from_object(proto));
     let elems = convert_values(vm, host, kind, &values)?;
     alloc_ta_filled(vm, kind, Some(proto), &elems)
@@ -266,7 +274,7 @@ fn make_typed_array_with(
         if let Some(id) = source.as_object() {
             let source_kind = vm.heap.kind_of(id);
             if source_kind == ObjectKind::ArrayBuffer {
-                let proto = proto_source.resolve(vm, host)?;
+                let proto = proto_source.resolve(vm, host, kind)?;
                 vm.root_temp(Value::from_object(proto));
                 let offset = if arg(args, 1).is_undefined() {
                     0
@@ -328,7 +336,7 @@ fn make_typed_array_with(
                 });
             }
             if source_kind == ObjectKind::TypedArray && resolve_ta(vm, source).is_ok() {
-                let proto = proto_source.resolve(vm, host)?;
+                let proto = proto_source.resolve(vm, host, kind)?;
                 vm.root_temp(Value::from_object(proto));
                 sync_view_buffer(vm, host, id);
                 let parts = resolve_ta(vm, source)?;
@@ -349,7 +357,7 @@ fn make_typed_array_with(
             let len = source_length(vm, host, source)?;
             len.checked_mul(kind.elem_size())
                 .ok_or_else(|| re("byte length is out of bounds"))?;
-            let proto = proto_source.resolve(vm, host)?;
+            let proto = proto_source.resolve(vm, host, kind)?;
             vm.root_temp(Value::from_object(proto));
             let elems = collect_source(vm, host, source, kind, len)?;
             return alloc_ta_filled(vm, kind, Some(proto), &elems);
@@ -362,7 +370,7 @@ fn make_typed_array_with(
         let byte_len = len
             .checked_mul(kind.elem_size())
             .ok_or_else(|| re("byte length is out of bounds"))?;
-        let proto = proto_source.resolve(vm, host)?;
+        let proto = proto_source.resolve(vm, host, kind)?;
         vm.root_temp(Value::from_object(proto));
         with_roots(vm, |vm| {
             let ab_proto = vm.intrinsics.array_buffer_proto;
