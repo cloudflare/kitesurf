@@ -69,6 +69,16 @@ filegroup(
     visibility = ["//packages/renderer-core:__pkg__"],
 )
 
+filegroup(
+    name = "wind_bench_alloc_srcs",
+    srcs = [
+        "src/small_alloc.rs",
+        "src/swap_alloc.rs",
+        "src/talc_heap.rs",
+    ],
+    visibility = ["//packages/wind-bench:__pkg__"],
+)
+
 rust_test(
     name = "core_test",
     srcs = glob(["src/**/*.rs"]),
